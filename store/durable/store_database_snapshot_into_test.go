@@ -16,7 +16,7 @@ import (
 )
 
 type cancelAfterSnapshotLeaseContext struct {
-	collection *Collection
+	collection *Table
 }
 
 func (*cancelAfterSnapshotLeaseContext) Deadline() (time.Time, bool) {
@@ -34,37 +34,37 @@ func (c *cancelAfterSnapshotLeaseContext) Err() error {
 
 func (*cancelAfterSnapshotLeaseContext) Value(any) any { return nil }
 
-func TestSnapshotCollectionsIntoMatchesSnapshotCollections(t *testing.T) {
+func TestSnapshotTablesIntoMatchesSnapshotTables(t *testing.T) {
 	db := newTestDatabase(t, "a", "b", "c")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
-	c, _ := db.Collection("c")
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
+	c, _ := db.Table("c")
 	mustPut(t, a, "a1", `{"v":"a"}`)
 	mustPut(t, b, "b1", `{"v":"b"}`)
 	mustPut(t, c, "c1", `{"v":"c"}`)
 
 	for _, test := range []struct {
 		name        string
-		collections []NamedCollection
+		collections []NamedTable
 	}{
 		{name: "empty"},
-		{name: "one", collections: []NamedCollection{{Name: "b", Collection: b}}},
-		{name: "many", collections: []NamedCollection{
+		{name: "one", collections: []NamedTable{{Name: "b", Table: b}}},
+		{name: "many", collections: []NamedTable{
 			{Name: "empty"},
-			{Name: "c", Collection: c},
-			{Name: "a", Collection: a},
-			{Name: "b", Collection: b},
+			{Name: "c", Table: c},
+			{Name: "a", Table: a},
+			{Name: "b", Table: b},
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			want, err := SnapshotCollections(test.collections)
+			want, err := SnapshotTables(test.collections)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer want.Close()
 
 			var got DatabaseSnapshot
-			if err := SnapshotCollectionsInto(&got, test.collections); err != nil {
+			if err := SnapshotTablesInto(&got, test.collections); err != nil {
 				t.Fatal(err)
 			}
 			defer got.Close()
@@ -75,36 +75,36 @@ func TestSnapshotCollectionsIntoMatchesSnapshotCollections(t *testing.T) {
 				t.Fatalf("names = %v, want %v", gotNames, wantNames)
 			}
 			for _, name := range wantNames {
-				wantView, wantOK := want.Collection(name)
-				gotView, gotOK := got.Collection(name)
+				wantView, wantOK := want.Table(name)
+				gotView, gotOK := got.Table(name)
 				if gotOK != wantOK || (gotView == nil) != (wantView == nil) {
-					t.Fatalf("Collection(%q) = (%p,%v), want (%p,%v)",
+					t.Fatalf("Table(%q) = (%p,%v), want (%p,%v)",
 						name, gotView, gotOK, wantView, wantOK)
 				}
 				if gotView != nil && (gotView.Generation() != wantView.Generation() ||
 					gotView.Len() != wantView.Len()) {
-					t.Fatalf("Collection(%q) = generation %d len %d, want %d/%d",
+					t.Fatalf("Table(%q) = generation %d len %d, want %d/%d",
 						name, gotView.Generation(), gotView.Len(),
 						wantView.Generation(), wantView.Len())
 				}
 			}
 			for i := range test.collections {
 				member := test.collections[i]
-				byHandle, handleOK := got.CollectionHandle(member.Collection)
-				byName, nameOK := got.Collection(member.Name)
-				if member.Collection == nil {
+				byHandle, handleOK := got.TableHandle(member.Table)
+				byName, nameOK := got.Table(member.Name)
+				if member.Table == nil {
 					if handleOK || byHandle != nil {
-						t.Fatalf("nil CollectionHandle = (%p,%v)", byHandle, handleOK)
+						t.Fatalf("nil TableHandle = (%p,%v)", byHandle, handleOK)
 					}
 					continue
 				}
 				if !handleOK || !nameOK || byHandle != byName {
-					t.Fatalf("CollectionHandle(%q) = (%p,%v), name = (%p,%v)",
+					t.Fatalf("TableHandle(%q) = (%p,%v), name = (%p,%v)",
 						member.Name, byHandle, handleOK, byName, nameOK)
 				}
 			}
 
-			// The returned catalog owns its names, just as SnapshotCollections does.
+			// The returned catalog owns its names, just as SnapshotTables does.
 			if len(test.collections) != 0 {
 				original := got.AppendNames(nil)
 				test.collections[0].Name = "reused-input"
@@ -117,15 +117,15 @@ func TestSnapshotCollectionsIntoMatchesSnapshotCollections(t *testing.T) {
 	}
 }
 
-func TestSnapshotCollectionsIntoClonesCallerBackedNames(t *testing.T) {
+func TestSnapshotTablesIntoClonesCallerBackedNames(t *testing.T) {
 	db := newTestDatabase(t, "docs")
-	docs, _ := db.Collection("docs")
+	docs, _ := db.Table("docs")
 	bytes := []byte("docs")
 	borrowed := unsafe.String(unsafe.SliceData(bytes), len(bytes))
-	catalog := []NamedCollection{{Name: borrowed, Collection: docs}}
+	catalog := []NamedTable{{Name: borrowed, Table: docs}}
 
 	var dst DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&dst, catalog); err != nil {
+	if err := SnapshotTablesInto(&dst, catalog); err != nil {
 		t.Fatal(err)
 	}
 	defer dst.Close()
@@ -133,18 +133,18 @@ func TestSnapshotCollectionsIntoClonesCallerBackedNames(t *testing.T) {
 	if names := dst.AppendNames(nil); len(names) != 1 || names[0] != "docs" {
 		t.Fatalf("caller-backed name mutation changed capture: %v", names)
 	}
-	if _, ok := dst.Collection("docs"); !ok {
+	if _, ok := dst.Table("docs"); !ok {
 		t.Fatal("owned name no longer resolves after caller mutation")
 	}
-	if _, ok := dst.Collection("xocs"); ok {
+	if _, ok := dst.Table("xocs"); ok {
 		t.Fatal("capture retained caller-backed name storage")
 	}
 }
 
 func TestSnapshotAndSnapshotIntoRemainDifferentiallyIdentical(t *testing.T) {
 	db := newTestDatabase(t, "a", "b")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
 	mustPut(t, a, "a1", `{"v":1}`)
 	mustPut(t, b, "b1", `{"v":2}`)
 
@@ -162,8 +162,8 @@ func TestSnapshotAndSnapshotIntoRemainDifferentiallyIdentical(t *testing.T) {
 		t.Fatalf("Database SnapshotInto names = %v, Snapshot names = %v", got, want)
 	}
 	for _, name := range allocated.AppendNames(nil) {
-		left, _ := allocated.Collection(name)
-		right, _ := reused.Collection(name)
+		left, _ := allocated.Table(name)
+		right, _ := reused.Table(name)
 		if left.Generation() != right.Generation() || left.Len() != right.Len() {
 			t.Fatalf("database snapshot %q differs: %d/%d vs %d/%d",
 				name, left.Generation(), left.Len(), right.Generation(), right.Len())
@@ -181,12 +181,12 @@ func TestSnapshotAndSnapshotIntoRemainDifferentiallyIdentical(t *testing.T) {
 	}
 	defer into.Close()
 	if plain.Generation() != into.Generation() || plain.Len() != into.Len() {
-		t.Fatalf("collection SnapshotInto = %d/%d, Snapshot = %d/%d",
+		t.Fatalf("table SnapshotInto = %d/%d, Snapshot = %d/%d",
 			into.Generation(), into.Len(), plain.Generation(), plain.Len())
 	}
 }
 
-func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
+func TestSnapshotTablesIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 	options := testDatabaseOptions()
 	options.MaxSnapshotLeases = 1
 	db, err := OpenDatabase(t.TempDir(), DatabaseOptions{Options: options})
@@ -194,29 +194,29 @@ func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	a, err := db.CreateCollection("a", options)
+	a, err := db.CreateTable("a", options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := db.CreateCollection("b", options)
+	b, err := db.CreateTable("b", options)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var dst DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{
-		{Name: "a", Collection: a},
+	if err := SnapshotTablesInto(&dst, []NamedTable{
+		{Name: "a", Table: a},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if active := a.leases.Stats(a.Generation()).Active; active != 1 {
 		t.Fatalf("old capture active leases = %d, want 1", active)
 	}
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{
-		{Name: "duplicate", Collection: a},
-		{Name: "duplicate", Collection: a},
-	}); !errors.Is(err, ErrCollectionExists) {
-		t.Fatalf("duplicate name error = %v, want %v", err, ErrCollectionExists)
+	if err := SnapshotTablesInto(&dst, []NamedTable{
+		{Name: "duplicate", Table: a},
+		{Name: "duplicate", Table: a},
+	}); !errors.Is(err, ErrTableExists) {
+		t.Fatalf("duplicate name error = %v, want %v", err, ErrTableExists)
 	}
 	if dst.Len() != 0 {
 		t.Fatalf("failed capture published %d entries", dst.Len())
@@ -225,9 +225,9 @@ func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 		t.Fatalf("old lease after failed rebind = %d, want 0", active)
 	}
 
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{
-		{Name: "left", Collection: a},
-		{Name: "right", Collection: a},
+	if err := SnapshotTablesInto(&dst, []NamedTable{
+		{Name: "left", Table: a},
+		{Name: "right", Table: a},
 	}); err == nil {
 		t.Fatal("one handle under two names was accepted")
 	}
@@ -240,9 +240,9 @@ func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer blocker.Close()
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{
-		{Name: "a", Collection: a},
-		{Name: "b", Collection: b},
+	if err := SnapshotTablesInto(&dst, []NamedTable{
+		{Name: "a", Table: a},
+		{Name: "b", Table: b},
 	}); !errors.Is(err, storeio.ErrLeaseCapacity) {
 		t.Fatalf("partial capture error = %v, want %v", err, storeio.ErrLeaseCapacity)
 	}
@@ -250,7 +250,7 @@ func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 		t.Fatalf("partial lease failure published %d entries", dst.Len())
 	}
 	if active := a.leases.Stats(a.Generation()).Active; active != 0 {
-		t.Fatalf("partial capture leaked %d leases on first collection", active)
+		t.Fatalf("partial capture leaked %d leases on first table", active)
 	}
 	if active := b.leases.Stats(b.Generation()).Active; active != 1 {
 		t.Fatalf("partial capture disturbed blocker: active=%d, want 1", active)
@@ -258,9 +258,9 @@ func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 	if err := blocker.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{
-		{Name: "a", Collection: a},
-		{Name: "b", Collection: b},
+	if err := SnapshotTablesInto(&dst, []NamedTable{
+		{Name: "a", Table: a},
+		{Name: "b", Table: b},
 	}); err != nil {
 		t.Fatalf("capture after lease-acquire failure: %v", err)
 	}
@@ -275,22 +275,22 @@ func TestSnapshotCollectionsIntoErrorsReleaseOldAndPartialLeases(t *testing.T) {
 	}
 }
 
-func TestSnapshotCollectionsIntoCancellationPublishesNothing(t *testing.T) {
+func TestSnapshotTablesIntoCancellationPublishesNothing(t *testing.T) {
 	db := newTestDatabase(t, "a", "b")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
-	collections := []NamedCollection{
-		{Name: "a", Collection: a},
-		{Name: "b", Collection: b},
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
+	collections := []NamedTable{
+		{Name: "a", Table: a},
+		{Name: "b", Table: b},
 	}
 
 	var dst DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&dst, collections); err != nil {
+	if err := SnapshotTablesInto(&dst, collections); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := SnapshotCollectionsIntoContext(ctx, &dst, collections); !errors.Is(err, context.Canceled) {
+	if err := SnapshotTablesIntoContext(ctx, &dst, collections); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled capture = %v, want %v", err, context.Canceled)
 	}
 	if dst.Len() != 0 {
@@ -300,14 +300,14 @@ func TestSnapshotCollectionsIntoCancellationPublishesNothing(t *testing.T) {
 		t.Fatalf("pre-canceled rebind retained %d old leases", active)
 	}
 
-	order := []*Collection{a, b}
-	sortCollectionSnapshotOrder(order)
+	order := []*Table{a, b}
+	sortTableSnapshotOrder(order)
 	first, blocked := order[0], order[1]
 	blocked.writer.Lock()
 	ctx, cancel = context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- SnapshotCollectionsIntoContext(ctx, &dst, collections)
+		done <- SnapshotTablesIntoContext(ctx, &dst, collections)
 	}()
 
 	held := false
@@ -339,7 +339,7 @@ func TestSnapshotCollectionsIntoCancellationPublishesNothing(t *testing.T) {
 	first.writer.Unlock()
 
 	partialContext := &cancelAfterSnapshotLeaseContext{collection: a}
-	if err := SnapshotCollectionsIntoContext(partialContext, &dst, collections); !errors.Is(err, context.Canceled) {
+	if err := SnapshotTablesIntoContext(partialContext, &dst, collections); !errors.Is(err, context.Canceled) {
 		t.Fatalf("partial-lease cancellation = %v, want %v",
 			err, context.Canceled)
 	}
@@ -349,7 +349,7 @@ func TestSnapshotCollectionsIntoCancellationPublishesNothing(t *testing.T) {
 	if active := a.leases.Stats(a.Generation()).Active; active != 0 {
 		t.Fatalf("partial-lease cancellation leaked %d leases", active)
 	}
-	if err := SnapshotCollectionsInto(&dst, collections); err != nil {
+	if err := SnapshotTablesInto(&dst, collections); err != nil {
 		t.Fatalf("capture after cancellation failure: %v", err)
 	}
 	if err := dst.Close(); err != nil {
@@ -357,19 +357,19 @@ func TestSnapshotCollectionsIntoCancellationPublishesNothing(t *testing.T) {
 	}
 }
 
-func TestSnapshotCollectionsIntoPinsDroppedAndRecreatedIncarnations(t *testing.T) {
+func TestSnapshotTablesIntoPinsDroppedAndRecreatedIncarnations(t *testing.T) {
 	db := newTestDatabase(t, "docs")
-	old, _ := db.Collection("docs")
+	old, _ := db.Table("docs")
 	mustPut(t, old, "old", `{"incarnation":1}`)
 
 	var dst DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: old,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: old,
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	dropDone := make(chan error, 1)
-	go func() { dropDone <- db.DropCollection("docs") }()
+	go func() { dropDone <- db.DropTable("docs") }()
 	for {
 		select {
 		case err := <-dropDone:
@@ -386,7 +386,7 @@ func TestSnapshotCollectionsIntoPinsDroppedAndRecreatedIncarnations(t *testing.T
 	}
 
 dropped:
-	oldView, ok := dst.Collection("docs")
+	oldView, ok := dst.Table("docs")
 	if !ok || oldView == nil {
 		t.Fatal("old incarnation disappeared from captured catalog")
 	}
@@ -397,34 +397,34 @@ dropped:
 	if err := dst.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DropCollection("docs"); err != nil {
+	if err := db.DropTable("docs"); err != nil {
 		t.Fatalf("drop after release: %v", err)
 	}
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: old,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: old,
 	}}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("capture of dropped handle = %v, want %v", err, ErrClosed)
 	}
 	if dst.Len() != 0 {
 		t.Fatalf("capture of dropped handle published %d entries", dst.Len())
 	}
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: old,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: old,
 	}}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("repeated closed-reader failure = %v, want %v", err, ErrClosed)
 	}
-	recreated, err := db.CreateCollection("docs", testDatabaseOptions())
+	recreated, err := db.CreateTable("docs", testDatabaseOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustPut(t, recreated, "new", `{"incarnation":2}`)
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: recreated,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: recreated,
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	defer dst.Close()
-	newView, ok := dst.Collection("docs")
+	newView, ok := dst.Table("docs")
 	if !ok || newView == nil {
 		t.Fatal("recreated incarnation is absent")
 	}
@@ -440,14 +440,14 @@ dropped:
 func oldViewRaw(
 	dst DatabaseSnapshot, relation, key string,
 ) ([]byte, bool, error) {
-	view, ok := dst.Collection(relation)
+	view, ok := dst.Table(relation)
 	if !ok || view == nil {
 		return nil, false, ErrClosed
 	}
 	return view.AppendRaw(nil, []byte(key))
 }
 
-func TestSnapshotCollectionsIntoPinsIndexCatalogGeneration(t *testing.T) {
+func TestSnapshotTablesIntoPinsIndexCatalogGeneration(t *testing.T) {
 	options := testDatabaseOptions()
 	options.MaxBatchDocuments = 4
 	db, err := OpenDatabase(t.TempDir(), DatabaseOptions{Options: options})
@@ -455,15 +455,15 @@ func TestSnapshotCollectionsIntoPinsIndexCatalogGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustPut(t, docs, "one", `{"kind":"ready"}`)
 
 	var before DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&before, []NamedCollection{{
-		Name: "docs", Collection: docs,
+	if err := SnapshotTablesInto(&before, []NamedTable{{
+		Name: "docs", Table: docs,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -473,26 +473,26 @@ func TestSnapshotCollectionsIntoPinsIndexCatalogGeneration(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	oldView, _ := before.Collection("docs")
+	oldView, _ := before.Table("docs")
 	if indexes := oldView.AppendIndexes(nil); len(indexes) != 0 {
 		t.Fatalf("old capture saw future index catalog: %+v", indexes)
 	}
 
 	var after DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&after, []NamedCollection{{
-		Name: "docs", Collection: docs,
+	if err := SnapshotTablesInto(&after, []NamedTable{{
+		Name: "docs", Table: docs,
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	defer after.Close()
-	newView, _ := after.Collection("docs")
+	newView, _ := after.Table("docs")
 	indexes := newView.AppendIndexes(nil)
 	if len(indexes) != 1 || indexes[0].Name != "by_kind" {
 		t.Fatalf("new capture indexes = %+v", indexes)
 	}
 }
 
-func TestSnapshotCollectionsIntoConcurrentIndexRootPublication(t *testing.T) {
+func TestSnapshotTablesIntoConcurrentIndexRootPublication(t *testing.T) {
 	options := testDatabaseOptions()
 	options.MaxBatchDocuments = 4
 	db, err := OpenDatabase(t.TempDir(), DatabaseOptions{Options: options})
@@ -500,7 +500,7 @@ func TestSnapshotCollectionsIntoConcurrentIndexRootPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +508,7 @@ func TestSnapshotCollectionsIntoConcurrentIndexRootPublication(t *testing.T) {
 		mustPut(t, docs, fmt.Sprintf("k%03d", i),
 			fmt.Sprintf(`{"kind":"g%02d"}`, i%8))
 	}
-	catalog := []NamedCollection{{Name: "docs", Collection: docs}}
+	catalog := []NamedTable{{Name: "docs", Table: docs}}
 	buildDone := make(chan error, 1)
 	go func() {
 		_, buildErr := docs.CreateIndex(store.IndexDefinition{
@@ -521,10 +521,10 @@ func TestSnapshotCollectionsIntoConcurrentIndexRootPublication(t *testing.T) {
 	captures := 0
 	deadline := time.After(30 * time.Second)
 	for {
-		if err := SnapshotCollectionsInto(&capture, catalog); err != nil {
+		if err := SnapshotTablesInto(&capture, catalog); err != nil {
 			t.Fatal(err)
 		}
-		view, _ := capture.Collection("docs")
+		view, _ := capture.Table("docs")
 		indexes := view.AppendIndexes(nil)
 		if len(indexes) > 1 || (len(indexes) == 1 && indexes[0].Name != "by_kind") {
 			t.Fatalf("torn index catalog = %+v", indexes)
@@ -549,7 +549,7 @@ func TestSnapshotCollectionsIntoConcurrentIndexRootPublication(t *testing.T) {
 	}
 }
 
-func TestSnapshotCollectionsIntoConcurrentMutationAndCapture(t *testing.T) {
+func TestSnapshotTablesIntoConcurrentMutationAndCapture(t *testing.T) {
 	options := testDatabaseOptions()
 	options.Durability = DurabilityBufferedVisible
 	options.CheckpointStrength = CheckpointFilesystem
@@ -558,17 +558,17 @@ func TestSnapshotCollectionsIntoConcurrentMutationAndCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	a, err := db.CreateCollection("a", options)
+	a, err := db.CreateTable("a", options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := db.CreateCollection("b", options)
+	b, err := db.CreateTable("b", options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	collections := []NamedCollection{
-		{Name: "b", Collection: b},
-		{Name: "a", Collection: a},
+	collections := []NamedTable{
+		{Name: "b", Table: b},
+		{Name: "a", Table: a},
 	}
 
 	var writers sync.WaitGroup
@@ -591,7 +591,7 @@ func TestSnapshotCollectionsIntoConcurrentMutationAndCapture(t *testing.T) {
 
 	var capture DatabaseSnapshot
 	for range 40 {
-		if err := SnapshotCollectionsInto(&capture, collections); err != nil {
+		if err := SnapshotTablesInto(&capture, collections); err != nil {
 			t.Fatal(err)
 		}
 		if capture.Len() != 2 {
@@ -608,24 +608,24 @@ func TestSnapshotCollectionsIntoConcurrentMutationAndCapture(t *testing.T) {
 	}
 }
 
-func TestSnapshotCollectionsIntoWarmedLoopDoesNotAllocate(t *testing.T) {
+func TestSnapshotTablesIntoWarmedLoopDoesNotAllocate(t *testing.T) {
 	db := newTestDatabase(t, "a", "b", "c")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
-	c, _ := db.Collection("c")
-	collections := []NamedCollection{
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
+	c, _ := db.Table("c")
+	collections := []NamedTable{
 		{Name: "empty"},
-		{Name: "c", Collection: c},
-		{Name: "a", Collection: a},
-		{Name: "b", Collection: b},
+		{Name: "c", Table: c},
+		{Name: "a", Table: a},
+		{Name: "b", Table: b},
 	}
 
 	var dst DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&dst, collections); err != nil {
+	if err := SnapshotTablesInto(&dst, collections); err != nil {
 		t.Fatal(err)
 	}
 	allocations := testing.AllocsPerRun(1_000, func() {
-		if err := SnapshotCollectionsInto(&dst, collections); err != nil {
+		if err := SnapshotTablesInto(&dst, collections); err != nil {
 			panic(err)
 		}
 		if dst.Len() != len(collections) {
@@ -633,7 +633,7 @@ func TestSnapshotCollectionsIntoWarmedLoopDoesNotAllocate(t *testing.T) {
 		}
 	})
 	if allocations != 0 {
-		t.Fatalf("warmed SnapshotCollectionsInto allocated %.2f times, want 0",
+		t.Fatalf("warmed SnapshotTablesInto allocated %.2f times, want 0",
 			allocations)
 	}
 	if err := dst.Close(); err != nil {
@@ -666,10 +666,10 @@ func TestDurableDatabaseSnapshotIntoWarmedLoopDoesNotAllocate(t *testing.T) {
 
 func TestDatabaseSnapshotCloseRetainsAndReleaseDropsHighWaterStorage(t *testing.T) {
 	db := newTestDatabase(t, "docs")
-	docs, _ := db.Collection("docs")
+	docs, _ := db.Table("docs")
 	var dst DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: docs,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: docs,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -690,8 +690,8 @@ func TestDatabaseSnapshotCloseRetainsAndReleaseDropsHighWaterStorage(t *testing.
 		cap(retained.scanSpliceScratch) != 128 || cap(retained.maskGroups) != 8 {
 		t.Fatal("Close discarded reusable snapshot scan buffers")
 	}
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: docs,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: docs,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -712,8 +712,8 @@ func TestDatabaseSnapshotCloseRetainsAndReleaseDropsHighWaterStorage(t *testing.
 	if err := dst.Release(); err != nil {
 		t.Fatalf("idempotent Release: %v", err)
 	}
-	if err := SnapshotCollectionsInto(&dst, []NamedCollection{{
-		Name: "docs", Collection: docs,
+	if err := SnapshotTablesInto(&dst, []NamedTable{{
+		Name: "docs", Table: docs,
 	}}); err != nil {
 		t.Fatalf("capture after Release: %v", err)
 	}

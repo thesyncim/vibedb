@@ -254,7 +254,7 @@ func (s *Statement) ReturnsRows() bool {
 		s.Kind == KindMerge && s.Merge != nil && s.Merge.Returning != nil)
 }
 
-// Table answers the collection the statement reads or writes.
+// Table answers the table the statement reads or writes.
 func (s *Statement) Table() string {
 	switch s.Kind {
 	case KindInsert:
@@ -359,7 +359,7 @@ const (
 )
 
 type InsertStmt struct {
-	// Table is the collection written to.
+	// Table is the table written to.
 	Table string
 	// Alias is the explicit PostgreSQL-style target range name from
 	// INSERT INTO table AS alias. It is empty when the target was not aliased.
@@ -415,7 +415,7 @@ type InsertStmt struct {
 	Returning *SelectStmt
 	// Params is the number of '?' placeholders.
 	Params int
-	// Pos is the byte offset of the collection name.
+	// Pos is the byte offset of the table name.
 	Pos int
 }
 
@@ -469,7 +469,7 @@ type InsertRow struct {
 // document through Doc, or applies one or more declared top-level column
 // assignments. The two forms never mix.
 type UpdateStmt struct {
-	// Table is the collection written to.
+	// Table is the table written to.
 	Table string
 	// Alias is the explicit target range name, accepted as either AS alias or
 	// the PostgreSQL bare form. It is empty when the target was not aliased and,
@@ -503,7 +503,7 @@ type UpdateStmt struct {
 	Returning *SelectStmt
 	// Params is the number of '?' placeholders.
 	Params int
-	// Pos is the byte offset of the collection name.
+	// Pos is the byte offset of the table name.
 	Pos int
 	// SetPos is the byte offset of the assignment, for diagnostics.
 	SetPos int
@@ -526,7 +526,7 @@ type UpdateAssignment struct {
 
 // A DeleteStmt is one parsed DELETE.
 type DeleteStmt struct {
-	// Table is the collection written to.
+	// Table is the table written to.
 	Table string
 	// Filter is the equivalent SELECT whose surviving rows this statement
 	// deletes. See [UpdateStmt.Filter].
@@ -540,7 +540,7 @@ type DeleteStmt struct {
 	Returning *SelectStmt
 	// Params is the number of '?' placeholders.
 	Params int
-	// Pos is the byte offset of the collection name.
+	// Pos is the byte offset of the table name.
 	Pos int
 	// All records a DELETE written without a WHERE clause. It is a separate
 	// field rather than "Filter with a nil Where" so an executor cannot reach

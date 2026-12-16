@@ -98,7 +98,7 @@ func (s *Statement) optimizeLegacyTwoWayJoin(
 	}
 	leftRef := &s.tree.From[0]
 	rightRef := &s.tree.From[1]
-	if leftRef.Kind != sqlast.RelationCollection || rightRef.Kind != sqlast.RelationCollection ||
+	if leftRef.Kind != sqlast.RelationTable || rightRef.Kind != sqlast.RelationTable ||
 		rightRef.Join != sqlast.JoinInner || rightRef.On == nil ||
 		rightRef.On.Residual || rightRef.On.Using || len(rightRef.On.Keys) != 1 {
 		return nil
@@ -178,7 +178,7 @@ func (s *Statement) refreshLegacyJoinSpecs() {
 	s.cached = false
 	s.lowerErr = nil
 	if s.nested != nil {
-		s.nested.driving = s.resolveDrivingCollection()
+		s.nested.driving = s.resolveDrivingTable()
 	}
 	if scalar := s.scalarStatement(); scalar != nil {
 		for i := range scalar.deps {

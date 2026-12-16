@@ -20,7 +20,7 @@ func newSessionReleaseFixture(
 ) machineFixture {
 	t.Helper()
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) CollectionTarget {
+	openTable := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -37,13 +37,13 @@ func newSessionReleaseFixture(
 	}
 
 	systemDocuments := max(7, 3*int(retryWindow)+3, executionSessionReclaimFloor(retryWindow))
-	system := openCollection("system", durable.Options{
+	system := openTable("system", durable.Options{
 		OpaqueValues:      true,
 		MaxBatchDocuments: systemDocuments,
 		MaxDocumentBytes:  MaxStateEnvelopeBytes,
 	})
-	system = systemTargetOf(system.Collection)
-	user := openCollection("user", durable.Options{})
+	system = systemTargetOf(system.Table)
+	user := openTable("user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -58,16 +58,16 @@ func newSessionReleaseFixture(
 	bootstrap := testBootstrap()
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   txnDocuments,
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: txnDocuments,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: maxSessions,
 		RetryWindow: retryWindow,
 	}
 	machine, err := Open(
 		binding, bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log, options,
+		UserTable{Name: "docs", Target: user}, log, options,
 	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -109,7 +109,7 @@ func sessionRelease(retirement replication.Command) replication.Command {
 
 func rawSessionReleaseRow(
 	t testing.TB,
-	collection *durable.Collection,
+	collection *durable.Table,
 	key []byte,
 ) ([]byte, bool) {
 	t.Helper()
@@ -129,7 +129,7 @@ func assertSessionReleaseSlotsEpoch(
 	t.Helper()
 	digest := SessionKey(identity.AuthorityClass, identity.Tenant, identity.ClientID)
 	headerKey := SessionStorageKey(digest)
-	raw, found := rawSessionReleaseRow(t, fixture.system.Collection, headerKey[:])
+	raw, found := rawSessionReleaseRow(t, fixture.system.Table, headerKey[:])
 	if !found {
 		t.Fatal("session header is missing")
 	}
@@ -145,7 +145,7 @@ func assertSessionReleaseSlotsEpoch(
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, found := rawSessionReleaseRow(t, fixture.system.Collection, key[:])
+		raw, found := rawSessionReleaseRow(t, fixture.system.Table, key[:])
 		if !found {
 			t.Fatalf("session slot %d is missing", slot)
 		}
@@ -199,9 +199,9 @@ func TestSessionReleaseReclaimsCapacityAndFencesResurrection(t *testing.T) {
 		fixture.machine.state.SessionSlotCount != 0 ||
 		fixture.machine.state.SessionEpochHighWater != 2 ||
 		fixture.machine.state.AuthorityBindingCount != 0 ||
-		fixture.system.Collection.Len() != 1 {
+		fixture.system.Table.Len() != 1 {
 		t.Fatalf("release did not reclaim bounded image: state=%+v rows=%d",
-			fixture.machine.state, fixture.system.Collection.Len())
+			fixture.machine.state, fixture.system.Table.Len())
 	}
 
 	if err := fixture.machine.AdmitCommand(firstBytes); !errors.Is(err, ErrRetryRetired) {
@@ -215,9 +215,9 @@ func TestSessionReleaseReclaimsCapacityAndFencesResurrection(t *testing.T) {
 		t.Fatalf("committed old retry refusal = %+v, %v", publication, err)
 	}
 	if fixture.machine.state.SessionCount != 0 ||
-		fixture.machine.state.SessionSlotCount != 0 || fixture.system.Collection.Len() != 1 {
+		fixture.machine.state.SessionSlotCount != 0 || fixture.system.Table.Len() != 1 {
 		t.Fatalf("old retry recreated released image: state=%+v rows=%d",
-			fixture.machine.state, fixture.system.Collection.Len())
+			fixture.machine.state, fixture.system.Table.Len())
 	}
 
 	// The released identity left no binding, so the capacity serves another
@@ -265,10 +265,10 @@ func TestSessionReleaseExactRetryIsIdempotent(t *testing.T) {
 	if fixture.machine.state.SessionCount != 0 ||
 		fixture.machine.state.SessionSlotCount != 0 ||
 		fixture.machine.state.SessionEpochHighWater != 2 ||
-		fixture.system.Collection.Len() != 1 ||
+		fixture.system.Table.Len() != 1 ||
 		fixture.machine.Published().DataChainDigest != wantChain {
 		t.Fatalf("idempotent release changed durable postcondition: state=%+v rows=%d",
-			fixture.machine.state, fixture.system.Collection.Len())
+			fixture.machine.state, fixture.system.Table.Len())
 	}
 }
 
@@ -295,9 +295,9 @@ func TestSessionReleaseCannotDeleteActiveOrNewerSession(t *testing.T) {
 			t.Fatalf("active release lookup = %v, want ErrSessionActive", err)
 		}
 		if fixture.machine.state.SessionCount != 1 ||
-			fixture.machine.state.SessionSlotCount != 2 || fixture.system.Collection.Len() != 5 {
+			fixture.machine.state.SessionSlotCount != 2 || fixture.system.Table.Len() != 5 {
 			t.Fatalf("active session was deleted: state=%+v rows=%d",
-				fixture.machine.state, fixture.system.Collection.Len())
+				fixture.machine.state, fixture.system.Table.Len())
 		}
 	})
 
@@ -329,9 +329,9 @@ func TestSessionReleaseCannotDeleteActiveOrNewerSession(t *testing.T) {
 		if fixture.machine.state.SessionCount != 1 ||
 			fixture.machine.state.SessionSlotCount != 1 ||
 			fixture.machine.state.SessionEpochHighWater != 6 ||
-			fixture.system.Collection.Len() != 4 {
+			fixture.system.Table.Len() != 4 {
 			t.Fatalf("older release deleted newer image: state=%+v rows=%d",
-				fixture.machine.state, fixture.system.Collection.Len())
+				fixture.machine.state, fixture.system.Table.Len())
 		}
 	})
 }
@@ -348,7 +348,7 @@ func TestSessionReleaseConflictsPreserveRetiredImage(t *testing.T) {
 	assertSessionReleaseSlotsEpoch(t, fixture, retirement, 2)
 	digest := SessionKey(retirement.AuthorityClass, retirement.Tenant, retirement.ClientID)
 	headerKey := SessionStorageKey(digest)
-	wantHeader, found := rawSessionReleaseRow(t, fixture.system.Collection, headerKey[:])
+	wantHeader, found := rawSessionReleaseRow(t, fixture.system.Table, headerKey[:])
 	if !found {
 		t.Fatal("retired session header is missing")
 	}
@@ -375,12 +375,12 @@ func TestSessionReleaseConflictsPreserveRetiredImage(t *testing.T) {
 		t.Fatalf("committed retry-home conflict = %+v, %v", publication, err)
 	}
 
-	gotHeader, found := rawSessionReleaseRow(t, fixture.system.Collection, headerKey[:])
+	gotHeader, found := rawSessionReleaseRow(t, fixture.system.Table, headerKey[:])
 	if !found || !bytes.Equal(gotHeader, wantHeader) ||
 		fixture.machine.state.SessionCount != 1 ||
-		fixture.machine.state.SessionSlotCount != 3 || fixture.system.Collection.Len() != 6 {
+		fixture.machine.state.SessionSlotCount != 3 || fixture.system.Table.Len() != 6 {
 		t.Fatalf("release conflict changed retired image: state=%+v rows=%d",
-			fixture.machine.state, fixture.system.Collection.Len())
+			fixture.machine.state, fixture.system.Table.Len())
 	}
 	exactRelease := sessionRelease(retirement)
 	applySessionReleaseCommand(t, fixture.machine, 7, exactRelease)
@@ -403,7 +403,7 @@ func TestSessionReleaseReopensWithOnlyEpochFence(t *testing.T) {
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -411,9 +411,9 @@ func TestSessionReleaseReopensWithOnlyEpochFence(t *testing.T) {
 	}
 	if reopened.state.SessionCount != 0 || reopened.state.SessionSlotCount != 0 ||
 		reopened.state.SessionEpochHighWater != 2 || reopened.Applied() != 5 ||
-		fixture.system.Collection.Len() != 1 {
+		fixture.system.Table.Len() != 1 {
 		t.Fatalf("reopened release state = %+v rows=%d",
-			reopened.state, fixture.system.Collection.Len())
+			reopened.state, fixture.system.Table.Len())
 	}
 	if _, err := reopened.LookupCompletion(releaseBytes); !errors.Is(err, ErrSessionReleased) {
 		t.Fatalf("reopened release lookup = %v, want ErrSessionReleased", err)
@@ -473,7 +473,7 @@ func TestSessionReleaseFullRetryWindowIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		if err := batch.Put(stateKey, stateEnvelope); err != nil {
 			return err
 		}
@@ -522,16 +522,16 @@ func TestSessionReleaseFullRetryWindowIsBounded(t *testing.T) {
 
 	machine, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("open full retry ring: %v", err)
 	}
 	if machine.state.SessionSlotCount != MaxSessionRetryWindow ||
-		fixture.system.Collection.Len() != uint64(MaxSessionRetryWindow)+3 {
+		fixture.system.Table.Len() != uint64(MaxSessionRetryWindow)+3 {
 		t.Fatalf("full retry ring state=%+v rows=%d",
-			machine.state, fixture.system.Collection.Len())
+			machine.state, fixture.system.Table.Len())
 	}
 	fixture.machine = machine
 	assertSessionReleaseSlotsEpoch(t, fixture, retirement, retirement.ClientEpoch)
@@ -545,20 +545,20 @@ func TestSessionReleaseFullRetryWindowIsBounded(t *testing.T) {
 		t.Fatalf("full-window release = %+v, %v", publication, err)
 	}
 	if machine.state.SessionCount != 0 || machine.state.SessionSlotCount != 0 ||
-		machine.state.SessionEpochHighWater != retirement.ClientEpoch || fixture.system.Collection.Len() != 1 {
+		machine.state.SessionEpochHighWater != retirement.ClientEpoch || fixture.system.Table.Len() != 1 {
 		t.Fatalf("full-window release left rows: state=%+v rows=%d",
-			machine.state, fixture.system.Collection.Len())
+			machine.state, fixture.system.Table.Len())
 	}
 }
 
 func TestSessionReleaseCorruptOrMissingSlotDeletesNothing(t *testing.T) {
 	tests := []struct {
 		name   string
-		mutate func(testing.TB, *durable.Collection, []byte)
+		mutate func(testing.TB, *durable.Table, []byte)
 	}{
 		{
 			name: "corrupt",
-			mutate: func(t testing.TB, collection *durable.Collection, key []byte) {
+			mutate: func(t testing.TB, collection *durable.Table, key []byte) {
 				raw, found := rawSessionReleaseRow(t, collection, key)
 				if !found {
 					t.Fatal("slot to corrupt is missing")
@@ -573,7 +573,7 @@ func TestSessionReleaseCorruptOrMissingSlotDeletesNothing(t *testing.T) {
 		},
 		{
 			name: "missing",
-			mutate: func(t testing.TB, collection *durable.Collection, key []byte) {
+			mutate: func(t testing.TB, collection *durable.Table, key []byte) {
 				if deleted, err := collection.Delete(key); err != nil || !deleted {
 					t.Fatalf("delete slot = %v, %v", deleted, err)
 				}
@@ -599,7 +599,7 @@ func TestSessionReleaseCorruptOrMissingSlotDeletesNothing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			test.mutate(t, fixture.system.Collection, targetKey[:])
+			test.mutate(t, fixture.system.Table, targetKey[:])
 
 			headerKey := SessionStorageKey(digest)
 			retirementKey, err := SessionSlotStorageKey(digest, 1)
@@ -611,22 +611,22 @@ func TestSessionReleaseCorruptOrMissingSlotDeletesNothing(t *testing.T) {
 			beforeFound := make([]bool, len(keys))
 			for i := range keys {
 				beforeRows[i], beforeFound[i] = rawSessionReleaseRow(
-					t, fixture.system.Collection, keys[i],
+					t, fixture.system.Table, keys[i],
 				)
 			}
-			beforeLen := fixture.system.Collection.Len()
+			beforeLen := fixture.system.Table.Len()
 			beforeApplied := fixture.machine.Applied()
 			releaseBytes := encodeCommand(t, sessionRelease(retirement))
 			if _, err := fixture.machine.ApplyNormal(normalMeta(6), releaseBytes); !errors.Is(err, ErrSessionCorrupt) {
 				t.Fatalf("release corrupt image error = %v, want ErrSessionCorrupt", err)
 			}
 			if fixture.machine.Applied() != beforeApplied ||
-				fixture.system.Collection.Len() != beforeLen {
+				fixture.system.Table.Len() != beforeLen {
 				t.Fatalf("failed release changed publication: applied=%d rows=%d",
-					fixture.machine.Applied(), fixture.system.Collection.Len())
+					fixture.machine.Applied(), fixture.system.Table.Len())
 			}
 			for i := range keys {
-				after, found := rawSessionReleaseRow(t, fixture.system.Collection, keys[i])
+				after, found := rawSessionReleaseRow(t, fixture.system.Table, keys[i])
 				if found != beforeFound[i] || !bytes.Equal(after, beforeRows[i]) {
 					t.Fatalf("failed release changed row %x: found=%v want=%v",
 						keys[i], found, beforeFound[i])

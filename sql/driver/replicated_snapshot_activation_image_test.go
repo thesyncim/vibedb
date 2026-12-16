@@ -8,7 +8,7 @@ import (
 
 func TestReplicatedActivatedSnapshotImageAccountsForSeedStateRow(t *testing.T) {
 	seed := replicatedstate.SnapshotArtifactManifest{
-		Seeded: true, UserCollection: []byte("docs"), UserRows: 3,
+		Seeded: true, UserTable: []byte("docs"), UserRows: 3,
 		ImageDigest: [32]byte{1}, CaptureImageDigest: [32]byte{2},
 	}
 	current := seed.Clone()
@@ -28,7 +28,7 @@ func TestReplicatedActivatedSnapshotImageAccountsForSeedStateRow(t *testing.T) {
 		{"user image", func(m *replicatedstate.SnapshotArtifactManifest) { m.ImageDigest[0]++ }},
 		{"capture rows", func(m *replicatedstate.SnapshotArtifactManifest) { m.CaptureRows++ }},
 		{"capture image", func(m *replicatedstate.SnapshotArtifactManifest) { m.CaptureImageDigest[0]++ }},
-		{"name", func(m *replicatedstate.SnapshotArtifactManifest) { m.UserCollection = []byte("foreign") }},
+		{"name", func(m *replicatedstate.SnapshotArtifactManifest) { m.UserTable = []byte("foreign") }},
 		{"relation digest", func(m *replicatedstate.SnapshotArtifactManifest) { m.RelationManifestDigest[0]++ }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -56,11 +56,11 @@ func TestReplicatedActivatedSnapshotImageNonStreamedBundleLazyCapture(t *testing
 	emptyCapture := replicatedstate.EmptyCaptureImageDigest()
 	certified := replicatedstate.SnapshotArtifactManifest{
 		Bundle: true, RelationManifestDigest: [32]byte{9},
-		UserCollection: []byte("docs"), SystemRows: 1, UserRows: 2,
+		UserTable: []byte("docs"), SystemRows: 1, UserRows: 2,
 		ImageDigest: [32]byte{1},
 		Relations: []replicatedstate.SnapshotArtifactRelation{
-			{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: []byte("docs"), Rows: 1, ImageDigest: [32]byte{3}},
-			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: []byte("idx"), Rows: 1, ImageDigest: [32]byte{4}},
+			{Relation: 1, Kind: replicatedstate.RelationJSON, Table: []byte("docs"), Rows: 1, ImageDigest: [32]byte{3}},
+			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: []byte("idx"), Rows: 1, ImageDigest: [32]byte{4}},
 		},
 	}
 	current := certified.Clone()

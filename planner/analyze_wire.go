@@ -299,7 +299,7 @@ func UnmarshalPartitionAnalysis(data []byte) (*PartitionAnalysis, error) {
 }
 
 // MatchesDefinition lets a coordinator refuse a valid synopsis for the wrong
-// shard, generation, schema, or collection bounds before merging it.
+// shard, generation, schema, or table bounds before merging it.
 func (a *PartitionAnalysis) MatchesDefinition(generation uint64, table, partition string, paths []string, groups [][]string, opts AnalyzeOptions) bool {
 	if a == nil {
 		return false

@@ -164,68 +164,68 @@ func TestCompoundIndexPrefixAndRangeScansMatchFullScanAcrossLifecycle(t *testing
 			match func(int) bool
 		}{
 			{
-				name: "closed_[5,15]",
-				span: store.IndexRange{Lower: five, HasLower: true, LowerInclusive: true, Upper: fifteen, HasUpper: true, UpperInclusive: true},
+				name:  "closed_[5,15]",
+				span:  store.IndexRange{Lower: five, HasLower: true, LowerInclusive: true, Upper: fifteen, HasUpper: true, UpperInclusive: true},
 				match: func(s int) bool { return s >= 5 && s <= 15 },
 			},
 			{
-				name: "half_open_[5,15)",
-				span: store.IndexRange{Lower: five, HasLower: true, LowerInclusive: true, Upper: fifteen, HasUpper: true, UpperInclusive: false},
+				name:  "half_open_[5,15)",
+				span:  store.IndexRange{Lower: five, HasLower: true, LowerInclusive: true, Upper: fifteen, HasUpper: true, UpperInclusive: false},
 				match: func(s int) bool { return s >= 5 && s < 15 },
 			},
 			{
-				name: "half_open_(5,15]",
-				span: store.IndexRange{Lower: five, HasLower: true, LowerInclusive: false, Upper: fifteen, HasUpper: true, UpperInclusive: true},
+				name:  "half_open_(5,15]",
+				span:  store.IndexRange{Lower: five, HasLower: true, LowerInclusive: false, Upper: fifteen, HasUpper: true, UpperInclusive: true},
 				match: func(s int) bool { return s > 5 && s <= 15 },
 			},
 			{
-				name: "open_(5,15)",
-				span: store.IndexRange{Lower: five, HasLower: true, LowerInclusive: false, Upper: fifteen, HasUpper: true, UpperInclusive: false},
+				name:  "open_(5,15)",
+				span:  store.IndexRange{Lower: five, HasLower: true, LowerInclusive: false, Upper: fifteen, HasUpper: true, UpperInclusive: false},
 				match: func(s int) bool { return s > 5 && s < 15 },
 			},
 			{
-				name: "open_upper_>=15",
-				span: store.IndexRange{Lower: fifteen, HasLower: true, LowerInclusive: true},
+				name:  "open_upper_>=15",
+				span:  store.IndexRange{Lower: fifteen, HasLower: true, LowerInclusive: true},
 				match: func(s int) bool { return s >= 15 },
 			},
 			{
-				name: "open_upper_>15",
-				span: store.IndexRange{Lower: fifteen, HasLower: true, LowerInclusive: false},
+				name:  "open_upper_>15",
+				span:  store.IndexRange{Lower: fifteen, HasLower: true, LowerInclusive: false},
 				match: func(s int) bool { return s > 15 },
 			},
 			{
-				name: "open_lower_<=10",
-				span: store.IndexRange{Upper: ten, HasUpper: true, UpperInclusive: true},
+				name:  "open_lower_<=10",
+				span:  store.IndexRange{Upper: ten, HasUpper: true, UpperInclusive: true},
 				match: func(s int) bool { return s <= 10 },
 			},
 			{
-				name: "open_lower_<10",
-				span: store.IndexRange{Upper: ten, HasUpper: true, UpperInclusive: false},
+				name:  "open_lower_<10",
+				span:  store.IndexRange{Upper: ten, HasUpper: true, UpperInclusive: false},
 				match: func(s int) bool { return s < 10 },
 			},
 			{
-				name: "singleton_[10,10]",
-				span: store.IndexRange{Lower: ten, HasLower: true, LowerInclusive: true, Upper: ten, HasUpper: true, UpperInclusive: true},
+				name:  "singleton_[10,10]",
+				span:  store.IndexRange{Lower: ten, HasLower: true, LowerInclusive: true, Upper: ten, HasUpper: true, UpperInclusive: true},
 				match: func(s int) bool { return s == 10 },
 			},
 			{
-				name: "empty_(10,10]",
-				span: store.IndexRange{Lower: ten, HasLower: true, LowerInclusive: false, Upper: ten, HasUpper: true, UpperInclusive: true},
+				name:  "empty_(10,10]",
+				span:  store.IndexRange{Lower: ten, HasLower: true, LowerInclusive: false, Upper: ten, HasUpper: true, UpperInclusive: true},
 				match: func(s int) bool { return false },
 			},
 			{
-				name: "empty_[10,10)",
-				span: store.IndexRange{Lower: ten, HasLower: true, LowerInclusive: true, Upper: ten, HasUpper: true, UpperInclusive: false},
+				name:  "empty_[10,10)",
+				span:  store.IndexRange{Lower: ten, HasLower: true, LowerInclusive: true, Upper: ten, HasUpper: true, UpperInclusive: false},
 				match: func(s int) bool { return false },
 			},
 			{
-				name: "inverted_[15,5]",
-				span: store.IndexRange{Lower: fifteen, HasLower: true, LowerInclusive: true, Upper: five, HasUpper: true, UpperInclusive: true},
+				name:  "inverted_[15,5]",
+				span:  store.IndexRange{Lower: fifteen, HasLower: true, LowerInclusive: true, Upper: five, HasUpper: true, UpperInclusive: true},
 				match: func(s int) bool { return false },
 			},
 			{
-				name: "high_overlay_>=100",
-				span: store.IndexRange{Lower: hundred, HasLower: true, LowerInclusive: true},
+				name:  "high_overlay_>=100",
+				span:  store.IndexRange{Lower: hundred, HasLower: true, LowerInclusive: true},
 				match: func(s int) bool { return s >= 100 },
 			},
 		}
@@ -1090,7 +1090,7 @@ func TestCompoundIndexPrefixRangeEdgeCasesMixedTypesAndSingleColCompat(t *testin
 	}
 	defer collection.Close()
 
-	// Empty collection must return bounded=true, 0 masks for prefix, full-arity prefix, and range.
+	// Empty table must return bounded=true, 0 masks for prefix, full-arity prefix, and range.
 	emptySnap, err := collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -1098,16 +1098,16 @@ func TestCompoundIndexPrefixRangeEdgeCasesMixedTypesAndSingleColCompat(t *testin
 	aStr := compoundNeedle(t, `"a"`)
 	zero := compoundNeedle(t, "0")
 	if out, bounded, err := emptySnap.AppendIndexPrefixCandidateMasksInto(nil, nil, "pair_ab", aStr); err != nil || !bounded || len(out) != 0 {
-		t.Fatalf("empty collection prefix = (%v,%v,%v), want (nil,true,nil)", out, bounded, err)
+		t.Fatalf("empty table prefix = (%v,%v,%v), want (nil,true,nil)", out, bounded, err)
 	}
 	if out, bounded, err := emptySnap.AppendIndexPrefixCandidateMasksInto(nil, nil, "pair_ab", aStr, zero); err != nil || !bounded || len(out) != 0 {
-		t.Fatalf("empty collection full prefix = (%v,%v,%v), want (nil,true,nil)", out, bounded, err)
+		t.Fatalf("empty table full prefix = (%v,%v,%v), want (nil,true,nil)", out, bounded, err)
 	}
 	if out, bounded, err := emptySnap.AppendIndexPrefixRangeCandidateMasksInto(
 		nil, nil, "pair_ab", []vibejson.Index{aStr},
 		store.IndexRange{Lower: zero, HasLower: true, LowerInclusive: true},
 	); err != nil || !bounded || len(out) != 0 {
-		t.Fatalf("empty collection prefix-range = (%v,%v,%v), want (nil,true,nil)", out, bounded, err)
+		t.Fatalf("empty table prefix-range = (%v,%v,%v), want (nil,true,nil)", out, bounded, err)
 	}
 	// Closed snapshot must return ErrClosed.
 	if err := emptySnap.Close(); err != nil {
@@ -1415,7 +1415,9 @@ func TestCompoundIndexTruncatedPrefixUniqueLifecycleVerifyAndZeroAlloc(t *testin
 	for _, run := range []func(){
 		func() { masks, _, _ = snap3.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, "idx_ab", us) },
 		func() { masks, _, _ = snap3.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, "idx_abc", us, active) },
-		func() { masks, _, _ = snap3.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, "idx_abcd", us, active, ten) },
+		func() {
+			masks, _, _ = snap3.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, "idx_abcd", us, active, ten)
+		},
 		func() {
 			masks, _, _ = snap3.AppendIndexPrefixRangeCandidateMasksInto(masks[:0], &ws, "idx_abc", []vibejson.Index{us, active}, gtSpan)
 		},

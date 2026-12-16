@@ -16,14 +16,14 @@ import (
 
 // shouldSwapLegacyTinJoin reports whether a 2-table physical INNER JOIN has
 // its ==> predicate on From[1] (and none on From[0]), so swapping From[1] to
-// be the driving collection puts ==> on the driving WHERE where SCORE() and
+// be the driving table puts ==> on the driving WHERE where SCORE() and
 // direct durable TIN pushdown can evaluate it cleanly.
 func shouldSwapLegacyTinJoin(tree *sqlast.SelectStmt) bool {
 	if tree == nil || len(tree.From) != 2 || tree.Where == nil {
 		return false
 	}
 	leftRef, rightRef := &tree.From[0], &tree.From[1]
-	if leftRef.Kind != sqlast.RelationCollection || rightRef.Kind != sqlast.RelationCollection ||
+	if leftRef.Kind != sqlast.RelationTable || rightRef.Kind != sqlast.RelationTable ||
 		rightRef.Join != sqlast.JoinInner || rightRef.On == nil ||
 		rightRef.On.Residual || rightRef.On.Using || len(rightRef.On.Keys) != 1 {
 		return false
@@ -81,7 +81,7 @@ func selectSupportsDirectFileTinJoin(tree *sqlast.SelectStmt, swapLegacyJoin boo
 	if tree == nil || len(tree.From) != 2 || tree.Set != nil || tree.Where == nil {
 		return false
 	}
-	if tree.From[0].Kind != sqlast.RelationCollection || tree.From[1].Kind != sqlast.RelationCollection {
+	if tree.From[0].Kind != sqlast.RelationTable || tree.From[1].Kind != sqlast.RelationTable {
 		return false
 	}
 	if tree.Distinct || tree.Having != nil || len(tree.GroupBy) != 0 {
@@ -145,25 +145,25 @@ type fileTinJoinInner struct {
 	matches []store.Location
 
 	// Pre-bound inner scan callback state to avoid per-execution closure allocs.
-	onInnerRow      func([]byte, []byte) error
-	curJoin         *planJoin
-	curWork         *Workspace
-	curNeedKeys     bool
-	curBaseCols     int
-	curObserveDom   bool
+	onInnerRow    func([]byte, []byte) error
+	curJoin       *planJoin
+	curWork       *Workspace
+	curNeedKeys   bool
+	curBaseCols   int
+	curObserveDom bool
 
 	// Outer scan batch buffers for the non-Top-K / small-table fallback path.
-	outerData       []byte
-	outerEnds       []int
-	outerOverflow   []byte
-	outerDocs       store.Segment
-	scoreStats      tin.ScoreStats
-	scoreScratch    tin.TextScratch
-	orderKeys       []scalar
-	orderArena      byteSlabArena
-	orderPerm       []int
-	reorderScratch  []Cell
-	reorderScores   []float64
+	outerData      []byte
+	outerEnds      []int
+	outerOverflow  []byte
+	outerDocs      store.Segment
+	scoreStats     tin.ScoreStats
+	scoreScratch   tin.TextScratch
+	orderKeys      []scalar
+	orderArena     byteSlabArena
+	orderPerm      []int
+	reorderScratch []Cell
+	reorderScores  []float64
 }
 
 func (t *fileTinScratch) tinJoinInner() *fileTinJoinInner {
@@ -533,16 +533,16 @@ func (p *plan) runFileTinJoined(
 		return fmt.Errorf("query: durable TIN join requires a single fan-out join clause")
 	}
 	j := &p.joins[0]
-	innerSnap, ok := catalog.Collection(j.collection)
+	innerSnap, ok := catalog.Table(j.collection)
 	if !ok {
 		return fmt.Errorf(
-			"query: join: collection %q is not in the database snapshot",
+			"query: join: table %q is not in the database snapshot",
 			j.collection,
 		)
 	}
 	if innerSnap == nil {
 		return fmt.Errorf(
-			"query: join: collection %q has no durable snapshot",
+			"query: join: table %q has no durable snapshot",
 			j.collection,
 		)
 	}

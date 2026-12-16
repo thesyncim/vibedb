@@ -9,7 +9,7 @@ import (
 )
 
 func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	if _, err := c.CreateIndex(IndexDefinition{
 		Name: "body_tin", Paths: []string{"/body"}, Kind: IndexTin,
 	}); err != nil {
@@ -140,14 +140,14 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	}
 }
 
-// Given two tin indexes on one heap collection, when random inserts,
+// Given two tin indexes on one heap table, when random inserts,
 // updates, deletes, and non-string values interleave, then every snapshot's
 // incremental index matches a fresh full build of the same state across
 // every operator family: ASTs (expansions included), match sets, and every
 // top-K cut bit for bit (slot DocIDs are stable, so ties compare strictly),
 // and older snapshots stay exact after newer ones exist.
 func TestHeapTinIncrementalRandomizedMultiIndexParity(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	for _, def := range []IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: IndexTin},
 		{Name: "title_tin", Paths: []string{"/title"}, Kind: IndexTin},

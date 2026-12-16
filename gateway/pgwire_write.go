@@ -641,7 +641,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 		return err
 	}
 	var db store.Database
-	col, err := db.CreateCollection(p.table, store.Options{})
+	col, err := db.CreateTable(p.table, store.Options{})
 	if err != nil {
 		return err
 	}

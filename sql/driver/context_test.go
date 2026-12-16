@@ -309,7 +309,7 @@ func TestBeginTxCancellationReleasesPartiallyCapturedSnapshots(t *testing.T) {
 		t.Fatal("canceled BeginTx was installed on the connection")
 	}
 
-	// Collection.Close reports outstanding snapshot leases. A clean connection
+	// Table.Close reports outstanding snapshot leases. A clean connection
 	// close therefore proves the partially built transaction released the
 	// snapshot it captured before observing cancellation.
 	if err := connection.Close(); err != nil {

@@ -482,7 +482,7 @@ func operandCanonicalJSON(op sqlast.Operand, args []any) (string, bool) {
 	return "", false
 }
 
-// coordinatorCountTableRefs counts every physical collection reference across
+// coordinatorCountTableRefs counts every physical table reference across
 // the entire SelectStmt graph, including nested subqueries in WHERE, HAVING,
 // SELECT scalar/window/FILTER expressions, JOIN ON, ORDER BY, GROUP BY scalars,
 // CTEs, derived tables, and UNION/set branches.
@@ -535,7 +535,7 @@ func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 		walkSelect(e.First)
 		if e.Table != nil {
 			ref := e.Table.Ref
-			if ref.Kind == sqlast.RelationCollection {
+			if ref.Kind == sqlast.RelationTable {
 				counts[ref.Name]++
 			} else {
 				walkSelect(ref.Query)
@@ -560,7 +560,7 @@ func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 			return
 		}
 		for _, ref := range s.From {
-			if ref.Kind == sqlast.RelationCollection {
+			if ref.Kind == sqlast.RelationTable {
 				counts[ref.Name]++
 			} else {
 				walkSelect(ref.Query)
@@ -615,7 +615,7 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 	nullable := make([]bool, len(stmt.From))
 	hasRightOrFull := false
 	for i, ref := range stmt.From {
-		if ref.Kind != sqlast.RelationCollection || ref.Query != nil {
+		if ref.Kind != sqlast.RelationTable || ref.Query != nil {
 			return nil, nil
 		}
 		if i > 0 {
@@ -1132,7 +1132,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			return
 		}
 		ref := stmt.From[source]
-		if ref.Kind == sqlast.RelationCollection {
+		if ref.Kind == sqlast.RelationTable {
 			ensureTable(ref.Name)
 			wildcardTable[ref.Name] = true
 			return
@@ -1148,9 +1148,9 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			return
 		}
 		ref := stmt.From[source]
-		if ref.Kind != sqlast.RelationCollection {
+		if ref.Kind != sqlast.RelationTable {
 			// Derived tables and CTEs are walked independently; any column they
-			// expose is already recorded against the base collections they read.
+			// expose is already recorded against the base tables they read.
 			return
 		}
 		cols := ensureTable(ref.Name)
@@ -1186,7 +1186,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 		case sqlast.SetSelectExpr:
 			walkSelect(e.Select, ancestors, extraCorr, false)
 		case sqlast.SetValuesExpr:
-			// Literal VALUES rows read no base collections.
+			// Literal VALUES rows read no base tables.
 		case sqlast.SetTableExpr:
 			if e.Table == nil {
 				failClosed = true
@@ -1194,7 +1194,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			}
 			ref := e.Table.Ref
 			switch ref.Kind {
-			case sqlast.RelationCollection:
+			case sqlast.RelationTable:
 				ensureTable(ref.Name)
 				wildcardTable[ref.Name] = true
 			case sqlast.RelationCTE:
@@ -1421,7 +1421,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 
 		for i, ref := range s.From {
 			switch ref.Kind {
-			case sqlast.RelationCollection:
+			case sqlast.RelationTable:
 				ensureTable(ref.Name)
 			case sqlast.RelationCTE:
 				walkCTE(ref.Query)

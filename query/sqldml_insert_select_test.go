@@ -18,8 +18,8 @@ func TestPrepareDMLCompilesInsertSelectSeparately(t *testing.T) {
 	if source == nil || source == dml.filter {
 		t.Fatalf("source=%p filter=%p", source, dml.filter)
 	}
-	if source.Collection() != "src" || source.NumParams() != 1 {
-		t.Fatalf("source collection=%q params=%d", source.Collection(), source.NumParams())
+	if source.Table() != "src" || source.NumParams() != 1 {
+		t.Fatalf("source collection=%q params=%d", source.Table(), source.NumParams())
 	}
 	if dml.NumParams() != 1 || dml.Tree().Insert.Returning == nil {
 		t.Fatalf("DML params=%d returning=%p", dml.NumParams(), dml.Tree().Insert.Returning)

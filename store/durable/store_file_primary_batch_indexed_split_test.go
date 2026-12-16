@@ -35,7 +35,7 @@ var indexedSplitKinds = []indexedSplitKind{
 
 func indexedSplitOptions(kind indexedSplitKind) Options {
 	options := Options{
-		Collection:    store.Options{ChunkDocuments: 64},
+		Table:         store.Options{ChunkDocuments: 64},
 		Backend:       BackendPortable,
 		ResidentBytes: 64 << 20,
 		Durability:    DurabilityBufferedVisible,
@@ -96,9 +96,9 @@ func indexedSplitIDs(order string, rows, universe int, seed int64) []int {
 	return ids[:rows]
 }
 
-func createIndexedSplitCollection(
+func createIndexedSplitTable(
 	t testing.TB, options Options,
-) (*Collection, *os.File) {
+) (*Table, *os.File) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "indexed-split.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
@@ -116,7 +116,7 @@ func createIndexedSplitCollection(
 // putIndexedSplitBatch writes ids as one Update and records them in ref only
 // when the batch is acknowledged.
 func putIndexedSplitBatch(
-	collection *Collection, ids []int, ref map[string]string,
+	collection *Table, ids []int, ref map[string]string,
 ) error {
 	if err := collection.Update(func(batch *WriteBatch) error {
 		for _, id := range ids {
@@ -157,7 +157,7 @@ func indexedSplitExpected(
 // reads the live overlay window without folding it; otherwise the ordinary
 // Snapshot folds first.
 func assertIndexedSplitExact(
-	t testing.TB, collection *Collection, ref map[string]string,
+	t testing.TB, collection *Table, ref map[string]string,
 	mid bool, when string,
 ) {
 	t.Helper()
@@ -180,14 +180,14 @@ func assertIndexedSplitExact(
 	}
 }
 
-// assertIndexedSplitState proves the collection holds exactly ref and that
+// assertIndexedSplitState proves the table holds exactly ref and that
 // every declared index answers exactly the reference result.
 func assertIndexedSplitState(
-	t testing.TB, collection *Collection, kind indexedSplitKind,
+	t testing.TB, collection *Table, kind indexedSplitKind,
 	ref map[string]string, when string,
 ) {
 	t.Helper()
-	if got := snapshotCollectionContent(t.(*testing.T), collection); !mapsEqual(got, ref) {
+	if got := snapshotTableContent(t.(*testing.T), collection); !mapsEqual(got, ref) {
 		differ := 0
 		for key, value := range ref {
 			if stored, found := got[key]; !found || stored != value {
@@ -230,12 +230,12 @@ func assertIndexedSplitState(
 	}
 }
 
-// assertIndexedSplitDurable folds the collection, proves the folded exact
+// assertIndexedSplitDurable folds the table, proves the folded exact
 // index is byte-identical to a from-scratch rebuild of the published graph,
 // then closes it, verifies the file offline, and proves a reopen serves the
 // same reference state.
 func assertIndexedSplitDurable(
-	t *testing.T, collection *Collection, file *os.File,
+	t *testing.T, collection *Table, file *os.File,
 	options Options, kind indexedSplitKind, ref map[string]string,
 ) {
 	t.Helper()
@@ -291,7 +291,7 @@ func TestPrimaryBatchIndexedLeafSplit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const rows = 320
 			options := indexedSplitOptions(kind)
-			collection, file := createIndexedSplitCollection(t, options)
+			collection, file := createIndexedSplitTable(t, options)
 			closed := false
 			defer func() {
 				if !closed {
@@ -349,7 +349,7 @@ func indexedSplitSampled() bool {
 //   - 64: the default batch bound, which gives the widest K-way cut.
 var indexedSplitBoundaryBatches = []int{1, 2, 31, 32, 33, 64}
 
-// TestPrimaryBatchIndexedSplitProperty grows indexed collections well past
+// TestPrimaryBatchIndexedSplitProperty grows indexed tables well past
 // several leaves for every batch size up to the default batch bound, in each
 // key order and for each index family, and requires the reference content,
 // exact reference answers from every index, a folded exact index equal to a
@@ -409,7 +409,7 @@ func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 						rows := lane.rows
 						options := indexedSplitOptions(kind)
 						lane.configure(&options)
-						collection, file := createIndexedSplitCollection(t, options)
+						collection, file := createIndexedSplitTable(t, options)
 						closed := false
 						defer func() {
 							if !closed {

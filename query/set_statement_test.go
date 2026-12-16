@@ -15,9 +15,9 @@ func setStatementDatabase(t testing.TB) *store.Database {
 	db := &store.Database{}
 	put := func(name string, docs ...string) {
 		t.Helper()
-		collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+		collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 		if err != nil {
-			t.Fatalf("CreateCollection(%q): %v", name, err)
+			t.Fatalf("CreateTable(%q): %v", name, err)
 		}
 		for row, doc := range docs {
 			if _, err := collection.Put(
@@ -185,7 +185,7 @@ func TestSetStatementAllModesMatchDirectTreeAndStableOrder(t *testing.T) {
 			var parent Exec
 			cursor := runSetStatementRuntime(
 				t, &runtime, &parent,
-				FromDatabase(catalog, left.Collection()), args,
+				FromDatabase(catalog, left.Table()), args,
 			)
 			got := setStatementCursorJSON(cursor)
 			if !reflect.DeepEqual(got, test.want) {
@@ -201,10 +201,10 @@ func TestSetStatementAllModesMatchDirectTreeAndStableOrder(t *testing.T) {
 
 			directProgram := &setTreeTestProgram{sources: []SetTreeSource{
 				statementSetTreeSource(
-					t, left, FromDatabase(catalog, left.Collection()), args[1:2],
+					t, left, FromDatabase(catalog, left.Table()), args[1:2],
 				),
 				statementSetTreeSource(
-					t, right, FromDatabase(catalog, right.Collection()), args[0:1],
+					t, right, FromDatabase(catalog, right.Table()), args[0:1],
 				),
 			}}
 			var direct SetTreeExecutor
@@ -264,7 +264,7 @@ func TestSetStatementArbitraryChainReusesPreparedRunnerWithDistinctParamBase(t *
 	var parent Exec
 	got := setStatementCursorJSON(runSetStatementRuntime(
 		t, &runtime, &parent,
-		FromDatabase(db.Snapshot(), left.Collection()),
+		FromDatabase(db.Snapshot(), left.Table()),
 		[]any{int64(1), int64(4), int64(2)},
 	))
 	if want := []string{"1", "4", "3"}; !reflect.DeepEqual(got, want) {
@@ -284,25 +284,25 @@ func TestSetStatementUsesOneSnapshotAndFreshPreparedArguments(t *testing.T) {
 	}
 	defer runtime.Release()
 	old := db.Snapshot()
-	leftCollection, _ := db.Collection("set_left")
-	rightCollection, _ := db.Collection("set_right")
-	if _, err := leftCollection.Put("set_left-new", []byte(`{"v":8,"tag":"new-left"}`)); err != nil {
+	leftTable, _ := db.Table("set_left")
+	rightTable, _ := db.Table("set_right")
+	if _, err := leftTable.Put("set_left-new", []byte(`{"v":8,"tag":"new-left"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rightCollection.Put("set_right-new", []byte(`{"v":9,"tag":"new-right"}`)); err != nil {
+	if _, err := rightTable.Put("set_right-new", []byte(`{"v":9,"tag":"new-right"}`)); err != nil {
 		t.Fatal(err)
 	}
 
 	var parent Exec
 	oldRows := setStatementCursorJSON(runSetStatementRuntime(
-		t, &runtime, &parent, FromDatabase(old, left.Collection()),
+		t, &runtime, &parent, FromDatabase(old, left.Table()),
 		[]any{int64(4), int64(4)},
 	))
 	if !reflect.DeepEqual(oldRows, []string{"4", "2", "2", "3", "4"}) {
 		t.Fatalf("old coherent snapshot rows = %v", oldRows)
 	}
 	newRows := setStatementCursorJSON(runSetStatementRuntime(
-		t, &runtime, &parent, FromDatabase(db.Snapshot(), left.Collection()),
+		t, &runtime, &parent, FromDatabase(db.Snapshot(), left.Table()),
 		[]any{int64(8), int64(9)},
 	))
 	if !reflect.DeepEqual(newRows, []string{"8", "2", "2", "3", "4", "9"}) {
@@ -313,16 +313,16 @@ func TestSetStatementUsesOneSnapshotAndFreshPreparedArguments(t *testing.T) {
 	}
 }
 
-func TestSetStatementLeafSourcePreservesSameCollectionTransactionOverlay(t *testing.T) {
+func TestSetStatementLeafSourcePreservesSameTableTransactionOverlay(t *testing.T) {
 	holder := NewFileOverlaySource(nil)
 	source := FromFileOverlay(nil, &holder)
 	got, err := setStatementLeafSource(source, "docs", "docs")
 	if err != nil || got.kind != source.kind || got.payload != source.payload ||
 		got.file != source.file {
-		t.Fatalf("same-collection overlay source changed: got=%+v err=%v", got, err)
+		t.Fatalf("same-table overlay source changed: got=%+v err=%v", got, err)
 	}
 	if _, err := setStatementLeafSource(source, "docs", "other"); err == nil {
-		t.Fatal("cross-collection overlay was accepted without a coherent catalog")
+		t.Fatal("cross-table overlay was accepted without a coherent catalog")
 	}
 }
 
@@ -361,7 +361,7 @@ func TestSetStatementFirstOperandOwnsDuplicateNamesAndSchema(t *testing.T) {
 	var parent Exec
 	runSetStatementRuntime(
 		t, &runtime, &parent,
-		FromDatabase(setStatementDatabase(t).Snapshot(), first.Collection()), nil,
+		FromDatabase(setStatementDatabase(t).Snapshot(), first.Table()), nil,
 	)
 	if parent.Result.Columns[0].Header != "id" || parent.Result.Columns[1].Header != "id" {
 		t.Fatalf("duplicate Result headers = %+v", parent.Result.Columns)
@@ -403,7 +403,7 @@ func TestSetStatementSharedIntermediateLimitIsExactAndRollsBack(t *testing.T) {
 	}
 	defer runtime.Release()
 	args := []any{int64(1), int64(4)}
-	source := FromDatabase(db.Snapshot(), left.Collection())
+	source := FromDatabase(db.Snapshot(), left.Table())
 	const prior int64 = 37
 
 	run := func(limit int64) (*Exec, *statementFrame, error) {
@@ -458,7 +458,7 @@ func TestSetStatementResultBudgetRejectsBeforePublicationAndRecovers(t *testing.
 	}
 	defer runtime.Release()
 	args := []any{int64(1), int64(4)}
-	source := FromDatabase(db.Snapshot(), left.Collection())
+	source := FromDatabase(db.Snapshot(), left.Table())
 	var parent Exec
 	parent.Options.ResultRows = 7
 	var frame statementFrame
@@ -496,7 +496,7 @@ type setStatementErrorRunner struct {
 
 func (r *setStatementErrorRunner) Columns() []string { return r.names }
 func (r *setStatementErrorRunner) NumParams() int    { return 0 }
-func (r *setStatementErrorRunner) Collection() string {
+func (r *setStatementErrorRunner) Table() string {
 	return r.collection
 }
 func (r *setStatementErrorRunner) AppendSchema(dst []OutputColumn) []OutputColumn {
@@ -523,7 +523,7 @@ type setStatementExtraColumnRunner struct {
 
 func (r *setStatementExtraColumnRunner) Columns() []string { return r.names }
 func (r *setStatementExtraColumnRunner) NumParams() int    { return 0 }
-func (r *setStatementExtraColumnRunner) Collection() string {
+func (r *setStatementExtraColumnRunner) Table() string {
 	return r.collection
 }
 func (r *setStatementExtraColumnRunner) AppendSchema(dst []OutputColumn) []OutputColumn {
@@ -581,7 +581,7 @@ func TestSetStatementRejectsExtraPhysicalLeafColumnsBeforePublication(t *testing
 	defer left.Release()
 	defer right.Release()
 	extra := &setStatementExtraColumnRunner{
-		names: []string{"second_value"}, collection: right.Collection(),
+		names: []string{"second_value"}, collection: right.Table(),
 	}
 	descriptor := prepareBinarySetStatement(
 		t, left, extra, SetTreeUnionAll, 0, 1, 1,
@@ -600,7 +600,7 @@ func TestSetStatementRejectsExtraPhysicalLeafColumnsBeforePublication(t *testing
 	}
 	frame.args = args
 	_, err := runtime.runIntoFrame(
-		&parent, FromDatabase(db.Snapshot(), left.Collection()), args, &frame,
+		&parent, FromDatabase(db.Snapshot(), left.Table()), args, &frame,
 	)
 	var arity *SetTreeArityError
 	if !errors.As(err, &arity) || arity.Left != 1 || arity.Right != 2 {
@@ -637,7 +637,7 @@ func TestSetStatementRejectsExtraPhysicalLeafColumnsBeforePublication(t *testing
 	}
 	frame.args = args
 	cursor, err := runtime.runIntoFrame(
-		&parent, FromDatabase(db.Snapshot(), left.Collection()), args, &frame,
+		&parent, FromDatabase(db.Snapshot(), left.Table()), args, &frame,
 	)
 	if err != nil || len(setStatementCursorJSON(cursor)) != 8 ||
 		frame.intermediate.used != 0 {
@@ -653,7 +653,7 @@ func TestSetStatementExactLeafErrorCancellationRecoveryAndNoPartialResult(t *tes
 	defer right.Release()
 	sentinel := errors.New("leaf failed exactly")
 	failing := &setStatementErrorRunner{
-		names: []string{"second_value"}, collection: right.Collection(), err: sentinel,
+		names: []string{"second_value"}, collection: right.Table(), err: sentinel,
 	}
 	descriptor := prepareBinarySetStatement(t, left, failing, SetTreeUnionAll, 0, 0, 1)
 	var runtime setStatementRuntime
@@ -668,7 +668,7 @@ func TestSetStatementExactLeafErrorCancellationRecoveryAndNoPartialResult(t *tes
 	args := []any{int64(1)}
 	frame.args = args
 	_, err := runtime.runIntoFrame(
-		&parent, FromDatabase(db.Snapshot(), left.Collection()), args, &frame,
+		&parent, FromDatabase(db.Snapshot(), left.Table()), args, &frame,
 	)
 	if err != sentinel {
 		t.Fatalf("leaf error = %T %v, want exact sentinel", err, err)
@@ -693,7 +693,7 @@ func TestSetStatementExactLeafErrorCancellationRecoveryAndNoPartialResult(t *tes
 	}
 	frame.args = args
 	_, err = runtime.runIntoFrame(
-		&parent, FromDatabase(db.Snapshot(), left.Collection()), args, &frame,
+		&parent, FromDatabase(db.Snapshot(), left.Table()), args, &frame,
 	)
 	if !errors.Is(err, ErrCanceled) || parent.Result.RowCount != 0 ||
 		frame.intermediate.used != 0 {
@@ -707,7 +707,7 @@ func TestSetStatementExactLeafErrorCancellationRecoveryAndNoPartialResult(t *tes
 	}
 	frame.args = args
 	cursor, err := runtime.runIntoFrame(
-		&parent, FromDatabase(db.Snapshot(), left.Collection()), args, &frame,
+		&parent, FromDatabase(db.Snapshot(), left.Table()), args, &frame,
 	)
 	if err != nil || len(setStatementCursorJSON(cursor)) != 8 || frame.intermediate.used != 0 {
 		t.Fatalf("recovery = rows %d bytes %d err %v",
@@ -784,7 +784,7 @@ func TestSetStatementConcurrentUseRejectedAndIndependentRuntimesRaceSafe(t *test
 				frame.args = args
 				cursor, err := runtimes[worker].runIntoFrame(
 					&parent,
-					FromDatabase(catalog, statements[worker][0].Collection()),
+					FromDatabase(catalog, statements[worker][0].Table()),
 					args, &frame,
 				)
 				if err != nil {

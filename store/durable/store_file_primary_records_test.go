@@ -46,10 +46,10 @@ func TestCreateFromRecordsReportsWriterUnlockFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	previous := unlockCollectionWriter
+	previous := unlockTableWriter
 	unlockErr := errors.New("writer unlock failed")
 	unlocked := false
-	unlockCollectionWriter = func(file *os.File) error {
+	unlockTableWriter = func(file *os.File) error {
 		if !unlocked {
 			unlocked = true
 			return unlockErr
@@ -57,7 +57,7 @@ func TestCreateFromRecordsReportsWriterUnlockFailure(t *testing.T) {
 		return storeio.UnlockWriter(file)
 	}
 	defer func() {
-		unlockCollectionWriter = previous
+		unlockTableWriter = previous
 		if unlocked {
 			_ = storeio.UnlockWriter(file)
 		}
@@ -70,7 +70,7 @@ func TestCreateFromRecordsReportsWriterUnlockFailure(t *testing.T) {
 	}
 }
 
-func TestCreateFromRecordsMatchesPrimaryCollectionBytes(t *testing.T) {
+func TestCreateFromRecordsMatchesPrimaryTableBytes(t *testing.T) {
 	const count = 257
 	records := make([]PrimaryBulkRecord, 0, count)
 	builder, err := store.NewBuilder(store.Options{})
@@ -129,7 +129,7 @@ func TestCreateFromRecordsMatchesPrimaryCollectionBytes(t *testing.T) {
 	}
 	if !bytes.Equal(directBytes, collectionBytes) {
 		t.Fatalf(
-			"native record build differs from collection conversion: direct=%d bytes collection=%d bytes",
+			"native record build differs from table conversion: direct=%d bytes collection=%d bytes",
 			len(directBytes), len(collectionBytes),
 		)
 	}

@@ -22,7 +22,7 @@ const (
 	snapshotBaseRelationDigestBytes = sha256.Size
 	MaxSnapshotBaseCertificateBytes = snapshotBaseHeaderBytes +
 		MaxStateEnvelopeBytes + MaxStaticBootstrapEnvelopeBytes +
-		replication.MaxCollectionBytes + snapshotBaseRelationDigestBytes +
+		replication.MaxTableBytes + snapshotBaseRelationDigestBytes +
 		replication.MaxRelationsPerBundle*(snapshotBaseRelationFixedBytes+
 			replication.MaxIdentityBytes) + recordChecksumLen
 )
@@ -44,9 +44,9 @@ var (
 )
 
 // SnapshotBaseCertificate is the small authenticated bridge between an
-// already verified collection image and an immutable Raft WAL base. The image
+// already verified table image and an immutable Raft WAL base. The image
 // may be a streamed artifact or an exclusively owned no-copy seed; the
-// certificate never contains collection rows. StaticBootstrap is the original
+// certificate never contains table rows. StaticBootstrap is the original
 // index-one identity required to reopen the replicated apply layer.
 type SnapshotBaseCertificate struct {
 	Manifest        SnapshotArtifactManifest
@@ -56,7 +56,7 @@ type SnapshotBaseCertificate struct {
 
 // BuildSnapshotBase constructs the bounded Raft snapshot certificate for a
 // completely verified image manifest. Bulk state remains in the staged
-// collection files. The returned protobuf is detached from every input.
+// table files. The returned protobuf is detached from every input.
 func BuildSnapshotBase(
 	manifest SnapshotArtifactManifest,
 	staticBootstrap *pb.Snapshot,
@@ -93,7 +93,7 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 		return nil, fmt.Errorf("%w: relation manifest: %v", ErrSnapshotBase, err)
 	}
 	total := snapshotBaseHeaderBytes + len(stateBytes) + len(bootstrapBytes) +
-		len(manifest.UserCollection) + relationBodyBytes + recordChecksumLen
+		len(manifest.UserTable) + relationBodyBytes + recordChecksumLen
 	if total > MaxSnapshotBaseCertificateBytes {
 		return nil, fmt.Errorf("%w: certificate bytes %d", ErrSnapshotBase, total)
 	}
@@ -104,7 +104,7 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 	binary.LittleEndian.PutUint32(result[12:16], uint32(total))
 	binary.LittleEndian.PutUint32(result[16:20], uint32(len(stateBytes)))
 	binary.LittleEndian.PutUint32(result[20:24], uint32(len(bootstrapBytes)))
-	binary.LittleEndian.PutUint16(result[24:26], uint16(len(manifest.UserCollection)))
+	binary.LittleEndian.PutUint16(result[24:26], uint16(len(manifest.UserTable)))
 	var flags uint16
 	if manifest.Seeded {
 		flags |= 1
@@ -132,7 +132,7 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 	cursor := snapshotBaseHeaderBytes
 	cursor += copy(result[cursor:], stateBytes)
 	cursor += copy(result[cursor:], bootstrapBytes)
-	cursor += copy(result[cursor:], manifest.UserCollection)
+	cursor += copy(result[cursor:], manifest.UserTable)
 	if manifest.Bundle {
 		copy(result[cursor:cursor+sha256.Size], manifest.RelationManifestDigest[:])
 		cursor += sha256.Size
@@ -140,11 +140,11 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 			relation := &manifest.Relations[i]
 			binary.LittleEndian.PutUint16(result[cursor:cursor+2], uint16(relation.Relation))
 			result[cursor+2] = byte(relation.Kind)
-			binary.LittleEndian.PutUint16(result[cursor+4:cursor+6], uint16(len(relation.Collection)))
+			binary.LittleEndian.PutUint16(result[cursor+4:cursor+6], uint16(len(relation.Table)))
 			binary.LittleEndian.PutUint64(result[cursor+8:cursor+16], relation.Rows)
 			copy(result[cursor+16:cursor+48], relation.ImageDigest[:])
 			cursor += snapshotBaseRelationFixedBytes
-			cursor += copy(result[cursor:], relation.Collection)
+			cursor += copy(result[cursor:], relation.Table)
 		}
 	}
 	if cursor != len(result)-recordChecksumLen {
@@ -171,7 +171,7 @@ func snapshotBaseRelationBodyBytes(manifest SnapshotArtifactManifest) (int, erro
 	}
 	total := snapshotBaseRelationDigestBytes
 	for i := range manifest.Relations {
-		nameBytes := len(manifest.Relations[i].Collection)
+		nameBytes := len(manifest.Relations[i].Table)
 		if nameBytes == 0 || nameBytes > replication.MaxIdentityBytes ||
 			total > MaxSnapshotBaseCertificateBytes-snapshotBaseRelationFixedBytes-nameBytes {
 			return 0, ErrSnapshotBase
@@ -184,7 +184,7 @@ func snapshotBaseRelationBodyBytes(manifest SnapshotArtifactManifest) (int, erro
 // BuildSnapshotBaseForManifest binds a manifest produced from a pinned Machine
 // snapshot to that Machine's immutable index-one bootstrap. The Machine may
 // continue applying after the snapshot was captured. Only the immutable
-// bootstrap is read here. This performs no collection scan.
+// bootstrap is read here. This performs no table scan.
 func (m *Machine) BuildSnapshotBaseForManifest(
 	manifest SnapshotArtifactManifest,
 ) (*pb.Snapshot, error) {
@@ -232,7 +232,7 @@ func (m *Machine) BuildBundleSnapshotBase() (
 			return nil, SnapshotArtifactManifest{}, m.fail(err)
 		}
 	}
-	cut, err := durable.SnapshotCollections(m.members)
+	cut, err := durable.SnapshotTables(m.members)
 	if err != nil {
 		return nil, SnapshotArtifactManifest{}, m.fail(err)
 	}
@@ -243,7 +243,7 @@ func (m *Machine) BuildBundleSnapshotBase() (
 			resultErr = errors.Join(resultErr, closeErr)
 		}
 	}()
-	system, ok := cut.Collection(systemCollectionName)
+	system, ok := cut.Table(systemTableName)
 	if !ok || system == nil {
 		return nil, SnapshotArtifactManifest{}, m.fail(ErrInconsistentSnapshot)
 	}
@@ -258,13 +258,13 @@ func (m *Machine) BuildBundleSnapshotBase() (
 		return nil, SnapshotArtifactManifest{}, m.fail(errors.Join(ErrInconsistentSnapshot, err))
 	}
 	manifest := SnapshotArtifactManifest{
-		State: cloneState(state), UserCollection: []byte(m.relations[0].name),
+		State: cloneState(state), UserTable: []byte(m.relations[0].name),
 		Bundle: true, RelationManifestDigest: m.manifestDigest,
 		SystemRows: system.Len(), Relations: make([]SnapshotArtifactRelation, len(m.relations)),
 	}
 	for i := range m.relations {
 		relation := &m.relations[i]
-		snapshot, exists := cut.Collection(relation.name)
+		snapshot, exists := cut.Table(relation.name)
 		if !exists || snapshot == nil || snapshot.Generation() == 0 {
 			return nil, SnapshotArtifactManifest{}, m.fail(ErrInconsistentSnapshot)
 		}
@@ -276,15 +276,15 @@ func (m *Machine) BuildBundleSnapshotBase() (
 		}
 		manifest.Relations[i] = SnapshotArtifactRelation{
 			Relation: relation.id, Kind: relation.kind,
-			Collection: []byte(relation.name), Rows: snapshot.Len(), ImageDigest: digest,
+			Table: []byte(relation.name), Rows: snapshot.Len(), ImageDigest: digest,
 		}
 		if manifest.UserRows > math.MaxUint64-snapshot.Len() {
 			return nil, SnapshotArtifactManifest{}, ErrSnapshotBase
 		}
 		manifest.UserRows += snapshot.Len()
 	}
-	if capture := m.reservedCaptureTarget; capture.Collection != nil {
-		snapshot, exists := cut.Collection(capture.Name)
+	if capture := m.reservedCaptureTarget; capture.Table != nil {
+		snapshot, exists := cut.Table(capture.Name)
 		if !exists || snapshot == nil || snapshot.Generation() == 0 {
 			return nil, SnapshotArtifactManifest{}, m.fail(ErrInconsistentSnapshot)
 		}
@@ -340,7 +340,7 @@ func OpenSnapshotBase(snapshot *pb.Snapshot) (SnapshotBaseCertificate, error) {
 	if stateBytes == 0 || bootstrapBytes == 0 || userBytes == 0 ||
 		stateBytes > MaxStateEnvelopeBytes ||
 		bootstrapBytes > MaxStaticBootstrapEnvelopeBytes ||
-		userBytes > replication.MaxCollectionBytes || relationCount > replication.MaxRelationsPerBundle ||
+		userBytes > replication.MaxTableBytes || relationCount > replication.MaxRelationsPerBundle ||
 		stateBytes+bootstrapBytes+userBytes > bodyBytes ||
 		(relationCount == 0) != (flags&2 == 0) {
 		return SnapshotBaseCertificate{}, fmt.Errorf("%w: certificate geometry", ErrSnapshotBase)
@@ -389,7 +389,7 @@ func OpenSnapshotBase(snapshot *pb.Snapshot) (SnapshotBaseCertificate, error) {
 		return SnapshotBaseCertificate{}, fmt.Errorf("%w: static bootstrap identity", ErrSnapshotBase)
 	}
 	manifest := SnapshotArtifactManifest{
-		State: state, UserCollection: bytes.Clone(data[bootstrapEnd:userEnd]),
+		State: state, UserTable: bytes.Clone(data[bootstrapEnd:userEnd]),
 		Seeded:           flags&1 != 0,
 		Bundle:           flags&2 != 0,
 		TargetChunkBytes: binary.LittleEndian.Uint32(data[28:32]),
@@ -432,7 +432,7 @@ func OpenSnapshotBase(snapshot *pb.Snapshot) (SnapshotBaseCertificate, error) {
 			relation.Kind = RelationKind(fixed[2])
 			relation.Rows = binary.LittleEndian.Uint64(fixed[8:16])
 			copy(relation.ImageDigest[:], fixed[16:48])
-			relation.Collection = bytes.Clone(data[cursor : cursor+nameBytes])
+			relation.Table = bytes.Clone(data[cursor : cursor+nameBytes])
 			cursor += nameBytes
 		}
 		if cursor != len(data)-recordChecksumLen {
@@ -474,11 +474,11 @@ func validateSnapshotBaseManifest(manifest SnapshotArtifactManifest) error {
 	if err := validateState(manifest.State); err != nil ||
 		manifest.State.LastKind != RecordImportedSnapshot ||
 		manifest.State.SessionCount != 0 || manifest.State.SessionSlotCount != 0 ||
-		len(manifest.UserCollection) == 0 ||
-		len(manifest.UserCollection) > replication.MaxCollectionBytes ||
-		!utf8.Valid(manifest.UserCollection) ||
-		bytes.IndexByte(manifest.UserCollection, 0) >= 0 ||
-		bytes.Equal(manifest.UserCollection, []byte(systemCollectionName)) ||
+		len(manifest.UserTable) == 0 ||
+		len(manifest.UserTable) > replication.MaxTableBytes ||
+		!utf8.Valid(manifest.UserTable) ||
+		bytes.IndexByte(manifest.UserTable, 0) >= 0 ||
+		bytes.Equal(manifest.UserTable, []byte(systemTableName)) ||
 		manifest.TargetChunkBytes != 0 || manifest.Chunks != 0 ||
 		manifest.SystemRows != 0 || manifest.PayloadBytes != 0 ||
 		manifest.EncodedBytes != 0 || manifest.HeaderDigest != ([sha256.Size]byte{}) ||
@@ -500,7 +500,7 @@ func validateSnapshotBaseManifest(manifest SnapshotArtifactManifest) error {
 		return fmt.Errorf("%w: seeded image differs from state chain", ErrSnapshotBase)
 	}
 	if manifest.Digest != seededSnapshotManifestDigest(
-		stateEnvelope, manifest.UserCollection, manifest.ImageDigest, manifest.UserRows,
+		stateEnvelope, manifest.UserTable, manifest.ImageDigest, manifest.UserRows,
 		manifest.CaptureImageDigest,
 	) {
 		return fmt.Errorf("%w: seeded manifest identity", ErrSnapshotBase)
@@ -517,11 +517,11 @@ func validateBundleSnapshotManifest(manifest SnapshotArtifactManifest) error {
 		manifest.ImageDigest == ([sha256.Size]byte{}) ||
 		manifest.Digest == ([sha256.Size]byte{}) ||
 		!systemRowsOK || !snapshotSystemRowsBounded(manifest.State, manifest.SystemRows, wantSystemRows) ||
-		len(manifest.UserCollection) == 0 ||
-		len(manifest.UserCollection) > replication.MaxCollectionBytes ||
-		!utf8.Valid(manifest.UserCollection) ||
-		bytes.IndexByte(manifest.UserCollection, 0) >= 0 ||
-		bytes.Equal(manifest.UserCollection, []byte(systemCollectionName)) {
+		len(manifest.UserTable) == 0 ||
+		len(manifest.UserTable) > replication.MaxTableBytes ||
+		!utf8.Valid(manifest.UserTable) ||
+		bytes.IndexByte(manifest.UserTable, 0) >= 0 ||
+		bytes.Equal(manifest.UserTable, []byte(systemTableName)) {
 		return fmt.Errorf("%w: bundle manifest", ErrSnapshotBase)
 	}
 	if !streamed && (manifest.Chunks != 0 || manifest.PayloadBytes != 0 ||
@@ -559,22 +559,22 @@ func validateBundleSnapshotManifest(manifest SnapshotArtifactManifest) error {
 		relation := &manifest.Relations[i]
 		if relation.Relation != replication.RelationID(i+1) ||
 			(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-			len(relation.Collection) == 0 ||
-			len(relation.Collection) > replication.MaxIdentityBytes ||
-			!utf8.Valid(relation.Collection) ||
-			bytes.IndexByte(relation.Collection, 0) >= 0 ||
-			bytes.Equal(relation.Collection, []byte(systemCollectionName)) ||
+			len(relation.Table) == 0 ||
+			len(relation.Table) > replication.MaxIdentityBytes ||
+			!utf8.Valid(relation.Table) ||
+			bytes.IndexByte(relation.Table, 0) >= 0 ||
+			bytes.Equal(relation.Table, []byte(systemTableName)) ||
 			relation.ImageDigest == ([sha256.Size]byte{}) || rows > math.MaxUint64-relation.Rows {
 			return fmt.Errorf("%w: bundle relation %d", ErrSnapshotBase, i+1)
 		}
 		for prior := 0; prior < i; prior++ {
-			if bytes.Equal(relation.Collection, manifest.Relations[prior].Collection) {
+			if bytes.Equal(relation.Table, manifest.Relations[prior].Table) {
 				return fmt.Errorf("%w: duplicate bundle relation", ErrSnapshotBase)
 			}
 		}
 		rows += relation.Rows
 	}
-	if !bytes.Equal(manifest.UserCollection, manifest.Relations[0].Collection) ||
+	if !bytes.Equal(manifest.UserTable, manifest.Relations[0].Table) ||
 		rows != manifest.UserRows ||
 		canonicalBundleImageDigest(manifest.Relations) != manifest.ImageDigest {
 		return fmt.Errorf("%w: bundle image", ErrSnapshotBase)
@@ -595,11 +595,11 @@ func validateBundleSnapshotManifest(manifest SnapshotArtifactManifest) error {
 		for i := range manifest.Relations {
 			headerRelations[i] = SnapshotArtifactRelation{
 				Relation: manifest.Relations[i].Relation, Kind: manifest.Relations[i].Kind,
-				Collection: manifest.Relations[i].Collection,
+				Table: manifest.Relations[i].Table,
 			}
 		}
 		header, headerDigest, headerErr := matchSnapshotArtifactHeaderForRelations(
-			stateEnvelope, string(manifest.UserCollection), int(manifest.TargetChunkBytes),
+			stateEnvelope, string(manifest.UserTable), int(manifest.TargetChunkBytes),
 			manifest.RelationManifestDigest, headerRelations, true, manifest.HeaderDigest,
 		)
 		encoded, encodedOK := snapshotArtifactEncodedBytesWithRelations(
@@ -661,7 +661,7 @@ func bundleSnapshotManifestDigest(
 		clear(fixed[3:8])
 		binary.LittleEndian.PutUint64(fixed[8:16], relations[i].Rows)
 		_, _ = h.Write(fixed[:])
-		writeHashFrame(h, relations[i].Collection)
+		writeHashFrame(h, relations[i].Table)
 		_, _ = h.Write(relations[i].ImageDigest[:])
 	}
 	_, _ = h.Write(imageDigest[:])
@@ -674,7 +674,7 @@ func bundleSnapshotManifestDigest(
 }
 
 func seededSnapshotManifestDigest(
-	stateEnvelope, userCollection []byte,
+	stateEnvelope, userTable []byte,
 	imageDigest [sha256.Size]byte,
 	userRows uint64,
 	captureImageDigest [sha256.Size]byte,
@@ -682,7 +682,7 @@ func seededSnapshotManifestDigest(
 	h := sha256.New()
 	_, _ = h.Write(seededSnapshotManifestDomain)
 	writeHashFrame(h, stateEnvelope)
-	writeHashFrame(h, userCollection)
+	writeHashFrame(h, userTable)
 	_, _ = h.Write(imageDigest[:])
 	var rows [8]byte
 	binary.LittleEndian.PutUint64(rows[:], userRows)

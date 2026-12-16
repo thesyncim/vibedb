@@ -1,6 +1,6 @@
 package durable
 
-func (c *Collection) checkpointBufferedLocked() error {
+func (c *Table) checkpointBufferedLocked() error {
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
 		return err
 	}
@@ -31,7 +31,7 @@ func (c *Collection) checkpointBufferedLocked() error {
 // uses this helper when the committer reports pressure, after its failed
 // transaction has unwound, then retries the still-intact overlay against the
 // newly durable base.
-func (c *Collection) flushBufferedPublishedLocked() error {
+func (c *Table) flushBufferedPublishedLocked() error {
 	return c.flushPublishedPhysicalLocked()
 }
 
@@ -40,7 +40,7 @@ func (c *Collection) flushBufferedPublishedLocked() error {
 // lanes reach it after materialization; Close uses it directly for
 // async-visible and chain-fence synchronous stores after publications have
 // been drained.
-func (c *Collection) flushPublishedPhysicalLocked() error {
+func (c *Table) flushPublishedPhysicalLocked() error {
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
 		return err
 	}
@@ -55,7 +55,7 @@ func (c *Collection) flushPublishedPhysicalLocked() error {
 // completePhysicalDurabilityLocked performs the post-fence ordering shared by
 // all foreground durability lanes. The caller holds writer, and generation has
 // completed its committer callback before entry.
-func (c *Collection) completePhysicalDurabilityLocked(generation uint64) error {
+func (c *Table) completePhysicalDurabilityLocked(generation uint64) error {
 	c.cache.MarkDurable(generation)
 	// A pending tin build this root now covers may be written; the kick only
 	// starts the off-path saver and never waits on it.

@@ -11,7 +11,7 @@ import (
 
 func openPrimaryScan(
 	t testing.TB, count int,
-) (*Collection, []string, [][]byte) {
+) (*Table, []string, [][]byte) {
 	t.Helper()
 	built, keys, values := buildFilePrimaryCorpus(t, count)
 	options := Options{
@@ -30,7 +30,7 @@ func openPrimaryScan(
 
 func openRedundantPrimaryScan(
 	t testing.TB, count int,
-) (*Collection, []string, [][]byte) {
+) (*Table, []string, [][]byte) {
 	t.Helper()
 	built, keys, values := buildRedundantPrimaryCorpus(t, count)
 	options := Options{

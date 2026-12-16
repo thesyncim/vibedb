@@ -145,7 +145,7 @@ func TestSQLLateralHavingHiddenAggregates(t *testing.T) {
 
 func TestSQLLateralCorrelatedAggregateExactDecimalsNullMissingAndContainers(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("lateral_exact_outer", store.Options{ChunkDocuments: 2})
+	outer, err := db.CreateTable("lateral_exact_outer", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestSQLLateralCorrelatedAggregateExactDecimalsNullMissingAndContainers(t *t
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("lateral_exact_inner", store.Options{ChunkDocuments: 2})
+	inner, err := db.CreateTable("lateral_exact_inner", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestSQLLateralCorrelatedGroupedAggregateFailuresAreAtomicAndRecover(t *test
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := &Exec{Options: ExecOptions{AggregateBytes: aggregateAccBaseBytes}}
 	defer exec.Release()
 	if _, err := statement.RunInto(exec, source, nil); err == nil {
@@ -296,7 +296,7 @@ func TestSQLLateralCorrelatedGroupedBudgetsCancellationAndRecovery(t *testing.T)
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	threshold := Number("1")
@@ -347,7 +347,7 @@ func TestSQLLateralCorrelatedGroupedWarmExecutionIsAllocationFree(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	threshold := Number("1")
@@ -392,7 +392,7 @@ func TestSQLLateralCorrelatedGroupedIndependentPreparedStatementsRace(t *testing
 			defer exec.Release()
 			for run := 0; run < 20; run++ {
 				cursor, err := statement.RunInto(
-					&exec, FromDatabase(snapshot, statement.Collection()), nil,
+					&exec, FromDatabase(snapshot, statement.Table()), nil,
 				)
 				if err != nil {
 					errs <- err

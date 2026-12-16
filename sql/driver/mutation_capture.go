@@ -255,9 +255,9 @@ func (s *stmt) captureMutationInto(
 	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
 		return err
 	}
-	t, ok := d.tables[s.mutation.Collection()]
+	t, ok := d.tables[s.mutation.Table()]
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Collection())
+		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
 	}
 	limits, err := tableMutationLimits(t)
 	if err != nil {
@@ -269,7 +269,7 @@ func (s *stmt) captureMutationInto(
 		assignments = s.mutation.Tree().Update.Assignments
 		if len(assignments) != 0 {
 			if err := validateDeclaredColumnAssignments(
-				s.mutation.Collection(), t.meta, assignments,
+				s.mutation.Table(), t.meta, assignments,
 			); err != nil {
 				return err
 			}
@@ -410,7 +410,7 @@ func (s *stmt) captureMutationInto(
 				len(replacement) > limits.MaxBatchBytes-stagedBytes-len(key) {
 				return fmt.Errorf(
 					"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
-					limits.MaxBatchBytes, s.mutation.Collection(), durable.ErrBatchTooLarge,
+					limits.MaxBatchBytes, s.mutation.Table(), durable.ErrBatchTooLarge,
 				)
 			}
 			stagedBytes += len(key) + len(replacement)
@@ -466,9 +466,9 @@ func (s *stmt) captureMutationImagesInto(
 	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
 		return err
 	}
-	t, ok := d.tables[s.mutation.Collection()]
+	t, ok := d.tables[s.mutation.Table()]
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Collection())
+		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
 	}
 	limits, err := tableMutationLimits(t)
 	if err != nil {
@@ -490,7 +490,7 @@ func (s *stmt) captureMutationImagesInto(
 		assignments = s.mutation.Tree().Update.Assignments
 		if len(assignments) != 0 {
 			if err := validateDeclaredColumnAssignments(
-				s.mutation.Collection(), t.meta, assignments,
+				s.mutation.Table(), t.meta, assignments,
 			); err != nil {
 				return err
 			}
@@ -577,7 +577,7 @@ func (s *stmt) captureMutationImagesInto(
 	}
 	if t.collection == nil {
 		return errors.New(
-			"vibedb: selected mutation capture keys have no materialized collection",
+			"vibedb: selected mutation capture keys have no materialized table",
 		)
 	}
 	snapshot, err := t.collection.Snapshot()
@@ -684,7 +684,7 @@ func (s *stmt) captureMutationImagesInto(
 					len(replacement) > limits.MaxBatchBytes-stagedBytes-len(key) {
 					return fmt.Errorf(
 						"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
-						limits.MaxBatchBytes, s.mutation.Collection(),
+						limits.MaxBatchBytes, s.mutation.Table(),
 						durable.ErrBatchTooLarge,
 					)
 				}

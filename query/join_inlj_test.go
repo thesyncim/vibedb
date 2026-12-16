@@ -141,7 +141,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 	}
 
 	// outer_t: 40 rows including NULLs, unmatched keys, duplicates, and matching keys.
-	outerColl, err := db.CreateCollection("outer_t", store.Options{ChunkDocuments: 8})
+	outerColl, err := db.CreateTable("outer_t", store.Options{ChunkDocuments: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 	}
 
 	// inner_pk: 200 rows keyed by PK /id (much larger than outer_t to trigger INLJ).
-	innerPKColl, err := db.CreateCollection("inner_pk", store.Options{ChunkDocuments: 16})
+	innerPKColl, err := db.CreateTable("inner_pk", store.Options{ChunkDocuments: 16})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 
 	// inner_idx: 240 rows with 1:N fanout on non-unique exact index /fk and
 	// 2-column exact index (/fk, /zone).
-	innerIdxColl, err := db.CreateCollection("inner_idx", store.Options{ChunkDocuments: 16})
+	innerIdxColl, err := db.CreateTable("inner_idx", store.Options{ChunkDocuments: 16})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 	}
 
 	// third_t: 200 rows keyed by PK /id for 3-table join chains.
-	thirdColl, err := db.CreateCollection("third_t", store.Options{ChunkDocuments: 16})
+	thirdColl, err := db.CreateTable("third_t", store.Options{ChunkDocuments: 16})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 	}
 
 	// comp_t: 200 rows with composite PK (/fk, /zone) for composite-key INLJ.
-	compColl, err := db.CreateCollection("comp_t", store.Options{ChunkDocuments: 16})
+	compColl, err := db.CreateTable("comp_t", store.Options{ChunkDocuments: 16})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,9 +250,9 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 	snap := db.Snapshot()
 	probers := map[string]*testSnapBackedProber{}
 	addProber := func(name string, pkCols []string) {
-		cs, ok := snap.Collection(name)
+		cs, ok := snap.Table(name)
 		if !ok {
-			t.Fatalf("missing collection %q", name)
+			t.Fatalf("missing table %q", name)
 		}
 		probers[name] = newTestHeapProber(t, name, cs, pkCols, pkMaps[name], int64(cs.Len())*256)
 	}
@@ -450,7 +450,7 @@ func TestINLJDifferentialAgainstHashJoin(t *testing.T) {
 				t.Fatalf("PrepareStatement baseline: %v", err)
 			}
 			var hashExec Exec
-			hashRows := runQueryRows(t, hashStmt, &hashExec, FromDatabase(snap, hashStmt.Collection()), tc.args)
+			hashRows := runQueryRows(t, hashStmt, &hashExec, FromDatabase(snap, hashStmt.Table()), tc.args)
 
 			// 2. INLJ execution with proven domains + configured indexes + JoinIndexSource.
 			inljStmt, err := PrepareStatement(tc.sql)
@@ -463,7 +463,7 @@ func TestINLJDifferentialAgainstHashJoin(t *testing.T) {
 			}
 			var inljExec Exec
 			inljExec.Options.JoinIndexSource = idxSrc
-			inljRows := runQueryRows(t, inljStmt, &inljExec, FromDatabase(snap, inljStmt.Collection()), tc.args)
+			inljRows := runQueryRows(t, inljStmt, &inljExec, FromDatabase(snap, inljStmt.Table()), tc.args)
 
 			if tc.expectINLJ {
 				if inljStmt.relationJoin() == nil {
@@ -501,11 +501,11 @@ func TestINLJDifferentialAgainstHashJoin(t *testing.T) {
 
 func TestINLJLimitOffsetEarlyStopBoundsProbes(t *testing.T) {
 	db := &store.Database{}
-	outerColl, err := db.CreateCollection("outer_big", store.Options{ChunkDocuments: 32})
+	outerColl, err := db.CreateTable("outer_big", store.Options{ChunkDocuments: 32})
 	if err != nil {
 		t.Fatal(err)
 	}
-	innerColl, err := db.CreateCollection("inner_big", store.Options{ChunkDocuments: 32})
+	innerColl, err := db.CreateTable("inner_big", store.Options{ChunkDocuments: 32})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,8 +524,8 @@ func TestINLJLimitOffsetEarlyStopBoundsProbes(t *testing.T) {
 		innerPK[fmt.Sprintf("N:%d", i)] = raw
 	}
 	snap := db.Snapshot()
-	oSnap, _ := snap.Collection("outer_big")
-	iSnap, _ := snap.Collection("inner_big")
+	oSnap, _ := snap.Table("outer_big")
+	iSnap, _ := snap.Table("inner_big")
 	pOuter := newTestHeapProber(t, "outer_big", oSnap, []string{"/id"}, nil, int64(oSnap.Len())*256)
 	pInner := newTestHeapProber(t, "inner_big", iSnap, []string{"/id"}, innerPK, int64(iSnap.Len())*256)
 	idxSrc := &testBackedIndexSource{probers: map[string]*testSnapBackedProber{
@@ -557,7 +557,7 @@ func TestINLJLimitOffsetEarlyStopBoundsProbes(t *testing.T) {
 
 	var exec Exec
 	exec.Options.JoinIndexSource = idxSrc
-	rows := runQueryRows(t, stmt, &exec, FromDatabase(snap, stmt.Collection()), nil)
+	rows := runQueryRows(t, stmt, &exec, FromDatabase(snap, stmt.Table()), nil)
 	if len(rows) != 3 {
 		t.Fatalf("got %d rows, want 3", len(rows))
 	}
@@ -573,14 +573,14 @@ func TestINLJLimitOffsetEarlyStopBoundsProbes(t *testing.T) {
 func TestINLJExactNumericAndEscapedStringEquality(t *testing.T) {
 	db := relationJoinDatabase(t)
 	// Add exact secondary indexes on exact_right and escaped_right and backfill.
-	exactRight, _ := db.Collection("exact_right")
+	exactRight, _ := db.Table("exact_right")
 	if _, err := exactRight.CreateIndex(store.IndexDefinition{Name: "idx_k", Paths: []string{"/k"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := exactRight.BackfillIndex("idx_k", 16); err != nil {
 		t.Fatal(err)
 	}
-	escapedRight, _ := db.Collection("escaped_right")
+	escapedRight, _ := db.Table("escaped_right")
 	if _, err := escapedRight.CreateIndex(store.IndexDefinition{Name: "idx_k", Paths: []string{"/k"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -611,7 +611,7 @@ func TestINLJExactNumericAndEscapedStringEquality(t *testing.T) {
 				t.Fatal(err)
 			}
 			var hashExec Exec
-			hashRows := runQueryRows(t, hashStmt, &hashExec, FromDatabase(snap, hashStmt.Collection()), nil)
+			hashRows := runQueryRows(t, hashStmt, &hashExec, FromDatabase(snap, hashStmt.Table()), nil)
 
 			inljStmt, err := PrepareStatement(tc.sql)
 			if err != nil {
@@ -624,7 +624,7 @@ func TestINLJExactNumericAndEscapedStringEquality(t *testing.T) {
 				return SQLPathDomainText
 			})
 			var inljExec Exec
-			inljRows := runQueryRows(t, inljStmt, &inljExec, FromDatabase(snap, inljStmt.Collection()), nil)
+			inljRows := runQueryRows(t, inljStmt, &inljExec, FromDatabase(snap, inljStmt.Table()), nil)
 			slices.Sort(hashRows)
 			slices.Sort(inljRows)
 			if !slices.Equal(hashRows, inljRows) {
@@ -642,11 +642,11 @@ func TestINLJFileDatabasePrefixIndexAndStreaming(t *testing.T) {
 	}
 	defer db.Close()
 
-	outer, err := db.CreateCollection("orders", durable.Options{})
+	outer, err := db.CreateTable("orders", durable.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	items, err := db.CreateCollection("line_items", durable.Options{})
+	items, err := db.CreateTable("line_items", durable.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,7 +682,7 @@ func TestINLJFileDatabasePrefixIndexAndStreaming(t *testing.T) {
 		t.Fatal(err)
 	}
 	var hashExec Exec
-	hashRows := runQueryRows(t, hashStmt, &hashExec, FromFileDatabase(snap, hashStmt.Collection()), nil)
+	hashRows := runQueryRows(t, hashStmt, &hashExec, FromFileDatabase(snap, hashStmt.Table()), nil)
 
 	inljStmt, err := PrepareStatement(sqlText)
 	if err != nil {
@@ -695,7 +695,7 @@ func TestINLJFileDatabasePrefixIndexAndStreaming(t *testing.T) {
 		return SQLPathDomainNumeric
 	})
 	var inljExec Exec
-	inljRows := runQueryRows(t, inljStmt, &inljExec, FromFileDatabase(snap, inljStmt.Collection()), nil)
+	inljRows := runQueryRows(t, inljStmt, &inljExec, FromFileDatabase(snap, inljStmt.Table()), nil)
 
 	slices.Sort(hashRows)
 	slices.Sort(inljRows)
@@ -712,11 +712,11 @@ func TestINLJFileDatabasePrefixIndexAndStreaming(t *testing.T) {
 
 func TestHashJoinFallbackAlwaysBuildsSmallerSide(t *testing.T) {
 	db := &store.Database{}
-	small, err := db.CreateCollection("small_left", store.Options{ChunkDocuments: 8})
+	small, err := db.CreateTable("small_left", store.Options{ChunkDocuments: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
-	huge, err := db.CreateCollection("huge_right", store.Options{ChunkDocuments: 32})
+	huge, err := db.CreateTable("huge_right", store.Options{ChunkDocuments: 32})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,7 +738,7 @@ func TestHashJoinFallbackAlwaysBuildsSmallerSide(t *testing.T) {
 		t.Fatal(err)
 	}
 	var exec Exec
-	rows := runQueryRows(t, stmt, &exec, FromDatabase(snap, stmt.Collection()), nil)
+	rows := runQueryRows(t, stmt, &exec, FromDatabase(snap, stmt.Table()), nil)
 	if len(rows) == 0 {
 		t.Fatal("expected matched rows")
 	}
@@ -773,7 +773,7 @@ func TestINLJRespectsBudgetAndCancellation(t *testing.T) {
 	var exec Exec
 	exec.Options.JoinIndexSource = idxSrc
 	exec.Options.Cancel = &cancel
-	if _, err := stmt.RunInto(&exec, FromDatabase(snap, stmt.Collection()), nil); err != ErrCanceled {
+	if _, err := stmt.RunInto(&exec, FromDatabase(snap, stmt.Table()), nil); err != ErrCanceled {
 		t.Fatalf("cancelled INLJ error = %v, want ErrCanceled", err)
 	}
 
@@ -781,7 +781,7 @@ func TestINLJRespectsBudgetAndCancellation(t *testing.T) {
 	var budgetExec Exec
 	budgetExec.Options.JoinIndexSource = idxSrc
 	budgetExec.Options.IntermediateBytes = 128
-	if _, err := stmt.RunInto(&budgetExec, FromDatabase(snap, stmt.Collection()), nil); err == nil {
+	if _, err := stmt.RunInto(&budgetExec, FromDatabase(snap, stmt.Table()), nil); err == nil {
 		t.Fatal("expected intermediate budget error under 128-byte limit")
 	}
 }
@@ -793,9 +793,9 @@ func TestINLJWarmExecutionZeroAllocs(t *testing.T) {
 	// Use integer-keyed slice map with zero-alloc lookup so the test prober
 	// itself does not allocate on warm probes.
 	intPKProber := func(name string, maxID int) *zeroAllocIntPKProber {
-		cs, ok := snap.Collection(name)
+		cs, ok := snap.Table(name)
 		if !ok {
-			t.Fatalf("missing collection %q", name)
+			t.Fatalf("missing table %q", name)
 		}
 		p := &zeroAllocIntPKProber{
 			name: name,
@@ -844,7 +844,7 @@ func TestINLJWarmExecutionZeroAllocs(t *testing.T) {
 
 			var exec Exec
 			exec.Options.JoinIndexSource = zeroSrc
-			src := FromDatabase(snap, stmt.Collection())
+			src := FromDatabase(snap, stmt.Table())
 
 			// Warm buffers once.
 			cur, err := stmt.RunInto(&exec, src, tc.args)

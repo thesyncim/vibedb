@@ -204,7 +204,7 @@ func (c *conn) Tables(ctx context.Context) ([]TableInfo, error) {
 
 // CopyBatchLimits reports the per-table durable write-batch limits (max rows
 // and max bytes per atomic commit) so streaming bulk importers size commit
-// chunks without ever overflowing collection MaxBatchDocuments / MaxBatchBytes.
+// chunks without ever overflowing table MaxBatchDocuments / MaxBatchBytes.
 func (c *conn) CopyBatchLimits() (maxRows int, maxBytes int) {
 	return store.MaxChunkDocuments, 16 << 20
 }
@@ -221,7 +221,7 @@ func (c *conn) PrimaryKeyRewrites() uint64 {
 // replaceTablePrimaryKeyLockedContext promotes a PK-less table (whose storage
 // key is syntheticRowIDPath) to a declared 1..4 column PRIMARY KEY, validating
 // NOT NULL and uniqueness across all existing rows and atomically rekeying the
-// durable collection when materialized.
+// durable table when materialized.
 func (d *database) replaceTablePrimaryKeyLockedContext(
 	ctx context.Context,
 	name string,
@@ -406,7 +406,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 				d.discardTableStorageLocked(name, candidate),
 			)
 		}
-		if err := d.txnLog.DetachCollection(old.collection); err != nil {
+		if err := d.txnLog.DetachTable(old.collection); err != nil {
 			return errors.Join(
 				fmt.Errorf("vibedb: detach replaced table %q from transaction log: %w", name, err),
 				d.discardTableStorageLocked(name, candidate),
@@ -414,18 +414,18 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		}
 		detachedOld = true
 		if candidate.collection == nil {
-			adoptErr := d.txnLog.AdoptCollection(old.collection)
+			adoptErr := d.txnLog.AdoptTable(old.collection)
 			if adoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
 			return errors.Join(
-				errors.New("vibedb: replacement table has no durable collection"),
+				errors.New("vibedb: replacement table has no durable table"),
 				adoptErr,
 				d.discardTableStorageLocked(name, candidate),
 			)
 		}
-		if err := d.txnLog.AdoptCollection(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptCollection(old.collection)
+		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
+			adoptErr := d.txnLog.AdoptTable(old.collection)
 			if adoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
@@ -459,11 +459,11 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		d.catalogWritePending = previousPending
 		var candidateDetachErr error
 		if adoptedCandidate {
-			candidateDetachErr = d.txnLog.DetachCollection(candidate.collection)
+			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
 		}
 		var oldAdoptErr error
 		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptCollection(old.collection)
+			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
 			if oldAdoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}

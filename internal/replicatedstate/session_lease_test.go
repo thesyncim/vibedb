@@ -162,7 +162,7 @@ func TestSessionRenewSurvivesReopenAndContinuesCAS(t *testing.T) {
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -345,7 +345,7 @@ func TestSessionRevokeUnknownCommitReopenRetiredAndRelease(t *testing.T) {
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -466,20 +466,20 @@ func TestReopenRejectsRevokedLeaseDeadlineMismatch(t *testing.T) {
 	}
 	digest := SessionKey(prototype.AuthorityClass, prototype.Tenant, prototype.ClientID)
 	key := SessionStorageKey(digest)
-	header, found := rawSessionReleaseRow(t, fixture.system.Collection, key[:])
+	header, found := rawSessionReleaseRow(t, fixture.system.Table, key[:])
 	if !found {
 		t.Fatal("revoked session header is missing")
 	}
 	binary.LittleEndian.PutUint64(header[112:120], uint64(testSessionLeaseDeadlineUnixNano))
 	sealRecord(header, sessionRecordChecksumDomain)
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(key[:], header)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	); !errors.Is(err, ErrSessionCorrupt) {
 		t.Fatalf("reopen revoked nonzero deadline = %v, want ErrSessionCorrupt", err)
@@ -504,20 +504,20 @@ func TestReopenRejectsRevokedTerminalResultMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot, found := rawSessionReleaseRow(t, fixture.system.Collection, slotKey[:])
+	slot, found := rawSessionReleaseRow(t, fixture.system.Table, slotKey[:])
 	if !found {
 		t.Fatal("revocation slot is missing")
 	}
 	binary.LittleEndian.PutUint32(slot[140:144], ResultSessionRetired)
 	sealRecord(slot, sessionSlotChecksumDomain)
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(slotKey[:], slot)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	); !errors.Is(err, ErrSessionCorrupt) {
 		t.Fatalf("reopen revoked retirement result = %v, want ErrSessionCorrupt", err)
@@ -540,9 +540,9 @@ func TestSessionRevokeDecisionSyncFaultRecoversAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.machine.options.TxnLimits.MaxCollections = 3
+	store.machine.options.TxnLimits.MaxTables = 3
 	store.machine.options.TxnLimits.MaxDocuments = requiredDocuments
-	store.machineOptions.TxnLimits.MaxCollections = 3
+	store.machineOptions.TxnLimits.MaxTables = 3
 	store.machineOptions.TxnLimits.MaxDocuments = requiredDocuments
 	if err := store.machine.BeginTransitionCapture(capture.encoder); err != nil {
 		t.Fatalf("begin lease fault capture: %v", err)
@@ -581,7 +581,7 @@ func reopenSessionLeaseStoreAfterUnknownOutcome(
 ) {
 	t.Helper()
 	closeErr := errors.Join(
-		store.log.Close(), store.system.Collection.Close(), store.user.Collection.Close(),
+		store.log.Close(), store.system.Table.Close(), store.user.Table.Close(),
 		capture.collection.Close(), store.systemFile.Close(), store.userFile.Close(),
 		capture.file.Close(),
 	)
@@ -589,8 +589,8 @@ func reopenSessionLeaseStoreAfterUnknownOutcome(
 		t.Fatalf("close unknown-outcome store: %v", closeErr)
 	}
 	store.log = nil
-	store.system.Collection = nil
-	store.user.Collection = nil
+	store.system.Table = nil
+	store.user.Table = nil
 	store.systemFile = nil
 	store.userFile = nil
 	capture.collection = nil
@@ -608,8 +608,8 @@ func reopenSessionLeaseStoreAfterUnknownOutcome(
 	if err != nil {
 		t.Fatal(err)
 	}
-	collections, log, err := durable.OpenCollectionsWithTransactions(
-		store.dir, durable.TxnLogOptions{}, []durable.TransactionCollectionOpen{
+	collections, log, err := durable.OpenTablesWithTransactions(
+		store.dir, durable.TxnLogOptions{}, []durable.TransactionTableOpen{
 			{File: store.systemFile, Options: store.systemOptions},
 			{File: store.userFile, Options: store.userOptions},
 			{File: capture.file, Options: capture.options},
@@ -622,14 +622,14 @@ func reopenSessionLeaseStoreAfterUnknownOutcome(
 	store.user = targetOf(collections[1])
 	capture.collection = collections[2]
 	capture.encoder = &sessionLeaseCapture{target: TransitionCaptureTarget{
-		Name: "capture", Collection: capture.collection,
+		Name: "capture", Table: capture.collection,
 	}}
 	store.log = log
 	options := store.machineOptions
 	options.TransitionCapture = capture.encoder
 	store.machine, err = Open(
 		store.binding, store.bootstrap, store.system,
-		UserCollection{Name: "docs", Target: store.user}, store.log,
+		UserTable{Name: "docs", Target: store.user}, store.log,
 		options,
 	)
 	if err != nil {
@@ -640,7 +640,7 @@ func reopenSessionLeaseStoreAfterUnknownOutcome(
 type sessionLeaseCaptureStore struct {
 	path       string
 	file       *os.File
-	collection *durable.Collection
+	collection *durable.Table
 	options    durable.Options
 	encoder    *sessionLeaseCapture
 }
@@ -663,7 +663,7 @@ func newSessionLeaseCaptureStore(
 		t.Fatal(err)
 	}
 	store.encoder = &sessionLeaseCapture{target: TransitionCaptureTarget{
-		Name: "capture", Collection: store.collection,
+		Name: "capture", Table: store.collection,
 	}}
 	return store
 }
@@ -698,10 +698,10 @@ func (c *sessionLeaseCapture) Begin(
 	state State,
 	publish func(key, value []byte) error,
 ) error {
-	if c == nil || c.target.Collection == nil || state.Applied == 0 {
+	if c == nil || c.target.Table == nil || state.Applied == 0 {
 		return ErrTransitionCapture
 	}
-	if c.target.Collection.Len() == 0 {
+	if c.target.Table.Len() == 0 {
 		var key [8]byte
 		if publish == nil {
 			return ErrTransitionCapture

@@ -41,12 +41,12 @@ func TestStoreBuilderEquivalentAndMutable(t *testing.T) {
 				t.Fatal(err)
 			}
 			if collection.Len() != uint64(len(want)) || collection.Generation() != 1 {
-				t.Fatalf("built collection Len/Generation = %d/%d", collection.Len(), collection.Generation())
+				t.Fatalf("built table Len/Generation = %d/%d", collection.Len(), collection.Generation())
 			}
 			snap4, _ := collection.Snapshot()
-			checkCollectionSnapshot(t, snap4, want)
+			checkTableSnapshot(t, snap4, want)
 
-			// A built collection is still Put-mutable — the SQL driver stages
+			// A built table is still Put-mutable — the SQL driver stages
 			// transient point-lookup rows into one — and a snapshot retained across
 			// that Put keeps its original bytes.
 			before, _ := collection.Snapshot()
@@ -65,7 +65,7 @@ func TestStoreBuilderEquivalentAndMutable(t *testing.T) {
 
 const storeBuilderTemplateRows = 32
 
-func buildNestedTemplateCollection(t *testing.T) *Collection {
+func buildNestedTemplateTable(t *testing.T) *Table {
 	t.Helper()
 	builder, err := NewBuilder(Options{ChunkDocuments: 8, ShapeTapes: true})
 	if err != nil {
@@ -82,7 +82,7 @@ func buildNestedTemplateCollection(t *testing.T) *Collection {
 		t.Fatal(err)
 	}
 	// The exact index over the interned nested templates is declared online on
-	// the built collection; Builder no longer declares indexes itself.
+	// the built table; Builder no longer declares indexes itself.
 	if _, err := collection.CreateIndex(IndexDefinition{Name: "country", Paths: []string{"/profile/geo/country"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func buildNestedTemplateCollection(t *testing.T) *Collection {
 
 func TestStoreBuilderInternsNestedStructuralTemplates(t *testing.T) {
 	const rows = storeBuilderTemplateRows
-	collection := buildNestedTemplateCollection(t)
+	collection := buildNestedTemplateTable(t)
 	state := collection.state.Load()
 	if state.mappedDocs == nil || len(state.mappedDocs.templates) != 1 {
 		t.Fatalf("nested template catalog = %+v", state.mappedDocs)
@@ -150,7 +150,7 @@ func TestStoreBuilderInternsNestedStructuralTemplates(t *testing.T) {
 }
 
 func TestStoreBuilderNestedStructuralTemplateAllocs(t *testing.T) {
-	collection := buildNestedTemplateCollection(t)
+	collection := buildNestedTemplateTable(t)
 	pointer := vibejson.MustCompilePointer("/profile/geo/country")
 	values := make([]vibejson.RawValue, 0, storeBuilderTemplateRows)
 	var err error

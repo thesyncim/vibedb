@@ -140,7 +140,7 @@ func TestRecoveryJournalAtomicIndexedDeleteBatchSecondCrash(t *testing.T) {
 	}()
 	hookCalls := 0
 	recoveryJournalReplayBatchEntryHook = func(
-		replayed *Collection, _ storeio.RecoveryRecord, entryIndex int,
+		replayed *Table, _ storeio.RecoveryRecord, entryIndex int,
 	) error {
 		if entryIndex != 0 {
 			return nil
@@ -369,7 +369,7 @@ func testRecoveryJournalAtomicDispersedBatchWithTinyReopenGeometry(
 		secondCrash := errors.New("test: crash after unique recovery prefix")
 		prefixCalls := 0
 		recoveryJournalReplayBatchEntryHook = func(
-			replayed *Collection, _ storeio.RecoveryRecord, entryIndex int,
+			replayed *Table, _ storeio.RecoveryRecord, entryIndex int,
 		) error {
 			if prefixCalls != 0 || entryIndex != 0 {
 				return nil
@@ -401,7 +401,7 @@ func testRecoveryJournalAtomicDispersedBatchWithTinyReopenGeometry(
 	hookCalls := 0
 	pressureCheckpointed := false
 	recoveryJournalReplayBatchEntryHook = func(
-		replayed *Collection, _ storeio.RecoveryRecord, _ int,
+		replayed *Table, _ storeio.RecoveryRecord, _ int,
 	) error {
 		hookCalls++
 		if replayed.automaticCheckpoints.Load() != 0 {
@@ -697,7 +697,7 @@ func TestRecoveryJournalDeltaReplaySecondCrashSkipsDurablePrefix(t *testing.T) {
 	hookCalls := 0
 	var prefixGeneration uint64
 	recoveryJournalReplayBatchEntryHook = func(
-		coll *Collection, rec storeio.RecoveryRecord, entryIndex int,
+		coll *Table, rec storeio.RecoveryRecord, entryIndex int,
 	) error {
 		if rec.Generation != targetGeneration || entryIndex != 0 {
 			return nil
@@ -763,7 +763,7 @@ func TestRecoveryJournalDeltaReplaySecondCrashSkipsDurablePrefix(t *testing.T) {
 
 func TestRecoveryJournalCurrentFormatAdmitsRuntimeLaneChange(t *testing.T) {
 	options := journalDeltaTestOptions()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 128, options,
 	)
 	rootLazyBufferedJournal(t, coll)

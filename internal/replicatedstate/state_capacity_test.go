@@ -24,7 +24,7 @@ func TestTransitionCapacityUsesExactValidatedStateSize(t *testing.T) {
 				machine.system.Limits.MaxDocumentBytes = len(envelope)
 				machine.system.Limits.MaxDistinctMutations = 1
 				machine.system.Limits.MaxBatchBytes = len(stateKey) + len(envelope)
-				machine.options.TxnLimits.MaxCollections = 1
+				machine.options.TxnLimits.MaxTables = 1
 				machine.options.TxnLimits.MaxDocuments = 1
 				machine.options.TxnLimits.MaxBytes = int64(len(stateKey) + len(envelope))
 				check := func() error {
@@ -66,7 +66,7 @@ func TestTransitionCapacityReusesPersistedEnvelopeWithoutAllocations(t *testing.
 	machine.system.Limits.MaxDocumentBytes = MaxStateEnvelopeBytes
 	machine.system.Limits.MaxDistinctMutations = 1
 	machine.system.Limits.MaxBatchBytes = MaxStateEnvelopeBytes + len(stateKey)
-	machine.options.TxnLimits.MaxCollections = 1
+	machine.options.TxnLimits.MaxTables = 1
 	machine.options.TxnLimits.MaxDocuments = 1
 	machine.options.TxnLimits.MaxBytes = int64(machine.system.Limits.MaxBatchBytes)
 	if allocations := testing.AllocsPerRun(100, func() {

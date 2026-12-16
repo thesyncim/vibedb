@@ -10,19 +10,19 @@ import (
 )
 
 // newMinimumProfileExecutionSessionReclaim opens a ledger-home machine whose
-// hidden collection has exactly RequiredSystemCollectionLimits, the tightest
+// hidden table has exactly RequiredSystemTableLimits, the tightest
 // profile an owner may configure.
 func newMinimumProfileExecutionSessionReclaim(t *testing.T) *executionSessionReclaim {
 	t.Helper()
 	dir := t.TempDir()
-	required, ok := RequiredSystemCollectionLimits(constructionRetryWindow, true)
+	required, ok := RequiredSystemTableLimits(constructionRetryWindow, true)
 	if !ok {
 		t.Fatal("invalid ledger profile")
 	}
 	system := systemTargetOf(createTargetAt(t, dir, "ledger-system", durable.Options{
 		OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes, MaxDocumentBytes: required.MaxDocumentBytes,
 		MaxBatchDocuments: required.MaxDistinctMutations, MaxBatchBytes: required.MaxBatchBytes,
-	}).Collection)
+	}).Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
@@ -34,7 +34,7 @@ func newMinimumProfileExecutionSessionReclaim(t *testing.T) *executionSessionRec
 	options.TxnLimits.MaxDocuments = max(options.TxnLimits.MaxDocuments, required.MaxDistinctMutations)
 	options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
 	options.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
+	machine, err := Open(binding, bootstrap, system, UserTable{Name: "docs", Target: user}, log, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func (r *executionSessionReclaim) openAt(wall int64, client replication.ID128) u
 // TestExecutionSessionReclaimFitsTheMinimumSystemProfile reclaims sessions
 // whose retry ring is full and whose slots each reference a distinct
 // historical fence, the largest reclaim there is, on a machine whose hidden
-// collection has exactly the required limits: a takeover reclaims the
+// table has exactly the required limits: a takeover reclaims the
 // previous holder in its own entry, and an Open reclaims lapsed sessions only
 // as many as fit. Nothing is refused or poisoned, and every
 // fence reference is accounted, as each reopen proves.
@@ -78,7 +78,7 @@ func TestExecutionSessionReclaimFitsTheMinimumSystemProfile(t *testing.T) {
 	r := newMinimumProfileExecutionSessionReclaim(t)
 	machine := r.fixture.machine
 	window := machine.options.RetryWindow
-	required, _ := RequiredSystemCollectionLimits(window, true)
+	required, _ := RequiredSystemTableLimits(window, true)
 	if machine.system.Limits.MaxDistinctMutations != required.MaxDistinctMutations ||
 		machine.system.Limits.MaxBatchBytes != required.MaxBatchBytes {
 		t.Fatalf("system limits %+v, required %+v", machine.system.Limits, required)

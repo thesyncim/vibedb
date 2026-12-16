@@ -3,9 +3,9 @@
 // quiescent file, directory, or a copy: it does not take the writer lock and
 // does not apply the in-place materialization rollback that opening the store
 // would, so a concurrent writer may retire and reuse the extents it reads.
-// Database-directory verify runs the full store verifier on every collection
-// primary, opens txn.vtm and collection journals only to scan (it never
-// appends, syncs, recycles, or removes residue), reports a collection whose
+// Database-directory verify runs the full store verifier on every table
+// primary, opens txn.vtm and table journals only to scan (it never
+// appends, syncs, recycles, or removes residue), reports a table whose
 // journal or decisions remain but whose primary is absent, and lists every
 // unrecognized entry.
 //
@@ -33,8 +33,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -153,7 +153,7 @@ func runVerifyStore(path string) int {
 
 // txnVerifyFinding is one machine-parseable violation for a database
 // directory. Kind values are stable diagnostics the tests pin. Member names
-// the collection whose store file the full store verifier rejected.
+// the table whose store file the full store verifier rejected.
 type txnVerifyFinding struct {
 	Member  string
 	Kind    string
@@ -162,15 +162,15 @@ type txnVerifyFinding struct {
 	Detail  string
 }
 
-// memberVerifyReport is the full store verification of one collection primary.
+// memberVerifyReport is the full store verification of one table primary.
 type memberVerifyReport struct {
-	Collection string
-	File       string
-	Report     durable.VerifyReport
+	Table  string
+	File   string
+	Report durable.VerifyReport
 }
 
-// unknownEntry is a directory entry that is not a collection primary, a
-// collection journal, or txn.vtm. It is listed, not treated as a violation.
+// unknownEntry is a directory entry that is not a table primary, a
+// table journal, or txn.vtm. It is listed, not treated as a violation.
 type unknownEntry struct {
 	Name string
 	Type string
@@ -199,8 +199,8 @@ func runVerifyDatabase(dir string) int {
 			result = "fail"
 		}
 		fmt.Printf(
-			"member collection=%q file=%s documents=%d index_check=%q row_terms=%d postings=%d findings=%d unlisted=%d result=%s\n",
-			member.Collection, member.File, member.Report.Documents, member.Report.IndexCheck,
+			"member table=%q file=%s documents=%d index_check=%q row_terms=%d postings=%d findings=%d unlisted=%d result=%s\n",
+			member.Table, member.File, member.Report.Documents, member.Report.IndexCheck,
 			member.Report.IndexRowTerms, member.Report.IndexPostings, len(member.Report.Findings),
 			member.Report.UnlistedFindings, result,
 		)
@@ -252,12 +252,12 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			continue
 		}
 		path := filepath.Join(dir, base)
-		if name, ok := collectionname.Decode(base); ok {
+		if name, ok := tablename.Decode(base); ok {
 			member, err := verifyFile(path)
 			if err != nil {
 				return report, err
 			}
-			report.Members = append(report.Members, memberVerifyReport{Collection: name, File: base, Report: member})
+			report.Members = append(report.Members, memberVerifyReport{Table: name, File: base, Report: member})
 			for _, finding := range member.Findings {
 				report.Findings = append(report.Findings, txnVerifyFinding{
 					Member: name, Kind: finding.Kind, Offset: int64(finding.Offset),
@@ -275,7 +275,7 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			primaries[id.StoreID] = id
 			continue
 		}
-		if _, ok := collectionname.DecodeJournal(base); ok {
+		if _, ok := tablename.DecodeJournal(base); ok {
 			id, conds, err := scanJournalPairing(path)
 			if err != nil {
 				report.Findings = append(report.Findings, txnVerifyFinding{
@@ -298,17 +298,17 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 		}
 	}
 	// A clean close leaves no orphan journal: database open removes them. A
-	// journal whose primary is absent therefore names a collection the copy
+	// journal whose primary is absent therefore names a table the copy
 	// lost.
 	for _, journal := range journals {
 		if _, ok := primaries[journal.StoreID]; ok {
 			continue
 		}
-		name, _ := collectionname.DecodeJournal(filepath.Base(journal.Path))
+		name, _ := tablename.DecodeJournal(filepath.Base(journal.Path))
 		report.Findings = append(report.Findings, txnVerifyFinding{
-			Kind: "missing_collection",
+			Kind: "missing_table",
 			Detail: fmt.Sprintf(
-				"journal %s names collection %q (store %x) but its primary is absent",
+				"journal %s names table %q (store %x) but its primary is absent",
 				filepath.Base(journal.Path), name, journal.StoreID,
 			),
 		})
@@ -383,7 +383,7 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 	markerID := decisions.MarkerID()
 	epoch := decisions.Epoch()
 	decisions.RangeDecisions(func(
-		txnID uint64, targets []storeio.TxnCollectionRef) bool {
+		txnID uint64, targets []storeio.TxnTableRef) bool {
 		report.Decisions++
 		for _, p := range targets {
 			if decisions.Retired(p.StoreID) {

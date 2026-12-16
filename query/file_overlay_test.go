@@ -64,7 +64,7 @@ func TestFileOverlayMergesWritesOverIndexedSnapshot(t *testing.T) {
 	}
 	defer file.Close()
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 4},
+		Table: store.Options{ChunkDocuments: 4},
 		Indexes: []store.IndexDefinition{{
 			Name: "active", Paths: []string{"/active"},
 		}},
@@ -135,7 +135,7 @@ func TestFileOverlayRejectsInvalidSources(t *testing.T) {
 	}
 	defer file.Close()
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 4},
+		Table: store.Options{ChunkDocuments: 4},
 	})
 	if err != nil {
 		t.Fatal(err)

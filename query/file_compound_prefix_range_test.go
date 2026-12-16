@@ -13,7 +13,7 @@ import (
 func openDurablePairForCompoundTest(
 	t testing.TB,
 	indexes []store.IndexDefinition,
-) (indexed, unindexed *durable.Collection, indexedPath string, indexedOpts durable.Options) {
+) (indexed, unindexed *durable.Table, indexedPath string, indexedOpts durable.Options) {
 	t.Helper()
 	dir := t.TempDir()
 	fIdx, err := os.CreateTemp(dir, "compound-idx-*")
@@ -55,7 +55,7 @@ func openDurablePairForCompoundTest(
 
 func putBatchBoth(
 	t testing.TB,
-	indexed, plain *durable.Collection,
+	indexed, plain *durable.Table,
 	keys, docs [][]byte,
 ) {
 	t.Helper()
@@ -795,7 +795,9 @@ func TestDurableCompoundIndexCorrelatedBoundPredicates(t *testing.T) {
 	}
 
 	sStr := func(s string) scalar { return scalar{kind: kindString, sval: s} }
-	sInt := func(n int64) scalar { return scalar{kind: kindNumber, isInt: true, ival: n, num: fmt.Appendf(nil, "%d", n)} }
+	sInt := func(n int64) scalar {
+		return scalar{kind: kindNumber, isInt: true, ival: n, num: fmt.Appendf(nil, "%d", n)}
+	}
 	sBool := func(b bool) scalar { return scalar{kind: kindBool, bval: b} }
 
 	type corrCase struct {

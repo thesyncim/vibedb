@@ -71,7 +71,7 @@ func TestFusedTerminalReclaimsTheReleasedPinsHolderSession(t *testing.T) {
 	if _, found, err := machine.LookupExecutionPin(acquire.PinID); err != nil || found {
 		t.Fatalf("the released pin's record survived: found=%t err=%v", found, err)
 	}
-	if _, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Collection}, SessionStorageKey(holder), nil); err != nil || found {
+	if _, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Table}, SessionStorageKey(holder), nil); err != nil || found {
 		t.Fatalf("the released pin's holder session survived: found=%t err=%v", found, err)
 	}
 	after := machine.state

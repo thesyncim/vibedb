@@ -7,7 +7,7 @@ import (
 )
 
 func TestSnapshotAnalyzePinsRowsAndPreservesNumericEquality(t *testing.T) {
-	collection := &Collection{}
+	collection := &Table{}
 	for key, doc := range map[string]string{"a": `{"v":1,"n":null}`, "b": `{"v":1.0}`, "c": `{"v":2,"n":3}`} {
 		if _, err := collection.Put(key, []byte(doc)); err != nil {
 			t.Fatal(err)

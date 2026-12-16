@@ -17,7 +17,7 @@ import (
 // competitive corpus (100k ~249 B documents) and reports p50 nanoseconds for
 // point pipelines and nanoseconds per document for scan-shaped lanes.
 
-func unifiedBenchSource(tb testing.TB, keys []string, docs [][]byte) *store.Collection {
+func unifiedBenchSource(tb testing.TB, keys []string, docs [][]byte) *store.Table {
 	tb.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -35,7 +35,7 @@ func unifiedBenchSource(tb testing.TB, keys []string, docs [][]byte) *store.Coll
 	return built
 }
 
-func unifiedBenchStore(b *testing.B, keys []string, docs [][]byte, options Options) *Collection {
+func unifiedBenchStore(b *testing.B, keys []string, docs [][]byte, options Options) *Table {
 	return unifiedBenchStoreWith(b, keys, docs, options, Options{
 		ResidentBytes: 256 << 20, Backend: BackendPortable,
 	})
@@ -43,7 +43,7 @@ func unifiedBenchStore(b *testing.B, keys []string, docs [][]byte, options Optio
 
 func unifiedBenchStoreWith(
 	tb testing.TB, keys []string, docs [][]byte, createOptions, openOptions Options,
-) *Collection {
+) *Table {
 	tb.Helper()
 	dir := tb.TempDir()
 	path := filepath.Join(dir, "bench.vibe")
@@ -67,7 +67,7 @@ func unifiedBenchStoreWith(
 	}
 	tb.Cleanup(func() {
 		if err := collection.Close(); err != nil {
-			tb.Errorf("close benchmark collection: %v", err)
+			tb.Errorf("close benchmark table: %v", err)
 		}
 		if err := reopened.Close(); err != nil {
 			tb.Errorf("close benchmark file: %v", err)

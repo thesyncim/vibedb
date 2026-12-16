@@ -18,9 +18,9 @@ func relationJoinDatabase(t testing.TB) *store.Database {
 	db := &store.Database{}
 	put := func(name string, docs ...string) {
 		t.Helper()
-		collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+		collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 		if err != nil {
-			t.Fatalf("CreateCollection(%q): %v", name, err)
+			t.Fatalf("CreateTable(%q): %v", name, err)
 		}
 		for i, doc := range docs {
 			if _, err := collection.Put(fmt.Sprintf("%s-%d", name, i), []byte(doc)); err != nil {
@@ -71,7 +71,7 @@ func runRelationJoinSQL(t *testing.T, db *store.Database, src string) (*Statemen
 	}
 	var exec Exec
 	cursor, err := statement.RunInto(
-		&exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	if err != nil {
 		t.Fatalf("RunInto(%q): %v", src, err)
@@ -276,7 +276,7 @@ func TestRelationJoinNestedOperandPlaceholderBasesAndPreparedReuse(t *testing.T)
 	if statement.NumParams() != 3 {
 		t.Fatalf("NumParams = %d, want 3", statement.NumParams())
 	}
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	collect := func(args []any) []string {
 		cursor, err := statement.RunInto(&exec, source, args)
@@ -329,7 +329,7 @@ func TestRelationJoinCTEMaterializationPolicies(t *testing.T) {
 			}
 			var exec Exec
 			_, err = statement.RunInto(
-				&exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+				&exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -405,7 +405,7 @@ func TestRelationJoinMergedUsingOwnsEscapedDecodedStrings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	cursor, err := statement.RunInto(&exec, source, nil)
 	if err != nil {
@@ -492,7 +492,7 @@ func TestRelationJoinExplainReportsLogicalAndMeasuredStages(t *testing.T) {
 
 	var exec Exec
 	_, err = statement.RunInto(
-		&exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -558,7 +558,7 @@ func TestRelationJoinBudgetsCancellationAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	exec.Options.JoinPairBytes = 1
 	_, err = statement.RunInto(&exec, source, nil)
@@ -607,7 +607,7 @@ func TestRelationJoinFinalResultLimitDoesNotTruncateOperands(t *testing.T) {
 	}
 	exec := Exec{Options: ExecOptions{ResultRows: 2}}
 	_, err = statement.RunInto(
-		&exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -636,7 +636,7 @@ func TestRelationJoinWarmExecutionAllocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		source := FromDatabase(db.Snapshot(), statement.Collection())
+		source := FromDatabase(db.Snapshot(), statement.Table())
 		exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 		run := func() {
 			if _, err := statement.RunInto(&exec, source, nil); err != nil {
@@ -666,7 +666,7 @@ func TestRelationJoinIndependentPreparedStatementsRace(t *testing.T) {
 				return
 			}
 			var exec Exec
-			source := FromDatabase(snapshot, statement.Collection())
+			source := FromDatabase(snapshot, statement.Table())
 			for run := 0; run < 20; run++ {
 				cursor, err := statement.RunInto(&exec, source, nil)
 				if err != nil {
@@ -709,7 +709,7 @@ func TestRelationJoinDeterministicRandomizedDifferential(t *testing.T) {
 	left, right, third := makeRows(17), makeRows(13), makeRows(11)
 	db := &store.Database{}
 	put := func(name string, rows []relationJoinReferenceRow) {
-		collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 4})
+		collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 4})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -822,7 +822,7 @@ func BenchmarkRelationJoinWarmed(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			source := FromDatabase(db.Snapshot(), statement.Collection())
+			source := FromDatabase(db.Snapshot(), statement.Table())
 			exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 			if _, err := statement.RunInto(&exec, source, nil); err != nil {
 				b.Fatal(err)
@@ -841,11 +841,11 @@ func BenchmarkRelationJoinWarmed(b *testing.B) {
 func TestRelationJoinSinglePassPairBufferBoundedByIntermediateBudget(t *testing.T) {
 	const sideRows = 200
 	db := &store.Database{}
-	aColl, err := db.CreateCollection("a", store.Options{ChunkDocuments: 64})
+	aColl, err := db.CreateTable("a", store.Options{ChunkDocuments: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bColl, err := db.CreateCollection("b", store.Options{ChunkDocuments: 64})
+	bColl, err := db.CreateTable("b", store.Options{ChunkDocuments: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -874,7 +874,7 @@ func TestRelationJoinSinglePassPairBufferBoundedByIntermediateBudget(t *testing.
 			IntermediateBytes: operandAllowance + outputAllowance + 64<<10,
 		},
 	}
-	_, err = statement.RunInto(&exec, FromDatabase(snap, statement.Collection()), nil)
+	_, err = statement.RunInto(&exec, FromDatabase(snap, statement.Table()), nil)
 	var budgetErr *IntermediateBudgetError
 	if !errors.As(err, &budgetErr) {
 		t.Fatalf("error = %T %v, want *IntermediateBudgetError", err, err)
@@ -895,7 +895,7 @@ func BenchmarkRelationJoinSinglePass(b *testing.B) {
 		rightRows = 1000
 	)
 	db := &store.Database{}
-	leftColl, err := db.CreateCollection("left_tbl", store.Options{ChunkDocuments: 64})
+	leftColl, err := db.CreateTable("left_tbl", store.Options{ChunkDocuments: 64})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -908,7 +908,7 @@ func BenchmarkRelationJoinSinglePass(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	rightColl, err := db.CreateCollection("right_tbl", store.Options{ChunkDocuments: 64})
+	rightColl, err := db.CreateTable("right_tbl", store.Options{ChunkDocuments: 64})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -945,7 +945,7 @@ func BenchmarkRelationJoinSinglePass(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer statement.Release()
-			source := FromDatabase(snap, statement.Collection())
+			source := FromDatabase(snap, statement.Table())
 			exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 			if _, err := statement.RunInto(&exec, source, nil); err != nil {
 				b.Fatal(err)

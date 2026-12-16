@@ -251,7 +251,7 @@ func TestFilePrimaryRepackPreservesOpaqueOverflow(t *testing.T) {
 	options.InlineValueBytes = 128
 	options.MaxDocumentBytes = 8 << 10
 	options.Indexes = nil
-	options.Collection = store.Options{}
+	options.Table = store.Options{}
 	sourcePath := filepath.Join(dir, "opaque-source.vibe")
 	sourceFile, err := os.OpenFile(
 		sourcePath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
@@ -304,7 +304,7 @@ func TestFilePrimaryRepackPreservesOpaqueOverflow(t *testing.T) {
 }
 
 // repackTestAdjacency reports the lexical-adjacency locality ratio for the
-// collection's current durable graph, plus its file end.
+// table's current durable graph, plus its file end.
 //
 // Locality means each lexically-adjacent leaf is placed immediately after its
 // predecessor, so |offset[i]-offset[i-1]| equals extent[i-1] for a perfectly
@@ -323,7 +323,7 @@ func TestFilePrimaryRepackPreservesOpaqueOverflow(t *testing.T) {
 // contiguous with zero reclaimable inter-leaf space. Pairing each delta with its
 // own predecessor extent removes that size-class bias while still catching real
 // scatter.
-func repackTestAdjacency(t *testing.T, collection *Collection) (float64, uint64) {
+func repackTestAdjacency(t *testing.T, collection *Table) (float64, uint64) {
 	t.Helper()
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)

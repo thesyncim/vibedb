@@ -23,7 +23,7 @@ func TestNestedStatementFrameDoesNotRetainCallerArguments(t *testing.T) {
 	var exec Exec
 	args := []any{[]byte("pro"), []byte("c1")}
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(snapshot, stmt.Collection()), args,
+		&exec, FromDatabase(snapshot, stmt.Table()), args,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestNestedStatementFrameDoesNotRetainCallerArguments(t *testing.T) {
 
 	exec.Options.IntermediateBytes = 1
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(snapshot, stmt.Collection()), args,
+		&exec, FromDatabase(snapshot, stmt.Table()), args,
 	); !errors.Is(err, ErrIntermediateBudget) {
 		t.Fatalf("bounded execution error = %v, want %v", err, ErrIntermediateBudget)
 	}
@@ -43,7 +43,7 @@ func TestNestedStatementFrameDoesNotRetainCallerArguments(t *testing.T) {
 
 	exec.Options.IntermediateBytes = -1
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(snapshot, stmt.Collection()), []any{"pro", "c1"},
+		&exec, FromDatabase(snapshot, stmt.Table()), []any{"pro", "c1"},
 	); err != nil {
 		t.Fatalf("reuse after bounded failure: %v", err)
 	}

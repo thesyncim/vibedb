@@ -2,10 +2,10 @@ package replicatedstate
 
 import "testing"
 
-func TestRequiredSystemCollectionLimitsCoverDurableBatchGeometry(t *testing.T) {
+func TestRequiredSystemTableLimitsCoverDurableBatchGeometry(t *testing.T) {
 	for _, ledger := range []bool{false, true} {
 		for retry := uint16(1); retry <= MaxSessionRetryWindow; retry++ {
-			limits, ok := RequiredSystemCollectionLimits(retry, ledger)
+			limits, ok := RequiredSystemTableLimits(retry, ledger)
 			if !ok {
 				t.Fatalf("ledger=%t retry=%d: missing limits", ledger, retry)
 			}
@@ -19,7 +19,7 @@ func TestRequiredSystemCollectionLimitsCoverDurableBatchGeometry(t *testing.T) {
 		}
 	}
 	for _, retry := range []uint16{0, MaxSessionRetryWindow + 1} {
-		if _, ok := RequiredSystemCollectionLimits(retry, true); ok {
+		if _, ok := RequiredSystemTableLimits(retry, true); ok {
 			t.Fatalf("invalid retry window %d accepted", retry)
 		}
 	}

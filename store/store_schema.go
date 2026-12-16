@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibejson/document"
 )
 
-// SchemaType is a set of JSON types accepted by one collection constraint.
+// SchemaType is a set of JSON types accepted by one table constraint.
 // SchemaInteger is the subset of numbers written without a fraction or
 // exponent. Combine constants with | to describe a union such as a nullable
 // string.
@@ -46,10 +46,10 @@ const (
 var (
 	// ErrSchemaDefinition reports an invalid root type, field type, path,
 	// or duplicate path while compiling a schema.
-	ErrSchemaDefinition = errors.New("vibedb: invalid collection schema")
+	ErrSchemaDefinition = errors.New("vibedb: invalid table schema")
 	// ErrSchemaViolation reports a valid JSON document that does not
-	// satisfy its collection's optional compiled schema.
-	ErrSchemaViolation = errors.New("vibedb: collection schema violation")
+	// satisfy its table's optional compiled schema.
+	ErrSchemaViolation = errors.New("vibedb: table schema violation")
 )
 
 // SchemaField constrains one RFC 6901 path. Required distinguishes an
@@ -77,7 +77,7 @@ type compiledStoreSchemaField struct {
 }
 
 // Schema is an immutable compiled schema safe for concurrent validation and
-// reuse by any number of Collection, Builder, or durable Collection instances.
+// reuse by any number of Table, Builder, or durable Table instances.
 // Validation walks the document's existing structural index and allocates
 // nothing on success.
 type Schema struct {

@@ -15,7 +15,7 @@ import (
 )
 
 // blockingPointReadValidator makes the read-side critical section observable
-// without adding a hook to production durable collections. Its ownership
+// without adding a hook to production durable tables. Its ownership
 // method is called while Machine.mu is held and its mutation methods remain
 // the ordinary deterministic fixture validator.
 type blockingPointReadValidator struct {
@@ -209,7 +209,7 @@ func TestPointReadIntoPublishesPoisonBeforeReleasingSharedReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(intentKey[:], []byte("corrupt-intent"))
 	}); err != nil {
 		t.Fatalf("install corrupt intent: %v", err)

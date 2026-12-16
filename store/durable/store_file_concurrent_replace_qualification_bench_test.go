@@ -243,7 +243,7 @@ func benchmarkConcurrentExistingKeyReplaceCase(
 
 func concurrentReplaceLanes(
 	b *testing.B,
-	collection *Collection,
+	collection *Table,
 	keys, first, second [][]byte,
 	clients int,
 	sameBucket bool,
@@ -351,7 +351,7 @@ func concurrentReplaceLaneFromIndices(
 
 func certifyConcurrentReplaceLanes(
 	b *testing.B,
-	collection *Collection,
+	collection *Table,
 	lanes []concurrentReplaceLane,
 	sameBucket bool,
 ) {

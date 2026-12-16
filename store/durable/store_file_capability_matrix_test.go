@@ -9,15 +9,15 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/conformance"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
 // TestNativeCapabilityMatrix consumes every native row in the public
 // conformance manifest. Every listed operation expands into an independent
-// subtest and fresh collection; indexed rows additionally compare both posting
+// subtest and fresh table; indexed rows additionally compare both posting
 // candidates and exact answers with an independent scan oracle before and
 // after reopen. Multi-table rows drive durable.Database.Update across every
 // DatabaseTxn lane (and refuse DatabaseTxnErrorLanes).
@@ -101,7 +101,7 @@ func runNativeOneTableCapability(
 		assertNativeCapabilityContent(t, fixture.collection, before)
 		assertNativeCapabilityIndexes(t, fixture.collection)
 		if fixture.collection.PersistenceError() != nil {
-			t.Fatalf("capability refusal poisoned collection: %v",
+			t.Fatalf("capability refusal poisoned table: %v",
 				fixture.collection.PersistenceError())
 		}
 		if _, putErr := fixture.collection.Put(
@@ -144,7 +144,7 @@ func runNativeOneTableCapability(
 type nativeCapabilityFixture struct {
 	path       string
 	file       *os.File
-	collection *Collection
+	collection *Table
 	options    Options
 }
 
@@ -204,8 +204,8 @@ func nativeCapabilityReopenGate(
 
 func nativeCapabilityOptions(lane conformance.Lane, indexed bool) Options {
 	options := Options{
-		Collection: store.Options{ChunkDocuments: 4},
-		Backend:    BackendPortable, WriteMode: WriteBuffered,
+		Table:   store.Options{ChunkDocuments: 4},
+		Backend: BackendPortable, WriteMode: WriteBuffered,
 		ResidentBytes: 16 << 20, MaxKeyBytes: 128,
 		InlineValueBytes: 512, MaxDocumentBytes: 2048,
 		MaxBatchDocuments: 16, MaxSnapshotLeases: 32,
@@ -267,7 +267,7 @@ func (f *nativeCapabilityFixture) close(t *testing.T) {
 }
 
 func applyNativeCapability(
-	collection *Collection, transaction conformance.Transaction,
+	collection *Table, transaction conformance.Transaction,
 	keys conformance.Keys, operation conformance.Operation, callback func(),
 ) error {
 	if transaction == conformance.Autocommit {
@@ -375,7 +375,7 @@ func applyNativeCapability(
 }
 
 func assertNativeCapabilityRollback(
-	t *testing.T, collection *Collection, transaction conformance.Transaction,
+	t *testing.T, collection *Table, transaction conformance.Transaction,
 ) {
 	t.Helper()
 	want := nativeCapabilityContent(t, collection)
@@ -428,7 +428,7 @@ func runNativeDatabaseTxnCapability(
 	err = fixture.db.Update(func(batch *DatabaseBatch) error {
 		callbackRan = true
 		for _, name := range fixture.names {
-			wb, collErr := batch.Collection(name)
+			wb, collErr := batch.Table(name)
 			if collErr != nil {
 				return collErr
 			}
@@ -466,7 +466,7 @@ func runNativeDatabaseTxnCapability(
 		if collection.Generation() <= generations[name] {
 			t.Fatalf("%s did not publish: generation %d", name, collection.Generation())
 		}
-		snap, ok := old.Collection(name)
+		snap, ok := old.Table(name)
 		if !ok {
 			t.Fatalf("old snapshot missing %s", name)
 		}
@@ -499,7 +499,7 @@ type nativeDatabaseTxnFixture struct {
 	dir         string
 	db          *Database
 	names       []string
-	collections map[string]*Collection
+	collections map[string]*Table
 	options     Options
 }
 
@@ -515,7 +515,7 @@ func openNativeDatabaseTxnFixture(
 		async := options
 		async.Durability = DurabilityAsyncVisible
 		for _, name := range names {
-			filename, ok := collectionname.Encode(name)
+			filename, ok := tablename.Encode(name)
 			if !ok {
 				t.Fatalf("encode %q", name)
 			}
@@ -541,19 +541,19 @@ func openNativeDatabaseTxnFixture(
 		}
 		fixture := &nativeDatabaseTxnFixture{
 			dir: dir, db: db, names: names,
-			collections: make(map[string]*Collection, len(names)),
+			collections: make(map[string]*Table, len(names)),
 			options:     options,
 		}
 		for _, name := range names {
-			collection, ok := db.Collection(name)
+			collection, ok := db.Table(name)
 			if !ok {
-				t.Fatalf("missing collection %q", name)
+				t.Fatalf("missing table %q", name)
 			}
 			if !collection.chainFenceSync() {
 				t.Fatalf("%s is not chain-fence after async→sync reopen", name)
 			}
 			fixture.collections[name] = collection
-			seedNativeCapabilityCollection(t, collection)
+			seedNativeCapabilityTable(t, collection)
 		}
 		return fixture
 	}
@@ -564,21 +564,21 @@ func openNativeDatabaseTxnFixture(
 	}
 	fixture := &nativeDatabaseTxnFixture{
 		dir: dir, db: db, names: names,
-		collections: make(map[string]*Collection, len(names)),
+		collections: make(map[string]*Table, len(names)),
 		options:     options,
 	}
 	for _, name := range names {
-		collection, err := db.CreateCollection(name, options)
+		collection, err := db.CreateTable(name, options)
 		if err != nil {
 			t.Fatal(err)
 		}
 		fixture.collections[name] = collection
-		seedNativeCapabilityCollection(t, collection)
+		seedNativeCapabilityTable(t, collection)
 	}
 	return fixture
 }
 
-func seedNativeCapabilityCollection(t *testing.T, collection *Collection) {
+func seedNativeCapabilityTable(t *testing.T, collection *Table) {
 	t.Helper()
 	for i, key := range []string{"a", "b", "c", "d"} {
 		if _, err := collection.Put([]byte(key), nativeCapabilityDoc("old", i)); err != nil {
@@ -603,9 +603,9 @@ func (f *nativeDatabaseTxnFixture) reopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.db = db
-	f.collections = make(map[string]*Collection, len(f.names))
+	f.collections = make(map[string]*Table, len(f.names))
 	for _, name := range f.names {
-		collection, ok := db.Collection(name)
+		collection, ok := db.Table(name)
 		if !ok {
 			t.Fatalf("reopen missing %q", name)
 		}
@@ -681,7 +681,7 @@ func assertNativeDatabaseTxnRollback(t *testing.T, fixture *nativeDatabaseTxnFix
 	}
 	err := fixture.db.Update(func(batch *DatabaseBatch) error {
 		for _, name := range fixture.names {
-			wb, collErr := batch.Collection(name)
+			wb, collErr := batch.Table(name)
 			if collErr != nil {
 				return collErr
 			}
@@ -689,14 +689,14 @@ func assertNativeDatabaseTxnRollback(t *testing.T, fixture *nativeDatabaseTxnFix
 				return err
 			}
 		}
-		last, err := batch.Collection(fixture.names[len(fixture.names)-1])
+		last, err := batch.Table(fixture.names[len(fixture.names)-1])
 		if err != nil {
 			return err
 		}
 		return last.Put([]byte("rollback-bad"), []byte(`{"group":`))
 	})
 	if err == nil {
-		t.Fatal("malformed multi-collection batch succeeded")
+		t.Fatal("malformed multi-table batch succeeded")
 	}
 	for name, collection := range fixture.collections {
 		if collection.Generation() != generations[name] {
@@ -712,7 +712,7 @@ func nativeCapabilityDoc(group string, n int) []byte {
 	return fmt.Appendf(nil, `{"group":%q,"n":%d}`, group, n)
 }
 
-func nativeCapabilityContent(t *testing.T, collection *Collection) map[string]string {
+func nativeCapabilityContent(t *testing.T, collection *Table) map[string]string {
 	t.Helper()
 	snapshot, err := collection.Snapshot()
 	if err != nil {
@@ -735,7 +735,7 @@ func nativeCapabilitySnapshotContent(t *testing.T, snapshot *Snapshot) map[strin
 }
 
 func assertNativeCapabilityContent(
-	t *testing.T, collection *Collection, want map[string]string,
+	t *testing.T, collection *Table, want map[string]string,
 ) {
 	t.Helper()
 	if got := nativeCapabilityContent(t, collection); !nativeMapsEqual(got, want) {
@@ -755,7 +755,7 @@ func nativeMapsEqual(a, b map[string]string) bool {
 	return true
 }
 
-func assertNativeCapabilityIndexes(t *testing.T, collection *Collection) {
+func assertNativeCapabilityIndexes(t *testing.T, collection *Table) {
 	t.Helper()
 	snapshot, err := collection.Snapshot()
 	if err != nil {

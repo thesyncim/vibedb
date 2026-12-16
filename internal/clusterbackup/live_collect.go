@@ -297,7 +297,7 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 
 	// Phase 3: atomically promote staged drafts, write/fsync any consistency
 	// sidecar BEFORE certificate rename, and commit c-<digest> under r.mu.Lock().
-	committedCert, committed, err := r.commitLiveCollection(
+	committedCert, committed, err := r.commitLiveTable(
 		draftID, operation, authority, certificate, raw,
 		artifactBytes.Load(), sidecarRaw, sidecarSnapshotTS,
 		&reservedBytes, opts.checkExisting,
@@ -338,7 +338,7 @@ func (r *BackupRepository) cleanupLiveDrafts(draftID [sha256.Size]byte, count in
 	}
 }
 
-func (r *BackupRepository) commitLiveCollection(
+func (r *BackupRepository) commitLiveTable(
 	draftID [sha256.Size]byte,
 	operation [sha256.Size]byte,
 	authority CatalogCut,

@@ -7,7 +7,7 @@ import (
 
 // recursiveCTEClauseExtension recognizes the standard SEARCH/CYCLE clauses
 // without making either word globally reserved. They remain usable as JSON
-// field and collection identifiers everywhere the grammar is unambiguous.
+// field and table identifiers everywhere the grammar is unambiguous.
 func recursiveCTEClauseExtension(tok token) string {
 	if tok.kind != tokIdent {
 		return ""
@@ -335,7 +335,7 @@ func scanRecursiveCTESelect(
 	}
 	for i := range query.From {
 		ref := &query.From[i]
-		if ref.Kind == RelationCollection && ref.UnresolvedCTE.Kind == kind {
+		if ref.Kind == RelationTable && ref.UnresolvedCTE.Kind == kind {
 			scan.count++
 			if scan.first == nil {
 				scan.first = ref

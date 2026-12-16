@@ -22,14 +22,14 @@ import (
 // So the assertion is internal consistency rather than a value oracle. There is
 // no oracle for arbitrary bytes, but there is one for a store's own answers: the
 // chunk-tree scan and the key directory are two independent traversals of the
-// same collection, so they must agree, and whatever they return must be a
+// same table, so they must agree, and whatever they return must be a
 // document the store could have accepted in the first place, which means valid
 // JSON. Either of those failing means recovery admitted a page it should have
 // rejected.
 
 func fuzzRecoveryOptions() Options {
 	options := testFileStoreOptions()
-	options.Collection.ChunkDocuments = 4
+	options.Table.ChunkDocuments = 4
 	options.InlineValueBytes = 256
 	options.Indexes = []store.IndexDefinition{{Name: "status", Paths: []string{"/status"}}}
 	options.ResidentBytes = 8 << 20
@@ -42,7 +42,7 @@ func fuzzRecoveryOptions() Options {
 // bytes that already parse. Seeding with valid files is what makes this target
 // reach the decoders at all: a fuzzer starting from noise spends its whole
 // budget being rejected by the superblock magic.
-func fuzzRecoverySeedImage(f *testing.F, build func(*Collection) error) []byte {
+func fuzzRecoverySeedImage(f *testing.F, build func(*Table) error) []byte {
 	f.Helper()
 	path := filepath.Join(f.TempDir(), "seed")
 	file, err := os.Create(path)
@@ -73,7 +73,7 @@ func fuzzRecoverySeedImage(f *testing.F, build func(*Collection) error) []byte {
 	return image
 }
 
-// Given arbitrary bytes, when they are opened as a collection, then the open
+// Given arbitrary bytes, when they are opened as a table, then the open
 // either fails or yields a store whose two traversals agree, whose documents are
 // documents, and which closes — and never panics or runs unbounded.
 func FuzzDurableRecovery(f *testing.F) {
@@ -81,10 +81,10 @@ func FuzzDurableRecovery(f *testing.F) {
 
 	// A store that has only ever been created, so the seed covers the smallest
 	// legal image and the first-generation superblock.
-	empty := fuzzRecoverySeedImage(f, func(*Collection) error { return nil })
+	empty := fuzzRecoverySeedImage(f, func(*Table) error { return nil })
 	// A steady-state store: several chunks, an index, and an overflow value,
 	// and a free set with something in it.
-	populated := fuzzRecoverySeedImage(f, func(collection *Collection) error {
+	populated := fuzzRecoverySeedImage(f, func(collection *Table) error {
 		for round := range 3 {
 			for i := range 12 {
 				padding := 40
@@ -157,11 +157,11 @@ func commitCrashKey(i int) string {
 // reporting that is correct behaviour. What is not allowed is answering. A
 // document returned by the scan that the key directory does not hold, or holds
 // differently, means the two roots the superblock published describe different
-// collections. A returned document that is not valid JSON means a payload was
+// tables. A returned document that is not valid JSON means a payload was
 // admitted without being validated, which is what the admission-time directory
 // check exists to prevent and what a zero-copy reader would then hand to a
 // caller as a borrowed view.
-func assertFuzzRecoveredStoreIsSelfConsistent(t *testing.T, collection *Collection) {
+func assertFuzzRecoveredStoreIsSelfConsistent(t *testing.T, collection *Table) {
 	t.Helper()
 	snapshot, err := collection.Snapshot()
 	if err != nil {

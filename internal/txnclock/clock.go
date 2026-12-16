@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 )
 
-// HistoryKeys caps retained per-collection conflict history independently of
-// collection size or transaction lifetime. Reaching it is deliberately rare:
+// HistoryKeys caps retained per-table conflict history independently of
+// table size or transaction lifetime. Reaching it is deliberately rare:
 // the oldest active transaction is conservatively marked conflicting, history
 // restarts at the overflowing write, and transactions begun afterwards retain
 // exact per-key semantics.
@@ -31,7 +31,7 @@ const HistoryKeys = 4096
 // Finish rebuilds the map without obsolete entries. Once the last transaction
 // finishes, it releases the map entirely. Live memory is therefore proportional
 // to keys changed since the oldest active transaction began, rather than to the
-// collection's lifetime or key byte size.
+// table's lifetime or key byte size.
 //
 // Active and Writes are exported so in-module adapters can mirror them for
 // white-box tests without duplicating clock state.

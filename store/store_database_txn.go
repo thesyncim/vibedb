@@ -13,35 +13,35 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Multi-collection write (Memory / heap profile).
+// Multi-table write (Memory / heap profile).
 //
-// A single [Collection.Put] or [Collection.Delete] publishes through one atomic
-// state pointer under that collection's writer lock. Applying the same idea to
-// several collections one after another does not compose into one database
+// A single [Table.Put] or [Table.Delete] publishes through one atomic
+// state pointer under that table's writer lock. Applying the same idea to
+// several tables one after another does not compose into one database
 // transaction: a [Database.Snapshot] that interleaves the stores can observe a
-// partial member set. UpdateCollections closes that window by staging every
+// partial member set. UpdateTables closes that window by staging every
 // participant's entry set first, then holding every participant writer in the
 // catalog's global name order while flipping all published-state pointers
 // inside the hold — the write dual of [Database.Snapshot]'s lock protocol.
 //
 // There is no durability dimension. Bounded admission mirrors the durable
 // engine's zero-value batch defaults (per-participant document and byte
-// ceilings, and a hard collection-count cap).
+// ceilings, and a hard table-count cap).
 
 var (
-	// ErrBatchTooLarge reports a per-collection staged set that exceeds the
+	// ErrBatchTooLarge reports a per-table staged set that exceeds the
 	// heap transaction admission bound. Nothing was published.
-	ErrBatchTooLarge = errors.New("vibedb: collection write batch exceeds configured bound")
-	// ErrBatchClosed reports use of a WriteBatch after the UpdateCollections
+	ErrBatchTooLarge = errors.New("vibedb: table write batch exceeds configured bound")
+	// ErrBatchClosed reports use of a WriteBatch after the UpdateTables
 	// that owns it returned.
-	ErrBatchClosed = errors.New("vibedb: collection write batch is no longer active")
-	// ErrTxnTooLarge reports a multi-collection apply that exceeds a
-	// cross-target bound (collection count). Nothing was staged.
+	ErrBatchClosed = errors.New("vibedb: table write batch is no longer active")
+	// ErrTxnTooLarge reports a multi-table apply that exceeds a
+	// cross-target bound (table count). Nothing was staged.
 	ErrTxnTooLarge = errors.New("vibedb: database transaction exceeds a bounded limit")
-	// ErrTxnCollection reports a nil target, an unnamed collection, a
-	// duplicate name, or a DatabaseBatch.Collection name outside the
+	// ErrTxnTable reports a nil target, an unnamed table, a
+	// duplicate name, or a DatabaseBatch.Table name outside the
 	// target set.
-	ErrTxnCollection = errors.New("vibedb: invalid database transaction participant")
+	ErrTxnTable = errors.New("vibedb: invalid database transaction participant")
 )
 
 const (
@@ -57,9 +57,9 @@ const (
 	// one maximum-size key per batch document plus the default value budget.
 	defaultHeapMaxBatchBytes = defaultHeapMaxBatchDocuments*defaultHeapMaxKeyBytes +
 		defaultHeapBatchValueBytes
-	// defaultHeapMaxTxnCollections mirrors durable.TxnLimits' default
-	// MaxCollections.
-	defaultHeapMaxTxnCollections = 16
+	// defaultHeapMaxTxnTables mirrors durable.TxnLimits' default
+	// MaxTables.
+	defaultHeapMaxTxnTables = 16
 	// defaultHeapBatchPositionSlots sizes the initial flat noscan open-addressed
 	// key-position table once a batch holds two distinct keys. Power-of-two sizing
 	// keeps probing branch-light and avoids map/string allocations per key.
@@ -86,12 +86,12 @@ var writeBatchBufPool = sync.Pool{
 }
 
 // WriteBatch accumulates the mutations one target contributes to an
-// UpdateCollections apply. Keys are deduplicated as they arrive; keys and
+// UpdateTables apply. Keys are deduplicated as they arrive; keys and
 // documents are copied into the batch so the caller may reuse its buffers as
 // soon as a method returns. Document syntax and schema are validated when the
-// batch is applied under the writer lock, matching [Collection.Put].
+// batch is applied under the writer lock, matching [Table.Put].
 type WriteBatch struct {
-	collection   *Collection
+	collection   *Table
 	buf          *writeBatchBuf
 	entries      []writeBatchEntry
 	posTable     []int32 // 1-based index into entries; 0 means empty
@@ -193,7 +193,7 @@ func (b *WriteBatch) Len() int {
 
 // Put records key with src. It reports ErrBatchTooLarge or ErrBatchClosed
 // immediately; malformed JSON and schema violations are reported when the
-// owning UpdateCollections applies the batch.
+// owning UpdateTables applies the batch.
 func (b *WriteBatch) Put(key string, src []byte) error {
 	if b == nil || !b.active {
 		return ErrBatchClosed
@@ -201,7 +201,7 @@ func (b *WriteBatch) Put(key string, src []byte) error {
 	return b.record(key, src, false)
 }
 
-// Delete records the removal of key. Removing a key the collection does not
+// Delete records the removal of key. Removing a key the table does not
 // hold is not an error and publishes nothing for it.
 func (b *WriteBatch) Delete(key string) error {
 	if b == nil || !b.active {
@@ -337,18 +337,18 @@ func (b *WriteBatch) replaceValue(at int, src []byte) {
 	entry.valueLength = len(src)
 }
 
-// DatabaseBatch is the per-apply staging handle passed to UpdateCollections.
-// Collection returns the WriteBatch for a target name.
+// DatabaseBatch is the per-apply staging handle passed to UpdateTables.
+// Table returns the WriteBatch for a target name.
 type DatabaseBatch struct {
-	// batches is ordered by collection.name (capped at
-	// defaultHeapMaxTxnCollections = 16), so lookups need no map allocation.
+	// batches is ordered by table.name (capped at
+	// defaultHeapMaxTxnTables = 16), so lookups need no map allocation.
 	batches []WriteBatch
 }
 
-// Collection returns the target WriteBatch for name.
-func (b *DatabaseBatch) Collection(name string) (*WriteBatch, error) {
+// Table returns the target WriteBatch for name.
+func (b *DatabaseBatch) Table(name string) (*WriteBatch, error) {
 	if b == nil {
-		return nil, ErrTxnCollection
+		return nil, ErrTxnTable
 	}
 	if len(b.batches) <= 4 {
 		for i := range b.batches {
@@ -356,7 +356,7 @@ func (b *DatabaseBatch) Collection(name string) (*WriteBatch, error) {
 				return &b.batches[i], nil
 			}
 		}
-		return nil, fmt.Errorf("%w: %q", ErrTxnCollection, name)
+		return nil, fmt.Errorf("%w: %q", ErrTxnTable, name)
 	}
 	lo, hi := 0, len(b.batches)
 	for lo < hi {
@@ -370,34 +370,34 @@ func (b *DatabaseBatch) Collection(name string) (*WriteBatch, error) {
 	if lo < len(b.batches) && b.batches[lo].collection.name == name {
 		return &b.batches[lo], nil
 	}
-	return nil, fmt.Errorf("%w: %q", ErrTxnCollection, name)
+	return nil, fmt.Errorf("%w: %q", ErrTxnTable, name)
 }
 
-// UpdateCollections stages per-collection entry sets via fn, then holds every
+// UpdateTables stages per-table entry sets via fn, then holds every
 // target writer in catalog name order and flips all published-state
 // pointers inside that hold. A concurrent [Database.Snapshot] cut therefore
 // observes each transaction all-or-nothing across the target set.
-// Single-collection [Collection.Snapshot] readers may observe an individual
-// collection before or after its flip — the same promise [Collection.Put]
+// Single-table [Table.Snapshot] readers may observe an individual
+// table before or after its flip — the same promise [Table.Put]
 // always made.
 //
-// targets must be non-nil, catalog-named collections with distinct names.
+// targets must be non-nil, catalog-named tables with distinct names.
 // An empty target list runs fn against an empty batch set and publishes
 // nothing. fn nil is refused. Exceeding the per-target batch bound or the
 // target-count cap refuses before any writer is taken.
-func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) error {
+func UpdateTables(targets []*Table, fn func(*DatabaseBatch) error) error {
 	if fn == nil {
-		return errors.New("vibedb: UpdateCollections requires a function")
+		return errors.New("vibedb: UpdateTables requires a function")
 	}
-	var orderedBuf [defaultHeapMaxTxnCollections]*Collection
-	ordered, err := orderTxnCollectionRefs(orderedBuf[:0], targets)
+	var orderedBuf [defaultHeapMaxTxnTables]*Table
+	ordered, err := orderTxnTableRefs(orderedBuf[:0], targets)
 	if err != nil {
 		return err
 	}
-	if len(ordered) > defaultHeapMaxTxnCollections {
+	if len(ordered) > defaultHeapMaxTxnTables {
 		return fmt.Errorf(
-			"%w: more than %d collections",
-			ErrTxnTooLarge, defaultHeapMaxTxnCollections,
+			"%w: more than %d tables",
+			ErrTxnTooLarge, defaultHeapMaxTxnTables,
 		)
 	}
 
@@ -441,7 +441,7 @@ func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) err
 		}
 	}()
 
-	var plannedBuf [defaultHeapMaxTxnCollections]heapTxnPublish
+	var plannedBuf [defaultHeapMaxTxnTables]heapTxnPublish
 	planned := plannedBuf[:0]
 	for i := range batches {
 		wb := &batches[i]
@@ -465,24 +465,24 @@ func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) err
 	return nil
 }
 
-// Update is the catalog-owned convenience form of UpdateCollections. It copies
-// the currently cataloged collection set under the catalog read lock, releases
+// Update is the catalog-owned convenience form of UpdateTables. It copies
+// the currently cataloged table set under the catalog read lock, releases
 // that lock before calling fn, and uses the captured set as the targets in
 // the same staging and publication protocol.
 func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	if d == nil {
-		return ErrTxnCollection
+		return ErrTxnTable
 	}
 	if fn == nil {
 		return errors.New("vibedb: Database.Update requires a function")
 	}
-	var targetsBuf [defaultHeapMaxTxnCollections]*Collection
+	var targetsBuf [defaultHeapMaxTxnTables]*Table
 	d.mu.RLock()
-	var targets []*Collection
+	var targets []*Table
 	if len(d.collections) <= len(targetsBuf) {
 		targets = targetsBuf[:0]
 	} else {
-		targets = make([]*Collection, 0, len(d.collections))
+		targets = make([]*Table, 0, len(d.collections))
 	}
 	for _, collection := range d.collections {
 		targets = append(targets, collection)
@@ -492,28 +492,28 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 		var batch DatabaseBatch
 		return fn(&batch)
 	}
-	return UpdateCollections(targets, fn)
+	return UpdateTables(targets, fn)
 }
 
-func orderTxnCollectionRefs(dst []*Collection, targets []*Collection) ([]*Collection, error) {
+func orderTxnTableRefs(dst []*Table, targets []*Table) ([]*Table, error) {
 	if len(targets) == 0 {
 		return nil, nil
 	}
 	// A lone target is already ordered, distinct, and needs no
 	// copied slice, sort, or dedup set: the per-commit scaffolding below
-	// exists for the multi-collection case only.
+	// exists for the multi-table case only.
 	if len(targets) == 1 {
 		only := targets[0]
 		if only == nil {
-			return nil, fmt.Errorf("%w: nil collection", ErrTxnCollection)
+			return nil, fmt.Errorf("%w: nil table", ErrTxnTable)
 		}
 		if only.name == "" {
-			return nil, fmt.Errorf("%w: unnamed collection", ErrTxnCollection)
+			return nil, fmt.Errorf("%w: unnamed table", ErrTxnTable)
 		}
 		return append(dst[:0], only), nil
 	}
 	ordered := append(dst[:0], targets...)
-	slices.SortFunc(ordered, func(a, b *Collection) int {
+	slices.SortFunc(ordered, func(a, b *Table) int {
 		if a == nil && b == nil {
 			return 0
 		}
@@ -527,13 +527,13 @@ func orderTxnCollectionRefs(dst []*Collection, targets []*Collection) ([]*Collec
 	})
 	for i, collection := range ordered {
 		if collection == nil {
-			return nil, fmt.Errorf("%w: nil collection", ErrTxnCollection)
+			return nil, fmt.Errorf("%w: nil table", ErrTxnTable)
 		}
 		if collection.name == "" {
-			return nil, fmt.Errorf("%w: unnamed collection", ErrTxnCollection)
+			return nil, fmt.Errorf("%w: unnamed table", ErrTxnTable)
 		}
 		if i > 0 && ordered[i-1].name == collection.name {
-			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnCollection, collection.name)
+			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnTable, collection.name)
 		}
 	}
 	return ordered, nil
@@ -553,7 +553,7 @@ type heapChunkEdit struct {
 }
 
 type heapTxnPublish struct {
-	collection  *Collection
+	collection  *Table
 	next        *State
 	inlineEdits [2]heapChunkEdit
 	extraEdits  []heapChunkEdit
@@ -588,7 +588,7 @@ type heapKeyOp struct {
 	remove bool
 }
 
-func (c *Collection) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) {
+func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) {
 	state, err := c.initLocked()
 	if err != nil {
 		return heapTxnPublish{}, err
@@ -693,7 +693,7 @@ func (c *Collection) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, er
 			}
 			freeMask := ^stage.live & limitMask
 			if freeMask == 0 {
-				panic("vibedb: full collection chunk in free set")
+				panic("vibedb: full table chunk in free set")
 			}
 			slot = bits.TrailingZeros64(freeMask)
 		}
@@ -780,7 +780,7 @@ func (c *Collection) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, er
 	return pub, nil
 }
 
-func (c *Collection) publishWriteBatchLocked(pub *heapTxnPublish) {
+func (c *Table) publishWriteBatchLocked(pub *heapTxnPublish) {
 	if pub.next == nil {
 		return
 	}
@@ -826,7 +826,7 @@ func cloneStoreIDSet(s storeIDSet) storeIDSet {
 // Overwrite-only batches never add or remove chunk IDs, so they publish with
 // zero ID bookkeeping garbage; insert/delete batches pay exactly one clone,
 // as before. Reads before the first update serve the shared source, which is
-// stable because planning holds the collection writer lock throughout.
+// stable because planning holds the table writer lock throughout.
 type cowStoreIDSet struct {
 	src   *storeIDSet
 	set   storeIDSet

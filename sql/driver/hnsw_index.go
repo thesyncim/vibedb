@@ -328,7 +328,7 @@ func atomicWriteFile(path string, data []byte, syncDirFn func(string) error) err
 }
 
 // saveMapFileLocked atomically persists the dense docID <-> storageKey mapping
-// and the authoritative table collection generation alongside the .vhnsw file.
+// and the authoritative table generation alongside the .vhnsw file.
 func (e *hnswIndexEntry) saveMapFileLocked(tableGen uint64, syncDirFn func(string) error) error {
 	totalKeyBytes := 0
 	for k := range e.keyToDocID {
@@ -495,7 +495,7 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 		}
 		if !loaded {
 			// Crash-consistency auto-reconciliation: rebuild from the authoritative
-			// durable table collection and save atomically. The rebuilt graph has
+			// durable table and save atomically. The rebuilt graph has
 			// the same nodes, levels and docIDs every time, but its links depend on
 			// worker scheduling, so two rebuilds of one table are equivalent in
 			// recall rather than byte-identical.
@@ -1831,7 +1831,7 @@ func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hn
 }
 
 func compileHNSWQueryPlan(src string, sel *sqlast.SelectStmt) *hnswQueryPlan {
-	if sel == nil || len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationCollection {
+	if sel == nil || len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable {
 		return nil
 	}
 	if sel.Set != nil || sel.With != nil || len(sel.GroupBy) != 0 ||
@@ -2231,7 +2231,7 @@ func (c *conn) hnswQuerySource(
 }
 
 // populatePGHNSWIndexes appends HNSW vector indexes to pg_catalog.pg_indexes.
-func populatePGHNSWIndexes(col *store.Collection, snap *pgCatalogSnapshot, seq int, buf []byte) (int, []byte, error) {
+func populatePGHNSWIndexes(col *store.Table, snap *pgCatalogSnapshot, seq int, buf []byte) (int, []byte, error) {
 	if snap == nil || len(snap.hnswIndexes) == 0 {
 		return seq, buf, nil
 	}

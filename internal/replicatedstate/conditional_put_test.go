@@ -56,7 +56,7 @@ func reopenRelationBundleFixture(t testing.TB, fixture relationBundleFixture) *M
 	}
 	reopened, err := OpenBundle(
 		fixture.binding, testBootstrap(), fixture.system,
-		relationBundleCollections(fixture.base, fixture.global, fixture.index, fixture.second),
+		relationBundleTables(fixture.base, fixture.global, fixture.index, fixture.second),
 		fixture.log, fixture.options,
 	)
 	if err != nil {
@@ -91,10 +91,10 @@ func TestMultiJSONNormalAffectedRowsExactRetryAndReopen(t *testing.T) {
 		t.Fatalf("retried completion rows=%d exact=%t", retryRows,
 			bytes.Equal(retryWitness, firstWitness))
 	}
-	if fixture.base.Collection.Len() != MaxDistinctMutations ||
-		fixture.global.Collection.Len() != MaxDistinctMutations {
+	if fixture.base.Table.Len() != MaxDistinctMutations ||
+		fixture.global.Table.Len() != MaxDistinctMutations {
 		t.Fatalf("multi-JSON cardinality base=%d second=%d",
-			fixture.base.Collection.Len(), fixture.global.Collection.Len())
+			fixture.base.Table.Len(), fixture.global.Table.Len())
 	}
 }
 
@@ -133,10 +133,10 @@ func TestMultiJSONTransactionAffectedRowsExactRetryAndReopen(t *testing.T) {
 		t.Fatalf("retried transaction completion exact=%t err=%v",
 			bytes.Equal(retryWitness.Bytes, firstWitness.Bytes), err)
 	}
-	if fixture.base.Collection.Len() != mutationsPerRelation ||
-		fixture.global.Collection.Len() != mutationsPerRelation {
+	if fixture.base.Table.Len() != mutationsPerRelation ||
+		fixture.global.Table.Len() != mutationsPerRelation {
 		t.Fatalf("multi-JSON transaction cardinality base=%d second=%d",
-			fixture.base.Collection.Len(), fixture.global.Collection.Len())
+			fixture.base.Table.Len(), fixture.global.Table.Len())
 	}
 }
 
@@ -188,7 +188,7 @@ func TestStrictInsertAndConditionalUpdateNormalApplyAndExactRetry(t *testing.T) 
 		completion.ResultLength != MutationCompletionResultBytes {
 		t.Fatalf("missing update completion=%+v rows=%d", completion, rows)
 	}
-	if _, found, err := fixture.base.Collection.AppendRaw(nil, []byte("missing")); err != nil || found {
+	if _, found, err := fixture.base.Table.AppendRaw(nil, []byte("missing")); err != nil || found {
 		t.Fatalf("missing update wrote row: found=%v err=%v", found, err)
 	}
 
@@ -204,7 +204,7 @@ func TestStrictInsertAndConditionalUpdateNormalApplyAndExactRetry(t *testing.T) 
 	if completion.ResultCode != ResultApplied || rows != 1 {
 		t.Fatalf("present update completion=%+v rows=%d", completion, rows)
 	}
-	if got, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil ||
+	if got, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil ||
 		!found || !bytes.Equal(got, second) {
 		t.Fatalf("updated row=%q found=%v err=%v", got, found, err)
 	}
@@ -276,7 +276,7 @@ func TestConditionalUpdateBundleCountsOnlyBaseRelation(t *testing.T) {
 		completion.ResultLength != 0 || len(completion.InlineResult) != 0 {
 		t.Fatalf("late conflict completion=%+v rows=%d", completion, rows)
 	}
-	if value, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil ||
+	if value, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil ||
 		!found || !bytes.Equal(value, []byte(`{"n":2}`)) {
 		t.Fatalf("late conflict leaked base write: value=%q found=%v err=%v", value, found, err)
 	}

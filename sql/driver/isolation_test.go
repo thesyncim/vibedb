@@ -915,7 +915,7 @@ func TestSerializablePointClassifierRejectsNestedSameTableExecution(t *testing.T
 	transaction := &tx{
 		isolation: IsolationSerializable,
 		tables: map[string]*txTable{
-			prepared.query.Collection(): state,
+			prepared.query.Table(): state,
 		},
 	}
 	if _, exact := transaction.serializablePointQuery(prepared); exact {

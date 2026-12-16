@@ -7,21 +7,21 @@ import (
 	"testing"
 )
 
-func mustCollection(t testing.TB, d *Database, name string) *Collection {
+func mustTable(t testing.TB, d *Database, name string) *Table {
 	t.Helper()
-	c, err := d.CreateCollection(name, Options{ChunkDocuments: 8})
+	c, err := d.CreateTable(name, Options{ChunkDocuments: 8})
 	if err != nil {
-		t.Fatalf("CreateCollection(%s): %v", name, err)
+		t.Fatalf("CreateTable(%s): %v", name, err)
 	}
 	return c
 }
 
-// Given a database of several collections, when a snapshot is taken, then it
+// Given a database of several tables, when a snapshot is taken, then it
 // captures each one and resolves them by name in catalog order.
-func TestDatabaseSnapshotCapturesEveryCollection(t *testing.T) {
+func TestDatabaseSnapshotCapturesEveryTable(t *testing.T) {
 	var db Database
-	orders := mustCollection(t, &db, "orders")
-	customers := mustCollection(t, &db, "customers")
+	orders := mustTable(t, &db, "orders")
+	customers := mustTable(t, &db, "customers")
 
 	if _, err := orders.Put("o1", []byte(`{"customer":"c1"}`)); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -37,24 +37,24 @@ func TestDatabaseSnapshotCapturesEveryCollection(t *testing.T) {
 	if names := snapshot.AppendNames(nil); len(names) != 2 || names[0] != "customers" || names[1] != "orders" {
 		t.Fatalf("AppendNames=%v want [customers orders]", names)
 	}
-	view, ok := snapshot.Collection("orders")
+	view, ok := snapshot.Table("orders")
 	if !ok {
 		t.Fatal("orders absent from the snapshot")
 	}
 	if raw, found := view.GetRaw("o1"); !found || string(raw.Bytes()) != `{"customer":"c1"}` {
 		t.Fatalf("GetRaw(o1)=%q,%v", raw.Bytes(), found)
 	}
-	if _, ok := snapshot.Collection("absent"); ok {
+	if _, ok := snapshot.Table("absent"); ok {
 		t.Fatal("an uncataloged name resolved")
 	}
 }
 
 // Given a snapshot, when the database is mutated afterwards, then the snapshot
 // keeps the state it captured — the ordinary immutability contract, extended
-// across collections.
+// across tables.
 func TestDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	var db Database
-	orders := mustCollection(t, &db, "orders")
+	orders := mustTable(t, &db, "orders")
 	if _, err := orders.Put("o1", []byte(`{"n":1}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -67,12 +67,12 @@ func TestDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	if _, err := orders.Put("o2", []byte(`{"n":3}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	mustCollection(t, &db, "later")
-	db.DropCollection("orders")
+	mustTable(t, &db, "later")
+	db.DropTable("orders")
 
-	view, ok := snapshot.Collection("orders")
+	view, ok := snapshot.Table("orders")
 	if !ok {
-		t.Fatal("a dropped collection must remain in a snapshot taken before the drop")
+		t.Fatal("a dropped table must remain in a snapshot taken before the drop")
 	}
 	if raw, _ := view.GetRaw("o1"); string(raw.Bytes()) != `{"n":1}` {
 		t.Fatalf("GetRaw(o1)=%q want the captured value", raw.Bytes())
@@ -80,8 +80,8 @@ func TestDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	if _, found := view.GetRaw("o2"); found {
 		t.Fatal("a key written after the snapshot is visible in it")
 	}
-	if _, ok := snapshot.Collection("later"); ok {
-		t.Fatal("a collection created after the snapshot is present in it")
+	if _, ok := snapshot.Table("later"); ok {
+		t.Fatal("a table created after the snapshot is present in it")
 	}
 }
 
@@ -96,7 +96,7 @@ func TestDatabaseSnapshotZeroValues(t *testing.T) {
 	if zero.Len() != 0 || zero.AppendNames(nil) != nil {
 		t.Fatal("the zero snapshot is not empty")
 	}
-	if _, ok := zero.Collection("anything"); ok {
+	if _, ok := zero.Table("anything"); ok {
 		t.Fatal("the zero snapshot resolved a name")
 	}
 	zero.All(func(string, Snapshot) bool {
@@ -109,7 +109,7 @@ func TestDatabaseSnapshotZeroValues(t *testing.T) {
 	}
 }
 
-// Given writers mutating every collection concurrently, when snapshots are
+// Given writers mutating every table concurrently, when snapshots are
 // taken throughout, then each one observes a single instant.
 //
 // The invariant is enforced by construction rather than asserted
@@ -134,9 +134,9 @@ func TestDatabaseSnapshotIsASingleInstant(t *testing.T) {
 		writes      = 300
 	)
 	var db Database
-	handles := make([]*Collection, collections)
+	handles := make([]*Table, collections)
 	for i := range handles {
-		handles[i] = mustCollection(t, &db, fmt.Sprintf("c%d", i))
+		handles[i] = mustTable(t, &db, fmt.Sprintf("c%d", i))
 	}
 
 	var started, finished atomic.Int64
@@ -181,7 +181,7 @@ func TestDatabaseSnapshotIsASingleInstant(t *testing.T) {
 			})
 			if int64(total) < lower || int64(total) > upper {
 				t.Errorf("snapshot observed %d documents, outside [%d, %d]: "+
-					"the collections were not read at one instant", total, lower, upper)
+					"the tables were not read at one instant", total, lower, upper)
 				return
 			}
 		}
@@ -202,13 +202,13 @@ func TestDatabaseSnapshotIsASingleInstant(t *testing.T) {
 	}
 }
 
-// Given collections whose names sort differently from their map iteration
+// Given tables whose names sort differently from their map iteration
 // order, when snapshots are taken concurrently from several goroutines, then
 // the fixed lock order keeps the capture deadlock-free.
 func TestDatabaseSnapshotConcurrentCapturesDoNotDeadlock(t *testing.T) {
 	var db Database
 	for _, name := range []string{"zeta", "alpha", "mu", "beta", "omega"} {
-		c := mustCollection(t, &db, name)
+		c := mustTable(t, &db, name)
 		if _, err := c.Put("k", []byte(`{"v":1}`)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}

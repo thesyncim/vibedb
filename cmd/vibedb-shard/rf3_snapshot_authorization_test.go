@@ -190,7 +190,7 @@ func TestRF3SnapshotDataAuthorizationUsesCurrentDurableFenceBeforeArtifactRead(t
 func rf3SnapshotAuthorizationArtifact(t *testing.T, group raftmember.GroupKey) ([]byte, replicatedstate.SnapshotFence) {
 	t.Helper()
 	root := t.TempDir()
-	open := func(name string, opaque bool) replicatedstate.CollectionTarget {
+	open := func(name string, opaque bool) replicatedstate.TableTarget {
 		file, err := os.OpenFile(filepath.Join(root, name), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -201,8 +201,8 @@ func rf3SnapshotAuthorizationArtifact(t *testing.T, group raftmember.GroupKey) (
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = collection.Close() })
-		target := replicatedstate.CollectionTarget{Collection: collection, Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits: replicatedstate.CollectionLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
+		target := replicatedstate.TableTarget{Table: collection, Validation: replicatedstate.ValidationOpaqueBinary,
+			Limits: replicatedstate.TableLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(), MaxBatchBytes: collection.MaxBatchBytes()}}
 		if !opaque {
 			target.Validation = replicatedstate.ValidationDeterministicMutation
@@ -225,8 +225,8 @@ func rf3SnapshotAuthorizationArtifact(t *testing.T, group raftmember.GroupKey) (
 	index, term := uint64(1), uint64(1)
 	bootstrap := &pb.Snapshot{Data: []byte("snapshot-authorization"), Metadata: &pb.SnapshotMetadata{
 		Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1}}}}
-	machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserCollection{Name: "docs", Target: user}, log,
-		replicatedstate.Options{TxnLimits: durable.TxnLimits{MaxCollections: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20}, MaxSessions: 8, RetryWindow: 4})
+	machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserTable{Name: "docs", Target: user}, log,
+		replicatedstate.Options{TxnLimits: durable.TxnLimits{MaxTables: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20}, MaxSessions: 8, RetryWindow: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

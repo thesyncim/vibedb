@@ -24,30 +24,30 @@ func requireClosedWriteBatch(t *testing.T, batch *WriteBatch) {
 func requireClosedDatabaseBatch(
 	t *testing.T,
 	batch *DatabaseBatch,
-	collection *Collection,
+	collection *Table,
 ) {
 	t.Helper()
 	if batch == nil {
 		t.Fatal("missing retained DatabaseBatch")
 	}
-	if _, err := batch.Collection("user"); !errors.Is(err, ErrTxnCollection) {
-		t.Fatalf("closed DatabaseBatch.Collection = %v, want ErrTxnCollection", err)
+	if _, err := batch.Table("user"); !errors.Is(err, ErrTxnTable) {
+		t.Fatalf("closed DatabaseBatch.Table = %v, want ErrTxnTable", err)
 	}
-	if _, err := batch.CollectionHandle(collection); !errors.Is(err, ErrTxnCollection) {
-		t.Fatalf("closed DatabaseBatch.CollectionHandle = %v, want ErrTxnCollection", err)
+	if _, err := batch.TableHandle(collection); !errors.Is(err, ErrTxnTable) {
+		t.Fatalf("closed DatabaseBatch.TableHandle = %v, want ErrTxnTable", err)
 	}
 }
 
 func newBatchOwnerCheckpointGroupTestStore(
 	t testing.TB, maxBatchDocuments int,
-) ([]NamedCollection, *CheckpointGroup) {
+) ([]NamedTable, *CheckpointGroup) {
 	t.Helper()
 	dir := t.TempDir()
 	options := txnTestOptions()
 	options.MaxBatchDocuments = maxBatchDocuments
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", options),
-		openTxnNamedCollection(t, dir, "user", options),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", options),
+		openTxnNamedTable(t, dir, "user", options),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -64,8 +64,8 @@ func newBatchOwnerCheckpointGroupTestStore(
 	return members, group
 }
 
-func TestCollectionUpdateBatchOwnerCannotBeReused(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(8))
+func TestTableUpdateBatchOwnerCannotBeReused(t *testing.T) {
+	collection, _ := openBatchTable(t, testBatchOptions(8))
 	var retained *WriteBatch
 	var retainedCopy *WriteBatch
 	if err := collection.Update(func(batch *WriteBatch) error {
@@ -113,7 +113,7 @@ func TestCollectionUpdateBatchOwnerCannotBeReused(t *testing.T) {
 	}
 }
 
-func TestCollectionUpdateReleasesBatchAfterCallbackFailure(t *testing.T) {
+func TestTableUpdateReleasesBatchAfterCallbackFailure(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		fail func(*WriteBatch) error
@@ -132,7 +132,7 @@ func TestCollectionUpdateReleasesBatchAfterCallbackFailure(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			collection, _ := openBatchCollection(t, testBatchOptions(8))
+			collection, _ := openBatchTable(t, testBatchOptions(8))
 			var retained *WriteBatch
 			invoke := func() (err error, recovered any) {
 				defer func() { recovered = recover() }()
@@ -170,8 +170,8 @@ func TestCollectionUpdateReleasesBatchAfterCallbackFailure(t *testing.T) {
 	}
 }
 
-func TestCollectionUpdateHandledAdmissionErrorIsNonSticky(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(1))
+func TestTableUpdateHandledAdmissionErrorIsNonSticky(t *testing.T) {
+	collection, _ := openBatchTable(t, testBatchOptions(1))
 	if err := collection.Update(func(batch *WriteBatch) error {
 		if err := batch.Put([]byte("k"), []byte(`{"v":1}`)); err != nil {
 			return err
@@ -194,22 +194,22 @@ func TestCollectionUpdateHandledAdmissionErrorIsNonSticky(t *testing.T) {
 	}
 }
 
-func TestUpdateCollectionsBatchOwnerCannotBeReused(t *testing.T) {
+func TestUpdateTablesBatchOwnerCannotBeReused(t *testing.T) {
 	_, members, log := newCheckpointGroupTestResources(t, "user")
-	user := members[0].Collection
+	user := members[0].Table
 	var retained *DatabaseBatch
 	var retainedCopy *DatabaseBatch
 	var retainedWrite *WriteBatch
 	var retainedWriteCopy *WriteBatch
-	if err := UpdateCollections(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
+	if err := UpdateTables(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		retained = batch
 		copy := *batch
 		retainedCopy = &copy
-		byName, err := batch.Collection("user")
+		byName, err := batch.Table("user")
 		if err != nil {
 			return err
 		}
-		byHandle, err := batch.CollectionHandle(user)
+		byHandle, err := batch.TableHandle(user)
 		if err != nil {
 			return err
 		}
@@ -219,10 +219,10 @@ func TestUpdateCollectionsBatchOwnerCannotBeReused(t *testing.T) {
 		retainedWrite = byName
 		writeCopy := *byName
 		retainedWriteCopy = &writeCopy
-		if _, err := retainedCopy.Collection("user"); !errors.Is(err, ErrTxnCollection) {
+		if _, err := retainedCopy.Table("user"); !errors.Is(err, ErrTxnTable) {
 			return errors.New("shallow DatabaseBatch copy remained active")
 		}
-		if _, err := retainedCopy.CollectionHandle(user); !errors.Is(err, ErrTxnCollection) {
+		if _, err := retainedCopy.TableHandle(user); !errors.Is(err, ErrTxnTable) {
 			return errors.New("shallow DatabaseBatch handle lookup remained active")
 		}
 		if err := retainedWriteCopy.Put([]byte("copy"), []byte(`{"v":0}`)); !errors.Is(err, ErrBatchClosed) {
@@ -237,15 +237,15 @@ func TestUpdateCollectionsBatchOwnerCannotBeReused(t *testing.T) {
 	requireClosedWriteBatch(t, retainedWrite)
 	requireClosedWriteBatch(t, retainedWriteCopy)
 
-	if err := UpdateCollections(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
+	if err := UpdateTables(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		if batch == retained || batch == retainedCopy {
-			return errors.New("UpdateCollections reused a public DatabaseBatch pointer")
+			return errors.New("UpdateTables reused a public DatabaseBatch pointer")
 		}
 		requireClosedDatabaseBatch(t, retained, user)
 		requireClosedDatabaseBatch(t, retainedCopy, user)
 		requireClosedWriteBatch(t, retainedWrite)
 		requireClosedWriteBatch(t, retainedWriteCopy)
-		write, err := batch.CollectionHandle(user)
+		write, err := batch.TableHandle(user)
 		if err != nil {
 			return err
 		}
@@ -254,41 +254,41 @@ func TestUpdateCollectionsBatchOwnerCannotBeReused(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, found, err := user.AppendRaw(nil, []byte("k")); err != nil || !found || string(got) != `{"v":2}` {
-		t.Fatalf("UpdateCollections row = %q/%v/%v", got, found, err)
+		t.Fatalf("UpdateTables row = %q/%v/%v", got, found, err)
 	}
 	if _, found, err := user.AppendRaw(nil, []byte("copy")); err != nil || found {
 		t.Fatalf("shallow-copy mutation became visible: found=%v err=%v", found, err)
 	}
 }
 
-func TestUpdateCollectionsBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T) {
+func TestUpdateTablesBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T) {
 	for _, test := range []struct {
 		name string
-		fail func(*DatabaseBatch, *Collection) error
+		fail func(*DatabaseBatch, *Table) error
 	}{
 		{
 			name: "error",
-			fail: func(*DatabaseBatch, *Collection) error {
+			fail: func(*DatabaseBatch, *Table) error {
 				return errBatchOwnerCallback
 			},
 		},
 		{
 			name: "panic",
-			fail: func(*DatabaseBatch, *Collection) error {
+			fail: func(*DatabaseBatch, *Table) error {
 				panic(errBatchOwnerCallback)
 			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, members, log := newCheckpointGroupTestResources(t, "user")
-			user := members[0].Collection
+			user := members[0].Table
 			var retained *DatabaseBatch
 			var retainedWrite *WriteBatch
 			invoke := func() (err error, recovered any) {
 				defer func() { recovered = recover() }()
-				err = UpdateCollections(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
+				err = UpdateTables(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 					retained = batch
-					write, lookupErr := batch.Collection("user")
+					write, lookupErr := batch.Table("user")
 					if lookupErr != nil {
 						return lookupErr
 					}
@@ -311,18 +311,18 @@ func TestUpdateCollectionsBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T)
 			requireClosedDatabaseBatch(t, retained, user)
 			requireClosedWriteBatch(t, retainedWrite)
 			if user.Len() != 0 {
-				t.Fatalf("failed UpdateCollections published %d rows", user.Len())
+				t.Fatalf("failed UpdateTables published %d rows", user.Len())
 			}
-			if err := UpdateCollections(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
+			if err := UpdateTables(log, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 				requireClosedDatabaseBatch(t, retained, user)
 				requireClosedWriteBatch(t, retainedWrite)
-				write, lookupErr := batch.CollectionHandle(user)
+				write, lookupErr := batch.TableHandle(user)
 				if lookupErr != nil {
 					return lookupErr
 				}
 				return write.Put([]byte("ok"), []byte(`{"v":2}`))
 			}); err != nil {
-				t.Fatalf("UpdateCollections after %s: %v", test.name, err)
+				t.Fatalf("UpdateTables after %s: %v", test.name, err)
 			}
 		})
 	}
@@ -330,7 +330,7 @@ func TestUpdateCollectionsBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T)
 
 func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 	members, group := newBatchOwnerCheckpointGroupTestStore(t, 1)
-	user := members[1].Collection
+	user := members[1].Table
 	var retained *DatabaseBatch
 	var retainedCopy *DatabaseBatch
 	var retainedWrite *WriteBatch
@@ -339,11 +339,11 @@ func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 		retained = batch
 		copy := *batch
 		retainedCopy = &copy
-		byName, err := batch.Collection("user")
+		byName, err := batch.Table("user")
 		if err != nil {
 			return err
 		}
-		byHandle, err := batch.CollectionHandle(user)
+		byHandle, err := batch.TableHandle(user)
 		if err != nil {
 			return err
 		}
@@ -353,11 +353,11 @@ func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 		retainedWrite = byName
 		writeCopy := *byName
 		retainedWriteCopy = &writeCopy
-		if _, err := retainedCopy.Collection("user"); !errors.Is(err, ErrTxnCollection) {
-			t.Fatalf("shallow DatabaseBatch Collection = %v, want ErrTxnCollection", err)
+		if _, err := retainedCopy.Table("user"); !errors.Is(err, ErrTxnTable) {
+			t.Fatalf("shallow DatabaseBatch Table = %v, want ErrTxnTable", err)
 		}
-		if _, err := retainedCopy.CollectionHandle(user); !errors.Is(err, ErrTxnCollection) {
-			t.Fatalf("shallow DatabaseBatch CollectionHandle = %v, want ErrTxnCollection", err)
+		if _, err := retainedCopy.TableHandle(user); !errors.Is(err, ErrTxnTable) {
+			t.Fatalf("shallow DatabaseBatch TableHandle = %v, want ErrTxnTable", err)
 		}
 		if retainedWriteCopy.Len() != 0 {
 			t.Fatalf("shallow WriteBatch Len() = %d, want 0", retainedWriteCopy.Len())
@@ -378,7 +378,7 @@ func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 		if err := byName.Put([]byte("k"), []byte(`{"n":1}`)); err != nil {
 			return err
 		}
-		system, err := batch.CollectionHandle(members[0].Collection)
+		system, err := batch.TableHandle(members[0].Table)
 		if err != nil {
 			return err
 		}
@@ -399,7 +399,7 @@ func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 		requireClosedDatabaseBatch(t, retainedCopy, user)
 		requireClosedWriteBatch(t, retainedWrite)
 		requireClosedWriteBatch(t, retainedWriteCopy)
-		write, err := batch.CollectionHandle(user)
+		write, err := batch.TableHandle(user)
 		if err != nil {
 			return err
 		}
@@ -407,7 +407,7 @@ func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Update after retained-handle checks: %v", err)
 	}
-	if got, found, err := members[1].Collection.AppendRaw(nil, []byte("k")); err != nil || !found || string(got) != `{"n":2}` {
+	if got, found, err := members[1].Table.AppendRaw(nil, []byte("k")); err != nil || !found || string(got) != `{"n":2}` {
 		t.Fatalf("group row = %q/%v/%v", got, found, err)
 	}
 }
@@ -415,31 +415,31 @@ func TestCheckpointGroupBatchOwnerCannotBeReused(t *testing.T) {
 func TestCheckpointGroupBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T) {
 	for _, test := range []struct {
 		name string
-		fail func(*DatabaseBatch, *Collection) error
+		fail func(*DatabaseBatch, *Table) error
 	}{
 		{
 			name: "error",
-			fail: func(batch *DatabaseBatch, user *Collection) error {
+			fail: func(batch *DatabaseBatch, user *Table) error {
 				return errBatchOwnerCallback
 			},
 		},
 		{
 			name: "panic",
-			fail: func(batch *DatabaseBatch, user *Collection) error {
+			fail: func(batch *DatabaseBatch, user *Table) error {
 				panic(errBatchOwnerCallback)
 			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, members, _, group := newCheckpointGroupTestStore(t, 8)
-			user := members[1].Collection
+			user := members[1].Table
 			var retained *DatabaseBatch
 			var retainedWrite *WriteBatch
 			invoke := func() (err error, recovered any) {
 				defer func() { recovered = recover() }()
 				err = group.Update(1, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 					retained = batch
-					write, lookupErr := batch.Collection("user")
+					write, lookupErr := batch.Table("user")
 					if lookupErr != nil {
 						return lookupErr
 					}
@@ -461,13 +461,13 @@ func TestCheckpointGroupBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T) {
 			}
 			requireClosedDatabaseBatch(t, retained, user)
 			requireClosedWriteBatch(t, retainedWrite)
-			if members[1].Collection.Len() != 0 {
-				t.Fatalf("failed group callback published %d rows", members[1].Collection.Len())
+			if members[1].Table.Len() != 0 {
+				t.Fatalf("failed group callback published %d rows", members[1].Table.Len())
 			}
 			if err := group.Update(1, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 				requireClosedDatabaseBatch(t, retained, user)
 				requireClosedWriteBatch(t, retainedWrite)
-				write, lookupErr := batch.CollectionHandle(user)
+				write, lookupErr := batch.TableHandle(user)
 				if lookupErr != nil {
 					return lookupErr
 				}
@@ -480,7 +480,7 @@ func TestCheckpointGroupBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T) {
 }
 
 func TestWriteBatchOwnerWrapperHasOneWarmedAllocation(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(8))
+	collection, _ := openBatchTable(t, testBatchOptions(8))
 	callback := func(*WriteBatch) error { return nil }
 	allocations := testing.AllocsPerRun(1_000, func() {
 		if err := collection.Update(callback); err != nil {
@@ -488,12 +488,12 @@ func TestWriteBatchOwnerWrapperHasOneWarmedAllocation(t *testing.T) {
 		}
 	})
 	if allocations != 1 {
-		t.Fatalf("empty public Collection.Update allocations = %.2f, want one owner wrapper", allocations)
+		t.Fatalf("empty public Table.Update allocations = %.2f, want one owner wrapper", allocations)
 	}
 }
 
 func TestPrivateUpdateReusesBatchOwnerWithoutAllocation(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(8))
+	collection, _ := openBatchTable(t, testBatchOptions(8))
 	var retained *WriteBatch
 	var retainedCopy *WriteBatch
 	if err := collection.Update(func(batch *WriteBatch) error {

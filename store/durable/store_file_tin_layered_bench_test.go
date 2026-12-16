@@ -12,7 +12,7 @@ import (
 )
 
 // BenchmarkTinLayeredResidentHeap measures the Go heap the tin builds of a
-// reopened collection retain after N single-row writes, each followed by a
+// reopened table retain after N single-row writes, each followed by a
 // query (one derived generation per write): tin-heap-bytes is HeapAlloc
 // with the builds cached minus HeapAlloc once the cache and the pending
 // save and compaction are dropped, so the page cache and the store itself
@@ -80,7 +80,7 @@ func benchTinResidentHeap(b *testing.B, corpus, writes int) {
 }
 
 // BenchmarkTinCompactionPeakHeap measures the Go heap one compaction of a
-// layered build adds while it streams a reopened collection's base minus
+// layered build adds while it streams a reopened table's base minus
 // dead plus delta into a scratch base. Background compaction and saves are
 // held off while writes grow the delta; the compaction then runs
 // synchronously. A derivation declines past 50% changed leaves, so the
@@ -171,7 +171,7 @@ func benchTinCompactionPeakHeap(b *testing.B, corpus, writes int) {
 
 // openTinResidentBench writes corpus documents under one tin index, builds
 // and saves the sidecar, and reopens: the first query loads the sidecar.
-func openTinResidentBench(b *testing.B, corpus int) (*Database, *Collection, func(*Collection, string)) {
+func openTinResidentBench(b *testing.B, corpus int) (*Database, *Table, func(*Table, string)) {
 	b.Helper()
 	dir := b.TempDir()
 	options := Options{Backend: BackendPortable}
@@ -181,7 +181,7 @@ func openTinResidentBench(b *testing.B, corpus int) (*Database, *Collection, fun
 	if err != nil {
 		b.Fatal(err)
 	}
-	c, err := db.CreateCollection("docs", collOptions)
+	c, err := db.CreateTable("docs", collOptions)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func openTinResidentBench(b *testing.B, corpus int) (*Database, *Collection, fun
 			b.Fatal(err)
 		}
 	}
-	search := func(c *Collection, q string) {
+	search := func(c *Table, q string) {
 		s, err := c.Snapshot()
 		if err != nil {
 			b.Fatal(err)
@@ -215,7 +215,7 @@ func openTinResidentBench(b *testing.B, corpus int) (*Database, *Collection, fun
 	if err != nil {
 		b.Fatal(err)
 	}
-	c, _ = db.Collection("docs")
+	c, _ = db.Table("docs")
 	search(c, "zipf")
 	return db, c, search
 }

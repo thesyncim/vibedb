@@ -99,7 +99,8 @@ for memory-mode limits, connection pooling and transactions.
 
 Upgrading from the earlier Go API? The root `Open` takes a SQL catalog
 filename. For existing keyed document directories, use the
-[`documents` package](docs/api/native.md). The directory format is unchanged.
+[`documents` package](docs/api/native.md). Open a table with `db.Table("users")`
+or `tx.Table("users")`. The directory format is unchanged.
 
 VibeDB is in development. Check [compatibility](docs/status.md) before upgrading.
 

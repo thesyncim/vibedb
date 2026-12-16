@@ -143,7 +143,7 @@ func activateReplicatedSchemaNamespace(
 		}
 	}
 	// Acquire the actual writer leases before moving any file. An old engine
-	// or snapshot-pinned collection must be fully closed, not merely fenced.
+	// or snapshot-pinned table must be fully closed, not merely fenced.
 	// Keep the leases through all moves so no descriptor-derived journal path
 	// can resolve to a different generation during publication.
 	locked := make([]*os.File, 0, len(targets)+len(marker.sourceStorages))

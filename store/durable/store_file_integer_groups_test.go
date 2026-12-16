@@ -23,7 +23,7 @@ type integerGroupTestRow struct {
 type integerGroupTestFixture struct {
 	path       string
 	file       *os.File
-	collection *Collection
+	collection *Table
 	rows       []integerGroupTestRow
 }
 
@@ -65,15 +65,15 @@ func newIntegerGroupTestFixture(
 	if rows < 1 {
 		t.Fatal("integer group fixture requires rows")
 	}
-	if options.Collection.ChunkDocuments == 0 {
-		options.Collection.ChunkDocuments = 64
+	if options.Table.ChunkDocuments == 0 {
+		options.Table.ChunkDocuments = 64
 	}
 	file, err := os.CreateTemp(t.TempDir(), "integer-groups-*.vibe")
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := file.Name()
-	source := &store.Collection{}
+	source := &store.Table{}
 	want := make([]integerGroupTestRow, rows)
 	for row := range rows {
 		group, sum := integerGroupTestValues(row, rows)
@@ -168,7 +168,7 @@ func assertIntegerGroupRows(
 func TestSnapshotFilterIntegerGroupsPairsPhysicalRowsAcrossLeavesAndShapes(t *testing.T) {
 	const rows = 2 * storeio.CompactPrimaryStripeMaxRows
 	fixture := newIntegerGroupTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	}, nil)
 
 	counts := primaryLeafClassCounts(t, fixture.collection)
@@ -249,7 +249,7 @@ func TestSnapshotFilterIntegerGroupsDeclinesLateUnsupportedRowsAtomically(t *tes
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newIntegerGroupTestFixture(t, rows, Options{
-				Collection: store.Options{ChunkDocuments: 64},
+				Table: store.Options{ChunkDocuments: 64},
 			}, tc.doc)
 			snapshot, err := fixture.collection.Snapshot()
 			if err != nil {
@@ -278,7 +278,7 @@ func TestSnapshotFilterIntegerGroupsDeclinesLateUnsupportedRowsAtomically(t *tes
 
 	t.Run("overflow", func(t *testing.T) {
 		options := Options{
-			Collection:       store.Options{ChunkDocuments: 64},
+			Table:            store.Options{ChunkDocuments: 64},
 			InlineValueBytes: 256,
 			MaxDocumentBytes: 8 << 10,
 		}
@@ -318,7 +318,7 @@ func TestSnapshotFilterIntegerGroupsDeclinesLateUnsupportedRowsAtomically(t *tes
 func TestSnapshotFilterIntegerGroupsCallbackErrorAndCursorReuse(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows
 	fixture := newIntegerGroupTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	}, nil)
 	snapshot, err := fixture.collection.Snapshot()
 	if err != nil {
@@ -361,7 +361,7 @@ func TestSnapshotFilterIntegerGroupsCallbackErrorAndCursorReuse(t *testing.T) {
 func TestSnapshotFilterIntegerGroupsIsolatesOlderSnapshotFromMutation(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows
 	fixture := newIntegerGroupTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	}, nil)
 	oldSnapshot, err := fixture.collection.Snapshot()
 	if err != nil {
@@ -438,9 +438,9 @@ func TestSnapshotFilterIntegerGroupsIsolatesOlderSnapshotFromMutation(t *testing
 func TestSnapshotFilterIntegerGroupsCloseReopenPreservesCurrentData(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows
 	fixture := newIntegerGroupTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	}, nil)
-	options := Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := Options{Table: store.Options{ChunkDocuments: 64}}
 	updatedGroup := fixture.rows[5].group + 1
 	updatedSum := fixture.rows[5].sum + 1
 	if _, err := fixture.collection.Put(

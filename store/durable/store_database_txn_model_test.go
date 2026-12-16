@@ -10,7 +10,7 @@ import (
 )
 
 // TestDatabaseTxnLinearizedModel runs a seeded randomized workload mixing
-// multi-member UpdateCollections, single-member updates, autocommit point
+// multi-member UpdateTables, single-member updates, autocommit point
 // writes, and induced crashes (journal + marker seams). After each reopen the
 // recovered state must equal the in-memory model at a legal acknowledged-commit
 // prefix for the sync-journal lane — every acknowledged commit present, never a
@@ -21,7 +21,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 	t.Logf("TestDatabaseTxnLinearizedModel seed=%d", seed)
 	rng := rand.New(rand.NewSource(seed))
 
-	type modelState map[string]map[string]string // collection → key → doc
+	type modelState map[string]map[string]string // table → key → doc
 	cloneModel := func(src modelState) modelState {
 		out := modelState{"a": {}, "b": {}}
 		for name, keys := range src {
@@ -51,7 +51,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 		t.Helper()
 		out := modelState{"a": {}, "b": {}}
 		for _, name := range []string{"a", "b"} {
-			coll, ok := d.Collection(name)
+			coll, ok := d.Table(name)
 			if !ok {
 				t.Fatalf("missing %s", name)
 			}
@@ -97,13 +97,13 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, name := range []string{"a", "b"} {
-			if _, err := db.CreateCollection(name, txnTestOptions()); err != nil {
+			if _, err := db.CreateTable(name, txnTestOptions()); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if err := db.Update(func(batch *DatabaseBatch) error {
-			a, _ := batch.Collection("a")
-			b, _ := batch.Collection("b")
+			a, _ := batch.Table("a")
+			b, _ := batch.Table("b")
 			for k, v := range model["a"] {
 				if err := a.Put([]byte(k), []byte(v)); err != nil {
 					return err
@@ -138,8 +138,8 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			return log.marker
 		}
 		if err := db.Update(func(batch *DatabaseBatch) error {
-			a, _ := batch.Collection("a")
-			b, _ := batch.Collection("b")
+			a, _ := batch.Table("a")
+			b, _ := batch.Table("b")
 			_ = a.Put([]byte("_mint"), []byte(`{"k":1}`))
 			return b.Put([]byte("_mint"), []byte(`{"k":1}`))
 		}); err != nil {
@@ -175,8 +175,8 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			key := fmt.Sprintf("m/%d", step)
 			doc := fmt.Sprintf(`{"s":%d}`, step)
 			if err := db.Update(func(batch *DatabaseBatch) error {
-				a, _ := batch.Collection("a")
-				b, _ := batch.Collection("b")
+				a, _ := batch.Table("a")
+				b, _ := batch.Table("b")
 				if err := a.Put([]byte(key), []byte(doc)); err != nil {
 					return err
 				}
@@ -191,7 +191,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			name := []string{"a", "b"}[rng.Intn(2)]
 			key := fmt.Sprintf("s/%s/%d", name, step)
 			doc := fmt.Sprintf(`{"s":%d}`, step)
-			coll, _ := db.Collection(name)
+			coll, _ := db.Table(name)
 			if err := coll.Update(func(batch *WriteBatch) error {
 				return batch.Put([]byte(key), []byte(doc))
 			}); err != nil {
@@ -203,7 +203,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			name := []string{"a", "b"}[rng.Intn(2)]
 			key := fmt.Sprintf("p/%s/%d", name, step)
 			doc := fmt.Sprintf(`{"s":%d}`, step)
-			coll, _ := db.Collection(name)
+			coll, _ := db.Table(name)
 			if _, err := coll.Put([]byte(key), []byte(doc)); err != nil {
 				t.Fatalf("%s Put(%s): %v", label, name, err)
 			}
@@ -214,7 +214,7 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			// checksummed body may have landed without all padding. With no marker
 			// decision, reopen resolves it as aborted; the model stays unchanged.
 			before := cloneModel(model)
-			b, _ := db.Collection("b")
+			b, _ := db.Table("b")
 			fj := storeio.NewFaultJournal(b.journal)
 			fj.Program(storeio.JournalFaultPlan{
 				Phase: storeio.JournalFaultENOSPCAppend, AppendIndex: 0,
@@ -222,8 +222,8 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			key := fmt.Sprintf("m/%d", step)
 			doc := fmt.Sprintf(`{"s":%d}`, step)
 			err := db.Update(func(batch *DatabaseBatch) error {
-				a, _ := batch.Collection("a")
-				bb, _ := batch.Collection("b")
+				a, _ := batch.Table("a")
+				bb, _ := batch.Table("b")
 				_ = a.Put([]byte(key), []byte(doc))
 				return bb.Put([]byte(key), []byte(doc))
 			})
@@ -254,8 +254,8 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			key := fmt.Sprintf("m/%d", step)
 			doc := fmt.Sprintf(`{"s":%d}`, step)
 			_ = db.Update(func(batch *DatabaseBatch) error {
-				a, _ := batch.Collection("a")
-				b, _ := batch.Collection("b")
+				a, _ := batch.Table("a")
+				b, _ := batch.Table("b")
 				_ = a.Put([]byte(key), []byte(doc))
 				return b.Put([]byte(key), []byte(doc))
 			})
@@ -281,8 +281,8 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 				Phase: storeio.TxnMarkerFaultSyncError, SyncIndex: 0,
 			})
 			err := db.Update(func(batch *DatabaseBatch) error {
-				a, _ := batch.Collection("a")
-				b, _ := batch.Collection("b")
+				a, _ := batch.Table("a")
+				b, _ := batch.Table("b")
 				_ = a.Put([]byte(key), []byte(doc))
 				return b.Put([]byte(key), []byte(doc))
 			})
@@ -302,8 +302,8 @@ func TestDatabaseTxnLinearizedModel(t *testing.T) {
 			model = readState(db)
 			// Catalog may be poisoned in-process; rebuild if further writes fail.
 			if err := db.Update(func(batch *DatabaseBatch) error {
-				a, _ := batch.Collection("a")
-				b, _ := batch.Collection("b")
+				a, _ := batch.Table("a")
+				b, _ := batch.Table("b")
 				_ = a.Put([]byte("_probe"), []byte(`{"k":1}`))
 				return b.Put([]byte("_probe"), []byte(`{"k":1}`))
 			}); err != nil {

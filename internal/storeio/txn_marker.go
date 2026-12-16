@@ -13,7 +13,7 @@ import (
 )
 
 // The transaction decision log (txn.vtm) is a database-scoped sidecar that
-// records cross-collection commit decisions and target retirements. It is
+// records cross-table commit decisions and target retirements. It is
 // a sibling of the recovery journal: two alternating, independently checksummed
 // 512-byte header sectors, a fixed-capacity preallocated record region,
 // positional sector-aligned appends, strict sequence validation, and torn-tail
@@ -58,7 +58,7 @@ const (
 	txnMarkerMagic       = "VTXNMRK\x00"
 	txnMarkerRecordMagic = uint32(0x524d5456) // "VTMR", little-endian.
 
-	// TxnMarkerRecordKindDecision is a committed multi-collection transaction.
+	// TxnMarkerRecordKindDecision is a committed multi-table transaction.
 	TxnMarkerRecordKindDecision = uint16(1)
 	// TxnMarkerRecordKindRetirement covers a StoreID dropped after its
 	// conditional records were folded past.
@@ -69,12 +69,12 @@ const (
 	TxnMarkerRecordPrefixSize = 32
 	// TxnMarkerRecordTrailerSize is the CRC32C and its complement.
 	TxnMarkerRecordTrailerSize = 8
-	// TxnCollectionRefSize is the fixed on-disk target tuple.
-	TxnCollectionRefSize = 40
+	// TxnTableRefSize is the fixed on-disk target tuple.
+	TxnTableRefSize = 40
 
-	// TxnMarkerMaxCollections is the hard encode-time target ceiling for
-	// one decision record. Durable TxnLimits.MaxCollections is capped by this.
-	TxnMarkerMaxCollections = 64
+	// TxnMarkerMaxTables is the hard encode-time target ceiling for
+	// one decision record. Durable TxnLimits.MaxTables is capped by this.
+	TxnMarkerMaxTables = 64
 )
 
 var (
@@ -146,8 +146,8 @@ type TxnMarkerHeader struct {
 	RecycleCount uint64
 }
 
-// TxnCollectionRef is one collection named by a committed decision.
-type TxnCollectionRef struct {
+// TxnTableRef is one table named by a committed decision.
+type TxnTableRef struct {
 	StoreID            [16]byte
 	JournalID          [16]byte
 	PreparedGeneration uint64
@@ -189,7 +189,7 @@ type TxnMarker struct {
 	rawConn      syscall.RawConn
 	// sourceDir is canonicalized once at open/create for diagnostics. The
 	// physical directory identity is retained separately so decisions cannot be
-	// paired with a collection through a retargeted path.
+	// paired with a table through a retargeted path.
 	sourceDir     string
 	sourceDirInfo os.FileInfo
 	header        TxnMarkerHeader
@@ -308,7 +308,7 @@ type TxnDecisions struct {
 	sourceDirInfo os.FileInfo
 	markerID      [16]byte
 	epoch         uint64
-	decisions     map[uint64][]TxnCollectionRef
+	decisions     map[uint64][]TxnTableRef
 	decisionIDs   []uint64
 	retired       map[[16]byte]struct{}
 	maxTxnID      uint64
@@ -318,13 +318,13 @@ type TxnDecisions struct {
 // RangeDecisions visits committed decisions in authenticated record order.
 // Each target slice is a defensive copy. Returning false stops iteration.
 func (d *TxnDecisions) RangeDecisions(
-	visit func(txnID uint64, targets []TxnCollectionRef) bool,
+	visit func(txnID uint64, targets []TxnTableRef) bool,
 ) {
 	if d == nil || visit == nil {
 		return
 	}
 	for _, txnID := range d.decisionIDs {
-		targets := append([]TxnCollectionRef(nil), d.decisions[txnID]...)
+		targets := append([]TxnTableRef(nil), d.decisions[txnID]...)
 		if !visit(txnID, targets) {
 			return
 		}
@@ -332,7 +332,7 @@ func (d *TxnDecisions) RangeDecisions(
 }
 
 // SourceDir returns the canonical directory name captured when the decision
-// log was opened. It is diagnostic metadata; collection pairing is fenced by
+// log was opened. It is diagnostic metadata; table pairing is fenced by
 // the retained physical directory identity in MatchesFileDirectory.
 func (d *TxnDecisions) SourceDir() string {
 	if d == nil {
@@ -437,7 +437,7 @@ func (d *TxnDecisions) MaxDCSN() uint64 {
 // authoritative for that key.
 func (d *TxnDecisions) Lookup(
 	markerID [16]byte, epoch, txnID uint64,
-) ([]TxnCollectionRef, bool) {
+) ([]TxnTableRef, bool) {
 	if d == nil || d.decisions == nil ||
 		markerID != d.markerID || epoch != d.epoch {
 		return nil, false
@@ -446,7 +446,7 @@ func (d *TxnDecisions) Lookup(
 	if !ok {
 		return nil, false
 	}
-	out := make([]TxnCollectionRef, len(targets))
+	out := make([]TxnTableRef, len(targets))
 	copy(out, targets)
 	return out, true
 }
@@ -499,11 +499,11 @@ func checkedTxnMarkerPadRaw(raw uint64) (int, bool) {
 }
 
 func checkedTxnDecisionPaddedSize(targetCount int) (int, bool) {
-	if targetCount <= 0 || targetCount > TxnMarkerMaxCollections {
+	if targetCount <= 0 || targetCount > TxnMarkerMaxTables {
 		return 0, false
 	}
 	body, ok := checkedSizeMul(
-		uint64(targetCount), TxnCollectionRefSize, uint64(maxIntValue),
+		uint64(targetCount), TxnTableRefSize, uint64(maxIntValue),
 	)
 	if !ok {
 		return 0, false
@@ -615,8 +615,8 @@ func txnMarkerHeaderAuthenticated(src []byte) bool {
 		PageChecksum(src[:TxnMarkerHeaderSize-8]) == checksum
 }
 
-func validateTxnCollectionRefs(targets []TxnCollectionRef) error {
-	if len(targets) == 0 || len(targets) > TxnMarkerMaxCollections {
+func validateTxnTableRefs(targets []TxnTableRef) error {
+	if len(targets) == 0 || len(targets) > TxnMarkerMaxTables {
 		return fmt.Errorf("%w: participant count", ErrInvalidWrite)
 	}
 	for i := range targets {
@@ -636,11 +636,11 @@ func validateTxnCollectionRefs(targets []TxnCollectionRef) error {
 }
 
 func encodeTxnDecisionRecord(
-	dst []byte, sequence, txnID uint64, targets []TxnCollectionRef) (int, error) {
+	dst []byte, sequence, txnID uint64, targets []TxnTableRef) (int, error) {
 	if sequence == 0 || txnID == 0 {
 		return 0, fmt.Errorf("%w: zero sequence or txn id", ErrInvalidWrite)
 	}
-	if err := validateTxnCollectionRefs(targets); err != nil {
+	if err := validateTxnTableRefs(targets); err != nil {
 		return 0, err
 	}
 	padded, ok := checkedTxnDecisionPaddedSize(len(targets))
@@ -667,7 +667,7 @@ func encodeTxnDecisionRecord(
 		binary.LittleEndian.PutUint64(
 			buf[cursor+32:cursor+40], targets[i].PreparedGeneration,
 		)
-		cursor += TxnCollectionRefSize
+		cursor += TxnTableRefSize
 	}
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
@@ -715,7 +715,7 @@ type txnMarkerRecord struct {
 	Sequence uint64
 	Kind     uint16
 	TxnID    uint64
-	Targets  []TxnCollectionRef
+	Targets  []TxnTableRef
 	StoreID  [16]byte
 }
 
@@ -815,7 +815,7 @@ func txnMarkerRecordHasAuthenticatedDecisionLayout(src []byte) bool {
 		return false
 	}
 	body, ok := checkedSizeMul(
-		uint64(targetCount), TxnCollectionRefSize, uint64(maxIntValue),
+		uint64(targetCount), TxnTableRefSize, uint64(maxIntValue),
 	)
 	if !ok {
 		return false
@@ -832,7 +832,7 @@ func decodeTxnDecisionRecord(
 	txnID := binary.LittleEndian.Uint64(src[16:24])
 	targetCount := binary.LittleEndian.Uint32(src[24:28])
 	body, ok := checkedSizeMul(
-		uint64(targetCount), TxnCollectionRefSize, uint64(maxIntValue),
+		uint64(targetCount), TxnTableRefSize, uint64(maxIntValue),
 	)
 	if !ok {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("decision body")
@@ -852,7 +852,7 @@ func decodeTxnDecisionRecord(
 		return txnMarkerRecord{}, 0, txnMarkerTailError("checksum")
 	}
 	if sequence == 0 || txnID == 0 || targetCount == 0 ||
-		targetCount > TxnMarkerMaxCollections ||
+		targetCount > TxnMarkerMaxTables ||
 		binary.LittleEndian.Uint16(src[6:8]) != 0 ||
 		binary.LittleEndian.Uint32(src[28:32]) != 0 {
 		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
@@ -863,7 +863,7 @@ func decodeTxnDecisionRecord(
 	if !ok || len(src) < padded {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("padded length")
 	}
-	targets := make([]TxnCollectionRef, targetCount)
+	targets := make([]TxnTableRef, targetCount)
 	cursor := TxnMarkerRecordPrefixSize
 	for i := range targets {
 		copy(targets[i].StoreID[:], src[cursor:cursor+16])
@@ -878,9 +878,9 @@ func decodeTxnDecisionRecord(
 				"checksum-valid participant identity or generation",
 			)
 		}
-		cursor += TxnCollectionRefSize
+		cursor += TxnTableRefSize
 	}
-	if err := validateTxnCollectionRefs(targets); err != nil {
+	if err := validateTxnTableRefs(targets); err != nil {
 		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
 			"checksum-valid duplicate participant identity",
 		)
@@ -1640,7 +1640,7 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 				)
 			}
 			if dst.decisions == nil {
-				dst.decisions = make(map[uint64][]TxnCollectionRef)
+				dst.decisions = make(map[uint64][]TxnTableRef)
 			}
 			for _, target := range rec.Targets {
 				if _, retired := dst.retired[target.StoreID]; retired {
@@ -1652,7 +1652,7 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 			if _, exists := dst.decisions[rec.TxnID]; exists {
 				return txnMarkerSemanticError("duplicate txn id")
 			}
-			targets := make([]TxnCollectionRef, len(rec.Targets))
+			targets := make([]TxnTableRef, len(rec.Targets))
 			copy(targets, rec.Targets)
 			dst.decisions[rec.TxnID] = targets
 			dst.decisionIDs = append(dst.decisionIDs, rec.TxnID)
@@ -1691,7 +1691,7 @@ func (m *TxnMarker) scanDecisions(dst *TxnDecisions) error {
 // AppendDecision appends one committed decision and returns its assigned DCSN.
 // It does not sync; the caller issues Sync exactly once after the append.
 func (m *TxnMarker) AppendDecision(
-	txnID uint64, targets []TxnCollectionRef) (uint64, error) {
+	txnID uint64, targets []TxnTableRef) (uint64, error) {
 	if m.nextSequence == 0 {
 		return 0, ErrTxnMarkerFull
 	}
@@ -1772,7 +1772,7 @@ func (m *TxnMarker) AppendRetirement(storeID [16]byte) (uint64, error) {
 }
 
 // Sync issues the power-safe barrier on the decision-log file alone. The
-// decision sync is the sole atomic commit point for multi-collection commits.
+// decision sync is the sole atomic commit point for multi-table commits.
 func (m *TxnMarker) Sync() error {
 	if err := m.Flush(); err != nil {
 		return err

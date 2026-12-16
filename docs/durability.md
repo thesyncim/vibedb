@@ -57,8 +57,8 @@ check the error before reporting durable success.
 
 ## Flush, close, and crash boundaries
 
-- `Collection.Flush` persists the current visible generation. `Database.Flush`
-  walks collections sequentially (not a cross-collection cut).
+- `Table.Flush` persists the current visible generation. `Database.Flush`
+  walks tables sequentially (not a cross-table cut).
 - `Close` stops admission, persists as required, and releases locks.
   `CloseCompleted()` stays false while teardown returned a retryable reader,
   cache, or writer-unlock error; retry `Close` until it reports true. After
@@ -89,20 +89,20 @@ check the error before reporting durable success.
   names the visible cut. Every consumer that exports member files under a
   manifest (artifact cuts and the bundle snapshot base) checkpoints the group
   first, which also folds the member files to that cut.
-- **Page-cache pressure:** A written page stays pinned in the collection page
+- **Page-cache pressure:** A written page stays pinned in the table page
   cache (`ResidentBytes`) until its generation is durable. A transaction that
   finds no room for its next page first waits for every generation the
   committer has already been handed, then retries once, so a slow device
   delays the write instead of failing it. The buffered and journal-backed
   lanes persist only at a checkpoint and never wait here; their pressure is
-  resolved by the collection's checkpoint. Those lanes keep every buffered
+  resolved by the table's checkpoint. Those lanes keep every buffered
   leaf and out-of-line value page dirty until a checkpoint copies it, and the
   originals stay dirty until that copy publishes, so admission is by
   placement, not bytes: an extent occupies one run inside a `MaxPageSize`
   zone, and free bytes scattered across zones do not add up to room for a
   large extent. A single-quantum dirty page takes a slot in a zone that
   already holds dirty frames before it takes a zone of its own. Before a
-  write adds to the buffered window, the collection checks that the zones
+  write adds to the buffered window, the table checks that the zones
   holding no dirty frame cover the write and the fold after it: one zone per
   extent, except value and free-log pages of one quantum, which share zones.
   If they do not, it checkpoints the window first through the same path as

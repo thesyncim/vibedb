@@ -9,7 +9,7 @@ package store
 // 16 chunk pointers (128 bytes instead of 256 bytes with an unused child array),
 // halving both steady-state memory and per-commit path-copy garbage for the
 // dominant depth-0 case (up to 16 chunks / 1,024 documents) and for 15/16 of
-// nodes in wider collections.
+// nodes in wider tables.
 
 type storeChunkLeaf struct {
 	leaves [16]*Chunk
@@ -146,7 +146,7 @@ func (v storeChunkVector) append(chunk *Chunk) (storeChunkVector, uint32) {
 
 // appendTransient is Builder's uniquely-owned append. It creates only
 // missing radix nodes and mutates existing ones in place; after Build publishes
-// the vector, ordinary collection updates use the persistent append/set methods.
+// the vector, ordinary table updates use the persistent append/set methods.
 func (v *storeChunkVector) appendTransient(chunk *Chunk) uint32 {
 	id := v.Count
 	capacity := uint64(16) << (uint(v.depth) * 4)

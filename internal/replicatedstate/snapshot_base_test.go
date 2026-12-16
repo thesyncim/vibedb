@@ -101,7 +101,7 @@ func TestSnapshotBaseInstallBindsExactOpenedImage(t *testing.T) {
 			}
 			candidate, err := Open(
 				source.binding, source.bootstrap, source.system,
-				UserCollection{Name: "docs", Target: source.user},
+				UserTable{Name: "docs", Target: source.user},
 				source.log, machineOptionsFor(source.user),
 			)
 			if err != nil {
@@ -182,7 +182,7 @@ func TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries(t *testing.T) {
 
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {

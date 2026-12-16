@@ -462,7 +462,7 @@ func (p *Parser) parseGraphEdgeTable() (PropertyGraphEdgeTable, error) {
 // parseGraphElementHead parses what vertex and edge element tables share:
 // table [AS alias] [WHERE predicate] [KEY (column, ...)].
 func (p *Parser) parseGraphElementHead(element *PropertyGraphElementTable) error {
-	table, pos, err := p.parseCollectionName()
+	table, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}

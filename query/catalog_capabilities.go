@@ -87,7 +87,7 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 			if child == nil {
 				continue
 			}
-			if child.Collection() != "" || child.RequiresCatalog() {
+			if child.Table() != "" || child.RequiresCatalog() {
 				capabilities.requires = true
 				capabilities.direct = true
 			}

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestStoreCollectionRejectsUniqueIndex(t *testing.T) {
+func TestStoreTableRejectsUniqueIndex(t *testing.T) {
 	collection, err := New(Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -27,6 +27,6 @@ func TestStoreCollectionRejectsUniqueIndex(t *testing.T) {
 	after := collection.Stats()
 	if after.Generation != before.Generation || after.Indexes != before.Indexes ||
 		after.PhysicalIndexes != before.PhysicalIndexes {
-		t.Fatalf("rejected Unique changed collection: before=%+v after=%+v", before, after)
+		t.Fatalf("rejected Unique changed table: before=%+v after=%+v", before, after)
 	}
 }

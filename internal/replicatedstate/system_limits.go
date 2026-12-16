@@ -10,16 +10,16 @@ import (
 	"github.com/thesyncim/vibedb/internal/routegate"
 )
 
-// RequiredSystemCollectionLimits returns the minimum hidden-collection profile
+// RequiredSystemTableLimits returns the minimum hidden-table profile
 // for session/control apply. Owners serving distributed transactions must also
-// use RequiredTransactionSystemCollectionLimits: staged relation images and
+// use RequiredTransactionSystemTableLimits: staged relation images and
 // their intents do not fit the compact session profile.
-func RequiredSystemCollectionLimits(
+func RequiredSystemTableLimits(
 	retryWindow uint16,
 	requestLedger bool,
-) (CollectionLimits, bool) {
+) (TableLimits, bool) {
 	if retryWindow == 0 || retryWindow > MaxSessionRetryWindow {
-		return CollectionLimits{}, false
+		return TableLimits{}, false
 	}
 	maxKeyBytes := max(
 		executionPinActiveStorageKeyBytes,
@@ -81,11 +81,11 @@ func RequiredSystemCollectionLimits(
 				MaxDistinctMutations*requestledger.PageStorageKeyBytes,
 		)
 	}
-	// The durable collection admits one maximum value together with every
+	// The durable table admits one maximum value together with every
 	// distinct key in a batch. Use the largest supported key, not just the
 	// ledger page-key width: payload keys carry a longer identity.
 	maxBatchBytes = max(maxBatchBytes, maxDocumentBytes+maxDocuments*maxKeyBytes)
-	return CollectionLimits{
+	return TableLimits{
 		MaxKeyBytes: maxKeyBytes, MaxDocumentBytes: maxDocumentBytes,
 		MaxDistinctMutations: maxDocuments, MaxBatchBytes: maxBatchBytes,
 	}, true
@@ -97,19 +97,19 @@ func RequiredSystemCollectionLimits(
 const MaxTransactionSystemDocuments = MaxDistinctMutations*replication.MaxRelationsPerBundle +
 	replication.MaxRelationsPerBundle + distributedtxn.MaxManifestSegmentsPerCommand + 4
 
-// RequiredTransactionSystemCollectionLimits derives the hidden collection from
+// RequiredTransactionSystemTableLimits derives the hidden table from
 // the owner's already-frozen transaction document budget. It does not raise
 // admission quotas. The command carries at most MaxCommandBytes of payload;
 // storing it adds relation/control/page framing and a second copy of each
 // intent key. Reserving only the wire byte count misses this amplification.
-func RequiredTransactionSystemCollectionLimits(
+func RequiredTransactionSystemTableLimits(
 	retryWindow uint16,
 	requestLedger bool,
 	transactionDocuments int,
-) (CollectionLimits, bool) {
-	limits, ok := RequiredSystemCollectionLimits(retryWindow, requestLedger)
+) (TableLimits, bool) {
+	limits, ok := RequiredSystemTableLimits(retryWindow, requestLedger)
 	if !ok || transactionDocuments < limits.MaxDistinctMutations {
-		return CollectionLimits{}, false
+		return TableLimits{}, false
 	}
 	limits.MaxDistinctMutations = min(transactionDocuments, MaxTransactionSystemDocuments)
 	limits.MaxKeyBytes = max(limits.MaxKeyBytes, transactionIntentKeyBytes)

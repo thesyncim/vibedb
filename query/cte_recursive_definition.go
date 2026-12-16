@@ -20,16 +20,16 @@ var errStatementRecursiveDefinition = errors.New(
 // adapters and their separately prepared Statements to the owning Statement.
 // Its CTE catalog releases all four objects through this sidecar.
 type statementRecursiveDefinition struct {
-	definition     *statementCTE
-	descriptor     *RecursiveCTEDescriptor
-	anchor         *RecursiveCTEStatementTerm
-	recursive      *RecursiveCTEStatementTerm
-	anchorStmt     *Statement
-	recursiveStmt  *Statement
-	baseCollection string
-	params         int
-	references     int
-	arguments      []any
+	definition    *statementCTE
+	descriptor    *RecursiveCTEDescriptor
+	anchor        *RecursiveCTEStatementTerm
+	recursive     *RecursiveCTEStatementTerm
+	anchorStmt    *Statement
+	recursiveStmt *Statement
+	baseTable     string
+	params        int
+	references    int
+	arguments     []any
 
 	// execution is feature-owned cold state. In particular, runtime and the
 	// Statement-term adapters may retain &execution during their synchronous
@@ -48,7 +48,7 @@ func installStatementRecursiveDefinition(
 	owner *Statement,
 	definition *statementCTE,
 	descriptor *RecursiveCTEDescriptor,
-	baseCollection string,
+	baseTable string,
 ) (*statementRecursiveDefinition, error) {
 	if owner == nil || definition == nil || descriptor == nil ||
 		definition.definition == nil || definition.recursiveDefinition != nil {
@@ -106,12 +106,12 @@ func installStatementRecursiveDefinition(
 			descriptor.name, params, errStatementRecursiveDefinition,
 		)
 	}
-	if baseCollection == "" {
-		baseCollection = anchor.statement.Collection()
+	if baseTable == "" {
+		baseTable = anchor.statement.Table()
 	}
-	if baseCollection == "" {
+	if baseTable == "" {
 		return nil, fmt.Errorf(
-			"query: recursive definition %q has no base collection: %w",
+			"query: recursive definition %q has no base table: %w",
 			descriptor.name, errStatementRecursiveDefinition,
 		)
 	}
@@ -120,8 +120,8 @@ func installStatementRecursiveDefinition(
 		descriptor: descriptor,
 		anchor:     anchor, recursive: recursive,
 		anchorStmt: anchor.statement, recursiveStmt: recursive.statement,
-		baseCollection: strings.Clone(baseCollection),
-		params:         params, references: definition.references,
+		baseTable: strings.Clone(baseTable),
+		params:    params, references: definition.references,
 		arguments: make([]any, params),
 	}
 	fusionStatement := definition.firstReference.owner
@@ -190,7 +190,7 @@ func (d *statementRecursiveDefinition) materializeInto(
 		return 0, err
 	}
 	base, err := source.subquerySource(
-		consumer.Collection(), d.baseCollection,
+		consumer.Table(), d.baseTable,
 	)
 	if err != nil {
 		destination.reset()

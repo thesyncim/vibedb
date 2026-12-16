@@ -47,11 +47,11 @@ func TestBundleSnapshotArtifactRoundTripCursorAndSnapshotBase(t *testing.T) {
 	seen := [3]uint64{}
 	verified, err := VerifySnapshotArtifact(bytes.NewReader(artifact), SnapshotArtifactCallbacks{
 		Rows: func(checkpoint SnapshotArtifactCheckpoint, rows SnapshotArtifactRows) error {
-			if rows.Relation() != checkpoint.Relation || rows.Collection() != checkpoint.Collection {
+			if rows.Relation() != checkpoint.Relation || rows.Table() != checkpoint.Table {
 				t.Fatalf("row identity = %d/%d checkpoint=%+v",
-					rows.Collection(), rows.Relation(), checkpoint)
+					rows.Table(), rows.Relation(), checkpoint)
 			}
-			if checkpoint.Collection == SnapshotArtifactUser {
+			if checkpoint.Table == SnapshotArtifactUser {
 				seen[checkpoint.Relation] += checkpoint.Rows
 			}
 			return nil
@@ -245,11 +245,11 @@ func TestBundleSnapshotArtifactMaximumRelationHeaderAndCursorAreBounded(t *testi
 	for i := range relations {
 		relations[i] = SnapshotArtifactRelation{
 			Relation: replication.RelationID(i + 1), Kind: RelationJSON,
-			Collection: []byte(fmt.Sprintf("relation-%02d", i+1)),
+			Table: []byte(fmt.Sprintf("relation-%02d", i+1)),
 		}
 	}
 	header, digest, err := makeSnapshotArtifactHeaderForRelations(
-		stateEnvelope, string(relations[0].Collection), MinSnapshotArtifactChunkBytes,
+		stateEnvelope, string(relations[0].Table), MinSnapshotArtifactChunkBytes,
 		fixture.machine.manifestDigest, relations, true,
 	)
 	if err != nil || len(header) > maxSnapshotArtifactHeaderBytes {
@@ -264,7 +264,7 @@ func TestBundleSnapshotArtifactMaximumRelationHeaderAndCursorAreBounded(t *testi
 	cursor := &SnapshotArtifactCursor{
 		manifest: manifest, expectedStateDocument: expectedState,
 		encodedBytes: encodedBytes, previousDigest: digest,
-		currentCollection: SnapshotArtifactSystem, nextRelation: 1,
+		currentTable: SnapshotArtifactSystem, nextRelation: 1,
 		captureImageDigest: snapshotArtifactEmptyCaptureImageDigest(),
 	}
 	raw, err := AppendSnapshotArtifactCursor(nil, cursor)

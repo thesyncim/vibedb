@@ -81,7 +81,7 @@ func TestRequestLedgerOriginalSettlementAndDurableReplay(t *testing.T) {
 				t.Fatalf("same-entry replay bytes=%x: %v", replay, err)
 			}
 			reopened, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 			if err != nil {
 				t.Fatal(err)
 			}

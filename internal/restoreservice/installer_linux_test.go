@@ -276,7 +276,7 @@ func restoreApplyOptions() sqldriver.ReplicatedApplyOptions {
 	return sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 16, MaxDocuments: 4 * replicatedstate.MaxDistinctMutations, MaxBytes: 384 << 20,
+			MaxTables: 16, MaxDocuments: 4 * replicatedstate.MaxDistinctMutations, MaxBytes: 384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,

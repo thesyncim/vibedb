@@ -265,11 +265,11 @@ func (m *Machine) PointReadBatchAdmittedInto(
 	}
 	err = request.each(func(_ uint32, relation replication.RelationID, key []byte) error {
 		if int(relation) > len(m.relations) {
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 		selected := m.relations[int(relation)-1]
 		if selected.id != relation || len(key) > selected.target.Limits.MaxKeyBytes {
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 		if !relationOwnsPoint(selected, key, m.state.Binding.OwnedRange) {
 			return ErrWrongBinding
@@ -284,12 +284,12 @@ func (m *Machine) PointReadBatchAdmittedInto(
 	}
 	// This complete first pass is the atomic visibility gate. No user value is
 	// copied until every point is proven free of an active transaction intent.
-	// When the machine exclusively owns its collections via CheckpointGroup and
-	// tracks zero active intent rows, no intent key can exist in system.Collection.
+	// When the machine exclusively owns its tables via CheckpointGroup and
+	// tracks zero active intent rows, no intent key can exist in system.Table.
 	if m.checkpointGroup == nil || m.state.TransactionIntentRows != 0 {
 		err = request.each(func(_ uint32, relation replication.RelationID, key []byte) error {
 			_, blocked, lookupErr := lookupTransactionIntentOwner(
-				pointSnapshot{live: m.system.Collection}, relation, key,
+				pointSnapshot{live: m.system.Table}, relation, key,
 			)
 			if lookupErr != nil {
 				return lookupErr
@@ -328,7 +328,7 @@ func (m *Machine) PointReadBatchAdmittedInto(
 			// is an admission bound, not a scratch allocation requirement.
 			readDst = scratch[:0]
 		}
-		value, found, readErr := selected.target.Collection.AppendRaw(readDst, key)
+		value, found, readErr := selected.target.Table.AppendRaw(readDst, key)
 		if readErr != nil {
 			return readErr
 		}
@@ -393,7 +393,7 @@ func (m *Machine) pointReadBatchAdmitted(
 		selected := m.relations[int(relation)-1]
 		start := len(dst)
 		admission.BatchBuffer(len(dst), cap(dst))
-		value, found, readErr := selected.target.Collection.AppendRawAdmitted(dst, key, admission)
+		value, found, readErr := selected.target.Table.AppendRawAdmitted(dst, key, admission)
 		if readErr != nil {
 			return readErr
 		}

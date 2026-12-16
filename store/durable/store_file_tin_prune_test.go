@@ -23,7 +23,7 @@ func TestTinBuildMasksRoundTrip(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}

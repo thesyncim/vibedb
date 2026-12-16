@@ -45,7 +45,7 @@ func spannedTestOptions() Options {
 // the format's 64 KiB maximum; the next dirty fold simply chooses smaller,
 // fully valid leaf extents. Touching all low-cardinality terms below forces
 // their complete run set through this budget without a 250k-row fixture.
-func forceSpannedTestBudget(coll *Collection) {
+func forceSpannedTestBudget(coll *Table) {
 	coll.options.MaxPageSize = 4096
 }
 

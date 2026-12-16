@@ -83,7 +83,7 @@ func correlatedExistsHeapDatabase(
 ) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	outer, err := db.CreateCollection("ce_outer", store.Options{ChunkDocuments: 2})
+	outer, err := db.CreateTable("ce_outer", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func correlatedExistsHeapDatabase(
 			t.Fatalf("BackfillIndex = (%+v, %v)", info, err)
 		}
 	}
-	inner, err := db.CreateCollection("ce_inner", store.Options{ChunkDocuments: 2})
+	inner, err := db.CreateTable("ce_inner", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func correlatedExistsDurableDatabase(
 			Name: "outer_k", Paths: []string{"/k"},
 		})
 	}
-	outer, err := db.CreateCollection("ce_outer", outerOptions)
+	outer, err := db.CreateTable("ce_outer", outerOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func correlatedExistsDurableDatabase(
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("ce_inner", durableJoinOptions())
+	inner, err := db.CreateTable("ce_inner", durableJoinOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestSQLCorrelatedExistsDifferentialExactScalarsAndNoFanOut(t *testing.T) {
 						exec := Exec{Options: ExecOptions{JoinMembershipMax: membershipMax}}
 						got := correlatedStatementIDs(
 							t, statement,
-							FromDatabase(catalog, statement.Collection()), &exec,
+							FromDatabase(catalog, statement.Table()), &exec,
 						)
 						want := correlatedExistsOracle(
 							t, variant.outerDocs, variant.innerDocs, true, anti,
@@ -336,7 +336,7 @@ func TestSQLCorrelatedNotExistsIsTwoValuedForNullMissingAndEmpty(t *testing.T) {
 		}
 		var exec Exec
 		got := correlatedStatementIDs(
-			t, statement, FromDatabase(db.Snapshot(), statement.Collection()), &exec,
+			t, statement, FromDatabase(db.Snapshot(), statement.Table()), &exec,
 		)
 		want := correlatedExistsOracle(t, correlatedExistsStringOuterDocs, innerDocs, true, true)
 		if !slices.Equal(got, want) || !slices.Contains(got, "null") ||
@@ -380,7 +380,7 @@ func TestSQLCorrelatedExistsPreparedBudgetCancellationAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	defer exec.Release()
 	args := []any{true, true}
@@ -474,7 +474,7 @@ func TestSQLCorrelatedExistsCachesOnlyProofBackedParameterFreeLowering(t *testin
 	db := correlatedExistsHeapDatabase(
 		t, correlatedExistsStringOuterDocs, correlatedExistsStringInnerDocs, false,
 	)
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	defer exec.Release()
 	for range 2 {
@@ -505,7 +505,7 @@ func TestSQLCorrelatedExistsCachesOnlyProofBackedParameterFreeLowering(t *testin
 
 func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *testing.T) {
 	database := &store.Database{}
-	outer, err := database.CreateCollection("ce_multi_outer", store.Options{ChunkDocuments: 2})
+	outer, err := database.CreateTable("ce_multi_outer", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +519,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 			t.Fatal(err)
 		}
 	}
-	allow, err := database.CreateCollection("ce_multi_allow", store.Options{ChunkDocuments: 2})
+	allow, err := database.CreateTable("ce_multi_allow", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +532,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 			t.Fatal(err)
 		}
 	}
-	block, err := database.CreateCollection("ce_multi_block", store.Options{ChunkDocuments: 2})
+	block, err := database.CreateTable("ce_multi_block", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +559,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 			statement.UsesDirectCatalogExecution())
 	}
 
-	source := FromDatabase(database.Snapshot(), statement.Collection())
+	source := FromDatabase(database.Snapshot(), statement.Table())
 	var exec Exec
 	defer exec.Release()
 	run := func() {
@@ -738,14 +738,14 @@ func TestCorrelatedAntiBoundMembershipLookupHeapAndDurable(t *testing.T) {
 		return Select(Path("id")).Join(join).OrderBy("id", Asc)
 	}
 	heap := correlatedExistsHeapDatabase(t, outer, nil, true)
-	heapInner, _ := heap.Collection("ce_inner")
+	heapInner, _ := heap.Table("ce_inner")
 	for i, key := range []string{"k1", "k2"} {
 		if _, err := heapInner.Put(key, []byte(inner[i])); err != nil {
 			t.Fatal(err)
 		}
 	}
 	file := correlatedExistsDurableDatabase(t, outer, nil, false)
-	fileInner, _ := file.Collection("ce_inner")
+	fileInner, _ := file.Table("ce_inner")
 	for i, key := range [][]byte{[]byte("k1"), []byte("k2")} {
 		if _, err := fileInner.Put(key, []byte(inner[i])); err != nil {
 			t.Fatal(err)
@@ -858,7 +858,7 @@ func TestSQLCorrelatedExistsWarmExecutionIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1}}
 	defer exec.Release()
 	active := true

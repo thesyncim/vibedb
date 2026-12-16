@@ -26,7 +26,7 @@ func (snapshotAcceptAll) ValidateDelete([]byte, []byte, bool) replicatedstate.Mu
 
 func TestRepositoryAuthenticatesRealReplicatedStateArtifact(t *testing.T) {
 	dir := t.TempDir()
-	open := func(name string, options durable.Options) *durable.Collection {
+	open := func(name string, options durable.Options) *durable.Table {
 		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -39,13 +39,13 @@ func TestRepositoryAuthenticatesRealReplicatedStateArtifact(t *testing.T) {
 		t.Cleanup(func() { _ = c.Close() })
 		return c
 	}
-	systemCollection := open("system.vdb", durable.Options{OpaqueValues: true})
-	userCollection := open("user.vdb", durable.Options{})
-	system := replicatedstate.CollectionTarget{Collection: systemCollection, Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits: replicatedstate.CollectionLimits{MaxKeyBytes: systemCollection.MaxKeyBytes(), MaxDocumentBytes: systemCollection.MaxDocumentBytes(), MaxDistinctMutations: systemCollection.MaxBatchDocuments(), MaxBatchBytes: systemCollection.MaxBatchBytes()}}
+	systemTable := open("system.vdb", durable.Options{OpaqueValues: true})
+	userTable := open("user.vdb", durable.Options{})
+	system := replicatedstate.TableTarget{Table: systemTable, Validation: replicatedstate.ValidationOpaqueBinary,
+		Limits: replicatedstate.TableLimits{MaxKeyBytes: systemTable.MaxKeyBytes(), MaxDocumentBytes: systemTable.MaxDocumentBytes(), MaxDistinctMutations: systemTable.MaxBatchDocuments(), MaxBatchBytes: systemTable.MaxBatchBytes()}}
 	validation := sha256.Sum256([]byte("snapshot-transfer-test"))
-	user := replicatedstate.CollectionTarget{Collection: userCollection, Validation: replicatedstate.ValidationDeterministicMutation, ValidationDigest: validation, Validator: snapshotAcceptAll{},
-		Limits: replicatedstate.CollectionLimits{MaxKeyBytes: userCollection.MaxKeyBytes(), MaxDocumentBytes: userCollection.MaxDocumentBytes(), MaxDistinctMutations: userCollection.MaxBatchDocuments(), MaxBatchBytes: userCollection.MaxBatchBytes()}}
+	user := replicatedstate.TableTarget{Table: userTable, Validation: replicatedstate.ValidationDeterministicMutation, ValidationDigest: validation, Validator: snapshotAcceptAll{},
+		Limits: replicatedstate.TableLimits{MaxKeyBytes: userTable.MaxKeyBytes(), MaxDocumentBytes: userTable.MaxDocumentBytes(), MaxDistinctMutations: userTable.MaxBatchDocuments(), MaxBatchBytes: userTable.MaxBatchBytes()}}
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestRepositoryAuthenticatesRealReplicatedStateArtifact(t *testing.T) {
 	binding := replicatedstate.Binding{ClusterID: id(1), ClusterIncarnation: id(2), TopologyRecoveryEpoch: 3, Distribution: "d", Shard: "s", AllocationGeneration: 4, ShardIncarnation: id(5), GroupID: id(6), ActivePolicyGeneration: 7, ProtectionEpoch: 8, OwnershipEpoch: 9, SchemaGeneration: 10, RoutingVersion: 11, RouteGeneration: 12, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}
 	index, term := uint64(1), uint64(1)
 	bootstrap := &pb.Snapshot{Data: []byte("bootstrap"), Metadata: &pb.SnapshotMetadata{Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}}
-	machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserCollection{Name: "docs", Target: user}, log, replicatedstate.Options{TxnLimits: durable.TxnLimits{MaxCollections: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20}, MaxSessions: 8, RetryWindow: 4})
+	machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserTable{Name: "docs", Target: user}, log, replicatedstate.Options{TxnLimits: durable.TxnLimits{MaxTables: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20}, MaxSessions: 8, RetryWindow: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

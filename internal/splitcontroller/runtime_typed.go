@@ -10,7 +10,7 @@ import (
 )
 
 // PersistSourceCapture records only the bounded identity and published head of
-// a source capture. Transition payloads remain in the opaque collection that
+// a source capture. Transition payloads remain in the opaque table that
 // replicated apply updates atomically with source publication.
 func (s *DurableRuntimeStore) PersistSourceCapture(
 	revision uint64,
@@ -29,7 +29,7 @@ func (s *DurableRuntimeStore) PersistSourceCapture(
 
 // LoadSourceCaptureDescriptor decodes and binds a recovered capture record to
 // the exact immutable partition plan. It does not grant transition authority;
-// RecoverSourceCapture performs the collection and replicated-state proof.
+// RecoverSourceCapture performs the table and replicated-state proof.
 func (s *DurableRuntimeStore) LoadSourceCaptureDescriptor(
 	partitioner *rangesplit.Partitioner,
 ) (rangesplit.SourceCaptureDescriptor, uint64, bool, error) {
@@ -55,14 +55,14 @@ func (s *DurableRuntimeStore) LoadSourceCaptureDescriptor(
 }
 
 // RecoverSourceCapture reconstructs the live transition authority after a
-// restart. Begin scans the opaque capture collection with bounded workspace
+// restart. Begin scans the opaque capture table with bounded workspace
 // and proves every retained entry against sourceState. The final canonical
-// descriptor comparison prevents a newer, older, or copied collection from
+// descriptor comparison prevents a newer, older, or copied table from
 // being accepted under this operation's manifest-bound control record.
 func (s *DurableRuntimeStore) RecoverSourceCapture(
 	partitioner *rangesplit.Partitioner,
 	targetName string,
-	collection *durable.Collection,
+	collection *durable.Table,
 	sourceState replicatedstate.State,
 ) (*rangesplit.SourceCapture, uint64, bool, error) {
 	descriptor, revision, ok, err := s.LoadSourceCaptureDescriptor(partitioner)
@@ -73,7 +73,7 @@ func (s *DurableRuntimeStore) RecoverSourceCapture(
 	if err != nil {
 		return nil, 0, false, errors.Join(ErrRuntimeStore, err)
 	}
-	// A recovered collection must already contain its header. A nil publisher
+	// A recovered table must already contain its header. A nil publisher
 	// deliberately prevents this path from manufacturing fresh authority.
 	if err = capture.Begin(sourceState, nil); err != nil {
 		return nil, 0, false, errors.Join(ErrRuntimeStore, err)
@@ -157,7 +157,7 @@ func (s *DurableRuntimeStore) LoadTailCursor(
 }
 
 // PersistChildStage stores only the constant-size authenticated destination
-// cursor. Child rows remain in their independently durable collection.
+// cursor. Child rows remain in their independently durable table.
 func (s *DurableRuntimeStore) PersistChildStage(
 	child uint8,
 	revision uint64,

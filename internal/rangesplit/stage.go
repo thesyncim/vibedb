@@ -35,8 +35,8 @@ type ChildStageOptions struct {
 	CheckpointBytes uint64
 }
 
-// ChildStage owns one serial, non-serving durable child collection. It applies
-// verified artifact rows, validates the complete collection against the exact
+// ChildStage owns one serial, non-serving durable child table. It applies
+// verified artifact rows, validates the complete table against the exact
 // artifact digest, and then accepts consecutive translated tail batches. It
 // does not publish routing or ownership.
 type ChildStage struct {
@@ -44,8 +44,8 @@ type ChildStage struct {
 
 	partitioner *Partitioner
 	expected    ChildArtifactManifest
-	collection  *durable.Collection
-	collections []*durable.Collection
+	collection  *durable.Table
+	collections []*durable.Table
 	cursor      *ChildStageCursor
 	// A receipt-save error requires an actual persisted-cursor reload. A
 	// successful later callback cannot establish what an earlier failure saved.
@@ -77,7 +77,7 @@ type ChildStage struct {
 func NewChildStage(
 	partitioner *Partitioner,
 	expected ChildArtifactManifest,
-	collection *durable.Collection,
+	collection *durable.Table,
 	persistedCursor []byte,
 ) (*ChildStage, error) {
 	return NewChildStageWithOptions(
@@ -89,7 +89,7 @@ func NewChildStage(
 func NewChildStageWithOptions(
 	partitioner *Partitioner,
 	expected ChildArtifactManifest,
-	collection *durable.Collection,
+	collection *durable.Table,
 	persistedCursor []byte,
 	options ChildStageOptions,
 ) (*ChildStage, error) {
@@ -97,17 +97,17 @@ func NewChildStageWithOptions(
 		return nil, ErrChildStage
 	}
 	return NewChildStageBundleWithOptions(
-		partitioner, expected, []*durable.Collection{collection}, persistedCursor, options,
+		partitioner, expected, []*durable.Table{collection}, persistedCursor, options,
 	)
 }
 
 // NewChildStageBundle creates one multi-relation stage with the default
-// artifact replay bound. collections must match partitioner.RelationCount() in
+// artifact replay bound. tables must match partitioner.RelationCount() in
 // dense relation order (Relation 1 at index 0, Relation 2 at index 1, ...).
 func NewChildStageBundle(
 	partitioner *Partitioner,
 	expected ChildArtifactManifest,
-	collections []*durable.Collection,
+	collections []*durable.Table,
 	persistedCursor []byte,
 ) (*ChildStage, error) {
 	return NewChildStageBundleWithOptions(
@@ -120,7 +120,7 @@ func NewChildStageBundle(
 func NewChildStageBundleWithOptions(
 	partitioner *Partitioner,
 	expected ChildArtifactManifest,
-	collections []*durable.Collection,
+	collections []*durable.Table,
 	persistedCursor []byte,
 	options ChildStageOptions,
 ) (*ChildStage, error) {
@@ -133,7 +133,7 @@ func NewChildStageBundleWithOptions(
 		len(collections) == 0 || len(collections) != partitioner.RelationCount() {
 		return nil, ErrChildStage
 	}
-	owned := make([]*durable.Collection, len(collections))
+	owned := make([]*durable.Table, len(collections))
 	var rows uint64
 	for i, col := range collections {
 		relProfile, ok := partitioner.Relation(replication.RelationID(i + 1))

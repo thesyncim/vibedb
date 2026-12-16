@@ -73,7 +73,7 @@ func createWALBackedTestGroup(
 	t *testing.T,
 	dir string,
 	checkpointEvery uint64,
-) (*Collection, *Collection, *TxnLog, *CheckpointGroup, func()) {
+) (*Table, *Table, *TxnLog, *CheckpointGroup, func()) {
 	t.Helper()
 	sysPath := filepath.Join(dir, "system.vjc")
 	userPath := filepath.Join(dir, "user.vjc")
@@ -122,9 +122,9 @@ func createWALBackedTestGroup(
 		_ = userFile.Close()
 		t.Fatalf("OpenTxnLog: %v", err)
 	}
-	members := []NamedCollection{
-		{Name: "system", Collection: sysColl},
-		{Name: "user", Collection: userColl},
+	members := []NamedTable{
+		{Name: "system", Table: sysColl},
+		{Name: "user", Table: userColl},
 	}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
 		CheckpointEvery: checkpointEvery,
@@ -153,7 +153,7 @@ func reopenWALBackedTestGroup(
 	t *testing.T,
 	dir string,
 	checkpointEvery uint64,
-) (*Collection, *Collection, *TxnLog, *CheckpointGroup, func()) {
+) (*Table, *Table, *TxnLog, *CheckpointGroup, func()) {
 	t.Helper()
 	sysPath := filepath.Join(dir, "system.vjc")
 	userPath := filepath.Join(dir, "user.vjc")
@@ -181,10 +181,10 @@ func reopenWALBackedTestGroup(
 		MaxBatchDocuments: 512,
 		MaxBatchBytes:     1 << 20,
 	}
-	colls, log, group, err := OpenCollectionsWithWALBackedCheckpointGroup(
+	colls, log, group, err := OpenTablesWithWALBackedCheckpointGroup(
 		dir,
 		TxnLogOptions{},
-		[]TransactionCollectionOpen{
+		[]TransactionTableOpen{
 			{File: sysFile, Options: sysOpts},
 			{File: userFile, Options: userOpts},
 		},
@@ -194,7 +194,7 @@ func reopenWALBackedTestGroup(
 	if err != nil {
 		_ = sysFile.Close()
 		_ = userFile.Close()
-		t.Fatalf("OpenCollectionsWithWALBackedCheckpointGroup: %v", err)
+		t.Fatalf("OpenTablesWithWALBackedCheckpointGroup: %v", err)
 	}
 	cleanup := func() {
 		_ = group.Close()
@@ -210,7 +210,7 @@ func reopenWALBackedTestGroup(
 func TestCheckpointGroupWALBackedDiskFootprint(t *testing.T) {
 	// 1. Legacy journal-backed replicated group (16 MiB user + 16 MiB system + 2 MiB capture + 1 MiB txn.vtm).
 	legacyDir := t.TempDir()
-	openLegacy := func(name string, opaque bool, journalBytes uint64) (*Collection, *os.File) {
+	openLegacy := func(name string, opaque bool, journalBytes uint64) (*Table, *os.File) {
 		f, err := os.OpenFile(filepath.Join(legacyDir, name+".vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
@@ -240,10 +240,10 @@ func TestCheckpointGroupWALBackedDiskFootprint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTxnLog(legacy): %v", err)
 	}
-	legGroup, err := NewCheckpointGroup(legLog, []NamedCollection{
-		{Name: "system", Collection: legSys},
-		{Name: "user", Collection: legUser},
-		{Name: "capture", Collection: legCap},
+	legGroup, err := NewCheckpointGroup(legLog, []NamedTable{
+		{Name: "system", Table: legSys},
+		{Name: "user", Table: legUser},
+		{Name: "capture", Table: legCap},
 	}, CheckpointGroupOptions{CheckpointEvery: 128, BufferedJournalWrites: true})
 	if err != nil {
 		t.Fatalf("NewCheckpointGroup(legacy): %v", err)
@@ -260,7 +260,7 @@ func TestCheckpointGroupWALBackedDiskFootprint(t *testing.T) {
 
 	// 2. WAL-backed exact-root-vector replicated group (zero .rjournal, zero txn.vtm).
 	walDir := t.TempDir()
-	openWAL := func(name string, opaque bool) (*Collection, *os.File) {
+	openWAL := func(name string, opaque bool) (*Table, *os.File) {
 		f, err := os.OpenFile(filepath.Join(walDir, name+".vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
@@ -286,10 +286,10 @@ func TestCheckpointGroupWALBackedDiskFootprint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTxnLog(wal): %v", err)
 	}
-	walGroup, err := NewCheckpointGroup(walLog, []NamedCollection{
-		{Name: "system", Collection: walSys},
-		{Name: "user", Collection: walUser},
-		{Name: "capture", Collection: walCap},
+	walGroup, err := NewCheckpointGroup(walLog, []NamedTable{
+		{Name: "system", Table: walSys},
+		{Name: "user", Table: walUser},
+		{Name: "capture", Table: walCap},
 	}, CheckpointGroupOptions{WALBacked: true})
 	if err != nil {
 		t.Fatalf("NewCheckpointGroup(wal): %v", err)
@@ -335,24 +335,24 @@ func TestCheckpointGroupWALBackedCrashAndReplayBoundaries(t *testing.T) {
 	sysColl, userColl, _, group, cleanup := createWALBackedTestGroup(t, dir, 4096)
 	defer cleanup()
 
-	limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
-	members := []NamedCollection{
-		{Name: "system", Collection: sysColl},
-		{Name: "user", Collection: userColl},
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
+	members := []NamedTable{
+		{Name: "system", Table: sysColl},
+		{Name: "user", Table: userColl},
 	}
 
-	applyIndex := func(g *CheckpointGroup, sc, uc *Collection, idx uint64) {
+	applyIndex := func(g *CheckpointGroup, sc, uc *Table, idx uint64) {
 		t.Helper()
-		m := []NamedCollection{
-			{Name: "system", Collection: sc},
-			{Name: "user", Collection: uc},
+		m := []NamedTable{
+			{Name: "system", Table: sc},
+			{Name: "user", Table: uc},
 		}
 		if err := g.UpdateConsecutive(idx, idx, m, limits, func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(sc)
+			sb, err := db.TableHandle(sc)
 			if err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(uc)
+			ub, err := db.TableHandle(uc)
 			if err != nil {
 				return err
 			}
@@ -392,7 +392,7 @@ func TestCheckpointGroupWALBackedCrashAndReplayBoundaries(t *testing.T) {
 		}
 		if rs.Len() != 0 || ru.Len() != 0 {
 			rclean()
-			t.Fatalf("pre-checkpoint reopen expected empty collections, got sys=%d user=%d", rs.Len(), ru.Len())
+			t.Fatalf("pre-checkpoint reopen expected empty tables, got sys=%d user=%d", rs.Len(), ru.Len())
 		}
 		for i := uint64(1); i <= 20; i++ {
 			applyIndex(rg, rs, ru, i)
@@ -479,11 +479,11 @@ func TestCheckpointGroupWALBackedCrashAndReplayBoundaries(t *testing.T) {
 	// Phase 3: Drive structural leaf splits (many distinct keys) to exercise pressure checkpoints.
 	for batchIdx := uint64(51); batchIdx <= 90; batchIdx++ {
 		if err := group.UpdateConsecutive(batchIdx, batchIdx, members, limits, func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(sysColl)
+			sb, err := db.TableHandle(sysColl)
 			if err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(userColl)
+			ub, err := db.TableHandle(userColl)
 			if err != nil {
 				return err
 			}
@@ -566,7 +566,7 @@ func TestCheckpointGroupWALBackedCrashAndReplayBoundaries(t *testing.T) {
 }
 
 func BenchmarkCheckpointGroupUpdateConsecutive_JournalVsWALBacked(b *testing.B) {
-	limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
 	const numKeys = 256
 	keys := make([][]byte, numKeys)
 	for i := range keys {
@@ -594,7 +594,7 @@ func BenchmarkCheckpointGroupUpdateConsecutive_JournalVsWALBacked(b *testing.B) 
 				MaxKeyBytes: 256, MaxDocumentBytes: 64 << 10, MaxBatchDocuments: 512, MaxBatchBytes: 1 << 20,
 			}
 			userOpts = Options{
-				Durability: DurabilityBufferedVisible,
+				Durability:  DurabilityBufferedVisible,
 				MaxKeyBytes: 256, MaxDocumentBytes: 64 << 10, MaxBatchDocuments: 512, MaxBatchBytes: 1 << 20,
 			}
 		} else {
@@ -604,7 +604,7 @@ func BenchmarkCheckpointGroupUpdateConsecutive_JournalVsWALBacked(b *testing.B) 
 				SealedRecoveryJournalBytes: 16 << 20, PortableSealedCapacity: true,
 			}
 			userOpts = Options{
-				Durability: DurabilitySync,
+				Durability:  DurabilitySync,
 				MaxKeyBytes: 256, MaxDocumentBytes: 64 << 10, MaxBatchDocuments: 512, MaxBatchBytes: 1 << 20,
 				SealedRecoveryJournalBytes: 16 << 20, PortableSealedCapacity: true,
 			}
@@ -628,9 +628,9 @@ func BenchmarkCheckpointGroupUpdateConsecutive_JournalVsWALBacked(b *testing.B) 
 			b.Fatalf("OpenTxnLog: %v", err)
 		}
 		defer log.Close()
-		members := []NamedCollection{
-			{Name: "system", Collection: sysColl},
-			{Name: "user", Collection: userColl},
+		members := []NamedTable{
+			{Name: "system", Table: sysColl},
+			{Name: "user", Table: userColl},
 		}
 		groupOpts := CheckpointGroupOptions{
 			WALBacked:             walBacked,
@@ -649,8 +649,8 @@ func BenchmarkCheckpointGroupUpdateConsecutive_JournalVsWALBacked(b *testing.B) 
 		// Seed initial keys so benchmark measures update_existing hot path.
 		var applied uint64 = 1
 		if err := group.UpdateConsecutive(applied, applied, members, limits, func(db *DatabaseBatch) error {
-			sb, _ := db.CollectionHandle(sysColl)
-			ub, _ := db.CollectionHandle(userColl)
+			sb, _ := db.TableHandle(sysColl)
+			ub, _ := db.TableHandle(userColl)
 			var buf [8]byte
 			binary.LittleEndian.PutUint64(buf[:], applied)
 			if err := sb.Put([]byte("state"), buf[:]); err != nil {
@@ -677,8 +677,8 @@ func BenchmarkCheckpointGroupUpdateConsecutive_JournalVsWALBacked(b *testing.B) 
 			applied++
 			start := time.Now()
 			if err := group.UpdateConsecutive(applied, applied, members, limits, func(db *DatabaseBatch) error {
-				sb, _ := db.CollectionHandle(sysColl)
-				ub, _ := db.CollectionHandle(userColl)
+				sb, _ := db.TableHandle(sysColl)
+				ub, _ := db.TableHandle(userColl)
 				binary.LittleEndian.PutUint64(stateBuf[:], applied)
 				if err := sb.Put([]byte("state"), stateBuf[:]); err != nil {
 					return err
@@ -708,19 +708,19 @@ func TestCheckpointGroupWALBackedCrashMidCheckpointMemberFlush(t *testing.T) {
 	sysColl, userColl, _, group, cleanup := createWALBackedTestGroup(t, dir, 4096)
 	defer cleanup()
 
-	limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
-	applyIndex := func(g *CheckpointGroup, sc, uc *Collection, idx uint64) {
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
+	applyIndex := func(g *CheckpointGroup, sc, uc *Table, idx uint64) {
 		t.Helper()
-		m := []NamedCollection{
-			{Name: "system", Collection: sc},
-			{Name: "user", Collection: uc},
+		m := []NamedTable{
+			{Name: "system", Table: sc},
+			{Name: "user", Table: uc},
 		}
 		if err := g.UpdateConsecutive(idx, idx, m, limits, func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(sc)
+			sb, err := db.TableHandle(sc)
 			if err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(uc)
+			ub, err := db.TableHandle(uc)
 			if err != nil {
 				return err
 			}
@@ -825,15 +825,15 @@ func TestCheckpointGroupWALBackedCrashMidCheckpointMemberFlush(t *testing.T) {
 func TestCheckpointGroupWALBackedSameCutAndZeroCutUpdates(t *testing.T) {
 	dir := t.TempDir()
 	sysColl, userColl, _, group, cleanup := createWALBackedTestGroup(t, dir, 4096)
-	limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
-	members := []NamedCollection{
-		{Name: "system", Collection: sysColl},
-		{Name: "user", Collection: userColl},
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
+	members := []NamedTable{
+		{Name: "system", Table: sysColl},
+		{Name: "user", Table: userColl},
 	}
 
 	// Update at applied == 0 (e.g. bootstrap metadata before first Raft entry).
 	if err := group.Update(0, members, limits, func(db *DatabaseBatch) error {
-		sb, err := db.CollectionHandle(sysColl)
+		sb, err := db.TableHandle(sysColl)
 		if err != nil {
 			return err
 		}
@@ -857,12 +857,12 @@ func TestCheckpointGroupWALBackedSameCutAndZeroCutUpdates(t *testing.T) {
 	}
 
 	// Update at applied == 1, checkpoint, then second Update at same applied == 1, checkpoint.
-	members = []NamedCollection{
-		{Name: "system", Collection: sysColl},
-		{Name: "user", Collection: userColl},
+	members = []NamedTable{
+		{Name: "system", Table: sysColl},
+		{Name: "user", Table: userColl},
 	}
 	if err := group.Update(1, members, limits, func(db *DatabaseBatch) error {
-		sb, _ := db.CollectionHandle(sysColl)
+		sb, _ := db.TableHandle(sysColl)
 		return sb.Put([]byte("meta"), []byte("v1-a"))
 	}); err != nil {
 		t.Fatalf("Update(1-a): %v", err)
@@ -871,7 +871,7 @@ func TestCheckpointGroupWALBackedSameCutAndZeroCutUpdates(t *testing.T) {
 		t.Fatalf("Checkpoint(1-a): %v", err)
 	}
 	if err := group.Update(1, members, limits, func(db *DatabaseBatch) error {
-		sb, _ := db.CollectionHandle(sysColl)
+		sb, _ := db.TableHandle(sysColl)
 		return sb.Put([]byte("meta"), []byte("v1-b"))
 	}); err != nil {
 		t.Fatalf("Update(1-b): %v", err)
@@ -935,9 +935,9 @@ func TestCheckpointGroupWALBackedSecondaryAndUniqueIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTxnLog: %v", err)
 	}
-	members := []NamedCollection{
-		{Name: "system", Collection: sysColl},
-		{Name: "user", Collection: userColl},
+	members := []NamedTable{
+		{Name: "system", Table: sysColl},
+		{Name: "user", Table: userColl},
 	}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
 		CheckpointEvery: 4096,
@@ -955,12 +955,12 @@ func TestCheckpointGroupWALBackedSecondaryAndUniqueIndexes(t *testing.T) {
 		_ = userFile.Close()
 	}()
 
-	limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20}
 	// Insert 10 rows with unique email and non-unique dept.
 	for i := uint64(1); i <= 10; i++ {
 		if err := group.UpdateConsecutive(i, i, members, limits, func(db *DatabaseBatch) error {
-			sb, _ := db.CollectionHandle(sysColl)
-			ub, _ := db.CollectionHandle(userColl)
+			sb, _ := db.TableHandle(sysColl)
+			ub, _ := db.TableHandle(userColl)
 			var buf [8]byte
 			binary.LittleEndian.PutUint64(buf[:], i)
 			if err := sb.Put([]byte("applied"), buf[:]); err != nil {
@@ -975,8 +975,8 @@ func TestCheckpointGroupWALBackedSecondaryAndUniqueIndexes(t *testing.T) {
 	}
 	// Unique index conflict MUST be rejected cleanly without advancing applied.
 	if err := group.UpdateConsecutive(11, 11, members, limits, func(db *DatabaseBatch) error {
-		sb, _ := db.CollectionHandle(sysColl)
-		ub, _ := db.CollectionHandle(userColl)
+		sb, _ := db.TableHandle(sysColl)
+		ub, _ := db.TableHandle(userColl)
 		var buf [8]byte
 		binary.LittleEndian.PutUint64(buf[:], 11)
 		if err := sb.Put([]byte("applied"), buf[:]); err != nil {
@@ -994,12 +994,12 @@ func TestCheckpointGroupWALBackedSecondaryAndUniqueIndexes(t *testing.T) {
 	}
 
 	// Update + delete in uncheckpointed window 11..12, then crash and replay.
-	apply11 := func(g *CheckpointGroup, sc, uc *Collection) {
+	apply11 := func(g *CheckpointGroup, sc, uc *Table) {
 		t.Helper()
-		m := []NamedCollection{{Name: "system", Collection: sc}, {Name: "user", Collection: uc}}
+		m := []NamedTable{{Name: "system", Table: sc}, {Name: "user", Table: uc}}
 		if err := g.UpdateConsecutive(11, 11, m, limits, func(db *DatabaseBatch) error {
-			sb, _ := db.CollectionHandle(sc)
-			ub, _ := db.CollectionHandle(uc)
+			sb, _ := db.TableHandle(sc)
+			ub, _ := db.TableHandle(uc)
 			var buf [8]byte
 			binary.LittleEndian.PutUint64(buf[:], 11)
 			if err := sb.Put([]byte("applied"), buf[:]); err != nil {
@@ -1028,9 +1028,9 @@ func TestCheckpointGroupWALBackedSecondaryAndUniqueIndexes(t *testing.T) {
 		t.Fatalf("open user.vjc: %v", err)
 	}
 	defer rUserF.Close()
-	colls, rLog, rGroup, err := OpenCollectionsWithWALBackedCheckpointGroup(
+	colls, rLog, rGroup, err := OpenTablesWithWALBackedCheckpointGroup(
 		crashDir, TxnLogOptions{},
-		[]TransactionCollectionOpen{
+		[]TransactionTableOpen{
 			{File: rSysF, Options: sysOpts},
 			{File: rUserF, Options: userOpts},
 		},
@@ -1087,7 +1087,7 @@ func TestCheckpointGroupWALBackedUnsupportedOpsAndOpenValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTxnLog: %v", err)
 	}
-	members := []NamedCollection{{Name: "system", Collection: sysColl}}
+	members := []NamedTable{{Name: "system", Table: sysColl}}
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
 		WALBacked:        true,
 		WALBackedGroupID: groupID,
@@ -1146,9 +1146,9 @@ func TestCheckpointGroupWALBackedUnsupportedOpsAndOpenValidation(t *testing.T) {
 			t.Fatalf("open system.vjc: %v", err)
 		}
 		defer f.Close()
-		colls, l, g, openErr := OpenCollectionsWithWALBackedCheckpointGroup(
+		colls, l, g, openErr := OpenTablesWithWALBackedCheckpointGroup(
 			targetDir, TxnLogOptions{},
-			[]TransactionCollectionOpen{{File: f, Options: reqOpts}},
+			[]TransactionTableOpen{{File: f, Options: reqOpts}},
 			[]string{"system"},
 			cgOpts,
 		)
@@ -1221,8 +1221,8 @@ func TestCheckpointGroupWALBackedAdoptActivationCrashSeam(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTxnLog: %v", err)
 	}
-	group, err := NewCheckpointGroup(log, []NamedCollection{
-		{Name: "system", Collection: sysColl},
+	group, err := NewCheckpointGroup(log, []NamedTable{
+		{Name: "system", Table: sysColl},
 	}, CheckpointGroupOptions{
 		WALBacked:              true,
 		WALBackedAdoptExisting: true,
@@ -1261,15 +1261,15 @@ func TestCheckpointGroupWALBackedAdoptActivationCrashSeam(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen system.vjc: %v", err)
 	}
-	colls, reopenedLog, reopenedGroup, err := OpenCollectionsWithCheckpointGroup(
+	colls, reopenedLog, reopenedGroup, err := OpenTablesWithCheckpointGroup(
 		dir, TxnLogOptions{},
-		[]TransactionCollectionOpen{{File: reopenFile, Options: syncOpts}},
+		[]TransactionTableOpen{{File: reopenFile, Options: syncOpts}},
 		[]string{"system"},
 		CheckpointGroupOptions{},
 	)
 	if err != nil {
 		_ = reopenFile.Close()
-		t.Fatalf("OpenCollectionsWithCheckpointGroup after post-Publish crash seam: %v", err)
+		t.Fatalf("OpenTablesWithCheckpointGroup after post-Publish crash seam: %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, txnMarkerFilename)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("reopen did not remove leftover empty txn.vtm: %v", statErr)
@@ -1343,9 +1343,9 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 					_ = userFile.Close()
 					t.Fatalf("NewTxnLog: %v", err)
 				}
-				members := []NamedCollection{
-					{Name: "system", Collection: sysColl},
-					{Name: "user", Collection: userColl},
+				members := []NamedTable{
+					{Name: "system", Table: sysColl},
+					{Name: "user", Table: userColl},
 				}
 				group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
 					WALBacked:              true,
@@ -1373,9 +1373,9 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 				}()
 
 				limits := TxnLimits{
-					MaxCollections: 4,
-					MaxDocuments:   512,
-					MaxBytes:       1 << 20,
+					MaxTables:    4,
+					MaxDocuments: 512,
+					MaxBytes:     1 << 20,
 				}
 				const totalRows = 8192
 				const totalUpdates = 2000
@@ -1384,7 +1384,7 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 					end := min(start+batchSize, totalRows)
 					applied++
 					if err := group.UpdateConsecutive(applied, applied, members, limits, func(b *DatabaseBatch) error {
-						sb, err := b.Collection("system")
+						sb, err := b.Table("system")
 						if err != nil {
 							return err
 						}
@@ -1393,7 +1393,7 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 						if err := sb.Put([]byte("applied"), appliedBuf[:]); err != nil {
 							return err
 						}
-						ub, err := b.Collection("user")
+						ub, err := b.Table("user")
 						if err != nil {
 							return err
 						}
@@ -1417,7 +1417,7 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 					applied++
 					id := (u * 37) % totalRows
 					if err := group.UpdateConsecutive(applied, applied, members, limits, func(b *DatabaseBatch) error {
-						sb, err := b.Collection("system")
+						sb, err := b.Table("system")
 						if err != nil {
 							return err
 						}
@@ -1426,7 +1426,7 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 						if err := sb.Put([]byte("applied"), appliedBuf[:]); err != nil {
 							return err
 						}
-						ub, err := b.Collection("user")
+						ub, err := b.Table("user")
 						if err != nil {
 							return err
 						}
@@ -1478,9 +1478,9 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 				}
 				defer func() { _ = reopenUserFile.Close() }()
 
-				reopenedColls, reopenedLog, reopenedGroup, err := OpenCollectionsWithCheckpointGroup(
+				reopenedColls, reopenedLog, reopenedGroup, err := OpenTablesWithCheckpointGroup(
 					dir, TxnLogOptions{},
-					[]TransactionCollectionOpen{
+					[]TransactionTableOpen{
 						{File: reopenSysFile, Options: sysOpts},
 						{File: reopenUserFile, Options: userOpts},
 					},
@@ -1490,7 +1490,7 @@ func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
 					},
 				)
 				if err != nil {
-					t.Fatalf("OpenCollectionsWithCheckpointGroup: %v", err)
+					t.Fatalf("OpenTablesWithCheckpointGroup: %v", err)
 				}
 				defer func() {
 					_ = reopenedGroup.Close()

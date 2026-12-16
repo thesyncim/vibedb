@@ -32,7 +32,7 @@ func TestSessionHashCollisionIsCorruptionNotTupleConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(key[:], foreign)
 	}); err != nil {
 		t.Fatal(err)
@@ -88,7 +88,7 @@ func TestOpenRejectsPersistedAuthorityCountAboveConfiguredBoundBeforeRows(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(stateKey, envelope)
 	}); err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestOpenRejectsPersistedAuthorityCountAboveConfiguredBoundBeforeRows(t *tes
 	options.MaxSessions = 1
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, options,
 	); !errors.Is(err, ErrStateCorrupt) {
 		t.Fatalf("authority count above configured bound err=%v, want ErrStateCorrupt", err)
 	}
@@ -159,7 +159,7 @@ func TestFutureReplicaSetVersionStaleCompletionReopens(t *testing.T) {
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen future-version stale completion: %v", err)
@@ -174,7 +174,7 @@ func TestFutureReplicaSetVersionStaleCompletionReopens(t *testing.T) {
 	}
 }
 
-func TestOpenRequiresExactCollectionAndTransactionBounds(t *testing.T) {
+func TestOpenRequiresExactTableAndTransactionBounds(t *testing.T) {
 	fixture := newMachineFixture(t)
 	base := fixture.machine.options
 
@@ -182,8 +182,8 @@ func TestOpenRequiresExactCollectionAndTransactionBounds(t *testing.T) {
 		user := fixture.user
 		user.Limits.MaxDistinctMutations--
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: user}, fixture.log, base)
-		if !errors.Is(err, ErrInvalidCollection) {
+			UserTable{Name: "docs", Target: user}, fixture.log, base)
+		if !errors.Is(err, ErrInvalidTable) {
 			t.Fatalf("Open error = %v", err)
 		}
 	})
@@ -191,7 +191,7 @@ func TestOpenRequiresExactCollectionAndTransactionBounds(t *testing.T) {
 		options := base
 		options.TxnLimits.MaxDocuments = fixture.user.Limits.MaxDistinctMutations + 2
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, options)
 		if !errors.Is(err, ErrInvalidOptions) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -202,7 +202,7 @@ func TestOpenRequiresExactCollectionAndTransactionBounds(t *testing.T) {
 		options := base
 		options.TxnLimits.MaxBytes = int64(min(fixture.user.Limits.MaxBatchBytes, replication.MaxCommandBytes)+maxSystem) - 1
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, options)
 		if !errors.Is(err, ErrInvalidOptions) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -215,7 +215,7 @@ func TestBootstrapExactnessAndBounds(t *testing.T) {
 		bootstrap := proto.Clone(fixture.bootstrap).(*pb.Snapshot)
 		bootstrap.ProtoReflect().SetUnknown([]byte{0x20, 1})
 		_, err := Open(fixture.binding, bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStaticSnapshotOnly) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -269,7 +269,7 @@ func TestBootstrapExactnessAndBounds(t *testing.T) {
 		bootstrap.Data = bytes.Clone(bootstrap.Data)
 		bootstrap.Data[0] ^= 1
 		_, err := Open(fixture.binding, bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -288,13 +288,13 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		}
 		envelope[184] ^= 1
 		sealRecord(envelope, stateChecksumDomain)
-		if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+		if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 			return batch.Put(stateKey, envelope)
 		}); err != nil {
 			t.Fatal(err)
 		}
 		_, err = Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -306,9 +306,9 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		}
 		state := cloneState(fixture.machine.state)
 		state.ConfState = &pb.ConfState{Voters: []uint64{2}}
-		putStateDocument(t, fixture.system.Collection, state, nil, nil)
+		putStateDocument(t, fixture.system.Table, state, nil, nil)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -318,13 +318,13 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 			t.Fatal(err)
 		}
-		if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+		if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 			return batch.Put(stateKey, []byte(`"00"`))
 		}); err != nil {
 			t.Fatal(err)
 		}
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -336,9 +336,9 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		}
 		state := cloneState(fixture.machine.state)
 		state.ApplyContractDigest[0] ^= 1
-		putStateDocument(t, fixture.system.Collection, state, nil, nil)
+		putStateDocument(t, fixture.system.Table, state, nil, nil)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -350,9 +350,9 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		}
 		state := cloneState(fixture.machine.state)
 		state.DataChainDigest[0] ^= 1
-		putStateDocument(t, fixture.system.Collection, state, nil, nil)
+		putStateDocument(t, fixture.system.Table, state, nil, nil)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -362,11 +362,11 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fixture.user.Collection.Put([]byte("direct"), []byte(`{"n":1}`)); err != nil {
+		if _, err := fixture.user.Table.Put([]byte("direct"), []byte(`{"n":1}`)); err != nil {
 			t.Fatal(err)
 		}
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -383,9 +383,9 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		}
 		state := cloneState(fixture.machine.state)
 		state.SessionSlotCount = 0
-		putStateDocument(t, fixture.system.Collection, state, nil, nil)
+		putStateDocument(t, fixture.system.Table, state, nil, nil)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrStateCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -403,7 +403,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		}
 		digest := SessionKey(view.AuthorityClass, view.Tenant, view.ClientID)
 		key := SessionStorageKey(digest)
-		raw, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+		raw, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 		if err != nil || !found {
 			t.Fatalf("session read = %v,%v", found, err)
 		}
@@ -418,11 +418,11 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fixture.system.Collection.Put(key[:], record); err != nil {
+		if _, err := fixture.system.Table.Put(key[:], record); err != nil {
 			t.Fatal(err)
 		}
 		_, err = Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -445,7 +445,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 			binary.LittleEndian.PutUint64(raw[60:68], 1)
 		})
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -471,7 +471,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 			binary.LittleEndian.PutUint64(raw[68:76], 3)
 		})
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -507,7 +507,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 			binary.LittleEndian.PutUint64(raw[176:184], transition.ToRouteGeneration)
 		})
 		_, err = Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -530,7 +530,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 			binary.LittleEndian.PutUint32(raw[140:144], ResultSessionRetired)
 		})
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -551,7 +551,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		state := cloneState(fixture.machine.state)
 		putCraftedSession(t, fixture, state, view, 1, ResultApplied)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -578,7 +578,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		state := cloneState(fixture.machine.state)
 		putCraftedSession(t, fixture, state, view, 2, ResultApplied)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -600,7 +600,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		state := cloneState(fixture.machine.state)
 		putCraftedSession(t, fixture, state, view, 3, ResultApplied)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -625,7 +625,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		state := cloneState(fixture.machine.state)
 		putCraftedSession(t, fixture, state, view, 2, ResultStaleFence)
 		_, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 		if !errors.Is(err, ErrSessionCorrupt) {
 			t.Fatalf("Open error = %v", err)
 		}
@@ -644,18 +644,18 @@ func rewriteSessionSlot(
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("session slot read = %v,%v", found, err)
 	}
 	mutate(raw)
 	sealRecord(raw, sessionSlotChecksumDomain)
-	if _, err := fixture.system.Collection.Put(key[:], raw); err != nil {
+	if _, err := fixture.system.Table.Put(key[:], raw); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func putStateDocument(t testing.TB, collection *durable.Collection, state State, extraKey, extraDocument []byte) {
+func putStateDocument(t testing.TB, collection *durable.Table, state State, extraKey, extraDocument []byte) {
 	t.Helper()
 	envelope, err := AppendState(nil, state)
 	if err != nil {
@@ -767,7 +767,7 @@ func putCraftedSession(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		if err := batch.Put(stateKey, stateEnvelope); err != nil {
 			return err
 		}

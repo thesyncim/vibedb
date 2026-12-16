@@ -226,14 +226,14 @@ func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
 	}
 }
 
-func (c *Collection) tinCompactionsLocked() uint64 {
+func (c *Table) tinCompactionsLocked() uint64 {
 	c.tinMu.Lock()
 	defer c.tinMu.Unlock()
 	return c.tinCompactions
 }
 
 // Given a sidecar whose name holds glob metacharacters beside a sibling
-// collection's scratch base, when leftovers are removed, then exactly the
+// table's scratch base, when leftovers are removed, then exactly the
 // sidecar's own scratch bases go.
 func TestRemoveTinCompactLeftoversMatchesLiterally(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "d[1]")

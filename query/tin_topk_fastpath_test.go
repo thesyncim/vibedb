@@ -16,14 +16,14 @@ type tinScoredRow struct {
 	score uint64 // math.Float64bits for bit-identical comparison
 }
 
-func openDurableTinCorpus(t *testing.T, n int, reopen bool) (*durable.Database, *durable.Collection) {
+func openDurableTinCorpus(t *testing.T, n int, reopen bool) (*durable.Database, *durable.Table) {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := durable.OpenDatabase(dir, durable.DatabaseOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs, err := db.CreateCollection("docs", durable.Options{
+	docs, err := db.CreateTable("docs", durable.Options{
 		Indexes: []store.IndexDefinition{
 			{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 		},
@@ -109,10 +109,10 @@ func openDurableTinCorpus(t *testing.T, n int, reopen bool) (*durable.Database, 
 			t.Fatal(err)
 		}
 		var ok bool
-		docs, ok = db.Collection("docs")
+		docs, ok = db.Table("docs")
 		if !ok {
 			db.Close()
-			t.Fatal("docs collection missing after reopen")
+			t.Fatal("docs table missing after reopen")
 		}
 	}
 	t.Cleanup(func() { _ = db.Close() })
@@ -326,7 +326,7 @@ func TestDurableTinTopKResidualWhereProgressive(t *testing.T) {
 
 // TestDurableTinTopKDirtyLayeredMerge proves SQL Top-K over a reopened .tin
 // sidecar with subsequent buffered INSERTs, UPDATEs, and DELETEs (layered
-// build) matches both unrestricted SQL sort and native Collection.TinSearch.
+// build) matches both unrestricted SQL sort and native Table.TinSearch.
 func TestDurableTinTopKDirtyLayeredMerge(t *testing.T) {
 	_, docs := openDurableTinCorpus(t, 200, true)
 
@@ -452,7 +452,7 @@ func TestDurableTinJoinScoreParity(t *testing.T) {
 
 	hdb := &store.Database{}
 
-	dArts, err := ddb.CreateCollection("articles", durable.Options{
+	dArts, err := ddb.CreateTable("articles", durable.Options{
 		Indexes: []store.IndexDefinition{
 			{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 		},
@@ -460,25 +460,25 @@ func TestDurableTinJoinScoreParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dDips, err := ddb.CreateCollection("diplomas", durable.Options{})
+	dDips, err := ddb.CreateTable("diplomas", durable.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dEmpty, err := ddb.CreateCollection("empty_dips", durable.Options{})
+	dEmpty, err := ddb.CreateTable("empty_dips", durable.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = dEmpty
 
-	hArts, err := hdb.CreateCollection("articles", store.Options{})
+	hArts, err := hdb.CreateTable("articles", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	hDips, err := hdb.CreateCollection("diplomas", store.Options{})
+	hDips, err := hdb.CreateTable("diplomas", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := hdb.CreateCollection("empty_dips", store.Options{}); err != nil {
+	if _, err := hdb.CreateTable("empty_dips", store.Options{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -592,8 +592,8 @@ func TestDurableTinJoinScoreParity(t *testing.T) {
 			return rows, exec.Workspace.tinTopKPlan != nil
 		}
 
-		durableRows, durableEngaged = collect(FromFileDatabase(dCat, stmt.Collection()))
-		heapRows, _ = collect(FromDatabase(hCat, stmt.Collection()))
+		durableRows, durableEngaged = collect(FromFileDatabase(dCat, stmt.Table()))
+		heapRows, _ = collect(FromDatabase(hCat, stmt.Table()))
 		return durableRows, heapRows, durableEngaged
 	}
 

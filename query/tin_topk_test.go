@@ -18,7 +18,7 @@ import (
 func tinTopKTieDatabase(t *testing.T) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	coll, err := db.CreateCollection("docs", store.Options{})
+	coll, err := db.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

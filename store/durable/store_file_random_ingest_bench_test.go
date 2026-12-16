@@ -26,8 +26,8 @@ import (
 //
 // Lanes: "group" applies one CheckpointGroup.Update per operation (buffered
 // group journal writes, members on DurabilitySync, as the replicated apply
-// path configures them); "update" applies one standalone Collection.Update per
-// operation; "put" issues one Collection.Put per row.
+// path configures them); "update" applies one standalone Table.Update per
+// operation; "put" issues one Table.Put per row.
 
 const randomIngestRowsPerOp = 4
 
@@ -175,7 +175,7 @@ func randomIngestOptions(v randomIngestVariant) Options {
 		o.OpaqueValues = true
 		o.MaxDocumentBytes = 64 << 10
 	case randomIngestJSON200, randomIngestJSON2700:
-		o.Collection = store.Options{}
+		o.Table = store.Options{}
 		o.Indexes = []store.IndexDefinition{{Name: "id", Paths: []string{"/id"}}}
 		o.InlineValueBytes = 4096
 		o.MaxDocumentBytes = 64 << 10
@@ -183,14 +183,14 @@ func randomIngestOptions(v randomIngestVariant) Options {
 	return o
 }
 
-// randomIngestHarness owns one collection (and, for the group lane, its
+// randomIngestHarness owns one table (and, for the group lane, its
 // checkpoint group) and applies deterministic random-key operations.
 type randomIngestHarness struct {
 	variant randomIngestVariant
 	dir     string
-	coll    *Collection
+	coll    *Table
 	group   *CheckpointGroup
-	members []NamedCollection
+	members []NamedTable
 	rng     *rand.Rand
 	applied uint64
 	// sequence numbers ordered fresh keys.
@@ -214,14 +214,14 @@ func newRandomIngestHarness(
 		head:  bytes.Repeat([]byte{7}, 2700),
 	}
 	options := randomIngestOptions(v)
-	member := openTxnNamedCollection(tb, dir, "system", options)
-	h.coll = member.Collection
+	member := openTxnNamedTable(tb, dir, "system", options)
+	h.coll = member.Table
 	if v.lane == randomIngestGroup {
 		log, err := NewTxnLog(dir, TxnLogOptions{})
 		if err != nil {
 			tb.Fatal(err)
 		}
-		h.members = []NamedCollection{member}
+		h.members = []NamedTable{member}
 		group, err := NewCheckpointGroup(log, h.members, CheckpointGroupOptions{
 			CheckpointEvery: v.every, BufferedJournalWrites: true,
 			OverlaySlotGeometry: true,
@@ -315,7 +315,7 @@ func (h *randomIngestHarness) apply(keys, values [][]byte) error {
 		return h.group.Update(
 			h.applied, h.members, defaultTxnLimits(),
 			func(batch *DatabaseBatch) error {
-				w, err := batch.Collection("system")
+				w, err := batch.Table("system")
 				if err != nil {
 					return err
 				}
@@ -424,11 +424,11 @@ func (h *randomIngestHarness) leafShape() (leaves int, rowsPerLeaf, extentFill f
 }
 
 // randomIngestRoute returns the leaf bucket key routes to.
-func randomIngestRoute(tb testing.TB, c *Collection, key []byte) storeio.BucketID {
+func randomIngestRoute(tb testing.TB, c *Table, key []byte) storeio.BucketID {
 	tb.Helper()
 	router := c.primaryRouter.Load()
 	if router == nil {
-		tb.Fatal("collection has no resident primary router")
+		tb.Fatal("table has no resident primary router")
 	}
 	route, ok := router.Route(key)
 	if !ok {
@@ -545,7 +545,7 @@ func TestRandomKeyBatchIngestReport(t *testing.T) {
 }
 
 // BenchmarkRandomKeyBatchIngest measures steady-state random-key ingest after
-// a preload that puts the collection well past one leaf's capacity. It
+// a preload that puts the table well past one leaf's capacity. It
 // reports splits and durable syncs per operation alongside time and
 // allocations. The preload repeats for every b.N the framework tries, so run
 // it with a fixed count, for example -benchtime=500x.

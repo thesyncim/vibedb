@@ -109,8 +109,8 @@ func learnerBundleOptions(
 	options := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 8, RetryWindow: retryWindow,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: int(identity.RelationCount) + 2,
-			MaxDocuments:   maxDocuments,
+			MaxTables:    int(identity.RelationCount) + 2,
+			MaxDocuments: maxDocuments,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
@@ -423,7 +423,7 @@ func TestInstallPublishedLearnerInstallsRelationBundleAndReexportsCertificate(t 
 	for i := range sourceManifest.Relations {
 		got, want := targetManifest.Relations[i], sourceManifest.Relations[i]
 		if got.Relation != want.Relation || got.Kind != want.Kind ||
-			!bytes.Equal(got.Collection, want.Collection) || got.Rows != want.Rows ||
+			!bytes.Equal(got.Table, want.Table) || got.Rows != want.Rows ||
 			got.ImageDigest != want.ImageDigest {
 			t.Fatalf("relation %d certificate got=%+v want=%+v", i+1, got, want)
 		}

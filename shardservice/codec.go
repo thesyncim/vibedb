@@ -70,7 +70,7 @@ const (
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
-// bound caps the whole message; the element counts bound the per-collection
+// bound caps the whole message; the element counts bound the per-table
 // slices before they are grown against bytes that may not be present.
 const (
 	// The envelope must contain the largest admitted canonical result, including
@@ -81,7 +81,7 @@ const (
 		replicatedReadResponseFixedBodyBytes+replicatedRequestLedgerReadValueHeaderBytes+
 			replicatedstate.MaxRequestLedgerTerminalReadBytes)
 
-	// maxParams, maxColumns, and maxRows bound the three repeated collections.
+	// maxParams, maxColumns, and maxRows bound the three repeated tables.
 	// The frame-body bound already limits total bytes; these keep a small frame
 	// from naming an enormous element count.
 	maxParams  = 1 << 16

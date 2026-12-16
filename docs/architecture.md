@@ -48,7 +48,7 @@ flowchart LR
         Lanes --> Groups["Independent RF3 Raft groups<br/>catalog, request ledger, data"]
         Groups --> Log["Shared node log (one sync / wave)"]
         Groups --> Apply[Replicated apply]
-        Apply --> Collections[Durable collections]
+        Apply --> Tables[Durable tables]
     end
     Dispatch --> Remote[Remote node over mTLS]
     Groups <--> Peers[Raft peers on other nodes]
@@ -62,9 +62,10 @@ count, and replication factor are independent.
 
 ### An embedded update
 
-1. Validate the document, canonicalize JSON and compute index changes.
+1. Bind SQL arguments, check row constraints and compute index changes.
+   The keyed document API also validates and canonicalizes JSON.
 2. For durable writes, sync the recovery record before readers see the
-   change. For multiple collections, [one transaction decision](transactions.md)
+   change. For multiple tables, [one transaction decision](transactions.md)
    covers all journals.
 3. Publish the row and its index entries together. A later checkpoint
    folds durable changes into the primary pages.

@@ -287,7 +287,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	if err := sqldriver.ValidateSQLPathComparisonDomains(sqlText, selectStmt, s.declaredSQLPathDomain); err != nil {
 		return nil, err
 	}
-	if len(selectStmt.From) == 0 || selectStmt.From[0].Kind != sqlast.RelationCollection {
+	if len(selectStmt.From) == 0 || selectStmt.From[0].Kind != sqlast.RelationTable {
 		// Relations without a physical driving table execute at the coordinator.
 		return plan, nil
 	}
@@ -339,7 +339,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 
 	for i := 1; i < len(selectStmt.From); i++ {
 		relation := selectStmt.From[i]
-		if relation.Kind != sqlast.RelationCollection {
+		if relation.Kind != sqlast.RelationTable {
 			plan.alwaysReason = firstPlanReason(plan.alwaysReason,
 				"derived and CTE joins require a distributed relation plan")
 			continue
@@ -1092,7 +1092,7 @@ func selectHasPhysicalReadSeen(stmt *sqlast.SelectStmt, seen map[*sqlast.SelectS
 	seen[stmt] = struct{}{}
 	for i := range stmt.From {
 		ref := &stmt.From[i]
-		if ref.Kind == sqlast.RelationCollection ||
+		if ref.Kind == sqlast.RelationTable ||
 			(ref.Kind == sqlast.RelationDerived && selectHasPhysicalReadSeen(ref.Query, seen)) {
 			return true
 		}
@@ -1118,7 +1118,7 @@ func setExprHasPhysicalRead(expr *sqlast.SetExpr, seen map[*sqlast.SelectStmt]st
 		return true
 	}
 	if expr.Table != nil {
-		if expr.Table.Ref.Kind == sqlast.RelationCollection ||
+		if expr.Table.Ref.Kind == sqlast.RelationTable ||
 			(expr.Table.Ref.Kind == sqlast.RelationDerived &&
 				selectHasPhysicalReadSeen(expr.Table.Ref.Query, seen)) {
 			return true
@@ -1147,7 +1147,7 @@ func validatePlanPhysicalTables(
 	for i := range stmt.From {
 		ref := &stmt.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if _, _, _, ok := snap.plannerTableFor(ref.Name); !ok {
 				return &PlanError{Table: ref.Name, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
 			}
@@ -1210,7 +1210,7 @@ func validatePlanSetPhysicalTables(snap *Snapshot, set *sqlast.SetExpression, se
 		}
 		if expr.Table != nil {
 			ref := &expr.Table.Ref
-			if ref.Kind == sqlast.RelationCollection {
+			if ref.Kind == sqlast.RelationTable {
 				if _, _, _, ok := snap.plannerTableFor(ref.Name); !ok {
 					return &PlanError{Table: ref.Name, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
 				}

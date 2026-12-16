@@ -10,14 +10,14 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-// Full-text (tin) indexes on in-memory collections.
+// Full-text (tin) indexes on in-memory tables.
 //
 // A tin index is a text search structure over one JSON path, maintained as
 // a state-pinned sidecar rather than inside the exact posting machinery:
 // each snapshot State gets its tin indexes built once, on first use, by
 // scanning that State's own chunks. Pinning the build to the State makes
 // reads unconditionally sound — the index and the documents it describes
-// can never skew — at the price of a rebuild scan when the collection
+// can never skew — at the price of a rebuild scan when the table
 // changes between queries. Writes need no hooks at all: a write publishes a
 // new State, and the next query builds for it.
 //
@@ -64,7 +64,7 @@ func CompileTinDefinition(def IndexDefinition) (tinDefinition, error) {
 // createTinIndexLocked records a tin definition and publishes it in the next
 // snapshot. Content builds lazily on first query use (or eagerly via
 // BackfillIndex), so creation never scans.
-func (c *Collection) createTinIndexLocked(def IndexDefinition) (IndexInfo, error) {
+func (c *Table) createTinIndexLocked(def IndexDefinition) (IndexInfo, error) {
 	tdef, err := CompileTinDefinition(def)
 	if err != nil {
 		return IndexInfo{}, err
@@ -101,7 +101,7 @@ func tinIndexInfo(tdef tinDefinition) IndexInfo {
 // dropTinIndexLocked removes a tin definition. Cached builds for live
 // snapshots stay valid through their own references; the garbage collector
 // reclaims them with their states.
-func (c *Collection) dropTinIndexLocked(name string) bool {
+func (c *Table) dropTinIndexLocked(name string) bool {
 	if _, ok := c.tinDefs[name]; !ok {
 		return false
 	}
@@ -121,7 +121,7 @@ type tinCacheEntry struct {
 // building it on first use (incrementally from the closest cached State's
 // chunk diff when available, or by scanning s's chunks). The returned index
 // must not be mutated: it is shared by every concurrent reader of s.
-func (c *Collection) TinIndex(s Snapshot, name string) (*tin.Index, error) {
+func (c *Table) TinIndex(s Snapshot, name string) (*tin.Index, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	tdef, ok := c.tinDefs[name]
@@ -207,7 +207,7 @@ func (c *Collection) TinIndex(s Snapshot, name string) (*tin.Index, error) {
 	return ix, nil
 }
 
-// maxTinCacheStates bounds state-pinned tin builds retained by a collection.
+// maxTinCacheStates bounds state-pinned tin builds retained by a table.
 const maxTinCacheStates = 4
 
 // tinSegKey names one cached segmented build: the index name plus the
@@ -224,7 +224,7 @@ type tinSegKey struct {
 // gathered search unions exactly and per-segment top-K merges under one
 // shared statistics view. n clamps into [1, chunk count]; the builds are
 // never mutated, matching the single index's sharing contract.
-func (c *Collection) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error) {
+func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error) {
 	if n <= 0 {
 		return nil, fmt.Errorf("%w: segment count %d", ErrIndexDefinition, n)
 	}
@@ -296,7 +296,7 @@ func (c *Collection) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, 
 // evictTinSegCacheLocked bounds retained segmented builds like the single
 // builds: executing snapshots hold their own references, so eviction never
 // invalidates a live reader.
-func (c *Collection) evictTinSegCacheLocked() {
+func (c *Table) evictTinSegCacheLocked() {
 	if len(c.tinSegCache) < maxTinCacheStates {
 		return
 	}
@@ -313,7 +313,7 @@ func (c *Collection) evictTinSegCacheLocked() {
 
 // TinSegmentsForPath resolves the definition covering path and returns the
 // n-way segmented build TinSegments makes for s.
-func (c *Collection) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.Index, error) {
+func (c *Table) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.Index, error) {
 	c.mu.Lock()
 	name := ""
 	for candidate, tdef := range c.tinDefs {
@@ -329,8 +329,8 @@ func (c *Collection) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.
 }
 
 // TinSegmentsForPath returns the segmented build over snapshot s for the
-// first definition covering path. A snapshot without a collection, or a
-// collection with no tin index over path, reports ErrIndexNotFound.
+// first definition covering path. A snapshot without a table, or a
+// table with no tin index over path, reports ErrIndexNotFound.
 func (s Snapshot) TinSegmentsForPath(path string, n int) ([]*tin.Index, error) {
 	if s.coll == nil {
 		return nil, ErrIndexNotFound
@@ -529,8 +529,8 @@ func tinSlotBytes(chunk *Chunk, slot int, pointer vibejson.CompiledPointer, scra
 // definition covering path, building it on first use by scanning s's own
 // chunks. Definitions over one path hold identical content, so the first
 // catalog hit answers for every name over that path. A snapshot taken from a
-// collection (or database) carries its collection; a zero Snapshot or one
-// whose collection defines no tin index over path reports ErrIndexNotFound.
+// table (or database) carries its table; a zero Snapshot or one
+// whose table defines no tin index over path reports ErrIndexNotFound.
 func (s Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 	if s.coll == nil {
 		return nil, ErrIndexNotFound
@@ -540,9 +540,9 @@ func (s Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 
 // TinIndexForPath resolves the definition covering path to its catalog name
 // and returns the index TinIndex builds for s. The definition scan holds the
-// collection lock only for the map lookup; the build itself locks inside
+// table lock only for the map lookup; the build itself locks inside
 // TinIndex.
-func (c *Collection) TinIndexForPath(s Snapshot, path string) (*tin.Index, error) {
+func (c *Table) TinIndexForPath(s Snapshot, path string) (*tin.Index, error) {
 	c.mu.Lock()
 	name := ""
 	for candidate, tdef := range c.tinDefs {
@@ -575,7 +575,7 @@ type TinHit struct {
 // the index was built from and a hit can never name a document another
 // snapshot's write moved. A missing index reports ErrIndexNotFound and an
 // invalid query reports its TINQL parse error; topK <= 0 returns no hits.
-func (c *Collection) TinSearch(s Snapshot, path, tinql string, topK int) ([]TinHit, error) {
+func (c *Table) TinSearch(s Snapshot, path, tinql string, topK int) ([]TinHit, error) {
 	if topK <= 0 {
 		return nil, nil
 	}

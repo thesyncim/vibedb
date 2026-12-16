@@ -171,7 +171,7 @@ func Verify(file *os.File) (VerifyReport, error) {
 			root.IndexCount)
 	}
 	if root.PrimaryRoot == (storeio.PageRef{}) {
-		w.fail("root", 0, 0, "collection has no ordered-primary root")
+		w.fail("root", 0, 0, "table has no ordered-primary root")
 	} else {
 		before, emitted := len(report.Findings), 0
 		if w.idx != nil {

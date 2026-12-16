@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/thesyncim/vibejson/x/jsoncmp"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
 var (
@@ -276,7 +276,7 @@ func (s *Session) LookupGlobalIndexKeys(
 		core.mu.RUnlock()
 		return fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
 	}
-	// A freshly provisioned physical index relation has no durable collection
+	// A freshly provisioned physical index relation has no durable table
 	// until its first claim is written. Under the shard-level read fence this is
 	// an exact empty answer: a concurrent first writer cannot publish until the
 	// fence is released. There is no marker to validate yet, but there is also

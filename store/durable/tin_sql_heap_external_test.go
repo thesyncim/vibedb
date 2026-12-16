@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// TestSQLTinReopenHeapResident reports the Go heap a reopened collection
+// TestSQLTinReopenHeapResident reports the Go heap a reopened table
 // gains across one ==> and one SCORE() statement on the streaming-benchmark
 // corpus (BenchmarkTinSearchStreamingOnDiskVsFullHeap's 4000 documents):
 // the sidecar opens as a reader, so the delta is build metadata (ordinal
@@ -22,7 +22,7 @@ func TestSQLTinReopenHeapResident(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs, err := db.CreateCollection("docs", durable.Options{Indexes: []store.IndexDefinition{
+	docs, err := db.CreateTable("docs", durable.Options{Indexes: []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}})
 	if err != nil {

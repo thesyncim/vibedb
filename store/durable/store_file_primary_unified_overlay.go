@@ -121,7 +121,7 @@ type primaryUnifiedOverlay struct {
 	heads   []atomic.Uint32
 	arena   []byte
 	// backingBytes is the configured arena capacity even before a read-only
-	// collection performs its first mutation. backingOnce keeps the sizeable
+	// table performs its first mutation. backingOnce keeps the sizeable
 	// record/hash/byte backing pay-for-use while preserving one immutable,
 	// bounded allocation shape after publication starts.
 	backingBytes int
@@ -130,7 +130,7 @@ type primaryUnifiedOverlay struct {
 	// bucketCount belongs to the writer, but an atomic keeps the directory's
 	// reset/publication protocol explicit alongside count and used.
 	bucketCount atomic.Uint32
-	// bucketLimit is the collection's normalized runtime dirty-leaf bound. The
+	// bucketLimit is the table's normalized runtime dirty-leaf bound. The
 	// fixed directory above is the 1,024-bucket maximum; explicit smaller
 	// BufferCount or ResidentBytes configurations use only this prefix budget.
 	bucketLimit uint32
@@ -1445,7 +1445,7 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 		)
 	}
 	// Publish the bucket chain before the global count/hash words. A reader
-	// that reaches it before the collection state advances filters the future
+	// that reaches it before the table state advances filters the future
 	// generation; after state publication every directory aggregate is ready.
 	bucket.head.Store(prepared.index + 1)
 	o.used.Store(prepared.usedAfter)
@@ -1620,7 +1620,7 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 	newerGeneration := uint64(0)
 	for head != 0 {
 		// publish exposes the bucket head before count/used, while the owning
-		// collection generation remains old. A snapshot can therefore encounter
+		// table generation remains old. A snapshot can therefore encounter
 		// one completely initialized future record beyond those two watermarks.
 		// Validate it against immutable backing storage, but require the tighter
 		// published watermarks before accepting any record visible at generation.
@@ -2068,7 +2068,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	o.foldOverflow.Store(nil)
 }
 
-func (c *Collection) recyclePrimaryUnifiedOverlayIfSafe() {
+func (c *Table) recyclePrimaryUnifiedOverlayIfSafe() {
 	overlay := c.primaryUnifiedOverlay
 	if overlay == nil || overlay.count.Load() == 0 || overlay.hasPending() {
 		return
@@ -2119,7 +2119,7 @@ func (o *primaryUnifiedOverlay) stats() primaryUnifiedOverlayStats {
 // by compact VCS1 reads. It is shared by the overlay and exceptional structural
 // lanes so an overflow row, reader-forced COW, or async mutation cannot retain
 // a different byte spelling from the ordinary inline fast path.
-func (c *Collection) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
+func (c *Table) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 	if c != nil && c.options.OpaqueValues {
 		return src, nil
 	}
@@ -2132,7 +2132,7 @@ func (c *Collection) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 		var err error
 		index, err = vibejson.BuildIndexOptions(
 			src, c.primaryUnifiedIndexScratch[:cap(c.primaryUnifiedIndexScratch)],
-			c.options.Collection.IndexOptions,
+			c.options.Table.IndexOptions,
 		)
 		if !errors.Is(err, document.ErrIndexFull) {
 			if err != nil {
@@ -2164,10 +2164,10 @@ func (c *Collection) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 
 // canonicalPrimaryUnifiedOverlayValue applies the overlay's bounded inline
 // admission. canonicalReady is the schemaless Put fast path's proof that src
-// already came from canonicalPrimaryMutationValue; schema collections retain
+// already came from canonicalPrimaryMutationValue; schema tables retain
 // the old late-canonicalization path. Tape-dense or overflow values decline to
 // the structural lane without repeating a parse for canonical-ready input.
-func (c *Collection) canonicalPrimaryUnifiedOverlayValue(
+func (c *Table) canonicalPrimaryUnifiedOverlayValue(
 	src []byte, canonicalReady bool,
 ) ([]byte, bool, error) {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
@@ -2192,7 +2192,7 @@ func (c *Collection) canonicalPrimaryUnifiedOverlayValue(
 //
 // pressure asks the caller to checkpoint and retry; handled means the logical
 // mutation is already published.
-func (c *Collection) tryPrimaryUnifiedOverlayPut(
+func (c *Table) tryPrimaryUnifiedOverlayPut(
 	state *fileStoreState,
 	route storeio.ResidentPrimaryRoute,
 	lease *storeio.PageLease,
@@ -2398,7 +2398,7 @@ func (c *Collection) tryPrimaryUnifiedOverlayPut(
 
 // tryPrimaryUnifiedOverlayDelete publishes a compact-stripe tombstone as one
 // bounded delta record.
-func (c *Collection) tryPrimaryUnifiedOverlayDelete(
+func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	state *fileStoreState,
 	route storeio.ResidentPrimaryRoute,
 	lease *storeio.PageLease,
@@ -2550,7 +2550,7 @@ func (c *Collection) tryPrimaryUnifiedOverlayDelete(
 // materializer already knows how to rewrite. The leaf handle remains the
 // durable base; the materializer detects the dirty bucket and encodes its
 // merged compact VCS1 image directly into the transaction.
-func (c *Collection) preparePrimaryUnifiedOverlayParentsLocked(
+func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	state *fileStoreState,
 ) error {
 	overlay := c.primaryUnifiedOverlay

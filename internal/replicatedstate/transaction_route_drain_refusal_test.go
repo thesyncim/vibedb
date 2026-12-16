@@ -14,7 +14,7 @@ func TestTransactionDirectApplyDuringDrainVotesNo(t *testing.T) {
 	participant := newDrainParticipant(t)
 	participant.beginDrain(t)
 	requireDrainActive(t, "after the drain began on an idle group", participant)
-	rows := participant.fixture.base.Collection.Len()
+	rows := participant.fixture.base.Table.Len()
 	batches := drainTestBatches("drain-direct")
 	control := fusedTargetControl(t, participant.fixture, transactionCodecID(190),
 		distributedtxn.ReplicatedApplySingleTarget, 1, batches)
@@ -23,7 +23,7 @@ func TestTransactionDirectApplyDuringDrainVotesNo(t *testing.T) {
 	if err != nil || code != ResultIndexConflict {
 		t.Fatalf("direct apply during a drain = %d, %v, want ResultIndexConflict", code, err)
 	}
-	if after := participant.fixture.base.Collection.Len(); after != rows {
+	if after := participant.fixture.base.Table.Len(); after != rows {
 		t.Fatalf("direct apply during a drain changed the relation from %d to %d rows", rows, after)
 	}
 	requireDrainActive(t, "after the refused direct apply", participant)

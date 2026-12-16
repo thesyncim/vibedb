@@ -9,7 +9,7 @@ import (
 
 func TestCompactOnlineSingleFlight(t *testing.T) {
 	_, members, _ := newCheckpointGroupTestResources(t, "user")
-	collection := members[0].Collection
+	collection := members[0].Table
 	collection.onlineCompactionFlight.Store(true)
 	_, err := collection.CompactOnline()
 	collection.onlineCompactionFlight.Store(false)
@@ -20,7 +20,7 @@ func TestCompactOnlineSingleFlight(t *testing.T) {
 
 func TestCheckpointGroupSeedRejectsActiveOnlineCompaction(t *testing.T) {
 	_, members, log := newCheckpointGroupTestResources(t, "system", "user")
-	collection := members[1].Collection
+	collection := members[1].Table
 	collection.onlineCompactionFlight.Store(true)
 	seed := CheckpointGroupSeed{
 		Applied: 9, Member: "system", Envelope: []byte(`{"state":"imported"}`),
@@ -32,7 +32,7 @@ func TestCheckpointGroupSeedRejectsActiveOnlineCompaction(t *testing.T) {
 		t.Fatalf("seed activation during unlocked compaction scan = %v", err)
 	}
 	for _, member := range members {
-		if member.Collection.checkpointGroup.Load() != nil {
+		if member.Table.checkpointGroup.Load() != nil {
 			t.Fatal("refused seed partially attached a member")
 		}
 	}
@@ -45,7 +45,7 @@ func TestCheckpointGroupSeedRejectsActiveOnlineCompaction(t *testing.T) {
 
 func TestOnlineCompactionPublicationHelpersRejectCheckpointGroupOwner(t *testing.T) {
 	_, members, _, _ := newCheckpointGroupTestStore(t, 8)
-	collection := members[0].Collection
+	collection := members[0].Table
 	if _, err := collection.CompactOnline(); !errors.Is(err, ErrCheckpointGroupOwned) {
 		t.Fatalf("CompactOnline owner fence = %v", err)
 	}

@@ -34,7 +34,7 @@ type primaryProjectionTestRow struct {
 type primaryProjectionTestFixture struct {
 	path       string
 	file       *os.File
-	collection *Collection
+	collection *Table
 	rows       []primaryProjectionTestRow
 }
 
@@ -96,8 +96,8 @@ func newPrimaryProjectionTestFixture(
 	if rows <= 0 {
 		t.Fatal("projection fixture requires rows")
 	}
-	if options.Collection.ChunkDocuments == 0 {
-		options.Collection.ChunkDocuments = 64
+	if options.Table.ChunkDocuments == 0 {
+		options.Table.ChunkDocuments = 64
 	}
 	keys := make([]string, rows)
 	docs := make([][]byte, rows)
@@ -110,7 +110,7 @@ func newPrimaryProjectionTestFixture(
 		t.Fatal(err)
 	}
 	path := file.Name()
-	source := &store.Collection{}
+	source := &store.Table{}
 	for row := range rows {
 		if _, err := source.Put(keys[row], docs[row]); err != nil {
 			_ = file.Close()
@@ -339,7 +339,7 @@ func collectPrimaryProjectionGeneric(
 func TestSnapshotFilterProjectedRangePreservesScalarFieldsAcrossLeaves(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows + 128
 	fixture := newPrimaryProjectionTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	})
 	if got := fixture.compactLeafCount(t); got < 2 {
 		t.Fatalf("compact leaves=%d, want at least two", got)
@@ -400,7 +400,7 @@ func TestSnapshotFilterProjectedRangePreservesScalarFieldsAcrossLeaves(t *testin
 
 func TestSnapshotFilterProjectedRangeDeclinesUndersizedScratch(t *testing.T) {
 	fixture := newPrimaryProjectionTestFixture(t, 64, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	})
 	snapshot, err := fixture.collection.Snapshot()
 	if err != nil {
@@ -449,7 +449,7 @@ func TestSnapshotFilterProjectedRangeDeclinesLateContainerAndOverflowAtomically(
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newPrimaryProjectionTestFixture(t, rows, Options{
-				Collection: store.Options{ChunkDocuments: 64}, InlineValueBytes: 256,
+				Table: store.Options{ChunkDocuments: 64}, InlineValueBytes: 256,
 			})
 			last := rows - 1
 			updated := tc.doc(last)
@@ -509,7 +509,7 @@ func TestSnapshotFilterProjectedRangeDeclinesLateContainerAndOverflowAtomically(
 func TestSnapshotFilterProjectedRangeCallbackErrorAndReuse(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows + 64
 	fixture := newPrimaryProjectionTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	})
 	snapshot, err := fixture.collection.Snapshot()
 	if err != nil {
@@ -552,7 +552,7 @@ func TestSnapshotFilterProjectedRangeCallbackErrorAndReuse(t *testing.T) {
 func TestSnapshotFilterProjectedRangeMissingAndNullRemainExact(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows + 64
 	fixture := newPrimaryProjectionTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	})
 	snapshot, err := fixture.collection.Snapshot()
 	if err != nil {
@@ -606,7 +606,7 @@ func TestSnapshotFilterProjectedRangeMissingAndNullRemainExact(t *testing.T) {
 func TestSnapshotFilterProjectedRangeSnapshotIsolationAndReopen(t *testing.T) {
 	const rows = storeio.CompactPrimaryStripeMaxRows + 64
 	fixture := newPrimaryProjectionTestFixture(t, rows, Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 	})
 	oldSnapshot, err := fixture.collection.Snapshot()
 	if err != nil {
@@ -690,7 +690,7 @@ func TestSnapshotFilterProjectedRangeSnapshotIsolationAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := Open(reopenedFile, Options{Collection: store.Options{ChunkDocuments: 64}})
+	reopened, err := Open(reopenedFile, Options{Table: store.Options{ChunkDocuments: 64}})
 	if err != nil {
 		_ = reopenedFile.Close()
 		t.Fatal(err)

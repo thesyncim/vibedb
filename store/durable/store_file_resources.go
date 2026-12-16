@@ -10,23 +10,23 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// storeCommitterFactory constructs the persistence committer for a collection.
+// storeCommitterFactory constructs the persistence committer for a table.
 // It is a package variable so durability crash tests can interpose a
 // fault-injecting Device between the committer and the platform backend;
 // production keeps the platform committer.
 var storeCommitterFactory = storeio.NewCommitter
 
-// newCollectionResources builds the committer and cache for a collection.
+// newTableResources builds the committer and cache for a table.
 // journalBacked is the recovered root contract on Open and the eager-journal
 // contract Create is about to mint. Buffered-visible stores defer root
 // publication regardless of whether their ordinary delta journal is still lazy;
 // journal-backed synchronous stores defer too. Async-visible and a journal-less
 // synchronous reopen leave the committer automatic because their mutations
 // publish through (and, for sync, wait on) its root fence.
-func newCollectionResources(
+func newTableResources(
 	file *os.File, options normalizedFileStoreOptions, storeID [16]byte,
 	journalBacked bool,
-) (*Collection, error) {
+) (*Table, error) {
 	writeFile, directWrite, err := storeio.OpenPageCommitFile(file, storeio.DirectMode(options.WriteMode))
 	if err != nil {
 		return nil, err
@@ -216,7 +216,7 @@ func newCollectionResources(
 	// is 28 pages (8 index + 16 segment + 4 delta), and what must fit inside a
 	// commit is a directory of the free set rather than the free set.
 	//
-	// A collection that fragments past this ceiling still stalls reclamation and
+	// A table that fragments past this ceiling still stalls reclamation and
 	// eventually fails writes with ErrRetiredExtentCapacity, exactly as before;
 	// the ceiling is simply much further away, and raising it again
 	// is a policy edit against FreeLogMaxIndexPages rather than a redesign.
@@ -279,7 +279,7 @@ func newCollectionResources(
 		fileStorePointPrimaryRetirePages + 1 +
 		storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages +
 		options.freeFoldLimit
-	collection := &Collection{
+	collection := &Table{
 		file: file, options: options, storeID: storeID, committer: committer, cache: cache,
 		holePunchDisabled: options.PhysicalCapacityBytes != 0,
 		syncCounters:      syncCounters,
@@ -337,7 +337,7 @@ func newCollectionResources(
 		// The free-log fold arena (freeScratchBlock -> freeFenced,
 		// freeImageScratch, freeFoldRanges, freeFoldOrder) and freeAllocMark are
 		// materialized lazily on the first free-log fold, segment promotion,
-		// reuse-delta write, or hole-punch pass so idle collections keep zero
+		// reuse-delta write, or hole-punch pass so idle tables keep zero
 		// fold-scratch RAM.
 		freeSetLimit:             freeSetLimit,
 		freeResidentBudget:       freeResidentBudget,
@@ -378,7 +378,7 @@ func newCollectionResources(
 	return collection, nil
 }
 
-func (c *Collection) beginWriteTransaction(
+func (c *Table) beginWriteTransaction(
 	maxPages int,
 	options storeio.WriteTransactionOptions,
 ) (*storeio.WriteTransaction, error) {

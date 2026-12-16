@@ -129,7 +129,7 @@ func BenchmarkLazyExactOpen(b *testing.B) {
 	})
 }
 
-func BenchmarkIdleCollectionMemory(b *testing.B) {
+func BenchmarkIdleTableMemory(b *testing.B) {
 	measure := func(b *testing.B, indexed bool, docs int) {
 		opts := Options{
 			Backend:       BackendPortable,
@@ -172,7 +172,7 @@ func BenchmarkIdleCollectionMemory(b *testing.B) {
 			runtime.ReadMemStats(&before)
 			b.StartTimer()
 
-			colls := make([]*Collection, count)
+			colls := make([]*Table, count)
 			for i := range count {
 				c, err := Open(files[i], opts)
 				if err != nil {
@@ -222,7 +222,7 @@ func BenchmarkIdleCollectionMemory(b *testing.B) {
 func BenchmarkMutationCombiner(b *testing.B) {
 	b.Run("submit_warm", func(b *testing.B) {
 		combiner := newPrimaryMutationCombiner(64, 64, 1<<20)
-		coll := &Collection{mutationCombiner: combiner}
+		coll := &Table{mutationCombiner: combiner}
 		// Keep combiner marked running with a fast local drainer that exercises
 		// submitPrimaryMutation + takePrimaryMutationGroup + completion signaling
 		// without disk fsync noise.

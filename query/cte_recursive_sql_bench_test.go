@@ -8,7 +8,7 @@ func TestRecursiveSQLBridgeWarmedExecutionZeroAlloc(t *testing.T) {
 	statement := prepareRecursiveSQLGraph(t)
 	defer statement.Release()
 	var exec Exec
-	source := FromDatabase(snapshot, statement.Collection())
+	source := FromDatabase(snapshot, statement.Table())
 	args := []any{int64(0), true}
 	run := func() {
 		cursor, err := statement.RunInto(&exec, source, args)
@@ -37,7 +37,7 @@ func BenchmarkRecursiveSQLBridgeWarmedExecution(b *testing.B) {
 	statement := prepareRecursiveSQLGraph(b)
 	defer statement.Release()
 	var exec Exec
-	source := FromDatabase(snapshot, statement.Collection())
+	source := FromDatabase(snapshot, statement.Table())
 	args := []any{int64(0), true}
 	run := func() {
 		cursor, err := statement.RunInto(&exec, source, args)

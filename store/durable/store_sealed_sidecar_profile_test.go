@@ -85,7 +85,7 @@ func TestSealedRecoveryJournalOpenRejectsRootWithoutJournalIdentity(t *testing.T
 		t.Fatal(err)
 	}
 	if _, err := Open(file, sealedSyncJournalOptions(t)); !errors.Is(err, ErrSealedJournalCapacity) {
-		t.Fatalf("sealed open of unrooted async collection = %v, want mismatch", err)
+		t.Fatalf("sealed open of unrooted async table = %v, want mismatch", err)
 	}
 	if _, err := os.Stat(RecoveryJournalPath(path)); !os.IsNotExist(err) {
 		t.Fatalf("failed exact open created a recovery journal: %v", err)
@@ -109,13 +109,13 @@ func TestSealedTxnLogOptionsRejectAbsentMarkerEagerly(t *testing.T) {
 				}
 				t.Fatalf("NewTxnLog invalid absent profile = %v, want mismatch", err)
 			}
-			if _, log, err := OpenCollectionsWithTransactions(
+			if _, log, err := OpenTablesWithTransactions(
 				dir, tc.opts, nil,
 			); !errors.Is(err, ErrSealedJournalCapacity) {
 				if log != nil {
 					_ = log.Close()
 				}
-				t.Fatalf("OpenCollectionsWithTransactions invalid absent profile = %v, want mismatch", err)
+				t.Fatalf("OpenTablesWithTransactions invalid absent profile = %v, want mismatch", err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, txnMarkerFilename)); !os.IsNotExist(err) {
 				t.Fatalf("invalid strict options minted txn.vtm: %v", err)

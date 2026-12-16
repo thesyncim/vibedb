@@ -73,7 +73,7 @@ func TestExactNumericJoinFeedsExactAggregates(t *testing.T) {
 	previousExponent := strings.Repeat("9", 40)
 
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestExactNumericJoinFeedsExactAggregates(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

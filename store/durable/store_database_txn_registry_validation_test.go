@@ -8,13 +8,13 @@ import (
 func TestTxnLogRejectedMemberDoesNotContaminateRegistry(t *testing.T) {
 	tests := []struct {
 		name        string
-		invalid     func(*testing.T, string) NamedCollection
+		invalid     func(*testing.T, string) NamedTable
 		wantInvalid error
 	}{
 		{
 			name: "wrong directory",
-			invalid: func(t *testing.T, _ string) NamedCollection {
-				return openTxnNamedCollection(
+			invalid: func(t *testing.T, _ string) NamedTable {
+				return openTxnNamedTable(
 					t, t.TempDir(), "foreign", txnTestOptions(),
 				)
 			},
@@ -22,23 +22,23 @@ func TestTxnLogRejectedMemberDoesNotContaminateRegistry(t *testing.T) {
 		},
 		{
 			name: "stale closed handle",
-			invalid: func(t *testing.T, dir string) NamedCollection {
-				stale := openTxnNamedCollection(
+			invalid: func(t *testing.T, dir string) NamedTable {
+				stale := openTxnNamedTable(
 					t, dir, "stale", txnTestOptions(),
 				)
-				if err := stale.Collection.Close(); err != nil {
+				if err := stale.Table.Close(); err != nil {
 					t.Fatalf("close stale participant: %v", err)
 				}
 				return stale
 			},
-			wantInvalid: ErrTxnCollection,
+			wantInvalid: ErrTxnTable,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			a := openTxnNamedCollection(t, dir, "a", txnTestOptions())
-			b := openTxnNamedCollection(t, dir, "b", txnTestOptions())
+			a := openTxnNamedTable(t, dir, "a", txnTestOptions())
+			b := openTxnNamedTable(t, dir, "b", txnTestOptions())
 			invalid := tc.invalid(t, dir)
 			log, err := NewTxnLog(dir, TxnLogOptions{})
 			if err != nil {
@@ -46,14 +46,14 @@ func TestTxnLogRejectedMemberDoesNotContaminateRegistry(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = log.Close() })
 
-			err = UpdateCollections(
-				log, []NamedCollection{a, invalid}, defaultTxnLimits(),
+			err = UpdateTables(
+				log, []NamedTable{a, invalid}, defaultTxnLimits(),
 				func(batch *DatabaseBatch) error {
-					left, err := batch.Collection("a")
+					left, err := batch.Table("a")
 					if err != nil {
 						return err
 					}
-					right, err := batch.Collection(invalid.Name)
+					right, err := batch.Table(invalid.Name)
 					if err != nil {
 						return err
 					}
@@ -66,20 +66,20 @@ func TestTxnLogRejectedMemberDoesNotContaminateRegistry(t *testing.T) {
 			if !errors.Is(err, tc.wantInvalid) {
 				t.Fatalf("invalid commit = %v, want %v", err, tc.wantInvalid)
 			}
-			if registered := log.registeredCollections(); len(registered) != 0 {
-				t.Fatalf("invalid commit registered %d collections, want 0", len(registered))
+			if registered := log.registeredTables(); len(registered) != 0 {
+				t.Fatalf("invalid commit registered %d tables, want 0", len(registered))
 			}
 
-			if err := UpdateCollections(
-				log, []NamedCollection{a, b}, defaultTxnLimits(),
+			if err := UpdateTables(
+				log, []NamedTable{a, b}, defaultTxnLimits(),
 				func(batch *DatabaseBatch) error {
 					return putTxnPair(t, batch, "a", "b")
 				},
 			); err != nil {
 				t.Fatalf("valid A+B retry after rejected member: %v", err)
 			}
-			for _, member := range []NamedCollection{a, b} {
-				doc, found := collectionDoc(t, member.Collection, "k")
+			for _, member := range []NamedTable{a, b} {
+				doc, found := collectionDoc(t, member.Table, "k")
 				if !found || doc != `{"n":1}` {
 					t.Fatalf("%s/k = %q,%v, want committed", member.Name, doc, found)
 				}

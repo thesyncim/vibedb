@@ -11,10 +11,10 @@ import (
 )
 
 func snapshotStageBundleSpecs(
-	base, global CollectionTarget,
+	base, global TableTarget,
 	index store.IndexDefinition,
-) []RelationCollection {
-	return []RelationCollection{
+) []RelationTable {
+	return []RelationTable{
 		{
 			Relation: 1, Kind: RelationJSON, Name: "base", Target: base,
 			LocalIndexes: []store.IndexDefinition{index},
@@ -28,7 +28,7 @@ func snapshotStageBundleSpecs(
 
 func snapshotStageBundleTargets(
 	t testing.TB,
-) (string, CollectionTarget, CollectionTarget, CollectionTarget, store.IndexDefinition) {
+) (string, TableTarget, TableTarget, TableTarget, store.IndexDefinition) {
 	t.Helper()
 	dir := t.TempDir()
 	index := store.IndexDefinition{Name: "by_email", Paths: []string{"/email"}}
@@ -37,10 +37,10 @@ func snapshotStageBundleTargets(
 		Indexes: []store.IndexDefinition{index},
 	})
 	global := createTargetAt(t, dir, "global", durable.Options{})
-	return dir, systemTargetOf(system.Collection), base, global, index
+	return dir, systemTargetOf(system.Table), base, global, index
 }
 
-func snapshotStageBundleOptions(relations []RelationCollection) Options {
+func snapshotStageBundleOptions(relations []RelationTable) Options {
 	relationDocuments := 0
 	for i := range relations {
 		relationDocuments += relations[i].Target.Limits.MaxDistinctMutations
@@ -52,9 +52,9 @@ func snapshotStageBundleOptions(relations []RelationCollection) Options {
 	}
 	return Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: len(relations) + 1,
-			MaxDocuments:   documents,
-			MaxBytes:       64 << 20,
+			MaxTables:    len(relations) + 1,
+			MaxDocuments: documents,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 128, RetryWindow: 8,
 	}
@@ -106,11 +106,11 @@ func TestBundleSnapshotArtifactStageRoutesAndOpensCandidate(t *testing.T) {
 	if err != nil || !equalSnapshotArtifactManifest(manifest, expected) || len(cursor) == 0 {
 		t.Fatalf("receive manifest=%+v cursor=%d err=%v", manifest, len(cursor), err)
 	}
-	if base.Collection.Len() != expected.Relations[0].Rows ||
-		global.Collection.Len() != expected.Relations[1].Rows {
+	if base.Table.Len() != expected.Relations[0].Rows ||
+		global.Table.Len() != expected.Relations[1].Rows {
 		t.Fatalf("relation rows base=%d/%d global=%d/%d",
-			base.Collection.Len(), expected.Relations[0].Rows,
-			global.Collection.Len(), expected.Relations[1].Rows)
+			base.Table.Len(), expected.Relations[0].Rows,
+			global.Table.Len(), expected.Relations[1].Rows)
 	}
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
@@ -160,25 +160,25 @@ func TestBundleSnapshotArtifactStageRejectsRelationSwapAndForgery(t *testing.T) 
 	if _, err := NewSnapshotArtifactStage(expected, system, base, nil); !errors.Is(err, ErrSnapshotStage) {
 		t.Fatalf("singleton constructor accepted bundle: %v", err)
 	}
-	for name, mutate := range map[string]func([]RelationCollection, *SnapshotArtifactManifest){
-		"reordered": func(specs []RelationCollection, _ *SnapshotArtifactManifest) {
+	for name, mutate := range map[string]func([]RelationTable, *SnapshotArtifactManifest){
+		"reordered": func(specs []RelationTable, _ *SnapshotArtifactManifest) {
 			specs[0], specs[1] = specs[1], specs[0]
 		},
-		"swapped_targets": func(specs []RelationCollection, _ *SnapshotArtifactManifest) {
+		"swapped_targets": func(specs []RelationTable, _ *SnapshotArtifactManifest) {
 			specs[0].Target, specs[1].Target = specs[1].Target, specs[0].Target
 		},
-		"renamed": func(specs []RelationCollection, _ *SnapshotArtifactManifest) {
+		"renamed": func(specs []RelationTable, _ *SnapshotArtifactManifest) {
 			specs[1].Name = "forged"
 		},
-		"manifest_digest": func(_ []RelationCollection, manifest *SnapshotArtifactManifest) {
+		"manifest_digest": func(_ []RelationTable, manifest *SnapshotArtifactManifest) {
 			manifest.RelationManifestDigest[0] ^= 1
 		},
-		"certificate_name": func(_ []RelationCollection, manifest *SnapshotArtifactManifest) {
-			manifest.Relations[1].Collection = []byte("forged")
+		"certificate_name": func(_ []RelationTable, manifest *SnapshotArtifactManifest) {
+			manifest.Relations[1].Table = []byte("forged")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			specs := append([]RelationCollection(nil), relations...)
+			specs := append([]RelationTable(nil), relations...)
 			manifest := cloneSnapshotArtifactManifest(expected)
 			mutate(specs, &manifest)
 			if _, err := NewBundleSnapshotArtifactStage(manifest, system, specs, nil); !errors.Is(err, ErrSnapshotStage) {
@@ -239,7 +239,7 @@ func TestBundleSnapshotArtifactStageCrashResumeKeepsRelationIdentity(t *testing.
 	}); !errors.Is(err, ErrSnapshotArtifact) || len(persisted) == 0 {
 		t.Fatalf("prefix cursor=%d err=%v", len(persisted), err)
 	}
-	baseRows, globalRows := base.Collection.Len(), global.Collection.Len()
+	baseRows, globalRows := base.Table.Len(), global.Table.Len()
 	if baseRows == 0 || globalRows == 0 ||
 		baseRows > expected.Relations[0].Rows || globalRows > expected.Relations[1].Rows {
 		t.Fatalf("prefix relation rows base=%d global=%d", baseRows, globalRows)
@@ -255,10 +255,10 @@ func TestBundleSnapshotArtifactStageCrashResumeKeepsRelationIdentity(t *testing.
 	if err != nil || !equalSnapshotArtifactManifest(manifest, expected) {
 		t.Fatalf("resume manifest=%+v err=%v", manifest, err)
 	}
-	if base.Collection.Len() != expected.Relations[0].Rows ||
-		global.Collection.Len() != expected.Relations[1].Rows {
+	if base.Table.Len() != expected.Relations[0].Rows ||
+		global.Table.Len() != expected.Relations[1].Rows {
 		t.Fatalf("resumed rows base=%d/%d global=%d/%d",
-			base.Collection.Len(), expected.Relations[0].Rows,
-			global.Collection.Len(), expected.Relations[1].Rows)
+			base.Table.Len(), expected.Relations[0].Rows,
+			global.Table.Len(), expected.Relations[1].Rows)
 	}
 }

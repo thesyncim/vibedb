@@ -51,7 +51,7 @@ type RecursiveCTELimits struct {
 // invocation. Recursive invocations additionally receive exactly the previous
 // breadth-first delta. This two-input contract is what lets a future Statement
 // adapter bind the delta as the recursive relation while resolving ordinary
-// base collections from the original database snapshot.
+// base tables from the original database snapshot.
 type RecursiveCTETerm interface {
 	RecursiveCTEColumns() []string
 	RunRecursiveCTETerm(*Exec, RecursiveCTETermInput) error
@@ -67,13 +67,13 @@ type RecursiveCTETermInput struct {
 	Iteration int
 }
 
-// Collection resolves name from the same coherent database snapshot as Base.
+// Table resolves name from the same coherent database snapshot as Base.
 // It never takes a new snapshot. A non-database Base cannot resolve a sibling
-// collection and returns the same diagnostic ordinary joins use.
-func (i RecursiveCTETermInput) Collection(name string) (Source, error) {
+// table and returns the same diagnostic ordinary joins use.
+func (i RecursiveCTETermInput) Table(name string) (Source, error) {
 	if name == "" {
 		return Source{}, fmt.Errorf(
-			"query: recursive CTE term requested an empty base collection: %w",
+			"query: recursive CTE term requested an empty base table: %w",
 			ErrRecursiveCTEConfig,
 		)
 	}
@@ -85,7 +85,7 @@ func (i RecursiveCTETermInput) Collection(name string) (Source, error) {
 			return i.Base, nil
 		}
 		return Source{}, fmt.Errorf(
-			"query: recursive CTE term cannot resolve base collection %q without a coherent database Source: %w",
+			"query: recursive CTE term cannot resolve base table %q without a coherent database Source: %w",
 			name, ErrRecursiveCTEConfig,
 		)
 	}
@@ -142,7 +142,7 @@ func (d RecursiveCTEDelta) Source() Source {
 // RecursiveCTEPreparedTerm is an immutable, separately compiled Query term.
 // For the anchor it runs against input.Base. For the recursive term it runs
 // against input.Delta, making this the fast convenience for delta-only terms.
-// A Query that must join delta to base collections cannot use this adapter,
+// A Query that must join delta to base tables cannot use this adapter,
 // because Query has only one root Source; use RecursiveCTECallbackTerm now and
 // the future Statement relation-binding adapter after SQL lowering lands.
 // Names are stable copies of the compiled output headers. The query is borrowed

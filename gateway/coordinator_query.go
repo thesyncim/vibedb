@@ -31,7 +31,7 @@ const (
 	coordinatorCatalogRowOverhead uint64 = 192
 
 	// coordinatorBuilderThreshold switches catalog-table ingestion from online
-	// Collection.Put (which rebuilds its chunk on every insert) to bulk
+	// Table.Put (which rebuilds its chunk on every insert) to bulk
 	// store.Builder once a table has enough rows to amortize compaction.
 	coordinatorBuilderThreshold = 32
 
@@ -95,7 +95,7 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		selectNode(e.First)
 		if e.Table != nil {
 			ref := e.Table.Ref
-			if ref.Kind == sqlast.RelationCollection {
+			if ref.Kind == sqlast.RelationTable {
 				add(ref.Name)
 			} else {
 				selectNode(ref.Query)
@@ -120,7 +120,7 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		}
 		seen[s] = true
 		for _, ref := range s.From {
-			if ref.Kind == sqlast.RelationCollection {
+			if ref.Kind == sqlast.RelationTable {
 				add(ref.Name)
 			} else {
 				selectNode(ref.Query)
@@ -251,19 +251,19 @@ func parseCoordinatorSourceIndex(b []byte, limit int) (int, bool) {
 // coordinatorCanUseDirectSegment reports whether the statement reads exactly one
 // physical base relation with no JOINs, CTEs, set operations, or nested
 // subqueries, so it can execute directly over a contiguous store.Segment without
-// building keyed collections or HAMT directories.
+// building keyed tables or HAMT directories.
 func coordinatorCanUseDirectSegment(root *sqlast.SelectStmt, compiled *query.Statement, tables []string) bool {
 	if root == nil || compiled == nil || len(tables) != 1 {
 		return false
 	}
-	if compiled.RequiresCatalog() || compiled.NumJoins() != 0 || compiled.Collection() != tables[0] {
+	if compiled.RequiresCatalog() || compiled.NumJoins() != 0 || compiled.Table() != tables[0] {
 		return false
 	}
 	if root.With != nil || root.Set != nil || len(root.From) != 1 {
 		return false
 	}
 	ref := root.From[0]
-	if ref.Kind != sqlast.RelationCollection || ref.Name != tables[0] || ref.On != nil {
+	if ref.Kind != sqlast.RelationTable || ref.Name != tables[0] || ref.On != nil {
 		return false
 	}
 	nested := false
@@ -384,7 +384,7 @@ func evalCoordinatorRowsWithStats(
 
 		// Apply cost-based join ordering and build-side selection using catalog
 		// column statistics refined with exact materialized shard row counts
-		// before selecting compiled.Collection() as the driving relation.
+		// before selecting compiled.Table() as the driving relation.
 		if compiled.RequiresCatalog() {
 			if err := optimizeCoordinatorStatementJoins(compiled, snap, tables, tableCounts, fullyFiltered); err != nil {
 				return nil, err
@@ -392,7 +392,7 @@ func evalCoordinatorRowsWithStats(
 		}
 
 		builders := make([]*store.Builder, len(tables))
-		collections := make([]*store.Collection, len(tables))
+		collections := make([]*store.Table, len(tables))
 		for i := range tables {
 			if tableCounts[i] > coordinatorBuilderThreshold {
 				var err error
@@ -401,7 +401,7 @@ func evalCoordinatorRowsWithStats(
 					return nil, err
 				}
 			} else {
-				collections[i] = &store.Collection{}
+				collections[i] = &store.Table{}
 			}
 		}
 
@@ -424,7 +424,7 @@ func evalCoordinatorRowsWithStats(
 					return nil, err
 				}
 			}
-			// Both Builder.Append and Collection.Put copy the key bytes before
+			// Both Builder.Append and Table.Put copy the key bytes before
 			// returning, so reusing a stack-formatted key avoids per-row string allocs.
 			keyBytes := strconv.AppendInt(keyBuf[:0], int64(ordinal), 10)
 			key := byteview.String(keyBytes)
@@ -455,7 +455,7 @@ func evalCoordinatorRowsWithStats(
 			}
 			named[i] = query.NamedSnapshot{Name: table, Snapshot: snap}
 		}
-		src = query.FromNamedSnapshots(named, compiled.Collection())
+		src = query.FromNamedSnapshots(named, compiled.Table())
 	}
 	inputRows = nil
 
@@ -730,7 +730,7 @@ func coordinatorHasPhysicalReferences(root *sqlast.SelectStmt) bool {
 	found := false
 	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
 		for _, ref := range s.From {
-			found = found || ref.Kind == sqlast.RelationCollection
+			found = found || ref.Kind == sqlast.RelationTable
 		}
 		return nil
 	})

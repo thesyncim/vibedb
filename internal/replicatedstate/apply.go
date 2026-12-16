@@ -640,7 +640,7 @@ func (m *Machine) ApplyConfiguration(meta raftmodel.ApplyMeta, conf *pb.ConfStat
 
 // InstallSnapshot implements raftmodel.StateMachine. The index-one bootstrap
 // initializes an empty store. A newer certificate may only bind an already
-// staged, fully validated candidate at the exact same publication; collection
+// staged, fully validated candidate at the exact same publication; table
 // rows are never carried or rewritten through Raft snapshot data.
 func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication, error) {
 	m.mu.Lock()
@@ -692,8 +692,8 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 			return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
 		}
 	} else if len(m.relations) != 1 ||
-		!bytes.Equal(certificate.Manifest.UserCollection, []byte(m.userName)) ||
-		certificate.Manifest.UserRows != m.user.Collection.Len() {
+		!bytes.Equal(certificate.Manifest.UserTable, []byte(m.userName)) ||
+		certificate.Manifest.UserRows != m.user.Table.Len() {
 		return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
 	}
 	if err := m.verifySnapshotBaseCapture(certificate.Manifest); err != nil {
@@ -720,7 +720,7 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 }
 
 func (m *Machine) verifySnapshotBaseCapture(manifest SnapshotArtifactManifest) error {
-	capture := m.reservedCaptureTarget.Collection
+	capture := m.reservedCaptureTarget.Table
 	if capture == nil {
 		wantDigest := snapshotArtifactEmptyCaptureImageDigest()
 		if manifest.Bundle && manifest.TargetChunkBytes == 0 {
@@ -749,15 +749,15 @@ func (m *Machine) verifySnapshotBaseCapture(manifest SnapshotArtifactManifest) e
 }
 
 func (m *Machine) snapshotBaseImageDigest() ([32]byte, error) {
-	if m == nil || m.user.Collection == nil {
+	if m == nil || m.user.Table == nil {
 		return [32]byte{}, ErrSnapshotBase
 	}
 	if m.openedImageApplied == m.state.Applied && m.openedBundleImageCurrent() {
 		return m.openedImageDigest, nil
 	}
 	if len(m.relations) == 1 {
-		currentGeneration := m.user.Collection.Generation()
-		snapshot, err := m.user.Collection.Snapshot()
+		currentGeneration := m.user.Table.Generation()
+		snapshot, err := m.user.Table.Snapshot()
 		if err != nil {
 			return [32]byte{}, err
 		}
@@ -768,7 +768,7 @@ func (m *Machine) snapshotBaseImageDigest() ([32]byte, error) {
 		)
 		closeErr := snapshot.Close()
 		if scanErr != nil || closeErr != nil || generation == 0 ||
-			m.user.Collection.Generation() != generation || currentGeneration != generation {
+			m.user.Table.Generation() != generation || currentGeneration != generation {
 			return [32]byte{}, errors.Join(ErrInconsistentSnapshot, scanErr, closeErr)
 		}
 		m.openedImageDigest = digest
@@ -779,7 +779,7 @@ func (m *Machine) snapshotBaseImageDigest() ([32]byte, error) {
 		m.relations[0].openedGen = generation
 		return digest, nil
 	}
-	cut, err := durable.SnapshotCollections(m.members)
+	cut, err := durable.SnapshotTables(m.members)
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -788,7 +788,7 @@ func (m *Machine) snapshotBaseImageDigest() ([32]byte, error) {
 	var scanErr error
 	for i := range m.relations {
 		relation := &m.relations[i]
-		snapshot, ok := cut.Collection(relation.name)
+		snapshot, ok := cut.Table(relation.name)
 		if !ok || snapshot == nil || snapshot.Generation() == 0 {
 			scanErr = ErrInconsistentSnapshot
 			break
@@ -803,7 +803,7 @@ func (m *Machine) snapshotBaseImageDigest() ([32]byte, error) {
 		}
 		relationImages[i] = SnapshotArtifactRelation{
 			Relation: relation.id, Kind: relation.kind,
-			Collection: []byte(relation.name), Rows: snapshot.Len(), ImageDigest: digest,
+			Table: []byte(relation.name), Rows: snapshot.Len(), ImageDigest: digest,
 		}
 		relationGenerations[i] = snapshot.Generation()
 	}
@@ -826,7 +826,7 @@ func (m *Machine) snapshotBaseImageDigest() ([32]byte, error) {
 func (m *Machine) bundleSnapshotManifestMatches(manifest SnapshotArtifactManifest) bool {
 	if !manifest.Bundle || manifest.RelationManifestDigest != m.manifestDigest ||
 		len(manifest.Relations) != len(m.relations) || len(m.relations) == 0 ||
-		!bytes.Equal(manifest.UserCollection, []byte(m.relations[0].name)) {
+		!bytes.Equal(manifest.UserTable, []byte(m.relations[0].name)) {
 		return false
 	}
 	var rows uint64
@@ -834,14 +834,14 @@ func (m *Machine) bundleSnapshotManifestMatches(manifest SnapshotArtifactManifes
 		want := &m.relations[i]
 		got := &manifest.Relations[i]
 		if got.Relation != want.id || got.Kind != want.kind ||
-			!bytes.Equal(got.Collection, []byte(want.name)) ||
-			got.Rows != want.target.Collection.Len() || rows > math.MaxUint64-got.Rows {
+			!bytes.Equal(got.Table, []byte(want.name)) ||
+			got.Rows != want.target.Table.Len() || rows > math.MaxUint64-got.Rows {
 			return false
 		}
 		rows += got.Rows
 	}
 	return rows == manifest.UserRows &&
-		manifest.SystemRows == m.system.Collection.Len()
+		manifest.SystemRows == m.system.Table.Len()
 }
 
 // AdmitCommand performs the complete non-reserving pre-proposal check.
@@ -1272,7 +1272,7 @@ func (m *Machine) captureBundleApplyCutLocked() (
 	relationPointSnapshots,
 	error,
 ) {
-	cut, err := durable.SnapshotCollections(m.members)
+	cut, err := durable.SnapshotTables(m.members)
 	if err != nil {
 		return durable.DatabaseSnapshot{}, nil, relationPointSnapshots{}, err
 	}
@@ -1285,16 +1285,16 @@ func (m *Machine) captureBundleApplyCutLocked() (
 }
 
 // liveBundleApplyCutLocked is an ephemeral cut under m.mu. The machine is
-// the only collection writer and completes planning before publication, so
+// the only table writer and completes planning before publication, so
 // points and synchronous scans see one applied state without materializing
 // physical roots. Detached/exported snapshots use captureBundleApplyCutLocked.
 func (m *Machine) liveBundleApplyCutLocked() (pointSnapshot, relationPointSnapshots) {
 	var relations relationPointSnapshots
 	relations.count = uint16(len(m.relations))
 	for i := range m.relations {
-		relations.values[i].live = m.relations[i].target.Collection
+		relations.values[i].live = m.relations[i].target.Table
 	}
-	return pointSnapshot{live: m.system.Collection}, relations
+	return pointSnapshot{live: m.system.Table}, relations
 }
 
 func (m *Machine) bundleSnapshotsFromCutLocked(
@@ -1303,14 +1303,14 @@ func (m *Machine) bundleSnapshotsFromCutLocked(
 	if cut == nil {
 		return nil, relationPointSnapshots{}, ErrInconsistentSnapshot
 	}
-	systemSnapshot, systemOK := cut.CollectionHandle(m.system.Collection)
+	systemSnapshot, systemOK := cut.TableHandle(m.system.Table)
 	if !systemOK || systemSnapshot == nil {
 		return nil, relationPointSnapshots{}, ErrInconsistentSnapshot
 	}
 	var snapshots relationPointSnapshots
 	snapshots.count = uint16(len(m.relations))
 	for i := range m.relations {
-		snapshot, ok := cut.CollectionHandle(m.relations[i].target.Collection)
+		snapshot, ok := cut.TableHandle(m.relations[i].target.Table)
 		if !ok || snapshot == nil {
 			return nil, relationPointSnapshots{}, ErrInconsistentSnapshot
 		}
@@ -2156,14 +2156,14 @@ func sessionRetryFloor(session SessionView) uint64 {
 }
 
 func (m *Machine) planMutations(
-	relation *relationCollection,
+	relation *relationTable,
 	batch replication.RelationBatchView,
 	snapshot pointSnapshot,
 	scratch *commandPlanScratch,
 	retainedPrune bool,
 ) ([]finalMutation, int64, uint32, error) {
-	if relation == nil || relation.target.Collection == nil {
-		return nil, 0, 0, ErrInvalidCollection
+	if relation == nil || relation.target.Table == nil {
+		return nil, 0, 0, ErrInvalidTable
 	}
 	target := relation.target
 	if cap(m.mutationPlan) == 0 {
@@ -2311,7 +2311,7 @@ func (m *Machine) planMutations(
 			if validation != MutationValidationAccept {
 				code, ok := mutationValidationResult(validation)
 				if !ok {
-					return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidCollection, validation)
+					return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidTable, validation)
 				}
 				return nil, 0, code, nil
 			}
@@ -2397,7 +2397,7 @@ func (m *Machine) planMutations(
 				code, ok := mutationValidationResult(validation)
 				if !ok {
 					return nil, 0, 0, fmt.Errorf(
-						"%w: mutation validator returned %d", ErrInvalidCollection, validation,
+						"%w: mutation validator returned %d", ErrInvalidTable, validation,
 					)
 				}
 				return nil, 0, code, nil
@@ -2545,7 +2545,7 @@ func (condition mutationCondition) check() bool {
 // the row is absent, so an absence check never passes on a shard that no
 // longer owns the key. A failed assertion is the deterministic conflict.
 func planMutationCheck(
-	relation *relationCollection,
+	relation *relationTable,
 	mutation finalMutation,
 	compare, current []byte,
 	found bool,
@@ -2562,7 +2562,7 @@ func planMutationCheck(
 		if validation != MutationValidationAccept {
 			code, ok := mutationValidationResult(validation)
 			if !ok {
-				return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidCollection, validation)
+				return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidTable, validation)
 			}
 			return code, nil
 		}
@@ -2686,14 +2686,14 @@ func describeFinalMutation(
 	scratch *commandPlanScratch,
 ) error {
 	if mutation == nil {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	if scratch == nil {
 		mutation.before = current
 		return nil
 	}
 	if len(scratch.descriptors) >= math.MaxUint16 {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	descriptor := mutationValueDescriptor{}
 	if mutation.beforeFound {
@@ -2730,11 +2730,11 @@ func (m *Machine) releaseMutationPlan() {
 
 // pointSnapshot is the planning capability. It exposes point reads plus one
 // session-prefix existence probe used only by Open/Release orphan checks; it
-// cannot perform an arbitrary collection scan. Keeping the wrapper concrete
+// cannot perform an arbitrary table scan. Keeping the wrapper concrete
 // also lets hot point reads inline without interface escapes.
 type pointSnapshot struct {
 	value   *durable.Snapshot
-	live    *durable.Collection
+	live    *durable.Table
 	overlay *logicalOverlay
 }
 
@@ -2760,7 +2760,7 @@ func (s pointSnapshot) rangePrefixRaw(
 	}
 	if s.live != nil {
 		// The current range is ordered: stop at the first key past the
-		// prefix instead of walking the rest of the collection.
+		// prefix instead of walking the rest of the table.
 		err := s.live.RangeRawCurrent(func(key, value []byte) error {
 			if bytes.HasPrefix(key, prefix) {
 				return visit(key, value)
@@ -3038,7 +3038,7 @@ func (m *Machine) persistTransitionRows(
 		}
 		captureRecord, err = m.capture.AppendTransition(m.captureBuffer[:0], transition)
 		if err != nil || len(captureRecord) == 0 || len(captureRecord) > maxRecord ||
-			len(captureRecord) > m.captureTarget.Collection.MaxDocumentBytes() {
+			len(captureRecord) > m.captureTarget.Table.MaxDocumentBytes() {
 			return errors.Join(ErrTransitionCapture, err)
 		}
 		m.captureBuffer = captureRecord
@@ -3090,26 +3090,26 @@ func (m *Machine) persistTransitionRows(
 		systemDocuments++
 	}
 	m.transitionMembers = m.transitionMembers[:0]
-	m.transitionMembers = append(m.transitionMembers, durable.NamedCollection{
-		Name: systemCollectionName, Collection: m.system.Collection,
+	m.transitionMembers = append(m.transitionMembers, durable.NamedTable{
+		Name: systemTableName, Table: m.system.Table,
 		BatchDocumentsHint: systemDocuments,
 	})
 	for i := range plan.relations {
 		span := plan.relations[i]
 		relation := &m.relations[span.ordinal]
-		m.transitionMembers = append(m.transitionMembers, durable.NamedCollection{
-			Name: relation.name, Collection: relation.target.Collection,
+		m.transitionMembers = append(m.transitionMembers, durable.NamedTable{
+			Name: relation.name, Table: relation.target.Table,
 			BatchDocumentsHint: int(span.end - span.start),
 		})
 	}
 	if len(captureRecord) != 0 {
-		m.transitionMembers = append(m.transitionMembers, durable.NamedCollection{
-			Name: m.captureTarget.Name, Collection: m.captureTarget.Collection,
+		m.transitionMembers = append(m.transitionMembers, durable.NamedTable{
+			Name: m.captureTarget.Name, Table: m.captureTarget.Table,
 			BatchDocumentsHint: 1,
 		})
 	}
 	writeTransition := func(batch *durable.DatabaseBatch) error {
-		systemBatch, err := batch.CollectionHandle(m.system.Collection)
+		systemBatch, err := batch.TableHandle(m.system.Table)
 		if err != nil {
 			return err
 		}
@@ -3178,7 +3178,7 @@ func (m *Machine) persistTransitionRows(
 			}
 		}
 		if len(captureRecord) != 0 {
-			captureBatch, captureErr := batch.CollectionHandle(m.captureTarget.Collection)
+			captureBatch, captureErr := batch.TableHandle(m.captureTarget.Table)
 			if captureErr != nil {
 				return captureErr
 			}
@@ -3190,7 +3190,7 @@ func (m *Machine) persistTransitionRows(
 		for i := range plan.relations {
 			span := plan.relations[i]
 			relation := &m.relations[span.ordinal]
-			relationBatch, batchErr := batch.CollectionHandle(relation.target.Collection)
+			relationBatch, batchErr := batch.TableHandle(relation.target.Table)
 			if batchErr != nil {
 				return batchErr
 			}
@@ -3213,7 +3213,7 @@ func (m *Machine) persistTransitionRows(
 			next.Applied, m.transitionMembers, m.options.TxnLimits, writeTransition,
 		)
 	} else {
-		err = durable.UpdateCollections(
+		err = durable.UpdateTables(
 			m.txnLog, m.transitionMembers, m.options.TxnLimits, writeTransition,
 		)
 	}
@@ -3255,7 +3255,7 @@ func (m *Machine) persistTransitionRows(
 		}
 		m.relations[i].placement = nextPlacements[i]
 		m.relations[i].placementApplied = next.Applied
-		m.relations[i].placementGen = m.relations[i].target.Collection.Generation()
+		m.relations[i].placementGen = m.relations[i].target.Table.Generation()
 	}
 	m.state = next
 	if m.binding.Distribution != next.Binding.Distribution {
@@ -3302,7 +3302,7 @@ func (m *Machine) checkTransitionCapacity(
 		var err error
 		captureBytes, err = m.capture.MaxEncodedBytes(transition.Bounds())
 		if err != nil || captureBytes <= 0 ||
-			captureBytes > m.captureTarget.Collection.MaxDocumentBytes() {
+			captureBytes > m.captureTarget.Table.MaxDocumentBytes() {
 			return errors.Join(ErrTransitionCapture, err)
 		}
 	}
@@ -3476,7 +3476,7 @@ func (m *Machine) checkTransitionCapacityWithStateBytes(
 	collections := 1
 	collections += len(plan.relations)
 	if captureBytes != 0 {
-		if captureBytes > m.captureTarget.Collection.MaxBatchBytes()-8 ||
+		if captureBytes > m.captureTarget.Table.MaxBatchBytes()-8 ||
 			relationBytes > math.MaxInt-captureBytes-8 {
 			return ErrAdmissionBound
 		}
@@ -3484,7 +3484,7 @@ func (m *Machine) checkTransitionCapacityWithStateBytes(
 		relationBytes += 8 + captureBytes
 		systemDocs++
 	}
-	if collections > m.options.TxnLimits.MaxCollections ||
+	if collections > m.options.TxnLimits.MaxTables ||
 		systemDocs+len(changes) > m.options.TxnLimits.MaxDocuments ||
 		int64(stateBytes) > math.MaxInt64-int64(relationBytes) ||
 		int64(stateBytes)+int64(relationBytes) > m.options.TxnLimits.MaxBytes {
@@ -3533,7 +3533,7 @@ func (m *Machine) openedBundleImageCurrent() bool {
 	for i := range m.relations {
 		relation := &m.relations[i]
 		if relation.openedImage == ([sha256.Size]byte{}) || relation.openedGen == 0 ||
-			relation.target.Collection.Generation() != relation.openedGen {
+			relation.target.Table.Generation() != relation.openedGen {
 			return false
 		}
 	}

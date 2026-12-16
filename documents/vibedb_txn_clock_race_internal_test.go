@@ -12,7 +12,7 @@ import (
 func TestTxnClockQuiescenceCannotEraseNewObserver(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	if _, err := db.Collection("watched").Put("k", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("watched").Put("k", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	old, err := db.Begin()
@@ -38,8 +38,8 @@ func TestTxnClockQuiescenceCannotEraseNewObserver(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer observer.Rollback()
-	_, _, readErr := observer.Collection("watched").Get("k")
-	_, writeErr := db.Collection("watched").Put("k", []byte(`{"n":1}`))
+	_, _, readErr := observer.Table("watched").Get("k")
+	_, writeErr := db.Table("watched").Put("k", []byte(`{"n":1}`))
 	close(release)
 	if err := <-finished; err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestTxnClockQuiescenceCannotEraseNewObserver(t *testing.T) {
 	if readErr != nil || writeErr != nil {
 		t.Fatalf("read=%v write=%v", readErr, writeErr)
 	}
-	if _, err := observer.Collection("watched").Put("k", []byte(`{"n":2}`)); err != nil {
+	if _, err := observer.Table("watched").Put("k", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := observer.Commit(); !errors.Is(err, ErrTxConflict) {
@@ -58,7 +58,7 @@ func TestTxnClockQuiescenceCannotEraseNewObserver(t *testing.T) {
 func TestTxnClockOverflowDuringValidationCannotEraseConflict(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	if _, err := db.Collection("watched").Put("k", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("watched").Put("k", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	observer, err := db.Begin()
@@ -66,13 +66,13 @@ func TestTxnClockOverflowDuringValidationCannotEraseConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer observer.Rollback()
-	if _, err := observer.Collection("watched").Put("k", []byte(`{"n":2}`)); err != nil {
+	if _, err := observer.Table("watched").Put("k", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("watched").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("watched").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	for i := 1; i < maxSerializableHistoryCollections; i++ {
+	for i := 1; i < maxSerializableHistoryTables; i++ {
 		db.recordClockKey(fmt.Sprintf("history_%03d", i), "k")
 	}
 	db.testAfterTxHistoryGuards = func() {
@@ -138,7 +138,7 @@ func TestTxnClockRegistrationKeepsOldestHintConservative(t *testing.T) {
 func TestTxnClockDelayedRecordCannotLowerOverflowFloor(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	if _, err := db.Collection("watched").Put("k", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("watched").Put("k", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	holder, err := db.Begin()
@@ -156,11 +156,11 @@ func TestTxnClockDelayedRecordCannotLowerOverflowFloor(t *testing.T) {
 	}
 	delayedDone := make(chan error, 1)
 	go func() {
-		_, err := db.Collection("delayed").Put("k", []byte(`{"n":0}`))
+		_, err := db.Table("delayed").Put("k", []byte(`{"n":0}`))
 		delayedDone <- err
 	}()
 	<-assigned
-	for i := 0; i < maxSerializableHistoryCollections-1; i++ {
+	for i := 0; i < maxSerializableHistoryTables-1; i++ {
 		db.recordClockKey(fmt.Sprintf("history_%03d", i), "k")
 	}
 	observer, err := db.Begin()
@@ -170,8 +170,8 @@ func TestTxnClockDelayedRecordCannotLowerOverflowFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer observer.Rollback()
-	_, _, readErr := observer.Collection("watched").Get("k")
-	_, writeErr := db.Collection("watched").Put("k", []byte(`{"n":1}`))
+	_, _, readErr := observer.Table("watched").Get("k")
+	_, writeErr := db.Table("watched").Put("k", []byte(`{"n":1}`))
 	close(release)
 	if err := <-delayedDone; err != nil {
 		t.Fatal(err)
@@ -179,7 +179,7 @@ func TestTxnClockDelayedRecordCannotLowerOverflowFloor(t *testing.T) {
 	if readErr != nil || writeErr != nil {
 		t.Fatalf("read=%v write=%v", readErr, writeErr)
 	}
-	if _, err := observer.Collection("watched").Put("k", []byte(`{"n":2}`)); err != nil {
+	if _, err := observer.Table("watched").Put("k", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := observer.Commit(); !errors.Is(err, ErrTxConflict) {
@@ -239,7 +239,7 @@ func TestTxnFinishedStateReleasesCachedDatabaseHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := tx.Collection("c")
+	c := tx.Table("c")
 	if _, err := c.Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}

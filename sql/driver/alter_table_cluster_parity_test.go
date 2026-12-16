@@ -36,8 +36,8 @@ func TestReplicatedSchemaDDLShadowRenameTableEndToEnd(t *testing.T) {
 	if _, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs RENAME TO docs`); !errors.Is(err, ErrTableExists) {
 		t.Fatalf("RENAME TO self err = %v, want ErrTableExists", err)
 	}
-	if _, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs RENAME TO `+replicatedstate.SystemCollectionName); !errors.Is(err, ErrInvalidTableDefinition) {
-		t.Fatalf("RENAME TO reserved system collection err = %v, want ErrInvalidTableDefinition", err)
+	if _, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs RENAME TO `+replicatedstate.SystemTableName); !errors.Is(err, ErrInvalidTableDefinition) {
+		t.Fatalf("RENAME TO reserved system table err = %v, want ErrInvalidTableDefinition", err)
 	}
 
 	// Start online shadow build for ALTER TABLE docs RENAME TO products.

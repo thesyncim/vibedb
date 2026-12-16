@@ -35,7 +35,7 @@ func testDurableStoreSchema(t testing.TB) *store.Schema {
 func TestFileStoreSchemaMutationAndRecovery(t *testing.T) {
 	schema := testDurableStoreSchema(t)
 	options := testFileStoreOptions()
-	options.Collection.Schema = schema
+	options.Table.Schema = schema
 	file, err := os.CreateTemp(t.TempDir(), "file-fs-schema-*")
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func TestFileStoreSchemaMutationAndRecovery(t *testing.T) {
 	if _, err := fs.Put(
 		[]byte("key"), []byte(`{"id":1,"profile":{}}`),
 	); !errors.Is(err, store.ErrSchemaViolation) {
-		t.Fatalf("collection invalid replacement = %v", err)
+		t.Fatalf("table invalid replacement = %v", err)
 	}
 	sizeAfter, err := file.Seek(0, 2)
 	if err != nil {
@@ -65,7 +65,7 @@ func TestFileStoreSchemaMutationAndRecovery(t *testing.T) {
 	}
 	if fs.Generation() != generation || sizeAfter != sizeBefore {
 		t.Fatalf(
-			"rejected collection write changed generation/file = %d/%d, want %d/%d",
+			"rejected table write changed generation/file = %d/%d, want %d/%d",
 			fs.Generation(), sizeAfter, generation, sizeBefore,
 		)
 	}
@@ -90,7 +90,7 @@ func TestFileStoreSchemaMutationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrong := options
-	wrong.Collection.Schema = otherSchema
+	wrong.Table.Schema = otherSchema
 	if opened, err := Open(file, wrong); err == nil {
 		_ = opened.Close()
 		t.Fatal("Open accepted a mismatched schema")

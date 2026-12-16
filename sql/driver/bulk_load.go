@@ -76,7 +76,7 @@ func (d *database) beginBulkLoad(ctx context.Context) error {
 // crash before EndBulkLoad condemns every table file, so bulk mode never risks
 // data that existed before the load. It writes and fences the marker (file
 // and directory entry) before any barrier is deferred, then defers barriers on
-// every table collection, now and as later DDL publishes new ones.
+// every table, now and as later DDL publishes new ones.
 func (d *database) beginBulkLoadLocked() error {
 	if d.bulkLoad {
 		return fmt.Errorf("%w: bulk load already active", ErrBulkLoadState)
@@ -134,7 +134,7 @@ func (d *database) endBulkLoad(ctx context.Context) error {
 	return d.endBulkLoadLocked()
 }
 
-// endBulkLoadLocked restores barriers on every table collection and fences
+// endBulkLoadLocked restores barriers on every table and fences
 // it at power-safe strength (a checkpoint plus F_FULLFSYNC on Darwin), fences
 // the catalog and table directories, and only then removes the marker and
 // fences its directory entry. Any failure leaves the marker, and with it the
@@ -143,9 +143,9 @@ func (d *database) endBulkLoadLocked() error {
 	if !d.bulkLoad {
 		return fmt.Errorf("%w: no bulk load active", ErrBulkLoadState)
 	}
-	// Every live table first, by name, then any other collection deferred
+	// Every live table first, by name, then any other table deferred
 	// since BeginBulkLoad (hidden storage, or a table incarnation that DDL has
-	// since replaced). A collection whose Close has completed was discarded or
+	// since replaced). A table whose Close has completed was discarded or
 	// superseded and is no longer part of the database.
 	names := make([]string, 0, len(d.tables))
 	for name, t := range d.tables {
@@ -189,10 +189,10 @@ func (d *database) endBulkLoadLocked() error {
 	return nil
 }
 
-// deferPublishedSyncsLocked applies bulk-load barrier deferral to a collection
+// deferPublishedSyncsLocked applies bulk-load barrier deferral to a table
 // that DDL has just published as a table's storage. DeferSyncs fails only for
-// a closed collection, which a fresh publication never is.
-func (d *database) deferPublishedSyncsLocked(collection *durable.Collection) {
+// a closed table, which a fresh publication never is.
+func (d *database) deferPublishedSyncsLocked(collection *durable.Table) {
 	if d.bulkLoad && collection.DeferSyncs() == nil {
 		d.bulkDeferred = append(d.bulkDeferred, collection)
 	}

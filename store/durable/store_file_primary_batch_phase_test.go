@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// phaseWorkload is the scripted single-collection Update used to pin that the
+// phaseWorkload is the scripted single-table Update used to pin that the
 // stage → kind-3 fence → publish recomposition stays byte-identical to the
 // pre-split path for journal record grammar and final content.
 func phaseWorkload(batch *WriteBatch) error {
@@ -36,7 +36,7 @@ func phaseExpectedContent() map[string]string {
 	}
 }
 
-// TestPrimaryBatchPhaseSplitByteIdenticalFrozenContract pins that Collection.Update
+// TestPrimaryBatchPhaseSplitByteIdenticalFrozenContract pins that Table.Update
 // on every supported lane still produces kind-3 (or ordinary delta) journal
 // records — never kind-4 — and the same logical end state. Journal/store file
 // identities are random per CreateFromPrimary, so the frozen proof is the
@@ -160,7 +160,7 @@ func assertJournalHasKind3BatchOnly(t *testing.T, journalBytes []byte, storePath
 	if err := rj.Replay(rj.BaseGeneration(), func(rec storeio.RecoveryRecord) error {
 		switch rec.Kind {
 		case storeio.RecoveryRecordKindConditionalBatch:
-			t.Fatalf("unexpected kind-4 conditional batch in single-collection journal")
+			t.Fatalf("unexpected kind-4 conditional batch in single-table journal")
 		case storeio.RecoveryRecordKindBatch:
 			sawBatch = true
 			if rec.Conditional != (storeio.RecoveryConditionalHeader{}) {
@@ -250,7 +250,7 @@ func TestPrimaryBatchPhaseUnwindOnPrepareFailure(t *testing.T) {
 }
 
 // TestPrimaryBatchPhasePrepareFailureOutcomeUnknown proves both an injected
-// append error and an injected sync error poison the collection and report an
+// append error and an injected sync error poison the table and report an
 // unknown outcome. Either failure can leave a complete authenticated prepare
 // visible after reopen, so callers must reconcile rather than retry in place.
 func TestPrimaryBatchPhasePrepareFailureOutcomeUnknown(t *testing.T) {
@@ -330,7 +330,7 @@ func TestPrimaryBatchPhasePrepareFailureOutcomeUnknown(t *testing.T) {
 
 // TestPrimaryBatchPhaseManualRecomposeMatchesUpdate drives stage → kind-3
 // fence → publishPrimaryBatchGateHeld under an externally held gate and
-// compares content to a sibling Collection.Update on the same seed.
+// compares content to a sibling Table.Update on the same seed.
 func TestPrimaryBatchPhaseManualRecomposeMatchesUpdate(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
 	oracle, oracleFile, _ := openPrimaryBatchStore(t, options)

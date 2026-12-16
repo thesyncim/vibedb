@@ -147,7 +147,7 @@ func sourceExportFixtureWithMachine(t testing.TB, limits Limits) (
 ) {
 	t.Helper()
 	root := t.TempDir()
-	open := func(name string, options durable.Options) *durable.Collection {
+	open := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(filepath.Join(root, name), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -160,22 +160,22 @@ func sourceExportFixtureWithMachine(t testing.TB, limits Limits) (
 		t.Cleanup(func() { _ = collection.Close() })
 		return collection
 	}
-	systemCollection := open("system.vdb", durable.Options{OpaqueValues: true})
-	userCollection := open("user.vdb", durable.Options{})
-	system := replicatedstate.CollectionTarget{
-		Collection: systemCollection, Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits: replicatedstate.CollectionLimits{
-			MaxKeyBytes: systemCollection.MaxKeyBytes(), MaxDocumentBytes: systemCollection.MaxDocumentBytes(),
-			MaxDistinctMutations: systemCollection.MaxBatchDocuments(), MaxBatchBytes: systemCollection.MaxBatchBytes(),
+	systemTable := open("system.vdb", durable.Options{OpaqueValues: true})
+	userTable := open("user.vdb", durable.Options{})
+	system := replicatedstate.TableTarget{
+		Table: systemTable, Validation: replicatedstate.ValidationOpaqueBinary,
+		Limits: replicatedstate.TableLimits{
+			MaxKeyBytes: systemTable.MaxKeyBytes(), MaxDocumentBytes: systemTable.MaxDocumentBytes(),
+			MaxDistinctMutations: systemTable.MaxBatchDocuments(), MaxBatchBytes: systemTable.MaxBatchBytes(),
 		},
 	}
 	validation := sha256Bytes([]byte("source-export"))
-	user := replicatedstate.CollectionTarget{
-		Collection: userCollection, Validation: replicatedstate.ValidationDeterministicMutation,
+	user := replicatedstate.TableTarget{
+		Table: userTable, Validation: replicatedstate.ValidationDeterministicMutation,
 		ValidationDigest: validation, Validator: snapshotAcceptAll{},
-		Limits: replicatedstate.CollectionLimits{
-			MaxKeyBytes: userCollection.MaxKeyBytes(), MaxDocumentBytes: userCollection.MaxDocumentBytes(),
-			MaxDistinctMutations: userCollection.MaxBatchDocuments(), MaxBatchBytes: userCollection.MaxBatchBytes(),
+		Limits: replicatedstate.TableLimits{
+			MaxKeyBytes: userTable.MaxKeyBytes(), MaxDocumentBytes: userTable.MaxDocumentBytes(),
+			MaxDistinctMutations: userTable.MaxBatchDocuments(), MaxBatchBytes: userTable.MaxBatchBytes(),
 		},
 	}
 	log, err := durable.NewTxnLog(root, durable.TxnLogOptions{})
@@ -204,9 +204,9 @@ func sourceExportFixtureWithMachine(t testing.TB, limits Limits) (
 	}}
 	machine, err := replicatedstate.Open(
 		binding, bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user}, log,
+		replicatedstate.UserTable{Name: "docs", Target: user}, log,
 		replicatedstate.Options{
-			TxnLimits:   durable.TxnLimits{MaxCollections: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20},
+			TxnLimits:   durable.TxnLimits{MaxTables: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20},
 			MaxSessions: 8, RetryWindow: 4,
 		},
 	)

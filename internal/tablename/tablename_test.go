@@ -1,11 +1,11 @@
-package collectionname
+package tablename
 
 import (
 	"strings"
 	"testing"
 )
 
-func TestPortableCollectionNameRoundTrip(t *testing.T) {
+func TestPortableTableNameRoundTrip(t *testing.T) {
 	for _, name := range []string{
 		"orders", "Orders", "a/b", `a\b`, "CON", "name. ",
 		"caf\u00e9", "cafe\u0301", strings.Repeat("x", MaxNameBytes),
@@ -23,7 +23,7 @@ func TestPortableCollectionNameRoundTrip(t *testing.T) {
 	}
 }
 
-func TestCollectionNameRejectsNonCanonicalOrUnrepresentableInput(t *testing.T) {
+func TestTableNameRejectsNonCanonicalOrUnrepresentableInput(t *testing.T) {
 	for _, name := range []string{
 		"", "nul\x00name", string([]byte{0xff}), strings.Repeat("x", MaxNameBytes+1),
 	} {

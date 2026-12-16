@@ -35,8 +35,8 @@ const (
 	MaxCompletionResultBytes = 16 << 20
 	MaxInlineCompletionBytes = 64 << 10
 
-	MaxIdentityBytes   = 255
-	MaxCollectionBytes = 1<<16 - 1
+	MaxIdentityBytes = 255
+	MaxTableBytes    = 1<<16 - 1
 	// MaxRelationsPerBundle is the fixed dense user-relation slot count for one
 	// replicated shard group. Relation zero is reserved for hidden state; the
 	// durable checkpoint certificate has room for that state plus 59 relations.
@@ -153,7 +153,7 @@ type RetryHome [8]byte
 
 // RelationID is one compact, dense bundle-local physical slot ordinal in
 // [1, MaxRelationID]. Zero is reserved for the replicated state machine's
-// hidden system collection and is never legal in a client mutation command.
+// hidden system table and is never legal in a client mutation command.
 // It is interpreted only under the command's SchemaGeneration.
 type RelationID uint16
 

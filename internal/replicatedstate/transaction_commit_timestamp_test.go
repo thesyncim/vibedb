@@ -36,7 +36,7 @@ func readTransactionControl(
 ) TransactionControl {
 	t.Helper()
 	key, _ := TransactionControlStorageKey(role, id)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("read control role %d: found=%v err=%v", role, found, err)
 	}

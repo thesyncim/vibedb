@@ -509,7 +509,7 @@ func (s *stmt) queryRowsCandidates(
 				views = s.views.dependencies
 			}
 			if err := s.conn.tx.refreshStatementCut(
-				ctx, s.query.Collection(), s.dependencies, views,
+				ctx, s.query.Table(), s.dependencies, views,
 			); err != nil {
 				return nil, err
 			}
@@ -648,7 +648,7 @@ func (s *stmt) queryRowsCandidates(
 				s.conn.open = true
 				return s.conn.resetRows(s, cursor, nil), nil
 			}
-			if len(s.dependencies) == 0 && s.query.Collection() == "" {
+			if len(s.dependencies) == 0 && s.query.Table() == "" {
 				cursor, err := s.query.RunInto(&s.conn.exec, query.Source{}, args)
 				if err != nil {
 					return nil, err
@@ -660,7 +660,7 @@ func (s *stmt) queryRowsCandidates(
 				return s.conn.resetRows(s, cursor, nil), nil
 			}
 			source, err := s.conn.materializeTransactionJoinSource(
-				ctx, s.conn.tx, s.query.Collection(), s.dependencies)
+				ctx, s.conn.tx, s.query.Table(), s.dependencies)
 			if err != nil {
 				return nil, err
 			}
@@ -680,14 +680,14 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.open = true
 			return s.conn.resetRows(s, cursor, nil), nil
 		}
-		state, ok := s.conn.tx.tables[s.query.Collection()]
+		state, ok := s.conn.tx.tables[s.query.Table()]
 		if !ok {
-			return nil, s.missingDependency(s.query.Collection(), true)
+			return nil, s.missingDependency(s.query.Table(), true)
 		}
 		if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
 			return nil, fmt.Errorf(
 				"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-				ErrMaterializedViewNotPopulated, s.query.Collection(),
+				ErrMaterializedViewNotPopulated, s.query.Table(),
 			)
 		}
 		if candidateRead && !primaryPathsMatchTable(primaryPaths, state.primaryKey, state.primaryKeys) {
@@ -721,7 +721,7 @@ func (s *stmt) queryRowsCandidates(
 				ctx, state, keys, s.views == nil && !s.query.RequiresCatalog(),
 			)
 			if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
-				source, err = s.conn.tx.querySource(s.query.Collection())
+				source, err = s.conn.tx.querySource(s.query.Table())
 			}
 		} else if !state.incarnation.isColumnar() && s.transactionPrimaryRangeEligible(state) {
 			bounds, eligible, empty, bindErr := s.conn.bindPrimaryRangeProgram(s.primaryRange, args, state.limits.MaxKeyBytes)
@@ -731,7 +731,7 @@ func (s *stmt) queryRowsCandidates(
 			case empty:
 				source = query.FromSnapshot(store.Snapshot{})
 			case !eligible:
-				source, err = s.conn.tx.querySource(s.query.Collection())
+				source, err = s.conn.tx.querySource(s.query.Table())
 			default:
 				s.conn.fileRange.Bind(bounds.lower, bounds.upper, bounds.lowerExclusive)
 				s.conn.fileRange.BindPrimaryOrder(s.primaryRange.path)
@@ -755,7 +755,7 @@ func (s *stmt) queryRowsCandidates(
 				)
 			}
 			if !hnswUsed && err == nil {
-				source, err = s.conn.tx.querySource(s.query.Collection())
+				source, err = s.conn.tx.querySource(s.query.Table())
 			}
 		}
 		if err != nil {
@@ -853,7 +853,7 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.exec.Options.JoinIndexSource = joinIdxSrc
 			cursor, runErr := s.query.RunInto(
 				&s.conn.exec,
-				query.FromFileDatabase(*catalog, s.query.Collection()),
+				query.FromFileDatabase(*catalog, s.query.Table()),
 				args,
 			)
 			s.conn.exec.Options.JoinIndexSource = nil
@@ -875,7 +875,7 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.open = true
 			return s.conn.resetRows(s, cursor, nil), nil
 		}
-		if len(s.dependencies) == 0 && s.query.Collection() == "" {
+		if len(s.dependencies) == 0 && s.query.Table() == "" {
 			if closeErr := catalog.Close(); closeErr != nil {
 				return nil, closeErr
 			}
@@ -892,7 +892,7 @@ func (s *stmt) queryRowsCandidates(
 		catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
 		pointKeys := s.extractJoinPrimaryPointKeys(depKeyMeta, args)
 		source, materializeErr := s.conn.materializeDurableJoinSourceFiltered(
-			ctx, catalog, s.query.Collection(), s.dependencies, pointKeys)
+			ctx, catalog, s.query.Table(), s.dependencies, pointKeys)
 		closeErr := catalog.Close()
 		if err := errors.Join(materializeErr, closeErr); err != nil {
 			return nil, err
@@ -912,16 +912,16 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.open = true
 		return s.conn.resetRows(s, cursor, nil), nil
 	}
-	t, ok := s.conn.db.tables[s.query.Collection()]
+	t, ok := s.conn.db.tables[s.query.Table()]
 	if !ok {
 		s.conn.db.mu.RUnlock()
-		return nil, s.missingDependency(s.query.Collection(), false)
+		return nil, s.missingDependency(s.query.Table(), false)
 	}
 	if t.meta.isUnpopulatedMatView() {
 		s.conn.db.mu.RUnlock()
 		return nil, fmt.Errorf(
 			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, s.query.Collection(),
+			ErrMaterializedViewNotPopulated, s.query.Table(),
 		)
 	}
 	if candidateRead && !primaryPathsMatchTable(primaryPaths, t.meta.PrimaryKey, t.meta.PrimaryKeys) {
@@ -1076,7 +1076,7 @@ func (s *stmt) queryRowsCandidates(
 	return rowset, nil
 }
 
-func (c *conn) acquireQuerySnapshot(collection *durable.Collection) (*durable.Snapshot, bool, error) {
+func (c *conn) acquireQuerySnapshot(collection *durable.Table) (*durable.Snapshot, bool, error) {
 	if !c.querySnapInUse && c.rowset.snapshot != &c.querySnap {
 		if err := collection.SnapshotInto(&c.querySnap); err != nil {
 			return nil, false, err
@@ -1228,7 +1228,7 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 	if s.requiresCatalogSource() {
 		return options, s.validateCatalogDependenciesForExplain(ctx)
 	}
-	collection := s.query.Collection()
+	collection := s.query.Table()
 	if sourceIndependentStatement(s.query) {
 		return options, contextCheckpoint(ctx)
 	}
@@ -1297,7 +1297,7 @@ func (s *stmt) requiresCatalogSource() bool {
 // RequiresCatalog guard remains necessary because a root without FROM can
 // still execute a physical predicate subquery.
 func sourceIndependentStatement(statement *query.Statement) bool {
-	return statement != nil && statement.Collection() == "" &&
+	return statement != nil && statement.Table() == "" &&
 		!statement.RequiresCatalog()
 }
 
@@ -1334,7 +1334,7 @@ func (s *stmt) missingDependency(name string, transaction bool) error {
 
 // snapshotCatalogDependenciesLocked captures every physical relation the
 // prepared statement may read at one durable instant. The caller holds db.mu
-// for reading; retaining that lock through SnapshotCollections keeps DROP and
+// for reading; retaining that lock through SnapshotTables keeps DROP and
 // replacement publication from changing the catalog between name resolution
 // and the generation cut. The connection-owned destination retains only its
 // high-water scratch after Close, so a stable catalog capture is allocation
@@ -1360,15 +1360,15 @@ func (s *stmt) snapshotCatalogDependenciesLocked(
 				ErrMaterializedViewNotPopulated, dependency.name,
 			)
 		}
-		collections = append(collections, durable.NamedCollection{
-			Name: dependency.name, Collection: t.collection,
+		collections = append(collections, durable.NamedTable{
+			Name: dependency.name, Table: t.collection,
 		})
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		s.conn.releaseJoinCatalog(collections)
 		return nil, err
 	}
-	err := durable.SnapshotCollectionsIntoContext(
+	err := durable.SnapshotTablesIntoContext(
 		ctx, &s.conn.joinSnapshot, collections,
 	)
 	s.conn.releaseJoinCatalog(collections)
@@ -1414,16 +1414,16 @@ func (s *stmt) validateCatalogDependenciesForExplain(ctx context.Context) error 
 	return contextCheckpoint(ctx)
 }
 
-func (c *conn) releaseJoinCatalog(collections []durable.NamedCollection) {
+func (c *conn) releaseJoinCatalog(collections []durable.NamedTable) {
 	c.joinCatalog = collections
 	clear(c.joinCatalog)
 	c.joinCatalog = c.joinCatalog[:0]
 }
 
-// pointCollectionSource copies only the primary-key candidates into a
+// pointTableSource copies only the primary-key candidates into a
 // connection-owned scratch Segment. Segment.Reset retains its arenas, so after
 // one warm execution this preserves the O(candidate keys) point-read path
-// without constructing a heap Collection for every query.
+// without constructing a heap Table for every query.
 //
 // Result cells from a Segment borrow it. The connection's one-open-rows rule
 // therefore is also the lifetime fence: another query cannot Reset pointDocs
@@ -1435,7 +1435,7 @@ func (c *conn) pointTableSource(
 	validatedRaw bool,
 ) (query.Source, error) {
 	if !t.isColumnar() {
-		return c.pointCollectionSource(ctx, t.collection, keys, validatedRaw)
+		return c.pointDiskTableSource(ctx, t.collection, keys, validatedRaw)
 	}
 	c.pointDocs.Reset()
 	limit, err := driverQueryMemory(c.exec.Options)
@@ -1449,7 +1449,7 @@ func (c *conn) pointTableSource(
 			return query.Source{}, err
 		}
 		var found bool
-		document, found, err = getColumnarRowJSONFromCollection(document, t.collection, byteview.Bytes(keys[0]))
+		document, found, err = getColumnarRowJSONFromTable(document, t.collection, byteview.Bytes(keys[0]))
 		c.pointRaw = document
 		if err != nil {
 			return query.Source{}, err
@@ -1470,7 +1470,7 @@ func (c *conn) pointTableSource(
 			return query.Source{}, err
 		}
 		var found bool
-		document, found, err = getColumnarRowJSONFromCollection(document[:0], t.collection, byteview.Bytes(key))
+		document, found, err = getColumnarRowJSONFromTable(document[:0], t.collection, byteview.Bytes(key))
 		if err != nil {
 			c.pointRaw = document
 			return query.Source{}, err
@@ -1491,9 +1491,9 @@ func (c *conn) pointTableSource(
 	return query.FromSegment(&c.pointDocs), nil
 }
 
-func (c *conn) pointCollectionSource(
+func (c *conn) pointDiskTableSource(
 	ctx context.Context,
-	collection *durable.Collection,
+	collection *durable.Table,
 	keys []string,
 	validatedRaw bool,
 ) (query.Source, error) {

@@ -108,8 +108,8 @@ var (
 	// other than Read Committed, Repeatable Read/Snapshot, or Serializable.
 	ErrUnsupportedIsolation = errors.New("vibedb: unsupported transaction isolation level")
 	// ErrTransactionTooLarge reports a transaction whose distinct write keys
-	// exceed the collection's atomic WriteBatch reservation.
-	ErrTransactionTooLarge = errors.New("vibedb: transaction exceeds the collection write-batch bound")
+	// exceed the table's atomic WriteBatch reservation.
+	ErrTransactionTooLarge = errors.New("vibedb: transaction exceeds the table write-batch bound")
 	// ErrTransactionUnsupportedLane reports an ordered-primary durability lane
 	// that cannot publish a transactional batch.
 	ErrTransactionUnsupportedLane = errors.New("vibedb: transaction is unsupported by the table's durability lane")
@@ -171,7 +171,7 @@ var (
 	// snapshots prevent immediate descriptor release and physical cleanup.
 	ErrTooManyRetiredTables = errors.New("vibedb: too many SQL table incarnations are retiring")
 	// ErrTooManyStorageFiles bounds recovery work in the private SQL table
-	// directory before any durable collection handles are opened.
+	// directory before any durable table handles are opened.
 	ErrTooManyStorageFiles = errors.New("vibedb: SQL table storage recovery exceeds its entry bound")
 	// ErrArgumentsTooLarge reports one execution whose aggregate string,
 	// exact-number, and document argument payload exceeds the connection's

@@ -88,7 +88,7 @@ func (participant *drainParticipant) finish(
 func (participant *drainParticipant) targetState(t *testing.T, id distributedtxn.ID) uint8 {
 	t.Helper()
 	key, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, id)
-	raw, found, err := participant.fixture.system.Collection.AppendRaw(nil, key[:])
+	raw, found, err := participant.fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("read participant control: found=%v err=%v", found, err)
 	}

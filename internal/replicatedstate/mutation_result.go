@@ -67,7 +67,7 @@ func OpenMutationCompletionResult(resultCode uint32, src []byte) (int64, error) 
 func addMutationAffectedRows(total, rows int64) (int64, error) {
 	if total < 0 || rows < 0 || total > MaxMutationAffectedRows ||
 		rows > MaxMutationAffectedRows-total {
-		return 0, fmt.Errorf("%w: mutation affected-row bound", ErrInvalidCollection)
+		return 0, fmt.Errorf("%w: mutation affected-row bound", ErrInvalidTable)
 	}
 	return total + rows, nil
 }

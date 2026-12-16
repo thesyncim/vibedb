@@ -3,8 +3,8 @@ package durable
 import "github.com/thesyncim/vibedb/store"
 
 // NormalizeOptions applies every zero-value default and validates the result.
-// The returned Options are the exact logical bounds and modes a new collection
-// will freeze into its catalog. Callers that stage work before a Collection
+// The returned Options are the exact logical bounds and modes a new table
+// will freeze into its catalog. Callers that stage work before a Table
 // exists use this to enforce the same limits before allocating from
 // peer-controlled input.
 func NormalizeOptions(options Options) (Options, error) {
@@ -16,7 +16,7 @@ func NormalizeOptions(options Options) (Options, error) {
 }
 
 // MaxKeyBytes reports the maximum encoded primary-key size.
-func (c *Collection) MaxKeyBytes() int {
+func (c *Table) MaxKeyBytes() int {
 	if c == nil {
 		return 0
 	}
@@ -24,23 +24,23 @@ func (c *Collection) MaxKeyBytes() int {
 }
 
 // MaxDocumentBytes reports the maximum document or opaque-value size.
-func (c *Collection) MaxDocumentBytes() int {
+func (c *Table) MaxDocumentBytes() int {
 	if c == nil {
 		return 0
 	}
 	return c.options.MaxDocumentBytes
 }
 
-// MaxBatchDocuments reports how many distinct keys one [Collection.Update] may
+// MaxBatchDocuments reports how many distinct keys one [Table.Update] may
 // mutate before the batch is refused with [ErrBatchTooLarge].
 //
-// The bound is set when the collection is created and cannot change, so a
+// The bound is set when the table is created and cannot change, so a
 // caller that assembles a batch incrementally — a SQL transaction, say — can
 // read it once and refuse an over-large statement where it was written, rather
 // than discovering the limit at commit with a batch it has to throw away. That
 // is the whole reason this exists: Update already reports the violation, but it
 // reports it at the point where the caller has the least useful context.
-func (c *Collection) MaxBatchDocuments() int {
+func (c *Table) MaxBatchDocuments() int {
 	if c == nil {
 		return 0
 	}
@@ -48,8 +48,8 @@ func (c *Collection) MaxBatchDocuments() int {
 }
 
 // MaxBatchBytes reports the maximum copied key and current-value bytes one
-// [Collection.Update] may retain. Superseded values do not consume this budget.
-func (c *Collection) MaxBatchBytes() int {
+// [Table.Update] may retain. Superseded values do not consume this budget.
+func (c *Table) MaxBatchBytes() int {
 	if c == nil {
 		return 0
 	}
@@ -59,43 +59,43 @@ func (c *Collection) MaxBatchBytes() int {
 // SealedRecoveryJournalBytes returns the immutable sealed record
 // region of the paired recovery journal. Zero denotes the ordinary elastic
 // journal geometry.
-func (c *Collection) SealedRecoveryJournalBytes() uint64 {
+func (c *Table) SealedRecoveryJournalBytes() uint64 {
 	if c == nil {
 		return 0
 	}
 	return c.options.SealedRecoveryJournalBytes
 }
 
-// HasSchema reports whether the collection's sealed logical definition
-// enforces a document schema. The result is immutable for the collection
+// HasSchema reports whether the table's sealed logical definition
+// enforces a document schema. The result is immutable for the table
 // lifetime. Integration layers that accept an explicitly schema-free command
 // grammar use this at construction instead of trusting a caller assertion that
 // could make committed input fail only at apply time.
-func (c *Collection) HasSchema() bool {
-	return c != nil && c.options.Collection.Schema != nil
+func (c *Table) HasSchema() bool {
+	return c != nil && c.options.Table.Schema != nil
 }
 
 // Schema returns the immutable compiled declaration, or nil for a schema-free
-// collection. Construction-time adapters use it to authenticate their exact
+// table. Construction-time adapters use it to authenticate their exact
 // mutation-validation contract; callers cannot mutate a compiled Schema.
-func (c *Collection) Schema() *store.Schema {
+func (c *Table) Schema() *store.Schema {
 	if c == nil {
 		return nil
 	}
-	return c.options.Collection.Schema
+	return c.options.Table.Schema
 }
 
-// HasOpaqueValues reports whether the collection stores uninterpreted primary
+// HasOpaqueValues reports whether the table stores uninterpreted primary
 // value bytes instead of JSON documents. The result is persisted and immutable
-// for the collection lifetime.
-func (c *Collection) HasOpaqueValues() bool {
+// for the table lifetime.
+func (c *Table) HasOpaqueValues() bool {
 	return c != nil && c.options.OpaqueValues
 }
 
-// HasIndexes reports whether the collection's current durable logical catalog
+// HasIndexes reports whether the table's current durable logical catalog
 // contains any exact index definitions. The result is captured under the same
 // publication gate as snapshots and online index changes.
-func (c *Collection) HasIndexes() bool {
+func (c *Table) HasIndexes() bool {
 	if c == nil {
 		return false
 	}
@@ -108,6 +108,6 @@ func (c *Collection) HasIndexes() bool {
 // fenced before it becomes visible. Replicated state-machine construction uses
 // this to refuse volatile or deferred-acknowledgement handles before a
 // committed entry can reach apply.
-func (c *Collection) HasSynchronousDurability() bool {
+func (c *Table) HasSynchronousDurability() bool {
 	return c != nil && (c.options.Durability == DurabilitySync || c.HasWALBackedCheckpointGroup())
 }

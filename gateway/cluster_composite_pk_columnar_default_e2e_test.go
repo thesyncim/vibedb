@@ -529,7 +529,7 @@ func TestLiveRF3ClusterCreateTableUsingColumnarVCSB(t *testing.T) {
 		baseTable: "metrics", baseCreateSQL: metricsDDL, nodeBase: 0x10, groupSalt: 0x51, endpointPref: "met",
 	})
 
-	// Confirm all 3 replicated shard members bound metrics as Columnar == true (which validates VCSB durable collection).
+	// Confirm all 3 replicated shard members bound metrics as Columnar == true (which validates VCSB durable table).
 	for member := 0; member < 3; member++ {
 		if len(g.bases[member].Relations) == 0 || !g.bases[member].Relations[0].Columnar {
 			t.Fatalf("member %d replicated base relation Columnar = false, want true (relations=%+v)", member, g.bases[member].Relations)

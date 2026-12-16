@@ -401,9 +401,9 @@ func (c *conn) execMutationCoreContext(
 		}
 		return result{}, nil
 	}
-	t, ok := d.tables[statement.Collection()]
+	t, ok := d.tables[statement.Table()]
 	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Collection())
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
 	}
 	switch statement.Kind() {
 	case query.DMLInsert:
@@ -429,7 +429,7 @@ func (d *database) createTableLocked(statement *query.DMLStatement) (sqldriver.R
 // after the catalog rename may leave an unreachable table file, but a crash
 // after deleting the file must never leave the catalog claiming the table
 // still exists. Existing snapshots are retained in retired until their
-// collection can close, so DROP remains safe with cursors that outlive it.
+// table can close, so DROP remains safe with cursors that outlive it.
 func (d *database) dropTableLockedContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -471,7 +471,7 @@ func (d *database) dropTableLockedContext(
 		if d.txnLog == nil {
 			return nil, errors.New("vibedb: database transaction log is not open")
 		}
-		if err := d.txnLog.DetachCollection(t.collection); err != nil {
+		if err := d.txnLog.DetachTable(t.collection); err != nil {
 			return nil, fmt.Errorf(
 				"vibedb: detach dropped table %q from transaction log: %w",
 				name, err,
@@ -551,7 +551,7 @@ func (d *database) dropTableLockedContext(
 			d.retired = d.retired[:retiredBefore]
 			d.catalogWritePending = previousPending
 			if detached {
-				adoptErr := d.txnLog.AdoptCollection(t.collection)
+				adoptErr := d.txnLog.AdoptTable(t.collection)
 				if adoptErr != nil {
 					d.retainTxnReattachLocked(t.collection)
 				}
@@ -1046,7 +1046,7 @@ func compileReplicatedLocalIndex(definition store.IndexDefinition) (indexMeta, e
 
 // createIndexContext keeps the catalog mutex only around validation and the
 // final metadata publication. A materialized table delegates the expensive
-// scan to durable.Collection.CreateIndexContext, whose optimistic leaf
+// scan to durable.Table.CreateIndexContext, whose optimistic leaf
 // reconciliation leaves concurrent SQL reads and writes running.
 func (d *database) createIndexContext(
 	ctx context.Context,
@@ -1139,7 +1139,7 @@ func (d *database) createIndexContext(
 	// Catalog DDL may replace the table while the durable online build is
 	// running without the catalog mutex. Check the exact object identity before
 	// interpreting any durable result: retirement can deliberately close the
-	// old collection, and that implementation detail must surface as a logical
+	// old table, and that implementation detail must surface as a logical
 	// serialization conflict rather than ErrClosed. A second identity check is
 	// still required under the publication lock below because replacement can
 	// race this observation.
@@ -1155,7 +1155,7 @@ func (d *database) createIndexContext(
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		// The durable root may already expose the new index. Mirror whatever can
 		// be observed, retain a pending SQL-catalog repair even if the poisoned
-		// collection cannot be snapshotted, and fence the retained/unknown layout
+		// table cannot be snapshotted, and fence the retained/unknown layout
 		// before returning the durability error.
 		d.mu.Lock()
 		if current, exists := d.tables[definition.Table]; !exists || current != t {
@@ -1447,7 +1447,7 @@ func (c *conn) insertLocked(
 	maxInsertRows := limits.MaxBatchDocuments
 	maxInsertBytes := limits.MaxBatchBytes
 	if t.isColumnar() && source == nil &&
-		c.db.replicatedApplyCollection == nil && c.db.replicatedChildStageClaim == nil {
+		c.db.replicatedApplyTable == nil && c.db.replicatedChildStageClaim == nil {
 		if columnarMaxInsertRows > maxInsertRows {
 			maxInsertRows = columnarMaxInsertRows
 		}
@@ -1703,7 +1703,7 @@ func (c *conn) insertLocked(
 		}
 		_, err := c.db.materializeLocked(tree.Table, seeds)
 		if t.collection != nil {
-			// materializeLocked retains the live collection when the file was
+			// materializeLocked retains the live table when the file was
 			// published but its namespace fence could not be acknowledged.
 			// Such an unknown outcome is still a logical write for every
 			// transaction that began before it.
@@ -2195,11 +2195,11 @@ func (c *conn) runInsertSourceLocked(
 					ErrMaterializedViewNotPopulated, dependency.name,
 				)
 			}
-			collections = append(collections, durable.NamedCollection{
-				Name: dependency.name, Collection: table.collection,
+			collections = append(collections, durable.NamedTable{
+				Name: dependency.name, Table: table.collection,
 			})
 		}
-		if err := durable.SnapshotCollectionsIntoContext(
+		if err := durable.SnapshotTablesIntoContext(
 			ctx, &c.joinSnapshot, collections,
 		); err != nil {
 			c.releaseJoinCatalog(collections)
@@ -2214,13 +2214,13 @@ func (c *conn) runInsertSourceLocked(
 		if statement.UsesDirectCatalogExecution() {
 			cursor, retained, err = statement.RunIntermediateInto(
 				&c.exec,
-				query.FromFileDatabase(c.joinSnapshot, statement.Collection()),
+				query.FromFileDatabase(c.joinSnapshot, statement.Table()),
 				args,
 			)
 		} else {
 			var source query.Source
 			source, err = c.materializeDurableJoinSource(
-				ctx, &c.joinSnapshot, statement.Collection(), plan.dependencies,
+				ctx, &c.joinSnapshot, statement.Table(), plan.dependencies,
 			)
 			if err == nil {
 				cursor, retained, err = statement.RunIntermediateInto(
@@ -2234,17 +2234,17 @@ func (c *conn) runInsertSourceLocked(
 		}
 		return cursor, retained, nil
 	}
-	table := c.db.tables[statement.Collection()]
+	table := c.db.tables[statement.Table()]
 	if table == nil {
 		return query.Cursor{}, 0, missingTableDependency(
-			statement.Collection(),
-			insertSourceDependencyPosition(plan, statement.Collection()), false,
+			statement.Table(),
+			insertSourceDependencyPosition(plan, statement.Table()), false,
 		)
 	}
 	if table.meta.isUnpopulatedMatView() {
 		return query.Cursor{}, 0, fmt.Errorf(
 			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, statement.Collection(),
+			ErrMaterializedViewNotPopulated, statement.Table(),
 		)
 	}
 	if table.collection == nil {
@@ -2335,10 +2335,10 @@ func (c *conn) mutationReturningCoreContext(
 			"vibedb: internal returning execution requires a RETURNING projection",
 		)
 	}
-	t, ok := d.tables[statement.Collection()]
+	t, ok := d.tables[statement.Table()]
 	if !ok {
 		return cursor, fmt.Errorf(
-			"%w: %q", ErrTableNotFound, statement.Collection(),
+			"%w: %q", ErrTableNotFound, statement.Table(),
 		)
 	}
 	var err error
@@ -2379,7 +2379,7 @@ func (c *conn) rejectExistingSeedsForTable(
 				return err
 			}
 		}
-		found, err := hasColumnarKeyInCollection(t.collection, byteview.Bytes(seed.key))
+		found, err := hasColumnarKeyInTable(t.collection, byteview.Bytes(seed.key))
 		if err != nil {
 			return err
 		}
@@ -2392,7 +2392,7 @@ func (c *conn) rejectExistingSeedsForTable(
 
 func (c *conn) rejectExistingSeeds(
 	ctx context.Context,
-	collection *durable.Collection,
+	collection *durable.Table,
 	seeds []seedDocument,
 ) error {
 	cancellable := ctx.Done() != nil
@@ -2413,7 +2413,7 @@ func (c *conn) rejectExistingSeeds(
 	return nil
 }
 
-func putSeedsAtomic(collection *durable.Collection, seeds []seedDocument) error {
+func putSeedsAtomic(collection *durable.Table, seeds []seedDocument) error {
 	switch len(seeds) {
 	case 0:
 		return nil
@@ -3596,7 +3596,7 @@ func (c *conn) updateLockedReturning(
 		}
 	}
 	seedsBuilt := false
-	if tableHasUniqueIndexes(t) || c.db.rangeIdx.hasExcludes(statement.Collection()) {
+	if tableHasUniqueIndexes(t) || c.db.rangeIdx.hasExcludes(statement.Table()) {
 		clear(c.insertSeeds)
 		c.insertSeeds = c.insertSeeds[:0]
 		defer c.resetInsertSeeds()
@@ -3609,7 +3609,7 @@ func (c *conn) updateLockedReturning(
 				return nil, err
 			}
 		}
-		if err := c.db.validateExcludeConstraintsLocked(statement.Collection(), c.insertSeeds, keys, true); err != nil {
+		if err := c.db.validateExcludeConstraintsLocked(statement.Table(), c.insertSeeds, keys, true); err != nil {
 			return nil, err
 		}
 	}
@@ -3637,7 +3637,7 @@ func (c *conn) updateLockedReturning(
 	if t.collection == nil {
 		return affectedResult(0), nil
 	}
-	if len(keys) != 0 && c.tableHasUpdateForeignKeysLocked(statement.Collection(), t) {
+	if len(keys) != 0 && c.tableHasUpdateForeignKeysLocked(statement.Table(), t) {
 		if !seedsBuilt {
 			clear(c.insertSeeds)
 			c.insertSeeds = c.insertSeeds[:0]
@@ -3646,7 +3646,7 @@ func (c *conn) updateLockedReturning(
 				c.insertSeeds = append(c.insertSeeds, seedDocument{key: k, document: document})
 			}
 		}
-		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, c.insertSeeds); handled {
+		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Table(), t, c.insertSeeds); handled {
 			if fkErr != nil {
 				return nil, fkErr
 			}
@@ -3684,8 +3684,8 @@ func (c *conn) updateLockedReturning(
 		t.collection, beforeGeneration, mutationErr,
 	) {
 		t.conflicts.recordKeys(keys)
-		c.db.hnswOnPutSingleDocLocked(statement.Collection(), t, keys, document)
-		c.db.sidecarsOnPutSingleDocLocked(statement.Collection(), t, keys, document)
+		c.db.hnswOnPutSingleDocLocked(statement.Table(), t, keys, document)
+		c.db.sidecarsOnPutSingleDocLocked(statement.Table(), t, keys, document)
 	}
 	if mutationErr != nil {
 		return nil, mapDurableUniqueConstraintError(mutationErr)
@@ -3707,7 +3707,7 @@ func (c *conn) updateColumnsLockedReturning(
 		return nil, err
 	}
 	if err := validateDeclaredColumnAssignments(
-		statement.Collection(), t.meta, assignments,
+		statement.Table(), t.meta, assignments,
 	); err != nil {
 		return nil, err
 	}
@@ -3746,7 +3746,7 @@ func (c *conn) updateColumnsLockedReturning(
 	if len(keys) != 0 {
 		if t.collection == nil {
 			return nil, errors.New(
-				"vibedb: selected UPDATE keys have no materialized collection",
+				"vibedb: selected UPDATE keys have no materialized table",
 			)
 		}
 		if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
@@ -3819,7 +3819,7 @@ func (c *conn) updateColumnsLockedReturning(
 				len(document) > limits.MaxBatchBytes-stagedBytes-len(key) {
 				return nil, fmt.Errorf(
 					"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
-					limits.MaxBatchBytes, statement.Collection(), durable.ErrBatchTooLarge,
+					limits.MaxBatchBytes, statement.Table(), durable.ErrBatchTooLarge,
 				)
 			}
 			c.insertSeeds = append(c.insertSeeds, seedDocument{key: key, document: document})
@@ -3835,7 +3835,7 @@ func (c *conn) updateColumnsLockedReturning(
 	if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
 		return nil, err
 	}
-	if err := c.db.validateExcludeConstraintsLocked(statement.Collection(), c.insertSeeds, keys, true); err != nil {
+	if err := c.db.validateExcludeConstraintsLocked(statement.Table(), c.insertSeeds, keys, true); err != nil {
 		return nil, err
 	}
 	if returning != nil {
@@ -3853,7 +3853,7 @@ func (c *conn) updateColumnsLockedReturning(
 	if len(c.insertSeeds) == 0 {
 		return affectedResult(0), nil
 	}
-	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, c.insertSeeds); handled {
+	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Table(), t, c.insertSeeds); handled {
 		if fkErr != nil {
 			return nil, fkErr
 		}
@@ -3865,8 +3865,8 @@ func (c *conn) updateColumnsLockedReturning(
 		t.collection, beforeGeneration, mutationErr,
 	) {
 		t.conflicts.recordKeys(keys)
-		c.db.hnswOnPutSeedsLocked(statement.Collection(), t, c.insertSeeds)
-		c.db.sidecarsOnPutSeedsLocked(statement.Collection(), t, c.insertSeeds)
+		c.db.hnswOnPutSeedsLocked(statement.Table(), t, c.insertSeeds)
+		c.db.sidecarsOnPutSeedsLocked(statement.Table(), t, c.insertSeeds)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -3928,7 +3928,7 @@ func (c *conn) deleteLockedReturning(
 	if t.collection == nil {
 		return affectedResult(0), nil
 	}
-	if handled, fkAffected, fkErr := c.commitDeleteWithFKAutocommitLocked(ctx, statement.Collection(), t, keys); handled {
+	if handled, fkAffected, fkErr := c.commitDeleteWithFKAutocommitLocked(ctx, statement.Table(), t, keys); handled {
 		if fkErr != nil {
 			return nil, fkErr
 		}
@@ -3940,8 +3940,8 @@ func (c *conn) deleteLockedReturning(
 		t.collection, beforeGeneration, mutationErr,
 	) {
 		t.conflicts.recordKeys(keys)
-		c.db.hnswOnDeleteKeysLocked(statement.Collection(), t, keys)
-		c.db.sidecarsOnDeleteKeysLocked(statement.Collection(), t, keys)
+		c.db.hnswOnDeleteKeysLocked(statement.Table(), t, keys)
+		c.db.sidecarsOnDeleteKeysLocked(statement.Table(), t, keys)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -4003,11 +4003,11 @@ func (c *conn) runJoinFilterLocked(
 		if tbl.isColumnar() {
 			hasColumnarDep = true
 		}
-		collections = append(collections, durable.NamedCollection{
-			Name: dep.name, Collection: tbl.collection,
+		collections = append(collections, durable.NamedTable{
+			Name: dep.name, Table: tbl.collection,
 		})
 	}
-	if err := durable.SnapshotCollectionsIntoContext(ctx, &c.joinSnapshot, collections); err != nil {
+	if err := durable.SnapshotTablesIntoContext(ctx, &c.joinSnapshot, collections); err != nil {
 		c.releaseJoinCatalog(collections)
 		return query.Cursor{}, err
 	}
@@ -4017,10 +4017,10 @@ func (c *conn) runJoinFilterLocked(
 		err    error
 	)
 	if jf.UsesDirectCatalogExecution() && !hasColumnarDep {
-		cursor, err = jf.RunInto(&c.exec, query.FromFileDatabase(c.joinSnapshot, jf.Collection()), args)
+		cursor, err = jf.RunInto(&c.exec, query.FromFileDatabase(c.joinSnapshot, jf.Table()), args)
 	} else {
 		var src query.Source
-		src, err = c.materializeDurableJoinSource(ctx, &c.joinSnapshot, jf.Collection(), deps)
+		src, err = c.materializeDurableJoinSource(ctx, &c.joinSnapshot, jf.Table(), deps)
 		if err == nil {
 			cursor, err = jf.RunInto(&c.exec, src, args)
 		}
@@ -4098,7 +4098,7 @@ func (c *conn) updateFromJoinLockedReturning(
 	if t.collection == nil || len(seeds) == 0 {
 		return result{affected: int64(len(seeds))}, nil
 	}
-	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, seeds); handled {
+	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Table(), t, seeds); handled {
 		if fkErr != nil {
 			return nil, fkErr
 		}
@@ -4108,8 +4108,8 @@ func (c *conn) updateFromJoinLockedReturning(
 	mutationErr := putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, mutationErr) {
 		t.conflicts.recordSeeds(seeds)
-		c.db.hnswOnPutSeedsLocked(statement.Collection(), t, seeds)
-		c.db.sidecarsOnPutSeedsLocked(statement.Collection(), t, seeds)
+		c.db.hnswOnPutSeedsLocked(statement.Table(), t, seeds)
+		c.db.sidecarsOnPutSeedsLocked(statement.Table(), t, seeds)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -4135,7 +4135,7 @@ func (c *conn) matchingKeysLocked(
 		return c.matchKeys, nil
 	}
 	budget := mutationMatchBudget{
-		table:        statement.Collection(),
+		table:        statement.Table(),
 		maxDocuments: limits.MaxBatchDocuments,
 		maxBytes:     limits.MaxBatchBytes,
 		valueBytes:   valueBytes,
@@ -4180,7 +4180,7 @@ func (c *conn) matchingKeysLocked(
 			}
 			var found bool
 			if t.isColumnar() {
-				found, err = hasColumnarKeyInCollection(t.collection, byteview.Bytes(key))
+				found, err = hasColumnarKeyInTable(t.collection, byteview.Bytes(key))
 			} else {
 				found, err = t.collection.ContainsKey(byteview.Bytes(key))
 			}

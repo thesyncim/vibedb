@@ -25,7 +25,7 @@ Applied at startup by `vibedb-gateway serve`, `vibedb-shard serve-node`, and
 | Plan shares of the bound | page cache 30% and query 35% (reserved); Raft 15% and connections 10% (reported); headroom 10% (never charged) | invariant |
 | Statement reservation quantum | 32 KiB per per-statement budget; shed candidates from 1 MiB | invariant |
 | Shedding | starts when a sample exceeds the bound, stops when one falls below 15/16 of it; cancels the largest running statements holding at least 1 MiB until the live query charge is at most half its value at the trip (and at most half the share) | invariant |
-| Collection resident minimum | the smallest budget with the same transaction geometry as the preferred one: about 17 MiB for RF3 replicated-apply system and capture collections (opaque values, no primary overlay); the full 64 MiB for collections with a primary overlay, whose dirty window is sized from the whole budget; always granted, even past the page-cache share | derived |
+| Table resident minimum | the smallest budget with the same transaction geometry as the preferred one: about 17 MiB for RF3 replicated-apply system and capture tables (opaque values, no primary overlay); the full 64 MiB for tables with a primary overlay, whose dirty window is sized from the whole budget; always granted, even past the page-cache share | derived |
 | Go soft memory limit | with a plan: the bound minus the page-cache share; with the watermark disabled: 80% of the cgroup limit; only when `GOMEMLIMIT` is unset | default |
 | Free-disk watermark (`-min-free-disk-bytes`) | `0` (disabled) | default |
 | File-descriptor reserve beyond listener caps | 1,024 | invariant |
@@ -51,23 +51,23 @@ shard SQL read reserves from the query share as its result, heap-work, aggregate
 join-pair budgets grow, before the storage grows (join pair addresses are
 charged when committed). A statement whose next quantum does not fit fails
 with SQLSTATE `53200` (out_of_memory); it is not retried on a larger tier.
-Each durable collection's resident budget (64 MiB by default) is granted from
+Each durable table's resident budget (64 MiB by default) is granted from
 the page-cache share when it opens: with less left it gets the largest budget
 down to its minimum, the smallest budget whose transaction geometry (page and
 byte bounds, overlay window, buffer count) equals the preferred budget's, so a
 smaller grant shrinks only the read cache and never changes which
-transactions the collection accepts. The minimum is always granted, so
-opening a collection never fails on the share; a minimum granted past the
+transactions the table accepts. The minimum is always granted, so
+opening a table never fails on the share; a minimum granted past the
 share is counted in `vibedb_memory_page_cache_grants_over_share_bytes` (granted
 arena capacity, not memory in use) and a log line naming the bound that would
-cover it. Grants are fixed while a collection is open: a collection opened
-after the share is full gets its minimum even while earlier collections keep
+cover it. Grants are fixed while a table is open: a table opened
+after the share is full gets its minimum even while earlier tables keep
 their full budget. The arenas are anonymous mappings made resident only as
-pages are cached, so a grant is an upper bound on a collection's resident
-cache, not its current use. Because a collection with a primary overlay (every
+pages are cached, so a grant is an upper bound on a table's resident
+cache, not its current use. Because a table with a primary overlay (every
 default SQL table) has a minimum equal to its full 64 MiB budget, the
 page-cache share today is a reporting upper bound for SQL tables, not a
-reservation: only RF3 system and capture collections shrink to fit it.
+reservation: only RF3 system and capture tables shrink to fit it.
 Follow-up: charge resident frames at first use and rebalance grants. When a memory
 sample crosses the bound, shedding starts and stays on until a sample falls
 below 15/16 of the bound. While it is on, each sample cancels running
@@ -93,14 +93,14 @@ killer and `EMFILE` remain the hard ceilings.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
-| Collection name / key / document | 120 B / 256 B / 4 MiB | hard / default / default |
+| Table name / key / document | 120 B / 256 B / 4 MiB | hard / default / default |
 | Heap chunk size | 64 docs | hard |
-| Single-collection Tx batch | 64 docs / 16,793,600 B | default |
-| Multi-collection Tx | 16 collections / 256 docs / 67,174,400 B | default |
-| Exact serializable read tracking | 4,096 keys & 1 MiB (then coarse); 128 collections | threshold / hard |
-| Conflict history per collection | 4,096 written keys | hard |
+| Single-table Tx batch | 64 docs / 16,793,600 B | default |
+| Multi-table Tx | 16 tables / 256 docs / 67,174,400 B | default |
+| Exact serializable read tracking | 4,096 keys & 1 MiB (then coarse); 128 tables | threshold / hard |
+| Conflict history per table | 4,096 written keys | hard |
 | Exact scalar / composite index width | 8 paths (`store.MaxIndexColumns`, `PageCatalogMaxIndexColumns`) | hard |
-| Tin full-text indexes | 1 path/index; 64 declarations/collection; 4 cached generations; parallel ≥32,768 docs (≤8 segments) | hard / threshold |
+| Tin full-text indexes | 1 path/index; 64 declarations/table; 4 cached generations; parallel ≥32,768 docs (≤8 segments) | hard / threshold |
 
 ## Query, SQL, and `pgwire`
 
@@ -152,7 +152,7 @@ killer and `EMFILE` remain the hard ceilings.
 | Exactly-once sessions per group (`max_sessions` in the RF3 apply profile) | 128 in the dev cluster (max 1,048,576); with that many sessions a group refuses a new session Open before Raft until a session is released or reclaimed, or until the leader's next-stamp estimate reaches the earliest execution-session lapse deadline (the Open is then proposed and reclaims that session at apply); a gateway opens its pin session again on its next renewal or recovery attempt | default |
 | Exactly-once client identities per group | no bound beyond live sessions: an identity's authority binding (the class it is bound to) is deleted with its session's release or reclaim, so released identities leave nothing; while its session lives, the identity cannot open a session of another class | invariant |
 | Execution pins held per ledger-home group | 1,048,576 (`MaxActiveExecutionPins`); a pin record exists from its request's acquisition to the terminal entry that releases it, so this bounds the requests holding a pin at once on one group. An Acquire over it is refused before Raft as an admission bound, never as a conflict. A call with a deadline retries it and the Acquire applies once a request finishes; if the deadline ends first, the call returns unresolved with the bound as its cause. A call without a deadline, and a recovery attempt, return the bound after the one refused proposal. Either way the request stays Sealed for a later attempt or recovery. Request-ledger capacity is a separate, configured limit: a Create the ledger cannot reserve is refused with its own ledger-capacity result | invariant |
-| Execution-pin session lifetime | until its pin is released or taken over when it holds the pin; otherwise 120 s after its Open on the ledger-home group's commit clock, after which the next accepted session Open reclaims it (a refused Open reclaims nothing) (up to 2 per Open, as many as the minimum hidden-collection profile for the retry window holds after the Open's own rows, at least 1 full-ring session; never more on a replica with larger local limits) | invariant |
+| Execution-pin session lifetime | until its pin is released or taken over when it holds the pin; otherwise 120 s after its Open on the ledger-home group's commit clock, after which the next accepted session Open reclaims it (a refused Open reclaims nothing) (up to 2 per Open, as many as the minimum hidden-table profile for the retry window holds after the Open's own rows, at least 1 full-ring session; never more on a replica with larger local limits) | invariant |
 | Execution pins per pin session | 1; a session that holds a pin is refused (index conflict) when it commands any pin that does not name it as holder | invariant |
 | Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |

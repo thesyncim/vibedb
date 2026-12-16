@@ -86,11 +86,11 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = childDatabase.Close() })
-	childCollection, err := childDatabase.CreateCollection("child", durable.Options{MaxBatchDocuments: 4})
+	childTable, err := childDatabase.CreateTable("child", durable.Options{MaxBatchDocuments: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := rangesplit.NewChildStage(plan.partitioner, artifacts.Children[1], childCollection, nil)
+	stage, err := rangesplit.NewChildStage(plan.partitioner, artifacts.Children[1], childTable, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

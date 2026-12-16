@@ -58,7 +58,7 @@ func (w *foldPlacementWorkload) row(first uint64, second uint32) foldPlacementRo
 	return foldPlacementRow{key: key, value: foldPlacementValue(w.rng, key)}
 }
 
-func (w *foldPlacementWorkload) put(t *testing.T, coll *Collection, rows []foldPlacementRow) {
+func (w *foldPlacementWorkload) put(t *testing.T, coll *Table, rows []foldPlacementRow) {
 	t.Helper()
 	for start := 0; start < len(rows); start += coll.options.MaxBatchDocuments {
 		end := min(start+coll.options.MaxBatchDocuments, len(rows))
@@ -78,7 +78,7 @@ func (w *foldPlacementWorkload) put(t *testing.T, coll *Collection, rows []foldP
 
 // load writes the scattered ascending runs, makes them durable, then sweeps one
 // new key into each of w.sweep evenly spaced leaves without a checkpoint.
-func (w *foldPlacementWorkload) load(t *testing.T, coll *Collection) {
+func (w *foldPlacementWorkload) load(t *testing.T, coll *Table) {
 	t.Helper()
 	w.rng = rand.New(rand.NewPCG(1, 2))
 	const runLength = 200
@@ -107,7 +107,7 @@ func (w *foldPlacementWorkload) load(t *testing.T, coll *Collection) {
 // split inserts runs into one leaf until it splits. A structural split folds
 // the buffered window before it rebuilds the tablet, which is where the
 // reported bulk load failed.
-func (w *foldPlacementWorkload) split(t *testing.T, coll *Collection) {
+func (w *foldPlacementWorkload) split(t *testing.T, coll *Table) {
 	t.Helper()
 	before := coll.Stats().PrimaryLeafSplits
 	rows := make([]foldPlacementRow, 0, 330)
@@ -120,7 +120,7 @@ func (w *foldPlacementWorkload) split(t *testing.T, coll *Collection) {
 	}
 }
 
-func (w *foldPlacementWorkload) verify(t *testing.T, coll *Collection) {
+func (w *foldPlacementWorkload) verify(t *testing.T, coll *Table) {
 	t.Helper()
 	if got := coll.Len(); got != uint64(len(w.written)) {
 		t.Fatalf("Len = %d, want %d", got, len(w.written))

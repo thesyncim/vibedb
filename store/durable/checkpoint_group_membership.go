@@ -64,7 +64,7 @@ type checkpointMembershipCertificate struct {
 	target         [sha256.Size]byte
 	authorization  [sha256.Size]byte
 	// prepared remains the original Raft-command witness after the exact
-	// committed control entry advances the shared source collections once.
+	// committed control entry advances the shared source tables once.
 	prepared      CheckpointMembershipWitness
 	commandDigest [sha256.Size]byte
 	members       []checkpointMembershipMember
@@ -109,13 +109,13 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 
 // PrepareMembershipTransition durably stages one exact replacement membership
 // from the current fully folded cut. authorization must be the caller's
-// authenticated catalog-rollout digest. The target collections are borrowed;
+// authenticated catalog-rollout digest. The target tables are borrowed;
 // they remain non-serving and outside the CheckpointGroup after this returns.
 //
 // The cold path performs one checkpoint as needed, an empty marker rollover,
 // and one transition-file fsync. Retry of the same target is device-silent.
 func (g *CheckpointGroup) PrepareMembershipTransition(
-	target []NamedCollection,
+	target []NamedTable,
 	authorization [sha256.Size]byte,
 ) (CheckpointMembershipWitness, error) {
 	if g == nil || authorization == ([sha256.Size]byte{}) {
@@ -153,7 +153,7 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 		return g.certificateLocked()
 	}
 	order := checkpointMembershipLockOrder(ordered)
-	lockCheckpointMembershipCollections(order)
+	lockCheckpointMembershipTables(order)
 	fast, fastErr := buildCheckpointMembershipCertificate(
 		g, currentCert(), ordered, authorization,
 	)
@@ -161,14 +161,14 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 		if prior, openErr := openCheckpointMembershipCertificate(g.log); openErr == nil &&
 			prior.source == fast.source && prior.target == fast.target &&
 			prior.authorization == fast.authorization {
-			unlockCheckpointMembershipCollections(order)
+			unlockCheckpointMembershipTables(order)
 			if err := g.ensureMembershipDurableLocked(prior); err != nil {
 				return CheckpointMembershipWitness{}, err
 			}
 			return checkpointMembershipWitness(prior), nil
 		}
 	}
-	unlockCheckpointMembershipCollections(order)
+	unlockCheckpointMembershipTables(order)
 	if g.walBacked {
 		if err := g.checkpointWALBackedLocked(); err != nil {
 			return CheckpointMembershipWitness{}, err
@@ -183,8 +183,8 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 			return CheckpointMembershipWitness{}, err
 		}
 	}
-	lockCheckpointMembershipCollections(order)
-	defer unlockCheckpointMembershipCollections(order)
+	lockCheckpointMembershipTables(order)
+	defer unlockCheckpointMembershipTables(order)
 	cert := currentCert()
 	record, err := buildCheckpointMembershipCertificate(g, cert, ordered, authorization)
 	if err != nil {
@@ -198,22 +198,22 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	return witness, nil
 }
 
-func checkpointMembershipLockOrder(members []checkpointGroupMember) []*Collection {
-	order := make([]*Collection, len(members))
+func checkpointMembershipLockOrder(members []checkpointGroupMember) []*Table {
+	order := make([]*Table, len(members))
 	for i := range members {
 		order[i] = members[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	return order
 }
 
-func lockCheckpointMembershipCollections(order []*Collection) {
+func lockCheckpointMembershipTables(order []*Table) {
 	for _, collection := range order {
 		collection.writer.Lock()
 	}
 }
 
-func unlockCheckpointMembershipCollections(order []*Collection) {
+func unlockCheckpointMembershipTables(order []*Table) {
 	for i := len(order) - 1; i >= 0; i-- {
 		order[i].writer.Unlock()
 	}
@@ -311,7 +311,7 @@ func checkpointMembershipTargetDigest(members []checkpointMembershipMember) [sha
 	return out
 }
 
-func checkpointMembershipMembersFromCollections(
+func checkpointMembershipMembersFromTables(
 	members []checkpointGroupMember,
 ) ([]checkpointMembershipMember, error) {
 	target := make([]checkpointMembershipMember, len(members))
@@ -348,7 +348,7 @@ func selectCheckpointMembershipForRecovery(
 		record.source != checkpointMembershipSourceDigest(source) {
 		return checkpointGroupCertificate{}, errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	target, err := checkpointMembershipMembersFromCollections(members)
+	target, err := checkpointMembershipMembersFromTables(members)
 	if err != nil || record.target != checkpointMembershipTargetDigest(target) ||
 		!slices.EqualFunc(record.members, target, func(a, b checkpointMembershipMember) bool {
 			return a == b
@@ -408,7 +408,7 @@ func validateSelectedCheckpointMembership(
 		record.markerID != selected.markerID {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	target, err := checkpointMembershipMembersFromCollections(members)
+	target, err := checkpointMembershipMembersFromTables(members)
 	// The checkpoint has already selected this exact membership. Ordinary
 	// target writes may advance its generations and applied cut; they cannot
 	// substitute a different member/path. The source-to-target selection above

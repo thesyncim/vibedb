@@ -7,8 +7,8 @@ import (
 	"errors"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -39,7 +39,7 @@ type nativeDataWireRequest struct {
 	Operation   nativeDataOperation
 	Consistency nativeDataConsistency
 	Table       []byte
-	TableStore  [collectionname.MaxNameBytes * 6]byte
+	TableStore  [tablename.MaxNameBytes * 6]byte
 	Document    []byte
 	Key         [replication.MaxMutationKeyBytes]byte
 	KeyBytes    uint32
@@ -124,10 +124,10 @@ func (request *nativeDataWireRequest) UnmarshalVibeJSON(
 			return cursor, errInvalidNativeDataRequest
 		}
 	}
-	if len(request.Table) == 0 || len(request.Table) > collectionname.MaxNameBytes {
+	if len(request.Table) == 0 || len(request.Table) > tablename.MaxNameBytes {
 		return cursor, errInvalidNativeDataRequest
 	}
-	var canonicalTable [collectionname.MaxNameBytes*6 + 2]byte
+	var canonicalTable [tablename.MaxNameBytes*6 + 2]byte
 	canonical := appendNativeCanonicalString(canonicalTable[:0], request.Table)
 	if !bytes.Equal(canonical, tableValue.Bytes()) {
 		return cursor, errInvalidNativeDataRequest

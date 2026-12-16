@@ -33,7 +33,7 @@ type primaryTailSplitStage struct {
 	updatedRef             storeio.PageRef
 }
 
-func (c *Collection) ensurePrimaryBatchConditionalJournalRoomNoCheckpoint(
+func (c *Table) ensurePrimaryBatchConditionalJournalRoomNoCheckpoint(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
 	if c.journalReplaying || !c.journalEnabled() || c.journalBypassed() {
@@ -170,7 +170,7 @@ func primaryTailLineageMetadataCharge(lineage *primaryTailSplitLineage) (uint64,
 	return charge, true
 }
 
-func (c *Collection) refreshPrimaryTailSplitChargeLocked() {
+func (c *Table) refreshPrimaryTailSplitChargeLocked() {
 	current := c.primaryTailRetiredRouterBytes.Load()
 	if c.primaryTailSplit != nil {
 		var ok bool
@@ -198,7 +198,7 @@ func (c *Collection) refreshPrimaryTailSplitChargeLocked() {
 	c.recordPrimaryTailSplitPeak(peak)
 }
 
-func (c *Collection) recordPrimaryTailSplitPeak(value uint64) {
+func (c *Table) recordPrimaryTailSplitPeak(value uint64) {
 	for current := c.primaryTailPeakChargeBytes.Load(); value > current; {
 		if c.primaryTailPeakChargeBytes.CompareAndSwap(current, value) {
 			return
@@ -210,7 +210,7 @@ func (c *Collection) recordPrimaryTailSplitPeak(value uint64) {
 // recordPrimaryTailAdmissionPeak records the pre-admission dirty arena plus
 // the complete transient reservation and retained router-history charge. The
 // cache accessor is O(1), so this remains independent of cache size.
-func (c *Collection) recordPrimaryTailAdmissionPeak(reservation uint64) bool {
+func (c *Table) recordPrimaryTailAdmissionPeak(reservation uint64) bool {
 	if c == nil || c.cache == nil {
 		return false
 	}
@@ -230,7 +230,7 @@ func (c *Collection) recordPrimaryTailAdmissionPeak(reservation uint64) bool {
 	return true
 }
 
-func (c *Collection) primaryTailSplitAdmissionCharge(
+func (c *Table) primaryTailSplitAdmissionCharge(
 	lineage *primaryTailSplitLineage, routerUpperBound uint64,
 ) (uint64, bool) {
 	var charge uint64
@@ -305,7 +305,7 @@ func (c *Collection) primaryTailSplitAdmissionCharge(
 // final lineage, not only the most recent replacement. Each descendant can
 // require a maximum-sized leaf. The six metadata extents use their actual page
 // kinds; free-log pages use PageSize.
-func (c *Collection) primaryTailFoldResourceCharge(leaves int) (uint64, bool) {
+func (c *Table) primaryTailFoldResourceCharge(leaves int) (uint64, bool) {
 	if c == nil || leaves < 2 || leaves > storeio.TabletLocalIdentityLocalCount {
 		return 0, false
 	}
@@ -356,7 +356,7 @@ func (c *Collection) primaryTailFoldResourceCharge(leaves int) (uint64, bool) {
 // page mix into the page cache's resident classes. Persisted routing extents
 // have fixed widths which may exceed MaxPageSize; cache admission follows its
 // own configured class geometry instead.
-func (c *Collection) primaryTailFoldResidentResourceCharge(leaves int) (uint64, bool) {
+func (c *Table) primaryTailFoldResidentResourceCharge(leaves int) (uint64, bool) {
 	if c == nil || leaves < 2 {
 		return 0, false
 	}
@@ -389,7 +389,7 @@ func (c *Collection) primaryTailFoldResidentResourceCharge(leaves int) (uint64, 
 	return charge, true
 }
 
-func (c *Collection) primaryTailBatchReservationBytes(extra uint64) (uint64, bool) {
+func (c *Table) primaryTailBatchReservationBytes(extra uint64) (uint64, bool) {
 	total, ok := primaryTailAddCharge(extra, c.batchPrimaryOverflowDirty)
 	if !ok {
 		return 0, false
@@ -409,7 +409,7 @@ func (c *Collection) primaryTailBatchReservationBytes(extra uint64) (uint64, boo
 	return total, true
 }
 
-func (c *Collection) primaryTailBatchBaseRows(
+func (c *Table) primaryTailBatchBaseRows(
 	state *fileStoreState, leaf *primaryBatchLeaf,
 ) ([]storeio.CommonPrimaryLeafRecord, storeio.PageLease, error) {
 	if state == nil || leaf == nil {
@@ -451,7 +451,7 @@ func (c *Collection) primaryTailBatchBaseRows(
 	return rows, lease, nil
 }
 
-func (c *Collection) validatePrimaryTailAppendOnly(
+func (c *Table) validatePrimaryTailAppendOnly(
 	leaf *primaryBatchLeaf, baseRows []storeio.CommonPrimaryLeafRecord,
 ) error {
 	if leaf == nil || len(baseRows) == 0 {
@@ -473,7 +473,7 @@ func (c *Collection) validatePrimaryTailAppendOnly(
 	return nil
 }
 
-func (c *Collection) preparePrimaryTailBatchUpdateLocked(
+func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	state *fileStoreState, generation uint64,
 ) (stagedPrimaryBatch, error) {
 	if !c.primaryTailBatchCandidate(state, true) ||
@@ -565,7 +565,7 @@ func lineagePointer(lineage primaryTailSplitLineage) *primaryTailSplitLineage {
 	return &lineage
 }
 
-func (c *Collection) preparePrimaryTailBatchSplitLocked(
+func (c *Table) preparePrimaryTailBatchSplitLocked(
 	state *fileStoreState, generation uint64,
 ) (stagedPrimaryBatch, error) {
 	if !c.primaryTailBatchCandidate(state, true) ||
@@ -1095,7 +1095,7 @@ func (c *Collection) preparePrimaryTailBatchSplitLocked(
 // state after its batch marker has committed. The new router, representative
 // physical parent, and file root move together under the reader fence; no
 // failure is possible after entering this method.
-func (c *Collection) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
+func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 	stage := staged.tailSplit
 	state := staged.state
 	if stage == nil || stage.nextLineage == nil || state == nil {
@@ -1156,7 +1156,7 @@ func (c *Collection) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) 
 	c.endReaderFence()
 }
 
-func (c *Collection) primaryTailSplitLeafIndex(bucket storeio.BucketID) int {
+func (c *Table) primaryTailSplitLeafIndex(bucket storeio.BucketID) int {
 	if c == nil || c.primaryTailSplit == nil {
 		return -1
 	}
@@ -1176,7 +1176,7 @@ func (c *Collection) primaryTailSplitLeafIndex(bucket storeio.BucketID) int {
 // append lane qualification after planPrimaryBatch has grouped mutations.
 // Whether each key is strictly beyond the source image's maximum is checked
 // while its source lease is held in buildPrimaryBatchLeaf/prepare helpers.
-func (c *Collection) primaryTailBatchCandidate(
+func (c *Table) primaryTailBatchCandidate(
 	state *fileStoreState, conditional bool,
 ) bool {
 	if c == nil || state == nil || !conditional || c.journalReplaying ||

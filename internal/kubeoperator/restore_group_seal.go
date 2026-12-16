@@ -85,7 +85,7 @@ func recoverSealedRestoreGroup(ctx context.Context, config RestoreGroupConfig, t
 		return RestoreGroupResult{}, true, errors.Join(ErrBootstrap, err)
 	}
 	factory := restoreReplicaFactory{root: config.Root, template: template, templateDigest: config.Operation.TargetCatalogDigest}
-	if !factory.manifestMatchesTemplate(source) || string(source.UserCollection) != template.BaseTable ||
+	if !factory.manifestMatchesTemplate(source) || string(source.UserTable) != template.BaseTable ||
 		seal.Witness.ArtifactManifest != source.Digest || template.projection == nil && seal.Witness.SanitizedImageDigest != importedImage ||
 		seal.Witness.SnapshotIndex != cut.SnapshotIndex || seal.Witness.SnapshotTerm != cut.SnapshotTerm ||
 		seal.Witness.TargetGroup != restoreEncodedTargetGroup(config.Operation, config.Ordinal) {

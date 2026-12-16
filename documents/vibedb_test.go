@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	vibedb "github.com/thesyncim/vibedb/documents"
-	"github.com/thesyncim/vibedb/internal/collectionname"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -33,9 +33,9 @@ func TestMemoryProfileCRUDAndLifecycle(t *testing.T) {
 		t.Fatalf("Memory Open touched path: %v", err)
 	}
 
-	users := db.Collection("users")
-	if users != db.Collection("users") {
-		t.Fatal("Collection did not return a stable handle")
+	users := db.Table("users")
+	if users != db.Table("users") {
+		t.Fatal("Table did not return a stable handle")
 	}
 	if users.Name() != "users" {
 		t.Fatalf("Name = %q", users.Name())
@@ -85,7 +85,7 @@ func TestMemoryProfileCRUDAndLifecycle(t *testing.T) {
 	if deleted, err := users.Delete("user:1"); err != nil || deleted {
 		t.Fatalf("missing Delete = deleted %v, err %v", deleted, err)
 	}
-	if err := users.Close(); !errors.Is(err, vibedb.ErrManagedCollection) {
+	if err := users.Close(); !errors.Is(err, vibedb.ErrManagedTable) {
 		t.Fatalf("managed Close error = %v", err)
 	}
 	if err := db.Close(); err != nil {
@@ -113,7 +113,7 @@ func TestOwnedDatabasePersistsDefaultAndBufferedProfiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			users := db.Collection("users")
+			users := db.Table("users")
 			if _, err := users.Put("user:1", []byte(`{"name":"Ada"}`)); err != nil {
 				t.Fatal(err)
 			}
@@ -143,7 +143,7 @@ func TestOwnedDatabasePersistsDefaultAndBufferedProfiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			value, ok, err := reopened.Collection("users").Get("user:1")
+			value, ok, err := reopened.Table("users").Get("user:1")
 			if err != nil || !ok || string(value) != `{"name":"Ada"}` {
 				t.Fatalf("reopened Get = %q,%v,%v", value, ok, err)
 			}
@@ -165,7 +165,7 @@ func TestProfilesReturnOneCanonicalJSONForm(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			values := db.Collection("values")
+			values := db.Table("values")
 			if _, err := values.Put("k", input); err != nil {
 				t.Fatal(err)
 			}
@@ -210,7 +210,7 @@ func TestOpenFileBorrowsDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := file.Stat(); err != nil {
-		t.Fatalf("OpenFile collection closed caller descriptor: %v", err)
+		t.Fatalf("OpenFile table closed caller descriptor: %v", err)
 	}
 
 	reopened, err := vibedb.OpenFile(file, vibedb.AdvancedOptions{})
@@ -230,11 +230,11 @@ func TestOpenFileBorrowsDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer invalid.Close()
-	if _, err := invalid.WriteString("not a vibedb collection"); err != nil {
+	if _, err := invalid.WriteString("not a vibedb table"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := vibedb.OpenFile(invalid, vibedb.AdvancedOptions{}); err == nil {
-		t.Fatal("OpenFile accepted an invalid collection")
+		t.Fatal("OpenFile accepted an invalid table")
 	}
 	if _, err := invalid.Stat(); err != nil {
 		t.Fatalf("failed OpenFile closed caller descriptor: %v", err)
@@ -320,7 +320,7 @@ func TestOpenFileRejectsUnstableNamesBeforeMutation(t *testing.T) {
 }
 
 func TestOpenFileRejectsPrimaryWithoutPortableJournalSuffixSpace(t *testing.T) {
-	baseBytes := collectionname.MaxComponentBytes - len(collectionname.JournalSuffix) + 1
+	baseBytes := tablename.MaxComponentBytes - len(tablename.JournalSuffix) + 1
 	path := filepath.Join(t.TempDir(), strings.Repeat("p", baseBytes))
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
 	if err != nil {
@@ -374,7 +374,7 @@ func TestOpenFileRejectsSymlinkPrimaryBeforeMutation(t *testing.T) {
 	if info.Size() != 0 {
 		t.Fatalf("OpenFile mutated symlink referent to %d bytes before rejection", info.Size())
 	}
-	for _, journal := range []string{link + collectionname.JournalSuffix, target + collectionname.JournalSuffix} {
+	for _, journal := range []string{link + tablename.JournalSuffix, target + tablename.JournalSuffix} {
 		if _, err := os.Lstat(journal); !os.IsNotExist(err) {
 			t.Fatalf("OpenFile created journal %q through a symlink path: %v", journal, err)
 		}
@@ -399,7 +399,7 @@ func TestZeroOptionReopenUsesPersistedAdmissionBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Collection("docs").Put("seed", []byte(`null`)); err != nil {
+		if _, err := db.Table("docs").Put("seed", []byte(`null`)); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.Close(); err != nil {
@@ -411,7 +411,7 @@ func TestZeroOptionReopenUsesPersistedAdmissionBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer reopened.Close()
-		collection := reopened.Collection("docs")
+		collection := reopened.Table("docs")
 		if _, err := collection.Put(longKey, largeDocument); err != nil {
 			t.Fatalf("zero-option reopened Put within persisted bounds: %v", err)
 		}
@@ -422,7 +422,7 @@ func TestZeroOptionReopenUsesPersistedAdmissionBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.Collection("docs").Put(longKey, largeDocument); err != nil {
+		if _, err = tx.Table("docs").Put(longKey, largeDocument); err != nil {
 			t.Fatalf("transactional Put within persisted bounds: %v", err)
 		}
 		if err = tx.Commit(); err != nil {
@@ -432,7 +432,7 @@ func TestZeroOptionReopenUsesPersistedAdmissionBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.Collection("docs").Put(tooLongKey, []byte(`null`)); !errors.Is(err, vibedb.ErrKeyTooLarge) {
+		if _, err = tx.Table("docs").Put(tooLongKey, []byte(`null`)); !errors.Is(err, vibedb.ErrKeyTooLarge) {
 			t.Fatalf("transactional Put beyond persisted key bound: %v", err)
 		}
 		if err = tx.Rollback(); err != nil {
@@ -478,7 +478,7 @@ func TestZeroOptionReopenUsesPersistedAdmissionBounds(t *testing.T) {
 	})
 }
 
-func TestConcurrentLazyCollectionResolution(t *testing.T) {
+func TestConcurrentLazyTableResolution(t *testing.T) {
 	db, err := vibedb.Open(
 		filepath.Join(t.TempDir(), "concurrent.vdb"),
 		vibedb.WithDurability(vibedb.Buffered),
@@ -487,7 +487,7 @@ func TestConcurrentLazyCollectionResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	users := db.Collection("users")
+	users := db.Table("users")
 	const writers = 16
 	start := make(chan struct{})
 	errs := make(chan error, writers)
@@ -527,7 +527,7 @@ func TestMetricsRemainCoherentDuringConcurrentPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collection := db.Collection("events")
+	collection := db.Table("events")
 	if _, err := collection.Put("seed", []byte(`null`)); err != nil {
 		t.Fatal(err)
 	}
@@ -599,12 +599,12 @@ func TestBufferedFacadeTracksPackedZeroAllocationPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collection := db.Collection("events")
+	collection := db.Table("events")
 	document := []byte(`{"ok":true}`)
 	if created, err := collection.Put("seed", document); err != nil || !created {
 		t.Fatalf("seed Put = %v,%v", created, err)
 	}
-	// Keep the leaf non-empty while seed churns. Deleting the collection's final
+	// Keep the leaf non-empty while seed churns. Deleting the table's final
 	// row is deliberately structural and outside the packed point-mutation lane.
 	if created, err := collection.Put("anchor", document); err != nil || !created {
 		t.Fatalf("anchor Put = %v,%v", created, err)
@@ -652,7 +652,7 @@ func TestMemoryMetricsRemainCoherentDuringConcurrentPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collection := db.Collection("events")
+	collection := db.Table("events")
 	const mutations = 10_000
 	done := make(chan struct{})
 	errResult := make(chan error, 1)
@@ -702,7 +702,7 @@ func TestRangePreservesCallbackErrorsAcrossProfiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			collection := db.Collection("docs")
+			collection := db.Table("docs")
 			if _, err := collection.Put("k", []byte(`null`)); err != nil {
 				t.Fatal(err)
 			}
@@ -746,7 +746,7 @@ func TestIndexedQuerySessionsAreEquivalentAcrossProfiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			collection := db.Collection("users")
+			collection := db.Table("users")
 			for key, document := range map[string]string{
 				"1": `{"name":"Ada","status":"active"}`,
 				"2": `{"name":"Grace","status":"inactive"}`,
@@ -812,7 +812,7 @@ func TestOperationsRaceDatabaseCloseSafely(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := db.Collection("users")
+	users := db.Table("users")
 	if _, err := users.Put("hot", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -870,7 +870,7 @@ func TestResolvedAppendDoesNotAllocate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	users := db.Collection("users")
+	users := db.Table("users")
 	if _, err := users.Put("user:1", []byte(`{"active":true}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -945,7 +945,7 @@ func TestFacadeRejectsIncompatibleOptionsBeforeFilesystemAccess(t *testing.T) {
 	}
 }
 
-func TestConfiguredFileModeAppliesToLazyCollectionCreation(t *testing.T) {
+func TestConfiguredFileModeAppliesToLazyTableCreation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -958,21 +958,21 @@ func TestConfiguredFileModeAppliesToLazyCollectionCreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Collection("users").Put("k", []byte(`{"name":"Ada"}`)); err != nil {
+	if _, err := db.Table("users").Put("k", []byte(`{"name":"Ada"}`)); err != nil {
 		t.Fatal(err)
 	}
-	filename, ok := collectionname.Encode("users")
+	filename, ok := tablename.Encode("users")
 	if !ok {
-		t.Fatal("test collection name did not encode")
+		t.Fatal("test table name did not encode")
 	}
 	info, err := os.Stat(filepath.Join(path, filename))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := info.Mode().Perm(); got != 0o700 {
-		t.Fatalf("collection mode = %#o, want %#o", got, os.FileMode(0o700))
+		t.Fatalf("table mode = %#o, want %#o", got, os.FileMode(0o700))
 	}
-	journalInfo, err := os.Stat(filepath.Join(path, filename+collectionname.JournalSuffix))
+	journalInfo, err := os.Stat(filepath.Join(path, filename+tablename.JournalSuffix))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -981,7 +981,7 @@ func TestConfiguredFileModeAppliesToLazyCollectionCreation(t *testing.T) {
 	}
 }
 
-func TestOpenDefensivelyClonesSkipIndexesForLazyCollections(t *testing.T) {
+func TestOpenDefensivelyClonesSkipIndexesForLazyTables(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "skip-index-options.vdb")
 	skipIndexes := []string{"/score"}
 	db, err := vibedb.Open(path, vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{
@@ -994,14 +994,14 @@ func TestOpenDefensivelyClonesSkipIndexesForLazyCollections(t *testing.T) {
 	defer db.Close()
 
 	// Open owns a frozen copy of caller configuration. Mutating the source
-	// before the first lazy collection is materialized must not alter it.
+	// before the first lazy table is materialized must not alter it.
 	skipIndexes[0] = "not-an-rfc6901-pointer"
-	if _, err = db.Collection("scores").Put("one", []byte(`{"score":1}`)); err != nil {
+	if _, err = db.Table("scores").Put("one", []byte(`{"score":1}`)); err != nil {
 		t.Fatalf("lazy Put observed caller mutation: %v", err)
 	}
 }
 
-func TestInvalidLazyMutationsDoNotCreateCollectionFiles(t *testing.T) {
+func TestInvalidLazyMutationsDoNotCreateTableFiles(t *testing.T) {
 	t.Run("bounds and JSON", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "invalid-put.vdb")
 		db, err := vibedb.Open(path, vibedb.WithDurability(vibedb.Buffered))
@@ -1009,7 +1009,7 @@ func TestInvalidLazyMutationsDoNotCreateCollectionFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		users := db.Collection("users")
+		users := db.Table("users")
 		for _, operation := range []func() error{
 			func() error { _, err := users.Put("", []byte(`{}`)); return err },
 			func() error { _, err := users.Put("k", nil); return err },
@@ -1035,13 +1035,13 @@ func TestInvalidLazyMutationsDoNotCreateCollectionFiles(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "invalid-schema.vdb")
 		db, err := vibedb.Open(path, vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{
 			Durability: vibedb.Buffered,
-			Engine:     durable.Options{Collection: store.Options{Schema: schema}},
+			Engine:     durable.Options{Table: store.Options{Schema: schema}},
 		}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if _, err := db.Collection("users").Put("k", []byte(`{"age":42}`)); !errors.Is(err, store.ErrSchemaViolation) {
+		if _, err := db.Table("users").Put("k", []byte(`{"age":42}`)); !errors.Is(err, store.ErrSchemaViolation) {
 			t.Fatalf("schema Put error = %v", err)
 		}
 		assertDirectoryEmpty(t, path)
@@ -1051,7 +1051,7 @@ func TestInvalidLazyMutationsDoNotCreateCollectionFiles(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "invalid-depth.vdb")
 		db, err := vibedb.Open(path, vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{
 			Durability: vibedb.Buffered,
-			Engine: durable.Options{Collection: store.Options{
+			Engine: durable.Options{Table: store.Options{
 				IndexOptions: document.IndexOptions{MaxDepth: 1},
 			}},
 		}))
@@ -1059,11 +1059,11 @@ func TestInvalidLazyMutationsDoNotCreateCollectionFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if _, err := db.Collection("users").Put("k", []byte(`[[]]`)); err == nil {
+		if _, err := db.Table("users").Put("k", []byte(`[[]]`)); err == nil {
 			t.Fatal("Put accepted a document beyond the configured depth")
 		}
 		assertDirectoryEmpty(t, path)
-		users := db.Collection("users")
+		users := db.Table("users")
 		if _, err := users.Put("valid", []byte(`[]`)); err != nil {
 			t.Fatalf("valid first Put: %v", err)
 		}
@@ -1088,7 +1088,7 @@ func TestInvalidLazyMutationsDoNotCreateCollectionFiles(t *testing.T) {
 			{name: "bad_path", paths: []string{"not-a-pointer"}},
 			{name: "duplicate", paths: []string{"/name", "/name"}},
 		} {
-			if err := db.Collection("users"+strconv.Itoa(i)).CreateIndex(
+			if err := db.Table("users"+strconv.Itoa(i)).CreateIndex(
 				definition.name, definition.paths...,
 			); !errors.Is(err, store.ErrIndexDefinition) {
 				t.Fatalf("CreateIndex(%d) error = %v", i, err)
@@ -1127,8 +1127,8 @@ func TestOpenFreezesAdvancedDefinitions(t *testing.T) {
 		vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{
 			Durability: vibedb.Buffered,
 			Engine: durable.Options{
-				Collection: store.Options{Schema: schema},
-				Indexes:    definitions,
+				Table:   store.Options{Schema: schema},
+				Indexes: definitions,
 			},
 		}),
 	)
@@ -1139,7 +1139,7 @@ func TestOpenFreezesAdvancedDefinitions(t *testing.T) {
 	definitions[0].Name = "mutated"
 	definitions[0].Paths[0] = "/mutated"
 	schema.Hash = 0
-	users := db.Collection("users")
+	users := db.Table("users")
 	if _, err := users.Put("k", []byte(`{"name":"Ada"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -1164,7 +1164,7 @@ func TestOpenFreezesSchemaAcrossProfiles(t *testing.T) {
 				filepath.Join(t.TempDir(), "frozen-schema.vdb"),
 				vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{
 					Durability: profile,
-					Engine:     durable.Options{Collection: store.Options{Schema: schema}},
+					Engine:     durable.Options{Table: store.Options{Schema: schema}},
 				}),
 			)
 			if err != nil {
@@ -1172,7 +1172,7 @@ func TestOpenFreezesSchemaAcrossProfiles(t *testing.T) {
 			}
 			defer db.Close()
 			schema.Hash = 0
-			users := db.Collection("users")
+			users := db.Table("users")
 			if _, err := users.Put("valid", []byte(`{"name":"Ada"}`)); err != nil {
 				t.Fatalf("valid Put after caller mutation: %v", err)
 			}
@@ -1183,24 +1183,24 @@ func TestOpenFreezesSchemaAcrossProfiles(t *testing.T) {
 	}
 }
 
-func TestInvalidCollectionNameIsDeferredToOperation(t *testing.T) {
+func TestInvalidTableNameIsDeferredToOperation(t *testing.T) {
 	db, err := vibedb.Open("", vibedb.WithDurability(vibedb.Memory))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	for _, name := range []string{
-		strings.Repeat("x", vibedb.MaxCollectionNameBytes+1),
+		strings.Repeat("x", vibedb.MaxTableNameBytes+1),
 		"nul\x00name",
 	} {
-		invalid := db.Collection(name)
-		if _, err := invalid.Put("k", []byte(`{}`)); !errors.Is(err, vibedb.ErrInvalidCollectionName) {
-			t.Fatalf("Put collection %q error = %v", name, err)
+		invalid := db.Table(name)
+		if _, err := invalid.Put("k", []byte(`{}`)); !errors.Is(err, vibedb.ErrInvalidTableName) {
+			t.Fatalf("Put table %q error = %v", name, err)
 		}
 	}
 }
 
-func TestPortableLogicalCollectionNamesAcrossProfiles(t *testing.T) {
+func TestPortableLogicalTableNamesAcrossProfiles(t *testing.T) {
 	const name = "../CON. /caf\u00e9\\events"
 	for _, profile := range []vibedb.Durability{
 		vibedb.Memory, vibedb.Buffered, vibedb.Durable,
@@ -1213,7 +1213,7 @@ func TestPortableLogicalCollectionNamesAcrossProfiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			collection := db.Collection(name)
+			collection := db.Table(name)
 			if _, err := collection.Put("k", []byte(`{"ok":true}`)); err != nil {
 				t.Fatalf("portable logical name Put: %v", err)
 			}
@@ -1231,7 +1231,7 @@ func Example() {
 	db, _ := vibedb.Open("", vibedb.WithDurability(vibedb.Memory))
 	defer db.Close()
 
-	users := db.Collection("users")
+	users := db.Table("users")
 	_, _ = users.Put("user:1", []byte(`{"name":"Ada"}`))
 	document, found, _ := users.Get("user:1")
 	fmt.Println(found, string(document))

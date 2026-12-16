@@ -44,8 +44,8 @@ type SourceCapture struct {
 }
 
 func NewSourceCapture(config CaptureConfig, target replicatedstate.TransitionCaptureTarget) (*SourceCapture, error) {
-	if !config.valid() || target.Name == "" || target.Collection == nil || !target.Collection.HasOpaqueValues() ||
-		target.Collection.MaxDocumentBytes() < headerBytes || target.Collection.MaxKeyBytes() < 8 || target.Collection.MaxBatchBytes() < headerBytes+8 {
+	if !config.valid() || target.Name == "" || target.Table == nil || !target.Table.HasOpaqueValues() ||
+		target.Table.MaxDocumentBytes() < headerBytes || target.Table.MaxKeyBytes() < 8 || target.Table.MaxBatchBytes() < headerBytes+8 {
 		return nil, ErrCapture
 	}
 	return &SourceCapture{config: config, target: target}, nil
@@ -63,7 +63,7 @@ func (c *SourceCapture) MaxEncodedBytes(b replicatedstate.TransitionCaptureBound
 	}
 	// Existing shards retain their exact provisioning profile. A transition
 	// larger than that profile aborts the build stream, never the source write.
-	return min(size, c.target.Collection.MaxDocumentBytes(), c.target.Collection.MaxBatchBytes()-8), nil
+	return min(size, c.target.Table.MaxDocumentBytes(), c.target.Table.MaxBatchBytes()-8), nil
 }
 
 // RestoreSourceCapture reads the immutable operation header. Begin still has
@@ -71,14 +71,14 @@ func (c *SourceCapture) MaxEncodedBytes(b replicatedstate.TransitionCaptureBound
 // before the owner permits serving. Empty storage is the only absent result;
 // foreign/corrupt records fail closed instead of disabling capture silently.
 func RestoreSourceCapture(target replicatedstate.TransitionCaptureTarget) (*SourceCapture, bool, error) {
-	if target.Collection == nil {
+	if target.Table == nil {
 		return nil, false, ErrCapture
 	}
-	if target.Collection.Len() == 0 {
+	if target.Table.Len() == 0 {
 		return nil, false, nil
 	}
 	var key [8]byte
-	raw, found, err := target.Collection.AppendRaw(nil, key[:])
+	raw, found, err := target.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		return nil, false, errors.Join(err, ErrCapture)
 	}
@@ -130,7 +130,7 @@ func (c *SourceCapture) CursorAt(fence replicatedstate.SnapshotFence) (Cursor, e
 	}
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], p.Applied)
-	raw, found, err := c.target.Collection.AppendRaw(nil, key[:])
+	raw, found, err := c.target.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		return Cursor{}, errors.Join(err, ErrCapture)
 	}
@@ -148,7 +148,7 @@ func (c *SourceCapture) Begin(state replicatedstate.State, publish func(key, val
 	if c.begun {
 		return ErrCapture
 	}
-	if c.target.Collection.Len() == 0 {
+	if c.target.Table.Len() == 0 {
 		if publish == nil || state.Binding.SchemaGeneration != c.config.SchemaGeneration ||
 			replicatedstate.SplitCaptureBindingDigest(state.Binding) != c.config.BindingDigest {
 			return ErrCapture
@@ -176,7 +176,7 @@ func (c *SourceCapture) Begin(state replicatedstate.State, publish func(key, val
 }
 
 func (c *SourceCapture) recover(state replicatedstate.State) (resultErr error) {
-	snapshot, err := c.target.Collection.Snapshot()
+	snapshot, err := c.target.Table.Snapshot()
 	if err != nil {
 		return err
 	}
@@ -260,7 +260,7 @@ func (c *SourceCapture) AppendTransition(dst []byte, t replicatedstate.CapturedT
 	if after.Ownership != before.Ownership || after.Routing != before.Routing || after.Route != before.Route || t.AfterSchemaGeneration != c.config.SchemaGeneration {
 		abort = AbortSourceChanged
 	} else if c.descriptor.Records+1 >= c.config.MaxRecords || uint64(size) > c.config.MaxBytes-c.descriptor.Bytes-entryBytes ||
-		size > c.target.Collection.MaxDocumentBytes() || size > c.target.Collection.MaxBatchBytes()-8 {
+		size > c.target.Table.MaxDocumentBytes() || size > c.target.Table.MaxBatchBytes()-8 {
 		abort = AbortCapacity
 	}
 	count := t.MutationCount()
@@ -372,7 +372,7 @@ func (c *SourceCapture) Next(cursor Cursor, w *CaptureWorkspace) (Entry, bool, e
 	}
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], cursor.Publication.Applied+1)
-	raw, found, err := c.target.Collection.AppendRaw(w.raw[:0], key[:])
+	raw, found, err := c.target.Table.AppendRaw(w.raw[:0], key[:])
 	w.raw = raw
 	if err != nil || !found {
 		return Entry{}, false, errors.Join(err, ErrCapture)

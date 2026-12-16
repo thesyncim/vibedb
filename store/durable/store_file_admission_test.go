@@ -15,13 +15,13 @@ import (
 
 const testAdmissionPageSize = 4096
 
-// TestCollectionRetirementBackpressureRecovers pins the operational contract
+// TestTableRetirementBackpressureRecovers pins the operational contract
 // stated on Options.MaxRetiredExtents: a snapshot held across a write loop
 // eventually fails writes, the failure names the snapshot that caused it, and
 // closing that snapshot restores the writer without reopening the file.
 //
 // A wedge here was a real bug once. The bound is small so the loop is short.
-func TestCollectionRetirementBackpressureRecovers(t *testing.T) {
+func TestTableRetirementBackpressureRecovers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pressure.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -33,7 +33,7 @@ func TestCollectionRetirementBackpressureRecovers(t *testing.T) {
 	// worst-case transaction past the deliberately small retirement table this
 	// test needs to reach backpressure in a short loop.
 	collection, err := Create(file, Options{
-		Collection: store.Options{ChunkDocuments: 16}, ResidentBytes: 64 << 20,
+		Table: store.Options{ChunkDocuments: 16}, ResidentBytes: 64 << 20,
 		Backend: BackendPortable, Durability: DurabilityAsyncVisible,
 		MaxRetiredExtents: 1024, MaxBatchDocuments: 1,
 		// Async-visible publishes physical COW generations and therefore isolates
@@ -111,7 +111,7 @@ func TestCollectionRetirementBackpressureRecovers(t *testing.T) {
 	}
 }
 
-func TestCollectionRetirementBackpressureReportsDirectCurrentScan(t *testing.T) {
+func TestTableRetirementBackpressureReportsDirectCurrentScan(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "direct-pressure.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -119,7 +119,7 @@ func TestCollectionRetirementBackpressureReportsDirectCurrentScan(t *testing.T) 
 	}
 	defer file.Close()
 	collection, err := Create(file, Options{
-		Collection: store.Options{ChunkDocuments: 16}, ResidentBytes: 64 << 20,
+		Table: store.Options{ChunkDocuments: 16}, ResidentBytes: 64 << 20,
 		Backend: BackendPortable, Durability: DurabilityAsyncVisible,
 		MaxRetiredExtents: 1024, MaxBatchDocuments: 1,
 	})

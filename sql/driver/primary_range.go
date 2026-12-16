@@ -199,7 +199,7 @@ func compileCompositePrimaryRangeProgram(
 
 // bindPrimaryRangeProgram intersects every prepared bound in native ordered-key
 // space. eligible is false only when a legal operand is too large to encode
-// under this collection's storage-key ceiling; that case falls back to the full
+// under this table's storage-key ceiling; that case falls back to the full
 // scan because a range comparison is not necessarily empty. A NULL bound makes
 // its conjunct UNKNOWN and therefore makes the WHERE result empty.
 func (c *conn) bindPrimaryRangeProgram(

@@ -69,7 +69,7 @@ type Segment struct {
 	// Pointer-bearing fields are placed first so Go's GC stops scanning at
 	// the end of this prefix and skips all scalar/flag/mutex metadata below.
 	docs []vibejson.Index
-	// mappedDocs is collection-only compact metadata for a Segment page reopened
+	// mappedDocs is table-only compact metadata for a Segment page reopened
 	// from a validated image. It replaces per-document slice and shape pointers
 	// with pointer-free external descriptors; mappedShapes scales with distinct
 	// layouts, not documents. Public Open keeps the ordinary representation.
@@ -102,7 +102,7 @@ type Segment struct {
 	postings *docPostings
 
 	// pools recycles superseded arena generations across Reset for scratch
-	// segments. Outlined lazily so published collection chunks pay one nil
+	// segments. Outlined lazily so published table chunks pay one nil
 	// pointer instead of two arenaPool structs (112 B).
 	pools *segmentArenaPools
 
@@ -275,7 +275,7 @@ func (s *Segment) Append(src []byte) (int, error) {
 	return s.commitDoc(index, ref), nil
 }
 
-// appendStoreSchema is collection's fused parse-and-schema path. The schema sees
+// appendStoreSchema is table's fused parse-and-schema path. The schema sees
 // the complete structural index before optional shape compaction, so a valid
 // write is parsed once and a rejected write commits neither source nor tape.
 func (s *Segment) appendStoreSchema(
@@ -313,8 +313,8 @@ func (s *Segment) appendStoreSchema(
 // entries never reach committed storage; the returned ref is its dedup header,
 // zero for classic documents. The spill path avoids a mandatory source
 // precount and therefore preserves the one-pass common case.
-// appendSingleWithScratch is the collection-writer counterpart of Append:
-// caller owns scratch under the collection mutex, so buildSingleDoc reuses it
+// appendSingleWithScratch is the table-writer counterpart of Append:
+// caller owns scratch under the table mutex, so buildSingleDoc reuses it
 // with zero sync.Pool overhead and zero GC-flush re-allocations.
 func (s *Segment) appendSingleWithScratch(src []byte, schema *Schema, scratch *[]vibejson.IndexEntry) (int, error) {
 	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
@@ -455,7 +455,7 @@ func (s *Segment) buildDoc(src []byte) (vibejson.Index, ShapeTapeRef, error) {
 
 // exactSingleTape gives the one document a singleAppend segment parses storage
 // sized to that document, and reports whether it applied. It is the shared tail
-// of both build routes, and the reason a rebuilt collection chunk retains no
+// of both build routes, and the reason a rebuilt table chunk retains no
 // entry arena at all.
 //
 // A bulk segment leaves a document's tape in the arena it was built in, because
@@ -502,7 +502,7 @@ func (s *Segment) committedEntries() int {
 }
 
 // sealIngest releases the ingest-only working state of a completed immutable
-// chunk. A collection chunk is published once and every later edit rebuilds it by
+// chunk. A table chunk is published once and every later edit rebuilds it by
 // copy into a new Segment, so after its final commitDoc no document can be
 // indexed into this one again and two fields become pure debt: scratch, the
 // spill build buffer, which is one entry per source byte of the widest
@@ -520,7 +520,7 @@ func (s *Segment) committedEntries() int {
 // reserved and did not spend — and this set indexes nothing further. An arena
 // with committed entries backs live tapes and must outlive the seal.
 // ensureShapeCache returns the ingest conformance cache, allocating a
-// bulk-policy cache on first use. Collection chunks arrive with an
+// bulk-policy cache on first use. Table chunks arrive with an
 // exact-minima cache from initChunkSegment when ShapeTapes is enabled;
 // raw scratch Segments grow one here on their first conforming document.
 // Reads never touch the cache — Doc widens through each ref's Rec pointer —
@@ -585,9 +585,9 @@ func (s *Segment) sealIngest() {
 // Reset is for a scratch segment being refilled and never for one whose contents
 // have been published, so it panics rather than trusting the caller when the
 // segment is not scratch. Two families are refused. A segment reopened from a
-// serialized image (Open) or reconstructed as a collection page borrows its
+// serialized image (Open) or reconstructed as a table page borrows its
 // arenas from storage it does not own, so truncating them would claim length
-// over bytes belonging to a mapping. A collection chunk — every segment built
+// over bytes belonging to a mapping. A table chunk — every segment built
 // through initChunkSegment, identified here by the arena-minimum and
 // single-append construction hints only that path sets — is published once and
 // then read by snapshots this segment cannot see; refilling it in place would
@@ -599,7 +599,7 @@ func (s *Segment) Reset() {
 		panic("vibedb: Segment.Reset on a segment borrowing storage it does not own")
 	}
 	if s.arenaMinSrc != 0 || s.arenaMinEntries != 0 || s.dropEmptySpill || s.singleAppend {
-		panic("vibedb: Segment.Reset on a published collection chunk")
+		panic("vibedb: Segment.Reset on a published table chunk")
 	}
 	// The document and header tables are cleared before truncation, not merely
 	// truncated. Each Index holds slice headers into the arena generation it was
@@ -957,7 +957,7 @@ func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.Compil
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			doc := s.DocAt(i)
 			if len(pointer.Tokens) == 0 {
-				// The empty pointer selects the root. Compact collection rows recover
+				// The empty pointer selects the root. Compact table rows recover
 				// this otherwise-cold span from their validated source.
 				start, end := s.shapeTapeRootSpan(doc, r)
 				dst = append(dst, vibejson.RawValue{Src: doc.Src[start:end]})

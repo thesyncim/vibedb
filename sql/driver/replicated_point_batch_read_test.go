@@ -57,7 +57,7 @@ func TestReplicatedPointBatchReadUsesCoherentCutAndActivationFences(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertFailure(t, unknown, floor, 4096, replicatedstate.ErrInvalidCollection)
+	assertFailure(t, unknown, floor, 4096, replicatedstate.ErrInvalidTable)
 	for _, test := range []struct {
 		name  string
 		set   func()

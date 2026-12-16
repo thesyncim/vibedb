@@ -198,17 +198,17 @@ type bootstrapWAL struct {
 	MaxLiveBytes    int64  `json:"max_live_bytes"`
 }
 type bootstrapApply struct {
-	MaxSessions                      uint64 `json:"max_sessions"`
-	RetryWindow                      uint16 `json:"retry_window"`
-	MaxCollections                   int    `json:"max_collections"`
+	MaxSessions                      uint64   `json:"max_sessions"`
+	RetryWindow                      uint16   `json:"retry_window"`
+	MaxTables                        int      `json:"max_collections"`
 	MaxDocuments                     int      `json:"max_documents"`
 	MaxBytes                         int64    `json:"max_bytes"`
 	ShardKeys                        []string `json:"shard_keys"`
 	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
-	RequestLedgerCleanupReserveBytes uint64 `json:"request_ledger_cleanup_reserve_bytes"`
-	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
-	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
-	RequestLedgerRangeIdentity       string `json:"request_ledger_range_identity"`
+	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
+	RequestLedgerRangeStart          string   `json:"request_ledger_range_start"`
+	RequestLedgerRangeEnd            string   `json:"request_ledger_range_end"`
+	RequestLedgerRangeIdentity       string   `json:"request_ledger_range_identity"`
 }
 type bootstrapListeners struct {
 	Peer     string `json:"peer"`
@@ -621,7 +621,7 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 			prefix := roles[ri].name + "-" + fmt.Sprint(mi)
 			certName, keyName := prefix+"-cert.pem", prefix+"-key.pem"
 			shardSecret[certName], shardSecret[keyName] = certs[ri*3+mi].cert, certs[ri*3+mi].key
-			apply := bootstrapApply{MaxSessions: 128, RetryWindow: 8, MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKeys: []string{roles[ri].primary}}
+			apply := bootstrapApply{MaxSessions: 128, RetryWindow: 8, MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKeys: []string{roles[ri].primary}}
 			if ri == 1 {
 				z := strings.Repeat("0", 64)
 				apply.RequestLedgerCapacityBytes = 64 << 20

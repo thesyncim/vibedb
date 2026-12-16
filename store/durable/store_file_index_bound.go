@@ -14,7 +14,7 @@ import (
 //
 // CatalogBytes bounds the retained []store.IndexInfo backing array copied by
 // [Snapshot.AppendIndexes]. The Name and Columns string payloads remain owned
-// by the snapshot's immutable collection catalog; AppendIndexes borrows those
+// by the snapshot's immutable catalog; AppendIndexes borrows those
 // strings rather than copying their bytes into query workspace. MaskCount is
 // the maximum number of stable-slot masks one probe can return. The workspace
 // fields bound storage retained by one candidate, ordered range, exact

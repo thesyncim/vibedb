@@ -322,7 +322,7 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 	for i := range selectStmt.From {
 		relation := &selectStmt.From[i]
 		switch relation.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if !w.conn.selectTableExists(relation.Name) {
 				return missingTableDependency(
 					relation.Name, relation.Pos, false,

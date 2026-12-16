@@ -2,7 +2,7 @@ package replicatedstate
 
 // SnapshotAuthorizationFence returns current durable publication metadata for
 // authorizing an already-published snapshot artifact. It acquires no snapshot,
-// scans no rows and grants no authority to read mutable collection contents.
+// scans no rows and grants no authority to read mutable contents.
 func (m *Machine) SnapshotAuthorizationFence() (SnapshotFence, error) {
 	if m == nil {
 		return SnapshotFence{}, ErrApplyPoisoned

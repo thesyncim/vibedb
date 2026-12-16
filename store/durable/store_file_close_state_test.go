@@ -76,16 +76,16 @@ func TestFileCloseRetriesOnlyWriterUnlockAfterResourcesConsumed(t *testing.T) {
 		t.Fatal(err)
 	}
 	injected := errors.New("injected writer unlock failure")
-	previous := unlockCollectionWriter
+	previous := unlockTableWriter
 	calls := 0
-	unlockCollectionWriter = func(file *os.File) error {
+	unlockTableWriter = func(file *os.File) error {
 		calls++
 		if calls == 1 {
 			return injected
 		}
 		return previous(file)
 	}
-	defer func() { unlockCollectionWriter = previous }()
+	defer func() { unlockTableWriter = previous }()
 
 	first := collection.Close()
 	if !errors.Is(first, injected) {

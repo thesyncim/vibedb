@@ -107,14 +107,14 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = childDatabase.Close() })
-	childCollection, err := childDatabase.CreateCollection(
+	childTable, err := childDatabase.CreateTable(
 		"child", durable.Options{MaxBatchDocuments: 4},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stage, err := rangesplit.NewChildStage(
-		plan.partitioner, artifacts.Children[1], childCollection, nil,
+		plan.partitioner, artifacts.Children[1], childTable, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -542,7 +542,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 type flowSource struct {
 	machine   *replicatedstate.Machine
 	bootstrap *pb.Snapshot
-	capture   *durable.Collection
+	capture   *durable.Table
 }
 
 type flowSourceValidator struct{}
@@ -561,7 +561,7 @@ func (flowSourceValidator) ValidateDelete(
 func newFlowSource(t testing.TB, plan *Plan) flowSource {
 	t.Helper()
 	dir := t.TempDir()
-	create := func(name string, options durable.Options) *durable.Collection {
+	create := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -576,31 +576,31 @@ func newFlowSource(t testing.TB, plan *Plan) flowSource {
 		t.Cleanup(func() { _ = collection.Close(); _ = file.Close() })
 		return collection
 	}
-	systemCollection := create("system", durable.Options{OpaqueValues: true})
-	userCollection := create("user", durable.Options{
+	systemTable := create("system", durable.Options{OpaqueValues: true})
+	userTable := create("user", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 4, MaxBatchBytes: 32 << 10,
 	})
-	captureCollection := create("capture", durable.Options{
+	captureTable := create("capture", durable.Options{
 		OpaqueValues:     true,
 		MaxDocumentBytes: 128 << 10, MaxBatchDocuments: 1, MaxBatchBytes: 256 << 10,
 	})
-	target := func(collection *durable.Collection) replicatedstate.CollectionTarget {
-		return replicatedstate.CollectionTarget{
-			Collection: collection, Validation: replicatedstate.ValidationDeterministicMutation,
+	target := func(collection *durable.Table) replicatedstate.TableTarget {
+		return replicatedstate.TableTarget{
+			Table: collection, Validation: replicatedstate.ValidationDeterministicMutation,
 			ValidationDigest: sha256.Sum256([]byte("split-controller-flow")),
 			Validator:        flowSourceValidator{},
-			Limits: replicatedstate.CollectionLimits{
+			Limits: replicatedstate.TableLimits{
 				MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(),
 				MaxBatchBytes:        collection.MaxBatchBytes(),
 			},
 		}
 	}
-	system := target(systemCollection)
+	system := target(systemTable)
 	system.Validation = replicatedstate.ValidationOpaqueBinary
 	system.ValidationDigest = [32]byte{}
 	system.Validator = nil
-	user := target(userCollection)
+	user := target(userTable)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -632,12 +632,12 @@ func newFlowSource(t testing.TB, plan *Plan) flowSource {
 	}
 	machine, err := replicatedstate.Open(
 		binding, bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user}, log,
+		replicatedstate.UserTable{Name: "docs", Target: user}, log,
 		replicatedstate.Options{
 			TxnLimits: durable.TxnLimits{
-				MaxCollections: 3,
-				MaxDocuments:   maxDocuments,
-				MaxBytes:       64 << 20,
+				MaxTables:    3,
+				MaxDocuments: maxDocuments,
+				MaxBytes:     64 << 20,
 			},
 			MaxSessions: 128,
 			RetryWindow: 8,
@@ -646,7 +646,7 @@ func newFlowSource(t testing.TB, plan *Plan) flowSource {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return flowSource{machine: machine, bootstrap: bootstrap, capture: captureCollection}
+	return flowSource{machine: machine, bootstrap: bootstrap, capture: captureTable}
 }
 
 func flowSourceState(t testing.TB, machine *replicatedstate.Machine) replicatedstate.State {

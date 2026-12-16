@@ -1,6 +1,6 @@
-// Package documents provides the small, owned-lifecycle API for an embedded JSON
-// database. Packages store and store/durable remain available for callers that
-// need direct control over storage geometry, snapshots, or query execution.
+// Package documents provides keyed JSON tables and transactions.
+// Use the root vibedb package for SQL sessions, including tables with
+// both typed columns and nested JSON values.
 package documents
 
 import (
@@ -14,7 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -24,42 +24,42 @@ import (
 
 var (
 	// ErrClosed reports an operation on a closed database or standalone file
-	// collection.
+	// table.
 	ErrClosed = errors.New("vibedb: handle is closed")
 	// ErrInvalidOptions reports incompatible facade options. The underlying
 	// store's validation error is wrapped when a resource bound is invalid.
 	ErrInvalidOptions = errors.New("vibedb: invalid options")
-	// ErrInvalidCollectionName reports an empty, NUL-bearing, invalid UTF-8, or
-	// longer than MaxCollectionNameBytes logical name.
-	ErrInvalidCollectionName = errors.New("vibedb: invalid collection name")
-	// ErrManagedCollection reports an attempt to close a collection whose
+	// ErrInvalidTableName reports an empty, NUL-bearing, invalid UTF-8, or
+	// longer than MaxTableNameBytes logical name.
+	ErrInvalidTableName = errors.New("vibedb: invalid table name")
+	// ErrManagedTable reports an attempt to close a table whose
 	// lifecycle belongs to its Database. Close the database instead.
-	ErrManagedCollection = errors.New("vibedb: collection is owned by its database")
+	ErrManagedTable = errors.New("vibedb: table is owned by its database")
 	// ErrKeyTooLarge reports an empty key or one beyond the selected profile's
 	// configured bound.
-	ErrKeyTooLarge = errors.New("vibedb: collection key exceeds configured bound")
+	ErrKeyTooLarge = errors.New("vibedb: table key exceeds configured bound")
 	// ErrDocumentTooLarge reports an empty document or one beyond the selected
 	// profile's configured bound.
-	ErrDocumentTooLarge = errors.New("vibedb: collection document exceeds configured bound")
-	// ErrOpaqueCollection reports a collection file whose values are
+	ErrDocumentTooLarge = errors.New("vibedb: table document exceeds configured bound")
+	// ErrOpaqueTable reports a table file whose values are
 	// uninterpreted bytes rather than JSON documents. Such files belong to the
 	// low-level durable engine; every facade read, write, query, and index
 	// contract assumes canonical JSON, so Open and OpenFile refuse them.
-	ErrOpaqueCollection = errors.New("vibedb: collection stores opaque values, not JSON documents")
+	ErrOpaqueTable = errors.New("vibedb: table stores opaque values, not JSON documents")
 )
 
 const (
-	// MaxCollectionNameBytes is the UTF-8 byte limit for a logical collection
+	// MaxTableNameBytes is the UTF-8 byte limit for a logical table
 	// name. Durable profiles encode names into a portable reversible filename;
 	// this bound leaves room for the paired .vjc.rjournal suffix under the
 	// 255-byte portable filename-component limit.
-	MaxCollectionNameBytes = collectionname.MaxNameBytes
+	MaxTableNameBytes = tablename.MaxNameBytes
 	// The product facade gives Memory the same logical zero-value bounds as the
 	// durable engine. Advanced disk profiles may deliberately override them.
 	defaultMaxKeyBytes      = 256
 	defaultMaxDocumentBytes = 4 << 20
 	// Keep common canonicalization buffers warm without allowing one unusual
-	// document to pin its full high-water allocation on every collection.
+	// document to pin its full high-water allocation on every table.
 	memoryCanonicalRetainBytes = 64 << 10
 )
 
@@ -83,12 +83,12 @@ const (
 // engine geometry or descriptor ownership. Most applications need only
 // WithDurability.
 //
-// Engine contains the low-level collection options applied to newly created
-// collections. Its Durability field is controlled by Durability here and must
+// Engine contains the low-level table options applied to newly created
+// tables. Its Durability field is controlled by Durability here and must
 // not request a different publication mode. Because durable.DurabilitySync is
 // also Engine's zero value, Buffered treats that zero as unspecified and
 // replaces it with DurabilityBufferedVisible; a different non-zero mode is a
-// conflict. In the Memory profile, only Engine.Collection is meaningful;
+// conflict. In the Memory profile, only Engine.Table is meaningful;
 // disk-specific fields are rejected.
 type AdvancedOptions struct {
 	Durability Durability
@@ -97,9 +97,9 @@ type AdvancedOptions struct {
 	// zero values select private 0o600 and 0o700 permissions respectively.
 	FileMode os.FileMode
 	DirMode  os.FileMode
-	// TxnLimits bounds one multi-collection transaction across targets.
+	// TxnLimits bounds one multi-table transaction across targets.
 	// Zero dimensions normalize to the durable package defaults (16
-	// collections; documents and bytes four times the single-collection
+	// tables; documents and bytes four times the single-table
 	// batch defaults). Violations surface as ErrTxTooLarge.
 	TxnLimits durable.TxnLimits
 }
@@ -164,7 +164,7 @@ func normalizeOptions(options AdvancedOptions, target openTarget) (normalizedOpt
 	}
 
 	if options.Engine.OpaqueValues {
-		return normalizedOptions{}, fmt.Errorf("%w: Engine.OpaqueValues is a low-level engine mode; facade collections store JSON documents", ErrInvalidOptions)
+		return normalizedOptions{}, fmt.Errorf("%w: Engine.OpaqueValues is a low-level engine mode; document tables require JSON values", ErrInvalidOptions)
 	}
 
 	normalized := normalizedOptions{
@@ -173,7 +173,7 @@ func normalizeOptions(options AdvancedOptions, target openTarget) (normalizedOpt
 		maxKeyBytes: defaultMaxKeyBytes, maxDocumentBytes: defaultMaxDocumentBytes,
 		txnLimits: normalizeFacadeTxnLimits(options.TxnLimits),
 	}
-	if schema := normalized.engine.Collection.Schema; schema != nil {
+	if schema := normalized.engine.Table.Schema; schema != nil {
 		if !schema.Valid() {
 			return normalizedOptions{}, fmt.Errorf("%w: invalid compiled schema", ErrInvalidOptions)
 		}
@@ -181,21 +181,21 @@ func normalizeOptions(options AdvancedOptions, target openTarget) (normalizedOpt
 		if err != nil {
 			return normalizedOptions{}, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
 		}
-		normalized.engine.Collection.Schema = frozen
+		normalized.engine.Table.Schema = frozen
 	}
 	if options.Durability == Memory {
 		if target == openFile {
 			return normalizedOptions{}, fmt.Errorf("%w: the Memory profile has no file descriptor", ErrInvalidOptions)
 		}
-		memoryEngine := durable.Options{Collection: normalized.engine.Collection}
+		memoryEngine := durable.Options{Table: normalized.engine.Table}
 		if !reflect.DeepEqual(normalized.engine, memoryEngine) {
 			return normalizedOptions{}, fmt.Errorf("%w: disk engine options cannot be used with the Memory profile", ErrInvalidOptions)
 		}
-		collection, err := normalized.engine.Collection.Normalized()
+		collection, err := normalized.engine.Table.Normalized()
 		if err != nil {
 			return normalizedOptions{}, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
 		}
-		normalized.engine.Collection = collection
+		normalized.engine.Table = collection
 		if options.FileMode != 0 || options.DirMode != 0 {
 			return normalizedOptions{}, fmt.Errorf("%w: file modes cannot be used with the Memory profile", ErrInvalidOptions)
 		}
@@ -239,8 +239,8 @@ func cloneEngineOptions(options durable.Options) durable.Options {
 	return options
 }
 
-// Database is an owned catalog of named collections. Open owns every file and
-// descriptor behind it; Close synchronizes buffered collections before
+// Database is an owned catalog of named tables. Open owns every file and
+// descriptor behind it; Close synchronizes buffered tables before
 // releasing those resources. A Database must not be copied after first use.
 type Database struct {
 	profile          Durability
@@ -259,27 +259,27 @@ type Database struct {
 	// handlesMu guards the catalog handle map. Lookup hits take it shared;
 	// only handle creation and teardown take it exclusively.
 	handlesMu sync.RWMutex
-	handles   map[string]*Collection
+	handles   map[string]*Table
 
-	// commitMu serializes Commit validation and publication. Multi-collection
-	// transactions take it exclusively; single-collection transactions whose
-	// reads are confined to their dirty collection take it shared, so commits
-	// on disjoint collections proceed in parallel. Same-collection commits
-	// still serialize on that collection's txnFence. Begin does not take it;
+	// commitMu serializes Commit validation and publication. Multi-table
+	// transactions take it exclusively; single-table transactions whose
+	// reads are confined to their dirty table take it shared, so commits
+	// on disjoint tables proceed in parallel. Same-table commits
+	// still serialize on that table's txnFence. Begin does not take it;
 	// think-time overlaps.
 	commitMu sync.RWMutex
 
 	// The native serializable lane samples one database-global logical revision
 	// before capturing its cut, then retains independently bounded histories per
-	// collection. This preserves lazy-collection correctness without allowing
+	// table. This preserves lazy-table correctness without allowing
 	// unrelated key churn to overflow another collection's exact history.
 	//
 	// The clock is sharded: txnRevision is one global atomic sequencer (one
-	// successful CAS per published commit, so a multi-collection publication carries a
+	// successful CAS per published commit, so a multi-table publication carries a
 	// single revision); the live-transaction directory is striped across
 	// txnActive shards (one shard lock per Begin/Finish instead of one global
 	// lock); conflict histories live in txnHistories (lock-free lookup, with
-	// per-collection observation already serialized by that collection's
+	// per-table observation already serialized by that table's
 	// txnFence on both the validation and publication sides). Validation
 	// therefore takes no clock locks. clockMu protects reclamation: registration,
 	// unregistration, and existing-history recording take it shared; history
@@ -299,17 +299,17 @@ type Database struct {
 
 	// Deterministic in-package concurrency seams. Production leaves them nil.
 	testAfterTxValidation        func()
-	testDirectMutationBlocked    func(*Collection)
+	testDirectMutationBlocked    func(*Table)
 	testBeforeClockQuiesce       func()
 	testAfterTxHistoryGuards     func()
 	testAfterTxnRevisionAssigned func(uint64)
 
-	// memoryCatMu coordinates Memory-profile collection creation and teardown
+	// memoryCatMu coordinates Memory-profile table creation and teardown
 	// with read-only View cuts, allowing a database with <= 1 materialized
-	// Memory collection to capture an atomic snapshot without allocating
+	// Memory table to capture an atomic snapshot without allocating
 	// slice storage in store.Database.Snapshot.
 	memoryCatMu sync.RWMutex
-	memoryColls []*Collection
+	memoryColls []*Table
 
 	// txPool reuses closure-scoped Tx shells and their bounded scratch across
 	// Database.Update and Database.View calls so warm closures allocate zero
@@ -326,7 +326,7 @@ type Database struct {
 
 // Open opens path using the Durable profile unless an option selects another
 // profile. Durable and Buffered databases use path as a directory containing
-// one independently durable file per collection. Memory deliberately ignores
+// one independently durable file per table. Memory deliberately ignores
 // path and performs no filesystem operation.
 func Open(path string, options ...Option) (*Database, error) {
 	configured := openOptions{advanced: AdvancedOptions{Durability: Durable}}
@@ -349,7 +349,7 @@ func Open(path string, options ...Option) (*Database, error) {
 		maxKeyBytes:      normalized.maxKeyBytes,
 		maxDocumentBytes: normalized.maxDocumentBytes,
 		txnLimits:        normalized.txnLimits,
-		handles:          make(map[string]*Collection),
+		handles:          make(map[string]*Table),
 	}
 	if normalized.profile == Memory {
 		return db, nil
@@ -365,10 +365,10 @@ func Open(path string, options ...Option) (*Database, error) {
 	// A zero-option reopen adopts each file's persisted value mode, and every
 	// later path (direct handles, transaction cuts, queries, indexes) assumes
 	// JSON. Refusing once here, before any handle exists, is the only gate
-	// those paths cannot bypass; collections created afterwards use db.engine,
+	// those paths cannot bypass; tables created afterwards use db.engine,
 	// which normalizeOptions has already proven is not opaque.
 	var opaque string
-	db.disk.All(func(name string, collection *durable.Collection) bool {
+	db.disk.All(func(name string, collection *durable.Table) bool {
 		if collection.HasOpaqueValues() {
 			opaque = name
 			return false
@@ -377,33 +377,33 @@ func Open(path string, options ...Option) (*Database, error) {
 	})
 	if opaque != "" {
 		return nil, errors.Join(
-			fmt.Errorf("%w: %q", ErrOpaqueCollection, opaque), db.disk.Close(),
+			fmt.Errorf("%w: %q", ErrOpaqueTable, opaque), db.disk.Close(),
 		)
 	}
 	return db, nil
 }
 
-// Collection returns a stable, lazy handle for name. Merely obtaining a handle
-// performs no I/O and does not create an empty collection; the first mutation
+// Table returns a stable, lazy handle for name. Merely obtaining a handle
+// performs no I/O and does not create an empty table; the first mutation
 // does. Invalid names are reported by operations on the returned handle.
-func (d *Database) Collection(name string) *Collection {
+func (d *Database) Table(name string) *Table {
 	if d == nil {
-		return &Collection{name: name, initialErr: ErrClosed}
+		return &Table{name: name, initialErr: ErrClosed}
 	}
 	if d.closed.Load() {
-		return &Collection{name: name, initialErr: ErrClosed}
+		return &Table{name: name, initialErr: ErrClosed}
 	}
-	if !validCollectionName(name) {
-		return &Collection{name: name, initialErr: ErrInvalidCollectionName}
+	if !validTableName(name) {
+		return &Table{name: name, initialErr: ErrInvalidTableName}
 	}
 	// Fast path: existing handles resolve shared, so concurrent
-	// transactions on disjoint collections never serialize here.
+	// transactions on disjoint tables never serialize here.
 	d.handlesMu.RLock()
 	collection := d.handles[name]
 	closed := d.closed.Load()
 	d.handlesMu.RUnlock()
 	if closed {
-		return &Collection{name: name, initialErr: ErrClosed}
+		return &Table{name: name, initialErr: ErrClosed}
 	}
 	if collection != nil {
 		return collection
@@ -411,12 +411,12 @@ func (d *Database) Collection(name string) *Collection {
 	d.handlesMu.Lock()
 	defer d.handlesMu.Unlock()
 	if d.closed.Load() {
-		return &Collection{name: name, initialErr: ErrClosed}
+		return &Table{name: name, initialErr: ErrClosed}
 	}
 	if collection := d.handles[name]; collection != nil {
 		return collection
 	}
-	collection = &Collection{name: strings.Clone(name), owner: d}
+	collection = &Table{name: strings.Clone(name), owner: d}
 	d.handles[collection.name] = collection
 	return collection
 }
@@ -442,7 +442,7 @@ func (d *Database) Flush() error {
 		return nil
 	}
 	var first error
-	d.disk.All(func(_ string, collection *durable.Collection) bool {
+	d.disk.All(func(_ string, collection *durable.Table) bool {
 		if err := collection.Flush(); err != nil && first == nil {
 			first = facadeError(err)
 		}
@@ -451,9 +451,9 @@ func (d *Database) Flush() error {
 	return first
 }
 
-// Close synchronizes and closes every owned collection and descriptor. It is
+// Close synchronizes and closes every owned table and descriptor. It is
 // idempotent. A descriptor passed to OpenFile is not owned by a Database and is
-// instead released through Collection.Close.
+// instead released through Table.Close.
 func (d *Database) Close() error {
 	if d == nil {
 		return nil
@@ -477,7 +477,7 @@ func (d *Database) Close() error {
 }
 
 // CloseCompleted reports whether Database.Close has released every owned
-// collection, descriptor, and writer lock. Admission closes at the first Close
+// table, descriptor, and writer lock. Admission closes at the first Close
 // attempt; this remains false if teardown returned a retryable reader, cache,
 // or writer-unlock error.
 func (d *Database) CloseCompleted() bool {
@@ -503,22 +503,22 @@ func (d *Database) releaseHandles() {
 	d.memoryCatMu.Unlock()
 }
 
-// Collection is the profile-independent CRUD handle returned by
-// Database.Collection and OpenFile. Get and Range return canonical JSON document
+// Table is the profile-independent CRUD handle returned by
+// Database.Table and OpenFile. Get and Range return canonical JSON document
 // bytes owned by the caller or borrowed only for the callback, respectively;
 // engine page and workspace types are not part of this surface.
-type Collection struct {
+type Table struct {
 	name       string
 	owner      *Database
 	initialErr error
 	profile    Durability // standalone OpenFile profile; owner is authoritative otherwise
-	// validationOptions is the frozen collection contract for a standalone
+	// validationOptions is the frozen table contract for a standalone
 	// OpenFile handle. Database-owned handles read the same contract from owner.
 	validationOptions store.Options
 	resolveMu         sync.Mutex
-	memory            atomic.Pointer[store.Collection]
-	disk              atomic.Pointer[durable.Collection]
-	// Heap writes are already serialized by store.Collection. Holding the same
+	memory            atomic.Pointer[store.Table]
+	disk              atomic.Pointer[durable.Table]
+	// Heap writes are already serialized by store.Table. Holding the same
 	// product-level interval across canonicalization lets their output buffer be
 	// reused without adding a shared lock to durable writes or heap reads.
 	memoryPutMu     sync.Mutex
@@ -529,31 +529,31 @@ type Collection struct {
 	indexMu sync.Mutex
 	// txnFence closes the validation-to-publication window between native
 	// transactions and direct point writes. Transactions take every dirty
-	// collection's fence in name order; Put and Delete take only their own, so
-	// unrelated collections retain independent write concurrency.
+	// table's fence in name order; Put and Delete take only their own, so
+	// unrelated tables retain independent write concurrency.
 	txnFence sync.Mutex
 
-	closed    atomic.Bool // standalone OpenFile collections only
+	closed    atomic.Bool // standalone OpenFile tables only
 	closeMu   sync.Mutex
 	closeErr  error
 	closeDone bool
 }
 
-// OpenFile opens or initializes one durable collection in file. file must be a
+// OpenFile opens or initializes one durable table in file. file must be a
 // regular, non-symlink file with a non-empty absolute Name that still resolves
-// to this exact descriptor. Durable and Buffered collections manage a recovery-journal
+// to this exact descriptor. Durable and Buffered tables manage a recovery-journal
 // sibling at file.Name()+".rjournal" and synchronize its parent directory, so
 // the caller must grant directory create/read/write/sync authority. Rename,
 // backup, and restore operations must treat the primary and journal as one
 // atomic pair.
 //
 // The caller retains ownership of the primary descriptor, but lends it
-// exclusively to the Collection: keep it open and do not independently read,
-// write, truncate, seek, or lock it until Collection.Close completes. Do not
+// exclusively to the Table: keep it open and do not independently read,
+// write, truncate, seek, or lock it until Table.Close completes. Do not
 // rename, replace, unlink, or retarget its lexical path during that borrow.
-// Collection.Close synchronizes the collection and releases engine resources,
+// Table.Close synchronizes the table and releases engine resources,
 // including the engine-owned journal descriptor, but does not close file.
-func OpenFile(file *os.File, options AdvancedOptions) (*Collection, error) {
+func OpenFile(file *os.File, options AdvancedOptions) (*Table, error) {
 	normalized, err := normalizeOptions(options, openFile)
 	if err != nil {
 		return nil, err
@@ -565,7 +565,7 @@ func OpenFile(file *os.File, options AdvancedOptions) (*Collection, error) {
 	if err != nil {
 		return nil, err
 	}
-	var collection *durable.Collection
+	var collection *durable.Table
 	if info.Size() == 0 {
 		collection, err = durable.Create(file, normalized.engine)
 	} else {
@@ -576,11 +576,11 @@ func OpenFile(file *os.File, options AdvancedOptions) (*Collection, error) {
 	}
 	if collection.HasOpaqueValues() {
 		// Close releases engine resources but never the borrowed descriptor.
-		return nil, errors.Join(ErrOpaqueCollection, collection.Close())
+		return nil, errors.Join(ErrOpaqueTable, collection.Close())
 	}
-	result := &Collection{
+	result := &Table{
 		profile:           normalized.profile,
-		validationOptions: normalized.engine.Collection,
+		validationOptions: normalized.engine.Table,
 	}
 	result.disk.Store(collection)
 	return result, nil
@@ -600,7 +600,7 @@ func preflightOpenFile(file *os.File) (os.FileInfo, error) {
 		)
 	}
 	base := filepath.Base(name)
-	if len(base)+len(collectionname.JournalSuffix) > collectionname.MaxComponentBytes {
+	if len(base)+len(tablename.JournalSuffix) > tablename.MaxComponentBytes {
 		return nil, fmt.Errorf(
 			"%w: OpenFile primary name leaves no portable recovery-journal suffix space",
 			ErrInvalidOptions,
@@ -645,8 +645,8 @@ func preflightOpenFile(file *os.File) (os.FileInfo, error) {
 }
 
 // Name returns the catalog name, or an empty string for an OpenFile
-// collection.
-func (c *Collection) Name() string {
+// table.
+func (c *Table) Name() string {
 	if c == nil {
 		return ""
 	}
@@ -655,15 +655,15 @@ func (c *Collection) Name() string {
 
 // backend resolves a lazy catalog handle once. Resolved pointers are atomic so
 // the hot path adds no facade mutex above the engine's own concurrency control.
-// create controls whether a missing collection is materialized.
+// create controls whether a missing table is materialized.
 //
 // The closed check is an admission check, not a lifetime lock. An operation
-// that wins admission concurrently with Close is safe because durable.Collection
+// that wins admission concurrently with Close is safe because durable.Table
 // closes its mutation waiters, read epochs, and snapshots before releasing I/O
 // resources. Such an operation either completes or reports ErrClosed. Memory
 // owns no external resources and permits an already-admitted operation to
 // finish before the logical close takes effect.
-func (c *Collection) backend(create bool) (*store.Collection, *durable.Collection, error) {
+func (c *Table) backend(create bool) (*store.Table, *durable.Table, error) {
 	if c == nil {
 		return nil, nil, ErrClosed
 	}
@@ -700,7 +700,7 @@ func (c *Collection) backend(create bool) (*store.Collection, *durable.Collectio
 	memory, disk := c.memory.Load(), c.disk.Load()
 	if memory == nil && disk == nil {
 		if db.profile == Memory {
-			memory, _ = db.heap.Collection(c.name)
+			memory, _ = db.heap.Table(c.name)
 			if memory == nil && create {
 				db.memoryCatMu.Lock()
 				if db.closed.Load() {
@@ -708,7 +708,7 @@ func (c *Collection) backend(create bool) (*store.Collection, *durable.Collectio
 					return nil, nil, ErrClosed
 				}
 				var err error
-				memory, err = db.heap.CreateCollection(c.name, db.engine.Collection)
+				memory, err = db.heap.CreateTable(c.name, db.engine.Table)
 				if err == nil && memory != nil {
 					c.memory.Store(memory)
 					db.memoryColls = append(db.memoryColls, c)
@@ -721,10 +721,10 @@ func (c *Collection) backend(create bool) (*store.Collection, *durable.Collectio
 				c.memory.Store(memory)
 			}
 		} else {
-			disk, _ = db.disk.Collection(c.name)
+			disk, _ = db.disk.Table(c.name)
 			if disk == nil && create {
 				var err error
-				disk, err = db.disk.CreateCollection(c.name, db.engine)
+				disk, err = db.disk.CreateTable(c.name, db.engine)
 				if err != nil {
 					return nil, nil, facadeError(err)
 				}
@@ -735,8 +735,8 @@ func (c *Collection) backend(create bool) (*store.Collection, *durable.Collectio
 		}
 	}
 	// Database.Close closes admission before the low-level catalog disappears.
-	// An unresolved lazy handle can lose its Collection lookup to that close;
-	// distinguish that race from a collection which was genuinely absent while
+	// An unresolved lazy handle can lose its Table lookup to that close;
+	// distinguish that race from a table which was genuinely absent while
 	// the database remained open.
 	if memory == nil && disk == nil && db.closed.Load() {
 		return nil, nil, ErrClosed
@@ -746,12 +746,12 @@ func (c *Collection) backend(create bool) (*store.Collection, *durable.Collectio
 
 // Put validates document and atomically inserts or replaces key. created is
 // true only when key was absent.
-func (c *Collection) Put(key string, document []byte) (created bool, err error) {
+func (c *Table) Put(key string, document []byte) (created bool, err error) {
 	if err := c.admissionError(); err != nil {
 		return false, err
 	}
-	// Resolve an existing collection before enforcing bounds: a zero-option
-	// reopen adopts the immutable limits persisted in that collection's catalog,
+	// Resolve an existing table before enforcing bounds: a zero-option
+	// reopen adopts the immutable limits persisted in that table's catalog,
 	// which may deliberately differ from the facade's creation defaults.
 	// Resolving without create preserves invalid-first-write non-creation.
 	memory, disk, err := c.backend(false)
@@ -766,7 +766,7 @@ func (c *Collection) Put(key string, document []byte) (created bool, err error) 
 		return false, ErrDocumentTooLarge
 	}
 	// The existing engine is the authoritative validator, so the steady-state
-	// disk path parses exactly once. Only a genuinely absent lazy collection
+	// disk path parses exactly once. Only a genuinely absent lazy table
 	// needs a facade preflight before its file may be created.
 	if memory == nil && disk == nil {
 		if err := validateDocument(c.storeOptions(), document); err != nil {
@@ -776,7 +776,7 @@ func (c *Collection) Put(key string, document []byte) (created bool, err error) 
 	c.lockDirectMutation()
 	defer c.unlockDirectMutation()
 	// The fence may have waited behind a transaction that materialized this lazy
-	// collection, or Close may have won admission while it waited. Resolve again
+	// table, or Close may have won admission while it waited. Resolve again
 	// inside the publication interval before deciding whether creation is needed.
 	memory, disk, err = c.backend(false)
 	if err != nil {
@@ -817,7 +817,7 @@ func (c *Collection) Put(key string, document []byte) (created bool, err error) 
 }
 
 // Delete atomically removes key. deleted is false when key was absent.
-func (c *Collection) Delete(key string) (deleted bool, err error) {
+func (c *Table) Delete(key string) (deleted bool, err error) {
 	_, disk, err := c.backend(false)
 	if err != nil {
 		return false, err
@@ -850,10 +850,10 @@ func (c *Collection) Delete(key string) (deleted bool, err error) {
 	return deleted, facadeError(err)
 }
 
-// lockDirectMutation enters the per-collection validation/publication fence for
-// a database-owned handle. Standalone OpenFile collections cannot participate
+// lockDirectMutation enters the per-table validation/publication fence for
+// a database-owned handle. Standalone OpenFile tables cannot participate
 // in a Database transaction and therefore need no facade-level fence.
-func (c *Collection) lockDirectMutation() {
+func (c *Table) lockDirectMutation() {
 	if c == nil || c.owner == nil {
 		return
 	}
@@ -865,7 +865,7 @@ func (c *Collection) lockDirectMutation() {
 	}
 }
 
-func (c *Collection) unlockDirectMutation() {
+func (c *Table) unlockDirectMutation() {
 	if c != nil && c.owner != nil {
 		c.txnFence.Unlock()
 	}
@@ -875,7 +875,7 @@ func (c *Collection) unlockDirectMutation() {
 // point-write publication and an error whose in-process outcome is uncertain.
 // The latter must still advance conflict history or a transaction that began
 // before it could overwrite the possibly published value.
-func durableMutationPublished(c *durable.Collection, before uint64, err error) bool {
+func durableMutationPublished(c *durable.Table, before uint64, err error) bool {
 	if c == nil {
 		return false
 	}
@@ -888,7 +888,7 @@ func durableMutationPublished(c *durable.Collection, before uint64, err error) b
 // Append appends key's canonical JSON document to dst. A miss leaves dst
 // unchanged. The returned bytes belong to the caller and remain valid after a
 // later mutation or Close.
-func (c *Collection) Append(dst []byte, key string) ([]byte, bool, error) {
+func (c *Table) Append(dst []byte, key string) ([]byte, bool, error) {
 	memory, disk, err := c.backend(false)
 	if err != nil {
 		return dst, false, err
@@ -910,14 +910,14 @@ func (c *Collection) Append(dst []byte, key string) ([]byte, bool, error) {
 
 // Get returns an owned copy of key's canonical JSON document. A miss returns
 // (nil, false, nil).
-func (c *Collection) Get(key string) ([]byte, bool, error) {
+func (c *Table) Get(key string) ([]byte, bool, error) {
 	return c.Append(nil, key)
 }
 
 // Range visits one immutable current generation. key and document are borrowed,
 // read-only views valid only for the callback; they must not be modified and
 // must be copied if retained.
-func (c *Collection) Range(fn func(key string, document []byte) error) error {
+func (c *Table) Range(fn func(key string, document []byte) error) error {
 	memory, disk, err := c.backend(false)
 	if err != nil {
 		return err
@@ -952,7 +952,7 @@ func (c *Collection) Range(fn func(key string, document []byte) error) error {
 }
 
 // CreateIndex builds and publishes one exact scalar or compound index.
-func (c *Collection) CreateIndex(name string, paths ...string) error {
+func (c *Table) CreateIndex(name string, paths ...string) error {
 	if err := c.admissionError(); err != nil {
 		return err
 	}
@@ -994,7 +994,7 @@ type TinHit struct {
 // backends: the heap sidecar and the durable declaration both build content
 // lazily, and the facade warms the heap build so the first search never
 // pays for it.
-func (c *Collection) CreateTinIndex(name, path string) error {
+func (c *Table) CreateTinIndex(name, path string) error {
 	if err := c.admissionError(); err != nil {
 		return err
 	}
@@ -1025,11 +1025,11 @@ func (c *Collection) CreateTinIndex(name, path string) error {
 	return facadeError(err)
 }
 
-// TinSearch resolves the tin index covering path in the collection's
+// TinSearch resolves the tin index covering path in the table's
 // current generation, parses tinql against it, and returns up to topK hits
 // by BM25 score. A missing index reports store.ErrIndexNotFound and an
 // invalid query reports its TINQL parse error; topK <= 0 returns no hits.
-func (c *Collection) TinSearch(path, tinql string, topK int) ([]TinHit, error) {
+func (c *Table) TinSearch(path, tinql string, topK int) ([]TinHit, error) {
 	if err := c.admissionError(); err != nil {
 		return nil, err
 	}
@@ -1079,9 +1079,9 @@ func (c *Collection) TinSearch(path, tinql string, topK int) ([]TinHit, error) {
 	return out, nil
 }
 
-// Flush makes this collection's current visible generation crash-safe. It is
-// a no-op for Memory and for a lazy collection that has not been created.
-func (c *Collection) Flush() error {
+// Flush makes this table's current visible generation crash-safe. It is
+// a no-op for Memory and for a lazy table that has not been created.
+func (c *Table) Flush() error {
 	_, disk, err := c.backend(false)
 	if err != nil {
 		return err
@@ -1105,7 +1105,7 @@ type Metrics struct {
 
 // Metrics returns a detached, constant-size snapshot without exposing mutable
 // engine workspaces or implementation-specific statistics structures.
-func (c *Collection) Metrics() (Metrics, error) {
+func (c *Table) Metrics() (Metrics, error) {
 	memory, disk, err := c.backend(false)
 	if err != nil {
 		return Metrics{}, err
@@ -1132,16 +1132,16 @@ func (c *Collection) Metrics() (Metrics, error) {
 	return metrics, nil
 }
 
-// Close synchronizes and releases a standalone OpenFile collection. Collections
-// returned by Database.Collection are closed only by their owning database. A
+// Close synchronizes and releases a standalone OpenFile table. Tables
+// returned by Database.Table are closed only by their owning database. A
 // failed standalone Close may be retried; data operations remain closed after
 // the first attempt.
-func (c *Collection) Close() error {
+func (c *Table) Close() error {
 	if c == nil {
 		return nil
 	}
 	if c.owner != nil {
-		return ErrManagedCollection
+		return ErrManagedTable
 	}
 	c.closeMu.Lock()
 	defer c.closeMu.Unlock()
@@ -1163,12 +1163,12 @@ func (c *Collection) Close() error {
 	return c.closeErr
 }
 
-// CloseCompleted reports whether a standalone OpenFile collection has
+// CloseCompleted reports whether a standalone OpenFile table has
 // released its exclusive borrow of the caller's descriptor. Close may return a
 // non-nil sticky persistence error after completing teardown, or a retryable
 // cleanup error while teardown remains incomplete; this method distinguishes
 // those cases. A database-managed handle reports its owner's completion state.
-func (c *Collection) CloseCompleted() bool {
+func (c *Table) CloseCompleted() bool {
 	if c == nil {
 		return true
 	}
@@ -1181,8 +1181,8 @@ func (c *Collection) CloseCompleted() bool {
 	return done
 }
 
-func validCollectionName(name string) bool {
-	return collectionname.Valid(name)
+func validTableName(name string) bool {
+	return tablename.Valid(name)
 }
 
 func facadeError(err error) error {
@@ -1207,7 +1207,7 @@ func facadeError(err error) error {
 	return err
 }
 
-func (c *Collection) recordCommittedKey(key string) {
+func (c *Table) recordCommittedKey(key string) {
 	if c == nil || c.owner == nil || key == "" {
 		return
 	}
@@ -1215,12 +1215,12 @@ func (c *Collection) recordCommittedKey(key string) {
 }
 
 // normalizeFacadeTxnLimits substitutes package defaults for any zero
-// dimension. UpdateCollections itself stays fail-closed at zero; this layer
+// dimension. UpdateTables itself stays fail-closed at zero; this layer
 // owns the defaults.
 func normalizeFacadeTxnLimits(limits durable.TxnLimits) durable.TxnLimits {
 	defaults := defaultFacadeTxnLimits()
-	if limits.MaxCollections == 0 {
-		limits.MaxCollections = defaults.MaxCollections
+	if limits.MaxTables == 0 {
+		limits.MaxTables = defaults.MaxTables
 	}
 	if limits.MaxDocuments == 0 {
 		limits.MaxDocuments = defaults.MaxDocuments
@@ -1235,15 +1235,15 @@ func defaultFacadeTxnLimits() durable.TxnLimits {
 	// Pin the same numbers durable.Database.Update uses (defaultTxnLimits).
 	const defaultBatchValueBytes = 16 << 20
 	return durable.TxnLimits{
-		MaxCollections: 16,
-		MaxDocuments:   4 * store.MaxChunkDocuments,
+		MaxTables:    16,
+		MaxDocuments: 4 * store.MaxChunkDocuments,
 		MaxBytes: 4 * (int64(store.MaxChunkDocuments)*int64(defaultMaxKeyBytes) +
 			defaultBatchValueBytes),
 	}
 }
 
-func (c *Collection) bounds(
-	disk *durable.Collection,
+func (c *Table) bounds(
+	disk *durable.Table,
 ) (maxKeyBytes, maxDocumentBytes int) {
 	if disk != nil {
 		// Open rehydrates these immutable limits from the file catalog when the
@@ -1258,7 +1258,7 @@ func (c *Collection) bounds(
 	return defaultMaxKeyBytes, defaultMaxDocumentBytes
 }
 
-func (c *Collection) admissionError() error {
+func (c *Table) admissionError() error {
 	if c == nil {
 		return ErrClosed
 	}
@@ -1277,15 +1277,15 @@ func (c *Collection) admissionError() error {
 	return nil
 }
 
-func (c *Collection) storeOptions() store.Options {
+func (c *Table) storeOptions() store.Options {
 	if c.owner != nil {
-		return c.owner.engine.Collection
+		return c.owner.engine.Table
 	}
 	return c.validationOptions
 }
 
 // validateDocument proves every document property that is independent of a
-// collection's current contents before a lazy handle is allowed to create its
+// table's current contents before a lazy handle is allowed to create its
 // backing file. The ordinary schemaless path is the parser's concurrent,
 // allocation-free validator. Explicit depth limits and schemas use the same
 // structural-index builder and compiled-schema validator as the engines. A

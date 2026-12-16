@@ -67,7 +67,7 @@ type JournalFaultPlan struct {
 // can stop an append, a recycle, or a sync at an exact point, leaving on disk
 // exactly the bytes a crash or device failure there would have left. It records
 // every append, recycle, and sync it observes. The write path is owned by the
-// collection's single writer exactly as the RecoveryJournal it stands in for;
+// table's single writer exactly as the RecoveryJournal it stands in for;
 // the sync path additionally serves the group-commit leader, which syncs
 // outside the writer, so the counters live under the wrapper's own mutex.
 type FaultJournal struct {

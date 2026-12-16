@@ -290,7 +290,7 @@ func (t *recursiveGraphJoinTerm) RunRecursiveCTETerm(
 	if !input.Delta.Valid() || input.Iteration != input.Delta.Iteration()+1 {
 		return fmt.Errorf("invalid recursive graph delta metadata")
 	}
-	edges, err := input.Collection("edges")
+	edges, err := input.Table("edges")
 	if err != nil {
 		return err
 	}
@@ -362,11 +362,11 @@ func recursiveCTEScalarFromCell(cell Cell) scalar {
 
 func TestRecursiveCTEGraphClosureUsesBaseAndDeltaAtOneSnapshot(t *testing.T) {
 	var database store.Database
-	seeds, err := database.CreateCollection("seeds", store.Options{})
+	seeds, err := database.CreateTable("seeds", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	edges, err := database.CreateCollection("edges", store.Options{})
+	edges, err := database.CreateTable("edges", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestRecursiveCTEGraphClosureUsesBaseAndDeltaAtOneSnapshot(t *testing.T) {
 	}
 	coherent := database.Snapshot()
 	// This edge exists in the live database but not in the source snapshot.
-	// A recursive term that resnapshots base collections would incorrectly
+	// A recursive term that resnapshots base tables would incorrectly
 	// include node 99 in the closure.
 	if _, err := edges.Put("late", []byte(`{"from":5,"to":99}`)); err != nil {
 		t.Fatal(err)

@@ -16,7 +16,7 @@ import (
 // handle, so an unlinked or superseded base returns its disk space the moment
 // its last reader lets go.
 //
-// Builds are counted the same way. A build's holders are the collection's
+// Builds are counted the same way. A build's holders are the table's
 // cache entry, the snapshot that exposed it (for the snapshot's lifetime),
 // the saver's and compactor's pending slots, and the operation running on
 // it. A build's last release drops its base-file reference.
@@ -70,7 +70,7 @@ type tinBaseFile struct {
 	// declinedAt is the generation at which a layered derivation over
 	// this file declined for size (0: never); derivations at that
 	// generation or later skip every build over the file. Guarded by the
-	// collection's tinMu.
+	// table's tinMu.
 	declinedAt uint64
 }
 
@@ -84,7 +84,7 @@ func (b *tinBaseFile) release() {
 	}
 }
 
-// tinBaseFiles registers a collection's open base files. Its mutex is a leaf:
+// tinBaseFiles registers a table's open base files. Its mutex is a leaf:
 // a release can run under tinMu or a saver or compactor mutex, and closing a
 // file takes nothing else.
 type tinBaseFiles struct {
@@ -129,7 +129,7 @@ func (s *tinBaseFiles) close(b *tinBaseFile, forced bool) {
 	_ = b.f.Close()
 	if b.linked != "" {
 		if err := os.Remove(b.linked); err != nil && !errors.Is(err, os.ErrNotExist) {
-			// The next open or drop of the collection removes it.
+			// The next open or drop of the table removes it.
 			return
 		}
 	}
@@ -213,7 +213,7 @@ func (p *tinSnapshotPin) live() bool { return p != nil && p.refs.live() }
 // tinPin returns the build snap exposes, pinning it on first use. The pin
 // lives until the snapshot closes; a closed snapshot reports ErrClosed. A
 // pinned snapshot resolves without tinMu.
-func (c *Collection) tinPin(snap *Snapshot) (*tinSnapshotPin, error) {
+func (c *Table) tinPin(snap *Snapshot) (*tinSnapshotPin, error) {
 	if p := snap.tinPin.Load(); p != nil {
 		return p, nil
 	}

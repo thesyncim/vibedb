@@ -102,7 +102,7 @@ func TestChildStageRequiresSynchronousDestinationDurability(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	collection, err := db.CreateCollection("volatile", durable.Options{
+	collection, err := db.CreateTable("volatile", durable.Options{
 		Durability: durable.DurabilityBufferedVisible, MaxBatchDocuments: 1,
 	})
 	if err != nil {
@@ -655,7 +655,7 @@ func BenchmarkVerifyTailBatch(b *testing.B) {
 func testChildStageArtifact(
 	t testing.TB,
 	rowCount int,
-) (*Partitioner, []byte, ChildArtifactSet, *durable.Collection) {
+) (*Partitioner, []byte, ChildArtifactSet, *durable.Table) {
 	t.Helper()
 	partitioner := testChildArtifactPartitioner(t)
 	documents := documentsForChild(t, partitioner, 1, rowCount)
@@ -678,7 +678,7 @@ func testChildStageArtifact(
 			t.Errorf("close child stage database: %v", err)
 		}
 	})
-	collection, err := db.CreateCollection("child", durable.Options{MaxBatchDocuments: 1})
+	collection, err := db.CreateTable("child", durable.Options{MaxBatchDocuments: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

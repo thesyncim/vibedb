@@ -126,7 +126,7 @@ func TestLocalPlanObservationProviderReadsDurableBoundedSourceState(t *testing.T
 		t.Fatal(err)
 	}
 	descriptor := rangesplit.SourceCaptureDescriptor{
-		PlanDigest: [32]byte{2}, PlacementDigest: [32]byte{3}, Collection: "docs",
+		PlanDigest: [32]byte{2}, PlacementDigest: [32]byte{3}, Table: "docs",
 		Base:        rangesplit.ChildArtifactSourceCut{Applied: 1, Term: 1, DataChainDigest: [32]byte{4}, EntryDigest: [32]byte{5}, BaseDigest: [32]byte{6}, RouteGeneration: 1},
 		Head:        rangesplit.ChildArtifactSourceCut{Applied: 9, Term: 2, DataChainDigest: [32]byte{7}, EntryDigest: [32]byte{8}, BaseDigest: [32]byte{6}, RouteGeneration: 1},
 		Coordinates: rangesplit.TailSourceCoordinates{OwnershipEpoch: 1, RoutingVersion: 1, RouteGeneration: 1},

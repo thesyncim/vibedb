@@ -8,7 +8,7 @@ import (
 
 // SchemaImageAudit retains a completed row audit, not serving authority. Its
 // opaque durable identities allow first schema activation to reuse canonical
-// roots after reopening the exact unchanged files. It retains no collection
+// roots after reopening the exact unchanged files. It retains no table
 // handles or row buffers. A zero value, changed image, or different binding is
 // rejected; callers must re-audit outside the write fence after any mismatch.
 type SchemaImageAudit struct {
@@ -26,7 +26,7 @@ type auditedSchemaImage struct {
 // AuditSchemaImages performs the same complete audit as CertifyRelationImages
 // and additionally binds its roots to unchanged durable image identities.
 // Callers must exclude target writes through the later activation handoff.
-func AuditSchemaImages(binding Binding, specs []RelationCollection) (*SchemaImageAudit, error) {
+func AuditSchemaImages(binding Binding, specs []RelationTable) (*SchemaImageAudit, error) {
 	audit := &SchemaImageAudit{}
 	if _, err := certifyRelationImages(binding, specs, audit); err != nil {
 		return nil, err
@@ -41,14 +41,14 @@ func (a *SchemaImageAudit) Certificate() RelationImageCertificate {
 	return a.certificate
 }
 
-func (a *SchemaImageAudit) matches(binding Binding, manifest [32]byte, relations []relationCollection) bool {
+func (a *SchemaImageAudit) matches(binding Binding, manifest [32]byte, relations []relationTable) bool {
 	if a == nil || a.binding != binding || !a.certificate.Valid() ||
 		a.certificate.ManifestDigest != manifest || len(a.images) != len(relations) ||
 		len(a.images) != int(a.certificate.RelationCount) {
 		return false
 	}
 	for i := range relations {
-		if !relations[i].target.Collection.MatchesDurableImage(a.images[i].identity) {
+		if !relations[i].target.Table.MatchesDurableImage(a.images[i].identity) {
 			return false
 		}
 	}

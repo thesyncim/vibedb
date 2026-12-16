@@ -34,7 +34,7 @@ func TestSchemaSourceRecoveryProofCannotBypassMembership(t *testing.T) {
 		AuthorizationDigest: transition.AuthorizationDigest, CatalogCASDigest: transition.CatalogCASDigest,
 	}
 	if _, err := OpenBundle(f.binding, f.bootstrap, f.system,
-		[]RelationCollection{{Relation: 1, Kind: RelationJSON, Name: "docs", Target: f.user}},
+		[]RelationTable{{Relation: 1, Kind: RelationJSON, Name: "docs", Target: f.user}},
 		f.log, options); !errors.Is(err, ErrSchemaTransition) || errors.Is(err, ErrSchemaSourceNotCommitted) {
 		t.Fatalf("unwitnessed source recovery = %v", err)
 	}
@@ -59,8 +59,8 @@ func TestSchemaSourceRecoveryAuthenticatesCommittedCheckpoint(t *testing.T) {
 		sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")), f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
 	transition.ToPlacementDigest = sha256.Sum256([]byte("target-placement"))
-	witness, err := f.group.PrepareMembershipTransition([]durable.NamedCollection{
-		{Name: systemCollectionName, Collection: f.system.Collection}, {Name: "docs", Collection: target},
+	witness, err := f.group.PrepareMembershipTransition([]durable.NamedTable{
+		{Name: systemTableName, Table: f.system.Table}, {Name: "docs", Table: target},
 	}, transition.RequestDigest)
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +75,7 @@ func TestSchemaSourceRecoveryAuthenticatesCommittedCheckpoint(t *testing.T) {
 		AuthorizationDigest: transition.AuthorizationDigest, CatalogCASDigest: transition.CatalogCASDigest, SourceApplied: 1}
 	open := func(options Options) (*Machine, error) {
 		return Open(f.binding, f.bootstrap, f.system,
-			UserCollection{Name: "docs", Target: f.user}, f.log, options)
+			UserTable{Name: "docs", Target: f.user}, f.log, options)
 	}
 	if _, err := open(options); !errors.Is(err, ErrSchemaSourceNotCommitted) {
 		t.Fatalf("prepared cut=%v", err)
@@ -138,8 +138,8 @@ func TestSchemaSourceRecoveryAuthenticatesBoundEmptyNormalSuffix(t *testing.T) {
 		sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")), f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
 	transition.ToPlacementDigest = sha256.Sum256([]byte("target-placement"))
-	witness, err := f.group.PrepareMembershipTransition([]durable.NamedCollection{
-		{Name: systemCollectionName, Collection: f.system.Collection}, {Name: "docs", Collection: target},
+	witness, err := f.group.PrepareMembershipTransition([]durable.NamedTable{
+		{Name: systemTableName, Table: f.system.Table}, {Name: "docs", Table: target},
 	}, transition.RequestDigest)
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func TestSchemaSourceRecoveryAuthenticatesBoundEmptyNormalSuffix(t *testing.T) {
 	}
 	open := func(options Options) (*Machine, error) {
 		return Open(f.binding, f.bootstrap, f.system,
-			UserCollection{Name: "docs", Target: f.user}, f.log, options)
+			UserTable{Name: "docs", Target: f.user}, f.log, options)
 	}
 	m, err := open(options)
 	if err != nil {
@@ -224,8 +224,8 @@ func TestSchemaSourceRecoveryAuthenticatesLegacyReplicaLocalCommand(t *testing.T
 		sha256.Sum256([]byte("target-manifest")), sha256.Sum256([]byte("target-contract")), f.machine.state.ReplicaSetVersion)
 	transition.FromPlacementDigest = f.machine.state.RelationPlacementDigest
 	transition.ToPlacementDigest = sha256.Sum256([]byte("target-placement"))
-	witness, err := f.group.PrepareMembershipTransition([]durable.NamedCollection{
-		{Name: systemCollectionName, Collection: f.system.Collection}, {Name: "docs", Collection: target},
+	witness, err := f.group.PrepareMembershipTransition([]durable.NamedTable{
+		{Name: systemTableName, Table: f.system.Table}, {Name: "docs", Table: target},
 	}, transition.RequestDigest)
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestSchemaSourceRecoveryAuthenticatesLegacyReplicaLocalCommand(t *testing.T
 		AuthorizationDigest: transition.AuthorizationDigest, CatalogCASDigest: transition.CatalogCASDigest,
 	}
 	m, err := Open(f.binding, f.bootstrap, f.system,
-		UserCollection{Name: "docs", Target: f.user}, f.log, options)
+		UserTable{Name: "docs", Target: f.user}, f.log, options)
 	if err != nil {
 		t.Fatal(err)
 	}

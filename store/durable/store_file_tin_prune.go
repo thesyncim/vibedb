@@ -33,7 +33,7 @@ var errTinSlotSkew = errors.New("vibedb: tin slot join skew")
 // (rewritten after the snapshot), a missed bucket, or any skew fails the
 // equality and declines — recall can never silently narrow.
 //
-// The leaf walk needs readable (256-slot geometry) leaves: collections
+// The leaf walk needs readable (256-slot geometry) leaves: tables
 // that keep slot geometry (exact or tin declared) maintain it on the
 // write path, and tin declare repartitions pre-existing wide stripes.
 // Anything else declines to the full scan.
@@ -245,7 +245,7 @@ func (b *TinBuild) Score(q tin.Query, topK int, scratch *tin.SealedReadScratch, 
 // ordinal-to-stable-slot map, valid until the snapshot closes. Every call
 // on one snapshot resolves the same build, which the snapshot pins at its
 // first full-text resolution; concurrent snapshots of one generation share
-// the collection's cached build. A sidecar-opened build hands out its
+// the table's cached build. A sidecar-opened build hands out its
 // streaming reader and is never hydrated here. A snapshot whose pinned
 // catalog defines no tin index over path reports store.ErrIndexNotFound,
 // and a closed snapshot ErrClosed.
@@ -289,7 +289,7 @@ func (b *tinSnapshotBuild) handle(name string, pin *tinSnapshotPin) (*TinBuild, 
 }
 
 // PrimaryRouter exposes the snapshot's live primary router for probe-time
-// bucket resolvability checks. The router object is collection-owned and
+// bucket resolvability checks. The router object is table-owned and
 // versioned: retaining it across the execution is race-safe, and a stale
 // resolution only ever declines a probe, never misroutes one.
 func (s *Snapshot) PrimaryRouter() *storeio.ResidentPrimaryRouter {

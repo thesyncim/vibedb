@@ -1350,7 +1350,7 @@ func (rj *RecoveryJournal) validateAppendRecord(
 }
 
 // RecoveryJournal is the single-writer file-backed manager. It is owned by the
-// collection's serialized writer and is not safe for concurrent use, exactly
+// table's serialized writer and is not safe for concurrent use, exactly
 // like the durability device it complements.
 type RecoveryJournal struct {
 	file   *os.File

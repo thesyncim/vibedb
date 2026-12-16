@@ -151,16 +151,16 @@ func TestRestoreSchemaRequiresExactOrderedBundleManifest(t *testing.T) {
 	}}
 	factory := restoreReplicaFactory{template: template}
 	manifest := replicatedstate.SnapshotArtifactManifest{
-		Bundle: true, UserCollection: []byte("items"), RelationManifestDigest: [32]byte{1},
+		Bundle: true, UserTable: []byte("items"), RelationManifestDigest: [32]byte{1},
 		Relations: []replicatedstate.SnapshotArtifactRelation{
-			{Relation: replication.RelationID(1), Kind: replicatedstate.RelationJSON, Collection: []byte("items")},
-			{Relation: replication.RelationID(2), Kind: replicatedstate.RelationGlobalIndex, Collection: []byte("email_claims")},
+			{Relation: replication.RelationID(1), Kind: replicatedstate.RelationJSON, Table: []byte("items")},
+			{Relation: replication.RelationID(2), Kind: replicatedstate.RelationGlobalIndex, Table: []byte("email_claims")},
 		},
 	}
 	if !validRestoreTemplate(template) || !factory.manifestMatchesTemplate(manifest) {
 		t.Fatal("exact bundle schema rejected")
 	}
-	manifest.Relations[1].Collection = []byte("other")
+	manifest.Relations[1].Table = []byte("other")
 	if factory.manifestMatchesTemplate(manifest) {
 		t.Fatal("reordered or renamed relation accepted")
 	}
@@ -203,7 +203,7 @@ func validRestoreTestTemplate() restoreSchemaTemplate {
 	return restoreSchemaTemplate{
 		Format: 1, Distribution: "data", Shard: "data-0", AllocationGeneration: 1,
 		BaseTable: "items", DDL: []string{"CREATE TABLE items (PRIMARY KEY (id))"},
-		Apply: bootstrapApply{MaxSessions: 1, RetryWindow: 1, MaxCollections: 1,
+		Apply: bootstrapApply{MaxSessions: 1, RetryWindow: 1, MaxTables: 1,
 			MaxDocuments: 1, MaxBytes: 1024, ShardKeys: []string{"id"}},
 	}
 }

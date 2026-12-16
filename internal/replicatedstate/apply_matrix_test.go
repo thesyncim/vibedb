@@ -74,7 +74,7 @@ func TestEveryImmutableBindingMismatchIsTerminal(t *testing.T) {
 			if _, err := fixture.machine.ApplyNormal(normalMeta(2), encodeCommand(t, command)); !errors.Is(err, ErrWrongBinding) {
 				t.Fatalf("ApplyNormal error = %v", err)
 			}
-			if fixture.machine.Applied() != 1 || fixture.user.Collection.Len() != 0 {
+			if fixture.machine.Applied() != 1 || fixture.user.Table.Len() != 0 {
 				t.Fatal("terminal binding mismatch changed state")
 			}
 		})
@@ -109,8 +109,8 @@ func TestEveryMutableFenceMismatchPersistsStaleCompletion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if publication.Applied != sequence+2 || fixture.user.Collection.Len() != 0 {
-				t.Fatalf("stale publication=%+v rows=%d", publication, fixture.user.Collection.Len())
+			if publication.Applied != sequence+2 || fixture.user.Table.Len() != 0 {
+				t.Fatalf("stale publication=%+v rows=%d", publication, fixture.user.Table.Len())
 			}
 			lookup, err := fixture.machine.LookupCompletion(encoded)
 			if err != nil {

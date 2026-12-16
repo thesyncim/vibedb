@@ -358,7 +358,7 @@ func firstCatalogViewReference(
 	for i := range tree.From {
 		reference := &tree.From[i]
 		switch reference.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if _, exists := views[reference.Name]; exists {
 				return reference.Name, reference.Pos, true
 			}

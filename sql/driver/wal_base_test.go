@@ -125,13 +125,13 @@ func TestWALBaseBundleManifestBindsReplicatedStateDigestDomain(t *testing.T) {
 		"replicated-state-machine relation manifest fixture",
 	))
 	manifest := replicatedstate.SnapshotArtifactManifest{
-		UserCollection:         []byte("docs"),
+		UserTable:              []byte("docs"),
 		Bundle:                 true,
 		RelationManifestDigest: machineDigest,
 		Relations: []replicatedstate.SnapshotArtifactRelation{
-			{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: []byte("docs")},
+			{Relation: 1, Kind: replicatedstate.RelationJSON, Table: []byte("docs")},
 			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex,
-				Collection: []byte("email_claims")},
+				Table: []byte("email_claims")},
 		},
 	}
 	applyProfileDigest := replicatedRelationApplyManifestDigest(base)
@@ -181,13 +181,13 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 	core := database.connector.db
 	core.mu.RLock()
 	group := core.checkpointGroup
-	members := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
-		{Name: "docs", Collection: core.tables["docs"].collection},
+	members := []durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: core.replicatedApplyTable},
+		{Name: "docs", Table: core.tables["docs"].collection},
 	}
-	if core.replicatedCaptureCollection != nil {
-		members = append(members, durable.NamedCollection{
-			Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection,
+	if core.replicatedCaptureTable != nil {
+		members = append(members, durable.NamedTable{
+			Name: replicatedstate.TransitionCaptureTableName, Table: core.replicatedCaptureTable,
 		})
 	}
 	core.mu.RUnlock()

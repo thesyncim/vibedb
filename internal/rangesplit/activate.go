@@ -13,13 +13,13 @@ import (
 var childActivationEntryDomain = []byte("vibedb/range-split/child-activation-entry\x00")
 
 // ChildActivationTarget is the prepared local identity and hidden state store
-// for one independent child Raft group. User.Target.Collection must be the
-// exact non-serving collection owned by ChildStage.
+// for one independent child Raft group. User.Target.Table must be the
+// exact non-serving table owned by ChildStage.
 type ChildActivationTarget struct {
 	Binding         replicatedstate.Binding
 	StaticBootstrap *pb.Snapshot
-	System          replicatedstate.CollectionTarget
-	User            replicatedstate.UserCollection
+	System          replicatedstate.TableTarget
+	User            replicatedstate.UserTable
 	TxnLog          *durable.TxnLog
 	MachineOptions  replicatedstate.Options
 	ArtifactOptions replicatedstate.SnapshotArtifactOptions
@@ -46,21 +46,21 @@ func (s *ChildStage) InitializeReplicatedChild(
 }
 
 // PrepareReplicatedChild authenticates the sealed child and binds its already
-// audited stage commitment to the exact durable collection image in O(1). The
+// audited stage commitment to the exact durable table image in O(1). The
 // returned preparation can first be bound to a seeded checkpoint-group
 // certificate, then finished without a child-image or canonical-image scan.
 func (s *ChildStage) PrepareReplicatedChild(
 	certificate CutoverCertificate,
 	target ChildActivationTarget,
 ) (*replicatedstate.StagedSnapshotPreparation, error) {
-	if s == nil || target.User.Target.Collection == nil {
+	if s == nil || target.User.Target.Table == nil {
 		return nil, ErrChildStage
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.validActivationLocked(certificate, target.Binding) ||
 		target.User.Name != s.partitioner.collection ||
-		target.User.Target.Collection != s.collection {
+		target.User.Target.Table != s.collection {
 		return nil, ErrChildStage
 	}
 	if s.sealedRoot == ([sha256.Size]byte{}) ||
@@ -86,12 +86,12 @@ func (s *ChildStage) PrepareReplicatedChild(
 
 // ChildBundleActivationTarget is the prepared local identity and hidden state
 // store for one independent multi-relation child Raft group. Relations must
-// match the exact dense non-serving collections owned by ChildStage.
+// match the exact dense non-serving tables owned by ChildStage.
 type ChildBundleActivationTarget struct {
 	Binding         replicatedstate.Binding
 	StaticBootstrap *pb.Snapshot
-	System          replicatedstate.CollectionTarget
-	Relations       []replicatedstate.RelationCollection
+	System          replicatedstate.TableTarget
+	Relations       []replicatedstate.RelationTable
 	TxnLog          *durable.TxnLog
 	MachineOptions  replicatedstate.Options
 	ArtifactOptions replicatedstate.SnapshotArtifactOptions
@@ -134,8 +134,8 @@ func (s *ChildStage) PrepareReplicatedChildBundle(
 	for ordinal, rel := range target.Relations {
 		profile, ok := s.partitioner.Relation(rel.Relation)
 		if !ok || int(rel.Relation) != ordinal+1 || rel.Kind != profile.Kind ||
-			rel.Name != profile.Collection || rel.GlobalIndex != profile.GlobalIndex ||
-			rel.Target.Collection != s.collections[ordinal] {
+			rel.Name != profile.Table || rel.GlobalIndex != profile.GlobalIndex ||
+			rel.Target.Table != s.collections[ordinal] {
 			return nil, ErrChildStage
 		}
 	}

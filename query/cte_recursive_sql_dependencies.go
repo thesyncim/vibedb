@@ -141,7 +141,7 @@ func prepareRecursiveSQLDefinition(
 	if err != nil {
 		return prepared, err
 	}
-	prepared.base = prepared.anchorStmt.Collection()
+	prepared.base = prepared.anchorStmt.Table()
 	if prepared.base == "" {
 		if source, ok := recursiveSQLPhysicalSource(plan.anchor, plan.anchor, 0); ok {
 			prepared.base = source.Name
@@ -418,7 +418,7 @@ func installFullFrameRecursiveSQLDefinition(
 	descriptor *RecursiveCTEDescriptor,
 	anchor, recursive *RecursiveCTEStatementTerm,
 	anchorStmt, recursiveStmt *Statement,
-	baseCollection string,
+	baseTable string,
 ) error {
 	if owner == nil || definition == nil || descriptor == nil ||
 		definition.definition == nil || definition.recursiveDefinition != nil ||
@@ -462,12 +462,12 @@ func installFullFrameRecursiveSQLDefinition(
 			descriptor.name, params, errStatementRecursiveDefinition,
 		)
 	}
-	if baseCollection == "" {
-		baseCollection = anchorStmt.Collection()
+	if baseTable == "" {
+		baseTable = anchorStmt.Table()
 	}
-	if baseCollection == "" {
+	if baseTable == "" {
 		return fmt.Errorf(
-			"query: recursive SQL definition %q has no coherent base collection: %w",
+			"query: recursive SQL definition %q has no coherent base table: %w",
 			descriptor.name, errStatementRecursiveDefinition,
 		)
 	}
@@ -475,8 +475,8 @@ func installFullFrameRecursiveSQLDefinition(
 		definition: definition, descriptor: descriptor,
 		anchor: anchor, recursive: recursive,
 		anchorStmt: anchorStmt, recursiveStmt: recursiveStmt,
-		baseCollection: strings.Clone(baseCollection),
-		params:         params, references: definition.references,
+		baseTable: strings.Clone(baseTable),
+		params:    params, references: definition.references,
 		arguments: make([]any, params),
 	}
 	var fusionStatement *Statement
@@ -912,7 +912,7 @@ func recursiveSQLPhysicalSource(
 	for i := range tree.From {
 		ref := &tree.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if ref.UnresolvedCTE.Kind == sqlast.CTEReferenceNone {
 				return *ref, true
 			}

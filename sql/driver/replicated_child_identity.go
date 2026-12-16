@@ -55,7 +55,7 @@ func NewReplicatedChildShardStoreIdentity(
 
 // NewReplicatedChildShardStoreBundleIdentity copies only authenticated schema
 // from a retained source. The topology allocator must issue every destination
-// storage name explicitly; none is derived from a relation or collection name.
+// storage name explicitly; none is derived from a relation or table name.
 func NewReplicatedChildShardStoreBundleIdentity(local ShardStoreIdentity,
 	binding ReplicatedShardStoreBinding, source ReplicatedShardStoreIdentity, storages []string,
 ) (ReplicatedShardStoreIdentity, error) {

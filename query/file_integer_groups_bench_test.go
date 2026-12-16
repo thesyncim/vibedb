@@ -28,7 +28,7 @@ func fileIntegerGroupsBenchSnapshot(tb testing.TB) *durable.Snapshot {
 	snapshot, _ := filePackedIntegerExtremaSnapshot(
 		tb,
 		fileIntegerGroupsBenchRows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			return fmt.Appendf(nil,
 				`{"id":%d,"bucket":%d,"score":%d,"payload":%q}`,

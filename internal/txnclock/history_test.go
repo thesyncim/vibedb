@@ -6,7 +6,7 @@ import (
 	"unsafe"
 )
 
-func TestExternalHistoryOverflowIsCollectionLocalAndRestartable(t *testing.T) {
+func TestExternalHistoryOverflowIsTableLocalAndRestartable(t *testing.T) {
 	var history ExternalHistory
 	for i := 1; i <= HistoryKeys+1; i++ {
 		history.RecordAt(uint64(i), 0, []string{fmt.Sprintf("k-%05d", i)})
@@ -38,7 +38,7 @@ func TestExternalHistoryPrunesBeforeOverflow(t *testing.T) {
 	if len(history.Writes) != 1 || history.Writes["new"] != HistoryKeys+1 {
 		t.Fatalf("pruned writes=%v", history.Writes)
 	}
-	if !history.ConflictCollection(HistoryKeys) {
+	if !history.ConflictTable(HistoryKeys) {
 		t.Fatal("coarse dependency missed newest write")
 	}
 }

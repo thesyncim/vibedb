@@ -125,7 +125,7 @@ func parallelQueries() []*Query {
 
 // TestParallelFilterMatchesSerial is the correctness oracle for the split: the
 // serial executor, which the reference differential already validates, run
-// against every worker count over the same collection. Any divergence in rows
+// against every worker count over the same table. Any divergence in rows
 // or in their order fails here.
 func TestParallelFilterMatchesSerial(t *testing.T) {
 	const rows = 24000

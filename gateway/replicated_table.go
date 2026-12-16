@@ -9,9 +9,9 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -119,7 +119,7 @@ func (snapshot *Snapshot) attachReplicatedTableProfiles(
 				}
 			}
 		}
-		if !collectionname.Valid(profile.Table) || strings.IndexByte(profile.Table, 0) >= 0 ||
+		if !tablename.Valid(profile.Table) || strings.IndexByte(profile.Table, 0) >= 0 ||
 			profile.Relation == 0 || profile.Relation > replication.MaxRelationID ||
 			!validKeys ||
 			profile.SchemaGeneration == 0 ||

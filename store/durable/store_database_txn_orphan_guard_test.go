@@ -9,10 +9,10 @@ import (
 )
 
 func copyTxnConditionalJournal(
-	t *testing.T, sourceCollection, destinationJournal string,
+	t *testing.T, sourceTable, destinationJournal string,
 ) {
 	t.Helper()
-	source := RecoveryJournalPath(sourceCollection)
+	source := RecoveryJournalPath(sourceTable)
 	contents, err := os.ReadFile(source)
 	if err != nil {
 		t.Fatalf("read conditional journal %q: %v", source, err)
@@ -62,7 +62,7 @@ func TestTxnLogOnlineRecycleBlockedByUnregisteredConditional(t *testing.T) {
 		t.Fatalf("safe recycle refusal poisoned transaction log: %v", log.poison)
 	}
 	for _, name := range []string{"a", "b"} {
-		collection, _ := db.Collection(name)
+		collection, _ := db.Table(name)
 		if persistence := collection.PersistenceError(); persistence != nil {
 			t.Fatalf("safe recycle refusal poisoned %s: %v", name, persistence)
 		}
@@ -100,8 +100,8 @@ func TestRetiredOrphanConditionalRetainsMarkerUntilCleanup(t *testing.T) {
 		filepath.Join(db.Dir(), collectionFilename(t, "b")),
 		orphanJournal,
 	)
-	if err := db.DropCollection("b"); err != nil {
-		t.Fatalf("DropCollection(b): %v", err)
+	if err := db.DropTable("b"); err != nil {
+		t.Fatalf("DropTable(b): %v", err)
 	}
 	if _, err := os.Stat(orphanJournal); err != nil {
 		t.Fatalf("drop removed copied orphan: %v", err)
@@ -113,9 +113,9 @@ func TestRetiredOrphanConditionalRetainsMarkerUntilCleanup(t *testing.T) {
 	// retirement before orphan cleanup. The directory-wide guard therefore
 	// keeps txn.vtm through this open; cleanup then removes the retired orphan.
 	first := reopenTxnDatabase(t, image)
-	a, ok := first.Collection("a")
+	a, ok := first.Table("a")
 	if !ok {
-		t.Fatal("first reopen lost collection a")
+		t.Fatal("first reopen lost table a")
 	}
 	if doc, found := collectionDoc(t, a, "k"); !found || doc != `{"n":1}` {
 		t.Fatalf("first reopen a/k = %q,%v, want committed", doc, found)
@@ -135,9 +135,9 @@ func TestRetiredOrphanConditionalRetainsMarkerUntilCleanup(t *testing.T) {
 	postCleanupCrash := cloneDatabaseDir(t, image)
 	_ = first.Close()
 	second := reopenTxnDatabase(t, postCleanupCrash)
-	a, ok = second.Collection("a")
+	a, ok = second.Table("a")
 	if !ok {
-		t.Fatal("second reopen lost collection a")
+		t.Fatal("second reopen lost table a")
 	}
 	if doc, found := collectionDoc(t, a, "k"); !found || doc != `{"n":1}` {
 		t.Fatalf("second reopen a/k = %q,%v, want committed", doc, found)
@@ -149,8 +149,8 @@ func TestRetiredOrphanConditionalRetainsMarkerUntilCleanup(t *testing.T) {
 	}
 	_ = second.Close()
 	third := reopenTxnDatabase(t, postCleanupCrash)
-	if _, ok := third.Collection("a"); !ok {
-		t.Fatal("absent-marker reopen lost collection a")
+	if _, ok := third.Table("a"); !ok {
+		t.Fatal("absent-marker reopen lost table a")
 	}
 }
 

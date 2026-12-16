@@ -11,9 +11,9 @@ import (
 func TestCheckpointMembershipObserveCommittedSourceIsReadOnlyAndExact(t *testing.T) {
 	dir, source, _, group := newCheckpointGroupTestStore(t, 128)
 	checkpointGroupPut(t, group, 1, source, "before")
-	fresh := openTxnNamedCollection(t, t.TempDir(), "user", txnTestOptions())
+	fresh := openTxnNamedTable(t, t.TempDir(), "user", txnTestOptions())
 	auth, command := [32]byte{1}, [32]byte{2}
-	witness, err := group.PrepareMembershipTransition([]NamedCollection{source[0], fresh}, auth)
+	witness, err := group.PrepareMembershipTransition([]NamedTable{source[0], fresh}, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,9 +89,9 @@ func TestCheckpointMembershipObserveCommittedSourceIsReadOnlyAndExact(t *testing
 func TestCheckpointMembershipObserveCommittedSourceAfterRecovery(t *testing.T) {
 	dir, source, _, group := newCheckpointGroupTestStore(t, 128)
 	checkpointGroupPut(t, group, 1, source, "before")
-	fresh := openTxnNamedCollection(t, t.TempDir(), "user", txnTestOptions())
+	fresh := openTxnNamedTable(t, t.TempDir(), "user", txnTestOptions())
 	auth, command := [32]byte{1}, [32]byte{2}
-	witness, err := group.PrepareMembershipTransition([]NamedCollection{source[0], fresh}, auth)
+	witness, err := group.PrepareMembershipTransition([]NamedTable{source[0], fresh}, auth)
 	if err != nil {
 		t.Fatal(err)
 	}

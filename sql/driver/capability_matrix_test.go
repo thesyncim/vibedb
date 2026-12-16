@@ -149,7 +149,7 @@ func assertDatabaseSQLDocumentedError(
 	if got := databaseSQLContent(t, db, "docs"); !sqlCapabilityMapsEqual(got, want) {
 		t.Fatalf("documented error changed content = %v, want %v", got, want)
 	}
-	// A capability refusal must not poison the connection or collection.
+	// A capability refusal must not poison the connection or table.
 	if _, err := db.Exec(`INSERT INTO docs VALUES (?)`,
 		sqlCapabilityDoc("after-error", "usable", 72)); err != nil {
 		t.Fatalf("write after documented error: %v", err)

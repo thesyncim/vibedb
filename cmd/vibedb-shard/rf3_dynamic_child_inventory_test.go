@@ -65,7 +65,7 @@ func TestRF3DynamicChildTemplateFencesOperationSourceAcrossChildren(t *testing.T
 	}
 	makeSibling := func(allocation [32]byte) splitcontroller.ChildPreparation {
 		preparation, err := splitcontroller.NewChildPreparation(fixture.preparation.OperationID(), allocation,
-			fixture.preparation.Descriptor(), fixture.preparation.Collection(), target, fixture.preparation.ReplicaIndex())
+			fixture.preparation.Descriptor(), fixture.preparation.Table(), target, fixture.preparation.ReplicaIndex())
 		if err != nil {
 			t.Fatal(err)
 		}

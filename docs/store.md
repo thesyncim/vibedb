@@ -3,8 +3,8 @@
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
 Choose the lowest layer that gives you the control you need. The
-[native API](api/native.md) manages collection files and writer locks.
-Use `store` for in-memory collections and `store/durable` when you need
+[native API](api/native.md) manages table files and writer locks.
+Use `store` for in-memory tables and `store/durable` when you need
 direct access to files, snapshots or opaque bytes.
 
 A snapshot can outlive a write. Release it promptly so the engine can
@@ -17,20 +17,20 @@ lists who releases each resource.
 | --- | --- | --- | --- |
 | `documents` | Memory or disk | Database owns managed handles | Hidden behind facade |
 | `store` | Heap / off-heap RAM | Go object owner | Immutable value; no `Close` |
-| `store/durable` collection | Bounded cache + 1 file | Caller owns `*os.File`; engine owns I/O & lease | Explicit lease; must `Close` |
-| `store/durable` database | Directory of `.vjc` + `txn.vtm` | Database owns descriptors | Explicit multi-collection lease; must `Close` |
+| `store/durable` table | Bounded cache + 1 file | Caller owns `*os.File`; engine owns I/O & lease | Explicit lease; must `Close` |
+| `store/durable` database | Directory of `.vjc` + `txn.vtm` | Database owns descriptors | Explicit multi-table lease; must `Close` |
 
 ## `store`: immutable heap engine
 
-- Zero-value `store.Collection` is ready to use (do not copy after use). One
+- Zero-value `store.Table` is ready to use (do not copy after use). One
   writer lock serializes writes; readers load immutable snapshots lock-free.
 - `Put` rebuilds one chunk (default `ChunkDocuments: 64`). Use `Builder` for
   bulk loads. `Delete` removes rows without tombstones.
 - Options (`ChunkDocuments`, `IndexOptions`, `ShapeTapes`, `Postings`,
   `ValueDict`, `Schema`) control representation and freeze at creation.
-- `store.Database.Snapshot()` captures a no-skew cut across all collections;
-  `store.UpdateCollections(participants, fn)` publishes up to 16 collections
-  atomically (64 keys / 16,793,600 B per collection default).
+- `store.Database.Snapshot()` captures a no-skew cut across all tables;
+  `store.UpdateTables(participants, fn)` publishes up to 16 tables
+  atomically (64 keys / 16,793,600 B per table default).
 
 ## `store/durable`: file-backed engine
 
@@ -46,22 +46,22 @@ lists who releases each resource.
   `DurabilitySync`, `CheckpointPowerSafe`.
 - `OpaqueValues: true` stores arbitrary nonempty bytes without JSON parsing,
   schemas, or indexes.
-- **Batches:** `Collection.Update` provides logical failure-atomic publication
+- **Batches:** `Table.Update` provides logical failure-atomic publication
   (rows + exact indexes together). Topology preparation may publish a
   content-equivalent topology generation so `Generation may advance` even if a
-  later step fails. A batch that splits a leaf of an exact-indexed collection
+  later step fails. A batch that splits a leaf of an exact-indexed table
   first checkpoints the rows already acknowledged, so the split publishes
   against a leaf image that holds every indexed row.
 - **Snapshots & open cost:** Close snapshots promptly (`SnapshotInto` reuses
   storage) or retired extents will block writers. Opening an exact-indexed
-  collection rebuilds its resident index epoch from persisted leaves.
+  table rebuilds its resident index epoch from persisted leaves.
 - **Inline space reclamation & tail truncation:** Commits and checkpoint
   boundaries reclaim space inline: they reclaim empty primary leaves, relocate
   bounded high-offset live leaves/overflow pages into low-offset holes, and
   issue power-safe `ftruncate` tail truncation; no background compactor thread
   runs (`store_file_tail_reclaim.go`).
-- **Multi-collection commits:** `Database.Update` uses `K+1` syncs (`K`
-  conditional prepares + `txn.vtm` decision; defaults: 16 collections, 256
+- **Multi-table commits:** `Database.Update` uses `K+1` syncs (`K`
+  conditional prepares + `txn.vtm` decision; defaults: 16 tables, 256
   docs, 67,174,400 B). `ErrCommitOutcomeUnknown` poisons writes until full
   reopen.
 - **Offline tools:** Run `Verify` and `Salvage` only on a quiescent file or
@@ -79,7 +79,7 @@ and lifetime rules.
 ## Limitations
 
 - Misuse (copying handles, leaking snapshots) is not always detected at runtime.
-- Heap `tin` builds hold the collection writer lock. Durable `tin` serves
+- Heap `tin` builds hold the table writer lock. Durable `tin` serves
   read-only queries from the `.tin` sidecar; the first mutation loads the whole
   index into the Go heap ([search](api/search.md#limitations)).
 - Exact-indexed open time and memory grow with the index set.

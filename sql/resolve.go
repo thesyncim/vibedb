@@ -67,7 +67,7 @@ func (p *Parser) resolvePaths() error {
 			p.noteLateralForwardCandidate(path, path.Segments[0].Key)
 			if entry.star {
 				return p.errfAt(path.Pos,
-					"%q is not a collection or alias declared in FROM or JOIN, so %q projects nothing",
+					"%q is not a table or alias declared in FROM or JOIN, so %q projects nothing",
 					path.Segments[0].Key, path.Segments[0].Key+".*")
 			}
 		}
@@ -99,10 +99,10 @@ func (p *Parser) resolvePaths() error {
 		if len(p.out.From) != 1 {
 			if entry.star {
 				return p.errAt(path.Pos,
-					"'*' is ambiguous when the statement joins more than one collection; write alias.* to name one")
+					"'*' is ambiguous when the statement joins more than one table; write alias.* to name one")
 			}
 			return p.errfAt(path.Pos,
-				"path %q is unqualified and the statement declares %d collections; qualify it with a range variable, as in %s.%s",
+				"path %q is unqualified and the statement declares %d tables; qualify it with a range variable, as in %s.%s",
 				path.Spec(), len(p.out.From), p.out.From[0].Alias, path.Spec())
 		}
 		path.Source = 0

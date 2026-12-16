@@ -82,7 +82,7 @@ func TestPageCacheShareNeverChangesOverlayGeometry(t *testing.T) {
 	}
 }
 
-func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
+func TestPageCacheShareBoundsTablesAndNeverRefusesOpen(t *testing.T) {
 	options := shrinkableResidentOptions()
 	minimum := residentMinimum(t, options)
 	// A page-cache share (30% of the bound) of two full 64 MiB arenas plus
@@ -91,7 +91,7 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 	share := ledger.PageCache
 	options.ResidentShare = share
 	dir := t.TempDir()
-	var opened []*Collection
+	var opened []*Table
 	defer func() {
 		for _, collection := range opened {
 			_ = collection.Close()
@@ -112,27 +112,27 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 		}
 		collection, err := Create(file, options)
 		if err != nil {
-			t.Fatalf("collection %d open failed with the share full: %v", i, err)
+			t.Fatalf("table %d open failed with the share full: %v", i, err)
 		}
 		opened = append(opened, collection)
 		grant := collection.currentResidentGrant()
 		if grant < minimum || grant > 64<<20 {
-			t.Fatalf("collection %d grant %d outside [%d, 64 MiB]", i, grant, minimum)
+			t.Fatalf("table %d grant %d outside [%d, 64 MiB]", i, grant, minimum)
 		}
 		if grant != collection.options.ResidentBytes {
-			t.Fatalf("collection %d grant %d but arena sized %d", i, grant, collection.options.ResidentBytes)
+			t.Fatalf("table %d grant %d but arena sized %d", i, grant, collection.options.ResidentBytes)
 		}
 		granted := liveGrants()
 		if share.Used() != granted {
-			t.Fatalf("after %d collections share used %d, granted %d", i+1, share.Used(), granted)
+			t.Fatalf("after %d tables share used %d, granted %d", i+1, share.Used(), granted)
 		}
 		// Only minimum grants may take the share past its size: the charge
 		// above the share is never more than the minimums granted past it.
 		if over := share.OverShare(); over > 0 && grant != minimum {
-			t.Fatalf("collection %d got %d above its minimum while grants exceed the share by %d", i, grant, over)
+			t.Fatalf("table %d got %d above its minimum while grants exceed the share by %d", i, grant, over)
 		}
 		if _, err := collection.Put([]byte(fmt.Sprintf("key-%d", i)), []byte(`{"v":1}`)); err != nil {
-			t.Fatalf("collection %d (grant %d) put: %v", i, grant, err)
+			t.Fatalf("table %d (grant %d) put: %v", i, grant, err)
 		}
 	}
 	if opened[0].options.ResidentBytes != 64<<20 || opened[1].options.ResidentBytes != 64<<20 ||
@@ -147,7 +147,7 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 	}
 	for _, collection := range opened[3:] {
 		if collection.currentResidentGrant() != minimum {
-			t.Fatalf("late collection granted %d, want its minimum %d", collection.currentResidentGrant(), minimum)
+			t.Fatalf("late table granted %d, want its minimum %d", collection.currentResidentGrant(), minimum)
 		}
 	}
 	if want := liveGrants() - share.Limit(); share.OverShare() != want || want <= 0 {
@@ -160,7 +160,7 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 	}
 	opened = nil
 	if share.Used() != 0 || share.OverShare() != 0 {
-		t.Fatalf("closing every collection left %d charged", share.Used())
+		t.Fatalf("closing every table left %d charged", share.Used())
 	}
 }
 
@@ -281,7 +281,7 @@ func TestPageCacheReclaimCleanUnderPressureAndWatermark(t *testing.T) {
 			got, usedBefore-reclaimed, usedBefore, reclaimed)
 	}
 	if got := collection.currentResidentGrant(); got != grantBefore-reclaimed {
-		t.Fatalf("collection.residentGrant after reclaim = %d, want %d", got, grantBefore-reclaimed)
+		t.Fatalf("table.residentGrant after reclaim = %d, want %d", got, grantBefore-reclaimed)
 	}
 	// Data must remain 100% readable after clean-page eviction.
 	checkReads("post-reclaim", 200)
@@ -297,7 +297,7 @@ func TestPageCacheReclaimCleanUnderPressureAndWatermark(t *testing.T) {
 func TestPageCacheReclaimCleanReleasesShareQuotaForSubsequentOpen(t *testing.T) {
 	options := shrinkableResidentOptions()
 	minimum := residentMinimum(t, options)
-	// Give the share room for one full 64 MiB collection plus one minimum grant.
+	// Give the share room for one full 64 MiB table plus one minimum grant.
 	ledger := residentShareTestLedger(t, uint64(64<<20+minimum)*100/30+100)
 	share := ledger.PageCache
 	options.ResidentShare = share
@@ -489,7 +489,7 @@ func TestPageCacheReclaimCleanReleasesShareQuotaForSubsequentOpen(t *testing.T) 
 	}
 	c1 = nil
 	if share.Used() != hold {
-		t.Fatalf("share.Used() after closing collections = %d, want hold %d", share.Used(), hold)
+		t.Fatalf("share.Used() after closing tables = %d, want hold %d", share.Used(), hold)
 	}
 }
 

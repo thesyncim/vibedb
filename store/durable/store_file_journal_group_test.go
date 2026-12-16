@@ -33,11 +33,11 @@ func blockNextRecoveryJournalGroupSync(
 	return enteredCh, release
 }
 
-// openJournalGroupCollection creates and opens a buffered-visible primary
-// collection with the recovery journal enabled, returning the collection, its
+// openJournalGroupTable creates and opens a buffered-visible primary
+// table with the recovery journal enabled, returning the table, its
 // store path, and a close that also closes the file. It is the shared fixture
 // for the group-commit concurrency and crash-window tests.
-func openJournalGroupCollection(t *testing.T, options Options) (*Collection, string) {
+func openJournalGroupTable(t *testing.T, options Options) (*Table, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
@@ -45,7 +45,7 @@ func openJournalGroupCollection(t *testing.T, options Options) (*Collection, str
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
 	_ = file.Close()
@@ -71,7 +71,7 @@ func openJournalGroupCollection(t *testing.T, options Options) (*Collection, str
 // crash image without relying on Flush or Close.
 func TestRecoveryJournalReaderForcedTransactionalAck(t *testing.T) {
 	options := journalTestOptions(CheckpointFilesystem)
-	coll, path := openJournalGroupCollection(t, options)
+	coll, path := openJournalGroupTable(t, options)
 
 	snapshot, err := coll.Snapshot()
 	if err != nil {
@@ -127,7 +127,7 @@ func TestRecoveryJournalGroupCommitSharesSync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			options := journalTestOptions(CheckpointPowerSafe)
 			options.CommitCoalesce = tc.linger
-			coll, path := openJournalGroupCollection(t, options)
+			coll, path := openJournalGroupTable(t, options)
 
 			want := map[string]string{"seed": `{"v":0}`}
 			var mu sync.Mutex
@@ -229,7 +229,7 @@ func TestRecoveryJournalGroupCommitSharesSync(t *testing.T) {
 
 // TestRecoveryJournalGroupTicketCoverageBeatsConcurrentAppendPoison pins both
 // races between an out-of-writer group fence and a later append failure. The
-// append's ENOSPC remains the collection's first sticky diagnostic, classified
+// append's ENOSPC remains the table's first sticky diagnostic, classified
 // outcome-unknown because a raw checksummed record body may already have landed.
 // A ticket already captured by the fence waits for and receives that fence's
 // independent result: success if Sync succeeds, unknown+EIO if Sync fails.
@@ -246,7 +246,7 @@ func TestRecoveryJournalGroupTicketCoverageBeatsConcurrentAppendPoison(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := journalTestOptions(CheckpointFilesystem)
-			coll, path, fault := openFaultJournalCollection(t, options)
+			coll, path, fault := openFaultJournalTable(t, options)
 			entered, release := blockNextRecoveryJournalGroupSync(t)
 
 			coveredKey := []byte("covered-ticket")
@@ -328,7 +328,7 @@ func TestRecoveryJournalGroupTicketCoverageBeatsConcurrentAppendPoison(t *testin
 				t.Fatalf("successfully covered ticket returned later poison: %v", coveredErr)
 			}
 
-			// The collection-wide diagnostic remains first-failure-wins even when
+			// The table-wide diagnostic remains first-failure-wins even when
 			// the covered waiter carries the independent sync failure.
 			persistenceErr := coll.PersistenceError()
 			if !errors.Is(persistenceErr, ErrCommitOutcomeUnknown) ||
@@ -403,7 +403,7 @@ func TestRecoveryJournalGroupWindowCrashMatrix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+				if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 					t.Fatalf("CreateFromPrimary: %v", err)
 				}
 				_ = file.Close()
@@ -567,7 +567,7 @@ func TestRecoveryJournalGroupConcurrentRaceSmoke(t *testing.T) {
 		{"sync", syncPrimaryJournalTestOptions()},
 	} {
 		t.Run(lane.name, func(t *testing.T) {
-			coll, path := openJournalGroupCollection(t, lane.options)
+			coll, path := openJournalGroupTable(t, lane.options)
 
 			const writers = 8
 			const putsPer = 32

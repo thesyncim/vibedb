@@ -342,7 +342,7 @@ func dumpTable(b *strings.Builder, t *TableRef) {
 		b.WriteString("]-")
 	}
 	switch t.Kind {
-	case RelationCollection:
+	case RelationTable:
 		b.WriteString(t.Name)
 	case RelationDerived:
 		b.WriteString("derived(")

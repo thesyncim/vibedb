@@ -110,7 +110,7 @@ func (admission *recordingReadAdmission) AdmitRead(valueBytes int) bool {
 }
 
 func assertAdmittedRead(
-	t *testing.T, collection *Collection, key, want []byte, found bool,
+	t *testing.T, collection *Table, key, want []byte, found bool,
 ) {
 	t.Helper()
 	prefix := []byte("caller-prefix:")

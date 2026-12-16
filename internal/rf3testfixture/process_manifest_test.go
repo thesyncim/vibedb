@@ -25,7 +25,7 @@ func TestProcessMemberManifestIsCanonicalJSONWithColdEnrollment(t *testing.T) {
 	controlRoot := filepath.Join(root, "shared-control")
 	options := ProcessMemberOptions{Root: root, ControlRoot: controlRoot, Identity: identity,
 		Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
-			TxnLimits:                  durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
+			TxnLimits:                  durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 			RequestLedgerCapacityBytes: 64 << 20, RequestLedgerCleanupReserveBytes: 8 << 20,
 			RequestLedgerRangeStart: [32]byte{0x20}, RequestLedgerRangeEnd: [32]byte{0x90},
 			RequestLedgerRangeIdentity: [32]byte{0x5a},

@@ -717,7 +717,7 @@ func TestCheckpointGroupRetentionSealSerializesConcurrentTransition(t *testing.T
 		close(updateStarted)
 		updated <- group.Update(2, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			for _, member := range members {
-				write, err := batch.Collection(member.Name)
+				write, err := batch.Table(member.Name)
 				if err != nil {
 					return err
 				}
@@ -1101,7 +1101,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		called := false
 		err := group.Update(2, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			called = true
-			write, collectionErr := batch.Collection("system")
+			write, collectionErr := batch.Table("system")
 			if collectionErr != nil {
 				return collectionErr
 			}
@@ -1113,7 +1113,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		checkpointGroupTestRequireUnchangedOwner(
 			t, dir, group, beforeDirectory, beforeStats, beforeHeader, beforeCursor, beforeOwner,
 		)
-		if _, found, err := members[0].Collection.AppendRaw(nil, []byte("terminal")); err != nil || found {
+		if _, found, err := members[0].Table.AppendRaw(nil, []byte("terminal")); err != nil || found {
 			t.Fatalf("terminal update row = found %v, err %v", found, err)
 		}
 	})
@@ -1134,7 +1134,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		called := false
 		err := group.Update(1, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			called = true
-			write, collectionErr := batch.Collection("system")
+			write, collectionErr := batch.Table("system")
 			if collectionErr != nil {
 				return collectionErr
 			}
@@ -1155,7 +1155,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		called := false
 		err := group.Update(1, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			called = true
-			write, collectionErr := batch.Collection("system")
+			write, collectionErr := batch.Table("system")
 			if collectionErr != nil {
 				return collectionErr
 			}
@@ -1171,7 +1171,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 				log.marker.Header().Capacity,
 			)
 		}
-		if _, found, err := members[0].Collection.AppendRaw(nil, []byte("sparse")); err != nil || !found {
+		if _, found, err := members[0].Table.AppendRaw(nil, []byte("sparse")); err != nil || !found {
 			t.Fatalf("ordinary sparse row = found %v, err %v", found, err)
 		}
 	})
@@ -1207,7 +1207,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		called := false
 		err := group.Update(2, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			called = true
-			write, collectionErr := batch.Collection("system")
+			write, collectionErr := batch.Table("system")
 			if collectionErr != nil {
 				return collectionErr
 			}
@@ -1240,7 +1240,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		called := false
 		err = group.Update(1, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			called = true
-			write, collectionErr := batch.Collection("system")
+			write, collectionErr := batch.Table("system")
 			if collectionErr != nil {
 				return collectionErr
 			}
@@ -1277,7 +1277,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 			) {
 			t.Fatalf("sparse terminal pair = slots %+v current %d err %v", slots, currentSlot, err)
 		}
-		if _, found, err := members[0].Collection.AppendRaw(nil, []byte("sparse")); err != nil || !found {
+		if _, found, err := members[0].Table.AppendRaw(nil, []byte("sparse")); err != nil || !found {
 			t.Fatalf("sparse terminal row = found %v, err %v", found, err)
 		}
 	})
@@ -1305,7 +1305,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		called := false
 		err := group.Update(3, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			called = true
-			write, collectionErr := batch.Collection("system")
+			write, collectionErr := batch.Table("system")
 			if collectionErr != nil {
 				return collectionErr
 			}
@@ -1321,7 +1321,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 
 	t.Run("seed", func(t *testing.T) {
 		dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-		if _, err := members[1].Collection.Put(
+		if _, err := members[1].Table.Put(
 			[]byte("row"), []byte(`{"value":"staged"}`),
 		); err != nil {
 			t.Fatal(err)
@@ -1352,7 +1352,7 @@ func TestCheckpointGroupTerminalSequenceRejectsMutationAdmission(t *testing.T) {
 		checkpointGroupTestRequireUnchangedOwner(
 			t, dir, group, beforeDirectory, beforeStats, beforeHeader, beforeCursor, beforeOwner,
 		)
-		if _, found, err := members[0].Collection.AppendRaw(nil, []byte("state")); err != nil || found {
+		if _, found, err := members[0].Table.AppendRaw(nil, []byte("state")); err != nil || found {
 			t.Fatalf("terminal seed row = found %v, err %v", found, err)
 		}
 	})
@@ -1445,9 +1445,9 @@ func TestCheckpointGroupTerminalMarkerTransitionalBoundary(t *testing.T) {
 			)
 			collections, log, group := openCheckpointGroupTestCopy(t, crashImage)
 			reopenedDir := log.dir
-			named := []NamedCollection{
-				{Name: "system", Collection: collections[0]},
-				{Name: "user", Collection: collections[1]},
+			named := []NamedTable{
+				{Name: "system", Table: collections[0]},
+				{Name: "user", Table: collections[1]},
 			}
 			checkpointGroupTestRequireRejectedTargetUpdate(
 				t, reopenedDir, group, log, named[:1], group.AppliedIndex(),
@@ -1500,7 +1500,7 @@ func TestCheckpointGroupTerminalTransitionalRecoveryDoesNotWrap(t *testing.T) {
 	}
 	beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 		crashImage,
 		TxnLogOptions{},
 		requests,
@@ -1513,7 +1513,7 @@ func TestCheckpointGroupTerminalTransitionalRecoveryDoesNotWrap(t *testing.T) {
 	if collections != nil || log != nil || recovered != nil ||
 		!errors.Is(err, ErrCheckpointGroupSequence) {
 		t.Fatalf(
-			"terminal transitional recovery = collections %v log %v group %v err %v",
+			"terminal transitional recovery = tables %v log %v group %v err %v",
 			collections,
 			log,
 			recovered,
@@ -1679,12 +1679,12 @@ func checkpointGroupTestStoreWithMarkerCapacity(
 	t testing.TB,
 	checkpointEvery uint64,
 	markerCapacity uint64,
-) (string, []NamedCollection, *TxnLog, *CheckpointGroup) {
+) (string, []NamedTable, *TxnLog, *CheckpointGroup) {
 	t.Helper()
 	dir := t.TempDir()
-	members := make([]NamedCollection, 0, 2)
+	members := make([]NamedTable, 0, 2)
 	for _, name := range []string{"system", "user"} {
-		members = append(members, openTxnNamedCollection(t, dir, name, txnTestOptions()))
+		members = append(members, openTxnNamedTable(t, dir, name, txnTestOptions()))
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{Capacity: markerCapacity})
 	if err != nil {
@@ -1856,7 +1856,7 @@ func checkpointGroupTestRequireTerminalReopenSucceeds(t *testing.T, dir string) 
 	beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 	for attempt := 0; attempt < 2; attempt++ {
 		requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-		collections, log, group, err := OpenCollectionsWithCheckpointGroup(
+		collections, log, group, err := OpenTablesWithCheckpointGroup(
 			crashImage,
 			TxnLogOptions{},
 			requests,
@@ -1865,7 +1865,7 @@ func checkpointGroupTestRequireTerminalReopenSucceeds(t *testing.T, dir string) 
 		)
 		if err != nil || len(collections) != 2 || log == nil || group == nil {
 			t.Fatalf(
-				"terminal reopen %d = collections %v log %v group %v err %v",
+				"terminal reopen %d = tables %v log %v group %v err %v",
 				attempt, collections, log, group, err,
 			)
 		}
@@ -1874,9 +1874,9 @@ func checkpointGroupTestRequireTerminalReopenSucceeds(t *testing.T, dir string) 
 		if applied == math.MaxUint64 {
 			t.Fatal("terminal reopen fixture has no legal next applied index")
 		}
-		named := []NamedCollection{
-			{Name: "system", Collection: collections[0]},
-			{Name: "user", Collection: collections[1]},
+		named := []NamedTable{
+			{Name: "system", Table: collections[0]},
+			{Name: "user", Table: collections[1]},
 		}
 		called := false
 		err = group.Update(

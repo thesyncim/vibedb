@@ -1,7 +1,7 @@
 // Package manifest implements crash-safe, generation-versioned corpus manifests
 // (MANIFEST-<gen>.json with an atomic CURRENT pointer), cryptographic artifact
 // pinning, lock-free reader reference counting, and reference-set-safe garbage
-// collection.
+// table.
 //
 // Each published generation is an immutable JSON document sealed by a canonical
 // SHA-256 digest (ManifestSHA256) and referencing a base segment, zero or more

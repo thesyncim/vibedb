@@ -165,7 +165,7 @@ type UnifiedPrimaryLeafBuilder struct {
 	patchValues  []unifiedPrimaryPatchValueDelta
 	patchInteger [24]byte
 	compact      compactPrimaryBuildScratch
-	// compactSummaryPointers are collection-catalog paths in canonical order.
+	// compactSummaryPointers are table-catalog paths in canonical order.
 	// The per-path extrema slices are reused across every leaf build; they hold
 	// canonical ordered scalar keys, never document strings.
 	compactSummaryPointers []vibejson.CompiledPointer
@@ -337,7 +337,7 @@ func (b *UnifiedPrimaryLeafBuilder) canonicalSpanIndex(
 
 // CanonicalSpanIndex certifies one already-normalized inline value using the
 // builder's bounded tape/workspace. Durable batch admission uses this wrapper
-// while the collection writer is held so the compact stripe verifier can reuse
+// while the table writer is held so the compact stripe verifier can reuse
 // the same scalar-hole certificate as the concurrent replacement lane.
 func (b *UnifiedPrimaryLeafBuilder) CanonicalSpanIndex(
 	src []byte,

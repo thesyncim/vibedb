@@ -195,7 +195,7 @@ func findUniqueConflictRowLocked(
 
 // resolveUniqueConflictCandidatesLocked resolves INSERT ... ON CONFLICT
 // (unique_col[, ...]) DO NOTHING / DO UPDATE candidates against both the
-// statement-local batch and the immutable table snapshot.
+// statement-local batch and the immutable snapshot.
 func (c *conn) resolveUniqueConflictCandidatesLocked(
 	ctx context.Context,
 	statement *query.DMLStatement,

@@ -12,7 +12,7 @@ import (
 
 // The resident engine of the O(delta) indexed write path.
 //
-// One immutable index epoch per collection: a fold base — the encoded exact
+// One immutable index epoch per table: a fold base — the encoded exact
 // term leaves, spanned across a deterministic content-defined cut set, plus a
 // flat open-addressed tileID → live-tile table — under a
 // generation-stamped, append-only overlay of per-term posting records and
@@ -85,7 +85,7 @@ const (
 )
 
 // primaryExactLazyInit captures the immutable Open-time inputs needed to
-// lazily hydrate an opened collection's exact-index fold base (live table +
+// lazily hydrate an opened table's exact-index fold base (live table +
 // spanned term leaves) on the first exact-index probe or first indexed write.
 type primaryExactLazyInit struct {
 	state  *fileStoreState
@@ -726,7 +726,7 @@ type retiredPrimaryExactEpoch struct {
 // (invariant 6): min(active leases, active read epochs,
 // oldestRecoveryGeneration). Epoch-slot point reads never touch postings,
 // but including them costs one recycle deferral and keeps one floor story.
-func (c *Collection) primaryExactReclaimFloor() uint64 {
+func (c *Table) primaryExactReclaimFloor() uint64 {
 	current := c.visibleLogicalViewNoError().generation
 	return c.effectiveRecoveryFloor(current)
 }
@@ -734,7 +734,7 @@ func (c *Collection) primaryExactReclaimFloor() uint64 {
 // returnPrimaryExactEpochLocked resets epoch and either returns it to the
 // bounded reuse pool or drops its overlay slabs when the retention ceiling
 // (primaryEpochPoolMaxSlabRetained) is already full.
-func (c *Collection) returnPrimaryExactEpochLocked(epoch *primaryExactEpoch) {
+func (c *Table) returnPrimaryExactEpochLocked(epoch *primaryExactEpoch) {
 	if epoch == nil {
 		return
 	}
@@ -750,7 +750,7 @@ func (c *Collection) returnPrimaryExactEpochLocked(epoch *primaryExactEpoch) {
 // recyclePrimaryExactEpochsLocked moves retired epochs the floor has passed
 // onto the reuse pool. Runs under the writer lock at fold points, so pool
 // membership never races a fold's allocation.
-func (c *Collection) recyclePrimaryExactEpochsLocked() {
+func (c *Table) recyclePrimaryExactEpochsLocked() {
 	if len(c.primaryEpochRetired) == 0 {
 		return
 	}
@@ -777,7 +777,7 @@ func (c *Collection) recyclePrimaryExactEpochsLocked() {
 // extents by the same documented remedy. Per-index leaf slice capacity is
 // retained across recycles (reset truncated without freeing), so the carry
 // of untouched leaves appends into warm storage.
-func (c *Collection) takePrimaryExactEpochLocked(indexCount int) *primaryExactEpoch {
+func (c *Table) takePrimaryExactEpochLocked(indexCount int) *primaryExactEpoch {
 	c.recyclePrimaryExactEpochsLocked()
 	if n := len(c.primaryEpochPool); n != 0 {
 		epoch := c.primaryEpochPool[n-1]
@@ -842,7 +842,7 @@ func pendingTileHead(
 // derivation; pending exposes a prepared-but-unlinked record set. This is
 // fold-side code: it may allocate (the per-mutation path never enters here
 // on the buffered lane).
-func (c *Collection) resolvePrimaryExactState(
+func (c *Table) resolvePrimaryExactState(
 	epoch *primaryExactEpoch,
 	atGen uint64,
 	drop func(storeio.BucketID) bool,
@@ -1060,7 +1060,7 @@ func (c *Collection) resolvePrimaryExactState(
 // publish gate is the epoch swap. The encode routes through the shared
 // cutter, so the output leaf set is byte-identical to a from-scratch rebuild
 // of the same final graph.
-func (c *Collection) prepareFoldedPrimaryExact(
+func (c *Table) prepareFoldedPrimaryExact(
 	atGen uint64,
 	baseGen uint64,
 	drop func(storeio.BucketID) bool,
@@ -1124,7 +1124,7 @@ type primaryExactFoldPlan struct {
 // lane's prepared-but-unlinked records; a rebase anywhere in the window
 // escalates to the full fold (a rebase voids base postings of terms that
 // received no record, which per-term dirty tracking cannot see).
-func (c *Collection) prepareDirtyPrimaryExactFold(
+func (c *Table) prepareDirtyPrimaryExactFold(
 	atGen, baseGen uint64, pending *primaryExactPrepared,
 ) (primaryExactPrepared, error) {
 	epoch := c.primaryEpoch
@@ -1203,7 +1203,7 @@ func (c *Collection) prepareDirtyPrimaryExactFold(
 // newest tile record ≤ atGen per touched tile. Growth pressure falls back to a
 // full re-insert into a larger table. Zero per-tile heap allocations and zero
 // GC pointers.
-func (c *Collection) foldLiveTable(
+func (c *Table) foldLiveTable(
 	epoch, fresh *primaryExactEpoch, atGen uint64,
 	pending *primaryExactPrepared,
 ) error {
@@ -1267,7 +1267,7 @@ func (c *Collection) foldLiveTable(
 // foldDirtyIndex splices one physical index: dirty rule-1 runs are re-cut
 // from merged base+overlay content, still-giant terms with touched stripes
 // are patched stripe by stripe, and everything else carries forward.
-func (c *Collection) foldDirtyIndex(
+func (c *Table) foldDirtyIndex(
 	epoch, fresh *primaryExactEpoch,
 	resident *primaryExactResident,
 	entries []uint32,
@@ -1460,7 +1460,7 @@ func (c *Collection) foldDirtyIndex(
 // its stripe pieces' posting counts (piece leaves are single-term, so their
 // posting count is the term's), or its packed match length in the one leaf
 // that can hold it.
-func (c *Collection) foldBaseTermPostingCount(
+func (c *Table) foldBaseTermPostingCount(
 	leaves []primaryExactLeaf, plan *primaryExactFoldPlan,
 ) (int, error) {
 	if plan.giantBefore {
@@ -1490,7 +1490,7 @@ func (c *Collection) foldBaseTermPostingCount(
 
 // foldBaseTermTileBits reads the term's base posting bits for one tile —
 // the writer-side probe restricted to the fold base.
-func (c *Collection) foldBaseTermTileBits(
+func (c *Table) foldBaseTermTileBits(
 	leaves []primaryExactLeaf, plan *primaryExactFoldPlan, tileID uint32,
 ) (uint64, error) {
 	at := -1
@@ -1534,7 +1534,7 @@ func (c *Collection) foldBaseTermTileBits(
 // the stripe pieces of still-giant touched terms in place. Untouched leaves
 // keep their encoded bytes and durable refs; only rebuilt stripe pieces are
 // fresh.
-func (c *Collection) foldCarryRun(
+func (c *Table) foldCarryRun(
 	epoch, fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
 	runStart, runEnd int,
@@ -1586,7 +1586,7 @@ func foldStripePlanFor(
 // stripes carry their leaves forward; touched stripes resolve base+overlay
 // and re-cut through the same rule-2/rule-3 path the full cutter uses, so
 // the piece set matches a from-scratch cut of the merged term byte for byte.
-func (c *Collection) foldPatchGiantTerm(
+func (c *Table) foldPatchGiantTerm(
 	epoch, fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
 	plan *primaryExactFoldPlan,
@@ -1739,7 +1739,7 @@ func (c *Collection) foldPatchGiantTerm(
 // foldRebuildRange re-cuts one dirty run: the base terms of leaves
 // [runStart, runEnd) merged with every touched term in the run's key range,
 // streamed through the shared cutter and encoded fresh.
-func (c *Collection) foldRebuildRange(
+func (c *Table) foldRebuildRange(
 	epoch, fresh *primaryExactEpoch,
 	leaves []primaryExactLeaf,
 	runStart, runEnd int,
@@ -1970,7 +1970,7 @@ func (c *Collection) foldRebuildRange(
 // admitted view, zero ref — the staging layer writes it durable).
 // stripeOnly restricts the cutter to the giant-term stripe path so a patched
 // stripe's pieces carry the piece flag exactly as a full cut would.
-func (c *Collection) foldEmitCutLeaves(
+func (c *Table) foldEmitCutLeaves(
 	fresh *primaryExactEpoch,
 	terms []storeio.IndexTermLeafTerm,
 	budget int,

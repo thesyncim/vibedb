@@ -70,10 +70,10 @@ func TestMutationBundleFailsClosedAtomicallyForUnprovableNarrowedRelation(t *tes
 	if code := bundleCompletionResult(t, fixture.machine, command); code != ResultWrongShard {
 		t.Fatalf("completion result=%d, want ResultWrongShard", code)
 	}
-	if raw, found, err := fixture.base.Collection.AppendRaw(nil, baseKey); err != nil || found || raw != nil {
+	if raw, found, err := fixture.base.Table.AppendRaw(nil, baseKey); err != nil || found || raw != nil {
 		t.Fatalf("base changed: raw=%q found=%v err=%v", raw, found, err)
 	}
-	if raw, found, err := fixture.global.Collection.AppendRaw(nil, globalKey); err != nil || found || raw != nil {
+	if raw, found, err := fixture.global.Table.AppendRaw(nil, globalKey); err != nil || found || raw != nil {
 		t.Fatalf("global changed: raw=%q found=%v err=%v", raw, found, err)
 	}
 }
@@ -120,11 +120,11 @@ func TestMutationOwnershipProofAcceptsInsideAndRejectsOutsideNarrowedRange(t *te
 	if code := bundleCompletionResult(t, fixture.machine, outside); code != ResultWrongShard {
 		t.Fatalf("outside result=%d", code)
 	}
-	raw, found, err := fixture.base.Collection.AppendRaw(nil, insideKey)
+	raw, found, err := fixture.base.Table.AppendRaw(nil, insideKey)
 	if err != nil || !found || !bytes.Equal(raw, insideValue) {
 		t.Fatalf("inside row=%q found=%v err=%v", raw, found, err)
 	}
-	if raw, found, err = fixture.base.Collection.AppendRaw(nil, outsideKey); err != nil || found || raw != nil {
+	if raw, found, err = fixture.base.Table.AppendRaw(nil, outsideKey); err != nil || found || raw != nil {
 		t.Fatalf("outside row=%q found=%v err=%v", raw, found, err)
 	}
 }
@@ -187,7 +187,7 @@ func TestRetainedPruneDeletesOnlyRowsProvenOutsideSealedRange(t *testing.T) {
 	if code := bundleCompletionResult(t, fixture.machine, blocked); code != ResultWrongShard {
 		t.Fatalf("mixed retained prune result=%d", code)
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, outsideKey); !found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, outsideKey); !found {
 		t.Fatal("atomic rejected prune deleted outside row")
 	}
 
@@ -212,13 +212,13 @@ func TestRetainedPruneDeletesOnlyRowsProvenOutsideSealedRange(t *testing.T) {
 	if code := bundleCompletionResult(t, fixture.machine, conflict); code != ResultIndexConflict {
 		t.Fatalf("stale global identity result=%d", code)
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, outsideKey); !found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, outsideKey); !found {
 		t.Fatal("global identity conflict partially deleted base row")
 	}
-	if keys := exactIndexKeys(t, fixture.base.Collection, fixture.index.Name, []byte(`"out"`)); len(keys) != 1 {
+	if keys := exactIndexKeys(t, fixture.base.Table, fixture.index.Name, []byte(`"out"`)); len(keys) != 1 {
 		t.Fatalf("global identity conflict changed local index = %q", keys)
 	}
-	if _, found, _ := fixture.global.Collection.AppendRaw(nil, globalKey); !found {
+	if _, found, _ := fixture.global.Table.AppendRaw(nil, globalKey); !found {
 		t.Fatal("global identity conflict deleted global row")
 	}
 	proof.BatchDigest = replication.Digest{8}
@@ -233,10 +233,10 @@ func TestRetainedPruneDeletesOnlyRowsProvenOutsideSealedRange(t *testing.T) {
 	if code := bundleCompletionResult(t, fixture.machine, insideGlobal); code != ResultWrongShard {
 		t.Fatalf("retained global row prune result=%d", code)
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, outsideKey); !found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, outsideKey); !found {
 		t.Fatal("retained global ownership refusal partially deleted base row")
 	}
-	if keys := exactIndexKeys(t, fixture.base.Collection, fixture.index.Name, []byte(`"out"`)); len(keys) != 1 {
+	if keys := exactIndexKeys(t, fixture.base.Table, fixture.index.Name, []byte(`"out"`)); len(keys) != 1 {
 		t.Fatalf("retained global ownership refusal changed local index = %q", keys)
 	}
 	proof.BatchDigest = replication.Digest{9}
@@ -250,19 +250,19 @@ func TestRetainedPruneDeletesOnlyRowsProvenOutsideSealedRange(t *testing.T) {
 	if code := bundleCompletionResult(t, fixture.machine, accepted); code != ResultApplied {
 		t.Fatalf("outside retained prune result=%d", code)
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, outsideKey); found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, outsideKey); found {
 		t.Fatal("outside sealed row survived retained prune")
 	}
-	if keys := exactIndexKeys(t, fixture.base.Collection, fixture.index.Name, []byte(`"out"`)); len(keys) != 0 {
+	if keys := exactIndexKeys(t, fixture.base.Table, fixture.index.Name, []byte(`"out"`)); len(keys) != 0 {
 		t.Fatalf("orphan local-index rows = %q", keys)
 	}
-	if _, found, _ := fixture.global.Collection.AppendRaw(nil, globalKey); found {
+	if _, found, _ := fixture.global.Table.AppendRaw(nil, globalKey); found {
 		t.Fatal("orphan global-index row survived retained prune")
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, insideKey); !found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, insideKey); !found {
 		t.Fatal("retained in-range row was deleted")
 	}
-	if _, found, _ := fixture.global.Collection.AppendRaw(nil, retainedGlobalKey); !found {
+	if _, found, _ := fixture.global.Table.AppendRaw(nil, retainedGlobalKey); !found {
 		t.Fatal("retained global-index row was deleted")
 	}
 }
@@ -282,7 +282,7 @@ func TestUnprovableMutationRelationRemainsCompatibleForCompleteRange(t *testing.
 	if code := bundleCompletionResult(t, fixture.machine, command); code != ResultApplied {
 		t.Fatalf("full-range result=%d", code)
 	}
-	raw, found, err := fixture.global.Collection.AppendRaw(nil, key)
+	raw, found, err := fixture.global.Table.AppendRaw(nil, key)
 	if err != nil || !found || !bytes.Equal(raw, value) {
 		t.Fatalf("global row=%q found=%v err=%v", raw, found, err)
 	}
@@ -316,7 +316,7 @@ func TestFusedTransactionPersistsExactWrongShardVoteForUnprovableRelation(t *tes
 	controlKey, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleTarget, id,
 	)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("wrong-shard vote found=%v err=%v", found, err)
 	}

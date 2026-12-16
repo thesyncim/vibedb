@@ -10,7 +10,7 @@ import (
 
 func TestCheckpointGroupTailFittingAppendsPreserveTopologyAndCheckpointCut(t *testing.T) {
 	dir, members, group := newTailSplitFixture(t, 4096)
-	user := members[1].Collection
+	user := members[1].Table
 	startTailFittingLineage(t, members, group)
 	if got := len(user.primaryTailSplit.leaves); got < 2 {
 		t.Fatalf("initial tail lineage leaves = %d, want at least 2", got)
@@ -89,11 +89,11 @@ func TestCheckpointGroupTailFittingAppendsPreserveTopologyAndCheckpointCut(t *te
 func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.T) {
 	tests := []struct {
 		name   string
-		mutate func(*testing.T, []NamedCollection, *CheckpointGroup) (map[string][]byte, uint64)
+		mutate func(*testing.T, []NamedTable, *CheckpointGroup) (map[string][]byte, uint64)
 	}{
 		{
 			name: "same-tail-replacement",
-			mutate: func(t *testing.T, members []NamedCollection, group *CheckpointGroup) (map[string][]byte, uint64) {
+			mutate: func(t *testing.T, members []NamedTable, group *CheckpointGroup) (map[string][]byte, uint64) {
 				const row = 128
 				key := []byte(fmt.Sprintf("tail-row-%08d", row))
 				value := []byte(`{"n":128,"payload":"replacement"}`)
@@ -109,7 +109,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 		},
 		{
 			name: "mixed-replacement-and-append",
-			mutate: func(t *testing.T, members []NamedCollection, group *CheckpointGroup) (map[string][]byte, uint64) {
+			mutate: func(t *testing.T, members []NamedTable, group *CheckpointGroup) (map[string][]byte, uint64) {
 				const replacementRow = 128
 				replacementKey := []byte(fmt.Sprintf("tail-row-%08d", replacementRow))
 				replacementValue := []byte(`{"n":128,"payload":"mixed replacement"}`)
@@ -130,8 +130,8 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 		},
 		{
 			name: "absent-interior-key-insert",
-			mutate: func(t *testing.T, members []NamedCollection, group *CheckpointGroup) (map[string][]byte, uint64) {
-				user := members[1].Collection
+			mutate: func(t *testing.T, members []NamedTable, group *CheckpointGroup) (map[string][]byte, uint64) {
+				user := members[1].Table
 				lower, interior := tailFittingInteriorKey(t, user, 129)
 				value := []byte(`{"n":129,"payload":"interior"}`)
 				if err := updateTailFittingBatch(group, members, 1, func(write *WriteBatch) error {
@@ -149,7 +149,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			_, members, group := newTailSplitFixture(t, 4096)
-			user := members[1].Collection
+			user := members[1].Table
 			startTailFittingLineage(t, members, group)
 			fitBefore := group.Stats()
 			fitBeforeUser := user.Stats()
@@ -198,7 +198,7 @@ func TestCheckpointGroupTailFitQualificationDoesNotLeakAcrossBatches(t *testing.
 }
 
 func startTailFittingLineage(
-	t *testing.T, members []NamedCollection, group *CheckpointGroup,
+	t *testing.T, members []NamedTable, group *CheckpointGroup,
 ) {
 	t.Helper()
 	if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
@@ -210,13 +210,13 @@ func startTailFittingLineage(
 	if err := writeTailSplitRows(group, members[1:], "user", 64); err != nil {
 		t.Fatalf("split tail-fitting rows: %v", err)
 	}
-	if user := members[1].Collection; user.primaryTailSplit == nil {
+	if user := members[1].Table; user.primaryTailSplit == nil {
 		t.Fatal("first rightmost append did not establish a volatile tail lineage")
 	}
 }
 
 func appendTailFittingRows(
-	group *CheckpointGroup, members []NamedCollection, start, count int,
+	group *CheckpointGroup, members []NamedTable, start, count int,
 ) error {
 	return updateTailFittingBatch(group, members, uint64(count), func(write *WriteBatch) error {
 		for row := start; row < start+count; row++ {
@@ -233,7 +233,7 @@ func appendTailFittingRows(
 
 func updateTailFittingBatch(
 	group *CheckpointGroup,
-	members []NamedCollection,
+	members []NamedTable,
 	span uint64,
 	mutate func(*WriteBatch) error,
 ) error {
@@ -241,7 +241,7 @@ func updateTailFittingBatch(
 	return group.UpdateConsecutive(
 		first, first+span-1, members[1:], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("user")
+			write, err := batch.Table("user")
 			if err != nil {
 				return err
 			}
@@ -268,7 +268,7 @@ func tailFittingRows(count int) map[string][]byte {
 	return rows
 }
 
-func assertTailFittingRows(t *testing.T, collection *Collection, want map[string][]byte) {
+func assertTailFittingRows(t *testing.T, collection *Table, want map[string][]byte) {
 	t.Helper()
 	snapshot, err := collection.Snapshot()
 	if err != nil {
@@ -292,7 +292,7 @@ func assertTailFittingRows(t *testing.T, collection *Collection, want map[string
 	}
 }
 
-func assertTailFittingPointRows(t *testing.T, collection *Collection, want map[string][]byte) {
+func assertTailFittingPointRows(t *testing.T, collection *Table, want map[string][]byte) {
 	t.Helper()
 	for key, expected := range want {
 		value, found, err := collection.AppendRaw(nil, []byte(key))
@@ -303,7 +303,7 @@ func assertTailFittingPointRows(t *testing.T, collection *Collection, want map[s
 	}
 }
 
-func tailFittingRouteBuckets(t *testing.T, collection *Collection) []storeio.BucketID {
+func tailFittingRouteBuckets(t *testing.T, collection *Table) []storeio.BucketID {
 	t.Helper()
 	router := collection.primaryRouter.Load()
 	if router == nil {
@@ -320,7 +320,7 @@ func tailFittingRouteBuckets(t *testing.T, collection *Collection) []storeio.Buc
 	return buckets
 }
 
-func tailFittingLineageLocalIDs(collection *Collection) []uint16 {
+func tailFittingLineageLocalIDs(collection *Table) []uint16 {
 	if collection.primaryTailSplit == nil {
 		return nil
 	}
@@ -356,7 +356,7 @@ func equalTailFittingLocals(left, right []uint16) bool {
 }
 
 func tailFittingInteriorKey(
-	t *testing.T, collection *Collection, rowCount int,
+	t *testing.T, collection *Table, rowCount int,
 ) ([]byte, []byte) {
 	t.Helper()
 	lineage := collection.primaryTailSplit

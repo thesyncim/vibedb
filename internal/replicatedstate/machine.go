@@ -26,11 +26,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// SystemCollectionName is the reserved durable collection name owned by a
-// Machine. Catalogs and adapters must reject it as a user collection name.
-const SystemCollectionName = "__vibedb_replicated_state"
+// SystemTableName is the reserved durable table name owned by a
+// Machine. Catalogs and adapters must reject it as a user table name.
+const SystemTableName = "__vibedb_replicated_state"
 
-const systemCollectionName = SystemCollectionName
+const systemTableName = SystemTableName
 
 var (
 	stateKey              = []byte{0}
@@ -38,7 +38,7 @@ var (
 )
 
 // Machine is a serial, unserved implementation of raftmodel.StateMachine.
-// Every supplied collection must be exclusively mutated through this Machine
+// Every supplied table must be exclusively mutated through this Machine
 // while it is open.
 type Machine struct {
 	mu sync.RWMutex
@@ -46,12 +46,12 @@ type Machine struct {
 	binding            Binding
 	bootstrap          []byte
 	bootstrapDigest    [32]byte
-	system             CollectionTarget
+	system             TableTarget
 	userName           string
-	user               CollectionTarget
-	relations          []relationCollection
+	user               TableTarget
+	relations          []relationTable
 	manifestDigest     [sha256.Size]byte
-	members            []durable.NamedCollection
+	members            []durable.NamedTable
 	distribution       []byte
 	shard              []byte
 	applyContract      [32]byte
@@ -68,7 +68,7 @@ type Machine struct {
 	mutationInline        [8]finalMutation
 	bundlePlan            []finalMutation
 	bundleRelations       []plannedRelationChanges
-	transitionMembers     []durable.NamedCollection
+	transitionMembers     []durable.NamedTable
 	batchTelemetry        normalBatchTelemetry
 	txnLog                *durable.TxnLog
 	checkpointGroup       *durable.CheckpointGroup
@@ -93,7 +93,7 @@ type Machine struct {
 	// TransitionCaptureFactory or by adopting an identical local capture).
 	// It names the attached capture only while it equals capture.
 	splitCapture TransitionCapture
-	// retiredCaptureBacklog records that the reserved capture collection holds
+	// retiredCaptureBacklog records that the reserved capture table holds
 	// records of a retired split capture that nothing references. Apply drains
 	// one bounded batch per entry; begin paths drain it to completion.
 	retiredCaptureBacklog bool
@@ -162,32 +162,32 @@ type openInputs struct {
 	binding         Binding
 	bootstrap       []byte
 	bootstrapDigest [sha256.Size]byte
-	system          CollectionTarget
+	system          TableTarget
 	userName        string
-	user            CollectionTarget
-	relations       []relationCollection
+	user            TableTarget
+	relations       []relationTable
 	manifestDigest  [sha256.Size]byte
-	members         []durable.NamedCollection
+	members         []durable.NamedTable
 	applyContract   [32]byte
 	txnLog          *durable.TxnLog
 	checkpointGroup *durable.CheckpointGroup
 	options         Options
 }
 
-// Open validates and freezes one system collection and exactly one user
-// collection. An empty system collection represents a not-yet-installed static
-// bootstrap and is valid only with an empty user collection.
+// Open validates and freezes one system table and exactly one user
+// table. An empty system table represents a not-yet-installed static
+// bootstrap and is valid only with an empty user table.
 func Open(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	userSpec UserCollection,
+	system TableTarget,
+	userSpec UserTable,
 	txnLog *durable.TxnLog,
 	options Options,
 ) (result *Machine, resultErr error) {
 	return OpenBundle(
 		binding, bootstrap, system,
-		[]RelationCollection{{
+		[]RelationTable{{
 			Relation: 1, Kind: RelationJSON, Name: userSpec.Name, Target: userSpec.Target,
 			LocalIndexes: userSpec.LocalIndexes,
 		}},
@@ -195,30 +195,30 @@ func Open(
 	)
 }
 
-// OpenBundle validates and freezes one hidden system collection plus a dense,
+// OpenBundle validates and freezes one hidden system table plus a dense,
 // schema-generation-bound relation bundle. Every relation handle is included
 // in the fixed transaction/checkpoint membership before committed input can be
 // admitted.
 func OpenBundle(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	relationSpecs []RelationCollection,
+	system TableTarget,
+	relationSpecs []RelationTable,
 	txnLog *durable.TxnLog,
 	options Options,
 ) (result *Machine, resultErr error) {
 	if len(relationSpecs) == 0 {
-		return nil, ErrInvalidCollection
+		return nil, ErrInvalidTable
 	}
 	prepared, err := prepareOpenInputs(
 		binding, bootstrap, system,
-		UserCollection{Name: relationSpecs[0].Name, Target: relationSpecs[0].Target},
+		UserTable{Name: relationSpecs[0].Name, Target: relationSpecs[0].Target},
 		txnLog, options, true,
 	)
 	if err != nil {
 		return nil, err
 	}
-	relations, manifest, err := prepareRelationCollections(binding, relationSpecs)
+	relations, manifest, err := prepareRelationTables(binding, relationSpecs)
 	if err != nil {
 		return nil, err
 	}
@@ -234,28 +234,28 @@ func OpenBundle(
 	prepared.relations = relations
 	prepared.manifestDigest = manifest
 	prepared.applyContract = contract
-	prepared.members = make([]durable.NamedCollection, 1, len(relations)+1)
-	prepared.members[0] = durable.NamedCollection{
-		Name: systemCollectionName, Collection: system.Collection,
+	prepared.members = make([]durable.NamedTable, 1, len(relations)+1)
+	prepared.members[0] = durable.NamedTable{
+		Name: systemTableName, Table: system.Table,
 	}
 	for i := range relations {
-		prepared.members = append(prepared.members, durable.NamedCollection{
-			Name: relations[i].name, Collection: relations[i].target.Collection,
+		prepared.members = append(prepared.members, durable.NamedTable{
+			Name: relations[i].name, Table: relations[i].target.Table,
 		})
 	}
-	if target := options.TransitionCaptureTarget; target.Collection != nil || target.Name != "" {
+	if target := options.TransitionCaptureTarget; target.Table != nil || target.Name != "" {
 		if !validReservedTransitionCaptureTarget(target, system, relations) {
 			return nil, ErrTransitionCapture
 		}
-		prepared.members = append(prepared.members, durable.NamedCollection{
-			Name: target.Name, Collection: target.Collection,
+		prepared.members = append(prepared.members, durable.NamedTable{
+			Name: target.Name, Table: target.Table,
 		})
 	}
 	if options.CheckpointGroup != nil && !options.CheckpointGroup.Owns(prepared.members) {
 		return nil, fmt.Errorf("%w: checkpoint-group bundle ownership", ErrInvalidOptions)
 	}
-	if err := txnLog.ValidateCollections(prepared.members); err != nil {
-		return nil, fmt.Errorf("%w: transaction-log bundle binding: %w", ErrInvalidCollection, err)
+	if err := txnLog.ValidateTables(prepared.members); err != nil {
+		return nil, fmt.Errorf("%w: transaction-log bundle binding: %w", ErrInvalidTable, err)
 	}
 	if err := validateBundleTransactionProfile(system, relations, options); err != nil {
 		return nil, fmt.Errorf("%w: bundle transaction profile", err)
@@ -273,7 +273,7 @@ func OpenBundle(
 			return nil, err
 		}
 	}
-	cut, err := durable.SnapshotCollections(prepared.members)
+	cut, err := durable.SnapshotTables(prepared.members)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +283,7 @@ func OpenBundle(
 			resultErr = errors.Join(resultErr, closeErr)
 		}
 	}()
-	userSnapshot, ok := cut.Collection(userName)
+	userSnapshot, ok := cut.Table(userName)
 	if !ok || userSnapshot == nil {
 		return nil, fmt.Errorf("%w: missing user snapshot", ErrInconsistentSnapshot)
 	}
@@ -296,7 +296,7 @@ func OpenBundle(
 		return nil, ErrSchemaTransition
 	}
 	for i := range m.relations {
-		snapshot, exists := cut.Collection(m.relations[i].name)
+		snapshot, exists := cut.Table(m.relations[i].name)
 		if !exists || snapshot == nil || snapshot.Generation() == 0 {
 			return nil, fmt.Errorf("%w: missing relation snapshot", ErrInconsistentSnapshot)
 		}
@@ -333,7 +333,7 @@ func OpenBundle(
 	if err != nil {
 		return nil, fmt.Errorf("user collection %q: %w", userName, err)
 	}
-	systemSnapshot, ok := cut.Collection(systemCollectionName)
+	systemSnapshot, ok := cut.Table(systemTableName)
 	if !ok || systemSnapshot == nil {
 		return nil, fmt.Errorf("%w: missing system snapshot", ErrInconsistentSnapshot)
 	}
@@ -365,7 +365,7 @@ func OpenBundle(
 		}
 		relationRowsPresent := false
 		for i := range m.relations {
-			snapshot, _ := cut.Collection(m.relations[i].name)
+			snapshot, _ := cut.Table(m.relations[i].name)
 			relationRowsPresent = relationRowsPresent || snapshot.Len() != 0
 		}
 		if sessionCount != 0 || slotCount != 0 || relationRowsPresent {
@@ -397,7 +397,7 @@ func OpenBundle(
 				return nil, encodeErr
 			}
 			matched, seedErr := m.checkpointGroup.ValidateSeedState(
-				state.Applied, systemCollectionName, envelope,
+				state.Applied, systemTableName, envelope,
 			)
 			// The seed is the exact source state at its artifact cut. A live
 			// source may most recently have applied a normal/session or
@@ -491,8 +491,8 @@ func OpenBundle(
 	var retiredCaptureActivation *SplitCaptureActivation
 	if activeActivation != nil &&
 		activeActivation.Command.BindingDigest != SplitCaptureBindingDigest(state.Binding) {
-		if m.reservedCaptureTarget.Collection != nil && m.reservedCaptureTarget.Collection.Len() > 1 {
-			_, finished, finishErr := m.reservedCaptureTarget.Collection.AppendRaw(nil, captureFinishSentinelKey[:])
+		if m.reservedCaptureTarget.Table != nil && m.reservedCaptureTarget.Table.Len() > 1 {
+			_, finished, finishErr := m.reservedCaptureTarget.Table.AppendRaw(nil, captureFinishSentinelKey[:])
 			if finishErr != nil {
 				return nil, finishErr
 			}
@@ -521,9 +521,9 @@ func OpenBundle(
 		if captureErr != nil || capture == nil {
 			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
 		}
-		if m.reservedCaptureTarget.Collection == nil &&
-			capture.Target().Collection != nil &&
-			capture.Target().Name == TransitionCaptureCollectionName {
+		if m.reservedCaptureTarget.Table == nil &&
+			capture.Target().Table != nil &&
+			capture.Target().Name == TransitionCaptureTableName {
 			if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
 				return nil, err
 			}
@@ -540,9 +540,9 @@ func OpenBundle(
 		if captureErr != nil || capture == nil {
 			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
 		}
-		if m.reservedCaptureTarget.Collection == nil &&
-			capture.Target().Collection != nil &&
-			capture.Target().Name == TransitionCaptureCollectionName {
+		if m.reservedCaptureTarget.Table == nil &&
+			capture.Target().Table != nil &&
+			capture.Target().Name == TransitionCaptureTableName {
 			if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
 				return nil, err
 			}
@@ -627,7 +627,7 @@ func newMachineFromOpenInputs(prepared openInputs) *Machine {
 		options:   prepared.options,
 		routeGate: gate, routeGateMaxRecords: routeGateMax,
 		reservedCaptureTarget: prepared.options.TransitionCaptureTarget,
-		transitionMembers:     make([]durable.NamedCollection, 0, len(prepared.relations)+2),
+		transitionMembers:     make([]durable.NamedTable, 0, len(prepared.relations)+2),
 	}
 }
 
@@ -641,8 +641,8 @@ func routeGateRecordLimit() uint64 {
 func prepareOpenInputs(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	userSpec UserCollection,
+	system TableTarget,
+	userSpec UserTable,
 	txnLog *durable.TxnLog,
 	options Options,
 	deferBundleMembership bool,
@@ -660,17 +660,17 @@ func prepareOpenInputs(
 		system.ValidationDigest != ([32]byte{}) || system.Validator != nil ||
 		system.ObserveMutationAttempt != nil {
 		return openInputs{}, fmt.Errorf(
-			"%w: system collection requires opaque binary validation", ErrInvalidCollection,
+			"%w: system collection requires opaque binary validation", ErrInvalidTable,
 		)
 	}
 	if txnLog == nil {
 		return openInputs{}, fmt.Errorf("%w: nil transaction log", ErrInvalidOptions)
 	}
 	userName, user := userSpec.Name, userSpec.Target
-	if userName == "" || userName == systemCollectionName ||
-		len(userName) > replication.MaxCollectionBytes || !utf8.ValidString(userName) ||
+	if userName == "" || userName == systemTableName ||
+		len(userName) > replication.MaxTableBytes || !utf8.ValidString(userName) ||
 		strings.IndexByte(userName, 0) >= 0 {
-		return openInputs{}, fmt.Errorf("%w: user collection name", ErrInvalidCollection)
+		return openInputs{}, fmt.Errorf("%w: user collection name", ErrInvalidTable)
 	}
 	if err := user.validate(); err != nil {
 		return openInputs{}, fmt.Errorf("user collection %q: %w", userName, err)
@@ -678,19 +678,19 @@ func prepareOpenInputs(
 	if user.Validation != ValidationDeterministicMutation {
 		return openInputs{}, fmt.Errorf(
 			"user collection %q: %w: deterministic validation is required",
-			userName, ErrInvalidCollection,
+			userName, ErrInvalidTable,
 		)
 	}
 	if user.Limits.MaxKeyBytes > replication.MaxMutationKeyBytes ||
 		user.Limits.MaxDocumentBytes > replication.MaxMutationValueBytes ||
 		user.Limits.MaxDistinctMutations > MaxDistinctMutations {
 		return openInputs{}, fmt.Errorf(
-			"%w: user limits exceed the command profile", ErrInvalidCollection,
+			"%w: user limits exceed the command profile", ErrInvalidTable,
 		)
 	}
-	if user.Collection == system.Collection {
+	if user.Table == system.Table {
 		return openInputs{}, fmt.Errorf(
-			"%w: system and user handles alias", ErrInvalidCollection,
+			"%w: system and user handles alias", ErrInvalidTable,
 		)
 	}
 	if options.CheckpointGroup != nil && !deferBundleMembership &&
@@ -699,7 +699,7 @@ func prepareOpenInputs(
 			"%w: checkpoint-group capture startup", ErrInvalidOptions,
 		)
 	}
-	requiredSystem, limitsOK := RequiredSystemCollectionLimits(
+	requiredSystem, limitsOK := RequiredSystemTableLimits(
 		options.RetryWindow, options.RequestLedgerRange.enabled(),
 	)
 	if !limitsOK || system.Limits.MaxKeyBytes < requiredSystem.MaxKeyBytes ||
@@ -707,7 +707,7 @@ func prepareOpenInputs(
 		system.Limits.MaxDistinctMutations < requiredSystem.MaxDistinctMutations ||
 		system.Limits.MaxBatchBytes < requiredSystem.MaxBatchBytes {
 		return openInputs{}, fmt.Errorf(
-			"%w: system collection cannot hold bounded records", ErrInvalidCollection,
+			"%w: system collection cannot hold bounded records", ErrInvalidTable,
 		)
 	}
 	maxUserBatchBytes := min(user.Limits.MaxBatchBytes, replication.MaxCommandBytes)
@@ -738,7 +738,7 @@ func prepareOpenInputs(
 		txnLog: txnLog, checkpointGroup: options.CheckpointGroup, options: options,
 	}
 	if !deferBundleMembership {
-		relations, manifest, relationErr := prepareRelationCollections(binding, []RelationCollection{{
+		relations, manifest, relationErr := prepareRelationTables(binding, []RelationTable{{
 			Relation: 1, Kind: RelationJSON, Name: userName, Target: user,
 			LocalIndexes: userSpec.LocalIndexes,
 		}})
@@ -756,16 +756,16 @@ func prepareOpenInputs(
 		if relationErr != nil {
 			return openInputs{}, relationErr
 		}
-		prepared.members = []durable.NamedCollection{
-			{Name: systemCollectionName, Collection: system.Collection},
-			{Name: userName, Collection: user.Collection},
+		prepared.members = []durable.NamedTable{
+			{Name: systemTableName, Table: system.Table},
+			{Name: userName, Table: user.Table},
 		}
-		if target := options.TransitionCaptureTarget; target.Collection != nil || target.Name != "" {
+		if target := options.TransitionCaptureTarget; target.Table != nil || target.Name != "" {
 			if !validReservedTransitionCaptureTarget(target, system, relations) {
 				return openInputs{}, ErrTransitionCapture
 			}
-			prepared.members = append(prepared.members, durable.NamedCollection{
-				Name: target.Name, Collection: target.Collection,
+			prepared.members = append(prepared.members, durable.NamedTable{
+				Name: target.Name, Table: target.Table,
 			})
 		}
 		if options.CheckpointGroup != nil && !options.CheckpointGroup.Owns(prepared.members) {
@@ -773,9 +773,9 @@ func prepareOpenInputs(
 				"%w: checkpoint-group ownership", ErrInvalidOptions,
 			)
 		}
-		if err := txnLog.ValidateCollections(prepared.members); err != nil {
+		if err := txnLog.ValidateTables(prepared.members); err != nil {
 			return openInputs{}, fmt.Errorf(
-				"%w: transaction-log binding: %w", ErrInvalidCollection, err,
+				"%w: transaction-log binding: %w", ErrInvalidTable, err,
 			)
 		}
 		if err := validateBundleTransactionProfile(system, relations, options); err != nil {

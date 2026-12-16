@@ -63,7 +63,7 @@ func AppendCommonPrimaryUnifiedLeafStarts(
 //
 // builder is caller-owned reusable workspace. Planning is deterministic in
 // records and uses the canonical compact value preparation, including mixed
-// inline/overflow rows and collection summary paths.
+// inline/overflow rows and table summary paths.
 func AppendCommonPrimaryCompactLeafStarts(
 	dst []int,
 	builder *UnifiedPrimaryLeafBuilder,

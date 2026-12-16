@@ -237,7 +237,7 @@ func TestBeforeImageWindowOversizedRecordResetsTheFloor(t *testing.T) {
 		{key: []byte("small"), before: []byte("x"), beforeFound: true},
 		{key: []byte("large"), before: bytes.Repeat([]byte("y"), 200), beforeFound: true},
 	}
-	relations := []relationCollection{{id: 1}}
+	relations := []relationTable{{id: 1}}
 	window.recordChanges(relations, changes, []plannedRelationChanges{{ordinal: 0, start: 0, end: 2}},
 		beforeImageTS(30), beforeImageTS(31), 7)
 	if window.floor() != beforeImageTS(31) || window.recordCount() != 0 {
@@ -273,7 +273,7 @@ func TestBeforeImageWindowWarmAppendDoesNotAllocate(t *testing.T) {
 		changes:   []finalMutation{{key: key, described: true, beforeFound: true}},
 		relations: []plannedRelationChanges{{ordinal: 0, start: 0, end: 1}},
 	}
-	relations := []relationCollection{{id: 1}}
+	relations := []relationTable{{id: 1}}
 	stageOne := func() {
 		wall++
 		staging.stage(0, before)

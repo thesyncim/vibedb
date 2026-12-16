@@ -158,9 +158,9 @@ func (p filePageCatalogPlan) ref(ordinal uint16) storeio.PageRef {
 	}
 }
 
-// fileStoreCollectionOptionFlags returns durable collection semantics carried
+// fileStoreTableOptionFlags returns durable table semantics carried
 // through every root generation.
-func fileStoreCollectionOptionFlags(
+func fileStoreTableOptionFlags(
 	options store.Options,
 	hasSkipIndexes bool,
 	hasTinIndexes bool,
@@ -192,7 +192,7 @@ func hasTinIndexDefinitions(definitions []store.IndexDefinition) bool {
 	return false
 }
 
-// normalizeOpenedFileStoreOptions reconstructs every frozen collection option
+// normalizeOpenedFileStoreOptions reconstructs every frozen table option
 // from the selected root and its exact catalog before any cache, committer, or
 // schema resource is built. Non-zero/non-empty caller values are assertions;
 // runtime-only tuning remains caller controlled.
@@ -216,7 +216,7 @@ func normalizeOpenedFileStoreOptions(
 		(hasIndexes || hasSkipIndexes || hasSchema || root.IndexMaxDepth != 0)
 	catalogAsserted := supplied.Indexes != nil ||
 		supplied.SkipIndexes != nil ||
-		supplied.Collection.Schema != nil || supplied.OpaqueValues
+		supplied.Table.Schema != nil || supplied.OpaqueValues
 	if root.IndexCount != uint32(catalog.PhysicalIndexCount()) ||
 		(root.Options&storeio.StateOptionSchema != 0) != hasSchema ||
 		(root.Options&storeio.StateOptionSkipIndexes != 0) != hasSkipIndexes ||
@@ -257,23 +257,23 @@ func normalizeOpenedFileStoreOptions(
 			supplied.MaxDocumentBytes != int(root.MaxDocumentBytes) ||
 		supplied.PhysicalCapacityBytes != 0 &&
 			supplied.PhysicalCapacityBytes != root.PhysicalCapacityBytes ||
-		supplied.Collection.IndexOptions.MaxDepth > 0 &&
-			supplied.Collection.IndexOptions.MaxDepth !=
+		supplied.Table.IndexOptions.MaxDepth > 0 &&
+			supplied.Table.IndexOptions.MaxDepth !=
 				int(root.IndexMaxDepth) {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"vibedb: collection persisted option mismatch",
+			"vibedb: table persisted option mismatch",
 		)
 	}
 	persistedFlags := root.Options &
 		(storeio.StateOptionSchema | storeio.StateOptionSkipIndexes |
 			storeio.StateOptionTinIndexes | storeio.StateOptionOpaqueValues)
-	assertedFlags := fileStoreCollectionOptionFlags(
-		supplied.Collection, len(supplied.SkipIndexes) != 0,
+	assertedFlags := fileStoreTableOptionFlags(
+		supplied.Table, len(supplied.SkipIndexes) != 0,
 		hasTinIndexDefinitions(supplied.Indexes), supplied.OpaqueValues,
 	)
 	if assertedFlags&^persistedFlags != 0 {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"vibedb: collection persisted representation mismatch",
+			"vibedb: table persisted representation mismatch",
 		)
 	}
 
@@ -285,7 +285,7 @@ func normalizeOpenedFileStoreOptions(
 	options.MaxDocumentBytes = int(root.MaxDocumentBytes)
 	options.PhysicalCapacityBytes = root.PhysicalCapacityBytes
 	options.OpaqueValues = hasOpaqueValues
-	options.Collection.IndexOptions.MaxDepth = int(root.IndexMaxDepth)
+	options.Table.IndexOptions.MaxDepth = int(root.IndexMaxDepth)
 	if options.Indexes == nil {
 		options.Indexes = make(
 			[]store.IndexDefinition,
@@ -311,7 +311,7 @@ func normalizeOpenedFileStoreOptions(
 	if options.SkipIndexes == nil {
 		options.SkipIndexes = slices.Clone(definition.SkipPaths)
 	}
-	if options.Collection.Schema == nil && definition.Schema != nil {
+	if options.Table.Schema == nil && definition.Schema != nil {
 		fields := make(
 			[]store.SchemaField, len(definition.Schema.Fields),
 		)
@@ -331,7 +331,7 @@ func normalizeOpenedFileStoreOptions(
 				storeio.ErrPageCatalogCorrupt, err,
 			)
 		}
-		options.Collection.Schema = schema
+		options.Table.Schema = schema
 	}
 
 	normalized, err := options.normalized()
@@ -341,7 +341,7 @@ func normalizeOpenedFileStoreOptions(
 	if !normalized.pageCatalog.Equal(catalog) {
 		if catalogAsserted {
 			return normalizedFileStoreOptions{}, fmt.Errorf(
-				"vibedb: collection exact catalog assertion mismatch",
+				"vibedb: table exact catalog assertion mismatch",
 			)
 		}
 		return normalizedFileStoreOptions{}, fmt.Errorf(
@@ -352,10 +352,10 @@ func normalizeOpenedFileStoreOptions(
 	if root.IndexCount != uint32(len(normalized.indexes)) ||
 		root.IndexCatalogHash != normalized.indexCatalogHash ||
 		root.IndexMaxDepth !=
-			uint32(max(normalized.Collection.IndexOptions.MaxDepth, 0)) ||
+			uint32(max(normalized.Table.IndexOptions.MaxDepth, 0)) ||
 		persistedFlags !=
-			fileStoreCollectionOptionFlags(
-				normalized.Collection, len(normalized.SkipIndexes) != 0,
+			fileStoreTableOptionFlags(
+				normalized.Table, len(normalized.SkipIndexes) != 0,
 				len(normalized.tinIndexes) != 0, normalized.OpaqueValues,
 			) {
 		return normalizedFileStoreOptions{}, fmt.Errorf(

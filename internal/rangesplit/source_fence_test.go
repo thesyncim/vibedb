@@ -44,17 +44,17 @@ func activateLaggedCapture(t *testing.T, p *Partitioner, f sourceCaptureFixture)
 		}
 	}
 	var active *SourceCapture
-	f.options.TransitionCaptureTarget = replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureCollectionName, Collection: f.capture}
+	f.options.TransitionCaptureTarget = replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureTableName, Table: f.capture}
 	f.options.TransitionCaptureFactory = func(a replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
 		p, err := OpenPortablePartitioner(a.Command.Spec)
 		if err != nil {
 			return nil, err
 		}
-		active, err = NewSourceCapture(p, replicatedstate.TransitionCaptureCollectionName, f.capture)
+		active, err = NewSourceCapture(p, replicatedstate.TransitionCaptureTableName, f.capture)
 		return active, err
 	}
 	open := func() {
-		f.machine, err = replicatedstate.Open(f.binding, f.bootstrap, f.system, replicatedstate.UserCollection{Name: "docs", Target: f.user}, f.log, f.options)
+		f.machine, err = replicatedstate.Open(f.binding, f.bootstrap, f.system, replicatedstate.UserTable{Name: "docs", Target: f.user}, f.log, f.options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -114,11 +114,11 @@ func reopenLaggedCapture(t *testing.T, f *sourceCaptureFixture) *SourceCapture {
 		if err != nil {
 			return nil, err
 		}
-		active, err = NewSourceCapture(p, replicatedstate.TransitionCaptureCollectionName, f.capture)
+		active, err = NewSourceCapture(p, replicatedstate.TransitionCaptureTableName, f.capture)
 		return active, err
 	}
 	var err error
-	f.machine, err = replicatedstate.Open(f.binding, f.bootstrap, f.system, replicatedstate.UserCollection{Name: "docs", Target: f.user}, f.log, f.options)
+	f.machine, err = replicatedstate.Open(f.binding, f.bootstrap, f.system, replicatedstate.UserTable{Name: "docs", Target: f.user}, f.log, f.options)
 	if err != nil || active == nil {
 		t.Fatalf("reopen capture: %v", err)
 	}

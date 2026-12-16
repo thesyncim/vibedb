@@ -76,7 +76,7 @@ func TestSQLViewExpansionNestedAliasesExecuteDifferentially(t *testing.T) {
 	defer direct.Release()
 
 	var database store.Database
-	docs, err := database.CreateCollection("docs", store.Options{})
+	docs, err := database.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +91,8 @@ func TestSQLViewExpansionNestedAliasesExecuteDifferentially(t *testing.T) {
 		}
 	}
 	snapshot := database.Snapshot()
-	got := runStatement(t, expanded, FromDatabase(snapshot, expanded.Collection()))
-	want := runStatement(t, direct, FromDatabase(snapshot, direct.Collection()))
+	got := runStatement(t, expanded, FromDatabase(snapshot, expanded.Table()))
+	want := runStatement(t, direct, FromDatabase(snapshot, direct.Table()))
 	if got != want {
 		t.Fatalf("expanded result = %q, direct = %q", got, want)
 	}
@@ -183,7 +183,7 @@ func TestSQLViewExpansionFailureNeverPublishesPartialAST(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(expansion.Dependencies) != 1 || tree.From[0].Kind != sqlast.RelationDerived ||
-		tree.From[1].Kind != sqlast.RelationCollection {
+		tree.From[1].Kind != sqlast.RelationTable {
 		t.Fatalf("recovery expansion = %+v refs %+v", expansion, tree.From)
 	}
 }
@@ -397,7 +397,7 @@ func TestSQLViewExpansionFiniteDepthAndConcurrentIndependence(t *testing.T) {
 	if !errors.Is(err, ErrSQLViewExpansionLimit) {
 		t.Fatalf("depth error = %v, want ErrSQLViewExpansionLimit", err)
 	}
-	if tree.From[0].Kind != sqlast.RelationCollection {
+	if tree.From[0].Kind != sqlast.RelationTable {
 		t.Fatal("depth failure partially expanded root")
 	}
 
@@ -456,7 +456,7 @@ func TestSQLViewExpansionMemoizedDAGAdmitsLongestPath(t *testing.T) {
 		t.Fatalf("shallow-first cached DAG detail = %+v", limit)
 	}
 	for i := range overLimit.From {
-		if overLimit.From[i].Kind != sqlast.RelationCollection ||
+		if overLimit.From[i].Kind != sqlast.RelationTable ||
 			overLimit.From[i].Query != nil {
 			t.Fatalf("depth failure partially published relation %d: %+v",
 				i, overLimit.From[i])

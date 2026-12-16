@@ -38,14 +38,14 @@ func filePackedIntegerExtremaSnapshot(
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = file.Close() })
-	source := &store.Collection{}
+	source := &store.Table{}
 	for row := range rows {
 		if _, err := source.Put(fmt.Sprintf("row-%07d", row), document(row)); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
-	if options.Collection.ChunkDocuments == 0 {
-		options.Collection.ChunkDocuments = 64
+	if options.Table.ChunkDocuments == 0 {
+		options.Table.ChunkDocuments = 64
 	}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary: %v", err)
@@ -81,11 +81,11 @@ func filePackedIntegerExtremaOverflowSnapshot(
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 	options := durable.Options{
-		Collection:       store.Options{ChunkDocuments: 64},
+		Table:            store.Options{ChunkDocuments: 64},
 		InlineValueBytes: 256,
 		MaxDocumentBytes: 8 << 10,
 	}
-	source := &store.Collection{}
+	source := &store.Table{}
 	for row := 0; row < rows-1; row++ {
 		if _, err := source.Put(fmt.Sprintf("row-%07d", row), document(row)); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
@@ -195,7 +195,7 @@ func TestFilePackedIntegerExtremaAllAbsentAndMixedShapes(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = file.Close() })
-		source := &store.Collection{}
+		source := &store.Table{}
 		for row := 0; row < 128; row++ {
 			doc := []byte(`{"other":1}`)
 			if withValues && row%2 == 0 {
@@ -206,7 +206,7 @@ func TestFilePackedIntegerExtremaAllAbsentAndMixedShapes(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+		options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 		if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 			t.Fatal(err)
 		}
@@ -317,7 +317,7 @@ func TestFilePackedIntegerExtremaDeclinesLateNonFORAndOverflowAtomically(t *test
 				}
 				return fmt.Appendf(nil, `{"n":%d}`, filePackedCountNumber(row))
 			},
-			options: durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+			options: durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -404,23 +404,23 @@ func TestFilePackedIntegerExtremaSingleAggregateEmptyFallbackAndWarmAllocations(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = emptyFile.Close() })
-	emptyOptions := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
-	emptySource := &store.Collection{}
+	emptyOptions := durable.Options{Table: store.Options{ChunkDocuments: 64}}
+	emptySource := &store.Table{}
 	if _, err := emptySource.Put("seed", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := durable.CreateFromPrimary(emptySource, emptyFile, emptyOptions); err != nil {
 		t.Fatal(err)
 	}
-	emptyCollection, err := durable.Open(emptyFile, emptyOptions)
+	emptyTable, err := durable.Open(emptyFile, emptyOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = emptyCollection.Close() })
-	if deleted, err := emptyCollection.Delete([]byte("seed")); err != nil || !deleted {
+	t.Cleanup(func() { _ = emptyTable.Close() })
+	if deleted, err := emptyTable.Delete([]byte("seed")); err != nil || !deleted {
 		t.Fatalf("delete empty seed=%t err=%v", deleted, err)
 	}
-	emptySnapshot, err := emptyCollection.Snapshot()
+	emptySnapshot, err := emptyTable.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +466,7 @@ func TestFilePackedIntegerExtremaSingleAggregateEmptyFallbackAndWarmAllocations(
 
 func TestFilePackedIntegerExtremaFallsBackForNonCanonicalValues(t *testing.T) {
 	snapshot, heap := filePackedIntegerExtremaSnapshot(
-		t, 4, durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		t, 4, durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			switch row {
 			case 0:

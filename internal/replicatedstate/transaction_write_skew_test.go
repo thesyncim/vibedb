@@ -89,8 +89,8 @@ func TestTransactionChecksPreventWriteSkewAcrossGroups(t *testing.T) {
 				t.Fatalf("order %v group %d kept intents: %+v", order, group, groups[group].machine.state)
 			}
 		}
-		_, xFound, _ := groups[0].base.Collection.AppendRaw(nil, x)
-		_, yFound, _ := groups[1].base.Collection.AppendRaw(nil, y)
+		_, xFound, _ := groups[0].base.Table.AppendRaw(nil, x)
+		_, yFound, _ := groups[1].base.Table.AppendRaw(nil, y)
 		if xFound && yFound {
 			t.Fatalf("order %v: write skew published both rows", order)
 		}

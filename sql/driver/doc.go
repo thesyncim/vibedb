@@ -5,7 +5,7 @@
 // the durable catalog path. Open and Connector APIs are also available when a
 // caller needs explicit lifetime, options, or session control.
 //
-// SQL tables store canonical JSON documents in the same durable collection
+// SQL tables store canonical JSON documents in the same durable table
 // engine as the native facade. A schema constrains required paths and scalar
 // kinds; exact indexes map one or more JSON paths to exact terms. DDL publishes
 // one catalog statement atomically. DML publishes primary rows and exact-index

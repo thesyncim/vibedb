@@ -12,80 +12,80 @@ import (
 // checkpointGroupBeforeMemberReplayHook is a deterministic package-test seam
 // after every deferred member is open and authenticated but before phase-one
 // terminal-budget qualification. Production leaves it nil.
-var checkpointGroupBeforeMemberReplayHook func([]*Collection)
+var checkpointGroupBeforeMemberReplayHook func([]*Table)
 
 // checkpointGroupBeforeMarkerRecoveryRecycleHook is a package-test seam after
 // member cleanup and before the recovery-authorized marker header transition.
 var checkpointGroupBeforeMarkerRecoveryRecycleHook func(*storeio.TxnMarker)
 
-// OpenCollectionsWithCheckpointGroup is the format-0 recovery entry point for
+// OpenTablesWithCheckpointGroup is the format-0 recovery entry point for
 // a fixed replicated catalog. names is parallel to requests and is the exact
 // fixed group membership. Recovery accepts only the certificate's transaction
 // high-water and applied cut: conditionals at or below the high-water commit;
 // every later conditional is presumed aborted and folded away. The returned
-// collections are attached exclusively before they become reachable.
+// tables are attached exclusively before they become reachable.
 //
 // A missing certificate returns ErrCheckpointGroupMissing without opening or
-// replaying a collection. First activation can then use
-// OpenCollectionsWithTransactions followed by NewCheckpointGroup, which only
+// replaying a table. First activation can then use
+// OpenTablesWithTransactions followed by NewCheckpointGroup, which only
 // creates format 0 beside an empty member set and empty marker.
-func OpenCollectionsWithCheckpointGroup(
+func OpenTablesWithCheckpointGroup(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	options CheckpointGroupOptions,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
-	return openCollectionsWithCheckpointGroup(
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
+	return openTablesWithCheckpointGroup(
 		dir, txnOptions, requests, names, "", false, options, nil,
 	)
 }
 
-// OpenCollectionsWithCheckpointMembershipTransition is the catalog-authorized
+// OpenTablesWithCheckpointMembershipTransition is the catalog-authorized
 // recovery entry point for a prepared membership replacement. The ordinary
 // opener never selects a staged target. This call selects it only when the
 // supplied receipt, authorization, opened target files, and current source
 // checkpoint all match the durable two-slot transition certificate exactly.
-func OpenCollectionsWithCheckpointMembershipTransition(
+func OpenTablesWithCheckpointMembershipTransition(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	witness CheckpointMembershipWitness,
 	authorization [32]byte,
 	options CheckpointGroupOptions,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	authority := checkpointMembershipRecoveryAuthority{
 		witness: witness, authorization: authorization,
 	}
-	return openCollectionsWithCheckpointGroup(
+	return openTablesWithCheckpointGroup(
 		dir, txnOptions, requests, names, "", false, options, &authority,
 	)
 }
 
-// OpenCollectionsWithSeededCheckpointGroup is the explicit crash-recovery
+// OpenTablesWithSeededCheckpointGroup is the explicit crash-recovery
 // entry point for child-image activation. Only when the certificate is absent
 // may seedMember be empty while another exact fixed member is non-empty; the
-// marker and every journal must still be clean. No collection is replayed in
+// marker and every journal must still be clean. No table is replayed in
 // that interval, and the returned ErrCheckpointGroupMissing remains the
 // caller's non-serving seed-pending signal.
-func OpenCollectionsWithSeededCheckpointGroup(
+func OpenTablesWithSeededCheckpointGroup(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	seedMember string,
 	options CheckpointGroupOptions,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	if seedMember == "" {
-		return nil, nil, nil, fmt.Errorf("%w: empty seed member", ErrTxnCollection)
+		return nil, nil, nil, fmt.Errorf("%w: empty seed member", ErrTxnTable)
 	}
-	return openCollectionsWithCheckpointGroup(
+	return openTablesWithCheckpointGroup(
 		dir, txnOptions, requests, names, seedMember, false, options, nil,
 	)
 }
 
-// OpenCollectionsWithSnapshotCheckpointGroup is the non-serving recovery
+// OpenTablesWithSnapshotCheckpointGroup is the non-serving recovery
 // boundary for a streamed snapshot, which can already contain hidden rows
 // before its seed certificate is created. Without a certificate, standalone
 // snapshot writes may remain in member journals; the marker must be empty and
@@ -93,32 +93,32 @@ func OpenCollectionsWithSeededCheckpointGroup(
 // An existing certificate must describe a seeded image, and is checked before
 // recovery can mutate any member or checkpoint. The caller must authenticate
 // the complete artifact and cursor before granting serving authority.
-func OpenCollectionsWithSnapshotCheckpointGroup(
+func OpenTablesWithSnapshotCheckpointGroup(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	seedMember string,
 	options CheckpointGroupOptions,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	if seedMember == "" {
-		return nil, nil, nil, fmt.Errorf("%w: empty snapshot seed member", ErrTxnCollection)
+		return nil, nil, nil, fmt.Errorf("%w: empty snapshot seed member", ErrTxnTable)
 	}
-	return openCollectionsWithCheckpointGroup(
+	return openTablesWithCheckpointGroup(
 		dir, txnOptions, requests, names, seedMember, true, options, nil,
 	)
 }
 
-func openCollectionsWithCheckpointGroup(
+func openTablesWithCheckpointGroup(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	seedPendingMember string,
 	snapshotTarget bool,
 	options CheckpointGroupOptions,
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	if options.WALBacked {
 		if seedPendingMember != "" || snapshotTarget || membershipAuthority != nil {
 			return nil, nil, nil, fmt.Errorf(
@@ -126,14 +126,14 @@ func openCollectionsWithCheckpointGroup(
 				ErrCheckpointGroupSequence,
 			)
 		}
-		return openCollectionsWithWALBackedCheckpointGroup(
+		return openTablesWithWALBackedCheckpointGroup(
 			dir, txnOptions, requests, names, options,
 		)
 	}
 	if len(requests) != len(names) || len(requests) == 0 ||
 		len(requests) > checkpointGroupMaxMembers {
 		return nil, nil, nil, fmt.Errorf(
-			"%w: checkpoint request/name membership", ErrTxnCollection,
+			"%w: checkpoint request/name membership", ErrTxnTable,
 		)
 	}
 	options, err := options.normalized()
@@ -144,7 +144,7 @@ func openCollectionsWithCheckpointGroup(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := validateTransactionCollectionRequests(log.rootInfo, requests); err != nil {
+	if err := validateTransactionTableRequests(log.rootInfo, requests); err != nil {
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
 	// Serialize the missing-certificate inspection (which may remove a marker
@@ -171,7 +171,7 @@ func openCollectionsWithCheckpointGroup(
 				walOpts := options
 				walOpts.WALBacked = true
 				walOpts.WALBackedAdoptExisting = true
-				return openCollectionsWithWALBackedCheckpointGroupWithMembership(
+				return openTablesWithWALBackedCheckpointGroupWithMembership(
 					dir, txnOptions, requests, names, walOpts, membershipAuthority,
 				)
 			}
@@ -260,8 +260,8 @@ func openCollectionsWithCheckpointGroup(
 			header.Epoch == math.MaxUint64 ||
 			header.RecycleCount == math.MaxUint64 ||
 			recovery.log.marker.NextSequence() == 0)
-	abort := func(collections []*Collection, cause error) (
-		[]*Collection, *TxnLog, *CheckpointGroup, error,
+	abort := func(collections []*Table, cause error) (
+		[]*Table, *TxnLog, *CheckpointGroup, error,
 	) {
 		cleanup := certificateFile.Close()
 		for i := len(collections) - 1; i >= 0; i-- {
@@ -281,10 +281,10 @@ func openCollectionsWithCheckpointGroup(
 		))
 	}
 
-	collections := make([]*Collection, len(requests))
+	collections := make([]*Table, len(requests))
 	seenStores := make(map[[16]byte]int, len(requests))
 	for i := range requests {
-		collection, openErr := openCollection(
+		collection, openErr := openTable(
 			requests[i].File, requests[i].Options,
 			collectionOpenConfig{
 				deferJournalReplay:      true,
@@ -299,14 +299,14 @@ func openCollectionsWithCheckpointGroup(
 		if previous, duplicate := seenStores[collection.storeID]; duplicate {
 			return abort(collections[:i+1], fmt.Errorf(
 				"%w: requests %d and %d have duplicate StoreID %x",
-				ErrTxnCollection, previous, i, collection.storeID,
+				ErrTxnTable, previous, i, collection.storeID,
 			))
 		}
 		seenStores[collection.storeID] = i
 	}
-	named := make([]NamedCollection, len(collections))
+	named := make([]NamedTable, len(collections))
 	for i := range collections {
-		named[i] = NamedCollection{Name: names[i], Collection: collections[i]}
+		named[i] = NamedTable{Name: names[i], Table: collections[i]}
 	}
 	members, err := checkpointGroupMembers(named)
 	if err != nil {
@@ -392,7 +392,7 @@ func openCollectionsWithCheckpointGroup(
 				"%w: recovery left a live member journal", ErrCheckpointGroupCorrupt,
 			))
 		}
-		recovery.log.registerCollection(collection)
+		recovery.log.registerTable(collection)
 	}
 
 	markerRepaired := false
@@ -479,7 +479,7 @@ func openCollectionsWithCheckpointGroup(
 // that distinction before generic recovery can fold any journal records.
 func validateMissingCheckpointGroupActivation(
 	log *TxnLog,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	seedPendingMember string,
 	snapshotTarget bool,
@@ -508,7 +508,7 @@ func validateMissingCheckpointGroupActivation(
 	if err != nil {
 		return fmt.Errorf("%w: missing certificate has recovery state: %w", ErrCheckpointGroupCorrupt, err)
 	}
-	cleanup := func(collections []*Collection) error {
+	cleanup := func(collections []*Table) error {
 		var result error
 		for i := len(collections) - 1; i >= 0; i-- {
 			if collections[i] != nil {
@@ -542,7 +542,7 @@ func validateMissingCheckpointGroupActivation(
 		)
 	}
 
-	collections := make([]*Collection, 0, len(requests))
+	collections := make([]*Table, 0, len(requests))
 	for i := range requests {
 		cfg := collectionOpenConfig{
 			deferJournalReplay:           true,
@@ -553,7 +553,7 @@ func validateMissingCheckpointGroupActivation(
 		} else {
 			cfg.decisions = recovery.decisions
 		}
-		collection, openErr := openCollection(
+		collection, openErr := openTable(
 			requests[i].File, requests[i].Options, cfg,
 		)
 		if openErr != nil {
@@ -661,7 +661,7 @@ func replaceCheckpointGroupMarker(
 
 func replayCheckpointGroupMembers(
 	recovery *databaseTxnRecovery,
-	collections []*Collection,
+	collections []*Table,
 	certificate checkpointGroupCertificate,
 ) error {
 	if recovery == nil {
@@ -700,7 +700,7 @@ func replayCheckpointGroupMembers(
 }
 
 func preflightCheckpointGroupRecoveryGenerationBudget(
-	collection *Collection,
+	collection *Table,
 	resolve recoveryJournalDecisionResolver,
 ) error {
 	if collection == nil || collection.journal == nil {
@@ -725,7 +725,7 @@ func preflightCheckpointGroupRecoveryGenerationBudget(
 				)
 			}
 			if resolve == nil {
-				return ErrCollectionInDoubt
+				return ErrTableInDoubt
 			}
 			committed, err := resolve(
 				record.Conditional.MarkerID,
@@ -780,7 +780,7 @@ func checkpointGroupSequentialRecoveryGenerationBudget(
 // kind-4 conditional batches; accepting an unconditional record would allow
 // data outside the authenticated certificate to enter replay.
 func validateCheckpointGroupJournalRecords(
-	collection *Collection,
+	collection *Table,
 	certificate checkpointGroupCertificate,
 ) error {
 	if collection == nil || collection.journal == nil || collection.journal.Cursor() == 0 {
@@ -813,10 +813,10 @@ func validateCheckpointGroupJournalRecords(
 
 func validateCheckpointCommittedTargets(
 	decisions *storeio.TxnDecisions,
-	collections []*Collection,
+	collections []*Table,
 	txnHighWater uint64,
 ) error {
-	byStore := make(map[[16]byte]*Collection, len(collections))
+	byStore := make(map[[16]byte]*Table, len(collections))
 	preparesByStore := make(
 		map[[16]byte]map[conditionalPrepareIdentity]struct{}, len(collections),
 	)
@@ -830,7 +830,7 @@ func validateCheckpointCommittedTargets(
 	}
 	markerID, epoch := decisions.MarkerID(), decisions.Epoch()
 	var result error
-	decisions.RangeDecisions(func(txnID uint64, targets []storeio.TxnCollectionRef) bool {
+	decisions.RangeDecisions(func(txnID uint64, targets []storeio.TxnTableRef) bool {
 		if txnID > txnHighWater {
 			return true
 		}

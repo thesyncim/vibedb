@@ -192,7 +192,7 @@ func TestRemovedIndexedCapabilityErrorsDoNotReturn(t *testing.T) {
 		"ErrTransaction" + "IndexedTable",
 		"ErrPrimaryBatch" + "IndexedUnsupported",
 		"transaction cannot mutate an " + "indexed table",
-		"transactional batch on an indexed primary collection " +
+		"transactional batch on an indexed primary table " +
 			"is not yet supported",
 	}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -251,7 +251,7 @@ func TestPublicUpdateContractAcknowledgesTopologyPublication(t *testing.T) {
 			}
 		}
 		for _, phrase := range []string{
-			"leaves the collection exactly " + "as it was",
+			"leaves the table exactly " + "as it was",
 			"applies many mutations as one " + "generation",
 			"publishes one failure-atomic " + "generation",
 		} {

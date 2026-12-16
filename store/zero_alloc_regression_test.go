@@ -114,7 +114,7 @@ func TestZeroAllocNarrowShapePointerMultiToken(t *testing.T) {
 
 func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 	const count = 256
-	buildFixture := func(t *testing.T, compacted bool) *Collection {
+	buildFixture := func(t *testing.T, compacted bool) *Table {
 		t.Helper()
 		if compacted {
 			b, err := NewBuilder(Options{ShapeTapes: true})
@@ -146,7 +146,7 @@ func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 			}
 			return c
 		}
-		c := &Collection{Options: Options{ShapeTapes: true}}
+		c := &Table{Options: Options{ShapeTapes: true}}
 		for i := range count {
 			doc := fmt.Appendf(nil, `{"id":%d,"tag":"t%d","score":%d.5,"active":%t,"meta":{"k":"v%d"}}`,
 				i, i%8, i, i%2 == 0, i%4)
@@ -450,7 +450,7 @@ func BenchmarkStorePackedIndexLookup(b *testing.B) {
 
 func BenchmarkStoreTinIncrementalUpdate(b *testing.B) {
 	const count = 512
-	c := &Collection{}
+	c := &Table{}
 	for i := range count {
 		doc := fmt.Appendf(nil, `{"body":"document %d alpha beta gamma delta epsilon zeta"}`, i)
 		if _, err := c.Put(fmt.Sprintf("d%04d", i), doc); err != nil {

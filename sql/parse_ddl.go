@@ -130,7 +130,7 @@ func (p *Parser) parseCreateTemporary(dst *Statement) error {
 	return p.errHere("expected TABLE after TEMPORARY")
 }
 
-func qualifySchemaCollection(schema, table string) string {
+func qualifySchemaTable(schema, table string) string {
 	if equalFoldASCII(schema, "pg_catalog") {
 		return "pg_catalog." + strings.ToLower(table)
 	}
@@ -201,7 +201,7 @@ func (p *Parser) parseAlterTableBody() error {
 		p.alter.Only = true
 		p.advance()
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -281,7 +281,7 @@ func (p *Parser) parseAlterRenameOp() (AlterTableOp, error) {
 	p.advance() // RENAME
 	if tokenTextEqual(p.tok, "TO") {
 		p.advance()
-		newTable, _, err := p.parseCollectionName()
+		newTable, _, err := p.parseTableName()
 		if err != nil {
 			return op, err
 		}
@@ -612,7 +612,7 @@ func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 		return err
 	}
 	p.tbl.IfNotExists = exists
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -724,7 +724,7 @@ func (p *Parser) parseOnCommitClause() (TempTableOnCommit, int, error) {
 func (p *Parser) parseTableItems() error {
 	p.advance() // '('
 	if p.tok.kind == tokRParen {
-		return p.errHere("a column list may not be empty; write CREATE TABLE without one to declare a collection with no schema")
+		return p.errHere("a column list may not be empty; write CREATE TABLE without one to declare a table with no schema")
 	}
 	columns := p.cols[:0]
 	keys := p.keyPaths[:0]
@@ -1006,7 +1006,7 @@ func (p *Parser) parseForeignKeyConstraint(constraintName string) (ForeignKeyDef
 
 func (p *Parser) parseReferencesClause() (string, []*PathExpr, ReferentialAction, ReferentialAction, error) {
 	p.advance() // REFERENCES
-	refTable, _, err := p.parseCollectionName()
+	refTable, _, err := p.parseTableName()
 	if err != nil {
 		return "", nil, ReferentialNoAction, ReferentialNoAction, err
 	}
@@ -1677,7 +1677,7 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 	if tokenTextEqual(p.tok, "ONLY") {
 		p.advance()
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -1697,7 +1697,7 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 		hasUsing = true
 	}
 	if p.tok.kind != tokLParen {
-		return p.errHere("expected '(' after the collection name: an index names the paths it indexes")
+		return p.errHere("expected '(' after the table name: an index names the paths it indexes")
 	}
 	p.advance()
 	paths := p.idxPaths[:0]

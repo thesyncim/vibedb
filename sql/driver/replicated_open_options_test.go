@@ -99,9 +99,9 @@ func TestReplicatedOpeningOptionsAreExplicitAndBounded(t *testing.T) {
 	}
 }
 
-// Exercise the production catalog->complete-catalog->collection path with an
+// Exercise the production catalog->complete-catalog->table path with an
 // ordinary physical SQL table, without the Linux-only sealed RF3 allocator.
-func TestReplicatedOpeningPolicyReachesSQLCollectionWithoutReplayRetry(t *testing.T) {
+func TestReplicatedOpeningPolicyReachesSQLTableWithoutReplayRetry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	db, err := Open(path)
 	if err != nil {
@@ -159,10 +159,10 @@ func TestReplicatedOpeningPolicyReachesSQLCollectionWithoutReplayRetry(t *testin
 		if got.core != nil {
 			_ = got.core.close()
 		}
-		t.Fatalf("catalog opener did not wait at collection lock: %v", got.err)
+		t.Fatalf("catalog opener did not wait at table lock: %v", got.err)
 	case <-time.After(15 * time.Millisecond):
 	}
-	cause := errors.New("startup interrupted while acquiring collection")
+	cause := errors.New("startup interrupted while acquiring table")
 	cancel(cause)
 	got := <-done
 	if got.core != nil || !errors.Is(got.err, cause) {

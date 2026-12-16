@@ -7,12 +7,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// unlockCollectionWriter is a lifecycle fault seam. Production always uses
+// unlockTableWriter is a lifecycle fault seam. Production always uses
 // the platform writer-lock release; tests interpose one failed attempt to prove
 // Close resumes at the final phase without touching consumed resources.
-var unlockCollectionWriter = storeio.UnlockWriter
+var unlockTableWriter = storeio.UnlockWriter
 
-func (c *Collection) ensureDirtyCapacityFor(
+func (c *Table) ensureDirtyCapacityFor(
 	transactionPages int, transactionBytes uint64,
 ) error {
 	c.clearPrimaryVolatileRetiredLocked()
@@ -29,7 +29,7 @@ func (c *Collection) ensureDirtyCapacityFor(
 		return err
 	}
 	var err error
-	// Both buffered-visible and journal-backed synchronous collections publish
+	// Both buffered-visible and journal-backed synchronous tables publish
 	// canonical primary frames ahead of their physical root. A committer flush
 	// advances only the root fence and cannot materialize those deferred frames;
 	// use the full checkpoint path for either deferred lane. The remaining
@@ -62,7 +62,7 @@ func (c *Collection) ensureDirtyCapacityFor(
 	return nil
 }
 
-func (c *Collection) rememberRetiredRef(ref storeio.PageRef) {
+func (c *Table) rememberRetiredRef(ref storeio.PageRef) {
 	if ref == (storeio.PageRef{}) ||
 		len(c.retireRefScratch) == cap(c.retireRefScratch) {
 		return
@@ -81,7 +81,7 @@ func (c *Collection) rememberRetiredRef(ref storeio.PageRef) {
 // caller-actionable error, distinguishing reader-pinned extents (release the
 // snapshot or let the direct read finish) from a genuinely exhausted table
 // (raise MaxRetiredExtents).
-func (c *Collection) absorbRetirementPressure(err error) error {
+func (c *Table) absorbRetirementPressure(err error) error {
 	if c == nil || !errors.Is(err, storeio.ErrRetiredExtentCapacity) {
 		return err
 	}
@@ -108,7 +108,7 @@ func (c *Collection) absorbRetirementPressure(err error) error {
 // advance the durable floor, absorbs whatever that frees back into the reusable
 // set, and retries the retirement once. It reports ErrRetiredExtentCapacity
 // when no reader is present to free anything.
-func (c *Collection) retryRetirementAfterPressure() error {
+func (c *Table) retryRetirementAfterPressure() error {
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
 		return err
 	}
@@ -146,7 +146,7 @@ func (c *Collection) retryRetirementAfterPressure() error {
 	return c.reclaimer.RetireBatch(c.retireScratch)
 }
 
-func (c *Collection) reserveFileRetirements() error {
+func (c *Table) reserveFileRetirements() error {
 	if err := c.reclaimer.RetireBatch(c.retireScratch); err != nil {
 		if errors.Is(err, storeio.ErrRetiredExtentCapacity) {
 			if retryErr := c.retryRetirementAfterPressure(); retryErr == nil {
@@ -160,7 +160,7 @@ func (c *Collection) reserveFileRetirements() error {
 	return nil
 }
 
-func (c *Collection) waitPublished(generation uint64) error {
+func (c *Table) waitPublished(generation uint64) error {
 	if err := c.committer.Wait(generation); err != nil {
 		return err
 	}
@@ -172,7 +172,7 @@ func (c *Collection) waitPublished(generation uint64) error {
 // Ordinary buffered-visible stores may satisfy this with a recovery-journal
 // batch over the unchanged durable root; pressure, exceptional mutations,
 // snapshots, and Close still fold a complete physical root.
-func (c *Collection) Flush() error {
+func (c *Table) Flush() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
 	}
@@ -263,7 +263,7 @@ func (c *Collection) Flush() error {
 
 // Close fences every publication and releases bounded I/O resources. It does
 // not close the caller-owned file. Active snapshots must be closed first.
-func (c *Collection) Close() error {
+func (c *Table) Close() error {
 	if c == nil {
 		return nil
 	}
@@ -369,9 +369,9 @@ func (c *Collection) Close() error {
 // resource and the writer lock. It deliberately differs from the admission
 // state: the first Close attempt rejects new operations immediately, while a
 // retryable cleanup error can leave teardown incomplete. Ownership adapters
-// use this result to detach a collection that completed teardown with a sticky
+// use this result to detach a table that completed teardown with a sticky
 // persistence error without mistaking a retryable failure for completion.
-func (c *Collection) CloseCompleted() bool {
+func (c *Table) CloseCompleted() bool {
 	if c == nil {
 		return true
 	}
@@ -381,7 +381,7 @@ func (c *Collection) CloseCompleted() bool {
 	return done
 }
 
-func (c *Collection) closeResources() error {
+func (c *Table) closeResources() error {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	// Construction/recovery failure has no admitted readers. Jump directly to
@@ -397,7 +397,7 @@ func (c *Collection) closeResources() error {
 // releasing that block. Stats uses the same writer lock, so it can observe
 // either a complete live resource set or the detached state, never a slice or
 // reclaimer whose backing mmap has already been unmapped.
-func (c *Collection) closeResourcesLocked() (bool, error) {
+func (c *Table) closeResourcesLocked() (bool, error) {
 	if c.closePhase < closePhaseJournal {
 		c.rememberCloseError(c.closeRecoveryJournalLocked())
 		c.closePhase = closePhaseJournal
@@ -470,7 +470,7 @@ func (c *Collection) closeResourcesLocked() (bool, error) {
 	}
 	if c.closePhase < closePhaseUnlocked {
 		if c.writerLocked {
-			if err := unlockCollectionWriter(c.file); err != nil {
+			if err := unlockTableWriter(c.file); err != nil {
 				// Unlock is the sole retryable operation after resource
 				// consumption. Do not cache it as terminal; the next Close resumes
 				// exactly here and a successful retry clears the condition.
@@ -483,7 +483,7 @@ func (c *Collection) closeResourcesLocked() (bool, error) {
 	return true, c.closeErr
 }
 
-func (c *Collection) rememberCloseError(err error) {
+func (c *Table) rememberCloseError(err error) {
 	if err == nil || errors.Is(c.closeErr, err) {
 		return
 	}

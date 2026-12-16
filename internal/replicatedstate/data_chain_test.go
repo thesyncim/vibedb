@@ -170,25 +170,25 @@ func TestDataChainSeedDigestBindsContractAndCanonicalImage(t *testing.T) {
 	if other, err := dataChainSeedDigest(contract, sha256.Sum256([]byte("other image"))); err != nil || other == baseline {
 		t.Fatalf("image-independent seed = %x, %v", other, err)
 	}
-	if _, err := dataChainSeedDigest([32]byte{}, image); !errors.Is(err, ErrInvalidCollection) {
+	if _, err := dataChainSeedDigest([32]byte{}, image); !errors.Is(err, ErrInvalidTable) {
 		t.Fatalf("zero-contract seed error = %v", err)
 	}
-	if _, err := dataChainSeedDigest(contract, [32]byte{}); !errors.Is(err, ErrInvalidCollection) {
+	if _, err := dataChainSeedDigest(contract, [32]byte{}); !errors.Is(err, ErrInvalidTable) {
 		t.Fatalf("zero-image seed error = %v", err)
 	}
 }
 
 func TestReplicatedDigestGoldenVectors(t *testing.T) {
 	validationDigest := sha256.Sum256([]byte("validation profile"))
-	target := CollectionTarget{
+	target := TableTarget{
 		Validation:       ValidationDeterministicMutation,
 		ValidationDigest: validationDigest,
-		Limits: CollectionLimits{
+		Limits: TableLimits{
 			MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20,
 			MaxDistinctMutations: 64, MaxBatchBytes: 8 << 20,
 		},
 	}
-	relations := []relationCollection{{
+	relations := []relationTable{{
 		id: 1, kind: RelationJSON, name: "docs", target: target,
 	}}
 	contract, err := bundleApplyContractDigest(
@@ -269,7 +269,7 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 	// victim's cost at zero slots and a full ring: header, binding and lapse
 	// row deleted (4 documents with the state, 33+33+42 key bytes), plus per
 	// slot its delete and one rewritten fence (2 documents, 35+18+112 bytes).
-	profile, _ := RequiredSystemCollectionLimits(retryWindow, false)
+	profile, _ := RequiredSystemTableLimits(retryWindow, false)
 	sessionSemantics := sha256.Sum256([]byte(executionSessionApplySemantics))
 	_, _ = h.Write(sessionSemantics[:])
 	var sessions [26]byte
@@ -355,8 +355,8 @@ func TestDataChainTransitionDigestRejectsNonCanonicalTransitions(t *testing.T) {
 				newDataChainHasher(), test.previous, test.contract, test.changes,
 				test.descriptors,
 			)
-			if !errors.Is(err, ErrInvalidCollection) {
-				t.Fatalf("error = %v, want ErrInvalidCollection", err)
+			if !errors.Is(err, ErrInvalidTable) {
+				t.Fatalf("error = %v, want ErrInvalidTable", err)
 			}
 		})
 	}

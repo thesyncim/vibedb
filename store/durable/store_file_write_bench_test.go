@@ -17,7 +17,7 @@ import (
 // package default.
 func benchWriteOptions() Options {
 	return Options{
-		Collection:    store.Options{ChunkDocuments: 16},
+		Table:         store.Options{ChunkDocuments: 16},
 		ResidentBytes: 64 << 20,
 		Backend:       BackendPortable,
 		Durability:    DurabilityAsyncVisible,
@@ -28,7 +28,7 @@ func benchDocument(i int) []byte {
 	return fmt.Appendf(nil, `{"id":%d,"name":"row-%d","score":%d.5,"tag":"benchmark"}`, i, i, i%97)
 }
 
-func openBenchCollection(b *testing.B, options Options) (*Collection, func()) {
+func openBenchTable(b *testing.B, options Options) (*Table, func()) {
 	b.Helper()
 	path := filepath.Join(b.TempDir(), "bench.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
@@ -88,7 +88,7 @@ func BenchmarkFileStorePutCommitBuffers(b *testing.B) {
 		minimum <<= 1
 	}
 	bufferCounts := []int{0, minimum}
-	for buffers := minimum * 2; buffers <= minimum*4 && buffers <= maxCollectionBuffers; buffers *= 2 {
+	for buffers := minimum * 2; buffers <= minimum*4 && buffers <= maxTableBuffers; buffers *= 2 {
 		bufferCounts = append(bufferCounts, buffers)
 	}
 	for _, buffers := range bufferCounts {
@@ -99,7 +99,7 @@ func BenchmarkFileStorePutCommitBuffers(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			options := benchWriteOptions()
 			options.BufferCount = buffers
-			collection, done := openBenchCollection(b, options)
+			collection, done := openBenchTable(b, options)
 			defer done()
 			base := collection.Stats()
 			// Unique keys formatted into a reused []byte so the timed loop pays
@@ -135,7 +135,7 @@ func BenchmarkFileStorePutDeviceBytes(b *testing.B) {
 				b.Skip("100k-document prefill is too slow for -short")
 			}
 			options := benchWriteOptions()
-			collection, done := openBenchCollection(b, options)
+			collection, done := openBenchTable(b, options)
 			defer done()
 			for i := range existing {
 				if _, err := collection.Put([]byte(fmt.Sprintf("key-%09d", i)), benchDocument(i)); err != nil {
@@ -167,11 +167,11 @@ func BenchmarkFileStorePutDurabilitySync(b *testing.B) {
 		b.Run(fmt.Sprintf("writers=%d", writers), func(b *testing.B) {
 			options := benchWriteOptions()
 			options.Durability = DurabilitySync
-			collection, done := openBenchCollection(b, options)
+			collection, done := openBenchTable(b, options)
 			defer done()
 			base := collection.Stats()
 			b.ResetTimer()
-			runCollectionWriters(b, collection, writers)
+			runTableWriters(b, collection, writers)
 			b.StopTimer()
 			stats := collection.Stats()
 			reportWriteAmplification(b, stats, base, b.N)
@@ -195,9 +195,9 @@ func BenchmarkFileStorePutChunkGeometry(b *testing.B) {
 	for _, documents := range []int{4, 16, 64} {
 		b.Run(fmt.Sprintf("chunk=%d", documents), func(b *testing.B) {
 			options := benchWriteOptions()
-			options.Collection.ChunkDocuments = documents
+			options.Table.ChunkDocuments = documents
 			options.MaxBatchDocuments = 1
-			collection, done := openBenchCollection(b, options)
+			collection, done := openBenchTable(b, options)
 			defer done()
 			for i := range 2_000 {
 				if _, err := collection.Put([]byte(fmt.Sprintf("key-%09d", i)), benchDocument(i)); err != nil {

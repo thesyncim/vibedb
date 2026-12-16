@@ -76,9 +76,9 @@ func TestTxnLogRecycleSyncFailurePoisonsCatalog(t *testing.T) {
 	}
 
 	for _, name := range []string{"a", "b", "catalog-only"} {
-		collection, ok := db.Collection(name)
+		collection, ok := db.Table(name)
 		if !ok {
-			t.Fatalf("missing registered collection %q", name)
+			t.Fatalf("missing registered table %q", name)
 		}
 		if persistence := collection.PersistenceError(); !errors.Is(
 			persistence, ErrCommitOutcomeUnknown,
@@ -100,9 +100,9 @@ func TestTxnLogRecycleSyncFailurePoisonsCatalog(t *testing.T) {
 	}); !errors.Is(err, ErrTxnLogPoisoned) {
 		t.Fatalf("later transaction = %v, want ErrTxnLogPoisoned", err)
 	}
-	target, _ := db.Collection("catalog-only")
-	if err := log.DetachCollection(target); !errors.Is(err, ErrTxnLogPoisoned) {
-		t.Fatalf("later DetachCollection = %v, want ErrTxnLogPoisoned", err)
+	target, _ := db.Table("catalog-only")
+	if err := log.DetachTable(target); !errors.Is(err, ErrTxnLogPoisoned) {
+		t.Fatalf("later DetachTable = %v, want ErrTxnLogPoisoned", err)
 	}
 	if log.undischarged != 1 {
 		t.Fatalf("later rejects changed undischarged = %d, want 1", log.undischarged)

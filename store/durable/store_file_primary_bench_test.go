@@ -9,10 +9,10 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func openBenchPrimaryPutCollection(
+func openBenchPrimaryPutTable(
 	tb testing.TB,
 	count int,
-) (*Collection, func()) {
+) (*Table, func()) {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "primary-put.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
@@ -61,7 +61,7 @@ func openBenchPrimaryPutCollection(
 func BenchmarkFilePrimaryPut(b *testing.B) {
 	const corpus = 10_000
 	b.Run("uniform-cow", func(b *testing.B) {
-		collection, done := openBenchPrimaryPutCollection(b, corpus)
+		collection, done := openBenchPrimaryPutTable(b, corpus)
 		defer done()
 		short := []byte(`{"value":"short"}`)
 		long := []byte(`{"value":"a deliberately longer value"}`)
@@ -98,7 +98,7 @@ func BenchmarkFilePrimaryPut(b *testing.B) {
 		)
 	})
 	b.Run("hot-repeat-same-size", func(b *testing.B) {
-		collection, done := openBenchPrimaryPutCollection(b, corpus)
+		collection, done := openBenchPrimaryPutTable(b, corpus)
 		defer done()
 		first := []byte(`{"value":"hot-a"}`)
 		second := []byte(`{"value":"hot-b"}`)
@@ -209,9 +209,9 @@ func reportPrimaryPutMetrics(
 	)
 }
 
-func openBenchPrimaryReadCollection(
+func openBenchPrimaryReadTable(
 	tb testing.TB, count int,
-) (*Collection, func()) {
+) (*Table, func()) {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "primary-read.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
@@ -252,14 +252,14 @@ func openBenchPrimaryReadCollection(
 }
 
 // BenchmarkFilePrimaryPointRead mirrors BenchmarkFileStorePointRead over the
-// same 100k documents and fixed random permutation. It reports the collection
+// same 100k documents and fixed random permutation. It reports the table
 // convenience form and the caller-pinned Snapshot separately, with allocation
 // and residency metrics kept visible.
 func BenchmarkFilePrimaryPointRead(b *testing.B) {
 	if testing.Short() {
 		b.Skip("100k-document corpus is too slow for -short")
 	}
-	collection, done := openBenchPrimaryReadCollection(
+	collection, done := openBenchPrimaryReadTable(
 		b, benchReadCorpusSize,
 	)
 	defer done()

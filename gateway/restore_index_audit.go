@@ -84,7 +84,7 @@ func AuditRestoreGlobalIndexes(ctx context.Context, catalog *Snapshot,
 		}
 		manifest, verifyErr := replicatedstate.VerifySnapshotArtifact(reader, replicatedstate.SnapshotArtifactCallbacks{
 			Rows: func(_ replicatedstate.SnapshotArtifactCheckpoint, rows replicatedstate.SnapshotArtifactRows) error {
-				if rows.Collection() != replicatedstate.SnapshotArtifactUser {
+				if rows.Table() != replicatedstate.SnapshotArtifactUser {
 					return nil
 				}
 				if cause := context.Cause(ctx); cause != nil {
@@ -334,13 +334,13 @@ func (audit *restoreIndexAuditor) checkRelations(ordinal int, relations []replic
 		if relation.Kind != replicatedstate.RelationGlobalIndex {
 			if slot != nil && slot.index >= 0 {
 				return fmt.Errorf("%w: group %d relation %d (%q) is not a global-index relation but the catalog declares index %q there",
-					ErrRestoreGlobalIndex, ordinal, relation.Relation, relation.Collection, audit.indexes[slot.index].name)
+					ErrRestoreGlobalIndex, ordinal, relation.Relation, relation.Table, audit.indexes[slot.index].name)
 			}
 			continue
 		}
-		if slot == nil || slot.index < 0 || slot.table != string(relation.Collection) {
+		if slot == nil || slot.index < 0 || slot.table != string(relation.Table) {
 			return fmt.Errorf("%w: group %d carries global-index relation %d (%q) that no ready catalog index describes",
-				ErrRestoreGlobalIndex, ordinal, relation.Relation, relation.Collection)
+				ErrRestoreGlobalIndex, ordinal, relation.Relation, relation.Table)
 		}
 	}
 	return nil

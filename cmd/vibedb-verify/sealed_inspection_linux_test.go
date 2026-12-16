@@ -8,17 +8,17 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
 func TestVerifierSealedSidecarInspectionIsReadOnly(t *testing.T) {
 	dir := t.TempDir()
-	primaryName, ok := collectionname.Encode("sealed")
+	primaryName, ok := tablename.Encode("sealed")
 	if !ok {
 		t.Fatal("encode fixture name")
 	}
-	journalPath := filepath.Join(dir, primaryName+collectionname.JournalSuffix)
+	journalPath := filepath.Join(dir, primaryName+tablename.JournalSuffix)
 	journalFile, err := os.OpenFile(journalPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		t.Fatal(err)

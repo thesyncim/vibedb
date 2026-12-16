@@ -321,7 +321,7 @@ func syncCheckpointMembershipCertificate(log *TxnLog, record checkpointMembershi
 
 // ValidateFinalizedCheckpointMembershipTransition checks the bounded durable
 // finalization receipt before a catalog-authorized namespace move. It neither
-// opens collections nor grants serving authority. The current certificate must
+// opens tables nor grants serving authority. The current certificate must
 // still be the exact finalized source or an already-selected target; recovery
 // additionally verifies every selected target member's durable generation.
 func ValidateFinalizedCheckpointMembershipTransition(

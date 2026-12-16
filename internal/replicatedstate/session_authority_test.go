@@ -96,7 +96,7 @@ func TestSessionAuthorityClassFencesStableIdentityBidirectionally(t *testing.T) 
 
 			reopened, err := Open(
 				fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 				fixture.machine.options,
 			)
 			if err != nil {
@@ -160,14 +160,14 @@ func TestSessionAuthorityBindingCorruptionAndMissingRowFailReopen(t *testing.T) 
 		{"corrupt", func(t *testing.T, fixture machineFixture, raw []byte, key [33]byte) {
 			raw = bytes.Clone(raw)
 			raw[len(raw)-1] ^= 1
-			if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+			if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 				return batch.Put(key[:], raw)
 			}); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"missing", func(t *testing.T, fixture machineFixture, _ []byte, key [33]byte) {
-			if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+			if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 				return batch.Delete(key[:])
 			}); err != nil {
 				t.Fatal(err)
@@ -183,7 +183,7 @@ func TestSessionAuthorityBindingCorruptionAndMissingRowFailReopen(t *testing.T) 
 			applySessionOpen(t, fixture.machine, 2, identity)
 			digest := AuthorityIdentityKey(identity.Tenant, identity.ClientID)
 			key := AuthorityBindingStorageKey(digest)
-			raw := mustRawSystemRow(t, fixture.system.Collection, key[:])
+			raw := mustRawSystemRow(t, fixture.system.Table, key[:])
 			test.mutate(t, fixture, raw, key)
 			if snapshot, err := fixture.machine.Snapshot(); err == nil {
 				_ = snapshot.Close()
@@ -193,7 +193,7 @@ func TestSessionAuthorityBindingCorruptionAndMissingRowFailReopen(t *testing.T) 
 			}
 			if _, err := Open(
 				fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 				fixture.machine.options,
 			); !errors.Is(err, ErrSessionCorrupt) && !errors.Is(err, ErrStateCorrupt) {
 				t.Fatalf("reopen authority %s err=%v, want corruption", test.name, err)
@@ -230,14 +230,14 @@ func TestSessionAuthorityClassHoldsOnlyWhileBound(t *testing.T) {
 			release := sessionRelease(retirement)
 			applySessionReleaseCommand(t, fixture.machine, 4, release)
 			if fixture.machine.state.AuthorityBindingCount != 0 ||
-				fixture.machine.state.SessionCount != 0 || fixture.system.Collection.Len() != 1 {
+				fixture.machine.state.SessionCount != 0 || fixture.system.Table.Len() != 1 {
 				t.Fatalf("released authority state=%+v rows=%d",
-					fixture.machine.state, fixture.system.Collection.Len())
+					fixture.machine.state, fixture.system.Table.Len())
 			}
 
 			reopened, err := Open(
 				fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 				fixture.machine.options,
 			)
 			if err != nil {

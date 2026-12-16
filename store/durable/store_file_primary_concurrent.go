@@ -68,7 +68,7 @@ func primaryConcurrentStripeIndex(bucket storeio.BucketID) uint32 {
 }
 
 // primaryConcurrentContext owns every mutable byte touched while one caller
-// validates and canonicalizes a candidate replacement. The collection's
+// validates and canonicalizes a candidate replacement. The table's
 // historical scratch remains exclusive-writer-owned for every fallback lane.
 type primaryConcurrentContext struct {
 	index      []vibejson.IndexEntry
@@ -121,7 +121,7 @@ func (c *primaryConcurrentContext) canonicalize(
 	return out, canonicalIndex, true, nil
 }
 
-// primaryConcurrentContextPool is fixed at collection construction. Every
+// primaryConcurrentContextPool is fixed at table construction. Every
 // context receives its maximum admitted tape, span, canonical, and workspace
 // capacity up front and is then reused; unlike sync.Pool, GC cannot silently
 // discard and recreate it.
@@ -154,7 +154,7 @@ func newPrimaryConcurrentContextPool(
 	if options.OpaqueValues ||
 		options.Durability != DurabilityBufferedVisible ||
 		options.RecoveryJournal ||
-		options.Collection.Schema != nil ||
+		options.Table.Schema != nil ||
 		len(options.indexes) != 0 ||
 		options.primaryUnifiedOverlayBytes == 0 {
 		return nil
@@ -285,7 +285,7 @@ func (p *primaryConcurrentContextPool) acquire() *primaryConcurrentContext {
 
 // close rejects future claims and wakes every exhausted-pool waiter. Existing
 // holders drain naturally; waitDrained is called without writer held before
-// any collection-owned resources are released.
+// any table-owned resources are released.
 func (p *primaryConcurrentContextPool) close() {
 	if p == nil {
 		return
@@ -372,7 +372,7 @@ type primaryConcurrentPublisher struct {
 }
 
 func (p *primaryConcurrentPublisher) submit(
-	collection *Collection,
+	collection *Table,
 	request *primaryConcurrentPublishRequest,
 ) (bool, error) {
 	p.mu.Lock()
@@ -401,7 +401,7 @@ func (p *primaryConcurrentPublisher) submit(
 	}
 }
 
-func (p *primaryConcurrentPublisher) runOne(collection *Collection) {
+func (p *primaryConcurrentPublisher) runOne(collection *Table) {
 	p.mu.Lock()
 	count := p.count
 	copy(p.batch[:count], p.queue[:count])
@@ -425,7 +425,7 @@ func (p *primaryConcurrentPublisher) runOne(collection *Collection) {
 	}
 }
 
-func (c *Collection) publishConcurrentPrimaryMutations(
+func (c *Table) publishConcurrentPrimaryMutations(
 	requests []*primaryConcurrentPublishRequest,
 ) {
 	if len(requests) == 0 {
@@ -495,7 +495,7 @@ func (c *Collection) publishConcurrentPrimaryMutations(
 		// A group can begin below the on-disk generation ceiling but reach it
 		// before every member is assigned. Stop at the largest representable
 		// prefix and let the untouched suffix take the established path, which
-		// owns the collection's normal generation-exhaustion result.
+		// owns the table's normal generation-exhaustion result.
 		if latestView.generation+uint64(published) >=
 			fileLogicalCutGenerationMask {
 			break
@@ -624,7 +624,7 @@ func (c *Collection) publishConcurrentPrimaryMutations(
 // bound. Splits, overflow, and slot exhaustion remain structural fallbacks.
 // handled=false means the caller must release this function's defers and enter
 // that unchanged lane; this function never attempts an RWMutex upgrade.
-func (c *Collection) tryConcurrentPrimaryPut(
+func (c *Table) tryConcurrentPrimaryPut(
 	key, src []byte,
 ) (handled, created bool, err error) {
 	if c.options.OpaqueValues || !c.packedLogicalCutEnabled() ||
@@ -637,7 +637,7 @@ func (c *Collection) tryConcurrentPrimaryPut(
 	}
 
 	// These bounds and the context belong exclusively to this caller and are
-	// immutable for the collection's lifetime. Keep validation and JSON tape /
+	// immutable for the table's lifetime. Keep validation and JSON tape /
 	// canonical construction outside writer so an exclusive checkpoint or
 	// structural writer cannot be convoyed behind CPU-private work. Any result
 	// remains provisional until the locked closed, persistence, and lane checks
@@ -665,11 +665,11 @@ func (c *Collection) tryConcurrentPrimaryPut(
 		defer pool.release(context)
 		if hook := concurrentPrimaryPutCanonicalizeHook; hook == nil {
 			canonical, canonicalIndex, eligible, preflightErr =
-				context.canonicalize(src, c.options.Collection.IndexOptions)
+				context.canonicalize(src, c.options.Table.IndexOptions)
 		} else {
 			hook(false)
 			canonical, canonicalIndex, eligible, preflightErr =
-				context.canonicalize(src, c.options.Collection.IndexOptions)
+				context.canonicalize(src, c.options.Table.IndexOptions)
 			hook(true)
 		}
 		if preflightErr == nil && eligible &&
@@ -692,7 +692,7 @@ func (c *Collection) tryConcurrentPrimaryPut(
 		return false, false, failure
 	}
 	if c.options.OpaqueValues || !c.buffered() || c.options.RecoveryJournal ||
-		c.options.Collection.Schema != nil ||
+		c.options.Table.Schema != nil ||
 		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
 		c.onlineIndexBuild.Load() || c.journalReplaying ||
 		c.primaryUnifiedOverlay == nil {
@@ -965,7 +965,7 @@ func (c *Collection) tryConcurrentPrimaryPut(
 // while retaining its stable slot for a later resurrection. Deleting the final
 // row in a leaf deliberately falls back: empty-route marking and eager leaf
 // reclaim remain structural operations fenced by the exclusive writer.
-func (c *Collection) tryConcurrentPrimaryDelete(
+func (c *Table) tryConcurrentPrimaryDelete(
 	key []byte,
 ) (handled, deleted bool, err error) {
 	if c.options.OpaqueValues || !c.packedLogicalCutEnabled() ||
@@ -997,7 +997,7 @@ func (c *Collection) tryConcurrentPrimaryDelete(
 		return false, false, failure
 	}
 	if c.options.OpaqueValues || !c.buffered() || c.options.RecoveryJournal ||
-		c.options.Collection.Schema != nil ||
+		c.options.Table.Schema != nil ||
 		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
 		c.onlineIndexBuild.Load() || c.journalReplaying ||
 		c.primaryUnifiedOverlay == nil {

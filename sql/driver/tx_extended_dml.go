@@ -131,7 +131,7 @@ func (t *tx) prepareTxExtendedMutation(
 	if err := t.beginMutationStatement(ctx, statement, prepared); err != nil {
 		return "", nil, err
 	}
-	tableName := statement.Collection()
+	tableName := statement.Table()
 	state, ok := t.tables[tableName]
 	if !ok {
 		return "", nil, fmt.Errorf(
@@ -192,7 +192,7 @@ func (t *tx) execTxJoinMutationContext(
 	deps := appendSelectScalarSubqueryDependencies(
 		selectExecutablePhysicalDependencies(filterTree), filterTree,
 	)
-	source, err := t.conn.materializeTransactionJoinSource(ctx, t, jf.Collection(), deps)
+	source, err := t.conn.materializeTransactionJoinSource(ctx, t, jf.Table(), deps)
 	if err != nil {
 		return nil, err
 	}

@@ -106,7 +106,7 @@ func TestDurableUniqueIndexEnforcesPointWritesAndReopen(t *testing.T) {
 }
 
 func TestDurableUniqueIndexBatchUsesFinalImages(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(4))
+	collection, _ := openBatchTable(t, testBatchOptions(4))
 	for key, raw := range map[string]string{
 		"a": `{"u":"x"}`,
 		"b": `{"u":"y"}`,
@@ -640,7 +640,7 @@ func TestRecoveryJournalUniqueSameLeafExactPressure(t *testing.T) {
 	defer func() { recoveryJournalReplayBatchEntryHook = previousReplay }()
 	pressureCheckpointed := false
 	recoveryJournalReplayBatchEntryHook = func(
-		replayed *Collection, _ storeio.RecoveryRecord, _ int,
+		replayed *Table, _ storeio.RecoveryRecord, _ int,
 	) error {
 		if replayed.automaticCheckpoints.Load() != 0 ||
 			replayed.primaryOverlayPressureFolds.Load() != 0 {
@@ -760,7 +760,7 @@ func TestCheckpointGroupSequentialRecoveryBudgetsEntries(
 }
 
 func assertDurableRaw(
-	t *testing.T, collection *Collection, key, want string,
+	t *testing.T, collection *Table, key, want string,
 ) {
 	t.Helper()
 	got, found, err := collection.AppendRaw(nil, []byte(key))

@@ -69,7 +69,7 @@ func TestFileLogicalDocumentCountBounds(t *testing.T) {
 }
 
 func TestFileLogicalCutFoldTransitionModel(t *testing.T) {
-	collection := &Collection{
+	collection := &Table{
 		primaryConcurrentContexts: &primaryConcurrentContextPool{},
 	}
 	oldPhysical := &fileStoreState{}

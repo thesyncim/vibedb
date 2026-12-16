@@ -8,7 +8,7 @@ import (
 
 func TestPrimaryMutationCombinerGroupsSyncWrites(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
-	collection, _ := openJournalGroupCollection(t, options)
+	collection, _ := openJournalGroupTable(t, options)
 
 	const writers = 12
 	var start sync.WaitGroup
@@ -53,7 +53,7 @@ func TestPrimaryMutationCombinerGroupsSyncWrites(t *testing.T) {
 
 func TestPrimaryMutationCombinerPreservesDeleteResults(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
-	collection, _ := openJournalGroupCollection(t, options)
+	collection, _ := openJournalGroupTable(t, options)
 	const rows = 8
 	for row := 0; row < rows; row++ {
 		key := []byte(fmt.Sprintf("delete-%02d", row))

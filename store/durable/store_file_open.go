@@ -29,7 +29,7 @@ type collectionOpenConfig struct {
 	checkpointGroupNamespaceHeld bool
 	// deferJournalReplay leaves an already paired and scan-validated journal
 	// unopened for mutation until a catalog-wide transaction preflight succeeds.
-	// OpenDatabase owns the returned private collection and runs phase two before
+	// OpenDatabase owns the returned private table and runs phase two before
 	// publishing the Database.
 	deferJournalReplay bool
 	// absentLog selects the L1/L3 resolver that returns ErrTransactionLogMissing
@@ -40,30 +40,30 @@ type collectionOpenConfig struct {
 	// is repaired into both mutable root slots before bootstrap discovers page
 	// geometry or exposes allocator state, so ordinary root selection cannot
 	// combine a member's ahead root with the selected group cut.
-	exactRoot           *storeio.InlineSuperblock
-	exactRootStoreID    [16]byte
+	exactRoot               *storeio.InlineSuperblock
+	exactRootStoreID        [16]byte
 	exactRecoveryFloor      uint64
 	exactRecoveryMaxFileEnd uint64
 	skipRecoveryJournal     bool
 }
 
-// Create initializes an empty durable collection in file and fences its first
+// Create initializes an empty durable table in file and fences its first
 // root before returning.
-func Create(file *os.File, options Options) (*Collection, error) {
-	return createCollection(file, options)
+func Create(file *os.File, options Options) (*Table, error) {
+	return createTable(file, options)
 }
 
-func createCollection(
+func createTable(
 	file *os.File, options Options,
-) (*Collection, error) {
-	return createCollectionWithNamespace(file, options, false)
+) (*Table, error) {
+	return createTableWithNamespace(file, options, false)
 }
 
-func createCollectionWithNamespace(
+func createTableWithNamespace(
 	file *os.File, options Options, checkpointGroupOwned bool,
-) (*Collection, error) {
+) (*Table, error) {
 	if file == nil {
-		return nil, fmt.Errorf("vibedb: nil collection file")
+		return nil, fmt.Errorf("vibedb: nil table file")
 	}
 	if !checkpointGroupOwned {
 		if checkpointGroupGenericCreateBeforeNamespaceHook != nil {
@@ -98,13 +98,13 @@ func createCollectionWithNamespace(
 	var storeID [16]byte
 	if _, err := rand.Read(storeID[:]); err != nil {
 		share.Release(grant)
-		return nil, fmt.Errorf("vibedb: create collection identity: %w", err)
+		return nil, fmt.Errorf("vibedb: create table identity: %w", err)
 	}
 	// A freshly created store is ordered-primary from its first byte:
 	// createInitialState publishes an empty primary graph, and the committer's
 	// deferred-root checkpoint mode is selected for the buffered and journal-backed
 	// synchronous lanes exactly as it is for an opened primary store.
-	collection, err := newCollectionResources(
+	collection, err := newTableResources(
 		file, normalized, storeID,
 		normalized.Durability != DurabilityAsyncVisible,
 	)
@@ -127,25 +127,25 @@ func createCollectionWithNamespace(
 }
 
 // Open performs bounded recovery from the selected state root and validates the
-// ordered-primary graph. It rebuilds the resident router; an indexed collection
+// ordered-primary graph. It rebuilds the resident router; an indexed table
 // also derives live slots from the primary graph and opens the exact-index
 // catalog and leaves. Other data pages enter the read cache on demand.
 //
 // Standalone Open passes a nil decision resolver into journal replay. An
 // kind-4 conditional batch in the live journal window fails closed
-// with ErrCollectionInDoubt: the file participates in a database transaction
+// with ErrTableInDoubt: the file participates in a database transaction
 // and must be opened through its complete database-directory recovery batch.
 // The refusal is transient — a resolver-backed open folds and recycles every
 // conditional record, including one whose generation the selected root covers.
-func Open(file *os.File, options Options) (*Collection, error) {
-	return openCollection(file, options, collectionOpenConfig{})
+func Open(file *os.File, options Options) (*Table, error) {
+	return openTable(file, options, collectionOpenConfig{})
 }
 
-func openCollection(
+func openTable(
 	file *os.File, options Options, cfg collectionOpenConfig,
-) (*Collection, error) {
+) (*Table, error) {
 	if file == nil {
-		return nil, fmt.Errorf("vibedb: nil collection file")
+		return nil, fmt.Errorf("vibedb: nil table file")
 	}
 	if !cfg.checkpointGroupRecovery && !cfg.checkpointGroupNamespaceHeld {
 		if checkpointGroupGenericOpenBeforeNamespaceHook != nil {
@@ -225,7 +225,7 @@ func openCollection(
 		options.PhysicalCapacityBytes != 0 &&
 			options.PhysicalCapacityBytes != bootstrap.PhysicalCapacityBytes {
 		return nil, fmt.Errorf(
-			"vibedb: collection persisted geometry mismatch",
+			"vibedb: table persisted geometry mismatch",
 		)
 	}
 	physicalHighWater, err := restorePhysicalAllocation(
@@ -270,14 +270,14 @@ func openCollection(
 	// The ordered-primary root is mandatory in the sole current format.
 	if root.PrimaryRoot == (storeio.PageRef{}) {
 		return nil, fmt.Errorf(
-			"vibedb: collection has no ordered-primary root",
+			"vibedb: table has no ordered-primary root",
 		)
 	}
 	if root.PageSize != uint32(normalized.PageSize) ||
 		root.MaxPageSize != uint32(normalized.MaxPageSize) {
-		return nil, fmt.Errorf("vibedb: collection options or unsupported durable catalog mismatch")
+		return nil, fmt.Errorf("vibedb: table options or unsupported durable catalog mismatch")
 	}
-	collection, err := newCollectionResources(
+	collection, err := newTableResources(
 		file, normalized, root.StoreID,
 		root.JournalID != ([16]byte{}),
 	)
@@ -351,7 +351,7 @@ func openCollection(
 		return nil, err
 	}
 	// A root that names a journal must pair, replay, and recycle it before the
-	// collection is reachable. A non-zero JournalID is authoritative regardless of
+	// table is reachable. A non-zero JournalID is authoritative regardless of
 	// the caller's option: the store may have acknowledged mutations only the
 	// journal records, so a missing or mismatched file fails closed here.
 	if root.JournalID != ([16]byte{}) && !cfg.skipRecoveryJournal {
@@ -376,7 +376,7 @@ func openCollection(
 		}
 		// Catalog-owned opens thread an explicit resolver. Standalone Open
 		// goes through replayRecoveryJournalLocked so the test resolver hook
-		// (and nil-resolver ErrCollectionInDoubt) remain the single path.
+		// (and nil-resolver ErrTableInDoubt) remain the single path.
 		if cfg.decisions != nil || cfg.absentLog {
 			resolve, markerEpoch, resolveErr := collectionOpenResolver(
 				cfg, collection.storeID, root.JournalID, file.Name(),
@@ -404,8 +404,8 @@ func openCollection(
 	return collection, nil
 }
 
-// collectionOpenResolver builds the per-collection decision resolver. The
-// resolver closes over this collection's (StoreID, JournalID) so a decision
+// collectionOpenResolver builds the per-table decision resolver. The
+// resolver closes over this table's (StoreID, JournalID) so a decision
 // commits the record only when its target list names them.
 func collectionOpenResolver(
 	cfg collectionOpenConfig,
@@ -418,31 +418,31 @@ func collectionOpenResolver(
 		), cfg.decisions.Epoch(), nil
 	}
 	if cfg.absentLog {
-		epoch, _, err := peekCollectionConditionalEpoch(primaryPath)
+		epoch, _, err := peekTableConditionalEpoch(primaryPath)
 		if err != nil {
 			return nil, 0, err
 		}
 		return absentLogResolver(), epoch, nil
 	}
-	// Standalone Open: nil resolver → ErrCollectionInDoubt on retained kind-4.
+	// Standalone Open: nil resolver → ErrTableInDoubt on retained kind-4.
 	return nil, 0, nil
 }
 
-// createInitialState builds a fresh, empty ordered-primary collection. A newly
+// createInitialState builds a fresh, empty ordered-primary table. A newly
 // created store is primary-layout from its first byte: the root names an empty
 // primary graph (one empty leaf spanning the whole key range) and, when the
-// collection is indexed, an empty exact-index root. The first Put routes to that
+// table is indexed, an empty exact-index root. The first Put routes to that
 // empty leaf and fills it. A configured schema is recorded in the root's option
 // flags and catalog and enforced on every primary Put.
-func (c *Collection) createInitialState() error {
+func (c *Table) createInitialState() error {
 	if c.options.PageSize != 4096 {
 		return fmt.Errorf(
-			"vibedb: ordered-primary collection requires 4 KiB pages",
+			"vibedb: ordered-primary table requires 4 KiB pages",
 		)
 	}
 	if uint32(c.options.MaxPageSize) < storeio.GlobalTabletCatalogRootBytes {
 		return fmt.Errorf(
-			"vibedb: ordered-primary collection requires a %d-byte maximum page",
+			"vibedb: ordered-primary table requires a %d-byte maximum page",
 			storeio.GlobalTabletCatalogRootBytes,
 		)
 	}
@@ -459,7 +459,7 @@ func (c *Collection) createInitialState() error {
 		return err
 	}
 	initialFileEnd := catalog.fileEnd
-	initialPhysicalEnd, err := initialCollectionPhysicalFileEnd(c.options)
+	initialPhysicalEnd, err := initialTablePhysicalFileEnd(c.options)
 	if err != nil {
 		return err
 	}
@@ -521,7 +521,7 @@ func (c *Collection) createInitialState() error {
 		StoreID: c.cacheStoreID(), Generation: 1, PageSize: uint32(c.options.PageSize),
 		NextLogicalID: tx.NextLogicalID(),
 		IndexCount:    uint32(len(c.options.indexes)), IndexCatalogHash: c.options.indexCatalogHash,
-		IndexMaxDepth:         uint32(max(c.options.Collection.IndexOptions.MaxDepth, 0)),
+		IndexMaxDepth:         uint32(max(c.options.Table.IndexOptions.MaxDepth, 0)),
 		MaxKeyBytes:           uint32(c.options.MaxKeyBytes),
 		InlineValueBytes:      uint32(c.options.InlineValueBytes),
 		MaxDocumentBytes:      uint32(c.options.MaxDocumentBytes),
@@ -529,8 +529,8 @@ func (c *Collection) createInitialState() error {
 		PrimaryRoot:           primaryRoot,
 		ExactIndexRoot:        exactIndexRoot,
 	}
-	root.Options = fileStoreCollectionOptionFlags(
-		c.options.Collection, len(c.options.SkipIndexes) != 0,
+	root.Options = fileStoreTableOptionFlags(
+		c.options.Table, len(c.options.SkipIndexes) != 0,
 		len(c.options.tinIndexes) != 0, c.options.OpaqueValues,
 	)
 	if c.options.MaterializationDamageGranule != 0 {
@@ -607,7 +607,7 @@ func (c *Collection) createInitialState() error {
 		return err
 	}
 	// Pair, replay, and recycle the fresh journal exactly as Open does, so a
-	// created and an opened journaled collection reach an identical live state.
+	// created and an opened journaled table reach an identical live state.
 	// A freshly minted journal holds no records, so replay is a clean no-op.
 	if journalRequired {
 		if err := c.openRecoveryJournalLocked(root.JournalID, root.Generation); err != nil {
@@ -620,6 +620,6 @@ func (c *Collection) createInitialState() error {
 	return nil
 }
 
-func (c *Collection) cacheStoreID() [16]byte {
+func (c *Table) cacheStoreID() [16]byte {
 	return c.storeID
 }

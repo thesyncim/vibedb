@@ -12,7 +12,7 @@ import (
 )
 
 func TestTransactionStageFitsShippedSystemProfile(t *testing.T) {
-	limits, ok := RequiredTransactionSystemCollectionLimits(8, false, 132)
+	limits, ok := RequiredTransactionSystemTableLimits(8, false, 132)
 	if !ok {
 		t.Fatal("missing system profile")
 	}
@@ -47,13 +47,13 @@ func TestTransactionStageFitsShippedSystemProfile(t *testing.T) {
 		fusedTargetControl(t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2, nil), nil)
 	applyTransactionCommand(t, fixture.machine, 4, finish)
 	if fixture.machine.state.TransactionIntentRows != 0 || fixture.machine.state.TransactionPayloadRows != 0 ||
-		fixture.base.Collection.Len() != 12 || fixture.global.Collection.Len() != 12 {
+		fixture.base.Table.Len() != 12 || fixture.global.Table.Len() != 12 {
 		t.Fatal("atomic finish did not publish and release the complete image")
 	}
 }
 
 func TestTransactionPrepareReservesAtomicFinishCapacity(t *testing.T) {
-	limits, ok := RequiredTransactionSystemCollectionLimits(8, false, 132)
+	limits, ok := RequiredTransactionSystemTableLimits(8, false, 132)
 	if !ok {
 		t.Fatal("missing system profile")
 	}
@@ -98,7 +98,7 @@ func TestTransactionPrepareReservesAtomicFinishCapacity(t *testing.T) {
 		fusedTargetControl(t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2, nil), nil)
 	applyTransactionCommand(t, fixture.machine, 4, finish)
 	if fixture.machine.state.TransactionIntentRows != 0 || fixture.machine.state.TransactionPayloadRows != 0 ||
-		fixture.base.Collection.Len() != 32 || fixture.global.Collection.Len() != 32 {
+		fixture.base.Table.Len() != 32 || fixture.global.Table.Len() != 32 {
 		t.Fatal("exact-capacity transaction failed to finish")
 	}
 }

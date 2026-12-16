@@ -17,7 +17,7 @@ func TestSessionDurableQueryUsesExactIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collection := db.Collection("events")
+	collection := db.Table("events")
 	for i := range 128 {
 		status := "inactive"
 		if i == 73 {

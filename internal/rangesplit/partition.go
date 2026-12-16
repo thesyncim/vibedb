@@ -87,7 +87,7 @@ type Partitioner struct {
 	relationDigest     [sha256.Size]byte
 }
 
-// NewPartitioner binds one desired split to the collection's compiled shard
+// NewPartitioner binds one desired split to the table's compiled shard
 // key. It copies the bounded child ranges and retains no mutable plan state.
 func NewPartitioner(
 	plan *autosplit.SplitPlan,
@@ -147,9 +147,9 @@ func (p *Partitioner) Digest() [sha256.Size]byte {
 	return p.digest
 }
 
-// CollectionName returns the immutable user collection bound into every
+// TableName returns the immutable user table bound into every
 // artifact and tail proof produced by this partitioner.
-func (p *Partitioner) CollectionName() string {
+func (p *Partitioner) TableName() string {
 	if p == nil {
 		return ""
 	}
@@ -165,7 +165,7 @@ func (p *Partitioner) SourceDistribution() distribution.DistributionName {
 	return p.source.Distribution
 }
 
-// PartitionSnapshot scans the source user collection exactly once. Every row
+// PartitionSnapshot scans the source user table exactly once. Every row
 // is parsed once and dispatched to exactly one child. It copies no row bytes.
 func (p *Partitioner) PartitionSnapshot(
 	snapshot *replicatedstate.ReadSnapshot,
@@ -181,7 +181,7 @@ func (p *Partitioner) PartitionSnapshot(
 			return PartitionStats{}, ErrSourceFence
 		}
 	}
-	user, ok := snapshot.Collection(p.collection)
+	user, ok := snapshot.Table(p.collection)
 	if !ok || user == nil {
 		return PartitionStats{}, ErrInvalidPartition
 	}

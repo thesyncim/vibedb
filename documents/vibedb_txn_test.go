@@ -26,7 +26,7 @@ func TestFacadeTxCRUDAndQueryMatrix(t *testing.T) {
 			defer db.Close()
 
 			if err := db.Update(func(tx *vibedb.Tx) error {
-				users := tx.Collection("users")
+				users := tx.Table("users")
 				created, err := users.Put("u1", []byte(`{"name":"Ada"}`))
 				if err != nil || !created {
 					return fmt.Errorf("users put: created=%v err=%v", created, err)
@@ -50,13 +50,13 @@ func TestFacadeTxCRUDAndQueryMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := db.Update(func(tx *vibedb.Tx) error {
-				_, err := tx.Collection("orders").Put("o1", []byte(`{"user":"u1"}`))
+				_, err := tx.Table("orders").Put("o1", []byte(`{"user":"u1"}`))
 				return err
 			}); err != nil {
 				t.Fatal(err)
 			}
 
-			users := db.Collection("users")
+			users := db.Table("users")
 			got, ok, err := users.Get("u1")
 			if err != nil || !ok || string(got) != `{"name":"Ada"}` {
 				t.Fatalf("after commit Get = %q,%v,%v", got, ok, err)
@@ -64,10 +64,10 @@ func TestFacadeTxCRUDAndQueryMatrix(t *testing.T) {
 
 			if profile == vibedb.Buffered {
 				err := db.Update(func(tx *vibedb.Tx) error {
-					if _, err := tx.Collection("users").Put("u2", []byte(`{"name":"Grace"}`)); err != nil {
+					if _, err := tx.Table("users").Put("u2", []byte(`{"name":"Grace"}`)); err != nil {
 						return err
 					}
-					if _, err := tx.Collection("orders").Put("o2", []byte(`{"user":"u2"}`)); err != nil {
+					if _, err := tx.Table("orders").Put("o2", []byte(`{"user":"u2"}`)); err != nil {
 						return err
 					}
 					return nil
@@ -82,13 +82,13 @@ func TestFacadeTxCRUDAndQueryMatrix(t *testing.T) {
 			}
 
 			if err := db.Update(func(tx *vibedb.Tx) error {
-				if _, err := tx.Collection("users").Put("u2", []byte(`{"name":"Grace"}`)); err != nil {
+				if _, err := tx.Table("users").Put("u2", []byte(`{"name":"Grace"}`)); err != nil {
 					return err
 				}
-				if _, err := tx.Collection("orders").Put("o2", []byte(`{"user":"u2"}`)); err != nil {
+				if _, err := tx.Table("orders").Put("o2", []byte(`{"user":"u2"}`)); err != nil {
 					return err
 				}
-				deleted, err := tx.Collection("orders").Delete("o1")
+				deleted, err := tx.Table("orders").Delete("o1")
 				if err != nil || !deleted {
 					return fmt.Errorf("delete o1: %v deleted=%v", err, deleted)
 				}
@@ -96,7 +96,7 @@ func TestFacadeTxCRUDAndQueryMatrix(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok, err := db.Collection("orders").Get("o1"); err != nil || ok {
+			if _, ok, err := db.Table("orders").Get("o1"); err != nil || ok {
 				t.Fatalf("deleted key still present: ok=%v err=%v", ok, err)
 			}
 		})
@@ -111,7 +111,7 @@ func TestFacadeTxConflictRetry(t *testing.T) {
 			t.Parallel()
 			db := openFacadeDB(t, profile)
 			defer db.Close()
-			if _, err := db.Collection("c").Put("k", []byte(`{"n":1}`)); err != nil {
+			if _, err := db.Table("c").Put("k", []byte(`{"n":1}`)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -119,10 +119,10 @@ func TestFacadeTxConflictRetry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Collection("c").Put("k", []byte(`{"n":2}`)); err != nil {
+			if _, err := tx.Table("c").Put("k", []byte(`{"n":2}`)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Collection("c").Put("k", []byte(`{"n":3}`)); err != nil {
+			if _, err := db.Table("c").Put("k", []byte(`{"n":3}`)); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Commit(); !errors.Is(err, vibedb.ErrTxConflict) {
@@ -132,14 +132,14 @@ func TestFacadeTxConflictRetry(t *testing.T) {
 			var attempts int
 			err = db.Update(func(tx *vibedb.Tx) error {
 				attempts++
-				got, ok, err := tx.Collection("c").Get("k")
+				got, ok, err := tx.Table("c").Get("k")
 				if err != nil || !ok {
 					return fmt.Errorf("get: %v ok=%v", err, ok)
 				}
 				if string(got) != `{"n":3}` {
 					return fmt.Errorf("got %s", got)
 				}
-				_, err = tx.Collection("c").Put("k", []byte(`{"n":4}`))
+				_, err = tx.Table("c").Put("k", []byte(`{"n":4}`))
 				return err
 			})
 			if err != nil {
@@ -148,7 +148,7 @@ func TestFacadeTxConflictRetry(t *testing.T) {
 			if attempts != 1 {
 				t.Fatalf("attempts = %d", attempts)
 			}
-			got, ok, err := db.Collection("c").Get("k")
+			got, ok, err := db.Table("c").Get("k")
 			if err != nil || !ok || string(got) != `{"n":4}` {
 				t.Fatalf("final = %q,%v,%v", got, ok, err)
 			}
@@ -160,7 +160,7 @@ func TestFacadeTxPanicRollback(t *testing.T) {
 	t.Parallel()
 	db := openFacadeDB(t, vibedb.Memory)
 	defer db.Close()
-	if _, err := db.Collection("c").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("c").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	func() {
@@ -170,13 +170,13 @@ func TestFacadeTxPanicRollback(t *testing.T) {
 			}
 		}()
 		_ = db.Update(func(tx *vibedb.Tx) error {
-			if _, err := tx.Collection("c").Put("k", []byte(`{"n":2}`)); err != nil {
+			if _, err := tx.Table("c").Put("k", []byte(`{"n":2}`)); err != nil {
 				t.Fatal(err)
 			}
 			panic("boom")
 		})
 	}()
-	got, ok, err := db.Collection("c").Get("k")
+	got, ok, err := db.Table("c").Get("k")
 	if err != nil || !ok || string(got) != `{"n":1}` {
 		t.Fatalf("after panic = %q,%v,%v", got, ok, err)
 	}
@@ -186,9 +186,9 @@ func TestFacadeTxEscapedHandleInert(t *testing.T) {
 	t.Parallel()
 	db := openFacadeDB(t, vibedb.Durable)
 	defer db.Close()
-	var escaped *vibedb.TxCollection
+	var escaped *vibedb.TxTable
 	if err := db.Update(func(tx *vibedb.Tx) error {
-		escaped = tx.Collection("c")
+		escaped = tx.Table("c")
 		_, err := escaped.Put("k", []byte(`{"n":1}`))
 		return err
 	}); err != nil {
@@ -221,9 +221,9 @@ func TestFacadeTxBoundsRefusals(t *testing.T) {
 		vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{
 			Durability: vibedb.Memory,
 			TxnLimits: durable.TxnLimits{
-				MaxCollections: 1,
-				MaxDocuments:   2,
-				MaxBytes:       64,
+				MaxTables:    1,
+				MaxDocuments: 2,
+				MaxBytes:     64,
 			},
 		}),
 	)
@@ -233,18 +233,18 @@ func TestFacadeTxBoundsRefusals(t *testing.T) {
 	defer db.Close()
 
 	err = db.Update(func(tx *vibedb.Tx) error {
-		if _, err := tx.Collection("a").Put("k1", []byte(`{"n":1}`)); err != nil {
+		if _, err := tx.Table("a").Put("k1", []byte(`{"n":1}`)); err != nil {
 			return err
 		}
-		_, err := tx.Collection("b").Put("k1", []byte(`{"n":1}`))
+		_, err := tx.Table("b").Put("k1", []byte(`{"n":1}`))
 		return err
 	})
 	if !errors.Is(err, vibedb.ErrTxTooLarge) {
-		t.Fatalf("collections bound = %v", err)
+		t.Fatalf("tables bound = %v", err)
 	}
 
 	err = db.Update(func(tx *vibedb.Tx) error {
-		c := tx.Collection("a")
+		c := tx.Table("a")
 		if _, err := c.Put("k1", []byte(`{"n":1}`)); err != nil {
 			return err
 		}
@@ -265,7 +265,7 @@ func TestFacadeTxBoundsRefusals(t *testing.T) {
 	}
 	big = append(big, `"}`...)
 	err = db.Update(func(tx *vibedb.Tx) error {
-		_, err := tx.Collection("a").Put("k", big)
+		_, err := tx.Table("a").Put("k", big)
 		return err
 	})
 	if !errors.Is(err, vibedb.ErrTxTooLarge) {
@@ -277,15 +277,15 @@ func TestFacadeTxViewReadOnly(t *testing.T) {
 	t.Parallel()
 	db := openFacadeDB(t, vibedb.Memory)
 	defer db.Close()
-	if _, err := db.Collection("c").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("c").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	err := db.View(func(tx *vibedb.Tx) error {
-		got, ok, err := tx.Collection("c").Get("k")
+		got, ok, err := tx.Table("c").Get("k")
 		if err != nil || !ok || string(got) != `{"n":1}` {
 			return fmt.Errorf("view get = %q,%v,%v", got, ok, err)
 		}
-		_, err = tx.Collection("c").Put("k", []byte(`{"n":2}`))
+		_, err = tx.Table("c").Put("k", []byte(`{"n":2}`))
 		return err
 	})
 	if !errors.Is(err, vibedb.ErrTxReadOnly) {
@@ -308,10 +308,10 @@ func TestFacadeTxNestedUpdate(t *testing.T) {
 func TestFacadeTxUnknownOutcomePoisonsDatabase(t *testing.T) {
 	db := openFacadeDB(t, vibedb.Durable)
 	defer db.Close()
-	if _, err := db.Collection("a").Put("seed", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("a").Put("seed", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("b").Put("seed", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("b").Put("seed", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -319,19 +319,19 @@ func TestFacadeTxUnknownOutcomePoisonsDatabase(t *testing.T) {
 	defer restore()
 
 	err := db.Update(func(tx *vibedb.Tx) error {
-		if _, err := tx.Collection("a").Put("k", []byte(`{"n":1}`)); err != nil {
+		if _, err := tx.Table("a").Put("k", []byte(`{"n":1}`)); err != nil {
 			return err
 		}
-		_, err := tx.Collection("b").Put("k", []byte(`{"n":1}`))
+		_, err := tx.Table("b").Put("k", []byte(`{"n":1}`))
 		return err
 	})
 	if !errors.Is(err, vibedb.ErrCommitOutcomeUnknown) {
 		t.Fatalf("err = %v want ErrCommitOutcomeUnknown", err)
 	}
-	if _, err := db.Collection("a").Put("later", []byte(`{"n":2}`)); !errors.Is(err, vibedb.ErrCommitOutcomeUnknown) {
+	if _, err := db.Table("a").Put("later", []byte(`{"n":2}`)); !errors.Is(err, vibedb.ErrCommitOutcomeUnknown) {
 		t.Fatalf("later a = %v", err)
 	}
-	if _, err := db.Collection("b").Put("later", []byte(`{"n":2}`)); !errors.Is(err, vibedb.ErrCommitOutcomeUnknown) {
+	if _, err := db.Table("b").Put("later", []byte(`{"n":2}`)); !errors.Is(err, vibedb.ErrCommitOutcomeUnknown) {
 		t.Fatalf("later b = %v", err)
 	}
 }
@@ -340,7 +340,7 @@ func TestFacadeTxReadPathAllocations(t *testing.T) {
 	db := openFacadeDB(t, vibedb.Memory)
 	defer db.Close()
 	if err := db.Update(func(tx *vibedb.Tx) error {
-		c := tx.Collection("c")
+		c := tx.Table("c")
 		for i := 0; i < 32; i++ {
 			if _, err := c.Put(fmt.Sprintf("k%d", i), []byte(`{"n":1}`)); err != nil {
 				return err
@@ -355,7 +355,7 @@ func TestFacadeTxReadPathAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	c := tx.Collection("c")
+	c := tx.Table("c")
 	dst := make([]byte, 0, 64)
 	if _, ok, err := c.Append(dst[:0], "k0"); err != nil || !ok {
 		t.Fatalf("warm Append: %v ok=%v", err, ok)
@@ -374,7 +374,7 @@ func TestFacadeTxReadPathAllocations(t *testing.T) {
 func TestFacadeTxBeginCommitRaceWithPointWrites(t *testing.T) {
 	db := openFacadeDB(t, vibedb.Memory)
 	defer db.Close()
-	if _, err := db.Collection("c").Put("k", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("c").Put("k", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -384,7 +384,7 @@ func TestFacadeTxBeginCommitRaceWithPointWrites(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 1; !stop.Load(); i++ {
-			if _, err := db.Collection("c").Put("k", []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
+			if _, err := db.Table("c").Put("k", []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
 				t.Errorf("point write: %v", err)
 				return
 			}
@@ -399,7 +399,7 @@ func TestFacadeTxBeginCommitRaceWithPointWrites(t *testing.T) {
 			wg.Wait()
 			t.Fatal(err)
 		}
-		if _, err := tx.Collection("c").Put("k", []byte(`{"n":-1}`)); err != nil {
+		if _, err := tx.Table("c").Put("k", []byte(`{"n":-1}`)); err != nil {
 			_ = tx.Rollback()
 			stop.Store(true)
 			wg.Wait()
@@ -425,23 +425,23 @@ func TestFacadeTxFirstWriteCreatesInsideTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Collection("new").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx.Table("new").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := db.Collection("new").Get("k"); err != nil || ok {
+	if _, ok, err := db.Table("new").Get("k"); err != nil || ok {
 		t.Fatalf("rollback must not create: ok=%v err=%v", ok, err)
 	}
 
 	if err := db.Update(func(tx *vibedb.Tx) error {
-		_, err := tx.Collection("new").Put("k", []byte(`{"n":1}`))
+		_, err := tx.Table("new").Put("k", []byte(`{"n":1}`))
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := db.Collection("new").Get("k")
+	got, ok, err := db.Table("new").Get("k")
 	if err != nil || !ok || string(got) != `{"n":1}` {
 		t.Fatalf("created inside txn = %q,%v,%v", got, ok, err)
 	}

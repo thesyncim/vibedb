@@ -9,53 +9,53 @@ import (
 )
 
 var (
-	// ErrCollectionName reports an empty, invalid UTF-8, or NUL-bearing
-	// collection name.
-	ErrCollectionName = errors.New(
-		"vibedb: invalid collection name",
+	// ErrTableName reports an empty, invalid UTF-8, or NUL-bearing
+	// table name.
+	ErrTableName = errors.New(
+		"vibedb: invalid table name",
 	)
-	// ErrCollectionExists reports duplicate collection creation.
-	ErrCollectionExists = errors.New(
-		"vibedb: collection already exists",
+	// ErrTableExists reports duplicate table creation.
+	ErrTableExists = errors.New(
+		"vibedb: table already exists",
 	)
 )
 
-// Name returns the immutable catalog name, or "" for a standalone collection
+// Name returns the immutable catalog name, or "" for a standalone table
 // that no [Database] published.
-func (c *Collection) Name() string {
+func (c *Table) Name() string {
 	if c == nil {
 		return ""
 	}
 	return c.name
 }
 
-// CollectionInfo is a detached catalog summary. Its name is immutable owned
-// text; it does not retain a collection or snapshot graph.
-type CollectionInfo struct {
+// TableInfo is a detached catalog summary. Its name is immutable owned
+// text; it does not retain a table or snapshot graph.
+type TableInfo struct {
 	Name       string
 	Documents  int
 	Generation uint64
 	Schema     bool
 }
 
-// Database is a concurrency-safe catalog of independent JSON collections.
+// Database is a concurrency-safe catalog of independent JSON tables.
 // Its zero value is ready to use. DDL takes the catalog lock; holding a
-// collection handle removes that lock and name lookup from every data
+// table handle removes that lock and name lookup from every data
 // operation. Dropping a name does not invalidate handles or snapshots already
-// acquired from that collection.
+// acquired from that table.
 type Database struct {
 	mu          sync.RWMutex
-	collections map[string]*Collection
+	collections map[string]*Table
 }
 
-// CreateCollection atomically publishes a new empty collection. Its options
+// CreateTable atomically publishes a new empty table. Its options
 // are validated and frozen before catalog publication.
-func (d *Database) CreateCollection(
+func (d *Database) CreateTable(
 	name string,
 	options Options,
-) (*Collection, error) {
-	if d == nil || !validCollectionName(name) {
-		return nil, ErrCollectionName
+) (*Table, error) {
+	if d == nil || !validTableName(name) {
+		return nil, ErrTableName
 	}
 	collection, err := New(options)
 	if err != nil {
@@ -65,17 +65,17 @@ func (d *Database) CreateCollection(
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.collections == nil {
-		d.collections = make(map[string]*Collection)
+		d.collections = make(map[string]*Table)
 	}
 	if _, exists := d.collections[name]; exists {
-		return nil, ErrCollectionExists
+		return nil, ErrTableExists
 	}
 	d.collections[collection.name] = collection
 	return collection, nil
 }
 
-// Collection resolves name and reports whether it is currently cataloged.
-func (d *Database) Collection(name string) (*Collection, bool) {
+// Table resolves name and reports whether it is currently cataloged.
+func (d *Database) Table(name string) (*Table, bool) {
 	if d == nil {
 		return nil, false
 	}
@@ -85,9 +85,9 @@ func (d *Database) Collection(name string) (*Collection, bool) {
 	return collection, ok
 }
 
-// DropCollection removes name from the catalog. Existing handles and
-// snapshots remain valid and continue to own their collection.
-func (d *Database) DropCollection(name string) bool {
+// DropTable removes name from the catalog. Existing handles and
+// snapshots remain valid and continue to own their table.
+func (d *Database) DropTable(name string) bool {
 	if d == nil {
 		return false
 	}
@@ -100,10 +100,10 @@ func (d *Database) DropCollection(name string) bool {
 	return true
 }
 
-// AppendCollections appends a name-ordered catalog snapshot to dst.
-func (d *Database) AppendCollections(
-	dst []CollectionInfo,
-) []CollectionInfo {
+// AppendTables appends a name-ordered catalog snapshot to dst.
+func (d *Database) AppendTables(
+	dst []TableInfo,
+) []TableInfo {
 	if d == nil {
 		return dst
 	}
@@ -111,7 +111,7 @@ func (d *Database) AppendCollections(
 	start := len(dst)
 	for _, collection := range d.collections {
 		state := collection.state.Load()
-		info := CollectionInfo{
+		info := TableInfo{
 			Name:   collection.name,
 			Schema: collection.options.Schema != nil,
 		}
@@ -124,14 +124,14 @@ func (d *Database) AppendCollections(
 	d.mu.RUnlock()
 	slices.SortFunc(
 		dst[start:],
-		func(a, b CollectionInfo) int {
+		func(a, b TableInfo) int {
 			return strings.Compare(a.Name, b.Name)
 		},
 	)
 	return dst
 }
 
-func validCollectionName(name string) bool {
+func validTableName(name string) bool {
 	return name != "" && utf8.ValidString(name) &&
 		!strings.ContainsRune(name, 0)
 }

@@ -13,7 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// Multi-collection crash matrix (design doc "Crash matrix" / walkthrough
+// Multi-table crash matrix (design doc "Crash matrix" / walkthrough
 // windows W1–W9, A1, R1, E1, and the publish-vs-cut race). Reopen oracles go
 // through OpenDatabase; selected paths also exercise the caller-owned complete
 // catalog recovery entry point.
@@ -37,7 +37,7 @@ func mintEmptyTxnMarker(t *testing.T, dir string) storeio.TxnMarkerHeader {
 }
 
 func appendSyncedDecision(
-	t *testing.T, dir string, txnID uint64, targets []storeio.TxnCollectionRef) storeio.TxnMarkerHeader {
+	t *testing.T, dir string, txnID uint64, targets []storeio.TxnTableRef) storeio.TxnMarkerHeader {
 	t.Helper()
 	path := filepath.Join(dir, txnMarkerFilename)
 	marker, decisions, err := storeio.OpenTxnMarker(path, storeio.TxnMarkerOptions{})
@@ -64,7 +64,7 @@ func appendSyncedDecision(
 func assertAbortedNames(t *testing.T, db *Database, names ...string) {
 	t.Helper()
 	for _, name := range names {
-		coll, ok := db.Collection(name)
+		coll, ok := db.Table(name)
 		if !ok {
 			t.Fatalf("missing %s", name)
 		}
@@ -75,7 +75,7 @@ func assertAbortedNames(t *testing.T, db *Database, names ...string) {
 }
 
 func assertNoConditional(
-	t *testing.T, coll *Collection, markerID [16]byte, epoch uint64,
+	t *testing.T, coll *Table, markerID [16]byte, epoch uint64,
 ) {
 	t.Helper()
 	coll.writer.Lock()
@@ -100,7 +100,7 @@ func TestDatabaseTxnCrashMatrix(t *testing.T) {
 
 		reopened := reopenTxnDatabase(t, img.Dir)
 		assertAbortedNames(t, reopened, "a", "b")
-		coll, _ := reopened.Collection("a")
+		coll, _ := reopened.Table("a")
 		assertNoConditional(t, coll, header.MarkerID, header.Epoch)
 
 		// Live path: B's prepare append reports ENOSPC. Positional append errors
@@ -109,13 +109,13 @@ func TestDatabaseTxnCrashMatrix(t *testing.T) {
 		// still resolves the transaction as aborted.
 		db2, a2, b2 := openTxnDBWithAB(t)
 		ctrl2 := newTxnFaultController(t, "a", "b")
-		ctrl2.AttachOpenJournals(map[string]*Collection{"a": a2, "b": b2})
+		ctrl2.AttachOpenJournals(map[string]*Table{"a": a2, "b": b2})
 		ctrl2.ProgramJournal("b", storeio.JournalFaultPlan{
 			Phase: storeio.JournalFaultENOSPCAppend, AppendIndex: 0,
 		})
 		err := db2.Update(func(batch *DatabaseBatch) error {
-			ab, _ := batch.Collection("a")
-			bb, _ := batch.Collection("b")
+			ab, _ := batch.Table("a")
+			bb, _ := batch.Table("b")
 			mustTxnPut(t, ab, "k", `{"n":2}`)
 			mustTxnPut(t, bb, "k", `{"n":2}`)
 			return nil
@@ -161,7 +161,7 @@ func TestDatabaseTxnCrashMatrix(t *testing.T) {
 				const txnID = uint64(1)
 				genA := prepareMaybePublish(t, a, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`, tc.publishA)
 				genB := prepareMaybePublish(t, b, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`, tc.publishB)
-				_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnCollectionRef{
+				_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnTableRef{
 					{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 					{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 				})
@@ -180,7 +180,7 @@ func TestDatabaseTxnCrashMatrix(t *testing.T) {
 		const txnID = uint64(1)
 		genA := prepareMaybePublish(t, a, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`, true)
 		genB := prepareMaybePublish(t, b, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`, false)
-		_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnCollectionRef{
+		_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnTableRef{
 			{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 			{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 		})
@@ -206,7 +206,7 @@ func TestDatabaseTxnPrepareFailureAborts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, a, b := openTxnDBWithAB(t)
 			ctrl := newTxnFaultController(t, "a", "b")
-			ctrl.AttachOpenJournals(map[string]*Collection{"a": a, "b": b})
+			ctrl.AttachOpenJournals(map[string]*Table{"a": a, "b": b})
 			if tc.phase == storeio.JournalFaultSyncError {
 				ctrl.ProgramJournal("b", storeio.JournalFaultPlan{
 					Phase: tc.phase, SyncIndex: 0,
@@ -217,8 +217,8 @@ func TestDatabaseTxnPrepareFailureAborts(t *testing.T) {
 				})
 			}
 			err := db.Update(func(batch *DatabaseBatch) error {
-				ab, _ := batch.Collection("a")
-				bb, _ := batch.Collection("b")
+				ab, _ := batch.Table("a")
+				bb, _ := batch.Table("b")
 				mustTxnPut(t, ab, "k", `{"n":1}`)
 				mustTxnPut(t, bb, "k", `{"n":1}`)
 				return nil
@@ -263,7 +263,7 @@ func TestDatabaseTxnDecisionTornTail(t *testing.T) {
 	const txnID = uint64(1)
 	genA := prepareUnpublishedOn(t, a, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`)
 	genB := prepareUnpublishedOn(t, b, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`)
-	targets := []storeio.TxnCollectionRef{
+	targets := []storeio.TxnTableRef{
 		{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 		{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 	}
@@ -286,7 +286,7 @@ func TestDatabaseTxnDecisionTornTail(t *testing.T) {
 
 	regionStart := 2 * storeio.TxnMarkerHeaderSize
 	raw := storeio.TxnMarkerRecordPrefixSize +
-		2*storeio.TxnCollectionRefSize + storeio.TxnMarkerRecordTrailerSize
+		2*storeio.TxnTableRefSize + storeio.TxnMarkerRecordTrailerSize
 	padded := (raw + storeio.TxnMarkerMinSectorSize - 1) /
 		storeio.TxnMarkerMinSectorSize * storeio.TxnMarkerMinSectorSize
 	decisionEnd := regionStart + padded
@@ -326,7 +326,7 @@ func TestDatabaseTxnDecisionTornTail(t *testing.T) {
 	// disk still has a torn decision and must reopen all-aborted.
 	db3, a3, b3 := openTxnDBWithAB(t)
 	ctrl := newTxnFaultController(t, "a", "b")
-	ctrl.AttachOpenJournals(map[string]*Collection{"a": a3, "b": b3})
+	ctrl.AttachOpenJournals(map[string]*Table{"a": a3, "b": b3})
 	prevMint := databaseTxnAfterMintHook
 	databaseTxnAfterMintHook = func(l *TxnLog) {
 		if prevMint != nil {
@@ -338,8 +338,8 @@ func TestDatabaseTxnDecisionTornTail(t *testing.T) {
 	}
 	t.Cleanup(func() { databaseTxnAfterMintHook = prevMint })
 	_ = db3.Update(func(batch *DatabaseBatch) error {
-		ab, _ := batch.Collection("a")
-		bb, _ := batch.Collection("b")
+		ab, _ := batch.Table("a")
+		bb, _ := batch.Table("b")
 		mustTxnPut(t, ab, "k", `{"n":1}`)
 		mustTxnPut(t, bb, "k", `{"n":1}`)
 		return nil
@@ -369,7 +369,7 @@ func decisionPrefixCommitted(
 	return ok
 }
 
-// TestDatabaseTxnCollectionRefJournalMissing is W5.
+// TestDatabaseTxnTableRefJournalMissing is W5.
 func TestDatabaseTxnTargetJournalMissing(t *testing.T) {
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
@@ -385,7 +385,7 @@ func TestDatabaseTxnTargetJournalMissing(t *testing.T) {
 		t.Fatal("missing journal opened clean")
 	}
 	if !errors.Is(err, storeio.ErrRecoveryJournalMissing) &&
-		!errors.Is(err, ErrTransactionCollectionMissing) {
+		!errors.Is(err, ErrTransactionTableMissing) {
 		t.Fatalf("missing journal err=%v want journal-missing or participant-missing", err)
 	}
 
@@ -401,7 +401,7 @@ func TestDatabaseTxnTargetJournalMissing(t *testing.T) {
 	if err := os.Remove(RecoveryJournalPath(primaryB)); err != nil {
 		t.Fatal(err)
 	}
-	assertReopenFailClosed(t, img2, ErrTransactionCollectionMissing)
+	assertReopenFailClosed(t, img2, ErrTransactionTableMissing)
 }
 
 // TestDatabaseTxnDecisionSyncFailurePoisonsCatalog is W6: live unknown-outcome
@@ -409,7 +409,7 @@ func TestDatabaseTxnTargetJournalMissing(t *testing.T) {
 func TestDatabaseTxnDecisionSyncFailurePoisonsCatalog(t *testing.T) {
 	db, a, b := openTxnDBWithAB(t)
 	ctrl := newTxnFaultController(t, "a", "b")
-	ctrl.AttachOpenJournals(map[string]*Collection{"a": a, "b": b})
+	ctrl.AttachOpenJournals(map[string]*Table{"a": a, "b": b})
 	prevMint := databaseTxnAfterMintHook
 	databaseTxnAfterMintHook = func(l *TxnLog) {
 		if prevMint != nil {
@@ -422,8 +422,8 @@ func TestDatabaseTxnDecisionSyncFailurePoisonsCatalog(t *testing.T) {
 	t.Cleanup(func() { databaseTxnAfterMintHook = prevMint })
 
 	err := db.Update(func(batch *DatabaseBatch) error {
-		ab, _ := batch.Collection("a")
-		bb, _ := batch.Collection("b")
+		ab, _ := batch.Table("a")
+		bb, _ := batch.Table("b")
 		mustTxnPut(t, ab, "k", `{"n":1}`)
 		mustTxnPut(t, bb, "k", `{"n":1}`)
 		return nil
@@ -434,7 +434,7 @@ func TestDatabaseTxnDecisionSyncFailurePoisonsCatalog(t *testing.T) {
 	if fm := ctrl.Marker(); fm == nil || !fm.Faulted() {
 		t.Fatal("decision sync fault did not fire")
 	}
-	for _, coll := range []*Collection{a, b} {
+	for _, coll := range []*Table{a, b} {
 		if !errors.Is(coll.PersistenceError(), ErrCommitOutcomeUnknown) {
 			t.Fatalf("poison=%v", coll.PersistenceError())
 		}
@@ -458,8 +458,8 @@ func TestDatabaseTxnDecisionDirectoryFence(t *testing.T) {
 		storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{})
 	})
 	err := db.Update(func(batch *DatabaseBatch) error {
-		ab, _ := batch.Collection("a")
-		bb, _ := batch.Collection("b")
+		ab, _ := batch.Table("a")
+		bb, _ := batch.Table("b")
 		mustTxnPut(t, ab, "k", `{"n":1}`)
 		mustTxnPut(t, bb, "k", `{"n":1}`)
 		return nil
@@ -484,8 +484,8 @@ func TestDatabaseTxnDecisionDirectoryFence(t *testing.T) {
 	reopened := reopenTxnDatabase(t, img)
 	assertAbortedNames(t, reopened, "a", "b")
 	if err := reopened.Update(func(batch *DatabaseBatch) error {
-		ab, _ := batch.Collection("a")
-		bb, _ := batch.Collection("b")
+		ab, _ := batch.Table("a")
+		bb, _ := batch.Table("b")
 		mustTxnPut(t, ab, "k", `{"n":1}`)
 		mustTxnPut(t, bb, "k", `{"n":1}`)
 		return nil
@@ -499,16 +499,16 @@ func TestDatabaseTxnDropTargetRetiresFirst(t *testing.T) {
 	// Clean drop then reopen.
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
-	if err := db.DropCollection("b"); err != nil {
-		t.Fatalf("DropCollection: %v", err)
+	if err := db.DropTable("b"); err != nil {
+		t.Fatalf("DropTable: %v", err)
 	}
 	img := cloneDatabaseDir(t, db.Dir())
 	_ = db.Close()
 	reopened := reopenTxnDatabase(t, img)
-	if _, ok := reopened.Collection("b"); ok {
+	if _, ok := reopened.Table("b"); ok {
 		t.Fatal("b still cataloged")
 	}
-	collA, ok := reopened.Collection("a")
+	collA, ok := reopened.Table("a")
 	if !ok {
 		t.Fatal("missing a")
 	}
@@ -547,10 +547,10 @@ func TestDatabaseTxnDropTargetRetiresFirst(t *testing.T) {
 	img2 := cloneDatabaseDir(t, db2.Dir())
 	_ = db2.Close()
 	db3 := reopenTxnDatabase(t, img2)
-	if err := db3.DropCollection("b"); err != nil {
+	if err := db3.DropTable("b"); err != nil {
 		t.Fatalf("finish drop: %v", err)
 	}
-	if _, ok := db3.Collection("b"); ok {
+	if _, ok := db3.Table("b"); ok {
 		t.Fatal("b remained after finished drop")
 	}
 
@@ -572,7 +572,7 @@ func TestDatabaseTxnDropTargetRetiresFirst(t *testing.T) {
 	img4 := cloneDatabaseDir(t, db4.Dir())
 	_ = db4.Close()
 	db5 := reopenTxnDatabase(t, img4)
-	if err := db5.DropCollection("b"); err != nil {
+	if err := db5.DropTable("b"); err != nil {
 		t.Fatalf("drop after checkpoint-only image: %v", err)
 	}
 }
@@ -586,7 +586,7 @@ func TestDatabaseTxnMaterializationRollbackOrder(t *testing.T) {
 	const txnID = uint64(1)
 	genA := prepareUnpublishedOn(t, a, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`)
 	genB := prepareUnpublishedOn(t, b, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`)
-	_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnCollectionRef{
+	_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnTableRef{
 		{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 		{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 	})
@@ -630,7 +630,7 @@ func TestDatabaseTxnAbortedGenerationAliasing(t *testing.T) {
 	_ = db.Close()
 
 	reopened := reopenTxnDatabase(t, img)
-	collA, _ := reopened.Collection("a")
+	collA, _ := reopened.Table("a")
 	doc, found := collectionDoc(t, collA, "k")
 	if !found || doc != `{"n":1}` {
 		t.Fatalf("a kind-3 missing: %q,%v", doc, found)
@@ -643,7 +643,7 @@ func TestDatabaseTxnAbortedGenerationAliasing(t *testing.T) {
 	dir := reopened.Dir()
 	_ = reopened.Close()
 	reopened2 := reopenTxnDatabase(t, dir)
-	collA2, _ := reopened2.Collection("a")
+	collA2, _ := reopened2.Table("a")
 	doc, found = collectionDoc(t, collA2, "k")
 	if !found || doc != `{"n":1}` {
 		t.Fatalf("second open: %q,%v", doc, found)
@@ -656,7 +656,7 @@ func TestDatabaseTxnStrayConditionalTxnIDReuse(t *testing.T) {
 		// Decision append failure leaves stray undecided kind-4 for txn N.
 		db, a, b := openTxnDBWithAB(t)
 		ctrl := newTxnFaultController(t, "a", "b")
-		ctrl.AttachOpenJournals(map[string]*Collection{"a": a, "b": b})
+		ctrl.AttachOpenJournals(map[string]*Table{"a": a, "b": b})
 		prevMint := databaseTxnAfterMintHook
 		databaseTxnAfterMintHook = func(l *TxnLog) {
 			if prevMint != nil {
@@ -668,8 +668,8 @@ func TestDatabaseTxnStrayConditionalTxnIDReuse(t *testing.T) {
 		}
 		t.Cleanup(func() { databaseTxnAfterMintHook = prevMint })
 		err := db.Update(func(batch *DatabaseBatch) error {
-			ab, _ := batch.Collection("a")
-			bb, _ := batch.Collection("b")
+			ab, _ := batch.Table("a")
+			bb, _ := batch.Table("b")
 			mustTxnPut(t, ab, "stray", `{"n":1}`)
 			mustTxnPut(t, bb, "stray", `{"n":1}`)
 			return nil
@@ -688,7 +688,7 @@ func TestDatabaseTxnStrayConditionalTxnIDReuse(t *testing.T) {
 		_ = db.Close()
 
 		first := reopenTxnDatabase(t, img.Dir)
-		coll, _ := first.Collection("a")
+		coll, _ := first.Table("a")
 		assertNoConditional(t, coll, header.MarkerID, header.Epoch)
 		if _, found := collectionDoc(t, coll, "stray"); found {
 			t.Fatal("stray applied")
@@ -696,7 +696,7 @@ func TestDatabaseTxnStrayConditionalTxnIDReuse(t *testing.T) {
 		dir := first.Dir()
 		_ = first.Close()
 		second := reopenTxnDatabase(t, dir)
-		coll2, _ := second.Collection("a")
+		coll2, _ := second.Table("a")
 		coll2.writer.Lock()
 		cursor := coll2.journal.Cursor()
 		coll2.writer.Unlock()
@@ -714,7 +714,7 @@ func TestDatabaseTxnStrayConditionalTxnIDReuse(t *testing.T) {
 		const txnID = uint64(9)
 		_ = prepareUnpublishedOn(t, a, header.MarkerID, header.Epoch, txnID, "stray", `{"bad":1}`)
 		genB := prepareUnpublishedOn(t, b, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`)
-		_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnCollectionRef{
+		_ = appendSyncedDecision(t, db.Dir(), txnID, []storeio.TxnTableRef{
 			{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 		})
 		img := cloneDatabaseDir(t, db.Dir())
@@ -737,7 +737,7 @@ func TestDatabaseTxnStrayConditionalTxnIDReuse(t *testing.T) {
 		_, openErr := OpenDatabase(
 			img, DatabaseOptions{Options: txnTestOptions()},
 		)
-		if !errors.Is(openErr, ErrTransactionCollectionBinding) {
+		if !errors.Is(openErr, ErrTransactionTableBinding) {
 			t.Fatalf("reused transaction id open = %v, want binding error", openErr)
 		}
 		afterA, err := os.ReadFile(journalA)
@@ -789,8 +789,8 @@ func TestDatabaseTxnDecisionEpochMismatch(t *testing.T) {
 	})
 }
 
-// TestDatabaseTxnPublishExcludesSnapshotCut hammers multi-collection publish
-// against Snapshot / SnapshotCollections under -race: no cut observes a torn
+// TestDatabaseTxnPublishExcludesSnapshotCut hammers multi-table publish
+// against Snapshot / SnapshotTables under -race: no cut observes a torn
 // target set.
 func TestDatabaseTxnPublishExcludesSnapshotCut(t *testing.T) {
 	db := newTxnTestDatabase(t, "a", "b", "c")
@@ -809,8 +809,8 @@ func TestDatabaseTxnPublishExcludesSnapshotCut(t *testing.T) {
 				doc = `{"n":2}`
 			}
 			if err := db.Update(func(batch *DatabaseBatch) error {
-				a, _ := batch.Collection("a")
-				b, _ := batch.Collection("b")
+				a, _ := batch.Table("a")
+				b, _ := batch.Table("b")
 				_ = a.Put([]byte("k"), []byte(doc))
 				_ = b.Put([]byte("k"), []byte(doc))
 				return nil
@@ -829,8 +829,8 @@ func TestDatabaseTxnPublishExcludesSnapshotCut(t *testing.T) {
 				t.Errorf("Snapshot: %v", err)
 				return
 			}
-			a, _ := snap.Collection("a")
-			b, _ := snap.Collection("b")
+			a, _ := snap.Table("a")
+			b, _ := snap.Table("b")
 			av, aok, _ := a.AppendRaw(nil, []byte("k"))
 			bv, bok, _ := b.AppendRaw(nil, []byte("k"))
 			_ = snap.Close()
@@ -844,24 +844,24 @@ func TestDatabaseTxnPublishExcludesSnapshotCut(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		a, _ := db.Collection("a")
-		b, _ := db.Collection("b")
+		a, _ := db.Table("a")
+		b, _ := db.Table("b")
 		for !stop.Load() {
-			snap, err := SnapshotCollections([]NamedCollection{
-				{Name: "a", Collection: a},
-				{Name: "b", Collection: b},
+			snap, err := SnapshotTables([]NamedTable{
+				{Name: "a", Table: a},
+				{Name: "b", Table: b},
 			})
 			if err != nil {
 				continue
 			}
-			ac, _ := snap.Collection("a")
-			bc, _ := snap.Collection("b")
+			ac, _ := snap.Table("a")
+			bc, _ := snap.Table("b")
 			av, aok, _ := ac.AppendRaw(nil, []byte("k"))
 			bv, bok, _ := bc.AppendRaw(nil, []byte("k"))
 			_ = snap.Close()
 			if aok != bok || (aok && string(av) != string(bv)) {
 				torn.Add(1)
-				t.Errorf("torn SnapshotCollections cut: a=%q,%v b=%q,%v", av, aok, bv, bok)
+				t.Errorf("torn SnapshotTables cut: a=%q,%v b=%q,%v", av, aok, bv, bok)
 				return
 			}
 		}

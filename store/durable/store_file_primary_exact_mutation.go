@@ -69,7 +69,7 @@ func primaryExactTileBucket(tileID uint32) storeio.BucketID {
 
 // primaryExactBounds are the publication bounds shared by the exact root and
 // leaf envelopes for state.
-func (c *Collection) primaryExactBounds(
+func (c *Table) primaryExactBounds(
 	state *fileStoreState,
 ) storeio.PrimaryExactIndexBounds {
 	return storeio.PrimaryExactIndexBounds{
@@ -101,7 +101,7 @@ func (c exactBucketIndexContribution) lookup(term string) ([4]uint64, bool) {
 // physical index, the canonical term -> quadrant masks the bucket now contributes.
 // It is fold-side and rebase-side code — the common buffered mutation never
 // calls it on the ordinary buffered mutation path.
-func (c *Collection) deriveBucketExactContribution(
+func (c *Table) deriveBucketExactContribution(
 	leafPage []byte, bucket storeio.BucketID,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (
@@ -201,7 +201,7 @@ type primaryExactTileLink struct {
 //     checkpoint folds, and overlay-pressure escalations.
 //   - epoch == nil: overlay chain heads to link into the current epoch — the
 //     common buffered mutation. Link slices alias writer-owned scratch on the
-//     Collection, so a steady-state mutation allocates nothing here.
+//     Table, so a steady-state mutation allocates nothing here.
 type primaryExactPrepared struct {
 	active bool
 	gen    uint64
@@ -225,7 +225,7 @@ type primaryExactPrepared struct {
 // lane) section that publishes the mutation's state, so "state at G visible"
 // implies "every record ≤ G linked" and a reader captures base and overlay
 // as one epoch pointer. Infallible; a no-op for the unindexed path.
-func (c *Collection) installPrimaryExactResidentLocked(
+func (c *Table) installPrimaryExactResidentLocked(
 	prepared primaryExactPrepared,
 ) {
 	if !prepared.active {
@@ -268,7 +268,7 @@ func (c *Collection) installPrimaryExactResidentLocked(
 // prepare step failed (journal fence, admission): overlay records return to
 // the bump allocator, a prepared fresh epoch returns to the pool. Nothing
 // was linked or swapped, so no reader can hold any of it.
-func (c *Collection) unwindPrimaryExactPrepared(
+func (c *Table) unwindPrimaryExactPrepared(
 	prepared *primaryExactPrepared,
 ) {
 	if !prepared.active {
@@ -292,7 +292,7 @@ func (c *Collection) unwindPrimaryExactPrepared(
 // caller unwinds and escalates to a fold. Multiple records for one entry in
 // one mutation (a rebase group's tiles) chain through the pending head, so
 // one atomic store at install publishes them all.
-func (c *Collection) emitPrimaryExactTermRecord(
+func (c *Table) emitPrimaryExactTermRecord(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	chainHash uint64, indexID uint32, term []byte,
 	tileID uint32, gen, bits uint64,
@@ -329,7 +329,7 @@ func (c *Collection) emitPrimaryExactTermRecord(
 	return true
 }
 
-func (c *Collection) emitPrimaryExactTileRecord(
+func (c *Table) emitPrimaryExactTileRecord(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	tileID uint32, gen, live uint64, rebased bool,
 ) bool {
@@ -379,7 +379,7 @@ func (c *Collection) emitPrimaryExactTileRecord(
 // can remove several stable slots from the same term/tile; each absolute delta
 // must therefore start from the preceding staged delta instead of the epoch's
 // still-published head.
-func (c *Collection) resolvePrimaryExactTermTileBitsPrepared(
+func (c *Table) resolvePrimaryExactTermTileBitsPrepared(
 	epoch *primaryExactEpoch,
 	prepared *primaryExactPrepared,
 	indexID uint32,
@@ -462,7 +462,7 @@ func resolvePrimaryExactLiveWordPrepared(
 // and liveness for them) plus absolute term records for every term present
 // in the rewritten bucket, all at one generation. ok=false reports overlay
 // pressure with the prepared records already unwound by the caller.
-func (c *Collection) preparePrimaryExactRebase(
+func (c *Table) preparePrimaryExactRebase(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	leafImage []byte, bucket storeio.BucketID,
 	generation uint64,
@@ -511,7 +511,7 @@ func (c *Collection) preparePrimaryExactRebase(
 // emitAbsoluteExactTermRecord publishes one absolute (index, term, tile, bits)
 // overlay record: newest-wins at a newer generation, voiding nothing and
 // setting no rebase floor. Callers emit each pair at most once per prepared.
-func (c *Collection) emitAbsoluteExactTermRecord(
+func (c *Table) emitAbsoluteExactTermRecord(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	indexID int, term string, tileID uint32, generation, bits uint64,
 ) bool {
@@ -697,7 +697,7 @@ func (d exactDiffCost) fitsExactWindowRoom(room exactDiffCost) bool {
 // ok=false reports overlay pressure with the prepared records already unwound
 // by the caller; checkpoint then reports whether a drained window would fit,
 // in which case the caller folds the window and retries instead of rebuilding.
-func (c *Collection) preparePrimaryExactBucketDiff(
+func (c *Table) preparePrimaryExactBucketDiff(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	basePage, leafImage []byte, bucket storeio.BucketID,
 	generation uint64,
@@ -737,7 +737,7 @@ func (c *Collection) preparePrimaryExactBucketDiff(
 // (term, tile) pair, in deterministic order. Either side may be nil (a fresh
 // or a removed bucket). Every pair emits at most once; false reports overlay
 // pressure mid-emission.
-func (c *Collection) emitExactContributionDiff(
+func (c *Table) emitExactContributionDiff(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	baseLive [4]uint64, baseByIndex []exactBucketIndexContribution,
 	finalLive [4]uint64, finalByIndex []exactBucketIndexContribution,
@@ -805,7 +805,7 @@ func (c *Collection) emitExactContributionDiff(
 // exceptional structural lane has placed an owned raw workspace back into
 // compact VCS1. Steady-state VCS1 overlay mutations use
 // preparePrimaryExactUnifiedMutation instead.
-func (c *Collection) preparePrimaryExactBufferedMutation(
+func (c *Table) preparePrimaryExactBufferedMutation(
 	leafImage []byte,
 	resident storeio.ResidentPrimaryRoute,
 	generation uint64,
@@ -908,7 +908,7 @@ func extractTopLevelExactFields(
 // write rule. oldRaw is the logical pre-image already resolved by the primary
 // mutation lane; compact VCS1 can therefore share the same slot-stable posting
 // overlay without de-templating or synthesizing a raw leaf view.
-func (c *Collection) preparePrimaryExactDeltaRaw(
+func (c *Table) preparePrimaryExactDeltaRaw(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	resident storeio.ResidentPrimaryRoute,
 	oldRaw, src []byte,
@@ -1154,7 +1154,7 @@ func (c *Collection) preparePrimaryExactDeltaRaw(
 // VCS1 overlay mutation. Both overlays install inside the same snapshot
 // fence. pressure leaves neither half published and asks the caller to fold the
 // current window before retrying.
-func (c *Collection) preparePrimaryExactUnifiedMutation(
+func (c *Table) preparePrimaryExactUnifiedMutation(
 	resident storeio.ResidentPrimaryRoute,
 	oldRaw, src []byte,
 	deleting, found bool,
@@ -1195,7 +1195,7 @@ func (c *Collection) preparePrimaryExactUnifiedMutation(
 // owned workspace placement may reassign every stable slot, so it derives the
 // complete bucket contribution and publishes a fresh folded epoch atomically
 // with the rewritten compact VCS1 leaf.
-func (c *Collection) preparePrimaryExactLeaf(
+func (c *Table) preparePrimaryExactLeaf(
 	leafImage []byte,
 	resident storeio.ResidentPrimaryRoute,
 	generation uint64,
@@ -1234,7 +1234,7 @@ type structuralBucketContribution struct {
 
 // resetStructuralExactLocked clears the structural posting accumulators at the
 // start of one bounded structural transaction.
-func (c *Collection) resetStructuralExactLocked() {
+func (c *Table) resetStructuralExactLocked() {
 	c.structuralExactReencoded = nil
 	c.structuralExactRemoved = c.structuralExactRemoved[:0]
 	c.structuralExactOld = nil
@@ -1249,8 +1249,8 @@ func (c *Collection) resetStructuralExactLocked() {
 // been folded into it. A pending overlay row has published exact records at
 // its overlay slot that the image does not contain, so a diff taken across an
 // unfolded overlay would leave those records in place; batch topology
-// therefore never absorbs the overlay of an exact-indexed collection.
-func (c *Collection) captureStructuralOldLocked(
+// therefore never absorbs the overlay of an exact-indexed table.
+func (c *Table) captureStructuralOldLocked(
 	bucket storeio.BucketID, leafPage []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) error {
@@ -1277,7 +1277,7 @@ func (c *Collection) captureStructuralOldLocked(
 // accumulateStructuralLeafLocked records one re-encoded leaf's exact-index
 // contribution so prepareStructuralExactLocked can rebuild the affected postings
 // atomically with the tablet. leafPage is the freshly encoded leaf image.
-func (c *Collection) accumulateStructuralLeafLocked(
+func (c *Table) accumulateStructuralLeafLocked(
 	bucket storeio.BucketID, leafPage []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) error {
@@ -1302,7 +1302,7 @@ func (c *Collection) accumulateStructuralLeafLocked(
 
 // recordStructuralRemovedBucketLocked marks a bucket removed by a structural
 // transaction (a merged-away or emptied leaf), so its postings are dropped.
-func (c *Collection) recordStructuralRemovedBucketLocked(
+func (c *Table) recordStructuralRemovedBucketLocked(
 	bucket storeio.BucketID,
 ) {
 	c.structuralExactRemoved = append(c.structuralExactRemoved, bucket)
@@ -1320,7 +1320,7 @@ func (c *Collection) recordStructuralRemovedBucketLocked(
 // not fit the current overlay window (no checkpoint can run mid-transaction).
 // Every record is absolute and non-rebased, so the resolved index is identical
 // to the rebuild output and the fold stays escalation-free.
-func (c *Collection) prepareStructuralExactDirtyLocked(
+func (c *Table) prepareStructuralExactDirtyLocked(
 	generation uint64,
 ) (prepared primaryExactPrepared, ok bool, err error) {
 	epoch := c.primaryEpoch
@@ -1407,8 +1407,8 @@ func (c *Collection) prepareStructuralExactDirtyLocked(
 // rebuild reassigned slots, added a leaf, or removed one. Structural
 // transactions fold first (flushPendingForStructural checkpoints the deferred
 // lanes), so the overlay it resolves is empty in practice. Returns
-// active=false for a collection without exact indexes.
-func (c *Collection) prepareStructuralExactLocked(
+// active=false for a table without exact indexes.
+func (c *Table) prepareStructuralExactLocked(
 	generation uint64,
 ) (primaryExactPrepared, error) {
 	if !c.primaryExactActive() {
@@ -1449,7 +1449,7 @@ func (c *Collection) prepareStructuralExactLocked(
 // leaves) half of the fold), rebuilds each index's ordered catalog and root
 // (both small), and retires exactly the superseded pages: the old root, the
 // old catalog pages, and unique packs that no live member still names. It
-// stages nothing and returns a zero ref for a collection without exact indexes.
+// stages nothing and returns a zero ref for a table without exact indexes.
 //
 // exact is the resident term-leaf set to persist: a freshly folded epoch's
 // base for a per-mutation transaction, structural transaction, or dirty
@@ -1458,7 +1458,7 @@ func (c *Collection) prepareStructuralExactLocked(
 // bytes are already canonical; this only wraps dirty leaves in packs.
 // Fresh page refs are recorded on the staged leaves, so the epoch installed
 // at publish carries the durable identity of every leaf.
-func (c *Collection) stagePrimaryExactPagesLocked(
+func (c *Table) stagePrimaryExactPagesLocked(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
 	generation uint64,

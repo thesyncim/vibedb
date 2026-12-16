@@ -353,7 +353,7 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 	defer conn.Close()
 
 	// Respect the underlying driver's per-table durable write-batch bounds
-	// (e.g. VibeDB's store.MaxChunkDocuments = 64 rows per atomic collection
+	// (e.g. VibeDB's store.MaxChunkDocuments = 64 rows per atomic table
 	// update) so multi-million-row dumps never overflow MaxBatchDocuments.
 	if drvMaxRows, drvMaxBytes := probeDriverCopyLimits(conn); drvMaxRows > 0 {
 		if cfg.BatchSize > drvMaxRows {
@@ -1214,7 +1214,7 @@ func importCopyBlock(
 }
 
 // importCopyBlockDirect prepares ONE full-batch multi-row INSERT on conn for
-// the entire COPY table, executing each batch as a single atomic collection
+// the entire COPY table, executing each batch as a single atomic table
 // update with zero per-batch SQL re-preparation and zero tx overlay allocations.
 func importCopyBlockDirect(
 	ctx context.Context,

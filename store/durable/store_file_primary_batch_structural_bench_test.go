@@ -27,7 +27,7 @@ const (
 func BenchmarkFilePrimaryBatch64SequentialInsert(b *testing.B) {
 	const batchRows = batch64Rows
 	options := benchBatchOptions(batchRows)
-	collection, done := openBenchCollection(b, options)
+	collection, done := openBenchTable(b, options)
 	defer done()
 
 	// Fixed storage keeps the input working set at one batch. Keys are rebuilt
@@ -97,7 +97,7 @@ func BenchmarkFilePrimaryBatch64SequentialInsert(b *testing.B) {
 	if rows == 0 {
 		return
 	}
-	// These are deltas from the empty collection. DeviceBytes is the committer's
+	// These are deltas from the empty table. DeviceBytes is the committer's
 	// submitted device-payload counter, not host physical-write amplification;
 	// it excludes SQL, Raft, and recovery-journal traffic. CommittedBatches is
 	// committer-generation count, not the number of 64-row Update calls.

@@ -55,7 +55,7 @@ func fullRingLapseScenario(t *testing.T, r *executionSessionReclaim) State {
 
 // TestLapseReclaimIsAFunctionOfReplicatedStateAlone runs one entry stream on
 // two machines with the same apply contract, one at the minimum hidden
-// collection and transaction limits and one far above them. A lapse reclaim
+// table and transaction limits and one far above them. A lapse reclaim
 // spends a budget derived from the retry window alone, so both reclaim the
 // same sessions and publish the same state.
 func TestLapseReclaimIsAFunctionOfReplicatedStateAlone(t *testing.T) {

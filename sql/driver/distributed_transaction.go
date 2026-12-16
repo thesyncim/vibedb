@@ -49,9 +49,9 @@ func (t *tx) checkDistributedTargetLocked() error {
 	if commit == nil {
 		return nil
 	}
-	collection := t.conn.db.distributedTxnCollection
+	collection := t.conn.db.distributedTxnTable
 	if collection == nil {
-		return errors.New("vibedb: distributed transaction state collection is not open")
+		return errors.New("vibedb: distributed transaction state table is not open")
 	}
 	var rawBuf [distributedTargetStateMaxBytes]byte
 	raw, found, err := collection.AppendRaw(rawBuf[:0], commit.id[:])
@@ -81,7 +81,7 @@ func distributedTransactionStateOptions() durable.Options {
 	}
 }
 
-func validateDistributedTransactionStateCollection(collection *durable.Collection) error {
+func validateDistributedTransactionStateTable(collection *durable.Table) error {
 	if collection == nil || !collection.HasOpaqueValues() ||
 		collection.HasSchema() || collection.HasIndexes() ||
 		!collection.HasSynchronousDurability() || !collection.SupportsUpdate() ||
@@ -89,7 +89,7 @@ func validateDistributedTransactionStateCollection(collection *durable.Collectio
 		collection.MaxDocumentBytes() != distributedTargetStateMaxBytes ||
 		collection.MaxBatchDocuments() != 1 ||
 		collection.MaxBatchBytes() != distributedTransactionStateBatchBytes {
-		return errors.New("vibedb: distributed transaction state collection profile mismatch")
+		return errors.New("vibedb: distributed transaction state table profile mismatch")
 	}
 	return nil
 }
@@ -102,8 +102,8 @@ func (d *database) distributedTransactionStatePath() string {
 }
 
 func (d *database) ensureDistributedTransactionStateLocked() error {
-	if d.distributedTxnCollection != nil {
-		return validateDistributedTransactionStateCollection(d.distributedTxnCollection)
+	if d.distributedTxnTable != nil {
+		return validateDistributedTransactionStateTable(d.distributedTxnTable)
 	}
 	path := d.distributedTransactionStatePath()
 	if path == "" {
@@ -131,14 +131,14 @@ func (d *database) ensureDistributedTransactionStateLocked() error {
 	if err != nil {
 		return fmt.Errorf("vibedb: publish distributed transaction state: %w", err)
 	}
-	if err := validateDistributedTransactionStateCollection(collection); err != nil {
+	if err := validateDistributedTransactionStateTable(collection); err != nil {
 		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, path))
 	}
-	if err := d.txnLog.AdoptCollection(collection); err != nil {
+	if err := d.txnLog.AdoptTable(collection); err != nil {
 		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, path))
 	}
 	d.distributedTxnFile = file
-	d.distributedTxnCollection = collection
+	d.distributedTxnTable = collection
 	return nil
 }
 
@@ -234,11 +234,11 @@ func (d *Database) DistributedTargetStatus(id distributedtxn.ID) (revision uint6
 	d.connector.mu.Unlock()
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	if core.closed || core.distributedTxnCollection == nil {
+	if core.closed || core.distributedTxnTable == nil {
 		return 0, 0, false, ErrDatabaseClosed
 	}
 	var rawBuf [distributedTargetStateMaxBytes]byte
-	raw, found, err := core.distributedTxnCollection.AppendRaw(rawBuf[:0], id[:])
+	raw, found, err := core.distributedTxnTable.AppendRaw(rawBuf[:0], id[:])
 	if err != nil || !found {
 		return 0, 0, found, err
 	}

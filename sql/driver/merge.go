@@ -244,12 +244,12 @@ func (c *conn) runMergeInternal(
 
 	// Build in-memory store.Database for ON join_cond matching.
 	var memDB store.Database
-	targetCol, err := memDB.CreateCollection(targetAlias, store.Options{})
+	targetCol, err := memDB.CreateTable(targetAlias, store.Options{})
 	if err != nil {
 		rollbackMerge()
 		return 0, nil, nil, err
 	}
-	sourceCol, err := memDB.CreateCollection(sourceAlias, store.Options{})
+	sourceCol, err := memDB.CreateTable(sourceAlias, store.Options{})
 	if err != nil {
 		rollbackMerge()
 		return 0, nil, nil, err
@@ -415,8 +415,8 @@ func (c *conn) runMergeInternal(
 				}
 				// Build 2-row pair DB for WHEN MATCHED condition & UPDATE expressions.
 				var pairDB store.Database
-				pTarget, _ := pairDB.CreateCollection(targetAlias, store.Options{})
-				pSource, _ := pairDB.CreateCollection(sourceAlias, store.Options{})
+				pTarget, _ := pairDB.CreateTable(targetAlias, store.Options{})
+				pSource, _ := pairDB.CreateTable(sourceAlias, store.Options{})
 				_, _ = pTarget.Put("0", targetDoc)
 				_, _ = pSource.Put("0", srcDoc)
 				pairSrc := query.FromDatabase(pairDB.Snapshot(), targetAlias)

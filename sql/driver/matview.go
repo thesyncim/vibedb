@@ -184,7 +184,7 @@ func (c *conn) execCreateMaterializedView(
 	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE MATERIALIZED VIEW %q: %w", name, err)
 	}
-	if err := c.db.buildSeededCollectionLocked(ctx, candidate, docs); err != nil {
+	if err := c.db.buildSeededTableLocked(ctx, candidate, docs); err != nil {
 		return nil, err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -193,7 +193,7 @@ func (c *conn) execCreateMaterializedView(
 
 	adopted := false
 	if c.db.txnLog != nil && candidate.collection != nil {
-		if err := c.db.txnLog.AdoptCollection(candidate.collection); err != nil {
+		if err := c.db.txnLog.AdoptTable(candidate.collection); err != nil {
 			return nil, errors.Join(
 				fmt.Errorf("vibedb: attach materialized view %q to transaction log: %w", name, err),
 				c.db.discardTableStorageLocked(name, candidate),
@@ -212,7 +212,7 @@ func (c *conn) execCreateMaterializedView(
 		c.db.catalogWritePending = previousPending
 		var detachErr error
 		if adopted {
-			detachErr = c.db.txnLog.DetachCollection(candidate.collection)
+			detachErr = c.db.txnLog.DetachTable(candidate.collection)
 		}
 		if detachErr != nil {
 			c.db.retired = append(c.db.retired, retiredTable{
@@ -338,7 +338,7 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
 		return fmt.Errorf("vibedb: refresh materialized view %q: %w", name, err)
 	}
-	if err := d.buildSeededCollectionLocked(ctx, candidate, docs); err != nil {
+	if err := d.buildSeededTableLocked(ctx, candidate, docs); err != nil {
 		return err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -354,15 +354,15 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 				d.discardTableStorageLocked(name, candidate),
 			)
 		}
-		if err := d.txnLog.DetachCollection(old.collection); err != nil {
+		if err := d.txnLog.DetachTable(old.collection); err != nil {
 			return errors.Join(
 				fmt.Errorf("vibedb: detach refreshed materialized view %q from transaction log: %w", name, err),
 				d.discardTableStorageLocked(name, candidate),
 			)
 		}
 		detachedOld = true
-		if err := d.txnLog.AdoptCollection(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptCollection(old.collection)
+		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
+			adoptErr := d.txnLog.AdoptTable(old.collection)
 			if adoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
@@ -374,7 +374,7 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 		}
 		adoptedCandidate = true
 	} else if d.txnLog != nil && candidate.collection != nil {
-		if err := d.txnLog.AdoptCollection(candidate.collection); err != nil {
+		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
 			return errors.Join(
 				fmt.Errorf("vibedb: attach refreshed materialized view %q to transaction log: %w", name, err),
 				d.discardTableStorageLocked(name, candidate),
@@ -404,11 +404,11 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 		d.catalogWritePending = previousPending
 		var candidateDetachErr error
 		if adoptedCandidate {
-			candidateDetachErr = d.txnLog.DetachCollection(candidate.collection)
+			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
 		}
 		var oldAdoptErr error
 		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptCollection(old.collection)
+			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
 			if oldAdoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
@@ -433,7 +433,7 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 	return d.settleDroppedTablesLocked()
 }
 
-func (d *database) buildSeededCollectionLocked(
+func (d *database) buildSeededTableLocked(
 	ctx context.Context,
 	candidate *table,
 	docs []seedDocument,
@@ -557,7 +557,7 @@ func (d *database) dropMaterializedViewLocked(
 		if d.txnLog == nil {
 			return nil, errors.New("vibedb: database transaction log is not open")
 		}
-		if err := d.txnLog.DetachCollection(t.collection); err != nil {
+		if err := d.txnLog.DetachTable(t.collection); err != nil {
 			return nil, fmt.Errorf(
 				"vibedb: detach dropped materialized view %q from transaction log: %w",
 				name, err,
@@ -591,7 +591,7 @@ func (d *database) dropMaterializedViewLocked(
 		d.catalogWritePending = previousPending
 		var adoptErr error
 		if detached {
-			adoptErr = d.txnLog.AdoptCollection(t.collection)
+			adoptErr = d.txnLog.AdoptTable(t.collection)
 			if adoptErr != nil {
 				d.retainTxnReattachLocked(t.collection)
 			}

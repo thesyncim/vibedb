@@ -16,7 +16,7 @@ import (
 
 // nonResidentFreeExtents reads every extent the segments the store does not
 // hold in memory describe: each page combined with the last fold's edits.
-func nonResidentFreeExtents(t *testing.T, fs *Collection) []storeio.FreeExtent {
+func nonResidentFreeExtents(t *testing.T, fs *Table) []storeio.FreeExtent {
 	t.Helper()
 	state := fs.state.Load()
 	var out []storeio.FreeExtent
@@ -51,7 +51,7 @@ func nonResidentFreeExtents(t *testing.T, fs *Collection) []storeio.FreeExtent {
 // because that segment's page is reread as the whole truth about its range.
 // It also checks that the durable free set equals the union of the holders,
 // which is the mirror invariant with nonresident segments included.
-func assertFreeOwnershipExclusive(t *testing.T, fs *Collection, context string) {
+func assertFreeOwnershipExclusive(t *testing.T, fs *Table, context string) {
 	t.Helper()
 	if !fs.freeLoaded {
 		return
@@ -154,7 +154,7 @@ func residencyLaneImage(t *testing.T, fixture retireFixture) (storeImage, retire
 // segments resident, set before anything replays the free log. Open itself
 // replays the free log when it has a recovery journal to apply; the budget
 // then no longer matters, and the store keeps what that replay chose.
-func openWithResidency(t *testing.T, path string, fixture retireFixture, budget int) (*os.File, *Collection) {
+func openWithResidency(t *testing.T, path string, fixture retireFixture, budget int) (*os.File, *Table) {
 	t.Helper()
 	file, fs := openRetireFixture(t, path, fixture.options())
 	if !fs.freeLoaded {
@@ -167,7 +167,7 @@ func openWithResidency(t *testing.T, path string, fixture retireFixture, budget 
 // full allocator arena evicts them, on a store whose free set fits in memory
 // whole (a lane with a recovery journal, whose open replays every segment, or
 // a larger retired-extent table), so the residency paths run there too.
-func evictFreeSegments(t *testing.T, fs *Collection) {
+func evictFreeSegments(t *testing.T, fs *Table) {
 	t.Helper()
 	if !fs.freeLoaded || fs.freeNonResident > 0 {
 		return
@@ -354,7 +354,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 	if fixture.durability == DurabilityAsyncVisible || fixture.created == DurabilityAsyncVisible {
 		perRound = 20
 	}
-	workload := func(fs *Collection, nonResident *int) error {
+	workload := func(fs *Table, nonResident *int) error {
 		want := map[string]string{}
 		for round := 0; round < 2; round++ {
 			rows := rowRange(fixture.rows)[round*100 : round*100+perRound]
@@ -437,7 +437,7 @@ func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
 	const page = 4 << 10
 	segments := []storeio.FreeSegment{{FirstOffset: 16 * page}, {FirstOffset: 64 * page}}
 	reusable := make([]storeio.FreeExtent, 0, 8)
-	c := &Collection{
+	c := &Table{
 		freeSegments: segments, freeResident: []bool{true, false},
 		freeExtentMaxima:      make([]uint64, storeio.FreeExtentIndexCapacity(cap(reusable))),
 		freeNonResidentRanges: make([][2]uint64, 0, len(segments)),
@@ -470,7 +470,7 @@ func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
 // restorePreFixHolders puts back into memory every allocatable extent the
 // nonresident segment pages list, recreating the state the store reached
 // before nonresident pages became their extents' only holder.
-func restorePreFixHolders(t *testing.T, fs *Collection) int {
+func restorePreFixHolders(t *testing.T, fs *Table) int {
 	t.Helper()
 	floor := fs.effectiveRecoveryFloor(fs.state.Load().root.Generation)
 	restored := 0
@@ -497,8 +497,8 @@ func restorePreFixHolders(t *testing.T, fs *Collection) int {
 }
 
 // verifyLiveCopy verifies a copy of the store file as it stands, so the
-// open collection can go on writing.
-func verifyLiveCopy(t *testing.T, fs *Collection) VerifyReport {
+// open table can go on writing.
+func verifyLiveCopy(t *testing.T, fs *Table) VerifyReport {
 	t.Helper()
 	if err := flushPhysicalForTest(fs); err != nil {
 		t.Fatal(err)

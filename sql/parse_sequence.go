@@ -13,7 +13,7 @@ func (p *Parser) parseCreateSequence() error {
 		return err
 	}
 	p.createSeq.IfNotExists = exists
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -35,7 +35,7 @@ func (p *Parser) parseAlterSequence() error {
 		}
 		p.alterSeq.IfExists = true
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -70,7 +70,7 @@ func (p *Parser) parseDropSequence() error {
 		}
 		p.dropSeq.IfExists = true
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func (p *Parser) parseDropSequence() error {
 	for p.tok.kind == tokComma {
 		multiple = true
 		p.advance()
-		if _, _, err := p.parseCollectionName(); err != nil {
+		if _, _, err := p.parseTableName(); err != nil {
 			return err
 		}
 	}

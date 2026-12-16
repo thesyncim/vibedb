@@ -121,7 +121,7 @@ func dynamicSchemaSpec(t *testing.T, f *rf3NodeRecoveryFixture, owner *dynamicSc
 		SourceBootstrap: bootstrap, SourceBootstrapDigest: sha256.Sum256(bootstrap),
 		Log: nodecontrol.PreparationLogProfile{MaxFileBytes: 1 << 20, MaxRecordBytes: 1 << 16, MaxRecords: 64, MaxEntries: 64, MaxLiveBytes: 1 << 20},
 		Apply: nodecontrol.PreparationApplyProfile{MaxSessions: f.applyOptions.MaxSessions, RetryWindow: f.applyOptions.RetryWindow,
-			MaxCollections: f.applyOptions.TxnLimits.MaxCollections, MaxDocuments: f.applyOptions.TxnLimits.MaxDocuments,
+			MaxTables: f.applyOptions.TxnLimits.MaxTables, MaxDocuments: f.applyOptions.TxnLimits.MaxDocuments,
 			MaxBytes: f.applyOptions.TxnLimits.MaxBytes, ShardKeys: []string{"/id"}}}
 }
 

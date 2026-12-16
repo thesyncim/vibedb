@@ -19,7 +19,7 @@ var errSetStatementConfig = errors.New("query: invalid prepared set statement")
 type setStatementRunner interface {
 	Columns() []string
 	NumParams() int
-	Collection() string
+	Table() string
 	AppendSchema([]OutputColumn) []OutputColumn
 	runIntoFrame(
 		*Exec, Source, []any, *statementFrame, string,
@@ -29,7 +29,7 @@ type setStatementRunner interface {
 
 // setStatementSourceIndependent marks a leaf that is completely described by
 // its prepared payload and bindings. The marker is cold to set execution and
-// lets VALUES run without manufacturing a fake physical collection.
+// lets VALUES run without manufacturing a fake physical table.
 type setStatementSourceIndependent interface {
 	setStatementSourceIndependent()
 }
@@ -123,7 +123,7 @@ func prepareSetStatementDescriptor(
 		d.schema[column].Header = d.names[column]
 		d.schema[column].Ordinal = uint32(column)
 	}
-	d.driving = first.Collection()
+	d.driving = first.Table()
 
 	var validator SetTreeExecutor
 	validator.options = setTreeOptions{
@@ -474,7 +474,7 @@ func (r *setStatementRuntime) materializeSetTreeLeaf(
 	if _, independent := leaf.runner.(setStatementSourceIndependent); !independent {
 		var err error
 		leafSource, err = setStatementLeafSource(
-			r.source, r.desc.driving, leaf.runner.Collection(),
+			r.source, r.desc.driving, leaf.runner.Table(),
 		)
 		if err != nil {
 			return 0, 0, err

@@ -119,7 +119,7 @@ func TestRecoveryJournalReplayFoldFailureKeepsRecords(t *testing.T) {
 		t.Fatalf("reopen after failed fold: %v", err)
 	}
 	defer rc.Close()
-	if got := snapshotCollectionContent(t, rc); !mapsEqual(got, want) {
+	if got := snapshotTableContent(t, rc); !mapsEqual(got, want) {
 		t.Fatalf(
 			"acknowledged writes lost across failed-fold reopen: %d keys, want %d",
 			len(got), len(want),

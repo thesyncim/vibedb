@@ -38,7 +38,7 @@ func (h *closureHistory) read(T hlc.Timestamp) {
 	op := histcheck.Op{ID: uint64(len(h.history.Ops)), Kind: histcheck.KindSnapshotRead,
 		Invoke: h.now(), Outcome: histcheck.OK, TS: T, HasTS: true}
 	for _, key := range h.keys {
-		_, found, err := h.fixture.base.Collection.AppendRaw(nil, []byte(key))
+		_, found, err := h.fixture.base.Table.AppendRaw(nil, []byte(key))
 		if err != nil {
 			h.t.Fatal(err)
 		}
@@ -446,9 +446,9 @@ func (d *asOfDriver) read(T hlc.Timestamp) error {
 		op.Outcome = histcheck.OK
 		for _, key := range d.observed {
 			relation, raw := replication.RelationID(1), []byte(key)
-			collection := d.fixture.base.Collection
+			collection := d.fixture.base.Table
 			if strings.HasPrefix(key, "i:") {
-				relation, raw, collection = 2, []byte(key[2:]), d.fixture.global.Collection
+				relation, raw, collection = 2, []byte(key[2:]), d.fixture.global.Table
 			}
 			value, found, readErr := cut.AppendRaw(relation, raw, nil)
 			if readErr != nil {

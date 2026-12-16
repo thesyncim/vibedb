@@ -14,7 +14,7 @@ func assertManifestCreationCorruptionRejected(
 ) {
 	t.Helper()
 	controlKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleCoordinator, id)
-	controlRaw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	controlRaw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("read control: found=%t err=%v", found, err)
 	}
@@ -111,20 +111,20 @@ func assertManifestCreationCorruptionRejected(
 
 func assertManifestRowCorruptionRejected(t *testing.T, fixture machineFixture, key, altered []byte) {
 	t.Helper()
-	original, found, err := fixture.system.Collection.AppendRaw(nil, key)
+	original, found, err := fixture.system.Table.AppendRaw(nil, key)
 	if err != nil || !found || len(original) != len(altered) {
 		t.Fatalf("substitution must preserve accounting: found=%t bytes=%d/%d err=%v", found, len(original), len(altered), err)
 	}
-	if _, err := fixture.system.Collection.Put(key, altered); err != nil {
+	if _, err := fixture.system.Table.Put(key, altered); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := fixture.system.Collection.Put(key, original); err != nil {
+		if _, err := fixture.system.Table.Put(key, original); err != nil {
 			t.Error(err)
 		}
 	})
 	if _, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options); !errors.Is(err, ErrTransactionStateCorrupt) {
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options); !errors.Is(err, ErrTransactionStateCorrupt) {
 		t.Fatalf("corrupt manifest creation reopened: %v", err)
 	}
 }

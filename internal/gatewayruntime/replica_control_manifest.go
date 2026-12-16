@@ -244,7 +244,7 @@ func validGatewaySplitTemplate(template persistedGatewaySplitTemplate) bool {
 		}
 	}
 	return template.MaxSessions != 0 && template.RetryWindow != 0 &&
-		template.TxnLimits.MaxCollections > 0 && template.TxnLimits.MaxDocuments > 0 &&
+		template.TxnLimits.MaxTables > 0 && template.TxnLimits.MaxDocuments > 0 &&
 		template.TxnLimits.MaxBytes > 0 &&
 		template.MaxBatchDocuments > 0 && template.MaxBatchDocuments <= gatewayMaxSplitBatchDocuments &&
 		template.MaxBatchBytes > 0 && template.MaxBatchBytes <= gatewayMaxSplitBatchBytes &&

@@ -11,7 +11,7 @@ func TestEffectiveRecoveryFloorIncludesExactRootBanksAndReaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection := &Collection{
+	collection := &Table{
 		leases:     leases,
 		readEpochs: storeio.NewReadEpochs(),
 	}

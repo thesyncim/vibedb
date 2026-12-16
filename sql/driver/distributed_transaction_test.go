@@ -122,7 +122,7 @@ func TestCommitDistributedTargetPublishesDataAndStateAtomically(t *testing.T) {
 	if err != nil || !found || revision != 2 || rows != 1 {
 		t.Fatalf("reopened status = revision %d rows %d found %v err %v", revision, rows, found, err)
 	}
-	assertDistributedTransactionStateProfile(t, db.connector.db.distributedTxnCollection)
+	assertDistributedTransactionStateProfile(t, db.connector.db.distributedTxnTable)
 }
 
 func TestDistributedTargetStateCodecGoldenBoundaries(t *testing.T) {
@@ -263,7 +263,7 @@ func TestDistributedTargetStateProfileReopensAndRejectsMismatches(t *testing.T) 
 		t.Fatalf("Put max state: %v", err)
 	}
 	if err := collection.Close(); err != nil {
-		t.Fatalf("close created collection: %v", err)
+		t.Fatalf("close created table: %v", err)
 	}
 	if err := file.Close(); err != nil {
 		t.Fatalf("close created file: %v", err)
@@ -308,14 +308,14 @@ func TestDistributedTargetStateProfileReopensAndRejectsMismatches(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			wrongCollection, err := durable.Create(wrongFile, wrong)
+			wrongTable, err := durable.Create(wrongFile, wrong)
 			if err != nil {
 				_ = wrongFile.Close()
 				t.Fatal(err)
 			}
-			defer wrongCollection.Close()
+			defer wrongTable.Close()
 			defer wrongFile.Close()
-			if err := validateDistributedTransactionStateCollection(wrongCollection); err == nil {
+			if err := validateDistributedTransactionStateTable(wrongTable); err == nil {
 				t.Fatal("mismatched participant profile was accepted")
 			}
 		})
@@ -337,17 +337,17 @@ func TestDistributedTargetStateProfileReopensAndRejectsMismatches(t *testing.T) 
 			MaxBatchDocuments: 1,
 			MaxBatchBytes:     80,
 		}
-		legacyCollection, err := durable.Create(legacyFile, legacyOptions)
+		legacyTable, err := durable.Create(legacyFile, legacyOptions)
 		if err != nil {
 			_ = legacyFile.Close()
 			t.Fatal(err)
 		}
 		legacyID := driverTransactionID(91)
-		if _, err := legacyCollection.Put(legacyID[:], []byte(`[3,2,1]`)); err != nil {
+		if _, err := legacyTable.Put(legacyID[:], []byte(`[3,2,1]`)); err != nil {
 			t.Fatalf("write legacy JSON state: %v", err)
 		}
-		if err := legacyCollection.Close(); err != nil {
-			t.Fatalf("close legacy JSON collection: %v", err)
+		if err := legacyTable.Close(); err != nil {
+			t.Fatalf("close legacy JSON table: %v", err)
 		}
 		if err := legacyFile.Close(); err != nil {
 			t.Fatalf("close legacy JSON file: %v", err)
@@ -529,15 +529,15 @@ func assertDistributedTargetCount(t testing.TB, prepared *Prepared, key string, 
 	}
 }
 
-func assertDistributedTransactionStateProfile(t testing.TB, collection *durable.Collection) {
+func assertDistributedTransactionStateProfile(t testing.TB, collection *durable.Table) {
 	t.Helper()
-	if err := validateDistributedTransactionStateCollection(collection); err != nil {
-		t.Fatalf("distributed participant collection profile: %v", err)
+	if err := validateDistributedTransactionStateTable(collection); err != nil {
+		t.Fatalf("distributed participant table profile: %v", err)
 	}
 	if !collection.HasOpaqueValues() || collection.HasSchema() || collection.HasIndexes() ||
 		!collection.HasSynchronousDurability() || !collection.SupportsUpdate() ||
 		collection.MaxKeyBytes() != 16 || collection.MaxDocumentBytes() != 27 ||
 		collection.MaxBatchDocuments() != 1 || collection.MaxBatchBytes() != 43 {
-		t.Fatal("distributed participant collection does not expose its exact opaque profile")
+		t.Fatal("distributed participant table does not expose its exact opaque profile")
 	}
 }

@@ -66,10 +66,10 @@ func bindReplicatedApplyTestRoot(
 	return path, database, identity
 }
 
-// corruptReplicatedApplyCollectionForTest injects a deliberately invalid
+// corruptReplicatedApplyTableForTest injects a deliberately invalid
 // logical image through the owning checkpoint group's same-applied transition.
 // Keeping this seam in test code preserves the production direct-write fence.
-func corruptReplicatedApplyCollectionForTest(
+func corruptReplicatedApplyTableForTest(
 	t *testing.T,
 	database *Database,
 	identity ReplicatedShardStoreIdentity,
@@ -82,7 +82,7 @@ func corruptReplicatedApplyCollectionForTest(
 	core.mu.Lock()
 	defer core.mu.Unlock()
 	table := core.tables[identity.UserTable]
-	if core.checkpointGroup == nil || core.replicatedApplyCollection == nil ||
+	if core.checkpointGroup == nil || core.replicatedApplyTable == nil ||
 		table == nil || table.collection == nil {
 		t.Fatal("replicated apply checkpoint group is unavailable")
 	}
@@ -93,7 +93,7 @@ func corruptReplicatedApplyCollectionForTest(
 	if err := core.checkpointGroup.Update(
 		core.checkpointGroup.AppliedIndex(), members, limits,
 		func(batch *durable.DatabaseBatch) error {
-			collection, err := batch.Collection(name)
+			collection, err := batch.Table(name)
 			if err != nil {
 				return err
 			}
@@ -233,19 +233,19 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	core := database.connector.db
 	core.mu.RLock()
 	group := core.checkpointGroup
-	system := core.replicatedApplyCollection
+	system := core.replicatedApplyTable
 	user := core.tables[base.UserTable].collection
-	capture := core.replicatedCaptureCollection
+	capture := core.replicatedCaptureTable
 	core.mu.RUnlock()
 	if group == nil {
 		t.Fatal("replicated apply did not attach a checkpoint group")
 	}
 	if capture != nil {
-		t.Fatal("fresh replicated apply eagerly materialized capture collection")
+		t.Fatal("fresh replicated apply eagerly materialized capture table")
 	}
-	members := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: system},
-		{Name: base.UserTable, Collection: user},
+	members := []durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: system},
+		{Name: base.UserTable, Table: user},
 	}
 	if !group.Owns(members) {
 		t.Fatal("replicated apply checkpoint group has unexpected membership")
@@ -523,25 +523,25 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	}
 	core := database.connector.db
 	core.mu.RLock()
-	baseCollection := core.tables["docs"].collection
-	globalCollection := core.tables["email_claims"].collection
-	systemCollection := core.replicatedApplyCollection
-	captureCollection := core.replicatedCaptureCollection
+	baseTable := core.tables["docs"].collection
+	globalTable := core.tables["email_claims"].collection
+	systemTable := core.replicatedApplyTable
+	captureTable := core.replicatedCaptureTable
 	group := core.checkpointGroup
 	core.mu.RUnlock()
-	if group == nil || !group.Owns([]durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: systemCollection},
-		{Name: "docs", Collection: baseCollection},
-		{Name: "email_claims", Collection: globalCollection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: captureCollection},
+	if group == nil || !group.Owns([]durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: systemTable},
+		{Name: "docs", Table: baseTable},
+		{Name: "email_claims", Table: globalTable},
+		{Name: replicatedstate.TransitionCaptureTableName, Table: captureTable},
 	}) {
 		t.Fatal("bundle was not activated as one checkpoint group")
 	}
-	if value, found, err := baseCollection.AppendRaw(nil, baseKey); err != nil || !found ||
+	if value, found, err := baseTable.AppendRaw(nil, baseKey); err != nil || !found ||
 		!bytes.Equal(value, document) {
 		t.Fatalf("base value = %q,%v,%v", value, found, err)
 	}
-	if value, found, err := globalCollection.AppendRaw(nil, globalKey); err != nil || !found ||
+	if value, found, err := globalTable.AppendRaw(nil, globalKey); err != nil || !found ||
 		!bytes.Equal(value, locator) {
 		t.Fatalf("global value = %q,%v,%v", value, found, err)
 	}
@@ -611,7 +611,7 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 			secondPlacementProof, secondPlacementState, proofErr, conflictCloseErr,
 		)
 	}
-	if _, found, err := baseCollection.AppendRaw(nil, conflictKey); err != nil || found {
+	if _, found, err := baseTable.AppendRaw(nil, conflictKey); err != nil || found {
 		t.Fatalf("conflicting base row escaped atomic bundle: found=%v err=%v", found, err)
 	}
 	cut, err := claim.SnapshotArtifactCut()
@@ -1060,7 +1060,7 @@ func TestReplicatedApplyCapacityQualificationProfile(t *testing.T) {
 	storageKey[0] = 1
 	copy(storageKey[1:], digest[:])
 	core := database.connector.db
-	document, found, err := core.replicatedApplyCollection.AppendRaw(nil, storageKey[:])
+	document, found, err := core.replicatedApplyTable.AppendRaw(nil, storageKey[:])
 	if err != nil || !found {
 		t.Fatalf("retained completion = %q, %t, %v", document, found, err)
 	}
@@ -1070,8 +1070,8 @@ func TestReplicatedApplyCapacityQualificationProfile(t *testing.T) {
 	} else {
 		document[8] = '0'
 	}
-	corruptReplicatedApplyCollectionForTest(
-		t, database, base, options.TxnLimits, replicatedstate.SystemCollectionName,
+	corruptReplicatedApplyTableForTest(
+		t, database, base, options.TxnLimits, replicatedstate.SystemTableName,
 		func(batch *durable.WriteBatch) error {
 			return batch.Put(storageKey[:], document)
 		},
@@ -1128,11 +1128,11 @@ func TestReplicatedApplyMaximumRetryWindowCreatesAndReopens(t *testing.T) {
 	if identity.SystemLimits != limits {
 		t.Fatalf("created maximum retry-window limits = %+v, want %+v", identity.SystemLimits, limits)
 	}
-	collection := database.connector.db.replicatedApplyCollection
+	collection := database.connector.db.replicatedApplyTable
 	if collection.MaxBatchDocuments() != limits.MaxBatchDocuments ||
 		collection.MaxBatchBytes() != limits.MaxBatchBytes {
 		t.Fatalf(
-			"created maximum retry-window collection = docs %d bytes %d, want %+v",
+			"created maximum retry-window table = docs %d bytes %d, want %+v",
 			collection.MaxBatchDocuments(), collection.MaxBatchBytes(), limits,
 		)
 	}
@@ -1191,9 +1191,9 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	core := database.connector.db
 	core.mu.RLock()
 	hiddenPath := core.replicatedApplyPath(core.catalog.ReplicatedApply)
-	if core.catalog.ReplicatedApply == nil || core.replicatedApplyCollection == nil ||
+	if core.catalog.ReplicatedApply == nil || core.replicatedApplyTable == nil ||
 		core.catalog.ReplicatedApply.Sidecars != canonicalReplicatedApplySidecarsForLimits(identity.SystemLimits) ||
-		core.replicatedApplyCollection.SealedRecoveryJournalBytes() !=
+		core.replicatedApplyTable.SealedRecoveryJournalBytes() !=
 			identity.Sidecars.SystemRecoveryJournalBytes ||
 		len(core.catalog.Tables) != 1 || core.tables["docs"] == nil {
 		core.mu.RUnlock()
@@ -1494,7 +1494,7 @@ func TestReplicatedApplyPlacementRangeAndAdmissionParity(t *testing.T) {
 	// A forbidden out-of-band row is never followed by another apply. Capturing
 	// a coherent cut remains cheap; the explicit canonical audit independently
 	// re-routes the complete image and rejects the row.
-	corruptReplicatedApplyCollectionForTest(
+	corruptReplicatedApplyTableForTest(
 		t, database, base, options.TxnLimits, base.UserTable,
 		func(batch *durable.WriteBatch) error { return batch.Put(upper.key, upper.document) },
 	)
@@ -1603,10 +1603,10 @@ func TestReplicatedSQLPlacementValidatorScratchIsConcurrentAndAllocationFree(t *
 		t.Fatal(err)
 	}
 	identity := ReplicatedShardStoreIdentity{
-		Binding:        ReplicatedShardStoreBinding{Distribution: "test"},
-		UserTable:      "docs",
+		Binding:         ReplicatedShardStoreBinding{Distribution: "test"},
+		UserTable:       "docs",
 		UserPrimaryKeys: []string{"/id"},
-		UserLimits:     ReplicatedShardStoreLimits{MaxKeyBytes: 256},
+		UserLimits:      ReplicatedShardStoreLimits{MaxKeyBytes: 256},
 	}
 	validator := newReplicatedSQLMutationValidator(
 		identity, &table{primary: primary}, testReplicatedApplyOptions().Placement,
@@ -1839,8 +1839,8 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 		}
 		core := db.connector.db
 		core.mu.RLock()
-		if core.catalog.ReplicatedApply != nil || core.replicatedApplyCollection != nil ||
-			core.replicatedApplyFile != nil || core.replicatedCaptureCollection != nil ||
+		if core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil ||
+			core.replicatedApplyFile != nil || core.replicatedCaptureTable != nil ||
 			core.replicatedCaptureFile != nil {
 			core.mu.RUnlock()
 			t.Fatal("definite failure retained a published apply descriptor or handle")
@@ -1938,8 +1938,8 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 			}
 			core.mu.RLock()
 			published := core.catalog.ReplicatedApply != nil
-			live := core.replicatedApplyCollection != nil || core.replicatedApplyFile != nil ||
-				core.replicatedCaptureCollection != nil || core.replicatedCaptureFile != nil
+			live := core.replicatedApplyTable != nil || core.replicatedApplyFile != nil ||
+				core.replicatedCaptureTable != nil || core.replicatedCaptureFile != nil
 			core.mu.RUnlock()
 			if published || live {
 				t.Fatalf("faulted activation retained catalog=%t live=%t", published, live)
@@ -1965,7 +1965,7 @@ func TestReplicatedApplySecondAdoptionFailureDetachesAndRecovers(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "apply-adoption-fault")
 	core := database.connector.db
 	adoptFault := errors.New("injected apply adoption failure")
-	core.adoptCollection = func(*durable.Collection) error {
+	core.adoptTable = func(*durable.Table) error {
 		return adoptFault
 	}
 	claim, identity, err := database.OpenReplicatedApply(
@@ -1976,13 +1976,13 @@ func TestReplicatedApplySecondAdoptionFailureDetachesAndRecovers(t *testing.T) {
 	}
 	core.mu.RLock()
 	published := core.catalog.ReplicatedApply != nil
-	retained := core.replicatedApplyCollection != nil || core.replicatedApplyFile != nil ||
-		core.replicatedCaptureCollection != nil || core.replicatedCaptureFile != nil
+	retained := core.replicatedApplyTable != nil || core.replicatedApplyFile != nil ||
+		core.replicatedCaptureTable != nil || core.replicatedCaptureFile != nil
 	core.mu.RUnlock()
 	if published || retained {
 		t.Fatalf("failure ownership: published=%t retained=%t, want both false", published, retained)
 	}
-	core.adoptCollection = nil
+	core.adoptTable = nil
 	claim, identity, err = database.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 	)
@@ -2065,10 +2065,10 @@ func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "adopt-without-reopen")
 	core := database.connector.db
 	closeCalls := 0
-	var temporary [1]*durable.Collection
-	core.closeCollection = func(collection *durable.Collection) error {
+	var temporary [1]*durable.Table
+	core.closeTable = func(collection *durable.Table) error {
 		if closeCalls >= len(temporary) {
-			return errors.New("activation closed a post-publication hidden collection")
+			return errors.New("activation closed a post-publication hidden table")
 		}
 		temporary[closeCalls] = collection
 		closeCalls++
@@ -2084,15 +2084,15 @@ func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 		t.Fatalf("activation close calls = %d, want one temporary close", closeCalls)
 	}
 	core.mu.RLock()
-	if core.replicatedApplyCollection == nil || core.replicatedApplyFile == nil ||
-		core.replicatedCaptureCollection != nil || core.replicatedCaptureFile != nil ||
-		core.replicatedApplyCollection == temporary[0] ||
+	if core.replicatedApplyTable == nil || core.replicatedApplyFile == nil ||
+		core.replicatedCaptureTable != nil || core.replicatedCaptureFile != nil ||
+		core.replicatedApplyTable == temporary[0] ||
 		core.catalog.ReplicatedApply == nil || len(core.retired) != 0 {
 		core.mu.RUnlock()
-		t.Fatal("activation did not directly adopt the published hidden collection with lazy capture")
+		t.Fatal("activation did not directly adopt the published hidden table with lazy capture")
 	}
 	core.mu.RUnlock()
-	core.closeCollection = nil
+	core.closeTable = nil
 	if err := claim.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2105,7 +2105,7 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 	t.Run("reserved name before mutation", func(t *testing.T) {
 		_, database, base := bindReplicatedApplyTestRoot(t, "reserved-apply")
 		reserved := base.Clone()
-		reserved.UserTable = replicatedstate.SystemCollectionName
+		reserved.UserTable = replicatedstate.SystemTableName
 		reserved.Relations[0].Table = reserved.UserTable
 		reserved.RelationManifestDigest = replicatedRelationManifestDigest(reserved)
 		claim, identity, err := database.OpenReplicatedApply(
@@ -2118,7 +2118,7 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 		core := database.connector.db
 		core.mu.RLock()
 		defer core.mu.RUnlock()
-		if core.catalog.ReplicatedApply != nil || core.replicatedApplyCollection != nil ||
+		if core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil ||
 			core.replicatedApplyFile != nil {
 			t.Fatal("reserved name mutated apply catalog or storage ownership")
 		}
@@ -2296,7 +2296,7 @@ func TestReplicatedApplyOpenFullScanRejectsPrimaryMismatch(t *testing.T) {
 	}
 	// Simulate a forbidden out-of-band mutation to an individually valid JSON
 	// row whose document primary no longer matches its physical key.
-	corruptReplicatedApplyCollectionForTest(
+	corruptReplicatedApplyTableForTest(
 		t, database, base, options.TxnLimits, base.UserTable,
 		func(batch *durable.WriteBatch) error {
 			return batch.Put(key, []byte(`{"id":"other"}`))
@@ -2340,7 +2340,7 @@ func TestReplicatedApplyOpenFullScanRejectsWrongShard(t *testing.T) {
 	if err := claim.Close(); err != nil {
 		t.Fatal(err)
 	}
-	corruptReplicatedApplyCollectionForTest(
+	corruptReplicatedApplyTableForTest(
 		t, database, base, options.TxnLimits, base.UserTable,
 		func(batch *durable.WriteBatch) error { return batch.Put(upper.key, upper.document) },
 	)
@@ -2710,11 +2710,11 @@ func TestReplicatedApplyRetainsHiddenIncompleteClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	core := database.connector.db
-	hidden := core.replicatedApplyCollection
+	hidden := core.replicatedApplyTable
 	hiddenFile := core.replicatedApplyFile
 	injected := errors.New("injected retryable hidden close")
 	failed := false
-	core.closeCollection = func(collection *durable.Collection) error {
+	core.closeTable = func(collection *durable.Table) error {
 		if collection == hidden && !failed {
 			failed = true
 			return injected
@@ -2724,18 +2724,18 @@ func TestReplicatedApplyRetainsHiddenIncompleteClose(t *testing.T) {
 	if err := core.close(); !errors.Is(err, injected) {
 		t.Fatalf("first close = %v, want injected retryable error", err)
 	}
-	if core.closeCompleted() || core.replicatedApplyCollection != hidden ||
+	if core.closeCompleted() || core.replicatedApplyTable != hidden ||
 		core.replicatedApplyFile != hiddenFile {
 		t.Fatal("retryable hidden close dropped ownership")
 	}
 	if _, err := hiddenFile.Stat(); err != nil {
 		t.Fatalf("retained hidden descriptor: %v", err)
 	}
-	core.closeCollection = nil
+	core.closeTable = nil
 	if err := core.close(); err != nil {
 		t.Fatalf("retry hidden close: %v", err)
 	}
-	if !core.closeCompleted() || core.replicatedApplyCollection != nil ||
+	if !core.closeCompleted() || core.replicatedApplyTable != nil ||
 		core.replicatedApplyFile != nil {
 		t.Fatal("successful hidden close retained ownership")
 	}
@@ -2858,7 +2858,9 @@ func TestReplicatedApplyProfileDigestGoldenAndBindings(t *testing.T) {
 			i.Relations[0].LocalIndexDigest[0]++
 		},
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.Format++ },
-		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.ShardKeys = []string{p.ShardKeys[0] + "x"} },
+		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) {
+			p.ShardKeys = []string{p.ShardKeys[0] + "x"}
+		},
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.TupleVersion++ },
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.MapperVersion++ },
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.Range.Start[7]++ },
@@ -2906,7 +2908,7 @@ func TestReplicatedApplyIdentityJSONGolden(t *testing.T) {
 		},
 		MaxSessions: 5,
 		RetryWindow: 8,
-		TxnLimits:   durable.TxnLimits{MaxCollections: 6, MaxDocuments: 7, MaxBytes: 8},
+		TxnLimits:   durable.TxnLimits{MaxTables: 6, MaxDocuments: 7, MaxBytes: 8},
 		Placement: ReplicatedPlacementProfile{
 			Format: ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,

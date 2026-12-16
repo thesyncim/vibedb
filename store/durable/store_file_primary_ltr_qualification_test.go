@@ -224,8 +224,8 @@ func primaryLTRBuild(
 
 func primaryLTROptions(config primaryLTRConfig) Options {
 	return Options{
-		Collection: store.Options{ChunkDocuments: 1},
-		Backend:    BackendPortable, ReadMode: ReadBuffered,
+		Table:   store.Options{ChunkDocuments: 1},
+		Backend: BackendPortable, ReadMode: ReadBuffered,
 		WriteMode: WriteBuffered, ResidentBytes: config.residentBytes,
 		PageSize: 4096, MaxPageSize: 64 << 10,
 		MaxDocumentBytes:  primaryLTRDocumentBytes,
@@ -248,7 +248,7 @@ func primaryLTRDocument(dst []byte, row int) []byte {
 
 func primaryLTROpen(
 	t testing.TB, path string, config primaryLTRConfig,
-) (*os.File, *Collection) {
+) (*os.File, *Table) {
 	t.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -262,7 +262,7 @@ func primaryLTROpen(
 	return file, collection
 }
 
-func primaryLTRClose(t testing.TB, file *os.File, collection *Collection) {
+func primaryLTRClose(t testing.TB, file *os.File, collection *Table) {
 	t.Helper()
 	if err := collection.Close(); err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func primaryLTRPointLane(
 }
 
 func primaryLTRPrefetch(
-	t testing.TB, collection *Collection, keys []string,
+	t testing.TB, collection *Table, keys []string,
 ) {
 	t.Helper()
 	var refs [64]storeio.PageRef

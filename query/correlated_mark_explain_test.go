@@ -54,7 +54,7 @@ func TestExplainGroupedCorrelatedMarksExposeAuthoredSemantics(t *testing.T) {
 			var document struct {
 				Plan struct {
 					Marks []struct {
-						Collection string           `json:"collection"`
+						Table      string           `json:"table"`
 						Kind       string           `json:"kind"`
 						AccessPath string           `json:"access_path"`
 						Keys       []explainJoinKey `json:"keys"`
@@ -72,7 +72,7 @@ func TestExplainGroupedCorrelatedMarksExposeAuthoredSemantics(t *testing.T) {
 				t.Fatalf("marks = %+v, want one", document.Plan.Marks)
 			}
 			got := document.Plan.Marks[0]
-			if got.Collection != "inner_values" || got.AccessPath != test.accessPath ||
+			if got.Table != "inner_values" || got.AccessPath != test.accessPath ||
 				got.KeyCount != 2 || got.Operator != test.operator {
 				t.Fatalf("mark = %+v, want collection=%q access=%q keys=2 operator=%q",
 					got, "inner_values", test.accessPath, test.operator)

@@ -12,7 +12,7 @@ import (
 
 func TestScalarRelationWildcardOrdinalsAndSortAliases(t *testing.T) {
 	db := &store.Database{}
-	collection, err := db.CreateCollection("docs", store.Options{})
+	collection, err := db.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestScalarRelationWildcardOrdinalsAndSortAliases(t *testing.T) {
 					t.Fatal(err)
 				}
 				exec := new(Exec)
-				cursor, err := statement.RunInto(exec, FromDatabase(db.Snapshot(), statement.Collection()), nil)
+				cursor, err := statement.RunInto(exec, FromDatabase(db.Snapshot(), statement.Table()), nil)
 				if err != nil {
 					t.Fatal(err)
 				}

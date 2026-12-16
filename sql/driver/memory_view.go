@@ -247,7 +247,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if _, ok := c.temps.readSnapshot.Collection(name); ok {
+	if _, ok := c.temps.readSnapshot.Table(name); ok {
 		c.temps.readSnapshot = store.DatabaseSnapshot{}
 	}
 	c.temps.tables[name] = next

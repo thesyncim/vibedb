@@ -10,9 +10,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibejson/x/jsoncmp"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
 // MaxIndexColumns bounds compound exact indexes. Each indexed document
@@ -30,7 +30,7 @@ type IndexDefinition struct {
 	Name  string
 	Paths []string
 	// Unique marks a logical exact-index alias as a uniqueness constraint.
-	// Durable collections validate existing rows before publication, persist
+	// Durable tables validate existing rows before publication, persist
 	// this bit, and enforce it on later point, batch, bulk, and replay writes.
 	Unique bool
 	// Kind selects the index family: zero (IndexExact) or IndexTin. Tin
@@ -41,13 +41,13 @@ type IndexDefinition struct {
 var (
 	// ErrIndexDefinition reports an empty name, invalid path, or invalid
 	// compound width.
-	ErrIndexDefinition = errors.New("vibedb: invalid collection index definition")
+	ErrIndexDefinition = errors.New("vibedb: invalid table index definition")
 	// ErrIndexArity reports a lookup whose value count does not match the
 	// declared column count.
-	ErrIndexArity = errors.New("vibedb: collection index lookup arity mismatch")
+	ErrIndexArity = errors.New("vibedb: table index lookup arity mismatch")
 	// ErrIndexScalar reports a lookup value that is absent, invalid, or a
 	// JSON container. Exact indexes deliberately accept scalars only.
-	ErrIndexScalar = errors.New("vibedb: collection exact index requires scalar values")
+	ErrIndexScalar = errors.New("vibedb: table exact index requires scalar values")
 	// ErrUniqueIndexViolation reports existing live rows that map to the same
 	// non-NULL canonical exact-index term. Callers may use errors.Is to retain
 	// constraint identity across SQL and wire-protocol error translation.
@@ -55,11 +55,11 @@ var (
 	// ErrMaskOrder reports a sparse bitmap stream whose chunk ids are not
 	// strictly increasing. Ordered masks permit allocation-free merge, lookup,
 	// and range execution without copying or sorting caller storage.
-	ErrMaskOrder = errors.New("vibedb: collection masks are not strictly ordered")
+	ErrMaskOrder = errors.New("vibedb: table masks are not strictly ordered")
 	// ErrMaskChunk reports a non-zero mask for a chunk absent from the
 	// selected snapshot. Failing closed prevents stale or cross-snapshot masks
 	// from silently dropping rows.
-	ErrMaskChunk = errors.New("vibedb: collection mask chunk is not live")
+	ErrMaskChunk = errors.New("vibedb: table mask chunk is not live")
 )
 
 // ExactIndex is the compiled, allocation-free form of one exact-index
@@ -104,8 +104,8 @@ func CompileExactIndex(def IndexDefinition) (*ExactIndex, error) {
 	// A tin definition must never compile as exact: the posting families
 	// are unrelated, and an exact probe over tin content (or a tin query
 	// over exact postings) is silent corruption, not a fallback. Heap
-	// collections route Kind==IndexTin to the tin sidecar before reaching
-	// here; durable collections refuse tin definitions outright, so this
+	// tables route Kind==IndexTin to the tin sidecar before reaching
+	// here; durable tables refuse tin definitions outright, so this
 	// choke rejects any path that dropped or ignored the Kind.
 	if def.Kind == IndexTin {
 		return nil, fmt.Errorf(
@@ -730,47 +730,47 @@ func (s Snapshot) IndexRawKeys(name string, values ...[]byte) ([]string, error) 
 
 // AppendIndexKeys probes the current Snapshot; see
 // [Snapshot.AppendIndexKeys].
-func (c *Collection) AppendIndexKeys(dst []string, name string, values ...vibejson.Index) ([]string, error) {
+func (c *Table) AppendIndexKeys(dst []string, name string, values ...vibejson.Index) ([]string, error) {
 	snap9, _ := c.Snapshot()
 	return snap9.AppendIndexKeys(dst, name, values...)
 }
 
 // AppendIndexRows probes the current Snapshot; see
 // [Snapshot.AppendIndexRows].
-func (c *Collection) AppendIndexRows(dst []Location, name string, values ...vibejson.Index) ([]Location, error) {
+func (c *Table) AppendIndexRows(dst []Location, name string, values ...vibejson.Index) ([]Location, error) {
 	snap8, _ := c.Snapshot()
 	return snap8.AppendIndexRows(dst, name, values...)
 }
 
 // AppendIndexMasks probes the current Snapshot; see
 // [Snapshot.AppendIndexMasks].
-func (c *Collection) AppendIndexMasks(dst []Mask, name string, values ...vibejson.Index) ([]Mask, error) {
+func (c *Table) AppendIndexMasks(dst []Mask, name string, values ...vibejson.Index) ([]Mask, error) {
 	snap7, _ := c.Snapshot()
 	return snap7.AppendIndexMasks(dst, name, values...)
 }
 
 // AppendIndexCandidateMasks probes the current Snapshot; see
 // [Snapshot.AppendIndexCandidateMasks].
-func (c *Collection) AppendIndexCandidateMasks(dst []Mask, name string, values ...vibejson.Index) ([]Mask, error) {
+func (c *Table) AppendIndexCandidateMasks(dst []Mask, name string, values ...vibejson.Index) ([]Mask, error) {
 	snap6, _ := c.Snapshot()
 	return snap6.AppendIndexCandidateMasks(dst, name, values...)
 }
 
 // IndexKeys probes the current Snapshot; see [Snapshot.IndexKeys].
-func (c *Collection) IndexKeys(name string, values ...vibejson.Index) ([]string, error) {
+func (c *Table) IndexKeys(name string, values ...vibejson.Index) ([]string, error) {
 	snap5, _ := c.Snapshot()
 	return snap5.IndexKeys(name, values...)
 }
 
 // AppendIndexRawKeys probes the current Snapshot; see
 // [Snapshot.AppendIndexRawKeys].
-func (c *Collection) AppendIndexRawKeys(dst []string, name string, values ...[]byte) ([]string, error) {
+func (c *Table) AppendIndexRawKeys(dst []string, name string, values ...[]byte) ([]string, error) {
 	snap4, _ := c.Snapshot()
 	return snap4.AppendIndexRawKeys(dst, name, values...)
 }
 
 // IndexRawKeys probes the current Snapshot; see [Snapshot.IndexRawKeys].
-func (c *Collection) IndexRawKeys(name string, values ...[]byte) ([]string, error) {
+func (c *Table) IndexRawKeys(name string, values ...[]byte) ([]string, error) {
 	snap3, _ := c.Snapshot()
 	return snap3.IndexRawKeys(name, values...)
 }

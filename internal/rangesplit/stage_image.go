@@ -23,7 +23,7 @@ var (
 
 // childStageImageAccumulator is a constant-space authenticated multiset of
 // rows. Each row contributes SHA-256(domain, key, value length, value digest)
-// to a 256-bit modular sum. Keys are unique in the collection, so a logical
+// to a 256-bit modular sum. Keys are unique in the table, so a logical
 // replace subtracts the authenticated before witness and adds the after row.
 // The construction retains SHA-256's 128-bit collision target while allowing
 // O(1) insert, replace, and delete updates without an auxiliary index.
@@ -281,7 +281,7 @@ func (s *ChildStage) terminalImageDigest(
 }
 
 // A sealed cursor recovered after a crash is audited against the physical
-// collection once. This is recovery work, not cutover work, and detects store
+// table once. This is recovery work, not cutover work, and detects store
 // corruption or out-of-band mutation without putting an O(rows) scan on the
 // normal split seal path.
 func (s *ChildStage) verifySealedImage(cursor *ChildStageCursor) (resultErr error) {

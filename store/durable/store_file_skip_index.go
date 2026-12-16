@@ -28,7 +28,7 @@ const (
 const DataSkippingFilterMemoryBytes int64 = (2*storeio.PageCatalogMaxSkipIndexes + 4) * storeio.CompactPrimarySummaryMaxKeyBytes
 
 // DataSkippingPredicate is one planning-time path/literal comparison. Path is
-// used only while matching the immutable collection catalog; the scan filter
+// used only while matching the immutable catalog; the scan filter
 // stores a byte-sized summary ordinal and canonical ordered scalar bytes.
 type DataSkippingPredicate struct {
 	Path  string
@@ -60,9 +60,9 @@ type DataSkippingFilter struct {
 	alwaysFalse    bool
 }
 
-// hasDataSkippingPath reports whether path is one of the collection's
+// hasDataSkippingPath reports whether path is one of the table's
 // persisted skip-index paths. The catalog is normalized and sorted when the
-// collection opens, so this is a bounded, allocation-free admission check
+// table opens, so this is a bounded, allocation-free admission check
 // used before a native integer scan. A nil or closed snapshot simply has no
 // matching path.
 func (s *Snapshot) hasDataSkippingPath(path string) bool {

@@ -18,13 +18,13 @@ type residentHolder struct {
 
 var (
 	residentHoldersMu sync.Mutex
-	residentHolders   = make(map[*nodemem.Share]map[*Collection]*residentHolder)
+	residentHolders   = make(map[*nodemem.Share]map[*Table]*residentHolder)
 )
 
 // residentGrantFloor returns the minimum page-cache share grant c must retain
 // so its dirty-transaction residency (and any fixed primary overlay arena)
 // stays accounted for on share even after clean read pages are evicted.
-func (c *Collection) residentGrantFloor() int64 {
+func (c *Table) residentGrantFloor() int64 {
 	if c == nil {
 		return 0
 	}
@@ -44,7 +44,7 @@ func (c *Collection) residentGrantFloor() int64 {
 	return max(floor, 0)
 }
 
-func (c *Collection) currentResidentGrant() int64 {
+func (c *Table) currentResidentGrant() int64 {
 	if c == nil {
 		return 0
 	}
@@ -57,8 +57,8 @@ func (c *Collection) currentResidentGrant() int64 {
 // registerResidentHolder tracks c under its page-cache share and binds the
 // share's clean-page reclaimer so memory-watermark trips and tight peer opens
 // can reclaim clean resident RSS and release excess page-cache share grants
-// across all open collections.
-func (c *Collection) registerResidentHolder() {
+// across all open tables.
+func (c *Table) registerResidentHolder() {
 	if c == nil || c.residentShare == nil {
 		return
 	}
@@ -72,7 +72,7 @@ func (c *Collection) registerResidentHolder() {
 	residentHoldersMu.Lock()
 	set := residentHolders[share]
 	if set == nil {
-		set = make(map[*Collection]*residentHolder)
+		set = make(map[*Table]*residentHolder)
 		residentHolders[share] = set
 		share.SetReclaimer(func(target int64) int64 {
 			return ReclaimCleanPageCaches(share, target)
@@ -97,7 +97,7 @@ func (c *Collection) registerResidentHolder() {
 // limit; forced calls (dirty transactions whose active frames exceed a shrunk
 // floor) charge via ReserveAtLeast so valid transactions are never refused and
 // share accounting remains exact.
-func (c *Collection) growResidentBudget(
+func (c *Table) growResidentBudget(
 	share *nodemem.Share, minBytes, maxBytes int64, force bool,
 ) int64 {
 	if c == nil || share == nil || c.cache == nil || minBytes <= 0 {
@@ -166,9 +166,9 @@ func (c *Collection) growResidentBudget(
 	return delta
 }
 
-// ReclaimCleanPageCaches evicts clean, unpinned pages from open collections
+// ReclaimCleanPageCaches evicts clean, unpinned pages from open tables
 // registered on share until targetBytes have been released back to the OS,
-// releasing each collection's evicted clean-page capacity from c.residentGrant
+// releasing each table's evicted clean-page capacity from c.residentGrant
 // and share.Used() down to its minimum residency floor so subsequent opens and
 // share reservations observe the reclaimed quota.
 func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
@@ -176,7 +176,7 @@ func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 		return 0
 	}
 	type reclaimPeer struct {
-		c        *Collection
+		c        *Table
 		headroom int64
 	}
 	residentHoldersMu.Lock()
@@ -199,7 +199,7 @@ func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 	residentHoldersMu.Unlock()
 
 	var totalEvicted, totalReleased int64
-	// Pass 1: reclaim from collections with grant headroom above their minimum
+	// Pass 1: reclaim from tables with grant headroom above their minimum
 	// floor first so share.Used() drops alongside OS RSS.
 	for _, peer := range withHeadroom {
 		if totalReleased >= targetBytes {
@@ -235,7 +235,7 @@ func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 	}
 
 	// Pass 2: if the OS RSS reclaim target is still unmet, evict clean pages
-	// from collections already at their minimum floor without shrinking their
+	// from tables already at their minimum floor without shrinking their
 	// grant below that floor.
 	for _, peer := range atFloor {
 		if totalEvicted >= targetBytes {
@@ -249,7 +249,7 @@ func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 	return totalEvicted
 }
 
-// residentShareFor selects the node page-cache share a collection's resident
+// residentShareFor selects the node page-cache share a table's resident
 // budget is granted from: the explicit Options.ResidentShare, else the
 // process ledger's page-cache share when a serving node installed one, else
 // none (an embedded library keeps its configured ResidentBytes unchanged).
@@ -266,16 +266,16 @@ func residentShareFor(options Options) *nodemem.Share {
 // reserveResidentAndNormalize normalizes options with a resident budget
 // granted from the node page-cache share. The preferred budget is the
 // configured (or default) ResidentBytes. When the share cannot grant it, the
-// collection gets the largest budget the share can grant down to its
+// table gets the largest budget the share can grant down to its
 // read-cache minimum (residentCacheMinimum): the smallest budget that preserves
 // all accepted single-document and batch transactions (and keeps the primary
 // unified overlay active when configured). A smaller grant shrinks excess read
 // cache frames and the overlay fold trigger window without rejecting any
-// transaction the collection accepts. The minimum is always granted, even past
+// transaction the table accepts. The minimum is always granted, even past
 // the share: that excess is recorded as a page-cache grant past the share,
 // never an open failure. Everything above the minimum stays within the share.
 //
-// The returned grant must be released to share once the collection's cache
+// The returned grant must be released to share once the table's cache
 // is closed, or immediately when construction fails.
 func reserveResidentAndNormalize(
 	options Options,
@@ -307,7 +307,7 @@ func reserveResidentAndNormalize(
 	if err != nil || !sameAcceptedTransactionGeometry(shrunk, normalized) {
 		share.Release(grant)
 		if err == nil {
-			err = errors.New("vibedb: shrunk resident budget changed the collection's transaction geometry")
+			err = errors.New("vibedb: shrunk resident budget changed the table's transaction geometry")
 		}
 		return normalizedFileStoreOptions{}, nil, 0, err
 	}
@@ -318,7 +318,7 @@ func reserveResidentAndNormalize(
 // normalized transaction geometry accepts the same transactions as preferred,
 // found by bisection between the exact dirty-transaction residency and the
 // preferred budget. Larger budgets only add read-cache frames (and overlay
-// dirty headroom), so the predicate is monotone. It runs once per collection
+// dirty headroom), so the predicate is monotone. It runs once per table
 // open.
 func residentCacheMinimum(
 	options Options,
@@ -361,7 +361,7 @@ func residentCacheMinimum(
 
 // sameAcceptedTransactionGeometry reports whether candidate accepts every
 // single-document and batch transaction that preferred accepts. For
-// non-overlay collections it requires full equality (sameTransactionGeometry).
+// non-overlay tables it requires full equality (sameTransactionGeometry).
 // For overlay-backed SQL tables, the overlay fold window
 // (primaryUnifiedOverlayDirtyBytes) and excess read-cache frames may shrink to
 // fit the node page-cache share while preserving single-document transaction
@@ -387,7 +387,7 @@ func sameAcceptedTransactionGeometry(candidate, preferred normalizedFileStoreOpt
 }
 
 // sameTransactionGeometry reports whether two normalizations of one
-// collection accept exactly the same transactions: every bound the committer,
+// table accept exactly the same transactions: every bound the committer,
 // overlay, and free-space folding derive from the resident budget is equal.
 func sameTransactionGeometry(a, b normalizedFileStoreOptions) bool {
 	return a.maxTransactionPages == b.maxTransactionPages &&
@@ -406,9 +406,9 @@ func sameTransactionGeometry(a, b normalizedFileStoreOptions) bool {
 		a.primaryUnifiedOverlayParentBytes == b.primaryUnifiedOverlayParentBytes
 }
 
-// releaseResidentShare returns the collection's remaining page-cache grant. It
+// releaseResidentShare returns the table's remaining page-cache grant. It
 // runs once, after the page cache has released its arena.
-func (c *Collection) releaseResidentShare() {
+func (c *Table) releaseResidentShare() {
 	residentHoldersMu.Lock()
 	share := c.residentShare
 	grant := c.residentGrant

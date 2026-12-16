@@ -189,7 +189,7 @@ func tryExpandSingleTableMatViewWildcard(
 	sel *sqlast.SelectStmt,
 ) (string, bool) {
 	if sel == nil || sel.With != nil || sel.Set != nil ||
-		len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationCollection ||
+		len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable ||
 		len(sel.Columns) != 1 || !isViewWildcardColumn(&sel.Columns[0]) ||
 		sel.Columns[0].Alias != "" {
 		return querySQL, false
@@ -1112,7 +1112,7 @@ var pgMatviewsColumns = []string{
 // receive typed SQL columns instead of a raw JSON document column.
 func expandVirtualPGMatviewsStar(text string, tree *sqlast.SelectStmt) (string, bool) {
 	if tree == nil || tree.With != nil || tree.Set != nil ||
-		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationCollection {
+		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
 		return text, false
 	}
 	relLower := strings.ToLower(tree.From[0].Name)

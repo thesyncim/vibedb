@@ -5,8 +5,8 @@
 // whole process. The query share is enforced by reservation before the
 // memory it describes is allocated: statement reservations grow in quanta as
 // the per-query budgets grow and fail when the share is full. The page-cache
-// share is enforced above each collection's dirty-transaction minimum: a
-// collection always gets that minimum (a grant past the share is
+// share is enforced above each table's dirty-transaction minimum: a
+// table always gets that minimum (a grant past the share is
 // recorded, never an open failure) and gets more only while the share has
 // room. The raft and connection shares are reported, not enforced: their
 // worst cases are products of per-object constants and live object counts,

@@ -173,7 +173,7 @@ func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlas
 				continue
 			}
 		}
-		if ref.Kind != sqlast.RelationCollection {
+		if ref.Kind != sqlast.RelationTable {
 			if inOF {
 				return nil, sqlast.NewFeatureNotSupportedError(
 					"",
@@ -338,7 +338,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		if i == 0 {
 			primaryTable = table
 		}
-		col, colErr := initDB.CreateCollection(table, store.Options{})
+		col, colErr := initDB.CreateTable(table, store.Options{})
 		if colErr != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, colErr
 		}
@@ -347,7 +347,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 
 		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		if len(tables) == 1 && tree.With == nil && tree.Set == nil &&
-			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationCollection &&
+			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
 			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
 			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
 				groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
@@ -511,7 +511,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	reevalCandidate := func(tuple []lockedKeyRef, freshByKey map[string][]byte) (bool, error) {
 		var evalDB store.Database
 		for _, table := range tables {
-			col, colErr := evalDB.CreateCollection(table, store.Options{})
+			col, colErr := evalDB.CreateTable(table, store.Options{})
 			if colErr != nil {
 				return false, colErr
 			}
@@ -837,7 +837,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	// post-lock documents) for locked tables + all scanned rows for non-locked tables.
 	var finalDB store.Database
 	for _, table := range tables {
-		col, colErr := finalDB.CreateCollection(table, store.Options{})
+		col, colErr := finalDB.CreateTable(table, store.Options{})
 		if colErr != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, colErr
 		}

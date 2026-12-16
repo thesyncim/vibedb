@@ -14,10 +14,10 @@ import (
 
 // durableBuildGateContext pauses the second direct Err call. Its nil Done
 // channel deliberately leaves the driver's lock and publication checkpoints on
-// their non-cancellable path. The durable collection makes its first Err call
+// their non-cancellable path. The durable table makes its first Err call
 // before claiming the online-build flag and its second after claiming that flag,
 // so the pause is inside a live build after createIndexContext has captured the
-// collection and released database.mu.
+// table and released database.mu.
 type durableBuildGateContext struct {
 	entered     chan struct{}
 	release     chan struct{}

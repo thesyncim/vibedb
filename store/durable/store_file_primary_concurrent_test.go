@@ -22,7 +22,7 @@ import (
 const concurrentPrimaryTestTimeout = 10 * time.Second
 
 type concurrentPrimaryTestFixture struct {
-	collection *Collection
+	collection *Table
 	file       *os.File
 	path       string
 	keys       []string
@@ -238,7 +238,7 @@ func awaitConcurrentPrimary[T any](
 }
 
 func assertConcurrentPrimaryRaw(
-	t *testing.T, collection *Collection, key, want []byte,
+	t *testing.T, collection *Table, key, want []byte,
 ) {
 	t.Helper()
 	got, found, err := collection.AppendRaw(nil, key)
@@ -1619,7 +1619,7 @@ func TestConcurrentPrimaryDeleteFallbackShapes(t *testing.T) {
 					t.Fatal(err)
 				}
 				options := concurrentPrimaryTestOptions()
-				options.Collection.Schema = schema
+				options.Table.Schema = schema
 				return options
 			},
 			open: openConcurrentPrimarySeededTestFixture,
@@ -2301,12 +2301,12 @@ func TestConcurrentPrimaryPutPreflightDefersErrorsUntilLaneRecheck(t *testing.T)
 	persistenceFailure := errors.New("preflight persistence failure")
 	tests := []struct {
 		name      string
-		configure func(*Collection) func()
+		configure func(*Table) func()
 		wantErr   error
 	}{
 		{
 			name: "closed wins",
-			configure: func(collection *Collection) func() {
+			configure: func(collection *Table) func() {
 				collection.closed = true
 				return func() { collection.closed = false }
 			},
@@ -2314,7 +2314,7 @@ func TestConcurrentPrimaryPutPreflightDefersErrorsUntilLaneRecheck(t *testing.T)
 		},
 		{
 			name: "persistence failure wins",
-			configure: func(collection *Collection) func() {
+			configure: func(collection *Table) func() {
 				collection.journalFailure.Store(&journalFailureBox{
 					err: persistenceFailure,
 				})
@@ -2324,7 +2324,7 @@ func TestConcurrentPrimaryPutPreflightDefersErrorsUntilLaneRecheck(t *testing.T)
 		},
 		{
 			name: "lane change wins",
-			configure: func(collection *Collection) func() {
+			configure: func(collection *Table) func() {
 				collection.onlineIndexBuild.Store(true)
 				return func() { collection.onlineIndexBuild.Store(false) }
 			},
@@ -2459,7 +2459,7 @@ func TestConcurrentPrimaryReplaceUnsupportedShapesFallBack(t *testing.T) {
 					t.Fatal(err)
 				}
 				options := concurrentPrimaryTestOptions()
-				options.Collection.Schema = schema
+				options.Table.Schema = schema
 				return options
 			},
 			open:   openConcurrentPrimarySeededTestFixture,

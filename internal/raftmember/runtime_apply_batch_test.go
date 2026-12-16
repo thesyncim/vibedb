@@ -733,7 +733,7 @@ func runtimeBatchExpectedPrefix(t testing.TB, fixture runtimeFixture, commands [
 	}
 	count := len(commands)
 	if fixture.base.UserLimits.MaxBatchBytes < userBytes ||
-		fixture.applyID.TxnLimits.MaxCollections < 2 ||
+		fixture.applyID.TxnLimits.MaxTables < 2 ||
 		fixture.applyID.TxnLimits.MaxBytes < int64(stateBytes+commandBytes*count+userBytes) {
 		t.Fatal("fixture has an unexpected tighter byte/collection bound")
 	}

@@ -244,11 +244,11 @@ func TestHeapRowAdmissionTracksRequiredBytesAcrossWorkerWidths(t *testing.T) {
 
 func TestHeapNonPrimarySemiJoinIsBoundedBeforeMembershipGrowth(t *testing.T) {
 	var database store.Database
-	outer, err := database.CreateCollection("outer", store.Options{})
+	outer, err := database.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner, err := database.CreateCollection("inner", store.Options{})
+	inner, err := database.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,11 +300,11 @@ func TestHeapNonPrimarySemiJoinIsBoundedBeforeMembershipGrowth(t *testing.T) {
 
 func TestHeapSemiJoinMembershipPayloadIsAdmittedBeforeAppend(t *testing.T) {
 	var database store.Database
-	outer, err := database.CreateCollection("outer", store.Options{})
+	outer, err := database.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner, err := database.CreateCollection("inner", store.Options{})
+	inner, err := database.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,11 +459,11 @@ func TestJoinBuildBucketSizingRejectsIntegerAndChainOverflow(t *testing.T) {
 
 func TestHeapPrimaryJoinFallsBackWhenMembershipExceedsBudget(t *testing.T) {
 	var database store.Database
-	outer, err := database.CreateCollection("outer", store.Options{})
+	outer, err := database.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner, err := database.CreateCollection("inner", store.Options{})
+	inner, err := database.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ func TestHeapPrimaryJoinFallsBackWhenMembershipExceedsBudget(t *testing.T) {
 func TestHeapIndexedJoinDeclinesNeedlesWhenOnlyAccelerationExceedsBudget(t *testing.T) {
 	database := joinScaleDatabase(t, 1, 128, 128, true)
 	catalog := database.Snapshot()
-	outer, ok := catalog.Collection("orders")
+	outer, ok := catalog.Table("orders")
 	if !ok {
 		t.Fatal("orders missing from database snapshot")
 	}
@@ -595,15 +595,15 @@ func TestHeapIndexedJoinDeclinesNeedlesWhenOnlyAccelerationExceedsBudget(t *test
 
 func TestReusedExecClearsUnusedJoinBorrowedViews(t *testing.T) {
 	var database store.Database
-	outer, err := database.CreateCollection("outer", store.Options{})
+	outer, err := database.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := database.CreateCollection("first", store.Options{})
+	first, err := database.CreateTable("first", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := database.CreateCollection("second", store.Options{})
+	second, err := database.CreateTable("second", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,7 +620,7 @@ func TestReusedExecClearsUnusedJoinBorrowedViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := database.Snapshot()
-	driving, ok := catalog.Collection("outer")
+	driving, ok := catalog.Table("outer")
 	if !ok {
 		t.Fatal("outer missing from database snapshot")
 	}
@@ -687,11 +687,11 @@ func assertJoinBindingCleared(t *testing.T, binding *joinBinding) {
 
 func TestReusedExecClearsParkedWorkerJoinProbes(t *testing.T) {
 	var database store.Database
-	outer, err := database.CreateCollection("outer", store.Options{ChunkDocuments: 1})
+	outer, err := database.CreateTable("outer", store.Options{ChunkDocuments: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner, err := database.CreateCollection("inner", store.Options{})
+	inner, err := database.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +715,7 @@ func TestReusedExecClearsParkedWorkerJoinProbes(t *testing.T) {
 		}
 	}
 	catalog := database.Snapshot()
-	driving, ok := catalog.Collection("outer")
+	driving, ok := catalog.Table("outer")
 	if !ok {
 		t.Fatal("outer missing from database snapshot")
 	}
@@ -868,11 +868,11 @@ func TestHeapSelectiveIndexChargesCandidateRowsNotUniverse(t *testing.T) {
 
 func TestHeapSelectiveInnerJoinFilterChargesSurvivors(t *testing.T) {
 	var database store.Database
-	outer, err := database.CreateCollection("outer", store.Options{})
+	outer, err := database.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner, err := database.CreateCollection("inner", store.Options{})
+	inner, err := database.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

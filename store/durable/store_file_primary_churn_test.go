@@ -470,7 +470,7 @@ func primaryChurnValue(dst []byte, revision int) []byte {
 // returns the number of successful mutations it applied.
 func primaryChurnReplace(
 	tb testing.TB,
-	collection *Collection,
+	collection *Table,
 	oracle map[int][]byte,
 	part *primaryChurnPartition,
 	rng *rand.Rand,
@@ -503,7 +503,7 @@ func primaryChurnReplace(
 // delete+restore).
 func primaryChurnMove(
 	tb testing.TB,
-	collection *Collection,
+	collection *Table,
 	oracle map[int][]byte,
 	part *primaryChurnPartition,
 	rng *rand.Rand,
@@ -553,7 +553,7 @@ func primaryChurnMove(
 // (unlike primaryChurnMove) no fullness fallback is expected.
 func primaryChurnGrow(
 	tb testing.TB,
-	collection *Collection,
+	collection *Table,
 	oracle map[int][]byte,
 	part *primaryChurnPartition,
 	rng *rand.Rand,
@@ -580,7 +580,7 @@ func primaryChurnGrow(
 // them empty whole leaves, exercising structural empty-leaf reclaim.
 func primaryChurnDeleteID(
 	tb testing.TB,
-	collection *Collection,
+	collection *Table,
 	oracle map[int][]byte,
 	part *primaryChurnPartition,
 	id int,
@@ -598,7 +598,7 @@ func primaryChurnDeleteID(
 // oracle, covering both live keys (byte-exact value) and absent keys (miss).
 func primaryChurnOracleCheck(
 	tb testing.TB,
-	collection *Collection,
+	collection *Table,
 	oracle map[int][]byte,
 	universe int,
 	rng *rand.Rand,
@@ -703,7 +703,7 @@ type primaryChurnLeafFacts struct {
 
 func primaryChurnCollectSample(
 	tb testing.TB,
-	collection *Collection,
+	collection *Table,
 	mutations int,
 	fallbacks int,
 ) primaryChurnSample {
@@ -795,7 +795,7 @@ func primaryChurnCollectSample(
 // the caller from CommonPrimaryLeafStructuralBytes, which omits live key/value
 // bytes and physical slack.
 func primaryChurnWalkGraph(
-	collection *Collection,
+	collection *Table,
 ) (leaves []primaryChurnLeafFacts, nonLeafStructural int, err error) {
 	state := collection.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {

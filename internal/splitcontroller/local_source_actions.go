@@ -128,7 +128,7 @@ type splitSourceCaptureReclaimer interface {
 
 type machineSplitSourceRuntime struct {
 	machine *replicatedstate.Machine
-	capture *durable.Collection
+	capture *durable.Table
 }
 
 func (runtime machineSplitSourceRuntime) RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error) {
@@ -145,7 +145,7 @@ func (runtime machineSplitSourceRuntime) BeginRangeSplitCapture(
 		return active, nil
 	}
 	capture, err := rangesplit.NewSourceCapture(
-		partitioner, replicatedstate.TransitionCaptureCollectionName, runtime.capture,
+		partitioner, replicatedstate.TransitionCaptureTableName, runtime.capture,
 	)
 	if err != nil {
 		return nil, err
@@ -210,7 +210,7 @@ func (runtime machineSplitSourceRuntime) RangeSplitCaptureHeaderDigest(
 func NewLocalSourceActions(
 	store *DurableRuntimeStore,
 	machine *replicatedstate.Machine,
-	capture *durable.Collection,
+	capture *durable.Table,
 ) (*LocalSourceActions, error) {
 	if store == nil || machine == nil || capture == nil || !capture.HasOpaqueValues() {
 		return nil, ErrRuntimeStore
@@ -219,7 +219,7 @@ func NewLocalSourceActions(
 }
 
 // NewLocalSourceRuntimeActions binds the shipped opaque ReplicatedApply split
-// capability without exposing its machine or private capture collection.
+// capability without exposing its machine or private capture table.
 func NewLocalSourceRuntimeActions(
 	store *DurableRuntimeStore,
 	runtime splitSourceRuntime,
@@ -232,7 +232,7 @@ func NewLocalSourceRuntimeActions(
 
 // ExecuteStartCapture creates or recovers the exact source capture and binds
 // it into replicated apply. A lagging descriptor is advanced only after an
-// O(1) chain-membership proof against the durable capture collection.
+// O(1) chain-membership proof against the durable capture table.
 func (a *LocalSourceActions) ExecuteStartCapture(plan *Plan) (*rangesplit.SourceCapture, error) {
 	if a == nil || plan == nil || plan.operation != a.store.operation {
 		return nil, ErrInvalidPlan

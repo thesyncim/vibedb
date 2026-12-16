@@ -23,9 +23,9 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", options),
-		openTxnNamedCollection(t, dir, "user", options),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", options),
+		openTxnNamedTable(t, dir, "user", options),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -49,7 +49,7 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 		return group.UpdateConsecutive(
 			first, last, members[1:], defaultTxnLimits(),
 			func(batch *DatabaseBatch) error {
-				write, err := batch.Collection("user")
+				write, err := batch.Table("user")
 				if err != nil {
 					return err
 				}
@@ -69,9 +69,9 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 	if err := group.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint seed rows: %v", err)
 	}
-	user := members[1].Collection
+	user := members[1].Table
 	baselineGroup := group.Stats()
-	baselineCollection := user.Stats()
+	baselineTable := user.Stats()
 	baselineRoutes := user.primaryRouter.Load().Len()
 	for _, start := range []int{
 		structuralCertificationBatchRows,
@@ -88,14 +88,14 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 				beforeGeneration, got)
 		}
 		currentGroup := group.Stats()
-		currentCollection := user.Stats()
+		currentTable := user.Stats()
 		if currentGroup.CheckpointAppliedIndex != baselineGroup.CheckpointAppliedIndex ||
 			currentGroup.CheckpointTransactions != baselineGroup.CheckpointTransactions ||
 			currentGroup.CertificateSyncs != baselineGroup.CertificateSyncs ||
 			currentGroup.PhysicalCheckpoints != baselineGroup.PhysicalCheckpoints ||
-			currentCollection.DeviceCommits != baselineCollection.DeviceCommits {
-			t.Fatalf("tail append forced a checkpoint: group before=%+v after=%+v collection before=%+v after=%+v",
-				baselineGroup, currentGroup, baselineCollection, currentCollection)
+			currentTable.DeviceCommits != baselineTable.DeviceCommits {
+			t.Fatalf("tail append forced a checkpoint: group before=%+v after=%+v table before=%+v after=%+v",
+				baselineGroup, currentGroup, baselineTable, currentTable)
 		}
 	}
 	if user.primaryTailSplit == nil || len(user.primaryTailSplit.leaves) < 3 {
@@ -135,7 +135,7 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 			user.primaryTailSplit != nil, len(user.primaryPendingParents))
 	}
 	secondWindowGroup := group.Stats()
-	secondWindowCollection := user.Stats()
+	secondWindowTable := user.Stats()
 	for _, start := range []int{
 		4 * structuralCertificationBatchRows,
 		5 * structuralCertificationBatchRows,
@@ -151,14 +151,14 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 				beforeGeneration, got)
 		}
 		currentGroup := group.Stats()
-		currentCollection := user.Stats()
+		currentTable := user.Stats()
 		if currentGroup.CheckpointAppliedIndex != secondWindowGroup.CheckpointAppliedIndex ||
 			currentGroup.CheckpointTransactions != secondWindowGroup.CheckpointTransactions ||
 			currentGroup.CertificateSyncs != secondWindowGroup.CertificateSyncs ||
 			currentGroup.PhysicalCheckpoints != secondWindowGroup.PhysicalCheckpoints ||
-			currentCollection.DeviceCommits != secondWindowCollection.DeviceCommits {
-			t.Fatalf("second tail window forced a checkpoint: group before=%+v after=%+v collection before=%+v after=%+v",
-				secondWindowGroup, currentGroup, secondWindowCollection, currentCollection)
+			currentTable.DeviceCommits != secondWindowTable.DeviceCommits {
+			t.Fatalf("second tail window forced a checkpoint: group before=%+v after=%+v table before=%+v after=%+v",
+				secondWindowGroup, currentGroup, secondWindowTable, currentTable)
 		}
 	}
 	requireNonzeroTailSplitSource(t, user)
@@ -197,9 +197,9 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 		requireTailSplitRow(t, reopened[1], row)
 	}
 
-	reopenedMembers := []NamedCollection{
-		{Name: "system", Collection: reopened[0]},
-		{Name: "user", Collection: reopened[1]},
+	reopenedMembers := []NamedTable{
+		{Name: "system", Table: reopened[0]},
+		{Name: "user", Table: reopened[1]},
 	}
 	reopenedUser := reopened[1]
 	for _, start := range []int{
@@ -230,12 +230,12 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 	}
 
 	finalImage := copyCheckpointGroupDirectory(t, crashImage)
-	finalCollections, finalLog, finalGroup, finalFiles := openTailCheckpointGroupCopy(
+	finalTables, finalLog, finalGroup, finalFiles := openTailCheckpointGroupCopy(
 		t, finalImage, options,
 	)
 	t.Cleanup(func() {
 		_ = finalGroup.Close()
-		for _, collection := range finalCollections {
+		for _, collection := range finalTables {
 			_ = collection.Close()
 		}
 		_ = finalLog.Close()
@@ -243,13 +243,13 @@ func TestCheckpointGroupRightmostTailSplitsFoldAtOneCheckpoint(t *testing.T) {
 			_ = file.Close()
 		}
 	})
-	assertFreeSetMirror(t, finalCollections[1], "repeated tail split final reopen")
-	assertTailSplitPersistedVerify(t, finalCollections[1], 10*structuralCertificationBatchRows)
+	assertFreeSetMirror(t, finalTables[1], "repeated tail split final reopen")
+	assertTailSplitPersistedVerify(t, finalTables[1], 10*structuralCertificationBatchRows)
 }
 
 func TestCheckpointGroupTailSplitAbortedMemberBatchPublishesNothing(t *testing.T) {
 	_, members, group := newTailSplitFixture(t, 4096)
-	user := members[1].Collection
+	user := members[1].Table
 	if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
 		t.Fatalf("seed rows: %v", err)
 	}
@@ -267,7 +267,7 @@ func TestCheckpointGroupTailSplitAbortedMemberBatchPublishesNothing(t *testing.T
 	beforeGroup := group.Stats()
 	beforeGeneration := user.Generation()
 	beforeRouteCount := user.primaryRouter.Load().Len()
-	system := members[0].Collection
+	system := members[0].Table
 	beforeUserDirty := user.cache.Stats().DirtyBytes
 	beforeSystemDirty := system.cache.Stats().DirtyBytes
 	beforeUserAdmitted := len(user.batchPrimaryAdmitted)
@@ -287,7 +287,7 @@ func TestCheckpointGroupTailSplitAbortedMemberBatchPublishesNothing(t *testing.T
 	err := group.UpdateConsecutive(
 		129, 192, members, defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			userBatch, err := batch.Collection("user")
+			userBatch, err := batch.Table("user")
 			if err != nil {
 				return err
 			}
@@ -299,7 +299,7 @@ func TestCheckpointGroupTailSplitAbortedMemberBatchPublishesNothing(t *testing.T
 					return err
 				}
 			}
-			systemBatch, err := batch.Collection("system")
+			systemBatch, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -354,14 +354,14 @@ func TestCheckpointGroupTailSplitAbortedMemberBatchPublishesNothing(t *testing.T
 			t.Fatalf("aborted user row %q visible: found=%v err=%v", key, found, readErr)
 		}
 	}
-	if _, found, readErr := members[0].Collection.AppendRaw(nil, []byte("aborted-member-row")); readErr != nil || found {
+	if _, found, readErr := members[0].Table.AppendRaw(nil, []byte("aborted-member-row")); readErr != nil || found {
 		t.Fatalf("aborted system row visible: found=%v err=%v", found, readErr)
 	}
 }
 
 func TestCheckpointGroupTailSplitPartialMemberFoldReplaysCertifiedRows(t *testing.T) {
 	dir, members, group := newTailSplitFixture(t, 4096)
-	user := members[1].Collection
+	user := members[1].Table
 	if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
 		t.Fatalf("seed rows: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestCheckpointGroupTailSplitPartialMemberFoldReplaysCertifiedRows(t *testin
 	var firstReplayRecordGeneration uint64
 	hookCalls := 0
 	recoveryJournalReplayBatchEntryHook = func(
-		collection *Collection, record storeio.RecoveryRecord, entryIndex int,
+		collection *Table, record storeio.RecoveryRecord, entryIndex int,
 	) error {
 		if collection.file.Name() != filepath.Join(replayDirectory, "user.vjc") ||
 			record.Kind != storeio.RecoveryRecordKindConditionalBatch || entryIndex != 0 ||
@@ -506,12 +506,12 @@ func TestCheckpointGroupTailSplitPartialMemberFoldReplaysCertifiedRows(t *testin
 			journalErr, closeJournalErr)
 	}
 
-	retryCollections, retryLog, retryGroup, retryFiles := openTailCheckpointGroupCopy(
+	retryTables, retryLog, retryGroup, retryFiles := openTailCheckpointGroupCopy(
 		t, interruptedImage, options,
 	)
 	t.Cleanup(func() {
 		_ = retryGroup.Close()
-		for _, collection := range retryCollections {
+		for _, collection := range retryTables {
 			_ = collection.Close()
 		}
 		_ = retryLog.Close()
@@ -520,18 +520,18 @@ func TestCheckpointGroupTailSplitPartialMemberFoldReplaysCertifiedRows(t *testin
 		}
 	})
 	for row := 0; row < 256; row++ {
-		requireTailSplitRow(t, retryCollections[1], row)
+		requireTailSplitRow(t, retryTables[1], row)
 	}
 	if err := retryGroup.Checkpoint(); err != nil {
 		t.Fatalf("complete checkpoint after interrupted certified replay: %v", err)
 	}
-	assertTailSplitPersistedVerify(t, retryCollections[1], 256)
-	assertFreeSetMirror(t, retryCollections[1], "tail split after repeated certified replay")
+	assertTailSplitPersistedVerify(t, retryTables[1], 256)
+	assertFreeSetMirror(t, retryTables[1], "tail split after repeated certified replay")
 }
 
 func TestCheckpointGroupTailSplitKeepsHeldSnapshotAndCurrentRange(t *testing.T) {
 	dir, members, group := newTailSplitFixture(t, 4096)
-	user := members[1].Collection
+	user := members[1].Table
 	if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
 		t.Fatalf("seed rows: %v", err)
 	}
@@ -675,7 +675,7 @@ func TestCheckpointGroupTailSplitKeepsHeldSnapshotAndCurrentRange(t *testing.T) 
 
 func TestCheckpointGroupTailEarlierDescendantUpdateUsesPressureFallback(t *testing.T) {
 	_, members, group := newTailSplitFixture(t, 4096)
-	user := members[1].Collection
+	user := members[1].Table
 	if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
 		t.Fatalf("seed rows: %v", err)
 	}
@@ -718,7 +718,7 @@ func TestCheckpointGroupTailEarlierDescendantUpdateUsesPressureFallback(t *testi
 	err := group.UpdateConsecutive(
 		193, 193, members[1:], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("user")
+			write, err := batch.Table("user")
 			if err != nil {
 				return err
 			}
@@ -754,7 +754,7 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 	options.InlineValueBytes = 64 << 10
 	options.MaxDocumentBytes = 64 << 10
 	dir := t.TempDir()
-	system := openTxnNamedCollection(t, dir, "system", options)
+	system := openTxnNamedTable(t, dir, "system", options)
 	userFile, err := os.OpenFile(
 		filepath.Join(dir, "user.vjc"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600,
 	)
@@ -779,7 +779,7 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 		t.Fatalf("open bulk-seeded user: %v", err)
 	}
 	t.Cleanup(func() { _ = user.Close() })
-	members := []NamedCollection{system, {Name: "user", Collection: user}}
+	members := []NamedTable{system, {Name: "user", Table: user}}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
 		t.Fatalf("NewTxnLog: %v", err)
@@ -801,7 +801,7 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 	}
 	if err := group.Update(seedCut.Applied, members[:1], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -856,7 +856,7 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 	if err := group.UpdateConsecutive(
 		seedCut.Applied+1, seedCut.Applied+1, members[:1], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -873,7 +873,7 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 	err = group.UpdateConsecutive(
 		seedCut.Applied+2, seedCut.Applied+65, members[1:], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("user")
+			write, err := batch.Table("user")
 			if err != nil {
 				return err
 			}
@@ -931,7 +931,7 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 	options.InlineValueBytes = 64 << 10
 	options.MaxDocumentBytes = 64 << 10
 	dir := t.TempDir()
-	system := openTxnNamedCollection(t, dir, "system", options)
+	system := openTxnNamedTable(t, dir, "system", options)
 	userFile, err := os.OpenFile(
 		filepath.Join(dir, "user.vjc"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600,
 	)
@@ -956,7 +956,7 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 		t.Fatalf("open bulk-seeded user: %v", err)
 	}
 	t.Cleanup(func() { _ = user.Close() })
-	members := []NamedCollection{system, {Name: "user", Collection: user}}
+	members := []NamedTable{system, {Name: "user", Table: user}}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
 		t.Fatalf("NewTxnLog: %v", err)
@@ -978,7 +978,7 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 	}
 	if err := group.Update(seedCut.Applied, members[:1], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -995,7 +995,7 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 	if err := group.UpdateConsecutive(
 		seedCut.Applied+1, seedCut.Applied+1, members[:1], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -1014,7 +1014,7 @@ func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *te
 	err = group.UpdateConsecutive(
 		seedCut.Applied+2, seedCut.Applied+65, members[1:], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("user")
+			write, err := batch.Table("user")
 			if err != nil {
 				return err
 			}
@@ -1060,7 +1060,7 @@ func anchorPressureQualificationValue(row int) []byte {
 	)
 }
 
-func requireTailSplitRow(t testing.TB, collection *Collection, row int) {
+func requireTailSplitRow(t testing.TB, collection *Table, row int) {
 	t.Helper()
 	key := []byte(fmt.Sprintf("tail-row-%08d", row))
 	got, found, err := collection.AppendRaw(nil, key)
@@ -1069,7 +1069,7 @@ func requireTailSplitRow(t testing.TB, collection *Collection, row int) {
 	}
 }
 
-func requireNonzeroTailSplitSource(t testing.TB, collection *Collection) {
+func requireNonzeroTailSplitSource(t testing.TB, collection *Table) {
 	t.Helper()
 	lineage := collection.primaryTailSplit
 	if lineage == nil || len(lineage.leaves) < 2 {
@@ -1084,7 +1084,7 @@ func requireNonzeroTailSplitSource(t testing.TB, collection *Collection) {
 	}
 }
 
-func assertTailSplitPersistedVerify(t testing.TB, collection *Collection, documents int) {
+func assertTailSplitPersistedVerify(t testing.TB, collection *Table, documents int) {
 	t.Helper()
 	report, err := Verify(collection.file)
 	if err != nil {
@@ -1106,7 +1106,7 @@ func parseTailSplitRowKey(key []byte) (int, error) {
 
 func newTailSplitFixture(
 	t *testing.T, checkpointEvery uint64,
-) (string, []NamedCollection, *CheckpointGroup) {
+) (string, []NamedTable, *CheckpointGroup) {
 	t.Helper()
 	options := txnTestOptions()
 	options.MaxBatchDocuments = structuralCertificationBatchRows
@@ -1118,9 +1118,9 @@ func newTailSplitFixture(
 		t.Fatalf("tail split options: %v", err)
 	}
 	dir := t.TempDir()
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", options),
-		openTxnNamedCollection(t, dir, "user", options),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", options),
+		openTxnNamedTable(t, dir, "user", options),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -1163,9 +1163,9 @@ func recoverTailSplitImage(t *testing.T, image string, certified uint64) int64 {
 		t.Fatalf("crash image rows = %d, want the 64 certified rows", got)
 	}
 	assertTailSplitPersistedVerify(t, collections[1], 64)
-	members := []NamedCollection{
-		{Name: "system", Collection: collections[0]},
-		{Name: "user", Collection: collections[1]},
+	members := []NamedTable{
+		{Name: "system", Table: collections[0]},
+		{Name: "user", Table: collections[1]},
 	}
 	for _, start := range []int{64, 128, 192} {
 		if err := writeTailSplitRows(group, members[1:], "user", start); err != nil {
@@ -1191,14 +1191,14 @@ func recoverTailSplitImage(t *testing.T, image string, certified uint64) int64 {
 }
 
 func writeTailSplitRows(
-	group *CheckpointGroup, members []NamedCollection, memberName string, start int,
+	group *CheckpointGroup, members []NamedTable, memberName string, start int,
 ) error {
 	first := uint64(start + 1)
 	last := first + structuralCertificationBatchRows - 1
 	return group.UpdateConsecutive(
 		first, last, members, defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection(memberName)
+			write, err := batch.Table(memberName)
 			if err != nil {
 				return err
 			}
@@ -1217,10 +1217,10 @@ func writeTailSplitRows(
 
 func openTailCheckpointGroupCopy(
 	t *testing.T, dir string, options Options,
-) ([]*Collection, *TxnLog, *CheckpointGroup, []*os.File) {
+) ([]*Table, *TxnLog, *CheckpointGroup, []*os.File) {
 	t.Helper()
 	names := []string{"system", "user"}
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	files := make([]*os.File, len(names))
 	for index, name := range names {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
@@ -1233,9 +1233,9 @@ func openTailCheckpointGroupCopy(
 			t.Fatalf("open copied member %q: %v", name, err)
 		}
 		files[index] = file
-		requests[index] = TransactionCollectionOpen{File: file, Options: options}
+		requests[index] = TransactionTableOpen{File: file, Options: options}
 	}
-	collections, log, group, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := OpenTablesWithCheckpointGroup(
 		dir, TxnLogOptions{}, requests, names,
 		CheckpointGroupOptions{CheckpointEvery: 4096},
 	)
@@ -1253,7 +1253,7 @@ func openTailCheckpointGroupCopyExpectError(
 ) error {
 	t.Helper()
 	names := []string{"system", "user"}
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	files := make([]*os.File, len(names))
 	for index, name := range names {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
@@ -1266,9 +1266,9 @@ func openTailCheckpointGroupCopyExpectError(
 			return err
 		}
 		files[index] = file
-		requests[index] = TransactionCollectionOpen{File: file, Options: options}
+		requests[index] = TransactionTableOpen{File: file, Options: options}
 	}
-	collections, log, group, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := OpenTablesWithCheckpointGroup(
 		dir, TxnLogOptions{}, requests, names,
 		CheckpointGroupOptions{CheckpointEvery: 4096},
 	)

@@ -138,9 +138,9 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 		},
 	}
 	limits := durable.TxnLimits{
-		MaxCollections: 16,
-		MaxDocuments:   1024,
-		MaxBytes:       384 << 20,
+		MaxTables:    16,
+		MaxDocuments: 1024,
+		MaxBytes:     384 << 20,
 	}
 	applyOpts := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 128,

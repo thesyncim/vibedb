@@ -367,7 +367,7 @@ func (r *RuntimeStoreRegistry) release(operation OperationID, store *DurableRunt
 // CollectTerminal installs a durable terminal witness before reclaiming an
 // operation directory. Once that witness exists, Acquire and direct store
 // opening fail closed, including across a crash between marker publication and
-// directory removal. Collection never runs while an operation is leased.
+// directory removal. Table never runs while an operation is leased.
 func (r *RuntimeStoreRegistry) CollectTerminal(
 	ctx context.Context,
 	operation OperationID,
@@ -425,7 +425,7 @@ func (r *RuntimeStoreRegistry) CollectTerminal(
 
 // CollectCertifiedTerminal consumes a proof already authenticated by the
 // serving control protocol. It preserves the same marker-before-removal crash
-// ordering as authority-driven collection without a shard-to-gateway RTT.
+// ordering as authority-driven table without a shard-to-gateway RTT.
 func (r *RuntimeStoreRegistry) CollectCertifiedTerminal(
 	operation OperationID, proof [sha256.Size]byte,
 ) (bool, error) {

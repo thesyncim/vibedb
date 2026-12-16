@@ -655,7 +655,7 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 		TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		RangeStart: placement.Range.Start, RangeEnd: placement.Range.End.Point, RangeEndMax: placement.Range.End.Max}
 	source.Template = devReplicaSplitTemplate{MaxSessions: apply.MaxSessions, RetryWindow: apply.RetryWindow,
-		TxnLimits: durable.TxnLimits{MaxCollections: apply.MaxCollections, MaxDocuments: apply.MaxDocuments, MaxBytes: apply.MaxBytes},
+		TxnLimits: durable.TxnLimits{MaxTables: apply.MaxTables, MaxDocuments: apply.MaxDocuments, MaxBytes: apply.MaxBytes},
 		Format:    placement.Format, ShardKeys: slices.Clone(placement.ShardKeys), TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		MaxBatchDocuments: source.SQL.UserLimits.MaxBatchDocuments, MaxBatchBytes: source.SQL.UserLimits.MaxBatchBytes}
 	for _, member := range members {
@@ -745,7 +745,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		}
 	}
 	if source.Template.MaxSessions != apply.MaxSessions || source.Template.RetryWindow != apply.RetryWindow ||
-		source.Template.TxnLimits.MaxCollections != apply.MaxCollections || source.Template.TxnLimits.MaxDocuments != apply.MaxDocuments ||
+		source.Template.TxnLimits.MaxTables != apply.MaxTables || source.Template.TxnLimits.MaxDocuments != apply.MaxDocuments ||
 		source.Template.TxnLimits.MaxBytes != apply.MaxBytes || !slices.Equal(source.Template.ShardKeys, apply.ShardKeys) ||
 		source.Template.Format != source.Placement.Format || source.Template.TupleVersion != source.Placement.TupleVersion ||
 		source.Template.MapperVersion != source.Placement.MapperVersion ||

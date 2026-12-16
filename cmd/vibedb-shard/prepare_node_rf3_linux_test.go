@@ -118,7 +118,7 @@ func prepareRF3NodeTestInput(t *testing.T) prepareRF3NodeManifest {
 			Table: "docs", CreateTable: `CREATE TABLE docs (PRIMARY KEY (id))`,
 			Authority: prepareRF3Authority{ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19},
 			WAL:       prepareRF3WAL{KeyID: input.NodeLog.KeyID, KeyMaterialPath: keySource, WrappedKey: "opaque-test-key", MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes, MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes},
-			Apply:     prepareRF3Apply{MaxSessions: 32, RetryWindow: 8, MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"}},
+			Apply:     prepareRF3Apply{MaxSessions: 32, RetryWindow: 8, MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"}},
 			Listeners: rf3ManifestListeners{Peer: "127.0.0.1:21001", Native: "127.0.0.1:22001", Snapshot: "127.0.0.1:22501", Control: "127.0.0.1:23001"},
 			TLS:       rf3ManifestTLS{PeerKeys: rf3CommandPeerKeys(credentials[0]), Certificate: credentials[0].Certificate, Key: credentials[0].Key, Roots: roots, IdentityOID: rf3CommandIdentityOID.String()}, AuthorizationPolicy: policy,
 			SplitControl: prepareRF3SplitControl{MaxRecords: 4096, MaxFileBytes: 64 << 20, MaxChildOperations: 8, StageCheckpointBytes: 32 << 20},

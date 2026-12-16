@@ -17,7 +17,7 @@ func BenchmarkCheckpointGroupApply(b *testing.B) {
 					uint64(i+1), members, defaultTxnLimits(),
 					func(transaction *DatabaseBatch) error {
 						for _, member := range members {
-							write, err := transaction.Collection(member.Name)
+							write, err := transaction.Table(member.Name)
 							if err != nil {
 								return err
 							}
@@ -51,7 +51,7 @@ func BenchmarkCheckpointGroupRetentionWitness(b *testing.B) {
 		1, members, defaultTxnLimits(),
 		func(transaction *DatabaseBatch) error {
 			for _, member := range members {
-				write, err := transaction.Collection(member.Name)
+				write, err := transaction.Table(member.Name)
 				if err != nil {
 					return err
 				}

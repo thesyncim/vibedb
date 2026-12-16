@@ -23,7 +23,7 @@ import (
 // PrimaryBulkRecord is one key/document pair borrowed by CreateFromRecords for
 // the duration of the call. The native durable bulk path validates,
 // canonicalizes, sorts, and writes these rows directly; it does not construct
-// an intermediate in-memory store.Collection.
+// an intermediate in-memory store.Table.
 type PrimaryBulkRecord struct {
 	Key   string
 	Value []byte
@@ -88,7 +88,7 @@ func createFromBorrowedRecords(
 		return 0, err
 	}
 	defer func() {
-		if unlockErr := unlockCollectionWriter(file); unlockErr != nil {
+		if unlockErr := unlockTableWriter(file); unlockErr != nil {
 			err = errors.Join(err, unlockErr)
 		}
 	}()
@@ -99,7 +99,7 @@ func createFromBorrowedRecords(
 	if info.Size() != 0 {
 		return 0, ErrNotEmpty
 	}
-	if options.Collection.Schema != nil {
+	if options.Table.Schema != nil {
 		return 0, fmt.Errorf(
 			"%w: schemas are not available in CreateFromRecords",
 			ErrPrimaryCutoverUnsupported,
@@ -156,21 +156,21 @@ func createFromBorrowedRecords(
 
 // CreateFromPrimary writes one immutable ordered primary graph and publishes it
 // through StateRoot.PrimaryRoot. The
-// resulting collection supports point reads, snapshots, and serialized
+// resulting table supports point reads, snapshots, and serialized
 // Put/Delete through the ordered-primary COW path.
 //
 // Exact indexes are built as posting tiles beside the ordered primary. Every
 // document is canonicalized once and every leaf uses the compact stripe
 // grammar. Schemas and overflow values are not implemented by this entry;
-// create an empty collection with Create and load it through Put when required.
+// create an empty table with Create and load it through Put when required.
 func CreateFromPrimary(
-	collection *store.Collection,
+	collection *store.Table,
 	file *os.File,
 	options Options,
 ) (fileEnd int64, err error) {
 	if collection == nil || file == nil {
 		return 0, fmt.Errorf(
-			"vibedb: CreateFromPrimary requires non-nil collection and file",
+			"vibedb: CreateFromPrimary requires non-nil table and file",
 		)
 	}
 	releaseNamespace, err := acquireCheckpointGroupGenericNamespace(file)
@@ -182,7 +182,7 @@ func CreateFromPrimary(
 		return 0, err
 	}
 	defer func() {
-		if unlockErr := unlockCollectionWriter(file); unlockErr != nil {
+		if unlockErr := unlockTableWriter(file); unlockErr != nil {
 			err = errors.Join(err, unlockErr)
 		}
 	}()
@@ -193,7 +193,7 @@ func CreateFromPrimary(
 	if info.Size() != 0 {
 		return 0, ErrNotEmpty
 	}
-	if options.Collection.Schema != nil {
+	if options.Table.Schema != nil {
 		return 0, fmt.Errorf(
 			"%w: schemas are not available in CreateFromPrimary",
 			ErrPrimaryCutoverUnsupported,
@@ -267,7 +267,7 @@ func createFromPrimaryGraphRecords(
 	// Canonicalize every document once, up front, so the leaf encoder, exact
 	// index term derivation, and every later read observe exactly one spelling.
 	if err := canonicalizePrimaryBulkRecords(
-		records, normalized.Collection.IndexOptions,
+		records, normalized.Table.IndexOptions,
 		normalized.MaxDocumentBytes, normalized.InlineValueBytes,
 	); err != nil {
 		return 0, err
@@ -413,7 +413,7 @@ func createFromPrimaryGraphRecords(
 		IndexCount:       uint32(len(normalized.indexes)),
 		IndexCatalogHash: normalized.indexCatalogHash,
 		IndexMaxDepth: uint32(max(
-			normalized.Collection.IndexOptions.MaxDepth, 0,
+			normalized.Table.IndexOptions.MaxDepth, 0,
 		)),
 		MaxKeyBytes:           uint32(normalized.MaxKeyBytes),
 		InlineValueBytes:      uint32(normalized.InlineValueBytes),
@@ -422,8 +422,8 @@ func createFromPrimaryGraphRecords(
 		PrimaryRoot:           primaryRoot,
 		ExactIndexRoot:        exactIndexRoot,
 	}
-	root.Options = fileStoreCollectionOptionFlags(
-		normalized.Collection, len(normalized.SkipIndexes) != 0,
+	root.Options = fileStoreTableOptionFlags(
+		normalized.Table, len(normalized.SkipIndexes) != 0,
 		len(normalized.tinIndexes) != 0, normalized.OpaqueValues,
 	)
 	if normalized.MaterializationDamageGranule != 0 {
@@ -659,7 +659,7 @@ func sortPrimaryBulkRecords(records []storeio.PrimaryGraphRecord) error {
 
 // primaryBulkStoreID makes an immutable primary build reproducible. The
 // identity covers every byte that affects the ordered graph plus the durable
-// collection policy recorded in StateRoot. Operational read/cache/queue
+// table policy recorded in StateRoot. Operational read/cache/queue
 // options deliberately do not perturb the file image.
 func primaryBulkStoreID(
 	records []storeio.PrimaryGraphRecord,
@@ -676,12 +676,12 @@ func primaryBulkStoreID(
 	writeUint64(uint64(options.MaxPageSize))
 	writeUint64(uint64(options.MaterializationDamageGranule))
 	writeUint64(options.PhysicalCapacityBytes)
-	writeUint64(uint64(max(options.Collection.IndexOptions.MaxDepth, 0)))
+	writeUint64(uint64(max(options.Table.IndexOptions.MaxDepth, 0)))
 	writeUint64(uint64(options.MaxKeyBytes))
 	writeUint64(uint64(options.InlineValueBytes))
 	writeUint64(uint64(options.MaxDocumentBytes))
-	writeUint64(uint64(fileStoreCollectionOptionFlags(
-		options.Collection, len(options.SkipIndexes) != 0,
+	writeUint64(uint64(fileStoreTableOptionFlags(
+		options.Table, len(options.SkipIndexes) != 0,
 		len(options.tinIndexes) != 0, options.OpaqueValues,
 	)))
 	// The canonical index catalog is part of the immutable file image: a build

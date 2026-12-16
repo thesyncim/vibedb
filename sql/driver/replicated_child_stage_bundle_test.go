@@ -450,8 +450,8 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	core.mu.RLock()
 	members, membersErr := replicatedApplyCheckpointMembers(childBase, core)
 	group := core.checkpointGroup
-	baseCollection := core.tables["docs"].collection
-	indexCollection := core.tables["email_claims"].collection
+	baseTable := core.tables["docs"].collection
+	indexTable := core.tables["email_claims"].collection
 	core.mu.RUnlock()
 	if membersErr != nil || group == nil || len(members) != 3 || !group.Owns(members) {
 		t.Fatalf("bundle child checkpoint group members=%d err=%v", len(members), membersErr)
@@ -472,18 +472,18 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 		t.Fatal(err)
 	}
 	for _, row := range rows {
-		value, found, err := baseCollection.AppendRaw(nil, row.baseKey)
+		value, found, err := baseTable.AppendRaw(nil, row.baseKey)
 		if err != nil || found != row.baseChild || found && !bytes.Equal(value, row.document) {
 			t.Fatalf("child base row %s found=%v want=%v err=%v", row.document, found, row.baseChild, err)
 		}
-		value, found, err = indexCollection.AppendRaw(nil, row.indexKey)
+		value, found, err = indexTable.AppendRaw(nil, row.indexKey)
 		if err != nil || found != row.indexChild || found && !bytes.Equal(value, row.locator) {
 			t.Fatalf("child index row for %s found=%v want=%v err=%v", row.document, found, row.indexChild, err)
 		}
 	}
-	if baseCollection.Len() != wantBase || indexCollection.Len() != wantIndex {
+	if baseTable.Len() != wantBase || indexTable.Len() != wantIndex {
 		t.Fatalf("child relation sizes = %d/%d, want %d/%d",
-			baseCollection.Len(), indexCollection.Len(), wantBase, wantIndex)
+			baseTable.Len(), indexTable.Len(), wantBase, wantIndex)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

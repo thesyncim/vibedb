@@ -13,7 +13,7 @@ import (
 func windowStatementDatabase(t testing.TB) *store.Database {
 	t.Helper()
 	database := &store.Database{}
-	collection, err := database.CreateCollection("events", store.Options{ChunkDocuments: 2})
+	collection, err := database.CreateTable("events", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,9 +285,9 @@ func TestSQLWindowRangeRejectsNonnumericOrderWithoutRows(t *testing.T) {
 
 func TestSQLWindowRangeOffsetsTreatNullAndMissingAsPeers(t *testing.T) {
 	database := windowStatementDatabase(t)
-	collection, ok := database.Collection("events")
+	collection, ok := database.Table("events")
 	if !ok {
-		t.Fatal("events collection is missing")
+		t.Fatal("events table is missing")
 	}
 	for key, document := range map[string]string{
 		"event-null":    `{"id":"n","team":"z","score":null,"value":100}`,

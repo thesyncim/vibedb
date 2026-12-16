@@ -24,7 +24,7 @@ func testScalarIndex(t testing.TB, src string) vibejson.Index {
 }
 
 func TestStoreExactCompoundIndexLifecycle(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
 	for _, row := range []struct{ key, doc string }{
 		{"a", `{"tenant":"acme","status":"active","n":1}`},
 		{"b", `{"tenant":"acme","status":"idle","n":1.0}`},
@@ -89,7 +89,7 @@ func TestStoreExactCompoundIndexLifecycle(t *testing.T) {
 }
 
 func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2}}
+	collection := &Table{Options: Options{ChunkDocuments: 2}}
 	for _, row := range []struct{ key, doc string }{
 		{"a", `{"tenant":"acme","status":"active"}`},
 		{"b", `{"tenant":"acme","status":"idle"}`},
@@ -181,11 +181,11 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 	}
 }
 
-// TestStoreBuilderCollectionIndexesThroughCreateIndex pins the one index door a
-// bulk-built collection has: CreateIndex plus BackfillIndex after Build. The
+// TestStoreBuilderTableIndexesThroughCreateIndex pins the one index door a
+// bulk-built table has: CreateIndex plus BackfillIndex after Build. The
 // public declaration API is the only entry point; bulk-built chunks must
 // backfill and deduplicate exactly like Put-built ones.
-func TestStoreBuilderCollectionIndexesThroughCreateIndex(t *testing.T) {
+func TestStoreBuilderTableIndexesThroughCreateIndex(t *testing.T) {
 	builder, err := NewBuilder(Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestStoreBuilderCollectionIndexesThroughCreateIndex(t *testing.T) {
 }
 
 func TestStoreExactIndexNestedFields(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2, ShapeTapes: true, ValueDict: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 2, ShapeTapes: true, ValueDict: true}}
 	docs := []string{
 		`{"profile":{"geo":{"country":"PT"},"a/b":{"~tag":"blue"}},"items":[{"sku":"A"}]}`,
 		`{"profile":{"geo":{"country":"US"},"a/b":{"~tag":"blue"}},"items":[{"sku":"B"}]}`,
@@ -281,7 +281,7 @@ func TestStoreExactIndexNestedFields(t *testing.T) {
 func TestStoreExactIndexMutationDifferential(t *testing.T) {
 	for _, chunkDocuments := range []int{1, 3, 8, 64} {
 		t.Run(fmt.Sprintf("chunk=%d", chunkDocuments), func(t *testing.T) {
-			collection := &Collection{Options: Options{ChunkDocuments: chunkDocuments, ShapeTapes: true}}
+			collection := &Table{Options: Options{ChunkDocuments: chunkDocuments, ShapeTapes: true}}
 			for i := range 97 {
 				doc := fmt.Sprintf(`{"tenant":"t%d","profile":{"bucket":%d},"seq":%d}`, i%7, i%11, i)
 				if _, err := collection.Put(fmt.Sprintf("k%03d", i), []byte(doc)); err != nil {
@@ -298,7 +298,7 @@ func TestStoreExactIndexMutationDifferential(t *testing.T) {
 				t.Fatal(err)
 			}
 			snap26, _ := collection.Snapshot()
-			checkCollectionExactIndexDifferential(t, snap26, info.Name)
+			checkTableExactIndexDifferential(t, snap26, info.Name)
 			if info, err = collection.BackfillIndex(info.Name, 0); err != nil || info.State != IndexReady {
 				t.Fatalf("complete backfill = (%+v,%v)", info, err)
 			}
@@ -313,18 +313,18 @@ func TestStoreExactIndexMutationDifferential(t *testing.T) {
 				}
 				if step%17 == 0 {
 					snap25, _ := collection.Snapshot()
-					checkCollectionExactIndexDifferential(t, snap25, info.Name)
-					checkCollectionExactIndexDifferential(t, retained, info.Name)
+					checkTableExactIndexDifferential(t, snap25, info.Name)
+					checkTableExactIndexDifferential(t, retained, info.Name)
 				}
 			}
 			snap24, _ := collection.Snapshot()
-			checkCollectionExactIndexDifferential(t, snap24, info.Name)
-			checkCollectionExactIndexDifferential(t, retained, info.Name)
+			checkTableExactIndexDifferential(t, snap24, info.Name)
+			checkTableExactIndexDifferential(t, retained, info.Name)
 		})
 	}
 }
 
-func checkCollectionExactIndexDifferential(t testing.TB, snapshot Snapshot, name string) {
+func checkTableExactIndexDifferential(t testing.TB, snapshot Snapshot, name string) {
 	t.Helper()
 	tenantPath := vibejson.MustCompilePointer("/tenant")
 	bucketPath := vibejson.MustCompilePointer("/profile/bucket")
@@ -354,7 +354,7 @@ func checkCollectionExactIndexDifferential(t testing.TB, snapshot Snapshot, name
 }
 
 func TestStoreExactIndexScalarSemantics(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 1}}
+	collection := &Table{Options: Options{ChunkDocuments: 1}}
 	docs := []string{
 		`{"v":1}`,
 		`{"v":1.0}`,
@@ -402,7 +402,7 @@ func TestStoreExactIndexScalarSemantics(t *testing.T) {
 }
 
 func TestStoreIndexCandidateMasksAreSoundSuperset(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 1}}
+	collection := &Table{Options: Options{ChunkDocuments: 1}}
 	for i, doc := range []string{
 		`{"v":1e100000}`,
 		`{"v":2e100000}`,
@@ -432,7 +432,7 @@ func TestStoreIndexCandidateMasksAreSoundSuperset(t *testing.T) {
 }
 
 func TestStoreExactIndexDefinitionErrors(t *testing.T) {
-	collection := new(Collection)
+	collection := new(Table)
 	for _, def := range []IndexDefinition{
 		{},
 		{Name: "x"},
@@ -795,7 +795,7 @@ func TestStoreIndexPostingBulkBuild(t *testing.T) {
 }
 
 func TestStoreExactIndexSteadyLookupAllocs(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 	for i := range 64 {
 		doc := []byte(`{"tenant":"acme","bucket":3}`)
 		if _, err := collection.Put(string(rune(i+1)), doc); err != nil {
@@ -844,7 +844,7 @@ func TestStoreExactIndexSteadyLookupAllocs(t *testing.T) {
 }
 
 func TestStoreExactIndexStats(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2}}
+	collection := &Table{Options: Options{ChunkDocuments: 2}}
 	for i := range 10 {
 		doc := fmt.Sprintf(`{"v":%d}`, i&1)
 		if _, err := collection.Put(fmt.Sprint(i), []byte(doc)); err != nil {

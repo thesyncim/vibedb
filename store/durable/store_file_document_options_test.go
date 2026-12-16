@@ -8,7 +8,7 @@ import (
 	"github.com/thesyncim/vibejson/document"
 )
 
-func TestFileStorePutHonorsCollectionMaxDepth(t *testing.T) {
+func TestFileStorePutHonorsTableMaxDepth(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		durability DurabilityMode
@@ -22,7 +22,7 @@ func TestFileStorePutHonorsCollectionMaxDepth(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			options := testFileStoreOptions()
 			options.Durability = test.durability
-			options.Collection.IndexOptions = document.IndexOptions{MaxDepth: 1}
+			options.Table.IndexOptions = document.IndexOptions{MaxDepth: 1}
 			if test.withSchema {
 				schema, err := store.CompileSchema(store.SchemaDefinition{
 					Root: store.SchemaAny,
@@ -30,7 +30,7 @@ func TestFileStorePutHonorsCollectionMaxDepth(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				options.Collection.Schema = schema
+				options.Table.Schema = schema
 			}
 			file, err := os.CreateTemp(t.TempDir(), "max-depth-*")
 			if err != nil {
@@ -61,7 +61,7 @@ func TestFileStorePutHonorsCollectionMaxDepth(t *testing.T) {
 			}
 			generation := collection.Generation()
 			if _, err := collection.Put([]byte("invalid"), []byte(`[[]]`)); err == nil {
-				t.Fatal("Put accepted a document beyond Collection.IndexOptions.MaxDepth")
+				t.Fatal("Put accepted a document beyond Table.IndexOptions.MaxDepth")
 			}
 			if got := collection.Generation(); got != generation {
 				t.Fatalf("rejected Put changed generation from %d to %d", generation, got)
@@ -88,7 +88,7 @@ func TestCreateFromPrimaryHonorsDestinationMaxDepthBeforeWriting(t *testing.T) {
 	defer file.Close()
 
 	options := testFileStoreOptions()
-	options.Collection.IndexOptions = document.IndexOptions{MaxDepth: 1}
+	options.Table.IndexOptions = document.IndexOptions{MaxDepth: 1}
 	if _, err := CreateFromPrimary(source, file, options); err == nil {
 		t.Fatal("CreateFromPrimary accepted a document beyond destination MaxDepth")
 	}

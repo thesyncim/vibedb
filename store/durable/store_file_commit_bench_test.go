@@ -8,12 +8,12 @@ import (
 	"time"
 )
 
-// runCollectionWriters drives exactly writers concurrent Put loops over b.N
+// runTableWriters drives exactly writers concurrent Put loops over b.N
 // operations. It does not use RunParallel, because SetParallelism multiplies by
 // GOMAXPROCS and so cannot express the one case the durability trade turns on:
 // a single serialized writer, which never has a second generation queued to
 // group with and therefore pays any coalescing window as pure added latency.
-func runCollectionWriters(b *testing.B, collection *Collection, writers int) {
+func runTableWriters(b *testing.B, collection *Table, writers int) {
 	b.Helper()
 	var next atomic.Int64
 	var group sync.WaitGroup
@@ -71,11 +71,11 @@ func BenchmarkFileStoreCommitGrouping(b *testing.B) {
 					options.QueueSlots = k.queue
 					options.GroupLimit = k.group
 					options.CommitCoalesce = k.coalesce
-					collection, done := openBenchCollection(b, options)
+					collection, done := openBenchTable(b, options)
 					defer done()
 					base := collection.Stats()
 					b.ResetTimer()
-					runCollectionWriters(b, collection, writers)
+					runTableWriters(b, collection, writers)
 					b.StopTimer()
 					if err := collection.Flush(); err != nil {
 						b.Fatal(err)

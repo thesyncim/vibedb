@@ -20,7 +20,7 @@ func TestStatementRunIntermediateIntoExactSharedBoundary(t *testing.T) {
 	probeExec.Options.ResultBytes = -1
 	probeExec.Options.IntermediateBytes = -1
 	probeCursor, retained, err := probe.RunIntermediateInto(
-		&probeExec, FromDatabase(catalog, probe.Collection()), nil,
+		&probeExec, FromDatabase(catalog, probe.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestStatementRunIntermediateIntoExactSharedBoundary(t *testing.T) {
 	rejectedExec.Options.ResultBytes = -1
 	rejectedExec.Options.IntermediateBytes = retained - 1
 	_, charged, err := rejected.RunIntermediateInto(
-		&rejectedExec, FromDatabase(catalog, rejected.Collection()), nil,
+		&rejectedExec, FromDatabase(catalog, rejected.Table()), nil,
 	)
 	var intermediate *IntermediateBudgetError
 	if charged != 0 || !errors.As(err, &intermediate) ||
@@ -87,7 +87,7 @@ func TestStatementRunIntermediateIntoExactSharedBoundary(t *testing.T) {
 
 	rejectedExec.Options.IntermediateBytes = retained
 	cursor, charged, err := rejected.RunIntermediateInto(
-		&rejectedExec, FromDatabase(catalog, rejected.Collection()), nil,
+		&rejectedExec, FromDatabase(catalog, rejected.Table()), nil,
 	)
 	if err != nil || charged != retained || consumeIntermediateCursor(&cursor) != 3 {
 		t.Fatalf("exact boundary = charge %d, rows %d, error %v",
@@ -120,7 +120,7 @@ func TestStatementRunIntermediateIntoPreservesStricterResultLimits(t *testing.T)
 			probeExec.Options.ResultBytes = -1
 			probeExec.Options.IntermediateBytes = -1
 			_, retainedRequired, err := probe.RunIntermediateInto(
-				&probeExec, FromDatabase(catalog, probe.Collection()), nil,
+				&probeExec, FromDatabase(catalog, probe.Table()), nil,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -142,7 +142,7 @@ func TestStatementRunIntermediateIntoPreservesStricterResultLimits(t *testing.T)
 			exactExec.Options.ResultBytes = resultRequired
 			exactExec.Options.IntermediateBytes = retainedRequired
 			exactCursor, exactRetained, err := exact.RunIntermediateInto(
-				&exactExec, FromDatabase(catalog, exact.Collection()), nil,
+				&exactExec, FromDatabase(catalog, exact.Table()), nil,
 			)
 			if err != nil || exactRetained != retainedRequired ||
 				consumeIntermediateCursor(&exactCursor) != 3 {
@@ -189,7 +189,7 @@ func TestStatementRunIntermediateIntoPreservesStricterResultLimits(t *testing.T)
 					exec.Options.ResultBytes = test.resultBytes
 					exec.Options.IntermediateBytes = test.intermediate
 					_, retained, err := statement.RunIntermediateInto(
-						&exec, FromDatabase(catalog, statement.Collection()), nil,
+						&exec, FromDatabase(catalog, statement.Table()), nil,
 					)
 					if retained != 0 || exec.Result.RowCount != 0 ||
 						exec.Result.RetainedBytes() != 0 {
@@ -224,7 +224,7 @@ func TestStatementRunIntermediateIntoPreservesStricterResultLimits(t *testing.T)
 			exec.Options.ResultBytes = -1
 			exec.Options.IntermediateBytes = -1
 			_, retained, err := statement.RunIntermediateInto(
-				&exec, FromDatabase(catalog, statement.Collection()), nil,
+				&exec, FromDatabase(catalog, statement.Table()), nil,
 			)
 			var rowLimit *ResultBudgetError
 			if retained != 0 || !errors.As(err, &rowLimit) ||
@@ -251,7 +251,7 @@ func TestStatementRunIntermediateIntoRetainsEveryRootPipeline(t *testing.T) {
 				`SELECT id FROM customers ORDER BY id` +
 				`) SELECT id, id, id FROM c ORDER BY id`,
 			src: func(statement *Statement) Source {
-				return FromDatabase(catalog, statement.Collection())
+				return FromDatabase(catalog, statement.Table())
 			},
 			wantSpool: true,
 		},
@@ -260,7 +260,7 @@ func TestStatementRunIntermediateIntoRetainsEveryRootPipeline(t *testing.T) {
 			sql: `SELECT a.k, a.label, b.label, a.label, b.label ` +
 				`FROM a FULL JOIN b USING (k) ORDER BY a.k, a.label, b.label`,
 			src: func(statement *Statement) Source {
-				return FromDatabase(joinDatabase.Snapshot(), statement.Collection())
+				return FromDatabase(joinDatabase.Snapshot(), statement.Table())
 			},
 			wantSpool: true,
 		},
@@ -270,7 +270,7 @@ func TestStatementRunIntermediateIntoRetainsEveryRootPipeline(t *testing.T) {
 				`ROW_NUMBER() OVER (PARTITION BY team ORDER BY score) AS n ` +
 				`FROM events ORDER BY id`,
 			src: func(statement *Statement) Source {
-				return FromDatabase(windowDatabase.Snapshot(), statement.Collection())
+				return FromDatabase(windowDatabase.Snapshot(), statement.Table())
 			},
 			wantSpool: true,
 		},
@@ -279,7 +279,7 @@ func TestStatementRunIntermediateIntoRetainsEveryRootPipeline(t *testing.T) {
 			sql: `(SELECT id FROM customers) UNION ALL ` +
 				`(SELECT id FROM customers) ORDER BY id`,
 			src: func(statement *Statement) Source {
-				return FromDatabase(catalog, statement.Collection())
+				return FromDatabase(catalog, statement.Table())
 			},
 		},
 	}
@@ -334,7 +334,7 @@ func TestStatementRunIntermediateIntoCancellationIsAtomicAndReusable(t *testing.
 	exec.Options.IntermediateBytes = -1
 
 	stale, wantRetained, err := statement.RunIntermediateInto(
-		&exec, FromDatabase(catalog, statement.Collection()), nil,
+		&exec, FromDatabase(catalog, statement.Table()), nil,
 	)
 	if err != nil || !stale.Next() || wantRetained <= 0 {
 		t.Fatalf("warm run = retained %d, row %d, error %v",
@@ -344,7 +344,7 @@ func TestStatementRunIntermediateIntoCancellationIsAtomicAndReusable(t *testing.
 	cancel.Cancel()
 	exec.Options.Cancel = &cancel
 	_, retained, err := statement.RunIntermediateInto(
-		&exec, FromDatabase(catalog, statement.Collection()), nil,
+		&exec, FromDatabase(catalog, statement.Table()), nil,
 	)
 	if retained != 0 || !errors.Is(err, ErrCanceled) || stale.Next() {
 		t.Fatalf("canceled run = retained %d, stale %t, error %v",
@@ -361,7 +361,7 @@ func TestStatementRunIntermediateIntoCancellationIsAtomicAndReusable(t *testing.
 
 	cancel.Reset()
 	cursor, retained, err := statement.RunIntermediateInto(
-		&exec, FromDatabase(catalog, statement.Collection()), nil,
+		&exec, FromDatabase(catalog, statement.Table()), nil,
 	)
 	if err != nil || retained != wantRetained ||
 		consumeIntermediateCursor(&cursor) != 3 {
@@ -396,7 +396,7 @@ func TestStatementRunIntermediateIntoWarmPathsAllocateZero(t *testing.T) {
 			exec.Options.ResultRows = -1
 			exec.Options.ResultBytes = -1
 			exec.Options.IntermediateBytes = -1
-			source := FromDatabase(catalog, statement.Collection())
+			source := FromDatabase(catalog, statement.Table())
 			ordinary := func() {
 				cursor, runErr := statement.RunInto(&exec, source, nil)
 				if runErr != nil {
@@ -445,7 +445,7 @@ func BenchmarkStatementRootIntermediateAdmission(b *testing.B) {
 	exec.Options.ResultRows = -1
 	exec.Options.ResultBytes = -1
 	exec.Options.IntermediateBytes = -1
-	source := FromDatabase(catalog, statement.Collection())
+	source := FromDatabase(catalog, statement.Table())
 
 	b.Run("ordinary_RunInto", func(b *testing.B) {
 		cursor, err := statement.RunInto(&exec, source, nil)

@@ -59,7 +59,7 @@ func TestSnapshotArtifactCursorRoundTripAndResume(t *testing.T) {
 	}
 	gotPrefix, wantPrefix := decoded.PrefixManifest(), cursor.PrefixManifest()
 	if !equalState(gotPrefix.State, wantPrefix.State) ||
-		!bytes.Equal(gotPrefix.UserCollection, wantPrefix.UserCollection) ||
+		!bytes.Equal(gotPrefix.UserTable, wantPrefix.UserTable) ||
 		gotPrefix.TargetChunkBytes != wantPrefix.TargetChunkBytes ||
 		gotPrefix.Chunks != wantPrefix.Chunks ||
 		gotPrefix.SystemRows != wantPrefix.SystemRows ||
@@ -173,10 +173,10 @@ func TestSnapshotArtifactCursorRejectsDestinationAlias(t *testing.T) {
 	dst := make([]byte, 4, 4+len(encoded))
 	copy(dst, "safe")
 	writable := dst[:cap(dst)][len(dst):]
-	copy(writable, cursor.manifest.UserCollection)
+	copy(writable, cursor.manifest.UserTable)
 	alias := *cursor
 	alias.manifest = cursor.manifest
-	alias.manifest.UserCollection = writable[:len(cursor.manifest.UserCollection)]
+	alias.manifest.UserTable = writable[:len(cursor.manifest.UserTable)]
 	before := bytes.Clone(dst)
 	got, err := AppendSnapshotArtifactCursor(dst, &alias)
 	if !errors.Is(err, ErrCodecAlias) || !bytes.Equal(got, before) {

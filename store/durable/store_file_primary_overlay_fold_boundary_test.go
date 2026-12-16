@@ -20,12 +20,12 @@ func TestPrimaryOverlayFoldHidesRecordsAnEarlierFoldConsumed(t *testing.T) {
 		t.Run(fmt.Sprintf("first-%d-second-%d", sizes[0], sizes[1]), func(t *testing.T) {
 			_, members, _, group := newCheckpointGroupTestStore(t, 1024)
 			member := members[1:]
-			collection := member[0].Collection
+			collection := member[0].Table
 			document := func(n, padding int) string {
 				return fmt.Sprintf(`{"n":%d,"p":"%s"}`, n, strings.Repeat("x", padding))
 			}
 			overlayAbsorbTestUpdate(t, group, 1, member, []string{"k"}, []string{document(1, sizes[0])})
-			held, err := SnapshotCollections(member)
+			held, err := SnapshotTables(member)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -36,7 +36,7 @@ func TestPrimaryOverlayFoldHidesRecordsAnEarlierFoldConsumed(t *testing.T) {
 				t.Fatalf("after the delete: k = %.24q", got)
 			}
 			var transient DatabaseSnapshot
-			if err := SnapshotCollectionsInto(&transient, member); err != nil {
+			if err := SnapshotTablesInto(&transient, member); err != nil {
 				t.Fatal(err)
 			}
 			if err := transient.Close(); err != nil {

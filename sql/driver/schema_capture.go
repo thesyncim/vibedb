@@ -12,12 +12,12 @@ import (
 // restoreSchemaCaptureLocked runs only during apply-claim construction, before
 // serving or Raft replay can advance beyond an unfinished local build stream.
 func (a *ReplicatedApply) restoreSchemaCaptureLocked() error {
-	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureCollection == nil || a.database.replicatedCaptureCollection.Len() == 0 {
+	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureTable == nil || a.database.replicatedCaptureTable.Len() == 0 {
 		return nil
 	}
-	target := replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureCollectionName, Collection: a.database.replicatedCaptureCollection}
+	target := replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureTableName, Table: a.database.replicatedCaptureTable}
 	var key [8]byte
-	raw, found, err := target.Collection.AppendRaw(nil, key[:])
+	raw, found, err := target.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		return errors.Join(err, schemachange.ErrCapture)
 	}
@@ -89,13 +89,13 @@ func (a *ReplicatedApply) BeginReplicatedSchemaCapture(ctx context.Context, oper
 	if a.machine.ActiveTransitionCapture() != nil {
 		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
 	}
-	captureCollection, err := a.database.ensureReplicatedCaptureStorageLocked()
+	captureTable, err := a.database.ensureReplicatedCaptureStorageLocked()
 	if err != nil {
 		return schemachange.CaptureDescriptor{}, err
 	}
 	if err := a.machine.AttachTransitionCaptureTarget(replicatedstate.TransitionCaptureTarget{
-		Name:       replicatedstate.TransitionCaptureCollectionName,
-		Collection: captureCollection,
+		Name:  replicatedstate.TransitionCaptureTableName,
+		Table: captureTable,
 	}); err != nil {
 		return schemachange.CaptureDescriptor{}, err
 	}
@@ -104,7 +104,7 @@ func (a *ReplicatedApply) BeginReplicatedSchemaCapture(ctx context.Context, oper
 	if err := a.machine.DrainRetiredCaptureBacklog(); err != nil {
 		return schemachange.CaptureDescriptor{}, err
 	}
-	if captureCollection.Len() != 0 {
+	if captureTable.Len() != 0 {
 		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
 	}
 	fence, err := a.machine.SnapshotAuthorizationFence()
@@ -115,7 +115,7 @@ func (a *ReplicatedApply) BeginReplicatedSchemaCapture(ctx context.Context, oper
 		BindingDigest: replicatedstate.SplitCaptureBindingDigest(fence.Binding), ManifestDigest: fence.RelationManifestDigest,
 		SchemaGeneration: fence.Binding.SchemaGeneration, MaxRecords: maxRecords, MaxBytes: maxBytes}
 	capture, err := schemachange.NewSourceCapture(config, replicatedstate.TransitionCaptureTarget{
-		Name: replicatedstate.TransitionCaptureCollectionName, Collection: captureCollection,
+		Name: replicatedstate.TransitionCaptureTableName, Table: captureTable,
 	})
 	if err != nil {
 		return schemachange.CaptureDescriptor{}, err

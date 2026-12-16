@@ -11,7 +11,7 @@ import (
 )
 
 func checkpointGroupSeedImagesForTest(
-	members []NamedCollection,
+	members []NamedTable,
 	seedMember string,
 ) []CheckpointGroupSeedImage {
 	images := make([]CheckpointGroupSeedImage, 0, len(members)-1)
@@ -20,8 +20,8 @@ func checkpointGroupSeedImagesForTest(
 			continue
 		}
 		images = append(images, CheckpointGroupSeedImage{
-			Collection: member.Collection,
-			Generation: member.Collection.Generation(),
+			Table:      member.Table,
+			Generation: member.Table.Generation(),
 		})
 	}
 	return images
@@ -29,14 +29,14 @@ func checkpointGroupSeedImagesForTest(
 
 func TestCheckpointGroupSeedCertifiesImportedStateAndReopens(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-	if _, err := members[1].Collection.Put(
+	if _, err := members[1].Table.Put(
 		[]byte("row"), []byte(`{"value":"staged"}`),
 	); err != nil {
 		t.Fatal(err)
 	}
 	// NewSeededCheckpointGroup must fold this ordinary staging suffix exactly
 	// once before publishing the fixed certificate.
-	if members[1].Collection.journal == nil || members[1].Collection.journal.Cursor() == 0 {
+	if members[1].Table.journal == nil || members[1].Table.journal.Cursor() == 0 {
 		t.Fatal("staged fixture did not carry a journal suffix")
 	}
 	seed := CheckpointGroupSeed{
@@ -55,13 +55,13 @@ func TestCheckpointGroupSeedCertifiesImportedStateAndReopens(t *testing.T) {
 		t.Fatalf("initial seed cut = pending %v, applied %d/%d",
 			group.SeedPending(), group.AppliedIndex(), group.CheckpointAppliedIndex())
 	}
-	if members[1].Collection.journal.Cursor() != 0 {
+	if members[1].Table.journal.Cursor() != 0 {
 		t.Fatal("staged suffix was not folded before seed certificate publication")
 	}
-	if _, found, err := members[0].Collection.AppendRaw(nil, []byte("state")); err != nil || found {
+	if _, found, err := members[0].Table.AppendRaw(nil, []byte("state")); err != nil || found {
 		t.Fatalf("seed member before Seed = found %v, err %v", found, err)
 	}
-	if got, found, err := members[1].Collection.AppendRaw(nil, []byte("row")); err != nil || !found || !bytes.Equal(got, []byte(`{"value":"staged"}`)) {
+	if got, found, err := members[1].Table.AppendRaw(nil, []byte("row")); err != nil || !found || !bytes.Equal(got, []byte(`{"value":"staged"}`)) {
 		t.Fatalf("staged image = %q, found %v, err %v", got, found, err)
 	}
 	if err := group.Seed(
@@ -108,19 +108,19 @@ func TestCheckpointGroupSeedCertifiesAlreadyImportedSeedMemberImage(t *testing.T
 	seed := CheckpointGroupSeed{
 		Applied: 9, Member: "system", Envelope: []byte(`{"state":"imported"}`),
 	}
-	if _, err := members[0].Collection.Put([]byte("state"), seed.Envelope); err != nil {
+	if _, err := members[0].Table.Put([]byte("state"), seed.Envelope); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := members[0].Collection.Put([]byte("session"), []byte(`"retained"`)); err != nil {
+	if _, err := members[0].Table.Put([]byte("session"), []byte(`"retained"`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := members[1].Collection.Put([]byte("row"), []byte(`"value"`)); err != nil {
+	if _, err := members[1].Table.Put([]byte("row"), []byte(`"value"`)); err != nil {
 		t.Fatal(err)
 	}
 	seed.Images = make([]CheckpointGroupSeedImage, 0, len(members))
 	for _, member := range members {
 		seed.Images = append(seed.Images, CheckpointGroupSeedImage{
-			Collection: member.Collection, Generation: member.Collection.Generation(),
+			Table: member.Table, Generation: member.Table.Generation(),
 		})
 	}
 	group, err := NewSeededCheckpointGroup(log, members, seed, CheckpointGroupOptions{})
@@ -147,12 +147,12 @@ func TestCheckpointGroupSeedCertifiesAlreadyImportedSeedMemberImage(t *testing.T
 
 func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-	if _, err := members[1].Collection.Put(
+	if _, err := members[1].Table.Put(
 		[]byte("row"), []byte(`{"value":"staged"}`),
 	); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := members[1].Collection.Snapshot()
+	snapshot, err := members[1].Table.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,12 +163,12 @@ func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 	seed := CheckpointGroupSeed{
 		Applied: 9, Member: "system", Envelope: []byte(`{"state":"imported"}`),
 		Images: []CheckpointGroupSeedImage{{
-			Collection: members[1].Collection, Generation: generation,
+			Table: members[1].Table, Generation: generation,
 		}},
 	}
 	previous := checkpointGroupAfterInitialValidationHook
 	checkpointGroupAfterInitialValidationHook = func() {
-		if _, putErr := members[1].Collection.Put(
+		if _, putErr := members[1].Table.Put(
 			[]byte("row"), []byte(`{"value":"changed"}`),
 		); putErr != nil {
 			panic(putErr)
@@ -184,7 +184,7 @@ func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(dir, checkpointGroupFilename)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("changed seed image published certificate: %v", statErr)
 	}
-	if members[1].Collection.checkpointGroup.Load() != nil {
+	if members[1].Table.checkpointGroup.Load() != nil {
 		t.Fatal("changed seed image retained checkpoint-group ownership")
 	}
 	log.regMu.Lock()
@@ -194,7 +194,7 @@ func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 		t.Fatalf("changed seed image registered %d member(s)", registered)
 	}
 
-	snapshot, err = members[1].Collection.Snapshot()
+	snapshot, err = members[1].Table.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = group.Close() })
-	if _, err := members[1].Collection.Put(
+	if _, err := members[1].Table.Put(
 		[]byte("row"), []byte(`{"value":"too-late"}`),
 	); !errors.Is(err, ErrCheckpointGroupOwned) {
 		t.Fatalf("post-attach mutation error = %v", err)
@@ -217,11 +217,11 @@ func TestCheckpointGroupSeedGenerationFenceIsAtomicWithOwnership(t *testing.T) {
 }
 
 func TestCheckpointGroupSeedRequiresAndFencesEveryImportedImage(t *testing.T) {
-	newFixture := func(t *testing.T) (string, []NamedCollection, *TxnLog, CheckpointGroupSeed) {
+	newFixture := func(t *testing.T) (string, []NamedTable, *TxnLog, CheckpointGroupSeed) {
 		t.Helper()
 		dir, members, log := newCheckpointGroupTestResources(t, "system", "user-a", "user-b")
 		for i := 1; i < len(members); i++ {
-			if _, err := members[i].Collection.Put(
+			if _, err := members[i].Table.Put(
 				[]byte("row"), []byte(`{"value":"staged"}`),
 			); err != nil {
 				t.Fatal(err)
@@ -236,7 +236,7 @@ func TestCheckpointGroupSeedRequiresAndFencesEveryImportedImage(t *testing.T) {
 	assertRefusedWithoutPublication := func(
 		t *testing.T,
 		dir string,
-		members []NamedCollection,
+		members []NamedTable,
 		group *CheckpointGroup,
 		err error,
 	) {
@@ -248,7 +248,7 @@ func TestCheckpointGroupSeedRequiresAndFencesEveryImportedImage(t *testing.T) {
 			t.Fatalf("refused seed published certificate: %v", statErr)
 		}
 		for _, member := range members {
-			if member.Collection.checkpointGroup.Load() != nil {
+			if member.Table.checkpointGroup.Load() != nil {
 				t.Fatalf("refused seed attached member %q", member.Name)
 			}
 		}
@@ -276,7 +276,7 @@ func TestCheckpointGroupSeedRequiresAndFencesEveryImportedImage(t *testing.T) {
 		dir, members, log, seed := newFixture(t)
 		previous := checkpointGroupAfterInitialValidationHook
 		checkpointGroupAfterInitialValidationHook = func() {
-			if _, err := members[2].Collection.Put(
+			if _, err := members[2].Table.Put(
 				[]byte("row"), []byte(`{"value":"changed"}`),
 			); err != nil {
 				panic(err)
@@ -299,7 +299,7 @@ func TestCheckpointGroupSeedRequiresAndFencesEveryImportedImage(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = group.Close() })
 		for _, member := range members[1:] {
-			if _, err := member.Collection.Put(
+			if _, err := member.Table.Put(
 				[]byte("row"), []byte(`{"value":"too-late"}`),
 			); !errors.Is(err, ErrCheckpointGroupOwned) {
 				t.Fatalf("post-attach mutation for %q = %v", member.Name, err)
@@ -310,7 +310,7 @@ func TestCheckpointGroupSeedRequiresAndFencesEveryImportedImage(t *testing.T) {
 
 func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-	if _, err := members[1].Collection.Put(
+	if _, err := members[1].Table.Put(
 		[]byte("row"), []byte(`{"value":"staged"}`),
 	); err != nil {
 		t.Fatal(err)
@@ -333,7 +333,7 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 			applied, members[:1], defaultTxnLimits(),
 			func(batch *DatabaseBatch) error {
 				called = true
-				write, err := batch.Collection("system")
+				write, err := batch.Table("system")
 				if err != nil {
 					return err
 				}
@@ -343,7 +343,7 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 		if !errors.Is(err, ErrCheckpointGroupSequence) || called {
 			t.Fatalf("cut-zero Update(%d) = called %v, err %v", applied, called, err)
 		}
-		if _, found, readErr := members[0].Collection.AppendRaw(nil, []byte("illegal")); readErr != nil || found {
+		if _, found, readErr := members[0].Table.AppendRaw(nil, []byte("illegal")); readErr != nil || found {
 			t.Fatalf("cut-zero Update(%d) row = found %v, err %v", applied, found, readErr)
 		}
 		stats := group.Stats()
@@ -363,7 +363,7 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 		seed.Applied+1, members[:1], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
 			called = true
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -373,7 +373,7 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 	if !errors.Is(err, ErrCheckpointGroupSequence) || called {
 		t.Fatalf("pre-base advancing Update = called %v, err %v", called, err)
 	}
-	if _, found, readErr := members[0].Collection.AppendRaw(nil, []byte("advanced")); readErr != nil || found {
+	if _, found, readErr := members[0].Table.AppendRaw(nil, []byte("advanced")); readErr != nil || found {
 		t.Fatalf("pre-base advancing row = found %v, err %v", found, readErr)
 	}
 	stats := group.Stats()
@@ -385,7 +385,7 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 	err = group.Update(
 		seed.Applied, members[:1], defaultTxnLimits(),
 		func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -429,7 +429,7 @@ func TestCheckpointGroupSeedIsSoleCutZeroMutationAndBaseBindingDoesNotAdvance(t 
 		t.Fatalf("reopened activation state = %q, found %v, err %v", value, found, err)
 	}
 	if err := reopened.Seed(
-		seed, NamedCollection{Name: "system", Collection: reopenedMembers[0]},
+		seed, NamedTable{Name: "system", Table: reopenedMembers[0]},
 		defaultTxnLimits(), []byte("wrong-state-key"),
 	); !errors.Is(err, ErrCheckpointGroupCorrupt) {
 		t.Fatalf("reopened post-activation wrong-key Seed = %v", err)
@@ -489,12 +489,12 @@ func TestCheckpointGroupCertificateRejectsImpossibleAppliedCuts(t *testing.T) {
 
 func TestCheckpointGroupSeedPendingMissingCertificateIsExplicitAndFailClosed(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-	if _, err := members[1].Collection.Put(
+	if _, err := members[1].Table.Put(
 		[]byte("row"), []byte(`{"value":"staged"}`),
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := members[1].Collection.Flush(); err != nil {
+	if err := members[1].Table.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	image := copyCheckpointGroupDirectory(t, dir)
@@ -508,13 +508,13 @@ func TestCheckpointGroupSeedPendingMissingCertificateIsExplicitAndFailClosed(t *
 			}
 		}()
 		if seeded {
-			_, _, _, err := OpenCollectionsWithSeededCheckpointGroup(
+			_, _, _, err := OpenTablesWithSeededCheckpointGroup(
 				root, TxnLogOptions{}, requests, []string{"system", "user"}, member,
 				CheckpointGroupOptions{},
 			)
 			return err
 		}
-		_, _, _, err := OpenCollectionsWithCheckpointGroup(
+		_, _, _, err := OpenTablesWithCheckpointGroup(
 			root, TxnLogOptions{}, requests, []string{"system", "user"},
 			CheckpointGroupOptions{},
 		)
@@ -583,7 +583,7 @@ func TestCheckpointGroupSeedCrashCuts(t *testing.T) {
 
 	t.Run("certificate-publication", func(t *testing.T) {
 		dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-		if _, err := members[1].Collection.Put(
+		if _, err := members[1].Table.Put(
 			[]byte("row"), []byte(`{"value":"staged"}`),
 		); err != nil {
 			t.Fatal(err)
@@ -619,7 +619,7 @@ func TestCheckpointGroupSeedCrashCuts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-			if _, err := members[1].Collection.Put(
+			if _, err := members[1].Table.Put(
 				[]byte("row"), []byte(`{"value":"staged"}`),
 			); err != nil {
 				t.Fatal(err)
@@ -658,7 +658,7 @@ func TestCheckpointGroupSeedCrashCuts(t *testing.T) {
 func TestSnapshotCheckpointMissingCertificateRejectsConditionalJournal(t *testing.T) {
 	dir, members, _ := newCheckpointGroupTestResources(t, "system", "user")
 	header := mintEmptyTxnMarker(t, dir)
-	prepareMaybePublish(t, members[0].Collection, header.MarkerID, header.Epoch, 1, "staged", `{"value":1}`, false)
+	prepareMaybePublish(t, members[0].Table, header.MarkerID, header.Epoch, 1, "staged", `{"value":1}`, false)
 	image := copyCheckpointGroupDirectory(t, dir)
 	before := checkpointGroupDirectoryBytes(t, image)
 	requests, files := checkpointGroupTestOpenRequests(t, image)
@@ -667,7 +667,7 @@ func TestSnapshotCheckpointMissingCertificateRejectsConditionalJournal(t *testin
 			_ = file.Close()
 		}
 	}()
-	_, _, _, err := OpenCollectionsWithSnapshotCheckpointGroup(image, TxnLogOptions{}, requests,
+	_, _, _, err := OpenTablesWithSnapshotCheckpointGroup(image, TxnLogOptions{}, requests,
 		[]string{"system", "user"}, "system", CheckpointGroupOptions{})
 	if !errors.Is(err, ErrCheckpointGroupCorrupt) {
 		t.Fatalf("snapshot opener accepted conditional journal: %v", err)

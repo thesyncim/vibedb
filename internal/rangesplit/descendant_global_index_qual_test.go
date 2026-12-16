@@ -23,10 +23,10 @@ type qualShard struct {
 	dir               string
 	binding           replicatedstate.Binding
 	bootstrap         *pb.Snapshot
-	system            *durable.Collection
-	relations         []*durable.Collection
-	relSpecs          []replicatedstate.RelationCollection
-	capture           *durable.Collection
+	system            *durable.Table
+	relations         []*durable.Table
+	relSpecs          []replicatedstate.RelationTable
+	capture           *durable.Table
 	txnLog            *durable.TxnLog
 	machineOpts       replicatedstate.Options
 	machine           *replicatedstate.Machine
@@ -139,7 +139,7 @@ func (v qualMutationValidator) ValidateDeleteOwnership(key, current []byte, foun
 	return v.ValidatePutOwnership(key, current, owned)
 }
 
-func qualCollectionTarget(col *durable.Collection, system bool, validator ...replicatedstate.MutationValidator) replicatedstate.CollectionTarget {
+func qualTableTarget(col *durable.Table, system bool, validator ...replicatedstate.MutationValidator) replicatedstate.TableTarget {
 	validation := replicatedstate.ValidationDeterministicMutation
 	var digest [32]byte
 	var val replicatedstate.MutationValidator
@@ -154,12 +154,12 @@ func qualCollectionTarget(col *durable.Collection, system bool, validator ...rep
 			val = qualMutationValidator{prog: prog}
 		}
 	}
-	return replicatedstate.CollectionTarget{
-		Collection:       col,
+	return replicatedstate.TableTarget{
+		Table:            col,
 		Validation:       validation,
 		ValidationDigest: digest,
 		Validator:        val,
-		Limits: replicatedstate.CollectionLimits{
+		Limits: replicatedstate.TableLimits{
 			MaxDistinctMutations: col.MaxBatchDocuments(),
 			MaxKeyBytes:          col.MaxKeyBytes(),
 			MaxDocumentBytes:     col.MaxDocumentBytes(),
@@ -216,7 +216,7 @@ func qualPlanBinarySplit(
 	return plan
 }
 
-func openQualCollection(t testing.TB, dir, name string, opts durable.Options, create bool) (*durable.Collection, *os.File) {
+func openQualTable(t testing.TB, dir, name string, opts durable.Options, create bool) (*durable.Table, *os.File) {
 	t.Helper()
 	path := filepath.Join(dir, name+".vdb")
 	flags := os.O_RDWR
@@ -227,7 +227,7 @@ func openQualCollection(t testing.TB, dir, name string, opts durable.Options, cr
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
 	}
-	var col *durable.Collection
+	var col *durable.Table
 	if create {
 		col, err = durable.Create(f, opts)
 	} else {
@@ -251,7 +251,7 @@ func qualCaptureOptions() durable.Options {
 	}
 }
 
-func qualMachineOptions(t testing.TB, captureCol *durable.Collection, relationCount int, maxMutations int) replicatedstate.Options {
+func qualMachineOptions(t testing.TB, captureCol *durable.Table, relationCount int, maxMutations int) replicatedstate.Options {
 	t.Helper()
 	txnMaxCols := relationCount + 2
 	if txnMaxCols < 3 {
@@ -265,13 +265,13 @@ func qualMachineOptions(t testing.TB, captureCol *durable.Collection, relationCo
 		MaxSessions: 32,
 		RetryWindow: 8,
 		TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-			Name:       replicatedstate.TransitionCaptureCollectionName,
-			Collection: captureCol,
+			Name:  replicatedstate.TransitionCaptureTableName,
+			Table: captureCol,
 		},
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: txnMaxCols,
-			MaxDocuments:   maxDocs,
-			MaxBytes:       64 << 20,
+			MaxTables:    txnMaxCols,
+			MaxDocuments: maxDocs,
+			MaxBytes:     64 << 20,
 		},
 	}
 }
@@ -289,13 +289,13 @@ func newQualSingleShard(t *testing.T, binding replicatedstate.Binding) *qualShar
 		clientID:          sourceCaptureID(41),
 		pruneClientID:     sourceCaptureID(42),
 	}
-	sysCol, sysFile := openQualCollection(t, dir, "system", durable.Options{OpaqueValues: true}, true)
-	userCol, userFile := openQualCollection(t, dir, "docs", durable.Options{
+	sysCol, sysFile := openQualTable(t, dir, "system", durable.Options{OpaqueValues: true}, true)
+	userCol, userFile := openQualTable(t, dir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	capCol, capFile := openQualCollection(t, dir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	capCol, capFile := openQualTable(t, dir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	s.system = sysCol
-	s.relations = []*durable.Collection{userCol}
+	s.relations = []*durable.Table{userCol}
 	s.capture = capCol
 	s.files = []*os.File{sysFile, userFile, capFile}
 
@@ -308,8 +308,8 @@ func newQualSingleShard(t *testing.T, binding replicatedstate.Binding) *qualShar
 
 	m, err := replicatedstate.Open(
 		binding, s.bootstrap,
-		qualCollectionTarget(sysCol, true),
-		replicatedstate.UserCollection{Name: "docs", Target: qualCollectionTarget(userCol, false)},
+		qualTableTarget(sysCol, true),
+		replicatedstate.UserTable{Name: "docs", Target: qualTableTarget(userCol, false)},
 		txnLog, s.machineOpts,
 	)
 	if err != nil {
@@ -339,8 +339,8 @@ func (s *qualShard) reopenSingle(t *testing.T) {
 
 	sysFile := openQualFile(t, s.dir, "system")
 	userFile := openQualFile(t, s.dir, "docs")
-	capFile := openQualFile(t, s.dir, replicatedstate.TransitionCaptureCollectionName)
-	cols, txnLog, err := durable.OpenCollectionsWithTransactions(s.dir, durable.TxnLogOptions{}, []durable.TransactionCollectionOpen{
+	capFile := openQualFile(t, s.dir, replicatedstate.TransitionCaptureTableName)
+	cols, txnLog, err := durable.OpenTablesWithTransactions(s.dir, durable.TxnLogOptions{}, []durable.TransactionTableOpen{
 		{File: sysFile, Options: durable.Options{OpaqueValues: true}},
 		{File: userFile, Options: durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}},
 		{File: capFile, Options: qualCaptureOptions()},
@@ -349,11 +349,11 @@ func (s *qualShard) reopenSingle(t *testing.T) {
 		_ = sysFile.Close()
 		_ = userFile.Close()
 		_ = capFile.Close()
-		t.Fatalf("OpenCollectionsWithTransactions single: %v", err)
+		t.Fatalf("OpenTablesWithTransactions single: %v", err)
 	}
 	sysCol, userCol, capCol := cols[0], cols[1], cols[2]
 	s.system = sysCol
-	s.relations = []*durable.Collection{userCol}
+	s.relations = []*durable.Table{userCol}
 	s.capture = capCol
 	s.txnLog = txnLog
 	s.files = []*os.File{sysFile, userFile, capFile}
@@ -361,8 +361,8 @@ func (s *qualShard) reopenSingle(t *testing.T) {
 
 	m, err := replicatedstate.Open(
 		s.binding, s.bootstrap,
-		qualCollectionTarget(sysCol, true),
-		replicatedstate.UserCollection{Name: "docs", Target: qualCollectionTarget(userCol, false)},
+		qualTableTarget(sysCol, true),
+		replicatedstate.UserTable{Name: "docs", Target: qualTableTarget(userCol, false)},
 		txnLog, s.machineOpts,
 	)
 	if err != nil {
@@ -744,7 +744,7 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	}
 
 	// ---- SPLIT #1: root -> (childA [retained], childB [non-retained]) ----
-	cap1, err := NewSourceCapture(part1, replicatedstate.TransitionCaptureCollectionName, root.capture)
+	cap1, err := NewSourceCapture(part1, replicatedstate.TransitionCaptureTableName, root.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,11 +777,11 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 
 	// Stage childB
 	childBDir := t.TempDir()
-	childBSys, childBSysF := openQualCollection(t, childBDir, "system", durable.Options{OpaqueValues: true}, true)
-	childBUser, childBUserF := openQualCollection(t, childBDir, "docs", durable.Options{
+	childBSys, childBSysF := openQualTable(t, childBDir, "system", durable.Options{OpaqueValues: true}, true)
+	childBUser, childBUserF := openQualTable(t, childBDir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	childBCap, childBCapF := openQualCollection(t, childBDir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	childBCap, childBCapF := openQualTable(t, childBDir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	childBTxn, err := durable.NewTxnLog(childBDir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -850,10 +850,10 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	// Activate childB as an independent replicated shard!
 	childBBinding := replicatedstate.Binding{
 		ClusterID: rootBinding.ClusterID, ClusterIncarnation: rootBinding.ClusterIncarnation,
-		TopologyRecoveryEpoch:  rootBinding.TopologyRecoveryEpoch,
-		ShardIncarnation:       sourceCaptureID(14), GroupID: sourceCaptureID(15),
+		TopologyRecoveryEpoch: rootBinding.TopologyRecoveryEpoch,
+		ShardIncarnation:      sourceCaptureID(14), GroupID: sourceCaptureID(15),
 		ActivePolicyGeneration: rootBinding.ActivePolicyGeneration, ProtectionEpoch: rootBinding.ProtectionEpoch,
-		Distribution:         "orders", Shard: "shard-b",
+		Distribution: "orders", Shard: "shard-b",
 		AllocationGeneration: uint64(part1.children[1].AllocationGeneration),
 		OwnershipEpoch:       uint64(part1.children[1].OwnershipEpoch),
 		SchemaGeneration:     1,
@@ -865,8 +865,8 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	childBMachine, childBBase, _, err := stageB.InitializeReplicatedChild(cert1, ChildActivationTarget{
 		Binding:         childBBinding,
 		StaticBootstrap: qualBootstrapSnapshot(),
-		System:          qualCollectionTarget(childBSys, true),
-		User:            replicatedstate.UserCollection{Name: "docs", Target: qualCollectionTarget(childBUser, false)},
+		System:          qualTableTarget(childBSys, true),
+		User:            replicatedstate.UserTable{Name: "docs", Target: qualTableTarget(childBUser, false)},
 		TxnLog:          childBTxn,
 		MachineOptions:  childBOpts,
 	})
@@ -875,7 +875,7 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	}
 	childB := &qualShard{
 		dir: childBDir, binding: childBBinding, bootstrap: qualBootstrapSnapshot(),
-		system: childBSys, relations: []*durable.Collection{childBUser}, capture: childBCap,
+		system: childBSys, relations: []*durable.Table{childBUser}, capture: childBCap,
 		txnLog: childBTxn, machineOpts: childBOpts, machine: childBMachine,
 		clientID: sourceCaptureID(51), pruneClientID: sourceCaptureID(52),
 		files: []*os.File{childBSysF, childBUserF, childBCapF},
@@ -953,7 +953,7 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	oracle[postFinishKey] = postFinishDoc
 
 	root.reopenSingle(t)
-	recoveredCap1, err := NewSourceCapture(part1, replicatedstate.TransitionCaptureCollectionName, root.capture)
+	recoveredCap1, err := NewSourceCapture(part1, replicatedstate.TransitionCaptureTableName, root.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -985,7 +985,7 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cap2, err := NewSourceCapture(part2, replicatedstate.TransitionCaptureCollectionName, root.capture)
+	cap2, err := NewSourceCapture(part2, replicatedstate.TransitionCaptureTableName, root.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1011,11 +1011,11 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	}
 
 	grandA2Dir := t.TempDir()
-	grandA2Sys, grandA2SysF := openQualCollection(t, grandA2Dir, "system", durable.Options{OpaqueValues: true}, true)
-	grandA2User, grandA2UserF := openQualCollection(t, grandA2Dir, "docs", durable.Options{
+	grandA2Sys, grandA2SysF := openQualTable(t, grandA2Dir, "system", durable.Options{OpaqueValues: true}, true)
+	grandA2User, grandA2UserF := openQualTable(t, grandA2Dir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	grandA2Cap, grandA2CapF := openQualCollection(t, grandA2Dir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	grandA2Cap, grandA2CapF := openQualTable(t, grandA2Dir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	grandA2Txn, err := durable.NewTxnLog(grandA2Dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1074,10 +1074,10 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	// Activate grandchildA2
 	grandA2Binding := replicatedstate.Binding{
 		ClusterID: rootBinding.ClusterID, ClusterIncarnation: rootBinding.ClusterIncarnation,
-		TopologyRecoveryEpoch:  rootBinding.TopologyRecoveryEpoch,
-		ShardIncarnation:       sourceCaptureID(24), GroupID: sourceCaptureID(25),
+		TopologyRecoveryEpoch: rootBinding.TopologyRecoveryEpoch,
+		ShardIncarnation:      sourceCaptureID(24), GroupID: sourceCaptureID(25),
 		ActivePolicyGeneration: rootBinding.ActivePolicyGeneration, ProtectionEpoch: rootBinding.ProtectionEpoch,
-		Distribution:         "orders", Shard: "shard-a2",
+		Distribution: "orders", Shard: "shard-a2",
 		AllocationGeneration: uint64(part2.children[1].AllocationGeneration),
 		OwnershipEpoch:       uint64(part2.children[1].OwnershipEpoch),
 		SchemaGeneration:     1,
@@ -1089,8 +1089,8 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	grandA2Machine, grandA2Base, _, err := stageA2.InitializeReplicatedChild(cert2, ChildActivationTarget{
 		Binding:         grandA2Binding,
 		StaticBootstrap: qualBootstrapSnapshot(),
-		System:          qualCollectionTarget(grandA2Sys, true),
-		User:            replicatedstate.UserCollection{Name: "docs", Target: qualCollectionTarget(grandA2User, false)},
+		System:          qualTableTarget(grandA2Sys, true),
+		User:            replicatedstate.UserTable{Name: "docs", Target: qualTableTarget(grandA2User, false)},
 		TxnLog:          grandA2Txn,
 		MachineOptions:  grandA2Opts,
 	})
@@ -1099,7 +1099,7 @@ func TestRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 	}
 	grandA2 := &qualShard{
 		dir: grandA2Dir, binding: grandA2Binding, bootstrap: qualBootstrapSnapshot(),
-		system: grandA2Sys, relations: []*durable.Collection{grandA2User}, capture: grandA2Cap,
+		system: grandA2Sys, relations: []*durable.Table{grandA2User}, capture: grandA2Cap,
 		txnLog: grandA2Txn, machineOpts: grandA2Opts, machine: grandA2Machine,
 		clientID: sourceCaptureID(61), pruneClientID: sourceCaptureID(62),
 		files: []*os.File{grandA2SysF, grandA2UserF, grandA2CapF},
@@ -1272,26 +1272,26 @@ func newQualBundleShard(
 		clientID:          sourceCaptureID(71),
 		pruneClientID:     sourceCaptureID(72),
 	}
-	sysCol, sysFile := openQualCollection(t, dir, "system", durable.Options{OpaqueValues: true}, true)
-	baseCol, baseFile := openQualCollection(t, dir, "docs", durable.Options{
+	sysCol, sysFile := openQualTable(t, dir, "system", durable.Options{OpaqueValues: true}, true)
+	baseCol, baseFile := openQualTable(t, dir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	idx1Col, idx1File := openQualCollection(t, dir, "docs_idx_email", durable.Options{
+	idx1Col, idx1File := openQualTable(t, dir, "docs_idx_email", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	idx2Col, idx2File := openQualCollection(t, dir, "docs_idx_code", durable.Options{
+	idx2Col, idx2File := openQualTable(t, dir, "docs_idx_code", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	capCol, capFile := openQualCollection(t, dir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	capCol, capFile := openQualTable(t, dir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	s.system = sysCol
-	s.relations = []*durable.Collection{baseCol, idx1Col, idx2Col}
+	s.relations = []*durable.Table{baseCol, idx1Col, idx2Col}
 	s.capture = capCol
 	s.files = []*os.File{sysFile, baseFile, idx1File, idx2File, capFile}
 
-	s.relSpecs = []replicatedstate.RelationCollection{
-		{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: qualCollectionTarget(baseCol, false)},
-		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", Target: qualCollectionTarget(idx1Col, false, qualMutationValidator{global: &nonUniqueProfile}), GlobalIndex: nonUniqueProfile},
-		{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_code", Target: qualCollectionTarget(idx2Col, false, qualMutationValidator{global: &uniqueProfile}), GlobalIndex: uniqueProfile},
+	s.relSpecs = []replicatedstate.RelationTable{
+		{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: qualTableTarget(baseCol, false)},
+		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", Target: qualTableTarget(idx1Col, false, qualMutationValidator{global: &nonUniqueProfile}), GlobalIndex: nonUniqueProfile},
+		{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_code", Target: qualTableTarget(idx2Col, false, qualMutationValidator{global: &uniqueProfile}), GlobalIndex: uniqueProfile},
 	}
 
 	txnLog, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -1303,7 +1303,7 @@ func newQualBundleShard(
 
 	m, err := replicatedstate.OpenBundle(
 		binding, s.bootstrap,
-		qualCollectionTarget(sysCol, true),
+		qualTableTarget(sysCol, true),
 		s.relSpecs, txnLog, s.machineOpts,
 	)
 	if err != nil {
@@ -1336,9 +1336,9 @@ func (s *qualShard) reopenBundle(
 	baseFile := openQualFile(t, s.dir, "docs")
 	idx1File := openQualFile(t, s.dir, "docs_idx_email")
 	idx2File := openQualFile(t, s.dir, "docs_idx_code")
-	capFile := openQualFile(t, s.dir, replicatedstate.TransitionCaptureCollectionName)
+	capFile := openQualFile(t, s.dir, replicatedstate.TransitionCaptureTableName)
 	relOpts := durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}
-	cols, txnLog, err := durable.OpenCollectionsWithTransactions(s.dir, durable.TxnLogOptions{}, []durable.TransactionCollectionOpen{
+	cols, txnLog, err := durable.OpenTablesWithTransactions(s.dir, durable.TxnLogOptions{}, []durable.TransactionTableOpen{
 		{File: sysFile, Options: durable.Options{OpaqueValues: true}},
 		{File: baseFile, Options: relOpts},
 		{File: idx1File, Options: relOpts},
@@ -1351,26 +1351,26 @@ func (s *qualShard) reopenBundle(
 		_ = idx1File.Close()
 		_ = idx2File.Close()
 		_ = capFile.Close()
-		t.Fatalf("OpenCollectionsWithTransactions bundle: %v", err)
+		t.Fatalf("OpenTablesWithTransactions bundle: %v", err)
 	}
 	sysCol, baseCol, idx1Col, idx2Col, capCol := cols[0], cols[1], cols[2], cols[3], cols[4]
 	s.system = sysCol
-	s.relations = []*durable.Collection{baseCol, idx1Col, idx2Col}
+	s.relations = []*durable.Table{baseCol, idx1Col, idx2Col}
 	s.capture = capCol
 	s.txnLog = txnLog
 	s.files = []*os.File{sysFile, baseFile, idx1File, idx2File, capFile}
 
-	s.relSpecs = []replicatedstate.RelationCollection{
-		{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: qualCollectionTarget(baseCol, false)},
-		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", Target: qualCollectionTarget(idx1Col, false, qualMutationValidator{global: &nonUniqueProfile}), GlobalIndex: nonUniqueProfile},
-		{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_code", Target: qualCollectionTarget(idx2Col, false, qualMutationValidator{global: &uniqueProfile}), GlobalIndex: uniqueProfile},
+	s.relSpecs = []replicatedstate.RelationTable{
+		{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: qualTableTarget(baseCol, false)},
+		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", Target: qualTableTarget(idx1Col, false, qualMutationValidator{global: &nonUniqueProfile}), GlobalIndex: nonUniqueProfile},
+		{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_code", Target: qualTableTarget(idx2Col, false, qualMutationValidator{global: &uniqueProfile}), GlobalIndex: uniqueProfile},
 	}
 
 	s.machineOpts = qualMachineOptions(t, capCol, 3, baseCol.MaxBatchDocuments()*3)
 
 	m, err := replicatedstate.OpenBundle(
 		s.binding, s.bootstrap,
-		qualCollectionTarget(sysCol, true),
+		qualTableTarget(sysCol, true),
 		s.relSpecs, txnLog, s.machineOpts,
 	)
 	if err != nil {
@@ -1435,9 +1435,9 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 		SourceManifest:   srcManifest,
 		ChildManifests:   [][sha256.Size]byte{srcManifest, srcManifest},
 		Relations: []RelationProfile{
-			{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs"},
-			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_email", GlobalIndex: nonUniqueProf},
-			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_code", GlobalIndex: uniqueProf},
+			{Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs"},
+			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_email", GlobalIndex: nonUniqueProf},
+			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_code", GlobalIndex: uniqueProf},
 		},
 	}
 	part, err := basePart.BindRelations(profile)
@@ -1529,7 +1529,7 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 		}
 	}
 
-	cap, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, source.capture)
+	cap, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1559,22 +1559,22 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 	}
 
 	rightDir := t.TempDir()
-	rightSys, rightSysF := openQualCollection(t, rightDir, "system", durable.Options{OpaqueValues: true}, true)
-	rightBase, rightBaseF := openQualCollection(t, rightDir, "docs", durable.Options{
+	rightSys, rightSysF := openQualTable(t, rightDir, "system", durable.Options{OpaqueValues: true}, true)
+	rightBase, rightBaseF := openQualTable(t, rightDir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	rightIdx1, rightIdx1F := openQualCollection(t, rightDir, "docs_idx_email", durable.Options{
+	rightIdx1, rightIdx1F := openQualTable(t, rightDir, "docs_idx_email", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	rightIdx2, rightIdx2F := openQualCollection(t, rightDir, "docs_idx_code", durable.Options{
+	rightIdx2, rightIdx2F := openQualTable(t, rightDir, "docs_idx_code", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	rightCap, rightCapF := openQualCollection(t, rightDir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	rightCap, rightCapF := openQualTable(t, rightDir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	rightTxn, err := durable.NewTxnLog(rightDir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stageRight, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{rightBase, rightIdx1, rightIdx2}, nil)
+	stageRight, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rightBase, rightIdx1, rightIdx2}, nil)
 	if err != nil {
 		t.Fatalf("NewChildStageBundle: %v", err)
 	}
@@ -1630,7 +1630,7 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 		t.Fatal("global-index split tail not sealed")
 	}
 
-	stageRightReopened, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{rightBase, rightIdx1, rightIdx2}, stageRightRaw)
+	stageRightReopened, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rightBase, rightIdx1, rightIdx2}, stageRightRaw)
 	if err != nil {
 		t.Fatalf("reopen sealed ChildStageBundle: %v", err)
 	}
@@ -1647,10 +1647,10 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 
 	rightBinding := replicatedstate.Binding{
 		ClusterID: sourceBinding.ClusterID, ClusterIncarnation: sourceBinding.ClusterIncarnation,
-		TopologyRecoveryEpoch:  sourceBinding.TopologyRecoveryEpoch,
-		ShardIncarnation:       sourceCaptureID(33), GroupID: sourceCaptureID(34),
+		TopologyRecoveryEpoch: sourceBinding.TopologyRecoveryEpoch,
+		ShardIncarnation:      sourceCaptureID(33), GroupID: sourceCaptureID(34),
 		ActivePolicyGeneration: sourceBinding.ActivePolicyGeneration, ProtectionEpoch: sourceBinding.ProtectionEpoch,
-		Distribution:         "orders", Shard: "shard-right",
+		Distribution: "orders", Shard: "shard-right",
 		AllocationGeneration: uint64(part.children[1].AllocationGeneration),
 		OwnershipEpoch:       uint64(part.children[1].OwnershipEpoch),
 		SchemaGeneration:     3,
@@ -1658,16 +1658,16 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 		RouteGeneration:      cert.SourceCoordinates().RouteGeneration,
 		OwnedRange:           rightRange,
 	}
-	rightRelSpecs := []replicatedstate.RelationCollection{
-		{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: qualCollectionTarget(rightBase, false)},
-		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", Target: qualCollectionTarget(rightIdx1, false, qualMutationValidator{global: &nonUniqueProf}), GlobalIndex: nonUniqueProf},
-		{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_code", Target: qualCollectionTarget(rightIdx2, false, qualMutationValidator{global: &uniqueProf}), GlobalIndex: uniqueProf},
+	rightRelSpecs := []replicatedstate.RelationTable{
+		{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: qualTableTarget(rightBase, false)},
+		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", Target: qualTableTarget(rightIdx1, false, qualMutationValidator{global: &nonUniqueProf}), GlobalIndex: nonUniqueProf},
+		{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_code", Target: qualTableTarget(rightIdx2, false, qualMutationValidator{global: &uniqueProf}), GlobalIndex: uniqueProf},
 	}
 	rightOpts := qualMachineOptions(t, rightCap, 3, rightBase.MaxBatchDocuments()*3)
 	rightMachine, rightBaseSnap, _, err := stageRightReopened.InitializeReplicatedChildBundle(cert, ChildBundleActivationTarget{
 		Binding:         rightBinding,
 		StaticBootstrap: qualBootstrapSnapshot(),
-		System:          qualCollectionTarget(rightSys, true),
+		System:          qualTableTarget(rightSys, true),
 		Relations:       rightRelSpecs,
 		TxnLog:          rightTxn,
 		MachineOptions:  rightOpts,
@@ -1677,7 +1677,7 @@ func TestGlobalIndexRangeSplitEndToEnd(t *testing.T) {
 	}
 	right := &qualShard{
 		dir: rightDir, binding: rightBinding, bootstrap: qualBootstrapSnapshot(),
-		system: rightSys, relations: []*durable.Collection{rightBase, rightIdx1, rightIdx2},
+		system: rightSys, relations: []*durable.Table{rightBase, rightIdx1, rightIdx2},
 		relSpecs: rightRelSpecs, capture: rightCap, txnLog: rightTxn,
 		machineOpts: rightOpts, machine: rightMachine,
 		clientID: sourceCaptureID(81), pruneClientID: sourceCaptureID(82),
@@ -1833,9 +1833,9 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 		SourceManifest:   srcManifest,
 		ChildManifests:   [][sha256.Size]byte{srcManifest, srcManifest},
 		Relations: []RelationProfile{
-			{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs"},
-			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_email", GlobalIndex: nonUniqueProf},
-			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_code", GlobalIndex: uniqueProf},
+			{Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs"},
+			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_email", GlobalIndex: nonUniqueProf},
+			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_code", GlobalIndex: uniqueProf},
 		},
 	})
 	if err != nil {
@@ -1897,7 +1897,7 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 		}
 	}
 
-	cap, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, source.capture)
+	cap, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1923,9 +1923,9 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 	}
 
 	rightDir := t.TempDir()
-	rBase, rBaseF := openQualCollection(t, rightDir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	rIdx1, rIdx1F := openQualCollection(t, rightDir, "docs_idx_email", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	rIdx2, rIdx2F := openQualCollection(t, rightDir, "docs_idx_code", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	rBase, rBaseF := openQualTable(t, rightDir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	rIdx1, rIdx1F := openQualTable(t, rightDir, "docs_idx_email", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	rIdx2, rIdx2F := openQualTable(t, rightDir, "docs_idx_code", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
 	t.Cleanup(func() {
 		_ = rBase.Close()
 		_ = rIdx1.Close()
@@ -1934,7 +1934,7 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 		_ = rIdx1F.Close()
 		_ = rIdx2F.Close()
 	})
-	stage, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{rBase, rIdx1, rIdx2}, nil)
+	stage, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rBase, rIdx1, rIdx2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2067,7 +2067,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	shard := newQualSingleShard(t, binding)
 	shard.openClientSessions(t, []byte("tenant"))
 
-	cap1, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	cap1, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2080,7 +2080,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	// TargetGeneration mismatch must block Finish.
 	wrongGenPart := *part
 	wrongGenPart.targetGeneration = sealedState.Binding.RouteGeneration + 1
-	capWrongGen, err := NewSourceCapture(&wrongGenPart, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	capWrongGen, err := NewSourceCapture(&wrongGenPart, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2098,7 +2098,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	// Recovering a finished capture at the exact same Applied index with a forged digest must fail.
 	forgedSameApplied := sealedState
 	forgedSameApplied.LastEntryDigest[0] ^= 0xff
-	capCheck1, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	capCheck1, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2110,7 +2110,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	regressedEpoch := sealedState
 	regressedEpoch.Applied++
 	regressedEpoch.Binding.OwnershipEpoch--
-	capCheck2, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	capCheck2, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2122,7 +2122,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	regressedRouting := sealedState
 	regressedRouting.Applied++
 	regressedRouting.Binding.RoutingVersion--
-	capCheck3, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	capCheck3, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2134,7 +2134,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	wrongShard := sealedState
 	wrongShard.Applied++
 	wrongShard.Binding.Shard = "shard-other"
-	capCheck4, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	capCheck4, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2145,7 +2145,7 @@ func TestSourceCaptureFinishRecoveryFencing(t *testing.T) {
 	// Legitimate post-finish recovery at higher Applied succeeds and remains stopped.
 	validAdvanced := sealedState
 	validAdvanced.Applied++
-	capOK, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, shard.capture)
+	capOK, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, shard.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2191,9 +2191,9 @@ func TestChildStageBundleRejectsSwappedRelationKinds(t *testing.T) {
 		SourceManifest:   srcManifest,
 		ChildManifests:   [][sha256.Size]byte{srcManifest, srcManifest},
 		Relations: []RelationProfile{
-			{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs"},
-			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_email", GlobalIndex: nonUniqueProf},
-			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_code", GlobalIndex: uniqueProf},
+			{Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs"},
+			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_email", GlobalIndex: nonUniqueProf},
+			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_code", GlobalIndex: uniqueProf},
 		},
 	})
 	if err != nil {
@@ -2214,10 +2214,10 @@ func TestChildStageBundleRejectsSwappedRelationKinds(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	jsonCol, jsonF := openQualCollection(t, dir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	idx1Col, idx1F := openQualCollection(t, dir, "idx1", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	idx2Col, idx2F := openQualCollection(t, dir, "idx2", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	opaqueCol, opaqueF := openQualCollection(t, dir, "opaque", durable.Options{OpaqueValues: true, MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	jsonCol, jsonF := openQualTable(t, dir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	idx1Col, idx1F := openQualTable(t, dir, "idx1", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	idx2Col, idx2F := openQualTable(t, dir, "idx2", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	opaqueCol, opaqueF := openQualTable(t, dir, "opaque", durable.Options{OpaqueValues: true, MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
 	t.Cleanup(func() {
 		_ = jsonCol.Close()
 		_ = idx1Col.Close()
@@ -2229,16 +2229,16 @@ func TestChildStageBundleRejectsSwappedRelationKinds(t *testing.T) {
 		_ = opaqueF.Close()
 	})
 
-	// Opaque collection in JSON slot 0 must fail.
-	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{opaqueCol, idx1Col, idx2Col}, nil); err == nil {
+	// Opaque table in JSON slot 0 must fail.
+	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{opaqueCol, idx1Col, idx2Col}, nil); err == nil {
 		t.Fatal("NewChildStageBundle accepted opaque collection for RelationJSON")
 	}
-	// Opaque collection in GlobalIndex slot 1 must fail.
-	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{jsonCol, opaqueCol, idx2Col}, nil); err == nil {
+	// Opaque table in GlobalIndex slot 1 must fail.
+	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{jsonCol, opaqueCol, idx2Col}, nil); err == nil {
 		t.Fatal("NewChildStageBundle accepted opaque collection for RelationGlobalIndex")
 	}
-	// Correct non-opaque collections succeed.
-	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{jsonCol, idx1Col, idx2Col}, nil); err != nil {
+	// Correct non-opaque tables succeed.
+	if _, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{jsonCol, idx1Col, idx2Col}, nil); err != nil {
 		t.Fatalf("NewChildStageBundle rejected valid collection bundle: %v", err)
 	}
 }
@@ -2286,16 +2286,16 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 		SourceManifest:   srcManifest,
 		ChildManifests:   [][sha256.Size]byte{srcManifest, srcManifest},
 		Relations: []RelationProfile{
-			{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs"},
-			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_email", GlobalIndex: nonUniqueProf},
-			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_code", GlobalIndex: uniqueProf},
+			{Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs"},
+			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_email", GlobalIndex: nonUniqueProf},
+			{Relation: 3, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_code", GlobalIndex: uniqueProf},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cap, err := NewSourceCapture(part, replicatedstate.TransitionCaptureCollectionName, source.capture)
+	cap, err := NewSourceCapture(part, replicatedstate.TransitionCaptureTableName, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2322,9 +2322,9 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 	}
 
 	rightDir := t.TempDir()
-	rDocs, rDocsF := openQualCollection(t, rightDir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	rIdx1, rIdx1F := openQualCollection(t, rightDir, "docs_idx_email", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	rIdx2, rIdx2F := openQualCollection(t, rightDir, "docs_idx_code", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	rDocs, rDocsF := openQualTable(t, rightDir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	rIdx1, rIdx1F := openQualTable(t, rightDir, "docs_idx_email", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	rIdx2, rIdx2F := openQualTable(t, rightDir, "docs_idx_code", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
 	t.Cleanup(func() {
 		_ = rDocs.Close()
 		_ = rIdx1.Close()
@@ -2334,7 +2334,7 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 		_ = rIdx2F.Close()
 	})
 
-	stage, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{rDocs, rIdx1, rIdx2}, nil)
+	stage, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2402,7 +2402,7 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			reopened, err = NewChildStageBundle(part, set.Children[1], []*durable.Collection{rDocs, rIdx1, rIdx2}, receiptRaw)
+			reopened, err = NewChildStageBundle(part, set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, receiptRaw)
 			if err != nil {
 				return fmt.Errorf("reopen after partial multi-relation apply: %w", err)
 			}
@@ -2422,7 +2422,7 @@ func TestChildStageBundleCrashMidMultiRelationTailBatch(t *testing.T) {
 		t.Fatal("tail not sealed")
 	}
 	// Reopen sealed ChildStageBundle to force full multi-relation verifySealedImage audit.
-	sealedReopened, err := NewChildStageBundle(part, set.Children[1], []*durable.Collection{rDocs, rIdx1, rIdx2}, persistedCursor)
+	sealedReopened, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rDocs, rIdx1, rIdx2}, persistedCursor)
 	if err != nil {
 		t.Fatalf("verifySealedImage after mid-batch crash recovery failed: %v", err)
 	}
@@ -2498,7 +2498,7 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	}
 
 	// Split #1: root -> (childA, childB)
-	cap1, err := NewSourceCapture(part1, replicatedstate.TransitionCaptureCollectionName, root.capture)
+	cap1, err := NewSourceCapture(part1, replicatedstate.TransitionCaptureTableName, root.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2524,9 +2524,9 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	}
 
 	childBDir := t.TempDir()
-	childBSys, childBSysF := openQualCollection(t, childBDir, "system", durable.Options{OpaqueValues: true}, true)
-	childBUser, childBUserF := openQualCollection(t, childBDir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	childBCap, childBCapF := openQualCollection(t, childBDir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	childBSys, childBSysF := openQualTable(t, childBDir, "system", durable.Options{OpaqueValues: true}, true)
+	childBUser, childBUserF := openQualTable(t, childBDir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	childBCap, childBCapF := openQualTable(t, childBDir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	childBTxn, err := durable.NewTxnLog(childBDir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -2560,7 +2560,7 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 		TopologyRecoveryEpoch: rootBinding.TopologyRecoveryEpoch,
 		ShardIncarnation:      sourceCaptureID(95), GroupID: sourceCaptureID(96),
 		ActivePolicyGeneration: rootBinding.ActivePolicyGeneration, ProtectionEpoch: rootBinding.ProtectionEpoch,
-		Distribution:         "orders", Shard: "shard-b",
+		Distribution: "orders", Shard: "shard-b",
 		AllocationGeneration: uint64(part1.children[1].AllocationGeneration),
 		OwnershipEpoch:       uint64(part1.children[1].OwnershipEpoch),
 		SchemaGeneration:     1,
@@ -2572,8 +2572,8 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	childBMachine, _, _, err := stageB.InitializeReplicatedChild(cert1, ChildActivationTarget{
 		Binding:         childBBinding,
 		StaticBootstrap: qualBootstrapSnapshot(),
-		System:          qualCollectionTarget(childBSys, true),
-		User:            replicatedstate.UserCollection{Name: "docs", Target: qualCollectionTarget(childBUser, false)},
+		System:          qualTableTarget(childBSys, true),
+		User:            replicatedstate.UserTable{Name: "docs", Target: qualTableTarget(childBUser, false)},
 		TxnLog:          childBTxn,
 		MachineOptions:  childBOpts,
 	})
@@ -2582,7 +2582,7 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	}
 	childB := &qualShard{
 		dir: childBDir, binding: childBBinding, bootstrap: qualBootstrapSnapshot(),
-		system: childBSys, relations: []*durable.Collection{childBUser}, capture: childBCap,
+		system: childBSys, relations: []*durable.Table{childBUser}, capture: childBCap,
 		txnLog: childBTxn, machineOpts: childBOpts, machine: childBMachine,
 		clientID: sourceCaptureID(97), pruneClientID: sourceCaptureID(98),
 		files: []*os.File{childBSysF, childBUserF, childBCapF},
@@ -2602,7 +2602,7 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cap2, err := NewSourceCapture(part2, replicatedstate.TransitionCaptureCollectionName, childB.capture)
+	cap2, err := NewSourceCapture(part2, replicatedstate.TransitionCaptureTableName, childB.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2628,9 +2628,9 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	}
 
 	b2Dir := t.TempDir()
-	b2Sys, b2SysF := openQualCollection(t, b2Dir, "system", durable.Options{OpaqueValues: true}, true)
-	b2User, b2UserF := openQualCollection(t, b2Dir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
-	b2Cap, b2CapF := openQualCollection(t, b2Dir, replicatedstate.TransitionCaptureCollectionName, qualCaptureOptions(), true)
+	b2Sys, b2SysF := openQualTable(t, b2Dir, "system", durable.Options{OpaqueValues: true}, true)
+	b2User, b2UserF := openQualTable(t, b2Dir, "docs", durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}, true)
+	b2Cap, b2CapF := openQualTable(t, b2Dir, replicatedstate.TransitionCaptureTableName, qualCaptureOptions(), true)
 	b2Txn, err := durable.NewTxnLog(b2Dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -2672,7 +2672,7 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 		TopologyRecoveryEpoch: rootBinding.TopologyRecoveryEpoch,
 		ShardIncarnation:      sourceCaptureID(99), GroupID: sourceCaptureID(100),
 		ActivePolicyGeneration: rootBinding.ActivePolicyGeneration, ProtectionEpoch: rootBinding.ProtectionEpoch,
-		Distribution:         "orders", Shard: "shard-b2",
+		Distribution: "orders", Shard: "shard-b2",
 		AllocationGeneration: uint64(part2.children[1].AllocationGeneration),
 		OwnershipEpoch:       uint64(part2.children[1].OwnershipEpoch),
 		SchemaGeneration:     1,
@@ -2684,8 +2684,8 @@ func TestNonRetainedChildDescendantSplitEndToEnd(t *testing.T) {
 	b2Machine, _, _, err := stageB2.InitializeReplicatedChild(cert2, ChildActivationTarget{
 		Binding:         b2Binding,
 		StaticBootstrap: qualBootstrapSnapshot(),
-		System:          qualCollectionTarget(b2Sys, true),
-		User:            replicatedstate.UserCollection{Name: "docs", Target: qualCollectionTarget(b2User, false)},
+		System:          qualTableTarget(b2Sys, true),
+		User:            replicatedstate.UserTable{Name: "docs", Target: qualTableTarget(b2User, false)},
 		TxnLog:          b2Txn,
 		MachineOptions:  b2Opts,
 	})

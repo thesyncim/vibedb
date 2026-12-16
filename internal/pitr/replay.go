@@ -723,7 +723,7 @@ func RestoreToPointInTime(
 		return nil
 	}
 
-	// Open staged durable collection to materialize replayed KV/mutation state.
+	// Open staged durable table to materialize replayed KV/mutation state.
 	stageDBPath := filepath.Join(stageDir, "restored.vdb")
 	dbFile, restoredCol, err := openStagedRestoreDB(stageDBPath)
 	if err != nil {
@@ -747,7 +747,7 @@ func RestoreToPointInTime(
 	defer func() {
 		_ = segWriter.Close()
 	}()
-	batcher := newRestoreCollectionBatcher(restoredCol)
+	batcher := newRestoreTableBatcher(restoredCol)
 
 	var replayedLSN uint64
 	var machineSink *MachineRestoreSink
@@ -879,7 +879,7 @@ func RestoreToPointInTime(
 }
 
 // RestoredDBOptions returns the canonical durable.Options used to create and
-// reopen the restored.vdb collection produced by RestoreToPointInTime.
+// reopen the restored.vdb table produced by RestoreToPointInTime.
 func RestoredDBOptions() durable.Options {
 	return durable.Options{
 		OpaqueValues:      true,
@@ -890,7 +890,7 @@ func RestoredDBOptions() durable.Options {
 	}
 }
 
-func openStagedRestoreDB(stageDBPath string) (*os.File, *durable.Collection, error) {
+func openStagedRestoreDB(stageDBPath string) (*os.File, *durable.Table, error) {
 	dbFile, err := os.OpenFile(stageDBPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pitr: create staged restore db: %w", err)
@@ -911,14 +911,14 @@ type restorePendingMutation struct {
 	isDelete bool
 }
 
-// restoreCollectionBatcher buffers mutations replayed into restored.vdb up to
+// restoreTableBatcher buffers mutations replayed into restored.vdb up to
 // MaxBatchDocuments / MaxBatchBytes before committing them in a single
 // col.Update call. Same-key mutations within a batch coalesce in exact LSN
 // order (last-write-wins, retaining explicit tombstones for keys that may
 // already exist in earlier flushed batches) so ordering semantics are identical
 // to per-entry Update commits while reducing fsync overhead by up to 1024x.
-type restoreCollectionBatcher struct {
-	col          *durable.Collection
+type restoreTableBatcher struct {
+	col          *durable.Table
 	maxDocs      int
 	maxBytes     int
 	maxKeyBytes  int
@@ -931,18 +931,18 @@ type restoreCollectionBatcher struct {
 	flushCount   int
 }
 
-func newRestoreCollectionBatcher(col *durable.Collection) *restoreCollectionBatcher {
-	return newRestoreCollectionBatcherWithLimits(col, col.MaxBatchDocuments(), col.MaxBatchBytes())
+func newRestoreTableBatcher(col *durable.Table) *restoreTableBatcher {
+	return newRestoreTableBatcherWithLimits(col, col.MaxBatchDocuments(), col.MaxBatchBytes())
 }
 
-func newRestoreCollectionBatcherWithLimits(col *durable.Collection, maxDocs, maxBytes int) *restoreCollectionBatcher {
+func newRestoreTableBatcherWithLimits(col *durable.Table, maxDocs, maxBytes int) *restoreTableBatcher {
 	if maxDocs <= 0 || maxDocs > col.MaxBatchDocuments() {
 		maxDocs = col.MaxBatchDocuments()
 	}
 	if maxBytes <= 0 || maxBytes > col.MaxBatchBytes() {
 		maxBytes = col.MaxBatchBytes()
 	}
-	return &restoreCollectionBatcher{
+	return &restoreTableBatcher{
 		col:         col,
 		maxDocs:     maxDocs,
 		maxBytes:    maxBytes,
@@ -953,7 +953,7 @@ func newRestoreCollectionBatcherWithLimits(col *durable.Collection, maxDocs, max
 	}
 }
 
-func (b *restoreCollectionBatcher) add(key, val []byte, isDelete bool) error {
+func (b *restoreTableBatcher) add(key, val []byte, isDelete bool) error {
 	if len(key) > b.maxKeyBytes {
 		return durable.ErrKeyTooLarge
 	}
@@ -1017,7 +1017,7 @@ func (b *restoreCollectionBatcher) add(key, val []byte, isDelete bool) error {
 	return nil
 }
 
-func (b *restoreCollectionBatcher) ApplyEntry(entry ArchivedEntry) error {
+func (b *restoreTableBatcher) ApplyEntry(entry ArchivedEntry) error {
 	if len(entry.Data) == 0 {
 		return nil
 	}
@@ -1065,7 +1065,7 @@ func (b *restoreCollectionBatcher) ApplyEntry(entry ArchivedEntry) error {
 	return b.add(EntryKey(entry.Group, entry.Index), payload, false)
 }
 
-func (b *restoreCollectionBatcher) Flush() error {
+func (b *restoreTableBatcher) Flush() error {
 	if len(b.entries) == 0 {
 		return nil
 	}
@@ -1096,7 +1096,7 @@ func (b *restoreCollectionBatcher) Flush() error {
 	return nil
 }
 
-func applyEntryToRestoredCollection(col *durable.Collection, entry ArchivedEntry) error {
+func applyEntryToRestoredTable(col *durable.Table, entry ArchivedEntry) error {
 	if len(entry.Data) == 0 {
 		return nil
 	}

@@ -86,7 +86,7 @@ func TestPrimaryOverflowLZ4CompactDiskAndZeroAllocRead(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 	if col.overflowCompressScratch != nil || col.overflowPreparedScratch != nil {
-		t.Fatal("idle collection eagerly allocated overflow compression scratch")
+		t.Fatal("idle table eagerly allocated overflow compression scratch")
 	}
 
 	const count = 32

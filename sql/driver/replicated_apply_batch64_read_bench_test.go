@@ -19,7 +19,7 @@ const replicatedApplyBatch64RuntimeReadRows = batch64Rows * batch64MeasurementBa
 type replicatedApplyBatch64ReadCorpus struct {
 	database    *Database
 	identity    ReplicatedShardStoreIdentity
-	collection  *durable.Collection
+	collection  *durable.Table
 	keys        [][]byte
 	expected    [][]byte
 	permutation []int

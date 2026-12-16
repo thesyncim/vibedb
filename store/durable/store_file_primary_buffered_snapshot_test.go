@@ -25,7 +25,7 @@ func primaryBufferedFixedValue(id, revision int) []byte {
 // fixed-width (see primaryBufferedFixedValue).
 func buildPrimaryBufferedFixedCorpus(
 	t testing.TB, count int,
-) (*store.Collection, []string) {
+) (*store.Table, []string) {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -172,7 +172,7 @@ func TestFilePrimaryBufferedSnapshotCheckpointRetire(t *testing.T) {
 // induced.
 func runPrimarySnapshotCheckpointFaultPass(
 	t *testing.T,
-	built *store.Collection,
+	built *store.Table,
 	keys []string,
 	options Options,
 	fc *faultController,
@@ -228,7 +228,7 @@ func runPrimarySnapshotCheckpointFaultPass(
 	}
 
 	boundaries = []int{dev.Commits()}
-	contents = []map[string]string{snapshotCollectionContent(t, coll)}
+	contents = []map[string]string{snapshotTableContent(t, coll)}
 	for i := 0; i < ops; i++ {
 		opErr := scatter(i)
 		var first *Snapshot
@@ -266,7 +266,7 @@ func runPrimarySnapshotCheckpointFaultPass(
 			t.Fatalf("op %d: unexpected error before any fault: %v", i, opErr)
 		}
 		boundaries = append(boundaries, dev.Commits())
-		contents = append(contents, snapshotCollectionContent(t, coll))
+		contents = append(contents, snapshotTableContent(t, coll))
 	}
 	faulted = dev.Faulted()
 	records = dev.Records()

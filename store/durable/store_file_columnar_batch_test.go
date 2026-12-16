@@ -108,7 +108,7 @@ func TestColumnarBatchWriteBatchSplitsReadsAndReopen(t *testing.T) {
 		}
 	}
 
-	verify := func(t *testing.T, c *Collection) {
+	verify := func(t *testing.T, c *Table) {
 		t.Helper()
 		if !c.IsColumnar() {
 			t.Fatal("IsColumnar() = false after open")
@@ -198,7 +198,7 @@ func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 			sysPath := filepath.Join(dir, "system.vjc")
 			userPath := filepath.Join(dir, "user.vjc")
 
-			openCol := func(path string, opaque bool, cols []columnbatch.ColSpec, create bool) (*os.File, *Collection) {
+			openCol := func(path string, opaque bool, cols []columnbatch.ColSpec, create bool) (*os.File, *Table) {
 				flags := os.O_RDWR
 				if create {
 					flags |= os.O_CREATE | os.O_EXCL
@@ -219,7 +219,7 @@ func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 				if walBacked {
 					opts.Durability = DurabilityBufferedVisible
 				}
-				var c *Collection
+				var c *Table
 				if create {
 					c, err = Create(f, opts)
 				} else {
@@ -238,9 +238,9 @@ func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			members := []NamedCollection{
-				{Name: "system", Collection: sysCol},
-				{Name: "user", Collection: userCol},
+			members := []NamedTable{
+				{Name: "system", Table: sysCol},
+				{Name: "user", Table: userCol},
 			}
 			group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
 				CheckpointEvery: 4,
@@ -250,16 +250,16 @@ func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 				t.Fatalf("NewCheckpointGroup: %v", err)
 			}
 
-			limits := TxnLimits{MaxCollections: 4, MaxDocuments: 128, MaxBytes: 4 << 20}
+			limits := TxnLimits{MaxTables: 4, MaxDocuments: 128, MaxBytes: 4 << 20}
 			for i := uint64(1); i <= 10; i++ {
 				k := fmt.Sprintf("row-%02d", i)
 				doc := fmt.Sprintf(`{"id":%q,"seq":%d,"score":%.1f,"active":true,"meta":{"step":%d}}`, k, i, float64(i)*2.5, i)
 				if err := group.UpdateConsecutive(i, i, members, limits, func(db *DatabaseBatch) error {
-					sb, err := db.CollectionHandle(sysCol)
+					sb, err := db.TableHandle(sysCol)
 					if err != nil {
 						return err
 					}
-					ub, err := db.CollectionHandle(userCol)
+					ub, err := db.TableHandle(userCol)
 					if err != nil {
 						return err
 					}
@@ -318,18 +318,18 @@ func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 				sysOpts.Durability = DurabilityBufferedVisible
 				userOpts.Durability = DurabilityBufferedVisible
 			}
-			reqs := []TransactionCollectionOpen{
+			reqs := []TransactionTableOpen{
 				{File: sysF2, Options: sysOpts},
 				{File: userF2, Options: userOpts},
 			}
 			names := []string{"system", "user"}
-			var cols []*Collection
+			var cols []*Table
 			var log2 *TxnLog
 			var group2 *CheckpointGroup
 			if walBacked {
-				cols, log2, group2, err = OpenCollectionsWithWALBackedCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 4})
+				cols, log2, group2, err = OpenTablesWithWALBackedCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 4})
 			} else {
-				cols, log2, group2, err = OpenCollectionsWithCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 4})
+				cols, log2, group2, err = OpenTablesWithCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 4})
 			}
 			if err != nil {
 				t.Fatalf("reopen CheckpointGroup: %v", err)
@@ -343,7 +343,7 @@ func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
 			}()
 			sysCol2, userCol2 := cols[0], cols[1]
 			if !userCol2.IsColumnar() {
-				t.Fatal("reopened user collection lost IsColumnar()")
+				t.Fatal("reopened user table lost IsColumnar()")
 			}
 
 			applied, found, err := sysCol2.AppendRaw(nil, []byte("applied"))

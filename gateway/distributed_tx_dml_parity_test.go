@@ -165,7 +165,7 @@ func startLiveRF3BundleShardGroup(
 		apply, _, err := raftmember.OpenPreparedApply(
 			wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
 				MaxSessions: 32, RetryWindow: 8,
-				TxnLimits: durable.TxnLimits{MaxCollections: 8, MaxDocuments: 2048, MaxBytes: 64 << 20},
+				TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 2048, MaxBytes: 64 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					Format:        sqldriver.ReplicatedPlacementProfileFormat,
 					ShardKeys:     base.UserPrimaryKeys,
@@ -538,16 +538,16 @@ type liveRF3ParityHarness struct {
 	gatewayNode rafttransport.NodeID
 	userAuth    serviceauthz.Authority
 
-	usersLeft   *liveRF3ShardGroup
-	usersRight  *liveRF3ShardGroup
-	stagingAll  *liveRF3ShardGroup
-	snapshot    *Snapshot
-	holder      *CatalogHolder
-	replicated  *ReplicatedExecutor
-	executor    *Executor
+	usersLeft    *liveRF3ShardGroup
+	usersRight   *liveRF3ShardGroup
+	stagingAll   *liveRF3ShardGroup
+	snapshot     *Snapshot
+	holder       *CatalogHolder
+	replicated   *ReplicatedExecutor
+	executor     *Executor
 	participants *ReplicatedShardParticipantStore
-	coord       *distributedtxn.InteractiveCoordinator
-	server      *pgwire.Server
+	coord        *distributedtxn.InteractiveCoordinator
+	server       *pgwire.Server
 
 	leftIDs     []int
 	rightIDs    []int

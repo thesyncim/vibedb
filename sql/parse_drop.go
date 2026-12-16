@@ -58,7 +58,7 @@ func (p *Parser) parseDropTable() error {
 		}
 		p.drop.IfExists = true
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func (p *Parser) parseDropTable() error {
 		multiple = true
 		for p.tok.kind == tokComma {
 			p.advance()
-			if _, _, err := p.parseCollectionName(); err != nil {
+			if _, _, err := p.parseTableName(); err != nil {
 				return err
 			}
 		}
@@ -129,7 +129,7 @@ func (p *Parser) parseDropIndex() error {
 		)
 	}
 	if p.acceptKeyword(kwOn) {
-		table, pos, err := p.parseCollectionName()
+		table, pos, err := p.parseTableName()
 		if err != nil {
 			return err
 		}
@@ -157,7 +157,7 @@ func (p *Parser) parseTruncate() error {
 	p.truncatePositions = p.truncatePositions[:0]
 	p.advance() // TRUNCATE
 	p.acceptKeyword(kwTable)
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -166,7 +166,7 @@ func (p *Parser) parseTruncate() error {
 	p.truncatePositions = append(p.truncatePositions, pos)
 	for p.tok.kind == tokComma {
 		p.advance()
-		nextName, nextPos, err := p.parseCollectionName()
+		nextName, nextPos, err := p.parseTableName()
 		if err != nil {
 			return err
 		}

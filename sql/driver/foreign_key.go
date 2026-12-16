@@ -857,7 +857,7 @@ type fkMatchedRow struct {
 // fkMutationPlan stages a primary mutation and all recursively cascaded
 // referential actions (CASCADE / SET NULL / SET DEFAULT) across one or more
 // tables in memory, validates all constraints, and then commits atomically
-// (via single-table Update, multi-table durable.UpdateCollections, or tx staging).
+// (via single-table Update, multi-table durable.UpdateTables, or tx staging).
 type fkMutationPlan struct {
 	db          *database
 	tx          *tx // nil in autocommit
@@ -1875,31 +1875,31 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		return mapDurableUniqueConstraintError(err)
 	}
 
-	// Multi-table atomic commit via d.txnLog (UpdateCollections).
+	// Multi-table atomic commit via d.txnLog (UpdateTables).
 	if p.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
-	members := make([]durable.NamedCollection, 0, len(p.db.tables))
+	members := make([]durable.NamedTable, 0, len(p.db.tables))
 	for name, t := range p.db.tables {
 		if t.collection == nil {
 			continue
 		}
-		members = append(members, durable.NamedCollection{
-			Name: name, Collection: t.collection,
+		members = append(members, durable.NamedTable{
+			Name: name, Table: t.collection,
 		})
 	}
-	slices.SortFunc(members, func(a, b durable.NamedCollection) int {
+	slices.SortFunc(members, func(a, b durable.NamedTable) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	before := make(map[string]uint64, len(dirty))
 	for _, name := range dirty {
 		before[name] = p.db.tables[name].collection.Generation()
 	}
-	err := durable.UpdateCollections(
+	err := durable.UpdateTables(
 		p.db.txnLog, members, p.db.txnLimits,
 		func(batch *durable.DatabaseBatch) error {
 			for _, name := range dirty {
-				wb, batchErr := batch.Collection(name)
+				wb, batchErr := batch.Table(name)
 				if batchErr != nil {
 					return batchErr
 				}

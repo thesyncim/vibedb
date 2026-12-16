@@ -374,11 +374,11 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 	// excludes a concurrent group update; member writers protect inlineFree and
 	// durableState while this exact image is copied.
 	g.log.commitMu.Lock()
-	order := make([]*Collection, len(g.members))
+	order := make([]*Table, len(g.members))
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, collection := range order {
 		collection.writer.Lock()
 	}
@@ -470,7 +470,7 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 	return ExactRootVectorCapture{Vector: selected, Floors: floors, Changed: changed}, nil
 }
 
-func exactRootImageLocked(collection *Collection) (storeio.InlineSuperblock, error) {
+func exactRootImageLocked(collection *Table) (storeio.InlineSuperblock, error) {
 	if collection == nil {
 		return storeio.InlineSuperblock{}, ErrCheckpointGroupCorrupt
 	}
@@ -491,13 +491,13 @@ func exactRootImageLocked(collection *Collection) (storeio.InlineSuperblock, err
 }
 
 // openAtAuthenticatedRoot repairs one member's mutable root slots from an
-// already selected complete vector image before ordinary collection bootstrap.
+// already selected complete vector image before ordinary table bootstrap.
 // The caller must have authenticated the vector/member association; this
 // function deliberately performs no fallback or cross-member root selection.
 
-// OpenCollectionsAtAuthenticatedRoot opens every fixed member from one
+// OpenTablesAtAuthenticatedRoot opens every fixed member from one
 // selected vector. It validates the complete member set before exposing any
-// collection and closes every partially opened handle on failure. Journals
+// table and closes every partially opened handle on failure. Journals
 // must already be empty because this foundation selects a folded root while
 // leaving the production journal protocol authoritative.
 

@@ -51,7 +51,7 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 
-	source := &store.Collection{}
+	source := &store.Table{}
 	for row := range rows {
 		doc := fmt.Appendf(nil,
 			`{"label":"c%016x","n":%d}`,
@@ -62,7 +62,7 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary: %v", err)
 	}
@@ -87,7 +87,7 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 
-	source := &store.Collection{}
+	source := &store.Table{}
 	for row := range rows {
 		doc := fmt.Appendf(nil,
 			`{"label":"%s","n":%d}`,
@@ -98,7 +98,7 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary wide: %v", err)
 	}

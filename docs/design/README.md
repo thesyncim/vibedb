@@ -3,7 +3,7 @@
 [Documentation](../README.md) / Design · [Stability](../status.md)
 
 Start with the [architecture](../architecture.md). For a local write,
-follow the collection through validation, publication and recovery. For a
+follow the table through validation, publication and recovery. For a
 cluster write, first identify the groups that own the row and its indexes.
 
 ## Embedded and storage layers
@@ -11,7 +11,7 @@ cluster write, first identify the groups that own the row and its indexes.
 | Layer | Covers | Guide |
 | --- | --- | --- |
 | System | Embedded layers and distributed physical nodes | [Architecture](../architecture.md) |
-| Data | Collections, keys, canonical JSON, schemas, indexes | [Data model](../data-model.md) |
+| Data | Tables, keys, canonical JSON, schemas, indexes | [Data model](../data-model.md) |
 | Execution | Access paths, relational operators, plans, budgets | [Query execution](query-execution.md) |
 | Transactions | Serializable conflict detection and crash-atomic commit | [Transactions](../transactions.md) |
 | Persistence | Write profiles, recovery journals, crash boundaries | [Durability](../durability.md) |

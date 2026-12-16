@@ -37,7 +37,7 @@ type childPreparationWire struct {
 	Operation        [32]byte             `json:"operation"`
 	AllocationDigest [32]byte             `json:"allocation_digest"`
 	Descriptor       autosplit.SplitChild `json:"descriptor"`
-	Collection       string               `json:"collection"`
+	Table            string               `json:"collection"`
 	Target           persistedChildTarget `json:"target"`
 	Replica          uint8                `json:"replica"`
 }
@@ -97,7 +97,7 @@ func (preparation ChildPreparation) Descriptor() autosplit.SplitChild {
 	result.Leaders = append([]distribution.EndpointID(nil), result.Leaders...)
 	return result
 }
-func (preparation ChildPreparation) Collection() string { return preparation.collection }
+func (preparation ChildPreparation) Table() string { return preparation.collection }
 
 func AppendChildPreparation(dst []byte, preparation ChildPreparation) ([]byte, error) {
 	if !validChildPreparation(preparation) {
@@ -113,7 +113,7 @@ func AppendChildPreparation(dst []byte, preparation ChildPreparation) ([]byte, e
 				[]distribution.EndpointID(nil), preparation.descriptor.Leaders...,
 			),
 		},
-		Collection: preparation.collection, Replica: preparation.replica,
+		Table: preparation.collection, Replica: preparation.replica,
 		Target: persistedChildTarget{
 			Child: preparation.target.Child, Endpoint: preparation.target.Endpoint,
 			Replicas:               persistChildReplicas(preparation.target.Replicas),
@@ -170,7 +170,7 @@ func OpenChildPreparation(raw []byte) (ChildPreparation, error) {
 			OwnershipEpoch:       wire.Descriptor.OwnershipEpoch,
 			Leaders:              append([]distribution.EndpointID(nil), wire.Descriptor.Leaders...),
 		},
-		wire.Collection, target, wire.Replica,
+		wire.Table, target, wire.Replica,
 	)
 }
 

@@ -180,7 +180,7 @@ func TestMachineOwnershipTransitionOrdersServingFenceAndSurvivesReopen(t *testin
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen at transitioned binding: %v", err)

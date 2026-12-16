@@ -8,7 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// An online USING tin declaration on a durable collection publishes the
+// An online USING tin declaration on a durable table publishes the
 // declaration in a catalog-only generation: postings build lazily per
 // generation on first query use, so unlike exact indexes there is no scan.
 // The declaration is usable immediately and survives reopen.
@@ -20,7 +20,7 @@ func TestDurableDeclaresTinIndexOnline(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := testDatabaseOptions()
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,9 +87,9 @@ func TestDurableDeclaresTinIndexOnline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	redocs, ok := reopened.Collection("docs")
+	redocs, ok := reopened.Table("docs")
 	if !ok {
-		t.Fatal("reopened database lost collection docs")
+		t.Fatal("reopened database lost table docs")
 	}
 	rsnap, err := redocs.Snapshot()
 	if err != nil {
@@ -140,7 +140,7 @@ func TestDurablePersistsTinIndexDefinitions(t *testing.T) {
 		{Name: "id_exact", Paths: []string{"/id"}},
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,9 +155,9 @@ func TestDurablePersistsTinIndexDefinitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	redocs, ok := reopened.Collection("docs")
+	redocs, ok := reopened.Table("docs")
 	if !ok {
-		t.Fatal("reopened database lost collection docs")
+		t.Fatal("reopened database lost table docs")
 	}
 	assertTinAdvertised(t, redocs, true)
 	// Writes keep working beside the declaration, and the document reads back.
@@ -171,7 +171,7 @@ func TestDurablePersistsTinIndexDefinitions(t *testing.T) {
 	}
 }
 
-func assertTinAdvertised(t *testing.T, docs *Collection, reopened bool) {
+func assertTinAdvertised(t *testing.T, docs *Table, reopened bool) {
 	t.Helper()
 	snap, err := docs.Snapshot()
 	if err != nil {
@@ -227,11 +227,11 @@ func TestDurableRejectsMalformedTinDefinitions(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if _, err := db.CreateCollection("docs", options); err == nil {
-				t.Fatal("CreateCollection with malformed tin = nil")
+			if _, err := db.CreateTable("docs", options); err == nil {
+				t.Fatal("CreateTable with malformed tin = nil")
 			} else if !errors.Is(err, store.ErrIndexDefinition) &&
 				!errors.Is(err, store.ErrIndexExists) {
-				t.Fatalf("CreateCollection with malformed tin = %v", err)
+				t.Fatalf("CreateTable with malformed tin = %v", err)
 			}
 		})
 	}

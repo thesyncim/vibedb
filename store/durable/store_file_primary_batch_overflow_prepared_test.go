@@ -8,12 +8,12 @@ import (
 	"testing"
 )
 
-// TestCollectionUpdateOverflowCompressesEachValueOnce pins the batch lane's
+// TestTableUpdateOverflowCompressesEachValueOnce pins the batch lane's
 // single compression pass: the plan keeps every out-of-line piece in its
 // stored form and the admission encodes from those pieces. It covers a
 // compressible value, a multi-piece value, and an incompressible value whose
 // piece stays raw, then reads everything back before and after a reopen.
-func TestCollectionUpdateOverflowCompressesEachValueOnce(t *testing.T) {
+func TestTableUpdateOverflowCompressesEachValueOnce(t *testing.T) {
 	options := primaryBatchOverflowOptions(DurabilityBufferedVisible)
 	options.MaxDocumentBytes = 256 << 10
 	options.ResidentBytes = 64 << 20

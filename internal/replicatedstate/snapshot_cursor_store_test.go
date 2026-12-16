@@ -149,7 +149,7 @@ func TestSnapshotCursorStoreRejectsForeignArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	header, digest, err := makeSnapshotArtifactHeader(
-		stateEnvelope, string(foreign.manifest.UserCollection),
+		stateEnvelope, string(foreign.manifest.UserTable),
 		int(foreign.manifest.TargetChunkBytes),
 	)
 	if err != nil {
@@ -165,7 +165,7 @@ func TestSnapshotCursorStoreRejectsForeignArtifact(t *testing.T) {
 	foreign.manifest.PayloadBytes = 0
 	foreign.encodedBytes = uint64(len(header))
 	foreign.previousKeyBytes = 0
-	foreign.currentCollection = SnapshotArtifactSystem
+	foreign.currentTable = SnapshotArtifactSystem
 	foreign.stateRowSeen = false
 	foreign.expectedStateDocument = stateEnvelope
 	foreignRaw, err := AppendSnapshotArtifactCursor(nil, &foreign)

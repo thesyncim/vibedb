@@ -720,7 +720,7 @@ func prepareDevTestReplica(
 	apply := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
+			MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{primaryKey},
@@ -1003,7 +1003,7 @@ func writeDevTestProcessManifest(
 		AllocationGeneration: prepare.AllocationGeneration, ShardIncarnation: shardIncarnation,
 		GroupID: groupID, MemberID: prepare.MemberID, StoreID: storeID}
 	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: prepare.Apply.MaxSessions, RetryWindow: prepare.Apply.RetryWindow,
-		TxnLimits: durable.TxnLimits{MaxCollections: prepare.Apply.MaxCollections, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
+		TxnLimits: durable.TxnLimits{MaxTables: prepare.Apply.MaxTables, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
 		Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: prepare.Apply.ShardKeys, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
@@ -1044,10 +1044,10 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 	apply := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
+			MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:   sqldriver.ReplicatedPlacementProfileFormat,
+			Format:    sqldriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: []string{devDataPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},

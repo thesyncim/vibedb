@@ -83,10 +83,10 @@ func TestDataReadCutAdmission(t *testing.T) {
 		floor uint64
 		want  error
 	}{
-		{[]replication.RelationID{}, 1, ErrInvalidCollection},
-		{[]replication.RelationID{0}, 1, ErrInvalidCollection},
-		{[]replication.RelationID{3}, 1, ErrInvalidCollection},
-		{[]replication.RelationID{1, 1}, 1, ErrInvalidCollection},
+		{[]replication.RelationID{}, 1, ErrInvalidTable},
+		{[]replication.RelationID{0}, 1, ErrInvalidTable},
+		{[]replication.RelationID{3}, 1, ErrInvalidTable},
+		{[]replication.RelationID{1, 1}, 1, ErrInvalidTable},
 		{[]replication.RelationID{1}, 0, ErrReadBehind},
 		{[]replication.RelationID{1}, fixture.machine.Published().Applied + 1, ErrReadBehind},
 	} {

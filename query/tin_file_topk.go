@@ -17,7 +17,7 @@ import (
 var errFileTinBatchTooLarge = errors.New("query: durable tin top-K batch exceeded memory limit")
 
 // fileTinParseCacheEntry remembers one parsed TINQL query keyed by
-// (collection router, snapshot generation, index path, raw pattern).
+// (table router, snapshot generation, index path, raw pattern).
 // Because a generation's dictionary is immutable, a cache hit avoids
 // re-parsing TINQL and re-allocating term/AST slices on warm re-executions.
 type fileTinParseCacheEntry struct {

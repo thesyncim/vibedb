@@ -14,13 +14,13 @@ import (
 	"github.com/thesyncim/vibejson/document"
 )
 
-// IsColumnar reports whether this collection encodes its primary leaves using
+// IsColumnar reports whether this table encodes its primary leaves using
 // the native "VCSB" typed columnar leaf format.
-func (c *Collection) IsColumnar() bool {
+func (c *Table) IsColumnar() bool {
 	return c.isColumnar()
 }
 
-func (c *Collection) isColumnar() bool {
+func (c *Table) isColumnar() bool {
 	return c != nil && len(c.options.ColumnarCols) > 0
 }
 
@@ -309,7 +309,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 	return dst
 }
 
-func (c *Collection) appendColumnarLeafValue(
+func (c *Table) appendColumnarLeafValue(
 	dst []byte,
 	lease *storeio.PageLease,
 	storeID [16]byte,
@@ -359,7 +359,7 @@ func columnarLeafContains(
 	return found, nil
 }
 
-func (c *Collection) decodeColumnarLeafRecords(
+func (c *Table) decodeColumnarLeafRecords(
 	lease *storeio.PageLease,
 	bucket storeio.BucketID,
 ) ([]storeio.CommonPrimaryLeafRecord, error) {
@@ -416,7 +416,7 @@ func (c *Collection) decodeColumnarLeafRecords(
 	}
 }
 
-func (c *Collection) buildColumnarPrimaryBatchLeaf(
+func (c *Table) buildColumnarPrimaryBatchLeaf(
 	baseGen uint64,
 	leaf *primaryBatchLeaf,
 	leafLease *storeio.PageLease,
@@ -576,7 +576,7 @@ func (c *Collection) buildColumnarPrimaryBatchLeaf(
 	return nil, nil
 }
 
-func (c *Collection) fitColumnarStructuralLeaf(
+func (c *Table) fitColumnarStructuralLeaf(
 	generation uint64,
 	bucket storeio.BucketID,
 	rows []storeio.CommonPrimaryLeafRecord,
@@ -615,7 +615,7 @@ func (c *Collection) fitColumnarStructuralLeaf(
 	return len(image), nil
 }
 
-func (c *Collection) planColumnarPrimaryBatchTopologyCuts(
+func (c *Table) planColumnarPrimaryBatchTopologyCuts(
 	baseRows, prospective []storeio.CommonPrimaryLeafRecord,
 ) ([][]byte, [][]byte, error) {
 	unionKeys := make([][]byte, 0, len(baseRows)+len(prospective))
@@ -734,7 +734,7 @@ func columnarPrefixUpperBound(prefix []byte) ([]byte, bool) {
 	return nil, false
 }
 
-func (c *Collection) rangeColumnarPrimaryGraphBuffer(
+func (c *Table) rangeColumnarPrimaryGraphBuffer(
 	state *fileStoreState,
 	generation uint64,
 	lower, upper, prefix, scratch []byte,

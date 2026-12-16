@@ -17,7 +17,7 @@ import (
 // crash sweeps fast and deterministic.
 func journalTestOptions(strength CheckpointStrength) Options {
 	return Options{
-		Collection:         store.Options{ChunkDocuments: 1},
+		Table:              store.Options{ChunkDocuments: 1},
 		Backend:            BackendPortable,
 		ResidentBytes:      32 << 20,
 		Durability:         DurabilityBufferedVisible,
@@ -71,9 +71,9 @@ func journalOverflowValue(i int) []byte {
 	return []byte(fmt.Sprintf(`{"i":%d,"pad":%q}`, i, strings.Repeat("p", 1024)))
 }
 
-// seedPrimaryCollection builds a one-document ordered primary graph so a plain
+// seedPrimaryTable builds a one-document ordered primary graph so a plain
 // CreateFromPrimary produces a mutable primary store.
-func seedPrimaryCollection(t testing.TB) *store.Collection {
+func seedPrimaryTable(t testing.TB) *store.Table {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -109,7 +109,7 @@ func copyFileForCrash(t *testing.T, src, dst string) {
 // every acknowledgement intact after a clean checkpointing Close.
 func TestRecoveryJournalRoundTrip(t *testing.T) {
 	options := journalTestOptions(CheckpointPowerSafe)
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
 
@@ -163,7 +163,7 @@ func TestRecoveryJournalRoundTrip(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer coll.Close()
-	got := snapshotCollectionContent(t, coll)
+	got := snapshotTableContent(t, coll)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("key-%04d", i)
 		if got[key] != string(journalValue(i)) {
@@ -180,7 +180,7 @@ func TestRecoveryJournalRoundTrip(t *testing.T) {
 // clean checkpointing Close.
 func TestSyncPrimaryJournalRoundTrip(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
 
@@ -260,7 +260,7 @@ func TestSyncPrimaryJournalRoundTrip(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer coll.Close()
-	if got := snapshotCollectionContent(t, coll); !mapsEqual(got, want) {
+	if got := snapshotTableContent(t, coll); !mapsEqual(got, want) {
 		t.Fatalf("reopen after clean close mismatched: got %d keys want %d", len(got), len(want))
 	}
 }
@@ -384,7 +384,7 @@ func TestSyncJournalDefersOverflowCapacityUntilFirstLargeRecord(t *testing.T) {
 // journal sync and the in-memory publish loses nothing.
 func TestSyncPrimaryJournaledRecordReplayedAfterCrashWindow(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
 
@@ -464,7 +464,7 @@ func TestSyncPrimaryJournaledRecordReplayedAfterCrashWindow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: reopen crash image: %v", label, err)
 		}
-		got := snapshotCollectionContent(t, rc)
+		got := snapshotTableContent(t, rc)
 		if got[crashKey] != string(crashVal) {
 			t.Fatalf("%s: synced-but-unpublished record was not replayed: got %q want %q",
 				label, got[crashKey], crashVal)
@@ -491,7 +491,7 @@ func TestSyncPrimaryJournaledRecordReplayedAfterCrashWindow(t *testing.T) {
 // deterministic, not a fresh allocation whose bytes could drift.
 func TestSyncPrimaryJournaledOverflowReplayIsDeterministic(t *testing.T) {
 	options := syncPrimaryOverflowJournalTestOptions()
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
 
@@ -569,7 +569,7 @@ func TestSyncPrimaryJournaledOverflowReplayIsDeterministic(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: reopen crash image: %v", label, err)
 		}
-		got := snapshotCollectionContent(t, rc)
+		got := snapshotTableContent(t, rc)
 		if got[crashKey] != string(crashVal) {
 			t.Fatalf("%s: synced-but-unpublished overflow record was not replayed: got %q want overflow value",
 				label, got[crashKey])
@@ -601,7 +601,7 @@ func TestRecoveryJournalReplayReconstructsAcks(t *testing.T) {
 	} {
 		t.Run(strength.name, func(t *testing.T) {
 			options := journalTestOptions(strength.strength)
-			built := seedPrimaryCollection(t)
+			built := seedPrimaryTable(t)
 			dir := t.TempDir()
 			path := filepath.Join(dir, "store.vibe")
 
@@ -659,7 +659,7 @@ func TestRecoveryJournalReplayReconstructsAcks(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: reopen crash image: %v", label, err)
 				}
-				got := snapshotCollectionContent(t, rc)
+				got := snapshotTableContent(t, rc)
 				if !mapsEqual(got, want) {
 					t.Fatalf("%s: recovered %d keys, want %d (mismatch)", label, len(got), len(want))
 				}
@@ -688,7 +688,7 @@ func TestRecoveryJournalFullForcesCheckpoint(t *testing.T) {
 	// Filesystem strength keeps the thousands of per-ack syncs off the F_FULLFSYNC
 	// drive-drain path; the full-forced checkpoint it exercises is strength-blind.
 	options := journalTestOptions(CheckpointFilesystem)
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
 
@@ -750,7 +750,7 @@ func TestRecoveryJournalFullForcesCheckpoint(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer coll.Close()
-	got := snapshotCollectionContent(t, coll)
+	got := snapshotTableContent(t, coll)
 	if !mapsEqual(got, want) {
 		t.Fatalf("reopen after full-forced checkpoint mismatched: got %d keys want %d",
 			len(got), len(want))
@@ -766,7 +766,7 @@ func TestRecoveryJournalRequiresPrimaryLayout(t *testing.T) {
 
 	// The primary path succeeds and journals: a Put must record at least one
 	// journal acknowledgement.
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	primaryPath := filepath.Join(dir, "primary.vibe")
 	pf, err := os.OpenFile(primaryPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -800,7 +800,7 @@ func TestRecoveryJournalRequiresPrimaryLayout(t *testing.T) {
 // mutations.
 func TestRecoveryJournalMissingFailsClosed(t *testing.T) {
 	options := journalTestOptions(CheckpointPowerSafe)
-	built := seedPrimaryCollection(t)
+	built := seedPrimaryTable(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
 

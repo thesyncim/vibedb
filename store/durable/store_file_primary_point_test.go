@@ -15,7 +15,7 @@ import (
 
 func buildFilePrimaryCorpus(
 	t testing.TB, count int,
-) (*store.Collection, []string, [][]byte) {
+) (*store.Table, []string, [][]byte) {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -61,7 +61,7 @@ func redundantPrimaryDocument(at int) []byte {
 // class-5 rows end to end.
 func buildRedundantPrimaryCorpus(
 	t testing.TB, count int,
-) (*store.Collection, []string, [][]byte) {
+) (*store.Table, []string, [][]byte) {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -188,7 +188,7 @@ func filePrimaryLeafClassCounts(
 
 func createPrimaryPointFile(
 	t testing.TB,
-	built *store.Collection,
+	built *store.Table,
 	options Options,
 	name string,
 ) *os.File {

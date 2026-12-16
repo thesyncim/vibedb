@@ -2044,7 +2044,7 @@ func (e *ephemeralClusterTable) deleteDoc(pk string) bool {
 }
 
 func (e *ephemeralClusterTable) populateStoreDB(db *store.Database) error {
-	col, err := db.CreateCollection(e.name, store.Options{})
+	col, err := db.CreateTable(e.name, store.Options{})
 	if err != nil {
 		return err
 	}
@@ -2102,7 +2102,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 					return err
 				}
 			} else {
-				if _, err := db.CreateCollection(name, store.Options{}); err != nil {
+				if _, err := db.CreateTable(name, store.Options{}); err != nil {
 					return err
 				}
 			}
@@ -2114,7 +2114,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		if orig, ok := s.txDDL.renamedFrom[name]; ok && orig != "" {
 			sourceTable = orig
 		}
-		col, err := db.CreateCollection(name, store.Options{})
+		col, err := db.CreateTable(name, store.Options{})
 		if err != nil {
 			return err
 		}
@@ -2152,7 +2152,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		}
 	}
 
-	driving := p.compiled.Collection()
+	driving := p.compiled.Table()
 	if driving == "" && len(refs) > 0 {
 		driving = refs[0]
 	}

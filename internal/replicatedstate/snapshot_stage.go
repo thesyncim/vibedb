@@ -16,7 +16,7 @@ import (
 
 // SnapshotCursorPersistence must durably replace the receiver's cursor before
 // returning. raw is borrowed only for the call. The stager orders every named
-// collection update before invoking this function, so a crash can replay at
+// table update before invoking this function, so a crash can replay at
 // most one uncheckpointed artifact chunk.
 type SnapshotCursorPersistence func(raw []byte) error
 
@@ -29,26 +29,26 @@ const DefaultSnapshotStageCheckpointBytes = 64 << 20
 type SnapshotArtifactStageOptions struct {
 	CheckpointBytes uint64
 	// Capture is the private opaque transition-capture destination authenticated
-	// by the third artifact collection.
-	Capture CollectionTarget
+	// by the third artifact table.
+	Capture TableTarget
 	// LocalIndexes is the exact singleton relation profile. Bundle stages
-	// carry this profile in each RelationCollection instead.
+	// carry this profile in each RelationTable instead.
 	LocalIndexes []store.IndexDefinition
 }
 
 // SnapshotArtifactStage applies verified chunks only to caller-owned,
-// non-serving durable collections. It never publishes routing, ownership, Raft
+// non-serving durable tables. It never publishes routing, ownership, Raft
 // storage, or a serving Machine. One stage is serial; concurrent Receive or
 // OpenCandidate calls are rejected by its mutex and terminal state.
 type SnapshotArtifactStage struct {
 	mu sync.Mutex
 
 	expected     SnapshotArtifactManifest
-	system       CollectionTarget
-	user         CollectionTarget
+	system       TableTarget
+	user         TableTarget
 	localIndexes []store.IndexDefinition
-	relations    []relationCollection
-	capture      CollectionTarget
+	relations    []relationTable
+	capture      TableTarget
 	cursor       *SnapshotArtifactCursor
 
 	payloadBuffer   []byte
@@ -65,8 +65,8 @@ type SnapshotArtifactStage struct {
 // replacement. Final Machine open validates their exact contents.
 func NewSnapshotArtifactStage(
 	expected SnapshotArtifactManifest,
-	system CollectionTarget,
-	user CollectionTarget,
+	system TableTarget,
+	user TableTarget,
 	persistedCursor []byte,
 ) (*SnapshotArtifactStage, error) {
 	return NewSnapshotArtifactStageWithOptions(
@@ -78,8 +78,8 @@ func NewSnapshotArtifactStage(
 // explicit replay/checkpoint budget.
 func NewSnapshotArtifactStageWithOptions(
 	expected SnapshotArtifactManifest,
-	system CollectionTarget,
-	user CollectionTarget,
+	system TableTarget,
+	user TableTarget,
 	persistedCursor []byte,
 	options SnapshotArtifactStageOptions,
 ) (*SnapshotArtifactStage, error) {
@@ -96,8 +96,8 @@ func NewSnapshotArtifactStageWithOptions(
 // identity; names remain cold authenticated open metadata.
 func NewBundleSnapshotArtifactStage(
 	expected SnapshotArtifactManifest,
-	system CollectionTarget,
-	relations []RelationCollection,
+	system TableTarget,
+	relations []RelationTable,
 	persistedCursor []byte,
 ) (*SnapshotArtifactStage, error) {
 	return NewBundleSnapshotArtifactStageWithOptions(
@@ -110,15 +110,15 @@ func NewBundleSnapshotArtifactStage(
 // optional proven transition-capture destination.
 func NewBundleSnapshotArtifactStageWithOptions(
 	expected SnapshotArtifactManifest,
-	system CollectionTarget,
-	relations []RelationCollection,
+	system TableTarget,
+	relations []RelationTable,
 	persistedCursor []byte,
 	options SnapshotArtifactStageOptions,
 ) (*SnapshotArtifactStage, error) {
 	if !expected.Bundle {
 		return nil, fmt.Errorf("%w: singleton artifact requires singleton stage", ErrSnapshotStage)
 	}
-	prepared, manifestDigest, err := prepareRelationCollections(expected.State.Binding, relations)
+	prepared, manifestDigest, err := prepareRelationTables(expected.State.Binding, relations)
 	if err != nil || manifestDigest != expected.RelationManifestDigest ||
 		len(prepared) != len(expected.Relations) {
 		return nil, errors.Join(
@@ -128,26 +128,26 @@ func NewBundleSnapshotArtifactStageWithOptions(
 	for index := range prepared {
 		relation, certificate := &prepared[index], &expected.Relations[index]
 		if relation.id != certificate.Relation || relation.kind != certificate.Kind ||
-			!bytes.Equal([]byte(relation.name), certificate.Collection) ||
+			!bytes.Equal([]byte(relation.name), certificate.Table) ||
 			certificate.ImageDigest == ([32]byte{}) {
 			return nil, fmt.Errorf("%w: relation %d certificate", ErrSnapshotStage, index+1)
 		}
 		for prior := 0; prior < index; prior++ {
-			if relation.target.Collection == prepared[prior].target.Collection {
+			if relation.target.Table == prepared[prior].target.Table {
 				return nil, fmt.Errorf("%w: duplicate relation target", ErrSnapshotStage)
 			}
 		}
 	}
 	return newSnapshotArtifactStage(
-		expected, system, CollectionTarget{}, prepared, persistedCursor, options,
+		expected, system, TableTarget{}, prepared, persistedCursor, options,
 	)
 }
 
 func newSnapshotArtifactStage(
 	expected SnapshotArtifactManifest,
-	system CollectionTarget,
-	user CollectionTarget,
-	relations []relationCollection,
+	system TableTarget,
+	user TableTarget,
+	relations []relationTable,
 	persistedCursor []byte,
 	options SnapshotArtifactStageOptions,
 ) (*SnapshotArtifactStage, error) {
@@ -182,7 +182,7 @@ func newSnapshotArtifactStage(
 		}
 	}
 	capture := options.Capture
-	captureOptional := capture.Collection == nil && expected.CaptureRows == 0 &&
+	captureOptional := capture.Table == nil && expected.CaptureRows == 0 &&
 		expected.CaptureImageDigest == snapshotArtifactEmptyCaptureImageDigest()
 	if err := capture.validate(); !captureOptional && (err != nil || capture.Validation != ValidationOpaqueBinary ||
 		capture.ValidationDigest != ([32]byte{}) || capture.Validator != nil ||
@@ -190,16 +190,16 @@ func newSnapshotArtifactStage(
 		capture.Limits.MaxDocumentBytes > MaxTransitionCaptureRecordBytes) {
 		return nil, fmt.Errorf("%w: capture target: %v", ErrSnapshotStage, err)
 	}
-	if len(relations) == 0 && (system.Collection == user.Collection ||
-		user.Collection == capture.Collection ||
+	if len(relations) == 0 && (system.Table == user.Table ||
+		user.Table == capture.Table ||
 		user.Limits.MaxKeyBytes > replication.MaxMutationKeyBytes ||
 		user.Limits.MaxDocumentBytes > replication.MaxMutationValueBytes) ||
-		!captureOptional && system.Collection == capture.Collection {
+		!captureOptional && system.Table == capture.Table {
 		return nil, fmt.Errorf("%w: collection targets", ErrSnapshotStage)
 	}
 	for index := range relations {
-		target := relations[index].target.Collection
-		if target == system.Collection || !captureOptional && target == capture.Collection {
+		target := relations[index].target.Table
+		if target == system.Table || !captureOptional && target == capture.Table {
 			return nil, fmt.Errorf("%w: relation target aliases private target", ErrSnapshotStage)
 		}
 	}
@@ -214,12 +214,12 @@ func newSnapshotArtifactStage(
 			return nil, err
 		}
 	}
-	systemRows, userRows, captureRows := system.Collection.Len(), uint64(0), uint64(0)
+	systemRows, userRows, captureRows := system.Table.Len(), uint64(0), uint64(0)
 	if len(relations) == 0 {
-		userRows = user.Collection.Len()
+		userRows = user.Table.Len()
 	} else {
 		for index := range relations {
-			rows := relations[index].target.Collection.Len()
+			rows := relations[index].target.Table.Len()
 			if rows > expected.Relations[index].Rows ||
 				userRows > ^uint64(0)-rows {
 				return nil, fmt.Errorf("%w: destination relation row counts exceed artifact", ErrSnapshotStage)
@@ -227,8 +227,8 @@ func newSnapshotArtifactStage(
 			userRows += rows
 		}
 	}
-	if capture.Collection != nil {
-		captureRows = capture.Collection.Len()
+	if capture.Table != nil {
+		captureRows = capture.Table.Len()
 	}
 	if systemRows > expected.SystemRows || userRows > expected.UserRows || captureRows > expected.CaptureRows {
 		return nil, fmt.Errorf("%w: destination row counts exceed artifact", ErrSnapshotStage)
@@ -244,7 +244,7 @@ func newSnapshotArtifactStage(
 				return nil, fmt.Errorf("%w: cursor relation geometry", ErrSnapshotStage)
 			}
 			for index := range relations {
-				if relations[index].target.Collection.Len() < prefix.Relations[index].Rows {
+				if relations[index].target.Table.Len() < prefix.Relations[index].Rows {
 					return nil, fmt.Errorf("%w: cursor advances beyond durable relation rows", ErrSnapshotStage)
 				}
 			}
@@ -342,36 +342,36 @@ func (s *SnapshotArtifactStage) Receive(
 }
 
 func (s *SnapshotArtifactStage) applyRows(rows SnapshotArtifactRows) error {
-	var collection *durable.Collection
+	var collection *durable.Table
 	relation := rows.Relation()
-	switch rows.Collection() {
+	switch rows.Table() {
 	case SnapshotArtifactSystem:
 		if relation != 0 {
 			return fmt.Errorf("%w: private chunk relation", ErrSnapshotStage)
 		}
-		collection = s.system.Collection
+		collection = s.system.Table
 	case SnapshotArtifactUser:
 		if len(s.relations) == 0 {
 			if relation != 0 {
 				return fmt.Errorf("%w: singleton chunk relation", ErrSnapshotStage)
 			}
-			collection = s.user.Collection
+			collection = s.user.Table
 		} else {
 			ordinal := int(relation) - 1
 			if relation == 0 || ordinal < 0 || ordinal >= len(s.relations) ||
 				s.relations[ordinal].id != relation {
 				return fmt.Errorf("%w: bundle chunk relation", ErrSnapshotStage)
 			}
-			collection = s.relations[ordinal].target.Collection
+			collection = s.relations[ordinal].target.Table
 		}
 	case SnapshotArtifactCapture:
 		if relation != 0 {
 			return fmt.Errorf("%w: private chunk relation", ErrSnapshotStage)
 		}
-		if s.capture.Collection == nil {
+		if s.capture.Table == nil {
 			return fmt.Errorf("%w: absent capture target", ErrSnapshotStage)
 		}
-		collection = s.capture.Collection
+		collection = s.capture.Table
 	default:
 		return fmt.Errorf("%w: chunk collection", ErrSnapshotStage)
 	}
@@ -457,18 +457,18 @@ func (s *SnapshotArtifactStage) openCandidate(
 	}
 	// The stage's capture target is the independently verified destination.
 	// Never let caller options redirect the opened Machine to another opaque
-	// collection or bind a different member name after image proof.
-	if s.capture.Collection == nil {
-		if options.TransitionCaptureTarget.Collection != nil ||
+	// table or bind a different member name after image proof.
+	if s.capture.Table == nil {
+		if options.TransitionCaptureTarget.Table != nil ||
 			options.TransitionCaptureTarget.Name != "" {
 			return nil, fmt.Errorf("%w: candidate capture target mismatch", ErrSnapshotStage)
 		}
 		options.TransitionCaptureTarget = TransitionCaptureTarget{}
 	} else {
 		want := TransitionCaptureTarget{
-			Name: TransitionCaptureCollectionName, Collection: s.capture.Collection,
+			Name: TransitionCaptureTableName, Table: s.capture.Table,
 		}
-		if supplied := options.TransitionCaptureTarget; (supplied.Collection != nil || supplied.Name != "") && supplied != want {
+		if supplied := options.TransitionCaptureTarget; (supplied.Table != nil || supplied.Name != "") && supplied != want {
 			return nil, fmt.Errorf("%w: candidate capture target mismatch", ErrSnapshotStage)
 		}
 		options.TransitionCaptureTarget = want
@@ -477,10 +477,10 @@ func (s *SnapshotArtifactStage) openCandidate(
 	var machine *Machine
 	var err error
 	if bundle {
-		specs := make([]RelationCollection, len(s.relations))
+		specs := make([]RelationTable, len(s.relations))
 		for index := range s.relations {
 			relation := &s.relations[index]
-			specs[index] = RelationCollection{
+			specs[index] = RelationTable{
 				Relation: relation.id, Kind: relation.kind, Name: relation.name,
 				Target: relation.target, LocalIndexes: relation.localIndexes,
 				GlobalIndex: relation.globalIndex,
@@ -492,21 +492,21 @@ func (s *SnapshotArtifactStage) openCandidate(
 	} else {
 		machine, err = Open(
 			s.expected.State.Binding, bootstrap, s.system,
-			UserCollection{Name: string(s.expected.UserCollection), Target: s.user, LocalIndexes: s.localIndexes},
+			UserTable{Name: string(s.expected.UserTable), Target: s.user, LocalIndexes: s.localIndexes},
 			txnLog, options,
 		)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if s.capture.Collection != nil {
-		captureSnapshot, err := s.capture.Collection.Snapshot()
+	if s.capture.Table != nil {
+		captureSnapshot, err := s.capture.Table.Snapshot()
 		if err != nil {
 			return nil, err
 		}
 		captureDigest, digestErr := snapshotArtifactOpaqueImageDigest(captureSnapshot)
 		closeErr := captureSnapshot.Close()
-		if digestErr != nil || closeErr != nil || s.capture.Collection.Len() != s.expected.CaptureRows ||
+		if digestErr != nil || closeErr != nil || s.capture.Table.Len() != s.expected.CaptureRows ||
 			captureDigest != s.expected.CaptureImageDigest {
 			return nil, errors.Join(fmt.Errorf("%w: candidate capture image", ErrSnapshotStage), digestErr, closeErr)
 		}
@@ -519,8 +519,8 @@ func (s *SnapshotArtifactStage) openCandidate(
 		for index := range machine.relations {
 			relation, certificate := &machine.relations[index], &s.expected.Relations[index]
 			if relation.id != certificate.Relation || relation.kind != certificate.Kind ||
-				!bytes.Equal([]byte(relation.name), certificate.Collection) ||
-				relation.target.Collection.Len() != certificate.Rows ||
+				!bytes.Equal([]byte(relation.name), certificate.Table) ||
+				relation.target.Table.Len() != certificate.Rows ||
 				relation.openedImage != certificate.ImageDigest {
 				return nil, fmt.Errorf("%w: candidate relation %d image", ErrSnapshotStage, index+1)
 			}
@@ -607,10 +607,10 @@ func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 	wantSystemRows, systemRowsOK := stateSystemRowCount(expected.State)
 	if err := validateState(expected.State); err != nil ||
 		expected.Seeded ||
-		len(expected.UserCollection) == 0 ||
-		len(expected.UserCollection) > replication.MaxCollectionBytes ||
-		!utf8.Valid(expected.UserCollection) || bytes.IndexByte(expected.UserCollection, 0) >= 0 ||
-		bytes.Equal(expected.UserCollection, []byte(systemCollectionName)) ||
+		len(expected.UserTable) == 0 ||
+		len(expected.UserTable) > replication.MaxTableBytes ||
+		!utf8.Valid(expected.UserTable) || bytes.IndexByte(expected.UserTable, 0) >= 0 ||
+		bytes.Equal(expected.UserTable, []byte(systemTableName)) ||
 		expected.TargetChunkBytes < MinSnapshotArtifactChunkBytes ||
 		expected.TargetChunkBytes > MaxSnapshotArtifactChunkBytes ||
 		expected.Chunks == 0 || !systemRowsOK || !snapshotSystemRowsBounded(expected.State, expected.SystemRows, wantSystemRows) ||
@@ -632,22 +632,22 @@ func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 			relation := &expected.Relations[index]
 			if relation.Relation != replication.RelationID(index+1) ||
 				(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-				len(relation.Collection) == 0 ||
-				len(relation.Collection) > replication.MaxIdentityBytes ||
-				!utf8.Valid(relation.Collection) ||
-				bytes.IndexByte(relation.Collection, 0) >= 0 ||
+				len(relation.Table) == 0 ||
+				len(relation.Table) > replication.MaxIdentityBytes ||
+				!utf8.Valid(relation.Table) ||
+				bytes.IndexByte(relation.Table, 0) >= 0 ||
 				relation.ImageDigest == ([32]byte{}) || rows > ^uint64(0)-relation.Rows {
 				return fmt.Errorf("%w: expected relation %d", ErrSnapshotStage, index+1)
 			}
 			for prior := 0; prior < index; prior++ {
-				if bytes.Equal(relation.Collection, expected.Relations[prior].Collection) {
+				if bytes.Equal(relation.Table, expected.Relations[prior].Table) {
 					return fmt.Errorf("%w: duplicate expected relation", ErrSnapshotStage)
 				}
 			}
 			rows += relation.Rows
 		}
 		if expected.Relations[0].Kind != RelationJSON ||
-			!bytes.Equal(expected.Relations[0].Collection, expected.UserCollection) ||
+			!bytes.Equal(expected.Relations[0].Table, expected.UserTable) ||
 			rows != expected.UserRows {
 			return fmt.Errorf("%w: expected relation geometry", ErrSnapshotStage)
 		}
@@ -662,13 +662,13 @@ func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 	headerRelations := make([]SnapshotArtifactRelation, len(expected.Relations))
 	for index := range expected.Relations {
 		headerRelations[index] = SnapshotArtifactRelation{
-			Relation:   expected.Relations[index].Relation,
-			Kind:       expected.Relations[index].Kind,
-			Collection: expected.Relations[index].Collection,
+			Relation: expected.Relations[index].Relation,
+			Kind:     expected.Relations[index].Kind,
+			Table:    expected.Relations[index].Table,
 		}
 	}
 	header, headerDigest, err := matchSnapshotArtifactHeaderForRelations(
-		stateEnvelope, string(expected.UserCollection), int(expected.TargetChunkBytes),
+		stateEnvelope, string(expected.UserTable), int(expected.TargetChunkBytes),
 		expected.RelationManifestDigest, headerRelations, expected.Bundle, expected.HeaderDigest,
 	)
 	wantEncodedBytes, encodedBytesOK := snapshotArtifactEncodedBytes(
@@ -714,7 +714,7 @@ func snapshotArtifactPrefixMatchesExpected(
 	expected SnapshotArtifactManifest,
 ) error {
 	if !equalState(prefix.State, expected.State) ||
-		!bytes.Equal(prefix.UserCollection, expected.UserCollection) ||
+		!bytes.Equal(prefix.UserTable, expected.UserTable) ||
 		prefix.Bundle != expected.Bundle ||
 		prefix.RelationManifestDigest != expected.RelationManifestDigest ||
 		len(prefix.Relations) != len(expected.Relations) ||
@@ -728,7 +728,7 @@ func snapshotArtifactPrefixMatchesExpected(
 	for index := range prefix.Relations {
 		got, want := &prefix.Relations[index], &expected.Relations[index]
 		if got.Relation != want.Relation || got.Kind != want.Kind ||
-			!bytes.Equal(got.Collection, want.Collection) || got.Rows > want.Rows ||
+			!bytes.Equal(got.Table, want.Table) || got.Rows > want.Rows ||
 			(got.ImageDigest != ([32]byte{}) && got.ImageDigest != want.ImageDigest) {
 			return fmt.Errorf("%w: cursor relation belongs to another artifact", ErrSnapshotStage)
 		}
@@ -738,7 +738,7 @@ func snapshotArtifactPrefixMatchesExpected(
 
 func equalSnapshotArtifactManifest(left, right SnapshotArtifactManifest) bool {
 	if !equalState(left.State, right.State) ||
-		!bytes.Equal(left.UserCollection, right.UserCollection) ||
+		!bytes.Equal(left.UserTable, right.UserTable) ||
 		left.Bundle != right.Bundle ||
 		left.RelationManifestDigest != right.RelationManifestDigest ||
 		len(left.Relations) != len(right.Relations) {
@@ -747,7 +747,7 @@ func equalSnapshotArtifactManifest(left, right SnapshotArtifactManifest) bool {
 	for i := range left.Relations {
 		if left.Relations[i].Relation != right.Relations[i].Relation ||
 			left.Relations[i].Kind != right.Relations[i].Kind ||
-			!bytes.Equal(left.Relations[i].Collection, right.Relations[i].Collection) ||
+			!bytes.Equal(left.Relations[i].Table, right.Relations[i].Table) ||
 			left.Relations[i].Rows != right.Relations[i].Rows ||
 			left.Relations[i].ImageDigest != right.Relations[i].ImageDigest {
 			return false

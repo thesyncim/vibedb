@@ -40,12 +40,12 @@ func TestAuthorityBindingsEndWithTheirSession(t *testing.T) {
 		}
 	}
 	reopened, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state := reopened.state; state.AuthorityBindingCount != 0 || fixture.system.Collection.Len() != 1 {
-		t.Fatalf("reopen kept %d bindings, %d system rows", state.AuthorityBindingCount, fixture.system.Collection.Len())
+	if state := reopened.state; state.AuthorityBindingCount != 0 || fixture.system.Table.Len() != 1 {
+		t.Fatalf("reopen kept %d bindings, %d system rows", state.AuthorityBindingCount, fixture.system.Table.Len())
 	}
 }
 

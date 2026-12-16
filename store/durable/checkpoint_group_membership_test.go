@@ -128,7 +128,7 @@ func TestCheckpointMembershipPreparedSourceReopensServingOldMembership(t *testin
 	}
 	crashImage := copyCheckpointGroupDirectory(t, dir)
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	collections, log, reopened, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, reopened, err := OpenTablesWithCheckpointGroup(
 		crashImage, TxnLogOptions{}, requests, []string{"system", "user"},
 		CheckpointGroupOptions{},
 	)
@@ -154,9 +154,9 @@ func TestCheckpointMembershipCatalogAuthorizedTargetRecovery(t *testing.T) {
 	dir, source, _, group := newCheckpointGroupTestStore(t, 1)
 	checkpointGroupPut(t, group, 1, source, "one")
 	staging := t.TempDir()
-	target := []NamedCollection{
-		openTxnNamedCollection(t, staging, "system", txnTestOptions()),
-		openTxnNamedCollection(t, staging, "user", txnTestOptions()),
+	target := []NamedTable{
+		openTxnNamedTable(t, staging, "system", txnTestOptions()),
+		openTxnNamedTable(t, staging, "user", txnTestOptions()),
 	}
 	authorization := sha256.Sum256([]byte("catalog-generation-2"))
 	witness, err := group.PrepareMembershipTransition(target, authorization)
@@ -170,8 +170,8 @@ func TestCheckpointMembershipCatalogAuthorizedTargetRecovery(t *testing.T) {
 	image := copyCheckpointGroupDirectory(t, dir)
 	for _, member := range target {
 		for _, sourcePath := range []string{
-			member.Collection.file.Name(),
-			RecoveryJournalPath(member.Collection.file.Name()),
+			member.Table.file.Name(),
+			RecoveryJournalPath(member.Table.file.Name()),
 		} {
 			data, err := os.ReadFile(sourcePath)
 			if err != nil {
@@ -185,7 +185,7 @@ func TestCheckpointMembershipCatalogAuthorizedTargetRecovery(t *testing.T) {
 	wrong := authorization
 	wrong[0] ^= 0xff
 	requests, files := checkpointGroupTestOpenRequests(t, image)
-	collections, log, activated, err := OpenCollectionsWithCheckpointMembershipTransition(
+	collections, log, activated, err := OpenTablesWithCheckpointMembershipTransition(
 		image, TxnLogOptions{}, requests, []string{"system", "user"},
 		witness, wrong, CheckpointGroupOptions{},
 	)
@@ -198,7 +198,7 @@ func TestCheckpointMembershipCatalogAuthorizedTargetRecovery(t *testing.T) {
 			collections, log, activated, err)
 	}
 	requests, files = checkpointGroupTestOpenRequests(t, image)
-	collections, log, activated, err = OpenCollectionsWithCheckpointMembershipTransition(
+	collections, log, activated, err = OpenTablesWithCheckpointMembershipTransition(
 		image, TxnLogOptions{}, requests, []string{"system", "user"},
 		witness, authorization, CheckpointGroupOptions{},
 	)
@@ -208,9 +208,9 @@ func TestCheckpointMembershipCatalogAuthorizedTargetRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !activated.Owns([]NamedCollection{
-		{Name: "system", Collection: collections[0]},
-		{Name: "user", Collection: collections[1]},
+	if !activated.Owns([]NamedTable{
+		{Name: "system", Table: collections[0]},
+		{Name: "user", Table: collections[1]},
 	}) {
 		t.Fatal("recovered group does not own selected target")
 	}
@@ -229,7 +229,7 @@ func TestCheckpointMembershipCatalogAuthorizedTargetRecovery(t *testing.T) {
 	// Once the target checkpoint certificate is synced, the ordinary opener is
 	// sufficient; transition authority is needed only to cross the catalog seam.
 	requests, files = checkpointGroupTestOpenRequests(t, image)
-	collections, log, activated, err = OpenCollectionsWithCheckpointGroup(
+	collections, log, activated, err = OpenTablesWithCheckpointGroup(
 		image, TxnLogOptions{}, requests, []string{"system", "user"},
 		CheckpointGroupOptions{},
 	)
@@ -275,7 +275,7 @@ func TestCheckpointMembershipPrepareSettlesEveryPublicationBoundary(t *testing.T
 			}
 			image := copyCheckpointGroupDirectory(t, dir)
 			collections, _, recovered := openCheckpointGroupTestCopy(t, image)
-			target := []NamedCollection{{Name: "system", Collection: collections[0]}, {Name: "user", Collection: collections[1]}}
+			target := []NamedTable{{Name: "system", Table: collections[0]}, {Name: "user", Table: collections[1]}}
 			fences := 0
 			checkpointGroupFaultHook = func(got checkpointGroupFaultPoint) error {
 				if got == checkpointGroupAfterMembershipSync {

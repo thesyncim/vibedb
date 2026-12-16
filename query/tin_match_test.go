@@ -30,7 +30,7 @@ var tinMatchDocs = []struct {
 func tinMatchDatabase(t testing.TB, indexed bool) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	coll, err := db.CreateCollection("docs", store.Options{ChunkDocuments: 2})
+	coll, err := db.CreateTable("docs", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestSQLMatchErrors(t *testing.T) {
 		return
 	}
 	defer joinStmt.Release()
-	// The notes collection only exists in the notes database; reaching
+	// The notes table only exists in the notes database; reaching
 	// execution here would be the surprise, and it must still refuse.
 	db := tinMatchNotesDatabase(t)
 	exec2 := Exec{}
@@ -222,9 +222,9 @@ func TestSQLMatchPreparedReuseSeesNewSnapshot(t *testing.T) {
 	if want := []string{"d001", "d003", "d007"}; !slices.Equal(first, want) {
 		t.Fatalf("first ids=%v want=%v", first, want)
 	}
-	coll, ok := db.Collection("docs")
+	coll, ok := db.Table("docs")
 	if !ok {
-		t.Fatal("docs collection missing")
+		t.Fatal("docs table missing")
 	}
 	if _, err := coll.Put("d009", []byte(`{"id":"d009","body":"luxury yachts"}`)); err != nil {
 		t.Fatal(err)
@@ -280,7 +280,7 @@ func TestMatchBuilderAndSources(t *testing.T) {
 func tinMatchNotesDatabase(t testing.TB) *store.Database {
 	t.Helper()
 	db := tinMatchDatabase(t, true)
-	notes, err := db.CreateCollection("notes", store.Options{ChunkDocuments: 2})
+	notes, err := db.CreateTable("notes", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}

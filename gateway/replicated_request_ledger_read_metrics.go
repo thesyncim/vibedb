@@ -20,7 +20,7 @@ type DurableRequestLedgerReadObservation struct {
 
 // DurableRequestLedgerReadCollector receives one observation per ReadRow or
 // ReadWaveCut call. It must be safe for concurrent use and must not retain
-// references to call-owned state. Collection is opt-in so the default serving
+// references to call-owned state. Table is opt-in so the default serving
 // path pays no contended atomic increment.
 type DurableRequestLedgerReadCollector interface {
 	ObserveDurableRequestLedgerRead(DurableRequestLedgerReadObservation)

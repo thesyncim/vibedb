@@ -12,7 +12,7 @@ import (
 func sharedFanOutDatabase(t testing.TB, outerRows, innerRows int) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func sharedFanOutDatabase(t testing.TB, outerRows, innerRows int) *store.Databas
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func sharedFanOutBuildBytes(rows int) int64 {
 	})
 }
 
-// Given a pair of small collections captured in one database snapshot and a
+// Given a pair of small tables captured in one database snapshot and a
 // battery of semi-join shapes, when the compiled executor runs, then every
 // result agrees with a naive nested-loop reference that decodes both sides with
 // encoding/json and evaluates the join in plain Go — and it agrees under both
@@ -54,7 +54,7 @@ func sharedFanOutBuildBytes(rows int) int64 {
 // join path.
 //
 // This is the same bounded exhaustive discipline TestExhaustiveQueryDifferential
-// applies to single-collection queries, extended in the two directions a join
+// applies to single-table queries, extended in the two directions a join
 // adds. The reference is the naive one on purpose: for every outer document it
 // walks every inner document, applies the inner filter, and compares the join
 // keys with the independent math/big comparator query_test.go already uses.
@@ -72,12 +72,12 @@ func sharedFanOutBuildBytes(rows int) int64 {
 
 // --- fixtures --------------------------------------------------------------
 
-// outerJoinPool is the driving collection's document domain. It spans every
+// outerJoinPool is the driving table's document domain. It spans every
 // shape a join key can take on the outer side: a string naming an inner key
 // that exists and one that does not, an explicit null, an absent field, a
 // number, the string spelling of that same number, an escaped string, and a
 // container. The number and its string spelling are both present on purpose:
-// a collection key is a string, so 7 must not join to the key "7" while "7"
+// a table key is a string, so 7 must not join to the key "7" while "7"
 // must, and the two would be indistinguishable if only one were in the pool.
 var outerJoinPool = []string{
 	`{"id":1,"ref":"k1","active":true}`,
@@ -91,7 +91,7 @@ var outerJoinPool = []string{
 	`{"id":9,"ref":[1,2],"active":true}`,
 }
 
-// innerJoinPool is the inner collection's domain, paired with the keys it is
+// innerJoinPool is the inner table's domain, paired with the keys it is
 // stored under. Two documents share the join-key value 7 — spelled 7 and 7.0,
 // which this engine compares as one number — so the semi-join's "duplicate
 // inner matches keep the outer row exactly once" rule and the inner join's
@@ -116,7 +116,7 @@ var innerJoinPool = []struct {
 }
 
 // joinBattery returns the compiled-once join shapes the differential runs. Each
-// query is reused across every collection pair and every execution mode, which
+// query is reused across every table pair and every execution mode, which
 // also exercises the compile-once/run-many contract for a plan holding a join.
 func joinBattery() []*Query {
 	return []*Query{
@@ -200,7 +200,7 @@ func joinIterations(full, short int) int {
 
 func TestExhaustiveJoinDifferential(t *testing.T) {
 	// The outer side is enumerated as sequences rather than subsets because the
-	// driving collection is keyed independently of its contents: two documents
+	// driving table is keyed independently of its contents: two documents
 	// with identical bytes under different keys are two rows, and their order
 	// decides the chunk layout the mask walk and the batch boundaries cross. The
 	// inner side is enumerated as subsets, because there a repeated key is one
@@ -210,7 +210,7 @@ func TestExhaustiveJoinDifferential(t *testing.T) {
 	// a fourth simultaneously present document adds combinations of shapes that
 	// are already independently covered.
 	outers := enumerateStrings(outerJoinPool, joinIterations(3, 2), 1)
-	inners := enumerateInnerCollections(len(innerJoinPool), joinIterations(3, 2))
+	inners := enumerateInnerTables(len(innerJoinPool), joinIterations(3, 2))
 	battery := joinBattery()
 
 	checks := 0
@@ -221,7 +221,7 @@ func TestExhaustiveJoinDifferential(t *testing.T) {
 	for _, outerDocs := range outers {
 		decodedOuter := decodeDocs(t, asBytes(outerDocs))
 		for _, innerRows := range inners {
-			reference := newRefCollection(t, innerRows)
+			reference := newRefTable(t, innerRows)
 			for _, indexed := range joinIndexModes {
 				db := buildJoinDatabase(t, outerDocs, innerRows, indexed)
 				catalog := db.Snapshot()
@@ -277,7 +277,7 @@ func TestExhaustiveJoinDifferential(t *testing.T) {
 // survives even if the reference and the executor ever drifted together.
 func TestJoinStrategiesAgreeRowForRow(t *testing.T) {
 	outers := enumerateStrings(outerJoinPool, 3, 2)
-	inners := enumerateInnerCollections(len(innerJoinPool), 2)
+	inners := enumerateInnerTables(len(innerJoinPool), 2)
 	battery := joinBattery()
 
 	for _, outerDocs := range outers {
@@ -305,16 +305,16 @@ func TestJoinStrategiesAgreeRowForRow(t *testing.T) {
 
 // --- naive nested-loop reference -------------------------------------------
 
-// A refCollection is the inner side as the reference sees it: keys and decoded
+// A refTable is the inner side as the reference sees it: keys and decoded
 // documents, with no index, no ordering, and no set structure of any kind.
-type refCollection struct {
+type refTable struct {
 	keys []string
 	docs []any
 }
 
-func newRefCollection(t testing.TB, rows []int) refCollection {
+func newRefTable(t testing.TB, rows []int) refTable {
 	t.Helper()
-	out := refCollection{}
+	out := refTable{}
 	for _, r := range rows {
 		out.keys = append(out.keys, innerJoinPool[r].key)
 	}
@@ -329,7 +329,7 @@ func newRefCollection(t testing.TB, rows []int) refCollection {
 // refJoinsAll is the reference semi-join: an outer document survives only when
 // every clause finds at least one inner document that passes the clause's
 // filter and whose join key equals the outer document's value.
-func refJoinsAll(joins []Join, outer any, inner refCollection) bool {
+func refJoinsAll(joins []Join, outer any, inner refTable) bool {
 	for _, j := range joins {
 		if !refJoinMatches(j, outer, inner) {
 			return false
@@ -341,7 +341,7 @@ func refJoinsAll(joins []Join, outer any, inner refCollection) bool {
 // refJoinMatches is the nested loop itself. It stops at the first match, which
 // is exactly why a duplicate inner key cannot duplicate an outer row: existence
 // is a boolean, not a count.
-func refJoinMatches(j Join, outer any, inner refCollection) bool {
+func refJoinMatches(j Join, outer any, inner refTable) bool {
 	cell := refClassify(refResolve(j.outerPath, outer))
 	if cell.kind == kindNull {
 		return false // a null or absent outer key joins to nothing
@@ -368,27 +368,27 @@ func refJoinMatches(j Join, outer any, inner refCollection) bool {
 
 // --- fixture construction ---------------------------------------------------
 
-// buildJoinDatabase publishes the two collections into one Database, so that a
+// buildJoinDatabase publishes the two tables into one Database, so that a
 // single Database.Snapshot captures both at one instant — the consistent cut a
 // join is only expressible over.
 func buildJoinDatabase(t testing.TB, outerDocs []string, innerRows []int, index bool) *store.Database {
 	t.Helper()
 	db := &store.Database{}
 	// Two documents per chunk, so the mask walk, the batch boundaries, and the
-	// row gather all cross a chunk edge on collections this small.
+	// row gather all cross a chunk edge on tables this small.
 	options := store.Options{ChunkDocuments: 2}
-	outer, err := db.CreateCollection("outer", options)
+	outer, err := db.CreateTable("outer", options)
 	if err != nil {
-		t.Fatalf("CreateCollection(outer): %v", err)
+		t.Fatalf("CreateTable(outer): %v", err)
 	}
 	for i, doc := range outerDocs {
 		if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
 			t.Fatalf("Put(o%d, %s): %v", i, doc, err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", options)
+	inner, err := db.CreateTable("inner", options)
 	if err != nil {
-		t.Fatalf("CreateCollection(inner): %v", err)
+		t.Fatalf("CreateTable(inner): %v", err)
 	}
 	for _, r := range innerRows {
 		if _, err := inner.Put(innerJoinPool[r].key, []byte(innerJoinPool[r].doc)); err != nil {
@@ -428,12 +428,12 @@ func enumerateStrings(pool []string, maxLen, minLen int) [][]string {
 	return out
 }
 
-// enumerateInnerCollections returns every subset of the inner pool of size
-// 0..maxLen, in pool order. Subsets rather than sequences, because a collection
+// enumerateInnerTables returns every subset of the inner pool of size
+// 0..maxLen, in pool order. Subsets rather than sequences, because a table
 // is keyed: the same key twice is one document, so an ordered enumeration would
-// only repeat states the subsets already cover. The empty collection is
+// only repeat states the subsets already cover. The empty table is
 // included deliberately — a semi-join against nothing must keep no row.
-func enumerateInnerCollections(n, maxLen int) [][]int {
+func enumerateInnerTables(n, maxLen int) [][]int {
 	var out [][]int
 	var rec func(start int, prefix []int)
 	rec = func(start int, prefix []int) {
@@ -492,12 +492,12 @@ func joinScaleDatabase(t testing.TB, outerRows, customers, matching int, index b
 }
 
 // joinScaleDatabaseIndexed is joinScaleDatabase with independent control over
-// the inner collection's own index, which the inner filter pushes down into
-// exactly as an ordinary single-collection query would.
+// the inner table's own index, which the inner filter pushes down into
+// exactly as an ordinary single-table query would.
 func joinScaleDatabaseIndexed(t testing.TB, outerRows, customers, matching int, index, innerIndex bool) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +507,7 @@ func joinScaleDatabaseIndexed(t testing.TB, outerRows, customers, matching int, 
 			t.Fatal(err)
 		}
 	}
-	buyers, err := db.CreateCollection("customers", store.Options{})
+	buyers, err := db.CreateTable("customers", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -679,20 +679,20 @@ func TestJoinMembershipLowersToIndexMasks(t *testing.T) {
 // --- value-kind rules the exhaustive sweep cannot reach ---------------------
 
 // TestJoinPrimaryKeyMatchingIsNotCoerced pins the rule that only a string can
-// name a collection key. It is written against a collection that holds a
+// name a table key. It is written against a table that holds a
 // document under the empty key, because that is the shape where a missing
 // in-kind check stops being harmless: a number, a boolean, and an absent path
 // all classify with an empty decoded string, so a lookup that reached the hash
 // map with one of them would find that document and report a match no
 // membership binding would ever produce.
 //
-// The inner collection deliberately holds two documents. With only one, the
+// The inner table deliberately holds two documents. With only one, the
 // forced-lookup configuration would never overflow its one-value threshold and
 // the test would quietly check the membership path twice; the run asserts which
 // strategy it got for exactly that reason.
 func TestJoinPrimaryKeyMatchingIsNotCoerced(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -709,7 +709,7 @@ func TestJoinPrimaryKeyMatchingIsNotCoerced(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +756,7 @@ func TestJoinPrimaryKeyMatchingIsNotCoerced(t *testing.T) {
 // lowering.
 func TestJoinNullInnerKeysAreNotCollected(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -775,7 +775,7 @@ func TestJoinNullInnerKeysAreNotCollected(t *testing.T) {
 	if info, err := outer.BackfillIndex("ref", 0); err != nil || info.State != store.IndexReady {
 		t.Fatalf("BackfillIndex(ref) = (%+v, %v)", info, err)
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,7 +816,7 @@ func TestJoinNullInnerKeysAreNotCollected(t *testing.T) {
 // answer.
 func TestJoinContainerKeysDeclineIndexLowering(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -836,7 +836,7 @@ func TestJoinContainerKeysDeclineIndexLowering(t *testing.T) {
 	if info, err := outer.BackfillIndex("ref", 0); err != nil || info.State != store.IndexReady {
 		t.Fatalf("BackfillIndex(ref) = (%+v, %v)", info, err)
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -876,7 +876,7 @@ func TestJoinContainerKeysDeclineIndexLowering(t *testing.T) {
 // rather than two, and why the run asserts it got the membership.
 func TestJoinDuplicateInnerMatchesKeepOuterRowOnce(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -885,7 +885,7 @@ func TestJoinDuplicateInnerMatchesKeepOuterRowOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +919,7 @@ func TestJoinDuplicateInnerMatchesKeepOuterRowOnce(t *testing.T) {
 }
 
 // TestJoinInnerSideUsesItsOwnIndexes asserts that the inner run is a first-class
-// query and not a hand-rolled scan: its filter binds the inner collection's
+// query and not a hand-rolled scan: its filter binds the inner table's
 // declared indexes and probes them, so a selective inner predicate touches the
 // documents it selected rather than all of them.
 //
@@ -964,12 +964,12 @@ func TestJoinInnerSideUsesItsOwnIndexes(t *testing.T) {
 
 // TestJoinSourcesOtherThanDatabaseAreRejected pins the rule that makes snapshot
 // skew across a join inexpressible rather than merely discouraged. A Source
-// naming one collection has no catalog to resolve the inner side from, and the
+// naming one table has no catalog to resolve the inner side from, and the
 // only alternative — reading it from a second, independently taken snapshot —
 // is the failure mode the whole DatabaseSnapshot exists to prevent.
 func TestJoinSourcesOtherThanDatabaseAreRejected(t *testing.T) {
 	db := joinScaleDatabase(t, 4, 2, 1, false)
-	orders, _ := db.Collection("orders")
+	orders, _ := db.Table("orders")
 	lone, err := orders.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -991,7 +991,7 @@ func TestJoinSourcesOtherThanDatabaseAreRejected(t *testing.T) {
 		}
 	}
 
-	// The same plan against the catalog those collections live in succeeds, so
+	// The same plan against the catalog those tables live in succeeds, so
 	// the rejection above is about the Source and not about the plan.
 	var e Exec
 	if err := q.RunInto(&e, FromDatabase(db.Snapshot(), "orders")); err != nil {
@@ -1005,27 +1005,27 @@ func TestJoinSourcesOtherThanDatabaseAreRejected(t *testing.T) {
 	}
 }
 
-// TestJoinFromDatabaseRejectsAnUnknownDrivingCollection covers the other name
+// TestJoinFromDatabaseRejectsAnUnknownDrivingTable covers the other name
 // resolution: the driving side itself.
-func TestJoinFromDatabaseRejectsAnUnknownDrivingCollection(t *testing.T) {
+func TestJoinFromDatabaseRejectsAnUnknownDrivingTable(t *testing.T) {
 	db := joinScaleDatabase(t, 2, 1, 1, false)
 	var e Exec
 	err := Select(Path("id")).RunInto(&e, FromDatabase(db.Snapshot(), "invoices"))
 	if err == nil || !strings.Contains(err.Error(), "invoices") {
-		t.Fatalf("got %v, want an error naming the missing collection", err)
+		t.Fatalf("got %v, want an error naming the missing table", err)
 	}
 }
 
-// TestJoinRejectsAnUnknownInnerCollection covers the inner name, which is only
+// TestJoinRejectsAnUnknownInnerTable covers the inner name, which is only
 // resolvable at execution because the catalog it is resolved against is the one
 // the driving side was captured with.
-func TestJoinRejectsAnUnknownInnerCollection(t *testing.T) {
+func TestJoinRejectsAnUnknownInnerTable(t *testing.T) {
 	db := joinScaleDatabase(t, 2, 1, 1, false)
 	var e Exec
 	q := Select(Path("id")).Join(JoinOn("suppliers", "customer", JoinKey))
 	err := q.RunInto(&e, FromDatabase(db.Snapshot(), "orders"))
 	if err == nil || !strings.Contains(err.Error(), "suppliers") {
-		t.Fatalf("got %v, want an error naming the missing inner collection", err)
+		t.Fatalf("got %v, want an error naming the missing inner table", err)
 	}
 }
 
@@ -1036,7 +1036,7 @@ func TestJoinBuilderErrors(t *testing.T) {
 		query *Query
 		want  string
 	}{
-		{"no collection", Select(Path("id")).Join(JoinOn("", "a", JoinKey)), "join[0]"},
+		{"no table", Select(Path("id")).Join(JoinOn("", "a", JoinKey)), "join[0]"},
 		{"whole document as the outer key", Select(Path("id")).Join(JoinOn("c", "", JoinKey)), "outer side"},
 		{"whole document as the inner key", Select(Path("id")).Join(JoinOn("c", "a", "")), "inner side"},
 		{"unparsable outer path", Select(Path("id")).Join(JoinOn("c", "/a/~9", JoinKey)), "~"},
@@ -1177,7 +1177,7 @@ func TestJoinPrimaryKeyAndMirroredFieldAgree(t *testing.T) {
 // The inner filter reads an escaped string on purpose, because the decoded-
 // string arena is the one buffer a probe could accidentally let grow: it is
 // appended to per row, and only resetting it per probe keeps the peak at one
-// document. The two collection sizes below differ by a factor of ten and must
+// document. The two table sizes below differ by a factor of ten and must
 // not differ in scratch.
 func TestJoinLookupTransientMemoryDoesNotScaleWithOuterRows(t *testing.T) {
 	// One decoded label is a handful of bytes; growth proportional to the outer
@@ -1266,7 +1266,7 @@ func TestJoinSQLNeverUsesTheProgrammaticPhysicalKeySentinel(t *testing.T) {
 // --- the semi-join reduction filter -----------------------------------------
 
 // joinSelectiveDatabaseFor is the test-side twin of the benchmark fixture: an
-// outer collection whose keys are scattered across a much larger inner one, of
+// outer table whose keys are scattered across a much larger inner one, of
 // which only a fraction passes the inner filter. It is the shape a prefilter
 // exists for, and the shape where the population it rejects is dominated by
 // keys that exist and are rejected by the inner predicate rather than by keys
@@ -1274,7 +1274,7 @@ func TestJoinSQLNeverUsesTheProgrammaticPhysicalKeySentinel(t *testing.T) {
 func joinSelectiveDatabaseFor(t testing.TB, outerRows, customers, matching int) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1284,7 +1284,7 @@ func joinSelectiveDatabaseFor(t testing.TB, outerRows, customers, matching int) 
 			t.Fatal(err)
 		}
 	}
-	buyers, err := db.CreateCollection("customers", store.Options{})
+	buyers, err := db.CreateTable("customers", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1423,7 +1423,7 @@ func TestJoinBloomPrefilterHasNoFalseNegatives(t *testing.T) {
 
 // TestJoinBloomScanBudgetIsRespected pins the pre-scan gate: the filter is only
 // attempted when the inner side is small enough relative to the driving
-// collection that scanning it could repay the probes it saves. Past that, the
+// table that scanning it could repay the probes it saves. Past that, the
 // join probes every row, because a scan that cannot pay for itself is worse
 // than no filter.
 //
@@ -1512,13 +1512,13 @@ func TestJoinBloomAbandonsAScanThatCannotPay(t *testing.T) {
 
 // TestJoinBloomClusteredSelectivityDegradesGracefully is the known blind spot,
 // stated as a test rather than left as a comment. The mid-scan check reads the
-// first rows scanned; a collection that puts every matching document at the
+// first rows scanned; a table that puts every matching document at the
 // front makes that sample unrepresentative and the check abandons a filter that
 // would have paid.
 //
 // What the test pins is that this is a cost outcome and not a correctness one:
 // the rows are identical either way, and the abandoned scan is bounded by the
-// sample window rather than by the collection's size.
+// sample window rather than by the table's size.
 func TestJoinBloomClusteredSelectivityDegradesGracefully(t *testing.T) {
 	const (
 		outerRows = 4000
@@ -1526,7 +1526,7 @@ func TestJoinBloomClusteredSelectivityDegradesGracefully(t *testing.T) {
 		matching  = 80
 	)
 	db := &store.Database{}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1536,7 +1536,7 @@ func TestJoinBloomClusteredSelectivityDegradesGracefully(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	buyers, err := db.CreateCollection("customers", store.Options{})
+	buyers, err := db.CreateTable("customers", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1792,7 +1792,7 @@ func TestJoinParallelFilterPhaseMatchesSerial(t *testing.T) {
 // --- fan-out: the inner join ------------------------------------------------
 
 // fanOutBattery returns the compiled-once fan-out shapes the differential runs.
-// Every one of them names the joined collection through an alias, which is what
+// Every one of them names the joined table through an alias, which is what
 // turns the clause from a filter into SQL's inner join.
 func fanOutBattery() []*Query {
 	return []*Query{
@@ -1801,7 +1801,7 @@ func fanOutBattery() []*Query {
 		Select(Path("id"), Path("o.code")).
 			Join(JoinOn("inner", "ref", "code").As("o")),
 		// The joined column alone, so a query that reads nothing from the
-		// driving collection still gets one row per pair.
+		// driving table still gets one row per pair.
 		Select(Path("o.code")).Join(JoinOn("inner", "ref", "code").As("o")),
 		// A joined column that distinguishes two documents sharing one join
 		// value, which is what makes the order they come back in observable.
@@ -1989,13 +1989,13 @@ func TestFanOutDecodedTextSharesPairWorkspaceBudget(t *testing.T) {
 }
 
 // refJoinPairs is the naive nested loop: for one driving document it walks the
-// whole joined collection in order and returns every document that passes the
+// whole joined table in order and returns every document that passes the
 // clause's filter and whose join key equals the driving value.
 //
 // It stops at nothing and indexes nothing. That is the point — it is the oracle
 // the hash multimap, its chain order, and its exact-comparison recheck are all
 // checked against.
-func refJoinPairs(j Join, outer any, inner refCollection) []any {
+func refJoinPairs(j Join, outer any, inner refTable) []any {
 	var out []any
 	cell := refClassify(refResolve(j.outerPath, outer))
 	if cell.kind == kindNull {
@@ -2031,7 +2031,7 @@ func refJoinPairs(j Join, outer any, inner refCollection) []any {
 // resolves it by walking a dotted path into a nested map. Neither knows how the
 // other does it, and the alias-wins rule falls out of the merge order rather
 // than being restated.
-func refFanOut(q *Query, docs []any, inner refCollection) []any {
+func refFanOut(q *Query, docs []any, inner refTable) []any {
 	fan := -1
 	for i, j := range q.joins {
 		if j.alias != "" {
@@ -2072,14 +2072,14 @@ func refFanOut(q *Query, docs []any, inner refCollection) []any {
 
 func TestExhaustiveFanOutJoinDifferential(t *testing.T) {
 	outers := enumerateStrings(outerJoinPool, joinIterations(3, 2), 1)
-	inners := enumerateInnerCollections(len(innerJoinPool), joinIterations(3, 2))
+	inners := enumerateInnerTables(len(innerJoinPool), joinIterations(3, 2))
 	battery := fanOutBattery()
 
 	checks, pairs := 0, uint64(0)
 	for _, outerDocs := range outers {
 		decodedOuter := decodeDocs(t, asBytes(outerDocs))
 		for _, innerRows := range inners {
-			reference := newRefCollection(t, innerRows)
+			reference := newRefTable(t, innerRows)
 			for _, indexed := range joinIndexModes {
 				db := buildJoinDatabase(t, outerDocs, innerRows, indexed)
 				catalog := db.Snapshot()
@@ -2116,7 +2116,7 @@ func TestExhaustiveFanOutJoinDifferential(t *testing.T) {
 // reads — an alias declares SQL's inner join, whose cardinality COUNT(*) can
 // observe without any joined column being projected — with exactly one
 // exception, which is a proof rather than a preference: a clause joining on the
-// joined collection's primary key can match at most one document per driving
+// joined table's primary key can match at most one document per driving
 // row, so if nothing reads the joined side the semi-join returns the same rows
 // and never materializes a match.
 //
@@ -2219,7 +2219,7 @@ func TestJoinPlannerLanesAreBothExercised(t *testing.T) {
 // order and the test would prove nothing about the expansion.
 func TestFanOutOrderIsDrivingThenJoined(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{ChunkDocuments: 2})
+	outer, err := db.CreateTable("outer", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2229,11 +2229,11 @@ func TestFanOutOrderIsDrivingThenJoined(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", store.Options{ChunkDocuments: 2})
+	inner, err := db.CreateTable("inner", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Inserted in seat order, so the collection's scan order is seat order and
+	// Inserted in seat order, so the table's scan order is seat order and
 	// the expected pair order can be written down.
 	for i, code := range []string{"a", "b", "a", "a"} {
 		if _, err := inner.Put(fmt.Sprintf("i%d", i),
@@ -2281,7 +2281,7 @@ func TestFanOutRejections(t *testing.T) {
 			name: "WHERE reads a joined column",
 			query: Select(Path("id")).Where(Cmp("o.seat", Gt, 2)).
 				Join(JoinOn("inner", "ref", "code").As("o")),
-			want: []string{"o.seat", "joined collection", "join clause's own filter"},
+			want: []string{"o.seat", "joined table", "join clause's own filter"},
 		},
 		{
 			name: "two clauses both fan out",
@@ -2323,12 +2323,12 @@ func TestFanOutRejections(t *testing.T) {
 
 // TestFanOutAliasWinsOverADrivingField pins the resolution rule a schemaless
 // engine has no alternative to: a declared alias claims its leading segment,
-// even when the driving collection has a field by that name. SQL resolves it
+// even when the driving table has a field by that name. SQL resolves it
 // the same way, and no query written before aliases existed could declare one,
 // so nothing's meaning changed.
 func TestFanOutAliasWinsOverADrivingField(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2337,7 +2337,7 @@ func TestFanOutAliasWinsOverADrivingField(t *testing.T) {
 	if _, err := outer.Put("o0", []byte(`{"ref":"a","o":{"seat":99}}`)); err != nil {
 		t.Fatal(err)
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2377,14 +2377,14 @@ func TestFanOutAliasWinsOverADrivingField(t *testing.T) {
 // one value.
 func TestFanOutAbsentJoinedPathIsNull(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{})
+	outer, err := db.CreateTable("outer", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := outer.Put("o0", []byte(`{"ref":"a"}`)); err != nil {
 		t.Fatal(err)
 	}
-	inner, err := db.CreateCollection("inner", store.Options{})
+	inner, err := db.CreateTable("inner", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2418,9 +2418,9 @@ func TestFanOutAbsentJoinedPathIsNull(t *testing.T) {
 // package to satisfy.
 //
 // Everything else here produces at most one row per scanned document, so a
-// buffer sized to the collection is a bound on the output too. A fan-out
+// buffer sized to the table is a bound on the output too. A fan-out
 // produces one row per matching pair, which can be many times the driving
-// collection's size — so anything allocated per pair would scale with the
+// table's size — so anything allocated per pair would scale with the
 // result rather than with the input, and would keep scaling every execution.
 // The pair buffers, the build side's entries, its hash directory, and its value
 // arena are all retained in the Workspace for that reason, and this is what
@@ -2485,11 +2485,11 @@ func TestFanOutRunIntoSteadyAllocs(t *testing.T) {
 // ratio: orders rows spread evenly over users, so each user has orders/users
 // partners. It is the shape the cost curve is measured over and the shape the
 // allocation contract is held at, because both care about how much larger the
-// output is than the driving collection.
+// output is than the driving table.
 func joinFanOutDatabase(t testing.TB, orderRows, users int) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	people, err := db.CreateCollection("users", store.Options{})
+	people, err := db.CreateTable("users", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2499,7 +2499,7 @@ func joinFanOutDatabase(t testing.TB, orderRows, users int) *store.Database {
 			t.Fatal(err)
 		}
 	}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2516,20 +2516,20 @@ func joinFanOutDatabase(t testing.TB, orderRows, users int) *store.Database {
 	return db
 }
 
-// TestFanOutSharesOneShapeCacheAcrossCollections pins a safety property the
+// TestFanOutSharesOneShapeCacheAcrossTables pins a safety property the
 // expansion depends on without saying so anywhere else: the driving and joined
 // sides are extracted through one execCtx, and therefore through one
 // store.ShapeCache.
 //
 // That is sound because a shape cache is keyed by document layout rather than
-// by collection — a compiled shape describes where a layout's fields sit, which
-// is the same answer whichever collection the document came from. This is the
-// test that would notice if it stopped being true, using two collections whose
+// by table — a compiled shape describes where a layout's fields sit, which
+// is the same answer whichever table the document came from. This is the
+// test that would notice if it stopped being true, using two tables whose
 // layouts differ while sharing a field name, so a cache that confused them
 // would read the wrong offset rather than merely miss.
-func TestFanOutSharesOneShapeCacheAcrossCollections(t *testing.T) {
+func TestFanOutSharesOneShapeCacheAcrossTables(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer", store.Options{ShapeTapes: true})
+	outer, err := db.CreateTable("outer", store.Options{ShapeTapes: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2540,7 +2540,7 @@ func TestFanOutSharesOneShapeCacheAcrossCollections(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", store.Options{ShapeTapes: true})
+	inner, err := db.CreateTable("inner", store.Options{ShapeTapes: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2568,12 +2568,12 @@ func TestFanOutSharesOneShapeCacheAcrossCollections(t *testing.T) {
 	drivingSum, _ := e.Result.Columns[0].Cells[0].Float64()
 	if drivingSum != 1656 {
 		t.Fatalf("driving seat sum %v, want 1656 — the shared shape cache routed "+
-			"a driving column through the joined collection's layout", drivingSum)
+			"a driving column through the joined table's layout", drivingSum)
 	}
 	// Joined seats 200..203; each is matched by 4 driving rows: 4*(200+..+203) = 3224.
 	joinedSum, _ := e.Result.Columns[1].Cells[0].Float64()
 	if joinedSum != 3224 {
 		t.Fatalf("joined seat sum %v, want 3224 — the shared shape cache routed "+
-			"a joined column through the driving collection's layout", joinedSum)
+			"a joined column through the driving table's layout", joinedSum)
 	}
 }

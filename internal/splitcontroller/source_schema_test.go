@@ -206,7 +206,7 @@ func bindProjectionSourceAndChildSchemas(t testing.TB, source *gateway.Replicate
 		placement := schema.Placement
 		placement.Range = replica.Apply.Placement.Range
 		replica.Apply, err = sqldriver.NewReplicatedChildApplyIdentity(replica.SQL, fmt.Sprintf("%064x", 30+i), fmt.Sprintf("%064x", 40+i),
-			sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8, TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}, Placement: placement})
+			sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8, TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}, Placement: placement})
 		if err != nil {
 			t.Fatal(err)
 		}

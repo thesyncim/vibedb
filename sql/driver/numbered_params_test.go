@@ -210,7 +210,7 @@ func TestIsSelectOutputTimestampMemoizedLinearTime(t *testing.T) {
 	//    16-level duplicate-star derived-table AST (even if planner rejects
 	//    duplicate output names at a later phase) MUST execute in < 50ms.
 	leaf := &sqlast.SelectStmt{
-		From: []sqlast.TableRef{{Kind: sqlast.RelationCollection, Name: "wide_base", Alias: "wide_base"}},
+		From: []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "wide_base", Alias: "wide_base"}},
 		Columns: []sqlast.ResultColumn{
 			{Path: &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: "id"}}}},
 			{Path: &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: "name"}}}},
@@ -516,7 +516,7 @@ func TestTimestampCanonicalizerThreeThousandOrTermsAndCancel(t *testing.T) {
 	// 4. Budget exhaustion on >2048 distinct derived-table (q, col) resolutions MUST
 	//    return errTimestampResolveTooComplex instead of silently returning nil.
 	leaf := &sqlast.SelectStmt{
-		From: []sqlast.TableRef{{Kind: sqlast.RelationCollection, Name: "big_or", Alias: "big_or"}},
+		From: []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "big_or", Alias: "big_or"}},
 		Columns: []sqlast.ResultColumn{
 			{Path: &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: "ts"}}}},
 		},
@@ -545,7 +545,7 @@ func TestTimestampCanonicalizerThreeThousandOrTermsAndCancel(t *testing.T) {
 	overBudget := &sqlast.Statement{
 		Kind: sqlast.KindSelect,
 		Select: &sqlast.SelectStmt{
-			From:  []sqlast.TableRef{{Kind: sqlast.RelationCollection, Name: "big_or", Alias: "big_or"}},
+			From:  []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "big_or", Alias: "big_or"}},
 			Where: &sqlast.Expr{Kind: sqlast.ExprOr, Kids: kids},
 		},
 	}

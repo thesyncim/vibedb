@@ -223,7 +223,7 @@ func (r *statementSetSQL) markInsertDocumentOutput(
 // resolvesOwnSetSources reports that the prepared set runner routes each leaf
 // itself. In particular, a VALUES-only set needs no physical Source at all;
 // forcing it through Source.subquerySource would reject a valid CTE/derived
-// relation merely because both collection names are empty.
+// relation merely because both table names are empty.
 func (s *Statement) resolvesOwnSetSources() bool {
 	return s != nil && s.setSQL() != nil
 }
@@ -276,7 +276,7 @@ func prepareSetSQLStatement(
 	s.outputs = len(s.names)
 	s.requiresCatalog = runner.requiresCatalog
 	s.drivingPredicate = nil
-	nested.driving = runner.Collection()
+	nested.driving = runner.Table()
 	if err := s.prepareParameterTypes(); err != nil {
 		s.Release()
 		return nil, err
@@ -1437,7 +1437,7 @@ func setSQLOperation(operation sqlast.SetOperation) (SetTreeOperation, error) {
 }
 
 func (r *statementSetSQL) observeRunner(runner setStatementRunner) {
-	collection := runner.Collection()
+	collection := runner.Table()
 	if collection != "" && r.driving == "" {
 		r.driving = collection
 	} else if collection != "" && collection != r.driving {
@@ -1447,7 +1447,7 @@ func (r *statementSetSQL) observeRunner(runner setStatementRunner) {
 	r.requiresCatalog = r.requiresCatalog || runnerCatalog
 	r.joins += runnerNumJoins(runner)
 	r.generalizedJoin = r.generalizedJoin || runnerGeneralizedJoin(runner)
-	// A set can route multiple ordinary single-collection leaves from one
+	// A set can route multiple ordinary single-table leaves from one
 	// durable catalog even though none of those leaves requires a catalog by
 	// itself. A leaf that does require one is different: it must itself be a
 	// direct durable consumer. In particular, a legacy projected join requires
@@ -1666,7 +1666,7 @@ func (r *statementSetSQL) NumParams() int {
 	return r.params
 }
 
-func (r *statementSetSQL) Collection() string {
+func (r *statementSetSQL) Table() string {
 	if r == nil || r.descriptor == nil {
 		return ""
 	}

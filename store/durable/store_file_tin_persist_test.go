@@ -26,7 +26,7 @@ func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs1, err := db1.CreateCollection("docs", options)
+	docs1, err := db1.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,9 +62,9 @@ func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs2, ok := db2.Collection("docs")
+	docs2, ok := db2.Table("docs")
 	if !ok {
-		t.Fatal("missing docs collection after reopen")
+		t.Fatal("missing docs table after reopen")
 	}
 	snap2, err := docs2.Snapshot()
 	if err != nil {
@@ -86,21 +86,21 @@ func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.
 	}
 
 	// Write a new document BEFORE closing (without searching first!), so the
-	// on-disk sidecar is 1 generation behind the collection on reopen #2.
+	// on-disk sidecar is 1 generation behind the table on reopen #2.
 	mustPut(t, docs2, "doc-9001", `{"body":"luxury sapphire timepiece"}`)
 	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Reopen #2: sidecar is behind by 1 write -> loads sidecar and catches up
-	// incrementally with ZERO full collection scan!
+	// incrementally with ZERO full table scan!
 	db3, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs3, ok := db3.Collection("docs")
+	docs3, ok := db3.Table("docs")
 	if !ok {
-		t.Fatal("missing docs collection after reopen #2")
+		t.Fatal("missing docs table after reopen #2")
 	}
 	snap3, err := docs3.Snapshot()
 	if err != nil {
@@ -138,9 +138,9 @@ func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.
 		t.Fatal(err)
 	}
 	defer db4.Close()
-	docs4, ok := db4.Collection("docs")
+	docs4, ok := db4.Table("docs")
 	if !ok {
-		t.Fatal("missing docs collection after reopen #3")
+		t.Fatal("missing docs table after reopen #3")
 	}
 	snap4, err := docs4.Snapshot()
 	if err != nil {
@@ -157,16 +157,16 @@ func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.
 	if docs4.tinFullBuilds != 1 {
 		t.Fatalf("expected fallback full build after corruption, got tinFullBuilds=%d", docs4.tinFullBuilds)
 	}
-	// DropCollection must remove the .tin sidecar cleanly.
+	// DropTable must remove the .tin sidecar cleanly.
 	if err := snap4.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db4.DropCollection("docs"); err != nil {
+	if err := db4.DropTable("docs"); err != nil {
 		t.Fatal(err)
 	}
 	remaining, _ := filepath.Glob(filepath.Join(dir, "*.tin"))
 	if len(remaining) != 0 {
-		t.Fatalf("DropCollection left .tin sidecar(s) behind: %v", remaining)
+		t.Fatalf("DropTable left .tin sidecar(s) behind: %v", remaining)
 	}
 }
 
@@ -180,7 +180,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs1, err := db1.CreateCollection("docs", options)
+	docs1, err := db1.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,9 +245,9 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs2, ok := db2.Collection("docs")
+	docs2, ok := db2.Table("docs")
 	if !ok {
-		t.Fatal("missing docs collection after reopen")
+		t.Fatal("missing docs table after reopen")
 	}
 	snap2, err := docs2.Snapshot()
 	if err != nil {
@@ -297,7 +297,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		t.Fatal("expected zero heap hydration (build.indexes[body_tin] == nil) after streaming queries")
 	}
 	if open, _, _, _ := tinBaseFileStats(docs2); open != 1 {
-		t.Fatalf("%d open base files while the collection is open, want the sidecar", open)
+		t.Fatalf("%d open base files while the table is open, want the sidecar", open)
 	}
 
 	// The SQL ==> / SCORE() handle serves Match and statistics from the
@@ -381,7 +381,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db3.Close()
-	docs3, _ := db3.Collection("docs")
+	docs3, _ := db3.Table("docs")
 	snap3, err := docs3.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -409,7 +409,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs1, err := db1.CreateCollection("docs", options)
+	docs1, err := db1.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,9 +441,9 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs2, ok := db2.Collection("docs")
+	docs2, ok := db2.Table("docs")
 	if !ok {
-		t.Fatal("missing docs collection")
+		t.Fatal("missing docs table")
 	}
 	snap2, err := docs2.Snapshot()
 	if err != nil {
@@ -490,7 +490,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs3, _ := db3.Collection("docs")
+	docs3, _ := db3.Table("docs")
 	if _, err := docs3.Put([]byte("doc-000"), []byte(`{"body":"updated emerald engine doc 000"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +536,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs4, _ := db4.Collection("docs")
+	docs4, _ := db4.Table("docs")
 	snap4, err := docs4.Snapshot()
 	if err != nil {
 		_ = db4.Close()
@@ -574,7 +574,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		docsVer, _ := dbVer.Collection("docs")
+		docsVer, _ := dbVer.Table("docs")
 		snapVer, err := docsVer.Snapshot()
 		if err != nil {
 			_ = dbVer.Close()

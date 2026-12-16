@@ -259,13 +259,13 @@ func executionSessionContractFrame(retryWindow uint16) ([executionSessionContrac
 
 // lapsedReclaimBudget is the documents and bytes one Open may spend on lapsed
 // sessions: what the minimum compact system profile leaves after the Open's
-// own rows. Every replica's hidden collection and transaction limits are at
+// own rows. Every replica's hidden table and transaction limits are at
 // least that profile, and it is a function of the retry window alone, which
 // the apply contract binds; a replica with larger local limits therefore
 // reclaims exactly what every other replica reclaims. It always holds one
 // full-ring session.
 func lapsedReclaimBudget(retryWindow uint16) (int, int64, bool) {
-	profile, ok := RequiredSystemCollectionLimits(retryWindow, false)
+	profile, ok := RequiredSystemTableLimits(retryWindow, false)
 	if !ok {
 		return 0, 0, false
 	}

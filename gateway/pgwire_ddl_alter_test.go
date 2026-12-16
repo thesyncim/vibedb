@@ -164,7 +164,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 				t.Fatalf("%s err = %v, want ErrTableExists (42P07)", bad, err)
 			}
 		}
-		if _, err := ValidateReplicatedSchemaDDL(snap, "messages", `ALTER TABLE messages RENAME TO `+replicatedstate.SystemCollectionName); !errors.Is(err, sqldriver.ErrInvalidTableDefinition) {
+		if _, err := ValidateReplicatedSchemaDDL(snap, "messages", `ALTER TABLE messages RENAME TO `+replicatedstate.SystemTableName); !errors.Is(err, sqldriver.ErrInvalidTableDefinition) {
 			t.Fatalf("reserved table name err = %v, want ErrInvalidTableDefinition", err)
 		}
 
@@ -456,26 +456,26 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 type liveRF3AlterReplica struct {
-	memberID   uint64
-	node       rafttransport.NodeID
-	dir        string
-	walPath    string
-	vdbPath    string
-	walKey     raftstore.Key
-	identity   raftstore.Identity
+	memberID       uint64
+	node           rafttransport.NodeID
+	dir            string
+	walPath        string
+	vdbPath        string
+	walKey         raftstore.Key
+	identity       raftstore.Identity
 	wal            *raftstore.Store
 	db             *sqldriver.Database
 	genesisBase    sqldriver.ReplicatedShardStoreIdentity
 	genesisApplyID sqldriver.ReplicatedApplyIdentity
 	base           sqldriver.ReplicatedShardStoreIdentity
 	applyID        sqldriver.ReplicatedApplyIdentity
-	apply      *sqldriver.ReplicatedApply
-	applyOpts  sqldriver.ReplicatedApplyOptions
-	owner      *raftservice.Owner
-	peer       *raftservice.AuthenticatedPeerRuntime
-	server     *shardservice.ReplicatedServer
-	rpcAddr    string
-	stopMember func()
+	apply          *sqldriver.ReplicatedApply
+	applyOpts      sqldriver.ReplicatedApplyOptions
+	owner          *raftservice.Owner
+	peer           *raftservice.AuthenticatedPeerRuntime
+	server         *shardservice.ReplicatedServer
+	rpcAddr        string
+	stopMember     func()
 }
 
 type liveRF3AlterShardGroup struct {
@@ -531,7 +531,7 @@ func startLiveRF3AlterShardGroup(
 	}
 	applyOpts := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 32, RetryWindow: 8,
-		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 64 << 20},
+		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 64 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
 			ShardKeys:     []string{"/id"},

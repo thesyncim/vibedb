@@ -463,7 +463,7 @@ func newDevIndexedTestFixture(t *testing.T, source string, globals []string) dev
 				GroupID: group.GroupID, MemberID: member.Member, StoreID: store},
 			Key: key, WAL: minimumDevTestWALOptions(), Bootstrap: bootstrap, Authority: authority,
 			Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
-				TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
+				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
 					TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 					Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}},

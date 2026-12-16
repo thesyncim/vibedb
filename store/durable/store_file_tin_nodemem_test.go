@@ -21,9 +21,9 @@ func TestTinBuildAccountsMemoryInNodeLedger(t *testing.T) {
 	opts.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	col, err := db.CreateCollection("docs", opts)
+	col, err := db.CreateTable("docs", opts)
 	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+		t.Fatalf("CreateTable: %v", err)
 	}
 	for i := 0; i < 400; i++ {
 		mustPut(t, col, fmt.Sprintf("k-%04d", i), fmt.Sprintf(`{"id":"k-%04d","body":"distributed database search memory plan entry %04d"}`, i, i))

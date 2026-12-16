@@ -49,7 +49,7 @@ func (r *retireReplica) factory(a SplitCaptureActivation) (TransitionCapture, er
 	r.captures++
 	r.last = &partitionedTestCapture{
 		finishableTestCapture: finishableTestCapture{sessionLeaseCapture: sessionLeaseCapture{
-			target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: r.f.capture.Collection},
+			target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: r.f.capture.Table},
 		}},
 		digest: a.Command.PartitionerDigest,
 	}
@@ -66,14 +66,14 @@ func (r *retireReplica) apply(index uint64, data []byte) {
 func (r *retireReplica) reopen() {
 	r.t.Helper()
 	reopened, err := OpenBundle(r.f.binding, testBootstrap(), r.f.system,
-		relationBundleCollections(r.f.base, r.f.global, r.f.index, RelationGlobalIndex), r.f.log, r.f.options)
+		relationBundleTables(r.f.base, r.f.global, r.f.index, RelationGlobalIndex), r.f.log, r.f.options)
 	if err != nil {
 		r.t.Fatalf("reopen: %v", err)
 	}
 	r.f.machine = reopened
 }
 
-func (r *retireReplica) captureLen() uint64 { return r.f.capture.Collection.Len() }
+func (r *retireReplica) captureLen() uint64 { return r.f.capture.Table.Len() }
 
 // splitLog builds the committed entries both replicas apply. Commands are
 // built from the first replica's state; the second must hold the same state
@@ -270,7 +270,7 @@ func TestSplitCaptureRetireReachesEveryReplica(t *testing.T) {
 	}
 	// A plays the executor: one bounded reclaim batch of its own.
 	var zero [8]byte
-	header, found, err := a.f.capture.Collection.AppendRaw(nil, zero[:])
+	header, found, err := a.f.capture.Table.AppendRaw(nil, zero[:])
 	if err != nil || !found {
 		t.Fatalf("A header: %v %v", found, err)
 	}
@@ -366,7 +366,7 @@ func TestSplitCaptureActivationDrainsRetiredBacklog(t *testing.T) {
 func TestSplitCaptureActivationRefusesActiveForeignCapture(t *testing.T) {
 	r := newRetireReplica(t)
 	log := openSplitSession(t, r)
-	foreign := &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: r.f.capture.Collection}}
+	foreign := &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: r.f.capture.Table}}
 	if err := r.f.machine.BeginTransitionCapture(foreign); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestSplitCaptureActivationAdoptsLocalCapture(t *testing.T) {
 	log := openSplitSession(t, r)
 	local := &partitionedTestCapture{
 		finishableTestCapture: finishableTestCapture{sessionLeaseCapture: sessionLeaseCapture{
-			target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: r.f.capture.Collection},
+			target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: r.f.capture.Table},
 		}},
 		digest: testSplitRetire(1).PartitionerDigest,
 	}

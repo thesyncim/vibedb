@@ -231,7 +231,7 @@ func newRF3NodeStoreCluster(tb testing.TB, simFsync time.Duration) *rf3NodeStore
 		apply, _, err := raftmember.OpenPreparedNodeApply(
 			group, db, authority, base, sqldriver.ReplicatedApplyOptions{
 				MaxSessions: 64, RetryWindow: 8,
-				TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
+				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 					TupleVersion:  distribution.CurrentTupleVersion,

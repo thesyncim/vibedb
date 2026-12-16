@@ -19,7 +19,7 @@ func TestSplitCaptureActivationExactReplayAndDivergence(t *testing.T) {
 	var active *sessionLeaseCapture
 	f.machine.options.TransitionCaptureFactory = func(a SplitCaptureActivation) (TransitionCapture, error) {
 		captures++
-		active = &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}
+		active = &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}
 		return active, nil
 	}
 	prototype := commandValue(f.binding, 1)
@@ -76,10 +76,10 @@ func TestSplitCaptureActivationExactReplayAndDivergence(t *testing.T) {
 	options := f.options
 	var recovered *sessionLeaseCapture
 	options.TransitionCaptureFactory = func(a SplitCaptureActivation) (TransitionCapture, error) {
-		recovered = &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}
+		recovered = &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}
 		return recovered, nil
 	}
-	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, options)
+	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleTables(f.base, f.global, f.index, RelationGlobalIndex), f.log, options)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestSplitCaptureActivationStaleCutSettlesWithoutPoisoning(t *testing.T) {
 	captures := 0
 	f.machine.options.TransitionCaptureFactory = func(SplitCaptureActivation) (TransitionCapture, error) {
 		captures++
-		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}, nil
+		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}, nil
 	}
 	prototype := commandValue(f.binding, 1)
 	prototype.AuthorityClass, prototype.ClientID = replication.CommandAuthorityTopology, id128(99)
@@ -158,7 +158,7 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 	var captures int
 	f.machine.options.TransitionCaptureFactory = func(a SplitCaptureActivation) (TransitionCapture, error) {
 		captures++
-		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}, nil
+		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}, nil
 	}
 	conf := &pb.ConfState{Voters: []uint64{1, 2}}
 	if _, err := f.machine.ApplyConfiguration(raftmodel.ApplyMeta{
@@ -259,9 +259,9 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reclaim the retired split capture collection (mirroring post-cutover cleanup).
+	// Reclaim the retired split capture table (mirroring post-cutover cleanup).
 	var zeroKey [8]byte
-	hdrRaw, hdrFound, hdrErr := f.capture.Collection.AppendRaw(nil, zeroKey[:])
+	hdrRaw, hdrFound, hdrErr := f.capture.Table.AppendRaw(nil, zeroKey[:])
 	if hdrErr != nil || !hdrFound {
 		t.Fatalf("read capture header: found=%v err=%v", hdrFound, hdrErr)
 	}
@@ -281,9 +281,9 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 	var reopenCaptures int
 	reopenOptions.TransitionCaptureFactory = func(a SplitCaptureActivation) (TransitionCapture, error) {
 		reopenCaptures++
-		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}, nil
+		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}, nil
 	}
-	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOptions)
+	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleTables(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOptions)
 	if err != nil {
 		t.Fatalf("reopen after split 1: %v", err)
 	}
@@ -293,11 +293,11 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 
 	// Reopening after retired capture reclaim with an explicit options.TransitionCapture
 	// (e.g. a subsequent schema migration) must attach it rather than silently dropping it.
-	directCapture := &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}
+	directCapture := &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}
 	directOpts := f.options
 	directOpts.TransitionCaptureFactory = nil
 	directOpts.TransitionCapture = directCapture
-	reopenedDirect, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, directOpts)
+	reopenedDirect, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleTables(f.base, f.global, f.index, RelationGlobalIndex), f.log, directOpts)
 	if err != nil {
 		t.Fatalf("reopen after reclaim with direct TransitionCapture: %v", err)
 	}
@@ -305,7 +305,7 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 		t.Fatal("reopen after retired split reclaim silently dropped options.TransitionCapture")
 	}
 	// Clean up the header published by directCapture before continuing to Split 2.
-	directHdr, directFound, directErr := f.capture.Collection.AppendRaw(nil, zeroKey[:])
+	directHdr, directFound, directErr := f.capture.Table.AppendRaw(nil, zeroKey[:])
 	if directErr != nil || !directFound {
 		t.Fatalf("read direct capture header: found=%v err=%v", directFound, directErr)
 	}
@@ -318,7 +318,7 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 	captures = 0
 	f.machine.options.TransitionCaptureFactory = func(a SplitCaptureActivation) (TransitionCapture, error) {
 		captures++
-		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}, nil
+		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}, nil
 	}
 
 	// --- Split 2: epoch N+1 -> N+2 (child -> grandchild) ---
@@ -350,8 +350,8 @@ func TestSplitCaptureActivationRepeatedDescendantEpochRetirement(t *testing.T) {
 		t.Fatal("split 2 activation was not retired on epoch N+1 -> N+2")
 	}
 
-	// Reclaim the retired split 2 capture collection before split 3.
-	hdrRaw2, hdrFound2, hdrErr2 := f.capture.Collection.AppendRaw(nil, zeroKey[:])
+	// Reclaim the retired split 2 capture table before split 3.
+	hdrRaw2, hdrFound2, hdrErr2 := f.capture.Table.AppendRaw(nil, zeroKey[:])
 	if hdrErr2 != nil || !hdrFound2 {
 		t.Fatalf("read split 2 capture header: found=%v err=%v", hdrFound2, hdrErr2)
 	}
@@ -379,7 +379,7 @@ func TestSplitCaptureActivationRetiredEpochReplayIdempotentAndFailClosed(t *test
 	var captures int
 	f.machine.options.TransitionCaptureFactory = func(a SplitCaptureActivation) (TransitionCapture, error) {
 		captures++
-		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection}}, nil
+		return &sessionLeaseCapture{target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table}}, nil
 	}
 	conf := &pb.ConfState{Voters: []uint64{1, 2}}
 	if _, err := f.machine.ApplyConfiguration(raftmodel.ApplyMeta{
@@ -525,7 +525,7 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 			captures++
 			active = &finishableTestCapture{
 				sessionLeaseCapture: sessionLeaseCapture{
-					target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection},
+					target: TransitionCaptureTarget{Name: TransitionCaptureTableName, Table: f.capture.Table},
 				},
 			}
 			return active, nil
@@ -548,7 +548,7 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 	nested := splitcapture.Command{
 		Operation: [32]byte{7}, PlanDigest: [32]byte{8}, PartitionerDigest: [32]byte{9},
 		RelationManifestDigest: [32]byte{10}, LineageDigest: [32]byte{11},
-		BindingDigest: SplitCaptureBindingDigest(stateN.Binding),
+		BindingDigest:    SplitCaptureBindingDigest(stateN.Binding),
 		PriorEntryDigest: stateN.LastEntryDigest, PriorDataChainDigest: stateN.DataChainDigest,
 		PriorApplied: stateN.Applied, PriorTerm: stateN.LastTerm,
 		SourceGeneration: stateN.Binding.RouteGeneration, SchemaGeneration: stateN.Binding.SchemaGeneration,
@@ -602,7 +602,7 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 	// Crash & reopen post-seal BEFORE FinishTransitionCapture: factory MUST re-attach!
 	reopenOpts := f.options
 	reopenOpts.TransitionCaptureFactory = makeFactory()
-	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
+	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleTables(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
 	if err != nil {
 		t.Fatalf("reopen post-seal pre-finish: %v", err)
 	}
@@ -649,7 +649,7 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 	beforeFinishReopen := captures
 	reopenOpts = f.options
 	reopenOpts.TransitionCaptureFactory = makeFactory()
-	reopened, err = OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
+	reopened, err = OpenBundle(f.binding, testBootstrap(), f.system, relationBundleTables(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
 	if err != nil {
 		t.Fatalf("reopen post-finish pre-reclaim: %v", err)
 	}
@@ -659,7 +659,7 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 	}
 
 	var zeroKey [8]byte
-	hdrRaw, found, err := f.capture.Collection.AppendRaw(nil, zeroKey[:])
+	hdrRaw, found, err := f.capture.Table.AppendRaw(nil, zeroKey[:])
 	if err != nil || !found {
 		t.Fatalf("read capture header: found=%v err=%v", found, err)
 	}
@@ -677,15 +677,15 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 		beforeCaptures := captures
 		reopenOpts := f.options
 		reopenOpts.TransitionCaptureFactory = makeFactory()
-		reopened, err = OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
+		reopened, err = OpenBundle(f.binding, testBootstrap(), f.system, relationBundleTables(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
 		if err != nil {
-			t.Fatalf("reopen mid-reclaim step %d (len=%d): %v", step, f.capture.Collection.Len(), err)
+			t.Fatalf("reopen mid-reclaim step %d (len=%d): %v", step, f.capture.Table.Len(), err)
 		}
 		if captures != beforeCaptures || reopened.ActiveTransitionCapture() != nil {
 			t.Fatalf("mid-reclaim reopen step %d resurrected capture: captures=%d->%d active=%v", step, beforeCaptures, captures, reopened.ActiveTransitionCapture())
 		}
 	}
-	if f.capture.Collection.Len() != 0 {
-		t.Fatalf("capture collection not empty after reclaim: len=%d", f.capture.Collection.Len())
+	if f.capture.Table.Len() != 0 {
+		t.Fatalf("capture collection not empty after reclaim: len=%d", f.capture.Table.Len())
 	}
 }

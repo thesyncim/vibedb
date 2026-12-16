@@ -40,7 +40,7 @@ func TestRelationPlacementAccumulatorIsOrderIndependentAndTamperEvident(t *testi
 	if left != right || left.rows != 2 || left.outside != 0 {
 		t.Fatalf("order-dependent accumulator: left=%+v right=%+v", left, right)
 	}
-	relations := []relationCollection{{
+	relations := []relationTable{{
 		id: 2, kind: RelationGlobalIndex, contract: sha256.Sum256([]byte("contract")),
 		placement: left,
 	}}

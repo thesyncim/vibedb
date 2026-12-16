@@ -123,8 +123,8 @@ var typeNames = [...]struct {
 
 // A CreateTableStmt is one parsed CREATE TABLE.
 //
-// A table is a collection. A CREATE TABLE with no column list makes a
-// collection with no schema, which is the schemaless default and the shape most
+// A table is a table. A CREATE TABLE with no column list makes a
+// table with no schema, which is the schemaless default and the shape most
 // documents want; a column list makes one whose stored documents are validated
 // against it on every write, by the schema the store already has.
 //
@@ -170,7 +170,7 @@ func (a TempTableOnCommit) String() string {
 }
 
 type CreateTableStmt struct {
-	// Table is the collection created.
+	// Table is the table created.
 	Table string
 	// Temporary records CREATE [LOCAL|GLOBAL] [TEMP|TEMPORARY] TABLE (or
 	// CREATE TABLE pg_temp.<name>).
@@ -178,13 +178,13 @@ type CreateTableStmt struct {
 	// OnCommit records the ON COMMIT action for a temporary table.
 	OnCommit TempTableOnCommit
 	// Columns are the declared constraints, in source order. Nil for a table
-	// declared without a column list, which is a collection with no schema.
+	// declared without a column list, which is a table with no schema.
 	Columns []ColumnDef
 	// PrimaryKey holds the paths of the declared primary key, in the declared
 	// order, or nil. A column-level PRIMARY KEY and a table-level PRIMARY KEY
 	// (a, b) both land here, so a consumer never has to look in two places.
 	PrimaryKey []*PathExpr
-	// IfNotExists records IF NOT EXISTS, which makes an existing collection a
+	// IfNotExists records IF NOT EXISTS, which makes an existing table a
 	// no-op rather than an error.
 	IfNotExists bool
 	// UniqueConstraints holds table-level UNIQUE (col, ...) constraints.
@@ -204,7 +204,7 @@ type CreateTableStmt struct {
 	// AccessMethod holds the optional PostgreSQL table access method from
 	// CREATE TABLE ... USING <method> (e.g. "columnar"), lowercased.
 	AccessMethod string
-	// Pos is the byte offset of the collection name, PrimaryKeyPos of the
+	// Pos is the byte offset of the table name, PrimaryKeyPos of the
 	// PRIMARY KEY clause.
 	Pos           int
 	PrimaryKeyPos int
@@ -446,7 +446,7 @@ type CreateIndexStmt struct {
 	// HasName records whether the name was written, so a diagnostic can echo
 	// the statement back accurately.
 	HasName bool
-	// Table is the collection indexed.
+	// Table is the table indexed.
 	Table string
 	// Method names the index access method: "" is the engine's exact scalar
 	// posting index (including explicit USING btree), "tin" is full-text search
@@ -468,6 +468,6 @@ type CreateIndexStmt struct {
 	Where *Expr
 	// IfNotExists records IF NOT EXISTS.
 	IfNotExists bool
-	// Pos is the byte offset of the collection name.
+	// Pos is the byte offset of the table name.
 	Pos int
 }

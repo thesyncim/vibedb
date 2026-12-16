@@ -919,9 +919,9 @@ func defaultApplyOptions(kr distribution.KeyRange) sqldriver.ReplicatedApplyOpti
 		MaxSessions: 32,
 		RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 16,
-			MaxDocuments:   1024,
-			MaxBytes:       256 << 20,
+			MaxTables:    16,
+			MaxDocuments: 1024,
+			MaxBytes:     256 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,

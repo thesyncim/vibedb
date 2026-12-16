@@ -19,7 +19,7 @@ func TestRunFileCompactDataSkippingReopenAndMutation(t *testing.T) {
 	defer file.Close()
 
 	const documents = 2048
-	source := &store.Collection{}
+	source := &store.Table{}
 	padding := strings.Repeat("x", 512)
 	for row := range documents {
 		raw := fmt.Appendf(nil,
@@ -187,7 +187,7 @@ func dataSkippingIntegerSnapshot(
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = file.Close() })
-	source := &store.Collection{}
+	source := &store.Table{}
 	padding := strings.Repeat("x", 512)
 	for row := range rows {
 		doc := fmt.Appendf(nil,
@@ -200,7 +200,7 @@ func dataSkippingIntegerSnapshot(
 	}
 	options := durable.Options{
 		SkipIndexes:      skipIndexes,
-		Collection:       store.Options{ChunkDocuments: 64},
+		Table:            store.Options{ChunkDocuments: 64},
 		Durability:       durable.DurabilityAsyncVisible,
 		InlineValueBytes: 2048,
 		MaxDocumentBytes: 2048,

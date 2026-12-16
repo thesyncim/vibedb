@@ -33,7 +33,7 @@ func fileProjectionBenchSnapshot(tb testing.TB) *durable.Snapshot {
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 
-	source := &store.Collection{}
+	source := &store.Table{}
 	payload := strings.Repeat("p", 256)
 	for row := range fileProjectionBenchRows {
 		id := fmt.Sprintf("%05d", row)
@@ -45,7 +45,7 @@ func fileProjectionBenchSnapshot(tb testing.TB) *durable.Snapshot {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary: %v", err)
 	}

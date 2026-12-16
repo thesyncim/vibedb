@@ -60,7 +60,7 @@ func TestSQLPostgreSQLTypedConstantJoinWarmExecutionIsAllocationFree(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	run := func() {
 		if _, runErr := statement.RunInto(&exec, source, nil); runErr != nil {
@@ -139,7 +139,7 @@ func TestSQLPostgreSQLTypedDerivedJoinWarmExecutionIsAllocationFree(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	run := func() {
 		cursor, runErr := statement.RunInto(&exec, source, nil)

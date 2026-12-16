@@ -65,7 +65,7 @@ type readFenceCrashRun struct {
 	baseSeen     bool
 }
 
-func readFenceUserState(t testing.TB, c *Collection) map[string]string {
+func readFenceUserState(t testing.TB, c *Table) map[string]string {
 	t.Helper()
 	state := make(map[string]string)
 	if err := c.RangeRawCurrent(func(key, value []byte) error {
@@ -80,12 +80,12 @@ func readFenceUserState(t testing.TB, c *Collection) map[string]string {
 func readFenceSnapshotState(t testing.TB, f *readFenceGroup) (uint64, map[string]string) {
 	t.Helper()
 	var cut DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&cut, f.members); err != nil {
-		t.Fatalf("SnapshotCollectionsInto: %v", err)
+	if err := SnapshotTablesInto(&cut, f.members); err != nil {
+		t.Fatalf("SnapshotTablesInto: %v", err)
 	}
 	defer cut.Close()
-	sys, _ := cut.CollectionHandle(f.system)
-	user, _ := cut.CollectionHandle(f.user)
+	sys, _ := cut.TableHandle(f.system)
+	user, _ := cut.TableHandle(f.user)
 	raw, found, err := sys.AppendRaw(nil, []byte("state"))
 	if err != nil || !found || len(raw) != 8 {
 		t.Fatalf("snapshot state row = %x %v %v", raw, found, err)
@@ -296,7 +296,7 @@ func readFenceRecovered(
 	storeCommitterFactory = storeio.NewCommitter
 	defer func() { storeCommitterFactory = previousFactory }()
 	names := []string{"system", "user"}
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	files := make([]*os.File, len(names))
 	for i, name := range names {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
@@ -304,7 +304,7 @@ func readFenceRecovered(
 			t.Fatal(err)
 		}
 		files[i] = file
-		requests[i] = TransactionCollectionOpen{
+		requests[i] = TransactionTableOpen{
 			File: file, Options: readFenceMemberOptions(walBacked, i == 0),
 		}
 	}
@@ -314,18 +314,18 @@ func readFenceRecovered(
 		}
 	}()
 	var (
-		collections []*Collection
+		collections []*Table
 		log         *TxnLog
 		group       *CheckpointGroup
 		err         error
 	)
 	if walBacked {
-		collections, log, group, err = OpenCollectionsWithWALBackedCheckpointGroup(
+		collections, log, group, err = OpenTablesWithWALBackedCheckpointGroup(
 			dir, readFenceTxnLogOptions(true), requests, names,
 			CheckpointGroupOptions{CheckpointEvery: 1 << 20},
 		)
 	} else {
-		collections, log, group, err = OpenCollectionsWithCheckpointGroup(
+		collections, log, group, err = OpenTablesWithCheckpointGroup(
 			dir, readFenceTxnLogOptions(false), requests, names,
 			readFenceGroupOptions(false, 1<<20),
 		)

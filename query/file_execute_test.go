@@ -17,7 +17,7 @@ func TestRunFileSnapshotParallelSpillDifferential(t *testing.T) {
 	}
 	defer file.Close()
 	fs, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8},
+		Table: store.Options{ChunkDocuments: 8},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestRunFileSnapshotPersistentCompoundIndexPushdown(t *testing.T) {
 	}
 	defer file.Close()
 	options := durable.Options{
-		Collection: store.Options{ChunkDocuments: 8, ShapeTapes: true},
+		Table: store.Options{ChunkDocuments: 8, ShapeTapes: true},
 		Indexes: []store.IndexDefinition{
 			{Name: "tenant_country", Paths: []string{"/tenant", "/profile/geo/country"}},
 			{Name: "tenant", Paths: []string{"/tenant"}},

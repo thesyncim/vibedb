@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	vibedb "github.com/thesyncim/vibedb/documents"
 	"github.com/thesyncim/vibedb/bench/lexsimplex"
+	vibedb "github.com/thesyncim/vibedb/documents"
 )
 
 type sharedBenchEnv struct {
@@ -18,7 +18,7 @@ type sharedBenchEnv struct {
 	rowDB   *sql.DB
 	colDB   *sql.DB
 	tinDB   *vibedb.Database
-	tinColl *vibedb.Collection
+	tinColl *vibedb.Table
 	stats   *lexsimplex.CorpusStats
 }
 
@@ -95,20 +95,20 @@ func getBenchEnv(b *testing.B) *sharedBenchEnv {
 		}
 		benchEnv.colDB = colDB
 
-		// 3. Native VibeDB facade collection with TinIndex for zero-overhead BM25 comparison
+		// 3. Native VibeDB facade table with TinIndex for zero-overhead BM25 comparison
 		nativePath := filepath.Join(dir, "lexsimplex_native.vdb")
 		ndb, err := vibedb.Open(nativePath, vibedb.WithDurability(vibedb.Durable))
 		if err != nil {
 			benchEnv.err = fmt.Errorf("open native db: %w", err)
 			return
 		}
-		coll := ndb.Collection("articles")
+		coll := ndb.Table("articles")
 		if err := coll.CreateTinIndex("body_tin", "/body"); err != nil {
 			_ = ndb.Close()
 			benchEnv.err = fmt.Errorf("create native tin: %w", err)
 			return
 		}
-		// Mirror the exact 4,000 synthetic article rows into the native collection.
+		// Mirror the exact 4,000 synthetic article rows into the native table.
 		rows, err := rowDB.Query(`SELECT id, body FROM article_versions`)
 		if err != nil {
 			_ = ndb.Close()
@@ -130,7 +130,7 @@ func getBenchEnv(b *testing.B) *sharedBenchEnv {
 		for i := 0; i < len(batch); i += 64 {
 			end := min(i+64, len(batch))
 			if err := ndb.Update(func(tx *vibedb.Tx) error {
-				txColl := tx.Collection("articles")
+				txColl := tx.Table("articles")
 				for _, p := range batch[i:end] {
 					key := fmt.Sprintf("art_%06d", p.id)
 					doc := fmt.Appendf(nil, `{"id":%d,"body":%q}`, p.id, p.body)
@@ -166,7 +166,7 @@ func getBenchEnv(b *testing.B) *sharedBenchEnv {
 			return
 		}
 		benchEnv.tinDB = ndb
-		benchEnv.tinColl = ndb.Collection("articles")
+		benchEnv.tinColl = ndb.Table("articles")
 	})
 	if benchEnv.err != nil {
 		b.Fatalf("bench env init: %v", benchEnv.err)

@@ -6,7 +6,7 @@ import "testing"
 // tin index name is served by a streaming sidecar reader and whether its
 // postings were hydrated into an in-memory index. cached is false when no
 // build exists for the generation yet.
-func TinBuildStateForTest(c *Collection, snap *Snapshot, name string) (streaming, hydrated, cached bool) {
+func TinBuildStateForTest(c *Table, snap *Snapshot, name string) (streaming, hydrated, cached bool) {
 	c.tinMu.Lock()
 	build := c.tinBuilds[snap.Generation()]
 	c.tinMu.Unlock()
@@ -21,7 +21,7 @@ func TinBuildStateForTest(c *Collection, snap *Snapshot, name string) (streaming
 // retainTinBuild returns snap's build with a reference the test owns until
 // cleanup, for tests that drive saves or compactions with a build after its
 // snapshot closed.
-func retainTinBuild(t testing.TB, c *Collection, snap *Snapshot) *tinSnapshotBuild {
+func retainTinBuild(t testing.TB, c *Table, snap *Snapshot) *tinSnapshotBuild {
 	t.Helper()
 	build, err := c.tinBuild(snap)
 	if err != nil {
@@ -36,6 +36,6 @@ func retainTinBuild(t testing.TB, c *Collection, snap *Snapshot) *tinSnapshotBui
 
 // tinBaseFileStats reports c's open base files and their bytes, and how
 // many closed by their last release or were force-closed by Close.
-func tinBaseFileStats(c *Collection) (open int, bytes int64, closes, forced uint64) {
+func tinBaseFileStats(c *Table) (open int, bytes int64, closes, forced uint64) {
 	return c.tinBases.stats()
 }

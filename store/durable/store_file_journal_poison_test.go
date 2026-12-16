@@ -12,13 +12,13 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// openFaultJournalCollection creates and opens a journaled primary collection
+// openFaultJournalTable creates and opens a journaled primary table
 // with the FaultJournal seam installed over the journal Open pairs, returning
-// the collection, its store path, and the wrapper to program. It is the shared
+// the table, its store path, and the wrapper to program. It is the shared
 // fixture for the poison tests below; the seam restore is registered on t.
-func openFaultJournalCollection(
+func openFaultJournalTable(
 	t *testing.T, options Options,
-) (*Collection, string, *storeio.FaultJournal) {
+) (*Table, string, *storeio.FaultJournal) {
 	t.Helper()
 	get, restore := installJournalFaultSeam(t)
 	t.Cleanup(restore)
@@ -28,7 +28,7 @@ func openFaultJournalCollection(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
 	_ = file.Close()
@@ -56,7 +56,7 @@ func openFaultJournalCollection(
 // poison tests capture is a clean prefix, never a torn one.
 func reopenJournalImage(
 	t *testing.T, options Options, image journalCrashImage,
-) *Collection {
+) *Table {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "recovered.vibe")
@@ -82,7 +82,7 @@ func reopenJournalImage(
 	return coll
 }
 
-func requireJournalKey(t *testing.T, coll *Collection, key, want string) {
+func requireJournalKey(t *testing.T, coll *Table, key, want string) {
 	t.Helper()
 	got, ok, err := coll.AppendRaw(nil, []byte(key))
 	if err != nil || !ok || string(got) != want {
@@ -111,7 +111,7 @@ func requireUnknownJournalOutcome(t *testing.T, err error) {
 // both ErrCommitOutcomeUnknown and the device's root cause.
 func TestSyncPrimaryJournalSyncFailureOutcomeUnknownMayReplay(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
-	coll, path, fj := openFaultJournalCollection(t, options)
+	coll, path, fj := openFaultJournalTable(t, options)
 
 	appendAt := fj.Appends()
 	syncAt := fj.Syncs()
@@ -156,7 +156,7 @@ func TestSyncPrimaryJournalSyncFailureOutcomeUnknownMayReplay(t *testing.T) {
 // partial batch is never an admissible outcome.
 func TestSyncPrimaryBatchJournalSyncFailureOutcomeUnknownMayReplay(t *testing.T) {
 	options := syncPrimaryJournalTestOptions()
-	coll, path, fj := openFaultJournalCollection(t, options)
+	coll, path, fj := openFaultJournalTable(t, options)
 
 	appendAt := fj.Appends()
 	syncAt := fj.Syncs()
@@ -214,13 +214,13 @@ func TestSyncPrimaryBatchJournalSyncFailureOutcomeUnknownMayReplay(t *testing.T)
 func TestSyncPrimaryJournalAppendFailureOutcomeUnknown(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		run  func(*Collection, [2][]byte, [2][]byte) error
+		run  func(*Table, [2][]byte, [2][]byte) error
 		rows int
 	}{
 		{
 			name: "single",
 			rows: 1,
-			run: func(coll *Collection, keys [2][]byte, values [2][]byte) error {
+			run: func(coll *Table, keys [2][]byte, values [2][]byte) error {
 				_, err := coll.Put(keys[0], values[0])
 				return err
 			},
@@ -228,7 +228,7 @@ func TestSyncPrimaryJournalAppendFailureOutcomeUnknown(t *testing.T) {
 		{
 			name: "atomic-batch",
 			rows: 2,
-			run: func(coll *Collection, keys [2][]byte, values [2][]byte) error {
+			run: func(coll *Table, keys [2][]byte, values [2][]byte) error {
 				return coll.Update(func(batch *WriteBatch) error {
 					for i := range keys {
 						if err := batch.Put(keys[i], values[i]); err != nil {
@@ -242,7 +242,7 @@ func TestSyncPrimaryJournalAppendFailureOutcomeUnknown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			options := syncPrimaryJournalTestOptions()
-			coll, path, fj := openFaultJournalCollection(t, options)
+			coll, path, fj := openFaultJournalTable(t, options)
 			keys := [2][]byte{[]byte("append-failed-a"), []byte("append-failed-b")}
 			values := [2][]byte{journalValue(91), journalValue(92)}
 			appendAt := fj.Appends()
@@ -295,7 +295,7 @@ func TestSyncPrimaryJournalAppendFailureOutcomeUnknown(t *testing.T) {
 // whole document of dirty capacity until Close.
 func TestRecoveryJournalOverflowMutationErrorLeavesNoDirtyResidue(t *testing.T) {
 	options := syncPrimaryOverflowJournalTestOptions()
-	coll, path, fj := openFaultJournalCollection(t, options)
+	coll, path, fj := openFaultJournalTable(t, options)
 
 	// One inline acknowledged write settles the steady state the failed Put must
 	// restore, and is the acknowledged key the reopen below must recover.
@@ -348,7 +348,7 @@ func TestRecoveryJournalOverflowMutationErrorLeavesNoDirtyResidue(t *testing.T) 
 // neighboring journal device error already has.
 func TestRecoveryJournalRecycleDeviceFailurePoisons(t *testing.T) {
 	options := journalTestOptions(CheckpointFilesystem)
-	coll, path, fj := openFaultJournalCollection(t, options)
+	coll, path, fj := openFaultJournalTable(t, options)
 
 	acked := map[string]string{"seed": `{"v":0}`}
 	for i := range 3 {
@@ -391,7 +391,7 @@ func TestRecoveryJournalRecycleDeviceFailurePoisons(t *testing.T) {
 func TestRecoveryJournalGroupLeaderSyncFailurePoisonsWaiters(t *testing.T) {
 	options := journalTestOptions(CheckpointFilesystem)
 	options.CommitCoalesce = 25 * time.Millisecond
-	coll, path, fj := openFaultJournalCollection(t, options)
+	coll, path, fj := openFaultJournalTable(t, options)
 
 	acked := map[string]string{"seed": `{"v":0}`}
 	for i := range 2 {

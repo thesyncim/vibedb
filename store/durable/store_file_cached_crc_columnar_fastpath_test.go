@@ -377,7 +377,7 @@ func TestColumnarCyclicCatalogFailsClosed(t *testing.T) {
 			}
 			defer cache.Close()
 
-			col := &Collection{cache: cache, storeID: storeID}
+			col := &Table{cache: cache, storeID: storeID}
 			if _, err := col.routeKeyInPrimaryRoot(startRef, bounds, []byte("probe")); !errors.Is(err, storeio.ErrGlobalTabletCatalogCorrupt) {
 				t.Fatalf("routeKeyInPrimaryRoot error = %v, want ErrGlobalTabletCatalogCorrupt", err)
 			}
@@ -776,7 +776,7 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 		t.Fatalf("snap1 exposed future key: found=%v err=%v", found, err)
 	}
 
-	// Verify latest collection via ResidentPrimaryRouter fast path: exact parity on every sampled row!
+	// Verify latest table via ResidentPrimaryRouter fast path: exact parity on every sampled row!
 	for id := 0; id < 6700; id += 7 {
 		k := fmt.Sprintf("ck:%08d", id)
 		want, wantFound := expFinal[k]

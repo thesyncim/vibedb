@@ -15,13 +15,13 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Generation-pinned full-text builds for durable collections.
+// Generation-pinned full-text builds for durable tables.
 //
 // A tin build scans one snapshot generation once and indexes every declared
 // tin path, so one scan serves every definition and every execution against
 // that generation. Pinning the build to the generation makes reads
 // unconditionally sound — the index and the documents it describes can never
-// skew — at the price of a rebuild scan when the collection changes between
+// skew — at the price of a rebuild scan when the table changes between
 // queries. Writes need no hooks at all: a write publishes a new generation,
 // and the next query builds for it.
 //
@@ -32,7 +32,7 @@ import (
 // (store_file_tin_ref.go); a TinBuild handle refuses every call after that.
 
 // maxDurableTinCacheGenerations bounds generation-pinned tin builds retained
-// by a collection. A snapshot holds its own build reference, so eviction
+// by a table. A snapshot holds its own build reference, so eviction
 // never invalidates a live reader.
 const maxDurableTinCacheGenerations = 4
 
@@ -111,9 +111,9 @@ type tinSnapshotBuild struct {
 	// sharesBase marks a no-leaf-change build: every field is its base's
 	// content under a new generation stamp.
 	sharesBase bool
-	// lastUse is the collection's use clock at the build's latest cache
+	// lastUse is the table's use clock at the build's latest cache
 	// hit, derivation, or insertion; eviction drops the smallest. Guarded
-	// by the collection's tinMu.
+	// by the table's tinMu.
 	lastUse uint64
 	// refs counts the build's holders and base is the file its readers
 	// read (nil for a heap build); the last holder releases the file
@@ -308,7 +308,7 @@ type TinHit struct {
 	Score float64
 }
 
-// TinIndexForPath resolves through the snapshot's owning collection. It
+// TinIndexForPath resolves through the snapshot's owning table. It
 // exists for query binding, which holds only the snapshot.
 func (s *Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 	if s == nil || s.collection == nil {
@@ -325,7 +325,7 @@ func (s *Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 // reads no base file, so it stays valid after the snapshot closes. A
 // snapshot whose pinned catalog declares no tin index under name reports
 // store.ErrIndexNotFound.
-func (c *Collection) TinIndex(snap *Snapshot, name string) (*tin.Index, error) {
+func (c *Table) TinIndex(snap *Snapshot, name string) (*tin.Index, error) {
 	if c == nil || snap == nil || snap.state == nil {
 		return nil, fmt.Errorf("%w: snapshot has no state", store.ErrIndexNotFound)
 	}
@@ -350,7 +350,7 @@ func (c *Collection) TinIndex(snap *Snapshot, name string) (*tin.Index, error) {
 // for the first definition covering path, under TinIndex's contract. A
 // snapshot whose pinned catalog defines no tin index over path reports
 // store.ErrIndexNotFound.
-func (c *Collection) TinIndexForPath(snap *Snapshot, path string) (*tin.Index, error) {
+func (c *Table) TinIndexForPath(snap *Snapshot, path string) (*tin.Index, error) {
 	pin, name, err := c.tinPinForPath(snap, path)
 	if err != nil {
 		return nil, err
@@ -370,7 +370,7 @@ func (p *tinSnapshotPin) materialize(name string) (*tin.Index, error) {
 
 // tinPinForPath resolves the definition covering path to its catalog name
 // and returns the snapshot's pinned build with it.
-func (c *Collection) tinPinForPath(
+func (c *Table) tinPinForPath(
 	snap *Snapshot,
 	path string,
 ) (*tinSnapshotPin, string, error) {
@@ -396,7 +396,7 @@ func (c *Collection) tinPinForPath(
 }
 
 // tinBuild returns the build snap exposes, valid until the snapshot closes.
-func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
+func (c *Table) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 	pin, err := c.tinPin(snap)
 	if err != nil {
 		return nil, err
@@ -410,7 +410,7 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 // scan otherwise. Definitions come from the snapshot's pinned catalog, so an
 // online index change between the snapshot and the build cannot smuggle a
 // foreign declaration in. The caller holds tinMu.
-func (c *Collection) tinBuildLocked(snap *Snapshot) (*tinSnapshotBuild, error) {
+func (c *Table) tinBuildLocked(snap *Snapshot) (*tinSnapshotBuild, error) {
 	generation := snap.Generation()
 	if build, ok := c.tinBuilds[generation]; ok && build.acquire() {
 		c.touchTinBuildLocked(build)
@@ -561,7 +561,7 @@ func (c *Collection) tinBuildLocked(snap *Snapshot) (*tinSnapshotBuild, error) {
 // deriveTinBuildLocked derives snap's build from base, recording a layered
 // derivation that declined for size on base's file, so later generations
 // skip every build over it. The caller holds tinMu.
-func (c *Collection) deriveTinBuildLocked(
+func (c *Table) deriveTinBuildLocked(
 	snap *Snapshot,
 	base *tinSnapshotBuild,
 	paths []tinDefSpec,
@@ -595,7 +595,7 @@ func tinGenDist(a, b uint64) uint64 {
 
 // touchTinBuildLocked marks build as just used: a query hit, a derivation
 // base, or a fresh cache entry. The caller holds tinMu.
-func (c *Collection) touchTinBuildLocked(build *tinSnapshotBuild) {
+func (c *Table) touchTinBuildLocked(build *tinSnapshotBuild) {
 	c.tinUseClock++
 	build.lastUse = c.tinUseClock
 }
@@ -609,7 +609,7 @@ func (c *Collection) touchTinBuildLocked(build *tinSnapshotBuild) {
 // replacement and eviction release it, so an evicted build's base file
 // closes as soon as no snapshot, save, or compaction still holds it. The
 // caller holds tinMu and a reference to build.
-func (c *Collection) cacheTinBuildLocked(build *tinSnapshotBuild) {
+func (c *Table) cacheTinBuildLocked(build *tinSnapshotBuild) {
 	if c.tinBuilds == nil {
 		c.tinBuilds = make(map[uint64]*tinSnapshotBuild)
 	}
@@ -651,7 +651,7 @@ func (c *Collection) cacheTinBuildLocked(build *tinSnapshotBuild) {
 
 // releaseTinCacheLocked empties the cache, releasing every entry's
 // reference. The caller holds tinMu.
-func (c *Collection) releaseTinCacheLocked() {
+func (c *Table) releaseTinCacheLocked() {
 	for _, b := range c.tinBuilds {
 		b.release()
 	}
@@ -1687,7 +1687,7 @@ func applyTinDiffLayered(
 // into the Go heap. A missing index
 // reports store.ErrIndexNotFound and an invalid query reports its TINQL parse
 // error; topK <= 0 returns no hits.
-func (c *Collection) TinSearch(
+func (c *Table) TinSearch(
 	snap *Snapshot,
 	path, tinql string,
 	topK int,

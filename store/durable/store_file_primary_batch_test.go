@@ -30,7 +30,7 @@ func primaryBatchLanes() []primaryBatchLane {
 }
 
 // openPrimaryBatchStore builds a seeded ordered-primary store and opens it.
-func openPrimaryBatchStore(t *testing.T, options Options) (*Collection, *os.File, string) {
+func openPrimaryBatchStore(t *testing.T, options Options) (*Table, *os.File, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.vibe")
@@ -38,7 +38,7 @@ func openPrimaryBatchStore(t *testing.T, options Options) (*Collection, *os.File
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
 	_ = file.Close()
@@ -53,7 +53,7 @@ func openPrimaryBatchStore(t *testing.T, options Options) (*Collection, *os.File
 	return coll, file, path
 }
 
-func primaryStoreContent(t *testing.T, coll *Collection) map[string]string {
+func primaryStoreContent(t *testing.T, coll *Table) map[string]string {
 	t.Helper()
 	snap, err := coll.Snapshot()
 	if err != nil {
@@ -189,7 +189,7 @@ func TestFilePrimaryBatchAtomicOnPrepareFailure(t *testing.T) {
 				t.Fatalf("callback-error Update = %v, want %v", err, boom)
 			}
 			if got := primaryStoreContent(t, coll); !mapsEqual(got, before) {
-				t.Fatal("a callback-aborted batch changed collection state")
+				t.Fatal("a callback-aborted batch changed table state")
 			}
 
 			// A malformed document is a prepare-time rejection: the whole batch,
@@ -204,13 +204,13 @@ func TestFilePrimaryBatchAtomicOnPrepareFailure(t *testing.T) {
 			}
 			after := primaryStoreContent(t, coll)
 			if !mapsEqual(after, before) {
-				t.Fatal("a rejected malformed batch changed collection state")
+				t.Fatal("a rejected malformed batch changed table state")
 			}
 			if _, ok, _ := coll.AppendRaw(nil, []byte("good")); ok {
 				t.Fatal("the well-formed sibling of a rejected batch became visible")
 			}
 			if coll.PersistenceError() != nil {
-				t.Fatalf("an ordinary batch rejection poisoned the collection: %v",
+				t.Fatalf("an ordinary batch rejection poisoned the table: %v",
 					coll.PersistenceError())
 			}
 		})
@@ -235,23 +235,23 @@ func TestFilePrimaryBatchDeterministic(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := CreateFromPrimary(
-		seedPrimaryCollection(t), baseFile, options,
+		seedPrimaryTable(t), baseFile, options,
 	); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
-	baseCollection, err := Open(baseFile, options)
+	baseTable, err := Open(baseFile, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created, err := baseCollection.Put(
+	if created, err := baseTable.Put(
 		[]byte("seed"), []byte(`{"v":0}`),
 	); err != nil || created {
 		t.Fatalf("root deterministic lazy journal: created=%v err=%v", created, err)
 	}
-	if err := baseCollection.Flush(); err != nil {
+	if err := baseTable.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if err := baseCollection.Close(); err != nil {
+	if err := baseTable.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := baseFile.Close(); err != nil {
@@ -327,7 +327,7 @@ func TestFilePrimaryBatchDeterministic(t *testing.T) {
 // TestFilePrimaryBatchSnapshotIsolation proves the snapshot/lease rule: a batch
 // committed while a snapshot is open is invisible to that snapshot (its
 // superseded frames are retained, not freed) and fully visible to the live
-// collection, on every lane. It exercises the canonical path under an active
+// table, on every lane. It exercises the canonical path under an active
 // lease, which the sync lane always takes and the buffered lanes take here too.
 func TestFilePrimaryBatchSnapshotIsolation(t *testing.T) {
 	for _, lane := range primaryBatchLanes() {
@@ -377,7 +377,7 @@ func TestFilePrimaryBatchSnapshotIsolation(t *testing.T) {
 				t.Fatal("open snapshot observed a batch committed after it was taken")
 			}
 
-			// The live collection observes the whole batch.
+			// The live table observes the whole batch.
 			if v, ok, _ := coll.AppendRaw(nil, []byte("fresh")); !ok || string(v) != `{"new":1}` {
 				t.Fatalf("live fresh = %q,%v, want the batch put", v, ok)
 			}
@@ -403,7 +403,7 @@ func TestFilePrimaryBatchSnapshotIsolation(t *testing.T) {
 				t.Fatalf("live after = %q,%v, want the second batch put", v, ok)
 			}
 			if coll.PersistenceError() != nil {
-				t.Fatalf("snapshot-spanning batches poisoned the collection: %v",
+				t.Fatalf("snapshot-spanning batches poisoned the table: %v",
 					coll.PersistenceError())
 			}
 		})
@@ -431,7 +431,7 @@ func batchContentOracle(n int) []map[string]string {
 	return contents
 }
 
-func applyCrashBatch(coll *Collection, i int) error {
+func applyCrashBatch(coll *Table, i int) error {
 	return coll.Update(func(b *WriteBatch) error {
 		if err := b.Put([]byte(batchCrashKey(i, 0)), journalValue(2*i)); err != nil {
 			return err
@@ -594,7 +594,7 @@ func runPrimaryBatchCheckpointFaultPass(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		_ = file.Close()
 		t.Fatalf("seed CreateFromPrimary: %v", err)
 	}
@@ -611,7 +611,7 @@ func runPrimaryBatchCheckpointFaultPass(
 	}
 
 	boundaries = []int{dev.Commits()}
-	contents = []map[string]string{snapshotCollectionContent(t, coll)}
+	contents = []map[string]string{snapshotTableContent(t, coll)}
 	for i := 0; i < ops; i++ {
 		opErr := coll.Update(func(b *WriteBatch) error {
 			for j := 0; j < 8; j++ {
@@ -633,7 +633,7 @@ func runPrimaryBatchCheckpointFaultPass(
 			t.Fatalf("op %d: unexpected error before any fault: %v", i, opErr)
 		}
 		boundaries = append(boundaries, dev.Commits())
-		contents = append(contents, snapshotCollectionContent(t, coll))
+		contents = append(contents, snapshotTableContent(t, coll))
 	}
 	faulted = dev.Faulted()
 	records = dev.Records()

@@ -9,12 +9,12 @@ import (
 
 func overlayAbsorbTestUpdate(
 	t testing.TB, group *CheckpointGroup, applied uint64,
-	members []NamedCollection, keys, values []string,
+	members []NamedTable, keys, values []string,
 ) {
 	t.Helper()
 	err := group.Update(applied, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		for _, member := range members {
-			write, err := batch.Collection(member.Name)
+			write, err := batch.Table(member.Name)
 			if err != nil {
 				return err
 			}
@@ -57,7 +57,7 @@ func TestPrimaryOverlayAbsorbReadsSeeTheAbsorbingBatch(t *testing.T) {
 		[]string{"k-000", "k-007"},
 		[]string{document(2, 40), document(2, 140)})
 	for _, member := range members {
-		if !member.Collection.primaryUnifiedOverlay.hasPending() {
+		if !member.Table.primaryUnifiedOverlay.hasPending() {
 			t.Fatalf("member %q: the small update did not stay in the overlay", member.Name)
 		}
 	}
@@ -65,7 +65,7 @@ func TestPrimaryOverlayAbsorbReadsSeeTheAbsorbingBatch(t *testing.T) {
 	values := []string{document(3, 160), document(3, 200), document(3, 220), document(3, 290)}
 	overlayAbsorbTestUpdate(t, group, 3, members, keys, values)
 	for _, member := range members {
-		collection := member.Collection
+		collection := member.Table
 		if collection.primaryUnifiedOverlay.hasPending() ||
 			len(collection.primaryPendingParents) == 0 {
 			t.Fatalf("member %q: the batch did not absorb the overlay: overlay=%t parents=%d",
@@ -128,7 +128,7 @@ func TestCheckpointGroupPointReadsMatchModel(t *testing.T) {
 				for _, member := range members {
 					for key := 0; key < 48; key++ {
 						name := fmt.Sprintf("k-%03d", key)
-						got, found := collectionDoc(t, member.Collection, name)
+						got, found := collectionDoc(t, member.Table, name)
 						want, present := model[name]
 						if found != present || got != want {
 							t.Fatalf("step %d member %q: %s = %.16q,%t want %.16q,%t",

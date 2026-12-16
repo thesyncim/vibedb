@@ -29,7 +29,7 @@ func TestSQLSubqueriesShareOneIntermediateBudget(t *testing.T) {
 		var nested Exec
 		if _, err := sub.stmt.RunInto(
 			&nested,
-			FromDatabase(catalog, sub.stmt.Collection()),
+			FromDatabase(catalog, sub.stmt.Table()),
 			nil,
 		); err != nil {
 			t.Fatal(err)
@@ -108,7 +108,7 @@ func TestSQLPredicateValuesFailBeforeGrowthAndReleaseChildBorrows(t *testing.T) 
 	var nested Exec
 	if _, err := probeSub.stmt.RunInto(
 		&nested,
-		FromDatabase(catalog, probeSub.stmt.Collection()),
+		FromDatabase(catalog, probeSub.stmt.Table()),
 		nil,
 	); err != nil {
 		t.Fatal(err)

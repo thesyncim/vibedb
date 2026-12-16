@@ -120,7 +120,7 @@ func TestJSONInt64DeltaPreservesDocumentAndExactReplayAfterReopen(t *testing.T) 
 		}
 	}
 
-	value, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	value, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found {
 		t.Fatalf("counter row found=%v err=%v", found, err)
 	}
@@ -132,7 +132,7 @@ func TestJSONInt64DeltaPreservesDocumentAndExactReplayAfterReopen(t *testing.T) 
 	if reopened.Applied() != 8 {
 		t.Fatalf("reopened applied=%d, want 8", reopened.Applied())
 	}
-	value, found, err = reopened.relations[0].target.Collection.AppendRaw(nil, key)
+	value, found, err = reopened.relations[0].target.Table.AppendRaw(nil, key)
 	if err != nil || !found || string(value) != `{"id":"counter","keep":{"x":true},"score":9223372036854775811}` {
 		t.Fatalf("reopened counter=%s found=%v err=%v", value, found, err)
 	}
@@ -143,7 +143,7 @@ func TestJSONInt64DeltaPreservesDocumentAndExactReplayAfterReopen(t *testing.T) 
 	if retryRows != 1 || !bytes.Equal(retryWitness, replayWitness) {
 		t.Fatalf("replay after reopen rows=%d exact=%v", retryRows, bytes.Equal(retryWitness, replayWitness))
 	}
-	value, found, err = reopened.relations[0].target.Collection.AppendRaw(nil, key)
+	value, found, err = reopened.relations[0].target.Table.AppendRaw(nil, key)
 	if err != nil || !found || string(value) != `{"id":"counter","keep":{"x":true},"score":9223372036854775811}` {
 		t.Fatalf("counter after replay=%s found=%v err=%v", value, found, err)
 	}
@@ -185,7 +185,7 @@ func TestJSONInt64DeltaNullMissingAndWideIntegersAreDeterministic(t *testing.T) 
 			if completion.ResultCode != test.wantCode || rows != test.wantRows {
 				t.Fatalf("completion=%+v rows=%d, want code=%d rows=%d", completion, rows, test.wantCode, test.wantRows)
 			}
-			value, found, err := fixture.base.Collection.AppendRaw(nil, []byte(test.key))
+			value, found, err := fixture.base.Table.AppendRaw(nil, []byte(test.key))
 			if err != nil || (test.wantStored != "" && (!found || string(value) != test.wantStored)) || (test.wantStored == "" && found) {
 				t.Fatalf("stored=%q found=%v err=%v", value, found, err)
 			}
@@ -203,7 +203,7 @@ func TestJSONInt64DeltaNullMissingAndWideIntegersAreDeterministic(t *testing.T) 
 	if completion.ResultCode != ResultApplied || rows != 1 {
 		t.Fatalf("minimum delta completion=%+v rows=%d", completion, rows)
 	}
-	value, found, err := fixture.base.Collection.AppendRaw(nil, []byte("minimum-delta-row"))
+	value, found, err := fixture.base.Table.AppendRaw(nil, []byte("minimum-delta-row"))
 	if err != nil || !found || string(value) != `{"keep":"x","score":-9223372036854775808}` {
 		t.Fatalf("minimum delta stored=%q found=%v err=%v", value, found, err)
 	}
@@ -286,7 +286,7 @@ func TestMaterializeJSONInt64DeltasAppliesSimultaneouslyAndPreservesFields(t *te
 	if completion.ResultCode != ResultApplied || rows != 1 {
 		t.Fatalf("completion=%+v rows=%d", completion, rows)
 	}
-	value, found, err := fixture.base.Collection.AppendRaw(nil, []byte(key))
+	value, found, err := fixture.base.Table.AppendRaw(nil, []byte(key))
 	if err != nil || !found || string(value) != `{"count":9223372036854775808,"keep":"x","total":-9223372036854775809}` {
 		t.Fatalf("stored=%q found=%v err=%v", value, found, err)
 	}
@@ -302,12 +302,12 @@ func TestMaterializeJSONInt64DeltasAppliesSimultaneouslyAndPreservesFields(t *te
 	if _, err := fixture.machine.ApplyNormal(normalMeta(6), command); err != nil {
 		t.Fatal(err)
 	}
-	value, found, err = fixture.base.Collection.AppendRaw(nil, []byte(key))
+	value, found, err = fixture.base.Table.AppendRaw(nil, []byte(key))
 	if err != nil || !found || string(value) != `{"count":9223372036854775808,"keep":"x","total":-9223372036854775809}` {
 		t.Fatalf("replay stored=%q found=%v err=%v", value, found, err)
 	}
 	reopened := reopenRelationBundleFixture(t, fixture)
-	value, found, err = reopened.relations[0].target.Collection.AppendRaw(nil, []byte(key))
+	value, found, err = reopened.relations[0].target.Table.AppendRaw(nil, []byte(key))
 	if err != nil || !found || string(value) != `{"count":9223372036854775808,"keep":"x","total":-9223372036854775809}` {
 		t.Fatalf("reopened multi stored=%q found=%v err=%v", value, found, err)
 	}
@@ -352,7 +352,7 @@ func TestJSONInt64DeltasNullMissingAndInvalidDescriptorAreDeterministic(t *testi
 	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seed); err != nil {
 		t.Fatal(err)
 	}
-	before, found, err := fixture.base.Collection.AppendRaw(nil, []byte(key))
+	before, found, err := fixture.base.Table.AppendRaw(nil, []byte(key))
 	if err != nil || !found {
 		t.Fatalf("invalid multi seed found=%v err=%v", found, err)
 	}
@@ -362,7 +362,7 @@ func TestJSONInt64DeltasNullMissingAndInvalidDescriptorAreDeterministic(t *testi
 	if completion.ResultCode != ResultInvalidDocument || rows != 0 {
 		t.Fatalf("invalid multi completion=%+v rows=%d", completion, rows)
 	}
-	value, found, err := fixture.base.Collection.AppendRaw(nil, []byte(key))
+	value, found, err := fixture.base.Table.AppendRaw(nil, []byte(key))
 	if err != nil || !found || !bytes.Equal(value, before) {
 		t.Fatalf("invalid multi changed row=%q found=%v err=%v", value, found, err)
 	}
@@ -396,7 +396,7 @@ func TestJSONColumnPatchAddsNewColumnInCanonicalOrder(t *testing.T) {
 	if completion.ResultCode != ResultApplied || rows != 1 {
 		t.Fatalf("column patch completion=%+v rows=%d", completion, rows)
 	}
-	got, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	got, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found {
 		t.Fatalf("read patched row found=%v err=%v", found, err)
 	}

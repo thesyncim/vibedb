@@ -76,7 +76,7 @@ func newSetStatementFuzzRunner(names []string, rows [][]byte) *setStatementFuzzR
 
 func (r *setStatementFuzzRunner) Columns() []string { return r.names }
 func (r *setStatementFuzzRunner) NumParams() int    { return 1 }
-func (r *setStatementFuzzRunner) Collection() string {
+func (r *setStatementFuzzRunner) Table() string {
 	return "docs"
 }
 func (r *setStatementFuzzRunner) AppendSchema(dst []OutputColumn) []OutputColumn {

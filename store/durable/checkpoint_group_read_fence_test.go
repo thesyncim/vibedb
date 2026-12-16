@@ -15,12 +15,12 @@ import (
 type readFenceGroup struct {
 	dir       string
 	walBacked bool
-	system    *Collection
-	user      *Collection
+	system    *Table
+	user      *Table
 	files     []*os.File
 	log       *TxnLog
 	group     *CheckpointGroup
-	members   []NamedCollection
+	members   []NamedTable
 	applied   uint64
 	limits    TxnLimits
 }
@@ -65,9 +65,9 @@ func newReadFenceGroup(t testing.TB, walBacked bool, every uint64) *readFenceGro
 	t.Helper()
 	f := &readFenceGroup{
 		dir: t.TempDir(), walBacked: walBacked,
-		limits: TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 4 << 20},
+		limits: TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 4 << 20},
 	}
-	open := func(name string, opaque bool) *Collection {
+	open := func(name string, opaque bool) *Table {
 		file, err := os.OpenFile(
 			filepath.Join(f.dir, name+".vjc"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -88,9 +88,9 @@ func newReadFenceGroup(t testing.TB, walBacked bool, every uint64) *readFenceGro
 		t.Fatalf("NewTxnLog: %v", err)
 	}
 	f.log = log
-	f.members = []NamedCollection{
-		{Name: "system", Collection: f.system},
-		{Name: "user", Collection: f.user},
+	f.members = []NamedTable{
+		{Name: "system", Table: f.system},
+		{Name: "user", Table: f.user},
 	}
 	f.group, err = NewCheckpointGroup(log, f.members, readFenceGroupOptions(walBacked, every))
 	if err != nil {
@@ -107,7 +107,7 @@ func (f *readFenceGroup) close() {
 	if f.log != nil {
 		_ = f.log.Close()
 	}
-	for _, c := range []*Collection{f.system, f.user} {
+	for _, c := range []*Table{f.system, f.user} {
 		if c != nil {
 			_ = c.Close()
 		}
@@ -126,7 +126,7 @@ func (f *readFenceGroup) apply(t testing.TB, fn func(user *WriteBatch) error) {
 	applied := f.applied
 	err := f.group.UpdateConsecutive(applied, applied, f.members, f.limits,
 		func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(f.system)
+			sb, err := db.TableHandle(f.system)
 			if err != nil {
 				return err
 			}
@@ -135,7 +135,7 @@ func (f *readFenceGroup) apply(t testing.TB, fn func(user *WriteBatch) error) {
 			if err := sb.Put([]byte("state"), buf[:]); err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(f.user)
+			ub, err := db.TableHandle(f.user)
 			if err != nil {
 				return err
 			}
@@ -150,7 +150,7 @@ func (f *readFenceGroup) apply(t testing.TB, fn func(user *WriteBatch) error) {
 // members since open.
 func (f *readFenceGroup) syncs() uint64 {
 	total := uint64(0)
-	for _, c := range []*Collection{f.system, f.user} {
+	for _, c := range []*Table{f.system, f.user} {
 		s := c.syncCounters.Snapshot()
 		total += s.DataBarriers + s.RootSyncs + s.MaterializationBarriers +
 			s.MaterializationRootSyncs + s.JournalSyncs + s.JournalHeaderSyncs
@@ -217,8 +217,8 @@ func TestCheckpointGroupReadAfterWriteSyncCounts(t *testing.T) {
 			f.apply(t, func(ub *WriteBatch) error { return ub.Put(readFenceKey(1), readFenceDoc(1, 1)) })
 			before := f.syncs()
 			var cut DatabaseSnapshot
-			if err := SnapshotCollectionsInto(&cut, f.members); err != nil {
-				t.Fatalf("SnapshotCollectionsInto: %v", err)
+			if err := SnapshotTablesInto(&cut, f.members); err != nil {
+				t.Fatalf("SnapshotTablesInto: %v", err)
 			}
 			_ = cut.Close()
 			snapshotSyncs := f.syncs() - before
@@ -366,8 +366,8 @@ func TestCheckpointGroupWriteThenReadLoopSyncsOnlyAtCheckpoints(t *testing.T) {
 				checkpoints := f.checkpointCount()
 				explicit := f.explicitCheckpointCount()
 				started := time.Now()
-				if err := SnapshotCollectionsInto(&cut, f.members); err != nil {
-					t.Fatalf("SnapshotCollectionsInto: %v", err)
+				if err := SnapshotTablesInto(&cut, f.members); err != nil {
+					t.Fatalf("SnapshotTablesInto: %v", err)
 				}
 				_ = cut.Close()
 				if err := f.user.RangeRawCurrent(func(_, _ []byte) error { return nil }); err != nil {
@@ -465,8 +465,8 @@ func BenchmarkCheckpointGroupWriteThenRead(b *testing.B) {
 				f.apply(b, func(ub *WriteBatch) error {
 					return ub.Put(readFenceKey(i%256), readFenceDoc(i%256, i))
 				})
-				if err := SnapshotCollectionsInto(&cut, f.members); err != nil {
-					b.Fatalf("SnapshotCollectionsInto: %v", err)
+				if err := SnapshotTablesInto(&cut, f.members); err != nil {
+					b.Fatalf("SnapshotTablesInto: %v", err)
 				}
 				_ = cut.Close()
 			}

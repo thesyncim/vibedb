@@ -159,11 +159,11 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyCollection == nil ||
-		(core.replicatedCaptureCollection != nil && core.replicatedCaptureCollection.Len() != 0) {
+	if core.replicatedApplyTable == nil ||
+		(core.replicatedCaptureTable != nil && core.replicatedCaptureTable.Len() != 0) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
-	if core.checkpointGroup == nil && core.replicatedApplyCollection.Len() != 0 {
+	if core.checkpointGroup == nil && core.replicatedApplyTable.Len() != 0 {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
 	if projection == nil && cursor != nil && !restoreRowsCoverPrefix(core, expected, cursor.PrefixManifest()) {
@@ -204,13 +204,13 @@ func restorePrefixMatchesSource(cursor *replicatedstate.SnapshotArtifactCursor, 
 	prefix := cursor.PrefixManifest()
 	if prefix.HeaderDigest != source.HeaderDigest || prefix.Bundle != source.Bundle ||
 		prefix.RelationManifestDigest != source.RelationManifestDigest ||
-		!bytes.Equal(prefix.UserCollection, source.UserCollection) || len(prefix.Relations) != len(source.Relations) {
+		!bytes.Equal(prefix.UserTable, source.UserTable) || len(prefix.Relations) != len(source.Relations) {
 		return false
 	}
 	for i := range prefix.Relations {
 		if prefix.Relations[i].Relation != source.Relations[i].Relation ||
 			prefix.Relations[i].Kind != source.Relations[i].Kind ||
-			!bytes.Equal(prefix.Relations[i].Collection, source.Relations[i].Collection) {
+			!bytes.Equal(prefix.Relations[i].Table, source.Relations[i].Table) {
 			return false
 		}
 	}
@@ -270,10 +270,10 @@ func (s *ReplicatedRestoreStage) Receive(r io.Reader, persist replicatedstate.Sn
 		r, s.cursor, replicatedstate.SnapshotArtifactCallbacks{
 			PayloadBuffer: s.payload,
 			Rows: func(_ replicatedstate.SnapshotArtifactCheckpoint, rows replicatedstate.SnapshotArtifactRows) error {
-				if s.projection != nil || rows.Collection() != replicatedstate.SnapshotArtifactUser {
+				if s.projection != nil || rows.Table() != replicatedstate.SnapshotArtifactUser {
 					return nil
 				}
-				collection, lookupErr := s.relationCollection(int(rows.Relation()))
+				collection, lookupErr := s.relationTable(int(rows.Relation()))
 				if lookupErr != nil {
 					return lookupErr
 				}
@@ -302,7 +302,7 @@ func (s *ReplicatedRestoreStage) Receive(r io.Reader, persist replicatedstate.Sn
 	return manifest.Clone(), nil
 }
 
-func (s *ReplicatedRestoreStage) relationCollection(relation int) (*durable.Collection, error) {
+func (s *ReplicatedRestoreStage) relationTable(relation int) (*durable.Table, error) {
 	ordinal := 0
 	if s.base.RelationCount > 1 {
 		if relation == 0 {
@@ -322,7 +322,7 @@ func (s *ReplicatedRestoreStage) relationCollection(relation int) (*durable.Coll
 	return t.collection, nil
 }
 
-func restoreApplyRows(collection *durable.Collection, rows replicatedstate.SnapshotArtifactRows) error {
+func restoreApplyRows(collection *durable.Table, rows replicatedstate.SnapshotArtifactRows) error {
 	iterator := rows.Iterator()
 	remaining := rows.Len()
 	var key, value []byte
@@ -361,7 +361,7 @@ func restoreApplyRows(collection *durable.Collection, rows replicatedstate.Snaps
 	return nil
 }
 
-func restoreProjectionPrefix(collection *durable.Collection, rows []replicatedstate.ProjectionRow) bool {
+func restoreProjectionPrefix(collection *durable.Table, rows []replicatedstate.ProjectionRow) bool {
 	var foundRows uint64
 	for _, row := range rows {
 		value, found, err := collection.AppendRaw(nil, row.Key)
@@ -430,17 +430,17 @@ func (s *ReplicatedRestoreStage) Activate(
 		return ReplicatedChildActivation{}, errors.Join(ErrReplicatedRestoreStageProof, err)
 	}
 	machineOptions := claim.servingMachineOptions(s.base)
-	systemTarget := replicatedstate.CollectionTarget{
-		Collection: core.replicatedApplyCollection,
+	systemTarget := replicatedstate.TableTarget{
+		Table:      core.replicatedApplyTable,
 		Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits:     replicatedStateCollectionLimits(s.identity.SystemLimits),
+		Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
 	}
 	var prepared *replicatedstate.StagedSnapshotPreparation
 	if len(relations) == 1 {
 		prepared, err = replicatedstate.PrepareStagedSnapshot(
 			replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
 			systemTarget,
-			replicatedstate.UserCollection{
+			replicatedstate.UserTable{
 				Name: relations[0].Name, Target: relations[0].Target,
 				LocalIndexes: relations[0].LocalIndexes,
 			},
@@ -460,8 +460,8 @@ func (s *ReplicatedRestoreStage) Activate(
 	seedImages := make([]durable.CheckpointGroupSeedImage, len(members))
 	for i := range members {
 		seedImages[i] = durable.CheckpointGroupSeedImage{
-			Collection: members[i].Collection,
-			Generation: members[i].Collection.Generation(),
+			Table:      members[i].Table,
+			Generation: members[i].Table.Generation(),
 		}
 	}
 	seed := durable.CheckpointGroupSeed{

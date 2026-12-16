@@ -247,7 +247,7 @@ func testPreparationSpec(intent gateway.GroupEnrollmentIntent) PreparationSpec {
 		}, 4, intent.Target.NodeIncarnation, intent.TargetNodeRevision),
 		TargetNodeIncarnation: intent.Target.NodeIncarnation, TargetStoreID: intent.Target.StoreID,
 		Table: "orders", CreateTable: "CREATE TABLE orders (id TEXT PRIMARY KEY)",
-		Apply: PreparationApplyProfile{MaxSessions: 16, RetryWindow: 8, MaxCollections: 1, MaxDocuments: 1, MaxBytes: 1024, ShardKeys: []string{"id"}},
+		Apply: PreparationApplyProfile{MaxSessions: 16, RetryWindow: 8, MaxTables: 1, MaxDocuments: 1, MaxBytes: 1024, ShardKeys: []string{"id"}},
 		Log:   PreparationLogProfile{MaxFileBytes: 4096, MaxRecordBytes: 1024, MaxRecords: 4, MaxEntries: 4, MaxLiveBytes: 4096},
 	}
 }

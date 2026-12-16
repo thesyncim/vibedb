@@ -95,9 +95,9 @@ func primaryExactRunHead(leaves []primaryExactLeaf, at int) bool {
 	return !bytes.Equal(leaves[at-1].firstKey, leaf.firstKey)
 }
 
-// primaryExactActive reports whether this collection carries ordered-primary
+// primaryExactActive reports whether this table carries ordered-primary
 // exact indexes.
-func (c *Collection) primaryExactActive() bool {
+func (c *Table) primaryExactActive() bool {
 	return c.primaryEpoch != nil
 }
 
@@ -107,7 +107,7 @@ func (c *Collection) primaryExactActive() bool {
 // authority the read-side posting recheck validates against, so it is recomputed
 // from the graph whenever the graph or the exact index is (re)opened.
 
-func (c *Collection) derivePrimaryLiveFromRouter(
+func (c *Table) derivePrimaryLiveFromRouter(
 	router *storeio.ResidentPrimaryRouter, state *fileStoreState,
 ) (map[uint32]uint64, error) {
 	if router == nil {
@@ -159,7 +159,7 @@ func (c *Collection) derivePrimaryLiveFromRouter(
 
 // hydratePrimaryExactLeaves admits one physical index's catalog members.
 // Consecutive catalog entries that share a pack decode that pack once.
-func (c *Collection) hydratePrimaryExactLeaves(
+func (c *Table) hydratePrimaryExactLeaves(
 	indexID uint32,
 	entries []storeio.PrimaryExactCatalogEntry,
 	bounds storeio.PrimaryExactIndexBounds,
@@ -251,7 +251,7 @@ func (c *Collection) hydratePrimaryExactLeaves(
 	return leaves, nil
 }
 
-func (c *Collection) admitPrimaryExactEncodedLeaf(
+func (c *Table) admitPrimaryExactEncodedLeaf(
 	encoded []byte,
 	entry storeio.PrimaryExactCatalogEntry,
 	live storeio.IndexTermLeafLiveLookup,
@@ -292,7 +292,7 @@ func (c *Collection) admitPrimaryExactEncodedLeaf(
 // the leaf image is immutable after Open), its first posting tile, and the
 // rule-1 predicate of the first term — a pure content function recomputed
 // with the same route hash the cutter decided by.
-func (c *Collection) newPrimaryExactResidentLeaf(
+func (c *Table) newPrimaryExactResidentLeaf(
 	encoded []byte, view storeio.IndexTermLeafView, piece bool,
 ) (primaryExactLeaf, error) {
 	firstKey := view.FirstCanonical()
@@ -316,7 +316,7 @@ func (c *Collection) newPrimaryExactResidentLeaf(
 // eagerly during Open (O(catalog) I/O) and installs an unhydrated resident
 // epoch whose live-slot table and spanned term leaves are hydrated on demand by
 // ensurePrimaryExactHydrated on the first exact-index probe or indexed write.
-func (c *Collection) openPrimaryExactIndexes(state *fileStoreState) error {
+func (c *Table) openPrimaryExactIndexes(state *fileStoreState) error {
 	if state.root.ExactIndexRoot == (storeio.PageRef{}) {
 		c.primaryExactReady.Store(true)
 		return nil
@@ -339,7 +339,7 @@ func (c *Collection) openPrimaryExactIndexes(state *fileStoreState) error {
 // retirement while deferring primary leaf scans (derivePrimaryLiveFromRouter)
 // and term-leaf decompression/admission (hydratePrimaryExactLeaves) to
 // ensureHydrated.
-func (c *Collection) openPrimaryExactEpochLazy(
+func (c *Table) openPrimaryExactEpochLazy(
 	state *fileStoreState, router *storeio.ResidentPrimaryRouter,
 ) (*primaryExactEpoch, error) {
 	if router == nil {
@@ -399,7 +399,7 @@ func (c *Collection) openPrimaryExactEpochLazy(
 // e.hydrateMu; once e.hydrated transitions to true, all subsequent probes pay
 // only a single atomic.Bool load. On failure, the epoch remains unhydrated and
 // fails closed without exposing partially admitted state.
-func (e *primaryExactEpoch) ensureHydrated(c *Collection) error {
+func (e *primaryExactEpoch) ensureHydrated(c *Table) error {
 	if e == nil || e.hydrated.Load() {
 		return nil
 	}
@@ -478,10 +478,10 @@ func (e *primaryExactEpoch) ensureHydrated(c *Collection) error {
 	return nil
 }
 
-// ensurePrimaryExactHydrated hydrates the collection's opened exact-index epoch
+// ensurePrimaryExactHydrated hydrates the table's opened exact-index epoch
 // if it is still lazy. Thread-safe; once hydrated it executes only a single
 // atomic load.
-func (c *Collection) ensurePrimaryExactHydrated() error {
+func (c *Table) ensurePrimaryExactHydrated() error {
 	if c == nil || c.primaryExactReady.Load() {
 		return nil
 	}
@@ -497,7 +497,7 @@ func (c *Collection) ensurePrimaryExactHydrated() error {
 
 // ensurePrimaryExactHydratedLocked is ensurePrimaryExactHydrated for callers
 // already holding c.writer.
-func (c *Collection) ensurePrimaryExactHydratedLocked() error {
+func (c *Table) ensurePrimaryExactHydratedLocked() error {
 	if c == nil || c.primaryExactReady.Load() {
 		return nil
 	}
@@ -509,7 +509,7 @@ func (c *Collection) ensurePrimaryExactHydratedLocked() error {
 	return epoch.ensureHydrated(c)
 }
 
-func (c *Collection) buildPrimaryExactEpoch(
+func (c *Table) buildPrimaryExactEpoch(
 	state *fileStoreState, router *storeio.ResidentPrimaryRouter,
 ) (*primaryExactEpoch, error) {
 	bounds := storeio.PrimaryExactIndexBounds{
@@ -536,7 +536,7 @@ func (c *Collection) buildPrimaryExactEpoch(
 	epoch := newPrimaryExactEpoch(root.Len())
 	epoch.live = newPrimaryLiveTableWords(live)
 	epoch.baseGen = state.root.Generation
-	// Views close over this epoch's flat table, not the collection field: a
+	// Views close over this epoch's flat table, not the table field: a
 	// fold installs a fresh epoch by swapping the pointer, and a snapshot
 	// that captured this one must keep reading the table its views were
 	// admitted against. Use a zero-allocation scratch lookup during initial
@@ -584,7 +584,7 @@ func (c *Collection) buildPrimaryExactEpoch(
 // and returns its ordered leaf entries with prefixes copied into arena (the
 // source pages are released before return). catalogRefs collects every
 // catalog page reached, in walk order, for the epoch's retirement tracking.
-func (c *Collection) collectPrimaryExactCatalog(
+func (c *Table) collectPrimaryExactCatalog(
 	ref storeio.PageRef,
 	bounds storeio.PrimaryExactIndexBounds,
 	entries []storeio.PrimaryExactCatalogEntry,
@@ -628,7 +628,7 @@ func (c *Collection) collectPrimaryExactCatalog(
 	return entries, arena, err
 }
 
-func (c *Collection) collectPrimaryExactCatalogLeafPage(
+func (c *Table) collectPrimaryExactCatalogLeafPage(
 	ref storeio.PageRef,
 	bounds storeio.PrimaryExactIndexBounds,
 	entries []storeio.PrimaryExactCatalogEntry,
@@ -1843,7 +1843,7 @@ func buildPrimaryExactTermsWords(
 	return out, nil
 }
 
-func (c *Collection) encodePrimaryExactLeavesWords(
+func (c *Table) encodePrimaryExactLeavesWords(
 	terms map[string]map[uint32]uint64,
 	live map[uint32]uint64,
 	table *primaryLiveTable,
@@ -1892,7 +1892,7 @@ func (c *Collection) encodePrimaryExactLeavesWords(
 // boundaries and AppendIndexTermLeaf encodes each leaf, so the output is
 // byte-identical to a bulk build of the same postings — the invariant-4
 // identity anchor, now spanning leaves.
-func (c *Collection) encodePrimaryExactLeaves(
+func (c *Table) encodePrimaryExactLeaves(
 	terms map[string]map[uint32]uint64,
 	live map[uint32]*[storeio.TermPostingTileChunks]uint64,
 	liveLookup storeio.IndexTermLeafLiveLookup,

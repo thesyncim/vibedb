@@ -158,16 +158,16 @@ func TestStoreSchemaRejectsInvalidDefinitions(t *testing.T) {
 		}
 	}
 
-	collection := &Collection{Options: Options{Schema: &Schema{}}}
+	collection := &Table{Options: Options{Schema: &Schema{}}}
 	if _, err := collection.Put("x", []byte(`{}`)); !errors.Is(
 		err, ErrSchemaDefinition,
 	) {
-		t.Fatalf("uncompiled collection schema = %v", err)
+		t.Fatalf("uncompiled table schema = %v", err)
 	}
 	if _, err := New(Options{
 		Schema: &Schema{},
 	}); !errors.Is(err, ErrSchemaDefinition) {
-		t.Fatalf("uncompiled Collection schema = %v", err)
+		t.Fatalf("uncompiled Table schema = %v", err)
 	}
 }
 
@@ -176,7 +176,7 @@ func TestStoreSchemaMutationBuilderAndSnapshotAtomicity(t *testing.T) {
 	options := Options{
 		ChunkDocuments: 4, ShapeTapes: true, Schema: schema,
 	}
-	collection := &Collection{Options: options}
+	collection := &Table{Options: options}
 	oldDocument := `{"id":1,"profile":{"name":"old","age":20}}`
 	if created, err := collection.Put("key", []byte(oldDocument)); err != nil ||
 		!created {
@@ -235,16 +235,16 @@ func TestStoreSchemaMutationBuilderAndSnapshotAtomicity(t *testing.T) {
 	}
 }
 
-func TestDatabaseCollectionsHaveIndependentHotPaths(t *testing.T) {
+func TestDatabaseTablesHaveIndependentHotPaths(t *testing.T) {
 	schema := testStoreSchema(t)
 	var database Database
-	users, err := database.CreateCollection("users", Options{
+	users, err := database.CreateTable("users", Options{
 		ChunkDocuments: 8, ShapeTapes: true, Schema: schema,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	events, err := database.CreateCollection(
+	events, err := database.CreateTable(
 		"events", Options{ChunkDocuments: 8},
 	)
 	if err != nil {
@@ -272,47 +272,47 @@ func TestDatabaseCollectionsHaveIndependentHotPaths(t *testing.T) {
 	}
 	index, err = users.BackfillIndex(index.Name, 0)
 	if err != nil || index.State != IndexReady {
-		t.Fatalf("collection index backfill = (%+v,%v)", index, err)
+		t.Fatalf("table index backfill = (%+v,%v)", index, err)
 	}
 	keys, err := users.AppendIndexRawKeys(
 		nil, "identity", []byte(`1`), []byte(`"Ada"`),
 	)
 	if err != nil || !slices.Equal(keys, []string{"same-key"}) {
 		t.Fatalf(
-			"nested compound collection index = (%v,%v)", keys, err,
+			"nested compound table index = (%v,%v)", keys, err,
 		)
 	}
 	if raw, ok := events.GetRaw("same-key"); !ok ||
 		string(raw.Bytes()) != `[]` {
 		t.Fatalf("independent event key = (%q,%v)", raw.Bytes(), ok)
 	}
-	if _, err := database.CreateCollection("users", Options{}); !errors.Is(
-		err, ErrCollectionExists,
+	if _, err := database.CreateTable("users", Options{}); !errors.Is(
+		err, ErrTableExists,
 	) {
-		t.Fatalf("duplicate collection = %v", err)
+		t.Fatalf("duplicate table = %v", err)
 	}
-	info := database.AppendCollections(nil)
+	info := database.AppendTables(nil)
 	if len(info) != 2 || info[0].Name != "events" ||
 		info[1].Name != "users" || !info[1].Schema {
-		t.Fatalf("collection catalog = %+v", info)
+		t.Fatalf("table catalog = %+v", info)
 	}
-	if !database.DropCollection("users") {
-		t.Fatal("DropCollection(users) missed")
+	if !database.DropTable("users") {
+		t.Fatal("DropTable(users) missed")
 	}
-	if _, ok := database.Collection("users"); ok {
-		t.Fatal("dropped collection remains cataloged")
+	if _, ok := database.Table("users"); ok {
+		t.Fatal("dropped table remains cataloged")
 	}
 	// A catalog drop cannot revoke an already-held immutable graph or handle.
 	if raw, ok := users.GetRaw("same-key"); !ok || len(raw.Bytes()) == 0 {
-		t.Fatal("drop invalidated an existing collection handle")
+		t.Fatal("drop invalidated an existing table handle")
 	}
-	replacement, err := database.CreateCollection(
+	replacement, err := database.CreateTable(
 		"users", Options{},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if replacement == users || replacement.Len() != 0 {
-		t.Fatal("recreated name aliased the dropped collection")
+		t.Fatal("recreated name aliased the dropped table")
 	}
 }

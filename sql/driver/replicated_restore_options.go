@@ -29,10 +29,10 @@ func replicatedSnapshotLedgerOptions(identity ReplicatedApplyIdentity, options r
 func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) replicatedstate.Options {
 	core, identity := a.database, a.identity
 	var captureTarget replicatedstate.TransitionCaptureTarget
-	if core.replicatedCaptureCollection != nil {
+	if core.replicatedCaptureTable != nil {
 		captureTarget = replicatedstate.TransitionCaptureTarget{
-			Name:       replicatedstate.TransitionCaptureCollectionName,
-			Collection: core.replicatedCaptureCollection,
+			Name:  replicatedstate.TransitionCaptureTableName,
+			Table: core.replicatedCaptureTable,
 		}
 	}
 	return replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
@@ -60,13 +60,13 @@ func (a *ReplicatedApply) splitCaptureFactory(
 		); err != nil {
 			return nil, err
 		}
-		captureCollection, err := a.database.ensureReplicatedCaptureStorageLocked()
+		captureTable, err := a.database.ensureReplicatedCaptureStorageLocked()
 		if err != nil {
 			return nil, errors.Join(err, replicatedstate.ErrSplitCaptureActivation)
 		}
 		capture, err := rangesplit.NewSourceCapture(
-			partitioner, replicatedstate.TransitionCaptureCollectionName,
-			captureCollection,
+			partitioner, replicatedstate.TransitionCaptureTableName,
+			captureTable,
 		)
 		if err != nil {
 			return nil, err

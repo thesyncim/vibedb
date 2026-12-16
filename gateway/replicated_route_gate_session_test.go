@@ -164,7 +164,7 @@ func newRouteSessionMachineForRoute(
 ) (ReplicatedRoute, *routeSessionMachineClient, func()) {
 	t.Helper()
 	dir := t.TempDir()
-	open := func(name string, opaque bool) replicatedstate.CollectionTarget {
+	open := func(name string, opaque bool) replicatedstate.TableTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			t.Fatal(err)
@@ -175,10 +175,10 @@ func newRouteSessionMachineForRoute(
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = collection.Close() })
-		target := replicatedstate.CollectionTarget{Collection: collection,
+		target := replicatedstate.TableTarget{Table: collection,
 			Validation:       replicatedstate.ValidationDeterministicMutation,
 			ValidationDigest: sha256.Sum256([]byte("route-session-test")), Validator: routeSessionValidator{},
-			Limits: replicatedstate.CollectionLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
+			Limits: replicatedstate.TableLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(), MaxBatchBytes: collection.MaxBatchBytes()}}
 		if opaque {
 			target.Validation = replicatedstate.ValidationOpaqueBinary
@@ -210,11 +210,11 @@ func newRouteSessionMachineForRoute(
 	}
 	bootstrap := &pb.Snapshot{Data: []byte("route-session-test"), Metadata: &pb.SnapshotMetadata{Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: voters}}}
 	options := replicatedstate.Options{MaxSessions: 8, RetryWindow: 8,
-		TxnLimits: durable.TxnLimits{MaxCollections: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20}}
+		TxnLimits: durable.TxnLimits{MaxTables: 2, MaxDocuments: user.Limits.MaxDistinctMutations + 4, MaxBytes: 64 << 20}}
 	if checkpoint {
-		group, err := durable.NewCheckpointGroup(log, []durable.NamedCollection{
-			{Name: replicatedstate.SystemCollectionName, Collection: system.Collection},
-			{Name: "docs", Collection: user.Collection},
+		group, err := durable.NewCheckpointGroup(log, []durable.NamedTable{
+			{Name: replicatedstate.SystemTableName, Table: system.Table},
+			{Name: "docs", Table: user.Table},
 		}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
 		if err != nil {
 			t.Fatal(err)
@@ -224,7 +224,7 @@ func newRouteSessionMachineForRoute(
 	}
 	client := &routeSessionMachineClient{state: state, batched: checkpoint}
 	reopen := func() {
-		machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserCollection{Name: "docs", Target: user}, log, options)
+		machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserTable{Name: "docs", Target: user}, log, options)
 		if err != nil {
 			t.Fatal(err)
 		}

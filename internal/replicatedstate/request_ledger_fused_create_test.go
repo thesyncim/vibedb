@@ -128,7 +128,7 @@ func TestFusedPlanningCreatePersistsIssuerFrontierExpiryAndExactRetry(t *testing
 		t.Fatalf("retry=%+v usage=%+v/%+v err=%v", retryResult, before, after, err)
 	}
 	reopened, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 	if err != nil {
 		t.Fatalf("reopen fused state: %v", err)
 	}

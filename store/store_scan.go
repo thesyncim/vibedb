@@ -2,14 +2,14 @@ package store
 
 import "github.com/thesyncim/vibejson"
 
-// Snapshot column gathers used by the query engine. They preserve collection scan
+// Snapshot column gathers used by the query engine. They preserve table scan
 // order while delegating JSON path resolution to each immutable Segment chunk,
 // so shape tapes, compiled keys, value dictionaries, and duplicate-key
 // semantics stay centralized in the existing column primitives.
 
 // AppendField appends the top-level object member named name for every live
-// row in collection order. An absent member appends a zero RawValue. It is the
-// collection-wide form of [ShapeCache.AppendField]: shape and structural-template
+// row in table order. An absent member appends a zero RawValue. It is the
+// table-wide form of [ShapeCache.AppendField]: shape and structural-template
 // routing are reused independently in every immutable chunk, and values
 // borrow s. cache belongs to the calling worker; nil uses an invocation-local
 // cache. With sufficient dst capacity the operation allocates nothing.
@@ -53,7 +53,7 @@ func (s Snapshot) AppendPointer(dst []vibejson.RawValue, pointer vibejson.Compil
 }
 
 // AppendFieldFloat64 appends one typed numeric cell and validity bit per live
-// row for a top-level object field. It is the fused collection scan counterpart of
+// row for a top-level object field. It is the fused table scan counterpart of
 // [ShapeCache.AppendFieldFloat64]: shape routing, span lookup, and number
 // parsing happen in one pass without a []RawValue intermediate. cache belongs
 // to the calling worker; nil uses an invocation-local cache. With sufficient
@@ -152,7 +152,7 @@ func (s Snapshot) AppendPointerRows(dst []vibejson.RawValue, rows []Location, po
 // error and an absent member is simply absent. Routing both the full-scan and
 // the narrowed extraction through the same primitive is what keeps a query's
 // result — and whether it reports an error at all — independent of how much of
-// the collection the planner decided to read.
+// the table the planner decided to read.
 func (s Snapshot) AppendFieldRows(dst []vibejson.RawValue, rows []Location, name string, cache *ShapeCache) []vibejson.RawValue {
 	var local ShapeCache
 	if cache == nil {

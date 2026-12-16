@@ -223,7 +223,7 @@ func declaredPathDomain(
 		return query.SQLPathDomainUnknown
 	}
 	relation := &statement.From[path.Source]
-	if relation.Kind != sqlast.RelationCollection || relation.Name == "" {
+	if relation.Kind != sqlast.RelationTable || relation.Name == "" {
 		return query.SQLPathDomainUnknown
 	}
 	return resolve(relation.Name, string(path.AppendPointer(nil)))
@@ -553,7 +553,7 @@ func (c *conn) canonicalizeStatementTimestampPredicates(
 				if col.Path.Source >= 0 && col.Path.Source < len(target.From) {
 					ref := &target.From[col.Path.Source]
 					switch ref.Kind {
-					case sqlast.RelationCollection:
+					case sqlast.RelationTable:
 						if ref.Name != "" {
 							if k := c.declaredTimestampColumnKind(ref.Name, colPtr); k != sqlast.TimestampTypeNone {
 								return k
@@ -568,7 +568,7 @@ func (c *conn) canonicalizeStatementTimestampPredicates(
 					for fi := range target.From {
 						ref := &target.From[fi]
 						switch ref.Kind {
-						case sqlast.RelationCollection:
+						case sqlast.RelationTable:
 							if ref.Name != "" {
 								if k := c.declaredTimestampColumnKind(ref.Name, colPtr); k != sqlast.TimestampTypeNone {
 									return k
@@ -635,7 +635,7 @@ func (c *conn) canonicalizeStatementTimestampPredicates(
 		}
 		rel := &sel.From[path.Source]
 		switch rel.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if rel.Name == "" {
 				return sqlast.TimestampTypeNone
 			}

@@ -446,7 +446,7 @@ func assertTransactionManifestSnapshotAndReopen(t testing.TB, fixture machineFix
 		t.Fatal(err)
 	}
 	reopened, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 	if err != nil {
 		t.Fatalf("reopen manifest: %v", err)
 	}
@@ -476,12 +476,12 @@ func TestTransactionRecoveryReadFailsClosedOnCorruptPayload(t *testing.T) {
 		t, fixture.binding, beginControl, batches,
 	))
 	key, _ := TransactionCoordinatorPayloadStorageKey(id)
-	row, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+	row, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("payload row found=%v err=%v", found, err)
 	}
 	row[len(row)-1] ^= 1
-	if _, err := fixture.system.Collection.Put(key[:], row); err != nil {
+	if _, err := fixture.system.Table.Put(key[:], row); err != nil {
 		t.Fatal(err)
 	}
 	records := make([]TransactionRecoveryRecord, 0, 1)

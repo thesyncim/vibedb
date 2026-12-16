@@ -49,7 +49,7 @@ func TestSQLLateralCorrelationSlotsCompileOnceContract(t *testing.T) {
 	defer exec.Release()
 	rows := lateralCorrelationSlotsRun(
 		t, statement, &exec,
-		FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	if len(rows) != 64 {
 		t.Fatalf("rows = %d, want 64", len(rows))
@@ -76,7 +76,7 @@ func TestSQLLateralCorrelationSlotsOuterRowScaling(t *testing.T) {
 			defer exec.Release()
 			got := lateralCorrelationSlotsRun(
 				t, statement, &exec,
-				FromDatabase(db.Snapshot(), statement.Collection()), nil,
+				FromDatabase(db.Snapshot(), statement.Table()), nil,
 			)
 			if len(got) != rows {
 				t.Fatalf("result rows = %d, want %d", len(got), rows)
@@ -96,7 +96,7 @@ func TestSQLLateralCorrelationSlotsOuterRowScaling(t *testing.T) {
 
 func TestSQLLateralCorrelationSlotsComparisonTruthTables(t *testing.T) {
 	db := &store.Database{}
-	outer := lateralCorrelationSlotsHeapCollection(t, db, "slot_cmp_outer")
+	outer := lateralCorrelationSlotsHeapTable(t, db, "slot_cmp_outer")
 	for i, doc := range []string{
 		`{"id":"known","k":2}`,
 		`{"id":"null","k":null}`,
@@ -106,7 +106,7 @@ func TestSQLLateralCorrelationSlotsComparisonTruthTables(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner := lateralCorrelationSlotsHeapCollection(t, db, "slot_cmp_inner")
+	inner := lateralCorrelationSlotsHeapTable(t, db, "slot_cmp_inner")
 	for i, doc := range []string{
 		`{"id":"one","k":1}`,
 		`{"id":"two","k":2}`,
@@ -146,7 +146,7 @@ func TestSQLLateralCorrelationSlotsComparisonTruthTables(t *testing.T) {
 			defer exec.Release()
 			got := lateralCorrelationSlotsRun(
 				t, statement, &exec,
-				FromDatabase(db.Snapshot(), statement.Collection()), nil,
+				FromDatabase(db.Snapshot(), statement.Table()), nil,
 			)
 			want := make([]string, 0, len(test.known)+2)
 			for _, id := range test.known {
@@ -192,7 +192,7 @@ func TestSQLLateralCorrelationSlotsNestedDepthTwoAndThree(t *testing.T) {
 			defer exec.Release()
 			got := lateralCorrelationSlotsRun(
 				t, statement, &exec,
-				FromDatabase(db.Snapshot(), statement.Collection()), nil,
+				FromDatabase(db.Snapshot(), statement.Table()), nil,
 			)
 			want := []string{`1,"a"`, `1,"b"`, `2,"c"`}
 			lateralCorrelationSlotsAssertRows(t, got, want)
@@ -203,13 +203,13 @@ func TestSQLLateralCorrelationSlotsNestedDepthTwoAndThree(t *testing.T) {
 
 func TestSQLLateralCorrelationSlotsAuthoredPlaceholderRebinding(t *testing.T) {
 	db := &store.Database{}
-	outer := lateralCorrelationSlotsHeapCollection(t, db, "slot_rebind_outer")
+	outer := lateralCorrelationSlotsHeapTable(t, db, "slot_rebind_outer")
 	for i, doc := range []string{`{"id":"o1","k":1}`, `{"id":"o2","k":2}`} {
 		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	inner := lateralCorrelationSlotsHeapCollection(t, db, "slot_rebind_inner")
+	inner := lateralCorrelationSlotsHeapTable(t, db, "slot_rebind_inner")
 	for i, doc := range []string{
 		`{"id":"a","k":1,"score":10}`,
 		`{"id":"b","k":1,"score":20}`,
@@ -228,7 +228,7 @@ func TestSQLLateralCorrelationSlotsAuthoredPlaceholderRebinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	defer exec.Release()
 
@@ -252,14 +252,14 @@ func TestSQLLateralCorrelationSlotsAuthoredPlaceholderRebinding(t *testing.T) {
 
 func TestSQLLateralCorrelationSlotsDuplicateTuplesExecutePerRow(t *testing.T) {
 	db := &store.Database{}
-	outer := lateralCorrelationSlotsHeapCollection(t, db, "slot_dup_outer")
+	outer := lateralCorrelationSlotsHeapTable(t, db, "slot_dup_outer")
 	for i := 0; i < 17; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"k":1}`, i)
 		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	inner := lateralCorrelationSlotsHeapCollection(t, db, "slot_dup_inner")
+	inner := lateralCorrelationSlotsHeapTable(t, db, "slot_dup_inner")
 	if _, err := inner.Put("match", []byte(`{"id":"match","k":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestSQLLateralCorrelationSlotsDuplicateTuplesExecutePerRow(t *testing.T) {
 	defer exec.Release()
 	got := lateralCorrelationSlotsRun(
 		t, statement, &exec,
-		FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	if len(got) != 17 {
 		t.Fatalf("rows = %d, want 17", len(got))
@@ -377,7 +377,7 @@ func TestSQLLateralCorrelationSlotsBudgetCancellationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	if got := len(lateralCorrelationSlotsRun(t, statement, &exec, source, nil)); got != rows {
@@ -432,7 +432,7 @@ func TestSQLLateralCorrelationSlotsIndependentStatementsRace(t *testing.T) {
 			defer statement.Release()
 			var exec Exec
 			defer exec.Release()
-			source := FromDatabase(snapshot, statement.Collection())
+			source := FromDatabase(snapshot, statement.Table())
 			for run := 0; run < 12; run++ {
 				cursor, err := statement.RunInto(&exec, source, nil)
 				if err != nil {
@@ -465,7 +465,7 @@ func TestSQLLateralCorrelationSlotsWarmExecutionIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	run := func() {
@@ -508,7 +508,7 @@ func BenchmarkSQLLateralCorrelationSlotsScaling(b *testing.B) {
 					b.Fatal(err)
 				}
 				defer statement.Release()
-				source := FromDatabase(db.Snapshot(), statement.Collection())
+				source := FromDatabase(db.Snapshot(), statement.Table())
 				exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 				defer exec.Release()
 				if _, err := statement.RunInto(&exec, source, nil); err != nil {
@@ -543,8 +543,8 @@ func lateralCorrelationSlotsScaleHeap(
 ) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	outer := lateralCorrelationSlotsHeapCollection(t, db, "slot_outer")
-	inner := lateralCorrelationSlotsHeapCollection(t, db, "slot_inner")
+	outer := lateralCorrelationSlotsHeapTable(t, db, "slot_outer")
+	inner := lateralCorrelationSlotsHeapTable(t, db, "slot_inner")
 	if indexed {
 		if _, err := inner.CreateIndex(store.IndexDefinition{
 			Name: "slot_k", Paths: []string{"/k"},
@@ -569,13 +569,13 @@ func lateralCorrelationSlotsScaleHeap(
 	return db
 }
 
-func lateralCorrelationSlotsHeapCollection(
+func lateralCorrelationSlotsHeapTable(
 	t testing.TB,
 	db *store.Database,
 	name string,
-) *store.Collection {
+) *store.Table {
 	t.Helper()
-	collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+	collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,8 +710,8 @@ func lateralCorrelationSlotsIndexSource(
 	indexed := definition.Name != ""
 	if backend == "heap" {
 		db := &store.Database{}
-		outer := lateralCorrelationSlotsHeapCollection(t, db, "slot_idx_outer")
-		inner := lateralCorrelationSlotsHeapCollection(t, db, "slot_idx_inner")
+		outer := lateralCorrelationSlotsHeapTable(t, db, "slot_idx_outer")
+		inner := lateralCorrelationSlotsHeapTable(t, db, "slot_idx_inner")
 		if indexed {
 			if _, err := inner.CreateIndex(definition); err != nil {
 				t.Fatal(err)
@@ -740,7 +740,7 @@ func lateralCorrelationSlotsIndexSource(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	outer, err := db.CreateCollection("slot_idx_outer", durableJoinOptions())
+	outer, err := db.CreateTable("slot_idx_outer", durableJoinOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func lateralCorrelationSlotsIndexSource(
 	if indexed {
 		innerOptions = durableJoinOptions(definition)
 	}
-	inner, err := db.CreateCollection("slot_idx_inner", innerOptions)
+	inner, err := db.CreateTable("slot_idx_inner", innerOptions)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,7 +25,7 @@ func DurableGatewayMemberProfiles() [DurableGatewayGroups]MemberOptions {
 		ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13,
 		RoutingVersion: 17, RouteGeneration: 19}
 	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
-		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
+		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,

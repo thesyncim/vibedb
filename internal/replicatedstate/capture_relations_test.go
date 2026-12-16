@@ -45,7 +45,7 @@ func (c *relationTestCapture) AppendTransition(dst []byte, transition CapturedTr
 	return dst, nil
 }
 
-func readRelationCapture(t *testing.T, collection *durable.Collection, applied uint64) []TransitionMutation {
+func readRelationCapture(t *testing.T, collection *durable.Table, applied uint64) []TransitionMutation {
 	t.Helper()
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], applied)
@@ -107,7 +107,7 @@ func TestRelationCapturePersistsEveryRelationAndKeepsLegacyBaseOnly(t *testing.T
 				if _, err := f.machine.ApplyNormal(normalMeta(3), command); err != nil {
 					t.Fatal(err)
 				}
-				changes := readRelationCapture(t, f.capture.Collection, 3)
+				changes := readRelationCapture(t, f.capture.Table, 3)
 				want := 64
 				if all {
 					want = 128
@@ -129,36 +129,36 @@ func TestRelationCapturePersistsEveryRelationAndKeepsLegacyBaseOnly(t *testing.T
 				if _, err := f.machine.ApplyNormal(normalMeta(4), command); err != nil {
 					t.Fatal(err)
 				}
-				changes = readRelationCapture(t, f.capture.Collection, 4)
+				changes = readRelationCapture(t, f.capture.Table, 4)
 				if len(changes) != want/64 || string(changes[0].Before) != `{"n":0,"relation":1}` || string(changes[0].After) != `{"n":99}` {
 					t.Fatalf("update before/after=%+v", changes)
 				}
 				if all && (changes[1].Relation != 2 || string(changes[1].Before) != `{"n":0,"relation":2}` || len(changes[1].After) != 0) {
 					t.Fatalf("delete before/after=%+v", changes[1])
 				}
-				// Reopen the actual machine over its durable collection state.
+				// Reopen the actual machine over its durable table state.
 				fresh := &relationTestCapture{sessionLeaseCapture: sessionLeaseCapture{target: f.options.TransitionCaptureTarget}, all: all}
 				options := f.options
 				options.TransitionCapture = fresh
 				var err error
 				f.machine, err = OpenBundle(f.binding, testBootstrap(), f.system,
-					relationBundleCollections(f.base, f.global, f.index, f.second), f.log, options)
+					relationBundleTables(f.base, f.global, f.index, f.second), f.log, options)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if _, err := f.machine.ApplyNormal(normalMeta(5), command); err != nil {
 					t.Fatal(err)
 				}
-				if got := readRelationCapture(t, f.capture.Collection, 5); len(got) != 0 {
+				if got := readRelationCapture(t, f.capture.Table, 5); len(got) != 0 {
 					t.Fatal("exact retry captured duplicate mutations")
 				}
-				if got := readRelationCapture(t, f.capture.Collection, 4); len(got) != len(changes) {
+				if got := readRelationCapture(t, f.capture.Table, 4); len(got) != len(changes) {
 					t.Fatal("reopen lost capture")
 				}
 				if _, err := f.machine.ApplyNormal(normalMeta(6), nil); err != nil {
 					t.Fatal(err)
 				}
-				if got := readRelationCapture(t, f.capture.Collection, 6); len(got) != 0 {
+				if got := readRelationCapture(t, f.capture.Table, 6); len(got) != 0 {
 					t.Fatal("empty publication gained mutations")
 				}
 			})
@@ -170,13 +170,13 @@ func TestRelationCaptureBoundsAndWarmWorkspace(t *testing.T) {
 	limits := durable.Options{MaxDocumentBytes: 1024, InlineValueBytes: 128}
 	f := newRelationBundleFixtureWithSecondKind(t, true, true, limits, limits, RelationJSON)
 	capture := &relationTestCapture{sessionLeaseCapture: sessionLeaseCapture{target: f.options.TransitionCaptureTarget}, all: true}
-	all := f.machine.captureCollectionLimits(capture)
+	all := f.machine.captureTableLimits(capture)
 	if all.MaxDistinctMutations != 128 || all.MaxDocumentBytes != 1024 {
 		t.Fatalf("capture did not qualify the full bundle: %+v", all)
 	}
 	oldOptions := f.machine.options
 	f.machine.options.TxnLimits.MaxDocuments = 132 // 128 rows + system rows, missing the capture row.
-	if err := f.machine.BeginTransitionCapture(capture); err == nil || f.capture.Collection.Len() != 0 {
+	if err := f.machine.BeginTransitionCapture(capture); err == nil || f.capture.Table.Len() != 0 {
 		t.Fatal("capture capacity shortage was not refused before publication")
 	}
 	f.machine.options = oldOptions
@@ -224,7 +224,7 @@ func TestRelationCaptureTransactionPublication(t *testing.T) {
 	for _, commit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("commit_%t", commit), func(t *testing.T) {
 			limits := durable.Options{MaxDocumentBytes: 1024, InlineValueBytes: 128}
-			f := newRelationBundleFixtureWithCollectionOptions(t, true, true, limits, limits)
+			f := newRelationBundleFixtureWithTableOptions(t, true, true, limits, limits)
 			capture := &relationTestCapture{sessionLeaseCapture: sessionLeaseCapture{target: f.options.TransitionCaptureTarget}, all: true}
 			if err := f.machine.BeginTransitionCapture(capture); err != nil {
 				t.Fatal(err)
@@ -238,7 +238,7 @@ func TestRelationCaptureTransactionPublication(t *testing.T) {
 				t, f, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches,
 			), batches)
 			applyTransactionCommand(t, f.machine, 3, prepare)
-			if got := readRelationCapture(t, f.capture.Collection, 3); len(got) != 0 {
+			if got := readRelationCapture(t, f.capture.Table, 3); len(got) != 0 {
 				t.Fatal("capture exposed uncommitted transaction payload")
 			}
 			// Prepared state and the capture must both recover before settlement.
@@ -246,7 +246,7 @@ func TestRelationCaptureTransactionPublication(t *testing.T) {
 			options.TransitionCapture = &relationTestCapture{sessionLeaseCapture: sessionLeaseCapture{target: options.TransitionCaptureTarget}, all: true}
 			var err error
 			f.machine, err = OpenBundle(f.binding, testBootstrap(), f.system,
-				relationBundleCollections(f.base, f.global, f.index, f.second), f.log, options)
+				relationBundleTables(f.base, f.global, f.index, f.second), f.log, options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -258,7 +258,7 @@ func TestRelationCaptureTransactionPublication(t *testing.T) {
 				t, f, id, operation, 2, nil,
 			), nil)
 			applyTransactionCommand(t, f.machine, 4, finish)
-			changes := readRelationCapture(t, f.capture.Collection, 4)
+			changes := readRelationCapture(t, f.capture.Table, 4)
 			if !commit {
 				if len(changes) != 0 {
 					t.Fatal("capture exposed aborted transaction payload")
@@ -275,7 +275,7 @@ func TestRelationCaptureTransactionPublication(t *testing.T) {
 				}
 			}
 			applyTransactionCommand(t, f.machine, 5, finish)
-			if got := readRelationCapture(t, f.capture.Collection, 5); len(got) != 0 {
+			if got := readRelationCapture(t, f.capture.Table, 5); len(got) != 0 {
 				t.Fatal("settlement retry captured duplicate mutations")
 			}
 		})
@@ -328,24 +328,24 @@ func TestRelationCaptureCrashRecoveryIsAtomicWithRows(t *testing.T) {
 			// Copy before any Close: reopening these bytes exercises the durable
 			// recovery path, not an orderly shutdown of the original machine.
 			dir := copyRelationBundleCrashDirectory(t, f.dir)
-			names := []string{systemCollectionName, "base", "global", TransitionCaptureCollectionName}
-			files := []string{"system", "base", "global", TransitionCaptureCollectionName}
+			names := []string{systemTableName, "base", "global", TransitionCaptureTableName}
+			files := []string{"system", "base", "global", TransitionCaptureTableName}
 			baseOptions := limits
 			baseOptions.Indexes = []store.IndexDefinition{f.index}
 			collectionOptions := []durable.Options{
 				{OpaqueValues: true, MaxBatchDocuments: 32}, baseOptions, limits,
 				{OpaqueValues: true, MaxKeyBytes: 8, MaxDocumentBytes: MaxTransitionCaptureRecordBytes, MaxBatchDocuments: 1, MaxBatchBytes: MaxTransitionCaptureRecordBytes + 8},
 			}
-			opens := make([]durable.TransactionCollectionOpen, len(files))
+			opens := make([]durable.TransactionTableOpen, len(files))
 			for i, name := range files {
 				file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = file.Close() })
-				opens[i] = durable.TransactionCollectionOpen{File: file, Options: collectionOptions[i]}
+				opens[i] = durable.TransactionTableOpen{File: file, Options: collectionOptions[i]}
 			}
-			collections, log, group, err := durable.OpenCollectionsWithCheckpointGroup(
+			collections, log, group, err := durable.OpenTablesWithCheckpointGroup(
 				dir, durable.TxnLogOptions{}, opens, names, durable.CheckpointGroupOptions{CheckpointEvery: 1024},
 			)
 			if err != nil {
@@ -360,10 +360,10 @@ func TestRelationCaptureCrashRecoveryIsAtomicWithRows(t *testing.T) {
 			})
 			options := f.options
 			options.CheckpointGroup = group
-			options.TransitionCaptureTarget.Collection = collections[3]
+			options.TransitionCaptureTarget.Table = collections[3]
 			options.TransitionCapture = &relationTestCapture{sessionLeaseCapture: sessionLeaseCapture{target: options.TransitionCaptureTarget}, all: true}
 			machine, err := OpenBundle(f.binding, testBootstrap(), systemTargetOf(collections[0]),
-				relationBundleCollections(targetOf(collections[1]), targetOf(collections[2]), f.index, RelationJSON), log, options)
+				relationBundleTables(targetOf(collections[1]), targetOf(collections[2]), f.index, RelationJSON), log, options)
 			if err != nil {
 				t.Fatal(err)
 			}

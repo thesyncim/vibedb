@@ -115,7 +115,7 @@ func TestScalingEnrollmentChoosesDistinctDeterministicSnapshotSource(t *testing.
 				},
 				TargetNodeIncarnation: intent.Target.NodeIncarnation, TargetStoreID: intent.Target.StoreID,
 				Table: "catalog", CreateTable: "CREATE TABLE catalog (id TEXT PRIMARY KEY)",
-				Apply: nodecontrol.PreparationApplyProfile{MaxSessions: 1, RetryWindow: 1, MaxCollections: 1, MaxDocuments: 1, MaxBytes: 1, ShardKeys: []string{"id"}},
+				Apply: nodecontrol.PreparationApplyProfile{MaxSessions: 1, RetryWindow: 1, MaxTables: 1, MaxDocuments: 1, MaxBytes: 1, ShardKeys: []string{"id"}},
 				Log:   nodecontrol.PreparationLogProfile{MaxFileBytes: 1, MaxRecordBytes: 1, MaxRecords: 1, MaxEntries: 1, MaxLiveBytes: 1},
 			}
 			return nodecontrol.AppendPreparationSpec(nil, spec)

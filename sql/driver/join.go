@@ -21,7 +21,7 @@ const (
 	driverDefaultQueryMemory = int64(64 << 20)
 	driverMinimumQueryMemory = int64(64 << 10)
 
-	// A heap collection retains more than its source JSON: structural tapes,
+	// A heap table retains more than its source JSON: structural tapes,
 	// immutable chunk metadata, key directories, and build-time scratch all
 	// contribute. Charging sixteen source bytes plus a fixed row allowance is
 	// deliberately conservative. It turns ExecOptions.MemoryBytes into an
@@ -34,7 +34,7 @@ const (
 type joinRowVisitor func(table string, key, document []byte) error
 type joinRowSource func(joinRowVisitor) error
 
-// physicalDependency is one distinct catalog collection and the position of
+// physicalDependency is one distinct catalog table and the position of
 // its first physical reference. Definitions are walked in stable source order;
 // repeated references do not multiply snapshots or validation work.
 type physicalDependency struct {
@@ -68,7 +68,7 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 	rows := func(visit joinRowVisitor) error {
 		var pointBuf []byte
 		for _, dependency := range dependencies {
-			snapshot, ok := catalog.Collection(dependency.name)
+			snapshot, ok := catalog.Table(dependency.name)
 			if !ok {
 				return fmt.Errorf(
 					"%w: %q is absent from the captured join snapshot",
@@ -159,12 +159,12 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 	if sel.Where == nil || sel.With != nil || sel.Set != nil || len(sel.From) < 2 {
 		return nil
 	}
-	// Restrict to plain unique collection references joined via INNER/CROSS
+	// Restrict to plain unique table references joined via INNER/CROSS
 	// so outer-join NULL-extension semantics and self-join aliases stay exact.
 	seen := make(map[string]struct{}, len(sel.From))
 	for i := range sel.From {
 		ref := &sel.From[i]
-		if ref.Kind != sqlast.RelationCollection || ref.Name == "" {
+		if ref.Kind != sqlast.RelationTable || ref.Name == "" {
 			return nil
 		}
 		if ref.Join != sqlast.JoinNone && ref.Join != sqlast.JoinInner && ref.Join != sqlast.JoinCross {
@@ -338,12 +338,12 @@ func (c *conn) materializeJoinRows(
 	if driving == "" && len(dependencies) != 0 {
 		// Prepared statements normally resolve this recursively. Retaining a
 		// deterministic physical fallback keeps this boundary robust if another
-		// relation kind is introduced without its own top-level collection.
+		// relation kind is introduced without its own top-level table.
 		driving = dependencies[0].name
 	}
 	if driving == "" {
 		return query.Source{}, errors.New(
-			"vibedb: query has no physical driving collection")
+			"vibedb: query has no physical driving table")
 	}
 	limit, err := driverQueryMemory(c.exec.Options)
 	if err != nil {
@@ -510,7 +510,7 @@ func (w *physicalDependencyWalk) appendSelect(statement *sqlast.SelectStmt) {
 	for i := range statement.From {
 		relation := &statement.From[i]
 		switch relation.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if relation.Name == "" {
 				continue
 			}
@@ -656,7 +656,7 @@ func joinTableNames(statement *sqlast.SelectStmt) []string {
 }
 
 // optimizePreparedJoins wires persisted ANALYZE HLL/min-max statistics (or
-// exact collection row-count fallbacks when ANALYZE has not run) into
+// exact table row-count fallbacks when ANALYZE has not run) into
 // statement's cost-based join order and build-side selection.
 func (c *conn) optimizePreparedJoins(
 	ctx context.Context,
@@ -778,7 +778,7 @@ func (c *conn) optimizePreparedJoins(
 func estimateTableMaterializedBytes(t *table, rows uint64) int64 {
 	estBytes := int64(rows) * joinMaterializationRowBytes
 	if t != nil && t.collection != nil && rows >= 256 {
-		// Use the O(1) PhysicalHighWaterBytes read instead of Collection.Stats()
+		// Use the O(1) PhysicalHighWaterBytes read instead of Table.Stats()
 		// which acquires the exclusive writer lock and walks PageCache.Stats().
 		hw := t.collection.PhysicalHighWaterBytes()
 		const fixedOverhead = uint64(2 << 20)
@@ -879,7 +879,7 @@ func (c *conn) bindDurableJoinIndexSource(catalog *durable.DatabaseSnapshot) *dr
 	src.tx = nil
 	for i := 0; i < src.count; i++ {
 		p := src.probers[i]
-		snap, ok := catalog.Collection(p.name)
+		snap, ok := catalog.Table(p.name)
 		if !ok {
 			p.snapshot = nil
 			p.indexSession.Reset(nil)
@@ -1386,7 +1386,7 @@ func (s *stmt) txDirectJoinEligible() bool {
 		return false
 	}
 	for i := range sel.From {
-		if sel.From[i].Kind != sqlast.RelationCollection {
+		if sel.From[i].Kind != sqlast.RelationTable {
 			return false
 		}
 		if sel.From[i].On != nil && exprContainsSubquery(sel.From[i].On.Expr) {
@@ -1429,7 +1429,7 @@ func maxCatalogDependencyRows(
 	}
 	var maxRows uint64
 	for i := range dependencies {
-		if snap, ok := catalog.Collection(dependencies[i].name); ok && snap != nil {
+		if snap, ok := catalog.Table(dependencies[i].name); ok && snap != nil {
 			if n := snap.Len(); n > maxRows {
 				maxRows = n
 			}

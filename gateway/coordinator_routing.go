@@ -138,7 +138,7 @@ func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any)
 					mapped = append(mapped, coordinatorPredicate{translated, 0})
 				}
 			}
-			if ref.Kind == sqlast.RelationCollection {
+			if ref.Kind == sqlast.RelationTable {
 				if err := add(ref.Name, mapped); err != nil {
 					return err
 				}

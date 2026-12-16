@@ -116,19 +116,19 @@ func TestCTESelfAndForwardCandidatesPreservePhysicalResolution(t *testing.T) {
 	}
 	defs := stmt.With.CTEs
 	self := defs[0].Query.From[0]
-	if self.Kind != RelationCollection || self.Name != "users" ||
+	if self.Kind != RelationTable || self.Name != "users" ||
 		self.UnresolvedCTE.Kind != CTEReferenceSelf ||
 		self.UnresolvedCTE.DefinitionPos != defs[0].Pos {
 		t.Fatalf("physical/self candidate = %+v", self)
 	}
 	forward := defs[1].Query.From[0]
-	if forward.Kind != RelationCollection || forward.Name != "later" ||
+	if forward.Kind != RelationTable || forward.Name != "later" ||
 		forward.UnresolvedCTE.Kind != CTEReferenceForward ||
 		forward.UnresolvedCTE.DefinitionPos != defs[2].Pos {
 		t.Fatalf("physical/forward candidate = %+v", forward)
 	}
 	if got := defs[2].Query.From[0].UnresolvedCTE.Kind; got != CTEReferenceNone {
-		t.Fatalf("ordinary physical collection carries CTE metadata %d", got)
+		t.Fatalf("ordinary physical table carries CTE metadata %d", got)
 	}
 }
 
@@ -225,7 +225,7 @@ func TestCTEParserReuseDoesNotLeakOuterScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := stmt.From[0].Query.From[0]
-	if stmt.With != nil || ref.Kind != RelationCollection ||
+	if stmt.With != nil || ref.Kind != RelationTable ||
 		ref.UnresolvedCTE.Kind != CTEReferenceNone || ref.Query != nil {
 		t.Fatalf("reused child parser leaked outer CTE scope: stmt=%+v ref=%+v", stmt.With, ref)
 	}

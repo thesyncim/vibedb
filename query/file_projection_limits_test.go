@@ -268,7 +268,7 @@ func fileProjectionIndexedSnapshot(tb testing.TB) (*durable.Snapshot, *store.Seg
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 
-	source := &store.Collection{}
+	source := &store.Table{}
 	var docs store.Segment
 	for row := range 128 {
 		id := fmt.Sprintf("%05d", row)
@@ -284,8 +284,8 @@ func fileProjectionIndexedSnapshot(tb testing.TB) (*durable.Snapshot, *store.Seg
 		}
 	}
 	options := durable.Options{
-		Collection: store.Options{ChunkDocuments: 64},
-		Indexes:    []store.IndexDefinition{{Name: "bucket", Paths: []string{"/bucket"}}},
+		Table:   store.Options{ChunkDocuments: 64},
+		Indexes: []store.IndexDefinition{{Name: "bucket", Paths: []string{"/bucket"}}},
 	}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary: %v", err)

@@ -365,7 +365,7 @@ func (s *DistributedTxSession) buildMutationTargetSelect(
 		proj = *filter
 	} else {
 		proj.From = []sqlast.TableRef{{
-			Kind:  sqlast.RelationCollection,
+			Kind:  sqlast.RelationTable,
 			Name:  table,
 			Alias: table,
 			Pos:   pos,

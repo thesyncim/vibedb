@@ -158,7 +158,7 @@ func applyAccountedTestFence(t *testing.T, m *Machine, routingJump, generationJu
 
 func reopenFenceFixture(t *testing.T, f *machineFixture) {
 	t.Helper()
-	m, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options)
+	m, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestSessionFenceHistorySurvivesRepeatedUnequalJumpsAndDrains(t *testing.T) 
 		t.Fatal("released old fence not reclaimed")
 	}
 	reopenFenceFixture(t, &f)
-	cut, err := f.system.Collection.Snapshot()
+	cut, err := f.system.Table.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestSessionFenceRejectsMissingExtraAndCorruptReferences(t *testing.T) {
 			applySessionOpen(t, f.machine, 2, commandValue(f.binding, 1))
 			applyAccountedTestFence(t, f.machine, 2, 3)
 			key := sessionFenceKey(f.binding.RoutingVersion, f.binding.RouteGeneration)
-			raw, found, err := f.system.Collection.AppendRaw(nil, key[:])
+			raw, found, err := f.system.Table.AppendRaw(nil, key[:])
 			if err != nil || !found {
 				t.Fatal(err)
 			}
@@ -247,7 +247,7 @@ func TestSessionFenceRejectsMissingExtraAndCorruptReferences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := f.system.Collection.Update(func(batch *durable.WriteBatch) error {
+			if err := f.system.Table.Update(func(batch *durable.WriteBatch) error {
 				switch kind {
 				case "missing":
 					return batch.Delete(key[:])
@@ -262,7 +262,7 @@ func TestSessionFenceRejectsMissingExtraAndCorruptReferences(t *testing.T) {
 				case "slot-fence":
 					command := commandValue(f.binding, 1)
 					slotKey, _ := SessionSlotStorageKey(SessionKey(command.AuthorityClass, command.Tenant, command.ClientID), 0)
-					slotRaw, _, err := f.system.Collection.AppendRaw(nil, slotKey[:])
+					slotRaw, _, err := f.system.Table.AppendRaw(nil, slotKey[:])
 					if err != nil {
 						return err
 					}
@@ -284,7 +284,7 @@ func TestSessionFenceRejectsMissingExtraAndCorruptReferences(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options); err == nil {
+			if _, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options); err == nil {
 				t.Fatal("corrupt fence proof accepted")
 			}
 		})

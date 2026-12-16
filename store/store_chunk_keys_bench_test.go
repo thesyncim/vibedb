@@ -7,23 +7,23 @@ import (
 
 func TestWriteBatchNoscanPosTableEdgeCases(t *testing.T) {
 	var db Database
-	c1, err := db.CreateCollection("c1", Options{})
+	c1, err := db.CreateTable("c1", Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2, err := db.CreateCollection("c2", Options{})
+	c2, err := db.CreateTable("c2", Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Exercise empty key, >16 distinct keys (posTable growth), overwrite with
 	// larger and smaller payloads, and delete of existing + absent keys.
-	err = UpdateCollections([]*Collection{c2, c1}, func(batch *DatabaseBatch) error {
-		b1, err := batch.Collection("c1")
+	err = UpdateTables([]*Table{c2, c1}, func(batch *DatabaseBatch) error {
+		b1, err := batch.Table("c1")
 		if err != nil {
 			return err
 		}
-		b2, err := batch.Collection("c2")
+		b2, err := batch.Table("c2")
 		if err != nil {
 			return err
 		}
@@ -68,9 +68,9 @@ func TestWriteBatchNoscanPosTableEdgeCases(t *testing.T) {
 		t.Fatalf("c2/x = (%q, %v)", got.Src, ok)
 	}
 
-	// Duplicate collection in targets must still fail cleanly without seen map.
-	if err := UpdateCollections([]*Collection{c1, c1}, func(*DatabaseBatch) error { return nil }); err == nil {
-		t.Fatal("expected duplicate collection error")
+	// Duplicate table in targets must still fail cleanly without seen map.
+	if err := UpdateTables([]*Table{c1, c1}, func(*DatabaseBatch) error { return nil }); err == nil {
+		t.Fatal("expected duplicate table error")
 	}
 }
 
@@ -122,7 +122,7 @@ func TestWriteBatchResetReuseDeduplicatesFirstKey(t *testing.T) {
 }
 
 func BenchmarkStoreChunkReplace(b *testing.B) {
-	c := &Collection{}
+	c := &Table{}
 	doc := []byte(`{"id":7,"name":"alice","score":42,"active":true}`)
 	for i := range MaxChunkDocuments {
 		if _, err := c.Put(fmt.Sprintf("user:%04d", i), doc); err != nil {
@@ -140,11 +140,11 @@ func BenchmarkStoreChunkReplace(b *testing.B) {
 
 func BenchmarkStoreDatabaseTxnBatch16(b *testing.B) {
 	var db Database
-	c1, err := db.CreateCollection("orders", Options{})
+	c1, err := db.CreateTable("orders", Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
-	c2, err := db.CreateCollection("audit", Options{})
+	c2, err := db.CreateTable("audit", Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -158,14 +158,14 @@ func BenchmarkStoreDatabaseTxnBatch16(b *testing.B) {
 	if _, err := c2.Put("last", []byte(`{"n":0}`)); err != nil {
 		b.Fatal(err)
 	}
-	targets := []*Collection{c1, c2}
+	targets := []*Table{c1, c2}
 	payload := []byte(`{"id":1,"v":1}`)
 	auditPayload := []byte(`{"n":1}`)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		err := UpdateCollections(targets, func(batch *DatabaseBatch) error {
-			b1, err := batch.Collection("orders")
+		err := UpdateTables(targets, func(batch *DatabaseBatch) error {
+			b1, err := batch.Table("orders")
 			if err != nil {
 				return err
 			}
@@ -174,7 +174,7 @@ func BenchmarkStoreDatabaseTxnBatch16(b *testing.B) {
 					return err
 				}
 			}
-			b2, err := batch.Collection("audit")
+			b2, err := batch.Table("audit")
 			if err != nil {
 				return err
 			}

@@ -230,7 +230,7 @@ func prepareRF3ManifestFromSpec(
 	manifest.WAL.MaxFileBytes, manifest.WAL.MaxRecordBytes = spec.Log.MaxFileBytes, spec.Log.MaxRecordBytes
 	manifest.WAL.MaxRecords, manifest.WAL.MaxEntries, manifest.WAL.MaxLiveBytes = spec.Log.MaxRecords, spec.Log.MaxEntries, spec.Log.MaxLiveBytes
 	manifest.Apply = prepareRF3Apply{MaxSessions: spec.Apply.MaxSessions, RetryWindow: spec.Apply.RetryWindow,
-		MaxCollections: spec.Apply.MaxCollections, MaxDocuments: spec.Apply.MaxDocuments, MaxBytes: spec.Apply.MaxBytes,
+		MaxTables: spec.Apply.MaxTables, MaxDocuments: spec.Apply.MaxDocuments, MaxBytes: spec.Apply.MaxBytes,
 		ShardKeys: append([]string(nil), spec.Apply.ShardKeys...), RequestLedgerCapacityBytes: spec.Apply.RequestLedgerCapacityBytes,
 		RequestLedgerCleanupReserveBytes: spec.Apply.RequestLedgerCleanupReserveBytes}
 	// Zero fixed-width wire fields represent an absent ledger profile. Encoding

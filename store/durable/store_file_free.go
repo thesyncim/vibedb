@@ -101,7 +101,7 @@ type freeLogCommit struct {
 // alternate superblock's generation, and everything the last session retired in
 // its final two commits comes back fenced rather than free — which is exactly
 // what it is.
-func (c *Collection) restoreFencedExtents(state *fileStoreState, before int) error {
+func (c *Table) restoreFencedExtents(state *fileStoreState, before int) error {
 	floor := c.effectiveRecoveryFloor(state.root.Generation)
 	fenced := c.freeReclaimed[:0]
 	kept := c.reusable[:before]
@@ -124,7 +124,7 @@ func (c *Collection) restoreFencedExtents(state *fileStoreState, before int) err
 // refreshReusable brings the in-memory free set up to date before a commit
 // begins: it replays the durable log once per open, then folds in whatever the
 // reclaimer can now prove no reader and no recovery root can still reach.
-func (c *Collection) refreshReusable(state *fileStoreState) error {
+func (c *Table) refreshReusable(state *fileStoreState) error {
 	return c.refreshReusableFor(
 		state, c.options.maxTransactionPages, c.freeFoldLimit,
 	)
@@ -134,7 +134,7 @@ func (c *Collection) refreshReusable(state *fileStoreState) error {
 // to begin. Point mutations neither reserve the batch retirement headroom nor
 // let reclamation dirty more free-image segments than their smaller fold can
 // rewrite.
-func (c *Collection) refreshReusableFor(
+func (c *Table) refreshReusableFor(
 	state *fileStoreState, transactionPages, foldLimit int,
 ) error {
 	if !c.freeLoaded {
@@ -299,7 +299,7 @@ func fileStoreFreeLogBounds(
 // batch matters for the same reason refreshReusable stopped declining batches
 // outright — this call is the only drain of the pending set, and a drain that
 // refuses to move anything is a drain that never resumes.
-func (c *Collection) trimBatchToFoldReserve(
+func (c *Table) trimBatchToFoldReserve(
 	batch []storeio.FreeExtent,
 	foldLimit int,
 ) ([]storeio.FreeExtent, error) {
@@ -342,7 +342,7 @@ func (c *Collection) trimBatchToFoldReserve(
 // it had not already touched; a free set that never re-merges fragments until
 // no single extent can serve a document page, at which point a store with
 // megabytes free grows the file anyway.
-func (c *Collection) mergeReusable(batch []storeio.FreeExtent) error {
+func (c *Table) mergeReusable(batch []storeio.FreeExtent) error {
 	head, count := len(c.reusable), len(batch)
 	if count > cap(c.reusable)-head || head+count > c.freeSetLimit {
 		return storeio.ErrRetiredExtentCapacity
@@ -438,7 +438,7 @@ func (c *Collection) mergeReusable(batch []storeio.FreeExtent) error {
 // appendFreePending records a change the durable log does not yet carry. The
 // list survives an aborted transaction, because refreshReusable's edits to the
 // in-memory set are not rolled back and would otherwise never reach disk.
-func (c *Collection) appendFreePending(delta storeio.FreeDelta) {
+func (c *Table) appendFreePending(delta storeio.FreeDelta) {
 	// Once a fold is required the list is dead weight: the fold rebuilds every
 	// segment straight from memory, so nothing accumulated here can still matter.
 	// Overflowing into a fold is also what keeps the list bounded across a run
@@ -461,7 +461,7 @@ func (c *Collection) appendFreePending(delta storeio.FreeDelta) {
 	c.freePending = append(c.freePending, delta)
 }
 
-func (c *Collection) syncFreeLogFor(
+func (c *Table) syncFreeLogFor(
 	tx *storeio.WriteTransaction, state *fileStoreState, foldLimit int,
 ) (freeLogCommit, error) {
 	// The fold planner retains ranges into c.reusable and uses
@@ -577,7 +577,7 @@ func (c *Collection) syncFreeLogFor(
 // forward from the old chain. c.reusable is already the complete authoritative
 // set; an incremental rebuild would only add a second, less direct way to be
 // wrong, and it is the disagreement between the two that corrupts.
-func (c *Collection) foldFreeLog(
+func (c *Table) foldFreeLog(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
 	liveCount, foldLimit int,
@@ -690,7 +690,7 @@ func (c *Collection) foldFreeLog(
 // Entries an in-flight transaction consumed whole are zeroed rather than removed
 // — finalizeReusable only compacts after Publish — and a zeroed entry has no
 // offset, so they are dropped here rather than encoded as an extent at zero.
-func (c *Collection) buildFoldImage(bounds storeio.FreeLogBounds) ([]storeio.FreeExtent, error) {
+func (c *Table) buildFoldImage(bounds storeio.FreeLogBounds) ([]storeio.FreeExtent, error) {
 	dirtyExtents := 0
 	for i, segment := range c.freeSegments {
 		if c.freeResident[i] || (!c.freeDirtyAll && !c.freeDirty[i]) {
@@ -761,7 +761,7 @@ func (c *Collection) buildFoldImage(bounds storeio.FreeLogBounds) ([]storeio.Fre
 //
 // It is bounded by the fold reserve, since that is what bounds how many segments
 // one fold rewrites, and the pages are read through the ordinary cache.
-func (c *Collection) loadDirtySegments(
+func (c *Table) loadDirtySegments(
 	dst []storeio.FreeExtent, bounds storeio.FreeLogBounds,
 ) ([]storeio.FreeExtent, error) {
 	c.freeReadBack = append(c.freeReadBack[:0], make([]bool, len(c.freeSegments))...)
@@ -852,11 +852,11 @@ type freeFoldSlot struct {
 // That is the property a B+tree could not have here, where an insert splits a
 // node, the split allocates a page, the allocation changes the free set, and
 // the changed free set may split again.
-func (c *Collection) planFreeFold(live []storeio.FreeExtent) (freeFoldPlan, error) {
+func (c *Table) planFreeFold(live []storeio.FreeExtent) (freeFoldPlan, error) {
 	return c.planFreeFoldFor(live, c.freeFoldLimit)
 }
 
-func (c *Collection) planFreeFoldFor(
+func (c *Table) planFreeFoldFor(
 	live []storeio.FreeExtent, foldLimit int,
 ) (freeFoldPlan, error) {
 	if cap(c.freeFoldRanges) == 0 || cap(c.freeFoldOrder) == 0 {
@@ -961,7 +961,7 @@ func (c *Collection) planFreeFoldFor(
 // loadDirtySegments read every clean nonresident segment. buildFoldImage also
 // re-adds reusable, fenced, and newly retired extents, so compaction cannot
 // silently omit space merely because the incremental plan had carried it.
-func (c *Collection) planFreeFoldWithRepack(
+func (c *Table) planFreeFoldWithRepack(
 	live []storeio.FreeExtent, bounds storeio.FreeLogBounds,
 	state *fileStoreState,
 ) (freeFoldPlan, []storeio.FreeExtent, error) {
@@ -970,7 +970,7 @@ func (c *Collection) planFreeFoldWithRepack(
 	)
 }
 
-func (c *Collection) planFreeFoldWithRepackFor(
+func (c *Table) planFreeFoldWithRepackFor(
 	live []storeio.FreeExtent, bounds storeio.FreeLogBounds,
 	state *fileStoreState,
 	foldLimit int,
@@ -994,7 +994,7 @@ func (c *Collection) planFreeFoldWithRepackFor(
 	return plan, live, err
 }
 
-func (c *Collection) freeFoldPageLimitFor(limit int) int {
+func (c *Table) freeFoldPageLimitFor(limit int) int {
 	if limit < storeio.FreeLogMaxFoldSegments {
 		return storeio.FreeLogMaxFoldSegments
 	}
@@ -1005,7 +1005,7 @@ func (c *Collection) freeFoldPageLimitFor(limit int) int {
 // segment i owns. The first segment also owns everything below its own first
 // offset and the last owns everything above, so the spans partition the set
 // however far it has drifted from the index.
-func (c *Collection) segmentSpan(set []storeio.FreeExtent, i int) (int, int) {
+func (c *Table) segmentSpan(set []storeio.FreeExtent, i int) (int, int) {
 	lo := 0
 	if i != 0 {
 		lo = freeLowerBound(set, c.freeSegments[i].FirstOffset)
@@ -1032,7 +1032,7 @@ func freeLowerBound(set []storeio.FreeExtent, offset uint64) int {
 	return lo
 }
 
-func (c *Collection) rebuildReusableIndex() error {
+func (c *Table) rebuildReusableIndex() error {
 	if c == nil ||
 		!c.freeExtentIndex.Rebuild(c.reusable, c.freeExtentMaxima) {
 		return fmt.Errorf("%w: reusable extent index capacity", storeio.ErrInvalidWrite)
@@ -1040,7 +1040,7 @@ func (c *Collection) rebuildReusableIndex() error {
 	return nil
 }
 
-func (c *Collection) resetFreeNonResident() {
+func (c *Table) resetFreeNonResident() {
 	c.freeNonResident = 0
 	for _, resident := range c.freeResident {
 		if !resident {
@@ -1049,11 +1049,11 @@ func (c *Collection) resetFreeNonResident() {
 	}
 }
 
-// fileReusablePromoter keeps the internal transaction hook off Collection's
+// fileReusablePromoter keeps the internal transaction hook off Table's
 // public method set without adding a wrapper allocation to each transaction.
-type fileReusablePromoter Collection
+type fileReusablePromoter Table
 
-func (c *Collection) reusableExtentPromoter() storeio.ReusableExtentPromoter {
+func (c *Table) reusableExtentPromoter() storeio.ReusableExtentPromoter {
 	if c == nil || c.freeNonResident == 0 {
 		return nil
 	}
@@ -1063,7 +1063,7 @@ func (c *Collection) reusableExtentPromoter() storeio.ReusableExtentPromoter {
 func (p *fileReusablePromoter) PromoteReusable(
 	want, beforeOffset uint64, edits []storeio.ReuseEdit,
 ) ([]storeio.FreeExtent, bool, error) {
-	return (*Collection)(p).promoteReusable(want, beforeOffset, edits)
+	return (*Table)(p).promoteReusable(want, beforeOffset, edits)
 }
 
 // promoteReusable lazily reads the earliest nonresident free-image segment
@@ -1072,7 +1072,7 @@ func (p *fileReusablePromoter) PromoteReusable(
 // authoritative copy, so the arena stays bounded and the segment can be
 // promoted again later. Dirty, partially fenced, and transaction-touched
 // segments are never evicted.
-func (c *Collection) promoteReusable(
+func (c *Table) promoteReusable(
 	want, beforeOffset uint64, edits []storeio.ReuseEdit,
 ) ([]storeio.FreeExtent, bool, error) {
 	if c == nil {
@@ -1125,7 +1125,7 @@ func (c *Collection) promoteReusable(
 	}
 }
 
-func (c *Collection) promoteFreeSegment(
+func (c *Table) promoteFreeSegment(
 	segmentRank int, edits []storeio.ReuseEdit,
 ) error {
 	if segmentRank < 0 || segmentRank >= len(c.freeSegments) ||
@@ -1236,7 +1236,7 @@ func (c *Collection) promoteFreeSegment(
 	return c.rebuildReusableIndex()
 }
 
-func (c *Collection) makeReusableRoom(
+func (c *Table) makeReusableRoom(
 	count int, edits []storeio.ReuseEdit,
 ) error {
 	if count < 0 || count > cap(c.reusable) {
@@ -1280,7 +1280,7 @@ func (c *Collection) makeReusableRoom(
 	return nil
 }
 
-func (c *Collection) freeSegmentProtected(
+func (c *Table) freeSegmentProtected(
 	segmentRank int, edits []storeio.ReuseEdit,
 ) bool {
 	for _, edit := range edits {
@@ -1294,7 +1294,7 @@ func (c *Collection) freeSegmentProtected(
 // writeFreeSegments allocates and encodes the segment pages the plan calls for,
 // and leaves c.freeNewSegments holding the complete published order: carried
 // descriptors unchanged, rewritten ones pointing at the pages just staged.
-func (c *Collection) writeFreeSegments(
+func (c *Table) writeFreeSegments(
 	tx *storeio.WriteTransaction, plan freeFoldPlan, live []storeio.FreeExtent,
 ) error {
 	pages := c.freeFoldPages[:0]
@@ -1352,7 +1352,7 @@ func (c *Collection) writeFreeSegments(
 // segments per index page — so rewriting all of it costs a small fraction of
 // rewriting the image, and stopping here avoids a third level whose only job
 // would be to make this rewrite partial too.
-func (c *Collection) writeFreeIndex(tx *storeio.WriteTransaction) (storeio.PageRef, error) {
+func (c *Table) writeFreeIndex(tx *storeio.WriteTransaction) (storeio.PageRef, error) {
 	segments := c.freeNewSegments
 	if len(segments) == 0 {
 		return storeio.PageRef{}, nil
@@ -1392,7 +1392,7 @@ func (c *Collection) writeFreeIndex(tx *storeio.WriteTransaction) (storeio.PageR
 // adds at most p records, and recomputing converges — a shape a tree cannot
 // have, because writing a tree may split it, splitting allocates, and
 // allocating changes the shape again.
-func (c *Collection) writeFreeDeltaChain(
+func (c *Table) writeFreeDeltaChain(
 	tx *storeio.WriteTransaction, prev, indexHead storeio.PageRef, editStart int, folded bool,
 	prefix []storeio.FreeDelta,
 ) (freeLogCommit, error) {
@@ -1488,7 +1488,7 @@ func (c *Collection) writeFreeDeltaChain(
 // Nothing else distinguishes them, and nothing else needs to — an extent is free
 // space from the instant the commit that retires it publishes, and the only
 // question is who may take it.
-func (c *Collection) appendRetirementDeltas(dst []storeio.FreeDelta) []storeio.FreeDelta {
+func (c *Table) appendRetirementDeltas(dst []storeio.FreeDelta) []storeio.FreeDelta {
 	for _, extent := range c.retireScratch {
 		dst = append(dst, storeio.FreeDelta{Op: storeio.FreeOpSet, Extent: extent})
 	}
@@ -1499,7 +1499,7 @@ func (c *Collection) appendRetirementDeltas(dst []storeio.FreeDelta) []storeio.F
 // to describe it. A retirement recorded in the chain but not marked would be
 // dropped by the next fold, which truncates the chain and rebuilds only the
 // segments it believes changed.
-func (c *Collection) markRetirementsDirty() {
+func (c *Table) markRetirementsDirty() {
 	for _, extent := range c.retireScratch {
 		c.markFreeDirty(extent.Offset)
 	}
@@ -1508,7 +1508,7 @@ func (c *Collection) markRetirementsDirty() {
 // appendFreeAllocationDeltas records what this transaction took from the free
 // set. edits before start are already reflected in a base image written during
 // this same commit and must not be restated.
-func (c *Collection) appendFreeAllocationDeltas(
+func (c *Table) appendFreeAllocationDeltas(
 	dst []storeio.FreeDelta, edits []storeio.ReuseEdit, start int,
 ) ([]storeio.FreeDelta, error) {
 	if start >= len(edits) {
@@ -1579,7 +1579,7 @@ func (c *Collection) appendFreeAllocationDeltas(
 // Retiring at the outgoing generation fences these pages exactly as state roots
 // are fenced: they stay reserved until neither an active reader nor the
 // alternate superblock can still name the generation that referenced them.
-func (c *Collection) retireFreeLogPages(state *fileStoreState, folded bool) error {
+func (c *Table) retireFreeLogPages(state *fileStoreState, folded bool) error {
 	if !folded {
 		return nil
 	}
@@ -1597,7 +1597,7 @@ func (c *Collection) retireFreeLogPages(state *fileStoreState, folded bool) erro
 	return c.retireDirtyFreeSegments(state)
 }
 
-func (c *Collection) appendFreeLogRetirement(
+func (c *Table) appendFreeLogRetirement(
 	state *fileStoreState, ref storeio.PageRef,
 ) error {
 	if state == nil {
@@ -1619,7 +1619,7 @@ func (c *Collection) appendFreeLogRetirement(
 // restating the index and delta pages already appended by retireFreeLogPages.
 // The repack fallback calls it a second time after setting dirty-all so every
 // formerly carried segment page is retired exactly once.
-func (c *Collection) retireDirtyFreeSegments(state *fileStoreState) error {
+func (c *Table) retireDirtyFreeSegments(state *fileStoreState) error {
 	if len(c.freeRetired) != len(c.freeSegments) {
 		return storeio.ErrInvalidWrite
 	}
@@ -1646,7 +1646,7 @@ func (c *Collection) retireDirtyFreeSegments(state *fileStoreState) error {
 
 // commitFreeLog adopts a published commit's chain and drops the diff it carried
 // to disk. Nothing here may run before Publish returns.
-func (c *Collection) commitFreeLog(commit freeLogCommit) {
+func (c *Table) commitFreeLog(commit freeLogCommit) {
 	if !commit.changed {
 		return
 	}
@@ -1683,7 +1683,7 @@ func (c *Collection) commitFreeLog(commit freeLogCommit) {
 // fold is published. Reading the page back restores them exactly as a replay
 // at open does: allocatable ones into c.reusable, and ones still fenced by
 // their retired generation into the reclaimer.
-func (c *Collection) releaseNonResidentHolders() {
+func (c *Table) releaseNonResidentHolders() {
 	ranges := c.freeNonResidentRanges[:0]
 	for i, segment := range c.freeSegments {
 		if i < len(c.freeResident) && c.freeResident[i] {
@@ -1733,7 +1733,7 @@ func (c *Collection) releaseNonResidentHolders() {
 // Those allocations postdate the page and are recorded nowhere else in
 // memory; a page read without them would advertise as free the pages that
 // fold wrote.
-func (c *Collection) overlayFreeFoldEdits(
+func (c *Table) overlayFreeFoldEdits(
 	extents []storeio.FreeExtent, rank int,
 ) ([]storeio.FreeExtent, error) {
 	for _, edit := range c.freeFoldEdits {
@@ -1775,7 +1775,7 @@ func (c *Collection) overlayFreeFoldEdits(
 
 // resetFreeDirty declares every published segment to match the in-memory set,
 // which is true exactly after a fold has written the ones that did not.
-func (c *Collection) resetFreeDirty() {
+func (c *Table) resetFreeDirty() {
 	c.freeDirty = append(c.freeDirty[:0], make([]bool, len(c.freeSegments))...)
 	c.freeNamed = append(c.freeNamed[:0], make([]bool, len(c.freeSegments))...)
 	c.freeDirtyCount = 0
@@ -1797,7 +1797,7 @@ func (c *Collection) resetFreeDirty() {
 // owns everything above, so every offset in the file has exactly one owner
 // however far the free set has drifted from the index. Routing a change to one
 // owner is what lets a fold rewrite one segment instead of all of them.
-func (c *Collection) segmentOfFreeOffset(offset uint64) int {
+func (c *Table) segmentOfFreeOffset(offset uint64) int {
 	if len(c.freeSegments) == 0 {
 		return -1
 	}
@@ -1821,7 +1821,7 @@ func (c *Collection) segmentOfFreeOffset(offset uint64) int {
 // having changed costs one page rewrite at the next fold, while a segment that
 // changed without being marked is published stale, and a stale segment
 // advertises space a live page occupies.
-func (c *Collection) markFreeDirty(offset uint64) {
+func (c *Table) markFreeDirty(offset uint64) {
 	index := c.segmentOfFreeOffset(offset)
 	if index >= 0 && index < len(c.freeNamed) {
 		c.freeNamed[index] = true
@@ -1843,7 +1843,7 @@ func (c *Collection) markFreeDirty(offset uint64) {
 // this commit's deltas would build: the published extents of every segment
 // the chain names, and one possible insertion per chain record. Spilled delta
 // pages are counted full.
-func (c *Collection) freeReplayDemand() int {
+func (c *Table) freeReplayDemand() int {
 	// Name segments from the records themselves, so the bound cannot depend
 	// on every producer of a delta having marked its segment.
 	for _, delta := range c.freeDeltas {
@@ -1863,7 +1863,7 @@ func (c *Collection) freeReplayDemand() int {
 }
 
 // freeDirtySegments reports how many segments the next fold would rewrite.
-func (c *Collection) freeDirtySegments() int {
+func (c *Table) freeDirtySegments() int {
 	if c.freeDirtyAll {
 		return max(1, freeLogPageCount(len(c.reusable), c.freeImagePerPage))
 	}
@@ -1873,7 +1873,7 @@ func (c *Collection) freeDirtySegments() int {
 // finalizeReusable drops the entries this commit consumed whole. Their removal
 // is already on disk as a delete record, so the in-memory set and the durable
 // set agree again the moment this returns.
-func (c *Collection) finalizeReusable() {
+func (c *Table) finalizeReusable() {
 	out := c.reusable[:0]
 	for _, extent := range c.reusable {
 		if extent.Length != 0 {
@@ -1891,7 +1891,7 @@ func (c *Collection) finalizeReusable() {
 	}
 }
 
-func (c *Collection) liveReusable() int {
+func (c *Table) liveReusable() int {
 	live := 0
 	for _, extent := range c.reusable {
 		if extent.Length != 0 {
@@ -1915,7 +1915,7 @@ func (c *Collection) liveReusable() int {
 // and paid a large write when it did. The fold write is now bounded by the fold
 // reserve however large the free set is, so the threshold no longer grows with
 // the store and a terabyte store folds as cheaply as a megabyte one.
-func (c *Collection) freeFoldThreshold() int {
+func (c *Table) freeFoldThreshold() int {
 	return min(storeio.FreeLogMaxChainPages,
 		max(freeLogMinFoldChain, c.freeDirtySegments()+len(c.freeIndexPages)))
 }

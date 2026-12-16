@@ -21,13 +21,13 @@ const (
 
 	// A cold point update can activate the committer's fixed descriptor arena
 	// and perform one bounded compact-leaf topology conversion. Keep that honest
-	// one-time cost bounded independently of collection cardinality, while also
+	// one-time cost bounded independently of table cardinality, while also
 	// bounding the smaller per-apply command/session bookkeeping in benchmarks.
 	applyComplexityColdAllocBytes = 20 << 20
 	applyComplexityAllocBytes     = 64 << 10
 	applyComplexityColdAllocs     = 1_024
 	applyComplexityAllocs         = 256
-	// One cold structural cut must remain within the collection's compact,
+	// One cold structural cut must remain within the table's compact,
 	// mixed-extent checkpoint reservation. The former fixed-MaxPageSize address
 	// gap added roughly 358 MiB here without storing those bytes.
 	applyComplexityColdFileEndBytes = 64 << 20
@@ -100,7 +100,7 @@ type applyComplexityStats struct {
 	durable   uint64
 }
 
-func captureApplyComplexityStats(collection *durable.Collection) applyComplexityStats {
+func captureApplyComplexityStats(collection *durable.Table) applyComplexityStats {
 	stats := collection.Stats()
 	return applyComplexityStats{
 		fullScans: stats.SnapshotFullScanCalls,
@@ -119,8 +119,8 @@ func captureApplyComplexityStats(collection *durable.Collection) applyComplexity
 type applyComplexityFixture struct {
 	machine       *Machine
 	binding       Binding
-	system        *durable.Collection
-	user          *durable.Collection
+	system        *durable.Table
+	user          *durable.Table
 	systemPath    string
 	userPath      string
 	txnLogPath    string
@@ -168,12 +168,12 @@ func newApplyComplexityFixture(t testing.TB, rows int) *applyComplexityFixture {
 	if rows == applyComplexityTenMillionRows {
 		runtime.GC()
 	}
-	userCollection, err := durable.Open(userFile, options)
+	userTable, err := durable.Open(userFile, options)
 	if err != nil {
 		t.Fatalf("open bulk user collection: %v", err)
 	}
-	t.Cleanup(func() { _ = userCollection.Close() })
-	user := targetOf(userCollection)
+	t.Cleanup(func() { _ = userTable.Close() })
+	user := targetOf(userTable)
 	user.Validator = validator
 	user.ObserveMutationAttempt = observer.observe
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -189,7 +189,7 @@ func newApplyComplexityFixture(t testing.TB, rows int) *applyComplexityFixture {
 	const importedApplied = uint64(2)
 	machine, base, manifest, err := InitializeStagedSnapshot(
 		binding, bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log,
+		UserTable{Name: "docs", Target: user}, log,
 		stagedSnapshotMachineOptions(t, dir, user),
 		StagedSnapshotCut{
 			Applied: importedApplied, Term: 2,
@@ -208,7 +208,7 @@ func newApplyComplexityFixture(t testing.TB, rows int) *applyComplexityFixture {
 	}
 	_, _, epoch := applySessionOpen(t, machine, importedApplied+1, commandValue(binding, 1))
 	openDuration := time.Since(openStarted)
-	if !system.Collection.HasSynchronousDurability() || !userCollection.HasSynchronousDurability() {
+	if !system.Table.HasSynchronousDurability() || !userTable.HasSynchronousDurability() {
 		t.Fatal("cardinality fixture is not synchronously durable")
 	}
 	validator.arm()
@@ -216,7 +216,7 @@ func newApplyComplexityFixture(t testing.TB, rows int) *applyComplexityFixture {
 	targetRow := 0
 	return &applyComplexityFixture{
 		machine: machine, binding: binding,
-		system: system.Collection, user: userCollection,
+		system: system.Table, user: userTable,
 		systemPath: systemPath, userPath: userPath,
 		targetKey: []byte(applyComplexityRowKey(targetRow)),
 		validator: validator, observer: observer,
@@ -632,11 +632,11 @@ func (r applyComplexityResult) marshalEvidence() ([]byte, error) {
 		ApplyAllocation: applyComplexityEvidenceAllocation{
 			Bytes: r.applyAllocBytes, Objects: r.applyAllocations,
 		},
-		Before: applyComplexityEvidenceCollections{
+		Before: applyComplexityEvidenceTables{
 			System: evidenceApplyComplexityStats(r.systemBefore),
 			User:   evidenceApplyComplexityStats(r.userBefore),
 		},
-		After: applyComplexityEvidenceCollections{
+		After: applyComplexityEvidenceTables{
 			System: evidenceApplyComplexityStats(r.systemAfter),
 			User:   evidenceApplyComplexityStats(r.userAfter),
 		},
@@ -661,27 +661,27 @@ func (r applyComplexityResult) marshalEvidence() ([]byte, error) {
 }
 
 type applyComplexityEvidence struct {
-	Schema          string                             `json:"schema"`
-	Version         uint16                             `json:"version"`
-	TestName        string                             `json:"test_name"`
-	Rows            uint64                             `json:"rows"`
-	Pass            bool                               `json:"pass"`
-	Durability      applyComplexityEvidenceDurability  `json:"durability"`
-	CacheBytes      applyComplexityEvidencePair        `json:"cache_bytes"`
-	Corpus          applyComplexityEvidenceCorpus      `json:"corpus"`
-	FileBytes       applyComplexityEvidenceFileBytes   `json:"file_bytes"`
-	DurationNS      applyComplexityEvidenceDuration    `json:"duration_ns"`
-	ApplyAllocation applyComplexityEvidenceAllocation  `json:"apply_allocation"`
-	Before          applyComplexityEvidenceCollections `json:"before"`
-	After           applyComplexityEvidenceCollections `json:"after"`
-	Validator       applyComplexityEvidenceValidator   `json:"validator"`
-	Observer        applyComplexityEvidenceObserver    `json:"observer"`
-	Applied         uint64                             `json:"applied"`
-	DigestBefore    string                             `json:"digest_before"`
-	DigestAfter     string                             `json:"digest_after"`
-	DigestChanged   bool                               `json:"digest_changed"`
-	RowCountBefore  uint64                             `json:"row_count_before"`
-	RowCountAfter   uint64                             `json:"row_count_after"`
+	Schema          string                            `json:"schema"`
+	Version         uint16                            `json:"version"`
+	TestName        string                            `json:"test_name"`
+	Rows            uint64                            `json:"rows"`
+	Pass            bool                              `json:"pass"`
+	Durability      applyComplexityEvidenceDurability `json:"durability"`
+	CacheBytes      applyComplexityEvidencePair       `json:"cache_bytes"`
+	Corpus          applyComplexityEvidenceCorpus     `json:"corpus"`
+	FileBytes       applyComplexityEvidenceFileBytes  `json:"file_bytes"`
+	DurationNS      applyComplexityEvidenceDuration   `json:"duration_ns"`
+	ApplyAllocation applyComplexityEvidenceAllocation `json:"apply_allocation"`
+	Before          applyComplexityEvidenceTables     `json:"before"`
+	After           applyComplexityEvidenceTables     `json:"after"`
+	Validator       applyComplexityEvidenceValidator  `json:"validator"`
+	Observer        applyComplexityEvidenceObserver   `json:"observer"`
+	Applied         uint64                            `json:"applied"`
+	DigestBefore    string                            `json:"digest_before"`
+	DigestAfter     string                            `json:"digest_after"`
+	DigestChanged   bool                              `json:"digest_changed"`
+	RowCountBefore  uint64                            `json:"row_count_before"`
+	RowCountAfter   uint64                            `json:"row_count_after"`
 }
 
 type applyComplexityEvidenceDurability struct {
@@ -717,7 +717,7 @@ type applyComplexityEvidenceAllocation struct {
 	Objects uint64 `json:"objects"`
 }
 
-type applyComplexityEvidenceCollections struct {
+type applyComplexityEvidenceTables struct {
 	System applyComplexityEvidenceStats `json:"system"`
 	User   applyComplexityEvidenceStats `json:"user"`
 }

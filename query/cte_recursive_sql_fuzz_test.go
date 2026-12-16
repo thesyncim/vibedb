@@ -18,7 +18,7 @@ func assertRecursiveSQLGraphDifferential(
 	var exec Exec
 	got := runRecursiveSQLGraph(
 		tb, statement, &exec,
-		FromDatabase(snapshot, statement.Collection()), start,
+		FromDatabase(snapshot, statement.Table()), start,
 	)
 	want := recursiveStatementGraphOracle(start, edges)
 	sort.Ints(want)
@@ -74,7 +74,7 @@ func assertRecursiveSQLDependencyDifferential(
 	var execution Exec
 	got := recursiveSQLIntRows(
 		tb, statement, &execution,
-		FromDatabase(snapshot, statement.Collection()),
+		FromDatabase(snapshot, statement.Table()),
 		[]any{true, int64(start), int64(7)},
 	)
 	want := recursiveStatementGraphOracle(start, edges)

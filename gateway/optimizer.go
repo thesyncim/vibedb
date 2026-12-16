@@ -653,7 +653,7 @@ func optimizeCoordinatorJoinPlan(
 	n := len(stmt.From)
 	rels := make([]queryplanner.JoinRelationSpec, n)
 	for i, ref := range stmt.From {
-		if ref.Kind != bootstrap.RelationCollection || ref.Name == "" {
+		if ref.Kind != bootstrap.RelationTable || ref.Name == "" {
 			return queryplanner.JoinTreePlan{}, false
 		}
 		spec := queryplanner.JoinRelationSpec{

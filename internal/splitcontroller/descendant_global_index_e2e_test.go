@@ -36,12 +36,12 @@ type e2eShard struct {
 	dir           string
 	binding       replicatedstate.Binding
 	bootstrap     *pb.Snapshot
-	system        *durable.Collection
-	relations     []*durable.Collection
+	system        *durable.Table
+	relations     []*durable.Table
 	relationNames []string
 	indexProfile  *replicatedstate.GlobalIndexProfile
 	placement     distribution.KeyRange
-	capture       *durable.Collection
+	capture       *durable.Table
 	txnLog        *durable.TxnLog
 	files         []*os.File
 	machine       *replicatedstate.Machine
@@ -176,7 +176,7 @@ func (v e2eGlobalIndexValidator) GlobalIndexPlacementRange() distribution.KeyRan
 	return v.owned
 }
 
-func e2eOpenCollection(t testing.TB, dir, name string, opts durable.Options, create bool) (*durable.Collection, *os.File) {
+func e2eOpenTable(t testing.TB, dir, name string, opts durable.Options, create bool) (*durable.Table, *os.File) {
 	t.Helper()
 	path := filepath.Join(dir, name+".vdb")
 	flags := os.O_RDWR
@@ -187,7 +187,7 @@ func e2eOpenCollection(t testing.TB, dir, name string, opts durable.Options, cre
 	if err != nil {
 		t.Fatalf("open %s: %v", name, err)
 	}
-	var col *durable.Collection
+	var col *durable.Table
 	if create {
 		col, err = durable.Create(file, opts)
 	} else {
@@ -221,7 +221,7 @@ func e2eBootstrapSnapshot() *pb.Snapshot {
 	}
 }
 
-func e2eRelationTarget(col *durable.Collection, opaque bool, idxVal *e2eGlobalIndexValidator) replicatedstate.CollectionTarget {
+func e2eRelationTarget(col *durable.Table, opaque bool, idxVal *e2eGlobalIndexValidator) replicatedstate.TableTarget {
 	validation := replicatedstate.ValidationDeterministicMutation
 	var digest [32]byte
 	var validator replicatedstate.MutationValidator
@@ -238,9 +238,9 @@ func e2eRelationTarget(col *durable.Collection, opaque bool, idxVal *e2eGlobalIn
 		digest = sha256.Sum256([]byte("splitcontroller-e2e-base"))
 		validator = e2eBaseValidator{prog: prog}
 	}
-	return replicatedstate.CollectionTarget{
-		Collection: col, Validation: validation, ValidationDigest: digest, Validator: validator,
-		Limits: replicatedstate.CollectionLimits{
+	return replicatedstate.TableTarget{
+		Table: col, Validation: validation, ValidationDigest: digest, Validator: validator,
+		Limits: replicatedstate.TableLimits{
 			MaxKeyBytes:          col.MaxKeyBytes(),
 			MaxDocumentBytes:     col.MaxDocumentBytes(),
 			MaxDistinctMutations: col.MaxBatchDocuments(),
@@ -256,7 +256,7 @@ func (s *e2eShard) makeCaptureFactory() func(replicatedstate.SplitCaptureActivat
 		if err != nil {
 			return nil, err
 		}
-		return rangesplit.NewSourceCapture(partitioner, replicatedstate.TransitionCaptureCollectionName, s.capture)
+		return rangesplit.NewSourceCapture(partitioner, replicatedstate.TransitionCaptureTableName, s.capture)
 	}
 }
 
@@ -314,19 +314,19 @@ func newE2EShard(
 	}
 	t.Cleanup(s.closeAll)
 
-	sysCol, sysF := e2eOpenCollection(t, dir, "system", durable.Options{OpaqueValues: true}, true)
-	baseCol, baseF := e2eOpenCollection(t, dir, "docs", durable.Options{
+	sysCol, sysF := e2eOpenTable(t, dir, "system", durable.Options{OpaqueValues: true}, true)
+	baseCol, baseF := e2eOpenTable(t, dir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	capCol, capF := e2eOpenCollection(t, dir, replicatedstate.TransitionCaptureCollectionName, e2eCaptureOptions(), true)
+	capCol, capF := e2eOpenTable(t, dir, replicatedstate.TransitionCaptureTableName, e2eCaptureOptions(), true)
 	s.system = sysCol
 	s.capture = capCol
-	s.relations = []*durable.Collection{baseCol}
+	s.relations = []*durable.Table{baseCol}
 	s.relationNames = []string{"docs"}
 	s.files = []*os.File{sysF, baseF, capF}
 
 	if indexProfile != nil {
-		idxCol, idxF := e2eOpenCollection(t, dir, "docs_idx_email", durable.Options{
+		idxCol, idxF := e2eOpenTable(t, dir, "docs_idx_email", durable.Options{
 			MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 		}, true)
 		s.relations = append(s.relations, idxCol)
@@ -360,13 +360,13 @@ func newE2EShard(
 		MaxSessions: 128,
 		RetryWindow: 8,
 		TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-			Name: replicatedstate.TransitionCaptureCollectionName, Collection: capCol,
+			Name: replicatedstate.TransitionCaptureTableName, Table: capCol,
 		},
 		TransitionCaptureFactory: s.makeCaptureFactory(),
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2 + len(s.relations),
-			MaxDocuments:   maxDocs,
-			MaxBytes:       64 << 20,
+			MaxTables:    2 + len(s.relations),
+			MaxDocuments: maxDocs,
+			MaxBytes:     64 << 20,
 		},
 	}
 
@@ -389,7 +389,7 @@ func (s *e2eShard) openMachine(t testing.TB, isInitial bool) *replicatedstate.Ma
 	if len(s.relations) == 1 {
 		m, err := replicatedstate.Open(
 			s.binding, s.bootstrap, sysTarget,
-			replicatedstate.UserCollection{Name: "docs", Target: e2eRelationTarget(s.relations[0], false, nil)},
+			replicatedstate.UserTable{Name: "docs", Target: e2eRelationTarget(s.relations[0], false, nil)},
 			s.txnLog, s.machineOpts,
 		)
 		if err != nil {
@@ -398,7 +398,7 @@ func (s *e2eShard) openMachine(t testing.TB, isInitial bool) *replicatedstate.Ma
 		return m
 	}
 	idxVal := &e2eGlobalIndexValidator{profile: *s.indexProfile, owned: s.placement}
-	bundle := []replicatedstate.RelationCollection{
+	bundle := []replicatedstate.RelationTable{
 		{
 			Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs",
 			Target: e2eRelationTarget(s.relations[0], false, nil),
@@ -431,8 +431,8 @@ func (s *e2eShard) crashAndReopen(t testing.TB) {
 	}
 	sysF := openFile("system")
 	baseF := openFile("docs")
-	capF := openFile(replicatedstate.TransitionCaptureCollectionName)
-	opens := []durable.TransactionCollectionOpen{
+	capF := openFile(replicatedstate.TransitionCaptureTableName)
+	opens := []durable.TransactionTableOpen{
 		{File: sysF, Options: durable.Options{OpaqueValues: true}},
 		{File: baseF, Options: durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10}},
 		{File: capF, Options: e2eCaptureOptions()},
@@ -440,20 +440,20 @@ func (s *e2eShard) crashAndReopen(t testing.TB) {
 	files := []*os.File{sysF, baseF, capF}
 	if s.indexProfile != nil {
 		idxF := openFile("docs_idx_email")
-		opens = append(opens, durable.TransactionCollectionOpen{
+		opens = append(opens, durable.TransactionTableOpen{
 			File: idxF, Options: durable.Options{MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10},
 		})
 		files = append(files, idxF)
 	}
-	cols, txnLog, err := durable.OpenCollectionsWithTransactions(s.dir, durable.TxnLogOptions{}, opens)
+	cols, txnLog, err := durable.OpenTablesWithTransactions(s.dir, durable.TxnLogOptions{}, opens)
 	if err != nil {
 		for _, f := range files {
 			_ = f.Close()
 		}
-		t.Fatalf("OpenCollectionsWithTransactions: %v", err)
+		t.Fatalf("OpenTablesWithTransactions: %v", err)
 	}
 	s.system = cols[0]
-	s.relations = []*durable.Collection{cols[1]}
+	s.relations = []*durable.Table{cols[1]}
 	s.capture = cols[2]
 	if s.indexProfile != nil {
 		s.relations = append(s.relations, cols[3])
@@ -461,7 +461,7 @@ func (s *e2eShard) crashAndReopen(t testing.TB) {
 	s.files = files
 	s.txnLog = txnLog
 	s.machineOpts.TransitionCaptureTarget = replicatedstate.TransitionCaptureTarget{
-		Name: replicatedstate.TransitionCaptureCollectionName, Collection: s.capture,
+		Name: replicatedstate.TransitionCaptureTableName, Table: s.capture,
 	}
 	s.machineOpts.TransitionCaptureFactory = s.makeCaptureFactory()
 	s.machine = s.openMachine(t, false)
@@ -1192,7 +1192,7 @@ func runFullControllerSplit(
 				MaxSessions:      128, RetryWindow: 8,
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					ShardKeys: []string{"/id"},
-					Range:    rightIdent.Range,
+					Range:     rightIdent.Range,
 				},
 			},
 			CertificateDigest: sha256.Sum256([]byte("e2e-cert")),
@@ -1227,16 +1227,16 @@ func runFullControllerSplit(
 	}
 
 	childDir := t.TempDir()
-	childSys, childSysF := e2eOpenCollection(t, childDir, "system", durable.Options{OpaqueValues: true}, true)
-	childBase, childBaseF := e2eOpenCollection(t, childDir, "docs", durable.Options{
+	childSys, childSysF := e2eOpenTable(t, childDir, "system", durable.Options{OpaqueValues: true}, true)
+	childBase, childBaseF := e2eOpenTable(t, childDir, "docs", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 	}, true)
-	childCap, childCapF := e2eOpenCollection(t, childDir, replicatedstate.TransitionCaptureCollectionName, e2eCaptureOptions(), true)
+	childCap, childCapF := e2eOpenTable(t, childDir, replicatedstate.TransitionCaptureTableName, e2eCaptureOptions(), true)
 	childFiles := []*os.File{childSysF, childBaseF, childCapF}
-	childCols := []*durable.Collection{childBase}
+	childCols := []*durable.Table{childBase}
 	childRelNames := []string{"docs"}
 	if source.indexProfile != nil {
-		childIdx, childIdxF := e2eOpenCollection(t, childDir, "docs_idx_email", durable.Options{
+		childIdx, childIdxF := e2eOpenTable(t, childDir, "docs_idx_email", durable.Options{
 			MaxDocumentBytes: 4096, MaxBatchDocuments: 64, MaxBatchBytes: 256 << 10,
 		}, true)
 		childCols = append(childCols, childIdx)
@@ -1466,11 +1466,11 @@ func runFullControllerSplit(
 			childShard.machineOpts = replicatedstate.Options{
 				MaxSessions: 128, RetryWindow: 8,
 				TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-					Name: replicatedstate.TransitionCaptureCollectionName, Collection: childCap,
+					Name: replicatedstate.TransitionCaptureTableName, Table: childCap,
 				},
 				TransitionCaptureFactory: childShard.makeCaptureFactory(),
 				TxnLimits: durable.TxnLimits{
-					MaxCollections: 2 + len(childCols), MaxDocuments: maxDocs, MaxBytes: 64 << 20,
+					MaxTables: 2 + len(childCols), MaxDocuments: maxDocs, MaxBytes: 64 << 20,
 				},
 			}
 			stageRaw, err := rangesplit.AppendChildStageCursor(nil, obs.Stages[1])
@@ -1489,7 +1489,7 @@ func runFullControllerSplit(
 					Binding:         childBinding,
 					StaticBootstrap: childShard.bootstrap,
 					System:          e2eRelationTarget(childSys, true, nil),
-					User:            replicatedstate.UserCollection{Name: "docs", Target: e2eRelationTarget(childBase, false, nil)},
+					User:            replicatedstate.UserTable{Name: "docs", Target: e2eRelationTarget(childBase, false, nil)},
 					TxnLog:          childTxn,
 					MachineOptions:  childShard.machineOpts,
 				})
@@ -1499,7 +1499,7 @@ func runFullControllerSplit(
 					Binding:         childBinding,
 					StaticBootstrap: childShard.bootstrap,
 					System:          e2eRelationTarget(childSys, true, nil),
-					Relations: []replicatedstate.RelationCollection{
+					Relations: []replicatedstate.RelationTable{
 						{Relation: 1, Kind: replicatedstate.RelationJSON, Name: "docs", Target: e2eRelationTarget(childBase, false, nil)},
 						{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Name: "docs_idx_email", GlobalIndex: *source.indexProfile, Target: e2eRelationTarget(childCols[1], false, idxVal)},
 					},
@@ -1943,10 +1943,10 @@ func TestControllerGlobalIndexSplitEndToEnd(t *testing.T) {
 	}
 	indexProfiles := []rangesplit.RelationProfile{
 		{
-			Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs",
+			Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs",
 		},
 		{
-			Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_email",
+			Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_email",
 			GlobalIndex: idxProfile,
 		},
 	}
@@ -2164,8 +2164,8 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		},
 	}
 	indexProfiles := []rangesplit.RelationProfile{
-		{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs"},
-		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "docs_idx_email", GlobalIndex: idxProfile},
+		{Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs"},
+		{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "docs_idx_email", GlobalIndex: idxProfile},
 	}
 
 	prog, err := distribution.CompileDocumentPointProgram([]string{"/id"}, e2eBucketBits)

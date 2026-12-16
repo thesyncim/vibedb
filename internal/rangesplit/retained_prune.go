@@ -114,7 +114,7 @@ func (i *RetainedPruneKeyIterator) Relation() replication.RelationID {
 }
 
 // RetainedPruner plans bounded replicated deletes and confirms their exact
-// atomically captured transitions. It never mutates the user collection
+// atomically captured transitions. It never mutates the user table
 // directly, so every intermediate source data-chain digest remains reopen-safe.
 // Concurrent published writes are advanced one captured entry per call and are
 // accepted only when every changed row remains inside its retained child.

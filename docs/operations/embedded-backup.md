@@ -28,7 +28,7 @@ Stop writers before copying files. For a live cluster use the
 )
 ```
 
-Expect exit code zero, a successful result for every collection and
+Expect exit code zero, a successful result for every table and
 `findings=0`. Investigate unexpected files. Record the writer commit and
 the verification output alongside the backup.
 

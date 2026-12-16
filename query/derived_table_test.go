@@ -90,7 +90,7 @@ func TestSQLDerivedTableExecutesAsRelation(t *testing.T) {
 			}
 			defer stmt.Release()
 			got := runStatement(
-				t, stmt, FromDatabase(catalog, stmt.Collection()), test.args...,
+				t, stmt, FromDatabase(catalog, stmt.Table()), test.args...,
 			)
 			lines := strings.SplitN(got, "\n", 2)
 			if len(lines) != 2 {
@@ -147,7 +147,7 @@ func TestSQLDerivedTableDuplicateColumnsSurviveWildcard(t *testing.T) {
 	}
 	var exec Exec
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +173,7 @@ func TestSQLDerivedTableSharesIntermediateBudgetAcrossDepth(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	exec.Options.IntermediateBytes = 1
-	_, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), nil)
+	_, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), nil)
 	var budgetErr *IntermediateBudgetError
 	if !errors.As(err, &budgetErr) || !errors.Is(err, ErrIntermediateBudget) {
 		t.Fatalf("RunInto error = %#v, want intermediate budget", err)
@@ -185,7 +185,7 @@ func TestSQLDerivedTableSharesIntermediateBudgetAcrossDepth(t *testing.T) {
 
 func TestSQLDerivedTablePreservesExactJSONCells(t *testing.T) {
 	var database store.Database
-	docs, err := database.CreateCollection("docs", store.Options{})
+	docs, err := database.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestSQLDerivedTablePreservesExactJSONCells(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(database.Snapshot(), stmt.Collection()), nil,
+		&exec, FromDatabase(database.Snapshot(), stmt.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ func TestSQLDerivedTableWarmExecutionIsAllocationFree(t *testing.T) {
 	args := []any{"pro", "missing"}
 	run := func() {
 		cursor, err := stmt.RunInto(
-			&exec, FromDatabase(catalog, stmt.Collection()), args,
+			&exec, FromDatabase(catalog, stmt.Table()), args,
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -289,7 +289,7 @@ func TestSQLDerivedTableIntermediateOutputIgnoresFinalResultLimits(t *testing.T)
 			var exec Exec
 			exec.Options = test.options
 			cursor, err := stmt.RunInto(
-				&exec, FromDatabase(catalog, stmt.Collection()), nil,
+				&exec, FromDatabase(catalog, stmt.Table()), nil,
 			)
 			if err != nil {
 				t.Fatalf("RunInto: %v", err)
@@ -312,14 +312,14 @@ func TestSQLDerivedTableInvalidIntermediateOptionInvalidatesPriorResult(t *testi
 	defer stmt.Release()
 	var exec Exec
 	stale, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	exec.Options.IntermediateBytes = -2
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	); err == nil {
 		t.Fatal("invalid IntermediateBytes succeeded")
 	}
@@ -332,7 +332,7 @@ func TestSQLDerivedTableInvalidIntermediateOptionInvalidatesPriorResult(t *testi
 
 func TestSQLDerivedTableLargePayloadWarmExecutionIsAllocationFree(t *testing.T) {
 	var database store.Database
-	docs, err := database.CreateCollection("docs", store.Options{})
+	docs, err := database.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestSQLDerivedTableLargePayloadWarmExecutionIsAllocationFree(t *testing.T) 
 	defer stmt.Release()
 	var exec Exec
 	defer exec.Release()
-	source := FromDatabase(database.Snapshot(), stmt.Collection())
+	source := FromDatabase(database.Snapshot(), stmt.Table())
 	run := func() {
 		cursor, err := stmt.RunInto(&exec, source, nil)
 		if err != nil {
@@ -381,7 +381,7 @@ func TestSQLNestedDerivedResultFailsBeforeGrowthAgainstLiveSpool(t *testing.T) {
 	middle := probe.derived().stmt
 	var middleExec Exec
 	if _, err := middle.RunInto(
-		&middleExec, FromDatabase(catalog, middle.Collection()), nil,
+		&middleExec, FromDatabase(catalog, middle.Table()), nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +404,7 @@ func TestSQLNestedDerivedResultFailsBeforeGrowthAgainstLiveSpool(t *testing.T) {
 	// the whole middle result and fail only at the parent's later reservation.
 	exec.Options.IntermediateBytes = spoolBytes + resultShape - 1
 	_, err = stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	var budgetErr *IntermediateBudgetError
 	if !errors.As(err, &budgetErr) || budgetErr.Resource != "derived query result" {

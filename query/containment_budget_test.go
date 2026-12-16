@@ -125,7 +125,7 @@ func TestHeapContainmentBudgetPropagatesAcrossSources(t *testing.T) {
 }
 
 // Durable raw batches and scratch Segments are already bounded by BatchRows,
-// BatchBytes, and the collection's durable MaxDocumentBytes schema contract.
+// BatchBytes, and the table's durable MaxDocumentBytes schema contract.
 // MemoryBytes remains their batch/merge target, so containment must apply its
 // own admission account without adding a second validation pass to every
 // ordinary row.
@@ -136,7 +136,7 @@ func TestDurablePunctuationDenseContainmentIsBounded(t *testing.T) {
 	}
 	defer file.Close()
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8},
+		Table: store.Options{ChunkDocuments: 8},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -187,11 +187,11 @@ func TestJoinedContainmentBudgetPropagatesFromInnerAndOuter(t *testing.T) {
 	for _, side := range []string{"inner", "outer"} {
 		t.Run(side, func(t *testing.T) {
 			var database store.Database
-			outer, err := database.CreateCollection("outer", store.Options{})
+			outer, err := database.CreateTable("outer", store.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			inner, err := database.CreateCollection("inner", store.Options{})
+			inner, err := database.CreateTable("inner", store.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}

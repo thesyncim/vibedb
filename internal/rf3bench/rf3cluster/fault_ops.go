@@ -997,7 +997,7 @@ func (c *Cluster) BackupAndVerifyRestore(
 		_, verifyErr := replicatedstate.VerifySnapshotArtifact(reader, replicatedstate.SnapshotArtifactCallbacks{
 			PayloadBuffer: payloadBuf[:0],
 			Rows: func(_ replicatedstate.SnapshotArtifactCheckpoint, rows replicatedstate.SnapshotArtifactRows) error {
-				if rows.Collection() != replicatedstate.SnapshotArtifactUser {
+				if rows.Table() != replicatedstate.SnapshotArtifactUser {
 					return nil
 				}
 				it := rows.Iterator()

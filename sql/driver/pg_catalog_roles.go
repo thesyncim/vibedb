@@ -128,7 +128,7 @@ func (s *Session) CheckTablePrivilege(ctx context.Context, table string, priv sq
 	return s.conn.db.checkRolePrivilege(s.conn.activeRole, table, uint8(priv))
 }
 
-func populatePGRoles(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGRoles(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, r := range snap.roles {
 		oid := r.OID
@@ -161,7 +161,7 @@ func populatePGRoles(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGAuthMembers(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGAuthMembers(col *store.Table, snap *pgCatalogSnapshot) error {
 	if len(snap.roles) == 0 {
 		return nil
 	}
@@ -204,7 +204,7 @@ func populatePGAuthMembers(col *store.Collection, snap *pgCatalogSnapshot) error
 
 // BuildVirtualPGCatalogDBWithCatalog constructs an ephemeral in-memory
 // store.Database populated with the requested virtual pg_catalog and
-// information_schema.sequences collections derived from tables, views,
+// information_schema.sequences tables derived from tables, views,
 // sequences, and live SQL roles.
 func BuildVirtualPGCatalogDBWithCatalog(
 	tables []TableInfo,
@@ -232,7 +232,7 @@ func BuildVirtualPGCatalogDBWithCatalog(
 		}
 		seen[depName] = struct{}{}
 		if isInfoSchemaSequencesTable(depName) {
-			col, err := db.CreateCollection(depName, store.Options{})
+			col, err := db.CreateTable(depName, store.Options{})
 			if err != nil {
 				return nil, err
 			}
@@ -245,11 +245,11 @@ func BuildVirtualPGCatalogDBWithCatalog(
 		if canonical == "" {
 			continue
 		}
-		col, err := db.CreateCollection(depName, store.Options{})
+		col, err := db.CreateTable(depName, store.Options{})
 		if err != nil {
 			return nil, err
 		}
-		if err := populateVirtualCatalogCollection(col, canonical, snap); err != nil {
+		if err := populateVirtualCatalogTable(col, canonical, snap); err != nil {
 			return nil, err
 		}
 	}
@@ -262,7 +262,7 @@ func BuildVirtualPGCatalogDBWithCatalog(
 // instead of a single raw JSON document column.
 func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, bool) {
 	if tree == nil || tree.With != nil || tree.Set != nil ||
-		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationCollection {
+		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
 		return text, false
 	}
 	var cols []string

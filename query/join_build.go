@@ -41,11 +41,11 @@ import (
 // workers, whose ranges are concatenated in range order. The inner half is
 // bucket chains built back to front (see index), so walking a chain forward
 // yields the entries in the order the inner scan appended them, which is the
-// joined collection's own stable chunk and slot order.
+// joined table's own stable chunk and slot order.
 //
 // That rule is what makes a fan-out result reproducible, and what lets the
 // exhaustive differential compare it against a naive nested loop that simply
-// walks both collections in order.
+// walks both tables in order.
 
 // joinBuildEmpty marks the end of a bucket chain and an empty bucket. It is
 // -1 rather than 0 because 0 is a valid entry index, and a sentinel that
@@ -53,14 +53,14 @@ import (
 const joinBuildEmpty = int32(-1)
 
 // A joinBuild is one fan-out clause's materialized joined side: every row that
-// survived the clause's own filter, in the joined collection's scan order,
+// survived the clause's own filter, in the joined table's scan order,
 // indexed by join value.
 //
 // Its storage lives in the executing [Workspace] and is reused across
 // executions like every other buffer here. That reuse is what keeps a fan-out
 // join allocation-free in the steady state, which matters more here than
 // anywhere else in this package: a fan-out produces more rows than the driving
-// collection has, so anything allocated per pair would scale with the output.
+// table has, so anything allocated per pair would scale with the output.
 type joinBuild struct {
 	// values, rows, and next are parallel per-entry arrays. Keeping them
 	// separate rather than as one slice of structs is what lets the probe walk
@@ -93,7 +93,7 @@ type joinBuild struct {
 
 // reset empties b for a new execution while keeping its storage. The scalars
 // are cleared rather than truncated because they view the previous execution's
-// joined collection, and leaving them reachable through the retained capacity
+// joined table, and leaving them reachable through the retained capacity
 // would pin it for the Workspace's lifetime.
 func (b *joinBuild) reset() {
 	clear(b.values)

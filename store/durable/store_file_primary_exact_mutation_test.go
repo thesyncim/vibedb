@@ -13,10 +13,10 @@ import (
 )
 
 // buildIndexedPrimaryFile builds an ordered-primary exact-indexed store from the
-// given key->document map and returns an opened collection.
+// given key->document map and returns an opened table.
 func buildIndexedPrimaryFile(
 	t testing.TB, dir, name string, docs map[string][]byte, options Options,
-) *Collection {
+) *Table {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -55,7 +55,7 @@ func buildIndexedPrimaryFile(
 // indexAnswers returns, for one physical index name, the sorted matching keys
 // per probed scalar term.
 func indexAnswers(
-	t testing.TB, coll *Collection, name string, terms []string,
+	t testing.TB, coll *Table, name string, terms []string,
 ) map[string][]string {
 	t.Helper()
 	out := make(map[string][]string, len(terms))
@@ -87,8 +87,8 @@ func TestFilePrimaryIndexedMutationMatchesRebuild(t *testing.T) {
 	}
 
 	// run applies the same deterministic base+mutation sequence and returns the
-	// opened collection plus the final logical state.
-	run := func(dir string) (*Collection, map[string][]byte) {
+	// opened table plus the final logical state.
+	run := func(dir string) (*Table, map[string][]byte) {
 		docs := make(map[string][]byte, base)
 		for row := 0; row < base; row++ {
 			docs[fmt.Sprintf("k%04d", row)] =
@@ -180,7 +180,7 @@ func TestFilePrimaryIndexedMutationMatchesRebuild(t *testing.T) {
 }
 
 // TestFilePrimaryIndexedChurnSplit forces routed leaf splits and merges on an
-// indexed ordered-primary collection and proves the structural posting repair
+// indexed ordered-primary table and proves the structural posting repair
 // keeps the exact index correct: after every structural transaction the index
 // answers still match an independent oracle.
 func TestFilePrimaryIndexedChurnSplit(t *testing.T) {
@@ -271,7 +271,7 @@ func TestFilePrimaryIndexedChurnSplit(t *testing.T) {
 }
 
 // TestSyncPrimaryIndexedJournalReplayAfterCrashWindow extends the sync-journal
-// crash-window test with an indexed collection: a journaled Put/Delete replays
+// crash-window test with an indexed table: a journaled Put/Delete replays
 // through the ordinary mutation path on recovery, which maintains the exact
 // index, so the recovered index answers identically to the live one.
 func TestSyncPrimaryIndexedJournalReplayAfterCrashWindow(t *testing.T) {
@@ -425,7 +425,7 @@ func indexedCrashCountry(doc string) (string, bool) {
 // documents so the exact-index pages are staged inside each checkpoint's commit
 // window.
 func runIndexedPrimaryFaultPass(
-	t *testing.T, built *store.Collection, options Options,
+	t *testing.T, built *store.Table, options Options,
 	fc *faultController, plan storeio.FaultPlan, ops int,
 ) (boundaries []int, contents []map[string]string, image journalCrashImage, faulted bool) {
 	t.Helper()
@@ -456,7 +456,7 @@ func runIndexedPrimaryFaultPass(
 		t.Fatal("fault device was not installed by the committer factory")
 	}
 	boundaries = []int{dev.Commits()}
-	contents = []map[string]string{snapshotCollectionContent(t, coll)}
+	contents = []map[string]string{snapshotTableContent(t, coll)}
 	for i := 0; i < ops; i++ {
 		_, opErr := coll.Put([]byte(indexedCrashKey(i)), indexedCrashValue(i))
 		if opErr == nil {
@@ -471,7 +471,7 @@ func runIndexedPrimaryFaultPass(
 			t.Fatalf("indexed insert %d: unexpected error before any fault: %v", i, opErr)
 		}
 		boundaries = append(boundaries, dev.Commits())
-		contents = append(contents, snapshotCollectionContent(t, coll))
+		contents = append(contents, snapshotTableContent(t, coll))
 	}
 	faulted = dev.Faulted()
 	image = captureJournalImage(t, path)
@@ -517,7 +517,7 @@ func assertIndexedCrashImage(
 	}
 	defer coll.Close()
 	// Recover the document set and the country each doc carries.
-	docs := snapshotCollectionContent(t, coll)
+	docs := snapshotTableContent(t, coll)
 	want := map[string]map[string]bool{}
 	for key, doc := range docs {
 		country, ok := indexedCrashCountry(doc)
@@ -568,8 +568,8 @@ func TestFilePrimaryIndexedCommitCrashBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := Options{
-		Collection: store.Options{ChunkDocuments: 1},
-		Backend:    BackendPortable, ResidentBytes: 32 << 20,
+		Table:   store.Options{ChunkDocuments: 1},
+		Backend: BackendPortable, ResidentBytes: 32 << 20,
 		Durability: DurabilityBufferedVisible,
 		PageSize:   4096, MaxPageSize: 64 << 10,
 		InlineValueBytes: 2048, MaxDocumentBytes: 2048,

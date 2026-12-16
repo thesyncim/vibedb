@@ -10,18 +10,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// durableJoinOptions is the collection geometry the durable join differential
+// durableJoinOptions is the table geometry the durable join differential
 // runs against.
 //
 // ChunkDocuments is 2 for the reason buildJoinDatabase uses it on the heap
 // side: the mask walk, the scan's batch boundaries, and the inner side's own
-// batching all have to cross a chunk edge on collections this small, and a
-// single-chunk collection would exercise none of those seams.
+// batching all have to cross a chunk edge on tables this small, and a
+// single-chunk table would exercise none of those seams.
 //
 // Asynchronous visibility is enabled. These tests compare read paths; every one of them writes
 // its corpus, reads it back within the same process, and throws the directory
@@ -30,7 +30,7 @@ import (
 // covered by store/durable's own reliability and crash tests.
 func durableJoinOptions(indexes ...store.IndexDefinition) durable.Options {
 	return durable.Options{
-		Collection:  store.Options{ChunkDocuments: 2},
+		Table:       store.Options{ChunkDocuments: 2},
 		Indexes:     indexes,
 		PageSize:    4096,
 		MaxPageSize: 64 << 10,
@@ -69,18 +69,18 @@ func buildDurableJoinDatabase(t testing.TB, outerDocs []string, innerRows []int,
 	if index {
 		outerOptions = durableJoinOptions(store.IndexDefinition{Name: "ref", Paths: []string{"/ref"}})
 	}
-	outer, err := db.CreateCollection("outer", outerOptions)
+	outer, err := db.CreateTable("outer", outerOptions)
 	if err != nil {
-		t.Fatalf("CreateCollection(outer): %v", err)
+		t.Fatalf("CreateTable(outer): %v", err)
 	}
 	for i, doc := range outerDocs {
 		if _, err := outer.Put([]byte(fmt.Sprintf("o%d", i)), []byte(doc)); err != nil {
 			t.Fatalf("Put(o%d, %s): %v", i, doc, err)
 		}
 	}
-	inner, err := db.CreateCollection("inner", durableJoinOptions())
+	inner, err := db.CreateTable("inner", durableJoinOptions())
 	if err != nil {
-		t.Fatalf("CreateCollection(inner): %v", err)
+		t.Fatalf("CreateTable(inner): %v", err)
 	}
 	for _, r := range innerRows {
 		if _, err := inner.Put([]byte(innerJoinPool[r].key), []byte(innerJoinPool[r].doc)); err != nil {
@@ -93,10 +93,10 @@ func buildDurableJoinDatabase(t testing.TB, outerDocs []string, innerRows []int,
 // durableJoinOuterShapes are the driving corpora the differential sweeps.
 //
 // The heap sweep enumerates every sequence of outer documents because a heap
-// collection is cheap to build; a durable one is a file, two directory trees,
+// table is cheap to build; a durable one is a file, two directory trees,
 // and a commit per Put, so the same enumeration would take hours. These are
 // chosen to keep what that enumeration was buying: every value shape in the
-// pool appears, the collection sizes straddle the two-document chunk boundary
+// pool appears, the table sizes straddle the two-document chunk boundary
 // so the last chunk is both full and partial, and the orderings differ so a
 // given join key lands at a different chunk and slot in different runs.
 var durableJoinOuterShapes = [][]string{
@@ -109,7 +109,7 @@ var durableJoinOuterShapes = [][]string{
 
 // TestExhaustiveDurableJoinDifferential is TestExhaustiveJoinDifferential's
 // claim carried across the backend boundary: the same query over the same data
-// must return the same rows, in the same order, whether both collections came
+// must return the same rows, in the same order, whether both tables came
 // from a heap catalog or from a durable database.
 //
 // It compares against the heap executor rather than against the naive reference
@@ -126,7 +126,7 @@ var durableJoinOuterShapes = [][]string{
 // durable filter phase is parallel by construction and a binding shared wrong
 // across workers is exactly the bug this has to catch.
 func TestExhaustiveDurableJoinDifferential(t *testing.T) {
-	inners := enumerateInnerCollections(len(innerJoinPool), joinIterations(2, 1))
+	inners := enumerateInnerTables(len(innerJoinPool), joinIterations(2, 1))
 	if testing.Short() {
 		// Lookup mode activates only after the collected primary-key set grows
 		// past JoinMembershipMax=1. The short subset sweep otherwise contains
@@ -210,7 +210,7 @@ func TestExhaustiveDurableJoinDifferential(t *testing.T) {
 // A durable scan's key and value slices borrow a page lease that is released
 // when the callback returns, so everything kept past the callback must be
 // copied. The differential above cannot catch a violation of that: its
-// collections hold fewer rows than joinBatchRows, so the scan drains exactly
+// tables hold fewer rows than joinBatchRows, so the scan drains exactly
 // once, after every page it read is still resident — borrowing the page's bytes
 // is indistinguishable from copying them. Removing the copy passes that sweep
 // unchanged, which was verified rather than assumed.
@@ -234,7 +234,7 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 	// Tight enough that the corpus cannot stay resident, so a frame borrowed by
 	// an early batch is genuinely recycled before the scan ends. Six MiB also
 	// retains the unified point writer's complete worst-case class-5 overlay:
-	// the collection must be able to publish any admitted point mutation even
+	// the table must be able to publish any admitted point mutation even
 	// though this read test deliberately keeps its cache below the corpus.
 	options.ResidentBytes = 6 << 20
 	// CreateFromPrimary is an inline-only bulk builder. The fixture's documents
@@ -246,12 +246,12 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 	// payload behind a six-MiB resident budget. The complete scan therefore
 	// recycles frames from early pages before it ends, irrespective of how the
 	// bulk builder packs those documents into pages.
-	options.Collection = store.Options{ChunkDocuments: 4}
+	options.Table = store.Options{ChunkDocuments: 4}
 
 	heap := &store.Database{}
-	heapOuter, err := heap.CreateCollection("outer", options.Collection)
+	heapOuter, err := heap.CreateTable("outer", options.Table)
 	if err != nil {
-		t.Fatalf("heap CreateCollection: %v", err)
+		t.Fatalf("heap CreateTable: %v", err)
 	}
 	for i := range outerRows {
 		key := fmt.Sprintf("o%04d", i)
@@ -261,9 +261,9 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 		}
 	}
 
-	heapInner, err := heap.CreateCollection("inner", options.Collection)
+	heapInner, err := heap.CreateTable("inner", options.Table)
 	if err != nil {
-		t.Fatalf("heap CreateCollection: %v", err)
+		t.Fatalf("heap CreateTable: %v", err)
 	}
 	for i := range innerRows {
 		key := fmt.Sprintf("k%04d", i)
@@ -281,11 +281,11 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 	}
 
 	directory := t.TempDir()
-	bulkCreate := func(name string, source *store.Collection) string {
+	bulkCreate := func(name string, source *store.Table) string {
 		t.Helper()
-		filename, ok := collectionname.Encode(name)
+		filename, ok := tablename.Encode(name)
 		if !ok {
-			t.Fatalf("invalid collection name %q", name)
+			t.Fatalf("invalid table name %q", name)
 		}
 		path := filepath.Join(directory, filename)
 		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -351,12 +351,12 @@ func TestDurableJoinInnerScanSpansManyBatchesUnderEviction(t *testing.T) {
 
 // TestDurableJoinRejectsASingleFileSource pins that a joined query cannot be
 // run against one durable snapshot. There is no catalog behind FromFile to
-// resolve the inner collection from, and resolving it from a second,
+// resolve the inner table from, and resolving it from a second,
 // independently taken snapshot is exactly the skew a join must not be able to
 // express.
 func TestDurableJoinRejectsASingleFileSource(t *testing.T) {
 	files := buildDurableJoinDatabase(t, outerJoinPool, []int{0, 1}, false)
-	outer, _ := files.Collection("outer")
+	outer, _ := files.Table("outer")
 	snapshot, err := outer.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -374,17 +374,17 @@ func TestDurableJoinRejectsASingleFileSource(t *testing.T) {
 	}
 }
 
-// TestDurableJoinNamesAnAbsentCollection pins that an inner collection missing
+// TestDurableJoinNamesAnAbsentTable pins that an inner table missing
 // from the cut is an error rather than an empty join.
-func TestDurableJoinNamesAnAbsentCollection(t *testing.T) {
+func TestDurableJoinNamesAnAbsentTable(t *testing.T) {
 	db, err := durable.OpenDatabase(t.TempDir(), durable.DatabaseOptions{})
 	if err != nil {
 		t.Fatalf("OpenDatabase: %v", err)
 	}
 	defer func() { _ = db.Close() }()
-	outer, err := db.CreateCollection("outer", durableJoinOptions())
+	outer, err := db.CreateTable("outer", durableJoinOptions())
 	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+		t.Fatalf("CreateTable: %v", err)
 	}
 	if _, err := outer.Put([]byte("o1"), []byte(`{"id":1,"ref":"k1"}`)); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -398,12 +398,12 @@ func TestDurableJoinNamesAnAbsentCollection(t *testing.T) {
 	q := Select(Path("id")).Join(JoinOn("inner", "ref", JoinKey))
 	var e Exec
 	if err := q.RunInto(&e, FromFileDatabase(catalog, "outer")); err == nil {
-		t.Fatal("a join against an uncataloged collection succeeded")
+		t.Fatal("a join against an uncataloged table succeeded")
 	}
 
 	var missing Exec
 	if err := q.RunInto(&missing, FromFileDatabase(catalog, "absent")); err == nil {
-		t.Fatal("a query naming an uncataloged driving collection succeeded")
+		t.Fatal("a query naming an uncataloged driving table succeeded")
 	}
 }
 
@@ -437,9 +437,9 @@ func TestDurableJoinBatchIsBoundedBeforeDocumentArenaGrowth(t *testing.T) {
 		t.Fatalf("OpenDatabase: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	outer, err := db.CreateCollection("outer", durableJoinOptions())
+	outer, err := db.CreateTable("outer", durableJoinOptions())
 	if err != nil {
-		t.Fatalf("CreateCollection(outer): %v", err)
+		t.Fatalf("CreateTable(outer): %v", err)
 	}
 	if _, err := outer.Put(
 		[]byte("outer-0"),
@@ -447,11 +447,11 @@ func TestDurableJoinBatchIsBoundedBeforeDocumentArenaGrowth(t *testing.T) {
 	); err != nil {
 		t.Fatalf("Put(outer): %v", err)
 	}
-	inner, err := db.CreateCollection("inner", durableJoinOptions())
+	inner, err := db.CreateTable("inner", durableJoinOptions())
 	if err != nil {
-		t.Fatalf("CreateCollection(inner): %v", err)
+		t.Fatalf("CreateTable(inner): %v", err)
 	}
-	// The raw document is small enough for the collection but structurally
+	// The raw document is small enough for the table but structurally
 	// wider than a 64 KiB execution can index in its reusable join batch.
 	bomb := `{"join":"x","items":[` + strings.Repeat("0,", 2048) + `0]}`
 	if _, err := inner.Put([]byte("inner-0"), []byte(bomb)); err != nil {
@@ -529,9 +529,9 @@ func TestDurableJoinBatchIsBoundedBeforeDocumentArenaGrowth(t *testing.T) {
 	}
 }
 
-// durableJoinCorpus builds a two-collection durable database of the given size
-// by bulk-loading each collection from a heap one and then opening the
-// directory. Bulk loading is one commit per collection rather than one per
+// durableJoinCorpus builds a two-table durable database of the given size
+// by bulk-loading each table from a heap one and then opening the
+// directory. Bulk loading is one commit per table rather than one per
 // document, which is what makes a corpus large enough to be worth measuring
 // cheap enough to build in a test.
 //
@@ -540,14 +540,14 @@ func TestDurableJoinBatchIsBoundedBeforeDocumentArenaGrowth(t *testing.T) {
 func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Database {
 	tb.Helper()
 	dir := tb.TempDir()
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 
-	load := func(name string, fill func(*store.Collection)) {
-		source := &store.Collection{}
+	load := func(name string, fill func(*store.Table)) {
+		source := &store.Table{}
 		fill(source)
-		filename, ok := collectionname.Encode(name)
+		filename, ok := tablename.Encode(name)
 		if !ok {
-			tb.Fatalf("invalid collection name %q", name)
+			tb.Fatalf("invalid table name %q", name)
 		}
 		file, err := os.Create(filepath.Join(dir, filename))
 		if err != nil {
@@ -559,7 +559,7 @@ func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Databas
 		}
 	}
 
-	load("orders", func(c *store.Collection) {
+	load("orders", func(c *store.Table) {
 		for i := range outerRows {
 			doc := fmt.Appendf(nil, `{"id":%d,"customer":"c%06d","total":%d}`,
 				i, i%innerRows, i%997)
@@ -568,7 +568,7 @@ func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Databas
 			}
 		}
 	})
-	load("customers", func(c *store.Collection) {
+	load("customers", func(c *store.Table) {
 		for i := range innerRows {
 			tier := "free"
 			if i%2 == 0 {
@@ -587,7 +587,7 @@ func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Databas
 	}
 	tb.Cleanup(func() { _ = db.Close() })
 	if db.Len() != 2 {
-		tb.Fatalf("OpenDatabase discovered %d collections, want 2", db.Len())
+		tb.Fatalf("OpenDatabase discovered %d tables, want 2", db.Len())
 	}
 	return db
 }
@@ -605,7 +605,7 @@ func durableJoinCorpus(tb testing.TB, outerRows, innerRows int) *durable.Databas
 //
 // The catalog is taken once, outside the measured region. That is deliberate
 // and is what the number means: a database snapshot allocates one *Snapshot per
-// collection, exactly as a single-collection Collection.Snapshot does, and
+// table, exactly as a single-table Table.Snapshot does, and
 // charging that to the join would measure snapshot acquisition rather than join
 // execution. A caller in a hot loop reuses one catalog across executions, or
 // refreshes it with SnapshotInto, which is why that is the shape measured.
@@ -720,7 +720,7 @@ func TestDurableJoinSteadyStateAllocs(t *testing.T) {
 // stale binding is never read and no result is ever wrong; what happens instead
 // is that every parked worker keeps a live reference to the previous
 // execution's collected set, Bloom filter, and inner snapshot, and through the
-// snapshot to a generation lease that blocks the inner collection's extent
+// snapshot to a generation lease that blocks the inner table's extent
 // reclaimer. Nothing observable goes wrong until a writer fills
 // MaxRetiredExtents and starts failing.
 //
@@ -765,19 +765,19 @@ func TestDurableJoinBindingsAreNotRetainedByAnUnjoinedQuery(t *testing.T) {
 	for i := range e.file.workers {
 		if e.file.workers[i].eval.binds != nil {
 			t.Fatalf("worker %d still points at the joined execution's bindings "+
-				"after an unjoined query: the inner collection and its generation "+
+				"after an unjoined query: the inner table and its generation "+
 				"lease stay pinned for the Exec's lifetime", i)
 		}
 	}
 }
 
-// mustDrivingSnapshot opens a single-collection snapshot of the driving side,
+// mustDrivingSnapshot opens a single-table snapshot of the driving side,
 // for the unjoined half of the test above. It is registered for close on the
 // test rather than returned with a closer because a durable snapshot left open
-// would trip the collection's own close check.
+// would trip the table's own close check.
 func mustDrivingSnapshot(t *testing.T, db *durable.Database) *durable.Snapshot {
 	t.Helper()
-	orders, ok := db.Collection("orders")
+	orders, ok := db.Table("orders")
 	if !ok {
 		t.Fatal("orders is not cataloged")
 	}

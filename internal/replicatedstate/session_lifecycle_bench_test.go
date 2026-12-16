@@ -11,7 +11,7 @@ import (
 var sessionLifecyclePlanSink commandPlan
 
 // BenchmarkSessionLifecycleApplyMutation measures the complete ordered apply
-// path, including the synchronous single-collection durability fence. The ring
+// path, including the synchronous single-table durability fence. The ring
 // is saturated before timing so window 256 cannot look cheap by measuring only
 // its growth phase. Command encoding is intentionally outside the timer.
 func BenchmarkSessionLifecycleApplyMutation(b *testing.B) {
@@ -67,7 +67,7 @@ func benchmarkSessionLifecycleApplyMutation(b *testing.B, armed bool) {
 				}
 			}
 			b.StopTimer()
-			b.ReportMetric(float64(fixture.system.Collection.Len()), "retained_rows")
+			b.ReportMetric(float64(fixture.system.Table.Len()), "retained_rows")
 		})
 	}
 }
@@ -107,7 +107,7 @@ func BenchmarkSessionLifecycleApplyOpen(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			b.ReportMetric(float64(fixture.system.Collection.Len()), "retained_rows")
+			b.ReportMetric(float64(fixture.system.Table.Len()), "retained_rows")
 		})
 	}
 }

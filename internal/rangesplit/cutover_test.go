@@ -71,7 +71,7 @@ func testCapturedCutover(t *testing.T, lagged bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	child, err := database.CreateCollection("child", durable.Options{MaxBatchDocuments: 4})
+	child, err := database.CreateTable("child", durable.Options{MaxBatchDocuments: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

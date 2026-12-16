@@ -30,7 +30,7 @@ type ReplicatedChildStageActionsOptions struct {
 
 // ReplicatedChildStageActions adapts the exclusive SQL child-stage owner
 // directly to artifact and tail transports. It avoids opening the same user
-// collection through a second durable handle while preserving the existing
+// table through a second durable handle while preserving the existing
 // typed runtime cursor journal.
 type ReplicatedChildStageActions struct {
 	mu sync.Mutex

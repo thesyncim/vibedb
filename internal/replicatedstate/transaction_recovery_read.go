@@ -12,7 +12,7 @@ import (
 )
 
 // TransactionRecoveryReadKind is the closed hidden-state recovery read set.
-// It deliberately exposes neither generic system keys nor collection names.
+// It deliberately exposes neither generic system keys nor table names.
 type TransactionRecoveryReadKind uint8
 
 const (
@@ -175,12 +175,12 @@ func (m *Machine) TransactionRecoveryReadInto(
 	if m.publication.Applied < request.MinimumApplied {
 		return TransactionRecoveryReadResult{}, ErrReadBehind
 	}
-	var catalog [1]durable.NamedCollection
-	catalog[0] = durable.NamedCollection{Name: systemCollectionName, Collection: m.system.Collection}
-	if err := durable.SnapshotCollectionsInto(&m.applyCut, catalog[:]); err != nil {
+	var catalog [1]durable.NamedTable
+	catalog[0] = durable.NamedTable{Name: systemTableName, Table: m.system.Table}
+	if err := durable.SnapshotTablesInto(&m.applyCut, catalog[:]); err != nil {
 		return TransactionRecoveryReadResult{}, m.fail(err)
 	}
-	snapshot, ok := m.applyCut.CollectionHandle(m.system.Collection)
+	snapshot, ok := m.applyCut.TableHandle(m.system.Table)
 	if !ok || snapshot == nil {
 		return TransactionRecoveryReadResult{}, m.fail(errors.Join(
 			ErrInconsistentSnapshot, m.applyCut.Close(),

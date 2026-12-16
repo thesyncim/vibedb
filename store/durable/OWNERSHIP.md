@@ -2,7 +2,7 @@
 
 [Storage guide](../../docs/store.md)
 
-A collection borrows its primary file. Once `Close` starts it rejects new
+A table borrows its primary file. Once `Close` starts it rejects new
 work, but cleanup can still be incomplete. Release outstanding snapshots,
 retry an incomplete close and check the returned error. Close the file
 yourself only when `col.CloseCompleted()` returns true.
@@ -22,7 +22,7 @@ yourself only when `col.CloseCompleted()` returns true.
 ## Key rules
 
 - **Exclusive file borrow:** Never read, write, seek, truncate, lock, rename,
-  or unlink a borrowed primary file while the collection is open.
+  or unlink a borrowed primary file while the table is open.
 - **No Go-GC lifetime:** A Go reference to a page/slot view is not a generation
   lease; never retain borrowed views past the callback or `Snapshot.Close()`.
 - **Retryable close:** `Close()` may fail while snapshots or locks remain open.

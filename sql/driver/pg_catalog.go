@@ -422,7 +422,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 		return nil, err
 	}
 	deps := s.dependencies
-	driving := s.query.Collection()
+	driving := s.query.Table()
 	if len(deps) == 0 && driving != "" {
 		deps = []physicalDependency{{name: driving}}
 	}
@@ -512,11 +512,11 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 
 	var virtualDB store.Database
 	for _, depName := range virtualDeps {
-		col, err := virtualDB.CreateCollection(depName, store.Options{})
+		col, err := virtualDB.CreateTable(depName, store.Options{})
 		if err != nil {
 			return nil, err
 		}
-		if err := populateVirtualCatalogCollection(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
+		if err := populateVirtualCatalogTable(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
 			return nil, err
 		}
 	}
@@ -573,7 +573,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				if !ok {
 					return nil, missingTableDependency(dep.name, dep.pos, true)
 				}
-				col, err := virtualDB.CreateCollection(dep.name, store.Options{})
+				col, err := virtualDB.CreateTable(dep.name, store.Options{})
 				if err != nil {
 					return nil, err
 				}
@@ -615,7 +615,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 			}
 			for i := range physicalSnaps {
 				ps := &physicalSnaps[i]
-				col, err := virtualDB.CreateCollection(ps.name, store.Options{})
+				col, err := virtualDB.CreateTable(ps.name, store.Options{})
 				if err != nil {
 					return nil, err
 				}
@@ -659,7 +659,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 	return s.conn.resetRows(s, cursor, nil), nil
 }
 
-func populateVirtualCatalogCollection(col *store.Collection, canonical string, snap *pgCatalogSnapshot) error {
+func populateVirtualCatalogTable(col *store.Table, canonical string, snap *pgCatalogSnapshot) error {
 	switch canonical {
 	case "pg_namespace":
 		return populatePGNamespace(col)
@@ -724,7 +724,7 @@ func populateVirtualCatalogCollection(col *store.Collection, canonical string, s
 	}
 }
 
-func putCatalogRow(col *store.Collection, seq int, doc []byte) error {
+func putCatalogRow(col *store.Table, seq int, doc []byte) error {
 	_, err := col.Put(strconv.Itoa(seq), doc)
 	return err
 }
@@ -798,7 +798,7 @@ func (b pgJSONBuilder) Bytes() []byte {
 	return b.buf
 }
 
-func populatePGNamespace(col *store.Collection) error {
+func populatePGNamespace(col *store.Table) error {
 	rows := []struct {
 		oid  int64
 		name string
@@ -822,7 +822,7 @@ func populatePGNamespace(col *store.Collection) error {
 	return nil
 }
 
-func populatePGType(col *store.Collection) error {
+func populatePGType(col *store.Table) error {
 	var buf []byte
 	for i, t := range pgBuiltinTypes {
 		w := newPGJSONBuilder(buf[:0])
@@ -844,7 +844,7 @@ func populatePGType(col *store.Collection) error {
 	return nil
 }
 
-func populatePGClass(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGClass(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	emit := func(oid int64, relname, relkind string, relhasindex, relispopulated bool, relnatts, relchecks int, reltuples float64) error {
@@ -913,7 +913,7 @@ func populatePGClass(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGAttribute(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGAttribute(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	for i := range snap.tables {
@@ -984,7 +984,7 @@ func formatAttnumVector(colByPtr map[string]int64, ptrs []string) string {
 	return b.String()
 }
 
-func populatePGIndex(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	emit := func(idxOID, relOID int64, natts int, unique, primary bool, indkey string) error {
@@ -1055,7 +1055,7 @@ func attnumsForPointers(colByPtr map[string]int64, ptrs []string) []int64 {
 	return out
 }
 
-func populatePGConstraint(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	emit := func(oid int64, conname, contype string, conrelid, conindid, confrelid int64, updType, delType, matchType string, conkey, confkey []int64) error {
@@ -1136,7 +1136,7 @@ func populatePGConstraint(col *store.Collection, snap *pgCatalogSnapshot) error 
 	return nil
 }
 
-func populatePGAttrdef(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGAttrdef(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	for i := range snap.tables {
@@ -1166,7 +1166,7 @@ func populatePGAttrdef(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGSequences(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGSequences(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, s := range snap.sequences {
 		dataType := strings.ToLower(s.meta.DataType)
@@ -1197,7 +1197,7 @@ func populatePGSequences(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGMatviews(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGMatviews(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	for i := range snap.tables {
@@ -1220,7 +1220,7 @@ func populatePGMatviews(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGTables(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGTables(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	for i := range snap.tables {
@@ -1242,7 +1242,7 @@ func populatePGTables(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGViews(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGViews(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, v := range snap.views {
 		w := newPGJSONBuilder(buf[:0])
@@ -1257,7 +1257,7 @@ func populatePGViews(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	seq := 0
 	for i := range snap.tables {
@@ -1316,13 +1316,13 @@ func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGDescription(_ *store.Collection) error {
+func populatePGDescription(_ *store.Table) error {
 	// VibeDB does not persist COMMENT ON metadata; an empty pg_description
 	// relation allows ORM/psql/JDBC LEFT JOINs to resolve cleanly.
 	return nil
 }
 
-func populatePGAM(col *store.Collection) error {
+func populatePGAM(col *store.Table) error {
 	rows := []struct {
 		oid     int64
 		name    string
@@ -1353,13 +1353,13 @@ func populatePGAM(col *store.Collection) error {
 	return nil
 }
 
-func populatePGEnum(_ *store.Collection) error {
+func populatePGEnum(_ *store.Table) error {
 	// VibeDB does not define user ENUM types; expose an empty pg_enum relation
 	// so Prisma/SQLAlchemy/GORM introspection queries execute without errors.
 	return nil
 }
 
-func populatePGDatabase(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGDatabase(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	oid := snap.oids.oidFor("db:" + dbName)
 	w := newPGJSONBuilder(nil)
@@ -1488,7 +1488,7 @@ func checkConstraintNameAt(t *pgCatalogTableSnap, j int) string {
 	return fmt.Sprintf("%s_check_%d", t.name, j+1)
 }
 
-func populateInfoSchemaTables(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaTables(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	seq := 0
@@ -1522,7 +1522,7 @@ func populateInfoSchemaTables(col *store.Collection, snap *pgCatalogSnapshot) er
 	return nil
 }
 
-func populateInfoSchemaColumns(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaColumns(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	seq := 0
@@ -1636,7 +1636,7 @@ func populateInfoSchemaColumns(col *store.Collection, snap *pgCatalogSnapshot) e
 	return nil
 }
 
-func populateInfoSchemaViews(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaViews(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	for i := range snap.views {
@@ -1654,7 +1654,7 @@ func populateInfoSchemaViews(col *store.Collection, snap *pgCatalogSnapshot) err
 	return nil
 }
 
-func populateInfoSchemaTableConstraints(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaTableConstraints(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	seq := 0
@@ -1702,7 +1702,7 @@ func populateInfoSchemaTableConstraints(col *store.Collection, snap *pgCatalogSn
 	return nil
 }
 
-func populateInfoSchemaKeyColumnUsage(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaKeyColumnUsage(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	seq := 0
@@ -1765,7 +1765,7 @@ func populateInfoSchemaKeyColumnUsage(col *store.Collection, snap *pgCatalogSnap
 	return nil
 }
 
-func populateInfoSchemaReferentialConstraints(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaReferentialConstraints(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	seq := 0
@@ -1794,7 +1794,7 @@ func populateInfoSchemaReferentialConstraints(col *store.Collection, snap *pgCat
 	return nil
 }
 
-func populateInfoSchemaConstraintColumnUsage(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaConstraintColumnUsage(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	var buf []byte
 	seq := 0
@@ -1849,7 +1849,7 @@ func populateInfoSchemaConstraintColumnUsage(col *store.Collection, snap *pgCata
 	return nil
 }
 
-func populateInfoSchemaSequencesFromSnap(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaSequencesFromSnap(col *store.Table, snap *pgCatalogSnapshot) error {
 	defaultCatalog := snap.catalogName()
 	var buf []byte
 	for i, s := range snap.sequences {
@@ -1891,7 +1891,7 @@ func populateInfoSchemaSequencesFromSnap(col *store.Collection, snap *pgCatalogS
 	return nil
 }
 
-func populateInfoSchemaSchemata(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populateInfoSchemaSchemata(col *store.Table, snap *pgCatalogSnapshot) error {
 	dbName := snap.catalogName()
 	schemas := []string{"pg_catalog", "public", "information_schema"}
 	var buf []byte
@@ -2157,7 +2157,7 @@ func selectTargetsRoleCatalog(tree *sqlast.SelectStmt) bool {
 		return false
 	}
 	for i := range tree.From {
-		if tree.From[i].Kind == sqlast.RelationCollection {
+		if tree.From[i].Kind == sqlast.RelationTable {
 			c := canonicalVirtualCatalogTable(tree.From[i].Name)
 			if c == "pg_roles" || c == "pg_auth_members" || c == "pg_extension" {
 				return true

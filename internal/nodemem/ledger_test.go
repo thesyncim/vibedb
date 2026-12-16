@@ -232,7 +232,7 @@ func TestPageCacheReserveAtLeastExceedsShareOnlyByTheMinimum(t *testing.T) {
 	if err != nil || second != 10<<20 || share.OverShare() != 0 {
 		t.Fatalf("shrunk grant = %d, %v, over %d", second, err, share.OverShare())
 	}
-	// The share is full: the next collection still gets exactly its minimum.
+	// The share is full: the next table still gets exactly its minimum.
 	third, err := share.ReserveAtLeast(20<<20, 3<<20)
 	if err != nil || third != 3<<20 || share.OverShare() != 3<<20 || share.Refused() != 1 {
 		t.Fatalf("grant past the share = %d, %v, over %d", third, err, share.OverShare())

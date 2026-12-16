@@ -249,11 +249,11 @@ func TestCorrelatedValueHeapDurableAndIndexDifferential(t *testing.T) {
 	for _, indexed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("heap/indexed=%t", indexed), func(t *testing.T) {
 			database := &store.Database{}
-			outer, err := database.CreateCollection("cv_heap_outer", store.Options{ChunkDocuments: 2})
+			outer, err := database.CreateTable("cv_heap_outer", store.Options{ChunkDocuments: 2})
 			if err != nil {
 				t.Fatal(err)
 			}
-			inner, err := database.CreateCollection("cv_heap_inner", store.Options{ChunkDocuments: 2})
+			inner, err := database.CreateTable("cv_heap_inner", store.Options{ChunkDocuments: 2})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -284,7 +284,7 @@ func TestCorrelatedValueHeapDurableAndIndexDifferential(t *testing.T) {
 			defer prepared.Release()
 			var exec query.Exec
 			got := correlatedValueQueryIDs(t, prepared,
-				query.FromDatabase(database.Snapshot(), prepared.Collection()), &exec)
+				query.FromDatabase(database.Snapshot(), prepared.Table()), &exec)
 			defer exec.Release()
 			if !slices.Equal(got, want) {
 				t.Fatalf("heap ids = %v, want %v; stats=%+v", got, want, exec.Stats)
@@ -303,11 +303,11 @@ func TestCorrelatedValueHeapDurableAndIndexDifferential(t *testing.T) {
 					Name: "cv_file_lookup", Paths: []string{"/tenant", "/region", "/probe"},
 				}}
 			}
-			outer, err := database.CreateCollection("cv_heap_outer", durable.Options{Indexes: indexes})
+			outer, err := database.CreateTable("cv_heap_outer", durable.Options{Indexes: indexes})
 			if err != nil {
 				t.Fatal(err)
 			}
-			inner, err := database.CreateCollection("cv_heap_inner", durable.Options{})
+			inner, err := database.CreateTable("cv_heap_inner", durable.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -333,7 +333,7 @@ func TestCorrelatedValueHeapDurableAndIndexDifferential(t *testing.T) {
 			defer prepared.Release()
 			var exec query.Exec
 			got := correlatedValueQueryIDs(t, prepared,
-				query.FromFileDatabase(catalog, prepared.Collection()), &exec)
+				query.FromFileDatabase(catalog, prepared.Table()), &exec)
 			defer exec.Release()
 			if !slices.Equal(got, want) {
 				t.Fatalf("durable ids = %v, want %v; stats=%+v", got, want, exec.Stats)

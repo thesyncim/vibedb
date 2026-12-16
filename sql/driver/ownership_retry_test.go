@@ -17,25 +17,25 @@ func applyOwnershipRetryPair(
 	log *durable.TxnLog,
 	limits durable.TxnLimits,
 	leftName string,
-	left *durable.Collection,
+	left *durable.Table,
 	rightName string,
-	right *durable.Collection,
+	right *durable.Table,
 	remove bool,
 ) {
 	t.Helper()
-	err := durable.UpdateCollections(
+	err := durable.UpdateTables(
 		log,
-		[]durable.NamedCollection{
-			{Name: leftName, Collection: left},
-			{Name: rightName, Collection: right},
+		[]durable.NamedTable{
+			{Name: leftName, Table: left},
+			{Name: rightName, Table: right},
 		},
 		limits,
 		func(batch *durable.DatabaseBatch) error {
-			leftBatch, err := batch.Collection(leftName)
+			leftBatch, err := batch.Table(leftName)
 			if err != nil {
 				return err
 			}
-			rightBatch, err := batch.Collection(rightName)
+			rightBatch, err := batch.Table(rightName)
 			if err != nil {
 				return err
 			}
@@ -115,7 +115,7 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 			user := current.tables[base.UserTable]
 			hidden := &table{
 				file:       current.replicatedApplyFile,
-				collection: current.replicatedApplyCollection,
+				collection: current.replicatedApplyTable,
 			}
 			image := ownershipRetryConditionalImage(
 				t, current, base.UserTable, user, "hidden", hidden,
@@ -135,9 +135,9 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 		t.Fatalf("blocked activation = %p,%+v,%v", claim, identity, err)
 	}
 	core.mu.RLock()
-	retainedCollection := core.replicatedApplyCollection
+	retainedTable := core.replicatedApplyTable
 	retainedFile := core.replicatedApplyFile
-	if core.catalog.ReplicatedApply != nil || retainedCollection == nil || retainedFile == nil {
+	if core.catalog.ReplicatedApply != nil || retainedTable == nil || retainedFile == nil {
 		core.mu.RUnlock()
 		t.Fatal("detach failure did not retain unpublished apply ownership")
 	}
@@ -152,7 +152,7 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 		t.Fatalf("blocked cleanup retry = %p,%v", retry, retryErr)
 	}
 	core.mu.RLock()
-	if core.replicatedApplyCollection != retainedCollection ||
+	if core.replicatedApplyTable != retainedTable ||
 		core.replicatedApplyFile != retainedFile {
 		core.mu.RUnlock()
 		t.Fatal("blocked cleanup retry replaced retained ownership")

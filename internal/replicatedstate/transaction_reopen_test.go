@@ -84,7 +84,7 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		for _, row := range []struct{ key, value []byte }{
 			{stateKey, stateValue}, {controlKey[:], controlValue},
 			{mutationKey[:], mutationValue}, {intentKey[:], intentValue},
@@ -100,9 +100,9 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 	reopen := func() (*Machine, error) {
 		return Open(
 			fixture.binding, fixture.bootstrap, fixture.system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 			Options{TxnLimits: durable.TxnLimits{
-				MaxCollections: 2, MaxDocuments: fixture.user.Limits.MaxDistinctMutations + 4,
+				MaxTables: 2, MaxDocuments: fixture.user.Limits.MaxDistinctMutations + 4,
 				MaxBytes: 64 << 20,
 			}, MaxSessions: 128, RetryWindow: 8},
 		)
@@ -131,7 +131,7 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.system.Collection.Put(intentKey[:], foreignIntent); err != nil {
+	if _, err := fixture.system.Table.Put(intentKey[:], foreignIntent); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reopen(); !errors.Is(err, ErrTransactionStateCorrupt) {
@@ -200,7 +200,7 @@ func TestFusedCoordinatorZeroVoteCannotReopenOrCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		for _, row := range []struct{ key, value []byte }{
 			{stateKey, stateValue}, {controlKey[:], controlValue}, {payloadKey[:], payloadValue},
 		} {
@@ -214,9 +214,9 @@ func TestFusedCoordinatorZeroVoteCannotReopenOrCommit(t *testing.T) {
 	}
 	_, err = Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		Options{TxnLimits: durable.TxnLimits{
-			MaxCollections: 2, MaxDocuments: fixture.user.Limits.MaxDistinctMutations + 4,
+			MaxTables: 2, MaxDocuments: fixture.user.Limits.MaxDistinctMutations + 4,
 			MaxBytes: 64 << 20,
 		}, MaxSessions: 128, RetryWindow: 8},
 	)
@@ -286,7 +286,7 @@ func TestTargetAbortFenceReopensAndSettlesExactRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		if putErr := batch.Put(stateKey, stateValue); putErr != nil {
 			return putErr
 		}
@@ -296,9 +296,9 @@ func TestTargetAbortFenceReopensAndSettlesExactRetry(t *testing.T) {
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		Options{TxnLimits: durable.TxnLimits{
-			MaxCollections: 2, MaxDocuments: fixture.user.Limits.MaxDistinctMutations + 4,
+			MaxTables: 2, MaxDocuments: fixture.user.Limits.MaxDistinctMutations + 4,
 			MaxBytes: 64 << 20,
 		}, MaxSessions: 128, RetryWindow: 8},
 	)

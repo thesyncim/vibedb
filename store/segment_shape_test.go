@@ -29,7 +29,7 @@ import (
 // is pinned by Stats: exactly the documents the sighting economics and the
 // duplicate/flat/empty rules admit are shape-taped, and everything else
 // remains classic. The standing GOGC gate stresses the value-array reads and
-// the widening scan under forced stack movement and collection.
+// the widening scan under forced stack movement and table.
 
 // buildShapeTapeSet indexes docs into one ShapeTapes Segment under the given
 // enrichment.
@@ -717,7 +717,7 @@ func TestGCCorruptionShapeTapes(t *testing.T) {
 					}
 				}
 				// Widen a rotating subset under churn and hold the tapes
-				// across a collection before verifying them.
+				// across a table before verifying them.
 				var widened []vibejson.Index
 				for k := range 6 {
 					widened = append(widened, seg.Doc((it*7+k*5)%seg.Len()))
@@ -763,7 +763,7 @@ func TestGCCorruptionShapeTapes(t *testing.T) {
 func TestStoreShapeTapeHeaderSlabAllocOnlyWhenConforming(t *testing.T) {
 	refsPerChunk := func(t *testing.T, doc func(int) string) (refs, docs int) {
 		t.Helper()
-		collection := &Collection{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
+		collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 		for i := range 64 {
 			if _, err := collection.Put(fmt.Sprintf("k%02d", i), []byte(doc(i))); err != nil {
 				t.Fatal(err)

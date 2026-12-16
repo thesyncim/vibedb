@@ -54,7 +54,7 @@ func TestStoreChunkVectorSparseTraversal(t *testing.T) {
 }
 
 func TestStoreCompiledKeyAcrossSnapshotsAndStores(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
 	for key, doc := range map[string]string{
 		"":  `{"v":"empty"}`,
 		"a": `{"v":"old"}`,
@@ -95,17 +95,17 @@ func TestStoreCompiledKeyAcrossSnapshotsAndStores(t *testing.T) {
 		t.Fatalf("compiled retained-snapshot read = (%q,%v)", raw.Bytes(), ok)
 	}
 
-	other := &Collection{Options: Options{}}
+	other := &Table{Options: Options{}}
 	if _, err := other.Put("a", []byte(`{"v":"other-store"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if raw, ok := other.GetRawKey(compiled); !ok || string(raw.Bytes()) != `{"v":"other-store"}` {
-		t.Fatalf("cross-collection fallback = (%q,%v)", raw.Bytes(), ok)
+		t.Fatalf("cross-table fallback = (%q,%v)", raw.Bytes(), ok)
 	}
 }
 
 func TestStoreCompiledKeySteadyAllocs(t *testing.T) {
-	collection := &Collection{Options: Options{ShapeTapes: true}}
+	collection := &Table{Options: Options{ShapeTapes: true}}
 	if _, err := collection.Put("key", []byte(`{"value":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestStoreCompiledKeySteadyAllocs(t *testing.T) {
 }
 
 func TestStoreCompiledKeyMutationDifferential(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 7, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 7, ShapeTapes: true}}
 	const keyCount = 96
 	keys := make([]string, keyCount)
 	compiled := make([]CompiledKey, keyCount)
@@ -197,7 +197,7 @@ func TestStoreMutationSnapshotDifferential(t *testing.T) {
 		{ChunkDocuments: 64, ShapeTapes: true, IndexOptions: document.IndexOptions{HashKeys: true}},
 	} {
 		t.Run(fmt.Sprintf("chunk=%d/shape=%v/post=%v/dict=%v", options.ChunkDocuments, options.ShapeTapes, options.Postings, options.ValueDict), func(t *testing.T) {
-			collection := &Collection{Options: options}
+			collection := &Table{Options: options}
 			want := make(map[string]string)
 			rng := rand.New(rand.NewSource(7))
 			var held []Snapshot
@@ -218,11 +218,11 @@ func TestStoreMutationSnapshotDifferential(t *testing.T) {
 				want[key] = doc
 				if step%97 == 0 {
 					snap51, _ := collection.Snapshot()
-					checkCollectionSnapshot(t, snap51, want)
+					checkTableSnapshot(t, snap51, want)
 				}
 			}
 			snap50, _ := collection.Snapshot()
-			checkCollectionSnapshot(t, snap50, want)
+			checkTableSnapshot(t, snap50, want)
 			for _, snapshot := range held {
 				// Holding old versions while the writer churns is the lifetime
 				// assertion; a traversal under checkptr/race must remain sound.
@@ -243,7 +243,7 @@ func TestStoreMutationSnapshotDifferential(t *testing.T) {
 }
 
 func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 	for i := range 8 {
 		doc := fmt.Sprintf(`{"id":%d,"group":1,"active":true,"name":"old"}`, i)
 		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
@@ -321,7 +321,7 @@ func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
 
 	// Replace the complete live A layout with B. The final cache must contain
 	// only B: sharing live immutable records cannot turn into shape history.
-	churn := &Collection{Options: Options{ChunkDocuments: 3, ShapeTapes: true}}
+	churn := &Table{Options: Options{ChunkDocuments: 3, ShapeTapes: true}}
 	for i := range 3 {
 		_, _ = churn.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"a":%d,"x":true}`, i)))
 	}
@@ -353,7 +353,7 @@ func TestStoreMutationReusesOnlyLiveImmutableStorage(t *testing.T) {
 	}
 }
 
-func checkCollectionSnapshot(t testing.TB, snapshot Snapshot, want map[string]string) {
+func checkTableSnapshot(t testing.TB, snapshot Snapshot, want map[string]string) {
 	t.Helper()
 	if snapshot.Len() != len(want) {
 		t.Fatalf("Snapshot.Len = %d, want %d", snapshot.Len(), len(want))
@@ -382,7 +382,7 @@ func checkCollectionSnapshot(t testing.TB, snapshot Snapshot, want map[string]st
 }
 
 func TestStoreInvalidPutRollback(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 4, ShapeTapes: true, Postings: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 4, ShapeTapes: true, Postings: true}}
 	if _, err := collection.Put("bad", []byte(`{"x":`)); err == nil {
 		t.Fatal("invalid Put succeeded")
 	}
@@ -394,7 +394,7 @@ func TestStoreInvalidPutRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A rolled-back Put leaves the collection able to keep inserting, and a
+	// A rolled-back Put leaves the table able to keep inserting, and a
 	// snapshot taken now keeps its exact 100-row view while the writer churns on.
 	old, _ := collection.Snapshot()
 	for i := range 100 {
@@ -411,7 +411,7 @@ func TestStoreInvalidPutRollback(t *testing.T) {
 }
 
 func TestStoreAddressSpaceOverflow(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 1}}
+	collection := &Table{Options: Options{ChunkDocuments: 1}}
 	collection.mu.Lock()
 	state, err := collection.initLocked()
 	if err != nil {
@@ -427,7 +427,7 @@ func TestStoreAddressSpaceOverflow(t *testing.T) {
 }
 
 func TestStoreSnapshotReadSteadyAllocs(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 	for i := range 32 {
 		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"n":%d,"s":"x"}`, i))); err != nil {
 			t.Fatal(err)
@@ -464,12 +464,12 @@ func TestStoreSnapshotReadSteadyAllocs(t *testing.T) {
 		stats = collection.Stats()
 	})
 	if allocs != 0 || uint64(stats.Keys) != collection.Len() {
-		t.Fatalf("Collection.Stats = (%+v, %.2f allocs), want current zero-allocation counters", stats, allocs)
+		t.Fatalf("Table.Stats = (%+v, %.2f allocs), want current zero-allocation counters", stats, allocs)
 	}
 }
 
 func TestStoreConcurrentSnapshots(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 8, ShapeTapes: true, ValueDict: true, Postings: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true, ValueDict: true, Postings: true}}
 	for i := range 64 {
 		_, _ = collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"n":%d,"s":"same"}`, i)))
 	}
@@ -494,7 +494,7 @@ func TestStoreConcurrentSnapshots(t *testing.T) {
 }
 
 func TestStoreBornWithPostingsProbes(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 4, ShapeTapes: true, Postings: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 4, ShapeTapes: true, Postings: true}}
 	for i := range 14 {
 		_, _ = collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"g":%d,"v":%d}`, i%3, i)))
 	}
@@ -505,11 +505,11 @@ func TestStoreBornWithPostingsProbes(t *testing.T) {
 		t.Fatalf("invalid contains = (%v,%v), want unchanged prefix and error", got, err)
 	}
 	snap, _ := collection.Snapshot()
-	// A collection born with postings carries the physical index on every chunk,
+	// A table born with postings carries the physical index on every chunk,
 	// so the containment probe is served from postings rather than an exact scan.
 	snap.state.Chunks.Each(func(_ uint32, chunk *Chunk) bool {
 		if !chunk.Docs.Postings {
-			t.Fatal("born-with-postings collection left an uncovered chunk")
+			t.Fatal("born-with-postings table left an uncovered chunk")
 		}
 		return true
 	})
@@ -527,7 +527,7 @@ func TestStoreBornWithPostingsProbes(t *testing.T) {
 
 func TestStoreIndexedSnapshotProbeSteadyAllocs(t *testing.T) {
 	seed := func(options Options) Snapshot {
-		collection := &Collection{Options: options}
+		collection := &Table{Options: options}
 		for i := range 32 {
 			if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf(`{"g":%d,"v":%d}`, i%3, i))); err != nil {
 				t.Fatal(err)
@@ -570,7 +570,7 @@ func TestStoreIndexedSnapshotProbeSteadyAllocs(t *testing.T) {
 }
 
 func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
+	collection := &Table{Options: Options{ChunkDocuments: 2, ShapeTapes: true}}
 	src := []byte(`{"v":"owned"}`)
 	created, err := collection.Put("", src)
 	if err != nil || !created {
@@ -581,7 +581,7 @@ func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 	}
 	raw, ok := collection.GetRaw("")
 	if !ok || string(raw.Bytes()) != `{"v":"owned"}` {
-		t.Fatalf("collection retained caller source: (%s,%v)", raw.Bytes(), ok)
+		t.Fatalf("table retained caller source: (%s,%v)", raw.Bytes(), ok)
 	}
 
 	// Options are a construction-time policy. Mutating the public field after
@@ -597,7 +597,7 @@ func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 		t.Fatalf("frozen options stats = %+v, want chunk size 2 and 3 chunks", stats)
 	}
 
-	invalid := &Collection{Options: Options{ChunkDocuments: MaxChunkDocuments + 1}}
+	invalid := &Table{Options: Options{ChunkDocuments: MaxChunkDocuments + 1}}
 	if _, err := invalid.Put("k", []byte(`null`)); err == nil {
 		t.Fatal("Put accepted invalid Options")
 	}
@@ -618,7 +618,7 @@ func TestStoreOwnershipOptionsAndEmptyKey(t *testing.T) {
 // a differential over the exact bytes written.
 func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 	// Seventeen entries — a root plus eight key/value pairs — exceed the
-	// sixteen-entry first entry arena initChunkSegment gives a collection chunk, so
+	// sixteen-entry first entry arena initChunkSegment gives a table chunk, so
 	// each document is guaranteed to take buildDoc's spill path rather than
 	// building in the arena tail. The repeated eighteen-byte string span clears
 	// the dictionary's length floor and recurs, so the sighting gate is
@@ -631,7 +631,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 			i, label, label,
 		)
 	}
-	checkSealed := func(t *testing.T, collection *Collection, want map[string]string) {
+	checkSealed := func(t *testing.T, collection *Table, want map[string]string) {
 		t.Helper()
 		state := collection.state.Load()
 		for id := uint32(0); id < state.Chunks.Count; id++ {
@@ -673,7 +673,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 			}
 		}
 		snapshot, _ := collection.Snapshot()
-		checkCollectionSnapshot(t, snapshot, want)
+		checkTableSnapshot(t, snapshot, want)
 	}
 
 	schema, err := CompileSchema(SchemaDefinition{
@@ -693,7 +693,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 		{"schema", Options{ChunkDocuments: 4, ValueDict: true, Schema: schema}},
 	} {
 		t.Run(variant.name, func(t *testing.T) {
-			collection := &Collection{Options: variant.options}
+			collection := &Table{Options: variant.options}
 			want := make(map[string]string, 10)
 			for i := range 10 {
 				key := fmt.Sprintf("k%d", i)
@@ -757,6 +757,6 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 			}
 		}
 		snapshot, _ := collection.Snapshot()
-		checkCollectionSnapshot(t, snapshot, want)
+		checkTableSnapshot(t, snapshot, want)
 	})
 }

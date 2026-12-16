@@ -100,7 +100,7 @@ func (c *txConflictClock) recordWriteIfNoActive() bool {
 
 type seedBinaryKeys []seedDocument
 
-func (s seedBinaryKeys) Len() int           { return len(s) }
+func (s seedBinaryKeys) Len() int             { return len(s) }
 func (s seedBinaryKeys) Key(index int) []byte { return byteview.Bytes(s[index].key) }
 
 func (c *txConflictClock) recordSeeds(seeds []seedDocument) {
@@ -151,7 +151,7 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 // The latter must advance the logical clock conservatively: allowing a
 // transaction that began before that write to commit would reopen the ABA hole.
 func collectionMutationPublished(
-	collection *durable.Collection,
+	collection *durable.Table,
 	before uint64,
 	err error,
 ) bool {

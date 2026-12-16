@@ -485,7 +485,7 @@ func processMemberManifest(
 		options.Key.ID, keyPath,
 		options.WAL.MaxFileBytes, options.WAL.MaxRecordBytes, options.WAL.MaxRecords,
 		options.WAL.MaxEntries, options.WAL.MaxLiveBytes,
-		options.Apply.MaxSessions, options.Apply.RetryWindow, options.Apply.TxnLimits.MaxCollections,
+		options.Apply.MaxSessions, options.Apply.RetryWindow, options.Apply.TxnLimits.MaxTables,
 		options.Apply.TxnLimits.MaxDocuments, options.Apply.TxnLimits.MaxBytes,
 		options.Apply.RequestLedgerCapacityBytes, options.Apply.RequestLedgerCleanupReserveBytes,
 		ledgerStart, ledgerEnd, ledgerIdentity,

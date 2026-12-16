@@ -22,10 +22,10 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-func newTestPITRMachine(t testing.TB) (*replicatedstate.Machine, replicatedstate.Binding, *durable.Collection) {
+func newTestPITRMachine(t testing.TB) (*replicatedstate.Machine, replicatedstate.Binding, *durable.Table) {
 	t.Helper()
 	dir := t.TempDir()
-	openCol := func(name string, opts durable.Options) *durable.Collection {
+	openCol := func(name string, opts durable.Options) *durable.Table {
 		f, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -81,11 +81,11 @@ func newTestPITRMachine(t testing.TB) (*replicatedstate.Machine, replicatedstate
 			},
 		},
 	}
-	targetOf := func(col *durable.Collection) replicatedstate.CollectionTarget {
-		return replicatedstate.CollectionTarget{
-			Collection: col,
+	targetOf := func(col *durable.Table) replicatedstate.TableTarget {
+		return replicatedstate.TableTarget{
+			Table:      col,
 			Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits: replicatedstate.CollectionLimits{
+			Limits: replicatedstate.TableLimits{
 				MaxKeyBytes:          col.MaxKeyBytes(),
 				MaxDocumentBytes:     col.MaxDocumentBytes(),
 				MaxDistinctMutations: col.MaxBatchDocuments(),
@@ -95,16 +95,16 @@ func newTestPITRMachine(t testing.TB) (*replicatedstate.Machine, replicatedstate
 	}
 	opts := replicatedstate.Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   userCol.MaxBatchDocuments() + sysCol.MaxBatchDocuments(),
-			MaxBytes:       int64(userCol.MaxBatchBytes() + sysCol.MaxBatchBytes()),
+			MaxTables:    2,
+			MaxDocuments: userCol.MaxBatchDocuments() + sysCol.MaxBatchDocuments(),
+			MaxBytes:     int64(userCol.MaxBatchBytes() + sysCol.MaxBatchBytes()),
 		},
 		MaxSessions: 64,
 		RetryWindow: 8,
 	}
 	machine, err := replicatedstate.Open(
 		binding, bootstrap, targetOf(sysCol),
-		replicatedstate.UserCollection{Name: "docs", Target: userColTarget(targetOf(userCol))},
+		replicatedstate.UserTable{Name: "docs", Target: userColTarget(targetOf(userCol))},
 		log, opts,
 	)
 	if err != nil {
@@ -126,7 +126,7 @@ func (pitrAcceptAllValidator) ValidateDelete(_, _ []byte, _ bool) replicatedstat
 	return replicatedstate.MutationValidationAccept
 }
 
-func userColTarget(t replicatedstate.CollectionTarget) replicatedstate.CollectionTarget {
+func userColTarget(t replicatedstate.TableTarget) replicatedstate.TableTarget {
 	t.Validation = replicatedstate.ValidationDeterministicMutation
 	t.ValidationDigest = sha256.Sum256([]byte("pitr-test-validator"))
 	t.Validator = pitrAcceptAllValidator{}
@@ -909,7 +909,7 @@ func TestRestoreToPointInTimeChunkedAndOver64MiB(t *testing.T) {
 	})
 }
 
-func TestRestoreCollectionBatcherOrderingAcrossBoundaries(t *testing.T) {
+func TestRestoreTableBatcherOrderingAcrossBoundaries(t *testing.T) {
 	binding := pitrTestMinimalBinding()
 	mkPut := func(seq uint64, k, v string) ArchivedEntry {
 		return ArchivedEntry{
@@ -953,7 +953,7 @@ func TestRestoreCollectionBatcherOrderingAcrossBoundaries(t *testing.T) {
 		{Group: "g1", Index: 13, LSN: 13, Data: []byte("opaque-raft-cmd")},
 	}
 
-	openTempCol := func(name string) (*durable.Collection, func()) {
+	openTempCol := func(name string) (*durable.Table, func()) {
 		f, col, err := openStagedRestoreDB(filepath.Join(t.TempDir(), name+".vdb"))
 		if err != nil {
 			t.Fatal(err)
@@ -964,11 +964,11 @@ func TestRestoreCollectionBatcherOrderingAcrossBoundaries(t *testing.T) {
 		}
 	}
 
-	// Build reference collection via per-entry commits.
+	// Build reference table via per-entry commits.
 	refCol, closeRef := openTempCol("ref")
 	defer closeRef()
 	for _, e := range entries {
-		if err := applyEntryToRestoredCollection(refCol, e); err != nil {
+		if err := applyEntryToRestoredTable(refCol, e); err != nil {
 			t.Fatalf("ref apply %d: %v", e.Index, err)
 		}
 	}
@@ -988,7 +988,7 @@ func TestRestoreCollectionBatcherOrderingAcrossBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			col, closeCol := openTempCol(tc.name)
 			defer closeCol()
-			batcher := newRestoreCollectionBatcherWithLimits(col, tc.maxDocs, tc.maxBytes)
+			batcher := newRestoreTableBatcherWithLimits(col, tc.maxDocs, tc.maxBytes)
 			for _, e := range entries {
 				if err := batcher.ApplyEntry(e); err != nil {
 					t.Fatalf("batcher ApplyEntry(%d): %v", e.Index, err)
@@ -1114,7 +1114,7 @@ func TestRestoreCollectionBatcherOrderingAcrossBoundaries(t *testing.T) {
 	})
 }
 
-func BenchmarkRestoreCollectionBatching(b *testing.B) {
+func BenchmarkRestoreTableBatching(b *testing.B) {
 	binding := pitrTestMinimalBinding()
 	const numEntries = 500
 	entries := make([]ArchivedEntry, numEntries)
@@ -1143,7 +1143,7 @@ func BenchmarkRestoreCollectionBatching(b *testing.B) {
 			}
 			b.StartTimer()
 			for _, e := range entries {
-				if err := applyEntryToRestoredCollection(col, e); err != nil {
+				if err := applyEntryToRestoredTable(col, e); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -1164,7 +1164,7 @@ func BenchmarkRestoreCollectionBatching(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			batcher := newRestoreCollectionBatcher(col)
+			batcher := newRestoreTableBatcher(col)
 			b.StartTimer()
 			for _, e := range entries {
 				if err := batcher.ApplyEntry(e); err != nil {

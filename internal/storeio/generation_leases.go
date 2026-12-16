@@ -260,7 +260,7 @@ func (l *GenerationLeases) Stats(current uint64) GenerationLeaseStats {
 }
 
 // BeginClose rejects new leases while retaining existing ones. It is separate
-// from Close so collection shutdown can establish reader admission before it
+// from Close so table shutdown can establish reader admission before it
 // performs persistence work, then test quiescence at final teardown.
 func (l *GenerationLeases) BeginClose() {
 	if l == nil {
@@ -310,7 +310,7 @@ type ExtentReclaimerOptions struct {
 	// that could reference it, exactly as for lease holders.
 	Epochs *ReadEpochs
 	// IntervalIndexStorage optionally supplies exact, aligned, pointer-free
-	// backing from the collection's existing metadata arena. Nil keeps the
+	// backing from the table's existing metadata arena. Nil keeps the
 	// standalone constructor self-contained. A non-nil slice transfers
 	// exclusive mutable ownership to the reclaimer: the caller must retain its
 	// backing allocation, but must not read, write, reuse, resize, or release it

@@ -1243,7 +1243,7 @@ func (a *ReplicatedApply) bindReplicatedReadReuseKey(
 		uint64(base.Binding.AllocationGeneration) != key.allocationGen ||
 		key.relation == 0 || int(key.relation) > len(base.Relations) ||
 		base.Relations[int(key.relation)-1].Table != base.UserTable ||
-		prepared.statement.query.Collection() != base.UserTable ||
+		prepared.statement.query.Table() != base.UserTable ||
 		!preparedReadPrimaryKeyMatches(prepared.statement, key) {
 		return key, ErrReplicatedReadReuseUnsupported
 	}
@@ -1327,7 +1327,7 @@ func (s *stmt) replicatedReadReuseEligible() bool {
 		s.query.RequiresCatalog() || s.query.NumJoins() != 0 ||
 		s.views != nil || s.catalogJoin || s.insertSource != nil || s.dependencies != nil ||
 		s.mutation != nil || !serializableDirectRelationSelect(
-		s.tree.Select, s.query.Collection(),
+		s.tree.Select, s.query.Table(),
 	) {
 		return false
 	}

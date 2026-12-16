@@ -159,7 +159,7 @@ func TestPortableSealedTxnMarkerReopenAndFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := marker.AppendDecision(1, testTxnCollectionRefs(1)); err != nil {
+	if _, err := marker.AppendDecision(1, testTxnTableRefs(1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := marker.Sync(); err != nil {
@@ -167,7 +167,7 @@ func TestPortableSealedTxnMarkerReopenAndFailures(t *testing.T) {
 	}
 	write := marker.writeAt
 	marker.writeAt = func([]byte, int64) (int, error) { return 0, syscall.ENOSPC }
-	if seq, err := marker.AppendDecision(2, testTxnCollectionRefs(1)); seq != 0 || !errors.Is(err, syscall.ENOSPC) {
+	if seq, err := marker.AppendDecision(2, testTxnTableRefs(1)); seq != 0 || !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("disk-full decision = %d, %v", seq, err)
 	}
 	marker.writeAt = write

@@ -83,7 +83,7 @@ func onlineMigrationInstalled(
 //     marker, and Abandoned when it does not: the install never became
 //     durable, and nothing may later mistake a newer root for it.
 //   - A retirement intent is adopted or discarded against the root's free set.
-func (c *Collection) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState) error {
+func (c *Table) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState) error {
 	if state == nil || state.root.MigrationManifestOffset == 0 {
 		return nil
 	}
@@ -126,13 +126,13 @@ func (c *Collection) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState)
 	return c.resolveOnlineMigrationRetirementIntentLocked(state, manifestStore, manifest)
 }
 
-// settleOnlineMigrationBaseLocked refuses a collection with a sticky
+// settleOnlineMigrationBaseLocked refuses a table with a sticky
 // persistence failure and makes the current root durable, so a migration
 // step records nothing in its manifest against high waters a crash could
 // still take back. On the deferred lanes the structural flush checkpoints;
 // on async-visible and the chain-fence sync lane it waits for the committer.
 // The caller holds writer.
-func (c *Collection) settleOnlineMigrationBaseLocked() (*fileStoreState, error) {
+func (c *Table) settleOnlineMigrationBaseLocked() (*fileStoreState, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
@@ -160,7 +160,7 @@ func (c *Collection) settleOnlineMigrationBaseLocked() (*fileStoreState, error) 
 // poisonOnlineMigration makes a migration failure whose durable outcome this
 // process cannot know sticky. Only a reopen, which reads the root and the
 // manifest that survived, settles it.
-func (c *Collection) poisonOnlineMigration(what string, err error) error {
+func (c *Table) poisonOnlineMigration(what string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -174,7 +174,7 @@ func emptyMigrationPublicationDescriptor() ([]byte, error) {
 // beginOnlineGenerationMigrationLocked installs a crash-discoverable locator
 // for the two authenticated manifest slots and creates the initial source cut.
 // The caller owns writer exclusively.
-func (c *Collection) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigrationManifestStore, storeio.GenerationMigrationManifest, error) {
+func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigrationManifestStore, storeio.GenerationMigrationManifest, error) {
 	if c == nil || c.closed || c.file == nil {
 		return nil, storeio.GenerationMigrationManifest{}, ErrClosed
 	}
@@ -287,7 +287,7 @@ func (c *Collection) beginOnlineGenerationMigrationLocked() (*storeio.Generation
 // publishOnlineMigrationReservationLocked advances only allocator high waters.
 // The manifest intent is already durable and writer exclusion prevents an
 // unrelated publication from entering between that intent and this root.
-func (c *Collection) publishOnlineMigrationReservationLocked(
+func (c *Table) publishOnlineMigrationReservationLocked(
 	bytes, logicalIDs uint64,
 ) (storeio.UnrootedGenerationReservation, uint64, error) {
 	var reservation storeio.UnrootedGenerationReservation
@@ -357,7 +357,7 @@ func (c *Collection) publishOnlineMigrationReservationLocked(
 	return reservation, nextState.fileEnd, err
 }
 
-func (c *Collection) growOnlineMigrationStaging(
+func (c *Table) growOnlineMigrationStaging(
 	manifestStore *storeio.GenerationMigrationManifestStore,
 	minimumDataBytes, minimumLogicalIDs uint64,
 ) (storeio.UnrootedGenerationReservation, storeio.GenerationMigrationManifest, error) {
@@ -366,7 +366,7 @@ func (c *Collection) growOnlineMigrationStaging(
 	return c.growOnlineMigrationStagingLocked(manifestStore, minimumDataBytes, minimumLogicalIDs)
 }
 
-func (c *Collection) growOnlineMigrationStagingLocked(
+func (c *Table) growOnlineMigrationStagingLocked(
 	manifestStore *storeio.GenerationMigrationManifestStore,
 	minimumDataBytes, minimumLogicalIDs uint64,
 ) (storeio.UnrootedGenerationReservation, storeio.GenerationMigrationManifest, error) {
@@ -409,8 +409,8 @@ func (c *Collection) growOnlineMigrationStagingLocked(
 // extents while reads continue. Publications are observed from before the
 // snapshot cut. A bounded retry loop converges after ordinary foreground bursts
 // while preserving typed starvation/backpressure under a continuously dirty
-// collection.
-func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
+// table.
+func (c *Table) CompactOnline() (OnlineCompactionReport, error) {
 	var total OnlineCompactionReport
 	if c == nil {
 		return total, ErrClosed
@@ -464,7 +464,7 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 			if manifest.Phase != storeio.GenerationMigrationPublished {
 				// Open settles Ready, and an attempt that installs advances
 				// it under its own writer hold, so this only finishes an
-				// advance whose failure left the collection sticky.
+				// advance whose failure left the table sticky.
 				manifest.Phase = storeio.GenerationMigrationPublished
 				if err := manifestStore.Advance(manifest); err != nil {
 					return total, c.poisonOnlineMigration("published manifest", err)
@@ -516,7 +516,7 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 	return total, storeio.ErrGenerationMigrationStarved
 }
 
-func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
+func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	var report OnlineCompactionReport
 	if c == nil {
 		return report, ErrClosed
@@ -820,14 +820,14 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	return report, nil
 }
 
-func (c *Collection) clearOnlineMigrationObserver() {
+func (c *Table) clearOnlineMigrationObserver() {
 	c.writer.Lock()
 	_ = c.committer.SetPublicationObserver(nil)
 	c.onlineMigrationDirty, c.onlineMigrationObserver = nil, nil
 	c.writer.Unlock()
 }
 
-func (c *Collection) buildOnlineCompactionGeneration(
+func (c *Table) buildOnlineCompactionGeneration(
 	snapshot *Snapshot,
 	manifestStore *storeio.GenerationMigrationManifestStore,
 	manifest storeio.GenerationMigrationManifest,
@@ -848,7 +848,7 @@ func (c *Collection) buildOnlineCompactionGeneration(
 	return result, nil
 }
 
-func (c *Collection) buildOnlineCompactionGenerationStage(
+func (c *Table) buildOnlineCompactionGenerationStage(
 	snapshot *Snapshot,
 	manifestStore *storeio.GenerationMigrationManifestStore,
 	manifest storeio.GenerationMigrationManifest,
@@ -1063,7 +1063,7 @@ func (c *Collection) buildOnlineCompactionGenerationStage(
 // returns the exact set of inserted, updated, or deleted keys (up to
 // onlineCompactionCatchupMaxKeys). Any topology change or excess churn
 // declines cleanly with ok=false.
-func (c *Collection) diffOnlineCompactionChangedLeavesLocked(
+func (c *Table) diffOnlineCompactionChangedLeavesLocked(
 	sourceLeafRefs []storeio.ResidentPrimaryRoute,
 ) (dirtyKeys [][]byte, ok bool, err error) {
 	curRouter := c.primaryRouter.Load()
@@ -1175,7 +1175,7 @@ func (c *Collection) diffOnlineCompactionChangedLeavesLocked(
 // graph while writer is held. It returns (superseded, true, nil) when every
 // dirty key fits without splitting/merging leaves; otherwise it declines
 // cleanly with ok=false so the caller falls back to retry/starvation.
-func (c *Collection) catchupOnlineCompactionDirtyLeavesLocked(
+func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 	current *fileStoreState,
 	manifest storeio.GenerationMigrationManifest,
 	sink *storeio.GenerationMigrationChainedSink,
@@ -1546,7 +1546,7 @@ func (c *Collection) catchupOnlineCompactionDirtyLeavesLocked(
 // the build's snapshot still pins the source cut, so every source page it
 // reads is intact, and after the target sink is synced, so the target's
 // staging extents are final. The list goes into staging extents of its own.
-func (c *Collection) stageOnlineCompactionRetirementList(
+func (c *Table) stageOnlineCompactionRetirementList(
 	manifestStore *storeio.GenerationMigrationManifestStore,
 	manifest storeio.GenerationMigrationManifest,
 	sink *storeio.GenerationMigrationChainedSink,
@@ -1573,7 +1573,7 @@ func (c *Collection) stageOnlineCompactionRetirementList(
 	)
 }
 
-func (c *Collection) stageOnlineCompactionRetirementListForState(
+func (c *Table) stageOnlineCompactionRetirementListForState(
 	manifestStore *storeio.GenerationMigrationManifestStore,
 	manifest storeio.GenerationMigrationManifest,
 	source *fileStoreState,

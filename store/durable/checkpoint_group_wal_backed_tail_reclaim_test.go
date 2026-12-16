@@ -71,11 +71,11 @@ func TestCheckpointGroupWALBackedTailReclaimShrinksAfterBulkDelete(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			sysColl, userColl, _, group, cleanup := createWALBackedTestGroup(t, dir, 4096)
-			members := []NamedCollection{
-				{Name: "system", Collection: sysColl},
-				{Name: "user", Collection: userColl},
+			members := []NamedTable{
+				{Name: "system", Table: sysColl},
+				{Name: "user", Table: userColl},
 			}
-			limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 16 << 20}
+			limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 16 << 20}
 
 			applied := uint64(0)
 			// Phase 1: Bulk insert ~2.6-3.0 MiB so user.vjc grows well above tailReclaimMinFileBytes.
@@ -84,11 +84,11 @@ func TestCheckpointGroupWALBackedTailReclaimShrinksAfterBulkDelete(t *testing.T)
 				applied++
 				idx := applied
 				if err := group.UpdateConsecutive(idx, idx, members, limits, func(db *DatabaseBatch) error {
-					sb, err := db.CollectionHandle(sysColl)
+					sb, err := db.TableHandle(sysColl)
 					if err != nil {
 						return err
 					}
-					ub, err := db.CollectionHandle(userColl)
+					ub, err := db.TableHandle(userColl)
 					if err != nil {
 						return err
 					}
@@ -125,11 +125,11 @@ func TestCheckpointGroupWALBackedTailReclaimShrinksAfterBulkDelete(t *testing.T)
 				applied++
 				idx := applied
 				if err := group.UpdateConsecutive(idx, idx, members, limits, func(db *DatabaseBatch) error {
-					sb, err := db.CollectionHandle(sysColl)
+					sb, err := db.TableHandle(sysColl)
 					if err != nil {
 						return err
 					}
-					ub, err := db.CollectionHandle(userColl)
+					ub, err := db.TableHandle(userColl)
 					if err != nil {
 						return err
 					}
@@ -160,7 +160,7 @@ func TestCheckpointGroupWALBackedTailReclaimShrinksAfterBulkDelete(t *testing.T)
 				applied++
 				idx := applied
 				if err := group.UpdateConsecutive(idx, idx, members, limits, func(db *DatabaseBatch) error {
-					sb, err := db.CollectionHandle(sysColl)
+					sb, err := db.TableHandle(sysColl)
 					if err != nil {
 						return err
 					}
@@ -231,11 +231,11 @@ func TestCheckpointGroupWALBackedTailReclaimShrinksAfterBulkDelete(t *testing.T)
 func TestCheckpointGroupWALBackedTailReclaimCrashBeforeAndAfterFloorAdvance(t *testing.T) {
 	dir := t.TempDir()
 	sysColl, userColl, _, group, cleanup := createWALBackedTestGroup(t, dir, 4096)
-	members := []NamedCollection{
-		{Name: "system", Collection: sysColl},
-		{Name: "user", Collection: userColl},
+	members := []NamedTable{
+		{Name: "system", Table: sysColl},
+		{Name: "user", Table: userColl},
 	}
-	limits := TxnLimits{MaxCollections: 4, MaxDocuments: 1024, MaxBytes: 16 << 20}
+	limits := TxnLimits{MaxTables: 4, MaxDocuments: 1024, MaxBytes: 16 << 20}
 
 	const totalKeys = 160
 	const keepKeys = 20
@@ -248,11 +248,11 @@ func TestCheckpointGroupWALBackedTailReclaimCrashBeforeAndAfterFloorAdvance(t *t
 		applied++
 		idx := applied
 		if err := group.UpdateConsecutive(idx, idx, members, limits, func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(sysColl)
+			sb, err := db.TableHandle(sysColl)
 			if err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(userColl)
+			ub, err := db.TableHandle(userColl)
 			if err != nil {
 				return err
 			}
@@ -305,11 +305,11 @@ func TestCheckpointGroupWALBackedTailReclaimCrashBeforeAndAfterFloorAdvance(t *t
 		applied++
 		idx := applied
 		if err := group.UpdateConsecutive(idx, idx, members, limits, func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(sysColl)
+			sb, err := db.TableHandle(sysColl)
 			if err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(userColl)
+			ub, err := db.TableHandle(userColl)
 			if err != nil {
 				return err
 			}
@@ -364,11 +364,11 @@ func TestCheckpointGroupWALBackedTailReclaimCrashBeforeAndAfterFloorAdvance(t *t
 	applied++
 	relocIdx := applied
 	if err := group.UpdateConsecutive(relocIdx, relocIdx, members, limits, func(db *DatabaseBatch) error {
-		sb, err := db.CollectionHandle(sysColl)
+		sb, err := db.TableHandle(sysColl)
 		if err != nil {
 			return err
 		}
-		ub, err := db.CollectionHandle(userColl)
+		ub, err := db.TableHandle(userColl)
 		if err != nil {
 			return err
 		}
@@ -402,11 +402,11 @@ func TestCheckpointGroupWALBackedTailReclaimCrashBeforeAndAfterFloorAdvance(t *t
 	applied++
 	crashIdx := applied
 	if err := group.UpdateConsecutive(crashIdx, crashIdx, members, limits, func(db *DatabaseBatch) error {
-		sb, err := db.CollectionHandle(sysColl)
+		sb, err := db.TableHandle(sysColl)
 		if err != nil {
 			return err
 		}
-		ub, err := db.CollectionHandle(userColl)
+		ub, err := db.TableHandle(userColl)
 		if err != nil {
 			return err
 		}
@@ -478,16 +478,16 @@ func TestCheckpointGroupWALBackedTailReclaimCrashBeforeAndAfterFloorAdvance(t *t
 
 		// Phase B: Replay Cut 4 and advance checkpoint.roots cleanly ->
 		// exactRootProtectedFileEnd drops and ftruncate shrinks user.vjc!
-		reopenedMembers := []NamedCollection{
-			{Name: "system", Collection: rs},
-			{Name: "user", Collection: ru},
+		reopenedMembers := []NamedTable{
+			{Name: "system", Table: rs},
+			{Name: "user", Table: ru},
 		}
 		if err := rg.UpdateConsecutive(crashIdx, crashIdx, reopenedMembers, limits, func(db *DatabaseBatch) error {
-			sb, err := db.CollectionHandle(rs)
+			sb, err := db.TableHandle(rs)
 			if err != nil {
 				return err
 			}
-			ub, err := db.CollectionHandle(ru)
+			ub, err := db.TableHandle(ru)
 			if err != nil {
 				return err
 			}

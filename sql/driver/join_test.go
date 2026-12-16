@@ -491,12 +491,12 @@ func BenchmarkDurableJoinMaterialize(b *testing.B) {
 
 	ctx := context.Background()
 	connection.db.mu.RLock()
-	named := []durable.NamedCollection{
-		{Name: "users", Collection: connection.db.tables["users"].collection},
-		{Name: "orders", Collection: connection.db.tables["orders"].collection},
+	named := []durable.NamedTable{
+		{Name: "users", Table: connection.db.tables["users"].collection},
+		{Name: "orders", Table: connection.db.tables["orders"].collection},
 	}
 	var catalog durable.DatabaseSnapshot
-	err = durable.SnapshotCollectionsIntoContext(ctx, &catalog, named)
+	err = durable.SnapshotTablesIntoContext(ctx, &catalog, named)
 	connection.db.mu.RUnlock()
 	if err != nil {
 		b.Fatal(err)

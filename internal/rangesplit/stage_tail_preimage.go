@@ -12,7 +12,7 @@ import (
 )
 
 // verifyTailPreimages performs one indexed lookup per touched key, never an
-// image scan. The one reusable decode buffer is bounded by the collection's
+// image scan. The one reusable decode buffer is bounded by the table's
 // frozen maximum value size; no old value is retained per operation or copied
 // into the tail frame. A durable receipt permits an already-written after
 // image, but a first attempt must match every exact before image.

@@ -12,7 +12,7 @@ import (
 // page whose complete typed validation ran once at cache admission. All leases
 // are released before return, and a caller-provided destination with enough
 // capacity makes both hits and misses allocation-free.
-func (c *Collection) resolvePrimaryGraph(
+func (c *Table) resolvePrimaryGraph(
 	dst []byte,
 	state *fileStoreState,
 	key []byte,
@@ -26,7 +26,7 @@ func (c *Collection) resolvePrimaryGraph(
 		len(keyBytes) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return dst, false, nil
 	}
-	// The resident router is mutable collection-local acceleration for the
+	// The resident router is mutable table-local acceleration for the
 	// newest published generation. A snapshot whose rooted graph predates a
 	// handle rewrite must retain its old physical route, so it uses the rooted
 	// page-walk oracle instead. That substitution is sound here because every
@@ -53,7 +53,7 @@ func (c *Collection) resolvePrimaryGraph(
 	return dst, found, err
 }
 
-func (c *Collection) containsPrimaryGraph(
+func (c *Table) containsPrimaryGraph(
 	state *fileStoreState,
 	key []byte,
 ) (bool, error) {
@@ -83,7 +83,7 @@ func (c *Collection) containsPrimaryGraph(
 // resolved; the caller chooses the recovery — the rooted page walk for a
 // materialized snapshot cut, a retry against the newer publication for a live
 // read.
-func (c *Collection) resolvePrimaryGraphRouted(
+func (c *Table) resolvePrimaryGraphRouted(
 	dst []byte,
 	state *fileStoreState,
 	generation uint64,
@@ -131,7 +131,7 @@ func (c *Collection) resolvePrimaryGraphRouted(
 	return dst, found, false, err
 }
 
-func (c *Collection) containsPrimaryGraphRouted(
+func (c *Table) containsPrimaryGraphRouted(
 	state *fileStoreState,
 	generation uint64,
 	key []byte,
@@ -190,7 +190,7 @@ func (c *Collection) containsPrimaryGraphRouted(
 // is a checkpoint (its pending parents were folded first), so that state's
 // rooted graph is complete and the page walk is exactly right; retrying there
 // would spin for the whole router rebuild for no benefit.
-func (c *Collection) resolvePrimaryGraphLive(
+func (c *Table) resolvePrimaryGraphLive(
 	dst []byte,
 	state *fileStoreState,
 	generation uint64,
@@ -217,7 +217,7 @@ func (c *Collection) resolvePrimaryGraphLive(
 	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router, admission)
 }
 
-func (c *Collection) containsPrimaryGraphLive(
+func (c *Table) containsPrimaryGraphLive(
 	state *fileStoreState,
 	generation uint64,
 	key []byte,
@@ -242,7 +242,7 @@ func (c *Collection) containsPrimaryGraphLive(
 
 // appendPrimaryLeafValue reads one exact value from the sole compact stripe
 // grammar.
-func (c *Collection) appendPrimaryLeafValue(
+func (c *Table) appendPrimaryLeafValue(
 	dst []byte,
 	lease *storeio.PageLease,
 	storeID [16]byte,
@@ -292,7 +292,7 @@ func (c *Collection) appendPrimaryLeafValue(
 // at admission, then admitted by its exact length and copied. Larger inline
 // bounds size the row with the copy-free length pass first. No new memory
 // holds row bytes before the admission.
-func (c *Collection) appendAdmittedInlineValue(
+func (c *Table) appendAdmittedInlineValue(
 	dst []byte,
 	stripe *storeio.CompactPrimaryStripeView,
 	rank int,
@@ -364,7 +364,7 @@ func primaryLeafContains(
 // resolvePrimaryGraphPageWalk is the rooted resolver retained both as a
 // differential correctness oracle and as the production path for snapshots
 // older than the mutable resident router's reflected generation.
-func (c *Collection) resolvePrimaryGraphPageWalk(
+func (c *Table) resolvePrimaryGraphPageWalk(
 	dst []byte,
 	state *fileStoreState,
 	key []byte,
@@ -372,7 +372,7 @@ func (c *Collection) resolvePrimaryGraphPageWalk(
 	return c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, nil)
 }
 
-func (c *Collection) resolvePrimaryGraphPageWalkAdmitted(
+func (c *Table) resolvePrimaryGraphPageWalkAdmitted(
 	dst []byte,
 	state *fileStoreState,
 	key []byte,
@@ -390,7 +390,7 @@ func (c *Collection) resolvePrimaryGraphPageWalkAdmitted(
 	return dst, found, err
 }
 
-func (c *Collection) containsPrimaryGraphPageWalk(
+func (c *Table) containsPrimaryGraphPageWalk(
 	state *fileStoreState,
 	key []byte,
 ) (bool, error) {
@@ -420,7 +420,7 @@ type primaryLeafPageLookup struct {
 // same catalog, route, and leaf checks as AppendRaw. An existence probe does
 // not walk an overflow payload chain; corruption confined to document bytes is
 // reported when those bytes are actually read.
-func (c *Collection) acquirePrimaryLeafPageWalk(
+func (c *Table) acquirePrimaryLeafPageWalk(
 	state *fileStoreState,
 	key []byte,
 ) (primaryLeafPageLookup, bool, error) {
@@ -585,7 +585,7 @@ func validateOpenedPrimaryGraph(
 	fileEnd uint64,
 ) error {
 	if root.PrimaryRoot == (storeio.PageRef{}) {
-		return fmt.Errorf("vibedb: collection has no ordered-primary root")
+		return fmt.Errorf("vibedb: table has no ordered-primary root")
 	}
 	if root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
 		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
@@ -785,14 +785,14 @@ func withOpenedPrimaryCatalogNode(
 	return visit(&node)
 }
 
-// setupResidentPrimaryLocked builds the collection-local acceleration a
+// setupResidentPrimaryLocked builds the table-local acceleration a
 // primary-layout store needs once its root is known: the mutation scratch sized
 // for the largest leaf, the resident router rebuilt from the catalog, the
 // deferred-lane pending-parent scratch, and the resident exact indexes. It is
 // shared by Open (recovering a persisted primary root) and the fresh-create
 // path (publishing an empty primary root), so both reach an identically wired
-// collection. The writer must be held and the collection not yet reachable.
-func (c *Collection) setupResidentPrimaryLocked(state *fileStoreState) error {
+// table. The writer must be held and the table not yet reachable.
+func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	// Structural mutation renders compact VCS1 into an owned raw workspace before
 	// re-encoding compact VCS1. Large inline rows can require the full 64 KiB
 	// transient extent, so the retained scratch covers that ceiling.
@@ -865,7 +865,7 @@ func (c *Collection) setupResidentPrimaryLocked(state *fileStoreState) error {
 	// Out-of-line overflow staging buffers (overflowChainScratch,
 	// overflowOffsetScratch, overflowRefScratch, overflowValueScratch,
 	// overflowPageScratch, and primaryPendingOverflowRetire) are allocated lazily
-	// on first overflow use/retirement so idle and inline-only collections pay
+	// on first overflow use/retirement so idle and inline-only tables pay
 	// zero overflow-scratch RAM.
 	if c.buffered() || c.synchronous() {
 		pendingCapacity := filePrimaryPendingCapacity(c.options)

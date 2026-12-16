@@ -55,7 +55,7 @@ var recoveryJournalGroupBeforeSyncHook func(through uint64)
 type journalCommitGroup struct {
 	// journal and powerSafe are the stable references a leader syncs through
 	// outside c.writer. They are set once when the journal is paired and never
-	// change for the collection's life — Recycle mutates the RecoveryJournal in
+	// change for the table's life — Recycle mutates the RecoveryJournal in
 	// place, it does not swap the pointer — so a leader may read them with no
 	// lock. Close drains every waiter (durabilityWait) before it closes the
 	// file, so a leader's Sync never races the journal's Close.
@@ -94,13 +94,13 @@ type journalCommitGroup struct {
 	syncState      journalSyncState
 	syncingThrough uint64
 	// failedSyncThrough and failedSync retain the exact per-ticket outcome of a
-	// failed device fence independently from the collection's first sticky
+	// failed device fence independently from the table's first sticky
 	// poison. A concurrent later append can therefore remain a definite global
 	// ENOSPC while tickets covered by this fence receive unknown+EIO.
 	failedSyncThrough uint64
 	failedSync        error
 	// failed is the terminal fallback for tickets not resolved by successful or
-	// failed-sync coverage. It mirrors the collection poison, but it never
+	// failed-sync coverage. It mirrors the table poison, but it never
 	// overrides a stronger per-ticket result.
 	failed error
 }
@@ -114,9 +114,9 @@ const (
 )
 
 // initJournalGroupLocked wires the sequencer to the paired journal. It is called
-// under c.writer from openRecoveryJournalLocked, before the collection is
+// under c.writer from openRecoveryJournalLocked, before the table is
 // reachable, so no waiter can be parked when the references are installed.
-func (c *Collection) initJournalGroupLocked() {
+func (c *Table) initJournalGroupLocked() {
 	g := &c.journalGroup
 	g.journal = c.journal
 	g.powerSafe = c.journalPowerSafe
@@ -179,13 +179,13 @@ func (g *journalCommitGroup) fail(err error) {
 
 // journalGroupAwait blocks until a journal sync (or a checkpoint recycle) has
 // made the caller's deposited record durable, driving the sync itself as the
-// group leader if no other caller is. It is called with NO collection lock held
+// group leader if no other caller is. It is called with NO table lock held
 // (the writer was released after the deposit). A sync failure poisons the
-// collection die-don't-retry and returns the sticky error to every waiter the
+// table die-don't-retry and returns the sticky error to every waiter the
 // failed sync would have covered. Because each waiter already appended a
 // complete record, that error is classified as an unknown commit outcome while
 // preserving the device cause.
-func (c *Collection) journalGroupAwait(target uint64) error {
+func (c *Table) journalGroupAwait(target uint64) error {
 	g := &c.journalGroup
 	g.mu.Lock()
 	for {
@@ -255,7 +255,7 @@ func (c *Collection) journalGroupAwait(target uint64) error {
 		started := time.Now()
 		err := g.journal.Sync(g.powerSafe)
 		if err != nil {
-			// Preserve the collection's first poison while retaining this fence's
+			// Preserve the table's first poison while retaining this fence's
 			// own unknown outcome and root sync cause for every covered ticket.
 			sticky, fence := c.poisonJournalCommitOutcomeUnknownForFence(err)
 			g.mu.Lock()

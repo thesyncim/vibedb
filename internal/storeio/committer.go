@@ -905,10 +905,10 @@ func (c *Committer) DurableGeneration() uint64 {
 // published while it waits and the wait is bounded by one commit.
 //
 // A manual committer persists only what a checkpoint authorizes, and the
-// collection owns that decision along with the fences it needs first. Waiting
+// table owns that decision along with the fences it needs first. Waiting
 // here would park the writer on a worker that is deliberately asleep, so that
 // lane only refreshes the mark for what is already durable and leaves any
-// remaining pressure to the collection's checkpoint path.
+// remaining pressure to the table's checkpoint path.
 func (c *Committer) settleFrameFence(cache *PageCache) error {
 	if c == nil || cache == nil {
 		return ErrInvalidWrite
@@ -964,7 +964,7 @@ func (c *Committer) notifyFailureDrained() {
 }
 
 // SetCallbacks installs lifecycle notifications used by the durable
-// collection to move its reader-visible state without polling on read paths.
+// table to move its reader-visible state without polling on read paths.
 // It must be called before the first Begin. The callbacks run on the private
 // persistence worker and must not call back into Committer methods that wait
 // for worker progress.

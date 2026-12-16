@@ -36,7 +36,7 @@ func TestDatabaseViewZeroAlloc(t *testing.T) {
 	}{
 		{name: "Memory", profile: Memory, colls: []string{"users"}},
 		{name: "Buffered", profile: Buffered, colls: []string{"users"}},
-		{name: "BufferedMultiCollection", profile: Buffered, colls: []string{"users", "orders", "events", "audit"}},
+		{name: "BufferedMultiTable", profile: Buffered, colls: []string{"users", "orders", "events", "audit"}},
 		{name: "Durable", profile: Durable, colls: []string{"users"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,7 +50,7 @@ func TestDatabaseViewZeroAlloc(t *testing.T) {
 			}
 			defer db.Close()
 			for _, name := range tc.colls {
-				if _, err := db.Collection(name).Put("k1", []byte(`{"name":"Ada"}`)); err != nil {
+				if _, err := db.Table(name).Put("k1", []byte(`{"name":"Ada"}`)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -60,7 +60,7 @@ func TestDatabaseViewZeroAlloc(t *testing.T) {
 			// Warm pooled Tx, DatabaseSnapshot, and state cache.
 			for range 2 {
 				if err := db.View(func(tx *Tx) error {
-					out, ok, err := tx.Collection(target).Append(dst[:0], "k1")
+					out, ok, err := tx.Table(target).Append(dst[:0], "k1")
 					if err != nil || !ok || len(out) == 0 {
 						t.Fatalf("warm View: ok=%v len=%d err=%v", ok, len(out), err)
 					}
@@ -73,7 +73,7 @@ func TestDatabaseViewZeroAlloc(t *testing.T) {
 
 			allocs := testing.AllocsPerRun(100, func() {
 				if err := db.View(func(tx *Tx) error {
-					out, ok, err := tx.Collection(target).Append(dst[:0], "k1")
+					out, ok, err := tx.Table(target).Append(dst[:0], "k1")
 					if err != nil || !ok || len(out) == 0 {
 						panic("View Append failed")
 					}
@@ -108,14 +108,14 @@ func TestDatabaseUpdateReadOnlyZeroAlloc(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if _, err := db.Collection("users").Put("k1", []byte(`{"name":"Ada"}`)); err != nil {
+			if _, err := db.Table("users").Put("k1", []byte(`{"name":"Ada"}`)); err != nil {
 				t.Fatal(err)
 			}
 
 			dst := make([]byte, 0, 128)
 			for range 2 {
 				if err := db.Update(func(tx *Tx) error {
-					out, ok, err := tx.Collection("users").Append(dst[:0], "k1")
+					out, ok, err := tx.Table("users").Append(dst[:0], "k1")
 					if err != nil || !ok || len(out) == 0 {
 						t.Fatalf("warm ReadOnly Update: ok=%v err=%v", ok, err)
 					}
@@ -128,7 +128,7 @@ func TestDatabaseUpdateReadOnlyZeroAlloc(t *testing.T) {
 
 			allocs := testing.AllocsPerRun(100, func() {
 				if err := db.Update(func(tx *Tx) error {
-					out, ok, err := tx.Collection("users").Append(dst[:0], "k1")
+					out, ok, err := tx.Table("users").Append(dst[:0], "k1")
 					if err != nil || !ok || len(out) == 0 {
 						panic("ReadOnly Update Append failed")
 					}
@@ -154,10 +154,10 @@ func TestDatabaseUpdateBufferedPutZeroAlloc(t *testing.T) {
 
 	doc := []byte(`{"name":"Ada","status":"active"}`)
 	// Keep an anchor row so delete+restore never empties the leaf.
-	if _, err := db.Collection("users").Put("anchor", doc); err != nil {
+	if _, err := db.Table("users").Put("anchor", doc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("users").Put("k1", doc); err != nil {
+	if _, err := db.Table("users").Put("k1", doc); err != nil {
 		t.Fatal(err)
 	}
 
@@ -165,7 +165,7 @@ func TestDatabaseUpdateBufferedPutZeroAlloc(t *testing.T) {
 	// Warm once so pooled Tx, canonical buffer, and packed lane are resident.
 	for range 2 {
 		if err := db.Update(func(tx *Tx) error {
-			c := tx.Collection("users")
+			c := tx.Table("users")
 			created, err := c.Put("k1", doc)
 			if err != nil || created {
 				t.Fatalf("warm Put: created=%v err=%v", created, err)
@@ -183,7 +183,7 @@ func TestDatabaseUpdateBufferedPutZeroAlloc(t *testing.T) {
 
 	putAllocs := testing.AllocsPerRun(100, func() {
 		if err := db.Update(func(tx *Tx) error {
-			c := tx.Collection("users")
+			c := tx.Table("users")
 			created, err := c.Put("k1", doc)
 			if err != nil || created {
 				panic("Update Put failed")
@@ -205,7 +205,7 @@ func TestDatabaseUpdateBufferedPutZeroAlloc(t *testing.T) {
 	// Verify Delete + Put restore in separate transactions also allocates 0 times.
 	delRestoreAllocs := testing.AllocsPerRun(50, func() {
 		if err := db.Update(func(tx *Tx) error {
-			deleted, err := tx.Collection("users").Delete("k1")
+			deleted, err := tx.Table("users").Delete("k1")
 			if err != nil || !deleted {
 				panic("Update Delete failed")
 			}
@@ -214,7 +214,7 @@ func TestDatabaseUpdateBufferedPutZeroAlloc(t *testing.T) {
 			panic(err)
 		}
 		if err := db.Update(func(tx *Tx) error {
-			created, err := tx.Collection("users").Put("k1", doc)
+			created, err := tx.Table("users").Put("k1", doc)
 			if err != nil || !created {
 				panic("Update restore Put failed")
 			}
@@ -236,10 +236,10 @@ func TestDatabaseUpdateConcurrentClockRecordZeroAlloc(t *testing.T) {
 	defer db.Close()
 
 	doc := []byte(`{"name":"Ada"}`)
-	if _, err := db.Collection("users").Put("anchor", doc); err != nil {
+	if _, err := db.Table("users").Put("anchor", doc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("users").Put("k1", doc); err != nil {
+	if _, err := db.Table("users").Put("k1", doc); err != nil {
 		t.Fatal(err)
 	}
 
@@ -254,7 +254,7 @@ func TestDatabaseUpdateConcurrentClockRecordZeroAlloc(t *testing.T) {
 	// Warm once so users ExternalHistory and its k1 key entry exist.
 	for range 2 {
 		if err := db.Update(func(tx *Tx) error {
-			_, err := tx.Collection("users").Put("k1", doc)
+			_, err := tx.Table("users").Put("k1", doc)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -263,7 +263,7 @@ func TestDatabaseUpdateConcurrentClockRecordZeroAlloc(t *testing.T) {
 
 	allocs := testing.AllocsPerRun(50, func() {
 		if err := db.Update(func(tx *Tx) error {
-			_, err := tx.Collection("users").Put("k1", doc)
+			_, err := tx.Table("users").Put("k1", doc)
 			return err
 		}); err != nil {
 			panic(err)

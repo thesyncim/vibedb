@@ -112,7 +112,7 @@ index lookup does not see current postings.
 - **Space:** at most the pool, and per group about write rate x 6 s x
   (31 bytes + key + before-image).
 
-Two designs were measured and rejected: a durable before-image collection
+Two designs were measured and rejected: a durable before-image table
 written in the same store transaction (about 10x the apply cost, a second
 durable row per entry) and retained store generations (about 31 KB retained
 per 7-byte update, past reads need Raft log replay and an "open past

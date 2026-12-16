@@ -217,7 +217,7 @@ func TestExecutionSessionReclaimDocumentsMatchesAWorstCaseReclaim(t *testing.T) 
 		if !found || view.PhysicalSlotCount != w || machine.state.HistoricalFenceCount != uint64(w) {
 			t.Fatalf("w=%d victim found=%t slots %d, fences %d", w, found, view.PhysicalSlotCount, machine.state.HistoricalFenceCount)
 		}
-		snapshot := pointSnapshot{live: r.fixture.system.Collection}
+		snapshot := pointSnapshot{live: r.fixture.system.Table}
 		var counts sessionReclaimCounts
 		digest := SessionKey(replication.CommandAuthorityExecutionSession, []byte("pin-controller"), victim)
 		rows, reclaimed, ok, err := planExecutionSessionReclaim(snapshot, digest, epoch, nil, &counts)

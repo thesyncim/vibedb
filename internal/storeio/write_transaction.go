@@ -853,7 +853,7 @@ func (t *WriteTransaction) Generation() uint64 {
 	return t.options.Generation
 }
 
-// StoreID returns the transaction's immutable collection identity.
+// StoreID returns the transaction's immutable identity.
 func (t *WriteTransaction) StoreID() [16]byte {
 	if t == nil {
 		return [16]byte{}

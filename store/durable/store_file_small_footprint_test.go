@@ -50,12 +50,12 @@ func TestSmallStoreFootprintEmpty(t *testing.T) {
 				t.Fatalf("Stat: %v", err)
 			}
 			size := info.Size()
-			t.Logf("empty durable collection (%s): %d bytes (%.1f KiB)", tc.name, size, float64(size)/1024)
+			t.Logf("empty durable table (%s): %d bytes (%.1f KiB)", tc.name, size, float64(size)/1024)
 			if size > maxAllowedBytes {
-				t.Fatalf("empty durable collection (%s) = %d bytes, want <= %d bytes", tc.name, size, maxAllowedBytes)
+				t.Fatalf("empty durable table (%s) = %d bytes, want <= %d bytes", tc.name, size, maxAllowedBytes)
 			}
 			if size != 20<<10 {
-				t.Fatalf("empty durable collection (%s) = %d bytes, want exact 20480 bytes (16 KiB header/journal + 4 KiB direct leaf)", tc.name, size)
+				t.Fatalf("empty durable table (%s) = %d bytes, want exact 20480 bytes (16 KiB header/journal + 4 KiB direct leaf)", tc.name, size)
 			}
 
 			report, err := Verify(f)
@@ -110,9 +110,9 @@ func TestSmallStoreFootprintEmpty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Stat: %v", err)
 		}
-		t.Logf("empty indexed durable collection: %d bytes (%.1f KiB)", info.Size(), float64(info.Size())/1024)
+		t.Logf("empty indexed durable table: %d bytes (%.1f KiB)", info.Size(), float64(info.Size())/1024)
 		if info.Size() > maxAllowedBytes {
-			t.Fatalf("empty indexed collection = %d bytes, want <= %d bytes", info.Size(), maxAllowedBytes)
+			t.Fatalf("empty indexed table = %d bytes, want <= %d bytes", info.Size(), maxAllowedBytes)
 		}
 		report, err := Verify(f)
 		if err != nil || !report.OK() {

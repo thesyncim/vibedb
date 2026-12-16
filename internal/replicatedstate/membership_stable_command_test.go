@@ -76,7 +76,7 @@ func TestMembershipStableDataCommandSurvivesMembershipChangeButNotLogicalFences(
 				if err != nil || completion.ResultCode != want {
 					t.Fatalf("result=%d want=%d err=%v", completion.ResultCode, want, err)
 				}
-				reopened, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options)
+				reopened, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options)
 				if err != nil {
 					t.Fatal(err)
 				}

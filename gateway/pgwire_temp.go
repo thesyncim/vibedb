@@ -684,7 +684,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		if !ok {
 			return fmt.Errorf("%w: %q", driver.ErrTableNotFound, tempRef)
 		}
-		col, cErr := hybridDB.CreateCollection(tempRef, store.Options{})
+		col, cErr := hybridDB.CreateTable(tempRef, store.Options{})
 		if cErr != nil {
 			return cErr
 		}
@@ -700,7 +700,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		if fetchErr != nil {
 			return fetchErr
 		}
-		col, cErr := hybridDB.CreateCollection(permRef, store.Options{})
+		col, cErr := hybridDB.CreateTable(permRef, store.Options{})
 		if cErr != nil {
 			return cErr
 		}
@@ -711,7 +711,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		}
 	}
 
-	driving := p.compiled.Collection()
+	driving := p.compiled.Table()
 	if driving == "" {
 		if len(p.permRefs) > 0 {
 			driving = p.permRefs[0]

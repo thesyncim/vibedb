@@ -183,14 +183,14 @@ func validReplicatedGlobalIndexPlacement(
 // copy opened under that same WAL tuple; identity comparison alone likewise
 // cannot revoke a byte-identical copy of the WAL root.
 type ReplicatedShardStoreIdentity struct {
-	Format         uint16
-	Binding        ReplicatedShardStoreBinding
-	LogID          [16]byte
+	Format          uint16
+	Binding         ReplicatedShardStoreBinding
+	LogID           [16]byte
 	UserTable       string
 	UserStorage     string
 	UserPrimaryKeys []string
 	UserLimits      ReplicatedShardStoreLimits
-	Sidecars       ReplicatedShardStoreSidecarProfile
+	Sidecars        ReplicatedShardStoreSidecarProfile
 
 	// Every store carries the same dense relation manifest. Relations is an
 	// exact-length, deeply owned cold slice: a singleton retains one descriptor,
@@ -513,7 +513,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 			if candidate == nil || candidate.collection == nil {
 				continue
 			}
-			if detachErr := core.txnLog.DetachCollection(candidate.collection); detachErr != nil {
+			if detachErr := core.txnLog.DetachTable(candidate.collection); detachErr != nil {
 				core.retired = append(core.retired, retiredTable{
 					name:    pending[i].name + " (unpublished replicated bundle bind)",
 					path:    core.tablePathForMeta(candidate.meta),
@@ -561,7 +561,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		); err != nil {
 			return ReplicatedShardStoreIdentity{}, rollback(err)
 		}
-		if err := core.txnLog.AdoptCollection(candidate.collection); err != nil {
+		if err := core.txnLog.AdoptTable(candidate.collection); err != nil {
 			cleanupErr := core.discardTableStorageLocked(pending[i].name, candidate)
 			candidate.collection = nil
 			candidate.file = nil
@@ -615,13 +615,13 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 	if expected != nil && !expected.Equal(identity) {
 		return ReplicatedShardStoreIdentity{}, rollback(ErrReplicatedShardStoreIdentityMismatch)
 	}
-	members := make([]durable.NamedCollection, len(pending))
+	members := make([]durable.NamedTable, len(pending))
 	for i := range pending {
-		members[i] = durable.NamedCollection{
-			Name: pending[i].name, Collection: pending[i].candidate.collection,
+		members[i] = durable.NamedTable{
+			Name: pending[i].name, Table: pending[i].candidate.collection,
 		}
 	}
-	if err := core.txnLog.ValidateCollections(members); err != nil {
+	if err := core.txnLog.ValidateTables(members); err != nil {
 		return ReplicatedShardStoreIdentity{}, rollback(fmt.Errorf(
 			"%w: transaction-log bundle membership: %v",
 			ErrReplicatedShardStoreProfile, err,
@@ -929,13 +929,13 @@ func (d *Database) bindReplicatedShardStoreExact(
 	); err != nil {
 		return ReplicatedShardStoreIdentity{}, rollbackProfile(err)
 	}
-	if err := core.txnLog.AdoptCollection(candidate.collection); err != nil {
+	if err := core.txnLog.AdoptTable(candidate.collection); err != nil {
 		return ReplicatedShardStoreIdentity{}, rollbackProfile(errors.Join(
 			err, core.discardTableStorageLocked(userTable, candidate),
 		))
 	}
 	rollbackCandidate := func(cause error) error {
-		detachErr := core.txnLog.DetachCollection(candidate.collection)
+		detachErr := core.txnLog.DetachTable(candidate.collection)
 		if detachErr != nil {
 			core.retired = append(core.retired, retiredTable{
 				name: userTable + " (unpublished replicated bind)",
@@ -959,8 +959,8 @@ func (d *Database) bindReplicatedShardStoreExact(
 	if err != nil {
 		return ReplicatedShardStoreIdentity{}, rollbackCandidate(err)
 	}
-	if err := core.txnLog.ValidateCollections([]durable.NamedCollection{{
-		Name: userTable, Collection: candidate.collection,
+	if err := core.txnLog.ValidateTables([]durable.NamedTable{{
+		Name: userTable, Table: candidate.collection,
 	}}); err != nil {
 		return ReplicatedShardStoreIdentity{}, rollbackCandidate(
 			fmt.Errorf(
@@ -994,7 +994,7 @@ func (d *Database) bindReplicatedShardStoreExact(
 			core.catalog.ReplicatedShardStore = nil
 			core.catalogWritePending = previousPending
 			core.advanceLayoutEpochLocked()
-			detachErr := core.txnLog.DetachCollection(candidate.collection)
+			detachErr := core.txnLog.DetachTable(candidate.collection)
 			if detachErr != nil {
 				core.retired = append(core.retired, retiredTable{
 					name: userTable + " (unpublished replicated bind)",
@@ -1150,7 +1150,7 @@ func OpenReplicatedShardStoreForSettlement(
 }
 
 // ReplicatedShardStoreIdentity returns the complete immutable binding and
-// explicit collection profile. Ordinary/local shard catalogs are unbound.
+// explicit table profile. Ordinary/local shard catalogs are unbound.
 func (d *Database) ReplicatedShardStoreIdentity() (ReplicatedShardStoreIdentity, error) {
 	if d == nil || d.connector == nil {
 		return ReplicatedShardStoreIdentity{}, ErrDatabaseClosed
@@ -1354,7 +1354,7 @@ func validateOpenedReplicatedCatalog(d *database) error {
 	if !actual.Equal(r) {
 		return ErrReplicatedShardStoreIdentityMismatch
 	}
-	members := make([]durable.NamedCollection, 0, int(r.RelationCount)+1)
+	members := make([]durable.NamedTable, 0, int(r.RelationCount)+1)
 	for ordinal := 0; ordinal < int(r.RelationCount); ordinal++ {
 		relation := r.Relations[ordinal]
 		table := d.tables[relation.Table]
@@ -1364,22 +1364,22 @@ func validateOpenedReplicatedCatalog(d *database) error {
 				ErrReplicatedShardStoreProfile, relation.Table,
 			)
 		}
-		members = append(members, durable.NamedCollection{
-			Name: relation.Table, Collection: table.collection,
+		members = append(members, durable.NamedTable{
+			Name: relation.Table, Table: table.collection,
 		})
 	}
 	if d.catalog.ReplicatedApply != nil {
-		if err := validateReplicatedApplyCollection(
-			d.replicatedApplyCollection, d.catalog.ReplicatedApply.SystemLimits,
+		if err := validateReplicatedApplyTable(
+			d.replicatedApplyTable, d.catalog.ReplicatedApply.SystemLimits,
 			d.catalog.ReplicatedApply.Sidecars,
 		); err != nil {
 			return err
 		}
-		members = append(members, durable.NamedCollection{
-			Name:       replicatedstate.SystemCollectionName,
-			Collection: d.replicatedApplyCollection,
+		members = append(members, durable.NamedTable{
+			Name:  replicatedstate.SystemTableName,
+			Table: d.replicatedApplyTable,
 		})
-		if capture := d.replicatedCaptureCollection; capture != nil {
+		if capture := d.replicatedCaptureTable; capture != nil {
 			limits := d.catalog.ReplicatedApply.CaptureLimits
 			if !capture.HasOpaqueValues() || !capture.HasSynchronousDurability() ||
 				capture.MaxKeyBytes() != limits.MaxKeyBytes ||
@@ -1388,13 +1388,13 @@ func validateOpenedReplicatedCatalog(d *database) error {
 				capture.MaxBatchBytes() != limits.MaxBatchBytes {
 				return ErrReplicatedApplyMismatch
 			}
-			members = append(members, durable.NamedCollection{
-				Name:       replicatedstate.TransitionCaptureCollectionName,
-				Collection: capture,
+			members = append(members, durable.NamedTable{
+				Name:  replicatedstate.TransitionCaptureTableName,
+				Table: capture,
 			})
 		}
 	}
-	if err := d.txnLog.ValidateCollections(members); err != nil {
+	if err := d.txnLog.ValidateTables(members); err != nil {
 		return fmt.Errorf("%w: transaction-log membership: %v", ErrReplicatedShardStoreProfile, err)
 	}
 	if d.txnLog.Options() != (durable.TxnLogOptions{

@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// A sourceKind discriminates the collection a Source names. The invalid state
+// A sourceKind discriminates the table a Source names. The invalid state
 // is deliberately the zero value, so a Source that was declared but never
 // constructed is rejected by RunInto instead of silently executing over an
 // empty Segment and returning a plausible, wrong, empty result.
@@ -31,7 +31,7 @@ const (
 	sourceFileColumnar
 )
 
-// A Source is the collection a compiled query runs over. Construct one with
+// A Source is the table a compiled query runs over. Construct one with
 // exactly one of [FromSegment], [FromSnapshot], [FromFile], [FromFileRange],
 // [FromValidatedRaw], [FromFileOverlay], [FromSnapshotOverlay], [FromDatabase],
 // or [FromFileDatabase]; the zero Source names nothing and every execution
@@ -39,7 +39,7 @@ const (
 //
 // Source is a concrete discriminated struct rather than an interface. A
 // Segment, a heap snapshot, a durable snapshot, an overlay, and a coherent
-// multi-collection snapshot expose materially different operations and
+// multi-table snapshot expose materially different operations and
 // lifetimes; an interface would not remove their dispatch. Keeping the handle
 // concrete also preserves [Query.RunInto]'s warmed allocation-free boundary
 // without relying on whether a particular snapshot value can be boxed without
@@ -62,8 +62,8 @@ type Source struct {
 	name    string
 }
 
-// NamedSnapshot pairs a collection name with its immutable heap snapshot for
-// multi-collection execution constructed directly via [store.Builder].
+// NamedSnapshot pairs a table name with its immutable heap snapshot for
+// multi-table execution constructed directly via [store.Builder].
 type NamedSnapshot struct {
 	Name     string
 	Snapshot store.Snapshot
@@ -74,7 +74,7 @@ type heapCatalog struct {
 	named []NamedSnapshot
 }
 
-func (c heapCatalog) Collection(name string) (store.Snapshot, bool) {
+func (c heapCatalog) Table(name string) (store.Snapshot, bool) {
 	if len(c.named) != 0 {
 		for i := range c.named {
 			if c.named[i].Name == name {
@@ -83,7 +83,7 @@ func (c heapCatalog) Collection(name string) (store.Snapshot, bool) {
 		}
 		return store.Snapshot{}, false
 	}
-	return c.db.Collection(name)
+	return c.db.Table(name)
 }
 
 // ValidatedRawSource holds one validated JSON document for synchronous point
@@ -125,7 +125,7 @@ func (s Source) subquerySource(outer, collection string) (Source, error) {
 		}
 	}
 	return Source{}, fmt.Errorf(
-		"query: subquery reads collection %q beside %q, so both must come from one database snapshot; use FromDatabase or FromFileDatabase",
+		"query: subquery reads table %q beside %q, so both must come from one database snapshot; use FromDatabase or FromFileDatabase",
 		collection, outer)
 }
 
@@ -181,7 +181,7 @@ func FromFile(s *durable.Snapshot) Source {
 }
 
 // ColumnarSchema describes the ordered column names of a "VCSB" columnar
-// durable collection so query execution can push down column projections
+// durable table so query execution can push down column projections
 // directly to ScanColumnarInto without probing the first leaf on every call.
 type ColumnarSchema struct {
 	Columns []string
@@ -241,7 +241,7 @@ func (s *FileRangeSource) Bind(lower, upper []byte, lowerExclusive bool) {
 
 // BindPrimaryOrder certifies that the snapshot's native keys encode this unique
 // document path (an RFC 6901 pointer) in the query scalar's ascending order.
-// Callers must own that schema invariant; arbitrary durable collections need not store matching keys.
+// Callers must own that schema invariant; arbitrary durable tables need not store matching keys.
 // Bind clears the certificate before every reuse.
 func (s *FileRangeSource) BindPrimaryOrder(path string) {
 	if s != nil {
@@ -352,16 +352,16 @@ func FromSnapshotOverlay(s store.Snapshot, overlay *FileOverlaySource) Source {
 	}
 }
 
-// FromDatabase names collection as the driving side of a query executed
-// against catalog, a [store.DatabaseSnapshot] capturing every collection at one
-// instant. Execution over the driving collection is exactly [FromSnapshot]'s;
+// FromDatabase names table as the driving side of a query executed
+// against catalog, a [store.DatabaseSnapshot] capturing every table at one
+// instant. Execution over the driving table is exactly [FromSnapshot]'s;
 // what the catalog adds is the ability to resolve a join clause's inner
-// collection at that same instant.
+// table at that same instant.
 //
 // This is the heap Source a query with a join accepts. The durable counterpart
 // is [FromFileDatabase]. Requiring one of those catalog snapshots is the reason
 // snapshot skew across a join is not expressible rather than merely
-// discouraged. Two separately taken snapshots can disagree — one collection
+// discouraged. Two separately taken snapshots can disagree — one table
 // observed before a commit and another after it — and a join resolving
 // references against a state its driving side never saw would return rows that
 // were never simultaneously true. Taking the catalog and the driving name
@@ -373,19 +373,19 @@ func FromDatabase(catalog store.DatabaseSnapshot, collection string) Source {
 	return Source{kind: sourceDatabase, catalog: heapCatalog{db: catalog}, name: collection}
 }
 
-// FromNamedSnapshots names collection as the driving side of a query executed
+// FromNamedSnapshots names table as the driving side of a query executed
 // against a caller-assembled set of immutable heap snapshots (for example,
 // materialized in bulk via [store.NewBuilder]).
 func FromNamedSnapshots(snapshots []NamedSnapshot, collection string) Source {
 	return Source{kind: sourceDatabase, catalog: heapCatalog{named: snapshots}, name: collection}
 }
 
-// FromFileDatabase names collection as the driving side of a query executed
+// FromFileDatabase names table as the driving side of a query executed
 // against catalog, a [durable.DatabaseSnapshot] capturing every collection in a
 // durable database at one instant. It is [FromDatabase] for the persistent
-// backend: execution over the driving collection is exactly [FromFile]'s, and
+// backend: execution over the driving table is exactly [FromFile]'s, and
 // what the catalog adds is the ability to resolve a join clause's inner
-// collection at that same instant.
+// table at that same instant.
 //
 // It is the only durable Source a query with a join accepts, for the reason
 // [FromDatabase] gives — two separately taken durable snapshots can disagree,
@@ -413,7 +413,7 @@ func FromFileDatabase(catalog durable.DatabaseSnapshot, collection string) Sourc
 // Query stays safe for concurrent execution; give each goroutine its own Exec.
 //
 // Result cells produced from a Segment or a heap snapshot borrow that
-// collection and this Exec's Workspace, and stay valid until the collection is
+// table and this Exec's Workspace, and stay valid until the table is
 // modified or the next RunInto reuses this Exec. Cells produced from a durable
 // snapshot are copied into Result-owned storage instead, because the page
 // frames they were read from may be evicted as soon as the snapshot is closed.
@@ -455,7 +455,7 @@ type Exec struct {
 	// overlayDocs is the retained materialization scratch [FromSnapshotOverlay]
 	// refills before handing the merged view to the Segment executor. Keeping
 	// it on Exec is what makes a warmed overlay read reuse Segment capacity
-	// instead of allocating a fresh collection on every RunInto.
+	// instead of allocating a fresh table on every RunInto.
 	overlayDocs  store.Segment
 	overlayMerge snapshotOverlayMerge
 }
@@ -466,7 +466,7 @@ type Exec struct {
 // allocation-free; Release is for after one unusually large execution whose
 // working set should not stay pinned for the rest of e's lifetime. It also
 // drops the document bytes and decoded text the last Result borrowed, letting
-// the collection those views point into be collected.
+// the table those views point into be collected.
 func (e *Exec) Release() {
 	if e == nil {
 		return
@@ -494,7 +494,7 @@ func (q *Query) Run(src Source) (Result, error) {
 	// it returns the Result and drops the Exec — so it retires them itself.
 	// Leaving that to the cleanup registered against an abandoned Exec would
 	// make a loop of one-shot queries accumulate parked goroutines until a
-	// collection it does not allocate enough to provoke. The Result is
+	// table it does not allocate enough to provoke. The Result is
 	// unaffected: a durable execution's cells own their bytes.
 	e.file.stopPool()
 	return e.Result, err
@@ -510,7 +510,7 @@ func (q *Query) Run(src Source) (Result, error) {
 // the whole-execution [ExecOptions.AggregateBytes] budget.
 //
 // RunInto overwrites e.Result and e.Stats and leaves e.Options alone. It
-// rejects the zero Source, which names no collection at all: a query that
+// rejects the zero Source, which names no table at all: a query that
 // forgets its source must fail rather than report an empty result.
 func (q *Query) RunInto(e *Exec, src Source) (err error) {
 	return q.runInto(e, src, nil)
@@ -540,14 +540,14 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 	defer func() {
 		// Candidate planning retains only reusable scratch. Unbind its borrowed
 		// durable snapshot at the call boundary so a warm Exec never keeps a
-		// closed collection graph alive between executions.
+		// closed table graph alive between executions.
 		e.file.index.Reset(nil)
 		if err != nil {
 			e.Result.abortResult()
 			// Any failed bind or execution can leave earlier clauses fully
 			// bound, not only cancellation. Drop every borrowed inner snapshot
 			// and worker evaluator binding now so a warm Exec never pins a
-			// closed collection graph until its next successful run. Retained
+			// closed table graph until its next successful run. Retained
 			// owned capacity remains warm.
 			e.Workspace.clearBorrowedViews()
 			e.Workspace.resetJoinBindings()
@@ -706,10 +706,10 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 		e.Stats = ExecStats{}
 		return p.runSnapshotOverlayInto(e, src.heap, overlay)
 	case sourceFileDatabase:
-		driving, ok := src.files.Collection(src.name)
+		driving, ok := src.files.Table(src.name)
 		if !ok {
 			return fmt.Errorf(
-				"query: FromFileDatabase names collection %q, which the database snapshot does not hold",
+				"query: FromFileDatabase names table %q, which the database snapshot does not hold",
 				src.name)
 		}
 		if driving == nil {
@@ -717,26 +717,26 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 		}
 		return p.runFileInto(e, driving, src.files, nil)
 	case sourceDatabase:
-		driving, ok := src.catalog.Collection(src.name)
+		driving, ok := src.catalog.Table(src.name)
 		if !ok {
 			return fmt.Errorf(
-				"query: FromDatabase names collection %q, which the database snapshot does not hold",
+				"query: FromDatabase names table %q, which the database snapshot does not hold",
 				src.name)
 		}
 		e.Stats = ExecStats{}
 		return p.runSnapshotInto(e, driving, src.catalog)
 	default:
 		return fmt.Errorf(
-			"query: the zero Source names no collection; " +
+			"query: the zero Source names no table; " +
 				"build one with FromSegment, FromSnapshot, FromFile, FromFileRange, FromFileOverlay, " +
 				"FromSnapshotOverlay, FromDatabase, or FromFileDatabase",
 		)
 	}
 }
 
-// runEmptyFileDatabaseInto executes a cataloged durable collection whose
+// runEmptyFileDatabaseInto executes a cataloged durable table whose
 // representation is nil because no durable file has ever been allocated for
-// it. This state is distinct from an absent collection: the source dispatch
+// it. This state is distinct from an absent table: the source dispatch
 // above proves the driving name is present, and this method proves every join
 // dependency is present before taking the zero-row path.
 //
@@ -760,9 +760,9 @@ func (p *plan) runEmptyFileDatabaseInto(
 		return err
 	}
 	for i := range p.joins {
-		if _, ok := catalog.Collection(p.joins[i].collection); !ok {
+		if _, ok := catalog.Table(p.joins[i].collection); !ok {
 			return fmt.Errorf(
-				"query: join: collection %q is not in the database snapshot",
+				"query: join: table %q is not in the database snapshot",
 				p.joins[i].collection,
 			)
 		}
@@ -785,8 +785,8 @@ func (p *plan) runEmptyFileDatabaseInto(
 	return err
 }
 
-// rejectJoins refuses a join plan on a Source that names one collection. There
-// is no catalog behind such a Source to resolve the inner collection from, and
+// rejectJoins refuses a join plan on a Source that names one table. There
+// is no catalog behind such a Source to resolve the inner table from, and
 // resolving it from a second, independently taken snapshot is precisely the
 // skew a join must not be able to express — so this is a hard rejection rather
 // than a fallback that would quietly answer a different question.
@@ -796,13 +796,13 @@ func rejectJoins(p *plan, constructor string) error {
 	}
 	if len(p.joins) == 0 {
 		return fmt.Errorf(
-			"query: this query has a correlated subquery over collection %q, so both sides must come from one "+
+			"query: this query has a correlated subquery over table %q, so both sides must come from one "+
 				"database snapshot; build the Source with FromDatabase or FromFileDatabase instead of %s",
 			p.marks[0].collection, constructor,
 		)
 	}
 	return fmt.Errorf(
-		"query: this query joins collection %q, so both sides must come from one "+
+		"query: this query joins table %q, so both sides must come from one "+
 			"database snapshot; build the Source with FromDatabase or "+
 			"FromFileDatabase instead of %s",
 		p.joins[0].collection, constructor)

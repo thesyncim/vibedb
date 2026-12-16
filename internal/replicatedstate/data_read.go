@@ -98,7 +98,7 @@ func (m *Machine) dataReadCutInto(
 	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut, asOf *AsOfReadCut,
 ) error {
 	if m == nil || dst == nil || ids != nil && len(ids) == 0 || len(ids) > replication.MaxRelationsPerBundle {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	if dst.open {
 		return ErrDataReadOpen
@@ -127,12 +127,12 @@ func (m *Machine) dataReadCutInto(
 	for _, id := range ids {
 		if id == 0 || int(id) > len(m.relations) || m.relations[id-1].id != id {
 			m.mu.RUnlock()
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 		bit := uint64(1) << (id - 1)
 		if selected&bit != 0 {
 			m.mu.RUnlock()
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 		if _, ok := m.relations[id-1].target.Validator.(OwnershipPointValidator); !ok && !full {
 			m.mu.RUnlock()
@@ -152,7 +152,7 @@ func (m *Machine) dataReadCutInto(
 	}
 	// SnapshotInto retains its workspace; no row copy, system scan, or backup
 	// certificate is needed. Apply already maintains the publication invariant.
-	if err := durable.SnapshotCollectionsInto(&dst.cut, m.members); err != nil {
+	if err := durable.SnapshotTablesInto(&dst.cut, m.members); err != nil {
 		m.mu.RUnlock()
 		m.mu.Lock()
 		failed := m.fail(err)
@@ -161,7 +161,7 @@ func (m *Machine) dataReadCutInto(
 	}
 	for _, id := range ids {
 		relation := &m.relations[id-1]
-		snapshot, ok := dst.cut.CollectionHandle(relation.target.Collection)
+		snapshot, ok := dst.cut.TableHandle(relation.target.Table)
 		if !ok || snapshot == nil {
 			clear(dst.relations[:])
 			clear(dst.validators[:])

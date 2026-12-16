@@ -31,7 +31,7 @@ type Stats struct {
 	// Go HeapAlloc on supported Unix platforms. It remains process RSS.
 	ExternalKeyBytes uint64
 	// ExternalDocumentBytes is pointer-free document descriptors plus any
-	// collection-owned packed source/tape blocks outside Go HeapAlloc on supported
+	// table-owned packed source/tape blocks outside Go HeapAlloc on supported
 	// Unix platforms. Caller-owned mapped image bytes remain separate.
 	ExternalDocumentBytes uint64
 	// ExternalIndexBytes is immutable exact-index page/directory storage
@@ -43,7 +43,7 @@ type Stats struct {
 // Stats returns current writer and publication counters without traversing
 // documents or allocating. It briefly takes the writer mutex so reclamation
 // counters describe the same instant as the published state.
-func (c *Collection) Stats() Stats {
+func (c *Table) Stats() Stats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state := c.state.Load()

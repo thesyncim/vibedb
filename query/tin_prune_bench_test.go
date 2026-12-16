@@ -17,7 +17,7 @@ import (
 // in candidates_mask.go.
 func BenchmarkSQLMatchPrunedHeapScan(b *testing.B) {
 	db := &store.Database{}
-	coll, err := db.CreateCollection("docs", store.Options{})
+	coll, err := db.CreateTable("docs", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}

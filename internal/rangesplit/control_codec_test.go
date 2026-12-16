@@ -61,7 +61,7 @@ func TestSourceCaptureDescriptorReflectsPublishedCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	descriptor, err := capture.Descriptor()
-	if err != nil || descriptor.Head.Applied != capture.Head() || descriptor.Collection != "docs" {
+	if err != nil || descriptor.Head.Applied != capture.Head() || descriptor.Table != "docs" {
 		t.Fatalf("descriptor=%+v err=%v", descriptor, err)
 	}
 	if err = partitioner.ValidateSourceCaptureDescriptor(descriptor); err != nil {
@@ -140,7 +140,7 @@ func TestSplitControlAppendDoesNotAllocateWithCapacity(t *testing.T) {
 	descriptor := testSourceCaptureDescriptor()
 	artifacts := testChildArtifactControlSet()
 	tail := testTailControlCursor()
-	captureBuffer := make([]byte, 0, captureControlHeaderBytes+len(descriptor.Collection)+sha256.Size)
+	captureBuffer := make([]byte, 0, captureControlHeaderBytes+len(descriptor.Table)+sha256.Size)
 	artifactBuffer := make([]byte, 0, MaxArtifactControlRecordBytes)
 	tailBuffer := make([]byte, 0, tailControlBytes)
 	var captureWorkspace, artifactWorkspace, tailWorkspace SplitControlRecordWorkspace
@@ -244,7 +244,7 @@ func FuzzOpenRetainedPruneCursorCanonical(f *testing.F) {
 
 func testSourceCaptureDescriptor() SourceCaptureDescriptor {
 	return SourceCaptureDescriptor{
-		PlanDigest: testControlDigest(1), PlacementDigest: testControlDigest(2), Collection: "docs",
+		PlanDigest: testControlDigest(1), PlacementDigest: testControlDigest(2), Table: "docs",
 		Base:        ChildArtifactSourceCut{DataChainDigest: testControlDigest(3), BaseDigest: testControlDigest(4), EntryDigest: testControlDigest(5), Applied: 10, Term: 2, RouteGeneration: 7},
 		Head:        ChildArtifactSourceCut{DataChainDigest: testControlDigest(6), BaseDigest: testControlDigest(4), EntryDigest: testControlDigest(7), Applied: 12, Term: 3, RouteGeneration: 8},
 		Coordinates: TailSourceCoordinates{OwnershipEpoch: 4, RoutingVersion: 5, RouteGeneration: 8},

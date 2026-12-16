@@ -25,7 +25,7 @@ func TestExplainReturnsSourceAwarePlanWithoutScanningRows(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"node":"scan"`,
-		`"collection":"docs"`,
+		`"table":"docs"`,
 		`"access_path":"primary-key-point-or-scan"`,
 		`"scope":"source-aware"`,
 		`"predicate":{"kind":"comparison","path":"id","operator":"="}`,
@@ -121,7 +121,7 @@ func assertExplainAnalyzeJoin(
 		t.Fatalf("EXPLAIN ANALYZE JOIN returned invalid JSON: %s", plan)
 	}
 	for _, want := range []string{
-		`"collection":"orders"`,
+		`"table":"orders"`,
 		`"analyze":{`,
 		`"rows":` + strconv.Itoa(wantRows),
 	} {

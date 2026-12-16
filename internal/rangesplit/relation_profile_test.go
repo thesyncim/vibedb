@@ -21,8 +21,8 @@ func testRelationPartitioner(t testing.TB) (*Partitioner, BundleProfile) {
 		t.Fatal(err)
 	}
 	profile := BundleProfile{SchemaGeneration: 7, SourceManifest: [32]byte{1}, ChildManifests: [][32]byte{{2}, {3}},
-		Relations: []RelationProfile{{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: "docs"},
-			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Collection: "email_index", GlobalIndex: replicatedstate.GlobalIndexProfile{
+		Relations: []RelationProfile{{Relation: 1, Kind: replicatedstate.RelationJSON, Table: "docs"},
+			{Relation: 2, Kind: replicatedstate.RelationGlobalIndex, Table: "email_index", GlobalIndex: replicatedstate.GlobalIndexProfile{
 				IndexID: 41, Incarnation: 3, LocatorCount: 1, KeyEncoding: replicatedstate.GlobalIndexKeyCanonicalTuple,
 				KeyArity: 1, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, BucketBits: 17,
 			}}}}
@@ -62,11 +62,11 @@ func TestRelationProfileBindsBothOrdersAndOwnsMetadata(t *testing.T) {
 		t.Fatal("source schema comparison was not exact")
 	}
 	profile.ChildManifests[0][0]++
-	profile.Relations[1].Collection = "changed"
+	profile.Relations[1].Table = "changed"
 	if manifest, ok := left.ChildManifest(0); !ok || manifest != ([32]byte{2}) {
 		t.Fatal("child manifest aliases input")
 	}
-	if relation, _ := left.Relation(2); relation.Collection != "email_index" {
+	if relation, _ := left.Relation(2); relation.Table != "email_index" {
 		t.Fatal("relation slice aliases input")
 	}
 	if _, err := left.BindRelations(profile); err == nil {
@@ -96,7 +96,7 @@ func TestRelationProfileEveryDescriptorFieldCommits(t *testing.T) {
 		"generation":  func(b *BundleProfile) { b.SchemaGeneration++ },
 		"source":      func(b *BundleProfile) { b.SourceManifest[0]++ },
 		"child":       func(b *BundleProfile) { b.ChildManifests[1][0]++ },
-		"collection":  func(b *BundleProfile) { b.Relations[1].Collection += "x" },
+		"collection":  func(b *BundleProfile) { b.Relations[1].Table += "x" },
 		"index":       func(b *BundleProfile) { b.Relations[1].GlobalIndex.IndexID++ },
 		"incarnation": func(b *BundleProfile) { b.Relations[1].GlobalIndex.Incarnation++ },
 		"locator":     func(b *BundleProfile) { b.Relations[1].GlobalIndex.LocatorCount++ },
@@ -138,13 +138,13 @@ func TestRelationProfileRejectsMalformedAndForeignSlots(t *testing.T) {
 		"sparse":          func(b *BundleProfile) { b.Relations[1].Relation = 3 },
 		"duplicate":       func(b *BundleProfile) { b.Relations[1].Relation = 1 },
 		"reordered":       func(b *BundleProfile) { b.Relations[0], b.Relations[1] = b.Relations[1], b.Relations[0] },
-		"duplicate name":  func(b *BundleProfile) { b.Relations[1].Collection = b.Relations[0].Collection },
-		"foreign base":    func(b *BundleProfile) { b.Relations[0].Collection = "other" },
+		"duplicate name":  func(b *BundleProfile) { b.Relations[1].Table = b.Relations[0].Table },
+		"foreign base":    func(b *BundleProfile) { b.Relations[0].Table = "other" },
 		"long name": func(b *BundleProfile) {
-			b.Relations[1].Collection = strings.Repeat("x", replication.MaxIdentityBytes+1)
+			b.Relations[1].Table = strings.Repeat("x", replication.MaxIdentityBytes+1)
 		},
-		"nul name":       func(b *BundleProfile) { b.Relations[1].Collection = "a\x00b" },
-		"utf8 name":      func(b *BundleProfile) { b.Relations[1].Collection = "\xff" },
+		"nul name":       func(b *BundleProfile) { b.Relations[1].Table = "a\x00b" },
+		"utf8 name":      func(b *BundleProfile) { b.Relations[1].Table = "\xff" },
 		"unknown kind":   func(b *BundleProfile) { b.Relations[1].Kind++ },
 		"json metadata":  func(b *BundleProfile) { b.Relations[0].GlobalIndex = b.Relations[1].GlobalIndex },
 		"index identity": func(b *BundleProfile) { b.Relations[1].GlobalIndex.IndexID = 0 },
@@ -175,7 +175,7 @@ func TestRelationProfileRejectsMalformedAndForeignSlots(t *testing.T) {
 	if p.RelationCount() != 1 {
 		t.Fatal("singleton changed")
 	}
-	if r, ok := p.Relation(1); !ok || r.Kind != replicatedstate.RelationJSON || r.Collection != "docs" {
+	if r, ok := p.Relation(1); !ok || r.Kind != replicatedstate.RelationJSON || r.Table != "docs" {
 		t.Fatal("singleton descriptor")
 	}
 }
@@ -225,13 +225,13 @@ func TestPortableRelationProfileMaximumShapeAndBounds(t *testing.T) {
 	profile.Relations = make([]RelationProfile, replication.MaxRelationsPerBundle)
 	for i := range profile.Relations {
 		name := fmt.Sprintf("%02d", i) + strings.Repeat("\x01", replication.MaxIdentityBytes-2)
-		profile.Relations[i] = RelationProfile{Relation: replication.RelationID(i + 1), Kind: replicatedstate.RelationGlobalIndex, Collection: name,
+		profile.Relations[i] = RelationProfile{Relation: replication.RelationID(i + 1), Kind: replicatedstate.RelationGlobalIndex, Table: name,
 			GlobalIndex: replicatedstate.GlobalIndexProfile{IndexID: math.MaxUint64, Incarnation: math.MaxUint64, LocatorCount: 8,
 				KeyEncoding: replicatedstate.GlobalIndexKeyCanonicalTuple, KeyArity: distribution.KeyspaceWidth,
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, BucketBits: 20}}
 	}
 	profile.Relations[0].Kind, profile.Relations[0].GlobalIndex = replicatedstate.RelationJSON, replicatedstate.GlobalIndexProfile{}
-	p, err := NewPartitioner(testSplitPlan(t, "node-b"), profile.Relations[0].Collection, []string{"/tenant"}, distribution.DefaultVirtualBucketBits)
+	p, err := NewPartitioner(testSplitPlan(t, "node-b"), profile.Relations[0].Table, []string{"/tenant"}, distribution.DefaultVirtualBucketBits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestPortableRelationProfileRejectsCanonicalTampering(t *testing.T) {
 		func(b *BundleProfile) { b.SourceManifest[0]++ },
 		func(b *BundleProfile) { b.ChildManifests[0][0]++ },
 		func(b *BundleProfile) { b.Relations[1].GlobalIndex.Incarnation++ },
-		func(b *BundleProfile) { b.Relations[1].Collection += "other" },
+		func(b *BundleProfile) { b.Relations[1].Table += "other" },
 	} {
 		var spec portablePartitioner
 		if err := vibejson.Unmarshal(raw, &spec); err != nil {

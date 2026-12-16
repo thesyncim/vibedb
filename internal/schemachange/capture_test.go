@@ -35,18 +35,18 @@ type captureFixture struct {
 	machine   *replicatedstate.Machine
 	binding   replicatedstate.Binding
 	bootstrap *pb.Snapshot
-	system    replicatedstate.CollectionTarget
-	relations []replicatedstate.RelationCollection
+	system    replicatedstate.TableTarget
+	relations []replicatedstate.RelationTable
 	target    replicatedstate.TransitionCaptureTarget
 	log       *durable.TxnLog
 	options   replicatedstate.Options
 	config    CaptureConfig
 }
 
-func fixtureTarget(collection *durable.Collection, system bool) replicatedstate.CollectionTarget {
-	t := replicatedstate.CollectionTarget{Collection: collection, Validation: replicatedstate.ValidationDeterministicMutation,
+func fixtureTarget(collection *durable.Table, system bool) replicatedstate.TableTarget {
+	t := replicatedstate.TableTarget{Table: collection, Validation: replicatedstate.ValidationDeterministicMutation,
 		ValidationDigest: sha256.Sum256([]byte("schema-capture-test")), Validator: acceptingValidator{},
-		Limits: replicatedstate.CollectionLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
+		Limits: replicatedstate.TableLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 			MaxDistinctMutations: collection.MaxBatchDocuments(), MaxBatchBytes: collection.MaxBatchBytes()}}
 	if system {
 		t.Validation, t.ValidationDigest, t.Validator = replicatedstate.ValidationOpaqueBinary, [32]byte{}, nil
@@ -62,7 +62,7 @@ func newCaptureFixture(t testing.TB, checkpoint bool) *captureFixture {
 func newCaptureFixtureWithLimits(t testing.TB, checkpoint bool, documentBytes, batchBytes int) *captureFixture {
 	t.Helper()
 	dir := t.TempDir()
-	create := func(name string, options durable.Options) *durable.Collection {
+	create := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			t.Fatal(err)
@@ -77,18 +77,18 @@ func newCaptureFixtureWithLimits(t testing.TB, checkpoint bool, documentBytes, b
 	}
 	f := &captureFixture{dir: dir}
 	f.system = fixtureTarget(create("system", durable.Options{OpaqueValues: true, MaxBatchDocuments: 32}), true)
-	f.target = replicatedstate.TransitionCaptureTarget{Name: "capture", Collection: create("capture", durable.Options{
+	f.target = replicatedstate.TransitionCaptureTarget{Name: "capture", Table: create("capture", durable.Options{
 		OpaqueValues: true, MaxKeyBytes: 8, MaxDocumentBytes: documentBytes,
 		MaxBatchDocuments: 1, MaxBatchBytes: batchBytes,
 	})}
-	members := []durable.NamedCollection{{Name: replicatedstate.SystemCollectionName, Collection: f.system.Collection}}
+	members := []durable.NamedTable{{Name: replicatedstate.SystemTableName, Table: f.system.Table}}
 	for i, name := range []string{"base", "other"} {
 		collection := create(name, durable.Options{MaxDocumentBytes: 1024, MaxBatchDocuments: 64, MaxBatchBytes: 128 << 10})
-		f.relations = append(f.relations, replicatedstate.RelationCollection{Relation: replication.RelationID(i + 1), Kind: replicatedstate.RelationJSON,
+		f.relations = append(f.relations, replicatedstate.RelationTable{Relation: replication.RelationID(i + 1), Kind: replicatedstate.RelationJSON,
 			Name: name, Target: fixtureTarget(collection, false)})
-		members = append(members, durable.NamedCollection{Name: name, Collection: collection})
+		members = append(members, durable.NamedTable{Name: name, Table: collection})
 	}
-	members = append(members, durable.NamedCollection{Name: f.target.Name, Collection: f.target.Collection})
+	members = append(members, durable.NamedTable{Name: f.target.Name, Table: f.target.Table})
 	var err error
 	f.log, err = durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
@@ -96,7 +96,7 @@ func newCaptureFixtureWithLimits(t testing.TB, checkpoint bool, documentBytes, b
 	}
 	t.Cleanup(func() { _ = f.log.Close() })
 	f.options = replicatedstate.Options{MaxSessions: 128, RetryWindow: 8, TransitionCaptureTarget: f.target,
-		TxnLimits: durable.TxnLimits{MaxCollections: 4, MaxDocuments: 133, MaxBytes: 64 << 20}}
+		TxnLimits: durable.TxnLimits{MaxTables: 4, MaxDocuments: 133, MaxBytes: 64 << 20}}
 	if checkpoint {
 		f.options.CheckpointGroup, err = durable.NewCheckpointGroup(f.log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
 		if err != nil {
@@ -278,7 +278,7 @@ func TestCaptureExhaustionDoesNotStopWritesOrReopen(t *testing.T) {
 				f.apply(t, applied, f.command(applied-1, singlePut(applied-1)))
 			}
 			d, err := c.Descriptor()
-			if err != nil || d.Abort != AbortCapacity || d.Head.Publication.Applied != 4 || d.Records != 2 || d.Bytes > f.config.MaxBytes || f.target.Collection.Len() != 3 {
+			if err != nil || d.Abort != AbortCapacity || d.Head.Publication.Applied != 4 || d.Records != 2 || d.Bytes > f.config.MaxBytes || f.target.Table.Len() != 3 {
 				t.Fatalf("unbounded capture %+v err=%v", d, err)
 			}
 			var w CaptureWorkspace
@@ -295,10 +295,10 @@ func TestCaptureExhaustionDoesNotStopWritesOrReopen(t *testing.T) {
 				t.Fatal("reopen forgot terminal capture")
 			}
 			f.apply(t, 13, f.command(12, singlePut(12)))
-			if f.target.Collection.Len() != 3 {
+			if f.target.Table.Len() != 3 {
 				t.Fatal("reopen resumed aborted capture")
 			}
-			value, found, err := f.relations[0].Target.Collection.AppendRaw(nil, []byte("row"))
+			value, found, err := f.relations[0].Target.Table.AppendRaw(nil, []byte("row"))
 			if err != nil || !found || string(value) != `{"n":12}` {
 				t.Fatalf("write after capture abort=%q found=%v err=%v", value, found, err)
 			}
@@ -372,11 +372,11 @@ func TestCaptureFrozenStorageLimitsAbortBuildNotSource(t *testing.T) {
 				}
 				f.apply(t, 3, f.command(2, batches))
 				d, err := c.Descriptor()
-				if err != nil || d.Abort != AbortCapacity || d.Head.Publication.Applied != 3 || f.target.Collection.Len() != 2 {
+				if err != nil || d.Abort != AbortCapacity || d.Head.Publication.Applied != 3 || f.target.Table.Len() != 2 {
 					t.Fatalf("oversized capture did not abort safely: %+v err=%v", d, err)
 				}
 				for _, relation := range f.relations {
-					got, found, err := relation.Target.Collection.AppendRaw(nil, []byte("row"))
+					got, found, err := relation.Target.Table.AppendRaw(nil, []byte("row"))
 					if err != nil || !found || !bytes.Equal(got, value) {
 						t.Fatalf("source write lost: %q found=%v err=%v", got, found, err)
 					}
@@ -386,7 +386,7 @@ func TestCaptureFrozenStorageLimitsAbortBuildNotSource(t *testing.T) {
 				if got, err := c.Descriptor(); err != nil || got != d || !c.CaptureStopped() {
 					t.Fatal("reopen changed the terminal capture")
 				}
-				if f.target.Collection.MaxDocumentBytes() != documentBytes || f.target.Collection.MaxBatchBytes() != batchBytes {
+				if f.target.Table.MaxDocumentBytes() != documentBytes || f.target.Table.MaxBatchBytes() != batchBytes {
 					t.Fatal("frozen storage limits changed")
 				}
 			})
@@ -444,7 +444,7 @@ func TestCaptureDecoderRejectsNoncanonicalAndReleasesBorrowedRows(t *testing.T) 
 	f.apply(t, 3, f.command(2, singlePut(2)))
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], 3)
-	raw, _, err := f.target.Collection.AppendRaw(nil, key[:])
+	raw, _, err := f.target.Table.AppendRaw(nil, key[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +503,7 @@ func TestCaptureBeforeImagesAreFixedWitnessesAndBoundMatchesSnapshot(t *testing.
 	f.apply(t, 4, f.command(3, singlePut(3)))
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], 4)
-	raw, _, err := f.target.Collection.AppendRaw(nil, key[:])
+	raw, _, err := f.target.Table.AppendRaw(nil, key[:])
 	if err != nil || len(raw) != entryBytes+mutationBytes+len("row")+len(`{"n":3}`) {
 		t.Fatalf("before image inflated log: bytes=%d err=%v", len(raw), err)
 	}
@@ -600,17 +600,17 @@ func reopenCaptureCrashImage(t *testing.T, f *captureFixture) (*SourceCapture, *
 		{MaxDocumentBytes: 1024, MaxBatchDocuments: 64, MaxBatchBytes: 128 << 10},
 		{OpaqueValues: true, MaxKeyBytes: 8, MaxDocumentBytes: replicatedstate.MaxTransitionCaptureRecordBytes, MaxBatchDocuments: 1, MaxBatchBytes: replicatedstate.MaxTransitionCaptureRecordBytes + 8},
 	}
-	var opens []durable.TransactionCollectionOpen
+	var opens []durable.TransactionTableOpen
 	for i, name := range []string{"system", "base", "other", "capture"} {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = file.Close() })
-		opens = append(opens, durable.TransactionCollectionOpen{File: file, Options: options[i]})
+		opens = append(opens, durable.TransactionTableOpen{File: file, Options: options[i]})
 	}
-	collections, log, group, err := durable.OpenCollectionsWithCheckpointGroup(dir, durable.TxnLogOptions{}, opens,
-		[]string{replicatedstate.SystemCollectionName, "base", "other", "capture"}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
+	collections, log, group, err := durable.OpenTablesWithCheckpointGroup(dir, durable.TxnLogOptions{}, opens,
+		[]string{replicatedstate.SystemTableName, "base", "other", "capture"}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,13 +623,13 @@ func reopenCaptureCrashImage(t *testing.T, f *captureFixture) (*SourceCapture, *
 	})
 	config := f.options
 	config.CheckpointGroup = group
-	config.TransitionCaptureTarget.Collection = collections[3]
+	config.TransitionCaptureTarget.Table = collections[3]
 	c, err := NewSourceCapture(f.config, config.TransitionCaptureTarget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	config.TransitionCapture = c
-	relations := append([]replicatedstate.RelationCollection(nil), f.relations...)
+	relations := append([]replicatedstate.RelationTable(nil), f.relations...)
 	for i := range relations {
 		relations[i].Target = fixtureTarget(collections[i+1], false)
 	}
@@ -699,7 +699,7 @@ func TestCaptureAbortCrashRecoveryNeverPoisonsNextWrite(t *testing.T) {
 			if err != nil || completion.ResultCode != replicatedstate.ResultApplied {
 				t.Fatal("retry lost exact successful write")
 			}
-			if !c.CaptureStopped() || c.target.Collection.Len() != 2 {
+			if !c.CaptureStopped() || c.target.Table.Len() != 2 {
 				t.Fatal("terminal capture grew after crash/retry")
 			}
 			fresh, err := replication.AppendCommand(nil, f.command(3, singlePut(3)))
@@ -771,7 +771,7 @@ func TestCaptureFinishExactCutAndReopen(t *testing.T) {
 				t.Fatalf("invalid seal %+v err=%v", sealed, err)
 			}
 			f.apply(t, 4, f.command(3, singlePut(3)))
-			if f.target.Collection.Len() != 3 {
+			if f.target.Table.Len() != 3 {
 				t.Fatal("write after finish extended sealed stream")
 			}
 			c = f.reopen(t)
@@ -779,7 +779,7 @@ func TestCaptureFinishExactCutAndReopen(t *testing.T) {
 				t.Fatalf("recovered seal %+v err=%v", got, err)
 			}
 			f.apply(t, 5, f.command(4, singlePut(4)))
-			if f.target.Collection.Len() != 3 {
+			if f.target.Table.Len() != 3 {
 				t.Fatal("reopen restarted sealed capture")
 			}
 		})
@@ -845,7 +845,7 @@ func TestCaptureRecoveryRejectsMissingOrForeignEntries(t *testing.T) {
 			if mode == "operation" {
 				f.config.Operation[0]++
 			} else {
-				raw, _, err := f.target.Collection.AppendRaw(nil, key[:])
+				raw, _, err := f.target.Table.AppendRaw(nil, key[:])
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -857,7 +857,7 @@ func TestCaptureRecoveryRejectsMissingOrForeignEntries(t *testing.T) {
 				if mode == "after_terminal" {
 					binary.BigEndian.PutUint64(key[:], 4)
 				}
-				if err := f.target.Collection.Update(func(b *durable.WriteBatch) error {
+				if err := f.target.Table.Update(func(b *durable.WriteBatch) error {
 					if mode == "missing" {
 						return b.Delete(key[:])
 					}
@@ -912,7 +912,7 @@ func FuzzCaptureEntry(f *testing.F) {
 	fixture.apply(f, 3, fixture.command(2, singlePut(2)))
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], 3)
-	raw, _, err := fixture.target.Collection.AppendRaw(nil, key[:])
+	raw, _, err := fixture.target.Table.AppendRaw(nil, key[:])
 	if err != nil {
 		f.Fatal(err)
 	}

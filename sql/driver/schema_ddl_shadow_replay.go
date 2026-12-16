@@ -59,7 +59,7 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 		return result, err
 	}
 	defer targetRoot.Close()
-	collections := make(map[replication.RelationID]*durable.Collection)
+	collections := make(map[replication.RelationID]*durable.Table)
 	var files []*os.File
 	defer func() {
 		for _, c := range collections {
@@ -69,7 +69,7 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 			resultErr = errors.Join(resultErr, f.Close())
 		}
 	}()
-	open := func(id replication.RelationID) (*durable.Collection, error) {
+	open := func(id replication.RelationID) (*durable.Table, error) {
 		if c := collections[id]; c != nil {
 			return c, nil
 		}
@@ -328,7 +328,7 @@ func (a *ReplicatedApply) FinalizeReplicatedSchemaDDLShadow(
 	return result, nil
 }
 
-func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocBytes int) (resultErr error) {
+func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, mutations []schemachange.Mutation, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocBytes int) (resultErr error) {
 	if len(mutations) > target.MaxBatchDocuments() {
 		return durable.ErrBatchTooLarge
 	}

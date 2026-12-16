@@ -470,7 +470,7 @@ func captureRuntimeReplayImage(
 		})
 	}
 	if err == nil {
-		user, ok := cut.Collection(userTable)
+		user, ok := cut.Table(userTable)
 		if !ok || user == nil {
 			err = replicatedstate.ErrInconsistentSnapshot
 		} else {

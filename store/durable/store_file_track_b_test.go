@@ -41,7 +41,7 @@ func TestLazyExactIndexOpenAndOnDemandOverlaySlabs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if coll.primaryEpoch == nil {
-		t.Fatal("indexed collection opened without primaryEpoch")
+		t.Fatal("indexed table opened without primaryEpoch")
 	}
 	if coll.primaryEpoch.hydrated.Load() {
 		t.Fatal("Open eagerly hydrated exact-index leaves")
@@ -94,13 +94,13 @@ func TestLazyExactIndexOpenAndOnDemandOverlaySlabs(t *testing.T) {
 		t.Fatal("point reads / RangeRaw / IndexProbeMemoryBound hydrated exact index or overlay")
 	}
 
-	// 3. Closing an untouched opened collection must NOT hydrate.
+	// 3. Closing an untouched opened table must NOT hydrate.
 	epochBeforeClose := coll.primaryEpoch
 	if err := coll.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if epochBeforeClose.hydrated.Load() || epochBeforeClose.overlayAllocated() {
-		t.Fatal("Close on untouched indexed collection hydrated exact index")
+		t.Fatal("Close on untouched indexed table hydrated exact index")
 	}
 
 	// 4. Reopen and issue first exact-index probe: hydrates leaves + live,
@@ -339,7 +339,7 @@ func TestLazyExactIndexConcurrentHydrationAndCloseRace(t *testing.T) {
 }
 
 func TestPrimaryEpochPoolCapsSlabRetention(t *testing.T) {
-	coll := &Collection{
+	coll := &Table{
 		primaryEpochPool: make([]*primaryExactEpoch, 0, primaryEpochPoolMaxSlabRetained),
 	}
 	epochs := make([]*primaryExactEpoch, 5)
@@ -368,7 +368,7 @@ func TestPrimaryEpochPoolCapsSlabRetention(t *testing.T) {
 	}
 }
 
-func TestIdleCollectionLazyScratchAndOverflowRetireShrink(t *testing.T) {
+func TestIdleTableLazyScratchAndOverflowRetireShrink(t *testing.T) {
 	opts := Options{
 		Backend:          BackendPortable,
 		ResidentBytes:    64 << 20,
@@ -386,7 +386,7 @@ func TestIdleCollectionLazyScratchAndOverflowRetireShrink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkIdle := func(phase string, c *Collection) {
+	checkIdle := func(phase string, c *Table) {
 		t.Helper()
 		if c.primaryPendingOverflowRetire != nil {
 			t.Fatalf("%s: primaryPendingOverflowRetire eagerly allocated cap=%d",
@@ -589,7 +589,7 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 	// 2. Verify warm submitPrimaryMutation + takePrimaryMutationGroup + signal
 	// runs at 0 allocs/op.
 	combiner := newPrimaryMutationCombiner(64, 64, 1<<20)
-	coll := &Collection{mutationCombiner: combiner}
+	coll := &Table{mutationCombiner: combiner}
 	combiner.mu.Lock()
 	combiner.running = true
 	combiner.mu.Unlock()
@@ -653,7 +653,7 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 	// 3. Verify concurrent submitPrimaryMutation racing with combiner.stop()
 	// cleanly returns ErrClosed with zero races or panics.
 	combiner2 := newPrimaryMutationCombiner(32, 16, 1<<20)
-	coll2 := &Collection{mutationCombiner: combiner2}
+	coll2 := &Table{mutationCombiner: combiner2}
 	combiner2.mu.Lock()
 	combiner2.running = true
 	combiner2.mu.Unlock()

@@ -94,10 +94,10 @@ func TestTxnLogReconfigureUnmintedProvesRegisteredDirectoryMembership(t *testing
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	foreign := openTxnNamedCollection(
+	foreign := openTxnNamedTable(
 		t, t.TempDir(), "foreign", txnTestOptions(),
 	)
-	log.registerCollection(foreign.Collection)
+	log.registerTable(foreign.Table)
 
 	if err := log.ReconfigureUnminted(TxnLogOptions{}); !errors.Is(
 		err, ErrTransactionLogDirectoryMismatch,
@@ -228,10 +228,10 @@ func TestTxnLogEnsureMintedProvesRegisteredDirectoryMembership(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = log.Close() })
-		foreign := openTxnNamedCollection(
+		foreign := openTxnNamedTable(
 			t, t.TempDir(), "foreign", txnTestOptions(),
 		)
-		log.registerCollection(foreign.Collection)
+		log.registerTable(foreign.Table)
 
 		if err := log.EnsureMinted(); !errors.Is(
 			err, ErrTransactionLogDirectoryMismatch,
@@ -250,8 +250,8 @@ func TestTxnLogEnsureMintedProvesRegisteredDirectoryMembership(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = log.Close() })
-		local := openTxnNamedCollection(t, dir, "local", txnTestOptions())
-		log.registerCollection(local.Collection)
+		local := openTxnNamedTable(t, dir, "local", txnTestOptions())
+		log.registerTable(local.Table)
 
 		if err := log.EnsureMinted(); err != nil {
 			t.Fatalf("EnsureMinted local member: %v", err)

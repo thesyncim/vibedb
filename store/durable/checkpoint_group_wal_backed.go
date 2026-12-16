@@ -37,14 +37,14 @@ var (
 
 // IsWALBacked reports whether the checkpoint group operates in exact-root-vector
 // WAL-backed mode (no per-member .rjournal sidecars, no txn.vtm marker, and
-// checkpoint.roots as the atomic multi-collection durability authority).
+// checkpoint.roots as the atomic multi-table durability authority).
 func (g *CheckpointGroup) IsWALBacked() bool {
 	return g != nil && g.walBacked
 }
 
-// HasWALBackedCheckpointGroup reports whether this collection is exclusively
+// HasWALBackedCheckpointGroup reports whether this table is exclusively
 // owned by a WAL-backed CheckpointGroup.
-func (c *Collection) HasWALBackedCheckpointGroup() bool {
+func (c *Table) HasWALBackedCheckpointGroup() bool {
 	if c == nil {
 		return false
 	}
@@ -52,7 +52,7 @@ func (c *Collection) HasWALBackedCheckpointGroup() bool {
 	return group != nil && group.walBacked
 }
 
-func (c *Collection) walBackedCheckpointGroup() bool {
+func (c *Table) walBackedCheckpointGroup() bool {
 	if c == nil {
 		return false
 	}
@@ -60,11 +60,11 @@ func (c *Collection) walBackedCheckpointGroup() bool {
 	return group != nil && group.walBacked
 }
 
-func walBackedCheckpointLaneSupported(c *Collection) bool {
+func walBackedCheckpointLaneSupported(c *Table) bool {
 	return walBackedCheckpointLaneSupportedMode(c, false)
 }
 
-func walBackedCheckpointLaneSupportedMode(c *Collection, adoptExisting bool) bool {
+func walBackedCheckpointLaneSupportedMode(c *Table, adoptExisting bool) bool {
 	if c == nil || !c.buffered() || c.options.RecoveryJournal || c.journalEnabled() {
 		return false
 	}
@@ -74,14 +74,14 @@ func walBackedCheckpointLaneSupportedMode(c *Collection, adoptExisting bool) boo
 	return true
 }
 
-func walBackedAdoptableMember(c *Collection) bool {
+func walBackedAdoptableMember(c *Table) bool {
 	if c == nil || c.closed || c.file == nil {
 		return false
 	}
 	return c.buffered() || databaseTxnLaneSupported(c)
 }
 
-func adoptCollectionForWALBackedLocked(c *Collection) error {
+func adoptTableForWALBackedLocked(c *Table) error {
 	if c.journal != nil {
 		if err := c.journal.Close(); err != nil {
 			return err
@@ -196,7 +196,7 @@ func installWALBackedMemberFloors(
 
 func newWALBackedCheckpointGroup(
 	log *TxnLog,
-	members []NamedCollection,
+	members []NamedTable,
 	options CheckpointGroupOptions,
 	seed *CheckpointGroupSeed,
 ) (*CheckpointGroup, error) {
@@ -220,7 +220,7 @@ func newWALBackedCheckpointGroup(
 	if log == nil {
 		return nil, fmt.Errorf("%w: nil transaction log", ErrCheckpointGroupOwned)
 	}
-	if err := log.validateCollectionsForMode(members, true, adoptExisting); err != nil {
+	if err := log.validateTablesForMode(members, true, adoptExisting); err != nil {
 		return nil, err
 	}
 	if checkpointGroupAfterInitialValidationHook != nil {
@@ -234,7 +234,7 @@ func newWALBackedCheckpointGroup(
 	if log.checkpointGroup != nil || log.checkpointGroupRetired {
 		return nil, ErrCheckpointGroupOwned
 	}
-	if err := log.validateCollectionsForModeLocked(members, true, adoptExisting); err != nil {
+	if err := log.validateTablesForModeLocked(members, true, adoptExisting); err != nil {
 		return nil, err
 	}
 	if log.marker != nil {
@@ -246,11 +246,11 @@ func newWALBackedCheckpointGroup(
 		}
 	}
 
-	order := make([]*Collection, len(ordered))
+	order := make([]*Table, len(ordered))
 	for i := range ordered {
 		order[i] = ordered[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, collection := range order {
 		collection.writer.Lock()
 	}
@@ -287,7 +287,7 @@ func newWALBackedCheckpointGroup(
 			}
 		} else if !walBackedCheckpointLaneSupported(member.collection) {
 			return nil, fmt.Errorf(
-				"%w: member %q is not a journal-less buffered collection",
+				"%w: member %q is not a journal-less buffered table",
 				ErrDatabaseTransactionUnsupportedLane, member.name,
 			)
 		}
@@ -344,7 +344,7 @@ func newWALBackedCheckpointGroup(
 			}
 		}
 		for i := range ordered {
-			if err := adoptCollectionForWALBackedLocked(ordered[i].collection); err != nil {
+			if err := adoptTableForWALBackedLocked(ordered[i].collection); err != nil {
 				terminalFenceCheckpointGroupActivationLocked(log, order, err)
 				return nil, errors.Join(err, rv.Close())
 			}
@@ -360,7 +360,7 @@ func newWALBackedCheckpointGroup(
 		return nil, errors.Join(err, rv.Close())
 	}
 
-	byName := make(map[string]*Collection, len(ordered))
+	byName := make(map[string]*Table, len(ordered))
 	for _, member := range ordered {
 		byName[member.name] = member.collection
 	}
@@ -383,46 +383,46 @@ func newWALBackedCheckpointGroup(
 	return group, nil
 }
 
-// OpenCollectionsWithWALBackedCheckpointGroup reopens a fixed collection set
+// OpenTablesWithWALBackedCheckpointGroup reopens a fixed table set
 // owned by a WAL-backed exact-root-vector CheckpointGroup. Every member is
 // repaired to the exact durable InlineSuperblock recorded in checkpoint.roots
 // so crash recovery before a physical checkpoint cleanly returns to the last
 // durable CheckpointAppliedIndex for deterministic Raft WAL replay.
-func OpenCollectionsWithWALBackedCheckpointGroup(
+func OpenTablesWithWALBackedCheckpointGroup(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	options CheckpointGroupOptions,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	options.WALBacked = true
-	return openCollectionsWithWALBackedCheckpointGroup(dir, txnOptions, requests, names, options)
+	return openTablesWithWALBackedCheckpointGroup(dir, txnOptions, requests, names, options)
 }
 
-func openCollectionsWithWALBackedCheckpointGroup(
+func openTablesWithWALBackedCheckpointGroup(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	options CheckpointGroupOptions,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
-	return openCollectionsWithWALBackedCheckpointGroupWithMembership(
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
+	return openTablesWithWALBackedCheckpointGroupWithMembership(
 		dir, txnOptions, requests, names, options, nil,
 	)
 }
 
-func openCollectionsWithWALBackedCheckpointGroupWithMembership(
+func openTablesWithWALBackedCheckpointGroupWithMembership(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 	names []string,
 	options CheckpointGroupOptions,
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
-) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+) ([]*Table, *TxnLog, *CheckpointGroup, error) {
 	if len(requests) != len(names) || len(requests) == 0 ||
 		len(requests) > checkpointGroupMaxMembers {
 		return nil, nil, nil, fmt.Errorf(
-			"%w: checkpoint request/name membership", ErrTxnCollection,
+			"%w: checkpoint request/name membership", ErrTxnTable,
 		)
 	}
 	options.WALBacked = true
@@ -434,7 +434,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := validateTransactionCollectionRequests(log.rootInfo, requests); err != nil {
+	if err := validateTransactionTableRequests(log.rootInfo, requests); err != nil {
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
 	releaseNamespace, err := acquireCheckpointGroupRecoveryNamespace()
@@ -594,8 +594,8 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		}
 	}
 
-	abort := func(collections []*Collection, cause error) (
-		[]*Collection, *TxnLog, *CheckpointGroup, error,
+	abort := func(collections []*Table, cause error) (
+		[]*Table, *TxnLog, *CheckpointGroup, error,
 	) {
 		cleanup := rv.Close()
 		for i := len(collections) - 1; i >= 0; i-- {
@@ -607,16 +607,16 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		return nil, nil, nil, errors.Join(cause, cleanup)
 	}
 
-	collections := make([]*Collection, len(requests))
+	collections := make([]*Table, len(requests))
 	freshTarget := make([]bool, len(requests))
 	seenNames := make(map[string]struct{}, len(requests))
 	seenStores := make(map[[16]byte]int, len(requests))
 	for i := range requests {
 		if names[i] == "" {
-			return abort(collections[:i], ErrCollectionName)
+			return abort(collections[:i], ErrTableName)
 		}
 		if _, dup := seenNames[names[i]]; dup {
-			return abort(collections[:i], fmt.Errorf("%w: duplicate member %q", ErrTxnCollection, names[i]))
+			return abort(collections[:i], fmt.Errorf("%w: duplicate member %q", ErrTxnTable, names[i]))
 		}
 		seenNames[names[i]] = struct{}{}
 		digest := sha256.Sum256([]byte(names[i]))
@@ -632,7 +632,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 			return abort(collections[:i], fmt.Errorf("%w: member %q not in root vector", ErrCheckpointGroupCorrupt, names[i]))
 		}
 
-		var collection *Collection
+		var collection *Table
 		var openErr error
 		if isKeptMember {
 			rootCopy := target.member.Root
@@ -644,7 +644,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 				openOpts.SealedRecoveryJournalBytes = 0
 				openOpts.PortableSealedCapacity = false
 			}
-			collection, openErr = openCollection(
+			collection, openErr = openTable(
 				requests[i].File, openOpts,
 				collectionOpenConfig{
 					checkpointGroupRecovery: true,
@@ -676,7 +676,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 			}
 		} else {
 			// Fresh target member added by a finalized membership transition.
-			collection, openErr = openCollection(
+			collection, openErr = openTable(
 				requests[i].File, requests[i].Options,
 				collectionOpenConfig{
 					checkpointGroupRecovery: true,
@@ -697,15 +697,15 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		if previous, dup := seenStores[collection.storeID]; dup {
 			return abort(collections[:i+1], fmt.Errorf(
 				"%w: requests %d and %d have duplicate StoreID %x",
-				ErrTxnCollection, previous, i, collection.storeID,
+				ErrTxnTable, previous, i, collection.storeID,
 			))
 		}
 		seenStores[collection.storeID] = i
 	}
 
-	named := make([]NamedCollection, len(collections))
+	named := make([]NamedTable, len(collections))
 	for i := range collections {
-		named[i] = NamedCollection{Name: names[i], Collection: collections[i]}
+		named[i] = NamedTable{Name: names[i], Table: collections[i]}
 	}
 	var members []checkpointGroupMember
 	if adoptExisting {
@@ -720,7 +720,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		return abort(collections, fmt.Errorf("validate checkpoint directory membership: %w", err))
 	}
 	if transitioningMembership {
-		targetMembers, targetErr := checkpointMembershipMembersFromCollections(members)
+		targetMembers, targetErr := checkpointMembershipMembersFromTables(members)
 		if targetErr != nil || membershipRecord.target != checkpointMembershipTargetDigest(targetMembers) ||
 			!slices.EqualFunc(membershipRecord.members, targetMembers, func(a, b checkpointMembershipMember) bool {
 				return a == b
@@ -733,11 +733,11 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		if vector.Sequence > math.MaxUint64-2 {
 			return abort(collections, ErrCheckpointGroupSequence)
 		}
-		order := make([]*Collection, len(members))
+		order := make([]*Table, len(members))
 		for i := range members {
 			order[i] = members[i].collection
 		}
-		sortCollectionSnapshotOrder(order)
+		sortTableSnapshotOrder(order)
 		for _, c := range order {
 			c.writer.Lock()
 		}
@@ -769,7 +769,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 			}
 			c := collections[i]
 			c.writer.Lock()
-			adoptErr := adoptCollectionForWALBackedLocked(c)
+			adoptErr := adoptTableForWALBackedLocked(c)
 			c.writer.Unlock()
 			if adoptErr != nil {
 				return abort(collections, adoptErr)
@@ -784,10 +784,10 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		}
 	}
 	for _, collection := range collections {
-		log.registerCollection(collection)
+		log.registerTable(collection)
 	}
 
-	byName := make(map[string]*Collection, len(members))
+	byName := make(map[string]*Table, len(members))
 	for _, member := range members {
 		byName[member.name] = member.collection
 	}
@@ -825,11 +825,11 @@ func (g *CheckpointGroup) attachWALBackedLocked() error {
 		g.log.checkpointGroup != nil || g.log.checkpointGroupRetired {
 		return ErrCheckpointGroupOwned
 	}
-	order := make([]*Collection, len(g.members))
+	order := make([]*Table, len(g.members))
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, c := range order {
 		c.writer.Lock()
 	}
@@ -853,7 +853,7 @@ func (g *CheckpointGroup) attachWALBackedLocked() error {
 
 func (g *CheckpointGroup) updateWALBackedLocked(
 	update checkpointGroupUpdate,
-	members []NamedCollection,
+	members []NamedTable,
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
@@ -884,7 +884,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 	}
 	defer g.batch.release()
 	for _, member := range members {
-		if owned := g.byName[member.Name]; owned == nil || owned != member.Collection {
+		if owned := g.byName[member.Name]; owned == nil || owned != member.Table {
 			return fmt.Errorf(
 				"%w: member %q is outside the fixed group",
 				ErrCheckpointGroupOwned, member.Name,
@@ -941,7 +941,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 			certificationRetry = true
 			// WAL-backed groups have no per-member recovery journal to certify;
 			// fold all members and publish checkpoint.roots before retrying so
-			// collection-local structural splits operate on a certified cut.
+			// table-local structural splits operate on a certified cut.
 			before := g.physicalCheckpoints.Load()
 			if err := g.checkpointWALBackedLocked(); err != nil {
 				return err
@@ -989,7 +989,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	txnID uint64,
 	applied uint64,
-	dirty []NamedCollection,
+	dirty []NamedTable,
 	byName map[string]*WriteBatch,
 	limits TxnLimits,
 ) (err error) {
@@ -1004,26 +1004,26 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	}
 
 	if cap(g.batch.order) < len(dirty) {
-		g.batch.order = make([]NamedCollection, len(dirty))
+		g.batch.order = make([]NamedTable, len(dirty))
 	} else {
 		g.batch.order = g.batch.order[:len(dirty)]
 	}
 	order := g.batch.order
 	copy(order, dirty)
-	sortNamedCollectionSnapshotOrder(order)
+	sortNamedTableSnapshotOrder(order)
 	for i := range order {
-		order[i].Collection.writer.Lock()
+		order[i].Table.writer.Lock()
 	}
 	defer func() {
 		for i := len(order) - 1; i >= 0; i-- {
-			order[i].Collection.writer.Unlock()
+			order[i].Table.writer.Unlock()
 		}
 		clear(order)
 		g.batch.order = g.batch.order[:0]
 	}()
 
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		if c.checkpointGroup.Load() != g || c.closed {
 			return ErrCheckpointGroupOwned
 		}
@@ -1042,20 +1042,20 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	defer func() {
 		if err != nil {
 			for i := stagedLive - 1; i >= 0; i-- {
-				order[i].Collection.unwindStagedPrimaryBatch(&staged[i])
+				order[i].Table.unwindStagedPrimaryBatch(&staged[i])
 			}
 		}
 		clear(staged)
 		g.batch.staged = g.batch.staged[:0]
 	}()
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		st, stageErr := c.stagePrimaryBatchConditionalLocked(byName[order[i].Name])
 		if stageErr != nil {
 			return stageErr
 		}
 		if !st.live {
-			return fmt.Errorf("%w: staged empty member %q", ErrTxnCollection, order[i].Name)
+			return fmt.Errorf("%w: staged empty member %q", ErrTxnTable, order[i].Name)
 		}
 		staged[i] = st
 		stagedLive = i + 1
@@ -1064,10 +1064,10 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	// Publish all dirty members atomically in RAM. Durability is guaranteed by
 	// the external Raft WAL up to the next exact-root-vector checkpoint.
 	for i := range order {
-		order[i].Collection.snapshotGate.Lock()
+		order[i].Table.snapshotGate.Lock()
 	}
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
 		c.publishPrimaryBatchGateHeld(staged[i])
 		staged[i].live = false
@@ -1075,13 +1075,13 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	g.visibleTxn.Store(txnID)
 	g.visibleApplied.Store(applied)
 	for i := len(order) - 1; i >= 0; i-- {
-		order[i].Collection.snapshotGate.Unlock()
+		order[i].Table.snapshotGate.Unlock()
 	}
 	stagedLive = 0
 	return nil
 }
 
-func (c *Collection) hasPendingWALBackedStateLocked() bool {
+func (c *Table) hasPendingWALBackedStateLocked() bool {
 	if c == nil || c.closed {
 		return false
 	}
@@ -1117,7 +1117,7 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 		var wg sync.WaitGroup
 		for idx, member := range g.members {
 			wg.Add(1)
-			go func(i int, c *Collection) {
+			go func(i int, c *Table) {
 				defer wg.Done()
 				c.writer.Lock()
 				var err error
@@ -1186,11 +1186,11 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	}
 
 	// Capture every member's durable root image under writer locks in snapshot order.
-	order := make([]*Collection, len(g.members))
+	order := make([]*Table, len(g.members))
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, c := range order {
 		c.writer.Lock()
 	}
@@ -1273,7 +1273,7 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 }
 
 func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
-	order []*Collection,
+	order []*Table,
 	floors []RootVectorMemberFloor,
 ) error {
 	for _, c := range order {
@@ -1320,24 +1320,24 @@ func (g *CheckpointGroup) reclaimWALBackedMemberTailsLocked() (bool, error) {
 }
 
 func checkpointGroupMembersForWALBackedAdopt(
-	members []NamedCollection,
+	members []NamedTable,
 ) ([]checkpointGroupMember, error) {
 	if len(members) == 0 || len(members) > checkpointGroupMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(members))
+		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
 	}
 	validated, err := validateTxnMembers(members)
 	if err != nil {
 		return nil, err
 	}
 	if len(validated) == 0 || len(validated) > checkpointGroupMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(validated))
+		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(validated))
 	}
-	slices.SortFunc(validated, func(a, b NamedCollection) int {
+	slices.SortFunc(validated, func(a, b NamedTable) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	result := make([]checkpointGroupMember, len(validated))
 	for i := range validated {
-		c := validated[i].Collection
+		c := validated[i].Table
 		if !walBackedAdoptableMember(c) {
 			return nil, fmt.Errorf("%w: member %q is not adoptable into WAL-backed checkpoint group", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
 		}
@@ -1487,28 +1487,28 @@ func replaceExactRootVectorAtomic(
 }
 
 func checkpointGroupMembersForMode(
-	members []NamedCollection,
+	members []NamedTable,
 	walBacked bool,
 ) ([]checkpointGroupMember, error) {
 	if len(members) == 0 || len(members) > checkpointGroupMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(members))
+		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
 	}
 	validated, err := validateTxnMembers(members)
 	if err != nil {
 		return nil, err
 	}
 	if len(validated) == 0 || len(validated) > checkpointGroupMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(validated))
+		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(validated))
 	}
-	slices.SortFunc(validated, func(a, b NamedCollection) int {
+	slices.SortFunc(validated, func(a, b NamedTable) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	result := make([]checkpointGroupMember, len(validated))
 	for i := range validated {
-		c := validated[i].Collection
+		c := validated[i].Table
 		if walBacked {
 			if !walBackedCheckpointLaneSupported(c) {
-				return nil, fmt.Errorf("%w: member %q is not a journal-less buffered collection", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
+				return nil, fmt.Errorf("%w: member %q is not a journal-less buffered table", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
 			}
 		} else {
 			if !databaseTxnLaneSupported(c) || !c.journalEnabled() {

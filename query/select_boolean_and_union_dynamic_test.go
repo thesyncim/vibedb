@@ -188,7 +188,7 @@ func TestSelectBareBooleanProjectionThreeValuedLogicAndOperators(t *testing.T) {
 
 func TestRecursiveCTEAndUnionDynamicWithTypedScalars(t *testing.T) {
 	database := &store.Database{}
-	c1, err := database.CreateCollection("c1", store.Options{ChunkDocuments: 2})
+	c1, err := database.CreateTable("c1", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}

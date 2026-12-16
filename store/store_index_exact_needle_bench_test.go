@@ -11,9 +11,9 @@ import (
 // corpus is one document and the index is on one path, so the probe below the
 // needle preparation is as small as it can be and what moves between runs is
 // the needle work.
-func benchNeedleCollection(b *testing.B) *Collection {
+func benchNeedleTable(b *testing.B) *Table {
 	b.Helper()
-	collection := &Collection{Options: Options{ChunkDocuments: 4}}
+	collection := &Table{Options: Options{ChunkDocuments: 4}}
 	if _, err := collection.Put("a", []byte(`{"v":"needle-value"}`)); err != nil {
 		b.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func benchNeedleCollection(b *testing.B) *Collection {
 // A wider needle costs more only in the validation, so the spread between the
 // cases is what the sizing pass used to add.
 func BenchmarkIndexRawKeysNeedle(b *testing.B) {
-	collection := benchNeedleCollection(b)
+	collection := benchNeedleTable(b)
 	long := make([]byte, 0, 4096)
 	long = append(long, '"')
 	for range 4000 {

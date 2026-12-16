@@ -18,7 +18,7 @@ const (
 	// The actual retained context is much smaller than this allowance (one
 	// maximum leaf image, one builder, and 256 replacement descriptors). Charging
 	// a worker per 8 MiB of configured residency deliberately prevents a small
-	// collection from multiplying its non-cache scratch merely because the host
+	// table from multiplying its non-cache scratch merely because the host
 	// has a large GOMAXPROCS.
 	primaryNativeFoldResidentBytesPerWorker = 8 << 20
 )
@@ -71,7 +71,7 @@ func (context *primaryNativeFoldContext) resetResult() {
 	context.replacements = context.replacements[:0]
 }
 
-func (c *Collection) resetPrimaryNativeFoldResults(count int) {
+func (c *Table) resetPrimaryNativeFoldResults(count int) {
 	if c == nil {
 		return
 	}
@@ -86,7 +86,7 @@ func (c *Collection) resetPrimaryNativeFoldResults(count int) {
 // otherwise idle during its ordered wave slot. Every bound is known at
 // construction: CPU count, resident allowance, and the normalized
 // pending-parent window.
-func (c *Collection) setupPrimaryNativeFoldContexts() error {
+func (c *Table) setupPrimaryNativeFoldContexts() error {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryNativeFoldContextEligible() ||
 		c.primaryUnifiedBuilder == nil ||
@@ -154,28 +154,28 @@ func (c *Collection) setupPrimaryNativeFoldContexts() error {
 // publishes into the same compact-leaf overlay and can precompute the same
 // device-independent fold even though it must retain exclusive publication and
 // recovery-journal ordering.
-func (c *Collection) primaryNativeFoldContextEligible() bool {
+func (c *Table) primaryNativeFoldContextEligible() bool {
 	return c != nil && c.buffered() && c.primaryUnifiedOverlay != nil &&
 		!c.options.OpaqueValues &&
-		c.options.Collection.Schema == nil
+		c.options.Table.Schema == nil
 }
 
 // primaryNativeFoldEligible is the runtime use predicate. Exact-index
 // maintenance is slot-preserving and folded separately after the primary leaf
 // loop, so PatchCompactPrimaryStripeReplacements (which preserves every row's
 // admitted PostingSlot and changes only replanned scalar streams) is safe for
-// indexed collections too. Online index builds and recovery replay stay on the
+// indexed tables too. Online index builds and recovery replay stay on the
 // established serial fold.
-func (c *Collection) primaryNativeFoldEligible() bool {
+func (c *Table) primaryNativeFoldEligible() bool {
 	return c != nil && len(c.primaryNativeFoldContexts) != 0 &&
 		c.primaryNativeFoldContextEligible() &&
 		!c.onlineIndexBuild.Load() && !c.journalReplaying
 }
 
 // runPrimaryNativeFoldWorker lives only for one foreground materialization.
-// Channels and codec contexts are retained, but no collection owns an idle
+// Channels and codec contexts are retained, but no table owns an idle
 // background goroutine between folds.
-func (c *Collection) runPrimaryNativeFoldWorker(
+func (c *Table) runPrimaryNativeFoldWorker(
 	context *primaryNativeFoldContext,
 ) {
 	for {
@@ -191,7 +191,7 @@ func (c *Collection) runPrimaryNativeFoldWorker(
 	}
 }
 
-func (c *Collection) startPrimaryNativeFoldWorkers(count int) {
+func (c *Table) startPrimaryNativeFoldWorkers(count int) {
 	for index := 1; index < count; index++ {
 		go c.runPrimaryNativeFoldWorker(
 			&c.primaryNativeFoldContexts[index],
@@ -199,7 +199,7 @@ func (c *Collection) startPrimaryNativeFoldWorkers(count int) {
 	}
 }
 
-func (c *Collection) stopPrimaryNativeFoldWorkers(count int) {
+func (c *Table) stopPrimaryNativeFoldWorkers(count int) {
 	for index := 1; index < count; index++ {
 		c.primaryNativeFoldContexts[index].jobs <- primaryNativeFoldJob{}
 	}
@@ -208,7 +208,7 @@ func (c *Collection) stopPrimaryNativeFoldWorkers(count int) {
 	}
 }
 
-func (c *Collection) primaryNativeFoldActiveContexts(pending int) int {
+func (c *Table) primaryNativeFoldActiveContexts(pending int) int {
 	if pending <= 0 || c.isColumnar() || !c.primaryNativeFoldEligible() {
 		return 0
 	}
@@ -219,10 +219,10 @@ func (c *Collection) primaryNativeFoldActiveContexts(pending int) int {
 }
 
 // preparePrimaryNativeFoldWave performs only the device-independent portion of
-// a checkpoint leaf rewrite. The caller still owns the collection writer
+// a checkpoint leaf rewrite. The caller still owns the table writer
 // exclusively, so the overlay and routed identities are immutable for the
 // duration. Cache leases are independently pinned by each context.
-func (c *Collection) preparePrimaryNativeFoldWave(
+func (c *Table) preparePrimaryNativeFoldWave(
 	first, count int,
 	base, visible *fileStoreState,
 	generation uint64,
@@ -249,7 +249,7 @@ func (c *Collection) preparePrimaryNativeFoldWave(
 // only its replanned scalar streams and is byte-identical to the complete
 // compact planner. Structural, volatile-overflow, or plan-changing buckets
 // decline to the deterministic serial fallback.
-func (c *Collection) preparePrimaryNativeFold(
+func (c *Table) preparePrimaryNativeFold(
 	context *primaryNativeFoldContext,
 	pending *filePrimaryPendingParent,
 	base, visible *fileStoreState,
@@ -360,7 +360,7 @@ func (c *Collection) preparePrimaryNativeFold(
 	}
 }
 
-func (c *Collection) primaryNativeFoldAdditionalScratchBytes() uint64 {
+func (c *Table) primaryNativeFoldAdditionalScratchBytes() uint64 {
 	var bytes uint64
 	for index := range c.primaryNativeFoldContexts {
 		context := &c.primaryNativeFoldContexts[index]

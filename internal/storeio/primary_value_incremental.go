@@ -20,7 +20,7 @@ func NewPrimaryValueLeafWindowPlanner(
 }
 
 // NewPrimaryValueLeafWindowPlannerOptions configures JSON summaries and the
-// collection's immutable opaque-value policy on the one reusable builder.
+// table's immutable opaque-value policy on the one reusable builder.
 func NewPrimaryValueLeafWindowPlannerOptions(
 	summaries []vibejson.CompiledPointer, opaque bool,
 ) (*PrimaryValueLeafWindowPlanner, error) {

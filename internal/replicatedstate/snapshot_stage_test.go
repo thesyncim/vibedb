@@ -27,7 +27,7 @@ func TestSnapshotArtifactStageResumesIntoNonServingFilesAndOpensCandidate(t *tes
 	dir := t.TempDir()
 	collectionOptions := durable.Options{}
 	system := createTargetAt(t, dir, "system", collectionOptions)
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	user := createTargetAt(t, dir, "user", collectionOptions)
 	stage, err := NewSnapshotArtifactStage(expected, system, user, nil)
 	if err != nil {
@@ -51,9 +51,9 @@ func TestSnapshotArtifactStageResumesIntoNonServingFilesAndOpensCandidate(t *tes
 	if stage.Offset() != split.EndOffset || len(persisted) == 0 {
 		t.Fatalf("prefix offset = %d, persisted bytes = %d", stage.Offset(), len(persisted))
 	}
-	if system.Collection.Len() == 0 ||
-		system.Collection.Len() > expected.SystemRows || user.Collection.Len() > expected.UserRows {
-		t.Fatalf("prefix rows system=%d user=%d", system.Collection.Len(), user.Collection.Len())
+	if system.Table.Len() == 0 ||
+		system.Table.Len() > expected.SystemRows || user.Table.Len() > expected.UserRows {
+		t.Fatalf("prefix rows system=%d user=%d", system.Table.Len(), user.Table.Len())
 	}
 
 	// Reopen only the logical stager around the same durable handles. The
@@ -61,13 +61,13 @@ func TestSnapshotArtifactStageResumesIntoNonServingFilesAndOpensCandidate(t *tes
 	if err := cursorStore.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := system.Collection.Close(); err != nil {
+	if err := system.Table.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := user.Collection.Close(); err != nil {
+	if err := user.Table.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopen := func(name string) *durable.Collection {
+	reopen := func(name string) *durable.Table {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -99,9 +99,9 @@ func TestSnapshotArtifactStageResumesIntoNonServingFilesAndOpensCandidate(t *tes
 	if err != nil || !equalSnapshotArtifactManifest(manifest, expected) {
 		t.Fatalf("resumed receive = %+v, %v", manifest, err)
 	}
-	if system.Collection.Len() != expected.SystemRows || user.Collection.Len() != expected.UserRows {
+	if system.Table.Len() != expected.SystemRows || user.Table.Len() != expected.UserRows {
 		t.Fatalf("final rows system=%d/%d user=%d/%d",
-			system.Collection.Len(), expected.SystemRows, user.Collection.Len(), expected.UserRows)
+			system.Table.Len(), expected.SystemRows, user.Table.Len(), expected.UserRows)
 	}
 
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -114,11 +114,11 @@ func TestSnapshotArtifactStageResumesIntoNonServingFilesAndOpensCandidate(t *tes
 	if _, err := stage.OpenCandidate(source.bootstrap, log, wrongName); !errors.Is(err, ErrSnapshotStage) {
 		t.Fatalf("candidate accepted mismatched capture name: %v", err)
 	}
-	wrongCollection := machineOptionsFor(user)
-	wrongCollection.TransitionCaptureTarget = TransitionCaptureTarget{
-		Name: TransitionCaptureCollectionName, Collection: user.Collection,
+	wrongTable := machineOptionsFor(user)
+	wrongTable.TransitionCaptureTarget = TransitionCaptureTarget{
+		Name: TransitionCaptureTableName, Table: user.Table,
 	}
-	if _, err := stage.OpenCandidate(source.bootstrap, log, wrongCollection); !errors.Is(err, ErrSnapshotStage) {
+	if _, err := stage.OpenCandidate(source.bootstrap, log, wrongTable); !errors.Is(err, ErrSnapshotStage) {
 		t.Fatalf("candidate accepted mismatched capture collection: %v", err)
 	}
 	candidate, err := stage.OpenCandidate(source.bootstrap, log, machineOptionsFor(user))
@@ -180,13 +180,13 @@ func TestSnapshotArtifactStageBindsProvenPresentCaptureTarget(t *testing.T) {
 	source, snapshot := snapshotArtifactFixture(t)
 	artifact, expected := writeSnapshotArtifactFixture(t, snapshot)
 	dir := t.TempDir()
-	system := systemTargetOf(createTargetAt(t, dir, "system", durable.Options{}).Collection)
+	system := systemTargetOf(createTargetAt(t, dir, "system", durable.Options{}).Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	capture := systemTargetOf(createTargetAt(t, dir, "capture", durable.Options{
 		OpaqueValues: true, MaxKeyBytes: 8,
 		MaxDocumentBytes:  MaxTransitionCaptureRecordBytes,
 		MaxBatchDocuments: 1, MaxBatchBytes: MaxTransitionCaptureRecordBytes + 8,
-	}).Collection)
+	}).Table)
 	stage, err := NewSnapshotArtifactStageWithOptions(
 		expected, system, user, nil, SnapshotArtifactStageOptions{Capture: capture},
 	)
@@ -202,19 +202,19 @@ func TestSnapshotArtifactStageBindsProvenPresentCaptureTarget(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = log.Close() })
 	good := machineOptionsFor(user)
-	good.TxnLimits.MaxCollections = 3
+	good.TxnLimits.MaxTables = 3
 	good.TxnLimits.MaxDocuments++
 	good.TransitionCaptureTarget = TransitionCaptureTarget{
-		Name: TransitionCaptureCollectionName, Collection: capture.Collection,
+		Name: TransitionCaptureTableName, Table: capture.Table,
 	}
 	wrongName := good
 	wrongName.TransitionCaptureTarget.Name = "foreign-capture-name"
 	if _, err := stage.OpenCandidate(source.bootstrap, log, wrongName); !errors.Is(err, ErrSnapshotStage) {
 		t.Fatalf("candidate accepted proven collection under foreign name: %v", err)
 	}
-	wrongCollection := good
-	wrongCollection.TransitionCaptureTarget.Collection = user.Collection
-	if _, err := stage.OpenCandidate(source.bootstrap, log, wrongCollection); !errors.Is(err, ErrSnapshotStage) {
+	wrongTable := good
+	wrongTable.TransitionCaptureTarget.Table = user.Table
+	if _, err := stage.OpenCandidate(source.bootstrap, log, wrongTable); !errors.Is(err, ErrSnapshotStage) {
 		t.Fatalf("candidate accepted unproved capture collection: %v", err)
 	}
 	candidate, err := stage.OpenCandidate(source.bootstrap, log, good)
@@ -232,7 +232,7 @@ func TestSnapshotArtifactStagePersistenceFailureReplaysIdempotently(t *testing.T
 	artifact, expected := writeSnapshotArtifactFixture(t, snapshot)
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(expected, system, user, nil)
 	if err != nil {
@@ -249,7 +249,7 @@ func TestSnapshotArtifactStagePersistenceFailureReplaysIdempotently(t *testing.T
 	if persistCalls != 1 {
 		t.Fatalf("default checkpoint persistence calls = %d, want 1", persistCalls)
 	}
-	if system.Collection.Len() == 0 {
+	if system.Table.Len() == 0 {
 		t.Fatal("chunk rows did not become durable before cursor persistence")
 	}
 	// No cursor was durably published. Starting from zero replays the exact puts
@@ -266,8 +266,8 @@ func TestSnapshotArtifactStagePersistenceFailureReplaysIdempotently(t *testing.T
 	if err != nil || !equalSnapshotArtifactManifest(manifest, expected) || len(persisted) == 0 {
 		t.Fatalf("replay receive = %+v cursor=%d error=%v", manifest, len(persisted), err)
 	}
-	if system.Collection.Len() != expected.SystemRows || user.Collection.Len() != expected.UserRows {
-		t.Fatalf("replay rows system=%d user=%d", system.Collection.Len(), user.Collection.Len())
+	if system.Table.Len() != expected.SystemRows || user.Table.Len() != expected.UserRows {
+		t.Fatalf("replay rows system=%d user=%d", system.Table.Len(), user.Table.Len())
 	}
 }
 
@@ -276,7 +276,7 @@ func TestSnapshotArtifactStageRejectsPathologicalCheckpointCadence(t *testing.T)
 	_, expected := writeSnapshotArtifactFixture(t, snapshot)
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	if _, err := NewSnapshotArtifactStageWithOptions(
 		expected, system, user, nil,
@@ -289,10 +289,10 @@ func TestSnapshotArtifactStageRejectsPathologicalCheckpointCadence(t *testing.T)
 func TestSnapshotArtifactStageRejectsWrongExpectationCursorAndLostRows(t *testing.T) {
 	_, snapshot := snapshotArtifactFixture(t)
 	artifact, expected := writeSnapshotArtifactFixture(t, snapshot)
-	newTargets := func(t *testing.T) (string, CollectionTarget, CollectionTarget) {
+	newTargets := func(t *testing.T) (string, TableTarget, TableTarget) {
 		dir := t.TempDir()
 		system := createTargetAt(t, dir, "system", durable.Options{})
-		system = systemTargetOf(system.Collection)
+		system = systemTargetOf(system.Table)
 		user := createTargetAt(t, dir, "user", durable.Options{})
 		return dir, system, user
 	}
@@ -329,13 +329,13 @@ func TestSnapshotArtifactStageRejectsWrongExpectationCursorAndLostRows(t *testin
 	}
 
 	foreign := cloneSnapshotArtifactManifest(expected)
-	foreign.UserCollection = []byte("other")
+	foreign.UserTable = []byte("other")
 	stateEnvelope, err := AppendState(nil, foreign.State)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, foreign.HeaderDigest, err = makeSnapshotArtifactHeader(
-		stateEnvelope, string(foreign.UserCollection), int(foreign.TargetChunkBytes),
+		stateEnvelope, string(foreign.UserTable), int(foreign.TargetChunkBytes),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -357,7 +357,7 @@ func TestSnapshotArtifactStageRequiresCompletionBeforeCandidateOpen(t *testing.T
 	_, expected := writeSnapshotArtifactFixture(t, snapshot)
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(expected, system, user, nil)
 	if err != nil {

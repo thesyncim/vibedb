@@ -127,7 +127,7 @@ func (r *statementScalar) compileScalarSubquery(
 	}
 
 	totalArgs := sub.Params + len(depIndices)
-	if childStmt.Collection() != "" || childStmt.RequiresCatalog() {
+	if childStmt.Table() != "" || childStmt.RequiresCatalog() {
 		s.requiresCatalog = true
 	}
 	if r.subqueries == nil {
@@ -174,7 +174,7 @@ func (r *statementScalar) requiresCatalog() bool {
 	}
 	for i := range r.subqueries.entries {
 		child := r.subqueries.entries[i].stmt
-		if child != nil && (child.Collection() != "" || child.RequiresCatalog()) {
+		if child != nil && (child.Table() != "" || child.RequiresCatalog()) {
 			return true
 		}
 	}
@@ -240,13 +240,13 @@ func runScalarSubquerySingle(
 	}
 
 	var nestedSource Source
-	if sub.stmt.Collection() == "" && !sub.stmt.RequiresCatalog() {
+	if sub.stmt.Table() == "" && !sub.stmt.RequiresCatalog() {
 		nestedSource = sourceIndependentSQLSource()
-	} else if sub.stmt.Collection() == "" {
+	} else if sub.stmt.Table() == "" {
 		nestedSource = ctx.src
 	} else {
 		var err error
-		nestedSource, err = ctx.src.subquerySource(ctx.owner.Collection(), sub.stmt.Collection())
+		nestedSource, err = ctx.src.subquerySource(ctx.owner.Table(), sub.stmt.Table())
 		if err != nil {
 			return statementScalarValue{}, err
 		}

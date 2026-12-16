@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestCollectionDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
+func TestTableDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
 	collection, err := New(Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestCollectionDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
 		t.Fatalf("state = generation %d len %d", collection.Generation(), collection.Len())
 	}
 	if _, ok := collection.GetRaw("a"); ok {
-		t.Fatal("deleted key remains in current collection")
+		t.Fatal("deleted key remains in current table")
 	}
 	if raw, ok := before.GetRaw("a"); !ok || string(raw.Bytes()) != `{"group":"x"}` {
 		t.Fatalf("old snapshot = %q,%v", raw.Bytes(), ok)
@@ -54,7 +54,7 @@ func TestCollectionDeletePreservesSnapshotsAndExactIndexes(t *testing.T) {
 	}
 }
 
-func TestCollectionDeleteMappedBaseAndReuse(t *testing.T) {
+func TestTableDeleteMappedBaseAndReuse(t *testing.T) {
 	builder, err := NewBuilder(Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)

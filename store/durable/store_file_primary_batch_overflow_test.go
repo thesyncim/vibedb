@@ -19,7 +19,7 @@ func primaryBatchOverflowDocument(tag string, fill byte, size int) []byte {
 		strings.Repeat(string(fill), size), tag)
 }
 
-func requirePrimaryBatchRaw(t testing.TB, collection *Collection, key string, want []byte) {
+func requirePrimaryBatchRaw(t testing.TB, collection *Table, key string, want []byte) {
 	t.Helper()
 	got, ok, err := collection.AppendRaw(nil, []byte(key))
 	if err != nil || !ok || !bytes.Equal(got, want) {
@@ -27,7 +27,7 @@ func requirePrimaryBatchRaw(t testing.TB, collection *Collection, key string, wa
 	}
 }
 
-func requirePrimaryBatchMissing(t testing.TB, collection *Collection, key string) {
+func requirePrimaryBatchMissing(t testing.TB, collection *Table, key string) {
 	t.Helper()
 	got, ok, err := collection.AppendRaw(nil, []byte(key))
 	if err != nil || ok {
@@ -45,12 +45,12 @@ func primaryBatchOverflowOptions(durability DurabilityMode) Options {
 	return options
 }
 
-// TestCollectionUpdateOverflowMixedReplaceDeleteSnapshotAndReopen exercises the
+// TestTableUpdateOverflowMixedReplaceDeleteSnapshotAndReopen exercises the
 // complete lifecycle in both journal lanes: mixed inline/overflow inserts,
 // replacement of a durable chain, deletion of a newer volatile chain,
 // duplicate-resolved keys, exact indexes, snapshots, checkpoint materialization,
 // and reopen.
-func TestCollectionUpdateOverflowMixedReplaceDeleteSnapshotAndReopen(t *testing.T) {
+func TestTableUpdateOverflowMixedReplaceDeleteSnapshotAndReopen(t *testing.T) {
 	for _, lane := range []struct {
 		name       string
 		durability DurabilityMode
@@ -164,11 +164,11 @@ func TestCollectionUpdateOverflowMixedReplaceDeleteSnapshotAndReopen(t *testing.
 	}
 }
 
-// TestCollectionUpdateOverflowJournalCrashReopen proves the batch record replays
+// TestTableUpdateOverflowJournalCrashReopen proves the batch record replays
 // as one group with overflow payloads in both supported journal lanes. The sync
 // case captures the post-sync/pre-publication image; the buffered case captures
 // the acknowledged journal image without closing or checkpointing the store.
-func TestCollectionUpdateOverflowJournalCrashReopen(t *testing.T) {
+func TestTableUpdateOverflowJournalCrashReopen(t *testing.T) {
 	for _, lane := range []struct {
 		name        string
 		durability  DurabilityMode
@@ -238,11 +238,11 @@ func TestCollectionUpdateOverflowJournalCrashReopen(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateOverflowWALFailureUnadmitsAllFrames drives a failure after
+// TestTableUpdateOverflowWALFailureUnadmitsAllFrames drives a failure after
 // every overflow page and leaf has been admitted but before publication. Dirty
 // capacity, visible rows, and crash recovery must all remain at the pre-batch
 // state.
-func TestCollectionUpdateOverflowWALFailureUnadmitsAllFrames(t *testing.T) {
+func TestTableUpdateOverflowWALFailureUnadmitsAllFrames(t *testing.T) {
 	getFault, restore := installJournalFaultSeam(t)
 	defer restore()
 	options := primaryBatchOverflowOptions(DurabilitySync)
@@ -292,11 +292,11 @@ func TestCollectionUpdateOverflowWALFailureUnadmitsAllFrames(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateOverflowTopologyRetry inserts enough compact overflow
+// TestTableUpdateOverflowTopologyRetry inserts enough compact overflow
 // descriptors to force class-5 subdivision. The content-equivalent topology
 // generation may publish first, but the logical rows still appear all-or-none in
 // the following batch generation and survive checkpoint/reopen.
-func TestCollectionUpdateOverflowTopologyRetry(t *testing.T) {
+func TestTableUpdateOverflowTopologyRetry(t *testing.T) {
 	const documents = 280
 	options := primaryBatchOverflowOptions(DurabilitySync)
 	options.MaxBatchDocuments = documents
@@ -306,7 +306,7 @@ func TestCollectionUpdateOverflowTopologyRetry(t *testing.T) {
 	// admission; 16 MiB only covered the former singleton-leaf undercount.
 	options.ResidentBytes = 64 << 20
 	options.Indexes = nil
-	collection, file := openBatchCollection(t, options)
+	collection, file := openBatchTable(t, options)
 	values := make([][]byte, documents)
 	if err := collection.Update(func(batch *WriteBatch) error {
 		for i := range documents {
@@ -344,11 +344,11 @@ func TestCollectionUpdateOverflowTopologyRetry(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateOverflowRejectsOnlyMaxDocumentBoundary proves the inline
+// TestTableUpdateOverflowRejectsOnlyMaxDocumentBoundary proves the inline
 // threshold is representation selection, not an Update admission limit.
-func TestCollectionUpdateOverflowRejectsOnlyMaxDocumentBoundary(t *testing.T) {
+func TestTableUpdateOverflowRejectsOnlyMaxDocumentBoundary(t *testing.T) {
 	options := primaryBatchOverflowOptions(DurabilitySync)
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	valid := primaryBatchOverflowDocument("valid", 'V', options.InlineValueBytes+1)
 	if err := collection.Update(func(batch *WriteBatch) error {
 		return batch.Put([]byte("valid"), valid)
@@ -386,7 +386,7 @@ func TestPrimaryBatchOverflowLayoutBounds(t *testing.T) {
 	// page-aligned arena above that exact bound; the former 16 MiB fixture only
 	// covered the obsolete singleton-overflow reservation.
 	options.ResidentBytes = 19 << 20
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	perPage := collection.options.MaxPageSize - primaryOverflowPageOverhead
 	baseOffset := uint64(64 * collection.options.PageSize)
 	for _, size := range []int{1, perPage, perPage + 1, options.MaxDocumentBytes} {
@@ -489,7 +489,7 @@ func TestBatchOverflowAggregateBoundsResidentAndPhysicalReservation(t *testing.T
 	if err != nil {
 		t.Fatalf("exact aggregate resident bound rejected: %v", err)
 	}
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	base := collection.durableState.Load()
 	if base == nil {
 		t.Fatal("missing initial durable state")
@@ -785,7 +785,7 @@ func TestBatchOverflowExtentByteBoundAdmitsRealClassBoundaryBatches(t *testing.T
 		// A successful batch with an arena sized to the certified resident
 		// bound proves that the real dirty set fits the classification.
 		options.ResidentBytes = int64(normalized.maxTransactionBytes)
-		collection, _ := openBatchCollection(t, options)
+		collection, _ := openBatchTable(t, options)
 		before := collection.durableState.Load()
 		if before == nil {
 			t.Fatal("missing initial durable state")
@@ -839,20 +839,20 @@ func TestBatchOverflowExtentByteBoundAdmitsRealClassBoundaryBatches(t *testing.T
 	})
 }
 
-// TestCollectionUpdateOverflowSnapshotRetirementPressureIsFailureAtomic fills
+// TestTableUpdateOverflowSnapshotRetirementPressureIsFailureAtomic fills
 // the bounded volatile-retirement table with real superseded chains while a
 // snapshot holds their generation. The first over-capacity batch and its retry
 // must publish neither the replacement nor its sibling, stage no lasting dirty
 // frame, and consume no additional dirty capacity. Releasing the snapshot makes
 // the identical batch immediately retryable.
-func TestCollectionUpdateOverflowSnapshotRetirementPressureIsFailureAtomic(t *testing.T) {
+func TestTableUpdateOverflowSnapshotRetirementPressureIsFailureAtomic(t *testing.T) {
 	options := primaryBatchOverflowOptions(DurabilityBufferedVisible)
 	options.RecoveryJournal = false
 	options.Indexes = nil
 	options.MaxBatchDocuments = 4
 	options.MaxRetiredExtents = 512
 	options.ResidentBytes = 128 << 20
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	if _, err := collection.Put([]byte("baseline"), []byte(`{"tag":"base"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -933,7 +933,7 @@ func TestCollectionUpdateOverflowSnapshotRetirementPressureIsFailureAtomic(t *te
 	requirePrimaryBatchRaw(t, collection, "failure-sibling", []byte(`{"tag":"sibling"}`))
 }
 
-func BenchmarkCollectionUpdateOverflowBatch(b *testing.B) {
+func BenchmarkTableUpdateOverflowBatch(b *testing.B) {
 	for _, shape := range []struct {
 		name       string
 		firstSize  int

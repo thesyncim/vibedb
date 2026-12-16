@@ -14,7 +14,7 @@ func TestPrimaryOverflowEmitsIntoUnrootedGenerationSink(t *testing.T) {
 		t.Fatal(err)
 	}
 	storeID := [16]byte{3}
-	collection := &Collection{storeID: storeID, options: normalized}
+	collection := &Table{storeID: storeID, options: normalized}
 	file, err := os.CreateTemp(t.TempDir(), "overflow-unrooted-*")
 	if err != nil {
 		t.Fatal(err)

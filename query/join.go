@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Cross-collection equi-joins.
+// Cross-table equi-joins.
 //
 // One clause has two deliberate execution shapes. If no selected, filtered,
 // grouped, or ordered path reads the joined alias, it is a semi-join: it asks
@@ -41,7 +41,7 @@ import (
 //     collected at all.
 //   - Over the threshold the membership is abandoned unbuilt and the join runs
 //     as a lookup: scan the outer, probe the inner once per row. A primary-key
-//     probe uses the heap collection's key map or the durable collection's
+//     probe uses the heap table's key map or the durable table's
 //     ordered primary without a build side; the bounded collection work already
 //     spent is the price of learning which side to drive, and it is bounded
 //     precisely because the threshold stops it.
@@ -54,16 +54,16 @@ import (
 //
 // Both sides are read from one coherent database snapshot: a
 // [store.DatabaseSnapshot] through [FromDatabase], or its durable counterpart
-// through [FromFileDatabase]. Resolving the inner collection against a
+// through [FromFileDatabase]. Resolving the inner table against a
 // separately taken snapshot would let the outer side reference a state it
 // never saw — generation 7 of orders joined against generation 12 of
 // customers, two states that never coexisted — and no amount of care at the
 // call site would make that visible. It is therefore not expressible: the
-// inner collection is resolved by name out of the same snapshot the driving
-// side came from, and single-collection sources such as [FromSnapshot] and
+// inner table is resolved by name out of the same snapshot the driving
+// side came from, and single-table sources such as [FromSnapshot] and
 // [FromFile] reject a plan that has a join.
 
-// JoinKey is the inner-path spelling that names the inner collection's primary
+// JoinKey is the inner-path spelling that names the inner table's primary
 // key rather than a field of its documents. It is the common foreign-key
 // shape — an outer document holding the key of an inner one — and the only
 // shape with an O(1) probe, which is what lets a join over it fall back to a
@@ -75,11 +75,11 @@ const JoinKey = "$key"
 const joinPrimaryKey = -1
 
 // A Join is one equi-join clause. It matches an outer row when the inner
-// collection holds a document that satisfies the clause's filter and whose
+// table holds a document that satisfies the clause's filter and whose
 // join key equals the outer row's value at the outer path.
 //
 // Without a read of its alias it is an existential filter; with one it expands
-// every matching pair as an inner join. The zero Join names no collection and
+// every matching pair as an inner join. The zero Join names no table and
 // is rejected at compile.
 type Join struct {
 	collection string
@@ -133,9 +133,9 @@ func strictSQLJoinOrigin(origin joinOrigin) bool {
 	return origin == joinOriginSQL || origin == joinOriginDecorrelatedExists
 }
 
-// JoinOn builds an equi-join against collection, matching each outer row's
-// value at outerPath against innerPath in the inner collection. innerPath is
-// either [JoinKey], naming the inner collection's primary key, or a path spec
+// JoinOn builds an equi-join against table, matching each outer row's
+// value at outerPath against innerPath in the inner table. innerPath is
+// either [JoinKey], naming the inner table's primary key, or a path spec
 // in the same syntax as [Path]. Reading an alias declared with [Join.As]
 // requests pair-producing inner-join semantics; otherwise the clause is a
 // semi-join filter.
@@ -162,7 +162,7 @@ func LeftJoinOn(collection, outerPath, innerPath string) Join {
 	}
 }
 
-// Where narrows the inner collection to the documents satisfying p. Without it
+// Where narrows the inner table to the documents satisfying p. Without it
 // every inner document is a candidate match. A later Where replaces an earlier
 // one, matching [Query.Where].
 func (j Join) Where(p Predicate) Join {
@@ -171,9 +171,9 @@ func (j Join) Where(p Predicate) Join {
 	return j
 }
 
-// As names the joined collection, so the rest of the query can read its
+// As names the joined table, so the rest of the query can read its
 // columns. A path whose leading dotted segment is a declared alias resolves to
-// that collection: with As("o"), Path("o.total") projects the joined
+// that table: with As("o"), Path("o.total") projects the joined
 // document's total and Path("total") still projects the driving document's.
 //
 // Declaring an alias is what turns a semi-join into an inner join. Without one
@@ -188,7 +188,7 @@ func (j Join) Where(p Predicate) Join {
 //		Join(query.JoinOn("orders", "id", "user_id").As("o"))
 //
 // An alias must not collide with another clause's alias. It may collide with a
-// field name in the driving collection, and then it wins — the same rule SQL
+// field name in the driving table, and then it wins — the same rule SQL
 // applies, and the only one available to an engine with no schema to consult.
 func (j Join) As(alias string) Join {
 	j.alias = alias
@@ -200,7 +200,7 @@ func (j Join) As(alias string) Join {
 // WHERE so a cheap local filter is never paid for twice.
 //
 // A query with a join must be executed against [FromDatabase] or
-// [FromFileDatabase], whose database snapshot resolves the inner collections
+// [FromFileDatabase], whose database snapshot resolves the inner tables
 // at the same instant the driving side was captured.
 func (q *Query) Join(joins ...Join) *Query {
 	q.joins = append(q.joins, joins...)
@@ -211,7 +211,7 @@ func (q *Query) Join(joins ...Join) *Query {
 // the outer predicate tests against is discovered at execution and lives in the
 // executing [Workspace] at slot.
 type planJoin struct {
-	// collection is the inner collection's catalog name, resolved against the
+	// table is the inner table's catalog name, resolved against the
 	// DatabaseSnapshot the driving side came from.
 	collection string
 	// inner is the inner side's compiled predicate plus the value columns it
@@ -221,12 +221,12 @@ type planJoin struct {
 	// outerPath is the value-column index of the outer join key.
 	outerPath int
 	// innerPath is the inner value-column index of the join key, or
-	// joinPrimaryKey when the join matches the inner collection's key.
+	// joinPrimaryKey when the join matches the inner table's key.
 	innerPath int
 	// slot is the membership binding the outer predicate's predInBound node
 	// reads, and the index of this clause's storage in Workspace.joins.
 	slot int
-	// aliased records that the clause declared a name for its collection,
+	// aliased records that the clause declared a name for its table,
 	// which is what says the query wants SQL's inner join rather than this
 	// engine's filter. It is kept separately from fanOut because the two are
 	// different questions: this one is what the query asked for, and fanOut is
@@ -238,13 +238,13 @@ type planJoin struct {
 	// one case where an aliased clause can still take the cheaper shape.
 	fanOut bool
 	// left preserves a driving row whose build-side probe finds no partner and
-	// null-extends every column read from the joined collection.
+	// null-extends every column read from the joined table.
 	left bool
 	// anti negates the existential leaf while retaining the exact same adaptive
 	// membership/lookup binding. The inner side is still evaluated once.
 	anti   bool
 	origin joinOrigin
-	// innerCols are the value-column indexes this clause's collection fills,
+	// innerCols are the value-column indexes this clause's table fills,
 	// in the shared column space. They are extracted after the pairs exist,
 	// addressed by the joined row of each pair.
 	innerCols []int
@@ -389,7 +389,7 @@ func (c *compiler) conjoin(where *compiledPredicate, nodes []*compiledPredicate)
 func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoin, error) {
 	if j.collection == "" {
 		return planJoin{}, fmt.Errorf(
-			"query: join[%d]: a join names the collection to match against; set \"from\"", index)
+			"query: join[%d]: a join names the table to match against; set \"from\"", index)
 	}
 	if j.outerPath == "" {
 		return planJoin{}, fmt.Errorf(
@@ -406,7 +406,7 @@ func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoi
 	}
 
 	// The inner side gets its own path registry and its own plan. Sharing the
-	// outer's would make one collection's column indexes address the other's
+	// outer's would make one table's column indexes address the other's
 	// documents, which is the kind of mistake that produces plausible wrong
 	// answers rather than a failure.
 	inner := c.joinRegistry(index)
@@ -431,7 +431,7 @@ func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoi
 	ip.valuePaths = inner.paths
 	// Every inner column is a filter column. The inner side is not late
 	// materialized: its whole output is one join-key value per surviving row,
-	// which the collection loop reads out of a column it had to extract to
+	// which the table loop reads out of a column it had to extract to
 	// filter by anyway, so there is no second phase for a gather to defer to.
 	for i := range ip.valuePaths {
 		cols = append(cols, i)
@@ -440,7 +440,7 @@ func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoi
 	// Declare innerPath as an output column of the inner plan so
 	// columnBatchValueColMode preserves ctx.values[innerPath] for downstream
 	// join consumers (observeSQLInnerKinds, drainBuild, drainCollect, and file
-	// join collection) even when the inner WHERE is column-batch-eligible.
+	// join table) even when the inner WHERE is column-batch-eligible.
 	if innerPath != joinPrimaryKey {
 		outCols = append(outCols, planColumn{value: innerPath, agg: aggNone})
 	}
@@ -527,7 +527,7 @@ const joinBloomScanRatio = 4
 // joinBatchRows is how many inner rows are extracted, filtered, and collected
 // per pass. Batching is what makes "bounded by a threshold" true of work and
 // memory and not only of the answer: an unbatched inner run would materialize a
-// column per path over the whole inner collection before the first value was
+// column per path over the whole inner table before the first value was
 // collected, so the threshold would bound what was kept after the scan had
 // already paid for everything.
 const joinBatchRows = 1024
@@ -560,7 +560,7 @@ const (
 // threshold as a ceiling the rest of the Workspace does not have: a binding
 // never holds more than joinMembershipMax alternatives, so the storage a join
 // pins is bounded by configuration rather than by the size of the largest
-// collection it ever ran against. [Workspace.Release] gives it back.
+// table it ever ran against. [Workspace.Release] gives it back.
 type joinBinding struct {
 	// sqlInnerKinds consumes the padding that already preceded lits, so SQL's
 	// cold diagnostic provenance does not widen a Workspace binding on either
@@ -596,7 +596,7 @@ type joinBinding struct {
 	// joined sides coexist; one global high-water mark would undercount them.
 	textReserved int64
 
-	// snapshot and plan are the probe mode's state: the inner collection at the
+	// snapshot and plan are the probe mode's state: the inner table at the
 	// joined instant, and the compiled filter a probe evaluates against one of
 	// its documents. Both are read-only once bind has finished, which is what
 	// lets the filter phase's workers share this whole binding; everything a
@@ -617,13 +617,13 @@ type joinBinding struct {
 	// candidates is the exact number of inner rows this bind will scan,
 	// filtering is whether it is scanning them into a filter, and overflowed
 	// is whether it has already crossed the membership threshold. The three
-	// exist as fields rather than locals because the collection loop is split
+	// exist as fields rather than locals because the table loop is split
 	// across collect and drain, which run once per batch.
 	candidates int
 	filtering  bool
 	overflowed bool
 	// scanned counts the inner candidate rows read so far and outerRows the
-	// driving collection's length. Together with the filter's insert count they
+	// driving table's length. Together with the filter's insert count they
 	// are what the mid-scan abandon check reads: the inner predicate's observed
 	// selectivity, measured on the rows already paid for.
 	scanned   int
@@ -650,11 +650,11 @@ type joinBinding struct {
 // that can hold a borrowed view is cleared rather than only truncated: the
 // collected alternatives, the probe's one-row columns, and the batch's borrowed
 // keys all point into the previous execution's inner snapshot, and leaving them
-// reachable through the retained capacity would pin that whole collection's
+// reachable through the retained capacity would pin that whole table's
 // byte arena for the Workspace's lifetime. This is the discipline
 // runGroupedInto already applies to stale groups and prepareResult to stale
 // cells; a join has three more places to apply it because it borrows from a
-// second collection.
+// second table.
 func (b *joinBinding) reset() {
 	clear(b.lits)
 	b.lits = b.lits[:0]
@@ -705,7 +705,7 @@ func (w *Workspace) resetJoinBindings() {
 // membership it can search (and candidate generation can lower to a mask
 // intersection) or a probe it can call.
 //
-// outer is the driving collection's own view, consulted only for its declared
+// outer is the driving table's own view, consulted only for its declared
 // index catalog: whether the outer join path carries a ready exact index is
 // what decides if building needles for the collected set can pay for itself.
 func (p *plan) bindJoins(
@@ -792,14 +792,14 @@ func (j *planJoin) bind(
 	if err := b.scan.checkCanceled(); err != nil {
 		return err
 	}
-	inner, ok := catalog.Collection(j.collection)
+	inner, ok := catalog.Table(j.collection)
 	if !ok {
 		return fmt.Errorf(
-			"query: join: collection %q is not in the database snapshot", j.collection)
+			"query: join: table %q is not in the database snapshot", j.collection)
 	}
 	if runtimeSQLJoinComparison(j) && j.innerPath == joinPrimaryKey {
-		// Collection keys are a declared text domain even when the inner WHERE
-		// has no survivor (or the collection is empty).
+		// Table keys are a declared text domain even when the inner WHERE
+		// has no survivor (or the table is empty).
 		b.sqlInnerKinds |= 1 << uint(kindString-1)
 	}
 
@@ -886,7 +886,7 @@ func (b *joinBinding) discardJoinAttempt() {
 	b.bloom.disable()
 }
 
-// installStrategy turns a finished inner collection into the binding the outer
+// installStrategy turns a finished inner table into the binding the outer
 // scan will read: a lookup if the set overflowed its threshold, a sorted
 // membership if it did not.
 //
@@ -931,10 +931,10 @@ func (j *planJoin) installStrategy(b *joinBinding, overflowed bool, stats *ExecS
 	}
 }
 
-// buildSide materializes the joined collection for a fan-out clause: every row
+// buildSide materializes the joined table for a fan-out clause: every row
 // that passes the clause's own filter, addressed by its join value.
 //
-// It reuses the same batched mask walk the semi-join collection uses, for the
+// It reuses the same batched mask walk the semi-join table uses, for the
 // same reason it exists there — an inner side of ten million rows is read
 // joinBatchRows at a time rather than as one column per path — but it never
 // stops early. A partial build is not a cheaper build, it is a wrong answer:
@@ -1026,7 +1026,7 @@ func (j *planJoin) buildSide(
 // drainBuild filters one batch of joined rows and records each survivor's join
 // value and address. The batch is walked in ascending address order and the
 // batches themselves arrive in mask order, so the build's entries end up in the
-// joined collection's own scan order — which is what the chain construction in
+// joined table's own scan order — which is what the chain construction in
 // joinBuild.index then preserves.
 func (j *planJoin) drainBuild(
 	b *joinBinding,
@@ -1139,9 +1139,9 @@ func (j *planJoin) collect(
 		return false, err
 	}
 	if masks == nil {
-		// An unbounded inner predicate scans the whole inner collection. The
+		// An unbounded inner predicate scans the whole inner table. The
 		// live universe is one word per chunk, so naming it this way costs the
-		// chunk count rather than the row count even on a large collection.
+		// chunk count rather than the row count even on a large table.
 		b.masks = inner.AppendLiveMasks(b.masks[:0])
 		masks = b.masks
 	}
@@ -1348,8 +1348,8 @@ func (j *planJoin) drain(
 
 // recordSQLInnerKinds derives the live build-side domains once binding is
 // complete. It is a cold SQL-only pass: builder joins pay one origin check per
-// execution and keep every collection/bucket row loop exactly unchanged.
-// NULL/missing was already dropped by collection and records no domain.
+// execution and keep every table/bucket row loop exactly unchanged.
+// NULL/missing was already dropped by table and records no domain.
 func (j *planJoin) recordSQLInnerKinds(b *joinBinding) {
 	if !strictSQLJoinOrigin(j.origin) {
 		return
@@ -1413,7 +1413,7 @@ func (j *planJoin) observeSQLInnerKinds(b *joinBinding, ctx *execCtx) {
 // The proxy it rests on is worth stating plainly: it reads the inner
 // predicate's selectivity as a stand-in for how many outer keys the filter will
 // admit, which is exact only when the outer side's keys are spread across the
-// inner collection rather than concentrated on the part of it that matches. A
+// inner table rather than concentrated on the part of it that matches. A
 // layout that concentrates them defeats this — see
 // TestJoinBloomClusteredSelectivityDegradesGracefully, where it costs one batch
 // of scanning and no rows. The engine does not model data distributions, and
@@ -1461,8 +1461,8 @@ func joinProduct3GreaterThan2(a, b, c, x, y uint64) bool {
 	return low > rightLow
 }
 
-// appendString collects one alternative spelled as a string: a collection key,
-// or a string-valued inner field. A collection key is a string, so an outer
+// appendString collects one alternative spelled as a string: a table key,
+// or a string-valued inner field. A table key is a string, so an outer
 // join value of any other kind matches nothing — the same in-kind rule [Cmp]
 // and [In] apply, reached here without a special case.
 func (b *joinBinding) appendString(
@@ -1828,7 +1828,7 @@ func (b *joinBinding) matches(cell scalar, pr *joinProbe) bool {
 	// places the rule is enforced — appendValue drops a null inner key for the
 	// same reason — and either one alone would keep the answers right, because
 	// a set that holds no null cannot match a null and a null cannot name a
-	// collection key. Both are kept because the rule is symmetric and a reader
+	// table key. Both are kept because the rule is symmetric and a reader
 	// who found it stated on only one side would reasonably conclude the other
 	// side was an oversight.
 	if cell.kind == kindNull {
@@ -1838,7 +1838,7 @@ func (b *joinBinding) matches(cell scalar, pr *joinProbe) bool {
 	case joinBindSet:
 		return memberOf(b.lits, cell)
 	case joinBindProbe:
-		// One binding names one inner collection, so the backend is fixed for
+		// One binding names one inner table, so the backend is fixed for
 		// the whole execution and this branch is perfectly predicted rather
 		// than being a per-row decision in any real sense.
 		if b.file.snapshot != nil {
@@ -1911,17 +1911,17 @@ func (b *joinBinding) sqlComparisonError(
 	}
 }
 
-// probe answers one outer row by looking its key up in the inner collection and
+// probe answers one outer row by looking its key up in the inner table and
 // evaluating the inner filter against that one document. The lookup is a hash
 // hit on borrowed bytes and the filter reads a fixed number of paths, so the
-// cost is constant in the inner collection's size — the property that makes
+// cost is constant in the inner table's size — the property that makes
 // this the sound fallback when a membership would be unbounded.
 //
 // It reads through GetRaw and resolves each path against the raw bytes, rather
 // than through Get and the store's own tape. Get would parse each document at
 // most once however many paths the filter names, but on a shape-taped chunk it
 // takes a widening mutex and memoizes a classic tape — it mutates the
-// collection being read, on a path whose whole justification is that it
+// table being read, on a path whose whole justification is that it
 // materializes nothing, and it would do so from several filter-phase workers at
 // once. The cost of that choice is one validating scan of the document per path
 // rather than per probe, which is why a filter naming several paths is the
@@ -1935,13 +1935,13 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 		return false
 	}
 	if cell.kind != kindString {
-		return false // collection keys are strings; nothing else can name one
+		return false // table keys are strings; nothing else can name one
 	}
 	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
 		// The filter holds every key that survived the inner filter, so a
 		// rejection here is certain and needs nothing behind it. This is the
 		// case worth avoiding: the outer key usually exists in the inner
-		// collection and it is the inner predicate that rejects it, which
+		// table and it is the inner predicate that rejects it, which
 		// without the filter costs a lookup, a decode, and an evaluation to
 		// learn.
 		return false

@@ -139,7 +139,7 @@ func (t *tempTable) truncateRows() {
 	t.order = t.order[:0]
 }
 
-func (t *tempTable) populateCollection(col *store.Collection, injectRowID bool) error {
+func (t *tempTable) populateTable(col *store.Table, injectRowID bool) error {
 	for _, key := range t.order {
 		doc, ok := t.docs[key]
 		if !ok {
@@ -879,7 +879,7 @@ func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
 		for i := range q.From {
 			rel := &q.From[i]
 			switch rel.Kind {
-			case sqlast.RelationCollection:
+			case sqlast.RelationTable:
 				if c.isTempName(rel.Name) {
 					return true
 				}
@@ -1034,7 +1034,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	// Revalidate the primary key against the current table. A prepared
 	// statement can outlive DROP/CREATE or transaction rollback.
 	if s.pointCandidate && s.conn.memory != nil {
-		if tbl, _, _ := s.conn.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
+		if tbl, _, _ := s.conn.temps.lookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
 			keys, err := s.conn.bindPointPredicateKeys(s.pointPredicate, args, tempMutationLimits().MaxKeyBytes)
 			if err != nil {
 				return nil, err
@@ -1068,7 +1068,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	if s.conn.memory == nil && len(deps) == 0 && s.tree.Select != nil {
 		deps = selectExecutablePhysicalDependencies(s.tree.Select)
 	}
-	driving := s.query.Collection()
+	driving := s.query.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -1173,12 +1173,12 @@ func (c *conn) buildMixedStoreDB(
 			if tbl.meta.isUnpopulatedMatView() {
 				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotPopulated, dep.name)
 			}
-			col, err := memDB.CreateCollection(dep.name, store.Options{})
+			col, err := memDB.CreateTable(dep.name, store.Options{})
 			if err != nil {
 				return nil, err
 			}
 			inject := injectRowIDFor != "" && dep.name == injectRowIDFor && tbl.syntheticPK
-			if err := tbl.populateCollection(col, inject); err != nil {
+			if err := tbl.populateTable(col, inject); err != nil {
 				return nil, err
 			}
 			// Publish search definitions on the same immutable snapshot the
@@ -1229,11 +1229,11 @@ func (c *conn) buildMixedStoreDB(
 			c.db.mu.RUnlock()
 		}
 		for _, depName := range virtualDeps {
-			col, err := memDB.CreateCollection(depName, store.Options{})
+			col, err := memDB.CreateTable(depName, store.Options{})
 			if err != nil {
 				return nil, err
 			}
-			if err := populateVirtualCatalogCollection(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
+			if err := populateVirtualCatalogTable(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
 				return nil, err
 			}
 		}
@@ -1291,7 +1291,7 @@ func (c *conn) buildMixedStoreDB(
 			if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
 				return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
 			}
-			col, err := memDB.CreateCollection(dep.name, store.Options{})
+			col, err := memDB.CreateTable(dep.name, store.Options{})
 			if err != nil {
 				return nil, err
 			}
@@ -1383,7 +1383,7 @@ func (c *conn) buildMixedStoreDB(
 
 	for i := range snaps {
 		ps := &snaps[i]
-		col, err := memDB.CreateCollection(ps.name, store.Options{})
+		col, err := memDB.CreateTable(ps.name, store.Options{})
 		if err != nil {
 			return nil, err
 		}
@@ -2522,7 +2522,7 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
-		driving := s.insertSource.statement.Collection()
+		driving := s.insertSource.statement.Table()
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
@@ -2819,7 +2819,7 @@ func (c *conn) execUpdateTemp(
 		if err != nil {
 			return nil, err
 		}
-		driving := jf.Collection()
+		driving := jf.Table()
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
@@ -3014,7 +3014,7 @@ func (c *conn) execDeleteTemp(
 		if bErr != nil {
 			return nil, bErr
 		}
-		driving := jf.Collection()
+		driving := jf.Table()
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
@@ -3169,7 +3169,7 @@ func (c *conn) execInsertPermFromTemp(
 	if err != nil {
 		return nil, err
 	}
-	driving := s.insertSource.statement.Collection()
+	driving := s.insertSource.statement.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -3322,7 +3322,7 @@ func (c *conn) execPermUpdateWithTempDep(
 	if err != nil {
 		return nil, err
 	}
-	driving := jf.Collection()
+	driving := jf.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -3459,7 +3459,7 @@ func (c *conn) execPermDeleteWithTempDep(
 	if err != nil {
 		return nil, err
 	}
-	driving := jf.Collection()
+	driving := jf.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -3813,7 +3813,7 @@ func (c *conn) tempReadSnapshot(ctx context.Context, deps []physicalDependency) 
 		}
 		hit := true
 		for _, dep := range deps {
-			if _, ok := c.temps.readSnapshot.Collection(dep.name); !ok {
+			if _, ok := c.temps.readSnapshot.Table(dep.name); !ok {
 				hit = false
 				break
 			}

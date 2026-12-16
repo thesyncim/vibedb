@@ -38,7 +38,7 @@ func TestRouteGateReadCoherentAppliedStatusAndReopen(t *testing.T) {
 			t.Fatalf("future read %+v %v", got, err)
 		}
 	}
-	reopened, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options)
+	reopened, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options)
 	if err != nil {
 		t.Fatal(err)
 	}

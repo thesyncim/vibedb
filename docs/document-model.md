@@ -2,7 +2,7 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-SQL applications work with [tables and rows](api/sql.md). In the [documents package](api/native.md), a record has a collection name, a key and a JSON value. For example,
+SQL applications work with [tables and rows](api/sql.md). In the [documents package](api/native.md), a record has a table name, a key and a JSON value. For example,
 ``users.Put("u1", []byte(`{"name":"Ada"}`))`` stores the value under `u1`.
 The key is separate from the JSON. Writing to `u1` again replaces the whole
 document, including any fields omitted from the new value.
@@ -11,19 +11,19 @@ document, including any fields omitted from the new value.
 
 ```text
 Database
-└── Collection (logical UTF-8 name, ≤ 120 B, no NUL)
+└── Table (logical UTF-8 name, ≤ 120 B, no NUL)
     ├── key (nonempty bytes, ≤ 256 B) → canonical JSON value (≤ 4 MiB)
     ├── exact indexes (1–8 RFC 6901 JSON Pointer paths)
     └── tin full-text indexes (1 string path each)
 ```
 
-- Keys are unique per collection; `Put` replaces the whole value atomically;
-  `Delete` on a missing key is a no-op. Collections materialize lazily on first
+- Keys are unique per table; `Put` replaces the whole value atomically;
+  `Delete` on a missing key is a no-op. Tables materialize lazily on first
   valid write or index creation.
-- Collection names are hex-encoded into disk filenames (`c-<hex>.vjc`), so
+- Table names are hex-encoded into disk filenames (`c-<hex>.vjc`), so
   slashes, spaces, and Unicode normalization forms remain distinct.
 - Disk key/document limits are configurable on creation (`MaxKeyBytes`,
-  `MaxDocumentBytes`) and persisted per collection.
+  `MaxDocumentBytes`) and persisted per table.
 
 ## Canonical JSON
 
@@ -40,7 +40,7 @@ unless narrowed by a schema. Document writes canonicalize JSON deterministically
 ## Schemas and indexes
 
 Compile an open schema with `store.CompileSchema` (`Root` type + RFC 6901
-`Fields` with `Types` bitmask and `Required`); schemas freeze at collection
+`Fields` with `Types` bitmask and `Required`); schemas freeze at table
 creation (`store.ErrSchemaViolation` publishes nothing). SQL tables derive
 their schema from declared columns.
 
@@ -57,8 +57,8 @@ their schema from declared columns.
 Every mutation publishes a new immutable generation; existing readers keep
 their pinned view. `Get`/`Append` return caller-owned bytes; `Range` borrows
 bytes for the callback (lexical key order on disk, physical slot order on
-`Memory`). Use `Database.View` for a coherent multi-collection cut. Generation
-numbers are per-collection observability counters, not transaction IDs or
+`Memory`). Use `Database.View` for a coherent multi-table cut. Generation
+numbers are per-table observability counters, not transaction IDs or
 content versions (topology preparation can advance them on a failed batch).
 
 ## Choosing a representation
@@ -73,5 +73,5 @@ inside a [transaction](transactions.md). For arbitrary non-JSON bytes see
 
 ## Source map
 
-- [vibedb.go](../documents/vibedb.go) · [vibedb_txn.go](../documents/vibedb_txn.go) · [internal/collectionname/collectionname.go](../internal/collectionname/collectionname.go)
+- [vibedb.go](../documents/vibedb.go) · [vibedb_txn.go](../documents/vibedb_txn.go) · [internal/tablename/tablename.go](../internal/tablename/tablename.go)
 - [store/store_schema.go](../store/store_schema.go) · [store/store_index_exact.go](../store/store_index_exact.go) · [store/durable/store_file_options.go](../store/durable/store_file_options.go)

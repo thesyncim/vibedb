@@ -23,7 +23,7 @@ func ValidateReplicatedUserTableName(name string) error {
 	if err := validateReplicatedUserTableName(name); err != nil {
 		return err
 	}
-	if name == replicatedstate.SystemCollectionName || name == replicatedstate.TransitionCaptureCollectionName {
+	if name == replicatedstate.SystemTableName || name == replicatedstate.TransitionCaptureTableName {
 		return fmt.Errorf("%w: table name %q is reserved", ErrInvalidTableDefinition, name)
 	}
 	return nil

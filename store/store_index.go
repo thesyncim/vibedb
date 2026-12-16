@@ -13,7 +13,7 @@ type IndexKind uint8
 
 const (
 	// IndexExact is a declared single-column or compound scalar index.
-	// Create it with [Collection.CreateIndex]. Its physical directory maps one
+	// Create it with [Table.CreateIndex]. Its physical directory maps one
 	// order-sensitive typed fingerprint to persistent stable-slot bitmaps;
 	// hashes only prune and every returned row is verified exactly.
 	IndexExact IndexKind = iota + 1
@@ -58,9 +58,9 @@ type IndexInfo struct {
 
 var (
 	// ErrIndexExists reports a CreateIndex name collision.
-	ErrIndexExists = errors.New("vibedb: collection index already exists")
+	ErrIndexExists = errors.New("vibedb: table index already exists")
 	// ErrIndexNotFound reports an unknown index name.
-	ErrIndexNotFound = errors.New("vibedb: collection index not found")
+	ErrIndexNotFound = errors.New("vibedb: table index not found")
 )
 
 type storeIndexBuild struct {
@@ -89,7 +89,7 @@ func storeExactIndexEqual(a, b *ExactIndex) bool {
 	return true
 }
 
-func (c *Collection) equivalentExactIndexLocked(exact *ExactIndex) *storeIndexBuild {
+func (c *Table) equivalentExactIndexLocked(exact *ExactIndex) *storeIndexBuild {
 	for _, existing := range c.indexes {
 		if storeExactIndexEqual(existing.exact, exact) {
 			return existing
@@ -104,7 +104,7 @@ func storeLogicalIndexInfo(name string, b *storeIndexBuild) IndexInfo {
 	return info
 }
 
-func (c *Collection) nextExactIndexVisitLocked() uint32 {
+func (c *Table) nextExactIndexVisitLocked() uint32 {
 	c.indexVisit++
 	if c.indexVisit != 0 {
 		return c.indexVisit
@@ -121,11 +121,11 @@ func (c *Collection) nextExactIndexVisitLocked() uint32 {
 // compound key. Existing chunks are processed by BackfillIndex while every
 // later write dual-maintains the definition before publication. Until Ready,
 // probes use an exact scan fallback.
-func (c *Collection) CreateIndex(def IndexDefinition) (IndexInfo, error) {
+func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 	if def.Kind == IndexTin {
 		if def.Unique {
 			return IndexInfo{}, fmt.Errorf(
-				"%w: in-memory collections do not enforce unique indexes",
+				"%w: in-memory tables do not enforce unique indexes",
 				ErrIndexDefinition,
 			)
 		}
@@ -135,7 +135,7 @@ func (c *Collection) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 	}
 	if def.Unique {
 		return IndexInfo{}, fmt.Errorf(
-			"%w: in-memory collections do not enforce unique indexes",
+			"%w: in-memory tables do not enforce unique indexes",
 			ErrIndexDefinition,
 		)
 	}
@@ -194,7 +194,7 @@ func (c *Collection) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 // atomically. maxChunks <= 0 means all remaining chunks. The resumable radix
 // cursor skips deleted subtrees without scanning integer ids. Writes that
 // touched a chunk after AddIndex already marked it covered and need no rebuild.
-func (c *Collection) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
+func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if tdef, ok := c.tinDefs[name]; ok {
@@ -291,7 +291,7 @@ func (c *Collection) BackfillIndex(name string, maxChunks int) (IndexInfo, error
 // IndexExact definitions exclusively, so no logical index can be a postings
 // consumer), and born-with postings are a standing option, not garbage a drop
 // detaches.
-func (c *Collection) DropIndex(name string) error {
+func (c *Table) DropIndex(name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.tinDefs[name]; ok {
@@ -372,12 +372,12 @@ func (b *storeIndexBuild) updateState() {
 	b.info.State = IndexBuilding
 }
 
-// noteIndexesForChunkLocked updates logical coverage for a collection write. A
+// noteIndexesForChunkLocked updates logical coverage for a table write. A
 // newly materialized chunk joins every logical index already fully built;
 // removing the last document removes that chunk from both total and covered
 // counts. Rewrites dual-maintain before publication and therefore mark the
 // chunk covered even while background backfill is still running elsewhere.
-func (c *Collection) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed uint64) (catalogChanged, secondaryChanged bool) {
+func (c *Table) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed uint64) (catalogChanged, secondaryChanged bool) {
 	oldLive, nextLive := old != nil, next != nil
 	visit := uint32(0)
 	if c.exactAliases != 0 {
@@ -436,7 +436,7 @@ func (c *Collection) noteIndexesForChunkLocked(id uint32, old, next *Chunk, chan
 	return catalogChanged, secondaryChanged
 }
 
-func (c *Collection) indexSnapshotsLocked() []storeIndexSnapshot {
+func (c *Table) indexSnapshotsLocked() []storeIndexSnapshot {
 	if len(c.indexes) == 0 {
 		return nil
 	}
@@ -460,7 +460,7 @@ func (c *Collection) indexSnapshotsLocked() []storeIndexSnapshot {
 	return out
 }
 
-func (c *Collection) indexInfosLocked() []IndexInfo {
+func (c *Table) indexInfosLocked() []IndexInfo {
 	if len(c.indexes) == 0 && len(c.tinDefs) == 0 {
 		return nil
 	}

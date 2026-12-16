@@ -106,7 +106,7 @@ func TestResultFileDataSlabParityAndReuse(t *testing.T) {
 	}
 	defer file.Close()
 	coll, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 32},
+		Table:      store.Options{ChunkDocuments: 32},
 		Durability: durable.DurabilityAsyncVisible,
 	})
 	if err != nil {

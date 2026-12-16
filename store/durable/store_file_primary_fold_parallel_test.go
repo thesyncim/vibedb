@@ -37,7 +37,7 @@ func primaryNativeFoldTestReplacement(t *testing.T, src []byte) []byte {
 // directly; ordinary production entry points perform this adaptation before
 // invoking the planner when a packed overlay suffix is pending.
 func primaryNativeFoldVisibleState(
-	t *testing.T, collection *Collection,
+	t *testing.T, collection *Table,
 ) *fileStoreState {
 	t.Helper()
 	view, err := collection.visibleLogicalView()
@@ -52,7 +52,7 @@ func primaryNativeFoldVisibleState(
 
 func primaryNativeFoldDistinctRows(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	keys []string,
 	want int,
 ) []int {
@@ -182,7 +182,7 @@ func TestRecoveryJournalPrimaryNativeFoldMatchesSerial(t *testing.T) {
 	}
 
 	value := primaryNativeFoldTestReplacement(t, values[0])
-	for _, collection := range []*Collection{native, serial} {
+	for _, collection := range []*Table{native, serial} {
 		created, putErr := collection.Put([]byte(keys[0]), value)
 		if putErr != nil || created {
 			t.Fatalf("Put = created %v, err %v", created, putErr)
@@ -721,7 +721,7 @@ func TestFilePrimaryNativeFoldWorkerCountIdentity(t *testing.T) {
 	selected := primaryNativeFoldDistinctRows(t, parallel, keys, 9)
 	for _, index := range selected {
 		value := primaryNativeFoldTestReplacement(t, values[index])
-		for _, collection := range []*Collection{serial, parallel} {
+		for _, collection := range []*Table{serial, parallel} {
 			created, putErr := collection.Put([]byte(keys[index]), value)
 			if putErr != nil || created {
 				t.Fatalf("Put row %d = %v,%v", index, created, putErr)
@@ -751,7 +751,7 @@ func TestFilePrimaryNativeFoldWorkerCountIdentity(t *testing.T) {
 		}
 		return parallel.cache.Acquire(ref)
 	}
-	fold := func(collection *Collection) error {
+	fold := func(collection *Table) error {
 		collection.writer.Lock()
 		defer collection.writer.Unlock()
 		return collection.materializePrimaryParentsLocked(primaryMaterializationCheckpoint)
@@ -945,7 +945,7 @@ func TestFilePrimaryNativeFoldLaterWaveErrorAbortsAndRetries(t *testing.T) {
 	}
 }
 
-func TestPrimaryNativeFoldIndexedCollectionPatchesAndPreservesExactIndex(t *testing.T) {
+func TestPrimaryNativeFoldIndexedTablePatchesAndPreservesExactIndex(t *testing.T) {
 	built, keys, values := buildRedundantPrimaryCorpus(t, 2_000)
 	options := Options{
 		Backend: BackendPortable, ResidentBytes: 32 << 20,
@@ -961,15 +961,15 @@ func TestPrimaryNativeFoldIndexedCollectionPatchesAndPreservesExactIndex(t *test
 
 	collection, err := Open(file, options)
 	if err != nil {
-		t.Fatalf("open indexed collection: %v", err)
+		t.Fatalf("open indexed table: %v", err)
 	}
 	defer func() {
 		if closeErr := collection.Close(); closeErr != nil {
-			t.Errorf("close indexed collection: %v", closeErr)
+			t.Errorf("close indexed table: %v", closeErr)
 		}
 	}()
 	if !collection.primaryNativeFoldEligible() {
-		t.Fatalf("expected indexed collection to be native-fold eligible")
+		t.Fatalf("expected indexed table to be native-fold eligible")
 	}
 
 	selected := primaryNativeFoldDistinctRows(t, collection, keys, 8)
@@ -982,7 +982,7 @@ func TestPrimaryNativeFoldIndexedCollectionPatchesAndPreservesExactIndex(t *test
 	}
 	beforePatches := collection.Stats().PrimaryCompactColumnPatches
 	if err := collection.Flush(); err != nil {
-		t.Fatalf("flush indexed collection: %v", err)
+		t.Fatalf("flush indexed table: %v", err)
 	}
 	if got := collection.Stats().PrimaryCompactColumnPatches - beforePatches; got == 0 {
 		t.Fatalf("expected compact column patches on indexed flush, got 0")

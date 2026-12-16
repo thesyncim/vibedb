@@ -16,9 +16,9 @@ func TestSQLFromlessScalarDirectPreparedAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	if statement.Collection() != "" || statement.RequiresCatalog() {
+	if statement.Table() != "" || statement.RequiresCatalog() {
 		t.Fatalf("FROM-less source classification = %q/%v",
-			statement.Collection(), statement.RequiresCatalog())
+			statement.Table(), statement.RequiresCatalog())
 	}
 	if got, want := statement.Columns(), []string{"n", "ok", "absent", "chosen"}; !slices.Equal(got, want) {
 		t.Fatalf("columns = %v, want %v", got, want)
@@ -98,10 +98,10 @@ func TestSQLFromlessUnusedPhysicalCTEsRemainSourceIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	if statement.Collection() != "" || statement.RequiresCatalog() {
+	if statement.Table() != "" || statement.RequiresCatalog() {
 		t.Fatalf(
 			"unused CTE classification = %q/%v, want empty/false",
-			statement.Collection(), statement.RequiresCatalog(),
+			statement.Table(), statement.RequiresCatalog(),
 		)
 	}
 }
@@ -114,17 +114,17 @@ func TestSQLFromlessReachablePhysicalSubqueryStillRequiresCatalog(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	if statement.Collection() != "" || !statement.RequiresCatalog() {
+	if statement.Table() != "" || !statement.RequiresCatalog() {
 		t.Fatalf(
 			"predicate subquery classification = %q/%v, want empty/true",
-			statement.Collection(), statement.RequiresCatalog(),
+			statement.Table(), statement.RequiresCatalog(),
 		)
 	}
 }
 
 func TestSQLFromlessNestedPhysicalSourcesPreserveCatalog(t *testing.T) {
 	var database store.Database
-	docs, err := database.CreateCollection("docs", store.Options{})
+	docs, err := database.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestSQLFromlessNestedPhysicalSourcesPreserveCatalog(t *testing.T) {
 			want: []string{"1", "2"},
 		},
 		{
-			name: "same collection through FROM-less intermediate",
+			name: "same table through FROM-less intermediate",
 			source: `SELECT id FROM docs WHERE EXISTS (` +
 				`SELECT 1 WHERE EXISTS (` +
 				`SELECT id FROM docs WHERE id = 'present'))`,
@@ -186,7 +186,7 @@ func TestSQLFromlessNestedPhysicalSourcesPreserveCatalog(t *testing.T) {
 			var execution Exec
 			cursor, err := statement.RunInto(
 				&execution,
-				FromDatabase(database.Snapshot(), statement.Collection()),
+				FromDatabase(database.Snapshot(), statement.Table()),
 				nil,
 			)
 			if err != nil {

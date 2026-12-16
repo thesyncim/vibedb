@@ -212,7 +212,7 @@ func testHolePunchDisjointRanges(count int) []storeio.FreeExtent {
 	return ranges
 }
 
-func testHolePunchSchedulerCollection(t *testing.T) (*os.File, *Collection) {
+func testHolePunchSchedulerTable(t *testing.T) (*os.File, *Table) {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "hole-punch-scheduler-*")
 	if err != nil {
@@ -265,8 +265,8 @@ func testHolePunchSchedulerCollection(t *testing.T) (*os.File, *Collection) {
 	return file, collection
 }
 
-func closeSyntheticHolePunchCollection(
-	t *testing.T, file *os.File, collection *Collection,
+func closeSyntheticHolePunchTable(
+	t *testing.T, file *os.File, collection *Table,
 ) {
 	t.Helper()
 	collection.writer.Lock()
@@ -281,8 +281,8 @@ func closeSyntheticHolePunchCollection(
 }
 
 func TestFileStoreHolePunchFairSourcesAdvanceIndependently(t *testing.T) {
-	file, collection := testHolePunchSchedulerCollection(t)
-	defer closeSyntheticHolePunchCollection(t, file, collection)
+	file, collection := testHolePunchSchedulerTable(t)
+	defer closeSyntheticHolePunchTable(t, file, collection)
 
 	state := collection.durableState.Load()
 	layout, err := storeio.MutableStoreLayout(state.root.PageSize)
@@ -384,8 +384,8 @@ func TestFileStoreHolePunchFairSourcesAdvanceIndependently(t *testing.T) {
 }
 
 func TestFileStoreHolePunchSoleSourceUsesFullDiscoveryBudget(t *testing.T) {
-	file, collection := testHolePunchSchedulerCollection(t)
-	defer closeSyntheticHolePunchCollection(t, file, collection)
+	file, collection := testHolePunchSchedulerTable(t)
+	defer closeSyntheticHolePunchTable(t, file, collection)
 
 	state := collection.durableState.Load()
 	layout, err := storeio.MutableStoreLayout(state.root.PageSize)
@@ -441,8 +441,8 @@ func TestFileStoreHolePunchSoleSourceUsesFullDiscoveryBudget(t *testing.T) {
 }
 
 func TestFileStoreHolePunchRedistributesShortPeerQuota(t *testing.T) {
-	file, collection := testHolePunchSchedulerCollection(t)
-	defer closeSyntheticHolePunchCollection(t, file, collection)
+	file, collection := testHolePunchSchedulerTable(t)
+	defer closeSyntheticHolePunchTable(t, file, collection)
 
 	state := collection.durableState.Load()
 	layout, err := storeio.MutableStoreLayout(state.root.PageSize)
@@ -502,8 +502,8 @@ func TestFileStoreHolePunchRedistributesShortPeerQuota(t *testing.T) {
 }
 
 func TestFileStoreHolePunchOversizedIdentityChunksToCompletion(t *testing.T) {
-	file, collection := testHolePunchSchedulerCollection(t)
-	defer closeSyntheticHolePunchCollection(t, file, collection)
+	file, collection := testHolePunchSchedulerTable(t)
+	defer closeSyntheticHolePunchTable(t, file, collection)
 
 	state := collection.durableState.Load()
 	layout, err := storeio.MutableStoreLayout(state.root.PageSize)
@@ -576,8 +576,8 @@ func TestFileStoreHolePunchOversizedIdentityChunksToCompletion(t *testing.T) {
 }
 
 func TestFileStoreHolePunchRecordsPlannerAuthorityExactly(t *testing.T) {
-	file, collection := testHolePunchSchedulerCollection(t)
-	defer closeSyntheticHolePunchCollection(t, file, collection)
+	file, collection := testHolePunchSchedulerTable(t)
+	defer closeSyntheticHolePunchTable(t, file, collection)
 
 	current := collection.committer.DurableGeneration()
 	if current < 2 {
@@ -638,7 +638,7 @@ func TestFileStoreHolePunchExtentTracksCompletionAndReretirement(
 	t *testing.T,
 ) {
 	ranges := testHolePunchDisjointRanges(3)
-	collection := &Collection{}
+	collection := &Table{}
 	var called []storeio.FreeExtent
 	collection.holePunch = func(
 		_ *os.File, offset, length uint64,
@@ -696,7 +696,7 @@ func TestFileStoreHolePunchCursorConvergesThroughCompletionCollisions(t *testing
 			ranges = bySet[set]
 		}
 	}
-	collection := &Collection{}
+	collection := &Table{}
 	calls := 0
 	collection.holePunch = func(_ *os.File, offset, length uint64) (bool, error) {
 		calls++
@@ -1076,7 +1076,7 @@ func TestFileStoreHolePunchSchedulerOptionalFailuresDoNotPoison(t *testing.T) {
 	ranges := testHolePunchDisjointRanges(3)
 
 	t.Run("unsupported disables once", func(t *testing.T) {
-		collection := &Collection{}
+		collection := &Table{}
 		calls := 0
 		collection.holePunch = func(*os.File, uint64, uint64) (bool, error) {
 			calls++
@@ -1098,7 +1098,7 @@ func TestFileStoreHolePunchSchedulerOptionalFailuresDoNotPoison(t *testing.T) {
 
 	t.Run("transient error backs off and recovers", func(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)
-		collection := &Collection{
+		collection := &Table{
 			holePunchBaseBackoff: 100 * time.Millisecond,
 			holePunchNowFn:       func() time.Time { return now },
 		}
@@ -1265,7 +1265,7 @@ func TestFileStoreHolePunchFailureIsOptionalAtFlush(t *testing.T) {
 				t.Fatal("churn produced no hole-punch attempt")
 			}
 			if failure := collection.PersistenceError(); failure != nil {
-				t.Fatalf("optional failure poisoned collection: %v", failure)
+				t.Fatalf("optional failure poisoned table: %v", failure)
 			}
 			callsAfterFailure := calls
 			if _, err := collection.Put(

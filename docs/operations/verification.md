@@ -8,17 +8,17 @@ choosing a repair.
 
 Use salvage when the primary is damaged and repack when a healthy file
 needs less space. Both need a separate destination. For a running
-collection see the online compaction API below. For an RF3 replica use
+table see the online compaction API below. For an RF3 replica use
 [node recovery](node-failure.md).
 
 ## Operations
 
 | Command / API | Input | Purpose |
 | --- | --- | --- |
-| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph, row count and exact-index posting check (file); for a dir, that check on every collection primary plus primary/journal/`txn.vtm` pairing and missing-collection detection |
+| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph, row count and exact-index posting check (file); for a dir, that check on every table primary plus primary/journal/`txn.vtm` pairing and missing-table detection |
 | `vibedb-verify salvage <src> <dst>` | Damaged store file (read-only) | Rebuilds a fresh file from surviving self-describing primary leaves |
 | `vibedb-verify repack <src> <dst>` | Cleanly closed store copy | Reclaims churn space and restores lexical locality (preserves schema, exact indexes, opaque & overflow values) |
-| `(*durable.Collection).CompactOnline` | Open collection | Single-flight live compaction into same-file staging while reads continue |
+| `(*durable.Table).CompactOnline` | Open table | Single-flight live compaction into same-file staging while reads continue |
 
 > [!WARNING]
 > `repack` opens its source **read/write** and may apply pending recovery
@@ -122,16 +122,16 @@ Limits:
 
 ## Important caveats
 
-- **Directory `verify`:** Runs the full file check on every collection primary
-  and prints one `member collection=... result=ok|fail` line per primary, with
+- **Directory `verify`:** Runs the full file check on every table primary
+  and prints one `member table=... result=ok|fail` line per primary, with
   member findings as `finding member="<name>" kind=...`. It also checks
-  `txn.vtm`/journal pairing and reports `missing_collection` when a journal
-  names a collection whose primary is absent (a clean close leaves no orphan
+  `txn.vtm`/journal pairing and reports `missing_table` when a journal
+  names a table whose primary is absent (a clean close leaves no orphan
   journal) and `missing_participant` when a decision names an absent store.
   Entries that are not primaries, journals, or `txn.vtm` are listed as
   `unknown entry=... type=...` without failing. The summary adds `members=`
-  and `unknown=`. The embedded database keeps no separate collection list, so
-  a collection whose primary and journal were both left out and that no
+  and `unknown=`. The embedded database keeps no separate table list, so
+  a table whose primary and journal were both left out and that no
   decision names cannot be detected.
 - **Partial `salvage`:** `salvage` skips overflow values (`overflow_skipped`),
   older duplicate leaves, indexes, and schemas. Require `overflow_skipped=0`
@@ -143,7 +143,7 @@ Limits:
   old generation from a list written before the install, in batches the
   pending retired-extent table (`MaxRetiredExtents`) can take. Every step
   records in the manifest only against a durable root, on every durability
-  lane, and every outcome a failed step cannot know is sticky: the collection
+  lane, and every outcome a failed step cannot know is sticky: the table
   refuses writes until it is reopened, and open settles the manifest against
   the root it selects before anything allocates. A crash or failure covered by
   the crash matrices (each device commit, each manifest write lost, torn, or

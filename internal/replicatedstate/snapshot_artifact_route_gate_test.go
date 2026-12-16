@@ -66,7 +66,7 @@ func TestSnapshotArtifactVerifiesRouteGateRowsBeforeCountedRowsAcrossChunks(t *t
 	systemChunks := 0
 	_, verr := VerifySnapshotArtifact(bytes.NewReader(artifact.Bytes()), SnapshotArtifactCallbacks{
 		BeginChunk: func(cp SnapshotArtifactCheckpoint) error {
-			if cp.Collection == SnapshotArtifactSystem {
+			if cp.Table == SnapshotArtifactSystem {
 				systemChunks++
 			}
 			return nil

@@ -41,9 +41,9 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 	})
 
 	blocker := filepath.Join(journal, "blocker")
-	database.closeCollection = func(got *durable.Collection) error {
+	database.closeTable = func(got *durable.Table) error {
 		if got != collection {
-			return errors.New("closed the wrong unpublished collection")
+			return errors.New("closed the wrong unpublished table")
 		}
 		if err := got.Close(); err != nil {
 			return err
@@ -62,7 +62,7 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 		t.Fatalf("discard with blocked journal removal = %v", err)
 	}
 	if !collection.CloseCompleted() {
-		t.Fatal("discard did not complete collection close")
+		t.Fatal("discard did not complete table close")
 	}
 	if candidate.collection != nil || candidate.file != nil {
 		t.Fatalf(
@@ -85,7 +85,7 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 		t.Fatalf("blocked journal namespace = %v", statErr)
 	}
 
-	database.closeCollection = nil
+	database.closeTable = nil
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
@@ -113,10 +113,10 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 			failedPath = current.replicatedApplyFile.Name()
 			failedJournal = durable.RecoveryJournalPath(failedPath)
 			blocker = filepath.Join(failedJournal, "blocker")
-			failedCollection := current.replicatedApplyCollection
-			current.closeCollection = func(got *durable.Collection) error {
-				if got != failedCollection {
-					return errors.New("closed the wrong replicated apply collection")
+			failedTable := current.replicatedApplyTable
+			current.closeTable = func(got *durable.Table) error {
+				if got != failedTable {
+					return errors.New("closed the wrong replicated apply table")
 				}
 				if closeErr := got.Close(); closeErr != nil {
 					return closeErr
@@ -139,7 +139,7 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 		},
 	)
 	core.mu.Lock()
-	core.closeCollection = nil
+	core.closeTable = nil
 	core.mu.Unlock()
 	if injectedCleanupErr != nil {
 		t.Fatalf("install replicated cleanup blocker: %v", injectedCleanupErr)
@@ -152,14 +152,14 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 
 	core.mu.RLock()
 	applyMeta := core.catalog.ReplicatedApply
-	applyCollection := core.replicatedApplyCollection
+	applyTable := core.replicatedApplyTable
 	applyFile := core.replicatedApplyFile
 	retired := append([]retiredTable(nil), core.retired...)
 	core.mu.RUnlock()
-	if applyMeta != nil || applyCollection != nil || applyFile != nil {
+	if applyMeta != nil || applyTable != nil || applyFile != nil {
 		t.Fatalf(
 			"failed activation retained published ownership: meta=%+v collection=%p file=%p",
-			applyMeta, applyCollection, applyFile,
+			applyMeta, applyTable, applyFile,
 		)
 	}
 	if len(retired) != 1 || retired[0].path != failedPath ||

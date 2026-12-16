@@ -30,7 +30,7 @@ func buildColumnarTestBatch(startID, count int) ([][]byte, *columnbatch.Batch) {
 		id := startID + i
 		keys[i] = []byte(fmt.Sprintf("row:%08d", id))
 		b.Cols[0].AppendInt64(int64(id))
-		b.Cols[1].AppendInt64(int64((id%1000) + 1))
+		b.Cols[1].AppendInt64(int64((id % 1000) + 1))
 		b.Cols[2].AppendFloat64(float64(id) * 0.5)
 		b.Cols[3].AppendBool(id%2 == 0)
 		b.Cols[4].AppendString(fmt.Sprintf("us-east-%d", id%8))
@@ -80,7 +80,7 @@ func TestColumnarRoundTripUpdatesDeletesReopenAndVerify(t *testing.T) {
 			for i := range len(keys) {
 				id := batchIdx*2000 + (len(keys) - 1 - i)
 				b.Cols[0].AppendInt64(int64(id))
-				b.Cols[1].AppendInt64(int64((id%1000) + 1))
+				b.Cols[1].AppendInt64(int64((id % 1000) + 1))
 				b.Cols[2].AppendFloat64(float64(id) * 0.5)
 				b.Cols[3].AppendBool(id%2 == 0)
 				b.Cols[4].AppendString(fmt.Sprintf("us-east-%d", id%8))
@@ -263,7 +263,7 @@ func TestColumnarSnapshotIsolation(t *testing.T) {
 	}
 	defer snap.Close()
 
-	// Mutate collection: update first 100 rows and delete rows 200..399.
+	// Mutate table: update first 100 rows and delete rows 200..399.
 	updKeys, updB := buildColumnarTestBatch(0, 100)
 	for i := range 100 {
 		updB.Cols[1].I64[i] = 999999
@@ -302,7 +302,7 @@ func TestColumnarSnapshotIsolation(t *testing.T) {
 		t.Fatalf("snapshot rows=%d want 500", snapRows)
 	}
 
-	// Current collection must observe 300 rows and updated values.
+	// Current table must observe 300 rows and updated values.
 	curRows := 0
 	if err := col.ScanColumnarInto([]int{0}, dst, func(b *columnbatch.Batch) error {
 		curRows += b.Rows
@@ -469,7 +469,7 @@ func TestColumnarCoexistsWithVCS1FailClosed(t *testing.T) {
 		t.Fatalf("Put VCS1: %v", err)
 	}
 
-	// Attempting columnar scan or put on non-empty VCS1 collection must fail closed.
+	// Attempting columnar scan or put on non-empty VCS1 table must fail closed.
 	dst := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(dst)
 	if err := col.ScanColumnarInto([]int{0}, dst, func(*columnbatch.Batch) error { return nil }); !errors.Is(err, ErrColumnarLeafMismatch) {
@@ -491,7 +491,7 @@ func TestColumnarCoexistsWithVCS1FailClosed(t *testing.T) {
 func BenchmarkDirectVCSBVsVCS1ProjectedScanSum(b *testing.B) {
 	const totalRows = 20000
 
-	// 1. Build VCSB columnar collection on disk
+	// 1. Build VCSB columnar table on disk
 	dirVCSB := b.TempDir()
 	pathVCSB := filepath.Join(dirVCSB, "bench_vcsb.vdb")
 	fVCSB, err := os.OpenFile(pathVCSB, os.O_CREATE|os.O_RDWR, 0o600)
@@ -514,7 +514,7 @@ func BenchmarkDirectVCSBVsVCS1ProjectedScanSum(b *testing.B) {
 	infoVCSB, _ := fVCSB.Stat()
 	vcsbBytesPerRow := float64(infoVCSB.Size()) / float64(totalRows)
 
-	// 2. Build VCS1 document collection on disk with identical data
+	// 2. Build VCS1 document table on disk with identical data
 	dirVCS1 := b.TempDir()
 	pathVCS1 := filepath.Join(dirVCS1, "bench_vcs1.vdb")
 	fVCS1, err := os.OpenFile(pathVCS1, os.O_CREATE|os.O_RDWR, 0o600)
@@ -650,7 +650,7 @@ func TestColumnarCompactOnline(t *testing.T) {
 
 	report, err := col.CompactOnline()
 	if err != nil {
-		t.Fatalf("CompactOnline on VCSB collection failed: %v", err)
+		t.Fatalf("CompactOnline on VCSB table failed: %v", err)
 	}
 	if report.Documents != 10000 {
 		t.Fatalf("CompactOnline Documents=%d want 10000", report.Documents)
@@ -1117,7 +1117,7 @@ func TestColumnarMultiTabletMacroSplit(t *testing.T) {
 	if col.Len() != totalRows {
 		t.Fatalf("Len()=%d want %d", col.Len(), totalRows)
 	}
-	verifyScan := func(label string, c *Collection, wantRows int, expectSum int64) {
+	verifyScan := func(label string, c *Table, wantRows int, expectSum int64) {
 		t.Helper()
 		var gotRows int
 		var gotSum int64
@@ -1159,7 +1159,7 @@ func TestColumnarMultiTabletMacroSplit(t *testing.T) {
 		t.Fatalf("GetColumnarInto miss: found=%v err=%v", found, err)
 	}
 
-	// Verify CompactOnline on the multi-tablet VCSB collection.
+	// Verify CompactOnline on the multi-tablet VCSB table.
 	if _, err := col.CompactOnline(); err != nil {
 		t.Fatalf("CompactOnline multi-tablet: %v", err)
 	}

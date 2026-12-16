@@ -18,7 +18,7 @@ import (
 
 func newCheckpointGroupTestStore(
 	t testing.TB, checkpointEvery uint64,
-) (string, []NamedCollection, *TxnLog, *CheckpointGroup) {
+) (string, []NamedTable, *TxnLog, *CheckpointGroup) {
 	return newCheckpointGroupTestStoreWithNames(
 		t, checkpointEvery, "system", "user",
 	)
@@ -26,12 +26,12 @@ func newCheckpointGroupTestStore(
 
 func newCheckpointGroupTestResources(
 	t testing.TB, names ...string,
-) (string, []NamedCollection, *TxnLog) {
+) (string, []NamedTable, *TxnLog) {
 	t.Helper()
 	dir := t.TempDir()
-	members := make([]NamedCollection, len(names))
+	members := make([]NamedTable, len(names))
 	for i, name := range names {
-		members[i] = openTxnNamedCollection(t, dir, name, txnTestOptions())
+		members[i] = openTxnNamedTable(t, dir, name, txnTestOptions())
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -173,18 +173,18 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 	})
 
 	t.Run("one-over", func(t *testing.T) {
-		requests := make([]TransactionCollectionOpen, checkpointGroupMaxMembers+1)
-		if _, _, _, err := OpenCollectionsWithCheckpointGroup(
+		requests := make([]TransactionTableOpen, checkpointGroupMaxMembers+1)
+		if _, _, _, err := OpenTablesWithCheckpointGroup(
 			filepath.Join(t.TempDir(), "must-not-open"), TxnLogOptions{},
 			requests, names(checkpointGroupMaxMembers+1), CheckpointGroupOptions{},
-		); !errors.Is(err, ErrTxnCollection) {
+		); !errors.Is(err, ErrTxnTable) {
 			t.Fatalf("oversized recovery admission = %v", err)
 		}
 		dir, members, log := newCheckpointGroupTestResources(
 			t, names(checkpointGroupMaxMembers+1)...,
 		)
 		group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{})
-		if group != nil || !errors.Is(err, ErrTxnCollection) {
+		if group != nil || !errors.Is(err, ErrTxnTable) {
 			t.Fatalf("oversized group=%v err=%v", group, err)
 		}
 		log.regMu.Lock()
@@ -197,8 +197,8 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 			t.Fatalf("oversized group certificate = %v", statErr)
 		}
 		for _, member := range members {
-			if member.Collection.checkpointGroup.Load() != nil ||
-				member.Collection.checkpointGroupRetired.Load() {
+			if member.Table.checkpointGroup.Load() != nil ||
+				member.Table.checkpointGroupRetired.Load() {
 				t.Fatalf("oversized group fenced member %q", member.Name)
 			}
 		}
@@ -207,7 +207,7 @@ func TestCheckpointGroupCertificateMemberCapacity(t *testing.T) {
 
 func newCheckpointGroupTestStoreWithNames(
 	t testing.TB, checkpointEvery uint64, names ...string,
-) (string, []NamedCollection, *TxnLog, *CheckpointGroup) {
+) (string, []NamedTable, *TxnLog, *CheckpointGroup) {
 	t.Helper()
 	dir, members, log := newCheckpointGroupTestResources(t, names...)
 	var err error
@@ -226,12 +226,12 @@ func newCheckpointGroupTestStoreWithNames(
 
 func checkpointGroupPut(
 	t testing.TB, group *CheckpointGroup, applied uint64,
-	members []NamedCollection, key string,
+	members []NamedTable, key string,
 ) {
 	t.Helper()
 	err := group.Update(applied, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		for _, member := range members {
-			write, err := batch.Collection(member.Name)
+			write, err := batch.Table(member.Name)
 			if err != nil {
 				return err
 			}
@@ -258,23 +258,23 @@ func TestCheckpointGroupZeroSyncApplyAndExclusiveOwnership(t *testing.T) {
 		t.Fatalf("post-apply stats = %+v", stats)
 	}
 	for _, member := range members {
-		if _, ok := collectionDoc(t, member.Collection, "one"); !ok {
+		if _, ok := collectionDoc(t, member.Table, "one"); !ok {
 			t.Fatalf("member %q missed atomic publication", member.Name)
 		}
-		if _, err := member.Collection.Put([]byte("direct"), []byte(`{"n":2}`)); !errors.Is(err, ErrCheckpointGroupOwned) {
+		if _, err := member.Table.Put([]byte("direct"), []byte(`{"n":2}`)); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q direct Put = %v", member.Name, err)
 		}
-		if err := member.Collection.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
+		if err := member.Table.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q Flush = %v", member.Name, err)
 		}
-		if err := member.Collection.Close(); !errors.Is(err, ErrCheckpointGroupOwned) {
+		if err := member.Table.Close(); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q Close = %v", member.Name, err)
 		}
 	}
-	if err := UpdateCollections(log, members, defaultTxnLimits(), func(*DatabaseBatch) error {
+	if err := UpdateTables(log, members, defaultTxnLimits(), func(*DatabaseBatch) error {
 		return nil
 	}); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("generic UpdateCollections = %v", err)
+		t.Fatalf("generic UpdateTables = %v", err)
 	}
 	if err := log.Close(); !errors.Is(err, ErrCheckpointGroupOwned) {
 		t.Fatalf("owned TxnLog.Close = %v", err)
@@ -313,7 +313,7 @@ func TestCheckpointGroupActivationRejectsRecycledGenericMarkerBase(t *testing.T)
 	missingImage := copyCheckpointGroupDirectory(t, dir)
 	beforeMissing := checkpointGroupDirectoryBytes(t, missingImage)
 	requests, files := checkpointGroupTestOpenRequests(t, missingImage)
-	collections, recoveredLog, recoveredGroup, missingErr := OpenCollectionsWithCheckpointGroup(
+	collections, recoveredLog, recoveredGroup, missingErr := OpenTablesWithCheckpointGroup(
 		missingImage,
 		TxnLogOptions{},
 		requests,
@@ -326,7 +326,7 @@ func TestCheckpointGroupActivationRejectsRecycledGenericMarkerBase(t *testing.T)
 	if collections != nil || recoveredLog != nil || recoveredGroup != nil ||
 		!errors.Is(missingErr, ErrCheckpointGroupCorrupt) {
 		t.Fatalf(
-			"missing certificate recycled base = collections %v log %v group %v err %v",
+			"missing certificate recycled base = tables %v log %v group %v err %v",
 			collections, recoveredLog, recoveredGroup, missingErr,
 		)
 	}
@@ -344,8 +344,8 @@ func TestCheckpointGroupActivationRejectsRecycledGenericMarkerBase(t *testing.T)
 func TestCheckpointGroupActivationBaselineResetsRecycledGenericMarker(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 	for _, member := range members {
-		if err := log.AdoptCollection(member.Collection); err != nil {
-			t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+		if err := log.AdoptTable(member.Table); err != nil {
+			t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 		}
 	}
 	if err := log.EnsureMinted(); err != nil {
@@ -382,7 +382,7 @@ func TestCheckpointGroupActivationBaselineResetsRecycledGenericMarker(t *testing
 	// the canonical missing-certificate seam, never a recycled-owner rollback.
 	crashImage := copyCheckpointGroupDirectory(t, dir)
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	collections, recoveredLog, recoveredGroup, err := OpenCollectionsWithCheckpointGroup(
+	collections, recoveredLog, recoveredGroup, err := OpenTablesWithCheckpointGroup(
 		crashImage, TxnLogOptions{}, requests, []string{"system", "user"},
 		CheckpointGroupOptions{CheckpointEvery: 8},
 	)
@@ -391,7 +391,7 @@ func TestCheckpointGroupActivationBaselineResetsRecycledGenericMarker(t *testing
 		t.Fatalf("pre-certificate crash = %v,%v,%v,%v",
 			collections, recoveredLog, recoveredGroup, err)
 	}
-	collections, recoveredLog, err = OpenCollectionsWithTransactions(
+	collections, recoveredLog, err = OpenTablesWithTransactions(
 		crashImage, TxnLogOptions{}, requests,
 	)
 	if err != nil {
@@ -432,8 +432,8 @@ func TestCheckpointGroupActivationBaselineFoldsOrdinaryJournals(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 			for _, member := range members {
-				if err := log.AdoptCollection(member.Collection); err != nil {
-					t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+				if err := log.AdoptTable(member.Table); err != nil {
+					t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 				}
 			}
 			if err := log.EnsureMinted(); err != nil {
@@ -455,10 +455,10 @@ func TestCheckpointGroupActivationBaselineFoldsOrdinaryJournals(t *testing.T) {
 			for i, member := range members {
 				key := []byte("ordinary-" + member.Name)
 				document := []byte(`{"n":` + strconv.Itoa(i+1) + `}`)
-				if _, err := member.Collection.Put(key, document); err != nil {
+				if _, err := member.Table.Put(key, document); err != nil {
 					t.Fatalf("Put(%s): %v", member.Name, err)
 				}
-				if member.Collection.journal.Cursor() == 0 {
+				if member.Table.journal.Cursor() == 0 {
 					t.Fatalf("%s ordinary write did not retain a journal", member.Name)
 				}
 			}
@@ -477,13 +477,13 @@ func TestCheckpointGroupActivationBaselineFoldsOrdinaryJournals(t *testing.T) {
 					before, after)
 			}
 			for i, member := range members {
-				if member.Collection.journal.Cursor() != 0 {
+				if member.Table.journal.Cursor() != 0 {
 					t.Fatalf("%s activation left journal cursor %d",
-						member.Name, member.Collection.journal.Cursor())
+						member.Name, member.Table.journal.Cursor())
 				}
 				key := "ordinary-" + member.Name
 				want := `{"n":` + strconv.Itoa(i+1) + `}`
-				if got, ok := collectionDoc(t, member.Collection, key); !ok || got != want {
+				if got, ok := collectionDoc(t, member.Table, key); !ok || got != want {
 					t.Fatalf("%s live row = %q,%v, want %q", member.Name, got, ok, want)
 				}
 			}
@@ -492,7 +492,7 @@ func TestCheckpointGroupActivationBaselineFoldsOrdinaryJournals(t *testing.T) {
 			// remain an ordinary generic image with the exact imported rows.
 			crashImage := copyCheckpointGroupDirectory(t, dir)
 			requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-			reopened, recoveredLog, err := OpenCollectionsWithTransactions(
+			reopened, recoveredLog, err := OpenTablesWithTransactions(
 				crashImage, TxnLogOptions{}, requests,
 			)
 			if err != nil {
@@ -524,21 +524,21 @@ func TestCheckpointGroupActivationBaselineFoldsOrdinaryJournals(t *testing.T) {
 func TestCheckpointGroupActivationBaselineConditionalRefusalIsByteStable(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 	for _, member := range members {
-		if err := log.AdoptCollection(member.Collection); err != nil {
-			t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+		if err := log.AdoptTable(member.Table); err != nil {
+			t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 		}
 	}
 	if err := log.EnsureMinted(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := members[0].Collection.Put(
+	if _, err := members[0].Table.Put(
 		[]byte("ordinary"), []byte(`{"n":1}`),
 	); err != nil {
 		t.Fatal(err)
 	}
 	header := log.marker.Header()
 	prepareUnpublishedOn(
-		t, members[1].Collection, header.MarkerID, header.Epoch, 1,
+		t, members[1].Table, header.MarkerID, header.Epoch, 1,
 		"conditional", `{"n":2}`,
 	)
 	before := checkpointGroupDirectoryBytes(t, dir)
@@ -551,10 +551,10 @@ func TestCheckpointGroupActivationBaselineConditionalRefusalIsByteStable(t *test
 func TestCheckpointGroupActivationBaselineFoldFailureReopensGeneric(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 	for _, member := range members {
-		if err := log.AdoptCollection(member.Collection); err != nil {
-			t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+		if err := log.AdoptTable(member.Table); err != nil {
+			t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 		}
-		if _, err := member.Collection.Put(
+		if _, err := member.Table.Put(
 			[]byte("ordinary-"+member.Name), []byte(`{"n":1}`),
 		); err != nil {
 			t.Fatalf("Put(%s): %v", member.Name, err)
@@ -564,8 +564,8 @@ func TestCheckpointGroupActivationBaselineFoldFailureReopensGeneric(t *testing.T
 		t.Fatal(err)
 	}
 	beforeMarker := log.marker.Header()
-	order := []*Collection{members[0].Collection, members[1].Collection}
-	sortCollectionSnapshotOrder(order)
+	order := []*Table{members[0].Table, members[1].Table}
+	sortTableSnapshotOrder(order)
 	fault := storeio.NewFaultJournal(order[1].journal)
 	fault.Program(storeio.JournalFaultPlan{Phase: storeio.JournalFaultENOSPCRecycle})
 
@@ -588,7 +588,7 @@ func TestCheckpointGroupActivationBaselineFoldFailureReopensGeneric(t *testing.T
 	// marker plus the retained second journal must still recover both rows.
 	crashImage := copyCheckpointGroupDirectory(t, dir)
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	reopened, recoveredLog, openErr := OpenCollectionsWithTransactions(
+	reopened, recoveredLog, openErr := OpenTablesWithTransactions(
 		crashImage, TxnLogOptions{}, requests,
 	)
 	if openErr != nil {
@@ -616,8 +616,8 @@ func TestCheckpointGroupActivationBaselineFoldFailureReopensGeneric(t *testing.T
 func TestCheckpointGroupActivationBaselineZeroBaseIsExactNoOp(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 	for _, member := range members {
-		if err := log.AdoptCollection(member.Collection); err != nil {
-			t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+		if err := log.AdoptTable(member.Table); err != nil {
+			t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 		}
 	}
 	if err := log.EnsureMinted(); err != nil {
@@ -660,19 +660,19 @@ func TestCheckpointGroupActivationBaselineRefusesExistingCertificate(t *testing.
 func TestCheckpointGroupActivationBaselineRefusesLiveMarker(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 	for _, member := range members {
-		if err := log.AdoptCollection(member.Collection); err != nil {
-			t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+		if err := log.AdoptTable(member.Table); err != nil {
+			t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 		}
 	}
 	if err := log.EnsureMinted(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := members[0].Collection.Put(
+	if _, err := members[0].Table.Put(
 		[]byte("ordinary"), []byte(`{"n":1}`),
 	); err != nil {
 		t.Fatal(err)
 	}
-	if members[0].Collection.journal.Cursor() == 0 {
+	if members[0].Table.journal.Cursor() == 0 {
 		t.Fatal("ordinary refusal witness did not retain a journal")
 	}
 	if _, err := log.marker.AppendRetirement([16]byte{0x7f}); err != nil {
@@ -704,8 +704,8 @@ func TestCheckpointGroupActivationBaselineMintFaultsReopenGeneric(t *testing.T) 
 		t.Run(test.name, func(t *testing.T) {
 			dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
 			for _, member := range members {
-				if err := log.AdoptCollection(member.Collection); err != nil {
-					t.Fatalf("AdoptCollection(%s): %v", member.Name, err)
+				if err := log.AdoptTable(member.Table); err != nil {
+					t.Fatalf("AdoptTable(%s): %v", member.Name, err)
 				}
 			}
 			if err := log.EnsureMinted(); err != nil {
@@ -749,14 +749,14 @@ func TestCheckpointGroupActivationBaselineMintFaultsReopenGeneric(t *testing.T) 
 				t.Fatalf("faulted baseline owner = marker %v poison %v", log.marker, log.poison)
 			}
 			for _, member := range members {
-				if !errors.Is(member.Collection.PersistenceError(), ErrCommitOutcomeUnknown) {
-					t.Fatalf("member %q poison = %v", member.Name, member.Collection.PersistenceError())
+				if !errors.Is(member.Table.PersistenceError(), ErrCommitOutcomeUnknown) {
+					t.Fatalf("member %q poison = %v", member.Name, member.Table.PersistenceError())
 				}
 			}
 
 			crashImage := copyCheckpointGroupDirectory(t, dir)
 			requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-			collections, recoveredLog, openErr := OpenCollectionsWithTransactions(
+			collections, recoveredLog, openErr := OpenTablesWithTransactions(
 				crashImage, TxnLogOptions{}, requests,
 			)
 			if openErr != nil {
@@ -783,10 +783,10 @@ func TestCheckpointGroupUpdateConsecutiveSharesAtomicUpdateContract(t *testing.T
 	t.Run("single-entry parity", func(t *testing.T) {
 		_, ordinaryMembers, _, ordinary := newCheckpointGroupTestStore(t, 8)
 		_, batchMembers, _, batch := newCheckpointGroupTestStore(t, 8)
-		write := func(members []NamedCollection) func(*DatabaseBatch) error {
+		write := func(members []NamedTable) func(*DatabaseBatch) error {
 			return func(database *DatabaseBatch) error {
 				for _, member := range members {
-					collection, err := database.Collection(member.Name)
+					collection, err := database.Table(member.Name)
 					if err != nil {
 						return err
 					}
@@ -813,8 +813,8 @@ func TestCheckpointGroupUpdateConsecutiveSharesAtomicUpdateContract(t *testing.T
 			t.Fatalf("ordinary=%+v consecutive=%+v", ordinaryStats, batchStats)
 		}
 		for index := range ordinaryMembers {
-			left, leftOK := collectionDoc(t, ordinaryMembers[index].Collection, "key")
-			right, rightOK := collectionDoc(t, batchMembers[index].Collection, "key")
+			left, leftOK := collectionDoc(t, ordinaryMembers[index].Table, "key")
+			right, rightOK := collectionDoc(t, batchMembers[index].Table, "key")
 			if !leftOK || !rightOK || left != right {
 				t.Fatalf("member %d parity = %q/%v %q/%v", index, left, leftOK, right, rightOK)
 			}
@@ -826,7 +826,7 @@ func TestCheckpointGroupUpdateConsecutiveSharesAtomicUpdateContract(t *testing.T
 		if err := group.UpdateConsecutive(
 			1, 3, members, defaultTxnLimits(), func(database *DatabaseBatch) error {
 				for _, member := range members {
-					collection, err := database.Collection(member.Name)
+					collection, err := database.Table(member.Name)
 					if err != nil {
 						return err
 					}
@@ -862,7 +862,7 @@ func TestCheckpointGroupUpdateConsecutiveSharesAtomicUpdateContract(t *testing.T
 			t.Run(name, func(t *testing.T) {
 				_, members, _, group := newCheckpointGroupTestStore(t, 8)
 				write := func(database *DatabaseBatch) error {
-					collection, err := database.Collection(members[0].Name)
+					collection, err := database.Table(members[0].Name)
 					if err != nil {
 						return err
 					}
@@ -885,7 +885,7 @@ func TestCheckpointGroupUpdateConsecutiveSharesAtomicUpdateContract(t *testing.T
 					stats.LargestUpdateSpan != 0 {
 					t.Fatalf("callback failure stats = %+v", stats)
 				}
-				if _, found := collectionDoc(t, members[0].Collection, "key"); found {
+				if _, found := collectionDoc(t, members[0].Table, "key"); found {
 					t.Fatal("callback failure published a row")
 				}
 			})
@@ -935,7 +935,7 @@ func TestCheckpointGroupUpdateConsecutiveCrashRecoveryIsOldOrComplete(t *testing
 				if err := group.UpdateConsecutive(
 					1, span, members, defaultTxnLimits(), func(database *DatabaseBatch) error {
 						for _, member := range members {
-							collection, err := database.Collection(member.Name)
+							collection, err := database.Table(member.Name)
 							if err != nil {
 								return err
 							}
@@ -1018,7 +1018,7 @@ func TestCheckpointGroupUpdateConsecutiveDecisionFailureMatchesUpdate(t *testing
 				return nil
 			}
 			write := func(database *DatabaseBatch) error {
-				collection, err := database.Collection(members[0].Name)
+				collection, err := database.Table(members[0].Name)
 				if err != nil {
 					return err
 				}
@@ -1037,7 +1037,7 @@ func TestCheckpointGroupUpdateConsecutiveDecisionFailureMatchesUpdate(t *testing
 				stats.TransactionHighWater != 0 || stats.Updates != 0 {
 				t.Fatalf("uncertain stats = %+v", stats)
 			}
-			if _, found := collectionDoc(t, members[0].Collection, "uncertain"); found {
+			if _, found := collectionDoc(t, members[0].Table, "uncertain"); found {
 				t.Fatal("decision-fault suffix became reader-visible")
 			}
 			if err := group.Update(1, members[:1], defaultTxnLimits(), write); err == nil {
@@ -1240,7 +1240,7 @@ func TestCheckpointGroupThreeMemberBarrierAndRecovery(t *testing.T) {
 	err := group.Update(
 		1, members, defaultTxnLimits(), func(transaction *DatabaseBatch) error {
 			for _, name := range names[:2] {
-				write, err := transaction.Collection(name)
+				write, err := transaction.Table(name)
 				if err != nil {
 					return err
 				}
@@ -1610,19 +1610,19 @@ func TestCheckpointGroupCloseLeavesTerminalGenericMutationFence(t *testing.T) {
 		t.Fatalf("close checkpoint stats = %+v", stats)
 	}
 	for _, member := range members {
-		if _, err := member.Collection.Put(
+		if _, err := member.Table.Put(
 			[]byte("post-close"), []byte(`{"n":2}`),
 		); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q post-close Put = %v", member.Name, err)
 		}
-		if err := member.Collection.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
+		if err := member.Table.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q post-close Flush = %v", member.Name, err)
 		}
 	}
-	if err := UpdateCollections(
+	if err := UpdateTables(
 		log, members, defaultTxnLimits(), func(*DatabaseBatch) error { return nil },
 	); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("post-close UpdateCollections = %v", err)
+		t.Fatalf("post-close UpdateTables = %v", err)
 	}
 	if err := log.EnsureMinted(); !errors.Is(err, ErrCheckpointGroupOwned) {
 		t.Fatalf("post-close TxnLog.EnsureMinted = %v", err)
@@ -1633,7 +1633,7 @@ func TestCheckpointGroupCloseLeavesTerminalGenericMutationFence(t *testing.T) {
 		t.Fatalf("post-close NewCheckpointGroup = %v", err)
 	}
 	for _, member := range members {
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatalf("member %q resource Close = %v", member.Name, err)
 		}
 	}
@@ -1653,7 +1653,7 @@ func TestCheckpointGroupCloseRacesGenericMutationFence(t *testing.T) {
 		go func() {
 			defer wait.Done()
 			<-start
-			_, err := members[0].Collection.Put(
+			_, err := members[0].Table.Put(
 				[]byte("racing"), []byte(`{"n":2}`),
 			)
 			errorsOut <- err
@@ -1671,10 +1671,10 @@ func TestCheckpointGroupCloseRacesGenericMutationFence(t *testing.T) {
 		}
 	}
 	for _, member := range members {
-		if _, ok := collectionDoc(t, member.Collection, "racing"); ok {
+		if _, ok := collectionDoc(t, member.Table, "racing"); ok {
 			t.Fatal("racing generic mutation crossed the terminal fence")
 		}
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1738,7 +1738,7 @@ func TestCheckpointGroupStandaloneOpenRechecksAtNamespaceAdmission(t *testing.T)
 	}
 	t.Cleanup(func() { checkpointGroupGenericOpenBeforeNamespaceHook = previousHook })
 	type openResult struct {
-		collection *Collection
+		collection *Table
 		err        error
 	}
 	result := make(chan openResult, 1)
@@ -1756,7 +1756,7 @@ func TestCheckpointGroupStandaloneOpenRechecksAtNamespaceAdmission(t *testing.T)
 		t.Fatal(err)
 	}
 	for _, member := range members {
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1793,13 +1793,13 @@ func TestCheckpointGroupGenericCatalogRechecksAfterActivation(t *testing.T) {
 	}
 	t.Cleanup(func() { checkpointGroupGenericCatalogAfterPrecheckHook = previousHook })
 	type catalogResult struct {
-		collections []*Collection
+		collections []*Table
 		log         *TxnLog
 		err         error
 	}
 	result := make(chan catalogResult, 1)
 	go func() {
-		collections, openedLog, openErr := OpenCollectionsWithTransactions(
+		collections, openedLog, openErr := OpenTablesWithTransactions(
 			dir, TxnLogOptions{}, requests,
 		)
 		result <- catalogResult{collections: collections, log: openedLog, err: openErr}
@@ -1813,7 +1813,7 @@ func TestCheckpointGroupGenericCatalogRechecksAfterActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, member := range members {
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1844,7 +1844,7 @@ func TestCheckpointGroupOpenDatabaseRechecksAfterActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"system", "user"} {
-		if _, err := db.CreateCollection(name, txnTestOptions()); err != nil {
+		if _, err := db.CreateTable(name, txnTestOptions()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1852,13 +1852,13 @@ func TestCheckpointGroupOpenDatabaseRechecksAfterActivation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	members := make([]NamedCollection, 0, 2)
+	members := make([]NamedTable, 0, 2)
 	for _, name := range []string{"system", "user"} {
-		collection, ok := db.Collection(name)
+		collection, ok := db.Table(name)
 		if !ok {
-			t.Fatalf("missing collection %q", name)
+			t.Fatalf("missing table %q", name)
 		}
-		members = append(members, NamedCollection{Name: name, Collection: collection})
+		members = append(members, NamedTable{Name: name, Table: collection})
 	}
 
 	prechecked := make(chan struct{})
@@ -1924,23 +1924,23 @@ func TestCheckpointGroupActivationRevalidatesExactRegisteredCatalog(t *testing.T
 		result <- groupResult{group: group, err: groupErr}
 	}()
 	<-validated
-	extra := openTxnNamedCollection(t, dir, "extra", txnTestOptions())
-	if err := log.AdoptCollection(extra.Collection); err != nil {
+	extra := openTxnNamedTable(t, dir, "extra", txnTestOptions())
+	if err := log.AdoptTable(extra.Table); err != nil {
 		t.Fatal(err)
 	}
 	close(resume)
 	activated := <-result
 	if activated.group != nil {
 		_ = activated.group.Close()
-		t.Fatal("activation accepted an extra registered collection")
+		t.Fatal("activation accepted an extra registered table")
 	}
-	if !errors.Is(activated.err, ErrTxnCollection) {
+	if !errors.Is(activated.err, ErrTxnTable) {
 		t.Fatalf("activation with extra registration = %v", activated.err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, checkpointGroupFilename)); !os.IsNotExist(err) {
 		t.Fatalf("definite pre-publication refusal left certificate: %v", err)
 	}
-	if _, err := members[0].Collection.Put(
+	if _, err := members[0].Table.Put(
 		[]byte("ordinary"), []byte(`{"n":1}`),
 	); err != nil {
 		t.Fatalf("definite refusal terminally fenced ordinary member: %v", err)
@@ -1949,19 +1949,19 @@ func TestCheckpointGroupActivationRevalidatesExactRegisteredCatalog(t *testing.T
 
 func TestCheckpointGroupActivationRejectsUnregisteredEngineFile(t *testing.T) {
 	dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-	extra := openTxnNamedCollection(t, dir, "unregistered", txnTestOptions())
+	extra := openTxnNamedTable(t, dir, "unregistered", txnTestOptions())
 	group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{})
 	if group != nil {
 		_ = group.Close()
 		t.Fatal("activation accepted an unregistered engine file")
 	}
-	if !errors.Is(err, ErrTxnCollection) {
+	if !errors.Is(err, ErrTxnTable) {
 		t.Fatalf("activation with unregistered engine file = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, checkpointGroupFilename)); !os.IsNotExist(err) {
 		t.Fatalf("unregistered-file refusal left certificate: %v", err)
 	}
-	if _, err := extra.Collection.Put(
+	if _, err := extra.Table.Put(
 		[]byte("ordinary"), []byte(`{"n":1}`),
 	); err != nil {
 		t.Fatalf("pre-publication refusal fenced extra handle: %v", err)
@@ -1988,7 +1988,7 @@ func TestCheckpointGroupActivationDiscoversArbitraryNamedEngineFile(t *testing.T
 		_ = group.Close()
 		t.Fatal("activation accepted an arbitrary-named format-0 engine")
 	}
-	if !errors.Is(err, ErrTxnCollection) {
+	if !errors.Is(err, ErrTxnTable) {
 		t.Fatalf("activation with arbitrary-named engine = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, checkpointGroupFilename)); !os.IsNotExist(err) {
@@ -2029,7 +2029,7 @@ func TestCheckpointGroupActivationLeaseClosesDirectoryScanRace(t *testing.T) {
 	checkpointGroupGenericCreateBeforeNamespaceHook = func() { close(createPrechecked) }
 	t.Cleanup(func() { checkpointGroupGenericCreateBeforeNamespaceHook = previousCreateHook })
 	type createResult struct {
-		collection *Collection
+		collection *Table
 		err        error
 	}
 	created := make(chan createResult, 1)
@@ -2074,14 +2074,14 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	names := []string{"system", "user"}
-	members := make([]NamedCollection, len(names))
+	members := make([]NamedTable, len(names))
 	basenames := make([]string, len(names))
 	for i, name := range names {
-		collection, createErr := db.CreateCollection(name, txnTestOptions())
+		collection, createErr := db.CreateTable(name, txnTestOptions())
 		if createErr != nil {
 			t.Fatal(createErr)
 		}
-		members[i] = NamedCollection{Name: name, Collection: collection}
+		members[i] = NamedTable{Name: name, Table: collection}
 		basenames[i] = filepath.Base(collection.file.Name())
 	}
 	log, err := ensureDatabaseTxnLog(db)
@@ -2110,22 +2110,22 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 		t.Fatalf("published certificate is not visible: %v", err)
 	}
 	for _, member := range members {
-		if _, err := member.Collection.Put(
+		if _, err := member.Table.Put(
 			[]byte("forbidden"), []byte(`{"n":1}`),
 		); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q Put after settled activation = %v", member.Name, err)
 		}
-		if err := member.Collection.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
+		if err := member.Table.Flush(); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q Flush after settled activation = %v", member.Name, err)
 		}
 	}
-	if err := UpdateCollections(
+	if err := UpdateTables(
 		log, members, defaultTxnLimits(), func(*DatabaseBatch) error { return nil },
 	); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("UpdateCollections after settled activation = %v", err)
+		t.Fatalf("UpdateTables after settled activation = %v", err)
 	}
-	if _, err := db.CreateCollection("extra", txnTestOptions()); !errors.Is(err, ErrCheckpointGroupOwned) {
-		t.Fatalf("CreateCollection after settled activation = %v", err)
+	if _, err := db.CreateTable("extra", txnTestOptions()); !errors.Is(err, ErrCheckpointGroupOwned) {
+		t.Fatalf("CreateTable after settled activation = %v", err)
 	}
 	directPath := filepath.Join(db.Dir(), "direct.vjc")
 	direct, err := os.OpenFile(directPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -2155,8 +2155,8 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 		t.Fatalf("resource close after settled activation: %v", err)
 	}
 
-	openRequests := func(dir string) ([]TransactionCollectionOpen, []*os.File) {
-		requests := make([]TransactionCollectionOpen, len(basenames))
+	openRequests := func(dir string) ([]TransactionTableOpen, []*os.File) {
+		requests := make([]TransactionTableOpen, len(basenames))
 		files := make([]*os.File, len(basenames))
 		for i, base := range basenames {
 			file, openErr := os.OpenFile(filepath.Join(dir, base), os.O_RDWR, 0)
@@ -2164,12 +2164,12 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 				t.Fatal(openErr)
 			}
 			files[i] = file
-			requests[i] = TransactionCollectionOpen{File: file, Options: txnTestOptions()}
+			requests[i] = TransactionTableOpen{File: file, Options: txnTestOptions()}
 		}
 		return requests, files
 	}
 	requests, files := openRequests(crashPresent)
-	collections, reopenedLog, reopenedGroup, err := OpenCollectionsWithCheckpointGroup(
+	collections, reopenedLog, reopenedGroup, err := OpenTablesWithCheckpointGroup(
 		crashPresent, TxnLogOptions{}, requests, names, CheckpointGroupOptions{},
 	)
 	if err != nil {
@@ -2192,7 +2192,7 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 	})
 
 	requests, files = openRequests(crashAbsent)
-	_, _, _, err = OpenCollectionsWithCheckpointGroup(
+	_, _, _, err = OpenTablesWithCheckpointGroup(
 		crashAbsent, TxnLogOptions{}, requests, names, CheckpointGroupOptions{},
 	)
 	for _, file := range files {
@@ -2202,15 +2202,15 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 		t.Fatalf("absent-certificate crash special reopen = %v", err)
 	}
 	requests, files = openRequests(crashAbsent)
-	generic, genericLog, err := OpenCollectionsWithTransactions(
+	generic, genericLog, err := OpenTablesWithTransactions(
 		crashAbsent, TxnLogOptions{}, requests,
 	)
 	if err != nil {
 		t.Fatalf("absent-certificate generic fallback: %v", err)
 	}
-	genericMembers := make([]NamedCollection, len(generic))
+	genericMembers := make([]NamedTable, len(generic))
 	for i := range generic {
-		genericMembers[i] = NamedCollection{Name: names[i], Collection: generic[i]}
+		genericMembers[i] = NamedTable{Name: names[i], Table: generic[i]}
 	}
 	reactivated, err := NewCheckpointGroup(
 		genericLog, genericMembers, CheckpointGroupOptions{},
@@ -2242,12 +2242,12 @@ func TestCheckpointGroupActivationCorruptFixedEntryFailsClosed(t *testing.T) {
 		t.Fatalf("activation beside corrupt fixed entry = group %v, error %v", group, err)
 	}
 	for _, member := range members {
-		if _, err := member.Collection.Put(
+		if _, err := member.Table.Put(
 			[]byte("forbidden"), []byte(`{"n":1}`),
 		); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("member %q mutation beside corrupt fixed entry = %v", member.Name, err)
 		}
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2275,12 +2275,12 @@ func TestCheckpointGroupCloseReturnsStickyCertificateCloseError(t *testing.T) {
 		t.Fatalf("close-error checkpoint stats = %+v", stats)
 	}
 	for _, member := range members {
-		if _, err := member.Collection.Put(
+		if _, err := member.Table.Put(
 			[]byte("forbidden"), []byte(`{"n":2}`),
 		); !errors.Is(err, ErrCheckpointGroupOwned) {
 			t.Fatalf("post-close-error Put = %v", err)
 		}
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2370,15 +2370,15 @@ func requireCheckpointGroupDirectoryBytes(
 
 func openCheckpointGroupTestCopy(
 	t *testing.T, dir string,
-) ([]*Collection, *TxnLog, *CheckpointGroup) {
+) ([]*Table, *TxnLog, *CheckpointGroup) {
 	return openCheckpointGroupTestCopyNames(t, dir, "system", "user")
 }
 
 func openCheckpointGroupTestCopyNames(
 	t *testing.T, dir string, names ...string,
-) ([]*Collection, *TxnLog, *CheckpointGroup) {
+) ([]*Table, *TxnLog, *CheckpointGroup) {
 	t.Helper()
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	files := make([]*os.File, len(names))
 	for i, name := range names {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
@@ -2386,9 +2386,9 @@ func openCheckpointGroupTestCopyNames(
 			t.Fatal(err)
 		}
 		files[i] = file
-		requests[i] = TransactionCollectionOpen{File: file, Options: txnTestOptions()}
+		requests[i] = TransactionTableOpen{File: file, Options: txnTestOptions()}
 	}
-	collections, log, group, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := OpenTablesWithCheckpointGroup(
 		dir, TxnLogOptions{}, requests, names,
 		CheckpointGroupOptions{CheckpointEvery: 8},
 	)
@@ -2396,7 +2396,7 @@ func openCheckpointGroupTestCopyNames(
 		for _, file := range files {
 			_ = file.Close()
 		}
-		t.Fatalf("OpenCollectionsWithCheckpointGroup: %v", err)
+		t.Fatalf("OpenTablesWithCheckpointGroup: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = group.Close()
@@ -2413,7 +2413,7 @@ func openCheckpointGroupTestCopyNames(
 
 func closeCheckpointGroupTestHandles(
 	t testing.TB,
-	collections []*Collection,
+	collections []*Table,
 	log *TxnLog,
 	group *CheckpointGroup,
 ) {
@@ -2437,10 +2437,10 @@ func closeCheckpointGroupTestHandles(
 
 func checkpointGroupTestOpenRequests(
 	t *testing.T, dir string,
-) ([]TransactionCollectionOpen, []*os.File) {
+) ([]TransactionTableOpen, []*os.File) {
 	t.Helper()
 	names := []string{"system", "user"}
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	files := make([]*os.File, len(names))
 	for i, name := range names {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
@@ -2448,7 +2448,7 @@ func checkpointGroupTestOpenRequests(
 			t.Fatal(err)
 		}
 		files[i] = file
-		requests[i] = TransactionCollectionOpen{File: file, Options: txnTestOptions()}
+		requests[i] = TransactionTableOpen{File: file, Options: txnTestOptions()}
 	}
 	return requests, files
 }
@@ -2494,18 +2494,18 @@ func TestCheckpointGroupRecoveryUsesCertificateAndAbortsSuffix(t *testing.T) {
 		t.Fatalf("aborted-suffix recovery anchor = marker %d certificate %d", base, reopened.txnBase)
 	}
 	closeCheckpointGroupTestHandles(t, collections, recoveredLog, reopened)
-	secondCollections, secondLog, second := openCheckpointGroupTestCopy(t, crashImage)
+	secondTables, secondLog, second := openCheckpointGroupTestCopy(t, crashImage)
 	if base := secondLog.marker.Header().BaseSequence; base != second.txnBase || base != 1 {
 		t.Fatalf("second aborted-suffix recovery anchor = marker %d certificate %d", base, second.txnBase)
 	}
-	for _, collection := range secondCollections {
+	for _, collection := range secondTables {
 		for _, key := range []string{"suffix-2", "suffix-3"} {
 			if _, ok := collectionDoc(t, collection, key); ok {
 				t.Fatalf("uncertified suffix %q survived second recovery", key)
 			}
 		}
 	}
-	closeCheckpointGroupTestHandles(t, secondCollections, secondLog, second)
+	closeCheckpointGroupTestHandles(t, secondTables, secondLog, second)
 }
 
 func TestCheckpointGroupAnchoredRecoveryRecycleCrashCuts(t *testing.T) {
@@ -2562,7 +2562,7 @@ func TestCheckpointGroupAnchoredRecoveryRecycleCrashCuts(t *testing.T) {
 				return nil
 			}
 			requests, files := checkpointGroupTestOpenRequests(t, damaged)
-			collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+			collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 				damaged,
 				TxnLogOptions{},
 				requests,
@@ -2576,7 +2576,7 @@ func TestCheckpointGroupAnchoredRecoveryRecycleCrashCuts(t *testing.T) {
 			}
 			if collections != nil || log != nil || recovered != nil || err == nil {
 				t.Fatalf(
-					"anchored recovery cut = collections %v log %v group %v err %v",
+					"anchored recovery cut = tables %v log %v group %v err %v",
 					collections, log, recovered, err,
 				)
 			}
@@ -2618,7 +2618,7 @@ func TestCheckpointGroupCutZeroRecoveryInvalidatesAbortedMarkerSuffix(t *testing
 	checkpointGroupPut(t, group, 1, members[:1], "aborted-cut-zero")
 	damaged := copyCheckpointGroupDirectory(t, dir)
 
-	firstCollections, firstLog, first := openCheckpointGroupTestCopy(t, damaged)
+	firstTables, firstLog, first := openCheckpointGroupTestCopy(t, damaged)
 	if first.AppliedIndex() != 0 || first.CheckpointAppliedIndex() != 0 ||
 		firstLog.marker.Header().BaseSequence != 0 ||
 		firstLog.marker.Cursor() != 0 || firstLog.marker.NextSequence() != 1 {
@@ -2632,12 +2632,12 @@ func TestCheckpointGroupCutZeroRecoveryInvalidatesAbortedMarkerSuffix(t *testing
 	if got := first.Stats().MarkerSyncs; got != 2 {
 		t.Fatalf("equal-base recovery marker syncs = %d, want 2", got)
 	}
-	if _, found := collectionDoc(t, firstCollections[0], "aborted-cut-zero"); found {
+	if _, found := collectionDoc(t, firstTables[0], "aborted-cut-zero"); found {
 		t.Fatal("first cut-zero recovery retained aborted row")
 	}
-	closeCheckpointGroupTestHandles(t, firstCollections, firstLog, first)
+	closeCheckpointGroupTestHandles(t, firstTables, firstLog, first)
 
-	secondCollections, secondLog, second := openCheckpointGroupTestCopy(t, damaged)
+	secondTables, secondLog, second := openCheckpointGroupTestCopy(t, damaged)
 	if secondLog.marker.Cursor() != 0 || secondLog.marker.NextSequence() != 1 {
 		t.Fatalf(
 			"second cut-zero recovery marker = cursor %d next %d",
@@ -2647,27 +2647,27 @@ func TestCheckpointGroupCutZeroRecoveryInvalidatesAbortedMarkerSuffix(t *testing
 	if got := second.Stats().MarkerSyncs; got != 1 {
 		t.Fatalf("clean equal-base recovery marker syncs = %d, want 1", got)
 	}
-	if _, found := collectionDoc(t, secondCollections[0], "aborted-cut-zero"); found {
+	if _, found := collectionDoc(t, secondTables[0], "aborted-cut-zero"); found {
 		t.Fatal("second cut-zero recovery resurrected aborted row")
 	}
-	secondMembers := []NamedCollection{
-		{Name: "system", Collection: secondCollections[0]},
-		{Name: "user", Collection: secondCollections[1]},
+	secondMembers := []NamedTable{
+		{Name: "system", Table: secondTables[0]},
+		{Name: "user", Table: secondTables[1]},
 	}
 	checkpointGroupPut(t, second, 1, secondMembers[:1], "after-cut-zero-recovery")
 	if err := second.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint after cut-zero recovery: %v", err)
 	}
-	closeCheckpointGroupTestHandles(t, secondCollections, secondLog, second)
+	closeCheckpointGroupTestHandles(t, secondTables, secondLog, second)
 
-	thirdCollections, thirdLog, third := openCheckpointGroupTestCopy(t, damaged)
-	if _, found := collectionDoc(t, thirdCollections[0], "after-cut-zero-recovery"); !found {
+	thirdTables, thirdLog, third := openCheckpointGroupTestCopy(t, damaged)
+	if _, found := collectionDoc(t, thirdTables[0], "after-cut-zero-recovery"); !found {
 		t.Fatal("post-cut-zero recovery update was not durable")
 	}
-	if _, found := collectionDoc(t, thirdCollections[0], "aborted-cut-zero"); found {
+	if _, found := collectionDoc(t, thirdTables[0], "aborted-cut-zero"); found {
 		t.Fatal("post-cut-zero recovery reopen resurrected aborted row")
 	}
-	closeCheckpointGroupTestHandles(t, thirdCollections, thirdLog, third)
+	closeCheckpointGroupTestHandles(t, thirdTables, thirdLog, third)
 }
 
 func TestCheckpointGroupCutZeroRecoveryInvalidationCrashCuts(t *testing.T) {
@@ -2720,7 +2720,7 @@ func TestCheckpointGroupCutZeroRecoveryInvalidationCrashCuts(t *testing.T) {
 				markerFault.Program(test.plan)
 			}
 			requests, files := checkpointGroupTestOpenRequests(t, damaged)
-			collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+			collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 				damaged,
 				TxnLogOptions{},
 				requests,
@@ -2734,14 +2734,14 @@ func TestCheckpointGroupCutZeroRecoveryInvalidationCrashCuts(t *testing.T) {
 			if collections != nil || log != nil || recovered != nil || err == nil ||
 				markerFault == nil || !markerFault.Faulted() {
 				t.Fatalf(
-					"cut-zero invalidation fault = collections %v log %v group %v faulted %v err %v",
+					"cut-zero invalidation fault = tables %v log %v group %v faulted %v err %v",
 					collections, log, recovered,
 					markerFault != nil && markerFault.Faulted(), err,
 				)
 			}
 
 			crashImage := copyCheckpointGroupDirectory(t, damaged)
-			firstCollections, firstLog, first := openCheckpointGroupTestCopy(t, crashImage)
+			firstTables, firstLog, first := openCheckpointGroupTestCopy(t, crashImage)
 			if first.AppliedIndex() != 0 || first.CheckpointAppliedIndex() != 0 ||
 				firstLog.marker.Cursor() != 0 || firstLog.marker.NextSequence() != 1 {
 				t.Fatalf(
@@ -2750,30 +2750,30 @@ func TestCheckpointGroupCutZeroRecoveryInvalidationCrashCuts(t *testing.T) {
 					firstLog.marker.Cursor(), firstLog.marker.NextSequence(),
 				)
 			}
-			if _, found := collectionDoc(t, firstCollections[0], "aborted-cut-zero"); found {
+			if _, found := collectionDoc(t, firstTables[0], "aborted-cut-zero"); found {
 				t.Fatal("cut-zero retry retained aborted row")
 			}
-			closeCheckpointGroupTestHandles(t, firstCollections, firstLog, first)
+			closeCheckpointGroupTestHandles(t, firstTables, firstLog, first)
 
-			secondCollections, secondLog, second := openCheckpointGroupTestCopy(t, crashImage)
-			if _, found := collectionDoc(t, secondCollections[0], "aborted-cut-zero"); found {
+			secondTables, secondLog, second := openCheckpointGroupTestCopy(t, crashImage)
+			if _, found := collectionDoc(t, secondTables[0], "aborted-cut-zero"); found {
 				t.Fatal("second cut-zero retry resurrected aborted row")
 			}
-			secondMembers := []NamedCollection{
-				{Name: "system", Collection: secondCollections[0]},
-				{Name: "user", Collection: secondCollections[1]},
+			secondMembers := []NamedTable{
+				{Name: "system", Table: secondTables[0]},
+				{Name: "user", Table: secondTables[1]},
 			}
 			checkpointGroupPut(t, second, 1, secondMembers[:1], "after-cut-zero-retry")
 			if err := second.Checkpoint(); err != nil {
 				t.Fatalf("checkpoint after cut-zero retry: %v", err)
 			}
-			closeCheckpointGroupTestHandles(t, secondCollections, secondLog, second)
+			closeCheckpointGroupTestHandles(t, secondTables, secondLog, second)
 
-			thirdCollections, thirdLog, third := openCheckpointGroupTestCopy(t, crashImage)
-			if _, found := collectionDoc(t, thirdCollections[0], "after-cut-zero-retry"); !found {
+			thirdTables, thirdLog, third := openCheckpointGroupTestCopy(t, crashImage)
+			if _, found := collectionDoc(t, thirdTables[0], "after-cut-zero-retry"); !found {
 				t.Fatal("post-crash cut-zero update was not durable")
 			}
-			closeCheckpointGroupTestHandles(t, thirdCollections, thirdLog, third)
+			closeCheckpointGroupTestHandles(t, thirdTables, thirdLog, third)
 		})
 	}
 }
@@ -2814,7 +2814,7 @@ func TestCheckpointGroupLiveMarkerSyncFaultPoisonsSplitOwner(t *testing.T) {
 	called := false
 	err = group.Update(2, members[:1], defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		called = true
-		write, collectionErr := batch.Collection("system")
+		write, collectionErr := batch.Table("system")
 		if collectionErr != nil {
 			return collectionErr
 		}
@@ -2855,7 +2855,7 @@ func TestCheckpointGroupLiveMarkerSyncFaultPoisonsSplitOwner(t *testing.T) {
 			beforeOwner, afterOwner, ownerPoison, logPoison,
 		)
 	}
-	if _, found := collectionDoc(t, members[0].Collection, "must-not-publish"); found {
+	if _, found := collectionDoc(t, members[0].Table, "must-not-publish"); found {
 		t.Fatal("live marker-sync fault published the requested update")
 	}
 	if err := group.Update(2, members[:1], defaultTxnLimits(), func(*DatabaseBatch) error {
@@ -2932,16 +2932,16 @@ func TestCheckpointGroupCertificateDoesNotDependOnMarkerDecisionSync(t *testing.
 		t.Fatalf("erased-prefix recovery anchor = marker %d certificate %d", base, reopened.txnBase)
 	}
 	closeCheckpointGroupTestHandles(t, collections, recoveredLog, reopened)
-	secondCollections, secondLog, second := openCheckpointGroupTestCopy(t, crashImage)
+	secondTables, secondLog, second := openCheckpointGroupTestCopy(t, crashImage)
 	if base := secondLog.marker.Header().BaseSequence; base != second.txnBase || base != 1 {
 		t.Fatalf("second erased-prefix recovery anchor = marker %d certificate %d", base, second.txnBase)
 	}
-	for _, collection := range secondCollections {
+	for _, collection := range secondTables {
 		if _, ok := collectionDoc(t, collection, "certified"); !ok {
 			t.Fatal("certificate-authorized row missing after second recovery")
 		}
 	}
-	closeCheckpointGroupTestHandles(t, secondCollections, secondLog, second)
+	closeCheckpointGroupTestHandles(t, secondTables, secondLog, second)
 }
 
 func TestCheckpointGroupRejectsNonContiguousSurvivingMarkerPrefix(t *testing.T) {
@@ -2951,7 +2951,7 @@ func TestCheckpointGroupRejectsNonContiguousSurvivingMarkerPrefix(t *testing.T) 
 		t.Fatal(err)
 	}
 	log.commitMu.Lock()
-	_, err = log.marker.AppendDecision(2, []storeio.TxnCollectionRef{{
+	_, err = log.marker.AppendDecision(2, []storeio.TxnTableRef{{
 		StoreID: members[0].storeID, JournalID: members[0].journalID,
 		PreparedGeneration: 1,
 	}})
@@ -3044,11 +3044,11 @@ func TestCheckpointGroupRecoveryRepairsMissingOrTornMarker(t *testing.T) {
 			}
 			closeCheckpointGroupTestHandles(t, collections, recoveredLog, reopened)
 
-			secondCollections, _, second := openCheckpointGroupTestCopy(t, crashImage)
-			secondMembers := make([]NamedCollection, len(secondCollections))
-			for index, collection := range secondCollections {
-				secondMembers[index] = NamedCollection{
-					Name: []string{"system", "user"}[index], Collection: collection,
+			secondTables, _, second := openCheckpointGroupTestCopy(t, crashImage)
+			secondMembers := make([]NamedTable, len(secondTables))
+			for index, collection := range secondTables {
+				secondMembers[index] = NamedTable{
+					Name: []string{"system", "user"}[index], Table: collection,
 				}
 			}
 			checkpointGroupPut(t, second, 2, secondMembers, "after-repair")
@@ -3158,14 +3158,14 @@ func TestCheckpointGroupMarkerRepairCrashCutsReopenTwiceAndAdvance(t *testing.T)
 			}
 
 			requests, files := checkpointGroupTestOpenRequests(t, damaged)
-			collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+			collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 				damaged, TxnLogOptions{}, requests, []string{"system", "user"},
 				CheckpointGroupOptions{CheckpointEvery: 8},
 			)
 			databaseTxnAfterMintHook = previousMintHook
 			checkpointGroupFaultHook = previousCheckpointHook
 			if recovered != nil || log != nil || collections != nil || !errors.Is(err, fault) {
-				t.Fatalf("faulted marker repair = collections %v log %v group %v err %v",
+				t.Fatalf("faulted marker repair = tables %v log %v group %v err %v",
 					collections, log, recovered, err)
 			}
 			for _, file := range files {
@@ -3198,7 +3198,7 @@ func TestCheckpointGroupMarkerRepairCrashCutsReopenTwiceAndAdvance(t *testing.T)
 				wantFirstRecycleCount++
 			}
 
-			firstCollections, firstLog, first := openCheckpointGroupTestCopy(t, crashImage)
+			firstTables, firstLog, first := openCheckpointGroupTestCopy(t, crashImage)
 			if first.AppliedIndex() != 1 || first.CheckpointAppliedIndex() != 1 {
 				t.Fatalf("first crash reopen cut = %d/%d",
 					first.AppliedIndex(), first.CheckpointAppliedIndex())
@@ -3210,18 +3210,18 @@ func TestCheckpointGroupMarkerRepairCrashCutsReopenTwiceAndAdvance(t *testing.T)
 				t.Fatalf("first crash reopen marker = %+v, anchored %+v",
 					firstHeader, anchoredHeader)
 			}
-			closeCheckpointGroupTestHandles(t, firstCollections, firstLog, first)
+			closeCheckpointGroupTestHandles(t, firstTables, firstLog, first)
 
-			secondCollections, _, second := openCheckpointGroupTestCopy(t, crashImage)
-			secondMembers := []NamedCollection{
-				{Name: "system", Collection: secondCollections[0]},
-				{Name: "user", Collection: secondCollections[1]},
+			secondTables, _, second := openCheckpointGroupTestCopy(t, crashImage)
+			secondMembers := []NamedTable{
+				{Name: "system", Table: secondTables[0]},
+				{Name: "user", Table: secondTables[1]},
 			}
 			checkpointGroupPut(t, second, 2, secondMembers, "after-crash-repair")
 			if err := second.Checkpoint(); err != nil {
 				t.Fatalf("checkpoint after second crash reopen: %v", err)
 			}
-			for _, collection := range secondCollections {
+			for _, collection := range secondTables {
 				if _, found := collectionDoc(t, collection, "after-crash-repair"); !found {
 					t.Fatal("post-repair update is missing")
 				}
@@ -3295,13 +3295,13 @@ func TestCheckpointGroupMarkerRepairExhaustionDoesNotUnlinkMarker(t *testing.T) 
 			}
 			beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 			requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-			collections, log, reopened, err := OpenCollectionsWithCheckpointGroup(
+			collections, log, reopened, err := OpenTablesWithCheckpointGroup(
 				crashImage, TxnLogOptions{}, requests, []string{"system", "user"},
 				CheckpointGroupOptions{CheckpointEvery: 8},
 			)
 			if collections != nil || log != nil || reopened != nil ||
 				!errors.Is(err, ErrCheckpointGroupSequence) {
-				t.Fatalf("exhausted repair = collections %v log %v group %v err %v",
+				t.Fatalf("exhausted repair = tables %v log %v group %v err %v",
 					collections, log, reopened, err)
 			}
 			for _, file := range files {
@@ -3430,7 +3430,7 @@ func TestCheckpointGroupMarkerRepairTerminalTransactionAnchorFailsBeforeReplacem
 	beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 	for attempt := 0; attempt < 2; attempt++ {
 		requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-		collections, log, reopened, err := OpenCollectionsWithCheckpointGroup(
+		collections, log, reopened, err := OpenTablesWithCheckpointGroup(
 			crashImage,
 			TxnLogOptions{},
 			requests,
@@ -3443,7 +3443,7 @@ func TestCheckpointGroupMarkerRepairTerminalTransactionAnchorFailsBeforeReplacem
 		if collections != nil || log != nil || reopened != nil ||
 			!errors.Is(err, ErrCheckpointGroupSequence) {
 			t.Fatalf(
-				"terminal repair attempt %d = collections %v log %v group %v err %v",
+				"terminal repair attempt %d = tables %v log %v group %v err %v",
 				attempt,
 				collections,
 				log,
@@ -3481,13 +3481,13 @@ func TestCheckpointGroupMarkerRepairRetriesEveryAnchoredCreateFault(t *testing.T
 			storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{Phase: test.phase})
 			defer storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{})
 			requests, files := checkpointGroupTestOpenRequests(t, damaged)
-			collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+			collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 				damaged, TxnLogOptions{}, requests, []string{"system", "user"},
 				CheckpointGroupOptions{CheckpointEvery: 8},
 			)
 			if collections != nil || log != nil || recovered != nil || err == nil ||
 				!storeio.TxnMarkerCreateFaulted() {
-				t.Fatalf("anchored create fault = collections %v log %v group %v err %v fired %v",
+				t.Fatalf("anchored create fault = tables %v log %v group %v err %v fired %v",
 					collections, log, recovered, err, storeio.TxnMarkerCreateFaulted())
 			}
 			for _, file := range files {
@@ -3495,18 +3495,18 @@ func TestCheckpointGroupMarkerRepairRetriesEveryAnchoredCreateFault(t *testing.T
 			}
 			storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{})
 
-			firstCollections, firstLog, first := openCheckpointGroupTestCopy(t, damaged)
+			firstTables, firstLog, first := openCheckpointGroupTestCopy(t, damaged)
 			if first.AppliedIndex() != 1 || first.CheckpointAppliedIndex() != 1 ||
 				firstLog.marker.Header().MarkerID != wantMarkerID {
 				t.Fatalf("retry after anchored create fault = cut %d/%d marker %+v",
 					first.AppliedIndex(), first.CheckpointAppliedIndex(), firstLog.marker.Header())
 			}
-			closeCheckpointGroupTestHandles(t, firstCollections, firstLog, first)
+			closeCheckpointGroupTestHandles(t, firstTables, firstLog, first)
 
-			secondCollections, _, second := openCheckpointGroupTestCopy(t, damaged)
-			secondMembers := []NamedCollection{
-				{Name: "system", Collection: secondCollections[0]},
-				{Name: "user", Collection: secondCollections[1]},
+			secondTables, _, second := openCheckpointGroupTestCopy(t, damaged)
+			secondMembers := []NamedTable{
+				{Name: "system", Table: secondTables[0]},
+				{Name: "user", Table: secondTables[1]},
 			}
 			checkpointGroupPut(t, second, 2, secondMembers, "after-create-fault")
 			if err := second.Checkpoint(); err != nil {
@@ -3560,7 +3560,7 @@ func TestCheckpointGroupMissingCertificateOnlyAdmitsCleanActivation(t *testing.T
 				}
 			}
 			requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-			_, _, _, err := OpenCollectionsWithCheckpointGroup(
+			_, _, _, err := OpenTablesWithCheckpointGroup(
 				crashImage, TxnLogOptions{}, requests,
 				[]string{"system", "user"}, CheckpointGroupOptions{},
 			)
@@ -3588,7 +3588,7 @@ func TestNewCheckpointGroupRefusesGenericAdoptionOfExistingCertificate(t *testin
 		t.Fatalf("NewCheckpointGroup retired handles = %v", err)
 	}
 	for _, member := range members {
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -3601,7 +3601,7 @@ func TestNewCheckpointGroupRefusesGenericAdoptionOfExistingCertificate(t *testin
 	// recovery entry point may reopen these resources.
 	wantBytes := checkpointGroupDirectoryBytes(t, dir)
 	requests, files := checkpointGroupTestOpenRequests(t, dir)
-	_, _, err := OpenCollectionsWithTransactions(
+	_, _, err := OpenTablesWithTransactions(
 		dir, TxnLogOptions{}, requests,
 	)
 	for _, file := range files {
@@ -3634,7 +3634,7 @@ func TestNewCheckpointGroupRefusesGenericAdoptionOfExistingCertificate(t *testin
 	requireCheckpointGroupDirectoryBytes(t, dir, wantBytes)
 
 	requests, files = checkpointGroupTestOpenRequests(t, dir)
-	collections, reopenedLog, reopened, err := OpenCollectionsWithCheckpointGroup(
+	collections, reopenedLog, reopened, err := OpenTablesWithCheckpointGroup(
 		dir, TxnLogOptions{}, requests, []string{"system", "user"},
 		CheckpointGroupOptions{},
 	)
@@ -3672,7 +3672,7 @@ func TestCheckpointGroupPersistentFencePreservesCertifiedCrashCut(t *testing.T) 
 	wantBytes := checkpointGroupDirectoryBytes(t, crashImage)
 
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	_, _, err := OpenCollectionsWithTransactions(
+	_, _, err := OpenTablesWithTransactions(
 		crashImage, TxnLogOptions{}, requests,
 	)
 	for _, file := range files {
@@ -3718,7 +3718,7 @@ func TestCheckpointGroupPersistentFenceRejectsConcurrentGenericOpen(t *testing.T
 		t.Fatal(err)
 	}
 	for _, member := range members {
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -3748,7 +3748,7 @@ func TestCheckpointGroupPersistentFenceRejectsConcurrentGenericOpen(t *testing.T
 				errorsOut <- err
 				return
 			}
-			requests := make([]TransactionCollectionOpen, 2)
+			requests := make([]TransactionTableOpen, 2)
 			files := make([]*os.File, 0, 2)
 			for index, name := range []string{"system", "user"} {
 				file, err := os.OpenFile(
@@ -3762,11 +3762,11 @@ func TestCheckpointGroupPersistentFenceRejectsConcurrentGenericOpen(t *testing.T
 					return
 				}
 				files = append(files, file)
-				requests[index] = TransactionCollectionOpen{
+				requests[index] = TransactionTableOpen{
 					File: file, Options: txnTestOptions(),
 				}
 			}
-			_, _, err := OpenCollectionsWithTransactions(
+			_, _, err := OpenTablesWithTransactions(
 				dir, TxnLogOptions{}, requests,
 			)
 			for _, file := range files {
@@ -3794,13 +3794,13 @@ func TestCheckpointGroupPersistentFenceRejectsOpenDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	members := make([]NamedCollection, 0, 2)
+	members := make([]NamedTable, 0, 2)
 	for _, name := range []string{"system", "user"} {
-		collection, err := db.CreateCollection(name, txnTestOptions())
+		collection, err := db.CreateTable(name, txnTestOptions())
 		if err != nil {
 			t.Fatal(err)
 		}
-		members = append(members, NamedCollection{Name: name, Collection: collection})
+		members = append(members, NamedTable{Name: name, Table: collection})
 	}
 	log, err := ensureDatabaseTxnLog(db)
 	if err != nil {
@@ -3829,10 +3829,10 @@ func TestCheckpointGroupPersistentFenceRejectsOpenDatabase(t *testing.T) {
 func TestCheckpointGroupSnapshotsDoNotCertify(t *testing.T) {
 	_, members, _, group := newCheckpointGroupTestStore(t, 8)
 	checkpointGroupPut(t, group, 1, members, "pending")
-	before := members[0].Collection.committer.DurableGeneration()
+	before := members[0].Table.committer.DurableGeneration()
 	// A single-member snapshot of the uncertified suffix reads in memory: it
 	// neither certifies the group nor advances the member's durable generation.
-	snapshot, err := members[0].Collection.Snapshot()
+	snapshot, err := members[0].Table.Snapshot()
 	if err != nil {
 		t.Fatalf("single-member Snapshot: %v", err)
 	}
@@ -3842,12 +3842,12 @@ func TestCheckpointGroupSnapshotsDoNotCertify(t *testing.T) {
 	if group.CheckpointAppliedIndex() != 0 {
 		t.Fatalf("single-member snapshot certified the group at %d", group.CheckpointAppliedIndex())
 	}
-	if after := members[0].Collection.committer.DurableGeneration(); after != before {
+	if after := members[0].Table.committer.DurableGeneration(); after != before {
 		t.Fatalf("single-member snapshot advanced durable generation %d -> %d", before, after)
 	}
-	cut, err := SnapshotCollections(members)
+	cut, err := SnapshotTables(members)
 	if err != nil {
-		t.Fatalf("SnapshotCollections: %v", err)
+		t.Fatalf("SnapshotTables: %v", err)
 	}
 	if err := cut.Close(); err != nil {
 		t.Fatal(err)

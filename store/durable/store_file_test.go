@@ -21,8 +21,8 @@ import (
 
 func testFileStoreOptions() Options {
 	return Options{
-		Collection: store.Options{ChunkDocuments: 4},
-		PageSize:   4096, MaxPageSize: 64 << 10, ResidentBytes: 8 << 20,
+		Table:    store.Options{ChunkDocuments: 4},
+		PageSize: 4096, MaxPageSize: 64 << 10, ResidentBytes: 8 << 20,
 		MaxDocumentBytes: 64 << 10, MaxKeyBytes: 128, InlineValueBytes: 512,
 		ReadConcurrency: 2, PrefetchQueue: 8, BufferCount: 1024,
 		QueueSlots: 4, GroupLimit: 2, Backend: BackendPortable,
@@ -153,7 +153,7 @@ func TestPrimaryVolatileReservationUsesExactExtentBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection := Collection{options: normalized}
+	collection := Table{options: normalized}
 	const fileEnd = uint64(8 << 20)
 	got, err := collection.primaryVolatileReservationEnd(fileEnd)
 	if err != nil {
@@ -215,7 +215,7 @@ func TestPhysicalExtentReservationDoesNotInflateResidentAdmission(t *testing.T) 
 			normalized.maxTransactionPhysicalBytes, normalized.maxTransactionBytes,
 		)
 	}
-	collection := Collection{options: normalized}
+	collection := Table{options: normalized}
 	const fileEnd = uint64(16 << 20)
 	end, err := collection.primaryVolatileReservationEnd(fileEnd)
 	if err != nil {
@@ -360,11 +360,11 @@ func TestFileStoreDirectReadModeAndCallerDescriptorLifetime(t *testing.T) {
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// collection owns only independently reopened direct descriptors. Closing
+	// table owns only independently reopened direct descriptors. Closing
 	// them must never close or alter the caller-owned descriptor.
 	var magic [8]byte
 	if _, err := file.ReadAt(magic[:], 0); err != nil {
-		t.Fatalf("caller descriptor after Collection.Close: %v", err)
+		t.Fatalf("caller descriptor after Table.Close: %v", err)
 	}
 }
 
@@ -452,7 +452,7 @@ func TestFileStoreCreateOpenAndSnapshotLifetime(t *testing.T) {
 
 func newFileStoreWithPendingRetirement(
 	t *testing.T,
-) (*Collection, *os.File) {
+) (*Table, *os.File) {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "file-fs-close-stats-*")
 	if err != nil {
@@ -874,12 +874,12 @@ func TestFileStorePersistsReusableExtentsAcrossReopen(t *testing.T) {
 	}
 }
 
-// collectionIndexMasks probes an exact index against a collection's newest
+// collectionIndexMasks probes an exact index against a table's newest
 // committed state through a short-lived snapshot. Exact-index probing moved off
-// Collection onto Snapshot with the ordered primary, so the convenience the
-// chunk store exposed on Collection is reconstructed here for the tests that
+// Table onto Snapshot with the ordered primary, so the convenience the
+// chunk store exposed on Table is reconstructed here for the tests that
 // still verify the current state directly.
-func collectionIndexMasks(c *Collection, dst []store.Mask, name string, values ...vibejson.Index) ([]store.Mask, error) {
+func collectionIndexMasks(c *Table, dst []store.Mask, name string, values ...vibejson.Index) ([]store.Mask, error) {
 	snap, err := c.Snapshot()
 	if err != nil {
 		return nil, err
@@ -1592,10 +1592,10 @@ func TestFileStoreOverflowExtentsMatchTheirPiece(t *testing.T) {
 // Refusing a write while its old graph remains observable is correct bounded
 // backpressure. Depending on the exact cache/free-arena geometry, either the
 // retirement metadata or the page cache can report its limit first. The defect
-// was that the collection never recovered after the pin went away: reclamation
+// was that the table never recovered after the pin went away: reclamation
 // declined the entire batch whenever the pending set exceeded the room left in
 // the reusable arena, removing the one process that could create room. Only a
-// restart recovered the collection, abandoning every pending extent.
+// restart recovered the table, abandoning every pending extent.
 //
 // The unpinned warm-up leaves free extents resident so the integration test
 // still traverses that stalled-drain geometry even when cache admission is the

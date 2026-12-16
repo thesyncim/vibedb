@@ -41,7 +41,7 @@ func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, erro
 	// virtual catalogs and expanded views follow ordinary cursor ownership.
 	if (c.memory != nil || p.LayoutCurrent()) && st.query != nil && st.tree.Kind == sqlast.KindSelect &&
 		!st.explain && !st.virtualCatalog && st.views == nil && !st.query.RequiresCatalog() &&
-		serializableDirectRelationSelect(st.tree.Select, st.query.Collection()) {
+		serializableDirectRelationSelect(st.tree.Select, st.query.Table()) {
 		if n, ok := parser.ReadPreparationRetainedBytes(); ok && n <= 64<<10 {
 			if s.prepared == nil {
 				s.prepared = make(map[*Prepared]struct{})

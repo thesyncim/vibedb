@@ -18,7 +18,7 @@ func openBenchDB(b *testing.B, profile Durability) *Database {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { _ = db.Close() })
-	c := db.Collection("users")
+	c := db.Table("users")
 	if _, err := c.Put("k1", []byte(`{"name":"Ada","status":"active"}`)); err != nil {
 		b.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func BenchmarkDatabaseViewZeroAlloc(b *testing.B) {
 			dst := make([]byte, 0, 128)
 			// Warm once.
 			if err := db.View(func(tx *Tx) error {
-				out, ok, err := tx.Collection("users").Append(dst[:0], "k1")
+				out, ok, err := tx.Table("users").Append(dst[:0], "k1")
 				if err != nil || !ok || len(out) == 0 {
 					b.Fatalf("warm View: ok=%v len=%d err=%v", ok, len(out), err)
 				}
@@ -55,7 +55,7 @@ func BenchmarkDatabaseViewZeroAlloc(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if err := db.View(func(tx *Tx) error {
-					out, ok, err := tx.Collection("users").Append(dst[:0], "k1")
+					out, ok, err := tx.Table("users").Append(dst[:0], "k1")
 					if err != nil || !ok {
 						return err
 					}
@@ -82,7 +82,7 @@ func BenchmarkDatabaseUpdateZeroAlloc(b *testing.B) {
 			db := openBenchDB(b, tc.profile)
 			// Warm once.
 			if err := db.Update(func(tx *Tx) error {
-				_, err := tx.Collection("users").Put("k1", doc)
+				_, err := tx.Table("users").Put("k1", doc)
 				return err
 			}); err != nil {
 				b.Fatal(err)
@@ -91,7 +91,7 @@ func BenchmarkDatabaseUpdateZeroAlloc(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if err := db.Update(func(tx *Tx) error {
-					_, err := tx.Collection("users").Put("k1", doc)
+					_, err := tx.Table("users").Put("k1", doc)
 					return err
 				}); err != nil {
 					b.Fatal(err)
@@ -103,7 +103,7 @@ func BenchmarkDatabaseUpdateZeroAlloc(b *testing.B) {
 			db := openBenchDB(b, tc.profile)
 			dst := make([]byte, 0, 128)
 			if err := db.Update(func(tx *Tx) error {
-				out, ok, err := tx.Collection("users").Append(dst[:0], "k1")
+				out, ok, err := tx.Table("users").Append(dst[:0], "k1")
 				if err != nil || !ok {
 					b.Fatalf("warm ReadOnlyUpdate: ok=%v err=%v", ok, err)
 				}
@@ -116,7 +116,7 @@ func BenchmarkDatabaseUpdateZeroAlloc(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if err := db.Update(func(tx *Tx) error {
-					out, ok, err := tx.Collection("users").Append(dst[:0], "k1")
+					out, ok, err := tx.Table("users").Append(dst[:0], "k1")
 					if err != nil || !ok {
 						return err
 					}
@@ -159,7 +159,7 @@ func BenchmarkUpdateClosureReentrancyTable(b *testing.B) {
 	})
 }
 
-func BenchmarkCollectionQueryPaths(b *testing.B) {
+func BenchmarkTableQueryPaths(b *testing.B) {
 	compiled := query.Select(query.Path("name")).Where(query.Cmp("status", query.Eq, "active"))
 	for _, tc := range []struct {
 		name    string
@@ -170,7 +170,7 @@ func BenchmarkCollectionQueryPaths(b *testing.B) {
 	} {
 		b.Run(tc.name+"/SessionRun", func(b *testing.B) {
 			db := openBenchDB(b, tc.profile)
-			sess := db.Collection("users").NewSession()
+			sess := db.Table("users").NewSession()
 			defer sess.Release()
 			if res, err := sess.Run(compiled); err != nil || res.RowCount != 2 {
 				b.Fatalf("warm Session.Run: err=%v", err)
@@ -184,12 +184,12 @@ func BenchmarkCollectionQueryPaths(b *testing.B) {
 				}
 			}
 		})
-		b.Run(tc.name+"/CollectionRun", func(b *testing.B) {
+		b.Run(tc.name+"/TableRun", func(b *testing.B) {
 			db := openBenchDB(b, tc.profile)
-			coll := db.Collection("users")
+			coll := db.Table("users")
 			res, err := coll.Run(compiled)
 			if err != nil || res.RowCount != 2 {
-				b.Fatalf("warm Collection.Run: err=%v", err)
+				b.Fatalf("warm Table.Run: err=%v", err)
 			}
 			res.Release()
 			b.ReportAllocs()
@@ -197,7 +197,7 @@ func BenchmarkCollectionQueryPaths(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				res, err := coll.Run(compiled)
 				if err != nil || res.RowCount != 2 {
-					b.Fatalf("Collection.Run: err=%v", err)
+					b.Fatalf("Table.Run: err=%v", err)
 				}
 				res.Release()
 			}

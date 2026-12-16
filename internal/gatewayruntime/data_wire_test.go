@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -151,7 +151,7 @@ func TestNativeCanonicalTableStringMatchesVibeJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal %q: %v", name, err)
 		}
-		var encodedStore [collectionname.MaxNameBytes*6 + 2]byte
+		var encodedStore [tablename.MaxNameBytes*6 + 2]byte
 		if got := appendNativeCanonicalString(encodedStore[:0], []byte(name)); !bytes.Equal(got, encoded) {
 			t.Fatalf("canonical %q = %q, want %q", name, got, encoded)
 		}

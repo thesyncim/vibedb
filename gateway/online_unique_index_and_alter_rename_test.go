@@ -282,8 +282,8 @@ func TestOnlineCreateUniqueIndexPopulatedTableDistinctAndNulls(t *testing.T) {
 
 func TestOnlineCreateUniqueIndexPopulatedTableDuplicateAbortsCleanly(t *testing.T) {
 	cases := []struct {
-		name      string
-		dupShard  int // shard 0 = intra-shard duplicate with n=1; shard 3 = cross-shard duplicate with n=1
+		name     string
+		dupShard int // shard 0 = intra-shard duplicate with n=1; shard 3 = cross-shard duplicate with n=1
 	}{
 		{"intra-shard-duplicate", 0},
 		{"cross-shard-duplicate", 3},
@@ -406,7 +406,7 @@ func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
 		bootstrap := &pb.Snapshot{Data: []byte("uq-plan"), Metadata: &pb.SnapshotMetadata{Index: &idx, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}}
 		apply, _, err := db.OpenReplicatedApply(base, bootstrap, sqldriver.ReplicatedApplyOptions{
 			MaxSessions: 96, RetryWindow: 8,
-			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
+			TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 			Placement: sqldriver.ReplicatedPlacementProfile{
 				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,

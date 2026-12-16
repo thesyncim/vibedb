@@ -923,7 +923,7 @@ func (r *distributedViewRegistry) tryInlineTransparentViewLocked(text string, al
 	if outer.With != nil || outer.Set != nil || outer.Correlation != nil ||
 		outer.LockMode != sqlast.RowLockNone ||
 		len(outer.From) != 1 ||
-		outer.From[0].Kind != sqlast.RelationCollection ||
+		outer.From[0].Kind != sqlast.RelationTable ||
 		outer.From[0].Query != nil ||
 		outer.From[0].Lateral != nil {
 		return "", false
@@ -1055,7 +1055,7 @@ func (r *distributedViewRegistry) tryInlineTransparentViewLocked(text string, al
 		verifyStmt.Explain != parsed.Explain || verifyStmt.Analyze != parsed.Analyze ||
 		verifyStmt.Select.Params != outer.Params ||
 		len(verifyStmt.Select.From) != 1 ||
-		verifyStmt.Select.From[0].Kind != sqlast.RelationCollection ||
+		verifyStmt.Select.From[0].Kind != sqlast.RelationTable ||
 		verifyStmt.Select.From[0].Name != resolved.baseTable {
 		return "", false
 	}
@@ -1213,7 +1213,7 @@ func isTransparentViewSelect(v *sqlast.SelectStmt) bool {
 		v.LockMode != sqlast.RowLockNone ||
 		v.AsOfSystemTimeClause() != nil ||
 		len(v.From) != 1 ||
-		v.From[0].Kind != sqlast.RelationCollection ||
+		v.From[0].Kind != sqlast.RelationTable ||
 		v.From[0].Query != nil ||
 		v.From[0].Lateral != nil ||
 		len(v.Columns) == 0 {

@@ -31,9 +31,11 @@ type serviceTestConn struct {
 	identity rafttransport.PeerIdentity
 }
 
-func (c serviceTestConn) PeerIdentity() rafttransport.PeerIdentity     { return c.identity }
-func (c serviceTestConn) PeerKeyDigest() [32]byte                      { return [32]byte{} }
-func (c serviceTestConn) TrafficClass() rafttransport.TrafficClass     { return rafttransport.TrafficShardControl }
+func (c serviceTestConn) PeerIdentity() rafttransport.PeerIdentity { return c.identity }
+func (c serviceTestConn) PeerKeyDigest() [32]byte                  { return [32]byte{} }
+func (c serviceTestConn) TrafficClass() rafttransport.TrafficClass {
+	return rafttransport.TrafficShardControl
+}
 
 type serviceTestSnapshotCut struct {
 	snap *replicatedstate.ReadSnapshot
@@ -95,21 +97,21 @@ func openTestMachineFixture(t *testing.T, groupSeed byte, commitClock hlc.Timest
 		return id
 	}
 	binding := replicatedstate.Binding{
-		ClusterID:             makeID(1),
-		ClusterIncarnation:    makeID(2),
-		TopologyRecoveryEpoch: 3,
-		Distribution:          "dist",
-		Shard:                 "shard",
-		AllocationGeneration:  4,
-		ShardIncarnation:      makeID(groupSeed),
-		GroupID:               makeID(groupSeed + 10),
+		ClusterID:              makeID(1),
+		ClusterIncarnation:     makeID(2),
+		TopologyRecoveryEpoch:  3,
+		Distribution:           "dist",
+		Shard:                  "shard",
+		AllocationGeneration:   4,
+		ShardIncarnation:       makeID(groupSeed),
+		GroupID:                makeID(groupSeed + 10),
 		ActivePolicyGeneration: 1,
-		ProtectionEpoch:       1,
-		OwnershipEpoch:        5,
-		SchemaGeneration:      1,
-		RoutingVersion:        1,
-		RouteGeneration:       1,
-		OwnedRange:            distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
+		ProtectionEpoch:        1,
+		OwnershipEpoch:         5,
+		SchemaGeneration:       1,
+		RoutingVersion:         1,
+		RouteGeneration:        1,
+		OwnedRange:             distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
 	index, term := uint64(1), uint64(1)
 	bootstrap := &pb.Snapshot{
@@ -148,8 +150,8 @@ func openTestMachineFixture(t *testing.T, groupSeed byte, commitClock hlc.Timest
 		_ = sysFile.Close()
 		_ = userFile.Close()
 	})
-	colLimits := func(col *durable.Collection) replicatedstate.CollectionLimits {
-		return replicatedstate.CollectionLimits{
+	colLimits := func(col *durable.Table) replicatedstate.TableLimits {
+		return replicatedstate.TableLimits{
 			MaxDocumentBytes:     col.MaxDocumentBytes(),
 			MaxKeyBytes:          col.MaxKeyBytes(),
 			MaxBatchBytes:        col.MaxBatchBytes(),
@@ -157,22 +159,22 @@ func openTestMachineFixture(t *testing.T, groupSeed byte, commitClock hlc.Timest
 		}
 	}
 	txnLimits := durable.TxnLimits{
-		MaxCollections: 4,
-		MaxDocuments:   replicatedstate.MaxDistinctMutations + 16,
-		MaxBytes:       64 << 20,
+		MaxTables:    4,
+		MaxDocuments: replicatedstate.MaxDistinctMutations + 16,
+		MaxBytes:     64 << 20,
 	}
 	machine, err := replicatedstate.Open(
 		binding,
 		bootstrap,
-		replicatedstate.CollectionTarget{
-			Collection: sysCol,
+		replicatedstate.TableTarget{
+			Table:      sysCol,
 			Limits:     colLimits(sysCol),
 			Validation: replicatedstate.ValidationOpaqueBinary,
 		},
-		replicatedstate.UserCollection{
+		replicatedstate.UserTable{
 			Name: "docs",
-			Target: replicatedstate.CollectionTarget{
-				Collection:       userCol,
+			Target: replicatedstate.TableTarget{
+				Table:            userCol,
 				Limits:           colLimits(userCol),
 				Validation:       replicatedstate.ValidationDeterministicMutation,
 				ValidationDigest: [32]byte{1, 3, 3, 7},

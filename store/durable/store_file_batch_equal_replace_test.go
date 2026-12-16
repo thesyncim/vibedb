@@ -68,7 +68,7 @@ func batchEqualReplaceIndexOracle(t testing.TB, want map[string]string) map[stri
 }
 
 func assertBatchEqualReplaceIndexes(
-	t *testing.T, collection *Collection, snapshot *Snapshot,
+	t *testing.T, collection *Table, snapshot *Snapshot,
 	statuses []string, want map[string]string,
 ) {
 	t.Helper()
@@ -89,7 +89,7 @@ func assertBatchEqualReplaceIndexes(
 	}
 }
 
-func TestCollectionUpdateEqualLengthReplacementInterleavedMutations(t *testing.T) {
+func TestTableUpdateEqualLengthReplacementInterleavedMutations(t *testing.T) {
 	for _, indexed := range []bool{false, true} {
 		name := "plain"
 		if indexed {
@@ -220,11 +220,11 @@ func TestCollectionUpdateEqualLengthReplacementInterleavedMutations(t *testing.T
 	}
 }
 
-// BenchmarkCollectionUpdateEqualLengthReplacement measures public batch
+// BenchmarkTableUpdateEqualLengthReplacement measures public batch
 // publication in the DurabilityBufferedVisible lane. Its Update time includes
 // bounded batch bookkeeping and publication; the final Flush is outside the
 // timer so deferred device work does not accumulate past the benchmark.
-func BenchmarkCollectionUpdateEqualLengthReplacement(b *testing.B) {
+func BenchmarkTableUpdateEqualLengthReplacement(b *testing.B) {
 	for _, keyCount := range []int{64, 512} {
 		for _, scenario := range []struct {
 			name   string
@@ -236,7 +236,7 @@ func BenchmarkCollectionUpdateEqualLengthReplacement(b *testing.B) {
 			b.Run(fmt.Sprintf("keys=%d/%s", keyCount, scenario.name), func(b *testing.B) {
 				options := benchBatchOptions(keyCount)
 				corpus := newMutationBenchCorpus(keyCount)
-				collection, done := openMutationBenchCollection(b, options, corpus)
+				collection, done := openMutationBenchTable(b, options, corpus)
 				defer done()
 				startGeneration := collection.Generation()
 				b.ReportAllocs()

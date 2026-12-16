@@ -164,9 +164,9 @@ func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, a
 	if err != nil || capture == nil {
 		return errors.Join(err, ErrSplitCaptureActivation)
 	}
-	if m.reservedCaptureTarget.Collection == nil &&
-		capture.Target().Collection != nil &&
-		capture.Target().Name == TransitionCaptureCollectionName {
+	if m.reservedCaptureTarget.Table == nil &&
+		capture.Target().Table != nil &&
+		capture.Target().Name == TransitionCaptureTableName {
 		if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
 			return err
 		}

@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func prefixIntPointReadStore(t *testing.T, name string) (*os.File, *Collection) {
+func prefixIntPointReadStore(t *testing.T, name string) (*os.File, *Table) {
 	t.Helper()
 	file, err := os.OpenFile(filepath.Join(t.TempDir(), name), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -24,9 +24,9 @@ func prefixIntPointReadStore(t *testing.T, name string) (*os.File, *Collection) 
 	return file, collection
 }
 
-// prefixIntPutBatch writes keys in as few batches as the collection's batch
+// prefixIntPutBatch writes keys in as few batches as the table's batch
 // bound allows.
-func prefixIntPutBatch(t *testing.T, collection *Collection, keys [][]byte, value func(int) []byte) {
+func prefixIntPutBatch(t *testing.T, collection *Table, keys [][]byte, value func(int) []byte) {
 	t.Helper()
 	for first := 0; first < len(keys); first += collection.MaxBatchDocuments() {
 		last := min(first+collection.MaxBatchDocuments(), len(keys))
@@ -43,9 +43,9 @@ func prefixIntPutBatch(t *testing.T, collection *Collection, keys [][]byte, valu
 	}
 }
 
-// prefixIntVerifyClosed closes the collection and runs the offline verifier
+// prefixIntVerifyClosed closes the table and runs the offline verifier
 // over its file, which must be clean; it returns the report.
-func prefixIntVerifyClosed(t *testing.T, file *os.File, collection *Collection) VerifyReport {
+func prefixIntVerifyClosed(t *testing.T, file *os.File, collection *Table) VerifyReport {
 	t.Helper()
 	if err := collection.Close(); err != nil {
 		t.Fatal(err)

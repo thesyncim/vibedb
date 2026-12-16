@@ -8,7 +8,7 @@ import (
 func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 	t.Run("metadata-only history sweep", func(t *testing.T) {
 		_, members, group := newTailSplitFixture(t, 4096)
-		user := members[1].Collection
+		user := members[1].Table
 		if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
 			t.Fatalf("seed rows: %v", err)
 		}
@@ -64,7 +64,7 @@ func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
 
 	t.Run("fold keeps reader history in later admission", func(t *testing.T) {
 		_, members, group := newTailSplitFixture(t, 4096)
-		user := members[1].Collection
+		user := members[1].Table
 		if err := writeTailSplitRows(group, members[1:], "user", 0); err != nil {
 			t.Fatalf("seed rows: %v", err)
 		}

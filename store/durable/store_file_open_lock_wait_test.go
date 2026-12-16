@@ -62,7 +62,7 @@ func TestFileOpenWriterLockWaitPreservesRecoveryAndClearsPolicy(t *testing.T) {
 	defer cancel()
 	options.OpenWriterLockContext, options.OpenWriterLockDeadline = ctx, time.Now().Add(time.Second)
 	type result struct {
-		collection *Collection
+		collection *Table
 		err        error
 	}
 	done := make(chan result, 1)
@@ -84,7 +84,7 @@ func TestFileOpenWriterLockWaitPreservesRecoveryAndClearsPolicy(t *testing.T) {
 	}
 	defer got.collection.Close()
 	if got.collection.options.OpenWriterLockContext != nil || !got.collection.options.OpenWriterLockDeadline.IsZero() {
-		t.Fatal("runtime opening policy retained by collection")
+		t.Fatal("runtime opening policy retained by table")
 	}
 	cancel()
 	assertPrimaryRaw(t, got.collection, "key", []byte(`{"value":7}`), true)
@@ -100,12 +100,12 @@ func TestCheckpointGroupWriterLockWaitDefersReplayUntilEveryMemberAdmitted(t *te
 		t.Fatal(err)
 	}
 	checkpointGroupPut(t, group, 2, members, "not-certified")
-	if group.CheckpointAppliedIndex() != 1 || members[0].Collection.journal.Cursor() == 0 {
+	if group.CheckpointAppliedIndex() != 1 || members[0].Table.journal.Cursor() == 0 {
 		t.Fatal("fixture lacks a certified cut followed by an uncertified journal suffix")
 	}
 	copyDir := copyCheckpointGroupDirectory(t, dir)
 	names := []string{"system", "user"}
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	before := make(map[string][]byte)
 	options := txnTestOptions()
 	options.OpenWriterLockContext = context.Background()
@@ -117,7 +117,7 @@ func TestCheckpointGroupWriterLockWaitDefersReplayUntilEveryMemberAdmitted(t *te
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = file.Close() })
-		requests[i] = TransactionCollectionOpen{File: file, Options: options}
+		requests[i] = TransactionTableOpen{File: file, Options: options}
 		for _, candidate := range []string{path, path + ".rjournal"} {
 			raw, err := os.ReadFile(candidate)
 			if err != nil {
@@ -135,7 +135,7 @@ func TestCheckpointGroupWriterLockWaitDefersReplayUntilEveryMemberAdmitted(t *te
 		t.Fatal(err)
 	}
 	defer unix.Flock(int(owner.Fd()), unix.LOCK_UN)
-	collections, log, reopened, err := OpenCollectionsWithCheckpointGroup(copyDir, TxnLogOptions{}, requests, names, CheckpointGroupOptions{CheckpointEvery: 8})
+	collections, log, reopened, err := OpenTablesWithCheckpointGroup(copyDir, TxnLogOptions{}, requests, names, CheckpointGroupOptions{CheckpointEvery: 8})
 	if !errors.Is(err, context.DeadlineExceeded) || collections != nil || log != nil || reopened != nil {
 		t.Fatalf("member lock refusal leaked recovery handles: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestCheckpointGroupWriterLockWaitDefersReplayUntilEveryMemberAdmitted(t *te
 	if err := unix.Flock(int(owner.Fd()), unix.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	collections, log, reopened, err = OpenCollectionsWithCheckpointGroup(copyDir, TxnLogOptions{}, requests, names, CheckpointGroupOptions{CheckpointEvery: 8})
+	collections, log, reopened, err = OpenTablesWithCheckpointGroup(copyDir, TxnLogOptions{}, requests, names, CheckpointGroupOptions{CheckpointEvery: 8})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ func testFileCatalogOptions(t testing.TB) Options {
 		t.Fatal(err)
 	}
 	options := testFileStoreOptions()
-	options.Collection = store.Options{
+	options.Table = store.Options{
 		ChunkDocuments: 8,
 		IndexOptions:   document.IndexOptions{MaxDepth: 17},
 		Schema:         schema,
@@ -124,12 +124,12 @@ func TestFileStoreExactCatalogZeroOptionReopenAndRootPreservation(
 	if reopened.options.MaxKeyBytes != options.MaxKeyBytes ||
 		reopened.options.InlineValueBytes != options.InlineValueBytes ||
 		reopened.options.MaxDocumentBytes != options.MaxDocumentBytes ||
-		reopened.options.Collection.IndexOptions.MaxDepth !=
-			options.Collection.IndexOptions.MaxDepth ||
-		reopened.options.Collection.Schema == nil ||
+		reopened.options.Table.IndexOptions.MaxDepth !=
+			options.Table.IndexOptions.MaxDepth ||
+		reopened.options.Table.Schema == nil ||
 		!reflect.DeepEqual(
-			reopened.options.Collection.Schema.Definition(),
-			options.Collection.Schema.Definition(),
+			reopened.options.Table.Schema.Definition(),
+			options.Table.Schema.Definition(),
 		) ||
 		!reflect.DeepEqual(reopened.options.Indexes, options.Indexes) ||
 		len(reopened.options.indexes) != 1 ||
@@ -314,7 +314,7 @@ func TestCreateFromPrimaryPreservesMaterializationAssertion(t *testing.T) {
 	options.MaterializationDamageGranule =
 		storeio.MaterializationJournalMinSectorSize
 	if _, err := CreateFromPrimary(
-		seedPrimaryCollection(t), file, options,
+		seedPrimaryTable(t), file, options,
 	); err != nil {
 		t.Fatal(err)
 	}

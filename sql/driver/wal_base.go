@@ -22,7 +22,7 @@ var walBasePreparationDomain = []byte("vibedb/sql/wal-base-preparation/fixed\x00
 // WALBaseCaptureOptions controls only caller-owned bounded scan workspace.
 // Artifact framing is fixed by CaptureWALBase and has no alternate grammar.
 // Workspace is required. The system, every dense relation, and capture
-// collection's frozen key and document limits are validated before sealing,
+// table's frozen key and document limits are validated before sealing,
 // then its capacity must cover their shared fixed aggregate chunk target.
 // Exceptional rows stream directly from borrowed engine bytes.
 // Storage checkpointing and raw overflow-row traversal use separate bounded
@@ -588,7 +588,7 @@ func bindWALBasePreparation(
 	return result
 }
 
-func equalWALBaseCollection(raw []byte, name string) bool {
+func equalWALBaseTable(raw []byte, name string) bool {
 	if len(raw) != len(name) {
 		return false
 	}
@@ -655,7 +655,7 @@ func equalWALBaseManifestShape(
 	base ReplicatedShardStoreIdentity,
 ) bool {
 	if base.RelationCount == 0 || len(base.Relations) != int(base.RelationCount) ||
-		!equalWALBaseCollection(manifest.UserCollection, base.UserTable) {
+		!equalWALBaseTable(manifest.UserTable, base.UserTable) {
 		return false
 	}
 	if base.RelationCount == 1 {
@@ -680,7 +680,7 @@ func equalWALBaseManifestShape(
 		}
 		if artifact.Relation != replication.RelationID(stored.Relation) ||
 			artifact.Kind != kind ||
-			!equalWALBaseCollection(artifact.Collection, stored.Table) {
+			!equalWALBaseTable(artifact.Table, stored.Table) {
 			return false
 		}
 	}

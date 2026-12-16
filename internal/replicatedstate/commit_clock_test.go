@@ -114,7 +114,7 @@ func TestMachineCommitClockRuleForEveryEntryKind(t *testing.T) {
 	// The clock is durable state: a reopen publishes the same value.
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
 	)
 	if err != nil {
 		t.Fatal(err)

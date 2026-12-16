@@ -137,7 +137,7 @@ func TestBestRangeIndexSelectivityAware(t *testing.T) {
 func TestAndCandidatesSelectivityOrderAndShortCircuitHeap(t *testing.T) {
 	const totalRows = 4096
 
-	buildCollection := func() (*store.Collection, *store.Segment, planner.TableStatistic) {
+	buildTable := func() (*store.Table, *store.Segment, planner.TableStatistic) {
 		t.Helper()
 		col, err := store.New(store.Options{ChunkDocuments: 64, ShapeTapes: true})
 		if err != nil {
@@ -358,7 +358,7 @@ func TestAndCandidatesSelectivityOrderAndShortCircuitHeap(t *testing.T) {
 	})
 
 	t.Run("non_unique_with_table_stats_and_mcv_skew", func(t *testing.T) {
-		col, seg, stats := buildCollection()
+		col, seg, stats := buildTable()
 		snap, _ := col.Snapshot()
 
 		// Both indexes are non-unique; TableStats drives ordering to idx_z_user_id first.
@@ -420,7 +420,7 @@ func TestAndCandidatesSelectivityOrderAndShortCircuitHeap(t *testing.T) {
 	})
 
 	t.Run("exact_count_and_not_never_short_circuit_non_empty", func(t *testing.T) {
-		col, _, stats := buildCollection()
+		col, _, stats := buildTable()
 		snap, _ := col.Snapshot()
 
 		// Direct indexed COUNT(*) uses requireExact=true -> must NOT skip status='inactive'

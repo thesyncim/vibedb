@@ -7,8 +7,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
 // The recovery journal serves two buffered-visible contracts without changing
@@ -58,13 +58,13 @@ func recoveryJournalAcknowledgementFailure(cause error) error {
 // poisonJournal records a terminal journal failure and rolls the reader view
 // to the committer's poison rules, then returns the sticky error. It is
 // idempotent: the first failure wins so later callers report the original
-// cause. It requires no collection lock: the failure box is a first-wins
+// cause. It requires no table lock: the failure box is a first-wins
 // CompareAndSwap, and poisonPersistence serializes against every publication
 // under snapshotGate and visibilityMu on its own. That is what lets the
 // group-commit leader poison from journalGroupAwait after releasing the writer
 // (its sync deliberately runs outside c.writer), while the deposit and
 // before-publish paths call it with the writer held.
-func (c *Collection) poisonJournal(cause error) error {
+func (c *Table) poisonJournal(cause error) error {
 	if cause == nil {
 		return nil
 	}
@@ -88,7 +88,7 @@ func (c *Collection) poisonJournal(cause error) error {
 // checksummed body reached the page cache because sector padding is not part of
 // the authenticated record. Append and following-sync failures are therefore
 // both outcome-unknown. Recycle failures are also treated as unknown by their
-// TxnLog/collection lifecycle callers because the alternate header may have
+// TxnLog/table lifecycle callers because the alternate header may have
 // published despite the error.
 func journalCommitOutcomeUnknown(cause error) error {
 	if cause == nil {
@@ -100,15 +100,15 @@ func journalCommitOutcomeUnknown(cause error) error {
 	return cause
 }
 
-func (c *Collection) poisonJournalCommitOutcomeUnknown(cause error) error {
+func (c *Table) poisonJournalCommitOutcomeUnknown(cause error) error {
 	return c.poisonJournal(journalCommitOutcomeUnknown(cause))
 }
 
 // poisonJournalCommitOutcomeUnknownForFence returns both diagnostic channels
-// needed by group commit. sticky is the collection-wide first poison. fence is
+// needed by group commit. sticky is the table-wide first poison. fence is
 // always this failed sync's independently classified error, even when an
 // earlier concurrent append failure won the sticky CompareAndSwap.
-func (c *Collection) poisonJournalCommitOutcomeUnknownForFence(
+func (c *Table) poisonJournalCommitOutcomeUnknownForFence(
 	cause error,
 ) (sticky, fence error) {
 	classified := journalCommitOutcomeUnknown(cause)
@@ -124,12 +124,12 @@ func (c *Collection) poisonJournalCommitOutcomeUnknownForFence(
 // honor direct Store page I/O.
 var ErrStoreDirectIOUnsupported = storeio.ErrDirectIOUnsupported
 
-// ErrCollectionInDoubt reports that a standalone open found an uncovered
+// ErrTableInDoubt reports that a standalone open found an uncovered
 // kind-4 conditional batch in the live journal window. The file participates
 // in a database transaction and must be opened through its database directory;
-// once the collection checkpoints past the record the refusal clears.
-var ErrCollectionInDoubt = errors.New(
-	"vibedb: collection holds an undecided database transaction; open its database directory",
+// once the table checkpoints past the record the refusal clears.
+var ErrTableInDoubt = errors.New(
+	"vibedb: table holds an undecided database transaction; open its database directory",
 )
 
 // ErrConditionalPrepareUnsupportedJournal reports a defensive refusal when
@@ -146,14 +146,14 @@ var ErrTransactionMarkerEpochMismatch = errors.New(
 	"vibedb: conditional journal record epoch disagrees with the decision log",
 )
 
-// ErrTransactionCollectionBinding reports a committed decision whose marker
+// ErrTransactionTableBinding reports a committed decision whose marker
 // or target tuple does not exactly bind the conditional record recovered.
-var ErrTransactionCollectionBinding = errors.New(
+var ErrTransactionTableBinding = errors.New(
 	"vibedb: transaction decision participant binding mismatch",
 )
 
 // recoveryJournalFaultHook, when non-nil, is invoked with each journal this
-// collection creates or opens. The exhaustive store-level crash sweep sets it to
+// table creates or opens. The exhaustive store-level crash sweep sets it to
 // install a FaultJournal over the journal's raw writes; production leaves it nil.
 var recoveryJournalFaultHook func(*storeio.RecoveryJournal)
 
@@ -181,26 +181,26 @@ var (
 	// seam. It runs after one decoded batch entry has been applied but before the
 	// next entry. Production leaves it nil.
 	recoveryJournalReplayBatchEntryHook func(
-		*Collection, storeio.RecoveryRecord, int,
+		*Table, storeio.RecoveryRecord, int,
 	) error
 )
 
-// journalEnabled reports whether this collection has an open recovery journal.
+// journalEnabled reports whether this table has an open recovery journal.
 // RecoveryJournal selects per-mutation durable acknowledgement. Ordinary
 // buffered-visible stores mint this sibling only on their first valid mutation;
 // their immutable/create-from-bulk footprint is therefore just the primary
 // file. The synchronous lane is journal-backed unconditionally. A synchronous
 // store whose root names no journal (created async-visible, reopened sync) has
 // none and stays on the committer fence (chainFenceSync).
-func (c *Collection) journalEnabled() bool {
+func (c *Table) journalEnabled() bool {
 	return c != nil && c.journal != nil
 }
 
-// journalConfigured reports whether a newly created buffered collection needs
+// journalConfigured reports whether a newly created buffered table needs
 // the recovery-journal sibling immediately. Ordinary buffered-visible stores
 // defer it until their first valid mutation; explicit per-mutation recovery
 // cannot defer because Put/Update acknowledge through the journal itself.
-func (c *Collection) journalConfigured() bool {
+func (c *Table) journalConfigured() bool {
 	return c.options.Durability == DurabilityBufferedVisible &&
 		c.options.RecoveryJournal
 }
@@ -210,7 +210,7 @@ func (c *Collection) journalConfigured() bool {
 // no longer selects this path: a mutated ordinary buffered-visible store also
 // has one, but keeps mutation acknowledgements volatile and writes it only from
 // Flush after a physical root has named the lazy identity.
-func (c *Collection) bufferedJournalAckLane() bool {
+func (c *Table) bufferedJournalAckLane() bool {
 	return c.buffered() && c.options.RecoveryJournal &&
 		c.journalEnabled()
 }
@@ -218,7 +218,7 @@ func (c *Collection) bufferedJournalAckLane() bool {
 // bufferedJournalDeltaLane is the ordinary buffered-visible checkpoint lane.
 // It never runs during recovery replay: Open must physically fold and recycle
 // the records it is currently consuming.
-func (c *Collection) bufferedJournalDeltaLane() bool {
+func (c *Table) bufferedJournalDeltaLane() bool {
 	if !c.buffered() || c.options.RecoveryJournal ||
 		!c.journalEnabled() || c.journalReplaying {
 		return false
@@ -234,7 +234,7 @@ func (c *Collection) bufferedJournalDeltaLane() bool {
 // bufferedJournalDeltaLane remains false until a foreground physical checkpoint
 // publishes it. This unpublished state is deliberate: a crash may leave an
 // ignored orphan sibling, but can never make recovery depend on an unrooted log.
-func (c *Collection) ensureOrdinaryBufferedRecoveryJournalLocked() error {
+func (c *Table) ensureOrdinaryBufferedRecoveryJournalLocked() error {
 	if !c.buffered() || c.options.RecoveryJournal || c.journalEnabled() {
 		return nil
 	}
@@ -277,7 +277,7 @@ func (c *Collection) ensureOrdinaryBufferedRecoveryJournalLocked() error {
 // outside the shared section preserves the concurrent fast path for that first
 // mutation while still publishing the journal pointer under writer's memory
 // ordering.
-func (c *Collection) ensureOrdinaryBufferedRecoveryJournal() error {
+func (c *Table) ensureOrdinaryBufferedRecoveryJournal() error {
 	if c.journalReady.Load() {
 		return nil
 	}
@@ -295,7 +295,7 @@ func (c *Collection) ensureOrdinaryBufferedRecoveryJournal() error {
 // journalDeltaDesc is a pointer-free descriptor for one overlay publication
 // referencing primaryUnifiedOverlay.arena. Retaining []journalDeltaDesc instead
 // of []storeio.RecoveryBatchEntry eliminates 65,536 permanently pinned GC
-// pointers per ordinary buffered-visible collection.
+// pointers per ordinary buffered-visible table.
 type journalDeltaDesc struct {
 	keyOff uint32
 	keyLen uint32
@@ -306,7 +306,7 @@ type journalDeltaDesc struct {
 
 // journalDeltaStackBatchCap is the stack-allocated RecoveryBatchEntry window
 // used to reconstruct slices transiently during delta journal flushes without
-// retaining pointer-bearing scratch on Collection.
+// retaining pointer-bearing scratch on Table.
 const journalDeltaStackBatchCap = 128
 
 // newBufferedJournalDeltaDescScratch retains the complete pointer-free framing
@@ -360,7 +360,7 @@ func bufferedJournalDeltaEntryScratchEnabled(
 // through RecoveryJournalPath so a caller that publishes a store file by renaming
 // it (a SQL table's atomic temp-to-final publish, say) can relocate the journal
 // with it; leaving the journal behind makes a journaled root unopenable.
-const recoveryJournalSuffix = collectionname.JournalSuffix
+const recoveryJournalSuffix = tablename.JournalSuffix
 
 // RecoveryJournalPath returns the recovery-journal sibling path for a store file
 // at storePath. Synchronous stores, explicit RecoveryJournal stores, and mutated
@@ -372,7 +372,7 @@ func RecoveryJournalPath(storePath string) string {
 }
 
 // journalSiblingPath returns the store file's paired journal path.
-func (c *Collection) journalSiblingPath() (string, error) {
+func (c *Table) journalSiblingPath() (string, error) {
 	name := c.file.Name()
 	if name == "" {
 		return "", fmt.Errorf("vibedb: recovery journal requires a named store file")
@@ -437,7 +437,7 @@ func recoveryJournalCapacityBytesFor(
 // store will write one; the sync lane grows its crash-safe preallocation before
 // the first such record reaches the point of no return. Buffered per-mutation
 // group commit retains its construction-time worst-document reservation because
-// its journal Sync may run outside the collection writer while later records
+// its journal Sync may run outside the table writer while later records
 // are admitted.
 func recoveryJournalInitialDocumentBytes(
 	durability DurabilityMode,
@@ -455,7 +455,7 @@ func recoveryJournalInitialDocumentBytes(
 // bounded replay and fold cadence instead of letting small records expand the
 // journal to its cap. Sealed journals reject growth themselves. The caller holds
 // writer and has not reached the mutation's point of no return.
-func (c *Collection) growJournalForRecordLocked(recordBytes int) error {
+func (c *Table) growJournalForRecordLocked(recordBytes int) error {
 	if !c.syncJournalLane() && !c.bufferedJournalAckLane() || recordBytes <= 0 ||
 		uint64(recordBytes) <= c.journal.MaxCapacity() {
 		return nil
@@ -483,10 +483,10 @@ func (c *Collection) growJournalForRecordLocked(recordBytes int) error {
 	return c.journal.GrowCapacity(minimum, c.journalPowerSafe)
 }
 
-// nominalRecoveryJournalCapacityLocked computes the collection's steady-state
+// nominalRecoveryJournalCapacityLocked computes the table's steady-state
 // preallocated journal capacity. Temporary outlier growth above this size is
 // shrunk back on clean checkpoint/recycle.
-func (c *Collection) nominalRecoveryJournalCapacityLocked() uint64 {
+func (c *Table) nominalRecoveryJournalCapacityLocked() uint64 {
 	if c == nil || c.journal == nil {
 		return 0
 	}
@@ -514,7 +514,7 @@ func (c *Collection) nominalRecoveryJournalCapacityLocked() uint64 {
 // shrinkRecoveryJournalIfGrownLocked truncates an empty, non-sealed journal
 // back to its nominal initial capacity after a clean checkpoint/recycle folds
 // an outlier record that previously required GrowCapacity.
-func (c *Collection) shrinkRecoveryJournalIfGrownLocked() error {
+func (c *Table) shrinkRecoveryJournalIfGrownLocked() error {
 	if c == nil || !c.journalEnabled() || c.journalReplaying ||
 		c.journal.Cursor() != 0 {
 		return nil
@@ -620,8 +620,8 @@ func createSiblingRecoveryJournal(
 // openRecoveryJournalLocked opens and pairs the sibling journal named by a
 // recovered root. A referenced-but-absent journal fails closed: the store may
 // have acknowledged mutations only the journal records. The caller must hold the
-// writer and must not yet have made the collection reachable.
-func (c *Collection) openRecoveryJournalLocked(
+// writer and must not yet have made the table reachable.
+func (c *Table) openRecoveryJournalLocked(
 	journalID [16]byte, rootGeneration uint64,
 ) error {
 	path, err := c.journalSiblingPath()
@@ -701,8 +701,8 @@ func recoveryJournalDeltaReplayStart(
 }
 
 // recoveryJournalDecisionResolver answers whether a kind-4 conditional batch
-// should apply. Database recovery constructs it per collection, closing over that
-// collection's (StoreID, JournalID) so a decision commits the record only when
+// should apply. Database recovery constructs it per table, closing over that
+// table's (StoreID, JournalID) so a decision commits the record only when
 // its target list names them. A nil resolver is standalone open.
 type recoveryJournalDecisionResolver func(
 	markerID [16]byte, epoch, txnID, preparedGeneration uint64,
@@ -720,7 +720,7 @@ type recoveryConditionalOutcomeIdentity struct {
 // leaves it nil so standalone Open keeps nil-resolver semantics. Tests that
 // need Open-driven resolved replay install a hook; database recovery threads the real
 // resolver through replayRecoveryJournalResolvedLocked without this seam.
-var recoveryJournalReplayResolverHook func(*Collection) (
+var recoveryJournalReplayResolverHook func(*Table) (
 	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
 )
 
@@ -732,9 +732,9 @@ var recoveryJournalReplayResolverHook func(*Collection) (
 // redundant work that the immediately-following recycle discards anyway.
 //
 // Standalone opens pass a nil resolver: any retained kind-4 fails closed with
-// ErrCollectionInDoubt. Database opens call
+// ErrTableInDoubt. Database opens call
 // replayRecoveryJournalResolvedLocked with a target-binding resolver.
-func (c *Collection) replayRecoveryJournalLocked(rootGeneration uint64) error {
+func (c *Table) replayRecoveryJournalLocked(rootGeneration uint64) error {
 	if hook := recoveryJournalReplayResolverHook; hook != nil {
 		resolve, epoch := hook(c)
 		return c.replayRecoveryJournalResolvedLocked(rootGeneration, resolve, epoch)
@@ -743,10 +743,10 @@ func (c *Collection) replayRecoveryJournalLocked(rootGeneration uint64) error {
 }
 
 // preflightRecoveryJournalResolved validates every decision and the resulting
-// atomic-generation simulation without mutating collection state. It is the
+// atomic-generation simulation without mutating table state. It is the
 // catalog phase-one primitive; phase two repeats the bounded scan and consumes
 // the frozen, durable decision state only after every member passes.
-func (c *Collection) preflightRecoveryJournalResolved(
+func (c *Table) preflightRecoveryJournalResolved(
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
 ) error {
@@ -756,14 +756,14 @@ func (c *Collection) preflightRecoveryJournalResolved(
 // preflightRecoveryJournalCertifiedPrefix is the checkpoint-group variant.
 // Unlike ordinary transaction recovery, an aborted prepare still consumes its
 // physical prepare generation; all aborts must form one terminal suffix.
-func (c *Collection) preflightRecoveryJournalCertifiedPrefix(
+func (c *Table) preflightRecoveryJournalCertifiedPrefix(
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
 ) error {
 	return c.preflightRecoveryJournalResolvedPolicy(resolve, markerEpoch, true)
 }
 
-func (c *Collection) preflightRecoveryJournalResolvedPolicy(
+func (c *Table) preflightRecoveryJournalResolvedPolicy(
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
 	certifiedPrefix bool,
@@ -802,7 +802,7 @@ func (c *Collection) preflightRecoveryJournalResolvedPolicy(
 			return nil
 		}
 		if resolve == nil {
-			return ErrCollectionInDoubt
+			return ErrTableInDoubt
 		}
 		if rec.Conditional.MarkerEpoch != markerEpoch {
 			return fmt.Errorf(
@@ -843,7 +843,7 @@ func (c *Collection) preflightRecoveryJournalResolvedPolicy(
 // MarkerEpoch disagrees in either direction fails closed. The resolver is
 // consulted for every retained kind-4 record, including one the selected root
 // appears to cover. Resolver errors propagate unwrapped.
-func (c *Collection) replayRecoveryJournalResolvedLocked(
+func (c *Table) replayRecoveryJournalResolvedLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
@@ -853,7 +853,7 @@ func (c *Collection) replayRecoveryJournalResolvedLocked(
 	)
 }
 
-func (c *Collection) replayRecoveryJournalCertifiedPrefixLocked(
+func (c *Table) replayRecoveryJournalCertifiedPrefixLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
@@ -863,7 +863,7 @@ func (c *Collection) replayRecoveryJournalCertifiedPrefixLocked(
 	)
 }
 
-func (c *Collection) replayRecoveryJournalResolvedPolicyLocked(
+func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
 	markerEpoch uint64,
@@ -872,7 +872,7 @@ func (c *Collection) replayRecoveryJournalResolvedPolicyLocked(
 	c.journalReplaying = true
 	defer func() { c.journalReplaying = false }()
 	// OpenRecoveryJournal has just validated the complete live region and
-	// derived this cursor before the collection becomes reachable. Avoid a
+	// derived this cursor before the table becomes reachable. Avoid a
 	// second capacity-sized read when that authoritative scan found no record.
 	if c.journal.Cursor() == 0 {
 		if c.journal.BaseGeneration() < rootGeneration {
@@ -893,7 +893,7 @@ func (c *Collection) replayRecoveryJournalResolvedPolicyLocked(
 	// its prepared generation, so a following record may reuse it; a committed
 	// conditional does consume it. This preflight prevents discovering an
 	// impossible same-generation commit only after private replay has mutated or
-	// pressure-checkpointed the collection.
+	// pressure-checkpointed the table.
 	if err := c.journal.Replay(replayAfter, func(rec storeio.RecoveryRecord) error {
 		if rec.Kind == storeio.RecoveryRecordKindDeltaBatch {
 			if certifiedPrefix {
@@ -923,7 +923,7 @@ func (c *Collection) replayRecoveryJournalResolvedPolicyLocked(
 			return nil
 		}
 		if resolve == nil {
-			return ErrCollectionInDoubt
+			return ErrTableInDoubt
 		}
 		if rec.Conditional.MarkerEpoch != markerEpoch {
 			return fmt.Errorf(
@@ -1266,7 +1266,7 @@ func (c *Collection) replayRecoveryJournalResolvedPolicyLocked(
 	return c.punchNewPhysicalGenerationLocked(physicalGeneration)
 }
 
-func (c *Collection) atomicRecoveryBatchFitsUpdate(
+func (c *Table) atomicRecoveryBatchFitsUpdate(
 	rec storeio.RecoveryRecord,
 ) bool {
 	if len(rec.Entries) > c.options.MaxBatchDocuments {
@@ -1288,7 +1288,7 @@ func (c *Collection) atomicRecoveryBatchFitsUpdate(
 // generation inside the checkpoint's root publication. It is a no-op when no
 // journal is configured. The caller holds the writer and has already made the
 // checkpointed generation durable.
-func (c *Collection) recycleRecoveryJournalLocked(baseGeneration uint64) error {
+func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	if c.journalReplaying {
 		// A checkpoint forced mid-replay (staging pressure from the replayed
 		// mutations) must leave the journal intact: records past the replay
@@ -1317,7 +1317,7 @@ func (c *Collection) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	)
 }
 
-func (c *Collection) recycleRecoveryJournalResolvedLocked(
+func (c *Table) recycleRecoveryJournalResolvedLocked(
 	baseGeneration uint64, resolve storeio.RecoveryConditionalResolver,
 ) error {
 	if !c.journalEnabled() || baseGeneration == 0 {
@@ -1334,7 +1334,7 @@ func (c *Collection) recycleRecoveryJournalResolvedLocked(
 	)
 }
 
-func (c *Collection) recycleRecoveryJournalCertifiedPrefixLocked(
+func (c *Table) recycleRecoveryJournalCertifiedPrefixLocked(
 	baseGeneration uint64, resolve storeio.RecoveryConditionalResolver,
 ) error {
 	if !c.journalEnabled() || baseGeneration == 0 {
@@ -1351,7 +1351,7 @@ func (c *Collection) recycleRecoveryJournalCertifiedPrefixLocked(
 	)
 }
 
-func (c *Collection) finishRecoveryJournalRecycleLocked(
+func (c *Table) finishRecoveryJournalRecycleLocked(
 	baseGeneration uint64, recycleErr error,
 ) error {
 	if recycleErr != nil {
@@ -1385,7 +1385,7 @@ func (c *Collection) finishRecoveryJournalRecycleLocked(
 // entries fits before prepare appends. Capacity shortfalls take the ordinary
 // pressure-checkpoint path and are not persistence poisons. A bypassed sync
 // lane appends no conditional record either, so it needs no room.
-func (c *Collection) ensurePrimaryBatchConditionalJournalRoom(
+func (c *Table) ensurePrimaryBatchConditionalJournalRoom(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
 	if c.journalReplaying || !c.journalEnabled() || c.journalBypassed() {
@@ -1449,8 +1449,8 @@ func (c *Collection) ensurePrimaryBatchConditionalJournalRoom(
 
 // journalHoldsConditional reports whether the journal's live window still holds
 // any kind-4 record for markerID at epoch. The caller must hold the writer.
-// Used by decision-log recycle legality and collection-retirement barriers.
-func (c *Collection) journalHoldsConditional(
+// Used by decision-log recycle legality and table-retirement barriers.
+func (c *Table) journalHoldsConditional(
 	markerID [16]byte, epoch uint64,
 ) (bool, error) {
 	if !c.journalEnabled() || c.journal.Cursor() == 0 {
@@ -1474,7 +1474,7 @@ func (c *Collection) journalHoldsConditional(
 // resolver; keeping the proof on the already-open journal also covers opaque
 // caller-owned filenames that a conservative directory namespace scan must
 // deliberately ignore.
-func (c *Collection) journalHoldsAnyConditional() (bool, error) {
+func (c *Table) journalHoldsAnyConditional() (bool, error) {
 	if !c.journalEnabled() || c.journal.Cursor() == 0 {
 		return false, nil
 	}
@@ -1490,9 +1490,9 @@ func (c *Collection) journalHoldsAnyConditional() (bool, error) {
 
 // checkpointPastConditionalsLocked performs one bounded foreground checkpoint
 // plus recycle that folds the live window past every conditional record. Used
-// by the collection-retirement barrier and laggard folding under decision-log
+// by the table-retirement barrier and laggard folding under decision-log
 // region pressure. The caller holds the writer.
-func (c *Collection) checkpointPastConditionalsLocked(
+func (c *Table) checkpointPastConditionalsLocked(
 	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
 ) error {
 	if failure := c.PersistenceError(); failure != nil {
@@ -1511,7 +1511,7 @@ func (c *Collection) checkpointPastConditionalsLocked(
 			header storeio.RecoveryConditionalHeader, generation uint64,
 		) (bool, error) {
 			if resolve == nil {
-				return false, ErrCollectionInDoubt
+				return false, ErrTableInDoubt
 			}
 			return resolve(
 				header.MarkerID, header.MarkerEpoch, header.TxnID, generation,
@@ -1528,7 +1528,7 @@ func (c *Collection) checkpointPastConditionalsLocked(
 // The authenticated certificate commits one prefix and aborts every later
 // prepare. Aborted physical generations are validated and discarded without
 // requiring the durable root to cover them.
-func (c *Collection) checkpointPastCertifiedPrefixConditionalsLocked(
+func (c *Table) checkpointPastCertifiedPrefixConditionalsLocked(
 	resolve recoveryJournalDecisionResolver, markerEpoch uint64,
 ) error {
 	if failure := c.PersistenceError(); failure != nil {
@@ -1547,7 +1547,7 @@ func (c *Collection) checkpointPastCertifiedPrefixConditionalsLocked(
 			header storeio.RecoveryConditionalHeader, generation uint64,
 		) (bool, error) {
 			if resolve == nil {
-				return false, ErrCollectionInDoubt
+				return false, ErrTableInDoubt
 			}
 			return resolve(
 				header.MarkerID, header.MarkerEpoch, header.TxnID, generation,
@@ -1577,7 +1577,7 @@ func (c *Collection) checkpointPastCertifiedPrefixConditionalsLocked(
 // has already published the mutation's state. A returned ticket of zero means
 // "already durable, do not wait"; any device append error poisons
 // die-don't-retry and fails every waiter parked on the shared fence.
-func (c *Collection) journalDepositLocked(
+func (c *Table) journalDepositLocked(
 	kind uint16, generation uint64, key, value []byte,
 ) (uint64, error) {
 	if !c.bufferedJournalAckLane() || c.journalReplaying {
@@ -1628,7 +1628,7 @@ func (c *Collection) journalDepositLocked(
 // journal lane, poisoning die-don't-retry with nothing published. Append and
 // Sync failures both have unknown commit outcome because a complete
 // checksummed body may replay after reopen even when the padded write failed.
-func (c *Collection) journalBeforePublishLocked(
+func (c *Table) journalBeforePublishLocked(
 	deleting bool, generation uint64, key, value []byte,
 ) error {
 	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
@@ -1672,7 +1672,7 @@ func (c *Collection) journalBeforePublishLocked(
 // the checksummed body and replay it atomically. It is a no-op for buffered-
 // visible (which journals its batch after publishing), during replay, and while
 // the lane is bypassed (journalBypassed).
-func (c *Collection) journalBatchBeforePublishLocked(
+func (c *Table) journalBatchBeforePublishLocked(
 	generation uint64, entries []storeio.RecoveryBatchEntry,
 ) error {
 	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
@@ -1710,7 +1710,7 @@ func (c *Collection) journalBatchBeforePublishLocked(
 // recycles, after which the batch is durable without its own record (zero ticket
 // returned). The caller holds the writer and has already published the batch's
 // state.
-func (c *Collection) journalBatchDepositLocked(
+func (c *Table) journalBatchDepositLocked(
 	generation uint64, entries []storeio.RecoveryBatchEntry,
 ) (uint64, error) {
 	if !c.bufferedJournalAckLane() || c.journalReplaying {
@@ -1743,7 +1743,7 @@ func (c *Collection) journalBatchDepositLocked(
 // point-of-no-return append nor the buffered lane's post-publish append can meet
 // a full journal mid-commit. It is a no-op when no journal is configured and
 // while the sync lane is bypassed, which appends no record to make room for.
-func (c *Collection) ensurePrimaryBatchJournalRoom(
+func (c *Table) ensurePrimaryBatchJournalRoom(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
 	if c.journalReplaying || c.journalBypassed() ||
@@ -1802,7 +1802,7 @@ func (c *Collection) ensurePrimaryBatchJournalRoom(
 // by primaryCheckpointBase and is already represented by complete journal
 // appends through coveredGeneration. An arbitrary structural/COW publication
 // must never borrow the overlay delta lane.
-func (c *Collection) bufferedJournalDeltaStagingCovered(
+func (c *Table) bufferedJournalDeltaStagingCovered(
 	coveredGeneration uint64,
 ) bool {
 	published := c.committer.PublishedGeneration()
@@ -1820,7 +1820,7 @@ func (c *Collection) bufferedJournalDeltaStagingCovered(
 // bufferedJournalDeltaStateEligible rejects every non-overlay source of a
 // visible generation. Exact-index resident deltas are deliberately allowed:
 // replaying the same ordered primary mutations rebuilds identical postings.
-func (c *Collection) bufferedJournalDeltaStateEligible(
+func (c *Table) bufferedJournalDeltaStateEligible(
 	coveredGeneration uint64,
 ) bool {
 	return c.bufferedJournalDeltaStagingCovered(coveredGeneration) &&
@@ -1845,7 +1845,7 @@ type preparedBufferedJournalDelta struct {
 	overflowEntries []storeio.RecoveryBatchEntry
 }
 
-func (c *Collection) prepareBufferedJournalDeltaLocked(
+func (c *Table) prepareBufferedJournalDeltaLocked(
 	after, target uint64,
 ) (
 	prepared preparedBufferedJournalDelta,
@@ -1906,7 +1906,7 @@ func (c *Collection) prepareBufferedJournalDeltaLocked(
 	}, plan, true, nil
 }
 
-func (c *Collection) appendPreparedBufferedJournalDeltaLocked(
+func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 	target uint64, prepared preparedBufferedJournalDelta,
 	plan storeio.RecoveryBatchPlan,
 ) (complete bool, err error) {
@@ -1933,7 +1933,7 @@ func (c *Collection) appendPreparedBufferedJournalDeltaLocked(
 	return true, nil
 }
 
-func (c *Collection) appendBufferedJournalDeltaLocked(
+func (c *Table) appendBufferedJournalDeltaLocked(
 	after, target uint64,
 ) (complete bool, err error) {
 	entries, plan, complete, prepareErr :=
@@ -1951,7 +1951,7 @@ func (c *Collection) appendBufferedJournalDeltaLocked(
 // syncs. A later explicit Flush fences this append plus any later suffix with
 // one Sync. Gaps, structural state, and journal capacity return handled=false
 // so the pressure caller takes the ordinary physical checkpoint instead.
-func (c *Collection) carryBufferedJournalDeltaBeforeFoldLocked() (
+func (c *Table) carryBufferedJournalDeltaBeforeFoldLocked() (
 	handled bool, err error,
 ) {
 	if !c.bufferedJournalDeltaLane() {
@@ -1998,7 +1998,7 @@ const (
 // published cut and retries the intact overlay when the next fold cannot acquire
 // frames. Reserving two made a wider but still resident-bounded dirty-leaf
 // window force every cheap Flush onto the physical path.
-func (c *Collection) bufferedJournalDeltaPhysicalDrainReason(
+func (c *Table) bufferedJournalDeltaPhysicalDrainReason(
 	pendingBytes int,
 ) bufferedJournalDeltaDrainReason {
 	if !c.bufferedJournalDeltaLane() {
@@ -2045,7 +2045,7 @@ func (c *Collection) bufferedJournalDeltaPhysicalDrainReason(
 
 // bufferedJournalDeltaPhysicalDrainNeeded is the boolean form used by callers
 // and tests that do not need to distinguish finite staging from journal room.
-func (c *Collection) bufferedJournalDeltaPhysicalDrainNeeded(
+func (c *Table) bufferedJournalDeltaPhysicalDrainNeeded(
 	pendingBytes int,
 ) bool {
 	return c.bufferedJournalDeltaPhysicalDrainReason(pendingBytes) != 0
@@ -2056,7 +2056,7 @@ func (c *Collection) bufferedJournalDeltaPhysicalDrainNeeded(
 // cannot remain journal-only. The caller restarts delta planning after success:
 // recycling may have advanced both journal watermarks when the older root
 // covered LiveEndGeneration, or retained them when a newer suffix still exists.
-func (c *Collection) drainBufferedJournalDeltaResourcesLocked(
+func (c *Table) drainBufferedJournalDeltaResourcesLocked(
 	reason bufferedJournalDeltaDrainReason, alreadyDrained bool,
 ) (bool, error) {
 	if reason != bufferedJournalDeltaDrainResource || alreadyDrained ||
@@ -2077,7 +2077,7 @@ func (c *Collection) drainBufferedJournalDeltaResourcesLocked(
 // those first, then retry the still-intact overlay. Recycling is generation
 // guarded, so the first drain cannot discard journal records newer than its
 // rooted cut.
-func (c *Collection) drainBufferedJournalDeltaPhysicalLocked(
+func (c *Table) drainBufferedJournalDeltaPhysicalLocked(
 	target uint64,
 ) error {
 	if c.cache.DirtyCapacityAvailable() < c.options.maxTransactionBytes ||
@@ -2105,7 +2105,7 @@ func (c *Collection) drainBufferedJournalDeltaPhysicalLocked(
 // and exact-index postings. Once a complete suffix has been appended, a failed
 // Sync is an unknown outcome: recovery may replay that suffix even though this
 // Flush could not acknowledge it.
-func (c *Collection) checkpointBufferedJournalDeltaLocked() (
+func (c *Table) checkpointBufferedJournalDeltaLocked() (
 	handled bool, err error,
 ) {
 	if !c.bufferedJournalDeltaLane() {
@@ -2227,7 +2227,7 @@ restart:
 // closeRecoveryJournalLocked closes the journal file. The final checkpoint on
 // Close already recycled it to the durable generation, so a reopen replays
 // nothing.
-func (c *Collection) closeRecoveryJournalLocked() error {
+func (c *Table) closeRecoveryJournalLocked() error {
 	if c.journal == nil {
 		return nil
 	}

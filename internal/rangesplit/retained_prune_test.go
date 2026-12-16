@@ -167,8 +167,8 @@ func TestRetainedPrunerResumesAcrossBothApplyCrashWindows(t *testing.T) {
 	cursor := pruner.Cursor()
 	rows, baseBytes, generation, digest, ok := cursor.RetainedProof()
 	if !ok || rows != 2 || generation == 0 || digest == ([sha256.Size]byte{}) ||
-		fixture.user.Collection.Len() != 2 {
-		t.Fatalf("cursor=%+v rows=%d generation=%d stored=%d", cursor, rows, generation, fixture.user.Collection.Len())
+		fixture.user.Table.Len() != 2 {
+		t.Fatalf("cursor=%+v rows=%d generation=%d stored=%d", cursor, rows, generation, fixture.user.Table.Len())
 	}
 	if reopened, err := newTestRetainedPruner(t, partitioner, certificate, persisted); err != nil ||
 		reopened.Cursor().Phase() != RetainedPruneComplete {
@@ -370,11 +370,11 @@ func TestRetainedPruneRequiresProofBoundCommandAfterOwnershipSeal(t *testing.T) 
 	ordinary := retainedMutationCommand(t, fixture, binding, 5, 2,
 		replication.Mutation{Kind: replication.MutationDelete, Key: key})
 	applyRetainedMutationResult(t, fixture, 7, ordinary, replicatedstate.ResultWrongShard)
-	if _, found, err := fixture.user.Collection.AppendRaw(nil, key); err != nil || !found {
+	if _, found, err := fixture.user.Table.AppendRaw(nil, key); err != nil || !found {
 		t.Fatalf("ordinary delete changed sealed-away row: found=%t err=%v", found, err)
 	}
 	applyRetainedMutation(t, fixture, 8, retainedPruneCommand(t, fixture, binding, 5, 3, batch, certificate))
-	if _, found, err := fixture.user.Collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := fixture.user.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("proof-bound prune retained sealed-away row: found=%t err=%v", found, err)
 	}
 }
@@ -564,7 +564,7 @@ func TestRetainedPrunerAdvancesRetainedWritesAndRejectsOutOfRangeWrites(t *testi
 	if advanceErr != nil || closeErr != nil || pruner.Cursor().SourceCut().Applied != 8 {
 		t.Fatalf("rejected out-of-range entry did not advance as a no-op: err=%v close=%v cursor=%+v", advanceErr, closeErr, pruner.Cursor())
 	}
-	if _, found, err := fixture.user.Collection.AppendRaw(nil, []byte("f-out-of-range")); err != nil || found {
+	if _, found, err := fixture.user.Table.AppendRaw(nil, []byte("f-out-of-range")); err != nil || found {
 		t.Fatalf("rejected out-of-range document persisted: found=%t err=%v", found, err)
 	}
 }
@@ -651,7 +651,7 @@ func newSealedRetainedPruneCut(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	child, err := database.CreateCollection("child", durable.Options{MaxBatchDocuments: 4})
+	child, err := database.CreateTable("child", durable.Options{MaxBatchDocuments: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

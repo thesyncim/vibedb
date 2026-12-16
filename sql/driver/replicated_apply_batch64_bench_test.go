@@ -333,16 +333,16 @@ func newReplicatedApplyBatch64Fixture(
 	core := database.connector.db
 	core.mu.RLock()
 	group := core.checkpointGroup
-	system := core.replicatedApplyCollection
-	capture := core.replicatedCaptureCollection
+	system := core.replicatedApplyTable
+	capture := core.replicatedCaptureTable
 	userTable := core.tables[identity.UserTable]
 	core.mu.RUnlock()
 	if group == nil || system == nil || capture != nil || userTable == nil || userTable.collection == nil {
 		b.Fatal("replicated apply did not create a checkpoint group with lazy capture")
 	}
-	if !group.Owns([]durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: system},
-		{Name: identity.UserTable, Collection: userTable.collection},
+	if !group.Owns([]durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: system},
+		{Name: identity.UserTable, Table: userTable.collection},
 	}) {
 		b.Fatal("replicated apply group does not own the system/user members")
 	}

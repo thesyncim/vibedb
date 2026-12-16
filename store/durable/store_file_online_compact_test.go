@@ -212,7 +212,7 @@ func TestCompactOnlineInstallsReopenableServingRoot(t *testing.T) {
 }
 
 func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t *testing.T) {
-	verifyAllRows := func(t *testing.T, coll *Collection, want map[string][]byte) {
+	verifyAllRows := func(t *testing.T, coll *Table, want map[string][]byte) {
 		t.Helper()
 		snap, err := coll.Snapshot()
 		if err != nil {
@@ -236,7 +236,7 @@ func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t 
 		}
 	}
 
-	snapshotMap := func(t *testing.T, coll *Collection) map[string][]byte {
+	snapshotMap := func(t *testing.T, coll *Table) map[string][]byte {
 		t.Helper()
 		snap, err := coll.Snapshot()
 		if err != nil {
@@ -835,7 +835,7 @@ func TestCompactOnlineDirtyLeafCatchupAvoidsStarvation(t *testing.T) {
 			byte('0' + (i/10)%10),
 			byte('0' + i%10),
 		}))
-		// Seed a 200-row catalog-rooted collection with leaf headroom so
+		// Seed a 200-row catalog-rooted table with leaf headroom so
 		// concurrent foreground mutations modify leaves without triggering a
 		// topology split.
 		v := []byte(`{"gen":1,"k":"` + string(k) + `","pad":"` + string(bytes.Repeat([]byte{byte('a' + i%26), byte('0' + (i/7)%10)}, 24)) + `"}`)

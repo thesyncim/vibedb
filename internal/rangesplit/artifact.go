@@ -237,7 +237,7 @@ func (p *Partitioner) WriteChildArtifacts(
 		}
 	}
 	if p.RelationCount() == 1 {
-		user, ok := snapshot.Collection(p.collection)
+		user, ok := snapshot.Table(p.collection)
 		if !ok || user == nil {
 			return ChildArtifactSet{}, ErrInvalidPartition
 		}

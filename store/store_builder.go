@@ -16,21 +16,21 @@ var (
 	// written exactly once into its final micro-page.
 	ErrDuplicateKey = errors.New("vibedb: duplicate Builder key")
 	// ErrBuilderClosed reports use after Build transferred the builder's
-	// immutable graph into a collection.
+	// immutable graph into a table.
 	ErrBuilderClosed = errors.New("vibedb: Builder is closed")
 )
 
-// Builder constructs a keyed collection without publishing and path-copying
+// Builder constructs a keyed table without publishing and path-copying
 // persistent metadata for every input row. It is the bulk-load complement to
-// Collection.Put: Append validates and copies one unique key/document into its final
+// Table.Put: Append validates and copies one unique key/document into its final
 // bounded micro-page, mutating only builder-owned key and chunk radix nodes;
 // Build freezes that graph and publishes it once.
 //
 // A builder belongs to one goroutine. Append errors leave all previously
 // appended rows intact and do not consume a key or slot. Build may be called
-// once; the returned collection has ordinary snapshot, mutation, and index
+// once; the returned table has ordinary snapshot, mutation, and index
 // semantics. Builder is intentionally not an update API: online changes belong
-// to Collection.Put.
+// to Table.Put.
 //
 // Use it for any load of more than a chunk's worth of rows. Put rebuilds its
 // whole chunk per write — that is what makes a published chunk immutable and a
@@ -45,7 +45,7 @@ var (
 // builder's Go-heap working set grows with the corpus and is at its largest at
 // the moment that block is allocated. Size a process for the load, not only for
 // the steady-state result, and see the package documentation for the distinction
-// between Go-heap high water and off-heap collection storage.
+// between Go-heap high water and off-heap table storage.
 type Builder struct {
 	options  Options
 	seed     maphash.Seed
@@ -342,12 +342,12 @@ func compactStoreBuilderShapes(docs *Segment) {
 
 // Build freezes the accumulated graph, compacts immutable keys and document
 // source/tapes into pointer-free owned blocks, and transfers them to a new
-// collection. Empty input produces an initialized empty collection. The builder closes
+// table. Empty input produces an initialized empty table. The builder closes
 // even when it is empty, preventing accidental aliasing through later Append
 // calls. Once key compaction succeeds, Build is terminal: any later index or
 // document-compaction failure releases all unpublished external blocks and a
 // subsequent call returns ErrBuilderClosed.
-func (b *Builder) Build() (*Collection, error) {
+func (b *Builder) Build() (*Table, error) {
 	return b.build(storeBuilderBuildSteps{
 		compactBaseKeys:  (*Builder).compactBaseKeys,
 		compactDocuments: (*Builder).compactDocuments,
@@ -362,7 +362,7 @@ type storeBuilderBuildSteps struct {
 	compactDocuments func(*Builder, *State) error
 }
 
-func (b *Builder) build(steps storeBuilderBuildSteps) (*Collection, error) {
+func (b *Builder) build(steps storeBuilderBuildSteps) (*Table, error) {
 	if b == nil || b.closed {
 		return nil, ErrBuilderClosed
 	}
@@ -396,7 +396,7 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Collection, error) {
 	if b.count != 0 {
 		state.Generation = 1
 	}
-	collection := &Collection{Options: b.options, options: b.options}
+	collection := &Table{Options: b.options, options: b.options}
 	collection.free.pos = make(map[uint32]int)
 	collection.postingChunks.pos = make(map[uint32]int)
 	for id := uint32(0); id < b.chunks.Count; id++ {
@@ -424,7 +424,7 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Collection, error) {
 }
 
 // releaseStoreBuilderBuild closes every external block that can become owned
-// after key compaction but before the new collection is published. A failed Build
+// after key compaction but before the new table is published. A failed Build
 // is terminal once compactBaseKeys has rewritten the chunks, so no subsequent
 // builder operation can observe these released unpublished representations.
 func releaseStoreBuilderBuild(state *State) {
@@ -443,7 +443,7 @@ func releaseStoreBuilderBuild(state *State) {
 
 // compactBaseKeys replaces the builder-only HAMT and its leaf objects with one
 // immutable Swiss-style table plus packed key bytes. On common Unix systems
-// both regions are outside the Go heap. The published collection therefore retains
+// both regions are outside the Go heap. The published table therefore retains
 // neither a string allocation nor a directory leaf per input row.
 func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 	if b.count == 0 {
@@ -505,7 +505,7 @@ func (b *Builder) attachBaseKeys(base *storeMappedKeys) {
 }
 
 const (
-	// A collection can address fewer than 2^38 rows: 2^32 chunk ids times at most
+	// A table can address fewer than 2^38 rows: 2^32 chunk ids times at most
 	// 64 rows. Forty ordinal bits therefore leave a 24-bit hash fingerprint in
 	// one pointer-free word without narrowing the public address space.
 	storeBuilderKeyOrdinalBits = 40

@@ -41,27 +41,27 @@
 // answers a one-off, and [Query.RunInto] runs into a caller-owned [Exec] that retains the destination
 // Result, the scratch Workspace, the durable backend's options, and its
 // reported stats. Both take a [Source], the discriminated handle naming the
-// collection: [FromSegment], [FromSnapshot], [FromFile], [FromFileOverlay],
+// table: [FromSegment], [FromSnapshot], [FromFile], [FromFileOverlay],
 // [FromDatabase], or [FromFileDatabase]. One backend is therefore never a
 // different call shape from another, and a hot loop is one Exec reused:
 //
 //	var e query.Exec
 //	err = q.RunInto(&e, query.FromSnapshot(snapshot))
 //
-// A query with a [Join] clause reads a second collection and takes
+// A query with a [Join] clause reads a second table and takes
 // [FromDatabase] or [FromFileDatabase], so both sides come from one coherent
 // database snapshot — the consistent cut that makes snapshot skew across a
 // join inexpressible rather than merely discouraged.
 //
 // The clause is one of two operators, and which one is what it declares. Without
-// [Join.As] it is a semi-join: it filters the driving collection by the
+// [Join.As] it is a semi-join: it filters the driving table by the
 // existence of a partner, returns no column of the joined side, and keeps a
 // driving row once however many documents match it. Which strategy answers that
 // — a membership pushed into the driving predicate, a per-row keyed lookup, or
 // that lookup behind a Bloom prefilter — is measured at execution rather than
 // estimated, and reported in [ExecStats].
 //
-// With [Join.As] it is SQL's inner join: the joined collection is named, its
+// With [Join.As] it is SQL's inner join: the joined table is named, its
 // columns are projectable, orderable, groupable, and reducible through that
 // name, and the result carries one row per matching pair in driving-ordinal and
 // then joined-ordinal order. See [Join], join.go, join_bloom.go, and
@@ -261,7 +261,7 @@ type plan struct {
 	filterCols []int
 	lateCols   []int
 	// lateNums is the same partition for the numeric columns an aggregate
-	// reduces: the ones the driving collection fills. A joined clause's are in
+	// reduces: the ones the driving table fills. A joined clause's are in
 	// its own innerNums.
 	lateNums []int
 
@@ -274,7 +274,7 @@ type plan struct {
 
 	// joins are the compiled semi-join clauses, in slot order. A plan with any
 	// of them can only execute against a database snapshot, because each names
-	// an inner collection that must be resolved at the same instant the driving
+	// an inner table that must be resolved at the same instant the driving
 	// side was captured; see join.go.
 	joins []planJoin
 	// marks are grouped correlated predicate-subquery operators. Like joins,
@@ -370,21 +370,21 @@ func (c *compiler) addPath(r *pathRegistry, spec string) (int, error) {
 		return 0, err
 	}
 	// The registry dedupes and reports by the qualified spelling, not the
-	// resolved one: "o.total" and a driving-collection path literally named
+	// resolved one: "o.total" and a driving-table path literally named
 	// "total" compile to the same pointer and must stay two columns, because
-	// they are read from two collections.
+	// they are read from two tables.
 	cp.spec, cp.join = spec, slot
 	r.paths = append(r.paths, cp)
 	return len(r.paths) - 1, nil
 }
 
 // resolveJoinAlias splits a path spec into the join clause it names and the
-// path within that clause's collection. An unqualified spec, and any spec whose
-// leading segment is not a declared alias, is a path in the driving collection.
+// path within that clause's table. An unqualified spec, and any spec whose
+// leading segment is not a declared alias, is a path in the driving table.
 //
-// A declared alias wins over a driving-collection field of the same name. That
+// A declared alias wins over a driving-table field of the same name. That
 // is SQL's own rule and it is the only rule available to a schemaless engine,
-// which cannot know whether the driving collection has a field by that name.
+// which cannot know whether the driving table has a field by that name.
 // It costs nothing in compatibility because an alias has to be declared to
 // exist, and no query written before joins could declare one.
 func (c *compiler) resolveJoinAlias(spec string) (int, string) {
@@ -604,7 +604,7 @@ func (c *compiler) buildPlan(q *Query, p *plan) error {
 		// A joined column belongs to neither phase of the driving scan. It does
 		// not exist during the filter phase, which runs before the pairs that
 		// give it a row to be indexed by, and it is not read from the driving
-		// collection at all — the clause that owns it fills it. planJoinColumns
+		// table at all — the clause that owns it fills it. planJoinColumns
 		// has already rejected a WHERE that reads one, so the filter-phase half
 		// of this is an invariant rather than a fallback.
 		if p.valuePaths[i].join != joinPathOuter {
@@ -667,7 +667,7 @@ func (c *compiler) collectJoinAliases(q *Query) error {
 // query.
 //
 // What column usage does decide is one provable equivalence. When the clause
-// joins on the joined collection's primary key, at most one document can match
+// joins on the joined table's primary key, at most one document can match
 // a driving row, because a key names at most one; so if nothing reads the
 // joined side, the inner join and the semi-join select the same rows and
 // produce the same columns, and the semi-join machinery — which never
@@ -694,7 +694,7 @@ func (c *compiler) planJoinColumns(p *plan) error {
 				// top-level conjunct, and silently sound-only-sometimes is worse
 				// than a message.
 				return fmt.Errorf(
-					"query: WHERE reads %q, a column of joined collection %q; "+
+					"query: WHERE reads %q, a column of joined table %q; "+
 						"put that condition in the join clause's own filter, "+
 						"which selects the same rows for an inner join",
 					p.valuePaths[col].spec, j.collection)

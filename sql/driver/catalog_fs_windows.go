@@ -17,8 +17,8 @@ func publishNewPath(from, to string) error {
 	return moveFileWriteThrough(from, to, false)
 }
 
-// createPublishableTableTemp gives the durable collection a handle that permits
-// its first namespace publication while the collection remains open. Go's
+// createPublishableTableTemp gives the durable table a handle that permits
+// its first namespace publication while the table remains open. Go's
 // ordinary Windows file open shares reads and writes but not deletion; Windows
 // treats rename as delete access, so MoveFileEx would otherwise fail every
 // first INSERT with a sharing violation.
@@ -26,7 +26,7 @@ func publishNewPath(from, to string) error {
 // os.CreateTemp chooses and atomically claims the unique name. The SQL table
 // directory is private to the catalog owner; after closing that initial handle,
 // reopen the same claimed file with FILE_SHARE_DELETE before durable.Create
-// attaches its committer and cache. Non-direct Windows durable collections
+// attaches its committer and cache. Non-direct Windows durable tables
 // reuse this one handle, so every live reference permits the write-through move.
 func createPublishableTableTemp(directory, pattern string) (*os.File, error) {
 	claimed, err := os.CreateTemp(directory, pattern)

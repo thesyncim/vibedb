@@ -39,7 +39,7 @@ func schemaShadowApply(t *testing.T, claim *ReplicatedApply, db *Database, base 
 	}
 }
 
-func schemaShadowCollection(t *testing.T, claim *ReplicatedApply, shadow ReplicatedSchemaDDLShadow) (*durable.Collection, func()) {
+func schemaShadowTable(t *testing.T, claim *ReplicatedApply, shadow ReplicatedSchemaDDLShadow) (*durable.Table, func()) {
 	t.Helper()
 	catalog, _, err := openReplicatedSchemaCatalogImage(shadow.Catalog)
 	if err != nil {
@@ -69,7 +69,7 @@ func schemaShadowCollection(t *testing.T, claim *ReplicatedApply, shadow Replica
 
 func assertSchemaShadowRows(t *testing.T, claim *ReplicatedApply, shadow ReplicatedSchemaDDLShadow, want int, city string, wantMatches int) {
 	t.Helper()
-	collection, close := schemaShadowCollection(t, claim, shadow)
+	collection, close := schemaShadowTable(t, claim, shadow)
 	defer close()
 	snapshot, err := collection.Snapshot()
 	if err != nil {
@@ -377,7 +377,7 @@ func TestReplicatedSchemaDDLShadowRejectsWrongBeforeImageAndCaptureAbort(t *test
 			}
 			key := testReplicatedApplyKey(t, db, []byte(`{"id":"one"}`))
 			if !abort {
-				collection, close := schemaShadowCollection(t, claim, shadow)
+				collection, close := schemaShadowTable(t, claim, shadow)
 				_, err := collection.Put(key, []byte(`{"id":"one","city":"Madrid"}`))
 				close()
 				if err != nil {
@@ -500,8 +500,8 @@ func TestReplicatedSchemaDDLShadowBundleRestartBetweenRelationCommits(t *testing
 		t.Fatalf("bundle replay=%+v %v", shadow.Cursor, err)
 	}
 	assertSchemaShadowRows(t, active, shadow, 1, "", 0)
-	baseCollection, closeBase := schemaShadowCollection(t, active, shadow)
-	baseSnapshot, err := baseCollection.Snapshot()
+	baseTable, closeBase := schemaShadowTable(t, active, shadow)
+	baseSnapshot, err := baseTable.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}

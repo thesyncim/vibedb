@@ -712,7 +712,7 @@ func (c *HTTPKubeClient) createOrPatch(ctx context.Context, collectionPath, item
 	return err
 }
 
-func crdCollectionPath(namespace string) string {
+func crdTablePath(namespace string) string {
 	if namespace == "" {
 		return fmt.Sprintf("/apis/%s/%s/%s", CRDGroup, CRDVersion, CRDPlural)
 	}
@@ -734,7 +734,7 @@ func (c *HTTPKubeClient) GetCluster(ctx context.Context, namespace, name string)
 
 func (c *HTTPKubeClient) ListClusters(ctx context.Context, namespace string) (*VibeDBClusterList, error) {
 	var out VibeDBClusterList
-	if err := c.doJSON(ctx, http.MethodGet, crdCollectionPath(namespace), "", nil, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, crdTablePath(namespace), "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -750,7 +750,7 @@ func (c *HTTPKubeClient) WatchClusters(ctx context.Context, namespace, resourceV
 	if resourceVersion != "" {
 		q.Set("resourceVersion", resourceVersion)
 	}
-	reqURL := c.baseURL + crdCollectionPath(namespace) + "?" + q.Encode()
+	reqURL := c.baseURL + crdTablePath(namespace) + "?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err

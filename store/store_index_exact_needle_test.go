@@ -15,9 +15,9 @@ import (
 // rejecting path re-validates to tell them apart. These tests pin both halves
 // of that split, which is the only place the change is observable.
 
-func indexedScalarCollection(t *testing.T) *Collection {
+func indexedScalarTable(t *testing.T) *Table {
 	t.Helper()
-	collection := &Collection{Options: Options{ChunkDocuments: 4}}
+	collection := &Table{Options: Options{ChunkDocuments: 4}}
 	if _, err := collection.Put("a", []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func indexedScalarCollection(t *testing.T) *Collection {
 // here pins that the refusal still comes from that layer and not from a width
 // gate that quietly moved.
 func TestIndexRawKeysScalarVerdicts(t *testing.T) {
-	collection := indexedScalarCollection(t)
+	collection := indexedScalarTable(t)
 	for _, needle := range []string{`1`, `"a"`, `null`, `true`, `1.5e3`} {
 		if _, err := collection.IndexRawKeys("v", []byte(needle)); err != nil {
 			t.Errorf("one-entry needle %s rejected: %v", needle, err)
@@ -63,7 +63,7 @@ func TestIndexRawKeysScalarVerdicts(t *testing.T) {
 // ErrIndexScalar and a caller would be told its syntax error was a shape
 // error.
 func TestIndexRawKeysMalformedNeedleReportsSyntax(t *testing.T) {
-	collection := indexedScalarCollection(t)
+	collection := indexedScalarTable(t)
 	for _, needle := range []string{`[1,2`, `{"a":1`, `[1,]`, `{"a"1}`, `[1 2]`, `["x`} {
 		_, err := collection.IndexRawKeys("v", []byte(needle))
 		switch {
@@ -81,7 +81,7 @@ func TestIndexRawKeysMalformedNeedleReportsSyntax(t *testing.T) {
 // input that is malformed without ever outgrowing one entry never reaches the
 // fallback, and must still report its syntax error unchanged.
 func TestIndexRawKeysMalformedScalarReportsSyntax(t *testing.T) {
-	collection := indexedScalarCollection(t)
+	collection := indexedScalarTable(t)
 	for _, needle := range []string{`tru`, `01`, `"unterminated`, `-`, ``, `  `} {
 		_, err := collection.IndexRawKeys("v", []byte(needle))
 		if err == nil {
@@ -100,7 +100,7 @@ func TestIndexRawKeysMalformedScalarReportsSyntax(t *testing.T) {
 // than the arity keeps that boundary honest under -race and the bounds
 // checker rather than by inspection.
 func TestIndexRawKeysWideNeedleDoesNotOverrun(t *testing.T) {
-	collection := indexedScalarCollection(t)
+	collection := indexedScalarTable(t)
 	needle := "[" + strings.Repeat("1,", 4095) + "1]"
 	if _, err := collection.IndexRawKeys("v", []byte(needle)); !errors.Is(err, ErrIndexScalar) {
 		t.Fatalf("wide needle error = %v, want %v", err, ErrIndexScalar)

@@ -104,7 +104,7 @@ func readReuseStatementShape(s *Statement) bool {
 		return false
 	}
 	ref := &tree.From[0]
-	if ref.Kind != sqlast.RelationCollection || ref.Query != nil ||
+	if ref.Kind != sqlast.RelationTable || ref.Query != nil ||
 		ref.Lateral != nil || ref.Join != sqlast.JoinNone || ref.On != nil ||
 		ref.UnresolvedCTE.Kind != sqlast.CTEReferenceNone || ref.Name == "" {
 		return false

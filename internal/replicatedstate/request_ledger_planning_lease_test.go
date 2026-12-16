@@ -175,7 +175,7 @@ func TestRequestLedgerPlanningLeaseWallClockExpiryAndPageAppendRenewal(t *testin
 	// Reopen from disk to prove the updated PlanningExpiryIndex secondary row matches the renewed head!
 	if _, err := Open(
 		f.binding, f.bootstrap, f.system,
-		UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options,
+		UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options,
 	); err != nil {
 		t.Fatalf("reopen after lease renewal failed: %v", err)
 	}

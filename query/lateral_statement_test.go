@@ -27,7 +27,7 @@ func lateralStatementDatabase(t testing.TB) *store.Database {
 	t.Helper()
 	db := &store.Database{}
 	put := func(name string, docs ...string) {
-		collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+		collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +64,7 @@ func runLateralStatement(
 	}
 	exec := new(Exec)
 	cursor, err := statement.RunInto(
-		exec, FromDatabase(db.Snapshot(), statement.Collection()), args,
+		exec, FromDatabase(db.Snapshot(), statement.Table()), args,
 	)
 	if err != nil {
 		statement.Release()
@@ -176,7 +176,7 @@ func TestSQLLateralComparisonDirectionAndPlaceholderReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	for run := 0; run < 2; run++ {
 		cursor, err := statement.RunInto(&exec, source, []any{"d", "c"})
@@ -221,7 +221,7 @@ func TestSQLLateralBudgetsCancellationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	exec.Options.JoinPairBytes = 1
 	_, err = statement.RunInto(&exec, source, nil)
@@ -267,7 +267,7 @@ func TestSQLLateralExactIntermediateAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {
 		t.Fatal(err)
@@ -306,7 +306,7 @@ func TestSQLLateralMidApplyTypeFailurePublishesNothingAndRecovers(t *testing.T) 
 			"outer_bad": outer,
 			"inner_bad": {`{"id":"match","k":1}`},
 		} {
-			collection, err := db.CreateCollection(name, store.Options{})
+			collection, err := db.CreateTable(name, store.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -330,7 +330,7 @@ func TestSQLLateralMidApplyTypeFailurePublishesNothingAndRecovers(t *testing.T) 
 	bad := makeDB(t, `{"id":"first","k":1}`, `{"id":"bad","k":{"x":1}}`)
 	var exec Exec
 	_, err = statement.RunInto(
-		&exec, FromDatabase(bad.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(bad.Snapshot(), statement.Table()), nil,
 	)
 	var undefined *sqlast.UndefinedOperatorError
 	if !errors.As(err, &undefined) || exec.Result.RowCount != 0 {
@@ -338,7 +338,7 @@ func TestSQLLateralMidApplyTypeFailurePublishesNothingAndRecovers(t *testing.T) 
 	}
 	good := makeDB(t, `{"id":"first","k":1}`)
 	cursor, err := statement.RunInto(
-		&exec, FromDatabase(good.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(good.Snapshot(), statement.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -356,7 +356,7 @@ func TestSQLLateralStrictRightArityRefusalDoesNotPoisonReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	operand := &statement.relationJoin().operands[1]
 	operand.stmt.outputs++
 	var exec Exec
@@ -407,7 +407,7 @@ func TestSQLLateralExplainIsTruthful(t *testing.T) {
 	}
 	var exec Exec
 	if _, err := statement.RunInto(
-		&exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +430,7 @@ func TestSQLLateralExplainIsTruthful(t *testing.T) {
 func TestSQLLateralExactDecimalStringNullAndMissingBindings(t *testing.T) {
 	db := &store.Database{}
 	put := func(name string, docs ...string) {
-		collection, err := db.CreateCollection(name, store.Options{})
+		collection, err := db.CreateTable(name, store.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -489,7 +489,7 @@ func TestSQLLateralWarmExecutionIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	run := func() {
@@ -515,7 +515,7 @@ func TestSQLLateralProjectedGateWarmExecutionIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	run := func() {
@@ -541,7 +541,7 @@ func TestSQLLateralAllCorrelatedWarmExecutionIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	run := func() {
@@ -567,7 +567,7 @@ func TestSQLLateralProjectedGateBudgetCancellationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {
 		t.Fatal(err)
@@ -613,7 +613,7 @@ func TestSQLLateralGateParameterErrorPublishesNothingAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	_, err = statement.RunInto(&exec, source, []any{int64(1)})
 	if !errors.Is(err, ErrParameterType) &&
@@ -656,7 +656,7 @@ func TestSQLLateralIndependentPreparedStatementsRace(t *testing.T) {
 			defer statement.Release()
 			var exec Exec
 			defer exec.Release()
-			source := FromDatabase(snapshot, statement.Collection())
+			source := FromDatabase(snapshot, statement.Table())
 			for run := 0; run < 20; run++ {
 				cursor, err := statement.RunInto(&exec, source, nil)
 				if err != nil {
@@ -699,7 +699,7 @@ func TestSQLLateralProjectedGateIndependentPreparedStatementsRace(t *testing.T) 
 			defer statement.Release()
 			var exec Exec
 			defer exec.Release()
-			source := FromDatabase(snapshot, statement.Collection())
+			source := FromDatabase(snapshot, statement.Table())
 			for run := 0; run < 20; run++ {
 				cursor, err := statement.RunInto(&exec, source, nil)
 				if err != nil {
@@ -794,7 +794,7 @@ func TestSQLLateralOuterOnlyConjunctsUseThreeValuedGates(t *testing.T) {
 
 func TestSQLLateralDoesNotMemoizeWithoutVolatilityProof(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer_duplicate", store.Options{})
+	outer, err := db.CreateTable("outer_duplicate", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,7 +803,7 @@ func TestSQLLateralDoesNotMemoizeWithoutVolatilityProof(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner_duplicate", store.Options{})
+	inner, err := db.CreateTable("inner_duplicate", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +827,7 @@ func TestSQLLateralDoesNotMemoizeWithoutVolatilityProof(t *testing.T) {
 
 func TestSQLLateralOuterGateLeafKindsAndNullMissingSemantics(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer_gate", store.Options{})
+	outer, err := db.CreateTable("outer_gate", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +840,7 @@ func TestSQLLateralOuterGateLeafKindsAndNullMissingSemantics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner_gate", store.Options{})
+	inner, err := db.CreateTable("inner_gate", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestSQLLateralCorrelatedOrderKeyIsAConstantNoOp(t *testing.T) {
 
 func TestSQLLateralCorrelatedProjectionPreservesExactContainersNullAndMissing(t *testing.T) {
 	db := &store.Database{}
-	outer, err := db.CreateCollection("outer_projection", store.Options{})
+	outer, err := db.CreateTable("outer_projection", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +905,7 @@ func TestSQLLateralCorrelatedProjectionPreservesExactContainersNullAndMissing(t 
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("inner_projection", store.Options{})
+	inner, err := db.CreateTable("inner_projection", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

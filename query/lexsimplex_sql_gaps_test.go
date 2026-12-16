@@ -12,9 +12,9 @@ func buildGapTestCatalog(t *testing.T, tables map[string][]string) store.Databas
 	t.Helper()
 	var db store.Database
 	for name, docs := range tables {
-		col, err := db.CreateCollection(name, store.Options{})
+		col, err := db.CreateTable(name, store.Options{})
 		if err != nil {
-			t.Fatalf("create collection %q: %v", name, err)
+			t.Fatalf("create table %q: %v", name, err)
 		}
 		for i, doc := range docs {
 			if _, err := col.Put(docKey(i), []byte(doc)); err != nil {
@@ -50,7 +50,7 @@ func runGapQueryJSON(
 	var exec Exec
 	defer exec.Release()
 
-	cur, err := stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), args)
+	cur, err := stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), args)
 	if err != nil {
 		t.Fatalf("RunInto(%q): %v", sqlText, err)
 	}
@@ -103,7 +103,7 @@ func TestLexSimplexSQLGap1_CTEGroupByFilter(t *testing.T) {
 	defer exec.Release()
 
 	// Run 1: year >= 2024
-	cur, err := stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), []any{int64(2024)})
+	cur, err := stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), []any{int64(2024)})
 	if err != nil {
 		t.Fatalf("RunInto(2024): %v", err)
 	}
@@ -118,7 +118,7 @@ func TestLexSimplexSQLGap1_CTEGroupByFilter(t *testing.T) {
 	}
 
 	// Run 2 (warm reuse with different arg): year >= 2025
-	cur, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), []any{int64(2025)})
+	cur, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), []any{int64(2025)})
 	if err != nil {
 		t.Fatalf("RunInto(2025): %v", err)
 	}
@@ -335,7 +335,7 @@ func TestLexSimplexSQLGap4_ScalarSubqueriesInSelect(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	defer exec.Release()
-	_, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), nil)
+	_, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), nil)
 	var cardErr *CardinalityViolationError
 	if !errors.As(err, &cardErr) {
 		t.Fatalf("expected CardinalityViolationError, got %v", err)

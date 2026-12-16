@@ -171,7 +171,7 @@ func TestOnlineCreateUniqueIndexRejectsFullOverlayPostingCollision(t *testing.T)
 }
 
 func onlineUniqueCollisionScanWitness(
-	t *testing.T, c *Collection, definition store.IndexDefinition,
+	t *testing.T, c *Table, definition store.IndexDefinition,
 ) (int, [4]uint64, error) {
 	t.Helper()
 	state := c.state.Load()
@@ -220,7 +220,7 @@ func onlineUniqueCollisionScanWitness(
 	return rows, mask, nil
 }
 
-func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Collection) {
+func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Table) {
 	t.Helper()
 	c.writer.Lock()
 	defer c.writer.Unlock()
@@ -421,7 +421,7 @@ func TestOnlineCreateUniqueIndexRejectsPresentContainers(t *testing.T) {
 }
 
 func assertOnlineIndexNames(
-	t *testing.T, collection *Collection, want []string,
+	t *testing.T, collection *Table, want []string,
 ) {
 	t.Helper()
 	snapshot, err := collection.Snapshot()

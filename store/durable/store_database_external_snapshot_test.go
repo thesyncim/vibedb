@@ -11,14 +11,14 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func TestSnapshotCollectionsRetainsCatalogedEmptyNames(t *testing.T) {
+func TestSnapshotTablesRetainsCatalogedEmptyNames(t *testing.T) {
 	db := newTestDatabase(t, "materialized")
-	collection, _ := db.Collection("materialized")
+	collection, _ := db.Table("materialized")
 	mustPut(t, collection, "k", `{"v":1}`)
 
-	snapshot, err := SnapshotCollections([]NamedCollection{
+	snapshot, err := SnapshotTables([]NamedTable{
 		{Name: "unmaterialized"},
-		{Name: "materialized", Collection: collection},
+		{Name: "materialized", Table: collection},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -27,60 +27,60 @@ func TestSnapshotCollectionsRetainsCatalogedEmptyNames(t *testing.T) {
 	if snapshot.Len() != 2 {
 		t.Fatalf("Len = %d, want 2", snapshot.Len())
 	}
-	empty, ok := snapshot.Collection("unmaterialized")
+	empty, ok := snapshot.Table("unmaterialized")
 	if !ok || empty != nil {
-		t.Fatalf("empty collection = (%p,%v), want (nil,true)", empty, ok)
+		t.Fatalf("empty table = (%p,%v), want (nil,true)", empty, ok)
 	}
-	view, ok := snapshot.Collection("materialized")
+	view, ok := snapshot.Table("materialized")
 	if !ok || view == nil || view.Len() != 1 {
-		t.Fatalf("materialized collection = (%p,%v), want one row", view, ok)
+		t.Fatalf("materialized table = (%p,%v), want one row", view, ok)
 	}
 }
 
-func TestSnapshotCollectionsRejectsAmbiguousCatalog(t *testing.T) {
+func TestSnapshotTablesRejectsAmbiguousCatalog(t *testing.T) {
 	db := newTestDatabase(t, "docs")
-	collection, _ := db.Collection("docs")
-	if _, err := SnapshotCollections([]NamedCollection{
-		{Name: "docs", Collection: collection},
-		{Name: "docs", Collection: collection},
-	}); !errors.Is(err, ErrCollectionExists) {
-		t.Fatalf("duplicate-name error = %v, want ErrCollectionExists", err)
+	collection, _ := db.Table("docs")
+	if _, err := SnapshotTables([]NamedTable{
+		{Name: "docs", Table: collection},
+		{Name: "docs", Table: collection},
+	}); !errors.Is(err, ErrTableExists) {
+		t.Fatalf("duplicate-name error = %v, want ErrTableExists", err)
 	}
-	if _, err := SnapshotCollections([]NamedCollection{
-		{Name: "a", Collection: collection},
-		{Name: "b", Collection: collection},
+	if _, err := SnapshotTables([]NamedTable{
+		{Name: "a", Table: collection},
+		{Name: "b", Table: collection},
 	}); err == nil {
-		t.Fatal("one collection published under two names")
+		t.Fatal("one table published under two names")
 	}
 }
 
-func TestSnapshotCollectionsUsesHandleOrderAcrossCatalogNames(t *testing.T) {
+func TestSnapshotTablesUsesHandleOrderAcrossCatalogNames(t *testing.T) {
 	db := newTestDatabase(t, "a", "b")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
 
-	left := []*Collection{a, b}
-	right := []*Collection{b, a}
-	sortCollectionSnapshotOrder(left)
-	sortCollectionSnapshotOrder(right)
+	left := []*Table{a, b}
+	right := []*Table{b, a}
+	sortTableSnapshotOrder(left)
+	sortTableSnapshotOrder(right)
 	if !slices.Equal(left, right) {
 		t.Fatalf("conflicting catalog names produced different gate orders")
 	}
 }
 
-func TestSnapshotCollectionsHoldsEveryPublicationGate(t *testing.T) {
+func TestSnapshotTablesHoldsEveryPublicationGate(t *testing.T) {
 	db := newTestDatabase(t, "a", "b")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
 	mustPut(t, a, "k", `{"v":1}`)
 	mustPut(t, b, "k", `{"v":1}`)
 
 	b.snapshotGate.Lock()
 	done := make(chan error, 1)
 	go func() {
-		snapshot, err := SnapshotCollections([]NamedCollection{
-			{Name: "b", Collection: b},
-			{Name: "a", Collection: a},
+		snapshot, err := SnapshotTables([]NamedTable{
+			{Name: "b", Table: b},
+			{Name: "a", Table: a},
 		})
 		if closeErr := snapshot.Close(); err == nil {
 			err = closeErr
@@ -107,7 +107,7 @@ func TestSnapshotCollectionsHoldsEveryPublicationGate(t *testing.T) {
 	}
 }
 
-func TestSnapshotCollectionsSealsDeferredPrimaryBeforeCapture(t *testing.T) {
+func TestSnapshotTablesSealsDeferredPrimaryBeforeCapture(t *testing.T) {
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -148,8 +148,8 @@ func TestSnapshotCollectionsSealsDeferredPrimaryBeforeCapture(t *testing.T) {
 	if len(collection.primaryPendingParents) != 0 {
 		t.Fatal("class-5 row update unexpectedly entered the structural parent lane")
 	}
-	catalog, err := SnapshotCollections([]NamedCollection{{
-		Name: "docs", Collection: collection,
+	catalog, err := SnapshotTables([]NamedTable{{
+		Name: "docs", Table: collection,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -161,9 +161,9 @@ func TestSnapshotCollectionsSealsDeferredPrimaryBeforeCapture(t *testing.T) {
 	if collection.primaryUnifiedOverlay.hasPending() {
 		t.Fatal("external snapshot left the class-5 row overlay unfolded")
 	}
-	snapshot, ok := catalog.Collection("docs")
+	snapshot, ok := catalog.Table("docs")
 	if !ok || snapshot == nil || snapshot.Len() != 1 {
-		t.Fatalf("captured collection = (%p, %t), want one-row snapshot", snapshot, ok)
+		t.Fatalf("captured table = (%p, %t), want one-row snapshot", snapshot, ok)
 	}
 	point, found, err := snapshot.AppendRaw(nil, []byte("k"))
 	if err != nil || !found {

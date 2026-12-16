@@ -635,7 +635,7 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 	}
 	var db store.Database
 	table := p.plan.merge.TargetTable
-	col, err := db.CreateCollection(table, store.Options{})
+	col, err := db.CreateTable(table, store.Options{})
 	if err != nil {
 		return err
 	}
@@ -1571,11 +1571,11 @@ func evaluateClusterMerge(
 	// Build in-memory store.Database for ON join_cond matching against the
 	// immutable pre-MERGE target snapshot.
 	var memDB store.Database
-	targetCol, err := memDB.CreateCollection(plan.targetAlias, store.Options{})
+	targetCol, err := memDB.CreateTable(plan.targetAlias, store.Options{})
 	if err != nil {
 		return nil, err
 	}
-	sourceCol, err := memDB.CreateCollection(plan.sourceAlias, store.Options{})
+	sourceCol, err := memDB.CreateTable(plan.sourceAlias, store.Options{})
 	if err != nil {
 		return nil, err
 	}
@@ -1651,11 +1651,11 @@ func evaluateClusterMerge(
 				targetRow := mt.row
 				targetCanonPK := mt.canonPK
 				var pairDB store.Database
-				pTarget, err := pairDB.CreateCollection(plan.targetAlias, store.Options{})
+				pTarget, err := pairDB.CreateTable(plan.targetAlias, store.Options{})
 				if err != nil {
 					return nil, err
 				}
-				pSource, err := pairDB.CreateCollection(plan.sourceAlias, store.Options{})
+				pSource, err := pairDB.CreateTable(plan.sourceAlias, store.Options{})
 				if err != nil {
 					return nil, err
 				}

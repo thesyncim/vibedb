@@ -11,7 +11,7 @@ func BenchmarkSQLCorrelatedExistsDecorrelated(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1}}
 	defer exec.Release()
 	active := true
@@ -41,7 +41,7 @@ func BenchmarkSQLCorrelatedNotExistsDecorrelated(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1}}
 	defer exec.Release()
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {

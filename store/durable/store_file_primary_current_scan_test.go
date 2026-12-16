@@ -62,7 +62,7 @@ func bufferedCurrentScanOracle(
 
 func putBufferedCurrentScanRow(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	oracle map[string][]byte,
 	key string,
 	value []byte,
@@ -82,7 +82,7 @@ func putBufferedCurrentScanRow(
 
 func deleteBufferedCurrentScanRow(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	oracle map[string][]byte,
 	key string,
 ) {
@@ -96,7 +96,7 @@ func deleteBufferedCurrentScanRow(
 
 func assertBufferedCurrentScan(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	oracle map[string][]byte,
 ) {
 	t.Helper()
@@ -144,7 +144,7 @@ func assertBufferedCurrentScan(
 }
 
 func verifyBufferedCurrentScanWithHook(
-	collection *Collection,
+	collection *Table,
 	oracle map[string][]byte,
 	hook func(key []byte) error,
 ) error {
@@ -789,7 +789,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferPanicReleasesReadersAndPagePins(t *
 	}
 }
 
-func TestCollectionCloseAdmissionRejectsNewReadersWhileCurrentScanPinned(
+func TestTableCloseAdmissionRejectsNewReadersWhileCurrentScanPinned(
 	t *testing.T,
 ) {
 	fixture := openConcurrentPrimaryTestFixture(

@@ -7,7 +7,7 @@ import (
 )
 
 // TestFacadeTransactionFencesConcurrentPointPublication deterministically
-// exercises the old lost-update window: a direct Put reaches the collection
+// exercises the old lost-update window: a direct Put reaches the table
 // fence after COMMIT has validated but before it publishes. The Put must wait,
 // then publish after the transaction, so its value is the final value.
 func TestFacadeTransactionFencesConcurrentPointPublication(t *testing.T) {
@@ -25,11 +25,11 @@ func TestFacadeTransactionFencesConcurrentPointPublication(t *testing.T) {
 			}
 			defer db.Close()
 
-			collection := db.Collection("c")
+			collection := db.Table("c")
 			if _, err := collection.Put("k", []byte("{\"n\":0}")); err != nil {
 				t.Fatal(err)
 			}
-			unrelated := db.Collection("other")
+			unrelated := db.Table("other")
 			if _, err := unrelated.Put("seed", []byte("{\"n\":0}")); err != nil {
 				t.Fatal(err)
 			}
@@ -37,7 +37,7 @@ func TestFacadeTransactionFencesConcurrentPointPublication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Collection("c").Put("k", []byte("{\"n\":1}")); err != nil {
+			if _, err := tx.Table("c").Put("k", []byte("{\"n\":1}")); err != nil {
 				t.Fatal(err)
 			}
 
@@ -45,13 +45,13 @@ func TestFacadeTransactionFencesConcurrentPointPublication(t *testing.T) {
 			pointDone := make(chan error, 1)
 			var unrelatedErr error
 			var blockedOnce sync.Once
-			db.testDirectMutationBlocked = func(got *Collection) {
+			db.testDirectMutationBlocked = func(got *Table) {
 				if got == collection {
 					blockedOnce.Do(func() { close(blocked) })
 				}
 			}
 			db.testAfterTxValidation = func() {
-				// A different collection has a different fence and must remain
+				// A different table has a different fence and must remain
 				// writable while this transaction owns c's publication interval.
 				_, unrelatedErr = unrelated.Put("live", []byte("{\"n\":1}"))
 				go func() {
@@ -65,7 +65,7 @@ func TestFacadeTransactionFencesConcurrentPointPublication(t *testing.T) {
 				t.Fatalf("transaction commit: %v", err)
 			}
 			if unrelatedErr != nil {
-				t.Fatalf("unrelated collection write was blocked or failed: %v", unrelatedErr)
+				t.Fatalf("unrelated table write was blocked or failed: %v", unrelatedErr)
 			}
 			if err := <-pointDone; err != nil {
 				t.Fatalf("direct Put after transaction: %v", err)

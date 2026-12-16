@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-func TestDropCollectionRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {
+func TestDropTableRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {
 	db := newTxnTestDatabase(t, "a", "b")
 	if err := db.Update(func(batch *DatabaseBatch) error {
 		return putTxnPair(t, batch, "a", "b")
@@ -39,25 +39,25 @@ func TestDropCollectionRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {
 	}
 	t.Cleanup(func() { databaseTxnBeforeRetirementAppendHook = previousHook })
 
-	firstErr := db.DropCollection("b")
+	firstErr := db.DropTable("b")
 	if !errors.Is(firstErr, ErrCommitOutcomeUnknown) ||
 		!errors.Is(firstErr, syscall.EIO) {
-		t.Fatalf("first DropCollection = %v, want outcome-unknown EIO", firstErr)
+		t.Fatalf("first DropTable = %v, want outcome-unknown EIO", firstErr)
 	}
 	if fault == nil || !fault.Faulted() || fault.Syncs() != 1 {
 		t.Fatalf("retirement sync fault = %+v, want one fired sync", fault)
 	}
-	if _, ok := db.Collection("b"); !ok {
+	if _, ok := db.Table("b"); !ok {
 		t.Fatal("failed retirement removed collection from live catalog")
 	}
 	if _, err := os.Stat(primary); err != nil {
 		t.Fatalf("failed retirement removed primary: %v", err)
 	}
 	cursor := log.marker.Cursor()
-	secondErr := db.DropCollection("b")
+	secondErr := db.DropTable("b")
 	if !errors.Is(secondErr, ErrTxnLogPoisoned) ||
 		!errors.Is(secondErr, ErrCommitOutcomeUnknown) {
-		t.Fatalf("retry DropCollection = %v, want poisoned outcome-unknown", secondErr)
+		t.Fatalf("retry DropTable = %v, want poisoned outcome-unknown", secondErr)
 	}
 	if log.marker.Cursor() != cursor || fault.Syncs() != 1 {
 		t.Fatalf(
@@ -65,12 +65,12 @@ func TestDropCollectionRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {
 			log.marker.Cursor(), fault.Syncs(), cursor,
 		)
 	}
-	if _, ok := db.Collection("b"); !ok {
+	if _, ok := db.Table("b"); !ok {
 		t.Fatal("poisoned retry removed collection from live catalog")
 	}
 }
 
-func TestDropCollectionFoldsBeforeFullMarkerRetirement(t *testing.T) {
+func TestDropTableFoldsBeforeFullMarkerRetirement(t *testing.T) {
 	db, err := OpenDatabase(
 		t.TempDir(), DatabaseOptions{Options: txnTestOptions()},
 	)
@@ -84,8 +84,8 @@ func TestDropCollectionFoldsBeforeFullMarkerRetirement(t *testing.T) {
 		}
 	})
 	for _, name := range []string{"a", "b", "c"} {
-		if _, err := db.CreateCollection(name, txnTestOptions()); err != nil {
-			t.Fatalf("CreateCollection(%s): %v", name, err)
+		if _, err := db.CreateTable(name, txnTestOptions()); err != nil {
+			t.Fatalf("CreateTable(%s): %v", name, err)
 		}
 	}
 
@@ -100,11 +100,11 @@ func TestDropCollectionFoldsBeforeFullMarkerRetirement(t *testing.T) {
 	}
 	attachDatabaseTxnLog(db, log)
 	if err := db.Update(func(batch *DatabaseBatch) error {
-		a, err := batch.Collection("a")
+		a, err := batch.Table("a")
 		if err != nil {
 			return err
 		}
-		b, err := batch.Collection("b")
+		b, err := batch.Table("b")
 		if err != nil {
 			return err
 		}
@@ -126,11 +126,11 @@ func TestDropCollectionFoldsBeforeFullMarkerRetirement(t *testing.T) {
 	}
 	beforeEpoch := log.marker.Header().Epoch
 
-	if err := db.DropCollection("b"); err != nil {
+	if err := db.DropTable("b"); err != nil {
 		if errors.Is(err, ErrCommitOutcomeUnknown) {
 			t.Fatalf("definite retirement pressure became outcome-unknown: %v", err)
 		}
-		t.Fatalf("DropCollection(b): %v", err)
+		t.Fatalf("DropTable(b): %v", err)
 	}
 	if log.poison != nil {
 		t.Fatalf("successful pressure recycle poisoned transaction log: %v", log.poison)
@@ -144,9 +144,9 @@ func TestDropCollectionFoldsBeforeFullMarkerRetirement(t *testing.T) {
 		)
 	}
 	for _, name := range []string{"a", "c"} {
-		collection, ok := db.Collection(name)
+		collection, ok := db.Table(name)
 		if !ok {
-			t.Fatalf("pressure drop lost collection %s", name)
+			t.Fatalf("pressure drop lost table %s", name)
 		}
 		if persistence := collection.PersistenceError(); persistence != nil {
 			t.Fatalf("pressure drop poisoned %s: %v", name, persistence)
@@ -166,11 +166,11 @@ func TestDropCollectionFoldsBeforeFullMarkerRetirement(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
 	if err := reopened.Update(func(batch *DatabaseBatch) error {
-		a, err := batch.Collection("a")
+		a, err := batch.Table("a")
 		if err != nil {
 			return err
 		}
-		c, err := batch.Collection("c")
+		c, err := batch.Table("c")
 		if err != nil {
 			return err
 		}

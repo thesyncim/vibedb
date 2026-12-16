@@ -323,7 +323,7 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 
 func TestPointReadBatchAdmittedInto64KeysZeroAllocsAndIntentGuard(t *testing.T) {
 	const batchKeys = 64
-	fixture := newRelationBundleFixtureWithCollectionOptions(
+	fixture := newRelationBundleFixtureWithTableOptions(
 		t, true, false,
 		durable.Options{MaxDocumentBytes: 64 << 10, MaxBatchDocuments: MaxDistinctMutations},
 		durable.Options{MaxDocumentBytes: 64 << 10, MaxBatchDocuments: MaxDistinctMutations},
@@ -489,7 +489,7 @@ func TestMaxDistinctMutations256AcceptedAnd257Rejected(t *testing.T) {
 	if code := completionResultCode(t, fixture.machine, encoded256); code != ResultApplied {
 		t.Fatalf("256-mutation completion code = %d, want ResultApplied", code)
 	}
-	if got := fixture.user.Collection.Len(); got != 256 {
+	if got := fixture.user.Table.Len(); got != 256 {
 		t.Fatalf("user collection len after 256 mutations = %d, want 256", got)
 	}
 
@@ -582,7 +582,7 @@ func TestMaxDistinctMutations256AcceptedAnd257Rejected(t *testing.T) {
 	if code := completionResultCode(t, fixture.machine, encoded257); code != ResultTargetBound {
 		t.Fatalf("257-mutation completion code = %d, want ResultTargetBound", code)
 	}
-	if got := fixture.user.Collection.Len(); got != 256 {
+	if got := fixture.user.Table.Len(); got != 256 {
 		t.Fatalf("user collection len after rejected 257-mutation batch = %d, want 256 (no partial writes)", got)
 	}
 }
@@ -755,7 +755,7 @@ func BenchmarkApplyNormalBatchSingleTargetTx(b *testing.B) {
 
 func BenchmarkPointReadBatchAdmittedInto64Keys(b *testing.B) {
 	const batchKeys = 64
-	fixture := newRelationBundleFixtureWithCollectionOptions(
+	fixture := newRelationBundleFixtureWithTableOptions(
 		b, true, false,
 		durable.Options{MaxDocumentBytes: 64 << 10, MaxBatchDocuments: MaxDistinctMutations},
 		durable.Options{MaxDocumentBytes: 64 << 10, MaxBatchDocuments: MaxDistinctMutations},

@@ -229,7 +229,7 @@ func TestFileStoreAsyncCreatedSyncReopenChainFenceFailureFailsClosed(t *testing.
 }
 
 func TestFileStoreDurablePromotionSelectsNewestGroupedGeneration(t *testing.T) {
-	collection := &Collection{
+	collection := &Table{
 		options:        normalizedFileStoreOptions{Options: Options{Durability: DurabilitySync}},
 		pendingVisible: make([]filePendingState, 4),
 	}
@@ -255,7 +255,7 @@ func TestFileStoreDurablePromotionSelectsNewestGroupedGeneration(t *testing.T) {
 }
 
 func TestFileStoreDurablePromotionGuardSkipsUnchangedWatermark(t *testing.T) {
-	collection := &Collection{
+	collection := &Table{
 		options: normalizedFileStoreOptions{
 			Options: Options{Durability: DurabilityBufferedVisible},
 		},
@@ -289,7 +289,7 @@ func TestFileStoreDurablePromotionGuardSkipsUnchangedWatermark(t *testing.T) {
 }
 
 func TestFileStorePublishRecordsPendingBeforePromotion(t *testing.T) {
-	collection := &Collection{
+	collection := &Table{
 		options: normalizedFileStoreOptions{
 			// With no journal, synchronous visibility is gated by the physical
 			// committer watermark. The state can become visible only if the
@@ -321,7 +321,7 @@ func TestFileStorePublishRecordsPendingBeforePromotion(t *testing.T) {
 }
 
 func TestFileStoreDurablePromotionGuardHandlesGroupedGap(t *testing.T) {
-	collection := &Collection{
+	collection := &Table{
 		options: normalizedFileStoreOptions{
 			Options: Options{Durability: DurabilityBufferedVisible},
 		},
@@ -365,8 +365,8 @@ func TestFileStoreDurablePromotionGuardHandlesGroupedGap(t *testing.T) {
 }
 
 func BenchmarkFileStoreDurablePromotionGuard(b *testing.B) {
-	newCollection := func() *Collection {
-		collection := &Collection{
+	newTable := func() *Table {
+		collection := &Table{
 			pendingVisible: make([]filePendingState, 1_024),
 		}
 		collection.initializeFileState(durabilityTestState(1))
@@ -376,7 +376,7 @@ func BenchmarkFileStoreDurablePromotionGuard(b *testing.B) {
 		return collection
 	}
 	b.Run("unchanged-guard", func(b *testing.B) {
-		collection := newCollection()
+		collection := newTable()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
@@ -386,7 +386,7 @@ func BenchmarkFileStoreDurablePromotionGuard(b *testing.B) {
 		}
 	})
 	b.Run("full-scan-control", func(b *testing.B) {
-		collection := newCollection()
+		collection := newTable()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
@@ -399,7 +399,7 @@ func TestFileStoreAsyncFailureRollsBackOrRejectsCanonicalView(t *testing.T) {
 	initial := durabilityTestState(1)
 	volatile := durabilityTestState(2)
 
-	copyOnWrite := &Collection{
+	copyOnWrite := &Table{
 		options: normalizedFileStoreOptions{
 			Options: Options{Durability: DurabilityAsyncVisible},
 		},
@@ -412,7 +412,7 @@ func TestFileStoreAsyncFailureRollsBackOrRejectsCanonicalView(t *testing.T) {
 		t.Fatalf("copy-on-write failure view = %p, want durable %p", got, initial)
 	}
 
-	canonical := &Collection{
+	canonical := &Table{
 		options: normalizedFileStoreOptions{
 			Options: Options{
 				Durability:                   DurabilityAsyncVisible,

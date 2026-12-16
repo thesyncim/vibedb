@@ -61,7 +61,7 @@ func CheckpointGroupHasMember(dir, name string) (hasSidecar bool, hasMember bool
 	return true, false, nil
 }
 
-// CreateAndAddMember atomically creates a fresh empty collection inside the
+// CreateAndAddMember atomically creates a fresh empty table inside the
 // CheckpointGroup's directory, publishes it to path, opens it under checkpoint
 // recovery authorization, and adds it to the live CheckpointGroup. Only the
 // live CheckpointGroup owner may create new member files inside a certified
@@ -69,15 +69,15 @@ func CheckpointGroupHasMember(dir, name string) (hasSidecar bool, hasMember bool
 func (g *CheckpointGroup) CreateAndAddMember(
 	name, path string,
 	options Options,
-) (*os.File, *Collection, error) {
+) (*os.File, *Table, error) {
 	if g == nil {
 		return nil, nil, ErrCheckpointGroupOwned
 	}
 	if name == "" {
-		return nil, nil, ErrCollectionName
+		return nil, nil, ErrTableName
 	}
 	if path == "" || filepath.Base(path) == "." || filepath.Base(path) == ".." {
-		return nil, nil, fmt.Errorf("%w: invalid lazy member path %q", ErrTxnCollection, path)
+		return nil, nil, fmt.Errorf("%w: invalid lazy member path %q", ErrTxnTable, path)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -88,7 +88,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 		return nil, nil, fmt.Errorf("%w: member %q already exists", ErrCheckpointGroupOwned, name)
 	}
 	if len(g.members)+1 > checkpointGroupMaxMembers {
-		return nil, nil, fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnCollection)
+		return nil, nil, fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnTable)
 	}
 	if g.log == nil || g.log.root == nil || g.log.dir == "" {
 		return nil, nil, ErrCheckpointGroupCorrupt
@@ -103,7 +103,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 	baseName := filepath.Base(path)
 	path = filepath.Join(g.log.dir, baseName)
 	if _, statErr := g.log.root.Lstat(baseName); statErr == nil {
-		return nil, nil, fmt.Errorf("%w: lazy member %q already exists on disk", ErrTxnCollection, baseName)
+		return nil, nil, fmt.Errorf("%w: lazy member %q already exists on disk", ErrTxnTable, baseName)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, nil, statErr
 	}
@@ -127,7 +127,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 		cleanupPaths(tmpPath)
 		return nil, nil, err
 	}
-	tmpCol, err := createCollectionWithNamespace(tmpFile, options, true)
+	tmpCol, err := createTableWithNamespace(tmpFile, options, true)
 	if err != nil {
 		_ = tmpFile.Close()
 		cleanupPaths(tmpPath)
@@ -178,7 +178,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 	}
 	openOpts := options
 	openOpts.Indexes = nil
-	finalCol, err := openCollection(finalFile, openOpts, collectionOpenConfig{
+	finalCol, err := openTable(finalFile, openOpts, collectionOpenConfig{
 		checkpointGroupRecovery: true,
 	})
 	if err != nil {
@@ -187,7 +187,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 		return nil, nil, err
 	}
 
-	member := NamedCollection{Name: name, Collection: finalCol}
+	member := NamedTable{Name: name, Table: finalCol}
 	if g.walBacked {
 		err = g.addMemberWALBackedLocked(member)
 	} else {
@@ -205,22 +205,22 @@ func (g *CheckpointGroup) CreateAndAddMember(
 	return finalFile, finalCol, nil
 }
 
-// AddMember atomically adds a fresh, empty collection (such as a lazily
-// materialized split/schema transition capture collection) to an active
+// AddMember atomically adds a fresh, empty table (such as a lazily
+// materialized split/schema transition capture table) to an active
 // CheckpointGroup. It first checkpoints the existing members, validates the new
-// collection and directory membership, atomically replaces checkpoint.roots or
+// table and directory membership, atomically replaces checkpoint.roots or
 // checkpoint.vgc on disk, and only then binds the member into the live group.
-// Calling AddMember again with the already-owned (Name, Collection) pair is a
+// Calling AddMember again with the already-owned (Name, Table) pair is a
 // no-op.
-func (g *CheckpointGroup) AddMember(member NamedCollection) error {
+func (g *CheckpointGroup) AddMember(member NamedTable) error {
 	if g == nil {
 		return ErrCheckpointGroupOwned
 	}
 	if member.Name == "" {
-		return ErrCollectionName
+		return ErrTableName
 	}
-	if member.Collection == nil {
-		return fmt.Errorf("%w: nil collection %q", ErrTxnCollection, member.Name)
+	if member.Table == nil {
+		return fmt.Errorf("%w: nil table %q", ErrTxnTable, member.Name)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -228,13 +228,13 @@ func (g *CheckpointGroup) AddMember(member NamedCollection) error {
 		return err
 	}
 	if existing := g.byName[member.Name]; existing != nil {
-		if existing == member.Collection {
+		if existing == member.Table {
 			return nil
 		}
 		return fmt.Errorf("%w: member %q already owned by another handle", ErrCheckpointGroupOwned, member.Name)
 	}
 	if len(g.members)+1 > checkpointGroupMaxMembers {
-		return fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnCollection)
+		return fmt.Errorf("%w: checkpoint group member limit exceeded", ErrTxnTable)
 	}
 	if g.walBacked {
 		return g.addMemberWALBackedLocked(member)
@@ -242,7 +242,7 @@ func (g *CheckpointGroup) AddMember(member NamedCollection) error {
 	return g.addMemberLegacyLocked(member)
 }
 
-func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error {
+func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedTable) error {
 	if g.rootVectorSequence > math.MaxUint64-2 {
 		return ErrCheckpointGroupSequence
 	}
@@ -258,20 +258,20 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, g.log.poison)
 	}
 
-	c := member.Collection
+	c := member.Table
 	nameDigest := sha256.Sum256([]byte(member.Name))
 	for _, existing := range g.members {
 		if existing.collection == c || existing.nameDigest == nameDigest {
-			return fmt.Errorf("%w: duplicate member %q", ErrTxnCollection, member.Name)
+			return fmt.Errorf("%w: duplicate member %q", ErrTxnTable, member.Name)
 		}
 	}
 
-	order := make([]*Collection, 0, len(g.members)+1)
+	order := make([]*Table, 0, len(g.members)+1)
 	for _, existing := range g.members {
 		order = append(order, existing.collection)
 	}
 	order = append(order, c)
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, col := range order {
 		col.writer.Lock()
 	}
@@ -290,7 +290,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error
 			return fmt.Errorf("%w: member %q is not adoptable into WAL-backed checkpoint group", ErrDatabaseTransactionUnsupportedLane, member.Name)
 		}
 	} else if !walBackedCheckpointLaneSupported(c) {
-		return fmt.Errorf("%w: member %q is not a journal-less buffered collection", ErrDatabaseTransactionUnsupportedLane, member.Name)
+		return fmt.Errorf("%w: member %q is not a journal-less buffered table", ErrDatabaseTransactionUnsupportedLane, member.Name)
 	}
 	if c.Len() != 0 {
 		return fmt.Errorf("%w: lazy member %q must be empty", ErrCheckpointGroupCorrupt, member.Name)
@@ -309,7 +309,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error
 	for _, existing := range g.members {
 		if existing.storeID == c.storeID ||
 			(c.journalID != ([16]byte{}) && existing.journalID == c.journalID) {
-			return fmt.Errorf("%w: duplicate member identity for %q", ErrTxnCollection, member.Name)
+			return fmt.Errorf("%w: duplicate member identity for %q", ErrTxnTable, member.Name)
 		}
 	}
 
@@ -347,7 +347,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error
 	g.rootVectorCheckpoint = newRV
 
 	if g.opts.WALBackedAdoptExisting {
-		if err := adoptCollectionForWALBackedLocked(c); err != nil {
+		if err := adoptTableForWALBackedLocked(c); err != nil {
 			return g.poisonLocked(err)
 		}
 	}
@@ -359,7 +359,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error
 		return g.poisonLocked(err)
 	}
 
-	g.log.registerCollectionLocked(c)
+	g.log.registerTableLocked(c)
 	c.checkpointGroup.Store(g)
 	g.rootVectorSequence = selected.Sequence
 	g.members = nextMembers
@@ -368,7 +368,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedCollection) error
 	return nil
 }
 
-func (g *CheckpointGroup) addMemberLegacyLocked(member NamedCollection) error {
+func (g *CheckpointGroup) addMemberLegacyLocked(member NamedTable) error {
 	if g.sequence >= math.MaxUint64-1 {
 		return ErrCheckpointGroupSequence
 	}
@@ -387,20 +387,20 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedCollection) error {
 		return ErrCheckpointGroupCorrupt
 	}
 
-	c := member.Collection
+	c := member.Table
 	nameDigest := sha256.Sum256([]byte(member.Name))
 	for _, existing := range g.members {
 		if existing.collection == c || existing.nameDigest == nameDigest {
-			return fmt.Errorf("%w: duplicate member %q", ErrTxnCollection, member.Name)
+			return fmt.Errorf("%w: duplicate member %q", ErrTxnTable, member.Name)
 		}
 	}
 
-	order := make([]*Collection, 0, len(g.members)+1)
+	order := make([]*Table, 0, len(g.members)+1)
 	for _, existing := range g.members {
 		order = append(order, existing.collection)
 	}
 	order = append(order, c)
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, col := range order {
 		col.writer.Lock()
 	}
@@ -418,7 +418,7 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedCollection) error {
 		return fmt.Errorf("%w: member %q has no conditional journal", ErrDatabaseTransactionUnsupportedLane, member.Name)
 	}
 	if c.journal.Cursor() != 0 {
-		return fmt.Errorf("%w: lazy member %q journal is not empty", ErrTxnCollection, member.Name)
+		return fmt.Errorf("%w: lazy member %q journal is not empty", ErrTxnTable, member.Name)
 	}
 	if c.Len() != 0 {
 		return fmt.Errorf("%w: lazy member %q must be empty", ErrCheckpointGroupCorrupt, member.Name)
@@ -435,7 +435,7 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedCollection) error {
 	}
 	for _, existing := range g.members {
 		if existing.storeID == c.storeID || existing.journalID == c.journalID {
-			return fmt.Errorf("%w: duplicate member identity for %q", ErrTxnCollection, member.Name)
+			return fmt.Errorf("%w: duplicate member identity for %q", ErrTxnTable, member.Name)
 		}
 	}
 
@@ -494,7 +494,7 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedCollection) error {
 	if !g.walBacked {
 		pinCheckpointGroupAdaptiveJournalLocked(c)
 	}
-	g.log.registerCollectionLocked(c)
+	g.log.registerTableLocked(c)
 	c.checkpointGroup.Store(g)
 	g.sequence = nextCert.sequence
 	g.members = nextMembers

@@ -2949,7 +2949,7 @@ func (p *Parser) appendFromRef(ref TableRef) error {
 	p.from = append(p.from, ref)
 	p.out.From = p.from
 	if len(p.from) > maxClauseItems {
-		return p.errfAt(ref.Pos, "a statement may join at most %d collections", maxClauseItems)
+		return p.errfAt(ref.Pos, "a statement may join at most %d tables", maxClauseItems)
 	}
 	return nil
 }
@@ -3197,17 +3197,17 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			}
 			return ref, nil
 		}
-		if err := p.checkNameable("a collection name"); err != nil {
+		if err := p.checkNameable("a table name"); err != nil {
 			return ref, err
 		}
 	case tokQuotedIdent:
 	case tokLParen:
 		return p.parseDerivedTableRef(ref, nil)
 	default:
-		return ref, p.errHere("expected a collection name")
+		return ref, p.errHere("expected a table name")
 	}
 	if p.tok.text == "" {
-		return ref, p.errHere("a collection name may not be empty")
+		return ref, p.errHere("a table name may not be empty")
 	}
 	headTok := p.tok
 	ref.Name = p.internToken(p.tok)
@@ -3226,7 +3226,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		case isPublicSchemaToken(headTok):
 			isPublic = true
 		default:
-			return ref, p.errHere("qualified collection names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
+			return ref, p.errHere("qualified table names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
 		}
 		p.advance() // '.'
 		switch p.tok.kind {
@@ -3237,7 +3237,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		case tokQuotedIdent:
 		default:
 			if isPublic {
-				return ref, p.errHere("expected a collection name after public.")
+				return ref, p.errHere("expected a table name after public.")
 			}
 			return ref, p.errHere("expected a catalog table name after " + schemaPrefix + ".")
 		}
@@ -3249,7 +3249,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		if isPublic {
 			ref.Name = tableName
 		} else {
-			ref.Name = qualifySchemaCollection(schemaPrefix, tableName)
+			ref.Name = qualifySchemaTable(schemaPrefix, tableName)
 		}
 		defaultAlias = tableName
 	}
@@ -3257,7 +3257,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	if err != nil {
 		return ref, err
 	}
-	// The alias defaults to the collection name, so resolution compares
+	// The alias defaults to the table name, so resolution compares
 	// against one field rather than two and can never disagree about which of
 	// them a qualified path meant.
 	ref.Alias, ref.HasAlias = defaultAlias, alias != ""
@@ -4418,7 +4418,7 @@ func (p *Parser) parseLockingClause() error {
 		p.advance()
 		ext := p.extensions()
 		for {
-			name, _, err := p.parseCollectionName()
+			name, _, err := p.parseTableName()
 			if err != nil {
 				return err
 			}

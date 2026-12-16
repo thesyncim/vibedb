@@ -166,9 +166,9 @@ type relationJoinStage struct {
 	// keyPositions and keyReversed are cold SQL-diagnostic provenance. Keeping
 	// them parallel to keys preserves the compact relationJoinKey used by every
 	// hash/probe row while retaining the authored operator and operand order.
-	keyPositions []int
-	keyReversed  []bool
-	using        []relationJoinUsing
+	keyPositions    []int
+	keyReversed     []bool
+	using           []relationJoinUsing
 	contains        []relationJoinContains
 	regexes         []relationJoinRegex
 	comparisons     []relationJoinComparison
@@ -195,12 +195,12 @@ func requiresGeneralizedRelationJoin(tree *sqlast.SelectStmt) bool {
 	if tree == nil || len(tree.From) <= 1 {
 		return false
 	}
-	if tree.From[0].Kind != sqlast.RelationCollection {
+	if tree.From[0].Kind != sqlast.RelationTable {
 		return true
 	}
 	for i := 1; i < len(tree.From); i++ {
 		ref := &tree.From[i]
-		if ref.Kind != sqlast.RelationCollection ||
+		if ref.Kind != sqlast.RelationTable ||
 			(ref.Join != sqlast.JoinInner && ref.Join != sqlast.JoinLeft) ||
 			ref.On == nil || ref.On.Residual || len(ref.On.Keys) != 1 {
 			return true
@@ -263,7 +263,7 @@ func (s *Statement) prepareRelationJoin(
 		op.ref = ref
 		op.offset = columns
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			op.physical = true
 			op.names = []string{"*"}
 			op.columns = 1
@@ -766,7 +766,7 @@ func (j *statementRelationJoin) materializeOperand(
 
 	var cursor Cursor
 	if op.physical {
-		nestedSource, err := src.subquerySource(owner.Collection(), op.ref.Name)
+		nestedSource, err := src.subquerySource(owner.Table(), op.ref.Name)
 		if err != nil {
 			return err
 		}
@@ -798,7 +798,7 @@ func (j *statementRelationJoin) materializeOperand(
 		if base < 0 || base+n > len(args) {
 			return fmt.Errorf("query: invalid joined derived placeholder range")
 		}
-		nestedSource, err := src.subquerySource(owner.Collection(), op.stmt.Collection())
+		nestedSource, err := src.subquerySource(owner.Table(), op.stmt.Table())
 		if err != nil {
 			return err
 		}
@@ -2662,7 +2662,7 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 			algo = j.lastAlgorithm[i]
 		}
 		item := explainJoin{
-			Collection: collection,
+			Table:      collection,
 			Type:       relationJoinTypeName(ref.Join),
 			AccessPath: "relation-spool",
 			Algorithm:  stage.algorithm,
@@ -2675,7 +2675,7 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 			item.AccessPath = "function-apply"
 			// A SELECT-list unnest(...) item has an internal, unspellable
 			// alias; show the function name.
-			item.Collection = strings.TrimPrefix(collection, "\x00")
+			item.Table = strings.TrimPrefix(collection, "\x00")
 		} else if algo == joinAlgoIndexNestedLoop || stage.algorithm == joinAlgoIndexNestedLoop {
 			item.AccessPath = joinAlgoIndexNestedLoop
 			item.Algorithm = joinAlgoIndexNestedLoop
@@ -2752,7 +2752,7 @@ func (o *relationJoinOperand) boundRows() int {
 	return o.bound.rows
 }
 
-func (j *statementRelationJoin) drivingCollection() string {
+func (j *statementRelationJoin) drivingTable() string {
 	if j == nil {
 		return ""
 	}
@@ -2761,11 +2761,11 @@ func (j *statementRelationJoin) drivingCollection() string {
 		switch {
 		case op.physical:
 			return op.ref.Name
-		case op.stmt != nil && op.stmt.Collection() != "":
-			return op.stmt.Collection()
+		case op.stmt != nil && op.stmt.Table() != "":
+			return op.stmt.Table()
 		case op.cte != nil && op.cte.def != nil && op.cte.def.stmt != nil &&
-			op.cte.def.stmt.Collection() != "":
-			return op.cte.def.stmt.Collection()
+			op.cte.def.stmt.Table() != "":
+			return op.cte.def.stmt.Table()
 		}
 	}
 	return ""

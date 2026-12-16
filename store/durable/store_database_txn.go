@@ -11,43 +11,43 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// Multi-collection durable write.
+// Multi-table durable write.
 //
-// UpdateCollections is the caller-owned write dual of SnapshotCollections:
+// UpdateTables is the caller-owned write dual of SnapshotTables:
 // stage every dirty participant, prepare a kind-4 conditional record in each
 // journal, append and sync one decision record (the sole atomic commit point),
 // then publish under every snapshotGate held at once. Database.Update wraps the
 // same protocol over the catalog.
 //
-// A write set that dirties exactly one collection takes today's
-// Collection.Update path unchanged — no conditional record, no decision, one
+// A write set that dirties exactly one table takes today's
+// Table.Update path unchanged — no conditional record, no decision, one
 // sync, byte-identical journal output.
 
 const txnMarkerFilename = "txn.vtm"
 
 var (
 	// ErrDatabaseTransactionUnsupportedLane reports that a target's
-	// durability lane cannot join a multi-collection commit. Supported lanes
+	// durability lane cannot join a multi-table commit. Supported lanes
 	// are sync-journal and buffered-journal; buffered-volatile, async-COW, and
 	// chain-fence are refused with nothing staged.
 	ErrDatabaseTransactionUnsupportedLane = errors.New(
 		"vibedb: a database transaction requires a journal-backed lane (sync-journal or buffered-journal)",
 	)
-	// ErrTxnTooLarge reports that a multi-collection commit exceeds a
-	// cross-target bound (collections, documents, bytes, or decision
+	// ErrTxnTooLarge reports that a multi-table commit exceeds a
+	// cross-target bound (tables, documents, bytes, or decision
 	// record capacity). Nothing was staged.
 	ErrTxnTooLarge = errors.New(
 		"vibedb: database transaction exceeds a bounded limit",
 	)
-	// ErrTxnLimitsRequired reports that UpdateCollections received a zero
+	// ErrTxnLimitsRequired reports that UpdateTables received a zero
 	// TxnLimits dimension for a K ≥ 2 commit. The primitive never substitutes
 	// defaults; Database.Update owns that normalization.
 	ErrTxnLimitsRequired = errors.New(
 		"vibedb: database transaction requires explicit non-zero TxnLimits",
 	)
-	// ErrTxnCollection reports a nil target, an unnamed collection, a
-	// duplicate name, or a DatabaseBatch.Collection name outside the member set.
-	ErrTxnCollection = errors.New(
+	// ErrTxnTable reports a nil target, an unnamed table, a
+	// duplicate name, or a DatabaseBatch.Table name outside the member set.
+	ErrTxnTable = errors.New(
 		"vibedb: invalid database transaction participant",
 	)
 	// ErrTxnLogPoisoned reports that a prior decision-sync failure poisoned the
@@ -111,14 +111,14 @@ type TxnLog struct {
 	undischarged int
 	poison       error
 	// checkpointGroup exclusively owns decision append/recycle while attached.
-	// It is protected by commitMu. Ordinary UpdateCollections must never borrow
+	// It is protected by commitMu. Ordinary UpdateTables must never borrow
 	// the marker during that interval.
 	checkpointGroup        *CheckpointGroup
 	checkpointGroupRetired bool
 
 	regMu       sync.Mutex
-	registered  map[*Collection]struct{}
-	collections []*Collection
+	registered  map[*Table]struct{}
+	collections []*Table
 }
 
 func (l *TxnLog) checkpointGroupOwned() bool {
@@ -142,7 +142,7 @@ func (l *TxnLog) checkpointGroupMutationFenced() bool {
 }
 
 // NewTxnLog constructs an unminted decision-log owner for a fresh catalog.
-// Any pre-existing txn.vtm is refused: only OpenCollectionsWithTransactions
+// Any pre-existing txn.vtm is refused: only OpenTablesWithTransactions
 // may reopen a marker because decision-log recycle requires the complete live
 // target catalog. The mint fence runs at the head of the first K ≥ 2
 // commit.
@@ -212,7 +212,7 @@ func newTxnLogDirectory(
 		rootInfo:   rootInfo,
 		opts:       options,
 		nextTxnID:  1,
-		registered: make(map[*Collection]struct{}),
+		registered: make(map[*Table]struct{}),
 	}
 	return log, nil
 }
@@ -230,7 +230,7 @@ func (l *TxnLog) Options() TxnLogOptions {
 
 // ReconfigureUnminted replaces the retained transaction-marker profile before
 // txn.vtm exists. It never opens or adopts an existing marker and performs no
-// durable writes. Every registered collection must still be the exact regular
+// durable writes. Every registered table must still be the exact regular
 // entry in this log's pinned physical directory, and the directory must contain
 // no conditional recovery record that could depend on an earlier marker.
 func (l *TxnLog) ReconfigureUnminted(options TxnLogOptions) error {
@@ -277,7 +277,7 @@ func (l *TxnLog) ReconfigureUnminted(options TxnLogOptions) error {
 // EnsureMinted eagerly creates txn.vtm with the retained profile. The complete
 // registered catalog is re-proved against the pinned directory before create,
 // and the created or already-open marker is then re-proved against every
-// registered collection. A marker that races into existence is refused by the
+// registered table. A marker that races into existence is refused by the
 // same fail-closed O_EXCL fence used by commit.
 func (l *TxnLog) EnsureMinted() error {
 	if l == nil {
@@ -382,16 +382,16 @@ func (l *TxnLog) Close() error {
 	return errors.Join(markerErr, rootErr)
 }
 
-// ValidateCollections proves that every named collection is an exact live
+// ValidateTables proves that every named table is an exact live
 // regular-file entry in the physical directory owned by this transaction log.
 // It performs no registration, marker minting, staging, or publication.
 //
 // Integration layers use this before they admit work whose apply path may
-// require a multi-collection decision. The commit path repeats the same proof:
+// require a multi-table decision. The commit path repeats the same proof:
 // this construction-time check prevents a static wiring error from being
 // discovered only after a committed command reaches apply; it is not a lease
 // over future namespace changes.
-func (l *TxnLog) ValidateCollections(members []NamedCollection) error {
+func (l *TxnLog) ValidateTables(members []NamedTable) error {
 	ordered, err := validateTxnMembers(members)
 	if err != nil {
 		return err
@@ -400,16 +400,16 @@ func (l *TxnLog) ValidateCollections(members []NamedCollection) error {
 		return nil
 	}
 	if l == nil {
-		return fmt.Errorf("%w: nil transaction log", ErrTxnCollection)
+		return fmt.Errorf("%w: nil transaction log", ErrTxnTable)
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
 	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
 	adopt := l.checkpointGroup != nil && l.checkpointGroup.opts.WALBackedAdoptExisting
-	return l.validateCollectionsForModeLocked(ordered, walBacked, adopt)
+	return l.validateTablesForModeLocked(ordered, walBacked, adopt)
 }
 
-func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked, adoptExisting bool) error {
+func (l *TxnLog) validateTablesForMode(members []NamedTable, walBacked, adoptExisting bool) error {
 	ordered, err := validateTxnMembers(members)
 	if err != nil {
 		return err
@@ -418,24 +418,24 @@ func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked
 		return nil
 	}
 	if l == nil {
-		return fmt.Errorf("%w: nil transaction log", ErrTxnCollection)
+		return fmt.Errorf("%w: nil transaction log", ErrTxnTable)
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	return l.validateCollectionsForModeLocked(ordered, walBacked, adoptExisting)
+	return l.validateTablesForModeLocked(ordered, walBacked, adoptExisting)
 }
 
-// validateCollectionsLocked performs ValidateCollections' live-handle and
+// validateTablesLocked performs ValidateTables' live-handle and
 // directory proof while commitMu is held. Commit admission uses it before
 // adding caller-supplied handles to the persistent catalog registry, so a
 // definite invalid-member refusal cannot brick all later commits.
-func (l *TxnLog) validateCollectionsLocked(ordered []NamedCollection) error {
+func (l *TxnLog) validateTablesLocked(ordered []NamedTable) error {
 	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
 	adopt := l.checkpointGroup != nil && l.checkpointGroup.opts.WALBackedAdoptExisting
-	return l.validateCollectionsForModeLocked(ordered, walBacked, adopt)
+	return l.validateTablesForModeLocked(ordered, walBacked, adopt)
 }
 
-func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, walBacked, adoptExisting bool) error {
+func (l *TxnLog) validateTablesForModeLocked(ordered []NamedTable, walBacked, adoptExisting bool) error {
 	if l.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
 	}
@@ -454,31 +454,31 @@ func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, wal
 			)
 		}
 	}
-	var stackOrder [8]NamedCollection
-	var members []NamedCollection
+	var stackOrder [8]NamedTable
+	var members []NamedTable
 	if len(ordered) <= len(stackOrder) {
 		members = stackOrder[:len(ordered)]
 	} else {
-		members = make([]NamedCollection, len(ordered))
+		members = make([]NamedTable, len(ordered))
 	}
 	copy(members, ordered)
-	sortNamedCollectionSnapshotOrder(members)
+	sortNamedTableSnapshotOrder(members)
 	for i := range members {
-		members[i].Collection.writer.Lock()
+		members[i].Table.writer.Lock()
 	}
 	defer func() {
 		for i := len(members) - 1; i >= 0; i-- {
-			members[i].Collection.writer.Unlock()
+			members[i].Table.writer.Unlock()
 		}
 	}()
 	for i := range members {
-		collection := members[i].Collection
+		collection := members[i].Table
 		name := members[i].Name
 		if collection.closed {
-			return fmt.Errorf("%w: closed collection %q", ErrTxnCollection, name)
+			return fmt.Errorf("%w: closed table %q", ErrTxnTable, name)
 		}
 		if failure := collection.PersistenceError(); failure != nil {
-			return fmt.Errorf("vibedb: collection %q persistence: %w", name, failure)
+			return fmt.Errorf("vibedb: table %q persistence: %w", name, failure)
 		}
 		if walBacked {
 			if adoptExisting {
@@ -492,7 +492,7 @@ func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, wal
 			return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
 		}
 		if collection.file == nil {
-			return fmt.Errorf("%w: closed collection %q", ErrTxnCollection, name)
+			return fmt.Errorf("%w: closed table %q", ErrTxnTable, name)
 		}
 		var matches bool
 		var matchErr error
@@ -503,7 +503,7 @@ func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, wal
 		}
 		if matchErr != nil {
 			return fmt.Errorf(
-				"vibedb: prove collection %q transaction directory: %w",
+				"vibedb: prove table %q transaction directory: %w",
 				name, matchErr,
 			)
 		}
@@ -514,18 +514,18 @@ func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, wal
 	return nil
 }
 
-// registerCollection records c as catalog-scoped under this log so a later
+// registerTable records c as catalog-scoped under this log so a later
 // decision-sync failure poisons it alongside commit targets.
-func (l *TxnLog) registerCollection(c *Collection) {
+func (l *TxnLog) registerTable(c *Table) {
 	if l == nil || c == nil {
 		return
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	l.registerCollectionLocked(c)
+	l.registerTableLocked(c)
 }
 
-func (l *TxnLog) registerCollectionUnlessCheckpointGroup(c *Collection) error {
+func (l *TxnLog) registerTableUnlessCheckpointGroup(c *Table) error {
 	if l == nil || c == nil {
 		return nil
 	}
@@ -534,18 +534,18 @@ func (l *TxnLog) registerCollectionUnlessCheckpointGroup(c *Collection) error {
 	if l.checkpointGroup != nil || l.checkpointGroupRetired {
 		return ErrCheckpointGroupOwned
 	}
-	l.registerCollectionLocked(c)
+	l.registerTableLocked(c)
 	return nil
 }
 
-// AdoptCollection attaches a freshly published collection to an already-open
+// AdoptTable attaches a freshly published table to an already-open
 // catalog transaction log. It is intentionally not a recovery API: the
-// collection must have an empty paired journal. The proof and registration run
+// table must have an empty paired journal. The proof and registration run
 // under the log commit fence, so the handle cannot be admitted concurrently
 // with a decision append.
-func (l *TxnLog) AdoptCollection(c *Collection) error {
+func (l *TxnLog) AdoptTable(c *Table) error {
 	if l == nil || c == nil {
-		return fmt.Errorf("%w: nil collection", ErrTxnCollection)
+		return fmt.Errorf("%w: nil table", ErrTxnTable)
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
@@ -558,27 +558,27 @@ func (l *TxnLog) AdoptCollection(c *Collection) error {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	if c.closed || c.file == nil || !databaseTxnLaneSupported(c) {
-		return fmt.Errorf("%w: collection is not transaction-capable", ErrTxnCollection)
+		return fmt.Errorf("%w: table is not transaction-capable", ErrTxnTable)
 	}
 	if !c.journalEnabled() || c.journal.Cursor() != 0 {
 		return fmt.Errorf(
-			"%w: adopted collection journal is not empty", ErrTxnCollection,
+			"%w: adopted table journal is not empty", ErrTxnTable,
 		)
 	}
 	matches, err := storeio.FileMatchesDirectory(l.rootInfo, c.file)
 	if err != nil {
 		return fmt.Errorf(
-			"vibedb: prove adopted collection transaction directory: %w", err,
+			"vibedb: prove adopted table transaction directory: %w", err,
 		)
 	}
 	if !matches {
 		return ErrTransactionLogDirectoryMismatch
 	}
-	l.registerCollectionLocked(c)
+	l.registerTableLocked(c)
 	return nil
 }
 
-func (l *TxnLog) registerCollectionLocked(c *Collection) {
+func (l *TxnLog) registerTableLocked(c *Table) {
 	if c == nil {
 		return
 	}
@@ -591,21 +591,21 @@ func (l *TxnLog) registerCollectionLocked(c *Collection) {
 	l.collections = append(l.collections, c)
 }
 
-// DetachCollection removes one live collection from this log's catalog scope.
+// DetachTable removes one live table from this log's catalog scope.
 // If the current marker contains decisions, detach first folds every registered
 // target past its current-epoch conditionals and recycles the marker to an
 // empty epoch. It then checkpoints the target's remaining ordinary journal
-// window so the exact handle can be passed back to [TxnLog.AdoptCollection] if
+// window so the exact handle can be passed back to [TxnLog.AdoptTable] if
 // the caller's catalog mutation definitely did not publish.
 //
 // The complete discharge and unregister run under commitMu. On error the
-// collection remains registered; callers must not close or unlink it. The
-// caller must keep the collection out of concurrent UpdateCollections member
-// sets until the catalog mutation publishes or AdoptCollection rolls it back,
+// table remains registered; callers must not close or unlink it. The
+// caller must keep the table out of concurrent UpdateTables member
+// sets until the catalog mutation publishes or AdoptTable rolls it back,
 // because a commit automatically registers every supplied member.
-func (l *TxnLog) DetachCollection(c *Collection) error {
+func (l *TxnLog) DetachTable(c *Table) error {
 	if l == nil || c == nil {
-		return fmt.Errorf("%w: nil collection", ErrTxnCollection)
+		return fmt.Errorf("%w: nil table", ErrTxnTable)
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
@@ -637,12 +637,12 @@ func (l *TxnLog) DetachCollection(c *Collection) error {
 
 	// A marker recycle consumes every conditional window, but the target may
 	// still hold a later ordinary atomic/delta window. Empty that window too so
-	// rollback can use AdoptCollection's deliberately strict empty-journal seam.
+	// rollback can use AdoptTable's deliberately strict empty-journal seam.
 	c.writer.Lock()
 	var checkpointErr error
 	if c.closed || c.file == nil || !databaseTxnLaneSupported(c) {
 		checkpointErr = fmt.Errorf(
-			"%w: collection is not transaction-capable", ErrTxnCollection,
+			"%w: table is not transaction-capable", ErrTxnTable,
 		)
 	} else if c.journalEnabled() && c.journal.Cursor() != 0 {
 		checkpointErr = c.checkpointPastConditionalsLocked(nil, 0)
@@ -652,20 +652,20 @@ func (l *TxnLog) DetachCollection(c *Collection) error {
 		return checkpointErr
 	}
 
-	l.unregisterCollectionLocked(c)
+	l.unregisterTableLocked(c)
 	return nil
 }
 
-func (l *TxnLog) unregisterCollection(c *Collection) {
+func (l *TxnLog) unregisterTable(c *Table) {
 	if l == nil || c == nil {
 		return
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	l.unregisterCollectionLocked(c)
+	l.unregisterTableLocked(c)
 }
 
-func (l *TxnLog) unregisterCollectionLocked(c *Collection) {
+func (l *TxnLog) unregisterTableLocked(c *Table) {
 	l.regMu.Lock()
 	defer l.regMu.Unlock()
 	if _, ok := l.registered[c]; !ok {
@@ -683,21 +683,21 @@ func (l *TxnLog) unregisterCollectionLocked(c *Collection) {
 	}
 }
 
-func (l *TxnLog) registeredCollections() []*Collection {
+func (l *TxnLog) registeredTables() []*Table {
 	l.regMu.Lock()
 	defer l.regMu.Unlock()
-	out := make([]*Collection, len(l.collections))
+	out := make([]*Table, len(l.collections))
 	copy(out, l.collections)
 	return out
 }
 
-// DatabaseBatch is the per-commit staging handle passed to UpdateCollections /
-// Database.Update. Collection returns the WriteBatch for a member name;
-// CollectionHandle avoids a name lookup when the caller already owns the
+// DatabaseBatch is the per-commit staging handle passed to UpdateTables /
+// Database.Update. Table returns the WriteBatch for a member name;
+// TableHandle avoids a name lookup when the caller already owns the
 // authenticated, pre-opened durable handle.
 type DatabaseBatch struct {
 	byName  map[string]*WriteBatch
-	members []NamedCollection
+	members []NamedTable
 	batches []*WriteBatch
 	owner   *DatabaseBatch
 }
@@ -706,40 +706,40 @@ func (b *DatabaseBatch) owned() bool {
 	return b != nil && b.owner == b
 }
 
-// Collection returns the member WriteBatch for name.
-func (b *DatabaseBatch) Collection(name string) (*WriteBatch, error) {
+// Table returns the member WriteBatch for name.
+func (b *DatabaseBatch) Table(name string) (*WriteBatch, error) {
 	if !b.owned() {
-		return nil, ErrTxnCollection
+		return nil, ErrTxnTable
 	}
 	batch, ok := b.byName[name]
 	if !ok || batch == nil {
-		return nil, fmt.Errorf("%w: %q", ErrTxnCollection, name)
+		return nil, fmt.Errorf("%w: %q", ErrTxnTable, name)
 	}
 	return batch, nil
 }
 
-// CollectionHandle returns the member WriteBatch for an exact pre-opened
+// TableHandle returns the member WriteBatch for an exact pre-opened
 // handle. It performs no string construction or conversion. The target
 // count is transaction-bounded, so a compact linear probe avoids allocating a
 // second map on every commit.
-func (b *DatabaseBatch) CollectionHandle(collection *Collection) (*WriteBatch, error) {
+func (b *DatabaseBatch) TableHandle(collection *Table) (*WriteBatch, error) {
 	if !b.owned() || collection == nil || len(b.members) != len(b.batches) {
-		return nil, ErrTxnCollection
+		return nil, ErrTxnTable
 	}
 	for i := range b.members {
-		if b.members[i].Collection == collection && b.batches[i] != nil {
+		if b.members[i].Table == collection && b.batches[i] != nil {
 			return b.batches[i], nil
 		}
 	}
-	return nil, ErrTxnCollection
+	return nil, ErrTxnTable
 }
 
-// UpdateCollections stages per-collection mutations via fn, then commits the
-// dirty member set. A single dirty member routes through Collection.Update.
+// UpdateTables stages per-table mutations via fn, then commits the
+// dirty member set. A single dirty member routes through Table.Update.
 // K ≥ 2 runs the conditional-prepare / decision-sync / multi-gate publish
 // protocol under log's commit mutex.
 //
-// limits is fail-closed at its zero value for K ≥ 2: UpdateCollections never
+// limits is fail-closed at its zero value for K ≥ 2: UpdateTables never
 // substitutes package defaults.
 var txnBatchWorkspacePool = sync.Pool{
 	New: func() any {
@@ -747,17 +747,17 @@ var txnBatchWorkspacePool = sync.Pool{
 	},
 }
 
-func UpdateCollections(
+func UpdateTables(
 	log *TxnLog,
-	members []NamedCollection,
+	members []NamedTable,
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
 	if fn == nil {
-		return errors.New("vibedb: UpdateCollections requires a function")
+		return errors.New("vibedb: UpdateTables requires a function")
 	}
 	if log == nil {
-		return fmt.Errorf("%w: nil transaction log", ErrTxnCollection)
+		return fmt.Errorf("%w: nil transaction log", ErrTxnTable)
 	}
 	log.commitMu.Lock()
 	groupOwned := log.checkpointGroup != nil || log.checkpointGroupRetired
@@ -803,7 +803,7 @@ func UpdateCollections(
 	}
 	if len(dirty) == 1 {
 		return applyWriteBatchViaUpdate(
-			dirty[0].Collection, batch.byName[dirty[0].Name],
+			dirty[0].Table, batch.byName[dirty[0].Name],
 		)
 	}
 
@@ -814,17 +814,17 @@ func UpdateCollections(
 }
 
 func checkTxnLimits(limits TxnLimits, collections, documents int, bytes int64) error {
-	if limits.MaxCollections == 0 || limits.MaxDocuments == 0 || limits.MaxBytes == 0 {
+	if limits.MaxTables == 0 || limits.MaxDocuments == 0 || limits.MaxBytes == 0 {
 		return ErrTxnLimitsRequired
 	}
-	maxCollections := limits.MaxCollections
-	if maxCollections > storeio.TxnMarkerMaxCollections {
-		maxCollections = storeio.TxnMarkerMaxCollections
+	maxTables := limits.MaxTables
+	if maxTables > storeio.TxnMarkerMaxTables {
+		maxTables = storeio.TxnMarkerMaxTables
 	}
-	if collections > maxCollections {
+	if collections > maxTables {
 		return fmt.Errorf(
-			"%w: MaxCollections %d > %d",
-			ErrTxnTooLarge, collections, maxCollections,
+			"%w: MaxTables %d > %d",
+			ErrTxnTooLarge, collections, maxTables,
 		)
 	}
 	if documents > limits.MaxDocuments {
@@ -839,55 +839,55 @@ func checkTxnLimits(limits TxnLimits, collections, documents int, bytes int64) e
 			ErrTxnTooLarge, bytes, limits.MaxBytes,
 		)
 	}
-	if collections > storeio.TxnMarkerMaxCollections {
+	if collections > storeio.TxnMarkerMaxTables {
 		return fmt.Errorf(
 			"%w: decision participant capacity %d",
-			ErrTxnTooLarge, storeio.TxnMarkerMaxCollections,
+			ErrTxnTooLarge, storeio.TxnMarkerMaxTables,
 		)
 	}
 	return nil
 }
 
-func validateTxnMembers(members []NamedCollection) ([]NamedCollection, error) {
+func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 	if len(members) == 0 {
 		return nil, nil
 	}
-	ordered := append([]NamedCollection(nil), members...)
+	ordered := append([]NamedTable(nil), members...)
 	// Writer seizure uses the process-global snapshot order over handles;
 	// member slice order only names the DatabaseBatch map.
 	seenName := make(map[string]struct{}, len(ordered))
-	seenHandle := make(map[*Collection]string, len(ordered))
+	seenHandle := make(map[*Table]string, len(ordered))
 	for i := range ordered {
 		member := ordered[i]
 		if member.Name == "" {
-			return nil, ErrCollectionName
+			return nil, ErrTableName
 		}
 		if _, dup := seenName[member.Name]; dup {
 			return nil, fmt.Errorf(
-				"%w: duplicate name %q", ErrTxnCollection, member.Name,
+				"%w: duplicate name %q", ErrTxnTable, member.Name,
 			)
 		}
 		seenName[member.Name] = struct{}{}
-		if member.Collection == nil {
+		if member.Table == nil {
 			return nil, fmt.Errorf(
-				"%w: nil collection %q", ErrTxnCollection, member.Name,
+				"%w: nil table %q", ErrTxnTable, member.Name,
 			)
 		}
 		if member.BatchDocumentsHint < 0 ||
-			member.BatchDocumentsHint > member.Collection.options.MaxBatchDocuments {
+			member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
 			return nil, fmt.Errorf(
-				"%w: collection %q batch hint %d exceeds [0,%d]",
-				ErrTxnCollection, member.Name, member.BatchDocumentsHint,
-				member.Collection.options.MaxBatchDocuments,
+				"%w: table %q batch hint %d exceeds [0,%d]",
+				ErrTxnTable, member.Name, member.BatchDocumentsHint,
+				member.Table.options.MaxBatchDocuments,
 			)
 		}
-		if previous, exists := seenHandle[member.Collection]; exists {
+		if previous, exists := seenHandle[member.Table]; exists {
 			return nil, fmt.Errorf(
-				"vibedb: one durable collection cannot be cataloged as both %q and %q",
+				"vibedb: one durable table cannot be cataloged as both %q and %q",
 				previous, member.Name,
 			)
 		}
-		seenHandle[member.Collection] = member.Name
+		seenHandle[member.Table] = member.Name
 	}
 	return ordered, nil
 }
@@ -920,7 +920,7 @@ func closeDatabaseBatch(batch *DatabaseBatch) {
 	batch.batches = nil
 }
 
-func applyWriteBatchViaUpdate(c *Collection, src *WriteBatch) error {
+func applyWriteBatchViaUpdate(c *Table, src *WriteBatch) error {
 	if c == nil {
 		return ErrClosed
 	}
@@ -930,7 +930,7 @@ func applyWriteBatchViaUpdate(c *Collection, src *WriteBatch) error {
 	return c.applyPreparedPrimaryBatch(src)
 }
 
-func databaseTxnLaneSupported(c *Collection) bool {
+func databaseTxnLaneSupported(c *Table) bool {
 	return c.syncJournalLane() || c.bufferedJournalAckLane()
 }
 
@@ -943,8 +943,8 @@ var (
 )
 
 func (l *TxnLog) commitMulti(
-	dirty []NamedCollection,
-	members []NamedCollection,
+	dirty []NamedTable,
+	members []NamedTable,
 	byName map[string]*WriteBatch,
 	limits TxnLimits,
 ) (err error) {
@@ -953,11 +953,11 @@ func (l *TxnLog) commitMulti(
 	if l.checkpointGroup != nil || l.checkpointGroupRetired {
 		return ErrCheckpointGroupOwned
 	}
-	if err := l.validateCollectionsLocked(members); err != nil {
+	if err := l.validateTablesLocked(members); err != nil {
 		return err
 	}
 	for _, member := range members {
-		l.registerCollectionLocked(member.Collection)
+		l.registerTableLocked(member.Table)
 	}
 
 	if l.poison != nil {
@@ -980,14 +980,14 @@ func (l *TxnLog) commitMulti(
 		return err
 	}
 
-	order := make([]*Collection, len(dirty))
+	order := make([]*Table, len(dirty))
 	for i := range dirty {
-		order[i] = dirty[i].Collection
+		order[i] = dirty[i].Table
 	}
-	sortCollectionSnapshotOrder(order)
-	nameOf := make(map[*Collection]string, len(dirty))
+	sortTableSnapshotOrder(order)
+	nameOf := make(map[*Table]string, len(dirty))
 	for i := range dirty {
-		nameOf[dirty[i].Collection] = dirty[i].Name
+		nameOf[dirty[i].Table] = dirty[i].Name
 	}
 
 	for _, c := range order {
@@ -1042,7 +1042,7 @@ func (l *TxnLog) commitMulti(
 			// reach commitMulti with a dirty Len()>0 that stages empty, but
 			// refuse closed rather than preparing a hollow record.
 			return fmt.Errorf(
-				"%w: staged empty batch for %q", ErrTxnCollection, nameOf[c],
+				"%w: staged empty batch for %q", ErrTxnTable, nameOf[c],
 			)
 		}
 		staged[i] = st
@@ -1057,14 +1057,14 @@ func (l *TxnLog) commitMulti(
 	header := l.marker.Header()
 	txnID := l.nextTxnID
 	l.nextTxnID++
-	targets := make([]storeio.TxnCollectionRef, len(order))
+	targets := make([]storeio.TxnTableRef, len(order))
 	for i, c := range order {
 		if prepErr := c.preparePrimaryBatchConditionalLocked(
 			&staged[i], header.MarkerID, header.Epoch, txnID, false,
 		); prepErr != nil {
 			return prepErr
 		}
-		targets[i] = storeio.TxnCollectionRef{
+		targets[i] = storeio.TxnTableRef{
 			StoreID:            c.storeID,
 			JournalID:          c.journalID,
 			PreparedGeneration: staged[i].generation,
@@ -1081,7 +1081,7 @@ func (l *TxnLog) commitMulti(
 	var prepareSyncs sync.WaitGroup
 	prepareSyncs.Add(len(order))
 	for i, c := range order {
-		go func(index int, collection *Collection) {
+		go func(index int, collection *Table) {
 			defer prepareSyncs.Done()
 			if syncErr := collection.journal.Sync(collection.journalPowerSafe); syncErr != nil {
 				prepareSyncErrors[index] = collection.poisonJournalCommitOutcomeUnknown(syncErr)
@@ -1106,7 +1106,7 @@ func (l *TxnLog) commitMulti(
 		// outcome; only the fully preflighted capacity refusal is definite.
 		poisoned := journalCommitOutcomeUnknown(appendErr)
 		l.poison = poisoned
-		for _, c := range l.registeredCollections() {
+		for _, c := range l.registeredTables() {
 			_ = joinCatalogCommitOutcomeUnknown(c, appendErr)
 		}
 		return poisoned
@@ -1114,7 +1114,7 @@ func (l *TxnLog) commitMulti(
 	if syncErr := l.marker.Sync(); syncErr != nil {
 		poisoned := journalCommitOutcomeUnknown(syncErr)
 		l.poison = poisoned
-		for _, c := range l.registeredCollections() {
+		for _, c := range l.registeredTables() {
 			_ = joinCatalogCommitOutcomeUnknown(c, syncErr)
 		}
 		return poisoned
@@ -1147,12 +1147,12 @@ func (l *TxnLog) verifyRootDirectoryLocked() error {
 	defer l.regMu.Unlock()
 	for _, collection := range l.collections {
 		if collection == nil || collection.file == nil {
-			return fmt.Errorf("%w: nil registered collection", ErrTxnCollection)
+			return fmt.Errorf("%w: nil registered table", ErrTxnTable)
 		}
 		matches, err := storeio.FileMatchesDirectory(l.rootInfo, collection.file)
 		if err != nil {
 			return fmt.Errorf(
-				"vibedb: prove collection transaction directory: %w", err,
+				"vibedb: prove table transaction directory: %w", err,
 			)
 		}
 		if !matches {
@@ -1180,12 +1180,12 @@ func (l *TxnLog) verifyMarkerDirectoryLocked() error {
 	defer l.regMu.Unlock()
 	for _, collection := range l.collections {
 		if collection == nil || collection.file == nil {
-			return fmt.Errorf("%w: nil registered collection", ErrTxnCollection)
+			return fmt.Errorf("%w: nil registered table", ErrTxnTable)
 		}
 		matches, err := l.marker.MatchesFileDirectory(collection.file)
 		if err != nil {
 			return fmt.Errorf(
-				"vibedb: prove collection transaction directory: %w", err,
+				"vibedb: prove table transaction directory: %w", err,
 			)
 		}
 		if !matches {
@@ -1267,7 +1267,7 @@ func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 	if err != nil {
 		return err
 	}
-	for _, c := range l.registeredCollections() {
+	for _, c := range l.registeredTables() {
 		c.writer.Lock()
 		holds, holdsErr := c.journalHoldsConditional(header.MarkerID, header.Epoch)
 		var foldErr error
@@ -1282,7 +1282,7 @@ func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 			return errors.Join(holdsErr, foldErr)
 		}
 	}
-	for _, c := range l.registeredCollections() {
+	for _, c := range l.registeredTables() {
 		c.writer.Lock()
 		holds, holdsErr := c.journalHoldsConditional(header.MarkerID, header.Epoch)
 		c.writer.Unlock()
@@ -1320,7 +1320,7 @@ func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 		// require a complete reopen/reconciliation before further work.
 		poisoned := journalCommitOutcomeUnknown(recycleErr)
 		l.poison = poisoned
-		for _, c := range l.registeredCollections() {
+		for _, c := range l.registeredTables() {
 			_ = joinCatalogCommitOutcomeUnknown(c, recycleErr)
 		}
 		return poisoned
@@ -1329,10 +1329,10 @@ func (l *TxnLog) foldLaggardsAndRecycleLocked() error {
 	return nil
 }
 
-// Update is the catalog-owned convenience form of UpdateCollections. It holds
+// Update is the catalog-owned convenience form of UpdateTables. It holds
 // the catalog read lock for the member set, lazily mints and attaches a TxnLog,
 // normalizes zero TxnLimits dimensions to the pinned package defaults, and
-// registers every cataloged collection for catalog-scope poison.
+// registers every cataloged table for catalog-scope poison.
 func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	if d == nil {
 		return ErrDatabaseClosed
@@ -1349,16 +1349,16 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	if err != nil {
 		return err
 	}
-	members := make([]NamedCollection, 0, len(d.order))
+	members := make([]NamedTable, 0, len(d.order))
 	for _, entry := range d.order {
-		if err := log.registerCollectionUnlessCheckpointGroup(entry.collection); err != nil {
+		if err := log.registerTableUnlessCheckpointGroup(entry.collection); err != nil {
 			return err
 		}
-		members = append(members, NamedCollection{
-			Name: entry.name, Collection: entry.collection,
+		members = append(members, NamedTable{
+			Name: entry.name, Table: entry.collection,
 		})
 	}
-	return UpdateCollections(log, members, defaultTxnLimits(), fn)
+	return UpdateTables(log, members, defaultTxnLimits(), fn)
 }
 
 // Database↔TxnLog registry. Database open installs the complete recovered log,

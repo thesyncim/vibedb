@@ -99,7 +99,7 @@ func TestCompactOnlineAbandonsThroughAnAbandonList(t *testing.T) {
 	if _, err := collection.CompactOnline(); err != nil {
 		t.Fatalf("compaction after abandon: %v", err)
 	}
-	checkCompactedCollection(t, "abandon", collection, file, want)
+	checkCompactedTable(t, "abandon", collection, file, want)
 }
 
 // TestCompactOnlineAbandonCrashAtEveryCommit crashes a CompactOnline that

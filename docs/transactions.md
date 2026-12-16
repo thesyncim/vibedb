@@ -25,35 +25,35 @@ in the same update. Only send the confirmation after the commit succeeds.
 | --- | --- | --- |
 | Read-write transaction | `db.Update(fn)` / `db.Begin()` | Serializable at commit; `Update` rolls back on error/panic, never auto-retries |
 | Coherent read-only cut | `db.View(fn)` / `db.BeginReadOnly()` | Single database cut at begin; writes return `ErrTxReadOnly` |
-| Heap multi-collection batch | `store.UpdateCollections` | Visibility-atomic to `store.Database.Snapshot`; no persistence |
-| Durable multi-collection batch | `(*durable.Database).Update` | Conditional prepares + `txn.vtm` decision |
+| Heap multi-table batch | `store.UpdateTables` | Visibility-atomic to `store.Database.Snapshot`; no persistence |
+| Durable multi-table batch | `(*durable.Database).Update` | Conditional prepares + `txn.vtm` decision |
 
 ## Visibility and conflict detection
 
 - `View` captures one coherent database cut at begin.
-- `Update` snapshots each collection lazily on first touch plus staged writes
+- `Update` snapshots each table lazily on first touch plus staged writes
   (read-your-writes). Reads inside `Update` are **provisional** until commit
   succeeds (no opacity)—do not emit external side effects before `Commit`.
 - At commit, VibeDB validates exact point reads, absent-key reads, `Put`/`Delete`
   existence assumptions (including ABA), coarse `Range`/`Run` phantom
-  dependencies, and lazy-collection creation against every commit since begin.
+  dependencies, and lazy-table creation against every commit since begin.
 - Per-transaction exact tracking covers up to 4,096 keys / 1 MiB before
-  escalating to a coarse collection dependency; each collection keeps a 4,096-key
+  escalating to a coarse table dependency; each table keeps a 4,096-key
   recent-write ring. Conservative `ErrTxConflict` is a normal retry signal—retry
   the entire closure with backoff against a fresh transaction.
 
 ## Commit protocol and concurrency
 
-- **Locking:** Commit locks all read/written collections in name order.
-  Single-collection transactions commit in parallel across different collections;
-  multi-collection transactions take a database-wide commit lock.
+- **Locking:** Commit locks all read/written tables in name order.
+  Single-table transactions commit in parallel across different tables;
+  multi-table transactions take a database-wide commit lock.
 `Memory` publishes changes together in process. `Buffered` rejects writes
-to multiple collections with `ErrTxUnsupportedLane`. `Durable` provides
-logical failure-atomic publication. Preparing a collection can publish a
+to multiple tables with `ErrTxUnsupportedLane`. `Durable` provides
+logical failure-atomic publication. Preparing a table can publish a
 content-equivalent topology generation, so `Generation may advance` on
 failure even though the documents did not change.
 
-For a durable commit with K dirty collections, K ≥ 2, the decision record
+For a durable commit with K dirty tables, K ≥ 2, the decision record
 links all the prepared writes.
 
 ```mermaid
@@ -76,9 +76,9 @@ database directory to resolve all-or-none before retrying.
 
 | Scope | Resource | Default |
 | --- | --- | ---: |
-| Per dirty collection | Distinct keys / staged bytes | 64 / 16,793,600 B |
-| Whole transaction | Dirty collections / keys / bytes | 16 / 256 / 67,174,400 B |
-| Read tracking | Exact keys / bytes / collections | 4,096 / 1 MiB / 128 |
+| Per dirty table | Distinct keys / staged bytes | 64 / 16,793,600 B |
+| Whole transaction | Dirty tables / keys / bytes | 16 / 256 / 67,174,400 B |
+| Read tracking | Exact keys / bytes / tables | 4,096 / 1 MiB / 128 |
 
 Exceeding a write limit returns `ErrTxTooLarge` and leaves the `Tx` usable.
 Configure whole-transaction write limits via `AdvancedOptions.TxnLimits`.

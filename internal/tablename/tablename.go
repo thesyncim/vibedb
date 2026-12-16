@@ -1,6 +1,6 @@
-// Package collectionname owns the reversible mapping between logical database
-// collection names and portable on-disk filenames.
-package collectionname
+// Package tablename owns the reversible mapping between logical database
+// table names and portable on-disk filenames.
+package tablename
 
 import (
 	"encoding/hex"

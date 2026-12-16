@@ -176,7 +176,7 @@ func snapshotAppendRawForTable(t *table, snapshot *durable.Snapshot, dst []byte,
 
 func collectionContainsKeyForTable(t *table, key []byte) (bool, error) {
 	if t.isColumnar() {
-		return hasColumnarKeyInCollection(t.collection, key)
+		return hasColumnarKeyInTable(t.collection, key)
 	}
 	return t.collection.ContainsKey(key)
 }
@@ -188,9 +188,9 @@ func snapshotContainsKeyForTable(t *table, snapshot *durable.Snapshot, key []byt
 	return snapshot.ContainsKey(key)
 }
 
-// putColumnarSeeds writes a slice of seedDocuments into collection using
+// putColumnarSeeds writes a slice of seedDocuments into table using
 // PutColumnarBatch in bounded chunks.
-func putColumnarSeeds(t *table, collection *durable.Collection, seeds []seedDocument) error {
+func putColumnarSeeds(t *table, collection *durable.Table, seeds []seedDocument) error {
 	if len(seeds) == 0 {
 		return nil
 	}
@@ -200,17 +200,17 @@ func putColumnarSeeds(t *table, collection *durable.Collection, seeds []seedDocu
 		keys[i] = byteview.Bytes(seeds[i].key)
 		docs[i] = seeds[i].document
 	}
-	return putColumnarDocsToCollection(t, collection, keys, docs)
+	return putColumnarDocsToTable(t, collection, keys, docs)
 }
 
 // putColumnarDocs encodes validated JSON documents into typed "VCSB" columnar
-// batches and writes them to t.collection via PutColumnarBatch in bounded
+// batches and writes them to t.table via PutColumnarBatch in bounded
 // chunks of at most columnbatch.MaxBatchRows.
 func putColumnarDocs(t *table, keys [][]byte, docs [][]byte) error {
-	return putColumnarDocsToCollection(t, t.collection, keys, docs)
+	return putColumnarDocsToTable(t, t.collection, keys, docs)
 }
 
-func putColumnarDocsToCollection(t *table, collection *durable.Collection, keys [][]byte, docs [][]byte) error {
+func putColumnarDocsToTable(t *table, collection *durable.Table, keys [][]byte, docs [][]byte) error {
 	if len(keys) != len(docs) {
 		return fmt.Errorf("vibedb: columnar put keys=%d docs=%d mismatch", len(keys), len(docs))
 	}
@@ -278,7 +278,7 @@ func putColumnarDocsToCollection(t *table, collection *durable.Collection, keys 
 
 type rawBinaryKeys [][]byte
 
-func (k rawBinaryKeys) Len() int           { return len(k) }
+func (k rawBinaryKeys) Len() int             { return len(k) }
 func (k rawBinaryKeys) Key(index int) []byte { return k[index] }
 
 // tryInsertColumnarValuesDirect executes a multi-row INSERT ... VALUES directly
@@ -296,7 +296,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		len(tree.Columns) == 0 || len(tree.Rows) == 0 ||
 		len(t.primaries) > 1 || len(t.meta.Indexes) > 0 ||
 		len(t.meta.Checks) > 0 || len(t.meta.ForeignKeys) > 0 ||
-		c.db.replicatedApplyCollection != nil || c.db.replicatedChildStageClaim != nil ||
+		c.db.replicatedApplyTable != nil || c.db.replicatedChildStageClaim != nil ||
 		c.clusterBinding(tree.Table) != nil ||
 		c.tx != nil {
 		return nil, false, nil
@@ -807,9 +807,9 @@ func appendNodeToColumn(col *columnbatch.Column, node vibejson.Node, textBuf []b
 	return textBuf, nil
 }
 
-// getColumnarRowJSONFromCollection performs a point lookup on a "VCSB"
-// collection and appends the matched row encoded as a compact JSON object to dst.
-func getColumnarRowJSONFromCollection(dst []byte, col *durable.Collection, key []byte) ([]byte, bool, error) {
+// getColumnarRowJSONFromTable performs a point lookup on a "VCSB"
+// table and appends the matched row encoded as a compact JSON object to dst.
+func getColumnarRowJSONFromTable(dst []byte, col *durable.Table, key []byte) ([]byte, bool, error) {
 	if col == nil {
 		return dst, false, nil
 	}
@@ -843,9 +843,9 @@ func getColumnarRowJSONFromSnapshot(dst []byte, snap *durable.Snapshot, key []by
 	return appendColumnarBatchRowJSON(dst, batch, 0), true, nil
 }
 
-// hasColumnarKeyInCollection checks whether key exists in a "VCSB" collection
+// hasColumnarKeyInTable checks whether key exists in a "VCSB" table
 // without decoding any column payload (0 columns projected!).
-func hasColumnarKeyInCollection(col *durable.Collection, key []byte) (bool, error) {
+func hasColumnarKeyInTable(col *durable.Table, key []byte) (bool, error) {
 	if col == nil {
 		return false, nil
 	}

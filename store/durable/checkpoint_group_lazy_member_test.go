@@ -20,7 +20,7 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 			userPath := filepath.Join(dir, "user.vjc")
 			capturePath := filepath.Join(dir, "capture.vjc")
 
-			openInitial := func(path string, opaque bool) (*os.File, *Collection) {
+			openInitial := func(path string, opaque bool) (*os.File, *Table) {
 				f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 				if err != nil {
 					t.Fatalf("create %s: %v", path, err)
@@ -50,9 +50,9 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewTxnLog: %v", err)
 			}
-			initialMembers := []NamedCollection{
-				{Name: "system", Collection: sysCol},
-				{Name: "user", Collection: userCol},
+			initialMembers := []NamedTable{
+				{Name: "system", Table: sysCol},
+				{Name: "user", Table: userCol},
 			}
 			group, err := NewCheckpointGroup(log, initialMembers, CheckpointGroupOptions{
 				CheckpointEvery: 64,
@@ -67,13 +67,13 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 				t.Fatalf("initial CheckpointGroupHasMember = (%v, %v, %v), want (true, false, nil)", hasSidecar, hasCapture, err)
 			}
 
-			limits := TxnLimits{MaxCollections: 4, MaxDocuments: 128, MaxBytes: 4 << 20}
+			limits := TxnLimits{MaxTables: 4, MaxDocuments: 128, MaxBytes: 4 << 20}
 			if err := group.UpdateConsecutive(1, 1, initialMembers, limits, func(db *DatabaseBatch) error {
-				sb, err := db.CollectionHandle(sysCol)
+				sb, err := db.TableHandle(sysCol)
 				if err != nil {
 					return err
 				}
-				ub, err := db.CollectionHandle(userCol)
+				ub, err := db.TableHandle(userCol)
 				if err != nil {
 					return err
 				}
@@ -116,10 +116,10 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 				t.Fatalf("post-add CheckpointGroupHasMember = (%v, %v, %v), want (true, true, nil)", hasSidecar, hasCapture, err)
 			}
 
-			allMembers := []NamedCollection{
-				{Name: "system", Collection: sysCol},
-				{Name: "user", Collection: userCol},
-				{Name: "capture", Collection: capCol},
+			allMembers := []NamedTable{
+				{Name: "system", Table: sysCol},
+				{Name: "user", Table: userCol},
+				{Name: "capture", Table: capCol},
 			}
 			if !group.Owns(allMembers) {
 				t.Fatal("group does not own newly added capture member")
@@ -130,15 +130,15 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 			binary.BigEndian.PutUint64(capKey[:], 2)
 			capVal := []byte("captured-transition-entry-2")
 			if err := group.UpdateConsecutive(2, 2, allMembers, limits, func(db *DatabaseBatch) error {
-				sb, err := db.CollectionHandle(sysCol)
+				sb, err := db.TableHandle(sysCol)
 				if err != nil {
 					return err
 				}
-				ub, err := db.CollectionHandle(userCol)
+				ub, err := db.TableHandle(userCol)
 				if err != nil {
 					return err
 				}
-				cb, err := db.CollectionHandle(capCol)
+				cb, err := db.TableHandle(capCol)
 				if err != nil {
 					return err
 				}
@@ -162,9 +162,9 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 			if err := group.Close(); err != nil {
 				t.Fatalf("group.Close: %v", err)
 			}
-			for _, c := range []*Collection{sysCol, userCol, capCol} {
+			for _, c := range []*Table{sysCol, userCol, capCol} {
 				if err := c.Close(); err != nil {
-					t.Fatalf("collection.Close: %v", err)
+					t.Fatalf("table.Close: %v", err)
 				}
 			}
 			if err := log.Close(); err != nil {
@@ -195,19 +195,19 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 				sysOpts.Durability = DurabilityBufferedVisible
 				userOpts.Durability = DurabilityBufferedVisible
 			}
-			reqs := []TransactionCollectionOpen{
+			reqs := []TransactionTableOpen{
 				{File: rsF, Options: sysOpts},
 				{File: ruF, Options: userOpts},
 				{File: rcF, Options: captureOpts},
 			}
 			names := []string{"system", "user", "capture"}
-			var cols []*Collection
+			var cols []*Table
 			var rlog *TxnLog
 			var rgroup *CheckpointGroup
 			if walBacked {
-				cols, rlog, rgroup, err = OpenCollectionsWithWALBackedCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 64})
+				cols, rlog, rgroup, err = OpenTablesWithWALBackedCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 64})
 			} else {
-				cols, rlog, rgroup, err = OpenCollectionsWithCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 64})
+				cols, rlog, rgroup, err = OpenTablesWithCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 64})
 			}
 			if err != nil {
 				t.Fatalf("reopen 3-member group: %v", err)

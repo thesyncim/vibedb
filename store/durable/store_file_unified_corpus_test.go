@@ -61,7 +61,7 @@ func unifiedPrimaryCorpus(n int, highCardinality bool) ([]string, [][]byte) {
 
 func unifiedPrimarySource(
 	t *testing.T, keys []string, docs [][]byte,
-) *store.Collection {
+) *store.Table {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -90,7 +90,7 @@ func mustOpen(t *testing.T, path string) *os.File {
 }
 
 func primaryLeafClassCounts(
-	t *testing.T, collection *Collection,
+	t *testing.T, collection *Table,
 ) map[storeio.CommonPrimaryLeafClass]int {
 	t.Helper()
 	router := collection.primaryRouter.Load()

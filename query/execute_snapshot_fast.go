@@ -14,7 +14,7 @@ import (
 // plan shape, produces the final Result, and otherwise declines without
 // changing query semantics. The generic executor remains the sole fallback.
 
-// runDirectSnapshotAggregate answers the one exact aggregate a collection
+// runDirectSnapshotAggregate answers the one exact aggregate a table
 // cardinality alone certifies: unfiltered COUNT(*). Numeric covering summaries
 // are float64 and therefore deliberately ineligible for SQL's exact-decimal
 // SUM/AVG/MIN/MAX semantics.
@@ -249,7 +249,7 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 	// simply absent. Every other extraction of a single top-level field —
 	// Segment scans, snapshot scans, and narrowed snapshot gathers — routes
 	// through the field primitive, so this lane must too or a GROUP BY over a
-	// collection holding one array-rooted document fails where the identical
+	// table holding one array-rooted document fails where the identical
 	// query over the same documents in a Segment succeeds.
 	w.raws = resize(w.raws, 1)
 	raws := snapshot.AppendField(w.raws[0][:0], path.name, &w.ctx.cache)

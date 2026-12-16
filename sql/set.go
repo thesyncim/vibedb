@@ -675,25 +675,25 @@ func (s *setExpressionParser) parseTableLeaf(scope *cteScope) (*SetExpr, error) 
 	start, base := s.tok.pos, s.params
 	s.advance() // TABLE
 	if s.tok.kind != tokIdent && s.tok.kind != tokQuotedIdent {
-		return nil, s.errHere("expected a collection or common-table-expression name after TABLE")
+		return nil, s.errHere("expected a table or common-table-expression name after TABLE")
 	}
 	if s.tok.kind == tokIdent && reserved(s.tok.kw) {
 		return nil, s.owner.errfAt(
 			s.tok.pos,
-			"expected a collection name, but found the reserved word %s; write %q to use it as a name",
+			"expected a table name, but found the reserved word %s; write %q to use it as a name",
 			s.tok.text, s.tok.text,
 		)
 	}
 	namePos := s.tok.pos
 	name := s.owner.internToken(s.tok)
 	if name == "" {
-		return nil, s.owner.errAt(namePos, "a collection name may not be empty")
+		return nil, s.owner.errAt(namePos, "a table name may not be empty")
 	}
 	s.advance()
 	if s.tok.kind == tokDot {
 		return nil, newFeatureNotSupportedError(
 			s.owner.lx.src, s.tok.pos,
-			"qualified TABLE names are not supported; quote a dotted collection name as one identifier",
+			"qualified TABLE names are not supported; quote a dotted table name as one identifier",
 		)
 	}
 	if s.tok.kind == tokIdent && s.tok.kw == kwAs {

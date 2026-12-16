@@ -581,16 +581,16 @@ func TestStorageReplacementRejectsRetirementOverflow(t *testing.T) {
 	oldTable := database.tables["docs"]
 	for i := 0; i < maxRetiredTables; i++ {
 		database.retired = append(database.retired, retiredTable{
-			name: "leased", collection: new(durable.Collection),
+			name: "leased", collection: new(durable.Table),
 		})
 	}
-	database.closeCollection = func(*durable.Collection) error {
+	database.closeTable = func(*durable.Table) error {
 		return storeio.ErrLeasesActive
 	}
 	err = database.truncateTableStorageLockedContext(context.Background(), "docs")
 	current := database.tables["docs"]
 	database.retired = nil
-	database.closeCollection = nil
+	database.closeTable = nil
 	database.mu.Unlock()
 	if !errors.Is(err, ErrTooManyRetiredTables) {
 		t.Fatalf("TRUNCATE retirement overflow = %v", err)

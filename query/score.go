@@ -71,7 +71,7 @@ func (r *statementScalar) evalScore(result *Result, row int, node *statementScal
 //
 //   - exactly one ==> node must exist, and it must sit in the driving
 //     WHERE: with zero the score has no query, with several it has no
-//     single query, and an inner-plan ==> scores a collection whose rows
+//     single query, and an inner-plan ==> scores a table whose rows
 //     the scalar stage never sees. Every violation is a positioned prepare
 //     error, never a silent zero.
 //   - the node's text comes from a hidden result column over the ==> path,

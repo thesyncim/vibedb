@@ -857,7 +857,7 @@ func TestSQLStatementRebindZeroCost(t *testing.T) {
 		name string
 		src  string
 		args []any
-		// join marks a case that runs over the two-collection database rather
+		// join marks a case that runs over the two-table database rather
 		// than the segment, because a fan-out expansion is a whole extra
 		// execution phase and has its own buffers to hold at a high-water mark.
 		join bool
@@ -917,7 +917,7 @@ var sqlSink int
 
 // --- joins -----------------------------------------------------------------
 
-// sqlJoinDriving and sqlJoinJoined are the two collections the join
+// sqlJoinDriving and sqlJoinJoined are the two tables the join
 // differentials run over. Between them they carry a driving row with no
 // partner, a driving row with several, a null and an absent join key on both
 // sides, a null in the projected joined column, and a joined document that no
@@ -944,17 +944,17 @@ var (
 	}
 )
 
-// sqlJoinDatabase publishes the two collections into one Database and returns
+// sqlJoinDatabase publishes the two tables into one Database and returns
 // it with the decoded documents the reference walks.
 func sqlJoinDatabase(t *testing.T) (*store.Database, []any, []any) {
 	t.Helper()
 	db := &store.Database{}
 	decode := func(name string, docs []string) []any {
 		// Two documents per chunk, so the expansion crosses a chunk edge on a
-		// collection this small.
-		collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+		// table this small.
+		collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 		if err != nil {
-			t.Fatalf("CreateCollection(%s): %v", name, err)
+			t.Fatalf("CreateTable(%s): %v", name, err)
 		}
 		out := make([]any, 0, len(docs))
 		for i, doc := range docs {
@@ -975,7 +975,7 @@ func sqlJoinDatabase(t *testing.T) (*store.Database, []any, []any) {
 }
 
 // sqlJoinPredicates is the battery the join differential evaluates. Every entry
-// either reads the joined collection under a negation or is the positive shape
+// either reads the joined table under a negation or is the positive shape
 // its negation is compared against, because a null in a joined column under NOT
 // is the case the pushdown is most likely to get wrong: SQL evaluates it over
 // the pair, and lowering evaluates it over the joined document before the pair
@@ -1009,7 +1009,7 @@ var sqlJoinPredicates = []string{
 //
 // The reference builds every pair by nested loop and then applies the predicate
 // to the pair, which is SQL's evaluation order. The lowering does the opposite:
-// it moves a conjunct reading only the joined collection into that clause's own
+// it moves a conjunct reading only the joined table into that clause's own
 // filter, which runs before any pair exists. Agreement over a corpus carrying
 // nulls and absences on both sides of the join is what makes that reordering a
 // theorem rather than an optimism, and the negated leaves are there because a
@@ -1094,7 +1094,7 @@ func TestSQLLeftJoinNullableSideWhereRunsAfterExtension(t *testing.T) {
 }
 
 // joinKleeneReference renders the rows the statement must produce, by nested
-// loop over the two decoded collections with the predicate applied to each pair
+// loop over the two decoded tables with the predicate applied to each pair
 // under Kleene's tables.
 func joinKleeneReference(
 	tree *sqlast.SelectStmt,
@@ -1263,19 +1263,19 @@ func TestSQLJoinMatchesBuilder(t *testing.T) {
 //
 // Both say a declared alias wins over a field of the same name, and that
 // agreement is the problem: "d.o.b" says unambiguously that o is a field of the
-// driving collection, but it renders as "o.b", which the engine reads as the
-// joined collection's b. Lowering renders such a path as a JSON Pointer, which
+// driving table, but it renders as "o.b", which the engine reads as the
+// joined table's b. Lowering renders such a path as a JSON Pointer, which
 // the engine never treats as qualified, so the statement means what it says.
 func TestSQLJoinAliasDoesNotShadowADrivingField(t *testing.T) {
 	db := &store.Database{}
-	driving, err := db.CreateCollection("d", store.Options{})
+	driving, err := db.CreateTable("d", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := driving.Put("d0", []byte(`{"k":"x","o":{"b":"driving"}}`)); err != nil {
 		t.Fatal(err)
 	}
-	joined, err := db.CreateCollection("j", store.Options{})
+	joined, err := db.CreateTable("j", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1323,7 +1323,7 @@ func TestSQLJoinWhereRedirectionIsOnlyForTopLevelConjuncts(t *testing.T) {
 //
 // A quoted alias holding a dot renders "o.x".b as "o.x.b", whose head is "o" —
 // a name no clause declared — so the engine reads the whole path as a nested
-// field of the driving collection and projects null for every row. The wrong
+// field of the driving table and projects null for every row. The wrong
 // answer arrives with no error, which is why the check is worth its lines.
 func TestSQLJoinAliasMustBeSpellable(t *testing.T) {
 	for _, src := range []string{

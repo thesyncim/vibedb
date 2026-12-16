@@ -164,15 +164,19 @@ if err != nil {
 	return err
 }
 defer prep.Close()
-cur, err := prep.Query(ctx, []any{"requests"})
-if err != nil {
+var cur vibedriver.Cursor
+if err := prep.QueryInto(ctx, []any{"requests"}, &cur); err != nil {
 	return err
 }
-defer cur.Close()
 if cur.Next() {
-	v, _ := cur.Cell(1).Int64()
+	v, ok := cur.Cell(1).Int64()
+	if !ok {
+		cur.Close()
+		return fmt.Errorf("expected integer counter")
+	}
 	fmt.Println(v)
 }
+return cur.Close()
 ```
 
 - `Session` is single-consumer (one live cursor, one active transaction).

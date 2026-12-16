@@ -63,7 +63,7 @@ func TestFileSnapshotIntoFailureReleasesPreviousBinding(t *testing.T) {
 	if active := collection.leases.Stats(collection.Generation()).Active; active != 1 {
 		t.Fatalf("active leases before failed rebind = %d, want 1", active)
 	}
-	var unavailable *Collection
+	var unavailable *Table
 	if err := unavailable.SnapshotInto(&snapshot); !errors.Is(err, ErrClosed) {
 		t.Fatalf("failed rebind error = %v, want %v", err, ErrClosed)
 	}

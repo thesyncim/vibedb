@@ -6,23 +6,23 @@ import (
 	"os"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
 var (
-	// ErrTransactionCollectionMissing reports that a durable decision names a
-	// target whose collection file or journal is missing or mismatched,
+	// ErrTransactionTableMissing reports that a durable decision names a
+	// target whose table file or journal is missing or mismatched,
 	// and no target-retired record covers that StoreID.
-	ErrTransactionCollectionMissing = errors.New(
-		"vibedb: a committed database transaction names a missing collection",
+	ErrTransactionTableMissing = errors.New(
+		"vibedb: a committed database transaction names a missing table",
 	)
-	// ErrTransactionLogMissing reports that collection journals hold uncovered
+	// ErrTransactionLogMissing reports that table journals hold uncovered
 	// conditional transaction records but the database's decision log is
 	// absent or unusable. By the mint fence this state is unreachable by
 	// crash; presumed abort would silently roll back acknowledged commits.
 	ErrTransactionLogMissing = errors.New(
-		"vibedb: collection journals hold conditional transaction records but the database's decision log is missing",
+		"vibedb: table journals hold conditional transaction records but the database's decision log is missing",
 	)
 	// ErrTransactionLogRecoveryRequired reports that txn.vtm already exists and
 	// may name targets outside the caller's current set. Existing decision
@@ -31,10 +31,10 @@ var (
 		"vibedb: existing transaction decision log requires complete catalog recovery",
 	)
 	// ErrTransactionLogDirectoryMismatch reports a decision log paired with a
-	// collection file from another directory. Transaction identities are scoped
+	// table file from another directory. Transaction identities are scoped
 	// to one catalog directory and must never be reused across databases.
 	ErrTransactionLogDirectoryMismatch = errors.New(
-		"vibedb: transaction decision log and collection belong to different directories",
+		"vibedb: transaction decision log and table belong to different directories",
 	)
 )
 
@@ -45,14 +45,14 @@ type databaseTxnRecovery struct {
 	log       *TxnLog
 	decisions *storeio.TxnDecisions
 	// absent is true when txn.vtm is not present (or was removed as mint
-	// residue). Collections open with the L1/L3 absent-log resolver.
+	// residue). Tables open with the L1/L3 absent-log resolver.
 	absent bool
 }
 
-// TransactionCollectionOpen is one caller-owned collection descriptor and its
-// exact durable open profile. OpenCollectionsWithTransactions never closes
+// TransactionTableOpen is one caller-owned table descriptor and its
+// exact durable open profile. OpenTablesWithTransactions never closes
 // File, on success or error.
-type TransactionCollectionOpen struct {
+type TransactionTableOpen struct {
 	File    *os.File
 	Options Options
 }
@@ -62,30 +62,30 @@ type TransactionCollectionOpen struct {
 // it nil.
 var checkpointGroupGenericCatalogAfterPrecheckHook func()
 
-// OpenCollectionsWithTransactions is the sole current recovery entry point for
+// OpenTablesWithTransactions is the sole current recovery entry point for
 // a caller-owned catalog. It proves every descriptor belongs to dir, opens and
 // scan-validates the complete set without replay, validates every decision and
 // exact prepare binding across that set, then replays and reconciles as one
-// private phase. It returns collections in request order only after all phases
+// private phase. It returns tables in request order only after all phases
 // succeed. On error it resource-closes every constructed engine and the
 // transaction log without flushing or recycling an unreplayed journal; the
 // caller retains every File descriptor.
-func OpenCollectionsWithTransactions(
+func OpenTablesWithTransactions(
 	dir string,
 	txnOptions TxnLogOptions,
-	requests []TransactionCollectionOpen,
-) ([]*Collection, *TxnLog, error) {
-	if len(requests) > MaxSnapshotCollections {
+	requests []TransactionTableOpen,
+) ([]*Table, *TxnLog, error) {
+	if len(requests) > MaxSnapshotTables {
 		return nil, nil, fmt.Errorf(
-			"%w: transaction catalog has %d collections, maximum %d",
-			ErrTxnTooLarge, len(requests), MaxSnapshotCollections,
+			"%w: transaction catalog has %d tables, maximum %d",
+			ErrTxnTooLarge, len(requests), MaxSnapshotTables,
 		)
 	}
 	log, err := newTxnLogDirectory(dir, txnOptions)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := validateTransactionCollectionRequests(log.rootInfo, requests); err != nil {
+	if err := validateTransactionTableRequests(log.rootInfo, requests); err != nil {
 		return nil, nil, errors.Join(err, log.Close())
 	}
 	// Format 0 replaces txn.vtm as the commit authority. Reject before loading
@@ -113,8 +113,8 @@ func OpenCollectionsWithTransactions(
 	if err != nil {
 		return nil, nil, err
 	}
-	abort := func(collections []*Collection, cause error) (
-		[]*Collection, *TxnLog, error,
+	abort := func(collections []*Table, cause error) (
+		[]*Table, *TxnLog, error,
 	) {
 		cleanupErr := error(nil)
 		for i := len(collections) - 1; i >= 0; i-- {
@@ -131,7 +131,7 @@ func OpenCollectionsWithTransactions(
 		return nil, nil, errors.Join(cause, cleanupErr)
 	}
 
-	collections := make([]*Collection, len(requests))
+	collections := make([]*Table, len(requests))
 	seenStores := make(map[[16]byte]int, len(requests))
 	for i := range requests {
 		cfg := collectionOpenConfig{
@@ -143,7 +143,7 @@ func OpenCollectionsWithTransactions(
 		} else {
 			cfg.decisions = recovery.decisions
 		}
-		collection, openErr := openCollection(
+		collection, openErr := openTable(
 			requests[i].File, requests[i].Options, cfg,
 		)
 		if openErr != nil {
@@ -153,7 +153,7 @@ func OpenCollectionsWithTransactions(
 		if previous, duplicate := seenStores[collection.storeID]; duplicate {
 			return abort(collections[:i+1], fmt.Errorf(
 				"%w: requests %d and %d have duplicate StoreID %x",
-				ErrTxnCollection, previous, i, collection.storeID,
+				ErrTxnTable, previous, i, collection.storeID,
 			))
 		}
 		seenStores[collection.storeID] = i
@@ -173,8 +173,8 @@ func OpenCollectionsWithTransactions(
 	return collections, log, nil
 }
 
-func validateTransactionCollectionRequests(
-	directory os.FileInfo, requests []TransactionCollectionOpen,
+func validateTransactionTableRequests(
+	directory os.FileInfo, requests []TransactionTableOpen,
 ) error {
 	infos := make([]os.FileInfo, len(requests))
 	seenPointers := make(map[*os.File]struct{}, len(requests))
@@ -182,12 +182,12 @@ func validateTransactionCollectionRequests(
 		file := requests[i].File
 		if file == nil {
 			return fmt.Errorf(
-				"%w: nil collection file at request %d", ErrTxnCollection, i,
+				"%w: nil table file at request %d", ErrTxnTable, i,
 			)
 		}
 		if _, duplicate := seenPointers[file]; duplicate {
 			return fmt.Errorf(
-				"%w: duplicate collection file at request %d", ErrTxnCollection, i,
+				"%w: duplicate table file at request %d", ErrTxnTable, i,
 			)
 		}
 		seenPointers[file] = struct{}{}
@@ -197,14 +197,14 @@ func validateTransactionCollectionRequests(
 		}
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf(
-				"%w: request %d is not a regular file", ErrTxnCollection, i,
+				"%w: request %d is not a regular file", ErrTxnTable, i,
 			)
 		}
 		for previous := 0; previous < i; previous++ {
 			if os.SameFile(info, infos[previous]) {
 				return fmt.Errorf(
 					"%w: requests %d and %d name the same physical file",
-					ErrTxnCollection, previous, i,
+					ErrTxnTable, previous, i,
 				)
 			}
 		}
@@ -214,7 +214,7 @@ func validateTransactionCollectionRequests(
 		)
 		if matchErr != nil {
 			return fmt.Errorf(
-				"vibedb: prove collection transaction directory: %w", matchErr,
+				"vibedb: prove table transaction directory: %w", matchErr,
 			)
 		}
 		if !matches {
@@ -226,17 +226,17 @@ func validateTransactionCollectionRequests(
 
 // preflightAndReplayDatabaseTxnRecovery separates catalog recovery into a
 // read-only validation phase and a mutating replay phase. No member journal is
-// applied or recycled until every collection and every marker target has
+// applied or recycled until every table and every marker target has
 // been validated against the complete opened catalog.
 func preflightAndReplayDatabaseTxnRecovery(
 	recovery *databaseTxnRecovery,
-	collections []*Collection,
+	collections []*Table,
 ) error {
 	if recovery == nil {
 		return nil
 	}
 	if recovery.decisions != nil {
-		if err := validateTxnDecisionCollections(
+		if err := validateTxnDecisionTables(
 			recovery.decisions, collections,
 		); err != nil {
 			return err
@@ -322,7 +322,7 @@ func loadDatabaseTxnRecovery(
 }
 
 func loadDatabaseTxnRecoveryFromLog(
-	log *TxnLog, requests []TransactionCollectionOpen,
+	log *TxnLog, requests []TransactionTableOpen,
 ) (*databaseTxnRecovery, error) {
 	recovery := &databaseTxnRecovery{dir: log.dir, log: log}
 
@@ -424,23 +424,23 @@ func loadDatabaseTxnRecoveryFromLog(
 }
 
 // reconcileDatabaseTxnAfterOpens validates target presence, clears
-// discharge accounting, and applies L4 log-removal when legal. collections is
+// discharge accounting, and applies L4 log-removal when legal. tables is
 // every successfully opened catalog member.
 func reconcileDatabaseTxnAfterOpens(
-	recovery *databaseTxnRecovery, collections []*Collection,
+	recovery *databaseTxnRecovery, collections []*Table,
 ) error {
 	if recovery == nil {
 		return nil
 	}
 	for _, c := range collections {
 		if recovery.log != nil {
-			recovery.log.registerCollection(c)
+			recovery.log.registerTable(c)
 		}
 	}
 	if recovery.absent || recovery.decisions == nil {
 		return nil
 	}
-	if err := validateTxnDecisionCollections(
+	if err := validateTxnDecisionTables(
 		recovery.decisions, collections,
 	); err != nil {
 		return err
@@ -502,13 +502,13 @@ func reconcileDatabaseTxnAfterOpens(
 	return nil
 }
 
-func validateTxnDecisionCollections(
-	decisions *storeio.TxnDecisions, collections []*Collection,
+func validateTxnDecisionTables(
+	decisions *storeio.TxnDecisions, collections []*Table,
 ) error {
 	if decisions == nil {
 		return nil
 	}
-	byStore := make(map[[16]byte]*Collection, len(collections))
+	byStore := make(map[[16]byte]*Table, len(collections))
 	preparesByStore := make(
 		map[[16]byte]map[conditionalPrepareIdentity]struct{}, len(collections),
 	)
@@ -527,7 +527,7 @@ func validateTxnDecisionCollections(
 	epoch := decisions.Epoch()
 	var validationErr error
 	decisions.RangeDecisions(func(
-		txnID uint64, targets []storeio.TxnCollectionRef) bool {
+		txnID uint64, targets []storeio.TxnTableRef) bool {
 		for _, p := range targets {
 			if decisions.Retired(p.StoreID) {
 				continue
@@ -536,14 +536,14 @@ func validateTxnDecisionCollections(
 			if !exists {
 				validationErr = fmt.Errorf(
 					"%w: store %x",
-					ErrTransactionCollectionMissing, p.StoreID,
+					ErrTransactionTableMissing, p.StoreID,
 				)
 				return false
 			}
 			if c.journalID != p.JournalID {
 				validationErr = fmt.Errorf(
 					"%w: journal identity mismatch for store %x",
-					ErrTransactionCollectionMissing, p.StoreID,
+					ErrTransactionTableMissing, p.StoreID,
 				)
 				return false
 			}
@@ -562,7 +562,7 @@ func validateTxnDecisionCollections(
 			if _, exists := preparesByStore[p.StoreID][prepare]; !exists {
 				validationErr = fmt.Errorf(
 					"%w: store %x journal %x has neither a recycled base covering generation %d nor exact transaction %d prepare at that generation",
-					ErrTransactionCollectionMissing, p.StoreID, p.JournalID,
+					ErrTransactionTableMissing, p.StoreID, p.JournalID,
 					p.PreparedGeneration, txnID,
 				)
 				return false
@@ -581,7 +581,7 @@ type conditionalPrepareIdentity struct {
 }
 
 func collectionConditionalPrepares(
-	c *Collection,
+	c *Table,
 ) (map[conditionalPrepareIdentity]struct{}, error) {
 	prepares := make(map[conditionalPrepareIdentity]struct{})
 	if c == nil || c.journal == nil || c.journal.Cursor() == 0 {
@@ -608,18 +608,18 @@ func collectionConditionalPrepares(
 }
 
 func txnDecisionsDischarged(
-	decisions *storeio.TxnDecisions, collections []*Collection,
+	decisions *storeio.TxnDecisions, collections []*Table,
 ) bool {
 	if decisions == nil {
 		return true
 	}
-	byStore := make(map[[16]byte]*Collection, len(collections))
+	byStore := make(map[[16]byte]*Table, len(collections))
 	for _, c := range collections {
 		byStore[c.storeID] = c
 	}
 	discharged := true
 	decisions.RangeDecisions(func(
-		_ uint64, targets []storeio.TxnCollectionRef) bool {
+		_ uint64, targets []storeio.TxnTableRef) bool {
 		for _, p := range targets {
 			if decisions.Retired(p.StoreID) {
 				continue
@@ -641,7 +641,7 @@ func txnDecisionsDischarged(
 }
 
 func collectionsHoldConditional(
-	collections []*Collection, markerID [16]byte, epoch uint64,
+	collections []*Table, markerID [16]byte, epoch uint64,
 ) (bool, error) {
 	for _, c := range collections {
 		c.writer.Lock()
@@ -665,7 +665,7 @@ func txnDecisionsNameStore(
 	}
 	found := false
 	decisions.RangeDecisions(func(
-		_ uint64, targets []storeio.TxnCollectionRef) bool {
+		_ uint64, targets []storeio.TxnTableRef) bool {
 		for _, p := range targets {
 			if p.StoreID == storeID {
 				found = true
@@ -677,10 +677,10 @@ func txnDecisionsNameStore(
 	return found
 }
 
-// retireCollectionBeforeDrop folds past live conditionals and appends a
+// retireTableBeforeDrop folds past live conditionals and appends a
 // target-retired record when the drop barrier requires it. The caller
-// holds the catalog write lock; the collection is still open.
-func (d *Database) retireCollectionBeforeDrop(entry *databaseEntry) error {
+// holds the catalog write lock; the table is still open.
+func (d *Database) retireTableBeforeDrop(entry *databaseEntry) error {
 	log := lookupDatabaseTxnLog(d)
 	if log == nil {
 		return nil
@@ -739,7 +739,7 @@ func (d *Database) retireCollectionBeforeDrop(entry *databaseEntry) error {
 		}
 		poisoned := journalCommitOutcomeUnknown(err)
 		log.poison = poisoned
-		for _, collection := range log.registeredCollections() {
+		for _, collection := range log.registeredTables() {
 			_ = joinCatalogCommitOutcomeUnknown(collection, err)
 		}
 		return poisoned
@@ -747,7 +747,7 @@ func (d *Database) retireCollectionBeforeDrop(entry *databaseEntry) error {
 	if err := log.marker.Sync(); err != nil {
 		poisoned := journalCommitOutcomeUnknown(err)
 		log.poison = poisoned
-		for _, collection := range log.registeredCollections() {
+		for _, collection := range log.registeredTables() {
 			_ = joinCatalogCommitOutcomeUnknown(collection, err)
 		}
 		return poisoned
@@ -756,7 +756,7 @@ func (d *Database) retireCollectionBeforeDrop(entry *databaseEntry) error {
 }
 
 // rescanTxnLogMarker closes and reopens the decision log under commitMu so
-// DropCollection observes decisions appended since open. The caller holds
+// DropTable observes decisions appended since open. The caller holds
 // commitMu; catalog exclusion prevents concurrent commit.
 func rescanTxnLogMarker(l *TxnLog) (*storeio.TxnDecisions, error) {
 	if l == nil || l.marker == nil {
@@ -805,7 +805,7 @@ func targetBindingResolver(
 	) (bool, error) {
 		if decisions == nil || markerID != decisions.MarkerID() ||
 			epoch != decisions.Epoch() {
-			return false, ErrTransactionCollectionBinding
+			return false, ErrTransactionTableBinding
 		}
 		targets, ok := decisions.Lookup(markerID, epoch, txnID)
 		if !ok {
@@ -817,7 +817,7 @@ func targetBindingResolver(
 				return true, nil
 			}
 		}
-		return false, ErrTransactionCollectionBinding
+		return false, ErrTransactionTableBinding
 	}
 }
 
@@ -830,9 +830,9 @@ func absentLogResolver() recoveryJournalDecisionResolver {
 // directoryHoldsAnyConditional reports whether any stable recovery-journal
 // sidecar under root still holds a conditional record. Caller-owned catalogs
 // (notably SQL) use current opaque storage identities rather than
-// collectionname's encoded names. Arbitrary files that merely share the
+// tablename's encoded names. Arbitrary files that merely share the
 // journal suffix are outside the database namespace and must remain untouched.
-// Used for absent-marker and mint-residue policy before collections are opened;
+// Used for absent-marker and mint-residue policy before tables are opened;
 // root keeps the scan in the same physical directory whose marker was checked.
 func directoryHoldsAnyConditional(root *os.Root) (bool, error) {
 	if root == nil {
@@ -895,15 +895,15 @@ func directoryHoldsAnyConditional(root *os.Root) (bool, error) {
 }
 
 // databaseTxnRecoveryJournalName admits the two current database-owned journal
-// namespaces: reversible durable collection names and SQL's 32-byte opaque
+// namespaces: reversible durable table names and SQL's 32-byte opaque
 // storage identities encoded as 64 lowercase hexadecimal characters. It does
 // not claim arbitrary application sidecars ending in .rjournal.
 func databaseTxnRecoveryJournalName(base string) bool {
-	if _, canonical := collectionname.DecodeJournal(base); canonical {
+	if _, canonical := tablename.DecodeJournal(base); canonical {
 		return true
 	}
 	const sqlStorageIdentityHexLength = 64
-	const sqlJournalSuffix = collectionname.PrimarySuffix + collectionname.JournalSuffix
+	const sqlJournalSuffix = tablename.PrimarySuffix + tablename.JournalSuffix
 	if !strings.HasSuffix(base, sqlJournalSuffix) {
 		return false
 	}
@@ -921,7 +921,7 @@ func databaseTxnRecoveryJournalName(base string) bool {
 }
 
 func requestsHoldAnyConditional(
-	requests []TransactionCollectionOpen,
+	requests []TransactionTableOpen,
 ) (bool, error) {
 	for i := range requests {
 		if requests[i].File == nil {
@@ -982,10 +982,10 @@ func journalConditionalBinding(
 	return holds, markerID, epoch, err
 }
 
-// peekCollectionConditionalEpoch returns a kind-4 MarkerEpoch from the
-// collection's paired journal, if any. Open uses it so the absent-log resolver
+// peekTableConditionalEpoch returns a kind-4 MarkerEpoch from the
+// table's paired journal, if any. Open uses it so the absent-log resolver
 // is reached for uncovered records (epoch checks run before the resolver).
-func peekCollectionConditionalEpoch(primaryPath string) (uint64, bool, error) {
+func peekTableConditionalEpoch(primaryPath string) (uint64, bool, error) {
 	path := RecoveryJournalPath(primaryPath)
 	holds, _, epoch, err := journalFileConditionalBinding(path)
 	if err != nil {

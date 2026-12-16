@@ -1455,7 +1455,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if dbErr != nil {
 			return dbErr
 		}
-		driving := p.compiled.Collection()
+		driving := p.compiled.Table()
 		if driving == "" {
 			driving = p.virtualCatalogDeps[0]
 		}

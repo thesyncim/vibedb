@@ -46,7 +46,7 @@ func InitialReplicatedRelationManifest(
 		return [sha256.Size]byte{}, ReplicatedShardStoreLimits{}, err
 	}
 	digest, err := replicatedstate.InitialJSONRelationManifest(binding.Authority.SchemaGeneration,
-		schema.Table, replicatedStateCollectionLimits(identity.UserLimits), replicatedApplyProfileDigest(identity, placement), schema.LocalIndexes)
+		schema.Table, replicatedStateTableLimits(identity.UserLimits), replicatedApplyProfileDigest(identity, placement), schema.LocalIndexes)
 	if err != nil {
 		return [sha256.Size]byte{}, ReplicatedShardStoreLimits{}, fmt.Errorf("initial replicated schema: %w", err)
 	}

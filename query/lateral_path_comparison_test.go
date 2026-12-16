@@ -13,8 +13,8 @@ import (
 func lateralPathComparisonHeap(t testing.TB) *store.Database {
 	t.Helper()
 	db := new(store.Database)
-	outer := lateralCorrelationSlotsHeapCollection(t, db, "lateral_path_outer")
-	inner := lateralCorrelationSlotsHeapCollection(t, db, "lateral_path_inner")
+	outer := lateralCorrelationSlotsHeapTable(t, db, "lateral_path_outer")
+	inner := lateralCorrelationSlotsHeapTable(t, db, "lateral_path_inner")
 	if _, err := outer.Put("outer", []byte(
 		`{"id":"outer","n":1,"s":"1","nullv":null,"obj":{"x":1}}`,
 	)); err != nil {
@@ -40,7 +40,7 @@ func lateralPathComparisonRun(
 	}
 	exec := new(Exec)
 	_, err = statement.RunInto(
-		exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	return statement, exec, err
 }
@@ -203,8 +203,8 @@ func TestSQLLateralONResolvesPathOperatorBeforeFalseConjunct(t *testing.T) {
 
 func TestSQLLateralPathComparisonCannotBePrunedByExactIndex(t *testing.T) {
 	db := new(store.Database)
-	outer := lateralCorrelationSlotsHeapCollection(t, db, "lateral_index_outer")
-	inner := lateralCorrelationSlotsHeapCollection(t, db, "lateral_index_inner")
+	outer := lateralCorrelationSlotsHeapTable(t, db, "lateral_index_outer")
+	inner := lateralCorrelationSlotsHeapTable(t, db, "lateral_index_inner")
 	if _, err := outer.Put("outer", []byte(`{"id":"outer","k":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +277,7 @@ func TestSQLLateralStoredViewSentinelSurvivesCorrelationClone(t *testing.T) {
 	var exec Exec
 	defer exec.Release()
 	_, err = statement.RunInto(
-		&exec, FromDatabase(db.Snapshot(), statement.Collection()), nil,
+		&exec, FromDatabase(db.Snapshot(), statement.Table()), nil,
 	)
 	var undefined *sqlast.UndefinedOperatorError
 	if !errors.As(err, &undefined) || !undefined.Unpositioned ||
@@ -300,7 +300,7 @@ func TestSQLLateralPathComparisonExactDomainsStayZeroAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	input := FromDatabase(db.Snapshot(), statement.Collection())
+	input := FromDatabase(db.Snapshot(), statement.Table())
 	var exec Exec
 	defer exec.Release()
 	run := func() {

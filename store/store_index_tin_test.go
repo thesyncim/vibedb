@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
-func putDoc(t *testing.T, c *Collection, key, doc string) {
+func putDoc(t *testing.T, c *Table, key, doc string) {
 	t.Helper()
 	if _, err := c.Put(key, []byte(doc)); err != nil {
 		t.Fatalf("Put(%s): %v", key, err)
@@ -15,7 +15,7 @@ func putDoc(t *testing.T, c *Collection, key, doc string) {
 }
 
 func TestTinIndexLifecycle(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	putDoc(t, c, "a", `{"title":"fuji apple pie","n":1}`)
 	putDoc(t, c, "b", `{"title":"apple fuji tart","n":2}`)
 	putDoc(t, c, "c", `{"title":"lazy dog","n":3}`)
@@ -91,7 +91,7 @@ func TestTinIndexLifecycle(t *testing.T) {
 }
 
 func TestTinIndexValidation(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	for _, def := range []IndexDefinition{
 		{Name: "", Paths: []string{"/t"}, Kind: IndexTin},
 		{Name: "x", Paths: nil, Kind: IndexTin},
@@ -121,7 +121,7 @@ func TestTinIndexValidation(t *testing.T) {
 }
 
 func TestTinIndexExpansions(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	putDoc(t, c, "a", `{"title":"apple application"}`)
 	putDoc(t, c, "b", `{"title":"peach"}`)
 	if _, err := c.CreateIndex(IndexDefinition{Name: "t", Paths: []string{"/title"}, Kind: IndexTin}); err != nil {
@@ -149,7 +149,7 @@ func TestTinIndexExpansions(t *testing.T) {
 }
 
 func TestTinSearchGoAPI(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	putDoc(t, c, "a", `{"title":"fuji apple pie"}`)
 	putDoc(t, c, "b", `{"title":"apple fuji tart"}`)
 	putDoc(t, c, "c", `{"title":"lazy dog"}`)
@@ -216,7 +216,7 @@ func TestTinSearchGoAPI(t *testing.T) {
 // matching the name-sorted catalog. Resolving a hundred times must yield
 // one index object: the "aa_tin" build, never a "zz_tin" twin.
 func TestTinIndexForPathResolvesSmallestName(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	putDoc(t, c, "a", `{"title":"fuji apple pie"}`)
 	for _, name := range []string{"zz_tin", "aa_tin"} {
 		if _, err := c.CreateIndex(IndexDefinition{
@@ -250,7 +250,7 @@ func TestTinIndexForPathResolvesSmallestName(t *testing.T) {
 // ties, and every match shape. It also pins the per-State cache (second
 // call shares the builds) and the clamp of oversized segment counts.
 func TestTinSegmentsUnion(t *testing.T) {
-	c := &Collection{}
+	c := &Table{}
 	for i := range 200 {
 		key := fmt.Sprintf("k%04d", i)
 		// alpha everywhere; beta in every 5th (selective, like the

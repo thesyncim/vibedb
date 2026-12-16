@@ -21,7 +21,7 @@ import (
 // append/sync ordering and the checkpoint recycle.
 
 // installJournalFaultSeam points recoveryJournalFaultHook at a fresh FaultJournal
-// for the next journal this collection opens and returns a getter plus a restore
+// for the next journal this table opens and returns a getter plus a restore
 // func. The seam defaults to JournalFaultNone so Open's own replay and recycle
 // run clean; the caller programs the real plan after Open returns.
 func installJournalFaultSeam(t *testing.T) (get func() *storeio.FaultJournal, restore func()) {
@@ -78,7 +78,7 @@ func verifyJournalCrashImage(
 	defer file.Close()
 
 	var (
-		coll     *Collection
+		coll     *Table
 		openErr  error
 		content  = map[string]string{}
 		readErr  error
@@ -132,7 +132,7 @@ func journalCrashKey(i int) string { return fmt.Sprintf("key-%04d", i) }
 // journalContentOracle computes the content after each put directly from the
 // deterministic workload: contents[i] is the seed plus puts 0..i-1. The oracle
 // is built from the known workload rather than by snapshotting the live buffered
-// collection, whose volatile pending mutations a mid-workload Snapshot is not
+// table, whose volatile pending mutations a mid-workload Snapshot is not
 // obligated to materialize.
 func journalContentOracle(n int) []map[string]string {
 	return journalContentOracleWith(n, journalValue)
@@ -204,7 +204,7 @@ func runRecoveryJournalAppendCrashMatrix(t *testing.T, options Options, value fu
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+			if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 				t.Fatalf("%s: CreateFromPrimary: %v", label, err)
 			}
 			_ = file.Close()
@@ -267,7 +267,7 @@ func runRecoveryJournalAppendCrashMatrix(t *testing.T, options Options, value fu
 
 // TestRecoveryJournalSyncFailurePoisons proves a terminal journal append failure
 // is die-don't-retry: the failing Put reports it, and every later mutation is
-// rejected with the same sticky error until the collection is reopened — after
+// rejected with the same sticky error until the table is reopened — after
 // which replay recovers exactly the acknowledgements that landed before the
 // failure.
 func TestRecoveryJournalSyncFailurePoisons(t *testing.T) {
@@ -281,7 +281,7 @@ func TestRecoveryJournalSyncFailurePoisons(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
 	_ = file.Close()
@@ -306,7 +306,7 @@ func TestRecoveryJournalSyncFailurePoisons(t *testing.T) {
 		t.Fatal("put 2 succeeded despite an ENOSPC'd journal append")
 	}
 	if coll.PersistenceError() == nil {
-		t.Fatal("collection not poisoned after journal append failure")
+		t.Fatal("table not poisoned after journal append failure")
 	}
 	// Die-don't-retry: a later mutation is rejected with the sticky error.
 	if _, err := coll.Put([]byte(journalCrashKey(3)), journalValue(3)); err == nil {
@@ -350,7 +350,7 @@ func TestSyncPrimaryJournalAppendFailureNeverVisible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
 	_ = file.Close()
@@ -382,7 +382,7 @@ func TestSyncPrimaryJournalAppendFailureNeverVisible(t *testing.T) {
 		t.Fatalf("rejected sync mutation is visible in memory: got %q", got)
 	}
 	if coll.PersistenceError() == nil {
-		t.Fatal("collection not poisoned after journal append failure")
+		t.Fatal("table not poisoned after journal append failure")
 	}
 	if _, err := coll.Put([]byte(journalCrashKey(3)), journalValue(3)); err == nil {
 		t.Fatal("mutation accepted after journal poison")
@@ -434,7 +434,7 @@ func TestRecoveryJournalRecycleUsesCheckpointStrength(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := CreateFromPrimary(
-				seedPrimaryCollection(t), file, options,
+				seedPrimaryTable(t), file, options,
 			); err != nil {
 				t.Fatal(err)
 			}
@@ -519,7 +519,7 @@ func TestRecoveryJournalRecycleCrashMatrix(t *testing.T) {
 					t.Fatal(err)
 				}
 				if _, err := CreateFromPrimary(
-					seedPrimaryCollection(t), file, options,
+					seedPrimaryTable(t), file, options,
 				); err != nil {
 					t.Fatalf("%s: CreateFromPrimary: %v", label, err)
 				}

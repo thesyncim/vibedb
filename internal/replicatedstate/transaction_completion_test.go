@@ -68,7 +68,7 @@ func putTransactionCompletionControl(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.system.Collection.Put(key[:], raw); err != nil {
+	if _, err := fixture.system.Table.Put(key[:], raw); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -482,7 +482,7 @@ func TestTransactionCompletionManifestPageWitnessAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.system.Collection.Put(pageKey[:], pageRow); err != nil {
+	if _, err := fixture.system.Table.Put(pageKey[:], pageRow); err != nil {
 		t.Fatal(err)
 	}
 	completion, _ := openTransactionCompletion(t, fixture.machine, command)
@@ -507,7 +507,7 @@ func TestTransactionCompletionManifestPageWitnessAndCorruption(t *testing.T) {
 	}
 
 	pageRow[56] ^= 1
-	if _, err := fixture.system.Collection.Put(pageKey[:], pageRow); err != nil {
+	if _, err := fixture.system.Table.Put(pageKey[:], pageRow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixture.machine.LookupCompletion(command); err == nil ||

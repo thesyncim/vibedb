@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func schemaAuditFixture(t *testing.T, rows int) (machineFixture, Binding, []RelationCollection, Options) {
+func schemaAuditFixture(t *testing.T, rows int) (machineFixture, Binding, []RelationTable, Options) {
 	t.Helper()
 	f := newMachineFixture(t)
 	if _, err := f.machine.InstallSnapshot(f.bootstrap); err != nil {
@@ -31,10 +31,10 @@ func schemaAuditFixture(t *testing.T, rows int) (machineFixture, Binding, []Rela
 	}
 	to := f.binding
 	to.SchemaGeneration++
-	specs := []RelationCollection{{Relation: 1, Kind: RelationJSON, Name: "docs", Target: f.user}}
+	specs := []RelationTable{{Relation: 1, Kind: RelationJSON, Name: "docs", Target: f.user}}
 	// A materialized target has no pending journal fold. These generic-write
 	// fixtures otherwise fold on Snapshot and change their physical identity.
-	if err := f.user.Collection.Flush(); err != nil {
+	if err := f.user.Table.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	audit, err := AuditSchemaImages(to, specs)
@@ -76,16 +76,16 @@ func TestSchemaImageAuditActivatesThousandRowsWithoutRescanning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := f.user.Collection.Stats().SnapshotFullScanCalls
-	systemBefore := f.system.Collection.Stats().SnapshotFullScanCalls
+	before := f.user.Table.Stats().SnapshotFullScanCalls
+	systemBefore := f.system.Table.Stats().SnapshotFullScanCalls
 	active, err := OpenBundle(to, f.bootstrap, f.system, specs, f.log, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.user.Collection.Stats().SnapshotFullScanCalls != before {
+	if f.user.Table.Stats().SnapshotFullScanCalls != before {
 		t.Fatal("audited activation scanned target rows")
 	}
-	if f.system.Collection.Stats().SnapshotFullScanCalls <= systemBefore {
+	if f.system.Table.Stats().SnapshotFullScanCalls <= systemBefore {
 		t.Fatal("audit bypassed system/session validation")
 	}
 	if active.openedImageDigest != plain.openedImageDigest || active.state.DataChainDigest != plain.state.DataChainDigest ||
@@ -111,7 +111,7 @@ func TestSchemaImageAuditRefusesStaleOrSubstitutedProofWithoutRescanning(t *test
 			case "binding":
 				to.ShardIncarnation[0]++
 			case "target":
-				if _, err := f.user.Collection.Put([]byte("employee-0000"), []byte(`{"id":"employee-0000","city":"Porto"}`)); err != nil {
+				if _, err := f.user.Table.Put([]byte("employee-0000"), []byte(`{"id":"employee-0000","city":"Porto"}`)); err != nil {
 					t.Fatal(err)
 				}
 			case "authority":
@@ -119,15 +119,15 @@ func TestSchemaImageAuditRefusesStaleOrSubstitutedProofWithoutRescanning(t *test
 			case "no-transition":
 				options.SchemaTransition = nil
 			case "system":
-				if _, err := f.system.Collection.Put(stateKey, []byte("corrupt state")); err != nil {
+				if _, err := f.system.Table.Put(stateKey, []byte("corrupt state")); err != nil {
 					t.Fatal(err)
 				}
 			}
-			before := f.user.Collection.Stats().SnapshotFullScanCalls
+			before := f.user.Table.Stats().SnapshotFullScanCalls
 			if _, err := OpenBundle(to, f.bootstrap, f.system, specs, f.log, options); err == nil {
 				t.Fatal("invalid proof authorized activation")
 			}
-			if f.user.Collection.Stats().SnapshotFullScanCalls != before {
+			if f.user.Table.Stats().SnapshotFullScanCalls != before {
 				t.Fatal("invalid proof fell back to a row scan")
 			}
 		})
