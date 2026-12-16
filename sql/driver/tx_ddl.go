@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -1468,7 +1469,11 @@ func (t *tx) stageAlterTable(
 		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
 		nextSchema = schema
 		nextTable.schema = schema
-		dropOwnedCol = strings.TrimPrefix(definition.Field.Path, "/")
+		var ok bool
+		dropOwnedCol, ok = unescapeTopLevelPointerKey(definition.Field.Path)
+		if !ok {
+			return nil, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
+		}
 
 	case sqlast.AlterSetNotNull:
 		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
@@ -1554,7 +1559,7 @@ func (t *tx) stageAlterTable(
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
 			)
 		}
-		newPtr := "/" + definition.NewName
+		newPtr := string(appendUpdateColumnPointer(nil, definition.NewName))
 		var renamedMeta schemaFieldMeta
 		if nextMeta.Schema != nil {
 			for _, f := range nextMeta.Schema.Fields {
@@ -1592,8 +1597,19 @@ func (t *tx) stageAlterTable(
 		}
 		nextSchema = schema
 		nextTable.schema = schema
-		renameColOld = strings.TrimPrefix(definition.Field.Path, "/")
+		var ok bool
+		renameColOld, ok = unescapeTopLevelPointerKey(definition.Field.Path)
+		if !ok {
+			return nil, fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
+		}
 		renameColNew = definition.NewName
+		for i := range nextMeta.Indexes {
+			for j, path := range nextMeta.Indexes[i].Paths {
+				if path == definition.Field.Path {
+					nextMeta.Indexes[i].Paths[j] = newPtr
+				}
+			}
+		}
 		for i := range nextMeta.ForeignKeys {
 			for j := range nextMeta.ForeignKeys[i].Columns {
 				if nextMeta.ForeignKeys[i].Columns[j] == definition.Field.Path {
@@ -1789,6 +1805,45 @@ func (t *tx) stageAlterTable(
 		return nil, err
 	}
 
+	// Transform visible rows before publishing the replacement schema. Existing
+	// staged writes take precedence over the snapshot. No mutation becomes
+	// visible if a row, cancellation or the statement budget stops the scan.
+	if dropOwnedCol != "" || renameColOld != "" {
+		transform := schemaDDLTransform{dropKey: dropOwnedCol, renameOldKey: renameColOld, renameNewKey: renameColNew}
+		limit := t.conn.exec.Options.IntermediateBytes
+		if limit == 0 {
+			limit = query.DefaultIntermediateBytes
+		}
+		var used int64
+		var tape []vibejson.IndexEntry
+		if err := visitVisibleTxRows(state, func(key string, doc []byte) error {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			updated, err := transform.copyDocument(doc, nextLimits.MaxDocumentBytes)
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(doc, updated) {
+				return nil
+			}
+			if err := validateDocument(nextSchema, updated, nextLimits.MaxDocumentBytes, &tape); err != nil {
+				return err
+			}
+			used = insertSelectSaturatedAdd(used, insertSelectStagedRowBytes(updated, key, tape))
+			if limit >= 0 && used > limit {
+				return &query.IntermediateBudgetError{Resource: "ALTER TABLE row rewrites", Bytes: used, Limit: limit}
+			}
+			rowRewrites = append(rowRewrites, stagedTxMutation{key: key, document: updated})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := t.resolveStagedMutationsContext(ctx, state, rowRewrites); err != nil {
+		return nil, err
+	}
+
 	// Apply validated mutations into tx shadow state.
 	ddl := t.ensureDDLState()
 	state.incarnation = nextTable
@@ -1796,11 +1851,7 @@ func (t *tx) stageAlterTable(
 	state.uniqueIndexes = cloneUniqueIndexMeta(nextMeta.Indexes)
 	state.limits = nextLimits
 
-	if len(rowRewrites) > 0 {
-		if err := t.applyStagedMutations(state, rowRewrites); err != nil {
-			return nil, err
-		}
-	}
+	t.applyResolvedMutations(state, rowRewrites)
 	if addedSeqMeta != nil {
 		t.recordBaseSequenceLocked(addedSeqName)
 		delete(ddl.droppedSequences, addedSeqName)

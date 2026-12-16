@@ -2,9 +2,13 @@ package driver
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 func TestDeclaredStar(t *testing.T) {
@@ -115,11 +119,9 @@ func TestDeclaredPositionalInsert(t *testing.T) {
 			if err := conn.QueryRowContext(ctx, "SELECT * FROM counter WHERE id=3").Scan(&z, &id, &b, &a); err != nil || z != 12 || id != 3 || b != 8 || a != 90 {
 				t.Fatalf("after ADD COLUMN got %d %d %d %d, %v", z, id, b, a, err)
 			}
-			if mode == "memory" {
-				exec("ALTER TABLE counter RENAME COLUMN z TO total")
-				if err := conn.QueryRowContext(ctx, "SELECT * FROM counter WHERE id=3").Scan(&z, &id, &b, &a); err != nil || z != 12 || id != 3 || b != 8 || a != 90 {
-					t.Fatalf("after RENAME COLUMN got %d %d %d %d, %v", z, id, b, a, err)
-				}
+			exec("ALTER TABLE counter RENAME COLUMN z TO total")
+			if err := conn.QueryRowContext(ctx, "SELECT * FROM counter WHERE id=3").Scan(&z, &id, &b, &a); err != nil || z != 12 || id != 3 || b != 8 || a != 90 {
+				t.Fatalf("after RENAME COLUMN got %d %d %d %d, %v", z, id, b, a, err)
 			}
 			exec("ALTER TABLE counter DROP COLUMN b")
 			exec("INSERT INTO counter VALUES (13,4,91)")
@@ -169,5 +171,104 @@ func TestDeclaredWideIndexReopen(t *testing.T) {
 	}
 	if _, err := db.Exec("INSERT INTO wide VALUES (3,1,2,3,4,5,6,7,9)"); err != nil {
 		t.Fatal("old index key retained after update", err)
+	}
+}
+
+func TestDeclaredRenameDropTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rename.vdb")
+	db, err := sql.Open("vibedb", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	for _, stmt := range []string{"CREATE TABLE orders (z INTEGER NOT NULL, id INTEGER PRIMARY KEY, extra INTEGER)", "INSERT INTO orders VALUES (12,1,77)"} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, commit := range []bool{false, true} {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		for _, q := range []string{"ALTER TABLE orders RENAME COLUMN z TO amount", "ALTER TABLE orders DROP COLUMN extra"} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+		var amount, id int
+		if err := tx.QueryRowContext(ctx, "SELECT * FROM orders").Scan(&amount, &id); err != nil || amount != 12 || id != 1 {
+			t.Fatalf("transactional row %d %d, %v", amount, id, err)
+		}
+		if commit {
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = sql.Open("vibedb", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.QueryRowContext(ctx, "SELECT * FROM orders").Scan(&amount, &id); err != nil || amount != 12 || id != 1 {
+				t.Fatalf("committed row %d %d, %v", amount, id, err)
+			}
+			var raw string
+			if err := db.QueryRowContext(ctx, "SELECT o.* FROM orders AS o").Scan(&raw); err != nil || strings.Contains(raw, "\"extra\"") || strings.Contains(raw, "\"z\"") {
+				t.Fatalf("dropped or renamed field retained: %q, %v", raw, err)
+			}
+		} else {
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			var extra int
+			if err := db.QueryRowContext(ctx, "SELECT * FROM orders").Scan(&amount, &id, &extra); err != nil || amount != 12 || id != 1 || extra != 77 {
+				t.Fatalf("rolled back row %d %d %d, %v", amount, id, extra, err)
+			}
+		}
+	}
+}
+
+func TestDeclaredRenameBudgetRollback(t *testing.T) {
+	db, session := openRuntimeSession(t)
+	defer db.Close()
+	defer session.Close()
+	ctx := t.Context()
+	for _, stmt := range []string{"CREATE TABLE costs (amount INTEGER, id INTEGER PRIMARY KEY)", "INSERT INTO costs VALUES (42,1)"} {
+		if _, err := session.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := session.SetIntermediateLimit(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := session.Exec(ctx, "ALTER TABLE costs RENAME COLUMN amount TO price")
+	var budget *query.IntermediateBudgetError
+	if !errors.As(err, &budget) || budget.Limit != 1 {
+		t.Fatalf("expected a 1 byte budget rejection, got %v", err)
+	}
+	if err := session.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SetIntermediateLimit(0); err != nil {
+		t.Fatal(err)
+	}
+	var row Cursor
+	if err := session.QueryInto(ctx, "SELECT amount FROM costs WHERE id=1", nil, &row); err != nil {
+		t.Fatal(err)
+	}
+	defer row.Close()
+	if !row.Next() {
+		t.Fatal("missing row after failed ALTER")
+	}
+	if got, ok := row.Cell(0).Int64(); !ok || got != 42 {
+		t.Fatalf("after rollback got %d,%v", got, ok)
 	}
 }

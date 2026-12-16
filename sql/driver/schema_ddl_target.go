@@ -401,6 +401,23 @@ type schemaDDLTransform struct {
 	typeConv      *AlterTypeConverter
 }
 
+// copyDocument always returns owned bytes. The local replacement and shard
+// copy paths can both release their source row as soon as this returns.
+func (t *schemaDDLTransform) copyDocument(value []byte, maxBytes int) ([]byte, error) {
+	switch {
+	case t == nil:
+	case t.renameOldKey != "" && t.renameNewKey != "":
+		return rewriteJSONDocumentRenameColumn(value, t.renameOldKey, t.renameNewKey, maxBytes)
+	case t.dropKey != "":
+		return RewriteJSONDocumentDropColumn(value, t.dropKey, maxBytes)
+	case t.addDefaultKey != "":
+		return RewriteJSONDocumentAddDefaultColumn(value, t.addDefaultKey, t.addDefaultVal, maxBytes)
+	case t.typeConv != nil:
+		return t.typeConv.ConvertDocument(value, maxBytes)
+	}
+	return append([]byte(nil), value...), nil
+}
+
 func (t *schemaDDLTransform) close() {
 	if t != nil && t.typeConv != nil {
 		t.typeConv.Close()
@@ -1058,20 +1075,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		if !cut.OwnsKey(id, key) {
 			return nil
 		}
-		var doc []byte
-		var rewriteErr error
-		switch {
-		case transform != nil && transform.renameOldKey != "" && transform.renameNewKey != "":
-			doc, rewriteErr = rewriteJSONDocumentRenameColumn(value, transform.renameOldKey, transform.renameNewKey, maxDocumentBytes)
-		case transform != nil && transform.dropKey != "":
-			doc, rewriteErr = RewriteJSONDocumentDropColumn(value, transform.dropKey, maxDocumentBytes)
-		case transform != nil && transform.addDefaultKey != "":
-			doc, rewriteErr = RewriteJSONDocumentAddDefaultColumn(value, transform.addDefaultKey, transform.addDefaultVal, maxDocumentBytes)
-		case transform != nil && transform.typeConv != nil:
-			doc, rewriteErr = transform.typeConv.ConvertDocument(value, maxDocumentBytes)
-		default:
-			doc = append([]byte(nil), value...)
-		}
+		doc, rewriteErr := transform.copyDocument(value, maxDocumentBytes)
 		if rewriteErr != nil {
 			return rewriteErr
 		}

@@ -609,7 +609,7 @@ func (d *database) replaceTableStorageLockedContext(
 	copyDocuments bool,
 ) error {
 	return d.replaceTableStorageWithGeneratedLockedContext(
-		ctx, name, indexes, schema, copyDocuments, "", "", nil,
+		ctx, name, indexes, schema, copyDocuments, "", "", nil, nil,
 	)
 }
 
@@ -622,6 +622,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	addedGeneratedPath string,
 	addedGeneratedExpr string,
 	mutateSchemaMeta func(*schemaMeta),
+	transform *schemaDDLTransform,
 ) error {
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
@@ -675,7 +676,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	}
 	if old.collection != nil {
 		if err := d.buildReplacementStorageWithGeneratedLocked(
-			ctx, name, old, candidate, copyDocuments, addedGeneratedExpr != "",
+			ctx, name, old, candidate, copyDocuments, addedGeneratedExpr != "", transform,
 		); err != nil {
 			return err
 		}
@@ -815,7 +816,7 @@ func (d *database) buildReplacementStorageLocked(
 	copyDocuments bool,
 ) error {
 	return d.buildReplacementStorageWithGeneratedLocked(
-		ctx, name, old, candidate, copyDocuments, false,
+		ctx, name, old, candidate, copyDocuments, false, nil,
 	)
 }
 
@@ -826,6 +827,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 	candidate *table,
 	copyDocuments bool,
 	recomputeGenerated bool,
+	transform *schemaDDLTransform,
 ) error {
 	if err := d.ensureDataDir(); err != nil {
 		return err
@@ -876,7 +878,10 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}
-				docCopy := append([]byte(nil), document...)
+				docCopy, rewriteErr := transform.copyDocument(document, collection.MaxDocumentBytes())
+				if rewriteErr != nil {
+					return rewriteErr
+				}
 				if recomputeGenerated {
 					var genErr error
 					docCopy, genErr = applyGeneratedColumns(docCopy, candidate.meta, collection.MaxDocumentBytes(), false)

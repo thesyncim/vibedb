@@ -130,7 +130,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, t.meta.Indexes, schema, true,
-			addedGeneratedPath, addedGeneratedExpr, mutateAddedMeta,
+			addedGeneratedPath, addedGeneratedExpr, mutateAddedMeta, nil,
 		); err != nil {
 			return err
 		}
@@ -174,10 +174,15 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		if err := d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true); err != nil {
+		key, ok := unescapeTopLevelPointerKey(definition.Field.Path)
+		if !ok {
+			return fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
+		}
+		if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, "", "", nil,
+			&schemaDDLTransform{dropKey: key}); err != nil {
 			return err
 		}
-		return d.dropOwnedColumnSequencesLocked(definition.Table, strings.TrimPrefix(definition.Field.Path, "/"))
+		return d.dropOwnedColumnSequencesLocked(definition.Table, key)
 	case sqlast.AlterSetNotNull:
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = true
@@ -214,8 +219,10 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return err
 		}
 		exactNumeric := false
+		sqlType := ""
 		if alt := statement.Tree().AlterTable; alt != nil {
 			exactNumeric = alt.Column.ExactNumeric
+			sqlType = alt.Column.SQLType
 		}
 		targetPtr := definition.Field.Path
 		return d.replaceTableStorageWithGeneratedLockedContext(
@@ -224,10 +231,11 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				for i := range sm.Fields {
 					if sm.Fields[i].Path == targetPtr {
 						sm.Fields[i].ExactNumeric = exactNumeric
+						sm.Fields[i].SQLType = sqlType
 						break
 					}
 				}
-			},
+			}, nil,
 		)
 	case sqlast.AlterRenameColumn:
 		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
@@ -239,7 +247,11 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
 			)
 		}
-		newPtr := "/" + definition.NewName
+		oldKey, ok := unescapeTopLevelPointerKey(definition.Field.Path)
+		if !ok {
+			return fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
+		}
+		newPtr := string(appendUpdateColumnPointer(nil, definition.NewName))
 		var renamedMeta schemaFieldMeta
 		if t.meta != nil && t.meta.Schema != nil {
 			for _, f := range t.meta.Schema.Fields {
@@ -282,12 +294,13 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, renamedIndexes, schema, true, "", "", mutateRenamedMeta,
+			&schemaDDLTransform{renameOldKey: oldKey, renameNewKey: definition.NewName},
 		); err != nil {
 			return err
 		}
 		return d.updateRenamedColumnMetadataLocked(
 			definition.Table,
-			strings.TrimPrefix(definition.Field.Path, "/"),
+			oldKey,
 			definition.NewName,
 			newPtr,
 			renamedMeta,
@@ -846,7 +859,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 			changed = true
 		}
 	}
-	oldPtr := "/" + oldColName
+	oldPtr := string(appendUpdateColumnPointer(nil, oldColName))
 	for i := range t.meta.ForeignKeys {
 		for j := range t.meta.ForeignKeys[i].Columns {
 			if t.meta.ForeignKeys[i].Columns[j] == oldPtr {
