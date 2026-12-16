@@ -351,8 +351,10 @@ func TestPrimaryBatchTopologyAppendShapedKeepsCanonicalCuts(t *testing.T) {
 			// ranges; the balanced ranges keep K and are equal within a row.
 			wide := slices.Clone(current)
 			if maintainSlots {
+				// Leave slack in the final range. Ten completely full
+				// 256-slot ranges have only one possible set of cuts.
 				for i := range len(current) {
-					for j := 1; j <= 9; j++ {
+					for j := 1; j <= 9-i%2; j++ {
 						wide = append(wide, row(10*i+j))
 					}
 				}

@@ -235,15 +235,14 @@ func TestPreparedRailMoveZeroAlloc(t *testing.T) {
 	}
 }
 
-// Each sample covers many publications so periodic descriptor allocation
-// cannot disappear into the integer rounding of AllocsPerRun.
+// Measure entire 32-commit windows to catch periodic descriptor allocation.
 func TestDurablePointCommitZeroAlloc(t *testing.T) {
 	// AllocsPerRun counts the whole process. Isolate the fsync loop from
 	// timers and network workers left draining by unrelated integration tests.
 	const child = "VIBEDB_POINT_COMMIT_ALLOC_CHILD"
 	if os.Getenv(child) == "" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestDurablePointCommitZeroAlloc$")
-		cmd.Env = append(os.Environ(), child+"=1")
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("commit allocation check: %v\n%s", err, out)
 		}
@@ -273,7 +272,10 @@ func TestDurablePointCommitZeroAlloc(t *testing.T) {
 			}
 		}
 	}
-	run()
+	// Warm all four label rotations before testing the full commit block.
+	for range len(labels) {
+		run()
+	}
 	if got := testing.AllocsPerRun(1, run); got != 0 {
 		t.Fatalf("32 journaled replacements allocated %g times", got)
 	}

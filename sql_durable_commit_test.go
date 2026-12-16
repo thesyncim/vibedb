@@ -1,12 +1,15 @@
 package vibedb_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func durableScoreTable(t *testing.T, path string) *vibedb.Session {
@@ -66,7 +69,15 @@ func TestDurablePointCommitRecovery(t *testing.T) {
 	if status, ok := err.(*exec.ExitError); !ok || status.ExitCode() != 29 {
 		t.Fatalf("writer: %v\n%s", err, out)
 	}
-	s, err := vibedb.Open(path)
+	// On Linux, kernel I/O can hold the dead writer's file reference
+	// briefly after Wait returns. Only retry writer contention, and only
+	// after verifying that our child exited at the intended crash point.
+	deadline := time.Now().Add(5 * time.Second)
+	s, err := vibedb.OpenContext(ctx, path)
+	for errors.Is(err, durable.ErrWriterLocked) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		s, err = vibedb.OpenContext(ctx, path)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

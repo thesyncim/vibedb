@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ import (
 // A table with a tin index and no exact index keeps the 256-slot leaf
 // geometry and still absorbs, so it reaches the spill from that state.
 //
-// Saturating a tablet takes some 150,000 rows, so this end-to-end form runs
+// Saturating a tablet takes several hundred thousand rows, so this end-to-end form runs
 // only in the ordinary durable unit shard. Short mode and the race detector
 // run TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay, which drives the
 // same two steps on a three-leaf tablet.
@@ -44,9 +45,13 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 	// 4096 local identities.
 	prefix := strings.Repeat("k", 200)
 	key := func(id int) []byte { return fmt.Appendf(nil, "%s-%09d", prefix, id) }
+	// A repeated prefix and a small vocabulary now compress into full
+	// 256-row stripes. Give each row independent payload bytes so the
+	// byte limit forces splits before the routing space is exhausted.
 	doc := func(id int) []byte {
-		return fmt.Appendf(nil, `{"body":"%s common","id":%d}`,
-			indexedSplitWords[id%len(indexedSplitWords)], id)
+		digest := sha256.Sum256(key(id))
+		return fmt.Appendf(nil, `{"body":"%s common","digest":"%x","id":%d}`,
+			indexedSplitWords[id%len(indexedSplitWords)], digest[:], id)
 	}
 	ref := make(map[string]string)
 	put := func(first, count int) {
@@ -72,7 +77,10 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 		lost := 0
 		for id := max(0, next-1024); id < next; id++ {
 			got, found, err := collection.AppendRaw(nil, key(id))
-			if err != nil || !found || string(got) != ref[string(key(id))] {
+			if want := ref[string(key(id))]; err != nil || !found || string(got) != want {
+				if lost == 0 {
+					t.Logf("%s row %d: found=%t err=%v got %q want %q", when, id, found, err, got, want)
+				}
 				lost++
 			}
 		}
@@ -107,7 +115,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 	}
 
 	const (
-		limit = 400_000
+		limit = 600_000
 		// nearFull is close enough to the 256 stable slots that the rows a
 		// leaf still accepts all fit its row overlay.
 		nearFull = 240
@@ -117,8 +125,8 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 	flushedAny := false
 	for {
 		if next >= limit {
-			t.Fatalf("%d rows reached no macro spill (stats %+v)",
-				next, collection.Stats())
+			t.Fatalf("%d rows reached no macro spill (%d routed leaves)",
+				next, collection.primaryRouter.Load().Len())
 		}
 		// Large batches fill the tablet quickly. Near saturation, two-row
 		// batches reach the tail leaf through the row overlay; one physical
