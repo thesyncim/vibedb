@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/graph"
+	"github.com/thesyncim/vibedb/graph/sqlgraph"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -55,17 +56,7 @@ func unifiedSession(t testing.TB, mode string) vibedb.DB {
 	reader := graph.NewDistanceReader(view)
 	if mode == "gateway-shards" {
 		reader.Close()
-		var routes []graph.TraversalRoute
-		for i := graph.NodeID(0); i < 3; i++ {
-			shard, err := graph.NewTraversalShard(view, i, i+1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			a, b := net.Pipe()
-			go func() { defer a.Close(); _ = shard.ServeTraversal(a) }()
-			t.Cleanup(func() { b.Close() })
-			routes = append(routes, graph.TraversalRoute{Range: shard.Range(), Client: graph.NewTraversalClient(b)})
-		}
+		routes := tableShardRoutes(t)
 		d, err := graph.NewDistributedTraversal(1, 3, routes)
 		if err != nil {
 			t.Fatal(err)
@@ -73,13 +64,14 @@ func unifiedSession(t testing.TB, mode string) vibedb.DB {
 		reader = d.DistanceReader()
 	}
 	t.Cleanup(func() { reader.Close() })
+	bound := query.NamedGraph{Name: "rail", GraphReader: reader}
 	if mode == "gateway" || mode == "gateway-shards" {
 		executor, _ := newSQLRF3TestExecutor(t)
 		auth := serviceauthz.Authority{Generation: 1}
 		auth.Node[0] = 1
 		backend := PostgreSQLBackend{Executor: executor,
 			Authorize:       func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return auth, nil },
-			GraphForSession: func(pgwire.SessionIdentity) query.GraphReader { return reader },
+			GraphForSession: func(pgwire.SessionIdentity) query.GraphReader { return bound },
 			Write: func(_ context.Context, a serviceauthz.Authority, q Query) (*Result, error) {
 				if a != auth || len(q.Params) != 2 || string(q.Params[0].Bytes) != "a" || string(q.Params[1].Bytes) != "42" {
 					t.Fatalf("write: %+v", q.Params)
@@ -100,13 +92,64 @@ func unifiedSession(t testing.TB, mode string) vibedb.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.BindGraph(reader); err != nil {
+	if err = s.BindGraph(bound); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Exec(t.Context(), "CREATE TABLE messages (id STRING PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// Export the same three vertices that the embedded reader uses. No builder
+// or coordinator adjacency is available to the traversal servers.
+func tableShardRoutes(t testing.TB) []graph.TraversalRoute {
+	t.Helper()
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := vibedb.Open(dir + "/routes.vdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		"CREATE TABLE cities (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE services (id INTEGER PRIMARY KEY, src INTEGER NOT NULL REFERENCES cities(id), dst INTEGER NOT NULL REFERENCES cities(id))",
+		"CREATE INDEX outgoing ON services(src)",
+		"CREATE INDEX incoming ON services(dst)",
+		"CREATE TEMP PROPERTY GRAPH rail VERTEX TABLES (cities) EDGE TABLES (services SOURCE KEY (src) REFERENCES cities DESTINATION KEY (dst) REFERENCES cities)",
+		"INSERT INTO cities (id) VALUES (0),(1),(2)",
+		"INSERT INTO services (id,src,dst) VALUES (1,0,1),(2,1,2)",
+	} {
+		if _, err := db.Exec(ctx, q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	if err := db.Begin(ctx, vibedb.TxOptions{Isolation: vibedb.IsolationRepeatableRead, ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	var routes []graph.TraversalRoute
+	for i := graph.NodeID(0); i < 3; i++ {
+		shard, err := sqlgraph.NewFileShard(ctx, dir, db, "rail", graph.TraversalRange{Generation: 1, Start: i, End: i + 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := net.Pipe()
+		done := make(chan struct{})
+		go func() { defer close(done); defer a.Close(); _ = shard.ServeTraversal(a) }()
+		t.Cleanup(func() {
+			b.Close()
+			<-done
+			if err := shard.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		routes = append(routes, graph.TraversalRoute{Range: shard.Range(), Client: graph.NewTraversalClient(b)})
+	}
+	if err := db.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return routes
 }
 
 func TestUnifiedSQLSession(t *testing.T) {
@@ -184,12 +227,20 @@ func TestUnifiedSQLSession(t *testing.T) {
 }
 
 func BenchmarkUnifiedSQLSession(b *testing.B) {
+	benchmarkGraphSQL(b, "SELECT graph_distance(?, ?)")
+}
+
+func BenchmarkNamedSQLGraph(b *testing.B) {
+	benchmarkGraphSQL(b, "SELECT graph_distance('rail', ?, ?)")
+}
+
+func benchmarkGraphSQL(b *testing.B, q string) {
 	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards", "network"} {
 		b.Run(mode, func(b *testing.B) {
 			db := unifiedSession(b, mode)
 			defer db.Close()
 			ctx := b.Context()
-			const q = "SELECT graph_distance(?, ?)"
+
 			args := []any{0, 2}
 			var rows vibedb.Cursor
 			p, err := db.Prepare(ctx, q)
@@ -254,5 +305,62 @@ func TestNativeGatewayShardRows(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestNamedGraphSQLSession(t *testing.T) {
+	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards", "network"} {
+		t.Run(mode, func(t *testing.T) {
+			db := unifiedSession(t, mode)
+			defer db.Close()
+			ctx := t.Context()
+			p, err := db.Prepare(ctx, "SELECT graph_node_count('rail'),graph_distance('rail',?,?),graph_reachable('rail',2,0)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			var rows vibedb.Cursor
+			for i := range 3 {
+				if err := p.QueryInto(ctx, []any{0, i}, &rows); err != nil {
+					t.Fatal(err)
+				}
+				if !rows.Next() {
+					t.Fatal("no row")
+				}
+				if n, ok := rows.Cell(0).Int64(); !ok || n != 3 {
+					t.Fatal(n, ok)
+				}
+				if n, ok := rows.Cell(1).Int64(); !ok || n != int64(i) {
+					t.Fatal(n, ok)
+				}
+				if v, ok := rows.Cell(2).Bool(); !ok || v {
+					t.Fatal(v, ok)
+				}
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.QueryInto(ctx, "SELECT graph_node_count('other')", nil, &rows); err == nil {
+				t.Fatal("unauthorized name fell back to the default graph")
+			}
+		})
+	}
+}
+
+func TestClosedGatewayDetachesGraph(t *testing.T) {
+	db := unifiedSession(t, "gateway-shards").(*SQLSession)
+	session := db.session
+	reader := session.graph
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if session.graph != nil || session.scalarGraph.Reader != nil || session.backend != nil {
+		t.Fatal("closed session retained the graph or its owner")
+	}
+	if _, err := session.Tables(t.Context()); !errors.Is(err, driver.ErrSessionClosed) {
+		t.Fatal(err)
+	}
+	if n, ok, err := reader.Distance(t.Context(), 0, 2); err != nil || !ok || n != 2 {
+		t.Fatal("session closed a shared reader", n, ok, err)
 	}
 }
