@@ -15,16 +15,8 @@ const defaultReplicatedRBACKey = "cluster-rbac/catalog"
 // RBAC catalog.
 type RBACStore = sqldriver.RBACStore
 
-// MemoryRBACStore is an in-memory CAS RBACStore for unit tests and ephemeral clusters.
-type MemoryRBACStore = sqldriver.MemoryRBACStore
-
 // FileRBACStore is a crash-safe, advisory-locked, SHA-256-checksummed file RBACStore.
 type FileRBACStore = sqldriver.FileRBACStore
-
-// NewMemoryRBACStore constructs an empty in-memory CAS RBACStore.
-func NewMemoryRBACStore() *MemoryRBACStore {
-	return sqldriver.NewMemoryRBACStore()
-}
 
 // NewFileRBACStore opens or prepares a crash-safe file-backed CAS RBACStore at path.
 func NewFileRBACStore(path string) (*FileRBACStore, error) {

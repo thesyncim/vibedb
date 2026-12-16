@@ -104,12 +104,10 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 	}
 	vibedbBinary := filepath.Join(bin, "vibedb")
 	shardBinary := filepath.Join(bin, "vibedb-shard")
-	gatewayBinary := filepath.Join(bin, "vibedb-gateway")
 	// Cold compilation is bounded by the test runner's deadline. The serving
 	// qualification keeps its full four-minute budget regardless of cache state.
 	replicaProcessBuild(t, t.Context(), vibedbBinary, "./cmd/vibedb")
 	replicaProcessBuild(t, t.Context(), shardBinary, "./cmd/vibedb-shard")
-	replicaProcessBuild(t, t.Context(), gatewayBinary, "./cmd/vibedb-gateway")
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	state := filepath.Join(root, "state")
@@ -121,7 +119,7 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 	processArgs := []string{
 		"cluster", "dev", "--replicas", "3", "--root", state,
 		"--diagnostics-on-exit",
-		"--shard-binary", shardBinary, "--gateway-binary", gatewayBinary,
+		"--shard-binary", shardBinary,
 	}
 	if customTable {
 		var err error
@@ -479,10 +477,6 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 	t.Logf("zero-config hot split: children=%d key_setup=%s p99=%s requests=%d wire=%d rss_growth=%d storage_growth=%d wal_growth=%d network_growth=%d",
 		children, keySetup, p99, client.requests, client.bytes, positiveDifference(finalRSS, baselineRSS),
 		storageGrowth, walGrowth, networkGrowth)
-}
-
-func devHotReadRequest(t *testing.T, keys []string) []byte {
-	return devHotReadRequestForTable(t, "documents", keys)
 }
 
 func devHotReadRequestForTable(t *testing.T, table string, keys []string) []byte {

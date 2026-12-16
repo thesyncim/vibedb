@@ -1409,7 +1409,7 @@ def main(argv=None):
             "/bench/candidate-vibedb", "cluster", "dev", "--root", "/data/vibe",
             "--replicas", "3", "--physical-nodes", "3", "--node-log",
             "--pg-listen", "127.0.0.1:5432", "--shard-binary", "/bench/candidate-vibedb-shard",
-            "--gateway-binary", "/bench/candidate-vibedb-gateway", "--diagnostics-on-exit",
+            "--diagnostics-on-exit",
         ]
         for table in tables:
             cluster_command.extend(["--table-schema", "/bench/schema/" + table + ".sql"])

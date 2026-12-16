@@ -36,10 +36,6 @@ type devTableSchema struct {
 	globals    []devTableGlobalIndex
 }
 
-func (schema devTableSchema) indexed() bool {
-	return len(schema.locals) != 0 || len(schema.globals) != 0
-}
-
 // devTableIndexID fixes every creation-time index ID before preparation: the
 // global relation bakes it into the immutable SQL bundle. The catalog's
 // lifetime high-water rejects any new ID at or below it, and online CREATE

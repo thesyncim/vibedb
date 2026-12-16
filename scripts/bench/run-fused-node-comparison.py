@@ -849,7 +849,7 @@ def run_engine(args, cell, engine, order, binaries, destination, schema, arch):
                            "--replicas", "3", "--physical-nodes", str(cell["physical_nodes"]), "--node-log",
                            "--pg-listens" if cell.get("endpoint_mode") == "per-node" else "--pg-listen",
                            ",".join(labels), "--shard-binary", substitutions["{SHARD}"],
-                           "--gateway-binary", substitutions["{GATEWAY}"], "--diagnostics-on-exit"]
+                           "--diagnostics-on-exit"]
                 extra = args.candidate_arg
                 mode = "cluster-dev"
             if cell["groups"] > 1 and mode == "cluster-dev":

@@ -90,7 +90,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 	if schemaPath == "" && len(globals) != 0 {
 		return fmt.Errorf("%w: --global-index requires the --table-schema that declares it", errDevCluster)
 	}
-	cluster.additionalCatalogs, cluster.dataServeManifests = nil, nil
+	cluster.additionalCatalogs = nil
 	inventoryPath := filepath.Join(root, "tables.vibejson")
 	var inventory devTableInventory
 	raw, err := readDevFile(inventoryPath, 4<<20)
@@ -179,7 +179,6 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			if err := replaceDevFile(path, raw); err != nil {
 				return err
 			}
-			cluster.dataServeManifests = append(cluster.dataServeManifests, path)
 		}
 		return nil
 	}
@@ -387,7 +386,6 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		if err := replaceDevFile(path, raw); err != nil {
 			return err
 		}
-		cluster.dataServeManifests = append(cluster.dataServeManifests, path)
 	}
 	return nil
 }

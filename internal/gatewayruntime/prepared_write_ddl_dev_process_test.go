@@ -67,7 +67,7 @@ func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
+	for _, command := range []string{"vibedb", "vibedb-shard"} {
 		replicaProcessBuild(t, t.Context(), filepath.Join(bin, command), "./cmd/"+command)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
@@ -87,8 +87,7 @@ func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
 	process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"),
 		Args: []string{"cluster", "dev", "--root", state, "--pg-listen", f.pgListen,
 			"--metrics-http-listens", strings.Join(f.metrics, ","), "--diagnostics-on-exit",
-			"--shard-binary", filepath.Join(bin, "vibedb-shard"),
-			"--gateway-binary", filepath.Join(bin, "vibedb-gateway")},
+			"--shard-binary", filepath.Join(bin, "vibedb-shard")},
 		Env: append(os.Environ(), "VIBEDB_QUALIFICATION_ABANDON_DECISION="+f.fault)}
 	if err := process.Start(); err != nil {
 		t.Fatal(err)

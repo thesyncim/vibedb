@@ -20,16 +20,6 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func newGatewayDevDDL(socket string, authority *gateway.ReplicatedCatalogAuthority,
-	schema *gatewaySchemaDDLRuntime,
-	registerSource func(*gateway.Snapshot, gatewaySplitSource) error,
-	refreshDirectory func(context.Context) error,
-	loggers ...func(string, ...any),
-) func(context.Context, serviceauthz.Authority, string) error {
-	single, _ := newGatewayDevDDLWithBatch(socket, authority, schema, registerSource, refreshDirectory, loggers...)
-	return single
-}
-
 func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatalogAuthority,
 	schema *gatewaySchemaDDLRuntime,
 	registerSource func(*gateway.Snapshot, gatewaySplitSource) error,

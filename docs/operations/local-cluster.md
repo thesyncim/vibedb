@@ -22,6 +22,9 @@ go build -o ./bin/vibedb-shard ./cmd/vibedb-shard
 ```
 
 Keep both executables in the same directory. Each node includes a gateway.
+If you have an older launch script, remove `--gateway-binary` and replace
+`--nodes` with `--replicas`. Use `--physical-nodes` to choose how many
+processes host the replicas.
 
 ## 2. Start the cluster
 

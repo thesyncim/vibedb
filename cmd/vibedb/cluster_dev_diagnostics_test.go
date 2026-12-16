@@ -226,13 +226,29 @@ func TestDevSupervisorBoundsInheritedPipeDrainAcrossChildren(t *testing.T) {
 	}
 }
 
+func TestDevSupervisorRejectsRF3WithoutPhysicalNodes(t *testing.T) {
+	m := devClusterManifest{Nodes: devClusterRF3}
+	if err := serveDevCluster(t.Context(), m, "unused", nil, nil, nil); !errors.Is(err, errDevCluster) {
+		t.Fatalf("RF3 without node manifests: %v", err)
+	}
+}
+
 func TestDevSupervisorStopsChildrenAppendedAfterDeferredCleanup(t *testing.T) {
+	for _, physical := range []int{0, 3, 6} {
+		t.Run("physical-"+strconv.Itoa(physical), func(t *testing.T) {
+			testDevSupervisorReapsChildren(t, physical)
+		})
+	}
+}
+
+func testDevSupervisorReapsChildren(t *testing.T, physical int) {
 	root := t.TempDir()
-	reaped := [3]bool{}
+	count := max(3, physical)
+	reaped := make([]bool, count)
 	// Register cleanup before starting any child and inspect every recorded
 	// PID independently, even if the first assertion exposes a regression.
 	t.Cleanup(func() {
-		for i := 0; i < 3; i++ {
+		for i := range count {
 			if reaped[i] {
 				continue
 			}
@@ -250,20 +266,39 @@ func TestDevSupervisorStopsChildrenAppendedAfterDeferredCleanup(t *testing.T) {
 		}
 	})
 	binary := filepath.Join(root, "fake-shard")
-	script := []byte("#!/bin/sh\necho $$ > \"$3.pid\"\necho 'vibedb-shard RF1-development-only-no-HA ready' >&2\ntrap 'exit 0' TERM\nwhile :; do sleep 0.05; done\n")
-	if err := os.WriteFile(binary, script, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	m := devClusterManifest{Nodes: devClusterRF1}
-	for i, target := range []*[]devClusterMember{&m.Members, &m.LedgerMembers, &m.DataMembers} {
-		*target = []devClusterMember{{Member: 1, ServeManifest: filepath.Join(root, strconv.Itoa(i))}}
+	expected, marker := "serve-rf3", "vibedb-shard RF1-development-only-no-HA ready"
+	if physical == 0 {
+		for i, target := range []*[]devClusterMember{&m.Members, &m.LedgerMembers, &m.DataMembers} {
+			*target = []devClusterMember{{Member: 1, ServeManifest: filepath.Join(root, strconv.Itoa(i))}}
+		}
+	} else {
+		m.Nodes, m.PhysicalNodes = devClusterRF3, uint8(physical)
+		expected, marker = "serve-node", "vibedb-shard RF3 ready"
+		for i := range physical {
+			path := filepath.Join(root, strconv.Itoa(i))
+			if err := os.WriteFile(path, []byte(`{"gateway":{}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m.NodeManifests = append(m.NodeManifests, devPhysicalNode{ServeManifest: path})
+		}
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = %s ] && [ "$2" = "-manifest" ] || exit 1
+echo $$ > "$3.pid"
+echo '%s' >&2
+trap 'exit 0' TERM
+while :; do sleep 0.05; done
+`, expected, marker)
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	result := make(chan error, 1)
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		result <- serveDevCluster(ctx, m, binary, "unused", nil, nil, nil)
+		result <- serveDevCluster(ctx, m, binary, nil, nil, nil)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -279,18 +314,18 @@ func TestDevSupervisorStopsChildrenAppendedAfterDeferredCleanup(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		started := 0
-		for i := 0; i < 3; i++ {
+		for i := range count {
 			if raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(i)+".pid")); err == nil {
 				if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
 					started++
 				}
 			}
 		}
-		if started == 3 {
+		if started == count {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("supervisor did not start all three children")
+			t.Fatalf("supervisor started %d of %d children", started, count)
 		}
 		select {
 		case err := <-result:
@@ -308,7 +343,7 @@ func TestDevSupervisorStopsChildrenAppendedAfterDeferredCleanup(t *testing.T) {
 	if err := stopErr; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range count {
 		raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(i)+".pid"))
 		if err != nil {
 			t.Fatal(err)
