@@ -17,8 +17,10 @@ Run the direct-session and adapter benchmarks from the repository root.
 go test . ./sql/driver -run '^$' -bench '^Benchmark(Memory|EmbeddedRead)' -benchmem -benchtime=10000x -count=3
 ```
 
-Compare `EmbeddedRead` prepared and one-off reads separately. One-off reads
-include parsing, planning and cursor creation. `MemoryPoint/Pool` includes
+In `EmbeddedRead`, compare `Prepared` with repeated `QueryInto` calls using
+the same caller-owned cursor. `Query` allocates a new cursor. `AlternatingSQL`
+changes the SQL on every call to include parsing and planning. `MemorySearch`
+includes ranking against an in-memory text index. `MemoryPoint/Pool` includes
 Go’s `database/sql` adapter. `MemoryView` measures repeated queries over a
 small, unchanged input. A write invalidates the retained scan snapshot.
 `MemoryConflict` inserts an existing key and keeps the original row.

@@ -2,18 +2,16 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-A reader can see a buffered write that would disappear after a crash.
-A durable write can survive a crash even while the primary file still
-contains the previous value. The journal bridges that gap.
+`vibedb.Open(path)` uses synchronous file commits. A recovery journal
+protects committed changes until the primary file catches up.
+`vibedb.OpenMemory()` keeps all state in process and loses it on close
+or crash.
 
-Use the default profile if the caller needs to rely on a successful
-return. With buffered writes, decide where the application can afford
-to lose recent work and call `Flush` at that boundary. Check the error
-before reporting success.
+## Keyed document profiles
 
-## Facade profiles
-
-These profiles belong to [document collections](api/native.md). The root SQL API offers a private memory database or a synchronous file catalog.
+The [documents package](api/native.md) also offers buffered writes.
+A reader can see these writes before they are durable. Call `Flush` and
+check the error before reporting durable success.
 
 | Profile | Visible when | Success guarantees | Persistence action |
 | --- | --- | --- | --- |

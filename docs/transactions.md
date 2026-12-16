@@ -2,7 +2,13 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-Use `View` when two reads must agree, and `Update` when the second operation
+For embedded SQL use [`vibedb.WithTx`](api/sql.md#embedded-sessions).
+Return an error from the callback to roll back. See [savepoints](api/sql.md#transactions-and-savepoints)
+for partial rollback and [distributed transactions](design/distributed-transactions.md) for RF3.
+
+## Keyed document transactions
+
+In the [documents package](api/native.md), use `View` when two reads must agree, and `Update` when the second operation
 depends on the first. For example, read a reservation and mark a seat taken
 in the same update. Only send the confirmation after the commit succeeds.
 
@@ -12,10 +18,6 @@ in the same update. Only send the confirmation after the commit succeeds.
 | `ErrTxConflict` | Repeat the whole transaction against fresh data with backoff. |
 | `ErrCommitOutcomeUnknown` | Stop writing, reopen the complete database and check the reservation by key. |
 | `ErrTxTooLarge` | Reduce the write set or review the [limits](#default-limits) before retrying. |
-
-These rules describe the native Go API. See [SQL isolation and savepoints](api/sql.md#transactions-and-savepoints)
-for the driver and [distributed transactions](design/distributed-transactions.md)
-for RF3.
 
 ## Transaction APIs
 

@@ -22,14 +22,19 @@ func ExampleOpenMemory() {
 	if _, err := db.Exec(ctx, "INSERT INTO scores (id,score) VALUES (?, ?)", 1, 42); err != nil {
 		panic(err)
 	}
-	rows, err := db.Query(ctx, "SELECT score FROM scores WHERE id = ?", 1)
-	if err != nil {
+	var rows vibedb.Cursor
+	if err := db.QueryInto(ctx, "SELECT score FROM scores WHERE id = ?", []any{1}, &rows); err != nil {
 		panic(err)
 	}
-	defer rows.Close()
 	if rows.Next() {
-		score, _ := rows.Cell(0).Int64()
+		score, ok := rows.Cell(0).Int64()
+		if !ok {
+			panic("expected integer score")
+		}
 		fmt.Println(score)
+	}
+	if err := rows.Close(); err != nil {
+		panic(err)
 	}
 	// Output: 42
 }
@@ -482,7 +487,7 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer p.Close()
-			for _, kind := range []string{"Prepared", "OneShot"} {
+			for _, kind := range []string{"Prepared", "QueryInto", "Query", "AlternatingSQL"} {
 				b.Run(kind, func(b *testing.B) {
 					var storage vibedb.Cursor
 					cur := &storage
@@ -494,12 +499,28 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 							b.Fatal(err)
 						}
 					}
+					if kind != "Prepared" {
+						if err := s.QueryInto(ctx, q, args, cur); err != nil {
+							b.Fatal(err)
+						}
+						if err := cur.Close(); err != nil {
+							b.Fatal(err)
+						}
+					}
+					queries := [2]string{q + " AND score > 0", q}
+					i := 0
 					b.ReportAllocs()
 					for b.Loop() {
-						if kind == "Prepared" {
+						switch kind {
+						case "Prepared":
 							err = p.QueryInto(ctx, args, cur)
-						} else {
+						case "QueryInto":
+							err = s.QueryInto(ctx, q, args, cur)
+						case "Query":
 							cur, err = s.Query(ctx, q, args...)
+						case "AlternatingSQL":
+							err = s.QueryInto(ctx, queries[i], args, cur)
+							i ^= 1
 						}
 						if err != nil {
 							b.Fatal(err)
@@ -517,5 +538,55 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func TestEmbeddedReadReuse(t *testing.T) {
+	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "scores.vdb")} {
+		s, err := vibedb.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		ctx := t.Context()
+		exec := func(q string) {
+			t.Helper()
+			if _, err := s.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const q = "SELECT score FROM scores WHERE id = ?"
+		var c vibedb.Cursor
+		read := func(want int64) {
+			t.Helper()
+			if err := s.QueryInto(ctx, q, []any{1}, &c); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Query(ctx, q, 1); !errors.Is(err, driver.ErrCursorOpen) {
+				t.Fatal(err)
+			}
+			if !c.Next() {
+				t.Fatal("missing row")
+			}
+			if n, ok := c.Cell(0).Int64(); !ok || n != want {
+				t.Fatal(n)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)")
+		exec("INSERT INTO scores (id,score) VALUES (1,10)")
+		read(10)
+		exec("UPDATE scores SET score=20 WHERE id=1")
+		read(20)
+		if err := s.QueryInto(ctx, q, nil, &c); err == nil {
+			t.Fatal("missing bind accepted")
+		}
+		read(20)
+		exec("DROP TABLE scores")
+		exec("CREATE TABLE scores (score INTEGER PRIMARY KEY, id INTEGER)")
+		exec("INSERT INTO scores (id,score) VALUES (1,30)")
+		read(30)
 	}
 }

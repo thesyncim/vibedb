@@ -605,6 +605,10 @@ func (c *conn) prepareContextMode(
 	partialAggregate bool,
 	parameterTypes []ParamType,
 ) (*stmt, error) {
+	return c.prepareWithParser(ctx, origSrc, partialAggregate, parameterTypes, nil)
+}
+
+func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *sqlast.Parser) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -631,7 +635,14 @@ func (c *conn) prepareContextMode(
 	var err error
 	cancel := c.exec.Options.Cancel
 	hasCustomFuncs := c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() > 0
-	if c.retainReadPreparation {
+	if reusable != nil {
+		parser = reusable
+		ownedText = src
+		setReadPreparationCancellation(parser, ctx, cancel)
+		tree = new(sqlast.Statement)
+		err = parser.ParseStatement(tree, src)
+		parser.SetCancellationCheck(nil)
+	} else if c.retainReadPreparation {
 		// Parser tokens and query metadata borrow src. Own it before parsing.
 		src = strings.Clone(src)
 		ownedText = src
@@ -773,6 +784,7 @@ func (c *conn) prepareContextMode(
 		if err != nil {
 			return nil, err
 		}
+		s.tempOp = c.memory != nil
 		s.extDDL = ddl
 		s.rbacSuperuser = true
 		s.rbacAction = tree.Kind.String()
@@ -867,7 +879,10 @@ func (c *conn) prepareContextMode(
 				relName := tree.Select.From[0].Name
 				isShadowed := false
 				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
-					if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+					if c.db == nil {
+						tbl, _, _ := c.temps.lookup(relName)
+						isShadowed = tbl != nil
+					} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
 						_, isShadowed = c.db.tables[relName]
 						c.db.mu.RUnlock()
 					}
@@ -882,7 +897,10 @@ func (c *conn) prepareContextMode(
 				relName := tree.Select.From[0].Name
 				isShadowed := false
 				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
-					if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+					if c.db == nil {
+						tbl, _, _ := c.temps.lookup(relName)
+						isShadowed = tbl != nil
+					} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
 						_, isShadowed = c.db.tables[relName]
 						c.db.mu.RUnlock()
 					}
@@ -921,7 +939,8 @@ func (c *conn) prepareContextMode(
 				)
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
-			if c.memory != nil && !s.explain && !s.query.RequiresCatalog() && serializableDirectRelationSelect(tree.Select, s.query.Collection()) {
+			// A full-text residual needs the table postings even on a primary-key lookup.
+			if c.memory != nil && !s.explain && !strings.Contains(src, "==>") && !s.query.RequiresCatalog() && serializableDirectRelationSelect(tree.Select, s.query.Collection()) {
 				if tbl, _, _ := c.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 {
 					s.pointPredicate = compilePrimaryPointPredicate(s.query.DrivingPredicate(), tbl.meta.PrimaryKey)
 					s.pointPath, s.pointCandidate = primaryPredicateIdentity(s.pointPredicate)

@@ -54,7 +54,7 @@ func run() (err error) {
 ```
 
 Output: `created=true found=true doc={"active":true,"name":"Ada"}` (object keys
-are sorted because stored JSON is [canonicalized](../data-model.md#canonical-json)).
+are sorted because stored JSON is [canonicalized](../document-model.md#canonical-json)).
 
 Never modify files inside an open directory (`c-<hex>.vjc`, `.rjournal`,
 `txn.vtm`). Close the database before backing up the directory

@@ -34,3 +34,24 @@ func TestMemoryReadZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryRefreshZeroAlloc(t *testing.T) {
+	s := memoryViewSession(t)
+	memoryViewExec(t, s, "CREATE MATERIALIZED VIEW frozen AS SELECT score FROM high_scores")
+	ctx := t.Context()
+	p, err := s.Prepare(ctx, "REFRESH MATERIALIZED VIEW frozen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	run := func() {
+		if _, err := p.Exec(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	run()
+	if got := testing.AllocsPerRun(1000, run); got != 0 {
+		t.Fatalf("warm refresh allocated %g", got)
+	}
+}

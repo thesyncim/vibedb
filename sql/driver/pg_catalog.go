@@ -185,6 +185,7 @@ type pgCatalogViewSnap struct {
 }
 
 type pgCatalogSeqSnap struct {
+	owner     string
 	catalog   string
 	name      string
 	oid       int64
@@ -194,11 +195,11 @@ type pgCatalogSeqSnap struct {
 }
 
 type pgCatalogSnapshot struct {
-	dbName     string
-	oids       *pgCatalogOIDAllocator
-	tables     []pgCatalogTableSnap
-	tableByNam map[string]*pgCatalogTableSnap
-	views      []pgCatalogViewSnap
+	dbName              string
+	oids                *pgCatalogOIDAllocator
+	tables              []pgCatalogTableSnap
+	tableByNam          map[string]*pgCatalogTableSnap
+	views               []pgCatalogViewSnap
 	sequences           []pgCatalogSeqSnap
 	roles               []RoleInfo
 	extensions          []ext.PGExtensionRow
@@ -1174,7 +1175,7 @@ func populatePGSequences(col *store.Collection, snap *pgCatalogSnapshot) error {
 		}
 		w := newPGJSONBuilder(buf[:0])
 		w = w.RawUnchecked(`{"schemaname":"public","sequencename":`).String(s.name).
-			RawUnchecked(`,"sequenceowner":"vibedb","data_type":`).String(dataType).
+			RawUnchecked(`,"sequenceowner":`).String(sequenceOwnerName(s.owner)).RawUnchecked(`,"data_type":`).String(dataType).
 			RawUnchecked(`,"start_value":`).Int(s.meta.Start).
 			RawUnchecked(`,"min_value":`).Int(s.meta.MinValue).
 			RawUnchecked(`,"max_value":`).Int(s.meta.MaxValue).
@@ -1314,7 +1315,6 @@ func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
 	}
 	return nil
 }
-
 
 func populatePGDescription(_ *store.Collection) error {
 	// VibeDB does not persist COMMENT ON metadata; an empty pg_description

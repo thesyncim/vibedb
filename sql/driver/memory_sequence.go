@@ -70,7 +70,16 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 			return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 		}
 		if st.HasOwnerTo {
-			return nil, fmt.Errorf("vibedb: ALTER SEQUENCE OWNER TO requires a file catalog")
+			if err := c.checkOwnerChangeAllowed(st.OwnerTo, "ALTER SEQUENCE OWNER TO"); err != nil {
+				return nil, err
+			}
+			// A single-owner catalog accepts dump role names as metadata.
+			// This controls pg_sequences.sequenceowner only, not privileges.
+			updated := *seq
+			updated.owner = st.OwnerTo
+			tc.sequences[name] = &updated
+			tc.epoch++
+			return result{}, nil
 		}
 		if err := tc.checkSequenceOwner(st.Options); err != nil {
 			return nil, err
@@ -83,7 +92,7 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		if meta.MinValue < minVal || meta.MaxValue > maxVal {
 			return nil, fmt.Errorf("%w: bounds exceed %s", ErrInvalidSequenceDefinition, meta.DataType)
 		}
-		tc.sequences[name] = &tempSeqState{meta: meta, curValue: value, curCalled: called, memory: seq.memory}
+		tc.sequences[name] = &tempSeqState{owner: seq.owner, meta: meta, curValue: value, curCalled: called, memory: seq.memory}
 	case ddl.drop != nil:
 		st := ddl.drop
 		name := normalizeSequenceName(st.Name)

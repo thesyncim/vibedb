@@ -2,22 +2,49 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Choose `TinSearch` when you want the best matches first. Choose `Match`
-when text is one condition in a larger query, for example when sorting
-matching articles by title. Both need an index on the string field.
+Use `==>` to filter a text column and `SCORE()` to rank matching rows.
+The same SQL works in a private memory session and a file catalog.
+
+## Search from SQL
+
+```sql
+CREATE TABLE docs (id STRING PRIMARY KEY, body STRING);
+INSERT INTO docs (id, body) VALUES
+    ('d1', 'Luxury vintage watches'),
+    ('d2', 'Luxury goods and café culture');
+CREATE INDEX docs_body_tin ON docs(body) USING tin;
+
+SELECT id, SCORE() FROM docs
+WHERE body ==> 'luxury'
+ORDER BY SCORE() DESC
+LIMIT 10;
+```
+
+- `path ==> 'tinql'` accepts a `?` parameter; non-string, null, and missing
+  values never match (and are excluded under `NOT`).
+- `SCORE()` returns the row's BM25 score (or `0` on non-match) and works in
+  `SELECT`, `ORDER BY`, `WHERE`, and `JOIN` pushdown queries alongside
+  Block-Max WAND Top-K pushdown (`query/tin_topk.go`). It requires **exactly
+  one** top-level `==>` predicate per ranked table and is unsupported with
+  `GROUP BY`, aggregates, subqueries, or set operations.
+- A durable catalog holds up to 64 tin declarations; declarations survive
+  reopen and `TRUNCATE`, and are removed by `DROP INDEX`.
 
 | Interface | Declare | Search |
 | --- | --- | --- |
-| Native Go | `Collection.CreateTinIndex(name, path)` | `Collection.TinSearch(path, tinql, topK)` |
+| Keyed documents | `Collection.CreateTinIndex(name, path)` | `Collection.TinSearch(path, tinql, topK)` |
 | Typed query | Declare via native API | `query.Match(path, tinql)` |
 | SQL / pgwire | `CREATE INDEX name ON tbl(path) USING tin` | `path ==> 'tinql'` and `SCORE()` |
 
-Postings are maintained incrementally across generations and persisted in a
+On disk, postings are maintained incrementally across generations and persisted in a
 CRC32C-checksummed `.tin` sidecar for zero-scan reopen. Once a durable
 collection has an on-disk base, mutations layer over it instead of loading it
 into memory (see [layered builds](#layered-builds)).
 
 ## Search from Go
+
+For the [documents package](native.md), use `TinSearch` for ranked matches or
+`query.Match` to combine a text predicate with other conditions.
 
 ```go
 articles := db.Collection("articles")
@@ -60,31 +87,6 @@ default analyzer folds case and accents.
   (`/body`), returns at most `topK` hits by descending BM25 score (`topK <= 0`
   returns empty; missing index returns `store.ErrIndexNotFound`). Tie order
   depends on profile (lexical key on disk, slot order on `Memory`).
-
-## Search from SQL
-
-```sql
-CREATE TABLE docs (id STRING PRIMARY KEY, body STRING);
-INSERT INTO docs (id, body) VALUES
-    ('d1', 'Luxury vintage watches'),
-    ('d2', 'Luxury goods and café culture');
-CREATE INDEX docs_body_tin ON docs(body) USING tin;
-
-SELECT id, SCORE() FROM docs
-WHERE body ==> 'luxury'
-ORDER BY SCORE() DESC
-LIMIT 10;
-```
-
-- `path ==> 'tinql'` accepts a `?` parameter; non-string, null, and missing
-  values never match (and are excluded under `NOT`).
-- `SCORE()` returns the row's BM25 score (or `0` on non-match) and works in
-  `SELECT`, `ORDER BY`, `WHERE`, and `JOIN` pushdown queries alongside
-  Block-Max WAND Top-K pushdown (`query/tin_topk.go`). It requires **exactly
-  one** top-level `==>` predicate per ranked table and is unsupported with
-  `GROUP BY`, aggregates, subqueries, or set operations.
-- A durable catalog holds up to 64 tin declarations; declarations survive
-  reopen and `TRUNCATE`, and are removed by `DROP INDEX`.
 
 ## Text analysis and TINQL
 

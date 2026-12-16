@@ -78,23 +78,7 @@ func (c *conn) execExtensionDDL(
 		return nil, snapErr
 	}
 
-	switch {
-	case prepared.create != nil:
-		err = mgr.CreateExtension(prepared.create.Name, ext.CreateOptions{
-			IfNotExists: prepared.create.IfNotExists,
-			Schema:      prepared.create.Schema,
-			Version:     prepared.create.Version,
-			Cascade:     prepared.create.Cascade,
-		})
-	case prepared.drop != nil:
-		if prepared.drop.IfExists {
-			err = mgr.DropExtensionIfExists(prepared.drop.Name, prepared.drop.Cascade)
-		} else {
-			err = mgr.DropExtension(prepared.drop.Name, prepared.drop.Cascade)
-		}
-	default:
-		return nil, fmt.Errorf("vibedb: invalid extension DDL")
-	}
+	err = prepared.apply(mgr)
 	if err != nil {
 		return nil, err
 	}
@@ -240,4 +224,26 @@ func (s *Session) PGExtensionRows() []ext.PGExtensionRow {
 // PGAvailableExtensionRows returns pg_catalog.pg_available_extensions rows for s's database.
 func (s *Session) PGAvailableExtensionRows() []ext.PGAvailableExtensionRow {
 	return ext.PGAvailableExtensionRows(s.ExtensionManager())
+}
+
+func (prepared *preparedExtensionDDL) apply(mgr *ext.Manager) error {
+	var err error
+	switch {
+	case prepared.create != nil:
+		err = mgr.CreateExtension(prepared.create.Name, ext.CreateOptions{
+			IfNotExists: prepared.create.IfNotExists,
+			Schema:      prepared.create.Schema,
+			Version:     prepared.create.Version,
+			Cascade:     prepared.create.Cascade,
+		})
+	case prepared.drop != nil:
+		if prepared.drop.IfExists {
+			err = mgr.DropExtensionIfExists(prepared.drop.Name, prepared.drop.Cascade)
+		} else {
+			err = mgr.DropExtension(prepared.drop.Name, prepared.drop.Cascade)
+		}
+	default:
+		return fmt.Errorf("vibedb: invalid extension DDL")
+	}
+	return err
 }

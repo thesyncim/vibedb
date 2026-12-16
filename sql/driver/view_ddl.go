@@ -12,13 +12,14 @@ import (
 
 type preparedViewDDL struct {
 	// Memory refresh plans borrow the source definition until the next DDL.
-	refreshPlan  *stmt
-	refreshEpoch uint64
-	source       string
-	create       *sqlast.CreateViewStmt
-	drop         *sqlast.DropViewStmt
-	refresh      *sqlast.RefreshMaterializedViewStmt
-	analyze      *sqlast.AnalyzeStmt
+	refreshScratch *memoryRefresh
+	refreshPlan    *stmt
+	refreshEpoch   uint64
+	source         string
+	create         *sqlast.CreateViewStmt
+	drop           *sqlast.DropViewStmt
+	refresh        *sqlast.RefreshMaterializedViewStmt
+	analyze        *sqlast.AnalyzeStmt
 }
 
 func (c *conn) prepareViewDDL(

@@ -43,9 +43,10 @@ func isGeneratedColumn(meta *tableMeta, colName string) bool {
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false
 	}
-	ptr := string(appendUpdateColumnPointer(nil, colName))
+	var scratch [128]byte
+	ptr := appendUpdateColumnPointer(scratch[:0], colName)
 	for i := range meta.Schema.Fields {
-		if meta.Schema.Fields[i].Path == ptr && meta.Schema.Fields[i].GeneratedExpr != "" {
+		if meta.Schema.Fields[i].Path == string(ptr) && meta.Schema.Fields[i].GeneratedExpr != "" {
 			return true
 		}
 	}

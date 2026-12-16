@@ -307,6 +307,21 @@ func applyColumnAssignments(
 	meta *tableMeta,
 	seqProvider query.SequenceProvider,
 ) ([]byte, error) {
+	return applyColumnAssignmentsInto(nil, document, excluded, assignments, args, evaluated, maxBytes, meta, seqProvider)
+}
+
+// A non-nil scratch borrows the result until the next point update.
+func applyColumnAssignmentsInto(
+	scratch *memoryUpdateScratch,
+	document []byte,
+	excluded []byte,
+	assignments []sqlast.UpdateAssignment,
+	args []any,
+	evaluated *query.Cursor,
+	maxBytes int,
+	meta *tableMeta,
+	seqProvider query.SequenceProvider,
+) ([]byte, error) {
 	if len(assignments) == 0 {
 		return nil, errors.New("vibedb: column UPDATE has no assignments")
 	}
@@ -315,7 +330,13 @@ func applyColumnAssignments(
 		value      []byte
 		lastMember int
 	}
-	materialized := make([]materializedAssignment, len(assignments))
+	var local [4]materializedAssignment
+	materialized := local[:]
+	if len(assignments) <= len(local) {
+		materialized = local[:len(assignments)]
+	} else {
+		materialized = make([]materializedAssignment, len(assignments))
+	}
 	byColumn := make(map[string]int, len(assignments))
 	hasExcluded := false
 	expressions := 0
@@ -363,8 +384,12 @@ func applyColumnAssignments(
 			expression++
 			value = cell.JSON()
 			if cell.Kind() == query.TypeNumber {
-				if integer, ok := canonicalComputedInteger(
-					value, maxBytes,
+				var buf []byte
+				if scratch != nil && len(assignments) == 1 {
+					buf = scratch.integer[:0]
+				}
+				if integer, ok := canonicalComputedIntegerInto(
+					buf, value, maxBytes,
 				); ok {
 					value = integer
 				}
@@ -404,9 +429,8 @@ func applyColumnAssignments(
 				return nil, err
 			}
 		}
-		key := appendJSONString(make([]byte, 0, len(assignments[i].Column)+2), assignments[i].Column)
 		materialized[i] = materializedAssignment{
-			key: key, value: value,
+			value:      value,
 			lastMember: -1,
 		}
 		byColumn[assignments[i].Column] = i
@@ -478,11 +502,19 @@ func applyColumnAssignments(
 		}
 	}
 
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: column UPDATE requires an object document: %w", err)
+	var root vibejson.Node
+	if scratch != nil {
+		if err := validateDocument(nil, document, maxBytes, &scratch.tape); err != nil {
+			return nil, err
+		}
+		root = (vibejson.Index{Src: document, Entries: scratch.tape}).Root()
+	} else {
+		parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+		if err != nil {
+			return nil, fmt.Errorf("vibedb: column UPDATE requires an object document: %w", err)
+		}
+		root = parsed.Node()
 	}
-	root := parsed.Node()
 	iter, ok := root.ObjectIter()
 	if !ok {
 		return nil, errors.New("vibedb: column UPDATE requires an object document")
@@ -513,6 +545,7 @@ func applyColumnAssignments(
 	missing := 0
 	for i := range materialized {
 		if materialized[i].lastMember < 0 {
+			materialized[i].key = appendJSONString(nil, assignments[i].Column)
 			missing++
 			continue
 		}
@@ -557,7 +590,16 @@ func applyColumnAssignments(
 		return nil, durable.ErrDocumentTooLarge
 	}
 
-	updated := make([]byte, 0, updatedBytes)
+	var updated []byte
+	if scratch != nil {
+		updated = scratch.doc[:0]
+	}
+	if cap(updated) < updatedBytes {
+		updated = make([]byte, 0, updatedBytes)
+	}
+	if scratch != nil && cap(updated) <= maxRetainedFlatInsertBuf {
+		scratch.doc = updated
+	}
 	updated = append(updated, '{')
 	wrote := 0
 	iter, _ = root.ObjectIter()
@@ -602,6 +644,10 @@ func applyColumnAssignments(
 // is capped before allocation so an attacker-sized exponent cannot bypass the
 // document limit.
 func canonicalComputedInteger(value []byte, maxBytes int) ([]byte, bool) {
+	return canonicalComputedIntegerInto(nil, value, maxBytes)
+}
+
+func canonicalComputedIntegerInto(dst, value []byte, maxBytes int) ([]byte, bool) {
 	if len(value) == 0 || maxBytes <= 0 {
 		return nil, false
 	}
@@ -678,7 +724,7 @@ func canonicalComputedInteger(value []byte, maxBytes int) ([]byte, bool) {
 		}
 	}
 	if !nonzero {
-		return []byte{'0'}, true
+		return append(dst, '0'), true
 	}
 	outputDigits := totalDigits
 	zeros := int64(0)
@@ -704,7 +750,7 @@ func canonicalComputedInteger(value []byte, maxBytes int) ([]byte, bool) {
 		first++
 	}
 	if first == outputDigits {
-		return []byte{'0'}, true
+		return append(dst, '0'), true
 	}
 	width := int64(outputDigits-first) + zeros
 	if negative {
@@ -713,7 +759,10 @@ func canonicalComputedInteger(value []byte, maxBytes int) ([]byte, bool) {
 	if width <= 0 || width > int64(maxBytes) || width > int64(^uint(0)>>1) {
 		return nil, false
 	}
-	integer := make([]byte, 0, int(width))
+	integer := dst
+	if cap(integer) < int(width) {
+		integer = make([]byte, 0, int(width))
+	}
 	if negative {
 		integer = append(integer, '-')
 	}
@@ -943,7 +992,8 @@ func validateDeclaredColumnAssignment(
 }
 
 func declaredTopLevelColumn(meta *tableMeta, column string) bool {
-	pointer := appendUpdateColumnPointer(nil, column)
+	var scratch [128]byte
+	pointer := appendUpdateColumnPointer(scratch[:0], column)
 	if meta == nil || meta.Schema == nil {
 		return false
 	}

@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Developer guide](README.md)
 
 Follow the request from its entry point. Embedded SQL starts in
-[the root package](../../vibedb.go), collections in [documents](../../documents/), PostgreSQL connections in
+[the root package](../../vibedb.go), keyed JSON in [documents](../../documents/), PostgreSQL connections in
 [pgwire](../../pgwire/) and replicated SQL in the [gateway](../../gateway/).
 For an index and graph published together, start with
 [corpus snapshots](../../corpus/snapshot.go).
@@ -42,7 +42,7 @@ flowchart TD
 | Package | Responsibility |
 | --- | --- |
 | `vibedb` (root) | Direct SQL sessions and transaction callbacks |
-| `documents` | Embedded JSON database facade, profiles, indexes, serializable transactions |
+| `documents` | Keyed JSON access, profiles, indexes, serializable transactions |
 | `store`, `store/durable` | Heap reference engine and file-backed durable collection/database engine |
 | [`corpus`](../../corpus/), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal and analysis |
 | `query`, `planner` | Typed query engine, SQL `SELECT` executor, and bounded memo optimizer |

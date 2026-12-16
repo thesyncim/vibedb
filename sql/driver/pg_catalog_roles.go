@@ -100,6 +100,9 @@ func (s *Session) Roles(ctx context.Context) ([]RoleInfo, error) {
 	if err := s.ready(ctx); err != nil {
 		return nil, err
 	}
+	if s.conn.db == nil {
+		return nil, nil
+	}
 	if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
 		return nil, err
 	}

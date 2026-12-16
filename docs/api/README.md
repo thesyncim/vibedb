@@ -2,8 +2,10 @@
 
 [Documentation](../README.md) · [Stability](../status.md)
 
-Start with the root Go package for SQL. Use a collection directory for keyed documents. To publish a searchable dataset together with
-its graph, use a corpus snapshot.
+Use `vibedb.OpenMemory()` or `vibedb.Open(path)` for a typed SQL session.
+A table can combine ordinary columns and JSON. Use `database/sql` when an
+existing library needs a pool. Use a corpus snapshot to publish a searchable
+dataset together with its graph.
 
 | Interface | Choose it when | Primary boundary |
 | --- | --- | --- |

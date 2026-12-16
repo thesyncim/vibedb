@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -76,21 +77,7 @@ func (c *conn) encodeMaterializedRows(ctx context.Context, rs *rows, outputs []s
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
 		}
-		rowDocBuf = append(rowDocBuf[:0], '{')
-		for ci, keyBytes := range colKeyJSON {
-			if ci > 0 {
-				rowDocBuf = append(rowDocBuf, ',')
-			}
-			rowDocBuf = append(rowDocBuf, keyBytes...)
-			rowDocBuf = append(rowDocBuf, ':')
-			cell := rs.cursor.Cell(ci)
-			if cell.IsNull() {
-				rowDocBuf = append(rowDocBuf, "null"...)
-			} else {
-				rowDocBuf = cell.AppendJSON(rowDocBuf)
-			}
-		}
-		rowDocBuf = append(rowDocBuf, '}')
+		rowDocBuf = appendMaterializedRow(rowDocBuf, &rs.cursor, colKeyJSON)
 		docs = append(docs, seedDocument{
 			key:      string(encodeMatViewRowKey(rowIdx)),
 			document: append([]byte(nil), rowDocBuf...),
@@ -622,4 +609,23 @@ func (d *database) dropMaterializedViewLocked(
 		return nil, err
 	}
 	return result{}, nil
+}
+
+func appendMaterializedRow(dst []byte, cursor *query.Cursor, colKeyJSON [][]byte) []byte {
+	dst = append(dst[:0], '{')
+	for ci, keyBytes := range colKeyJSON {
+		if ci > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, keyBytes...)
+		dst = append(dst, ':')
+		cell := cursor.Cell(ci)
+		if cell.IsNull() {
+			dst = append(dst, "null"...)
+		} else {
+			dst = cell.AppendJSON(dst)
+		}
+	}
+	dst = append(dst, '}')
+	return dst
 }
