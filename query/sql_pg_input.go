@@ -44,7 +44,7 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	if qualified {
 		base, _, _ := strings.Cut(typ, "(")
 		switch strings.TrimRight(base, pgSpace) {
-		case "bool", "text", "varchar", "name", "uuid", "json", "jsonb", "bytea", "bit", "varbit", "int2vector",
+		case "bool", "text", "varchar", "name", "uuid", "inet", "cidr", "json", "jsonb", "bytea", "bit", "varbit", "int2vector",
 			"int2", "int4", "int8", "bpchar", "numeric", "float4", "float8":
 			target = typ
 		default:
@@ -66,6 +66,8 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	case "uuid":
 		var id [16]byte
 		return pginput.UUID(text, &id), nil
+	case "inet", "cidr":
+		return pginput.Network(text, target == "cidr", check)
 	case "bytea":
 		return pginput.Bytea(text, check)
 	case "jsonb":

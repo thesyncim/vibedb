@@ -176,6 +176,10 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   PostgreSQL rounds to the declared scale before checking the precision.
   For example, `99.994` fits `numeric(4,2)` and `99.995` rounds to 100 and
   fails. Precision ranges from 1 to 1000 and scale from −1000 to 1000.
+  Network targets `inet` and `cidr` accept IPv4 and IPv6. For example,
+  `192.0.2.5/24` is valid for `inet`. For `cidr`, the host bits must be
+  zero, as in `192.0.2.0/24`. The `cidr` validator also accepts short and
+  hexadecimal IPv4 networks such as `10/8` and `0xc00002/24`.
   Binary inputs include `bytea` with hex pairs or octal escapes. Bare `bit`
   requires one bit. Use `bit(n)` for exactly n bits and `bit varying(n)`
   or `varbit(n)` for up to n bits. Each hex digit in an `X`-prefixed value
