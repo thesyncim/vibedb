@@ -1,0 +1,59 @@
+# Regression cases for column bounds and scalar SELECTs in conditions.
+# NULL paired with a false comparison is false, with a true one is unknown.
+statement ok
+CREATE TABLE sample(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+INSERT INTO sample(id,a,b,c) VALUES
+  (1, 10, 12, 8), (2, 10, 13, NULL), (3, 10, NULL, 7),
+  (4, 10, NULL, 8), (5, NULL, 2, 1), (6, 9, 8, 10)
+
+query III
+SELECT id, a BETWEEN b-2 AND c+2, a NOT BETWEEN b-2 AND c+2
+FROM sample ORDER BY id
+----
+1	1	0
+2	0	1
+3	0	1
+4	NULL	NULL
+5	NULL	NULL
+6	1	0
+
+query I
+SELECT id FROM sample
+WHERE a NOT BETWEEN b-2 AND c+2 OR a BETWEEN 0 AND 1+c
+ORDER BY id
+----
+2
+3
+6
+
+query I
+SELECT id FROM sample
+WHERE a BETWEEN 1+b AND 10 AND id > 1
+ORDER BY id
+----
+6
+
+query II
+SELECT id, CASE WHEN b > (SELECT avg(b) FROM sample) THEN a*2 ELSE b*10 END
+FROM sample ORDER BY id
+----
+1	20
+2	20
+3	NULL
+4	NULL
+5	20
+6	80
+
+query II
+SELECT s.id, CASE WHEN s.a = (SELECT t.a FROM sample t WHERE t.id = s.id+1)
+                  THEN 1 ELSE 0 END
+FROM sample s ORDER BY s.id
+----
+1	1
+2	1
+3	1
+4	0
+5	0
+6	0
