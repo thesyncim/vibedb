@@ -72,7 +72,7 @@ optional primary-format comparison job is triggered manually.
 go test ./gateway -run '^$' -bench '^Benchmark(UnifiedSQLSession|NamedSQLGraph)$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^Benchmark(RailGraph|MemoryForeignKey|MemoryUpdatePoint)$' -benchmem -benchtime=10000x -count=3
 go test ./gateway -run '^$' -bench '^BenchmarkLiveRF3Graph$' -benchmem -benchtime=250x
-go test ./sql/driver ./shardservice -run '^$' -bench '^Benchmark(ReplicatedGraphProbe|GraphProbeWire)$' -benchmem
+go test ./sql/driver ./shardservice -run '^$' -bench '^Benchmark(DescribeSessionGraph|ReplicatedGraphProbe|GraphProbeWire)$' -benchmem
 GOEXPERIMENT=simd go test ./internal/graphwalk ./graph -run 'TestPacked|TestExpansionTails' -bench '^Benchmark(GraphPacked|ShardExpand)$' -benchmem
 go test ./graph/sqlgraph -run '^$' -bench '^BenchmarkExportRange$' -benchmem -benchtime=10x
 go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
@@ -88,7 +88,8 @@ two equal-width values in alternation on a plain table.
 `LiveRF3Graph` measures a prepared two-hop query across a vertex group
 and two edge groups. All nine members, their WALs, TLS, quorum reads and
 background Raft activity share the benchmark process. Setup and writes
-are outside the timer. `ReplicatedGraphProbe` isolates indexed expansion
+are outside the timer. `DescribeSessionGraph` measures taking ownership of
+the names and paths in a parsed declaration. `ReplicatedGraphProbe` isolates indexed expansion
 at an already acquired read cut. `GraphProbeWire` measures request
 encoding and decoding plus packed response framing. `GraphPacked` compares
 scalar and CPU-dispatched target checks on the same unaligned buffers.

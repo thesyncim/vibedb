@@ -11,25 +11,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
-
-// SessionGraphDefinition uses the same canonical paths as TableInfo.
-type SessionGraphDefinition struct {
-	Vertices, Edges, VertexKey, EdgeKey, Source, Target string
-}
-
-// DescribeSessionGraph applies the same SQL shape restrictions at both ends.
-func DescribeSessionGraph(d *sqlast.CreatePropertyGraphStmt) (SessionGraphDefinition, error) {
-	p, err := newPropertyGraph(d)
-	if err != nil {
-		return SessionGraphDefinition{}, err
-	}
-	return SessionGraphDefinition{p.vertices, p.edges, p.vertexKey, p.edgeKey, p.source, p.target}, nil
-}
 
 // ReplicatedGraphProbe is single-owner workspace for one leased data cut.
 // Only bounded scratch survives a call, never a snapshot or schema.

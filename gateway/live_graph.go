@@ -82,8 +82,8 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition) (liveGraphPl
 	if snap == nil {
 		return p, ErrNoCatalog
 	}
-	v, vok := snap.declaredTableInfo(d.Vertices)
-	e, eok := snap.declaredTableInfo(d.Edges)
+	v, vok := snap.lookupDeclaration(d.Vertices)
+	e, eok := snap.lookupDeclaration(d.Edges)
 	if !vok || !eok {
 		return p, driver.ErrTableNotFound
 	}

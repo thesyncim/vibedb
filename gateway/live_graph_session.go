@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -116,7 +115,7 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 		return r, err
 	}
 	g.plan = plan
-	g.names[strings.Clone(create.Name)] = d
+	g.names[d.Name] = d
 	s.liveGraphs = g
 	return r, nil
 }

@@ -11,14 +11,14 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // A binding describes existing rows. It owns neither rows nor a second
 // adjacency index. Keep one traversal workspace per interested connection.
 type propertyGraph struct {
-	vertices, edges, vertexKey, edgeKey string
-	source, target                      string
-	from, to                            vibejson.CompiledPointer
+	SessionGraphDefinition
+	from, to vibejson.CompiledPointer
 }
 
 type sessionGraphs struct {
@@ -99,7 +99,7 @@ func (c *conn) execSessionGraph(ctx context.Context, tree *sqlast.Statement) (re
 	if err = g.pin(ctx, p, false); err != nil {
 		return result{}, err
 	}
-	g.names[strings.Clone(d.Name)] = p
+	g.names[p.Name] = p
 	if c.exec.Options.Graph == nil {
 		c.exec.Options.Graph = new(query.GraphBinding)
 	}
@@ -107,36 +107,75 @@ func (c *conn) execSessionGraph(ctx context.Context, tree *sqlast.Statement) (re
 	return result{}, nil
 }
 
-func newPropertyGraph(d *sqlast.CreatePropertyGraphStmt) (*propertyGraph, error) {
-	if len(d.VertexTables) != 1 || len(d.EdgeTables) != 1 || len(d.WithParams) != 0 {
-		return nil, errors.New("vibedb: a session graph requires one vertex table and one edge table without options")
+// SessionGraphDefinition owns the graph name, table names and canonical
+// field paths. It does not retain the parser or its SQL buffer.
+type SessionGraphDefinition struct {
+	Name, Vertices, Edges, VertexKey, EdgeKey, Source, Target string
+}
+
+// DescribeSessionGraph validates the shared table graph grammar. A gateway
+// resolves these paths to ordinals without compiling document accessors.
+func DescribeSessionGraph(d *sqlast.CreatePropertyGraphStmt) (SessionGraphDefinition, error) {
+	var def SessionGraphDefinition
+	if d == nil || !d.Temporary || len(d.VertexTables) != 1 || len(d.EdgeTables) != 1 || len(d.WithParams) != 0 {
+		return def, errors.New("vibedb: a session graph requires one vertex table and one edge table without options")
 	}
 	v, e := &d.VertexTables[0], &d.EdgeTables[0]
 	if v.Where != nil || e.Where != nil || len(v.Labels)+len(e.Labels) != 0 || e.ValidFrom != "" ||
 		len(v.Key) > 1 || len(e.Key) > 1 || len(e.Source.Key) != 1 || len(e.Destination.Key) != 1 {
-		return nil, errors.New("vibedb: a session graph requires unfiltered tables with scalar keys and default labels")
+		return def, errors.New("vibedb: a session graph requires unfiltered tables with scalar keys and default labels")
 	}
-	path := func(cols []string) string {
-		if len(cols) == 0 {
-			return ""
-		}
-		return string(appendUpdateColumnPointer(nil, cols[0]))
-	}
-	p := &propertyGraph{vertices: strings.Clone(v.Table), edges: strings.Clone(e.Table), vertexKey: path(v.Key), edgeKey: path(e.Key), source: path(e.Source.Key), target: path(e.Destination.Key)}
+	vertexKey := v.Key
 	for _, ep := range []*sqlast.PropertyGraphEndpoint{&e.Source, &e.Destination} {
-		if len(ep.Columns) != 0 {
-			k := path(ep.Columns)
-			if p.vertexKey != "" && p.vertexKey != k {
-				return nil, ErrInvalidForeignKey
-			}
-			p.vertexKey = k
+		if len(ep.Columns) == 0 {
+			continue
+		}
+		if len(ep.Columns) != 1 || len(vertexKey) > 0 && vertexKey[0] != ep.Columns[0] {
+			return def, ErrInvalidForeignKey
+		}
+		vertexKey = ep.Columns
+	}
+	// Allocate one immutable block for the declaration. No path is retained
+	// twice when both references spell out the same vertex key.
+	size := len(d.Name) + len(v.Table) + len(e.Table)
+	paths := [4][]string{vertexKey, e.Key, e.Source.Key, e.Destination.Key}
+	for _, cols := range paths {
+		if len(cols) != 0 {
+			size += 1 + len(cols[0]) + strings.Count(cols[0], "~") + strings.Count(cols[0], "/")
 		}
 	}
-	var err error
-	if p.from, err = vibejson.CompilePointer(p.source); err != nil {
+	buf := make([]byte, 0, size)
+	buf = append(buf, d.Name...)
+	buf = append(buf, v.Table...)
+	buf = append(buf, e.Table...)
+	var ends [4]int
+	for i, cols := range paths {
+		if len(cols) != 0 {
+			buf = appendUpdateColumnPointer(buf, cols[0])
+		}
+		ends[i] = len(buf)
+	}
+	owned := byteview.String(buf)
+	vStart := len(d.Name)
+	eStart := vStart + len(v.Table)
+	pathStart := eStart + len(e.Table)
+	return SessionGraphDefinition{
+		Name: owned[:vStart], Vertices: owned[vStart:eStart], Edges: owned[eStart:pathStart],
+		VertexKey: owned[pathStart:ends[0]], EdgeKey: owned[ends[0]:ends[1]],
+		Source: owned[ends[1]:ends[2]], Target: owned[ends[2]:ends[3]],
+	}, nil
+}
+
+func newPropertyGraph(d *sqlast.CreatePropertyGraphStmt) (*propertyGraph, error) {
+	def, err := DescribeSessionGraph(d)
+	if err != nil {
 		return nil, err
 	}
-	if p.to, err = vibejson.CompilePointer(p.target); err != nil {
+	p := &propertyGraph{SessionGraphDefinition: def}
+	if p.from, err = vibejson.CompilePointer(p.Source); err != nil {
+		return nil, err
+	}
+	if p.to, err = vibejson.CompilePointer(p.Target); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -162,17 +201,17 @@ type graphIndexes struct {
 
 func (p *propertyGraph) check(v, e *tableMeta) (graphIndexes, error) {
 	if len(tablePrimaryKeyPointers(v)) != 1 || len(tablePrimaryKeyPointers(e)) != 1 ||
-		(p.vertexKey != "" && v.PrimaryKey != p.vertexKey) || (p.edgeKey != "" && e.PrimaryKey != p.edgeKey) ||
-		!graphInteger(v, v.PrimaryKey) || !graphInteger(e, p.source) || !graphInteger(e, p.target) {
+		(p.VertexKey != "" && v.PrimaryKey != p.VertexKey) || (p.EdgeKey != "" && e.PrimaryKey != p.EdgeKey) ||
+		!graphInteger(v, v.PrimaryKey) || !graphInteger(e, p.Source) || !graphInteger(e, p.Target) {
 		return graphIndexes{}, errors.New("vibedb: expected primary keys and non-null integer graph endpoints")
 	}
 	out, in := -1, -1
 	for i, fk := range e.ForeignKeys {
-		if len(fk.Columns) == 1 && fk.RefTable == p.vertices && len(fk.RefColumns) == 1 && fk.RefColumns[0] == v.PrimaryKey {
-			if fk.Columns[0] == p.source {
+		if len(fk.Columns) == 1 && fk.RefTable == p.Vertices && len(fk.RefColumns) == 1 && fk.RefColumns[0] == v.PrimaryKey {
+			if fk.Columns[0] == p.Source {
 				out = i
 			}
-			if fk.Columns[0] == p.target {
+			if fk.Columns[0] == p.Target {
 				in = i
 			}
 		}
@@ -183,10 +222,10 @@ func (p *propertyGraph) check(v, e *tableMeta) (graphIndexes, error) {
 	indexes := graphIndexes{out: out, in: in}
 	for _, idx := range e.Indexes {
 		if idx.Method == "" && len(idx.Paths) == 1 {
-			if idx.Paths[0] == p.source {
+			if idx.Paths[0] == p.Source {
 				indexes.source = idx.Name
 			}
-			if idx.Paths[0] == p.target {
+			if idx.Paths[0] == p.Target {
 				indexes.target = idx.Name
 			}
 		}
@@ -239,7 +278,7 @@ func (g *sessionGraphs) finish() {
 func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) error {
 	c, w := g.conn, &g.work
 	if c.memory != nil {
-		v, e := c.temps.tables[p.vertices], c.temps.tables[p.edges]
+		v, e := c.temps.tables[p.Vertices], c.temps.tables[p.Edges]
 		if v == nil || e == nil {
 			return ErrTableNotFound
 		}
@@ -260,14 +299,14 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 	if c.db == nil || c.pointRead != nil {
 		return errors.New("vibedb: session graph needs local tables")
 	}
-	for _, name := range []string{p.vertices, p.edges} {
+	for _, name := range []string{p.Vertices, p.Edges} {
 		if err := c.db.checkRolePrivilege(c.activeRole, name, uint8(sqlast.PrivSelect)); err != nil {
 			return err
 		}
 	}
 	if tx := c.tx; tx != nil {
-		deps := [1]physicalDependency{{name: p.edges}}
-		if err := tx.refreshStatementCut(ctx, p.vertices, deps[:], nil); err != nil {
+		deps := [1]physicalDependency{{name: p.Edges}}
+		if err := tx.refreshStatementCut(ctx, p.Vertices, deps[:], nil); err != nil {
 			return err
 		}
 	}
@@ -275,7 +314,7 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 		return err
 	}
 	defer c.db.mu.RUnlock()
-	v, e := c.db.tables[p.vertices], c.db.tables[p.edges]
+	v, e := c.db.tables[p.Vertices], c.db.tables[p.Edges]
 	if v == nil || e == nil {
 		return ErrTableNotFound
 	}
@@ -287,19 +326,19 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 		return err
 	}
 	if indexes.source == "" {
-		return fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.edges, p.source)
+		return fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
 	}
 	if !read {
 		return nil
 	}
 	if tx := c.tx; tx != nil {
-		vt, et := tx.tables[p.vertices], tx.tables[p.edges]
+		vt, et := tx.tables[p.Vertices], tx.tables[p.Edges]
 		if vt == nil || et == nil || vt.incarnation != v || et.incarnation != e || tx.ddl != nil || tx.layoutEpoch != c.db.layoutEpoch.Load() {
 			return ErrTransactionConflict
 		}
 		if tx.isolation == IsolationSerializable {
-			tx.markSerializableRead(p.vertices)
-			tx.markSerializableRead(p.edges)
+			tx.markSerializableRead(p.Vertices)
+			tx.markSerializableRead(p.Edges)
 		}
 		w.vtx, w.etx = vt, et
 		if !vt.truncated {

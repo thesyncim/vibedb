@@ -11,6 +11,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func graphProbeFixture(t testing.TB, n int) (*ReplicatedApply, *replicatedstate.DataReadCut, graphwalk.Probe) {
@@ -126,5 +128,43 @@ func BenchmarkReplicatedGraphProbe(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestSessionGraphDefinitionOwnsNames(t *testing.T) {
+	raw := []byte("CREATE TEMP PROPERTY GRAPH rail VERTEX TABLES (cities) EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities (id) DESTINATION KEY (destination) REFERENCES cities (id))")
+	tree, err := sqlast.ParseStatement(byteview.String(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := tree.CreatePropertyGraph
+	d.EdgeTables[0].Source.Key[0] = "a~/b"
+	got, err := DescribeSessionGraph(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.EdgeTables[0].Destination.Columns[0] = "other"
+	if _, err := DescribeSessionGraph(d); !errors.Is(err, ErrInvalidForeignKey) {
+		t.Fatal(err)
+	}
+	// The parser's input may be recycled as soon as the declaration has run.
+	clear(raw)
+	want := SessionGraphDefinition{Name: "rail", Vertices: "cities", Edges: "services", VertexKey: "/id", Source: "/a~0~1b", Target: "/destination"}
+	if got != want {
+		t.Fatalf("definition %+v, want %+v", got, want)
+	}
+}
+
+func BenchmarkDescribeSessionGraph(b *testing.B) {
+	tree, err := sqlast.ParseStatement("CREATE TEMP PROPERTY GRAPH rail VERTEX TABLES (cities KEY (id)) EDGE TABLES (services KEY (id) SOURCE KEY (origin) REFERENCES cities (id) DESTINATION KEY (destination) REFERENCES cities (id))")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		d, err := DescribeSessionGraph(tree.CreatePropertyGraph)
+		if err != nil || d.Source != "/origin" || d.Target != "/destination" || d.VertexKey != "/id" {
+			b.Fatal(d, err)
+		}
 	}
 }
