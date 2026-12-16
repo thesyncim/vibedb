@@ -46,6 +46,11 @@ func TestPSQLClient18(t *testing.T) {
 		image = defaultPSQLImage
 	}
 	pullOutput, err := dockerPullPSQL(ctx, image)
+	if err != nil && ctx.Err() == nil && os.Getenv("GITHUB_ACTIONS") == "true" && image == defaultPSQLImage {
+		t.Logf("Docker Hub pull failed, trying the same digest on Google's cache: %v\n%s", err, pullOutput)
+		image = "mirror.gcr.io/library/" + image
+		pullOutput, err = dockerPullPSQL(ctx, image)
+	}
 	if err != nil {
 		t.Fatalf("pull pinned psql client: %v\n%s", err, pullOutput)
 	}

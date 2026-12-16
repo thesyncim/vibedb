@@ -27,13 +27,19 @@ jobs:
           evidence="${RUNNER_TEMP}/node-memory"
           mkdir -p "${evidence}"
           git rev-parse HEAD > "${evidence}/revision.txt"
+          # Google caches Docker Hub's image. Keep the same Go 1.27.5 manifest
+          # on both registries when a hosted runner cannot pull from Docker Hub.
+          image=golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
+          if ! docker pull "${image}"; then
+            image="mirror.gcr.io/library/${image}"
+          fi
           # The plan is derived from the container's cgroup v2 memory.max, so
           # the test runs inside a container with an explicit memory limit.
           docker run --rm --memory=8g --tmpfs /work/tmp:exec,size=12g \
             -v "${GITHUB_WORKSPACE}":/src -w /src \
             -e TMPDIR=/work/tmp -e GOEXPERIMENT=simd -e GOFLAGS=-buildvcs=false \
             -e VIBEDB_NODE_MEMORY_PROCESS_E2E=1 \
-            golang:1.27-bookworm \
+            "${image}" \
             go test -json -count=1 -timeout=40m \
               -run '^TestNodeMemoryPlan(DevClusterUnderCgroup|EnforcesAndSheds)$' \
               ./internal/gatewayruntime \
