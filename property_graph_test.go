@@ -1,9 +1,11 @@
 package vibedb_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 const railGraph = `CREATE TEMP PROPERTY GRAPH rail
@@ -202,5 +204,62 @@ func TestSessionGraphInvalidation(t *testing.T) {
 				t.Fatal("stale graph plan silently ran after DDL")
 			}
 		})
+	}
+}
+
+// A deep walk should be bounded by its workspace, even when the path spans
+// more than 65,536 vertices. A failed walk must not poison the prepared plan.
+func TestRailGraphLongPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a 65,537-edge chain")
+	}
+	db := openRail(t, "memory").(*vibedb.Session)
+	ctx := t.Context()
+	cities, err := db.PrepareInsert(ctx, "cities", "id", "name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cities.Close()
+	services, err := db.PrepareInsert(ctx, "services", "id", "origin", "destination", "minutes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	const start, hops = 1000, 65537
+	for i := start; i <= start+hops; i++ {
+		if _, err := cities.Exec(ctx, []any{i, "stop"}); err != nil {
+			t.Fatal(i, err)
+		}
+		if i != start {
+			if _, err := services.Exec(ctx, []any{i, i - 1, i, 1}); err != nil {
+				t.Fatal(i, err)
+			}
+		}
+	}
+	p, err := db.Prepare(ctx, railDistance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var rows vibedb.Cursor
+	args := []any{start, start + hops}
+	if err := db.SetIntermediateLimit(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.QueryInto(ctx, args, &rows); !errors.Is(err, driver.ErrGraphLimit) {
+		t.Fatalf("low limit returned %v", err)
+	}
+	if err := db.SetIntermediateLimit(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.QueryInto(ctx, args, &rows); err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("no row")
+	}
+	if n, ok := rows.Cell(0).Int64(); !ok || n != hops {
+		t.Fatalf("got %d,%t want %d", n, ok, hops)
 	}
 }

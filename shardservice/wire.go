@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -694,6 +695,8 @@ type ShardRequest struct {
 	// GlobalIndexLookup selects the raw global-index access path. It may carry a
 	// read fence and scoped bucket admission, but never SQL or a transaction.
 	GlobalIndexLookup GlobalIndexLookupRequest
+	// GraphRead selects a packed, indexed RF3 read.
+	GraphRead graphwalk.Probe
 	// PrimaryKeyRead narrows an ordinary read-only SQL request to exact native
 	// primary storage keys. The shard still evaluates the original predicate,
 	// projection, aggregation, order, and limit over those rows; the keys only

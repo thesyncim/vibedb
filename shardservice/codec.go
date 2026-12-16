@@ -66,7 +66,8 @@ const (
 	// ReadFollower request, after any read cut.
 	readAppliedFloorMarker = 0xea
 	// readAsOfMarker marks an exact historical AS OF SYSTEM TIME snapshot cut.
-	readAsOfMarker = 0xeb
+	readAsOfMarker  = 0xeb
+	graphReadMarker = 0xec
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -864,6 +865,19 @@ func manifestFirstPageWithinDescriptor(
 		uint64(rawBytes) < descriptor.EncodedBytes
 }
 
+var errBadGraphRead = errors.New("shardservice: invalid replicated graph read")
+
+func validGraphRead(req *ShardRequest) bool {
+	return req.GraphRead.Valid() && req.ExecutionMode == ExecutionReadOnly &&
+		req.ReadPolicy == ReadStrong && req.ReadCut.IsEmpty() && !req.ReadAsOf && req.ReadAppliedFloor == 0 &&
+		req.SQL == "" && len(req.Params)+len(req.ParamTypes) == 0 && !req.PartialAggregate &&
+		!req.RowBatch.present() && !req.HasMinPosition && req.BucketBits == 0 && len(req.AccessScopes) == 0 &&
+		req.ReadFenceID.IsZero() && !req.GlobalIndexLookup.present() && !req.PrimaryKeyRead.present() &&
+		!req.mutationCapturePresent() && !req.DocumentScan.present() && !req.Repartition.present() &&
+		!req.Exchange.present() && req.Transaction.Operation == TransactionNone &&
+		!req.FTSStats.present() && !req.FTSGlobalScore.present() && req.MaxRows == 1 && req.MaxResultBytes >= 128
+}
+
 func validateExchangeRequest(req *ShardRequest) error {
 	if !req.Exchange.canonical() {
 		return errBadExchange
@@ -957,6 +971,9 @@ func ValidateRequest(req *ShardRequest) error {
 	}
 	if err := validateRepartitionRequest(req); err != nil {
 		return err
+	}
+	if req.GraphRead.Present() && !validGraphRead(req) {
+		return errBadGraphRead
 	}
 	if !req.GlobalIndexLookup.canonical() {
 		return errBadGlobalIndexLookup
@@ -1100,6 +1117,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 			return errFieldTooLarge
 		}
 		return add(4 + len(s))
+	}
+	if g := req.GraphRead; g.Present() {
+		if err := add(1 + 4 + 4 + 8 + 4 + len(g.IDs) + 4 + len(g.Start)); err != nil {
+			return 0, err
+		}
 	}
 	for _, value := range []string{string(req.SQL), string(req.Distribution), string(req.Shard)} {
 		if err := addString(value); err != nil {
@@ -1936,6 +1958,14 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 	if req.ReadAsOf {
 		e.u8(readAsOfMarker)
 	}
+	if g := req.GraphRead; g.Present() {
+		e.u8(graphReadMarker)
+		e.u32(uint32(g.Relation))
+		e.u32(uint32(g.Source)<<16 | uint32(g.Target))
+		e.u64(g.SchemaHash)
+		e.bytes(g.IDs)
+		e.bytes(g.Start)
+	}
 	return e.err
 }
 
@@ -2277,6 +2307,20 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			return errBadReadCut
 		}
 		req.ReadAsOf = true
+	}
+	if len(d.b) != 0 && d.b[0] == graphReadMarker {
+		d.u8()
+		id := d.u32()
+		g := &req.GraphRead
+		g.Relation = uint16(id)
+		fields := d.u32()
+		g.Source, g.Target = uint16(fields>>16), uint16(fields)
+		g.SchemaHash = d.u64()
+		g.IDs = d.slice()
+		g.Start = d.slice()
+		if d.bad() || uint32(g.Relation) != id || !validGraphRead(req) {
+			return errBadGraphRead
+		}
 	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture

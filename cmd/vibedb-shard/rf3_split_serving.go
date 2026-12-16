@@ -390,11 +390,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 	if err != nil {
 		return closeOnError(err)
 	}
-	dispatcher, err := splitcontroller.NewShardActionRuntimeDispatcher(grants)
-	if err != nil {
-		return closeOnError(err)
-	}
-	remote, err := splitcontroller.NewRemoteActionService(dispatcher)
+	remote, err := splitcontroller.NewServingRemoteActionService(grants, options.owners)
 	if err != nil {
 		return closeOnError(err)
 	}
@@ -402,7 +398,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 		options.manifest.SplitControl.JournalPath,
 		protocol.JournalLimits{MaxRecords: options.manifest.SplitControl.MaxRecords,
 			MaxFileBytes: options.manifest.SplitControl.MaxFileBytes},
-		options.manifest.SplitControl.Grants, rf3LeaderSplitActions{owners: options.owners, next: remote},
+		options.manifest.SplitControl.Grants, remote,
 	)
 	if err != nil {
 		return closeOnError(err)
@@ -595,37 +591,4 @@ func (runtime *rf3SplitServingRuntime) Close() error {
 		result = errors.Join(result, runtime.observation.Close())
 	}
 	return result
-}
-
-// Source actions are group-scoped and must execute on the current local leader.
-// Return an error before action execution so the journal never caches a
-// follower's refusal as the terminal result of a replayable step.
-type rf3LeaderSplitActions struct {
-	owners interface {
-		Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error)
-	}
-	next protocol.ActionExecutor
-}
-
-func (actions rf3LeaderSplitActions) ExecuteAction(ctx context.Context, peer rafttransport.PeerIdentity, request protocol.Request) (protocol.Response, error) {
-	target, err := splitcontroller.OpenRemoteActionTarget(request)
-	if err != nil {
-		return protocol.Response{}, err
-	}
-	if target.Member == 0 {
-		state, err := actions.owners.Probe(ctx, target.Group)
-		if err != nil {
-			return protocol.Response{}, err
-		}
-		if state.Status.MemberID == 0 || state.Status.LeaderID != state.Status.MemberID {
-			return protocol.Response{}, splitcontroller.ErrShardControlNotLeader
-		}
-	}
-	// A witness from an earlier term of its source member is refused by
-	// every fenced source primitive; answer it with a journaled Conflict so
-	// its wave settles instead of replaying forever.
-	if splitcontroller.RemoteActionWitnessTermPassed(ctx, actions.owners, target.Group, request) {
-		return splitcontroller.RemoteActionConflict(request), nil
-	}
-	return actions.next.ExecuteAction(ctx, peer, request)
 }

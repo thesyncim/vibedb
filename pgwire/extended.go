@@ -184,7 +184,7 @@ func (s *session) finishExtendedBatch() error {
 		// left the backend strong; the block is over, so restore the session's
 		// policy.
 		s.syncTransactionReadPolicy()
-	} else if s.extendedDDL || (s.extendedSQL && s.sql != nil && s.sql.State() == sqldriver.SessionIdle) {
+	} else if s.extendedStandalone || (s.extendedSQL && s.sql != nil && s.sql.State() == sqldriver.SessionIdle) {
 		// DDL and direct-autocommit statements run outside an implicit
 		// transaction overlay, but their non-holdable protocol portals still
 		// end at Sync.
@@ -196,7 +196,7 @@ func (s *session) finishExtendedBatch() error {
 	_ = s.takeCancel()
 	s.failed = false
 	s.implicitExtended = false
-	s.extendedDDL = false
+	s.extendedStandalone = false
 	s.extendedSQL = false
 	s.extendedSessionChange = false
 	// This backend requires exactly one autocommit write per Sync-delimited
@@ -883,9 +883,9 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 		return nil
 	}
 	if isTransactionCommandKind(stmt.kind) {
-		if s.extendedDDL || s.extendedSessionChange {
+		if s.extendedStandalone || s.extendedSessionChange {
 			return newError(sqlstateFeatureNotSupported,
-				"transaction control cannot share a batch with DDL or session-parameter changes")
+				"transaction control cannot share a batch with a standalone command or session-parameter change")
 		}
 		s.extendedSQL = true
 		return nil
@@ -906,21 +906,27 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 			"distributed writes require auto-commit mode")
 	}
 	directIdleWrite := !sessionLocal && directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle && kind != sqlast.KindSelect
-	ddl := (!sessionLocal && runtimeKindIsDDL(kind)) || atomicWrite || directIdleWrite
-	if ddl {
+	standalone := (!sessionLocal && runtimeKindIsDDL(kind)) || atomicWrite || directIdleWrite
+	if op, ok := stmt.runtime.(BackendStatementAutocommit); ok && op.RequiresAutocommit() {
+		if s.sql.State() != sqldriver.SessionIdle {
+			return newError(sqlstateActiveSQLTransaction, "this statement requires autocommit")
+		}
+		standalone = true
+	}
+	if standalone {
 		if s.extendedSQL {
 			return newError(sqlstateFeatureNotSupported,
-				"DDL must be the only catalog command between PostgreSQL Sync points").
-				withHint("send Sync after the preceding command and execute DDL in its own batch")
+				"this statement requires its own PostgreSQL Sync batch").
+				withHint("send Sync after the preceding command")
 		}
-		s.extendedDDL = true
+		s.extendedStandalone = true
 		s.extendedSQL = true
 		return nil
 	}
-	if s.extendedDDL {
+	if s.extendedStandalone {
 		return newError(sqlstateFeatureNotSupported,
-			"DDL must be the only catalog command between PostgreSQL Sync points").
-			withHint("send Sync after DDL before executing another catalog command")
+			"this statement requires its own PostgreSQL Sync batch").
+			withHint("send Sync before executing another command")
 	}
 	if s.sql.State() == sqldriver.SessionIdle {
 		if directAutocommit(s.sql) {

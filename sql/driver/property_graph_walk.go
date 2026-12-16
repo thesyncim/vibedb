@@ -5,21 +5,16 @@ import (
 	"errors"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// ErrGraphLimit means the traversal could not finish within its work budget.
+// ErrGraphLimit means the traversal could not finish within its byte budget.
 // Never turn an incomplete search into a negative answer.
-var ErrGraphLimit = errors.New("vibedb: session graph traversal limit exceeded")
-
-const (
-	maxGraphVertices   = 1 << 16
-	maxGraphProbes     = 1 << 20
-	maxGraphIndexBytes = 16 << 20
-)
+var ErrGraphLimit = graphwalk.ErrLimit
 
 type graphWalk struct {
 	graph           *propertyGraph
@@ -29,6 +24,8 @@ type graphWalk struct {
 	incoming        bool
 	export          []uint32
 	exporting       bool
+	exportStart     int
+	budget          int64
 
 	vertexSnapshot, edgeSnapshot durable.Snapshot
 	vsnap, esnap                 *durable.Snapshot
@@ -39,56 +36,15 @@ type graphWalk struct {
 	row                          []byte
 	visit                        func([]byte, []byte) error
 
-	ctx         context.Context
-	queue, seen []uint32
-	target      uint32
-	probes      int
-	number      [10]byte
-	key         [64]byte
+	ctx context.Context
+	graphwalk.Frontier
+	target uint32
+	probes int
+	number [10]byte
+	key    [64]byte
 }
 
 func (w *graphWalk) NodeCount() uint32 { return w.count }
-
-// The open-addressed table holds one-based offsets into the queue. Space
-// depends on the number of reached vertices, even for sparse application IDs.
-func (w *graphWalk) bucket(id uint32) uint32 {
-	mask := uint32(len(w.seen) - 1)
-	h := id
-	h ^= h >> 16
-	h *= 0x7feb352d
-	h ^= h >> 15
-	h *= 0x846ca68b
-	h ^= h >> 16
-	for i := h & mask; ; i = (i + 1) & mask {
-		pos := w.seen[i]
-		if pos == 0 || w.queue[pos-1] == id {
-			return i
-		}
-	}
-}
-
-func (w *graphWalk) enqueue(id uint32) error {
-	if len(w.seen) == 0 {
-		w.seen = make([]uint32, 16)
-	}
-	i := w.bucket(id)
-	if w.seen[i] != 0 {
-		return nil
-	}
-	if len(w.queue) >= maxGraphVertices {
-		return ErrGraphLimit
-	}
-	if len(w.queue)*2 >= len(w.seen) {
-		w.seen = make([]uint32, len(w.seen)*2)
-		for j, node := range w.queue {
-			w.seen[w.bucket(node)] = uint32(j + 1)
-		}
-		i = w.bucket(id)
-	}
-	w.queue = append(w.queue, id)
-	w.seen[i] = uint32(len(w.queue))
-	return nil
-}
 
 func (w *graphWalk) raw(id uint32) []byte {
 	return strconv.AppendUint(w.number[:0], uint64(id), 10)
@@ -122,7 +78,11 @@ func graphEndpoint(ptr *vibejson.CompiledPointer, doc []byte) (uint32, error) {
 	if !ok {
 		return 0, ErrInvalidForeignKey
 	}
-	n, err := strconv.ParseUint(byteview.String(v.Bytes()), 10, 32)
+	return parseGraphID(v.Bytes())
+}
+
+func parseGraphID(raw []byte) (uint32, error) {
+	n, err := strconv.ParseUint(byteview.String(raw), 10, 32)
 	if err != nil {
 		return 0, errGraphID
 	}
@@ -130,9 +90,6 @@ func graphEndpoint(ptr *vibejson.CompiledPointer, doc []byte) (uint32, error) {
 }
 
 func (w *graphWalk) step() error {
-	if w.probes >= maxGraphProbes {
-		return ErrGraphLimit
-	}
 	w.probes++
 	if w.probes&127 == 0 {
 		return w.ctx.Err()
@@ -150,13 +107,16 @@ func (w *graphWalk) accept(doc []byte) error {
 		return err
 	}
 	if w.exporting {
+		if w.Limit >= 0 && int64(len(w.export)-w.exportStart) >= w.Limit/4 {
+			return ErrGraphLimit
+		}
 		w.export = append(w.export, id)
 		return nil
 	}
 	if id == w.target {
 		return errGraphFound
 	}
-	return w.enqueue(id)
+	return w.Enqueue(id)
 }
 
 // A committed match may have been deleted or moved by the transaction.
@@ -249,19 +209,18 @@ func (w *graphWalk) Distance(ctx context.Context, src, dst uint32) (uint32, bool
 		return 0, false, err
 	}
 	w.ctx, w.target, w.probes = ctx, dst, 0
-	w.queue = w.queue[:0]
-	clear(w.seen)
-	if err := w.enqueue(src); err != nil {
+	w.Reset()
+	if err := w.Enqueue(src); err != nil {
 		return 0, false, err
 	}
 	var depth uint32
-	for head := 0; head < len(w.queue); {
+	for head := 0; head < len(w.Queue); {
 		depth++
-		for end := len(w.queue); head < end; head++ {
+		for end := len(w.Queue); head < end; head++ {
 			if err := ctx.Err(); err != nil {
 				return 0, false, err
 			}
-			if err := w.expand(w.queue[head]); err != nil {
+			if err := w.expand(w.Queue[head]); err != nil {
 				if err == errGraphFound {
 					return depth, true, nil
 				}
@@ -273,15 +232,17 @@ func (w *graphWalk) Distance(ctx context.Context, src, dst uint32) (uint32, bool
 }
 
 func (w *graphWalk) checkIndexBudget() error {
-	if w.esnap != nil {
+	w.Limit = w.budget
+	if w.esnap != nil && w.Limit >= 0 {
 		b, err := w.esnap.IndexProbeMemoryBound()
 		if err != nil {
 			return err
 		}
-		if b.ExactSingleWorkspaceBytes > maxGraphIndexBytes {
+		need := b.ExactSingleWithMasksBytes()
+		if need > w.Limit {
 			return ErrGraphLimit
 		}
+		w.Limit -= need
 	}
-
 	return nil
 }

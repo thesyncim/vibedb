@@ -31,9 +31,9 @@ type WitnessedShardActionRuntime interface {
 	ExecuteWitnessedAction(context.Context, shardcontrol.Request, remoteStepPayload, Observation) error
 }
 
-// ErrActionWitnessStale reports that the source applied past the cut an
-// action's witness names, without the action's effect. The exact request can
-// never take effect afterwards.
+// ErrActionWitnessStale reports a terminal refusal. The source advanced
+// past the cut without the action's effect or the witness term has expired.
+// The exact request can never take effect afterwards.
 var ErrActionWitnessStale = errors.New("splitcontroller: action witness is behind the source")
 
 // RemoteActionWitnessServing is the source serving state an action's witness
@@ -48,22 +48,25 @@ func RemoteActionWitnessServing(request shardcontrol.Request) (raftservice.Servi
 	return openWireServingState(payload.Serving)
 }
 
+type sourceServingProbe interface {
+	Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error)
+}
+
 // RemoteActionWitnessTermPassed reports that the source member whose serving
 // state a source action's witness carries is, on this node, in a later term.
 // The witness's fence is then refused by every fenced source primitive, so the
 // exact request can never take effect.
 func RemoteActionWitnessTermPassed(
 	ctx context.Context,
-	local interface {
-		Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error)
-	},
+	local sourceServingProbe,
 	target raftmember.GroupKey, request shardcontrol.Request,
 ) bool {
-	if ctx == nil || local == nil {
-		return false
-	}
 	witness, err := RemoteActionWitnessServing(request)
-	if err != nil || witness.Identity.Group != target || witness.Status.MemberID == 0 || witness.Status.Term == 0 {
+	return err == nil && witnessTermPassed(ctx, local, target, witness)
+}
+
+func witnessTermPassed(ctx context.Context, local sourceServingProbe, target raftmember.GroupKey, witness raftservice.ServingState) bool {
+	if ctx == nil || local == nil || witness.Identity.Group != target || witness.Status.MemberID == 0 || witness.Status.Term == 0 {
 		return false
 	}
 	current, err := local.Probe(ctx, target)
@@ -90,6 +93,21 @@ func NewRemoteActionService(runtime ShardActionRuntime) (*RemoteActionService, e
 		return nil, ErrRemoteExecution
 	}
 	return &RemoteActionService{runtime: runtime}, nil
+}
+
+// NewServingRemoteActionService binds the serving fence checks to the
+// dispatcher that owns the durable witness. A replay after a leadership
+// change must settle that same witness before the journal records Conflict.
+func NewServingRemoteActionService(grants shardActionGrantResolver, local sourceServingProbe) (*RemoteActionService, error) {
+	if local == nil {
+		return nil, ErrRemoteExecution
+	}
+	dispatcher, err := NewShardActionRuntimeDispatcher(grants)
+	if err != nil {
+		return nil, err
+	}
+	dispatcher.local = local
+	return NewRemoteActionService(dispatcher)
 }
 
 func (service *RemoteActionService) ExecuteAction(

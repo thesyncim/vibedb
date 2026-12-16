@@ -103,10 +103,10 @@ type session struct {
 	// implicitExtended records the transaction opened for an extended-query
 	// batch. An explicit BEGIN leaves it false and therefore survives Sync.
 	implicitExtended bool
-	// DDL must be the sole catalog execution between Sync points because the
-	// storage catalog cannot yet publish DDL inside a transaction.
-	extendedDDL bool
-	extendedSQL bool
+	// DDL and statements that require autocommit must execute alone
+	// between Sync points.
+	extendedStandalone bool
+	extendedSQL        bool
 	// Session parameter changes are not transactionally undoable yet. They
 	// therefore require their own Sync-delimited batch instead of pretending
 	// to roll back with a later stored-row error.

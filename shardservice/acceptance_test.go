@@ -362,7 +362,7 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		"ExecutionMode":    true,
 		"Deadline":         true, "MaxResultBytes": true, "MaxRows": true,
 		"BucketBits": true, "AccessScopes": true, "ReadFenceID": true,
-		"GlobalIndexLookup": true, "PrimaryKeyRead": true,
+		"GlobalIndexLookup": true, "PrimaryKeyRead": true, "GraphRead": true,
 		"MutationCapture": true, "MutationImageCapture": true,
 		"DocumentScan": true, "Repartition": true, "PartialAggregate": true,
 		"RowBatch": true, "Exchange": true,
@@ -370,6 +370,12 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		"FTSStats":    true, "FTSGlobalScore": true,
 	})
 	assertNoPlanField(t, "ShardRequest", reqFields)
+	probeFields := structFieldNames(reflect.TypeOf(ShardRequest{}.GraphRead))
+	assertFieldSet(t, "GraphRead", probeFields, map[string]bool{
+		"Relation": true, "SchemaHash": true, "Source": true, "Target": true,
+		"IDs": true, "Start": true,
+	})
+	assertNoPlanField(t, "GraphRead", probeFields)
 
 	// (2) A parameter is a typed scalar/document value, never an encoded plan.
 	paramFields := structFieldNames(reflect.TypeOf(Param{}))

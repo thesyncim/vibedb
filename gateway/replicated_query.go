@@ -175,6 +175,12 @@ func (executor *ReplicatedExecutor) QuerySQLTyped(ctx context.Context, route Rep
 }
 
 func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, directTarget *shardservice.DirectSQLTarget) (*shardservice.ShardResponse, []query.Cell, error) {
+	return executor.querySQLDirect(ctx, route, req, directTarget, nil)
+}
+
+// observed receives the actual applied index of the data cut, which can
+// precede the serving state's latest applied index.
+func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, directTarget *shardservice.DirectSQLTarget, observed *uint64) (*shardservice.ShardResponse, []query.Cell, error) {
 	if executor == nil || executor.client == nil || ctx == nil || req == nil || !validReplicatedRoute(route) {
 		return nil, nil, ErrReplicatedRoute
 	}
@@ -342,6 +348,9 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				} else {
 					executor.readServing.staleFollowerClosed.Add(1)
 				}
+			}
+			if observed != nil {
+				*observed = response.ReadApplied
 			}
 			return result, reply.TypedCells, nil
 		case shardservice.ReplicatedNotLeader:

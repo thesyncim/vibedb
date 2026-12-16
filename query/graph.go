@@ -6,6 +6,38 @@ import (
 	"math"
 )
 
+// ReferencesGraph reports whether a scalar query names a graph matched by
+// the caller. Names are checked as literals when the program is compiled.
+// Resolve them again at execution because session bindings can change.
+func (s *Statement) ReferencesGraph(match func(string) bool) bool {
+	r := s.scalarStatement()
+	if r == nil || r.extState == nil {
+		return false
+	}
+	for i := range r.nodes {
+		n := &r.nodes[i]
+		if n.kind != statementScalarFunc {
+			continue
+		}
+		switch n.funcName {
+		case "graph_node_count":
+			if len(n.funcArgs) != 1 {
+				continue
+			}
+		case "graph_distance", "graph_reachable":
+			if len(n.funcArgs) != 3 {
+				continue
+			}
+		default:
+			continue
+		}
+		if match(r.nodes[n.funcArgs[0]].operand.Text) {
+			return true
+		}
+	}
+	return false
+}
+
 // GraphReader is implemented by graph.DistanceReader. Providers must be safe
 // for concurrent reads and keep the same generation for the entire query.
 type GraphReader interface {
@@ -82,7 +114,19 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
 	}
 	if want == 0 {
-		v := arenaIntScalar(arena, int64(reader.NodeCount()))
+		var count uint32
+		if live, ok := reader.(interface {
+			NodeCountContext(context.Context) (uint32, error)
+		}); ok {
+			var err error
+			count, err = live.NodeCountContext(g.Context)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		} else {
+			count = reader.NodeCount()
+		}
+		v := arenaIntScalar(arena, int64(count))
 		return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
 	}
 	var ids [2]uint32
