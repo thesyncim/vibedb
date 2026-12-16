@@ -90,8 +90,11 @@ func replicatedUnavailable(err error) bool {
 // PostgreSQLBackend exposes distributed reads and optional durable autocommit
 // writes, never an embedded database or a replica-local mutation path.
 type PostgreSQLBackend struct {
-	Executor  *Executor
-	Authorize func(pgwire.SessionIdentity) (serviceauthz.Authority, error)
+	// GraphForSession may grant the authenticated identity read access to a
+	// pinned graph. Nil denies access. The caller owns the reader lifetime.
+	GraphForSession func(pgwire.SessionIdentity) query.GraphReader
+	Executor        *Executor
+	Authorize       func(pgwire.SessionIdentity) (serviceauthz.Authority, error)
 	// AuthorizeCapabilities optionally resolves both the backing Authority and
 	// the explicit SQL capability subset (CapabilityDataRead,
 	// CapabilityDataWrite, CapabilitySchema) granted to this PostgreSQL user.
@@ -203,6 +206,9 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 		// pgwire starts every session here without a SetReadStaleness call.
 		staleness: pgwire.DefaultReadStaleness,
 	}
+	if b.GraphForSession != nil {
+		session.graph = b.GraphForSession(identity)
+	}
 	session.materializedRelease = session.releaseMaterialized
 	return session, nil
 }
@@ -225,6 +231,7 @@ type postgresSavepoint struct {
 const maxPostgresSavepoints = 64
 
 type postgresSession struct {
+	graph               query.GraphReader
 	backend             *PostgreSQLBackend
 	authority           serviceauthz.Authority
 	capabilities        serviceauthz.Capability
@@ -1406,6 +1413,13 @@ func (p *postgresStatement) Close() error {
 	return nil
 }
 
+func (s *postgresSession) graphBinding(ctx context.Context) *query.GraphBinding {
+	if s.graph == nil {
+		return nil
+	}
+	return &query.GraphBinding{Reader: s.graph, Context: ctx}
+}
+
 func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
 	s := p.session
 	if s.state == driver.SessionClosed {
@@ -1467,7 +1481,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(), CatalogFuncs: catalogFuncs}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), CatalogFuncs: catalogFuncs}}
 		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
 		if runErr != nil {
 			exec.Release()
@@ -1506,7 +1520,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession()}}
 		cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
 		if err != nil {
 			exec.Release()
@@ -1555,7 +1569,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
-			Sequences:         s.sequenceSession(),
+			Graph:             s.graphBinding(ctx), Sequences: s.sequenceSession(),
 		}
 		if p.explain && p.analyze {
 			analyzed, execStats, pointLookup, queryErr := dtx.ExplainAnalyzePrepared(ctx, p.compiled, p.tree, args, execOpts)

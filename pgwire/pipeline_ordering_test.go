@@ -59,7 +59,7 @@ func (st *delayFirstExecStmt) Exec(ctx context.Context, args []any) (sqldriver.R
 }
 
 func TestDirectPipelinePreservesDependentWriteOrder(t *testing.T) {
-	base := atomicTestBackend{embeddedBackend{testDatabase(t, "items", nil)}}
+	base := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", nil)}}
 	backend := &delayFirstExecBackend{
 		Backend:   base,
 		delayFor:  40 * time.Millisecond,
@@ -103,7 +103,7 @@ func TestDirectPipelinePreservesDependentWriteOrder(t *testing.T) {
 }
 
 func TestDirectPipelineHonorsStatementTimeout(t *testing.T) {
-	base := atomicTestBackend{embeddedBackend{testDatabase(t, "items", nil)}}
+	base := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", nil)}}
 	backend := &delayFirstExecBackend{
 		Backend:   base,
 		delayFor:  2 * time.Second,

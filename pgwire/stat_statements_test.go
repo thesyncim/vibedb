@@ -441,7 +441,7 @@ func TestHashNormalizedSQLMatchesNormalizeAndZeroAllocLongQuery(t *testing.T) {
 }
 
 func TestPgStatStatementsPipelinedAsyncExec(t *testing.T) {
-	b := atomicTestBackend{embeddedBackend{testDatabase(t, "users", nil)}}
+	b := atomicTestBackend{embeddedBackend{database: testDatabase(t, "users", nil)}}
 	s, err := NewServerWithBackend(b, Options{Auth: Trust(), Database: "pipedb"})
 	if err != nil {
 		t.Fatal(err)
@@ -522,7 +522,7 @@ func TestPgStatStatementsPipelinedAsyncExec(t *testing.T) {
 }
 
 func TestPgStatStatementsPipelinedAsyncExecBinaryAndBackpressure(t *testing.T) {
-	b := atomicTestBackend{embeddedBackend{testDatabase(t, "items", nil)}}
+	b := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", nil)}}
 	s, err := NewServerWithBackend(b, Options{Auth: Trust(), Database: "binpipe"})
 	if err != nil {
 		t.Fatal(err)

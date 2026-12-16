@@ -82,6 +82,9 @@ const (
 // Options configure a [Server]. Authentication is intentionally the one field
 // with no default: callers must choose [Trust] or [SCRAM] explicitly.
 type Options struct {
+	// GraphForSession grants an authenticated embedded login access to a
+	// pinned reader. Custom backends manage their own graph permissions.
+	GraphForSession func(SessionIdentity) query.GraphReader
 	// Auth is the authentication mechanism. It is required. [Trust] accepts
 	// every connection and must be written explicitly, which prevents a
 	// forgotten production setting from silently disabling authentication.
@@ -248,7 +251,7 @@ func NewServer(db *sqldriver.Database, opts Options) (*Server, error) {
 	if db == nil {
 		return nil, errors.New("pgwire: a non-nil SQL database is required")
 	}
-	server, err := NewServerWithBackend(embeddedBackend{database: db}, opts)
+	server, err := NewServerWithBackend(embeddedBackend{database: db, graph: opts.GraphForSession}, opts)
 	if server != nil {
 		server.db = db
 	}

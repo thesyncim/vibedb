@@ -261,6 +261,7 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   SQL cursors (`DECLARE`/`FETCH`/`MOVE`), stored procedures, triggers, and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
+- [Graph queries](../api/sql.md#graph-queries) support directed distance, reachability and node counts over a bound local or distributed graph.
 - **Property graphs:** `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse
   (SQL:2023 SQL/PGQ element tables with `KEY`, `SOURCE`/`DESTINATION KEY ...
   REFERENCES`, `LABEL`, `DEFAULT LABEL` and `PROPERTIES`, plus a per-element

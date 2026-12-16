@@ -230,6 +230,7 @@ type statementScalar struct {
 	tinTopKPlan *plan
 	// sequences and catalogFuncs are borrowed from ExecOptions for the duration
 	// of execute and cleared on return.
+	graph        *GraphBinding
 	sequences    SequenceProvider
 	catalogFuncs CatalogFuncProvider
 	// subqueries is allocated lazily at prepare time only for statements that
@@ -2283,6 +2284,7 @@ func (r *statementScalar) execute(
 	intermediateResource string,
 ) (cursor Cursor, err error) {
 	result := &exec.Result
+	r.graph = options.Graph
 	r.sequences = options.Sequences
 	r.catalogFuncs = options.CatalogFuncs
 	if r.subqueries != nil {
@@ -2304,6 +2306,7 @@ func (r *statementScalar) execute(
 		st.trgmThresholdSet = options.TrgmSimilarityThresholdSet
 	}
 	defer func() {
+		r.graph = nil
 		r.sequences = nil
 		r.catalogFuncs = nil
 		if r.subqueries != nil {

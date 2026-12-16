@@ -64,3 +64,24 @@ detector to check the warm allocation guarantees independently of timing.
 `format-research-2026-09-05/rank-affine/checksum-alignment-control/` is a small
 control fixture consumed by `.github/workflows/fused-node-rf3.yml` when the
 optional primary-format comparison job is triggered manually.
+
+## SQL graph distance and typed inserts
+
+```sh
+go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
+go test . -run '^$' -bench '^BenchmarkPreparedInsert$' -benchmem -benchtime=100x
+VIBEDB_CLUSTER_NODES=20480 GRAPH_MEMORY=128m bash scripts/bench/run-graph-cluster.sh
+```
+
+The embedded graph test compares the native reader with SQL on the same
+four-hop path. The remote case uses two in-process pipes. The insert test
+includes storage and commit work for each new row. It excludes preparation.
+
+The Docker command creates four shard processes and one client with swap
+disabled. Each process has a 128 MiB memory limit. The directed graph has
+20,480 nodes and 20,971,520 edges, about 640 MiB of shard files. Each shard
+file exceeds the memory available to its process. The SQL case checks the
+40-hop result and verifies that all four shards received requests. The
+client uses a file-backed queue and bitmap with scan pages enabled. Timing
+starts after preparing the statement, touching each stream and reserving
+page buffers. Memory peaks include setup. Containers share a host.

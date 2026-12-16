@@ -35,6 +35,54 @@ return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error 
 })
 ```
 
+## Graph queries
+
+Use `reader := graph.NewDistanceReader(view)` for a local graph. For remote
+shards, use `reader := traversal.DistanceReader()` on a
+`*graph.DistributedTraversal`. Both read one immutable generation. The
+session borrows the reader. Detach it with `db.BindGraph(nil)` or close
+the session before closing the reader and its underlying view or streams.
+
+```go
+if err := db.BindGraph(reader); err != nil {
+    return err
+}
+var rows vibedb.Cursor
+if err := db.QueryInto(ctx, "SELECT graph_distance(?, ?)", []any{0, 7}, &rows); err != nil {
+    return err
+}
+if rows.Next() && !rows.Cell(0).IsNull() {
+    hops, _ := rows.Cell(0).Int64()
+    fmt.Println(hops)
+}
+return rows.Close()
+```
+
+| Expression | Result |
+| --- | --- |
+| `graph_node_count()` | Number of nodes in the generation |
+| `graph_distance(src, dst)` | Minimum outgoing hops, zero for an existing node to itself, NULL if absent or unreachable |
+| `graph_reachable(src, dst)` | True when a directed path exists, false for absent nodes |
+
+IDs are zero-based unsigned 32-bit ordinals. NULL inputs produce NULL.
+Each call searches independently. Embedded queries can use columns as
+arguments, for example `SELECT graph_distance(src, dst) FROM routes`.
+
+The local reader walks adjacency directly. The distributed reader fetches
+pages from the owning shards. To put the queue and visited bitmap on disk,
+call `reader.UseFile(dir)` before the first traversal. Choose a disk-backed
+directory with four bytes per node plus one bit per node rounded to 64 bits.
+Leave additional RAM for page buffers and the OS page cache. A reader
+serializes searches sharing its workspace. Use separate readers for parallelism.
+
+For a checked-out Go SQL connection use `driver.BindGraph(conn, reader)`.
+For PostgreSQL clients, configure `pgwire.Options.GraphForSession` on an
+embedded server or `gateway.PostgreSQLBackend.GraphForSession` on the
+cluster gateway. Return nil for identities without graph access. The gateway
+supports standalone graph SELECTs. It does not distribute graph expressions
+inside scans of replicated SQL tables. SQL writes do not update a bound
+graph, and graph snapshots have their own lifetime outside SQL transactions.
+
 ## In-memory limits
 
 Memory sessions support tables, joins, ordinary and materialized views,
@@ -121,7 +169,7 @@ func run() (err error) {
 
 ```sql
 CREATE TABLE users (id STRING PRIMARY KEY, name STRING, visits INTEGER);
-INSERT INTO users VALUES ('{"id":"u1","name":"Ada","visits":1}');
+INSERT INTO users (id, name, visits) VALUES ('u1', 'Ada', 1);
 
 INSERT INTO users (id, name, visits) VALUES ('u1', 'Ada Lovelace', 1)
 ON CONFLICT DO UPDATE SET visits = users.visits + EXCLUDED.visits, name = EXCLUDED.name;

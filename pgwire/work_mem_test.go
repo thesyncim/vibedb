@@ -31,7 +31,7 @@ func (s *recordingLimitSession) SetIntermediateLimit(bytes int64) error {
 
 func TestWorkMemUpdatesBackendIntermediateLimit(t *testing.T) {
 	var lastLimit atomic.Int64
-	base := embeddedBackend{testDatabase(t, "items", nil)}
+	base := embeddedBackend{database: testDatabase(t, "items", nil)}
 	srv, err := NewServerWithBackend(
 		recordingLimitBackend{Backend: base, lastLimit: &lastLimit},
 		Options{Auth: Trust(), Database: "wm", MaxIntermediateBytes: 32 << 20},

@@ -12,15 +12,14 @@ CREATE TABLE scores (
     score INTEGER NOT NULL,
     profile JSON
 );
-INSERT INTO scores VALUES ('{"id":1,"score":42,"profile":{"team":"blue"}}');
+INSERT INTO scores (id, score, profile) VALUES (1, 42, json_build_object('team', 'blue'));
 SELECT score, profile.team FROM scores WHERE id = 1;
 UPDATE scores SET score = score + 1 WHERE id = 1;
 ```
 
-The insert supplies a whole row. The [Go example](../examples/embedded/main.go)
-instead binds each column separately. Both forms let you update the score
-without rewriting the profile in application code. Use [`"$doc"`](api/sql.md#whole-documents-upserts-and-null-vs-missing)
-to read or replace a whole row.
+The [Go example](../examples/embedded/main.go) uses a plain string column
+for the team. In the example above, SQL constructs the optional profile
+from typed fields. Both allow the score to change independently.
 
 ## Missing fields and nulls
 

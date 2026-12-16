@@ -84,6 +84,7 @@ type ExecOptions struct {
 	// Sequences evaluates PostgreSQL sequence functions (nextval, currval,
 	// setval, lastval) against the caller's catalog and session state.
 	Sequences SequenceProvider
+	Graph     *GraphBinding
 	// CatalogFuncs evaluates PostgreSQL session and catalog introspection
 	// functions against the caller's live catalog metadata when present.
 	CatalogFuncs CatalogFuncProvider

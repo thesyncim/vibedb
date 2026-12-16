@@ -86,7 +86,7 @@ func newReadPolicyServer(t *testing.T, backend Backend) *Server {
 func connectReadPolicy(t *testing.T, refuseReplicaReads bool) (*testClient, *readPolicyBackend) {
 	t.Helper()
 	backend := &readPolicyBackend{
-		embeddedBackend:    embeddedBackend{testDatabase(t, "users", corpus)},
+		embeddedBackend:    embeddedBackend{database: testDatabase(t, "users", corpus)},
 		refuseReplicaReads: refuseReplicaReads,
 	}
 	c := dial(t, newReadPolicyServer(t, backend))
@@ -477,7 +477,7 @@ func TestReadStalenessParameterInsideTransactions(t *testing.T) {
 }
 
 func TestReadPolicyStartupParameter(t *testing.T) {
-	backend := &readPolicyBackend{embeddedBackend: embeddedBackend{testDatabase(t, "users", corpus)}}
+	backend := &readPolicyBackend{embeddedBackend: embeddedBackend{database: testDatabase(t, "users", corpus)}}
 	server := newReadPolicyServer(t, backend)
 	c := dial(t, server)
 	c.startup(map[string]string{"user": "tester", "database": "app", "vibedb.read_policy": "Follower"})
@@ -494,7 +494,7 @@ func TestReadPolicyStartupParameter(t *testing.T) {
 	expectReadPolicy(t, c, "stale")
 	expectReadStaleness(t, c, "10s")
 
-	embedded := embeddedBackend{testDatabase(t, "users", corpus)}
+	embedded := embeddedBackend{database: testDatabase(t, "users", corpus)}
 	for _, test := range []struct {
 		backend Backend
 		value   string
@@ -525,7 +525,7 @@ func TestReadPolicyStartupParameter(t *testing.T) {
 	}
 
 	// A backend without the capability still accepts the default explicitly.
-	c = dial(t, newReadPolicyServer(t, embeddedBackend{testDatabase(t, "users", corpus)}))
+	c = dial(t, newReadPolicyServer(t, embeddedBackend{database: testDatabase(t, "users", corpus)}))
 	c.startup(map[string]string{"user": "tester", "database": "app",
 		"vibedb.read_policy": "strong", "vibedb.read_staleness": "3000ms"})
 	expectReadPolicy(t, c, "strong")

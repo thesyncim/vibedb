@@ -110,6 +110,16 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "format_type", true
 		}
 	case 'g':
+		if equalFoldASCII(s, "graph_distance") {
+			return "graph_distance", true
+		}
+		if equalFoldASCII(s, "graph_node_count") {
+			return "graph_node_count", true
+		}
+		if equalFoldASCII(s, "graph_reachable") {
+			return "graph_reachable", true
+		}
+
 		if equalFoldASCII(s, "gen_random_uuid") {
 			return "gen_random_uuid", true
 		}

@@ -67,22 +67,31 @@ lookup runs with **zero heap allocations after warmup** in both memory and
 file sessions. Opening a database, compiling new SQL and inserting rows can
 allocate. [Measure the Go APIs](docs/benchmarks/README.md#embedded-sql-allocations).
 
-## Mix typed columns and JSON
+## Write rows and query graphs
 
-Keep IDs and scores in typed columns. Add a JSON column for details that
-vary by player. The [runnable example](examples/embedded/main.go) binds
-a JSON value as bytes and reads a nested field alongside the score.
-This lookup also runs without heap allocations after warmup in memory
-and on disk. The measurement includes reading both cells and closing
-the cursor. Printing the result is outside the measurement.
+For repeated inserts, name the columns once and pass Go values in that order.
+The [embedded example](examples/embedded/main.go) creates a table with three
+columns and prints `blue 42`.
 
-```sql
-SELECT score, profile.team FROM scores WHERE id = ?;
+```go
+insert, err := db.PrepareInsert(ctx, "scores", "id", "score", "team")
+if err != nil {
+    return err
+}
+defer insert.Close()
+_, err = insert.Exec(ctx, []any{1, 42, "blue"})
+return err
 ```
 
-Run `go run ./examples/embedded` from the repository root to print `blue 42`.
-See [tables, indexes and JSON](docs/data-model.md) for missing fields,
-whole-row writes and search.
+[Bind a graph](docs/api/sql.md#graph-queries) to use the same SQL against
+an in-process view or a set of remote graph shards.
+
+```sql
+SELECT graph_distance(0, 7), graph_reachable(7, 0);
+```
+
+[JSON columns](docs/data-model.md) are optional. Use them for nested fields
+that vary between rows.
 
 ## Choose a Go API
 
