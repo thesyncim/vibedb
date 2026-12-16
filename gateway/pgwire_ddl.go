@@ -202,7 +202,15 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 		}
 		hasTable := s.hasUserClusterTable
 		if p.kind == sqlast.KindCreateView {
-			if err := s.backend.viewRegistry().createView(parsed.CreateView, p.text, hasTable); err != nil {
+			// Freeze the declared projection now. A view expanded as a CTE
+			// must expose the same columns as its inlined form.
+			reg := s.backend.viewRegistry()
+			if expanded, ok := tryExpandSingleTableMatViewWildcard(reg, s.backend.Executor.catalog.Current(), p.text, parsed.CreateView.Query); ok {
+				if err := parser.ParseStatement(&parsed, expanded); err != nil {
+					return driver.Result{}, err
+				}
+			}
+			if err := reg.createView(parsed.CreateView, p.text, hasTable); err != nil {
 				return driver.Result{}, err
 			}
 		} else {
