@@ -41,7 +41,7 @@ flowchart TD
 
 | Package | Responsibility |
 | --- | --- |
-| `vibedb` (root) | SQL pools, direct sessions and transaction callbacks |
+| `vibedb` (root) | Direct SQL sessions and transaction callbacks |
 | `documents` | Embedded JSON database facade, profiles, indexes, serializable transactions |
 | `store`, `store/durable` | Heap reference engine and file-backed durable collection/database engine |
 | [`corpus`](../../corpus/), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal and analysis |

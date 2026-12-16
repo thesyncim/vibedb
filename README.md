@@ -14,6 +14,7 @@ With Go 1.27 or later, save this as `main.go` in a new directory.
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 
@@ -21,21 +22,38 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx := context.Background()
 	db := vibedb.OpenMemory()
 	defer db.Close()
 
-	if _, err := db.Exec("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
-		log.Fatal(err)
+	if _, err := db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
+		return err
 	}
-	if _, err := db.Exec("INSERT INTO scores (id, score) VALUES (?, ?)", 1, 42); err != nil {
-		log.Fatal(err)
+	if _, err := db.Exec(ctx, "INSERT INTO scores (id, score) VALUES (?, ?)", 1, 42); err != nil {
+		return err
 	}
 
-	var score int
-	if err := db.QueryRow("SELECT score FROM scores WHERE id = ?", 1).Scan(&score); err != nil {
-		log.Fatal(err)
+	get, err := db.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
+	if err != nil {
+		return err
 	}
-	fmt.Println(score)
+	defer get.Close()
+
+	var rows vibedb.Cursor
+	if err := get.QueryInto(ctx, []any{1}, &rows); err != nil {
+		return err
+	}
+	if rows.Next() {
+		score, _ := rows.Cell(0).Int64()
+		fmt.Println(score)
+	}
+	return rows.Close()
 }
 ```
 
@@ -45,31 +63,25 @@ go get github.com/thesyncim/vibedb@main
 go run .
 ```
 
-The program prints `42`. Each call to `OpenMemory` creates a private database.
-It uses one connection, so close rows before issuing another query.
-
-## Reuse a cursor
-
-For repeated primary-key reads, use a [session](docs/api/sql.md#embedded-sessions).
-The prepared integer lookup in `BenchmarkMemoryCursor` runs with zero heap
-allocations after warmup. The same holds for a duplicate key in
-`BenchmarkMemoryConflict` with `ON CONFLICT DO NOTHING`. The
-`database/sql` example above allocates rows
-and argument storage on each call.
+The program prints `42`. Keep the prepared statement and cursor for the next
+lookup. Close the cursor before reusing it. The prepared integer lookup
+runs with **zero heap allocations after warmup** in memory and on disk.
+Creating the session, preparing SQL and storing new rows can allocate.
 
 ## Choose a Go API
 
 | Use case | Entry point |
 | --- | --- |
-| In-memory tables, joins and transactions | `db := vibedb.OpenMemory()` |
-| Persistent SQL catalog and connection pool | `db, err := vibedb.Open("app.vdb")` |
-| Repeated queries with caller-owned cursor storage | `s := vibedb.NewMemorySession()` or `s, err := vibedb.OpenSession(ctx, "app.vdb")` |
-| Commit or roll back a group of statements | `vibedb.WithTx(ctx, db, nil, fn)` |
-| Replicated SQL with automatic leader election | [Start a three-node cluster](docs/operations/local-cluster.md) |
+| Private in-memory session | `db := vibedb.OpenMemory()` |
+| [Persistent session](docs/getting-started.md) | `db, err := vibedb.Open("app.vdb")` |
+| One-off query | `rows, err := db.Query(ctx, sql, args...)` |
+| Repeated execution | `db.Prepare` then `QueryInto` or `Exec` |
+| Transaction with automatic cleanup | `vibedb.WithTx(ctx, db, vibedb.TxOptions{}, fn)` |
+| [Go database/sql adapter](docs/api/sql.md) | `driver.OpenPool("app.vdb")` or `driver.OpenMemory()` |
+| Replicated SQL | [Start a three-node cluster](docs/operations/local-cluster.md) |
 
-Both pool constructors return `*sql.DB`. For views, extensions and other
-catalog-backed features, use a file. See [memory mode and sessions](docs/api/sql.md)
-and [the persistence tutorial](docs/getting-started.md).
+Use each session from one goroutine at a time. See [the SQL guide](docs/api/sql.md)
+for memory-mode limits, connection pooling and transactions.
 
 **Migrating from the collection API?** Change the import to
 [`github.com/thesyncim/vibedb/documents`](docs/api/native.md). Existing collection

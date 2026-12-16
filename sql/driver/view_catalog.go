@@ -77,14 +77,15 @@ func (d *database) validateViewCatalog() error {
 	return nil
 }
 
-func buildViewMeta(
+// View validation only needs table membership, independent of the storage engine.
+func buildViewMeta[T *table | *tempTable](
 	ctx context.Context,
 	cancel *query.CancelFlag,
 	name string,
 	querySQL string,
 	columns []string,
 	views map[string]*viewMeta,
-	tables map[string]*table,
+	tables map[string]T,
 	positionBase int,
 ) (*viewMeta, error) {
 	if err := contextCheckpoint(ctx); err != nil {
@@ -537,6 +538,14 @@ func (s *stmt) validateViewDependenciesLocked() error {
 
 func (s *stmt) validatePreparedViewDependencies(ctx context.Context) error {
 	if s.views == nil || len(s.views.dependencies) == 0 {
+		return nil
+	}
+	if s.conn.memory != nil {
+		for _, dependency := range s.views.dependencies {
+			if s.conn.temps.views[dependency.name] != dependency.meta {
+				return &viewDependencyError{name: dependency.name, pos: dependency.pos}
+			}
+		}
 		return nil
 	}
 	if s.conn.tx != nil {

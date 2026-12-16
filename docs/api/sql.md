@@ -2,61 +2,44 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Use `vibedb.Open("app.vdb")` for a file-backed SQL pool or
-`vibedb.OpenMemory()` for a private in-memory pool. Both return a Go
-`*sql.DB`. Opening a file acquires its writer lease immediately.
-
 ## Embedded sessions
 
-For one caller, use `s := vibedb.NewMemorySession()` or
-`s, err := vibedb.OpenSession(ctx, "app.vdb")`. Close the session when done.
-Create the table and prepare the lookup on the same session. This example
-assumes a function that takes a context and returns an error.
+`vibedb.Open("app.vdb")` opens a file and acquires its writer lease.
+`vibedb.OpenMemory()` creates a private database that disappears on close.
+Both return a direct session. Use it from one goroutine at a time.
+
+Use `s.Query(ctx, text, args...)` for a one-off query. Closing the cursor
+also releases that statement. Repeated calls compile the SQL each time.
+For repeated execution, prepare once as in the [quick start](../../README.md#try-it-in-memory)
+and reuse the statement, argument slice and cursor. Read or copy borrowed
+values before closing the cursor.
+
+For a transaction, pass a callback to `vibedb.WithTx`. Returning an error
+or panicking rolls back the transaction. The session remains open.
 
 ```go
-s := vibedb.NewMemorySession()
-defer s.Close()
-if _, err := s.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
+return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error {
+	_, err := tx.Exec(ctx, "UPDATE scores SET score = score + 1 WHERE id = ?", 1)
 	return err
-}
-if _, err := s.Exec(ctx, "INSERT INTO scores (id, score) VALUES (?, ?)", 1, 42); err != nil {
-	return err
-}
-p, err := s.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
-if err != nil {
-	return err
-}
-defer p.Close()
-
-var cur vibedb.Cursor
-args := []any{int64(1)}
-if err := p.QueryInto(ctx, args, &cur); err != nil {
-	return err
-}
-if cur.Next() {
-	score, ok := cur.Cell(0).Int64()
-	fmt.Println(score, ok)
-}
-return cur.Close()
+})
 ```
-
-Close the cursor before issuing another command. The session, statement
-and cursor types are aliases of the [driver types](#typed-runtime-sqldriver).
-The prepared in-memory point read can reuse all its storage. Preparing SQL,
-inserting rows and materializing larger results may allocate.
 
 ## In-memory limits
 
-Each memory pool or session owns a separate catalog. Tables survive idle
-connection eviction until the pool closes. Keep the pool at one connection,
-close rows promptly and use only the supplied `*sql.Tx` inside a
-`vibedb.WithTx` callback. Returning an error rolls back the transaction.
+Memory sessions support tables, joins, ordinary and materialized views,
+sequences, transactions and savepoints. Refresh a materialized view with
+`REFRESH MATERIALIZED VIEW name` to see changes to its source tables.
+Use a file for catalog extensions, specialized indexes and
+data-changing CTEs. Memory mode has no recovery log or replication.
 
-Memory mode supports tables, joins, transactions and savepoints. Use a file
-for persistent views, extensions, sequence DDL, specialized index methods
-and data-changing CTEs. The root constructors also accept `:memory:`.
-When using `sql.Open("vibedb", ":memory:")` directly, set
-`db.SetMaxOpenConns(1)` before concurrent use.
+## Connection pooling
+
+For a standard `*sql.DB`, import `github.com/thesyncim/vibedb/sql/driver`
+and call `driver.OpenPool(path)` or `driver.OpenMemory()`. The memory pool
+uses one connection and keeps its catalog across idle connection eviction.
+Close rows promptly and use the supplied `*sql.Tx` inside `driver.WithTx`.
+With `sql.Open("vibedb", ":memory:")`, set `db.SetMaxOpenConns(1)` before
+concurrent use. The standard library allocates row and argument storage.
 
 ## `database/sql` quick start
 

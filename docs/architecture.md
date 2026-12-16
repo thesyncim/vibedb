@@ -12,7 +12,8 @@ agreement among replicas and a way to recognize a retry.
 ```mermaid
 flowchart TB
     App[Go application] --> Native[Native API]
-    App --> Root[vibedb] --> Driver[database/sql driver]
+    App --> Root[vibedb] --> Driver[SQL session]
+    App --> Pool[database/sql adapter] --> Driver
     Client[PostgreSQL client] --> Frontend[pgwire frontend]
     Native --> Query[Query engine]
     Driver --> Query

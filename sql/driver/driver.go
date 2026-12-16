@@ -303,6 +303,7 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
+	requestCancel    contextCancelScope
 	memory           *memoryConnector
 	db               *database
 	exec             query.Exec
@@ -743,6 +744,11 @@ func (c *conn) prepareContextMode(
 	}
 	if tree.Kind == sqlast.KindCreateView || tree.Kind == sqlast.KindDropView ||
 		tree.Kind == sqlast.KindRefreshMaterializedView || tree.Kind == sqlast.KindAnalyze {
+		if c.memory != nil {
+			s.tempOp = true
+			s.views = &preparedViewState{ddl: &preparedViewDDL{create: tree.CreateView, drop: tree.DropView, refresh: tree.RefreshMaterializedView}}
+			return s, nil
+		}
 		var ddl *preparedViewDDL
 		ddl, err = c.prepareViewDDL(ctx, src, tree)
 		if err != nil {
@@ -757,6 +763,7 @@ func (c *conn) prepareContextMode(
 		if err != nil {
 			return nil, err
 		}
+		s.tempOp = c.memory != nil
 		s.seqDDL = ddl
 		return s, nil
 	}
@@ -824,6 +831,11 @@ func (c *conn) prepareContextMode(
 	if c.memory != nil {
 		s.tempOp = tree.Kind != sqlast.KindSelect
 		s.hasTempDep = true
+		if len(c.temps.views) != 0 {
+			if err := s.expandMemoryViews(ctx, src); err != nil {
+				return nil, err
+			}
+		}
 	} else {
 		s.tempOp, s.hasTempDep = c.classifyTempStatement(tree)
 	}

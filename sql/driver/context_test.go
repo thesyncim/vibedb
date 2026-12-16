@@ -970,3 +970,41 @@ func TestExecutionCancellationInterruptsQueryAndAllowsReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRequestCancellationBorrowsDone(t *testing.T) {
+	c := new(conn)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := func() {
+		scope, err := c.beginContextCancellation(ctx)
+		if err != nil || scope == nil || !c.exec.Options.Cancel.ObservesDone(ctx.Done()) {
+			t.Fatal(err)
+		}
+		if err = scope.finish(nil); err != nil || c.exec.Options.Cancel != nil || scope.ctx != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := testing.AllocsPerRun(1000, run); n != 0 {
+		t.Fatalf("request scope allocated %g objects", n)
+	}
+	scope, err := c.beginContextCancellation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if !c.exec.Options.Cancel.Canceled() {
+		t.Fatal("request cancellation was lost")
+	}
+	if err = scope.finish(query.ErrCanceled); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	scope, err = c.beginContextCancellation(ctx2)
+	if err != nil || c.exec.Options.Cancel.Canceled() {
+		t.Fatal("next operation inherited cancellation", err)
+	}
+	if err = scope.finish(nil); err != nil {
+		t.Fatal(err)
+	}
+}

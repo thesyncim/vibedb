@@ -406,6 +406,12 @@ func (s *Session) Commit(ctx context.Context) error {
 		return ErrCursorOpen
 	}
 	if s.conn.db == nil {
+		if s.state == SessionInTransaction {
+			if err := contextCheckpoint(ctx); err != nil {
+				s.state = SessionFailedTransaction
+				return err
+			}
+		}
 		return s.commitTempOnly()
 	}
 	if s.state == SessionFailedTransaction {
@@ -1084,10 +1090,11 @@ type Result struct {
 // Cell values borrow runtime-owned storage. Close is their documented lifetime
 // boundary: callers must copy payloads that need to survive it.
 type Cursor struct {
-	session  *Session
-	prepared *Prepared
-	rows     *rows
-	closed   bool
+	ownsPrepared bool
+	session      *Session
+	prepared     *Prepared
+	rows         *rows
+	closed       bool
 }
 
 // Next advances directly through the underlying query.Cursor.
@@ -1158,6 +1165,12 @@ func (c *Cursor) Close() error {
 		c.session.current = nil
 		if err != nil {
 			c.session.fail(err)
+		}
+	}
+	if c.ownsPrepared {
+		c.ownsPrepared = false
+		if closeErr := c.prepared.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
 	}
 	c.rows = nil
@@ -1576,4 +1589,19 @@ func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, e
 		return result, errors.Join(err, closeErr)
 	}
 	return result, err
+}
+
+// Query runs a one-off query. Closing the cursor releases the statement.
+// For repeated reads prepare once and use Prepared.QueryInto instead.
+func (s *Session) Query(ctx context.Context, text string, args ...any) (*Cursor, error) {
+	p, err := s.Prepare(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := p.Query(ctx, args)
+	if err != nil {
+		return nil, errors.Join(err, p.Close())
+	}
+	cur.ownsPrepared = true
+	return cur, nil
 }

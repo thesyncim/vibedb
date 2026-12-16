@@ -17,6 +17,7 @@ Save this as `main.go`.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -31,21 +32,30 @@ func main() {
 }
 
 func run() (err error) {
+	ctx := context.Background()
 	db, err := vibedb.Open("app.vdb")
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 
-	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, n INTEGER NOT NULL)"); err != nil {
+	if _, err = db.Exec(ctx, "CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, n INTEGER NOT NULL)"); err != nil {
 		return err
 	}
-	if _, err = db.Exec("INSERT INTO counters (id, n) VALUES (?, ?) ON CONFLICT DO UPDATE SET n = counters.n + EXCLUDED.n", "runs", 1); err != nil {
+	if _, err = db.Exec(ctx, "INSERT INTO counters (id, n) VALUES (?, ?) ON CONFLICT DO UPDATE SET n = counters.n + EXCLUDED.n", "runs", 1); err != nil {
 		return err
 	}
-	var runs int
-	if err = db.QueryRow("SELECT n FROM counters WHERE id = ?", "runs").Scan(&runs); err != nil {
+	rows, err := db.Query(ctx, "SELECT n FROM counters WHERE id = ?", "runs")
+	if err != nil {
 		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return errors.New("missing counter")
+	}
+	runs, ok := rows.Cell(0).Int64()
+	if !ok {
+		return errors.New("expected an integer counter")
 	}
 	fmt.Println(runs)
 	return nil
@@ -53,8 +63,7 @@ func run() (err error) {
 ```
 
 Run `go run .` twice. Expect `1`, then `2`. The catalog path is relative to
-the working directory. One pool owns the writer lease. Share the pool
-across goroutines and close it before copying `app.vdb`, `app.vdb.lock`
+the working directory. The session holds the writer lease. Close it before copying `app.vdb`, `app.vdb.lock`
 and `app.vdb.tables/` together.
 
 For a private database that disappears on close, see the

@@ -7,7 +7,7 @@ its graph, use a corpus snapshot.
 
 | Interface | Choose it when | Primary boundary |
 | --- | --- | --- |
-| [`vibedb`](sql.md) | Embedded SQL in memory or on disk | Standard pools or single-consumer sessions |
+| [`vibedb`](sql.md) | Embedded SQL in memory or on disk | One caller per session |
 | [`documents`](native.md) | Embedded JSON CRUD, exact indexes, typed queries, serializable transactions | Builder queries over keyed documents |
 | [Corpus and graph](corpus.md) | Search and traverse one generation | Release every acquired snapshot |
 | [Full-text search](search.md) | BM25-ranked TINQL search over one string path (`==>`, `SCORE()`) | One string path per index |

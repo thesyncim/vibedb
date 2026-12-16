@@ -13,19 +13,24 @@ import (
 )
 
 func ExampleOpenMemory() {
+	ctx := context.Background()
 	db := vibedb.OpenMemory()
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
+	if _, err := db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
 		panic(err)
 	}
-	if _, err := db.Exec("INSERT INTO scores (id,score) VALUES (?, ?)", 1, 42); err != nil {
+	if _, err := db.Exec(ctx, "INSERT INTO scores (id,score) VALUES (?, ?)", 1, 42); err != nil {
 		panic(err)
 	}
-	var score int
-	if err := db.QueryRow("SELECT score FROM scores WHERE id = ?", 1).Scan(&score); err != nil {
+	rows, err := db.Query(ctx, "SELECT score FROM scores WHERE id = ?", 1)
+	if err != nil {
 		panic(err)
 	}
-	fmt.Println(score)
+	defer rows.Close()
+	if rows.Next() {
+		score, _ := rows.Cell(0).Int64()
+		fmt.Println(score)
+	}
 	// Output: 42
 }
 
@@ -36,7 +41,7 @@ func TestEmbedded(t *testing.T) {
 			if mode == "memory" {
 				path = ":memory:"
 			}
-			db, err := vibedb.Open(path)
+			db, err := driver.OpenPool(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -59,7 +64,7 @@ func TestEmbedded(t *testing.T) {
 			}
 			read(db, 42)
 			sentinel := errors.New("stop")
-			err = vibedb.WithTx(t.Context(), db, nil, func(tx *sql.Tx) error {
+			err = driver.WithTx(t.Context(), db, nil, func(tx *sql.Tx) error {
 				if _, err := tx.Exec("UPDATE scores SET score = ? WHERE id = ?", 9, 1); err != nil {
 					return err
 				}
@@ -69,7 +74,7 @@ func TestEmbedded(t *testing.T) {
 				t.Fatal(err)
 			}
 			read(db, 42)
-			err = vibedb.WithTx(t.Context(), db, nil, func(tx *sql.Tx) error {
+			err = driver.WithTx(t.Context(), db, nil, func(tx *sql.Tx) error {
 				for _, q := range []string{"UPDATE scores SET score = 7 WHERE id = 1", "SAVEPOINT here", "DELETE FROM scores WHERE id = 1", "ROLLBACK TO here", "RELEASE SAVEPOINT here"} {
 					if _, err := tx.Exec(q); err != nil {
 						return fmt.Errorf("%s: %w", q, err)
@@ -84,7 +89,7 @@ func TestEmbedded(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			db, err = vibedb.Open(path)
+			db, err = driver.OpenPool(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +106,7 @@ func TestEmbedded(t *testing.T) {
 }
 
 func TestMemory(t *testing.T) {
-	db := vibedb.OpenMemory()
+	db := driver.OpenMemory()
 	defer db.Close()
 	var n int
 	if err := db.QueryRow("SELECT 1").Scan(&n); err != nil || n != 1 {
@@ -116,12 +121,12 @@ func TestMemory(t *testing.T) {
 	if err := db.QueryRow("SELECT u.name FROM users u JOIN items i ON i.owner = u.id WHERE i.id = ?", 1).Scan(&name); err != nil || name != "Ada" {
 		t.Fatal(name, err)
 	}
-	for _, q := range []string{"CREATE VIEW names AS SELECT name FROM users", "DELETE FROM missing", "INSERT INTO users (id,name) VALUES (1,'duplicate')"} {
+	for _, q := range []string{"CREATE VIEW names AS SELECT name FROM missing", "DELETE FROM missing", "INSERT INTO users (id,name) VALUES (1,'duplicate')"} {
 		if _, err := db.Exec(q); err == nil {
 			t.Fatalf("accepted %s", q)
 		}
 	}
-	if err := vibedb.WithTx(t.Context(), db, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error { _, err := tx.Exec("DELETE FROM users"); return err }); err == nil {
+	if err := driver.WithTx(t.Context(), db, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error { _, err := tx.Exec("DELETE FROM users"); return err }); err == nil {
 		t.Fatal("read-only write")
 	}
 	func() {
@@ -130,7 +135,7 @@ func TestMemory(t *testing.T) {
 				t.Fatal("panic swallowed")
 			}
 		}()
-		_ = vibedb.WithTx(t.Context(), db, nil, func(tx *sql.Tx) error {
+		_ = driver.WithTx(t.Context(), db, nil, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("DELETE FROM users"); err != nil {
 				t.Fatal(err)
 			}
@@ -151,7 +156,7 @@ func BenchmarkMemoryPoint(b *testing.B) {
 	for _, opener := range []struct {
 		name string
 		open func() *sql.DB
-	}{{"Root", vibedb.OpenMemory}, {"Driver", driver.OpenMemory}} {
+	}{{"Pool", driver.OpenMemory}} {
 		b.Run(opener.name, func(b *testing.B) {
 			db := opener.open()
 			defer db.Close()
@@ -179,7 +184,7 @@ func BenchmarkMemoryPoint(b *testing.B) {
 func memoryPoint(t testing.TB) func() {
 	t.Helper()
 	ctx := context.Background()
-	s := vibedb.NewMemorySession()
+	s := vibedb.OpenMemory()
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
@@ -232,7 +237,7 @@ func BenchmarkMemoryCursor(b *testing.B) {
 }
 
 func TestMemoryPointAndRollback(t *testing.T) {
-	db := vibedb.OpenMemory()
+	db := driver.OpenMemory()
 	defer db.Close()
 	for _, q := range []string{"CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", "INSERT INTO t (id,n) VALUES (1,10),(2,20)"} {
 		if _, err := db.Exec(q); err != nil {
@@ -278,7 +283,7 @@ func TestMemoryPointAndRollback(t *testing.T) {
 func TestOpenSession(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.vdb")
 	ctx := t.Context()
-	s, err := vibedb.OpenSession(ctx, path)
+	s, err := vibedb.OpenContext(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +297,7 @@ func TestOpenSession(t *testing.T) {
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := vibedb.Open(path)
+	db, err := driver.OpenPool(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +327,7 @@ func TestMemoryDriverReinsert(t *testing.T) {
 }
 
 func TestMemoryCancelFlagKeepsTransaction(t *testing.T) {
-	s := vibedb.NewMemorySession()
+	s := vibedb.OpenMemory()
 	defer s.Close()
 	ctx := t.Context()
 	if err := s.Begin(ctx, vibedb.TxOptions{}); err != nil {
@@ -338,7 +343,7 @@ func TestMemoryCancelFlagKeepsTransaction(t *testing.T) {
 
 func memoryConflict(b testing.TB) func() {
 	ctx := context.Background()
-	s := vibedb.NewMemorySession()
+	s := vibedb.OpenMemory()
 	b.Cleanup(func() { s.Close() })
 	if _, err := s.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
 		b.Fatal(err)
@@ -372,7 +377,7 @@ func BenchmarkMemoryConflict(b *testing.B) {
 }
 
 func TestMemoryPinnedRead(t *testing.T) {
-	s := vibedb.NewMemorySession()
+	s := vibedb.OpenMemory()
 	defer s.Close()
 	ctx := t.Context()
 	if _, err := s.Exec(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY)"); err != nil {
@@ -386,5 +391,131 @@ func TestMemoryPinnedRead(t *testing.T) {
 	}
 	if err := s.Rollback(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSessionTransactions(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			path := ":memory:"
+			if mode == "file" {
+				path = filepath.Join(t.TempDir(), "app.vdb")
+			}
+			db, err := vibedb.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx := t.Context()
+			if _, err = db.Exec(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY)"); err != nil {
+				t.Fatal(err)
+			}
+			add := func(tx *vibedb.Session) error { _, err := tx.Exec(ctx, "INSERT INTO t (id) VALUES (?)", 1); return err }
+			canceled, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if err = vibedb.WithTx(canceled, db, vibedb.TxOptions{}, func(tx *vibedb.Session) error {
+				if err := add(tx); err != nil {
+					return err
+				}
+				cancel()
+				return nil
+			}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled commit: %v", err)
+			}
+			func() {
+				defer func() {
+					if recover() != "stop" {
+						t.Error("expected panic")
+					}
+				}()
+				_ = vibedb.WithTx(ctx, db, vibedb.TxOptions{}, func(tx *vibedb.Session) error {
+					if err := add(tx); err != nil {
+						t.Fatal(err)
+					}
+					panic("stop")
+				})
+			}()
+			if err = vibedb.WithTx(ctx, db, vibedb.TxOptions{}, add); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 3; i++ {
+				cur, err := db.Query(ctx, "SELECT id FROM t WHERE id = ?", 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !cur.Next() {
+					t.Fatal("missing row")
+				}
+				if got, ok := cur.Cell(0).Int64(); !ok || got != 1 {
+					t.Fatal(got)
+				}
+				if err = cur.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkEmbeddedRead(b *testing.B) {
+	ctx := context.Background()
+	for _, mode := range []string{"memory", "file"} {
+		b.Run(mode, func(b *testing.B) {
+			path := ":memory:"
+			if mode == "file" {
+				path = filepath.Join(b.TempDir(), "app.vdb")
+			}
+			s, err := vibedb.Open(path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			for _, q := range []string{"CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)", "INSERT INTO scores (id,score) VALUES (1,42)"} {
+				if _, err = s.Exec(ctx, q); err != nil {
+					b.Fatal(err)
+				}
+			}
+			const q = "SELECT score FROM scores WHERE id = ?"
+			args := []any{int64(1)}
+			p, err := s.Prepare(ctx, q)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer p.Close()
+			for _, kind := range []string{"Prepared", "OneShot"} {
+				b.Run(kind, func(b *testing.B) {
+					var storage vibedb.Cursor
+					cur := &storage
+					if kind == "Prepared" {
+						if err := p.QueryInto(ctx, args, cur); err != nil {
+							b.Fatal(err)
+						}
+						if err := cur.Close(); err != nil {
+							b.Fatal(err)
+						}
+					}
+					b.ReportAllocs()
+					for b.Loop() {
+						if kind == "Prepared" {
+							err = p.QueryInto(ctx, args, cur)
+						} else {
+							cur, err = s.Query(ctx, q, args...)
+						}
+						if err != nil {
+							b.Fatal(err)
+						}
+						if !cur.Next() {
+							b.Fatal("no row")
+						}
+						if n, ok := cur.Cell(0).Int64(); !ok || n != 42 {
+							b.Fatal(n)
+						}
+						if err = cur.Close(); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
 	}
 }
