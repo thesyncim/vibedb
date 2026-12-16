@@ -341,9 +341,10 @@ func isJSONColumn(meta *tableMeta, colName string) bool {
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false
 	}
-	ptr := string(appendUpdateColumnPointer(nil, colName))
+	var scratch [128]byte
+	ptr := appendUpdateColumnPointer(scratch[:0], colName)
 	for i := range meta.Schema.Fields {
-		if meta.Schema.Fields[i].Path == ptr {
+		if meta.Schema.Fields[i].Path == string(ptr) {
 			st := meta.Schema.Fields[i].SQLType
 			return st == "JSON" || st == "JSONB"
 		}

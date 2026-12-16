@@ -715,7 +715,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				if uint64(len(insert.Rows)) > profile.MaxTransactionMutations {
 					return nil, true, ErrTransactionMutationLimit
 				}
-				encoder, encodeErr := sqldriver.PrepareFlatInsertEncoder(insert)
+				encoder, encodeErr := constraints.PrepareFlatInsertEncoder(insert)
 				if encodeErr != nil {
 					return nil, true, encodeErr
 				}

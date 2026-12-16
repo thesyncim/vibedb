@@ -11,11 +11,23 @@ import (
 // FlatInsertEncoder shares the local SQL runtime's canonical document encoder
 // with distributed mutation lowering. It borrows the validated INSERT AST.
 type FlatInsertEncoder struct {
+	meta     *tableMeta
 	insert   *sqlast.InsertStmt
 	ordinals []uint32
 	keyBytes uint64
 }
 
+// PrepareFlatInsertEncoder uses the target schema to interpret SQL literals
+// for declared JSON and JSONB columns.
+func (c *ClusterTableConstraints) PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (*FlatInsertEncoder, error) {
+	encoder, err := PrepareFlatInsertEncoder(insert)
+	if err == nil && c.HasJSONColumns() {
+		encoder.meta = c.meta
+	}
+	return encoder, err
+}
+
+// PrepareFlatInsertEncoder prepares an encoder without target column types.
 func PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (*FlatInsertEncoder, error) {
 	if insert == nil || len(insert.Columns) == 0 || insert.Source != nil {
 		return nil, errors.New("vibedb: expected flat INSERT VALUES")
@@ -33,10 +45,7 @@ func PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (*FlatInsertEncoder, er
 }
 
 func (e *FlatInsertEncoder) Encode(row *sqlast.InsertRow, args []any, maxBytes int) ([]byte, error) {
-	if e == nil || row == nil {
-		return nil, errors.New("vibedb: invalid flat INSERT encoder")
-	}
-	return encodeFlatInsertDocument(e.ordinals, e.keyBytes, e.insert, row, args, maxBytes)
+	return e.EncodeInto(nil, row, args, maxBytes)
 }
 
 // EncodeInto appends the canonical flat INSERT JSON document for row onto dst
@@ -46,5 +55,5 @@ func (e *FlatInsertEncoder) EncodeInto(dst []byte, row *sqlast.InsertRow, args [
 	if e == nil || row == nil {
 		return dst, errors.New("vibedb: invalid flat INSERT encoder")
 	}
-	return encodeFlatInsertDocumentInto(dst, e.ordinals, e.keyBytes, e.insert, row, args, maxBytes, false)
+	return encodeFlatInsertDocumentInto(dst, e.ordinals, e.keyBytes, e.insert, row, args, maxBytes, false, e.meta)
 }

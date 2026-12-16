@@ -357,6 +357,38 @@ func run() (err error) {
 - Close the catalog before copying `counters.vdb`, `counters.vdb.lock` and
   `counters.vdb.tables/` together.
 
+## Bun ORM
+
+Run the [uptrace/bun example](../../integration/pgclient/cmd/bun-example/main.go)
+from the repository root. It creates a table in memory, inserts a book and reads
+it back by the ID returned by the insert.
+
+```sh
+cd integration/pgclient
+go run ./cmd/bun-example
+```
+
+Use Bun's PostgreSQL dialect with a `database/sql` pool. Start with
+`bun.NewDB(driver.OpenMemory(), pgdialect.New())`. For a local file, pass the
+pool returned by `driver.OpenPool(path)`. For a cluster, use the
+[pgdriver connector](pgwire.md#bun-connections). Close the Bun database when
+finished. It owns the pool.
+
+Bun formats `?` placeholders in model queries. For repeated parameterized SQL,
+use `db.DB.PrepareContext(ctx, "SELECT title FROM books WHERE id = $1")` on the
+underlying pool. Close the statement after its last use. The
+[integration tests](../../integration/pgclient/orm_bun_test.go) cover model
+queries, transactions, upserts, prepared reads, joined relations and soft deletes.
+
+Bun writes a nil map to a `JSONB` field as the SQL string literal `'null'`.
+VibeDB treats this as JSON null in declared `JSON` and `JSONB` columns.
+It matches `IS NULL` and fails `NOT NULL`. A `TEXT` field keeps the string
+`null`. A typed string parameter or a string in a whole document also keeps
+its string value.
+
+Bun and `database/sql` allocate per query. Run `go test -run '^$' -bench BunLookup -benchmem`
+in `integration/pgclient` to measure both paths.
+
 ## Whole documents, upserts, and null vs missing
 
 `"$doc"` addresses the entire JSON document:

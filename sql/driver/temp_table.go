@@ -2604,7 +2604,7 @@ func (c *conn) execInsertTemp(
 				}
 			} else if len(row.Exprs) > 0 {
 				doc, err = encodeFlatInsertDocumentWithExprs(
-					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv,
+					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv, tbl.meta,
 				)
 			} else {
 				var buf []byte
@@ -2613,7 +2613,7 @@ func (c *conn) execInsertTemp(
 				}
 				doc, err = encodeFlatInsertDocumentInto(
 					buf, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
-					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated,
+					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated, tbl.meta,
 				)
 				if len(tree.Rows) == 1 && cap(doc) <= maxRetainedFlatInsertBuf {
 					c.flatInsertBuf = doc[:0]
