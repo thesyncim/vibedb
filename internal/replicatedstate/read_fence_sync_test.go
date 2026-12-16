@@ -10,7 +10,7 @@ import (
 
 func readFenceMachineSyncs(f normalBatchFixture) uint64 {
 	total := uint64(0)
-	for _, c := range []*durable.Collection{f.system.Collection, f.user.Collection} {
+	for _, c := range []*durable.Table{f.system.Table, f.user.Table} {
 		s := c.Stats()
 		total += s.DeviceDataBarrierSyncs + s.DeviceRootSyncs +
 			s.MaterializationBarrierSyncs + s.MaterializationRootSyncs +
@@ -64,7 +64,7 @@ func readFenceMachineCheckpoints(f normalBatchFixture) uint64 {
 
 // TestReplicatedApplySessionPrefixChecksDoNotSync applies session opens, each
 // of which runs the apply-time session-slot prefix check over the live system
-// collection and a completion lookup, on journal-backed and WAL-backed groups.
+// table and a completion lookup, on journal-backed and WAL-backed groups.
 // Neither may sync unless the group itself checkpointed during that apply
 // (cadence, pressure, or structural certification); the per-apply counts are
 // reported.

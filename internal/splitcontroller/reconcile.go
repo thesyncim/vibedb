@@ -355,14 +355,14 @@ func newPlan(
 			target.WAL.Shard != string(descriptor.Shard) ||
 			target.WAL.AllocationGeneration != uint64(descriptor.AllocationGeneration) ||
 			target.SQL.LogID == ([16]byte{}) ||
-			target.SQL.UserTable != partitioner.CollectionName() {
+			target.SQL.UserTable != partitioner.TableName() {
 			return nil, ErrInvalidPlan
 		}
 		planned, bindingErr := raftmember.BindingForNewWAL(
 			target.WAL, target.TopologyRecoveryEpoch, target.Authority,
 		)
 		if bindingErr != nil || planned != target.SQL.Binding ||
-			!validPreparedChildReplicas(descriptor, partitioner.CollectionName(), target) ||
+			!validPreparedChildReplicas(descriptor, partitioner.TableName(), target) ||
 			target.Authority.OwnershipEpoch != uint64(descriptor.OwnershipEpoch) ||
 			target.Authority.RoutingVersion != uint64(split.Manifest().Version()) ||
 			target.Authority.RouteGeneration != plan.next {
@@ -434,7 +434,7 @@ func newPlan(
 		}
 		for index := range relationTemplate {
 			relation := relationTemplate[index]
-			if relation.Relation != uint16(index+1) || !plan.validRelationCollection(index, relation) {
+			if relation.Relation != uint16(index+1) || !plan.validRelationTable(index, relation) {
 				return nil, ErrInvalidPlan
 			}
 			if index == 0 && relation.Kind != sqldriver.ReplicatedShardRelationJSON ||

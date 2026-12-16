@@ -1029,13 +1029,13 @@ func TestSimpleQueryExplainAndAnalyzeReturnOnePlanRow(t *testing.T) {
 		{
 			name: "explain",
 			sql:  `EXPLAIN SELECT name FROM users WHERE tier = 'pro'`,
-			want: []string{`"node":"scan"`, `"collection":"users"`},
+			want: []string{`"node":"scan"`, `"table":"users"`},
 		},
 		{
 			name: "explain analyze",
 			sql: `EXPLAIN ANALYZE SELECT name FROM users ` +
 				`WHERE tier = 'pro' ORDER BY name LIMIT 2`,
-			want: []string{`"node":"scan"`, `"collection":"users"`, `"analyze":{`},
+			want: []string{`"node":"scan"`, `"table":"users"`, `"analyze":{`},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1357,7 +1357,7 @@ func TestTheFixedSelectShimAnswersAHandshake(t *testing.T) {
 		}
 	}
 	// A SELECT with a FROM is not the shim's. It reaches scalar lowering and
-	// therefore has the collection's cardinality, not the shim's singleton
+	// therefore has the table's cardinality, not the shim's singleton
 	// handshake result.
 	if _, recognized, err := (shimFunctions{}).parseFixedSelect(`SELECT 1 FROM users`); err != nil || recognized {
 		t.Fatalf("fixed SELECT routing = recognized %v, error %v", recognized, err)

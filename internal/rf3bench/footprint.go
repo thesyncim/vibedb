@@ -40,7 +40,7 @@ type DiskFootprintSample struct {
 
 // MeasureClusterDiskFootprint walks each storage root (directory or regular
 // file) without following symlinks and categorizes exact on-disk bytes across
-// .vjc collections, .rjournal redo logs, Raft WAL segments, checkpoints, and
+// .vjc tables, .rjournal redo logs, Raft WAL segments, checkpoints, and
 // snapshots. Transient ENOENT races from live compaction/GC are skipped cleanly.
 func MeasureClusterDiskFootprint(roots ...string) (DiskFootprintSample, error) {
 	if len(roots) == 0 {

@@ -35,7 +35,7 @@ import (
 const (
 	// ReplicatedApplyFormat is the current catalog-owned hidden apply-store
 	// profile. It is deliberately separate from the public SQL table catalog:
-	// the hidden collection is a state-machine target, never a SQL relation.
+	// the hidden table is a state-machine target, never a SQL relation.
 	ReplicatedApplyFormat uint16 = 0
 
 	// ReplicatedPlacementProfileFormat is the current exact key-to-shard
@@ -82,7 +82,7 @@ func (p ReplicatedPlacementProfile) Clone() ReplicatedPlacementProfile {
 	return p
 }
 
-// ReplicatedApplyOptions fixes the bounded hidden state and cross-collection
+// ReplicatedApplyOptions fixes the bounded hidden state and cross-table
 // transaction profile. Every dimension is required and is persisted exactly;
 // this non-serving slice performs no zero-to-default substitution.
 type ReplicatedApplyOptions struct {
@@ -197,7 +197,7 @@ type ReplicatedApplyCapacityProfile struct {
 
 // ReplicatedApply is the opaque, singleton trusted apply claim over one bound
 // SQL root. Its implementation deliberately does not expose the underlying
-// durable collections, transaction log, or replicated-state Machine.
+// durable tables, transaction log, or replicated-state Machine.
 type replicatedApplyAttemptState uint8
 
 const (
@@ -291,7 +291,7 @@ type replicatedApplyMeta struct {
 	CaptureLimits                    ReplicatedShardStoreLimits
 	MaxSessions                      uint64
 	RetryWindow                      uint16
-	TxnMaxCollections                int
+	TxnMaxTables                     int
 	TxnMaxDocuments                  int
 	TxnMaxBytes                      int64
 	Placement                        ReplicatedPlacementProfile
@@ -313,7 +313,7 @@ func (m replicatedApplyMeta) equal(other replicatedApplyMeta) bool {
 		m.CaptureLimits == other.CaptureLimits &&
 		m.MaxSessions == other.MaxSessions &&
 		m.RetryWindow == other.RetryWindow &&
-		m.TxnMaxCollections == other.TxnMaxCollections &&
+		m.TxnMaxTables == other.TxnMaxTables &&
 		m.TxnMaxDocuments == other.TxnMaxDocuments &&
 		m.TxnMaxBytes == other.TxnMaxBytes &&
 		m.Placement.Equal(other.Placement) &&
@@ -495,9 +495,9 @@ func replicatedApplySystemLimits(retryWindow uint16) ReplicatedShardStoreLimits 
 }
 
 func replicatedApplySystemLimitsForLedger(retryWindow uint16, ledger bool, transactionDocuments ...int) ReplicatedShardStoreLimits {
-	required, ok := replicatedstate.RequiredSystemCollectionLimits(retryWindow, ledger)
+	required, ok := replicatedstate.RequiredSystemTableLimits(retryWindow, ledger)
 	if len(transactionDocuments) == 1 {
-		required, ok = replicatedstate.RequiredTransactionSystemCollectionLimits(retryWindow, ledger, transactionDocuments[0])
+		required, ok = replicatedstate.RequiredTransactionSystemTableLimits(retryWindow, ledger, transactionDocuments[0])
 	} else if len(transactionDocuments) != 0 {
 		return ReplicatedShardStoreLimits{}
 	}
@@ -520,10 +520,10 @@ func replicatedApplyTransactionSystemLimits(
 	}
 	// The system participant stores one intent per distinct relation key,
 	// one packed row per relation, two controls, a coordinator payload, an
-	// initial manifest pack, and state. Do not reserve unrelated collections'
-	// transaction slots in every hidden collection.
+	// initial manifest pack, and state. Do not reserve unrelated tables'
+	// transaction slots in every hidden table.
 	documents += int(identity.RelationCount) + distributedtxn.MaxManifestSegmentsPerCommand + 4
-	minimum, ok := replicatedstate.RequiredSystemCollectionLimits(retryWindow, ledger)
+	minimum, ok := replicatedstate.RequiredSystemTableLimits(retryWindow, ledger)
 	if !ok {
 		return ReplicatedShardStoreLimits{}
 	}
@@ -554,7 +554,7 @@ func replicatedApplyDurableOptions(limits ReplicatedShardStoreLimits) durable.Op
 	return options
 }
 
-// replicatedCaptureLimits sizes the hidden split-capture collection for the
+// replicatedCaptureLimits sizes the hidden split-capture table for the
 // worst-case record of any relation set a replicated shard store can carry.
 // The limits are frozen in the apply identity at first activation, a schema
 // successor may add global-index relations, and a multi-relation split
@@ -663,8 +663,8 @@ func replicatedApplyTransactionByteFloor(
 	return relationBytes + systemBytes + int64(capture.MaxBatchBytes), nil
 }
 
-func validateReplicatedApplyCollection(
-	collection *durable.Collection,
+func validateReplicatedApplyTable(
+	collection *durable.Table,
 	limits ReplicatedShardStoreLimits,
 	sidecars ReplicatedApplySidecarProfile,
 ) error {
@@ -676,13 +676,13 @@ func validateReplicatedApplyCollection(
 		collection.MaxBatchDocuments() != limits.MaxBatchDocuments ||
 		collection.MaxBatchBytes() != limits.MaxBatchBytes ||
 		collection.SealedRecoveryJournalBytes() != sidecars.SystemRecoveryJournalBytes {
-		return fmt.Errorf("%w: hidden collection profile", ErrReplicatedApplyMismatch)
+		return fmt.Errorf("%w: hidden table profile", ErrReplicatedApplyMismatch)
 	}
 	return nil
 }
 
 // OpenReplicatedApply creates or acquires the sole trusted apply claim over an
-// exactly bound root. First activation requires an empty user collection and
+// exactly bound root. First activation requires an empty user table and
 // publishes the hidden system target before its catalog descriptor. The
 // returned identity must be retained for exact restart. If catalog publication
 // is indeterminate, the identity is returned with the error and no claim; an
@@ -776,7 +776,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	t := core.tables[expected.UserTable]
 	if t == nil || t.collection == nil {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
-			"%w: replicated user collection is unavailable", ErrReplicatedApplyMismatch,
+			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
 		)
 	}
 	if core.catalog.ReplicatedApply == nil {
@@ -795,9 +795,9 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyCollection == nil {
+	if core.replicatedApplyTable == nil {
 		return nil, identity, fmt.Errorf(
-			"%w: hidden collection is not open", ErrReplicatedApplyMismatch,
+			"%w: hidden table is not open", ErrReplicatedApplyMismatch,
 		)
 	}
 	groupMembers, err := replicatedApplyCheckpointMembers(expected, core)
@@ -847,10 +847,10 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	machineOptions.SchemaImageAudit = audit
 	machine, err := replicatedstate.OpenBundle(
 		initialBinding, bootstrap,
-		replicatedstate.CollectionTarget{
-			Collection: core.replicatedApplyCollection,
+		replicatedstate.TableTarget{
+			Table:      core.replicatedApplyTable,
 			Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits:     replicatedStateCollectionLimits(identity.SystemLimits),
+			Limits:     replicatedStateTableLimits(identity.SystemLimits),
 		},
 		relations,
 		core.txnLog,
@@ -875,7 +875,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 // exact-index manifest consumed by replicatedstate.Open. No name or pointer is
 // resolved while applying a command: Open canonicalizes these definitions,
 // authenticates them in the schema-generation contract, and binds them to the
-// already-open collection handle.
+// already-open table handle.
 func replicatedApplyLocalIndexes(t *table) []store.IndexDefinition {
 	if t == nil || t.meta == nil || t.meta.Columnar || len(t.meta.Indexes) == 0 {
 		return nil
@@ -901,7 +901,7 @@ func replicatedApplyRelations(
 	apply ReplicatedApplyIdentity,
 	database *database,
 	claim *ReplicatedApply,
-) ([]replicatedstate.RelationCollection, error) {
+) ([]replicatedstate.RelationTable, error) {
 	baseTable := database.tables[base.UserTable]
 	if baseTable == nil || baseTable.collection == nil {
 		return nil, ErrReplicatedApplyMismatch
@@ -919,7 +919,7 @@ func replicatedApplyRelations(
 			)
 		}
 		spec := &result[ordinal]
-		spec.Target.Collection = table.collection
+		spec.Target.Table = table.collection
 		switch relation.Kind {
 		case ReplicatedShardRelationJSON:
 			spec.Target.Validator = newReplicatedSQLMutationValidator(base, baseTable, apply.Placement)
@@ -942,19 +942,19 @@ func replicatedApplyRelations(
 func replicatedApplyCheckpointMembers(
 	base ReplicatedShardStoreIdentity,
 	database *database,
-) ([]durable.NamedCollection, error) {
-	if database == nil || database.replicatedApplyCollection == nil ||
+) ([]durable.NamedTable, error) {
+	if database == nil || database.replicatedApplyTable == nil ||
 		base.RelationCount == 0 ||
 		len(base.Relations) != int(base.RelationCount) {
 		return nil, ErrReplicatedApplyMismatch
 	}
 	capacity := int(base.RelationCount) + 1
-	if database.replicatedCaptureCollection != nil {
+	if database.replicatedCaptureTable != nil {
 		capacity++
 	}
-	members := make([]durable.NamedCollection, 0, capacity)
-	members = append(members, durable.NamedCollection{
-		Name: replicatedstate.SystemCollectionName, Collection: database.replicatedApplyCollection,
+	members := make([]durable.NamedTable, 0, capacity)
+	members = append(members, durable.NamedTable{
+		Name: replicatedstate.SystemTableName, Table: database.replicatedApplyTable,
 	})
 	for ordinal := range base.Relations {
 		relation := base.Relations[ordinal]
@@ -964,14 +964,14 @@ func replicatedApplyCheckpointMembers(
 				"%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table,
 			)
 		}
-		members = append(members, durable.NamedCollection{
-			Name: relation.Table, Collection: table.collection,
+		members = append(members, durable.NamedTable{
+			Name: relation.Table, Table: table.collection,
 		})
 	}
-	if database.replicatedCaptureCollection != nil {
-		members = append(members, durable.NamedCollection{
-			Name:       replicatedstate.TransitionCaptureCollectionName,
-			Collection: database.replicatedCaptureCollection,
+	if database.replicatedCaptureTable != nil {
+		members = append(members, durable.NamedTable{
+			Name:  replicatedstate.TransitionCaptureTableName,
+			Table: database.replicatedCaptureTable,
 		})
 	}
 	return members, nil
@@ -1095,7 +1095,7 @@ func (v replicatedGlobalIndexMutationValidator) GlobalIndexPlacementRange() dist
 // prepareReplicatedApplyStorageLocked makes the hidden target and its
 // descriptor durable, or validates the exact already-published target.
 // The caller owns database.mu and is responsible for deciding whether a
-// non-empty user collection is legal before calling this common publication
+// non-empty user table is legal before calling this common publication
 // boundary.
 func (d *database) prepareReplicatedApplyStorageLocked(
 	expected ReplicatedShardStoreIdentity,
@@ -1107,9 +1107,9 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 			return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 		}
 		identity := d.catalog.ReplicatedApply.identity()
-		if d.replicatedApplyCollection == nil {
+		if d.replicatedApplyTable == nil {
 			return identity, fmt.Errorf(
-				"%w: hidden collection is not open", ErrReplicatedApplyMismatch,
+				"%w: hidden table is not open", ErrReplicatedApplyMismatch,
 			)
 		}
 		return identity, nil
@@ -1119,17 +1119,17 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	// candidate because detaching it from the transaction log could not yet
 	// complete. Retry ownership discharge and cleanup before allocating a new
 	// identity; never overwrite the only pointers to a still-registered store.
-	if d.replicatedApplyCollection != nil || d.replicatedApplyFile != nil ||
-		d.replicatedCaptureCollection != nil || d.replicatedCaptureFile != nil {
-		if d.replicatedApplyCollection == nil || d.replicatedApplyFile == nil ||
-			(d.replicatedCaptureCollection != nil) != (d.replicatedCaptureFile != nil) {
+	if d.replicatedApplyTable != nil || d.replicatedApplyFile != nil ||
+		d.replicatedCaptureTable != nil || d.replicatedCaptureFile != nil {
+		if d.replicatedApplyTable == nil || d.replicatedApplyFile == nil ||
+			(d.replicatedCaptureTable != nil) != (d.replicatedCaptureFile != nil) {
 			return ReplicatedApplyIdentity{}, errors.New(
 				"vibedb: incomplete unpublished replicated apply ownership",
 			)
 		}
-		detachErr := d.detachReplicatedApplyCollection(d.replicatedApplyCollection)
-		if d.replicatedCaptureCollection != nil {
-			detachErr = errors.Join(detachErr, d.detachReplicatedApplyCollection(d.replicatedCaptureCollection))
+		detachErr := d.detachReplicatedApplyTable(d.replicatedApplyTable)
+		if d.replicatedCaptureTable != nil {
+			detachErr = errors.Join(detachErr, d.detachReplicatedApplyTable(d.replicatedCaptureTable))
 		}
 		if detachErr != nil {
 			return ReplicatedApplyIdentity{}, fmt.Errorf(
@@ -1138,17 +1138,17 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 		}
 		path := d.replicatedApplyFile.Name()
 		cleanupErr := d.discardUnpublishedStorageLocked(
-			d.replicatedApplyCollection, d.replicatedApplyFile, path,
+			d.replicatedApplyTable, d.replicatedApplyFile, path,
 		)
-		if d.replicatedCaptureCollection != nil {
+		if d.replicatedCaptureTable != nil {
 			capturePath := d.replicatedCaptureFile.Name()
 			cleanupErr = errors.Join(cleanupErr, d.discardUnpublishedStorageLocked(
-				d.replicatedCaptureCollection, d.replicatedCaptureFile, capturePath,
+				d.replicatedCaptureTable, d.replicatedCaptureFile, capturePath,
 			))
 		}
-		d.replicatedApplyCollection = nil
+		d.replicatedApplyTable = nil
 		d.replicatedApplyFile = nil
-		d.replicatedCaptureCollection = nil
+		d.replicatedCaptureTable = nil
 		d.replicatedCaptureFile = nil
 		if cleanupErr != nil {
 			return ReplicatedApplyIdentity{}, fmt.Errorf(
@@ -1207,9 +1207,9 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	}
 	d.catalogWritePending = previousPending
 	path := d.replicatedApplyPath(&stored)
-	detachErr := d.detachReplicatedApplyCollection(d.replicatedApplyCollection)
-	if d.replicatedCaptureCollection != nil {
-		detachErr = errors.Join(detachErr, d.detachReplicatedApplyCollection(d.replicatedCaptureCollection))
+	detachErr := d.detachReplicatedApplyTable(d.replicatedApplyTable)
+	if d.replicatedCaptureTable != nil {
+		detachErr = errors.Join(detachErr, d.detachReplicatedApplyTable(d.replicatedCaptureTable))
 	}
 	if detachErr != nil {
 		// Keep the unpublished candidate owned by the database. Closing or
@@ -1223,17 +1223,17 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 		)
 	}
 	cleanupErr := d.discardUnpublishedStorageLocked(
-		d.replicatedApplyCollection, d.replicatedApplyFile, path,
+		d.replicatedApplyTable, d.replicatedApplyFile, path,
 	)
-	if d.replicatedCaptureCollection != nil {
+	if d.replicatedCaptureTable != nil {
 		capturePath := d.replicatedCapturePath(&stored)
 		cleanupErr = errors.Join(cleanupErr, d.discardUnpublishedStorageLocked(
-			d.replicatedCaptureCollection, d.replicatedCaptureFile, capturePath,
+			d.replicatedCaptureTable, d.replicatedCaptureFile, capturePath,
 		))
 	}
-	d.replicatedApplyCollection = nil
+	d.replicatedApplyTable = nil
 	d.replicatedApplyFile = nil
-	d.replicatedCaptureCollection = nil
+	d.replicatedCaptureTable = nil
 	d.replicatedCaptureFile = nil
 	return ReplicatedApplyIdentity{}, errors.Join(publicationErr, cleanupErr)
 }
@@ -1289,32 +1289,32 @@ func (d *database) createReplicatedApplyStorageLocked(
 			"vibedb: publish replicated apply storage: %w", err,
 		)
 	}
-	if err := validateReplicatedApplyCollection(
+	if err := validateReplicatedApplyTable(
 		collection, meta.SystemLimits, meta.Sidecars,
 	); err != nil {
 		return ReplicatedApplyIdentity{}, errors.Join(err,
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
-	if err = d.adoptReplicatedApplyCollection(collection); err != nil {
+	if err = d.adoptReplicatedApplyTable(collection); err != nil {
 		return ReplicatedApplyIdentity{}, errors.Join(err,
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
 	d.replicatedApplyFile = file
-	d.replicatedApplyCollection = collection
+	d.replicatedApplyTable = collection
 	return meta.identity(), nil
 }
 
 // ensureReplicatedCaptureStorageLocked lazily creates, publishes, and attaches
-// the hidden split/schema capture collection on first capture activation or
+// the hidden split/schema capture table on first capture activation or
 // non-empty capture snapshot receive. Shards that never split or run online
 // schema capture avoid allocating capture files, FDs, goroutines, and cache
 // budget altogether. Caller holds d.mu.Lock().
-func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Collection, error) {
+func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Table, error) {
 	if d == nil || d.closed {
 		return nil, ErrDatabaseClosed
 	}
-	if d.replicatedCaptureCollection != nil {
-		return d.replicatedCaptureCollection, nil
+	if d.replicatedCaptureTable != nil {
+		return d.replicatedCaptureTable, nil
 	}
 	meta := d.catalog.ReplicatedApply
 	if meta == nil || d.txnLog == nil {
@@ -1334,7 +1334,7 @@ func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Collection, 
 	capturePath := d.replicatedCapturePath(meta)
 	if d.checkpointGroup != nil {
 		captureFile, capture, err := d.checkpointGroup.CreateAndAddMember(
-			replicatedstate.TransitionCaptureCollectionName,
+			replicatedstate.TransitionCaptureTableName,
 			capturePath,
 			opts,
 		)
@@ -1342,7 +1342,7 @@ func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Collection, 
 			return nil, fmt.Errorf("vibedb: create replicated capture storage: %w", err)
 		}
 		d.replicatedCaptureFile = captureFile
-		d.replicatedCaptureCollection = capture
+		d.replicatedCaptureTable = capture
 		return capture, nil
 	}
 	captureFile, err := createPublishableTableTemp(
@@ -1363,27 +1363,27 @@ func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Collection, 
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: publish replicated capture storage: %w", err)
 	}
-	if err := d.adoptReplicatedApplyCollection(capture); err != nil {
+	if err := d.adoptReplicatedApplyTable(capture); err != nil {
 		return nil, errors.Join(err,
 			d.discardUnpublishedStorageLocked(capture, captureFile, capturePath))
 	}
 	d.replicatedCaptureFile = captureFile
-	d.replicatedCaptureCollection = capture
+	d.replicatedCaptureTable = capture
 	return capture, nil
 }
 
-func (d *database) adoptReplicatedApplyCollection(collection *durable.Collection) error {
-	if d != nil && d.adoptCollection != nil {
-		return d.adoptCollection(collection)
+func (d *database) adoptReplicatedApplyTable(collection *durable.Table) error {
+	if d != nil && d.adoptTable != nil {
+		return d.adoptTable(collection)
 	}
-	return d.txnLog.AdoptCollection(collection)
+	return d.txnLog.AdoptTable(collection)
 }
 
-func (d *database) detachReplicatedApplyCollection(collection *durable.Collection) error {
-	if d != nil && d.detachCollection != nil {
-		return d.detachCollection(collection)
+func (d *database) detachReplicatedApplyTable(collection *durable.Table) error {
+	if d != nil && d.detachTable != nil {
+		return d.detachTable(collection)
 	}
-	return d.txnLog.DetachCollection(collection)
+	return d.txnLog.DetachTable(collection)
 }
 
 func replicatedStateBindingAt(
@@ -1409,8 +1409,8 @@ func replicatedStateBindingAt(
 	}
 }
 
-func replicatedStateCollectionLimits(limits ReplicatedShardStoreLimits) replicatedstate.CollectionLimits {
-	return replicatedstate.CollectionLimits{
+func replicatedStateTableLimits(limits ReplicatedShardStoreLimits) replicatedstate.TableLimits {
+	return replicatedstate.TableLimits{
 		MaxKeyBytes:          limits.MaxKeyBytes,
 		MaxDocumentBytes:     limits.MaxDocumentBytes,
 		MaxDistinctMutations: limits.MaxBatchDocuments,
@@ -1442,7 +1442,7 @@ type replicatedSQLPlacementValidator struct {
 	target distribution.KeyRange
 }
 
-func (v *replicatedSQLMutationValidator) ValidateCollectionSchema(schema *store.Schema) bool {
+func (v *replicatedSQLMutationValidator) ValidateTableSchema(schema *store.Schema) bool {
 	return v.schema != nil && schema != nil &&
 		replicatedSchemaDigest(schemaMetaFrom(v.schema)) == replicatedSchemaDigest(schemaMetaFrom(schema))
 }
@@ -1700,7 +1700,7 @@ func (a *ReplicatedApply) observeMutationAttempt(
 	// The core invokes this only while the wrapper still holds database.mu.
 	// A generation move proves publication; a sticky persistence failure makes
 	// the in-process outcome uncertain. A checkpoint-group decision failure can
-	// report the same uncertainty without changing either collection signal, so
+	// report the same uncertainty without changing either table signal, so
 	// its explicit outcome-unknown classification also advances conservatively.
 	if a.attemptState == replicatedAttemptIdle ||
 		(a.table.collection.Generation() == a.attemptGeneration &&
@@ -1940,19 +1940,19 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 		}
 		return active, nil
 	}
-	captureCollection, err := a.database.ensureReplicatedCaptureStorageLocked()
+	captureTable, err := a.database.ensureReplicatedCaptureStorageLocked()
 	if err != nil {
 		return nil, err
 	}
 	if err := a.machine.AttachTransitionCaptureTarget(replicatedstate.TransitionCaptureTarget{
-		Name:       replicatedstate.TransitionCaptureCollectionName,
-		Collection: captureCollection,
+		Name:  replicatedstate.TransitionCaptureTableName,
+		Table: captureTable,
 	}); err != nil {
 		return nil, err
 	}
 	capture, err := rangesplit.NewSourceCapture(
-		partitioner, replicatedstate.TransitionCaptureCollectionName,
-		captureCollection,
+		partitioner, replicatedstate.TransitionCaptureTableName,
+		captureTable,
 	)
 	if err != nil {
 		return nil, err
@@ -2112,7 +2112,7 @@ func (a *ReplicatedApply) TransactionRecoveryReadInto(
 
 // RequestLedgerReadInto forwards one full-key hidden request-ledger read under
 // the same live apply/activation fence as transaction recovery. The result
-// aliases dst and never exposes the private system collection or relation ID.
+// aliases dst and never exposes the private system table or relation ID.
 func (a *ReplicatedApply) RequestLedgerReadInto(
 	request replicatedstate.RequestLedgerReadRequest,
 	dst []byte,
@@ -2206,7 +2206,7 @@ func (a *ReplicatedApply) DataReadCutAsOfInto(
 
 // SnapshotArtifactCut captures one coherent, read-only system/relation/capture
 // cut for streaming snapshot export. The returned handle owns every durable
-// collection snapshot until Close; it carries no SQL session or serving authority.
+// table snapshot until Close; it carries no SQL session or serving authority.
 func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, error) {
 	if a == nil || a.database == nil {
 		return nil, ErrReplicatedApplyClosed
@@ -2298,10 +2298,10 @@ func (a *ReplicatedApply) RangeSplitCaptureCount() (uint64, error) {
 	if err := a.checkLocked(); err != nil {
 		return 0, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
-	if a.database.replicatedCaptureCollection == nil {
+	if a.database.replicatedCaptureTable == nil {
 		return 0, nil
 	}
-	return a.database.replicatedCaptureCollection.Len(), nil
+	return a.database.replicatedCaptureTable.Len(), nil
 }
 
 // ActiveRangeSplitCapture returns the currently attached split capture when it
@@ -2333,7 +2333,7 @@ func (a *ReplicatedApply) ActiveRangeSplitCapture(
 }
 
 // ReclaimRetiredSplitCapture removes one bounded batch of records from the
-// retired split capture collection once CommandSplitCaptureRetire has detached
+// retired split capture table once CommandSplitCaptureRetire has detached
 // the capture and the shard's ownership epoch has advanced past
 // sourceOwnershipEpoch. Apply drains the same backlog one batch per entry.
 func (a *ReplicatedApply) ReclaimRetiredSplitCapture(
@@ -2368,11 +2368,11 @@ func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(
 	if err := a.checkLocked(); err != nil {
 		return [32]byte{}, false, err
 	}
-	if a.database.replicatedCaptureCollection == nil {
+	if a.database.replicatedCaptureTable == nil {
 		return [32]byte{}, false, nil
 	}
 	var zero [8]byte
-	raw, found, err := a.database.replicatedCaptureCollection.AppendRaw(nil, zero[:])
+	raw, found, err := a.database.replicatedCaptureTable.AppendRaw(nil, zero[:])
 	if err != nil || !found {
 		return [32]byte{}, false, err
 	}
@@ -2776,7 +2776,7 @@ func (a *ReplicatedApply) DurabilityStats() (durable.CheckpointGroupStats, error
 // for a serving replicated bundle. Relations are dense in authenticated
 // relation-ID order. The hidden system and split-capture targets are
 // reported separately so benchmark tooling can account for every physical
-// byte without acquiring a collection or database capability.
+// byte without acquiring a table or database capability.
 type ReplicatedApplyResourceStats struct {
 	Publication   raftmodel.Publication
 	System        durable.Stats
@@ -2785,9 +2785,9 @@ type ReplicatedApplyResourceStats struct {
 	RelationCount uint16
 }
 
-// ResourceStats returns exact collection I/O and space counters without
+// ResourceStats returns exact table I/O and space counters without
 // exposing storage handles. The database catalog lock keeps the relation
-// manifest and collection pointers on one coherent cut.
+// manifest and table pointers on one coherent cut.
 func (a *ReplicatedApply) ResourceStats() (ReplicatedApplyResourceStats, error) {
 	if a == nil || a.database == nil {
 		return ReplicatedApplyResourceStats{}, ErrReplicatedApplyClosed
@@ -2800,16 +2800,16 @@ func (a *ReplicatedApply) ResourceStats() (ReplicatedApplyResourceStats, error) 
 	identity := a.database.catalog.ReplicatedShardStore
 	if identity == nil || identity.RelationCount == 0 ||
 		identity.RelationCount > uint16(len((ReplicatedApplyResourceStats{}).Relations)) ||
-		a.database.replicatedApplyCollection == nil {
+		a.database.replicatedApplyTable == nil {
 		return ReplicatedApplyResourceStats{}, ErrReplicatedApplyMismatch
 	}
 	var captureStats durable.Stats
-	if a.database.replicatedCaptureCollection != nil {
-		captureStats = a.database.replicatedCaptureCollection.Stats()
+	if a.database.replicatedCaptureTable != nil {
+		captureStats = a.database.replicatedCaptureTable.Stats()
 	}
 	result := ReplicatedApplyResourceStats{
 		Publication:   a.machine.Published(),
-		System:        a.database.replicatedApplyCollection.Stats(),
+		System:        a.database.replicatedApplyTable.Stats(),
 		Capture:       captureStats,
 		RelationCount: identity.RelationCount,
 	}
@@ -2909,7 +2909,7 @@ func newReplicatedApplyMeta(
 		CaptureLimits:                    captureLimits,
 		MaxSessions:                      options.MaxSessions,
 		RetryWindow:                      options.RetryWindow,
-		TxnMaxCollections:                options.TxnLimits.MaxCollections,
+		TxnMaxTables:                     options.TxnLimits.MaxTables,
 		TxnMaxDocuments:                  options.TxnLimits.MaxDocuments,
 		TxnMaxBytes:                      options.TxnLimits.MaxBytes,
 		Placement:                        ownedReplicatedPlacementProfile(options.Placement),
@@ -2926,10 +2926,10 @@ func validateReplicatedApplyOptions(
 	identity ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
 ) error {
-	if identity.UserTable == replicatedstate.SystemCollectionName ||
-		identity.UserTable == replicatedstate.TransitionCaptureCollectionName {
+	if identity.UserTable == replicatedstate.SystemTableName ||
+		identity.UserTable == replicatedstate.TransitionCaptureTableName {
 		return fmt.Errorf(
-			"%w: user table uses the reserved system collection name",
+			"%w: user table uses the reserved system table name",
 			ErrReplicatedApplyMismatch,
 		)
 	}
@@ -2951,7 +2951,7 @@ func validateReplicatedApplyOptions(
 		options.MaxSessions > replicatedstate.MaxRetainedSessions ||
 		options.RetryWindow == 0 ||
 		options.RetryWindow > replicatedstate.MaxSessionRetryWindow ||
-		options.TxnLimits.MaxCollections < relationCount+2 ||
+		options.TxnLimits.MaxTables < relationCount+2 ||
 		options.TxnLimits.MaxDocuments < maxTxnDocuments ||
 		options.TxnLimits.MaxBytes <= 0 {
 		return fmt.Errorf("%w: invalid transaction or retention limits", ErrReplicatedApplyMismatch)
@@ -3052,9 +3052,9 @@ func (m replicatedApplyMeta) options() ReplicatedApplyOptions {
 	return ReplicatedApplyOptions{
 		MaxSessions: m.MaxSessions, RetryWindow: m.RetryWindow,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: m.TxnMaxCollections,
-			MaxDocuments:   m.TxnMaxDocuments,
-			MaxBytes:       m.TxnMaxBytes,
+			MaxTables:    m.TxnMaxTables,
+			MaxDocuments: m.TxnMaxDocuments,
+			MaxBytes:     m.TxnMaxBytes,
 		},
 		Placement:                        ownedReplicatedPlacementProfile(m.Placement),
 		RequestLedgerCapacityBytes:       m.RequestLedgerCapacityBytes,
@@ -3089,7 +3089,7 @@ func replicatedApplyMetaFromIdentity(identity ReplicatedApplyIdentity) replicate
 		CaptureLimits:                    identity.CaptureLimits,
 		MaxSessions:                      identity.MaxSessions,
 		RetryWindow:                      identity.RetryWindow,
-		TxnMaxCollections:                identity.TxnLimits.MaxCollections,
+		TxnMaxTables:                     identity.TxnLimits.MaxTables,
 		TxnMaxDocuments:                  identity.TxnLimits.MaxDocuments,
 		TxnMaxBytes:                      identity.TxnLimits.MaxBytes,
 		Placement:                        ownedReplicatedPlacementProfile(identity.Placement),
@@ -3146,11 +3146,11 @@ func validateReplicatedApplyMeta(
 			m.SystemLimits.MaxBatchDocuments <= m.TxnMaxDocuments &&
 			m.SystemLimits == replicatedApplySystemLimitsForLedger(m.RetryWindow, hasLedger, m.SystemLimits.MaxBatchDocuments))
 	if !validSystemLimits {
-		return fmt.Errorf("%w: system collection limits", ErrReplicatedApplyMismatch)
+		return fmt.Errorf("%w: system table limits", ErrReplicatedApplyMismatch)
 	}
 	captureLimits, err := replicatedCaptureLimits()
 	if err != nil || m.CaptureLimits != captureLimits {
-		return fmt.Errorf("%w: capture collection limits", ErrReplicatedApplyMismatch)
+		return fmt.Errorf("%w: capture table limits", ErrReplicatedApplyMismatch)
 	}
 	if err := validateReplicatedApplySidecarsForLimits(m.Sidecars, m.SystemLimits); err != nil {
 		return err

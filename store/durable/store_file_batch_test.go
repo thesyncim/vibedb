@@ -13,7 +13,7 @@ import (
 
 func testBatchOptions(batchDocuments int) Options {
 	options := testFileStoreOptions()
-	options.Collection.ChunkDocuments = 8
+	options.Table.ChunkDocuments = 8
 	options.MaxBatchDocuments = batchDocuments
 	options.BufferCount = 0
 	options.MaxRetiredExtents = 1 << 15
@@ -50,7 +50,7 @@ func TestBatchResidentBoundCoversOneNearMaximumLeafPerDocument(t *testing.T) {
 	}
 }
 
-func openBatchCollection(t *testing.T, options Options) (*Collection, *os.File) {
+func openBatchTable(t *testing.T, options Options) (*Table, *os.File) {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "file-store-batch-*")
 	if err != nil {
@@ -68,28 +68,28 @@ func openBatchCollection(t *testing.T, options Options) (*Collection, *os.File) 
 	return collection, file
 }
 
-func TestCollectionHasSchemaReportsSealedDefinition(t *testing.T) {
-	if (*Collection)(nil).HasSchema() {
-		t.Fatal("nil collection reports a schema")
+func TestTableHasSchemaReportsSealedDefinition(t *testing.T) {
+	if (*Table)(nil).HasSchema() {
+		t.Fatal("nil table reports a schema")
 	}
-	plain, _ := openBatchCollection(t, testBatchOptions(2))
+	plain, _ := openBatchTable(t, testBatchOptions(2))
 	if plain.HasSchema() {
-		t.Fatal("schema-free collection reports a schema")
+		t.Fatal("schema-free table reports a schema")
 	}
 	options := testBatchOptions(2)
-	options.Collection.Schema = testDurableStoreSchema(t)
-	withSchema, _ := openBatchCollection(t, options)
+	options.Table.Schema = testDurableStoreSchema(t)
+	withSchema, _ := openBatchTable(t, options)
 	if !withSchema.HasSchema() {
-		t.Fatal("schema-bound collection reports no schema")
+		t.Fatal("schema-bound table reports no schema")
 	}
 }
 
-func TestCollectionReplicationCapabilitiesReportSealedDefinition(t *testing.T) {
-	if (*Collection)(nil).HasIndexes() ||
-		(*Collection)(nil).HasSynchronousDurability() {
-		t.Fatal("nil collection reports a replication-safe capability")
+func TestTableReplicationCapabilitiesReportSealedDefinition(t *testing.T) {
+	if (*Table)(nil).HasIndexes() ||
+		(*Table)(nil).HasSynchronousDurability() {
+		t.Fatal("nil table reports a replication-safe capability")
 	}
-	plain, _ := openBatchCollection(t, testBatchOptions(2))
+	plain, _ := openBatchTable(t, testBatchOptions(2))
 	if plain.HasIndexes() || !plain.HasSynchronousDurability() {
 		t.Fatalf("plain capabilities = indexes:%v synchronous:%v",
 			plain.HasIndexes(), plain.HasSynchronousDurability())
@@ -99,29 +99,29 @@ func TestCollectionReplicationCapabilitiesReportSealedDefinition(t *testing.T) {
 	indexedOptions.Indexes = []store.IndexDefinition{{
 		Name: "by_v", Paths: []string{"/v"},
 	}}
-	indexed, _ := openBatchCollection(t, indexedOptions)
+	indexed, _ := openBatchTable(t, indexedOptions)
 	if !indexed.HasIndexes() {
-		t.Fatal("indexed collection reports no indexes")
+		t.Fatal("indexed table reports no indexes")
 	}
 
 	asyncOptions := testBatchOptions(2)
 	asyncOptions.Durability = DurabilityAsyncVisible
-	async, _ := openBatchCollection(t, asyncOptions)
+	async, _ := openBatchTable(t, asyncOptions)
 	if async.HasSynchronousDurability() {
-		t.Fatal("asynchronous collection reports synchronous durability")
+		t.Fatal("asynchronous table reports synchronous durability")
 	}
 }
 
-// TestCollectionUpdateMaintainsIndexedPrimaryAtomically pins the public batch
-// contract for indexed collections: primary rows and exact postings move in one
+// TestTableUpdateMaintainsIndexedPrimaryAtomically pins the public batch
+// contract for indexed tables: primary rows and exact postings move in one
 // publication, while a snapshot retained before the batch keeps the old pair.
-func TestCollectionUpdateMaintainsIndexedPrimaryAtomically(t *testing.T) {
+func TestTableUpdateMaintainsIndexedPrimaryAtomically(t *testing.T) {
 	options := testBatchOptions(24)
 	options.Indexes = []store.IndexDefinition{
 		{Name: "status", Paths: []string{"/status"}},
 		{Name: "pair", Paths: []string{"/status", "/kind"}},
 	}
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	if _, err := collection.Put([]byte("seed"), []byte(`{"status":"active","kind":"a"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestCollectionUpdateMaintainsIndexedPrimaryAtomically(t *testing.T) {
 	}
 }
 
-func assertCollectionsAgree(t *testing.T, label string, want, got *Collection, keys int) {
+func assertTablesAgree(t *testing.T, label string, want, got *Table, keys int) {
 	t.Helper()
 	if want.Len() != got.Len() {
 		t.Fatalf("%s: length = %d, want %d", label, got.Len(), want.Len())
@@ -177,7 +177,7 @@ func assertCollectionsAgree(t *testing.T, label string, want, got *Collection, k
 	}
 }
 
-// TestCollectionUpdatePublishesOneDurabilityFencePerBatch is the whole point of
+// TestTableUpdatePublishesOneDurabilityFencePerBatch is the whole point of
 // the API: a batch of N documents must cost one publication and one durability
 // fence, not one per document. A regression here is invisible to every
 // correctness test.
@@ -189,11 +189,11 @@ func assertCollectionsAgree(t *testing.T, label string, want, got *Collection, k
 // The right observable is the durability fence itself — one journal
 // acknowledgement covers the whole batch where the identical sequential
 // mutations take one each.
-func TestCollectionUpdatePublishesOneDurabilityFencePerBatch(t *testing.T) {
+func TestTableUpdatePublishesOneDurabilityFencePerBatch(t *testing.T) {
 	const n = 32
 	document := func(i int) []byte { return fmt.Appendf(nil, `{"i":%d}`, i) }
 
-	sequential, _ := openBatchCollection(t, testBatchOptions(n))
+	sequential, _ := openBatchTable(t, testBatchOptions(n))
 	seqBefore := sequential.Stats().JournalAcks
 	for i := range n {
 		if _, err := sequential.Put([]byte(fmt.Sprintf("key-%03d", i)), document(i)); err != nil {
@@ -204,7 +204,7 @@ func TestCollectionUpdatePublishesOneDurabilityFencePerBatch(t *testing.T) {
 		t.Fatalf("sequential mutations took %d journal acknowledgements, want %d", acks, n)
 	}
 
-	batched, _ := openBatchCollection(t, testBatchOptions(n))
+	batched, _ := openBatchTable(t, testBatchOptions(n))
 	batchBefore := batched.Stats().JournalAcks
 	beforeGen := batched.Generation()
 	if err := batched.Update(func(b *WriteBatch) error {
@@ -227,14 +227,14 @@ func TestCollectionUpdatePublishesOneDurabilityFencePerBatch(t *testing.T) {
 	if batched.Len() != n {
 		t.Fatalf("length = %d, want %d", batched.Len(), n)
 	}
-	assertCollectionsAgree(t, "one-fence batch", sequential, batched, n)
+	assertTablesAgree(t, "one-fence batch", sequential, batched, n)
 }
 
-// TestCollectionUpdateRollsBackOnError proves the batch is failure-atomic at
+// TestTableUpdateRollsBackOnError proves the batch is failure-atomic at
 // its own boundary: a closure that fails, and a document the applier rejects,
 // must both leave the published generation untouched.
-func TestCollectionUpdateRollsBackOnError(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(16))
+func TestTableUpdateRollsBackOnError(t *testing.T) {
+	collection, _ := openBatchTable(t, testBatchOptions(16))
 	if _, err := collection.Put([]byte("seed"), []byte(`{"seed":true}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -265,18 +265,18 @@ func TestCollectionUpdateRollsBackOnError(t *testing.T) {
 	if _, ok, err := collection.AppendRaw(nil, []byte("added")); err != nil || ok {
 		t.Fatalf("aborted batch published a row: (%v,%v)", ok, err)
 	}
-	// The collection must still be writable: an aborted transaction that leaked
+	// The table must still be writable: an aborted transaction that leaked
 	// its reservation or its retirement claim would fail the next commit.
 	if _, err := collection.Put([]byte("after"), []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("write after aborted batch: %v", err)
 	}
 }
 
-// TestCollectionUpdateDeduplicatesRepeatedKeys pins the last-write-wins
+// TestTableUpdateDeduplicatesRepeatedKeys pins the last-write-wins
 // contract. Two rows for one key inside a single leaf rewrite would corrupt the
 // page, so the deduplication is a correctness requirement, not a convenience.
-func TestCollectionUpdateDeduplicatesRepeatedKeys(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(16))
+func TestTableUpdateDeduplicatesRepeatedKeys(t *testing.T) {
+	collection, _ := openBatchTable(t, testBatchOptions(16))
 	if err := collection.Update(func(b *WriteBatch) error {
 		if err := b.Put([]byte("k"), []byte(`{"v":1}`)); err != nil {
 			return err
@@ -317,11 +317,11 @@ func TestCollectionUpdateDeduplicatesRepeatedKeys(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateRejectsOversizedBatch keeps the reservation honest. A
+// TestTableUpdateRejectsOversizedBatch keeps the reservation honest. A
 // batch that outgrew its bound must be refused before anything is published
 // rather than silently split across two generations.
-func TestCollectionUpdateRejectsOversizedBatch(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(4))
+func TestTableUpdateRejectsOversizedBatch(t *testing.T) {
+	collection, _ := openBatchTable(t, testBatchOptions(4))
 	generation := collection.Generation()
 	err := collection.Update(func(b *WriteBatch) error {
 		for i := range 5 {
@@ -339,12 +339,12 @@ func TestCollectionUpdateRejectsOversizedBatch(t *testing.T) {
 	}
 }
 
-func TestCollectionUpdateBoundsRepeatedKeyArenaAndTotalBytes(t *testing.T) {
+func TestTableUpdateBoundsRepeatedKeyArenaAndTotalBytes(t *testing.T) {
 	options := testBatchOptions(4)
 	options.MaxDocumentBytes = 1024
 	options.MaxBatchBytes = options.MaxDocumentBytes +
 		options.MaxBatchDocuments*options.MaxKeyBytes
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	if got := collection.MaxBatchBytes(); got != options.MaxBatchBytes {
 		t.Fatalf("MaxBatchBytes = %d, want %d", got, options.MaxBatchBytes)
 	}
@@ -393,11 +393,11 @@ func TestCollectionUpdateBoundsRepeatedKeyArenaAndTotalBytes(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateBatchIsSingleUse stops a caller from retaining the
+// TestTableUpdateBatchIsSingleUse stops a caller from retaining the
 // pooled batch: the next Update would otherwise find another caller's
 // mutations already recorded.
-func TestCollectionUpdateBatchIsSingleUse(t *testing.T) {
-	collection, _ := openBatchCollection(t, testBatchOptions(8))
+func TestTableUpdateBatchIsSingleUse(t *testing.T) {
+	collection, _ := openBatchTable(t, testBatchOptions(8))
 	var retained *WriteBatch
 	if err := collection.Update(func(b *WriteBatch) error {
 		retained = b
@@ -416,9 +416,9 @@ func TestCollectionUpdateBatchIsSingleUse(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateSurvivesReopen checks that a batched generation is a
+// TestTableUpdateSurvivesReopen checks that a batched generation is a
 // complete durable state and not merely a correct in-memory one.
-func TestCollectionUpdateSurvivesReopen(t *testing.T) {
+func TestTableUpdateSurvivesReopen(t *testing.T) {
 	// This broad row-shape recovery cover runs without indexes; indexed batch
 	// reopen and crash recovery are pinned by the exact batch and journal suites.
 	options := testBatchOptions(40)
@@ -500,7 +500,7 @@ func TestCollectionUpdateSurvivesReopen(t *testing.T) {
 	assertFreeSetMirror(t, reopened, "after batched generations")
 }
 
-// TestCollectionUpdateWritesFewerDeviceBytesThanPuts is the space half of the
+// TestTableUpdateWritesFewerDeviceBytesThanPuts is the space half of the
 // claim. A batch folds every mutation that lands in a leaf into one rewrite of
 // that leaf, so checkpointing a batch of N documents that crowd a few leaves
 // reaches the device with far fewer bytes than checkpointing the same N
@@ -508,13 +508,13 @@ func TestCollectionUpdateSurvivesReopen(t *testing.T) {
 // The comparison is against per-mutation checkpointing on purpose: the deferred
 // lane already coalesces a run of plain Puts into a single checkpoint, so it is
 // the naive one-fence-per-document baseline the batch has to beat.
-func TestCollectionUpdateWritesFewerDeviceBytesThanPuts(t *testing.T) {
+func TestTableUpdateWritesFewerDeviceBytesThanPuts(t *testing.T) {
 	const n = 64
 	document := func(i int) []byte {
 		return fmt.Appendf(nil, `{"i":%d,"tag":%q}`, i, fmt.Sprintf("s%02d", i%7))
 	}
 
-	sequential, _ := openBatchCollection(t, testBatchOptions(n))
+	sequential, _ := openBatchTable(t, testBatchOptions(n))
 	base := sequential.Stats()
 	for i := range n {
 		if _, err := sequential.Put([]byte(fmt.Sprintf("key-%03d", i)), document(i)); err != nil {
@@ -527,7 +527,7 @@ func TestCollectionUpdateWritesFewerDeviceBytesThanPuts(t *testing.T) {
 	}
 	sequentialBytes := sequential.Stats().DeviceBytes - base.DeviceBytes
 
-	batched, _ := openBatchCollection(t, testBatchOptions(n))
+	batched, _ := openBatchTable(t, testBatchOptions(n))
 	base = batched.Stats()
 	if err := batched.Update(func(b *WriteBatch) error {
 		for i := range n {
@@ -547,20 +547,20 @@ func TestCollectionUpdateWritesFewerDeviceBytesThanPuts(t *testing.T) {
 		t.Fatalf("batched wrote %d device bytes, per-mutation sequential wrote %d",
 			batchedBytes, sequentialBytes)
 	}
-	assertCollectionsAgree(t, "device bytes", sequential, batched, n)
+	assertTablesAgree(t, "device bytes", sequential, batched, n)
 }
 
-// TestCollectionUpdateNoOpBatchPublishesNothing covers the case where every
-// recorded mutation resolves away: deletes of keys the collection does not
+// TestTableUpdateNoOpBatchPublishesNothing covers the case where every
+// recorded mutation resolves away: deletes of keys the table does not
 // hold. Nothing may be published, and — because these options are synchronous —
 // the caller must not be left waiting on a generation the committer never
 // received.
-func TestCollectionUpdateNoOpBatchPublishesNothing(t *testing.T) {
+func TestTableUpdateNoOpBatchPublishesNothing(t *testing.T) {
 	options := testBatchOptions(8)
 	if options.Durability == DurabilityAsyncVisible {
 		t.Fatal("this test only means something with synchronous durability")
 	}
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	if _, err := collection.Put([]byte("present"), []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -590,12 +590,12 @@ func TestCollectionUpdateNoOpBatchPublishesNothing(t *testing.T) {
 	}
 }
 
-// TestCollectionUpdateLargeDocuments covers the batch path's document-size
+// TestTableUpdateLargeDocuments covers the batch path's document-size
 // boundary now that overflow-on-Put exists. A batch commits large inline
 // documents that nearly fill the inline leaf budget, atomically, and reads them
 // back across a reopen. Documents past that budget use the same out-of-line
 // overflow representation as point puts while retaining one batch publication.
-func TestCollectionUpdateLargeDocuments(t *testing.T) {
+func TestTableUpdateLargeDocuments(t *testing.T) {
 	options := testBatchOptions(8)
 	options.InlineValueBytes = 2048
 	options.MaxDocumentBytes = 64 << 10

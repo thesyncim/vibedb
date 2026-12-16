@@ -675,7 +675,7 @@ func hasEnrichableSourceMemo(
 	for i := range sel.From {
 		ref := &sel.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if ref.Name != "" {
 				if !hasVirtualCatalogPrefix(ref.Name) {
 					if memo != nil {
@@ -949,7 +949,7 @@ func (c *rowDescCatalog) buildSourcesWithCTEs(
 	for i := range sel.From {
 		ref := &sel.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if idx, ok := c.findTable(ref.Name); ok {
 				sources[i] = sourceRelation{
 					kind:     sourceRelTable,

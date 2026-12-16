@@ -21,7 +21,7 @@ const (
 	// not a per-apply steady-state fence.
 	ReplicatedTransactionMarkerBytes uint64 = 256 << 10
 	// ReplicatedSystemRecoveryJournalBytes is the exact sealed decision suffix
-	// retained by the hidden state collection. A 2 MiB segment holds hundreds
+	// retained by the hidden state table. A 2 MiB segment holds hundreds
 	// of group commits while still covering the maximum legal hidden-state batch.
 	ReplicatedSystemRecoveryJournalBytes uint64 = 2 << 20
 )
@@ -37,7 +37,7 @@ type ReplicatedShardStoreSidecarProfile struct {
 }
 
 // ReplicatedApplySidecarProfile freezes the exact sealed recovery journal of
-// the hidden system collection. The base identity already owns txn.vtm.
+// the hidden system table. The base identity already owns txn.vtm.
 type ReplicatedApplySidecarProfile struct {
 	SystemRecoveryJournalBytes uint64
 }
@@ -69,7 +69,7 @@ func canonicalReplicatedApplySidecars() ReplicatedApplySidecarProfile {
 // Retain the legacy ledger geometry as a compatibility floor. Transaction-
 // capable data members also need the 16 MiB payload ceiling; their exact
 // journal additionally includes the bounded intent and control rows. Every
-// profile is checked against its collection limits before opening a sidecar.
+// profile is checked against its table limits before opening a sidecar.
 func canonicalReplicatedLedgerApplySidecars() ReplicatedApplySidecarProfile {
 	// This is an on-disk compatibility floor, not a derivation from today's
 	// maximum retry window. Raising session cleanup geometry must not change
@@ -166,7 +166,7 @@ func validateReplicatedApplySidecarsForLimits(
 	}
 	if profile != canonicalReplicatedApplySidecarsForLimits(limits) ||
 		profile.SystemRecoveryJournalBytes > storeio.RecoveryJournalMaxCapacityBytes {
-		return fmt.Errorf("%w: system journal does not match the frozen collection profile", ErrReplicatedApplyMismatch)
+		return fmt.Errorf("%w: system journal does not match the frozen table profile", ErrReplicatedApplyMismatch)
 	}
 	required := storeio.RecoveryBatchRecordPaddedSizeForPayload(
 		storeio.RecoveryJournalMinSectorSize,

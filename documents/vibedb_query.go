@@ -33,12 +33,12 @@ var ErrInvalidQuery = errors.New("vibedb: invalid query")
 
 // Run executes a compiled query against one immutable current generation.
 // It is the one-off form: the returned Result owns the execution buffers that
-// must outlive the call. Use [Collection.NewSession] when the same collection
+// must outlive the call. Use [Table.NewSession] when the same table
 // is queried repeatedly and retaining warmed bounded workspace matters.
 //
-// Run never creates a missing lazy collection. A query over one returns an
+// Run never creates a missing lazy table. A query over one returns an
 // ordinary empty result.
-func (c *Collection) Run(compiled *query.Query) (query.Result, error) {
+func (c *Table) Run(compiled *query.Query) (query.Result, error) {
 	if compiled == nil {
 		return query.Result{}, ErrInvalidQuery
 	}
@@ -77,25 +77,25 @@ func (c *Collection) Run(compiled *query.Query) (query.Result, error) {
 	return result, facadeError(runErr)
 }
 
-// Session binds one Collection to reusable query execution storage. It is
+// Session binds one Table to reusable query execution storage. It is
 // single-consumer: a compiled query may be shared, but concurrent callers need
 // one Session each. A Session must not be copied after first use.
 //
-// Every Run takes a fresh immutable collection snapshot. Durable snapshots are
+// Every Run takes a fresh immutable snapshot. Durable snapshots are
 // closed before Run returns; their result cells are owned copies. Heap result
 // cells and decoded workspace belong to the Session and remain valid only until
 // its next Run or Release. Copy cell JSON/text first if it must outlive that
 // boundary.
 type Session struct {
-	collection *Collection
+	collection *Table
 	exec       query.Exec
 	snapshot   durable.Snapshot
 	released   bool
 }
 
 // NewSession returns a reusable query session bound to c. It performs no I/O
-// and does not create a missing lazy collection.
-func (c *Collection) NewSession() *Session {
+// and does not create a missing lazy table.
+func (c *Table) NewSession() *Session {
 	return &Session{collection: c}
 }
 

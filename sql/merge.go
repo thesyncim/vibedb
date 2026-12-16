@@ -72,7 +72,7 @@ func (p *Parser) parseMerge() error {
 	if err := p.expectKeyword(kwInto, "INTO after MERGE"); err != nil {
 		return err
 	}
-	targetName, _, err := p.parseCollectionName()
+	targetName, _, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -118,7 +118,7 @@ func (p *Parser) parseMerge() error {
 			p.merge.SourceSQL = trimTrailingCommentsAndRParen(p.lx.src[srcStart:srcEnd])
 		}
 	} else {
-		srcName, _, err := p.parseCollectionName()
+		srcName, _, err := p.parseTableName()
 		if err != nil {
 			return err
 		}

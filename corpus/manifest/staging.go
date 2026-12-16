@@ -81,7 +81,7 @@ func (m *Manager) StageCandidate(in GenerationManifest) (*StagedCandidate, error
 	if err := m.checkRollbackTarget(cand); err != nil {
 		return nil, err
 	}
-	cand.normalizeCollections()
+	cand.normalizeTables()
 	computedSHA, err := cand.ComputeManifestSHA256()
 	if err != nil {
 		return nil, err

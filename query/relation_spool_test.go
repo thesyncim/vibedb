@@ -278,7 +278,7 @@ func TestRelationSpoolExecutionErrorsClearBorrowsAndExecReuses(t *testing.T) {
 
 func TestSQLRelationSpoolPreservesExactOwnedValuesAndMissing(t *testing.T) {
 	var database store.Database
-	docs, err := database.CreateCollection("docs", store.Options{})
+	docs, err := database.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestSQLRelationSpoolPreservesExactOwnedValuesAndMissing(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(database.Snapshot(), stmt.Collection()), nil,
+		&exec, FromDatabase(database.Snapshot(), stmt.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -340,14 +340,14 @@ func TestSQLRelationSpoolBudgetRejectsBeforeGrowth(t *testing.T) {
 	child := probe.derived().stmt
 	var childExec Exec
 	if _, err := child.RunInto(
-		&childExec, FromDatabase(catalog, child.Collection()), nil,
+		&childExec, FromDatabase(catalog, child.Table()), nil,
 	); err != nil {
 		t.Fatal(err)
 	}
 	resultBytes := childExec.Result.resultBytesUsed
 	var probeExec Exec
 	if _, err := probe.RunInto(
-		&probeExec, FromDatabase(catalog, probe.Collection()), nil,
+		&probeExec, FromDatabase(catalog, probe.Table()), nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestSQLRelationSpoolBudgetRejectsBeforeGrowth(t *testing.T) {
 	var exec Exec
 	exec.Options.IntermediateBytes = resultBytes + spoolBytes - 1
 	_, err = stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	var budgetErr *IntermediateBudgetError
 	if !errors.As(err, &budgetErr) || budgetErr.Resource != "derived relation spool" {
@@ -389,7 +389,7 @@ func TestSQLRelationSpoolStaleViewsInvalidateAndRecover(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	stale, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestSQLRelationSpoolStaleViewsInvalidateAndRecover(t *testing.T) {
 	}
 	exec.Options.IntermediateBytes = -2
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	); err == nil {
 		t.Fatal("invalid execution option succeeded")
 	}
@@ -416,7 +416,7 @@ func TestSQLRelationSpoolStaleViewsInvalidateAndRecover(t *testing.T) {
 
 	exec.Options.IntermediateBytes = 0
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	if err != nil || !cursor.Next() || cursor.Cell(0).String() != `"c1"` {
 		t.Fatalf("recovery = cursor(%v) err %v", cursor.Row(), err)
@@ -437,7 +437,7 @@ func TestSQLRelationSpoolCancellationDoesNotPublishAndRecovers(t *testing.T) {
 	var exec Exec
 	exec.Options.Cancel = &cancel
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("canceled RunInto error = %v, want ErrCanceled", err)
 	}
@@ -448,14 +448,14 @@ func TestSQLRelationSpoolCancellationDoesNotPublishAndRecovers(t *testing.T) {
 	}
 	cancel.Reset()
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	if err != nil || !cursor.Next() {
 		t.Fatalf("post-cancel recovery failed: row=%d err=%v", cursor.Row(), err)
 	}
 	cancel.Cancel()
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("cancel after success error = %v, want ErrCanceled", err)
 	}
@@ -466,7 +466,7 @@ func TestSQLRelationSpoolCancellationDoesNotPublishAndRecovers(t *testing.T) {
 	assertWorkspaceBorrowedViewsCleared(t, &exec.Workspace)
 	cancel.Reset()
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	); err != nil {
 		t.Fatalf("second post-cancel reuse: %v", err)
 	}
@@ -488,7 +488,7 @@ func TestSQLRelationSpoolWarmExecutionIsAllocationFree(t *testing.T) {
 	args := []any{"pro", "missing"}
 	run := func() {
 		cursor, err := stmt.RunInto(
-			&exec, FromDatabase(catalog, stmt.Collection()), args,
+			&exec, FromDatabase(catalog, stmt.Table()), args,
 		)
 		if err != nil {
 			panic(err)

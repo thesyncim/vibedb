@@ -100,7 +100,7 @@ func TestReplicatedApplyLazyCaptureZeroFilesBeforeSplit(t *testing.T) {
 			captureJournalPath := durable.RecoveryJournalPath(capturePath)
 
 			core.mu.RLock()
-			capCol := core.replicatedCaptureCollection
+			capCol := core.replicatedCaptureTable
 			capFile := core.replicatedCaptureFile
 			isWALBacked := core.checkpointGroup != nil && core.checkpointGroup.IsWALBacked()
 			core.mu.RUnlock()
@@ -118,7 +118,7 @@ func TestReplicatedApplyLazyCaptureZeroFilesBeforeSplit(t *testing.T) {
 			}
 
 			// Normal reads, writes, resource stats, capture queries, and snapshot export
-			// must all succeed without materializing the capture collection.
+			// must all succeed without materializing the capture table.
 			if count, err := claim.RangeSplitCaptureCount(); err != nil || count != 0 {
 				t.Fatalf("RangeSplitCaptureCount = (%d, %v), want (0, nil)", count, err)
 			}

@@ -202,7 +202,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 	}
 
 	// Synthetic AST check for HAVING and JOIN ON subqueries as well:
-	subItems := &sqlast.SelectStmt{From: []sqlast.TableRef{{Kind: sqlast.RelationCollection, Name: "items"}}}
+	subItems := &sqlast.SelectStmt{From: []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "items"}}}
 	whereActive := &sqlast.Expr{
 		Kind:  sqlast.ExprCompare,
 		Op:    sqlast.OpEq,
@@ -210,7 +210,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		Value: sqlast.Operand{Kind: sqlast.OperandString, Text: "active"},
 	}
 	havingStmt := &sqlast.SelectStmt{
-		From:   []sqlast.TableRef{{Kind: sqlast.RelationCollection, Name: "items"}},
+		From:   []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "items"}},
 		Where:  whereActive,
 		Having: &sqlast.Expr{Kind: sqlast.ExprExists, Subquery: subItems},
 	}
@@ -219,9 +219,9 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 	}
 	onStmt := &sqlast.SelectStmt{
 		From: []sqlast.TableRef{
-			{Kind: sqlast.RelationCollection, Name: "items"},
+			{Kind: sqlast.RelationTable, Name: "items"},
 			{
-				Kind: sqlast.RelationCollection,
+				Kind: sqlast.RelationTable,
 				Name: "links",
 				Join: sqlast.JoinInner,
 				On:   &sqlast.JoinCond{Expr: &sqlast.Expr{Kind: sqlast.ExprExists, Subquery: subItems}},

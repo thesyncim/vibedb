@@ -332,7 +332,7 @@ func testTailStreamTransportFixture(t testing.TB) (
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	collection, err := database.CreateCollection("child", durable.Options{MaxBatchDocuments: 1})
+	collection, err := database.CreateTable("child", durable.Options{MaxBatchDocuments: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

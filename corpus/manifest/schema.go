@@ -424,7 +424,7 @@ func (m *GenerationManifest) ComputeManifestSHA256() (string, error) {
 
 func (m *GenerationManifest) canonicalBody() manifestBody {
 	norm := *m
-	norm.normalizeCollections()
+	norm.normalizeTables()
 	return manifestBody{
 		SchemaVersion:   norm.SchemaVersion,
 		Gen:             norm.Gen,
@@ -500,7 +500,7 @@ func ParseManifestJSON(data []byte) (*GenerationManifest, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	m.normalizeCollections()
+	m.normalizeTables()
 	return &m, nil
 }
 
@@ -720,7 +720,7 @@ func validateStrictMapObject(dec *json.Decoder, field string) error {
 	return nil
 }
 
-func (m *GenerationManifest) normalizeCollections() {
+func (m *GenerationManifest) normalizeTables() {
 	if m.Deltas == nil {
 		m.Deltas = []DeltaRef{}
 	}

@@ -2,25 +2,52 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Choose `TinSearch` when you want the best matches first. Choose `Match`
-when text is one condition in a larger query, for example when sorting
-matching articles by title. Both need an index on the string field.
+Use `==>` to filter a text column and `SCORE()` to rank matching rows.
+The same SQL works in a private memory session and a file catalog.
+
+## Search from SQL
+
+```sql
+CREATE TABLE docs (id STRING PRIMARY KEY, body STRING);
+INSERT INTO docs (id, body) VALUES
+    ('d1', 'Luxury vintage watches'),
+    ('d2', 'Luxury goods and café culture');
+CREATE INDEX docs_body_tin ON docs(body) USING tin;
+
+SELECT id, SCORE() FROM docs
+WHERE body ==> 'luxury'
+ORDER BY SCORE() DESC
+LIMIT 10;
+```
+
+- `path ==> 'tinql'` accepts a `?` parameter; non-string, null, and missing
+  values never match (and are excluded under `NOT`).
+- `SCORE()` returns the row's BM25 score (or `0` on non-match) and works in
+  `SELECT`, `ORDER BY`, `WHERE`, and `JOIN` pushdown queries alongside
+  Block-Max WAND Top-K pushdown (`query/tin_topk.go`). It requires **exactly
+  one** top-level `==>` predicate per ranked table and is unsupported with
+  `GROUP BY`, aggregates, subqueries, or set operations.
+- A durable catalog holds up to 64 tin declarations; declarations survive
+  reopen and `TRUNCATE`, and are removed by `DROP INDEX`.
 
 | Interface | Declare | Search |
 | --- | --- | --- |
-| Native Go | `Collection.CreateTinIndex(name, path)` | `Collection.TinSearch(path, tinql, topK)` |
+| Keyed documents | `Table.CreateTinIndex(name, path)` | `Table.TinSearch(path, tinql, topK)` |
 | Typed query | Declare via native API | `query.Match(path, tinql)` |
 | SQL / pgwire | `CREATE INDEX name ON tbl(path) USING tin` | `path ==> 'tinql'` and `SCORE()` |
 
-Postings are maintained incrementally across generations and persisted in a
+On disk, postings are maintained incrementally across generations and persisted in a
 CRC32C-checksummed `.tin` sidecar for zero-scan reopen. Once a durable
-collection has an on-disk base, mutations layer over it instead of loading it
+table has an on-disk base, mutations layer over it instead of loading it
 into memory (see [layered builds](#layered-builds)).
 
 ## Search from Go
 
+For the [documents package](native.md), use `TinSearch` for ranked matches or
+`query.Match` to combine a text predicate with other conditions.
+
 ```go
-articles := db.Collection("articles")
+articles := db.Table("articles")
 for key, doc := range map[string]string{
 	"a1": `{"title":"Vintage watches","body":"Collecting vintage watches at auction"}`,
 	"a2": `{"title":"Café guide","body":"The best CAFÉS for watching the harbour"}`,
@@ -52,7 +79,7 @@ The prefix search finds `a1`. The title query matches `a2` because the
 default analyzer folds case and accents.
 
 - `CreateTinIndex(name, path)` takes one RFC 6901 JSON Pointer and materializes
-  a lazy collection (`store.ErrIndexExists` on duplicate; `UNIQUE` unsupported).
+  a lazy table (`store.ErrIndexExists` on duplicate; `UNIQUE` unsupported).
   On `Memory`, postings build immediately; on `Durable`/`Buffered`, the
   declaration publishes and postings build on first search (may split wide
   primary leaves to 256-slot geometry).
@@ -60,31 +87,6 @@ default analyzer folds case and accents.
   (`/body`), returns at most `topK` hits by descending BM25 score (`topK <= 0`
   returns empty; missing index returns `store.ErrIndexNotFound`). Tie order
   depends on profile (lexical key on disk, slot order on `Memory`).
-
-## Search from SQL
-
-```sql
-CREATE TABLE docs (id STRING PRIMARY KEY, body STRING);
-INSERT INTO docs (id, body) VALUES
-    ('d1', 'Luxury vintage watches'),
-    ('d2', 'Luxury goods and café culture');
-CREATE INDEX docs_body_tin ON docs(body) USING tin;
-
-SELECT id, SCORE() FROM docs
-WHERE body ==> 'luxury'
-ORDER BY SCORE() DESC
-LIMIT 10;
-```
-
-- `path ==> 'tinql'` accepts a `?` parameter; non-string, null, and missing
-  values never match (and are excluded under `NOT`).
-- `SCORE()` returns the row's BM25 score (or `0` on non-match) and works in
-  `SELECT`, `ORDER BY`, `WHERE`, and `JOIN` pushdown queries alongside
-  Block-Max WAND Top-K pushdown (`query/tin_topk.go`). It requires **exactly
-  one** top-level `==>` predicate per ranked table and is unsupported with
-  `GROUP BY`, aggregates, subqueries, or set operations.
-- A durable catalog holds up to 64 tin declarations; declarations survive
-  reopen and `TRUNCATE`, and are removed by `DROP INDEX`.
 
 ## Text analysis and TINQL
 
@@ -135,9 +137,9 @@ flowchart LR
   assignment (`TestScoreCanonicalNested`, `TestScoreCanonicalPermutedDocIDs`,
   [SIMD](../simd.md#full-text-fold-and-bm25-kernels)).
 - **Incremental builds & `.tin` sidecar:** Up to 4 generations are cached per
-  collection. Newer generations diff changed chunks (`Memory`) or primary
+  table. Newer generations diff changed chunks (`Memory`) or primary
   leaves (`Durable`/`Buffered`), falling back to a full scan on >50% change,
-  overflow rows, or schema changes. Durable collections persist sealed postings
+  overflow rows, or schema changes. Durable tables persist sealed postings
   in a CRC32C-checksummed `.tin` sidecar (failing closed to a full scan on
   corruption). A sidecar is written off the query
   path by one background saver, only for a generation the store's physical
@@ -166,7 +168,7 @@ validated raw sources lack the index needed for `query.Match`.
 
 A durable generation derived after a write keeps its postings on disk. Per
 index it holds the sealed on-disk base, a tombstone bitset over base
-ordinals (copy-on-write, shared by every index of the collection), and an
+ordinals (copy-on-write, shared by every index of the table), and an
 in-memory delta with only the rows of rewritten primary leaves; an updated
 row is tombstoned in the base and re-indexed in the delta under the same
 ordinal. Document count, token total, and every document frequency are
@@ -201,7 +203,7 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   query loads it, whether or not a snapshot older than a later write
   queried first (`TestDurableTinLayeredStaleSnapshotFirstKeepsSidecarBase`).
 - **Measured residency:** `BenchmarkTinLayeredResidentHeap`
-  (`store/durable`, `-benchtime=1x`, reopened collection, one query per
+  (`store/durable`, `-benchtime=1x`, reopened table, one query per
   single-row write) retained 1.2 MB of tin heap after 1 write and 4.6 MB
   after 1,000 writes on 4,000 documents, and 24 MB after 1 write and 55 MB
   after 1,000 writes on 100,000 documents (Apple M4 Max, darwin/arm64; the
@@ -224,7 +226,7 @@ use a [corpus snapshot](corpus.md).
 
 ## Limitations
 
-- **Write amplification and metadata copies:** A reopened durable collection
+- **Write amplification and metadata copies:** A reopened durable table
   serves every operator from disk-backed postings for `TinSearch` and SQL
   `==>`/`SCORE()`, before and after writes; a corrupt block fails the query
   closed. Each durable save rewrites the whole sidecar (a streaming merge of
@@ -258,7 +260,7 @@ use a [corpus snapshot](corpus.md).
   the delta.
 - **Superseded base files:** A sidecar or scratch base that a newer base
   replaced stays open, and an unlinked scratch base keeps its disk space,
-  while any build reading it is held: by the collection's cache (up to four
+  while any build reading it is held: by the table's cache (up to four
   generations), by a snapshot that resolved it (until `Snapshot.Close`), or
   by a pending save or compaction. The release of the last holder closes
   the file (`TestTinReplacedBaseClosesAtLastRelease`,

@@ -77,12 +77,12 @@ func fileLogicalDocumentCount(base uint64, delta int) (uint64, bool) {
 // journalEnabled: BufferedVisible with RecoveryJournal=false still owns the
 // smaller sibling journal used by Flush to persist a complete overlay suffix.
 // It simply has no per-mutation durable-journal acknowledgement.
-func (c *Collection) packedLogicalCutEnabled() bool {
+func (c *Table) packedLogicalCutEnabled() bool {
 	return c != nil && c.primaryConcurrentContexts != nil &&
 		!c.packedLogicalCutDisabled.Load()
 }
 
-func (c *Collection) logicalViewOf(
+func (c *Table) logicalViewOf(
 	state *fileStoreState, cut uint64,
 ) (fileLogicalView, bool) {
 	if state == nil {
@@ -145,7 +145,7 @@ func fileLogicalViewOfPacked(
 // invalid fold observation: an old physical pointer paired with the reset cut
 // installed after a new pointer. A cut that advances after the second pointer
 // load is a valid older linearization point.
-func (c *Collection) visibleLogicalView() (fileLogicalView, error) {
+func (c *Table) visibleLogicalView() (fileLogicalView, error) {
 	for {
 		state, err := c.readerFileState()
 		if err != nil {
@@ -178,7 +178,7 @@ func (c *Collection) visibleLogicalView() (fileLogicalView, error) {
 // after publishing its generation slot: exact physical pointer and exact raw
 // cut must both still match. Avoiding a redundant pointer load keeps the packed
 // point-read tax to the one cut load its semantics require.
-func (c *Collection) sampleVisiblePackedLogicalView() (fileLogicalView, error) {
+func (c *Table) sampleVisiblePackedLogicalView() (fileLogicalView, error) {
 	state, err := c.readerFileState()
 	if err != nil {
 		return fileLogicalView{}, err
@@ -190,7 +190,7 @@ func (c *Collection) sampleVisiblePackedLogicalView() (fileLogicalView, error) {
 	return view, nil
 }
 
-func (c *Collection) visibleLogicalViewNoError() fileLogicalView {
+func (c *Table) visibleLogicalViewNoError() fileLogicalView {
 	if c == nil {
 		return fileLogicalView{}
 	}
@@ -220,7 +220,7 @@ func (c *Collection) visibleLogicalViewNoError() fileLogicalView {
 // writerLogicalView is used only while writer is held (shared by the packed
 // publisher or exclusive by a fold/structural path), so the physical pointer
 // cannot transition around the cut load.
-func (c *Collection) writerLogicalView() (fileLogicalView, bool) {
+func (c *Table) writerLogicalView() (fileLogicalView, bool) {
 	if c == nil {
 		return fileLogicalView{}, false
 	}
@@ -231,7 +231,7 @@ func (c *Collection) writerLogicalView() (fileLogicalView, bool) {
 	return fileLogicalViewOfPacked(state, c.logicalCut.Load())
 }
 
-func (c *Collection) packedLogicalCutPending() bool {
+func (c *Table) packedLogicalCutPending() bool {
 	if !c.packedLogicalCutEnabled() {
 		return false
 	}
@@ -240,7 +240,7 @@ func (c *Collection) packedLogicalCutPending() bool {
 		view.generation > view.state.root.Generation
 }
 
-func (c *Collection) resetPackedLogicalCut(state *fileStoreState) {
+func (c *Table) resetPackedLogicalCut(state *fileStoreState) {
 	if !c.packedLogicalCutEnabled() || state == nil {
 		return
 	}

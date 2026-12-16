@@ -1,6 +1,6 @@
 package durable
 
-// DeferSyncs suspends the durability barriers the collection's Device and
+// DeferSyncs suspends the durability barriers the table's Device and
 // recovery journal issue on the mutation and checkpoint paths — per-mutation
 // journal syncs, checkpoint data barriers, root syncs, and journal header
 // syncs — until ResumeSyncs. In-place materialization commits (enabled only by
@@ -9,10 +9,10 @@ package durable
 // still reach the operating system in their ordinary order and readers are
 // unaffected, but an acknowledged mutation is no longer durable: after a crash
 // while deferred the file set may hold any mixture of old and new pages, and it
-// must not be trusted. Close does not fence a deferred collection.
+// must not be trusted. Close does not fence a deferred table.
 //
 // Because nothing written while deferred is ever recovered, a journal-backed
-// synchronous collection also stops writing what exists only for recovery: it
+// synchronous table also stops writing what exists only for recovery: it
 // appends no recovery-journal record, so the journal neither grows nor forces
 // a checkpoint to make room (journalBypassed), and no checkpoint punches holes
 // for the extents it frees (punchDurableFreeExtentsBatchLocked). Checkpoints
@@ -24,7 +24,7 @@ package durable
 // before calling it (for example with a durable in-progress marker) and calls
 // ResumeSyncs before reporting the load complete. The mode is runtime-only and
 // never persisted.
-func (c *Collection) DeferSyncs() error {
+func (c *Table) DeferSyncs() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
 	}
@@ -38,13 +38,13 @@ func (c *Collection) DeferSyncs() error {
 	return nil
 }
 
-// ResumeSyncs restores the collection's durability barriers and then makes
+// ResumeSyncs restores the table's durability barriers and then makes
 // every mutation acknowledged so far durable at power-safe strength: it folds
 // the deferred window into a checkpoint and fences the store and journal files
 // (F_FULLFSYNC on Darwin) regardless of whether that checkpoint had pages to
-// write. After it returns nil the collection is exactly as durable as one that
+// write. After it returns nil the table is exactly as durable as one that
 // never deferred.
-func (c *Collection) ResumeSyncs() error {
+func (c *Table) ResumeSyncs() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
 	}
@@ -75,7 +75,7 @@ func (c *Collection) ResumeSyncs() error {
 // holds the bypassed mutations. Clearing the flag before that fold would let a
 // concurrent mutation journal a record whose replay, after a crash, skips
 // them. A failure leaves the bypass in place.
-func (c *Collection) endJournalBypass() error {
+func (c *Table) endJournalBypass() error {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	if !c.journalBypass {
@@ -111,7 +111,7 @@ const bypassedFoldWindowShare = 4
 // nothing is buffered or awaiting a flush the write alone is the smallest
 // window there is and is admitted. It reports whether it checkpointed, which
 // leaves the caller's plan stale. The caller holds writer.
-func (c *Collection) ensureBypassedFoldHeadroomLocked(
+func (c *Table) ensureBypassedFoldHeadroomLocked(
 	need uint64, checkpointOnPressure bool,
 ) (bool, error) {
 	if !c.journalBypassed() || c.cache == nil {
@@ -138,22 +138,22 @@ func (c *Collection) ensureBypassedFoldHeadroomLocked(
 }
 
 // SyncsDeferred reports whether DeferSyncs is in effect.
-func (c *Collection) SyncsDeferred() bool {
+func (c *Table) SyncsDeferred() bool {
 	return c != nil && c.syncDeferral.Deferred()
 }
 
 // ResumeFences reports how many final store-file fences ResumeSyncs has
-// issued since the collection was opened.
-func (c *Collection) ResumeFences() uint64 {
+// issued since the table was opened.
+func (c *Table) ResumeFences() uint64 {
 	if c == nil {
 		return 0
 	}
 	return c.syncDeferral.Fences()
 }
 
-// DeferredSyncsSkipped reports how many barriers the collection omitted while
+// DeferredSyncsSkipped reports how many barriers the table omitted while
 // deferred since it was opened.
-func (c *Collection) DeferredSyncsSkipped() uint64 {
+func (c *Table) DeferredSyncsSkipped() uint64 {
 	if c == nil {
 		return 0
 	}

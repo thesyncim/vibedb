@@ -15,7 +15,7 @@ import (
 )
 
 type snapshotArtifactRow struct {
-	collection SnapshotArtifactCollection
+	collection SnapshotArtifactTable
 	key        []byte
 	value      []byte
 }
@@ -93,7 +93,7 @@ func TestSnapshotArtifactDeterministicRoundTripAndCheckpoints(t *testing.T) {
 	var rows []snapshotArtifactRow
 	var checkpoints []SnapshotArtifactCheckpoint
 	verified, err := VerifySnapshotArtifact(bytes.NewReader(first), SnapshotArtifactCallbacks{
-		Row: func(collection SnapshotArtifactCollection, key, value []byte) error {
+		Row: func(collection SnapshotArtifactTable, key, value []byte) error {
 			rows = append(rows, snapshotArtifactRow{
 				collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
 			})
@@ -113,8 +113,8 @@ func TestSnapshotArtifactDeterministicRoundTripAndCheckpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifySnapshotArtifact: %v", err)
 	}
-	if !equalState(verified.State, snapshot.State()) || !bytes.Equal(verified.UserCollection, []byte("docs")) {
-		t.Fatalf("verified identity = %+v %q", verified.State, verified.UserCollection)
+	if !equalState(verified.State, snapshot.State()) || !bytes.Equal(verified.UserTable, []byte("docs")) {
+		t.Fatalf("verified identity = %+v %q", verified.State, verified.UserTable)
 	}
 	if verified.TargetChunkBytes != MinSnapshotArtifactChunkBytes ||
 		verified.Chunks != written.Chunks || verified.SystemRows != written.SystemRows ||
@@ -216,7 +216,7 @@ func TestSnapshotArtifactImageDigestIsCanonicalAcrossChunking(t *testing.T) {
 func collectSnapshotArtifactSourceRows(t testing.TB, snapshot *ReadSnapshot) []snapshotArtifactRow {
 	t.Helper()
 	var rows []snapshotArtifactRow
-	appendRow := func(collection SnapshotArtifactCollection) func([]byte, []byte) error {
+	appendRow := func(collection SnapshotArtifactTable) func([]byte, []byte) error {
 		return func(key, value []byte) error {
 			rows = append(rows, snapshotArtifactRow{
 				collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
@@ -227,7 +227,7 @@ func collectSnapshotArtifactSourceRows(t testing.TB, snapshot *ReadSnapshot) []s
 	if err := snapshot.RangeSystem(appendRow(SnapshotArtifactSystem)); err != nil {
 		t.Fatalf("RangeSystem: %v", err)
 	}
-	user, ok := snapshot.Collection("docs")
+	user, ok := snapshot.Table("docs")
 	if !ok {
 		t.Fatal("missing user snapshot")
 	}
@@ -281,7 +281,7 @@ func TestSnapshotArtifactDoesNotFragmentRowAboveTarget(t *testing.T) {
 	userChunks := 0
 	if _, err := VerifySnapshotArtifact(bytes.NewReader(artifact), SnapshotArtifactCallbacks{
 		Chunk: func(checkpoint SnapshotArtifactCheckpoint, _ *SnapshotArtifactCursor) error {
-			if checkpoint.Collection == SnapshotArtifactUser {
+			if checkpoint.Table == SnapshotArtifactUser {
 				userChunks++
 				if checkpoint.Rows != 1 || checkpoint.PayloadBytes <= MinSnapshotArtifactChunkBytes {
 					t.Fatalf("oversize row checkpoint = %+v", checkpoint)
@@ -412,7 +412,7 @@ func TestSnapshotArtifactRejectsDualBorrowedRowConsumers(t *testing.T) {
 	_, snapshot := snapshotArtifactFixture(t)
 	artifact, _ := writeSnapshotArtifactFixture(t, snapshot)
 	_, err := VerifySnapshotArtifact(bytes.NewReader(artifact), SnapshotArtifactCallbacks{
-		Row:  func(SnapshotArtifactCollection, []byte, []byte) error { return nil },
+		Row:  func(SnapshotArtifactTable, []byte, []byte) error { return nil },
 		Rows: func(SnapshotArtifactCheckpoint, SnapshotArtifactRows) error { return nil },
 	})
 	if !errors.Is(err, ErrSnapshotArtifact) {
@@ -472,7 +472,7 @@ func TestSnapshotArtifactResumesAtEveryVerifiedChunk(t *testing.T) {
 		t.Run(fmt.Sprintf("sequence-%d", split.Sequence), func(t *testing.T) {
 			var rows []snapshotArtifactRow
 			callbacks := SnapshotArtifactCallbacks{
-				Row: func(collection SnapshotArtifactCollection, key, value []byte) error {
+				Row: func(collection SnapshotArtifactTable, key, value []byte) error {
 					rows = append(rows, snapshotArtifactRow{
 						collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
 					})
@@ -483,7 +483,7 @@ func TestSnapshotArtifactResumesAtEveryVerifiedChunk(t *testing.T) {
 				bytes.NewReader(artifact[:split.EndOffset]), nil, callbacks,
 			)
 			if manifest.State.Applied != 0 || manifest.Digest != ([sha256.Size]byte{}) ||
-				len(manifest.UserCollection) != 0 || !errors.Is(err, ErrSnapshotArtifact) ||
+				len(manifest.UserTable) != 0 || !errors.Is(err, ErrSnapshotArtifact) ||
 				cursor == nil || cursor.Offset() != split.EndOffset ||
 				cursor.NextSequence() != split.Sequence+1 ||
 				cursor.PreviousDigest() != split.Digest {
@@ -526,7 +526,7 @@ func TestSnapshotArtifactChunkCallbackOrderingAndReplayCursor(t *testing.T) {
 			phase = 1
 			return nil
 		},
-		Row: func(SnapshotArtifactCollection, []byte, []byte) error {
+		Row: func(SnapshotArtifactTable, []byte, []byte) error {
 			if phase != 1 {
 				t.Fatalf("row phase = %d", phase)
 			}
@@ -597,7 +597,7 @@ func TestSnapshotArtifactHiddenSystemKeyGrammar(t *testing.T) {
 		previousKey := make([]byte, replication.MaxMutationKeyBytes)
 		previousKeyBytes := 0
 		_, err := consumeSnapshotArtifactRows(
-			snapshotArtifactChunk{Collection: SnapshotArtifactSystem, Rows: 1},
+			snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
 			payload(key), nil, previousKey, &previousKeyBytes, nil, true, nil, nil,
 		)
 		return err
@@ -640,7 +640,7 @@ func TestSnapshotArtifactValidatesExactTransactionRows(t *testing.T) {
 		previousKey := make([]byte, replication.MaxMutationKeyBytes)
 		previousKeyBytes := 0
 		_, err := consumeSnapshotArtifactRows(
-			snapshotArtifactChunk{Collection: SnapshotArtifactSystem, Rows: 1},
+			snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
 			rowPayload(key, value), nil, previousKey, &previousKeyBytes, nil, true, nil, scratch,
 		)
 		return err
@@ -748,7 +748,7 @@ func TestSnapshotArtifactBoundsAndCallbackFailures(t *testing.T) {
 	)
 	called := 0
 	if _, err := VerifySnapshotArtifact(bytes.NewReader(corruptPayload), SnapshotArtifactCallbacks{
-		Row: func(SnapshotArtifactCollection, []byte, []byte) error {
+		Row: func(SnapshotArtifactTable, []byte, []byte) error {
 			called++
 			return nil
 		},
@@ -759,7 +759,7 @@ func TestSnapshotArtifactBoundsAndCallbackFailures(t *testing.T) {
 	stopRow := errors.New("stop row")
 	rows := 0
 	if _, err := VerifySnapshotArtifact(bytes.NewReader(artifact), SnapshotArtifactCallbacks{
-		Row: func(SnapshotArtifactCollection, []byte, []byte) error {
+		Row: func(SnapshotArtifactTable, []byte, []byte) error {
 			rows++
 			return stopRow
 		},
@@ -884,7 +884,7 @@ func TestSnapshotArtifactHistoricalSessionFenceGrammar(t *testing.T) {
 			copy(payload[snapshotArtifactRowHeaderBytes+len(k):], v)
 			previous := make([]byte, replication.MaxMutationKeyBytes)
 			previousBytes := 0
-			_, err := consumeSnapshotArtifactRows(snapshotArtifactChunk{Collection: SnapshotArtifactSystem, Rows: 1},
+			_, err := consumeSnapshotArtifactRows(snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
 				payload, nil, previous, &previousBytes, nil, true, nil, nil)
 			if kind == "valid" && err != nil || kind != "valid" && !errors.Is(err, ErrSnapshotArtifact) {
 				t.Fatalf("historical fence grammar: %v", err)
@@ -929,7 +929,7 @@ func TestSnapshotArtifactLZ4CompressionRoundTripDeterminismAndResume(t *testing.
 	var savedCursorBytes []byte
 	var resumeOffset uint64
 	verified, err := VerifySnapshotArtifact(bytes.NewReader(lz4Bytes), SnapshotArtifactCallbacks{
-		Row: func(collection SnapshotArtifactCollection, key, value []byte) error {
+		Row: func(collection SnapshotArtifactTable, key, value []byte) error {
 			decodedRows = append(decodedRows, snapshotArtifactRow{
 				collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
 			})
@@ -1051,7 +1051,7 @@ func TestSnapshotArtifactLZ4IncompressibleFallbackAndMixedResume(t *testing.T) {
 	var resumeOffset uint64
 	var decoded []snapshotArtifactRow
 	verified, err := VerifySnapshotArtifact(bytes.NewReader(lz4Bytes), SnapshotArtifactCallbacks{
-		Row: func(collection SnapshotArtifactCollection, key, value []byte) error {
+		Row: func(collection SnapshotArtifactTable, key, value []byte) error {
 			decoded = append(decoded, snapshotArtifactRow{
 				collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
 			})

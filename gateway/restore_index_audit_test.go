@@ -60,7 +60,7 @@ func (image restoreAuditImage) source(globals map[string]bool) restoreIndexSourc
 				kind = replicatedstate.RelationGlobalIndex
 			}
 			relations = append(relations, replicatedstate.SnapshotArtifactRelation{
-				Relation: relation, Kind: kind, Collection: []byte(image.tables[ordinal][relation]),
+				Relation: relation, Kind: kind, Table: []byte(image.tables[ordinal][relation]),
 				Rows: uint64(len(rows)),
 			})
 		}

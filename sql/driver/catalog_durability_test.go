@@ -60,10 +60,10 @@ func TestCatalogFenceFailureKeepsPublishedDefinition(t *testing.T) {
 }
 
 func TestDroppedTableCleanupFailureRetainsLaterWork(t *testing.T) {
-	closeFailure := errors.New("injected retired collection close failure")
+	closeFailure := errors.New("injected retired table close failure")
 	calls := 0
 	database := &database{
-		closeCollection: func(*durable.Collection) error {
+		closeTable: func(*durable.Table) error {
 			calls++
 			if calls == 1 {
 				return closeFailure
@@ -71,8 +71,8 @@ func TestDroppedTableCleanupFailureRetainsLaterWork(t *testing.T) {
 			return nil
 		},
 		retired: []retiredTable{
-			{name: "first", collection: new(durable.Collection)},
-			{name: "second", collection: new(durable.Collection)},
+			{name: "first", collection: new(durable.Table)},
+			{name: "second", collection: new(durable.Table)},
 		},
 	}
 
@@ -493,7 +493,7 @@ func TestFailedFirstWriteCleansTemporaryTableFile(t *testing.T) {
 		)
 	}
 	if database.tables["docs"].collection != nil {
-		t.Fatal("failed first write installed a collection")
+		t.Fatal("failed first write installed a table")
 	}
 	if _, statErr := os.Stat(database.tablePath("docs")); !os.IsNotExist(statErr) {
 		t.Fatalf("failed first-write file = %v, want absent", statErr)

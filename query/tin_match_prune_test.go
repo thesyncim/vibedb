@@ -19,9 +19,9 @@ import (
 func TestSQLMatchPrunesHeapSnapshotScan(t *testing.T) {
 	db := tinMatchDatabase(t, true)
 	catalog := db.Snapshot()
-	snapshot, ok := catalog.Collection("docs")
+	snapshot, ok := catalog.Table("docs")
 	if !ok {
-		t.Fatal("catalog lost collection docs")
+		t.Fatal("catalog lost table docs")
 	}
 	for _, tc := range []struct {
 		name  string
@@ -98,9 +98,9 @@ func TestSQLMatchPrunesHeapSnapshotScan(t *testing.T) {
 func TestSQLMatchPrunesBooleanCombinations(t *testing.T) {
 	db := tinMatchDatabase(t, true)
 	catalog := db.Snapshot()
-	snapshot, ok := catalog.Collection("docs")
+	snapshot, ok := catalog.Table("docs")
 	if !ok {
-		t.Fatal("catalog lost collection docs")
+		t.Fatal("catalog lost table docs")
 	}
 	for _, tc := range []struct {
 		name   string
@@ -200,9 +200,9 @@ func TestSQLMatchPrunesBooleanCombinations(t *testing.T) {
 func TestSQLMatchPruningDeclinesUnbound(t *testing.T) {
 	db := tinMatchDatabase(t, true)
 	catalog := db.Snapshot()
-	snapshot, ok := catalog.Collection("docs")
+	snapshot, ok := catalog.Table("docs")
 	if !ok {
-		t.Fatal("catalog lost collection docs")
+		t.Fatal("catalog lost table docs")
 	}
 	q := Select(Path("id")).Where(Match("body", "luxury")).OrderBy("id", Asc)
 	plan, err := q.compiled()
@@ -227,7 +227,7 @@ func TestSQLMatchPruningDeclinesUnbound(t *testing.T) {
 // ones keep the rechecked scan; both must answer the hand-derived sets.
 func TestSQLMatchExactSkipCoversMutations(t *testing.T) {
 	db := &store.Database{}
-	coll, err := db.CreateCollection("docs", store.Options{})
+	coll, err := db.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,9 +307,9 @@ func TestSQLMatchExactSkipCoversMutations(t *testing.T) {
 // the second snapshot must see the new document, the first must not.
 func TestSQLMatchParseReuseAcrossSnapshots(t *testing.T) {
 	db := tinMatchDatabase(t, true)
-	coll, ok := db.Collection("docs")
+	coll, ok := db.Table("docs")
 	if !ok {
-		t.Fatal("docs collection missing")
+		t.Fatal("docs table missing")
 	}
 	statement, err := PrepareStatement(
 		`SELECT o.id FROM docs AS o WHERE o.body ==> 'luxury' ORDER BY o.id`,

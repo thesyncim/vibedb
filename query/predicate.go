@@ -102,7 +102,7 @@ const (
 	predCmpPath
 	// predCmpPathBound is the correlated form of predCmpPath: one local path is
 	// compared with one immutable outer scalar slot. It is deliberately not
-	// predCmpBound. A schemaless local collection may contain a live value whose
+	// predCmpBound. A schemaless local table may contain a live value whose
 	// SQL domain disagrees with the slot, and a scalar index would prune that row
 	// before the runtime can report PostgreSQL's undefined operator. Keeping a
 	// distinct kind makes every existing candidate and direct-answer switch fail
@@ -601,7 +601,7 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 		cp.needles = needles
 		// The Segment posting layer addresses one top-level field, so a
 		// membership prunes there only when every alternative has a needle and
-		// the path is that narrow shape. Declared collection indexes are matched
+		// the path is that narrow shape. Declared table indexes are matched
 		// later, against the snapshot's own catalog.
 		if len(needles) == len(lits) && len(lits) > 0 && reg.paths[col].single {
 			cp.probe = postProbe{kind: postIn, path: reg.paths[col].name}
@@ -721,7 +721,7 @@ func (c *compiler) compilePredicate(p Predicate, reg *pathRegistry) (*compiledPr
 			// Segment postings address one top-level field. A root-object
 			// containment predicate can therefore use the same derived scalar
 			// equality as a sound candidate bound; nested forms are handled by
-			// declared collection indexes below.
+			// declared table indexes below.
 			if base == "" {
 				cp.probe = postProbe{kind: postEq, path: key, needle: value}
 			}
@@ -923,7 +923,7 @@ func (c *compiler) pointerChild(base, key string) string {
 // for a one-member object needle. The derived equality is safe as a Segment
 // posting bound because JSON object containment resolves that member through
 // the same last-key and exact-scalar semantics as an exact index. Declared
-// collection indexes use scalarObjectContainmentPlan for wider nested scalar
+// table indexes use scalarObjectContainmentPlan for wider nested scalar
 // objects. Compilation may allocate for an escaped key or the tiny scalar
 // tape; execution does not.
 func (c *compiler) singleScalarObjectContainmentProbe(needle vibejson.Index) (string, vibejson.Index, bool, error) {

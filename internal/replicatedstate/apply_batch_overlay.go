@@ -39,7 +39,7 @@ var logicalOverlayHashSeed = maphash.MakeSeed()
 // can omit a sequence of logical writes whose net image equals that base.
 type logicalOverlay struct {
 	base    *durable.Snapshot
-	live    *durable.Collection
+	live    *durable.Table
 	slots   []uint32
 	entries []logicalOverlayEntry
 	arena   []byte
@@ -255,14 +255,14 @@ func (o *logicalOverlay) recordMutation(
 	descriptors []mutationValueDescriptor,
 ) error {
 	if !mutation.described || int(mutation.descriptorIndex) >= len(descriptors) {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	descriptor := &descriptors[mutation.descriptorIndex]
 	if !mutation.beforeFound && (descriptor.beforeLength != 0 ||
 		descriptor.beforeDigest != ([sha256.Size]byte{})) ||
 		mutation.delete && (descriptor.afterLength != 0 ||
 			descriptor.afterDigest != ([sha256.Size]byte{})) {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	return o.recordResolved(
 		mutation.key, mutation.value, mutation.delete,

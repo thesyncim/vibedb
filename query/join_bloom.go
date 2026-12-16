@@ -7,7 +7,7 @@ import (
 
 // The semi-join reduction filter.
 //
-// A lookup-bound join probes the inner collection once per outer row and prunes
+// A lookup-bound join probes the inner table once per outer row and prunes
 // nothing. That is the right shape when most outer rows match, and the wrong one
 // when most do not: a probe that ends in "no partner" costs a key lookup, a
 // document decode, and an inner predicate evaluation, all to answer no.
@@ -24,7 +24,7 @@ import (
 // # Where the win actually is
 //
 // It is worth being precise, because the obvious intuition is wrong. An outer
-// row whose key is simply absent from the inner collection is already cheap to
+// row whose key is simply absent from the inner table is already cheap to
 // reject: the key lookup misses in the hash directory and returns. The filter
 // saves little there. The rows it saves real work on are the ones whose key is
 // PRESENT but whose inner document fails the inner filter — those pay a full
@@ -187,9 +187,9 @@ func (b *joinBloom) admits(hash uint64, pr *joinProbe) bool {
 	return true
 }
 
-// hashJoinKey hashes a collection key.
+// hashJoinKey hashes a table key.
 //
-// The filter is built and tested over collection keys only, because it exists
+// The filter is built and tested over table keys only, because it exists
 // solely for the lookup strategy and the lookup strategy exists solely for
 // joins against a primary key. That is what keeps this one line rather than a
 // case per scalar kind: extending the filter to an arbitrary join value would

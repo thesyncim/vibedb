@@ -56,10 +56,10 @@ type BundleApplyContractOptions struct {
 // the same validated relation descriptors used by OpenBundle.
 func RelationBundleApplyContractDigest(
 	binding Binding,
-	specs []RelationCollection,
+	specs []RelationTable,
 	options BundleApplyContractOptions,
 ) ([sha256.Size]byte, error) {
-	relations, manifest, err := prepareRelationCollections(binding, specs)
+	relations, manifest, err := prepareRelationTables(binding, specs)
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
@@ -76,20 +76,20 @@ func RelationBundleApplyContractDigest(
 // Memory is O(relation count), never O(row count).
 func CertifyRelationImages(
 	binding Binding,
-	specs []RelationCollection,
+	specs []RelationTable,
 ) (RelationImageCertificate, error) {
 	return certifyRelationImages(binding, specs, nil)
 }
 
-func certifyRelationImages(binding Binding, specs []RelationCollection, audit *SchemaImageAudit) (RelationImageCertificate, error) {
-	relations, manifest, err := prepareRelationCollections(binding, specs)
+func certifyRelationImages(binding Binding, specs []RelationTable, audit *SchemaImageAudit) (RelationImageCertificate, error) {
+	relations, manifest, err := prepareRelationTables(binding, specs)
 	if err != nil {
 		return RelationImageCertificate{}, err
 	}
 	if audit != nil {
 		audit.images = make([]auditedSchemaImage, len(relations))
 		for i := range relations {
-			identity, ok := relations[i].target.Collection.DurableImageIdentity()
+			identity, ok := relations[i].target.Table.DurableImageIdentity()
 			if !ok {
 				return RelationImageCertificate{}, fmt.Errorf("%w: relation %d has no durable image identity", ErrSchemaTransition, relations[i].id)
 			}
@@ -105,7 +105,7 @@ func certifyRelationImages(binding Binding, specs []RelationCollection, audit *S
 	_, _ = cardinality.Write(fixed[:10])
 	var total, nonEmpty uint64
 	for ordinal := range relations {
-		snapshot, snapshotErr := relations[ordinal].target.Collection.Snapshot()
+		snapshot, snapshotErr := relations[ordinal].target.Table.Snapshot()
 		if snapshotErr != nil {
 			return RelationImageCertificate{}, snapshotErr
 		}
@@ -159,7 +159,7 @@ func certifyRelationImages(binding Binding, specs []RelationCollection, audit *S
 	certificate.Witness = relationImageCertificateWitness(certificate)
 	if audit != nil {
 		for i := range relations {
-			if !relations[i].target.Collection.MatchesDurableImage(audit.images[i].identity) {
+			if !relations[i].target.Table.MatchesDurableImage(audit.images[i].identity) {
 				return RelationImageCertificate{}, fmt.Errorf("%w: relation %d changed during audit", ErrSchemaTransition, relations[i].id)
 			}
 		}

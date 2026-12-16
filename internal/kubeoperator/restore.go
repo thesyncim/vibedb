@@ -248,7 +248,7 @@ func openRestoreSchemaSet(raw []byte, operation clusterrestore.Operation, ordina
 func validRestoreTemplate(t restoreSchemaTemplate) bool {
 	if t.Format != 1 || t.Distribution == "" || t.Shard == "" || t.AllocationGeneration == 0 ||
 		t.BaseTable == "" || len(t.DDL) == 0 || t.Apply.MaxSessions == 0 ||
-		t.Apply.RetryWindow == 0 || t.Apply.MaxCollections == 0 ||
+		t.Apply.RetryWindow == 0 || t.Apply.MaxTables == 0 ||
 		t.Apply.MaxDocuments == 0 || t.Apply.MaxBytes == 0 || len(t.Apply.ShardKeys) == 0 {
 		return false
 	}
@@ -284,11 +284,11 @@ func (f *restoreReplicaFactory) manifestMatchesTemplate(manifest replicatedstate
 			return false
 		}
 		if index == 0 {
-			if relation.Kind != replicatedstate.RelationJSON || string(relation.Collection) != f.template.BaseTable {
+			if relation.Kind != replicatedstate.RelationJSON || string(relation.Table) != f.template.BaseTable {
 				return false
 			}
 		} else if relation.Kind != replicatedstate.RelationGlobalIndex ||
-			string(relation.Collection) != f.template.GlobalIndexes[index-1].Table {
+			string(relation.Table) != f.template.GlobalIndexes[index-1].Table {
 			return false
 		}
 	}
@@ -352,7 +352,7 @@ func (f *restoreReplicaFactory) OpenReplica(
 		return restoreservice.ReplicaRoot{}, cause
 	}
 	if f == nil || int(group) >= len(operation.Targets) || replica >= 3 ||
-		string(manifest.UserCollection) != f.template.BaseTable || !f.manifestMatchesTemplate(manifest) ||
+		string(manifest.UserTable) != f.template.BaseTable || !f.manifestMatchesTemplate(manifest) ||
 		operation.TargetCatalogDigest != f.templateDigest ||
 		operation.Certificate.Groups[group].RelationManifestDigest != manifest.RelationManifestDigest {
 		return restoreservice.ReplicaRoot{}, ErrBootstrap
@@ -543,7 +543,7 @@ func executeRestoreDDLs(database *sqldriver.Database, ddls []string) error {
 func restoreApplyOptions(in bootstrapApply) (sqldriver.ReplicatedApplyOptions, error) {
 	options := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: in.MaxSessions, RetryWindow: in.RetryWindow,
-		TxnLimits: durable.TxnLimits{MaxCollections: in.MaxCollections, MaxDocuments: in.MaxDocuments, MaxBytes: in.MaxBytes},
+		TxnLimits: durable.TxnLimits{MaxTables: in.MaxTables, MaxDocuments: in.MaxDocuments, MaxBytes: in.MaxBytes},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:    sqldriver.ReplicatedPlacementProfileFormat,
 			ShardKeys: append([]string(nil), in.ShardKeys...), TupleVersion: distribution.CurrentTupleVersion,

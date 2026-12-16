@@ -11,7 +11,7 @@ import (
 )
 
 // ErrPrimaryBatchUnsupportedLane reports an Update on an ordered-primary
-// collection whose durability lane publishes through the committer generation
+// table whose durability lane publishes through the committer generation
 // fence rather than the canonical dirty frames a primary batch commits on. That
 // is DurabilityAsyncVisible and the journal-less synchronous lane reached by
 // reopening an async-created store as DurabilitySync. The three logical lanes a
@@ -31,11 +31,11 @@ var errPrimaryBatchExactCheckpointRequired = errors.New(
 // fill would rewrite compact primary leaves for the rest of a write burst.
 const primaryOrdinaryOverlayPressureRetries = 3
 
-// primarySlotGeometryMaintained reports whether the collection keeps the
+// primarySlotGeometryMaintained reports whether the table keeps the
 // 256-slot leaf geometry mask probes address. Exact indexes have always
 // required it; tin indexes need the same stable slots for pruned candidate
 // masks, and declare it through the tin flag rather than the physical
-// index count. Scan-oriented collections without either keep unindexed
+// index count. Scan-oriented tables without either keep unindexed
 // stripes of any width.
 func primarySlotGeometryMaintained(root storeio.StateRoot) bool {
 	return root.IndexCount != 0 ||
@@ -44,10 +44,10 @@ func primarySlotGeometryMaintained(root storeio.StateRoot) bool {
 
 // primaryBatchMaintainOverlaySlots reports whether leaves should stay within
 // the 256-slot geometry so every row has a stable 8-bit PostingSlot. Replicated
-// CheckpointGroup collections with primaryUnifiedOverlay maintain 256-slot
+// CheckpointGroup tables with primaryUnifiedOverlay maintain 256-slot
 // leaves even when unindexed so high-churn UPDATEs and bulk DELETEs absorb
 // directly into the in-memory overlay instead of re-encoding wide stripes.
-func (c *Collection) primaryBatchMaintainOverlaySlots(root storeio.StateRoot) bool {
+func (c *Table) primaryBatchMaintainOverlaySlots(root storeio.StateRoot) bool {
 	if primarySlotGeometryMaintained(root) {
 		return true
 	}
@@ -135,8 +135,8 @@ type primaryBatchLeaf struct {
 
 // stagedPrimaryBatch is the opaque product of stagePrimaryBatchLocked: dirty
 // frames and exact-index prep are admitted but not reader-visible. The single-
-// collection Update path fences with a kind-3 journal record before publish;
-// multi-collection commit (T4) fences with a kind-4 conditional record via
+// table Update path fences with a kind-3 journal record before publish;
+// multi-table commit (T4) fences with a kind-4 conditional record via
 // preparePrimaryBatchConditionalLocked, then publishes under externally held
 // snapshot gates.
 type stagedPrimaryBatch struct {
@@ -150,7 +150,7 @@ type stagedPrimaryBatch struct {
 }
 
 // updatePrimaryBatch applies one WriteBatch to the ordered primary graph as one
-// logical failure-atomic publication. It is the engine of Collection.Update.
+// logical failure-atomic publication. It is the engine of Table.Update.
 //
 // Every document is routed and its final leaf frame is prepared before the
 // logical batch becomes durable. If that final image does not fit, one
@@ -160,23 +160,23 @@ type stagedPrimaryBatch struct {
 // reader sees all of the batch or none of it. A failure after topology preparation
 // can leave logical content unchanged while Generation advances.
 //
-// Single-collection Update recomposes stage → kind-3 journal fence → publish
+// Single-table Update recomposes stage → kind-3 journal fence → publish
 // with its own snapshotGate acquisition so on-disk journal bytes stay
 // byte-identical to the pre-phase-split path.
-func (c *Collection) updatePrimaryBatch(fn func(*WriteBatch) error) error {
+func (c *Table) updatePrimaryBatch(fn func(*WriteBatch) error) error {
 	return c.updatePrimaryBatchWithHandle(fn, false)
 }
 
 // updatePrimaryBatchPrivate uses the reusable internal owner wrapper. The
 // callback must remain package-private and must never retain the batch.
-func (c *Collection) updatePrimaryBatchPrivate(fn func(*WriteBatch) error) error {
+func (c *Table) updatePrimaryBatchPrivate(fn func(*WriteBatch) error) error {
 	return c.updatePrimaryBatchWithHandle(fn, true)
 }
 
 // applyPreparedPrimaryBatch commits an already-staged, caller-owned WriteBatch
-// (for example a single-collection Database.Update / UpdateCollections) without
-// cloning its entries, keys, or values into the collection's scratch batch.
-func (c *Collection) applyPreparedPrimaryBatch(batch *WriteBatch) (err error) {
+// (for example a single-table Database.Update / UpdateTables) without
+// cloning its entries, keys, or values into the table's scratch batch.
+func (c *Table) applyPreparedPrimaryBatch(batch *WriteBatch) (err error) {
 	if c == nil {
 		return ErrClosed
 	}
@@ -219,7 +219,7 @@ func (c *Collection) applyPreparedPrimaryBatch(batch *WriteBatch) (err error) {
 	return applyErr
 }
 
-func (c *Collection) updatePrimaryBatchWithHandle(
+func (c *Table) updatePrimaryBatchWithHandle(
 	fn func(*WriteBatch) error,
 	private bool,
 ) (err error) {
@@ -285,7 +285,7 @@ func (c *Collection) updatePrimaryBatchWithHandle(
 // ticket the caller must wait on for the shared sync after releasing the writer
 // (zero when there is nothing to wait on). The sync lane fences before publish
 // inside this call and returns a zero ticket.
-func (c *Collection) applyPrimaryBatch(batch *WriteBatch) (bool, uint64, error) {
+func (c *Table) applyPrimaryBatch(batch *WriteBatch) (bool, uint64, error) {
 	staged, err := c.stagePrimaryBatchLocked(batch)
 	if err != nil {
 		return false, 0, err
@@ -327,21 +327,21 @@ func (c *Collection) applyPrimaryBatch(batch *WriteBatch) (bool, uint64, error) 
 // stagePrimaryBatchLocked materializes any pending overlay, plans and builds
 // every touched leaf, reserves capacity, and admits overflow chains plus leaf
 // frames. It stops before any journal fence: the caller chooses kind-3
-// (single-collection Update) or kind-4 (conditional prepare). The writer must
+// (single-table Update) or kind-4 (conditional prepare). The writer must
 // already be held. On success with live == true the returned unwind clears
 // every admitted frame; call it on any failure before publish. On a no-op
 // batch (absent deletes only) live is false and unwind is a no-op.
-func (c *Collection) stagePrimaryBatchLocked(
+func (c *Table) stagePrimaryBatchLocked(
 	batch *WriteBatch,
 ) (stagedPrimaryBatch, error) {
 	return c.stagePrimaryBatchForJournalLocked(batch, false)
 }
 
-// stagePrimaryBatchConditionalLocked stages a multi-collection target
+// stagePrimaryBatchConditionalLocked stages a multi-table target
 // after reserving room for its larger kind-4 conditional journal record. The
-// ordinary buffered single-collection lane keeps its compact kind-3 journal
+// ordinary buffered single-table lane keeps its compact kind-3 journal
 // policy and physical-checkpoint fallback.
-func (c *Collection) stagePrimaryBatchConditionalLocked(
+func (c *Table) stagePrimaryBatchConditionalLocked(
 	batch *WriteBatch,
 ) (stagedPrimaryBatch, error) {
 	return c.stagePrimaryBatchForJournalLocked(batch, true)
@@ -356,7 +356,7 @@ func (c *Collection) stagePrimaryBatchConditionalLocked(
 // image (or into a later topology split) instead of barrier-folding first.
 // Overlay record or intern pressure folds the live window and retries so a
 // long indexed burst does not fall back to rewriting compact leaves.
-func (c *Collection) stagePrimaryBatchOrdinaryOverlayLocked(
+func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
@@ -403,11 +403,11 @@ func (c *Collection) stagePrimaryBatchOrdinaryOverlayLocked(
 }
 
 // stagePrimaryBatchConditionalOverlayLocked stages inline replacements and
-// unindexed deletes (plus OpaqueValues system-collection updates) into
+// unindexed deletes (plus OpaqueValues system-table updates) into
 // primaryUnifiedOverlay inside a CheckpointGroup. Unlike the ordinary lane,
 // overlay pressure falls through to multi-bucket volatile COW absorb (zero
 // disk fsync) instead of forcing a synchronous CheckpointGroup checkpoint.
-func (c *Collection) stagePrimaryBatchConditionalOverlayLocked(
+func (c *Table) stagePrimaryBatchConditionalOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
@@ -435,7 +435,7 @@ func (c *Collection) stagePrimaryBatchConditionalOverlayLocked(
 	return stagedPrimaryBatch{}, false, nil
 }
 
-func (c *Collection) primaryBatchShouldSkipInsertOverlay(
+func (c *Table) primaryBatchShouldSkipInsertOverlay(
 	state *fileStoreState, batch *WriteBatch,
 ) (bool, error) {
 	if c == nil || batch == nil || state == nil || len(batch.entries) == 0 {
@@ -510,7 +510,7 @@ func (c *Collection) primaryBatchShouldSkipInsertOverlay(
 	return newInserts > majority, nil
 }
 
-func (c *Collection) tryStagePrimaryBatchOrdinaryOverlayLocked(
+func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 	conditional bool,
 ) (staged stagedPrimaryBatch, handled bool, pressure bool, err error) {
@@ -909,10 +909,10 @@ func (c *Collection) tryStagePrimaryBatchOrdinaryOverlayLocked(
 
 // stagePrimaryBatchUnifiedOverlayLocked stages the narrow checkpoint-group
 // row-overlay batch. It deliberately declines unless every mutation is an
-// existing inline replacement in an unindexed, nonopaque collection. The
+// existing inline replacement in an unindexed, nonopaque table. The
 // caller can then use the established COW batch path without changing its
 // topology, overflow, exact-index, or journal behavior.
-func (c *Collection) stagePrimaryBatchUnifiedOverlayLocked(
+func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
@@ -1248,7 +1248,7 @@ func (c *Collection) stagePrimaryBatchUnifiedOverlayLocked(
 // active reader cannot retain. The union is also checked against the bounded
 // pending-parent table even when no reader is active; the materializer appends
 // overlay buckets into that table before it can run its own retirement check.
-func (c *Collection) reservePrimaryUnifiedOverlayRetentionLocked(
+func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 	leaves []primaryBatchLeaf,
 ) error {
 	if c == nil || c.primaryUnifiedOverlay == nil {
@@ -1309,7 +1309,7 @@ func (c *Collection) reservePrimaryUnifiedOverlayRetentionLocked(
 // canAbsorbAllOverlayIntoBatchCOW reports whether the current batch can fold
 // every pending overlay bucket into volatile COW leaves in memory in the same
 // generation without forcing a synchronous disk fsync checkpoint.
-func (c *Collection) canAbsorbAllOverlayIntoBatchCOW() bool {
+func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
@@ -1323,7 +1323,7 @@ func (c *Collection) canAbsorbAllOverlayIntoBatchCOW() bool {
 // appendPendingOverlayLeavesLocked appends any pending overlay bucket not
 // already touched by the current batch as an overlay-only leaf so one volatile
 // COW pass absorbs the entire overlay window in RAM with zero disk fsync.
-func (c *Collection) appendPendingOverlayLeavesLocked(state *fileStoreState) error {
+func (c *Table) appendPendingOverlayLeavesLocked(state *fileStoreState) error {
 	var overlayBuckets [primaryUnifiedOverlayBuckets]storeio.BucketID
 	var overlayKeys [primaryUnifiedOverlayBuckets][]byte
 	count, err := c.primaryUnifiedOverlay.pendingBuckets(
@@ -1364,7 +1364,7 @@ func (c *Collection) appendPendingOverlayLeavesLocked(state *fileStoreState) err
 	return nil
 }
 
-func (c *Collection) stagePrimaryBatchForJournalLocked(
+func (c *Table) stagePrimaryBatchForJournalLocked(
 	batch *WriteBatch, conditional bool,
 ) (stagedPrimaryBatch, error) {
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
@@ -1516,7 +1516,7 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 				// The failed leaf build has not admitted frames or prepared a
 				// conditional record. Let the owning group certify (or, for
 				// WAL-backed groups, fold and publish checkpoint.roots for) the
-				// preceding visible cut before this collection mutates its topology.
+				// preceding visible cut before this table mutates its topology.
 				// Return the exact private sentinel so arbitrary structural or
 				// storage errors remain terminal and cannot be mistaken for this
 				// bounded retry.
@@ -1622,7 +1622,7 @@ func primaryBatchStageAttemptBudget(documents int) (int, bool) {
 
 // unwindStagedPrimaryBatch discards every dirty frame and exact-index record
 // staged for a batch that will not publish. It is idempotent.
-func (c *Collection) unwindStagedPrimaryBatch(staged *stagedPrimaryBatch) {
+func (c *Table) unwindStagedPrimaryBatch(staged *stagedPrimaryBatch) {
 	if staged == nil || !staged.live {
 		return
 	}
@@ -1636,7 +1636,7 @@ func (c *Collection) unwindStagedPrimaryBatch(staged *stagedPrimaryBatch) {
 
 // preparePrimaryBatchConditionalLocked appends one kind-4 conditional batch
 // record for a previously staged batch. forceSync makes the append durable in
-// place; multi-collection commit always passes true so every supported lane
+// place; multi-table commit always passes true so every supported lane
 // fences before the decision record. An append may report failure after its
 // complete checksummed body reached the page cache, and a sync failure may have
 // made that body durable. Both poison with ErrCommitOutcomeUnknown: recovery can
@@ -1645,7 +1645,7 @@ func (c *Collection) unwindStagedPrimaryBatch(staged *stagedPrimaryBatch) {
 // frame admission. This phase therefore only rechecks that immutable plan and
 // appends it; it must never checkpoint or grow after dirty frames have
 // been admitted. The writer must already be held.
-func (c *Collection) preparePrimaryBatchConditionalLocked(
+func (c *Table) preparePrimaryBatchConditionalLocked(
 	staged *stagedPrimaryBatch,
 	markerID [16]byte,
 	markerEpoch, txnID uint64,
@@ -1700,7 +1700,7 @@ func (c *Collection) preparePrimaryBatchConditionalLocked(
 // live window already occupies the overlay) or build one fresh foreground
 // epoch from the final images of all touched buckets. Publication stays
 // atomic and no background or offline maintenance is required.
-func (c *Collection) preparePrimaryBatchExact(
+func (c *Table) preparePrimaryBatchExact(
 	state *fileStoreState, generation uint64,
 ) (primaryExactPrepared, error) {
 	epoch := c.primaryEpoch
@@ -1840,7 +1840,7 @@ func (c *Collection) preparePrimaryBatchExact(
 // row-overlay batch. pressure asks the caller to fold the live overlay window
 // and retry rather than rebuild from leaf images the overlay path never
 // materialized.
-func (c *Collection) preparePrimaryBatchExactOverlayDeltas(
+func (c *Table) preparePrimaryBatchExactOverlayDeltas(
 	generation uint64,
 ) (primaryExactPrepared, bool, error) {
 	epoch := c.primaryEpoch
@@ -1891,7 +1891,7 @@ func (c *Collection) preparePrimaryBatchExactOverlayDeltas(
 // delete is still journaled (it replays as a harmless no-op) but produces no leaf
 // change; the build discovers that and skips it. Nothing here mutates state, so a
 // validation error rejects the whole batch with nothing done.
-func (c *Collection) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) error {
+func (c *Table) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) error {
 	c.batchPrimaryLeaves = c.batchPrimaryLeaves[:0]
 	c.batchPrimaryMutations = c.batchPrimaryMutations[:0]
 	c.batchJournalEntries = c.batchJournalEntries[:0]
@@ -1990,7 +1990,7 @@ func (c *Collection) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) 
 // rejected for topology, journal, retirement, or cache pressure without leaving
 // a dirty frame behind. All chains precede all rewritten leaves, making one
 // monotonically checked FileEnd interval sufficient for the generation.
-func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
+func (c *Table) planPrimaryBatchOverflow(state *fileStoreState) error {
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return storeio.ErrGenerationOrder
@@ -2072,7 +2072,7 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 	return nil
 }
 
-func (c *Collection) primaryBatchHasLiveLeaf() bool {
+func (c *Table) primaryBatchHasLiveLeaf() bool {
 	for i := range c.batchPrimaryLeaves {
 		if !c.batchPrimaryLeaves[i].skip {
 			return true
@@ -2093,7 +2093,7 @@ func (c *Collection) primaryBatchHasLiveLeaf() bool {
 //   - deferred retirement room for superseded leaves and volatile overflow pages;
 //   - durable retirement room for every superseded on-device overflow page;
 //   - admission bookkeeping for every new chain page and leaf.
-func (c *Collection) ensurePrimaryBatchCapacity(conditional bool) (bool, error) {
+func (c *Table) ensurePrimaryBatchCapacity(conditional bool) (bool, error) {
 	return c.ensurePrimaryBatchCapacityWithCharge(conditional, 0)
 }
 
@@ -2101,13 +2101,13 @@ func (c *Collection) ensurePrimaryBatchCapacity(conditional bool) (bool, error) 
 // a caller-supplied bounded metadata allowance from the same dirty-capacity
 // headroom. It prevents tail-router/fold reservations from being treated as a
 // second independent budget beside the pending leaf frames.
-func (c *Collection) ensurePrimaryBatchCapacityWithCharge(
+func (c *Table) ensurePrimaryBatchCapacityWithCharge(
 	conditional bool, extraCharge uint64,
 ) (bool, error) {
 	return c.ensurePrimaryBatchCapacityWithPolicy(conditional, extraCharge, true)
 }
 
-func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
+func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 	conditional bool, extraCharge uint64, checkpointOnPressure bool,
 ) (bool, error) {
 	before := c.automaticCheckpoints.Load()
@@ -2300,7 +2300,7 @@ func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
 // It returns the batch's one published generation. Every final leaf image is
 // derived directly from the previous cut and stamped base+1; mutation count does
 // not inflate generations because no intermediate leaf image is published.
-func (c *Collection) buildPrimaryBatchLeaves(
+func (c *Table) buildPrimaryBatchLeaves(
 	state *fileStoreState,
 ) ([]byte, uint64, error) {
 	baseGen := state.root.Generation
@@ -2355,7 +2355,7 @@ func (c *Collection) buildPrimaryBatchLeaves(
 // rows with the leaf's sorted, deduplicated mutations, places the complete final
 // set once, and encodes one final image. Work is O(base rows + mutations): no
 // intermediate image exists and generation advances exactly once for the leaf.
-func (c *Collection) buildPrimaryBatchLeaf(
+func (c *Table) buildPrimaryBatchLeaf(
 	state *fileStoreState, baseGen uint64, li int,
 ) ([]byte, error) {
 	leaf := &c.batchPrimaryLeaves[li]
@@ -2594,7 +2594,7 @@ func (c *Collection) buildPrimaryBatchLeaf(
 	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
 	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
 	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW {
-		// Slot-rewriting batch on an indexed collection: retain the base
+		// Slot-rewriting batch on an indexed table: retain the base
 		// page so exact preparation can diff contributions. Overlay-absorbed
 		// leaves keep the whole-bucket rebase (the base image alone no
 		// longer describes the read-rule state once overlay rows merge in).
@@ -2606,9 +2606,9 @@ func (c *Collection) buildPrimaryBatchLeaf(
 
 // mergePrimaryBatchLeafRows computes one leaf's final logical row set. Both
 // inputs are lexical and batch keys are deduplicated, so the merge is linear.
-// dst may reuse Collection structural scratch. applied counts effective puts,
+// dst may reuse Table structural scratch. applied counts effective puts,
 // replacements, and present deletes; absent deletes do not force publication.
-func (c *Collection) mergePrimaryBatchLeafRows(
+func (c *Table) mergePrimaryBatchLeafRows(
 	baseRows []storeio.CommonPrimaryLeafRecord,
 	leaf *primaryBatchLeaf,
 	dst []storeio.CommonPrimaryLeafRecord,
@@ -2676,7 +2676,7 @@ func (c *Collection) mergePrimaryBatchLeafRows(
 // deleted in this leaf. A chain at or above the checkpoint base is volatile and
 // can be dropped with its old leaf after the atomic router flip; a lower chain
 // is durable and must be retired by the next checkpoint transaction.
-func (c *Collection) collectPrimaryBatchOverflowRetirements(
+func (c *Table) collectPrimaryBatchOverflowRetirements(
 	baseRows []storeio.CommonPrimaryLeafRecord,
 	leaf *primaryBatchLeaf,
 	bounds storeio.CommonPrimaryLeafBounds,
@@ -2723,7 +2723,7 @@ func (c *Collection) collectPrimaryBatchOverflowRetirements(
 	return nil
 }
 
-func (c *Collection) primaryBatchProspectiveSplitKey(
+func (c *Table) primaryBatchProspectiveSplitKey(
 	rows []storeio.CommonPrimaryLeafRecord,
 ) []byte {
 	if len(rows) == 0 {
@@ -2737,7 +2737,7 @@ func (c *Collection) primaryBatchProspectiveSplitKey(
 // admitPrimaryBatchOverflow materializes every pre-planned new chain. None of
 // these PageRefs is reachable yet; batchPrimaryAdmitted records the exact prefix
 // so any encode/cache/exact/WAL failure can discard all staged frames.
-func (c *Collection) admitPrimaryBatchOverflow() error {
+func (c *Table) admitPrimaryBatchOverflow() error {
 	generation := uint64(0)
 	next := 0
 	// The prepared pieces serve one admission; a repeated admission compresses.
@@ -2786,7 +2786,7 @@ func (c *Collection) admitPrimaryBatchOverflow() error {
 // flips the router, so admitting them all before the journal fence changes nothing
 // a reader can observe. Capacity was reserved, so a failure here is unexpected and
 // unadmits what it staged, leaving nothing visible and nothing journaled.
-func (c *Collection) admitPrimaryBatchLeaves() error {
+func (c *Table) admitPrimaryBatchLeaves() error {
 	for i := range c.batchPrimaryLeaves {
 		leaf := &c.batchPrimaryLeaves[i]
 		if leaf.skip {
@@ -2801,7 +2801,7 @@ func (c *Collection) admitPrimaryBatchLeaves() error {
 	return nil
 }
 
-func (c *Collection) unadmitPrimaryBatchLeaves() {
+func (c *Table) unadmitPrimaryBatchLeaves() {
 	if len(c.batchPrimaryAdmitted) == 0 {
 		return
 	}
@@ -2822,18 +2822,18 @@ func (c *Collection) unadmitPrimaryBatchLeaves() {
 // publish precede the retirement scans, so a reader admitted before the fence
 // is seen by those scans and its frame is deferred, and a reader arriving after
 // the fence takes the gated slow path against the new root.
-func (c *Collection) publishPrimaryBatch(staged stagedPrimaryBatch) {
+func (c *Table) publishPrimaryBatch(staged stagedPrimaryBatch) {
 	c.snapshotGate.Lock()
 	c.publishPrimaryBatchGateHeld(staged)
 	c.snapshotGate.Unlock()
 }
 
 // publishPrimaryBatchGateHeld is the gate-held body of publishPrimaryBatch.
-// Multi-collection commit acquires every target's snapshotGate write side
-// in process-global order before calling this per member; single-collection
+// Multi-table commit acquires every target's snapshotGate write side
+// in process-global order before calling this per member; single-table
 // Update acquires the gate itself via publishPrimaryBatch. The writer must
 // already be held. Infallible by construction — see publishPrimaryBatch.
-func (c *Collection) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
+func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	if staged.tailSplit != nil {
 		c.publishPrimaryTailBatchGateHeld(staged)
 		return

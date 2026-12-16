@@ -231,9 +231,9 @@ func prepareStatementLateral(
 		argParamIdx:  cloner.argParamIdx,
 		hasSynthArgs: hasSynthArgs,
 		bindingUse:   cloner.bindingUse,
-		inherited:  make([]lateralInheritedBinding, len(spec.Bindings)),
-		gates:      cloner.gates,
-		group:      cloner.group.program,
+		inherited:    make([]lateralInheritedBinding, len(spec.Bindings)),
+		gates:        cloner.gates,
+		group:        cloner.group.program,
 		correlation: statementCorrelationPlan{
 			references: cloner.correlation,
 			slots:      len(spec.Bindings),
@@ -1612,7 +1612,7 @@ func (l *statementLateral) materializeRights(
 			l.releaseBinding(frame)
 			continue
 		}
-		nestedSource, err := src.subquerySource(owner.Collection(), op.stmt.Collection())
+		nestedSource, err := src.subquerySource(owner.Table(), op.stmt.Table())
 		if err != nil {
 			l.releaseBinding(frame)
 			return err

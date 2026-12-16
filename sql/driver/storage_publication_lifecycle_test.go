@@ -140,9 +140,9 @@ func TestDiscardTableStorageRetainsOwnershipUntilCloseCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	closeFailure := errors.New("injected incomplete collection close")
+	closeFailure := errors.New("injected incomplete table close")
 	closeCalls := 0
-	database.closeCollection = func(got *durable.Collection) error {
+	database.closeTable = func(got *durable.Table) error {
 		if got != collection {
 			t.Fatalf("close candidate = %p, want %p", got, collection)
 		}
@@ -181,10 +181,10 @@ func TestDiscardTableStorageRetainsOwnershipUntilCloseCompletes(t *testing.T) {
 		t.Fatalf("retry settlement: %v", err)
 	}
 	if closeCalls != 2 {
-		t.Fatalf("collection close calls = %d, want 2", closeCalls)
+		t.Fatalf("table close calls = %d, want 2", closeCalls)
 	}
 	if !collection.CloseCompleted() {
-		t.Fatal("successful retry did not complete collection close")
+		t.Fatal("successful retry did not complete table close")
 	}
 	if candidate.collection != nil || candidate.file != nil {
 		t.Fatalf(
@@ -223,9 +223,9 @@ func TestRetiredConnectorTransfersIncompleteTerminalCloseToProcessOwner(t *testi
 	database.mu.RUnlock()
 	closeFailure := errors.New("injected retryable terminal close")
 	var closeCalls atomic.Int32
-	database.closeCollection = func(got *durable.Collection) error {
+	database.closeTable = func(got *durable.Table) error {
 		if got != collection {
-			t.Errorf("terminal close collection = %p, want %p", got, collection)
+			t.Errorf("terminal close table = %p, want %p", got, collection)
 		}
 		if closeCalls.Add(1) == 1 {
 			return closeFailure
@@ -292,7 +292,7 @@ func TestTerminalCloseDrainsRetiredPathsAfterCompletedStickyError(t *testing.T) 
 			file:    file, collection: collection,
 		}},
 	}
-	database.closeCollection = func(got *durable.Collection) error {
+	database.closeTable = func(got *durable.Table) error {
 		return errors.Join(got.Close(), sticky)
 	}
 	err = database.closeTerminal()

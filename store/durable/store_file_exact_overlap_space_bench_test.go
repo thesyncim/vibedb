@@ -87,7 +87,7 @@ func exactOverlapCorpus(tb testing.TB, rows, cardinality, sharedBytes int) ([]st
 
 func exactOverlapOptions(indexes []store.IndexDefinition) Options {
 	return Options{
-		Collection:    store.Options{ChunkDocuments: 64},
+		Table:         store.Options{ChunkDocuments: 64},
 		ResidentBytes: 256 << 20,
 		Backend:       BackendPortable,
 		Durability:    DurabilityBufferedVisible,
@@ -128,7 +128,7 @@ func exactOverlapBuild(
 	return fileBytes
 }
 
-func exactOverlapOpen(tb testing.TB, path string, indexes []store.IndexDefinition) (*Collection, *os.File) {
+func exactOverlapOpen(tb testing.TB, path string, indexes []store.IndexDefinition) (*Table, *os.File) {
 	tb.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -146,7 +146,7 @@ type exactOverlapCensus struct {
 	extent, catalog, encoded, key, posting, dictionary, metadata int64
 }
 
-func exactOverlapPrimaryCensus(tb testing.TB, collection *Collection) (payload, extent int64) {
+func exactOverlapPrimaryCensus(tb testing.TB, collection *Table) (payload, extent int64) {
 	tb.Helper()
 	router := collection.primaryRouter.Load()
 	if router == nil {
@@ -175,7 +175,7 @@ func exactOverlapPrimaryCensus(tb testing.TB, collection *Collection) (payload, 
 	return payload, extent
 }
 
-func exactOverlapExactCensus(tb testing.TB, collection *Collection) exactOverlapCensus {
+func exactOverlapExactCensus(tb testing.TB, collection *Table) exactOverlapCensus {
 	tb.Helper()
 	var census exactOverlapCensus
 	if collection.primaryEpoch == nil {

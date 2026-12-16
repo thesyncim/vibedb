@@ -453,7 +453,7 @@ func TestGCCorruptionShapeColumn(t *testing.T) {
 						return
 					}
 				}
-				// Retain a column across collections; its values alias the
+				// Retain a column across tables; its values alias the
 				// set's arenas and must stay byte-stable.
 				column := cache.AppendField(nil, set, "q")
 				retained = append(retained, column)
@@ -485,7 +485,7 @@ func TestGCCorruptionShapeColumn(t *testing.T) {
 	}
 }
 
-// Given a Builder-built collection whose repeated document layout was admitted
+// Given a Builder-built table whose repeated document layout was admitted
 // as a document template, when a sparse row gather resolves a top-level field,
 // then it returns the same values a full column scan does.
 //

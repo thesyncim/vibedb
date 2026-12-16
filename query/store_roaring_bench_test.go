@@ -9,7 +9,7 @@ import (
 
 var storeQueryBenchmarkRows int
 
-func benchmarkIndexedCollection(b *testing.B, rows int) store.Snapshot {
+func benchmarkIndexedTable(b *testing.B, rows int) store.Snapshot {
 	b.Helper()
 	builder, err := store.NewBuilder(store.Options{
 		ChunkDocuments: 64,
@@ -45,7 +45,7 @@ func benchmarkIndexedCollection(b *testing.B, rows int) store.Snapshot {
 }
 
 func BenchmarkStoreQueryIndexedProjection(b *testing.B) {
-	snapshot := benchmarkIndexedCollection(b, 100_000)
+	snapshot := benchmarkIndexedTable(b, 100_000)
 	q := Select(Path("id")).Where(Cmp("bucket", Eq, 17))
 	src := FromSnapshot(snapshot)
 	var e Exec
@@ -63,7 +63,7 @@ func BenchmarkStoreQueryIndexedProjection(b *testing.B) {
 }
 
 func BenchmarkStoreQueryIndexedCount(b *testing.B) {
-	snapshot := benchmarkIndexedCollection(b, 100_000)
+	snapshot := benchmarkIndexedTable(b, 100_000)
 	q := Select(Count()).Where(Cmp("bucket", Eq, 17))
 	src := FromSnapshot(snapshot)
 	var e Exec

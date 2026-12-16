@@ -96,7 +96,7 @@ func (a *LocalSourceActions) ExecuteRetireCapture(
 // yet applied the committed retirement still holds the activation row and
 // reports done: applying the retirement detaches the capture and apply then
 // drains its records. Calling it until done==true otherwise leaves the
-// reserved collection empty.
+// reserved table empty.
 func (a *LocalSourceActions) ReclaimRetiredCapture(plan *Plan, limit int) (bool, error) {
 	if a == nil || plan == nil || plan.operation != a.store.operation {
 		return false, ErrInvalidPlan

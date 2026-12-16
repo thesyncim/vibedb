@@ -14,7 +14,7 @@ func deviceAndJournalSyncs(s Stats) uint64 {
 }
 
 // TestDeferSyncsSkipsBarriersAndResumeFences drives a journal-backed
-// synchronous collection through enough batches to fill and split leaves.
+// synchronous table through enough batches to fill and split leaves.
 // While deferred no barrier is issued at all; ResumeSyncs issues the fence and
 // the reopened file holds every acknowledged row.
 func TestDeferSyncsSkipsBarriersAndResumeFences(t *testing.T) {
@@ -54,13 +54,13 @@ func TestDeferSyncsSkipsBarriersAndResumeFences(t *testing.T) {
 		}
 	}
 	if got := deviceAndJournalSyncs(coll.Stats()) - before; got != 0 {
-		t.Fatalf("deferred collection issued %d barriers over %d batches", got, batches)
+		t.Fatalf("deferred table issued %d barriers over %d batches", got, batches)
 	}
 	// Nothing written while deferred is ever recovered, so no batch writes a
 	// recovery record and the journal never grows. The checkpoints that leaf
 	// splits and cache pressure still force skip their own barriers.
 	if got := coll.Stats().JournalStrictRecords - recordsBefore; got != 0 {
-		t.Fatalf("deferred collection appended %d recovery records over %d batches", got, batches)
+		t.Fatalf("deferred table appended %d recovery records over %d batches", got, batches)
 	}
 	if got := fileSize(t, RecoveryJournalPath(path)); got != journalSize {
 		t.Fatalf("recovery journal grew from %d to %d bytes while deferred", journalSize, got)
@@ -184,10 +184,10 @@ func TestDeferSyncsWritesNoRecoveryRecordsOrHolePunches(t *testing.T) {
 		t.Fatal("no checkpoint ran while deferred; the load is too small to exercise the bypass")
 	}
 	if got := deferred.JournalStrictRecords - start.JournalStrictRecords; got != 0 {
-		t.Fatalf("deferred collection appended %d recovery records", got)
+		t.Fatalf("deferred table appended %d recovery records", got)
 	}
 	if got := deferred.JournalAcks - start.JournalAcks; got != 0 {
-		t.Fatalf("deferred collection acknowledged %d mutations through the journal", got)
+		t.Fatalf("deferred table acknowledged %d mutations through the journal", got)
 	}
 	if got := fileSize(t, RecoveryJournalPath(path)); got != journalSize {
 		t.Fatalf("recovery journal grew from %d to %d bytes while deferred", journalSize, got)

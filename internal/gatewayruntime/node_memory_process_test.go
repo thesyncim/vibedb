@@ -38,7 +38,7 @@ const nodeMemoryFillTables = 8
 const nodeMemoryLargeRows = 250
 
 // nodeMemoryTables is how many tables the qualification cluster hosts: each
-// table is one RF3 group with its own collections on every physical node.
+// table is one RF3 group with its own tables on every physical node.
 const nodeMemoryTables = 50
 
 type nodeMemoryCluster struct {
@@ -96,7 +96,7 @@ func startNodeMemoryCluster(t *testing.T, ctx context.Context, nodeBound uint64,
 	})
 	cluster.start(t, ctx, nodeBound)
 	// Tables are created over PostgreSQL DDL after readiness: each is one RF3
-	// group with its own collections on every physical node.
+	// group with its own tables on every physical node.
 	for table := range tables {
 		nodeMemoryExec(t, ctx, cluster.pg[0],
 			fmt.Sprintf("CREATE TABLE nm%02d (id TEXT PRIMARY KEY, v TEXT NOT NULL)", table), "CREATE TABLE")
@@ -234,7 +234,7 @@ func cgroupMemoryLimitForTest() uint64 {
 
 // TestNodeMemoryPlanDevClusterUnderCgroup boots the shipped physical cluster
 // with 50 tables under a container memory limit and no explicit bound: every
-// node derives its plan from the cgroup limit, opens every collection, and
+// node derives its plan from the cgroup limit, opens every table, and
 // serves.
 func TestNodeMemoryPlanDevClusterUnderCgroup(t *testing.T) {
 	if os.Getenv(nodeMemoryProcessEnvironment) != "1" {
@@ -282,7 +282,7 @@ func TestNodeMemoryPlanDevClusterUnderCgroup(t *testing.T) {
 // machine does, then proves the bound is enforced against real memory.
 //
 // Calibration runs under calibrationBound (high enough that no load in this
-// test trips it, yet with a SharePageCache below total collection page-cache
+// test trips it, yet with a SharePageCache below total table page-cache
 // grants so restart exercises the same Open() clean-page reclamation path as
 // enforcement). Written pages enter each node's resident page cache on demand,
 // so after each restart settle() scans the fill tables' value column

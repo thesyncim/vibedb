@@ -342,7 +342,7 @@ bytes. Child roots follow the shard's rule,
   recipe and travel through capture, artifacts, tail, child activation, and
   retained pruning; a plan, capture, or child stage whose recipe routes fewer
   relations than the shard store owns is refused before any state moves. The
-  hidden split-capture collection is created lazily and attached to the
+  hidden split-capture table is created lazily and attached to the
   `CheckpointGroup` only on first split-capture or schema-capture activation
   (or non-empty capture snapshot install) with right-sized cache options
   (`replicatedCaptureDurableOptions`) and no `.rjournal` on WAL-backed shards

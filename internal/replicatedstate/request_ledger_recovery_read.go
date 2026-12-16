@@ -178,12 +178,12 @@ func (m *Machine) RequestLedgerReadInto(
 	if m.publication.Applied < request.MinimumApplied {
 		return RequestLedgerReadResult{}, ErrReadBehind
 	}
-	var catalog [1]durable.NamedCollection
-	catalog[0] = durable.NamedCollection{Name: systemCollectionName, Collection: m.system.Collection}
-	if err := durable.SnapshotCollectionsInto(&m.applyCut, catalog[:]); err != nil {
+	var catalog [1]durable.NamedTable
+	catalog[0] = durable.NamedTable{Name: systemTableName, Table: m.system.Table}
+	if err := durable.SnapshotTablesInto(&m.applyCut, catalog[:]); err != nil {
 		return RequestLedgerReadResult{}, m.fail(err)
 	}
-	snapshot, ok := m.applyCut.CollectionHandle(m.system.Collection)
+	snapshot, ok := m.applyCut.TableHandle(m.system.Table)
 	if !ok || snapshot == nil {
 		return RequestLedgerReadResult{}, m.fail(errors.Join(ErrInconsistentSnapshot, m.applyCut.Close()))
 	}

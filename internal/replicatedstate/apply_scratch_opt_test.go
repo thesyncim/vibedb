@@ -208,8 +208,8 @@ func TestApplyNormalBatchScratchResetParityAndGCSafety(t *testing.T) {
 		}
 		for i := range batchSessions {
 			key := []byte{0, 'w', byte(i), 0xff}
-			bv, bf, bErr := batchFix.user.Collection.AppendRaw(nil, key)
-			sv, sf, sErr := singleFix.user.Collection.AppendRaw(nil, key)
+			bv, bf, bErr := batchFix.user.Table.AppendRaw(nil, key)
+			sv, sf, sErr := singleFix.user.Table.AppendRaw(nil, key)
 			if bErr != nil || sErr != nil || bf != sf || !bytes.Equal(bv, sv) {
 				t.Fatalf("final row %d parity mismatch: batch=(%q,%v,%v) single=(%q,%v,%v)",
 					i, bv, bf, bErr, sv, sf, sErr)

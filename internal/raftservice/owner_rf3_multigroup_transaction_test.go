@@ -1037,7 +1037,7 @@ func newMultiGroupRF3Runtime(
 	}
 	applyOptions := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 32, RetryWindow: 8,
-		TxnLimits: durable.TxnLimits{MaxCollections: 8, MaxDocuments: 1024, MaxBytes: 256 << 20},
+		TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 256 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,

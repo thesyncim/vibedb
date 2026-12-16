@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -39,16 +39,16 @@ func openVerifyTestDB(t *testing.T, names ...string) (*durable.Database, string)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	for _, name := range names {
-		if _, err := db.CreateCollection(name, verifyTestOptions()); err != nil {
-			t.Fatalf("CreateCollection(%s): %v", name, err)
+		if _, err := db.CreateTable(name, verifyTestOptions()); err != nil {
+			t.Fatalf("CreateTable(%s): %v", name, err)
 		}
 	}
 	return db, dir
 }
 
-func collectionPath(t *testing.T, dir, name string) string {
+func tablePath(t *testing.T, dir, name string) string {
 	t.Helper()
-	filename, ok := collectionname.Encode(name)
+	filename, ok := tablename.Encode(name)
 	if !ok {
 		t.Fatalf("encode %q", name)
 	}
@@ -82,11 +82,11 @@ func directoryDigest(t *testing.T, dir string) string {
 func mustUpdateAB(t *testing.T, db *durable.Database) {
 	t.Helper()
 	if err := db.Update(func(batch *durable.DatabaseBatch) error {
-		a, err := batch.Collection("a")
+		a, err := batch.Table("a")
 		if err != nil {
 			return err
 		}
-		b, err := batch.Collection("b")
+		b, err := batch.Table("b")
 		if err != nil {
 			return err
 		}
@@ -145,7 +145,7 @@ func appendConditional(
 	}
 }
 
-// TestVerifyDatabaseCleanPass proves a committed two-collection database
+// TestVerifyDatabaseCleanPass proves a committed two-table database
 // verifies with no pairing findings and exit 0.
 func TestVerifyDatabaseCleanPass(t *testing.T) {
 	db, dir := openVerifyTestDB(t, "a", "b")
@@ -189,12 +189,12 @@ func TestVerifyDatabaseTornDecision(t *testing.T) {
 	fm.Program(storeio.TxnMarkerFaultPlan{
 		Phase: storeio.TxnMarkerFaultTornAppend, AppendIndex: 0,
 	})
-	aStore, aJournal, _ := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
-	bStore, bJournal, _ := readStoreJournalIDs(t, collectionPath(t, dir, "b"))
+	aStore, aJournal, _ := readStoreJournalIDs(t, tablePath(t, dir, "a"))
+	bStore, bJournal, _ := readStoreJournalIDs(t, tablePath(t, dir, "b"))
 	// Torn append writes a prefix and reports the short write. The checksummed
 	// record is incomplete, so inspection retains that residue as the distinct
 	// torn-decision diagnostic.
-	if _, err := marker.AppendDecision(99, []storeio.TxnCollectionRef{
+	if _, err := marker.AppendDecision(99, []storeio.TxnTableRef{
 		{StoreID: aStore, JournalID: aJournal, PreparedGeneration: 2},
 		{StoreID: bStore, JournalID: bJournal, PreparedGeneration: 2},
 	}); !errors.Is(err, io.ErrShortWrite) {
@@ -228,7 +228,7 @@ func TestVerifyDatabaseMissingTarget(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	primary := collectionPath(t, dir, "b")
+	primary := tablePath(t, dir, "b")
 	journal := durable.RecoveryJournalPath(primary)
 	if err := os.Remove(primary); err != nil {
 		t.Fatal(err)
@@ -253,9 +253,9 @@ func TestVerifyDatabaseMissingTarget(t *testing.T) {
 // disagrees with txn.vtm and expects epoch_mismatch.
 func TestVerifyDatabaseEpochMismatch(t *testing.T) {
 	db, dir := openVerifyTestDB(t, "a", "b")
-	// Mint journals with a single-collection write so we have a conditional-
-	// format journal without a multi-collection decision.
-	a, ok := db.Collection("a")
+	// Mint journals with a single-table write so we have a conditional-
+	// format journal without a multi-table decision.
+	a, ok := db.Table("a")
 	if !ok {
 		t.Fatal("missing a")
 	}
@@ -276,7 +276,7 @@ func TestVerifyDatabaseEpochMismatch(t *testing.T) {
 	header := marker.Header()
 	_ = marker.Close()
 
-	_, _, journalPath := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
+	_, _, journalPath := readStoreJournalIDs(t, tablePath(t, dir, "a"))
 	appendConditional(t, journalPath, header.MarkerID, header.Epoch+7, 1, 2)
 
 	before := directoryDigest(t, dir)
@@ -297,7 +297,7 @@ func TestVerifyDatabaseEpochMismatch(t *testing.T) {
 // decision — the offline pairing detector for the silent prefix window.
 func TestVerifyDatabaseInDoubtRecord(t *testing.T) {
 	db, dir := openVerifyTestDB(t, "a", "b")
-	a, ok := db.Collection("a")
+	a, ok := db.Table("a")
 	if !ok {
 		t.Fatal("missing a")
 	}
@@ -318,7 +318,7 @@ func TestVerifyDatabaseInDoubtRecord(t *testing.T) {
 	header := marker.Header()
 	_ = marker.Close()
 
-	_, _, journalPath := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
+	_, _, journalPath := readStoreJournalIDs(t, tablePath(t, dir, "a"))
 	appendConditional(t, journalPath, header.MarkerID, header.Epoch, 9, 2)
 
 	before := directoryDigest(t, dir)
@@ -355,7 +355,7 @@ func TestVerifyDatabaseNeverWrites(t *testing.T) {
 		}},
 		{"in_doubt", func(t *testing.T) string {
 			db, dir := openVerifyTestDB(t, "a")
-			a, _ := db.Collection("a")
+			a, _ := db.Table("a")
 			_ = a.Update(func(batch *durable.WriteBatch) error {
 				return batch.Put([]byte("k"), []byte(`{"n":0}`))
 			})
@@ -368,7 +368,7 @@ func TestVerifyDatabaseNeverWrites(t *testing.T) {
 			}
 			header := marker.Header()
 			_ = marker.Close()
-			_, _, journalPath := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
+			_, _, journalPath := readStoreJournalIDs(t, tablePath(t, dir, "a"))
 			appendConditional(t, journalPath, header.MarkerID, header.Epoch, 1, 2)
 			return dir
 		}},
@@ -404,8 +404,8 @@ func TestVerifyDatabaseDistinctDiagnostics(t *testing.T) {
 		fm.Program(storeio.TxnMarkerFaultPlan{
 			Phase: storeio.TxnMarkerFaultTornAppend, AppendIndex: 0,
 		})
-		aStore, aJournal, _ := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
-		if _, err := marker.AppendDecision(99, []storeio.TxnCollectionRef{{
+		aStore, aJournal, _ := readStoreJournalIDs(t, tablePath(t, dir, "a"))
+		if _, err := marker.AppendDecision(99, []storeio.TxnTableRef{{
 			StoreID: aStore, JournalID: aJournal, PreparedGeneration: 2,
 		}}); !errors.Is(err, io.ErrShortWrite) {
 			t.Fatalf("torn AppendDecision = %v, want io.ErrShortWrite", err)
@@ -423,8 +423,8 @@ func TestVerifyDatabaseDistinctDiagnostics(t *testing.T) {
 		db, dir := openVerifyTestDB(t, "a", "b")
 		mustUpdateAB(t, db)
 		_ = db.Close()
-		_ = os.Remove(collectionPath(t, dir, "b"))
-		_ = os.Remove(durable.RecoveryJournalPath(collectionPath(t, dir, "b")))
+		_ = os.Remove(tablePath(t, dir, "b"))
+		_ = os.Remove(durable.RecoveryJournalPath(tablePath(t, dir, "b")))
 		_, stdout, _ := captureRun(t, "vibedb-verify", "verify", dir)
 		if strings.Contains(stdout, "finding kind=missing_participant") {
 			kinds["missing_participant"] = "missing_participant"
@@ -432,7 +432,7 @@ func TestVerifyDatabaseDistinctDiagnostics(t *testing.T) {
 	})
 	t.Run("collect_epoch", func(t *testing.T) {
 		db, dir := openVerifyTestDB(t, "a")
-		a, _ := db.Collection("a")
+		a, _ := db.Table("a")
 		_ = a.Update(func(batch *durable.WriteBatch) error {
 			return batch.Put([]byte("k"), []byte(`{"n":0}`))
 		})
@@ -445,7 +445,7 @@ func TestVerifyDatabaseDistinctDiagnostics(t *testing.T) {
 		}
 		header := marker.Header()
 		_ = marker.Close()
-		_, _, journalPath := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
+		_, _, journalPath := readStoreJournalIDs(t, tablePath(t, dir, "a"))
 		appendConditional(t, journalPath, header.MarkerID, header.Epoch+3, 1, 2)
 		_, stdout, _ := captureRun(t, "vibedb-verify", "verify", dir)
 		if strings.Contains(stdout, "finding kind=epoch_mismatch") {
@@ -454,7 +454,7 @@ func TestVerifyDatabaseDistinctDiagnostics(t *testing.T) {
 	})
 	t.Run("collect_in_doubt", func(t *testing.T) {
 		db, dir := openVerifyTestDB(t, "a")
-		a, _ := db.Collection("a")
+		a, _ := db.Table("a")
 		_ = a.Update(func(batch *durable.WriteBatch) error {
 			return batch.Put([]byte("k"), []byte(`{"n":0}`))
 		})
@@ -467,7 +467,7 @@ func TestVerifyDatabaseDistinctDiagnostics(t *testing.T) {
 		}
 		header := marker.Header()
 		_ = marker.Close()
-		_, _, journalPath := readStoreJournalIDs(t, collectionPath(t, dir, "a"))
+		_, _, journalPath := readStoreJournalIDs(t, tablePath(t, dir, "a"))
 		appendConditional(t, journalPath, header.MarkerID, header.Epoch, 1, 2)
 		_, stdout, _ := captureRun(t, "vibedb-verify", "verify", dir)
 		if strings.Contains(stdout, "finding kind=in_doubt") {

@@ -952,7 +952,7 @@ func prepareExtendedAggregateStatement(
 			if spec.agg == sqlast.AggJsonAgg && aggPath != nil && len(aggPath.Segments) == 1 &&
 				aggPath.Source >= 0 && aggPath.Source < len(tree.From) {
 				ref := &tree.From[aggPath.Source]
-				if ref.Kind != sqlast.RelationCollection && strings.EqualFold(aggPath.Segments[0].Key, ref.Alias) {
+				if ref.Kind != sqlast.RelationTable && strings.EqualFold(aggPath.Segments[0].Key, ref.Alias) {
 					if outNames := relationOutputNames(ref); len(outNames) > 0 {
 						hasSameCol := false
 						for _, nm := range outNames {
@@ -1487,7 +1487,7 @@ func (s *Statement) runExtAggIntoFrame(
 				st.strTail = nodeID
 			case sqlast.AggArrayAgg, sqlast.AggJsonAgg:
 				if err := reserveExtIntermediate(
-					budget, &charged, "extended aggregate collection",
+					budget, &charged, "extended aggregate table",
 					saturatedBytes(extAggElemNodeBytes, ownCellPayloadBytes(cell)),
 				); err != nil {
 					releaseAll()

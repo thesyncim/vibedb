@@ -47,7 +47,7 @@ func TestSealedRecoveryJournalCreateAndExactOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Open(file, syncPrimaryJournalTestOptions()); !errors.Is(err, ErrSealedJournalCapacity) {
-		t.Fatalf("unqualified sealed collection open = %v, want mismatch", err)
+		t.Fatalf("unqualified sealed table open = %v, want mismatch", err)
 	}
 	_ = file.Close()
 
@@ -86,19 +86,19 @@ func TestSealedTxnLogCreateRecoveryAndExactMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := OpenCollectionsWithTransactions(
+	if _, _, err := OpenTablesWithTransactions(
 		dir, TxnLogOptions{}, nil,
 	); !errors.Is(err, ErrSealedJournalCapacity) {
 		t.Fatalf("unqualified sealed marker recovery = %v, want mismatch", err)
 	}
-	collections, reopened, err := OpenCollectionsWithTransactions(
+	collections, reopened, err := OpenTablesWithTransactions(
 		dir, options, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(collections) != 0 || reopened == nil {
-		t.Fatalf("sealed empty-catalog recovery = %d collections, log %p",
+		t.Fatalf("sealed empty-catalog recovery = %d tables, log %p",
 			len(collections), reopened)
 	}
 	// A sealed marker is part of the exact physical profile. Empty-catalog
@@ -111,7 +111,7 @@ func TestSealedTxnLogCreateRecoveryAndExactMismatch(t *testing.T) {
 	if err = reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenCollectionsWithTransactions(dir, TxnLogOptions{
+	if _, _, err := OpenTablesWithTransactions(dir, TxnLogOptions{
 		Capacity:       capacity + storeio.TxnMarkerMinSectorSize,
 		SealedCapacity: true, PortableCapacity: runtime.GOOS != "linux",
 	}, nil); !errors.Is(err, ErrSealedJournalCapacity) {
@@ -132,7 +132,7 @@ func TestSealedTxnLogRetainsDischargedWindowUntilPressureRecycle(t *testing.T) {
 	}
 	var storeID, journalID [16]byte
 	storeID[0], journalID[0] = 1, 2
-	if _, err := log.marker.AppendDecision(1, []storeio.TxnCollectionRef{{
+	if _, err := log.marker.AppendDecision(1, []storeio.TxnTableRef{{
 		StoreID: storeID, JournalID: journalID, PreparedGeneration: 2,
 	}}); err != nil {
 		t.Fatal(err)
@@ -147,14 +147,14 @@ func TestSealedTxnLogRetainsDischargedWindowUntilPressureRecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	collections, reopened, err := OpenCollectionsWithTransactions(dir, options, nil)
+	collections, reopened, err := OpenTablesWithTransactions(dir, options, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(collections) != 0 || reopened.marker == nil ||
 		reopened.marker.Cursor() == 0 || reopened.undischarged != 0 {
 		t.Fatalf(
-			"discharged sealed recovery = collections %d marker %p cursor %d undischarged %d",
+			"discharged sealed recovery = tables %d marker %p cursor %d undischarged %d",
 			len(collections), reopened.marker, reopened.marker.Cursor(), reopened.undischarged,
 		)
 	}

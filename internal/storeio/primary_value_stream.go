@@ -32,7 +32,7 @@ func NewPrimaryValueGraphStreamBuilder(
 	return NewPrimaryValueGraphStreamBuilderOptions(sink, summaries, false)
 }
 
-// NewPrimaryValueGraphStreamBuilderOptions preserves the collection's opaque
+// NewPrimaryValueGraphStreamBuilderOptions preserves the table's opaque
 // value contract while retaining the same bounded streaming graph build.
 func NewPrimaryValueGraphStreamBuilderOptions(
 	sink PrimaryGraphBuildSink, summaries []vibejson.CompiledPointer, opaque bool,

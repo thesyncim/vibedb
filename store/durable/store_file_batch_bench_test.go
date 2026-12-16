@@ -16,7 +16,7 @@ import (
 // dirty pages before its single publication.
 func benchBatchOptions(documents int) Options {
 	return Options{
-		Collection:    store.Options{ChunkDocuments: 64},
+		Table:         store.Options{ChunkDocuments: 64},
 		ResidentBytes: 512 << 20,
 		Backend:       BackendPortable,
 		// Update is a deferred-canonical publication capability. Benchmark the
@@ -57,11 +57,11 @@ func newMutationBenchCorpus(rows int) mutationBenchCorpus {
 	return corpus
 }
 
-func openMutationBenchCollection(
+func openMutationBenchTable(
 	b *testing.B, options Options, corpus mutationBenchCorpus,
-) (*Collection, func()) {
+) (*Table, func()) {
 	b.Helper()
-	source, err := store.New(options.Collection)
+	source, err := store.New(options.Table)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func openMutationBenchCollection(
 // write path is judged by: wall time and device bytes per document, both
 // amortised over the whole run rather than per call, so arms with different
 // batch sizes are directly comparable.
-func reportBatchWrite(b *testing.B, collection *Collection, base Stats, documents int) {
+func reportBatchWrite(b *testing.B, collection *Table, base Stats, documents int) {
 	b.Helper()
 	if documents == 0 {
 		return
@@ -125,7 +125,7 @@ func reportBatchWrite(b *testing.B, collection *Collection, base Stats, document
 func BenchmarkFileStoreBatchWrite(b *testing.B) {
 	for _, size := range []int{1, 10, 100, 1000} {
 		b.Run(fmt.Sprintf("update/batch=%d", size), func(b *testing.B) {
-			collection, done := openBenchCollection(b, benchBatchOptions(size))
+			collection, done := openBenchTable(b, benchBatchOptions(size))
 			defer done()
 			base := collection.Stats()
 			written := 0
@@ -155,7 +155,7 @@ func BenchmarkFileStoreBatchWrite(b *testing.B) {
 		})
 	}
 	b.Run("put", func(b *testing.B) {
-		collection, done := openBenchCollection(b, benchBatchOptions(1))
+		collection, done := openBenchTable(b, benchBatchOptions(1))
 		defer done()
 		base := collection.Stats()
 		written := 0
@@ -186,7 +186,7 @@ func BenchmarkFileStoreBatchWriteIndexed(b *testing.B) {
 		b.Run(fmt.Sprintf("update/batch=%d", size), func(b *testing.B) {
 			options := benchBatchOptions(size)
 			options.Indexes = indexes
-			collection, done := openBenchCollection(b, options)
+			collection, done := openBenchTable(b, options)
 			defer done()
 			base := collection.Stats()
 			written := 0
@@ -214,7 +214,7 @@ func BenchmarkFileStoreBatchWriteIndexed(b *testing.B) {
 	b.Run("put", func(b *testing.B) {
 		options := benchBatchOptions(1)
 		options.Indexes = indexes
-		collection, done := openBenchCollection(b, options)
+		collection, done := openBenchTable(b, options)
 		defer done()
 		base := collection.Stats()
 		written := 0
@@ -255,7 +255,7 @@ func BenchmarkFileStoreBatchReplace(b *testing.B) {
 			b.Run(fmt.Sprintf("%s/batch=%d", metadata.name, size), func(b *testing.B) {
 				options := benchBatchOptions(size)
 				options.Indexes = metadata.indexes
-				collection, done := openMutationBenchCollection(
+				collection, done := openMutationBenchTable(
 					b, options, corpus,
 				)
 				defer done()
@@ -321,7 +321,7 @@ func BenchmarkFileStoreBatchDelete(b *testing.B) {
 				options := benchBatchOptions(size)
 				options.Indexes = metadata.indexes
 				order := rand.New(rand.NewSource(20260725)).Perm(rows)
-				collection, done := openMutationBenchCollection(
+				collection, done := openMutationBenchTable(
 					b, options, corpus,
 				)
 				base := collection.Stats()
@@ -339,7 +339,7 @@ func BenchmarkFileStoreBatchDelete(b *testing.B) {
 						deviceBytes += stats.DeviceBytes - base.DeviceBytes
 						deviceCommits += stats.DeviceCommits - base.DeviceCommits
 						done()
-						collection, done = openMutationBenchCollection(
+						collection, done = openMutationBenchTable(
 							b, options, corpus,
 						)
 						base = collection.Stats()

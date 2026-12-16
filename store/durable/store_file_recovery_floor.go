@@ -5,7 +5,7 @@ import "github.com/thesyncim/vibedb/internal/storeio"
 // installExactRootRecoveryFloor installs the floor retained by the complete
 // exact-root bank set. A zero floor is never accepted: treating it as an
 // unbounded allocator permission would make a missing bank look safe.
-func (c *Collection) installExactRootRecoveryFloor(floor uint64) error {
+func (c *Table) installExactRootRecoveryFloor(floor uint64) error {
 	if c == nil || floor == 0 {
 		return storeio.ErrInvalidWrite
 	}
@@ -29,7 +29,7 @@ func (c *Collection) installExactRootRecoveryFloor(floor uint64) error {
 // accepted. When maxFileEnd grows, the higher FileEnd protection is published
 // before the generation floor advances; when maxFileEnd shrinks, the generation
 // floor advances first so ftruncate can never outpace the floor.
-func (c *Collection) installExactRootRecoveryFloorAndFileEnd(floor, maxFileEnd uint64) error {
+func (c *Table) installExactRootRecoveryFloorAndFileEnd(floor, maxFileEnd uint64) error {
 	if c == nil || floor == 0 || maxFileEnd == 0 {
 		return storeio.ErrInvalidWrite
 	}
@@ -46,10 +46,10 @@ func (c *Collection) installExactRootRecoveryFloorAndFileEnd(floor, maxFileEnd u
 	return nil
 }
 
-// clearExactRootRecoveryFloor returns a collection to its ordinary local
+// clearExactRootRecoveryFloor returns a table to its ordinary local
 // committer/readers fence. This is only used when an exact-root owner is
 // explicitly detached; ordinary opens never clear a selected floor.
-func (c *Collection) clearExactRootRecoveryFloor() {
+func (c *Table) clearExactRootRecoveryFloor() {
 	if c != nil {
 		c.exactRootRecoveryFloor.Store(0)
 		c.exactRootProtectedFileEnd.Store(0)
@@ -59,7 +59,7 @@ func (c *Collection) clearExactRootRecoveryFloor() {
 // exactRootTailReclaimEnabled reports whether tail trimming and ftruncate may
 // run under the current exact-root recovery configuration. When an exact-root
 // floor is installed without a known protected FileEnd, it fails closed.
-func (c *Collection) exactRootTailReclaimEnabled() bool {
+func (c *Table) exactRootTailReclaimEnabled() bool {
 	if c == nil {
 		return false
 	}
@@ -73,7 +73,7 @@ func (c *Collection) exactRootTailReclaimEnabled() bool {
 // ftruncated without invalidating either physical superblock slot or any
 // selectable exact-root checkpoint bank. Returns (0, false) if exact-root
 // protection is installed without a known FileEnd bound.
-func (c *Collection) safeTruncateFileEnd(maxDurable uint64) (uint64, bool) {
+func (c *Table) safeTruncateFileEnd(maxDurable uint64) (uint64, bool) {
 	if c == nil || maxDurable == 0 {
 		return 0, false
 	}
@@ -91,7 +91,7 @@ func (c *Collection) safeTruncateFileEnd(maxDurable uint64) (uint64, bool) {
 // allocator and physical-release paths. An extent retired at or above this
 // floor may still be named by a reader, a direct-read epoch, the ordinary
 // fallback root, or any selectable exact-root bank.
-func (c *Collection) effectiveRecoveryFloor(current uint64) uint64 {
+func (c *Table) effectiveRecoveryFloor(current uint64) uint64 {
 	if c == nil || current == 0 {
 		return 0
 	}

@@ -128,7 +128,7 @@ func TestCreateBuildsEmptyPrimaryStore(t *testing.T) {
 	}
 }
 
-// TestCreateBuildsEmptyIndexedPrimaryStore verifies an indexed collection is
+// TestCreateBuildsEmptyIndexedPrimaryStore verifies an indexed table is
 // created empty (an empty exact-index root beside the empty primary graph) and
 // that the first indexed Put populates the posting tiles.
 func TestCreateBuildsEmptyIndexedPrimaryStore(t *testing.T) {

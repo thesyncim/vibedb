@@ -30,7 +30,7 @@ func openSourceTopologyPlan(raw []byte, current *gateway.Snapshot, payload remot
 		payload.Catalog < intent.SourceGeneration || current.Generation() < payload.Catalog {
 		return nil, ErrSourceTopology
 	}
-	placement, ok := current.Placement(intent.Collection)
+	placement, ok := current.Placement(intent.Table)
 	if !ok || placement.Distribution != intent.Source.Distribution || !slices.Equal(placement.Columns, intent.Columns) {
 		return nil, ErrSourceTopology
 	}
@@ -57,7 +57,7 @@ func openSourceTopologyPlan(raw []byte, current *gateway.Snapshot, payload remot
 	if err != nil {
 		return nil, ErrSourceTopology
 	}
-	partitioner, err := rangesplit.NewPartitioner(split, intent.Collection, intent.Columns, intent.Source.BucketBits)
+	partitioner, err := rangesplit.NewPartitioner(split, intent.Table, intent.Columns, intent.Source.BucketBits)
 	if err != nil {
 		return nil, ErrSourceTopology
 	}

@@ -28,16 +28,16 @@ type compiledPath struct {
 	pointer vibejson.CompiledPointer // the full pointer otherwise
 
 	// join is the slot of the join clause this path reads, or joinPathOuter for
-	// a path in the driving collection. It is what lets one column space hold
+	// a path in the driving table. It is what lets one column space hold
 	// both sides of a fan-out join: extraction routes on it, and everything
 	// downstream — projection, ordering, grouping, aggregation — indexes the
-	// resulting column by row without knowing which collection filled it.
+	// resulting column by row without knowing which table filled it.
 	join int
 }
 
-// joinPathOuter marks a compiled path in the driving collection. It is the
+// joinPathOuter marks a compiled path in the driving table. It is the
 // zero-value-hostile spelling on purpose: a path that never went through alias
-// resolution must not silently read the first join's collection.
+// resolution must not silently read the first join's table.
 const joinPathOuter = -1
 
 // compilePath compiles a path spec. A leading slash (or the empty string)
@@ -91,7 +91,7 @@ func rawTopLevelPointerName(spec string) (string, bool) {
 
 func (p compiledPath) pointerForStore() vibejson.CompiledPointer { return p.pointer }
 
-// indexPath returns the canonical RFC 6901 spelling used by declared collection
+// indexPath returns the canonical RFC 6901 spelling used by declared table
 // indexes. Query's dotted syntax is a front-end convenience; index matching is
 // performed only on this exact compiled form.
 func (p compiledPath) indexPath() string {

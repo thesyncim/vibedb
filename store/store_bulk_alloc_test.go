@@ -139,7 +139,7 @@ func TestStoreBuilderBulkLoadAllocation(t *testing.T) {
 		keys[i] = fmt.Sprintf("doc:%08d", i)
 		bodies[i] = storeBulkDoc(i)
 	}
-	var collection *Collection
+	var collection *Table
 	bytes, allocs := storeBulkAllocated(func() {
 		builder, err := NewBuilder(Options{})
 		if err != nil {
@@ -173,14 +173,14 @@ func TestStoreBuilderBulkLoadAllocation(t *testing.T) {
 	}
 }
 
-// TestStoreCollectionReplaceAllocation bounds one replacement into a full
+// TestStoreTableReplaceAllocation bounds one replacement into a full
 // chunk. Every rebuild parses exactly one document, and without a reservation
 // that one parse always ran twice over: the 16-entry arena minimum fits no real
 // document, so the build failed with ErrIndexFull and reran into a len(src)+2
 // scratch tape an order of magnitude larger than the document's own, which
 // sealIngest then discarded inside the same rebuild.
-func TestStoreCollectionReplaceAllocation(t *testing.T) {
-	collection := &Collection{}
+func TestStoreTableReplaceAllocation(t *testing.T) {
+	collection := &Table{}
 	for i := range MaxChunkDocuments {
 		if _, err := collection.Put(fmt.Sprintf("k%02d", i), storeBulkDoc(i)); err != nil {
 			t.Fatal(err)
@@ -206,16 +206,16 @@ func TestStoreCollectionReplaceAllocation(t *testing.T) {
 	}
 }
 
-// TestStoreCollectionReplaceReservationKeepsExactTapes is the correctness half
+// TestStoreTableReplaceReservationKeepsExactTapes is the correctness half
 // of the reservation: prepareStoreSegment now hands buildDoc an arena the
 // document is expected to fit in, but a published chunk must still retain the
 // exact tape and no arena, and must still answer byte-identically. It carries no
 // allocation assertion so the race and checkptr jobs, which skip Alloc tests,
 // keep running it.
-func TestStoreCollectionReplaceReservationKeepsExactTapes(t *testing.T) {
+func TestStoreTableReplaceReservationKeepsExactTapes(t *testing.T) {
 	for _, name := range []string{"same-size", "shorter", "longer", "degenerate"} {
 		t.Run(name, func(t *testing.T) {
-			collection := &Collection{}
+			collection := &Table{}
 			want := make(map[string]string)
 			for i := range MaxChunkDocuments {
 				key := fmt.Sprintf("k%02d", i)
@@ -298,7 +298,7 @@ func TestStoreCollectionReplaceReservationKeepsExactTapes(t *testing.T) {
 // reservations change only how much is allocated, never what is stored: a
 // corpus whose row sizes swing across pages exercises both the reservation that
 // carries over and the resample that replaces it, and every row must read back
-// byte-identically through the compacted collection.
+// byte-identically through the compacted table.
 func TestStoreBuilderPageReservationRoundTrips(t *testing.T) {
 	for _, options := range []Options{
 		{},

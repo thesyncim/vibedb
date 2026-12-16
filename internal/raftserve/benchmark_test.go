@@ -247,7 +247,7 @@ func newRealAppliedBatchSettlementCycleWithIdentity(
 	cycle.commands = make([][]byte, matched)
 	for index := range cycle.commands {
 		// Prime one retained completion in each distinct session. The first
-		// execution may split at the system-collection physical batch limit; the
+		// execution may split at the system-table physical batch limit; the
 		// replay below has no per-session writes and forms one 128-entry batch.
 		command := servingCommand(base, epochs[index], 2)
 		tenantLength := 1 + (index*131)%replication.MaxIdentityBytes

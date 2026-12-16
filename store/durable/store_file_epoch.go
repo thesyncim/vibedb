@@ -6,7 +6,7 @@ import "github.com/thesyncim/vibedb/internal/storeio"
 // lane that cannot publish a packed logical suffix. Keeping it separate makes
 // the mature async/indexed/schema point-read instruction path pay no cut load,
 // large view return, or extra pointer validation.
-func (c *Collection) enterPhysicalReadEpoch() (
+func (c *Table) enterPhysicalReadEpoch() (
 	*fileStoreState, storeio.ReadEpoch, bool,
 ) {
 	state, err := c.readerFileState()
@@ -37,7 +37,7 @@ func (c *Collection) enterPhysicalReadEpoch() (
 // correct for every case the fast path declines. The slot protects the physical
 // root generation even when the logical overlay cut is newer; overlay filtering
 // continues to use view.generation.
-func (c *Collection) enterReadEpoch() (
+func (c *Table) enterReadEpoch() (
 	fileLogicalView, storeio.ReadEpoch, bool,
 ) {
 	if !c.packedLogicalCutEnabled() {
@@ -56,7 +56,7 @@ func (c *Collection) enterReadEpoch() (
 // enterPackedReadEpoch is enterReadEpoch after one outer active-certificate
 // check. Avoiding repeated sticky-disable loads keeps the competitive packed
 // point-read lane to the one cut load its semantics require.
-func (c *Collection) enterPackedReadEpoch() (
+func (c *Table) enterPackedReadEpoch() (
 	fileLogicalView, storeio.ReadEpoch, bool,
 ) {
 	view, err := c.sampleVisiblePackedLogicalView()
@@ -84,7 +84,7 @@ func (c *Collection) enterPackedReadEpoch() (
 // snapshot gate is write-held and a reader fence is raised: the gate freezes
 // lease acquisition and the fence diverts new epoch entries, so the combined
 // answer stays true until the fence drops.
-func (c *Collection) anyActiveReaders() bool {
+func (c *Table) anyActiveReaders() bool {
 	return c.leases.AnyActive() || c.readEpochs.AnyActive()
 }
 
@@ -98,7 +98,7 @@ type fileReaderSummary struct {
 // readerSummary combines both lifetime registries. Logical generation remains
 // the age/reporting reference, while a packed direct reader contributes its
 // older physical retention floor through ReadEpochs.Stats.
-func (c *Collection) readerSummary(current uint64) fileReaderSummary {
+func (c *Table) readerSummary(current uint64) fileReaderSummary {
 	leases := c.leases.Stats(current)
 	epochs := c.readEpochs.Stats(current)
 	minimum := min(leases.MinimumGeneration, epochs.MinimumGeneration)
@@ -115,7 +115,7 @@ func (c *Collection) readerSummary(current uint64) fileReaderSummary {
 // gate instead of spinning, and must pair it with endReaderFence after its
 // dependent publication (router update, visible state, cache unreachability)
 // is complete.
-func (c *Collection) beginReaderFence() { c.readEpochs.BeginWriterFence() }
+func (c *Table) beginReaderFence() { c.readEpochs.BeginWriterFence() }
 
 // endReaderFence releases the divert raised by beginReaderFence.
-func (c *Collection) endReaderFence() { c.readEpochs.EndWriterFence() }
+func (c *Table) endReaderFence() { c.readEpochs.EndWriterFence() }

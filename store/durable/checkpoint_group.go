@@ -16,8 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
 // A CheckpointGroup is the fixed-membership durability owner used by local
@@ -72,10 +72,10 @@ var checkpointRetentionWitnessDomain = []byte(
 
 var (
 	// ErrCheckpointGroupOwned reports a direct generic mutation, Flush, Close,
-	// or UpdateCollections call against a collection/TxnLog exclusively attached
+	// or UpdateTables call against a table/TxnLog exclusively attached
 	// to a CheckpointGroup.
 	ErrCheckpointGroupOwned = errors.New(
-		"vibedb: collection and transaction log are exclusively owned by a checkpoint group",
+		"vibedb: table and transaction log are exclusively owned by a checkpoint group",
 	)
 	// ErrCheckpointGroupPressure is a pre-publication signal. A physical
 	// checkpoint would otherwise persist a reader-visible replicated suffix past
@@ -85,7 +85,7 @@ var (
 		"vibedb: checkpoint group must advance before this mutation can be admitted",
 	)
 	// errCheckpointGroupCertificationRequired is emitted only when a primary
-	// structural split reaches the collection's physical fence with a visible
+	// structural split reaches the table's physical fence with a visible
 	// group suffix that is not yet certified. The group handles this exact
 	// sentinel after the inner commit attempt has unwound, certifies the existing
 	// cut, and retries the unchanged transition. Other pressure errors retain
@@ -107,7 +107,7 @@ var (
 	)
 	// ErrCheckpointGroupRecoveryRequired reports use of NewCheckpointGroup
 	// beside an existing certificate. Existing format 0 must be opened through
-	// OpenCollectionsWithCheckpointGroup so no generic recovery can commit an
+	// OpenTablesWithCheckpointGroup so no generic recovery can commit an
 	// uncertified marker suffix before the certificate is consulted.
 	ErrCheckpointGroupRecoveryRequired = errors.New(
 		"vibedb: checkpoint group requires certificate-authoritative recovery",
@@ -156,10 +156,10 @@ type CheckpointGroupOptions struct {
 	// exact-root-vector checkpoint (checkpoint.roots).
 	WALBacked bool
 	// WALBackedAdoptExisting permits NewCheckpointGroup(WALBacked: true) to
-	// adopt primary-layout collections that were originally opened with a
+	// adopt primary-layout tables that were originally opened with a
 	// recovery journal (detaching and truncating their .rjournal sidecars) and
 	// an unused freshly-minted txn.vtm marker. Direct callers using fresh
-	// journal-less buffered collections leave this false.
+	// journal-less buffered tables leave this false.
 	WALBackedAdoptExisting bool
 	// WALBackedGroupID and WALBackedLineage optionally bind the exact-root
 	// vector's group and lineage identity when WALBacked is true. Zero values
@@ -187,11 +187,11 @@ type CheckpointGroupSeed struct {
 	Images []CheckpointGroupSeedImage
 }
 
-// CheckpointGroupSeedImage binds one imported collection handle to the exact
-// generation authenticated by its preparation scan. Collection identity avoids
+// CheckpointGroupSeedImage binds one imported table handle to the exact
+// generation authenticated by its preparation scan. Table identity avoids
 // a second string-keyed membership domain at the scan-to-ownership handoff.
 type CheckpointGroupSeedImage struct {
-	Collection *Collection
+	Table      *Table
 	Generation uint64
 }
 
@@ -296,7 +296,7 @@ func (w CheckpointRetentionWitness) IsZero() bool {
 type checkpointGroupMember struct {
 	name       string
 	nameDigest [sha256.Size]byte
-	collection *Collection
+	collection *Table
 	storeID    [16]byte
 	journalID  [16]byte
 }
@@ -320,7 +320,7 @@ type checkpointGroupCertificate struct {
 	members             []checkpointGroupMember
 }
 
-// CheckpointGroup exclusively owns one TxnLog and a fixed collection set. It
+// CheckpointGroup exclusively owns one TxnLog and a fixed table set. It
 // uses an internal transaction ordinal, separate from the Raft index, so a
 // same-index snapshot-base metadata publication can be certified without
 // weakening consecutive Raft apply validation.
@@ -333,8 +333,8 @@ type CheckpointGroup struct {
 
 	log          *TxnLog
 	members      []checkpointGroupMember
-	namedMembers []NamedCollection
-	byName       map[string]*Collection
+	namedMembers []NamedTable
+	byName       map[string]*Table
 	opts         CheckpointGroupOptions
 	file         *os.File
 	fileInfo     os.FileInfo
@@ -401,14 +401,14 @@ type checkpointGroupBatchWorkspace struct {
 	byName        map[string]*WriteBatch
 	writeBackings []writeBatchWorkspace
 	batches       []*WriteBatch
-	dirty         []NamedCollection
-	order         []NamedCollection
+	dirty         []NamedTable
+	order         []NamedTable
 	staged        []stagedPrimaryBatch
-	targets       []storeio.TxnCollectionRef
+	targets       []storeio.TxnTableRef
 }
 
 func (workspace *checkpointGroupBatchWorkspace) prepare(
-	members []NamedCollection,
+	members []NamedTable,
 ) (*DatabaseBatch, error) {
 	if len(members) == 0 {
 		return nil, nil
@@ -416,28 +416,28 @@ func (workspace *checkpointGroupBatchWorkspace) prepare(
 	for index := range members {
 		member := members[index]
 		if member.Name == "" {
-			return nil, ErrCollectionName
+			return nil, ErrTableName
 		}
-		if member.Collection == nil {
-			return nil, fmt.Errorf("%w: nil collection %q", ErrTxnCollection, member.Name)
+		if member.Table == nil {
+			return nil, fmt.Errorf("%w: nil table %q", ErrTxnTable, member.Name)
 		}
 		if member.BatchDocumentsHint < 0 ||
-			member.BatchDocumentsHint > member.Collection.options.MaxBatchDocuments {
+			member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
 			return nil, fmt.Errorf(
-				"%w: collection %q batch hint %d exceeds [0,%d]",
-				ErrTxnCollection, member.Name, member.BatchDocumentsHint,
-				member.Collection.options.MaxBatchDocuments,
+				"%w: table %q batch hint %d exceeds [0,%d]",
+				ErrTxnTable, member.Name, member.BatchDocumentsHint,
+				member.Table.options.MaxBatchDocuments,
 			)
 		}
 		for prior := range index {
 			if members[prior].Name == member.Name {
 				return nil, fmt.Errorf(
-					"%w: duplicate name %q", ErrTxnCollection, member.Name,
+					"%w: duplicate name %q", ErrTxnTable, member.Name,
 				)
 			}
-			if members[prior].Collection == member.Collection {
+			if members[prior].Table == member.Table {
 				return nil, fmt.Errorf(
-					"vibedb: one durable collection cannot be cataloged as both %q and %q",
+					"vibedb: one durable table cannot be cataloged as both %q and %q",
 					members[prior].Name, member.Name,
 				)
 			}
@@ -474,10 +474,10 @@ func (workspace *checkpointGroupBatchWorkspace) prepare(
 	}
 	for index, member := range members {
 		backing := &workspace.writeBackings[index]
-		backing.collection = member.Collection
+		backing.collection = member.Table
 		hint := member.BatchDocumentsHint
 		if hint == 0 {
-			hint = member.Collection.options.MaxBatchDocuments
+			hint = member.Table.options.MaxBatchDocuments
 		}
 		backing.ensurePositionCapacity(hint)
 		backing.reset()
@@ -538,7 +538,7 @@ var (
 	checkpointGroupCertificateCloseHook              func(*os.File) error
 	checkpointGroupGenericDatabaseAfterPrecheckHook  func()
 	// checkpointGroupNamespaceLease serializes the in-process engine entry
-	// points that can create/open a collection with the activation scan and
+	// points that can create/open a table with the activation scan and
 	// fixed-name certificate publication. It is intentionally process-global:
 	// activation is rare, and avoiding a path-keyed lease keeps symlink/rename
 	// aliases from splitting the fence. Cross-process catalog ownership remains
@@ -559,7 +559,7 @@ var (
 // reminting only a nonzero-base marker. A clean base-zero owner is an exact
 // no-op; a base-zero owner with ordinary staged data is folded without changing
 // marker identity. Any uncertain remove/remint outcome poisons the live log and
-// every registered collection; reopen is then the only recovery path.
+// every registered table; reopen is then the only recovery path.
 func (l *TxnLog) ResetDischargedForCheckpointGroupActivation() error {
 	if l == nil {
 		return fmt.Errorf("vibedb: transaction log directory is not open")
@@ -584,13 +584,13 @@ func (l *TxnLog) ResetDischargedForCheckpointGroupActivation() error {
 	if err := rejectCheckpointGroupCertificate(l.root); err != nil {
 		return err
 	}
-	registered := l.registeredCollections()
+	registered := l.registeredTables()
 	for _, collection := range registered {
 		if collection == nil {
-			return fmt.Errorf("%w: nil registered collection", ErrTxnCollection)
+			return fmt.Errorf("%w: nil registered table", ErrTxnTable)
 		}
 	}
-	sortCollectionSnapshotOrder(registered)
+	sortTableSnapshotOrder(registered)
 	for _, collection := range registered {
 		collection.writer.Lock()
 	}
@@ -717,7 +717,7 @@ func (l *TxnLog) poisonCheckpointGroupActivationBaselineLocked(cause error) erro
 		poisoned = errors.Join(l.poison, poisoned)
 	}
 	l.poison = poisoned
-	for _, collection := range l.registeredCollections() {
+	for _, collection := range l.registeredTables() {
 		_ = joinCatalogCommitOutcomeUnknown(collection, poisoned)
 	}
 	return poisoned
@@ -751,7 +751,7 @@ func rejectCheckpointGroupCertificate(root *os.Root) error {
 }
 
 // rejectCheckpointGroupCertificateForFile extends the persistent fence to the
-// standalone collection opener. A caller-owned descriptor does not retain its
+// standalone table opener. A caller-owned descriptor does not retain its
 // parent directory, so prove its current regular entry and directory identity
 // before trusting the sibling-certificate lookup. This is the same descriptor
 // identity contract used by transaction recovery.
@@ -806,13 +806,13 @@ func acquireCheckpointGroupRecoveryNamespace() (func(), error) {
 
 // NewCheckpointGroup creates format 0 at cut zero. An existing certificate is
 // never adopted from generic-recovered handles: callers must reopen it through
-// OpenCollectionsWithCheckpointGroup so an uncertified marker suffix cannot be
+// OpenTablesWithCheckpointGroup so an uncertified marker suffix cannot be
 // folded before the certificate is consulted. Format 0 is created only when
 // every member is logically empty and txn.vtm is at its clean zero-base
 // baseline; this is the crash-safe first-activation seam.
 func NewCheckpointGroup(
 	log *TxnLog,
-	members []NamedCollection,
+	members []NamedTable,
 	options CheckpointGroupOptions,
 ) (*CheckpointGroup, error) {
 	return newCheckpointGroup(log, members, options, nil)
@@ -826,7 +826,7 @@ func NewCheckpointGroup(
 // the exclusively attached group.
 func NewSeededCheckpointGroup(
 	log *TxnLog,
-	members []NamedCollection,
+	members []NamedTable,
 	seed CheckpointGroupSeed,
 	options CheckpointGroupOptions,
 ) (*CheckpointGroup, error) {
@@ -835,7 +835,7 @@ func NewSeededCheckpointGroup(
 
 func newCheckpointGroup(
 	log *TxnLog,
-	members []NamedCollection,
+	members []NamedTable,
 	options CheckpointGroupOptions,
 	seed *CheckpointGroupSeed,
 ) (*CheckpointGroup, error) {
@@ -853,7 +853,7 @@ func newCheckpointGroup(
 	if log == nil {
 		return nil, fmt.Errorf("%w: nil transaction log", ErrCheckpointGroupOwned)
 	}
-	if err := log.ValidateCollections(members); err != nil {
+	if err := log.ValidateTables(members); err != nil {
 		return nil, err
 	}
 	var seedApplied uint64
@@ -863,25 +863,25 @@ func newCheckpointGroup(
 		if err != nil {
 			return nil, err
 		}
-		var seedCollection *Collection
+		var seedTable *Table
 		for _, member := range ordered {
 			if member.name == seed.Member && member.nameDigest == seedMember {
-				seedCollection = member.collection
+				seedTable = member.collection
 			}
 		}
-		if seedCollection == nil {
+		if seedTable == nil {
 			return nil, fmt.Errorf("%w: seed member is outside fixed membership", ErrCheckpointGroupOwned)
 		}
 		if len(seed.Images) != len(ordered)-1 && len(seed.Images) != len(ordered) {
 			return nil, fmt.Errorf("%w: imported image witness count", ErrCheckpointGroupSeedChanged)
 		}
 		for i, image := range seed.Images {
-			if image.Collection == nil || image.Generation == 0 {
+			if image.Table == nil || image.Generation == 0 {
 				return nil, fmt.Errorf("%w: invalid imported image witness", ErrCheckpointGroupSeedChanged)
 			}
 			owned := false
 			for _, member := range ordered {
-				if member.collection == image.Collection {
+				if member.collection == image.Table {
 					owned = true
 					break
 				}
@@ -890,12 +890,12 @@ func newCheckpointGroup(
 				return nil, fmt.Errorf("%w: imported image witness is outside fixed membership", ErrCheckpointGroupSeedChanged)
 			}
 			for prior := range i {
-				if seed.Images[prior].Collection == image.Collection {
+				if seed.Images[prior].Table == image.Table {
 					return nil, fmt.Errorf("%w: duplicate imported image witness", ErrCheckpointGroupSeedChanged)
 				}
 			}
 		}
-		// Staging uses ordinary single-collection journaled writes. Fold only a
+		// Staging uses ordinary single-table journaled writes. Fold only a
 		// member that actually carries such a suffix before fixed-group
 		// activation; already-clean images incur no redundant Flush or scan.
 		for _, member := range ordered {
@@ -929,19 +929,19 @@ func newCheckpointGroup(
 	}
 	// Validate again under the commit fence and atomically claim the complete
 	// registered catalog. The preliminary proof is only an early diagnostic: an
-	// AdoptCollection racing between it and this lock must not leave a generic
+	// AdoptTable racing between it and this lock must not leave a generic
 	// nonmember handle beside a newly published fixed-membership certificate.
-	if err := log.validateCollectionsLocked(members); err != nil {
+	if err := log.validateTablesLocked(members); err != nil {
 		return nil, err
 	}
 	if log.marker == nil {
 		return nil, fmt.Errorf("%w: transaction marker is not open", ErrCheckpointGroupCorrupt)
 	}
-	order := make([]*Collection, len(ordered))
+	order := make([]*Table, len(ordered))
 	for i := range ordered {
 		order[i] = ordered[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, collection := range order {
 		collection.writer.Lock()
 	}
@@ -958,7 +958,7 @@ func newCheckpointGroup(
 	}
 	if seed != nil {
 		for _, image := range seed.Images {
-			if image.Collection.Generation() != image.Generation {
+			if image.Table.Generation() != image.Generation {
 				return nil, ErrCheckpointGroupSeedChanged
 			}
 		}
@@ -992,10 +992,10 @@ func newCheckpointGroup(
 		log.marker.Header().BaseSequence != 0 {
 		return nil, fmt.Errorf("%w: missing certificate beside a non-empty marker", ErrCheckpointGroupCorrupt)
 	}
-	witnessed := make(map[*Collection]struct{}, len(ordered))
+	witnessed := make(map[*Table]struct{}, len(ordered))
 	if seed != nil {
 		for _, image := range seed.Images {
-			witnessed[image.Collection] = struct{}{}
+			witnessed[image.Table] = struct{}{}
 		}
 	}
 	for _, member := range ordered {
@@ -1080,7 +1080,7 @@ func claimCheckpointGroupCatalogLocked(
 	if log == nil {
 		return ErrCheckpointGroupCorrupt
 	}
-	memberSet := make(map[*Collection]struct{}, len(members))
+	memberSet := make(map[*Table]struct{}, len(members))
 	for _, member := range members {
 		memberSet[member.collection] = struct{}{}
 	}
@@ -1089,8 +1089,8 @@ func claimCheckpointGroupCatalogLocked(
 		if _, ok := memberSet[registered]; !ok {
 			log.regMu.Unlock()
 			return fmt.Errorf(
-				"%w: registered collection outside fixed checkpoint membership",
-				ErrTxnCollection,
+				"%w: registered table outside fixed checkpoint membership",
+				ErrTxnTable,
 			)
 		}
 	}
@@ -1137,7 +1137,7 @@ func validateCheckpointGroupDirectoryMembership(
 				return infoErr
 			}
 			if !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnCollection, name)
+				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnTable, name)
 			}
 			seen[name] = struct{}{}
 			continue
@@ -1148,16 +1148,16 @@ func validateCheckpointGroupDirectoryMembership(
 				return infoErr
 			}
 			if !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnCollection, name)
+				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnTable, name)
 			}
 			continue
 		}
 		lower := strings.ToLower(name)
-		if strings.HasSuffix(lower, collectionname.PrimarySuffix) ||
-			strings.HasSuffix(lower, collectionname.JournalSuffix) {
+		if strings.HasSuffix(lower, tablename.PrimarySuffix) ||
+			strings.HasSuffix(lower, tablename.JournalSuffix) {
 			return fmt.Errorf(
-				"%w: unowned collection entry %q outside fixed checkpoint membership",
-				ErrTxnCollection, name,
+				"%w: unowned table entry %q outside fixed checkpoint membership",
+				ErrTxnTable, name,
 			)
 		}
 		info, infoErr := entry.Info()
@@ -1179,13 +1179,13 @@ func validateCheckpointGroupDirectoryMembership(
 		}
 		if discoverErr == nil || errors.Is(discoverErr, storeio.ErrSuperblockConflict) {
 			return fmt.Errorf(
-				"%w: unowned format-0 collection %q outside fixed checkpoint membership",
-				ErrTxnCollection, name,
+				"%w: unowned format-0 table %q outside fixed checkpoint membership",
+				ErrTxnTable, name,
 			)
 		}
 	}
 	if len(seen) != len(allowed) {
-		return fmt.Errorf("%w: fixed checkpoint member entry is missing", ErrTxnCollection)
+		return fmt.Errorf("%w: fixed checkpoint member entry is missing", ErrTxnTable)
 	}
 	return nil
 }
@@ -1195,7 +1195,7 @@ func validateCheckpointGroupDirectoryMembership(
 // held, so waiters can observe only the pre-publication generic state or this
 // permanent retired state—never mutable handles beside an uncertain cert.
 func terminalFenceCheckpointGroupActivationLocked(
-	log *TxnLog, order []*Collection, cause error,
+	log *TxnLog, order []*Table, cause error,
 ) {
 	for _, collection := range order {
 		collection.checkpointGroupRetired.Store(true)
@@ -1208,7 +1208,7 @@ func terminalFenceCheckpointGroupActivationLocked(
 	}
 }
 
-func checkpointGroupMembers(members []NamedCollection) ([]checkpointGroupMember, error) {
+func checkpointGroupMembers(members []NamedTable) ([]checkpointGroupMember, error) {
 	return checkpointGroupMembersForMode(members, false)
 }
 
@@ -1229,7 +1229,7 @@ func checkpointGroupFromCertificateLocked(
 	if err != nil {
 		return nil, err
 	}
-	byName := make(map[string]*Collection, len(members))
+	byName := make(map[string]*Table, len(members))
 	for _, member := range members {
 		byName[member.name] = member.collection
 	}
@@ -1269,11 +1269,11 @@ func (g *CheckpointGroup) attachLocked() error {
 		g.log.checkpointGroup != nil || g.log.checkpointGroupRetired {
 		return ErrCheckpointGroupOwned
 	}
-	order := make([]*Collection, len(g.members))
+	order := make([]*Table, len(g.members))
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, c := range order {
 		c.writer.Lock()
 	}
@@ -1312,7 +1312,7 @@ func (g *CheckpointGroup) pinAdaptiveJournalsLocked() {
 // checkpoint groups amortize unsynced kind-4 conditional appends across their
 // full nominal window and must neither issue mid-apply GrowCapacity header
 // syncs without a group checkpoint nor shrink/re-grow across clean reopens.
-func pinCheckpointGroupAdaptiveJournalLocked(c *Collection) {
+func pinCheckpointGroupAdaptiveJournalLocked(c *Table) {
 	if c == nil || c.journal == nil {
 		return
 	}
@@ -1371,7 +1371,7 @@ func (g *CheckpointGroup) validateRecoveredMembersLocked(requireEmptyJournal boo
 
 // Owns reports whether the exact name/handle set is the group's fixed
 // membership. It performs no I/O.
-func (g *CheckpointGroup) Owns(members []NamedCollection) bool {
+func (g *CheckpointGroup) Owns(members []NamedTable) bool {
 	if g == nil {
 		return false
 	}
@@ -1503,7 +1503,7 @@ func (g *CheckpointGroup) qualifyLog(log *TxnLog) error {
 		if err := log.verifyRootDirectoryLocked(); err != nil {
 			return err
 		}
-		if err := log.validateCollectionsLocked(g.namedMembers); err != nil {
+		if err := log.validateTablesLocked(g.namedMembers); err != nil {
 			return err
 		}
 		return validateCheckpointGroupDirectoryMembership(log, g.members)
@@ -1534,17 +1534,17 @@ func (g *CheckpointGroup) qualifyLog(log *TxnLog) error {
 	log.regMu.Lock()
 	if len(log.registered) != len(g.members) {
 		log.regMu.Unlock()
-		return fmt.Errorf("%w: fixed checkpoint registration count", ErrTxnCollection)
+		return fmt.Errorf("%w: fixed checkpoint registration count", ErrTxnTable)
 	}
 	for _, member := range g.members {
 		if _, ok := log.registered[member.collection]; !ok ||
 			member.collection.checkpointGroup.Load() != g {
 			log.regMu.Unlock()
-			return fmt.Errorf("%w: fixed checkpoint member %q", ErrTxnCollection, member.name)
+			return fmt.Errorf("%w: fixed checkpoint member %q", ErrTxnTable, member.name)
 		}
 	}
 	log.regMu.Unlock()
-	if err := log.validateCollectionsLocked(g.namedMembers); err != nil {
+	if err := log.validateTablesLocked(g.namedMembers); err != nil {
 		return err
 	}
 	return validateCheckpointGroupDirectoryMembership(log, g.members)
@@ -1608,11 +1608,11 @@ func (g *CheckpointGroup) Stats() CheckpointGroupStats {
 // is byte-identical to the certificate commitment.
 func (g *CheckpointGroup) Seed(
 	seed CheckpointGroupSeed,
-	member NamedCollection,
+	member NamedTable,
 	limits TxnLimits,
 	key []byte,
 ) error {
-	if g == nil || member.Collection == nil || len(key) == 0 {
+	if g == nil || member.Table == nil || len(key) == 0 {
 		return ErrCheckpointGroupOwned
 	}
 	applied, stateCommitment, memberDigest, err := checkpointGroupSeedProfile(seed)
@@ -1625,7 +1625,7 @@ func (g *CheckpointGroup) Seed(
 		return err
 	}
 	owned := g.byName[member.Name]
-	if owned == nil || owned != member.Collection || member.Name != seed.Member ||
+	if owned == nil || owned != member.Table || member.Name != seed.Member ||
 		g.seedApplied != applied || g.seedState != stateCommitment ||
 		g.seedMember != memberDigest {
 		return fmt.Errorf("%w: seed profile or member", ErrCheckpointGroupCorrupt)
@@ -1672,7 +1672,7 @@ func (g *CheckpointGroup) Seed(
 	); err != nil {
 		return err
 	}
-	dirty := []NamedCollection{{Name: member.Name, Collection: owned}}
+	dirty := []NamedTable{{Name: member.Name, Table: owned}}
 	byName := map[string]*WriteBatch{member.Name: wb}
 	for attempt := 0; attempt < 2; attempt++ {
 		room, roomErr := g.markerRoomLocked(1)
@@ -1716,7 +1716,7 @@ func (g *CheckpointGroup) Seed(
 // fallible work precedes the simultaneous snapshot-gate publication.
 func (g *CheckpointGroup) Update(
 	applied uint64,
-	members []NamedCollection,
+	members []NamedTable,
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
@@ -1742,7 +1742,7 @@ func (g *CheckpointGroup) Update(
 // before this method can advance beyond the imported cut.
 func (g *CheckpointGroup) UpdateConsecutive(
 	firstApplied, lastApplied uint64,
-	members []NamedCollection,
+	members []NamedTable,
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
@@ -1764,7 +1764,7 @@ type checkpointGroupUpdate struct {
 
 func (g *CheckpointGroup) updateLocked(
 	update checkpointGroupUpdate,
-	members []NamedCollection,
+	members []NamedTable,
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
@@ -1822,13 +1822,13 @@ func (g *CheckpointGroup) updateLocked(
 	defer g.batch.release()
 	ordered := members
 	for _, member := range ordered {
-		if owned := g.byName[member.Name]; owned == nil || owned != member.Collection {
+		if owned := g.byName[member.Name]; owned == nil || owned != member.Table {
 			return fmt.Errorf(
 				"%w: member %q is outside the fixed group",
 				ErrCheckpointGroupOwned, member.Name,
 			)
 		}
-		if err := checkpointGroupMemberMutationTerminal(member.Collection); err != nil {
+		if err := checkpointGroupMemberMutationTerminal(member.Table); err != nil {
 			return err
 		}
 	}
@@ -2015,7 +2015,7 @@ func (g *CheckpointGroup) updateLocked(
 func (g *CheckpointGroup) commitTransitionLocked(
 	txnID uint64,
 	applied uint64,
-	dirty []NamedCollection,
+	dirty []NamedTable,
 	byName map[string]*WriteBatch,
 	limits TxnLimits,
 ) (err error) {
@@ -2041,31 +2041,31 @@ func (g *CheckpointGroup) commitTransitionLocked(
 	}
 
 	if cap(g.batch.order) < len(dirty) {
-		g.batch.order = make([]NamedCollection, len(dirty))
+		g.batch.order = make([]NamedTable, len(dirty))
 	} else {
 		g.batch.order = g.batch.order[:len(dirty)]
 	}
 	order := g.batch.order
 	copy(order, dirty)
-	sortNamedCollectionSnapshotOrder(order)
+	sortNamedTableSnapshotOrder(order)
 	for i := range order {
-		order[i].Collection.writer.Lock()
+		order[i].Table.writer.Lock()
 	}
 	defer func() {
 		for i := len(order) - 1; i >= 0; i-- {
-			order[i].Collection.writer.Unlock()
+			order[i].Table.writer.Unlock()
 		}
 		clear(order)
 		g.batch.order = g.batch.order[:0]
 	}()
 
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		if c.checkpointGroup.Load() != g || c.closed {
 			return ErrCheckpointGroupOwned
 		}
 		if failure := c.PersistenceError(); failure != nil {
-			return fmt.Errorf("vibedb: collection %q persistence: %w", order[i].Name, failure)
+			return fmt.Errorf("vibedb: table %q persistence: %w", order[i].Name, failure)
 		}
 	}
 	if err := canonicalizePrimaryTransactionBatches(dirty, byName, limits); err != nil {
@@ -2082,20 +2082,20 @@ func (g *CheckpointGroup) commitTransitionLocked(
 	defer func() {
 		if err != nil {
 			for i := stagedLive - 1; i >= 0; i-- {
-				order[i].Collection.unwindStagedPrimaryBatch(&staged[i])
+				order[i].Table.unwindStagedPrimaryBatch(&staged[i])
 			}
 		}
 		clear(staged)
 		g.batch.staged = g.batch.staged[:0]
 	}()
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		st, stageErr := c.stagePrimaryBatchConditionalLocked(byName[order[i].Name])
 		if stageErr != nil {
 			return stageErr
 		}
 		if !st.live {
-			return fmt.Errorf("%w: staged empty member %q", ErrTxnCollection, order[i].Name)
+			return fmt.Errorf("%w: staged empty member %q", ErrTxnTable, order[i].Name)
 		}
 		staged[i] = st
 		stagedLive = i + 1
@@ -2103,26 +2103,26 @@ func (g *CheckpointGroup) commitTransitionLocked(
 
 	header := log.marker.Header()
 	if cap(g.batch.targets) < len(order) {
-		g.batch.targets = make([]storeio.TxnCollectionRef, len(order))
+		g.batch.targets = make([]storeio.TxnTableRef, len(order))
 	} else {
 		g.batch.targets = g.batch.targets[:len(order)]
 	}
 	targets := g.batch.targets
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		if prepErr := c.preparePrimaryBatchConditionalLocked(
 			&staged[i], header.MarkerID, header.Epoch, txnID, false,
 		); prepErr != nil {
 			return prepErr
 		}
-		targets[i] = storeio.TxnCollectionRef{
+		targets[i] = storeio.TxnTableRef{
 			StoreID: c.storeID, JournalID: c.journalID,
 			PreparedGeneration: staged[i].generation,
 		}
 	}
 	if checkpointGroupFaultHook != nil {
 		for i := range order {
-			if c := order[i].Collection; c != nil && c.journal != nil {
+			if c := order[i].Table; c != nil && c.journal != nil {
 				if flushErr := c.journal.Flush(); flushErr != nil {
 					return flushErr
 				}
@@ -2164,35 +2164,35 @@ func (g *CheckpointGroup) commitTransitionLocked(
 	}
 
 	for i := range order {
-		order[i].Collection.snapshotGate.Lock()
+		order[i].Table.snapshotGate.Lock()
 	}
 	for i := range order {
-		c := order[i].Collection
+		c := order[i].Table
 		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
 		c.publishPrimaryBatchGateHeld(staged[i])
 		staged[i].live = false
 	}
 	// Publish the physical-durability fence before releasing any snapshot gate.
-	// A snapshot/materialization waiter can otherwise observe the new collection
+	// A snapshot/materialization waiter can otherwise observe the new table
 	// roots with the old txn cut and persist an uncertified suffix.
 	g.visibleTxn.Store(txnID)
 	g.visibleApplied.Store(applied)
 	for i := len(order) - 1; i >= 0; i-- {
-		order[i].Collection.snapshotGate.Unlock()
+		order[i].Table.snapshotGate.Unlock()
 	}
 	stagedLive = 0
 	return nil
 }
 
-func checkpointNamedMembers(members []checkpointGroupMember) []NamedCollection {
-	result := make([]NamedCollection, len(members))
+func checkpointNamedMembers(members []checkpointGroupMember) []NamedTable {
+	result := make([]NamedTable, len(members))
 	for i := range members {
-		result[i] = NamedCollection{Name: members[i].name, Collection: members[i].collection}
+		result[i] = NamedTable{Name: members[i].name, Table: members[i].collection}
 	}
 	return result
 }
 
-func checkpointGroupMemberCheckpointRecycleTerminal(collection *Collection) error {
+func checkpointGroupMemberCheckpointRecycleTerminal(collection *Table) error {
 	if collection == nil || collection.journal == nil {
 		return ErrCheckpointGroupCorrupt
 	}
@@ -2201,7 +2201,7 @@ func checkpointGroupMemberCheckpointRecycleTerminal(collection *Collection) erro
 		return nil
 	}
 	// RecoveryJournal.Recycle is an exact no-op for an empty journal already
-	// anchored at this collection's visible generation. A final-DCSN endpoint
+	// anchored at this table's visible generation. A final-DCSN endpoint
 	// remains foldable for the same reason. Only a header-changing checkpoint
 	// needs a recycle successor.
 	if collection.journal.Cursor() == 0 &&
@@ -2211,7 +2211,7 @@ func checkpointGroupMemberCheckpointRecycleTerminal(collection *Collection) erro
 	return ErrCheckpointGroupSequence
 }
 
-func checkpointGroupMemberMutationTerminal(collection *Collection) error {
+func checkpointGroupMemberMutationTerminal(collection *Table) error {
 	if collection == nil {
 		return ErrCheckpointGroupCorrupt
 	}
@@ -2221,7 +2221,7 @@ func checkpointGroupMemberMutationTerminal(collection *Collection) error {
 }
 
 func checkpointGroupMemberMutationTerminalForDocuments(
-	collection *Collection,
+	collection *Table,
 	maxDocuments int,
 ) error {
 	if collection == nil || collection.journal == nil {
@@ -2242,7 +2242,7 @@ func checkpointGroupMemberMutationTerminalForDocuments(
 	// the final logical generation and returns. Therefore one call consumes at
 	// most B generations: B-1 topology generations plus the final publication on
 	// success, or B topology generations before its already-bounded retry error.
-	// Reserve B from the collection's hard MaxBatchDocuments limit before fn so
+	// Reserve B from the table's hard MaxBatchDocuments limit before fn so
 	// terminal exhaustion can never be discovered after a topology publication.
 	required, ok := checkpointGroupMemberGenerationBudget(maxDocuments)
 	if !ok {
@@ -2649,20 +2649,20 @@ func (g *CheckpointGroup) checkpointLocked() error {
 
 	// Certificate durability is already sufficient for recovery. Physical folds
 	// can therefore be retried independently without ever moving the accepted cut
-	// backwards or exposing a partially durable multi-collection state.
+	// backwards or exposing a partially durable multi-table state.
 	g.log.commitMu.Lock()
 	resolver := checkpointCertificateResolver(
 		g.markerID, g.markerEpoch, g.txnBase, g.txn,
 	)
 	if len(g.members) > 1 && checkpointGroupFaultHook == nil {
-		// Each member owns an independent Collection, file handle, committer,
+		// Each member owns an independent Table, file handle, committer,
 		// and journal; folding dirty members concurrently overlaps their .vjc
 		// and .rjournal fsync barriers instead of paying them serially.
 		errs := make([]error, len(g.members))
 		var wg sync.WaitGroup
 		for idx, member := range g.members {
 			wg.Add(1)
-			go func(i int, c *Collection) {
+			go func(i int, c *Table) {
 				defer wg.Done()
 				c.writer.Lock()
 				err := c.checkpointPastCertifiedPrefixConditionalsLocked(
@@ -2718,7 +2718,7 @@ func (g *CheckpointGroup) checkpointLocked() error {
 
 // certifyLocked durably advances the authenticated certificate to the current
 // contiguous group cut without folding any member roots. Structural admission
-// uses this boundary before its collection-local topology fold; full checkpoint
+// uses this boundary before its table-local topology fold; full checkpoint
 // callers then fold every member under the existing lifecycle gates.
 func (g *CheckpointGroup) certifyLocked() error {
 	// Qualify all independent journal counters before the first journal Sync or
@@ -2747,7 +2747,7 @@ func (g *CheckpointGroup) certifyLocked() error {
 		var wg sync.WaitGroup
 		for idx, member := range g.members {
 			wg.Add(1)
-			go func(i int, c *Collection) {
+			go func(i int, c *Table) {
 				defer wg.Done()
 				c.writer.Lock()
 				if failure := c.PersistenceError(); failure != nil {
@@ -3196,7 +3196,7 @@ func (g *CheckpointGroup) poisonLocked(err error) error {
 }
 
 // Close gracefully checkpoints and then replaces exclusive ownership with a
-// terminal mutation fence. It does not close the caller-owned collections or
+// terminal mutation fence. It does not close the caller-owned tables or
 // TxnLog; their resource Close paths become legal only after this succeeds,
 // while generic mutation can never resume beside the persistent certificate.
 func (g *CheckpointGroup) Close() error {
@@ -3215,11 +3215,11 @@ func (g *CheckpointGroup) Close() error {
 		return err
 	}
 	g.log.commitMu.Lock()
-	order := make([]*Collection, len(g.members))
+	order := make([]*Table, len(g.members))
 	for i := range g.members {
 		order[i] = g.members[i].collection
 	}
-	sortCollectionSnapshotOrder(order)
+	sortTableSnapshotOrder(order)
 	for _, collection := range order {
 		collection.writer.Lock()
 	}
@@ -3270,7 +3270,7 @@ func (g *CheckpointGroup) CloseCompleted() bool {
 	return closed
 }
 
-func (c *Collection) checkpointGroupPhysicalFence() error {
+func (c *Table) checkpointGroupPhysicalFence() error {
 	if c == nil {
 		return ErrClosed
 	}
@@ -3287,14 +3287,14 @@ func (c *Collection) checkpointGroupPhysicalFence() error {
 	return nil
 }
 
-func (c *Collection) rejectCheckpointGroupOwner() error {
+func (c *Table) rejectCheckpointGroupOwner() error {
 	if c != nil && (c.checkpointGroup.Load() != nil || c.checkpointGroupRetired.Load()) {
 		return ErrCheckpointGroupOwned
 	}
 	return nil
 }
 
-func (c *Collection) rejectActiveCheckpointGroupOwner() error {
+func (c *Table) rejectActiveCheckpointGroupOwner() error {
 	if c != nil && c.checkpointGroup.Load() != nil {
 		return ErrCheckpointGroupOwned
 	}
@@ -3357,7 +3357,7 @@ func validateCheckpointMarkerRecords(
 		return nil
 	}
 	var result error
-	decisions.RangeDecisions(func(txnID uint64, targets []storeio.TxnCollectionRef) bool {
+	decisions.RangeDecisions(func(txnID uint64, targets []storeio.TxnTableRef) bool {
 		if txnID != expected {
 			result = fmt.Errorf(
 				"%w: marker transaction prefix wants %d, found %d",

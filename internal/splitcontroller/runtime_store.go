@@ -28,7 +28,7 @@ const (
 	runtimeDigestBytes = sha256.Size
 
 	// These slots retain only bounded control state. Source transition rows and
-	// child artifact payloads stay in their independently durable collections
+	// child artifact payloads stay in their independently durable tables
 	// and repositories; copying either into this namespace would make restart
 	// work and disk amplification proportional to shard cardinality.
 	MaxCaptureControlBytes  = 64 << 10

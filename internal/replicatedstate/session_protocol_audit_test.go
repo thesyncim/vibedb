@@ -116,7 +116,7 @@ func TestSessionOpenTokenCorruptionFailsPointPathAndReopen(t *testing.T) {
 			}
 			if _, err := Open(
 				fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 				fixture.machine.options,
 			); !errors.Is(err, ErrSessionCorrupt) {
 				t.Fatalf("corrupt open reopen = %v, want ErrSessionCorrupt", err)
@@ -139,7 +139,7 @@ func TestReopenRejectsDuplicateIssuedSessionEpoch(t *testing.T) {
 
 	digest := SessionKey(second.AuthorityClass, second.Tenant, second.ClientID)
 	headerKey := SessionStorageKey(digest)
-	header, found, err := fixture.system.Collection.AppendRaw(nil, headerKey[:])
+	header, found, err := fixture.system.Table.AppendRaw(nil, headerKey[:])
 	if err != nil || !found {
 		t.Fatalf("read second header = %v, %v", found, err)
 	}
@@ -149,14 +149,14 @@ func TestReopenRejectsDuplicateIssuedSessionEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot, found, err := fixture.system.Collection.AppendRaw(nil, slotKey[:])
+	slot, found, err := fixture.system.Table.AppendRaw(nil, slotKey[:])
 	if err != nil || !found {
 		t.Fatalf("read second open slot = %v, %v", found, err)
 	}
 	binary.LittleEndian.PutUint64(slot[52:60], 2)
 	binary.LittleEndian.PutUint64(slot[68:76], 2)
 	sealRecord(slot, sessionSlotChecksumDomain)
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		if err := batch.Put(headerKey[:], header); err != nil {
 			return err
 		}
@@ -167,7 +167,7 @@ func TestReopenRejectsDuplicateIssuedSessionEpoch(t *testing.T) {
 
 	_, err = Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if !errors.Is(err, ErrSessionCorrupt) || !bytes.Contains([]byte(err.Error()), []byte("duplicate session epoch")) {

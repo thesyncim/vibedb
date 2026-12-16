@@ -194,7 +194,7 @@ func openScanUsage(t *testing.T, machine *Machine) RequestLedgerUsage {
 func reopenOpenScanMachine(t *testing.T, f machineFixture, options Options) *Machine {
 	t.Helper()
 	reopened, err := Open(f.binding, f.bootstrap, f.system,
-		UserCollection{Name: "docs", Target: f.user}, f.log, options)
+		UserTable{Name: "docs", Target: f.user}, f.log, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestOpenRequestIndexDropsTheHeadThatCompletes(t *testing.T) {
 	// Still open: the release does not leave the open set.
 	assertOpenRequestScan(t, f.machine, expectedOpenRequests(t, l, []requestledger.RequestKey{head.Key}))
 
-	receiptRaw, found, err := f.system.Collection.AppendRaw(nil,
+	receiptRaw, found, err := f.system.Table.AppendRaw(nil,
 		requestledger.AppendSchemaPinReleaseKey(nil, home, head.KeyDigest))
 	if err != nil || !found {
 		t.Fatal("schema-pin receipt", err)
@@ -534,7 +534,7 @@ func TestOpenRequestIndexIsExactPerLedgerRange(t *testing.T) {
 	// state accounting is made to agree with it.
 	foreign, _ := requestledger.AppendOpenRequestKey(nil, keys[1][0])
 	persistOpenScanRow(t, ledgers[0], newTransactionPut(foreign, requestLedgerOpenRequestValue[:]), 1)
-	if _, err := Open(low.binding, low.bootstrap, low.system, UserCollection{Name: "docs", Target: low.user},
+	if _, err := Open(low.binding, low.bootstrap, low.system, UserTable{Name: "docs", Target: low.user},
 		low.log, low.machine.options); err == nil {
 		t.Fatal("reopen accepted an open-request row outside the ledger range")
 	}
@@ -580,7 +580,7 @@ func TestOpenRequestIndexCorruptionFailsReopenAndScan(t *testing.T) {
 			l.create(openScanSealedHead(t, key))
 			row, rows := test.row(key)
 			persistOpenScanRow(t, l, row, rows)
-			_, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user},
+			_, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user},
 				f.log, f.machine.options)
 			if !errors.Is(err, ErrStateCorrupt) || !strings.Contains(err.Error(), "open-request index image") {
 				t.Fatalf("reopen err=%v, want open-request index image corruption", err)
@@ -637,13 +637,13 @@ func TestOpenRequestScanSurvivesSnapshotTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	stageRoot := t.TempDir()
-	// The staged system collection uses the ledger fixture's own limits.
+	// The staged system table uses the ledger fixture's own limits.
 	systemFile, err := os.OpenFile(filepath.Join(stageRoot, "system.vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = systemFile.Close() })
-	systemCollection, err := durable.Create(systemFile, durable.Options{
+	systemTable, err := durable.Create(systemFile, durable.Options{
 		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
 		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
 		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
@@ -651,8 +651,8 @@ func TestOpenRequestScanSurvivesSnapshotTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = systemCollection.Close() })
-	system := systemTargetOf(systemCollection)
+	t.Cleanup(func() { _ = systemTable.Close() })
+	system := systemTargetOf(systemTable)
 	user := createTargetAt(t, stageRoot, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {

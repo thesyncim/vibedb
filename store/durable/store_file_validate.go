@@ -206,7 +206,7 @@ func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, paylo
 		// validPageKind is intentionally private to storeio, so this default is
 		// also the format-evolution tripwire: adding a durable kind cannot
 		// silently inherit checksum-only admission.
-		return fmt.Errorf("%w: page kind %d has no collection-cache validator",
+		return fmt.Errorf("%w: page kind %d has no table-cache validator",
 			storeio.ErrPageCacheReference, ref.Kind)
 	}
 }

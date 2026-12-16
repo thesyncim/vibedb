@@ -208,7 +208,7 @@ func verifyIndexedSplitCrashImage(
 			_ = collection.Close()
 		}
 	}()
-	content := snapshotCollectionContent(t, collection)
+	content := snapshotTableContent(t, collection)
 	outcome := ""
 	for _, state := range legal {
 		if mapsEqual(content, state.content) {

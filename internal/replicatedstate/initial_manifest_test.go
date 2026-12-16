@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-func TestInitialJSONRelationManifestMatchesPreparedCollection(t *testing.T) {
+func TestInitialJSONRelationManifestMatchesPreparedTable(t *testing.T) {
 	fixture := newRelationBundleFixture(t, false)
-	spec := relationBundleCollections(fixture.base, fixture.global, fixture.index, RelationGlobalIndex)[0]
-	_, want, err := prepareRelationCollections(fixture.binding, []RelationCollection{spec})
+	spec := relationBundleTables(fixture.base, fixture.global, fixture.index, RelationGlobalIndex)[0]
+	_, want, err := prepareRelationTables(fixture.binding, []RelationTable{spec})
 	if err != nil {
 		t.Fatal(err)
 	}

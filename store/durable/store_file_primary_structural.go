@@ -78,7 +78,7 @@ type structuralLeaf struct {
 // and stagePrimaryExactPagesLocked writes the result inside the same bounded
 // transaction that rebuilds the tablet, so the postings and the graph publish in
 // one atomic generation.
-func (c *Collection) structuralRepairPostingsHook(removed []storeio.BucketID) {
+func (c *Table) structuralRepairPostingsHook(removed []storeio.BucketID) {
 	if !c.primaryExactActive() {
 		return
 	}
@@ -96,7 +96,7 @@ func updateMaxU64(dst *atomic.Uint64, value uint64) {
 	}
 }
 
-func (c *Collection) recordStructuralLatency(
+func (c *Table) recordStructuralLatency(
 	kind primaryStructuralKind, start time.Time,
 ) {
 	ns := uint64(time.Since(start).Nanoseconds())
@@ -118,7 +118,7 @@ func (c *Collection) recordStructuralLatency(
 // sealed graph a structural transaction rebuilds reflects every acknowledged
 // mutation for the tablet. This is the "flush the tablet's pending parents"
 // hook the split path requires; flushing all pending parents is a safe superset.
-func (c *Collection) flushPendingForStructural() error {
+func (c *Table) flushPendingForStructural() error {
 	if c.deferredCanonicalLane() {
 		prev := c.primaryStructuralActive
 		c.primaryStructuralActive = true
@@ -148,7 +148,7 @@ func (c *Collection) flushPendingForStructural() error {
 // enumerateTabletLeaves walks a tablet's anchor pages in lexical order and
 // copies each current leaf's identity, handle, and fence. The first leaf's
 // fence is the empty tablet floor.
-func (c *Collection) enumeratePathTabletLeaves(
+func (c *Table) enumeratePathTabletLeaves(
 	path *filePrimaryMutationPath,
 ) ([]structuralLeaf, error) {
 	if path != nil && path.directLeaf {
@@ -161,7 +161,7 @@ func (c *Collection) enumeratePathTabletLeaves(
 	return c.enumerateTabletLeaves(&path.tablet)
 }
 
-func (c *Collection) enumerateTabletLeaves(
+func (c *Table) enumerateTabletLeaves(
 	tablet *storeio.GlobalTabletCatalogTabletRootView,
 ) ([]structuralLeaf, error) {
 	anchorCount := tablet.AnchorCount()
@@ -260,7 +260,7 @@ func structuralFreeLocalIDs(leaves []structuralLeaf, count int) ([]uint16, bool)
 // slices produces any slice at or below CommonPrimaryLeafWideSlots that
 // overflows the wide-class hash-slot placement (e.g. splitting a ~490-row
 // compact stripe into two ~245-row halves that saturate stash slots).
-func (c *Collection) splitLeafNeedsMoreParts(
+func (c *Table) splitLeafNeedsMoreParts(
 	rows []storeio.CommonPrimaryLeafRecord, parts int,
 ) bool {
 	for p := range parts {
@@ -314,7 +314,7 @@ func appendLeafRecords(
 // returns the planner-selected extent. Splits may assign fresh
 // stable slots because their exact-index contribution is rebuilt in the same
 // structural publication.
-func (c *Collection) fitStructuralLeaf(
+func (c *Table) fitStructuralLeaf(
 	tx *storeio.WriteTransaction,
 	generation uint64,
 	bucket storeio.BucketID,
@@ -357,7 +357,7 @@ func (c *Collection) fitStructuralLeaf(
 
 // encodeStructuralLeaf fits rows for bucket, allocates one leaf page of the
 // chosen extent, copies the encoded image, and stages it.
-func (c *Collection) encodeStructuralLeaf(
+func (c *Table) encodeStructuralLeaf(
 	tx *storeio.WriteTransaction,
 	generation uint64,
 	bucket storeio.BucketID,
@@ -400,7 +400,7 @@ func (c *Collection) encodeStructuralLeaf(
 // stageNewPrimaryTablet encodes one freshly allocated sibling tablet. Its leaf
 // handles are already staged in tx; this routine creates only the compact
 // bounded routing set (anchors, dense locator, and tablet root).
-func (c *Collection) stageNewPrimaryTablet(
+func (c *Table) stageNewPrimaryTablet(
 	tx *storeio.WriteTransaction,
 	generation uint64,
 	tabletID uint32,
@@ -560,7 +560,7 @@ type primaryCatalogStructuralResult struct {
 	allocatedBranches uint32
 }
 
-func (c *Collection) stagePrimaryStructuralCatalog(
+func (c *Table) stagePrimaryStructuralCatalog(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
@@ -823,7 +823,7 @@ func (c *Collection) stagePrimaryStructuralCatalog(
 // caller's new leaves, rebuilds the tablet's anchor pages/locator/root from
 // finalLeaves, rewrites the catalog path and state root, retires predecessors,
 // publishes one generation, and installs a bounded resident-router path copy.
-func (c *Collection) commitPrimaryStructural(
+func (c *Table) commitPrimaryStructural(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	kind primaryStructuralKind,
@@ -832,7 +832,7 @@ func (c *Collection) commitPrimaryStructural(
 	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, stage)
 }
 
-func (c *Collection) commitPrimaryStructuralWithCountDelta(
+func (c *Table) commitPrimaryStructuralWithCountDelta(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	kind primaryStructuralKind,
@@ -967,307 +967,307 @@ func (c *Collection) commitPrimaryStructuralWithCountDelta(
 	}
 
 	{
-	oldLocator, ok := path.tablet.LocatorRef()
-	if !ok {
-		return storeio.ErrGlobalTabletCatalogCorrupt
-	}
-	locatorLogical, ok := storeio.GlobalTabletCatalogLocatorLogicalID(tabletID)
-	if !ok {
-		return storeio.ErrGlobalTabletCatalogCorrupt
-	}
-	locatorPage, err := tx.AllocateNear(
-		storeio.PagePrimaryLocator, storeio.GlobalTabletCatalogLocatorBytes,
-		locatorLogical, oldLocator.Offset,
-	)
-	if err != nil {
-		return err
-	}
-	tabletPage, err := tx.AllocateNear(
-		storeio.PageTabletRoute, storeio.GlobalTabletCatalogTabletBytes,
-		path.tabletRoute.Ref.LogicalID, path.tabletRoute.Ref.Offset,
-	)
-	if err != nil {
-		return err
-	}
-	// Whole-tablet rebuilds remain the fallback for batch topology and removing
-	// the only row in an anchor. Localized edits rewrite exactly the selected
-	// anchor (plus one new anchor only for the scalar split path when its exact
-	// encoded-byte capacity requires it), locator, and segmented root.
-	var oldAnchorRefs []storeio.PageRef
-	var rawRoot []byte
-	if isLocalized {
-		oldAnchorRefs = []storeio.PageRef{path.anchorRoute.Ref}
-		leftLogical, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
-			tabletID, path.anchorRoute.PageID,
-		)
-		if !logicalOK {
+		oldLocator, ok := path.tablet.LocatorRef()
+		if !ok {
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
-		leftAnchor, allocErr := tx.AllocateNear(
-			storeio.PagePrimaryAnchor,
-			storeio.SegmentedTabletRouterAnchorPageBytes,
-			leftLogical, path.anchorRoute.Ref.Offset,
+		locatorLogical, ok := storeio.GlobalTabletCatalogLocatorLogicalID(tabletID)
+		if !ok {
+			return storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		locatorPage, err := tx.AllocateNear(
+			storeio.PagePrimaryLocator, storeio.GlobalTabletCatalogLocatorBytes,
+			locatorLogical, oldLocator.Offset,
 		)
-		if allocErr != nil {
-			return allocErr
-		}
-		var rightAnchor storeio.TransactionPage
-		var rightPage []byte
-		needsNewAnchor := false
-		if localized.partition == nil && !localized.remove {
-			if localized.plan.RequiresTabletRebuild() {
-				return storeio.ErrSegmentedTabletRouterNoSpace
-			}
-			needsNewAnchor = localized.plan.NeedsNewAnchor()
-		}
-		if needsNewAnchor {
-			newPageID := uint8(path.tablet.AnchorCount())
-			rightLogical, rightOK := storeio.GlobalTabletCatalogAnchorLogicalID(
-				tabletID, newPageID,
-			)
-			if !rightOK {
-				c.primaryMacroSplitRequired.Add(1)
-				return ErrPrimaryMacroSplitRequired
-			}
-			rightAnchor, allocErr = tx.Allocate(
-				storeio.PagePrimaryAnchor,
-				storeio.SegmentedTabletRouterAnchorPageBytes,
-				rightLogical,
-			)
-			if allocErr != nil {
-				return allocErr
-			}
-		}
-		locatorLease, acquireErr := c.cache.Acquire(oldLocator)
-		if acquireErr != nil {
-			return acquireErr
-		}
-		bounds := storeio.GlobalTabletCatalogBounds{
-			StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
-			FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-		}
-		locatorView, openErr := storeio.OpenGlobalTabletCatalogLocator(
-			locatorLease.Page(), oldLocator, bounds,
-		)
-		if openErr != nil {
-			locatorLease.Release()
-			return openErr
-		}
-		rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
-		if localized.partition != nil {
-			_, err = path.tablet.InsertLeafPartition(
-				rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
-				localized.route, localized.partition.leaves, leftAnchor.Ref(),
-				&locatorView, &path.anchor,
-			)
-		} else if localized.remove {
-			_, err = path.tablet.RemoveLeaf(
-				rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
-				localized.route, leftAnchor.Ref(), &locatorView, &path.anchor,
-			)
-		} else {
-			var localizedResult storeio.SegmentedTabletRouterLeafSplitResult
-			localizedResult, err = path.tablet.InsertSplitLeaf(
-				rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), rightAnchor.Bytes(),
-				generation, localized.route, localized.leftRef,
-				localized.rightLocalID, localized.rightFence, localized.rightRef,
-				leftAnchor.Ref(), rightAnchor.Ref(), &locatorView, &path.anchor,
-			)
-			rightPage = localizedResult.RightPage
-		}
-		locatorLease.Release()
 		if err != nil {
 			return err
 		}
-		if err := leftAnchor.Stage(); err != nil {
-			return err
-		}
-		if len(rightPage) != 0 {
-			if err := rightAnchor.Stage(); err != nil {
-				return err
-			}
-		}
-		structuralRoutingStaged = uint64(
-			storeio.GlobalTabletCatalogLocatorBytes +
-				storeio.GlobalTabletCatalogTabletBytes +
-				storeio.SegmentedTabletRouterAnchorPageBytes,
+		tabletPage, err := tx.AllocateNear(
+			storeio.PageTabletRoute, storeio.GlobalTabletCatalogTabletBytes,
+			path.tabletRoute.Ref.LogicalID, path.tabletRoute.Ref.Offset,
 		)
-		if len(rightPage) != 0 {
-			structuralRoutingStaged += storeio.SegmentedTabletRouterAnchorPageBytes
-		}
-		structuralRoutingRetired = uint64(
-			oldLocator.Length + path.tabletRoute.Ref.Length + path.anchorRoute.Ref.Length,
-		)
-		if err := locatorPage.Stage(); err != nil {
-			return err
-		}
-		if localized.remove {
-			nextRouter, err = c.primaryRouter.Load().RemoveLeaf(
-				localized.resident, generation,
-			)
-		} else if localized.partition != nil {
-			nextRouter, err = c.primaryRouter.Load().SplitLeafPartition(
-				localized.resident, localized.partition.leaves, generation,
-			)
-		} else {
-			nextRouter, err = c.primaryRouter.Load().SplitLeaf(
-				localized.resident, localized.leftRef,
-				localized.rightBucket, localized.rightFence,
-				localized.rightRef, generation,
-			)
-		}
 		if err != nil {
 			return err
 		}
-	} else {
-		// Allocate every anchor page (COW copies of the live stable IDs, fresh
-		// for any trailing IDs), then encode the complete bounded tablet.
-		oldAnchorRefs = make([]storeio.PageRef, path.tablet.AnchorCount())
-		for rank := 0; rank < path.tablet.AnchorCount(); rank++ {
-			route, routeOK := path.tablet.AnchorAt(rank)
-			if !routeOK || int(route.PageID) >= len(oldAnchorRefs) {
-				return storeio.ErrGlobalTabletCatalogCorrupt
-			}
-			oldAnchorRefs[route.PageID] = route.Ref
-		}
-		anchorPages := make([]storeio.TransactionPage, pageCount)
-		anchorRefs := make([]storeio.PageRef, pageCount)
-		for pageID := 0; pageID < pageCount; pageID++ {
-			logicalID, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
-				tabletID, uint8(pageID),
+		// Whole-tablet rebuilds remain the fallback for batch topology and removing
+		// the only row in an anchor. Localized edits rewrite exactly the selected
+		// anchor (plus one new anchor only for the scalar split path when its exact
+		// encoded-byte capacity requires it), locator, and segmented root.
+		var oldAnchorRefs []storeio.PageRef
+		var rawRoot []byte
+		if isLocalized {
+			oldAnchorRefs = []storeio.PageRef{path.anchorRoute.Ref}
+			leftLogical, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
+				tabletID, path.anchorRoute.PageID,
 			)
 			if !logicalOK {
 				return storeio.ErrGlobalTabletCatalogCorrupt
 			}
-			var page storeio.TransactionPage
-			var allocErr error
-			if pageID < len(oldAnchorRefs) && oldAnchorRefs[pageID] != (storeio.PageRef{}) {
-				page, allocErr = tx.AllocateNear(
-					storeio.PagePrimaryAnchor,
-					storeio.SegmentedTabletRouterAnchorPageBytes,
-					logicalID, oldAnchorRefs[pageID].Offset,
-				)
-			} else {
-				page, allocErr = tx.Allocate(
-					storeio.PagePrimaryAnchor,
-					storeio.SegmentedTabletRouterAnchorPageBytes,
-					logicalID,
-				)
-			}
+			leftAnchor, allocErr := tx.AllocateNear(
+				storeio.PagePrimaryAnchor,
+				storeio.SegmentedTabletRouterAnchorPageBytes,
+				leftLogical, path.anchorRoute.Ref.Offset,
+			)
 			if allocErr != nil {
 				return allocErr
 			}
-			anchorPages[pageID] = page
-			anchorRefs[pageID] = page.Ref()
+			var rightAnchor storeio.TransactionPage
+			var rightPage []byte
+			needsNewAnchor := false
+			if localized.partition == nil && !localized.remove {
+				if localized.plan.RequiresTabletRebuild() {
+					return storeio.ErrSegmentedTabletRouterNoSpace
+				}
+				needsNewAnchor = localized.plan.NeedsNewAnchor()
+			}
+			if needsNewAnchor {
+				newPageID := uint8(path.tablet.AnchorCount())
+				rightLogical, rightOK := storeio.GlobalTabletCatalogAnchorLogicalID(
+					tabletID, newPageID,
+				)
+				if !rightOK {
+					c.primaryMacroSplitRequired.Add(1)
+					return ErrPrimaryMacroSplitRequired
+				}
+				rightAnchor, allocErr = tx.Allocate(
+					storeio.PagePrimaryAnchor,
+					storeio.SegmentedTabletRouterAnchorPageBytes,
+					rightLogical,
+				)
+				if allocErr != nil {
+					return allocErr
+				}
+			}
+			locatorLease, acquireErr := c.cache.Acquire(oldLocator)
+			if acquireErr != nil {
+				return acquireErr
+			}
+			bounds := storeio.GlobalTabletCatalogBounds{
+				StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
+				FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
+			}
+			locatorView, openErr := storeio.OpenGlobalTabletCatalogLocator(
+				locatorLease.Page(), oldLocator, bounds,
+			)
+			if openErr != nil {
+				locatorLease.Release()
+				return openErr
+			}
+			rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
+			if localized.partition != nil {
+				_, err = path.tablet.InsertLeafPartition(
+					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
+					localized.route, localized.partition.leaves, leftAnchor.Ref(),
+					&locatorView, &path.anchor,
+				)
+			} else if localized.remove {
+				_, err = path.tablet.RemoveLeaf(
+					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
+					localized.route, leftAnchor.Ref(), &locatorView, &path.anchor,
+				)
+			} else {
+				var localizedResult storeio.SegmentedTabletRouterLeafSplitResult
+				localizedResult, err = path.tablet.InsertSplitLeaf(
+					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), rightAnchor.Bytes(),
+					generation, localized.route, localized.leftRef,
+					localized.rightLocalID, localized.rightFence, localized.rightRef,
+					leftAnchor.Ref(), rightAnchor.Ref(), &locatorView, &path.anchor,
+				)
+				rightPage = localizedResult.RightPage
+			}
+			locatorLease.Release()
+			if err != nil {
+				return err
+			}
+			if err := leftAnchor.Stage(); err != nil {
+				return err
+			}
+			if len(rightPage) != 0 {
+				if err := rightAnchor.Stage(); err != nil {
+					return err
+				}
+			}
+			structuralRoutingStaged = uint64(
+				storeio.GlobalTabletCatalogLocatorBytes +
+					storeio.GlobalTabletCatalogTabletBytes +
+					storeio.SegmentedTabletRouterAnchorPageBytes,
+			)
+			if len(rightPage) != 0 {
+				structuralRoutingStaged += storeio.SegmentedTabletRouterAnchorPageBytes
+			}
+			structuralRoutingRetired = uint64(
+				oldLocator.Length + path.tabletRoute.Ref.Length + path.anchorRoute.Ref.Length,
+			)
+			if err := locatorPage.Stage(); err != nil {
+				return err
+			}
+			if localized.remove {
+				nextRouter, err = c.primaryRouter.Load().RemoveLeaf(
+					localized.resident, generation,
+				)
+			} else if localized.partition != nil {
+				nextRouter, err = c.primaryRouter.Load().SplitLeafPartition(
+					localized.resident, localized.partition.leaves, generation,
+				)
+			} else {
+				nextRouter, err = c.primaryRouter.Load().SplitLeaf(
+					localized.resident, localized.leftRef,
+					localized.rightBucket, localized.rightFence,
+					localized.rightRef, generation,
+				)
+			}
+			if err != nil {
+				return err
+			}
+		} else {
+			// Allocate every anchor page (COW copies of the live stable IDs, fresh
+			// for any trailing IDs), then encode the complete bounded tablet.
+			oldAnchorRefs = make([]storeio.PageRef, path.tablet.AnchorCount())
+			for rank := 0; rank < path.tablet.AnchorCount(); rank++ {
+				route, routeOK := path.tablet.AnchorAt(rank)
+				if !routeOK || int(route.PageID) >= len(oldAnchorRefs) {
+					return storeio.ErrGlobalTabletCatalogCorrupt
+				}
+				oldAnchorRefs[route.PageID] = route.Ref
+			}
+			anchorPages := make([]storeio.TransactionPage, pageCount)
+			anchorRefs := make([]storeio.PageRef, pageCount)
+			for pageID := 0; pageID < pageCount; pageID++ {
+				logicalID, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
+					tabletID, uint8(pageID),
+				)
+				if !logicalOK {
+					return storeio.ErrGlobalTabletCatalogCorrupt
+				}
+				var page storeio.TransactionPage
+				var allocErr error
+				if pageID < len(oldAnchorRefs) && oldAnchorRefs[pageID] != (storeio.PageRef{}) {
+					page, allocErr = tx.AllocateNear(
+						storeio.PagePrimaryAnchor,
+						storeio.SegmentedTabletRouterAnchorPageBytes,
+						logicalID, oldAnchorRefs[pageID].Offset,
+					)
+				} else {
+					page, allocErr = tx.Allocate(
+						storeio.PagePrimaryAnchor,
+						storeio.SegmentedTabletRouterAnchorPageBytes,
+						logicalID,
+					)
+				}
+				if allocErr != nil {
+					return allocErr
+				}
+				anchorPages[pageID] = page
+				anchorRefs[pageID] = page.Ref()
+			}
+			header := storeio.SegmentedTabletRouterHeader{
+				StoreID: c.storeID, TabletID: tabletID, Generation: generation,
+				AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
+			}
+			rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
+			rawLocator := make([]byte, storeio.SegmentedTabletRouterLocatorBytes)
+			rawAnchors := make([]byte, pageCount*storeio.SegmentedTabletRouterAnchorPageBytes)
+			if _, _, _, _, err := storeio.EncodeSegmentedTabletRouter(
+				rawRoot, rawLocator, rawAnchors, header, anchorRefs, finalLeaves,
+			); err != nil {
+				return err
+			}
+			for pageID := 0; pageID < pageCount; pageID++ {
+				offset := pageID * storeio.SegmentedTabletRouterAnchorPageBytes
+				copy(anchorPages[pageID].Bytes(), rawAnchors[offset:offset+storeio.SegmentedTabletRouterAnchorPageBytes])
+				if err := anchorPages[pageID].Stage(); err != nil {
+					return err
+				}
+			}
+			locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntries(
+				rawLocator, finalLeaves,
+			)
+			if err != nil {
+				return err
+			}
+			bounds := c.primaryMutationBounds(tx)
+			if _, err := storeio.EncodeGlobalTabletCatalogLocatorPage(
+				locatorPage.Bytes(), c.storeID, generation, tabletID,
+				generation, bounds, locatorEntries,
+			); err != nil {
+				return err
+			}
+			if err := locatorPage.Stage(); err != nil {
+				return err
+			}
+			structuralRoutingStaged = uint64(
+				storeio.GlobalTabletCatalogLocatorBytes + storeio.GlobalTabletCatalogTabletBytes +
+					pageCount*storeio.SegmentedTabletRouterAnchorPageBytes,
+			)
+			structuralRoutingRetired = uint64(oldLocator.Length + path.tabletRoute.Ref.Length)
+			for _, ref := range oldAnchorRefs {
+				structuralRoutingRetired += uint64(ref.Length)
+			}
 		}
-		header := storeio.SegmentedTabletRouterHeader{
-			StoreID: c.storeID, TabletID: tabletID, Generation: generation,
-			AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
-		}
-		rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
-		rawLocator := make([]byte, storeio.SegmentedTabletRouterLocatorBytes)
-		rawAnchors := make([]byte, pageCount*storeio.SegmentedTabletRouterAnchorPageBytes)
-		if _, _, _, _, err := storeio.EncodeSegmentedTabletRouter(
-			rawRoot, rawLocator, rawAnchors, header, anchorRefs, finalLeaves,
+		bounds := c.primaryMutationBounds(tx)
+		if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
+			tabletPage.Bytes(),
+			storeio.PageHeader{
+				StoreID: c.storeID, Generation: generation,
+				LogicalID: tabletPage.Ref().LogicalID,
+				PageSize:  storeio.GlobalTabletCatalogTabletBytes,
+				PayloadLength: storeio.GlobalTabletCatalogRootHeader +
+					storeio.SegmentedTabletRouterRootBytes,
+				Kind: storeio.PageTabletRoute,
+			},
+			bounds, locatorPage.Ref(), rawRoot,
 		); err != nil {
 			return err
 		}
-		for pageID := 0; pageID < pageCount; pageID++ {
-			offset := pageID * storeio.SegmentedTabletRouterAnchorPageBytes
-			copy(anchorPages[pageID].Bytes(), rawAnchors[offset:offset+storeio.SegmentedTabletRouterAnchorPageBytes])
-			if err := anchorPages[pageID].Stage(); err != nil {
+		if err := tabletPage.Stage(); err != nil {
+			return err
+		}
+		var macroTabletRef storeio.PageRef
+		if macro != nil {
+			var macroBytes uint64
+			macroTabletRef, macroBytes, err = c.stageNewPrimaryTablet(
+				tx, generation, macro.tabletID, macro.leaves,
+			)
+			if err != nil {
+				return err
+			}
+			structuralRoutingStaged += macroBytes
+		}
+
+		catalogResult, err = c.stagePrimaryStructuralCatalog(
+			tx, state, path, generation, tabletPage.Ref(), macro, macroTabletRef,
+		)
+		if err != nil {
+			return err
+		}
+
+		for _, ref := range retiredLeaves {
+			if err := c.appendPrimaryRetirement(state, ref); err != nil {
 				return err
 			}
 		}
-		locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntries(
-			rawLocator, finalLeaves,
-		)
-		if err != nil {
-			return err
+		for _, ref := range oldAnchorRefs {
+			if err := c.appendPrimaryRetirement(state, ref); err != nil {
+				return err
+			}
 		}
-		bounds := c.primaryMutationBounds(tx)
-		if _, err := storeio.EncodeGlobalTabletCatalogLocatorPage(
-			locatorPage.Bytes(), c.storeID, generation, tabletID,
-			generation, bounds, locatorEntries,
+		for _, ref := range [...]storeio.PageRef{
+			oldLocator, path.tabletRoute.Ref, path.catalogRef,
+		} {
+			if err := c.appendPrimaryRetirement(state, ref); err != nil {
+				return err
+			}
+		}
+		if path.hasBranch {
+			if err := c.appendPrimaryRetirement(state, path.branchRef); err != nil {
+				return err
+			}
+		}
+		if err := c.appendPrimaryRetirement(
+			state, state.root.PrimaryRoot,
 		); err != nil {
 			return err
 		}
-		if err := locatorPage.Stage(); err != nil {
-			return err
-		}
-		structuralRoutingStaged = uint64(
-			storeio.GlobalTabletCatalogLocatorBytes + storeio.GlobalTabletCatalogTabletBytes +
-				pageCount*storeio.SegmentedTabletRouterAnchorPageBytes,
-		)
-		structuralRoutingRetired = uint64(oldLocator.Length + path.tabletRoute.Ref.Length)
-		for _, ref := range oldAnchorRefs {
-			structuralRoutingRetired += uint64(ref.Length)
-		}
-	}
-	bounds := c.primaryMutationBounds(tx)
-	if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: tabletPage.Ref().LogicalID,
-			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		bounds, locatorPage.Ref(), rawRoot,
-	); err != nil {
-		return err
-	}
-	if err := tabletPage.Stage(); err != nil {
-		return err
-	}
-	var macroTabletRef storeio.PageRef
-	if macro != nil {
-		var macroBytes uint64
-		macroTabletRef, macroBytes, err = c.stageNewPrimaryTablet(
-			tx, generation, macro.tabletID, macro.leaves,
-		)
-		if err != nil {
-			return err
-		}
-		structuralRoutingStaged += macroBytes
-	}
-
-	catalogResult, err = c.stagePrimaryStructuralCatalog(
-		tx, state, path, generation, tabletPage.Ref(), macro, macroTabletRef,
-	)
-	if err != nil {
-		return err
-	}
-
-	for _, ref := range retiredLeaves {
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return err
-		}
-	}
-	for _, ref := range oldAnchorRefs {
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return err
-		}
-	}
-	for _, ref := range [...]storeio.PageRef{
-		oldLocator, path.tabletRoute.Ref, path.catalogRef,
-	} {
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
-			return err
-		}
-	}
-	if path.hasBranch {
-		if err := c.appendPrimaryRetirement(state, path.branchRef); err != nil {
-			return err
-		}
-	}
-	if err := c.appendPrimaryRetirement(
-		state, state.root.PrimaryRoot,
-	); err != nil {
-		return err
-	}
 	}
 
 stageStructuralExactAndState:
@@ -1418,7 +1418,7 @@ stageStructuralExactAndState:
 // freshly allocated local ID. It flushes buffered pending parents first, then
 // commits one bounded structural transaction. The caller retries the original
 // mutation, which then routes into whichever half has room.
-func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
+func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 	if err := c.flushPendingForStructural(); err != nil {
 		return err
 	}
@@ -1670,7 +1670,7 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 // saturated source tablet while bounding foreground data rewrite independently
 // of tablet cardinality. A subsequent ordinary leaf split consumes at most one
 // of those IDs; the second is deliberate slack against immediate split trains.
-func (c *Collection) structuralSplitPrimaryMacroTablet(
+func (c *Table) structuralSplitPrimaryMacroTablet(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	current []structuralLeaf,
@@ -1782,7 +1782,7 @@ func (c *Collection) structuralSplitPrimaryMacroTablet(
 // structuralRemoveEmptyPrimaryLeaf removes the routed leaf after its last row
 // was deleted. Non-empty leaf compaction is handled by the unified fold/repack
 // planner, which sees the canonical encoded size for the whole dirty leaf.
-func (c *Collection) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
+func (c *Table) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 	empty, err := c.primaryLeafEmpty(keyBytes)
 	if err != nil {
 		return fmt.Errorf("inspect primary leaf: %w", err)
@@ -1836,7 +1836,7 @@ func (c *Collection) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 
 // primaryLeafEmpty checks the resident compact image plus its pending overlay
 // without flushing. Most deletes leave a non-empty leaf and stop here.
-func (c *Collection) primaryLeafEmpty(keyBytes []byte) (bool, error) {
+func (c *Table) primaryLeafEmpty(keyBytes []byte) (bool, error) {
 	state := c.state.Load()
 	if state == nil {
 		return false, ErrClosed
@@ -1868,7 +1868,7 @@ func (c *Collection) primaryLeafEmpty(keyBytes []byte) (bool, error) {
 
 // commitRemoveEmptyLeaf drops an empty leaf from the tablet, moving no rows and
 // freeing its local ID. The new leftmost leaf inherits the empty tablet floor.
-func (c *Collection) commitRemoveEmptyLeaf(
+func (c *Table) commitRemoveEmptyLeaf(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	resident storeio.ResidentPrimaryRoute,
@@ -1916,7 +1916,7 @@ func (c *Collection) commitRemoveEmptyLeaf(
 // mutation and, when the routed leaf is full, performs the bounded split
 // structural transaction and retries. A lexical-median split makes room, so the
 // retry succeeds; the small bound guards against a pathological placement loop.
-func (c *Collection) putPrimaryWithSplit(
+func (c *Table) putPrimaryWithSplit(
 	key []byte, src []byte,
 ) (created bool, err error) {
 	for attempt := 0; ; attempt++ {
@@ -1943,7 +1943,7 @@ func (c *Collection) putPrimaryWithSplit(
 // splitPrimaryLeafForKey runs one split structural transaction for the leaf
 // routed by key under the single-writer lock, waiting for durability when
 // synchronous.
-func (c *Collection) splitPrimaryLeafForKey(key []byte) (err error) {
+func (c *Table) splitPrimaryLeafForKey(key []byte) (err error) {
 	c.writer.Lock()
 	var generation uint64
 	defer func() {
@@ -1990,7 +1990,7 @@ func (c *Collection) splitPrimaryLeafForKey(key []byte) (err error) {
 // transaction and retries. After a successful delete empties a leaf, it
 // best-effort removes that leaf without affecting the already-published delete
 // if structural cleanup fails.
-func (c *Collection) deletePrimaryWithEmptyReclaim(
+func (c *Table) deletePrimaryWithEmptyReclaim(
 	key []byte,
 ) (deleted bool, err error) {
 	for attempt := 0; ; attempt++ {
@@ -2028,7 +2028,7 @@ func (c *Collection) deletePrimaryWithEmptyReclaim(
 
 // removeEmptyPrimaryLeafForKey removes the leaf routed by key under the
 // single-writer lock, waiting for durability when synchronous.
-func (c *Collection) removeEmptyPrimaryLeafForKey(key []byte) (err error) {
+func (c *Table) removeEmptyPrimaryLeafForKey(key []byte) (err error) {
 	c.writer.Lock()
 	var generation uint64
 	defer func() {
@@ -2080,7 +2080,7 @@ func primaryLeafIsUnderfilled(rows, payloadBytes, extentBytes int) bool {
 	return payloadBytes*8 <= extentBytes*3
 }
 
-func (c *Collection) recordEmptyPrimaryLeafLocked(key []byte) {
+func (c *Table) recordEmptyPrimaryLeafLocked(key []byte) {
 	if len(key) == 0 || c.primaryEmptyCount >= primaryLeafEmptyReclaimBudgetPerFold {
 		return
 	}
@@ -2093,7 +2093,7 @@ func (c *Collection) recordEmptyPrimaryLeafLocked(key []byte) {
 // primaryLeafEmptyReclaimBudgetPerFold leaves that became empty during the
 // preceding batch or overlay fold. Best-effort: a skipped or failed removal
 // leaves the already-durable fold intact.
-func (c *Collection) reclaimEmptyPrimaryLeavesLocked() {
+func (c *Table) reclaimEmptyPrimaryLeavesLocked() {
 	count := c.primaryEmptyCount
 	c.primaryEmptyCount = 0
 	if count == 0 || c.closed || c.isColumnar() {
@@ -2111,7 +2111,7 @@ func (c *Collection) reclaimEmptyPrimaryLeavesLocked() {
 	}
 }
 
-func (c *Collection) recordUnderfilledPrimaryLeafLocked(key []byte) {
+func (c *Table) recordUnderfilledPrimaryLeafLocked(key []byte) {
 	if len(key) == 0 || c.primaryUnderfilledCount >= primaryLeafMergeBudgetPerFold {
 		return
 	}
@@ -2125,14 +2125,14 @@ func (c *Collection) recordUnderfilledPrimaryLeafLocked(key []byte) {
 // that just shrank below the underfill threshold during the preceding fold.
 // Errors are best-effort: a skipped or failed merge leaves the already-durable
 // fold intact.
-func (c *Collection) mergeUnderfilledPrimaryLeavesLocked() {
+func (c *Table) mergeUnderfilledPrimaryLeavesLocked() {
 	count := c.primaryUnderfilledCount
 	c.primaryUnderfilledCount = 0
 	if count == 0 || c.closed || c.isColumnar() {
 		return
 	}
 	if state := c.state.Load(); state != nil && state.root.IndexCount != 0 {
-		// On indexed collections, every structural leaf merge re-encodes
+		// On indexed tables, every structural leaf merge re-encodes
 		// and fsyncs all secondary exact indexes. Compact leaves already
 		// shrink their physical extent class dynamically on rewrite, so
 		// skip non-empty sibling merges here to avoid multi-index rebuild
@@ -2156,7 +2156,7 @@ func (c *Collection) mergeUnderfilledPrimaryLeavesLocked() {
 // combined rows fit cleanly into one leaf with strictly smaller physical extent
 // than the two separate leaves. The caller holds writer and has already
 // materialized and flushed the overlay.
-func (c *Collection) structuralMergeUnderfilledPrimaryLeaf(
+func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 	keyBytes []byte,
 ) (bool, error) {
 	state := c.state.Load()

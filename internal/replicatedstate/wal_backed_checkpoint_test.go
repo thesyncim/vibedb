@@ -21,7 +21,7 @@ func newWALBackedBatchFixture(
 ) normalBatchFixture {
 	t.Helper()
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) CollectionTarget {
+	openTable := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"),
 			os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
@@ -48,17 +48,17 @@ func newWALBackedBatchFixture(
 		Durability:        durable.DurabilityBufferedVisible,
 		MaxBatchDocuments: 64,
 	}
-	system := openCollection("system", systemOptions)
-	system = systemTargetOf(system.Collection)
-	user := openCollection("user", userOptions)
+	system := openTable("system", systemOptions)
+	system = systemTargetOf(system.Table)
+	user := openTable("user", userOptions)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	members := []durable.NamedCollection{
-		{Name: systemCollectionName, Collection: system.Collection},
-		{Name: "docs", Collection: user.Collection},
+	members := []durable.NamedTable{
+		{Name: systemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
 	}
 	group, err := durable.NewCheckpointGroup(
 		log, members, durable.CheckpointGroupOptions{
@@ -75,9 +75,9 @@ func newWALBackedBatchFixture(
 	bootstrap := testBootstrap()
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   128,
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: 128,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions:     128,
 		RetryWindow:     retryWindow,
@@ -85,7 +85,7 @@ func newWALBackedBatchFixture(
 	}
 	machine, err := Open(
 		binding, bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log, options,
+		UserTable{Name: "docs", Target: user}, log, options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -137,13 +137,13 @@ func crashReopenWALBackedFixture(
 		t.Cleanup(func() { _ = file.Close() })
 		return file
 	}
-	requests := []durable.TransactionCollectionOpen{
+	requests := []durable.TransactionTableOpen{
 		{File: openFile("system"), Options: f.systemOptions},
 		{File: openFile("user"), Options: f.userOptions},
 	}
-	collections, log, group, err := durable.OpenCollectionsWithWALBackedCheckpointGroup(
+	collections, log, group, err := durable.OpenTablesWithWALBackedCheckpointGroup(
 		dir, durable.TxnLogOptions{}, requests,
-		[]string{systemCollectionName, "docs"},
+		[]string{systemTableName, "docs"},
 		durable.CheckpointGroupOptions{CheckpointEvery: checkpointEvery},
 	)
 	if err != nil {
@@ -161,7 +161,7 @@ func crashReopenWALBackedFixture(
 	options.CheckpointGroup = group
 	machine, err := Open(
 		f.binding, f.bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log, options,
+		UserTable{Name: "docs", Target: user}, log, options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -270,11 +270,11 @@ func TestReplicatedStateWALBackedCrashAndRaftReplay(t *testing.T) {
 		assertPublicationEqual(t, reopened.machine.publication, wantPub)
 
 		// Compare every user key/value bit-for-bit against the pre-crash live machine.
-		if reopened.user.Collection.Len() != f.user.Collection.Len() {
-			t.Fatalf("%s: user Len = %d, want %d", label, reopened.user.Collection.Len(), f.user.Collection.Len())
+		if reopened.user.Table.Len() != f.user.Table.Len() {
+			t.Fatalf("%s: user Len = %d, want %d", label, reopened.user.Table.Len(), f.user.Table.Len())
 		}
-		if err := f.user.Collection.RangeRawCurrent(func(key, wantVal []byte) error {
-			gotVal, ok, getErr := reopened.user.Collection.AppendRaw(nil, key)
+		if err := f.user.Table.RangeRawCurrent(func(key, wantVal []byte) error {
+			gotVal, ok, getErr := reopened.user.Table.AppendRaw(nil, key)
 			if getErr != nil || !ok || !bytes.Equal(gotVal, wantVal) {
 				return fmt.Errorf("key %q: got (%q, %v, %v), want %q", key, gotVal, ok, getErr, wantVal)
 			}
@@ -320,7 +320,7 @@ func TestReplicatedStateWALBackedCrashAndRaftReplay(t *testing.T) {
 
 func TestReplicatedStateWALBackedAdoptBulkSeedOverlaySlotGeometry(t *testing.T) {
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) CollectionTarget {
+	openTable := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"),
 			os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
@@ -346,17 +346,17 @@ func TestReplicatedStateWALBackedAdoptBulkSeedOverlaySlotGeometry(t *testing.T) 
 		Durability:        durable.DurabilitySync,
 		MaxBatchDocuments: 64,
 	}
-	system := systemTargetOf(openCollection("system", systemOptions).Collection)
-	user := openCollection("user", userOptions)
+	system := systemTargetOf(openTable("system", systemOptions).Table)
+	user := openTable("user", userOptions)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
 
-	members := []durable.NamedCollection{
-		{Name: systemCollectionName, Collection: system.Collection},
-		{Name: "docs", Collection: user.Collection},
+	members := []durable.NamedTable{
+		{Name: systemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
 	}
 	group, err := durable.NewCheckpointGroup(
 		log, members, durable.CheckpointGroupOptions{
@@ -374,9 +374,9 @@ func TestReplicatedStateWALBackedAdoptBulkSeedOverlaySlotGeometry(t *testing.T) 
 	bootstrap := testBootstrap()
 	machineOpts := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   256,
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: 256,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions:     128,
 		RetryWindow:     8,
@@ -384,7 +384,7 @@ func TestReplicatedStateWALBackedAdoptBulkSeedOverlaySlotGeometry(t *testing.T) 
 	}
 	machine, err := Open(
 		binding, bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log, machineOpts,
+		UserTable{Name: "docs", Target: user}, log, machineOpts,
 	)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -421,7 +421,7 @@ func TestReplicatedStateWALBackedAdoptBulkSeedOverlaySlotGeometry(t *testing.T) 
 			t.Fatalf("seed ApplyNormalBatch(rows=[%d,%d)): n=%d err=%v", start, start+batchSize, n, applyErr)
 		}
 	}
-	if got := user.Collection.Len(); got != totalRows {
+	if got := user.Table.Len(); got != totalRows {
 		t.Fatalf("user.Len() = %d, want %d", got, totalRows)
 	}
 	if err := group.Checkpoint(); err != nil {

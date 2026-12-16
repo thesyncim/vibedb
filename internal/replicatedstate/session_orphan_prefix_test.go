@@ -84,13 +84,13 @@ func TestMissingSessionHeaderRejectsOrphanSlotPrefix(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+			if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 				return batch.Put(slotKey[:], slotValue)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			wantState := mustRawSystemRow(t, fixture.system.Collection, stateKey)
-			wantSlot := mustRawSystemRow(t, fixture.system.Collection, slotKey[:])
+			wantState := mustRawSystemRow(t, fixture.system.Table, stateKey)
+			wantSlot := mustRawSystemRow(t, fixture.system.Table, slotKey[:])
 
 			if err := tc.run(t, fixture.machine, prototype); !errors.Is(err, ErrSessionCorrupt) {
 				t.Fatalf("orphan-prefix path = %v, want ErrSessionCorrupt", err)
@@ -98,12 +98,12 @@ func TestMissingSessionHeaderRejectsOrphanSlotPrefix(t *testing.T) {
 			if _, err := fixture.machine.SessionCapacityState(); !errors.Is(err, ErrApplyPoisoned) {
 				t.Fatalf("orphan-prefix machine state = %v, want ErrApplyPoisoned", err)
 			}
-			gotState := mustRawSystemRow(t, fixture.system.Collection, stateKey)
-			gotSlot := mustRawSystemRow(t, fixture.system.Collection, slotKey[:])
-			if fixture.system.Collection.Len() != 2 ||
+			gotState := mustRawSystemRow(t, fixture.system.Table, stateKey)
+			gotSlot := mustRawSystemRow(t, fixture.system.Table, slotKey[:])
+			if fixture.system.Table.Len() != 2 ||
 				!bytes.Equal(gotState, wantState) || !bytes.Equal(gotSlot, wantSlot) {
 				t.Fatalf("orphan-prefix path mutated image: rows=%d stateEqual=%t slotEqual=%t",
-					fixture.system.Collection.Len(), bytes.Equal(gotState, wantState),
+					fixture.system.Table.Len(), bytes.Equal(gotState, wantState),
 					bytes.Equal(gotSlot, wantSlot))
 			}
 		})

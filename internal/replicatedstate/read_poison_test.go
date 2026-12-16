@@ -22,13 +22,13 @@ func corruptRetainedCompletion(t testing.TB, fixture machineFixture, command []b
 	if err != nil {
 		t.Fatal(err)
 	}
-	document, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+	document, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("completion document = %q,%v,%v", document, found, err)
 	}
 	document = bytes.Clone(document)
 	document[8] ^= 1
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(key[:], document)
 	}); err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestSnapshotIntegrityFailurePoisonsMachine(t *testing.T) {
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(stateKey, []byte(`"00"`))
 	}); err != nil {
 		t.Fatal(err)
@@ -96,7 +96,7 @@ func TestExplicitImageAuditDetectsDirectUserDivergence(t *testing.T) {
 	if auditErr != nil || closeErr != nil {
 		t.Fatalf("initial audit = %v, close = %v", auditErr, closeErr)
 	}
-	if err := fixture.user.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.user.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put([]byte("outside"), []byte("null"))
 	}); err != nil {
 		t.Fatal(err)

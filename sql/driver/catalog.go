@@ -292,7 +292,7 @@ type table struct {
 	primary        vibejson.CompiledPointer
 	primaries      []vibejson.CompiledPointer
 	file           *os.File
-	collection     *durable.Collection
+	collection     *durable.Table
 	conflicts      txConflictClock
 	columnarCols   []columnbatch.ColSpec
 	columnarSchema *query.ColumnarSchema
@@ -393,38 +393,38 @@ type retiredTable struct {
 	extraPath    string
 	extraJournal string
 	file         *os.File
-	collection   *durable.Collection
+	collection   *durable.Table
 	removed      bool
 }
 
 type database struct {
-	mu               sync.RWMutex
-	path             string
-	dataDir          string
-	lockFile         *os.File
-	syncDir          func(string) error
-	closeCollection  func(*durable.Collection) error
-	adoptCollection  func(*durable.Collection) error
-	detachCollection func(*durable.Collection) error
-	catalog          catalogFile
-	tables           map[string]*table
-	seqMu            sync.RWMutex
-	seqPersistMu     sync.Mutex
-	sequences        map[string]*runtimeSequence
-	seqPersisted     map[string]seqStateEntry
-	seqGen           uint64
-	retired          []retiredTable
-	// txnReattach contains authoritative catalog collections that were
+	mu           sync.RWMutex
+	path         string
+	dataDir      string
+	lockFile     *os.File
+	syncDir      func(string) error
+	closeTable   func(*durable.Table) error
+	adoptTable   func(*durable.Table) error
+	detachTable  func(*durable.Table) error
+	catalog      catalogFile
+	tables       map[string]*table
+	seqMu        sync.RWMutex
+	seqPersistMu sync.Mutex
+	sequences    map[string]*runtimeSequence
+	seqPersisted map[string]seqStateEntry
+	seqGen       uint64
+	retired      []retiredTable
+	// txnReattach contains authoritative catalog tables that were
 	// successfully detached for a tentative DDL cut but could not be re-adopted
-	// after that cut definitely failed. The collection remains owned by tables;
+	// after that cut definitely failed. The table remains owned by tables;
 	// this list is only a fail-closed registration barrier. Every later catalog
 	// or data mutation retries it before doing work.
-	txnReattach          []*durable.Collection
+	txnReattach          []*durable.Table
 	catalogWritePending  bool
 	catalogFencePending  bool
 	tableDirFencePending bool
 	bulkLoad             bool // see beginBulkLoadLocked
-	bulkDeferred         []*durable.Collection
+	bulkDeferred         []*durable.Table
 	// primaryKeyRewrites counts ALTER TABLE ADD PRIMARY KEY statements that
 	// rebuilt a populated table's storage under the new key; see
 	// (*conn).PrimaryKeyRewrites.
@@ -433,13 +433,13 @@ type database struct {
 	closedAtomic       atomic.Bool
 	closeDone          bool
 	// txnLog is the caller-owned decision log for multi-table commits. Initial
-	// recovery opens the complete hidden+user collection set as one private
+	// recovery opens the complete hidden+user table set as one private
 	// phase before this handle becomes reachable.
 	txnLog *durable.TxnLog
-	// checkpointGroup exclusively owns the hidden replicated-state collection,
-	// its sole user collection, and txnLog after replicated apply activation.
-	// It is recovered before any collection becomes reachable and gracefully
-	// checkpointed before collection/TxnLog close.
+	// checkpointGroup exclusively owns the hidden replicated-state table,
+	// its sole user table, and txnLog after replicated apply activation.
+	// It is recovered before any table becomes reachable and gracefully
+	// checkpointed before table/TxnLog close.
 	checkpointGroup *durable.CheckpointGroup
 	// replicatedSeedRecovery authorizes only the exact child-stage reopen path
 	// to inspect a missing certificate beside a clean staged user image.
@@ -452,7 +452,7 @@ type database struct {
 	// but must reject ordinary initialized checkpoints before replay begins.
 	replicatedSnapshotRecovery bool
 	// txnLimits is the driver's normalized cross-table commit bound, matching
-	// durable's package defaults. UpdateCollections is fail-closed at zero.
+	// durable's package defaults. UpdateTables is fail-closed at zero.
 	txnLimits durable.TxnLimits
 	// cluster is the optional local-cluster routing state attached by the
 	// OpenCluster facade. It is nil for the default single-store driver, whose
@@ -473,16 +473,16 @@ type database struct {
 	// this writer-owning catalog. Its coordinates are also checked against the
 	// durable ShardStoreFence before the pointer is installed.
 	servingClaim *ShardStoreServingClaim
-	// replicatedApplyCollection is the catalog-owned, non-SQL-visible system
+	// replicatedApplyTable is the catalog-owned, non-SQL-visible system
 	// target paired atomically with the sole replicated user table. It is
 	// opened through txnDecisions and closed before txnLog, exactly like catalog
 	// tables, but never enters the SQL namespace or layout epoch.
-	replicatedApplyFile         *os.File
-	replicatedApplyCollection   *durable.Collection
-	replicatedCaptureFile       *os.File
-	replicatedCaptureCollection *durable.Collection
-	replicatedApplyClaim        *ReplicatedApply
-	// replicatedChildStageClaim exclusively owns the sole user collection
+	replicatedApplyFile    *os.File
+	replicatedApplyTable   *durable.Table
+	replicatedCaptureFile  *os.File
+	replicatedCaptureTable *durable.Table
+	replicatedApplyClaim   *ReplicatedApply
+	// replicatedChildStageClaim exclusively owns the sole user table
 	// while a certified split child is received and converted in place into
 	// replicated apply. It is never a SQL or serving capability.
 	replicatedChildStageClaim *ReplicatedChildStage
@@ -503,19 +503,19 @@ type database struct {
 	schemaAuthorization       [32]byte
 	schemaCatalogCAS          [32]byte
 	schemaSourceRecovery      *replicatedstate.SchemaSourceRecoveryProof
-	// distributedTxnCollection is the raw-ID keyed, SQL-invisible target
+	// distributedTxnTable is the raw-ID keyed, SQL-invisible target
 	// state joined atomically with user-table publication. The larger staged
 	// mutation remains in the append-only transaction journal.
-	distributedTxnFile       *os.File
-	distributedTxnCollection *durable.Collection
-	extensions               *ext.Manager
-	wasmFuncs                *wasmFuncRegistry
-	hnsw                     *hnswRegistry
-	rangeIdx                 *rangeRegistry
-	trgmIdx                  *trgmRegistry
-	sparseIdx                *sparseRegistry
-	pgftsIdx                 *pgftsRegistry
-	tableSchemaRevSeq        uint64
+	distributedTxnFile  *os.File
+	distributedTxnTable *durable.Table
+	extensions          *ext.Manager
+	wasmFuncs           *wasmFuncRegistry
+	hnsw                *hnswRegistry
+	rangeIdx            *rangeRegistry
+	trgmIdx             *trgmRegistry
+	sparseIdx           *sparseRegistry
+	pgftsIdx            *pgftsRegistry
+	tableSchemaRevSeq   uint64
 }
 
 func (d *database) nextTableSchemaRevLocked() uint64 {
@@ -954,7 +954,7 @@ func openDatabaseWithShardStorePolicy(
 	if err := d.loadRBACCatalogLocked(); err != nil {
 		return nil, err
 	}
-	if err := d.openCatalogCollectionsWithTransactionsLocked(shardPolicy.openOptions); err != nil {
+	if err := d.openCatalogTablesWithTransactionsLocked(shardPolicy.openOptions); err != nil {
 		return nil, err
 	}
 	if err := addReplicatedSchemaStageProtection(d.dataDir, paths); err != nil {
@@ -1050,7 +1050,7 @@ func (d *database) recoverVisibleNamespace() error {
 	return nil
 }
 
-type catalogCollectionOpen struct {
+type catalogTableOpen struct {
 	name        string
 	table       *table
 	file        *os.File
@@ -1059,9 +1059,9 @@ type catalogCollectionOpen struct {
 	distributed bool
 }
 
-func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions ReplicatedOpenOptions) error {
-	requests := make([]durable.TransactionCollectionOpen, 0, len(d.tables)+3)
-	opened := make([]catalogCollectionOpen, 0, len(d.tables)+3)
+func (d *database) openCatalogTablesWithTransactionsLocked(openOptions ReplicatedOpenOptions) error {
+	requests := make([]durable.TransactionTableOpen, 0, len(d.tables)+3)
+	opened := make([]catalogTableOpen, 0, len(d.tables)+3)
 	abortFiles := func(cause error) error {
 		for i := range opened {
 			cause = errors.Join(cause, opened[i].file.Close())
@@ -1071,8 +1071,8 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 	if path := d.distributedTransactionStatePath(); path != "" {
 		file, err := os.OpenFile(path, os.O_RDWR, 0)
 		if err == nil {
-			opened = append(opened, catalogCollectionOpen{file: file, distributed: true})
-			requests = append(requests, durable.TransactionCollectionOpen{
+			opened = append(opened, catalogTableOpen{file: file, distributed: true})
+			requests = append(requests, durable.TransactionTableOpen{
 				File: file, Options: distributedTransactionStateOptions(),
 			})
 		} else if !os.IsNotExist(err) {
@@ -1084,26 +1084,26 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 		file, err := os.OpenFile(path, os.O_RDWR, 0)
 		if os.IsNotExist(err) {
 			return fmt.Errorf(
-				"%w: hidden collection %s is missing",
+				"%w: hidden table %s is missing",
 				ErrReplicatedApplyMismatch, path,
 			)
 		}
 		if err != nil {
 			return err
 		}
-		opened = append(opened, catalogCollectionOpen{file: file, apply: true})
-		requests = append(requests, durable.TransactionCollectionOpen{
+		opened = append(opened, catalogTableOpen{file: file, apply: true})
+		requests = append(requests, durable.TransactionTableOpen{
 			File: file, Options: replicatedApplyDurableOptions(meta.SystemLimits),
 		})
 		capturePath := d.replicatedCapturePath(meta)
 		hasSidecar, hasCaptureMember, sidecarErr := durable.CheckpointGroupHasMember(
-			d.dataDir, replicatedstate.TransitionCaptureCollectionName,
+			d.dataDir, replicatedstate.TransitionCaptureTableName,
 		)
 		captureFile, captureErr := os.OpenFile(capturePath, os.O_RDWR, 0)
 		if os.IsNotExist(captureErr) {
 			if sidecarErr == nil && hasSidecar && hasCaptureMember {
 				return abortFiles(fmt.Errorf(
-					"%w: hidden capture collection %s is missing",
+					"%w: hidden capture table %s is missing",
 					ErrReplicatedApplyMismatch, capturePath,
 				))
 			}
@@ -1119,7 +1119,7 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 			if verifyErr != nil || closeErr != nil || len(report.Findings) != 0 ||
 				report.Documents != 0 || report.Generation != 1 {
 				return abortFiles(errors.Join(
-					fmt.Errorf("%w: unattached hidden capture collection %s", ErrReplicatedApplyMismatch, capturePath),
+					fmt.Errorf("%w: unattached hidden capture table %s", ErrReplicatedApplyMismatch, capturePath),
 					verifyErr, closeErr,
 				))
 			}
@@ -1133,8 +1133,8 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 				return abortFiles(syncErr)
 			}
 		} else {
-			opened = append(opened, catalogCollectionOpen{file: captureFile, capture: true})
-			requests = append(requests, durable.TransactionCollectionOpen{
+			opened = append(opened, catalogTableOpen{file: captureFile, capture: true})
+			requests = append(requests, durable.TransactionTableOpen{
 				File: captureFile, Options: replicatedCaptureDurableOptions(meta.CaptureLimits),
 			})
 		}
@@ -1164,10 +1164,10 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 		// The durable page catalog is authoritative after an interrupted online
 		// index publication. Nil rehydrates that complete durable definition.
 		options.Indexes = nil
-		opened = append(opened, catalogCollectionOpen{
+		opened = append(opened, catalogTableOpen{
 			name: name, table: t, file: file,
 		})
-		requests = append(requests, durable.TransactionCollectionOpen{
+		requests = append(requests, durable.TransactionTableOpen{
 			File: file, Options: options,
 		})
 	}
@@ -1182,7 +1182,7 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 			SealedCapacity: true, PortableCapacity: true,
 		}
 	}
-	var collections []*durable.Collection
+	var collections []*durable.Table
 	var txnLog *durable.TxnLog
 	var checkpointGroup *durable.CheckpointGroup
 	var err error
@@ -1191,9 +1191,9 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 		for i, entry := range opened {
 			switch {
 			case entry.apply:
-				groupNames[i] = replicatedstate.SystemCollectionName
+				groupNames[i] = replicatedstate.SystemTableName
 			case entry.capture:
-				groupNames[i] = replicatedstate.TransitionCaptureCollectionName
+				groupNames[i] = replicatedstate.TransitionCaptureTableName
 			case entry.name != "":
 				groupNames[i] = entry.name
 			default:
@@ -1205,16 +1205,16 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 		}
 		if len(d.schemaTransition) != 0 && !d.schemaMembershipSelected {
 			collections, txnLog, checkpointGroup, err =
-				durable.OpenCollectionsWithCheckpointMembershipTransition(
+				durable.OpenTablesWithCheckpointMembershipTransition(
 					d.dataDir, txnOptions, requests, groupNames,
 					d.schemaMembership, d.schemaCheckpointAuthority,
 					durable.CheckpointGroupOptions{},
 				)
 		} else if d.replicatedSnapshotRecovery {
 			collections, txnLog, checkpointGroup, err =
-				durable.OpenCollectionsWithSnapshotCheckpointGroup(
+				durable.OpenTablesWithSnapshotCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
-					replicatedstate.SystemCollectionName,
+					replicatedstate.SystemTableName,
 					durable.CheckpointGroupOptions{
 						CheckpointEvery:       replicatedCheckpointEvery,
 						BufferedJournalWrites: true,
@@ -1226,9 +1226,9 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 			}
 		} else if d.replicatedSeedRecovery {
 			collections, txnLog, checkpointGroup, err =
-				durable.OpenCollectionsWithSeededCheckpointGroup(
+				durable.OpenTablesWithSeededCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
-					replicatedstate.SystemCollectionName,
+					replicatedstate.SystemTableName,
 					durable.CheckpointGroupOptions{
 						CheckpointEvery:       replicatedCheckpointEvery,
 						BufferedJournalWrites: true,
@@ -1237,7 +1237,7 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 				)
 		} else {
 			collections, txnLog, checkpointGroup, err =
-				durable.OpenCollectionsWithCheckpointGroup(
+				durable.OpenTablesWithCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
 					durable.CheckpointGroupOptions{
 						CheckpointEvery:       replicatedCheckpointEvery,
@@ -1248,12 +1248,12 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 		}
 		if errors.Is(err, durable.ErrCheckpointGroupMissing) {
 			d.replicatedSeedPending = d.replicatedSeedRecovery
-			collections, txnLog, err = durable.OpenCollectionsWithTransactions(
+			collections, txnLog, err = durable.OpenTablesWithTransactions(
 				d.dataDir, txnOptions, requests,
 			)
 		}
 	} else {
-		collections, txnLog, err = durable.OpenCollectionsWithTransactions(
+		collections, txnLog, err = durable.OpenTablesWithTransactions(
 			d.dataDir, txnOptions, requests,
 		)
 	}
@@ -1262,23 +1262,23 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 	}
 	// Transfer every successful batch-open resource before the first fallible
 	// profile or catalog-mirror validation. Failed-open teardown then owns the
-	// complete set and cannot leak a later collection or the transaction log.
+	// complete set and cannot leak a later table or the transaction log.
 	for i := range opened {
 		entry := opened[i]
 		collection := collections[i]
 		if entry.distributed {
 			d.distributedTxnFile = entry.file
-			d.distributedTxnCollection = collection
+			d.distributedTxnTable = collection
 			continue
 		}
 		if entry.apply {
 			d.replicatedApplyFile = entry.file
-			d.replicatedApplyCollection = collection
+			d.replicatedApplyTable = collection
 			continue
 		}
 		if entry.capture {
 			d.replicatedCaptureFile = entry.file
-			d.replicatedCaptureCollection = collection
+			d.replicatedCaptureTable = collection
 			continue
 		}
 		entry.table.file = entry.file
@@ -1293,13 +1293,13 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 		entry := opened[i]
 		collection := collections[i]
 		if entry.distributed {
-			if err := validateDistributedTransactionStateCollection(collection); err != nil {
+			if err := validateDistributedTransactionStateTable(collection); err != nil {
 				return err
 			}
 			continue
 		}
 		if entry.apply {
-			if err := validateReplicatedApplyCollection(
+			if err := validateReplicatedApplyTable(
 				collection, d.catalog.ReplicatedApply.SystemLimits,
 				d.catalog.ReplicatedApply.Sidecars,
 			); err != nil {
@@ -1428,7 +1428,7 @@ func canonicalCatalogPath(path string) (string, error) {
 
 func durableOptions(t *table) durable.Options {
 	options := durable.Options{
-		Collection: store.Options{Schema: t.schema},
+		Table: store.Options{Schema: t.schema},
 		// SQL acknowledges a mutation only after its recovery record or root is
 		// durable. Replacement rebuilds use bounded WriteBatch chunks under this
 		// same contract; batching changes barrier count, not durability semantics.
@@ -1460,14 +1460,14 @@ func durableOptions(t *table) durable.Options {
 }
 
 // defaultDriverTxnLimits mirrors durable's package defaults for Database.Update.
-// The numbers are pinned here because UpdateCollections is fail-closed at zero
+// The numbers are pinned here because UpdateTables is fail-closed at zero
 // and does not substitute defaults for caller-owned catalogs.
 func defaultDriverTxnLimits() durable.TxnLimits {
 	const defaultBatchValueBytes = 16 << 20
 	return durable.TxnLimits{
-		MaxCollections: 16,
-		MaxDocuments:   4 * store.MaxChunkDocuments,
-		MaxBytes:       4 * (int64(store.MaxChunkDocuments)*256 + defaultBatchValueBytes),
+		MaxTables:    16,
+		MaxDocuments: 4 * store.MaxChunkDocuments,
+		MaxBytes:     4 * (int64(store.MaxChunkDocuments)*256 + defaultBatchValueBytes),
 	}
 }
 
@@ -1700,18 +1700,18 @@ func (d *database) directorySync(path string) error {
 	return syncDirectory(path)
 }
 
-func (d *database) collectionClose(collection *durable.Collection) error {
-	if d.closeCollection != nil {
-		return d.closeCollection(collection)
+func (d *database) collectionClose(collection *durable.Table) error {
+	if d.closeTable != nil {
+		return d.closeTable(collection)
 	}
 	return collection.Close()
 }
 
 func (d *database) collectionCloseState(
-	collection *durable.Collection,
+	collection *durable.Table,
 ) (error, bool) {
 	err := d.collectionClose(collection)
-	if d.closeCollection != nil {
+	if d.closeTable != nil {
 		// The injection seam predates CloseCompleted. A nil injected result means
 		// the test double consumed the resource; a non-nil result models a
 		// retryable phase. Production always consults the engine's exact state.
@@ -1749,7 +1749,7 @@ func (d *database) retryNamespaceFencesLocked() error {
 
 // settleDroppedTablesLocked finishes physical retirement after DROP TABLE,
 // TRUNCATE, or a storage-replacing DROP INDEX has durably published its catalog
-// state. A live snapshot may keep the old collection from closing immediately;
+// state. A live snapshot may keep the old table from closing immediately;
 // that is not a catalog failure and is retried on a later catalog operation or
 // final database close. The old file is never removed before catalog
 // publication, so a crash in this cleanup window leaves only an unreachable
@@ -1780,7 +1780,7 @@ func (d *database) settleDroppedTablesLocked() error {
 			// An unpublished candidate retained after a failed detach may still be
 			// registered; retry that ownership barrier before any Close/unlink.
 			if d.txnLog != nil {
-				if err := d.txnLog.DetachCollection(retired.collection); err != nil {
+				if err := d.txnLog.DetachTable(retired.collection); err != nil {
 					return retainFailure(i, fmt.Errorf(
 						"%w: detach retiring SQL table incarnation %q: %w",
 						durable.ErrCommitOutcomeUnknown, retired.name, err,
@@ -1867,7 +1867,7 @@ func (d *database) settleDroppedTablesLocked() error {
 	return nil
 }
 
-func (d *database) retainTxnReattachLocked(collection *durable.Collection) {
+func (d *database) retainTxnReattachLocked(collection *durable.Table) {
 	if collection == nil {
 		return
 	}
@@ -1880,7 +1880,7 @@ func (d *database) retainTxnReattachLocked(collection *durable.Collection) {
 }
 
 // settleTxnReattachLocked restores transaction-log ownership for authoritative
-// collections detached by a catalog mutation that definitely did not publish.
+// tables detached by a catalog mutation that definitely did not publish.
 // Until this succeeds, allowing even an unrelated write could create decisions
 // whose poison/discharge scope omits a live catalog member.
 func (d *database) settleTxnReattachLocked() error {
@@ -1889,15 +1889,15 @@ func (d *database) settleTxnReattachLocked() error {
 	}
 	if d.txnLog == nil {
 		return fmt.Errorf(
-			"%w: transaction log is unavailable for %d pending collection registration(s)",
+			"%w: transaction log is unavailable for %d pending table registration(s)",
 			durable.ErrCommitOutcomeUnknown, len(d.txnReattach),
 		)
 	}
 	for len(d.txnReattach) != 0 {
 		collection := d.txnReattach[0]
-		if err := d.txnLog.AdoptCollection(collection); err != nil {
+		if err := d.txnLog.AdoptTable(collection); err != nil {
 			return fmt.Errorf(
-				"%w: restore authoritative collection transaction ownership: %w",
+				"%w: restore authoritative table transaction ownership: %w",
 				durable.ErrCommitOutcomeUnknown, err,
 			)
 		}
@@ -2458,7 +2458,7 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: publish first SQL table: %w", err)
 	}
-	if err := d.txnLog.AdoptCollection(collection); err != nil {
+	if err := d.txnLog.AdoptTable(collection); err != nil {
 		return nil, errors.Join(err,
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
@@ -2517,7 +2517,7 @@ func (d *database) materializeColumnarBatchesLocked(
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: publish first SQL table: %w", err)
 	}
-	if err := d.txnLog.AdoptCollection(collection); err != nil {
+	if err := d.txnLog.AdoptTable(collection); err != nil {
 		return nil, errors.Join(err,
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
@@ -2532,7 +2532,7 @@ func (d *database) materializeColumnarBatchesLocked(
 }
 
 // publishJournalSibling relocates a store file's recovery-journal sibling when
-// the store file is published from fromStore to toStore. An async collection
+// the store file is published from fromStore to toStore. An async table
 // writes no journal, so an absent source is a no-op rather than an error; a
 // present one is moved with the same platform-atomic rename the store file uses,
 // because a journaled root cannot reopen without its journal at the store file's
@@ -2549,7 +2549,7 @@ func publishJournalSibling(fromStore, toStore string) error {
 }
 
 // close is the retryable close used by direct database owners. A pending
-// namespace fence or a collection with an outstanding lease leaves the
+// namespace fence or a table with an outstanding lease leaves the
 // database intact so the caller can clear the condition and retry.
 func (d *database) close() error {
 	return d.closeWithPolicy(false)
@@ -2557,15 +2557,15 @@ func (d *database) close() error {
 
 // closeTerminal is the terminal close attempted after a database/sql connector
 // loses its final connection reference, and while unwinding a failed open.
-// Completed collection teardown releases every descriptor and the catalog
+// Completed table teardown releases every descriptor and the catalog
 // writer even when it reports a sticky persistence error. Retryable incomplete
 // teardown retains ownership instead: closing its caller-owned descriptor or
-// dropping the final Go reference would violate durable.Collection's lifecycle
+// dropping the final Go reference would violate durable.Table's lifecycle
 // contract and can strand engine resources invisibly.
 //
 // The connector reference invariant proves there are no row or transaction
 // snapshots at this point: conn.Close rejects open rows and rolls back an open
-// transaction before releasing its reference. SQL collections use synchronous
+// transaction before releasing its reference. SQL tables use synchronous
 // durability, so the no-reader invariant makes retryable teardown exceptional;
 // CloseCompleted remains the authoritative ownership boundary rather than an
 // assumption about a particular error.
@@ -2618,29 +2618,29 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	d.closeWASMFuncsLocked()
 	retryable := false
-	if d.replicatedApplyCollection != nil {
-		closeErr, completed := d.collectionCloseState(d.replicatedApplyCollection)
+	if d.replicatedApplyTable != nil {
+		closeErr, completed := d.collectionCloseState(d.replicatedApplyTable)
 		result = errors.Join(result, closeErr)
 		if completed {
-			d.replicatedApplyCollection = nil
+			d.replicatedApplyTable = nil
 		} else {
 			retryable = true
 		}
 	}
-	if d.replicatedCaptureCollection != nil {
-		closeErr, completed := d.collectionCloseState(d.replicatedCaptureCollection)
+	if d.replicatedCaptureTable != nil {
+		closeErr, completed := d.collectionCloseState(d.replicatedCaptureTable)
 		result = errors.Join(result, closeErr)
 		if completed {
-			d.replicatedCaptureCollection = nil
+			d.replicatedCaptureTable = nil
 		} else {
 			retryable = true
 		}
 	}
-	if d.distributedTxnCollection != nil {
-		closeErr, completed := d.collectionCloseState(d.distributedTxnCollection)
+	if d.distributedTxnTable != nil {
+		closeErr, completed := d.collectionCloseState(d.distributedTxnTable)
 		result = errors.Join(result, closeErr)
 		if completed {
-			d.distributedTxnCollection = nil
+			d.distributedTxnTable = nil
 		} else {
 			retryable = true
 		}
@@ -2668,10 +2668,10 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		}
 	}
 	if retryable {
-		// Collection.Close is retryable after outstanding leases or transient
+		// Table.Close is retryable after outstanding leases or transient
 		// checkpoint failures clear. This applies even to a terminal connector
 		// attempt: invalidating its descriptor or dropping the last Go owner while
-		// engine teardown is incomplete would violate the collection lifecycle.
+		// engine teardown is incomplete would violate the table lifecycle.
 		return result
 	}
 	if d.replicatedApplyFile != nil {
@@ -2726,7 +2726,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 }
 
 // settleTerminalRetiredLocked is the best-effort, retryable retirement drain
-// used after every collection has completed engine teardown. Unlike the normal
+// used after every table has completed engine teardown. Unlike the normal
 // mutation path it keeps visiting later paths after one removal fails: terminal
 // ownership must not detach merely because an earlier sticky close error made
 // settleDroppedTablesLocked return before namespace cleanup.

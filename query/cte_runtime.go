@@ -308,7 +308,7 @@ func (s *Statement) safeCTEFusionShape(def *statementCTE) bool {
 	}
 	body := def.tree
 	if body == nil || body.With != nil || body.Distinct || len(body.From) != 1 ||
-		body.From[0].Kind != sqlast.RelationCollection || len(body.GroupBy) != 0 ||
+		body.From[0].Kind != sqlast.RelationTable || len(body.GroupBy) != 0 ||
 		body.Having != nil || len(body.OrderBy) != 0 || body.Limit != nil ||
 		body.Offset != nil || !cteConjunctivePredicate(body.Where) {
 		return false
@@ -392,7 +392,7 @@ func (s *Statement) runFusedCTE(
 	if err != nil {
 		return Cursor{}, err
 	}
-	nestedSource, err := src.subquerySource(s.Collection(), def.stmt.Collection())
+	nestedSource, err := src.subquerySource(s.Table(), def.stmt.Table())
 	if err != nil {
 		return Cursor{}, err
 	}
@@ -519,7 +519,7 @@ func (d *statementCTE) materializeInto(
 	nestedSource := src
 	if !d.stmt.resolvesOwnSetSources() {
 		nestedSource, err = src.subquerySource(
-			consumer.Collection(), d.stmt.Collection(),
+			consumer.Table(), d.stmt.Table(),
 		)
 		if err != nil {
 			return 0, err
@@ -794,13 +794,13 @@ func selectRequiresCatalog(tree *sqlast.SelectStmt) bool {
 		return true
 	}
 	// A physical predicate subquery beneath a source-free root cannot be rebound
-	// from one collection snapshot: the root has no collection identity to
+	// from one table snapshot: the root has no table identity to
 	// match. It therefore needs a database source even when that subquery is the
 	// only reachable physical relation.
-	return scan.first != "" && scan.first != selectDrivingCollection(tree, nil)
+	return scan.first != "" && scan.first != selectDrivingTable(tree, nil)
 }
 
-func selectDrivingCollection(
+func selectDrivingTable(
 	tree *sqlast.SelectStmt,
 	visited []*sqlast.SelectStmt,
 ) string {
@@ -814,36 +814,36 @@ func selectDrivingCollection(
 	}
 	visited = append(visited, tree)
 	if tree.Set != nil {
-		return setDrivingCollection(tree.Set.Root, visited)
+		return setDrivingTable(tree.Set.Root, visited)
 	}
 	if len(tree.From) == 0 {
 		return ""
 	}
 	ref := &tree.From[0]
 	switch ref.Kind {
-	case sqlast.RelationCollection:
+	case sqlast.RelationTable:
 		return ref.Name
 	case sqlast.RelationDerived, sqlast.RelationCTE:
-		return selectDrivingCollection(ref.Query, visited)
+		return selectDrivingTable(ref.Query, visited)
 	default:
 		return ""
 	}
 }
 
-func setDrivingCollection(expr *sqlast.SetExpr, visited []*sqlast.SelectStmt) string {
+func setDrivingTable(expr *sqlast.SetExpr, visited []*sqlast.SelectStmt) string {
 	if expr == nil {
 		return ""
 	}
 	switch expr.Kind {
 	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
-		return selectDrivingCollection(expr.Select, visited)
+		return selectDrivingTable(expr.Select, visited)
 	case sqlast.SetBinaryExpr:
-		if collection := setDrivingCollection(expr.Left, visited); collection != "" {
+		if collection := setDrivingTable(expr.Left, visited); collection != "" {
 			return collection
 		}
-		return setDrivingCollection(expr.Right, visited)
+		return setDrivingTable(expr.Right, visited)
 	case sqlast.SetGroupExpr:
-		return setDrivingCollection(expr.Child, visited)
+		return setDrivingTable(expr.Child, visited)
 	default:
 		return ""
 	}
@@ -862,11 +862,11 @@ func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
 	if tree == nil || s.saw(tree) {
 		return false
 	}
-	// A source-free intermediate cannot forward one plain collection snapshot
-	// to a deeper physical descendant because its own collection identity is
+	// A source-free intermediate cannot forward one plain table snapshot
+	// to a deeper physical descendant because its own table identity is
 	// empty. Require a database source even when the descendant reads the same
-	// collection as an outer statement.
-	if selectDrivingCollection(tree, nil) == "" &&
+	// table as an outer statement.
+	if selectDrivingTable(tree, nil) == "" &&
 		selectHasReachablePhysical(tree, nil) {
 		return true
 	}
@@ -880,7 +880,7 @@ func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
 	for i := range tree.From {
 		ref := &tree.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if s.first == "" {
 				s.first = ref.Name
 			} else if s.first != ref.Name {
@@ -914,7 +914,7 @@ func selectHasReachablePhysical(
 	for i := range tree.From {
 		ref := &tree.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			return true
 		case sqlast.RelationDerived, sqlast.RelationCTE:
 			if selectHasReachablePhysical(ref.Query, visited) {

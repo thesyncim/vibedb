@@ -11,13 +11,13 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// existsScalarDatabase holds two collections: docs (the outer rows, each with
+// existsScalarDatabase holds two tables: docs (the outer rows, each with
 // a tag array) and notes (rows that point at a doc by k).
 func existsScalarDatabase(t testing.TB) *store.Database {
 	t.Helper()
 	db := &store.Database{}
 	put := func(name string, docs ...string) {
-		coll, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+		coll, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +50,7 @@ func existsScalarRows(t *testing.T, db *store.Database, source string, args ...a
 	defer statement.Release()
 	var exec Exec
 	defer exec.Release()
-	cursor, err := statement.RunInto(&exec, FromDatabase(db.Snapshot(), statement.Collection()), args)
+	cursor, err := statement.RunInto(&exec, FromDatabase(db.Snapshot(), statement.Table()), args)
 	if err != nil {
 		t.Fatalf("run %q: %v", source, err)
 	}
@@ -258,7 +258,7 @@ func TestSQLExistsScalarWarmZeroAlloc(t *testing.T) {
 		}
 		var exec Exec
 		run := func() {
-			cursor, err := statement.RunInto(&exec, FromDatabase(catalog, statement.Collection()), args)
+			cursor, err := statement.RunInto(&exec, FromDatabase(catalog, statement.Table()), args)
 			if err != nil {
 				t.Fatal(err)
 			}

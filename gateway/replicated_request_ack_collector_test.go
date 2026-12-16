@@ -102,7 +102,7 @@ func (ledger *ackCollectorLedger) ReadRow(
 	}
 }
 
-func TestDurableRequestAckCollectorResumesAmbiguousAckAndCollection(t *testing.T) {
+func TestDurableRequestAckCollectorResumesAmbiguousAckAndTable(t *testing.T) {
 	terminalPlan, head, continuation, pin := terminalCoordinatorFixture(t)
 	terminalLedger := &terminalCoordinatorLedger{pin: pin, head: head, continuation: continuation}
 	coordinator, err := newDurableRequestTerminalCoordinator(terminalLedger, pin)

@@ -40,11 +40,11 @@ func templateHeavyOverlayKey(at int) string {
 	return fmt.Sprintf("primary-key-%09d", at)
 }
 
-// buildTemplateHeavyOverlayCollection bulk-builds the redundant corpus and
+// buildTemplateHeavyOverlayTable bulk-builds the redundant corpus and
 // proves every leaf uses the sole class-5 grammar.
-func buildTemplateHeavyOverlayCollection(
+func buildTemplateHeavyOverlayTable(
 	t *testing.T, dir string, documents int, options Options,
-) *Collection {
+) *Table {
 	t.Helper()
 	docs := make(map[string][]byte, documents)
 	for at := range documents {
@@ -79,7 +79,7 @@ func buildTemplateHeavyOverlayCollection(
 
 // findTemplateLeafKeys returns the bucket and lexical keys of one unified leaf.
 func findTemplateLeafKeys(
-	t *testing.T, coll *Collection,
+	t *testing.T, coll *Table,
 ) (storeio.BucketID, []string) {
 	t.Helper()
 	state := coll.state.Load()
@@ -129,7 +129,7 @@ func findTemplateLeafKeys(
 // history that produced the graph. Per index it returns the ordered encoded
 // leaves.
 func rebuildPrimaryExactLeavesFromGraph(
-	t testing.TB, coll *Collection,
+	t testing.TB, coll *Table,
 ) [][][]byte {
 	t.Helper()
 	state := coll.state.Load()
@@ -211,7 +211,7 @@ func rebuildPrimaryExactLeavesFromGraph(
 
 // assertFoldMatchesRebuild byte-compares the resident fold base — every
 // spanned leaf, in catalog order — against the from-scratch graph rebuild.
-func assertFoldMatchesRebuild(t *testing.T, coll *Collection, when string) {
+func assertFoldMatchesRebuild(t *testing.T, coll *Table, when string) {
 	t.Helper()
 	if err := coll.ensurePrimaryExactHydrated(); err != nil {
 		t.Fatalf("%s: hydrate: %v", when, err)
@@ -237,11 +237,11 @@ func assertFoldMatchesRebuild(t *testing.T, coll *Collection, when string) {
 	}
 }
 
-// probeKeysMidWindow probes without Collection.Snapshot, which would
+// probeKeysMidWindow probes without Table.Snapshot, which would
 // materialize pending parents and fold the very overlay under test;
 // pinSnapshot captures the mid-window epoch + generation directly.
 func probeKeysMidWindow(
-	t *testing.T, coll *Collection, name, rawNeedle string,
+	t *testing.T, coll *Table, name, rawNeedle string,
 ) []string {
 	t.Helper()
 	snapshot, err := coll.pinSnapshot()
@@ -283,7 +283,7 @@ func oracleGroupKeys(oracle map[string]int, group int) []string {
 func TestFilePrimaryIndexedOverlayFoldIdentity(t *testing.T) {
 	const documents = 4000
 	options := primaryExactOverlayTestOptions("/group")
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	oracle := make(map[string]int, documents)
@@ -631,7 +631,7 @@ func BenchmarkPrimaryExactProbeMidWindow(b *testing.B) {
 	if collection.primaryEpoch.overlayEmpty() {
 		b.Fatal("window is empty; benchmark would measure the post-fold path")
 	}
-	// pinSnapshot, not Collection.Snapshot: the latter materializes pending
+	// pinSnapshot, not Table.Snapshot: the latter materializes pending
 	// parents, folding away the overlay this benchmark exists to price.
 	snapshot, err := collection.pinSnapshot()
 	if err != nil {

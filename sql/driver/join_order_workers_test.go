@@ -79,13 +79,13 @@ func TestCostBasedTwoWayInnerJoinPreservesSemanticsAndSwapsBuildSide(t *testing.
 		execSessionSQL(t, session, sb.String())
 	}
 
-	// Verify fallback without ANALYZE (exact collection row count) AND with ANALYZE.
+	// Verify fallback without ANALYZE (exact table row count) AND with ANALYZE.
 	for _, phase := range []string{"without_analyze", "with_analyze"} {
 		if phase == "with_analyze" {
 			execSessionSQL(t, session, `ANALYZE`)
 		}
 		t.Run(phase, func(t *testing.T) {
-			// small_t INNER JOIN big_t: planner must swap driving collection to big_t
+			// small_t INNER JOIN big_t: planner must swap driving table to big_t
 			// so small_t (20 rows) is the hash-join build side!
 			smallFirstSQL := `
 				SELECT s.tag, b.payload
@@ -95,8 +95,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSemanticsAndSwapsBuildSide(t *testing.
 				ORDER BY b.payload ASC`
 			pSmallFirst := prepareBenchSQL(t, session, smallFirstSQL)
 
-			if got := pSmallFirst.statement.query.Collection(); got != "big_t" {
-				t.Fatalf("small INNER JOIN big driving collection = %q, want %q (swapped build side)", got, "big_t")
+			if got := pSmallFirst.statement.query.Table(); got != "big_t" {
+				t.Fatalf("small INNER JOIN big driving table = %q, want %q (swapped build side)", got, "big_t")
 			}
 			// Column headers MUST preserve authored order & spelling!
 			wantCols := []string{"tag", "b.payload"}
@@ -111,8 +111,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSemanticsAndSwapsBuildSide(t *testing.
 				WHERE s.id = 7 AND b.payload < 100
 				ORDER BY b.payload ASC`
 			pBigFirst := prepareBenchSQL(t, session, bigFirstSQL)
-			if got := pBigFirst.statement.query.Collection(); got != "big_t" {
-				t.Fatalf("big INNER JOIN small driving collection = %q, want %q", got, "big_t")
+			if got := pBigFirst.statement.query.Table(); got != "big_t" {
+				t.Fatalf("big INNER JOIN small driving table = %q, want %q", got, "big_t")
 			}
 
 			collect := func(p *Prepared) [][]string {
@@ -140,8 +140,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSemanticsAndSwapsBuildSide(t *testing.
 				LEFT JOIN big_t AS b ON s.id = b.small_id AND b.id = -1
 				ORDER BY s.id ASC`
 			pLeft := prepareBenchSQL(t, session, leftSQL)
-			if got := pLeft.statement.query.Collection(); got != "small_t" {
-				t.Fatalf("small LEFT JOIN big driving collection = %q, want small_t", got)
+			if got := pLeft.statement.query.Table(); got != "small_t" {
+				t.Fatalf("small LEFT JOIN big driving table = %q, want small_t", got)
 			}
 			cur, err := pLeft.Query(ctx, nil)
 			if err != nil {
@@ -541,8 +541,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSpecBufColumnNames(t *testing.T) {
 		INNER JOIN big_b AS b ON s.id = b.sid
 		LIMIT 3`
 	p := prepareBenchSQL(t, session, q)
-	if got := p.statement.query.Collection(); got != "big_b" {
-		t.Fatalf("expected swapped driving collection big_b, got %q", got)
+	if got := p.statement.query.Table(); got != "big_b" {
+		t.Fatalf("expected swapped driving table big_b, got %q", got)
 	}
 	wantCols := []string{"alpha", "beta", "gamma", "id", "b.delta", "b.epsilon", "b.id", "b.sid"}
 	if gotCols := p.statement.query.Columns(); !reflect.DeepEqual(gotCols, wantCols) {
@@ -615,10 +615,10 @@ func TestCostBasedNWayInnerJoinExplainReflectsReorderedPlan(t *testing.T) {
 	var envelope struct {
 		Plan struct {
 			Joins []struct {
-				Collection string  `json:"collection"`
-				BuildSide  string  `json:"build_side"`
-				Pairs      *uint64 `json:"pairs"`
-				Keys       []struct {
+				Table     string  `json:"table"`
+				BuildSide string  `json:"build_side"`
+				Pairs     *uint64 `json:"pairs"`
+				Keys      []struct {
 					Left  string `json:"left"`
 					Right string `json:"right"`
 				} `json:"keys"`
@@ -635,9 +635,9 @@ func TestCostBasedNWayInnerJoinExplainReflectsReorderedPlan(t *testing.T) {
 	// Reordered plan: dim_e (20) -> grp_e (4) -> fact_e (400).
 	// Stage 0 joins dim_e with grp_e -> 20 pairs, built on right (grp_e, 4 <= 20).
 	// Stage 1 joins (dim_e x grp_e, 20) with fact_e (400) -> 400 pairs, built on left (20 < 400).
-	if plan.Joins[0].Collection != "grp_e" || plan.Joins[1].Collection != "fact_e" {
+	if plan.Joins[0].Table != "grp_e" || plan.Joins[1].Table != "fact_e" {
 		t.Fatalf("EXPLAIN ANALYZE join stages = [%s, %s], want [grp_e, fact_e]\n%s",
-			plan.Joins[0].Collection, plan.Joins[1].Collection, planJSON)
+			plan.Joins[0].Table, plan.Joins[1].Table, planJSON)
 	}
 	if plan.Joins[0].Pairs == nil || *plan.Joins[0].Pairs != 20 {
 		t.Fatalf("stage 0 pairs = %v, want 20\n%s", plan.Joins[0].Pairs, planJSON)

@@ -42,7 +42,7 @@ type randomMarkRow struct {
 func markHeapDatabase(t testing.TB, outerDocs, innerDocs []string) *store.Database {
 	t.Helper()
 	db := &store.Database{}
-	outer, err := db.CreateCollection("mark_outer", store.Options{ChunkDocuments: 2})
+	outer, err := db.CreateTable("mark_outer", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func markHeapDatabase(t testing.TB, outerDocs, innerDocs []string) *store.Databa
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("mark_inner", store.Options{ChunkDocuments: 2})
+	inner, err := db.CreateTable("mark_inner", store.Options{ChunkDocuments: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func markDurableDatabase(t testing.TB, outerDocs, innerDocs []string) *durable.D
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	outer, err := db.CreateCollection("mark_outer", durableJoinOptions())
+	outer, err := db.CreateTable("mark_outer", durableJoinOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func markDurableDatabase(t testing.TB, outerDocs, innerDocs []string) *durable.D
 			t.Fatal(err)
 		}
 	}
-	inner, err := db.CreateCollection("mark_inner", durableJoinOptions())
+	inner, err := db.CreateTable("mark_inner", durableJoinOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +531,7 @@ func TestGroupedCorrelatedScalarCardinalityIsRowCountAndProbeLazy(t *testing.T) 
 
 func TestGroupedCorrelatedMarkCatalogedEmptyOuterValidatesDependency(t *testing.T) {
 	db := &store.Database{}
-	if _, err := db.CreateCollection("mark_outer", store.Options{}); err != nil {
+	if _, err := db.CreateTable("mark_outer", store.Options{}); err != nil {
 		t.Fatal(err)
 	}
 	stmt, err := PrepareStatement(markSQL(`o.wanted IN ` + markChild))
@@ -544,7 +544,7 @@ func TestGroupedCorrelatedMarkCatalogedEmptyOuterValidatesDependency(t *testing.
 	if err == nil || exec.Result.RowCount != 0 {
 		t.Fatalf("missing empty-outer dependency error/result = %v/%d", err, exec.Result.RowCount)
 	}
-	if _, createErr := db.CreateCollection("mark_inner", store.Options{}); createErr != nil {
+	if _, createErr := db.CreateTable("mark_inner", store.Options{}); createErr != nil {
 		t.Fatal(createErr)
 	}
 	cursor, err := stmt.RunInto(&exec, FromDatabase(db.Snapshot(), "mark_outer"), nil)

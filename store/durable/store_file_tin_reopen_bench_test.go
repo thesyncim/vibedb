@@ -33,7 +33,7 @@ func benchReopenDocBody(i int) string {
 	// positions so the embedded .tinF posting section dominates the sidecar size.
 	fmt.Fprintf(&sb,
 		"distributed storage engine durable fulltext search index blockmax wand postings "+
-			"collection snapshot generation bucket_%03d shard_%02d category_%02d topic_%03d "+
+			"table snapshot generation bucket_%03d shard_%02d category_%02d topic_%03d "+
 			"article document paragraph section chapter summary review archive record entry "+
 			"token_%04d unique_%06d",
 		i%256, i%32, i%64, i%512, i%4096, i,
@@ -48,7 +48,7 @@ func benchReopenDocBody(i int) string {
 	return sb.String()
 }
 
-func setupTinReopenBenchFixture(b *testing.B, corpus int) (*Database, *Collection, *tinSidecarSave, *tinSnapshotBuild) {
+func setupTinReopenBenchFixture(b *testing.B, corpus int) (*Database, *Table, *tinSidecarSave, *tinSnapshotBuild) {
 	b.Helper()
 	dir := b.TempDir()
 	options := Options{Backend: BackendPortable}
@@ -60,7 +60,7 @@ func setupTinReopenBenchFixture(b *testing.B, corpus int) (*Database, *Collectio
 	if err != nil {
 		b.Fatal(err)
 	}
-	c, err := db.CreateCollection("docs", collOptions)
+	c, err := db.CreateTable("docs", collOptions)
 	if err != nil {
 		_ = db.Close()
 		b.Fatal(err)
@@ -99,10 +99,10 @@ func setupTinReopenBenchFixture(b *testing.B, corpus int) (*Database, *Collectio
 	if err != nil {
 		b.Fatal(err)
 	}
-	c, ok := db.Collection("docs")
+	c, ok := db.Table("docs")
 	if !ok {
 		_ = db.Close()
-		b.Fatal("missing docs collection after reopen")
+		b.Fatal("missing docs table after reopen")
 	}
 	waitTinSidecarSaverIdle(c)
 	waitTinCompactorIdle(c)

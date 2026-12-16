@@ -111,7 +111,7 @@ func rowRange(rows int) []int {
 }
 
 // rewriteRetireFixtureRows writes rows in Update batches of 16.
-func rewriteRetireFixtureRows(collection *Collection, want map[string]string, rows []int, round int) error {
+func rewriteRetireFixtureRows(collection *Table, want map[string]string, rows []int, round int) error {
 	step := 16
 	if collection.options.MaxRetiredExtents < 1024 {
 		// A smaller table bounds the pages one batch may retire.
@@ -150,7 +150,7 @@ func rewriteRetireFixtureRows(collection *Collection, want map[string]string, ro
 	return nil
 }
 
-func openRetireFixture(t testing.TB, path string, options Options) (*os.File, *Collection) {
+func openRetireFixture(t testing.TB, path string, options Options) (*os.File, *Table) {
 	t.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -172,24 +172,24 @@ func cloneRows(rows map[string]string) map[string]string {
 	return out
 }
 
-// checkCompactedCollection checks that the migration is gone, rows equal
+// checkCompactedTable checks that the migration is gone, rows equal
 // want, a second compaction succeeds, and the closed file verifies clean: no
 // reachable overlap, no free extent over a live page, every byte accounted
 // for, and on an indexed store the exact-index cross-check ran.
-func checkCompactedCollection(
-	t *testing.T, label string, collection *Collection, file *os.File, want map[string]string,
+func checkCompactedTable(
+	t *testing.T, label string, collection *Table, file *os.File, want map[string]string,
 ) {
 	t.Helper()
 	if state := collection.state.Load(); state.root.MigrationManifestOffset != 0 {
 		t.Fatalf("%s: migration manifest still installed", label)
 	}
-	if got := snapshotCollectionContent(t, collection); !mapsEqual(got, want) {
+	if got := snapshotTableContent(t, collection); !mapsEqual(got, want) {
 		t.Fatalf("%s: rows differ (got %d want %d)", label, len(got), len(want))
 	}
 	if _, err := collection.CompactOnline(); err != nil {
 		t.Fatalf("%s: second compaction: %v", label, err)
 	}
-	if got := snapshotCollectionContent(t, collection); !mapsEqual(got, want) {
+	if got := snapshotTableContent(t, collection); !mapsEqual(got, want) {
 		t.Fatalf("%s: rows differ after second compaction", label)
 	}
 	indexed := len(collection.options.indexes) != 0
@@ -208,7 +208,7 @@ func checkCompactedCollection(
 // installThenRetire installs a compaction and drives its retirement one
 // publication at a time, calling between after each batch. It returns the
 // number of batches.
-func installThenRetire(t *testing.T, collection *Collection, between func(step int) error) int {
+func installThenRetire(t *testing.T, collection *Table, between func(step int) error) int {
 	t.Helper()
 	useSmallRetirementBatches(t)
 	if _, err := collection.compactOnlineAttempt(); err != nil {
@@ -255,7 +255,7 @@ func TestCompactOnlineRetiresLargeSource(t *testing.T) {
 	if _, err := collection.CompactOnline(); err != nil {
 		t.Fatalf("compact: %v", err)
 	}
-	checkCompactedCollection(t, "r1", collection, file, want)
+	checkCompactedTable(t, "r1", collection, file, want)
 }
 
 // TestCompactOnlineRetirementSurvivesWritesBetweenSteps is reproducer R2:
@@ -273,7 +273,7 @@ func TestCompactOnlineRetirementSurvivesWritesBetweenSteps(t *testing.T) {
 	if batches < 3 {
 		t.Fatalf("retirement took %d batches; the fixture must need at least three", batches)
 	}
-	checkCompactedCollection(t, "r2", collection, file, want)
+	checkCompactedTable(t, "r2", collection, file, want)
 }
 
 // TestCompactOnlineRetirementCrashThenRewriteResumes is reproducer R3: a
@@ -348,7 +348,7 @@ func resumeAfterRetirementCrash(
 	if _, err := reopened.CompactOnline(); err != nil {
 		t.Fatalf("%s: resumed compaction: %v", label, err)
 	}
-	checkCompactedCollection(t, label, reopened, file, expected)
+	checkCompactedTable(t, label, reopened, file, expected)
 }
 
 // TestCompactOnlineRetiresPrimaryAcrossBatches retires a churned store in at
@@ -381,7 +381,7 @@ func TestCompactOnlineRetiresPrimaryAcrossBatches(t *testing.T) {
 					if batches := installThenRetire(t, collection, between); batches < 3 {
 						t.Fatalf("retirement took %d batches; want at least three", batches)
 					}
-					checkCompactedCollection(t, label, collection, file, want)
+					checkCompactedTable(t, label, collection, file, want)
 				})
 			}
 		}
@@ -455,7 +455,7 @@ func TestCompactOnlineRetirementFitsSmallRetiredExtentTables(t *testing.T) {
 				if _, err := collection.CompactOnline(); err != nil {
 					t.Fatalf("compact: %v", err)
 				}
-				checkCompactedCollection(t, fixture.String(), collection, file, want)
+				checkCompactedTable(t, fixture.String(), collection, file, want)
 			})
 		}
 	}
@@ -470,8 +470,8 @@ func useSmallRetirementBatches(t *testing.T) {
 }
 
 // retireIntentFixture installs a multi-batch compaction and returns the open
-// collection, its file path, and the rows.
-func retireIntentFixture(t *testing.T) (retireFixture, string, *os.File, *Collection, map[string]string) {
+// table, its file path, and the rows.
+func retireIntentFixture(t *testing.T) (retireFixture, string, *os.File, *Table, map[string]string) {
 	t.Helper()
 	useSmallRetirementBatches(t)
 	fixture := retireFixture{rows: 1200, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024}
@@ -500,12 +500,12 @@ func reopenAndFinish(t *testing.T, label, path string, fixture retireFixture, wa
 	if _, err := reopened.CompactOnline(); err != nil {
 		t.Fatalf("%s: resumed compaction: %v", label, err)
 	}
-	checkCompactedCollection(t, label, reopened, file, want)
+	checkCompactedTable(t, label, reopened, file, want)
 }
 
 // TestCompactOnlineRetirementIntentFailures fails a retirement publication
 // after its intent is durable, instead of its root, and after its root before
-// the manifest adopts it. Each leaves the collection refusing every further
+// the manifest adopts it. Each leaves the table refusing every further
 // publication until a reopen resolves the intent against the root it selects.
 func TestCompactOnlineRetirementIntentFailures(t *testing.T) {
 	for _, point := range []string{"record", "publish", "adopt"} {
@@ -679,10 +679,10 @@ func TestCompactOnlineRetirementNeverFreesAFabricatedPageInsideALivePage(t *test
 	if err := collection.retirePublishedOnlineMigration(); err != nil {
 		t.Fatal(err)
 	}
-	if got := snapshotCollectionContent(t, collection); got[string(key)] != string(value) {
+	if got := snapshotTableContent(t, collection); got[string(key)] != string(value) {
 		t.Fatal("the value holding the fabricated header changed")
 	}
-	checkCompactedCollection(t, "fabricated", collection, file, want)
+	checkCompactedTable(t, "fabricated", collection, file, want)
 }
 
 type fabricatedOverflow struct {
@@ -692,7 +692,7 @@ type fabricatedOverflow struct {
 
 // fabricatedOverflowPage finds the one overflow page holding value in the
 // current graph and returns it with where its data starts, and its image.
-func fabricatedOverflowPage(t *testing.T, collection *Collection, value []byte) (fabricatedOverflow, []byte) {
+func fabricatedOverflowPage(t *testing.T, collection *Table, value []byte) (fabricatedOverflow, []byte) {
 	t.Helper()
 	state := collection.state.Load()
 	var found fabricatedOverflow
@@ -730,7 +730,7 @@ func fabricatedOverflowPage(t *testing.T, collection *Collection, value []byte) 
 
 // requireFabricatedHeader asserts that the page's second quantum opens as a
 // valid padding page of this store at generation.
-func requireFabricatedHeader(t *testing.T, collection *Collection, image []byte, generation uint64) {
+func requireFabricatedHeader(t *testing.T, collection *Table, image []byte, generation uint64) {
 	t.Helper()
 	if len(image) < 8192 {
 		t.Fatalf("overflow page of %d bytes has no second quantum", len(image))
@@ -742,7 +742,7 @@ func requireFabricatedHeader(t *testing.T, collection *Collection, image []byte,
 	}
 }
 
-func onlineMigrationManifestForTest(t testing.TB, c *Collection) storeio.GenerationMigrationManifest {
+func onlineMigrationManifestForTest(t testing.TB, c *Table) storeio.GenerationMigrationManifest {
 	t.Helper()
 	state := c.state.Load()
 	if state.root.MigrationManifestOffset == 0 {
@@ -798,5 +798,5 @@ func TestCompactOnlineRetirementWaitsForPinnedReaders(t *testing.T) {
 	if _, err := collection.CompactOnline(); err != nil {
 		t.Fatalf("resumed compaction: %v", err)
 	}
-	checkCompactedCollection(t, "pinned", collection, file, want)
+	checkCompactedTable(t, "pinned", collection, file, want)
 }

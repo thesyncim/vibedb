@@ -33,7 +33,7 @@ type relationPlacementAccumulator struct {
 func relationPlacementStateDigest(
 	schemaGeneration uint64,
 	manifest [sha256.Size]byte,
-	relations []relationCollection,
+	relations []relationTable,
 ) [sha256.Size]byte {
 	return relationPlacementStateDigestWith(schemaGeneration, manifest, relations, nil)
 }
@@ -41,7 +41,7 @@ func relationPlacementStateDigest(
 func relationPlacementStateDigestWith(
 	schemaGeneration uint64,
 	manifest [sha256.Size]byte,
-	relations []relationCollection,
+	relations []relationTable,
 	placements *[replication.MaxRelationsPerBundle]relationPlacementAccumulator,
 ) [sha256.Size]byte {
 	count := 0
@@ -288,7 +288,7 @@ func (s *ReadSnapshot) GlobalIndexPlacementProof(
 	) != s.state.RelationPlacementDigest {
 		return [sha256.Size]byte{}, ErrInconsistentSnapshot
 	}
-	snapshot, ok := s.cut.Collection(relation.name)
+	snapshot, ok := s.cut.Table(relation.name)
 	if !ok || snapshot == nil || snapshot.Generation() != relation.placementGen ||
 		snapshot.Len() != relation.placement.rows {
 		return [sha256.Size]byte{}, ErrInconsistentSnapshot

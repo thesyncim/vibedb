@@ -10,8 +10,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// txnFaultController composes per-collection journal fault seams with the
-// decision-log fault seam so crash-matrix tests can stop a multi-collection
+// txnFaultController composes per-table journal fault seams with the
+// decision-log fault seam so crash-matrix tests can stop a multi-table
 // commit at a named ordinal and capture a whole-database image.
 //
 // Production code never consults this type; every field and method is
@@ -36,8 +36,8 @@ type txnCrashImage struct {
 	Dir   string
 }
 
-// newTxnFaultController installs the multi-collection fault controller for
-// collections named in names. Journals are wrapped when each collection next
+// newTxnFaultController installs the multi-table fault controller for
+// tables named in names. Journals are wrapped when each table next
 // opens a recovery journal; callers can wrap already-open journals with
 // AttachOpenJournals.
 func newTxnFaultController(t *testing.T, names ...string) *txnFaultController {
@@ -96,9 +96,9 @@ func newTxnFaultController(t *testing.T, names ...string) *txnFaultController {
 	return c
 }
 
-// AttachOpenJournals wraps already-open collection journals so prepare appends
+// AttachOpenJournals wraps already-open table journals so prepare appends
 // hit the seam.
-func (c *txnFaultController) AttachOpenJournals(named map[string]*Collection) {
+func (c *txnFaultController) AttachOpenJournals(named map[string]*Table) {
 	c.t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -167,7 +167,7 @@ func (c *txnFaultController) Capture(label, src string) txnCrashImage {
 // newTxnFaultController is replaced for the duration of the commit.
 
 // assertReopenOutcome opens img via OpenDatabase and checks every named
-// collection either holds wantDoc at key "k" (committed) or lacks "k"
+// table either holds wantDoc at key "k" (committed) or lacks "k"
 // (aborted). failClosed, when non-nil, expects OpenDatabase to fail with that
 // error via errors.Is instead.
 func assertReopenOutcome(
@@ -180,9 +180,9 @@ func assertReopenOutcome(
 	}
 	defer db.Close()
 	for _, name := range names {
-		coll, ok := db.Collection(name)
+		coll, ok := db.Table(name)
 		if !ok {
-			t.Fatalf("%s: missing collection %q", img, name)
+			t.Fatalf("%s: missing table %q", img, name)
 		}
 		doc, found := collectionDoc(t, coll, "k")
 		if committed {
@@ -239,7 +239,7 @@ func writeTxnMarkerPrefix(t *testing.T, dir string, full []byte, size int) {
 }
 
 // tearMaterializationSlot writes a non-empty but incomplete capsule prefix
-// into slot 0 of the collection primary at primaryPath. Open's materialization
+// into slot 0 of the table primary at primaryPath. Open's materialization
 // recovery must treat it as in-flight / non-commit before journal replay.
 func tearMaterializationSlot(t *testing.T, primaryPath string) {
 	t.Helper()

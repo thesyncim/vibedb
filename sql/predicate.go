@@ -2410,7 +2410,7 @@ func similarToRegex(pattern, esc string) string {
 
 // parseMatchTail parses Path [NOT] ==> TINQL. The right side is a string
 // literal or placeholder holding a TINQL query; the lowerer resolves it
-// against the collection's tin index for the path, exactly like LIKE resolves
+// against the table's tin index for the path, exactly like LIKE resolves
 // its pattern, so prepare-time shape checks and placeholder binding behave
 // the same way.
 func (p *Parser) parseMatchTail(

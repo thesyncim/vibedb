@@ -209,7 +209,7 @@ func TestActiveExecutionPinScanSurvivesSnapshotTransfer(t *testing.T) {
 		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
 		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
 		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
-	}).Collection)
+	}).Table)
 	user := createTargetAt(t, stageRoot, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {

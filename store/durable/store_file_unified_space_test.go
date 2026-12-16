@@ -39,7 +39,7 @@ type unifiedLeafCensus struct {
 	rowsByExtent   map[int]int
 }
 
-func collectUnifiedLeafCensus(t *testing.T, c *Collection) unifiedLeafCensus {
+func collectUnifiedLeafCensus(t *testing.T, c *Table) unifiedLeafCensus {
 	t.Helper()
 	census := unifiedLeafCensus{
 		leavesByExtent: map[int]int{}, rowsByExtent: map[int]int{},

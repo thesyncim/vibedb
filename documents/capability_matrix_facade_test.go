@@ -12,7 +12,7 @@ import (
 )
 
 // TestFacadeCapabilityMatrix is the API-authority adapter for native
-// multi-collection rows. The durable adapter exhausts journal lanes; this
+// multi-table rows. The durable adapter exhausts journal lanes; this
 // adapter drives vibedb.Update through the Durable profile for journal-lane
 // success, the Buffered profile for the unsupported-lane refusal, and the
 // Memory profile's visibility-atomic dual (no crash dimension).
@@ -74,15 +74,15 @@ func runFacadeDatabaseTxnCapability(
 	before := map[string]map[string]string{}
 	generations := map[string]uint64{}
 	for _, name := range names {
-		seedFacadeCapabilityCollection(t, db.Collection(name))
-		before[name] = facadeCapabilityContent(t, db.Collection(name))
-		generations[name] = facadePublishedGeneration(t, db.Collection(name))
+		seedFacadeCapabilityTable(t, db.Table(name))
+		before[name] = facadeCapabilityContent(t, db.Table(name))
+		generations[name] = facadePublishedGeneration(t, db.Table(name))
 	}
 
 	err := db.Update(func(tx *vibedb.Tx) error {
 		for _, name := range names {
 			if applyErr := applyFacadeCapability(
-				tx.Collection(name), keys, operation,
+				tx.Table(name), keys, operation,
 			); applyErr != nil {
 				return applyErr
 			}
@@ -95,7 +95,7 @@ func runFacadeDatabaseTxnCapability(
 			t.Fatalf("Update error = %v, want ErrTxUnsupportedLane", err)
 		}
 		for _, name := range names {
-			collection := db.Collection(name)
+			collection := db.Table(name)
 			if facadePublishedGeneration(t, collection) != generations[name] {
 				t.Fatalf("%s generation advanced on refusal", name)
 			}
@@ -107,7 +107,7 @@ func runFacadeDatabaseTxnCapability(
 		t.Fatalf("capability execution: %v", err)
 	}
 	for _, name := range names {
-		collection := db.Collection(name)
+		collection := db.Table(name)
 		if facadePublishedGeneration(t, collection) <= generations[name] {
 			t.Fatalf("%s did not publish", name)
 		}
@@ -118,7 +118,7 @@ func runFacadeDatabaseTxnCapability(
 	if profile != vibedb.Memory && keys == conformance.MultipleKeys {
 		want := map[string]map[string]string{}
 		for _, name := range names {
-			want[name] = facadeCapabilityContent(t, db.Collection(name))
+			want[name] = facadeCapabilityContent(t, db.Table(name))
 		}
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
@@ -129,7 +129,7 @@ func runFacadeDatabaseTxnCapability(
 		}
 		defer reopened.Close()
 		for _, name := range names {
-			assertFacadeCapabilityContent(t, reopened.Collection(name), want[name])
+			assertFacadeCapabilityContent(t, reopened.Table(name), want[name])
 		}
 	}
 }
@@ -144,7 +144,7 @@ func openFacadeCapabilityDB(
 	}
 	if indexed {
 		for _, name := range []string{"alpha", "beta"} {
-			if err := db.Collection(name).CreateIndex("by_group", "/group"); err != nil {
+			if err := db.Table(name).CreateIndex("by_group", "/group"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -152,7 +152,7 @@ func openFacadeCapabilityDB(
 	return db
 }
 
-func seedFacadeCapabilityCollection(t *testing.T, collection *vibedb.Collection) {
+func seedFacadeCapabilityTable(t *testing.T, collection *vibedb.Table) {
 	t.Helper()
 	for i, key := range []string{"a", "b", "c", "d"} {
 		if _, err := collection.Put(key, facadeCapabilityDoc("old", i)); err != nil {
@@ -160,7 +160,7 @@ func seedFacadeCapabilityCollection(t *testing.T, collection *vibedb.Collection)
 		}
 	}
 	// Durable/Buffered seed Puts leave a legacy journal window; Flush folds it
-	// so a later multi-collection Update can prepare against a conditional
+	// so a later multi-table Update can prepare against a conditional
 	// journal. Memory Flush is a no-op.
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
@@ -168,7 +168,7 @@ func seedFacadeCapabilityCollection(t *testing.T, collection *vibedb.Collection)
 }
 
 func applyFacadeCapability(
-	collection *vibedb.TxCollection, keys conformance.Keys, operation conformance.Operation,
+	collection *vibedb.TxTable, keys conformance.Keys, operation conformance.Operation,
 ) error {
 	switch operation {
 	case conformance.Insert:
@@ -227,27 +227,27 @@ func assertFacadeCapabilityRollback(t *testing.T, db *vibedb.Database, names []s
 	want := map[string]map[string]string{}
 	generations := map[string]uint64{}
 	for _, name := range names {
-		want[name] = facadeCapabilityContent(t, db.Collection(name))
-		generations[name] = facadePublishedGeneration(t, db.Collection(name))
+		want[name] = facadeCapabilityContent(t, db.Table(name))
+		generations[name] = facadePublishedGeneration(t, db.Table(name))
 	}
 	err := db.Update(func(tx *vibedb.Tx) error {
 		for _, name := range names {
-			if _, err := tx.Collection(name).Put(
+			if _, err := tx.Table(name).Put(
 				"rollback-good", facadeCapabilityDoc("rollback", 1),
 			); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Collection(names[len(names)-1]).Put(
+		_, err := tx.Table(names[len(names)-1]).Put(
 			"rollback-bad", []byte(`{"group":`),
 		)
 		return err
 	})
 	if err == nil {
-		t.Fatal("malformed multi-collection facade Update succeeded")
+		t.Fatal("malformed multi-table facade Update succeeded")
 	}
 	for _, name := range names {
-		collection := db.Collection(name)
+		collection := db.Table(name)
 		if facadePublishedGeneration(t, collection) != generations[name] {
 			t.Fatalf("%s rejected sibling advanced generation", name)
 		}
@@ -259,7 +259,7 @@ func facadeCapabilityDoc(group string, n int) []byte {
 	return fmt.Appendf(nil, `{"group":%q,"n":%d}`, group, n)
 }
 
-func facadeCapabilityContent(t *testing.T, collection *vibedb.Collection) map[string]string {
+func facadeCapabilityContent(t *testing.T, collection *vibedb.Table) map[string]string {
 	t.Helper()
 	out := map[string]string{}
 	if err := collection.Range(func(key string, document []byte) error {
@@ -273,7 +273,7 @@ func facadeCapabilityContent(t *testing.T, collection *vibedb.Collection) map[st
 }
 
 func assertFacadeCapabilityContent(
-	t *testing.T, collection *vibedb.Collection, want map[string]string,
+	t *testing.T, collection *vibedb.Table, want map[string]string,
 ) {
 	t.Helper()
 	got := facadeCapabilityContent(t, collection)
@@ -287,7 +287,7 @@ func assertFacadeCapabilityContent(
 	}
 }
 
-func facadePublishedGeneration(t *testing.T, collection *vibedb.Collection) uint64 {
+func facadePublishedGeneration(t *testing.T, collection *vibedb.Table) uint64 {
 	t.Helper()
 	metrics, err := collection.Metrics()
 	if err != nil {

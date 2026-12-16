@@ -17,8 +17,8 @@ func TestPublicErrorsUseVibeDBNamespace(t *testing.T) {
 	errors := map[string]error{
 		"ErrBuilderClosed":      ErrBuilderClosed,
 		"ErrCheckpointTooLarge": ErrCheckpointTooLarge,
-		"ErrCollectionExists":   ErrCollectionExists,
-		"ErrCollectionName":     ErrCollectionName,
+		"ErrTableExists":        ErrTableExists,
+		"ErrTableName":          ErrTableName,
 		"ErrDuplicateKey":       ErrDuplicateKey,
 		"ErrIndexArity":         ErrIndexArity,
 		"ErrIndexDefinition":    ErrIndexDefinition,

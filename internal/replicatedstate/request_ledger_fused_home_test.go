@@ -103,11 +103,11 @@ func (m *homeLedgerMachine) counters() homeLedgerCounters {
 		active: state.ActiveExecutionPinCount, pinResiden: state.ExecutionPinResidentBytes}
 }
 
-// reopened closes the machine's system collection, reopens it from its file
+// reopened closes the machine's system table, reopens it from its file
 // and opens a machine over it, so its counters are rebuilt from the rows.
 func (m *homeLedgerMachine) reopened() *Machine {
 	m.t.Helper()
-	if err := m.fixture.system.Collection.Close(); err != nil {
+	if err := m.fixture.system.Table.Close(); err != nil {
 		m.t.Fatal(err)
 	}
 	file, err := os.OpenFile(filepath.Join(m.fixture.dir, "system.vdb"), os.O_RDWR, 0)
@@ -124,7 +124,7 @@ func (m *homeLedgerMachine) reopened() *Machine {
 	m.t.Cleanup(func() { _ = collection.Close() })
 	m.fixture.system = systemTargetOf(collection)
 	reopened, err := Open(m.fixture.binding, m.fixture.bootstrap, m.fixture.system,
-		UserCollection{Name: "docs", Target: m.fixture.user}, m.fixture.log, m.fixture.machine.options)
+		UserTable{Name: "docs", Target: m.fixture.user}, m.fixture.log, m.fixture.machine.options)
 	if err != nil {
 		m.t.Fatal("reopen", err)
 	}

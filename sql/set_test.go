@@ -36,7 +36,7 @@ func TestSetExpressionPrecedenceAssociativityAndAuthoredGroups(t *testing.T) {
 	if union.Right.Kind != SetBinaryExpr || union.Right.Operation != SetIntersectAll {
 		t.Fatalf("UNION right = %+v, want tighter INTERSECT ALL", union.Right)
 	}
-	if got, want := setLeafCollections(root), []string{"one", "two", "three", "four", "five"}; !equalStrings(got, want) {
+	if got, want := setLeafTables(root), []string{"one", "two", "three", "four", "five"}; !equalStrings(got, want) {
 		t.Fatalf("leaf order = %v, want %v", got, want)
 	}
 
@@ -500,7 +500,7 @@ func setLeaves(root *SetExpr) []*SetExpr {
 	return leaves
 }
 
-func setLeafCollections(root *SetExpr) []string {
+func setLeafTables(root *SetExpr) []string {
 	leaves := setLeaves(root)
 	names := make([]string, len(leaves))
 	for i := range leaves {

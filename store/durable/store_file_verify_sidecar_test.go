@@ -20,9 +20,9 @@ func TestVerifySkipIndexSummariesAndTinSidecarIntegrity(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	col, err := db.CreateCollection("docs", options)
+	col, err := db.CreateTable("docs", options)
 	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+		t.Fatalf("CreateTable: %v", err)
 	}
 	for i := 0; i < 64; i++ {
 		body := fmt.Sprintf("archive document number %03d", i)

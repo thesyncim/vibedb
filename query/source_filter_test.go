@@ -18,7 +18,7 @@ func TestFileFilterPrecedesCountOrderLimitAndIndexedPredicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	c, err := durable.Create(f, durable.Options{Collection: store.Options{ChunkDocuments: 2}, Indexes: []store.IndexDefinition{{Name: "active", Paths: []string{"/active"}}}})
+	c, err := durable.Create(f, durable.Options{Table: store.Options{ChunkDocuments: 2}, Indexes: []store.IndexDefinition{{Name: "active", Paths: []string{"/active"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

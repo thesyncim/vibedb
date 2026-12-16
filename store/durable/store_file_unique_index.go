@@ -69,7 +69,7 @@ type primaryUniqueTermSpan struct {
 // rejected as a constraint violation rather than first failing an unnecessary
 // structural split. The current posting lookup supplies the existing row's
 // stable slot so a replacement may retain its own terms.
-func (c *Collection) validatePrimaryUniquePutCurrent(
+func (c *Table) validatePrimaryUniquePutCurrent(
 	key, src []byte,
 	resident storeio.ResidentPrimaryRoute,
 ) error {
@@ -94,9 +94,9 @@ func (c *Collection) validatePrimaryUniquePutCurrent(
 }
 
 // validatePrimaryUniquePut checks one canonical final document against the
-// current exact-index epoch while the collection writer is held. A replacement
+// current exact-index epoch while the table writer is held. A replacement
 // may retain its own current posting; every other live bit is a conflict.
-func (c *Collection) validatePrimaryUniquePut(
+func (c *Table) validatePrimaryUniquePut(
 	src []byte,
 	found bool,
 	resident storeio.ResidentPrimaryRoute,
@@ -142,7 +142,7 @@ func (c *Collection) validatePrimaryUniquePut(
 // current posting owned by an affected primary key is subtracted, so swaps and
 // cycles are admitted; duplicate final terms and conflicts with untouched rows
 // remain violations. Open recomputes this certificate on every replay attempt.
-func (c *Collection) validatePrimaryUniqueRecoveryBatch(
+func (c *Table) validatePrimaryUniqueRecoveryBatch(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
 	indexIDs := c.options.uniqueIndexIDs
@@ -226,7 +226,7 @@ func (c *Collection) validatePrimaryUniqueRecoveryBatch(
 	return nil
 }
 
-func (c *Collection) primaryUniqueCurrentPosting(
+func (c *Table) primaryUniqueCurrentPosting(
 	key []byte,
 ) (tileID uint32, bits uint64, found bool, err error) {
 	state := c.state.Load()
@@ -290,7 +290,7 @@ func (c *Collection) primaryUniqueCurrentPosting(
 // validatePrimaryUniqueBatch checks final batch values, not statement order.
 // Every current posting owned by a key in the batch is subtracted before the
 // probe result is judged, allowing swaps and delete-then-reuse atomically.
-func (c *Collection) validatePrimaryUniqueBatch() error {
+func (c *Table) validatePrimaryUniqueBatch() error {
 	if c.journalReplaying && c.primaryUniqueReplayValidated {
 		return nil
 	}
@@ -365,7 +365,7 @@ func (c *Collection) validatePrimaryUniqueBatch() error {
 	return nil
 }
 
-func (c *Collection) rejectPrimaryUniqueTermConflict(
+func (c *Table) rejectPrimaryUniqueTermConflict(
 	indexID uint32,
 	term []byte,
 	ignoredTile uint32,

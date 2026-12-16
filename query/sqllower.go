@@ -211,39 +211,39 @@ func (s *Statement) buildWindow(w *statementWindow, args []any) error {
 	return s.buildLimit(args)
 }
 
-// Collection returns the name of the driving collection — the FROM entry.
-// Source-independent SELECTs have no driving collection and return "".
-func (s *Statement) Collection() string {
+// Table returns the name of the driving table — the FROM entry.
+// Source-independent SELECTs have no driving table and return "".
+func (s *Statement) Table() string {
 	if set := s.setSQL(); set != nil {
-		return set.Collection()
+		return set.Table()
 	}
 	if s.nested != nil && s.nested.driving != "" {
 		return s.nested.driving
 	}
-	return s.resolveDrivingCollection()
+	return s.resolveDrivingTable()
 }
 
-func (s *Statement) resolveDrivingCollection() string {
+func (s *Statement) resolveDrivingTable() string {
 	if s.distinctOn != nil {
-		return s.distinctOn.input.Collection()
+		return s.distinctOn.input.Table()
 	}
 	if s.extAgg != nil {
-		return s.extAgg.input.Collection()
+		return s.extAgg.input.Table()
 	}
 	if window := s.window(); window != nil {
-		return window.input.Collection()
+		return window.input.Table()
 	}
 	if join := s.relationJoin(); join != nil {
-		return join.drivingCollection()
+		return join.drivingTable()
 	}
 	if ref := s.cteReference(); ref != nil && ref.def != nil && ref.def.stmt != nil {
-		return ref.def.stmt.Collection()
+		return ref.def.stmt.Table()
 	}
 	if derived := s.derived(); derived != nil {
 		if derived.stmt == nil {
 			return ""
 		}
-		return derived.stmt.Collection()
+		return derived.stmt.Table()
 	}
 	if s.tree == nil || len(s.tree.From) == 0 {
 		return ""
@@ -458,18 +458,18 @@ func (s *Statement) count(o sqlast.Operand, args []any, clause string) (int, err
 //
 // Every clause declares its SQL alias with [Join.As], and that declaration is
 // what selects the operator. With an alias the clause is SQL's inner join: the
-// joined collection's columns are readable as "alias.path" and the result
+// joined table's columns are readable as "alias.path" and the result
 // carries one row per matching pair. Without one it would be the engine's
 // semi-join, which returns no joined column and emits the driving row once —
 // not what JOIN means. So the alias is never omitted, and the one case where
 // the cheaper operator is still correct is left to the planner, which takes it
-// under a proof: a clause joining on the joined collection's primary key
+// under a proof: a clause joining on the joined table's primary key
 // matches at most one document, so when nothing reads the joined side the two
 // operators select the same rows.
 //
 // Two restrictions remain, and both are refused rather than approximated.
-// A chained join — one whose ON names a collection other than the FROM one —
-// has no plan, because the engine crosses the driving collection with one
+// A chained join — one whose ON names a table other than the FROM one —
+// has no plan, because the engine crosses the driving table with one
 // clause's matches and not with another clause's output. And only one clause
 // per statement may fan out, because a second would be a cross product of two
 // match sets that this expansion does not build.
@@ -504,8 +504,8 @@ func (s *Statement) buildJoins(args []any) error {
 		cond := ref.On
 		if cond.Left.Source != 0 {
 			return fmt.Errorf(
-				"query: ON matches %q against %q, but this engine joins every collection "+
-					"against the FROM collection %q; a chained join has no plan",
+				"query: ON matches %q against %q, but this engine joins every table "+
+					"against the FROM table %q; a chained join has no plan",
 				s.tree.From[cond.Left.Source].Alias, ref.Alias, s.tree.From[0].Alias)
 		}
 		// JoinOn takes the driving path first and the joined path second, which
@@ -572,7 +572,7 @@ func (s *Statement) buildGeneralizedWhere(args []any) error {
 // holding either byte therefore renders into a path the engine reads as
 // something else — 'JOIN j AS "o.x"' makes "o.x".b render as "o.x.b", whose
 // head is "o", which no clause declared, so the whole thing is read as a nested
-// field of the driving collection and every row projects null. That is a wrong
+// field of the driving table and every row projects null. That is a wrong
 // answer with no error, which is the one outcome worth spending a check on.
 //
 // Refusing is the right repair rather than escaping the alias, because the
@@ -621,7 +621,7 @@ func (s *Statement) checkSingleFanOut() error {
 //
 // A clause fans out unless the planner can prove the cheaper operator answers
 // the same question, and it can prove that in exactly one case: joining on the
-// joined collection's primary key matches at most one document per driving row,
+// joined table's primary key matches at most one document per driving row,
 // so if nothing outside the join clause reads the joined side, one row per pair
 // and one row per driving row are the same rows.
 func (s *Statement) fansOut(i int) bool {
@@ -631,7 +631,7 @@ func (s *Statement) fansOut(i int) bool {
 	return s.reads(i)
 }
 
-// reads reports whether any clause outside the join itself names the collection
+// reads reports whether any clause outside the join itself names the table
 // at index i. A WHERE condition over it does not count: lowering moves that
 // into the clause's own filter, where it narrows the joined side before the
 // pairing rather than reading a column of the result.
@@ -666,13 +666,13 @@ func (s *Statement) reads(i int) bool {
 	return false
 }
 
-// buildWhere lowers WHERE, moving the conditions that read a joined collection
+// buildWhere lowers WHERE, moving the conditions that read a joined table
 // into that join clause's own filter.
 //
 // # Why the move is necessary, and exactly when it is sound
 //
 // SQL writes every condition in one WHERE, including the ones that narrow a
-// joined collection. The engine has no operator for that: a joined column does
+// joined table. The engine has no operator for that: a joined column does
 // not exist during the filter phase, which runs before the pairs that would
 // give it a row to be indexed by, so it refuses a WHERE that reads one and says
 // to use the clause's own filter instead. It refuses rather than rewriting
@@ -680,10 +680,10 @@ func (s *Statement) reads(i int) bool {
 // sometimes returns wrong rows the rest of the time without erroring.
 //
 // The rewrite is sound for a top-level conjunct of WHERE that names one joined
-// collection and nothing else. The argument is short. WHERE keeps the pairs
+// table and nothing else. The argument is short. WHERE keeps the pairs
 // every top-level conjunct is TRUE on; a conjunct P reading only the joined
 // side is TRUE of a pair (d, j) exactly when P(j) holds, so it partitions the
-// pairs by their joined document alone. Filtering the joined collection by P
+// pairs by their joined document alone. Filtering the joined table by P
 // before the pairing removes exactly the documents j with not-P(j), and so
 // removes exactly the pairs the conjunct would have rejected. The two orders
 // select the same pairs. Nothing in that depends on P's shape, so a negation,
@@ -696,8 +696,8 @@ func (s *Statement) reads(i int) bool {
 // o.b = 2" keeps a pair whose joined document fails the second test, so
 // removing that document before the pairing would drop a row SQL keeps. Under a
 // NOT that also covers a driving column, the same thing happens through De
-// Morgan. Both of those are conjuncts naming two collections, so the single
-// check below — a conjunct must name one collection — is the whole rule, and it
+// Morgan. Both of those are conjuncts naming two tables, so the single
+// check below — a conjunct must name one table — is the whole rule, and it
 // is a check on the conjunct rather than on the shape of what is inside it.
 //
 // This lowering can apply the rule where the engine could not, because it still
@@ -726,21 +726,21 @@ func (s *Statement) buildWhere(args []any) error {
 		source, mixed := exprSource(conjunct)
 		if mixed {
 			return fmt.Errorf(
-				"query: a WHERE condition reads two collections at once; this engine tests " +
-					"each collection separately, and a condition spanning both is only " +
+				"query: a WHERE condition reads two tables at once; this engine tests " +
+					"each table separately, and a condition spanning both is only " +
 					"equivalent to doing so when it is one of WHERE's top-level ANDed terms " +
-					"over a single collection")
+					"over a single table")
 		}
-		// A joined conjunct is lowered in the joined collection's own
+		// A joined conjunct is lowered in the joined table's own
 		// namespace, where its paths are bare rather than alias-qualified,
-		// because the clause's filter compiles against that collection alone
+		// because the clause's filter compiles against that table alone
 		// and Join.Where's contract is a path relative to it.
 		//
 		// The qualified spelling happens to work today — the inner plan's path
 		// registry runs alias resolution too, strips the leading alias, and
 		// ignores the slot it resolved — so this is not repairing a bug. It is
 		// declining to depend on a coincidence in a layer whose job is to
-		// compile paths against one collection.
+		// compile paths against one table.
 		isJoined := source > 0
 		if s.swapLegacyJoin {
 			isJoined = source == 0
@@ -765,7 +765,7 @@ func (s *Statement) buildWhere(args []any) error {
 			return fmt.Errorf(
 				"query: WHERE reads %q, the nullable side of a LEFT JOIN; "+
 					"post-join predicates are not supported yet, so put the condition "+
-					"on the preserved collection or omit it",
+					"on the preserved table or omit it",
 				s.tree.From[source].Alias)
 		}
 		if err := s.narrowJoin(source, pred); err != nil {
@@ -798,7 +798,7 @@ func (s *Statement) narrowJoin(i int, pred Predicate) error {
 
 // exprSource answers the single range variable a predicate reads, and whether
 // it reads more than one. A predicate that reads no path at all — an empty
-// boolean node — answers -1, which callers treat as the driving collection.
+// boolean node — answers -1, which callers treat as the driving table.
 func exprSource(e *sqlast.Expr) (source int, mixed bool) {
 	source = -1
 	var walk func(*sqlast.Expr)

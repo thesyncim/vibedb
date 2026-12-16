@@ -83,7 +83,7 @@ type primaryFoldWrite struct {
 // ensurePrimaryFoldPlacementLocked keeps the buffered window foldable after
 // write. It reports whether it checkpointed, which moves the published cut
 // and leaves the caller's plan stale. The caller holds writer.
-func (c *Collection) ensurePrimaryFoldPlacementLocked(
+func (c *Table) ensurePrimaryFoldPlacementLocked(
 	write primaryFoldWrite, checkpointOnPressure bool,
 ) (bool, error) {
 	if c.cache == nil || !c.deferredCanonicalLane() {
@@ -108,7 +108,7 @@ func (c *Collection) ensurePrimaryFoldPlacementLocked(
 // overlay alone; while a buffered window is pending the same fold also copies
 // that window, so the overlay grows only while the combined fold still places.
 // A false answer is overlay pressure: the caller folds and retries.
-func (c *Collection) primaryOverlayFoldFitsLocked(buckets int) bool {
+func (c *Table) primaryOverlayFoldFitsLocked(buckets int) bool {
 	if c.cache == nil || len(c.primaryPendingParents) == 0 ||
 		!c.deferredCanonicalLane() {
 		return true
@@ -122,7 +122,7 @@ func (c *Collection) primaryOverlayFoldFitsLocked(buckets int) bool {
 // primaryFoldReliefAvailableLocked reports whether a checkpoint would release
 // any dirty frame: a buffered window to fold, or published cuts whose frames
 // wait for their device flush.
-func (c *Collection) primaryFoldReliefAvailableLocked() bool {
+func (c *Table) primaryFoldReliefAvailableLocked() bool {
 	return len(c.primaryPendingParents) != 0 ||
 		c.primaryTailSplit != nil ||
 		c.primaryUnifiedOverlay.hasPending() ||
@@ -132,7 +132,7 @@ func (c *Collection) primaryFoldReliefAvailableLocked() bool {
 // primaryFoldPlacementLocked returns the zones the write and the next fold
 // after it need, and the zones currently free of dirty frames. The write's
 // extents take their zones first and are then copied again by the fold.
-func (c *Collection) primaryFoldPlacementLocked(
+func (c *Table) primaryFoldPlacementLocked(
 	write primaryFoldWrite,
 ) (need, free int) {
 	placement := c.cache.DirtyPlacement()
@@ -187,7 +187,7 @@ func (c *Collection) primaryFoldPlacementLocked(
 // window: the catalog root, the exact-index pages, the parent leases it holds
 // while allocating, and the extra pages of a root promotion or a tail-split
 // lineage, in zones; and the free log, in single-quantum pages.
-func (c *Collection) primaryFoldFixedZones() (zones, quanta int) {
+func (c *Table) primaryFoldFixedZones() (zones, quanta int) {
 	quanta = c.options.freeFoldLimit + storeio.FreeLogMaxIndexPages +
 		storeio.FreeLogMaxDeltaPages
 	zones = 1 + primaryFoldLeasedZones
@@ -207,7 +207,7 @@ func (c *Collection) primaryFoldFixedZones() (zones, quanta int) {
 // countPrimaryFoldParentsLocked counts the distinct parent pages the fold
 // rewrites for the pending window and, with batch, the batch's new leaves.
 // The scratch grows once to the window's bound and is reused.
-func (c *Collection) countPrimaryFoldParentsLocked(batch bool) int {
+func (c *Table) countPrimaryFoldParentsLocked(batch bool) int {
 	scratch := c.foldParentScratch[:0]
 	add := func(pending *filePrimaryPendingParent) {
 		for _, ref := range [...]storeio.PageRef{

@@ -82,14 +82,14 @@ func TestFilePrimaryUnifiedNativeFoldCrashBoundary(t *testing.T) {
 	}
 
 	before := clonePrimaryCrashFile(t, file, "before-native-fold.vibe")
-	beforeCollection, err := Open(before, options)
+	beforeTable, err := Open(before, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, index := range selected {
-		assertPrimaryRaw(t, beforeCollection, keys[index], values[index], true)
+		assertPrimaryRaw(t, beforeTable, keys[index], values[index], true)
 	}
-	if err := beforeCollection.Close(); err != nil {
+	if err := beforeTable.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := before.Close(); err != nil {
@@ -126,7 +126,7 @@ func TestFilePrimaryUnifiedNativeFoldCrashBoundary(t *testing.T) {
 // checkpoint base. Ordinary inline Put intentionally chooses the row overlay.
 func seedBufferedInlinePrimaryLeaf(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	key, value []byte,
 ) storeio.PageRef {
 	t.Helper()
@@ -415,7 +415,7 @@ func TestFilePrimaryBatchCheckpointFitsPhysicalExtentReservation(t *testing.T) {
 
 func forcePrimaryOverlayPressureFold(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	requireNative bool,
 ) {
 	t.Helper()
@@ -630,15 +630,15 @@ func TestFilePrimaryUnifiedNativeFoldAcrossVolatileCut(t *testing.T) {
 	// the manual committer's device-silent pages. Reopen therefore has to replay
 	// both mutation windows from the sealed durable base.
 	crash := clonePrimaryCrashFile(t, file, "volatile-fold-crash.vibe")
-	crashCollection, err := Open(crash, options)
+	crashTable, err := Open(crash, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, index := range targets {
-		assertPrimaryRaw(t, crashCollection, keys[index], current[index], true)
+		assertPrimaryRaw(t, crashTable, keys[index], current[index], true)
 	}
-	assertPrimaryRaw(t, crashCollection, keys[seedIndex], seedValue, true)
-	if err := crashCollection.Close(); err != nil {
+	assertPrimaryRaw(t, crashTable, keys[seedIndex], seedValue, true)
+	if err := crashTable.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := crash.Close(); err != nil {
@@ -964,13 +964,13 @@ func TestFilePrimaryUnifiedVolatileOverflowForcesFullFold(t *testing.T) {
 	}
 
 	crash := clonePrimaryCrashFile(t, file, "volatile-overflow-crash.vibe")
-	crashCollection, err := Open(crash, options)
+	crashTable, err := Open(crash, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertPrimaryRaw(t, crashCollection, keys[0], canonicalLarge, true)
-	assertPrimaryRaw(t, crashCollection, keys[targetIndex], targetValue, true)
-	if err := crashCollection.Close(); err != nil {
+	assertPrimaryRaw(t, crashTable, keys[0], canonicalLarge, true)
+	assertPrimaryRaw(t, crashTable, keys[targetIndex], targetValue, true)
+	if err := crashTable.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := crash.Close(); err != nil {

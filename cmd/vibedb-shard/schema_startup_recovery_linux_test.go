@@ -22,7 +22,7 @@ import (
 )
 
 // This fixture transports opaque canonical table metadata unchanged. The
-// target relation identity and collection are built by the real SQL binder;
+// target relation identity and table are built by the real SQL binder;
 // the source's hidden apply targets stay in the same checkpoint group.
 type schemaStartupRaw []byte
 

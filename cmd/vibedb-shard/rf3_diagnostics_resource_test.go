@@ -229,19 +229,19 @@ func TestRF3DiagnosticResourceErrorIdentity(t *testing.T) {
 	}
 }
 
-// The production adapter calls Collection.Stats for each participant. Exercise
+// The production adapter calls Table.Stats for each participant. Exercise
 // that exact storage sampler with a pending row overlay: a Snapshot-based
 // substitute would fold it even though the logical rows remain unchanged.
-type rf3DiagnosticCollectionApply struct{ collection *durable.Collection }
+type rf3DiagnosticTableApply struct{ collection *durable.Table }
 
-func (apply rf3DiagnosticCollectionApply) ResourceStats() (sqldriver.ReplicatedApplyResourceStats, error) {
+func (apply rf3DiagnosticTableApply) ResourceStats() (sqldriver.ReplicatedApplyResourceStats, error) {
 	return sqldriver.ReplicatedApplyResourceStats{
 		Relations:     [replication.MaxRelationsPerBundle]durable.Stats{apply.collection.Stats()},
 		RelationCount: 1,
 	}, nil
 }
 
-func TestRF3DiagnosticRealCollectionSamplingPreservesPendingOverlay(t *testing.T) {
+func TestRF3DiagnosticRealTableSamplingPreservesPendingOverlay(t *testing.T) {
 	file, err := os.Create(filepath.Join(t.TempDir(), "pending.vjc"))
 	if err != nil {
 		t.Fatal(err)
@@ -277,7 +277,7 @@ func TestRF3DiagnosticRealCollectionSamplingPreservesPendingOverlay(t *testing.T
 	group := rf3DiagnosticTestGroup(1)
 	totals := aggregateRF3DiagnosticResources(
 		map[raftmember.GroupKey]struct{}{group: {}},
-		map[raftmember.GroupKey]rf3DiagnosticApply{group: rf3DiagnosticCollectionApply{collection}}, false,
+		map[raftmember.GroupKey]rf3DiagnosticApply{group: rf3DiagnosticTableApply{collection}}, false,
 	)
 	if !totals.available || totals.covered != 1 || totals.failures != 0 ||
 		totals.primaryOverlayFolds != before.PrimaryOverlayFolds ||

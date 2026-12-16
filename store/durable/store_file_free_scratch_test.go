@@ -79,7 +79,7 @@ func TestFileStoreReportsExternalFreeScratchCapacity(t *testing.T) {
 	}
 	defer collection.Close()
 
-	// Free scratch is lazy on an idle collection: zero bytes until a free-log
+	// Free scratch is lazy on an idle table: zero bytes until a free-log
 	// fold, segment promotion, or hole-punch pass actually needs it.
 	idleStats := collection.Stats()
 	if collection.freeScratchBlock != nil ||

@@ -72,7 +72,7 @@ func TestPrepareRF3PublishesCompleteRestartableMemberAndReopensExactly(t *testin
 		Authority: prepareRF3Authority{ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11, SchemaGeneration: 13, RoutingVersion: 17, RouteGeneration: 19},
 		WAL:       prepareRF3WAL{KeyID: "test-key", KeyMaterialPath: keySource, WrappedKey: "opaque-test-key", MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes, MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes},
 		Apply: prepareRF3Apply{
-			MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
+			MaxSessions: 32, RetryWindow: 8, MaxTables: 16,
 			MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{prepareRF3FixtureShardKey},
 			RequestLedgerCapacityBytes:       64 << 20,
 			RequestLedgerCleanupReserveBytes: 8 << 20,
@@ -268,7 +268,7 @@ func TestPrepareRF3RequestLedgerApplyProfileIsStrictAndAllOrNothing(t *testing.T
 	end := [32]byte{0x90}
 	identity := [32]byte{0x5a}
 	valid := prepareRF3Apply{
-		MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
+		MaxSessions: 32, RetryWindow: 8, MaxTables: 16,
 		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"},
 		RequestLedgerCapacityBytes:       64 << 20,
 		RequestLedgerCleanupReserveBytes: 8 << 20,

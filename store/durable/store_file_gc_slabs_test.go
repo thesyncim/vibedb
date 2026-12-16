@@ -34,7 +34,7 @@ func typeContainsPointer(t reflect.Type) bool {
 }
 
 // TestGCInvisibleSlabPointerAudit pins the zero-pointer invariant on the
-// collection's journal delta scratch, primaryLiveTable slots, and
+// table's journal delta scratch, primaryLiveTable slots, and
 // primaryExactEpoch overlay slabs so future edits cannot silently reintroduce
 // tens of thousands of GC-scanned pointers.
 func TestGCInvisibleSlabPointerAudit(t *testing.T) {
@@ -416,7 +416,7 @@ func TestJournalDeltaLargeBatchOverflowAndReplay(t *testing.T) {
 
 // TestInlineSpaceReclaimQuarterWasteThreshold verifies that lowering the inline
 // tailReclaim threshold from 50% to 25% reclaims space at Flush() when ~35% of
-// a >512 KiB collection is deleted (below the legacy 50% trigger) without any
+// a >512 KiB table is deleted (below the legacy 50% trigger) without any
 // background compactor.
 func TestInlineSpaceReclaimQuarterWasteThreshold(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "quarter_reclaim.vdb")

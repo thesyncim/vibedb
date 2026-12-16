@@ -75,7 +75,7 @@ const (
 	// safely before consulting caller options.
 	StateOptionCanonicalMaterialization
 	// StateOptionOpaqueValues means primary values are uninterpreted byte
-	// strings. Opaque collections carry no JSON schema, exact/skip index, or
+	// strings. Opaque tables carry no JSON schema, exact/skip index, or
 	// structural-index semantics; the bit is durable so Open cannot silently
 	// reinterpret arbitrary bytes as JSON.
 	StateOptionOpaqueValues

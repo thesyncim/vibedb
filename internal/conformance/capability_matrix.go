@@ -110,17 +110,17 @@ var DeferredBatchLanes = []Lane{
 
 var FenceBatchErrorLanes = []Lane{AsyncCOW, SyncChainFence}
 
-// DatabaseTxnLanes are the journal-backed lanes that accept a multi-collection
+// DatabaseTxnLanes are the journal-backed lanes that accept a multi-table
 // database transaction. Acknowledgement follows K prepare syncs plus the
 // decision sync; buffered-journal commits are crash-atomic with durability
-// preceding visibility, stronger than that lane's single-collection contract.
+// preceding visibility, stronger than that lane's single-table contract.
 var DatabaseTxnLanes = []Lane{
 	SyncJournal,
 	BufferedJournalPowerSafe,
 	BufferedJournalFilesystem,
 }
 
-// DatabaseTxnErrorLanes refuse multi-collection database transactions with
+// DatabaseTxnErrorLanes refuse multi-table database transactions with
 // durable.ErrDatabaseTransactionUnsupportedLane.
 var DatabaseTxnErrorLanes = []Lane{
 	BufferedVolatilePowerSafe,
@@ -132,7 +132,7 @@ var DatabaseTxnErrorLanes = []Lane{
 // Case is one row in the public capability table. Tests expand Tables, Keys,
 // Operations, and Lanes into named subtests. Rollback means every successful
 // atomic expansion must also execute a rejected sibling and prove that no
-// target collection published rows or postings.
+// target table published rows or postings.
 type Case struct {
 	ID          string
 	Entry       EntryPoint
@@ -150,7 +150,7 @@ type Case struct {
 }
 
 // Cases states the implementation contract that exists today. Indexed and
-// unindexed Collection.Update batches share the deferred-canonical lanes; the
+// unindexed Table.Update batches share the deferred-canonical lanes; the
 // two committer-fence lanes still fail closed with the typed lane error.
 // Changing a row necessarily changes both the executable adapters and the
 // rendered public table.
@@ -174,14 +174,14 @@ var Cases = []Case{
 		Tables:      []Tables{OneTable},
 		Transaction: Autocommit, Keys: []Keys{OneKey}, Operations: []Operation{Mixed},
 		Lanes: NativeLanes, Result: IndependentCalls,
-		Note: "mixed point operations on one key are separate publications; use Collection.Update for an atomic group",
+		Note: "mixed point operations on one key are separate publications; use Table.Update for an atomic group",
 	},
 	{
 		ID: "native-point-mixed-one-indexed", Entry: Native, Indexing: Indexed,
 		Tables:      []Tables{OneTable},
 		Transaction: Autocommit, Keys: []Keys{OneKey}, Operations: []Operation{Mixed},
 		Lanes: NativeLanes, Result: IndependentCalls,
-		Note: "each point publication maintains exact postings; use Collection.Update for an atomic group",
+		Note: "each point publication maintains exact postings; use Table.Update for an atomic group",
 	},
 	{
 		ID: "native-point-multiple-unindexed", Entry: Native, Indexing: Unindexed,
@@ -202,7 +202,7 @@ var Cases = []Case{
 		Tables:      []Tables{OneTable},
 		Transaction: Explicit, Keys: []Keys{OneKey, MultipleKeys}, Operations: AllOperations,
 		Lanes: DeferredBatchLanes, Result: Success, Atomic: true, Rollback: true,
-		Note: "Collection.Update publishes one logical failure-atomic cut; topology preparation may advance Generation without changing rows",
+		Note: "Table.Update publishes one logical failure-atomic cut; topology preparation may advance Generation without changing rows",
 	},
 	{
 		ID: "native-batch-fence-lane", Entry: Native, Indexing: Unindexed,
@@ -245,7 +245,7 @@ var Cases = []Case{
 		Transaction: Explicit, Keys: []Keys{OneKey, MultipleKeys}, Operations: AllOperations,
 		Lanes: DatabaseTxnErrorLanes, Result: DocumentedError,
 		Error: "durable.ErrDatabaseTransactionUnsupportedLane",
-		Note:  "buffered-volatile, async-COW, and sync chain-fence refuse multi-collection commits; the facade Buffered profile maps to the same typed refusal",
+		Note:  "buffered-volatile, async-COW, and sync chain-fence refuse multi-table commits; the facade Buffered profile maps to the same typed refusal",
 	},
 	{
 		ID: "database-sql-autocommit-unindexed-one", Entry: DatabaseSQL, Indexing: Unindexed,

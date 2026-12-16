@@ -335,7 +335,7 @@ func parseRF3ManifestSplitChildApply(node vibejson.Node) (rf3ManifestSplitChildA
 	if err != nil {
 		return result, err
 	}
-	if result.TxnLimits.MaxCollections, err = rf3ManifestPositiveInt(value); err != nil {
+	if result.TxnLimits.MaxTables, err = rf3ManifestPositiveInt(value); err != nil {
 		return result, err
 	}
 	value, err = nextRF3Field(&fields, `"max_documents"`)

@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
-// requireHeldSessionsMatchPinRecords scans the system collection and checks
+// requireHeldSessionsMatchPinRecords scans the system table and checks
 // the two holder invariants reopen also checks: every held execution session
 // is named (digest and epoch) by exactly one pin record, and a pin record
 // whose holder session exists at the epoch it names names a held session.
@@ -25,7 +25,7 @@ func (r *executionSessionReclaim) requireHeldSessionsMatchPinRecords(where strin
 	sessions := map[[sha256.Size]byte]session{}
 	holders := map[[sha256.Size]byte]map[uint64]int{}
 	var records []executionpin.Record
-	err := r.fixture.system.Collection.RangeRawCurrent(func(key, value []byte) error {
+	err := r.fixture.system.Table.RangeRawCurrent(func(key, value []byte) error {
 		switch {
 		case len(key) == 1+sha256.Size && key[0] == 1:
 			view, err := OpenSessionRecord(value)
@@ -256,15 +256,15 @@ func TestReopenRefusesAPinRecordThatNoLongerNamesItsHeldSession(t *testing.T) {
 			}
 			recordKey, activeKey := executionPinRecordStorageKey(pin), executionPinActiveStorageKey(record)
 			digest := sha256.Sum256(encoded)
-			if _, err := r.fixture.system.Collection.Put(recordKey[:], encoded); err != nil {
+			if _, err := r.fixture.system.Table.Put(recordKey[:], encoded); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := r.fixture.system.Collection.Put(activeKey[:], digest[:]); err != nil {
+			if _, err := r.fixture.system.Table.Put(activeKey[:], digest[:]); err != nil {
 				t.Fatal(err)
 			}
 		}
 		_, err = Open(r.fixture.binding, r.fixture.bootstrap, r.fixture.system,
-			UserCollection{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options)
+			UserTable{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options)
 		if corrupt && !errors.Is(err, ErrExecutionPinStateCorrupt) {
 			t.Fatalf("a held session its pin record no longer names opened: %v", err)
 		}

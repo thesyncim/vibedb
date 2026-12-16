@@ -22,7 +22,7 @@ func TestOnlineCreateIndexPermanentlyDisablesPackedReadSampling(t *testing.T) {
 	)
 	collection := fixture.collection
 	if !collection.packedLogicalCutEnabled() {
-		t.Fatal("fresh unindexed collection did not enable packed cut")
+		t.Fatal("fresh unindexed table did not enable packed cut")
 	}
 	if _, err := collection.CreateIndex(store.IndexDefinition{
 		Name: "by_group", Paths: []string{"/group"},
@@ -30,7 +30,7 @@ func TestOnlineCreateIndexPermanentlyDisablesPackedReadSampling(t *testing.T) {
 		t.Fatal(err)
 	}
 	if collection.packedLogicalCutEnabled() {
-		t.Fatal("online-indexed collection retained packed cut sampling")
+		t.Fatal("online-indexed table retained packed cut sampling")
 	}
 	physical := collection.visibleState.Load()
 	if physical == nil {
@@ -414,12 +414,12 @@ func TestOnlineCreateIndexDatabaseSnapshotsPinCatalogEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.CreateCollection("orders", options); err != nil {
+	if _, err := db.CreateTable("orders", options); err != nil {
 		t.Fatal(err)
 	}
-	orders, ok := db.Collection("orders")
+	orders, ok := db.Table("orders")
 	if !ok {
-		t.Fatal("orders collection is absent")
+		t.Fatal("orders table is absent")
 	}
 	mustPut(t, orders, "o1", `{"status":"ready"}`)
 
@@ -433,7 +433,7 @@ func TestOnlineCreateIndexDatabaseSnapshotsPinCatalogEpoch(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	oldOrders, ok := before.Collection("orders")
+	oldOrders, ok := before.Table("orders")
 	if !ok {
 		t.Fatal("orders is absent from old database snapshot")
 	}
@@ -446,7 +446,7 @@ func TestOnlineCreateIndexDatabaseSnapshotsPinCatalogEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer after.Close()
-	newOrders, ok := after.Collection("orders")
+	newOrders, ok := after.Table("orders")
 	if !ok {
 		t.Fatal("orders is absent from new database snapshot")
 	}
@@ -462,7 +462,7 @@ func TestOnlineCreateIndexDatabaseSnapshotsPinCatalogEpoch(t *testing.T) {
 	}
 }
 
-func onlineIndexCrashSeed(t *testing.T) *store.Collection {
+func onlineIndexCrashSeed(t *testing.T) *store.Table {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -485,7 +485,7 @@ func onlineIndexCrashSeed(t *testing.T) *store.Collection {
 
 func runOnlineIndexFaultPass(
 	t *testing.T,
-	built *store.Collection,
+	built *store.Table,
 	options Options,
 	controller *faultController,
 	plan storeio.FaultPlan,

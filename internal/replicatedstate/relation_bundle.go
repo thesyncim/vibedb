@@ -47,24 +47,24 @@ type GlobalIndexProfile struct {
 	BucketBits    uint8
 }
 
-// RelationCollection binds one dense bundle-local slot to its already-opened
+// RelationTable binds one dense bundle-local slot to its already-opened
 // durable handle and deterministic validation contract. LocalIndexes lists the
-// exact indexes maintained natively inside a JSON collection. The list is
+// exact indexes maintained natively inside a JSON table. The list is
 // canonicalized and compared with the live durable catalog during OpenBundle.
-type RelationCollection struct {
+type RelationTable struct {
 	Relation     replication.RelationID
 	Kind         RelationKind
 	Name         string
-	Target       CollectionTarget
+	Target       TableTarget
 	LocalIndexes []store.IndexDefinition
 	GlobalIndex  GlobalIndexProfile
 }
 
-type relationCollection struct {
+type relationTable struct {
 	id               replication.RelationID
 	kind             RelationKind
 	name             string
-	target           CollectionTarget
+	target           TableTarget
 	localIndexes     []store.IndexDefinition
 	globalIndex      GlobalIndexProfile
 	contract         [sha256.Size]byte
@@ -84,10 +84,10 @@ var relationImageDigestDomain = []byte(
 	"vibedb/replicated-state/relation-image\x00",
 )
 
-func prepareRelationCollections(
+func prepareRelationTables(
 	binding Binding,
-	input []RelationCollection,
-) ([]relationCollection, [sha256.Size]byte, error) {
+	input []RelationTable,
+) ([]relationTable, [sha256.Size]byte, error) {
 	relations, err := prepareRelationSchemas(input)
 	if err != nil {
 		return nil, [sha256.Size]byte{}, err
@@ -105,27 +105,27 @@ func prepareRelationCollections(
 }
 
 // prepareRelationSchemas is shared by cold allocation and live OpenBundle.
-// It never substitutes a collection or a mutation validator for live serving.
-func prepareRelationSchemas(input []RelationCollection) ([]relationCollection, error) {
+// It never substitutes a table or a mutation validator for live serving.
+func prepareRelationSchemas(input []RelationTable) ([]relationTable, error) {
 	if len(input) == 0 || len(input) > replication.MaxRelationsPerBundle {
-		return nil, ErrInvalidCollection
+		return nil, ErrInvalidTable
 	}
-	relations := make([]relationCollection, len(input))
+	relations := make([]relationTable, len(input))
 	for ordinal := range input {
 		spec := &input[ordinal]
 		wantID := replication.RelationID(ordinal + 1)
 		if spec.Relation != wantID || spec.Name == "" ||
 			len(spec.Name) > replication.MaxIdentityBytes ||
 			!utf8.ValidString(spec.Name) || strings.IndexByte(spec.Name, 0) >= 0 ||
-			spec.Name == systemCollectionName {
+			spec.Name == systemTableName {
 			return nil, fmt.Errorf(
-				"%w: relation slot %d identity", ErrInvalidCollection, ordinal+1,
+				"%w: relation slot %d identity", ErrInvalidTable, ordinal+1,
 			)
 		}
 		for prior := 0; prior < ordinal; prior++ {
 			if spec.Name == input[prior].Name {
 				return nil, fmt.Errorf(
-					"%w: duplicate relation name", ErrInvalidCollection,
+					"%w: duplicate relation name", ErrInvalidTable,
 				)
 			}
 		}
@@ -140,7 +140,7 @@ func prepareRelationSchemas(input []RelationCollection) ([]relationCollection, e
 				"relation %d: %w", spec.Relation, err,
 			)
 		}
-		relations[ordinal] = relationCollection{
+		relations[ordinal] = relationTable{
 			id: spec.Relation, kind: spec.Kind, name: strings.Clone(spec.Name),
 			target: spec.Target, localIndexes: indexes, globalIndex: spec.GlobalIndex,
 		}
@@ -149,17 +149,17 @@ func prepareRelationSchemas(input []RelationCollection) ([]relationCollection, e
 }
 
 func validateBundleTransactionProfile(
-	_ CollectionTarget,
-	relations []relationCollection,
+	_ TableTarget,
+	relations []relationTable,
 	options Options,
 ) error {
-	reservedCapture := options.TransitionCaptureTarget.Collection != nil ||
+	reservedCapture := options.TransitionCaptureTarget.Table != nil ||
 		options.TransitionCaptureTarget.Name != ""
-	requiredCollections := len(relations) + 1
+	requiredTables := len(relations) + 1
 	if reservedCapture {
-		requiredCollections++
+		requiredTables++
 	}
-	if len(relations) == 0 || options.TxnLimits.MaxCollections < requiredCollections {
+	if len(relations) == 0 || options.TxnLimits.MaxTables < requiredTables {
 		return ErrInvalidOptions
 	}
 	relationDocuments := 0
@@ -199,7 +199,7 @@ func validateBundleTransactionProfile(
 	}
 	requiredBytes = max(requiredBytes, int64(hotSystemBytes)+relationBytes)
 	if reservedCapture {
-		capture := options.TransitionCaptureTarget.Collection
+		capture := options.TransitionCaptureTarget.Table
 		if capture == nil || capture.MaxBatchBytes() <= 0 ||
 			requiredBytes > math.MaxInt64-int64(capture.MaxBatchBytes()) {
 			return ErrInvalidOptions
@@ -239,42 +239,42 @@ func RequiredBundleTransactionDocuments(
 	return required, nil
 }
 
-func validateRelationTarget(spec RelationCollection) error {
+func validateRelationTarget(spec RelationTable) error {
 	if err := validateRelationSchema(spec); err != nil {
 		return err
 	}
 	t := spec.Target
-	if t.Collection == nil || !t.schemaMatches() ||
-		(!t.Collection.HasSynchronousDurability() && !t.Collection.HasWALBackedCheckpointGroup()) ||
-		!t.Collection.SupportsUpdate() ||
-		t.Collection.HasOpaqueValues() || t.Validator == nil {
-		return ErrInvalidCollection
+	if t.Table == nil || !t.schemaMatches() ||
+		(!t.Table.HasSynchronousDurability() && !t.Table.HasWALBackedCheckpointGroup()) ||
+		!t.Table.SupportsUpdate() ||
+		t.Table.HasOpaqueValues() || t.Validator == nil {
+		return ErrInvalidTable
 	}
 	l := t.Limits
-	if l.MaxKeyBytes != t.Collection.MaxKeyBytes() || l.MaxDocumentBytes != t.Collection.MaxDocumentBytes() ||
-		l.MaxDistinctMutations != t.Collection.MaxBatchDocuments() || l.MaxBatchBytes != t.Collection.MaxBatchBytes() ||
-		spec.Kind == RelationGlobalIndex && (t.Collection.HasIndexes() || t.Collection.HasSchema()) {
-		return ErrInvalidCollection
+	if l.MaxKeyBytes != t.Table.MaxKeyBytes() || l.MaxDocumentBytes != t.Table.MaxDocumentBytes() ||
+		l.MaxDistinctMutations != t.Table.MaxBatchDocuments() || l.MaxBatchBytes != t.Table.MaxBatchBytes() ||
+		spec.Kind == RelationGlobalIndex && (t.Table.HasIndexes() || t.Table.HasSchema()) {
+		return ErrInvalidTable
 	}
 	return nil
 }
 
-func validateRelationSchema(spec RelationCollection) error {
+func validateRelationSchema(spec RelationTable) error {
 	t := spec.Target
 	if t.Validation != ValidationDeterministicMutation || t.ValidationDigest == ([sha256.Size]byte{}) {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	l := t.Limits
 	if l.MaxKeyBytes <= 0 || l.MaxKeyBytes > replication.MaxMutationKeyBytes ||
 		l.MaxDocumentBytes <= 0 || l.MaxDocumentBytes > replication.MaxMutationValueBytes ||
 		l.MaxDistinctMutations <= 0 || l.MaxDistinctMutations > MaxDistinctMutations ||
 		l.MaxBatchBytes <= 0 {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	switch spec.Kind {
 	case RelationJSON:
 		if spec.GlobalIndex != (GlobalIndexProfile{}) {
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 	case RelationGlobalIndex:
 		profile := spec.GlobalIndex
@@ -286,10 +286,10 @@ func validateRelationSchema(spec RelationCollection) error {
 			profile.MapperVersion != distribution.NativeMapperVersion ||
 			!distribution.ValidVirtualBucketBits(profile.BucketBits) ||
 			len(spec.LocalIndexes) != 0 {
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 	default:
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	return nil
 }
@@ -346,7 +346,7 @@ func validateRelationIndexCatalog(
 	want []store.IndexDefinition,
 ) error {
 	if snapshot == nil {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	got := snapshot.AppendIndexes(nil)
 	if len(got) != len(want) {
@@ -368,12 +368,12 @@ func validateRelationIndexCatalog(
 }
 
 func openedRelationImageDigest(
-	relation *relationCollection,
+	relation *relationTable,
 	snapshot *durable.Snapshot,
 	owned distribution.KeyRange,
 ) ([sha256.Size]byte, relationPlacementAccumulator, error) {
 	if relation == nil || snapshot == nil {
-		return [sha256.Size]byte{}, relationPlacementAccumulator{}, ErrInvalidCollection
+		return [sha256.Size]byte{}, relationPlacementAccumulator{}, ErrInvalidTable
 	}
 	h, err := newCanonicalImageHasher(
 		relation.name, relation.target.Validation,
@@ -418,7 +418,7 @@ var certifiedIncrementalEmptyDomain = []byte("vibedb/range-split/child-stage-emp
 // ordinary ordered digest and the constant-space split-import root. The latter
 // is used only to authenticate an untouched imported split child at reopen.
 func openedRelationImageDigests(
-	relation *relationCollection,
+	relation *relationTable,
 	snapshot *durable.Snapshot,
 	owned distribution.KeyRange,
 ) (
@@ -427,7 +427,7 @@ func openedRelationImageDigests(
 	err error,
 ) {
 	if relation == nil || snapshot == nil {
-		return ordered, incremental, placement, ErrInvalidCollection
+		return ordered, incremental, placement, ErrInvalidTable
 	}
 	canonical, err := newCanonicalImageHasher(
 		relation.name, relation.target.Validation,
@@ -504,10 +504,10 @@ func addCertifiedIncrementalDigest(target *[sha256.Size]byte, value [sha256.Size
 }
 
 func canonicalRelationImageDigest(
-	relations []relationCollection,
+	relations []relationTable,
 ) ([sha256.Size]byte, error) {
 	if len(relations) == 0 {
-		return [sha256.Size]byte{}, ErrInvalidCollection
+		return [sha256.Size]byte{}, ErrInvalidTable
 	}
 	if len(relations) == 1 {
 		if relations[0].openedImage == ([sha256.Size]byte{}) {
@@ -536,7 +536,7 @@ func canonicalRelationImageDigest(
 
 func relationManifestDigest(
 	schemaGeneration uint64,
-	relations []relationCollection,
+	relations []relationTable,
 ) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = h.Write(relationManifestDigestDomain)
@@ -604,7 +604,7 @@ func relationManifestDigest(
 
 func relationContractDigest(
 	manifest [sha256.Size]byte,
-	relation *relationCollection,
+	relation *relationTable,
 ) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = h.Write(relationManifestDigestDomain)

@@ -8,11 +8,15 @@
 `vibedb.OpenMemory()` creates a private database that disappears on close.
 Both return a direct session. Use it from one goroutine at a time.
 
-Use `s.Query(ctx, text, args...)` for a one-off query. Closing the cursor
-also releases that statement. Repeated calls compile the SQL each time.
-For repeated execution, prepare once as in the [quick start](../../README.md#try-it-in-memory)
-and reuse the statement, argument slice and cursor. Read or copy borrowed
-values before closing the cursor.
+Use `s.QueryInto(ctx, text, args, &rows)` with a `vibedb.Cursor` as in the
+[quick start](../../README.md#try-it-in-memory). Copy borrowed values before
+closing the cursor. Check `rows.Close()` for execution errors.
+
+Outside transactions a session can keep one direct SELECT of up to 2,048
+bytes. Repeating the same text binds fresh arguments. Changing the text
+can reuse parser storage but still incurs compilation costs. `s.Query`
+returns a new cursor on each call. Use `s.Prepare` and `stmt.QueryInto` to
+control statement lifetime or alternate between several queries.
 
 For a transaction, pass a callback to `vibedb.WithTx`. Returning an error
 or panicking rolls back the transaction. The session remains open.
@@ -32,8 +36,11 @@ sequences, transactions and savepoints. Refresh a materialized view with
 A data-changing CTE can feed `RETURNING` rows into a query. If a later
 mutation fails, the memory session rolls back the statement’s table changes.
 
-Use a file for catalog extensions, sequence ownership transfers to a role
-and specialized index methods. Memory mode has no recovery log or replication.
+Memory mode also supports [full-text search](search.md#search-from-sql),
+extension DDL such as `CREATE EXTENSION pg_trgm`, and catalog queries such
+as `SELECT extname FROM pg_extension`. Sequence ownership records metadata.
+Memory sessions have no role DDL, recovery log or replication. Use a file
+for specialized indexes such as HNSW.
 
 The memory session retains one scan snapshot for reuse across reads when
 the input has at most 16 dependencies, 4,096 rows and 256 KiB of key and
@@ -157,15 +164,19 @@ if err != nil {
 	return err
 }
 defer prep.Close()
-cur, err := prep.Query(ctx, []any{"requests"})
-if err != nil {
+var cur vibedriver.Cursor
+if err := prep.QueryInto(ctx, []any{"requests"}, &cur); err != nil {
 	return err
 }
-defer cur.Close()
 if cur.Next() {
-	v, _ := cur.Cell(1).Int64()
+	v, ok := cur.Cell(1).Int64()
+	if !ok {
+		cur.Close()
+		return fmt.Errorf("expected integer counter")
+	}
 	fmt.Println(v)
 }
+return cur.Close()
 ```
 
 - `Session` is single-consumer (one live cursor, one active transaction).

@@ -156,7 +156,7 @@ func (p *Parser) parseComment(dst *Statement) error {
 		if err := p.expectKeyword(kwOn, "ON after constraint name"); err != nil {
 			return err
 		}
-		tbl, _, err := p.parseCollectionName()
+		tbl, _, err := p.parseTableName()
 		if err != nil {
 			return err
 		}

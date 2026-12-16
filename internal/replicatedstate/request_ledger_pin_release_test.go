@@ -172,7 +172,7 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 				t.Fatal("pin after both contenders: found", found, err)
 			}
 			intentKey := requestledger.AppendSchemaPinReleaseKey(nil, home, head.KeyDigest)
-			receiptBytes, intentFound, err := f.system.Collection.AppendRaw(nil, intentKey)
+			receiptBytes, intentFound, err := f.system.Table.AppendRaw(nil, intentKey)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -195,8 +195,8 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			if f.machine.state.ExecutionPinRecordCount != 0 || f.machine.state.ActiveExecutionPinCount != 0 || f.machine.state.ExecutionPinResidentBytes != 0 {
 				t.Fatal("atomic release did not delete the pin record and its accounting")
 			}
-			// Close the actual system collection and reopen its journal/image.
-			if err = f.system.Collection.Close(); err != nil {
+			// Close the actual system table and reopen its journal/image.
+			if err = f.system.Table.Close(); err != nil {
 				t.Fatal(err)
 			}
 			file, err := os.OpenFile(filepath.Join(f.dir, "system.vdb"), os.O_RDWR, 0)
@@ -210,7 +210,7 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			}
 			defer collection.Close()
 			f.system = systemTargetOf(collection)
-			reopened, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options)
+			reopened, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options)
 			if err != nil {
 				t.Fatal("machine reopen", err)
 			}

@@ -10,7 +10,7 @@ import (
 )
 
 // BenchmarkRecoveryJournalStorePut measures the store-level acknowledgement cost
-// of a same-size in-place update on a buffered-visible primary collection with
+// of a same-size in-place update on a buffered-visible primary table with
 // the recovery journal enabled. Each iteration applies the patch to the
 // canonical frame and makes it durable through one bounded journal append plus
 // one sync — no page copy-on-write, no root fence. It is the journal primitive's
@@ -46,7 +46,7 @@ func BenchmarkRecoveryJournalStorePut(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if _, err := CreateFromPrimary(seedPrimaryCollection(b), file, options); err != nil {
+			if _, err := CreateFromPrimary(seedPrimaryTable(b), file, options); err != nil {
 				b.Fatalf("CreateFromPrimary: %v", err)
 			}
 			_ = file.Close()
@@ -117,7 +117,7 @@ func BenchmarkRecoveryJournalStorePutConcurrent(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if _, err := CreateFromPrimary(seedPrimaryCollection(b), file, options); err != nil {
+				if _, err := CreateFromPrimary(seedPrimaryTable(b), file, options); err != nil {
 					b.Fatalf("CreateFromPrimary: %v", err)
 				}
 				_ = file.Close()

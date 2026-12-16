@@ -215,7 +215,7 @@ func adoptTestCreateSourceArtifact(
 
 // TestAdoptRestoredRF3MultiRelationBundleLazyCapture exercises the exact
 // kubeoperator.RestoreGroup -> adoptRestoredRF3Member boundary on a
-// multi-relation bundle whose split/schema capture collection is lazily
+// multi-relation bundle whose split/schema capture table is lazily
 // unmaterialized, ensuring ResumeReplicatedSnapshotActivation and
 // InstallSnapshot agree on the canonical absent-capture bundle image.
 func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
@@ -233,7 +233,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 	sourceAuthority.RoutingVersion, sourceAuthority.RouteGeneration = 7, 9
 
 	baseApply := prepareRF3Apply{
-		MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
+		MaxSessions: 32, RetryWindow: 8, MaxTables: 16,
 		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"},
 	}
 	schemas := [2]adoptTestRestoreSchema{

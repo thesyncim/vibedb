@@ -383,7 +383,7 @@ func TestFileStoreBufferedVisibleAutomaticallyFoldsOverlayPressure(t *testing.T)
 
 	// One key per distinct routed leaf, enough to cross the normalized cap.
 	// Selecting by route bucket guarantees the update window touches strictly
-	// more than the collection's admitted dirty-leaf count.
+	// more than the table's admitted dirty-leaf count.
 	wantLeaves := pressureLimit + 8
 	state := collection.state.Load()
 	seen := make(map[storeio.BucketID]struct{}, wantLeaves)
@@ -795,11 +795,11 @@ func TestFileStoreBufferedVisibleSnapshotPinsRetiredQueuedPages(t *testing.T) {
 func TestFileStoreBufferedVisibleSupersessionCoversDeleteAndBatch(t *testing.T) {
 	tests := []struct {
 		name   string
-		mutate func(*Collection) error
+		mutate func(*Table) error
 	}{
 		{
 			name: "delete",
-			mutate: func(collection *Collection) error {
+			mutate: func(collection *Table) error {
 				deleted, err := collection.Delete([]byte("key"))
 				if err == nil && !deleted {
 					return errors.New("delete reported missing key")
@@ -809,7 +809,7 @@ func TestFileStoreBufferedVisibleSupersessionCoversDeleteAndBatch(t *testing.T) 
 		},
 		{
 			name: "batch",
-			mutate: func(collection *Collection) error {
+			mutate: func(collection *Table) error {
 				return collection.Update(func(batch *WriteBatch) error {
 					return batch.Put([]byte("key"), []byte(`{"value":"batch"}`))
 				})
@@ -859,7 +859,7 @@ func TestFileStoreBufferedVisibleSupersessionCoversDeleteAndBatch(t *testing.T) 
 
 func openBufferedImage(
 	t *testing.T, image journalCrashImage, options Options,
-) *Collection {
+) *Table {
 	t.Helper()
 	path := t.TempDir() + "/crash-image.db"
 	if err := os.WriteFile(path, image.store, 0o600); err != nil {

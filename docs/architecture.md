@@ -2,32 +2,31 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-A write has two questions to answer. Which records change together, and
-what must survive a crash before the caller gets a reply? In an embedded
-database the collection and its journal answer both. A cluster also needs
-agreement among replicas and a way to recognize a retry.
+A Go session executes SQL against a private in-memory database or a file
+catalog. A file commit uses recovery journals to survive a crash. A cluster
+also needs agreement among replicas and a way to recognize a retry.
 
 ## Embedded layers
 
 ```mermaid
 flowchart TB
-    App[Go application] --> Native[Native API]
-    App --> Root[vibedb] --> Driver[SQL session]
+    App[Go application] --> Root[vibedb] --> Driver[SQL session]
     App --> Pool[database/sql adapter] --> Driver
     Client[PostgreSQL client] --> Frontend[pgwire frontend]
-    Native --> Query[Query engine]
-    Driver --> Query
+    Driver --> Query[Query engine]
+    App --> Native[Keyed documents] --> Query
     Frontend --> Coordinator[SQL coordinator]
     Coordinator --> Query
-    Native --> Storage[Durable collections]
+    Native --> Storage[File storage]
     Query --> Storage
+    Query --> Heap[In-memory tables]
     Storage --> Files[Pages & recovery journals]
 ```
 
-- **Document collections (`documents`):** Owns database lifecycle, collections, exact and
-  `tin` indexes, typed queries, and serializable transactions.
-- **SQL driver (`sql/driver`):** Adds a relational catalog, table schemas,
-  isolation levels, and savepoints over durable collections.
+- The root Go package exposes sessions, statements, transactions and typed
+  cursors. The SQL driver manages schemas, isolation levels and savepoints.
+- The optional `documents` package provides keyed JSON reads and writes,
+  exact and `tin` indexes, and serializable transactions.
 - **Query engine (`query`):** Compiles immutable plans, late-binds persistent
   exact and `tin` indexes, enforces bounded workspaces, and rechecks every
   index candidate against the document.
@@ -49,7 +48,7 @@ flowchart LR
         Lanes --> Groups["Independent RF3 Raft groups<br/>catalog, request ledger, data"]
         Groups --> Log["Shared node log (one sync / wave)"]
         Groups --> Apply[Replicated apply]
-        Apply --> Collections[Durable collections]
+        Apply --> Tables[Durable tables]
     end
     Dispatch --> Remote[Remote node over mTLS]
     Groups <--> Peers[Raft peers on other nodes]
@@ -63,9 +62,10 @@ count, and replication factor are independent.
 
 ### An embedded update
 
-1. Validate the document, canonicalize JSON and compute index changes.
+1. Bind SQL arguments, check row constraints and compute index changes.
+   The keyed document API also validates and canonicalizes JSON.
 2. For durable writes, sync the recovery record before readers see the
-   change. For multiple collections, [one transaction decision](transactions.md)
+   change. For multiple tables, [one transaction decision](transactions.md)
    covers all journals.
 3. Publish the row and its index entries together. A later checkpoint
    folds durable changes into the primary pages.
@@ -111,7 +111,7 @@ readers finish using the previous version.
 
 ## Source map
 
-- Native facade & transactions: [vibedb.go](../documents/vibedb.go), [vibedb_txn.go](../documents/vibedb_txn.go)
+- Keyed documents & transactions: [vibedb.go](../documents/vibedb.go), [vibedb_txn.go](../documents/vibedb_txn.go)
 - Query & planner: [query/](../query/), [planner/](../planner/), [query execution](design/query-execution.md)
 - Physical node & gateway: [cmd/vibedb-shard/serve_node.go](../cmd/vibedb-shard/serve_node.go), [internal/gatewayruntime/](../internal/gatewayruntime/)
 - Consensus & storage: [internal/raftmember/](../internal/raftmember/), [internal/multiraft/](../internal/multiraft/), [internal/raftstore/](../internal/raftstore/), [store/durable/](../store/durable/)

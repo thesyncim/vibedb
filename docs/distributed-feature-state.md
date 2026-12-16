@@ -787,17 +787,17 @@ _Evidence:_ [E219](#evidence-219), [E220](#evidence-220), [E221](#evidence-221),
 
 The durable engine migrates one immutable generation through authenticated adaptive staging
 extents, rebuilds exact indexes, and conditionally swaps the serving root without a separate
-destination collection file. Before the swap it writes a durable retirement list naming every
-extent the swap makes free (source graph with overflow chains, source exact index, replaced
-catalog, sort runs, padding, chain links); retirement reads only that list, in batches the
-pending retired-extent table can take, and frees the list and manifest in the root that clears
-the manifest locator.
+destination table file. Before the swap it writes a durable retirement list naming every extent
+the swap makes free (source graph with overflow chains, source exact index, replaced catalog,
+sort runs, padding, chain links); retirement reads only that list, in batches the pending
+retired-extent table can take, and frees the list and manifest in the root that clears the
+manifest locator.
 
 _Evidence:_ [E223](#evidence-223), [E224](#evidence-224)
 
 **Integrated — Yes**
 
-Collection lifecycle owns explicit crash resume, exact-root reopen, and source retirement. Each
+Table lifecycle owns explicit crash resume, exact-root reopen, and source retirement. Each
 retirement batch records an intent in the manifest before its root; open resolves it against the
 selected root and its free set before journal replay, and a failure to record, publish, or adopt
 a batch leaves a sticky failure until that reopen. Compaction is single-flight and rejects
@@ -958,9 +958,9 @@ _Evidence:_ [E275](#evidence-275), [E276](#evidence-276), [E277](#evidence-277),
 **Primitive — Yes**
 
 Leader reads use ReadIndex. Follower reads require explicit applied-position and serving fences.
-Serving probes read a fixed-width durable authorization fence without acquiring collection
-snapshots or scanning hidden rows. Successful reads preserve the admitted request fence at the
-returned applied cut instead of taking a post-read probe.
+Serving probes read a fixed-width durable authorization fence without acquiring table snapshots
+or scanning hidden rows. Successful reads preserve the admitted request fence at the returned
+applied cut instead of taking a post-read probe.
 
 _Evidence:_ [E287](#evidence-287), [E288](#evidence-288), [E289](#evidence-289), [E290](#evidence-290)
 
@@ -1703,7 +1703,7 @@ repository.
 168. <a id="evidence-168"></a>[gateway/replicated_sql_transaction_test.go](../gateway/replicated_sql_transaction_test.go) — `TestReplicatedSQLComputedUpdateDerivesGlobalIndexFromRetainedPostimage`
 169. <a id="evidence-169"></a>[internal/replicatedstate/relation_bundle_test.go](../internal/replicatedstate/relation_bundle_test.go) — `TestGlobalDigestCompareProvesSameLocatorAndReplacesExactOldLocator`
 170. <a id="evidence-170"></a>[internal/gatewayruntime/durable_rf3_multirelation_chaos_process_test.go](../internal/gatewayruntime/durable_rf3_multirelation_chaos_process_test.go) — `TestGatewayDurableRF3MultiRelationChaosProcess`
-171. <a id="evidence-171"></a>[internal/replicatedstate/relation_bundle.go](../internal/replicatedstate/relation_bundle.go) — `RelationCollection`
+171. <a id="evidence-171"></a>[internal/replicatedstate/relation_bundle.go](../internal/replicatedstate/relation_bundle.go) — `RelationTable`
 172. <a id="evidence-172"></a>[internal/replication/command.go](../internal/replication/command.go) — `RelationBatchView`
 173. <a id="evidence-173"></a>[internal/replicatedstate/machine.go](../internal/replicatedstate/machine.go) — `Machine`
 174. <a id="evidence-174"></a>[internal/replicatedstate/relation_bundle_test.go](../internal/replicatedstate/relation_bundle_test.go) — `TestRelationBundleAtomicBaseLocalAndGlobalIndexApply`
@@ -1946,7 +1946,7 @@ repository.
 411. <a id="evidence-411"></a>[cmd/vibedb-shard/schema_startup_recovery_test.go](../cmd/vibedb-shard/schema_startup_recovery_test.go) — `TestRF3SchemaStartupSettlementFailsClosedAtEveryBoundary`
 412. <a id="evidence-412"></a>[cmd/vibedb-shard/schema_startup_recovery_linux_test.go](../cmd/vibedb-shard/schema_startup_recovery_linux_test.go) — `TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption`
 413. <a id="evidence-413"></a>[sql/driver/replicated_manifest_test.go](../sql/driver/replicated_manifest_test.go) — `TestInitialReplicatedRelationManifestMatchesServingIdentity`
-414. <a id="evidence-414"></a>[internal/replicatedstate/initial_manifest_test.go](../internal/replicatedstate/initial_manifest_test.go) — `TestInitialJSONRelationManifestMatchesPreparedCollection`
+414. <a id="evidence-414"></a>[internal/replicatedstate/initial_manifest_test.go](../internal/replicatedstate/initial_manifest_test.go) — `TestInitialJSONRelationManifestMatchesPreparedTable`
 415. <a id="evidence-415"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedTrackerPersistsSameRouteBeforeHolderPublish`
 416. <a id="evidence-416"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff`
 417. <a id="evidence-417"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedAddressOnlyAdvancePrecedesLiveHandoff`

@@ -14,7 +14,7 @@ import (
 )
 
 // TestFileStoreHundredXResidentSmoke is an explicit storage-pressure gate. It
-// builds live collection state whose physical image exceeds the exact cache
+// builds live table state whose physical image exceeds the exact cache
 // budget by 100x, reopens with an empty cache, probes distant keys, then
 // exercises update and delete while eviction is unavoidable.
 //
@@ -223,8 +223,8 @@ func fileStoreScaleProcessUsage() fileStoreProcessUsage {
 
 func fileStoreScaleOptions() Options {
 	return Options{
-		Collection: store.Options{ChunkDocuments: 1},
-		PageSize:   4096, MaxPageSize: 4096, ResidentBytes: 1 << 20,
+		Table:    store.Options{ChunkDocuments: 1},
+		PageSize: 4096, MaxPageSize: 4096, ResidentBytes: 1 << 20,
 		MaxDocumentBytes: 3072, MaxKeyBytes: 32, InlineValueBytes: 3072,
 		ReadConcurrency: 4, PrefetchQueue: 64, BufferCount: 64,
 		QueueSlots: 16, GroupLimit: 8, Backend: BackendPortable,

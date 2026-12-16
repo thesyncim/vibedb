@@ -589,7 +589,7 @@ func (p *Parser) parseGrantTarget() (GrantObjectType, []string, error) {
 		var obj string
 		var err error
 		if objType == GrantObjectTable || objType == GrantObjectSequence {
-			obj, _, err = p.parseCollectionName()
+			obj, _, err = p.parseTableName()
 		} else {
 			obj, _, err = p.parseGrantObjectName("an object name")
 		}

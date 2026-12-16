@@ -18,7 +18,7 @@ func TestDurableTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestDurableTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	assertDurableTinMatchesFresh(t, docs, snap4, "step4-delete")
 
 	// Verify every post-initial generation was maintained incrementally without
-	// any additional full RangeRaw collection scan.
+	// any additional full RangeRaw table scan.
 	if docs.tinFullBuilds != 1 {
 		t.Fatalf("tinFullBuilds = %d, want 1", docs.tinFullBuilds)
 	}
@@ -99,7 +99,7 @@ func TestDurableTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 		t.Fatalf("tinIncrementalBuilds = %d, want 4", docs.tinIncrementalBuilds)
 	}
 	// Note: assertDurableTinMatchesFresh calls buildTinSnapshot directly (which
-	// increments snapshotFullScanCalls by 1 per step). Verify the collection's
+	// increments snapshotFullScanCalls by 1 per step). Verify the table's
 	// own tinBuild never added extra full scans beyond those 4 reference checks.
 	if got := docs.snapshotFullScanCalls.Load(); got != fullScansAfterInitial+4 {
 		t.Fatalf("snapshotFullScanCalls = %d, want %d (only the 4 test reference builds)", got, fullScansAfterInitial+4)
@@ -115,7 +115,7 @@ func TestDurableTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	}
 }
 
-func assertDurableTinMatchesFresh(t *testing.T, docs *Collection, snap *Snapshot, label string) {
+func assertDurableTinMatchesFresh(t *testing.T, docs *Table, snap *Snapshot, label string) {
 	t.Helper()
 	paths, err := compileSnapshotTinPaths(snap)
 	if err != nil {

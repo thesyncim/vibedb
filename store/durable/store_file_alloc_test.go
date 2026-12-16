@@ -35,7 +35,7 @@ func TestWriteBatchWarmedRecordAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection := &Collection{options: options}
+	collection := &Table{options: options}
 	batch := newOwnedWriteBatch(collection, 4)
 	key := []byte("alpha")
 	values := [][]byte{[]byte(`{"n":1}`), []byte(`{"n":2}`)}
@@ -97,7 +97,7 @@ func testFileStoreWarmedPointMutationAllocations(
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Warm every collection-owned high-water scratch before measuring.
+	// Warm every table-owned high-water scratch before measuring.
 	if _, err := collection.Put(key, value); err != nil {
 		t.Fatal(err)
 	}

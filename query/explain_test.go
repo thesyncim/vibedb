@@ -28,7 +28,7 @@ func TestExplainUsesCompiledPlanWithoutADataSource(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"node":"scan"`,
-		`"collection":"docs"`,
+		`"table":"docs"`,
 		`"access_path":"adaptive-posting-or-scan"`,
 		`"scope":"logical"`,
 		`"order_by":["name DESC"]`,

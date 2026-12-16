@@ -319,7 +319,7 @@ func TestSQLScoreErrors(t *testing.T) {
 // score column; this pins it at the query layer.)
 func TestSQLScoreFieldName(t *testing.T) {
 	db := &store.Database{}
-	coll, err := db.CreateCollection("t", store.Options{})
+	coll, err := db.CreateTable("t", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +564,7 @@ func TestSQLScoreLimitMatchesSortPrefix(t *testing.T) {
 // rows are the first scanned.
 func TestSQLScoreLimitTieStability(t *testing.T) {
 	db := &store.Database{}
-	coll, err := db.CreateCollection("docs", store.Options{})
+	coll, err := db.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

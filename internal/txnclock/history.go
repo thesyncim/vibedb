@@ -4,9 +4,9 @@ import "strings"
 
 // ExternalHistory is bounded first-committer-wins history whose revisions are
 // assigned by an external database-global sequencer. One history belongs to one
-// collection, so its string keys need no collection-name encoding.
+// table, so its string keys need no table-name encoding.
 //
-// LastWrite supports coarse collection dependencies. Floor marks exact point
+// LastWrite supports coarse table dependencies. Floor marks exact point
 // dependencies begun before a bounded-history reset as conflicting. Writes owns
 // every retained key and therefore never pins a caller's transaction arena.
 type ExternalHistory struct {
@@ -16,7 +16,7 @@ type ExternalHistory struct {
 }
 
 // ConflictPoint reports whether key changed after begin, or whether this
-// collection's exact history overflowed after begin.
+// table's exact history overflowed after begin.
 func (h *ExternalHistory) ConflictPoint(begin uint64, key string) bool {
 	if h == nil {
 		return false
@@ -27,9 +27,9 @@ func (h *ExternalHistory) ConflictPoint(begin uint64, key string) bool {
 	return h.Writes[key] > begin
 }
 
-// ConflictCollection reports whether any key in the collection changed after
+// ConflictTable reports whether any key in the table changed after
 // begin. It does not depend on exact key history and therefore cannot overflow.
-func (h *ExternalHistory) ConflictCollection(begin uint64) bool {
+func (h *ExternalHistory) ConflictTable(begin uint64) bool {
 	return h != nil && h.LastWrite > begin
 }
 

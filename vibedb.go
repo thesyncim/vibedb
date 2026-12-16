@@ -1,5 +1,5 @@
 // Package vibedb opens single-consumer embedded SQL sessions.
-// Use sql/driver.OpenPool for database/sql and documents for keyed collections.
+// Use sql/driver.OpenPool for database/sql and documents for keyed JSON values.
 package vibedb
 
 import (

@@ -195,8 +195,8 @@ func TestSinglePhysicalCTEPreservesDurableExactIndex(t *testing.T) {
 	if err := cursor.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := prepared.statement.query.Collection(); got != "docs" {
-		t.Fatalf("CTE physical driving collection = %q, want docs", got)
+	if got := prepared.statement.query.Table(); got != "docs" {
+		t.Fatalf("CTE physical driving table = %q, want docs", got)
 	}
 	if prepared.statement.requiresCatalogSource() {
 		t.Fatal("single physical CTE selected heap catalog materialization")
@@ -211,8 +211,8 @@ func TestSinglePhysicalCTEPreservesDurableExactIndex(t *testing.T) {
 			SELECT id FROM docs WHERE id = ?
 		)
 		SELECT id FROM selected`)
-	if got := materialized.statement.query.Collection(); got != "docs" {
-		t.Fatalf("materialized CTE physical collection = %q, want docs", got)
+	if got := materialized.statement.query.Table(); got != "docs" {
+		t.Fatalf("materialized CTE physical table = %q, want docs", got)
 	}
 	if materialized.statement.requiresCatalogSource() {
 		t.Fatal("materialized single-source CTE selected heap catalog materialization")
@@ -357,8 +357,8 @@ func TestSinglePhysicalDerivedDependencyKeepsDirectSource(t *testing.T) {
 	if prepared.RequiresCatalog() {
 		t.Fatal("single-source derived statement unnecessarily requires a catalog")
 	}
-	if got := prepared.Collection(); got != "docs" {
-		t.Fatalf("derived physical driving collection = %q, want docs", got)
+	if got := prepared.Table(); got != "docs" {
+		t.Fatalf("derived physical driving table = %q, want docs", got)
 	}
 	if got := len(statement.dependencies); got != 1 {
 		t.Fatalf("derived physical dependency count = %d, want 1", got)
@@ -427,8 +427,8 @@ func TestUnusedPhysicalCTEsHaveNoExecutableDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Release()
-	if got := prepared.Collection(); got != "" {
-		t.Fatalf("unused CTE driving collection = %q, want empty", got)
+	if got := prepared.Table(); got != "" {
+		t.Fatalf("unused CTE driving table = %q, want empty", got)
 	}
 	if prepared.RequiresCatalog() {
 		t.Fatal("unused physical CTE definitions require a catalog")

@@ -28,21 +28,21 @@ const (
 	primaryOverflowPageOverhead = storeio.PageHeaderSize +
 		storeio.PageTrailerSize + storeio.OverflowPagePayloadHeaderSize
 	// maxRetainedOverflowCompressScratch caps the reusable LZ4 compression arena
-	// held on Collection so multi-megabyte outlier documents allocate transiently
+	// held on Table so multi-megabyte outlier documents allocate transiently
 	// rather than permanently pinning large slabs.
 	maxRetainedOverflowCompressScratch = (1 << 20) + (64 << 10)
 )
 
 // primaryOverflowValueIsInline reports whether a value of this length fits the
-// collection's inline leaf budget and so never takes the overflow path.
-func (c *Collection) primaryOverflowValueIsInline(length int) bool {
+// table's inline leaf budget and so never takes the overflow path.
+func (c *Table) primaryOverflowValueIsInline(length int) bool {
 	return length <= c.options.InlineValueBytes
 }
 
 // primaryOverflowPageCount reports how many overflow extents a value of the
-// given length occupies at this collection's geometry. It is the chain-length
+// given length occupies at this table's geometry. It is the chain-length
 // bound the resolver and retirement walkers cap against.
-func (c *Collection) primaryOverflowPageCount(length int) int {
+func (c *Table) primaryOverflowPageCount(length int) int {
 	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
 	if perPage <= 0 || length <= 0 {
 		return 0
@@ -52,7 +52,7 @@ func (c *Collection) primaryOverflowPageCount(length int) int {
 
 // primaryOverflowExtentGeometry returns the uncompressed value bytes and
 // worst-case rounded extent length for the next page of an overflow chain.
-func (c *Collection) primaryOverflowExtentGeometry(remaining int) (
+func (c *Table) primaryOverflowExtentGeometry(remaining int) (
 	piece int, extent uint32, ok bool,
 ) {
 	quantum := uint64(c.options.PageSize)
@@ -75,7 +75,7 @@ func (c *Collection) primaryOverflowExtentGeometry(remaining int) (
 
 // primaryOverflowPieceExtent returns the exact quantum-aligned extent size for
 // piece after applying storeio's transparent LZ4 savings gate.
-func (c *Collection) primaryOverflowPieceExtent(piece []byte) (uint32, bool) {
+func (c *Table) primaryOverflowPieceExtent(piece []byte) (uint32, bool) {
 	quantum := uint32(c.options.PageSize)
 	maximum := uint32(c.options.MaxPageSize)
 	if len(piece) == 0 || quantum == 0 || maximum < primaryOverflowPageOverhead {
@@ -92,7 +92,7 @@ func (c *Collection) primaryOverflowPieceExtent(piece []byte) (uint32, bool) {
 // into c.overflowPreparedScratch (backed lazily by c.overflowCompressScratch)
 // and records each piece's uncompressed start offset in c.overflowOffsetScratch.
 // Warm calls up to maxRetainedOverflowCompressScratch perform zero allocations.
-func (c *Collection) preparePrimaryOverflowPieces(value []byte) (totalBytes uint64, err error) {
+func (c *Table) preparePrimaryOverflowPieces(value []byte) (totalBytes uint64, err error) {
 	quantum := uint32(c.options.PageSize)
 	maxExtent := uint32(c.options.MaxPageSize)
 	perPage := int(maxExtent) - primaryOverflowPageOverhead
@@ -160,7 +160,7 @@ func (c *Collection) preparePrimaryOverflowPieces(value []byte) (totalBytes uint
 // physical and logical identity without touching the cache. Batch publication
 // uses this read-only pass to prove FileEnd/NextLogicalID and dirty-capacity
 // bounds for every chain before the first frame is admitted.
-func (c *Collection) planBufferedPrimaryOverflowChain(
+func (c *Table) planBufferedPrimaryOverflowChain(
 	value []byte, generation, baseOffset, baseLogicalID uint64,
 ) (head storeio.PageRef, totalBytes uint64, pages int, err error) {
 	head, totalBytes, _, pages, err = c.planBufferedPrimaryOverflowChainWithDirty(
@@ -169,7 +169,7 @@ func (c *Collection) planBufferedPrimaryOverflowChain(
 	return head, totalBytes, pages, err
 }
 
-func (c *Collection) planBufferedPrimaryOverflowChainWithDirty(
+func (c *Table) planBufferedPrimaryOverflowChainWithDirty(
 	value []byte, generation, baseOffset, baseLogicalID uint64,
 	accountDirty bool,
 ) (head storeio.PageRef, totalBytes, dirtyBytes uint64, pages int, err error) {
@@ -233,7 +233,7 @@ const maxRetainedBatchOverflowArena = 16 << 20
 
 // resetBatchOverflowPrepared empties the batch's prepared overflow pieces and
 // sizes the arena for arenaBytes of worst-case compressed output.
-func (c *Collection) resetBatchOverflowPrepared(arenaBytes int) {
+func (c *Table) resetBatchOverflowPrepared(arenaBytes int) {
 	c.batchOverflowPieces = c.batchOverflowPieces[:0]
 	c.batchOverflowOffsets = c.batchOverflowOffsets[:0]
 	c.batchOverflowChains = c.batchOverflowChains[:0]
@@ -248,7 +248,7 @@ func (c *Collection) resetBatchOverflowPrepared(arenaBytes int) {
 
 // primaryOverflowCompressBound returns the arena bytes that compressing every
 // piece of an n-byte out-of-line value can need.
-func (c *Collection) primaryOverflowCompressBound(n int) (int, bool) {
+func (c *Table) primaryOverflowCompressBound(n int) (int, bool) {
 	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
 	if perPage <= 0 || n <= 0 {
 		return 0, false
@@ -270,7 +270,7 @@ func (c *Collection) primaryOverflowCompressBound(n int) (int, bool) {
 // for a batch value: it assigns the chain the same identities and extents, and
 // keeps each compressed piece in the batch arena so admitPrimaryBatchOverflow
 // encodes it without compressing the value a second time.
-func (c *Collection) planPreparedPrimaryOverflowChain(
+func (c *Table) planPreparedPrimaryOverflowChain(
 	value []byte, generation, baseOffset, baseLogicalID uint64,
 ) (head storeio.PageRef, totalBytes, dirtyBytes uint64, pages int, err error) {
 	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
@@ -341,7 +341,7 @@ func (c *Collection) planPreparedPrimaryOverflowChain(
 // were fixed by planBufferedPrimaryOverflowChain. admitted is updated after
 // each successful frame, so a later failure can discard the exact staged prefix
 // without leaking dirty cache capacity.
-func (c *Collection) admitBufferedPrimaryOverflowChain(
+func (c *Table) admitBufferedPrimaryOverflowChain(
 	value []byte, generation uint64, head storeio.PageRef,
 	fileEnd, nextLogicalID uint64, admitted *[]storeio.PageRef,
 ) error {
@@ -364,7 +364,7 @@ func (c *Collection) admitBufferedPrimaryOverflowChain(
 // were already compressed: prepared[i] is the stored form of the piece starting
 // at uncompressed offset offsets[i] of value, and totalBytes is the sum of
 // their extents. The pieces must describe exactly the chain planned at head.
-func (c *Collection) admitPreparedPrimaryOverflowChain(
+func (c *Table) admitPreparedPrimaryOverflowChain(
 	value []byte, generation uint64, head storeio.PageRef,
 	fileEnd, nextLogicalID uint64, admitted *[]storeio.PageRef,
 	totalBytes uint64, prepared []storeio.OverflowPreparedPiece, offsets []int,
@@ -439,19 +439,19 @@ func (c *Collection) admitPreparedPrimaryOverflowChain(
 // freshly minted LogicalID is strictly less than its successor's, which is
 // exactly the forward-link rule the overflow codec enforces
 // (Next.LogicalID > header.LogicalID).
-func (c *Collection) stagePrimaryOverflowChain(
+func (c *Table) stagePrimaryOverflowChain(
 	tx *storeio.WriteTransaction, value []byte, generation uint64,
 ) (storeio.PageRef, error) {
 	return c.stagePrimaryOverflowChainWithPlacement(tx, value, generation, false)
 }
 
-func (c *Collection) stagePrimaryOverflowChainLow(
+func (c *Table) stagePrimaryOverflowChainLow(
 	tx *storeio.WriteTransaction, value []byte, generation uint64,
 ) (storeio.PageRef, error) {
 	return c.stagePrimaryOverflowChainWithPlacement(tx, value, generation, true)
 }
 
-func (c *Collection) stagePrimaryOverflowChainWithPlacement(
+func (c *Table) stagePrimaryOverflowChainWithPlacement(
 	tx *storeio.WriteTransaction, value []byte, generation uint64, lowEnd bool,
 ) (storeio.PageRef, error) {
 	if _, err := c.preparePrimaryOverflowPieces(value); err != nil {
@@ -471,7 +471,7 @@ func (c *Collection) stagePrimaryOverflowChainWithPlacement(
 // byte for byte the one stagePrimaryOverflowChain mints from the resolved
 // value. The walk proves the chain contiguous and complete as the resolver
 // does.
-func (c *Collection) restagePrimaryOverflowChain(
+func (c *Table) restagePrimaryOverflowChain(
 	tx *storeio.WriteTransaction, head storeio.PageRef,
 	bounds storeio.CommonPrimaryLeafBounds, generation uint64,
 ) (storeio.PageRef, error) {
@@ -535,7 +535,7 @@ func (c *Collection) restagePrimaryOverflowChain(
 // stagePreparedPrimaryOverflowChain allocates the chain that
 // c.overflowPreparedScratch and c.overflowOffsetScratch describe for a value of
 // total bytes from tx and encodes every piece into its extent.
-func (c *Collection) stagePreparedPrimaryOverflowChain(
+func (c *Table) stagePreparedPrimaryOverflowChain(
 	tx *storeio.WriteTransaction, total, generation uint64, lowEnd bool,
 ) (storeio.PageRef, error) {
 	quantum := uint32(c.options.PageSize)
@@ -596,7 +596,7 @@ func (c *Collection) stagePreparedPrimaryOverflowChain(
 // every forward reference is derived before the next page is allocated and
 // checked when that allocation arrives. This keeps staging memory to one page
 // without adding interface allocations to the foreground transaction path.
-func (c *Collection) stagePrimaryOverflowChainToSink(
+func (c *Table) stagePrimaryOverflowChainToSink(
 	sink storeio.PrimaryGraphBuildSink, value []byte, generation uint64,
 ) (storeio.PageRef, error) {
 	quantum := uint32(c.options.PageSize)
@@ -669,7 +669,7 @@ func (c *Collection) stagePrimaryOverflowChainToSink(
 // mintBufferedPrimaryOverflowChain stores value out of line as a forward-linked
 // chain of PageOverflow extents admitted as VOLATILE, memory-only buffered-dirty
 // frames — the deferred-canonical lane writes no device bytes at Put. It lays the
-// chain out starting at baseOffset (a quantum-aligned offset in the collection's
+// chain out starting at baseOffset (a quantum-aligned offset in the table's
 // volatile file region) with fresh logical IDs from baseLogicalID, exactly as a
 // write transaction would allocate them, so the returned head embeds in the leaf
 // and every forward link validates once the caller advances the visible FileEnd
@@ -678,7 +678,7 @@ func (c *Collection) stagePrimaryOverflowChainToSink(
 // it and advances FileEnd), and the extent count (so the caller advances
 // NextLogicalID). Extents ascend in both offset and logical ID, which is exactly
 // the forward-link rule the overflow codec enforces (Next.LogicalID > header's).
-func (c *Collection) mintBufferedPrimaryOverflowChain(
+func (c *Table) mintBufferedPrimaryOverflowChain(
 	value []byte, generation uint64,
 	baseOffset, baseLogicalID uint64,
 ) (head storeio.PageRef, totalBytes uint64, pages int, err error) {
@@ -754,7 +754,7 @@ func (c *Collection) mintBufferedPrimaryOverflowChain(
 // walk additionally proves the pieces are contiguous (each Offset equals the
 // running length) and sum to a single agreed Total, so a grafted or reordered
 // chain fails closed rather than yielding a silently wrong value.
-func (c *Collection) appendPrimaryOverflowValue(
+func (c *Table) appendPrimaryOverflowValue(
 	dst []byte, first storeio.PageRef, bounds storeio.CommonPrimaryLeafBounds,
 ) ([]byte, error) {
 	resolved, _, err := c.appendPrimaryOverflowValueWithReserve(
@@ -772,7 +772,7 @@ func (c *Collection) appendPrimaryOverflowValue(
 // unsupported projected attempt rather than a storage corruption error. A
 // non-nil admission receives the declared total at the same point; a refusal
 // returns ErrReadNotAdmitted before any extent byte is appended.
-func (c *Collection) appendPrimaryOverflowValueWithReserve(
+func (c *Table) appendPrimaryOverflowValueWithReserve(
 	dst []byte, first storeio.PageRef, bounds storeio.CommonPrimaryLeafBounds,
 	reserve func(required int) ([]byte, error),
 	admission ReadAdmission,
@@ -862,7 +862,7 @@ func (c *Collection) appendPrimaryOverflowValueWithReserve(
 // rooted at first to dst, so a value replaced or deleted by a mutation can retire
 // its old out-of-line pages through the ordinary retirement accounting. The walk
 // trusts the same per-page codec validation as the resolver.
-func (c *Collection) collectPrimaryOverflowExtents(
+func (c *Table) collectPrimaryOverflowExtents(
 	dst []storeio.PageRef, first storeio.PageRef,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) ([]storeio.PageRef, error) {

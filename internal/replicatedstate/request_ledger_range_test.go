@@ -38,7 +38,7 @@ func TestRequestLedgerRangeHalfOpenAuthority(t *testing.T) {
 
 func TestRequestLedgerRangeAndSemanticsBindApplyContract(t *testing.T) {
 	manifest := sha256.Sum256([]byte("ledger relation manifest"))
-	relations := []relationCollection{{id: 1}}
+	relations := []relationTable{{id: 1}}
 	base := RequestLedgerRange{Start: requestledger.LedgerHome{0x20},
 		End: requestledger.LedgerHome{0x40}, Identity: requestledger.Digest{1}}
 	digest, err := bundleApplyContractDigest(
@@ -80,8 +80,8 @@ func TestRequestLedgerRangeValidationFailsClosed(t *testing.T) {
 		RequestLedgerRange:               RequestLedgerRange{Identity: requestledger.Digest{1}},
 	}
 	// Txn limits are checked before the ledger fields. Give this narrow test a
-	// minimally valid cross-collection budget.
-	base.TxnLimits.MaxCollections = 2
+	// minimally valid cross-table budget.
+	base.TxnLimits.MaxTables = 2
 	base.TxnLimits.MaxDocuments = 4
 	base.TxnLimits.MaxBytes = 1
 	if err := base.validate(); err != nil {

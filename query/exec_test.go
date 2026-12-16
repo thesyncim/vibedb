@@ -9,7 +9,7 @@ import (
 )
 
 // TestZeroSourceRejected pins the discriminated union's invalid zero state: a
-// Source that was declared but never constructed names no collection, and must
+// Source that was declared but never constructed names no table, and must
 // fail rather than report an empty result from an empty Segment.
 func TestZeroSourceRejected(t *testing.T) {
 	q := Select(Count())

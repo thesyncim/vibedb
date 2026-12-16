@@ -162,7 +162,7 @@ func (p *PrimaryGraphLeafWindowPlanner) Stage(
 
 // stagePrimaryTabletWindow folds at most one format tablet of leaf witnesses.
 // Its allocations are bounded by TabletLocalIdentityLocalCount and the fixed
-// sixteen anchor pages, independent of collection cardinality.
+// sixteen anchor pages, independent of table cardinality.
 func stagePrimaryTabletWindow(
 	sink PrimaryGraphBuildSink,
 	tabletID uint32,
@@ -581,7 +581,7 @@ func (f *PrimaryGraphCatalogFolder) AddTablet(child primaryCatalogChild) error {
 	return nil
 }
 
-// AddTabletRef is the collection-level reconciliation entry point. A caller
+// AddTabletRef is the table-level reconciliation entry point. A caller
 // may replace one tablet repeatedly in its persistent migration vector, then
 // feed only the final witnessed refs into this folder at cutover.
 func (f *PrimaryGraphCatalogFolder) AddTabletRef(

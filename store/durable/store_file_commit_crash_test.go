@@ -9,7 +9,7 @@ import (
 
 // Batched-commit retirement ordering and file-growth coverage.
 
-// commitCrashOptions configures a collection whose ordinary commits touch every
+// commitCrashOptions configures a table whose ordinary commits touch every
 // page kind the single-document and batched write paths can produce.
 //
 // InlineValueBytes is sized to keep this sweep's documents in the primary
@@ -28,7 +28,7 @@ func commitCrashOptions(batchDocuments int) Options {
 	}
 	options.InlineValueBytes = 32 << 10
 	// The ordered primary does not yet support a transactional batch on an
-	// indexed collection, and these retirement/growth assertions do not depend on
+	// indexed table, and these retirement/growth assertions do not depend on
 	// an index, so none is configured.
 	return options
 }
@@ -39,7 +39,7 @@ func commitCrashDocument(round, key int, padding int) []byte {
 		strings.Repeat("x", padding))
 }
 
-func TestCollectionUpdateWritesItsRetirementsInTheSameCommit(t *testing.T) {
+func TestTableUpdateWritesItsRetirementsInTheSameCommit(t *testing.T) {
 	options := commitCrashOptions(64)
 	file, err := os.CreateTemp(t.TempDir(), "batch-retire-*")
 	if err != nil {
@@ -90,14 +90,14 @@ func TestCollectionUpdateWritesItsRetirementsInTheSameCommit(t *testing.T) {
 // becomes reusable again a couple of commits later — so the two files come out
 // byte-identical in length. Measured: 561152 both ways with the ordering
 // correct, 602112 against 561152 with it wrong.
-func TestCollectionUpdateSurvivesRestartsWithoutGrowingTheFile(t *testing.T) {
+func TestTableUpdateSurvivesRestartsWithoutGrowingTheFile(t *testing.T) {
 	const (
 		keys     = 32
 		rounds   = 6
 		sessions = 6
 	)
 	options := commitCrashOptions(64)
-	write := func(collection *Collection, session int) {
+	write := func(collection *Table, session int) {
 		t.Helper()
 		for round := range rounds {
 			if err := collection.Update(func(b *WriteBatch) error {
@@ -124,7 +124,7 @@ func TestCollectionUpdateSurvivesRestartsWithoutGrowingTheFile(t *testing.T) {
 		}
 	}
 
-	single, singleFile := openBatchCollection(t, options)
+	single, singleFile := openBatchTable(t, options)
 	for session := range sessions {
 		write(single, session)
 		// Checkpoint on the same per-session cadence the multi-session store uses

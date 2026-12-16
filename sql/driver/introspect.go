@@ -142,6 +142,9 @@ func (s *Session) Views(ctx context.Context) ([]ViewInfo, error) {
 	if err := s.live(); err != nil {
 		return nil, err
 	}
+	if s.conn.db == nil {
+		return catalogViewInfos(s.conn.temps.views), nil
+	}
 	d := s.conn.db
 	if err := rlockContext(ctx, &d.mu); err != nil {
 		return nil, err
@@ -153,8 +156,12 @@ func (s *Session) Views(ctx context.Context) ([]ViewInfo, error) {
 	if s.conn.tx != nil && s.conn.tx.ddl != nil {
 		return s.conn.tx.shadowViewsInfoLocked(), nil
 	}
-	out := make([]ViewInfo, 0, len(d.catalog.Views))
-	for name, meta := range d.catalog.Views {
+	return catalogViewInfos(d.catalog.Views), nil
+}
+
+func catalogViewInfos(views map[string]*viewMeta) []ViewInfo {
+	out := make([]ViewInfo, 0, len(views))
+	for name, meta := range views {
 		info := ViewInfo{
 			Name:    name,
 			Query:   meta.Query,
@@ -166,7 +173,7 @@ func (s *Session) Views(ctx context.Context) ([]ViewInfo, error) {
 	slices.SortFunc(out, func(a, b ViewInfo) int {
 		return strings.Compare(a.Name, b.Name)
 	})
-	return out, nil
+	return out
 }
 
 func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {

@@ -101,7 +101,7 @@ func (m *replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vi
 	w = appendReplicatedLimits(w, meta.CaptureLimits)
 	w = w.RawUnchecked(`,"max_sessions":`).Uint(meta.MaxSessions)
 	w = w.RawUnchecked(`,"retry_window":`).Uint(uint64(meta.RetryWindow))
-	w = w.RawUnchecked(`,"txn_max_collections":`).Int(int64(meta.TxnMaxCollections))
+	w = w.RawUnchecked(`,"txn_max_collections":`).Int(int64(meta.TxnMaxTables))
 	w = w.RawUnchecked(`,"txn_max_documents":`).Int(int64(meta.TxnMaxDocuments))
 	w = w.RawUnchecked(`,"txn_max_bytes":`).Int(meta.TxnMaxBytes)
 	w = w.RawUnchecked(`,"request_ledger_capacity_bytes":`).Uint(
@@ -294,7 +294,7 @@ func decodeReplicatedApplyMetaVibe(
 				return err
 			}
 		case 9:
-			if err := c.Int(&decoded.TxnMaxCollections); err != nil {
+			if err := c.Int(&decoded.TxnMaxTables); err != nil {
 				return err
 			}
 		case 10:
@@ -367,7 +367,7 @@ func decodeReplicatedApplyMetaVibe(
 		(decoded.SystemLimits.MaxBatchDocuments > decoded.TxnMaxDocuments ||
 			decoded.SystemLimits != replicatedApplySystemLimitsForLedger(decoded.RetryWindow,
 				decoded.RequestLedgerRangeIdentity != ([sha256.Size]byte{}), decoded.SystemLimits.MaxBatchDocuments)) {
-		return fmt.Errorf("%w: system collection limits", ErrReplicatedApplyMismatch)
+		return fmt.Errorf("%w: system table limits", ErrReplicatedApplyMismatch)
 	}
 	if err := validateReplicatedApplySidecarsForLimits(decoded.Sidecars, decoded.SystemLimits); err != nil {
 		return err

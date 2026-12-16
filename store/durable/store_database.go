@@ -10,58 +10,58 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
-// Multi-collection durable reads.
+// Multi-table durable reads.
 //
-// A durable Collection publishes each new state through one atomic pointer
-// guarded by snapshotGate, and Collection.Snapshot takes that gate's read side
+// A durable Table publishes each new state through one atomic pointer
+// guarded by snapshotGate, and Table.Snapshot takes that gate's read side
 // for exactly as long as it needs to load the state pointer and acquire a
 // generation lease against it. Taking two such snapshots one after another does
-// not compose into a view of the database: a commit on the second collection
+// not compose into a view of the database: a commit on the second table
 // can land between the two acquisitions, and the result is a pair of
 // generations that never coexisted. A join across them would resolve
 // references against a state its own driving side never saw.
 //
 // Database.Snapshot closes that window the way store.Database.Snapshot does,
 // with the one substitution the durable backend requires. The heap takes every
-// collection's writer mutex; here the exclusion needed is against publication
+// table's writer mutex; here the exclusion needed is against publication
 // rather than against mutation in general, and publication is exactly what
 // snapshotGate's write side already fences. So the durable analogue takes every
-// collection's snapshotGate read side, in a process-global handle order, and
-// acquires one lease per collection while the whole set is held. The handle
-// order remains stable even when separate catalogs give the same collections
+// table's snapshotGate read side, in a process-global handle order, and
+// acquires one lease per table while the whole set is held. The handle
+// order remains stable even when separate catalogs give the same tables
 // different names.
 //
 // Read-locking rather than write-locking is not a weakening. A generation lease
 // is what makes a snapshot durable-valid — it pins the extents the reclaimer
 // may reuse — and the gate's write side is held across the instant a commit
-// swaps the state pointer, so no collection can be between deciding its next
+// swaps the state pointer, so no table can be between deciding its next
 // state and publishing it while any state here is loaded. Concurrent readers
 // are not excluded from each other, which is right: two snapshots of the same
 // database are both consistent cuts and neither invalidates the other.
 //
 // The acquisition order is a total order over a set the catalog lock is holding
-// still. Snapshot and multi-collection publication paths follow stable orders,
+// still. Snapshot and multi-table publication paths follow stable orders,
 // preventing the wait cycle that unordered acquisition of several RWMutex
 // gates could otherwise create.
 //
 // The cost lands entirely on the reader, exactly as on the heap side. Nothing
 // is added to the write path: no shared gate to acquire per mutation, no atomic
-// beyond the ones a commit already performs, and single-collection
-// Collection.Snapshot is untouched.
+// beyond the ones a commit already performs, and single-table
+// Table.Snapshot is untouched.
 
 var (
-	// ErrCollectionName reports an empty, invalid UTF-8, or overlong collection
+	// ErrTableName reports an empty, invalid UTF-8, or overlong table
 	// name. Valid logical names are encoded rather than treated as path elements.
-	ErrCollectionName = errors.New("vibedb: invalid durable collection name")
-	// ErrCollectionExists reports duplicate collection creation.
-	ErrCollectionExists = errors.New("vibedb: durable collection already exists")
+	ErrTableName = errors.New("vibedb: invalid durable table name")
+	// ErrTableExists reports duplicate table creation.
+	ErrTableExists = errors.New("vibedb: durable table already exists")
 	// ErrDatabaseClosed reports use of a closed Database.
 	ErrDatabaseClosed = errors.New("vibedb: durable database is closed")
-	// ErrUnsupportedDatabaseLayout reports a recognizable collection filename
+	// ErrUnsupportedDatabaseLayout reports a recognizable table filename
 	// that is not the current reversible encoding. The project is unreleased:
 	// recreate the database instead of relying on a compatibility migration.
 	ErrUnsupportedDatabaseLayout = errors.New(
@@ -70,44 +70,44 @@ var (
 )
 
 const (
-	collectionFilePrefix = collectionname.FilePrefix
-	collectionFileSuffix = collectionname.PrimarySuffix
-	// MaxCollectionNameBytes is the UTF-8 byte limit for a logical collection
+	collectionFilePrefix = tablename.FilePrefix
+	collectionFileSuffix = tablename.PrimarySuffix
+	// MaxTableNameBytes is the UTF-8 byte limit for a logical table
 	// name. The encoded primary plus its .rjournal suffix fits a portable
 	// 255-byte filename component at this exact bound.
-	MaxCollectionNameBytes = collectionname.MaxNameBytes
+	MaxTableNameBytes = tablename.MaxNameBytes
 )
 
-// A Database is a catalog of durable collections that share one directory,
-// with a consistent multi-collection snapshot.
+// A Database is a catalog of durable tables that share one directory,
+// with a consistent multi-table snapshot.
 //
-// Layout is one file per collection. Logical names are encoded as "c-" plus
+// Layout is one file per table. Logical names are encoded as "c-" plus
 // lowercase hexadecimal UTF-8 bytes plus ".vjc"; "orders", for example, is
 // "c-6f7264657273.vjc". Its journal appends ".rjournal". This reversible,
 // case-insensitive-safe mapping avoids separators, reserved devices, Unicode
 // normalization, and trailing-dot/space aliases on every supported filesystem.
 // The one-file choice is deliberate and its reasoning belongs here, because
-// the alternative — several collections sharing one file — is the one a reader
+// the alternative — several tables sharing one file — is the one a reader
 // will wonder about.
 //
-// A collection's file is a complete, self-describing store: two superblocks, a
+// A table's file is a complete, self-describing store: two superblocks, a
 // double state root, its own generation stream, its own free set, and its own
 // lease table. Every one of those is per-file by construction. Sharing a file
 // would mean a catalog root above the state roots, a generation counter whose
-// order is meaningful across collections, a free set arbitrating extents
+// order is meaningful across tables, a free set arbitrating extents
 // between independent writers, and a commit protocol that fsyncs one device
 // image on behalf of several. That is a different storage engine, not a catalog
-// over this one. One file per collection leaves every collection's root,
+// over this one. One file per table leaves every table's root,
 // generation, lease, and recovery machinery exactly as it is, and reduces the
 // catalog to what a catalog should be: a name-to-handle map plus the lock
-// discipline that makes a cross-collection cut well defined.
+// discipline that makes a cross-table cut well defined.
 //
-// Cross-collection atomicity rides a sibling sidecar, not a shared primary
-// file. Database.Update (and the caller-owned UpdateCollections primitive)
+// Cross-table atomicity rides a sibling sidecar, not a shared primary
+// file. Database.Update (and the caller-owned UpdateTables primitive)
 // prepares one conditional journal record per dirty target, then appends
 // and syncs a single decision record in txn.vtm — that sync is the sole
 // atomic commit point — before publishing under every snapshotGate held at
-// once. Read cuts never observe a torn multi-collection commit. Standalone
+// once. Read cuts never observe a torn multi-table commit. Standalone
 // [Open] of a target that still holds an uncovered conditional fails
 // closed; open the database directory instead. The one-file layout's cost
 // remains: N open descriptors and N writer locks, and a K-target commit
@@ -145,21 +145,21 @@ type Database struct {
 	closeErr    error
 	collections map[string]*databaseEntry
 
-	// order is the collection set in name order. snapshotOrder contains the
+	// order is the table set in name order. snapshotOrder contains the
 	// same handles in their process-global gate order. Both are rebuilt on
 	// catalog mutation so SnapshotInto remains allocation-free while results
 	// and catalog iteration stay name ordered.
 	order         []*databaseEntry
-	snapshotOrder []*Collection
+	snapshotOrder []*Table
 }
 
-// A databaseEntry is one cataloged collection plus the file the Database opened
-// for it. The file is kept because a Collection deliberately does not own its
+// A databaseEntry is one cataloged table plus the file the Database opened
+// for it. The file is kept because a Table deliberately does not own its
 // caller's *os.File lifetime, so something above it must.
 type databaseEntry struct {
 	name       string
 	filename   string
-	collection *Collection
+	collection *Table
 	file       *os.File
 	// state tracks the entry's monotonic close/drop lifecycle so a failed Drop
 	// remains retryable by name without violating primary-before-journal order.
@@ -175,17 +175,17 @@ func (e *databaseEntry) isCloseDone() bool {
 	return e.state == entryClosed || e.state >= entryDeletingClosed
 }
 
-// DatabaseOptions configure a Database itself, as opposed to the collections in
+// DatabaseOptions configure a Database itself, as opposed to the tables in
 // it. Its zero value is usable.
 type DatabaseOptions struct {
-	// Options is the per-collection configuration applied to every collection
-	// OpenDatabase discovers on disk. Collections created through
-	// CreateCollection take their own. Durable geometry and schema presence are
+	// Options is the per-table configuration applied to every table
+	// OpenDatabase discovers on disk. Tables created through
+	// CreateTable take their own. Durable geometry and schema presence are
 	// frozen into each file and validated by Open. The index catalog is
 	// rehydrated from the file; a non-nil Options.Indexes additionally asserts
 	// its exact current value.
 	Options Options
-	// FileMode is the permission bits a newly created collection file gets.
+	// FileMode is the permission bits a newly created table file gets.
 	// Zero means 0o600: a database is a private store by default.
 	FileMode os.FileMode
 	// DirMode is the permission bits a newly created database directory gets.
@@ -194,24 +194,24 @@ type DatabaseOptions struct {
 }
 
 // OpenDatabase opens dir as a database, creating the directory if it does not
-// exist, and opens every collection file already in it under options.Options.
+// exist, and opens every table file already in it under options.Options.
 //
-// Recovery is per collection and bounded exactly as [Open]'s is: no key,
-// document or posting leaf is scanned. A directory holding K collections
+// Recovery is per table and bounded exactly as [Open]'s is: no key,
+// document or posting leaf is scanned. A directory holding K tables
 // costs K bounded recoveries and K open descriptors. When txn.vtm is present,
-// OpenDatabase loads the decision log first, opens every collection with a
+// OpenDatabase loads the decision log first, opens every table with a
 // target-binding resolver (so committed conditionals roll forward and
 // undecided ones are presumed abort and consumed), then reconciles
-// target presence and log-removal legality. Collection opens complete
+// target presence and log-removal legality. Table opens complete
 // before the attached TxnLog accepts its first commit.
 //
 // Relative dir values are resolved once at entry, so a later process-wide
-// working-directory change cannot retarget CreateCollection, DropCollection,
-// or recovery-journal I/O. Every collection in the directory must accept
+// working-directory change cannot retarget CreateTable, DropTable,
+// or recovery-journal I/O. Every table in the directory must accept
 // options.Options. Durable
-// collections validate frozen geometry and schema presence against those
+// tables validate frozen geometry and schema presence against those
 // options. Index catalogs may differ when Options.Indexes is nil; a non-nil
-// slice asserts the same catalog for every collection.
+// slice asserts the same catalog for every table.
 func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("vibedb: durable database requires a directory")
@@ -249,7 +249,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		return nil, err
 	}
 	// Freeze relative paths and existing directory symlink components before
-	// retaining any primary name. Collection.Open derives its journal from the
+	// retaining any primary name. Table.Open derives its journal from the
 	// descriptor name, so every owned descriptor must carry the same stable,
 	// absolute namespace for the lifetime of the database.
 	dir, err = filepath.EvalSymlinks(dir)
@@ -304,13 +304,13 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		dir: dir, fileMode: fileMode,
 		collections: make(map[string]*databaseEntry),
 	}
-	opened := make([]*Collection, 0, len(items))
+	opened := make([]*Table, 0, len(items))
 	for _, item := range items {
 		base := item.Name()
 		if isTxnMarkerFilename(base) {
 			continue
 		}
-		name, encoded := collectionname.Decode(base)
+		name, encoded := tablename.Decode(base)
 		if !encoded {
 			if strings.HasSuffix(base, collectionFileSuffix) {
 				return nil, abortDatabaseOpen(d, txnRecovery, fmt.Errorf(
@@ -323,7 +323,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		file, openErr := openCatalogPrimary(root, base)
 		if openErr != nil {
 			return nil, abortDatabaseOpen(d, txnRecovery, fmt.Errorf(
-				"vibedb: durable collection %q: %w", name, openErr,
+				"vibedb: durable table %q: %w", name, openErr,
 			))
 		}
 		cfg := collectionOpenConfig{checkpointGroupNamespaceHeld: true}
@@ -333,11 +333,11 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		} else {
 			cfg.decisions = txnRecovery.decisions
 		}
-		collection, openErr := openCollection(file, options.Options, cfg)
+		collection, openErr := openTable(file, options.Options, cfg)
 		if openErr != nil {
 			_ = file.Close()
 			return nil, abortDatabaseOpen(d, txnRecovery, fmt.Errorf(
-				"vibedb: durable collection %q: %w", name, openErr,
+				"vibedb: durable table %q: %w", name, openErr,
 			))
 		}
 		collection.setTinSidecarPath(tinSidecarPath(filepath.Join(d.dir, base)))
@@ -363,7 +363,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		return nil, abortDatabaseOpen(d, txnRecovery, err)
 	}
 	// Attach only when txn.vtm still exists after reconciliation. Lazy mint on
-	// the first Database.Update stands otherwise. Collection opens (and their
+	// the first Database.Update stands otherwise. Table opens (and their
 	// stray consumption) completed above before any commit can run.
 	if !txnRecovery.absent && txnRecovery.log != nil && txnRecovery.log.marker != nil {
 		attachDatabaseTxnLog(d, txnRecovery.log)
@@ -375,7 +375,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 }
 
 // abortDatabaseOpen releases construction-owned resources without invoking
-// Collection.Close. A deferred-open collection may still hold unreplayed
+// Table.Close. A deferred-open table may still hold unreplayed
 // journal evidence; the public close path is allowed to checkpoint and recycle
 // that evidence and therefore must never run before catalog recovery succeeds.
 func abortDatabaseOpen(
@@ -415,23 +415,23 @@ func abortDatabaseOpen(
 func validateDatabaseLayout(root *os.Root, items []fs.DirEntry) error {
 	for _, item := range items {
 		base := item.Name()
-		if collectionname.PrimaryCaseAlias(base) ||
-			collectionname.JournalCaseAlias(base) {
+		if tablename.PrimaryCaseAlias(base) ||
+			tablename.JournalCaseAlias(base) {
 			return fmt.Errorf(
 				"%w: non-canonical case alias %q",
 				ErrUnsupportedDatabaseLayout, base,
 			)
 		}
 		if isTxnMarkerFilename(base) {
-			// txn.vtm is a reserved sidecar, never a decodable collection
+			// txn.vtm is a reserved sidecar, never a decodable table
 			// filename (no c- prefix). Require a regular non-symlink file.
 			if err := validateTxnMarkerLayout(root, base); err != nil {
 				return err
 			}
 			continue
 		}
-		_, primary := collectionname.Decode(base)
-		_, journal := collectionname.DecodeJournal(base)
+		_, primary := tablename.Decode(base)
+		_, journal := tablename.DecodeJournal(base)
 		if !primary && !journal {
 			if strings.HasSuffix(strings.ToLower(base), collectionFileSuffix) {
 				return fmt.Errorf(
@@ -455,7 +455,7 @@ func validateDatabaseLayout(root *os.Root, items []fs.DirEntry) error {
 	return nil
 }
 
-// openCatalogPrimary opens one already-discovered collection relative to the
+// openCatalogPrimary opens one already-discovered table relative to the
 // directory descriptor held by root. Root confines every symlink traversal to
 // the database directory; the two Lstat checks additionally make symbolic
 // links and non-regular files invalid catalog entries rather than aliases for
@@ -468,7 +468,7 @@ func openCatalogPrimary(root *os.Root, base string) (*os.File, error) {
 	}
 	if !before.Mode().IsRegular() {
 		return nil, fmt.Errorf(
-			"%w: canonical collection %q is not a regular non-symlink file",
+			"%w: canonical table %q is not a regular non-symlink file",
 			ErrUnsupportedDatabaseLayout, base,
 		)
 	}
@@ -489,27 +489,27 @@ func openCatalogPrimary(root *os.Root, base string) (*os.File, error) {
 			return nil, pathErr
 		}
 		return nil, fmt.Errorf(
-			"%w: canonical collection %q changed while it was opened",
+			"%w: canonical table %q changed while it was opened",
 			ErrUnsupportedDatabaseLayout, base,
 		)
 	}
 	return file, nil
 }
 
-// CreateCollection creates and catalogs an empty collection named name, backed
+// CreateTable creates and catalogs an empty table named name, backed
 // by its own file in the database directory.
 //
 // options are frozen into the new file exactly as [Create] freezes them. They
-// are taken per collection rather than from the Database because two
-// collections in one database may legitimately want different index catalogs —
+// are taken per table rather than from the Database because two
+// tables in one database may legitimately want different index catalogs —
 // which is the common case for a join, whose inner side is usually the indexed
 // one.
-func (d *Database) CreateCollection(name string, options Options) (*Collection, error) {
+func (d *Database) CreateTable(name string, options Options) (*Table, error) {
 	if d == nil {
 		return nil, ErrDatabaseClosed
 	}
-	if !validCollectionName(name) {
-		return nil, ErrCollectionName
+	if !validTableName(name) {
+		return nil, ErrTableName
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -520,9 +520,9 @@ func (d *Database) CreateCollection(name string, options Options) (*Collection, 
 		return nil, ErrCheckpointGroupOwned
 	}
 	if _, exists := d.collections[name]; exists {
-		return nil, ErrCollectionExists
+		return nil, ErrTableExists
 	}
-	filename, _ := collectionname.Encode(name)
+	filename, _ := tablename.Encode(name)
 	path := filepath.Join(d.dir, filename)
 	// O_EXCL is what makes the catalog check above authoritative rather than
 	// advisory: a file left behind by a previous process is refused here rather
@@ -531,11 +531,11 @@ func (d *Database) CreateCollection(name string, options Options) (*Collection, 
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, d.fileMode)
 	if err != nil {
 		if os.IsExist(err) {
-			return nil, ErrCollectionExists
+			return nil, ErrTableExists
 		}
 		return nil, err
 	}
-	collection, err := createCollection(file, options)
+	collection, err := createTable(file, options)
 	if err != nil {
 		_ = file.Close()
 		_ = os.Remove(path)
@@ -551,7 +551,7 @@ func (d *Database) CreateCollection(name string, options Options) (*Collection, 
 		return nil, err
 	}
 	if log := lookupDatabaseTxnLog(d); log != nil {
-		if err := log.registerCollectionUnlessCheckpointGroup(collection); err != nil {
+		if err := log.registerTableUnlessCheckpointGroup(collection); err != nil {
 			_ = collection.closeResources()
 			_ = file.Close()
 			_ = os.Remove(path)
@@ -568,8 +568,8 @@ func (d *Database) CreateCollection(name string, options Options) (*Collection, 
 	return collection, nil
 }
 
-// Collection resolves name and reports whether it is currently cataloged.
-func (d *Database) Collection(name string) (*Collection, bool) {
+// Table resolves name and reports whether it is currently cataloged.
+func (d *Database) Table(name string) (*Table, bool) {
 	if d == nil {
 		return nil, false
 	}
@@ -589,35 +589,35 @@ func (d *Database) Collection(name string) (*Collection, bool) {
 	return entry.collection, true
 }
 
-// DropCollection closes name and removes its primary+journal pair. The primary
+// DropTable closes name and removes its primary+journal pair. The primary
 // is removed and its parent directory synchronized before the orphan journal
 // is removed and synchronized; a crash can therefore leave an ignorable orphan
 // journal, never a live primary missing recovery state. Dropping a name that is
 // not cataloged is not an error.
 //
-// When the collection still holds conditional journal records or an
-// undischarged decision names its StoreID, DropCollection first folds the
+// When the table still holds conditional journal records or an
+// undischarged decision names its StoreID, DropTable first folds the
 // journal past those records and appends a target-retired record to
 // txn.vtm, then performs today's ordered primary→journal deletion. A crash
 // around that barrier leaves a consistent reopen image either way.
 //
 // A cleanup failure leaves a hidden pending-delete entry that reserves name;
-// call DropCollection(name) again after repairing the filesystem. Collection,
+// call DropTable(name) again after repairing the filesystem. Table,
 // Names, All, Len, and Snapshot exclude pending deletes, while
-// CreateCollection returns ErrCollectionExists until cleanup completes.
+// CreateTable returns ErrTableExists until cleanup completes.
 //
-// This differs from [store.Database.DropCollection], which leaves existing
+// This differs from [store.Database.DropTable], which leaves existing
 // handles and snapshots valid, and the difference is not an oversight. A heap
-// collection dropped from a catalog is still a live Go object the garbage
+// table dropped from a catalog is still a live Go object the garbage
 // collector reclaims once nothing references it; a durable one holds an
 // exclusive writer lock, an open descriptor, a page cache, and prefetch
 // goroutines, none of which any amount of unreachability releases. Something
 // has to close it, and the Database is the only party that knows when the last
 // catalog reference goes away.
 //
-// Open snapshots of the dropped collection must therefore be closed first, the
-// same requirement [Collection.Close] already states.
-func (d *Database) DropCollection(name string) error {
+// Open snapshots of the dropped table must therefore be closed first, the
+// same requirement [Table.Close] already states.
+func (d *Database) DropTable(name string) error {
 	if d == nil {
 		return ErrDatabaseClosed
 	}
@@ -634,7 +634,7 @@ func (d *Database) DropCollection(name string) error {
 		return nil
 	}
 	if !entry.isDeleting() {
-		if err := d.retireCollectionBeforeDrop(entry); err != nil {
+		if err := d.retireTableBeforeDrop(entry); err != nil {
 			return err
 		}
 		if entry.state == entryClosed {
@@ -658,7 +658,7 @@ func (d *Database) DropCollection(name string) error {
 		// is missing, which Open must fail closed.
 		if err := syncRecoveryJournalParent(primary); err != nil {
 			return errors.Join(closeErr,
-				fmt.Errorf("vibedb: persist dropped collection: %w", err))
+				fmt.Errorf("vibedb: persist dropped table: %w", err))
 		}
 		entry.state = entryPrimaryRemoved
 	}
@@ -671,17 +671,17 @@ func (d *Database) DropCollection(name string) error {
 	removeTinCompactLeftovers(tinSidecarPath(primary))
 	if err := syncRecoveryJournalParent(journal); err != nil {
 		return errors.Join(closeErr,
-			fmt.Errorf("vibedb: persist dropped collection journal: %w", err))
+			fmt.Errorf("vibedb: persist dropped table journal: %w", err))
 	}
 	if log := lookupDatabaseTxnLog(d); log != nil {
-		log.unregisterCollection(entry.collection)
+		log.unregisterTable(entry.collection)
 	}
 	delete(d.collections, name)
 	d.reorder()
 	return closeErr
 }
 
-// Names appends the cataloged collection names to dst in name order.
+// Names appends the cataloged table names to dst in name order.
 func (d *Database) Names(dst []string) []string {
 	if d == nil {
 		return dst
@@ -694,9 +694,9 @@ func (d *Database) Names(dst []string) []string {
 	return dst
 }
 
-// All iterates the cataloged collections in name order. It holds the catalog
+// All iterates the cataloged tables in name order. It holds the catalog
 // lock for the walk, so fn must not perform catalog DDL.
-func (d *Database) All(fn func(name string, collection *Collection) bool) {
+func (d *Database) All(fn func(name string, collection *Table) bool) {
 	if d == nil {
 		return
 	}
@@ -709,7 +709,7 @@ func (d *Database) All(fn func(name string, collection *Collection) bool) {
 	}
 }
 
-// Len returns the number of cataloged collections.
+// Len returns the number of cataloged tables.
 func (d *Database) Len() int {
 	if d == nil {
 		return 0
@@ -727,7 +727,7 @@ func (d *Database) Dir() string {
 	return d.dir
 }
 
-// Close closes every cataloged collection and every file the Database opened,
+// Close closes every cataloged table and every file the Database opened,
 // and marks the Database unusable. Active snapshots must be closed first.
 //
 // It joins completed entries' cached terminal errors. A transient child-close
@@ -750,7 +750,7 @@ func (d *Database) Close() error {
 	if d.state == databaseOpen {
 		d.state = databaseClosing
 		// Admission and catalog visibility end at the first attempt, but entry
-		// ownership does not. Unfinished entries remain in collections so a
+		// ownership does not. Unfinished entries remain in tables so a
 		// later Close can resume their low-level teardown state machine.
 		d.order = nil
 		d.snapshotOrder = nil
@@ -778,7 +778,7 @@ func (d *Database) Close() error {
 	return d.closeErr
 }
 
-// CloseCompleted reports whether Close has released every collection engine,
+// CloseCompleted reports whether Close has released every table engine,
 // owner descriptor, and writer lock. The first Close attempt rejects new
 // catalog operations immediately; this remains false while any child teardown
 // is retryable.
@@ -826,7 +826,7 @@ func (e *databaseEntry) close() error {
 
 // removeOrphanRecoveryJournals completes the only crash residue permitted by
 // primary-first Drop: a canonical journal whose encoded primary is absent. It
-// never scans collection contents and never touches arbitrary *.rjournal
+// never scans table contents and never touches arbitrary *.rjournal
 // files. All removals share one parent-directory durability fence.
 func validateOrphanRecoveryJournals(
 	root *os.Root, items []os.DirEntry, decisions *storeio.TxnDecisions,
@@ -837,10 +837,10 @@ func validateOrphanRecoveryJournals(
 	}
 	for _, item := range items {
 		base := item.Name()
-		if _, canonical := collectionname.DecodeJournal(base); !canonical {
+		if _, canonical := tablename.DecodeJournal(base); !canonical {
 			continue
 		}
-		primary := strings.TrimSuffix(base, collectionname.JournalSuffix)
+		primary := strings.TrimSuffix(base, tablename.JournalSuffix)
 		if _, exists := present[primary]; exists {
 			continue
 		}
@@ -870,7 +870,7 @@ func validateOrphanRecoveryJournals(
 		if holds && (decisions == nil || !decisions.Retired(header.StoreID)) {
 			return fmt.Errorf(
 				"%w: orphan journal %q for store %x retains a conditional prepare without participant retirement",
-				ErrTransactionCollectionMissing, base, header.StoreID,
+				ErrTransactionTableMissing, base, header.StoreID,
 			)
 		}
 	}
@@ -885,10 +885,10 @@ func removeOrphanRecoveryJournals(dir string, items []os.DirEntry) error {
 	var removedPath string
 	for _, item := range items {
 		base := item.Name()
-		if _, canonical := collectionname.DecodeJournal(base); !canonical {
+		if _, canonical := tablename.DecodeJournal(base); !canonical {
 			continue
 		}
-		primary := strings.TrimSuffix(base, collectionname.JournalSuffix)
+		primary := strings.TrimSuffix(base, tablename.JournalSuffix)
 		if _, exists := present[primary]; exists {
 			continue
 		}
@@ -921,11 +921,11 @@ func (d *Database) reorder() {
 	slices.SortFunc(d.order, func(a, b *databaseEntry) int {
 		return strings.Compare(a.name, b.name)
 	})
-	sortCollectionSnapshotOrder(d.snapshotOrder)
+	sortTableSnapshotOrder(d.snapshotOrder)
 }
 
-// validCollectionName reports whether name has one portable reversible
+// validTableName reports whether name has one portable reversible
 // filename encoding. Logical names never become path elements directly.
-func validCollectionName(name string) bool {
-	return collectionname.Valid(name)
+func validTableName(name string) bool {
+	return tablename.Valid(name)
 }

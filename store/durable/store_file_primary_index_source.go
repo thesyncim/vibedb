@@ -5,7 +5,7 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-// The ordered-primary Snapshot's store.IndexSource surface. Every collection is
+// The ordered-primary Snapshot's store.IndexSource surface. Every table is
 // a primary-layout store, so a probe routes straight to the resident exact
 // term-leaf index published beside the graph (appendPrimaryExactMasks). Those
 // masks are rechecked against the live posting map on read, so they are already

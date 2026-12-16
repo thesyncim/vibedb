@@ -50,7 +50,7 @@ const (
 // pending set drains into the free set; if that stops shrinking it, readers
 // pin it and retirement returns an error that a later CompactOnline resumes
 // from.
-func (c *Collection) retirePublishedOnlineMigration() error {
+func (c *Table) retirePublishedOnlineMigration() error {
 	stalled := 0
 	lastPending := uint64(math.MaxUint64)
 	for {
@@ -86,7 +86,7 @@ func (c *Collection) retirePublishedOnlineMigration() error {
 // rest stays free for ordinary transactions and for the free-log fold of the
 // retirement root itself, including after a crash restores the pending set
 // before anything has drained it. The retirement scratch bounds it too.
-func (c *Collection) onlineRetirementBatchLimit() int {
+func (c *Table) onlineRetirementBatchLimit() int {
 	foldReserve := storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages +
 		c.options.freeFoldLimit
 	stats := c.reclaimer.Stats()
@@ -107,7 +107,7 @@ var onlineRetirementBatchCap int
 
 // stepOnlineMigrationRetirement makes one retirement publication and reports
 // what it did and how many retired extents are pending afterwards.
-func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, error) {
+func (c *Table) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, error) {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	state, err := c.settleOnlineMigrationBaseLocked()
@@ -227,7 +227,7 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 // retired-extent table. Each root advances the recovery floor, so extents
 // ordinary writes retired move on into the free set. The caller holds the
 // writer, so nothing refills the table before the caller's own root.
-func (c *Collection) drainForOnlineRetirementLocked(fits func() bool) (bool, error) {
+func (c *Table) drainForOnlineRetirementLocked(fits func() bool) (bool, error) {
 	for drains := 0; !fits(); drains++ {
 		if drains == onlineRetirementDrainLimit {
 			return false, nil
@@ -244,7 +244,7 @@ func (c *Collection) drainForOnlineRetirementLocked(fits func() bool) (bool, err
 
 // onlineRetirementFits reports whether one root retiring n extents fits the
 // pending table and the retirement scratch beside its own free-log fold.
-func (c *Collection) onlineRetirementFits(n int) bool {
+func (c *Table) onlineRetirementFits(n int) bool {
 	foldReserve := storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages + c.options.freeFoldLimit
 	stats := c.reclaimer.Stats()
 	return n+foldReserve <= cap(c.retireScratch) &&
@@ -277,7 +277,7 @@ var onlineAbandonForceList bool
 // are written as a retirement list of their own, and the ordinary retirement
 // batches free them, so abandonment never needs more of the pending
 // retired-extent table than a batch does.
-func (c *Collection) abandonOnlineMigration() error {
+func (c *Table) abandonOnlineMigration() error {
 	list, owned, done, err := c.abandonOnlineMigrationDirectly()
 	if err != nil || done {
 		return err
@@ -293,7 +293,7 @@ func (c *Collection) abandonOnlineMigration() error {
 // abandonOnlineMigrationDirectly frees the migration in one root when it
 // can. Otherwise it leaves the manifest Abandoned and reports whether the
 // abandon list is already written, and if not, what it must name.
-func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned []storeio.FreeExtent, done bool, err error) {
+func (c *Table) abandonOnlineMigrationDirectly() (listWritten bool, owned []storeio.FreeExtent, done bool, err error) {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	state, err := c.settleOnlineMigrationBaseLocked()
@@ -375,7 +375,7 @@ func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned [
 // its own and records it. A crash before the record leaves the manifest
 // Abandoned without a list; the next attempt names the partial list's
 // extents too and starts over.
-func (c *Collection) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
+func (c *Table) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
 	if failure := c.PersistenceError(); failure != nil {
 		return failure
 	}
@@ -430,10 +430,10 @@ func (c *Collection) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
 // With an intent, the intent is recorded in the manifest before the root and
 // adopted after the root is durable, both under the writer hold, so nothing
 // else publishes in between. If recording, publishing, or adopting fails the
-// outcome is unknown in this process: the collection takes a sticky failure,
+// outcome is unknown in this process: the table takes a sticky failure,
 // so no root can reach the intent's generation before a reopen resolves the
 // intent against the root it selects.
-func (c *Collection) publishOnlineMigrationRetirementLocked(
+func (c *Table) publishOnlineMigrationRetirementLocked(
 	state *fileStoreState, extents []storeio.FreeExtent, clearManifest bool,
 	intent *onlineRetirementIntent,
 ) (err error) {
@@ -560,7 +560,7 @@ func (c *Collection) publishOnlineMigrationRetirementLocked(
 // resolveOnlineMigrationRetirementIntentLocked settles a retirement intent at
 // open, before journal replay or any allocation, against the selected root
 // and its durable free set.
-func (c *Collection) resolveOnlineMigrationRetirementIntentLocked(
+func (c *Table) resolveOnlineMigrationRetirementIntentLocked(
 	state *fileStoreState, manifestStore *storeio.GenerationMigrationManifestStore,
 	manifest storeio.GenerationMigrationManifest,
 ) error {
@@ -579,7 +579,7 @@ func (c *Collection) resolveOnlineMigrationRetirementIntentLocked(
 
 // replayDurableFreeSet reads the whole durable free set of state, fenced
 // extents included, sorted by offset.
-func (c *Collection) replayDurableFreeSet(state *fileStoreState) ([]storeio.FreeExtent, error) {
+func (c *Table) replayDurableFreeSet(state *fileStoreState) ([]storeio.FreeExtent, error) {
 	limit := int(state.fileEnd/uint64(c.options.PageSize)) + 1
 	inline := c.inlineFree
 	extents, _, err := storeio.ReplayInlineFreeLog(

@@ -18,7 +18,7 @@ import (
 func gatewaySplitTemplateFixture() persistedGatewaySplitTemplate {
 	return persistedGatewaySplitTemplate{
 		MaxSessions: 32, RetryWindow: 8,
-		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
+		TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 		ShardKeys: []string{"/id"}, MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
 		MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
 		TupleVersion:  uint16(distribution.CurrentTupleVersion), MapperVersion: uint16(distribution.NativeMapperVersion),

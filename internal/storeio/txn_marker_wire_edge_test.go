@@ -47,7 +47,7 @@ func wireEdgeRewriteTxnMarkerBaseSequence(
 }
 
 func wireEdgeTxnDecisionWithSequence(
-	t *testing.T, sequence, txnID uint64, targets []TxnCollectionRef) []byte {
+	t *testing.T, sequence, txnID uint64, targets []TxnTableRef) []byte {
 	t.Helper()
 	padded, ok := checkedTxnDecisionPaddedSize(len(targets))
 	if !ok {
@@ -66,17 +66,17 @@ func wireEdgeTxnDecisionWithZeroSequence(
 	t *testing.T, txnID uint64,
 ) []byte {
 	t.Helper()
-	targets := testTxnCollectionRefs(1)
+	targets := testTxnTableRefs(1)
 	record := wireEdgeTxnDecisionWithSequence(t, 1, txnID, targets)
 	binary.LittleEndian.PutUint64(record[8:16], 0)
-	bodyEnd := TxnMarkerRecordPrefixSize + len(targets)*TxnCollectionRefSize
+	bodyEnd := TxnMarkerRecordPrefixSize + len(targets)*TxnTableRefSize
 	wireEdgeSealTxnMarkerRecord(record, bodyEnd)
 	return record
 }
 
 func wireEdgeTxnRetirementWithZeroSequence(t *testing.T) []byte {
 	t.Helper()
-	storeID := testTxnCollectionRefs(1)[0].StoreID
+	storeID := testTxnTableRefs(1)[0].StoreID
 	padded, ok := checkedTxnRetirementPaddedSize()
 	if !ok {
 		t.Fatal("checkedTxnRetirementPaddedSize")
@@ -103,7 +103,7 @@ func TestTxnMarkerSequenceExhaustion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenTxnMarker: %v", err)
 		}
-		dcsn, err := marker.AppendDecision(1, testTxnCollectionRefs(1))
+		dcsn, err := marker.AppendDecision(1, testTxnTableRefs(1))
 		if err != nil {
 			t.Fatalf("terminal AppendDecision: %v", err)
 		}
@@ -115,11 +115,11 @@ func TestTxnMarkerSequenceExhaustion(t *testing.T) {
 		}
 		terminalCursor := marker.Cursor()
 		if _, err := marker.AppendDecision(
-			2, testTxnCollectionRefs(1),
+			2, testTxnTableRefs(1),
 		); !errors.Is(err, ErrTxnMarkerFull) {
 			t.Fatalf("post-exhaustion AppendDecision = %v, want ErrTxnMarkerFull", err)
 		}
-		retiredStore := testTxnCollectionRefs(2)[1].StoreID
+		retiredStore := testTxnTableRefs(2)[1].StoreID
 		if _, err := marker.AppendRetirement(retiredStore); !errors.Is(
 			err, ErrTxnMarkerFull,
 		) {
@@ -194,11 +194,11 @@ func TestTxnMarkerSequenceExhaustion(t *testing.T) {
 			)
 		}
 		if _, err := empty.AppendDecision(
-			1, testTxnCollectionRefs(1),
+			1, testTxnTableRefs(1),
 		); !errors.Is(err, ErrTxnMarkerFull) {
 			t.Fatalf("exhausted AppendDecision = %v, want ErrTxnMarkerFull", err)
 		}
-		storeID := testTxnCollectionRefs(2)[1].StoreID
+		storeID := testTxnTableRefs(2)[1].StoreID
 		if _, err := empty.AppendRetirement(storeID); !errors.Is(err, ErrTxnMarkerFull) {
 			t.Fatalf("exhausted AppendRetirement = %v, want ErrTxnMarkerFull", err)
 		}
@@ -291,7 +291,7 @@ func TestTxnMarkerEqualRecycleCountConflictFailsClosed(t *testing.T) {
 
 func TestTxnMarkerAuthenticatedInvalidNewestHeaderCannotResurrectEpoch(t *testing.T) {
 	marker, path := createTestTxnMarker(t, 8*TxnMarkerMinSectorSize)
-	if _, err := marker.AppendDecision(1, testTxnCollectionRefs(1)); err != nil {
+	if _, err := marker.AppendDecision(1, testTxnTableRefs(1)); err != nil {
 		t.Fatalf("AppendDecision: %v", err)
 	}
 	if err := marker.Sync(); err != nil {
@@ -382,15 +382,15 @@ func TestTxnMarkerEpochZeroRejected(t *testing.T) {
 
 func wireEdgeTxnSemanticDecisions(t *testing.T) map[string][]byte {
 	t.Helper()
-	targets := testTxnCollectionRefs(2)
+	targets := testTxnTableRefs(2)
 	zeroTxnID := wireEdgeTxnDecisionWithSequence(t, 1, 1, targets)
 	binary.LittleEndian.PutUint64(zeroTxnID[16:24], 0)
-	bodyEnd := TxnMarkerRecordPrefixSize + len(targets)*TxnCollectionRefSize
+	bodyEnd := TxnMarkerRecordPrefixSize + len(targets)*TxnTableRefSize
 	wireEdgeSealTxnMarkerRecord(zeroTxnID, bodyEnd)
 
 	duplicateTarget := wireEdgeTxnDecisionWithSequence(t, 1, 1, targets)
 	firstTarget := TxnMarkerRecordPrefixSize
-	secondTarget := firstTarget + TxnCollectionRefSize
+	secondTarget := firstTarget + TxnTableRefSize
 	copy(
 		duplicateTarget[secondTarget:secondTarget+16],
 		duplicateTarget[firstTarget:firstTarget+16],
@@ -442,7 +442,7 @@ func TestTxnMarkerChecksumValidSemanticDecisionErrorsAreHard(t *testing.T) {
 }
 
 func TestTxnMarkerAuthenticatedCrossLayoutKindsAreHard(t *testing.T) {
-	targets := testTxnCollectionRefs(2)
+	targets := testTxnTableRefs(2)
 	decisionAsRetirement := wireEdgeTxnDecisionWithSequence(
 		t, 1, 1, targets,
 	)
@@ -451,7 +451,7 @@ func TestTxnMarkerAuthenticatedCrossLayoutKindsAreHard(t *testing.T) {
 	)
 	wireEdgeSealTxnMarkerRecord(
 		decisionAsRetirement,
-		TxnMarkerRecordPrefixSize+len(targets)*TxnCollectionRefSize,
+		TxnMarkerRecordPrefixSize+len(targets)*TxnTableRefSize,
 	)
 
 	retirementSize, ok := checkedTxnRetirementPaddedSize()
@@ -513,8 +513,8 @@ func TestTxnMarkerAuthenticatedCrossLayoutKindsAreHard(t *testing.T) {
 func TestTxnMarkerDecisionLogicalRecordBeforePaddingMayReplay(t *testing.T) {
 	marker, path := createTestTxnMarker(t, 8*TxnMarkerMinSectorSize)
 	header := marker.Header()
-	targets := testTxnCollectionRefs(2)
-	logicalLen := TxnMarkerRecordPrefixSize + len(targets)*TxnCollectionRefSize +
+	targets := testTxnTableRefs(2)
+	logicalLen := TxnMarkerRecordPrefixSize + len(targets)*TxnTableRefSize +
 		TxnMarkerRecordTrailerSize
 	padded, ok := checkedTxnDecisionPaddedSize(len(targets))
 	if !ok || logicalLen >= padded {

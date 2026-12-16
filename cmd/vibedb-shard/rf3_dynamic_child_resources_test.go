@@ -168,7 +168,7 @@ func TestRF3DynamicChildResourcesFreezeMovedSourceAndExactRetry(t *testing.T) {
 	changed := preparation.Target()
 	changed.Replicas[0].CertificateDigest[0]++
 	other, err := splitcontroller.NewChildPreparation(preparation.OperationID(), preparation.AllocationDigest(), preparation.Descriptor(),
-		preparation.Collection(), changed, preparation.ReplicaIndex())
+		preparation.Table(), changed, preparation.ReplicaIndex())
 	if err != nil {
 		t.Fatal(err)
 	}

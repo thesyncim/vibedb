@@ -32,7 +32,7 @@ var ErrPlanIntent = errors.New("splitcontroller: invalid persisted plan intent")
 type persistedPlanIntent struct {
 	Operation        [32]byte                      `json:"operation"`
 	SourceGeneration uint64                        `json:"source_generation"`
-	Collection       string                        `json:"collection"`
+	Table            string                        `json:"collection"`
 	Columns          []string                      `json:"columns"`
 	Source           autosplit.SourceIdentity      `json:"source"`
 	Retained         uint8                         `json:"retained"`
@@ -135,13 +135,13 @@ func AppendPlanIntent(dst []byte, catalog *gateway.Snapshot, plan *Plan) ([]byte
 			return dst, ErrPlanIntent
 		}
 	}
-	placement, ok := catalog.Placement(plan.partitioner.CollectionName())
+	placement, ok := catalog.Placement(plan.partitioner.TableName())
 	if !ok || placement.Distribution != plan.source.Distribution {
 		return dst, ErrPlanIntent
 	}
 	intent := persistedPlanIntent{
 		Operation: [32]byte(plan.operation), SourceGeneration: plan.planSourceGeneration(),
-		Collection: plan.partitioner.CollectionName(), Columns: placement.Columns,
+		Table: plan.partitioner.TableName(), Columns: placement.Columns,
 		Source: plan.source, Retained: plan.retained,
 		Children: make([]autosplit.SplitChild, plan.childCount),
 		Targets:  make([]persistedChildTarget, 0, int(plan.childCount)-1),
@@ -213,7 +213,7 @@ func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
 	}
 	canonical, err = vibejson.AppendCanonicalize(nil, canonical)
 	if err != nil || !bytes.Equal(raw, canonical) || intent.Operation == ([32]byte{}) ||
-		intent.SourceGeneration == 0 || intent.Collection == "" || len(intent.Columns) == 0 ||
+		intent.SourceGeneration == 0 || intent.Table == "" || len(intent.Columns) == 0 ||
 		len(intent.Children) < 2 || len(intent.Children) > autosplit.MaxSplitChildren ||
 		len(intent.Targets) != len(intent.Children)-1 {
 		return nil, errors.Join(err, ErrPlanIntent)
@@ -250,7 +250,7 @@ func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
 		return nil, errors.Join(err, ErrPlanIntent)
 	}
 	partitioner, err := rangesplit.NewPartitioner(
-		split, intent.Collection, intent.Columns, intent.Source.BucketBits,
+		split, intent.Table, intent.Columns, intent.Source.BucketBits,
 	)
 	if err != nil {
 		return nil, errors.Join(err, ErrPlanIntent)
@@ -287,7 +287,7 @@ func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
 		}
 		return plan, nil
 	}
-	placement, placed := catalog.Placement(intent.Collection)
+	placement, placed := catalog.Placement(intent.Table)
 	if !placed || placement.Distribution != intent.Source.Distribution ||
 		!slices.Equal(placement.Columns, intent.Columns) {
 		return nil, ErrPlanIntent

@@ -2,18 +2,16 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-A reader can see a buffered write that would disappear after a crash.
-A durable write can survive a crash even while the primary file still
-contains the previous value. The journal bridges that gap.
+`vibedb.Open(path)` uses synchronous file commits. A recovery journal
+protects committed changes until the primary file catches up.
+`vibedb.OpenMemory()` keeps all state in process and loses it on close
+or crash.
 
-Use the default profile if the caller needs to rely on a successful
-return. With buffered writes, decide where the application can afford
-to lose recent work and call `Flush` at that boundary. Check the error
-before reporting success.
+## Keyed document profiles
 
-## Facade profiles
-
-These profiles belong to [document collections](api/native.md). The root SQL API offers a private memory database or a synchronous file catalog.
+The [documents package](api/native.md) also offers buffered writes.
+A reader can see these writes before they are durable. Call `Flush` and
+check the error before reporting durable success.
 
 | Profile | Visible when | Success guarantees | Persistence action |
 | --- | --- | --- | --- |
@@ -59,8 +57,8 @@ These profiles belong to [document collections](api/native.md). The root SQL API
 
 ## Flush, close, and crash boundaries
 
-- `Collection.Flush` persists the current visible generation. `Database.Flush`
-  walks collections sequentially (not a cross-collection cut).
+- `Table.Flush` persists the current visible generation. `Database.Flush`
+  walks tables sequentially (not a cross-table cut).
 - `Close` stops admission, persists as required, and releases locks.
   `CloseCompleted()` stays false while teardown returned a retryable reader,
   cache, or writer-unlock error; retry `Close` until it reports true. After
@@ -91,20 +89,20 @@ These profiles belong to [document collections](api/native.md). The root SQL API
   names the visible cut. Every consumer that exports member files under a
   manifest (artifact cuts and the bundle snapshot base) checkpoints the group
   first, which also folds the member files to that cut.
-- **Page-cache pressure:** A written page stays pinned in the collection page
+- **Page-cache pressure:** A written page stays pinned in the table page
   cache (`ResidentBytes`) until its generation is durable. A transaction that
   finds no room for its next page first waits for every generation the
   committer has already been handed, then retries once, so a slow device
   delays the write instead of failing it. The buffered and journal-backed
   lanes persist only at a checkpoint and never wait here; their pressure is
-  resolved by the collection's checkpoint. Those lanes keep every buffered
+  resolved by the table's checkpoint. Those lanes keep every buffered
   leaf and out-of-line value page dirty until a checkpoint copies it, and the
   originals stay dirty until that copy publishes, so admission is by
   placement, not bytes: an extent occupies one run inside a `MaxPageSize`
   zone, and free bytes scattered across zones do not add up to room for a
   large extent. A single-quantum dirty page takes a slot in a zone that
   already holds dirty frames before it takes a zone of its own. Before a
-  write adds to the buffered window, the collection checks that the zones
+  write adds to the buffered window, the table checks that the zones
   holding no dirty frame cover the write and the fold after it: one zone per
   extent, except value and free-log pages of one quantum, which share zones.
   If they do not, it checkpoints the window first through the same path as

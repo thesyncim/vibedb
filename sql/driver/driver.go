@@ -142,7 +142,7 @@ const (
 )
 
 // terminalRetirements is the process ownership boundary for a database whose
-// final Collection.Close stopped at a retryable phase. database/sql does not
+// final Table.Close stopped at a retryable phase. database/sql does not
 // promise another Connector.Close call, and a failed open has no caller at all;
 // keeping only the connector or stack frame would therefore strand writer
 // locks when that object becomes unreachable. One bounded worker owns every
@@ -324,7 +324,7 @@ type conn struct {
 	insertTape       []vibejson.IndexEntry
 	flatInsertBuf    []byte
 	argsRawValidated bool
-	joinCatalog      []durable.NamedCollection
+	joinCatalog      []durable.NamedTable
 	joinSnapshot     durable.DatabaseSnapshot
 	joinIndexSource  *driverJoinIndexSource
 	insertSnapshot   durable.Snapshot
@@ -605,6 +605,10 @@ func (c *conn) prepareContextMode(
 	partialAggregate bool,
 	parameterTypes []ParamType,
 ) (*stmt, error) {
+	return c.prepareWithParser(ctx, origSrc, partialAggregate, parameterTypes, nil)
+}
+
+func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *sqlast.Parser) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -631,7 +635,14 @@ func (c *conn) prepareContextMode(
 	var err error
 	cancel := c.exec.Options.Cancel
 	hasCustomFuncs := c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() > 0
-	if c.retainReadPreparation {
+	if reusable != nil {
+		parser = reusable
+		ownedText = src
+		setReadPreparationCancellation(parser, ctx, cancel)
+		tree = new(sqlast.Statement)
+		err = parser.ParseStatement(tree, src)
+		parser.SetCancellationCheck(nil)
+	} else if c.retainReadPreparation {
 		// Parser tokens and query metadata borrow src. Own it before parsing.
 		src = strings.Clone(src)
 		ownedText = src
@@ -773,6 +784,7 @@ func (c *conn) prepareContextMode(
 		if err != nil {
 			return nil, err
 		}
+		s.tempOp = c.memory != nil
 		s.extDDL = ddl
 		s.rbacSuperuser = true
 		s.rbacAction = tree.Kind.String()
@@ -867,7 +879,10 @@ func (c *conn) prepareContextMode(
 				relName := tree.Select.From[0].Name
 				isShadowed := false
 				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
-					if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+					if c.db == nil {
+						tbl, _, _ := c.temps.lookup(relName)
+						isShadowed = tbl != nil
+					} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
 						_, isShadowed = c.db.tables[relName]
 						c.db.mu.RUnlock()
 					}
@@ -882,7 +897,10 @@ func (c *conn) prepareContextMode(
 				relName := tree.Select.From[0].Name
 				isShadowed := false
 				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
-					if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+					if c.db == nil {
+						tbl, _, _ := c.temps.lookup(relName)
+						isShadowed = tbl != nil
+					} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
 						_, isShadowed = c.db.tables[relName]
 						c.db.mu.RUnlock()
 					}
@@ -921,8 +939,9 @@ func (c *conn) prepareContextMode(
 				)
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
-			if c.memory != nil && !s.explain && !s.query.RequiresCatalog() && serializableDirectRelationSelect(tree.Select, s.query.Collection()) {
-				if tbl, _, _ := c.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 {
+			// A full-text residual needs the table postings even on a primary-key lookup.
+			if c.memory != nil && !s.explain && !strings.Contains(src, "==>") && !s.query.RequiresCatalog() && serializableDirectRelationSelect(tree.Select, s.query.Table()) {
+				if tbl, _, _ := c.temps.lookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 {
 					s.pointPredicate = compilePrimaryPointPredicate(s.query.DrivingPredicate(), tbl.meta.PrimaryKey)
 					s.pointPath, s.pointCandidate = primaryPredicateIdentity(s.pointPredicate)
 				}
@@ -952,7 +971,7 @@ func (c *conn) prepareContextMode(
 					_, shadowed := c.db.tables[name]
 					return !shadowed
 				}
-				if checkVirtual(s.query.Collection()) {
+				if checkVirtual(s.query.Table()) {
 					hasVirtual = true
 				}
 				for _, dep := range s.dependencies {
@@ -978,16 +997,16 @@ func (c *conn) prepareContextMode(
 					var t *table
 					if c.tx != nil {
 						if c.tx.ddl != nil {
-							t, _ = c.tx.shadowTableLocked(s.query.Collection())
+							t, _ = c.tx.shadowTableLocked(s.query.Table())
 						} else if layout, exists := c.tx.tableLayoutAtBegin(
-							s.query.Collection(),
+							s.query.Table(),
 						); exists {
 							t = layout.incarnation
 						} else {
-							t = c.db.tables[s.query.Collection()]
+							t = c.db.tables[s.query.Table()]
 						}
 					} else {
-						t = c.db.tables[s.query.Collection()]
+						t = c.db.tables[s.query.Table()]
 					}
 					if t != nil {
 						drivingPredicate := s.query.DrivingPredicate()
@@ -1003,7 +1022,7 @@ func (c *conn) prepareContextMode(
 							)
 							s.serialPointSafe = s.pointCandidate &&
 								serializableDirectRelationSelect(
-									tree.Select, s.query.Collection(),
+									tree.Select, s.query.Table(),
 								)
 							s.primaryPoint = s.pointCandidate &&
 								s.pointPath == t.meta.PrimaryKey
@@ -1218,7 +1237,7 @@ func (c *conn) Close() error {
 	}
 	// A closed direct driver.Conn is never reusable. Sever every retained
 	// ownership and high-water edge after release so a caller holding the
-	// invalid value cannot pin the catalog, collections, point materialization
+	// invalid value cannot pin the catalog, tables, point materialization
 	// arenas, argument boxes, or rows metadata indefinitely.
 	c.db = nil
 	c.owner = nil

@@ -1023,7 +1023,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 	return transform, false, nil
 }
 
-func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
+func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
 	snapshot, ok := cut.Relation(id)
 	if !ok {
 		return ErrReplicatedSchemaCatalogImage

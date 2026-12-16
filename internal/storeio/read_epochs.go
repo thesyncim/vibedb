@@ -25,7 +25,7 @@ const readEpochDivertClosed = uint32(1) << 31
 
 // ReadEpochs is the direct-read reader registry: a fixed table of per-read
 // epoch slots that replaces the per-call snapshot-gate/lease round trip on the
-// collection's point-read path. A reader claims one slot, publishes the
+// table's point-read path. A reader claims one slot, publishes the
 // generation it is about to read, and releases the slot when the call returns.
 // The serialized writer derives two facts from the table without taking any
 // lock:
@@ -87,7 +87,7 @@ type ReadEpochStats struct {
 	MinimumGeneration uint64
 }
 
-// NewReadEpochs allocates the fixed table once at collection construction so
+// NewReadEpochs allocates the fixed table once at table construction so
 // steady-state reads allocate nothing.
 func NewReadEpochs() *ReadEpochs {
 	return &ReadEpochs{}
@@ -216,7 +216,7 @@ func (e *ReadEpochs) Stats(current uint64) ReadEpochStats {
 }
 
 // BeginClose permanently diverts new direct readers without requiring existing
-// slots to be quiescent. Collection shutdown calls it at admission time, before
+// slots to be quiescent. Table shutdown calls it at admission time, before
 // persistence and teardown work, so a later reader cannot fall through to a
 // slow registry that has not closed yet.
 func (e *ReadEpochs) BeginClose() {

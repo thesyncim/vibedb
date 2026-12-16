@@ -59,7 +59,7 @@ func TestRaftModelNodeRestartUsesMachineAppliedWatermark(t *testing.T) {
 	}
 	machine, err := Open(
 		fixture.binding, bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestRaftModelNodeRestartUsesMachineAppliedWatermark(t *testing.T) {
 
 	reopened, err := Open(
 		fixture.binding, bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatal(err)

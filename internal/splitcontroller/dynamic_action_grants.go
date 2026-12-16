@@ -420,7 +420,7 @@ func (binder *BoundPlanAdmissionBinder) retireCertified(
 
 // validateCertifiedRetirement checks the exact live admission before any
 // sibling runtime capability is revoked. An absent admission is an idempotent
-// replay after terminal collection; a mismatched live admission fails closed.
+// replay after terminal table; a mismatched live admission fails closed.
 func (binder *BoundPlanAdmissionBinder) validateCertifiedRetirement(
 	operation OperationID, digest [32]byte, catalogGeneration uint64,
 	catalogDigest [32]byte, proof [32]byte,

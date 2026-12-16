@@ -610,7 +610,7 @@ func (w *beforeImageWindow) expire(clock hlc.Timestamp) (idle bool) {
 // after, the entry's commit clock, which every version so far is at or
 // below.
 func (w *beforeImageWindow) recordChanges(
-	relations []relationCollection, changes []finalMutation, spans []plannedRelationChanges,
+	relations []relationTable, changes []finalMutation, spans []plannedRelationChanges,
 	ts, after hlc.Timestamp, applied uint64,
 ) {
 	stamp := w.pool.stamp.Add(1)
@@ -684,7 +684,7 @@ func (s *beforeImageStaging) stage(descriptor uint16, current []byte) {
 // accept turns an accepted entry's staged images into pending records at
 // its version timestamp.
 func (s *beforeImageStaging) accept(
-	relations []relationCollection, plan *commandPlan, ts hlc.Timestamp, applied uint64,
+	relations []relationTable, plan *commandPlan, ts hlc.Timestamp, applied uint64,
 ) error {
 	for _, span := range plan.relations {
 		if beforeImageFaultInjected == beforeImageFaultSkipIndexRelations && span.ordinal != 0 {
@@ -694,7 +694,7 @@ func (s *beforeImageStaging) accept(
 		for i := span.start; i < span.end; i++ {
 			change := &plan.changes[i]
 			if !change.described || int(change.descriptorIndex) >= len(s.slots) {
-				return ErrInvalidCollection
+				return ErrInvalidTable
 			}
 			slot := s.slots[change.descriptorIndex]
 			keyStart := uint32(len(s.bytes))

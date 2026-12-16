@@ -1,8 +1,8 @@
 package store
 
-// Persistent bitmap postings for declared collection indexes.
+// Persistent bitmap postings for declared table indexes.
 //
-// Collection slots are stable for the lifetime of a key and a chunk holds at
+// Table slots are stable for the lifetime of a key and a chunk holds at
 // most
 // 64 slots, so one uint64 is the native posting unit. A posting starts inline
 // for the overwhelmingly common one-to-four-chunk case. Wider postings promote

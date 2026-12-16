@@ -106,17 +106,17 @@ type prepareRF3WAL struct {
 }
 
 type prepareRF3Apply struct {
-	MaxSessions                      uint64 `json:"max_sessions"`
-	RetryWindow                      uint16 `json:"retry_window"`
-	MaxCollections                   int    `json:"max_collections"`
+	MaxSessions                      uint64   `json:"max_sessions"`
+	RetryWindow                      uint16   `json:"retry_window"`
+	MaxTables                        int      `json:"max_collections"`
 	MaxDocuments                     int      `json:"max_documents"`
 	MaxBytes                         int64    `json:"max_bytes"`
 	ShardKeys                        []string `json:"shard_keys"`
 	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
-	RequestLedgerCleanupReserveBytes uint64 `json:"request_ledger_cleanup_reserve_bytes"`
-	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
-	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
-	RequestLedgerRangeIdentity       string `json:"request_ledger_range_identity"`
+	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
+	RequestLedgerRangeStart          string   `json:"request_ledger_range_start"`
+	RequestLedgerRangeEnd            string   `json:"request_ledger_range_end"`
+	RequestLedgerRangeIdentity       string   `json:"request_ledger_range_identity"`
 }
 
 type prepareRF3Member struct {
@@ -176,20 +176,20 @@ type persistedRF3SplitChildWAL struct {
 }
 
 type persistedRF3SplitChildApply struct {
-	MaxSessions                      uint64 `json:"max_sessions"`
-	RetryWindow                      uint16 `json:"retry_window"`
-	MaxCollections                   int    `json:"max_collections"`
-	MaxDocuments                     int    `json:"max_documents"`
-	MaxBytes                         int64  `json:"max_bytes"`
-	RequestLedgerCapacityBytes       uint64 `json:"request_ledger_capacity_bytes"`
-	RequestLedgerCleanupReserveBytes uint64 `json:"request_ledger_cleanup_reserve_bytes"`
-	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
-	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
-	RequestLedgerRangeIdentity       string `json:"request_ledger_range_identity"`
+	MaxSessions                      uint64   `json:"max_sessions"`
+	RetryWindow                      uint16   `json:"retry_window"`
+	MaxTables                        int      `json:"max_collections"`
+	MaxDocuments                     int      `json:"max_documents"`
+	MaxBytes                         int64    `json:"max_bytes"`
+	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
+	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
+	RequestLedgerRangeStart          string   `json:"request_ledger_range_start"`
+	RequestLedgerRangeEnd            string   `json:"request_ledger_range_end"`
+	RequestLedgerRangeIdentity       string   `json:"request_ledger_range_identity"`
 	Format                           uint16   `json:"format"`
 	ShardKeys                        []string `json:"shard_keys"`
 	TupleVersion                     uint32   `json:"tuple_version"`
-	MapperVersion                    uint32 `json:"mapper_version"`
+	MapperVersion                    uint32   `json:"mapper_version"`
 }
 
 type persistedRF3ActionGrant struct {
@@ -761,7 +761,7 @@ func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOpt
 		MaxSessions: input.MaxSessions, RetryWindow: input.RetryWindow,
 		WALBacked: true,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: input.MaxCollections, MaxDocuments: input.MaxDocuments,
+			MaxTables: input.MaxTables, MaxDocuments: input.MaxDocuments,
 			MaxBytes: input.MaxBytes,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
@@ -811,7 +811,7 @@ func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.N
 	}
 	childApply := persistedRF3SplitChildApply{
 		MaxSessions: input.Apply.MaxSessions, RetryWindow: input.Apply.RetryWindow,
-		MaxCollections: input.Apply.MaxCollections, MaxDocuments: input.Apply.MaxDocuments,
+		MaxTables: input.Apply.MaxTables, MaxDocuments: input.Apply.MaxDocuments,
 		MaxBytes:                         int64(input.Apply.MaxBytes),
 		RequestLedgerCapacityBytes:       input.Apply.RequestLedgerCapacityBytes,
 		RequestLedgerCleanupReserveBytes: input.Apply.RequestLedgerCleanupReserveBytes,

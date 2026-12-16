@@ -52,7 +52,7 @@ type primaryTailSplitFold struct {
 // stagePrimaryTailSplitCheckpointLocked folds the complete current partition
 // of one original physical leaf into the transaction already used by the
 // ordinary checkpoint path. The caller holds c.writer exclusively.
-func (c *Collection) stagePrimaryTailSplitCheckpointLocked(
+func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 	tx *storeio.WriteTransaction,
 	base, visible *fileStoreState,
 	generation uint64,

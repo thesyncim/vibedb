@@ -15,7 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func buildTestColumnarCollection(t testing.TB, rows int) (*durable.Collection, *query.ColumnarSchema) {
+func buildTestColumnarTable(t testing.TB, rows int) (*durable.Table, *query.ColumnarSchema) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "orders.vjc")
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -83,7 +83,7 @@ func buildTestColumnarCollection(t testing.TB, rows int) (*durable.Collection, *
 
 func TestFileColumnarAggregatesAndFilters(t *testing.T) {
 	const totalRows = 2500
-	col, schema := buildTestColumnarCollection(t, totalRows)
+	col, schema := buildTestColumnarTable(t, totalRows)
 
 	snap, err := col.Snapshot()
 	if err != nil {
@@ -181,7 +181,7 @@ func TestFileColumnarAggregatesAndFilters(t *testing.T) {
 }
 
 func TestFileColumnarGroupByProjectionFallbackAndExplain(t *testing.T) {
-	col, schema := buildTestColumnarCollection(t, 500)
+	col, schema := buildTestColumnarTable(t, 500)
 	snap, err := col.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -268,7 +268,7 @@ func TestFileColumnarGroupByProjectionFallbackAndExplain(t *testing.T) {
 }
 
 func TestFileColumnarWarmZeroAllocs(t *testing.T) {
-	col, schema := buildTestColumnarCollection(t, 4096)
+	col, schema := buildTestColumnarTable(t, 4096)
 	snap, err := col.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -510,7 +510,7 @@ func TestFileColumnarEdgeCases(t *testing.T) {
 }
 
 func TestFileColumnarTopNAndGroupByOrderAndCountStar(t *testing.T) {
-	// Build a 12,000-row columnar collection (> columnarParallelMinRows = 8192)
+	// Build a 12,000-row columnar table (> columnarParallelMinRows = 8192)
 	// with ties, NULLs, composite keys, and >10,000 groups to exercise both
 	// single-worker and multi-worker parallel paths under -race.
 	const totalRows = 12000

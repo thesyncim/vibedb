@@ -2,7 +2,7 @@ package tin
 
 // Transient single-document BM25 scoring. ScoreSingle answers what
 // ix.Score attributes to one document, without touching the index: the
-// caller pins collection statistics once per execution (ScoreStats) and
+// caller pins table statistics once per execution (ScoreStats) and
 // scores rows lock-free against them. SQL SCORE() runs on this.
 //
 // The mirror rule: every arm below must produce bit-identical output to
@@ -16,7 +16,7 @@ package tin
 // the explicit operator lists, never `default`, so adding an operator to
 // one forces a compile-time-adjacent decision in the other.
 
-// ScoreStats pins a query's collection statistics for transient scoring.
+// ScoreStats pins a query's table statistics for transient scoring.
 // Refresh it per execution: dictionaries move between generations, and so
 // do frequencies. Buffers persist across refreshes, so warm executions
 // allocate nothing.

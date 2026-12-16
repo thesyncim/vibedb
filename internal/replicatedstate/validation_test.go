@@ -98,7 +98,7 @@ func newValidatedMachineFixture(
 	target.ObserveMutationAttempt = observer
 	machine, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: target}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: target}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("Open validated machine: %v", err)
@@ -126,65 +126,65 @@ func completionResult(t testing.TB, machine *Machine, command []byte) (uint32, u
 	return completion.ResultCode, completion.ResultFormat
 }
 
-func TestCollectionTargetValidationProfiles(t *testing.T) {
+func TestTableTargetValidationProfiles(t *testing.T) {
 	fixture := newMachineFixture(t)
 	accepting := mutationValidatorFuncs{}
 	tests := []struct {
 		name   string
-		mutate func(*CollectionTarget)
+		mutate func(*TableTarget)
 		want   error
 	}{
 		{
 			name: "opaque profile on JSON collection",
-			mutate: func(target *CollectionTarget) {
+			mutate: func(target *TableTarget) {
 				target.Validation = ValidationOpaqueBinary
 				target.ValidationDigest = [32]byte{}
 				target.Validator = nil
 			},
-			want: ErrInvalidCollection,
+			want: ErrInvalidTable,
 		},
 		{
 			name: "schema free digest",
-			mutate: func(target *CollectionTarget) {
+			mutate: func(target *TableTarget) {
 				target.Validation = ValidationOpaqueBinary
 				target.Validator = nil
 				target.ValidationDigest = testMutationValidationDigest
 			},
-			want: ErrInvalidCollection,
+			want: ErrInvalidTable,
 		},
 		{
 			name: "schema free validator",
-			mutate: func(target *CollectionTarget) {
+			mutate: func(target *TableTarget) {
 				target.Validation = ValidationOpaqueBinary
 				target.ValidationDigest = [32]byte{}
 				target.Validator = accepting
 			},
-			want: ErrInvalidCollection,
+			want: ErrInvalidTable,
 		},
 		{
 			name:   "validated",
-			mutate: func(*CollectionTarget) {},
+			mutate: func(*TableTarget) {},
 		},
 		{
 			name: "validated zero digest",
-			mutate: func(target *CollectionTarget) {
+			mutate: func(target *TableTarget) {
 				target.ValidationDigest = [32]byte{}
 			},
-			want: ErrInvalidCollection,
+			want: ErrInvalidTable,
 		},
 		{
 			name: "validated nil validator",
-			mutate: func(target *CollectionTarget) {
+			mutate: func(target *TableTarget) {
 				target.Validator = nil
 			},
-			want: ErrInvalidCollection,
+			want: ErrInvalidTable,
 		},
 		{
 			name: "unknown",
-			mutate: func(target *CollectionTarget) {
+			mutate: func(target *TableTarget) {
 				target.Validation = 255
 			},
-			want: ErrInvalidCollection,
+			want: ErrInvalidTable,
 		},
 	}
 	for _, test := range tests {
@@ -203,19 +203,19 @@ func TestCollectionTargetValidationProfiles(t *testing.T) {
 	schemaFreeUser.Validator = nil
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: schemaFreeUser}, fixture.log, fixture.machine.options,
-	); !errors.Is(err, ErrInvalidCollection) {
-		t.Fatalf("schema-free user Open error = %v, want ErrInvalidCollection", err)
+		UserTable{Name: "docs", Target: schemaFreeUser}, fixture.log, fixture.machine.options,
+	); !errors.Is(err, ErrInvalidTable) {
+		t.Fatalf("schema-free user Open error = %v, want ErrInvalidTable", err)
 	}
 	if err := fixture.system.validate(); err != nil {
 		t.Fatalf("opaque system target validation: %v", err)
 	}
 
-	for _, mutateSystem := range []func(*CollectionTarget){
-		func(system *CollectionTarget) {
+	for _, mutateSystem := range []func(*TableTarget){
+		func(system *TableTarget) {
 			system.ObserveMutationAttempt = func(AttemptedMutationKeys, error) {}
 		},
-		func(system *CollectionTarget) {
+		func(system *TableTarget) {
 			system.Validation = ValidationDeterministicMutation
 			system.ValidationDigest = testMutationValidationDigest
 			system.Validator = accepting
@@ -225,10 +225,10 @@ func TestCollectionTargetValidationProfiles(t *testing.T) {
 		mutateSystem(&system)
 		_, err := Open(
 			fixture.binding, fixture.bootstrap, system,
-			UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+			UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 		)
-		if !errors.Is(err, ErrInvalidCollection) {
-			t.Fatalf("non-schema-free system Open error = %v, want ErrInvalidCollection", err)
+		if !errors.Is(err, ErrInvalidTable) {
+			t.Fatalf("non-schema-free system Open error = %v, want ErrInvalidTable", err)
 		}
 	}
 }
@@ -333,7 +333,7 @@ func TestValidatedMutationResultMappingAndPrestageObserver(t *testing.T) {
 			validation: MutationValidationWrongShard, wantCode: ResultWrongShard,
 			wantFormat: ResultFormatMutation},
 		{name: "unknown",
-			validation: 0, wantError: ErrInvalidCollection},
+			validation: 0, wantError: ErrInvalidTable},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -366,7 +366,7 @@ func TestValidatedMutationResultMappingAndPrestageObserver(t *testing.T) {
 			if got := observed.snapshot(); len(got) != 0 {
 				t.Fatalf("pre-stage rejection observed keys: %q", got)
 			}
-			if fixture.user.Collection.Len() != 0 {
+			if fixture.user.Table.Len() != 0 {
 				t.Fatal("rejected mutation changed user collection")
 			}
 		})
@@ -458,7 +458,7 @@ func TestValidatedOpenScansRowsOnceAndBindsApplyContract(t *testing.T) {
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: reopenTarget}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: reopenTarget}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("matching reopen: %v", err)
@@ -478,7 +478,7 @@ func TestValidatedOpenScansRowsOnceAndBindsApplyContract(t *testing.T) {
 	}
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: rejecting}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: rejecting}, fixture.log, fixture.machine.options,
 	); !errors.Is(err, ErrSchemaProfile) {
 		t.Fatalf("rejecting reopen error = %v, want ErrSchemaProfile", err)
 	}
@@ -487,7 +487,7 @@ func TestValidatedOpenScansRowsOnceAndBindsApplyContract(t *testing.T) {
 	wrongDigest.ValidationDigest[0] ^= 0xff
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: wrongDigest}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: wrongDigest}, fixture.log, fixture.machine.options,
 	); !errors.Is(err, ErrStateCorrupt) {
 		t.Fatalf("wrong digest reopen error = %v, want ErrStateCorrupt", err)
 	}
@@ -496,7 +496,7 @@ func TestValidatedOpenScansRowsOnceAndBindsApplyContract(t *testing.T) {
 	wrongCompletionBound.MaxSessions++
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: reopenTarget}, fixture.log, wrongCompletionBound,
+		UserTable{Name: "docs", Target: reopenTarget}, fixture.log, wrongCompletionBound,
 	); !errors.Is(err, ErrStateCorrupt) {
 		t.Fatalf("wrong completion bound reopen error = %v, want ErrStateCorrupt", err)
 	}
@@ -523,13 +523,13 @@ func TestValidatedOpenAndExplicitAuditRouteEveryExtantRow(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(3), command); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.user.Collection.Put([]byte("outside"), []byte(`{"n":2}`)); err != nil {
+	if _, err := fixture.user.Table.Put([]byte("outside"), []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	); !errors.Is(err, ErrSchemaProfile) {
 		t.Fatalf("wrong-shard reopen = %v, want ErrSchemaProfile", err)
 	}
@@ -608,7 +608,7 @@ func TestMutationAttemptObserverCoversDefiniteTransactionSetupFailure(t *testing
 	}
 	open := commandValue(fixture.binding, 1)
 	applySessionOpen(t, fixture.machine, 2, open)
-	beforeGeneration := fixture.user.Collection.Generation()
+	beforeGeneration := fixture.user.Table.Generation()
 	storeio.ProgramTxnMarkerCreateFault(storeio.TxnMarkerFaultPlan{
 		Phase: storeio.TxnMarkerFaultCreateHeaderWrite,
 	})
@@ -633,10 +633,10 @@ func TestMutationAttemptObserverCoversDefiniteTransactionSetupFailure(t *testing
 		!errors.Is(got[0], storeio.ErrFaultInjected) {
 		t.Fatalf("definite-failure observer errors = %v", got)
 	}
-	if got := fixture.user.Collection.Generation(); got != beforeGeneration {
+	if got := fixture.user.Table.Generation(); got != beforeGeneration {
 		t.Fatalf("user generation = %d, want unchanged %d", got, beforeGeneration)
 	}
-	if err := fixture.user.Collection.PersistenceError(); err != nil {
+	if err := fixture.user.Table.PersistenceError(); err != nil {
 		t.Fatalf("user persistence error = %v, want nil for definite setup failure", err)
 	}
 }
@@ -696,8 +696,8 @@ func TestCanonicalImageDigestGolden(t *testing.T) {
 	}
 	if _, err := canonicalImageDigest(
 		"docs", ValidationOpaqueBinary, [32]byte{}, nil, nil, overlay,
-	); !errors.Is(err, ErrInvalidCollection) {
-		t.Fatalf("schema-free image digest error = %v, want ErrInvalidCollection", err)
+	); !errors.Is(err, ErrInvalidTable) {
+		t.Fatalf("schema-free image digest error = %v, want ErrInvalidTable", err)
 	}
 	validated, err := canonicalImageDigest(
 		"docs", ValidationDeterministicMutation, testMutationValidationDigest,

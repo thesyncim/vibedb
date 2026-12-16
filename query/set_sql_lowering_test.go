@@ -38,7 +38,7 @@ func TestSQLSetLoweringAllSixModesStableOrderAndFirstSchema(t *testing.T) {
 			var execution Exec
 			cursor, err := statement.RunInto(
 				&execution,
-				FromDatabase(database.Snapshot(), statement.Collection()), nil,
+				FromDatabase(database.Snapshot(), statement.Table()), nil,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -563,7 +563,7 @@ func TestSQLSetLoweringScopedTailsAndAbsoluteParameters(t *testing.T) {
 	var execution Exec
 	cursor, err := statement.RunInto(
 		&execution,
-		FromDatabase(database.Snapshot(), statement.Collection()), args,
+		FromDatabase(database.Snapshot(), statement.Table()), args,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -618,10 +618,10 @@ func TestSQLSetLoweringCatalogClassificationAndCTEReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if single.RequiresCatalog() || single.Collection() != "set_left" {
+	if single.RequiresCatalog() || single.Table() != "set_left" {
 		single.Release()
 		t.Fatalf("single dependency classified as catalog: %v/%q",
-			single.RequiresCatalog(), single.Collection())
+			single.RequiresCatalog(), single.Table())
 	}
 	single.Release()
 
@@ -640,7 +640,7 @@ func TestSQLSetLoweringCatalogClassificationAndCTEReuse(t *testing.T) {
 	var execution Exec
 	cursor, err := multi.RunInto(
 		&execution,
-		FromDatabase(database.Snapshot(), multi.Collection()),
+		FromDatabase(database.Snapshot(), multi.Table()),
 		[]any{int64(1), int64(4)},
 	)
 	if err != nil {
@@ -666,7 +666,7 @@ func TestSQLSetLoweringCatalogClassificationAndCTEReuse(t *testing.T) {
 	var sharedExecution Exec
 	sharedCursor, err := shared.RunInto(
 		&sharedExecution,
-		FromDatabase(database.Snapshot(), shared.Collection()),
+		FromDatabase(database.Snapshot(), shared.Table()),
 		[]any{int64(1)},
 	)
 	if err != nil {
@@ -702,7 +702,7 @@ func TestSQLSetLoweringGroupedTailUsesIntermediateLimits(t *testing.T) {
 	execution.Options.IntermediateBytes = 1 << 20
 	cursor, err := statement.RunInto(
 		&execution,
-		FromDatabase(database.Snapshot(), statement.Collection()),
+		FromDatabase(database.Snapshot(), statement.Table()),
 		nil,
 	)
 	if err != nil {
@@ -732,7 +732,7 @@ func TestSQLSetLoweringCancellationNoPartialAndWarmZeroAlloc(t *testing.T) {
 	defer statement.Release()
 	low, high, limit := int64(1), int64(4), int64(3)
 	args := []any{&low, &high, &limit}
-	source := FromDatabase(database.Snapshot(), statement.Collection())
+	source := FromDatabase(database.Snapshot(), statement.Table())
 	var cancel CancelFlag
 	var execution Exec
 	execution.Options.Cancel = &cancel

@@ -39,7 +39,7 @@ const (
 	tailReclaimMaxRootAdvances = 5
 )
 
-func (c *Collection) canTrimTailFreeExtent(
+func (c *Table) canTrimTailFreeExtent(
 	tx *storeio.WriteTransaction, state *fileStoreState, foldLimit int,
 ) bool {
 	if c == nil || tx == nil || state == nil ||
@@ -72,7 +72,7 @@ func (c *Collection) canTrimTailFreeExtent(
 	return tx.RemainingPages() >= needPages
 }
 
-func (c *Collection) tailTrimFloorLocked(state *fileStoreState) uint64 {
+func (c *Table) tailTrimFloorLocked(state *fileStoreState) uint64 {
 	var floor uint64
 	if extent, ok := storeio.StateRootPageCatalogExtent(state.root); ok {
 		floor = max(floor, extent.Offset+extent.Length)
@@ -100,7 +100,7 @@ func (c *Collection) tailTrimFloorLocked(state *fileStoreState) uint64 {
 //
 // The caller holds c.writer.Lock(). Because c.observedFileSize tracks the
 // highest known file size, the common steady-state path performs zero syscalls.
-func (c *Collection) truncateTailIfSafeLocked() error {
+func (c *Table) truncateTailIfSafeLocked() error {
 	if c == nil || c.file == nil || c.committer == nil {
 		return nil
 	}
@@ -158,7 +158,7 @@ func (c *Collection) truncateTailIfSafeLocked() error {
 	return nil
 }
 
-func (c *Collection) trailingReusableBytesLocked(fileEnd uint64) uint64 {
+func (c *Table) trailingReusableBytesLocked(fileEnd uint64) uint64 {
 	if len(c.reusable) == 0 {
 		return 0
 	}
@@ -169,7 +169,7 @@ func (c *Collection) trailingReusableBytesLocked(fileEnd uint64) uint64 {
 	return 0
 }
 
-func (c *Collection) totalReusableBytesLocked() uint64 {
+func (c *Table) totalReusableBytesLocked() uint64 {
 	var total uint64
 	for _, extent := range c.reusable {
 		total += extent.Length
@@ -177,7 +177,7 @@ func (c *Collection) totalReusableBytesLocked() uint64 {
 	return total
 }
 
-func (c *Collection) hasHighFreeLogPagesLocked(fileEnd uint64) bool {
+func (c *Table) hasHighFreeLogPagesLocked(fileEnd uint64) bool {
 	if len(c.reusable) == 0 {
 		return false
 	}
@@ -204,7 +204,7 @@ func (c *Collection) hasHighFreeLogPagesLocked(fileEnd uint64) bool {
 	return false
 }
 
-func (c *Collection) markHighFreeSegmentsDirtyLocked(fileEnd uint64) {
+func (c *Table) markHighFreeSegmentsDirtyLocked(fileEnd uint64) {
 	if len(c.reusable) == 0 {
 		return
 	}
@@ -234,7 +234,7 @@ func tailRelocateThresholdMet(reusableBytes, fileEnd uint64) bool {
 		reusableBytes >= fileEnd/4
 }
 
-func (c *Collection) canLiftPendingRetirementsLocked(stats storeio.ExtentReclaimerStats) bool {
+func (c *Table) canLiftPendingRetirementsLocked(stats storeio.ExtentReclaimerStats) bool {
 	if stats.Pending == 0 || stats.PendingBytes == 0 {
 		return false
 	}
@@ -244,7 +244,7 @@ func (c *Collection) canLiftPendingRetirementsLocked(stats storeio.ExtentReclaim
 	return true
 }
 
-func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
+func (c *Table) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
 	if state == nil || state.root.MigrationManifestOffset != 0 {
 		return false
 	}
@@ -275,7 +275,7 @@ func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool 
 	return false
 }
 
-func (c *Collection) hasWALBackedTailReclaimWorkLocked() bool {
+func (c *Table) hasWALBackedTailReclaimWorkLocked() bool {
 	if c == nil || c.closed || c.journalReplaying || c.file == nil || c.committer == nil ||
 		c.onlineMigrationObserver != nil || c.primaryStructuralActive ||
 		c.options.PhysicalCapacityBytes != 0 ||
@@ -301,7 +301,7 @@ func (c *Collection) hasWALBackedTailReclaimWorkLocked() bool {
 // or churn left substantial unpinned space at the file tail. No background
 // goroutines are used, no live documents are scanned, and active snapshots
 // immediately veto the pass.
-func (c *Collection) reclaimTrailingSpaceLocked() {
+func (c *Table) reclaimTrailingSpaceLocked() {
 	if c == nil || c.closed || c.journalReplaying || c.file == nil || c.committer == nil ||
 		c.onlineMigrationObserver != nil ||
 		c.options.PhysicalCapacityBytes != 0 ||
@@ -383,7 +383,7 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 	}
 }
 
-func (c *Collection) relocateTailLeavesLocked() {
+func (c *Table) relocateTailLeavesLocked() {
 	if c.freeNonResident != 0 {
 		return
 	}
@@ -426,7 +426,7 @@ func (c *Collection) relocateTailLeavesLocked() {
 	}
 }
 
-func (c *Collection) hasLowerHoleForOverflowLocked(
+func (c *Table) hasLowerHoleForOverflowLocked(
 	head storeio.PageRef, fileEnd uint64,
 ) bool {
 	if head.Offset < fileEnd/2 {
@@ -444,7 +444,7 @@ func (c *Collection) hasLowerHoleForOverflowLocked(
 	return false
 }
 
-func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool, err error) {
+func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool, err error) {
 	router := c.primaryRouter.Load()
 	if router == nil || router.Len() == 0 || len(c.reusable) == 0 {
 		return false, nil
@@ -846,205 +846,205 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 	}
 
 	{
-	anchorPage, err := tx.AllocateLow(
-		storeio.PagePrimaryAnchor,
-		storeio.SegmentedTabletRouterAnchorPageBytes,
-		path.anchorRoute.Ref.LogicalID,
-	)
-	if err != nil {
-		return false, err
-	}
-	cow, err := path.tablet.RewriteHandle(
-		c.primaryRootScratch,
-		anchorPage.Bytes(),
-		generation, path.leafRoute, nextLeaf,
-		path.leafRoute.Zone, anchorPage.Ref(), &path.anchor,
-	)
-	if err != nil {
-		return false, err
-	}
-	if err = anchorPage.Stage(); err != nil {
-		return false, err
-	}
-
-	tabletPage, err := tx.AllocateLow(
-		storeio.PageTabletRoute,
-		storeio.GlobalTabletCatalogTabletBytes,
-		path.tabletRoute.Ref.LogicalID,
-	)
-	if err != nil {
-		return false, err
-	}
-	locator, ok := path.tablet.LocatorRef()
-	if !ok {
-		return false, storeio.ErrGlobalTabletCatalogCorrupt
-	}
-	var retiredLocator storeio.PageRef
-	if locator != (storeio.PageRef{}) && locator.Offset > lowOffset+tailRelocateMinFreeBytes {
-		locatorLease, locErr := c.cache.Acquire(locator)
-		if locErr != nil {
-			err = locErr
+		anchorPage, err := tx.AllocateLow(
+			storeio.PagePrimaryAnchor,
+			storeio.SegmentedTabletRouterAnchorPageBytes,
+			path.anchorRoute.Ref.LogicalID,
+		)
+		if err != nil {
 			return false, err
 		}
-		locatorPage, locAllocErr := tx.AllocateLow(
-			locator.Kind, locator.Length, locator.LogicalID,
+		cow, err := path.tablet.RewriteHandle(
+			c.primaryRootScratch,
+			anchorPage.Bytes(),
+			generation, path.leafRoute, nextLeaf,
+			path.leafRoute.Zone, anchorPage.Ref(), &path.anchor,
 		)
-		if locAllocErr != nil {
+		if err != nil {
+			return false, err
+		}
+		if err = anchorPage.Stage(); err != nil {
+			return false, err
+		}
+
+		tabletPage, err := tx.AllocateLow(
+			storeio.PageTabletRoute,
+			storeio.GlobalTabletCatalogTabletBytes,
+			path.tabletRoute.Ref.LogicalID,
+		)
+		if err != nil {
+			return false, err
+		}
+		locator, ok := path.tablet.LocatorRef()
+		if !ok {
+			return false, storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		var retiredLocator storeio.PageRef
+		if locator != (storeio.PageRef{}) && locator.Offset > lowOffset+tailRelocateMinFreeBytes {
+			locatorLease, locErr := c.cache.Acquire(locator)
+			if locErr != nil {
+				err = locErr
+				return false, err
+			}
+			locatorPage, locAllocErr := tx.AllocateLow(
+				locator.Kind, locator.Length, locator.LogicalID,
+			)
+			if locAllocErr != nil {
+				locatorLease.Release()
+				err = locAllocErr
+				return false, err
+			}
+			locCopyErr := storeio.CopyPageWithGeneration(
+				locatorPage.Bytes(), locatorLease.Page(), generation,
+			)
 			locatorLease.Release()
-			err = locAllocErr
-			return false, err
+			if locCopyErr != nil {
+				err = locCopyErr
+				return false, err
+			}
+			if err = locatorPage.Stage(); err != nil {
+				return false, err
+			}
+			retiredLocator = locator
+			locator = locatorPage.Ref()
 		}
-		locCopyErr := storeio.CopyPageWithGeneration(
-			locatorPage.Bytes(), locatorLease.Page(), generation,
-		)
-		locatorLease.Release()
-		if locCopyErr != nil {
-			err = locCopyErr
-			return false, err
-		}
-		if err = locatorPage.Stage(); err != nil {
-			return false, err
-		}
-		retiredLocator = locator
-		locator = locatorPage.Ref()
-	}
-	bounds := c.primaryMutationBounds(tx)
-	if _, err = storeio.EncodeGlobalTabletCatalogTabletRoot(
-		tabletPage.Bytes(),
-		storeio.PageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: tabletPage.Ref().LogicalID,
-			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-				storeio.SegmentedTabletRouterRootBytes,
-			Kind: storeio.PageTabletRoute,
-		},
-		bounds, locator, cow.Root,
-	); err != nil {
-		return false, err
-	}
-	if err = tabletPage.Stage(); err != nil {
-		return false, err
-	}
-
-	catalogPage, err := tx.AllocateLow(
-		storeio.PagePrimaryCatalog,
-		storeio.GlobalTabletCatalogNodeBytes,
-		path.catalogLease.Header().LogicalID,
-	)
-	if err != nil {
-		return false, err
-	}
-	bounds = c.primaryMutationBounds(tx)
-	if _, err = path.catalog.RewriteHandle(
-		catalogPage.Bytes(), generation, bounds,
-		path.tabletRoute.ID, tabletPage.Ref(),
-	); err != nil {
-		return false, err
-	}
-	if err = catalogPage.Stage(); err != nil {
-		return false, err
-	}
-
-	childID := path.catalogRoute.ID
-	childRef := catalogPage.Ref()
-	if path.hasBranch {
-		branchPage, allocateErr := tx.AllocateLow(
-			storeio.PagePrimaryCatalog,
-			storeio.GlobalTabletCatalogNodeBytes,
-			path.branchLease.Header().LogicalID,
-		)
-		if allocateErr != nil {
-			err = allocateErr
-			return false, err
-		}
-		bounds = c.primaryMutationBounds(tx)
-		if _, err = path.branch.RewriteHandle(
-			branchPage.Bytes(), generation, bounds,
-			path.catalogRoute.ID, catalogPage.Ref(),
+		bounds := c.primaryMutationBounds(tx)
+		if _, err = storeio.EncodeGlobalTabletCatalogTabletRoot(
+			tabletPage.Bytes(),
+			storeio.PageHeader{
+				StoreID: c.storeID, Generation: generation,
+				LogicalID: tabletPage.Ref().LogicalID,
+				PageSize:  storeio.GlobalTabletCatalogTabletBytes,
+				PayloadLength: storeio.GlobalTabletCatalogRootHeader +
+					storeio.SegmentedTabletRouterRootBytes,
+				Kind: storeio.PageTabletRoute,
+			},
+			bounds, locator, cow.Root,
 		); err != nil {
 			return false, err
 		}
-		if err = branchPage.Stage(); err != nil {
+		if err = tabletPage.Stage(); err != nil {
 			return false, err
 		}
-		childID = path.rootRoute.ID
-		childRef = branchPage.Ref()
-	}
 
-	rootPage, err := tx.AllocateLow(
-		storeio.PagePrimaryCatalog,
-		storeio.GlobalTabletCatalogRootBytes,
-		state.root.PrimaryRoot.LogicalID,
-	)
-	if err != nil {
-		return false, err
-	}
-	bounds = c.primaryMutationBounds(tx)
-	if _, err = path.root.RewriteHandle(
-		rootPage.Bytes(), generation, bounds, childID, childRef,
-	); err != nil {
-		return false, err
-	}
-	if err = rootPage.Stage(); err != nil {
-		return false, err
-	}
-	if !router.CanUpdateLeaf(target, nextLeaf, generation) {
-		err = storeio.ErrSegmentedTabletRouterCorrupt
-		return false, err
-	}
-	// Check every newly allocated page in the relocation so we never commit a
-	// relocation that spilled above highestLive (or grew fileEnd).
-	newMaxEnd := max(
-		nextLeaf.Offset+uint64(nextLeaf.Length),
-		anchorPage.Ref().Offset+uint64(anchorPage.Ref().Length),
-		tabletPage.Ref().Offset+uint64(tabletPage.Ref().Length),
-		catalogPage.Ref().Offset+uint64(catalogPage.Ref().Length),
-		childRef.Offset+uint64(childRef.Length),
-		rootPage.Ref().Offset+uint64(rootPage.Ref().Length),
-	)
-	if retiredLocator != (storeio.PageRef{}) {
-		newMaxEnd = max(newMaxEnd, locator.Offset+uint64(locator.Length))
-	}
-	if len(retiredOverflows) > 0 {
-		if newMaxOverflowEnd >= oldMaxOverflowEnd || newMaxEnd > state.fileEnd {
+		catalogPage, err := tx.AllocateLow(
+			storeio.PagePrimaryCatalog,
+			storeio.GlobalTabletCatalogNodeBytes,
+			path.catalogLease.Header().LogicalID,
+		)
+		if err != nil {
+			return false, err
+		}
+		bounds = c.primaryMutationBounds(tx)
+		if _, err = path.catalog.RewriteHandle(
+			catalogPage.Bytes(), generation, bounds,
+			path.tabletRoute.ID, tabletPage.Ref(),
+		); err != nil {
+			return false, err
+		}
+		if err = catalogPage.Stage(); err != nil {
+			return false, err
+		}
+
+		childID := path.catalogRoute.ID
+		childRef := catalogPage.Ref()
+		if path.hasBranch {
+			branchPage, allocateErr := tx.AllocateLow(
+				storeio.PagePrimaryCatalog,
+				storeio.GlobalTabletCatalogNodeBytes,
+				path.branchLease.Header().LogicalID,
+			)
+			if allocateErr != nil {
+				err = allocateErr
+				return false, err
+			}
+			bounds = c.primaryMutationBounds(tx)
+			if _, err = path.branch.RewriteHandle(
+				branchPage.Bytes(), generation, bounds,
+				path.catalogRoute.ID, catalogPage.Ref(),
+			); err != nil {
+				return false, err
+			}
+			if err = branchPage.Stage(); err != nil {
+				return false, err
+			}
+			childID = path.rootRoute.ID
+			childRef = branchPage.Ref()
+		}
+
+		rootPage, err := tx.AllocateLow(
+			storeio.PagePrimaryCatalog,
+			storeio.GlobalTabletCatalogRootBytes,
+			state.root.PrimaryRoot.LogicalID,
+		)
+		if err != nil {
+			return false, err
+		}
+		bounds = c.primaryMutationBounds(tx)
+		if _, err = path.root.RewriteHandle(
+			rootPage.Bytes(), generation, bounds, childID, childRef,
+		); err != nil {
+			return false, err
+		}
+		if err = rootPage.Stage(); err != nil {
+			return false, err
+		}
+		if !router.CanUpdateLeaf(target, nextLeaf, generation) {
+			err = storeio.ErrSegmentedTabletRouterCorrupt
+			return false, err
+		}
+		// Check every newly allocated page in the relocation so we never commit a
+		// relocation that spilled above highestLive (or grew fileEnd).
+		newMaxEnd := max(
+			nextLeaf.Offset+uint64(nextLeaf.Length),
+			anchorPage.Ref().Offset+uint64(anchorPage.Ref().Length),
+			tabletPage.Ref().Offset+uint64(tabletPage.Ref().Length),
+			catalogPage.Ref().Offset+uint64(catalogPage.Ref().Length),
+			childRef.Offset+uint64(childRef.Length),
+			rootPage.Ref().Offset+uint64(rootPage.Ref().Length),
+		)
+		if retiredLocator != (storeio.PageRef{}) {
+			newMaxEnd = max(newMaxEnd, locator.Offset+uint64(locator.Length))
+		}
+		if len(retiredOverflows) > 0 {
+			if newMaxOverflowEnd >= oldMaxOverflowEnd || newMaxEnd > state.fileEnd {
+				_ = tx.Abort()
+				return false, nil
+			}
+		} else if overflowDriven || newMaxEnd >= highestLive {
 			_ = tx.Abort()
 			return false, nil
 		}
-	} else if overflowDriven || newMaxEnd >= highestLive {
-		_ = tx.Abort()
-		return false, nil
-	}
 
-	for _, ref := range [...]storeio.PageRef{
-		path.leafRoute.Ref,
-		path.anchorRoute.Ref,
-		path.tabletRoute.Ref,
-		path.catalogRef,
-	} {
-		if err = c.appendPrimaryRetirement(state, ref); err != nil {
+		for _, ref := range [...]storeio.PageRef{
+			path.leafRoute.Ref,
+			path.anchorRoute.Ref,
+			path.tabletRoute.Ref,
+			path.catalogRef,
+		} {
+			if err = c.appendPrimaryRetirement(state, ref); err != nil {
+				return false, err
+			}
+		}
+		for _, ref := range retiredOverflows {
+			if err = c.appendPrimaryRetirement(state, ref); err != nil {
+				return false, err
+			}
+		}
+		if retiredLocator != (storeio.PageRef{}) {
+			if err = c.appendPrimaryRetirement(state, retiredLocator); err != nil {
+				return false, err
+			}
+		}
+		if path.hasBranch {
+			if err = c.appendPrimaryRetirement(state, path.branchRef); err != nil {
+				return false, err
+			}
+		}
+		if err = c.appendPrimaryRetirement(state, state.root.PrimaryRoot); err != nil {
 			return false, err
 		}
-	}
-	for _, ref := range retiredOverflows {
-		if err = c.appendPrimaryRetirement(state, ref); err != nil {
-			return false, err
-		}
-	}
-	if retiredLocator != (storeio.PageRef{}) {
-		if err = c.appendPrimaryRetirement(state, retiredLocator); err != nil {
-			return false, err
-		}
-	}
-	if path.hasBranch {
-		if err = c.appendPrimaryRetirement(state, path.branchRef); err != nil {
-			return false, err
-		}
-	}
-	if err = c.appendPrimaryRetirement(state, state.root.PrimaryRoot); err != nil {
-		return false, err
-	}
-	nextPrimaryRoot = rootPage.Ref()
+		nextPrimaryRoot = rootPage.Ref()
 	}
 
 stageTailRelocateState:
@@ -1082,7 +1082,7 @@ stageTailRelocateState:
 	return true, nil
 }
 
-func (c *Collection) advanceFreeReclaimRootLocked() (err error) {
+func (c *Table) advanceFreeReclaimRootLocked() (err error) {
 	state := c.state.Load()
 	if state == nil || c.closed {
 		return ErrClosed

@@ -318,12 +318,12 @@ func TestFilePrimaryBufferedCrashBoundary(t *testing.T) {
 	}
 
 	before := clonePrimaryCrashFile(t, file, "before-checkpoint.vibe")
-	beforeCollection, err := Open(before, options)
+	beforeTable, err := Open(before, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertPrimaryRaw(t, beforeCollection, keys[500], values[500], true)
-	if err := beforeCollection.Close(); err != nil {
+	assertPrimaryRaw(t, beforeTable, keys[500], values[500], true)
+	if err := beforeTable.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := before.Close(); err != nil {
@@ -340,12 +340,12 @@ func TestFilePrimaryBufferedCrashBoundary(t *testing.T) {
 		t.Fatal("checkpoint retained pending unified row overlay")
 	}
 	after := clonePrimaryCrashFile(t, file, "after-checkpoint.vibe")
-	afterCollection, err := Open(after, options)
+	afterTable, err := Open(after, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertPrimaryRaw(t, afterCollection, keys[500], updated, true)
-	if err := afterCollection.Close(); err != nil {
+	assertPrimaryRaw(t, afterTable, keys[500], updated, true)
+	if err := afterTable.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := after.Close(); err != nil {
@@ -639,7 +639,7 @@ func TestFilePrimaryBufferedOverlayCapacityForcesFold(t *testing.T) {
 }
 
 func TestFilePrimaryOverlayFoldStatsExcludeDeviceCheckpoints(t *testing.T) {
-	open := func(t *testing.T) (*Collection, []string) {
+	open := func(t *testing.T) (*Table, []string) {
 		t.Helper()
 		built, keys, _ := buildFilePrimaryCorpus(t, 1_000)
 		options := Options{
@@ -657,7 +657,7 @@ func TestFilePrimaryOverlayFoldStatsExcludeDeviceCheckpoints(t *testing.T) {
 		return collection, keys
 	}
 	assertFold := func(
-		t *testing.T, collection *Collection, before Stats,
+		t *testing.T, collection *Table, before Stats,
 		wantDeviceCommits uint64, reason primaryMaterializationReason,
 	) {
 		t.Helper()
@@ -1187,7 +1187,7 @@ func runPrimaryMutationDifferential(
 
 func assertPrimaryRaw(
 	t testing.TB,
-	collection *Collection,
+	collection *Table,
 	key string,
 	want []byte,
 	wantOK bool,

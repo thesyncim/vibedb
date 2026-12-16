@@ -17,7 +17,7 @@ import (
 func TestPrimaryBatchCompactWindowKeepsUnindexedWideStripe(t *testing.T) {
 	const rows = 300
 	options := primaryLargeTopologyOptions(rows)
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	start := collection.Stats()
 
 	if err := collection.Update(func(batch *WriteBatch) error {
@@ -45,7 +45,7 @@ func TestPrimaryBatchCompactWindowMixedWideMutations(t *testing.T) {
 	options.MaxBatchBytes = 1 << 20
 	options.InlineValueBytes = 4 << 10
 	options.MaxDocumentBytes = 4 << 10
-	collection, file := openBatchCollection(t, options)
+	collection, file := openBatchTable(t, options)
 	want := make(map[string][]byte, rows+1)
 	for row := range rows {
 		key := fmt.Sprintf("wide-%04d", row)
@@ -128,11 +128,11 @@ func TestPrimaryBatchCompactWindowMixedWideMutations(t *testing.T) {
 		t.Fatalf("flush mixed wide rows: %v", err)
 	}
 	if err := collection.Close(); err != nil {
-		t.Fatalf("close mixed wide collection: %v", err)
+		t.Fatalf("close mixed wide table: %v", err)
 	}
 	reopened, err := Open(file, options)
 	if err != nil {
-		t.Fatalf("reopen mixed wide collection: %v", err)
+		t.Fatalf("reopen mixed wide table: %v", err)
 	}
 	defer reopened.Close()
 	reopenedSnapshot, err := reopened.Snapshot()
@@ -153,7 +153,7 @@ func TestPrimaryBatchCompactWindowSplitsAtFormatRowLimit(t *testing.T) {
 	options.ResidentBytes = 512 << 20
 	options.InlineValueBytes = 256
 	options.MaxDocumentBytes = 256
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	start := collection.Stats()
 	if err := collection.Update(func(batch *WriteBatch) error {
 		for row := range rows {
@@ -208,7 +208,7 @@ func TestPrimaryBatchCompactWindowKeepsDeclaredSlotGeometry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const rows = 300
 			options := primaryLargeTopologyOptions(rows + storeio.CommonPrimaryLeafWideSlots)
-			collection, _ := openBatchCollection(t, options)
+			collection, _ := openBatchTable(t, options)
 			if err := collection.Update(func(batch *WriteBatch) error {
 				for row := range rows {
 					key := fmt.Appendf(nil, "wide-%04d", row)

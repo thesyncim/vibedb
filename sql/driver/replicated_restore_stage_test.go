@@ -129,18 +129,18 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 
 	core := target.connector.db
 	core.mu.RLock()
-	if core.replicatedApplyCollection.Len() != 0 || core.replicatedCaptureCollection.Len() != 0 {
+	if core.replicatedApplyTable.Len() != 0 || core.replicatedCaptureTable.Len() != 0 {
 		core.mu.RUnlock()
 		t.Fatal("restore copied source system or capture authority")
 	}
-	baseCollection := core.tables["docs"].collection
-	globalCollection := core.tables["email_claims"].collection
+	baseTable := core.tables["docs"].collection
+	globalTable := core.tables["email_claims"].collection
 	core.mu.RUnlock()
-	if value, found, readErr := baseCollection.AppendRaw(nil, baseKey); readErr != nil ||
+	if value, found, readErr := baseTable.AppendRaw(nil, baseKey); readErr != nil ||
 		!found || !bytes.Equal(value, document) {
 		t.Fatalf("base image value=%q found=%v err=%v", value, found, readErr)
 	}
-	if value, found, readErr := globalCollection.AppendRaw(nil, globalKey); readErr != nil ||
+	if value, found, readErr := globalTable.AppendRaw(nil, globalKey); readErr != nil ||
 		!found || !bytes.Equal(value, locator) {
 		t.Fatalf("global image value=%q found=%v err=%v", value, found, readErr)
 	}
@@ -207,10 +207,10 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	}
 	reopenedCore := reopened.connector.db
 	reopenedCore.mu.RLock()
-	capCol := reopenedCore.replicatedCaptureCollection
+	capCol := reopenedCore.replicatedCaptureTable
 	reopenedCore.mu.RUnlock()
 	if capCol != nil {
-		t.Fatalf("resumed restored bundle unexpectedly materialized capture collection %p", capCol)
+		t.Fatalf("resumed restored bundle unexpectedly materialized capture table %p", capCol)
 	}
 }
 

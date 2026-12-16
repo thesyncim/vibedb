@@ -33,7 +33,7 @@ func TestUpdateClosureReentrancyAllCombinations(t *testing.T) {
 	t.Parallel()
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	if _, err := db.Collection("c").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("c").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,7 +52,7 @@ func TestUpdateClosureReentrancyAllCombinations(t *testing.T) {
 			outerErr := tc.outer(func(tx *Tx) error {
 				innerErr = tc.inner(func(*Tx) error { return nil })
 				// Outer closure must remain intact after inner refusal.
-				got, ok, err := tx.Collection("c").Get("k")
+				got, ok, err := tx.Table("c").Get("k")
 				if err != nil || !ok || len(got) == 0 {
 					return fmt.Errorf("outer Get after nested refusal: ok=%v err=%v", ok, err)
 				}
@@ -73,7 +73,7 @@ func TestUpdateClosureShardSpillAndReclaimConcurrent(t *testing.T) {
 	t.Parallel()
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	if _, err := db.Collection("c").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("c").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -101,7 +101,7 @@ func TestUpdateClosureShardSpillAndReclaimConcurrent(t *testing.T) {
 				if nested := db.Update(func(*Tx) error { return nil }); !errors.Is(nested, ErrTxNested) {
 					return fmt.Errorf("worker %d nested Update = %v, want ErrTxNested", idx, nested)
 				}
-				_, _, err := tx.Collection("c").Get("k")
+				_, _, err := tx.Table("c").Get("k")
 				return err
 			})
 			if err != nil {
@@ -131,10 +131,10 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 		t.Run(fmt.Sprint(profile), func(t *testing.T) {
 			t.Parallel()
 			db := openSerializableDB(t, profile)
-			if _, err := db.Collection("a").Put("k", []byte(`{"v":1}`)); err != nil {
+			if _, err := db.Table("a").Put("k", []byte(`{"v":1}`)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Collection("b").Put("k", []byte(`{"v":1}`)); err != nil {
+			if _, err := db.Table("b").Put("k", []byte(`{"v":1}`)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -143,13 +143,13 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 			func() {
 				defer func() { recovered = recover() }()
 				_ = db.Update(func(tx *Tx) error {
-					if _, _, err := tx.Collection("a").Get("k"); err != nil {
+					if _, _, err := tx.Table("a").Get("k"); err != nil {
 						return err
 					}
-					if _, err := tx.Collection("a").Put("k", []byte(`{"v":99}`)); err != nil {
+					if _, err := tx.Table("a").Put("k", []byte(`{"v":99}`)); err != nil {
 						return err
 					}
-					if _, err := tx.Collection("b").Put("k", []byte(`{"v":99}`)); err != nil {
+					if _, err := tx.Table("b").Put("k", []byte(`{"v":99}`)); err != nil {
 						return err
 					}
 					panic("update-boom")
@@ -160,11 +160,11 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 			}
 			// Must NOT be stuck in updateDepth, and writes must be rolled back.
 			if err := db.View(func(tx *Tx) error {
-				gotA, okA, err := tx.Collection("a").Get("k")
+				gotA, okA, err := tx.Table("a").Get("k")
 				if err != nil || !okA || string(gotA) != `{"v":1}` {
 					return fmt.Errorf("a after panic = %q,%v,%v", gotA, okA, err)
 				}
-				gotB, okB, err := tx.Collection("b").Get("k")
+				gotB, okB, err := tx.Table("b").Get("k")
 				if err != nil || !okB || string(gotB) != `{"v":1}` {
 					return fmt.Errorf("b after panic = %q,%v,%v", gotB, okB, err)
 				}
@@ -178,7 +178,7 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 			func() {
 				defer func() { recovered = recover() }()
 				_ = db.View(func(tx *Tx) error {
-					if _, _, err := tx.Collection("a").Get("k"); err != nil {
+					if _, _, err := tx.Table("a").Get("k"); err != nil {
 						return err
 					}
 					panic("view-boom")
@@ -193,7 +193,7 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 			go func() {
 				defer close(done)
 				_ = db.Update(func(tx *Tx) error {
-					_, _ = tx.Collection("a").Put("k", []byte(`{"v":77}`))
+					_, _ = tx.Table("a").Put("k", []byte(`{"v":77}`))
 					runtime.Goexit()
 					return nil
 				})
@@ -204,7 +204,7 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 			go func() {
 				defer close(doneView)
 				_ = db.View(func(tx *Tx) error {
-					_, _, _ = tx.Collection("a").Get("k")
+					_, _, _ = tx.Table("a").Get("k")
 					runtime.Goexit()
 					return nil
 				})
@@ -213,7 +213,7 @@ func TestUpdateAndViewPanicAndGoexitSurvivability(t *testing.T) {
 
 			// Verify data intact, closure shards empty, clock quiescent, and
 			// Close succeeds (proving zero leaked snapshot leases!).
-			got, ok, err := db.Collection("a").Get("k")
+			got, ok, err := db.Table("a").Get("k")
 			if err != nil || !ok || string(got) != `{"v":1}` {
 				t.Fatalf("a after Goexit = %q,%v,%v", got, ok, err)
 			}
@@ -237,7 +237,7 @@ func TestUpdateAndViewConcurrentPanicAndReentrancyRace(t *testing.T) {
 			t.Parallel()
 			db := openSerializableDB(t, profile)
 			for i := range 8 {
-				if _, err := db.Collection("items").Put(
+				if _, err := db.Table("items").Put(
 					fmt.Sprintf("k%d", i), []byte(`{"n":0}`),
 				); err != nil {
 					t.Fatal(err)
@@ -262,7 +262,7 @@ func TestUpdateAndViewConcurrentPanicAndReentrancyRace(t *testing.T) {
 							func() {
 								defer func() { p = recover() }()
 								_ = db.Update(func(tx *Tx) error {
-									_, _ = tx.Collection("items").Put(key, []byte(`{"n":-1}`))
+									_, _ = tx.Table("items").Put(key, []byte(`{"n":-1}`))
 									panic("stress-panic")
 								})
 							}()
@@ -276,7 +276,7 @@ func TestUpdateAndViewConcurrentPanicAndReentrancyRace(t *testing.T) {
 							func() {
 								defer func() { p = recover() }()
 								_ = db.View(func(tx *Tx) error {
-									_, _, _ = tx.Collection("items").Append(dst[:0], key)
+									_, _, _ = tx.Table("items").Append(dst[:0], key)
 									panic("view-panic")
 								})
 							}()
@@ -290,7 +290,7 @@ func TestUpdateAndViewConcurrentPanicAndReentrancyRace(t *testing.T) {
 								if nested := db.Update(func(*Tx) error { return nil }); !errors.Is(nested, ErrTxNested) {
 									return fmt.Errorf("expected ErrTxNested, got %v", nested)
 								}
-								_, err := tx.Collection("items").Put(key, []byte(fmt.Sprintf(`{"n":%d}`, i)))
+								_, err := tx.Table("items").Put(key, []byte(fmt.Sprintf(`{"n":%d}`, i)))
 								return err
 							})
 							if err != nil && !errors.Is(err, ErrTxConflict) {
@@ -300,7 +300,7 @@ func TestUpdateAndViewConcurrentPanicAndReentrancyRace(t *testing.T) {
 						case 3:
 							// Normal View
 							if err := db.View(func(tx *Tx) error {
-								out, ok, err := tx.Collection("items").Append(dst[:0], key)
+								out, ok, err := tx.Table("items").Append(dst[:0], key)
 								if err != nil {
 									return err
 								}
@@ -345,7 +345,7 @@ func TestTxInlineToMapPromotionAndLazySnapOverlay(t *testing.T) {
 
 			// Seed 4 keys before transaction.
 			for i := range 4 {
-				if _, err := db.Collection("c").Put(
+				if _, err := db.Table("c").Put(
 					fmt.Sprintf("seed-%02d", i), []byte(fmt.Sprintf(`{"v":%d}`, i)),
 				); err != nil {
 					t.Fatal(err)
@@ -354,7 +354,7 @@ func TestTxInlineToMapPromotionAndLazySnapOverlay(t *testing.T) {
 
 			// 1. Small transaction (<= txInlineKeys): Range uses bitmask fast path.
 			if err := db.Update(func(tx *Tx) error {
-				c := tx.Collection("c")
+				c := tx.Table("c")
 				if _, err := c.Put("seed-00", []byte(`{"v":100}`)); err != nil {
 					return err
 				}
@@ -384,7 +384,7 @@ func TestTxInlineToMapPromotionAndLazySnapOverlay(t *testing.T) {
 
 			// 2. Large transaction (> txInlineKeys): promotes inline pending & readOrder to maps.
 			if err := db.Update(func(tx *Tx) error {
-				c := tx.Collection("c")
+				c := tx.Table("c")
 				for i := range 20 {
 					key := fmt.Sprintf("bulk-%02d", i)
 					if _, err := c.Put(key, []byte(fmt.Sprintf(`{"v":%d}`, i))); err != nil {
@@ -422,13 +422,13 @@ func TestTxInlineToMapPromotionAndLazySnapOverlay(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				c := tx.Collection("c")
+				c := tx.Table("c")
 				if _, err := c.Put("seed-00", []byte(`{"v":999}`)); err != nil {
 					_ = tx.Rollback()
 					t.Fatal(err)
 				}
 				// Concurrent direct delete changes generation before Run captures diskSnap.
-				if _, err := db.Collection("c").Delete("seed-00"); err != nil {
+				if _, err := db.Table("c").Delete("seed-00"); err != nil {
 					_ = tx.Rollback()
 					t.Fatal(err)
 				}
@@ -486,25 +486,25 @@ func TestTxnActiveShardSpillAndCleanup(t *testing.T) {
 	}
 }
 
-func TestTxCollectionZeroAllocPooledCloseSafety(t *testing.T) {
+func TestTxTableZeroAllocPooledCloseSafety(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "pooled-close.vdb")
 	db, err := Open(path, WithDurability(Durable))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("a").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("a").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("b").Put("k", []byte(`{"n":2}`)); err != nil {
+	if _, err := db.Table("b").Put("k", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	for range 10 {
 		if err := db.View(func(tx *Tx) error {
-			if _, ok, err := tx.Collection("a").Get("k"); err != nil || !ok {
+			if _, ok, err := tx.Table("a").Get("k"); err != nil || !ok {
 				return fmt.Errorf("a: ok=%v err=%v", ok, err)
 			}
-			if _, ok, err := tx.Collection("b").Get("k"); err != nil || !ok {
+			if _, ok, err := tx.Table("b").Get("k"); err != nil || !ok {
 				return fmt.Errorf("b: ok=%v err=%v", ok, err)
 			}
 			return nil

@@ -132,7 +132,7 @@ func (w *fileWorkspace) poolFor(workers int) *filePool {
 		// the one that is not: without it an abandoned Exec would leak a
 		// scanner and every worker for the life of the program. The cleanup
 		// closes over the pool alone, never the workspace, or it would keep
-		// alive the very object whose collection is meant to trigger it — which
+		// alive the very object whose table is meant to trigger it — which
 		// is also why the pool drops its job when an execution ends.
 		runtime.AddCleanup(w, (*filePool).stop, w.pool)
 	}

@@ -61,7 +61,7 @@ func laneKey(i int) (string, string) {
 
 // putLaneRows writes rows [from, from+n) without waiting for them to be
 // durable on the async lane.
-func putLaneRows(c *Collection, from, n int) error {
+func putLaneRows(c *Table, from, n int) error {
 	for i := from; i < from+n; i++ {
 		key, value := laneKey(i)
 		if _, err := c.Put([]byte(key), []byte(value)); err != nil {
@@ -86,7 +86,7 @@ func checkLaneRecovery(t *testing.T, label string, image storeImage, fixture ret
 	if err != nil {
 		t.Fatalf("%s: open: %v", label, err)
 	}
-	got := snapshotCollectionContent(t, collection)
+	got := snapshotTableContent(t, collection)
 	for key, value := range want {
 		if got[key] != value {
 			t.Fatalf("%s: fixture row %s lost or changed", label, key)
@@ -183,7 +183,7 @@ func TestCompactOnlineGrowthAfterUnflushedWritesReopens(t *testing.T) {
 // them: growths and an abandonment through an abandon list, then an install
 // and its retirement batches. It stops at the first error, as a process
 // whose persistence failed would.
-func laneWorkload(c *Collection) error {
+func laneWorkload(c *Table) error {
 	next := 0
 	put := func(n int) error {
 		err := putLaneRows(c, next, n)

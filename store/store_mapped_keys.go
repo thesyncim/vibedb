@@ -13,8 +13,8 @@ import (
 )
 
 // storeMappedKeyRef is the compact, pointer-free authority for one key in a
-// collection image. off and length address the already-validated manifest; loc is
-// the stable collection row. The open-addressed table stores a one-based index into
+// table image. off and length address the already-validated manifest; loc is
+// the stable row. The open-addressed table stores a one-based index into
 // refs, keeping an empty bucket representable without reserving a hash value.
 type storeMappedKeyRef struct {
 	off    uint64
@@ -63,9 +63,9 @@ var _ [unsafe.Sizeof(storeDenseKeyRef{}) - storeDenseKeyRefBytes]byte
 // verifies the complete current key spelling at the returned stable slot.
 //
 // No view into block escapes a method. The finalizer is therefore a resource
-// backstop, not a borrowed-value lifetime mechanism: every collection state and
+// backstop, not a borrowed-value lifetime mechanism: every table state and
 // mapped chunk keeps this object reachable, and runtime.KeepAlive covers the
-// last native load. Returned key strings borrow source, the caller-owned collection
+// last native load. Returned key strings borrow source, the caller-owned table
 // image, whose existing lifetime contract is unchanged.
 type storeMappedKeys struct {
 	source     []byte
@@ -311,7 +311,7 @@ func (m *storeMappedKeys) setLocation(ref uint64, loc Location) {
 	if m.dense != nil {
 		want := Location{Chunk: uint32(ref >> m.denseShift), Slot: uint8(ref & uint64((1<<m.denseShift)-1))}
 		if loc != want {
-			panic("vibedb: dense collection key location invariant")
+			panic("vibedb: dense table key location invariant")
 		}
 		return
 	}
@@ -395,7 +395,7 @@ func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
 		return Location{}, false
 	}
 	// Fast monomorphic path for Builder's dense 8-byte ref layout with 32-bit
-	// table slots (the default for all bulk-built collections under 4 GiB).
+	// table slots (the default for all bulk-built tables under 4 GiB).
 	if m.dense != nil && m.slots32 != nil {
 		return m.lookupDense32(hash, key)
 	}

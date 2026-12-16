@@ -68,7 +68,7 @@ func (d *recordingDevice) Commit(pages []storeio.Write, root storeio.Write) erro
 // createRecordedStore creates a store at file whose committer records device
 // commits. Only this store's committer records: the factory is restored before
 // Create returns, so the stores a sweep opens over torn images do not.
-func createRecordedStore(t *testing.T, file *os.File, options Options) (*Collection, *deviceCommitRecorder) {
+func createRecordedStore(t *testing.T, file *os.File, options Options) (*Table, *deviceCommitRecorder) {
 	t.Helper()
 	recorder := &deviceCommitRecorder{path: file.Name()}
 	previous := storeCommitterFactory
@@ -96,7 +96,7 @@ func createRecordedStore(t *testing.T, file *os.File, options Options) (*Collect
 // issued. Every commit fn's mutations published must have reached the device
 // before fn returns; capture fails the test when the device commit count the
 // committer reports disagrees with what was recorded, or when nothing was.
-func (r *deviceCommitRecorder) capture(t *testing.T, collection *Collection, fn func()) []deviceCommit {
+func (r *deviceCommitRecorder) capture(t *testing.T, collection *Table, fn func()) []deviceCommit {
 	t.Helper()
 	startCommits := collection.committer.Stats().DeviceCommits
 	r.mu.Lock()

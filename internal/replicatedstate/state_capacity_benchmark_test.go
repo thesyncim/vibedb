@@ -21,7 +21,7 @@ func BenchmarkMachineStateCapacity(b *testing.B) {
 				// No publication exists yet. Open against the exact selected roster
 				// before installing it, rather than mutating a live machine's state.
 				machine, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-					UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+					UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 				if err != nil {
 					b.Fatal(err)
 				}

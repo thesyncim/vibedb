@@ -340,7 +340,7 @@ func TestLexSimplexSQLGap5_DriverUpdateFromAndCapture(t *testing.T) {
 		t.Fatalf("UPDATE FROM RETURNING = (%d, %d, %q), want (1, 100, def)", retID, retV, retTag)
 	}
 
-	// 4. Self-join UPDATE ... FROM must deduplicate snapshot collection dependencies.
+	// 4. Self-join UPDATE ... FROM must deduplicate snapshot table dependencies.
 	if _, err := db.Exec(`UPDATE a SET v = a2.v + 5 FROM a AS a2 WHERE a.id = 2 AND a2.id = 1`); err != nil {
 		t.Fatalf("self-join UPDATE FROM: %v", err)
 	}

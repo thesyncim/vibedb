@@ -66,7 +66,7 @@ func (c *compiler) compileMark(
 	values *pathRegistry,
 ) (planMark, error) {
 	if m.collection == "" {
-		return planMark{}, fmt.Errorf("query: correlated mark[%d] has no inner collection", index)
+		return planMark{}, fmt.Errorf("query: correlated mark[%d] has no inner table", index)
 	}
 	if len(m.keys) == 0 {
 		return planMark{}, fmt.Errorf("query: correlated mark[%d] has no correlation key", index)

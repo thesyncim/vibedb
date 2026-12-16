@@ -14,7 +14,7 @@ import (
 const copyDocuments = 400
 
 // buildClosedCopySource follows the embedded backup procedure's first step: a
-// database with an indexed and a plain collection, written transactionally and
+// database with an indexed and a plain table, written transactionally and
 // closed cleanly.
 func buildClosedCopySource(t *testing.T) string {
 	t.Helper()
@@ -25,15 +25,15 @@ func buildClosedCopySource(t *testing.T) string {
 	}
 	indexed := verifyTestOptions()
 	indexed.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
-	if _, err = db.CreateCollection("tagged", indexed); err != nil {
+	if _, err = db.CreateTable("tagged", indexed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.CreateCollection("plain", verifyTestOptions()); err != nil {
+	if _, err = db.CreateTable("plain", verifyTestOptions()); err != nil {
 		t.Fatal(err)
 	}
-	// solo is written only by single-collection batches, so the decision log
+	// solo is written only by single-table batches, so the decision log
 	// never names it.
-	solo, err := db.CreateCollection("solo", verifyTestOptions())
+	solo, err := db.CreateTable("solo", verifyTestOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +44,11 @@ func buildClosedCopySource(t *testing.T) string {
 	}
 	for start := 0; start < copyDocuments; start += 50 {
 		if err = db.Update(func(batch *durable.DatabaseBatch) error {
-			tagged, err := batch.Collection("tagged")
+			tagged, err := batch.Table("tagged")
 			if err != nil {
 				return err
 			}
-			plain, err := batch.Collection("plain")
+			plain, err := batch.Table("plain")
 			if err != nil {
 				return err
 			}
@@ -107,7 +107,7 @@ func TestVerifyDatabaseCopyCloseCopyVerifyReopen(t *testing.T) {
 		t.Fatalf("verify(copy) = %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	for _, want := range []string{
-		`member collection="plain"`, `member collection="tagged"`,
+		`member table="plain"`, `member table="tagged"`,
 		fmt.Sprintf(`documents=%d index_check="checked" row_terms=%d postings=%d findings=0 unlisted=0 result=ok`, copyDocuments, copyDocuments, copyDocuments),
 		"members=3 unknown=0 findings=0",
 	} {
@@ -121,7 +121,7 @@ func TestVerifyDatabaseCopyCloseCopyVerifyReopen(t *testing.T) {
 	}
 	defer db.Close()
 	for _, name := range []string{"tagged", "plain"} {
-		collection, ok := db.Collection(name)
+		collection, ok := db.Table(name)
 		if !ok || collection.Len() != copyDocuments {
 			t.Fatalf("reopened %s: ok=%t", name, ok)
 		}
@@ -139,7 +139,7 @@ func TestVerifyDatabaseDamagedCopyIsRefused(t *testing.T) {
 
 	corrupt := filepath.Join(t.TempDir(), "corrupt")
 	copyDirectory(t, source, corrupt)
-	path := collectionPath(t, corrupt, "tagged")
+	path := tablePath(t, corrupt, "tagged")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -178,18 +178,18 @@ func TestVerifyDatabaseDamagedCopyIsRefused(t *testing.T) {
 	code, stdout, _ := captureRun(t, "vibedb-verify", "verify", corrupt)
 	if code != 1 || strings.Contains(stdout, "result ok") ||
 		!strings.Contains(stdout, `finding member="tagged" kind=`) ||
-		!strings.Contains(stdout, `member collection="tagged"`) || !strings.Contains(stdout, "result=fail") {
+		!strings.Contains(stdout, `member table="tagged"`) || !strings.Contains(stdout, "result=fail") {
 		t.Fatalf("verify(corrupt member) = %d:\n%s", code, stdout)
 	}
 
 	missing := filepath.Join(t.TempDir(), "missing")
 	copyDirectory(t, source, missing)
-	if err = os.Remove(collectionPath(t, missing, "solo")); err != nil {
+	if err = os.Remove(tablePath(t, missing, "solo")); err != nil {
 		t.Fatal(err)
 	}
 	code, stdout, _ = captureRun(t, "vibedb-verify", "verify", missing)
-	if code != 1 || !strings.Contains(stdout, "finding kind=missing_collection") ||
-		!strings.Contains(stdout, `names collection \"solo\"`) || strings.Contains(stdout, "missing_participant") {
+	if code != 1 || !strings.Contains(stdout, "finding kind=missing_table") ||
+		!strings.Contains(stdout, `names table \"solo\"`) || strings.Contains(stdout, "missing_participant") {
 		t.Fatalf("verify(missing member) = %d:\n%s", code, stdout)
 	}
 

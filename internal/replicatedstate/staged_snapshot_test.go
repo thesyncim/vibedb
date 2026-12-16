@@ -54,12 +54,12 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	childDir := t.TempDir()
 	childSystem := createTargetAt(t, childDir, "system", durable.Options{OpaqueValues: true})
 	childUser := createTargetAt(t, childDir, "user", durable.Options{})
-	sourceImage, err := source.user.Collection.Snapshot()
+	sourceImage, err := source.user.Table.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	err = sourceImage.RangeRaw(func(key, value []byte) error {
-		_, putErr := childUser.Collection.Put(key, value)
+		_, putErr := childUser.Table.Put(key, value)
 		return putErr
 	})
 	if closeErr := sourceImage.Close(); err == nil {
@@ -83,7 +83,7 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	}
 	child, _, manifest, err := InitializeStagedSnapshot(
 		childBinding, testBootstrap(), childSystem,
-		UserCollection{Name: "docs", Target: childUser}, childLog, childOptions,
+		UserTable{Name: "docs", Target: childUser}, childLog, childOptions,
 		cut, SnapshotArtifactOptions{},
 	)
 	if err != nil {
@@ -96,10 +96,10 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 		t.Fatalf("staged commit clock = %s / manifest %s, want %s",
 			child.CommitClock(), manifest.State.CommitClock, cut.CommitClock)
 	}
-	if manifest.SystemRows != 0 || childSystem.Collection.Len() != 1 {
-		t.Fatalf("child snapshot system image rows=%d local rows=%d", manifest.SystemRows, childSystem.Collection.Len())
+	if manifest.SystemRows != 0 || childSystem.Table.Len() != 1 {
+		t.Fatalf("child snapshot system image rows=%d local rows=%d", manifest.SystemRows, childSystem.Table.Len())
 	}
-	childRow, found, err := child.user.Collection.AppendRaw(nil, documentKey)
+	childRow, found, err := child.user.Table.AppendRaw(nil, documentKey)
 	if err != nil || !found || !bytes.Equal(childRow, document) {
 		t.Fatalf("child imported user row=%q found=%v err=%v", childRow, found, err)
 	}
@@ -107,7 +107,7 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := childSystem.Collection.AppendRaw(nil, controlKey[:]); err != nil || found {
+	if _, found, err := childSystem.Table.AppendRaw(nil, controlKey[:]); err != nil || found {
 		t.Fatalf("child imported source direct result control: found=%v err=%v", found, err)
 	}
 	childRoute := relationBundleFixture{binding: childBinding}
@@ -125,11 +125,11 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	if completion.ResultCode != ResultKeyExists || replay.AffectedRowsValid {
 		t.Fatalf("child replay completion=%+v result=%+v, want fresh KeyExists verdict", completion, replay)
 	}
-	childRow, found, err = child.user.Collection.AppendRaw(childRow[:0], documentKey)
+	childRow, found, err = child.user.Table.AppendRaw(childRow[:0], documentKey)
 	if err != nil || !found || !bytes.Equal(childRow, document) {
 		t.Fatalf("child row after replay=%q found=%v err=%v", childRow, found, err)
 	}
-	witness, found, err := childSystem.Collection.AppendRaw(nil, controlKey[:])
+	witness, found, err := childSystem.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("child did not retain its own verdict: found=%v err=%v", found, err)
 	}
@@ -140,7 +140,7 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 		t.Fatalf("apply child second replay: %v", err)
 	}
 	again, againResult := openTransactionCompletion(t, child, childCommand)
-	witnessAfter, found, err := childSystem.Collection.AppendRaw(nil, controlKey[:])
+	witnessAfter, found, err := childSystem.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found || again.ResultCode != ResultKeyExists || againResult != replay ||
 		!bytes.Equal(witnessAfter, witness) {
 		t.Fatalf("child second replay=%+v result=%+v witnessEqual=%t err=%v",
@@ -155,20 +155,20 @@ type stagedSnapshotCountingValidator struct {
 func stagedSnapshotMachineOptions(
 	t testing.TB,
 	dir string,
-	user CollectionTarget,
+	user TableTarget,
 ) Options {
 	t.Helper()
-	capture := createTargetAt(t, dir, TransitionCaptureCollectionName, durable.Options{
+	capture := createTargetAt(t, dir, TransitionCaptureTableName, durable.Options{
 		OpaqueValues: true, MaxKeyBytes: 8,
 		MaxDocumentBytes:  MaxTransitionCaptureRecordBytes,
 		MaxBatchDocuments: 1, MaxBatchBytes: MaxTransitionCaptureRecordBytes + 8,
 	})
 	options := machineOptionsFor(user)
-	options.TxnLimits.MaxCollections = 3
+	options.TxnLimits.MaxTables = 3
 	options.TxnLimits.MaxDocuments++
 	options.TxnLimits.MaxBytes = 512 << 20
 	options.TransitionCaptureTarget = TransitionCaptureTarget{
-		Name: TransitionCaptureCollectionName, Collection: capture.Collection,
+		Name: TransitionCaptureTableName, Table: capture.Table,
 	}
 	return options
 }
@@ -189,7 +189,7 @@ func TestImportedSnapshotRequiresExactSessionEpochFence(t *testing.T) {
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
 	user := createTargetAt(t, dir, "user-fence", durable.Options{})
-	if _, err := user.Collection.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
+	if _, err := user.Table.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	txnLog, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -205,22 +205,22 @@ func TestImportedSnapshotRequiresExactSessionEpochFence(t *testing.T) {
 		EntryDigest: sha256.Sum256([]byte("session-fenced-import")),
 	}
 	if _, _, _, err := InitializeStagedSnapshot(
-		binding, bootstrap, system, UserCollection{Name: "docs", Target: user},
+		binding, bootstrap, system, UserTable{Name: "docs", Target: user},
 		txnLog, options, cut, SnapshotArtifactOptions{},
 	); err != nil {
 		t.Fatal(err)
 	}
-	raw, found, err := system.Collection.AppendRaw(nil, stateKey)
+	raw, found, err := system.Table.AppendRaw(nil, stateKey)
 	if err != nil || !found {
 		t.Fatalf("read imported state = %v, %v", found, err)
 	}
 	binary.LittleEndian.PutUint64(raw[360:368], cut.Applied-1)
 	sealRecord(raw, stateChecksumDomain)
-	if _, err := system.Collection.Put(stateKey, raw); err != nil {
+	if _, err := system.Table.Put(stateKey, raw); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(
-		binding, bootstrap, system, UserCollection{Name: "docs", Target: user},
+		binding, bootstrap, system, UserTable{Name: "docs", Target: user},
 		txnLog, options,
 	); !errors.Is(err, ErrStateCorrupt) {
 		t.Fatalf("reopen imported state below certified fence = %v, want ErrStateCorrupt", err)
@@ -231,10 +231,10 @@ func TestInitializeStagedSnapshotBindsRowsWithoutCopying(t *testing.T) {
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
 	user := createTargetAt(t, dir, "user", durable.Options{})
-	if _, err := user.Collection.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
+	if _, err := user.Table.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := user.Collection.Put([]byte("b"), []byte(`{"n":2}`)); err != nil {
+	if _, err := user.Table.Put([]byte("b"), []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	txnLog, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -250,13 +250,13 @@ func TestInitializeStagedSnapshotBindsRowsWithoutCopying(t *testing.T) {
 	}
 	options := stagedSnapshotMachineOptions(t, dir, user)
 	if _, _, _, err := InitializeStagedSnapshot(
-		binding, bootstrap, system, UserCollection{Name: "docs", Target: user},
+		binding, bootstrap, system, UserTable{Name: "docs", Target: user},
 		txnLog, options, cut, SnapshotArtifactOptions{TargetChunkBytes: 1},
-	); !errors.Is(err, ErrStagedSnapshot) || system.Collection.Len() != 0 {
-		t.Fatalf("invalid artifact options err=%v systemRows=%d", err, system.Collection.Len())
+	); !errors.Is(err, ErrStagedSnapshot) || system.Table.Len() != 0 {
+		t.Fatalf("invalid artifact options err=%v systemRows=%d", err, system.Table.Len())
 	}
 	machine, base, manifest, err := InitializeStagedSnapshot(
-		binding, bootstrap, system, UserCollection{Name: "docs", Target: user},
+		binding, bootstrap, system, UserTable{Name: "docs", Target: user},
 		txnLog, options, cut, SnapshotArtifactOptions{},
 	)
 	if err != nil {
@@ -307,7 +307,7 @@ func TestInitializeStagedSnapshotBindsRowsWithoutCopying(t *testing.T) {
 		t.Fatal(err)
 	}
 	forgedImage.Digest = seededSnapshotManifestDigest(
-		stateEnvelope, forgedImage.UserCollection,
+		stateEnvelope, forgedImage.UserTable,
 		forgedImage.ImageDigest, forgedImage.UserRows, forgedImage.CaptureImageDigest,
 	)
 	if _, err := BuildSnapshotBase(forgedImage, bootstrap); !errors.Is(err, ErrSnapshotBase) {
@@ -317,7 +317,7 @@ func TestInitializeStagedSnapshotBindsRowsWithoutCopying(t *testing.T) {
 	// A crash after the hidden state row but before the Raft base install can
 	// deterministically reconstruct the same candidate and certificate.
 	reopened, retryBase, retryManifest, err := InitializeStagedSnapshot(
-		binding, bootstrap, system, UserCollection{Name: "docs", Target: user},
+		binding, bootstrap, system, UserTable{Name: "docs", Target: user},
 		txnLog, options, cut, SnapshotArtifactOptions{},
 	)
 	if err != nil || reopened.Published().DataChainDigest != publication.DataChainDigest ||
@@ -325,7 +325,7 @@ func TestInitializeStagedSnapshotBindsRowsWithoutCopying(t *testing.T) {
 		t.Fatalf("retry publication=%+v manifest=%+v baseEqual=%v err=%v",
 			reopened.Published(), retryManifest, proto.Equal(base, retryBase), err)
 	}
-	beforeA, found, err := user.Collection.AppendRaw(nil, []byte("a"))
+	beforeA, found, err := user.Table.AppendRaw(nil, []byte("a"))
 	if err != nil || !found {
 		t.Fatalf("row before install found=%v err=%v", found, err)
 	}
@@ -334,7 +334,7 @@ func TestInitializeStagedSnapshotBindsRowsWithoutCopying(t *testing.T) {
 		installed.DataChainDigest != publication.DataChainDigest {
 		t.Fatalf("install=%+v err=%v", installed, err)
 	}
-	afterA, found, err := user.Collection.AppendRaw(nil, []byte("a"))
+	afterA, found, err := user.Table.AppendRaw(nil, []byte("a"))
 	if err != nil || !found || !bytes.Equal(afterA, beforeA) {
 		t.Fatalf("row after install=%q found=%v err=%v", afterA, found, err)
 	}
@@ -376,10 +376,10 @@ func TestPreparedStagedSnapshotRequiresCertifiedSeedBeforeFinish(t *testing.T) {
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
 	user := createTargetAt(t, dir, "seeded-user", durable.Options{})
-	if _, err := user.Collection.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
+	if _, err := user.Table.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := user.Collection.Put([]byte("b"), []byte(`{"n":2}`)); err != nil {
+	if _, err := user.Table.Put([]byte("b"), []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	validator := new(stagedSnapshotCountingValidator)
@@ -391,10 +391,10 @@ func TestPreparedStagedSnapshotRequiresCertifiedSeedBeforeFinish(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = txnLog.Close() })
 	options := stagedSnapshotMachineOptions(t, dir, user)
-	capture := options.TransitionCaptureTarget.Collection
+	capture := options.TransitionCaptureTarget.Table
 	prepared, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, txnLog, options,
+		UserTable{Name: "docs", Target: user}, txnLog, options,
 		StagedSnapshotCut{
 			Applied: 9, Term: 4,
 			EntryDigest: sha256.Sum256([]byte("authenticated-seeded-cut")),
@@ -402,7 +402,7 @@ func TestPreparedStagedSnapshotRequiresCertifiedSeedBeforeFinish(t *testing.T) {
 		SnapshotArtifactOptions{},
 	)
 	if err != nil || !prepared.NeedsSeed() || prepared.AppliedIndex() != 9 ||
-		prepared.SeedMember() != SystemCollectionName || validator.puts != 2 {
+		prepared.SeedMember() != SystemTableName || validator.puts != 2 {
 		t.Fatalf("prepare=%v needsSeed=%v applied=%d member=%q puts=%d",
 			err, prepared.NeedsSeed(), prepared.AppliedIndex(), prepared.SeedMember(), validator.puts)
 	}
@@ -410,15 +410,15 @@ func TestPreparedStagedSnapshotRequiresCertifiedSeedBeforeFinish(t *testing.T) {
 		Applied: prepared.AppliedIndex(), Member: prepared.SeedMember(),
 		Envelope: prepared.AppendSeedEnvelope(nil),
 		Images: []durable.CheckpointGroupSeedImage{{
-			Collection: user.Collection, Generation: prepared.UserGeneration(),
+			Table: user.Table, Generation: prepared.UserGeneration(),
 		}, {
-			Collection: capture, Generation: prepared.CaptureGeneration(),
+			Table: capture, Generation: prepared.CaptureGeneration(),
 		}},
 	}
-	members := []durable.NamedCollection{
-		{Name: SystemCollectionName, Collection: system.Collection},
-		{Name: "docs", Collection: user.Collection},
-		{Name: TransitionCaptureCollectionName, Collection: capture},
+	members := []durable.NamedTable{
+		{Name: SystemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
+		{Name: TransitionCaptureTableName, Table: capture},
 	}
 	group, err := durable.NewSeededCheckpointGroup(
 		txnLog, members, seed, durable.CheckpointGroupOptions{},
@@ -450,7 +450,7 @@ func TestPreparedStagedSnapshotRequiresCertifiedSeedBeforeFinish(t *testing.T) {
 	corruptKey := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	if err := group.Update(9, members[2:], options.TxnLimits,
 		func(batch *durable.DatabaseBatch) error {
-			captureBatch, err := batch.CollectionHandle(capture)
+			captureBatch, err := batch.TableHandle(capture)
 			if err != nil {
 				return err
 			}
@@ -470,7 +470,7 @@ func TestPreparedStagedSnapshotGenerationFenceRejectsMutationBeforeAttach(t *tes
 	dir := t.TempDir()
 	system := createTargetAt(t, dir, "system", durable.Options{})
 	user := createTargetAt(t, dir, "generation-user", durable.Options{})
-	if _, err := user.Collection.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
+	if _, err := user.Table.Put([]byte("a"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	txnLog, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -480,7 +480,7 @@ func TestPreparedStagedSnapshotGenerationFenceRejectsMutationBeforeAttach(t *tes
 	t.Cleanup(func() { _ = txnLog.Close() })
 	prepared, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, txnLog,
+		UserTable{Name: "docs", Target: user}, txnLog,
 		stagedSnapshotMachineOptions(t, dir, user),
 		StagedSnapshotCut{
 			Applied: 9, Term: 4,
@@ -491,27 +491,27 @@ func TestPreparedStagedSnapshotGenerationFenceRejectsMutationBeforeAttach(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created, err := user.Collection.Put([]byte("a"), []byte(`{"n":2}`)); err != nil || created {
+	if created, err := user.Table.Put([]byte("a"), []byte(`{"n":2}`)); err != nil || created {
 		t.Fatalf("same-count mutation created=%v err=%v", created, err)
 	}
 	seed := durable.CheckpointGroupSeed{
 		Applied: prepared.AppliedIndex(), Member: prepared.SeedMember(),
 		Envelope: prepared.AppendSeedEnvelope(nil),
 		Images: []durable.CheckpointGroupSeedImage{{
-			Collection: user.Collection, Generation: prepared.UserGeneration(),
+			Table: user.Table, Generation: prepared.UserGeneration(),
 		}},
 	}
 	group, err := durable.NewSeededCheckpointGroup(
 		txnLog,
-		[]durable.NamedCollection{
-			{Name: SystemCollectionName, Collection: system.Collection},
-			{Name: "docs", Collection: user.Collection},
+		[]durable.NamedTable{
+			{Name: SystemTableName, Table: system.Table},
+			{Name: "docs", Table: user.Table},
 		},
 		seed, durable.CheckpointGroupOptions{},
 	)
 	if group != nil || !errors.Is(err, durable.ErrCheckpointGroupSeedChanged) ||
-		system.Collection.Len() != 0 {
-		t.Fatalf("changed image group=%v systemRows=%d err=%v", group, system.Collection.Len(), err)
+		system.Table.Len() != 0 {
+		t.Fatalf("changed image group=%v systemRows=%d err=%v", group, system.Table.Len(), err)
 	}
 }
 
@@ -520,7 +520,7 @@ func TestPrepareStagedSnapshotRejectsNonemptyReservedCapture(t *testing.T) {
 	system := createTargetAt(t, dir, "system", durable.Options{})
 	user := createTargetAt(t, dir, "nonempty-capture-user", durable.Options{})
 	options := stagedSnapshotMachineOptions(t, dir, user)
-	capture := options.TransitionCaptureTarget.Collection
+	capture := options.TransitionCaptureTarget.Table
 	if _, err := capture.Put(
 		[]byte{0, 0, 0, 0, 0, 0, 0, 1}, []byte("preexisting-capture"),
 	); err != nil {
@@ -533,7 +533,7 @@ func TestPrepareStagedSnapshotRejectsNonemptyReservedCapture(t *testing.T) {
 	t.Cleanup(func() { _ = txnLog.Close() })
 	if _, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, txnLog, options,
+		UserTable{Name: "docs", Target: user}, txnLog, options,
 		StagedSnapshotCut{
 			Applied: 9, Term: 4,
 			EntryDigest: sha256.Sum256([]byte("reject-nonempty-capture")),
@@ -555,7 +555,7 @@ func TestPreparedStagedSnapshotCaptureGenerationFenceRejectsSubstitution(t *test
 	t.Cleanup(func() { _ = txnLog.Close() })
 	prepared, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, txnLog, options,
+		UserTable{Name: "docs", Target: user}, txnLog, options,
 		StagedSnapshotCut{
 			Applied: 9, Term: 4,
 			EntryDigest: sha256.Sum256([]byte("capture-generation-fence")),
@@ -564,7 +564,7 @@ func TestPreparedStagedSnapshotCaptureGenerationFenceRejectsSubstitution(t *test
 	if err != nil || prepared.CaptureGeneration() == 0 {
 		t.Fatalf("prepare capture generation=%d err=%v", prepared.CaptureGeneration(), err)
 	}
-	if _, err := options.TransitionCaptureTarget.Collection.Put(
+	if _, err := options.TransitionCaptureTarget.Table.Put(
 		[]byte{0, 0, 0, 0, 0, 0, 0, 1}, []byte("post-prepare-substitution"),
 	); err != nil {
 		t.Fatal(err)
@@ -601,7 +601,7 @@ func TestPreparedStagedSnapshotImageAuditCoversEmptyImage(t *testing.T) {
 	options := stagedSnapshotMachineOptions(t, dir, user)
 	prepared, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, txnLog, options,
+		UserTable{Name: "docs", Target: user}, txnLog, options,
 		cut, SnapshotArtifactOptions{},
 	)
 	if err != nil || prepared.UserGeneration() == 0 || visits != 0 || finishes != 1 {
@@ -611,7 +611,7 @@ func TestPreparedStagedSnapshotImageAuditCoversEmptyImage(t *testing.T) {
 	cut.ImageAudit.Finish = nil
 	if _, err := PrepareStagedSnapshot(
 		testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, txnLog, options,
+		UserTable{Name: "docs", Target: user}, txnLog, options,
 		cut, SnapshotArtifactOptions{},
 	); !errors.Is(err, ErrStagedSnapshot) {
 		t.Fatalf("partial image audit error = %v", err)

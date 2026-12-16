@@ -47,7 +47,7 @@ func bindTinSegments(snapshot store.Snapshot, path string) ([]*tin.Index, bool) 
 //
 // A predMatch node carries its TINQL text (compiledPredicate.pattern) and a
 // slot. Per execution, bindMatches resolves every slot: the node's canonical
-// index path against the owning collection's tin catalog, then ParseTINQL
+// index path against the owning table's tin catalog, then ParseTINQL
 // against that snapshot-pinned index. Parsing cannot move to compile time
 // because wildcard and fuzzy expansions resolve against the executing
 // snapshot's own dictionary; parsing per execution keeps expansions pinned to
@@ -60,7 +60,7 @@ func bindTinSegments(snapshot store.Snapshot, path string) ([]*tin.Index, bool) 
 // Slots are statement-global: assignMatchSlots numbers every ==> node in the
 // finished plan — driving WHERE plus join and mark inner plans — so one
 // Workspace binding serves nested scans too. Inner plans resolve against
-// their own collections through the catalog, exactly like join and mark
+// their own tables through the catalog, exactly like join and mark
 // bindings do.
 
 // evalMatch reports whether the row's text satisfies the node's bound query.
@@ -174,7 +174,7 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCa
 	return nil
 }
 
-// bindPlanMatches binds one plan level against its own collection snapshot,
+// bindPlanMatches binds one plan level against its own table snapshot,
 // recursing into join and mark inner plans with theirs. indexes parallels
 // queries: the generation-pinned build each slot parsed against, retained
 // for index-pruned candidate masks.
@@ -183,10 +183,10 @@ func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, quer
 		return err
 	}
 	for i := range p.joins {
-		inner, ok := catalog.Collection(p.joins[i].collection)
+		inner, ok := catalog.Table(p.joins[i].collection)
 		if !ok {
 			return fmt.Errorf(
-				"query: join: collection %q is not in the database snapshot",
+				"query: join: table %q is not in the database snapshot",
 				p.joins[i].collection,
 			)
 		}
@@ -195,10 +195,10 @@ func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, quer
 		}
 	}
 	for i := range p.marks {
-		inner, ok := catalog.Collection(p.marks[i].collection)
+		inner, ok := catalog.Table(p.marks[i].collection)
 		if !ok {
 			return fmt.Errorf(
-				"query: correlated subquery: collection %q is not in the database snapshot",
+				"query: correlated subquery: table %q is not in the database snapshot",
 				p.marks[i].collection,
 			)
 		}
@@ -210,7 +210,7 @@ func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, quer
 }
 
 // bindPredMatches resolves every ==> node under pd: the canonical index path
-// against the owning plan's collection, then one ParseTINQL against that
+// against the owning plan's table, then one ParseTINQL against that
 // snapshot's index. A missing tin index and an invalid query are both
 // statement errors naming the path.
 func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns []string) error {
@@ -290,7 +290,7 @@ func rejectTinMatch(p *plan, source string) error {
 		return nil
 	}
 	return fmt.Errorf(
-		"query: ==> full-text match is not supported over %s; query an in-memory collection snapshot",
+		"query: ==> full-text match is not supported over %s; query an in-memory table snapshot",
 		source,
 	)
 }

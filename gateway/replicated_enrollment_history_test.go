@@ -109,7 +109,7 @@ func TestEnrollmentHistoryRejectsDuplicateLiveBootstrapIdentity(t *testing.T) {
 	}
 }
 
-func TestEnrollmentHistoryCollectionComparesCertifiedCatalogCut(t *testing.T) {
+func TestEnrollmentHistoryTableComparesCertifiedCatalogCut(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixture(t)
 	ctx, err := authority.authorizedContext(t.Context())
 	if err != nil {
@@ -176,7 +176,7 @@ func TestEnrollmentHistoryCollectionComparesCertifiedCatalogCut(t *testing.T) {
 	}
 }
 
-func TestEnrollmentHistoryCollectionChunksBeforeTerminalCommit(t *testing.T) {
+func TestEnrollmentHistoryTableChunksBeforeTerminalCommit(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixture(t)
 	ctx, err := authority.authorizedContext(t.Context())
 	if err != nil {

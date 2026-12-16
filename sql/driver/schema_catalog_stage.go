@@ -94,8 +94,8 @@ func (a *ReplicatedApply) prepareVerifiedSchemaMembership(raw []byte, expectedAp
 	if err := ensureReplicatedSchemaOrigin(a.database.path); err != nil {
 		return err
 	}
-	staged.replicatedApplyCollection = a.database.replicatedApplyCollection
-	staged.replicatedCaptureCollection = a.database.replicatedCaptureCollection
+	staged.replicatedApplyTable = a.database.replicatedApplyTable
+	staged.replicatedCaptureTable = a.database.replicatedCaptureTable
 	members, err := replicatedApplyCheckpointMembers(target, staged)
 	if err != nil {
 		return err
@@ -195,7 +195,7 @@ func (a *ReplicatedApply) RecoverPreparedReplicatedSchemaTargetAfterEmptySuffix(
 }
 
 // recoverPreparedSchemaTargetProof binds an already audited image to its
-// durable preparation. It never opens target collections or scans rows.
+// durable preparation. It never opens target tables or scans rows.
 func (a *ReplicatedApply) recoverPreparedSchemaTargetProof(raw []byte, requestDigest [32]byte, proof ReplicatedSchemaTargetProof) (ReplicatedSchemaTargetProof, error) {
 	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
 	if err != nil || !found || marker.authorization != requestDigest ||

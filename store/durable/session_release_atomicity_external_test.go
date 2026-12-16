@@ -18,11 +18,11 @@ import (
 
 const sessionCrashRetryWindow = uint16(8)
 
-// TestSessionReleaseSingleCollectionCrashAtomicity drives the exact release
+// TestSessionReleaseSingleTableCrashAtomicity drives the exact release
 // batch through every append/sync failure class exposed by the existing journal
 // fault device. Reopen may select the complete retired pre-image or the complete
 // released post-image, but never a state/header/slot mixture.
-func TestSessionReleaseSingleCollectionCrashAtomicity(t *testing.T) {
+func TestSessionReleaseSingleTableCrashAtomicity(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		phase storeio.JournalFaultPhase
@@ -41,7 +41,7 @@ func TestSessionReleaseSingleCollectionCrashAtomicity(t *testing.T) {
 			} else {
 				plan.AppendIndex = 0
 			}
-			fault := durable.InstallCollectionJournalFaultForSessionLifecycleTest(
+			fault := durable.InstallTableJournalFaultForSessionLifecycleTest(
 				fixture.collections[0], plan,
 			)
 			if fault == nil {
@@ -74,7 +74,7 @@ func TestSessionReleaseSingleCollectionCrashAtomicity(t *testing.T) {
 }
 
 // TestSessionReleaseCaptureTransactionCrashAtomicity repeats the proof with a
-// transition-capture target. Release now dirties two collections and the
+// transition-capture target. Release now dirties two tables and the
 // synced txn.vtm decision is the sole commit point. Faults span a missing/torn
 // decision and an ambiguous decision-sync result.
 func TestSessionReleaseCaptureTransactionCrashAtomicity(t *testing.T) {
@@ -132,7 +132,7 @@ type sessionReleaseCrashFixture struct {
 	dir         string
 	paths       []string
 	files       []*os.File
-	collections []*durable.Collection
+	collections []*durable.Table
 	options     []durable.Options
 	binding     replicatedstate.Binding
 	bootstrap   *pb.Snapshot
@@ -163,7 +163,7 @@ func newSessionReleaseCrashFixture(
 		fixture.paths = append(fixture.paths, filepath.Join(fixture.dir, "capture.vdb"))
 		fixture.options = append(fixture.options, durable.Options{})
 	}
-	collections := make([]*durable.Collection, len(fixture.paths))
+	collections := make([]*durable.Table, len(fixture.paths))
 	for i := range fixture.paths {
 		file, err := os.OpenFile(
 			fixture.paths[i], os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
@@ -188,7 +188,7 @@ func newSessionReleaseCrashFixture(
 	user := sessionCrashTarget(collections[1], false)
 	fixture.machine, err = replicatedstate.Open(
 		fixture.binding, fixture.bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user},
+		replicatedstate.UserTable{Name: "docs", Target: user},
 		fixture.log, machineOptions,
 	)
 	if err != nil {
@@ -199,7 +199,7 @@ func newSessionReleaseCrashFixture(
 	}
 	if withCapture {
 		capture := &sessionAtomicCapture{target: replicatedstate.TransitionCaptureTarget{
-			Name: "capture", Collection: collections[2],
+			Name: "capture", Table: collections[2],
 		}}
 		if err := fixture.machine.BeginTransitionCapture(capture); err != nil {
 			t.Fatal(err)
@@ -294,22 +294,22 @@ func assertSessionReleaseCrashImage(
 	}()
 
 	var (
-		collections []*durable.Collection
+		collections []*durable.Table
 		log         *durable.TxnLog
 		err         error
 	)
 	if withCapture {
-		requests := make([]durable.TransactionCollectionOpen, len(files))
+		requests := make([]durable.TransactionTableOpen, len(files))
 		for i := range requests {
-			requests[i] = durable.TransactionCollectionOpen{
+			requests[i] = durable.TransactionTableOpen{
 				File: files[i], Options: options[i],
 			}
 		}
-		collections, log, err = durable.OpenCollectionsWithTransactions(
+		collections, log, err = durable.OpenTablesWithTransactions(
 			dir, durable.TxnLogOptions{}, requests,
 		)
 	} else {
-		collections = make([]*durable.Collection, len(files))
+		collections = make([]*durable.Table, len(files))
 		for i := range files {
 			collections[i], err = durable.Open(files[i], options[i])
 			if err != nil {
@@ -338,14 +338,14 @@ func assertSessionReleaseCrashImage(
 	if withCapture {
 		machineOptions.TransitionCapture = &sessionAtomicCapture{
 			target: replicatedstate.TransitionCaptureTarget{
-				Name: "capture", Collection: collections[2],
+				Name: "capture", Table: collections[2],
 			},
 		}
 	}
 	machine, err := replicatedstate.Open(
 		sessionCrashBinding(), sessionCrashBootstrap(),
 		sessionCrashTarget(collections[0], true),
-		replicatedstate.UserCollection{
+		replicatedstate.UserTable{
 			Name: "docs", Target: sessionCrashTarget(collections[1], false),
 		},
 		log, machineOptions,
@@ -410,9 +410,9 @@ func sessionCrashMachineOptions(withCapture bool) replicatedstate.Options {
 	}
 	return replicatedstate.Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: collections,
-			MaxDocuments:   documents,
-			MaxBytes:       64 << 20,
+			MaxTables:    collections,
+			MaxDocuments: documents,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 1,
 		RetryWindow: sessionCrashRetryWindow,
@@ -420,12 +420,12 @@ func sessionCrashMachineOptions(withCapture bool) replicatedstate.Options {
 }
 
 func sessionCrashTarget(
-	collection *durable.Collection,
+	collection *durable.Table,
 	opaque bool,
-) replicatedstate.CollectionTarget {
-	target := replicatedstate.CollectionTarget{
-		Collection: collection,
-		Limits: replicatedstate.CollectionLimits{
+) replicatedstate.TableTarget {
+	target := replicatedstate.TableTarget{
+		Table: collection,
+		Limits: replicatedstate.TableLimits{
 			MaxKeyBytes:          collection.MaxKeyBytes(),
 			MaxDocumentBytes:     collection.MaxDocumentBytes(),
 			MaxDistinctMutations: collection.MaxBatchDocuments(),
@@ -472,10 +472,10 @@ func (c *sessionAtomicCapture) Begin(
 	state replicatedstate.State,
 	publish func(key, value []byte) error,
 ) error {
-	if c == nil || c.target.Collection == nil || state.Applied == 0 || publish == nil {
+	if c == nil || c.target.Table == nil || state.Applied == 0 || publish == nil {
 		return replicatedstate.ErrTransitionCapture
 	}
-	if c.target.Collection.Len() == 0 {
+	if c.target.Table.Len() == 0 {
 		if err := publish([]byte("header"), []byte(`{"capture":true}`)); err != nil {
 			return err
 		}

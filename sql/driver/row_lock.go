@@ -235,7 +235,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 		return nil, ErrReadOnlyTransaction
 	}
 
-	drivingTable := s.query.Collection()
+	drivingTable := s.query.Table()
 	tableName := drivingTable
 	if len(sel.From) > 0 && sel.From[0].Name != "" {
 		tableName = sel.From[0].Name
@@ -715,9 +715,9 @@ func (s *stmt) emptyRowLockSource() (query.Source, error) {
 	}
 	var db store.Database
 	seen := make(map[string]struct{}, len(s.dependencies)+1)
-	if col := s.query.Collection(); col != "" {
+	if col := s.query.Table(); col != "" {
 		seen[col] = struct{}{}
-		if _, err := db.CreateCollection(col, store.Options{}); err != nil {
+		if _, err := db.CreateTable(col, store.Options{}); err != nil {
 			return query.Source{}, err
 		}
 	}
@@ -726,11 +726,11 @@ func (s *stmt) emptyRowLockSource() (query.Source, error) {
 			continue
 		}
 		seen[dep.name] = struct{}{}
-		if _, err := db.CreateCollection(dep.name, store.Options{}); err != nil {
+		if _, err := db.CreateTable(dep.name, store.Options{}); err != nil {
 			return query.Source{}, err
 		}
 	}
-	return query.FromDatabase(db.Snapshot(), s.query.Collection()), nil
+	return query.FromDatabase(db.Snapshot(), s.query.Table()), nil
 }
 
 func (c *conn) materializeTransactionLockedJoinSource(

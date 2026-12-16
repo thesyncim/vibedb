@@ -110,7 +110,7 @@ func TestReplicatedApplyRequestLedgerGeometryIsBoundedAndCanonical(t *testing.T)
 		options := testReplicatedRequestLedgerOptions()
 		options.RetryWindow = retryWindow
 		limits := replicatedApplySystemLimitsForLedger(retryWindow, true)
-		required, ok := replicatedstate.RequiredSystemCollectionLimits(retryWindow, true)
+		required, ok := replicatedstate.RequiredSystemTableLimits(retryWindow, true)
 		if !ok || limits != (ReplicatedShardStoreLimits{
 			MaxKeyBytes: required.MaxKeyBytes, MaxDocumentBytes: required.MaxDocumentBytes,
 			MaxBatchDocuments: required.MaxDistinctMutations, MaxBatchBytes: required.MaxBatchBytes,

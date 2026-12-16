@@ -49,7 +49,7 @@ func (image ReplicatedSchemaCatalogImage) MatchesRolloutTarget(
 
 // ValidateReplicatedSchemaCatalogImage admits only a byte-unique canonical
 // vibejson catalog. Decode performs the existing allocation, depth, key,
-// collection-count, descriptor, and replicated-sidecar bounds; re-encoding
+// table-count, descriptor, and replicated-sidecar bounds; re-encoding
 // proves that whitespace, alternate escapes, reordered members, and other
 // equivalent-but-noncanonical byte strings cannot acquire a receipt.
 func ValidateReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogImage, error) {

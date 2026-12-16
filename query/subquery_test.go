@@ -11,11 +11,11 @@ import (
 func subqueryDatabase(t testing.TB) store.DatabaseSnapshot {
 	t.Helper()
 	var database store.Database
-	outer, err := database.CreateCollection("orders", store.Options{})
+	outer, err := database.CreateTable("orders", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inner, err := database.CreateCollection("customers", store.Options{})
+	inner, err := database.CreateTable("customers", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestSQLScalarSubqueryRejectsMultipleRows(t *testing.T) {
 	var nested Exec
 	if _, nestedErr := stmt.nested.subqueries[0].stmt.RunInto(
 		&nested,
-		FromDatabase(catalog, stmt.nested.subqueries[0].stmt.Collection()),
+		FromDatabase(catalog, stmt.nested.subqueries[0].stmt.Table()),
 		nil,
 	); nestedErr != nil {
 		t.Fatal(nestedErr)
@@ -184,7 +184,7 @@ func TestSQLExistsStopsAfterOneNestedRow(t *testing.T) {
 	var nested Exec
 	if _, err := stmt.nested.subqueries[0].stmt.RunInto(
 		&nested,
-		FromDatabase(catalog, stmt.nested.subqueries[0].stmt.Collection()),
+		FromDatabase(catalog, stmt.nested.subqueries[0].stmt.Table()),
 		nil,
 	); err != nil {
 		t.Fatal(err)

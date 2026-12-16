@@ -142,7 +142,7 @@ func (w *Workspace) scanPoolFor(workers int) *scanPool {
 		// covers the one that is not: without it an abandoned Workspace would
 		// leak its parked goroutines for the life of the program. The cleanup
 		// closes over the pool alone, never the Workspace, or it would keep
-		// alive the very object whose collection is meant to trigger it.
+		// alive the very object whose table is meant to trigger it.
 		runtime.AddCleanup(w, (*scanPool).stop, w.pool)
 	}
 	pool := w.pool
@@ -223,7 +223,7 @@ func (p *plan) start(w *Workspace, pool *scanPool, scan []scanWorker) ([]int, er
 			err = scan[i].err
 		}
 		selected = append(selected, scan[i].selected...)
-		// The job references a whole collection and a whole plan. Dropping them
+		// The job references a whole table and a whole plan. Dropping them
 		// here keeps a Workspace from pinning the Segment or Snapshot of an
 		// execution that finished long ago, the same discipline runGroupedInto
 		// applies to the scalars it retains.
@@ -237,7 +237,7 @@ func (p *plan) start(w *Workspace, pool *scanPool, scan []scanWorker) ([]int, er
 }
 
 // release drops every pointer the job gave this worker. It is what keeps a
-// parked worker from holding its Workspace — and through it the collection and
+// parked worker from holding its Workspace — and through it the table and
 // the plan of an execution that finished long ago — alive.
 func (sw *scanWorker) release() {
 	for i := range sw.raws {
@@ -444,7 +444,7 @@ func (sw *scanWorker) filterSegment() {
 // because a snapshot row is addressed by chunk and stable slot: partitioning
 // the live masks gives every worker a self-contained address range to expand,
 // so building the addresses is parallel too rather than a serial pass over the
-// whole collection performed only to enable one.
+// whole table performed only to enable one.
 func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int) ([]int, bool, error) {
 	useDense := p.canParallelColumnBatchFilter()
 	ctx.sizeFilterColumns(p, w, useDense)
@@ -538,7 +538,7 @@ func (sw *scanWorker) filterSnapshot() {
 	// A compacted scan already holds every candidate's address, so a worker
 	// takes its slice of them; an uncompacted one expands its own mask window
 	// instead, which is what keeps address building parallel rather than a
-	// serial pass over the whole collection performed only to enable one.
+	// serial pass over the whole table performed only to enable one.
 	var span []store.Location
 	if masks != nil {
 		var err error

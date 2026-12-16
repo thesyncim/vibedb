@@ -9,22 +9,22 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// LocalChildActions owns one non-serving child collection and its typed,
+// LocalChildActions owns one non-serving child table and its typed,
 // manifest-bound progress record. It can stage and catch up data, but cannot
-// activate the collection, create a WAL, adopt a Raft runtime, or publish a
+// activate the table, create a WAL, adopt a Raft runtime, or publish a
 // route.
 type LocalChildActions struct {
 	mu sync.Mutex
 
 	store           *DurableRuntimeStore
-	collection      *durable.Collection
-	collections     []*durable.Collection
+	collection      *durable.Table
+	collections     []*durable.Table
 	checkpointBytes uint64
 }
 
 func NewLocalChildActions(
 	store *DurableRuntimeStore,
-	collection *durable.Collection,
+	collection *durable.Table,
 	checkpointBytes uint64,
 ) (*LocalChildActions, error) {
 	if store == nil || collection == nil || !collection.SupportsUpdate() ||
@@ -35,7 +35,7 @@ func NewLocalChildActions(
 		return nil, ErrRuntimeStore
 	}
 	return &LocalChildActions{
-		store: store, collection: collection, collections: []*durable.Collection{collection},
+		store: store, collection: collection, collections: []*durable.Table{collection},
 		checkpointBytes: checkpointBytes,
 	}, nil
 }
@@ -45,7 +45,7 @@ func NewLocalChildActions(
 // manifest-bound progress record.
 func NewLocalChildBundleActions(
 	store *DurableRuntimeStore,
-	collections []*durable.Collection,
+	collections []*durable.Table,
 	checkpointBytes uint64,
 ) (*LocalChildActions, error) {
 	if store == nil || len(collections) == 0 {
@@ -54,7 +54,7 @@ func NewLocalChildBundleActions(
 	if checkpointBytes != 0 && checkpointBytes < rangesplit.MaxChildArtifactChunkBytes {
 		return nil, ErrRuntimeStore
 	}
-	owned := make([]*durable.Collection, len(collections))
+	owned := make([]*durable.Table, len(collections))
 	for i, col := range collections {
 		if col == nil || !col.SupportsUpdate() || !col.HasSynchronousDurability() || col.HasOpaqueValues() {
 			return nil, ErrRuntimeStore
@@ -123,7 +123,7 @@ func (a *LocalChildActions) ApplyTailBatch(
 }
 
 // Observe returns the exact typed durable cursor without opening or scanning
-// the child collection.
+// the child table.
 func (a *LocalChildActions) Observe(
 	plan *Plan,
 	set rangesplit.ChildArtifactSet,
@@ -182,7 +182,7 @@ func (a *LocalChildActions) openStage(
 	}
 	collections := a.collections
 	if len(collections) == 0 && a.collection != nil {
-		collections = []*durable.Collection{a.collection}
+		collections = []*durable.Table{a.collection}
 	}
 	stage, err := rangesplit.NewChildStageBundleWithOptions(
 		plan.partitioner, set.Children[child], collections, raw,

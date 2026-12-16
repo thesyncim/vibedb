@@ -59,14 +59,14 @@ var sourceCaptureMagic = [8]byte{'V', 'D', 'B', 'C', 'A', 'P', 0, 0}
 func RecognizesSourceCaptureHeader(raw []byte) bool {
 	return validSourceCaptureEnvelope(raw, sourceCaptureHeaderKind, sourceCaptureHeaderFixedBytes) &&
 		binary.LittleEndian.Uint32(raw[20:24]) == 0 && len(raw) > sourceCaptureHeaderFixedBytes &&
-		len(raw)-sourceCaptureHeaderFixedBytes <= replication.MaxCollectionBytes &&
+		len(raw)-sourceCaptureHeaderFixedBytes <= replication.MaxTableBytes &&
 		uint64(binary.LittleEndian.Uint32(raw[16:20])) == uint64(len(raw)-sourceCaptureHeaderFixedBytes)
 }
 
 // Both record kinds start with magic[8], format[2], kind[1], reserved[1], and
-// totalBytes[4]. Bytes 16:20 are the collection length or transition count;
+// totalBytes[4]. Bytes 16:20 are the table length or transition count;
 // bytes 20:24 are reserved. Header metadata occupies bytes 24:264 before the
-// collection. Entry metadata and all five digests occupy bytes 24:248, the
+// table. Entry metadata and all five digests occupy bytes 24:248, the
 // commit clock after the entry (wall i64, logical i32, zero pad) bytes
 // 248:264, before the packed transition frames.
 
@@ -81,7 +81,7 @@ type sourceCapturePublication struct {
 }
 
 // SourceCapture stores every exact source transition in one private opaque
-// durable collection. Old documents are represented by fixed-size witnesses;
+// durable table. Old documents are represented by fixed-size witnesses;
 // after documents remain byte-exact for destination puts. The replicated state
 // machine commits the record in the same transaction as source publication.
 type SourceCapture struct {
@@ -131,7 +131,7 @@ func MaximumSourceCaptureRecordBytes(
 // for one admitted command of a multi-relation source. Its inputs are the
 // relation limits folded by replicatedstate.AccumulateBundleCaptureLimits: one
 // command may mutate every relation, so its transition count is bounded by the
-// replicated command rather than by one collection's batch.
+// replicated command rather than by one table's batch.
 func MaximumBundleSourceCaptureRecordBytes(
 	maxMutations, maxKeyBytes, maxDocumentBytes, maxBatchBytes int,
 ) (int, error) {
@@ -177,11 +177,11 @@ func maximumSourceCaptureRecordBytes(
 	return int(total), nil
 }
 
-// NewSourceCapture binds one private collection to an exact split plan.
+// NewSourceCapture binds one private table to an exact split plan.
 func NewSourceCapture(
 	partitioner *Partitioner,
 	name string,
-	collection *durable.Collection,
+	collection *durable.Table,
 ) (*SourceCapture, error) {
 	if partitioner == nil || name == "" || collection == nil ||
 		!collection.HasOpaqueValues() {
@@ -190,7 +190,7 @@ func NewSourceCapture(
 	return &SourceCapture{
 		partitioner: partitioner,
 		placement:   partitioner.program.Digest(),
-		target:      replicatedstate.TransitionCaptureTarget{Name: name, Collection: collection},
+		target:      replicatedstate.TransitionCaptureTarget{Name: name, Table: collection},
 	}, nil
 }
 
@@ -215,7 +215,7 @@ func (c *SourceCapture) CaptureStopped() bool {
 }
 
 // VerifyCaptureHeaderDigest validates raw capture header bytes (key 0 of the
-// reserved capture collection) against this exact partitioner and returns its
+// reserved capture table) against this exact partitioner and returns its
 // SHA-256 digest for fencing retired-capture reclamation after crash/reopen.
 func (p *Partitioner) VerifyCaptureHeaderDigest(raw []byte) ([sha256.Size]byte, error) {
 	if p == nil || p.program == nil {
@@ -266,7 +266,7 @@ func (c *SourceCapture) Finish(
 		return ErrSourceCapture
 	}
 	record := c.appendFinish(c.encode.raw[:0], c.current, &c.encode)
-	if len(record) > c.target.Collection.MaxDocumentBytes() {
+	if len(record) > c.target.Table.MaxDocumentBytes() {
 		return ErrSourceCapture
 	}
 	binary.BigEndian.PutUint64(c.key[:], sourceCaptureFinishKey)
@@ -332,12 +332,12 @@ func (c *SourceCapture) Begin(
 	if c.begun.Load() {
 		return ErrSourceCapture
 	}
-	if c.target.Collection.Len() == 0 {
+	if c.target.Table.Len() == 0 {
 		if publish == nil || !c.partitioner.matchesSource(state) {
 			return ErrSourceCapture
 		}
 		header, cut, err := c.appendHeader(c.encode.raw[:0], state, &c.encode)
-		if err != nil || len(header) > c.target.Collection.MaxDocumentBytes() {
+		if err != nil || len(header) > c.target.Table.MaxDocumentBytes() {
 			return errors.Join(ErrSourceCapture, err)
 		}
 		binary.BigEndian.PutUint64(c.key[:], sourceCaptureHeaderKey)
@@ -440,7 +440,7 @@ func (c *SourceCapture) ValidateDescriptorAncestor(
 		key = sourceCaptureHeaderKey
 	}
 	binary.BigEndian.PutUint64(workspace.key[:], key)
-	raw, found, err := c.target.Collection.AppendRaw(workspace.raw[:0], workspace.key[:])
+	raw, found, err := c.target.Table.AppendRaw(workspace.raw[:0], workspace.key[:])
 	if err != nil || !found {
 		return errors.Join(ErrSourceCapture, err)
 	}
@@ -488,7 +488,7 @@ func (c *SourceCapture) NextTailEntry(
 		return TailEntry{}, false, nil
 	}
 	binary.BigEndian.PutUint64(workspace.key[:], next)
-	raw, found, err := c.target.Collection.AppendRaw(workspace.raw[:0], workspace.key[:])
+	raw, found, err := c.target.Table.AppendRaw(workspace.raw[:0], workspace.key[:])
 	if err != nil || !found {
 		return TailEntry{}, false, errors.Join(ErrSourceCapture, err)
 	}
@@ -556,7 +556,7 @@ func (c *SourceCapture) appendHeader(
 		state.Binding.RouteGeneration == 0 || uint64(c.partitioner.target) == 0 ||
 		cut.DataChainDigest == ([32]byte{}) || cut.BaseDigest == ([32]byte{}) ||
 		cut.EntryDigest == ([32]byte{}) || len(collection) == 0 ||
-		len(collection) > replication.MaxCollectionBytes ||
+		len(collection) > replication.MaxTableBytes ||
 		total > math.MaxUint32 || total > uint64(math.MaxInt) {
 		return dst, ChildArtifactSourceCut{}, ErrSourceCapture
 	}
@@ -732,7 +732,7 @@ func (c *SourceCapture) recover(
 	var headerDigest [sha256.Size]byte
 	seenHeader := false
 	seenFinish := false
-	err := c.target.Collection.RangeRawCurrent(func(key, value []byte) error {
+	err := c.target.Table.RangeRawCurrent(func(key, value []byte) error {
 		if len(key) != 8 || seenFinish {
 			return ErrSourceCapture
 		}
@@ -809,7 +809,7 @@ func (c *SourceCapture) decodeHeader(
 		return ChildArtifactSourceCut{}, sourceCapturePublication{}, ErrSourceCapture
 	}
 	collectionBytes := uint64(binary.LittleEndian.Uint32(raw[16:20]))
-	if collectionBytes == 0 || collectionBytes > replication.MaxCollectionBytes ||
+	if collectionBytes == 0 || collectionBytes > replication.MaxTableBytes ||
 		collectionBytes != uint64(len(raw)-sourceCaptureHeaderFixedBytes) {
 		return ChildArtifactSourceCut{}, sourceCapturePublication{}, ErrSourceCapture
 	}

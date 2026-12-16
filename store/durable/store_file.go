@@ -66,22 +66,22 @@ const (
 	closePhaseUnlocked
 )
 
-// Collection is a bounded-residency, page-oriented document or opaque-value
+// Table is a bounded-residency, page-oriented document or opaque-value
 // store. It owns no caller file lifetime: file must remain open through Close.
 // Structural mutations are copy-on-write and automatically persisted through
 // a checksummed double root. Reads use explicit Snapshot leases and caller-owned
 // copy-out buffers.
-type Collection struct {
+type Table struct {
 	file         *os.File
 	writerLocked bool
 	options      normalizedFileStoreOptions
 	storeID      [16]byte
 	// physicalHighWater is the complete page-aligned main-file prefix whose
 	// physical allocation has been strictly proved and synced. It is writer
-	// protected and remains zero for elastic collections.
+	// protected and remains zero for elastic tables.
 	physicalHighWater uint64
 	// checkpointGroup is the exclusive replicated-apply owner, when present.
-	// The pointer is published only while the group owns this collection and its
+	// The pointer is published only while the group owns this table and its
 	// transaction log. Public mutation/checkpoint entry points reject while it
 	// is non-nil; the group uses the existing private stage/publish primitives.
 	checkpointGroup atomic.Pointer[CheckpointGroup]
@@ -90,7 +90,7 @@ type Collection struct {
 	// mutation on this handle unsafe. Resource Close remains permitted.
 	checkpointGroupRetired atomic.Bool
 
-	// writer is the collection-wide mutation gate. Ordinary mutation,
+	// writer is the table-wide mutation gate. Ordinary mutation,
 	// checkpoint, structural, and lifecycle paths retain its exclusive side;
 	// the narrow buffered inline-row overlay lane takes the shared side so its
 	// fallible replacement, insert, resurrection, and tombstone staging can
@@ -113,7 +113,7 @@ type Collection struct {
 	// inside one tablet do not collapse onto one writer token.
 	primaryConcurrentStripes *[primaryConcurrentStripeCount]primaryConcurrentStripe
 	// primaryConcurrentContexts is a fixed-count pool of writer-private JSON
-	// tape/canonicalization workspaces. It is nil for collections that cannot use
+	// tape/canonicalization workspaces. It is nil for tables that cannot use
 	// the concurrent overlay lane.
 	primaryConcurrentContexts *primaryConcurrentContextPool
 	// mutationCombiner is a short, bounded arrival lane for synchronous
@@ -135,7 +135,7 @@ type Collection struct {
 	durabilityWait         sync.WaitGroup
 	snapshotGate           sync.RWMutex
 	// snapshotOrder is a process-local, lazily assigned identity used to
-	// acquire several collections' snapshot gates in one global order. Names
+	// acquire several tables' snapshot gates in one global order. Names
 	// are catalog-local and cannot provide that order when the same handles are
 	// exposed through different catalogs.
 	snapshotOrder atomic.Uint64
@@ -179,7 +179,7 @@ type Collection struct {
 	// state/visibleState's physical root. The overlay and resident router are
 	// initialized first; one Store here is the reader-visible commit point.
 	logicalCut atomic.Uint64
-	// packedLogicalCutDisabled is a one-way certificate. A collection built
+	// packedLogicalCutDisabled is a one-way certificate. A table built
 	// without indexes owns the fixed concurrent contexts for its lifetime, but
 	// a successful online index cutover permanently removes it from the packed
 	// publication lane. Keeping that state separate avoids charging every later
@@ -191,7 +191,7 @@ type Collection struct {
 	// query's columnar auto-detect probe.
 	nonColumnarGen atomic.Uint64
 	visibilityMu   sync.Mutex
-	pendingVisible           []filePendingState
+	pendingVisible []filePendingState
 
 	committer *storeio.Committer
 	// exactRootRecoveryFloor is the minimum generation named by every complete
@@ -245,7 +245,7 @@ type Collection struct {
 	primaryRouter atomic.Pointer[storeio.ResidentPrimaryRouter]
 	// primaryEpoch is the resident exact-index epoch: the immutable fold base
 	// (encoded term leaves plus flat live table) under the generation-stamped
-	// overlay. Non-nil only for an indexed ordered-primary collection. The
+	// overlay. Non-nil only for an indexed ordered-primary table. The
 	// pointer is swapped whole under
 	// the writer/snapshotGate discipline at fold points; between folds the
 	// exclusive writer appends overlay records inside the publish fence.
@@ -319,8 +319,8 @@ type Collection struct {
 	reclaimer     *storeio.ExtentReclaimer
 	pageValidator *fileStorePageValidator
 
-	// snapshotFullScanCalls counts calls at every public complete-collection scan
-	// entry point. The historical field name is retained inside the collection so
+	// snapshotFullScanCalls counts calls at every public complete-table scan
+	// entry point. The historical field name is retained inside the table so
 	// this instrumentation remains an isolated, mechanically small qualification
 	// aid. Point reads and mutation routing never touch it.
 	snapshotFullScanCalls atomic.Uint64
@@ -360,7 +360,7 @@ type Collection struct {
 	// A journal fsync-class error is terminal — the platform may drop the very
 	// dirty pages a retry would need — so like the committer's own poisoning it is
 	// die-don't-retry: every later mutation, checkpoint, and Close is rejected
-	// until the collection is reopened and recovers through replay.
+	// until the table is reopened and recovers through replay.
 	journalFailure atomic.Pointer[journalFailureBox]
 	// journalGroup is the buffered-journal lane's flat-combining sync sequencer.
 	// A caller appends its redo record under writer, releases writer, and blocks
@@ -382,7 +382,7 @@ type Collection struct {
 	// journalDeltaDescs is fixed writer-owned, pointer-free framing scratch for
 	// one cheap checkpoint. Storing uint32 offsets into the overlay arena rather
 	// than []byte slices eliminates 65,536 permanently pinned GC pointers per
-	// buffered-visible collection; RecoveryBatchEntry slices are reconstructed
+	// buffered-visible table; RecoveryBatchEntry slices are reconstructed
 	// transiently only during flush. Only the ordinary buffered delta lane
 	// retains it; stores that cannot emit an overlay delta leave the slice nil.
 	journalDeltaDescs []journalDeltaDesc
@@ -507,7 +507,7 @@ type Collection struct {
 	holePunchCompletionVictim  uint32
 	holePunchCompletions       [fileStoreHolePunchCompletionSlots]storeio.FreeExtent
 	holePunchPartials          [fileStoreHolePunchSourceCount]fileStoreHolePunchPartial
-	// Tests may replace the platform helper per collection. Nil selects the
+	// Tests may replace the platform helper per table. Nil selects the
 	// production Linux/Darwin implementation (or the unsupported no-op).
 	holePunch func(*os.File, uint64, uint64) (bool, error)
 	// holePunchCandidateFenced is a deterministic package-test seam invoked after
@@ -653,7 +653,7 @@ type Collection struct {
 	topologyBalancedCuts [][]byte
 	// schemaIndexScratch is the writer-only IndexEntry arena reused to build the
 	// per-document index that schema enforcement validates. It is only touched
-	// when the collection carries a declared schema, so the common (schemaless)
+	// when the table carries a declared schema, so the common (schemaless)
 	// hot path never allocates it.
 	schemaIndexScratch []vibejson.IndexEntry
 	// inlineFree is writer-only durable free-log lineage. Snapshots never need
@@ -812,9 +812,9 @@ type Stats struct {
 	PinnedPages         uint64
 	DirtyBytes          uint64
 
-	// SnapshotFullScanCalls counts valid calls to the complete-collection
-	// Snapshot.RangeRaw*, Collection.RangeRawCurrent* entry points since this
-	// collection was opened. It advances once at public entry, before cursor
+	// SnapshotFullScanCalls counts valid calls to the complete-table
+	// Snapshot.RangeRaw*, Table.RangeRawCurrent* entry points since this
+	// table was opened. It advances once at public entry, before cursor
 	// construction or callback delivery, so a stopped or failed full scan remains
 	// observable. Point reads do not change it.
 	SnapshotFullScanCalls uint64

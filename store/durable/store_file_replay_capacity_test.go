@@ -14,7 +14,7 @@ import (
 // point-only transaction geometry used by the competitive adapter. A replay
 // has no retained snapshots, so retirement pressure must remain bounded by
 // the physical committer's fallback window rather than growing with the
-// collection's document count.
+// table's document count.
 func TestFileStorePointReplayDoesNotExhaustRetirementCapacity(t *testing.T) {
 	const documents = 12_000
 	file, err := os.CreateTemp(t.TempDir(), "file-store-point-replay-*")
@@ -115,7 +115,7 @@ func TestFreeFoldPlannerCoversMutationAndSelfRetirementClosure(t *testing.T) {
 		t.Fatalf("test requires an even point fold limit, got %d", hardLimit)
 	}
 	segments := hardLimit / 2
-	collection := &Collection{
+	collection := &Table{
 		freeFoldLimit:    hardLimit,
 		freeImagePerPage: perPage,
 		freeIndexPerPage: storeio.FreeIndexRecordCapacity(4096),
@@ -198,7 +198,7 @@ func TestPointFreeFoldSkewRepacksWholeImageBeforeRefusing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	collection := &Collection{
+	collection := &Table{
 		reclaimer:        reclaimer,
 		freeFoldLimit:    hardLimit,
 		freeImagePerPage: perPage,
@@ -327,7 +327,7 @@ func TestPointFreeFoldFailedRepackKeepsConservativeDirtyState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection := &Collection{
+	collection := &Table{
 		reclaimer:        reclaimer,
 		freeFoldLimit:    storeio.FreeLogMaxFoldSegments,
 		freeImagePerPage: perPage,

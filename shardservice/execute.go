@@ -1950,7 +1950,7 @@ func (c *shardConn) invalidateFTSForSQL(kind sqlast.Kind, sqlText string) {
 	c.server.invalidateFTSCache()
 }
 
-// ftsMutationTargetTable extracts the target collection name of a single-table
+// ftsMutationTargetTable extracts the target table name of a single-table
 // DML statement (INSERT, UPDATE, DELETE, MERGE) matching VibeDB's SQL lexer.
 // Returns ("", false) for DDL, multi-table statements, or unrecognized syntax
 // so callers safely fall back to full FTS cache invalidation.

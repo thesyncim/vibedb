@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -26,6 +27,7 @@ const tempRowIDField = "__vibedb_temp_rowid"
 
 // tempSeqState holds a temporary table sequence or a memory catalog sequence.
 type tempSeqState struct {
+	owner     string
 	memory    *memorySequenceSession
 	meta      sequenceMeta
 	curValue  int64
@@ -137,7 +139,7 @@ func (t *tempTable) truncateRows() {
 	t.order = t.order[:0]
 }
 
-func (t *tempTable) populateCollection(col *store.Collection, injectRowID bool) error {
+func (t *tempTable) populateTable(col *store.Table, injectRowID bool) error {
 	for _, key := range t.order {
 		doc, ok := t.docs[key]
 		if !ok {
@@ -192,10 +194,11 @@ func extractTempRowID(doc []byte) (string, bool) {
 }
 
 type tempCatalogSnapshot struct {
-	views     map[string]*viewMeta
-	tables    map[string]*tempTable
-	sequences map[string]*tempSeqState
-	seqGen    uint64
+	extensions *ext.Manager
+	views      map[string]*viewMeta
+	tables     map[string]*tempTable
+	sequences  map[string]*tempSeqState
+	seqGen     uint64
 }
 
 type tempSavepointFrame struct {
@@ -206,16 +209,18 @@ type tempSavepointFrame struct {
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
-	readSnapshot store.DatabaseSnapshot
-	views        map[string]*viewMeta
-	tables       map[string]*tempTable
-	sequences    map[string]*tempSeqState
-	seqGen       uint64
-	epoch        uint64
-	inTx         bool
-	txReadOnly   bool
-	txBase       tempCatalogSnapshot
-	savepoints   []tempSavepointFrame
+	updateScratch *memoryUpdateScratch
+	extensions    *ext.Manager
+	readSnapshot  store.DatabaseSnapshot
+	views         map[string]*viewMeta
+	tables        map[string]*tempTable
+	sequences     map[string]*tempSeqState
+	seqGen        uint64
+	epoch         uint64
+	inTx          bool
+	txReadOnly    bool
+	txBase        tempCatalogSnapshot
+	savepoints    []tempSavepointFrame
 
 	seqMu   sync.Mutex
 	currval map[string]int64
@@ -241,15 +246,17 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 		seqs[k] = v.clone()
 	}
 	return tempCatalogSnapshot{
-		views:     maps.Clone(tc.views),
-		tables:    tables,
-		sequences: seqs,
-		seqGen:    tc.seqGen,
+		extensions: tc.extensions,
+		views:      maps.Clone(tc.views),
+		tables:     tables,
+		sequences:  seqs,
+		seqGen:     tc.seqGen,
 	}
 }
 
 func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	tc.readSnapshot = store.DatabaseSnapshot{}
+	tc.extensions = snap.extensions
 	tc.views = maps.Clone(snap.views)
 	tc.tables = make(map[string]*tempTable, len(snap.tables))
 	for k, v := range snap.tables {
@@ -872,7 +879,7 @@ func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
 		for i := range q.From {
 			rel := &q.From[i]
 			switch rel.Kind {
-			case sqlast.RelationCollection:
+			case sqlast.RelationTable:
 				if c.isTempName(rel.Name) {
 					return true
 				}
@@ -916,11 +923,14 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 		return nil, ErrReadOnlyTransaction
 	}
 	if s.conn.memory != nil {
+		s.conn.exec.Options.Extensions = s.conn.temps.extensions
 		if err := s.validateMemoryViews(ctx); err != nil {
 			return nil, err
 		}
 	}
 	switch s.tree.Kind {
+	case sqlast.KindCreateExtension, sqlast.KindDropExtension:
+		return s.conn.temps.execMemoryExtension(s.extDDL)
 	case sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
 		return s.conn.execMemoryView(ctx, s.views.ddl)
 	case sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
@@ -977,6 +987,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 		return nil, err
 	}
 	if s.conn.memory != nil {
+		s.conn.exec.Options.Extensions = s.conn.temps.extensions
 		if err := s.validateMemoryViews(ctx); err != nil {
 			return nil, err
 		}
@@ -1023,7 +1034,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	// Revalidate the primary key against the current table. A prepared
 	// statement can outlive DROP/CREATE or transaction rollback.
 	if s.pointCandidate && s.conn.memory != nil {
-		if tbl, _, _ := s.conn.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
+		if tbl, _, _ := s.conn.temps.lookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
 			keys, err := s.conn.bindPointPredicateKeys(s.pointPredicate, args, tempMutationLimits().MaxKeyBytes)
 			if err != nil {
 				return nil, err
@@ -1057,7 +1068,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	if s.conn.memory == nil && len(deps) == 0 && s.tree.Select != nil {
 		deps = selectExecutablePhysicalDependencies(s.tree.Select)
 	}
-	driving := s.query.Collection()
+	driving := s.query.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -1162,13 +1173,22 @@ func (c *conn) buildMixedStoreDB(
 			if tbl.meta.isUnpopulatedMatView() {
 				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotPopulated, dep.name)
 			}
-			col, err := memDB.CreateCollection(dep.name, store.Options{})
+			col, err := memDB.CreateTable(dep.name, store.Options{})
 			if err != nil {
 				return nil, err
 			}
 			inject := injectRowIDFor != "" && dep.name == injectRowIDFor && tbl.syntheticPK
-			if err := tbl.populateCollection(col, inject); err != nil {
+			if err := tbl.populateTable(col, inject); err != nil {
 				return nil, err
+			}
+			// Publish search definitions on the same immutable snapshot the
+			// query will read. The store builds postings on first use.
+			for _, idx := range tbl.meta.Indexes {
+				if idx.Method == "tin" {
+					if _, err := col.CreateIndex(store.IndexDefinition{Name: idx.Name, Paths: idx.Paths, Kind: store.IndexTin}); err != nil {
+						return nil, err
+					}
+				}
 			}
 			continue
 		}
@@ -1197,18 +1217,23 @@ func (c *conn) buildMixedStoreDB(
 		permDeps = append(permDeps, dep)
 	}
 
-	if len(virtualDeps) > 0 && c.db != nil {
-		if err := rlockContext(ctx, &c.db.mu); err != nil {
-			return nil, err
+	if len(virtualDeps) > 0 && (c.db != nil || c.memory != nil) {
+		var catSnap *pgCatalogSnapshot
+		if c.memory != nil {
+			catSnap = c.temps.snapshotMemoryCatalog(virtualDeps)
+		} else {
+			if err := rlockContext(ctx, &c.db.mu); err != nil {
+				return nil, err
+			}
+			catSnap = c.db.snapshotPGCatalogLocked()
+			c.db.mu.RUnlock()
 		}
-		catSnap := c.db.snapshotPGCatalogLocked()
-		c.db.mu.RUnlock()
 		for _, depName := range virtualDeps {
-			col, err := memDB.CreateCollection(depName, store.Options{})
+			col, err := memDB.CreateTable(depName, store.Options{})
 			if err != nil {
 				return nil, err
 			}
-			if err := populateVirtualCatalogCollection(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
+			if err := populateVirtualCatalogTable(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
 				return nil, err
 			}
 		}
@@ -1266,7 +1291,7 @@ func (c *conn) buildMixedStoreDB(
 			if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
 				return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
 			}
-			col, err := memDB.CreateCollection(dep.name, store.Options{})
+			col, err := memDB.CreateTable(dep.name, store.Options{})
 			if err != nil {
 				return nil, err
 			}
@@ -1358,7 +1383,7 @@ func (c *conn) buildMixedStoreDB(
 
 	for i := range snaps {
 		ps := &snaps[i]
-		col, err := memDB.CreateCollection(ps.name, store.Options{})
+		col, err := memDB.CreateTable(ps.name, store.Options{})
 		if err != nil {
 			return nil, err
 		}
@@ -1855,6 +1880,9 @@ func (c *conn) execCreateTempIndex(ctx context.Context, s *stmt) (sqldriver.Resu
 	}
 	method := ""
 	if def.Definition.Kind == store.IndexTin {
+		if _, err := store.CompileTinDefinition(def.Definition); err != nil {
+			return nil, err
+		}
 		method = "tin"
 	}
 	newIdx := indexMeta{
@@ -2494,7 +2522,7 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
-		driving := s.insertSource.statement.Collection()
+		driving := s.insertSource.statement.Table()
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
@@ -2773,6 +2801,11 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 
+	if c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath &&
+		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil && len(tbl.meta.Indexes) == 0 {
+		return c.updateMemoryPoint(ctx, s, tbl, args, returning, returned)
+	}
+
 	type updateCandidate struct {
 		oldKey string
 		newDoc []byte
@@ -2786,7 +2819,7 @@ func (c *conn) execUpdateTemp(
 		if err != nil {
 			return nil, err
 		}
-		driving := jf.Collection()
+		driving := jf.Table()
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
@@ -2981,7 +3014,7 @@ func (c *conn) execDeleteTemp(
 		if bErr != nil {
 			return nil, bErr
 		}
-		driving := jf.Collection()
+		driving := jf.Table()
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
@@ -3136,7 +3169,7 @@ func (c *conn) execInsertPermFromTemp(
 	if err != nil {
 		return nil, err
 	}
-	driving := s.insertSource.statement.Collection()
+	driving := s.insertSource.statement.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -3289,7 +3322,7 @@ func (c *conn) execPermUpdateWithTempDep(
 	if err != nil {
 		return nil, err
 	}
-	driving := jf.Collection()
+	driving := jf.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -3426,7 +3459,7 @@ func (c *conn) execPermDeleteWithTempDep(
 	if err != nil {
 		return nil, err
 	}
-	driving := jf.Collection()
+	driving := jf.Table()
 	if driving == "" && len(deps) > 0 {
 		driving = deps[0].name
 	}
@@ -3780,7 +3813,7 @@ func (c *conn) tempReadSnapshot(ctx context.Context, deps []physicalDependency) 
 		}
 		hit := true
 		for _, dep := range deps {
-			if _, ok := c.temps.readSnapshot.Collection(dep.name); !ok {
+			if _, ok := c.temps.readSnapshot.Table(dep.name); !ok {
 				hit = false
 				break
 			}
@@ -3810,6 +3843,11 @@ func (tc *tempCatalog) smallReadSet(deps []physicalDependency) bool {
 	rows, bytesLeft := 4096, 256<<10
 	for _, dep := range deps {
 		tbl, _, _ := tc.lookup(dep.name)
+		// Installed extensions change only through catalog writes. The
+		// available registry, in contrast, can change outside this session.
+		if tbl == nil && canonicalVirtualCatalogTable(dep.name) == "pg_extension" {
+			continue
+		}
 		if tbl == nil || len(tbl.docs) > rows {
 			return false
 		}

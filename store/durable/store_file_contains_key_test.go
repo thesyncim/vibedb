@@ -19,7 +19,7 @@ type containsKeyReader interface {
 }
 
 type containsKeyFixture struct {
-	collection  *Collection
+	collection  *Table
 	path        string
 	inlineKey   []byte
 	overflowKey []byte
@@ -227,9 +227,9 @@ func TestFileStoreContainsKeyPinnedSnapshotUpdateDelete(t *testing.T) {
 }
 
 func TestFileStoreContainsKeyCloseAndErrorBehavior(t *testing.T) {
-	var nilCollection *Collection
-	if found, err := nilCollection.ContainsKey([]byte("key")); found || !errors.Is(err, ErrClosed) {
-		t.Fatalf("nil collection = %v,%v, want false,%v", found, err, ErrClosed)
+	var nilTable *Table
+	if found, err := nilTable.ContainsKey([]byte("key")); found || !errors.Is(err, ErrClosed) {
+		t.Fatalf("nil table = %v,%v, want false,%v", found, err, ErrClosed)
 	}
 	var nilSnapshot *Snapshot
 	if found, err := nilSnapshot.ContainsKey([]byte("key")); found || !errors.Is(err, ErrClosed) {
@@ -258,7 +258,7 @@ func TestFileStoreContainsKeyCloseAndErrorBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	if found, err := fixture.collection.ContainsKey(fixture.inlineKey); found || !errors.Is(err, ErrClosed) {
-		t.Fatalf("closed collection = %v,%v, want false,%v", found, err, ErrClosed)
+		t.Fatalf("closed table = %v,%v, want false,%v", found, err, ErrClosed)
 	}
 }
 

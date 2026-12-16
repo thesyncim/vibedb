@@ -16,7 +16,7 @@ import (
 func TestFileIntegerGroupsUsesTypedLaneWithReusableCancel(t *testing.T) {
 	const rows = filePackedCountTestRows
 	snapshot, heap := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			value := filePackedCountNumber(row)
 			return fmt.Appendf(nil, `{"n":%d}`, value)
@@ -87,7 +87,7 @@ func integerGroupWideValue(row int) int64 {
 func TestFileIntegerGroupsPreservesSignedKeysShapeOrderAndLimit(t *testing.T) {
 	const rows = 2 * (4 << 10)
 	snapshot, heap := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			// Two physical shapes interleave the same random signed keys. Each
 			// key occurs twice, which makes first-seen order observable while
@@ -155,8 +155,8 @@ func TestFileIntegerGroupsRF3ShapeProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collection, err := db.CreateCollection(
-		"rf3_sql_group", durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+	collection, err := db.CreateTable(
+		"rf3_sql_group", durable.Options{Table: store.Options{ChunkDocuments: 64}},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +185,7 @@ func TestFileIntegerGroupsRF3ShapeProbe(t *testing.T) {
 	execution := Exec{Options: ExecOptions{Workers: 1, Cancel: &cancel}}
 	defer execution.Release()
 	cursor, err := statement.RunInto(
-		&execution, FromFileDatabase(catalog, statement.Collection()), nil,
+		&execution, FromFileDatabase(catalog, statement.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestFileIntegerGroupsRF3ShapeProbe(t *testing.T) {
 
 func TestFileIntegerGroupsFallsBackOnSumOverflow(t *testing.T) {
 	snapshot, heap := filePackedIntegerExtremaSnapshot(t, 2,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			if row == 0 {
 				return []byte(`{"group":1,"value":9223372036854775807}`)
@@ -258,7 +258,7 @@ func TestFileIntegerGroupsFallsBackOnSumOverflow(t *testing.T) {
 func TestFileIntegerGroupsDeclinedScratchAndAggregateBudgets(t *testing.T) {
 	const rows = filePackedCountTestRows
 	snapshot, heap := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			return fmt.Appendf(nil, `{"n":%d}`, filePackedCountNumber(row))
 		},
@@ -301,7 +301,7 @@ func TestFileIntegerGroupsDeclinedScratchAndAggregateBudgets(t *testing.T) {
 func TestFileIntegerGroupsDeclinesLateNonIntegerShape(t *testing.T) {
 	const rows = 1024
 	snapshot, heap := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			if row == rows-1 {
 				return []byte(`{"n":"late"}`)
@@ -329,7 +329,7 @@ func TestFileIntegerGroupsDeclinesLateNonIntegerShape(t *testing.T) {
 func TestFileIntegerGroupsResultBudgetAndReuse(t *testing.T) {
 	const rows = 128
 	snapshot, _ := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte { return fmt.Appendf(nil, `{"n":%d}`, row%16) },
 	)
 	q := Select(Path("n"), Count(), Sum("n")).GroupBy("n")
@@ -419,7 +419,7 @@ func TestIntegerGroupWorkspaceGenerationWraparoundAndWarmReuse(t *testing.T) {
 func TestFileIntegerGroupsStringKeySkipsSpeculativeWorkspaceAllocation(t *testing.T) {
 	const rows = 256
 	snapshot, _ := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			return fmt.Appendf(nil, `{"k":"grp-%02d","v":%d}`, row%8, row)
 		},
@@ -449,7 +449,7 @@ func TestFileIntegerGroupsStringKeySkipsSpeculativeWorkspaceAllocation(t *testin
 func TestFileIntegerGroupsExecSwitchBetweenIntegerAndString(t *testing.T) {
 	const rows = 256
 	snapshot, _ := filePackedIntegerExtremaSnapshot(t, rows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			return fmt.Appendf(nil, `{"n":%d,"s":"grp-%02d","v":%d}`, row%8, row%8, row)
 		},
@@ -497,8 +497,8 @@ func TestFileIntegerGroupsSupportsZeroAllocsEmptyAndMixedLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = emptyFile.Close() })
-	emptyOpts := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
-	emptySource := &store.Collection{}
+	emptyOpts := durable.Options{Table: store.Options{ChunkDocuments: 64}}
+	emptySource := &store.Table{}
 	if _, err := emptySource.Put("seed", []byte(`{"k":1,"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +529,7 @@ func TestFileIntegerGroupsSupportsZeroAllocsEmptyAndMixedLeaves(t *testing.T) {
 
 	// 2. String-key snapshot: SupportsIntegerGroups must return false, nil with 0 allocs.
 	strSnap, _ := filePackedIntegerExtremaSnapshot(t, 128,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			return fmt.Appendf(nil, `{"k":"s-%02d","v":%d}`, row%8, row)
 		},
@@ -551,7 +551,7 @@ func TestFileIntegerGroupsSupportsZeroAllocsEmptyAndMixedLeaves(t *testing.T) {
 	// Reusing the same Exec must repeatedly decline cleanly and match the oracle.
 	const mixedRows = 2 * storeio.CompactPrimaryStripeMaxRows
 	mixedSnap, mixedHeap := filePackedIntegerExtremaSnapshot(t, mixedRows,
-		durable.Options{Collection: store.Options{ChunkDocuments: 64}},
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
 			if row < storeio.CompactPrimaryStripeMaxRows {
 				return fmt.Appendf(nil, `{"k":%d,"v":1}`, row%4)

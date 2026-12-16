@@ -695,7 +695,7 @@ func appendSelectRBACRequirements(
 		_ = sqlast.WalkSelectStatements(root, func(st *sqlast.SelectStmt) error {
 			for i := range st.From {
 				rel := &st.From[i]
-				if rel.Kind == sqlast.RelationCollection && rel.Name != "" && rel.Name != skipTable {
+				if rel.Kind == sqlast.RelationTable && rel.Name != "" && rel.Name != skipTable {
 					reqs = addRBACRequirement(reqs, rel.Name, sqlast.PrivSelect)
 				}
 			}

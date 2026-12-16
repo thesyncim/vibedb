@@ -15,7 +15,7 @@ func TestFacadeDurableTinIndexSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs := db.Collection("docs")
+	docs := db.Table("docs")
 	for key, body := range map[string]string{
 		"one": `{"body":"luxury goods and vintage watches"}`, "two": `{"body":"cheap goods"}`,
 	} {
@@ -34,7 +34,7 @@ func TestFacadeDurableTinIndexSurvivesReopen(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reopen %d: %v", round, err)
 		}
-		hits, err := db.Collection("docs").TinSearch("/body", "vintage", 10)
+		hits, err := db.Table("docs").TinSearch("/body", "vintage", 10)
 		if err != nil || len(hits) != 1 || hits[0].Key != "one" {
 			t.Fatalf("reopen %d search = (%+v, %v)", round, hits, err)
 		}

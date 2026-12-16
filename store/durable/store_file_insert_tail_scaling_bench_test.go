@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func openInsertScalingBulkFixture(tb testing.TB, rows int) (*Collection, string, Options, func()) {
+func openInsertScalingBulkFixture(tb testing.TB, rows int) (*Table, string, Options, func()) {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "insert-tail.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
@@ -99,7 +99,7 @@ func BenchmarkFilePrimaryBatch64AppendTailScaling(b *testing.B) {
 			b.StopTimer()
 			after := collection.Stats()
 			written := b.N * batch64Rows
-			verify := func(label string, reader *Collection) {
+			verify := func(label string, reader *Table) {
 				b.Helper()
 				for at := range written {
 					raw, found, err := reader.AppendRaw(nil, keys[at])

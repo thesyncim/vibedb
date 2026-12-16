@@ -22,12 +22,12 @@ func TestPrepareStorageReplacementDDL(t *testing.T) {
 			defer statement.Release()
 			if statement.Kind() != test.kind ||
 				statement.Kind().String() == "?" ||
-				statement.Collection() != test.collection ||
+				statement.Table() != test.collection ||
 				statement.NumParams() != 0 ||
 				statement.ScansEveryDocument() {
 				t.Fatalf(
-					"prepared DDL = kind %s collection %q params %d scan %t",
-					statement.Kind(), statement.Collection(),
+					"prepared DDL = kind %s table %q params %d scan %t",
+					statement.Kind(), statement.Table(),
 					statement.NumParams(), statement.ScansEveryDocument(),
 				)
 			}

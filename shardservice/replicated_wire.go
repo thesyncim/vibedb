@@ -177,7 +177,7 @@ const (
 )
 
 // ReplicatedTransactionReadKind is the complete RF3 recovery-read surface.
-// These operations inspect only the replicated hidden system collection; they
+// These operations inspect only the replicated hidden system table; they
 // never consult the legacy process-local transaction journal.
 type ReplicatedTransactionReadKind uint8
 

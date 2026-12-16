@@ -900,7 +900,7 @@ func TestTransactionCommitsAndRollsBackAsAWhole(t *testing.T) {
 	}
 }
 
-func TestCatalogAndCollectionReopen(t *testing.T) {
+func TestCatalogAndTableReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	db, err := stdsql.Open("vibedb", path)
 	if err != nil {

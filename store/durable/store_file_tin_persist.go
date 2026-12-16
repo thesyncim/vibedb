@@ -19,8 +19,8 @@ import (
 
 // Durable streaming sidecar persistence for Tin full-text builds ("vdbT").
 //
-// Each durable collection with tin declarations persists its newest
-// committer-durable build to `<collection-primary-path>.tin` via atomic
+// Each durable table with tin declarations persists its newest
+// committer-durable build to `<table-primary-path>.tin` via atomic
 // write-temp + fsync + rename, off the query path.
 // The sidecar stores:
 //   - A compact metadata header keyed by StoreID, generation, declared
@@ -89,10 +89,10 @@ func tinLeafRefsMatchRouter(snap *Snapshot, leafRefs map[storeio.BucketID]storei
 	return router.Generation() == generation
 }
 
-// setTinSidecarPath names the collection's sidecar and removes any scratch
+// setTinSidecarPath names the table's sidecar and removes any scratch
 // compaction base a crash left beside it: scratch bases are never trusted
 // across a restart.
-func (c *Collection) setTinSidecarPath(path string) {
+func (c *Table) setTinSidecarPath(path string) {
 	removeTinCompactLeftovers(path)
 	c.tinMu.Lock()
 	c.tinSidecarPath = path
@@ -101,11 +101,11 @@ func (c *Collection) setTinSidecarPath(path string) {
 
 // closeTinSidecars drains the compactor and the saver, then releases the
 // cache's build references, which closes every base file no snapshot still
-// holds. Called during Collection.Close() after active snapshots have
+// holds. Called during Table.Close() after active snapshots have
 // drained and after the committer's final durable mark, so the drain can
 // write the newest build that mark covers. A base file still open after that
 // is a leaked reference: it is closed here and counted (tinBases.forced).
-func (c *Collection) closeTinSidecars() error {
+func (c *Table) closeTinSidecars() error {
 	if c == nil {
 		return nil
 	}
@@ -156,7 +156,7 @@ func tinOrdinalRemap(remap []uint64) (remapID func(tin.DocID) tin.DocID, errFn f
 
 // saveTinSnapshotBuild writes build to path via a fixed temp name, fsync, and
 // rename. The temp name is fixed so a crash leaves at most one stray temp per
-// collection, which the next save truncates. The metadata is written first
+// table, which the next save truncates. The metadata is written first
 // with a zeroed stream table, the "tinF" sections stream behind it, and the
 // table and metadata CRC are back-patched before the fsync; a crash at any
 // point leaves either the previous sidecar or this complete one.
@@ -439,7 +439,7 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 // openTinBase opens the sidecar at path as a reader build that owns its
 // file: the build's last release closes it. All embedded "tinF" streams are
 // verified with a full-file CRC32C scan (cold-start / untrusted on-disk open).
-func (c *Collection) openTinBase(
+func (c *Table) openTinBase(
 	path string,
 	expectedStoreID [16]byte,
 	expectedPaths []tinDefSpec,
@@ -452,7 +452,7 @@ func (c *Collection) openTinBase(
 // reopening a sidecar freshly streamed and fsynced in-process; sidecar
 // metadata CRC32C, StoreID, generation, and declared path validation always
 // remain active.
-func (c *Collection) openTinBaseWithOptions(
+func (c *Table) openTinBaseWithOptions(
 	path string,
 	expectedStoreID [16]byte,
 	expectedPaths []tinDefSpec,

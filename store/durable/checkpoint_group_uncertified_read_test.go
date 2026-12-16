@@ -18,7 +18,7 @@ func TestCheckpointGroupUncertifiedReadsMatchModel(t *testing.T) {
 			model := make(map[string]string)
 			certified := make(map[string]string)
 			applied, certifiedApplied := uint64(0), uint64(0)
-			check := func(label string, model map[string]string, collections []*Collection) {
+			check := func(label string, model map[string]string, collections []*Table) {
 				t.Helper()
 				for _, collection := range collections {
 					for key := 0; key < 48; key++ {
@@ -61,7 +61,7 @@ func TestCheckpointGroupUncertifiedReadsMatchModel(t *testing.T) {
 					}
 					err := group.Update(applied, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 						for _, member := range members {
-							write, err := batch.Collection(member.Name)
+							write, err := batch.Table(member.Name)
 							if err != nil {
 								return err
 							}
@@ -90,7 +90,7 @@ func TestCheckpointGroupUncertifiedReadsMatchModel(t *testing.T) {
 						}
 					}
 				case choice < 17:
-					member := members[random.Intn(len(members))].Collection
+					member := members[random.Intn(len(members))].Table
 					snapshot, err := member.Snapshot()
 					if err != nil {
 						t.Fatalf("step %d snapshot: %v", step, err)
@@ -137,9 +137,9 @@ func TestCheckpointGroupUncertifiedReadsMatchModel(t *testing.T) {
 					}
 					closeCheckpointGroupTestHandles(t, collections, log, reopened)
 				}
-				live := make([]*Collection, len(members))
+				live := make([]*Table, len(members))
 				for index := range members {
-					live[index] = members[index].Collection
+					live[index] = members[index].Table
 				}
 				check(fmt.Sprintf("step %d live", step), model, live)
 			}
@@ -156,7 +156,7 @@ func TestCheckpointGroupReadFoldPressureIsBounded(t *testing.T) {
 	for _, lane := range []string{"coordinated-snapshot", "current-scan"} {
 		t.Run(lane, func(t *testing.T) {
 			_, members, _, group := newCheckpointGroupTestStore(t, 1<<20)
-			user := members[1].Collection
+			user := members[1].Table
 			applied := uint64(0)
 			for {
 				applied++
@@ -184,11 +184,11 @@ func TestCheckpointGroupReadFoldPressureIsBounded(t *testing.T) {
 			rows := 0
 			switch lane {
 			case "coordinated-snapshot":
-				cut, err := SnapshotCollections(members)
+				cut, err := SnapshotTables(members)
 				if err != nil {
 					t.Fatalf("coordinated snapshot under fold pressure: %v", err)
 				}
-				handle, ok := cut.CollectionHandle(user)
+				handle, ok := cut.TableHandle(user)
 				if !ok {
 					t.Fatal("coordinated snapshot lost the member")
 				}

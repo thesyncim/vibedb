@@ -50,7 +50,7 @@ func TestStoreBuilderSuccessRetainsCompactedOwnership(t *testing.T) {
 		t.Fatalf("successful Build released compact documents: %+v", state.mappedDocs)
 	}
 	if raw, ok := collection.GetRaw("alpha"); !ok || string(raw.Bytes()) != `{"value":1}` {
-		t.Fatalf("successful collection read = (%q,%v)", raw.Bytes(), ok)
+		t.Fatalf("successful table read = (%q,%v)", raw.Bytes(), ok)
 	}
 }
 
@@ -97,7 +97,7 @@ func TestStoreBuilderKeyCompactionFailureLeavesPartialChunkIntact(t *testing.T) 
 		t.Fatalf("retry Build: %v", err)
 	}
 	if collection.Len() != 23 {
-		t.Fatalf("collection.Len() = %d, want 23", collection.Len())
+		t.Fatalf("table.Len() = %d, want 23", collection.Len())
 	}
 	for _, want := range []struct {
 		key string

@@ -15,9 +15,9 @@ import (
 // into the split. When the tablet cannot route the replacement leaves, the
 // topology spills its two trailing leaves into a sibling tablet instead, and
 // the tail leaf is one of them. Every acknowledged row must survive that
-// spill, and the collection must keep flushing.
+// spill, and the table must keep flushing.
 //
-// A collection with a tin index and no exact index keeps the 256-slot leaf
+// A table with a tin index and no exact index keeps the 256-slot leaf
 // geometry and still absorbs, so it reaches the spill from that state.
 //
 // Saturating a tablet takes some 150,000 rows, so this end-to-end form runs
@@ -31,7 +31,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 	kind := indexedSplitKinds[1]
 	options := indexedSplitOptions(kind)
 	options.ResidentBytes = 256 << 20
-	collection, file := createIndexedSplitCollection(t, options)
+	collection, file := createIndexedSplitTable(t, options)
 	closed := false
 	defer func() {
 		if !closed {
@@ -161,7 +161,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 	}
 
 	// The whole reference set, not only the tail.
-	if got := snapshotCollectionContent(t, collection); !mapsEqual(got, ref) {
+	if got := snapshotTableContent(t, collection); !mapsEqual(got, ref) {
 		t.Fatalf("content holds %d keys, reference has %d", len(got), len(ref))
 	}
 	snapshot, err := collection.Snapshot()
@@ -197,7 +197,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
-	if got := snapshotCollectionContent(t, reopened); !mapsEqual(got, ref) {
+	if got := snapshotTableContent(t, reopened); !mapsEqual(got, ref) {
 		t.Fatalf("reopen: content holds %d keys, reference has %d", len(got), len(ref))
 	}
 }
@@ -216,7 +216,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 func TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay(t *testing.T) {
 	kind := indexedSplitKinds[1]
 	options := indexedSplitOptions(kind)
-	collection, file := createIndexedSplitCollection(t, options)
+	collection, file := createIndexedSplitTable(t, options)
 	closed := false
 	defer func() {
 		if !closed {

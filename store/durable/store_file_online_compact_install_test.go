@@ -31,7 +31,7 @@ func installAttemptManifestWrites(t *testing.T, image storeImage, fixture retire
 	return writes
 }
 
-func reopenForTest(t *testing.T, path string, fixture retireFixture) *Collection {
+func reopenForTest(t *testing.T, path string, fixture retireFixture) *Table {
 	t.Helper()
 	_, collection := openRetireFixture(t, path, fixture.options())
 	t.Cleanup(func() { _ = collection.Close() })
@@ -100,7 +100,7 @@ func TestCompactOnlineInstallSurvivesAFailedPublishedAdvance(t *testing.T) {
 				if _, err := reopened.CompactOnline(); err != nil {
 					t.Fatalf("resumed compaction: %v", err)
 				}
-				checkCompactedCollection(t, "install", reopened, file, want)
+				checkCompactedTable(t, "install", reopened, file, want)
 			})
 		}
 	}
@@ -122,7 +122,7 @@ func verifyFindingKinds(t *testing.T, file *os.File) map[string]int {
 
 // openMigrationWithStaging opens a fixture and begins a migration with two
 // staging growths.
-func openMigrationWithStaging(t *testing.T) (*os.File, *Collection) {
+func openMigrationWithStaging(t *testing.T) (*os.File, *Table) {
 	t.Helper()
 	fixture := retireFixture{rows: 200, durability: DurabilitySync}
 	path := filepath.Join(t.TempDir(), "space.vibe")

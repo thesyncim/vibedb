@@ -729,7 +729,7 @@ func BenchmarkScanAllBytes(b *testing.B) {
 // with no secondary index available. For the key/value stores this is a full
 // scan with a JSON extraction per document, which is precisely what they force
 // an application to do. For SQLite it is a JSON1 expression over the stored
-// text. For VibeDB it is the query engine over an index-free collection.
+// text. For VibeDB it is the query engine over an index-free table.
 func BenchmarkFilter(b *testing.B) {
 	for _, factory := range Factories() {
 		b.Run(factory.Name, func(b *testing.B) {

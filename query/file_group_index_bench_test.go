@@ -16,7 +16,7 @@ func durableGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = file.Close() })
-	source := &store.Collection{}
+	source := &store.Table{}
 	for i := range n {
 		doc := fmt.Appendf(nil,
 			`{"id":%d,"low":"grp-%02d","med":"grp-%04d","high":"grp-%05d","amount":%d}`,
@@ -26,7 +26,7 @@ func durableGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
 			tb.Fatal(err)
 		}
 	}
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func durableIntegerGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = file.Close() })
-	source := &store.Collection{}
+	source := &store.Table{}
 	for i := range n {
 		doc := fmt.Appendf(nil,
 			`{"id":%d,"low":%d,"med":%d,"high":%d,"amount":%d}`,
@@ -101,7 +101,7 @@ func durableIntegerGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
 			tb.Fatal(err)
 		}
 	}
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatal(err)
 	}

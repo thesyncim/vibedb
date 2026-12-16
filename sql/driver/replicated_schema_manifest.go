@@ -72,18 +72,18 @@ func replicatedSchemaManifestValidated(identity ReplicatedShardStoreIdentity,
 }
 
 // Both cold manifest verification and live apply use these exact descriptors.
-// Live collection handles and validators are attached only by replicatedApplyRelations.
+// Live table handles and validators are attached only by replicatedApplyRelations.
 func replicatedRelationSchemas(base ReplicatedShardStoreIdentity, apply ReplicatedApplyIdentity,
 	indexes []store.IndexDefinition,
-) ([]replicatedstate.RelationCollection, error) {
+) ([]replicatedstate.RelationTable, error) {
 	logicalManifest := replicatedRelationApplyManifestDigest(base)
-	result := make([]replicatedstate.RelationCollection, int(base.RelationCount))
+	result := make([]replicatedstate.RelationTable, int(base.RelationCount))
 	for ordinal := range result {
 		relation := base.Relations[ordinal]
-		spec := replicatedstate.RelationCollection{
+		spec := replicatedstate.RelationTable{
 			Relation: replication.RelationID(relation.Relation), Name: relation.Table,
-			Target: replicatedstate.CollectionTarget{Validation: replicatedstate.ValidationDeterministicMutation,
-				Limits: replicatedStateCollectionLimits(relation.Limits)},
+			Target: replicatedstate.TableTarget{Validation: replicatedstate.ValidationDeterministicMutation,
+				Limits: replicatedStateTableLimits(relation.Limits)},
 		}
 		switch relation.Kind {
 		case ReplicatedShardRelationJSON:
@@ -131,7 +131,7 @@ func ReplicatedSplitRelationProfiles(
 	for ordinal := range identity.Relations {
 		relation := identity.Relations[ordinal]
 		profile := rangesplit.RelationProfile{
-			Relation: replication.RelationID(relation.Relation), Collection: relation.Table,
+			Relation: replication.RelationID(relation.Relation), Table: relation.Table,
 		}
 		switch relation.Kind {
 		case ReplicatedShardRelationJSON:

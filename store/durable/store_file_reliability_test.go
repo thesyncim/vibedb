@@ -67,7 +67,7 @@ func TestFileStoreRandomizedHeapDifferentialAndReopen(t *testing.T) {
 			mirrored++
 		}
 		if step%13 == 0 {
-			assertFileCollectionMatchesModel(t, collection, model, 32)
+			assertFileTableMatchesModel(t, collection, model, 32)
 		}
 		if step == 79 {
 			fileSnapshot, snapshotErr := collection.Snapshot()
@@ -97,10 +97,10 @@ func TestFileStoreRandomizedHeapDifferentialAndReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertFileCollectionMatchesModel(t, collection, model, 32)
+			assertFileTableMatchesModel(t, collection, model, 32)
 		}
 	}
-	assertFileCollectionMatchesModel(t, collection, model, 32)
+	assertFileTableMatchesModel(t, collection, model, 32)
 	// The mirror check compares nothing when the durable free set is empty, so
 	// the workload has to be shown to have produced one. A silently vacuous
 	// assertion is worse than none: it reports the invariant as held.
@@ -121,7 +121,7 @@ func canonicalDurableTestDocument(t testing.TB, document []byte) []byte {
 	return canonical
 }
 
-func assertFileCollectionMatchesModel(t *testing.T, collection *Collection, model map[string][]byte, keys int) {
+func assertFileTableMatchesModel(t *testing.T, collection *Table, model map[string][]byte, keys int) {
 	t.Helper()
 	fileSnapshot, err := collection.Snapshot()
 	if err != nil {
@@ -171,7 +171,7 @@ func TestFileStoreCrashImagesRecoverAcrossTailTruncation(t *testing.T) {
 // generation at a time until the current generation's file end has fallen
 // below the file's length. The alternate superblock is then the only root
 // still reaching the tail, so the next commit's Flush truncates it.
-func pinTailBehindAlternateRoot(t *testing.T, file *os.File, collection *Collection) {
+func pinTailBehindAlternateRoot(t *testing.T, file *os.File, collection *Table) {
 	t.Helper()
 	// Use deterministic incompressible padding so the tail occupies a multi-quantum
 	// overflow extent under LZ4 and trimming it leaves a large tail behind the
@@ -214,7 +214,7 @@ func pinTailBehindAlternateRoot(t *testing.T, file *os.File, collection *Collect
 // openCrashSweepStore loads twelve documents on the async lane. flushEachPut
 // commits them one generation per device commit; otherwise the committer may
 // group them, which varies which generations reach the superblock slots.
-func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection, *deviceCommitRecorder, Options) {
+func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Table, *deviceCommitRecorder, Options) {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "file-store-crash-source-*")
 	if err != nil {
@@ -257,7 +257,7 @@ func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection
 // image of the device commit that carried it. It returns the store bytes
 // before that commit and as Flush left them.
 func tearKeyUpdateCommit(
-	t *testing.T, file *os.File, collection *Collection, recorder *deviceCommitRecorder, options Options,
+	t *testing.T, file *os.File, collection *Table, recorder *deviceCommitRecorder, options Options,
 ) (before, flushed []byte) {
 	t.Helper()
 	oldValue, ok, err := collection.AppendRaw(nil, []byte("key-03"))
@@ -504,7 +504,7 @@ func assertCrashImage(t *testing.T, image []byte, options Options, oldGeneration
 	}
 }
 
-func assertRecoveredIndexCounts(t *testing.T, collection *Collection, name string, oldCount, newCount int) {
+func assertRecoveredIndexCounts(t *testing.T, collection *Table, name string, oldCount, newCount int) {
 	t.Helper()
 	needle := func(src []byte) vibejson.Index {
 		needed, err := vibejson.RequiredIndexEntries(src)
@@ -574,16 +574,16 @@ func TestFileSnapshotInlineReadSteadyAllocations(t *testing.T) {
 		t.Fatalf("inline cache-hit AppendRaw allocated %.2f times, want 0", allocs)
 	}
 	if _, ok, err := collection.AppendRaw(dst[:0], krd); err != nil || !ok {
-		t.Fatalf("warm collection read = (%v,%v)", ok, err)
+		t.Fatalf("warm table read = (%v,%v)", ok, err)
 	}
 	allocs = testing.AllocsPerRun(100, func() {
 		got, ok, err := collection.AppendRaw(dst[:0], krd)
 		if err != nil || !ok || len(got) != len(value) {
-			panic("file collection read failed")
+			panic("file table read failed")
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("inline collection AppendRaw allocated %.2f times, want 0", allocs)
+		t.Fatalf("inline table AppendRaw allocated %.2f times, want 0", allocs)
 	}
 }
 

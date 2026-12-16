@@ -33,7 +33,7 @@ func TestPrimaryBatchOverlayAbsorbKeepsOverlayRows(t *testing.T) {
 			options := indexedSplitOptions(kind)
 			options.InlineValueBytes = 6 << 10
 			options.MaxDocumentBytes = 8 << 10
-			collection, file := createIndexedSplitCollection(t, options)
+			collection, file := createIndexedSplitTable(t, options)
 			closed := false
 			defer func() {
 				if !closed {

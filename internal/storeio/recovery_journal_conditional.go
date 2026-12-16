@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-// Conditional batch records (kind 4) are the prepare half of a multi-collection
+// Conditional batch records (kind 4) are the prepare half of a multi-table
 // commit. On the wire they reuse the kind-3 batch envelope and entry grammar —
 // one sequence, one generation, one CRC32C plus complement, sector-padded —
 // with a 32-byte conditional header prefixed to the entry body:

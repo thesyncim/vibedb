@@ -1,11 +1,11 @@
 package durable
 
-// canonicalizePrimaryBatchValues runs under the collection writer before any
+// canonicalizePrimaryBatchValues runs under the table writer before any
 // journal, exact-index, or primary plan borrows the batch arena. Already
 // canonical values stay in place. Changed values reuse the single-document
 // indexed renderer and copy back into their owned slot; shrinking leaves
 // bounded holes rather than moving unrelated values or relying on entry order.
-func (c *Collection) canonicalizePrimaryBatchValues(batch *WriteBatch) error {
+func (c *Table) canonicalizePrimaryBatchValues(batch *WriteBatch) error {
 	if batch.canonical {
 		return nil
 	}
@@ -64,12 +64,12 @@ func (batch *WriteBatch) logicalBytes() int64 {
 // All target writers must be held. Complete normalization and final-byte
 // admission for every member before any staged plan can borrow an arena. Raw
 // Unicode line separators can expand even when the original input fit limits.
-func canonicalizePrimaryTransactionBatches(members []NamedCollection, byName map[string]*WriteBatch, limits TxnLimits) error {
+func canonicalizePrimaryTransactionBatches(members []NamedTable, byName map[string]*WriteBatch, limits TxnLimits) error {
 	var totalBytes int64
 	totalDocs := 0
 	for _, member := range members {
 		batch := byName[member.Name]
-		if err := member.Collection.canonicalizePrimaryBatchValues(batch); err != nil {
+		if err := member.Table.canonicalizePrimaryBatchValues(batch); err != nil {
 			return err
 		}
 		totalDocs += batch.Len()

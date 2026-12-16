@@ -612,7 +612,7 @@ func probeInsertSelectReturningBudget(
 		); err != nil {
 			tb.Fatal(err)
 		}
-		state := tx.tables[prepared.statement.mutation.Collection()]
+		state := tx.tables[prepared.statement.mutation.Table()]
 		var account insertSelectStageAccount
 		staged, err := tx.stageInsertSelect(
 			ctx, prepared.statement.mutation, nil, state,
@@ -654,7 +654,7 @@ func probeInsertSelectReturningBudget(
 	sourceRoot := c.exec.Result.RetainedBytes()
 	c.pointDocs.Reset()
 	c.insertKeyRaw = c.insertKeyRaw[:0]
-	target := c.db.tables[prepared.statement.mutation.Collection()]
+	target := c.db.tables[prepared.statement.mutation.Table()]
 	limits, err := tableMutationLimits(target)
 	if err != nil {
 		tb.Fatal(err)

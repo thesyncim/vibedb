@@ -18,24 +18,24 @@ import (
 
 var (
 	// ErrTxConflict reports that another committed write changed a key or coarse
-	// collection dependency in this serializable transaction after Begin.
+	// table dependency in this serializable transaction after Begin.
 	// Nothing was published; the caller owns the retry loop.
 	ErrTxConflict = errors.New("vibedb: transaction conflict")
 	// ErrTxTooLarge reports that a transaction exceeded a bounded limit
-	// (collections, documents, or bytes). Nothing was staged or published.
+	// (tables, documents, or bytes). Nothing was staged or published.
 	ErrTxTooLarge = errors.New("vibedb: transaction exceeds a bounded limit")
 	// ErrTxDone reports use of a finished or escaped transaction handle.
 	ErrTxDone = errors.New("vibedb: transaction is finished")
 	// ErrTxReadOnly reports a mutation attempted in a read-only transaction.
 	ErrTxReadOnly = errors.New("vibedb: mutation in a read-only transaction")
-	// ErrTxUnsupportedLane reports a multi-collection commit on a durability
+	// ErrTxUnsupportedLane reports a multi-table commit on a durability
 	// lane the database transaction protocol refuses. It is the durable
 	// sentinel so errors.Is matches across the facade and engine.
 	ErrTxUnsupportedLane = durable.ErrDatabaseTransactionUnsupportedLane
 	// ErrCommitOutcomeUnknown reports the sole unknown-outcome window of a
-	// multi-collection COMMIT: the decision record's sync. The unknown outcome
-	// is atomic — reopen reveals either every participating collection's
-	// writes or none of them. Every collection handle under the catalog
+	// multi-table COMMIT: the decision record's sync. The unknown outcome
+	// is atomic — reopen reveals either every participating table's
+	// writes or none of them. Every table handle under the catalog
 	// refuses further writes with the sticky persistence failure until the
 	// database is closed and reopened.
 	ErrCommitOutcomeUnknown = durable.ErrCommitOutcomeUnknown
@@ -50,16 +50,16 @@ const (
 	defaultFacadeBatchValueBytes   = 16 << 20
 	defaultFacadeMaxBatchBytes     = defaultFacadeMaxBatchDocuments*defaultMaxKeyBytes +
 		defaultFacadeBatchValueBytes
-	maxSerializableReadKeys           = 4096
-	maxSerializableReadBytes          = 1 << 20
-	maxSerializableReadCollections    = 128
-	maxSerializableHistoryCollections = maxSerializableReadCollections
-	maxTxnActiveCount                 = ^uint64(0)
-	maxTxnRevision                    = ^uint64(0)
-	updateClosureShardCount           = 16
-	txInlineKeys                      = 8
-	txInlineKeyBytes                  = 256
-	txPoolMaxRetainStates             = 32
+	maxSerializableReadKeys      = 4096
+	maxSerializableReadBytes     = 1 << 20
+	maxSerializableReadTables    = 128
+	maxSerializableHistoryTables = maxSerializableReadTables
+	maxTxnActiveCount            = ^uint64(0)
+	maxTxnRevision               = ^uint64(0)
+	updateClosureShardCount      = 16
+	txInlineKeys                 = 8
+	txInlineKeyBytes             = 256
+	txPoolMaxRetainStates        = 32
 )
 
 type updateDepthEntry struct {
@@ -135,7 +135,7 @@ func (d *Database) runClosure(readOnly bool, fn func(*Tx) error) (err error) {
 
 // Begin starts a serializable read-write transaction: it samples and arms one
 // database-global logical clock before lazily capturing participating
-// collections. Commit validates those reads even if no writes were staged.
+// tables. Commit validates those reads even if no writes were staged.
 func (d *Database) Begin() (*Tx, error) {
 	return d.begin(false)
 }
@@ -188,7 +188,7 @@ func (d *Database) initTx(tx *Tx, readOnly, pooled bool) error {
 	tx.clockInserted = false
 	tx.readKeys = 0
 	tx.readBytes = 0
-	tx.readCollections = 0
+	tx.readTables = 0
 	tx.dynamicStates = 0
 	tx.stagedDocs = 0
 	tx.stagedBytes = 0
@@ -253,7 +253,7 @@ func (d *Database) putPooledTx(tx *Tx) {
 	d.txPool.Put(tx)
 }
 
-// Tx holds collection snapshots plus bounded per-collection overlays.
+// Tx holds table snapshots plus bounded per-table overlays.
 // A Tx must not be copied after first use.
 type Tx struct {
 	db       *Database
@@ -266,15 +266,15 @@ type Tx struct {
 	diskCut    *durable.DatabaseSnapshot
 	hasDiskCut bool
 
-	// colls holds collection states once a transaction touches a second
-	// distinct collection. The first lives in solo: lookups compare one name
+	// colls holds table states once a transaction touches a second
+	// distinct table. The first lives in solo: lookups compare one name
 	// and every per-state loop below visits solo plus the map, so a lone
-	// collection never buys map storage. Pooled closure transactions retain
+	// table never buys map storage. Pooled closure transactions retain
 	// soloCache and extraStates across calls so warm closures allocate nothing.
-	colls       map[string]*txCollectionState
-	solo        *txCollectionState
-	soloCache   *txCollectionState
-	extraStates []*txCollectionState
+	colls       map[string]*txTableState
+	solo        *txTableState
+	soloCache   *txTableState
+	extraStates []*txTableState
 	stateUsed   int
 
 	beginRev   uint64
@@ -285,39 +285,39 @@ type Tx struct {
 	clockShard    uint64
 	clockInserted bool
 
-	// Exact read tracking is bounded across the transaction. A collection
+	// Exact read tracking is bounded across the transaction. A table
 	// adaptively escalates to its coarse marker before either bound is crossed.
-	readKeys        int
-	readBytes       int
-	readCollections int
-	dynamicStates   int
+	readKeys      int
+	readBytes     int
+	readTables    int
+	dynamicStates int
 
-	// stagedTotals track cross-collection admission against TxnLimits.
+	// stagedTotals track cross-table admission against TxnLimits.
 	stagedDocs  int
 	stagedBytes int64
 	dirtyCount  int
 }
 
-type txCollectionState struct {
+type txTableState struct {
 	name string
 	// coll is the facade handle this state was ensured through, cached so
 	// commit-time paths (fence acquisition, validation, publication) reuse
 	// it instead of resolving the catalog handle per phase under handlesMu.
-	coll *Collection
-	// disk is the resolved durable collection for lazy snapshot capture on
+	coll *Table
+	// disk is the resolved durable table for lazy snapshot capture on
 	// read-write transactions; point mutations avoid materializing pending
 	// packed overlays when no read snapshot is needed.
-	disk *durable.Collection
+	disk *durable.Table
 
-	// handle is embedded directly in state so Tx.Collection returns a stable
+	// handle is embedded directly in state so Tx.Table returns a stable
 	// pointer with zero heap allocations on the hot path.
-	handle TxCollection
+	handle TxTable
 
 	diskSnap        *durable.Snapshot
 	diskSnapCache   *durable.Snapshot
 	heapSnap        store.Snapshot
 	hasHeap         bool
-	absent          bool // not present in the captured collection view
+	absent          bool // not present in the captured table view
 	hasBaseGen      bool
 	baseGen         uint64
 	snapGenMismatch bool
@@ -469,33 +469,33 @@ func (s *txnActiveShard) entriesLocked() int {
 
 // Conflict histories are stored as *txnclock.ExternalHistory values in the
 // database's txnHistories sync.Map. No per-history lock is needed: every
-// history mutation runs while holding that collection's txnFence, as does
-// every validation that reads it, so same-collection access is already
+// history mutation runs while holding that table's txnFence, as does
+// every validation that reads it, so same-table access is already
 // exclusive. The rare paths that drop histories they do not hold a fence for
 // (capacity overflow, quiescence) only delete map keys and never mutate a
 // history object in place, so a validator holding a loaded pointer always
 // sees a stable object.
 
-// Collection returns the transaction view of name. It never errors; invalid
+// Table returns the transaction view of name. It never errors; invalid
 // names and finished transactions fail on the first operation instead.
-func (t *Tx) Collection(name string) *TxCollection {
+func (t *Tx) Table(name string) *TxTable {
 	if t == nil {
-		return &TxCollection{initialErr: ErrTxDone}
+		return &TxTable{initialErr: ErrTxDone}
 	}
 	if t.done {
-		return &TxCollection{name: name, tx: t, initialErr: ErrTxDone}
+		return &TxTable{name: name, tx: t, initialErr: ErrTxDone}
 	}
-	if !validCollectionName(name) {
-		return &TxCollection{name: name, tx: t, initialErr: ErrInvalidCollectionName}
+	if !validTableName(name) {
+		return &TxTable{name: name, tx: t, initialErr: ErrInvalidTableName}
 	}
-	state, err := t.ensureCollection(name)
+	state, err := t.ensureTable(name)
 	if err != nil {
-		return &TxCollection{name: name, tx: t, state: state, initialErr: err}
+		return &TxTable{name: name, tx: t, state: state, initialErr: err}
 	}
 	return &state.handle
 }
 
-func unlockTxnFences(locked []*Collection) {
+func unlockTxnFences(locked []*Table) {
 	for i := len(locked) - 1; i >= 0; i-- {
 		locked[i].txnFence.Unlock()
 	}
@@ -517,10 +517,10 @@ func (t *Tx) Commit() error {
 		return ErrClosed
 	}
 
-	var dirtyBuf [16]*txCollectionState
-	var targetBuf [16]*txCollectionState
-	var dirty []*txCollectionState
-	var targets []*txCollectionState
+	var dirtyBuf [16]*txTableState
+	var targetBuf [16]*txTableState
+	var dirty []*txTableState
+	var targets []*txTableState
 	if len(t.colls) == 0 {
 		if s := t.solo; s != nil {
 			hasWrites := s.hasPublishableWrites()
@@ -547,11 +547,11 @@ func (t *Tx) Commit() error {
 	t.releaseCuts()
 
 	// Choose the commit lock mode before locking. A transaction confined to a
-	// single collection (its only participant is its only dirty collection)
-	// cannot create a cross-collection read-write cycle with another confined
-	// transaction on a different collection, so shared mode is sufficient;
-	// same-collection peers still serialize on that collection's txnFence.
-	// Anything wider (cross-collection reads, multi-collection writes) takes
+	// single table (its only participant is its only dirty table)
+	// cannot create a cross-table read-write cycle with another confined
+	// transaction on a different table, so shared mode is sufficient;
+	// same-table peers still serialize on that table's txnFence.
+	// Anything wider (cross-table reads, multi-table writes) takes
 	// the exclusive mode to preserve serializable validation.
 	sharedCommit := len(dirty) == 1 && len(targets) == 1 &&
 		targets[0].name == dirty[0].name
@@ -562,24 +562,24 @@ func (t *Tx) Commit() error {
 		db.commitMu.Lock()
 		defer db.commitMu.Unlock()
 	}
-	// targets is name-sorted, so every transaction takes collection fences in
+	// targets is name-sorted, so every transaction takes table fences in
 	// one stable order. Keep them through conflict validation, materialization,
 	// publication, and conflict-clock recording. A direct Put/Delete on a dirty
-	// collection therefore linearizes wholly before validation or after COMMIT;
-	// writes to unrelated collections remain independent.
+	// table therefore linearizes wholly before validation or after COMMIT;
+	// writes to unrelated tables remain independent.
 	if len(targets) == 1 {
 		coll := targets[0].coll
 		coll.txnFence.Lock()
 		defer coll.txnFence.Unlock()
 	} else {
-		var lockedBuf [16]*Collection
-		lockedCollections := lockedBuf[:0]
+		var lockedBuf [16]*Table
+		lockedTables := lockedBuf[:0]
 		for _, state := range targets {
 			collection := state.coll
 			collection.txnFence.Lock()
-			lockedCollections = append(lockedCollections, collection)
+			lockedTables = append(lockedTables, collection)
 		}
-		defer unlockTxnFences(lockedCollections)
+		defer unlockTxnFences(lockedTables)
 	}
 	if db.closed.Load() {
 		t.finish(nil)
@@ -589,7 +589,7 @@ func (t *Tx) Commit() error {
 	if db.profile == Buffered && len(dirty) >= 2 {
 		t.finish(nil)
 		return fmt.Errorf(
-			"%w: Buffered profile refuses multi-collection transactions",
+			"%w: Buffered profile refuses multi-table transactions",
 			ErrTxUnsupportedLane,
 		)
 	}
@@ -599,7 +599,7 @@ func (t *Tx) Commit() error {
 		return err
 	}
 	if len(dirty) == 0 {
-		// Lazy collection snapshots need validation even without publication:
+		// Lazy table snapshots need validation even without publication:
 		// successive reads may otherwise straddle one atomic database commit.
 		t.finish(nil)
 		return nil
@@ -656,7 +656,7 @@ func (t *Tx) Rollback() error {
 	return nil
 }
 
-func (t *Tx) finish(dirty []*txCollectionState) {
+func (t *Tx) finish(dirty []*txTableState) {
 	if t.done {
 		return
 	}
@@ -682,7 +682,7 @@ func (t *Tx) finish(dirty []*txCollectionState) {
 	t.solo = nil
 }
 
-func (s *txCollectionState) scrub() {
+func (s *txTableState) scrub() {
 	if s.diskSnap != nil {
 		_ = s.diskSnap.Close()
 		s.diskSnap = nil
@@ -721,7 +721,7 @@ func (s *txCollectionState) scrub() {
 	s.canonical = nil
 }
 
-func (s *txCollectionState) resetForPool() {
+func (s *txTableState) resetForPool() {
 	if s.diskSnap != nil {
 		_ = s.diskSnap.Close()
 		s.diskSnap = nil
@@ -735,7 +735,7 @@ func (s *txCollectionState) resetForPool() {
 	s.name = ""
 	s.coll = nil
 	s.disk = nil
-	s.handle = TxCollection{}
+	s.handle = TxTable{}
 	s.pending = nil
 	if len(s.order) > 0 {
 		n := len(s.order)
@@ -818,7 +818,7 @@ func (t *Tx) releaseCuts() {
 
 // releaseCut drops one state's snapshot leases. States borrowed from the
 // database cut keep the cut's lease; read-write states own and close theirs.
-func (s *txCollectionState) releaseCut(ownedByCut bool) {
+func (s *txTableState) releaseCut(ownedByCut bool) {
 	if s.diskSnap != nil {
 		if !ownedByCut {
 			_ = s.diskSnap.Close()
@@ -829,16 +829,16 @@ func (s *txCollectionState) releaseCut(ownedByCut bool) {
 	s.hasHeap = false
 }
 
-// pinState records a newly created collection state. The first state of any
+// pinState records a newly created table state. The first state of any
 // transaction (read-only or read-write) lives in solo without map storage; the
 // second distinct name migrates it into a lazily made map.
-func (t *Tx) pinState(state *txCollectionState) {
+func (t *Tx) pinState(state *txTableState) {
 	if t.solo == nil && len(t.colls) == 0 {
 		t.solo = state
 		return
 	}
 	if t.colls == nil {
-		t.colls = make(map[string]*txCollectionState)
+		t.colls = make(map[string]*txTableState)
 	}
 	if t.solo != nil {
 		t.colls[t.solo.name] = t.solo
@@ -878,7 +878,7 @@ func (t *Tx) captureCut() error {
 			if err != nil {
 				return facadeError(err)
 			}
-			state := t.allocCollectionState(
+			state := t.allocTableState(
 				c.name,
 				defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes,
 				db.maxKeyBytes, db.maxDocumentBytes,
@@ -891,7 +891,7 @@ func (t *Tx) captureCut() error {
 		cut := db.heap.Snapshot()
 		db.memoryCatMu.RUnlock()
 		cut.All(func(name string, snap store.Snapshot) bool {
-			state := t.allocCollectionState(
+			state := t.allocTableState(
 				name,
 				defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes,
 				db.maxKeyBytes, db.maxDocumentBytes,
@@ -911,7 +911,7 @@ func (t *Tx) captureCut() error {
 	}
 	t.hasDiskCut = true
 	t.diskCut.All(func(name string, snap *durable.Snapshot) bool {
-		state := t.newReadOnlyCollectionState(name)
+		state := t.newReadOnlyTableState(name)
 		state.diskSnap = snap
 		state.absent = snap == nil
 		t.pinState(state)
@@ -920,13 +920,13 @@ func (t *Tx) captureCut() error {
 	return nil
 }
 
-func (t *Tx) allocCollectionState(name string, maxDocs, maxBytes, maxKey, maxDoc int) *txCollectionState {
-	var state *txCollectionState
+func (t *Tx) allocTableState(name string, maxDocs, maxBytes, maxKey, maxDoc int) *txTableState {
+	var state *txTableState
 	if t.solo == nil && len(t.colls) == 0 {
 		if t.soloCache != nil {
 			state = t.soloCache
 		} else {
-			state = &txCollectionState{}
+			state = &txTableState{}
 			if t.pooled {
 				t.soloCache = state
 			}
@@ -935,7 +935,7 @@ func (t *Tx) allocCollectionState(name string, maxDocs, maxBytes, maxKey, maxDoc
 		state = t.extraStates[t.stateUsed]
 		t.stateUsed++
 	} else {
-		state = &txCollectionState{}
+		state = &txTableState{}
 		if t.pooled && len(t.extraStates) < txPoolMaxRetainStates {
 			t.extraStates = append(t.extraStates, state)
 			t.stateUsed++
@@ -946,7 +946,7 @@ func (t *Tx) allocCollectionState(name string, maxDocs, maxBytes, maxKey, maxDoc
 	state.maxBytes = maxBytes
 	state.maxKey = maxKey
 	state.maxDoc = maxDoc
-	state.handle = TxCollection{
+	state.handle = TxTable{
 		name:  name,
 		tx:    t,
 		state: state,
@@ -954,26 +954,26 @@ func (t *Tx) allocCollectionState(name string, maxDocs, maxBytes, maxKey, maxDoc
 	return state
 }
 
-func (t *Tx) newReadOnlyCollectionState(name string) *txCollectionState {
+func (t *Tx) newReadOnlyTableState(name string) *txTableState {
 	maxKey, maxDoc := t.db.documentBounds(name)
-	return t.allocCollectionState(name, defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes, maxKey, maxDoc)
+	return t.allocTableState(name, defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes, maxKey, maxDoc)
 }
 
-func (t *Tx) newCollectionState(name string) *txCollectionState {
+func (t *Tx) newTableState(name string) *txTableState {
 	maxDocs, maxBytes := t.db.batchBounds(name)
 	maxKey, maxDoc := t.db.documentBounds(name)
-	return t.allocCollectionState(name, maxDocs, maxBytes, maxKey, maxDoc)
+	return t.allocTableState(name, maxDocs, maxBytes, maxKey, maxDoc)
 }
 
-// newCollectionStateResolved builds the state for a read-write touch from an
+// newTableStateResolved builds the state for a read-write touch from an
 // already-resolved backend instead of repeating catalog lookups. Document
-// limits reuse Collection.bounds so transactions admit exactly what direct
+// limits reuse Table.bounds so transactions admit exactly what direct
 // writes admit; batch limits match batchBounds (constants for memory,
-// persisted limits for a resolved durable collection, engine fallbacks when
-// absent). A collection dropped concurrently between resolution and use may
+// persisted limits for a resolved durable table, engine fallbacks when
+// absent). A table dropped concurrently between resolution and use may
 // observe either source; both directions fail safe because the engines
 // re-enforce their own limits at publish.
-func (t *Tx) newCollectionStateResolved(name string, coll *Collection, disk *durable.Collection) *txCollectionState {
+func (t *Tx) newTableStateResolved(name string, coll *Table, disk *durable.Table) *txTableState {
 	maxDocs, maxBytes := defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes
 	maxKey, maxDoc := defaultMaxKeyBytes, defaultMaxDocumentBytes
 	if db := t.db; db != nil {
@@ -989,10 +989,10 @@ func (t *Tx) newCollectionStateResolved(name string, coll *Collection, disk *dur
 			}
 		}
 	}
-	return t.allocCollectionState(name, maxDocs, maxBytes, maxKey, maxDoc)
+	return t.allocTableState(name, maxDocs, maxBytes, maxKey, maxDoc)
 }
 
-func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
+func (t *Tx) ensureTable(name string) (*txTableState, error) {
 	if t.solo != nil && t.solo.name == name {
 		return t.solo, nil
 	}
@@ -1001,7 +1001,7 @@ func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
 			return state, nil
 		}
 	}
-	if t.dynamicStates >= maxSerializableReadCollections {
+	if t.dynamicStates >= maxSerializableReadTables {
 		// Check the catalog before asking for a stable facade handle: rejected
 		// names must not grow Database.handles for the database's lifetime.
 		var exists bool
@@ -1015,43 +1015,43 @@ func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
 				return nil, ErrClosed
 			}
 			if db.profile == Memory {
-				_, exists = db.heap.Collection(name)
+				_, exists = db.heap.Table(name)
 			} else {
-				_, exists = db.disk.Collection(name)
+				_, exists = db.disk.Table(name)
 			}
 			db.handlesMu.RUnlock()
 		}
 		if !exists {
-			return nil, fmt.Errorf("%w: dynamic collections", ErrTxTooLarge)
+			return nil, fmt.Errorf("%w: dynamic tables", ErrTxTooLarge)
 		}
 	}
 	if t.readOnly {
-		// Every collection present at BeginReadOnly already has a state. A
+		// Every table present at BeginReadOnly already has a state. A
 		// name outside that cut remains absent even if it was created later.
 		// Limits resolve through the catalog exactly as at Begin.
-		if t.dynamicStates >= maxSerializableReadCollections {
-			return nil, fmt.Errorf("%w: dynamic collections", ErrTxTooLarge)
+		if t.dynamicStates >= maxSerializableReadTables {
+			return nil, fmt.Errorf("%w: dynamic tables", ErrTxTooLarge)
 		}
-		state := t.newReadOnlyCollectionState(name)
+		state := t.newReadOnlyTableState(name)
 		state.absent = true
 		t.dynamicStates++
 		t.pinState(state)
 		return state, nil
 	}
 	// Resolve the live backend without creating it, then capture only this
-	// collection's snapshot. Collections that exist do not consume the
+	// table's snapshot. Tables that exist do not consume the
 	// dynamic-state budget; only genuinely absent names do, so callers may
-	// keep the lazy TxCollection API without growing a live transaction
+	// keep the lazy TxTable API without growing a live transaction
 	// through repeated rejected names.
-	coll := t.db.Collection(name)
+	coll := t.db.Table(name)
 	memory, disk, err := coll.backend(false)
 	if err != nil {
 		return nil, err
 	}
-	if memory == nil && disk == nil && t.dynamicStates >= maxSerializableReadCollections {
-		return nil, fmt.Errorf("%w: dynamic collections", ErrTxTooLarge)
+	if memory == nil && disk == nil && t.dynamicStates >= maxSerializableReadTables {
+		return nil, fmt.Errorf("%w: dynamic tables", ErrTxTooLarge)
 	}
-	state := t.newCollectionStateResolved(name, coll, disk)
+	state := t.newTableStateResolved(name, coll, disk)
 	state.absent = true
 	state.coll = coll
 	state.disk = disk
@@ -1065,16 +1065,16 @@ func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
 		// Defer durable snapshot capture until a read operation needs a pinned
 		// cut (Append/Get/Range/Run). Pure point writes use lock-free
 		// disk.ContainsKey and commit-time serializable validation, avoiding
-		// eager primary-parent materialization on buffered collections.
+		// eager primary-parent materialization on buffered tables.
 		state.absent = false
 	}
 	t.pinState(state)
 	return state, nil
 }
 
-// captureSnap pins this collection's current snapshot for the transaction.
+// captureSnap pins this table's current snapshot for the transaction.
 // Exactly one of memory/disk is non-nil for a database-owned handle.
-func (s *txCollectionState) captureSnap(memory *store.Collection, disk *durable.Collection) error {
+func (s *txTableState) captureSnap(memory *store.Table, disk *durable.Table) error {
 	switch {
 	case memory != nil:
 		snap, err := memory.Snapshot()
@@ -1097,7 +1097,7 @@ func (s *txCollectionState) captureSnap(memory *store.Collection, disk *durable.
 	return nil
 }
 
-func (s *txCollectionState) ensureDiskSnap() error {
+func (s *txTableState) ensureDiskSnap() error {
 	if s.diskSnap != nil || s.disk == nil {
 		return nil
 	}
@@ -1114,7 +1114,7 @@ func (s *txCollectionState) ensureDiskSnap() error {
 	return nil
 }
 
-func (t *Tx) appendDirtyStates(dst []*txCollectionState) []*txCollectionState {
+func (t *Tx) appendDirtyStates(dst []*txTableState) []*txTableState {
 	if t.solo != nil && t.solo.hasPublishableWrites() {
 		dst = append(dst, t.solo)
 	}
@@ -1123,18 +1123,18 @@ func (t *Tx) appendDirtyStates(dst []*txCollectionState) []*txCollectionState {
 			dst = append(dst, state)
 		}
 	}
-	// Name order keeps multi-collection fence acquisition deadlock-free. A
+	// Name order keeps multi-table fence acquisition deadlock-free. A
 	// lone participant is already ordered; skip the sort on the confined
 	// fast path, where it is pure per-commit overhead.
 	if len(dst) > 1 {
-		slices.SortFunc(dst, func(a, b *txCollectionState) int {
+		slices.SortFunc(dst, func(a, b *txTableState) int {
 			return strings.Compare(a.name, b.name)
 		})
 	}
 	return dst
 }
 
-func (t *Tx) appendTargetStates(dst []*txCollectionState) []*txCollectionState {
+func (t *Tx) appendTargetStates(dst []*txTableState) []*txTableState {
 	if s := t.solo; s != nil && (s.hasPublishableWrites() || s.coarseRead || len(s.readOrder) != 0) {
 		dst = append(dst, s)
 	}
@@ -1144,18 +1144,18 @@ func (t *Tx) appendTargetStates(dst []*txCollectionState) []*txCollectionState {
 		}
 	}
 	if len(dst) > 1 {
-		slices.SortFunc(dst, func(a, b *txCollectionState) int {
+		slices.SortFunc(dst, func(a, b *txTableState) int {
 			return strings.Compare(a.name, b.name)
 		})
 	}
 	return dst
 }
 
-func (s *txCollectionState) hasPublishableWrites() bool {
+func (s *txTableState) hasPublishableWrites() bool {
 	return s.publishableDocs > 0
 }
 
-func (s *txCollectionState) lookupPending(key string) (*txMutation, bool) {
+func (s *txTableState) lookupPending(key string) (*txMutation, bool) {
 	if s.pending != nil {
 		entry, ok := s.pending[key]
 		return entry, ok
@@ -1168,14 +1168,14 @@ func (s *txCollectionState) lookupPending(key string) (*txMutation, bool) {
 	return nil, false
 }
 
-func (s *txCollectionState) pendingEntry(index int, key string) *txMutation {
+func (s *txTableState) pendingEntry(index int, key string) *txMutation {
 	if s.pending != nil {
 		return s.pending[key]
 	}
 	return &s.mutationsInline[index]
 }
 
-func (s *txCollectionState) lookupReadKey(key string) (string, bool) {
+func (s *txTableState) lookupReadKey(key string) (string, bool) {
 	if s.readSet != nil {
 		owned, ok := s.readSet[key]
 		return owned, ok
@@ -1188,12 +1188,12 @@ func (s *txCollectionState) lookupReadKey(key string) (string, bool) {
 	return "", false
 }
 
-func (s *txCollectionState) hasReadKey(key string) bool {
+func (s *txTableState) hasReadKey(key string) bool {
 	_, ok := s.lookupReadKey(key)
 	return ok
 }
 
-func (t *Tx) validateState(state *txCollectionState) error {
+func (t *Tx) validateState(state *txTableState) error {
 	coll := state.coll
 	memory, disk, err := coll.backend(false)
 	if err != nil {
@@ -1202,7 +1202,7 @@ func (t *Tx) validateState(state *txCollectionState) error {
 	if memory == nil && disk == nil {
 		for i, key := range state.order {
 			if state.pendingEntry(i, key).existed {
-				return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+				return fmt.Errorf("%w: table %q key %q", ErrTxConflict, state.name, key)
 			}
 		}
 		return nil
@@ -1215,7 +1215,7 @@ func (t *Tx) validateState(state *txCollectionState) error {
 		for i, key := range state.order {
 			_, found := snap.GetRaw(key)
 			if found != state.pendingEntry(i, key).existed {
-				return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+				return fmt.Errorf("%w: table %q key %q", ErrTxConflict, state.name, key)
 			}
 		}
 		return nil
@@ -1226,16 +1226,16 @@ func (t *Tx) validateState(state *txCollectionState) error {
 			return facadeError(err)
 		}
 		if found != state.pendingEntry(i, key).existed {
-			return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+			return fmt.Errorf("%w: table %q key %q", ErrTxConflict, state.name, key)
 		}
 	}
 	return nil
 }
 
-func (t *Tx) validateDependencies(states []*txCollectionState) error {
+func (t *Tx) validateDependencies(states []*txTableState) error {
 	db := t.db
 	// Participant fences exclude changes to the loaded histories. An unrelated
-	// collection can still overflow and remove them, so check the conservative
+	// table can still overflow and remove them, so check the conservative
 	// floor both before and after all lookups. A reset after the final check
 	// cannot invalidate already-checked dependencies while their fences remain
 	// held; a reset during the pass must remain visible to this active revision.
@@ -1253,14 +1253,14 @@ func (t *Tx) validateDependencies(states []*txCollectionState) error {
 			}
 			history := v.(*txnclock.ExternalHistory)
 			if state.coarseRead {
-				if history.ConflictCollection(t.beginRev) {
-					return fmt.Errorf("%w: collection %q", ErrTxConflict, state.name)
+				if history.ConflictTable(t.beginRev) {
+					return fmt.Errorf("%w: table %q", ErrTxConflict, state.name)
 				}
 				continue
 			}
 			for _, key := range state.readOrder {
 				if history.ConflictPoint(t.beginRev, key) {
-					return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+					return fmt.Errorf("%w: table %q key %q", ErrTxConflict, state.name, key)
 				}
 			}
 			for _, key := range state.order {
@@ -1268,7 +1268,7 @@ func (t *Tx) validateDependencies(states []*txCollectionState) error {
 					continue
 				}
 				if history.ConflictPoint(t.beginRev, key) {
-					return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+					return fmt.Errorf("%w: table %q key %q", ErrTxConflict, state.name, key)
 				}
 			}
 		}
@@ -1285,13 +1285,13 @@ func (d *Database) txnClockConflict(begin uint64) bool {
 		(floor != 0 && begin < floor)
 }
 
-func (t *Tx) commitSingleDurable(state *txCollectionState) error {
+func (t *Tx) commitSingleDurable(state *txTableState) error {
 	_, disk, err := state.coll.backend(false)
 	if err != nil {
 		return err
 	}
 	if disk == nil {
-		return fmt.Errorf("%w: collection %q missing at commit", ErrTxConflict, state.name)
+		return fmt.Errorf("%w: table %q missing at commit", ErrTxConflict, state.name)
 	}
 	if state.publishableDocs == 1 && disk.SupportsUpdate() {
 		for i, key := range state.order {
@@ -1313,10 +1313,10 @@ func (t *Tx) commitSingleDurable(state *txCollectionState) error {
 	})
 }
 
-func (t *Tx) commitMultiDurable(dirty []*txCollectionState) error {
+func (t *Tx) commitMultiDurable(dirty []*txTableState) error {
 	return t.db.disk.Update(func(batch *durable.DatabaseBatch) error {
 		for _, state := range dirty {
-			wb, err := batch.Collection(state.name)
+			wb, err := batch.Table(state.name)
 			if err != nil {
 				return err
 			}
@@ -1328,7 +1328,7 @@ func (t *Tx) commitMultiDurable(dirty []*txCollectionState) error {
 	})
 }
 
-func fillDurableBatch(batch *durable.WriteBatch, state *txCollectionState) error {
+func fillDurableBatch(batch *durable.WriteBatch, state *txTableState) error {
 	for i, key := range state.order {
 		entry := state.pendingEntry(i, key)
 		if !entry.existed && entry.remove {
@@ -1347,7 +1347,7 @@ func fillDurableBatch(batch *durable.WriteBatch, state *txCollectionState) error
 	return nil
 }
 
-func (t *Tx) commitMemory(dirty []*txCollectionState) error {
+func (t *Tx) commitMemory(dirty []*txTableState) error {
 	if len(dirty) == 1 && dirty[0].publishableDocs == 1 {
 		state := dirty[0]
 		memory, _, err := state.coll.backend(false)
@@ -1355,7 +1355,7 @@ func (t *Tx) commitMemory(dirty []*txCollectionState) error {
 			return err
 		}
 		if memory == nil {
-			return fmt.Errorf("%w: collection %q missing at commit", ErrTxConflict, state.name)
+			return fmt.Errorf("%w: table %q missing at commit", ErrTxConflict, state.name)
 		}
 		for i, key := range state.order {
 			entry := state.pendingEntry(i, key)
@@ -1371,7 +1371,7 @@ func (t *Tx) commitMemory(dirty []*txCollectionState) error {
 		}
 		return nil
 	}
-	var targetsBuf [16]*store.Collection
+	var targetsBuf [16]*store.Table
 	targets := targetsBuf[:0]
 	for _, state := range dirty {
 		memory, _, err := state.coll.backend(false)
@@ -1379,15 +1379,15 @@ func (t *Tx) commitMemory(dirty []*txCollectionState) error {
 			return err
 		}
 		if memory == nil {
-			return fmt.Errorf("%w: collection %q missing at commit", ErrTxConflict, state.name)
+			return fmt.Errorf("%w: table %q missing at commit", ErrTxConflict, state.name)
 		}
 		targets = append(targets, memory)
 	}
 	// Iterate the dirty slice directly: each write batch is independent, so
 	// the name-keyed re-index map was pure per-commit overhead.
-	return store.UpdateCollections(targets, func(batch *store.DatabaseBatch) error {
+	return store.UpdateTables(targets, func(batch *store.DatabaseBatch) error {
 		for _, state := range dirty {
-			wb, err := batch.Collection(state.name)
+			wb, err := batch.Table(state.name)
 			if err != nil {
 				return err
 			}
@@ -1411,21 +1411,21 @@ func (t *Tx) commitMemory(dirty []*txCollectionState) error {
 	})
 }
 
-// TxCollection is the facade Collection vocabulary minus lifecycle and DDL.
-type TxCollection struct {
+// TxTable is the facade Table vocabulary minus lifecycle and DDL.
+type TxTable struct {
 	name       string
 	tx         *Tx
-	state      *txCollectionState
+	state      *txTableState
 	initialErr error
 }
 
 // Get returns an owned copy of key's transaction-visible document.
-func (c *TxCollection) Get(key string) ([]byte, bool, error) {
+func (c *TxTable) Get(key string) ([]byte, bool, error) {
 	return c.Append(nil, key)
 }
 
 // Append appends key's transaction-visible document to dst.
-func (c *TxCollection) Append(dst []byte, key string) ([]byte, bool, error) {
+func (c *TxTable) Append(dst []byte, key string) ([]byte, bool, error) {
 	if err := c.ready(); err != nil {
 		return dst, false, err
 	}
@@ -1461,7 +1461,7 @@ func (c *TxCollection) Append(dst []byte, key string) ([]byte, bool, error) {
 }
 
 // Put stages a canonicalized document for key.
-func (c *TxCollection) Put(key string, document []byte) (created bool, err error) {
+func (c *TxTable) Put(key string, document []byte) (created bool, err error) {
 	if err := c.ready(); err != nil {
 		return false, err
 	}
@@ -1474,14 +1474,14 @@ func (c *TxCollection) Put(key string, document []byte) (created bool, err error
 	if len(document) == 0 || len(document) > c.state.maxDoc {
 		return false, ErrDocumentTooLarge
 	}
-	opts := c.tx.db.engine.Collection
+	opts := c.tx.db.engine.Table
 	if opts.Schema != nil || opts.IndexOptions.MaxDepth > 0 {
 		if err := validateDocument(opts, document); err != nil {
 			return false, err
 		}
 	}
 	// Admit the dependency before canonicalization can allocate reusable scratch.
-	// A rejected dynamic/read collection therefore retains no document-sized
+	// A rejected dynamic/read table therefore retains no document-sized
 	// buffer in the transaction.
 	if err := c.tx.trackPointRead(c.state, key); err != nil {
 		return false, err
@@ -1516,7 +1516,7 @@ func (c *TxCollection) Put(key string, document []byte) (created bool, err error
 }
 
 // Delete stages removal of key.
-func (c *TxCollection) Delete(key string) (deleted bool, err error) {
+func (c *TxTable) Delete(key string) (deleted bool, err error) {
 	if err := c.ready(); err != nil {
 		return false, err
 	}
@@ -1539,15 +1539,15 @@ func (c *TxCollection) Delete(key string) (deleted bool, err error) {
 	return visible, nil
 }
 
-// Range visits the transaction-visible generation of this collection.
-func (c *TxCollection) Range(fn func(key string, document []byte) error) error {
+// Range visits the transaction-visible generation of this table.
+func (c *TxTable) Range(fn func(key string, document []byte) error) error {
 	if err := c.ready(); err != nil {
 		return err
 	}
 	if fn == nil {
 		return nil
 	}
-	if err := c.tx.trackCollectionRead(c.state); err != nil {
+	if err := c.tx.trackTableRead(c.state); err != nil {
 		return err
 	}
 	if c.state.diskSnap == nil && c.state.disk != nil {
@@ -1667,15 +1667,15 @@ func (c *TxCollection) Range(fn func(key string, document []byte) error) error {
 	return nil
 }
 
-// Run executes compiled against this collection's snapshot ⊕ overlay.
-func (c *TxCollection) Run(compiled *query.Query) (query.Result, error) {
+// Run executes compiled against this table's snapshot ⊕ overlay.
+func (c *TxTable) Run(compiled *query.Query) (query.Result, error) {
 	if err := c.ready(); err != nil {
 		return query.Result{}, err
 	}
 	if compiled == nil {
 		return query.Result{}, ErrInvalidQuery
 	}
-	if err := c.tx.trackCollectionRead(c.state); err != nil {
+	if err := c.tx.trackTableRead(c.state); err != nil {
 		return query.Result{}, err
 	}
 	if c.state.diskSnap == nil && c.state.disk != nil {
@@ -1718,7 +1718,7 @@ func (c *TxCollection) Run(compiled *query.Query) (query.Result, error) {
 	return result, facadeError(err)
 }
 
-func (c *TxCollection) ready() error {
+func (c *TxTable) ready() error {
 	if c == nil {
 		return ErrTxDone
 	}
@@ -1734,14 +1734,14 @@ func (c *TxCollection) ready() error {
 	return nil
 }
 
-func (c *TxCollection) keyError(key string) error {
+func (c *TxTable) keyError(key string) error {
 	if len(key) == 0 || len(key) > c.state.maxKey {
 		return ErrKeyTooLarge
 	}
 	return nil
 }
 
-func (c *TxCollection) keyPresence(key string) (baseExisted, visible bool, err error) {
+func (c *TxTable) keyPresence(key string) (baseExisted, visible bool, err error) {
 	if entry, ok := c.state.lookupPending(key); ok {
 		return entry.existed, !entry.remove, nil
 	}
@@ -1749,7 +1749,7 @@ func (c *TxCollection) keyPresence(key string) (baseExisted, visible bool, err e
 	return existed, existed, err
 }
 
-func (c *TxCollection) snapshotHas(key string) (bool, error) {
+func (c *TxTable) snapshotHas(key string) (bool, error) {
 	if c.state.hasHeap {
 		_, ok := c.state.heapSnap.GetRaw(key)
 		return ok, nil
@@ -1769,7 +1769,7 @@ func (c *TxCollection) snapshotHas(key string) (bool, error) {
 	return false, nil
 }
 
-func (t *Tx) trackPointRead(state *txCollectionState, key string) error {
+func (t *Tx) trackPointRead(state *txTableState, key string) error {
 	if t == nil || t.readOnly || state == nil || state.coarseRead {
 		return nil
 	}
@@ -1785,16 +1785,16 @@ func (t *Tx) trackPointRead(state *txCollectionState, key string) error {
 		}
 	}
 	if !state.readTracked {
-		if t.readCollections >= maxSerializableReadCollections {
-			return fmt.Errorf("%w: read collections", ErrTxTooLarge)
+		if t.readTables >= maxSerializableReadTables {
+			return fmt.Errorf("%w: read tables", ErrTxTooLarge)
 		}
-		t.readCollections++
+		t.readTables++
 		state.readTracked = true
 	}
 	bytes := len(state.name) + len(key) + 2*10 + 1
 	if t.readKeys >= maxSerializableReadKeys ||
 		t.readBytes+bytes > maxSerializableReadBytes {
-		return t.trackCollectionRead(state)
+		return t.trackTableRead(state)
 	}
 	owned := state.ownKey(key)
 	if state.readSet == nil {
@@ -1821,15 +1821,15 @@ func (t *Tx) trackPointRead(state *txCollectionState, key string) error {
 	return nil
 }
 
-func (t *Tx) trackCollectionRead(state *txCollectionState) error {
+func (t *Tx) trackTableRead(state *txTableState) error {
 	if t == nil || t.readOnly || state == nil || state.coarseRead {
 		return nil
 	}
 	if !state.readTracked {
-		if t.readCollections >= maxSerializableReadCollections {
-			return fmt.Errorf("%w: read collections", ErrTxTooLarge)
+		if t.readTables >= maxSerializableReadTables {
+			return fmt.Errorf("%w: read tables", ErrTxTooLarge)
 		}
-		t.readCollections++
+		t.readTables++
 		state.readTracked = true
 	}
 	// readKeys/readBytes are monotonic retained-memory high-water counters.
@@ -1846,7 +1846,7 @@ func (t *Tx) trackCollectionRead(state *txCollectionState) error {
 }
 
 func (t *Tx) stage(
-	state *txCollectionState,
+	state *txTableState,
 	key string,
 	document []byte,
 	remove, existed bool,
@@ -1906,15 +1906,15 @@ func (t *Tx) stage(
 	} else if wasPublishable && !nowPublishable {
 		pubDelta = -1
 	}
-	if !wasDirty && pubDelta > 0 && t.dirtyCount+1 > limits.MaxCollections {
-		return fmt.Errorf("%w: collections", ErrTxTooLarge)
+	if !wasDirty && pubDelta > 0 && t.dirtyCount+1 > limits.MaxTables {
+		return fmt.Errorf("%w: tables", ErrTxTooLarge)
 	}
 
 	if !present {
 		// Prefer the read tracker's owned copy: Put and Delete admit the
 		// read dependency before staging, so the key is usually already
 		// owned and a second clone is pure waste. A coarse (escalated)
-		// collection has no read set and owns here instead.
+		// table has no read set and owns here instead.
 		if owned, ok := state.lookupReadKey(key); ok {
 			key = owned
 		} else {
@@ -1976,7 +1976,7 @@ func (t *Tx) stage(
 // one small allocation and no 4KB arena retention.
 const ownKeyInlineBytes = 128
 
-func (s *txCollectionState) ownKey(key string) string {
+func (s *txTableState) ownKey(key string) string {
 	if len(key) == 0 {
 		return ""
 	}
@@ -2008,7 +2008,7 @@ func (s *txCollectionState) ownKey(key string) string {
 }
 
 // Lookup, RangeInserts, RangePresent, and LenDelta implement query.FileOverlay.
-func (s *txCollectionState) Lookup(key []byte) (value []byte, present, shadowed bool) {
+func (s *txTableState) Lookup(key []byte) (value []byte, present, shadowed bool) {
 	mutation, ok := s.lookupPending(byteview.String(key))
 	if !ok {
 		return nil, false, false
@@ -2019,7 +2019,7 @@ func (s *txCollectionState) Lookup(key []byte) (value []byte, present, shadowed 
 	return mutation.document, true, true
 }
 
-func (s *txCollectionState) RangeInserts(visit func(value []byte) error) error {
+func (s *txTableState) RangeInserts(visit func(value []byte) error) error {
 	for i, key := range s.order {
 		mutation := s.pendingEntry(i, key)
 		existed := mutation.existed
@@ -2036,7 +2036,7 @@ func (s *txCollectionState) RangeInserts(visit func(value []byte) error) error {
 	return nil
 }
 
-func (s *txCollectionState) RangePresent(visit func(value []byte) error) error {
+func (s *txTableState) RangePresent(visit func(value []byte) error) error {
 	for i, key := range s.order {
 		mutation := s.pendingEntry(i, key)
 		if mutation.remove {
@@ -2049,7 +2049,7 @@ func (s *txCollectionState) RangePresent(visit func(value []byte) error) error {
 	return nil
 }
 
-func (s *txCollectionState) LenDelta() int64 {
+func (s *txTableState) LenDelta() int64 {
 	var delta int64
 	for i, key := range s.order {
 		mutation := s.pendingEntry(i, key)
@@ -2072,7 +2072,7 @@ func (d *Database) documentBounds(name string) (maxKey, maxDoc int) {
 		return defaultMaxKeyBytes, defaultMaxDocumentBytes
 	}
 	if d.disk != nil {
-		if collection, ok := d.disk.Collection(name); ok && collection != nil {
+		if collection, ok := d.disk.Table(name); ok && collection != nil {
 			return collection.MaxKeyBytes(), collection.MaxDocumentBytes()
 		}
 	}
@@ -2086,13 +2086,13 @@ func (d *Database) batchBounds(name string) (maxDocs, maxBytes int) {
 		return maxDocs, maxBytes
 	}
 	if d.profile == Memory {
-		if coll, ok := d.heap.Collection(name); ok && coll != nil {
+		if coll, ok := d.heap.Table(name); ok && coll != nil {
 			return defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes
 		}
 		return maxDocs, maxBytes
 	}
 	if d.disk != nil {
-		if coll, ok := d.disk.Collection(name); ok && coll != nil {
+		if coll, ok := d.disk.Table(name); ok && coll != nil {
 			return coll.MaxBatchDocuments(), coll.MaxBatchBytes()
 		}
 	}
@@ -2158,7 +2158,7 @@ func (d *Database) removeTxnHolder() uint64 {
 	}
 }
 
-func (d *Database) finishClock(tx *Tx, dirty []*txCollectionState) {
+func (d *Database) finishClock(tx *Tx, dirty []*txTableState) {
 	// This transaction is one active holder. If it is the only holder, a future
 	// Begin necessarily captures its already-published storage state and no
 	// logical history needs to be materialized.
@@ -2304,7 +2304,7 @@ func (d *Database) recordClockKey(name, key string) {
 	history.RecordUniqueAt(revision, d.oldestTxnHistoryRevision(), single[:])
 }
 
-func (d *Database) recordPublishedStates(dirty []*txCollectionState) {
+func (d *Database) recordPublishedStates(dirty []*txTableState) {
 	hasAny := false
 	for _, state := range dirty {
 		if state.publishableDocs > 0 {
@@ -2353,8 +2353,8 @@ func (d *Database) recordPublishedStates(dirty []*txCollectionState) {
 		}
 		histories = append(histories, history)
 	}
-	// The caller holds every dirty collection's fence, so each record lands
-	// while concurrent validators of that collection are excluded.
+	// The caller holds every dirty table's fence, so each record lands
+	// while concurrent validators of that table are excluded.
 	oldest := d.oldestTxnHistoryRevision()
 	var keysBuf [64]string
 	for idx, state := range dirty {
@@ -2378,7 +2378,7 @@ func (d *Database) recordPublishedStates(dirty []*txCollectionState) {
 	}
 }
 
-// historyForRecordLocked returns the named collection's conflict history, creating
+// historyForRecordLocked returns the named table's conflict history, creating
 // it subject to the relation cap. A nil return means the publication must be
 // dropped: capacity overflow set the history floor and cleared every history,
 // so validators conservatively conflict instead of trusting a partial record.
@@ -2393,7 +2393,7 @@ func (d *Database) historyForRecordLocked(name string) *txnclock.ExternalHistory
 	if floor := d.txnHistoryFloor.Load(); floor != 0 && d.oldestTxnHistoryRevision() >= floor {
 		d.txnHistoryFloor.Store(0)
 	}
-	if d.txnHistoriesCount.Load()+1 > maxSerializableHistoryCollections {
+	if d.txnHistoriesCount.Load()+1 > maxSerializableHistoryTables {
 		// Reservations can arrive out of order. The floor must cover every
 		// revision being discarded, not just this recorder's older revision.
 		floor := d.txnRevision.Load()
@@ -2411,9 +2411,9 @@ func (d *Database) historyForRecordLocked(name string) *txnclock.ExternalHistory
 }
 
 // nextTxnRevision assigns the revision a publication records under: one
-// successful CAS per published commit, so a multi-collection publication
-// carries a single revision across every collection (see
-// TestNativeSerializableMultiCollectionPublicationUsesOneRevision). The
+// successful CAS per published commit, so a multi-table publication
+// carries a single revision across every table (see
+// TestNativeSerializableMultiTablePublicationUsesOneRevision). The
 // stopped and at-maximum checks preserve the fail-closed exhaustion
 // semantics: once stopped, every validation conflicts and nothing records.
 func (d *Database) nextTxnRevision() (uint64, bool) {

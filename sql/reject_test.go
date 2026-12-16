@@ -59,7 +59,7 @@ func TestRejectsSyntaxErrors(t *testing.T) {
 		{"empty input", ``, 0, "expected SELECT"},
 		{"nothing after SELECT", `SELECT`, 6, "expected a field path"},
 		{"source-dependent SELECT without FROM", `SELECT a`, 7, "FROM-less SELECT"},
-		{"nothing after FROM", `SELECT a FROM`, 13, "expected a collection name"},
+		{"nothing after FROM", `SELECT a FROM`, 13, "expected a table name"},
 		{"nothing after WHERE", `SELECT a FROM t WHERE`, 21, "expected a field path"},
 		{"nothing after a comparison", `SELECT a FROM t WHERE b =`, 25, "expected a literal"},
 		{"unclosed parenthesis", `SELECT a FROM t WHERE (b = 1`, 28, "expected ')'"},
@@ -68,7 +68,7 @@ func TestRejectsSyntaxErrors(t *testing.T) {
 		{"nothing after a dot", `SELECT a.1 FROM t`, 9, "expected a field name after '.'"},
 		{"a reserved word after a dot", `SELECT a.from FROM t`, 9, "reserved word"},
 		{"a reserved word as a field", `SELECT order FROM t`, 7, `write "order" to use it as a name`},
-		{"a reserved word as a collection", `SELECT a FROM order`, 14, "expected a collection name"},
+		{"a reserved word as a table", `SELECT a FROM order`, 14, "expected a table name"},
 		{"trailing comma in the select list", `SELECT a, FROM t`, 10, "reserved word FROM"},
 		{"two statements", `SELECT a FROM t; SELECT b FROM u`, 17, "only one statement"},
 		{"unterminated string", `SELECT a FROM t WHERE b = 'x`, 26, "unterminated string literal"},
@@ -119,7 +119,7 @@ func TestRejectsUnsupportedJoins(t *testing.T) {
 		{"a forward reference in ON",
 			`SELECT a.x FROM a JOIN b ON c.k = b.k JOIN c ON a.k = c.k`, 28, "joins later"},
 		{"a duplicate range variable", `SELECT x.a FROM t AS x JOIN u AS x ON x.k = x.j`, 28, "declared twice"},
-		{"a qualified collection name", `SELECT a FROM db.t`, 16, "schema.table"},
+		{"a qualified table name", `SELECT a FROM db.t`, 16, "schema.table"},
 		{"a whole document as a join key", `SELECT a.x FROM a JOIN b ON a.* = b.k`, -1, "SELECT list"},
 	})
 }

@@ -76,7 +76,7 @@ func TestScalarCountFastPathMatchesJSONSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8, ShapeTapes: true},
+		Table:      store.Options{ChunkDocuments: 8, ShapeTapes: true},
 		Durability: durable.DurabilityAsyncVisible,
 	})
 	if err != nil {
@@ -123,7 +123,7 @@ func TestDurableScalarCountTokenScanWarmAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8, ShapeTapes: true},
+		Table:      store.Options{ChunkDocuments: 8, ShapeTapes: true},
 		Durability: durable.DurabilityAsyncVisible,
 	})
 	if err != nil {

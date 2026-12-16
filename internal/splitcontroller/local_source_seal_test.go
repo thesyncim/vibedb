@@ -47,7 +47,7 @@ func TestLocalSourceSealAndCutoverCertificateSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer childDB.Close()
-	childCollection, err := childDB.CreateCollection(
+	childTable, err := childDB.CreateTable(
 		"child", durable.Options{MaxBatchDocuments: 4},
 	)
 	if err != nil {
@@ -60,7 +60,7 @@ func TestLocalSourceSealAndCutoverCertificateSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer childStore.Close()
-	child, err := NewLocalChildActions(childStore, childCollection, 0)
+	child, err := NewLocalChildActions(childStore, childTable, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

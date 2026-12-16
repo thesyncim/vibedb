@@ -15,7 +15,7 @@ import (
 
 // stopTinSaver drains the saver and refuses later offers, so a test that
 // replaces bases by hand sees no sidecar install of its own.
-func stopTinSaver(c *Collection) {
+func stopTinSaver(c *Table) {
 	s := &c.tinSaver
 	s.mu.Lock()
 	s.closed = true
@@ -33,7 +33,7 @@ func stopTinSaver(c *Collection) {
 }
 
 // tinOpenBases returns c's open base files.
-func tinOpenBases(c *Collection) map[*tinBaseFile]struct{} {
+func tinOpenBases(c *Table) map[*tinBaseFile]struct{} {
 	c.tinBases.mu.Lock()
 	defer c.tinBases.mu.Unlock()
 	open := make(map[*tinBaseFile]struct{}, len(c.tinBases.open))
@@ -46,7 +46,7 @@ func tinOpenBases(c *Collection) map[*tinBaseFile]struct{} {
 // assertTinBasesOpen checks that exactly want is open, by the registry and
 // by the handles themselves: an expected base answers Stat, every other base
 // in seen has its handle closed and its bytes gone from the registry.
-func assertTinBasesOpen(t *testing.T, c *Collection, label string, seen []*tinBaseFile, want map[*tinBaseFile]bool) {
+func assertTinBasesOpen(t *testing.T, c *Table, label string, seen []*tinBaseFile, want map[*tinBaseFile]bool) {
 	t.Helper()
 	open := tinOpenBases(c)
 	var wantBytes int64
@@ -75,10 +75,10 @@ func assertTinBasesOpen(t *testing.T, c *Collection, label string, seen []*tinBa
 	}
 }
 
-// Given a collection whose base is replaced again and again while snapshots
+// Given a table whose base is replaced again and again while snapshots
 // hold the builds layered over each replaced base, when the cache and then
 // each snapshot let go, then every base file closes at the release of its
-// last holder — not before, not at a later collection — and its bytes leave
+// last holder — not before, not at a later table — and its bytes leave
 // with it. The collector is disabled and never invoked, so nothing here can
 // pass by a finalizer running.
 func TestTinReplacedBaseClosesAtLastRelease(t *testing.T) {
@@ -280,7 +280,7 @@ func TestTinRefsRefuseAcquireAfterZero(t *testing.T) {
 // Given readers searching shared and private snapshots while writes drive
 // background compactions and a shared snapshot closes under its readers,
 // then every search returns hits or ErrClosed, never a read of a closed
-// file, and once the collection closes every base file was released by its
+// file, and once the table closes every base file was released by its
 // holders (none force-closed).
 func TestTinConcurrentSearchCompactionAndSnapshotClose(t *testing.T) {
 	setTinCompactRows(t, 300)
@@ -463,7 +463,7 @@ func TestTinPendingSlotsHoldTheirBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Collection{tinSidecarPath: f.Name() + ".tin"}
+	c := &Table{tinSidecarPath: f.Name() + ".tin"}
 	base := c.tinBases.adopt(f, "")
 	build := sealTinBuild(&tinSnapshotBuild{generation: 7, leafRefs: nil}, base)
 	// The saver has no committer, so the offer waits in its slot; the

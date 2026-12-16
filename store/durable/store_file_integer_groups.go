@@ -76,7 +76,7 @@ func (s *Snapshot) SupportsIntegerGroups(f *IntegerGroupFilter) (bool, error) {
 // FilterIntegerGroups scans the snapshot selected by this durable Snapshot.
 // The callback is invoked in snapshot physical order with the row ordinal,
 // group key, and optional SUM value. The snapshot's captured state root and
-// generation are used throughout; the live collection/router is never read.
+// generation are used throughout; the live table/router is never read.
 func (s *Snapshot) FilterIntegerGroups(
 	f *IntegerGroupFilter,
 	visit func(row uint64, group, sum int64) error,

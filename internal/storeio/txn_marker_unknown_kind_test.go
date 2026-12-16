@@ -8,11 +8,11 @@ import (
 )
 
 func TestOpenTxnMarkerRejectsAuthenticatedUnknownKinds(t *testing.T) {
-	targets := testTxnCollectionRefs(2)
+	targets := testTxnTableRefs(2)
 	decision := wireEdgeTxnDecisionWithSequence(t, 1, 1, targets)
 	binary.LittleEndian.PutUint16(decision[4:6], 0x7fff)
 	wireEdgeSealTxnMarkerRecord(
-		decision, TxnMarkerRecordPrefixSize+len(targets)*TxnCollectionRefSize,
+		decision, TxnMarkerRecordPrefixSize+len(targets)*TxnTableRefSize,
 	)
 
 	retirementSize, ok := checkedTxnRetirementPaddedSize()
@@ -67,14 +67,14 @@ func TestOpenTxnMarkerRejectsAuthenticatedUnknownKinds(t *testing.T) {
 }
 
 func TestTxnMarkerAuthenticatedKnownKindLayoutMismatchIsHard(t *testing.T) {
-	targets := testTxnCollectionRefs(2)
+	targets := testTxnTableRefs(2)
 	decisionAsRetirement := wireEdgeTxnDecisionWithSequence(t, 1, 1, targets)
 	binary.LittleEndian.PutUint16(
 		decisionAsRetirement[4:6], TxnMarkerRecordKindRetirement,
 	)
 	wireEdgeSealTxnMarkerRecord(
 		decisionAsRetirement,
-		TxnMarkerRecordPrefixSize+len(targets)*TxnCollectionRefSize,
+		TxnMarkerRecordPrefixSize+len(targets)*TxnTableRefSize,
 	)
 
 	retirementSize, ok := checkedTxnRetirementPaddedSize()
@@ -108,8 +108,8 @@ func TestTxnMarkerAuthenticatedKnownKindLayoutMismatchIsHard(t *testing.T) {
 }
 
 func TestTxnMarkerOversizedAuthenticatedDecisionLayoutCannotTruncate(t *testing.T) {
-	const targetCount = TxnMarkerMaxCollections + 1
-	bodyEnd := TxnMarkerRecordPrefixSize + targetCount*TxnCollectionRefSize
+	const targetCount = TxnMarkerMaxTables + 1
+	bodyEnd := TxnMarkerRecordPrefixSize + targetCount*TxnTableRefSize
 	record := make([]byte, bodyEnd+TxnMarkerRecordTrailerSize)
 	binary.LittleEndian.PutUint32(record[0:4], txnMarkerRecordMagic)
 	// A retirement kind over a decision-shaped authenticated body exercises the

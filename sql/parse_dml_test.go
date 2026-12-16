@@ -189,7 +189,7 @@ func TestDDLGrammarShapes(t *testing.T) {
 		want string
 	}{
 		{
-			name: "a collection with no schema",
+			name: "a table with no schema",
 			src:  `CREATE TABLE users`,
 			want: `create table users`,
 		},
@@ -524,25 +524,25 @@ func TestRejectsUnboundedCatalogDDLSyntax(t *testing.T) {
 	}
 
 	runDMLRejections(t, []dmlRejection{
-		{"TRUNCATE without a table", `TRUNCATE`, -1, "collection name"},
-		{"TRUNCATE TABLE without a table", `TRUNCATE TABLE`, -1, "collection name"},
-		{"TRUNCATE dangling comma", `TRUNCATE t,`, -1, "collection name"},
-		{"TRUNCATE placeholder", `TRUNCATE ?`, -1, "collection name"},
+		{"TRUNCATE without a table", `TRUNCATE`, -1, "table name"},
+		{"TRUNCATE TABLE without a table", `TRUNCATE TABLE`, -1, "table name"},
+		{"TRUNCATE dangling comma", `TRUNCATE t,`, -1, "table name"},
+		{"TRUNCATE placeholder", `TRUNCATE ?`, -1, "table name"},
 		{"DROP without an object kind", `DROP`, -1, "TABLE, INDEX, VIEW, or MATERIALIZED VIEW"},
 		{"DROP VIEW without a name", `DROP VIEW`, -1, "view name"},
 		{"DROP several views", `DROP VIEW v, w`, strings.Index(`DROP VIEW v, w`, ","), "trailing input"},
 		{"DROP another object kind", `DROP SCHEMA v`, -1, "DROP SCHEMA"},
-		{"DROP TABLE dangling comma", `DROP TABLE docs,`, -1, "collection name"},
+		{"DROP TABLE dangling comma", `DROP TABLE docs,`, -1, "table name"},
 		{"DROP INDEX without a name", `DROP INDEX`, -1, "index name"},
 		{"DROP INDEX with incomplete IF", `DROP INDEX IF by_age`, -1, "EXISTS after IF"},
 		{"DROP INDEX IF EXISTS without a name", `DROP INDEX IF EXISTS`, -1, "index name"},
 		{"DROP several indexes", `DROP INDEX a, b`, -1, "multiple indexes"},
 		{"DROP INDEX dangling comma", `DROP INDEX a,`, -1, "index name"},
-		{"DROP INDEX ON without a table", `DROP INDEX by_age ON`, -1, "collection name"},
+		{"DROP INDEX ON without a table", `DROP INDEX by_age ON`, -1, "table name"},
 		{"DROP INDEX cascade", `DROP INDEX by_age CASCADE`, -1, "CASCADE"},
 		{"DROP INDEX placeholder", `DROP INDEX ?`, -1, "index name"},
-		{"DROP INDEX table placeholder", `DROP INDEX by_age ON ?`, -1, "collection name"},
-		{"DROP INDEX qualified table", `DROP INDEX by_age ON private.users`, -1, "qualified collection"},
+		{"DROP INDEX table placeholder", `DROP INDEX by_age ON ?`, -1, "table name"},
+		{"DROP INDEX qualified table", `DROP INDEX by_age ON private.users`, -1, "qualified table"},
 		{"TRUNCATE incomplete identity option", `TRUNCATE docs RESTART`, -1, "IDENTITY"},
 	})
 }

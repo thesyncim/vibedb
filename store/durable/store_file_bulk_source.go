@@ -46,7 +46,7 @@ func collectFileStoreBulkRecords(
 				return false
 			}
 			if at >= len(records) {
-				collectErr = fmt.Errorf("vibedb: collection bulk source count invariant")
+				collectErr = fmt.Errorf("vibedb: table bulk source count invariant")
 				return false
 			}
 			records[at] = storeio.PrimaryGraphRecord{
@@ -60,7 +60,7 @@ func collectFileStoreBulkRecords(
 		return nil, collectErr
 	}
 	if at != len(records) {
-		return nil, fmt.Errorf("vibedb: collection bulk source count invariant")
+		return nil, fmt.Errorf("vibedb: table bulk source count invariant")
 	}
 	return records, nil
 }

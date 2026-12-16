@@ -38,7 +38,7 @@ func (directory *scalingProgressDirectory) PutScalingIntent(_ context.Context, n
 	return nil
 }
 
-func TestScalingProgressPreservesCompletedChildrenAfterHistoryCollection(t *testing.T) {
+func TestScalingProgressPreservesCompletedChildrenAfterHistoryTable(t *testing.T) {
 	parent := gateway.ScalingIntent{ID: [32]byte{1}, Revision: 4, DirectoryRevision: 4,
 		State: gateway.ScalingRunning, PlannedReplicas: 1025, CompletedReplicas: 1025}
 	directory := &scalingProgressDirectory{parent: parent}

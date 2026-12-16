@@ -92,8 +92,8 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 		return activation, false, err
 	}
 	table := core.tables[expected.UserTable]
-	if table == nil || table.collection == nil || core.replicatedApplyCollection == nil {
-		return activation, false, fmt.Errorf("%w: durable activation collections", ErrReplicatedSnapshotStageProof)
+	if table == nil || table.collection == nil || core.replicatedApplyTable == nil {
+		return activation, false, fmt.Errorf("%w: durable activation tables", ErrReplicatedSnapshotStageProof)
 	}
 	members, err := replicatedApplyCheckpointMembers(expected, core)
 	if err != nil || !core.checkpointGroup.Owns(members) {
@@ -119,9 +119,9 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	}
 	machine, err := replicatedstate.OpenBundle(
 		replicatedStateBindingAt(expected, applyOptions.Placement.Range), staticBootstrap,
-		replicatedstate.CollectionTarget{Collection: core.replicatedApplyCollection,
+		replicatedstate.TableTarget{Table: core.replicatedApplyTable,
 			Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits:     replicatedStateCollectionLimits(identity.SystemLimits)},
+			Limits:     replicatedStateTableLimits(identity.SystemLimits)},
 		relations, core.txnLog, claim.servingMachineOptions(expected),
 	)
 	if err != nil {
@@ -146,7 +146,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	expectedEnvelope, expectedErr := replicatedstate.AppendState(nil, manifest.State)
 	if writeErr != nil || closeErr != nil || currentErr != nil || expectedErr != nil ||
 		!bytes.Equal(currentEnvelope, expectedEnvelope) ||
-		!equalReplicatedActivatedSnapshotImage(current, manifest, core.replicatedCaptureCollection != nil) {
+		!equalReplicatedActivatedSnapshotImage(current, manifest, core.replicatedCaptureTable != nil) {
 		return activation, false, errors.Join(
 			fmt.Errorf("%w: durable activation image", ErrReplicatedSnapshotStageProof),
 			writeErr, closeErr, currentErr, expectedErr,
@@ -164,7 +164,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 
 // ReplicatedSnapshotStage is the exclusive non-serving owner of an empty
 // replica while one authenticated snapshot artifact is written directly into
-// its final hidden and dense relation collections. Artifact memory is bounded by the
+// its final hidden and dense relation tables. Artifact memory is bounded by the
 // replicated-state verifier; no complete artifact copy is retained here.
 type replicatedSnapshotStageState uint8
 
@@ -283,10 +283,10 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyCollection == nil {
+	if core.replicatedApplyTable == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
 	}
-	if manifest.CaptureRows > 0 && core.replicatedCaptureCollection == nil {
+	if manifest.CaptureRows > 0 && core.replicatedCaptureTable == nil {
 		if _, err := core.ensureReplicatedCaptureStorageLocked(); err != nil {
 			return nil, identity, err
 		}
@@ -296,22 +296,22 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	if core.replicatedCaptureCollection != nil {
-		stageOptions.Capture = replicatedstate.CollectionTarget{
-			Collection: core.replicatedCaptureCollection,
+	if core.replicatedCaptureTable != nil {
+		stageOptions.Capture = replicatedstate.TableTarget{
+			Table:      core.replicatedCaptureTable,
 			Validation: replicatedstate.ValidationOpaqueBinary,
-			Limits: replicatedstate.CollectionLimits{
-				MaxKeyBytes:          core.replicatedCaptureCollection.MaxKeyBytes(),
-				MaxDocumentBytes:     core.replicatedCaptureCollection.MaxDocumentBytes(),
-				MaxDistinctMutations: core.replicatedCaptureCollection.MaxBatchDocuments(),
-				MaxBatchBytes:        core.replicatedCaptureCollection.MaxBatchBytes(),
+			Limits: replicatedstate.TableLimits{
+				MaxKeyBytes:          core.replicatedCaptureTable.MaxKeyBytes(),
+				MaxDocumentBytes:     core.replicatedCaptureTable.MaxDocumentBytes(),
+				MaxDistinctMutations: core.replicatedCaptureTable.MaxBatchDocuments(),
+				MaxBatchBytes:        core.replicatedCaptureTable.MaxBatchBytes(),
 			},
 		}
 	}
-	systemTarget := replicatedstate.CollectionTarget{
-		Collection: core.replicatedApplyCollection,
+	systemTarget := replicatedstate.TableTarget{
+		Table:      core.replicatedApplyTable,
 		Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits:     replicatedStateCollectionLimits(identity.SystemLimits),
+		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
 	var stage *replicatedstate.SnapshotArtifactStage
 	if expected.RelationCount == 1 {
@@ -349,7 +349,7 @@ func equalReplicatedSnapshotImage(
 ) bool {
 	if left.Bundle != right.Bundle ||
 		left.RelationManifestDigest != right.RelationManifestDigest ||
-		!bytes.Equal(left.UserCollection, right.UserCollection) ||
+		!bytes.Equal(left.UserTable, right.UserTable) ||
 		left.SystemRows != right.SystemRows || left.UserRows != right.UserRows ||
 		left.CaptureRows != right.CaptureRows || left.ImageDigest != right.ImageDigest ||
 		left.CaptureImageDigest != right.CaptureImageDigest ||
@@ -359,7 +359,7 @@ func equalReplicatedSnapshotImage(
 	for ordinal := range left.Relations {
 		a, b := left.Relations[ordinal], right.Relations[ordinal]
 		if a.Relation != b.Relation || a.Kind != b.Kind || a.Rows != b.Rows ||
-			a.ImageDigest != b.ImageDigest || !bytes.Equal(a.Collection, b.Collection) {
+			a.ImageDigest != b.ImageDigest || !bytes.Equal(a.Table, b.Table) {
 			return false
 		}
 	}
@@ -429,7 +429,7 @@ func (s *ReplicatedSnapshotStage) Receive(
 	return s.stage.Receive(r, persist)
 }
 
-// Activate authenticates every final collection image, installs the exact
+// Activate authenticates every final table image, installs the exact
 // snapshot base, and transfers the exclusive stage to ReplicatedApply. It does
 // not create a WAL, mint a node incarnation, join multiraft, promote the
 // learner, or grant serving authority.
@@ -476,10 +476,10 @@ func (s *ReplicatedSnapshotStage) Activate(
 	}
 	if s.state < snapshotStageCandidateProved && core.checkpointGroup == nil {
 		var captureTarget replicatedstate.TransitionCaptureTarget
-		if core.replicatedCaptureCollection != nil {
+		if core.replicatedCaptureTable != nil {
 			captureTarget = replicatedstate.TransitionCaptureTarget{
-				Name:       replicatedstate.TransitionCaptureCollectionName,
-				Collection: core.replicatedCaptureCollection,
+				Name:  replicatedstate.TransitionCaptureTableName,
+				Table: core.replicatedCaptureTable,
 			}
 		}
 		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
@@ -500,7 +500,7 @@ func (s *ReplicatedSnapshotStage) Activate(
 		s.state = snapshotStageCandidateProved
 	} else if s.state < snapshotStageCandidateProved {
 		s.seedKey, s.seedEnvelope, err = s.stage.AppendRecoveredSeed(
-			nil, nil, core.checkpointGroup, replicatedstate.SystemCollectionName,
+			nil, nil, core.checkpointGroup, replicatedstate.SystemTableName,
 		)
 		if err != nil || !core.checkpointGroup.Owns(members) {
 			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)
@@ -513,11 +513,11 @@ func (s *ReplicatedSnapshotStage) Activate(
 	seedImages := make([]durable.CheckpointGroupSeedImage, 0, len(members))
 	for i := range members {
 		seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-			Collection: members[i].Collection, Generation: members[i].Collection.Generation(),
+			Table: members[i].Table, Generation: members[i].Table.Generation(),
 		})
 	}
 	seed := durable.CheckpointGroupSeed{
-		Applied: s.expected.State.Applied, Member: replicatedstate.SystemCollectionName,
+		Applied: s.expected.State.Applied, Member: replicatedstate.SystemTableName,
 		Envelope: s.seedEnvelope,
 		Images:   seedImages,
 	}
@@ -551,10 +551,10 @@ func (s *ReplicatedSnapshotStage) Activate(
 		}
 		s.machine, err = replicatedstate.OpenBundle(
 			replicatedStateBindingAt(s.base, s.identity.Placement.Range), staticBootstrap,
-			replicatedstate.CollectionTarget{
-				Collection: core.replicatedApplyCollection,
+			replicatedstate.TableTarget{
+				Table:      core.replicatedApplyTable,
 				Validation: replicatedstate.ValidationOpaqueBinary,
-				Limits:     replicatedStateCollectionLimits(s.identity.SystemLimits),
+				Limits:     replicatedStateTableLimits(s.identity.SystemLimits),
 			},
 			relations,
 			core.txnLog, s.claim.servingMachineOptions(s.base),

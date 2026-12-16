@@ -13,7 +13,7 @@ import (
 
 // EqFilter is a reusable equality predicate for Snapshot.FilterEqCount. Its
 // constructor selects canonical-spelling or exact scalar-value semantics. It
-// is single-consumer; reuse across scans and snapshots of the same collection
+// is single-consumer; reuse across scans and snapshots of the same table
 // amortizes all resolution scratch.
 type EqFilter struct {
 	inner *storeio.UnifiedEqFilter
@@ -373,7 +373,7 @@ func (s *Snapshot) FilterIntegerExtrema(
 
 // fieldProbeKey identifies one (leaf epoch, template) resolution. Pages are
 // immutable per (LogicalID, Generation) — the page cache's own identity — so
-// a cached hole ordinal can never go stale within a collection; a rewritten
+// a cached hole ordinal can never go stale within a table; a rewritten
 // leaf arrives under a new generation and misses.
 type fieldProbeKey struct {
 	generation uint64
@@ -384,7 +384,7 @@ type fieldProbeKey struct {
 // FieldProbe reads one field's canonical spelling from documents by key
 // without copying or parsing the rest of the document. A probe is
 // single-consumer, bound to one
-// collection, and reusable across snapshots; per-(leaf, template) hole
+// table, and reusable across snapshots; per-(leaf, template) hole
 // resolutions are cached, so a warmed probe allocates nothing.
 type FieldProbe struct {
 	resolver storeio.UnifiedHoleResolver

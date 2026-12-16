@@ -175,27 +175,27 @@ func TestCorruptLapseRowsAreRejectedAtOpen(t *testing.T) {
 		do   func(t *testing.T, r *executionSessionReclaim, key [executionSessionLapseKeyBytes]byte, digest [32]byte, deadline int64, epoch uint64)
 	}{
 		{"drop lapse row", func(t *testing.T, r *executionSessionReclaim, key [executionSessionLapseKeyBytes]byte, _ [32]byte, _ int64, _ uint64) {
-			if _, err := r.fixture.system.Collection.Delete(key[:]); err != nil {
+			if _, err := r.fixture.system.Table.Delete(key[:]); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"wrong epoch in lapse row", func(t *testing.T, r *executionSessionReclaim, key [executionSessionLapseKeyBytes]byte, _ [32]byte, _ int64, epoch uint64) {
-			if _, err := r.fixture.system.Collection.Put(key[:], appendExecutionSessionLapseValue(epoch+1)); err != nil {
+			if _, err := r.fixture.system.Table.Put(key[:], appendExecutionSessionLapseValue(epoch+1)); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"extra lapse row for unknown session", func(t *testing.T, r *executionSessionReclaim, _ [executionSessionLapseKeyBytes]byte, _ [32]byte, deadline int64, epoch uint64) {
 			forged := executionSessionLapseKey(deadline+1, [32]byte{9, 9, 9})
-			if _, err := r.fixture.system.Collection.Put(forged[:], appendExecutionSessionLapseValue(epoch)); err != nil {
+			if _, err := r.fixture.system.Table.Put(forged[:], appendExecutionSessionLapseValue(epoch)); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"lapse row at a different deadline than its header", func(t *testing.T, r *executionSessionReclaim, key [executionSessionLapseKeyBytes]byte, digest [32]byte, deadline int64, epoch uint64) {
-			if _, err := r.fixture.system.Collection.Delete(key[:]); err != nil {
+			if _, err := r.fixture.system.Table.Delete(key[:]); err != nil {
 				t.Fatal(err)
 			}
 			moved := executionSessionLapseKey(deadline-5, digest)
-			if _, err := r.fixture.system.Collection.Put(moved[:], appendExecutionSessionLapseValue(epoch)); err != nil {
+			if _, err := r.fixture.system.Table.Put(moved[:], appendExecutionSessionLapseValue(epoch)); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -210,7 +210,7 @@ func TestCorruptLapseRowsAreRejectedAtOpen(t *testing.T) {
 			key := executionSessionLapseKey(deadline, digest)
 			tc.do(t, r, key, digest, deadline, epoch)
 			_, err := Open(r.fixture.binding, r.fixture.bootstrap, r.fixture.system,
-				UserCollection{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options)
+				UserTable{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options)
 			if err == nil {
 				t.Fatalf("%s: corrupt lapse state opened", tc.name)
 			}
@@ -221,7 +221,7 @@ func TestCorruptLapseRowsAreRejectedAtOpen(t *testing.T) {
 func systemRowImage(t *testing.T, m machineFixture) map[string]string {
 	t.Helper()
 	rows := make(map[string]string)
-	if err := m.system.Collection.RangeRawCurrent(func(key, value []byte) error {
+	if err := m.system.Table.RangeRawCurrent(func(key, value []byte) error {
 		rows[string(key)] = string(value)
 		return nil
 	}); err != nil {
@@ -287,13 +287,13 @@ func TestLapseReclaimBatchLaneMatchesSingletonApply(t *testing.T) {
 	}
 }
 
-// newMinimumProfileBatchFixture is newNormalBatchFixture with the hidden collection
-// at exactly RequiredSystemCollectionLimits of a ledger-home group, the only
+// newMinimumProfileBatchFixture is newNormalBatchFixture with the hidden table
+// at exactly RequiredSystemTableLimits of a ledger-home group, the only
 // group a pin can be held on, on the checkpoint-group lane.
 func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 	t.Helper()
 	dir := t.TempDir()
-	open := func(name string, options durable.Options) CollectionTarget {
+	open := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -306,14 +306,14 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 		t.Cleanup(func() { _ = collection.Close() })
 		return targetOf(collection)
 	}
-	required, ok := RequiredSystemCollectionLimits(constructionRetryWindow, true)
+	required, ok := RequiredSystemTableLimits(constructionRetryWindow, true)
 	if !ok {
 		t.Fatal("invalid ledger profile")
 	}
 	systemOptions := durable.Options{OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes,
 		MaxDocumentBytes: required.MaxDocumentBytes, MaxBatchDocuments: required.MaxDistinctMutations,
 		MaxBatchBytes: required.MaxBatchBytes}
-	system := systemTargetOf(open("system", systemOptions).Collection)
+	system := systemTargetOf(open("system", systemOptions).Table)
 	userOptions := durable.Options{}
 	user := open("user", userOptions)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -321,9 +321,9 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	group, err := durable.NewCheckpointGroup(log, []durable.NamedCollection{
-		{Name: systemCollectionName, Collection: system.Collection},
-		{Name: "docs", Collection: user.Collection},
+	group, err := durable.NewCheckpointGroup(log, []durable.NamedTable{
+		{Name: systemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
 	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
 	if err != nil {
 		t.Fatal(err)
@@ -335,7 +335,7 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 	options.CheckpointGroup = group
 	options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
 	options.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
+	machine, err := Open(binding, bootstrap, system, UserTable{Name: "docs", Target: user}, log, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,13 +346,13 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 }
 
 // newMinimumProfileExecutionSessionReclaimAt is newMinimumProfileExecutionSessionReclaim at an
-// arbitrary retry window, with the hidden collection at exactly
-// RequiredSystemCollectionLimits and the transaction limits at exactly the
+// arbitrary retry window, with the hidden table at exactly
+// RequiredSystemTableLimits and the transaction limits at exactly the
 // required floor plus one reserved capture row (not configured here).
 func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger bool) *executionSessionReclaim {
 	t.Helper()
 	dir := t.TempDir()
-	required, ok := RequiredSystemCollectionLimits(w, ledger)
+	required, ok := RequiredSystemTableLimits(w, ledger)
 	if !ok {
 		t.Fatal("window")
 	}
@@ -363,7 +363,7 @@ func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger b
 		// The ledger profile's batches outgrow the default resident bound.
 		options.ResidentBytes = 192 << 20
 	}
-	system := systemTargetOf(createProfileTarget(t, dir, "system", options).Collection)
+	system := systemTargetOf(createProfileTarget(t, dir, "system", options).Table)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
@@ -382,7 +382,7 @@ func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger b
 		opts.RequestLedgerCapacityBytes, opts.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
 		opts.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
 	}
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, opts)
+	machine, err := Open(binding, bootstrap, system, UserTable{Name: "docs", Target: user}, log, opts)
 	if err != nil {
 		t.Fatalf("open at w=%d: %v", w, err)
 	}
@@ -394,7 +394,7 @@ func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger b
 	}}
 }
 
-func createProfileTarget(t *testing.T, dir, name string, options durable.Options) CollectionTarget {
+func createProfileTarget(t *testing.T, dir, name string, options durable.Options) TableTarget {
 	t.Helper()
 	file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {

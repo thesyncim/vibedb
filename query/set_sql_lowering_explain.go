@@ -27,7 +27,7 @@ type explainSQLSetPlan struct {
 type explainSQLSetNode struct {
 	Kind       string             `json:"kind"`
 	Operation  string             `json:"operation,omitempty"`
-	Collection string             `json:"collection,omitempty"`
+	Table      string             `json:"table,omitempty"`
 	AccessPath string             `json:"access_path,omitempty"`
 	Output     []string           `json:"output,omitempty"`
 	Rows       int                `json:"rows,omitempty"`
@@ -88,7 +88,7 @@ func (r *statementSetSQL) explainExpr(
 			return nil, err
 		}
 		return &explainSQLSetNode{
-			Kind: "scan", Collection: leaf.Collection(), Output: leaf.Columns(),
+			Kind: "scan", Table: leaf.Table(), Output: leaf.Columns(),
 			AccessPath: explainAccessPath(
 				plan.where, plan.valuePaths, len(plan.joins), options,
 			),
@@ -114,7 +114,7 @@ func (r *statementSetSQL) explainExpr(
 			return nil, err
 		}
 		return &explainSQLSetNode{
-			Kind: "table", Collection: leaf.Collection(), Output: leaf.Columns(),
+			Kind: "table", Table: leaf.Table(), Output: leaf.Columns(),
 			AccessPath: explainAccessPath(
 				plan.where, plan.valuePaths, len(plan.joins), options,
 			),

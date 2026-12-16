@@ -69,7 +69,7 @@ func TestCancelFlagStopsAndRecoversEveryScanBackend(t *testing.T) {
 		[]byte(`{"id":3,"active":true}`),
 	}
 	segment := buildSegment(t, documents, storageMode{"cancel", true, true})
-	collection := &store.Collection{}
+	collection := &store.Table{}
 	for i, document := range documents {
 		if _, err := collection.Put(fmt.Sprintf("k%d", i), document); err != nil {
 			t.Fatal(err)
@@ -381,11 +381,11 @@ func TestGroupedDurableCancellationClearsSlotIndexes(t *testing.T) {
 func TestCanceledJoinSourcesReleaseBindingsAndRecover(t *testing.T) {
 	t.Run("heap database", func(t *testing.T) {
 		var database store.Database
-		outer, err := database.CreateCollection("orders", store.Options{})
+		outer, err := database.CreateTable("orders", store.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		inner, err := database.CreateCollection("customers", store.Options{})
+		inner, err := database.CreateTable("customers", store.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}

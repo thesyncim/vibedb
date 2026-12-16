@@ -35,6 +35,12 @@ func BenchmarkMemoryMutationCTE(b *testing.B) {
 	}
 	defer p.Close()
 	var cur Cursor
+	if err = p.QueryInto(ctx, nil, &cur); err != nil {
+		b.Fatal(err)
+	}
+	if err = cur.Close(); err != nil {
+		b.Fatal(err)
+	}
 	b.ReportAllocs()
 	for b.Loop() {
 		if err = p.QueryInto(ctx, nil, &cur); err != nil {
@@ -102,4 +108,61 @@ func TestMemoryMutationCTEProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	memoryViewInt(t, s, "SELECT score FROM high_scores", 23)
+}
+
+func TestMemoryPointUpdatePublication(t *testing.T) {
+	s := memoryViewSession(t)
+	ctx := t.Context()
+	p, err := s.Prepare(ctx, "UPDATE scores SET score=score+? WHERE id=? RETURNING score")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	update := func(id, amount, want int64) {
+		t.Helper()
+		var cur Cursor
+		if err := p.QueryInto(ctx, []any{amount, id}, &cur); err != nil {
+			t.Fatal(err)
+		}
+		defer cur.Close()
+		if want == 0 {
+			if cur.Next() {
+				t.Fatal("unexpected match")
+			}
+			return
+		}
+		if !cur.Next() {
+			t.Fatal("missing row")
+		}
+		if got, ok := cur.Cell(0).Int64(); !ok || got != want || cur.Next() {
+			t.Fatalf("got %d (%v), want %d", got, ok, want)
+		}
+	}
+	update(2, 1, 21)
+	update(1, 2, 12)
+	update(3, 3, 0)
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	update(1, 3, 15)
+	if err := s.Savepoint(ctx, "mark"); err != nil {
+		t.Fatal(err)
+	}
+	update(1, 4, 19)
+	if err := s.RollbackTo(ctx, "mark"); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 15)
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=1", 12)
+	if _, err := s.Exec(ctx, "UPDATE scores SET id=2 WHERE id=1"); !errors.Is(err, ErrDuplicatePrimaryKey) {
+		t.Fatal(err)
+	}
+	memoryViewExec(t, s, "UPDATE scores SET id=3 WHERE id=1")
+	update(1, 1, 0)
+	update(3, 2, 14)
+	memoryViewInt(t, s, "SELECT score FROM scores WHERE id=2", 21)
+	memoryViewInt(t, s, "SELECT count(*) FROM scores", 2)
 }

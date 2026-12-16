@@ -112,7 +112,7 @@ func TestRecursiveSQLBridgeGraphSnapshotIdentityAndOwnership(t *testing.T) {
 	var exec Exec
 	got := runRecursiveSQLGraph(
 		t, statement, &exec,
-		FromDatabase(snapshot, statement.Collection()), 0,
+		FromDatabase(snapshot, statement.Table()), 0,
 	)
 	want := recursiveStatementGraphOracle(0, edges)
 	sort.Ints(want)
@@ -296,7 +296,7 @@ func TestRecursiveSQLBridgeUnknownTermCoercion(t *testing.T) {
 	var execution Exec
 	value := "f"
 	cursor, err := statement.RunInto(
-		&execution, FromDatabase(snapshot, statement.Collection()),
+		&execution, FromDatabase(snapshot, statement.Table()),
 		[]any{&value},
 	)
 	if err != nil {
@@ -321,7 +321,7 @@ func TestRecursiveSQLBridgeCancellationBudgetAtomicityAndReuse(t *testing.T) {
 	_, snapshot := recursiveStatementDatabase(t, edges)
 	statement := prepareRecursiveSQLGraph(t)
 	defer statement.Release()
-	source := FromDatabase(snapshot, statement.Collection())
+	source := FromDatabase(snapshot, statement.Table())
 	definition := statement.cteCatalog().defs[0]
 	prepared := definition.recursiveDefinition
 	var exec Exec
@@ -499,7 +499,7 @@ func TestRecursiveSQLBridgeIndependentStatementsRaceSafe(t *testing.T) {
 			defer wait.Done()
 			var exec Exec
 			cursor, err := statement.RunInto(
-				&exec, FromDatabase(snapshot, statement.Collection()),
+				&exec, FromDatabase(snapshot, statement.Table()),
 				[]any{int64(0), true},
 			)
 			if err != nil {

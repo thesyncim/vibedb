@@ -8,18 +8,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
 func mustTxnUpdate2(t testing.TB, db *Database, aKey, aDoc, bKey, bDoc string) {
 	t.Helper()
 	if err := db.Update(func(batch *DatabaseBatch) error {
-		a, err := batch.Collection("a")
+		a, err := batch.Table("a")
 		if err != nil {
 			return err
 		}
-		b, err := batch.Collection("b")
+		b, err := batch.Table("b")
 		if err != nil {
 			return err
 		}
@@ -44,7 +44,7 @@ func reopenTxnDatabase(t testing.TB, dir string) *Database {
 
 func collectionFilename(t testing.TB, name string) string {
 	t.Helper()
-	filename, ok := collectionname.Encode(name)
+	filename, ok := tablename.Encode(name)
 	if !ok {
 		t.Fatalf("encode %q", name)
 	}
@@ -53,10 +53,10 @@ func collectionFilename(t testing.TB, name string) string {
 
 func openTransactionCatalogForTest(
 	t testing.TB, dir string, options Options, names ...string,
-) ([]*Collection, *TxnLog) {
+) ([]*Table, *TxnLog) {
 	t.Helper()
 	files := make([]*os.File, 0, len(names))
-	requests := make([]TransactionCollectionOpen, 0, len(names))
+	requests := make([]TransactionTableOpen, 0, len(names))
 	for _, name := range names {
 		file, err := os.OpenFile(
 			filepath.Join(dir, collectionFilename(t, name)), os.O_RDWR, 0,
@@ -68,18 +68,18 @@ func openTransactionCatalogForTest(
 			t.Fatal(err)
 		}
 		files = append(files, file)
-		requests = append(requests, TransactionCollectionOpen{
+		requests = append(requests, TransactionTableOpen{
 			File: file, Options: options,
 		})
 	}
-	collections, log, err := OpenCollectionsWithTransactions(
+	collections, log, err := OpenTablesWithTransactions(
 		dir, TxnLogOptions{}, requests,
 	)
 	if err != nil {
 		for _, file := range files {
 			_ = file.Close()
 		}
-		t.Fatalf("OpenCollectionsWithTransactions: %v", err)
+		t.Fatalf("OpenTablesWithTransactions: %v", err)
 	}
 	t.Cleanup(func() {
 		for _, collection := range collections {
@@ -95,11 +95,11 @@ func openTransactionCatalogForTest(
 	return collections, log
 }
 
-func TestOpenCollectionsWithTransactionsDirectoryIdentityFailsClosed(t *testing.T) {
+func TestOpenTablesWithTransactionsDirectoryIdentityFailsClosed(t *testing.T) {
 	txnDir := t.TempDir()
 	openOne := func(dir string, file *os.File) error {
-		collections, log, err := OpenCollectionsWithTransactions(
-			dir, TxnLogOptions{}, []TransactionCollectionOpen{{
+		collections, log, err := OpenTablesWithTransactions(
+			dir, TxnLogOptions{}, []TransactionTableOpen{{
 				File: file, Options: Options{},
 			}},
 		)
@@ -204,10 +204,10 @@ func TestOpenCollectionsWithTransactionsDirectoryIdentityFailsClosed(t *testing.
 	})
 }
 
-func TestOpenCollectionsWithTransactionsAbsentMarkerFindsOrphanSQLConditional(
+func TestOpenTablesWithTransactionsAbsentMarkerFindsOrphanSQLConditional(
 	t *testing.T,
 ) {
-	source, sourceFile, sourcePath := openCatalogOwnedSyncCollection(t)
+	source, sourceFile, sourcePath := openCatalogOwnedSyncTable(t)
 	prepareConditionalUnpublished(
 		t, source, conditionalMarkerID(0xd0), 1, 1,
 	)
@@ -222,7 +222,7 @@ func TestOpenCollectionsWithTransactionsAbsentMarkerFindsOrphanSQLConditional(
 	if err := os.WriteFile(orphan, journalBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	collections, log, err := OpenCollectionsWithTransactions(
+	collections, log, err := OpenTablesWithTransactions(
 		dir, TxnLogOptions{}, nil,
 	)
 	for _, collection := range collections {
@@ -269,7 +269,7 @@ func cloneDatabaseDir(t testing.TB, src string) string {
 }
 
 func prepareUnpublishedOn(
-	t *testing.T, coll *Collection, markerID [16]byte, epoch, txnID uint64, key, doc string,
+	t *testing.T, coll *Table, markerID [16]byte, epoch, txnID uint64, key, doc string,
 ) uint64 {
 	t.Helper()
 	coll.writer.Lock()
@@ -300,7 +300,7 @@ func prepareUnpublishedOn(
 func assertCommittedAB(t *testing.T, db *Database) {
 	t.Helper()
 	for _, name := range []string{"a", "b"} {
-		coll, ok := db.Collection(name)
+		coll, ok := db.Table(name)
 		if !ok {
 			t.Fatalf("missing %s", name)
 		}
@@ -311,18 +311,18 @@ func assertCommittedAB(t *testing.T, db *Database) {
 	}
 }
 
-func openTxnDBWithAB(t *testing.T) (*Database, *Collection, *Collection) {
+func openTxnDBWithAB(t *testing.T) (*Database, *Table, *Table) {
 	t.Helper()
 	db, err := OpenDatabase(t.TempDir(), DatabaseOptions{Options: txnTestOptions()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	a, err := db.CreateCollection("a", txnTestOptions())
+	a, err := db.CreateTable("a", txnTestOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := db.CreateCollection("b", txnTestOptions())
+	b, err := db.CreateTable("b", txnTestOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestDatabaseTxnReconcileCommittedRollForward(t *testing.T) {
 			const txnID = uint64(1)
 			genA := prepareMaybePublish(t, a, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`, tc.publishA)
 			genB := prepareMaybePublish(t, b, header.MarkerID, header.Epoch, txnID, "k", `{"n":1}`, tc.publishB)
-			targets := []storeio.TxnCollectionRef{
+			targets := []storeio.TxnTableRef{
 				{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 				{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 			}
@@ -386,7 +386,7 @@ func TestDatabaseTxnReconcileCommittedRollForward(t *testing.T) {
 // already covers the decision); otherwise it unwinds memory and leaves the
 // durable prepare in the journal (W3).
 func prepareMaybePublish(
-	t *testing.T, coll *Collection, markerID [16]byte, epoch, txnID uint64,
+	t *testing.T, coll *Table, markerID [16]byte, epoch, txnID uint64,
 	key, doc string, publish bool,
 ) uint64 {
 	t.Helper()
@@ -445,7 +445,7 @@ func TestDatabaseTxnReconcilePresumedAbort(t *testing.T) {
 
 	reopened := reopenTxnDatabase(t, img)
 	for _, name := range []string{"a", "b"} {
-		coll, ok := reopened.Collection(name)
+		coll, ok := reopened.Table(name)
 		if !ok {
 			t.Fatalf("missing %s", name)
 		}
@@ -463,7 +463,7 @@ func TestDatabaseTxnReconcilePresumedAbort(t *testing.T) {
 	}
 }
 
-// TestDatabaseTxnCollectionRefMissingFailClosed deletes one target under a
+// TestDatabaseTxnTableRefMissingFailClosed deletes one target under a
 // live decision and proves OpenDatabase fails; a retirement record opens clean.
 func TestDatabaseTxnTargetMissingFailClosed(t *testing.T) {
 	db, _, b := openTxnDBWithAB(t)
@@ -482,7 +482,7 @@ func TestDatabaseTxnTargetMissingFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := OpenDatabase(img, DatabaseOptions{Options: txnTestOptions()})
-	if !errors.Is(err, ErrTransactionCollectionMissing) {
+	if !errors.Is(err, ErrTransactionTableMissing) {
 		t.Fatalf("OpenDatabase err=%v want ErrTransactionParticipantMissing", err)
 	}
 
@@ -504,10 +504,10 @@ func TestDatabaseTxnTargetMissingFailClosed(t *testing.T) {
 	_ = marker.Close()
 
 	reopened := reopenTxnDatabase(t, img)
-	if _, ok := reopened.Collection("b"); ok {
-		t.Fatal("removed collection still cataloged")
+	if _, ok := reopened.Table("b"); ok {
+		t.Fatal("removed table still cataloged")
 	}
-	coll, ok := reopened.Collection("a")
+	coll, ok := reopened.Table("a")
 	if !ok {
 		t.Fatal("missing a")
 	}
@@ -517,13 +517,13 @@ func TestDatabaseTxnTargetMissingFailClosed(t *testing.T) {
 	}
 }
 
-// TestDatabaseTxnDropBarrierRetiresFirst exercises DropCollection's
+// TestDatabaseTxnDropBarrierRetiresFirst exercises DropTable's
 // checkpoint → retirement → deletion ordering via crash images.
 func TestDatabaseTxnDropBarrierRetiresFirst(t *testing.T) {
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
-	if err := db.DropCollection("b"); err != nil {
-		t.Fatalf("DropCollection: %v", err)
+	if err := db.DropTable("b"); err != nil {
+		t.Fatalf("DropTable: %v", err)
 	}
 	primaryB := filepath.Join(db.Dir(), collectionFilename(t, "b"))
 	if _, err := os.Stat(primaryB); !os.IsNotExist(err) {
@@ -532,10 +532,10 @@ func TestDatabaseTxnDropBarrierRetiresFirst(t *testing.T) {
 	dir := db.Dir()
 	_ = db.Close()
 	reopened := reopenTxnDatabase(t, dir)
-	if _, ok := reopened.Collection("b"); ok {
+	if _, ok := reopened.Table("b"); ok {
 		t.Fatal("b still cataloged after drop+reopen")
 	}
-	a, ok := reopened.Collection("a")
+	a, ok := reopened.Table("a")
 	if !ok {
 		t.Fatal("missing a")
 	}
@@ -545,7 +545,7 @@ func TestDatabaseTxnDropBarrierRetiresFirst(t *testing.T) {
 	}
 
 	// Retirement present, primary still on disk (crash between retirement sync
-	// and primary removal) — reopen + DropCollection finishes.
+	// and primary removal) — reopen + DropTable finishes.
 	db2, _, b2 := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db2, "k", `{"n":2}`, "k", `{"n":2}`)
 	storeB := b2.storeID
@@ -575,10 +575,10 @@ func TestDatabaseTxnDropBarrierRetiresFirst(t *testing.T) {
 	_ = db2.Close()
 
 	db3 := reopenTxnDatabase(t, img)
-	if err := db3.DropCollection("b"); err != nil {
+	if err := db3.DropTable("b"); err != nil {
 		t.Fatalf("finish drop: %v", err)
 	}
-	if _, ok := db3.Collection("b"); ok {
+	if _, ok := db3.Table("b"); ok {
 		t.Fatal("b remained after finished drop")
 	}
 }
@@ -616,12 +616,12 @@ func TestDatabaseTxnStandaloneOpenInDoubt(t *testing.T) {
 	}
 	defer file.Close()
 	_, err = Open(file, txnTestOptions())
-	if !errors.Is(err, ErrCollectionInDoubt) {
-		t.Fatalf("standalone Open err=%v want ErrCollectionInDoubt", err)
+	if !errors.Is(err, ErrTableInDoubt) {
+		t.Fatalf("standalone Open err=%v want ErrTableInDoubt", err)
 	}
 
 	reopened := reopenTxnDatabase(t, imgDir)
-	coll, ok := reopened.Collection("a")
+	coll, ok := reopened.Table("a")
 	if !ok {
 		t.Fatal("missing a")
 	}
@@ -665,7 +665,7 @@ func TestDatabaseTxnAbsentLogCleanOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	coll, err := db.CreateCollection("orders", txnTestOptions())
+	coll, err := db.CreateTable("orders", txnTestOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -678,14 +678,14 @@ func TestDatabaseTxnAbsentLogCleanOpen(t *testing.T) {
 	dir := db.Dir()
 	_ = db.Close()
 	if _, err := os.Stat(filepath.Join(dir, txnMarkerFilename)); !os.IsNotExist(err) {
-		t.Fatalf("txn.vtm present after single-collection history: %v", err)
+		t.Fatalf("txn.vtm present after single-table history: %v", err)
 	}
 
 	reopened := reopenTxnDatabase(t, dir)
 	if lookupDatabaseTxnLog(reopened) != nil {
 		t.Fatal("TxnLog attached on clean absent reopen")
 	}
-	got, ok := reopened.Collection("orders")
+	got, ok := reopened.Table("orders")
 	if !ok {
 		t.Fatal("missing orders")
 	}
@@ -784,7 +784,7 @@ func TestDatabaseTxnLogRemovalIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := OpenDatabase(img, DatabaseOptions{Options: txnTestOptions()})
-	if !errors.Is(err, ErrTransactionCollectionMissing) {
+	if !errors.Is(err, ErrTransactionTableMissing) {
 		t.Fatalf("OpenDatabase err=%v want ErrTransactionParticipantMissing", err)
 	}
 	if _, err := os.Stat(filepath.Join(img, txnMarkerFilename)); err != nil {
@@ -798,7 +798,7 @@ func TestDatabaseTxnMintResidueOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.CreateCollection("a", txnTestOptions()); err != nil {
+	if _, err := db.CreateTable("a", txnTestOptions()); err != nil {
 		t.Fatal(err)
 	}
 	dir := db.Dir()
@@ -870,7 +870,7 @@ func TestDatabaseTxnRecoverySecondCrash(t *testing.T) {
 	var interrupted bool
 	prev := recoveryJournalReplayBatchEntryHook
 	recoveryJournalReplayBatchEntryHook = func(
-		_ *Collection, rec storeio.RecoveryRecord, _ int,
+		_ *Table, rec storeio.RecoveryRecord, _ int,
 	) error {
 		if !interrupted && rec.Kind == storeio.RecoveryRecordKindConditionalBatch {
 			interrupted = true
@@ -897,7 +897,7 @@ func TestDatabaseTxnLogLifecycleOpenCloseReopen(t *testing.T) {
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
 	if lookupDatabaseTxnLog(db) == nil {
-		t.Fatal("expected attached TxnLog after multi-collection commit")
+		t.Fatal("expected attached TxnLog after multi-table commit")
 	}
 	dir := db.Dir()
 	if err := db.Close(); err != nil {
@@ -916,8 +916,8 @@ func TestDatabaseTxnLogLifecycleOpenCloseReopen(t *testing.T) {
 	}
 	defer reopened.Close()
 	if err := reopened.Update(func(batch *DatabaseBatch) error {
-		a, _ := batch.Collection("a")
-		b, _ := batch.Collection("b")
+		a, _ := batch.Table("a")
+		b, _ := batch.Table("b")
 		_ = a.Put([]byte("k"), []byte(`{"n":2}`))
 		_ = b.Put([]byte("k"), []byte(`{"n":2}`))
 		return nil
@@ -944,7 +944,7 @@ func TestDatabaseTxnStrayConsumptionAtOpen(t *testing.T) {
 	_ = db.Close()
 
 	reopened := reopenTxnDatabase(t, img)
-	coll, _ := reopened.Collection("a")
+	coll, _ := reopened.Table("a")
 	coll.writer.Lock()
 	holds := journalHoldsConditionalForTest(
 		t, coll, header.MarkerID, header.Epoch,
@@ -954,8 +954,8 @@ func TestDatabaseTxnStrayConsumptionAtOpen(t *testing.T) {
 		t.Fatal("stray conditional survived open fold")
 	}
 	if err := reopened.Update(func(batch *DatabaseBatch) error {
-		a, _ := batch.Collection("a")
-		b, _ := batch.Collection("b")
+		a, _ := batch.Table("a")
+		b, _ := batch.Table("b")
 		_ = a.Put([]byte("k"), []byte(`{"n":2}`))
 		_ = b.Put([]byte("k"), []byte(`{"n":2}`))
 		return nil
@@ -964,9 +964,9 @@ func TestDatabaseTxnStrayConsumptionAtOpen(t *testing.T) {
 	}
 }
 
-// TestOpenCollectionsWithTransactions exercises the caller-owned catalog
-// recovery entry point over the complete collection set.
-func TestOpenCollectionsWithTransactions(t *testing.T) {
+// TestOpenTablesWithTransactions exercises the caller-owned catalog
+// recovery entry point over the complete table set.
+func TestOpenTablesWithTransactions(t *testing.T) {
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
 	img := cloneDatabaseDir(t, db.Dir())

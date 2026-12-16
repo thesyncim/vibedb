@@ -1594,7 +1594,7 @@ func (v *CompactPrimaryStripeView) rowShape(row int) int {
 		return -1
 	}
 	// A shape-identical stripe has the canonical zero-bit shape code. It is the
-	// overwhelmingly common layout for table- and log-like collections, and it
+	// overwhelmingly common layout for table- and log-like tables, and it
 	// does not need to enter the general bit reservoir just to recover zero.
 	if v.shapeCount == 1 && len(v.overflow) == 0 {
 		return 0
@@ -1681,7 +1681,7 @@ func (v *CompactPrimaryStripeView) Header() CommonPrimaryLeafHeader {
 	return v.header
 }
 
-// SummaryCount is the collection-catalog ordered min/max entry count carried
+// SummaryCount is the table-catalog ordered min/max entry count carried
 // by this stripe.
 func (v *CompactPrimaryStripeView) SummaryCount() int {
 	if v == nil {

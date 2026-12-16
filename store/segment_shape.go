@@ -289,7 +289,7 @@ func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeT
 		return index, ShapeTapeRef{}
 	}
 	// Raw scratch Segments carry no cache until their first conforming
-	// document; collection chunks arrive with one from initChunkSegment.
+	// document; table chunks arrive with one from initChunkSegment.
 	shape, ok := s.ensureShapeCache().Resolve(nodeFromEntries(index.Src, entries))
 	if !ok {
 		// Non-flat, too wide, or a layout the sighting gate has not yet
@@ -321,7 +321,7 @@ func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeT
 		ref.Narrow = true
 		ref.off = s.appendNarrowShapeValues(entries, count)
 		// No stored entry is needed at the narrow width. A nil slice also
-		// releases the temporary classic entry arena when a collection carries this
+		// releases the temporary classic entry arena when a table carries this
 		// document into a later immutable chunk version; a zero-capacity slice
 		// could otherwise keep that whole build buffer live through its data
 		// pointer.

@@ -78,7 +78,7 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	create := func(name string, options durable.Options) *durable.Collection {
+	create := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -93,17 +93,17 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		t.Cleanup(func() { _ = collection.Close(); _ = file.Close() })
 		return collection
 	}
-	userCollection := create("child-user", durable.Options{
+	userTable := create("child-user", durable.Options{
 		MaxDocumentBytes: 4096, MaxBatchDocuments: 4, MaxBatchBytes: 32 << 10,
 	})
-	systemCollection := create("child-system", durable.Options{OpaqueValues: true})
-	captureCollection := create(replicatedstate.TransitionCaptureCollectionName, durable.Options{
+	systemTable := create("child-system", durable.Options{OpaqueValues: true})
+	captureTable := create(replicatedstate.TransitionCaptureTableName, durable.Options{
 		OpaqueValues: true, MaxKeyBytes: 8,
 		MaxDocumentBytes:  replicatedstate.MaxTransitionCaptureRecordBytes,
 		MaxBatchDocuments: 1,
 		MaxBatchBytes:     replicatedstate.MaxTransitionCaptureRecordBytes + 8,
 	})
-	stage, err := NewChildStage(partitioner, set.Children[1], userCollection, nil)
+	stage, err := NewChildStage(partitioner, set.Children[1], userTable, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,12 +182,12 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	}
 
 	targetOf := func(
-		collection *durable.Collection,
+		collection *durable.Table,
 		validation replicatedstate.ValidationProfile,
-	) replicatedstate.CollectionTarget {
-		target := replicatedstate.CollectionTarget{
-			Collection: collection, Validation: validation,
-			Limits: replicatedstate.CollectionLimits{
+	) replicatedstate.TableTarget {
+		target := replicatedstate.TableTarget{
+			Table: collection, Validation: validation,
+			Limits: replicatedstate.TableLimits{
 				MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(), MaxBatchBytes: collection.MaxBatchBytes(),
 			},
@@ -200,8 +200,8 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		}
 		return target
 	}
-	user := targetOf(userCollection, replicatedstate.ValidationDeterministicMutation)
-	system := targetOf(systemCollection, replicatedstate.ValidationOpaqueBinary)
+	user := targetOf(userTable, replicatedstate.ValidationDeterministicMutation)
+	system := targetOf(systemTable, replicatedstate.ValidationOpaqueBinary)
 	txnLog, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -237,19 +237,19 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	}
 	target := ChildActivationTarget{
 		Binding: binding, StaticBootstrap: bootstrap, System: system,
-		User:   replicatedstate.UserCollection{Name: "docs", Target: user},
+		User:   replicatedstate.UserTable{Name: "docs", Target: user},
 		TxnLog: txnLog,
 		MachineOptions: replicatedstate.Options{
 			TxnLimits: durable.TxnLimits{
-				MaxCollections: 3,
-				MaxDocuments:   maxDocuments,
-				MaxBytes:       512 << 20,
+				MaxTables:    3,
+				MaxDocuments: maxDocuments,
+				MaxBytes:     512 << 20,
 			},
 			MaxSessions: 128,
 			RetryWindow: sourceCaptureRetryWindow,
 			TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-				Name:       replicatedstate.TransitionCaptureCollectionName,
-				Collection: captureCollection,
+				Name:  replicatedstate.TransitionCaptureTableName,
+				Table: captureTable,
 			},
 		},
 	}
@@ -264,39 +264,39 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		t.Fatalf("activation coordinate check allocations = %v, want 0", allocs)
 	}
 	afterSeal := documentForChild(t, partitioner, 1)
-	if _, err := userCollection.Put([]byte("valid-after-seal"), afterSeal); err != nil {
+	if _, err := userTable.Put([]byte("valid-after-seal"), afterSeal); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := stage.InitializeReplicatedChild(
 		certificate, target,
-	); !errors.Is(err, ErrChildStage) || systemCollection.Len() != 0 {
-		t.Fatalf("post-seal insert activation err=%v systemRows=%d", err, systemCollection.Len())
+	); !errors.Is(err, ErrChildStage) || systemTable.Len() != 0 {
+		t.Fatalf("post-seal insert activation err=%v systemRows=%d", err, systemTable.Len())
 	}
-	if deleted, err := userCollection.Delete([]byte("valid-after-seal")); err != nil || !deleted {
+	if deleted, err := userTable.Delete([]byte("valid-after-seal")); err != nil || !deleted {
 		t.Fatalf("restore post-seal insert deleted=%v err=%v", deleted, err)
 	}
 	replacement := append([]byte(nil), right[:len(right)-1]...)
 	replacement = append(replacement, []byte(`,"payload":"changed"}`)...)
-	if created, err := userCollection.Put([]byte("right"), replacement); err != nil || created {
+	if created, err := userTable.Put([]byte("right"), replacement); err != nil || created {
 		t.Fatalf("post-seal replacement created=%v err=%v", created, err)
 	}
 	if _, _, _, err := stage.InitializeReplicatedChild(
 		certificate, target,
-	); !errors.Is(err, ErrChildStage) || systemCollection.Len() != 0 {
-		t.Fatalf("post-seal replacement activation err=%v systemRows=%d", err, systemCollection.Len())
+	); !errors.Is(err, ErrChildStage) || systemTable.Len() != 0 {
+		t.Fatalf("post-seal replacement activation err=%v systemRows=%d", err, systemTable.Len())
 	}
-	if created, err := userCollection.Put([]byte("right"), right); err != nil || created {
+	if created, err := userTable.Put([]byte("right"), right); err != nil || created {
 		t.Fatalf("restore post-seal replacement created=%v err=%v", created, err)
 	}
 	// Exact-generation fencing intentionally remains poisoned after a bytewise
 	// restore. Crash recovery performs the one cold O(rows) audit and remints a
 	// durable image identity; activation itself must not scan.
-	beforeReopenScans := userCollection.Stats().SnapshotFullScanCalls
-	stage, err = NewChildStage(partitioner, set.Children[1], userCollection, persisted)
+	beforeReopenScans := userTable.Stats().SnapshotFullScanCalls
+	stage, err = NewChildStage(partitioner, set.Children[1], userTable, persisted)
 	if err != nil {
 		t.Fatalf("reopen sealed stage: %v", err)
 	}
-	afterReopenScans := userCollection.Stats().SnapshotFullScanCalls
+	afterReopenScans := userTable.Stats().SnapshotFullScanCalls
 	if afterReopenScans != beforeReopenScans+1 {
 		t.Fatalf("reopen scans=%d, want exactly one", afterReopenScans-beforeReopenScans)
 	}
@@ -304,10 +304,10 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	wrong.Binding.AllocationGeneration++
 	if _, _, _, err := stage.InitializeReplicatedChild(
 		certificate, wrong,
-	); !errors.Is(err, ErrChildStage) || systemCollection.Len() != 0 {
-		t.Fatalf("wrong target err=%v systemRows=%d", err, systemCollection.Len())
+	); !errors.Is(err, ErrChildStage) || systemTable.Len() != 0 {
+		t.Fatalf("wrong target err=%v systemRows=%d", err, systemTable.Len())
 	}
-	beforeActivationScans := userCollection.Stats().SnapshotFullScanCalls
+	beforeActivationScans := userTable.Stats().SnapshotFullScanCalls
 	machine, base, manifest, err := stage.InitializeReplicatedChild(certificate, target)
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		retryManifest.Digest != manifest.Digest || !proto.Equal(base, retryBase) {
 		t.Fatalf("retry manifest=%x baseEqual=%v err=%v", retryManifest.Digest, proto.Equal(base, retryBase), err)
 	}
-	if scans := userCollection.Stats().SnapshotFullScanCalls - beforeActivationScans; scans != 0 {
+	if scans := userTable.Stats().SnapshotFullScanCalls - beforeActivationScans; scans != 0 {
 		t.Fatalf("activation scanned child image %d times", scans)
 	}
 	opened, err := replicatedstate.OpenSnapshotBase(base)
@@ -325,7 +325,7 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		manifest.CaptureRows != 0 || manifest.CaptureImageDigest == ([sha256.Size]byte{}) {
 		t.Fatalf("base state=%+v rows=%d err=%v", opened.Manifest.State, manifest.UserRows, err)
 	}
-	before, found, err := userCollection.AppendRaw(nil, []byte("right"))
+	before, found, err := userTable.AppendRaw(nil, []byte("right"))
 	if err != nil || !found || !bytes.Equal(before, right) {
 		t.Fatalf("staged row=%q found=%v err=%v", before, found, err)
 	}
@@ -340,16 +340,16 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	if machine.CommitClock() != cutClock {
 		t.Fatalf("installed child clock = %v, want %v", machine.CommitClock(), cutClock)
 	}
-	beforeMachineReopenScans := userCollection.Stats().SnapshotFullScanCalls
+	beforeMachineReopenScans := userTable.Stats().SnapshotFullScanCalls
 	reopened, err := replicatedstate.Open(
 		binding, bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user},
+		replicatedstate.UserTable{Name: "docs", Target: user},
 		txnLog, target.MachineOptions,
 	)
 	if err != nil || reopened.Published().DataChainDigest != machine.Published().DataChainDigest {
 		t.Fatalf("reopen activated child publication=%+v err=%v", reopened, err)
 	}
-	if scans := userCollection.Stats().SnapshotFullScanCalls - beforeMachineReopenScans; scans != 1 {
+	if scans := userTable.Stats().SnapshotFullScanCalls - beforeMachineReopenScans; scans != 1 {
 		t.Fatalf("activated child reopen scans=%d, want one validation pass", scans)
 	}
 	if reopened.CommitClock() != cutClock {
@@ -389,13 +389,13 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		t.Fatalf("post-split write clock = %v, want after cut %v and pre-split write %v",
 			postSplitWrite, cutClock, preSplitWrite)
 	}
-	if after, found, err := userCollection.AppendRaw(nil, []byte("right")); err != nil || !found ||
+	if after, found, err := userTable.AppendRaw(nil, []byte("right")); err != nil || !found ||
 		!bytes.Equal(after, postSplit) {
 		t.Fatalf("post-split row=%q found=%v err=%v", after, found, err)
 	}
 	restarted, err := replicatedstate.Open(
 		binding, bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user},
+		replicatedstate.UserTable{Name: "docs", Target: user},
 		txnLog, target.MachineOptions,
 	)
 	if err != nil || restarted.CommitClock() != postSplitWrite {

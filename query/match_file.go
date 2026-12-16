@@ -28,7 +28,7 @@ import (
 // Parsing runs against the build's index — wildcard and fuzzy expansions
 // pin to the dictionary being scanned — and the build itself stays on the
 // slot for index-pruned candidate masks. Snapshots for plans without ==>
-// nodes are never touched, so a nil inner snapshot (a cataloged collection
+// nodes are never touched, so a nil inner snapshot (a cataloged table
 // with no backing file) only errors when its plan actually declares full
 // text.
 func bindFilePredMatches(
@@ -50,7 +50,7 @@ func bindFilePredMatches(
 		path := owner.valuePaths[pd.col].indexPath()
 		if snapshot == nil {
 			return fmt.Errorf(
-				"query: ==> over %s names a collection with no durable snapshot to parse against",
+				"query: ==> over %s names a table with no durable snapshot to parse against",
 				path,
 			)
 		}
@@ -122,10 +122,10 @@ func bindFilePlanMatches(
 		return err
 	}
 	for i := range p.joins {
-		inner, ok := catalog.Collection(p.joins[i].collection)
+		inner, ok := catalog.Table(p.joins[i].collection)
 		if !ok {
 			return fmt.Errorf(
-				"query: join: collection %q is not in the database snapshot",
+				"query: join: table %q is not in the database snapshot",
 				p.joins[i].collection,
 			)
 		}
@@ -136,10 +136,10 @@ func bindFilePlanMatches(
 		}
 	}
 	for i := range p.marks {
-		inner, ok := catalog.Collection(p.marks[i].collection)
+		inner, ok := catalog.Table(p.marks[i].collection)
 		if !ok {
 			return fmt.Errorf(
-				"query: correlated subquery: collection %q is not in the database snapshot",
+				"query: correlated subquery: table %q is not in the database snapshot",
 				p.marks[i].collection,
 			)
 		}
@@ -153,7 +153,7 @@ func bindFilePlanMatches(
 }
 
 // fileTinResolver resolves the generation-pinned tin build for one durable
-// snapshot. A nil snapshot — a cataloged collection with no backing file —
+// snapshot. A nil snapshot — a cataloged table with no backing file —
 // has no generation to parse against, so any ==> over it is a statement
 // error, never a silent non-match.
 func fileTinResolver(
@@ -162,7 +162,7 @@ func fileTinResolver(
 	return func(path string) (*durable.TinBuild, error) {
 		if snapshot == nil {
 			return nil, fmt.Errorf(
-				"query: ==> over %s names a collection with no durable snapshot to parse against",
+				"query: ==> over %s names a table with no durable snapshot to parse against",
 				path,
 			)
 		}

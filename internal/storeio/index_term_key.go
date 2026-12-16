@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	// IndexTermMaxComponents matches the collection's bounded compound-index
+	// IndexTermMaxComponents matches the table's bounded compound-index
 	// width. Keeping the bound here lets storage reject an untrusted tuple
 	// without importing the owning store package and creating a package cycle.
 	IndexTermMaxComponents = 4

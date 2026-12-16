@@ -14,9 +14,9 @@ import (
 )
 
 // ErrIndexBuildInProgress reports a second online index declaration against a
-// collection that is already reconciling and publishing another one.
+// table that is already reconciling and publishing another one.
 var ErrIndexBuildInProgress = errors.New(
-	"vibedb: durable collection index build is already in progress",
+	"vibedb: durable table index build is already in progress",
 )
 
 type onlineIndexBucket struct {
@@ -104,17 +104,17 @@ type onlineIndexBuild struct {
 const onlineIndexRouteCheckBudget = 64
 
 // CreateIndex builds and atomically publishes an exact index over a live
-// collection. Reads and writes continue during the scan. The builder repeatedly
+// table. Reads and writes continue during the scan. The builder repeatedly
 // reconciles one primary leaf per bounded writer hold and retains leaves whose
 // immutable references remain current. Publication proceeds only while the
 // writer observes the same leaf vector, so no mutation-side change log or
-// steady-state branch is required. The collection's fixed transaction and
+// steady-state branch is required. The table's fixed transaction and
 // resident arenas must already admit maintenance of the additional physical
 // index; a deliberately tight configuration fails with
 // ErrPrimaryCutoverUnsupported instead of growing steady-state resources. A
 // definition with Unique set receives the same build validation and durable
 // mutation enforcement as CreateUniqueIndex.
-func (c *Collection) CreateIndex(
+func (c *Table) CreateIndex(
 	definition store.IndexDefinition,
 ) (store.IndexInfo, error) {
 	return c.createIndexContext(
@@ -124,7 +124,7 @@ func (c *Collection) CreateIndex(
 
 // CreateIndexContext is CreateIndex with cancellation between bounded leaf
 // visits and before the atomic publication transaction.
-func (c *Collection) CreateIndexContext(
+func (c *Table) CreateIndexContext(
 	ctx context.Context,
 	definition store.IndexDefinition,
 ) (store.IndexInfo, error) {
@@ -135,7 +135,7 @@ func (c *Collection) CreateIndexContext(
 // every existing non-NULL canonical term belongs to at most one live row. A
 // compound term containing NULL is exempt, matching SQL unique-constraint
 // semantics. The published durable alias is enforced on later writes.
-func (c *Collection) CreateUniqueIndex(
+func (c *Table) CreateUniqueIndex(
 	definition store.IndexDefinition,
 ) (store.IndexInfo, error) {
 	definition.Unique = true
@@ -146,7 +146,7 @@ func (c *Collection) CreateUniqueIndex(
 // bounded leaf visits and before the atomic publication transaction. Once
 // published, the durable unique alias is enforced on later point, batch, bulk,
 // and recovery writes.
-func (c *Collection) CreateUniqueIndexContext(
+func (c *Table) CreateUniqueIndexContext(
 	ctx context.Context,
 	definition store.IndexDefinition,
 ) (store.IndexInfo, error) {
@@ -154,7 +154,7 @@ func (c *Collection) CreateUniqueIndexContext(
 	return c.createIndexContext(ctx, definition, true)
 }
 
-func (c *Collection) createIndexContext(
+func (c *Table) createIndexContext(
 	ctx context.Context,
 	definition store.IndexDefinition,
 	unique bool,
@@ -422,7 +422,7 @@ func (c *Collection) createIndexContext(
 // physical index: publication is always the alias-only lane. The build slot
 // still serializes concurrent DDL, and generation publication still fences
 // readers, so a concurrent query never observes a half-declared index.
-func (c *Collection) createTinIndexContext(
+func (c *Table) createTinIndexContext(
 	ctx context.Context,
 	definition store.IndexDefinition,
 ) (store.IndexInfo, error) {
@@ -472,7 +472,7 @@ func (c *Collection) createTinIndexContext(
 	}
 	// Tin masks address the same 256-slot leaf geometry exact postings do,
 	// so declaring tin repartitions scan-oriented stripes first, exactly
-	// like the exact online build below. Without it a tin-only collection
+	// like the exact online build below. Without it a tin-only table
 	// keeps arbitrarily wide leaves its probes could never address, and
 	// every query would decline to the full scan.
 	if err := c.repartitionPrimaryForExactIndexLocked(ctx); err != nil {
@@ -500,7 +500,7 @@ func (c *Collection) createTinIndexContext(
 	}
 	// The published catalog is one catalog-only transaction: it fits below
 	// the exact-build ceiling by construction, but the arena guards still
-	// apply — a collection that cannot admit its own catalog cannot grow one.
+	// apply — a table that cannot admit its own catalog cannot grow one.
 	if candidate.singleDocumentTransactionPages > c.options.maxTransactionPages {
 		c.writer.Unlock()
 		return store.IndexInfo{}, fmt.Errorf(
@@ -548,7 +548,7 @@ func tinDeclaredIndexInfo(definition store.IndexDefinition) store.IndexInfo {
 // does at most onlineIndexRouteCheckBudget leaf checks and one structural split.
 // Any concurrent router publication invalidates the scan cursor. No mutation
 // hook or steady-state capture is needed to validate the final leaf vector.
-func (c *Collection) repartitionPrimaryForExactIndexLocked(ctx context.Context) error {
+func (c *Table) repartitionPrimaryForExactIndexLocked(ctx context.Context) error {
 	var verifiedRouter *storeio.ResidentPrimaryRouter
 	var verifiedGeneration uint64
 	rank := 0
@@ -621,7 +621,7 @@ func (c *Collection) repartitionPrimaryForExactIndexLocked(ctx context.Context) 
 	}
 }
 
-func (c *Collection) recycleUnpublishedOnlineEpochLocked(
+func (c *Table) recycleUnpublishedOnlineEpochLocked(
 	epoch *primaryExactEpoch,
 ) {
 	c.returnPrimaryExactEpochLocked(epoch)
@@ -660,7 +660,7 @@ func exactIndexSpecsEqual(a, b *store.ExactIndex) bool {
 }
 
 func (b *onlineIndexBuild) reconcileOneLocked(
-	c *Collection,
+	c *Table,
 ) (bool, error) {
 	if c.closed {
 		return false, ErrClosed
@@ -717,7 +717,7 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 }
 
 func (b *onlineIndexBuild) scanBucket(
-	c *Collection,
+	c *Table,
 	state *fileStoreState,
 	router *storeio.ResidentPrimaryRouter,
 	route storeio.ResidentPrimaryRoute,
@@ -932,7 +932,7 @@ func appendOnlineIndexDocumentTerm(
 }
 
 func (b *onlineIndexBuild) prepareResident(
-	c *Collection,
+	c *Table,
 	currentIndexes []*store.ExactIndex,
 	currentEpoch *primaryExactEpoch,
 	candidate normalizedFileStoreOptions,
@@ -1030,7 +1030,7 @@ func (b *onlineIndexBuild) prepareResident(
 // into the canonical codec input. It deliberately avoids constructing a second
 // complete term->tile map: temporary space is the sorted string headers, the
 // merge heap (one entry per leaf), and the final cutter input.
-func (c *Collection) buildOnlineIndexTerms(
+func (c *Table) buildOnlineIndexTerms(
 	buckets map[storeio.BucketID]onlineIndexBucket,
 	hasLive func(tileID uint32) bool,
 ) ([]storeio.IndexTermLeafTerm, error) {
@@ -1256,7 +1256,7 @@ func (b *onlineIndexBuild) validateUnique() error {
 // encodeOnlineIndexBuckets preserves the single-leaf oracle used by focused
 // merge tests. Production online index creation sends the same ordered terms
 // through the shared deterministic cutter.
-func (c *Collection) encodeOnlineIndexBuckets(
+func (c *Table) encodeOnlineIndexBuckets(
 	buckets map[storeio.BucketID]onlineIndexBucket,
 	liveLookup storeio.IndexTermLeafLiveLookup,
 ) ([]byte, error) {
@@ -1270,7 +1270,7 @@ func (c *Collection) encodeOnlineIndexBuckets(
 }
 
 func (b *onlineIndexBuild) matches(
-	c *Collection, router *storeio.ResidentPrimaryRouter,
+	c *Table, router *storeio.ResidentPrimaryRouter,
 ) bool {
 	if router == nil || router.Len() != len(b.buckets) {
 		return false
@@ -1297,7 +1297,7 @@ func (b *onlineIndexBuild) matches(
 // walk, plus pointer identity, prove that the vector did not change. The final
 // publication rechecks both under the writer.
 func (b *onlineIndexBuild) matchesStable(
-	c *Collection,
+	c *Table,
 	router *storeio.ResidentPrimaryRouter,
 ) (uint64, bool) {
 	if router == nil {
@@ -1311,7 +1311,7 @@ func (b *onlineIndexBuild) matchesStable(
 	return after, before == after && c.primaryRouter.Load() == router
 }
 
-func (c *Collection) publishOnlineIndexLocked(
+func (c *Table) publishOnlineIndexLocked(
 	candidate normalizedFileStoreOptions,
 	prepared *primaryExactPrepared,
 	targetID uint32,
@@ -1455,7 +1455,7 @@ catalogAddsName:
 
 	if prepared != nil {
 		if c.primaryEpoch == nil && c.primaryEpochRetired == nil {
-			// Match Open's warm epoch lifecycle shape for a collection whose
+			// Match Open's warm epoch lifecycle shape for a table whose
 			// first physical index is appearing now.
 			c.primaryEpochRetired = make(
 				[]retiredPrimaryExactEpoch, 0, 8,
@@ -1563,8 +1563,8 @@ catalogAddsName:
 // physical index receives cutter-produced leaves and a catalog, and aliases
 // reuse the complete old root. This makes index creation write amplification
 // proportional to the new index, independent of how many indexes the
-// collection already has.
-func (c *Collection) stageOnlineExactRootLocked(
+// table already has.
+func (c *Table) stageOnlineExactRootLocked(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
 	generation uint64,
@@ -1667,7 +1667,7 @@ func (c *Collection) stageOnlineExactRootLocked(
 	return rootPage.Ref(), nil
 }
 
-func (c *Collection) stageOnlineCatalogLocked(
+func (c *Table) stageOnlineCatalogLocked(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
 	generation uint64,
@@ -1745,6 +1745,6 @@ func (c *Collection) stageOnlineCatalogLocked(
 // The build guard is deliberately absent from every mutation path. It is used
 // only to serialize DDL; optimistic leaf-reference reconciliation is what makes
 // ordinary reads and writes pay exactly zero for an online build.
-func (c *Collection) onlineIndexBuilding() bool {
+func (c *Table) onlineIndexBuilding() bool {
 	return c != nil && c.onlineIndexBuild.Load()
 }

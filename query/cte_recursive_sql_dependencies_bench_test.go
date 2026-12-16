@@ -14,7 +14,7 @@ func BenchmarkRecursiveSQLBridgeDependencyWarmedExecution(b *testing.B) {
 	execution.Options = ExecOptions{
 		IntermediateBytes: -1, ResultRows: -1, ResultBytes: -1,
 	}
-	source := FromDatabase(snapshot, statement.Collection())
+	source := FromDatabase(snapshot, statement.Table())
 	args := []any{int64(0), true, int64(2), true, int64(5)}
 	run := func() {
 		cursor, runErr := statement.RunInto(&execution, source, args)

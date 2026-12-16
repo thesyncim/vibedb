@@ -100,14 +100,14 @@ func (g *recursiveStatementGraph) release() {
 func recursiveStatementDatabase(
 	tb testing.TB,
 	edges [][2]int,
-) (*store.Collection, store.DatabaseSnapshot) {
+) (*store.Table, store.DatabaseSnapshot) {
 	tb.Helper()
 	var database store.Database
-	seeds, err := database.CreateCollection("seeds", store.Options{})
+	seeds, err := database.CreateTable("seeds", store.Options{})
 	if err != nil {
 		tb.Fatal(err)
 	}
-	edgeCollection, err := database.CreateCollection("edges", store.Options{})
+	edgeTable, err := database.CreateTable("edges", store.Options{})
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -122,11 +122,11 @@ func recursiveStatementDatabase(
 			`{"src":%d,"dst":%d,"enabled":true}`,
 			edge[0], edge[1],
 		))
-		if _, err := edgeCollection.Put(strconv.Itoa(ordinal), document); err != nil {
+		if _, err := edgeTable.Put(strconv.Itoa(ordinal), document); err != nil {
 			tb.Fatal(err)
 		}
 	}
-	return edgeCollection, database.Snapshot()
+	return edgeTable, database.Snapshot()
 }
 
 func executeRecursiveStatementGraph(

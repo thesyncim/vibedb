@@ -149,7 +149,7 @@ func TestDatabaseSQLFromlessScalarExecutesReachablePhysicalSubquery(t *testing.T
 			want: "1",
 		},
 		{
-			name: "same collection nested",
+			name: "same table nested",
 			source: `SELECT id FROM predicate_docs WHERE EXISTS (` +
 				`SELECT 1 WHERE EXISTS (` +
 				`SELECT id FROM predicate_docs WHERE id = 'present'))`,

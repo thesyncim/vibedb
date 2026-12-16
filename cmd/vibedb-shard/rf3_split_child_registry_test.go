@@ -48,7 +48,7 @@ func TestRF3SplitChildRegistryDerivesInjectivePathsWithoutProvisioningOperations
 }
 
 func TestRF3SplitChildTemplateMatchesExactRetainedApply(t *testing.T) {
-	limits := durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}
+	limits := durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}
 	ledgerStart, ledgerEnd, ledgerIdentity := [32]byte{0x20}, [32]byte{0x90}, [32]byte{0x5a}
 	registry := rf3ManifestSplitChildRegistry{Table: "docs", Apply: rf3ManifestSplitChildApply{
 		MaxSessions: 32, RetryWindow: 8, TxnLimits: limits, ShardKeys: []string{"id"},

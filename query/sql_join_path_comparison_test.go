@@ -18,7 +18,7 @@ func legacySQLJoinDatabase(
 ) *store.Database {
 	t.Helper()
 	db := new(store.Database)
-	left, err := db.CreateCollection("left_docs", store.Options{})
+	left, err := db.CreateTable("left_docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func legacySQLJoinDatabase(
 			t.Fatalf("BackfillIndex(left-k) = (%+v, %v)", info, err)
 		}
 	}
-	right, err := db.CreateCollection("right_docs", store.Options{})
+	right, err := db.CreateTable("right_docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

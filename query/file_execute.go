@@ -34,7 +34,7 @@ import (
 //
 // For durable sources MemoryBytes is deliberately a batch/merge target, not a
 // total resident-capacity ceiling: fixed worker/ring minima and one document
-// bounded by the collection's MaxDocumentBytes schema may exceed it. Optional
+// bounded by the table's MaxDocumentBytes schema may exceed it. Optional
 // index planning, join membership, and containment tapes are data-dependent
 // additions and still use fail-closed admission. MemoryBytes is separate from
 // the returned Result; ResultRows and ResultBytes independently bound
@@ -173,7 +173,7 @@ type ExecOptions struct {
 	GrowWorkBudgetOnIndexDecline bool
 
 	// TableStats is an optional immutable statistics handle for the scanned
-	// collection (from planner.StatisticsCatalog.Table). When present, the
+	// table (from planner.StatisticsCatalog.Table). When present, the
 	// candidate-index planner combines column distinct counts, MCV frequencies,
 	// and histograms with structural index metadata to order multi-index probes;
 	// the zero value falls back cleanly to structural selectivity heuristics.
@@ -586,7 +586,7 @@ type ExecStats struct {
 	JoinLookups     int
 	// JoinKeys is the total number of distinct inner join-key values collected
 	// by the membership-bound clauses, after deduplication. JoinProbes is the
-	// number of inner-collection lookups the lookup-bound clauses performed —
+	// number of inner-table lookups the lookup-bound clauses performed —
 	// after any prefilter, so it is the probes that actually ran rather than
 	// the outer rows that reached the join.
 	JoinKeys   uint64
@@ -692,7 +692,7 @@ func normalizeFileOptions(opts ExecOptions) (normalizedFileOptions, error) {
 // runFileInto executes p over a page-backed snapshot in parallel batches under
 // e.Options and into e's Result, Workspace, and durable planning storage.
 // catalog is the database cut the driving snapshot came from, empty when the
-// Source named a single file; a join clause resolves its inner collection out
+// Source named a single file; a join clause resolves its inner table out
 // of it. Ordered projections and grouped reductions spill sorted runs once
 // their merge frontier reaches MemoryBytes after any admitted index-planning
 // capacity is debited; spill merges open at most 32 files at a time. Repeated
@@ -1081,7 +1081,7 @@ func (p *plan) runFileSnapshotBatched(
 	// Workspaces across executions by design, so an Exec reused for an unjoined
 	// query after a joined one would otherwise leave every parked evaluator
 	// still aliasing the previous execution's collected sets and Bloom filters,
-	// pinning the inner collection they were read from for the Exec's lifetime.
+	// pinning the inner table they were read from for the Exec's lifetime.
 	var binds []joinBinding
 	if len(p.joins) != 0 {
 		binds = e.Workspace.joins
@@ -2583,11 +2583,11 @@ var (
 )
 
 const (
-	spillScalarKindMask  byte = 0x0f
-	spillScalarBoolTrue  byte = 0x10
-	spillScalarIsInt     byte = 0x20
-	spillScalarRawIsNum  byte = 0x40
-	spillScalarHasRaw    byte = 0x80
+	spillScalarKindMask       byte = 0x0f
+	spillScalarBoolTrue       byte = 0x10
+	spillScalarIsInt          byte = 0x20
+	spillScalarRawIsNum       byte = 0x40
+	spillScalarHasRaw         byte = 0x80
 	spillAggModeNone          byte = 0
 	spillAggModeInline        byte = 1
 	spillAggModeNumber        byte = 2

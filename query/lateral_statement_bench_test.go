@@ -9,7 +9,7 @@ func BenchmarkSQLLateralPreparedApply(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {
@@ -31,7 +31,7 @@ func BenchmarkSQLLateralProjectedGatePreparedApply(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {
@@ -53,7 +53,7 @@ func BenchmarkSQLLateralAllCorrelatedPreparedApply(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {
@@ -79,7 +79,7 @@ func BenchmarkSQLLateralGroupedAggregatePreparedApply(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	threshold := Number("1")
@@ -103,7 +103,7 @@ func BenchmarkSQLLateralInheritedPreparedApply(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {

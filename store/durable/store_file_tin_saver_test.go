@@ -13,9 +13,9 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// waitTinSidecarSaverIdle blocks until the collection's saver goroutine has
+// waitTinSidecarSaverIdle blocks until the table's saver goroutine has
 // exited. It never polls: the saver broadcasts idle under its mutex.
-func waitTinSidecarSaverIdle(c *Collection) {
+func waitTinSidecarSaverIdle(c *Table) {
 	s := &c.tinSaver
 	s.mu.Lock()
 	for s.running {
@@ -79,7 +79,7 @@ func setTinSidecarSaveHook(t *testing.T, hook func(tinSidecarSaveStage)) {
 	t.Cleanup(func() { tinSidecarSaveHook = nil })
 }
 
-func openTinTestDatabase(t *testing.T, dir string, mode DurabilityMode) (*Database, *Collection) {
+func openTinTestDatabase(t *testing.T, dir string, mode DurabilityMode) (*Database, *Table) {
 	t.Helper()
 	options := testDatabaseOptions()
 	options.Durability = mode
@@ -87,13 +87,13 @@ func openTinTestDatabase(t *testing.T, dir string, mode DurabilityMode) (*Databa
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, ok := db.Collection("docs"); ok {
+	if c, ok := db.Table("docs"); ok {
 		return db, c
 	}
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	c, err := db.CreateCollection("docs", options)
+	c, err := db.CreateTable("docs", options)
 	if err != nil {
 		_ = db.Close()
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func openTinTestDatabase(t *testing.T, dir string, mode DurabilityMode) (*Databa
 }
 
 // tinSearchKeys returns the sorted keys TinSearch reports for query.
-func tinSearchKeys(t *testing.T, c *Collection, query string) []string {
+func tinSearchKeys(t *testing.T, c *Table, query string) []string {
 	t.Helper()
 	snap, err := c.Snapshot()
 	if err != nil {
@@ -123,7 +123,7 @@ func tinSearchKeys(t *testing.T, c *Collection, query string) []string {
 
 // freshTinSearchKeys answers query from a fresh full scan of the current
 // generation, bypassing every cached and persisted build.
-func freshTinSearchKeys(t *testing.T, c *Collection, query string) []string {
+func freshTinSearchKeys(t *testing.T, c *Table, query string) []string {
 	t.Helper()
 	snap, err := c.Snapshot()
 	if err != nil {
@@ -151,7 +151,7 @@ func freshTinSearchKeys(t *testing.T, c *Collection, query string) []string {
 	return keys
 }
 
-func assertTinMatchesFresh(t *testing.T, c *Collection, label string, queries ...string) {
+func assertTinMatchesFresh(t *testing.T, c *Table, label string, queries ...string) {
 	t.Helper()
 	for _, q := range queries {
 		got, want := tinSearchKeys(t, c, q), freshTinSearchKeys(t, c, q)
@@ -161,14 +161,14 @@ func assertTinMatchesFresh(t *testing.T, c *Collection, label string, queries ..
 	}
 }
 
-func putTinWords(t *testing.T, c *Collection, n int, word string) {
+func putTinWords(t *testing.T, c *Table, n int, word string) {
 	t.Helper()
 	for i := 0; i < n; i++ {
 		mustPut(t, c, fmt.Sprintf("k%03d", i), fmt.Sprintf(`{"body":"%s %03d"}`, word, i))
 	}
 }
 
-// Given a buffered-visible collection whose published generations run ahead
+// Given a buffered-visible table whose published generations run ahead
 // of its durable root, when a query builds over an unrooted generation, a
 // crash loses it, and a reopen reissues the same generation numbers over
 // different documents of the same shape, then the reopened index must
@@ -413,7 +413,7 @@ func TestDurableTinSidecarSaveDoesNotBlockQueries(t *testing.T) {
 // the newer is pending, in flight, or concurrently, then the older is dropped
 // and the sidecar names the newer one.
 func TestDurableTinSidecarOlderBuildNeverOverwritesNewer(t *testing.T) {
-	buildAt := func(t *testing.T, c *Collection) *tinSidecarSave {
+	buildAt := func(t *testing.T, c *Table) *tinSidecarSave {
 		t.Helper()
 		snap, err := c.Snapshot()
 		if err != nil {
@@ -558,7 +558,7 @@ func TestDurableTinSidecarSaveCrashMatrix(t *testing.T) {
 	}
 }
 
-// Given a collection whose saver ran, when it closes, then the saver is idle,
+// Given a table whose saver ran, when it closes, then the saver is idle,
 // refuses later offers, and starts no goroutine.
 func TestDurableTinSidecarCloseDrainsSaver(t *testing.T) {
 	db, c := openTinTestDatabase(t, t.TempDir(), DurabilitySync)

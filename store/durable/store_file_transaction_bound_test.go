@@ -23,7 +23,7 @@ import (
 // instead of deadlocking or corrupting state.
 func TestSingleDocumentTransactionFitsExactReservation(t *testing.T) {
 	options := Options{
-		Collection: store.Options{ChunkDocuments: 64},
+		Table: store.Options{ChunkDocuments: 64},
 		Indexes: []store.IndexDefinition{
 			{Name: "indexed", Paths: []string{"/indexed"}},
 		},

@@ -27,7 +27,7 @@ type IndexStats struct {
 	BitmapNodes    uint64
 	// EstimatedBytes accounts for reachable index-owned nodes, leaves,
 	// compiled paths, and the published snapshot descriptor. It excludes Go
-	// allocator size classes and collection documents, which the index only borrows.
+	// allocator size classes and table documents, which the index only borrows.
 	EstimatedBytes uint64
 	// PackedBytes is the immutable base's physical page and hash-directory
 	// footprint. ExternalBytes is the subset outside Go HeapAlloc on the
@@ -87,7 +87,7 @@ func (s Snapshot) indexInfo(name string) (IndexInfo, bool) {
 }
 
 // IndexStats returns statistics for the current Snapshot.
-func (c *Collection) IndexStats(name string) (IndexStats, error) {
+func (c *Table) IndexStats(name string) (IndexStats, error) {
 	snap10, _ := c.Snapshot()
 	return snap10.IndexStats(name)
 }

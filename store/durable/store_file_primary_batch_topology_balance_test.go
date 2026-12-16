@@ -26,7 +26,7 @@ func newRandomIngestLeafIndex() *randomIngestLeafIndex {
 // not a superset of their previous one, plus every bucket that now holds a key
 // from such a source: the outputs of the splits since the last refresh.
 func (x *randomIngestLeafIndex) refresh(
-	tb testing.TB, c *Collection, reference map[string][]byte,
+	tb testing.TB, c *Table, reference map[string][]byte,
 ) (outputs map[storeio.BucketID][][]byte) {
 	tb.Helper()
 	sources := map[storeio.BucketID]bool{}
@@ -207,7 +207,7 @@ func TestPrimaryBatchTopologyBalancedSplitLeavesRoom(t *testing.T) {
 }
 
 func randomIngestCheckReference(
-	tb testing.TB, c *Collection, reference map[string][]byte,
+	tb testing.TB, c *Table, reference map[string][]byte,
 ) {
 	tb.Helper()
 	if got := c.Len(); got != uint64(len(reference)) {
@@ -223,7 +223,7 @@ func randomIngestCheckReference(
 }
 
 // randomIngestReopenAndVerify closes the harness, runs the offline Verify
-// walker on the data file, and, for standalone collections, reopens it and
+// walker on the data file, and, for standalone tables, reopens it and
 // compares the content to the reference again.
 func randomIngestReopenAndVerify(
 	t *testing.T, h *randomIngestHarness, options Options,
@@ -267,7 +267,7 @@ func TestPrimaryBatchTopologyAppendShapedKeepsCanonicalCuts(t *testing.T) {
 			options := randomIngestOptions(randomIngestVariant{
 				shape: randomIngestTiny, durability: DurabilitySync,
 			})
-			c := openTxnNamedCollection(t, t.TempDir(), "system", options).Collection
+			c := openTxnNamedTable(t, t.TempDir(), "system", options).Table
 			value := storeio.CommonPrimaryLeafValue{Inline: bytes.Repeat([]byte{5}, 120)}
 			row := func(i int) storeio.CommonPrimaryLeafRecord {
 				return storeio.CommonPrimaryLeafRecord{
@@ -411,7 +411,7 @@ func BenchmarkPrimaryBatchTopologyCuts(b *testing.B) {
 	options := randomIngestOptions(randomIngestVariant{
 		shape: randomIngestTiny, durability: DurabilitySync,
 	})
-	c := openTxnNamedCollection(b, b.TempDir(), "system", options).Collection
+	c := openTxnNamedTable(b, b.TempDir(), "system", options).Table
 	value := storeio.CommonPrimaryLeafValue{Inline: bytes.Repeat([]byte{5}, 120)}
 	row := func(i int) storeio.CommonPrimaryLeafRecord {
 		return storeio.CommonPrimaryLeafRecord{Key: fmt.Appendf(nil, "k%08d", i), Value: value}

@@ -39,7 +39,7 @@ func stableBatchDocument(row int, shared, a, note string) []byte {
 	return canonical
 }
 
-func stableBatchFixture(t *testing.T, rows int, options Options) *Collection {
+func stableBatchFixture(t *testing.T, rows int, options Options) *Table {
 	t.Helper()
 	docs := make(map[string][]byte, rows)
 	for row := range rows {
@@ -50,7 +50,7 @@ func stableBatchFixture(t *testing.T, rows int, options Options) *Collection {
 	return buildIndexedPrimaryFile(t, t.TempDir(), "stable-batch-*", docs, options)
 }
 
-func stableBatchSlot(t *testing.T, collection *Collection, key string) uint8 {
+func stableBatchSlot(t *testing.T, collection *Table, key string) uint8 {
 	t.Helper()
 	router := collection.primaryRouter.Load()
 	route, ok := router.Route([]byte(key))
@@ -76,7 +76,7 @@ func stableBatchSlot(t *testing.T, collection *Collection, key string) uint8 {
 	return slot
 }
 
-func stableBatchAssertExactUpdates(t *testing.T, collection *Collection) {
+func stableBatchAssertExactUpdates(t *testing.T, collection *Table) {
 	t.Helper()
 	check := func(shared, a string, want []string) {
 		t.Helper()

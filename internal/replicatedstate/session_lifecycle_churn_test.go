@@ -53,7 +53,7 @@ func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 				assertLifecycleRowsBounded(t, store, tc.window)
 
 				// Sequence one is Open. Fill the remaining R-1 canonical slots
-				// with absent deletes so only the hidden collection is dirtied.
+				// with absent deletes so only the hidden table is dirtied.
 				for sequence := uint64(2); sequence <= uint64(tc.window); sequence++ {
 					command := lifecycleDeleteCommand(
 						store.binding, token, sequence,
@@ -79,9 +79,9 @@ func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 				if capacity.SessionCount != 1 ||
 					capacity.SessionSlotCount != uint64(tc.window) ||
 					capacity.SessionEpochHighWater != token ||
-					store.system.Collection.Len() != uint64(tc.window)+3 {
+					store.system.Table.Len() != uint64(tc.window)+3 {
 					t.Fatalf("saturated cycle %d = %+v rows=%d, want one R=%d ring",
-						cycle, capacity, store.system.Collection.Len(), tc.window)
+						cycle, capacity, store.system.Table.Len(), tc.window)
 				}
 
 				release := sessionRelease(retirement)
@@ -96,9 +96,9 @@ func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 				}
 				if capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 ||
 					capacity.SessionEpochHighWater != token ||
-					store.system.Collection.Len() != 1 {
+					store.system.Table.Len() != 1 {
 					t.Fatalf("released cycle %d = %+v rows=%d, want fence-only image",
-						cycle, capacity, store.system.Collection.Len())
+						cycle, capacity, store.system.Table.Len())
 				}
 
 				reopenStarted := time.Now()
@@ -136,9 +136,9 @@ func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 				if capacity.Applied != releaseIndex || capacity.SessionCount != 0 ||
 					capacity.SessionSlotCount != 0 ||
 					capacity.SessionEpochHighWater != token ||
-					store.system.Collection.Len() != 1 {
+					store.system.Table.Len() != 1 {
 					t.Fatalf("reopened cycle %d = %+v rows=%d, want exact released cut",
-						cycle, capacity, store.system.Collection.Len())
+						cycle, capacity, store.system.Table.Len())
 				}
 			}
 		})
@@ -179,7 +179,7 @@ func assertLifecycleRowsBounded(
 	window uint16,
 ) {
 	t.Helper()
-	if rows := store.system.Collection.Len(); rows > uint64(window)+3 {
+	if rows := store.system.Table.Len(); rows > uint64(window)+3 {
 		t.Fatalf("retained system rows = %d, exceed state+authority+header+window = %d",
 			rows, uint64(window)+3)
 	}
@@ -196,8 +196,8 @@ type persistentSessionLifecycleStore struct {
 	bootstrap      *pb.Snapshot
 	systemFile     *os.File
 	userFile       *os.File
-	system         CollectionTarget
-	user           CollectionTarget
+	system         TableTarget
+	user           TableTarget
 	log            *durable.TxnLog
 	machine        *Machine
 }
@@ -219,9 +219,9 @@ func newPersistentSessionLifecycleStore(
 	store.userPath = filepath.Join(store.dir, "user.vdb")
 	store.machineOptions = Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   max(systemDocuments, 68),
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: max(systemDocuments, 68),
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 1,
 		RetryWindow: window,
@@ -249,9 +249,9 @@ func newPersistentPinLedgerStore(t testing.TB, window uint16, maxSessions uint64
 	store.userPath = filepath.Join(store.dir, "user.vdb")
 	store.machineOptions = Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   max(systemDocuments, 68),
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: max(systemDocuments, 68),
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions:                maxSessions,
 		RetryWindow:                window,
@@ -293,7 +293,7 @@ func (s *persistentSessionLifecycleStore) create(t testing.TB) {
 	}
 	s.machine, err = Open(
 		s.binding, s.bootstrap, s.system,
-		UserCollection{Name: "docs", Target: s.user}, s.log, s.machineOptions,
+		UserTable{Name: "docs", Target: s.user}, s.log, s.machineOptions,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -328,7 +328,7 @@ func (s *persistentSessionLifecycleStore) reopen(t testing.TB) {
 	}
 	s.machine, err = Open(
 		s.binding, s.bootstrap, s.system,
-		UserCollection{Name: "docs", Target: s.user}, s.log, s.machineOptions,
+		UserTable{Name: "docs", Target: s.user}, s.log, s.machineOptions,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -342,13 +342,13 @@ func (s *persistentSessionLifecycleStore) close(t testing.TB) {
 		errs = append(errs, s.log.Close())
 		s.log = nil
 	}
-	if s.system.Collection != nil {
-		errs = append(errs, s.system.Collection.Close())
-		s.system.Collection = nil
+	if s.system.Table != nil {
+		errs = append(errs, s.system.Table.Close())
+		s.system.Table = nil
 	}
-	if s.user.Collection != nil {
-		errs = append(errs, s.user.Collection.Close())
-		s.user.Collection = nil
+	if s.user.Table != nil {
+		errs = append(errs, s.user.Table.Close())
+		s.user.Table = nil
 	}
 	if s.systemFile != nil {
 		errs = append(errs, s.systemFile.Close())

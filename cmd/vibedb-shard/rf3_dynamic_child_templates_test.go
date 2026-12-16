@@ -44,7 +44,7 @@ func testRF3DynamicTemplateFixture(t *testing.T) rf3DynamicTemplateFixture {
 		Shard: "child", AllocationGeneration: 8, OwnershipEpoch: 1,
 		Leaders: []distribution.EndpointID{"child-native-1", "child-native-2", "child-native-3"},
 	}
-	limits := durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}
+	limits := durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}
 	registry := rf3ManifestSplitChildRegistry{
 		Root: filepath.Join(root, "split-children"), MaxOperations: maxRF3SplitChildOperations,
 		StageCheckpointBytes: 64 << 20, Table: "docs", CreateTable: "CREATE TABLE docs (PRIMARY KEY (id))",
@@ -464,7 +464,7 @@ func TestRF3DynamicChildTemplateRejectsReceiptForDifferentPreparation(t *testing
 	// A perfectly valid receipt for another preparation of the same replica
 	// cannot replace the receipt authorized by the immutable template.
 	changed, err := splitcontroller.NewChildPreparation(fixture.preparation.OperationID(), [32]byte{10},
-		fixture.preparation.Descriptor(), fixture.preparation.Collection(), fixture.preparation.Target(), fixture.preparation.ReplicaIndex())
+		fixture.preparation.Descriptor(), fixture.preparation.Table(), fixture.preparation.Target(), fixture.preparation.ReplicaIndex())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,7 +34,7 @@ func testSessionReleaseRejectsExtraSameDigestSlot(t *testing.T, admit bool) {
 
 	digest := SessionKey(retirement.AuthorityClass, retirement.Tenant, retirement.ClientID)
 	headerKey := SessionStorageKey(digest)
-	headerBytes, found := rawSessionReleaseRow(t, fixture.system.Collection, headerKey[:])
+	headerBytes, found := rawSessionReleaseRow(t, fixture.system.Table, headerKey[:])
 	if !found {
 		t.Fatal("retired session header is missing")
 	}
@@ -47,23 +47,23 @@ func testSessionReleaseRejectsExtraSameDigestSlot(t *testing.T, admit bool) {
 		t.Fatal(err)
 	}
 	extraValue := []byte("same-digest-extra-slot")
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		return batch.Put(extraKey[:], extraValue)
 	}); err != nil {
 		t.Fatalf("inject extra slot: %v", err)
 	}
 
 	want := make(map[string][]byte, int(header.PhysicalSlotCount)+4)
-	want[string(stateKey)] = mustRawSystemRow(t, fixture.system.Collection, stateKey)
+	want[string(stateKey)] = mustRawSystemRow(t, fixture.system.Table, stateKey)
 	authorityKey := AuthorityBindingStorageKey(AuthorityIdentityKey(identity.Tenant, identity.ClientID))
-	want[string(authorityKey[:])] = mustRawSystemRow(t, fixture.system.Collection, authorityKey[:])
+	want[string(authorityKey[:])] = mustRawSystemRow(t, fixture.system.Table, authorityKey[:])
 	want[string(headerKey[:])] = bytes.Clone(headerBytes)
 	for slot := uint16(0); slot < header.PhysicalSlotCount; slot++ {
 		key, keyErr := SessionSlotStorageKey(digest, slot)
 		if keyErr != nil {
 			t.Fatal(keyErr)
 		}
-		want[string(key[:])] = mustRawSystemRow(t, fixture.system.Collection, key[:])
+		want[string(key[:])] = mustRawSystemRow(t, fixture.system.Table, key[:])
 	}
 	want[string(extraKey[:])] = bytes.Clone(extraValue)
 
@@ -81,13 +81,13 @@ func testSessionReleaseRejectsExtraSameDigestSlot(t *testing.T, admit bool) {
 	if _, err := fixture.machine.SessionCapacityState(); !errors.Is(err, ErrApplyPoisoned) {
 		t.Fatalf("machine after committed corrupt release = %v, want ErrApplyPoisoned", err)
 	}
-	if fixture.system.Collection.Len() != uint64(len(want)) {
+	if fixture.system.Table.Len() != uint64(len(want)) {
 		t.Fatalf("corrupt release changed row count = %d, want %d",
-			fixture.system.Collection.Len(), len(want))
+			fixture.system.Table.Len(), len(want))
 	}
 	for encodedKey, wantValue := range want {
 		got, present := rawSessionReleaseRow(
-			t, fixture.system.Collection, []byte(encodedKey),
+			t, fixture.system.Table, []byte(encodedKey),
 		)
 		if !present || !bytes.Equal(got, wantValue) {
 			t.Fatalf("corrupt release changed row %x = (%x,%t), want %x",
@@ -98,7 +98,7 @@ func testSessionReleaseRejectsExtraSameDigestSlot(t *testing.T, admit bool) {
 
 func mustRawSystemRow(
 	t testing.TB,
-	collection *durable.Collection,
+	collection *durable.Table,
 	key []byte,
 ) []byte {
 	t.Helper()

@@ -42,7 +42,7 @@ func seedPGCatalogJoinTable(t *testing.T, ctx context.Context, s *Session, table
 
 // TestPGCatalogUserTableJoinReleasesRLockForConcurrentWriters deterministically
 // proves that pg_catalog joins release db.mu.RLock immediately after taking
-// immutable table snapshots, so concurrent writers and DDL (which acquire
+// immutable snapshots, so concurrent writers and DDL (which acquire
 // db.mu.Lock) complete without stalling while the user-table scan is active.
 func TestPGCatalogUserTableJoinReleasesRLockForConcurrentWriters(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "pgcat_rlock.vdb"))
@@ -284,7 +284,7 @@ func TestPGCatalogUserTableJoinEnforcesIntermediateBytes(t *testing.T) {
 }
 
 // TestPGCatalogUserTableJoinEmptyUnmaterializedTable verifies joining pg_catalog
-// with a freshly created table whose backing collection is still nil (empty)
+// with a freshly created table whose backing table is still nil (empty)
 // returns 0 rows cleanly instead of panicking.
 func TestPGCatalogUserTableJoinEmptyUnmaterializedTable(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "pgcat_empty.vdb"))

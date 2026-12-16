@@ -13,9 +13,9 @@ func sqlUsingDatabase(t *testing.T) *store.Database {
 	db := &store.Database{}
 	put := func(name string, docs ...string) {
 		t.Helper()
-		collection, err := db.CreateCollection(name, store.Options{ChunkDocuments: 2})
+		collection, err := db.CreateTable(name, store.Options{ChunkDocuments: 2})
 		if err != nil {
-			t.Fatalf("CreateCollection(%s): %v", name, err)
+			t.Fatalf("CreateTable(%s): %v", name, err)
 		}
 		for i, doc := range docs {
 			if _, err := collection.Put(fmt.Sprintf("%s-%d", name, i), []byte(doc)); err != nil {
@@ -50,7 +50,7 @@ func runUsingSQL(t *testing.T, db *store.Database, src string) []string {
 	var exec Exec
 	cursor, err := statement.RunInto(
 		&exec,
-		FromDatabase(db.Snapshot(), statement.Collection()),
+		FromDatabase(db.Snapshot(), statement.Table()),
 		nil,
 	)
 	if err != nil {

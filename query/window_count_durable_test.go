@@ -16,7 +16,7 @@ func TestSQLWindowCountExclusionsHeapAndDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	collection, err := durable.Create(file, durable.Options{Collection: store.Options{ChunkDocuments: 8}})
+	collection, err := durable.Create(file, durable.Options{Table: store.Options{ChunkDocuments: 8}})
 	if err != nil {
 		t.Fatal(err)
 	}

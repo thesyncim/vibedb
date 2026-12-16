@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/txnclock"
 )
 
-// txnHistoryForTest loads one collection's conflict history. It mirrors the
+// txnHistoryForTest loads one table's conflict history. It mirrors the
 // lock-free lookup validation performs: a missing entry means no conflicting
 // publication, never an error.
 func txnHistoryForTest(db *Database, name string) *txnclock.ExternalHistory {
@@ -36,7 +36,7 @@ func txnHistoriesLenForTest(db *Database) int {
 func TestNativeSerializableWriteSkew(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	c := db.Collection("doctors")
+	c := db.Table("doctors")
 	if _, err := c.Put("alice", []byte(`{"oncall":true}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -46,16 +46,16 @@ func TestNativeSerializableWriteSkew(t *testing.T) {
 
 	tx1, _ := db.Begin()
 	tx2, _ := db.Begin()
-	if _, ok, err := tx1.Collection("doctors").Get("bob"); err != nil || !ok {
+	if _, ok, err := tx1.Table("doctors").Get("bob"); err != nil || !ok {
 		t.Fatalf("tx1 read bob: ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := tx2.Collection("doctors").Get("alice"); err != nil || !ok {
+	if _, ok, err := tx2.Table("doctors").Get("alice"); err != nil || !ok {
 		t.Fatalf("tx2 read alice: ok=%v err=%v", ok, err)
 	}
-	if _, err := tx1.Collection("doctors").Put("alice", []byte(`{"oncall":false}`)); err != nil {
+	if _, err := tx1.Table("doctors").Put("alice", []byte(`{"oncall":false}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx2.Collection("doctors").Put("bob", []byte(`{"oncall":false}`)); err != nil {
+	if _, err := tx2.Table("doctors").Put("bob", []byte(`{"oncall":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx1.Commit(); err != nil {
@@ -69,13 +69,13 @@ func TestNativeSerializableWriteSkew(t *testing.T) {
 func TestNativeSerializableAbsentInsertAndABA(t *testing.T) {
 	for _, test := range []struct {
 		name   string
-		mutate func(*Collection) error
+		mutate func(*Table) error
 	}{
-		{name: "absent insert", mutate: func(c *Collection) error {
+		{name: "absent insert", mutate: func(c *Table) error {
 			_, err := c.Put("watched", []byte(`{"n":1}`))
 			return err
 		}},
-		{name: "ABA", mutate: func(c *Collection) error {
+		{name: "ABA", mutate: func(c *Table) error {
 			if _, err := c.Put("watched", []byte(`{"n":2}`)); err != nil {
 				return err
 			}
@@ -86,7 +86,7 @@ func TestNativeSerializableAbsentInsertAndABA(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			db := openSerializableMemoryDB(t)
 			defer db.Close()
-			c := db.Collection("c")
+			c := db.Table("c")
 			if test.name == "ABA" {
 				if _, err := c.Put("watched", []byte(`{"n":1}`)); err != nil {
 					t.Fatal(err)
@@ -96,13 +96,13 @@ func TestNativeSerializableAbsentInsertAndABA(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := tx.Collection("c").Get("watched"); err != nil {
+			if _, _, err := tx.Table("c").Get("watched"); err != nil {
 				t.Fatal(err)
 			}
 			if err := test.mutate(c); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Collection("other").Put("publish", []byte(`{"n":1}`)); err != nil {
+			if _, err := tx.Table("other").Put("publish", []byte(`{"n":1}`)); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Commit(); !errors.Is(err, ErrTxConflict) {
@@ -115,7 +115,7 @@ func TestNativeSerializableAbsentInsertAndABA(t *testing.T) {
 func TestNativeSerializableDisjointKeysCommit(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	c := db.Collection("c")
+	c := db.Table("c")
 	for _, key := range []string{"a", "b"} {
 		if _, err := c.Put(key, []byte(`{"n":0}`)); err != nil {
 			t.Fatal(err)
@@ -123,10 +123,10 @@ func TestNativeSerializableDisjointKeysCommit(t *testing.T) {
 	}
 	tx1, _ := db.Begin()
 	tx2, _ := db.Begin()
-	if _, err := tx1.Collection("c").Put("a", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx1.Table("c").Put("a", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx2.Collection("c").Put("b", []byte(`{"n":2}`)); err != nil {
+	if _, err := tx2.Table("c").Put("b", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx1.Commit(); err != nil {
@@ -144,13 +144,13 @@ func TestNativeSerializableScanRejectsPhantom(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Collection("scanned").Range(func(string, []byte) error { return nil }); err != nil {
+	if err := tx.Table("scanned").Range(func(string, []byte) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("scanned").Put("phantom", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("scanned").Put("phantom", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Collection("other").Put("publish", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx.Table("other").Put("publish", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); !errors.Is(err, ErrTxConflict) {
@@ -158,24 +158,24 @@ func TestNativeSerializableScanRejectsPhantom(t *testing.T) {
 	}
 }
 
-func TestNativeSerializableLazyCollectionRace(t *testing.T) {
+func TestNativeSerializableLazyTableRace(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := tx.Collection("lazy").Get("k"); err != nil || ok {
+	if _, ok, err := tx.Table("lazy").Get("k"); err != nil || ok {
 		t.Fatalf("lazy miss: ok=%v err=%v", ok, err)
 	}
-	if _, err := db.Collection("lazy").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("lazy").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Collection("other").Put("publish", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx.Table("other").Put("publish", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); !errors.Is(err, ErrTxConflict) {
-		t.Fatalf("commit = %v, want lazy-collection conflict", err)
+		t.Fatalf("commit = %v, want lazy-table conflict", err)
 	}
 }
 
@@ -186,7 +186,7 @@ func TestNativeSerializableReadTrackingEscalatesWithinBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := tx.Collection("c")
+	c := tx.Table("c")
 	for i := 0; i <= maxSerializableReadKeys; i++ {
 		if _, _, err := c.Get(fmt.Sprintf("k-%04d", i)); err != nil {
 			t.Fatal(err)
@@ -203,7 +203,7 @@ func TestNativeSerializableReadTrackingEscalatesWithinBounds(t *testing.T) {
 	}
 
 	large := strings.Repeat("x", 220)
-	c2 := tx.Collection("bytes")
+	c2 := tx.Table("bytes")
 	for i := 0; !c2.state.coarseRead; i++ {
 		key := fmt.Sprintf("%04d-%s", i, large)
 		if _, _, err := c2.Get(key); err != nil {
@@ -213,12 +213,12 @@ func TestNativeSerializableReadTrackingEscalatesWithinBounds(t *testing.T) {
 			t.Fatal("byte bound did not escalate")
 		}
 	}
-	for i := 0; i < maxSerializableReadCollections-2; i++ {
-		if _, _, err := tx.Collection(fmt.Sprintf("relation_%03d", i)).Get("k"); err != nil {
+	for i := 0; i < maxSerializableReadTables-2; i++ {
+		if _, _, err := tx.Table(fmt.Sprintf("relation_%03d", i)).Get("k"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := tx.Collection("one_relation_too_many").Get("k"); !errors.Is(err, ErrTxTooLarge) {
+	if _, _, err := tx.Table("one_relation_too_many").Get("k"); !errors.Is(err, ErrTxTooLarge) {
 		t.Fatalf("read relation bound = %v", err)
 	}
 	_ = tx.Rollback()
@@ -231,19 +231,19 @@ func TestNativeSerializableDynamicStateAdmissionBoundsRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < maxSerializableReadCollections; i++ {
-		handle := tx.Collection(fmt.Sprintf("dynamic_%03d", i))
+	for i := 0; i < maxSerializableReadTables; i++ {
+		handle := tx.Table(fmt.Sprintf("dynamic_%03d", i))
 		if handle.state == nil || handle.initialErr != nil {
 			t.Fatalf("dynamic state %d: state=%p err=%v", i, handle.state, handle.initialErr)
 		}
 	}
 	retained := len(tx.colls)
-	escaped := tx.Collection("overflow_escaped")
+	escaped := tx.Table("overflow_escaped")
 	if escaped.state != nil || !errors.Is(escaped.initialErr, ErrTxTooLarge) {
 		t.Fatalf("overflow handle state=%p err=%v", escaped.state, escaped.initialErr)
 	}
 	for i := 0; i < 1024; i++ {
-		handle := tx.Collection(fmt.Sprintf("overflow_%04d", i))
+		handle := tx.Table(fmt.Sprintf("overflow_%04d", i))
 		if handle.state != nil {
 			t.Fatalf("overflow handle %d retained state", i)
 		}
@@ -251,7 +251,7 @@ func TestNativeSerializableDynamicStateAdmissionBoundsRetention(t *testing.T) {
 			t.Fatalf("overflow Get %d = %v", i, err)
 		}
 	}
-	if len(tx.colls) != retained || tx.dynamicStates != maxSerializableReadCollections {
+	if len(tx.colls) != retained || tx.dynamicStates != maxSerializableReadTables {
 		t.Fatalf("rejected names retained states=%d dynamic=%d, want %d",
 			len(tx.colls), tx.dynamicStates, retained)
 	}
@@ -271,13 +271,13 @@ func TestNativeSerializableFailedPutsReleaseCanonicalScratch(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.txnLimits.MaxDocuments = 1
-	if _, err := tx.Collection("seed").Put("k", []byte(`{"payload":"seed"}`)); err != nil {
+	if _, err := tx.Table("seed").Put("k", []byte(`{"payload":"seed"}`)); err != nil {
 		t.Fatal(err)
 	}
 	document := []byte(`{"payload":"` + strings.Repeat("x", 64<<10) + `"}`)
-	var escaped *TxCollection
+	var escaped *TxTable
 	for i := 0; i < 32; i++ {
-		handle := tx.Collection(fmt.Sprintf("failed_%03d", i))
+		handle := tx.Table(fmt.Sprintf("failed_%03d", i))
 		if _, err := handle.Put("k", document); !errors.Is(err, ErrTxTooLarge) {
 			t.Fatalf("failed Put %d = %v", i, err)
 		}
@@ -299,14 +299,14 @@ func TestNativeSerializableFailedPutsReleaseCanonicalScratch(t *testing.T) {
 func TestNativeSerializableDirectWriterCannotCrossValidationPublication(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
-	if _, err := db.Collection("c").Put("watched", []byte(`{"n":0}`)); err != nil {
+	if _, err := db.Table("c").Put("watched", []byte(`{"n":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	tx, _ := db.Begin()
-	if _, _, err := tx.Collection("c").Get("watched"); err != nil {
+	if _, _, err := tx.Table("c").Get("watched"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Collection("c").Put("publish", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx.Table("c").Put("publish", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -317,13 +317,13 @@ func TestNativeSerializableDirectWriterCannotCrossValidationPublication(t *testi
 		close(validated)
 		<-release
 	}
-	db.testDirectMutationBlocked = func(*Collection) { blocked <- struct{}{} }
+	db.testDirectMutationBlocked = func(*Table) { blocked <- struct{}{} }
 	commitDone := make(chan error, 1)
 	go func() { commitDone <- tx.Commit() }()
 	<-validated
 	directDone := make(chan error, 1)
 	go func() {
-		_, err := db.Collection("c").Put("watched", []byte(`{"n":2}`))
+		_, err := db.Table("c").Put("watched", []byte(`{"n":2}`))
 		directDone <- err
 	}()
 	<-blocked
@@ -342,16 +342,16 @@ func TestNativeSerializableConcurrentDoctorsDeterministic(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
 	for _, key := range []string{"alice", "bob"} {
-		if _, err := db.Collection("doctors").Put(key, []byte(`{"oncall":true}`)); err != nil {
+		if _, err := db.Table("doctors").Put(key, []byte(`{"oncall":true}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	tx1, _ := db.Begin()
 	tx2, _ := db.Begin()
-	_, _, _ = tx1.Collection("doctors").Get("bob")
-	_, _, _ = tx2.Collection("doctors").Get("alice")
-	_, _ = tx1.Collection("doctors").Put("alice", []byte(`{"oncall":false}`))
-	_, _ = tx2.Collection("doctors").Put("bob", []byte(`{"oncall":false}`))
+	_, _, _ = tx1.Table("doctors").Get("bob")
+	_, _, _ = tx2.Table("doctors").Get("alice")
+	_, _ = tx1.Table("doctors").Put("alice", []byte(`{"oncall":false}`))
+	_, _ = tx2.Table("doctors").Put("bob", []byte(`{"oncall":false}`))
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -383,7 +383,7 @@ func TestNativeSerializableProfileParity(t *testing.T) {
 		t.Run(fmt.Sprint(profile), func(t *testing.T) {
 			db := openSerializableDB(t, profile)
 			defer db.Close()
-			c := db.Collection("c")
+			c := db.Table("c")
 			if _, err := c.Put("watched", []byte(`{"n":0}`)); err != nil {
 				t.Fatal(err)
 			}
@@ -391,10 +391,10 @@ func TestNativeSerializableProfileParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, ok, err := tx.Collection("c").Get("watched"); err != nil || !ok {
+			if _, ok, err := tx.Table("c").Get("watched"); err != nil || !ok {
 				t.Fatalf("read: ok=%v err=%v", ok, err)
 			}
-			if _, err := tx.Collection("c").Put("publish", []byte(`{"n":1}`)); err != nil {
+			if _, err := tx.Table("c").Put("publish", []byte(`{"n":1}`)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := c.Put("watched", []byte(`{"n":2}`)); err != nil {
@@ -414,34 +414,34 @@ func TestNativeSerializableUnrelatedHistoryOverflowDoesNotConflict(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := tx.Collection("a").Get("watched"); err != nil {
+	if _, _, err := tx.Table("a").Get("watched"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Collection("a").Put("publish", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx.Table("a").Put("publish", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	churn := db.Collection("b")
+	churn := db.Table("b")
 	for i := 0; i <= txnclock.HistoryKeys; i++ {
 		if _, err := churn.Put(fmt.Sprintf("k-%05d", i), []byte(`{"n":1}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if history := txnHistoryForTest(db, "b"); history == nil || history.Floor == 0 {
-		t.Fatal("unrelated collection did not independently overflow")
+		t.Fatal("unrelated table did not independently overflow")
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("unrelated overflow commit = %v", err)
 	}
 }
 
-func TestNativeSerializableSameCollectionHistoryOverflowConflicts(t *testing.T) {
+func TestNativeSerializableSameTableHistoryOverflowConflicts(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := tx.Collection("c")
+	c := tx.Table("c")
 	if _, _, err := c.Get("watched"); err != nil {
 		t.Fatal(err)
 	}
@@ -449,14 +449,14 @@ func TestNativeSerializableSameCollectionHistoryOverflowConflicts(t *testing.T) 
 		t.Fatal(err)
 	}
 	for i := 0; i <= txnclock.HistoryKeys; i++ {
-		if _, err := db.Collection("c").Put(
+		if _, err := db.Table("c").Put(
 			fmt.Sprintf("k-%05d", i), []byte(`{"n":1}`),
 		); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := tx.Commit(); !errors.Is(err, ErrTxConflict) {
-		t.Fatalf("same-collection overflow commit = %v, want conflict", err)
+		t.Fatalf("same-table overflow commit = %v, want conflict", err)
 	}
 }
 
@@ -467,10 +467,10 @@ func TestNativeSerializableHistoryRelationCapAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Collection("dirty").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := tx.Table("dirty").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i <= maxSerializableHistoryCollections; i++ {
+	for i := 0; i <= maxSerializableHistoryTables; i++ {
 		db.recordClockKey(fmt.Sprintf("relation_%04d", i), "k")
 	}
 	if db.txnHistoryFloor.Load() == 0 || txnHistoriesLenForTest(db) != 0 {
@@ -485,15 +485,15 @@ func TestNativeSerializableHistoryRelationCapAndCleanup(t *testing.T) {
 	}
 }
 
-func TestNativeSerializableMultiCollectionPublicationUsesOneRevision(t *testing.T) {
+func TestNativeSerializableMultiTablePublicationUsesOneRevision(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
 	observer, _ := db.Begin()
 	publisher, _ := db.Begin()
-	if _, err := publisher.Collection("a").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := publisher.Table("a").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publisher.Collection("b").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := publisher.Table("b").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := publisher.Commit(); err != nil {
@@ -516,7 +516,7 @@ func TestNativeSerializableFinishScrubsEscapedState(t *testing.T) {
 	db := openSerializableMemoryDB(t)
 	defer db.Close()
 	tx, _ := db.Begin()
-	escaped := tx.Collection("c")
+	escaped := tx.Table("c")
 	if _, err := escaped.Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +575,7 @@ func TestNativeSerializableCoordinatorHolderSaturationIsPermanent(t *testing.T) 
 	if entries := db.txnActiveEntriesForTest(); entries != 1 {
 		t.Fatalf("saturated directory grew: entries=%d", entries)
 	}
-	if _, err := db.Collection("c").Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("c").Put("k", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if history := txnHistoryForTest(db, "c"); history == nil || history.LastWrite == 0 {
@@ -674,7 +674,7 @@ func TestNativeSerializableCoordinatorRevisionExhaustionIsPermanent(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Collection("c").Put("at-max", []byte(`{"n":1}`)); err != nil {
+	if _, err := db.Table("c").Put("at-max", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if db.txnRevision.Load() != maxTxnRevision || db.txnRevisionStopped.Load() {
@@ -688,7 +688,7 @@ func TestNativeSerializableCoordinatorRevisionExhaustionIsPermanent(t *testing.T
 	if atMax.beginRev != maxTxnRevision {
 		t.Fatalf("begin revision=%d, want maximum", atMax.beginRev)
 	}
-	if _, err := db.Collection("c").Put("stop", []byte(`{"n":2}`)); err != nil {
+	if _, err := db.Table("c").Put("stop", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	if !db.txnRevisionStopped.Load() {
@@ -704,7 +704,7 @@ func TestNativeSerializableCoordinatorRevisionExhaustionIsPermanent(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := after.Collection("c").Put("after", []byte(`{"n":3}`)); err != nil {
+	if _, err := after.Table("c").Put("after", []byte(`{"n":3}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := after.Commit(); !errors.Is(err, ErrTxConflict) {

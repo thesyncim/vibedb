@@ -49,11 +49,11 @@ func TestSchemaTransitionPreservesCertifiedBaseLocalGlobalPlacement(t *testing.T
 	}
 	toBinding := fixture.binding
 	toBinding.SchemaGeneration++
-	specs := relationBundleCollections(fixture.base, fixture.global, fixture.index, RelationGlobalIndex)
-	if err := fixture.base.Collection.Flush(); err != nil {
+	specs := relationBundleTables(fixture.base, fixture.global, fixture.index, RelationGlobalIndex)
+	if err := fixture.base.Table.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.global.Collection.Flush(); err != nil {
+	if err := fixture.global.Table.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	audit, err := AuditSchemaImages(toBinding, specs)
@@ -124,19 +124,19 @@ func TestSchemaTransitionPreservesCertifiedBaseLocalGlobalPlacement(t *testing.T
 	if err != nil || !bytes.Equal(result.Value, []byte(`["doc"]`)) {
 		t.Fatalf("global index lost after schema reopen: %+v %v", result, err)
 	}
-	if keys := exactIndexKeys(t, fixture.base.Collection, fixture.index.Name, []byte(`"a"`)); len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc")) {
+	if keys := exactIndexKeys(t, fixture.base.Table, fixture.index.Name, []byte(`"a"`)); len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc")) {
 		t.Fatalf("local exact index lost after schema reopen: %q", keys)
 	}
-	baseScans := fixture.base.Collection.Stats().SnapshotFullScanCalls
-	globalScans := fixture.global.Collection.Stats().SnapshotFullScanCalls
+	baseScans := fixture.base.Table.Stats().SnapshotFullScanCalls
+	globalScans := fixture.global.Table.Stats().SnapshotFullScanCalls
 	options.SchemaImageAudit = audit
 	audited, err := OpenBundle(toBinding, testBootstrap(), fixture.system, specs, fixture.log, options)
 	if err != nil || audited.openedImageDigest != target.openedImageDigest ||
 		audited.state.RelationPlacementDigest != target.state.RelationPlacementDigest {
 		t.Fatalf("audited bundle changed image or placement: %v", err)
 	}
-	if fixture.base.Collection.Stats().SnapshotFullScanCalls != baseScans ||
-		fixture.global.Collection.Stats().SnapshotFullScanCalls != globalScans {
+	if fixture.base.Table.Stats().SnapshotFullScanCalls != baseScans ||
+		fixture.global.Table.Stats().SnapshotFullScanCalls != globalScans {
 		t.Fatal("audited bundle activation rescanned base/global rows")
 	}
 	target = audited
@@ -148,7 +148,7 @@ func TestSchemaTransitionPreservesCertifiedBaseLocalGlobalPlacement(t *testing.T
 func TestRelationImageCertificateRejectsPlacementSplicing(t *testing.T) {
 	fixture := newSchemaPlacementFixture(t)
 	proof, err := CertifyRelationImages(fixture.binding,
-		relationBundleCollections(fixture.base, fixture.global, fixture.index, RelationGlobalIndex))
+		relationBundleTables(fixture.base, fixture.global, fixture.index, RelationGlobalIndex))
 	if err != nil || !proof.Valid() {
 		t.Fatalf("certificate invalid: %v", err)
 	}

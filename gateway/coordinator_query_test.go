@@ -571,13 +571,13 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 		})
 	}
 
-	// 3. Full parity between evalCoordinatorRows (direct Segment, small Collection,
+	// 3. Full parity between evalCoordinatorRows (direct Segment, small Table,
 	// and large Builder paths) and reference store.Database execution.
 	buildRefDB := func(tables []string, rows [][]shardservice.Cell) store.DatabaseSnapshot {
 		var db store.Database
-		cols := make([]*store.Collection, len(tables))
+		cols := make([]*store.Table, len(tables))
 		for i, name := range tables {
-			c, err := db.CreateCollection(name, store.Options{})
+			c, err := db.CreateTable(name, store.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -628,7 +628,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 
 			var refExec query.Exec
 			defer refExec.Release()
-			refCur, err := compiled.RunInto(&refExec, query.FromDatabase(buildRefDB(tables, tc.rows), compiled.Collection()), nil)
+			refCur, err := compiled.RunInto(&refExec, query.FromDatabase(buildRefDB(tables, tc.rows), compiled.Table()), nil)
 			if err != nil {
 				t.Fatalf("ref RunInto: %v", err)
 			}

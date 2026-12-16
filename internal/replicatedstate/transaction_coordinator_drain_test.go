@@ -21,11 +21,11 @@ func schemaTransitionCommand(t *testing.T, fixture relationBundleFixture) []byte
 	machine := fixture.machine
 	toBinding := fixture.binding
 	toBinding.SchemaGeneration++
-	specs := relationBundleCollections(fixture.base, fixture.global, fixture.index, RelationGlobalIndex)
-	if err := fixture.base.Collection.Flush(); err != nil {
+	specs := relationBundleTables(fixture.base, fixture.global, fixture.index, RelationGlobalIndex)
+	if err := fixture.base.Table.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.global.Collection.Flush(); err != nil {
+	if err := fixture.global.Table.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	audit, err := AuditSchemaImages(toBinding, specs)

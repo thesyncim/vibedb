@@ -84,7 +84,7 @@ func TestConditionalJournalRoomGrowsAcknowledgementLanes(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			options := test.options()
 			// Keep initial reservation at the bounded inline cadence while making
-			// every entry in the exact-capacity batch valid under the collection's
+			// every entry in the exact-capacity batch valid under the table's
 			// document and batch admission profile.
 			options.InlineValueBytes = 64
 			options.MaxDocumentBytes = 1 << 20
@@ -221,7 +221,7 @@ func TestOrdinaryBufferedAckBatchKeepsPhysicalFallback(t *testing.T) {
 
 func TestOrdinaryBufferedDeltaFullBatchFallsBackWithoutGrowth(t *testing.T) {
 	options := journalDeltaTestOptions()
-	coll := buildTemplateHeavyOverlayCollection(t, t.TempDir(), 128, options)
+	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 128, options)
 	rootLazyBufferedJournal(t, coll)
 	if !coll.bufferedJournalDeltaLane() {
 		t.Fatal("expected ordinary buffered delta lane")
@@ -247,11 +247,11 @@ func TestOrdinaryBufferedDeltaFullBatchFallsBackWithoutGrowth(t *testing.T) {
 	}
 	// A current-format live window must start exactly one generation beyond
 	// its rooted base. Fill the bounded region with that next valid atomic
-	// record; the following collection mutation deliberately reuses the same
+	// record; the following table mutation deliberately reuses the same
 	// prospective generation before the physical fallback recycles the window.
 	if got, want := coll.journal.BaseGeneration(), coll.Generation(); got != want {
 		coll.writer.Unlock()
-		t.Fatalf("journal base generation=%d, want collection generation %d", got, want)
+		t.Fatalf("journal base generation=%d, want table generation %d", got, want)
 	}
 	if _, err := coll.journal.AppendPreparedBatch(
 		coll.Generation()+1, entries, plan,

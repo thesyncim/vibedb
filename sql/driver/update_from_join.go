@@ -111,7 +111,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			len(patched) > limits.MaxBatchBytes-stagedBytes-len(key) {
 			return nil, nil, fmt.Errorf(
 				"vibedb: UPDATE exceeds the %d-byte mutation batch limit for table %q: %w",
-				limits.MaxBatchBytes, statement.Collection(), durable.ErrBatchTooLarge,
+				limits.MaxBatchBytes, statement.Table(), durable.ErrBatchTooLarge,
 			)
 		}
 		stagedBytes += len(key) + len(patched)
@@ -124,7 +124,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		}
 	}
 	if len(seeds) > 0 {
-		if err := c.db.validateExcludeConstraintsLocked(statement.Collection(), seeds, keys, true); err != nil {
+		if err := c.db.validateExcludeConstraintsLocked(statement.Table(), seeds, keys, true); err != nil {
 			return nil, nil, err
 		}
 	}

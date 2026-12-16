@@ -2,9 +2,9 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
-Start with the files needed to reopen a collection. The primary stores
+Start with the files needed to reopen a table. The primary stores
 pages, the journal stores recent changes and the decision log ties
-multi-collection commits together. A copy of the primary alone can omit
+multi-table commits together. A copy of the primary alone can omit
 acknowledged writes.
 
 This page describes the development Format 0 layout. Use the
@@ -17,11 +17,11 @@ separate search snapshot format.
 
 | Component | Purpose | Backup rule |
 | --- | --- | --- |
-| Collection primary (`.vjc`) | Immutable pages + alternating roots | Keep with `.rjournal` |
+| Table primary (`.vjc`) | Immutable pages + alternating roots | Keep with `.rjournal` |
 | `.rjournal` | Redo/delta records & conditional prepares | Never separate from primary |
 | `.tin` sidecar | CRC32C-checksummed sealed full-text postings (`vdbT` metadata, footer-indexed `tinF` streams) | Optional cache; rebuilt on mismatch; written only for physically durable generations |
 | `.tin.compact-*` | Process-private compacted full-text base (`tinF` streams), unlinked once written (opened with delete sharing on Windows) | Never back up; never trusted; removed at open and at drop, and a scratch base the platform would not unlink while open also when its last reader releases it (including at `Close`) |
-| `txn.vtm` | Cross-collection commit decision log | Keep with complete DB directory |
+| `txn.vtm` | Cross-table commit decision log | Keep with complete DB directory |
 | Shared node log | Descriptor catalog, segmented Raft log, checkpoints | Preserve whole node dir + keys |
 | Raft WAL family | AES-256-GCM authenticated consensus state | Preserve identity, keys, manifest |
 
@@ -29,7 +29,7 @@ Never copy live files; close writers or use a certified cut protocol. Physical
 nodes use [NodeStore](../internal/raftstore/node_store.go) and
 [seglog](../internal/raftstore/seglog/) (separate from the `.vjc` page layout).
 
-## Page envelope and collection graph
+## Page envelope and table graph
 
 Pages use a 64-byte header, body, and 8-byte CRC32C trailer (accidental
 corruption detection, not adversarial authentication). Base allocation quantum
@@ -42,20 +42,20 @@ prefix:
 | `8192` / `12288` | Undo capsules A / B |
 | `16384+` | Immutable data extents |
 
-The durable collection is copy-on-write (not LSM): alternating roots, state
+The durable table is copy-on-write (not LSM): alternating roots, state
 root, lexical key router, class-6 `VCS1` compact primary leaves (supporting
 arithmetic scalar sequences for ≥64 values), inline + raw linked overflow pages
 (uncompressed), exact-index catalogs/term leaves/postings, and free/retired
 extent metadata.
 
 A compact primary leaf holds at most 4,096 rows in one extent of at most
-64 KiB. A collection with an exact or full-text index, and a non-opaque member
+64 KiB. A table with an exact or full-text index, and a non-opaque member
 of a checkpoint group with `OverlaySlotGeometry`, keeps 256-slot leaves of at
 most 256 rows. A single-row write into a full leaf splits it at the
 median row. A batch that overflows a leaf first publishes a
 content-equivalent split into K ranges (K from the canonical span planner),
 then the batch itself. The split follows a checkpoint of the rows already
-acknowledged; a collection without an exact index skips that checkpoint when
+acknowledged; a table without an exact index skips that checkpoint when
 the only pending rows are the leaf's own row overlay and folds them into the
 split instead. If every new key sorts after the leaf's last row
 (time-ordered ingest), the cuts are the planner's maximal prefixes, so full
@@ -168,7 +168,7 @@ builds fail closed.
   snapshot artifact's verifier tallies them wherever they sort (route-gate
   rows sort before the counted ledger and pin rows), checks after every
   chunk that the counted rows seen do not exceed the state's total, and
-  requires the exact total (counted plus tallied) once the system collection
+  requires the exact total (counted plus tallied) once the system table
   ends and at the footer. A persisted resume cursor (448 fixed bytes) keeps
   the tally as a little-endian u64 at bytes 440-448. An authority binding (key
   `0x03`, identity digest) names the class an identity's session was opened

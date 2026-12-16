@@ -66,7 +66,7 @@ func (m *Machine) LookupCompletionInto(
 	return result, err
 }
 
-// CompletionLookupWorkspace owns bounded scratch for an exact system-collection
+// CompletionLookupWorkspace owns bounded scratch for an exact system-table
 // cut held by the machine publication lock. The zero value is ready for use.
 // It is single-consumer and must not be copied.
 type CompletionLookupWorkspace struct {
@@ -78,7 +78,7 @@ type CompletionLookupWorkspace struct {
 	slotRead      [MaxSessionSlotRecordBytes]byte
 	// The compact opaque-value point decoder may first materialize another
 	// row's front-compression restart value before shrinking to the requested
-	// session or slot record. Every value the private system collection writes
+	// session or slot record. Every value the private system table writes
 	// is bounded by maxCompletionLookupDecodeBytes.
 	decodeRead               [maxCompletionLookupDecodeBytes]byte
 	transactionRead          [MaxTransactionControlRecordBytes]byte
@@ -92,9 +92,9 @@ const maxCompletionLookupDecodeBytes = max(
 )
 
 // BeginCompletionLookupBatch holds the machine publication lock until
-// EndCompletionLookupBatch. Exclusive machine ownership of collection mutations
+// EndCompletionLookupBatch. Exclusive machine ownership of table mutations
 // makes all live point reads and ephemeral session scans an exact applied cut
-// without checkpointing. No collection view escapes the lock.
+// without checkpointing. No table view escapes the lock.
 func (m *Machine) BeginCompletionLookupBatch(
 	workspace *CompletionLookupWorkspace,
 	expected raftmodel.Publication,
@@ -134,7 +134,7 @@ func (m *Machine) beginCompletionLookupBatch(
 	workspace.scratch.slotRead = workspace.slotRead[:0]
 	workspace.scratch.decodeRead = workspace.decodeRead[:0]
 	workspace.scratch.fixedDecode = true
-	workspace.snapshot = pointSnapshot{live: m.system.Collection}
+	workspace.snapshot = pointSnapshot{live: m.system.Table}
 	workspace.owner = m
 	return nil
 }
@@ -608,13 +608,13 @@ func (m *Machine) LookupSessionLease(
 	if !m.initialized {
 		return SessionLeaseLookup{}, ErrWrongBinding
 	}
-	cut, err := durable.SnapshotCollections([]durable.NamedCollection{{
-		Name: systemCollectionName, Collection: m.system.Collection,
+	cut, err := durable.SnapshotTables([]durable.NamedTable{{
+		Name: systemTableName, Table: m.system.Table,
 	}})
 	if err != nil {
 		return SessionLeaseLookup{}, m.fail(err)
 	}
-	snapshot, ok := cut.Collection(systemCollectionName)
+	snapshot, ok := cut.Table(systemTableName)
 	if !ok || snapshot == nil {
 		return SessionLeaseLookup{}, m.fail(errors.Join(ErrInconsistentSnapshot, cut.Close()))
 	}
@@ -771,7 +771,7 @@ type ReadSnapshot struct {
 	validation       ValidationProfile
 	validationDigest [32]byte
 	validator        MutationValidator
-	relations        []relationCollection
+	relations        []relationTable
 	once             sync.Once
 	closeErr         error
 }
@@ -794,7 +794,7 @@ func (s *ReadSnapshot) Relation(id replication.RelationID) (*durable.Snapshot, b
 	if relation.id != id {
 		return nil, false
 	}
-	return s.cut.Collection(relation.name)
+	return s.cut.Table(relation.name)
 }
 
 // SnapshotFence is the allocation-free, immutable publication identity paired
@@ -841,17 +841,17 @@ func (s *ReadSnapshot) Publication() raftmodel.Publication {
 	return clonePublication(s.publication)
 }
 
-// Collection returns the sole user collection snapshot. The hidden system
-// collection is intentionally not exposed.
-func (s *ReadSnapshot) Collection(name string) (*durable.Snapshot, bool) {
+// Table returns the sole user table snapshot. The hidden system
+// table is intentionally not exposed.
+func (s *ReadSnapshot) Table(name string) (*durable.Snapshot, bool) {
 	if s == nil || name != s.userName {
 		return nil, false
 	}
-	return s.cut.Collection(name)
+	return s.cut.Table(name)
 }
 
 // RangeCapture exports the private transition-capture image from the same
-// database snapshot cut as RangeSystem and the user collection.
+// database snapshot cut as RangeSystem and the user table.
 func (s *ReadSnapshot) RangeCapture(fn func(key, value []byte) error) error {
 	if s == nil || fn == nil {
 		return ErrInconsistentSnapshot
@@ -859,7 +859,7 @@ func (s *ReadSnapshot) RangeCapture(fn func(key, value []byte) error) error {
 	if s.captureName == "" {
 		return nil
 	}
-	snapshot, ok := s.cut.Collection(s.captureName)
+	snapshot, ok := s.cut.Table(s.captureName)
 	if !ok || snapshot == nil {
 		return ErrInconsistentSnapshot
 	}
@@ -872,7 +872,7 @@ func (s *ReadSnapshot) RangeSystem(fn func(key, value []byte) error) error {
 	if s == nil || fn == nil {
 		return ErrInconsistentSnapshot
 	}
-	snapshot, ok := s.cut.Collection(systemCollectionName)
+	snapshot, ok := s.cut.Table(systemTableName)
 	if !ok || snapshot == nil {
 		return ErrInconsistentSnapshot
 	}
@@ -892,7 +892,7 @@ func (s *ReadSnapshot) CanonicalImageDigest() ([32]byte, error) {
 	images := make([]SnapshotArtifactRelation, len(s.relations))
 	for i := range s.relations {
 		relation := &s.relations[i]
-		image, ok := s.cut.Collection(relation.name)
+		image, ok := s.cut.Table(relation.name)
 		if !ok || image == nil {
 			return [32]byte{}, ErrInconsistentSnapshot
 		}
@@ -902,13 +902,13 @@ func (s *ReadSnapshot) CanonicalImageDigest() ([32]byte, error) {
 		}
 		images[i] = SnapshotArtifactRelation{
 			Relation: relation.id, Kind: relation.kind,
-			Collection: []byte(relation.name), Rows: image.Len(), ImageDigest: digest,
+			Table: []byte(relation.name), Rows: image.Len(), ImageDigest: digest,
 		}
 	}
 	return canonicalBundleImageDigest(images), nil
 }
 
-// Close releases every pinned collection-generation lease. It is idempotent.
+// Close releases every pinned table-generation lease. It is idempotent.
 func (s *ReadSnapshot) Close() error {
 	if s == nil {
 		return nil
@@ -920,7 +920,7 @@ func (s *ReadSnapshot) Close() error {
 // Snapshot captures every dense relation, hidden system state, and the
 // private transition-capture target under the Machine publication lock.
 // names may be empty or contain exactly the sole user name; system and capture
-// are automatic, and capture remains inaccessible through ReadSnapshot.Collection.
+// are automatic, and capture remains inaccessible through ReadSnapshot.Table.
 func (m *Machine) Snapshot(names ...string) (*ReadSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -929,7 +929,7 @@ func (m *Machine) Snapshot(names ...string) (*ReadSnapshot, error) {
 	}
 	if len(names) > 1 || len(names) == 1 &&
 		(len(m.relations) != 1 || names[0] != m.userName) {
-		return nil, fmt.Errorf("%w: snapshot names", ErrInvalidCollection)
+		return nil, fmt.Errorf("%w: snapshot names", ErrInvalidTable)
 	}
 	cut, systemSnapshot, _, err := m.captureBundleApplyCutLocked()
 	if err != nil {

@@ -21,7 +21,7 @@ func TestPortablePartitionerCanonicalReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	opened, err := OpenPortablePartitioner(raw)
-	if err != nil || opened.Digest() != p.Digest() || opened.CollectionName() != p.CollectionName() {
+	if err != nil || opened.Digest() != p.Digest() || opened.TableName() != p.TableName() {
 		t.Fatalf("opened=%+v err=%v", opened, err)
 	}
 	again, err := AppendPortablePartitioner(nil, opened)

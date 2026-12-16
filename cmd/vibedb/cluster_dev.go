@@ -508,7 +508,7 @@ type devPrepareWAL struct {
 type devPrepareApply struct {
 	MaxSessions                      uint64   `json:"max_sessions"`
 	RetryWindow                      uint16   `json:"retry_window"`
-	MaxCollections                   int      `json:"max_collections"`
+	MaxTables                        int      `json:"max_collections"`
 	MaxDocuments                     int      `json:"max_documents"`
 	MaxBytes                         int64    `json:"max_bytes"`
 	ShardKeys                        []string `json:"shard_keys"`
@@ -522,7 +522,7 @@ type devPrepareApply struct {
 func (a devPrepareApply) equal(other devPrepareApply) bool {
 	return a.MaxSessions == other.MaxSessions &&
 		a.RetryWindow == other.RetryWindow &&
-		a.MaxCollections == other.MaxCollections &&
+		a.MaxTables == other.MaxTables &&
 		a.MaxDocuments == other.MaxDocuments &&
 		a.MaxBytes == other.MaxBytes &&
 		slices.Equal(a.ShardKeys, other.ShardKeys) &&
@@ -995,7 +995,7 @@ func devPrepareApplyProfile(
 	requestLedgerIdentity replication.Digest,
 ) devPrepareApply {
 	result := devPrepareApply{
-		MaxSessions: 128, RetryWindow: 8, MaxCollections: 16,
+		MaxSessions: 128, RetryWindow: 8, MaxTables: 16,
 		MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKeys: slices.Clone(shardKeys),
 	}
 	if requestLedgerIdentity == (replication.Digest{}) {
@@ -1324,7 +1324,7 @@ func inspectDevPreparedBundleRoute(
 		leaders:  make([]distribution.EndpointID, len(members)),
 		replicas: make([]gateway.ReplicatedReplicaDescriptor, len(members)),
 	}
-	// Cold supervisor validation opens the same SQL collections as serving
+	// Cold supervisor validation opens the same SQL tables as serving
 	// startup. A killed io_uring owner can retain kernel file references after
 	// reaping, so share one bounded lock-admission deadline across this route.
 	// Only lock acquisition waits; schema validation and recovery run once.
@@ -1569,7 +1569,7 @@ func readDevReplicatedBundleProfile(
 		len(identity.Relations) != 1+len(globals) || identity.RelationSchemaGeneration != image.SchemaGeneration ||
 		identity.RelationManifestDigest != image.LocalRelationManifestDigest ||
 		apply.ValidationDigest != image.ApplyProfileDigest || apply.MaxSessions != 128 ||
-		apply.RetryWindow != 8 || apply.TxnLimits.MaxCollections != 16 ||
+		apply.RetryWindow != 8 || apply.TxnLimits.MaxTables != 16 ||
 		apply.TxnLimits.MaxDocuments != 4096 || apply.TxnLimits.MaxBytes != 384<<20 ||
 		!apply.Placement.Equal(expectedPlacement) ||
 		!ledgerMatches {
@@ -2545,7 +2545,7 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 		RangeEndMax: placement.Range.End.Max,
 	}
 	entry.Template = devReplicaSplitTemplate{MaxSessions: prepare.Apply.MaxSessions, RetryWindow: prepare.Apply.RetryWindow,
-		TxnLimits: durable.TxnLimits{MaxCollections: prepare.Apply.MaxCollections, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
+		TxnLimits: durable.TxnLimits{MaxTables: prepare.Apply.MaxTables, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
 		Format:    placement.Format, ShardKeys: slices.Clone(placement.ShardKeys), TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		MaxBatchDocuments: limits.MaxBatchDocuments, MaxBatchBytes: limits.MaxBatchBytes}
 	for _, member := range cluster.DataMembers {

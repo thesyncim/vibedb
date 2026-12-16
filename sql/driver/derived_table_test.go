@@ -196,7 +196,7 @@ func TestTransactionDerivedTableSnapshotAndReadYourWrites(t *testing.T) {
 	}
 	defer tx.Rollback()
 
-	// These commits occur after BEGIN. Neither physical collection may leak a
+	// These commits occur after BEGIN. Neither physical table may leak a
 	// newer generation into the transaction's derived/predicate read.
 	if _, err := db.Exec(
 		`INSERT INTO docs VALUES ('{"id":"outside"}')`); err != nil {

@@ -5,10 +5,10 @@ import (
 	"io"
 )
 
-// RelationCollectionManifestDigest uses the same validated relation grammar as
-// OpenBundle without initializing a machine or changing any collection.
-func RelationCollectionManifestDigest(binding Binding, relations []RelationCollection) ([32]byte, error) {
-	_, digest, err := prepareRelationCollections(binding, relations)
+// RelationTableManifestDigest uses the same validated relation grammar as
+// OpenBundle without initializing a machine or changing any table.
+func RelationTableManifestDigest(binding Binding, relations []RelationTable) ([32]byte, error) {
+	_, digest, err := prepareRelationTables(binding, relations)
 	return digest, err
 }
 
@@ -25,7 +25,7 @@ type RestoreImageProfile struct {
 // by the verifier chunk plus the fixed relation directory, never row count.
 func RehashSnapshotArtifact(reader io.Reader, profiles []RestoreImageProfile) (SnapshotArtifactManifest, [32]byte, error) {
 	if len(profiles) == 0 || len(profiles) > replication.MaxRelationsPerBundle {
-		return SnapshotArtifactManifest{}, [32]byte{}, ErrInvalidCollection
+		return SnapshotArtifactManifest{}, [32]byte{}, ErrInvalidTable
 	}
 	hashers := make([]*canonicalImageHasher, len(profiles))
 	for i, p := range profiles {
@@ -36,7 +36,7 @@ func RehashSnapshotArtifact(reader io.Reader, profiles []RestoreImageProfile) (S
 		}
 	}
 	manifest, err := VerifySnapshotArtifact(reader, SnapshotArtifactCallbacks{Rows: func(_ SnapshotArtifactCheckpoint, rows SnapshotArtifactRows) error {
-		if rows.Collection() != SnapshotArtifactUser {
+		if rows.Table() != SnapshotArtifactUser {
 			return nil
 		}
 		i := int(rows.Relation()) - 1
@@ -44,7 +44,7 @@ func RehashSnapshotArtifact(reader io.Reader, profiles []RestoreImageProfile) (S
 			i = 0
 		}
 		if i < 0 || i >= len(hashers) {
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 		iterator := rows.Iterator()
 		for {
@@ -62,12 +62,12 @@ func RehashSnapshotArtifact(reader io.Reader, profiles []RestoreImageProfile) (S
 		return manifest, [32]byte{}, err
 	}
 	if manifest.Bundle && len(manifest.Relations) != len(profiles) || !manifest.Bundle && len(profiles) != 1 {
-		return manifest, [32]byte{}, ErrInvalidCollection
+		return manifest, [32]byte{}, ErrInvalidTable
 	}
 	relations := make([]SnapshotArtifactRelation, len(profiles))
 	for i, p := range profiles {
-		if manifest.Bundle && string(manifest.Relations[i].Collection) != p.Name || !manifest.Bundle && string(manifest.UserCollection) != p.Name {
-			return manifest, [32]byte{}, ErrInvalidCollection
+		if manifest.Bundle && string(manifest.Relations[i].Table) != p.Name || !manifest.Bundle && string(manifest.UserTable) != p.Name {
+			return manifest, [32]byte{}, ErrInvalidTable
 		}
 		relations[i].Relation = replication.RelationID(i + 1)
 		relations[i].ImageDigest = hashers[i].sum()

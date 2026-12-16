@@ -19,7 +19,7 @@ import (
 // from an in-memory and from a persisted cursor at every chunk boundary to
 // the same digest. A persisted cursor whose uncounted-row tally is altered
 // (its digest recomputed) never resumes to success; after the system
-// collection, a cursor that drops a counted row is refused at decode and one
+// table, a cursor that drops a counted row is refused at decode and one
 // that adds an uncounted row (tally raised to match) cannot reach the footer.
 func TestSnapshotCursorResumesAtEveryChunkWithUncountedRowsInterleaved(t *testing.T) {
 	r := newExecutionSessionReclaim(t)
@@ -89,12 +89,12 @@ func TestSnapshotCursorResumesAtEveryChunkWithUncountedRowsInterleaved(t *testin
 	seenLedgerOrPin, gateAfterCounted := false, false
 	if _, err := VerifySnapshotArtifact(bytes.NewReader(artifact), SnapshotArtifactCallbacks{
 		BeginChunk: func(checkpoint SnapshotArtifactCheckpoint) error {
-			if checkpoint.Collection == SnapshotArtifactSystem {
+			if checkpoint.Table == SnapshotArtifactSystem {
 				systemChunks++
 			}
 			return nil
 		},
-		Row: func(collection SnapshotArtifactCollection, key, _ []byte) error {
+		Row: func(collection SnapshotArtifactTable, key, _ []byte) error {
 			if collection != SnapshotArtifactSystem {
 				return nil
 			}
@@ -148,7 +148,7 @@ func TestSnapshotCursorResumesAtEveryChunkWithUncountedRowsInterleaved(t *testin
 		for _, from := range []*SnapshotArtifactCursor{cursor, restored} {
 			resumed, _, err := ContinueSnapshotArtifact(bytes.NewReader(artifact[split.EndOffset:]), from, SnapshotArtifactCallbacks{})
 			if err != nil || resumed.Digest != manifest.Digest {
-				t.Fatalf("resume after chunk %d (collection %d): %v", split.Sequence, split.Collection, err)
+				t.Fatalf("resume after chunk %d (collection %d): %v", split.Sequence, split.Table, err)
 			}
 		}
 		forged := append([]byte(nil), persisted...)
@@ -158,7 +158,7 @@ func TestSnapshotCursorResumesAtEveryChunkWithUncountedRowsInterleaved(t *testin
 				t.Fatalf("a cursor with a forged tally after chunk %d resumed to success", split.Sequence)
 			}
 		}
-		if split.Collection == SnapshotArtifactSystem {
+		if split.Table == SnapshotArtifactSystem {
 			continue
 		}
 		afterSystem++

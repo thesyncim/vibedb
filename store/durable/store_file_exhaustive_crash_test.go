@@ -122,7 +122,7 @@ func runFaultWorkload(t *testing.T, options Options, fc *faultController, plan s
 
 	res := faultRunResult{
 		boundaries: []int{dev.Commits()},
-		contents:   []map[string]string{snapshotCollectionContent(t, coll)},
+		contents:   []map[string]string{snapshotTableContent(t, coll)},
 	}
 	for _, op := range ops {
 		var opErr error
@@ -143,7 +143,7 @@ func runFaultWorkload(t *testing.T, options Options, fc *faultController, plan s
 			t.Fatalf("%s: unexpected workload error before any fault: %v", op.label, opErr)
 		}
 		res.boundaries = append(res.boundaries, dev.Commits())
-		res.contents = append(res.contents, snapshotCollectionContent(t, coll))
+		res.contents = append(res.contents, snapshotTableContent(t, coll))
 	}
 	res.faulted = dev.Faulted()
 	res.records = dev.Records()
@@ -153,7 +153,7 @@ func runFaultWorkload(t *testing.T, options Options, fc *faultController, plan s
 	return res
 }
 
-func snapshotCollectionContent(t *testing.T, coll *Collection) map[string]string {
+func snapshotTableContent(t *testing.T, coll *Table) map[string]string {
 	t.Helper()
 	snap, err := coll.Snapshot()
 	if err != nil {
@@ -218,7 +218,7 @@ func verifyCrashImage(t *testing.T, options Options, image []byte, legal []map[s
 	defer file.Close()
 
 	var (
-		coll     *Collection
+		coll     *Table
 		openErr  error
 		content  = map[string]string{}
 		readErr  error
@@ -394,7 +394,7 @@ func primarySplitCrashValue(i int) []byte {
 // on-disk image at whatever crash the plan induced.
 func runPrimarySplitFaultPass(
 	t *testing.T,
-	built *store.Collection,
+	built *store.Table,
 	options Options,
 	fc *faultController,
 	plan storeio.FaultPlan,
@@ -429,7 +429,7 @@ func runPrimarySplitFaultPass(
 	}
 
 	boundaries = []int{dev.Commits()}
-	contents = []map[string]string{snapshotCollectionContent(t, coll)}
+	contents = []map[string]string{snapshotTableContent(t, coll)}
 	splits = []uint64{coll.Stats().PrimaryLeafSplits}
 	for i := 0; i < ops; i++ {
 		_, opErr := coll.Put([]byte(primarySplitCrashKey(i)), primarySplitCrashValue(i))
@@ -445,7 +445,7 @@ func runPrimarySplitFaultPass(
 			t.Fatalf("insert %d: unexpected error before any fault: %v", i, opErr)
 		}
 		boundaries = append(boundaries, dev.Commits())
-		contents = append(contents, snapshotCollectionContent(t, coll))
+		contents = append(contents, snapshotTableContent(t, coll))
 		splits = append(splits, coll.Stats().PrimaryLeafSplits)
 	}
 	faulted = dev.Faulted()
@@ -478,8 +478,8 @@ func TestFilePrimaryLeafSplitCrashBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := Options{
-		Collection: store.Options{ChunkDocuments: 1},
-		Backend:    BackendPortable, ResidentBytes: 32 << 20,
+		Table:   store.Options{ChunkDocuments: 1},
+		Backend: BackendPortable, ResidentBytes: 32 << 20,
 		Durability: DurabilityBufferedVisible,
 		PageSize:   4096, MaxPageSize: 64 << 10,
 		InlineValueBytes: 2048, MaxDocumentBytes: 2048,

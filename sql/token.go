@@ -36,14 +36,14 @@ const (
 	tokMinus
 	tokSlash
 	tokPercent
-	tokConcat      // ||
-	tokDoubleColon // ::, PostgreSQL's left-chaining postfix cast operator
-	tokJSONArrow      // ->, constant JSON path segment
-	tokJSONText       // ->>, terminal JSON path segment returned as text
-	tokRegexMatch     // ~
-	tokRegexIMatch    // ~*
-	tokRegexNotMatch  // !~
-	tokRegexNotIMatch // !~*
+	tokConcat          // ||
+	tokDoubleColon     // ::, PostgreSQL's left-chaining postfix cast operator
+	tokJSONArrow       // ->, constant JSON path segment
+	tokJSONText        // ->>, terminal JSON path segment returned as text
+	tokRegexMatch      // ~
+	tokRegexIMatch     // ~*
+	tokRegexNotMatch   // !~
+	tokRegexNotIMatch  // !~*
 	tokJSONAnyKey      // ?|
 	tokJSONAllKeys     // ?&
 	tokContainedBy     // <@
@@ -470,7 +470,7 @@ func keywordOf(s string) keyword {
 	return kwNone
 }
 
-// reserved reports whether kw may not name a field or a collection unless it
+// reserved reports whether kw may not name a field or a table unless it
 // is quoted.
 //
 // The split between reserved and non-reserved words is SQL's, and it is worth

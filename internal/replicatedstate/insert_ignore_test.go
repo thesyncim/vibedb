@@ -35,7 +35,7 @@ func TestInsertIgnoreValidatesSkipsAndRetainsExactCompletion(t *testing.T) {
 			t.Fatal("retry changed outcome")
 		}
 	}
-	raw, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	raw, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found || !bytes.Equal(raw, first) {
 		t.Fatalf("raw=%q found=%v err=%v", raw, found, err)
 	}

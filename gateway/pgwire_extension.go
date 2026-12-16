@@ -342,7 +342,7 @@ func (b *PostgreSQLBackend) QueryExtensionSQL(ctx context.Context, sqlText strin
 			return nil, err
 		}
 		exec.Options.CatalogFuncs = catalogFuncs
-		driving := stmt.Collection()
+		driving := stmt.Table()
 		if driving == "" {
 			driving = deps[0]
 		}

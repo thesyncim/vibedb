@@ -217,12 +217,12 @@ func (s *Statement) proveCorrelatedPredicate(
 		return fail(predicate.Pos,
 			"correlated predicate subquery has no validated outer-reference metadata")
 	}
-	if len(s.tree.From) != 1 || s.tree.From[0].Kind != sqlast.RelationCollection {
+	if len(s.tree.From) != 1 || s.tree.From[0].Kind != sqlast.RelationTable {
 		return fail(authored.Pos,
 			"correlated predicate decorrelation requires exactly one outer physical relation")
 	}
 	if child.Set != nil || child.With != nil || len(child.From) != 1 ||
-		child.From[0].Kind != sqlast.RelationCollection || child.From[0].Name == "" {
+		child.From[0].Kind != sqlast.RelationTable || child.From[0].Name == "" {
 		return fail(correlatedChildRelationPosition(child, spec.Pos),
 			"correlated predicate decorrelation requires exactly one inner physical relation")
 	}

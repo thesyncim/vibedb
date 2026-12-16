@@ -12,7 +12,7 @@
 // Landed surface: terms, phrases with slop, AND/OR/AND NOT, match-all,
 // BM25, fuzzy, wildcard, ranges, MATCHES, proximity, span relations,
 // positional filters, SQL DDL (CREATE INDEX ... USING tin) with the ==>
-// operator, heap and durable store persistence, the Go Collection API, and
+// operator, heap and durable store persistence, the Go Table API, and
 // pgwire exposure.
 package tin
 

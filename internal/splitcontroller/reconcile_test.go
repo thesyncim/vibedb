@@ -284,7 +284,7 @@ func TestReconcileBuildsThenStagesOnePassArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	collection, err := database.CreateCollection("capture", durable.Options{OpaqueValues: true})
+	collection, err := database.CreateTable("capture", durable.Options{OpaqueValues: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +543,7 @@ func testChildTarget(
 		}
 		replicaSQL := sqldriver.ReplicatedShardStoreIdentity{
 			Binding: replicaBinding, LogID: testID(byte(60 + index)),
-			UserTable:              partitioner.CollectionName(),
+			UserTable:              partitioner.TableName(),
 			RelationManifestDigest: sha256.Sum256([]byte("child-local-relations-" + strconv.Itoa(index+1))),
 		}
 		replicaRoot := filepath.Join(root, "replica-"+strconv.Itoa(index+1))

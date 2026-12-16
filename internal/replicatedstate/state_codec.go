@@ -96,7 +96,7 @@ type State struct {
 	TransactionIntentRows    uint64
 	TransactionResidentBytes uint64
 	// RequestLedgerRows and RequestLedgerResidentBytes authenticate every
-	// request-ledger row in the hidden collection. Resident bytes are exact
+	// request-ledger row in the hidden table. Resident bytes are exact
 	// key+value bytes, independent of allocator or storage-page accounting.
 	RequestLedgerRows          uint64
 	RequestLedgerResidentBytes uint64

@@ -18,7 +18,7 @@ import (
 )
 
 // These host tests exercise catalog publication and pre-recovery rejection
-// without pretending a portable collection qualifies Linux sealed storage.
+// without pretending a portable qualifies Linux sealed storage.
 func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 	for _, kind := range []string{"empty", "dirty", "initialized"} {
 		t.Run(kind, func(t *testing.T) {
@@ -86,7 +86,7 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			if err = database.PrepareReplicatedSnapshotTarget(base, wrong); !errors.Is(err, ErrReplicatedApplyMismatch) {
 				t.Fatalf("mismatched retry: %v", err)
 			}
-			if core.checkpointGroup != nil || core.replicatedApplyCollection != nil {
+			if core.checkpointGroup != nil || core.replicatedApplyTable != nil {
 				t.Fatal("reservation initialized apply")
 			}
 		})
@@ -152,7 +152,7 @@ func TestReplicatedSnapshotTargetPrepareColdOpenInstallReopen(t *testing.T) {
 		}
 	}
 	core := target.connector.db
-	if core.checkpointGroup != nil || core.catalog.ReplicatedApply != nil || core.replicatedApplyCollection != nil {
+	if core.checkpointGroup != nil || core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil {
 		t.Fatal("cold preparation initialized a replicated state machine")
 	}
 	if _, err = target.NewSession(context.Background()); !errors.Is(err, ErrReplicatedChildStageBusy) {
@@ -240,7 +240,7 @@ func TestReplicatedSnapshotTargetPrepareColdOpenInstallReopen(t *testing.T) {
 	}
 }
 
-// Copy while the stage owns its collections, before Close can checkpoint them.
+// Copy while the stage owns its tables, before Close can checkpoint them.
 // This is the on-disk crash cut left by a killed learner after receipt and
 // before the seed certificate exists; both lost and persisted cursors resume.
 func TestReplicatedSnapshotTargetCrashWithUncheckpointedRows(t *testing.T) {

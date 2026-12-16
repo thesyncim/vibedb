@@ -343,7 +343,7 @@ func TestReplicatedApplySplitCaptureRetireReachesFollower(t *testing.T) {
 	}
 	requireSameSplitSourceState(t, executor, follower)
 	if splitCaptureCount(t, executor) != 0 || splitCaptureCount(t, follower) != 0 {
-		t.Fatalf("collections not drained: executor=%d follower=%d", splitCaptureCount(t, executor), splitCaptureCount(t, follower))
+		t.Fatalf("tables not drained: executor=%d follower=%d", splitCaptureCount(t, executor), splitCaptureCount(t, follower))
 	}
 	// The former follower leads the next split.
 	descendant := replicatedApplyDescendantPartitioner(t, base, splitSourceRetained,

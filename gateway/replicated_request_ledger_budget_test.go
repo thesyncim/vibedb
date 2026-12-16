@@ -36,7 +36,7 @@ func budgetBinding() replicatedstate.Binding {
 func newBudgetLedgerMachine(t *testing.T, capacity, cleanupReserve uint64) *replicatedstate.Machine {
 	t.Helper()
 	dir := t.TempDir()
-	open := func(name string, options durable.Options, opaque bool) replicatedstate.CollectionTarget {
+	open := func(name string, options durable.Options, opaque bool) replicatedstate.TableTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -48,10 +48,10 @@ func newBudgetLedgerMachine(t *testing.T, capacity, cleanupReserve uint64) *repl
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = collection.Close() })
-		target := replicatedstate.CollectionTarget{Collection: collection,
+		target := replicatedstate.TableTarget{Table: collection,
 			Validation:       replicatedstate.ValidationDeterministicMutation,
 			ValidationDigest: sha256.Sum256([]byte("ledger-budget-test")), Validator: routeSessionValidator{},
-			Limits: replicatedstate.CollectionLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
+			Limits: replicatedstate.TableLimits{MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(), MaxBatchBytes: collection.MaxBatchBytes()}}
 		if opaque {
 			target.Validation, target.ValidationDigest, target.Validator = replicatedstate.ValidationOpaqueBinary, [32]byte{}, nil
@@ -72,17 +72,17 @@ func newBudgetLedgerMachine(t *testing.T, capacity, cleanupReserve uint64) *repl
 	index, term := uint64(1), uint64(1)
 	bootstrap := &pb.Snapshot{Data: []byte("ledger-budget"), Metadata: &pb.SnapshotMetadata{
 		Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1}}}}
-	group, err := durable.NewCheckpointGroup(log, []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: system.Collection},
-		{Name: "docs", Collection: user.Collection},
+	group, err := durable.NewCheckpointGroup(log, []durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
 	}, durable.CheckpointGroupOptions{CheckpointEvery: 1 << 20, BufferedJournalWrites: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = group.Close() })
-	machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserCollection{Name: "docs", Target: user}, log,
+	machine, err := replicatedstate.Open(binding, bootstrap, system, replicatedstate.UserTable{Name: "docs", Target: user}, log,
 		replicatedstate.Options{
-			TxnLimits:   durable.TxnLimits{MaxCollections: 2, MaxDocuments: system.Limits.MaxDistinctMutations, MaxBytes: 128 << 20},
+			TxnLimits:   durable.TxnLimits{MaxTables: 2, MaxDocuments: system.Limits.MaxDistinctMutations, MaxBytes: 128 << 20},
 			MaxSessions: 128, RetryWindow: 8, CheckpointGroup: group,
 			RequestLedgerCapacityBytes:       capacity,
 			RequestLedgerCleanupReserveBytes: cleanupReserve,

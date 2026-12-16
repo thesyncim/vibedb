@@ -259,7 +259,7 @@ const (
 // holds no documents as a single direct 4 KiB PagePrimaryLeaf (tablet 0,
 // local 0) spanning the entire key range, with the compact summary catalog
 // already embedded. The returned PagePrimaryLeaf reference is suitable for
-// StateRoot.PrimaryRoot; once a collection grows past one leaf, structural
+// StateRoot.PrimaryRoot; once a table grows past one leaf, structural
 // splits promote it seamlessly to a full GlobalTabletCatalog.
 func BuildEmptyPrimaryGraphSummarized(
 	tx *WriteTransaction,

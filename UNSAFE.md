@@ -17,7 +17,7 @@ A reference to a slice cannot keep a mapping open.
 7. Run the matching race, checkptr, corruption, and lifecycle tests.
 
 External or mapped memory can make RSS materially larger than Go `HeapAlloc`.
-Borrowed bytes expire at the callback, snapshot, session, collection, mapping,
+Borrowed bytes expire at the callback, snapshot, session, table, mapping,
 or I/O lifetime documented by the owning API.
 
 Regenerate the inventory after a production `unsafe` import changes:

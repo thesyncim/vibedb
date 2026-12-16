@@ -362,7 +362,7 @@ func TestPrimaryBatchTopologyMacroSpillAtAnchorBoundary(t *testing.T) {
 			wantSeed = append(wantSeed, string(key))
 		}
 	}
-	checkSeed := func(label string, c *Collection) {
+	checkSeed := func(label string, c *Table) {
 		t.Helper()
 		if got := primaryExactTestKeys(t, c, "group", seedNeedle); !slices.Equal(got, wantSeed) {
 			t.Fatalf("%s seed postings = %d, want %d", label, len(got), len(wantSeed))
@@ -371,7 +371,7 @@ func TestPrimaryBatchTopologyMacroSpillAtAnchorBoundary(t *testing.T) {
 			t.Fatalf("%s batch postings = %d before logical commit, want 0", label, len(got))
 		}
 	}
-	checkCommitted := func(label string, c *Collection) {
+	checkCommitted := func(label string, c *Table) {
 		t.Helper()
 		if got := primaryExactTestKeys(t, c, "group", batchNeedle); !slices.Equal(got, wantBatch) {
 			t.Fatalf("%s batch postings = %d, want %d", label, len(got), len(wantBatch))

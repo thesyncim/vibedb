@@ -53,7 +53,7 @@ func TestCatalogStaleMutationSettlesWithoutApplying(t *testing.T) {
 			if err != nil {
 				t.Fatalf("stale catalog settlement admission=%v", err)
 			}
-			before := f.user.Collection.Len()
+			before := f.user.Table.Len()
 			if _, err = f.machine.ApplyNormal(normalMeta(4), encoded); err != nil {
 				t.Fatal(err)
 			}
@@ -62,10 +62,10 @@ func TestCatalogStaleMutationSettlesWithoutApplying(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := replication.OpenCompletion(completion.Bytes)
-			if err != nil || result.ResultCode != ResultStaleFence || f.user.Collection.Len() != before {
-				t.Fatalf("result=%d rows=%d err=%v", result.ResultCode, f.user.Collection.Len(), err)
+			if err != nil || result.ResultCode != ResultStaleFence || f.user.Table.Len() != before {
+				t.Fatalf("result=%d rows=%d err=%v", result.ResultCode, f.user.Table.Len(), err)
 			}
-			reopened, err := Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user}, f.log, f.machine.options)
+			reopened, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, f.machine.options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +76,7 @@ func TestCatalogStaleMutationSettlesWithoutApplying(t *testing.T) {
 				t.Fatal(err)
 			}
 			retry, err := reopened.LookupCompletion(encoded)
-			if err != nil || !bytes.Equal(retry.Bytes, completion.Bytes) || !bytes.Equal(encoded, exact) || f.user.Collection.Len() != before {
+			if err != nil || !bytes.Equal(retry.Bytes, completion.Bytes) || !bytes.Equal(encoded, exact) || f.user.Table.Len() != before {
 				t.Fatalf("settlement replay changed outcome or data: %v", err)
 			}
 		})

@@ -105,7 +105,7 @@ func putFTSMergeScratch(sc *ftsMergeScratch) {
 // top-level ==> full-text predicate and SCORE() in SELECT and/or ORDER BY that
 // can execute via two-phase exact global-BM25 scatter-gather.
 func planDistributedFTS(stmt *sqlast.SelectStmt, sqlText string) (*preparedFTSPlan, []OrderKey, bool) {
-	if stmt == nil || len(stmt.From) != 1 || stmt.From[0].Kind != sqlast.RelationCollection {
+	if stmt == nil || len(stmt.From) != 1 || stmt.From[0].Kind != sqlast.RelationTable {
 		return nil, nil, false
 	}
 	if stmt.Distinct || len(stmt.DistinctOnExprs()) != 0 ||

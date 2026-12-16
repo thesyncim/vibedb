@@ -11,39 +11,39 @@ import (
 )
 
 const (
-	// MaxSnapshotCollections bounds the caller-owned catalog accepted by
-	// SnapshotCollectionsInto. A million members is already far beyond a
+	// MaxSnapshotTables bounds the caller-owned catalog accepted by
+	// SnapshotTablesInto. A million members is already far beyond a
 	// practical process-local durable catalog, while fixing the maximum retained
 	// metadata and the amount of work one capture can request.
-	MaxSnapshotCollections = 1 << 20
+	MaxSnapshotTables = 1 << 20
 )
 
 var (
-	// ErrSnapshotCollectionsLimit reports an external catalog larger than the
+	// ErrSnapshotTablesLimit reports an external catalog larger than the
 	// reusable capture API's documented finite bound.
-	ErrSnapshotCollectionsLimit = errors.New(
-		"vibedb: durable snapshot collection limit exceeded",
+	ErrSnapshotTablesLimit = errors.New(
+		"vibedb: durable snapshot table limit exceeded",
 	)
 )
 
-var nextCollectionSnapshotOrder atomic.Uint64
+var nextTableSnapshotOrder atomic.Uint64
 
-func (c *Collection) snapshotOrderID() uint64 {
+func (c *Table) snapshotOrderID() uint64 {
 	if id := c.snapshotOrder.Load(); id != 0 {
 		return id
 	}
-	id := nextCollectionSnapshotOrder.Add(1)
+	id := nextTableSnapshotOrder.Add(1)
 	if c.snapshotOrder.CompareAndSwap(0, id) {
 		return id
 	}
 	return c.snapshotOrder.Load()
 }
 
-func sortCollectionSnapshotOrder(collections []*Collection) {
+func sortTableSnapshotOrder(collections []*Table) {
 	for _, collection := range collections {
 		collection.snapshotOrderID()
 	}
-	slices.SortFunc(collections, func(a, b *Collection) int {
+	slices.SortFunc(collections, func(a, b *Table) int {
 		left, right := a.snapshotOrder.Load(), b.snapshotOrder.Load()
 		switch {
 		case left < right:
@@ -56,12 +56,12 @@ func sortCollectionSnapshotOrder(collections []*Collection) {
 	})
 }
 
-func sortNamedCollectionSnapshotOrder(ordered []NamedCollection) {
+func sortNamedTableSnapshotOrder(ordered []NamedTable) {
 	for i := range ordered {
-		ordered[i].Collection.snapshotOrderID()
+		ordered[i].Table.snapshotOrderID()
 	}
-	slices.SortFunc(ordered, func(a, b NamedCollection) int {
-		left, right := a.Collection.snapshotOrder.Load(), b.Collection.snapshotOrder.Load()
+	slices.SortFunc(ordered, func(a, b NamedTable) int {
+		left, right := a.Table.snapshotOrder.Load(), b.Table.snapshotOrder.Load()
 		switch {
 		case left < right:
 			return -1
@@ -78,23 +78,23 @@ func sortNamedCollectionSnapshotOrder(ordered []NamedCollection) {
 // can undo exactly that much in LIFO order, whether the cut completed or a
 // materialize aborted it midway.
 type snapshotCutHold struct {
-	order   []*Collection
+	order   []*Table
 	gates   int
 	writers int
 }
 
-// seizeSnapshotCut holds the cut over collections given in a total lock order.
+// seizeSnapshotCut holds the cut over tables given in a total lock order.
 // It is the shared acquisition both database-cut entry points use:
 // [Database.SnapshotInto] over its process-global snapshotOrder, and
-// [SnapshotCollections] over the same handle order derived from caller-owned
-// collections. Using one order everywhere is what lets overlapping catalogs that
+// [SnapshotTables] over the same handle order derived from caller-owned
+// tables. Using one order everywhere is what lets overlapping catalogs that
 // name the same handles differently avoid choosing opposite lock orders.
 //
-// It locks every writer first, then walks the collections a second time,
+// It locks every writer first, then walks the tables a second time,
 // materializing each deferred primary lane under its writer and immediately
-// taking that collection's read publication gate. The materialize and the read
-// gate interleave per collection, and that interleave is the whole correctness
-// of the cut: materializePrimaryParentsLocked publishes under the collection's
+// taking that table's read publication gate. The materialize and the read
+// gate interleave per table, and that interleave is the whole correctness
+// of the cut: materializePrimaryParentsLocked publishes under the table's
 // snapshotGate WRITE side, so if every materialize ran before any read gate, a
 // capture that blocked materializing some member — contending an in-flight
 // committer-callback promotion that takes the gate WITHOUT the writer lock —
@@ -103,7 +103,7 @@ type snapshotCutHold struct {
 // materializing member X+1 means the capture already holds every earlier
 // member's gate the instant it can block. That is exactly what
 // TestDurableDatabaseSnapshotHoldsEveryGateAtOnce and
-// TestSnapshotCollectionsHoldsEveryPublicationGate assert.
+// TestSnapshotTablesHoldsEveryPublicationGate assert.
 //
 // By return every writer and every read gate is held; the caller pins each
 // member with the whole cut seized, then calls release. Deadlock freedom: a
@@ -112,7 +112,7 @@ type snapshotCutHold struct {
 // or any gate this hold owns, so ordered acquisition over the fixed member set
 // cannot cycle. On a materialize error the partial hold is released and the
 // error returned.
-func seizeSnapshotCut(order []*Collection) (snapshotCutHold, error) {
+func seizeSnapshotCut(order []*Table) (snapshotCutHold, error) {
 	hold := snapshotCutHold{order: order}
 	for _, collection := range order {
 		collection.writer.Lock()
@@ -139,10 +139,10 @@ func seizeSnapshotCut(order []*Collection) (snapshotCutHold, error) {
 }
 
 // seizeSnapshotCutContext is the cancellable external-catalog variant. The
-// ordinary Database and SnapshotCollections paths stay on seizeSnapshotCut, so
+// ordinary Database and SnapshotTables paths stay on seizeSnapshotCut, so
 // opting out of cancellation adds no context branch to their acquisition loops.
 func seizeSnapshotCutContext(
-	ctx context.Context, order []*Collection,
+	ctx context.Context, order []*Table,
 ) (snapshotCutHold, error) {
 	hold := snapshotCutHold{order: order}
 	for _, collection := range order {
@@ -213,10 +213,10 @@ func (h snapshotCutHold) release() {
 // [Database] at one instant. Its zero value is an empty snapshot.
 //
 // It must be closed. Unlike a heap [store.DatabaseSnapshot], which retains
-// nothing but Go pointers, this one holds one generation lease per collection,
-// and a lease blocks reuse of every extent its collection's writer retires
+// nothing but Go pointers, this one holds one generation lease per table,
+// and a lease blocks reuse of every extent its table's writer retires
 // after the snapshot was taken. Holding one open across a sustained write loop
-// fills Options.MaxRetiredExtents on every collection it covers, not just one.
+// fills Options.MaxRetiredExtents on every table it covers, not just one.
 // Prefer one database snapshot per query.
 //
 // # What the cut guarantees
@@ -225,12 +225,12 @@ func (h snapshotCutHold) release() {
 // is worth being exact, because the guarantee is strong in one direction and
 // deliberately silent in another.
 //
-// Every collection's lease is acquired while every collection's snapshotGate is
+// Every table's lease is acquired while every table's snapshotGate is
 // held on its read side. A commit takes that gate's write side across the
-// instant it swaps its collection's state pointer, so for the whole interval
+// instant it swaps its table's state pointer, so for the whole interval
 // during which this snapshot loads state pointers and acquires leases, no
-// collection in the database can publish. The set of generations captured is
-// therefore a set that genuinely coexisted: there is no pair of collections A
+// table in the database can publish. The set of generations captured is
+// therefore a set that genuinely coexisted: there is no pair of tables A
 // and B for which the snapshot holds a generation of A that had already been
 // replaced when the captured generation of B was published. That is the absence
 // of snapshot skew, and it is exactly what a join needs — a join resolving
@@ -239,7 +239,7 @@ func (h snapshotCutHold) release() {
 // than merely unlikely.
 //
 // The leases are what carry the cut forward in time. Once acquired, each pins
-// its collection's captured generation against the extent reclaimer, so every
+// its table's captured generation against the extent reclaimer, so every
 // page the snapshot may read stays readable no matter how many commits land
 // afterwards. The cut is thus consistent at capture and stable thereafter, and
 // those are two separate mechanisms — the gates give the first, the leases the
@@ -248,31 +248,31 @@ func (h snapshotCutHold) release() {
 // # What the cut does not guarantee
 //
 // It does not invent atomicity for independent point writes. An application
-// that puts one document into orders through Collection.Update and then
+// that puts one document into orders through Table.Update and then
 // another into customers through a second Update has performed two commits, and
 // a snapshot may legitimately fall between them. Database.Update (and
-// UpdateCollections) is the cross-collection transaction: its decision-log
+// UpdateTables) is the cross-table transaction: its decision-log
 // sync is the sole commit point, every target publishes under gates held
-// at once, and this cut therefore never observes a torn multi-collection
+// at once, and this cut therefore never observes a torn multi-table
 // commit. The snapshot is consistent with respect to the database's own
 // commits — including those transactions — not with respect to an
 // application's intent that spans several independent ones.
 //
 // It does not survive a crash as a lease. A lease is process memory, not a
 // durable reservation. After a restart OpenDatabase reconciles txn.vtm against
-// each collection's journal so every decided multi-collection transaction is
+// each table's journal so every decided multi-table transaction is
 // all-committed or all-aborted across targets; independent
-// single-collection commits recover per file as before. Consistency of this
+// single-table commits recover per file as before. Consistency of this
 // snapshot value is still a read-time property of a running process.
 //
 // It is not a timestamp, and this is the limitation that matters for where the
 // engine might go next. The cut is established by mutual exclusion: it works
-// because every writer to every collection in the database must pass through a
+// because every writer to every table in the database must pass through a
 // gate that this process holds. A distributed version has no such gate — locks
 // do not cross machines, and a remote writer cannot be made to block on a
 // mutex here — so the same guarantee would have to be rebuilt on a
-// timestamp-based cut: a version counter each collection's commit stamps its
-// state with, and a read that selects, per collection, the newest state at or
+// timestamp-based cut: a version counter each table's commit stamps its
+// state with, and a read that selects, per table, the newest state at or
 // below a chosen cut timestamp. That is a different mechanism with a different
 // cost profile (it needs multi-version retention rather than momentary
 // exclusion), and it is deliberately not what this is. Nothing here should be
@@ -290,12 +290,12 @@ type DatabaseSnapshot struct {
 
 	// ordered and gateOrder are external-catalog capture scratch. They are
 	// cleared before every return so a reusable destination never retains caller
-	// strings or collection handles after the capture.
-	ordered   []NamedCollection
-	gateOrder []*Collection
+	// strings or table handles after the capture.
+	ordered   []NamedTable
+	gateOrder []*Table
 }
 
-// A databaseSnapshotEntry binds one collection name to its captured view.
+// A databaseSnapshotEntry binds one table name to its captured view.
 type databaseSnapshotEntry struct {
 	name string
 	// snapshot is non-nil only while this entry is published. storage remains
@@ -305,72 +305,72 @@ type databaseSnapshotEntry struct {
 	storage  *Snapshot
 }
 
-// A NamedCollection binds an application-owned collection handle to the name
+// A NamedTable binds an application-owned table handle to the name
 // a [DatabaseSnapshot] uses to resolve it.
 //
-// It is the adapter for catalogs that own durable collections themselves
-// instead of using [Database]. Collection may be nil to represent a cataloged
-// collection that is still logically empty and has no backing file yet.
-type NamedCollection struct {
-	Name       string
-	Collection *Collection
+// It is the adapter for catalogs that own durable tables themselves
+// instead of using [Database]. Table may be nil to represent a cataloged
+// table that is still logically empty and has no backing file yet.
+type NamedTable struct {
+	Name  string
+	Table *Table
 	// BatchDocumentsHint bounds only the initial dedup-map reservation used by
-	// UpdateCollections. Zero preserves the collection-wide maximum. A precise
+	// UpdateTables. Zero preserves the table-wide maximum. A precise
 	// hot-path hint avoids reserving a cold maintenance batch (for example a
 	// retry-ring release) on every small transaction; the batch still grows up
-	// to the collection's hard MaxBatchDocuments limit.
+	// to the table's hard MaxBatchDocuments limit.
 	BatchDocumentsHint int
 }
 
-// SnapshotCollections captures application-owned collections at one instant.
+// SnapshotTables captures application-owned tables at one instant.
 //
 // It provides the same no-skew cut as [Database.Snapshot], but leaves catalog
 // ownership with the caller. The input slice is copied and sorted; callers may
 // reuse it as soon as this function returns. Names must be non-empty and
-// unique, and one collection handle may not be published under two names.
-// Gates are acquired by a process-global collection identity, not by these
+// unique, and one table handle may not be published under two names.
+// Gates are acquired by a process-global table identity, not by these
 // caller-selected names, so overlapping captures cannot choose opposite lock
 // orders when two catalogs name the same handles differently.
 //
-// A nil Collection is retained as a cataloged empty collection. This supports
+// A nil Table is retained as a cataloged empty table. This supports
 // catalogs that defer allocating a durable file until the first write without
 // making an empty relation indistinguishable from an absent one.
 //
-// The returned snapshot owns one generation lease per non-empty collection
+// The returned snapshot owns one generation lease per non-empty table
 // and must be closed.
-func SnapshotCollections(collections []NamedCollection) (DatabaseSnapshot, error) {
+func SnapshotTables(collections []NamedTable) (DatabaseSnapshot, error) {
 	if len(collections) == 0 {
 		return DatabaseSnapshot{}, nil
 	}
 	ordered := slices.Clone(collections)
-	slices.SortFunc(ordered, func(a, b NamedCollection) int {
+	slices.SortFunc(ordered, func(a, b NamedTable) int {
 		return strings.Compare(a.Name, b.Name)
 	})
-	seen := make(map[*Collection]string, len(ordered))
+	seen := make(map[*Table]string, len(ordered))
 	for i := range ordered {
 		entry := &ordered[i]
 		if entry.Name == "" {
-			return DatabaseSnapshot{}, ErrCollectionName
+			return DatabaseSnapshot{}, ErrTableName
 		}
 		if i != 0 && ordered[i-1].Name == entry.Name {
-			return DatabaseSnapshot{}, ErrCollectionExists
+			return DatabaseSnapshot{}, ErrTableExists
 		}
-		if entry.Collection == nil {
+		if entry.Table == nil {
 			continue
 		}
-		if previous, exists := seen[entry.Collection]; exists {
+		if previous, exists := seen[entry.Table]; exists {
 			return DatabaseSnapshot{}, fmt.Errorf(
-				"vibedb: one durable collection cannot be cataloged as both %q and %q",
+				"vibedb: one durable table cannot be cataloged as both %q and %q",
 				previous, entry.Name)
 		}
-		seen[entry.Collection] = entry.Name
+		seen[entry.Table] = entry.Name
 	}
 
-	gateOrder := make([]*Collection, 0, len(seen))
+	gateOrder := make([]*Table, 0, len(seen))
 	for collection := range seen {
 		gateOrder = append(gateOrder, collection)
 	}
-	sortCollectionSnapshotOrder(gateOrder)
+	sortTableSnapshotOrder(gateOrder)
 
 	// Seize the whole cut over the process-global handle order, then pin the
 	// members with every writer and publication gate held at once. Rejecting one
@@ -396,9 +396,9 @@ func SnapshotCollections(collections []NamedCollection) (DatabaseSnapshot, error
 	for i := range ordered {
 		entry := &ordered[i]
 		var snapshot *Snapshot
-		if entry.Collection != nil {
+		if entry.Table != nil {
 			var err error
-			snapshot, err = entry.Collection.snapshotGateHeld()
+			snapshot, err = entry.Table.snapshotGateHeld()
 			if err != nil {
 				_ = result.Close()
 				return DatabaseSnapshot{}, err
@@ -411,54 +411,54 @@ func SnapshotCollections(collections []NamedCollection) (DatabaseSnapshot, error
 	return result, nil
 }
 
-// SnapshotCollectionsInto captures application-owned collections into reusable
-// caller-owned storage. It has the same name, ordering, nil-collection, cut,
-// and lease semantics as [SnapshotCollections], with a finite catalog bound of
-// [MaxSnapshotCollections].
+// SnapshotTablesInto captures application-owned tables into reusable
+// caller-owned storage. It has the same name, ordering, nil-table, cut,
+// and lease semantics as [SnapshotTables], with a finite catalog bound of
+// [MaxSnapshotTables].
 //
 // dst is closed before validation or capture starts. On every return with an
 // error its previous capture and every partially acquired new lease have been
-// released, Len reports zero, and no collection is published through dst.
+// released, Len reports zero, and no table is published through dst.
 // Successful calls copy names into destination-owned immutable strings, so the
 // input slice and its strings may be reused immediately. After one successful
 // call for a stable catalog, the take/use/close loop allocates nothing: dst
 // retains its ordering buffers, names, entry bank, and one Snapshot object per
-// materialized collection.
+// materialized table.
 //
 // dst is single-consumer and must not be copied or accessed concurrently with
-// this call. A nil Collection remains a cataloged empty collection, exactly as
-// in SnapshotCollections.
-func SnapshotCollectionsInto(
-	dst *DatabaseSnapshot, collections []NamedCollection,
+// this call. A nil Table remains a cataloged empty table, exactly as
+// in SnapshotTables.
+func SnapshotTablesInto(
+	dst *DatabaseSnapshot, collections []NamedTable,
 ) error {
-	return snapshotCollectionsInto(nil, dst, collections)
+	return snapshotTablesInto(nil, dst, collections)
 }
 
-// SnapshotCollectionsIntoContext is [SnapshotCollectionsInto] with cooperative
+// SnapshotTablesIntoContext is [SnapshotTablesInto] with cooperative
 // cancellation before and after ordering, while acquiring each writer/gate,
-// and while pinning each collection. Cancellation never publishes a partial
+// and while pinning each table. Cancellation never publishes a partial
 // destination. A cancellation that arrives while waiting for a mutex is
 // observed immediately after that mutex is acquired; Go mutexes do not expose
 // a cancellable blocking acquisition.
-func SnapshotCollectionsIntoContext(
+func SnapshotTablesIntoContext(
 	ctx context.Context,
 	dst *DatabaseSnapshot,
-	collections []NamedCollection,
+	collections []NamedTable,
 ) error {
 	if ctx == nil {
-		return snapshotCollectionsInto(nil, dst, collections)
+		return snapshotTablesInto(nil, dst, collections)
 	}
-	return snapshotCollectionsInto(ctx, dst, collections)
+	return snapshotTablesInto(ctx, dst, collections)
 }
 
-func snapshotCollectionsInto(
+func snapshotTablesInto(
 	ctx context.Context,
 	dst *DatabaseSnapshot,
-	collections []NamedCollection,
+	collections []NamedTable,
 ) error {
 	if dst == nil {
 		return fmt.Errorf(
-			"vibedb: SnapshotCollectionsInto requires non-nil destination",
+			"vibedb: SnapshotTablesInto requires non-nil destination",
 		)
 	}
 	if err := dst.Close(); err != nil {
@@ -467,11 +467,11 @@ func snapshotCollectionsInto(
 	if err := snapshotCaptureContextErr(ctx); err != nil {
 		return err
 	}
-	if len(collections) > MaxSnapshotCollections {
+	if len(collections) > MaxSnapshotTables {
 		return fmt.Errorf(
 			"%w: %d > %d",
-			ErrSnapshotCollectionsLimit, len(collections),
-			MaxSnapshotCollections,
+			ErrSnapshotTablesLimit, len(collections),
+			MaxSnapshotTables,
 		)
 	}
 	if len(collections) == 0 {
@@ -480,9 +480,9 @@ func snapshotCollectionsInto(
 
 	dst.ordered = slices.Grow(dst.ordered[:0], len(collections))
 	dst.ordered = append(dst.ordered, collections...)
-	defer dst.clearSnapshotCollectionScratch()
+	defer dst.clearSnapshotTableScratch()
 
-	slices.SortFunc(dst.ordered, func(a, b NamedCollection) int {
+	slices.SortFunc(dst.ordered, func(a, b NamedTable) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	if err := snapshotCaptureContextErr(ctx); err != nil {
@@ -493,20 +493,20 @@ func snapshotCollectionsInto(
 	for i := range dst.ordered {
 		entry := &dst.ordered[i]
 		if entry.Name == "" {
-			return ErrCollectionName
+			return ErrTableName
 		}
 		if i != 0 && dst.ordered[i-1].Name == entry.Name {
-			return ErrCollectionExists
+			return ErrTableExists
 		}
-		if entry.Collection != nil {
-			dst.gateOrder = append(dst.gateOrder, entry.Collection)
+		if entry.Table != nil {
+			dst.gateOrder = append(dst.gateOrder, entry.Table)
 		}
 		if err := snapshotCaptureContextErr(ctx); err != nil {
 			return err
 		}
 	}
 
-	sortCollectionSnapshotOrder(dst.gateOrder)
+	sortTableSnapshotOrder(dst.gateOrder)
 	if err := snapshotCaptureContextErr(ctx); err != nil {
 		return err
 	}
@@ -514,11 +514,11 @@ func snapshotCollectionsInto(
 		if dst.gateOrder[i-1] != dst.gateOrder[i] {
 			continue
 		}
-		first, second := duplicateCollectionNames(
+		first, second := duplicateTableNames(
 			dst.ordered, dst.gateOrder[i],
 		)
 		return fmt.Errorf(
-			"vibedb: one durable collection cannot be cataloged as both %q and %q",
+			"vibedb: one durable table cannot be cataloged as both %q and %q",
 			first, second,
 		)
 	}
@@ -531,7 +531,7 @@ func snapshotCollectionsInto(
 			entry.name = strings.Clone(input.Name)
 		}
 		entry.snapshot = nil
-		if input.Collection != nil && entry.storage == nil {
+		if input.Table != nil && entry.storage == nil {
 			entry.storage = new(Snapshot)
 		}
 	}
@@ -571,11 +571,11 @@ func snapshotCollectionsInto(
 			return err
 		}
 		input := &dst.ordered[i]
-		if input.Collection == nil {
+		if input.Table == nil {
 			continue
 		}
 		entry := &staged[i]
-		if err := input.Collection.snapshotGateHeldInto(entry.storage); err != nil {
+		if err := input.Table.snapshotGateHeldInto(entry.storage); err != nil {
 			closeDatabaseSnapshotEntries(staged)
 			return err
 		}
@@ -591,7 +591,7 @@ func snapshotCollectionsInto(
 	return nil
 }
 
-func commonCheckpointGroup(collections []*Collection) *CheckpointGroup {
+func commonCheckpointGroup(collections []*Table) *CheckpointGroup {
 	var group *CheckpointGroup
 	for _, collection := range collections {
 		if collection == nil {
@@ -612,11 +612,11 @@ func commonCheckpointGroup(collections []*Collection) *CheckpointGroup {
 	return group
 }
 
-func duplicateCollectionNames(
-	ordered []NamedCollection, collection *Collection,
+func duplicateTableNames(
+	ordered []NamedTable, collection *Table,
 ) (first, second string) {
 	for i := range ordered {
-		if ordered[i].Collection != collection {
+		if ordered[i].Table != collection {
 			continue
 		}
 		if first == "" {
@@ -638,7 +638,7 @@ func (s *DatabaseSnapshot) prepareSnapshotEntries(
 	return s.storage[:count]
 }
 
-func (s *DatabaseSnapshot) clearSnapshotCollectionScratch() {
+func (s *DatabaseSnapshot) clearSnapshotTableScratch() {
 	clear(s.ordered)
 	s.ordered = s.ordered[:0]
 	clear(s.gateOrder)
@@ -658,20 +658,20 @@ func closeDatabaseSnapshotEntries(entries []databaseSnapshotEntry) error {
 	return first
 }
 
-// Snapshot captures every cataloged collection at one instant, acquiring one
-// generation lease per collection. The caller must Close the result.
+// Snapshot captures every cataloged table at one instant, acquiring one
+// generation lease per table. The caller must Close the result.
 //
-// It briefly holds every collection's publication gate, so it blocks concurrent
+// It briefly holds every table's publication gate, so it blocks concurrent
 // commits across the database for the duration of the capture — the time to
-// load one pointer and acquire one lease per collection — and a commit already
+// load one pointer and acquire one lease per table — and a commit already
 // in progress delays it. Reads are unaffected: existing snapshots are
-// untouched and single-collection [Collection.Snapshot] is unchanged.
+// untouched and single-table [Table.Snapshot] is unchanged.
 //
-// A collection created after Snapshot returns is absent from the result. One
-// dropped afterwards is a caller error, because [Database.DropCollection]
-// closes the collection and its open snapshots must be closed first.
+// A table created after Snapshot returns is absent from the result. One
+// dropped afterwards is a caller error, because [Database.DropTable]
+// closes the table and its open snapshots must be closed first.
 //
-// If any collection's lease cannot be acquired — the usual reason is
+// If any table's lease cannot be acquired — the usual reason is
 // Options.MaxSnapshotLeases exhausted by snapshots that were never closed — the
 // leases already taken are released and the error is returned, so a failed
 // capture pins nothing.
@@ -682,13 +682,13 @@ func (d *Database) Snapshot() (DatabaseSnapshot, error) {
 }
 
 // SnapshotInto is [Database.Snapshot] writing into caller-owned storage,
-// reusing dst's entry bank and one Snapshot object per collection. It is the
+// reusing dst's entry bank and one Snapshot object per table. It is the
 // form a query loop uses: after the destination reaches the catalog's high-water
 // size, taking and closing a stable catalog allocates nothing.
 //
 // dst is closed first if it holds a previous capture, because silently
 // overwriting it would leak that capture's leases — and a leaked lease does not
-// merely waste memory, it wedges its collection's writer once
+// merely waste memory, it wedges its table's writer once
 // Options.MaxRetiredExtents fills.
 func (d *Database) SnapshotInto(dst *DatabaseSnapshot) error {
 	if dst == nil {
@@ -701,7 +701,7 @@ func (d *Database) SnapshotInto(dst *DatabaseSnapshot) error {
 	if d == nil {
 		return ErrDatabaseClosed
 	}
-	// The catalog lock is held throughout: it keeps the collection set stable
+	// The catalog lock is held throughout: it keeps the table set stable
 	// between choosing the lock order and releasing the last gate, which is what
 	// makes the order a total order over a fixed set rather than over a set that
 	// can grow mid-acquisition.
@@ -717,10 +717,10 @@ func (d *Database) SnapshotInto(dst *DatabaseSnapshot) error {
 	// Seize the cut over the process-global handle order (snapshotOrder, kept in
 	// lock step with the name-ordered d.order by reorder so this stays
 	// allocation-free). Every writer and publication gate is held on return, the
-	// same interleaved materialize-then-gate discipline SnapshotCollections uses;
+	// same interleaved materialize-then-gate discipline SnapshotTables uses;
 	// see seizeSnapshotCut for why the two must interleave to keep the cut from
 	// skewing. Handle order rather than name order is what lets a capture that
-	// overlaps a caller-owned SnapshotCollections avoid the opposite lock order.
+	// overlaps a caller-owned SnapshotTables avoid the opposite lock order.
 	staged := dst.prepareSnapshotEntries(len(d.order))
 	for i, source := range d.order {
 		entry := &staged[i]
@@ -756,13 +756,13 @@ func (d *Database) SnapshotInto(dst *DatabaseSnapshot) error {
 }
 
 // snapshotGateHeld acquires a generation lease with the caller already holding
-// the collection's publication gate on its read side.
+// the table's publication gate on its read side.
 //
-// It exists so a multi-collection capture can hold every gate across every
-// lease acquisition. [Collection.Snapshot] cannot be reused for that: it takes
-// and releases the gate itself, and releasing between two collections is
+// It exists so a multi-table capture can hold every gate across every
+// lease acquisition. [Table.Snapshot] cannot be reused for that: it takes
+// and releases the gate itself, and releasing between two tables is
 // precisely the window that makes two independent snapshots skew.
-func (c *Collection) snapshotGateHeld() (*Snapshot, error) {
+func (c *Table) snapshotGateHeld() (*Snapshot, error) {
 	if c == nil {
 		return nil, ErrClosed
 	}
@@ -774,9 +774,9 @@ func (c *Collection) snapshotGateHeld() (*Snapshot, error) {
 }
 
 // snapshotGateHeldInto is snapshotGateHeld using reusable caller-owned
-// Snapshot storage. The caller holds the collection's publication gate and
-// writer lock as part of a multi-collection cut.
-func (c *Collection) snapshotGateHeldInto(snapshot *Snapshot) error {
+// Snapshot storage. The caller holds the table's publication gate and
+// writer lock as part of a multi-table cut.
+func (c *Table) snapshotGateHeldInto(snapshot *Snapshot) error {
 	if c == nil {
 		return ErrClosed
 	}
@@ -792,8 +792,8 @@ func (c *Collection) snapshotGateHeldInto(snapshot *Snapshot) error {
 }
 
 // snapshotGateHeldFreshInto binds unowned storage. The caller has already
-// validated/reset the destination and holds the multi-collection cut.
-func (c *Collection) snapshotGateHeldFreshInto(snapshot *Snapshot) error {
+// validated/reset the destination and holds the multi-table cut.
+func (c *Table) snapshotGateHeldFreshInto(snapshot *Snapshot) error {
 	state, stateErr := c.readerFileState()
 	if stateErr != nil {
 		return stateErr
@@ -821,12 +821,12 @@ func (c *Collection) snapshotGateHeldFreshInto(snapshot *Snapshot) error {
 	return nil
 }
 
-// Collection returns the captured view of name, reporting whether the
-// collection was cataloged when the snapshot was taken. The returned snapshot
+// Table returns the captured view of name, reporting whether the
+// table was cataloged when the snapshot was taken. The returned snapshot
 // stays owned by the DatabaseSnapshot; closing it individually is not required
 // and closing it early would invalidate the cut for every other reader of the
 // same capture.
-func (s DatabaseSnapshot) Collection(name string) (*Snapshot, bool) {
+func (s DatabaseSnapshot) Table(name string) (*Snapshot, bool) {
 	i, found := slices.BinarySearchFunc(
 		s.entries, name,
 		func(entry databaseSnapshotEntry, target string) int {
@@ -839,11 +839,11 @@ func (s DatabaseSnapshot) Collection(name string) (*Snapshot, bool) {
 	return s.entries[i].snapshot, true
 }
 
-// CollectionHandle returns the captured view for an exact pre-opened durable
+// TableHandle returns the captured view for an exact pre-opened durable
 // handle. It performs no string construction or comparison. Database-wide
 // captures are catalog-bounded, so a compact linear probe keeps relation-aware
 // replicated planning allocation-free without adding another lookup map.
-func (s DatabaseSnapshot) CollectionHandle(collection *Collection) (*Snapshot, bool) {
+func (s DatabaseSnapshot) TableHandle(collection *Table) (*Snapshot, bool) {
 	if collection == nil {
 		return nil, false
 	}
@@ -856,10 +856,10 @@ func (s DatabaseSnapshot) CollectionHandle(collection *Collection) (*Snapshot, b
 	return nil, false
 }
 
-// Len returns the number of collections the snapshot captured.
+// Len returns the number of tables the snapshot captured.
 func (s DatabaseSnapshot) Len() int { return len(s.entries) }
 
-// AppendNames appends the captured collection names to dst in name order.
+// AppendNames appends the captured table names to dst in name order.
 func (s DatabaseSnapshot) AppendNames(dst []string) []string {
 	for _, entry := range s.entries {
 		dst = append(dst, entry.name)
@@ -867,7 +867,7 @@ func (s DatabaseSnapshot) AppendNames(dst []string) []string {
 	return dst
 }
 
-// All iterates the captured collections in name order.
+// All iterates the captured tables in name order.
 func (s DatabaseSnapshot) All(fn func(name string, snapshot *Snapshot) bool) {
 	for _, entry := range s.entries {
 		if !fn(entry.name, entry.snapshot) {
@@ -876,9 +876,9 @@ func (s DatabaseSnapshot) All(fn func(name string, snapshot *Snapshot) bool) {
 	}
 }
 
-// Close releases every captured collection's generation lease. It is
+// Close releases every captured table's generation lease. It is
 // idempotent, and it reports the first error while still closing the rest —
-// a lease left held would wedge its collection's writer, which is worse than
+// a lease left held would wedge its table's writer, which is worse than
 // losing the second error message.
 //
 // The entry storage is kept so a [Database.SnapshotInto] loop stays warm; only

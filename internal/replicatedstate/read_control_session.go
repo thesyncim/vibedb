@@ -15,7 +15,7 @@ func (s *ReadSnapshot) TopologySession(tenant []byte, client replication.ID128) 
 	if s == nil || len(tenant) == 0 || client == (replication.ID128{}) {
 		return SessionView{}, SessionSlotView{}, false, ErrInconsistentSnapshot
 	}
-	system, ok := s.cut.Collection(systemCollectionName)
+	system, ok := s.cut.Table(systemTableName)
 	if !ok || system == nil {
 		return SessionView{}, SessionSlotView{}, false, ErrInconsistentSnapshot
 	}
@@ -62,7 +62,7 @@ func (s *ReadSnapshot) SplitCaptureActivationRecord() (SplitCaptureActivation, b
 	if s == nil {
 		return SplitCaptureActivation{}, false, ErrInconsistentSnapshot
 	}
-	system, ok := s.cut.Collection(systemCollectionName)
+	system, ok := s.cut.Table(systemTableName)
 	if !ok || system == nil {
 		return SplitCaptureActivation{}, false, ErrInconsistentSnapshot
 	}

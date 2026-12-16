@@ -376,7 +376,7 @@ func (r *setSQLValuesRunner) NumParams() int {
 	return r.params
 }
 
-func (*setSQLValuesRunner) Collection() string { return "" }
+func (*setSQLValuesRunner) Table() string { return "" }
 
 func (r *setSQLValuesRunner) AppendSchema(dst []OutputColumn) []OutputColumn {
 	if r == nil {

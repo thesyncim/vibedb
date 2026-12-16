@@ -15,7 +15,7 @@ import (
 
 // TestReplicatedApplyBatch64StructuralCertification exercises the split through
 // the production one-entry batch-completion path. It admits bounded 64-row
-// entries until the collection reports a real leaf split, so the fixture tracks
+// entries until the table reports a real leaf split, so the fixture tracks
 // the compact stripe's byte or format-row boundary instead of assuming a fixed
 // count. Every earlier admission must remain uncertified. The held user
 // snapshot is captured before any uncertified batch, and only the user
@@ -25,8 +25,8 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	database, claim, identity, group := newReplicatedApplyBatch64Fixture(t)
 	core := database.connector.db
 	core.mu.RLock()
-	system := core.replicatedApplyCollection
-	capture := core.replicatedCaptureCollection
+	system := core.replicatedApplyTable
+	capture := core.replicatedCaptureTable
 	userTable := core.tables[identity.UserTable]
 	if userTable == nil {
 		core.mu.RUnlock()
@@ -37,9 +37,9 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	if system == nil || capture != nil || user == nil {
 		t.Fatal("replicated checkpoint members are unavailable or capture was created eagerly")
 	}
-	members := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: system},
-		{Name: identity.UserTable, Collection: user},
+	members := []durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: system},
+		{Name: identity.UserTable, Table: user},
 	}
 	if !group.Owns(members) {
 		t.Fatal("replicated checkpoint group does not own system and user members")

@@ -101,7 +101,7 @@ func Repack(src, out *os.File, options Options) (RepackReport, error) {
 	// once with zero intermediate backing growth. Larger stores, schema stores,
 	// and opaque stores stream cleanly through the bounded 4 MiB WriteBatch
 	// path below so multi-GB repacks never OOM the node.
-	bulkEligible := options.Collection.Schema == nil && !normalized.OpaqueValues
+	bulkEligible := options.Table.Schema == nil && !normalized.OpaqueValues
 	bulkDocuments := 0
 	var totalArenaBytes int64
 	bulkCeiling := repackBulkArenaCeiling(options)

@@ -13,7 +13,7 @@ type productionRetirement struct {
 	entries, batches, largest, limit uint64
 }
 
-func retireWithProductionBatches(t *testing.T, collection *Collection) productionRetirement {
+func retireWithProductionBatches(t *testing.T, collection *Table) productionRetirement {
 	t.Helper()
 	if onlineRetirementBatchCap != 0 {
 		t.Fatal("a test batch cap is set")
@@ -76,7 +76,7 @@ func TestCompactOnlineRetirementTakesManyProductionBatches(t *testing.T) {
 			if got.largest != got.limit {
 				t.Fatalf("largest batch %d never reached the limit %d", got.largest, got.limit)
 			}
-			checkCompactedCollection(t, fixture.String(), collection, file, want)
+			checkCompactedTable(t, fixture.String(), collection, file, want)
 		})
 	}
 }

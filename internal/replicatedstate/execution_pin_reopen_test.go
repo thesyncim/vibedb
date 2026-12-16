@@ -55,7 +55,7 @@ func TestExecutionPinActiveIndexSurvivesDurableReopen(t *testing.T) {
 	}
 	wantState := store.machine.state
 	for restart := 0; restart < 2; restart++ {
-		store.reopen(t) // Close/reopen the actual collection files and transaction log.
+		store.reopen(t) // Close/reopen the actual table files and transaction log.
 		if store.machine.state.ExecutionPinRecordCount != wantState.ExecutionPinRecordCount ||
 			store.machine.state.ExecutionPinResidentBytes != wantState.ExecutionPinResidentBytes ||
 			store.machine.state.ActiveExecutionPinCount != 2 || store.machine.state.Applied != wantState.Applied {
@@ -87,7 +87,7 @@ func TestExecutionPinReopenRejectsAlteredActiveIndex(t *testing.T) {
 			}
 			_, record := acquireActivePinForReopen(t, fixture.machine, fixture.binding, id128(0xd0), 2, executionPinTestBinding())
 			key := executionPinActiveStorageKey(record)
-			value, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+			value, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 			if err != nil || !found {
 				t.Fatalf("active index: found=%t err=%v", found, err)
 			}
@@ -100,7 +100,7 @@ func TestExecutionPinReopenRejectsAlteredActiveIndex(t *testing.T) {
 			case "digest":
 				value[0] ^= 0xff
 			}
-			if err = fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+			if err = fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 				if err := batch.Delete(key[:]); err != nil {
 					return err
 				}
@@ -109,7 +109,7 @@ func TestExecutionPinReopenRejectsAlteredActiveIndex(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err = Open(fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options); !errors.Is(err, ErrExecutionPinStateCorrupt) {
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options); !errors.Is(err, ErrExecutionPinStateCorrupt) {
 				t.Fatalf("altered active %s accepted: %v", field, err)
 			}
 		})

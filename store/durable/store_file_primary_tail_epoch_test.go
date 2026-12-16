@@ -20,9 +20,9 @@ func TestCheckpointGroupTailSplitRetainsVolatileFrameForDirectEpoch(t *testing.T
 	}
 
 	dir := t.TempDir()
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", options),
-		openTxnNamedCollection(t, dir, "user", options),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", options),
+		openTxnNamedTable(t, dir, "user", options),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -39,7 +39,7 @@ func TestCheckpointGroupTailSplitRetainsVolatileFrameForDirectEpoch(t *testing.T
 		_ = group.Close()
 		_ = log.Close()
 	})
-	user := members[1].Collection
+	user := members[1].Table
 
 	writeRows := func(start int) error {
 		first := uint64(start + 1)
@@ -47,7 +47,7 @@ func TestCheckpointGroupTailSplitRetainsVolatileFrameForDirectEpoch(t *testing.T
 		return group.UpdateConsecutive(
 			first, last, members[1:], defaultTxnLimits(),
 			func(batch *DatabaseBatch) error {
-				write, err := batch.Collection("user")
+				write, err := batch.Table("user")
 				if err != nil {
 					return err
 				}

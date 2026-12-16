@@ -175,7 +175,7 @@ func TestPrimaryExactIndexMutable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// An oracle: country -> set of live keys, mutated alongside the collection.
+	// An oracle: country -> set of live keys, mutated alongside the table.
 	oracle := map[string]map[string]bool{}
 	for row := range 512 {
 		country := fmt.Sprintf("c%02d", row%20)
@@ -185,7 +185,7 @@ func TestPrimaryExactIndexMutable(t *testing.T) {
 		}
 		oracle[country][key] = true
 	}
-	checkIndex := func(when string, coll *Collection) {
+	checkIndex := func(when string, coll *Table) {
 		t.Helper()
 		for country, keys := range oracle {
 			needle := primaryExactTestNeedle(t, `"`+country+`"`)
@@ -408,7 +408,7 @@ func primaryExactTestNeedle(t testing.TB, raw string) vibejson.Index {
 }
 
 func primaryExactTestKeys(
-	t testing.TB, collection *Collection,
+	t testing.TB, collection *Table,
 	name string, values ...vibejson.Index,
 ) []string {
 	t.Helper()

@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestDevColdValidationWaitsForRetainedKernelCollectionLock(t *testing.T) {
+func TestDevColdValidationWaitsForRetainedKernelTableLock(t *testing.T) {
 	root := t.TempDir()
 	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 1, ShardIncarnation: [16]byte{3}, GroupID: [16]byte{4}}

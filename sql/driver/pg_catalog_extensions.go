@@ -38,7 +38,7 @@ func (d *database) snapshotEmbeddedExtensionsLocked(snap *pgCatalogSnapshot) {
 	snap.availableExtensions = ext.PGAvailableExtensionRows(d.extensions)
 }
 
-func populatePGExtension(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGExtension(col *store.Table, snap *pgCatalogSnapshot) error {
 	if snap == nil || len(snap.extensions) == 0 {
 		return nil
 	}
@@ -60,7 +60,7 @@ func populatePGExtension(col *store.Collection, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func populatePGAvailableExtensions(col *store.Collection, snap *pgCatalogSnapshot) error {
+func populatePGAvailableExtensions(col *store.Table, snap *pgCatalogSnapshot) error {
 	var rows []ext.PGAvailableExtensionRow
 	if snap != nil && snap.availableExtensions != nil {
 		rows = snap.availableExtensions
@@ -93,7 +93,7 @@ func populatePGAvailableExtensions(col *store.Collection, snap *pgCatalogSnapsho
 // into their canonical PostgreSQL typed column lists.
 func ExpandVirtualPGExtensionStar(text string, tree *sqlast.SelectStmt) (string, bool) {
 	if tree == nil || tree.With != nil || tree.Set != nil ||
-		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationCollection {
+		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable {
 		return text, false
 	}
 	var cols []string
@@ -194,11 +194,11 @@ func BuildVirtualPGCatalogWithExtensions(
 		if canonical == "" {
 			continue
 		}
-		col, err := db.CreateCollection(depName, store.Options{})
+		col, err := db.CreateTable(depName, store.Options{})
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := populateVirtualCatalogCollection(col, canonical, snap); err != nil {
+		if err := populateVirtualCatalogTable(col, canonical, snap); err != nil {
 			return nil, nil, err
 		}
 	}

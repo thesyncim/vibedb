@@ -15,7 +15,7 @@ import (
 func scoreBenchDatabase(b testing.TB) *store.Database {
 	b.Helper()
 	db := &store.Database{}
-	coll, err := db.CreateCollection("docs", store.Options{})
+	coll, err := db.CreateTable("docs", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}

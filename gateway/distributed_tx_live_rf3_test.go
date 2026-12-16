@@ -153,7 +153,7 @@ func startLiveRF3ShardGroup(
 		apply, _, err := raftmember.OpenPreparedApply(
 			wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
 				MaxSessions: 32, RetryWindow: 8,
-				TxnLimits: durable.TxnLimits{MaxCollections: 8, MaxDocuments: 1024, MaxBytes: 64 << 20},
+				TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 64 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					Format:        sqldriver.ReplicatedPlacementProfileFormat,
 					ShardKeys:     []string{"/id"},

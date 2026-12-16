@@ -6,12 +6,12 @@ import (
 	"math/bits"
 	"unsafe"
 
-	"github.com/thesyncim/vibejson/x/jsoncmp"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
 const markEmpty = int32(-1)
@@ -951,9 +951,9 @@ func (b *markBinding) validateValueDomains(kinds uint8, probe scalar, op Op) err
 
 func (p *plan) validateHeapMarkDependencies(catalog heapCatalog) error {
 	for i := range p.marks {
-		if _, ok := catalog.Collection(p.marks[i].collection); !ok {
+		if _, ok := catalog.Table(p.marks[i].collection); !ok {
 			return fmt.Errorf(
-				"query: correlated subquery: collection %q is not in the database snapshot",
+				"query: correlated subquery: table %q is not in the database snapshot",
 				p.marks[i].collection,
 			)
 		}
@@ -985,7 +985,7 @@ func (p *plan) bindMarks(
 		if err := cancellationCheckpoint(w.cancel, i); err != nil {
 			return err
 		}
-		inner, _ := catalog.Collection(p.marks[i].collection)
+		inner, _ := catalog.Table(p.marks[i].collection)
 		b := &w.marks[p.marks[i].slot]
 		b.reset()
 		b.plan = p.marks[i]
@@ -1085,9 +1085,9 @@ func (b *markBinding) drainHeap(inner store.Snapshot, work *heapWorkBudget) erro
 
 func (p *plan) validateFileMarkDependencies(catalog durable.DatabaseSnapshot) error {
 	for i := range p.marks {
-		if _, ok := catalog.Collection(p.marks[i].collection); !ok {
+		if _, ok := catalog.Table(p.marks[i].collection); !ok {
 			return fmt.Errorf(
-				"query: correlated subquery: collection %q is not in the database snapshot",
+				"query: correlated subquery: table %q is not in the database snapshot",
 				p.marks[i].collection,
 			)
 		}
@@ -1119,7 +1119,7 @@ func (p *plan) bindFileMarks(
 		if err := cancellationCheckpoint(w.cancel, i); err != nil {
 			return err
 		}
-		inner, _ := catalog.Collection(p.marks[i].collection)
+		inner, _ := catalog.Table(p.marks[i].collection)
 		b := &w.marks[p.marks[i].slot]
 		b.reset()
 		b.plan = p.marks[i]

@@ -54,7 +54,7 @@ type PreparationMember struct {
 type PreparationApplyProfile struct {
 	MaxSessions                      uint64   `json:"max_sessions"`
 	RetryWindow                      uint16   `json:"retry_window"`
-	MaxCollections                   int      `json:"max_collections"`
+	MaxTables                        int      `json:"max_collections"`
 	MaxDocuments                     int      `json:"max_documents"`
 	MaxBytes                         int64    `json:"max_bytes"`
 	ShardKeys                        []string `json:"shard_keys"`
@@ -185,7 +185,7 @@ func (spec PreparationSpec) ValidateAgainst(intent gateway.GroupEnrollmentIntent
 		spec.Target.NodeRevision != intent.TargetNodeRevision {
 		return ErrStale
 	}
-	if spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxCollections <= 0 ||
+	if spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxTables <= 0 ||
 		spec.Apply.MaxDocuments <= 0 || spec.Apply.MaxBytes <= 0 || len(spec.SchemaStatements) > 256 ||
 		len(spec.GlobalIndexes) > 255 || spec.Log.MaxFileBytes <= 0 || spec.Log.MaxRecordBytes <= 0 ||
 		spec.Log.MaxRecords == 0 || spec.Log.MaxEntries == 0 || spec.Log.MaxLiveBytes <= 0 {
@@ -239,7 +239,7 @@ func (spec PreparationSpec) ValidateShape() error {
 		spec.ReplicaOrdinal >= gateway.ServingReplicaCount || !spec.SourceCommand.Valid() ||
 		spec.LogicalSchemaDigest == (replication.Digest{}) || spec.TargetStoreID == ([16]byte{}) ||
 		spec.TargetNodeIncarnation == 0 || spec.Table == "" || spec.CreateTable == "" ||
-		spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxCollections <= 0 ||
+		spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxTables <= 0 ||
 		spec.Apply.MaxDocuments <= 0 || spec.Apply.MaxBytes <= 0 || len(spec.Apply.ShardKeys) == 0 ||
 		len(spec.SchemaStatements) > 256 || len(spec.GlobalIndexes) > 255 || spec.Log.MaxFileBytes <= 0 ||
 		spec.Log.MaxRecordBytes <= 0 || spec.Log.MaxRecords == 0 || spec.Log.MaxEntries == 0 || spec.Log.MaxLiveBytes <= 0 {

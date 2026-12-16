@@ -14,9 +14,9 @@ import (
 )
 
 // FuzzDatabaseTxnRecovery mutates decision-log and journal-tail bytes of
-// seeded two-collection crash images. OpenDatabase must fail closed or recover
+// seeded two-table crash images. OpenDatabase must fail closed or recover
 // every decided transaction all-in / all-out across participants — never a
-// torn subset — and every opened collection must satisfy the existing
+// torn subset — and every opened table must satisfy the existing
 // internal-consistency oracle.
 
 const (
@@ -116,18 +116,18 @@ func unpackTxnFuzzBlob(dir string, blob []byte) error {
 	return nil
 }
 
-func openTxnFuzzDBWithAB(t testing.TB) (*Database, *Collection, *Collection) {
+func openTxnFuzzDBWithAB(t testing.TB) (*Database, *Table, *Table) {
 	t.Helper()
 	db, err := OpenDatabase(t.TempDir(), DatabaseOptions{Options: txnTestOptions()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	a, err := db.CreateCollection("a", txnTestOptions())
+	a, err := db.CreateTable("a", txnTestOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := db.CreateCollection("b", txnTestOptions())
+	b, err := db.CreateTable("b", txnTestOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,11 +137,11 @@ func openTxnFuzzDBWithAB(t testing.TB) (*Database, *Collection, *Collection) {
 func txnFuzzMustUpdate2(t testing.TB, db *Database, aKey, aDoc, bKey, bDoc string) {
 	t.Helper()
 	if err := db.Update(func(batch *DatabaseBatch) error {
-		a, err := batch.Collection("a")
+		a, err := batch.Table("a")
 		if err != nil {
 			return err
 		}
-		b, err := batch.Collection("b")
+		b, err := batch.Table("b")
 		if err != nil {
 			return err
 		}
@@ -155,7 +155,7 @@ func txnFuzzMustUpdate2(t testing.TB, db *Database, aKey, aDoc, bKey, bDoc strin
 }
 
 func txnFuzzPrepareUnpublished(
-	t testing.TB, coll *Collection, markerID [16]byte, epoch, txnID uint64, key, doc string,
+	t testing.TB, coll *Table, markerID [16]byte, epoch, txnID uint64, key, doc string,
 ) uint64 {
 	t.Helper()
 	coll.writer.Lock()
@@ -184,7 +184,7 @@ func txnFuzzPrepareUnpublished(
 }
 
 func txnFuzzPrepareMaybePublish(
-	t testing.TB, coll *Collection, markerID [16]byte, epoch, txnID uint64,
+	t testing.TB, coll *Table, markerID [16]byte, epoch, txnID uint64,
 	key, doc string, publish bool,
 ) uint64 {
 	t.Helper()
@@ -263,7 +263,7 @@ func txnFuzzSeedMixed(t testing.TB) []byte {
 	const txnID = uint64(3)
 	genA := txnFuzzPrepareMaybePublish(t, a, header.MarkerID, header.Epoch, txnID, "m/3", `{"n":1}`, true)
 	genB := txnFuzzPrepareMaybePublish(t, b, header.MarkerID, header.Epoch, txnID, "m/3", `{"n":1}`, false)
-	if _, err := marker.AppendDecision(txnID, []storeio.TxnCollectionRef{
+	if _, err := marker.AppendDecision(txnID, []storeio.TxnTableRef{
 		{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 		{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 	}); err != nil {
@@ -294,7 +294,7 @@ func txnFuzzSeedTornDecision(t testing.TB) []byte {
 	fm.Program(storeio.TxnMarkerFaultPlan{
 		Phase: storeio.TxnMarkerFaultTornAppend, AppendIndex: 0,
 	})
-	if _, err := marker.AppendDecision(txnID, []storeio.TxnCollectionRef{
+	if _, err := marker.AppendDecision(txnID, []storeio.TxnTableRef{
 		{StoreID: a.storeID, JournalID: a.journalID, PreparedGeneration: genA},
 		{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 	}); !errors.Is(err, io.ErrShortWrite) {
@@ -318,10 +318,10 @@ func txnFuzzSeedStrayReuse(t testing.TB) []byte {
 	const txnID = uint64(11)
 	// Stray undecided prepare on A for txnID; decision reuses txnID naming only B.
 	// Keys are deliberately not m/-prefixed: the multi-key agreement oracle only
-	// joins symmetric multi-collection writes.
+	// joins symmetric multi-table writes.
 	_ = txnFuzzPrepareUnpublished(t, a, header.MarkerID, header.Epoch, txnID, "stray", `{"n":1}`)
 	genB := txnFuzzPrepareUnpublished(t, b, header.MarkerID, header.Epoch, txnID, "reuse", `{"n":2}`)
-	if _, err := marker.AppendDecision(txnID, []storeio.TxnCollectionRef{
+	if _, err := marker.AppendDecision(txnID, []storeio.TxnTableRef{
 		{StoreID: b.storeID, JournalID: b.journalID, PreparedGeneration: genB},
 	}); err != nil {
 		t.Fatal(err)
@@ -368,11 +368,11 @@ func preScanTxnFuzzDecisions(dir string) *storeio.TxnDecisions {
 func assertTxnFuzzAllInOut(t *testing.T, db *Database, prior *storeio.TxnDecisions) {
 	t.Helper()
 	names := db.Names(nil)
-	byStore := make(map[[16]byte]*Collection, len(names))
+	byStore := make(map[[16]byte]*Table, len(names))
 	for _, name := range names {
-		coll, ok := db.Collection(name)
+		coll, ok := db.Table(name)
 		if !ok {
-			t.Fatalf("missing collection %q after open", name)
+			t.Fatalf("missing table %q after open", name)
 		}
 		byStore[coll.storeID] = coll
 		assertFuzzRecoveredStoreIsSelfConsistent(t, coll)
@@ -424,8 +424,8 @@ func assertTxnFuzzAllInOut(t *testing.T, db *Database, prior *storeio.TxnDecisio
 
 func assertTxnFuzzMultiKeyAgreement(t *testing.T, db *Database) {
 	t.Helper()
-	a, aOK := db.Collection("a")
-	b, bOK := db.Collection("b")
+	a, aOK := db.Table("a")
+	b, bOK := db.Table("b")
 	if !aOK || !bOK {
 		return
 	}

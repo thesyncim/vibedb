@@ -13,20 +13,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
-func testCollectionFilename(t testing.TB, name string) string {
+func testTableFilename(t testing.TB, name string) string {
 	t.Helper()
-	filename, ok := collectionname.Encode(name)
+	filename, ok := tablename.Encode(name)
 	if !ok {
-		t.Fatalf("invalid test collection name %q", name)
+		t.Fatalf("invalid test table name %q", name)
 	}
 	return filename
 }
 
-func TestDurableDatabaseAppliesConfiguredCollectionFileMode(t *testing.T) {
+func TestDurableDatabaseAppliesConfiguredTableFileMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -38,16 +38,16 @@ func TestDurableDatabaseAppliesConfiguredCollectionFileMode(t *testing.T) {
 		t.Fatalf("OpenDatabase: %v", err)
 	}
 	defer func() { _ = db.Close() }()
-	if _, err := db.CreateCollection("private", testDatabaseOptions()); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+	if _, err := db.CreateTable("private", testDatabaseOptions()); err != nil {
+		t.Fatalf("CreateTable: %v", err)
 	}
-	filename := testCollectionFilename(t, "private")
+	filename := testTableFilename(t, "private")
 	info, err := os.Stat(filepath.Join(dir, filename))
 	if err != nil {
-		t.Fatalf("Stat collection: %v", err)
+		t.Fatalf("Stat table: %v", err)
 	}
 	if got := info.Mode().Perm(); got != 0o700 {
-		t.Fatalf("collection mode = %#o, want %#o", got, os.FileMode(0o700))
+		t.Fatalf("table mode = %#o, want %#o", got, os.FileMode(0o700))
 	}
 	journalInfo, err := os.Stat(filepath.Join(
 		dir, filename+recoveryJournalSuffix,
@@ -60,9 +60,9 @@ func TestDurableDatabaseAppliesConfiguredCollectionFileMode(t *testing.T) {
 	}
 }
 
-// testDatabaseOptions widen the single-collection test geometry where a
-// multi-collection capture needs it: one capture holds a lease on every
-// collection at once, and several concurrent captures multiply that, so the
+// testDatabaseOptions widen the single-table test geometry where a
+// multi-table capture needs it: one capture holds a lease on every
+// table at once, and several concurrent captures multiply that, so the
 // eight-lease bound the single-file tests pin would be exhausted by the
 // capture itself rather than by anything the test means to exercise.
 func testDatabaseOptions() Options {
@@ -80,26 +80,26 @@ func newTestDatabase(t testing.TB, names ...string) *Database {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	for _, name := range names {
-		if _, err := db.CreateCollection(name, testDatabaseOptions()); err != nil {
-			t.Fatalf("CreateCollection(%s): %v", name, err)
+		if _, err := db.CreateTable(name, testDatabaseOptions()); err != nil {
+			t.Fatalf("CreateTable(%s): %v", name, err)
 		}
 	}
 	return db
 }
 
-func mustPut(t testing.TB, c *Collection, key, doc string) {
+func mustPut(t testing.TB, c *Table, key, doc string) {
 	t.Helper()
 	if _, err := c.Put([]byte(key), []byte(doc)); err != nil {
 		t.Fatalf("Put(%s): %v", key, err)
 	}
 }
 
-// Given a database of several collections, when a snapshot is taken, then it
+// Given a database of several tables, when a snapshot is taken, then it
 // captures each one and resolves them by name in catalog order.
-func TestDurableDatabaseSnapshotCapturesEveryCollection(t *testing.T) {
+func TestDurableDatabaseSnapshotCapturesEveryTable(t *testing.T) {
 	db := newTestDatabase(t, "orders", "customers")
-	orders, _ := db.Collection("orders")
-	customers, _ := db.Collection("customers")
+	orders, _ := db.Table("orders")
+	customers, _ := db.Table("customers")
 	mustPut(t, orders, "o1", `{"customer":"c1"}`)
 	mustPut(t, customers, "c1", `{"tier":"pro"}`)
 
@@ -116,7 +116,7 @@ func TestDurableDatabaseSnapshotCapturesEveryCollection(t *testing.T) {
 	if len(names) != 2 || names[0] != "customers" || names[1] != "orders" {
 		t.Fatalf("AppendNames=%v want [customers orders]", names)
 	}
-	view, ok := snapshot.Collection("orders")
+	view, ok := snapshot.Table("orders")
 	if !ok {
 		t.Fatal("orders absent from the snapshot")
 	}
@@ -124,16 +124,16 @@ func TestDurableDatabaseSnapshotCapturesEveryCollection(t *testing.T) {
 	if err != nil || !found || string(raw) != `{"customer":"c1"}` {
 		t.Fatalf("AppendRaw(o1)=%q,%v,%v", raw, found, err)
 	}
-	if _, ok := snapshot.Collection("absent"); ok {
+	if _, ok := snapshot.Table("absent"); ok {
 		t.Fatal("an uncataloged name resolved")
 	}
 }
 
-// Given a snapshot, when the collections are mutated afterwards, then the
+// Given a snapshot, when the tables are mutated afterwards, then the
 // snapshot keeps the state it captured.
 func TestDurableDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	db := newTestDatabase(t, "orders")
-	orders, _ := db.Collection("orders")
+	orders, _ := db.Table("orders")
 	mustPut(t, orders, "o1", `{"n":1}`)
 
 	snapshot, err := db.Snapshot()
@@ -144,11 +144,11 @@ func TestDurableDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 
 	mustPut(t, orders, "o1", `{"n":2}`)
 	mustPut(t, orders, "o2", `{"n":3}`)
-	if _, err := db.CreateCollection("later", testDatabaseOptions()); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+	if _, err := db.CreateTable("later", testDatabaseOptions()); err != nil {
+		t.Fatalf("CreateTable: %v", err)
 	}
 
-	view, _ := snapshot.Collection("orders")
+	view, _ := snapshot.Table("orders")
 	raw, _, err := view.AppendRaw(nil, []byte("o1"))
 	if err != nil {
 		t.Fatalf("AppendRaw: %v", err)
@@ -159,12 +159,12 @@ func TestDurableDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 	if _, found, _ := view.AppendRaw(nil, []byte("o2")); found {
 		t.Fatal("a key written after the snapshot is visible in it")
 	}
-	if _, ok := snapshot.Collection("later"); ok {
-		t.Fatal("a collection created after the snapshot is present in it")
+	if _, ok := snapshot.Table("later"); ok {
+		t.Fatal("a table created after the snapshot is present in it")
 	}
 }
 
-// Given writers committing to every collection concurrently, when snapshots are
+// Given writers committing to every table concurrently, when snapshots are
 // taken throughout, then every capture stays within the commit bounds.
 //
 // Writers bracket each Put with two counters: started before the write begins,
@@ -176,7 +176,7 @@ func TestDurableDatabaseSnapshotIsIndependentOfLaterMutation(t *testing.T) {
 // The lower bound holds because a finished write was published before the
 // capture began, so its document must be visible. The upper bound holds because
 // a visible document's write had necessarily started before the capture read
-// it. A skewed multi-collection read breaks these bounds by summing generations
+// it. A skewed multi-table read breaks these bounds by summing generations
 // that never coexisted.
 //
 // What this test is worth is worth stating plainly, because the heap catalog's
@@ -199,9 +199,9 @@ func TestDurableDatabaseSnapshotIsASingleInstant(t *testing.T) {
 		names[i] = fmt.Sprintf("c%d", i)
 	}
 	db := newTestDatabase(t, names...)
-	handles := make([]*Collection, collections)
+	handles := make([]*Table, collections)
 	for i, name := range names {
-		handles[i], _ = db.Collection(name)
+		handles[i], _ = db.Table(name)
 	}
 
 	var started, finished atomic.Int64
@@ -250,7 +250,7 @@ func TestDurableDatabaseSnapshotIsASingleInstant(t *testing.T) {
 			})
 			if int64(total) < lower || int64(total) > upper {
 				t.Errorf("snapshot observed %d documents, outside [%d, %d]: "+
-					"the collections were not read at one instant", total, lower, upper)
+					"the tables were not read at one instant", total, lower, upper)
 				return
 			}
 		}
@@ -275,8 +275,8 @@ func TestDurableDatabaseSnapshotIsASingleInstant(t *testing.T) {
 	}
 }
 
-// Given a commit in flight on the last collection in name order, when a
-// capture runs, then it is already holding the first collection's publication
+// Given a commit in flight on the last table in name order, when a
+// capture runs, then it is already holding the first table's publication
 // gate — every gate is held at once, not one at a time.
 //
 // This is the deterministic proof that the capture cannot skew, and it exists
@@ -286,7 +286,7 @@ func TestDurableDatabaseSnapshotIsASingleInstant(t *testing.T) {
 // captures never lands in it, and a version that takes N independent snapshots
 // passes that test comfortably. Asserting the lock protocol directly is what
 // closes the gap, and the protocol is the whole mechanism: skew is possible
-// exactly when some collection's gate is free while another's lease is being
+// exactly when some table's gate is free while another's lease is being
 // taken.
 //
 // The gate's write side is what a commit holds across its state swap, so
@@ -297,8 +297,8 @@ func TestDurableDatabaseSnapshotIsASingleInstant(t *testing.T) {
 // succeeding forever, which is what the deadline detects.
 func TestDurableDatabaseSnapshotHoldsEveryGateAtOnce(t *testing.T) {
 	db := newTestDatabase(t, "a", "b")
-	a, _ := db.Collection("a")
-	b, _ := db.Collection("b")
+	a, _ := db.Table("a")
+	b, _ := db.Table("b")
 	mustPut(t, a, "k", `{"v":1}`)
 	mustPut(t, b, "k", `{"v":1}`)
 
@@ -330,18 +330,18 @@ func TestDurableDatabaseSnapshotHoldsEveryGateAtOnce(t *testing.T) {
 		t.Fatalf("SnapshotInto: %v", err)
 	}
 	if !held {
-		t.Fatal("the capture blocked on the second collection's gate without " +
+		t.Fatal("the capture blocked on the second table's gate without " +
 			"holding the first one's: the two leases are taken at different " +
 			"instants, so a commit between them would skew the cut")
 	}
 }
 
-// Given collections whose names sort differently from their map iteration
+// Given tables whose names sort differently from their map iteration
 // order, when snapshots are taken concurrently from several goroutines, then
 // the fixed acquisition order keeps the capture deadlock-free.
 func TestDurableDatabaseSnapshotConcurrentCapturesDoNotDeadlock(t *testing.T) {
 	db := newTestDatabase(t, "zeta", "alpha", "mu", "beta", "omega")
-	db.All(func(_ string, c *Collection) bool {
+	db.All(func(_ string, c *Table) bool {
 		mustPut(t, c, "k", `{"v":1}`)
 		return true
 	})
@@ -366,7 +366,7 @@ func TestDurableDatabaseSnapshotConcurrentCapturesDoNotDeadlock(t *testing.T) {
 }
 
 // Given a database directory written by one process, when it is reopened, then
-// every collection comes back with its committed contents.
+// every table comes back with its committed contents.
 func TestDurableDatabaseReopensItsDirectory(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
@@ -374,9 +374,9 @@ func TestDurableDatabaseReopensItsDirectory(t *testing.T) {
 		t.Fatalf("OpenDatabase: %v", err)
 	}
 	for _, name := range []string{"orders", "customers"} {
-		c, err := db.CreateCollection(name, testDatabaseOptions())
+		c, err := db.CreateTable(name, testDatabaseOptions())
 		if err != nil {
-			t.Fatalf("CreateCollection: %v", err)
+			t.Fatalf("CreateTable: %v", err)
 		}
 		mustPut(t, c, name+"-1", fmt.Sprintf(`{"in":%q}`, name))
 	}
@@ -397,7 +397,7 @@ func TestDurableDatabaseReopensItsDirectory(t *testing.T) {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	defer func() { _ = snapshot.Close() }()
-	view, _ := snapshot.Collection("orders")
+	view, _ := snapshot.Table("orders")
 	raw, found, err := view.AppendRaw(nil, []byte("orders-1"))
 	if err != nil || !found || string(raw) != `{"in":"orders"}` {
 		t.Fatalf("AppendRaw=%q,%v,%v", raw, found, err)
@@ -408,29 +408,29 @@ func TestDurableDatabaseReopensItsDirectory(t *testing.T) {
 // file layout follows and a dropped name is reusable.
 func TestDurableDatabaseCatalogLifecycle(t *testing.T) {
 	db := newTestDatabase(t, "orders")
-	if _, err := db.CreateCollection("orders", testDatabaseOptions()); err != ErrCollectionExists {
-		t.Fatalf("duplicate create: %v want %v", err, ErrCollectionExists)
+	if _, err := db.CreateTable("orders", testDatabaseOptions()); err != ErrTableExists {
+		t.Fatalf("duplicate create: %v want %v", err, ErrTableExists)
 	}
-	path := filepath.Join(db.Dir(), testCollectionFilename(t, "orders"))
+	path := filepath.Join(db.Dir(), testTableFilename(t, "orders"))
 	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("collection file missing: %v", err)
+		t.Fatalf("table file missing: %v", err)
 	}
 	journalPath := RecoveryJournalPath(path)
 	if _, err := os.Stat(journalPath); err != nil {
-		t.Fatalf("collection journal missing: %v", err)
+		t.Fatalf("table journal missing: %v", err)
 	}
-	if err := db.DropCollection("orders"); err != nil {
-		t.Fatalf("DropCollection: %v", err)
+	if err := db.DropTable("orders"); err != nil {
+		t.Fatalf("DropTable: %v", err)
 	}
 	for _, removed := range []string{path, journalPath} {
 		if _, err := os.Stat(removed); !os.IsNotExist(err) {
-			t.Fatalf("dropped collection file %q survives: %v", removed, err)
+			t.Fatalf("dropped table file %q survives: %v", removed, err)
 		}
 	}
-	if _, ok := db.Collection("orders"); ok {
+	if _, ok := db.Table("orders"); ok {
 		t.Fatal("a dropped name still resolves")
 	}
-	if err := db.DropCollection("orders"); err != nil {
+	if err := db.DropTable("orders"); err != nil {
 		t.Fatalf("dropping an absent name: %v", err)
 	}
 	reopened, err := OpenDatabase(db.Dir(), DatabaseOptions{Options: testDatabaseOptions()})
@@ -443,33 +443,33 @@ func TestDurableDatabaseCatalogLifecycle(t *testing.T) {
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close reopen after drop: %v", err)
 	}
-	if _, err := db.CreateCollection("orders", testDatabaseOptions()); err != nil {
+	if _, err := db.CreateTable("orders", testDatabaseOptions()); err != nil {
 		t.Fatalf("re-create after drop: %v", err)
 	}
 	for _, recreated := range []string{path, journalPath} {
 		if _, err := os.Stat(recreated); err != nil {
-			t.Fatalf("recreated collection file %q missing: %v", recreated, err)
+			t.Fatalf("recreated table file %q missing: %v", recreated, err)
 		}
 	}
 }
 
 func TestDurableDatabaseDropHidesNameWhileSnapshotDelaysClose(t *testing.T) {
 	db := newTestDatabase(t, "orders")
-	orders, _ := db.Collection("orders")
+	orders, _ := db.Table("orders")
 	mustPut(t, orders, "1", `{"ok":true}`)
 	snapshot, err := orders.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := db.DropCollection("orders")
+	first := db.DropTable("orders")
 	if !errors.Is(first, storeio.ErrLeasesActive) {
 		_ = snapshot.Close()
-		t.Fatalf("DropCollection with active snapshot = %v, want %v",
+		t.Fatalf("DropTable with active snapshot = %v, want %v",
 			first, storeio.ErrLeasesActive)
 	}
-	if _, ok := db.Collection("orders"); ok || db.Len() != 0 || len(db.Names(nil)) != 0 {
+	if _, ok := db.Table("orders"); ok || db.Len() != 0 || len(db.Names(nil)) != 0 {
 		_ = snapshot.Close()
-		t.Fatalf("pending delete remained visible: collection %v len %d names %q",
+		t.Fatalf("pending delete remained visible: table %v len %d names %q",
 			ok, db.Len(), db.Names(nil))
 	}
 	cut, err := db.Snapshot()
@@ -480,23 +480,23 @@ func TestDurableDatabaseDropHidesNameWhileSnapshotDelaysClose(t *testing.T) {
 	if cut.Len() != 0 {
 		_ = cut.Close()
 		_ = snapshot.Close()
-		t.Fatalf("database snapshot retained pending delete: %d collections", cut.Len())
+		t.Fatalf("database snapshot retained pending delete: %d tables", cut.Len())
 	}
 	if err := cut.Close(); err != nil {
 		_ = snapshot.Close()
 		t.Fatal(err)
 	}
-	if _, err := db.CreateCollection("orders", testDatabaseOptions()); !errors.Is(err, ErrCollectionExists) {
+	if _, err := db.CreateTable("orders", testDatabaseOptions()); !errors.Is(err, ErrTableExists) {
 		_ = snapshot.Close()
-		t.Fatalf("pending-delete name reuse = %v, want %v", err, ErrCollectionExists)
+		t.Fatalf("pending-delete name reuse = %v, want %v", err, ErrTableExists)
 	}
 	if err := snapshot.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DropCollection("orders"); err != nil {
-		t.Fatalf("DropCollection retry: %v", err)
+	if err := db.DropTable("orders"); err != nil {
+		t.Fatalf("DropTable retry: %v", err)
 	}
-	if _, err := db.CreateCollection("orders", testDatabaseOptions()); err != nil {
+	if _, err := db.CreateTable("orders", testDatabaseOptions()); err != nil {
 		t.Fatalf("name was not reusable after completed drop: %v", err)
 	}
 }
@@ -506,7 +506,7 @@ func TestDurableDatabaseDropRemainsRetryableDuringJournalCleanup(t *testing.T) {
 		t.Skip("Windows does not unlink an open recovery journal")
 	}
 	db := newTestDatabase(t, "orders")
-	primary := filepath.Join(db.Dir(), testCollectionFilename(t, "orders"))
+	primary := filepath.Join(db.Dir(), testTableFilename(t, "orders"))
 	journal := RecoveryJournalPath(primary)
 	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
@@ -518,14 +518,14 @@ func TestDurableDatabaseDropRemainsRetryableDuringJournalCleanup(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DropCollection("orders"); err == nil {
-		t.Fatal("DropCollection succeeded with non-removable journal path")
+	if err := db.DropTable("orders"); err == nil {
+		t.Fatal("DropTable succeeded with non-removable journal path")
 	}
-	if _, ok := db.Collection("orders"); ok || db.Len() != 0 {
-		t.Fatal("pending-delete collection remained visible")
+	if _, ok := db.Table("orders"); ok || db.Len() != 0 {
+		t.Fatal("pending-delete table remained visible")
 	}
-	if _, err := db.CreateCollection("orders", testDatabaseOptions()); err != ErrCollectionExists {
-		t.Fatalf("create over pending delete = %v, want ErrCollectionExists", err)
+	if _, err := db.CreateTable("orders", testDatabaseOptions()); err != ErrTableExists {
+		t.Fatalf("create over pending delete = %v, want ErrTableExists", err)
 	}
 	if _, err := os.Stat(primary); !os.IsNotExist(err) {
 		t.Fatalf("primary was not durably removed before journal cleanup: %v", err)
@@ -536,10 +536,10 @@ func TestDurableDatabaseDropRemainsRetryableDuringJournalCleanup(t *testing.T) {
 	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DropCollection("orders"); err != nil {
-		t.Fatalf("retry DropCollection: %v", err)
+	if err := db.DropTable("orders"); err != nil {
+		t.Fatalf("retry DropTable: %v", err)
 	}
-	if _, err := db.CreateCollection("orders", testDatabaseOptions()); err != nil {
+	if _, err := db.CreateTable("orders", testDatabaseOptions()); err != nil {
 		t.Fatalf("create after completed retry: %v", err)
 	}
 }
@@ -554,7 +554,7 @@ func TestDurableDatabaseDropCompletesAfterTerminalPersistenceError(t *testing.T)
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collection, err := db.CreateCollection("orders", options)
+	collection, err := db.CreateTable("orders", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,28 +576,28 @@ func TestDurableDatabaseDropCompletesAfterTerminalPersistenceError(t *testing.T)
 	if persistErr == nil || !fault.Faulted() {
 		t.Fatalf("terminal persistence state = %v, fired=%v", persistErr, fault.Faulted())
 	}
-	primary := filepath.Join(dir, testCollectionFilename(t, "orders"))
+	primary := filepath.Join(dir, testTableFilename(t, "orders"))
 	journal := RecoveryJournalPath(primary)
-	dropErr := db.DropCollection("orders")
+	dropErr := db.DropTable("orders")
 	if !errors.Is(dropErr, persistErr) {
-		t.Fatalf("DropCollection error = %v, want terminal %v", dropErr, persistErr)
+		t.Fatalf("DropTable error = %v, want terminal %v", dropErr, persistErr)
 	}
 	if !collection.CloseCompleted() {
-		t.Fatal("terminal DropCollection left engine cleanup incomplete")
+		t.Fatal("terminal DropTable left engine cleanup incomplete")
 	}
-	if _, ok := db.Collection("orders"); ok || db.Len() != 0 {
-		t.Fatal("terminal DropCollection left the name cataloged")
+	if _, ok := db.Table("orders"); ok || db.Len() != 0 {
+		t.Fatal("terminal DropTable left the name cataloged")
 	}
 	for _, removed := range []string{primary, journal} {
 		if _, err := os.Stat(removed); !os.IsNotExist(err) {
-			t.Fatalf("terminal DropCollection retained %q: %v", removed, err)
+			t.Fatalf("terminal DropTable retained %q: %v", removed, err)
 		}
 	}
-	if err := db.DropCollection("orders"); err != nil {
-		t.Fatalf("retry after completed terminal DropCollection: %v", err)
+	if err := db.DropTable("orders"); err != nil {
+		t.Fatalf("retry after completed terminal DropTable: %v", err)
 	}
-	if _, err := db.CreateCollection("orders", options); err != nil {
-		t.Fatalf("recreate after terminal DropCollection: %v", err)
+	if _, err := db.CreateTable("orders", options); err != nil {
+		t.Fatalf("recreate after terminal DropTable: %v", err)
 	}
 }
 
@@ -608,13 +608,13 @@ func TestDurableDatabaseOpenRemovesCanonicalOrphanJournals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.CreateCollection("orders", options); err != nil {
+	if _, err := db.CreateTable("orders", options); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	primary := filepath.Join(dir, testCollectionFilename(t, "orders"))
+	primary := filepath.Join(dir, testTableFilename(t, "orders"))
 	journal := RecoveryJournalPath(primary)
 	if err := os.Remove(primary); err != nil {
 		t.Fatal(err)
@@ -642,7 +642,7 @@ func TestDurableDatabaseOpenRemovesCanonicalOrphanJournals(t *testing.T) {
 
 func TestDurableDatabaseOpenFailsWhenOrphanJournalCleanupFails(t *testing.T) {
 	dir := t.TempDir()
-	filename := testCollectionFilename(t, "orders") + collectionname.JournalSuffix
+	filename := testTableFilename(t, "orders") + tablename.JournalSuffix
 	orphan := filepath.Join(dir, filename)
 	if err := os.Mkdir(orphan, 0o700); err != nil {
 		t.Fatal(err)
@@ -658,7 +658,7 @@ func TestDurableDatabaseOpenFailsWhenOrphanJournalCleanupFails(t *testing.T) {
 func TestDurableDatabaseCloseRetainsOwnershipUntilSnapshotRelease(t *testing.T) {
 	db := newTestDatabase(t, "orders")
 	dir := db.Dir()
-	collection, _ := db.Collection("orders")
+	collection, _ := db.Table("orders")
 	snapshot, err := collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -671,18 +671,18 @@ func TestDurableDatabaseCloseRetainsOwnershipUntilSnapshotRelease(t *testing.T) 
 	}
 	if db.CloseCompleted() || db.state != databaseClosing || db.collections == nil || entry.isCloseDone() {
 		_ = snapshot.Close()
-		t.Fatalf("incomplete database close = completed %v state %v collections nil %v entry done %v",
+		t.Fatalf("incomplete database close = completed %v state %v tables nil %v entry done %v",
 			db.CloseCompleted(), db.state, db.collections == nil, entry.isCloseDone())
 	}
 	if _, err := entry.file.Stat(); err != nil {
 		_ = snapshot.Close()
 		t.Fatalf("owner descriptor closed while engine teardown was retryable: %v", err)
 	}
-	if _, ok := db.Collection("orders"); ok {
+	if _, ok := db.Table("orders"); ok {
 		_ = snapshot.Close()
 		t.Fatal("closing database still admitted catalog lookup")
 	}
-	if _, err := db.CreateCollection("later", testDatabaseOptions()); !errors.Is(err, ErrDatabaseClosed) {
+	if _, err := db.CreateTable("later", testDatabaseOptions()); !errors.Is(err, ErrDatabaseClosed) {
 		_ = snapshot.Close()
 		t.Fatalf("create during closing = %v, want %v", err, ErrDatabaseClosed)
 	}
@@ -694,7 +694,7 @@ func TestDurableDatabaseCloseRetainsOwnershipUntilSnapshotRelease(t *testing.T) 
 		t.Fatalf("retry Database.Close = %v", second)
 	}
 	if !db.CloseCompleted() || db.collections != nil || !entry.isCloseDone() {
-		t.Fatalf("completed database close = completed %v collections nil %v entry done %v",
+		t.Fatalf("completed database close = completed %v tables nil %v entry done %v",
 			db.CloseCompleted(), db.collections == nil, entry.isCloseDone())
 	}
 	if _, err := entry.file.Stat(); err == nil {
@@ -714,7 +714,7 @@ func TestDurableDatabaseCloseRetainsOwnershipUntilSnapshotRelease(t *testing.T) 
 
 func TestDurableDatabaseConcurrentCloseConvergesAfterRetry(t *testing.T) {
 	db := newTestDatabase(t, "orders")
-	collection, _ := db.Collection("orders")
+	collection, _ := db.Table("orders")
 	snapshot, err := collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -758,19 +758,19 @@ func TestDurableDatabaseConcurrentCloseConvergesAfterRetry(t *testing.T) {
 
 // Given names with no canonical UTF-8 representation inside the portable byte
 // bound, when they are used, then creation is refused.
-func TestDurableDatabaseRejectsUnrepresentableCollectionNames(t *testing.T) {
+func TestDurableDatabaseRejectsUnrepresentableTableNames(t *testing.T) {
 	db := newTestDatabase(t)
 	for _, name := range []string{
-		"", "\xff\xfe", strings.Repeat("x", MaxCollectionNameBytes+1),
-		strings.Repeat("\u00e9", MaxCollectionNameBytes/2+1),
+		"", "\xff\xfe", strings.Repeat("x", MaxTableNameBytes+1),
+		strings.Repeat("\u00e9", MaxTableNameBytes/2+1),
 	} {
-		if _, err := db.CreateCollection(name, testDatabaseOptions()); err != ErrCollectionName {
-			t.Errorf("CreateCollection(%q)=%v want %v", name, err, ErrCollectionName)
+		if _, err := db.CreateTable(name, testDatabaseOptions()); err != ErrTableName {
+			t.Errorf("CreateTable(%q)=%v want %v", name, err, ErrTableName)
 		}
 	}
 }
 
-func TestDurableDatabasePortableCollectionFilenameRoundTrip(t *testing.T) {
+func TestDurableDatabasePortableTableFilenameRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
 	if err != nil {
@@ -778,15 +778,15 @@ func TestDurableDatabasePortableCollectionFilenameRoundTrip(t *testing.T) {
 	}
 	names := []string{
 		"CON", "Orders", "a/b", `a\b`, "name. ",
-		"caf\u00e9", "cafe\u0301", strings.Repeat("x", MaxCollectionNameBytes),
+		"caf\u00e9", "cafe\u0301", strings.Repeat("x", MaxTableNameBytes),
 	}
 	for _, name := range names {
-		collection, err := db.CreateCollection(name, testDatabaseOptions())
+		collection, err := db.CreateTable(name, testDatabaseOptions())
 		if err != nil {
-			t.Fatalf("CreateCollection(%q): %v", name, err)
+			t.Fatalf("CreateTable(%q): %v", name, err)
 		}
 		mustPut(t, collection, "key", `{"ok":true}`)
-		filename := testCollectionFilename(t, name)
+		filename := testTableFilename(t, name)
 		if filename != strings.ToLower(filename) ||
 			!strings.HasPrefix(filename, collectionFilePrefix) ||
 			!strings.HasSuffix(filename, collectionFileSuffix) {
@@ -817,7 +817,7 @@ func TestDurableDatabasePortableCollectionFilenameRoundTrip(t *testing.T) {
 func TestDurableDatabaseRejectsDirectNameLayout(t *testing.T) {
 	dir := t.TempDir()
 	legacy := filepath.Join(dir, "orders"+collectionFileSuffix)
-	if err := os.WriteFile(legacy, []byte("not a catalog collection"), 0o600); err != nil {
+	if err := os.WriteFile(legacy, []byte("not a catalog table"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	db, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
@@ -837,7 +837,7 @@ func TestDurableDatabaseRejectsEncodedSymlinkPrimary(t *testing.T) {
 	if err := os.WriteFile(outside, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	base := testCollectionFilename(t, "escaped")
+	base := testTableFilename(t, "escaped")
 	primary := filepath.Join(dir, base)
 	if err := os.Symlink(outside, primary); err != nil {
 		t.Skipf("symbolic links unavailable: %v", err)
@@ -860,7 +860,7 @@ func TestDurableDatabaseRejectsEncodedSymlinkPrimary(t *testing.T) {
 
 func TestDurableDatabaseRejectsEncodedDirectoryPrimary(t *testing.T) {
 	dir := t.TempDir()
-	base := testCollectionFilename(t, "directory")
+	base := testTableFilename(t, "directory")
 	if err := os.Mkdir(filepath.Join(dir, base), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -874,7 +874,7 @@ func TestDurableDatabaseRejectsEncodedDirectoryPrimary(t *testing.T) {
 }
 
 func TestDurableDatabaseRejectsCaseAliasesBeforeOrphanCleanup(t *testing.T) {
-	canonical := testCollectionFilename(t, "o")
+	canonical := testTableFilename(t, "o")
 	variants := []string{
 		strings.ToUpper(canonical[:1]) + canonical[1:],
 		strings.Replace(canonical, "6f", "6F", 1),
@@ -938,28 +938,28 @@ func TestDurableDatabaseFreezesRelativeDirectoryBeforeWorkingDirectoryChanges(t 
 	}
 
 	t.Chdir(other)
-	collection, err := db.CreateCollection("after-chdir", testDatabaseOptions())
+	collection, err := db.CreateTable("after-chdir", testDatabaseOptions())
 	if err != nil {
 		_ = db.Close()
 		t.Fatal(err)
 	}
 	mustPut(t, collection, "key", `{"ok":true}`)
-	baseName := testCollectionFilename(t, "after-chdir")
+	baseName := testTableFilename(t, "after-chdir")
 	if _, err := os.Stat(filepath.Join(wantDir, baseName)); err != nil {
 		_ = db.Close()
-		t.Fatalf("collection was not created in original directory: %v", err)
+		t.Fatalf("table was not created in original directory: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(other, "catalog", baseName)); !errors.Is(err, os.ErrNotExist) {
 		_ = db.Close()
 		t.Fatalf("working-directory change received database state: %v", err)
 	}
-	if err := db.DropCollection("after-chdir"); err != nil {
+	if err := db.DropTable("after-chdir"); err != nil {
 		_ = db.Close()
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(wantDir, baseName)); !errors.Is(err, os.ErrNotExist) {
 		_ = db.Close()
-		t.Fatalf("DropCollection left original primary: %v", err)
+		t.Fatalf("DropTable left original primary: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -987,8 +987,8 @@ func TestDurableDatabaseZeroAndClosed(t *testing.T) {
 	if _, err := db.Snapshot(); err != ErrDatabaseClosed {
 		t.Fatalf("closed Snapshot=%v", err)
 	}
-	if _, err := db.CreateCollection("more", testDatabaseOptions()); err != ErrDatabaseClosed {
-		t.Fatalf("closed CreateCollection=%v", err)
+	if _, err := db.CreateTable("more", testDatabaseOptions()); err != ErrDatabaseClosed {
+		t.Fatalf("closed CreateTable=%v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("second Close=%v", err)
@@ -998,7 +998,7 @@ func TestDurableDatabaseZeroAndClosed(t *testing.T) {
 	if zero.Len() != 0 || zero.AppendNames(nil) != nil {
 		t.Fatal("the zero snapshot is not empty")
 	}
-	if _, ok := zero.Collection("anything"); ok {
+	if _, ok := zero.Table("anything"); ok {
 		t.Fatal("the zero snapshot resolved a name")
 	}
 	zero.All(func(string, *Snapshot) bool {
@@ -1017,20 +1017,20 @@ func TestDurableDatabaseZeroAndClosed(t *testing.T) {
 // captures that never released would fail on the first capture past the bound.
 // TestDurableDatabaseSnapshotMaterializesDeferredLanes is the database-level
 // variant of TestFileSnapshotPointScanAgreement. A DatabaseSnapshot captures
-// every member collection under one held set of writers and gates, and a
+// every member table under one held set of writers and gates, and a
 // deferred-canonical lane's captured primary root can trail its live router — a
 // point read walks the captured root's live structures while an ordered scan
 // walks its sealed parents, so the two disagree until the pending parents are
-// folded in. The single-collection [Collection.Snapshot] materializes them under
+// folded in. The single-table [Table.Snapshot] materializes them under
 // one writer hold; the database capture has to do the same for every member
 // without opening a window between a member's materialize and its pin. If it
 // does not, a member's scan comes up short of its own point reads exactly as the
-// collection-level bug did — and that is what surfaced as a durable join
+// table-level bug did — and that is what surfaced as a durable join
 // returning zero rows for a clear match, because a join reads its inner side
 // through the database cut's ordered scan.
 //
 // Both deferred lanes are covered, and the cut's stability is pinned the same
-// way the collection test pins it: mutating any member after the capture must
+// way the table test pins it: mutating any member after the capture must
 // not move what the capture sees, because the lease holds the captured
 // generation against the reclaimer.
 func TestDurableDatabaseSnapshotMaterializesDeferredLanes(t *testing.T) {
@@ -1056,9 +1056,9 @@ func TestDurableDatabaseSnapshotMaterializesDeferredLanes(t *testing.T) {
 
 			names := []string{"a", "b"}
 			for _, name := range names {
-				coll, err := db.CreateCollection(name, mode.opts)
+				coll, err := db.CreateTable(name, mode.opts)
 				if err != nil {
-					t.Fatalf("CreateCollection(%s): %v", name, err)
+					t.Fatalf("CreateTable(%s): %v", name, err)
 				}
 				// Seed then update the same key so the second Put stages a deferred
 				// parent on the sealed graph — the exact configuration whose captured
@@ -1088,9 +1088,9 @@ func TestDurableDatabaseSnapshotMaterializesDeferredLanes(t *testing.T) {
 			}
 
 			for _, name := range names {
-				snap, ok := cut.Collection(name)
+				snap, ok := cut.Table(name)
 				if !ok {
-					t.Fatalf("collection %q absent from the cut", name)
+					t.Fatalf("table %q absent from the cut", name)
 				}
 				point, ok, err := snap.AppendRaw(nil, []byte("k"))
 				if err != nil || !ok {
@@ -1107,11 +1107,11 @@ func TestDurableDatabaseSnapshotMaterializesDeferredLanes(t *testing.T) {
 
 			// Mutate every member after the cut; neither member of the cut may move.
 			for _, name := range names {
-				coll, _ := db.Collection(name)
+				coll, _ := db.Table(name)
 				mustPut(t, coll, "k", `{"v":2}`)
 			}
 			for _, name := range names {
-				snap, _ := cut.Collection(name)
+				snap, _ := cut.Table(name)
 				point, ok, err := snap.AppendRaw(nil, []byte("k"))
 				if err != nil || !ok {
 					t.Fatalf("%s: old-cut point read after new put: ok=%v err=%v", name, ok, err)
@@ -1135,9 +1135,9 @@ func TestDurableDatabaseSnapshotIntoReleasesThePreviousCapture(t *testing.T) {
 		t.Fatalf("OpenDatabase: %v", err)
 	}
 	defer func() { _ = db.Close() }()
-	c, err := db.CreateCollection("orders", options)
+	c, err := db.CreateTable("orders", options)
 	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+		t.Fatalf("CreateTable: %v", err)
 	}
 	mustPut(t, c, "o1", `{"n":1}`)
 

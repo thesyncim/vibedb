@@ -107,7 +107,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 	}}
 	options := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 8, RetryWindow: 4,
-		TxnLimits: durable.TxnLimits{MaxCollections: 2, MaxDocuments: 1024, MaxBytes: 32 << 20},
+		TxnLimits: durable.TxnLimits{MaxTables: 2, MaxDocuments: 1024, MaxBytes: 32 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
@@ -152,7 +152,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 	}
 
 	_, source, sourceIdentity := prepare(t, "source", binding)
-	options.TxnLimits.MaxCollections = int(sourceIdentity.RelationCount) + 2
+	options.TxnLimits.MaxTables = int(sourceIdentity.RelationCount) + 2
 	requiredDocuments, err := replicatedstate.RequiredBundleTransactionDocuments(
 		sourceIdentity.UserLimits.MaxBatchDocuments, options.RetryWindow, true,
 	)

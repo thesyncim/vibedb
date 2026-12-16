@@ -8,9 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/store"
-
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 )
 
 // Memory sessions are single-consumer. The view catalog is stable throughout
@@ -193,7 +192,23 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 // Refresh builds an independent replacement. Until validation succeeds,
 // readers and transaction snapshots retain the previous materialization.
 func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedViewDDL, name string, def *viewMeta, noData bool, old *tempTable) (driver.Result, error) {
-	var docs []seedDocument
+	if ddl.refreshScratch == nil || ddl.refreshEpoch != c.temps.epoch {
+		ddl.refreshScratch = &memoryRefresh{keys: make([][]byte, len(def.Outputs))}
+		for i, col := range def.Outputs {
+			ddl.refreshScratch.keys[i] = appendJSONString(nil, col)
+		}
+	}
+	work := ddl.refreshScratch
+	next := work.spare
+	work.spare = nil
+	if next == nil {
+		next = &tempTable{name: name, materialization: def, meta: &tableMeta{MaterializedView: &materializedViewMeta{Query: def.Query, Columns: def.Columns, Outputs: def.Outputs}}, syntheticPK: true, docs: make(map[string][]byte)}
+	}
+	next.meta.MaterializedView.Populated = !noData
+	if old != nil {
+		next.meta.Indexes = old.meta.Indexes
+	}
+	count := 0
 	if !noData {
 		if ddl.refreshPlan == nil || ddl.refreshEpoch != c.temps.epoch {
 			if ddl.refreshPlan != nil {
@@ -210,7 +225,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 		if err != nil {
 			return nil, err
 		}
-		docs, err = c.encodeMaterializedRows(ctx, rs, def.Outputs)
+		count, err = work.fill(ctx, c, rs, next)
 		if closeErr := rs.Close(); closeErr != nil && err == nil {
 			err = closeErr
 		}
@@ -218,14 +233,12 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 			return nil, err
 		}
 	}
-	meta := &tableMeta{MaterializedView: &materializedViewMeta{Query: def.Query, Columns: def.Columns, Outputs: def.Outputs, Populated: !noData}}
-	if old != nil {
-		meta.Indexes = old.meta.Indexes
+	for _, key := range next.order[count:] {
+		delete(next.docs, key)
 	}
-	next := &tempTable{name: name, materialization: def, meta: meta, syntheticPK: true, docs: make(map[string][]byte, len(docs)), order: make([]string, 0, len(docs))}
-	for _, doc := range docs {
-		next.appendDoc(doc.key, doc.document)
-	}
+	clear(next.order[count:])
+	next.order = next.order[:count]
+	meta := next.meta
 	if len(meta.Indexes) > 0 {
 		if err := validateTempUniqueIndexOverDocs(next, meta.Indexes, next.docs); err != nil {
 			return nil, err
@@ -234,7 +247,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if _, ok := c.temps.readSnapshot.Collection(name); ok {
+	if _, ok := c.temps.readSnapshot.Table(name); ok {
 		c.temps.readSnapshot = store.DatabaseSnapshot{}
 	}
 	c.temps.tables[name] = next
@@ -243,5 +256,51 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	if old == nil {
 		c.temps.epoch++
 	}
-	return result{affected: int64(len(docs))}, nil
+	// Transaction snapshots share immutable document bytes. Recycle a
+	// displaced table only outside transactions and within a small budget.
+	if old != nil && !c.temps.inTx && reusableRefreshTable(old) {
+		work.spare = old
+	}
+	return result{affected: int64(count)}, nil
+}
+
+// A prepared refresh alternates between the published rows and a private
+// staging table. A failed refresh discards staging and leaves readers intact.
+type memoryRefresh struct {
+	keys  [][]byte
+	spare *tempTable
+}
+
+func reusableRefreshTable(t *tempTable) bool {
+	if cap(t.order) > 4096 {
+		return false
+	}
+	budget := 256 << 10
+	for _, doc := range t.docs {
+		budget -= cap(doc)
+		if budget < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *memoryRefresh) fill(ctx context.Context, c *conn, rs *rows, t *tempTable) (int, error) {
+	if len(rs.Columns()) != len(w.keys) {
+		return 0, fmt.Errorf("vibedb: materialized view column count changed")
+	}
+	for i := 0; ; i++ {
+		ok, err := rs.cursor.NextWithCancel(c.exec.Options.Cancel)
+		if err != nil || !ok {
+			return i, err
+		}
+		if err = contextCheckpoint(ctx); err != nil {
+			return 0, err
+		}
+		if i == len(t.order) {
+			t.order = append(t.order, string(encodeMatViewRowKey(uint64(i))))
+		}
+		key := t.order[i]
+		t.docs[key] = appendMaterializedRow(t.docs[key], &rs.cursor, w.keys)
+	}
 }

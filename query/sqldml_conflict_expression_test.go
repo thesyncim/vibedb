@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func TestDMLConflictTargetAliasKeepsVirtualNamespacesAndPhysicalCollection(t *testing.T) {
+func TestDMLConflictTargetAliasKeepsVirtualNamespacesAndPhysicalTable(t *testing.T) {
 	const source = `INSERT INTO excluded AS target (id, total, delta) VALUES ('row', 0, 2)
 		ON CONFLICT DO UPDATE SET total = target.total + EXCLUDED.delta
 		RETURNING target.total`
@@ -20,10 +20,10 @@ func TestDMLConflictTargetAliasKeepsVirtualNamespacesAndPhysicalCollection(t *te
 	defer statement.Release()
 
 	tree := statement.Tree()
-	if statement.Collection() != "excluded" || tree.Insert.Alias != "target" {
+	if statement.Table() != "excluded" || tree.Insert.Alias != "target" {
 		t.Fatalf(
-			"aliased INSERT identity = collection %q alias %q",
-			statement.Collection(), tree.Insert.Alias,
+			"aliased INSERT identity = table %q alias %q",
+			statement.Table(), tree.Insert.Alias,
 		)
 	}
 	assignment := &tree.Insert.OnConflictUpdate.Assignments[0]
@@ -54,14 +54,14 @@ func TestDMLConflictTargetAliasKeepsVirtualNamespacesAndPhysicalCollection(t *te
 		t.Fatal(err)
 	}
 	defer returning.Release()
-	if returning.Collection() != "excluded" ||
+	if returning.Table() != "excluded" ||
 		len(tree.Insert.Returning.From) != 1 ||
 		tree.Insert.Returning.From[0].Name != "excluded" ||
 		tree.Insert.Returning.From[0].Alias != "target" ||
 		!tree.Insert.Returning.From[0].HasAlias {
 		t.Fatalf(
-			"aliased INSERT RETURNING identity = collection %q from %+v",
-			returning.Collection(), tree.Insert.Returning.From,
+			"aliased INSERT RETURNING identity = table %q from %+v",
+			returning.Table(), tree.Insert.Returning.From,
 		)
 	}
 }

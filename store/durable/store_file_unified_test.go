@@ -13,7 +13,7 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-func createUnifiedPrimary(t *testing.T, path string, keys []string, docs [][]byte) *Collection {
+func createUnifiedPrimary(t *testing.T, path string, keys []string, docs [][]byte) *Table {
 	t.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -173,7 +173,7 @@ func TestUnifiedPrimaryDeterminism(t *testing.T) {
 	}
 }
 
-// TestUnifiedPrimaryMutation drives Put/Delete against a unified collection.
+// TestUnifiedPrimaryMutation drives Put/Delete against a unified table.
 // Inline replacements, inserts, and deletes share the bounded class-5 overlay;
 // structural pressure and overflow retain the bridge. Every read must remain
 // exact against the mutating reference.
@@ -625,7 +625,7 @@ func TestUnifiedPrimaryOverlayFoldWithPinnedReader(t *testing.T) {
 	}
 	// Keep this reader-lifetime test bounded independently of the production
 	// record and byte windows. Reslicing the already fixed backing store changes
-	// only the test collection's pressure threshold; all publication, fold,
+	// only the test table's pressure threshold; all publication, fold,
 	// retained-history, and recycle paths remain the production implementation.
 	const window = 512
 	unified.primaryUnifiedOverlay.ensureBacking()

@@ -19,7 +19,7 @@ import (
 // Layered durable builds: a sidecar base minus tombstones plus an in-memory
 // delta, checked after every mutation against a fresh full build of the same
 // snapshot — hits and float scores bit-identical, tie-aware at a top-K cut,
-// across two indexes on one collection and every operator family.
+// across two indexes on one table and every operator family.
 
 // layeredDurableQueries spans every operator family over layeredWords.
 var layeredDurableQueries = []string{
@@ -52,23 +52,23 @@ func layeredDoc(i, v int) string {
 	return fmt.Sprintf(`{"body":%q,"title":%q}`, layeredBody(i, v), layeredBody(i*5+1, v+3))
 }
 
-// openLayeredTinDatabase opens (creating on first use) a collection with two
+// openLayeredTinDatabase opens (creating on first use) a table with two
 // tin indexes, over /body and /title.
-func openLayeredTinDatabase(t *testing.T, dir string) (*Database, *Collection) {
+func openLayeredTinDatabase(t *testing.T, dir string) (*Database, *Table) {
 	t.Helper()
 	options := testDatabaseOptions()
 	db, err := OpenDatabase(dir, DatabaseOptions{Options: options})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, ok := db.Collection("docs"); ok {
+	if c, ok := db.Table("docs"); ok {
 		return db, c
 	}
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 		{Name: "title_tin", Paths: []string{"/title"}, Kind: store.IndexTin},
 	}
-	c, err := db.CreateCollection("docs", options)
+	c, err := db.CreateTable("docs", options)
 	if err != nil {
 		_ = db.Close()
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func openLayeredTinDatabase(t *testing.T, dir string) (*Database, *Collection) {
 
 // openReopenedLayeredFixture writes n documents, persists the sidecar at
 // Close, and reopens: the first query serves from the sidecar.
-func openReopenedLayeredFixture(t *testing.T, dir string, n int) (*Database, *Collection) {
+func openReopenedLayeredFixture(t *testing.T, dir string, n int) (*Database, *Table) {
 	t.Helper()
 	db, c := openLayeredTinDatabase(t, dir)
 	for i := 0; i < n; i++ {
@@ -108,7 +108,7 @@ func openReopenedLayeredFixture(t *testing.T, dir string, n int) (*Database, *Co
 }
 
 // waitTinCompactorIdle blocks until the compactor goroutine exits.
-func waitTinCompactorIdle(c *Collection) {
+func waitTinCompactorIdle(c *Table) {
 	s := &c.tinCompactor
 	s.mu.Lock()
 	for s.running {
@@ -182,7 +182,7 @@ func assertTieAwareRanking(t *testing.T, label string, got []TinHit, full []TinH
 // also serve from disk-backed postings without hydration; without it (an
 // old generation whose leaf diff may legitimately decline to a full scan)
 // only the results are pinned.
-func assertLayeredDurableParity(t *testing.T, c *Collection, snap *Snapshot, label string, onDisk ...bool) {
+func assertLayeredDurableParity(t *testing.T, c *Table, snap *Snapshot, label string, onDisk ...bool) {
 	t.Helper()
 	paths, err := compileSnapshotTinPaths(snap)
 	if err != nil {
@@ -278,7 +278,7 @@ func assertLayeredDurableParity(t *testing.T, c *Collection, snap *Snapshot, lab
 
 // layeredMutation applies one random mutation: insert, update, delete, or a
 // non-string value in one field.
-func layeredMutation(t *testing.T, c *Collection, rng *uint64, n *int, step int) {
+func layeredMutation(t *testing.T, c *Table, rng *uint64, n *int, step int) {
 	t.Helper()
 	next := func(m int) int {
 		*rng ^= *rng << 13
@@ -306,10 +306,10 @@ func layeredMutation(t *testing.T, c *Collection, rng *uint64, n *int, step int)
 	}
 }
 
-// Given a reopened collection serving two tin indexes from its sidecar, when
+// Given a reopened table serving two tin indexes from its sidecar, when
 // random inserts, updates, deletes, and non-string values land one at a time,
 // then every generation's build matches a fresh full build bit for bit,
-// streams from disk without hydrating, and the collection never full-scans;
+// streams from disk without hydrating, and the table never full-scans;
 // older snapshots queried after newer ones (reverse derivation) still match.
 func TestDurableTinLayeredRandomizedParity(t *testing.T) {
 	for _, compact := range []bool{false, true} {
@@ -356,7 +356,7 @@ func TestDurableTinLayeredRandomizedParity(t *testing.T) {
 	}
 }
 
-// Given a reopened collection, when writes and queries of every family run,
+// Given a reopened table, when writes and queries of every family run,
 // then no full scan ever happens: the first build loads the sidecar, every
 // later one is a layered leaf diff.
 func TestDurableTinLayeredReopenNoFullScan(t *testing.T) {
@@ -402,7 +402,7 @@ func TestDurableTinLayeredReopenNoFullScan(t *testing.T) {
 	}
 }
 
-// Given a reopened collection and a snapshot taken before a write, when the
+// Given a reopened table and a snapshot taken before a write, when the
 // older snapshot builds first — its router has advanced past it, so it can
 // neither match nor diff against the sidecar and full-scans — then the
 // current generation still loads the sidecar and serves layered from disk,
@@ -688,7 +688,7 @@ func TestDurableTinLayeredCompactionCrashAndConcurrency(t *testing.T) {
 	}
 }
 
-// Given a collection that compacted and saved, when it closes, then neither
+// Given a table that compacted and saved, when it closes, then neither
 // goroutine runs and no temp or scratch file remains; when it is dropped, no
 // sidecar file of any kind remains.
 func TestDurableTinLayeredCloseAndDropLeaveNothing(t *testing.T) {
@@ -736,16 +736,16 @@ func TestDurableTinLayeredCloseAndDropLeaveNothing(t *testing.T) {
 	}
 	assertNoTinStrays("after Close", true)
 	db, _ = openLayeredTinDatabase(t, dir)
-	if err := db.DropCollection("docs"); err != nil {
+	if err := db.DropTable("docs"); err != nil {
 		t.Fatal(err)
 	}
-	assertNoTinStrays("after DropCollection", false)
+	assertNoTinStrays("after DropTable", false)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// Given a never-reopened collection whose first build is a full heap scan,
+// Given a never-reopened table whose first build is a full heap scan,
 // when compaction folds it onto a scratch base, then later generations
 // layer over that base (no hydration, no further full scan) and match
 // fresh builds, though the synchronous lane rooted nothing yet.

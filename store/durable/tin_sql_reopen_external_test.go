@@ -70,7 +70,7 @@ func TestSQLTinReopenStreamsEveryOperatorWithoutHydration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs, err := db.CreateCollection("docs", durable.Options{Indexes: []store.IndexDefinition{
+	docs, err := db.CreateTable("docs", durable.Options{Indexes: []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}})
 	if err != nil {
@@ -135,11 +135,11 @@ func TestSQLTinReopenStreamsEveryOperatorWithoutHydration(t *testing.T) {
 			}
 		}
 	}
-	coll, ok := db.Collection("docs")
+	coll, ok := db.Table("docs")
 	if !ok {
 		t.Fatal("missing docs after reopen")
 	}
-	snap, ok := catalog.Collection("docs")
+	snap, ok := catalog.Table("docs")
 	if !ok {
 		t.Fatal("missing docs snapshot")
 	}

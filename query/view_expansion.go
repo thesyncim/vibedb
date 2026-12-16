@@ -213,7 +213,7 @@ type sqlViewExpander struct {
 }
 
 // ExpandSQLViews expands every durable view reference reachable from root.
-// Physical collections and lexical CTE references are unchanged. Publication
+// Physical tables and lexical CTE references are unchanged. Publication
 // is atomic with respect to root: relation replacements are recorded and only
 // installed after every definition parses, validates, and expands. On error,
 // root remains byte-for-byte structurally unchanged.
@@ -301,7 +301,7 @@ func (x *sqlViewExpander) expandSelect(
 	for i := range tree.From {
 		ref := &tree.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if err := x.expandReference(ref, depth, origin); err != nil {
 				return err
 			}

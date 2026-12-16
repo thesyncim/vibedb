@@ -233,9 +233,9 @@ func checkStatementInvariantsScoped(
 			t.Fatalf("From[%d] has join kind %d", i, ref.Join)
 		}
 		switch ref.Kind {
-		case RelationCollection:
+		case RelationTable:
 			if ref.Name == "" || ref.Query != nil {
-				t.Fatalf("From[%d] has invalid collection payload: %+v", i, ref)
+				t.Fatalf("From[%d] has invalid table payload: %+v", i, ref)
 			}
 			if ref.Lateral != nil {
 				t.Fatalf("From[%d] physical relation carries LATERAL state: %+v", i, ref)

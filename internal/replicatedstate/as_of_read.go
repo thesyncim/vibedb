@@ -62,7 +62,7 @@ func (m *Machine) DataReadCutAsOfInto(
 	ids []replication.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *AsOfReadCut,
 ) error {
 	if m == nil || dst == nil {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	if dst.data.open {
 		return ErrDataReadOpen
@@ -149,11 +149,11 @@ func (cut *AsOfReadCut) AppendRaw(
 	id replication.RelationID, key []byte, dst []byte,
 ) ([]byte, bool, error) {
 	if cut == nil {
-		return dst, false, ErrInvalidCollection
+		return dst, false, ErrInvalidTable
 	}
 	snapshot, ok := cut.data.Relation(id)
 	if !ok || len(key) == 0 {
-		return dst, false, ErrInvalidCollection
+		return dst, false, ErrInvalidTable
 	}
 	if beforeImageFaultInjected != beforeImageFaultNoUndo {
 		for i := range cut.views {
@@ -211,10 +211,10 @@ func (cut *AsOfReadCut) ForEachUndoAbove(
 	visit func(key, before []byte, existed bool) error,
 ) error {
 	if cut == nil || !cut.data.open || visit == nil {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	if _, ok := cut.data.Relation(id); !ok {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	if beforeImageFaultInjected == beforeImageFaultNoUndo || len(cut.views) == 0 {
 		return nil

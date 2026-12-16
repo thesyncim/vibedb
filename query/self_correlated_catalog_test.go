@@ -114,7 +114,7 @@ func TestCatalogCapabilitiesKeepNestedLegacyFanOutOnHeapAdapter(t *testing.T) {
 }
 
 func TestSelfCorrelatedEmptyDurableCatalogIsPresentAndEmpty(t *testing.T) {
-	catalog, err := durable.SnapshotCollections([]durable.NamedCollection{
+	catalog, err := durable.SnapshotTables([]durable.NamedTable{
 		{Name: "self_catalog_docs"},
 	})
 	if err != nil {
@@ -181,7 +181,7 @@ func TestSelfCorrelatedEmptyDurableCatalogIsPresentAndEmpty(t *testing.T) {
 	_, err = statement.RunInto(
 		&exec, FromFileDatabase(catalog, "absent"), nil,
 	)
-	if err == nil || !strings.Contains(err.Error(), `names collection "absent"`) {
+	if err == nil || !strings.Contains(err.Error(), `names table "absent"`) {
 		t.Fatalf("absent durable source = %v", err)
 	}
 }
@@ -192,7 +192,7 @@ func TestCorrelatedExistsCatalogedEmptyDurableInner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	outer, err := database.CreateCollection("deferred_outer", durableJoinOptions())
+	outer, err := database.CreateTable("deferred_outer", durableJoinOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,8 +208,8 @@ func TestCorrelatedExistsCatalogedEmptyDurableInner(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	catalog, err := durable.SnapshotCollections([]durable.NamedCollection{
-		{Name: "deferred_outer", Collection: outer},
+	catalog, err := durable.SnapshotTables([]durable.NamedTable{
+		{Name: "deferred_outer", Table: outer},
 		{Name: "deferred_inner"},
 	})
 	if err != nil {
@@ -250,8 +250,8 @@ func TestCorrelatedExistsCatalogedEmptyDurableInner(t *testing.T) {
 		})
 	}
 
-	missingCatalog, err := durable.SnapshotCollections([]durable.NamedCollection{
-		{Name: "deferred_outer", Collection: outer},
+	missingCatalog, err := durable.SnapshotTables([]durable.NamedTable{
+		{Name: "deferred_outer", Table: outer},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestCorrelatedExistsCatalogedEmptyDurableInner(t *testing.T) {
 	_, err = statement.RunInto(
 		&exec, FromFileDatabase(missingCatalog, "deferred_outer"), nil,
 	)
-	if err == nil || !strings.Contains(err.Error(), `collection "deferred_inner"`) {
+	if err == nil || !strings.Contains(err.Error(), `table "deferred_inner"`) {
 		t.Fatalf("absent durable inner = %v", err)
 	}
 }

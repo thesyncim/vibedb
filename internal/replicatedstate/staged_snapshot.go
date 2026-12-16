@@ -26,7 +26,7 @@ type StagedSnapshotCut struct {
 	// as the canonical digest pass. Visit borrows key and value for the call;
 	// Finish must authenticate the complete observed image. Supplying only one
 	// callback is invalid. This lets an importing subsystem bind its own sealed
-	// image proof without a second full collection scan.
+	// image proof without a second full table scan.
 	ImageAudit StagedSnapshotImageAudit
 }
 
@@ -39,7 +39,7 @@ type StagedSnapshotImageAudit struct {
 }
 
 // CertifiedStagedImage is an already audited, constant-space logical image
-// proof bound to one exact fully durable collection generation. It is accepted
+// proof bound to one exact fully durable table generation. It is accepted
 // only by PrepareStagedSnapshotFromCertifiedImage, which revalidates the opaque
 // durable identity before constructing any replicated state. The digest is an
 // order-independent SHA-256 multiset root so a split receiver can maintain it
@@ -74,12 +74,12 @@ type StagedSnapshotPreparation struct {
 
 // PrepareStagedSnapshot validates one coherent system/user/empty-capture cut
 // and computes the canonical user-image digest and row count in a single
-// user-row pass. It does not mutate any collection or grant serving authority.
+// user-row pass. It does not mutate any table or grant serving authority.
 func PrepareStagedSnapshot(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	user UserCollection,
+	system TableTarget,
+	user UserTable,
 	txnLog *durable.TxnLog,
 	options Options,
 	cut StagedSnapshotCut,
@@ -99,8 +99,8 @@ func PrepareStagedSnapshot(
 func PrepareStagedSnapshotFromCertifiedImage(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	user UserCollection,
+	system TableTarget,
+	user UserTable,
 	txnLog *durable.TxnLog,
 	options Options,
 	cut StagedSnapshotCut,
@@ -116,8 +116,8 @@ func PrepareStagedSnapshotFromCertifiedImage(
 func prepareStagedSnapshot(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	user UserCollection,
+	system TableTarget,
+	user UserTable,
 	txnLog *durable.TxnLog,
 	options Options,
 	cut StagedSnapshotCut,
@@ -130,13 +130,13 @@ func prepareStagedSnapshot(
 	_, artifactErr := normalizeSnapshotArtifactOptions(artifactOptions)
 	auditValid := (cut.ImageAudit.Visit == nil) == (cut.ImageAudit.Finish == nil)
 	captureTarget := prepared.options.TransitionCaptureTarget
-	hasCapture := captureTarget.Collection != nil || captureTarget.Name != ""
+	hasCapture := captureTarget.Table != nil || captureTarget.Name != ""
 	wantMembers := 2
 	if hasCapture {
 		wantMembers = 3
 	}
 	if err != nil || options.TransitionCapture != nil ||
-		(hasCapture && (captureTarget.Collection == nil || captureTarget.Name != TransitionCaptureCollectionName)) ||
+		(hasCapture && (captureTarget.Table == nil || captureTarget.Name != TransitionCaptureTableName)) ||
 		len(prepared.members) != wantMembers || cut.Applied <= 1 ||
 		cut.Applied == math.MaxUint64 || cut.Term == 0 || cut.Term == math.MaxUint64 ||
 		cut.EntryDigest == ([32]byte{}) ||
@@ -145,12 +145,12 @@ func prepareStagedSnapshot(
 		return nil, errors.Join(ErrStagedSnapshot, err, artifactErr)
 	}
 
-	cutSnapshot, err := durable.SnapshotCollections(prepared.members)
+	cutSnapshot, err := durable.SnapshotTables(prepared.members)
 	if err != nil {
 		return nil, err
 	}
-	userSnapshot, userOK := cutSnapshot.Collection(prepared.userName)
-	systemSnapshot, systemOK := cutSnapshot.Collection(systemCollectionName)
+	userSnapshot, userOK := cutSnapshot.Table(prepared.userName)
+	systemSnapshot, systemOK := cutSnapshot.Table(systemTableName)
 	if !userOK || userSnapshot == nil || !systemOK || systemSnapshot == nil {
 		return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
 	}
@@ -161,7 +161,7 @@ func prepareStagedSnapshot(
 	var captureGeneration uint64
 	captureDigest := snapshotArtifactEmptyCaptureImageDigest()
 	if hasCapture {
-		captureSnapshot, captureOK := cutSnapshot.Collection(captureTarget.Name)
+		captureSnapshot, captureOK := cutSnapshot.Table(captureTarget.Name)
 		if !captureOK || captureSnapshot == nil {
 			return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
 		}
@@ -180,7 +180,7 @@ func prepareStagedSnapshot(
 	if certified != nil {
 		userRows, imageDigest = certified.Rows, certified.ImageDigest
 		if imageDigest == ([sha256.Size]byte{}) || userRows != userSnapshot.Len() ||
-			!prepared.user.Collection.MatchesDurableImage(certified.Identity) {
+			!prepared.user.Table.MatchesDurableImage(certified.Identity) {
 			err = ErrStagedSnapshot
 		}
 	} else {
@@ -256,14 +256,14 @@ func prepareStagedSnapshot(
 	}
 	manifest := SnapshotArtifactManifest{
 		State:              cloneState(state),
-		UserCollection:     []byte(prepared.userName),
+		UserTable:          []byte(prepared.userName),
 		Seeded:             true,
 		UserRows:           userRows,
 		ImageDigest:        imageDigest,
 		CaptureImageDigest: captureDigest,
 	}
 	manifest.Digest = seededSnapshotManifestDigest(
-		stateEnvelope, manifest.UserCollection, imageDigest, userRows,
+		stateEnvelope, manifest.UserTable, imageDigest, userRows,
 		manifest.CaptureImageDigest,
 	)
 	if err := validateSnapshotBaseManifest(manifest); err != nil {
@@ -309,10 +309,10 @@ func (p *StagedSnapshotPreparation) SeedMember() string {
 	if p == nil {
 		return ""
 	}
-	return systemCollectionName
+	return systemTableName
 }
 
-// UserMember returns the imported collection whose exact pinned generation was
+// UserMember returns the imported table whose exact pinned generation was
 // authenticated by the preparation scan.
 func (p *StagedSnapshotPreparation) UserMember() string {
 	if p == nil {
@@ -321,7 +321,7 @@ func (p *StagedSnapshotPreparation) UserMember() string {
 	return p.prepared.userName
 }
 
-// UserGeneration returns the exact imported collection generation pinned by
+// UserGeneration returns the exact imported table generation pinned by
 // the preparation scan. Seeded checkpoint-group activation uses it as the
 // atomic scan-to-ownership handoff fence.
 func (p *StagedSnapshotPreparation) UserGeneration() uint64 {
@@ -375,7 +375,7 @@ func (p *StagedSnapshotPreparation) Initialize() (
 				"%w: checkpoint group must publish the prepared seed", ErrStagedSnapshot,
 			)
 		}
-		if err := p.prepared.system.Collection.Update(func(batch *durable.WriteBatch) error {
+		if err := p.prepared.system.Table.Update(func(batch *durable.WriteBatch) error {
 			return batch.Put(stateKey, p.stateEnvelope)
 		}); err != nil {
 			return nil, nil, SnapshotArtifactManifest{}, err
@@ -406,7 +406,7 @@ func (p *StagedSnapshotPreparation) Finish(
 	members := p.prepared.members
 	if group != nil {
 		seeded, err := group.ValidateSeedState(
-			p.state.Applied, systemCollectionName, p.stateEnvelope,
+			p.state.Applied, systemTableName, p.stateEnvelope,
 		)
 		if err != nil || !seeded || !group.Owns(members) || group.SeedPending() ||
 			group.AppliedIndex() != p.state.Applied ||
@@ -417,7 +417,7 @@ func (p *StagedSnapshotPreparation) Finish(
 		}
 	}
 
-	systemSnapshot, err := p.prepared.system.Collection.Snapshot()
+	systemSnapshot, err := p.prepared.system.Table.Snapshot()
 	if err != nil {
 		return nil, nil, SnapshotArtifactManifest{}, err
 	}
@@ -431,12 +431,12 @@ func (p *StagedSnapshotPreparation) Finish(
 	closeErr := systemSnapshot.Close()
 	if scanErr != nil || closeErr != nil || !present || sessions != 0 || slots != 0 ||
 		authorities != 0 ||
-		!equalState(current, p.state) || p.prepared.user.Collection.Len() != p.userRows {
+		!equalState(current, p.state) || p.prepared.user.Table.Len() != p.userRows {
 		return nil, nil, SnapshotArtifactManifest{}, errors.Join(
 			ErrStagedSnapshot, scanErr, closeErr,
 		)
 	}
-	if p.prepared.user.Collection.Generation() != p.userGeneration {
+	if p.prepared.user.Table.Generation() != p.userGeneration {
 		return nil, nil, SnapshotArtifactManifest{}, ErrStagedSnapshot
 	}
 	if len(p.relationGenerations) != 0 {
@@ -448,13 +448,13 @@ func (p *StagedSnapshotPreparation) Finish(
 		}
 		for i := range p.prepared.relations {
 			relation := &p.prepared.relations[i]
-			if relation.target.Collection.Generation() != p.relationGenerations[i] ||
-				relation.target.Collection.Len() != p.relationRows[i] {
+			if relation.target.Table.Generation() != p.relationGenerations[i] ||
+				relation.target.Table.Len() != p.relationRows[i] {
 				return nil, nil, SnapshotArtifactManifest{}, ErrStagedSnapshot
 			}
 		}
 	}
-	capture := p.prepared.options.TransitionCaptureTarget.Collection
+	capture := p.prepared.options.TransitionCaptureTarget.Table
 	if capture != nil {
 		captureSnapshot, err := capture.Snapshot()
 		if err != nil {
@@ -520,14 +520,14 @@ func (p *StagedSnapshotPreparation) Finish(
 }
 
 // InitializeStagedSnapshot converts an exclusively owned, non-serving user
-// collection into an initialized replicated-state candidate without rewriting
+// table into an initialized replicated-state candidate without rewriting
 // its rows. It is the ungrouped compatibility wrapper around the two-phase
 // PrepareStagedSnapshot/Finish activation seam.
 func InitializeStagedSnapshot(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	user UserCollection,
+	system TableTarget,
+	user UserTable,
 	txnLog *durable.TxnLog,
 	options Options,
 	cut StagedSnapshotCut,

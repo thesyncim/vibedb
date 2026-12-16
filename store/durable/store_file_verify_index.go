@@ -111,7 +111,7 @@ type verifyIndexCheck struct {
 }
 
 // newVerifyIndexCheck recovers the persisted index definitions from the page
-// catalog the root names. It needs no Options and never opens the collection.
+// catalog the root names. It needs no Options and never opens the table.
 func newVerifyIndexCheck(w *verifyWalker) *verifyIndexCheck {
 	scratch := make([]byte, w.pageSize)
 	catalog, err := storeio.OpenStatePageCatalog(

@@ -17,9 +17,9 @@ func conditionalMarkerID(seed byte) [16]byte {
 	return id
 }
 
-// openCatalogOwnedSyncCollection opens a sync-journal collection in the sole
+// openCatalogOwnedSyncTable opens a sync-journal table in the sole
 // current grammar, which directly admits conditional records.
-func openCatalogOwnedSyncCollection(t *testing.T) (*Collection, *os.File, string) {
+func openCatalogOwnedSyncTable(t *testing.T) (*Table, *os.File, string) {
 	t.Helper()
 	options := syncPrimaryJournalTestOptions()
 	coll, file, path := openPrimaryBatchStore(t, options)
@@ -34,7 +34,7 @@ func openCatalogOwnedSyncCollection(t *testing.T) (*Collection, *os.File, string
 // the durable conditional batch. It returns the prepared generation carried by
 // the record and matched by the decision resolver.
 func prepareConditionalUnpublished(
-	t *testing.T, coll *Collection, markerID [16]byte, epoch, txnID uint64,
+	t *testing.T, coll *Table, markerID [16]byte, epoch, txnID uint64,
 ) uint64 {
 	t.Helper()
 	coll.writer.Lock()
@@ -94,7 +94,7 @@ func installReplayResolver(
 ) {
 	t.Helper()
 	prev := recoveryJournalReplayResolverHook
-	recoveryJournalReplayResolverHook = func(*Collection) (
+	recoveryJournalReplayResolverHook = func(*Table) (
 		recoveryJournalDecisionResolver, uint64,
 	) {
 		return resolve, epoch
@@ -103,7 +103,7 @@ func installReplayResolver(
 }
 
 func journalHoldsConditionalForTest(
-	t testing.TB, coll *Collection, markerID [16]byte, epoch uint64,
+	t testing.TB, coll *Table, markerID [16]byte, epoch uint64,
 ) bool {
 	t.Helper()
 	holds, err := coll.journalHoldsConditional(markerID, epoch)
@@ -119,7 +119,7 @@ func resolveAllConditionals(committed bool) recoveryJournalDecisionResolver {
 	}
 }
 
-func reopenSync(t *testing.T, path string) (*Collection, *os.File) {
+func reopenSync(t *testing.T, path string) (*Table, *os.File) {
 	t.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -136,7 +136,7 @@ func reopenSync(t *testing.T, path string) (*Collection, *os.File) {
 // TestConditionalReplayCommittedApplies proves a resolver that reports the
 // prepared tuple committed applies the kind-4 batch on reopen.
 func TestConditionalReplayCommittedApplies(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	markerID := conditionalMarkerID(1)
 	const epoch, txnID = uint64(3), uint64(11)
 	preparedGeneration := prepareConditionalUnpublished(
@@ -169,7 +169,7 @@ func TestConditionalReplayCommittedApplies(t *testing.T) {
 // TestConditionalReplayUndecidedSkips proves same-epoch undecided kind-4 is
 // presumed abort: reopen leaves pre-prepare content and consumes the window.
 func TestConditionalReplayUndecidedSkips(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	before := primaryStoreContent(t, coll)
 	markerID := conditionalMarkerID(2)
 	const epoch, txnID = uint64(1), uint64(5)
@@ -219,7 +219,7 @@ func TestConditionalReplayEpochMismatchFailsClosed(t *testing.T) {
 		{"epoch-behind", 3, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			coll, file, path := openCatalogOwnedSyncCollection(t)
+			coll, file, path := openCatalogOwnedSyncTable(t)
 			markerID := conditionalMarkerID(3)
 			prepareConditionalUnpublished(t, coll, markerID, tc.recordEpoch, 9)
 			storeBytes, journalBytes := captureStoreJournal(t, path)
@@ -248,7 +248,7 @@ func TestConditionalReplayEpochMismatchFailsClosed(t *testing.T) {
 // TestConditionalReplayStandaloneUncoveredInDoubt proves Open with a nil
 // resolver fails closed when the live window holds an uncovered kind-4.
 func TestConditionalReplayStandaloneUncoveredInDoubt(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	prepareConditionalUnpublished(t, coll, conditionalMarkerID(4), 1, 1)
 	storeBytes, journalBytes := captureStoreJournal(t, path)
 	_ = coll.Close()
@@ -261,15 +261,15 @@ func TestConditionalReplayStandaloneUncoveredInDoubt(t *testing.T) {
 	}
 	defer rfile.Close()
 	_, err = Open(rfile, syncPrimaryJournalTestOptions())
-	if !errors.Is(err, ErrCollectionInDoubt) {
-		t.Fatalf("Open err=%v, want ErrCollectionInDoubt", err)
+	if !errors.Is(err, ErrTableInDoubt) {
+		t.Fatalf("Open err=%v, want ErrTableInDoubt", err)
 	}
 }
 
 // advanceDurableRootWithoutRecycle checkpoints while journalReplaying is set so
 // the durable root advances but the live journal window is retained. Used to
 // build covered kind-4 images (record generation ≤ root, still in the window).
-func advanceDurableRootWithoutRecycle(t *testing.T, coll *Collection) {
+func advanceDurableRootWithoutRecycle(t *testing.T, coll *Table) {
 	t.Helper()
 	coll.writer.Lock()
 	defer coll.writer.Unlock()
@@ -285,7 +285,7 @@ func advanceDurableRootWithoutRecycle(t *testing.T, coll *Collection) {
 // resolved. The root may contain only a sequential replay prefix, so coverage
 // alone cannot establish whether the complete conditional batch committed.
 func TestConditionalReplayCoveredStillResolved(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	markerID := conditionalMarkerID(5)
 	const epoch = uint64(1)
 	prepareConditionalUnpublished(t, coll, markerID, epoch, 42)
@@ -347,15 +347,15 @@ func TestConditionalReplayCoveredStillResolved(t *testing.T) {
 	_, openErr := Open(sfile, syncPrimaryJournalTestOptions())
 	recoveryJournalReplayResolverHook = prev
 	defer sfile.Close()
-	if !errors.Is(openErr, ErrCollectionInDoubt) {
-		t.Fatalf("standalone covered open = %v, want ErrCollectionInDoubt", openErr)
+	if !errors.Is(openErr, ErrTableInDoubt) {
+		t.Fatalf("standalone covered open = %v, want ErrTableInDoubt", openErr)
 	}
 }
 
 // TestConditionalReplayTargetBindingSkips proves a resolver that commits
-// the triple but (per its closure) does not name this collection skips apply.
+// the triple but (per its closure) does not name this table skips apply.
 func TestConditionalReplayTargetBindingSkips(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	before := primaryStoreContent(t, coll)
 	markerID := conditionalMarkerID(6)
 	const epoch, txnID = uint64(2), uint64(8)
@@ -365,7 +365,7 @@ func TestConditionalReplayTargetBindingSkips(t *testing.T) {
 	_ = file.Close()
 
 	img := writeStoreJournal(t, t.TempDir(), storeBytes, journalBytes)
-	// Closure answers committed only when the decision names this collection.
+	// Closure answers committed only when the decision names this table.
 	// Here the decision exists for the triple but omits this participant.
 	thisJournalID := [16]byte{}
 	installReplayResolver(t, func(
@@ -400,7 +400,7 @@ func TestConditionalReplayTargetBindingSkips(t *testing.T) {
 // TestConditionalReplayResolverErrorFailsClosed proves a resolver error fails
 // replay closed with that error surfaced via errors.Is.
 func TestConditionalReplayResolverErrorFailsClosed(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	prepareConditionalUnpublished(t, coll, conditionalMarkerID(7), 1, 3)
 	storeBytes, journalBytes := captureStoreJournal(t, path)
 	_ = coll.Close()
@@ -426,7 +426,7 @@ func TestConditionalReplayResolverErrorFailsClosed(t *testing.T) {
 // TestConditionalReplayCoveredInvokesResolver is the direct tripwire form of
 // the covered-resolution contract.
 func TestConditionalReplayCoveredInvokesResolver(t *testing.T) {
-	coll, file, _ := openCatalogOwnedSyncCollection(t)
+	coll, file, _ := openCatalogOwnedSyncTable(t)
 	defer file.Close()
 	defer coll.Close()
 
@@ -471,7 +471,7 @@ func TestConditionalReplayCoveredInvokesResolver(t *testing.T) {
 // undecided kind-4 records is folded and recycled; a second reopen replays
 // nothing and performs no further fold.
 func TestConditionalStrayConsumptionFoldRecycle(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	markerID := conditionalMarkerID(9)
 	const epoch = uint64(1)
 	prepareConditionalUnpublished(t, coll, markerID, epoch, 99)
@@ -522,12 +522,12 @@ func TestConditionalStrayConsumptionFoldRecycle(t *testing.T) {
 // followed by an applied kind-3 at G+1 replays only the kind-3; second replay
 // is idempotent.
 func TestConditionalAbortedGenerationAliasing(t *testing.T) {
-	coll, file, path := openCatalogOwnedSyncCollection(t)
+	coll, file, path := openCatalogOwnedSyncTable(t)
 	markerID := conditionalMarkerID(10)
 	const epoch = uint64(1)
 	prepareConditionalUnpublished(t, coll, markerID, epoch, 1)
 
-	// Single-collection Update reuses G+1 (aborted conditional never advanced
+	// Single-table Update reuses G+1 (aborted conditional never advanced
 	// the published generation) and appends a kind-3 batch after the kind-4.
 	if err := coll.Update(func(batch *WriteBatch) error {
 		return batch.Put([]byte("alias"), []byte(`{"v":"kind3"}`))
@@ -569,7 +569,7 @@ func TestConditionalAbortedGenerationAliasing(t *testing.T) {
 // transitions true→false across prepare→checkpointPastConditionalsLocked and
 // leaves the window conditional-free.
 func TestConditionalAccessorsFoldPastWindow(t *testing.T) {
-	coll, file, _ := openCatalogOwnedSyncCollection(t)
+	coll, file, _ := openCatalogOwnedSyncTable(t)
 	defer file.Close()
 	defer coll.Close()
 

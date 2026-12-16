@@ -40,7 +40,7 @@ func (r *executionSessionReclaim) lifecyclePin(n byte) (executionpin.Binding, ex
 	return binding, pin
 }
 
-// lifecycleCensus scans the system collection and returns the lapse rows, the
+// lifecycleCensus scans the system table and returns the lapse rows, the
 // lapsing headers and the live headers.
 type lifecycleCensus struct {
 	lapseRows    map[[sha256.Size]byte]uint64 // digest -> deadline
@@ -56,7 +56,7 @@ func (r *executionSessionReclaim) lifecycleCensus() lifecycleCensus {
 		lapseRows: map[[sha256.Size]byte]uint64{}, lapseEpochs: map[[sha256.Size]byte]uint64{},
 		lapsingHdrs: map[[sha256.Size]byte]uint64{},
 	}
-	err := r.fixture.system.Collection.RangeRawCurrent(func(key, value []byte) error {
+	err := r.fixture.system.Table.RangeRawCurrent(func(key, value []byte) error {
 		switch {
 		case isExecutionSessionLapseKey(key):
 			deadline, digest, epoch, err := openExecutionSessionLapseRow(key, value)
@@ -380,12 +380,12 @@ func TestSnapshotCursorResumesAtEveryChunkWithLapseRowsAcrossChunks(t *testing.T
 		var prevKind string
 		if _, err := VerifySnapshotArtifact(bytes.NewReader(artifact.Bytes()), SnapshotArtifactCallbacks{
 			BeginChunk: func(cp SnapshotArtifactCheckpoint) error {
-				if cp.Collection == SnapshotArtifactSystem && lastKey != nil {
+				if cp.Table == SnapshotArtifactSystem && lastKey != nil {
 					pending, prevKind = true, lifecycleKind(lastKey)
 				}
 				return nil
 			},
-			Row: func(collection SnapshotArtifactCollection, key, _ []byte) error {
+			Row: func(collection SnapshotArtifactTable, key, _ []byte) error {
 				if collection != SnapshotArtifactSystem {
 					return nil
 				}
@@ -434,8 +434,8 @@ func TestSnapshotCursorResumesAtEveryChunkWithLapseRowsAcrossChunks(t *testing.T
 func TestLapseReclaimBudgetHoldsOneFullRingAtEveryRetryWindow(t *testing.T) {
 	for w := uint16(1); w <= MaxSessionRetryWindow; w++ {
 		docs, budgetBytes, ok := lapsedReclaimBudget(w)
-		profile, pok := RequiredSystemCollectionLimits(w, false)
-		ledger, lok := RequiredSystemCollectionLimits(w, true)
+		profile, pok := RequiredSystemTableLimits(w, false)
+		ledger, lok := RequiredSystemTableLimits(w, true)
 		if !ok || !pok || !lok {
 			t.Fatalf("w=%d not ok", w)
 		}

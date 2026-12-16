@@ -15,7 +15,7 @@ func TestIndexProbeMemoryBoundCatalogOwnership(t *testing.T) {
 	}
 	defer file.Close()
 	options := Options{
-		Collection: store.Options{ChunkDocuments: 1},
+		Table: store.Options{ChunkDocuments: 1},
 		Indexes: []store.IndexDefinition{{
 			Name: "long_logical_index_name",
 			Paths: []string{
@@ -50,7 +50,7 @@ func TestIndexProbeMemoryBoundCatalogOwnership(t *testing.T) {
 		t.Fatalf("empty indexed bound = %+v, catalog want %d", bound, wantCatalog)
 	}
 
-	// AppendIndexes only assigns collection-owned string headers into caller
+	// AppendIndexes only assigns table-owned string headers into caller
 	// storage. A warmed destination therefore performs no hidden name/path
 	// payload copies, which is why CatalogBytes charges the struct array only.
 	indexes := make([]store.IndexInfo, 0, 1)
@@ -83,7 +83,7 @@ func TestIndexProbeMemoryBoundNoIndexLeavesProbeWorkspaceZero(t *testing.T) {
 	}
 	defer file.Close()
 	collection, err := Create(file, Options{
-		Collection:       store.Options{ChunkDocuments: 1},
+		Table:            store.Options{ChunkDocuments: 1},
 		PageSize:         4096,
 		MaxPageSize:      64 << 10,
 		MaxDocumentBytes: 1024,

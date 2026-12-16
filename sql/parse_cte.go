@@ -170,7 +170,7 @@ withDone:
 
 	// A self/later spelling remains a physical relation candidate. Annotate
 	// it only after all sibling names are known; catalog-aware binding can then
-	// prefer a real collection and report self/forward use only when absent.
+	// prefer a real table and report self/forward use only when absent.
 	for i := range definitions {
 		markDeferredCTEReferences(definitions[i].Query, definitions[i:])
 	}
@@ -311,7 +311,7 @@ func markDeferredCTEReferences(query *SelectStmt, candidates []CommonTableExpr) 
 	for i := range query.From {
 		ref := &query.From[i]
 		switch ref.Kind {
-		case RelationCollection:
+		case RelationTable:
 			if ref.UnresolvedCTE.Kind != CTEReferenceNone {
 				continue
 			}

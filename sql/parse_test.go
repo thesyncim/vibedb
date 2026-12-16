@@ -343,12 +343,12 @@ func TestRangeVariableResolution(t *testing.T) {
 		want string
 	}{
 		{
-			name: "the collection name is a range variable without AS",
+			name: "the table name is a range variable without AS",
 			src:  `SELECT users.city FROM users`,
 			want: `select path(0:city) from users`,
 		},
 		{
-			name: "an explicit alias replaces the collection name",
+			name: "an explicit alias replaces the table name",
 			src:  `SELECT u.city FROM users AS u`,
 			want: `select path(0:city) from users/u`,
 		},

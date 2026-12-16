@@ -6,7 +6,7 @@ import (
 )
 
 // SnapshotAuthorizationFence reads one coherent durable source generation
-// without checkpointing or pinning the source's data and system collections.
+// without checkpointing or pinning the source's data and system tables.
 func (a *ReplicatedApply) SnapshotAuthorizationFence() (replicatedstate.SnapshotFence, error) {
 	if a == nil || a.database == nil {
 		return replicatedstate.SnapshotFence{}, ErrReplicatedApplyClosed

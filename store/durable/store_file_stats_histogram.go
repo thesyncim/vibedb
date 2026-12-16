@@ -9,7 +9,7 @@ import (
 // StatsHistogram. Bucket zero contains zero, bucket one contains one, and each
 // later bucket spans the next power-of-16 range: [2,16], [17,256], and so on.
 // Count, Sum, and Max remain exact. The coarse fixed ranges keep each live
-// histogram to 168 bytes rather than charging a compact collection more than
+// histogram to 168 bytes rather than charging a compact table more than
 // half a KiB for a diagnostic distribution.
 const StatsHistogramBuckets = 18
 

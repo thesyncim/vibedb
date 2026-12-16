@@ -24,7 +24,7 @@ func cappedAsyncFileStoreOptions(t testing.TB) (Options, uint64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial, err := initialCollectionPhysicalFileEnd(normalized)
+	initial, err := initialTablePhysicalFileEnd(normalized)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestPhysicalCapacityOptionValidation(t *testing.T) {
 	}
 }
 
-func TestInitialCollectionPhysicalFileEndMatchesCreate(t *testing.T) {
+func TestInitialTablePhysicalFileEndMatchesCreate(t *testing.T) {
 	production := fileStoreCapacityOps
 	defer func() { fileStoreCapacityOps = production }()
 	fileStoreCapacityOps.allocate = func(file *os.File, _, target int64) error {
@@ -80,7 +80,7 @@ func TestInitialCollectionPhysicalFileEndMatchesCreate(t *testing.T) {
 		{name: "plain", options: testFileStoreOptions()},
 		{name: "schema catalog", options: func() Options {
 			options := testFileStoreOptions()
-			options.Collection.Schema = testDurableStoreSchema(t)
+			options.Table.Schema = testDurableStoreSchema(t)
 			return options
 		}()},
 		{name: "indexed catalog", options: indexed},
@@ -93,7 +93,7 @@ func TestInitialCollectionPhysicalFileEndMatchesCreate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, err := initialCollectionPhysicalFileEnd(normalized)
+			want, err := initialTablePhysicalFileEnd(normalized)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -170,7 +170,7 @@ func TestPhysicalCapacityCreateAndEnsureWithFaults(t *testing.T) {
 	if collection.punchFileStoreExtent(storeio.FreeExtent{
 		Offset: initial, Length: uint64(options.PageSize), RetiredGeneration: 1,
 	}) || punchCalls != 0 {
-		t.Fatalf("capped collection hole punch = calls %d", punchCalls)
+		t.Fatalf("capped table hole punch = calls %d", punchCalls)
 	}
 
 	target := initial + 4*uint64(options.PageSize)
@@ -511,7 +511,7 @@ func TestPhysicalCapacityOpenRejectsJournaledRootBeforeAllocation(t *testing.T) 
 	}
 }
 
-func TestEnsurePhysicalAllocationRejectsElasticCollection(t *testing.T) {
+func TestEnsurePhysicalAllocationRejectsElasticTable(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "physical-capacity-elastic-*")
 	if err != nil {
 		t.Fatal(err)

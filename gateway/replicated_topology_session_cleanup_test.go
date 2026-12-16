@@ -193,7 +193,7 @@ func TestNativeTopologySessionCleanupRecoversFromReplicatedCut(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				collection, ok := cut.Collection("docs")
+				collection, ok := cut.Table("docs")
 				if !ok {
 					t.Fatal("missing user collection")
 				}

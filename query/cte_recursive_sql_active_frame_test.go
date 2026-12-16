@@ -30,7 +30,7 @@ func TestRecursiveSQLActiveFrameOrdinarySharedCTELifecycle(t *testing.T) {
 
 	var execution Exec
 	execution.Options.IntermediateBytes = -1
-	source := FromDatabase(catalog, statement.Collection())
+	source := FromDatabase(catalog, statement.Table())
 	for run := 0; run < 2; run++ {
 		cursor, runErr := statement.RunInto(&execution, source, nil)
 		if runErr != nil {

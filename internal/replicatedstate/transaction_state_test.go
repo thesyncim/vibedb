@@ -61,9 +61,9 @@ func (scaffold *transactionStateScaffold) read(
 	key []byte,
 ) ([]byte, bool) {
 	t.Helper()
-	var collection = scaffold.fixture.base.Collection
+	var collection = scaffold.fixture.base.Table
 	if relation == 2 {
-		collection = scaffold.fixture.global.Collection
+		collection = scaffold.fixture.global.Table
 	}
 	value, found, err := collection.AppendRaw(nil, key)
 	if err != nil {
@@ -270,7 +270,7 @@ func TestTransactionStateScaffoldSnapshotAndReopenRetainRecords(t *testing.T) {
 		scaffold.fixture.binding,
 		testBootstrap(),
 		scaffold.fixture.system,
-		[]RelationCollection{
+		[]RelationTable{
 			{
 				Relation: 1, Kind: RelationJSON, Name: "base", Target: scaffold.fixture.base,
 				LocalIndexes: []store.IndexDefinition{scaffold.fixture.index},

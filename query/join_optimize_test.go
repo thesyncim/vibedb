@@ -15,16 +15,16 @@ import (
 
 type explainEnvelopeForJoinTest struct {
 	Plan struct {
-		Collection string `json:"collection"`
-		Joins      []struct {
-			Collection string  `json:"collection"`
-			Type       string  `json:"type"`
-			Algorithm  string  `json:"algorithm"`
-			BuildSide  string  `json:"build_side"`
-			KeyCount   int     `json:"key_count"`
-			Cross      bool    `json:"cross"`
-			Pairs      *uint64 `json:"pairs"`
-			Keys       []struct {
+		Table string `json:"table"`
+		Joins []struct {
+			Table     string  `json:"table"`
+			Type      string  `json:"type"`
+			Algorithm string  `json:"algorithm"`
+			BuildSide string  `json:"build_side"`
+			KeyCount  int     `json:"key_count"`
+			Cross     bool    `json:"cross"`
+			Pairs     *uint64 `json:"pairs"`
+			Keys      []struct {
 				Left  string `json:"left"`
 				Right string `json:"right"`
 			} `json:"keys"`
@@ -47,9 +47,9 @@ func buildJoinOptimizeTestDB(t testing.TB, hugeRows, midRows, tinyRows int) (*st
 
 	create := func(name string, docs []string) {
 		t.Helper()
-		col, err := db.CreateCollection(name, store.Options{ChunkDocuments: 32})
+		col, err := db.CreateTable(name, store.Options{ChunkDocuments: 32})
 		if err != nil {
-			t.Fatalf("CreateCollection(%q): %v", name, err)
+			t.Fatalf("CreateTable(%q): %v", name, err)
 		}
 		for i, doc := range docs {
 			if _, err := col.Put(fmt.Sprintf("%s-%05d", name, i), []byte(doc)); err != nil {
@@ -155,7 +155,7 @@ func buildJoinOptimizeTestDB(t testing.TB, hugeRows, midRows, tinyRows int) (*st
 func runSQLRows(t *testing.T, snap store.DatabaseSnapshot, stmt *Statement) ([]string, ExecStats) {
 	t.Helper()
 	var e Exec
-	cur, err := stmt.RunInto(&e, FromDatabase(snap, stmt.Collection()), nil)
+	cur, err := stmt.RunInto(&e, FromDatabase(snap, stmt.Table()), nil)
 	if err != nil {
 		t.Fatalf("RunInto: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestJoinOptimizeCompositeTwoWayBuildSideAndExplain(t *testing.T) {
 			}
 			j0 := env.Plan.Joins[0]
 			if j0.Algorithm != "composite-hash" || j0.KeyCount != 2 ||
-				j0.Collection != tc.wantRightColl || j0.BuildSide != tc.wantBuildSide {
+				j0.Table != tc.wantRightColl || j0.BuildSide != tc.wantBuildSide {
 				t.Fatalf("EXPLAIN join = %+v, want algo=composite-hash keys=2 coll=%q build_side=%q\n%s",
 					j0, tc.wantRightColl, tc.wantBuildSide, planJSON)
 			}
@@ -378,7 +378,7 @@ func TestJoinOptimizeCommaStyleInnerJoins(t *testing.T) {
 		if len(env.Plan.Joins) != 2 ||
 			env.Plan.Joins[0].Algorithm != "composite-hash" ||
 			env.Plan.Joins[1].Algorithm != "composite-hash" ||
-			env.Plan.Joins[1].Collection != "huge" {
+			env.Plan.Joins[1].Table != "huge" {
 			t.Fatalf("EXPLAIN 3-way comma = %+v, want reordered hash joins with huge last\n%s", env.Plan.Joins, planJSON)
 		}
 		gotRows, optStats := runSQLRows(t, snap, opt)
@@ -604,7 +604,7 @@ func TestJoinOptimizeConcurrentRace(t *testing.T) {
 				}
 				var e Exec
 				for iter := 0; iter < 10; iter++ {
-					cur, err := stmt.RunInto(&e, FromDatabase(snap, stmt.Collection()), nil)
+					cur, err := stmt.RunInto(&e, FromDatabase(snap, stmt.Table()), nil)
 					if err != nil {
 						errCh <- err
 						return
@@ -638,7 +638,7 @@ func BenchmarkJoinOptimizeCommaStyle(b *testing.B) {
 			b.Fatal(err)
 		}
 		e := Exec{Options: ExecOptions{MemoryBytes: 128 << 20}}
-		src := FromDatabase(snap, stmt.Collection())
+		src := FromDatabase(snap, stmt.Table())
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
@@ -662,7 +662,7 @@ func BenchmarkJoinOptimizeCommaStyle(b *testing.B) {
 			b.Fatal(err)
 		}
 		e := Exec{Options: ExecOptions{MemoryBytes: 128 << 20}}
-		src := FromDatabase(snap, stmt.Collection())
+		src := FromDatabase(snap, stmt.Table())
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
@@ -699,7 +699,7 @@ func BenchmarkJoinOptimizeCompositeTwoWay(b *testing.B) {
 				b.Fatal(err)
 			}
 			var e Exec
-			src := FromDatabase(snap, stmt.Collection())
+			src := FromDatabase(snap, stmt.Table())
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -763,16 +763,16 @@ func TestOptimizeJoinsWithFilterStatusAndIdempotency(t *testing.T) {
 		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(true)); err != nil {
 			t.Fatal(err)
 		}
-		if stmt.swapLegacyJoin || stmt.Collection() != "skewed_big" {
-			t.Fatalf("with preFiltered=true: swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Collection())
+		if stmt.swapLegacyJoin || stmt.Table() != "skewed_big" {
+			t.Fatalf("with preFiltered=true: swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Table())
 		}
 
 		// Calling again with preFiltered=false swaps because status selectivity (0.01) applies.
 		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(false)); err != nil {
 			t.Fatal(err)
 		}
-		if !stmt.swapLegacyJoin || stmt.Collection() != "other_small" {
-			t.Fatalf("with preFiltered=false: swap=%v driving=%q, want swap=true driving=other_small", stmt.swapLegacyJoin, stmt.Collection())
+		if !stmt.swapLegacyJoin || stmt.Table() != "other_small" {
+			t.Fatalf("with preFiltered=false: swap=%v driving=%q, want swap=true driving=other_small", stmt.swapLegacyJoin, stmt.Table())
 		}
 		specBufLen := len(stmt.specBuf)
 
@@ -788,8 +788,8 @@ func TestOptimizeJoinsWithFilterStatusAndIdempotency(t *testing.T) {
 		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(true)); err != nil {
 			t.Fatal(err)
 		}
-		if stmt.swapLegacyJoin || stmt.Collection() != "skewed_big" {
-			t.Fatalf("reverted swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Collection())
+		if stmt.swapLegacyJoin || stmt.Table() != "skewed_big" {
+			t.Fatalf("reverted swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Table())
 		}
 	})
 

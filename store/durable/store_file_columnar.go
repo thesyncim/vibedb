@@ -13,11 +13,11 @@ import (
 )
 
 // ErrColumnarLeafMismatch reports an attempt to run a direct "VCSB" columnar
-// operation against a collection containing non-empty "VCS1" document leaves.
-var ErrColumnarLeafMismatch = errors.New("vibedb: collection contains non-columnar primary leaves")
+// operation against a table containing non-empty "VCS1" document leaves.
+var ErrColumnarLeafMismatch = errors.New("vibedb: table contains non-columnar primary leaves")
 
 // ErrColumnarSchemaMismatch reports an attempt to upsert rows whose column
-// count or column types disagree with existing "VCSB" leaves in the collection.
+// count or column types disagree with existing "VCSB" leaves in the table.
 var ErrColumnarSchemaMismatch = errors.New("vibedb: columnar batch schema mismatch")
 
 // ScanColumnarInto streams every non-empty "VCSB" columnar primary leaf in
@@ -28,7 +28,7 @@ var ErrColumnarSchemaMismatch = errors.New("vibedb: columnar batch schema mismat
 //
 // Reads observe an immutable generation pinned for the duration of the call
 // (snapshot isolation). Zero JSON encoding or decoding is performed.
-func (c *Collection) ScanColumnarInto(
+func (c *Table) ScanColumnarInto(
 	cols []int,
 	dst *columnbatch.Batch,
 	fn func(*columnbatch.Batch) error,
@@ -91,7 +91,7 @@ func (s *Snapshot) ScanColumnarInto(
 // decoding ONLY the requested column indices into per-worker pooled batches and
 // invoking fn(workerID, batch). Leaves are dynamically load-balanced in small
 // chunks; order across workers is unspecified. When workers <= 1 or the
-// collection has at most 1 leaf, it executes inline on the caller's goroutine
+// table has at most 1 leaf, it executes inline on the caller's goroutine
 // with zero goroutine spawn overhead.
 func (s *Snapshot) ScanColumnarParallel(
 	workers int,
@@ -235,7 +235,7 @@ func (s *Snapshot) ScanColumnarParallel(
 	return firstErr
 }
 
-func (c *Collection) decodeColumnarResidentRoute(
+func (c *Table) decodeColumnarResidentRoute(
 	router *storeio.ResidentPrimaryRouter,
 	route storeio.ResidentPrimaryRoute,
 	cols []int,
@@ -249,7 +249,7 @@ func (c *Collection) decodeColumnarResidentRoute(
 	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, fn)
 }
 
-func (c *Collection) decodeColumnarLeafRoute(
+func (c *Table) decodeColumnarLeafRoute(
 	route storeio.SegmentedTabletRouterRoute,
 	cols []int,
 	dst *columnbatch.Batch,
@@ -262,7 +262,7 @@ func (c *Collection) decodeColumnarLeafRoute(
 	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, fn)
 }
 
-func (c *Collection) decodeColumnarLeafLease(
+func (c *Table) decodeColumnarLeafLease(
 	lease *storeio.PageLease,
 	bucket storeio.BucketID,
 	cols []int,
@@ -307,7 +307,7 @@ func (c *Collection) decodeColumnarLeafLease(
 	return true, fn(dst)
 }
 
-func (c *Collection) scanColumnarAtState(
+func (c *Table) scanColumnarAtState(
 	state *fileStoreState,
 	cols []int,
 	dst *columnbatch.Batch,
@@ -386,7 +386,7 @@ func (c *Collection) scanColumnarAtState(
 // infinite-looping or overflowing the stack on a cyclic corrupt page.
 const maxPrimaryCatalogDepth = 3
 
-func (c *Collection) walkPrimaryCatalogLeaves(
+func (c *Table) walkPrimaryCatalogLeaves(
 	rootRef storeio.PageRef,
 	catBounds storeio.GlobalTabletCatalogBounds,
 	visit func(storeio.SegmentedTabletRouterRoute) error,
@@ -394,7 +394,7 @@ func (c *Collection) walkPrimaryCatalogLeaves(
 	return c.walkPrimaryCatalogLeavesBounded(rootRef, catBounds, 0, false, 0, 0, visit)
 }
 
-func (c *Collection) walkPrimaryCatalogLeavesBounded(
+func (c *Table) walkPrimaryCatalogLeavesBounded(
 	nodeRef storeio.PageRef,
 	catBounds storeio.GlobalTabletCatalogBounds,
 	depth int,
@@ -470,7 +470,7 @@ func (c *Collection) walkPrimaryCatalogLeavesBounded(
 	return nil
 }
 
-func (c *Collection) walkPrimaryCatalogLeafNode(
+func (c *Table) walkPrimaryCatalogLeafNode(
 	leaf *storeio.GlobalTabletCatalogNodeView,
 	catBounds storeio.GlobalTabletCatalogBounds,
 	visit func(storeio.SegmentedTabletRouterRoute) error,
@@ -530,10 +530,10 @@ func (c *Collection) walkPrimaryCatalogLeafNode(
 }
 
 // GetColumnarInto performs a point lookup for key in a "VCSB" columnar
-// collection using O(log N) routing + O(log N) zero-alloc restart-anchor
+// table using O(log N) routing + O(log N) zero-alloc restart-anchor
 // FindKey, then decodes ONLY the requested column indices (cols == nil for all
 // columns) for the matched row into dst (dst.Rows == 1 on hit).
-func (c *Collection) GetColumnarInto(
+func (c *Table) GetColumnarInto(
 	key []byte,
 	cols []int,
 	dst *columnbatch.Batch,
@@ -588,7 +588,7 @@ func (s *Snapshot) GetColumnarInto(
 	return s.collection.getColumnarAtState(s.state, key, cols, dst)
 }
 
-func (c *Collection) getColumnarAtState(
+func (c *Table) getColumnarAtState(
 	state *fileStoreState,
 	key []byte,
 	cols []int,
@@ -666,7 +666,7 @@ func (c *Collection) getColumnarAtState(
 	return true, nil
 }
 
-func (c *Collection) routeKeyInPrimaryRoot(
+func (c *Table) routeKeyInPrimaryRoot(
 	rootRef storeio.PageRef,
 	catBounds storeio.GlobalTabletCatalogBounds,
 	key []byte,
@@ -752,10 +752,10 @@ func (c *Collection) routeKeyInPrimaryRoot(
 }
 
 // ContainsAnyColumnarKey reports whether any key in keys already exists in this
-// "VCSB" columnar collection, returning the first matching key found.
-// For sorted append-only batches where all keys exceed the collection's current
+// "VCSB" columnar table, returning the first matching key found.
+// For sorted append-only batches where all keys exceed the table's current
 // maximum key, this completes in O(log N) by inspecting only the rightmost leaf.
-func (c *Collection) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error) {
+func (c *Table) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error) {
 	if c == nil {
 		return nil, false, ErrClosed
 	}
@@ -783,7 +783,7 @@ func (c *Collection) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error)
 	return c.containsAnyColumnarKeyAtState(snap.state, keys)
 }
 
-func (c *Collection) containsAnyColumnarKeyAtState(
+func (c *Table) containsAnyColumnarKeyAtState(
 	state *fileStoreState,
 	keys [][]byte,
 ) ([]byte, bool, error) {
@@ -794,7 +794,7 @@ func (c *Collection) containsAnyColumnarKeyAtState(
 		NextLogicalID:          state.root.NextLogicalID,
 	}
 	router := c.primaryRouter.Load()
-	// Fast path: find min(keys) and compare against the collection's rightmost
+	// Fast path: find min(keys) and compare against the table's rightmost
 	// leaf's maximum key. For append-only bulk loads this rejects all keys in
 	// O(1) via the resident router (or O(log N) rooted walk) + single leaf probe.
 	minKey := keys[0]
@@ -983,7 +983,7 @@ func (s *columnarRowSource) appendRowTo(dst *columnbatch.Batch, flatRow int) err
 // parsing. keys must have len(keys) == batch.Rows. Duplicate keys within a
 // batch resolve last-write-wins. Existing keys are updated via COW; new keys
 // are merged in sorted order and split across 4/8/12/16/24/32/48/64 KiB leaves.
-func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) error {
+func (c *Table) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) error {
 	if c == nil {
 		return ErrClosed
 	}
@@ -1003,7 +1003,7 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 // into on-disk "VCSB" columnar primary leaves, packing multiple full 64 KiB
 // leaves per atomic COW structural transaction and avoiding rewrites of
 // already-full tail leaves on sorted appends.
-func (c *Collection) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) error {
+func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) error {
 	if c == nil {
 		return ErrClosed
 	}
@@ -1066,7 +1066,7 @@ func (c *Collection) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Ba
 		return err
 	}
 
-	// Apply incoming keys grouped by tablet so multi-tablet collections work
+	// Apply incoming keys grouped by tablet so multi-tablet tables work
 	// cleanly with one atomic structural transaction per affected tablet.
 	// When a tablet reaches its local-ID or anchor-page ceiling, automatically
 	// macro-split it into two balanced tablets and re-route remaining keys.
@@ -1213,7 +1213,7 @@ type columnarEncodedLeaf struct {
 	image   []byte
 }
 
-func (c *Collection) putColumnarTabletLocked(
+func (c *Table) putColumnarTabletLocked(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	inKeys [][]byte,
@@ -1526,7 +1526,7 @@ func (c *Collection) putColumnarTabletLocked(
 // columnarTxExceedsBudget reports whether staging stagedLeaves new leaves and
 // retiring retiredLeaves old leaves with anchorPages router anchors would
 // exceed the bounded WriteTransaction page or retired-extent allowance.
-func (c *Collection) columnarTxExceedsBudget(stagedLeaves, retiredLeaves, anchorPages int) bool {
+func (c *Table) columnarTxExceedsBudget(stagedLeaves, retiredLeaves, anchorPages int) bool {
 	metadataPages := anchorPages + 2 + 12 +
 		c.freeFoldLimit + storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
 	return stagedLeaves+metadataPages > c.options.maxTransactionPages ||
@@ -1535,10 +1535,10 @@ func (c *Collection) columnarTxExceedsBudget(stagedLeaves, retiredLeaves, anchor
 
 // structuralSplitColumnarMacroTablet splits a saturated "VCSB" columnar tablet
 // into two tablets, relocating up to half of its trailing leaves (bounded by
-// the collection's WriteTransaction page and retired-extent budgets) via
+// the table's WriteTransaction page and retired-extent budgets) via
 // zero-decode raw page re-stamping + CRC32C resealing and publishing both
 // tablet roots atomically through one catalog/state-root generation.
-func (c *Collection) structuralSplitColumnarMacroTablet(
+func (c *Table) structuralSplitColumnarMacroTablet(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	current []structuralLeaf,
@@ -2061,10 +2061,10 @@ func encodeColumnarLeavesFitting(
 }
 
 // DeleteColumnarKeys removes the specified keys from a "VCSB" columnar
-// collection via COW leaf rewrites, retiring emptied leaves into the free log,
+// table via COW leaf rewrites, retiring emptied leaves into the free log,
 // updating DocumentCount, and triggering inline 25% tailReclaim when eligible.
 // Returns the number of keys actually deleted.
-func (c *Collection) DeleteColumnarKeys(keys [][]byte) (int, error) {
+func (c *Table) DeleteColumnarKeys(keys [][]byte) (int, error) {
 	if c == nil {
 		return 0, ErrClosed
 	}
@@ -2171,7 +2171,7 @@ func (c *Collection) DeleteColumnarKeys(keys [][]byte) (int, error) {
 	return totalDeleted, nil
 }
 
-func (c *Collection) deleteColumnarTabletLocked(
+func (c *Table) deleteColumnarTabletLocked(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	delKeys [][]byte,
@@ -2458,7 +2458,7 @@ func (c *Collection) deleteColumnarTabletLocked(
 
 var errColumnarDetected = errors.New("columnar detected")
 
-func (c *Collection) snapshotIsColumnar(state *fileStoreState) (bool, error) {
+func (c *Table) snapshotIsColumnar(state *fileStoreState) (bool, error) {
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return false, nil
 	}
@@ -2486,7 +2486,7 @@ func (c *Collection) snapshotIsColumnar(state *fileStoreState) (bool, error) {
 	return false, err
 }
 
-func (c *Collection) buildColumnarOnlineCompactionPrimary(
+func (c *Table) buildColumnarOnlineCompactionPrimary(
 	state *fileStoreState,
 	sink storeio.PrimaryGraphBuildSink,
 ) (storeio.PageRef, uint64, error) {

@@ -12,8 +12,8 @@ import (
 func TestCheckpointMembershipFinalizeExactSuccessorAndSilentRetry(t *testing.T) {
 	dir, source, _, group := newCheckpointGroupTestStore(t, 128)
 	checkpointGroupPut(t, group, 1, source, "before")
-	fresh := openTxnNamedCollection(t, t.TempDir(), "user", txnTestOptions())
-	target := []NamedCollection{source[0], fresh}
+	fresh := openTxnNamedTable(t, t.TempDir(), "user", txnTestOptions())
+	target := []NamedTable{source[0], fresh}
 	authorization, command := sha256.Sum256([]byte("prepare")), sha256.Sum256([]byte("verified schema entry"))
 	witness, err := group.PrepareMembershipTransition(target, authorization)
 	if err != nil {
@@ -98,9 +98,9 @@ func TestCheckpointMembershipFinalizeExactSuccessorAndSilentRetry(t *testing.T) 
 func TestCheckpointMembershipFinalizeAfterSourceRecovery(t *testing.T) {
 	dir, source, _, group := newCheckpointGroupTestStore(t, 128)
 	checkpointGroupPut(t, group, 1, source, "before")
-	fresh := openTxnNamedCollection(t, t.TempDir(), "user", txnTestOptions())
+	fresh := openTxnNamedTable(t, t.TempDir(), "user", txnTestOptions())
 	auth, command := [32]byte{1}, [32]byte{2}
-	witness, err := group.PrepareMembershipTransition([]NamedCollection{source[0], fresh}, auth)
+	witness, err := group.PrepareMembershipTransition([]NamedTable{source[0], fresh}, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestCheckpointMembershipFinalizeAfterSourceRecovery(t *testing.T) {
 	// recover the older apply frontier and require normal Raft replay first.
 	image := copyCheckpointGroupDirectory(t, dir)
 	requests, files := checkpointGroupTestOpenRequests(t, image)
-	collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(image, TxnLogOptions{}, requests,
+	collections, log, recovered, err := OpenTablesWithCheckpointGroup(image, TxnLogOptions{}, requests,
 		[]string{"system", "user"}, CheckpointGroupOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -185,9 +185,9 @@ func TestCheckpointMembershipFinalizeRejectsExtraTransactionAndForeignSource(t *
 func TestCheckpointMembershipFinalizationTornSlotRecoversPreparedWitness(t *testing.T) {
 	dir, source, _, group := newCheckpointGroupTestStore(t, 128)
 	checkpointGroupPut(t, group, 1, source, "before")
-	fresh := openTxnNamedCollection(t, t.TempDir(), "user", txnTestOptions())
+	fresh := openTxnNamedTable(t, t.TempDir(), "user", txnTestOptions())
 	auth, command := [32]byte{1}, [32]byte{2}
-	witness, err := group.PrepareMembershipTransition([]NamedCollection{source[0], fresh}, auth)
+	witness, err := group.PrepareMembershipTransition([]NamedTable{source[0], fresh}, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,9 +221,9 @@ func TestCheckpointMembershipFinalizationCrashCutsRecoverOriginalWitness(t *test
 		t.Run(string(rune('0'+point)), func(t *testing.T) {
 			dir, source, _, group := newCheckpointGroupTestStore(t, 128)
 			checkpointGroupPut(t, group, 1, source, "before")
-			fresh := openTxnNamedCollection(t, t.TempDir(), "user", txnTestOptions())
+			fresh := openTxnNamedTable(t, t.TempDir(), "user", txnTestOptions())
 			auth, command := [32]byte{1}, [32]byte{2}
-			witness, err := group.PrepareMembershipTransition([]NamedCollection{source[0], fresh}, auth)
+			witness, err := group.PrepareMembershipTransition([]NamedTable{source[0], fresh}, auth)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +248,7 @@ func TestCheckpointMembershipFinalizationCrashCutsRecoverOriginalWitness(t *test
 				}
 			}
 			image := copyCheckpointGroupDirectory(t, dir)
-			for _, path := range []string{fresh.Collection.file.Name(), RecoveryJournalPath(fresh.Collection.file.Name())} {
+			for _, path := range []string{fresh.Table.file.Name(), RecoveryJournalPath(fresh.Table.file.Name())} {
 				raw, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
@@ -258,12 +258,12 @@ func TestCheckpointMembershipFinalizationCrashCutsRecoverOriginalWitness(t *test
 				}
 			}
 			requests, files := checkpointGroupTestOpenRequests(t, image)
-			collections, log, activated, err := OpenCollectionsWithCheckpointMembershipTransition(image, TxnLogOptions{}, requests,
+			collections, log, activated, err := OpenTablesWithCheckpointMembershipTransition(image, TxnLogOptions{}, requests,
 				[]string{"system", "user"}, witness, auth, CheckpointGroupOptions{})
 			if err != nil {
 				t.Fatal("original committed witness failed after finalize/reopen", err)
 			}
-			if activated.applied != 2 || activated.members[0].storeID != source[0].Collection.storeID || activated.members[1].storeID != fresh.Collection.storeID {
+			if activated.applied != 2 || activated.members[0].storeID != source[0].Table.storeID || activated.members[1].storeID != fresh.Table.storeID {
 				t.Fatal("wrong finalized cut or shared/replaced membership")
 			}
 			if err := activated.ObserveCommittedSourceMembershipTransition(witness, auth, 2, command); !errors.Is(err, ErrCheckpointMembershipTransition) {
@@ -272,7 +272,7 @@ func TestCheckpointMembershipFinalizationCrashCutsRecoverOriginalWitness(t *test
 			if err := ValidateSelectedCheckpointMembershipTransition(image, witness, auth, 2, command); err != nil {
 				t.Fatal("selected target not witnessed", err)
 			}
-			checkpointGroupPut(t, activated, 3, []NamedCollection{{Name: "system", Collection: collections[0]}, {Name: "user", Collection: collections[1]}}, "after-schema")
+			checkpointGroupPut(t, activated, 3, []NamedTable{{Name: "system", Table: collections[0]}, {Name: "user", Table: collections[1]}}, "after-schema")
 			if err = activated.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -284,7 +284,7 @@ func TestCheckpointMembershipFinalizationCrashCutsRecoverOriginalWitness(t *test
 				_ = file.Close()
 			}
 			requests, files = checkpointGroupTestOpenRequests(t, image)
-			collections, log, activated, err = OpenCollectionsWithCheckpointMembershipTransition(image, TxnLogOptions{}, requests,
+			collections, log, activated, err = OpenTablesWithCheckpointMembershipTransition(image, TxnLogOptions{}, requests,
 				[]string{"system", "user"}, witness, auth, CheckpointGroupOptions{})
 			if err != nil || activated.applied != 3 {
 				t.Fatal("already-selected target could not reopen after ordinary apply", err)

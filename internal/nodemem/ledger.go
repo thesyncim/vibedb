@@ -182,7 +182,7 @@ func (s *Share) Refused() uint64 {
 }
 
 // OverShare is how far the charge is above the share (0 when within it).
-// Only the page-cache share can exceed its size: each collection is always
+// Only the page-cache share can exceed its size: each table is always
 // granted its dirty-transaction minimum.
 func (s *Share) OverShare() int64 {
 	if s == nil {
@@ -263,7 +263,7 @@ func (s *Share) release(n int64) {
 // share, and never less than minimum: when even minimum does not fit, it is
 // granted anyway and the excess is recorded (OverShare, and one log
 // line each time the excess doubles naming the bound that would cover
-// it). It is the page-cache arena grant: opening a collection never fails
+// it). It is the page-cache arena grant: opening a table never fails
 // because of the share, while everything above the minimum stays within it.
 // Callers size their arena from the returned amount and return exactly that
 // amount with Release.

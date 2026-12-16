@@ -221,8 +221,8 @@ func TestTransactionTargetIntentBarrierPrepareAndApplyRelease(t *testing.T) {
 		}
 		key, value []byte
 	}{
-		{fixture.base.Collection, documentKey, document},
-		{fixture.global.Collection, globalKey, globalValue},
+		{fixture.base.Table, documentKey, document},
+		{fixture.global.Table, globalKey, globalValue},
 	} {
 		got, found, err := check.collection.AppendRaw(nil, check.key)
 		if err != nil || !found || !bytes.Equal(got, check.value) {
@@ -306,7 +306,7 @@ func TestTransactionTargetControllerEpochFencesStaleTakeover(t *testing.T) {
 	readControl := func(staged stagedTarget) TransactionControlView {
 		t.Helper()
 		key, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, staged.id)
-		raw, found, err := staged.fixture.system.Collection.AppendRaw(nil, key[:])
+		raw, found, err := staged.fixture.system.Table.AppendRaw(nil, key[:])
 		if err != nil || !found {
 			t.Fatalf("read durable participant: found=%v err=%v", found, err)
 		}
@@ -451,7 +451,7 @@ func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testin
 		t.Fatalf("direct result = %+v", result)
 	}
 	controlKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, id)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("read direct control: found=%v err=%v", found, err)
 	}
@@ -475,8 +475,8 @@ func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testin
 		}
 		key, value []byte
 	}{
-		{fixture.base.Collection, documentKey, document},
-		{fixture.global.Collection, globalKey, globalValue},
+		{fixture.base.Table, documentKey, document},
+		{fixture.global.Table, globalKey, globalValue},
 	} {
 		got, ok, readErr := check.collection.AppendRaw(nil, check.key)
 		if readErr != nil || !ok || !bytes.Equal(got, check.value) {
@@ -490,7 +490,7 @@ func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testin
 	if retry != result || fixture.machine.state.TransactionControlCount != 1 {
 		t.Fatalf("direct retry result=%+v original=%+v state=%+v", retry, result, fixture.machine.state)
 	}
-	rawAfter, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	rawAfter, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found || !bytes.Equal(rawAfter, raw) {
 		t.Fatalf("direct retry changed witness: found=%v equal=%v err=%v", found, bytes.Equal(rawAfter, raw), err)
 	}
@@ -537,7 +537,7 @@ func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testin
 		nextResult.AffectedRows != 1 || fixture.machine.state.TransactionControlCount != 1 {
 		t.Fatalf("advanced direct result=%+v state=%+v", nextResult, fixture.machine.state)
 	}
-	raw, found, err = fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err = fixture.system.Table.AppendRaw(nil, controlKey[:])
 	advanced, openErr := OpenTransactionControl(raw)
 	if err != nil || openErr != nil || !found || advanced.Revision != 10 ||
 		advanced.LastExpectedRevision != 10 || advanced.LastAppliedIndex != 6 {
@@ -596,7 +596,7 @@ func TestSingleTargetIntentBusyIsRetainedAndReleasedRetryCanApply(t *testing.T) 
 		t.Fatalf("blocked direct completion=%+v result=%+v", completion, result)
 	}
 	controlKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, directID)
-	witness, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	witness, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("read intent-busy witness: found=%v err=%v", found, err)
 	}
@@ -618,7 +618,7 @@ func TestSingleTargetIntentBusyIsRetainedAndReleasedRetryCanApply(t *testing.T) 
 	if retryCompletion.ResultCode != ResultIntentBusy || retryResult != result {
 		t.Fatalf("exact retry completion=%+v result=%+v want=%+v", retryCompletion, retryResult, result)
 	}
-	witnessAfter, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	witnessAfter, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found || !bytes.Equal(witnessAfter, witness) {
 		t.Fatalf("exact retry changed witness: found=%v equal=%v err=%v", found, bytes.Equal(witnessAfter, witness), err)
 	}
@@ -668,7 +668,7 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 	controlKey, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleTarget, id,
 	)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("read fused prepare control: found=%v err=%v", found, err)
 	}
@@ -693,7 +693,7 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 		finishResult.Revision != 4 {
 		t.Fatalf("fused finish result = %+v", finishResult)
 	}
-	raw, found, err = fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err = fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("read fused released control: found=%v err=%v", found, err)
 	}
@@ -714,8 +714,8 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 		}
 		key, value []byte
 	}{
-		{fixture.base.Collection, documentKey, document},
-		{fixture.global.Collection, globalKey, globalValue},
+		{fixture.base.Table, documentKey, document},
+		{fixture.global.Table, globalKey, globalValue},
 	} {
 		got, ok, readErr := check.collection.AppendRaw(nil, check.key)
 		if readErr != nil || !ok || !bytes.Equal(got, check.value) {
@@ -750,7 +750,7 @@ func TestTransactionFusedPrepareAbortReleaseReclaimsWithoutApply(t *testing.T) {
 	if result.AffectedRowsValid || result.Revision != 4 {
 		t.Fatalf("fused abort result = %+v", result)
 	}
-	if _, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("aborted value found=%v err=%v", found, err)
 	}
 	if fixture.machine.state.ActiveTransactionCount != 0 ||
@@ -880,7 +880,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	targetKey, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleTarget, id,
 	)
-	coordinatorRaw, found, err := fixture.system.Collection.AppendRaw(nil, coordinatorKey[:])
+	coordinatorRaw, found, err := fixture.system.Table.AppendRaw(nil, coordinatorKey[:])
 	if err != nil || !found {
 		t.Fatalf("read fused coordinator: found=%v err=%v", found, err)
 	}
@@ -890,7 +890,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 		coordinator.CoordinatorTargetOrdinal != 0 {
 		t.Fatalf("fused coordinator = %+v err=%v", coordinator.TransactionControl, err)
 	}
-	targetRaw, found, err := fixture.system.Collection.AppendRaw(nil, targetKey[:])
+	targetRaw, found, err := fixture.system.Table.AppendRaw(nil, targetKey[:])
 	if err != nil || !found {
 		t.Fatalf("read local participant: found=%v err=%v", found, err)
 	}
@@ -912,7 +912,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 		RecoveryPulse: 1,
 	}, nil)
 	applyTransactionCommand(t, fixture.machine, 4, pulse)
-	coordinatorRaw, found, err = fixture.system.Collection.AppendRaw(nil, coordinatorKey[:])
+	coordinatorRaw, found, err = fixture.system.Table.AppendRaw(nil, coordinatorKey[:])
 	if err != nil || !found {
 		t.Fatalf("read pulsed coordinator: found=%v err=%v", found, err)
 	}
@@ -1130,7 +1130,7 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 	coordinatorKey, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleCoordinator, id,
 	)
-	coordinatorRaw, found, err := fixture.system.Collection.AppendRaw(nil, coordinatorKey[:])
+	coordinatorRaw, found, err := fixture.system.Table.AppendRaw(nil, coordinatorKey[:])
 	if err != nil || !found {
 		t.Fatalf("read unsealed coordinator: found=%v err=%v", found, err)
 	}
@@ -1141,7 +1141,7 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 	}
 	assertUnchangedRevision := func(want uint64) {
 		t.Helper()
-		raw, found, readErr := fixture.system.Collection.AppendRaw(nil, coordinatorKey[:])
+		raw, found, readErr := fixture.system.Table.AppendRaw(nil, coordinatorKey[:])
 		if readErr != nil || !found {
 			t.Fatalf("read coordinator after refused append: found=%v err=%v", found, readErr)
 		}
@@ -1262,7 +1262,7 @@ func TestTransactionFusedPrepareConflictLeavesOnlyExactVote(t *testing.T) {
 	keyControl, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleTarget, id,
 	)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, keyControl[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, keyControl[:])
 	if err != nil || !found {
 		t.Fatalf("read rejected vote: found=%v err=%v", found, err)
 	}
@@ -1303,7 +1303,7 @@ func TestTransactionPrepareNormalizesMutationRefusalsToExactConflictVote(t *test
 		{
 			name: "target_bound",
 			fixture: func(t testing.TB) relationBundleFixture {
-				return newRelationBundleFixtureWithCollectionOptions(
+				return newRelationBundleFixtureWithTableOptions(
 					t, true, false,
 					durable.Options{InlineValueBytes: 64, MaxDocumentBytes: 128},
 					durable.Options{},
@@ -1346,7 +1346,7 @@ func TestTransactionPrepareNormalizesMutationRefusalsToExactConflictVote(t *test
 			}
 			assertAbsent := func(stage string) {
 				t.Helper()
-				if value, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || found {
+				if value, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || found {
 					t.Fatalf("%s published refused value %q found=%v err=%v", stage, value, found, err)
 				}
 			}
@@ -1355,7 +1355,7 @@ func TestTransactionPrepareNormalizesMutationRefusalsToExactConflictVote(t *test
 			)
 			readControl := func(stage string) ([]byte, TransactionControlView) {
 				t.Helper()
-				raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+				raw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 				if err != nil || !found {
 					t.Fatalf("%s read participant vote: found=%v err=%v", stage, found, err)
 				}
@@ -1465,7 +1465,7 @@ func TestTransactionTargetAbortFenceWinsDelayedPrepare(t *testing.T) {
 	controlKey, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleTarget, id,
 	)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("abort fence control found=%v err=%v", found, err)
 	}
@@ -1526,7 +1526,7 @@ func TestTransactionTargetPrepareWinsAbortFenceRace(t *testing.T) {
 	controlKey, _ := TransactionControlStorageKey(
 		distributedtxn.ReplicatedRoleTarget, id,
 	)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("released participant found=%v err=%v", found, err)
 	}
@@ -1570,12 +1570,12 @@ func TestSingleTargetConditionalUpdateIsAtomicAndReplayStable(t *testing.T) {
 	if completion.ResultCode != ResultIndexConflict || result.AffectedRowsValid {
 		t.Fatalf("stale guard=%d %+v", completion.ResultCode, result)
 	}
-	value, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	value, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found || !bytes.Equal(value, after) {
 		t.Fatalf("conditional update value=%s found=%v err=%v", value, found, err)
 	}
 	controlKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, id)
-	witness, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	witness, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found {
 		t.Fatalf("read stale-guard witness: found=%v err=%v", found, err)
 	}
@@ -1586,7 +1586,7 @@ func TestSingleTargetConditionalUpdateIsAtomicAndReplayStable(t *testing.T) {
 		t.Fatal(err)
 	}
 	retryCompletion, retryResult := openTransactionCompletion(t, fixture.machine, stale)
-	witnessAfter, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+	witnessAfter, found, err := fixture.system.Table.AppendRaw(nil, controlKey[:])
 	if err != nil || !found || retryCompletion.ResultCode != ResultIndexConflict ||
 		retryResult.AffectedRowsValid || !bytes.Equal(witnessAfter, witness) {
 		t.Fatalf("exact stale-guard retry=%+v result=%+v witnessEqual=%t found=%t err=%v",
@@ -1671,7 +1671,7 @@ func TestSingleTargetReservedSequenceFencesLateCommands(t *testing.T) {
 			t.Fatalf("late=%+v completion=%+v", late, completion)
 		}
 	}
-	value, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	value, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found || string(value) != `{"n":2}` {
 		t.Fatalf("value=%s found=%v err=%v", value, found, err)
 	}

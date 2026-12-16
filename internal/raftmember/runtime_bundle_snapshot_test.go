@@ -148,9 +148,9 @@ func TestRuntimeSnapshotStateCoversCompleteRelationBundle(t *testing.T) {
 	if writeErr != nil || closeErr != nil || !manifest.Bundle ||
 		manifest.State.Applied != state.Applied || len(manifest.Relations) != 2 ||
 		manifest.Relations[0].Relation != 1 || manifest.Relations[0].Rows != 1 ||
-		!bytes.Equal(manifest.Relations[0].Collection, []byte("docs")) ||
+		!bytes.Equal(manifest.Relations[0].Table, []byte("docs")) ||
 		manifest.Relations[1].Relation != 2 || manifest.Relations[1].Rows != 1 ||
-		!bytes.Equal(manifest.Relations[1].Collection, []byte("email_claims")) ||
+		!bytes.Equal(manifest.Relations[1].Table, []byte("email_claims")) ||
 		manifest.UserRows != 2 || manifest.ImageDigest == ([32]byte{}) ||
 		manifest.RelationManifestDigest != runtime.Identity().RelationManifestDigest {
 		t.Fatalf("runtime bundle manifest=%+v write=%v close=%v", manifest, writeErr, closeErr)

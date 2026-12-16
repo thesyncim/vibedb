@@ -78,7 +78,7 @@ func schemaDDLPlanFixture(t *testing.T, sql string, indexed bool) (*Snapshot, []
 			index, term := uint64(1), uint64(1)
 			bootstrap := &pb.Snapshot{Data: []byte("schema-plan-fixture"), Metadata: &pb.SnapshotMetadata{Index: &index, Term: &term, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}}
 			apply, _, err := db.OpenReplicatedApply(base, bootstrap, sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 8,
-				TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
+				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion, Range: shard.Range}})
 			if err != nil {

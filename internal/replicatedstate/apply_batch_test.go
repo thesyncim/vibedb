@@ -67,7 +67,7 @@ func newNormalBatchFixtureWithOptions(
 		retryWindow = 8
 	}
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) CollectionTarget {
+	openTable := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"),
 			os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
@@ -93,17 +93,17 @@ func newNormalBatchFixtureWithOptions(
 	systemOptions := durable.Options{
 		OpaqueValues: true, MaxBatchDocuments: systemDocuments,
 	}
-	system := openCollection("system", systemOptions)
-	system = systemTargetOf(system.Collection)
-	user := openCollection("user", userOptions)
+	system := openTable("system", systemOptions)
+	system = systemTargetOf(system.Table)
+	user := openTable("user", userOptions)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	members := []durable.NamedCollection{
-		{Name: systemCollectionName, Collection: system.Collection},
-		{Name: "docs", Collection: user.Collection},
+	members := []durable.NamedTable{
+		{Name: systemTableName, Table: system.Table},
+		{Name: "docs", Table: user.Table},
 	}
 	group, err := durable.NewCheckpointGroup(
 		log, members, durable.CheckpointGroupOptions{CheckpointEvery: 1024},
@@ -124,9 +124,9 @@ func newNormalBatchFixtureWithOptions(
 	bootstrap := testBootstrap()
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   txnDocuments,
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: txnDocuments,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions:     128,
 		RetryWindow:     retryWindow,
@@ -134,7 +134,7 @@ func newNormalBatchFixtureWithOptions(
 	}
 	machine, err := Open(
 		binding, bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log, options,
+		UserTable{Name: "docs", Target: user}, log, options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -182,13 +182,13 @@ func (f normalBatchFixture) crashReopen(t testing.TB) normalBatchFixture {
 		t.Cleanup(func() { _ = file.Close() })
 		return file
 	}
-	requests := []durable.TransactionCollectionOpen{
+	requests := []durable.TransactionTableOpen{
 		{File: openFile("system"), Options: f.systemOptions},
 		{File: openFile("user"), Options: f.userOptions},
 	}
-	collections, log, group, err := durable.OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := durable.OpenTablesWithCheckpointGroup(
 		dir, durable.TxnLogOptions{}, requests,
-		[]string{systemCollectionName, "docs"},
+		[]string{systemTableName, "docs"},
 		durable.CheckpointGroupOptions{CheckpointEvery: 1024},
 	)
 	if err != nil {
@@ -206,7 +206,7 @@ func (f normalBatchFixture) crashReopen(t testing.TB) normalBatchFixture {
 	options.CheckpointGroup = group
 	machine, err := Open(
 		f.binding, f.bootstrap, system,
-		UserCollection{Name: "docs", Target: user}, log, options,
+		UserTable{Name: "docs", Target: user}, log, options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -491,7 +491,7 @@ func TestApplyNormalBatchSingleTargetTransactionsShareOnePhysicalUpdate(t *testi
 		if lookupErr != nil || lookup.AppliedSequence != uint64(index+2) {
 			t.Fatalf("direct completion %d = %+v, %v", index, lookup, lookupErr)
 		}
-		value, found, readErr := fixture.user.Collection.AppendRaw(nil, keys[index])
+		value, found, readErr := fixture.user.Table.AppendRaw(nil, keys[index])
 		if readErr != nil || !found || len(value) == 0 {
 			t.Fatalf("direct value %d = %q found=%v err=%v", index, value, found, readErr)
 		}
@@ -1062,7 +1062,7 @@ func TestApplyNormalBatchDescriptorsRestoreLargeBaseWithoutReread(t *testing.T) 
 	if retained := normalBatchRetainedCapacityBytes(fixture.machine); retained > 8*maxNormalBatchRetainedBufferBytes {
 		t.Fatalf("large restore retained %d workspace bytes", retained)
 	}
-	stored, found, readErr := fixture.user.Collection.AppendRaw(nil, key)
+	stored, found, readErr := fixture.user.Table.AppendRaw(nil, key)
 	if readErr != nil || !found || !bytes.Equal(stored, original) {
 		t.Fatalf("large restore final row = %d bytes found %v err %v",
 			len(stored), found, readErr)
@@ -1129,7 +1129,7 @@ func TestApplyNormalBatchMatchesSequentialLogicalPublicationsAndNetState(t *test
 		after.Updates != before.Updates+1 || after.AppliedIndex != 7 {
 		t.Fatalf("one physical batch transaction: before=%+v after=%+v", before, after)
 	}
-	if _, found, err := batched.user.Collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := batched.user.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("net-no-op user row = found %v, err %v", found, err)
 	}
 	if len(observed) != 1 || !bytes.Equal(observed[0], key) || observedErr != nil {
@@ -1306,7 +1306,7 @@ func TestApplyNormalBatchReturnsExactCapacityPrefix(t *testing.T) {
 		after.Updates != before.Updates+1 {
 		t.Fatalf("first prefix stats = before %+v after %+v", before, after)
 	}
-	if _, found, err := fixture.user.Collection.AppendRaw(nil, []byte("second")); err != nil || found {
+	if _, found, err := fixture.user.Table.AppendRaw(nil, []byte("second")); err != nil || found {
 		t.Fatalf("rolled-back second key = found %v, err %v", found, err)
 	}
 	if len(observed) != 1 || !bytes.Equal(observed[0], []byte("first")) {
@@ -1321,7 +1321,7 @@ func TestApplyNormalBatchReturnsExactCapacityPrefix(t *testing.T) {
 		t.Fatalf("second bounded prefix = %d, %+v, %v", applied, publication, err)
 	}
 	for _, key := range [][]byte{[]byte("first"), []byte("second")} {
-		if _, found, err := fixture.user.Collection.AppendRaw(nil, key); err != nil || !found {
+		if _, found, err := fixture.user.Table.AppendRaw(nil, key); err != nil || !found {
 			t.Fatalf("key %q = found %v, err %v", key, found, err)
 		}
 	}
@@ -1615,7 +1615,7 @@ func TestApplyNormalBatchUnknownOutcomeCertifiesNoPrefixAndPoisons(t *testing.T)
 		t.Fatalf("uncertified recovery data-chain digest = %x, want %x",
 			reopened.machine.Published().DataChainDigest, beforePublication.DataChainDigest)
 	}
-	if _, found, readErr := reopened.user.Collection.AppendRaw(nil, []byte("k1")); readErr != nil || found {
+	if _, found, readErr := reopened.user.Table.AppendRaw(nil, []byte("k1")); readErr != nil || found {
 		t.Fatalf("uncertified recovery user row = found %v, err %v", found, readErr)
 	}
 	if lookup, lookupErr := reopened.machine.LookupCompletion(open); lookupErr != nil || lookup.AppliedSequence != 2 {
@@ -1668,7 +1668,7 @@ func TestApplyNormalBatchCheckpointRecoveryPublishesCompleteBatch(t *testing.T) 
 	if stats := reopened.group.Stats(); stats.LargestUpdateSpan != uint64(len(entries)) {
 		t.Fatalf("recovered checkpoint-group stats = %+v", stats)
 	}
-	value, found, err := reopened.user.Collection.AppendRaw(nil, []byte("k1"))
+	value, found, err := reopened.user.Table.AppendRaw(nil, []byte("k1"))
 	if err != nil || !found || !bytes.Equal(value, []byte(`{"n":1}`)) {
 		t.Fatalf("recovered user row = %q, %v, %v", value, found, err)
 	}

@@ -95,10 +95,10 @@ func TestMachineSchemaTransitionFencesOldBundleAndReopensExactTarget(t *testing.
 	}
 	toBinding := fixture.binding
 	toBinding.SchemaGeneration++
-	relationSpecs := []RelationCollection{{
+	relationSpecs := []RelationTable{{
 		Relation: 1, Kind: RelationJSON, Name: "docs", Target: fixture.user,
 	}}
-	toRelations, toManifest, err := prepareRelationCollections(toBinding, relationSpecs)
+	toRelations, toManifest, err := prepareRelationTables(toBinding, relationSpecs)
 	if err != nil {
 		t.Fatal(err)
 	}

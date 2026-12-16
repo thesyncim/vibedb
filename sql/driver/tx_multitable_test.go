@@ -129,7 +129,7 @@ func TestCommittedMultiTableTransactionDropReopens(t *testing.T) {
 	}
 }
 
-func TestMultiTableCommitAfterDDLCollectionReplacement(t *testing.T) {
+func TestMultiTableCommitAfterDDLTableReplacement(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		ddl  string
@@ -206,8 +206,8 @@ func TestDDLTransactionLogRegistrationRollsBackOnDefiniteCatalogFailure(
 			if ddlErr == nil || errors.Is(ddlErr, durable.ErrCommitOutcomeUnknown) {
 				t.Fatalf("definitely unpublished %s = %v", test.ddl, ddlErr)
 			}
-			if !txnLogHasCollection(database.txnLog, rolledBack) {
-				t.Fatal("definite catalog failure did not re-register old collection")
+			if !txnLogHasTable(database.txnLog, rolledBack) {
+				t.Fatal("definite catalog failure did not re-register old table")
 			}
 			assertTableCount(t, db, "c", 1)
 			commitSQLTxnPair(t, db, "a", "b", "after-failure")
@@ -247,9 +247,9 @@ func TestMultiTableTransactionTooLarge(t *testing.T) {
 	}
 	defer database.close()
 	database.txnLimits = durable.TxnLimits{
-		MaxCollections: 1,
-		MaxDocuments:   64,
-		MaxBytes:       1 << 20,
+		MaxTables:    1,
+		MaxDocuments: 64,
+		MaxBytes:     1 << 20,
 	}
 
 	db := stdsql.OpenDB(&dbConnector{db: database})
@@ -432,7 +432,7 @@ func TestSingleTableCommitDoesNotEngageDecisionLog(t *testing.T) {
 	}
 	// The journal region is preallocated, so length is stable; content must
 	// still change, and the decision log must stay unminted — the single-table
-	// path is Collection.Update / kind-3, not UpdateCollections / kind-4.
+	// path is Table.Update / kind-3, not UpdateTables / kind-4.
 	if string(after) == string(before) {
 		t.Fatal("single-table commit left journal contents unchanged")
 	}
@@ -463,7 +463,7 @@ func assertTableField(t *testing.T, db *stdsql.DB, table, id, field, want string
 	}
 }
 
-func collectionHasKey(t *testing.T, c *durable.Collection, key string) bool {
+func collectionHasKey(t *testing.T, c *durable.Table, key string) bool {
 	t.Helper()
 	snap, err := c.Snapshot()
 	if err != nil {
@@ -510,11 +510,11 @@ func txnLogMarker(log *durable.TxnLog) *storeio.TxnMarker {
 	return *(**storeio.TxnMarker)(unsafe.Pointer(v.UnsafeAddr()))
 }
 
-func txnLogHasCollection(
-	log *durable.TxnLog, collection *durable.Collection,
+func txnLogHasTable(
+	log *durable.TxnLog, collection *durable.Table,
 ) bool {
 	v := reflect.ValueOf(log).Elem().FieldByName("collections")
-	collections := *(*[]*durable.Collection)(unsafe.Pointer(v.UnsafeAddr()))
+	collections := *(*[]*durable.Table)(unsafe.Pointer(v.UnsafeAddr()))
 	for _, registered := range collections {
 		if registered == collection {
 			return true

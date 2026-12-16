@@ -15,7 +15,7 @@ const dirtyFenceCacheSlots = 4
 // durableGate parks the committer's durable callback while held. The worker
 // has then passed the physical fence but not the acknowledgement boundary: the
 // generation is durable, its frames still carry their write pins, and Wait has
-// not returned. A reader that delays the collection's publication gate holds
+// not returned. A reader that delays the table's publication gate holds
 // the worker in exactly this place.
 type durableGate struct {
 	hold    atomic.Bool
@@ -249,7 +249,7 @@ func TestWriteTransactionReservationRefusesTransactionLargerThanCache(t *testing
 }
 
 // A manual committer persists nothing until a checkpoint authorizes it, and
-// that decision belongs to the collection. The reservation must therefore
+// that decision belongs to the table. The reservation must therefore
 // refuse at once instead of parking the writer on an idle worker, and must
 // pick up the durable mark by itself once the checkpoint has run.
 func TestWriteTransactionReservationNeverWaitsOnManualCommitter(t *testing.T) {

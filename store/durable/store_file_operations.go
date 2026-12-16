@@ -12,7 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// Put inserts or replaces one document or opaque value. Every collection is an
+// Put inserts or replaces one document or opaque value. Every table is an
 // ordered primary graph. Eligible JSON inline mutations use its bounded row
 // overlay; structural, indexed, overflow, and pressure paths use routed
 // copy-on-write.
@@ -21,7 +21,7 @@ import (
 // returns: the store copies it wherever it stages the key (leaf frame,
 // recovery-journal record). Callers may reuse or mutate the backing array as
 // soon as Put returns.
-func (c *Collection) Put(key []byte, src []byte) (created bool, err error) {
+func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	if c == nil {
 		return false, ErrClosed
 	}
@@ -83,7 +83,7 @@ func (c *Collection) Put(key []byte, src []byte) (created bool, err error) {
 // Delete removes one document by key through the routed ordered-primary path.
 // key is borrowed for the call only; the store copies it where it stages a
 // tombstone (recovery-journal record).
-func (c *Collection) Delete(key []byte) (deleted bool, err error) {
+func (c *Table) Delete(key []byte) (deleted bool, err error) {
 	if c == nil {
 		return false, ErrClosed
 	}
@@ -154,7 +154,7 @@ func (c *Collection) Delete(key []byte) (deleted bool, err error) {
 // snapshot per query over one per request handler or per connection. See
 // Options.MaxRetiredExtents for the arithmetic and the recovery behaviour.
 type Snapshot struct {
-	collection *Collection
+	collection *Table
 	state      *fileStoreState
 	// primaryRouter is the router pointer captured with state. Its physical
 	// leaf handles may advance after this snapshot is published, but its fences
@@ -302,7 +302,7 @@ var ErrSnapshotLagExceeded = errors.New("vibedb: oldest active snapshot exceeds 
 
 // SnapshotLagExceeded reports whether an active snapshot currently exceeds
 // Options.MaxSnapshotGenerationLag. Returns false when the guardrail is unset.
-func (c *Collection) SnapshotLagExceeded() bool {
+func (c *Table) SnapshotLagExceeded() bool {
 	if c == nil || c.options.MaxSnapshotGenerationLag == 0 {
 		return false
 	}
@@ -317,7 +317,7 @@ func (c *Collection) SnapshotLagExceeded() bool {
 	return state.root.Generation-leases.MinimumGeneration > c.options.MaxSnapshotGenerationLag
 }
 
-func (c *Collection) Snapshot() (*Snapshot, error) {
+func (c *Table) Snapshot() (*Snapshot, error) {
 	snapshot := new(Snapshot)
 	if err := c.SnapshotInto(snapshot); err != nil {
 		return nil, err
@@ -330,7 +330,7 @@ func (c *Collection) Snapshot() (*Snapshot, error) {
 // while retaining dst's scan reconstruction and routing buffers. A warmed
 // take/query/close loop therefore allocates no snapshot object and regrows no
 // per-snapshot scratch. dst is single-consumer and must not be copied.
-func (c *Collection) SnapshotInto(dst *Snapshot) error {
+func (c *Table) SnapshotInto(dst *Snapshot) error {
 	if dst == nil {
 		return fmt.Errorf("vibedb: SnapshotInto requires non-nil destination")
 	}
@@ -338,7 +338,7 @@ func (c *Collection) SnapshotInto(dst *Snapshot) error {
 		return err
 	}
 	// Rebinding has move-like ownership semantics: the old generation is no
-	// longer retained even when the source collection cannot provide a new
+	// longer retained even when the source table cannot provide a new
 	// generation. Check the source only after releasing dst's prior lease.
 	if c == nil {
 		return ErrClosed
@@ -389,7 +389,7 @@ func (c *Collection) SnapshotInto(dst *Snapshot) error {
 // snapshot gate alone; deferred canonical lanes use pinSnapshotLocked under
 // the writer instead. Snapshots hold a long-lived generation lease, not an
 // epoch slot, so the reader-fence protocol does not enter here.
-func (c *Collection) pinSnapshot() (*Snapshot, error) {
+func (c *Table) pinSnapshot() (*Snapshot, error) {
 	snapshot := new(Snapshot)
 	if err := c.pinSnapshotInto(snapshot); err != nil {
 		return nil, err
@@ -402,7 +402,7 @@ func (c *Collection) pinSnapshot() (*Snapshot, error) {
 // online index path replaces both lists under it. Without tin the shared
 // exact slice is returned directly; with tin a fresh concatenation is
 // built so the exact prefix keeps its identity for exact-only readers.
-func (c *Collection) snapshotIndexDefinitions() []store.IndexDefinition {
+func (c *Table) snapshotIndexDefinitions() []store.IndexDefinition {
 	if len(c.options.tinIndexes) == 0 {
 		return c.options.Indexes
 	}
@@ -414,7 +414,7 @@ func (c *Collection) snapshotIndexDefinitions() []store.IndexDefinition {
 	return append(out, c.options.tinIndexes...)
 }
 
-func (c *Collection) pinSnapshotInto(snapshot *Snapshot) error {
+func (c *Table) pinSnapshotInto(snapshot *Snapshot) error {
 	c.snapshotGate.RLock()
 	state, stateErr := c.readerFileState()
 	if stateErr != nil {
@@ -447,11 +447,11 @@ func (c *Collection) pinSnapshotInto(snapshot *Snapshot) error {
 
 // pinSnapshotLocked is pinSnapshot for callers already holding the writer
 // lock, which no gate writer can be inside.
-func (c *Collection) pinSnapshotLocked() (*Snapshot, error) {
+func (c *Table) pinSnapshotLocked() (*Snapshot, error) {
 	return c.pinSnapshot()
 }
 
-func (c *Collection) pinSnapshotIntoLocked(snapshot *Snapshot) error {
+func (c *Table) pinSnapshotIntoLocked(snapshot *Snapshot) error {
 	return c.pinSnapshotInto(snapshot)
 }
 
@@ -512,7 +512,7 @@ func (s *Snapshot) ContainsKey(key []byte) (bool, error) {
 	return s.collection.containsPrimaryGraph(s.state, key)
 }
 
-func (c *Collection) appendRawAtState(
+func (c *Table) appendRawAtState(
 	dst []byte, key []byte, state *fileStoreState,
 ) ([]byte, bool, error) {
 	return c.resolvePrimaryGraph(dst, state, key)
@@ -602,7 +602,7 @@ var liveReadLeasedPinnedHook func(int)
 // the live state's rooted graph is the last checkpoint's cut, so falling back
 // to it would un-see acknowledged mutations that are visible only through the
 // router (see resolvePrimaryGraphLive).
-func (c *Collection) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
+func (c *Table) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 	return c.appendRaw(dst, key, nil)
 }
 
@@ -611,13 +611,13 @@ func (c *Collection) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 // any value byte is appended, admission.AdmitRead receives that length. A
 // refusal returns ErrReadNotAdmitted with nothing appended to dst. A missing
 // key never consults admission. A nil admission makes this AppendRaw.
-func (c *Collection) AppendRawAdmitted(
+func (c *Table) AppendRawAdmitted(
 	dst []byte, key []byte, admission ReadAdmission,
 ) ([]byte, bool, error) {
 	return c.appendRaw(dst, key, admission)
 }
 
-func (c *Collection) appendRaw(
+func (c *Table) appendRaw(
 	dst []byte, key []byte, admission ReadAdmission,
 ) ([]byte, bool, error) {
 	if c == nil {
@@ -658,7 +658,7 @@ func (c *Collection) appendRaw(
 // ContainsKey reports whether key exists at the current reader-visible cut
 // without materializing the document. It has the same publication/snapshot
 // linearization as AppendRaw, including bounded router-supersession retries.
-func (c *Collection) ContainsKey(key []byte) (bool, error) {
+func (c *Table) ContainsKey(key []byte) (bool, error) {
 	if c == nil {
 		return false, ErrClosed
 	}
@@ -698,7 +698,7 @@ func (c *Collection) ContainsKey(key []byte) (bool, error) {
 // declined or diverted epoch entry falls back to. A writer fence points new
 // readers here exactly because this path blocks on the snapshot gate until the
 // writer's decision window closes.
-func (c *Collection) appendRawLeased(
+func (c *Table) appendRawLeased(
 	dst []byte, key []byte, admission ReadAdmission,
 ) ([]byte, bool, error) {
 	for attempt := range liveReadSupersededRetries {
@@ -763,7 +763,7 @@ func (c *Collection) appendRawLeased(
 	return out, ok, err
 }
 
-func (c *Collection) containsKeyLeased(key []byte) (bool, error) {
+func (c *Table) containsKeyLeased(key []byte) (bool, error) {
 	for attempt := range liveReadSupersededRetries {
 		c.snapshotGate.RLock()
 		view, stateErr := c.visibleLogicalView()
@@ -822,7 +822,7 @@ func (c *Collection) containsKeyLeased(key []byte) (bool, error) {
 
 // PrefetchKeys submits current-snapshot document reads to the bounded
 // asynchronous prefetch queue.
-func (c *Collection) PrefetchKeys(keys [][]byte) (int, error) {
+func (c *Table) PrefetchKeys(keys [][]byte) (int, error) {
 	snapshot, err := c.Snapshot()
 	if err != nil {
 		return 0, err
@@ -832,7 +832,7 @@ func (c *Collection) PrefetchKeys(keys [][]byte) (int, error) {
 }
 
 // Len returns the current reader-visible key count.
-func (c *Collection) Len() uint64 {
+func (c *Table) Len() uint64 {
 	if c == nil {
 		return 0
 	}
@@ -840,7 +840,7 @@ func (c *Collection) Len() uint64 {
 }
 
 // Generation returns the current reader-visible generation.
-func (c *Collection) Generation() uint64 {
+func (c *Table) Generation() uint64 {
 	if c == nil {
 		return 0
 	}
@@ -848,7 +848,7 @@ func (c *Collection) Generation() uint64 {
 }
 
 // StateMetrics is one coherent, constant-size observation of reader-visible
-// collection state and its crash-safe watermark.
+// table state and its crash-safe watermark.
 type StateMetrics struct {
 	Documents           uint64
 	PublishedGeneration uint64
@@ -861,7 +861,7 @@ type StateMetrics struct {
 // alone—is authoritative. The durability watermark is capped at that sampled
 // publication. This method never takes the writer lock or gathers heavyweight
 // cache, queue, lease, or reclaimer statistics.
-func (c *Collection) StateMetrics() StateMetrics {
+func (c *Table) StateMetrics() StateMetrics {
 	if c == nil {
 		return StateMetrics{}
 	}
@@ -887,7 +887,7 @@ func (c *Collection) StateMetrics() StateMetrics {
 }
 
 // DurableGeneration returns the newest crash-safe generation.
-func (c *Collection) DurableGeneration() uint64 {
+func (c *Table) DurableGeneration() uint64 {
 	if c == nil || c.committer == nil {
 		return 0
 	}
@@ -899,7 +899,7 @@ func (c *Collection) DurableGeneration() uint64 {
 
 // Stats reports configured residency, page I/O, prefetch, durability queue,
 // snapshot, and reclamation pressure without performing file I/O.
-func (c *Collection) Stats() Stats {
+func (c *Table) Stats() Stats {
 	if c == nil {
 		return Stats{}
 	}

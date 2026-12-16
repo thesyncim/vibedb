@@ -56,7 +56,7 @@ func journalDeltaCanonical(t testing.TB, raw []byte) string {
 // by tests of the cheap delta lane itself. The dedicated lifecycle test below
 // covers the unpublished first-mutation state; the remaining tests should not
 // accidentally include that one-time physical root in their checkpoint counts.
-func rootLazyBufferedJournal(t testing.TB, coll *Collection) {
+func rootLazyBufferedJournal(t testing.TB, coll *Table) {
 	t.Helper()
 	if coll.bufferedJournalDeltaLane() {
 		return
@@ -185,7 +185,7 @@ func TestBufferedJournalDeltaEntryScratchEligibility(t *testing.T) {
 
 func TestBufferedJournalDeltaEntryScratchIsLazy(t *testing.T) {
 	options := unindexedBufferedOverlayGeometryOptions()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 128, options,
 	)
 	defer coll.Close()
@@ -426,7 +426,7 @@ func TestPrimaryUnifiedOverlayAdaptiveBucketGeometry(t *testing.T) {
 func TestBufferedJournalDeltaOneFoldDirtyHeadroom(t *testing.T) {
 	options := unindexedBufferedOverlayGeometryOptions()
 	options.ResidentBytes = 16 << 20
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 128, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -443,7 +443,7 @@ func TestBufferedJournalDeltaOneFoldDirtyHeadroom(t *testing.T) {
 
 func TestBufferedJournalDeltaUsesOverlaySizedJournal(t *testing.T) {
 	ordinaryOptions := journalDeltaTestOptions()
-	ordinary := buildTemplateHeavyOverlayCollection(
+	ordinary := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 128, ordinaryOptions,
 	)
 	if err := ordinary.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
@@ -467,7 +467,7 @@ func TestBufferedJournalDeltaUsesOverlaySizedJournal(t *testing.T) {
 
 	ackOptions := journalDeltaTestOptions()
 	ackOptions.RecoveryJournal = true
-	ack := buildTemplateHeavyOverlayCollection(
+	ack := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 128, ackOptions,
 	)
 	ackHeader := ack.journal.Header()
@@ -593,7 +593,7 @@ func TestBufferedJournalDeltaCrashReplayAndClose(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -865,7 +865,7 @@ func TestBufferedJournalDeltaContinuesAcrossDeviceSilentFolds(t *testing.T) {
 	const mutations = journalDeltaTestPressureMutations + checkpointEvery
 
 	options := journalDeltaTestOptions()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 320, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1040,7 +1040,7 @@ func TestBufferedJournalDeltaScheduledPhysicalDrain(t *testing.T) {
 	)
 	options := journalDeltaTestOptions()
 	options.QueueSlots = 4
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1172,7 +1172,7 @@ func TestBufferedJournalDeltaSameKeyHeadroomRotatesAtExplicitFlush(t *testing.T)
 		t.Fatalf("point rotation descriptor arena = %d, maximum %d",
 			descriptors, storeio.MaxCommitDescriptors)
 	}
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1323,7 +1323,7 @@ func TestBufferedJournalDeltaNonAlignedPressureCarryCrashReplay(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1515,7 +1515,7 @@ func TestBufferedJournalDeltaTornUnsyncedCarryTruncates(t *testing.T) {
 	)
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1607,7 +1607,7 @@ func TestBufferedJournalDeltaRetainsCarryAcrossOlderStagedFlush(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1764,7 +1764,7 @@ func TestBufferedJournalDeltaRetainsCarryAcrossOlderStagedFlush(t *testing.T) {
 // older root that preceded the journal-only Flush.
 func TestBufferedJournalDeltaSnapshotKeepsPhysicalBase(t *testing.T) {
 	options := journalDeltaTestOptions()
-	coll := buildTemplateHeavyOverlayCollection(t, t.TempDir(), 128, options)
+	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 128, options)
 	rootLazyBufferedJournal(t, coll)
 	want := primaryStoreContent(t, coll)
 
@@ -1835,7 +1835,7 @@ func TestBufferedJournalDeltaCarryAppendFailureIsSticky(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -1922,7 +1922,7 @@ func TestBufferedJournalDeltaBarrierFailureOutcomeUnknownMayReplay(t *testing.T)
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(t, t.TempDir(), 320, options)
+	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 320, options)
 	rootLazyBufferedJournal(t, coll)
 	fault := getFault()
 	if fault == nil {
@@ -1975,12 +1975,12 @@ func TestBufferedJournalDeltaBarrierFailureOutcomeUnknownMayReplay(t *testing.T)
 // barriers in the resource-only drain. The older staged root and its recycle
 // fence succeed, then the current suffix is appended and its Sync fails. The
 // physical root and durable watermark therefore stop at the older cut, while
-// the appended target has an unknown crash outcome and poisons the collection.
+// the appended target has an unknown crash outcome and poisons the table.
 func TestBufferedJournalDeltaResourceDrainSuffixSyncFailureMayReplay(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(t, t.TempDir(), 320, options)
+	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 320, options)
 	rootLazyBufferedJournal(t, coll)
 	fault := getFault()
 	if fault == nil {
@@ -2063,7 +2063,7 @@ func TestBufferedJournalDeltaSyncFailureIsSticky(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(t, t.TempDir(), 320, options)
+	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 320, options)
 	rootLazyBufferedJournal(t, coll)
 	fault := getFault()
 	if fault == nil {
@@ -2152,7 +2152,7 @@ func TestBufferedJournalDeltaCloseFoldsUnsyncedCarry(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
 	rootLazyBufferedJournal(t, coll)
@@ -2220,9 +2220,9 @@ func TestBufferedJournalDeltaCloseFoldsUnsyncedCarry(t *testing.T) {
 	)
 }
 
-func buildJournalDeltaFallbackCollection(
+func buildJournalDeltaFallbackTable(
 	t *testing.T, options Options,
-) *Collection {
+) *Table {
 	t.Helper()
 	docs := make(map[string][]byte, 320)
 	for at := range 320 {
@@ -2243,7 +2243,7 @@ func buildJournalDeltaFallbackCollection(
 func TestBufferedJournalDeltaResumesAfterSuccessfulBatch(t *testing.T) {
 	const documents = 320
 	options := journalDeltaTestOptions()
-	coll := buildJournalDeltaFallbackCollection(t, options)
+	coll := buildJournalDeltaFallbackTable(t, options)
 	path := coll.file.Name()
 	want := primaryStoreContent(t, coll)
 	groups := make(map[string]int, documents)
@@ -2361,12 +2361,12 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 	tests := []struct {
 		name    string
 		options func() Options
-		mutate  func(*testing.T, *Collection)
+		mutate  func(*testing.T, *Table)
 	}{
 		{
 			name:    "growing-insert",
 			options: journalDeltaTestOptions,
-			mutate: func(t *testing.T, coll *Collection) {
+			mutate: func(t *testing.T, coll *Table) {
 				raw := []byte(fmt.Sprintf(
 					`{"group":55,"pad":%q}`, strings.Repeat("i", 900),
 				))
@@ -2384,7 +2384,7 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 				o.MaxDocumentBytes = 8 << 10
 				return o
 			},
-			mutate: func(t *testing.T, coll *Collection) {
+			mutate: func(t *testing.T, coll *Table) {
 				raw := []byte(fmt.Sprintf(
 					`{"group":56,"pad":%q}`, strings.Repeat("o", 2048),
 				))
@@ -2403,7 +2403,7 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 				o.Indexes = nil
 				return o
 			},
-			mutate: func(t *testing.T, coll *Collection) {
+			mutate: func(t *testing.T, coll *Table) {
 				if err := coll.Update(func(batch *WriteBatch) error {
 					if err := batch.Put(
 						[]byte(templateHeavyOverlayKey(20)),
@@ -2420,7 +2420,7 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			coll := buildJournalDeltaFallbackCollection(t, test.options())
+			coll := buildJournalDeltaFallbackTable(t, test.options())
 			beforePhysical := coll.committer.DurableGeneration()
 			before := coll.Stats()
 			test.mutate(t, coll)
@@ -2461,7 +2461,7 @@ func TestBufferedJournalDeltaOverlayPressureCarriesUnsynced(t *testing.T) {
 	options := journalDeltaTestOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
-	coll := buildJournalDeltaFallbackCollection(t, options)
+	coll := buildJournalDeltaFallbackTable(t, options)
 	defer coll.Close()
 	fault := getFault()
 	if fault == nil {

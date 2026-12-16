@@ -22,7 +22,7 @@ func canonicalPlanFixture(t testing.TB, batches ...replication.RelationMutationB
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Machine{relations: make([]relationCollection, len(batches))}
+	m := &Machine{relations: make([]relationTable, len(batches))}
 	for i := range m.relations {
 		m.relations[i].kind = RelationJSON
 	}
@@ -149,7 +149,7 @@ func TestCanonicalMutationCaptureMatchesDurableAfterImageAndConditions(t *testin
 		if completion.ResultCode != ResultApplied {
 			t.Fatalf("canonical conditional comparison refused: %d", completion.ResultCode)
 		}
-		stored, found, err := fixture.base.Collection.AppendRaw(nil, []byte("k"))
+		stored, found, err := fixture.base.Table.AppendRaw(nil, []byte("k"))
 		if err != nil || !found || !bytes.Equal(stored, want) {
 			t.Fatalf("stored=%q found=%v err=%v", stored, found, err)
 		}
@@ -183,7 +183,7 @@ func TestCanonicalMutationMultiRelationDurableImage(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(3), command); err != nil {
 		t.Fatal(err)
 	}
-	for i, collection := range []*durable.Collection{fixture.base.Collection, fixture.global.Collection} {
+	for i, collection := range []*durable.Table{fixture.base.Table, fixture.global.Table} {
 		for key := 0; key < 8; key++ {
 			value, found, err := collection.AppendRaw(nil, []byte{byte(key)})
 			if err != nil || !found || string(value) != fmt.Sprintf(`{"a":%d,"z":%d}`, i, key) {
@@ -219,7 +219,7 @@ func TestCanonicalMutationBoundsMalformedAndRetention(t *testing.T) {
 
 func TestCanonicalMutationExpansionRespectsDocumentLimit(t *testing.T) {
 	raw := []byte("{\"s\":\"\u2028\"}")
-	fixture := newRelationBundleFixtureWithCollectionOptions(t, true, false,
+	fixture := newRelationBundleFixtureWithTableOptions(t, true, false,
 		durable.Options{MaxDocumentBytes: len(raw), InlineValueBytes: len(raw)}, durable.Options{})
 	command := fixture.command(t, 1, replication.RelationMutationBatch{Relation: 1,
 		Mutations: []replication.Mutation{{Kind: replication.MutationPut, Key: []byte("k"), Value: raw}},
@@ -228,8 +228,8 @@ func TestCanonicalMutationExpansionRespectsDocumentLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	completion, _, _ := openMutationCompletion(t, fixture.machine, command)
-	if completion.ResultCode != ResultTargetBound || fixture.base.Collection.Len() != 0 {
-		t.Fatalf("result=%d rows=%d", completion.ResultCode, fixture.base.Collection.Len())
+	if completion.ResultCode != ResultTargetBound || fixture.base.Table.Len() != 0 {
+		t.Fatalf("result=%d rows=%d", completion.ResultCode, fixture.base.Table.Len())
 	}
 }
 
@@ -270,8 +270,8 @@ func TestCanonicalMutationPreservesUnknownRelationResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	completion, _, _ := openMutationCompletion(t, fixture.machine, encoded)
-	if completion.ResultCode != ResultUnknownRelation || fixture.user.Collection.Len() != 0 {
-		t.Fatalf("result=%d rows=%d", completion.ResultCode, fixture.user.Collection.Len())
+	if completion.ResultCode != ResultUnknownRelation || fixture.user.Table.Len() != 0 {
+		t.Fatalf("result=%d rows=%d", completion.ResultCode, fixture.user.Table.Len())
 	}
 }
 
@@ -298,7 +298,7 @@ func TestCanonicalMutationBatchOwnsPriorPlanBeforeArenaReuse(t *testing.T) {
 	for _, test := range []struct{ key, want string }{
 		{"first", `{"a":1,"z":"\u2028"}`}, {"second", `{"a":2,"z":2}`},
 	} {
-		value, found, err := fixture.user.Collection.AppendRaw(nil, []byte(test.key))
+		value, found, err := fixture.user.Table.AppendRaw(nil, []byte(test.key))
 		if err != nil || !found || string(value) != test.want {
 			t.Fatalf("%s value=%q found=%v err=%v", test.key, value, found, err)
 		}

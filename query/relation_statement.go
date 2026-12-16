@@ -520,7 +520,7 @@ func (s *Statement) runDerived(
 	nestedSource := src
 	var err error
 	if !d.stmt.resolvesOwnSetSources() {
-		nestedSource, err = src.subquerySource(s.Collection(), d.stmt.Collection())
+		nestedSource, err = src.subquerySource(s.Table(), d.stmt.Table())
 		if err != nil {
 			return Source{}, err
 		}

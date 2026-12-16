@@ -704,7 +704,7 @@ type rf3DiagnosticSnapshot struct {
 	ReadAuthorityEvidenceAvailable bool                          `json:"read_authority_evidence_available"`
 	ReadAuthorityEvidence          []rf3DiagnosticAuthorityGroup `json:"read_authority_evidence,omitempty"`
 
-	// Resource counters sum the currently open collection generations. Schema
+	// Resource counters sum the currently open table generations. Schema
 	// replacement or group retirement can reset them within one process, so
 	// interval comparisons require an unchanged serving inventory/generation.
 	ResourceStatsAvailable                bool                                  `json:"resource_stats_available"`

@@ -18,21 +18,21 @@ import (
 )
 
 var (
-	// ErrClosed reports use after Collection.Close has started.
-	ErrClosed = errors.New("vibedb: collection is closed")
+	// ErrClosed reports use after Table.Close has started.
+	ErrClosed = errors.New("vibedb: table is closed")
 	// ErrNotEmpty requires Create to receive an empty file.
-	ErrNotEmpty = errors.New("vibedb: collection create requires an empty file")
+	ErrNotEmpty = errors.New("vibedb: table create requires an empty file")
 	// ErrKeyTooLarge reports a key beyond the configured durable page
 	// bound.
-	ErrKeyTooLarge = errors.New("vibedb: collection key exceeds configured bound")
+	ErrKeyTooLarge = errors.New("vibedb: table key exceeds configured bound")
 	// ErrDocumentTooLarge reports a JSON value beyond the configured
 	// transaction bound.
-	ErrDocumentTooLarge = errors.New("vibedb: collection document exceeds configured bound")
+	ErrDocumentTooLarge = errors.New("vibedb: table document exceeds configured bound")
 	// ErrUnsupportedPageSize rejects any page size other than the fixed 4096-byte
 	// base page. The ordered primary graph is a 4 KiB-page structure (leaf extents
 	// grow to MaxPageSize); variable base page sizes are no longer supported, so
 	// Create refuses a non-4096 PageSize and Open refuses a store that recorded one.
-	ErrUnsupportedPageSize = errors.New("vibedb: collection page size must be 4096")
+	ErrUnsupportedPageSize = errors.New("vibedb: table page size must be 4096")
 	// Tin index declarations (USING tin) enter the durable page catalog
 	// through the declare-only online path: createTinIndexContext publishes
 	// the declaration in a catalog-only generation, and postings build
@@ -50,10 +50,10 @@ var (
 	ErrPrimaryCutoverUnsupported = errors.New(
 		"vibedb: ordered primary cutover feature is unsupported",
 	)
-	// ErrWriterLocked reports that another mutable collection owns the
+	// ErrWriterLocked reports that another mutable owns the
 	// page file. A durable file has exactly one generation publisher.
 	ErrWriterLocked = storeio.ErrWriterLocked
-	// ErrWriterLockUnsupported rejects mutable durable collections on a
+	// ErrWriterLockUnsupported rejects mutable durable tables on a
 	// platform without a safe exclusive file-lock implementation.
 	ErrWriterLockUnsupported = storeio.ErrWriterLockUnsupported
 	// ErrCommitOutcomeUnknown reports a persistence failure after the new root
@@ -64,7 +64,7 @@ var (
 	// configured staging bound. Call Flush to checkpoint them, then retry the
 	// mutation; the rejected mutation was not made reader-visible.
 	ErrCheckpointRequired = storeio.ErrCheckpointRequired
-	// ErrPhysicalCapacity reports that a capped collection has not yet strictly
+	// ErrPhysicalCapacity reports that a capped table has not yet strictly
 	// allocated enough of its sealed main-file ceiling for a requested write.
 	// EnsurePhysicalAllocation may advance that proof before the caller retries.
 	ErrPhysicalCapacity = storeio.ErrPhysicalCapacity
@@ -74,14 +74,14 @@ var (
 )
 
 // ResidentCapacityError reports the exact dirty-transaction residency needed
-// by a validated collection geometry. It does not change the caller's budget.
+// by a validated table geometry. It does not change the caller's budget.
 type ResidentCapacityError struct {
 	Required   uint64
 	Configured int64
 }
 
 func (e *ResidentCapacityError) Error() string {
-	return fmt.Sprintf("vibedb: collection ResidentBytes cannot retain one worst-case dirty transaction: need=%d configured=%d", e.Required, e.Configured)
+	return fmt.Sprintf("vibedb: table ResidentBytes cannot retain one worst-case dirty transaction: need=%d configured=%d", e.Required, e.Configured)
 }
 
 // Backend selects the durable commit and speculative-read engines.
@@ -172,9 +172,9 @@ const (
 	CheckpointFilesystem
 )
 
-// Options fixes the durable collection's schema, exact indexes, memory bounds,
+// Options fixes the durable table's schema, exact indexes, memory bounds,
 // engine selection, and durability contract at construction. It embeds the
-// in-memory store.Options for shared collection settings and adds the on-disk
+// in-memory store.Options for shared table settings and adds the on-disk
 // concerns the resident engine does not have. The zero value is a working
 // power-safe configuration; every field below documents what it overrides.
 type Options struct {
@@ -184,7 +184,7 @@ type Options struct {
 	// cleared before normalization; they never change a persisted profile.
 	OpenWriterLockContext  context.Context
 	OpenWriterLockDeadline time.Time
-	Collection             store.Options
+	Table                  store.Options
 	// OpaqueValues stores primary values as uninterpreted, non-empty byte
 	// strings. It disables JSON parsing and canonicalization and therefore
 	// cannot be combined with schemas, exact or skip indexes, or the resident
@@ -192,7 +192,7 @@ type Options struct {
 	// zero-options Open reconstructs it from the selected state root.
 	OpaqueValues bool
 	// Indexes are exact scalar definitions maintained from their atomic durable
-	// publication onward. CreateIndex can add definitions to a live collection
+	// publication onward. CreateIndex can add definitions to a live table
 	// when its fixed transaction/resident arenas admit the resulting write path.
 	// Canonical ordered path vectors assign stable on-disk physical IDs
 	// independently of caller order. Differently named definitions with
@@ -209,11 +209,11 @@ type Options struct {
 	// unprunable and never affects query correctness.
 	SkipIndexes []string
 	// ColumnarCols enables native "VCSB" typed columnar primary leaves for all
-	// batch, CheckpointGroup, point, and range operations on this collection.
+	// batch, CheckpointGroup, point, and range operations on this table.
 	// When non-empty, each JSON object written via WriteBatch or Put is encoded
 	// directly into typed VCSB leaves matching these column specs, and AppendRaw,
 	// ContainsKey, and RangeRaw transparently project rows back from VCSB leaves.
-	// Columnar collections do not maintain local exact/skip indexes or opaque values.
+	// Columnar tables do not maintain local exact/skip indexes or opaque values.
 	ColumnarCols []columnbatch.ColSpec
 	// PageSize is the base page of the ordered primary graph. It must be 4096:
 	// every tree, root, directory, and metadata page is exactly one base page.
@@ -228,7 +228,7 @@ type Options struct {
 	// elastic growth. A non-zero value is immutable, page aligned, and does not
 	// eagerly allocate the whole ceiling; EnsurePhysicalAllocation grows the
 	// currently proven prefix monotonically when future work needs it. While a
-	// capped collection is open, no other descriptor or process may truncate,
+	// capped table is open, no other descriptor or process may truncate,
 	// punch, reflink-clone, or otherwise change allocation on its main file; the
 	// cooperative writer lease cannot prevent those external mutations.
 	PhysicalCapacityBytes uint64
@@ -242,10 +242,10 @@ type Options struct {
 	// without a private physical reservation. Write and sync failures still
 	// propagate; a disk-full filesystem may refuse an overwrite.
 	PortableSealedCapacity bool
-	// ResidentBytes is the collection's preferred resident budget (page cache
+	// ResidentBytes is the table's preferred resident budget (page cache
 	// plus overlay arena). Zero selects 64 MiB. On a serving node with a
 	// finite memory bound the budget is granted from the node page-cache
-	// share: a collection opened when the share cannot grant the preferred
+	// share: a table opened when the share cannot grant the preferred
 	// size receives the largest grant down to its exact dirty-transaction
 	// minimum, and always at least that minimum (a shortfall is recorded as
 	// page-cache grant past the share, never an open failure).
@@ -355,7 +355,7 @@ type Options struct {
 	// because some reader might still dereference them. Zero selects 65,536.
 	//
 	// This is the bound that decides how long a Snapshot may be held open while
-	// the collection is being written. An extent retired at generation G cannot
+	// the table is being written. An extent retired at generation G cannot
 	// be reused until no lease sits at or below G, so one snapshot held across a
 	// write loop pins everything retired after it was taken. On reaching the
 	// bound, the writer first forces the existing checkpoint/reclamation path
@@ -394,38 +394,38 @@ type Options struct {
 	MaxBatchBytes int
 }
 
-// TxnLimits bounds one multi-collection commit across targets. Accounting
+// TxnLimits bounds one multi-table commit across targets. Accounting
 // completes before any durable work; exceeding any bound is a typed refusal
 // with nothing staged, journaled, or published.
 //
-// The zero value is fail-closed at the caller-owned UpdateCollections
+// The zero value is fail-closed at the caller-owned UpdateTables
 // primitive: any zero dimension refuses a K ≥ 2 commit. Zero-to-default
 // substitution happens only in layers that own defaults — Database.Update,
 // facade AdvancedOptions, and SQL driver option normalization — never inside
 // the primitive.
 type TxnLimits struct {
-	// MaxCollections bounds how many dirty targets one commit may name.
-	// Zero is fail-closed at UpdateCollections. Database.Update normalizes
-	// zero to defaultTxnMaxCollections (16), hard-capped by
-	// storeio.TxnMarkerMaxCollections.
-	MaxCollections int
+	// MaxTables bounds how many dirty targets one commit may name.
+	// Zero is fail-closed at UpdateTables. Database.Update normalizes
+	// zero to defaultTxnMaxTables (16), hard-capped by
+	// storeio.TxnMarkerMaxTables.
+	MaxTables int
 	// MaxDocuments bounds the total distinct keys staged across every
-	// target. Zero is fail-closed at UpdateCollections; Database.Update
-	// normalizes zero to defaultTxnMaxDocuments (4× the single-collection
+	// target. Zero is fail-closed at UpdateTables; Database.Update
+	// normalizes zero to defaultTxnMaxDocuments (4× the single-table
 	// MaxBatchDocuments default).
 	MaxDocuments int
 	// MaxBytes bounds the total key and value bytes staged across every
-	// target. Zero is fail-closed at UpdateCollections; Database.Update
-	// normalizes zero to defaultTxnMaxBytes (4× the single-collection
+	// target. Zero is fail-closed at UpdateTables; Database.Update
+	// normalizes zero to defaultTxnMaxBytes (4× the single-table
 	// MaxBatchBytes default).
 	MaxBytes int64
 }
 
 const (
-	// defaultTxnMaxCollections is the Database.Update / package-default
-	// MaxCollections. It matches the design's default of 16 and sits below
-	// storeio.TxnMarkerMaxCollections (64), the hard encode-time ceiling.
-	defaultTxnMaxCollections = 16
+	// defaultTxnMaxTables is the Database.Update / package-default
+	// MaxTables. It matches the design's default of 16 and sits below
+	// storeio.TxnMarkerMaxTables (64), the hard encode-time ceiling.
+	defaultTxnMaxTables = 16
 	// defaultTxnMaxDocuments is 4× store.MaxChunkDocuments, the zero-value
 	// Options.MaxBatchDocuments default.
 	defaultTxnMaxDocuments = 4 * store.MaxChunkDocuments
@@ -439,16 +439,16 @@ const (
 // when normalizing a zero TxnLimits dimension.
 func defaultTxnLimits() TxnLimits {
 	return TxnLimits{
-		MaxCollections: defaultTxnMaxCollections,
-		MaxDocuments:   defaultTxnMaxDocuments,
-		MaxBytes:       defaultTxnMaxBytes,
+		MaxTables:    defaultTxnMaxTables,
+		MaxDocuments: defaultTxnMaxDocuments,
+		MaxBytes:     defaultTxnMaxBytes,
 	}
 }
 
 // ValidateOptions reports whether options can be normalized and represented by
-// the durable on-disk format, without opening or creating a collection.
+// the durable on-disk format, without opening or creating a table.
 //
-// This is useful to catalogs that persist collection definitions before they
+// This is useful to catalogs that persist table definitions before they
 // allocate a data file: validating first prevents acknowledging metadata that a
 // later Create would reject because of an index-count, string-size, schema, or
 // geometry bound.
@@ -982,7 +982,7 @@ type normalizedFileStoreOptions struct {
 
 	// exactIndexPages is the most exact-index pages one checkpoint fold stages:
 	// the dirty-leaf allowance plus one catalog per index and the root. Zero
-	// for an unindexed collection.
+	// for an unindexed table.
 	exactIndexPages int
 }
 
@@ -1008,20 +1008,20 @@ const (
 )
 
 func (o Options) normalized() (normalizedFileStoreOptions, error) {
-	// Opening policy is not collection state or an immutable format option.
+	// Opening policy is not table state or an immutable format option.
 	o.OpenWriterLockContext = nil
 	o.OpenWriterLockDeadline = time.Time{}
-	storeOptions, err := o.Collection.Normalized()
+	storeOptions, err := o.Table.Normalized()
 	if err != nil {
 		return normalizedFileStoreOptions{}, err
 	}
-	o.Collection = storeOptions
+	o.Table = storeOptions
 	if o.OpaqueValues &&
 		(len(o.Indexes) != 0 || len(o.SkipIndexes) != 0 || len(o.ColumnarCols) != 0 ||
-			o.Collection.Schema != nil || o.Collection.ShapeTapes ||
-			o.Collection.Postings || o.Collection.ValueDict ||
-			o.Collection.IndexOptions.MaxDepth != 0 ||
-			o.Collection.IndexOptions.HashKeys) {
+			o.Table.Schema != nil || o.Table.ShapeTapes ||
+			o.Table.Postings || o.Table.ValueDict ||
+			o.Table.IndexOptions.MaxDepth != 0 ||
+			o.Table.IndexOptions.HashKeys) {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
 			"vibedb: opaque values cannot enable JSON schema, index, or representation options",
 		)
@@ -1029,7 +1029,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	if len(o.ColumnarCols) != 0 {
 		if len(o.Indexes) != 0 || len(o.SkipIndexes) != 0 {
 			return normalizedFileStoreOptions{}, fmt.Errorf(
-				"vibedb: columnar collections do not support local exact or skip indexes",
+				"vibedb: columnar tables do not support local exact or skip indexes",
 			)
 		}
 		cloned := make([]columnbatch.ColSpec, len(o.ColumnarCols))
@@ -1124,7 +1124,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	if o.MaxRetiredExtents < 1 || o.MaxRetiredExtents > 1<<24 {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"vibedb: collection MaxRetiredExtents must be between 1 and %d",
+			"vibedb: table MaxRetiredExtents must be between 1 and %d",
 			1<<24,
 		)
 	}
@@ -1132,7 +1132,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		o.MaxBatchDocuments = store.MaxChunkDocuments
 	}
 	if o.MaxBatchDocuments < 1 {
-		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: collection MaxBatchDocuments must be positive")
+		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: table MaxBatchDocuments must be positive")
 	}
 	batchKeyBytes, batchKeyBytesOK := fileStoreCheckedMul(
 		o.MaxBatchDocuments, o.MaxKeyBytes,
@@ -1141,7 +1141,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		o.MaxDocumentBytes, batchKeyBytes,
 	)
 	if !batchKeyBytesOK || !minBatchBytesOK {
-		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: collection batch byte bound overflows")
+		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: table batch byte bound overflows")
 	}
 	if o.MaxBatchBytes == 0 {
 		valueBytes := defaultBatchValueBytes
@@ -1154,7 +1154,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	if o.MaxBatchBytes < minBatchBytes {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"vibedb: collection MaxBatchBytes must hold one maximum document and every batch key",
+			"vibedb: table MaxBatchBytes must hold one maximum document and every batch key",
 		)
 	}
 	if o.SealedRecoveryJournalBytes != 0 {
@@ -1214,13 +1214,13 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	if len(o.Indexes) > fileStoreMaxLogicalIndexes {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"%w: collection supports at most %d logical index names",
+			"%w: table supports at most %d logical index names",
 			store.ErrIndexDefinition, fileStoreMaxLogicalIndexes,
 		)
 	}
 	if len(o.SkipIndexes) > storeio.PageCatalogMaxSkipIndexes {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"vibedb: collection supports at most %d skip indexes",
+			"vibedb: table supports at most %d skip indexes",
 			storeio.PageCatalogMaxSkipIndexes,
 		)
 	}
@@ -1261,8 +1261,8 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		})
 	}
 	var catalogSchema *storeio.PageCatalogSchema
-	if o.Collection.Schema != nil {
-		definition := o.Collection.Schema.Definition()
+	if o.Table.Schema != nil {
+		definition := o.Table.Schema.Definition()
 		catalogSchema = &storeio.PageCatalogSchema{
 			Root:   uint16(definition.Root),
 			Fields: make([]storeio.PageCatalogSchemaField, len(definition.Fields)),
@@ -1358,13 +1358,13 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		catalogHash = fileIndexHashBytes(catalogHash, []byte(tin.Path))
 		catalogHash = fileIndexHashBytes(catalogHash, []byte{0})
 	}
-	if o.Collection.Schema != nil {
+	if o.Table.Schema != nil {
 		catalogHash = fileIndexHashBytes(
 			catalogHash, []byte{0x53, 0x43, 0x48},
 		)
 		var identity [8]byte
 		binary.LittleEndian.PutUint64(
-			identity[:], o.Collection.Schema.Hash,
+			identity[:], o.Table.Schema.Hash,
 		)
 		catalogHash = fileIndexHashBytes(
 			catalogHash, identity[:],
@@ -1376,7 +1376,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		catalogHash = fileIndexHashBytes(catalogHash, []byte{0})
 	}
 	if len(compiled) == 0 && len(compiledSkipIndexes) == 0 &&
-		len(tinDefinitions) == 0 && o.Collection.Schema == nil {
+		len(tinDefinitions) == 0 && o.Table.Schema == nil {
 		catalogHash = 0
 	} else if catalogHash == 0 {
 		// StateRoot reserves zero to mean that no exact catalog exists. FNV is
@@ -1387,7 +1387,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	overflowPayload := o.MaxPageSize - storeio.PageHeaderSize - storeio.PageTrailerSize - storeio.OverflowPagePayloadHeaderSize
 	if overflowPayload <= 0 {
-		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: collection overflow page has no payload")
+		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: table overflow page has no payload")
 	}
 	singleDocumentOverflowPages := 1 +
 		(o.MaxDocumentBytes-1)/overflowPayload
@@ -1426,7 +1426,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	if metadataPageLimit < 0 || singleDocumentMetadataPageLimit < 0 ||
 		largestMetadataPageLimit >= 32768 ||
 		batchOverflowPages >= 32768-largestMetadataPageLimit {
-		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: collection MaxBatchDocuments or maximum document requires too many transaction pages")
+		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: table MaxBatchDocuments or maximum document requires too many transaction pages")
 	}
 	docMaxTransactionPages := batchOverflowPages + metadataPageLimit
 	docSingleDocumentPages :=
@@ -1463,7 +1463,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	// whose dirty set ever exceeds the allowance fails its transaction closed
 	// with ErrTooManyPages rather than corrupting; quiet windows stage only
 	// the root and catalogs regardless of index size. Zero for an unindexed
-	// collection, so the unindexed mutation reserves exactly what it did
+	// table, so the unindexed mutation reserves exactly what it did
 	// before.
 	exactIndexPages := 0
 	exactIndexBytes := uint64(0)
@@ -1476,10 +1476,10 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		// Online index creation inherits the already allocated commit-buffer
 		// pool. Admit it with the largest dirty-leaf window that fits that
 		// fixed pool (never below the supported minimum) instead of requiring
-		// the unindexed collection to have pre-sized for the maximum 256-leaf
+		// the unindexed table to have pre-sized for the maximum 256-leaf
 		// window. A fold exceeding the admitted window still fails closed at
 		// transaction staging; the common bounded window scales to the arena
-		// actually owned by this collection.
+		// actually owned by this table.
 		if o.BufferCount != 0 {
 			available := o.BufferCount - docMaxTransactionPages -
 				len(compiled) - 2 // catalogs, exact root, alternate root
@@ -1523,7 +1523,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	)
 	// The VCS1 overlay is bounded independently of MaxBatchDocuments. Its
 	// runtime dirty-bucket limit is the largest prefix of the fixed 1,024-bucket
-	// directory that fits the collection's descriptor, retirement, and resident
+	// directory that fits the table's descriptor, retirement, and resident
 	// byte budgets. That fold stages one maximum-size leaf per bucket, up to four
 	// distinct rooted parent pages per bucket, the catalog root,
 	// and the configured free-log fold reserve. The exact-index allowance is
@@ -1586,7 +1586,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	// Resident admission is byte-exact at runtime. The fixed share covers free
 	// log/exact scratch and the overlay arena; every first dirty bucket then
 	// reserves four parent pages plus either its certified routed extent or one
-	// conservative MaxPageSize extent. This lets a 64 MiB collection represent
+	// conservative MaxPageSize extent. This lets a 64 MiB table represent
 	// many compact 4/8/32 KiB leaves without pretending 1,024 leaves are all
 	// 64 KiB, while shape-changing paths remain fully covered.
 	primaryOverlayDirtyBytes := uint64(0)
@@ -1694,13 +1694,13 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		)
 	}
 	if o.MaxRetiredExtents < maxTransactionPages {
-		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: collection MaxRetiredExtents must retain one worst-case transaction")
+		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: table MaxRetiredExtents must retain one worst-case transaction")
 	}
 	if o.BufferCount == 0 {
 		o.BufferCount = defaultBufferCount(maxTransactionPages, o.MaxPageSize)
 	}
-	if o.BufferCount <= maxTransactionPages || o.BufferCount > maxCollectionBuffers {
-		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: collection BufferCount must exceed worst-case %d-page transaction", maxTransactionPages)
+	if o.BufferCount <= maxTransactionPages || o.BufferCount > maxTableBuffers {
+		return normalizedFileStoreOptions{}, fmt.Errorf("vibedb: table BufferCount must exceed worst-case %d-page transaction", maxTransactionPages)
 	}
 	if o.ResidentBytes < 0 || uint64(o.ResidentBytes) < maxTransactionBytes {
 		return normalizedFileStoreOptions{}, &ResidentCapacityError{Required: maxTransactionBytes, Configured: o.ResidentBytes}
@@ -1730,13 +1730,13 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		primaryUnifiedOverlayParentBytes:       uint32(primaryOverlayParentBytes),
 	}
 	if o.PhysicalCapacityBytes != 0 {
-		initial, initialErr := initialCollectionPhysicalFileEnd(normalized)
+		initial, initialErr := initialTablePhysicalFileEnd(normalized)
 		if initialErr != nil {
 			return normalizedFileStoreOptions{}, initialErr
 		}
 		if initial > o.PhysicalCapacityBytes {
 			return normalizedFileStoreOptions{}, fmt.Errorf(
-				"%w: initial collection needs=%d ceiling=%d",
+				"%w: initial table needs=%d ceiling=%d",
 				ErrPhysicalCapacity, initial, o.PhysicalCapacityBytes,
 			)
 		}
@@ -1744,11 +1744,11 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	return normalized, nil
 }
 
-// initialCollectionPhysicalFileEnd is the exact generation-one high-water for
+// initialTablePhysicalFileEnd is the exact generation-one high-water for
 // Create's empty ordered-primary graph. Keeping this derivation shared between
 // option preflight and creation prevents a too-small sealed ceiling from
 // touching the file before the builder discovers it cannot publish.
-func initialCollectionPhysicalFileEnd(
+func initialTablePhysicalFileEnd(
 	o normalizedFileStoreOptions,
 ) (uint64, error) {
 	layout, err := storeio.MutableStoreLayout(uint32(o.PageSize))
@@ -1758,7 +1758,7 @@ func initialCollectionPhysicalFileEnd(
 	segments, ok := o.pageCatalog.SegmentCountFor(uint32(o.PageSize))
 	if !ok || segments < 0 {
 		return 0, fmt.Errorf(
-			"%w: cannot derive initial collection catalog geometry",
+			"%w: cannot derive initial table catalog geometry",
 			ErrPhysicalCapacity,
 		)
 	}
@@ -1782,7 +1782,7 @@ func compilePageCatalogExactIndexes(
 	physicalDefinitions := pageCatalog.PhysicalIndexes()
 	if len(physicalDefinitions) > fileStoreMaxPhysicalIndexes {
 		return nil, nil, fmt.Errorf(
-			"%w: collection supports at most %d distinct physical index definitions",
+			"%w: table supports at most %d distinct physical index definitions",
 			store.ErrIndexDefinition, fileStoreMaxPhysicalIndexes,
 		)
 	}
@@ -1865,9 +1865,9 @@ func validateFilePageCatalogSchema(schema *storeio.PageCatalogSchema) error {
 }
 
 const (
-	// maxCollectionBuffers matches the durability device's own staging ceiling.
+	// maxTableBuffers matches the durability device's own staging ceiling.
 	// Buffer indexes are uint16 on the wire between the writer and the device.
-	maxCollectionBuffers = 32768
+	maxTableBuffers = 32768
 	// defaultCommitDepth is how many worst-case transactions the shipped
 	// staging pool holds at once. Depth is the quantity that matters, not the
 	// buffer count: at depth one a serialized writer waits for its own
@@ -1882,7 +1882,7 @@ const (
 	// degradation: it is the one that fits.
 	defaultCommitStageBytes = 32 << 20
 	// defaultBatchValueBytes keeps automatic and explicit mutation admission
-	// bounded even when the collection permits multi-megabyte documents.
+	// bounded even when the table permits multi-megabyte documents.
 	defaultBatchValueBytes = 16 << 20
 )
 
@@ -1899,7 +1899,7 @@ func defaultBufferCount(maxTransactionPages, maxPageSize int) int {
 	// reserves alongside its pages; leaving it out would size the pool a hair
 	// short of the depth it claims to provide.
 	target := defaultCommitDepth * (maxTransactionPages + 1)
-	for count < target && count*2 <= maxCollectionBuffers &&
+	for count < target && count*2 <= maxTableBuffers &&
 		uint64(count*2)*uint64(maxPageSize) <= defaultCommitStageBytes {
 		count <<= 1
 	}

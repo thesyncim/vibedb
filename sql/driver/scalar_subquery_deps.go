@@ -2,7 +2,7 @@ package driver
 
 import sqlast "github.com/thesyncim/vibedb/sql"
 
-// appendSelectScalarSubqueryDependencies discovers physical collection
+// appendSelectScalarSubqueryDependencies discovers physical table
 // dependencies referenced inside executable scalar subqueries authored in
 // SELECT, ORDER BY, WHERE, HAVING, or JOIN ON expressions (excluding dormant
 // unreferenced WITH CTE definitions) and appends any missing entries to dst.
@@ -70,7 +70,7 @@ func (w *scalarSubqueryDepWalk) walkSelect(st *sqlast.SelectStmt, collectFrom bo
 	for i := range st.From {
 		ref := &st.From[i]
 		switch ref.Kind {
-		case sqlast.RelationCollection:
+		case sqlast.RelationTable:
 			if collectFrom && ref.Name != "" && !hasPhysicalDependency(w.deps, ref.Name) {
 				w.deps = append(w.deps, physicalDependency{
 					name: ref.Name,

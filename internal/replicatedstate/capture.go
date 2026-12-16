@@ -16,13 +16,13 @@ import (
 
 var ErrTransitionCapture = errors.New("replicatedstate: invalid transition capture")
 
-const TransitionCaptureCollectionName = "__vibedb_split_capture"
+const TransitionCaptureTableName = "__vibedb_split_capture"
 
-// TransitionCaptureTarget is one private synchronous collection in the same
-// transaction domain as the replicated system and user collections.
+// TransitionCaptureTarget is one private synchronous table in the same
+// transaction domain as the replicated system and user tables.
 type TransitionCaptureTarget struct {
-	Name       string
-	Collection *durable.Collection
+	Name  string
+	Table *durable.Table
 }
 
 // TransitionCaptureBounds describe one encoder input without retaining row
@@ -109,10 +109,10 @@ func (t CapturedTransition) Bounds() TransitionCaptureBounds {
 	return result
 }
 
-// TransitionCapture encodes one exact publication into a private collection
+// TransitionCapture encodes one exact publication into a private table
 // row that the Machine commits atomically with its state and user mutations.
 // Implementations must be serial, deterministic, and must not retain the
-// borrowed transition. The target collection's value grammar belongs to the
+// borrowed transition. The target table's value grammar belongs to the
 // implementation; AppendTransition appends one complete value.
 // Published runs after the source and capture record are durable; an error
 // poisons apply and requires reopen, but cannot roll back that publication.
@@ -121,7 +121,7 @@ type TransitionCapture interface {
 	// Begin creates or recovers the capture header. An empty target must publish
 	// exactly one header through publish; a non-empty target must recover without
 	// calling it. Machine supplies the only mutation authority, so a target
-	// reserved by a CheckpointGroup never escapes through Collection.Update.
+	// reserved by a CheckpointGroup never escapes through Table.Update.
 	Begin(State, func(key, value []byte) error) error
 	MaxEncodedBytes(TransitionCaptureBounds) (int, error)
 	AppendTransition([]byte, CapturedTransition) ([]byte, error)
@@ -189,7 +189,7 @@ func (m *Machine) finishTransitionCaptureLocked(capture FinishingTransitionCaptu
 
 // publishCaptureFinishLocked lets capture publish its one terminal record at
 // the current applied publication. published reports whether that record
-// reached the capture collection.
+// reached the capture table.
 func (m *Machine) publishCaptureFinishLocked(capture FinishingTransitionCapture) (bool, error) {
 	published := false
 	err := capture.Finish(cloneState(m.state), func(key, value []byte) error {
@@ -198,18 +198,18 @@ func (m *Machine) publishCaptureFinishLocked(capture FinishingTransitionCapture)
 		}
 		published = true
 		write := func(batch *durable.DatabaseBatch) error {
-			collection, err := batch.CollectionHandle(m.captureTarget.Collection)
+			collection, err := batch.TableHandle(m.captureTarget.Table)
 			if err != nil {
 				return err
 			}
 			return collection.Put(key, value)
 		}
-		members := []durable.NamedCollection{{Name: m.captureTarget.Name, Collection: m.captureTarget.Collection, BatchDocumentsHint: 1}}
+		members := []durable.NamedTable{{Name: m.captureTarget.Name, Table: m.captureTarget.Table, BatchDocumentsHint: 1}}
 		var err error
 		if m.checkpointGroup != nil {
 			err = m.checkpointGroup.Update(m.state.Applied, members, m.options.TxnLimits, write)
 		} else {
-			err = durable.UpdateCollections(m.txnLog, members, m.options.TxnLimits, write)
+			err = durable.UpdateTables(m.txnLog, members, m.options.TxnLimits, write)
 		}
 		if err != nil {
 			m.fail(err)
@@ -234,15 +234,15 @@ func (m *Machine) beginTransitionCapture(capture TransitionCapture) error {
 		return ErrTransitionCapture
 	}
 	target := capture.Target()
-	reserved := m.reservedCaptureTarget.Collection != nil || m.reservedCaptureTarget.Name != ""
+	reserved := m.reservedCaptureTarget.Table != nil || m.reservedCaptureTarget.Name != ""
 	if (m.checkpointGroup != nil && !reserved) ||
-		(reserved && (target != m.reservedCaptureTarget || target.Collection == nil)) {
+		(reserved && (target != m.reservedCaptureTarget || target.Table == nil)) {
 		return ErrTransitionCapture
 	}
 	if err := m.validateTransitionCaptureTarget(target, capture); err != nil {
 		return err
 	}
-	empty := target.Collection.Len() == 0
+	empty := target.Table.Len() == 0
 	published := false
 	publish := func(key, value []byte) error {
 		if !empty || published || len(key) == 0 || len(value) == 0 {
@@ -250,21 +250,21 @@ func (m *Machine) beginTransitionCapture(capture TransitionCapture) error {
 		}
 		published = true
 		write := func(batch *durable.DatabaseBatch) error {
-			captureBatch, err := batch.CollectionHandle(target.Collection)
+			captureBatch, err := batch.TableHandle(target.Table)
 			if err != nil {
 				return err
 			}
 			return captureBatch.Put(key, value)
 		}
-		members := []durable.NamedCollection{{
-			Name: target.Name, Collection: target.Collection, BatchDocumentsHint: 1,
+		members := []durable.NamedTable{{
+			Name: target.Name, Table: target.Table, BatchDocumentsHint: 1,
 		}}
 		if m.checkpointGroup != nil {
 			return m.checkpointGroup.Update(
 				m.state.Applied, members, m.options.TxnLimits, write,
 			)
 		}
-		return durable.UpdateCollections(m.txnLog, members, m.options.TxnLimits, write)
+		return durable.UpdateTables(m.txnLog, members, m.options.TxnLimits, write)
 	}
 	if err := capture.Begin(cloneState(m.state), publish); err != nil {
 		if published {
@@ -272,7 +272,7 @@ func (m *Machine) beginTransitionCapture(capture TransitionCapture) error {
 		}
 		return fmt.Errorf("%w: begin: %w", ErrTransitionCapture, err)
 	}
-	if empty != published || (empty && target.Collection.Len() != 1) {
+	if empty != published || (empty && target.Table.Len() != 1) {
 		if published {
 			m.fail(ErrTransitionCapture)
 		}
@@ -290,21 +290,21 @@ func (m *Machine) beginTransitionCapture(capture TransitionCapture) error {
 
 func validReservedTransitionCaptureTarget(
 	target TransitionCaptureTarget,
-	system CollectionTarget,
-	relations []relationCollection,
+	system TableTarget,
+	relations []relationTable,
 ) bool {
-	if target.Name == "" || len(target.Name) > replication.MaxCollectionBytes ||
+	if target.Name == "" || len(target.Name) > replication.MaxTableBytes ||
 		!utf8.ValidString(target.Name) || strings.IndexByte(target.Name, 0) >= 0 ||
-		target.Collection == nil || target.Name == systemCollectionName ||
-		target.Collection == system.Collection || target.Collection.HasSchema() ||
-		target.Collection.HasIndexes() || !target.Collection.HasOpaqueValues() ||
-		(!target.Collection.HasSynchronousDurability() && !target.Collection.HasWALBackedCheckpointGroup()) ||
-		!target.Collection.SupportsUpdate() ||
-		target.Collection.MaxKeyBytes() < 8 || target.Collection.MaxBatchDocuments() < 1 {
+		target.Table == nil || target.Name == systemTableName ||
+		target.Table == system.Table || target.Table.HasSchema() ||
+		target.Table.HasIndexes() || !target.Table.HasOpaqueValues() ||
+		(!target.Table.HasSynchronousDurability() && !target.Table.HasWALBackedCheckpointGroup()) ||
+		!target.Table.SupportsUpdate() ||
+		target.Table.MaxKeyBytes() < 8 || target.Table.MaxBatchDocuments() < 1 {
 		return false
 	}
 	for i := range relations {
-		if target.Name == relations[i].name || target.Collection == relations[i].target.Collection {
+		if target.Name == relations[i].name || target.Table == relations[i].target.Table {
 			return false
 		}
 	}
@@ -327,25 +327,25 @@ func (m *Machine) AttachTransitionCaptureTarget(target TransitionCaptureTarget) 
 }
 
 func (m *Machine) attachTransitionCaptureTargetLocked(target TransitionCaptureTarget) error {
-	if m.reservedCaptureTarget == target && target.Collection != nil {
+	if m.reservedCaptureTarget == target && target.Table != nil {
 		return nil
 	}
-	if m.reservedCaptureTarget.Collection != nil || m.reservedCaptureTarget.Name != "" {
+	if m.reservedCaptureTarget.Table != nil || m.reservedCaptureTarget.Name != "" {
 		return ErrTransitionCapture
 	}
-	if target.Name != TransitionCaptureCollectionName ||
+	if target.Name != TransitionCaptureTableName ||
 		!validReservedTransitionCaptureTarget(target, m.system, m.relations) {
 		return ErrTransitionCapture
 	}
-	nextMembers := make([]durable.NamedCollection, len(m.members)+1)
+	nextMembers := make([]durable.NamedTable, len(m.members)+1)
 	copy(nextMembers, m.members)
-	nextMembers[len(m.members)] = durable.NamedCollection{
-		Name: target.Name, Collection: target.Collection,
+	nextMembers[len(m.members)] = durable.NamedTable{
+		Name: target.Name, Table: target.Table,
 	}
 	if m.checkpointGroup != nil && !m.checkpointGroup.Owns(nextMembers) {
 		return ErrTransitionCapture
 	}
-	if err := m.txnLog.ValidateCollections(nextMembers); err != nil {
+	if err := m.txnLog.ValidateTables(nextMembers); err != nil {
 		return errors.Join(ErrTransitionCapture, err)
 	}
 	m.reservedCaptureTarget = target
@@ -397,27 +397,27 @@ func (m *Machine) validateTransitionCaptureTarget(
 	target TransitionCaptureTarget,
 	capture TransitionCapture,
 ) error {
-	if capture == nil || target.Collection == nil || target.Name == "" ||
-		target.Name == systemCollectionName || target.Name == m.userName ||
-		len(target.Name) > replication.MaxCollectionBytes ||
+	if capture == nil || target.Table == nil || target.Name == "" ||
+		target.Name == systemTableName || target.Name == m.userName ||
+		len(target.Name) > replication.MaxTableBytes ||
 		!utf8.ValidString(target.Name) || strings.IndexByte(target.Name, 0) >= 0 ||
-		target.Collection == m.system.Collection || target.Collection == m.user.Collection ||
-		target.Collection.HasSchema() || target.Collection.HasIndexes() ||
-		(!target.Collection.HasSynchronousDurability() && !target.Collection.HasWALBackedCheckpointGroup()) ||
-		!target.Collection.SupportsUpdate() || target.Collection.MaxKeyBytes() < 8 ||
-		target.Collection.MaxBatchDocuments() < 1 {
+		target.Table == m.system.Table || target.Table == m.user.Table ||
+		target.Table.HasSchema() || target.Table.HasIndexes() ||
+		(!target.Table.HasSynchronousDurability() && !target.Table.HasWALBackedCheckpointGroup()) ||
+		!target.Table.SupportsUpdate() || target.Table.MaxKeyBytes() < 8 ||
+		target.Table.MaxBatchDocuments() < 1 {
 		return ErrTransitionCapture
 	}
 	for i := range m.relations {
-		if target.Name == m.relations[i].name || target.Collection == m.relations[i].target.Collection {
+		if target.Name == m.relations[i].name || target.Table == m.relations[i].target.Table {
 			return ErrTransitionCapture
 		}
 	}
-	limits := m.captureCollectionLimits(capture)
+	limits := m.captureTableLimits(capture)
 	requiredDocuments, err := RequiredBundleTransactionDocuments(
 		limits.MaxDistinctMutations, m.options.RetryWindow, true,
 	)
-	if err != nil || m.options.TxnLimits.MaxCollections < len(m.relations)+2 ||
+	if err != nil || m.options.TxnLimits.MaxTables < len(m.relations)+2 ||
 		m.options.TxnLimits.MaxDocuments < requiredDocuments {
 		return fmt.Errorf("%w: transaction dimensions", ErrTransitionCapture)
 	}
@@ -440,8 +440,8 @@ func (m *Machine) validateTransitionCaptureTarget(
 		Transitions: uint64(limits.MaxDistinctMutations),
 		KeyBytes:    maxKeys, BeforeBytes: maxBefore, AfterBytes: maxAfter,
 	})
-	if err != nil || maxRecord <= 0 || maxRecord > target.Collection.MaxDocumentBytes() ||
-		maxRecord > target.Collection.MaxBatchBytes()-8 {
+	if err != nil || maxRecord <= 0 || maxRecord > target.Table.MaxDocumentBytes() ||
+		maxRecord > target.Table.MaxBatchBytes()-8 {
 		return fmt.Errorf("%w: record capacity", ErrTransitionCapture)
 	}
 	baseBytes, ok := checkedTxnBytes(
@@ -451,21 +451,21 @@ func (m *Machine) validateTransitionCaptureTarget(
 		m.options.TxnLimits.MaxBytes < baseBytes+int64(maxRecord)+8 {
 		return fmt.Errorf("%w: transaction byte capacity", ErrTransitionCapture)
 	}
-	if err := m.txnLog.ValidateCollections([]durable.NamedCollection{
-		{Name: systemCollectionName, Collection: m.system.Collection},
-		{Name: m.userName, Collection: m.user.Collection},
-		{Name: target.Name, Collection: target.Collection},
+	if err := m.txnLog.ValidateTables([]durable.NamedTable{
+		{Name: systemTableName, Table: m.system.Table},
+		{Name: m.userName, Table: m.user.Table},
+		{Name: target.Name, Table: target.Table},
 	}); err != nil {
 		return fmt.Errorf("%w: transaction binding: %v", ErrTransitionCapture, err)
 	}
 	return nil
 }
 
-func (m *Machine) captureCollectionLimits(capture TransitionCapture) CollectionLimits {
+func (m *Machine) captureTableLimits(capture TransitionCapture) TableLimits {
 	if !capturesAllRelations(capture) {
 		return m.user.Limits
 	}
-	var limits CollectionLimits
+	var limits TableLimits
 	for i := range m.relations {
 		limits = AccumulateBundleCaptureLimits(limits, m.relations[i].target.Limits)
 	}
@@ -475,9 +475,9 @@ func (m *Machine) captureCollectionLimits(capture TransitionCapture) CollectionL
 // AccumulateBundleCaptureLimits folds one relation's limits into the bound an
 // all-relation transition capture must admit for one replicated command.
 // Starting from the zero value and folding every dense relation yields the
-// exact limits the machine validates its capture collection against, so
+// exact limits the machine validates its capture table against, so
 // storage provisioning and capture admission share one formula.
-func AccumulateBundleCaptureLimits(limits, relation CollectionLimits) CollectionLimits {
+func AccumulateBundleCaptureLimits(limits, relation TableLimits) TableLimits {
 	limits.MaxDistinctMutations = min(replication.MaxMutations, limits.MaxDistinctMutations+relation.MaxDistinctMutations)
 	limits.MaxDocumentBytes = max(limits.MaxDocumentBytes, relation.MaxDocumentBytes)
 	limits.MaxKeyBytes = max(limits.MaxKeyBytes, relation.MaxKeyBytes)
@@ -485,7 +485,7 @@ func AccumulateBundleCaptureLimits(limits, relation CollectionLimits) Collection
 	return limits
 }
 
-func maxSystemTransitionBytes(limits CollectionLimits) int {
+func maxSystemTransitionBytes(limits TableLimits) int {
 	return limits.MaxBatchBytes
 }
 

@@ -93,7 +93,7 @@ func releasePrimaryMutationRequest(req *primaryMutationRequest) {
 // primaryMutationCombiner is a bounded arrival queue. It is only used for the
 // journal-backed synchronous lane, where a group can replace N journal appends
 // and N barriers with one batch append and one barrier. The queue is not a
-// reader-visible structure: one worker drains it into Collection.Update, whose
+// reader-visible structure: one worker drains it into Table.Update, whose
 // existing one-root publication keeps the group's state atomic.
 type primaryMutationCombiner struct {
 	mu       sync.Mutex
@@ -126,7 +126,7 @@ func newPrimaryMutationCombiner(
 	return combiner
 }
 
-func (c *Collection) primaryMutationCombinerEligible() bool {
+func (c *Table) primaryMutationCombinerEligible() bool {
 	if c == nil || c.mutationCombiner == nil || !c.syncJournalLane() ||
 		c.onlineIndexBuild.Load() {
 		return false
@@ -146,7 +146,7 @@ func (c *Collection) primaryMutationCombinerEligible() bool {
 // currently holding the writer; a later caller may still race past the probe,
 // which is valid because the queued operation has not completed and the two
 // calls overlap.
-func (c *Collection) shouldQueuePrimaryMutation(key, value []byte) bool {
+func (c *Table) shouldQueuePrimaryMutation(key, value []byte) bool {
 	if !c.primaryMutationCombinerEligible() ||
 		len(key) == 0 ||
 		len(key) > c.options.MaxKeyBytes ||
@@ -164,7 +164,7 @@ func (c *Collection) shouldQueuePrimaryMutation(key, value []byte) bool {
 	return true
 }
 
-func (c *Collection) submitPrimaryMutation(
+func (c *Table) submitPrimaryMutation(
 	kind primaryMutationKind,
 	key, value []byte,
 ) (created, deleted bool, err error) {
@@ -194,12 +194,12 @@ func (c *Collection) submitPrimaryMutation(
 	return created, deleted, err
 }
 
-func (c *Collection) runPrimaryMutationCombiner() {
+func (c *Table) runPrimaryMutationCombiner() {
 	defer c.mutationWait.Done()
 	for {
 		// Let concurrent callers already inside the API reach the bounded queue.
 		// This is the only intentional wait in this lane; the normal single-writer
-		// path remains unchanged for non-synchronous collections.
+		// path remains unchanged for non-synchronous tables.
 		time.Sleep(primaryMutationCombineWindow)
 		group := c.takePrimaryMutationGroup()
 		if len(group) == 0 {
@@ -213,7 +213,7 @@ func (c *Collection) runPrimaryMutationCombiner() {
 	}
 }
 
-func (c *Collection) takePrimaryMutationGroup() []*primaryMutationRequest {
+func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
 	defer combiner.mu.Unlock()
@@ -247,7 +247,7 @@ func (c *Collection) takePrimaryMutationGroup() []*primaryMutationRequest {
 	return group
 }
 
-func (c *Collection) applyPrimaryMutationGroup(
+func (c *Table) applyPrimaryMutationGroup(
 	group []*primaryMutationRequest,
 ) {
 	if len(group) == 1 {
@@ -363,7 +363,7 @@ type primaryMutationPresence struct {
 	present bool
 }
 
-func (c *Collection) validatePrimaryMutationRequest(
+func (c *Table) validatePrimaryMutationRequest(
 	request *primaryMutationRequest,
 ) error {
 	if len(request.key) == 0 ||
@@ -392,7 +392,7 @@ func (c *Collection) validatePrimaryMutationRequest(
 // state. It is deliberately narrower than AppendRaw: the combiner only needs
 // Put/Delete result semantics, and this avoids taking a reader lease while the
 // Update callback already owns c.writer.
-func (c *Collection) primaryKeyPresentLocked(key []byte) (bool, error) {
+func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 	state := c.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return false, ErrClosed
@@ -443,7 +443,7 @@ func (c *Collection) primaryKeyPresentLocked(key []byte) (bool, error) {
 	return found, nil
 }
 
-func (c *Collection) applyPrimaryMutationDirect(
+func (c *Table) applyPrimaryMutationDirect(
 	request *primaryMutationRequest,
 ) {
 	switch request.kind {

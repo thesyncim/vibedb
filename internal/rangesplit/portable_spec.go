@@ -17,7 +17,7 @@ type portablePartitioner struct {
 	Children           []autosplit.SplitChild        `json:"children"`
 	ChildCount         uint8                         `json:"child_count"`
 	Retained           uint8                         `json:"retained"`
-	Collection         string                        `json:"collection"`
+	Table              string                        `json:"collection"`
 	Columns            []string                      `json:"columns"`
 	Target             distribution.RoutingVersion   `json:"target"`
 	TargetDistribution distribution.DistributionName `json:"target_distribution"`
@@ -32,7 +32,7 @@ func AppendPortablePartitioner(dst []byte, p *Partitioner) ([]byte, error) {
 	if p == nil || len(p.columns) == 0 {
 		return dst, ErrPortablePartitioner
 	}
-	s := portablePartitioner{Source: p.source, ChildCount: p.childCount, Retained: p.retained, Collection: p.collection, Columns: slices.Clone(p.columns), Target: p.target, TargetDistribution: p.targetDistribution, Manifest: slices.Clone(p.manifest), Digest: p.digest, Children: make([]autosplit.SplitChild, p.childCount)}
+	s := portablePartitioner{Source: p.source, ChildCount: p.childCount, Retained: p.retained, Table: p.collection, Columns: slices.Clone(p.columns), Target: p.target, TargetDistribution: p.targetDistribution, Manifest: slices.Clone(p.manifest), Digest: p.digest, Children: make([]autosplit.SplitChild, p.childCount)}
 	s.SourceCoordinates, s.TargetGeneration = p.sourceCoordinates, p.targetGeneration
 	s.Bundle = p.bundle
 	copy(s.Children, p.children[:p.childCount])
@@ -64,7 +64,7 @@ func OpenPortablePartitioner(raw []byte) (*Partitioner, error) {
 	if err == nil {
 		can, err = vibejson.AppendCanonicalize(nil, can)
 	}
-	if err != nil || !bytes.Equal(raw, can) || s.ChildCount < 2 || s.ChildCount > autosplit.MaxSplitChildren || s.Retained >= s.ChildCount || len(s.Children) != int(s.ChildCount) || len(s.Columns) == 0 || s.Collection == "" || s.Target == 0 || s.Digest == ([32]byte{}) {
+	if err != nil || !bytes.Equal(raw, can) || s.ChildCount < 2 || s.ChildCount > autosplit.MaxSplitChildren || s.Retained >= s.ChildCount || len(s.Children) != int(s.ChildCount) || len(s.Columns) == 0 || s.Table == "" || s.Target == 0 || s.Digest == ([32]byte{}) {
 		return nil, errors.Join(err, ErrPortablePartitioner)
 	}
 	program, err := distribution.CompileDocumentPointProgram(s.Columns, s.Source.BucketBits)
@@ -115,7 +115,7 @@ func OpenPortablePartitioner(raw []byte) (*Partitioner, error) {
 	if err != nil {
 		return nil, errors.Join(err, ErrPortablePartitioner)
 	}
-	p := &Partitioner{source: s.Source, childCount: s.ChildCount, retained: s.Retained, collection: s.Collection, columns: slices.Clone(s.Columns), program: program, target: s.Target, targetDistribution: s.TargetDistribution, manifest: slices.Clone(s.Manifest), digest: digest}
+	p := &Partitioner{source: s.Source, childCount: s.ChildCount, retained: s.Retained, collection: s.Table, columns: slices.Clone(s.Columns), program: program, target: s.Target, targetDistribution: s.TargetDistribution, manifest: slices.Clone(s.Manifest), digest: digest}
 	for i, c := range s.Children {
 		p.children[i] = c
 		p.ranges[i] = c.Range

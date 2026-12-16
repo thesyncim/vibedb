@@ -217,15 +217,15 @@ var errStopExecutionPinScan = errors.New("replicatedstate: stop execution-pin sc
 // The caller holds m.mu and closes the entire reusable cut before returning.
 // A standalone system snapshot can require materialization beyond the durable
 // checkpoint certificate. The database snapshot API delegates that pressure
-// to the collection's owning checkpoint group, certifying every member before
+// to the table's owning checkpoint group, certifying every member before
 // retrying. Only the system relation needs a read lease: ordinary pin lookups
 // must not acquire leases or materialize unrelated user/index relations.
 func (m *Machine) executionPinReadCutLocked() (*durable.Snapshot, error) {
-	members := [1]durable.NamedCollection{{Name: systemCollectionName, Collection: m.system.Collection}}
-	if err := durable.SnapshotCollectionsInto(&m.applyCut, members[:]); err != nil {
+	members := [1]durable.NamedTable{{Name: systemTableName, Table: m.system.Table}}
+	if err := durable.SnapshotTablesInto(&m.applyCut, members[:]); err != nil {
 		return nil, err
 	}
-	snapshot, ok := m.applyCut.CollectionHandle(m.system.Collection)
+	snapshot, ok := m.applyCut.TableHandle(m.system.Table)
 	if !ok || snapshot == nil {
 		return nil, errors.Join(ErrInconsistentSnapshot, m.applyCut.Close())
 	}

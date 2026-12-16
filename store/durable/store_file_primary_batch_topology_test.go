@@ -21,7 +21,7 @@ func primaryLargeTopologyOptions(documents int) Options {
 }
 
 func primaryBatchTabletAnchorRefs(
-	collection *Collection, key []byte,
+	collection *Table, key []byte,
 ) (map[uint8]storeio.PageRef, uint8, error) {
 	state := collection.state.Load()
 	if state == nil {
@@ -57,7 +57,7 @@ func TestPrimaryBatchTopologyRejectsSingleUnencodableDocument(t *testing.T) {
 	options := primaryLargeTopologyOptions(1)
 	options.InlineValueBytes = 64 << 10
 	options.MaxDocumentBytes = 64 << 10
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	generation := collection.Generation()
 	document := make([]byte, 0, 65536)
 	document = append(document, `{"v":"`...)
@@ -408,7 +408,7 @@ func TestPrimaryBatchTopologyLocalizesKWayBatch64(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "id", Paths: []string{"/id"}},
 	}
-	collection, file := openBatchCollection(t, options)
+	collection, file := openBatchTable(t, options)
 	before, err := collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -530,7 +530,7 @@ func TestPrimaryBatchTopologyPacksLongFencesAcrossAnchors(t *testing.T) {
 	const rows = 3000
 	options := primaryLargeTopologyOptions(rows)
 	options.MaxKeyBytes = storeio.CommonPrimaryLeafMaxKeyBytes
-	collection, file := openBatchCollection(t, options)
+	collection, file := openBatchTable(t, options)
 	// Promote past DirectPrimaryLeafMaxBytes (8 KiB) into PagePrimaryCatalog
 	// and remove the seed rows so the long-fence batch starts on a routed
 	// catalog rather than taking the direct-leaf promotion path.
@@ -620,7 +620,7 @@ func TestPrimaryBatchTopologyShapeSurvivesRejectedLogicalBatch(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "group", Paths: []string{"/group"}},
 	}
-	collection, file := openBatchCollection(t, options)
+	collection, file := openBatchTable(t, options)
 	// Promote past DirectPrimaryLeafMaxBytes (8 KiB) using incompressible inline
 	// rows then delete them, leaving a single routed PagePrimaryCatalog leaf
 	// holding only seedKey so the rejected batch exercises localized split retention.
@@ -751,7 +751,7 @@ func TestPrimaryBatchTopologyShapeSurvivesRejectedLogicalBatch(t *testing.T) {
 	}
 	persistenceErr := collection.PersistenceError()
 	if persistenceErr == nil {
-		t.Fatal("journal failure did not poison the collection")
+		t.Fatal("journal failure did not poison the table")
 	}
 	closeErr := collection.Close()
 	if !errors.Is(closeErr, persistenceErr) {
@@ -798,7 +798,7 @@ func TestPrimaryBatchTopologyEmptyIndexedThousand(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "group", Paths: []string{"/group"}},
 	}
-	collection, file := openBatchCollection(t, options)
+	collection, file := openBatchTable(t, options)
 	before, err := collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -882,7 +882,7 @@ func TestPrimaryBatchTopologyValidatesCurrentAndFinalImages(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "state", Paths: []string{"/state"}},
 	}
-	collection, _ := openBatchCollection(t, options)
+	collection, _ := openBatchTable(t, options)
 	for i := range seeded {
 		key := []byte(fmt.Sprintf("mix-%04d", i))
 		document := []byte(fmt.Sprintf(`{"state":"old","n":%d}`, i))
@@ -962,7 +962,7 @@ func TestPrimaryBatchTopologyValidatesCurrentAndFinalImages(t *testing.T) {
 // byte-aware planning of current and final images, and cut refinement.
 func BenchmarkPrimaryBatchTopologyPlan(b *testing.B) {
 	const rows = 1000
-	collection := &Collection{
+	collection := &Table{
 		storeID:               [16]byte{1},
 		primaryUnifiedBuilder: storeio.NewUnifiedPrimaryLeafBuilder(),
 	}

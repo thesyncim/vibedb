@@ -55,7 +55,7 @@ const (
 	durableRF3ExternalRetryBackoff         = 10 * time.Millisecond
 	durableRF3ExternalRetryDiagnosticBytes = 4 << 10
 	// The multi-relation profile owns 18 sealed user journals and 12 sealed
-	// system journals; split/schema capture collections are lazily materialized
+	// system journals; split/schema capture tables are lazily materialized
 	// only on capture activation, so idle groups create zero capture journals.
 	// Keep their strict allocation independently bounded so adding a relation
 	// or growing journal geometry cannot hide inside the whole-tree ceiling.

@@ -97,7 +97,7 @@ func TestSQLLateralInheritedFrameBudgetsCancellationAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	if _, err := statement.RunInto(&exec, source, nil); err != nil {
@@ -182,7 +182,7 @@ func TestSQLLateralInheritedFrameWarmExecutionIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	source := FromDatabase(db.Snapshot(), statement.Collection())
+	source := FromDatabase(db.Snapshot(), statement.Table())
 	exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
 	defer exec.Release()
 	run := func() {
@@ -222,7 +222,7 @@ func TestSQLLateralInheritedFrameIndependentPreparedStatementsRace(t *testing.T)
 			defer statement.Release()
 			var exec Exec
 			defer exec.Release()
-			source := FromDatabase(snapshot, statement.Collection())
+			source := FromDatabase(snapshot, statement.Table())
 			for run := 0; run < 20; run++ {
 				cursor, err := statement.RunInto(&exec, source, nil)
 				if err != nil {

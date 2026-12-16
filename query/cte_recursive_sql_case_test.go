@@ -101,7 +101,7 @@ func TestRecursiveSQLCaseFullFrameCloneRebaseAndReuse(t *testing.T) {
 	var execution Exec
 	first := recursiveSQLCaseRows(
 		t, statement, &execution,
-		FromDatabase(snapshot, statement.Collection()),
+		FromDatabase(snapshot, statement.Table()),
 		[]any{
 			int64(0), int64(0), int64(99), int64(77), int64(0),
 			int64(2), int64(1), int64(1), int64(2),
@@ -114,7 +114,7 @@ func TestRecursiveSQLCaseFullFrameCloneRebaseAndReuse(t *testing.T) {
 	}
 	second := recursiveSQLCaseRows(
 		t, statement, &execution,
-		FromDatabase(snapshot, statement.Collection()),
+		FromDatabase(snapshot, statement.Table()),
 		[]any{
 			int64(1), int64(0), int64(99), int64(77), int64(0),
 			int64(3), int64(1), int64(1), int64(3),
@@ -147,7 +147,7 @@ func TestRecursiveSQLCaseFullFrameCloneRebaseAndReuse(t *testing.T) {
 	var reusedExecution Exec
 	if got := recursiveSQLCaseRows(
 		t, reused, &reusedExecution,
-		FromDatabase(snapshot, reused.Collection()),
+		FromDatabase(snapshot, reused.Table()),
 		[]any{
 			int64(0), int64(0), int64(99), int64(77), int64(0),
 			int64(2), int64(1), int64(1), int64(2),

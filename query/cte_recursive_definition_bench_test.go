@@ -13,7 +13,7 @@ func TestRecursiveCTEDefinitionWarmedExecutionZeroAlloc(t *testing.T) {
 	)
 	defer fixture.release()
 	var exec Exec
-	source := FromDatabase(snapshot, fixture.owner.Collection())
+	source := FromDatabase(snapshot, fixture.owner.Table())
 	args := []any{int64(0), true}
 	run := func() {
 		cursor, err := fixture.owner.RunInto(&exec, source, args)
@@ -48,7 +48,7 @@ func BenchmarkRecursiveCTEDefinitionWarmedExecution(b *testing.B) {
 	)
 	defer fixture.release()
 	var exec Exec
-	source := FromDatabase(snapshot, fixture.owner.Collection())
+	source := FromDatabase(snapshot, fixture.owner.Table())
 	args := []any{int64(0), true}
 	run := func() {
 		cursor, err := fixture.owner.RunInto(&exec, source, args)

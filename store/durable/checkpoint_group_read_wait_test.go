@@ -73,7 +73,7 @@ func TestCheckpointGroupReadersDuringMemberDeviceCommit(t *testing.T) {
 			cutDone := make(chan error, 1)
 			go func() {
 				var cut DatabaseSnapshot
-				err := SnapshotCollectionsInto(&cut, f.members)
+				err := SnapshotTablesInto(&cut, f.members)
 				_ = cut.Close()
 				cutDone <- err
 			}()

@@ -11,7 +11,7 @@ import (
 
 // fileFreeScratch is the pointer-free free-set planner arena. Keeping all four
 // slices in one fixed block avoids placing multi-megabyte, differently lived
-// objects in Go's size-class heap for every collection.
+// objects in Go's size-class heap for every table.
 type fileFreeScratch struct {
 	fenced []storeio.FreeExtent
 	image  []storeio.FreeExtent
@@ -168,7 +168,7 @@ func fileFreeScratchSlice[T any](bytes []byte, at, count uintptr) []T {
 const (
 	// fileFreeScratchInitialFenced and fileFreeScratchInitialImage size the
 	// initial lazy off-heap fold arena tier (~160 KiB instead of 4.5-8 MiB) so
-	// lightly written collections pay minimal off-heap RAM while heavy churn
+	// lightly written tables pay minimal off-heap RAM while heavy churn
 	// doubles smoothly up to the full configured MaxRetiredExtents ceiling.
 	fileFreeScratchInitialFenced = 2048
 	fileFreeScratchInitialImage  = 4096
@@ -178,10 +178,10 @@ const (
 // free-log planner block under c.writer before a fold, segment promotion, or
 // hole-punch sweep borrows it. Any superseded block is detached and closed
 // cleanly so Close and Stats accounting stay leak-free and exact.
-func (c *Collection) ensureFreeScratchCapacityLocked(
+func (c *Table) ensureFreeScratchCapacityLocked(
 	minFenced, minImage int,
 ) error {
-	// Synthetic unit-test Collections without planned off-heap capacity manage
+	// Synthetic unit-test Tables without planned off-heap capacity manage
 	// their own heap slices directly.
 	if c.freeFencedCapacity == 0 && c.freeImageScratchCapacity == 0 {
 		return nil

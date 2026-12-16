@@ -12,7 +12,7 @@ import (
 // Layered full-text view: an immutable on-disk base, a tombstone set over
 // its ordinals, and a small in-memory delta.
 //
-// A mutated durable collection keeps its postings on disk. Each generation's
+// A mutated durable table keeps its postings on disk. Each generation's
 // view is the shared sealed base (*SealedReader) minus the base documents
 // its tombstones kill, plus a delta *Index holding only the documents added
 // or rewritten since that base. An update tombstones the base ordinal and

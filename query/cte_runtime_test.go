@@ -23,7 +23,7 @@ func TestSQLCTEChainsMainAndPredicateReferences(t *testing.T) {
 	}
 	defer stmt.Release()
 	got := runStatement(
-		t, stmt, FromDatabase(catalog, stmt.Collection()), "pro",
+		t, stmt, FromDatabase(catalog, stmt.Table()), "pro",
 	)
 	if rows := strings.TrimSpace(strings.SplitN(got, "\n", 2)[1]); rows != "4:\"c1\"|\n4:\"c3\"|" {
 		t.Fatalf("rows = %q", rows)
@@ -60,7 +60,7 @@ func TestSQLCTEMaterializationPoliciesAreTruthful(t *testing.T) {
 			if got := stmt.cteReference().mode(); got != test.want {
 				t.Fatalf("mode = %s, want %s", got, test.want)
 			}
-			_ = runStatement(t, stmt, FromDatabase(catalog, stmt.Collection()))
+			_ = runStatement(t, stmt, FromDatabase(catalog, stmt.Table()))
 			if got := stmt.cteCatalog().defs[0].runEvaluations; got != test.eval {
 				t.Fatalf("evaluations = %d, want %d", got, test.eval)
 			}
@@ -85,14 +85,14 @@ func TestSQLCTEDefaultSafePassthroughFuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plan, `"collection":"customers"`) ||
+	if !strings.Contains(plan, `"table":"customers"`) ||
 		!strings.Contains(plan, `"path":"tier","operator":"="`) ||
 		strings.Contains(plan, `"path":"/0"`) {
 		t.Fatalf("fused EXPLAIN did not render the physical child plan: %s", plan)
 	}
 	var exec Exec
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestSQLCTEAliasesWildcardsAndDuplicateResolution(t *testing.T) {
 		t.Fatalf("columns = %v", got)
 	}
 	var exec Exec
-	cursor, err := stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), nil)
+	cursor, err := stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), nil)
 	if err != nil || !cursor.Next() || cursor.Cell(0).String() != `"c1"` ||
 		cursor.Cell(1).String() != `"pro"` || cursor.Next() {
 		t.Fatalf("alias wildcard execution failed: err=%v", err)
@@ -186,7 +186,7 @@ func TestSQLCTENestedDerivedPlaceholderBases(t *testing.T) {
 	}
 	defer stmt.Release()
 	got := runStatement(
-		t, stmt, FromDatabase(catalog, stmt.Collection()),
+		t, stmt, FromDatabase(catalog, stmt.Table()),
 		"pro", "missing", "missing", "c3",
 	)
 	if rows := strings.TrimSpace(strings.SplitN(got, "\n", 2)[1]); rows != `4:"c1"|` {
@@ -196,7 +196,7 @@ func TestSQLCTENestedDerivedPlaceholderBases(t *testing.T) {
 
 func TestSQLCTEPreservesExactValues(t *testing.T) {
 	var database store.Database
-	docs, err := database.CreateCollection("docs", store.Options{})
+	docs, err := database.CreateTable("docs", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestSQLCTEPreservesExactValues(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(database.Snapshot(), stmt.Collection()), nil,
+		&exec, FromDatabase(database.Snapshot(), stmt.Table()), nil,
 	)
 	if err != nil || !cursor.Next() {
 		t.Fatalf("RunInto: %v", err)
@@ -241,7 +241,7 @@ func TestSQLCTESharedIntermediateBudgetCancellationAndReuse(t *testing.T) {
 	defer stmt.Release()
 	var exec Exec
 	exec.Options.IntermediateBytes = 1
-	_, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Collection()), nil)
+	_, err = stmt.RunInto(&exec, FromDatabase(catalog, stmt.Table()), nil)
 	var budget *IntermediateBudgetError
 	if !errors.As(err, &budget) || exec.Result.RowCount != 0 {
 		t.Fatalf("budget error/result = %v/%d", err, exec.Result.RowCount)
@@ -257,13 +257,13 @@ func TestSQLCTESharedIntermediateBudgetCancellationAndReuse(t *testing.T) {
 	exec.Options.Cancel = &cancel
 	cancel.Cancel()
 	if _, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("cancellation error = %v", err)
 	}
 	cancel.Reset()
 	cursor, err := stmt.RunInto(
-		&exec, FromDatabase(catalog, stmt.Collection()), nil,
+		&exec, FromDatabase(catalog, stmt.Table()), nil,
 	)
 	next := cursor.Next()
 	if err != nil || !next {
@@ -283,7 +283,7 @@ func TestSQLCTEExecutionErrorClearsStateAndPreparedStatementRecovers(t *testing.
 	}
 	defer stmt.Release()
 	var exec Exec
-	source := FromDatabase(catalog, stmt.Collection())
+	source := FromDatabase(catalog, stmt.Table())
 	if _, err := stmt.RunInto(&exec, source, []any{"pro"}); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestExplainReportsCTEModeReasonAndEvaluationCount(t *testing.T) {
 			t.Fatalf("EXPLAIN missing %s: %s", want, before)
 		}
 	}
-	_ = runStatement(t, stmt, FromDatabase(catalog, stmt.Collection()))
+	_ = runStatement(t, stmt, FromDatabase(catalog, stmt.Table()))
 	after, err := stmt.Explain()
 	if err != nil {
 		t.Fatal(err)
@@ -348,7 +348,7 @@ func TestSQLCTEWarmPoliciesAreAllocationFreeAndAbsentPathStaysEmpty(t *testing.T
 		var exec Exec
 		run := func() {
 			cursor, err := stmt.RunInto(
-				&exec, FromDatabase(catalog, stmt.Collection()), nil,
+				&exec, FromDatabase(catalog, stmt.Table()), nil,
 			)
 			if err != nil {
 				panic(err)

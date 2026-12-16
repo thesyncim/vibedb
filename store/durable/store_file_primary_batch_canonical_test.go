@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func newCanonicalBatch(t testing.TB, opaque bool) (*Collection, *WriteBatch) {
+func newCanonicalBatch(t testing.TB, opaque bool) (*Table, *WriteBatch) {
 	t.Helper()
 	options := testBatchOptions(16)
 	options.OpaqueValues = opaque
@@ -21,7 +21,7 @@ func newCanonicalBatch(t testing.TB, opaque bool) (*Collection, *WriteBatch) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Collection{options: normalized}
+	c := &Table{options: normalized}
 	return c, newOwnedWriteBatch(c, options.MaxBatchDocuments)
 }
 
@@ -177,7 +177,7 @@ func TestPrimaryBatchCanonicalSingleBatchInlineOverflow(t *testing.T) {
 	for _, size := range []int{8, 3 << 10} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			options := primaryBatchOverflowOptions(DurabilitySync)
-			c, file := openBatchCollection(t, options)
+			c, file := openBatchTable(t, options)
 			raw := fmt.Appendf(nil, ` { "tag":"same", "pad":%q, "a":"%s" } `, strings.Repeat("x", size), "\u2028\u2029")
 			want := canonicalBatchOracle(t, raw)
 			if _, err := c.Put([]byte("single"), raw); err != nil {
@@ -226,8 +226,8 @@ func TestPrimaryBatchCanonicalSingleBatchInlineOverflow(t *testing.T) {
 
 func TestPrimaryBatchCanonicalSchemaFailure(t *testing.T) {
 	options := testBatchOptions(2)
-	options.Collection.Schema = testDurableStoreSchema(t)
-	c, _ := openBatchCollection(t, options)
+	options.Table.Schema = testDurableStoreSchema(t)
+	c, _ := openBatchTable(t, options)
 	err := c.Update(func(batch *WriteBatch) error {
 		if err := batch.Put([]byte("valid"), []byte(`{"profile":{"name":"Ada"},"id":1}`)); err != nil {
 			return err
@@ -258,7 +258,7 @@ func TestPrimaryBatchCanonicalTransactionActualBytes(t *testing.T) {
 			want := canonicalBatchOracle(t, raw)
 			write := func(batch *DatabaseBatch) error {
 				for _, member := range members {
-					b, err := batch.Collection(member.Name)
+					b, err := batch.Table(member.Name)
 					if err != nil {
 						return err
 					}
@@ -268,23 +268,23 @@ func TestPrimaryBatchCanonicalTransactionActualBytes(t *testing.T) {
 				}
 				return nil
 			}
-			limits := TxnLimits{MaxCollections: 2, MaxDocuments: 2, MaxBytes: int64(2 * (1 + len(raw)))}
+			limits := TxnLimits{MaxTables: 2, MaxDocuments: 2, MaxBytes: int64(2 * (1 + len(raw)))}
 			update := func() error {
 				if group != nil {
 					return group.Update(1, members, limits, write)
 				}
-				return UpdateCollections(log, members, limits, write)
+				return UpdateTables(log, members, limits, write)
 			}
 			beforeJournals := make([][]byte, len(members))
 			for i, member := range members {
-				beforeJournals[i] = journalBytes(t, member.Collection)
+				beforeJournals[i] = journalBytes(t, member.Table)
 			}
 			if err := update(); !errors.Is(err, ErrTxnTooLarge) {
 				t.Fatalf("expanded aggregate admission = %v", err)
 			}
 			for i, member := range members {
-				requirePrimaryBatchMissing(t, member.Collection, "k")
-				if !bytes.Equal(journalBytes(t, member.Collection), beforeJournals[i]) {
+				requirePrimaryBatchMissing(t, member.Table, "k")
+				if !bytes.Equal(journalBytes(t, member.Table), beforeJournals[i]) {
 					t.Fatal("rejected bytes staged a journal")
 				}
 			}
@@ -293,7 +293,7 @@ func TestPrimaryBatchCanonicalTransactionActualBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, member := range members {
-				requirePrimaryBatchRaw(t, member.Collection, "k", want)
+				requirePrimaryBatchRaw(t, member.Table, "k", want)
 			}
 		})
 	}

@@ -1,6 +1,6 @@
 package durable
 
-// This file is the store-level gate for the cost of mutating a collection that
+// This file is the store-level gate for the cost of mutating a table that
 // maintains an exact secondary index. It exists because that cost regressed by
 // three orders of magnitude and no benchmark noticed: on the competitive
 // harness's buffered-visible tuning a same-size replacement Put measured about
@@ -28,7 +28,7 @@ import (
 )
 
 // primaryExactMutationCheckpointEvery mirrors the competitive harness's mixed
-// and diagnostic workloads, which call Collection.Flush after every 64
+// and diagnostic workloads, which call Table.Flush after every 64
 // mutations (bench/competitive/churn_diag_test.go and cmd/mixed). Keeping the
 // cadence identical is what lets a per-mutation number here map onto the
 // harness's mixed-workload throughput findings instead of measuring a
@@ -129,7 +129,7 @@ func primaryExactBenchOptions(indexed bool) Options {
 	return options
 }
 
-// primaryExactBenchStore bulk-builds the corpus into a durable collection via
+// primaryExactBenchStore bulk-builds the corpus into a durable table via
 // CreateFromPrimary — the same cutover the harness's loadBulk uses — and opens
 // it with the tuned mutation options. Any build failure is fatal rather than a
 // skip: a benchmark that silently dropped an indexed arm would recreate the
@@ -139,7 +139,7 @@ func primaryExactBenchOptions(indexed bool) Options {
 // churn at 100,000 documents.
 func primaryExactBenchStore(
 	b *testing.B, docs []primaryExactBenchDoc, indexed bool,
-) *Collection {
+) *Table {
 	b.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {

@@ -173,7 +173,7 @@ func TestStoreIndexMasksNextMatchesOrderedTraversal(t *testing.T) {
 }
 
 func TestStoreOnlineBackfillFoldsPackedBase(t *testing.T) {
-	collection := &Collection{Options: Options{ChunkDocuments: 2}}
+	collection := &Table{Options: Options{ChunkDocuments: 2}}
 	for i := range 10 {
 		if _, err := collection.Put(string(rune('a'+i)), []byte(`{"nested":{"v":1}}`)); err != nil {
 			t.Fatal(err)

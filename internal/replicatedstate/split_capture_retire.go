@@ -57,7 +57,7 @@ func (m *Machine) planSplitCaptureRetire(plan commandPlan, command replication.C
 
 // retireAppliedSplitCaptureLocked runs after the retirement entry is durable.
 // The capture the deleted row attached records its terminal record (when it
-// can still finish) and detaches; whatever it left in the reserved collection
+// can still finish) and detaches; whatever it left in the reserved table
 // becomes this replica's retired backlog. A replica with nothing attached
 // still reaches the same detached state.
 func (m *Machine) retireAppliedSplitCaptureLocked() error {
@@ -87,9 +87,9 @@ func (m *Machine) detachRetiredSplitCaptureLocked() error {
 }
 
 // markRetiredCaptureBacklogLocked records a non-empty, unattached reserved
-// collection as a retired split backlog.
+// table as a retired split backlog.
 func (m *Machine) markRetiredCaptureBacklogLocked() {
-	if m.capture == nil && m.reservedCaptureTarget.Collection != nil && m.reservedCaptureTarget.Collection.Len() != 0 {
+	if m.capture == nil && m.reservedCaptureTarget.Table != nil && m.reservedCaptureTarget.Table.Len() != 0 {
 		m.retiredCaptureBacklog = true
 	}
 }
@@ -99,7 +99,7 @@ func (m *Machine) markRetiredCaptureBacklogLocked() {
 // the activated partitioner. Any other split capture attached at this point
 // has no current activation (its row was sealed or never committed); it is
 // retired and its records drained so the new capture begins on an empty
-// collection. A capture with a current activation or a non-split capture
+// table. A capture with a current activation or a non-split capture
 // (such as a schema build) cannot be superseded by a split activation.
 func (m *Machine) prepareSplitCaptureActivationLocked(command replication.CommandView) (TransitionCapture, error) {
 	view, err := command.OpenSplitCaptureActivation()
@@ -121,17 +121,17 @@ func (m *Machine) prepareSplitCaptureActivationLocked(command replication.Comman
 		}
 		m.markRetiredCaptureBacklogLocked()
 	}
-	collection := m.reservedCaptureTarget.Collection
+	collection := m.reservedCaptureTarget.Table
 	if !m.retiredCaptureBacklog && collection != nil && collection.Len() != 0 && m.recognizesSplitCaptureLocked() {
 		m.retiredCaptureBacklog = true
 	}
 	return nil, m.drainRetiredCaptureLocked()
 }
 
-// recognizesSplitCaptureLocked reports whether the reserved collection's header
+// recognizesSplitCaptureLocked reports whether the reserved table's header
 // record belongs to a split source capture.
 func (m *Machine) recognizesSplitCaptureLocked() bool {
-	collection := m.reservedCaptureTarget.Collection
+	collection := m.reservedCaptureTarget.Table
 	if m.options.SplitCaptureHeader == nil || collection == nil {
 		return false
 	}
@@ -151,7 +151,7 @@ func (m *Machine) drainRetiredCaptureStepLocked() error {
 }
 
 // drainRetiredCaptureLocked reclaims the whole retired backlog before a path
-// that needs the reserved collection empty.
+// that needs the reserved table empty.
 func (m *Machine) drainRetiredCaptureLocked() error {
 	for m.retiredCaptureBacklog {
 		if _, err := m.reclaimRetiredBacklogBatchLocked(retiredCaptureBatchLimit); err != nil {
@@ -162,7 +162,7 @@ func (m *Machine) drainRetiredCaptureLocked() error {
 }
 
 func (m *Machine) reclaimRetiredBacklogBatchLocked(limit int) (bool, error) {
-	collection := m.reservedCaptureTarget.Collection
+	collection := m.reservedCaptureTarget.Table
 	if m.capture != nil || collection == nil {
 		return false, m.fail(ErrTransitionCapture)
 	}
@@ -186,8 +186,8 @@ func (m *Machine) reclaimRetiredBacklogBatchLocked(limit int) (bool, error) {
 }
 
 // DrainRetiredCaptureBacklog reclaims every record a retired split capture
-// left in the reserved collection. It is a cold control path for callers that
-// need the collection empty before beginning their own capture.
+// left in the reserved table. It is a cold control path for callers that
+// need the table empty before beginning their own capture.
 func (m *Machine) DrainRetiredCaptureBacklog() error {
 	if m == nil {
 		return ErrTransitionCapture

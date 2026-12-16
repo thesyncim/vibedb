@@ -13,7 +13,7 @@ import (
 const constructionRetryWindow = uint16(8)
 
 func constructionSystemOptions(options durable.Options) durable.Options {
-	required, ok := RequiredSystemCollectionLimits(constructionRetryWindow, false)
+	required, ok := RequiredSystemTableLimits(constructionRetryWindow, false)
 	if !ok {
 		panic("invalid construction retry window")
 	}
@@ -25,7 +25,7 @@ func constructionSystemOptions(options durable.Options) durable.Options {
 	return options
 }
 
-func createTargetAt(t testing.TB, dir, name string, options durable.Options) CollectionTarget {
+func createTargetAt(t testing.TB, dir, name string, options durable.Options) TableTarget {
 	t.Helper()
 	if name == "system" {
 		options = constructionSystemOptions(options)
@@ -46,10 +46,10 @@ func createTargetAt(t testing.TB, dir, name string, options durable.Options) Col
 	return targetOf(collection)
 }
 
-func machineOptionsFor(user CollectionTarget) Options {
+func machineOptionsFor(user TableTarget) Options {
 	return Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
+			MaxTables: 2,
 			MaxDocuments: max(
 				user.Limits.MaxDistinctMutations+4,
 				3*int(constructionRetryWindow)+3,
@@ -71,18 +71,18 @@ func TestOpenRejectsForeignTransactionDirectoryWithoutMutation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = log.Close() })
 	_, err = Open(
-		testBinding(), testBootstrap(), system, UserCollection{Name: "docs", Target: user},
+		testBinding(), testBootstrap(), system, UserTable{Name: "docs", Target: user},
 		log, machineOptionsFor(user),
 	)
-	if !errors.Is(err, ErrInvalidCollection) ||
+	if !errors.Is(err, ErrInvalidTable) ||
 		!errors.Is(err, durable.ErrTransactionLogDirectoryMismatch) {
 		t.Fatalf("Open error = %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(dirA, "txn.vtm")); !os.IsNotExist(statErr) {
 		t.Fatalf("construction minted transaction log: %v", statErr)
 	}
-	if system.Collection.Len() != 0 || user.Collection.Len() != 0 {
-		t.Fatalf("construction mutated rows: system=%d user=%d", system.Collection.Len(), user.Collection.Len())
+	if system.Table.Len() != 0 || user.Table.Len() != 0 {
+		t.Fatalf("construction mutated rows: system=%d user=%d", system.Table.Len(), user.Table.Len())
 	}
 }
 
@@ -125,7 +125,7 @@ func TestOpenRejectsSyncReopenedChainFence(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = log.Close() })
 	_, err = Open(
-		testBinding(), testBootstrap(), system, UserCollection{Name: "docs", Target: user},
+		testBinding(), testBootstrap(), system, UserTable{Name: "docs", Target: user},
 		log, machineOptionsFor(user),
 	)
 	if !errors.Is(err, ErrSchemaProfile) {
@@ -145,10 +145,10 @@ func TestBindingAndUserNameRejectEmbeddedNUL(t *testing.T) {
 	fixture := newMachineFixture(t)
 	_, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs\x00other", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs\x00other", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
-	if !errors.Is(err, ErrInvalidCollection) {
+	if !errors.Is(err, ErrInvalidTable) {
 		t.Fatalf("user-name error = %v", err)
 	}
 }
@@ -172,7 +172,7 @@ func TestOpenTransactionByteProofCapsUserBatchAtCommandEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	systemLimits, limitsOK := RequiredSystemCollectionLimits(constructionRetryWindow, false)
+	systemLimits, limitsOK := RequiredSystemTableLimits(constructionRetryWindow, false)
 	if !limitsOK {
 		t.Fatal("invalid construction retry window")
 	}
@@ -182,7 +182,7 @@ func TestOpenTransactionByteProofCapsUserBatchAtCommandEnvelope(t *testing.T) {
 		t.Fatal("test byte proof overflowed")
 	}
 	options := Options{TxnLimits: durable.TxnLimits{
-		MaxCollections: 2,
+		MaxTables: 2,
 		MaxDocuments: max(
 			user.Limits.MaxDistinctMutations+4,
 			3*int(constructionRetryWindow)+3,
@@ -190,12 +190,12 @@ func TestOpenTransactionByteProofCapsUserBatchAtCommandEnvelope(t *testing.T) {
 		MaxBytes: required,
 	}, MaxSessions: 128, RetryWindow: constructionRetryWindow}
 	if _, err := Open(testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, log, options); err != nil {
+		UserTable{Name: "docs", Target: user}, log, options); err != nil {
 		t.Fatalf("exact bounded transaction proof: %v", err)
 	}
 	options.TxnLimits.MaxBytes--
 	if _, err := Open(testBinding(), testBootstrap(), system,
-		UserCollection{Name: "docs", Target: user}, log, options); !errors.Is(err, ErrInvalidOptions) {
+		UserTable{Name: "docs", Target: user}, log, options); !errors.Is(err, ErrInvalidOptions) {
 		t.Fatalf("one-under bounded transaction proof error = %v", err)
 	}
 }

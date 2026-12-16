@@ -49,10 +49,10 @@ func (p *Plan) RebaseUnrelatedCatalog(observed *gateway.Snapshot) (*Plan, bool, 
 			ErrTopologyConflict, p.source.Distribution, gen)
 	}
 	if p.partitioner != nil {
-		placement, placed := observed.Placement(p.partitioner.CollectionName())
+		placement, placed := observed.Placement(p.partitioner.TableName())
 		if !placed || placement.Distribution != p.source.Distribution {
 			return nil, false, fmt.Errorf("%w: split table %q placement changed at catalog generation %d",
-				ErrTopologyConflict, p.partitioner.CollectionName(), gen)
+				ErrTopologyConflict, p.partitioner.TableName(), gen)
 		}
 	}
 	if p.sourceAuthority != nil {

@@ -134,6 +134,8 @@ type Session struct {
 	state    SessionState
 	prepared map[*Prepared]struct{}
 	current  *Cursor
+	lastRead *Prepared
+	lastSQL  string
 }
 
 // State reports the session's transaction/lifecycle state.
@@ -552,6 +554,7 @@ func (s *Session) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	s.lastRead, s.lastSQL = nil, ""
 	for prepared := range s.prepared {
 		if err := prepared.Close(); err != nil {
 			errs = append(errs, err)
@@ -1591,17 +1594,37 @@ func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, e
 	return result, err
 }
 
-// Query runs a one-off query. Closing the cursor releases the statement.
-// For repeated reads prepare once and use Prepared.QueryInto instead.
+// Query executes SQL and returns a new cursor. Use QueryInto to reuse the
+// cursor as well as the most recent eligible read plan.
 func (s *Session) Query(ctx context.Context, text string, args ...any) (*Cursor, error) {
-	p, err := s.Prepare(ctx, text)
-	if err != nil {
+	cur := new(Cursor)
+	if err := s.QueryInto(ctx, text, args, cur); err != nil {
 		return nil, err
 	}
-	cur, err := p.Query(ctx, args)
-	if err != nil {
-		return nil, errors.Join(err, p.Close())
-	}
-	cur.ownsPrepared = true
 	return cur, nil
+}
+
+// QueryInto executes SQL into caller-owned cursor storage. Close dst before
+// reuse. A session remembers one short direct SELECT outside transactions.
+// Use Prepare when alternating statements or controlling plan lifetime.
+func (s *Session) QueryInto(ctx context.Context, text string, args []any, dst *Cursor) error {
+	if err := s.ready(ctx); err != nil {
+		return s.fail(err)
+	}
+	p, err := s.readForCall(ctx, text)
+	if err != nil {
+		return err
+	}
+	err = p.QueryInto(ctx, args, dst)
+	if err != nil {
+		if s.lastRead == p {
+			s.lastRead, s.lastSQL = nil, ""
+		}
+		if closeErr := p.Close(); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
+		return err
+	}
+	dst.ownsPrepared = s.lastRead != p
+	return nil
 }

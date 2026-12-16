@@ -21,7 +21,7 @@ import (
 // contains every logical mutation and its one journal record. It also avoids a
 // retry train of median splits. K is derived once from the canonical byte-aware
 // VCS1 planner and is bounded by the configured batch and tablet namespaces.
-func (c *Collection) canAbsorbOverlayIntoBatchTopology(
+func (c *Table) canAbsorbOverlayIntoBatchTopology(
 	source storeio.BucketID,
 ) bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
@@ -31,7 +31,7 @@ func (c *Collection) canAbsorbOverlayIntoBatchTopology(
 		return false
 	}
 	if c.primaryExactActive() {
-		// A pending overlay row on an exact-indexed collection already has
+		// A pending overlay row on an exact-indexed table already has
 		// published exact records at its overlay slot. The structural commit
 		// diffs each bucket's posting contribution against its published leaf
 		// image, which holds none of those rows, so absorbing them would leave
@@ -44,7 +44,7 @@ func (c *Collection) canAbsorbOverlayIntoBatchTopology(
 	return overlay.bucketCount.Load() == 1 && overlay.pendingBucket(source)
 }
 
-func (c *Collection) canAbsorbOverlayIntoBatchCOW(
+func (c *Table) canAbsorbOverlayIntoBatchCOW(
 	source storeio.BucketID,
 ) bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
@@ -66,7 +66,7 @@ func (c *Collection) canAbsorbOverlayIntoBatchCOW(
 	}
 }
 
-func (c *Collection) preparePrimaryBatchTopology(
+func (c *Table) preparePrimaryBatchTopology(
 	_ *fileStoreState,
 	batch *WriteBatch,
 	offendingKey []byte,
@@ -458,7 +458,7 @@ func (c *Collection) preparePrimaryBatchTopology(
 // source leaf one of the two, its acknowledged overlay rows would stay keyed by
 // a bucket the router no longer names. Fold the overlay instead and let the
 // caller re-plan; the next attempt has nothing to absorb and takes the spill.
-func (c *Collection) spillPrimaryBatchTopologyTablet(
+func (c *Table) spillPrimaryBatchTopologyTablet(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	currentLeaves []structuralLeaf,
@@ -502,7 +502,7 @@ func appendPrimaryTopologyKeyBounded(
 // canonical cuts, rebalanced by balancePrimaryBatchTopologyCuts when that is
 // legal. Every resulting key range is one canonical VCS1 span for both the
 // currently published rows and the prospective post-batch rows.
-func (c *Collection) planPrimaryBatchTopologyCuts(
+func (c *Table) planPrimaryBatchTopologyCuts(
 	current, prospective []storeio.CommonPrimaryLeafRecord,
 	maintainSlots bool,
 ) (cuts, unionKeys [][]byte, err error) {
@@ -523,7 +523,7 @@ func (c *Collection) planPrimaryBatchTopologyCuts(
 
 // primaryBatchTopologyStarts is the canonical span planner for the selected
 // leaf geometry.
-func (c *Collection) primaryBatchTopologyStarts(
+func (c *Table) primaryBatchTopologyStarts(
 	dst []int, rows []storeio.CommonPrimaryLeafRecord, maintainSlots bool,
 ) ([]int, error) {
 	if maintainSlots {
@@ -542,7 +542,7 @@ func (c *Collection) primaryBatchTopologyStarts(
 // is insufficient: a delete or a size-changing replacement can remove the
 // compression context that made the content-equivalent intermediate fit.
 // Planning only the former fails symmetrically for inserts and growth.
-func (c *Collection) planPrimaryBatchTopologyCanonicalCuts(
+func (c *Table) planPrimaryBatchTopologyCanonicalCuts(
 	current, prospective []storeio.CommonPrimaryLeafRecord,
 	maintainSlots bool,
 ) (cuts, unionKeys [][]byte, err error) {
@@ -736,7 +736,7 @@ func primaryBatchTopologyRowWeight(row *storeio.CommonPrimaryLeafRecord) uint64 
 // the current and the prospective rows under the same planner, which is the
 // invariant the canonical cuts satisfy; otherwise ok is false and the caller
 // keeps the canonical cuts. The result reuses writer-owned scratch.
-func (c *Collection) balancePrimaryBatchTopologyCuts(
+func (c *Table) balancePrimaryBatchTopologyCuts(
 	current, prospective []storeio.CommonPrimaryLeafRecord,
 	canonical, unionKeys [][]byte, maintainSlots bool,
 ) (cuts [][]byte, ok bool) {
@@ -833,7 +833,7 @@ func (c *Collection) balancePrimaryBatchTopologyCuts(
 	return cuts, true
 }
 
-func (c *Collection) fitsSinglePrimaryLeaf(
+func (c *Table) fitsSinglePrimaryLeaf(
 	rows []storeio.CommonPrimaryLeafRecord, maintainSlots bool,
 ) bool {
 	if len(rows) == 0 {
@@ -902,7 +902,7 @@ func primaryBatchTopologyLocalIDs(
 // Exact-index and free-log staging retain their own complete bounded checks in
 // commitPrimaryStructural; option normalization guarantees those maxima fit the
 // same transaction reservation.
-func (c *Collection) preflightPrimaryBatchTopologyCapacity(
+func (c *Table) preflightPrimaryBatchTopologyCapacity(
 	path *filePrimaryMutationPath,
 	newLeaves, stagedAnchors, retiredAnchors int,
 ) error {

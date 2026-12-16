@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func openTinDatabase(t *testing.T) (*Database, *Collection) {
+func openTinDatabase(t *testing.T) (*Database, *Table) {
 	t.Helper()
 	db, err := OpenDatabase(t.TempDir(), DatabaseOptions{Options: testDatabaseOptions()})
 	if err != nil {
@@ -20,7 +20,7 @@ func openTinDatabase(t *testing.T) (*Database, *Collection) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestDurableTinSealedBuildAgreesWithHeap(t *testing.T) {
 
 // The by-name accessor resolves the same generation-pinned build the path
 // accessor returns, and reports ErrIndexNotFound for anything the pinned
-// catalog does not declare — mirroring the heap Collection contract.
+// catalog does not declare — mirroring the heap Table contract.
 func TestDurableTinIndexByName(t *testing.T) {
 	_, docs := openTinDatabase(t)
 	snap, err := docs.Snapshot()

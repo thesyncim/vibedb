@@ -4,7 +4,7 @@ package sql
 //
 // The whole file rests on one structural choice, stated once here: an UPDATE's
 // or a DELETE's row selection is parsed into a real [SelectStmt], with a
-// synthetic COUNT(*) select list, the statement's collection as its single
+// synthetic COUNT(*) select list, the statement's table as its single
 // range variable, and the statement's WHERE as its filter. Nothing here parses
 // a predicate; parseExpr does, exactly as it does for SELECT, and resolvePaths
 // and validate then run over the result unchanged.
@@ -326,7 +326,7 @@ func (p *Parser) parseInsert() error {
 	if err := p.expectKeyword(kwInto, "INTO after INSERT"); err != nil {
 		return err
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -1295,7 +1295,7 @@ func (p *Parser) parseDocumentOperand() (Operand, error) {
 		p.advance()
 		return Operand{Kind: OperandJSON, Text: p.internString(text), Pos: start}, nil
 	case p.atKeyword(kwDefault):
-		return Operand{}, p.errHere("DEFAULT is not a document: a schemaless collection has no declared columns and therefore no defaults")
+		return Operand{}, p.errHere("DEFAULT is not a document: a schemaless table has no declared columns and therefore no defaults")
 	case p.atKeyword(kwNull):
 		return Operand{}, p.errHere("NULL is not a document: a stored document is JSON text, and the JSON document 'null' is written as the literal null inside a placeholder or a quoted string")
 	}
@@ -1342,7 +1342,7 @@ func (p *Parser) scanJSONDocument(from int) (text string, start, end int, err er
 func (p *Parser) parseUpdate() error {
 	p.upd = UpdateStmt{}
 	p.advance() // UPDATE
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -1492,7 +1492,7 @@ func (p *Parser) parseDelete() error {
 	if err := p.expectKeyword(kwFrom, "FROM after DELETE"); err != nil {
 		return err
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}
@@ -1629,22 +1629,22 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int) error {
 
 // --- shared ------------------------------------------------------------------
 
-// parseCollectionName reads the collection an INSERT, UPDATE, or DELETE names.
-func (p *Parser) parseCollectionName() (string, int, error) {
+// parseTableName reads the table an INSERT, UPDATE, or DELETE names.
+func (p *Parser) parseTableName() (string, int, error) {
 	pos := p.tok.pos
 	switch p.tok.kind {
 	case tokIdent:
-		if err := p.checkNameable("a collection name"); err != nil {
+		if err := p.checkNameable("a table name"); err != nil {
 			return "", pos, err
 		}
 	case tokQuotedIdent:
 	case tokLParen:
-		return "", pos, p.errHere("subqueries are not supported: a statement writes to one declared collection")
+		return "", pos, p.errHere("subqueries are not supported: a statement writes to one declared table")
 	default:
-		return "", pos, p.errHere("expected a collection name")
+		return "", pos, p.errHere("expected a table name")
 	}
 	if p.tok.text == "" {
-		return "", pos, p.errHere("a collection name may not be empty")
+		return "", pos, p.errHere("a table name may not be empty")
 	}
 	headTok := p.tok
 	name := p.internToken(p.tok)
@@ -1653,28 +1653,28 @@ func (p *Parser) parseCollectionName() (string, int, error) {
 		isTemp := equalFoldASCII(name, "pg_temp")
 		isPublic := isPublicSchemaToken(headTok)
 		if !isTemp && !isPublic {
-			return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
+			return "", pos, p.errHere("qualified table names (schema.table) are not supported")
 		}
 		p.advance() // '.'
 		switch p.tok.kind {
 		case tokIdent:
-			if err := p.checkNameable("a collection name"); err != nil {
+			if err := p.checkNameable("a table name"); err != nil {
 				return "", pos, err
 			}
 		case tokQuotedIdent:
 		default:
 			if isPublic {
-				return "", pos, p.errHere("expected a collection name after public.")
+				return "", pos, p.errHere("expected a table name after public.")
 			}
-			return "", pos, p.errHere("expected a collection name after pg_temp.")
+			return "", pos, p.errHere("expected a table name after pg_temp.")
 		}
 		if p.tok.text == "" {
-			return "", pos, p.errHere("a collection name may not be empty")
+			return "", pos, p.errHere("a table name may not be empty")
 		}
 		tbl := p.internToken(p.tok)
 		p.advance()
 		if p.tok.kind == tokDot {
-			return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
+			return "", pos, p.errHere("qualified table names (schema.table) are not supported")
 		}
 		if isPublic {
 			return tbl, pos, nil
@@ -1714,16 +1714,16 @@ func (p *Parser) parseMutationTargetAlias(allowBare bool) (string, int, error) {
 	return "", 0, nil
 }
 
-// rejectAlias refuses a range variable after a single-collection statement's
+// rejectAlias refuses a range variable after a single-table statement's
 // table.
 //
 // It is refused rather than accepted and ignored. `UPDATE users u SET ...`
-// reads as if u were usable to qualify paths, and a single-collection statement
+// reads as if u were usable to qualify paths, and a single-table statement
 // has nothing for a range variable to disambiguate, so accepting the alias
 // would only create a name whose only effect is to be silently unnecessary.
 //
 // A word that resolved to any keyword is not a candidate alias, reserved or
-// not. The clause keywords that can follow a collection name here — RETURNING,
+// not. The clause keywords that can follow a table name here — RETURNING,
 // ON, PRIMARY — are deliberately unreserved so they stay usable as field names,
 // and treating one as an alias would answer "a table alias has nothing to
 // qualify" to an author who wrote no alias at all. It is also why this is a
@@ -1734,13 +1734,13 @@ func (p *Parser) rejectAlias() error {
 	// predicate comparison operands: a bare score is a field or alias name,
 	// SCORE() only with '('.
 	if p.tok.kind == tokQuotedIdent || (p.tok.kind == tokIdent && (p.tok.kw == kwNone || p.tok.kw == kwScore)) || p.atKeyword(kwAs) {
-		return p.errHere("a table alias has nothing to qualify in a single-collection statement; write the paths unqualified")
+		return p.errHere("a table alias has nothing to qualify in a single-table statement; write the paths unqualified")
 	}
 	return nil
 }
 
 // beginFilter prepares p.out as the SELECT this statement's row selection is
-// defined to be: one COUNT(*) column, the named collection as the only range
+// defined to be: one COUNT(*) column, the named table as the only range
 // variable, and, once parsed, the statement's own WHERE.
 //
 // The COUNT(*) is not decoration. The plan compiler requires at least one

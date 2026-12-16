@@ -27,7 +27,7 @@ func BenchmarkSnapshotAuthorizationFenceVsFullSnapshot(b *testing.B) {
 				)
 				nextIndex++
 			}
-			rows := fixture.system.Collection.Len()
+			rows := fixture.system.Table.Len()
 
 			b.Run("FullSnapshot", func(b *testing.B) {
 				b.ReportAllocs()

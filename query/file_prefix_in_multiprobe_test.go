@@ -19,9 +19,9 @@ func TestInMultiProbeAndLeftmostPrefixParityAcrossLifecycle(t *testing.T) {
 		{Name: "uq_quad", Paths: []string{"/a", "/b", "/k3", "/k4"}, Unique: true},
 	})
 
-	// Also build an identical heap store.Collection to verify heap IN multi-probe
+	// Also build an identical heap store.Table to verify heap IN multi-probe
 	// (single-col and full-arity composite exact IN) parity alongside durable.
-	heapColl := new(store.Collection)
+	heapColl := new(store.Table)
 	for _, def := range []store.IndexDefinition{
 		{Name: "idx_single", Paths: []string{"/tag"}},
 		{Name: "idx_ab", Paths: []string{"/a", "/b"}},
@@ -405,7 +405,7 @@ func TestZeroAllocWarmPrefixAndInMultiProbe(t *testing.T) {
 		{Name: "idx_ab", Paths: []string{"/a", "/b"}},
 		{Name: "idx_pqr", Paths: []string{"/p", "/q", "/r"}},
 	})
-	heapColl := new(store.Collection)
+	heapColl := new(store.Table)
 	for _, def := range []store.IndexDefinition{
 		{Name: "idx_tag", Paths: []string{"/tag"}},
 		{Name: "idx_ab", Paths: []string{"/a", "/b"}},

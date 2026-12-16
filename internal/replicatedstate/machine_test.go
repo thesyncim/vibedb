@@ -20,8 +20,8 @@ type machineFixture struct {
 	machine   *Machine
 	binding   Binding
 	bootstrap *pb.Snapshot
-	system    CollectionTarget
-	user      CollectionTarget
+	system    TableTarget
+	user      TableTarget
 	log       *durable.TxnLog
 	dir       string
 }
@@ -45,7 +45,7 @@ func newMachineFixture(t testing.TB) machineFixture {
 func newMachineFixtureWithBinding(t testing.TB, binding Binding) machineFixture {
 	t.Helper()
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) CollectionTarget {
+	openTable := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -58,9 +58,9 @@ func newMachineFixtureWithBinding(t testing.TB, binding Binding) machineFixture 
 		t.Cleanup(func() { _ = collection.Close() })
 		return targetOf(collection)
 	}
-	system := openCollection("system", durable.Options{OpaqueValues: true})
-	system = systemTargetOf(system.Collection)
-	user := openCollection("user", durable.Options{})
+	system := openTable("system", durable.Options{OpaqueValues: true})
+	system = systemTargetOf(system.Table)
+	user := openTable("user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -69,33 +69,33 @@ func newMachineFixtureWithBinding(t testing.TB, binding Binding) machineFixture 
 	bootstrap := testBootstrap()
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   user.Limits.MaxDistinctMutations + 4,
-			MaxBytes:       64 << 20,
+			MaxTables:    2,
+			MaxDocuments: user.Limits.MaxDistinctMutations + 4,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 128,
 		RetryWindow: 8,
 	}
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
+	machine, err := Open(binding, bootstrap, system, UserTable{Name: "docs", Target: user}, log, options)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	return machineFixture{machine, binding, bootstrap, system, user, log, dir}
 }
 
-func targetOf(collection *durable.Collection) CollectionTarget {
-	return CollectionTarget{
-		Collection: collection, Validation: ValidationDeterministicMutation,
+func targetOf(collection *durable.Table) TableTarget {
+	return TableTarget{
+		Table: collection, Validation: ValidationDeterministicMutation,
 		ValidationDigest: defaultUserValidationDigest,
 		Validator:        acceptAllMutationValidator{},
-		Limits: CollectionLimits{
+		Limits: TableLimits{
 			MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 			MaxDistinctMutations: collection.MaxBatchDocuments(), MaxBatchBytes: collection.MaxBatchBytes(),
 		},
 	}
 }
 
-func systemTargetOf(collection *durable.Collection) CollectionTarget {
+func systemTargetOf(collection *durable.Table) TableTarget {
 	target := targetOf(collection)
 	target.Validation = ValidationOpaqueBinary
 	target.ValidationDigest = [32]byte{}
@@ -205,7 +205,7 @@ func TestMachineApplyDedupeConflictStaleAndReopen(t *testing.T) {
 	if publication.Applied != 3 {
 		t.Fatalf("Applied = %d", publication.Applied)
 	}
-	value, found, err := fixture.user.Collection.AppendRaw(nil, []byte("k"))
+	value, found, err := fixture.user.Table.AppendRaw(nil, []byte("k"))
 	if err != nil || !found || !bytes.Equal(value, []byte(`{"n":2}`)) {
 		t.Fatalf("user value = %q,%v,%v", value, found, err)
 	}
@@ -300,14 +300,14 @@ func TestMachineApplyDedupeConflictStaleAndReopen(t *testing.T) {
 	if err != nil || staleCompletion.ResultCode != ResultStaleFence {
 		t.Fatalf("stale completion = %+v,%v", staleCompletion, err)
 	}
-	value, found, _ = fixture.user.Collection.AppendRaw(nil, []byte("k"))
+	value, found, _ = fixture.user.Table.AppendRaw(nil, []byte("k"))
 	if !found || !bytes.Equal(value, []byte(`{"n":2}`)) {
 		t.Fatalf("stale command mutated value = %q,%v", value, found)
 	}
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
@@ -574,7 +574,7 @@ func TestMachineConfigurationAndEmptyNormalPreserveDataChainDigest(t *testing.T)
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen after configuration: %v", err)
@@ -598,28 +598,28 @@ func TestMachinePhysicalReopenRecoversAtomicUserCompletionAndState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Close(); err != nil {
+	if err := fixture.system.Table.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.user.Collection.Close(); err != nil {
+	if err := fixture.user.Table.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := fixture.log.Close(); err != nil {
 		t.Fatal(err)
 	}
 	files := make([]*os.File, 0, 2)
-	requests := make([]durable.TransactionCollectionOpen, 0, 2)
+	requests := make([]durable.TransactionTableOpen, 0, 2)
 	for _, name := range []string{"system", "user"} {
 		file, err := os.OpenFile(filepath.Join(fixture.dir, name+".vdb"), os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		files = append(files, file)
-		requests = append(requests, durable.TransactionCollectionOpen{
+		requests = append(requests, durable.TransactionTableOpen{
 			File: file, Options: durable.Options{},
 		})
 	}
-	collections, log, err := durable.OpenCollectionsWithTransactions(
+	collections, log, err := durable.OpenTablesWithTransactions(
 		fixture.dir, durable.TxnLogOptions{}, requests,
 	)
 	if err != nil {
@@ -640,9 +640,9 @@ func TestMachinePhysicalReopenRecoversAtomicUserCompletionAndState(t *testing.T)
 		}
 	})
 	system, user := targetOf(collections[0]), targetOf(collections[1])
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	reopened, err := Open(
-		fixture.binding, fixture.bootstrap, system, UserCollection{Name: "docs", Target: user},
+		fixture.binding, fixture.bootstrap, system, UserTable{Name: "docs", Target: user},
 		log, fixture.machine.options,
 	)
 	if err != nil {
@@ -651,7 +651,7 @@ func TestMachinePhysicalReopenRecoversAtomicUserCompletionAndState(t *testing.T)
 	if reopened.Published().Applied != 3 || reopened.Published().DataChainDigest != publication.DataChainDigest {
 		t.Fatalf("reopened publication = %+v, want %+v", reopened.Published(), publication)
 	}
-	value, found, err := user.Collection.AppendRaw(nil, []byte("k"))
+	value, found, err := user.Table.AppendRaw(nil, []byte("k"))
 	if err != nil || !found || !bytes.Equal(value, []byte(`{"ok":true}`)) {
 		t.Fatalf("reopened user row = %q,%v,%v", value, found, err)
 	}
@@ -681,8 +681,8 @@ func TestMachineCommittedTargetBoundBecomesDeterministicNoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("committed target-bound apply: %v", err)
 	}
-	if publication.Applied != 3 || fixture.user.Collection.Len() != 0 {
-		t.Fatalf("target-bound publication=%+v rows=%d", publication, fixture.user.Collection.Len())
+	if publication.Applied != 3 || fixture.user.Table.Len() != 0 {
+		t.Fatalf("target-bound publication=%+v rows=%d", publication, fixture.user.Table.Len())
 	}
 	lookup, err := fixture.machine.LookupCompletion(command)
 	if err != nil {
@@ -707,7 +707,7 @@ func TestMachineWrongImmutableBindingIsTerminal(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(2), command); !errors.Is(err, ErrWrongBinding) {
 		t.Fatalf("wrong-binding error = %v", err)
 	}
-	if fixture.machine.Applied() != 1 || fixture.user.Collection.Len() != 0 {
+	if fixture.machine.Applied() != 1 || fixture.user.Table.Len() != 0 {
 		t.Fatalf("wrong binding changed publication or data")
 	}
 	if _, err := fixture.machine.ApplyNormal(normalMeta(2), nil); !errors.Is(err, ErrApplyPoisoned) {

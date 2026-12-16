@@ -51,7 +51,7 @@ func (e *InsertSelectShapeError) Position() int { return e.Pos }
 // CREATE TABLE, or CREATE INDEX lowered to the values a storage layer can act
 // on.
 //
-// This package does not write. It has no collection handle, no writer lock, and
+// This package does not write. It has no table handle, no writer lock, and
 // no opinion about durability, and adding one would make the query engine the
 // owner of a transaction boundary it cannot see the other half of. What it owns
 // is the half that is genuinely its: deciding which documents a statement acts
@@ -103,7 +103,7 @@ const (
 	DMLDelete
 	// DMLMerge executes a SQL:2003 MERGE INTO statement.
 	DMLMerge
-	// DDLCreateTable declares a collection, with or without a schema.
+	// DDLCreateTable declares a table, with or without a schema.
 	DDLCreateTable
 	// DDLCreateIndex declares an index over one or more paths.
 	DDLCreateIndex
@@ -207,7 +207,7 @@ type DMLStatement struct {
 	// rather than minted per execution. Its batch buffers and its scratch
 	// Segment are the whole cost of a filtered scan that matches nothing, and a
 	// per-execution Filter made that cost proportional to the number of times
-	// the statement ran instead of to the collection. Retaining it is why a
+	// the statement ran instead of to the table. Retaining it is why a
 	// prepared DELETE re-executed in a loop allocates a constant amount.
 	scan Filter
 }
@@ -814,8 +814,8 @@ func cloneConflictPath(path *sqlast.PathExpr) (*sqlast.PathExpr, error) {
 // Kind reports what the statement does.
 func (d *DMLStatement) Kind() DMLKind { return d.kind }
 
-// Collection returns the collection the statement acts on.
-func (d *DMLStatement) Collection() string { return d.tree.Table() }
+// Table returns the table the statement acts on.
+func (d *DMLStatement) Table() string { return d.tree.Table() }
 
 // NumParams returns the number of '?' placeholders.
 func (d *DMLStatement) NumParams() int { return d.params }
@@ -987,7 +987,7 @@ func compileInsertFlatFields(insert *sqlast.InsertStmt) ([]uint32, uint64) {
 }
 
 // ScansEveryDocument reports whether executing this statement means visiting
-// every document of the collection: true for a filtered UPDATE or DELETE and
+// every document of the table: true for a filtered UPDATE or DELETE and
 // for one written without a WHERE, false for INSERT and DDL.
 //
 // A storage adapter can answer equality or membership on the declared primary
@@ -1342,7 +1342,7 @@ const scanBatchBytes = 1 << 20
 // A Filter feeds documents through a prepared statement's WHERE and reports the
 // ones it selects.
 //
-// A caller enumerates its own collection — which is the only arrangement that
+// A caller enumerates its own table — which is the only arrangement that
 // works for both an in-memory snapshot and a page-backed one, and the only one
 // that lets a caller overlay a transaction's own uncommitted writes on the scan
 // — and hands each document to [Filter.Add]. Matching documents are reported to
@@ -1352,7 +1352,7 @@ const scanBatchBytes = 1 << 20
 // borrowed bytes a page-backed scan yields without cloning them first. They are
 // []byte rather than string for exactly that reason: a durable scan hands its
 // callback borrowed bytes, and a string parameter would make every document in
-// the collection pay one heap allocation to be rejected by the predicate. The
+// the table pay one heap allocation to be rejected by the predicate. The
 // key and doc a visit receives borrow the Filter's own batch buffers and are
 // valid until the next Add; a visitor that keeps either copies it.
 //
@@ -1380,13 +1380,13 @@ type Filter struct {
 	err     error
 }
 
-// Filter begins a filtered pass over the statement's collection, binding args.
+// Filter begins a filtered pass over the statement's table, binding args.
 //
 // The returned Filter reports every document the statement's WHERE selects. A
 // statement that acts on every document — a DELETE with no WHERE — returns a
 // Filter that selects everything, so a caller writes one loop rather than two.
 // A statement that needs no scan at all is a caller error, because it means the
-// caller was about to read a collection for nothing; [DMLStatement.ScansEveryDocument]
+// caller was about to read a table for nothing; [DMLStatement.ScansEveryDocument]
 // is the question to ask first.
 func (d *DMLStatement) Filter(e *Exec, args []any, visit func(key, doc []byte) error) (*Filter, error) {
 	if e == nil {
@@ -1431,7 +1431,7 @@ func (d *DMLStatement) Filter(e *Exec, args []any, visit func(key, doc []byte) e
 		// one range variable. It is checked anyway because the cost is one
 		// comparison and the alternative is a nil inner binding faulting inside
 		// the filter phase.
-		return nil, fmt.Errorf("query: a mutation cannot join; its condition reads one collection")
+		return nil, fmt.Errorf("query: a mutation cannot join; its condition reads one table")
 	}
 	memoryBytes, err := normalizeHeapMemoryBytes(e.Options)
 	if err != nil {
@@ -1531,7 +1531,7 @@ func (f *Filter) flush() error {
 			return f.fail(err)
 		}
 		if _, err := f.docs.Append(f.buf[start:end]); err != nil {
-			// A stored document that no longer parses is a corrupt collection,
+			// A stored document that no longer parses is a corrupt table,
 			// not a user error, and naming the key is the only thing that makes
 			// it actionable — which is why the batch keeps its keys alongside
 			// its bytes rather than deriving them afterwards.
@@ -1594,12 +1594,12 @@ func (f *Filter) reset() {
 // --- DDL lowering ------------------------------------------------------------
 
 // A TableDefinition is a lowered CREATE TABLE: everything a storage layer needs
-// to create the collection, and nothing about how to create it.
+// to create the table, and nothing about how to create it.
 type TableDefinition struct {
-	// Name is the collection to create.
+	// Name is the table to create.
 	Name string
 	// Schema is the compiled document schema, or nil for a CREATE TABLE with no
-	// column list — a collection that validates nothing beyond JSON syntax.
+	// column list — a table that validates nothing beyond JSON syntax.
 	Schema *store.Schema
 	// PrimaryKey holds the declared key paths, rendered in the engine's path
 	// language, or nil.
@@ -1608,12 +1608,12 @@ type TableDefinition struct {
 	// key derivation belongs to the storage adapter; see
 	// [DMLStatement.LowerTable].
 	PrimaryKey []string
-	// IfNotExists makes an existing collection a no-op rather than an error.
+	// IfNotExists makes an existing table a no-op rather than an error.
 	IfNotExists bool
 }
 
 // LowerTable compiles a CREATE TABLE into the definition a storage layer
-// creates a collection from.
+// creates a table from.
 //
 // # What a declared primary key does here
 //
@@ -1626,7 +1626,7 @@ type TableDefinition struct {
 //
 // This lowering does not choose a physical key codec. PrimaryKey is carried out
 // so the storage adapter can derive a stable physical key from the declared
-// scalar JSON value without teaching the query layer about collection handles
+// scalar JSON value without teaching the query layer about table handles
 // or catalogs. The base store itself remains intentionally unaware of SQL
 // declarations.
 func (d *DMLStatement) LowerTable() (TableDefinition, error) {
@@ -1765,7 +1765,7 @@ type IndexDefinition struct {
 	Unique bool
 	// IfNotExists makes an existing index a no-op rather than an error.
 	IfNotExists bool
-	// Table is the collection to index.
+	// Table is the table to index.
 	Table string
 }
 

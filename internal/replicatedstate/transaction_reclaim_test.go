@@ -83,13 +83,13 @@ func TestRetiredTransactionControlsReclaimedPastRetentionWindow(t *testing.T) {
 		t.Fatalf("ActiveTransactionCount = %d, want 0", fixture.machine.state.ActiveTransactionCount)
 	}
 	firstCoordKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleCoordinator, firstID)
-	if _, found, err := fixture.system.Collection.AppendRaw(nil, firstCoordKey[:]); err != nil || found {
+	if _, found, err := fixture.system.Table.AppendRaw(nil, firstCoordKey[:]); err != nil || found {
 		t.Fatalf("oldest retired coordinator control should be reclaimed: found=%v err=%v", found, err)
 	}
 
 	// Most recent retired transaction must still be retained for exact replay/idempotency!
 	lastCoordKey, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleCoordinator, lastID)
-	if _, found, err := fixture.system.Collection.AppendRaw(nil, lastCoordKey[:]); err != nil || !found {
+	if _, found, err := fixture.system.Table.AppendRaw(nil, lastCoordKey[:]); err != nil || !found {
 		t.Fatalf("recent retired coordinator control should still be retained: found=%v err=%v", found, err)
 	}
 	retryCompletion, retryResult := openTransactionCompletion(t, fixture.machine, lastRetire)

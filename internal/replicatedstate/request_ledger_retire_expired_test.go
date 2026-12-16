@@ -164,7 +164,7 @@ func stageRetireSnapshot(t *testing.T, f machineFixture, machine *Machine) (*Mac
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = systemFile.Close() })
-	systemCollection, err := durable.Create(systemFile, durable.Options{
+	systemTable, err := durable.Create(systemFile, durable.Options{
 		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
 		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
 		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
@@ -172,8 +172,8 @@ func stageRetireSnapshot(t *testing.T, f machineFixture, machine *Machine) (*Mac
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = systemCollection.Close() })
-	stage, err := NewSnapshotArtifactStage(manifest, systemTargetOf(systemCollection),
+	t.Cleanup(func() { _ = systemTable.Close() })
+	stage, err := NewSnapshotArtifactStage(manifest, systemTargetOf(systemTable),
 		createTargetAt(t, stageRoot, "user", durable.Options{}), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +360,7 @@ func TestRetireExpiredPlanningLeavesNothingToReclaim(t *testing.T) {
 			// sequence of the lane is admitted.
 			identity, _ := requestledger.IssuerIdentityFor(key)
 			issuer, _ := requestledger.IssuerDigest(identity)
-			sequenceRaw, found, err := f.system.Collection.AppendRaw(nil,
+			sequenceRaw, found, err := f.system.Table.AppendRaw(nil,
 				requestledger.AppendIssuerSequenceKey(nil, home, issuer, key.IssuerSequence))
 			if err != nil || !found {
 				t.Fatalf("issuer sequence found=%v err=%v", found, err)
@@ -369,7 +369,7 @@ func TestRetireExpiredPlanningLeavesNothingToReclaim(t *testing.T) {
 			if err != nil || sequence.Phase != requestledger.IssuerSequenceGCComplete || sequence.AckDigest != ack.AckDigest {
 				t.Fatalf("issuer sequence=%+v err=%v", sequence, err)
 			}
-			highwaterRaw, found, err := f.system.Collection.AppendRaw(nil, requestledger.AppendIssuerHighwaterKey(nil, home, issuer))
+			highwaterRaw, found, err := f.system.Table.AppendRaw(nil, requestledger.AppendIssuerHighwaterKey(nil, home, issuer))
 			if err != nil || !found {
 				t.Fatalf("issuer high-water found=%v err=%v", found, err)
 			}
@@ -445,7 +445,7 @@ func TestNotExecutedTombstoneInvariantFailsReopenAndSnapshot(t *testing.T) {
 			key := openScanKey(0xa1)
 			appended := l.appendPages(l.create(retirePlanningHead(t, key)), 1)
 			pageKey := requestledger.AppendPlanPageKey(nil, mustHome(t, key), appended.KeyDigest, 0)
-			pageRaw, found, err := f.system.Collection.AppendRaw(nil, pageKey)
+			pageRaw, found, err := f.system.Table.AppendRaw(nil, pageKey)
 			if err != nil || !found {
 				t.Fatalf("page found=%v err=%v", found, err)
 			}
@@ -475,7 +475,7 @@ func TestNotExecutedTombstoneInvariantFailsReopenAndSnapshot(t *testing.T) {
 				commandPlan{dataChainDigest: next.DataChainDigest}, []transactionRowMutation{row}); err != nil {
 				t.Fatal(err)
 			}
-			_, err = Open(f.binding, f.bootstrap, f.system, UserCollection{Name: "docs", Target: f.user},
+			_, err = Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user},
 				f.log, f.machine.options)
 			if !errors.Is(err, ErrStateCorrupt) || !strings.Contains(err.Error(), "not-executed tombstone") {
 				t.Fatalf("reopen err=%v, want not-executed tombstone corruption", err)

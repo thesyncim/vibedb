@@ -16,7 +16,7 @@ import (
 )
 
 // TestTinCOWSharedMapsAndOdeltaPerDerivation10k verifies that across a 10k-row
-// collection, derived generations share baseKeyToOrdinal, baseBucketKeys (and
+// table, derived generations share baseKeyToOrdinal, baseBucketKeys (and
 // untouched bucket slices), and leafRefs COW with O(delta) per-derivation
 // overlays across single-row updates, inserts, deletes, concurrent readers on
 // older snapshots, compaction, and reopen.
@@ -33,7 +33,7 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := db.CreateCollection("docs", collOpts)
+	c, err := db.CreateTable("docs", collOpts)
 	if err != nil {
 		_ = db.Close()
 		t.Fatal(err)
@@ -71,7 +71,7 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, ok := db.Collection("docs")
+	c, ok := db.Table("docs")
 	if !ok {
 		_ = db.Close()
 		t.Fatal("reopened database lost docs")
@@ -328,7 +328,7 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	c2, ok := db2.Collection("docs")
+	c2, ok := db2.Table("docs")
 	if !ok {
 		t.Fatal("second reopen lost docs")
 	}
@@ -363,7 +363,7 @@ func TestTinCOWDeleteReinsertAcrossGenerations(t *testing.T) {
 			setTinCompactRows(t, math.MaxInt/8)
 			dir := t.TempDir()
 			var db *Database
-			var c *Collection
+			var c *Table
 			if layered {
 				db, c = openReopenedLayeredFixture(t, dir, 1000)
 				stopTinSaver(c)
@@ -754,7 +754,7 @@ func TestTinCOWAmortizedFlattenOnHeavyGrowth(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	c, err := db.CreateCollection("docs", collOpts)
+	c, err := db.CreateTable("docs", collOpts)
 	if err != nil {
 		t.Fatal(err)
 	}

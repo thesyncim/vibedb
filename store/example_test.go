@@ -7,8 +7,8 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func ExampleCollection() {
-	var s store.Collection
+func ExampleTable() {
+	var s store.Table
 	_, _ = s.Put("user:42", []byte(`{"name":"Ada","score":7}`))
 	before, _ := s.Snapshot()
 
@@ -35,8 +35,8 @@ func ExampleBuilder() {
 	// 1 {"profile":{"country":"PT"}}
 }
 
-func ExampleCollection_AppendWhereContainsIndexKeys() {
-	// A collection born with postings serves the containment probe from its
+func ExampleTable_AppendWhereContainsIndexKeys() {
+	// A table born with postings serves the containment probe from its
 	// physical index on every chunk.
 	s, _ := store.New(store.Options{ChunkDocuments: 2, ShapeTapes: true, Postings: true})
 	_, _ = s.Put("a", []byte(`{"team":"compiler"}`))

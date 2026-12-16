@@ -19,8 +19,8 @@ func poolReuseCorpus(t *testing.T, documents int) (*durable.Snapshot, *store.Seg
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = file.Close() })
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 8}}
-	source := &store.Collection{}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 8}}
+	source := &store.Table{}
 	set := &store.Segment{ShapeTapes: true, Postings: true}
 	for i := range documents {
 		doc := fmt.Appendf(nil,

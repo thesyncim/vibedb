@@ -84,7 +84,7 @@ func schemaCaptureReclaimFixture(t *testing.T) (string, *Database, *ReplicatedAp
 
 func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 	path, db, claim, command := schemaCaptureReclaimFixture(t)
-	collection := claim.database.replicatedCaptureCollection
+	collection := claim.database.replicatedCaptureTable
 	initial := collection.Len()
 	if initial < 3 {
 		t.Fatalf("missing retained stream: %d rows", initial)
@@ -170,7 +170,7 @@ func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 			t.Fatalf("partial cleanup restart: %v", err)
 		}
 		t.Cleanup(func() { _ = claim.Close() })
-		collection = claim.database.replicatedCaptureCollection
+		collection = claim.database.replicatedCaptureTable
 		if got, err := claim.Identity(); err != nil || !got.Equal(identity) {
 			t.Fatalf("identity changed: %v", err)
 		}
@@ -243,7 +243,7 @@ func TestReplicatedSchemaCaptureReclaimJournalInterruption(t *testing.T) {
 				}
 			}
 			schemaDDLShadowFaultHook = nil
-			if claim.database.replicatedCaptureCollection.Len() != 0 {
+			if claim.database.replicatedCaptureTable.Len() != 0 {
 				t.Fatal("header not deleted before journal interruption")
 			}
 			base := claim.database.catalog.ReplicatedShardStore.Clone()

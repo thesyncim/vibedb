@@ -3268,7 +3268,7 @@ func (t *tx) commitWithDDL() error {
 		}
 	}
 
-	// 4. Build all candidate tables and their durable collections in temp files BEFORE mutating d.tables/d.catalog!
+	// 4. Build all candidate tables and their durable tables in temp files BEFORE mutating d.tables/d.catalog!
 	var builtCandidates []*table
 	discardBuilt := func() {
 		for _, c := range builtCandidates {
@@ -3312,7 +3312,7 @@ func (t *tx) commitWithDDL() error {
 			}
 			builtCandidates = append(builtCandidates, cand)
 		} else if plan.oldTable != nil {
-			// Metadata-only update on unmaterialized existing table (collection == nil).
+			// Metadata-only update on unmaterialized existing table (table == nil).
 			cand.meta.Storage = plan.oldTable.meta.Storage
 			cand.meta.Materialized = false
 		}
@@ -3360,18 +3360,18 @@ func (t *tx) commitWithDDL() error {
 		}
 	}
 
-	// 6. Detach replaced/dropped collections and adopt newly built collections in d.txnLog.
-	var detachedOld []*durable.Collection
-	var adoptedNew []*durable.Collection
+	// 6. Detach replaced/dropped tables and adopt newly built tables in d.txnLog.
+	var detachedOld []*durable.Table
+	var adoptedNew []*durable.Table
 	rollbackTxnLog := func() error {
 		var rErr error
 		for _, col := range adoptedNew {
-			if err := d.txnLog.DetachCollection(col); err != nil {
+			if err := d.txnLog.DetachTable(col); err != nil {
 				rErr = errors.Join(rErr, err)
 			}
 		}
 		for _, col := range detachedOld {
-			if err := d.txnLog.AdoptCollection(col); err != nil {
+			if err := d.txnLog.AdoptTable(col); err != nil {
 				d.retainTxnReattachLocked(col)
 				rErr = errors.Join(rErr, err)
 			}
@@ -3381,7 +3381,7 @@ func (t *tx) commitWithDDL() error {
 	if d.txnLog != nil {
 		for _, origName := range dropOrigNames {
 			if old := d.tables[origName]; old != nil && old.collection != nil {
-				if err := d.txnLog.DetachCollection(old.collection); err != nil {
+				if err := d.txnLog.DetachTable(old.collection); err != nil {
 					rErr := rollbackTxnLog()
 					discardBuilt()
 					return errors.Join(err, rErr)
@@ -3392,7 +3392,7 @@ func (t *tx) commitWithDDL() error {
 		for i := range ddlPlans {
 			plan := &ddlPlans[i]
 			if plan.oldTable != nil && plan.needsNewStorage && plan.oldTable.collection != nil {
-				if err := d.txnLog.DetachCollection(plan.oldTable.collection); err != nil {
+				if err := d.txnLog.DetachTable(plan.oldTable.collection); err != nil {
 					rErr := rollbackTxnLog()
 					discardBuilt()
 					return errors.Join(err, rErr)
@@ -3400,7 +3400,7 @@ func (t *tx) commitWithDDL() error {
 				detachedOld = append(detachedOld, plan.oldTable.collection)
 			}
 			if plan.candidate != nil && plan.candidate.collection != nil {
-				if err := d.txnLog.AdoptCollection(plan.candidate.collection); err != nil {
+				if err := d.txnLog.AdoptTable(plan.candidate.collection); err != nil {
 					rErr := rollbackTxnLog()
 					discardBuilt()
 					return errors.Join(err, rErr)
@@ -3608,7 +3608,7 @@ func txTableHasLivePendingRows(state *txTable) bool {
 	return false
 }
 
-// buildTxDDLStorageLocked builds and publishes a fresh durable.Collection for
+// buildTxDDLStorageLocked builds and publishes a fresh durable.Table for
 // candidate containing (old committed rows if copyExisting, overlaid with
 // state.pending) validated against candidate's schema and indexes.
 func (d *database) buildTxDDLStorageLocked(

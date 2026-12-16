@@ -124,7 +124,7 @@ type Statement struct {
 	specs   []pathSpec
 
 	// joinFilter marks that lowering is currently building a join clause's own
-	// filter, where a path is spelled relative to the joined collection rather
+	// filter, where a path is spelled relative to the joined table rather
 	// than qualified by its alias. It is a mode flag rather than a parameter
 	// threaded through every leaf because the alternative is one more argument
 	// on eight functions to carry a fact that is constant for a whole subtree.
@@ -282,7 +282,7 @@ type subqueryScalar struct {
 // A pathSpec memoizes one parsed path's rendered engine spelling in one of the
 // two namespaces a joined path has: qualified by its alias for the query's own
 // clauses, and bare for the join clause's own filter, which is compiled against
-// the joined collection alone.
+// the joined table alone.
 type pathSpec struct {
 	path  *sqlast.PathExpr
 	local bool
@@ -553,7 +553,7 @@ func prepareTreeInCorrelationContext(
 		if s.hasDecorrelatedExists() {
 			// Even a self-correlation needs the coherent database source: the
 			// adaptive join resolves its inner snapshot through the catalog rather
-			// than manufacturing a second collection cut.
+			// than manufacturing a second table cut.
 			s.requiresCatalog = true
 		}
 		if scalar := s.scalarStatement(); scalar != nil && scalar.requiresCatalog() {
@@ -562,7 +562,7 @@ func prepareTreeInCorrelationContext(
 		s.drivingPredicate = s.resolveDrivingPredicate()
 	}
 	if s.nested != nil {
-		s.nested.driving = s.resolveDrivingCollection()
+		s.nested.driving = s.resolveDrivingTable()
 	}
 	if err := s.describe(); err != nil {
 		s.Release()
@@ -899,8 +899,8 @@ func (s *Statement) SQL() string { return s.text }
 
 // NumJoins returns the number of JOIN clauses. A statement with any of them
 // must execute against [FromDatabase] or [FromFileDatabase], whose database
-// snapshot resolves every collection at one instant; a caller holding a single
-// collection can refuse it before it takes a snapshot it would only discard.
+// snapshot resolves every table at one instant; a caller holding a single
+// table can refuse it before it takes a snapshot it would only discard.
 func (s *Statement) NumJoins() int {
 	return s.catalogCapabilities(0).joins
 }
@@ -929,9 +929,9 @@ func (s *Statement) UsesGeneralizedRelationJoin() bool {
 	return s.relationJoin() != nil
 }
 
-// RequiresCatalog reports whether execution may read a collection other than
+// RequiresCatalog reports whether execution may read a table other than
 // the driving one. JOIN and nested SELECT both require one coherent database
-// snapshot; adapters use this to avoid constructing a single-collection Source
+// snapshot; adapters use this to avoid constructing a single-table Source
 // that execution would have to reject.
 func (s *Statement) RequiresCatalog() bool {
 	return s.catalogCapabilities(0).requires
@@ -1926,7 +1926,7 @@ func (s *Statement) runSubqueries(
 		if base < 0 || base+n > len(args) {
 			return fmt.Errorf("query: invalid nested placeholder range")
 		}
-		nestedSource, err := src.subquerySource(s.Collection(), sub.stmt.Collection())
+		nestedSource, err := src.subquerySource(s.Table(), sub.stmt.Table())
 		if err != nil {
 			return err
 		}
@@ -2291,9 +2291,9 @@ func (c *Cursor) Row() int { return c.cur }
 // own, where it is not.
 func (s *Statement) spec(p *sqlast.PathExpr) string { return s.render(p, s.joinFilter) }
 
-// localSpec renders p relative to its own collection, unqualified. It is the
+// localSpec renders p relative to its own table, unqualified. It is the
 // spelling a join clause's ON key and its own filter take, both of which are
-// compiled against the joined collection alone.
+// compiled against the joined table alone.
 func (s *Statement) localSpec(p *sqlast.PathExpr) string { return s.render(p, true) }
 
 // render produces the engine's path spelling for p, memoizing the result.
@@ -2348,13 +2348,13 @@ func (s *Statement) render(p *sqlast.PathExpr, local bool) string {
 	return text
 }
 
-// unshadow re-renders a driving-collection path as a JSON Pointer when its
+// unshadow re-renders a driving-table path as a JSON Pointer when its
 // leading segment happens to spell a declared join alias.
 //
 // SQL and the engine agree that an alias wins over a field of the same name,
 // and that agreement is exactly the problem here: "u.o.total" says
-// unambiguously that o is a field of the driving collection, but it renders as
-// "o.total", which the engine reads as the joined collection's total. Both
+// unambiguously that o is a field of the driving table, but it renders as
+// "o.total", which the engine reads as the joined table's total. Both
 // readings are right for what they are looking at, so the fix is to hand the
 // engine a spelling that cannot be qualified. A JSON Pointer is that spelling.
 //

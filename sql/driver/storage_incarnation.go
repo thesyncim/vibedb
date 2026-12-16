@@ -398,7 +398,7 @@ func (d *database) truncateTablesLockedContext(
 		}
 	}
 
-	// Replace each target table's storage incarnation with an empty collection,
+	// Replace each target table's storage incarnation with an empty table,
 	// preserving all secondary, unique, and full-text indexes and schema metadata.
 	for _, name := range targets {
 		if err := contextCheckpoint(ctx); err != nil {
@@ -693,7 +693,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 				d.discardTableStorageLocked(name, candidate),
 			)
 		}
-		if err := d.txnLog.DetachCollection(old.collection); err != nil {
+		if err := d.txnLog.DetachTable(old.collection); err != nil {
 			return errors.Join(
 				fmt.Errorf(
 					"vibedb: detach replaced table %q from transaction log: %w",
@@ -704,18 +704,18 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 		}
 		detachedOld = true
 		if candidate.collection == nil {
-			adoptErr := d.txnLog.AdoptCollection(old.collection)
+			adoptErr := d.txnLog.AdoptTable(old.collection)
 			if adoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
 			return errors.Join(
-				errors.New("vibedb: replacement table has no durable collection"),
+				errors.New("vibedb: replacement table has no durable table"),
 				adoptErr,
 				d.discardTableStorageLocked(name, candidate),
 			)
 		}
-		if err := d.txnLog.AdoptCollection(candidate.collection); err != nil {
-			adoptErr := d.txnLog.AdoptCollection(old.collection)
+		if err := d.txnLog.AdoptTable(candidate.collection); err != nil {
+			adoptErr := d.txnLog.AdoptTable(old.collection)
 			if adoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
@@ -752,11 +752,11 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 		d.catalogWritePending = previousPending
 		var candidateDetachErr error
 		if adoptedCandidate {
-			candidateDetachErr = d.txnLog.DetachCollection(candidate.collection)
+			candidateDetachErr = d.txnLog.DetachTable(candidate.collection)
 		}
 		var oldAdoptErr error
 		if detachedOld {
-			oldAdoptErr = d.txnLog.AdoptCollection(old.collection)
+			oldAdoptErr = d.txnLog.AdoptTable(old.collection)
 			if oldAdoptErr != nil {
 				d.retainTxnReattachLocked(old.collection)
 			}
@@ -933,13 +933,13 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 	return nil
 }
 
-// publishTableStorageLocked publishes a fully built durable collection without
+// publishTableStorageLocked publishes a fully built durable table without
 // retaining any open store or recovery-journal handle across the namespace
 // moves. Windows rename semantics require that stronger ownership boundary for
 // the journal; using it on every platform also makes the publication protocol
 // uniform and easy to audit:
 //
-//  1. checkpoint and close the unpublished collection and descriptor,
+//  1. checkpoint and close the unpublished table and descriptor,
 //  2. publish and fence the recovery journal,
 //  3. publish and fence the store file,
 //  4. reopen the final name before any catalog cutover.
@@ -952,9 +952,9 @@ func (d *database) publishTableStorageLocked(
 	tmpPath string,
 	path string,
 	file *os.File,
-	collection *durable.Collection,
+	collection *durable.Table,
 	options durable.Options,
-) (*os.File, *durable.Collection, error) {
+) (*os.File, *durable.Table, error) {
 	if err, completed := d.collectionCloseState(collection); err != nil {
 		if !completed {
 			return nil, nil, errors.Join(err, d.retainUnpublishedStorageLocked(
@@ -976,7 +976,7 @@ func (d *database) publishTableStorageLocked(
 	}
 	file = nil
 
-	cleanup := func(err error) (*os.File, *durable.Collection, error) {
+	cleanup := func(err error) (*os.File, *durable.Table, error) {
 		return nil, nil, errors.Join(err, d.discardUnpublishedStorageLocked(
 			nil, nil, tmpPath, path,
 		))
@@ -1012,14 +1012,14 @@ func (d *database) publishTableStorageLocked(
 	// this is the same recovery contract used by openDatabase after an online
 	// index publication races the SQL metadata mirror.
 	options.Indexes = nil
-	finalCollection, err := durable.Open(finalFile, options)
+	finalTable, err := durable.Open(finalFile, options)
 	if err != nil {
 		closeErr := finalFile.Close()
 		_, _, cleanupErr := cleanup(errors.Join(err, closeErr))
 		return nil, nil, cleanupErr
 	}
-	d.deferPublishedSyncsLocked(finalCollection)
-	return finalFile, finalCollection, nil
+	d.deferPublishedSyncsLocked(finalTable)
+	return finalFile, finalTable, nil
 }
 
 func (d *database) discardTableStorageLocked(name string, t *table) error {
@@ -1034,7 +1034,7 @@ func (d *database) discardTableStorageLocked(name string, t *table) error {
 }
 
 func (d *database) discardUnpublishedStorageLocked(
-	collection *durable.Collection,
+	collection *durable.Table,
 	file *os.File,
 	paths ...string,
 ) error {
@@ -1122,7 +1122,7 @@ func (d *database) retainUnpublishedNamespaceLocked(paths ...string) error {
 // candidate. At most two store names exist around publication (temporary and
 // final), so the queue entry remains fixed-size.
 func (d *database) retainUnpublishedStorageLocked(
-	collection *durable.Collection,
+	collection *durable.Table,
 	file *os.File,
 	paths ...string,
 ) error {

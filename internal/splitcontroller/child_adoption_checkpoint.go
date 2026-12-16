@@ -10,7 +10,7 @@ import (
 
 // CertifiedChildAdoption is minted only after the exact activated SQL/WAL
 // pair and the plan's cutover certificate have been checked. Its compact
-// digests let a local serving inventory outlive operation-state collection
+// digests let a local serving inventory outlive operation-state table
 // without becoming a second topology decision log.
 type CertifiedChildAdoption struct {
 	operation     OperationID

@@ -24,7 +24,7 @@ func BenchmarkTinSearchSealedVsHeap(b *testing.B) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs, err := db.CreateCollection("docs", options)
+	docs, err := db.CreateTable("docs", options)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func BenchmarkTinSearchSealedVsHeap(b *testing.B) {
 
 // tinSearchInto is the TinSearch body appending into out for benchmarks.
 // The huge topK disables truncation so both sides retrieve every hit.
-func tinSearchInto(c *Collection, snap *Snapshot, path, tinql string, out []TinHit) ([]TinHit, error) {
+func tinSearchInto(c *Table, snap *Snapshot, path, tinql string, out []TinHit) ([]TinHit, error) {
 	hits, err := c.TinSearch(snap, path, tinql, 1000000)
 	if err != nil {
 		return out, err
@@ -128,7 +128,7 @@ func tinSearchInto(c *Collection, snap *Snapshot, path, tinql string, out []TinH
 }
 
 // BenchmarkTinSearchStreamingOnDiskVsFullHeap measures heap residency and warm
-// Top-10 BM25 query latency on a reopened durable collection backed by the
+// Top-10 BM25 query latency on a reopened durable table backed by the
 // streaming on-disk "tinF" v2 SealedReader vs a full-heap hydrated tin.Index.
 func BenchmarkTinSearchStreamingOnDiskVsFullHeap(b *testing.B) {
 	dir := b.TempDir()
@@ -140,7 +140,7 @@ func BenchmarkTinSearchStreamingOnDiskVsFullHeap(b *testing.B) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
 	}
-	docs1, err := db1.CreateCollection("docs", options)
+	docs1, err := db1.CreateTable("docs", options)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func BenchmarkTinSearchStreamingOnDiskVsFullHeap(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer db2.Close()
-	docs2, ok := db2.Collection("docs")
+	docs2, ok := db2.Table("docs")
 	if !ok {
 		b.Fatal("missing docs after reopen")
 	}

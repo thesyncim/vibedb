@@ -149,7 +149,7 @@ func TestPrimaryBatchTopologyBalancedSplitCrashSweep(t *testing.T) {
 		}
 		var p pass
 		p.boundaries = []int{dev.Commits()}
-		p.contents = []map[string]string{snapshotCollectionContent(t, coll)}
+		p.contents = []map[string]string{snapshotTableContent(t, coll)}
 		p.balanced = []uint64{coll.primaryBalancedTopologyCuts.Load()}
 		p.leaves = []int{coll.primaryRouter.Load().Len()}
 		for op := range ops {
@@ -168,7 +168,7 @@ func TestPrimaryBatchTopologyBalancedSplitCrashSweep(t *testing.T) {
 				t.Fatalf("op %d before any fault: %v", op, err)
 			}
 			p.boundaries = append(p.boundaries, dev.Commits())
-			p.contents = append(p.contents, snapshotCollectionContent(t, coll))
+			p.contents = append(p.contents, snapshotTableContent(t, coll))
 			p.balanced = append(p.balanced, coll.primaryBalancedTopologyCuts.Load())
 			p.leaves = append(p.leaves, coll.primaryRouter.Load().Len())
 		}
@@ -229,7 +229,7 @@ func TestPrimaryBatchTopologyBalancedSplitCrashSweep(t *testing.T) {
 				_ = file.Close()
 				t.Fatalf("%s: crash image failed closed: %v", label, err)
 			}
-			got := snapshotCollectionContent(t, coll)
+			got := snapshotTableContent(t, coll)
 			// The split itself is content-equivalent, so its published
 			// topology shows only in the recovered leaf count.
 			topology := "unsplit"

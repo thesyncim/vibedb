@@ -27,7 +27,7 @@ import (
 // gets for free because each of its workers already owns a Workspace.
 //
 // The inner half is where the work is. The heap binder reads its inner
-// collection through gathered columnar extraction at stable row addresses; a
+// table through gathered columnar extraction at stable row addresses; a
 // durable snapshot has no such gather, because its rows live in evictable page
 // frames and every read copies out. What it does have is an ordered scan that
 // yields (key, value) per selected row. So the inner side here is rebuilt on
@@ -89,7 +89,7 @@ var errJoinInnerStop = errors.New("query: join inner scan stopped")
 // everything else there: the buffers survive the execution and are refilled by
 // the next one, which is what keeps a warmed durable join allocation-free.
 type fileJoinSide struct {
-	// snapshot is the inner collection at the joined instant, and is what a
+	// snapshot is the inner table at the joined instant, and is what a
 	// probe-mode binding resolves each outer key against. It is also the
 	// discriminator: a binding whose inner side is durable has it non-nil, and
 	// that is what routes matches to the durable probe.
@@ -109,7 +109,7 @@ type fileJoinSide struct {
 	data []byte
 	ends []int
 	// keys holds one key per batch row, needed only when the clause joins on
-	// the inner collection's primary key. keyText owns their bytes for the same
+	// the inner table's primary key. keyText owns their bytes for the same
 	// borrowed-lease reason the documents are copied.
 	keys    []string
 	keyText []byte
@@ -404,23 +404,23 @@ func (j *planJoin) bindFile(
 	if err := b.scan.checkCanceled(); err != nil {
 		return err
 	}
-	inner, ok := catalog.Collection(j.collection)
+	inner, ok := catalog.Table(j.collection)
 	if !ok {
 		return fmt.Errorf(
-			"query: join: collection %q is not in the database snapshot", j.collection)
+			"query: join: table %q is not in the database snapshot", j.collection)
 	}
 	if runtimeSQLJoinComparison(j) && j.innerPath == joinPrimaryKey {
 		b.sqlInnerKinds |= 1 << uint(kindString-1)
 	}
 	if j.fanOut {
 		return fmt.Errorf(
-			"query: join: collection %q projects joined columns, which the durable "+
+			"query: join: table %q projects joined columns, which the durable "+
 				"backend does not yet materialize; joins over a durable database are "+
 				"currently semi-joins only", j.collection)
 	}
 	if inner == nil {
 		// A nil snapshot with ok=true is durable's representation of a
-		// cataloged collection that has never needed a backing file. Bind the
+		// cataloged table that has never needed a backing file. Bind the
 		// measured empty membership directly: there are no pages to plan or
 		// scan, EXISTS matches nothing, and the totalized anti leaf retains
 		// every outer row (including NULL and missing keys). An absent name was
@@ -479,9 +479,9 @@ func (p *plan) runFileJoinedBatched(
 	}
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
 		for i := range p.joins {
-			if _, ok := catalog.Collection(p.joins[i].collection); !ok {
+			if _, ok := catalog.Table(p.joins[i].collection); !ok {
 				return fmt.Errorf(
-					"query: join: collection %q is not in the database snapshot",
+					"query: join: table %q is not in the database snapshot",
 					p.joins[i].collection,
 				)
 			}
@@ -507,9 +507,9 @@ func (p *plan) runFileJoinedBatched(
 	}
 	if compiledPredicateAlwaysFalse(p.where) &&
 		p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
-		if _, ok := catalog.Collection(p.joins[0].collection); !ok {
+		if _, ok := catalog.Table(p.joins[0].collection); !ok {
 			return fmt.Errorf(
-				"query: join: collection %q is not in the database snapshot",
+				"query: join: table %q is not in the database snapshot",
 				p.joins[0].collection,
 			)
 		}
@@ -892,7 +892,7 @@ func (j *planJoin) drainFile(
 	return false, nil
 }
 
-// probeFile answers one outer row against a durable inner collection: it copies
+// probeFile answers one outer row against a durable inner table: it copies
 // the addressed document out of the page cache and evaluates the inner filter
 // against it.
 //
@@ -917,7 +917,7 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 		return false
 	}
 	if cell.kind != kindString {
-		return false // collection keys are strings; nothing else can name one
+		return false // table keys are strings; nothing else can name one
 	}
 	if b.bloom.active && !b.bloom.admits(hashJoinKey(cell.sval), pr) {
 		return false

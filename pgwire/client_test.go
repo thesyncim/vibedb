@@ -498,7 +498,7 @@ func testDatabase(t testing.TB, name string, docs []string) *sqldriver.Database 
 	return db
 }
 
-// newTestServer builds a server over the corpus in a collection named "users".
+// newTestServer builds a server over the corpus in a table named "users".
 func newTestServer(t *testing.T, opts Options) *Server {
 	t.Helper()
 	if opts.Auth == nil {

@@ -89,7 +89,7 @@ func BenchmarkBufferedCurrentRead(b *testing.B) {
 }
 
 func benchmarkBufferedCurrentPoint(
-	b *testing.B, collection *Collection, keys [][]byte,
+	b *testing.B, collection *Table, keys [][]byte,
 ) {
 	b.Helper()
 	dst := make([]byte, 0, 512)

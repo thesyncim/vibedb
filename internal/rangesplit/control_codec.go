@@ -23,7 +23,7 @@ const (
 	artifactControlHeaderBytes    = 224
 	artifactControlManifestBytes  = 376
 	MaxArtifactControlRecordBytes = artifactControlHeaderBytes +
-		autosplit.MaxSplitChildren*(artifactControlManifestBytes+replication.MaxCollectionBytes) + sha256.Size
+		autosplit.MaxSplitChildren*(artifactControlManifestBytes+replication.MaxTableBytes) + sha256.Size
 )
 
 var (
@@ -40,7 +40,7 @@ var (
 type SourceCaptureDescriptor struct {
 	PlanDigest      [sha256.Size]byte
 	PlacementDigest [sha256.Size]byte
-	Collection      string
+	Table           string
 	Base            ChildArtifactSourceCut
 	Head            ChildArtifactSourceCut
 	Coordinates     TailSourceCoordinates
@@ -66,7 +66,7 @@ func (c *SourceCapture) Descriptor() (SourceCaptureDescriptor, error) {
 	}
 	return SourceCaptureDescriptor{
 		PlanDigest: c.partitioner.digest, PlacementDigest: c.placement,
-		Collection: c.partitioner.collection, Base: c.base,
+		Table: c.partitioner.collection, Base: c.base,
 		Head: ChildArtifactSourceCut{
 			DataChainDigest: c.current.dataChainDigest, BaseDigest: c.base.BaseDigest,
 			EntryDigest: c.current.entryDigest, Applied: c.current.applied,
@@ -84,7 +84,7 @@ func (c *SourceCapture) Descriptor() (SourceCaptureDescriptor, error) {
 // immutable partition plan. It performs no I/O and grants no authority.
 func (p *Partitioner) ValidateSourceCaptureDescriptor(d SourceCaptureDescriptor) error {
 	if p == nil || !validSourceCaptureDescriptor(d) || d.PlanDigest != p.digest ||
-		d.PlacementDigest != p.program.Digest() || d.Collection != p.collection {
+		d.PlacementDigest != p.program.Digest() || d.Table != p.collection {
 		return ErrSplitControlRecord
 	}
 	return nil
@@ -98,7 +98,7 @@ func AppendSourceCaptureDescriptorWithWorkspace(dst []byte, d SourceCaptureDescr
 	if workspace == nil || !validSourceCaptureDescriptor(d) {
 		return dst, ErrSplitControlRecord
 	}
-	total := captureControlHeaderBytes + len(d.Collection) + sha256.Size
+	total := captureControlHeaderBytes + len(d.Table) + sha256.Size
 	start := len(dst)
 	dst = append(dst, make([]byte, total)...)
 	f := dst[start:]
@@ -120,24 +120,24 @@ func AppendSourceCaptureDescriptorWithWorkspace(dst []byte, d SourceCaptureDescr
 	for i, value := range values {
 		binary.LittleEndian.PutUint64(f[280+i*8:288+i*8], value)
 	}
-	binary.LittleEndian.PutUint32(f[352:356], uint32(len(d.Collection)))
-	copy(f[captureControlHeaderBytes:], d.Collection)
+	binary.LittleEndian.PutUint32(f[352:356], uint32(len(d.Table)))
+	copy(f[captureControlHeaderBytes:], d.Table)
 	appendControlDigest(f, captureControlDomain, workspace)
 	return dst, nil
 }
 
 func OpenSourceCaptureDescriptor(raw []byte) (SourceCaptureDescriptor, error) {
 	if !validControlEnvelope(raw, captureControlMagic, captureControlHeaderBytes,
-		captureControlHeaderBytes+sha256.Size, captureControlHeaderBytes+replication.MaxCollectionBytes+sha256.Size,
+		captureControlHeaderBytes+sha256.Size, captureControlHeaderBytes+replication.MaxTableBytes+sha256.Size,
 		captureControlDomain) || binary.LittleEndian.Uint32(raw[356:360]) != 0 {
 		return SourceCaptureDescriptor{}, ErrSplitControlRecord
 	}
 	collectionBytes := int(binary.LittleEndian.Uint32(raw[352:356]))
-	if collectionBytes == 0 || collectionBytes > replication.MaxCollectionBytes ||
+	if collectionBytes == 0 || collectionBytes > replication.MaxTableBytes ||
 		captureControlHeaderBytes+collectionBytes+sha256.Size != len(raw) {
 		return SourceCaptureDescriptor{}, ErrSplitControlRecord
 	}
-	d := SourceCaptureDescriptor{Collection: string(raw[captureControlHeaderBytes : len(raw)-sha256.Size])}
+	d := SourceCaptureDescriptor{Table: string(raw[captureControlHeaderBytes : len(raw)-sha256.Size])}
 	digests := []*[sha256.Size]byte{
 		&d.PlanDigest, &d.PlacementDigest,
 		&d.Base.DataChainDigest, &d.Base.BaseDigest, &d.Base.EntryDigest,
@@ -327,7 +327,7 @@ func OpenTailCursor(raw []byte) (TailCursor, error) {
 
 func validSourceCaptureDescriptor(d SourceCaptureDescriptor) bool {
 	return d.PlanDigest != ([sha256.Size]byte{}) && d.PlacementDigest != ([sha256.Size]byte{}) &&
-		d.Collection != "" && len(d.Collection) <= replication.MaxCollectionBytes && utf8.ValidString(d.Collection) &&
+		d.Table != "" && len(d.Table) <= replication.MaxTableBytes && utf8.ValidString(d.Table) &&
 		validControlCut(d.Base) && validControlCut(d.Head) && d.Head.Applied >= d.Base.Applied &&
 		d.Head.Term >= d.Base.Term && d.Head.BaseDigest == d.Base.BaseDigest &&
 		d.Coordinates.OwnershipEpoch != 0 && d.Coordinates.RoutingVersion != 0 &&
@@ -376,7 +376,7 @@ func validChildArtifactSetControl(set ChildArtifactSet) bool {
 			m.Source.EntryDigest != p.SourceEntry || m.Source.Applied != p.SourceApplied ||
 			m.Source.Term != p.SourceTerm || m.Source.RouteGeneration != p.RouteGeneration ||
 			m.TargetRoutingVersion == 0 || !m.Descriptor.Range.Valid() || m.Descriptor.Shard == "" ||
-			len(m.Descriptor.Shard) > replication.MaxCollectionBytes || !utf8.ValidString(string(m.Descriptor.Shard)) ||
+			len(m.Descriptor.Shard) > replication.MaxTableBytes || !utf8.ValidString(string(m.Descriptor.Shard)) ||
 			m.Descriptor.AllocationGeneration == 0 || m.Descriptor.OwnershipEpoch == 0 || m.Descriptor.LeaderCount == 0 ||
 			m.TargetChunkBytes < MinChildArtifactChunkBytes || m.TargetChunkBytes > MaxChildArtifactChunkBytes ||
 			m.EncodedBytes == 0 || m.HeaderDigest == ([sha256.Size]byte{}) ||

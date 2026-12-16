@@ -4,6 +4,7 @@
 
 ## Try VibeDB
 
+- [Query a table in memory](../README.md#try-it-in-memory) or [read a nested JSON field](../examples/embedded/main.go).
 - [Persist a SQL counter across restarts](getting-started.md) with Go.
 - [Create a table on a local cluster](operations/local-cluster.md) with `psql`.
 - [Choose an API](api/README.md) if you already have a workload in mind.
@@ -12,9 +13,9 @@
 
 | Task | Guides |
 | --- | --- |
-| Model a record | [Keys and JSON](data-model.md) · [Collections and indexes](api/native.md) |
+| Design a table | [Columns, indexes and JSON](data-model.md) · [Keyed documents](api/native.md) |
 | Find records | [Typed queries](api/query.md) · [Text search](api/search.md) · [Corpus and graph](api/corpus.md) |
-| Use SQL | [Go driver](api/sql.md) · [PostgreSQL clients](api/pgwire.md) · [SQL reference](reference/sql.md) · [Porting checks](compatibility/sql-workload.md) |
+| Use SQL | [Go sessions](api/sql.md) · [PostgreSQL clients](api/pgwire.md) · [SQL reference](reference/sql.md) · [Porting checks](compatibility/sql-workload.md) |
 | Handle failures | [Transaction retries](transactions.md) · [Durability](durability.md) · [Distributed write retries](design/exactly-once-writes.md) |
 
 ## Run a database

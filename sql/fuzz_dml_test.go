@@ -184,7 +184,7 @@ func checkAnyStatement(t *testing.T, s *Statement) {
 	if s.Table() == "" && s.Kind != KindDropIndex && s.Kind != KindAnalyze &&
 		!(s.Kind == KindSelect && s.Select != nil && s.Select.Set != nil) &&
 		!isSourceIndependentSelect(t, s) {
-		t.Fatal("an accepted statement names no collection")
+		t.Fatal("an accepted statement names no table")
 	}
 	switch s.Kind {
 	case KindSelect:
@@ -513,13 +513,13 @@ func checkDelete(t *testing.T, s *DeleteStmt) {
 }
 
 // checkFilter asserts that a DML statement's synthetic SELECT is the shape the
-// lowering expects: exactly one COUNT(*) column over exactly one collection.
+// lowering expects: exactly one COUNT(*) column over exactly one table.
 // Anything else would make the filter extract a column nothing reads, or bind a
 // path to a range variable that does not exist.
 func checkFilter(t *testing.T, s *SelectStmt) int {
 	t.Helper()
 	if len(s.From) != 1 {
-		t.Fatalf("a DML filter reads %d collections, want 1", len(s.From))
+		t.Fatalf("a DML filter reads %d tables, want 1", len(s.From))
 	}
 	if len(s.Columns) != 1 || s.Columns[0].Agg != AggCount || s.Columns[0].Path != nil {
 		t.Fatal("a DML filter does not project the synthetic COUNT(*)")

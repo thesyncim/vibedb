@@ -548,17 +548,17 @@ type Runtime struct {
 	memory                 *nodemem.Ledger
 	memoryBaseGrant        int64
 	proposalMemoryReserved int64
-	wal             *raftstore.Store
-	stable          runtimeStableStore
-	database        *sqldriver.Database
-	apply           *sqldriver.ReplicatedApply
-	node            *raftmodel.Node
-	identity        RuntimeIdentity
-	walGeneration   *walGenerationDriver
-	nodeCheckpoint  *nodeCheckpointDriver
-	schemaWALResume *WALGenerationDriverOptions
-	pipelined       *pipelinedRuntime
-	nodePersistence *NodeRuntimePersistence
+	wal                    *raftstore.Store
+	stable                 runtimeStableStore
+	database               *sqldriver.Database
+	apply                  *sqldriver.ReplicatedApply
+	node                   *raftmodel.Node
+	identity               RuntimeIdentity
+	walGeneration          *walGenerationDriver
+	nodeCheckpoint         *nodeCheckpointDriver
+	schemaWALResume        *WALGenerationDriverOptions
+	pipelined              *pipelinedRuntime
+	nodePersistence        *NodeRuntimePersistence
 
 	proposalBatchEntries   int
 	proposalBatchBytes     int64
@@ -1452,7 +1452,7 @@ func durablePromotion(entry *pb.Entry) (uint64, [MembershipTransitionDigestBytes
 
 // SnapshotState returns the complete coherent durable state paired with a
 // short-lived read snapshot. It is control-plane evidence for certified
-// learner installation; callers do not receive collection handles or serving
+// learner installation; callers do not receive table handles or serving
 // authority.
 func (runtime *Runtime) SnapshotState() (replicatedstate.State, error) {
 	if err := runtime.checkApplyReadable(); err != nil {
@@ -1470,7 +1470,7 @@ func (runtime *Runtime) SnapshotState() (replicatedstate.State, error) {
 }
 
 // SnapshotAuthorizationFence returns the fixed-width durable publication
-// metadata needed by serving authorization without acquiring a collection
+// metadata needed by serving authorization without acquiring a table
 // snapshot or scanning the hidden state image. Pending result settlement stays
 // a hard fence: a published apply cannot authorize a new serving generation
 // until its original result has been settled.
@@ -1482,7 +1482,7 @@ func (runtime *Runtime) SnapshotAuthorizationFence() (replicatedstate.SnapshotFe
 }
 
 // PublishedLogicalEpochs returns the applied command epochs. It does not
-// acquire a collection snapshot and does not wait for result settlement.
+// acquire a table snapshot and does not wait for result settlement.
 func (runtime *Runtime) PublishedLogicalEpochs() (policy, protection, ownership, schema, routing, generation uint64, ok bool) {
 	if runtime == nil || runtime.apply == nil {
 		return 0, 0, 0, 0, 0, 0, false

@@ -106,7 +106,7 @@ func transactionControlFound(
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
+	raw, found, err := fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func seedRelationDocument(t testing.TB, fixture relationBundleFixture, index, se
 	if _, err := fixture.machine.ApplyNormal(normalMeta(index), seed); err != nil {
 		t.Fatal(err)
 	}
-	raw, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	raw, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found {
 		t.Fatalf("seeded %q found=%v err=%v", key, found, err)
 	}
@@ -387,14 +387,14 @@ func TestTransactionCheckKindsHoldIntentsAndChangeNoRow(t *testing.T) {
 			for _, key := range [][]byte{fixture.present, fixture.absent, fixture.written} {
 				assertKeyIntentHeld(t, fixture.machine, key, false)
 			}
-			raw, found, err := fixture.base.Collection.AppendRaw(nil, fixture.present)
+			raw, found, err := fixture.base.Table.AppendRaw(nil, fixture.present)
 			if err != nil || !found || string(raw) != string(fixture.presentRaw) {
 				t.Fatalf("checked row changed: %q found=%v err=%v", raw, found, err)
 			}
-			if _, found, err = fixture.base.Collection.AppendRaw(nil, fixture.absent); err != nil || found {
+			if _, found, err = fixture.base.Table.AppendRaw(nil, fixture.absent); err != nil || found {
 				t.Fatalf("absence-checked row found=%v err=%v", found, err)
 			}
-			if _, found, err = fixture.base.Collection.AppendRaw(nil, fixture.written); err != nil || found != commit {
+			if _, found, err = fixture.base.Table.AppendRaw(nil, fixture.written); err != nil || found != commit {
 				t.Fatalf("written row found=%v err=%v", found, err)
 			}
 		})
@@ -517,7 +517,7 @@ func TestCheckKindsOnGlobalIndexRelation(t *testing.T) {
 	if code := bundleCompletionResult(t, fixture.machine, seed); code != ResultApplied {
 		t.Fatalf("seed global row result=%d", code)
 	}
-	raw, found, err := fixture.global.Collection.AppendRaw(nil, key)
+	raw, found, err := fixture.global.Table.AppendRaw(nil, key)
 	if err != nil || !found {
 		t.Fatalf("seeded global row found=%v err=%v", found, err)
 	}

@@ -19,7 +19,7 @@ var fileStoreCapacityOps = struct {
 
 // PhysicalCapacityBytes returns the immutable main-file ceiling. Zero denotes
 // elastic allocation.
-func (c *Collection) PhysicalCapacityBytes() uint64 {
+func (c *Table) PhysicalCapacityBytes() uint64 {
 	if c == nil {
 		return 0
 	}
@@ -27,8 +27,8 @@ func (c *Collection) PhysicalCapacityBytes() uint64 {
 }
 
 // PhysicalHighWaterBytes returns the prefix whose complete physical allocation
-// has been strictly proved and synced. It is zero for elastic collections.
-func (c *Collection) PhysicalHighWaterBytes() uint64 {
+// has been strictly proved and synced. It is zero for elastic tables.
+func (c *Table) PhysicalHighWaterBytes() uint64 {
 	if c == nil {
 		return 0
 	}
@@ -38,15 +38,15 @@ func (c *Collection) PhysicalHighWaterBytes() uint64 {
 }
 
 // EnsurePhysicalAllocation strictly allocates and syncs the complete prefix
-// through highWater before publishing it as the collection's current physical
+// through highWater before publishing it as the table's current physical
 // certificate. The operation is monotone and writer-serialized. It never
 // changes logical Store state; a failed allocation or sync leaves the previous
 // certificate intact even when the filesystem already grew EOF. Callers must
-// not change file allocation through another descriptor while the collection
+// not change file allocation through another descriptor while the table
 // is open.
-func (c *Collection) EnsurePhysicalAllocation(highWater uint64) error {
+func (c *Table) EnsurePhysicalAllocation(highWater uint64) error {
 	if c == nil {
-		return fmt.Errorf("%w: nil collection", ErrPhysicalCapacity)
+		return fmt.Errorf("%w: nil table", ErrPhysicalCapacity)
 	}
 	if err := c.rejectCheckpointGroupOwner(); err != nil {
 		return err
@@ -62,14 +62,14 @@ func (c *Collection) EnsurePhysicalAllocation(highWater uint64) error {
 	return c.ensurePhysicalAllocationLocked(highWater)
 }
 
-func (c *Collection) ensurePhysicalAllocationLocked(highWater uint64) error {
+func (c *Table) ensurePhysicalAllocationLocked(highWater uint64) error {
 	if failure := c.PersistenceError(); failure != nil {
 		return failure
 	}
 	ceiling := c.options.PhysicalCapacityBytes
 	if ceiling == 0 {
 		return fmt.Errorf(
-			"%w: collection uses elastic allocation", ErrPhysicalCapacity,
+			"%w: table uses elastic allocation", ErrPhysicalCapacity,
 		)
 	}
 	pageSize := uint64(c.options.PageSize)

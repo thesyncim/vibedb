@@ -8,7 +8,7 @@ import (
 
 func TestRelationImageCertificateBindsCardinalityAndCanonicalRoots(t *testing.T) {
 	fixture := newMachineFixture(t)
-	specs := []RelationCollection{{
+	specs := []RelationTable{{
 		Relation: 1, Kind: RelationJSON, Name: "docs", Target: fixture.user,
 	}}
 	first, err := CertifyRelationImages(fixture.binding, specs)
@@ -21,7 +21,7 @@ func TestRelationImageCertificateBindsCardinalityAndCanonicalRoots(t *testing.T)
 		first.CardinalityRoot == ([32]byte{}) || first.Witness == ([32]byte{}) {
 		t.Fatalf("empty image certificate = %+v", first)
 	}
-	if err = fixture.user.Collection.Update(func(write *durable.WriteBatch) error {
+	if err = fixture.user.Table.Update(func(write *durable.WriteBatch) error {
 		return write.Put([]byte("k"), []byte(`{"id":"k"}`))
 	}); err != nil {
 		t.Fatal(err)

@@ -93,8 +93,8 @@ func openSourceExportTestSnapshot(t *testing.T, rowCount int) (*replicatedstate.
 		_ = sysFile.Close()
 		_ = userFile.Close()
 	})
-	colLimits := func(col *durable.Collection) replicatedstate.CollectionLimits {
-		return replicatedstate.CollectionLimits{
+	colLimits := func(col *durable.Table) replicatedstate.TableLimits {
+		return replicatedstate.TableLimits{
 			MaxDocumentBytes:     col.MaxDocumentBytes(),
 			MaxKeyBytes:          col.MaxKeyBytes(),
 			MaxBatchBytes:        col.MaxBatchBytes(),
@@ -104,15 +104,15 @@ func openSourceExportTestSnapshot(t *testing.T, rowCount int) (*replicatedstate.
 	machine, err := replicatedstate.Open(
 		binding,
 		bootstrap,
-		replicatedstate.CollectionTarget{
-			Collection: sysCol,
+		replicatedstate.TableTarget{
+			Table:      sysCol,
 			Limits:     colLimits(sysCol),
 			Validation: replicatedstate.ValidationOpaqueBinary,
 		},
-		replicatedstate.UserCollection{
+		replicatedstate.UserTable{
 			Name: "docs",
-			Target: replicatedstate.CollectionTarget{
-				Collection:       userCol,
+			Target: replicatedstate.TableTarget{
+				Table:            userCol,
 				Limits:           colLimits(userCol),
 				Validation:       replicatedstate.ValidationDeterministicMutation,
 				ValidationDigest: [32]byte{1, 3, 3, 7},
@@ -124,9 +124,9 @@ func openSourceExportTestSnapshot(t *testing.T, rowCount int) (*replicatedstate.
 			MaxSessions: 4,
 			RetryWindow: 4,
 			TxnLimits: durable.TxnLimits{
-				MaxCollections: 4,
-				MaxDocuments:   replicatedstate.MaxDistinctMutations + 16,
-				MaxBytes:       64 << 20,
+				MaxTables:    4,
+				MaxDocuments: replicatedstate.MaxDistinctMutations + 16,
+				MaxBytes:     64 << 20,
 			},
 		},
 	)
@@ -307,14 +307,14 @@ func TestExportLinearizableGroupCutLZ4CompressionDeterminismAndRestoreParity(t *
 
 	// Compare decoded rows from uncompressed baseline vs staged LZ4 backup artifact.
 	type kvRow struct {
-		col   replicatedstate.SnapshotArtifactCollection
+		col   replicatedstate.SnapshotArtifactTable
 		key   []byte
 		value []byte
 	}
 	collectRows := func(r io.Reader) []kvRow {
 		var rows []kvRow
 		if _, vErr := replicatedstate.VerifySnapshotArtifact(r, replicatedstate.SnapshotArtifactCallbacks{
-			Row: func(col replicatedstate.SnapshotArtifactCollection, key, value []byte) error {
+			Row: func(col replicatedstate.SnapshotArtifactTable, key, value []byte) error {
 				rows = append(rows, kvRow{col: col, key: bytes.Clone(key), value: bytes.Clone(value)})
 				return nil
 			},

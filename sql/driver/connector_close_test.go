@@ -78,7 +78,7 @@ func TestConnectorTerminalCloseReleasesOwnedHandlesAfterFenceFailure(t *testing.
 	}
 }
 
-func TestConnectorTerminalCloseContinuesAfterCollectionCloseFailure(t *testing.T) {
+func TestConnectorTerminalCloseContinuesAfterTableCloseFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	db, connector := openConnectorDB(t, path)
 	if _, err := db.Exec(`CREATE TABLE docs (PRIMARY KEY (id))`); err != nil {
@@ -94,14 +94,14 @@ func TestConnectorTerminalCloseContinuesAfterCollectionCloseFailure(t *testing.T
 	database.mu.Lock()
 	tableFile := database.tables["docs"].file
 	lockFile := database.lockFile
-	collectionFailure := errors.New("injected terminal collection close failure")
-	database.closeCollection = func(collection *durable.Collection) error {
+	collectionFailure := errors.New("injected terminal table close failure")
+	database.closeTable = func(collection *durable.Table) error {
 		return errors.Join(collection.Close(), collectionFailure)
 	}
 	database.mu.Unlock()
 
 	if err := db.Close(); !errors.Is(err, collectionFailure) {
-		t.Fatalf("DB.Close = %v, want injected collection close failure", err)
+		t.Fatalf("DB.Close = %v, want injected table close failure", err)
 	}
 	if connector.db != nil {
 		t.Fatal("terminal connector retained its failed-close database")
@@ -117,10 +117,10 @@ func TestConnectorTerminalCloseContinuesAfterCollectionCloseFailure(t *testing.T
 		t.Fatal("terminal database retained a table handle after close failure")
 	}
 	if _, err := tableFile.Stat(); err == nil {
-		t.Fatal("collection close failure stranded the table descriptor")
+		t.Fatal("table close failure stranded the table descriptor")
 	}
 	if _, err := lockFile.Stat(); err == nil {
-		t.Fatal("collection close failure stranded the catalog lock descriptor")
+		t.Fatal("table close failure stranded the catalog lock descriptor")
 	}
 
 	reopened, err := stdsql.Open("vibedb", path)

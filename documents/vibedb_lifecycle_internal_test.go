@@ -20,13 +20,13 @@ func TestFacadeDatabaseCloseRetriesUntilDurableOwnerCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := db.Collection("users")
+	users := db.Table("users")
 	if _, err := users.Put("1", []byte(`{"name":"Ada"}`)); err != nil {
 		t.Fatal(err)
 	}
-	engine, ok := db.disk.Collection("users")
+	engine, ok := db.disk.Table("users")
 	if !ok {
-		t.Fatal("resolved durable collection is absent")
+		t.Fatal("resolved durable table is absent")
 	}
 	snapshot, err := engine.Snapshot()
 	if err != nil {
@@ -64,7 +64,7 @@ func TestLazyReopenResolutionNeverTurnsConcurrentDatabaseCloseIntoAbsence(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := seed.Collection("users").Put("1", []byte(`{"name":"Ada"}`)); err != nil {
+	if _, err := seed.Table("users").Put("1", []byte(`{"name":"Ada"}`)); err != nil {
 		_ = seed.Close()
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestLazyReopenResolutionNeverTurnsConcurrentDatabaseCloseIntoAbsence(t *tes
 		if err != nil {
 			t.Fatalf("iteration %d Open: %v", iteration, err)
 		}
-		lazy := db.Collection("users")
+		lazy := db.Table("users")
 		start := make(chan struct{})
 		resolved := make(chan backendRaceResult, 1)
 		closed := make(chan error, 1)
@@ -101,7 +101,7 @@ func TestLazyReopenResolutionNeverTurnsConcurrentDatabaseCloseIntoAbsence(t *tes
 		}
 		if !result.memoryPresent && !result.diskPresent &&
 			!errors.Is(result.err, ErrClosed) {
-			t.Fatalf("iteration %d resolved existing collection as absence during Close", iteration)
+			t.Fatalf("iteration %d resolved existing table as absence during Close", iteration)
 		}
 	}
 }
@@ -139,7 +139,7 @@ func TestStandaloneBackendNeverTurnsConcurrentCloseIntoAbsence(t *testing.T) {
 		closeErr := <-closed
 		fileErr := file.Close()
 		if closeErr != nil || fileErr != nil {
-			t.Fatalf("iteration %d Close = collection %v, file %v",
+			t.Fatalf("iteration %d Close = table %v, file %v",
 				iteration, closeErr, fileErr)
 		}
 		if !result.memoryPresent && !result.diskPresent &&

@@ -22,7 +22,7 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 	sourceID, targetID := [32]byte{0x41}, [32]byte{0x51}
 	sourceName, targetName := hex.EncodeToString(sourceID[:])+".vjc", hex.EncodeToString(targetID[:])+".vjc"
 	var files []*os.File
-	create := func(directory, path, name string) durable.NamedCollection {
+	create := func(directory, path, name string) durable.NamedTable {
 		t.Helper()
 		file, err := os.OpenFile(filepath.Join(directory, path), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
@@ -34,9 +34,9 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = collection.Close(); _ = file.Close() })
-		return durable.NamedCollection{Name: name, Collection: collection}
+		return durable.NamedTable{Name: name, Table: collection}
 	}
-	source := []durable.NamedCollection{create(dir, "system.vjc", "system"), create(dir, sourceName, "user")}
+	source := []durable.NamedTable{create(dir, "system.vjc", "system"), create(dir, sourceName, "user")}
 	fresh := create(targetDir, targetName, "user")
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
@@ -48,11 +48,11 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer group.Close()
-	put := func(applied uint64, members []durable.NamedCollection, key string) {
+	put := func(applied uint64, members []durable.NamedTable, key string) {
 		t.Helper()
-		if err := group.Update(applied, members, durable.TxnLimits{MaxCollections: 2, MaxDocuments: 4, MaxBytes: 1 << 20}, func(batch *durable.DatabaseBatch) error {
+		if err := group.Update(applied, members, durable.TxnLimits{MaxTables: 2, MaxDocuments: 4, MaxBytes: 1 << 20}, func(batch *durable.DatabaseBatch) error {
 			for _, member := range members {
-				write, err := batch.Collection(member.Name)
+				write, err := batch.Table(member.Name)
 				if err != nil {
 					return err
 				}
@@ -67,7 +67,7 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 	}
 	put(1, source, "before")
 	authorization, command := sha256.Sum256([]byte("prepared schema")), sha256.Sum256([]byte("committed schema"))
-	witness, err := group.PrepareMembershipTransition([]durable.NamedCollection{source[0], fresh}, authorization)
+	witness, err := group.PrepareMembershipTransition([]durable.NamedTable{source[0], fresh}, authorization)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 		t.Fatal(err)
 	}
 	for _, member := range append(source, fresh) {
-		if err := member.Collection.Close(); err != nil {
+		if err := member.Table.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -102,16 +102,16 @@ func TestSchemaNamespacePromotesRealFinalizedCheckpointMembership(t *testing.T) 
 	if err := durable.ValidateSelectedCheckpointMembershipTransition(dir, witness, authorization, 2, command); err == nil {
 		t.Fatal("namespace move alone authorized source drain")
 	}
-	requests := make([]durable.TransactionCollectionOpen, 2)
+	requests := make([]durable.TransactionTableOpen, 2)
 	for i, name := range []string{"system.vjc", targetName} {
 		file, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer file.Close()
-		requests[i] = durable.TransactionCollectionOpen{File: file, Options: durable.Options{}}
+		requests[i] = durable.TransactionTableOpen{File: file, Options: durable.Options{}}
 	}
-	collections, recoveredLog, recovered, err := durable.OpenCollectionsWithCheckpointMembershipTransition(
+	collections, recoveredLog, recovered, err := durable.OpenTablesWithCheckpointMembershipTransition(
 		dir, durable.TxnLogOptions{}, requests, []string{"system", "user"}, witness, authorization, durable.CheckpointGroupOptions{})
 	if err != nil {
 		t.Fatal(err)

@@ -13,18 +13,18 @@ import (
 )
 
 // newMinimumProfileHomeLedgerMachine opens a request-ledger machine whose
-// hidden collection has exactly RequiredSystemCollectionLimits for its retry
+// hidden table has exactly RequiredSystemTableLimits for its retry
 // window with the request ledger, the tightest profile an owner may
 // configure.
 func newMinimumProfileHomeLedgerMachine(t *testing.T) *homeLedgerMachine {
 	t.Helper()
 	const retryWindow = uint16(8)
-	required, ok := RequiredSystemCollectionLimits(retryWindow, true)
+	required, ok := RequiredSystemTableLimits(retryWindow, true)
 	if !ok {
 		t.Fatal("no required system profile")
 	}
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) *durable.Collection {
+	openTable := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -37,7 +37,7 @@ func newMinimumProfileHomeLedgerMachine(t *testing.T) *homeLedgerMachine {
 		t.Cleanup(func() { _ = collection.Close() })
 		return collection
 	}
-	system := systemTargetOf(openCollection("system", durable.Options{
+	system := systemTargetOf(openTable("system", durable.Options{
 		OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes, MaxDocumentBytes: required.MaxDocumentBytes,
 		MaxBatchDocuments: required.MaxDistinctMutations,
 		MaxBatchBytes:     required.MaxBatchBytes, ResidentBytes: 192 << 20,
@@ -46,18 +46,18 @@ func newMinimumProfileHomeLedgerMachine(t *testing.T) *homeLedgerMachine {
 		system.Limits.MaxBatchBytes != required.MaxBatchBytes {
 		t.Fatalf("system limits %+v, required %+v", system.Limits, required)
 	}
-	user := targetOf(openCollection("user", durable.Options{}))
+	user := targetOf(openTable("user", durable.Options{}))
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
 	binding, bootstrap := testBinding(), testBootstrap()
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, Options{
+	machine, err := Open(binding, bootstrap, system, UserTable{Name: "docs", Target: user}, log, Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 2,
-			MaxDocuments:   max(user.Limits.MaxDistinctMutations+4, system.Limits.MaxDistinctMutations),
-			MaxBytes:       1 << 30,
+			MaxTables:    2,
+			MaxDocuments: max(user.Limits.MaxDistinctMutations+4, system.Limits.MaxDistinctMutations),
+			MaxBytes:     1 << 30,
 		},
 		MaxSessions: 128, RetryWindow: retryWindow,
 		RequestLedgerCapacityBytes: 64 << 20, RequestLedgerCleanupReserveBytes: 1 << 20,
@@ -78,8 +78,8 @@ func newMinimumProfileHomeLedgerMachine(t *testing.T) *homeLedgerMachine {
 // TestFusedTerminalReclaimFitsTheMinimumLedgerProfile releases, with the
 // fused PrepareReleaseComplete, a pin whose holder session has a full retry
 // ring whose slots each reference a distinct historical fence: the largest
-// holder reclaim there is. On a hidden collection sized exactly to
-// RequiredSystemCollectionLimits the one entry applies, deletes the session
+// holder reclaim there is. On a hidden table sized exactly to
+// RequiredSystemTableLimits the one entry applies, deletes the session
 // whole and leaves no fence reference.
 func TestFusedTerminalReclaimFitsTheMinimumLedgerProfile(t *testing.T) {
 	m := newMinimumProfileHomeLedgerMachine(t)
@@ -116,7 +116,7 @@ func TestFusedTerminalReclaimFitsTheMinimumLedgerProfile(t *testing.T) {
 		}
 	}
 	holder := SessionKey(replication.CommandAuthorityExecutionSession, []byte("pin-controller"), homeLedgerPinNode)
-	view, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Collection}, SessionStorageKey(holder), nil)
+	view, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Table}, SessionStorageKey(holder), nil)
 	if err != nil || !found || view.PhysicalSlotCount != window {
 		t.Fatalf("holder ring: found=%t slots=%d err=%v, want a full ring of %d", found, view.PhysicalSlotCount, err, window)
 	}
@@ -132,7 +132,7 @@ func TestFusedTerminalReclaimFitsTheMinimumLedgerProfile(t *testing.T) {
 	if completion := m.completion(fused); completion.ResultCode != ResultApplied {
 		t.Fatalf("fused terminal at the minimum profile %+v", completion)
 	}
-	if _, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Collection}, SessionStorageKey(holder), nil); err != nil || found {
+	if _, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Table}, SessionStorageKey(holder), nil); err != nil || found {
 		t.Fatalf("the released pin's holder session survived: found=%t err=%v", found, err)
 	}
 	if machine.state.HistoricalFenceCount != 0 || machine.state.HistoricalFenceSlots != 0 {

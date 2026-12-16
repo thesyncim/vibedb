@@ -243,7 +243,7 @@ func testTerminalSessionCommandRetriesWithoutStrandingEpoch(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.system.Collection.Update(func(batch *durable.WriteBatch) error {
+	if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 		if err := batch.Put(sessionKey[:], header); err != nil {
 			return err
 		}
@@ -280,7 +280,7 @@ func testTerminalSessionCommandRetriesWithoutStrandingEpoch(
 
 	machine, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -317,7 +317,7 @@ func testTerminalSessionCommandRetriesWithoutStrandingEpoch(
 
 	machine, err = Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -343,7 +343,7 @@ func testTerminalSessionCommandRetriesWithoutStrandingEpoch(
 
 	machine, err = Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -563,7 +563,7 @@ func TestSessionOpenAllocatesOrderedTokensAndRetainsExactCompletion(t *testing.T
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen ordered session tokens: %v", err)
@@ -598,9 +598,9 @@ func TestSessionOpenStaleFenceIsNeverStored(t *testing.T) {
 		t.Fatalf("stale open lookup = %v, want ErrCompletionNotFound", err)
 	}
 	if fixture.machine.state.SessionCount != 0 || fixture.machine.state.SessionSlotCount != 0 ||
-		fixture.machine.state.SessionEpochHighWater != 0 || fixture.system.Collection.Len() != 1 {
+		fixture.machine.state.SessionEpochHighWater != 0 || fixture.system.Table.Len() != 1 {
 		t.Fatalf("stale open persisted state: %+v rows=%d",
-			fixture.machine.state, fixture.system.Collection.Len())
+			fixture.machine.state, fixture.system.Table.Len())
 	}
 }
 
@@ -632,9 +632,9 @@ func TestSessionOpenRequiresReleaseAndReplayCreatesEmptyFreshSession(t *testing.
 	applySessionReleaseCommand(t, fixture.machine, 5, sessionOpenFor(prototype))
 	if fixture.machine.state.SessionEpochHighWater != 5 || oldEpoch != 2 ||
 		fixture.machine.state.SessionCount != 1 || fixture.machine.state.SessionSlotCount != 1 ||
-		fixture.user.Collection.Len() != 0 {
+		fixture.user.Table.Len() != 0 {
 		t.Fatalf("replayed open image = %+v user rows=%d",
-			fixture.machine.state, fixture.user.Collection.Len())
+			fixture.machine.state, fixture.user.Table.Len())
 	}
 	if _, err := fixture.machine.LookupCompletion(retirementBytes); !errors.Is(err, ErrRetryRetired) {
 		t.Fatalf("old retirement after fresh open = %v, want ErrRetryRetired", err)
@@ -642,7 +642,7 @@ func TestSessionOpenRequiresReleaseAndReplayCreatesEmptyFreshSession(t *testing.
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen fresh empty session: %v", err)

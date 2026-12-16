@@ -8,16 +8,16 @@ import (
 // ErrBatchTooLarge reports a batch whose mutations do not fit the reservation
 // Options.MaxBatchDocuments sized. Nothing was published; the caller may retry
 // with fewer mutations.
-var ErrBatchTooLarge = errors.New("vibedb: collection write batch exceeds configured bound")
+var ErrBatchTooLarge = errors.New("vibedb: table write batch exceeds configured bound")
 
 // ErrBatchClosed reports use of a WriteBatch after the Update that owns it
 // returned, or use of a shallow copy that is not the callback's exact handle.
-var ErrBatchClosed = errors.New("vibedb: collection write batch is no longer active")
+var ErrBatchClosed = errors.New("vibedb: table write batch is no longer active")
 
 // writeBatchWorkspace contains the pooled, private staging storage for a
 // WriteBatch handle.
 type writeBatchWorkspace struct {
-	collection *Collection
+	collection *Table
 	entries    []writeBatchEntry
 	position   map[string]int
 	keys       []byte
@@ -30,7 +30,7 @@ type writeBatchWorkspace struct {
 
 // WriteBatch is the callback-scoped handle for the mutations one Update applies
 // as one logical atomic publication. Its private workspace may be reused by the
-// Collection, but this public handle is never reused. Most batches need one
+// Table, but this public handle is never reused. Most batches need one
 // generation. When the final rows cannot fit the current leaf topology, Update
 // may first publish a content-equivalent topology generation and publish the
 // logical batch in the following generation.
@@ -43,10 +43,10 @@ type writeBatchWorkspace struct {
 // Deduplication also makes last-write-wins semantics explicit before routing:
 // deleting a key and then putting it back in one batch publishes the final
 // document without staging an intermediate primary mutation. Physical row
-// coordinates are not part of the collection contract.
+// coordinates are not part of the table contract.
 //
-// JSON syntax is validated when Update applies a JSON collection's batch, not
-// when Put records it. Opaque collections do no syntax validation. The private
+// JSON syntax is validated when Update applies a JSON table's batch, not
+// when Put records it. Opaque tables do no syntax validation. The private
 // workspace records this exact handle as owner, so a shallow copy cannot mutate
 // the active callback's batch.
 type WriteBatch struct {
@@ -105,7 +105,7 @@ func newPrivateWriteBatchHandle(workspace *writeBatchWorkspace) *WriteBatch {
 	return batch
 }
 
-func newOwnedWriteBatch(collection *Collection, maxDocuments int) *WriteBatch {
+func newOwnedWriteBatch(collection *Table, maxDocuments int) *WriteBatch {
 	workspace := &writeBatchWorkspace{collection: collection}
 	workspace.ensurePositionCapacity(maxDocuments)
 	return newWriteBatchHandle(workspace)
@@ -121,7 +121,7 @@ func (b *WriteBatch) Len() int {
 
 // Put records key with src. It reports ErrKeyTooLarge, ErrDocumentTooLarge, or
 // ErrBatchTooLarge immediately; malformed JSON is reported by Update for JSON
-// collections. Opaque collections retain src byte-for-byte.
+// tables. Opaque tables retain src byte-for-byte.
 //
 // key is borrowed for the duration of the call and not retained after it
 // returns: the batch copies it into its own arena. The caller may reuse or
@@ -139,7 +139,7 @@ func (b *WriteBatch) Put(key []byte, src []byte) error {
 	return b.record(key, src, false)
 }
 
-// Delete records the removal of key. Removing a key the collection does not
+// Delete records the removal of key. Removing a key the table does not
 // hold is not an error and publishes nothing for it. key is borrowed for the
 // call only; the batch copies it into its own arena.
 func (b *WriteBatch) Delete(key []byte) error {
@@ -278,7 +278,7 @@ func (b *WriteBatch) replaceValue(at int, src []byte) {
 // journal record synced once, and every logical leaf change published in one
 // generation (see updatePrimaryBatch); the batch is carried only by the
 // buffered-visible and sync-journal lanes.
-func (c *Collection) Update(fn func(*WriteBatch) error) (err error) {
+func (c *Table) Update(fn func(*WriteBatch) error) (err error) {
 	if c == nil {
 		return ErrClosed
 	}
@@ -286,17 +286,17 @@ func (c *Collection) Update(fn func(*WriteBatch) error) (err error) {
 		return err
 	}
 	if fn == nil {
-		return errors.New("vibedb: collection Update requires a function")
+		return errors.New("vibedb: table Update requires a function")
 	}
-	// Every collection is an ordered primary graph, so a batch is always applied
+	// Every table is an ordered primary graph, so a batch is always applied
 	// as one routed transaction over the graph (see updatePrimaryBatch).
 	return c.updatePrimaryBatch(fn)
 }
 
 // fileWriteBatch borrows the reusable private workspace, resets it for a fresh
 // Update, and returns a new small public owner wrapper. The dedup map and byte
-// arenas remain pooled on the Collection.
-func (c *Collection) fileWriteBatch() *WriteBatch {
+// arenas remain pooled on the Table.
+func (c *Table) fileWriteBatch() *WriteBatch {
 	if c.batch == nil {
 		c.batch = &writeBatchWorkspace{collection: c}
 		c.batch.ensurePositionCapacity(c.options.MaxBatchDocuments)
@@ -308,7 +308,7 @@ func (c *Collection) fileWriteBatch() *WriteBatch {
 
 // filePrivateWriteBatch borrows one stable internal handle. This is reserved
 // for package-owned callbacks such as recovery; no caller can retain it.
-func (c *Collection) filePrivateWriteBatch() *WriteBatch {
+func (c *Table) filePrivateWriteBatch() *WriteBatch {
 	if c.batch == nil {
 		c.batch = &writeBatchWorkspace{collection: c}
 		c.batch.ensurePositionCapacity(c.options.MaxBatchDocuments)
@@ -318,7 +318,7 @@ func (c *Collection) filePrivateWriteBatch() *WriteBatch {
 	return newPrivateWriteBatchHandle(workspace)
 }
 
-func (c *Collection) releaseFileWriteBatch(batch *WriteBatch) {
+func (c *Table) releaseFileWriteBatch(batch *WriteBatch) {
 	if batch == nil || batch.writeBatchWorkspace == nil {
 		return
 	}
@@ -330,7 +330,7 @@ func (c *Collection) releaseFileWriteBatch(batch *WriteBatch) {
 	batch.writeBatchWorkspace = nil
 }
 
-func (c *Collection) releasePrivateFileWriteBatch(batch *WriteBatch) {
+func (c *Table) releasePrivateFileWriteBatch(batch *WriteBatch) {
 	if batch == nil || batch.writeBatchWorkspace == nil {
 		return
 	}

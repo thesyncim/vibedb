@@ -19,7 +19,7 @@ func TestExactAggregatesSurviveDurableParallelSpill(t *testing.T) {
 	}
 	defer file.Close()
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8},
+		Table: store.Options{ChunkDocuments: 8},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,9 +90,9 @@ func TestCorruptExactAggregateSpillReturnsError(t *testing.T) {
 	}
 	for _, tc := range tests {
 		var buf []byte
-		buf = binary.AppendVarint(buf, 0)                      // count
-		buf = append(buf, spillAggModeNumber)                  // mode = numberAcc
-		buf = binary.AppendVarint(buf, 1)                      // n
+		buf = binary.AppendVarint(buf, 0)     // count
+		buf = append(buf, spillAggModeNumber) // mode = numberAcc
+		buf = binary.AppendVarint(buf, 1)     // n
 		buf = append(buf, spillNumFlagSumSet|spillNumFlagSumIsBig)
 		buf = appendSpillString(buf, tc.coeff)
 		buf = appendSpillString(buf, tc.scale)

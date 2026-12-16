@@ -30,18 +30,18 @@ func bulkTestDatabase(t *testing.T, db *sql.DB) *database {
 	return d
 }
 
-func bulkTableCollection(t *testing.T, d *database, name string) *durable.Collection {
+func bulkTableTable(t *testing.T, d *database, name string) *durable.Table {
 	t.Helper()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	tbl := d.tables[name]
 	if tbl == nil || tbl.collection == nil {
-		t.Fatalf("table %q has no collection", name)
+		t.Fatalf("table %q has no table", name)
 	}
 	return tbl.collection
 }
 
-func bulkBarriers(c *durable.Collection) uint64 {
+func bulkBarriers(c *durable.Table) uint64 {
 	s := c.Stats()
 	return s.DeviceDataBarrierSyncs + s.DeviceRootSyncs + s.JournalRecordSyncs + s.JournalHeaderSyncs
 }
@@ -90,7 +90,7 @@ func TestBulkLoadDefersBarriersUntilEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	insertBulkRows(t, db, "items", 0, 64)
-	pkless := bulkTableCollection(t, d, "items")
+	pkless := bulkTableTable(t, d, "items")
 	if !pkless.SyncsDeferred() {
 		t.Fatal("table published during bulk load is not deferred")
 	}
@@ -117,7 +117,7 @@ func TestBulkLoadDefersBarriersUntilEnd(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE ONLY items ADD CONSTRAINT items_pkey PRIMARY KEY (id)`); err != nil {
 		t.Fatal(err)
 	}
-	rekeyed := bulkTableCollection(t, d, "items")
+	rekeyed := bulkTableTable(t, d, "items")
 	if !rekeyed.SyncsDeferred() {
 		t.Fatal("rekeyed storage published during bulk load is not deferred")
 	}

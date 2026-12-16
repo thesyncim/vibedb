@@ -91,7 +91,7 @@ func TestExecutionPinReadCutOnlyLeasesSystemRelation(t *testing.T) {
 			panic("invalid system-only read cut")
 		}
 		for _, relation := range machine.relations {
-			if _, found := machine.applyCut.CollectionHandle(relation.target.Collection); found {
+			if _, found := machine.applyCut.TableHandle(relation.target.Table); found {
 				panic("pin read leased an unrelated relation")
 			}
 		}

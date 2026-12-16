@@ -126,7 +126,7 @@ func TestTxnMarkerEntryCurrentSurvivesAppendSyncAndRecycle(t *testing.T) {
 	marker, _ := createTestTxnMarker(t, 8*TxnMarkerMinSectorSize)
 	t.Cleanup(func() { _ = marker.Close() })
 	requireTxnMarkerEntryCurrent(t, marker)
-	if _, err := marker.AppendDecision(1, testTxnCollectionRefs(1)); err != nil {
+	if _, err := marker.AppendDecision(1, testTxnTableRefs(1)); err != nil {
 		t.Fatalf("AppendDecision: %v", err)
 	}
 	requireTxnMarkerEntryCurrent(t, marker)

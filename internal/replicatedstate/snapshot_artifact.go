@@ -45,14 +45,14 @@ const (
 	// authenticates completion but carries no mutable receive progress.
 	SnapshotArtifactFooterBytes    = snapshotArtifactFooterBytes
 	maxSnapshotArtifactHeaderBytes = snapshotArtifactHeaderFixedBytes +
-		MaxStateEnvelopeBytes + replication.MaxCollectionBytes + snapshotArtifactChecksumBytes +
+		MaxStateEnvelopeBytes + replication.MaxTableBytes + snapshotArtifactChecksumBytes +
 		sha256.Size + replication.MaxRelationsPerBundle*(snapshotArtifactRelationFixedBytes+replication.MaxIdentityBytes)
 )
 
 // MaxTransitionCaptureRecordBytes covers the split log and the all-relation
 // schema log for the largest relation bundle. A changed row costs at most a
 // 56-byte split transition header (the schema log's witness is 48 bytes) and a
-// record envelope at most 296 bytes. Collection-specific limits remain
+// record envelope at most 296 bytes. Table-specific limits remain
 // enforced by their durable target; this is the hostile snapshot-transfer
 // ceiling.
 const MaxTransitionCaptureRecordBytes = replication.MaxCommandBytes +
@@ -69,11 +69,11 @@ func validSnapshotArtifactChunkLimit(limit uint32) bool {
 
 const (
 	// SnapshotArtifactSystem identifies raw hidden system rows.
-	SnapshotArtifactSystem SnapshotArtifactCollection = 1
-	// SnapshotArtifactUser identifies raw user-collection rows.
-	SnapshotArtifactUser SnapshotArtifactCollection = 2
+	SnapshotArtifactSystem SnapshotArtifactTable = 1
+	// SnapshotArtifactUser identifies raw user-table rows.
+	SnapshotArtifactUser SnapshotArtifactTable = 2
 	// SnapshotArtifactCapture identifies raw private transition-capture rows.
-	SnapshotArtifactCapture SnapshotArtifactCollection = 3
+	SnapshotArtifactCapture SnapshotArtifactTable = 3
 )
 
 var (
@@ -98,9 +98,9 @@ var (
 	)
 )
 
-// SnapshotArtifactCollection identifies one collection without putting its
+// SnapshotArtifactTable identifies one table without putting its
 // name in every row frame. Zero and unknown values are invalid.
-type SnapshotArtifactCollection uint8
+type SnapshotArtifactTable uint8
 
 // SnapshotArtifactOptions controls deterministic chunk packing and optional
 // caller-owned workspace. Zero TargetChunkBytes selects the default. Rows are
@@ -135,7 +135,7 @@ func ValidateSnapshotArtifactOptions(options SnapshotArtifactOptions) error {
 	return nil
 }
 
-// RequiredSnapshotArtifactPayloadCapacity validates one collection's frozen
+// RequiredSnapshotArtifactPayloadCapacity validates one table's frozen
 // key and document bounds and returns the fixed aggregate payload capacity.
 // Exceptional rows above that target are streamed directly and cannot grow the
 // aggregate. Zero targetChunkBytes selects the default artifact target.
@@ -150,7 +150,7 @@ func RequiredSnapshotArtifactPayloadCapacity(
 
 // RequiredSnapshotArtifactSystemPayloadCapacity keeps opaque transaction and
 // request-ledger rows on the same bounded streaming path without applying the
-// narrower user-document ceiling to the hidden collection.
+// narrower user-document ceiling to the hidden table.
 func RequiredSnapshotArtifactSystemPayloadCapacity(
 	targetChunkBytes, maxKeyBytes, maxDocumentBytes int,
 ) (int, error) {
@@ -184,7 +184,7 @@ func requiredSnapshotArtifactPayloadCapacity(
 // the end of the chunk, suitable for a durable receiver checkpoint.
 type SnapshotArtifactCheckpoint struct {
 	Sequence     uint64
-	Collection   SnapshotArtifactCollection
+	Table        SnapshotArtifactTable
 	Relation     replication.RelationID
 	Rows         uint64
 	PayloadBytes uint64
@@ -204,7 +204,7 @@ type SnapshotArtifactCheckpoint struct {
 // artifact.
 type SnapshotArtifactCallbacks struct {
 	BeginChunk    func(checkpoint SnapshotArtifactCheckpoint) error
-	Row           func(collection SnapshotArtifactCollection, key, value []byte) error
+	Row           func(collection SnapshotArtifactTable, key, value []byte) error
 	Rows          func(checkpoint SnapshotArtifactCheckpoint, rows SnapshotArtifactRows) error
 	Chunk         func(checkpoint SnapshotArtifactCheckpoint, next *SnapshotArtifactCursor) error
 	PayloadBuffer []byte
@@ -213,14 +213,14 @@ type SnapshotArtifactCallbacks struct {
 // SnapshotArtifactRows is one complete structurally verified chunk. Iterator
 // borrows its payload only for the Rows callback that receives it.
 type SnapshotArtifactRows struct {
-	collection SnapshotArtifactCollection
+	collection SnapshotArtifactTable
 	relation   replication.RelationID
 	payload    []byte
 	rows       uint64
 }
 
-// Collection returns the collection shared by every row in the chunk.
-func (r SnapshotArtifactRows) Collection() SnapshotArtifactCollection { return r.collection }
+// Table returns the table shared by every row in the chunk.
+func (r SnapshotArtifactRows) Table() SnapshotArtifactTable { return r.collection }
 
 // Relation returns the dense relation ID for user chunks and zero for hidden
 // system or transition-capture chunks.
@@ -270,7 +270,7 @@ type SnapshotArtifactCursor struct {
 	previousDigest        [sha256.Size]byte
 	previousKey           [replication.MaxMutationKeyBytes]byte
 	previousKeyBytes      uint16
-	currentCollection     SnapshotArtifactCollection
+	currentTable          SnapshotArtifactTable
 	nextRelation          replication.RelationID
 	stateRowSeen          bool
 	uncountedSystemRows   uint64
@@ -312,11 +312,11 @@ func (c *SnapshotArtifactCursor) PrefixManifest() SnapshotArtifactManifest {
 }
 
 // SnapshotArtifactManifest certifies one coherent system/user/capture image. The
-// collection name is detached raw bytes; State is the canonical publication
+// table name is detached raw bytes; State is the canonical publication
 // embedded in both the header and hidden system row.
 type SnapshotArtifactManifest struct {
-	State          State
-	UserCollection []byte
+	State     State
+	UserTable []byte
 	// Bundle identifies one coherent fixed relation set. A zero chunk target is a
 	// compact no-copy certificate; a nonzero target is one streamed bundle.
 	Bundle                 bool
@@ -344,12 +344,12 @@ type SnapshotArtifactManifest struct {
 }
 
 // SnapshotArtifactRelation is one dense relation image committed by a compact
-// bundle certificate. Collection is detached cold metadata. Apply never
+// bundle certificate. Table is detached cold metadata. Apply never
 // resolves it; Relation addresses the already-opened handle.
 type SnapshotArtifactRelation struct {
 	Relation    replication.RelationID
 	Kind        RelationKind
-	Collection  []byte
+	Table       []byte
 	Rows        uint64
 	ImageDigest [sha256.Size]byte
 }
@@ -367,7 +367,7 @@ type snapshotArtifactWriter struct {
 	compressLZ4    bool
 	lz4Compressor  lz4.Compressor
 	compressed     []byte
-	collection     SnapshotArtifactCollection
+	collection     SnapshotArtifactTable
 	relation       replication.RelationID
 	relationKind   RelationKind
 	locatorCount   uint8
@@ -433,7 +433,7 @@ func WriteSnapshotArtifact(
 	for i := range snapshot.relations {
 		relation := &snapshot.relations[i]
 		relations[i] = SnapshotArtifactRelation{
-			Relation: relation.id, Kind: relation.kind, Collection: []byte(relation.name),
+			Relation: relation.id, Kind: relation.kind, Table: []byte(relation.name),
 		}
 	}
 	headerRelations := relations
@@ -461,7 +461,7 @@ func WriteSnapshotArtifact(
 		previousDigest: headerDigest, bundle: bundle,
 	}
 	writer.captureImage = snapshotArtifactEmptyCaptureImageDigest()
-	if err := writer.writeCollection(SnapshotArtifactSystem, snapshot.RangeSystem); err != nil {
+	if err := writer.writeTable(SnapshotArtifactSystem, snapshot.RangeSystem); err != nil {
 		return SnapshotArtifactManifest{}, err
 	}
 	for i := range snapshot.relations {
@@ -484,7 +484,7 @@ func WriteSnapshotArtifact(
 			return SnapshotArtifactManifest{}, err
 		}
 		before := writer.userRows
-		if err := writer.writeCollection(SnapshotArtifactUser, user.RangeRaw); err != nil {
+		if err := writer.writeTable(SnapshotArtifactUser, user.RangeRaw); err != nil {
 			return SnapshotArtifactManifest{}, err
 		}
 		relations[i].Rows = writer.userRows - before
@@ -498,7 +498,7 @@ func WriteSnapshotArtifact(
 	writer.relation = 0
 	writer.relationKind = 0
 	writer.locatorCount = 0
-	if err := writer.writeCollection(SnapshotArtifactCapture, snapshot.RangeCapture); err != nil {
+	if err := writer.writeTable(SnapshotArtifactCapture, snapshot.RangeCapture); err != nil {
 		return SnapshotArtifactManifest{}, err
 	}
 	imageDigest := canonicalBundleImageDigest(relations)
@@ -508,7 +508,7 @@ func WriteSnapshotArtifact(
 		return SnapshotArtifactManifest{}, err
 	}
 	return SnapshotArtifactManifest{
-		State: cloneState(snapshot.state), UserCollection: []byte(snapshot.userName),
+		State: cloneState(snapshot.state), UserTable: []byte(snapshot.userName),
 		Bundle: bundle, Relations: func() []SnapshotArtifactRelation {
 			if !bundle {
 				return nil
@@ -585,7 +585,7 @@ func makeSnapshotArtifactHeaderWithLimit(
 		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header chunk limit", ErrSnapshotArtifactBound)
 	}
 	if len(stateEnvelope) == 0 || len(stateEnvelope) > MaxStateEnvelopeBytes ||
-		len(userName) == 0 || len(userName) > replication.MaxCollectionBytes {
+		len(userName) == 0 || len(userName) > replication.MaxTableBytes {
 		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header fields", ErrSnapshotArtifactBound)
 	}
 	descriptorBytes := 0
@@ -599,20 +599,20 @@ func makeSnapshotArtifactHeaderWithLimit(
 			relation := &relations[i]
 			if relation.Relation != replication.RelationID(i+1) ||
 				(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-				len(relation.Collection) == 0 || len(relation.Collection) > replication.MaxIdentityBytes ||
-				!utf8.Valid(relation.Collection) || bytes.IndexByte(relation.Collection, 0) >= 0 ||
-				bytes.Equal(relation.Collection, []byte(systemCollectionName)) ||
+				len(relation.Table) == 0 || len(relation.Table) > replication.MaxIdentityBytes ||
+				!utf8.Valid(relation.Table) || bytes.IndexByte(relation.Table, 0) >= 0 ||
+				bytes.Equal(relation.Table, []byte(systemTableName)) ||
 				relation.Rows != 0 || relation.ImageDigest != ([sha256.Size]byte{}) {
 				return nil, [sha256.Size]byte{}, fmt.Errorf("%w: relation header %d", ErrSnapshotArtifact, i+1)
 			}
 			for prior := 0; prior < i; prior++ {
-				if bytes.Equal(relation.Collection, relations[prior].Collection) {
+				if bytes.Equal(relation.Table, relations[prior].Table) {
 					return nil, [sha256.Size]byte{}, fmt.Errorf("%w: duplicate relation header", ErrSnapshotArtifact)
 				}
 			}
-			descriptorBytes += snapshotArtifactRelationFixedBytes + len(relation.Collection)
+			descriptorBytes += snapshotArtifactRelationFixedBytes + len(relation.Table)
 		}
-		if !bytes.Equal(relations[0].Collection, []byte(userName)) {
+		if !bytes.Equal(relations[0].Table, []byte(userName)) {
 			return nil, [sha256.Size]byte{}, fmt.Errorf("%w: primary relation", ErrSnapshotArtifact)
 		}
 	} else if len(relations) != 0 || manifestDigest != ([sha256.Size]byte{}) {
@@ -646,9 +646,9 @@ func makeSnapshotArtifactHeaderWithLimit(
 			relation := &relations[i]
 			binary.LittleEndian.PutUint16(header[cursor:cursor+2], uint16(relation.Relation))
 			header[cursor+2] = byte(relation.Kind)
-			binary.LittleEndian.PutUint16(header[cursor+4:cursor+6], uint16(len(relation.Collection)))
+			binary.LittleEndian.PutUint16(header[cursor+4:cursor+6], uint16(len(relation.Table)))
 			cursor += snapshotArtifactRelationFixedBytes
-			cursor += copy(header[cursor:], relation.Collection)
+			cursor += copy(header[cursor:], relation.Table)
 		}
 	}
 	if cursor != len(header)-sha256.Size {
@@ -659,8 +659,8 @@ func makeSnapshotArtifactHeaderWithLimit(
 	return header, digest, nil
 }
 
-func (w *snapshotArtifactWriter) writeCollection(
-	collection SnapshotArtifactCollection,
+func (w *snapshotArtifactWriter) writeTable(
+	collection SnapshotArtifactTable,
 	rangeRows func(func(key, value []byte) error) error,
 ) error {
 	if err := w.flush(); err != nil {
@@ -708,7 +708,7 @@ func (w *snapshotArtifactWriter) writeCollection(
 	return w.flush()
 }
 
-func snapshotArtifactRowBytes(collection SnapshotArtifactCollection, key, value []byte) (int, bool) {
+func snapshotArtifactRowBytes(collection SnapshotArtifactTable, key, value []byte) (int, bool) {
 	maxValueBytes := snapshotArtifactMaxValueBytes(collection)
 	if len(key) == 0 || len(key) > replication.MaxMutationKeyBytes ||
 		len(value) == 0 || uint64(len(value)) > maxValueBytes {
@@ -1053,7 +1053,7 @@ func ContinueSnapshotArtifact(
 		current = SnapshotArtifactCursor{
 			manifest: headerManifest, expectedStateDocument: expectedStateDocument,
 			encodedBytes: encodedBytes, previousDigest: headerManifest.HeaderDigest,
-			currentCollection:  SnapshotArtifactSystem,
+			currentTable:       SnapshotArtifactSystem,
 			captureImageDigest: snapshotArtifactEmptyCaptureImageDigest(),
 		}
 		if headerManifest.Bundle {
@@ -1095,7 +1095,7 @@ func ContinueSnapshotArtifact(
 			}
 			chunk, payloadBytes, err := validateSnapshotArtifactChunkHeader(
 				header[:], current.nextSequence, current.previousDigest,
-				current.currentCollection, current.manifest.Bundle,
+				current.currentTable, current.manifest.Bundle,
 				current.nextRelation, len(current.manifest.Relations),
 			)
 			if err != nil {
@@ -1105,7 +1105,7 @@ func ContinueSnapshotArtifact(
 				chunk.Compressed && chunk.UncompressedBytes > uint64(chunkLimit) {
 				return SnapshotArtifactManifest{}, &current, fmt.Errorf("%w: declared chunk limit", ErrSnapshotArtifactBound)
 			}
-			if chunk.Collection != SnapshotArtifactSystem && !current.stateRowSeen {
+			if chunk.Table != SnapshotArtifactSystem && !current.stateRowSeen {
 				return SnapshotArtifactManifest{}, &current,
 					fmt.Errorf("%w: user rows precede hidden state", ErrSnapshotArtifact)
 			}
@@ -1149,12 +1149,12 @@ func ContinueSnapshotArtifact(
 				return SnapshotArtifactManifest{}, &current,
 					fmt.Errorf("%w: artifact counters", ErrSnapshotArtifactBound)
 			}
-			if chunk.Collection == SnapshotArtifactSystem {
+			if chunk.Table == SnapshotArtifactSystem {
 				if current.manifest.SystemRows > math.MaxUint64-chunk.Rows {
 					return SnapshotArtifactManifest{}, &current,
 						fmt.Errorf("%w: system rows", ErrSnapshotArtifactBound)
 				}
-			} else if chunk.Collection == SnapshotArtifactUser {
+			} else if chunk.Table == SnapshotArtifactUser {
 				if current.manifest.UserRows > math.MaxUint64-chunk.Rows {
 					return SnapshotArtifactManifest{}, &current,
 						fmt.Errorf("%w: user rows", ErrSnapshotArtifactBound)
@@ -1164,7 +1164,7 @@ func ContinueSnapshotArtifact(
 					fmt.Errorf("%w: capture rows", ErrSnapshotArtifactBound)
 			}
 			checkpoint := SnapshotArtifactCheckpoint{
-				Sequence: chunk.Sequence, Collection: chunk.Collection, Relation: chunk.Relation,
+				Sequence: chunk.Sequence, Table: chunk.Table, Relation: chunk.Relation,
 				Rows: chunk.Rows, PayloadBytes: uint64(payloadBytes),
 				EndOffset: current.encodedBytes + chunkBytes, Digest: storedDigest,
 			}
@@ -1174,14 +1174,14 @@ func ContinueSnapshotArtifact(
 				}
 			}
 			candidate := current
-			if chunk.Collection != candidate.currentCollection {
-				candidate.currentCollection = chunk.Collection
+			if chunk.Table != candidate.currentTable {
+				candidate.currentTable = chunk.Table
 				candidate.previousKeyBytes = 0
 			}
 			previousKeyBytes := int(candidate.previousKeyBytes)
 			visit := callbacks.Row
-			if chunk.Collection == SnapshotArtifactCapture {
-				visit = func(collection SnapshotArtifactCollection, key, value []byte) error {
+			if chunk.Table == SnapshotArtifactCapture {
+				visit = func(collection SnapshotArtifactTable, key, value []byte) error {
 					candidate.captureImageDigest = snapshotArtifactCaptureImageNext(
 						candidate.captureImageDigest, key, value,
 					)
@@ -1205,14 +1205,14 @@ func ContinueSnapshotArtifact(
 			candidate.manifest.PayloadBytes += uint64(payloadBytes)
 			var relationRows *uint64
 			var priorRelationRows uint64
-			if chunk.Collection == SnapshotArtifactSystem {
+			if chunk.Table == SnapshotArtifactSystem {
 				candidate.manifest.SystemRows += chunk.Rows
 				if !snapshotSystemRowsWithinState(candidate.manifest.State,
 					candidate.manifest.SystemRows, candidate.uncountedSystemRows) {
 					return SnapshotArtifactManifest{}, &current,
 						fmt.Errorf("%w: uncounted system row accounting", ErrSnapshotArtifact)
 				}
-			} else if chunk.Collection == SnapshotArtifactUser {
+			} else if chunk.Table == SnapshotArtifactUser {
 				candidate.manifest.UserRows += chunk.Rows
 				if candidate.manifest.Bundle {
 					relation := &candidate.manifest.Relations[int(chunk.Relation)-1]
@@ -1233,7 +1233,7 @@ func ContinueSnapshotArtifact(
 			candidate.nextSequence++
 			if callbacks.Rows != nil {
 				if err := callbacks.Rows(checkpoint, SnapshotArtifactRows{
-					collection: chunk.Collection, relation: chunk.Relation,
+					collection: chunk.Table, relation: chunk.Relation,
 					payload: rowPayload, rows: chunk.Rows,
 				}); err != nil {
 					if relationRows != nil {
@@ -1272,7 +1272,7 @@ func ContinueSnapshotArtifact(
 			candidate.encodedBytes += snapshotArtifactRelationBytes
 			candidate.previousDigest = digest
 			candidate.manifest.LastChunkDigest = digest
-			candidate.currentCollection = SnapshotArtifactUser
+			candidate.currentTable = SnapshotArtifactUser
 			candidate.previousKeyBytes = 0
 			candidate.nextRelation++
 			current = candidate
@@ -1329,10 +1329,10 @@ func ContinueSnapshotArtifact(
 func snapshotArtifactCursorChunkLimit(cursor *SnapshotArtifactCursor) (uint32, error) {
 	relations := make([]SnapshotArtifactRelation, len(cursor.manifest.Relations))
 	for i, relation := range cursor.manifest.Relations {
-		relations[i] = SnapshotArtifactRelation{Relation: relation.Relation, Kind: relation.Kind, Collection: relation.Collection}
+		relations[i] = SnapshotArtifactRelation{Relation: relation.Relation, Kind: relation.Kind, Table: relation.Table}
 	}
 	header, _, err := matchSnapshotArtifactHeaderForRelations(cursor.expectedStateDocument,
-		string(cursor.manifest.UserCollection), int(cursor.manifest.TargetChunkBytes),
+		string(cursor.manifest.UserTable), int(cursor.manifest.TargetChunkBytes),
 		cursor.manifest.RelationManifestDigest, relations, cursor.manifest.Bundle, cursor.manifest.HeaderDigest)
 	if err != nil {
 		return 0, err
@@ -1351,9 +1351,9 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 		cursor.captureImageDigest == ([sha256.Size]byte{}) ||
 		cursor.manifest.TargetChunkBytes < MinSnapshotArtifactChunkBytes ||
 		cursor.manifest.TargetChunkBytes > MaxSnapshotArtifactChunkBytes ||
-		(cursor.currentCollection != SnapshotArtifactSystem &&
-			cursor.currentCollection != SnapshotArtifactUser &&
-			cursor.currentCollection != SnapshotArtifactCapture) ||
+		(cursor.currentTable != SnapshotArtifactSystem &&
+			cursor.currentTable != SnapshotArtifactUser &&
+			cursor.currentTable != SnapshotArtifactCapture) ||
 		cursor.previousKeyBytes > replication.MaxMutationKeyBytes ||
 		len(cursor.expectedStateDocument) == 0 {
 		return fmt.Errorf("%w: resume cursor", ErrSnapshotArtifact)
@@ -1373,13 +1373,13 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 			relation := cursor.manifest.Relations[i]
 			if relation.Relation != replication.RelationID(i+1) ||
 				(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-				len(relation.Collection) == 0 || len(relation.Collection) > replication.MaxIdentityBytes ||
-				!utf8.Valid(relation.Collection) || bytes.IndexByte(relation.Collection, 0) >= 0 ||
+				len(relation.Table) == 0 || len(relation.Table) > replication.MaxIdentityBytes ||
+				!utf8.Valid(relation.Table) || bytes.IndexByte(relation.Table, 0) >= 0 ||
 				relationRows > math.MaxUint64-relation.Rows {
 				return fmt.Errorf("%w: resume relation identity", ErrSnapshotArtifact)
 			}
 			for prior := 0; prior < i; prior++ {
-				if bytes.Equal(relation.Collection, cursor.manifest.Relations[prior].Collection) {
+				if bytes.Equal(relation.Table, cursor.manifest.Relations[prior].Table) {
 					return fmt.Errorf("%w: duplicate resume relation", ErrSnapshotArtifact)
 				}
 			}
@@ -1394,12 +1394,12 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 			relationRows += relation.Rows
 			headerRelations[i] = SnapshotArtifactRelation{
 				Relation: relation.Relation, Kind: relation.Kind,
-				Collection: relation.Collection,
+				Table: relation.Table,
 			}
 		}
 		if relationRows != cursor.manifest.UserRows ||
 			cursor.nextRelation != replication.RelationID(completedRelations+1) ||
-			!bytes.Equal(cursor.manifest.UserCollection, cursor.manifest.Relations[0].Collection) {
+			!bytes.Equal(cursor.manifest.UserTable, cursor.manifest.Relations[0].Table) {
 			return fmt.Errorf("%w: resume relation counters", ErrSnapshotArtifact)
 		}
 		headerManifestDigest = cursor.manifest.RelationManifestDigest
@@ -1411,14 +1411,14 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 	if err != nil || !bytes.Equal(stateEnvelope, cursor.expectedStateDocument) {
 		return fmt.Errorf("%w: resume state", ErrSnapshotArtifact)
 	}
-	if len(cursor.manifest.UserCollection) == 0 ||
-		len(cursor.manifest.UserCollection) > replication.MaxCollectionBytes ||
-		!utf8.Valid(cursor.manifest.UserCollection) ||
-		bytes.IndexByte(cursor.manifest.UserCollection, 0) >= 0 {
+	if len(cursor.manifest.UserTable) == 0 ||
+		len(cursor.manifest.UserTable) > replication.MaxTableBytes ||
+		!utf8.Valid(cursor.manifest.UserTable) ||
+		bytes.IndexByte(cursor.manifest.UserTable, 0) >= 0 {
 		return fmt.Errorf("%w: resume collection", ErrSnapshotArtifact)
 	}
 	header, headerDigest, err := matchSnapshotArtifactHeaderForRelations(
-		stateEnvelope, string(cursor.manifest.UserCollection),
+		stateEnvelope, string(cursor.manifest.UserTable),
 		int(cursor.manifest.TargetChunkBytes), headerManifestDigest,
 		headerRelations, cursor.manifest.Bundle, cursor.manifest.HeaderDigest,
 	)
@@ -1436,7 +1436,7 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 			cursor.manifest.SystemRows != 0 || cursor.manifest.UserRows != 0 ||
 			cursor.manifest.CaptureRows != 0 ||
 			cursor.manifest.PayloadBytes != 0 || cursor.previousKeyBytes != 0 ||
-			cursor.currentCollection != SnapshotArtifactSystem || cursor.stateRowSeen ||
+			cursor.currentTable != SnapshotArtifactSystem || cursor.stateRowSeen ||
 			cursor.uncountedSystemRows != 0 ||
 			cursor.previousDigest != cursor.manifest.HeaderDigest ||
 			cursor.captureImageDigest != snapshotArtifactEmptyCaptureImageDigest() {
@@ -1444,24 +1444,24 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 		}
 		return nil
 	}
-	// Past the system collection every system row is behind the cursor: the
+	// Past the system table every system row is behind the cursor: the
 	// rows are exactly the state's counted total plus the uncounted tally.
 	wantSystemRows, _ := stateSystemRowCount(cursor.manifest.State)
 	wantSystemRows += cursor.uncountedSystemRows
 	if cursor.encodedBytes <= uint64(len(header)) || cursor.previousKeyBytes == 0 ||
 		!cursor.stateRowSeen || cursor.manifest.SystemRows == 0 ||
-		cursor.currentCollection == SnapshotArtifactSystem &&
+		cursor.currentTable == SnapshotArtifactSystem &&
 			(cursor.manifest.UserRows != 0 || cursor.manifest.CaptureRows != 0) ||
-		cursor.currentCollection == SnapshotArtifactUser &&
+		cursor.currentTable == SnapshotArtifactUser &&
 			(cursor.manifest.SystemRows != wantSystemRows ||
 				cursor.manifest.CaptureRows != 0) ||
-		cursor.currentCollection == SnapshotArtifactCapture &&
+		cursor.currentTable == SnapshotArtifactCapture &&
 			(cursor.manifest.SystemRows != wantSystemRows) ||
 		(cursor.manifest.CaptureRows == 0) !=
 			(cursor.captureImageDigest == snapshotArtifactEmptyCaptureImageDigest()) {
 		// A relation certificate is a safe zero-row boundary and intentionally
 		// clears the previous key before the next dense relation.
-		if !cursor.manifest.Bundle || cursor.currentCollection != SnapshotArtifactUser ||
+		if !cursor.manifest.Bundle || cursor.currentTable != SnapshotArtifactUser ||
 			cursor.previousKeyBytes != 0 || completedRelations == 0 ||
 			cursor.manifest.CaptureRows != 0 || !cursor.stateRowSeen ||
 			cursor.captureImageDigest != snapshotArtifactEmptyCaptureImageDigest() ||
@@ -1476,17 +1476,17 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 
 func cloneSnapshotArtifactManifest(manifest SnapshotArtifactManifest) SnapshotArtifactManifest {
 	manifest.State = cloneState(manifest.State)
-	manifest.UserCollection = bytes.Clone(manifest.UserCollection)
+	manifest.UserTable = bytes.Clone(manifest.UserTable)
 	manifest.Relations = append([]SnapshotArtifactRelation(nil), manifest.Relations...)
 	for i := range manifest.Relations {
-		manifest.Relations[i].Collection = bytes.Clone(manifest.Relations[i].Collection)
+		manifest.Relations[i].Table = bytes.Clone(manifest.Relations[i].Table)
 	}
 	return manifest
 }
 
 type snapshotArtifactChunk struct {
 	Sequence          uint64
-	Collection        SnapshotArtifactCollection
+	Table             SnapshotArtifactTable
 	Relation          replication.RelationID
 	Rows              uint64
 	Compressed        bool
@@ -1524,7 +1524,7 @@ func readSnapshotArtifactHeader(
 	if total != snapshotArtifactHeaderFixedBytes+stateBytes+nameBytes+descriptorBytes+sha256.Size ||
 		total > maxSnapshotArtifactHeaderBytes || stateBytes == 0 ||
 		stateBytes > MaxStateEnvelopeBytes || nameBytes == 0 ||
-		nameBytes > replication.MaxCollectionBytes ||
+		nameBytes > replication.MaxTableBytes ||
 		target < MinSnapshotArtifactChunkBytes || target > uint64(chunkLimit) ||
 		!validSnapshotArtifactChunkLimit(chunkLimit) {
 		return SnapshotArtifactManifest{}, nil, 0, fmt.Errorf("%w: header bounds", ErrSnapshotArtifactBound)
@@ -1548,11 +1548,11 @@ func readSnapshotArtifactHeader(
 	}
 	name := bytes.Clone(header[stateEnd : stateEnd+int(nameBytes)])
 	if !utf8.Valid(name) || bytes.IndexByte(name, 0) >= 0 ||
-		bytes.Equal(name, []byte(systemCollectionName)) {
+		bytes.Equal(name, []byte(systemTableName)) {
 		return SnapshotArtifactManifest{}, nil, 0, fmt.Errorf("%w: user collection", ErrSnapshotArtifact)
 	}
 	manifest := SnapshotArtifactManifest{
-		State: state, UserCollection: name, TargetChunkBytes: uint32(target),
+		State: state, UserTable: name, TargetChunkBytes: uint32(target),
 		HeaderDigest: storedDigest, LastChunkDigest: storedDigest,
 		Bundle: bundle,
 	}
@@ -1580,21 +1580,21 @@ func readSnapshotArtifactHeader(
 			relation.Relation = replication.RelationID(binary.LittleEndian.Uint16(fixedRelation[0:2]))
 			relation.Kind = RelationKind(fixedRelation[2])
 			cursor += snapshotArtifactRelationFixedBytes
-			relation.Collection = bytes.Clone(header[cursor : cursor+nameBytes])
+			relation.Table = bytes.Clone(header[cursor : cursor+nameBytes])
 			cursor += nameBytes
 			if relation.Relation != replication.RelationID(i+1) ||
 				(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-				!utf8.Valid(relation.Collection) || bytes.IndexByte(relation.Collection, 0) >= 0 ||
-				bytes.Equal(relation.Collection, []byte(systemCollectionName)) {
+				!utf8.Valid(relation.Table) || bytes.IndexByte(relation.Table, 0) >= 0 ||
+				bytes.Equal(relation.Table, []byte(systemTableName)) {
 				return SnapshotArtifactManifest{}, nil, 0, fmt.Errorf("%w: relation identity", ErrSnapshotArtifact)
 			}
 			for prior := 0; prior < i; prior++ {
-				if bytes.Equal(relation.Collection, manifest.Relations[prior].Collection) {
+				if bytes.Equal(relation.Table, manifest.Relations[prior].Table) {
 					return SnapshotArtifactManifest{}, nil, 0, fmt.Errorf("%w: duplicate relation", ErrSnapshotArtifact)
 				}
 			}
 		}
-		if cursor != descriptorEnd || !bytes.Equal(name, manifest.Relations[0].Collection) {
+		if cursor != descriptorEnd || !bytes.Equal(name, manifest.Relations[0].Table) {
 			return SnapshotArtifactManifest{}, nil, 0, fmt.Errorf("%w: relation geometry", ErrSnapshotArtifact)
 		}
 	}
@@ -1605,7 +1605,7 @@ func validateSnapshotArtifactChunkHeader(
 	header []byte,
 	expectedSequence uint64,
 	previousDigest [sha256.Size]byte,
-	currentCollection SnapshotArtifactCollection,
+	currentTable SnapshotArtifactTable,
 	bundle bool,
 	nextRelation replication.RelationID,
 	relationCount int,
@@ -1625,7 +1625,7 @@ func validateSnapshotArtifactChunkHeader(
 		return snapshotArtifactChunk{}, 0, fmt.Errorf("%w: chunk header", ErrSnapshotArtifact)
 	}
 	sequence := binary.LittleEndian.Uint64(header[16:24])
-	collection := SnapshotArtifactCollection(header[24])
+	collection := SnapshotArtifactTable(header[24])
 	relation := replication.RelationID(binary.LittleEndian.Uint16(header[26:28]))
 	rows := uint64(binary.LittleEndian.Uint32(header[28:32]))
 	payloadBytes := uint64(binary.LittleEndian.Uint32(header[32:36]))
@@ -1645,7 +1645,7 @@ func validateSnapshotArtifactChunkHeader(
 	}
 	if collection != SnapshotArtifactSystem && collection != SnapshotArtifactUser &&
 		collection != SnapshotArtifactCapture ||
-		collection < currentCollection {
+		collection < currentTable {
 		return snapshotArtifactChunk{}, 0, fmt.Errorf("%w: chunk collection order", ErrSnapshotArtifact)
 	}
 	if !bundle {
@@ -1661,7 +1661,7 @@ func validateSnapshotArtifactChunkHeader(
 		return snapshotArtifactChunk{}, 0, fmt.Errorf("%w: chunk relation boundary", ErrSnapshotArtifact)
 	}
 	return snapshotArtifactChunk{
-		Sequence: sequence, Collection: collection, Relation: relation, Rows: rows,
+		Sequence: sequence, Table: collection, Relation: relation, Rows: rows,
 		Compressed: compressed, UncompressedBytes: uncompressedBytes,
 	}, int(payloadBytes), nil
 }
@@ -1706,7 +1706,7 @@ func validateSnapshotArtifactRelation(
 func consumeSnapshotArtifactRows(
 	chunk snapshotArtifactChunk,
 	payload []byte,
-	visit func(collection SnapshotArtifactCollection, key, value []byte) error,
+	visit func(collection SnapshotArtifactTable, key, value []byte) error,
 	previousKey []byte,
 	previousKeyBytes *int,
 	expectedStateDocument []byte,
@@ -1724,7 +1724,7 @@ func consumeSnapshotArtifactRows(
 		valueBytes := uint64(binary.LittleEndian.Uint32(payload[cursor+4 : cursor+8]))
 		cursor += snapshotArtifactRowHeaderBytes
 		if keyBytes == 0 || keyBytes > replication.MaxMutationKeyBytes ||
-			valueBytes == 0 || valueBytes > snapshotArtifactMaxValueBytes(chunk.Collection) ||
+			valueBytes == 0 || valueBytes > snapshotArtifactMaxValueBytes(chunk.Table) ||
 			keyBytes+valueBytes > uint64(len(payload)-cursor) {
 			return false, fmt.Errorf("%w: row bounds", ErrSnapshotArtifactBound)
 		}
@@ -1737,7 +1737,7 @@ func consumeSnapshotArtifactRows(
 		}
 		copy(previousKey, key)
 		*previousKeyBytes = len(key)
-		if chunk.Collection == SnapshotArtifactSystem {
+		if chunk.Table == SnapshotArtifactSystem {
 			switch {
 			case bytes.Equal(key, stateKey):
 				if stateRowAlreadySeen || stateRowSeen || !bytes.Equal(value, expectedStateDocument) {
@@ -1915,7 +1915,7 @@ func consumeSnapshotArtifactRows(
 			}
 		}
 		if visit != nil {
-			if err := visit(chunk.Collection, key, value); err != nil {
+			if err := visit(chunk.Table, key, value); err != nil {
 				return false, err
 			}
 		}
@@ -1923,13 +1923,13 @@ func consumeSnapshotArtifactRows(
 	if cursor != len(payload) {
 		return false, fmt.Errorf("%w: trailing chunk payload", ErrSnapshotArtifact)
 	}
-	if chunk.Collection == SnapshotArtifactSystem && !stateRowAlreadySeen && !stateRowSeen {
+	if chunk.Table == SnapshotArtifactSystem && !stateRowAlreadySeen && !stateRowSeen {
 		return false, fmt.Errorf("%w: first system chunk omits hidden state", ErrSnapshotArtifact)
 	}
 	return stateRowSeen, nil
 }
 
-func snapshotArtifactMaxValueBytes(collection SnapshotArtifactCollection) uint64 {
+func snapshotArtifactMaxValueBytes(collection SnapshotArtifactTable) uint64 {
 	if collection == SnapshotArtifactCapture {
 		return MaxTransitionCaptureRecordBytes
 	}
@@ -2102,7 +2102,7 @@ func snapshotArtifactOpaqueImageDigest(snapshot *durable.Snapshot) ([sha256.Size
 
 // EmptyCaptureImageDigest returns the canonical domain-separated SHA-256
 // digest for an empty transition-capture image (also used in streamed snapshot
-// artifacts when no capture collection is materialized).
+// artifacts when no capture table is materialized).
 func EmptyCaptureImageDigest() [sha256.Size]byte {
 	return snapshotArtifactEmptyCaptureImageDigest()
 }

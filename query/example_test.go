@@ -26,7 +26,7 @@ func exampleSegment() *store.Segment {
 
 // A hot loop retains one Exec. Its Result and Workspace grow to the largest
 // execution they have served and are then reused, so a warmed run over an
-// unchanged shape allocates nothing. The Source is what names the collection,
+// unchanged shape allocates nothing. The Source is what names the table,
 // so the same loop reaches a heap snapshot or a durable one by swapping
 // FromSegment for FromSnapshot or FromFile.
 func ExampleQuery_RunInto() {
@@ -76,11 +76,11 @@ func ExampleIn() {
 	// "data" 4
 }
 
-// exampleDatabase publishes two collections into one catalog, so a single
+// exampleDatabase publishes two tables into one catalog, so a single
 // Database.Snapshot captures both at the same instant.
 func exampleDatabase() *store.Database {
 	db := &store.Database{}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func exampleDatabase() *store.Database {
 			log.Fatal(err)
 		}
 	}
-	customers, err := db.CreateCollection("customers", store.Options{})
+	customers, err := db.CreateTable("customers", store.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -110,9 +110,9 @@ func exampleDatabase() *store.Database {
 	return db
 }
 
-// A cross-collection semi-join keeps the orders whose customer is a pro
+// A cross-table semi-join keeps the orders whose customer is a pro
 // customer. The join filters and returns no column of its own; "$key" names the
-// joined collection's primary key, the common foreign-key case.
+// joined table's primary key, the common foreign-key case.
 func ExampleQuery_Join() {
 	q := query.Select(query.Path("id"), query.Path("total")).
 		Where(query.Cmp("active", query.Eq, true)).
@@ -121,7 +121,7 @@ func ExampleQuery_Join() {
 		OrderBy("id", query.Asc)
 
 	// Both sides come from one DatabaseSnapshot, so the join cannot resolve the
-	// inner collection against a state the driving side never saw.
+	// inner table against a state the driving side never saw.
 	catalog := exampleDatabase().Snapshot()
 	result, err := q.Run(query.FromDatabase(catalog, "orders"))
 	if err != nil {

@@ -27,10 +27,10 @@ func observeReadFence(t *testing.T, f *readFenceGroup, probes []string) readFenc
 	}
 	_, obs.snapshot = readFenceSnapshotState(t, f)
 	var cut DatabaseSnapshot
-	if err := SnapshotCollectionsInto(&cut, f.members); err != nil {
-		t.Fatalf("SnapshotCollectionsInto: %v", err)
+	if err := SnapshotTablesInto(&cut, f.members); err != nil {
+		t.Fatalf("SnapshotTablesInto: %v", err)
 	}
-	user, _ := cut.CollectionHandle(f.user)
+	user, _ := cut.TableHandle(f.user)
 	for _, prefix := range []string{"a", "ab", "h", "gg", "c"} {
 		var keys []string
 		if err := user.RangePrefixRaw([]byte(prefix), func(key, value []byte) error {

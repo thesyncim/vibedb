@@ -47,7 +47,7 @@ func TestRandomizedMutationHistoryMatchesReferenceMapAndImageAudit(t *testing.T)
 		if publication.DataChainDigest == ([32]byte{}) {
 			t.Fatalf("step %d published a zero data-chain digest", step)
 		}
-		snapshot, err := fixture.user.Collection.Snapshot()
+		snapshot, err := fixture.user.Table.Snapshot()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestRandomizedMutationHistoryMatchesReferenceMapAndImageAudit(t *testing.T)
 	wantChain := fixture.machine.Published().DataChainDigest
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +168,7 @@ func TestCoherentSnapshotRacesApply(t *testing.T) {
 			_ = snapshot.Close()
 			t.Fatalf("skewed snapshot publication=%+v state=%+v", publication, state)
 		}
-		user, ok := snapshot.Collection("docs")
+		user, ok := snapshot.Table("docs")
 		if !ok || user == nil {
 			_ = snapshot.Close()
 			t.Fatal("snapshot is missing the user collection")

@@ -369,7 +369,7 @@ func allJoinPathComparisonsProven(
 		}
 		lRef := &tree.From[left.Source]
 		rRef := &tree.From[right.Source]
-		if lRef.Kind != sqlast.RelationCollection || rRef.Kind != sqlast.RelationCollection {
+		if lRef.Kind != sqlast.RelationTable || rRef.Kind != sqlast.RelationTable {
 			return false
 		}
 		var lBuf, rBuf [128]byte
@@ -445,7 +445,7 @@ func (s *Statement) tryPromoteTwoWayINLJ(
 	}
 	leftRef := &s.tree.From[0]
 	rightRef := &s.tree.From[1]
-	if leftRef.Kind != sqlast.RelationCollection || rightRef.Kind != sqlast.RelationCollection ||
+	if leftRef.Kind != sqlast.RelationTable || rightRef.Kind != sqlast.RelationTable ||
 		(rightRef.Join != sqlast.JoinInner && rightRef.Join != sqlast.JoinLeft) ||
 		rightRef.On == nil || rightRef.On.Residual || rightRef.On.Using || len(rightRef.On.Keys) != 1 {
 		return nil
@@ -2812,7 +2812,7 @@ func (a *snapshotJoinIndexAdapter) JoinProber(tableName string) (JoinKeyProber, 
 	}
 	switch a.src.kind {
 	case sourceDatabase:
-		snap, ok := a.src.catalog.Collection(tableName)
+		snap, ok := a.src.catalog.Table(tableName)
 		if !ok {
 			return nil, false
 		}
@@ -2820,7 +2820,7 @@ func (a *snapshotJoinIndexAdapter) JoinProber(tableName string) (JoinKeyProber, 
 		p.bindHeap(tableName, snap)
 		return p, true
 	case sourceFileDatabase:
-		snap, ok := a.src.files.Collection(tableName)
+		snap, ok := a.src.files.Table(tableName)
 		if !ok {
 			return nil, false
 		}

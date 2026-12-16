@@ -51,11 +51,11 @@ func TestFacadeRejectsOpaqueValuesOptionOnEveryProfile(t *testing.T) {
 }
 
 // A zero-option reopen adopts each file's persisted value mode, so a directory
-// may hold an opaque collection written by the low-level engine. Open fails
+// may hold an opaque table written by the low-level engine. Open fails
 // closed rather than returning non-JSON bytes through APIs documented to
 // return canonical JSON; a per-handle gate would miss read-only transaction
-// cuts, which borrow every collection's snapshot directly.
-func TestFacadeOpenRefusesDatabaseWithOpaqueCollection(t *testing.T) {
+// cuts, which borrow every table's snapshot directly.
+func TestFacadeOpenRefusesDatabaseWithOpaqueTable(t *testing.T) {
 	profiles := map[string]vibedb.Durability{
 		"durable": vibedb.Durable, "buffered": vibedb.Buffered,
 	}
@@ -66,7 +66,7 @@ func TestFacadeOpenRefusesDatabaseWithOpaqueCollection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Collection("docs").Put("k", []byte(`{"a":1}`)); err != nil {
+			if _, err := db.Table("docs").Put("k", []byte(`{"a":1}`)); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {
@@ -78,7 +78,7 @@ func TestFacadeOpenRefusesDatabaseWithOpaqueCollection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			blobs, err := engine.CreateCollection("blobs", durable.Options{OpaqueValues: true})
+			blobs, err := engine.CreateTable("blobs", durable.Options{OpaqueValues: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,8 +89,8 @@ func TestFacadeOpenRefusesDatabaseWithOpaqueCollection(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := vibedb.Open(path, vibedb.WithDurability(profile)); !errors.Is(err, vibedb.ErrOpaqueCollection) {
-				t.Fatalf("Open error = %v, want ErrOpaqueCollection", err)
+			if _, err := vibedb.Open(path, vibedb.WithDurability(profile)); !errors.Is(err, vibedb.ErrOpaqueTable) {
+				t.Fatalf("Open error = %v, want ErrOpaqueTable", err)
 			}
 
 			// The refusal released every engine handle and mutated nothing.
@@ -99,9 +99,9 @@ func TestFacadeOpenRefusesDatabaseWithOpaqueCollection(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer engine.Close()
-			blobs, ok := engine.Collection("blobs")
+			blobs, ok := engine.Table("blobs")
 			if !ok {
-				t.Fatal("opaque collection disappeared")
+				t.Fatal("opaque table disappeared")
 			}
 			value, found, err := blobs.AppendRaw(nil, []byte("k"))
 			if err != nil || !found || !bytes.Equal(value, raw) {
@@ -111,7 +111,7 @@ func TestFacadeOpenRefusesDatabaseWithOpaqueCollection(t *testing.T) {
 	}
 }
 
-func TestOpenFileRefusesOpaqueCollectionAndLeavesDescriptorOpen(t *testing.T) {
+func TestOpenFileRefusesOpaqueTableAndLeavesDescriptorOpen(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "opaque-*.vdb")
 	if err != nil {
 		t.Fatal(err)
@@ -128,8 +128,8 @@ func TestOpenFileRefusesOpaqueCollectionAndLeavesDescriptorOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := vibedb.OpenFile(file, vibedb.AdvancedOptions{}); !errors.Is(err, vibedb.ErrOpaqueCollection) {
-		t.Fatalf("OpenFile error = %v, want ErrOpaqueCollection", err)
+	if _, err := vibedb.OpenFile(file, vibedb.AdvancedOptions{}); !errors.Is(err, vibedb.ErrOpaqueTable) {
+		t.Fatalf("OpenFile error = %v, want ErrOpaqueTable", err)
 	}
 	// The descriptor stays owned by the caller and usable by the engine.
 	collection, err = durable.Open(file, durable.Options{})

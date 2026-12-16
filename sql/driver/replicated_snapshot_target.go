@@ -56,7 +56,7 @@ func OpenReplicatedSnapshotTarget(
 	if !valid {
 		return nil, errors.Join(ErrReplicatedSnapshotStageProof, d.Close())
 	}
-	// A missing group may have caused normal collection recovery to clear its
+	// A missing group may have caused normal table recovery to clear its
 	// pending flag. Snapshot-only opens never authorize ordinary SQL/apply.
 	core.replicatedSeedPending = true
 	return d, nil

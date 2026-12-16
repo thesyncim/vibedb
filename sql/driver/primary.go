@@ -294,7 +294,11 @@ func (c *conn) bindPointPredicateKeys(
 			matchable bool
 			err       error
 		)
-		if operand.Kind == sqlast.OperandParam &&
+		// Literal numbers already have validated scalar spelling. Bind the
+		// parser's bytes directly instead of boxing a query.Number per call.
+		if operand.Kind == sqlast.OperandNumber {
+			c.pointKeyRaw, matchable, err = appendBoundedPrimaryNumber(c.pointKeyRaw, byteview.Bytes(operand.Text), maxKeyBytes)
+		} else if operand.Kind == sqlast.OperandParam &&
 			operand.Ordinal < len(args) {
 			if value, ok := args[operand.Ordinal].([]byte); ok {
 				c.pointKeyRaw, matchable, err =

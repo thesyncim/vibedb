@@ -164,7 +164,7 @@ func (p *Partitioner) CertifyCutover(
 	pre.routeGeneration = 0
 	pre.sealed = false
 	binary.BigEndian.PutUint64(workspace.capture.key[:], cursor.applied)
-	raw, found, err := capture.target.Collection.AppendRaw(
+	raw, found, err := capture.target.Table.AppendRaw(
 		workspace.capture.raw[:0], workspace.capture.key[:],
 	)
 	if err != nil || !found {
@@ -422,7 +422,7 @@ func (c *SourceCapture) nonDataSuffixLocked(
 	for applied := cursor.applied; applied < head; {
 		applied++
 		binary.BigEndian.PutUint64(workspace.key[:], applied)
-		raw, found, err := c.target.Collection.AppendRaw(workspace.raw[:0], workspace.key[:])
+		raw, found, err := c.target.Table.AppendRaw(workspace.raw[:0], workspace.key[:])
 		if err != nil || !found {
 			return false
 		}

@@ -799,7 +799,7 @@ func (c *PageCache) AdmitDirty(ref PageRef, src []byte, dirtyGeneration uint64) 
 
 // AdmitBufferedDirty admits one memory-only buffered-visible frame. It has no
 // committer descriptor, but remains writer-owned for the canonical in-place
-// lane until the collection rebases or discards its router handle.
+// lane until the table rebases or discards its router handle.
 func (c *PageCache) AdmitBufferedDirty(
 	ref PageRef, src []byte, dirtyGeneration uint64,
 ) error {

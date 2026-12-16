@@ -276,7 +276,7 @@ func TestLexSimplexSpaceEfficiency(t *testing.T) {
 		pgByName[s.Table] = s
 	}
 
-	// Measure per-table exact disk footprint by walking dirTin's individual collection files
+	// Measure per-table exact disk footprint by walking dirTin's individual table files
 	// AND computing per-table isolated measurements for the 3 largest tables (court_decisions, article_versions, diplomas)
 	// plus columnar article_versions_col!
 	var colLogicalTotal int64
@@ -360,7 +360,7 @@ func TestLexSimplexSpaceEfficiency(t *testing.T) {
 	printRow("1024-dim Vectors (1k Base64 f32)", int64(vecN*4096), diskVecB64)
 
 	// Per-table filename check + exact per-table breakdown
-	sb.WriteString("\n--- Collection Files in Row+Exact+TIN Directory ---\n")
+	sb.WriteString("\n--- Table Files in Row+Exact+TIN Directory ---\n")
 	_ = filepath.WalkDir(dirTin, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil

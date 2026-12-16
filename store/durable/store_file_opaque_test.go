@@ -13,7 +13,7 @@ import (
 
 func assertOpaqueValue(
 	t *testing.T,
-	collection *Collection,
+	collection *Table,
 	key, want []byte,
 ) {
 	t.Helper()
@@ -47,12 +47,12 @@ func TestOpaqueValuesCreateUpdateAndZeroOptionReopen(t *testing.T) {
 	}
 	if collection.primaryUnifiedOverlay != nil ||
 		collection.primaryConcurrentContexts != nil {
-		t.Fatal("opaque collection constructed a JSON overlay/concurrent lane")
+		t.Fatal("opaque table constructed a JSON overlay/concurrent lane")
 	}
 	if _, err := collection.CreateIndex(store.IndexDefinition{
 		Name: "value", Paths: []string{"/value"},
 	}); !errors.Is(err, ErrPrimaryCutoverUnsupported) {
-		t.Fatalf("CreateIndex on opaque collection = %v, want %v",
+		t.Fatalf("CreateIndex on opaque table = %v, want %v",
 			err, ErrPrimaryCutoverUnsupported)
 	}
 
@@ -121,19 +121,19 @@ func TestOpaqueValuesRejectJSONOnlyOptionsAndBulk(t *testing.T) {
 			options.SkipIndexes = []string{"/x"}
 		},
 		"schema": func(options *Options) {
-			options.Collection.Schema = testDurableStoreSchema(t)
+			options.Table.Schema = testDurableStoreSchema(t)
 		},
 		"shape tapes": func(options *Options) {
-			options.Collection.ShapeTapes = true
+			options.Table.ShapeTapes = true
 		},
 		"postings": func(options *Options) {
-			options.Collection.Postings = true
+			options.Table.Postings = true
 		},
 		"value dictionary": func(options *Options) {
-			options.Collection.ValueDict = true
+			options.Table.ValueDict = true
 		},
 		"structural index": func(options *Options) {
-			options.Collection.IndexOptions = document.IndexOptions{
+			options.Table.IndexOptions = document.IndexOptions{
 				MaxDepth: 8, HashKeys: true,
 			}
 		},
@@ -166,7 +166,7 @@ func TestOpaqueValuesRejectJSONOnlyOptionsAndBulk(t *testing.T) {
 	}
 	defer primaryFile.Close()
 	if _, err := CreateFromPrimary(
-		seedPrimaryCollection(t), primaryFile, base,
+		seedPrimaryTable(t), primaryFile, base,
 	); !errors.Is(err, ErrPrimaryCutoverUnsupported) {
 		t.Fatalf("CreateFromPrimary opaque = %v, want %v",
 			err, ErrPrimaryCutoverUnsupported)
@@ -187,9 +187,9 @@ func TestOpaqueValuesPersistedModeMismatchFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Open(file, Options{OpaqueValues: true}); err == nil {
-		t.Fatal("Open reinterpreted an ordinary JSON collection as opaque")
+		t.Fatal("Open reinterpreted an ordinary JSON table as opaque")
 	}
-	if (*Collection)(nil).HasOpaqueValues() {
-		t.Fatal("nil collection reports opaque values")
+	if (*Table)(nil).HasOpaqueValues() {
+		t.Fatal("nil table reports opaque values")
 	}
 }

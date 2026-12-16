@@ -104,7 +104,7 @@ func validateRecoveredPageCatalog(
 // OpenStatePageCatalog reads, authenticates, and parses the canonical page
 // catalog a selected state root names, under that root's own bounds. It is
 // read-only; offline verification uses it to recover the persisted index
-// definitions without opening the collection.
+// definitions without opening the table.
 func OpenStatePageCatalog(
 	file *os.File,
 	root StateRoot,

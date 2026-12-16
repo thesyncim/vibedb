@@ -39,18 +39,17 @@ func run() error {
 		return err
 	}
 
-	get, err := db.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
-	if err != nil {
-		return err
-	}
-	defer get.Close()
-
 	var rows vibedb.Cursor
-	if err := get.QueryInto(ctx, []any{1}, &rows); err != nil {
+	const lookup = "SELECT score FROM scores WHERE id = ?"
+	if err := db.QueryInto(ctx, lookup, []any{1}, &rows); err != nil {
 		return err
 	}
 	if rows.Next() {
-		score, _ := rows.Cell(0).Int64()
+		score, ok := rows.Cell(0).Int64()
+		if !ok {
+			rows.Close()
+			return fmt.Errorf("expected an integer score")
+		}
 		fmt.Println(score)
 	}
 	return rows.Close()
@@ -63,10 +62,27 @@ go get github.com/thesyncim/vibedb@main
 go run .
 ```
 
-The program prints `42`. Keep the prepared statement and cursor for the next
-lookup. Close the cursor before reusing it. The prepared integer lookup
-runs with **zero heap allocations after warmup** in memory and on disk.
-Creating the session, preparing SQL and storing new rows can allocate.
+The program prints `42`. Close the cursor before reusing it. This integer
+lookup runs with **zero heap allocations after warmup** in both memory and
+file sessions. Opening a database, compiling new SQL and inserting rows can
+allocate. [Measure the Go APIs](docs/benchmarks/README.md#embedded-sql-allocations).
+
+## Mix typed columns and JSON
+
+Keep IDs and scores in typed columns. Add a JSON column for details that
+vary by player. The [runnable example](examples/embedded/main.go) binds
+a JSON value as bytes and reads a nested field alongside the score.
+This lookup also runs without heap allocations after warmup in memory
+and on disk. The measurement includes reading both cells and closing
+the cursor. Printing the result is outside the measurement.
+
+```sql
+SELECT score, profile.team FROM scores WHERE id = ?;
+```
+
+Run `go run ./examples/embedded` from the repository root to print `blue 42`.
+See [tables, indexes and JSON](docs/data-model.md) for missing fields,
+whole-row writes and search.
 
 ## Choose a Go API
 
@@ -74,8 +90,9 @@ Creating the session, preparing SQL and storing new rows can allocate.
 | --- | --- |
 | Private in-memory session | `db := vibedb.OpenMemory()` |
 | [Persistent session](docs/getting-started.md) | `db, err := vibedb.Open("app.vdb")` |
-| One-off query | `rows, err := db.Query(ctx, sql, args...)` |
-| Repeated execution | `db.Prepare` then `QueryInto` or `Exec` |
+| Caller-owned cursor | `db.QueryInto(ctx, sql, args, &rows)` |
+| New cursor per call | `rows, err := db.Query(ctx, sql, args...)` |
+| Reuse several statements | `db.Prepare` then `QueryInto` or `Exec` |
 | Transaction with automatic cleanup | `vibedb.WithTx(ctx, db, vibedb.TxOptions{}, fn)` |
 | [Go database/sql adapter](docs/api/sql.md) | `driver.OpenPool("app.vdb")` or `driver.OpenMemory()` |
 | Replicated SQL | [Start a three-node cluster](docs/operations/local-cluster.md) |
@@ -83,9 +100,10 @@ Creating the session, preparing SQL and storing new rows can allocate.
 Use each session from one goroutine at a time. See [the SQL guide](docs/api/sql.md)
 for memory-mode limits, connection pooling and transactions.
 
-**Migrating from the collection API?** Change the import to
-[`github.com/thesyncim/vibedb/documents`](docs/api/native.md). Existing collection
-directories keep their format. The root `Open` now takes a SQL catalog filename.
+Upgrading from the earlier Go API? The root `Open` takes a SQL catalog
+filename. For existing keyed document directories, use the
+[`documents` package](docs/api/native.md). Open a table with `db.Table("users")`
+or `tx.Table("users")`. The directory format is unchanged.
 
 VibeDB is in development. Check [compatibility](docs/status.md) before upgrading.
 

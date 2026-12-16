@@ -18,8 +18,8 @@ func durableTinCorpus(t *testing.T, indexes []store.IndexDefinition) *durable.Sn
 	}
 	t.Cleanup(func() { _ = file.Close() })
 	collection, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8},
-		Indexes:    indexes,
+		Table:   store.Options{ChunkDocuments: 8},
+		Indexes: indexes,
 	})
 	if err != nil {
 		t.Fatal(err)

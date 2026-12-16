@@ -30,9 +30,9 @@ func TestSQLSetValuesOperandsAllModesRootTailsAndParameters(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer statement.Release()
-			if statement.Collection() != "" || statement.RequiresCatalog() {
+			if statement.Table() != "" || statement.RequiresCatalog() {
 				t.Fatalf("source-independent classification = %q/%v",
-					statement.Collection(), statement.RequiresCatalog())
+					statement.Table(), statement.RequiresCatalog())
 			}
 			if got := statement.Columns(); !reflect.DeepEqual(got, []string{"column1"}) {
 				t.Fatalf("columns = %v", got)
@@ -105,13 +105,13 @@ func TestSQLSetTableRootCTESharingAndFirstMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Release()
-	if root.Collection() != "set_left" || root.RequiresCatalog() {
+	if root.Table() != "set_left" || root.RequiresCatalog() {
 		t.Fatalf("TABLE root classification = %q/%v",
-			root.Collection(), root.RequiresCatalog())
+			root.Table(), root.RequiresCatalog())
 	}
 	var rootExecution Exec
 	rootCursor, err := root.RunInto(
-		&rootExecution, FromDatabase(database.Snapshot(), root.Collection()), nil,
+		&rootExecution, FromDatabase(database.Snapshot(), root.Table()), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestSQLSetTableRootCTESharingAndFirstMetadata(t *testing.T) {
 	var groupedExecution Exec
 	groupedCursor, err := grouped.RunInto(
 		&groupedExecution,
-		FromDatabase(database.Snapshot(), grouped.Collection()),
+		FromDatabase(database.Snapshot(), grouped.Table()),
 		[]any{int64(2), int64(3)},
 	)
 	if err != nil {
@@ -161,7 +161,7 @@ func TestSQLSetTableRootCTESharingAndFirstMetadata(t *testing.T) {
 	var execution Exec
 	cursor, err := statement.RunInto(
 		&execution,
-		FromDatabase(database.Snapshot(), statement.Collection()),
+		FromDatabase(database.Snapshot(), statement.Table()),
 		[]any{int64(2)},
 	)
 	if err != nil {
@@ -203,7 +203,7 @@ func TestSQLSetTableRootCTESharingAndFirstMetadata(t *testing.T) {
 		var chainExecution Exec
 		chainCursor, runErr := chain.RunInto(
 			&chainExecution,
-			FromDatabase(database.Snapshot(), chain.Collection()), nil,
+			FromDatabase(database.Snapshot(), chain.Table()), nil,
 		)
 		if runErr != nil {
 			chain.Release()

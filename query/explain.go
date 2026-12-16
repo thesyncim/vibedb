@@ -62,25 +62,25 @@ type explainDocument struct {
 
 type explainPlan struct {
 	Node                  string            `json:"node"`
-	Collection            string            `json:"collection,omitempty"`
+	Table                 string            `json:"table,omitempty"`
 	AccessPath            string            `json:"access_path"`
 	ColumnarProjectedCols *int              `json:"columnar_projected_cols,omitempty"`
 	Scope                 string            `json:"scope"`
-	FilterColumns []string          `json:"filter_columns,omitempty"`
-	LateColumns   []string          `json:"late_columns,omitempty"`
-	Output        []string          `json:"output,omitempty"`
-	Where         string            `json:"where,omitempty"`
-	Predicate     *explainPredicate `json:"predicate,omitempty"`
-	GroupBy       []string          `json:"group_by,omitempty"`
-	OrderBy       []string          `json:"order_by,omitempty"`
-	Limit         *int              `json:"limit,omitempty"`
-	Aggregate     bool              `json:"aggregate,omitempty"`
-	SingleRow     bool              `json:"single_row,omitempty"`
-	Joins         []explainJoin     `json:"joins,omitempty"`
-	Marks         []explainMark     `json:"marks,omitempty"`
-	CTEs          []explainCTE      `json:"ctes,omitempty"`
-	Windows       []explainWindow   `json:"windows,omitempty"`
-	Analyze       *explainAnalyze   `json:"analyze,omitempty"`
+	FilterColumns         []string          `json:"filter_columns,omitempty"`
+	LateColumns           []string          `json:"late_columns,omitempty"`
+	Output                []string          `json:"output,omitempty"`
+	Where                 string            `json:"where,omitempty"`
+	Predicate             *explainPredicate `json:"predicate,omitempty"`
+	GroupBy               []string          `json:"group_by,omitempty"`
+	OrderBy               []string          `json:"order_by,omitempty"`
+	Limit                 *int              `json:"limit,omitempty"`
+	Aggregate             bool              `json:"aggregate,omitempty"`
+	SingleRow             bool              `json:"single_row,omitempty"`
+	Joins                 []explainJoin     `json:"joins,omitempty"`
+	Marks                 []explainMark     `json:"marks,omitempty"`
+	CTEs                  []explainCTE      `json:"ctes,omitempty"`
+	Windows               []explainWindow   `json:"windows,omitempty"`
+	Analyze               *explainAnalyze   `json:"analyze,omitempty"`
 }
 
 type explainWindow struct {
@@ -126,7 +126,7 @@ type explainCTE struct {
 }
 
 type explainJoin struct {
-	Collection      string           `json:"collection"`
+	Table           string           `json:"table"`
 	Type            string           `json:"type"`
 	AccessPath      string           `json:"access_path"`
 	OuterPath       string           `json:"outer_path,omitempty"`
@@ -149,7 +149,7 @@ type explainJoin struct {
 // Kind and Operator retain the authored SQL distinction needed to interpret
 // NULL and cardinality behavior.
 type explainMark struct {
-	Collection string           `json:"collection"`
+	Table      string           `json:"table"`
 	Kind       string           `json:"kind"`
 	AccessPath string           `json:"access_path"`
 	Keys       []explainJoinKey `json:"keys"`
@@ -291,7 +291,7 @@ func (p *plan) explainJSONAnalysis(
 	}
 	plan := explainPlan{
 		Node:          node,
-		Collection:    collection,
+		Table:         collection,
 		AccessPath:    explainAccessPath(sourcePlan.where, sourcePlan.valuePaths, len(sourcePlan.joins), options),
 		Scope:         "logical",
 		FilterColumns: explainColumns(sourcePlan.valuePaths, sourcePlan.filterCols),
@@ -374,7 +374,7 @@ func (p *plan) explainJSONAnalysis(
 			}
 		}
 		plan.Joins = append(plan.Joins, explainJoin{
-			Collection: join.collection,
+			Table:      join.collection,
 			Type:       joinType,
 			AccessPath: access,
 			OuterPath:  sourcePlan.valuePaths[join.outerPath].spec,
@@ -387,7 +387,7 @@ func (p *plan) explainJSONAnalysis(
 	for i := range sourcePlan.marks {
 		mark := &sourcePlan.marks[i]
 		explained := explainMark{
-			Collection: mark.collection,
+			Table:      mark.collection,
 			Kind:       explainCorrelatedMarkKind(mark.kind),
 			AccessPath: explainCorrelatedMarkAccessPath(mark.kind),
 			KeyCount:   min(len(mark.outer), len(mark.innerKeys)),
@@ -574,7 +574,7 @@ func (s *Statement) explainJSON(
 		context.relationJoins = window.input.explainRelationJoins(analysis != nil)
 	}
 	return p.explainJSONAnalysis(
-		s.Collection(), s.outputs, options, analysis, &context,
+		s.Table(), s.outputs, options, analysis, &context,
 	)
 }
 

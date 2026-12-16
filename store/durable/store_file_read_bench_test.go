@@ -33,22 +33,22 @@ var benchReadCountries = []string{"PT", "ES", "FR", "DE", "IT", "NL", "SE", "NO"
 
 func benchReadKey(i int) string { return fmt.Sprintf("user-%09d", i) }
 
-// openBenchReadCollection builds the corpus through the bulk path and reopens
+// openBenchReadTable builds the corpus through the bulk path and reopens
 // it, so the measured store is the one a caller gets from CreateFrom. The
 // resident budget is deliberately larger than the file: this benchmark exists
 // to measure the warm, no-I/O read path, and any miss would measure the device
 // instead.
-func openBenchReadCollection(tb testing.TB, count int) (*Collection, func()) {
+func openBenchReadTable(tb testing.TB, count int) (*Table, func()) {
 	tb.Helper()
-	return openBenchReadCollectionWithOptions(tb, count, Options{
+	return openBenchReadTableWithOptions(tb, count, Options{
 		ResidentBytes: 64 << 20,
 		Backend:       BackendPortable,
 	})
 }
 
-func openBenchReadCollectionWithOptions(
+func openBenchReadTableWithOptions(
 	tb testing.TB, count int, options Options,
-) (*Collection, func()) {
+) (*Table, func()) {
 	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "read.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
@@ -98,7 +98,7 @@ func benchMaskedReadOptions() Options {
 // storage-format promotion from silently turning the benchmark into a setup
 // failure or an empty scan.
 func benchOneMaskPerLiveTile(
-	tb testing.TB, collection *Collection, snapshot *Snapshot,
+	tb testing.TB, collection *Table, snapshot *Snapshot,
 ) []store.Mask {
 	tb.Helper()
 	router := collection.primaryRouter.Load()
@@ -154,7 +154,7 @@ func benchOneMaskPerLiveTile(
 }
 
 func TestBenchReadMaskedFixture(t *testing.T) {
-	collection, done := openBenchReadCollectionWithOptions(
+	collection, done := openBenchReadTableWithOptions(
 		t, 1_000, benchMaskedReadOptions(),
 	)
 	defer done()
@@ -194,8 +194,8 @@ func benchReadProbeOrder(count int) []int {
 // resident, so what it measures is directory descent, lease traffic, and
 // per-call snapshot setup rather than the device.
 //
-// The two arms exist because they answer different questions. "collection"
-// is Collection.AppendRaw, the convenience form a caller reaches for first,
+// The two arms exist because they answer different questions. "table"
+// is Table.AppendRaw, the convenience form a caller reaches for first,
 // which takes and drops a generation lease per call. "snapshot" is the same
 // work under one caller-held Snapshot. The gap between them is the price of
 // the convenience form, and it is the number this benchmark was written to
@@ -204,7 +204,7 @@ func BenchmarkFileStorePointRead(b *testing.B) {
 	if testing.Short() {
 		b.Skip("100k-document corpus is too slow for -short")
 	}
-	collection, done := openBenchReadCollection(b, benchReadCorpusSize)
+	collection, done := openBenchReadTable(b, benchReadCorpusSize)
 	defer done()
 	order := benchReadProbeOrder(benchReadCorpusSize)
 
@@ -280,7 +280,7 @@ func reportReadResidency(b *testing.B, stats, base Stats) {
 // that says whether a scan amortizes its buffer pool over a chunk: at the
 // default 64-document chunk width a correct scan sits near 1/64, and anything
 // approaching 1.0 means it is re-acquiring the same extent for every row on it.
-func reportScanPerDocument(b *testing.B, collection *Collection, base Stats, documents int) {
+func reportScanPerDocument(b *testing.B, collection *Table, base Stats, documents int) {
 	b.Helper()
 	if b.N == 0 || documents == 0 {
 		return
@@ -293,7 +293,7 @@ func reportScanPerDocument(b *testing.B, collection *Collection, base Stats, doc
 	b.ReportMetric(float64(stats.CacheMisses-base.CacheMisses)/total, "miss/doc")
 }
 
-func benchmarkFileStoreScan(b *testing.B, collection *Collection) {
+func benchmarkFileStoreScan(b *testing.B, collection *Table) {
 	b.Helper()
 	snapshot, err := collection.Snapshot()
 	if err != nil {
@@ -332,7 +332,7 @@ func BenchmarkFileStoreScan(b *testing.B) {
 	if testing.Short() {
 		b.Skip("100k-document corpus is too slow for -short")
 	}
-	collection, done := openBenchReadCollection(b, benchReadCorpusSize)
+	collection, done := openBenchReadTable(b, benchReadCorpusSize)
 	defer done()
 	benchmarkFileStoreScan(b, collection)
 }
@@ -345,7 +345,7 @@ func BenchmarkFileStoreScanMasked(b *testing.B) {
 	if testing.Short() {
 		b.Skip("100k-document corpus is too slow for -short")
 	}
-	collection, done := openBenchReadCollectionWithOptions(
+	collection, done := openBenchReadTableWithOptions(
 		b, benchReadCorpusSize, benchMaskedReadOptions(),
 	)
 	defer done()

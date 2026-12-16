@@ -708,9 +708,9 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 
 	buildRefDB := func(tables []string, rows [][]shardservice.Cell) store.DatabaseSnapshot {
 		var db store.Database
-		cols := make([]*store.Collection, len(tables))
+		cols := make([]*store.Table, len(tables))
 		for i, name := range tables {
-			c, err := db.CreateCollection(name, store.Options{})
+			c, err := db.CreateTable(name, store.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -758,7 +758,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		// Reference: unoptimized execution in authored FROM order.
 		var refExec query.Exec
 		defer refExec.Release()
-		cur, err := refCompiled.RunInto(&refExec, query.FromDatabase(buildRefDB(tables, rows), refCompiled.Collection()), nil)
+		cur, err := refCompiled.RunInto(&refExec, query.FromDatabase(buildRefDB(tables, rows), refCompiled.Table()), nil)
 		if err != nil {
 			t.Fatalf("ref RunInto: %v", err)
 		}
@@ -794,8 +794,8 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 			`SELECT d.dlabel, f.id, f.val FROM dim AS d INNER JOIN fact AS f ON d.id = f.dim_id ORDER BY f.id`,
 			tables, rows,
 			func(t *testing.T, s *query.Statement) {
-				if s.Collection() != "fact" {
-					t.Fatalf("expected 2-way small INNER JOIN big to swap driving side to fact, got %q", s.Collection())
+				if s.Table() != "fact" {
+					t.Fatalf("expected 2-way small INNER JOIN big to swap driving side to fact, got %q", s.Table())
 				}
 			},
 		)
@@ -810,7 +810,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		var env struct {
 			Plan struct {
 				Joins []struct {
-					Collection string `json:"collection"`
+					Table string `json:"table"`
 				} `json:"joins"`
 			} `json:"plan"`
 		}
@@ -819,7 +819,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		}
 		out := make([]string, len(env.Plan.Joins))
 		for i, j := range env.Plan.Joins {
-			out[i] = j.Collection
+			out[i] = j.Table
 		}
 		return out
 	}
@@ -1147,7 +1147,7 @@ func buildBenchNamedSnapshots(b *testing.B, tables []string, inputRows [][]shard
 	b.Helper()
 	tableCounts := make([]int, len(tables))
 	builders := make([]*store.Builder, len(tables))
-	collections := make([]*store.Collection, len(tables))
+	collections := make([]*store.Table, len(tables))
 	for _, row := range inputRows {
 		idx, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
 		tableCounts[idx]++
@@ -1160,7 +1160,7 @@ func buildBenchNamedSnapshots(b *testing.B, tables []string, inputRows [][]shard
 				b.Fatal(err)
 			}
 		} else {
-			collections[i] = &store.Collection{}
+			collections[i] = &store.Table{}
 		}
 	}
 	var keyBuf [24]byte
@@ -1216,7 +1216,7 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer compiled.Release()
-		src := query.FromNamedSnapshots(threeWayNamed, compiled.Collection())
+		src := query.FromNamedSnapshots(threeWayNamed, compiled.Table())
 		var exec query.Exec
 		defer exec.Release()
 		exec.Options.ResultRows = int(min(profile.MaxAggregateRows, uint64(^uint(0)>>1)))
@@ -1247,7 +1247,7 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 		if err := optimizeCoordinatorStatementJoins(compiled, nil, threeWayTables, threeWayCounts, nil); err != nil {
 			b.Fatal(err)
 		}
-		src := query.FromNamedSnapshots(threeWayNamed, compiled.Collection())
+		src := query.FromNamedSnapshots(threeWayNamed, compiled.Table())
 		var exec query.Exec
 		defer exec.Release()
 		exec.Options.ResultRows = int(min(profile.MaxAggregateRows, uint64(^uint(0)>>1)))
@@ -1322,7 +1322,7 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer compiled.Release()
-		src := query.FromNamedSnapshots(twoWayNamed, compiled.Collection())
+		src := query.FromNamedSnapshots(twoWayNamed, compiled.Table())
 		var exec query.Exec
 		defer exec.Release()
 		exec.Options.ResultRows = int(min(profile.MaxAggregateRows, uint64(^uint(0)>>1)))
@@ -1353,7 +1353,7 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 		if err := optimizeCoordinatorStatementJoins(compiled, nil, twoWayTables, twoWayCounts, nil); err != nil {
 			b.Fatal(err)
 		}
-		src := query.FromNamedSnapshots(twoWayNamed, compiled.Collection())
+		src := query.FromNamedSnapshots(twoWayNamed, compiled.Table())
 		var exec query.Exec
 		defer exec.Release()
 		exec.Options.ResultRows = int(min(profile.MaxAggregateRows, uint64(^uint(0)>>1)))
@@ -1433,7 +1433,7 @@ func evalCoordinatorRowsNoJoinOptBench(
 	profile Profile,
 ) ([][]shardservice.Cell, error) {
 	builders := make([]*store.Builder, len(tables))
-	collections := make([]*store.Collection, len(tables))
+	collections := make([]*store.Table, len(tables))
 	tableCounts := make([]int, len(tables))
 	for _, row := range inputRows {
 		idx, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
@@ -1447,7 +1447,7 @@ func evalCoordinatorRowsNoJoinOptBench(
 				return nil, err
 			}
 		} else {
-			collections[i] = &store.Collection{}
+			collections[i] = &store.Table{}
 		}
 	}
 	var keyBuf [24]byte
@@ -1480,7 +1480,7 @@ func evalCoordinatorRowsNoJoinOptBench(
 		}
 		named[i] = query.NamedSnapshot{Name: table, Snapshot: snap}
 	}
-	src := query.FromNamedSnapshots(named, compiled.Collection())
+	src := query.FromNamedSnapshots(named, compiled.Table())
 	var exec query.Exec
 	defer exec.Release()
 	exec.Options.ResultRows = int(min(profile.MaxAggregateRows, uint64(^uint(0)>>1)))

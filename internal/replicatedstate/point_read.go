@@ -39,7 +39,7 @@ type PointReadResult struct {
 }
 
 // PointReadInto reads the hidden intent and selected row under the machine's
-// publication read lock. Every collection is exclusively mutated by this
+// publication read lock. Every table is exclusively mutated by this
 // machine, so independent live reads can share the lock while both still
 // belong to the same completed applied state. No detached snapshot escapes and
 // no physical checkpoint is needed to materialize one.
@@ -68,7 +68,7 @@ func (m *Machine) PointReadAdmittedInto(
 ) (PointReadResult, error) {
 	if m == nil || relation == 0 || int(relation) > len(m.relations) ||
 		len(key) == 0 || minimumApplied == 0 || maxValueBytes < 0 {
-		return PointReadResult{}, ErrInvalidCollection
+		return PointReadResult{}, ErrInvalidTable
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -77,7 +77,7 @@ func (m *Machine) PointReadAdmittedInto(
 	}
 	selected := m.relations[int(relation)-1]
 	if selected.id != relation || len(key) > selected.target.Limits.MaxKeyBytes {
-		return PointReadResult{}, ErrInvalidCollection
+		return PointReadResult{}, ErrInvalidTable
 	}
 	if !relationOwnsPoint(selected, key, m.state.Binding.OwnedRange) {
 		return PointReadResult{}, ErrWrongBinding
@@ -92,11 +92,11 @@ func (m *Machine) PointReadAdmittedInto(
 	// Apply and activation hold m.mu until the entire bundle is published. The
 	// live primary router includes acknowledged overlay mutations even when
 	// the rooted physical graph still belongs to an older checkpoint. When the
-	// machine exclusively owns its collections via CheckpointGroup and tracks
-	// zero active intent rows, no intent key can exist in system.Collection.
+	// machine exclusively owns its tables via CheckpointGroup and tracks
+	// zero active intent rows, no intent key can exist in system.Table.
 	if m.checkpointGroup == nil || m.state.TransactionIntentRows != 0 {
 		_, blocked, intentErr := lookupTransactionIntentOwner(
-			pointSnapshot{live: m.system.Collection}, relation, key,
+			pointSnapshot{live: m.system.Table}, relation, key,
 		)
 		if intentErr != nil {
 			return PointReadResult{}, m.fail(intentErr)
@@ -105,7 +105,7 @@ func (m *Machine) PointReadAdmittedInto(
 			return PointReadResult{}, ErrTransactionIntentActive
 		}
 	}
-	value, found, err := selected.target.Collection.AppendRawAdmitted(dst[:0], key, admission)
+	value, found, err := selected.target.Table.AppendRawAdmitted(dst[:0], key, admission)
 	if err != nil {
 		if errors.Is(err, ErrPointReadNotAdmitted) {
 			return PointReadResult{}, err
@@ -135,7 +135,7 @@ func (m *Machine) PointReadAdmittedInto(
 // compatibility keeps unsplit global-index images readable without allowing a
 // narrowed source to serve keys that may belong to a child.
 func relationOwnsPoint(
-	relation relationCollection,
+	relation relationTable,
 	key []byte,
 	owned distribution.KeyRange,
 ) bool {

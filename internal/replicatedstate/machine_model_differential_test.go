@@ -560,7 +560,7 @@ func (d *machineModelDriver) generateSchema() bool {
 	from := d.model.binding
 	to := from
 	to.SchemaGeneration++
-	specs := relationBundleCollections(d.fixture.base, d.fixture.global, d.fixture.index, d.fixture.second)
+	specs := relationBundleTables(d.fixture.base, d.fixture.global, d.fixture.index, d.fixture.second)
 	audit, err := AuditSchemaImages(to, specs)
 	if err != nil {
 		d.fatalf("schema image audit: %v", err)
@@ -1767,7 +1767,7 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 			want.binding.OwnershipEpoch, want.binding.RoutingVersion, want.binding.RouteGeneration,
 			want.replicaSetVersion)
 	}
-	targets := [machineModelRelations]CollectionTarget{fixture.base, fixture.global}
+	targets := [machineModelRelations]TableTarget{fixture.base, fixture.global}
 	// Lane: single point reads of every key, present or not.
 	var reads []PointRead
 	for relation := 1; relation <= machineModelRelations; relation++ {
@@ -1878,7 +1878,7 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 		}
 		slices.Sort(wantKeys)
 		var gotKeys []string
-		for _, key := range exactIndexKeys(d.t, fixture.base.Collection, fixture.index.Name, []byte(needle)) {
+		for _, key := range exactIndexKeys(d.t, fixture.base.Table, fixture.index.Name, []byte(needle)) {
 			gotKeys = append(gotKeys, string(key))
 		}
 		slices.Sort(gotKeys)
@@ -1928,7 +1928,7 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 		lane := fmt.Sprintf("point read relation %d after the cuts", relation)
 		for index := 0; index < machineModelKeys; index++ {
 			key := d.key(index)
-			raw, found, err := targets[relation-1].Collection.AppendRaw(nil, key)
+			raw, found, err := targets[relation-1].Table.AppendRaw(nil, key)
 			wantValue, present := want.rows[relation-1][string(key)]
 			if err != nil || found != present || string(raw) != wantValue {
 				check.fail(lane, "%s = %.24q,%v err=%v; model %.24q,%v", key, raw, found, err, wantValue, present)
@@ -1938,23 +1938,23 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	return check
 }
 
-// closeFixtureFunc releases one bundle's checkpoint group, collections and
+// closeFixtureFunc releases one bundle's checkpoint group, tables and
 // log. Repeated calls are harmless; test cleanups call Close again.
 func (d *machineModelDriver) closeFixtureFunc(fixture relationBundleFixture) func() {
 	return func() {
 		if fixture.group != nil {
 			_ = fixture.group.Close()
 		}
-		for _, target := range []CollectionTarget{fixture.system, fixture.base, fixture.global} {
-			if target.Collection != nil {
-				_ = target.Collection.Close()
+		for _, target := range []TableTarget{fixture.system, fixture.base, fixture.global} {
+			if target.Table != nil {
+				_ = target.Table.Close()
 			}
 		}
 		_ = fixture.log.Close()
 	}
 }
 
-// machineModelSystemOptions are the system collection's options: a request
+// machineModelSystemOptions are the system table's options: a request
 // ledger needs room for its largest command and its widest delete batch.
 var machineModelSystemOptions = durable.Options{
 	OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
@@ -1969,7 +1969,7 @@ var machineModelSystemOptions = durable.Options{
 func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixture {
 	t.Helper()
 	dir := t.TempDir()
-	create := func(name string, options durable.Options) CollectionTarget {
+	create := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -1983,7 +1983,7 @@ func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixt
 		return targetOf(collection)
 	}
 	index := store.IndexDefinition{Name: "by_email", Paths: []string{"/email"}}
-	system := systemTargetOf(create("system", machineModelSystemOptions).Collection)
+	system := systemTargetOf(create("system", machineModelSystemOptions).Table)
 	base := create("base", durable.Options{Indexes: []store.IndexDefinition{index}})
 	global := create("global", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -1991,10 +1991,10 @@ func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixt
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	group, err := durable.NewCheckpointGroup(log, []durable.NamedCollection{
-		{Name: systemCollectionName, Collection: system.Collection},
-		{Name: "base", Collection: base.Collection},
-		{Name: "global", Collection: global.Collection},
+	group, err := durable.NewCheckpointGroup(log, []durable.NamedTable{
+		{Name: systemTableName, Table: system.Table},
+		{Name: "base", Table: base.Table},
+		{Name: "global", Table: global.Table},
 	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
 	if err != nil {
 		t.Fatal(err)
@@ -2008,7 +2008,7 @@ func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixt
 	}
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 3, MaxDocuments: max(documents, system.Limits.MaxDistinctMutations),
+			MaxTables: 3, MaxDocuments: max(documents, system.Limits.MaxDistinctMutations),
 			MaxBytes: 128 << 20,
 		},
 		MaxSessions: 128, RetryWindow: 8, CheckpointGroup: group,
@@ -2017,7 +2017,7 @@ func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixt
 	}
 	binding := testBinding()
 	machine, err := OpenBundle(binding, testBootstrap(), system,
-		relationBundleCollections(base, global, index, second), log, options)
+		relationBundleTables(base, global, index, second), log, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2043,14 +2043,14 @@ func openMachineModelBundle(t testing.TB, template relationBundleFixture, dir st
 		t.Cleanup(func() { _ = file.Close() })
 		return file
 	}
-	collections, log, group, err := durable.OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := durable.OpenTablesWithCheckpointGroup(
 		dir, durable.TxnLogOptions{},
-		[]durable.TransactionCollectionOpen{
+		[]durable.TransactionTableOpen{
 			{File: open("system"), Options: machineModelSystemOptions},
 			{File: open("base"), Options: durable.Options{Indexes: []store.IndexDefinition{template.index}}},
 			{File: open("global"), Options: durable.Options{}},
 		},
-		[]string{systemCollectionName, "base", "global"},
+		[]string{systemTableName, "base", "global"},
 		durable.CheckpointGroupOptions{CheckpointEvery: 1024},
 	)
 	if err != nil {
@@ -2066,7 +2066,7 @@ func openMachineModelBundle(t testing.TB, template relationBundleFixture, dir st
 		dir: dir, options: options,
 	}
 	machine, err := OpenBundle(template.binding, testBootstrap(), system,
-		relationBundleCollections(base, global, template.index, template.second), log, options)
+		relationBundleTables(base, global, template.index, template.second), log, options)
 	if err != nil {
 		_ = group.Close()
 		for _, collection := range collections {

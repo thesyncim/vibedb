@@ -81,7 +81,7 @@ func runRecursiveDefinitionFixture(
 	tb.Helper()
 	cursor, err := fixture.owner.RunInto(
 		exec,
-		FromDatabase(snapshot, fixture.owner.Collection()),
+		FromDatabase(snapshot, fixture.owner.Table()),
 		[]any{int64(start), true},
 	)
 	if err != nil {
@@ -179,7 +179,7 @@ func TestRecursiveCTEDefinitionCancellationBudgetAndBoundsAreAtomic(t *testing.T
 	cancel.Cancel()
 	exec.Options = ExecOptions{IntermediateBytes: -1, Cancel: &cancel}
 	_, err := fixture.owner.RunInto(
-		&exec, FromDatabase(snapshot, fixture.owner.Collection()),
+		&exec, FromDatabase(snapshot, fixture.owner.Table()),
 		[]any{int64(0), true},
 	)
 	if !errors.Is(err, ErrCanceled) {
@@ -190,7 +190,7 @@ func TestRecursiveCTEDefinitionCancellationBudgetAndBoundsAreAtomic(t *testing.T
 	cancel.Reset()
 	exec.Options = ExecOptions{IntermediateBytes: 1, Cancel: &cancel}
 	_, err = fixture.owner.RunInto(
-		&exec, FromDatabase(snapshot, fixture.owner.Collection()),
+		&exec, FromDatabase(snapshot, fixture.owner.Table()),
 		[]any{int64(0), true},
 	)
 	if !errors.Is(err, ErrIntermediateBudget) {
@@ -210,7 +210,7 @@ func TestRecursiveCTEDefinitionCancellationBudgetAndBoundsAreAtomic(t *testing.T
 	defer bounded.release()
 	var boundedExec Exec
 	_, err = bounded.owner.RunInto(
-		&boundedExec, FromDatabase(snapshot, bounded.owner.Collection()),
+		&boundedExec, FromDatabase(snapshot, bounded.owner.Table()),
 		[]any{int64(0), true},
 	)
 	if !errors.Is(err, ErrRecursiveRows) {
@@ -321,7 +321,7 @@ func TestRecursiveCTEDefinitionDefusesSingleReferenceBeforePublication(t *testin
 	_, snapshot := recursiveStatementDatabase(t, edges)
 	var exec Exec
 	cursor, err := owner.RunInto(
-		&exec, FromDatabase(snapshot, owner.Collection()),
+		&exec, FromDatabase(snapshot, owner.Table()),
 		[]any{int64(0), true},
 	)
 	if err != nil {
@@ -359,7 +359,7 @@ func TestRecursiveCTEDefinitionIndependentStatementsRaceSafe(t *testing.T) {
 			defer wait.Done()
 			var exec Exec
 			cursor, err := fixture.owner.RunInto(
-				&exec, FromDatabase(snapshot, fixture.owner.Collection()),
+				&exec, FromDatabase(snapshot, fixture.owner.Table()),
 				[]any{int64(0), true},
 			)
 			rows := 0
@@ -415,7 +415,7 @@ func TestRecursiveCTEDefinitionValidationRejectsSchemaMismatch(t *testing.T) {
 	_, snapshot := recursiveStatementDatabase(t, nil)
 	var exec Exec
 	cursor, runErr := owner.RunInto(
-		&exec, FromDatabase(snapshot, owner.Collection()),
+		&exec, FromDatabase(snapshot, owner.Table()),
 		[]any{int64(0), int64(7)},
 	)
 	rows := 0

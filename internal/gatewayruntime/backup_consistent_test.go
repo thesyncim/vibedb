@@ -135,8 +135,8 @@ func newConsistentShardFixture(t *testing.T, shardName string, seed byte, member
 		_ = sysFile.Close()
 		_ = userFile.Close()
 	})
-	colLimits := func(col *durable.Collection) replicatedstate.CollectionLimits {
-		return replicatedstate.CollectionLimits{
+	colLimits := func(col *durable.Table) replicatedstate.TableLimits {
+		return replicatedstate.TableLimits{
 			MaxDocumentBytes:     col.MaxDocumentBytes(),
 			MaxKeyBytes:          col.MaxKeyBytes(),
 			MaxBatchBytes:        col.MaxBatchBytes(),
@@ -146,15 +146,15 @@ func newConsistentShardFixture(t *testing.T, shardName string, seed byte, member
 	machine, err := replicatedstate.Open(
 		binding,
 		bootstrap,
-		replicatedstate.CollectionTarget{
-			Collection: sysCol,
+		replicatedstate.TableTarget{
+			Table:      sysCol,
 			Limits:     colLimits(sysCol),
 			Validation: replicatedstate.ValidationOpaqueBinary,
 		},
-		replicatedstate.UserCollection{
+		replicatedstate.UserTable{
 			Name: "docs",
-			Target: replicatedstate.CollectionTarget{
-				Collection:       userCol,
+			Target: replicatedstate.TableTarget{
+				Table:            userCol,
 				Limits:           colLimits(userCol),
 				Validation:       replicatedstate.ValidationDeterministicMutation,
 				ValidationDigest: [32]byte{1, 3, 3, 7},
@@ -166,9 +166,9 @@ func newConsistentShardFixture(t *testing.T, shardName string, seed byte, member
 			MaxSessions: 4,
 			RetryWindow: 4,
 			TxnLimits: durable.TxnLimits{
-				MaxCollections: 4,
-				MaxDocuments:   replicatedstate.MaxDistinctMutations + 16,
-				MaxBytes:       64 << 20,
+				MaxTables:    4,
+				MaxDocuments: replicatedstate.MaxDistinctMutations + 16,
+				MaxBytes:     64 << 20,
 			},
 		},
 	)

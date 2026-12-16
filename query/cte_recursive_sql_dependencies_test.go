@@ -74,7 +74,7 @@ func TestRecursiveSQLBridgePrecedingCTEsShareOwnerFrameAndSnapshot(t *testing.T)
 	var execution Exec
 	got := recursiveSQLIntRows(
 		t, statement, &execution,
-		FromDatabase(snapshot, statement.Collection()),
+		FromDatabase(snapshot, statement.Table()),
 		[]any{true, int64(0), int64(5)},
 	)
 	if want := []int{0, 1, 2, 3, 4, 5}; !reflect.DeepEqual(got, want) {
@@ -151,7 +151,7 @@ func TestRecursiveSQLBridgeSequentialDefinitionsDependOnPriorFixpoint(t *testing
 	var execution Exec
 	got := recursiveSQLIntRows(
 		t, statement, &execution,
-		FromDatabase(snapshot, statement.Collection()),
+		FromDatabase(snapshot, statement.Table()),
 		[]any{int64(0), true, int64(2), true, int64(5)},
 	)
 	if want := []int{2, 3, 4, 5}; !reflect.DeepEqual(got, want) {
@@ -192,7 +192,7 @@ func TestRecursiveSQLBridgeDependencyCancellationBudgetsAtomicAndReusable(t *tes
 			statement.Release()
 		}
 	}()
-	source := FromDatabase(snapshot, statement.Collection())
+	source := FromDatabase(snapshot, statement.Table())
 	args := []any{int64(0), true, int64(2), true, int64(5)}
 	var cancel CancelFlag
 	var execution Exec
@@ -273,7 +273,7 @@ func TestRecursiveSQLBridgeDependencyWarmedExecutionZeroAlloc(t *testing.T) {
 	execution.Options = ExecOptions{
 		IntermediateBytes: -1, ResultRows: -1, ResultBytes: -1,
 	}
-	source := FromDatabase(snapshot, statement.Collection())
+	source := FromDatabase(snapshot, statement.Table())
 	args := []any{int64(0), true, int64(2), true, int64(5)}
 	run := func() {
 		cursor, runErr := statement.RunInto(&execution, source, args)
@@ -335,7 +335,7 @@ func TestRecursiveSQLBridgeDependencyIndependentStatementsRaceSafe(t *testing.T)
 			execution.Options = ExecOptions{
 				IntermediateBytes: -1, ResultRows: -1, ResultBytes: -1,
 			}
-			source := FromDatabase(snapshot, statement.Collection())
+			source := FromDatabase(snapshot, statement.Table())
 			args := []any{int64(0), true, int64(2), true, int64(5)}
 			for run := 0; run < 25; run++ {
 				cursor, err := statement.RunInto(&execution, source, args)

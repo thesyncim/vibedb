@@ -38,7 +38,7 @@ func replicatedRestoreManifestAt(core *database, identity ReplicatedShardStoreId
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return replicatedstate.RelationCollectionManifestDigest(replicatedStateBindingAt(projected, placement.Range), relations)
+	return replicatedstate.RelationTableManifestDigest(replicatedStateBindingAt(projected, placement.Range), relations)
 }
 
 func restoreSourceSchemaBinding(target ReplicatedShardStoreBinding, source replicatedstate.Binding) ReplicatedShardStoreBinding {

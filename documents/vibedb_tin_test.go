@@ -31,7 +31,7 @@ func TestFacadeTinSearchBothBackends(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			docs := db.Collection("docs")
+			docs := db.Table("docs")
 			for _, doc := range []struct{ key, body string }{
 				{"one", `{"body":"luxury goods and vintage watches"}`},
 				{"two", `{"body":"cheap goods everyday"}`},

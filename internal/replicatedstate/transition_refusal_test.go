@@ -90,7 +90,7 @@ func testOwnershipTransitionRefusedByActiveTransaction(t *testing.T, capturing b
 	fixture := newRelationBundleFixture(t, true)
 	if capturing {
 		limits := durable.Options{MaxDocumentBytes: 1024, InlineValueBytes: 128}
-		fixture = newRelationBundleFixtureWithCollectionOptions(t, true, true, limits, limits)
+		fixture = newRelationBundleFixtureWithTableOptions(t, true, true, limits, limits)
 		capture := &relationTestCapture{
 			sessionLeaseCapture: sessionLeaseCapture{target: fixture.options.TransitionCaptureTarget}, all: true,
 		}
@@ -227,7 +227,7 @@ func TestOwnershipTransitionRefusedAtApplyByStaleCoordinates(t *testing.T) {
 			}
 			reopened, err := Open(
 				fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log, machine.options,
 			)
 			if err != nil {
 				t.Fatalf("reopen after refusal: %v", err)
@@ -280,7 +280,7 @@ func TestSchemaTransitionRefusedAtApplyKeepsSourceBundle(t *testing.T) {
 	}
 	toBinding := fixture.binding
 	toBinding.SchemaGeneration++
-	toRelations, toManifest, err := prepareRelationCollections(toBinding, []RelationCollection{{
+	toRelations, toManifest, err := prepareRelationTables(toBinding, []RelationTable{{
 		Relation: 1, Kind: RelationJSON, Name: "docs", Target: fixture.user,
 	}})
 	if err != nil {

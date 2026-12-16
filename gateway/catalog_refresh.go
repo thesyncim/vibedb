@@ -7,9 +7,9 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/collectionname"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -221,7 +221,7 @@ func replicatedTableAbsent(snapshot *Snapshot, table, key []byte) bool {
 		return false
 	}
 	name := string(table)
-	if !collectionname.Valid(name) {
+	if !tablename.Valid(name) {
 		return false
 	}
 	if _, ok := snapshot.replicatedTableAtBytes(table); ok {
@@ -280,7 +280,7 @@ func replicatedTableBatchCatalogMissEligible(
 	var routeID replication.Digest
 	haveRoute := false
 	for _, point := range points {
-		if len(point.Table) == 0 || !collectionname.Valid(string(point.Table)) ||
+		if len(point.Table) == 0 || !tablename.Valid(string(point.Table)) ||
 			!replicatedCanonicalOrderedScalarKey(point.Key) {
 			return false
 		}

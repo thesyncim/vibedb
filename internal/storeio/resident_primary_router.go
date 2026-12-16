@@ -428,7 +428,7 @@ func (r *ResidentPrimaryRouter) CanUpdateLeaf(
 }
 
 // UpdateLeaf installs one already-validated COW handle and advances the
-// reflected state generation. The collection's single writer calls this after
+// reflected state generation. The table's single writer calls this after
 // committer admission and before publishing the matching visible state.
 func (r *ResidentPrimaryRouter) UpdateLeaf(
 	route ResidentPrimaryRoute,
@@ -499,7 +499,7 @@ func (r *ResidentPrimaryRouter) SplitLeaf(
 
 // SplitLeafPartition builds the next immutable resident routing image by
 // replacing one leaf with several already validated lexical leaves. The old
-// router remains valid for readers that loaded it before the collection's
+// router remains valid for readers that loaded it before the table's
 // atomic pointer swap; this method performs no page-cache acquisition or graph
 // walk.
 func (r *ResidentPrimaryRouter) SplitLeafPartition(

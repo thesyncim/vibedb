@@ -106,7 +106,7 @@ func (r *executionSessionReclaim) completion(command []byte) replication.Complet
 func (r *executionSessionReclaim) session(client replication.ID128) (SessionView, bool) {
 	r.t.Helper()
 	digest := SessionKey(replication.CommandAuthorityExecutionSession, []byte("pin-controller"), client)
-	view, found, err := sessionAt(pointSnapshot{live: r.fixture.system.Collection}, SessionStorageKey(digest), nil)
+	view, found, err := sessionAt(pointSnapshot{live: r.fixture.system.Table}, SessionStorageKey(digest), nil)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func (r *executionSessionReclaim) rowsFor(client replication.ID128) int {
 		replication.CommandAuthorityExecutionSession, []byte("pin-controller"), client,
 	))
 	rows := 0
-	err := r.fixture.system.Collection.RangeRawCurrent(func(key, value []byte) error {
+	err := r.fixture.system.Table.RangeRawCurrent(func(key, value []byte) error {
 		switch {
 		case bytes.Equal(key, binding[:]),
 			len(key) == 1+sha256.Size && key[0] == 1 && bytes.Equal(key[1:], digest[:]),
@@ -138,13 +138,13 @@ func (r *executionSessionReclaim) rowsFor(client replication.ID128) int {
 	return rows
 }
 
-// reopen opens a second machine over the same collections, which validates
+// reopen opens a second machine over the same tables, which validates
 // every session, slot, binding and lapse row against the state counters.
 func (r *executionSessionReclaim) reopen() *Machine {
 	r.t.Helper()
 	reopened, err := Open(
 		r.fixture.binding, r.fixture.bootstrap, r.fixture.system,
-		UserCollection{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options,
+		UserTable{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options,
 	)
 	if err != nil {
 		r.t.Fatalf("reopen: %v", err)
@@ -384,12 +384,12 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 	lapseRows, systemChunks := 0, 0
 	if _, err := VerifySnapshotArtifact(bytes.NewReader(artifact.Bytes()), SnapshotArtifactCallbacks{
 		BeginChunk: func(checkpoint SnapshotArtifactCheckpoint) error {
-			if checkpoint.Collection == SnapshotArtifactSystem {
+			if checkpoint.Table == SnapshotArtifactSystem {
 				systemChunks++
 			}
 			return nil
 		},
-		Row: func(collection SnapshotArtifactCollection, key, _ []byte) error {
+		Row: func(collection SnapshotArtifactTable, key, _ []byte) error {
 			if collection == SnapshotArtifactSystem && isExecutionSessionLapseKey(key) {
 				lapseRows++
 			}
@@ -435,7 +435,7 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
 		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
 		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
-	}).Collection)
+	}).Table)
 	user := createTargetAt(t, stageRoot, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {

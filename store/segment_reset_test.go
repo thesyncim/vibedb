@@ -224,7 +224,7 @@ func TestSegmentResetInvalidatesRetainedViews(t *testing.T) {
 	}
 
 	s.Reset()
-	// A forced collection with the retained views alive: nothing the segment
+	// A forced table with the retained views alive: nothing the segment
 	// still owns may be reclaimed under them.
 	runtime.GC()
 	runtime.GC()
@@ -302,7 +302,7 @@ func TestSegmentResetRefillIsAllocationFree(t *testing.T) {
 //
 // Reset is for a scratch segment being refilled, and the distinction is enforced
 // in the type rather than left to the caller because both failure modes are
-// silent. Rewinding a collection chunk would rewrite documents that live
+// silent. Rewinding a table chunk would rewrite documents that live
 // snapshots are still reading; rewinding a segment opened from an image would
 // claim length over bytes belonging to a mapping the segment does not own. The
 // sealed-chunk invariant TestStoreChunkRetainsNoIngestScratch pins is safe from
@@ -318,8 +318,8 @@ func TestSegmentResetRefusesPublishedSegments(t *testing.T) {
 		f()
 	}
 
-	t.Run("collection chunk", func(t *testing.T) {
-		collection := &Collection{Options: Options{ChunkDocuments: 4}}
+	t.Run("table chunk", func(t *testing.T) {
+		collection := &Table{Options: Options{ChunkDocuments: 4}}
 		for i := range 6 {
 			if _, err := collection.Put(fmt.Sprintf("k%d", i),
 				fmt.Appendf(nil, `{"id":%d,"v":"x"}`, i)); err != nil {
@@ -333,7 +333,7 @@ func TestSegmentResetRefusesPublishedSegments(t *testing.T) {
 			if chunk == nil {
 				continue
 			}
-			mustPanic(t, "a published collection chunk", func() { chunk.Docs.Reset() })
+			mustPanic(t, "a published table chunk", func() { chunk.Docs.Reset() })
 			checked++
 		}
 		if checked == 0 {

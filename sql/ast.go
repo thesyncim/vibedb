@@ -275,10 +275,10 @@ const (
 type RelationKind uint8
 
 const (
-	// RelationCollection is a physical collection. It is the zero value so
-	// every existing TableRef literal remains a collection unless it opts into
+	// RelationTable is a physical table. It is the zero value so
+	// every existing TableRef literal remains a table unless it opts into
 	// another relation shape explicitly.
-	RelationCollection RelationKind = iota
+	RelationTable RelationKind = iota
 	// RelationDerived is a SELECT materialized as a relation. [TableRef.Query]
 	// holds the nested statement and [TableRef.Alias] is mandatory. [TableRef]
 	// records LATERAL independently so ordinary and correlated derived inputs
@@ -323,7 +323,7 @@ type TableFunction struct {
 //
 //	WITH users AS (SELECT * FROM users) SELECT * FROM users
 //
-// the body legally reads a physical collection named users when one exists.
+// the body legally reads a physical table named users when one exists.
 // A catalog-aware binder resolves [TableRef.Name] physically first, then uses
 // this metadata for a positioned undefined-relation diagnostic if it does not.
 type CTEReferenceKind uint8
@@ -387,25 +387,25 @@ type LateralBinding = CorrelationBinding
 type LateralReference = CorrelationReference
 type LateralSpec = CorrelationSpec
 
-// A TableRef is one range variable: a physical collection or derived query,
+// A TableRef is one range variable: a physical table or derived query,
 // the name paths use to qualify against it, and, for a joined relation, its
 // equi-join condition.
 type TableRef struct {
 	// Kind discriminates the relation payload. Its zero value is
-	// RelationCollection for source compatibility with physical-table ASTs.
+	// RelationTable for source compatibility with physical-table ASTs.
 	Kind RelationKind
-	// Name is the physical collection or visible CTE name written in the
+	// Name is the physical table or visible CTE name written in the
 	// statement. It is empty for RelationDerived; lowerers must switch on Kind
-	// rather than treating an empty collection name as meaningful.
+	// rather than treating an empty table name as meaningful.
 	Name string
 	// Query is the nested SELECT for RelationDerived, the stable definition
-	// identity for RelationCTE, and nil for RelationCollection. A derived query
+	// identity for RelationCTE, and nil for RelationTable. A derived query
 	// has its own local source scope and parser arena. Only an explicitly
 	// LATERAL relation may carry paths bound outside that local scope.
 	Query *SelectStmt
-	// UnresolvedCTE is non-zero only on a RelationCollection that shares a name
+	// UnresolvedCTE is non-zero only on a RelationTable that shares a name
 	// with its enclosing CTE or a later sibling. Catalog-aware binding uses it
-	// only after physical collection lookup fails.
+	// only after physical table lookup fails.
 	UnresolvedCTE CTEReferenceMetadata
 	// Alias is the name paths qualify with. It is the explicit AS alias when
 	// the statement gave one and Name otherwise. Derived relations always have
@@ -427,7 +427,7 @@ type TableRef struct {
 	// one, whichever order the statement wrote them in, so the build and probe
 	// sides are already sorted out.
 	On *JoinCond
-	// Pos is the byte offset where the relation begins: the collection name or
+	// Pos is the byte offset where the relation begins: the table name or
 	// a derived query's opening parenthesis.
 	Pos int
 }
@@ -859,7 +859,7 @@ const (
 	ExprArrayQuant
 	// ExprMatch is Path [NOT] ==> Value, full-text match. Value must be a
 	// string literal or a placeholder holding TINQL; the query lowerer
-	// resolves it against the collection's tin index for the path.
+	// resolves it against the table's tin index for the path.
 	ExprMatch
 	// ExprAnd is the conjunction of Kids.
 	ExprAnd

@@ -7,8 +7,8 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
-// virtualPGCatalogDeps collects every non-CTE collection referenced by tree
-// and reports ok == true iff there is at least one collection reference and
+// virtualPGCatalogDeps collects every non-CTE table referenced by tree
+// and reports ok == true iff there is at least one table reference and
 // every single one is a built-in pg_catalog virtual table.
 func virtualPGCatalogDeps(tree *sqlast.SelectStmt) ([]string, bool) {
 	if tree == nil {
@@ -79,7 +79,7 @@ func virtualPGCatalogDeps(tree *sqlast.SelectStmt) ([]string, bool) {
 		for i := range s.From {
 			rel := &s.From[i]
 			switch rel.Kind {
-			case sqlast.RelationCollection:
+			case sqlast.RelationTable:
 				if _, isCTE := cteNames[strings.ToLower(rel.Name)]; isCTE {
 					continue
 				}

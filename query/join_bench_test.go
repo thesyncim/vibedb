@@ -15,7 +15,7 @@ import (
 //   - MembershipPath: the threshold forced high, so the inner side's join keys
 //     are collected and pushed into the outer predicate as a membership.
 //   - LookupPath: the threshold forced to one, so the collection is abandoned
-//     and every outer row probes the inner collection by key.
+//     and every outer row probes the inner table by key.
 //   - BloomPrefilter: the same lookup with and without the semi-join reduction
 //     filter in front of it.
 //   - TwoQueryFilter: the hand-written equivalent a caller would write without
@@ -33,7 +33,7 @@ import (
 // the membership can lower to a mask intersection.
 func joinBenchDatabase(b testing.TB, outerRows, customers, matching int, indexed bool) *store.Database {
 	db := &store.Database{}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func joinBenchDatabase(b testing.TB, outerRows, customers, matching int, indexed
 			b.Fatal(err)
 		}
 	}
-	buyers, err := db.CreateCollection("customers", store.Options{})
+	buyers, err := db.CreateTable("customers", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func BenchmarkJoinDefaultThreshold(b *testing.B) {
 }
 
 // BenchmarkJoinTwoQueryFilter is the baseline: the same answer assembled by
-// hand out of the two single-collection queries a caller has without a join. It
+// hand out of the two single-table queries a caller has without a join. It
 // runs the inner query, materializes its keys, builds an In predicate over
 // them, and runs the outer query — which also means it pays a compile per
 // execution, because the predicate is not known until the first query has
@@ -201,8 +201,8 @@ func BenchmarkJoinTwoQueryFilter(b *testing.B) {
 		b.Run(shape.name, func(b *testing.B) {
 			db := joinBenchDatabase(b, shape.outerRows, shape.customers, shape.matching, false)
 			catalog := db.Snapshot()
-			customers, _ := catalog.Collection("customers")
-			orders, _ := catalog.Collection("orders")
+			customers, _ := catalog.Table("customers")
+			orders, _ := catalog.Table("orders")
 
 			innerQuery := Select(Path("name")).Where(Cmp("tier", Eq, "pro"))
 			var innerExec, outerExec Exec
@@ -287,14 +287,14 @@ func BenchmarkJoinThresholdSweep(b *testing.B) {
 // --- the semi-join reduction filter ----------------------------------------
 
 // joinSelectiveDatabase builds the shape a semi-join reduction filter exists
-// for: an outer collection whose keys are spread over a large inner collection
+// for: an outer table whose keys are spread over a large inner table
 // of which only a fraction passes the inner filter. Most outer rows therefore
 // name a customer that exists and is rejected — the population that costs a
 // full lookup, decode, and predicate evaluation to say no to, and the one the
 // filter answers from a single cache line.
 func joinSelectiveDatabase(b testing.TB, outerRows, customers, matching int) *store.Database {
 	db := &store.Database{}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func joinSelectiveDatabase(b testing.TB, outerRows, customers, matching int) *st
 			b.Fatal(err)
 		}
 	}
-	buyers, err := db.CreateCollection("customers", store.Options{})
+	buyers, err := db.CreateTable("customers", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -327,15 +327,15 @@ func joinSelectiveDatabase(b testing.TB, outerRows, customers, matching int) *st
 // compares. Nothing here is a join: each sub-benchmark isolates one of the two
 // operations so the ratio is a measurement rather than a subtraction of two
 // numbers that also contain everything else. It is swept over the inner
-// collection's size because the probe is the cache-hostile half and does not
+// table's size because the probe is the cache-hostile half and does not
 // stay flat as that grows.
 func BenchmarkJoinCostModel(b *testing.B) {
 	const outerRows = 20000
 	for _, customers := range []int{1000, 10000, 100000, 400000} {
 		db := joinSelectiveDatabase(b, outerRows, customers, customers/10)
 		catalog := db.Snapshot()
-		orders, _ := catalog.Collection("orders")
-		buyers, _ := catalog.Collection("customers")
+		orders, _ := catalog.Table("orders")
+		buyers, _ := catalog.Table("customers")
 
 		// The inner side's own scan, which is what building a filter costs:
 		// read every candidate row, evaluate the inner predicate, and reduce.
@@ -402,7 +402,7 @@ func BenchmarkJoinCostModel(b *testing.B) {
 
 // BenchmarkJoinBloomPrefilter is the measurement the filter has to justify
 // itself with: the same selective join under the shipped policy and with the
-// filter forced off, swept over how much of the inner collection passes the
+// filter forced off, swept over how much of the inner table passes the
 // inner filter.
 //
 // The "policy" arm is deliberately not forced. What is being measured is the
@@ -475,10 +475,10 @@ func warmExec(b *testing.B, q *Query, e *Exec, src Source) {
 // benchFanOutDatabase builds a users/orders pair with a controlled fan-out
 // ratio: orders spread evenly over users, so each user has exactly
 // orderRows/users partners and the result is that many times the driving
-// collection's size.
+// table's size.
 func benchFanOutDatabase(b testing.TB, orderRows, users int) *store.Database {
 	db := &store.Database{}
-	people, err := db.CreateCollection("users", store.Options{})
+	people, err := db.CreateTable("users", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func benchFanOutDatabase(b testing.TB, orderRows, users int) *store.Database {
 			b.Fatal(err)
 		}
 	}
-	orders, err := db.CreateCollection("orders", store.Options{})
+	orders, err := db.CreateTable("orders", store.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -590,7 +590,7 @@ func BenchmarkLeftJoinFanOut(b *testing.B) {
 }
 
 // BenchmarkFanOutAgainstSemiJoin is the regression guard the planner rule
-// exists for: the same clause and the same collections answered as a filter and
+// exists for: the same clause and the same tables answered as a filter and
 // as an inner join, at a fan-out ratio of one so both return the same number of
 // rows and the difference is the operator rather than the output.
 //

@@ -21,7 +21,7 @@ func newRequestLedgerMachineFixture(t testing.TB, capacity uint64) machineFixtur
 func newRequestLedgerMachineFixtureForRange(t testing.TB, capacity uint64, ledgerRange RequestLedgerRange) machineFixture {
 	t.Helper()
 	dir := t.TempDir()
-	openCollection := func(name string, options durable.Options) CollectionTarget {
+	openTable := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -34,12 +34,12 @@ func newRequestLedgerMachineFixtureForRange(t testing.TB, capacity uint64, ledge
 		t.Cleanup(func() { _ = collection.Close() })
 		return targetOf(collection)
 	}
-	system := systemTargetOf(openCollection("system", durable.Options{
+	system := systemTargetOf(openTable("system", durable.Options{
 		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
 		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
 		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
-	}).Collection)
-	user := openCollection("user", durable.Options{})
+	}).Table)
+	user := openTable("user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -48,12 +48,12 @@ func newRequestLedgerMachineFixtureForRange(t testing.TB, capacity uint64, ledge
 	binding := testBinding()
 	bootstrap := testBootstrap()
 	options := Options{
-		TxnLimits:   durable.TxnLimits{MaxCollections: 2, MaxDocuments: system.Limits.MaxDistinctMutations, MaxBytes: 128 << 20},
+		TxnLimits:   durable.TxnLimits{MaxTables: 2, MaxDocuments: system.Limits.MaxDistinctMutations, MaxBytes: 128 << 20},
 		MaxSessions: 128, RetryWindow: 8,
 		RequestLedgerCapacityBytes: capacity, RequestLedgerCleanupReserveBytes: 1 << 20,
 		RequestLedgerRange: ledgerRange,
 	}
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
+	machine, err := Open(binding, bootstrap, system, UserTable{Name: "docs", Target: user}, log, options)
 	if err != nil {
 		t.Fatalf("Open ledger fixture: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestRequestLedgerProgressAndTerminalCutsShareOneSnapshot(t *testing.T) {
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("restart: %v", err)
@@ -359,7 +359,7 @@ func TestRequestLedgerCreateSettlesWithoutSessionAndReopens(t *testing.T) {
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
@@ -404,7 +404,7 @@ func TestRequestLedgerSequencedCreateReopensExactUsage(t *testing.T) {
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("reopen sequenced ledger: %v", err)
@@ -491,7 +491,7 @@ func TestRequestLedgerSequencedHomeNotKeyDigestOwnsRange(t *testing.T) {
 		return RequestLedgerRange{Start: start, End: end,
 			Identity: fixture.machine.options.RequestLedgerRange.Identity}
 	}
-	snapshot, err := fixture.system.Collection.Snapshot()
+	snapshot, err := fixture.system.Table.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}

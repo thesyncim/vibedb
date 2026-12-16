@@ -38,7 +38,7 @@ func TestCheckpointGroupMarkerBaseSequenceMismatchFailsBeforeMemberReplay(t *tes
 			checkpointGroupTestRewriteMarkerHeader(t, crashImage, test.mutate)
 			beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 			requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-			collections, log, group, err := OpenCollectionsWithCheckpointGroup(
+			collections, log, group, err := OpenTablesWithCheckpointGroup(
 				crashImage,
 				TxnLogOptions{},
 				requests,
@@ -51,7 +51,7 @@ func TestCheckpointGroupMarkerBaseSequenceMismatchFailsBeforeMemberReplay(t *tes
 			if collections != nil || log != nil || group != nil ||
 				!errors.Is(err, ErrCheckpointGroupCorrupt) {
 				t.Fatalf(
-					"marker base mismatch = collections %v log %v group %v err %v",
+					"marker base mismatch = tables %v log %v group %v err %v",
 					collections, log, group, err,
 				)
 			}
@@ -153,9 +153,9 @@ func TestCheckpointGroupLastLiveTransactionReopensReadOnly(t *testing.T) {
 		},
 	)
 	collections, log, group := openCheckpointGroupTestCopy(t, crashImage)
-	members := []NamedCollection{
-		{Name: "system", Collection: collections[0]},
-		{Name: "user", Collection: collections[1]},
+	members := []NamedTable{
+		{Name: "system", Table: collections[0]},
+		{Name: "user", Table: collections[1]},
 	}
 	checkpointGroupPut(t, group, 1, members[:1], "last-live-transaction")
 	if got := log.marker.NextSequence(); got != math.MaxUint64 {
@@ -325,7 +325,7 @@ func TestCheckpointGroupTerminalMarkerCounterRecoveryCleansSuffixReadOnly(t *tes
 func checkpointGroupTestStageUncertifiedAtMarkerEpoch(
 	t testing.TB,
 	dir string,
-	members []NamedCollection,
+	members []NamedTable,
 	log *TxnLog,
 	group *CheckpointGroup,
 	epoch uint64,
@@ -367,7 +367,7 @@ func checkpointGroupTestStageUncertifiedAtMarkerEpoch(
 	group.markerEpoch = epoch
 	log.commitMu.Unlock()
 
-	write := newOwnedWriteBatch(members[0].Collection, 1)
+	write := newOwnedWriteBatch(members[0].Table, 1)
 	defer closeDurableWriteBatches([]*WriteBatch{write})
 	if err := write.Put([]byte(key), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
@@ -377,7 +377,7 @@ func checkpointGroupTestStageUncertifiedAtMarkerEpoch(
 		1,
 		members[:1],
 		map[string]*WriteBatch{members[0].Name: write},
-		TxnLimits{MaxCollections: 1, MaxDocuments: 1, MaxBytes: 1 << 20},
+		TxnLimits{MaxTables: 1, MaxDocuments: 1, MaxBytes: 1 << 20},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -411,9 +411,9 @@ func TestCheckpointGroupAlignedTerminalRecoveryFoldsCertifiedSuffixOnce(t *testi
 		},
 	)
 	collections, log, group := openCheckpointGroupTestCopy(t, crashImage)
-	members := []NamedCollection{
-		{Name: "system", Collection: collections[0]},
-		{Name: "user", Collection: collections[1]},
+	members := []NamedTable{
+		{Name: "system", Table: collections[0]},
+		{Name: "user", Table: collections[1]},
 	}
 	checkpointGroupPut(t, group, 1, members[:1], "certified-terminal")
 	fault := errors.New("stop after terminal certificate sync")
@@ -444,17 +444,17 @@ func TestCheckpointGroupAlignedTerminalRecoveryFoldsCertifiedSuffixOnce(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	recoveredCollections, recoveredLog, recovered := openCheckpointGroupTestCopy(t, damaged)
+	recoveredTables, recoveredLog, recovered := openCheckpointGroupTestCopy(t, damaged)
 	if recovered.txn != math.MaxUint64-1 || recovered.CheckpointAppliedIndex() != 1 {
 		t.Fatalf(
 			"terminal certified-prefix cut = txn %d applied %d",
 			recovered.txn, recovered.CheckpointAppliedIndex(),
 		)
 	}
-	if _, found := collectionDoc(t, recoveredCollections[0], "certified-terminal"); !found {
+	if _, found := collectionDoc(t, recoveredTables[0], "certified-terminal"); !found {
 		t.Fatal("terminal recovery lost the certified-but-unfolded row")
 	}
-	for _, collection := range recoveredCollections {
+	for _, collection := range recoveredTables {
 		if collection.journal == nil || collection.journal.Cursor() != 0 {
 			t.Fatal("terminal recovery retained a certified participant journal")
 		}
@@ -469,7 +469,7 @@ func TestCheckpointGroupAlignedTerminalRecoveryFoldsCertifiedSuffixOnce(t *testi
 			markerErr, certificateErr,
 		)
 	}
-	closeCheckpointGroupTestHandles(t, recoveredCollections, recoveredLog, recovered)
+	closeCheckpointGroupTestHandles(t, recoveredTables, recoveredLog, recovered)
 	checkpointGroupTestRequireTerminalReopenSucceeds(t, damaged)
 }
 
@@ -480,7 +480,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 		checkpointGroupTestRewriteLiveJournalHeader(
 			t,
 			group,
-			members[1].Collection,
+			members[1].Table,
 			func(header *storeio.RecoveryJournalHeader) {
 				header.RecycleCount = math.MaxUint64
 			},
@@ -495,7 +495,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 		checkpointGroupTestRewriteLiveJournalHeader(
 			t,
 			group,
-			members[0].Collection,
+			members[0].Table,
 			func(header *storeio.RecoveryJournalHeader) {
 				header.BaseSequence = math.MaxUint64
 			},
@@ -507,7 +507,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 
 	t.Run("declared-logical-generation", func(t *testing.T) {
 		dir, members, log, group := newCheckpointGroupTestStore(t, 8)
-		collection := members[0].Collection
+		collection := members[0].Table
 		checkpointGroupTestSetVisibleGeneration(
 			t, collection, fileLogicalCutGenerationMask,
 		)
@@ -522,13 +522,13 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 	t.Run("generation-budget-exact-boundary", func(t *testing.T) {
 		dir, members, log, group := newCheckpointGroupTestStore(t, 8)
 		budget, ok := checkpointGroupMemberGenerationBudget(
-			members[0].Collection.options.MaxBatchDocuments,
+			members[0].Table.options.MaxBatchDocuments,
 		)
 		if !ok || budget >= fileLogicalCutGenerationMask {
 			t.Fatalf("generation budget = %d,%t", budget, ok)
 		}
 		checkpointGroupTestSetVisibleGeneration(
-			t, members[0].Collection, fileLogicalCutGenerationMask-budget,
+			t, members[0].Table, fileLogicalCutGenerationMask-budget,
 		)
 		beforeDirectory := checkpointGroupDirectoryBytes(t, dir)
 		beforeStats := group.Stats()
@@ -555,13 +555,13 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 	t.Run("generation-budget-one-short", func(t *testing.T) {
 		dir, members, log, group := newCheckpointGroupTestStore(t, 8)
 		budget, ok := checkpointGroupMemberGenerationBudget(
-			members[0].Collection.options.MaxBatchDocuments,
+			members[0].Table.options.MaxBatchDocuments,
 		)
 		if !ok || budget >= fileLogicalCutGenerationMask {
 			t.Fatalf("generation budget = %d,%t", budget, ok)
 		}
 		checkpointGroupTestSetVisibleGeneration(
-			t, members[0].Collection, fileLogicalCutGenerationMask-budget+1,
+			t, members[0].Table, fileLogicalCutGenerationMask-budget+1,
 		)
 		checkpointGroupTestRequireRejectedTargetUpdate(
 			t, dir, group, log, members[:1], 1,
@@ -571,7 +571,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 	t.Run("recycle-budget-exact-boundary", func(t *testing.T) {
 		dir, members, log, group := newCheckpointGroupTestStore(t, 8)
 		budget, ok := checkpointGroupMemberRecycleBudget(
-			members[0].Collection.options.MaxBatchDocuments,
+			members[0].Table.options.MaxBatchDocuments,
 		)
 		if !ok {
 			t.Fatal("invalid recycle budget")
@@ -579,7 +579,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 		checkpointGroupTestRewriteLiveJournalHeader(
 			t,
 			group,
-			members[0].Collection,
+			members[0].Table,
 			func(header *storeio.RecoveryJournalHeader) {
 				header.RecycleCount = math.MaxUint64 - budget
 			},
@@ -609,7 +609,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 	t.Run("recycle-budget-one-short", func(t *testing.T) {
 		dir, members, log, group := newCheckpointGroupTestStore(t, 8)
 		budget, ok := checkpointGroupMemberRecycleBudget(
-			members[0].Collection.options.MaxBatchDocuments,
+			members[0].Table.options.MaxBatchDocuments,
 		)
 		if !ok {
 			t.Fatal("invalid recycle budget")
@@ -617,7 +617,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 		checkpointGroupTestRewriteLiveJournalHeader(
 			t,
 			group,
-			members[0].Collection,
+			members[0].Table,
 			func(header *storeio.RecoveryJournalHeader) {
 				header.RecycleCount = math.MaxUint64 - budget + 1
 			},
@@ -633,7 +633,7 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 		checkpointGroupTestRewriteLiveJournalHeader(
 			t,
 			group,
-			members[0].Collection,
+			members[0].Table,
 			func(header *storeio.RecoveryJournalHeader) {
 				header.RecycleCount = math.MaxUint64 - 1
 			},
@@ -646,19 +646,19 @@ func TestCheckpointGroupTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 
 func TestCheckpointGroupTargetTopologyGenerationTerminalAdmission(t *testing.T) {
 	// Prove this exact fresh-store workload takes the content-equivalent topology
-	// path under the same fixed collection profile.
+	// path under the same fixed table profile.
 	_, controlMembers, _, control := newCheckpointGroupTestStore(t, 8)
 	if err := control.Update(
 		1, controlMembers[:1], defaultTxnLimits(), checkpointGroupTerminalTopologyBatch,
 	); err != nil {
 		t.Fatalf("topology control update: %v", err)
 	}
-	if splits := controlMembers[0].Collection.Stats().PrimaryLeafSplits; splits == 0 {
+	if splits := controlMembers[0].Table.Stats().PrimaryLeafSplits; splits == 0 {
 		t.Fatal("terminal workload control did not require a topology publication")
 	}
 
 	dir, members, log, group := newCheckpointGroupTestStore(t, 8)
-	collection := members[0].Collection
+	collection := members[0].Table
 	checkpointGroupTestSetVisibleGeneration(
 		t, collection, fileLogicalCutGenerationMask-1,
 	)
@@ -666,7 +666,7 @@ func TestCheckpointGroupTargetTopologyGenerationTerminalAdmission(t *testing.T) 
 	beforeVisible := collection.visibleState.Load()
 	beforeDurable := collection.durableState.Load()
 	beforeCut := collection.logicalCut.Load()
-	beforeCollectionStats := collection.Stats()
+	beforeTableStats := collection.Stats()
 	beforeCommitterStats := collection.committer.Stats()
 	beforePublished := collection.committer.PublishedGeneration()
 	beforeDurableGeneration := collection.committer.DurableGeneration()
@@ -693,22 +693,22 @@ func TestCheckpointGroupTargetTopologyGenerationTerminalAdmission(t *testing.T) 
 		collection.visibleState.Load() != beforeVisible ||
 		collection.durableState.Load() != beforeDurable ||
 		collection.logicalCut.Load() != beforeCut ||
-		collection.Stats() != beforeCollectionStats ||
+		collection.Stats() != beforeTableStats ||
 		collection.committer.Stats() != beforeCommitterStats ||
 		collection.committer.PublishedGeneration() != beforePublished ||
 		collection.committer.DurableGeneration() != beforeDurableGeneration {
-		t.Fatal("terminal topology admission changed root, cut, collection, or committer state")
+		t.Fatal("terminal topology admission changed root, cut, table, or committer state")
 	}
 }
 
 func TestCheckpointGroupSeedTargetTerminalAdmissionIsSideEffectFree(t *testing.T) {
 	for _, test := range []struct {
 		name   string
-		mutate func(testing.TB, *CheckpointGroup, *Collection)
+		mutate func(testing.TB, *CheckpointGroup, *Table)
 	}{
 		{
 			name: "generation",
-			mutate: func(t testing.TB, _ *CheckpointGroup, collection *Collection) {
+			mutate: func(t testing.TB, _ *CheckpointGroup, collection *Table) {
 				checkpointGroupTestSetVisibleGeneration(
 					t, collection, fileLogicalCutGenerationMask-1,
 				)
@@ -716,7 +716,7 @@ func TestCheckpointGroupSeedTargetTerminalAdmissionIsSideEffectFree(t *testing.T
 		},
 		{
 			name: "recycle-count",
-			mutate: func(t testing.TB, group *CheckpointGroup, collection *Collection) {
+			mutate: func(t testing.TB, group *CheckpointGroup, collection *Table) {
 				budget, ok := checkpointGroupMemberRecycleBudget(1)
 				if !ok {
 					t.Fatal("invalid one-entry recycle budget")
@@ -734,7 +734,7 @@ func TestCheckpointGroupSeedTargetTerminalAdmissionIsSideEffectFree(t *testing.T
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir, members, log := newCheckpointGroupTestResources(t, "system", "user")
-			if _, err := members[1].Collection.Put(
+			if _, err := members[1].Table.Put(
 				[]byte("row"), []byte(`{"value":"staged"}`),
 			); err != nil {
 				t.Fatal(err)
@@ -750,7 +750,7 @@ func TestCheckpointGroupSeedTargetTerminalAdmissionIsSideEffectFree(t *testing.T
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = group.Close() })
-			test.mutate(t, group, members[0].Collection)
+			test.mutate(t, group, members[0].Table)
 			beforeDirectory := checkpointGroupDirectoryBytes(t, dir)
 			beforeStats := group.Stats()
 			beforeHeader := log.marker.Header()
@@ -768,7 +768,7 @@ func TestCheckpointGroupSeedTargetTerminalAdmissionIsSideEffectFree(t *testing.T
 				t, dir, group, beforeDirectory, beforeStats,
 				beforeHeader, beforeCursor, beforeOwner,
 			)
-			if _, found, readErr := members[0].Collection.AppendRaw(
+			if _, found, readErr := members[0].Table.AppendRaw(
 				nil, []byte("state"),
 			); readErr != nil || found {
 				t.Fatalf("terminal Seed row = found %v, err %v", found, readErr)
@@ -782,14 +782,14 @@ func TestCheckpointGroupTargetFinalDCSNCanBeCertifiedAndFolded(t *testing.T) {
 	checkpointGroupTestRewriteLiveJournalHeader(
 		t,
 		group,
-		members[0].Collection,
+		members[0].Table,
 		func(header *storeio.RecoveryJournalHeader) {
 			header.BaseSequence = math.MaxUint64 - 1
 		},
 	)
 
 	checkpointGroupPut(t, group, 1, members[:1], "last-dcsn")
-	terminal := members[0].Collection.journal
+	terminal := members[0].Table.journal
 	if terminal.NextSequence() != 0 || terminal.Cursor() == 0 {
 		t.Fatalf(
 			"final-DCSN suffix = next %d cursor %d",
@@ -832,14 +832,14 @@ func TestCheckpointGroupTargetRecycleTerminalCheckpointRefusesBeforeMutation(t *
 	checkpointGroupTestRewriteLiveJournalHeader(
 		t,
 		group,
-		members[0].Collection,
+		members[0].Table,
 		func(header *storeio.RecoveryJournalHeader) {
 			header.RecycleCount = math.MaxUint64
 		},
 	)
 	faults := []*storeio.FaultJournal{
-		storeio.NewFaultJournal(members[0].Collection.journal),
-		storeio.NewFaultJournal(members[1].Collection.journal),
+		storeio.NewFaultJournal(members[0].Table.journal),
+		storeio.NewFaultJournal(members[1].Table.journal),
 	}
 	beforeDirectory := checkpointGroupDirectoryBytes(t, dir)
 	beforeStats := group.Stats()
@@ -879,7 +879,7 @@ func TestCheckpointGroupTargetRecycleTerminalRecoveryRefusesBeforeMutation(t *te
 	)
 	beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 		crashImage,
 		TxnLogOptions{},
 		requests,
@@ -892,7 +892,7 @@ func TestCheckpointGroupTargetRecycleTerminalRecoveryRefusesBeforeMutation(t *te
 	if collections != nil || log != nil || recovered != nil ||
 		!errors.Is(err, ErrCheckpointGroupSequence) {
 		t.Fatalf(
-			"terminal participant recovery = collections %v log %v group %v err %v",
+			"terminal participant recovery = tables %v log %v group %v err %v",
 			collections, log, recovered, err,
 		)
 	}
@@ -919,7 +919,7 @@ func TestCheckpointGroupRecoveryGenerationBudgetRefusesBeforeMemberReplay(t *tes
 	beforeDirectory := checkpointGroupDirectoryBytes(t, crashImage)
 
 	previousReplayHook := checkpointGroupBeforeMemberReplayHook
-	checkpointGroupBeforeMemberReplayHook = func(collections []*Collection) {
+	checkpointGroupBeforeMemberReplayHook = func(collections []*Table) {
 		collection := collections[1]
 		visible := collection.visibleState.Load()
 		exhausted := *visible
@@ -935,7 +935,7 @@ func TestCheckpointGroupRecoveryGenerationBudgetRefusesBeforeMemberReplay(t *tes
 		checkpointGroupBeforeMemberReplayHook = previousReplayHook
 	})
 	requests, files := checkpointGroupTestOpenRequests(t, crashImage)
-	collections, log, recovered, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, recovered, err := OpenTablesWithCheckpointGroup(
 		crashImage,
 		TxnLogOptions{},
 		requests,
@@ -949,7 +949,7 @@ func TestCheckpointGroupRecoveryGenerationBudgetRefusesBeforeMemberReplay(t *tes
 	if collections != nil || log != nil || recovered != nil ||
 		!errors.Is(err, ErrCheckpointGroupSequence) {
 		t.Fatalf(
-			"terminal generation recovery = collections %v log %v group %v err %v",
+			"terminal generation recovery = tables %v log %v group %v err %v",
 			collections, log, recovered, err,
 		)
 	}
@@ -986,9 +986,9 @@ func TestCheckpointGroupCleanTerminalTargetRecovery(t *testing.T) {
 			)
 			collections, log, group := openCheckpointGroupTestCopy(t, crashImage)
 			reopenedDir := log.dir
-			members := []NamedCollection{
-				{Name: "system", Collection: collections[0]},
-				{Name: "user", Collection: collections[1]},
+			members := []NamedTable{
+				{Name: "system", Table: collections[0]},
+				{Name: "user", Table: collections[1]},
 			}
 			checkpointGroupTestRequireRejectedTargetUpdate(
 				t, reopenedDir, group, log, members[:1], 1,
@@ -1011,11 +1011,11 @@ func TestCheckpointGroupCleanTerminalTargetRecovery(t *testing.T) {
 					t.Fatalf("clean terminal recycle count = %d", got)
 				}
 				closeCheckpointGroupTestHandles(t, collections, log, group)
-				reopenedCollections, reopenedLog, reopenedGroup := openCheckpointGroupTestCopy(
+				reopenedTables, reopenedLog, reopenedGroup := openCheckpointGroupTestCopy(
 					t, reopenedDir,
 				)
 				if _, found := collectionDoc(
-					t, reopenedCollections[1], "other-member",
+					t, reopenedTables[1], "other-member",
 				); !found {
 					t.Fatal("other-member update was not durable after terminal sibling reopen")
 				}
@@ -1024,7 +1024,7 @@ func TestCheckpointGroupCleanTerminalTargetRecovery(t *testing.T) {
 					t.Fatalf("clean terminal journal changed across reopen: %v", readErr)
 				}
 				closeCheckpointGroupTestHandles(
-					t, reopenedCollections, reopenedLog, reopenedGroup,
+					t, reopenedTables, reopenedLog, reopenedGroup,
 				)
 				return
 			}
@@ -1041,7 +1041,7 @@ func checkpointGroupTestRequireRejectedTargetUpdate(
 	dir string,
 	group *CheckpointGroup,
 	log *TxnLog,
-	members []NamedCollection,
+	members []NamedTable,
 	applied uint64,
 ) {
 	t.Helper()
@@ -1055,7 +1055,7 @@ func checkpointGroupTestRequireRejectedTargetUpdate(
 	called := false
 	err := group.Update(applied, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		called = true
-		write, collectionErr := batch.Collection(members[0].Name)
+		write, collectionErr := batch.Table(members[0].Name)
 		if collectionErr != nil {
 			return collectionErr
 		}
@@ -1070,7 +1070,7 @@ func checkpointGroupTestRequireRejectedTargetUpdate(
 }
 
 func checkpointGroupTerminalTopologyBatch(batch *DatabaseBatch) error {
-	write, err := batch.Collection("system")
+	write, err := batch.Table("system")
 	if err != nil {
 		return err
 	}
@@ -1088,7 +1088,7 @@ func checkpointGroupTerminalTopologyBatch(batch *DatabaseBatch) error {
 
 func checkpointGroupTestSetVisibleGeneration(
 	t testing.TB,
-	collection *Collection,
+	collection *Table,
 	generation uint64,
 ) {
 	t.Helper()
@@ -1120,7 +1120,7 @@ func checkpointGroupTestSetVisibleGeneration(
 func checkpointGroupTestRewriteLiveJournalHeader(
 	t testing.TB,
 	group *CheckpointGroup,
-	collection *Collection,
+	collection *Table,
 	mutate func(*storeio.RecoveryJournalHeader),
 ) {
 	t.Helper()

@@ -20,8 +20,8 @@ var (
 )
 
 // ReplicatedChildStage is the exclusive, non-serving SQL ownership claim used
-// while one split child is streamed directly into its final user collection.
-// It exposes proof-carrying range-split operations but never the collection,
+// while one split child is streamed directly into its final user table.
+// It exposes proof-carrying range-split operations but never the table,
 // transaction log, or underlying replicated-state machine.
 type ReplicatedChildStage struct {
 	mu sync.Mutex
@@ -47,7 +47,7 @@ type ReplicatedChildActivation struct {
 }
 
 // OpenReplicatedChildStage exclusively claims the already-bound final user
-// collection for one exact child artifact. A published apply descriptor is
+// table for one exact child artifact. A published apply descriptor is
 // accepted only for recovery with an exact sealed cursor and matching options.
 func (d *Database) OpenReplicatedChildStage(
 	expected ReplicatedShardStoreIdentity,
@@ -124,7 +124,7 @@ func (d *Database) OpenReplicatedChildStage(
 	t := core.tables[expected.UserTable]
 	if t == nil || t.collection == nil {
 		return nil, fmt.Errorf(
-			"%w: replicated user collection is unavailable", ErrReplicatedApplyMismatch,
+			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
 		)
 	}
 	var stage *rangesplit.ChildStage
@@ -134,7 +134,7 @@ func (d *Database) OpenReplicatedChildStage(
 			partitioner, artifact, t.collection, persistedCursor, stageOptions,
 		)
 	} else {
-		collections := make([]*durable.Collection, len(expected.Relations))
+		collections := make([]*durable.Table, len(expected.Relations))
 		for ordinal := range expected.Relations {
 			relation := core.tables[expected.Relations[ordinal].Table]
 			if relation == nil || relation.collection == nil {
@@ -157,7 +157,7 @@ func (d *Database) OpenReplicatedChildStage(
 		if !ok || cursor.Phase() != rangesplit.ChildStageSealed ||
 			!replicatedApplyMetaMatchesOptions(
 				core.catalog.ReplicatedApply, expected, applyOptions,
-			) || core.replicatedApplyCollection == nil {
+			) || core.replicatedApplyTable == nil {
 			return nil, ErrReplicatedChildStageProof
 		}
 	}
@@ -178,7 +178,7 @@ func validateReplicatedChildArtifactProfile(
 	options ReplicatedApplyOptions,
 ) error {
 	if partitioner == nil || !artifact.Present || artifact.PlanDigest != partitioner.Digest() ||
-		partitioner.CollectionName() != expected.UserTable ||
+		partitioner.TableName() != expected.UserTable ||
 		string(partitioner.SourceDistribution()) != expected.Binding.Distribution ||
 		string(artifact.Descriptor.Shard) != expected.Binding.Shard ||
 		uint64(artifact.Descriptor.AllocationGeneration) != expected.Binding.AllocationGeneration ||
@@ -232,7 +232,7 @@ func (s *ReplicatedChildStage) ArtifactComplete() bool {
 }
 
 // ReceiveArtifact streams verified child chunks directly into the final user
-// collection while the exclusive non-serving claim is held.
+// table while the exclusive non-serving claim is held.
 func (s *ReplicatedChildStage) ReceiveArtifact(
 	r io.Reader,
 	persist rangesplit.ChildStageCursorPersistence,
@@ -249,7 +249,7 @@ func (s *ReplicatedChildStage) ReceiveArtifact(
 }
 
 // ApplyTailBatch applies one verified consecutive translated batch directly to
-// the final user collection and persists its caller-owned progress cursor.
+// the final user table and persists its caller-owned progress cursor.
 func (s *ReplicatedChildStage) ApplyTailBatch(
 	batch rangesplit.TailBatch,
 	persist rangesplit.ChildStageCursorPersistence,
@@ -355,13 +355,13 @@ func (s *ReplicatedChildStage) activate(
 		owner: connector, database: core, table: s.table, identity: identity,
 		exclusiveConnector: true,
 	}
-	system := replicatedstate.CollectionTarget{
-		Collection: core.replicatedApplyCollection,
+	system := replicatedstate.TableTarget{
+		Table:      core.replicatedApplyTable,
 		Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits:     replicatedStateCollectionLimits(identity.SystemLimits),
+		Limits:     replicatedStateTableLimits(identity.SystemLimits),
 	}
 	machineOptions := claim.servingMachineOptions(s.base)
-	var groupMembers []durable.NamedCollection
+	var groupMembers []durable.NamedTable
 	var prepared *replicatedstate.StagedSnapshotPreparation
 	var seedImages []durable.CheckpointGroupSeedImage
 	if s.base.RelationCount == 1 {
@@ -377,15 +377,15 @@ func (s *ReplicatedChildStage) activate(
 			rangesplit.ChildActivationTarget{
 				Binding: replicatedStateBindingAt(s.base, s.owned), StaticBootstrap: staticBootstrap,
 				System: system,
-				User: replicatedstate.UserCollection{
+				User: replicatedstate.UserTable{
 					Name:         s.base.UserTable,
 					LocalIndexes: replicatedApplyLocalIndexes(s.table),
-					Target: replicatedstate.CollectionTarget{
-						Collection:       s.table.collection,
+					Target: replicatedstate.TableTarget{
+						Table:            s.table.collection,
 						Validation:       replicatedstate.ValidationProfile(identity.ValidationProfile),
 						ValidationDigest: identity.ValidationDigest,
 						Validator:        validator, ObserveMutationAttempt: claim.observeMutationAttempt,
-						Limits: replicatedStateCollectionLimits(s.base.UserLimits),
+						Limits: replicatedStateTableLimits(s.base.UserLimits),
 					},
 				},
 				TxnLog: core.txnLog, MachineOptions: machineOptions,
@@ -396,11 +396,11 @@ func (s *ReplicatedChildStage) activate(
 			return result, fmt.Errorf("vibedb: activate replicated child: %w", err)
 		}
 		seedImages = []durable.CheckpointGroupSeedImage{{
-			Collection: s.table.collection, Generation: prepared.UserGeneration(),
+			Table: s.table.collection, Generation: prepared.UserGeneration(),
 		}}
-		if core.replicatedCaptureCollection != nil {
+		if core.replicatedCaptureTable != nil {
 			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-				Collection: core.replicatedCaptureCollection,
+				Table:      core.replicatedCaptureTable,
 				Generation: prepared.CaptureGeneration(),
 			})
 		}
@@ -434,12 +434,12 @@ func (s *ReplicatedChildStage) activate(
 				return result, ErrReplicatedChildStageProof
 			}
 			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-				Collection: relations[ordinal].Target.Collection, Generation: generation,
+				Table: relations[ordinal].Target.Table, Generation: generation,
 			})
 		}
-		if core.replicatedCaptureCollection != nil {
+		if core.replicatedCaptureTable != nil {
 			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-				Collection: core.replicatedCaptureCollection,
+				Table:      core.replicatedCaptureTable,
 				Generation: prepared.CaptureGeneration(),
 			})
 		}

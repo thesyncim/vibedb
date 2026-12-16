@@ -123,7 +123,7 @@ func TestSourceCaptureAtomicallyFollowsApplyAndRecovers(t *testing.T) {
 	reopenOptions.TransitionCapture = recovered
 	reopened, err := replicatedstate.Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		replicatedstate.UserCollection{Name: "docs", Target: fixture.user},
+		replicatedstate.UserTable{Name: "docs", Target: fixture.user},
 		fixture.log, reopenOptions,
 	)
 	if err != nil || recovered.Head() != 5 {
@@ -224,7 +224,7 @@ func TestSourceCaptureRecoveryRejectsRecordCorruption(t *testing.T) {
 	options.TransitionCapture = recovered
 	if _, err := replicatedstate.Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		replicatedstate.UserCollection{Name: "docs", Target: fixture.user},
+		replicatedstate.UserTable{Name: "docs", Target: fixture.user},
 		fixture.log, options,
 	); !errors.Is(err, ErrSourceCapture) && !errors.Is(err, replicatedstate.ErrTransitionCapture) {
 		t.Fatalf("corrupt recovery error=%v", err)
@@ -235,7 +235,7 @@ func TestSourceCaptureBinaryFormatBoundsAliasesAndAllocations(t *testing.T) {
 	capture, _, _, document := newSourceCaptureEncodedEntry(t)
 	var key [8]byte
 	key[7] = 3
-	raw, found, err := capture.target.Collection.AppendRaw(nil, key[:])
+	raw, found, err := capture.target.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("read found=%v err=%v", found, err)
 	}
@@ -581,12 +581,12 @@ func TestSourceCaptureBinaryRejectsTruncationAndNoncanonicalFrames(t *testing.T)
 	capture, _, _, _ := newSourceCaptureEncodedEntry(t)
 	var entryKey [8]byte
 	entryKey[7] = 3
-	entry, found, err := capture.target.Collection.AppendRaw(nil, entryKey[:])
+	entry, found, err := capture.target.Table.AppendRaw(nil, entryKey[:])
 	if err != nil || !found {
 		t.Fatalf("entry read found=%v err=%v", found, err)
 	}
 	var headerKey [8]byte
-	header, found, err := capture.target.Collection.AppendRaw(nil, headerKey[:])
+	header, found, err := capture.target.Table.AppendRaw(nil, headerKey[:])
 	if err != nil || !found {
 		t.Fatalf("header read found=%v err=%v", found, err)
 	}
@@ -730,7 +730,7 @@ func TestSourceCaptureBinaryRejectsTruncationAndNoncanonicalFrames(t *testing.T)
 		t.Fatal(partialErr)
 	}
 	partialCapture, partialErr := NewSourceCapture(
-		partialPartitioner, "split-capture", capture.target.Collection,
+		partialPartitioner, "split-capture", capture.target.Table,
 	)
 	if partialErr != nil {
 		t.Fatal(partialErr)
@@ -765,7 +765,7 @@ func TestSourceCaptureBinaryRejectsTruncationAndNoncanonicalFrames(t *testing.T)
 	}
 }
 
-func TestNewSourceCaptureRejectsNonOpaqueCollection(t *testing.T) {
+func TestNewSourceCaptureRejectsNonOpaqueTable(t *testing.T) {
 	partitioner, err := NewPartitioner(
 		testSplitPlan(t, "node-b"), "docs", []string{"/tenant", "/sequence"},
 		distribution.DefaultVirtualBucketBits,
@@ -774,7 +774,7 @@ func TestNewSourceCaptureRejectsNonOpaqueCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture := newSourceCaptureFixture(t, partitioner)
-	if _, err := NewSourceCapture(partitioner, "capture", fixture.user.Collection); !errors.Is(err, ErrSourceCapture) {
+	if _, err := NewSourceCapture(partitioner, "capture", fixture.user.Table); !errors.Is(err, ErrSourceCapture) {
 		t.Fatalf("non-opaque collection error=%v", err)
 	}
 	if _, err := NewSourceCapture(partitioner, "capture", fixture.capture); err != nil {
@@ -804,7 +804,7 @@ func BenchmarkSourceCaptureLiveRead(b *testing.B) {
 	b.SetBytes(int64(logicalBytes))
 	b.ResetTimer()
 	for range b.N {
-		raw, found, err := capture.target.Collection.AppendRaw(
+		raw, found, err := capture.target.Table.AppendRaw(
 			workspace.raw[:0], workspace.key[:],
 		)
 		if err != nil || !found {
@@ -820,7 +820,7 @@ func BenchmarkSourceCaptureSnapshotRead(b *testing.B) {
 	logicalBytes := len("row") + len(document)
 	binary.BigEndian.PutUint64(workspace.key[:], cursor.applied+1)
 	var snapshot durable.Snapshot
-	if err := capture.target.Collection.SnapshotInto(&snapshot); err != nil {
+	if err := capture.target.Table.SnapshotInto(&snapshot); err != nil {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() {
@@ -845,7 +845,7 @@ func BenchmarkSourceCaptureDecodeEntry(b *testing.B) {
 	capture, cursor, workspace, document := newSourceCaptureEncodedEntry(b)
 	logicalBytes := len("row") + len(document)
 	binary.BigEndian.PutUint64(workspace.key[:], cursor.applied+1)
-	raw, found, err := capture.target.Collection.AppendRaw(nil, workspace.key[:])
+	raw, found, err := capture.target.Table.AppendRaw(nil, workspace.key[:])
 	if err != nil || !found {
 		b.Fatalf("read found=%v err=%v", found, err)
 	}
@@ -983,9 +983,9 @@ type sourceCaptureFixture struct {
 	machine            *replicatedstate.Machine
 	binding            replicatedstate.Binding
 	bootstrap          *pb.Snapshot
-	system             replicatedstate.CollectionTarget
-	user               replicatedstate.CollectionTarget
-	capture            *durable.Collection
+	system             replicatedstate.TableTarget
+	user               replicatedstate.TableTarget
+	capture            *durable.Table
 	log                *durable.TxnLog
 	options            replicatedstate.Options
 	clientEpoch        uint64
@@ -1012,7 +1012,7 @@ func newSourceCaptureFixture(t testing.TB, partitioner *Partitioner) sourceCaptu
 func newSourceCaptureFixtureWithValidator(t testing.TB, partitioner *Partitioner, validator replicatedstate.MutationValidator) sourceCaptureFixture {
 	t.Helper()
 	dir := t.TempDir()
-	create := func(name string, options durable.Options) *durable.Collection {
+	create := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -1027,21 +1027,21 @@ func newSourceCaptureFixtureWithValidator(t testing.TB, partitioner *Partitioner
 		t.Cleanup(func() { _ = collection.Close(); _ = file.Close() })
 		return collection
 	}
-	systemCollection := create("system", durable.Options{OpaqueValues: true})
-	userCollection := create("user", durable.Options{
+	systemTable := create("system", durable.Options{OpaqueValues: true})
+	userTable := create("user", durable.Options{
 		MaxDocumentBytes: 16 << 10, MaxBatchDocuments: 4, MaxBatchBytes: 32 << 10,
 	})
-	captureCollection := create("capture", durable.Options{
+	captureTable := create("capture", durable.Options{
 		OpaqueValues:     true,
 		MaxDocumentBytes: 128 << 10, MaxBatchDocuments: 1, MaxBatchBytes: 256 << 10,
 	})
-	target := func(collection *durable.Collection) replicatedstate.CollectionTarget {
-		return replicatedstate.CollectionTarget{
-			Collection:       collection,
+	target := func(collection *durable.Table) replicatedstate.TableTarget {
+		return replicatedstate.TableTarget{
+			Table:            collection,
 			Validation:       replicatedstate.ValidationDeterministicMutation,
 			ValidationDigest: sha256.Sum256([]byte("range-split-source-capture-test")),
 			Validator:        validator,
-			Limits: replicatedstate.CollectionLimits{
+			Limits: replicatedstate.TableLimits{
 				MaxKeyBytes:          collection.MaxKeyBytes(),
 				MaxDocumentBytes:     collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(),
@@ -1049,11 +1049,11 @@ func newSourceCaptureFixtureWithValidator(t testing.TB, partitioner *Partitioner
 			},
 		}
 	}
-	system := target(systemCollection)
+	system := target(systemTable)
 	system.Validation = replicatedstate.ValidationOpaqueBinary
 	system.ValidationDigest = [32]byte{}
 	system.Validator = nil
-	user := target(userCollection)
+	user := target(userTable)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1087,23 +1087,23 @@ func newSourceCaptureFixtureWithValidator(t testing.TB, partitioner *Partitioner
 	}
 	options := replicatedstate.Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 3,
-			MaxDocuments:   maxDocuments,
-			MaxBytes:       64 << 20,
+			MaxTables:    3,
+			MaxDocuments: maxDocuments,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 128,
 		RetryWindow: sourceCaptureRetryWindow,
 	}
 	machine, err := replicatedstate.Open(
 		binding, bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user}, log, options,
+		replicatedstate.UserTable{Name: "docs", Target: user}, log, options,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return sourceCaptureFixture{
 		machine: machine, binding: binding, bootstrap: bootstrap,
-		system: system, user: user, capture: captureCollection, log: log, options: options,
+		system: system, user: user, capture: captureTable, log: log, options: options,
 	}
 }
 

@@ -15,7 +15,7 @@ const (
 )
 
 // correlatedMarkKey is one equality consumed by decorrelation.  The outer and
-// inner spellings are in their respective collection namespaces.  A group is
+// inner spellings are in their respective table namespaces.  A group is
 // addressable only when every component is non-NULL; SQL equality can never
 // correlate a NULL or missing component.
 type correlatedMarkKey struct {

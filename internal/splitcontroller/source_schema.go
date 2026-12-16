@@ -60,7 +60,7 @@ func (p *Plan) validateReplicatedSourceSchema() error {
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch, ShardIncarnation: binding.ShardIncarnation, GroupID: binding.GroupID}
 	if group != authority.Group || binding.Distribution != string(p.source.Distribution) || binding.Shard != string(p.source.Shard) ||
 		binding.AllocationGeneration != uint64(p.source.AllocationGeneration) || binding.Authority.SchemaGeneration != authority.Command.SchemaGeneration ||
-		schema.SQL.UserTable != p.partitioner.CollectionName() || !schema.Placement.Range.Contains(p.source.Range.Start) ||
+		schema.SQL.UserTable != p.partitioner.TableName() || !schema.Placement.Range.Contains(p.source.Range.Start) ||
 		!schema.Placement.Range.End.Max && (p.source.Range.End.Max || bytes.Compare(schema.Placement.Range.End.Point[:], p.source.Range.End.Point[:]) < 0) {
 		return ErrInvalidPlan
 	}
@@ -106,25 +106,25 @@ func (p *Plan) sourceBindingAuthorityMatches(binding replicatedstate.Binding) bo
 		binding.ActivePolicyGeneration == authority.Command.ActivePolicyGeneration && binding.ProtectionEpoch == authority.Command.ProtectionEpoch && binding.SchemaGeneration == authority.Command.SchemaGeneration
 }
 
-func (p *Plan) validRelationCollection(index int, relation sqldriver.ReplicatedShardRelationIdentity) bool {
+func (p *Plan) validRelationTable(index int, relation sqldriver.ReplicatedShardRelationIdentity) bool {
 	if p == nil || p.partitioner == nil || index < 0 || relation.Relation == 0 ||
 		int(relation.Relation) != index+1 {
 		return false
 	}
 	if index == 0 {
-		return relation.Kind == sqldriver.ReplicatedShardRelationJSON && relation.Table == p.partitioner.CollectionName()
+		return relation.Kind == sqldriver.ReplicatedShardRelationJSON && relation.Table == p.partitioner.TableName()
 	}
 	if relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex {
 		return false
 	}
 	if p.sourceAuthority == nil {
 		// Preserve the preexisting non-replicated restriction: no unrelated
-		// collection gains authority without an authenticated source schema.
-		return relation.Table == p.partitioner.CollectionName()
+		// table gains authority without an authenticated source schema.
+		return relation.Table == p.partitioner.TableName()
 	}
 	// NewPlan has already verified the source machine/logical digests and each
-	// child's matching logical schema. Global slots own their own collections;
-	// bind to that exact source slot, not the base table's collection name.
+	// child's matching logical schema. Global slots own their own tables;
+	// bind to that exact source slot, not the base table's table name.
 	relations := p.sourceAuthority.Schema.SQL.Relations
 	return index < len(relations) && relations[index].Relation == relation.Relation &&
 		relations[index].Kind == relation.Kind && relations[index].Table == relation.Table

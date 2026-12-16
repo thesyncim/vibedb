@@ -279,7 +279,7 @@ func (c *conn) routeUpdateInto(
 	document []byte,
 	text []byte,
 ) ([]byte, error) {
-	binding := c.clusterBinding(statement.Collection())
+	binding := c.clusterBinding(statement.Table())
 	if binding == nil {
 		return text, nil
 	}
@@ -298,7 +298,7 @@ func (c *conn) routeUpdateInto(
 // its predicate must resolve to exactly one physical shard. It is a no-op for an
 // unplaced table or a non-cluster connection.
 func (c *conn) routeDelete(statement *query.DMLStatement, args []any) error {
-	binding := c.clusterBinding(statement.Collection())
+	binding := c.clusterBinding(statement.Table())
 	if binding == nil {
 		return nil
 	}

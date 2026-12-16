@@ -17,7 +17,7 @@ import (
 
 // SnapshotCursorStore owns one crash-durable, atomically replaced resume
 // cursor and an advisory single-writer lease in a pinned directory namespace.
-// It stores no artifact rows; those live only in the non-serving collections.
+// It stores no artifact rows; those live only in the non-serving tables.
 type SnapshotCursorStore struct {
 	mu sync.Mutex
 
@@ -105,7 +105,7 @@ func (s *SnapshotCursorStore) Persist(raw []byte) error {
 		if next.Offset() <= current.Offset() ||
 			next.NextSequence() <= current.NextSequence() ||
 			!equalState(currentPrefix.State, nextPrefix.State) ||
-			!bytes.Equal(currentPrefix.UserCollection, nextPrefix.UserCollection) ||
+			!bytes.Equal(currentPrefix.UserTable, nextPrefix.UserTable) ||
 			currentPrefix.TargetChunkBytes != nextPrefix.TargetChunkBytes ||
 			currentPrefix.HeaderDigest != nextPrefix.HeaderDigest {
 			return fmt.Errorf("%w: cursor does not monotonically advance", ErrSnapshotStage)

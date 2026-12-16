@@ -16,7 +16,7 @@ const (
 	snapshotArtifactCursorRelationHeaderBytes = 40
 	snapshotArtifactCursorRelationFixedBytes  = 48
 	maxSnapshotArtifactCursorBytes            = snapshotArtifactCursorFixedBytes +
-		MaxStateEnvelopeBytes + replication.MaxCollectionBytes + sha256.Size +
+		MaxStateEnvelopeBytes + replication.MaxTableBytes + sha256.Size +
 		snapshotArtifactCursorRelationHeaderBytes +
 		replication.MaxRelationsPerBundle*(snapshotArtifactCursorRelationFixedBytes+replication.MaxIdentityBytes)
 )
@@ -48,20 +48,20 @@ func AppendSnapshotArtifactCursor(
 		relationBytes = snapshotArtifactCursorRelationHeaderBytes
 		for i := range cursor.manifest.Relations {
 			relationBytes += snapshotArtifactCursorRelationFixedBytes +
-				len(cursor.manifest.Relations[i].Collection)
+				len(cursor.manifest.Relations[i].Table)
 		}
 	}
 	total := snapshotArtifactCursorFixedBytes + len(stateEnvelope) +
-		len(cursor.manifest.UserCollection) + relationBytes + sha256.Size
+		len(cursor.manifest.UserTable) + relationBytes + sha256.Size
 	if total > maxSnapshotArtifactCursorBytes || uint64(total) > math.MaxUint32 {
 		return dst, fmt.Errorf("%w: cursor bytes", ErrSnapshotArtifactBound)
 	}
 	region := writableAppendRegion(dst, total)
-	if byteSlicesOverlap(region, cursor.manifest.UserCollection) {
+	if byteSlicesOverlap(region, cursor.manifest.UserTable) {
 		return dst, ErrCodecAlias
 	}
 	for i := range cursor.manifest.Relations {
-		if byteSlicesOverlap(region, cursor.manifest.Relations[i].Collection) {
+		if byteSlicesOverlap(region, cursor.manifest.Relations[i].Table) {
 			return dst, ErrCodecAlias
 		}
 	}
@@ -73,10 +73,10 @@ func AppendSnapshotArtifactCursor(
 	binary.LittleEndian.PutUint16(frame[10:12], snapshotArtifactCursorFixedBytes)
 	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
 	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(stateEnvelope)))
-	binary.LittleEndian.PutUint16(frame[20:22], uint16(len(cursor.manifest.UserCollection)))
+	binary.LittleEndian.PutUint16(frame[20:22], uint16(len(cursor.manifest.UserTable)))
 	binary.LittleEndian.PutUint16(frame[22:24], cursor.previousKeyBytes)
 	binary.LittleEndian.PutUint32(frame[24:28], cursor.manifest.TargetChunkBytes)
-	frame[28] = byte(cursor.currentCollection)
+	frame[28] = byte(cursor.currentTable)
 	if cursor.stateRowSeen {
 		frame[29] = 1
 	}
@@ -95,7 +95,7 @@ func AppendSnapshotArtifactCursor(
 	binary.LittleEndian.PutUint64(frame[440:448], cursor.uncountedSystemRows)
 	at := snapshotArtifactCursorFixedBytes
 	at += copy(frame[at:], stateEnvelope)
-	at += copy(frame[at:], cursor.manifest.UserCollection)
+	at += copy(frame[at:], cursor.manifest.UserTable)
 	if cursor.manifest.Bundle {
 		copy(frame[at:at+sha256.Size], cursor.manifest.RelationManifestDigest[:])
 		binary.LittleEndian.PutUint16(frame[at+32:at+34], uint16(len(cursor.manifest.Relations)))
@@ -105,11 +105,11 @@ func AppendSnapshotArtifactCursor(
 			relation := &cursor.manifest.Relations[i]
 			binary.LittleEndian.PutUint16(frame[at:at+2], uint16(relation.Relation))
 			frame[at+2] = byte(relation.Kind)
-			binary.LittleEndian.PutUint16(frame[at+4:at+6], uint16(len(relation.Collection)))
+			binary.LittleEndian.PutUint16(frame[at+4:at+6], uint16(len(relation.Table)))
 			binary.LittleEndian.PutUint64(frame[at+8:at+16], relation.Rows)
 			copy(frame[at+16:at+48], relation.ImageDigest[:])
 			at += snapshotArtifactCursorRelationFixedBytes
-			at += copy(frame[at:], relation.Collection)
+			at += copy(frame[at:], relation.Table)
 		}
 	}
 	if at != len(frame)-sha256.Size {
@@ -140,7 +140,7 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 	nextRelation := replication.RelationID(binary.LittleEndian.Uint16(src[30:32]))
 	minimum := uint64(snapshotArtifactCursorFixedBytes) + stateBytes + nameBytes + sha256.Size
 	if stateBytes == 0 || stateBytes > MaxStateEnvelopeBytes ||
-		nameBytes == 0 || nameBytes > replication.MaxCollectionBytes ||
+		nameBytes == 0 || nameBytes > replication.MaxTableBytes ||
 		previousKeyBytes > replication.MaxMutationKeyBytes ||
 		minimum > uint64(len(src)) ||
 		!allZero(src[152+int(previousKeyBytes):408]) {
@@ -163,7 +163,7 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 	relationEnd := len(src) - sha256.Size
 	cursor := &SnapshotArtifactCursor{
 		manifest: SnapshotArtifactManifest{
-			State: state, UserCollection: name,
+			State: state, UserTable: name,
 			TargetChunkBytes: binary.LittleEndian.Uint32(src[24:28]),
 			Chunks:           binary.LittleEndian.Uint64(src[48:56]),
 			SystemRows:       binary.LittleEndian.Uint64(src[56:64]),
@@ -175,7 +175,7 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 		nextSequence:          binary.LittleEndian.Uint64(src[32:40]),
 		encodedBytes:          binary.LittleEndian.Uint64(src[40:48]),
 		previousKeyBytes:      uint16(previousKeyBytes),
-		currentCollection:     SnapshotArtifactCollection(src[28]),
+		currentTable:          SnapshotArtifactTable(src[28]),
 		stateRowSeen:          src[29] == 1,
 		nextRelation:          nextRelation,
 	}
@@ -230,7 +230,7 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 			relation.Rows = binary.LittleEndian.Uint64(fixed[8:16])
 			copy(relation.ImageDigest[:], fixed[16:48])
 			at += snapshotArtifactCursorRelationFixedBytes
-			relation.Collection = bytes.Clone(src[at : at+nameBytes])
+			relation.Table = bytes.Clone(src[at : at+nameBytes])
 			at += nameBytes
 		}
 		if at != relationEnd {

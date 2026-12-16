@@ -312,14 +312,14 @@ func TestReconcileRealProofFlowSurvivesUnrelatedCatalogPublications(t *testing.T
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = childDatabase.Close() })
-	childCollection, err := childDatabase.CreateCollection(
+	childTable, err := childDatabase.CreateTable(
 		"child", durable.Options{MaxBatchDocuments: 4},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stage, err := rangesplit.NewChildStage(
-		plan.partitioner, artifacts.Children[1], childCollection, nil,
+		plan.partitioner, artifacts.Children[1], childTable, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -963,7 +963,7 @@ func TestCoherentPlanObserverAndResumeFollowHighestTermSourceLeader(t *testing.T
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = childDB.Close() })
-	childCol, err := childDB.CreateCollection("child", durable.Options{MaxBatchDocuments: 4})
+	childCol, err := childDB.CreateTable("child", durable.Options{MaxBatchDocuments: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

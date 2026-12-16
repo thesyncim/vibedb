@@ -129,7 +129,7 @@ func TestTransactionControlReadDoesNotPoisonSessionScratch(t *testing.T) {
 		if applied != len(entries) {
 			t.Fatalf("applied = %d, want %d", applied, len(entries))
 		}
-		got, found, err := fixture.user.Collection.AppendRaw(nil, longKey)
+		got, found, err := fixture.user.Table.AppendRaw(nil, longKey)
 		if err != nil || !found || !bytes.Equal(got, longVal) {
 			t.Fatalf("long-tenant row = (%q, %v, %v), want (%q, true, nil)", got, found, err, longVal)
 		}
@@ -200,7 +200,7 @@ func TestTransactionControlReadDoesNotPoisonSessionScratch(t *testing.T) {
 			); err != nil || applied != 1 {
 				t.Fatalf("seq %d catalog session batch = (%d, %v)", seq, applied, err)
 			}
-			got, found, err := catalogFix.user.Collection.AppendRaw(nil, catKey)
+			got, found, err := catalogFix.user.Table.AppendRaw(nil, catKey)
 			if err != nil || !found || !bytes.Equal(got, catVal) {
 				t.Fatalf("seq %d catalog row = (%q, %v, %v), want (%q, true, nil)", seq, got, found, err, catVal)
 			}

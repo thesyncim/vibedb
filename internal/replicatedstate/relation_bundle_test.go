@@ -24,10 +24,10 @@ import (
 type relationBundleFixture struct {
 	machine *Machine
 	binding Binding
-	system  CollectionTarget
-	base    CollectionTarget
-	global  CollectionTarget
-	capture CollectionTarget
+	system  TableTarget
+	base    TableTarget
+	global  TableTarget
+	capture TableTarget
 	log     *durable.TxnLog
 	group   *durable.CheckpointGroup
 	index   store.IndexDefinition
@@ -105,7 +105,7 @@ func TestBundleTransactionProfileHistoricalFenceBounds(t *testing.T) {
 		{"release", 1, MaxSessionRetryWindow},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			relations := []relationCollection{{target: CollectionTarget{Limits: CollectionLimits{
+			relations := []relationTable{{target: TableTarget{Limits: TableLimits{
 				MaxDistinctMutations: test.relations, MaxBatchBytes: 1024,
 			}}}}
 			fenceBytes := len(sessionFenceKey(0, 0)) + sessionFenceBytes
@@ -118,22 +118,22 @@ func TestBundleTransactionProfileHistoricalFenceBounds(t *testing.T) {
 			options := Options{
 				RetryWindow: test.retry,
 				TxnLimits: durable.TxnLimits{
-					MaxCollections: 2,
-					MaxDocuments:   max(test.relations+4, 3*int(test.retry)+3, executionSessionReclaimFloor(test.retry)),
-					MaxBytes:       int64(max(hotBytes+1024, releaseBytes, sessionOpenBaseBytes()+executionSessionReclaimBytes(test.retry))),
+					MaxTables:    2,
+					MaxDocuments: max(test.relations+4, 3*int(test.retry)+3, executionSessionReclaimFloor(test.retry)),
+					MaxBytes:     int64(max(hotBytes+1024, releaseBytes, sessionOpenBaseBytes()+executionSessionReclaimBytes(test.retry))),
 				},
 			}
-			if err := validateBundleTransactionProfile(CollectionTarget{}, relations, options); err != nil {
+			if err := validateBundleTransactionProfile(TableTarget{}, relations, options); err != nil {
 				t.Fatalf("exact fence capacity rejected: %v", err)
 			}
 			short := options
 			short.TxnLimits.MaxDocuments--
-			if err := validateBundleTransactionProfile(CollectionTarget{}, relations, short); !errors.Is(err, ErrInvalidOptions) {
+			if err := validateBundleTransactionProfile(TableTarget{}, relations, short); !errors.Is(err, ErrInvalidOptions) {
 				t.Fatalf("one-short fence documents accepted: %v", err)
 			}
 			short = options
 			short.TxnLimits.MaxBytes--
-			if err := validateBundleTransactionProfile(CollectionTarget{}, relations, short); !errors.Is(err, ErrInvalidOptions) {
+			if err := validateBundleTransactionProfile(TableTarget{}, relations, short); !errors.Is(err, ErrInvalidOptions) {
 				t.Fatalf("one-short fence bytes accepted: %v", err)
 			}
 		})
@@ -141,7 +141,7 @@ func TestBundleTransactionProfileHistoricalFenceBounds(t *testing.T) {
 }
 
 func newRelationBundleFixture(t testing.TB, checkpoint bool) relationBundleFixture {
-	return newRelationBundleFixtureWithCollectionOptions(
+	return newRelationBundleFixtureWithTableOptions(
 		t, checkpoint, false, durable.Options{}, durable.Options{},
 	)
 }
@@ -153,7 +153,7 @@ func newMultiJSONRelationBundleFixture(t testing.TB, checkpoint bool) relationBu
 }
 
 func newCapturedRelationBundleFixture(t testing.TB) relationBundleFixture {
-	return newRelationBundleFixtureWithCollectionOptions(
+	return newRelationBundleFixtureWithTableOptions(
 		t, true, true, durable.Options{}, durable.Options{},
 	)
 }
@@ -163,12 +163,12 @@ func newRelationBundleFixtureWithGlobalOptions(
 	checkpoint bool,
 	globalOptions durable.Options,
 ) relationBundleFixture {
-	return newRelationBundleFixtureWithCollectionOptions(
+	return newRelationBundleFixtureWithTableOptions(
 		t, checkpoint, false, durable.Options{}, globalOptions,
 	)
 }
 
-func newRelationBundleFixtureWithCollectionOptions(
+func newRelationBundleFixtureWithTableOptions(
 	t testing.TB,
 	checkpoint bool,
 	reserveCapture bool,
@@ -202,7 +202,7 @@ func newRelationBundleFixtureWithSystemOptions(
 ) relationBundleFixture {
 	t.Helper()
 	dir := t.TempDir()
-	open := func(name string, options durable.Options) CollectionTarget {
+	open := func(name string, options durable.Options) TableTarget {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -219,7 +219,7 @@ func newRelationBundleFixtureWithSystemOptions(
 	}
 	index := store.IndexDefinition{Name: "by_email", Paths: []string{"/email"}}
 	system := open("system", systemOptions)
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	baseOptions.Indexes = []store.IndexDefinition{index}
 	base := open("base", baseOptions)
 	global := open("global", globalOptions)
@@ -228,9 +228,9 @@ func newRelationBundleFixtureWithSystemOptions(
 		global.ValidationDigest = sha256.Sum256([]byte("canonical-global-placement/full-range"))
 		global.Validator = globalValidation[0]
 	}
-	var capture CollectionTarget
+	var capture TableTarget
 	if reserveCapture {
-		capture = open(TransitionCaptureCollectionName, durable.Options{
+		capture = open(TransitionCaptureTableName, durable.Options{
 			OpaqueValues: true, MaxKeyBytes: 8,
 			MaxDocumentBytes:  MaxTransitionCaptureRecordBytes,
 			MaxBatchDocuments: 1, MaxBatchBytes: MaxTransitionCaptureRecordBytes + 8,
@@ -241,14 +241,14 @@ func newRelationBundleFixtureWithSystemOptions(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	members := []durable.NamedCollection{
-		{Name: systemCollectionName, Collection: system.Collection},
-		{Name: "base", Collection: base.Collection},
-		{Name: "global", Collection: global.Collection},
+	members := []durable.NamedTable{
+		{Name: systemTableName, Table: system.Table},
+		{Name: "base", Table: base.Table},
+		{Name: "global", Table: global.Table},
 	}
 	if reserveCapture {
-		members = append(members, durable.NamedCollection{
-			Name: TransitionCaptureCollectionName, Collection: capture.Collection,
+		members = append(members, durable.NamedTable{
+			Name: TransitionCaptureTableName, Table: capture.Table,
 		})
 	}
 	var group *durable.CheckpointGroup
@@ -283,21 +283,21 @@ func newRelationBundleFixtureWithSystemOptions(
 	}
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: len(members),
-			MaxDocuments:   maxDocuments,
-			MaxBytes:       64 << 20,
+			MaxTables:    len(members),
+			MaxDocuments: maxDocuments,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 128, RetryWindow: 8, CheckpointGroup: group,
 	}
 	if reserveCapture {
 		options.TransitionCaptureTarget = TransitionCaptureTarget{
-			Name: TransitionCaptureCollectionName, Collection: capture.Collection,
+			Name: TransitionCaptureTableName, Table: capture.Table,
 		}
 	}
 	binding := testBinding()
 	machine, err := OpenBundle(
 		binding, testBootstrap(), system,
-		relationBundleCollections(base, global, index, secondKind),
+		relationBundleTables(base, global, index, secondKind),
 		log, options,
 	)
 	if err != nil {
@@ -314,12 +314,12 @@ func newRelationBundleFixtureWithSystemOptions(
 	}
 }
 
-func relationBundleCollections(
-	base, second CollectionTarget,
+func relationBundleTables(
+	base, second TableTarget,
 	index store.IndexDefinition,
 	secondKind RelationKind,
-) []RelationCollection {
-	relations := []RelationCollection{
+) []RelationTable {
+	relations := []RelationTable{
 		{
 			Relation: 1, Kind: RelationJSON, Name: "base", Target: base,
 			LocalIndexes: []store.IndexDefinition{index},
@@ -343,7 +343,7 @@ func TestReplicatedLocalUniqueIndexesFailClosed(t *testing.T) {
 	target := createTargetAt(t, t.TempDir(), "unique-user", durable.Options{
 		Indexes: []store.IndexDefinition{definition},
 	})
-	snapshot, err := target.Collection.Snapshot()
+	snapshot, err := target.Table.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestCheckpointBundleRejectsUnreservedTransitionCapture(t *testing.T) {
 	defer file.Close()
 	defer collection.Close()
 	capture := &sessionLeaseCapture{target: TransitionCaptureTarget{
-		Name: "unreserved-capture", Collection: collection,
+		Name: "unreserved-capture", Table: collection,
 	}}
 	if err = fixture.machine.BeginTransitionCapture(capture); !errors.Is(err, ErrTransitionCapture) {
 		t.Fatalf("unreserved checkpoint capture = %v, want ErrTransitionCapture", err)
@@ -444,7 +444,7 @@ func bundleCompletionResult(t testing.TB, machine *Machine, command []byte) uint
 
 func exactIndexKeys(
 	t testing.TB,
-	collection *durable.Collection,
+	collection *durable.Table,
 	name string,
 	rawNeedle []byte,
 ) [][]byte {
@@ -454,11 +454,11 @@ func exactIndexKeys(
 	if err != nil {
 		t.Fatal(err)
 	}
-	cut, err := durable.SnapshotCollections([]durable.NamedCollection{{Name: "index", Collection: collection}})
+	cut, err := durable.SnapshotTables([]durable.NamedTable{{Name: "index", Table: collection}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, ok := cut.Collection("index")
+	snapshot, ok := cut.Table("index")
 	if !ok || snapshot == nil {
 		t.Fatal("missing retained index snapshot")
 	}
@@ -482,10 +482,10 @@ func exactIndexKeys(
 }
 
 func TestSingletonApplyContractAuthenticatesNativeExactIndexes(t *testing.T) {
-	target := CollectionTarget{
+	target := TableTarget{
 		Validation:       ValidationDeterministicMutation,
 		ValidationDigest: [sha256.Size]byte{1},
-		Limits: CollectionLimits{
+		Limits: TableLimits{
 			MaxKeyBytes: 64, MaxDocumentBytes: 1024,
 			MaxDistinctMutations: 8, MaxBatchBytes: 8192,
 		},
@@ -499,7 +499,7 @@ func TestSingletonApplyContractAuthenticatesNativeExactIndexes(t *testing.T) {
 		if len(indexes) != 0 {
 			ordinal = 1
 		}
-		relations := []relationCollection{{
+		relations := []relationTable{{
 			id: 1, kind: RelationJSON, name: "base", target: target,
 			localIndexes: indexes,
 		}}
@@ -566,14 +566,14 @@ func TestPointReadIntoUsesDenseRelationAndExactPublicationCut(t *testing.T) {
 		t.Fatalf("request-relative bound below relation maximum error=%v", err)
 	}
 	if _, err := fixture.machine.PointReadInto(3, baseKey, publication.Applied,
-		fixture.base.Limits.MaxDocumentBytes, nil); !errors.Is(err, ErrInvalidCollection) {
+		fixture.base.Limits.MaxDocumentBytes, nil); !errors.Is(err, ErrInvalidTable) {
 		t.Fatalf("unknown relation error=%v", err)
 	}
 }
 
 func TestPointReadIntoPreGrowsOverflowResultAtAdmissionBoundary(t *testing.T) {
 	const maximum = 3_366_913
-	fixture := newRelationBundleFixtureWithCollectionOptions(
+	fixture := newRelationBundleFixtureWithTableOptions(
 		t, true, false,
 		durable.Options{
 			MaxPageSize: 64 << 10, ResidentBytes: 64 << 20,
@@ -613,7 +613,7 @@ func TestPointReadIntoPreGrowsOverflowResultAtAdmissionBoundary(t *testing.T) {
 			cap(result.Value), maximum)
 	}
 	callerPrefix := []byte("caller-prefix:")
-	direct, found, err := fixture.base.Collection.AppendRaw(callerPrefix, key)
+	direct, found, err := fixture.base.Table.AppendRaw(callerPrefix, key)
 	if err != nil || !found || len(direct) != len(callerPrefix)+maximum ||
 		!bytes.Equal(direct[:len(callerPrefix)], callerPrefix) ||
 		!bytes.Equal(direct[len(callerPrefix):], value) {
@@ -689,17 +689,17 @@ func TestRelationBundleBatchPublishesOnePhysicalUpdateAndUsesLogicalIndexOverlay
 	if got := bundleCompletionResult(t, fixture.machine, commands[1]); got != ResultUniqueIndexViolation {
 		t.Fatalf("overlay uniqueness result = %d", got)
 	}
-	if value, found, readErr := fixture.base.Collection.AppendRaw(nil, []byte("doc-1")); readErr != nil || !found || !bytes.Equal(value, []byte(`{"email":"a","n":1}`)) {
+	if value, found, readErr := fixture.base.Table.AppendRaw(nil, []byte("doc-1")); readErr != nil || !found || !bytes.Equal(value, []byte(`{"email":"a","n":1}`)) {
 		t.Fatalf("first base row = %q,%v,%v", value, found, readErr)
 	}
-	if _, found, readErr := fixture.base.Collection.AppendRaw(nil, []byte("doc-2")); readErr != nil || found {
+	if _, found, readErr := fixture.base.Table.AppendRaw(nil, []byte("doc-2")); readErr != nil || found {
 		t.Fatalf("conflicting base row escaped bundle = %v,%v", found, readErr)
 	}
-	if value, found, readErr := fixture.global.Collection.AppendRaw(nil, globalKey); readErr != nil || !found || !bytes.Equal(value, []byte(`["doc-1"]`)) {
+	if value, found, readErr := fixture.global.Table.AppendRaw(nil, globalKey); readErr != nil || !found || !bytes.Equal(value, []byte(`["doc-1"]`)) {
 		t.Fatalf("global claim = %q,%v,%v", value, found, readErr)
 	}
 	if keys := exactIndexKeys(
-		t, fixture.base.Collection, fixture.index.Name, []byte(`"a"`),
+		t, fixture.base.Table, fixture.index.Name, []byte(`"a"`),
 	); len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc-1")) {
 		t.Fatalf("local exact index keys = %q", keys)
 	}
@@ -736,7 +736,7 @@ func TestGlobalConditionalDeleteCompareDoesNotConsumeDocumentCapacity(t *testing
 		bundleCompletionResult(t, fixture.machine, remove) != ResultApplied {
 		t.Fatalf("bounded global delete = %v", err)
 	}
-	if _, found, err := fixture.global.Collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := fixture.global.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("bounded global delete left row: found=%v err=%v", found, err)
 	}
 }
@@ -795,7 +795,7 @@ func TestGlobalDigestCompareProvesSameLocatorAndReplacesExactOldLocator(t *testi
 		bundleCompletionResult(t, fixture.machine, replace) != ResultApplied {
 		t.Fatalf("exact different-locator replacement: %v", err)
 	}
-	if value, found, err := fixture.global.Collection.AppendRaw(nil, key); err != nil ||
+	if value, found, err := fixture.global.Table.AppendRaw(nil, key); err != nil ||
 		!found || !bytes.Equal(value, replacement) {
 		t.Fatalf("global locator after proofs = %q found=%v err=%v", value, found, err)
 	}
@@ -826,7 +826,7 @@ func TestRelationJSONDigestCompareReplaceAndDelete(t *testing.T) {
 		bundleCompletionResult(t, fixture.machine, stale) != ResultIndexConflict {
 		t.Fatalf("stale replace = %v", err)
 	}
-	if value, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || !found ||
+	if value, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || !found ||
 		!bytes.Equal(value, first) {
 		t.Fatalf("value after stale replace = %q found=%v err=%v", value, found, err)
 	}
@@ -852,7 +852,7 @@ func TestRelationJSONDigestCompareReplaceAndDelete(t *testing.T) {
 		bundleCompletionResult(t, fixture.machine, remove) != ResultApplied {
 		t.Fatalf("remove = %v", err)
 	}
-	if _, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("conditional delete found=%v err=%v", found, err)
 	}
 	third := []byte(`{"generation":3}`)
@@ -879,7 +879,7 @@ func TestRelationJSONDigestCompareReplaceAndDelete(t *testing.T) {
 		bundleCompletionResult(t, fixture.machine, lastDelete) != ResultApplied {
 		t.Fatalf("last conditional delete = %v", err)
 	}
-	if _, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("value after last conditional delete found=%v err=%v", found, err)
 	}
 }
@@ -925,13 +925,13 @@ func TestRelationBundleAtomicBaseLocalAndGlobalIndexApply(t *testing.T) {
 		) {
 		t.Fatal("bundle did not settle as one canonical completion witness")
 	}
-	if value, found, err := fixture.base.Collection.AppendRaw(nil, []byte("doc-1")); err != nil || !found || !bytes.Equal(value, []byte(`{"email":"a","n":1}`)) {
+	if value, found, err := fixture.base.Table.AppendRaw(nil, []byte("doc-1")); err != nil || !found || !bytes.Equal(value, []byte(`{"email":"a","n":1}`)) {
 		t.Fatalf("base row = %q, %v, %v", value, found, err)
 	}
-	if value, found, err := fixture.global.Collection.AppendRaw(nil, globalKey); err != nil || !found || !bytes.Equal(value, locator) {
+	if value, found, err := fixture.global.Table.AppendRaw(nil, globalKey); err != nil || !found || !bytes.Equal(value, locator) {
 		t.Fatalf("global row = %q, %v, %v", value, found, err)
 	}
-	if keys := exactIndexKeys(t, fixture.base.Collection, fixture.index.Name, []byte(`"a"`)); len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc-1")) {
+	if keys := exactIndexKeys(t, fixture.base.Table, fixture.index.Name, []byte(`"a"`)); len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc-1")) {
 		t.Fatalf("local exact index keys = %q", keys)
 	}
 	if fixture.group.AppliedIndex() != 3 || fixture.group.Stats().Updates != 3 {
@@ -954,10 +954,10 @@ func TestRelationBundleAtomicBaseLocalAndGlobalIndexApply(t *testing.T) {
 	if bundleCompletionResult(t, fixture.machine, conflict) != ResultUniqueIndexViolation {
 		t.Fatal("global uniqueness conflict did not settle deterministically")
 	}
-	if _, found, err := fixture.base.Collection.AppendRaw(nil, []byte("doc-2")); err != nil || found {
+	if _, found, err := fixture.base.Table.AppendRaw(nil, []byte("doc-2")); err != nil || found {
 		t.Fatalf("conflicting base mutation escaped atomic bundle: found=%v err=%v", found, err)
 	}
-	if value, found, err := fixture.global.Collection.AppendRaw(nil, globalKey); err != nil || !found || !bytes.Equal(value, locator) {
+	if value, found, err := fixture.global.Table.AppendRaw(nil, globalKey); err != nil || !found || !bytes.Equal(value, locator) {
 		t.Fatalf("global row after conflict = %q, %v, %v", value, found, err)
 	}
 
@@ -999,7 +999,7 @@ func TestRelationBundleAtomicBaseLocalAndGlobalIndexApply(t *testing.T) {
 	if bundleCompletionResult(t, fixture.machine, wrongLengthDelete) != ResultIndexConflict {
 		t.Fatal("same-digest global delete with the wrong length did not conflict")
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, []byte("doc-1")); !found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, []byte("doc-1")); !found {
 		t.Fatal("wrong-length global delete partially removed the base row")
 	}
 
@@ -1019,7 +1019,7 @@ func TestRelationBundleAtomicBaseLocalAndGlobalIndexApply(t *testing.T) {
 	if bundleCompletionResult(t, fixture.machine, staleDelete) != ResultIndexConflict {
 		t.Fatal("stale global delete did not conflict")
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, []byte("doc-1")); !found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, []byte("doc-1")); !found {
 		t.Fatal("stale global delete partially removed the base row")
 	}
 
@@ -1038,13 +1038,13 @@ func TestRelationBundleAtomicBaseLocalAndGlobalIndexApply(t *testing.T) {
 	if bundleCompletionResult(t, fixture.machine, deleteCommand) != ResultApplied {
 		t.Fatal("authenticated global delete did not apply")
 	}
-	if _, found, _ := fixture.base.Collection.AppendRaw(nil, []byte("doc-1")); found {
+	if _, found, _ := fixture.base.Table.AppendRaw(nil, []byte("doc-1")); found {
 		t.Fatal("base row survived authenticated bundle delete")
 	}
-	if _, found, _ := fixture.global.Collection.AppendRaw(nil, globalKey); found {
+	if _, found, _ := fixture.global.Table.AppendRaw(nil, globalKey); found {
 		t.Fatal("global row survived authenticated bundle delete")
 	}
-	if keys := exactIndexKeys(t, fixture.base.Collection, fixture.index.Name, []byte(`"a"`)); len(keys) != 0 {
+	if keys := exactIndexKeys(t, fixture.base.Table, fixture.index.Name, []byte(`"a"`)); len(keys) != 0 {
 		t.Fatalf("local exact index retained deleted row: %q", keys)
 	}
 }
@@ -1063,7 +1063,7 @@ func TestRelationBundleUnknownRelationAndSchemaGenerationAreDistinct(t *testing.
 	if bundleCompletionResult(t, fixture.machine, unknown) != ResultUnknownRelation {
 		t.Fatal("unknown relation was overloaded as another result")
 	}
-	if fixture.base.Collection.Len() != 0 || fixture.global.Collection.Len() != 0 {
+	if fixture.base.Table.Len() != 0 || fixture.global.Table.Len() != 0 {
 		t.Fatal("unknown relation changed a durable image")
 	}
 
@@ -1122,7 +1122,7 @@ func TestRelationBundlePhysicalImagesDoNotEnterReplicatedWitness(t *testing.T) {
 
 func TestOpenBundleRejectsAggregateCapacityBeforeImageScan(t *testing.T) {
 	dir := t.TempDir()
-	open := func(name string, options durable.Options) CollectionTarget {
+	open := func(name string, options durable.Options) TableTarget {
 		t.Helper()
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
@@ -1141,7 +1141,7 @@ func TestOpenBundleRejectsAggregateCapacityBeforeImageScan(t *testing.T) {
 	system := open("bounded-system", durable.Options{
 		OpaqueValues: true, MaxBatchDocuments: 32,
 	})
-	system = systemTargetOf(system.Collection)
+	system = systemTargetOf(system.Table)
 	bounded := durable.Options{
 		MaxKeyBytes: 64, MaxDocumentBytes: 1024,
 		MaxBatchDocuments: 8, MaxBatchBytes: 16 << 10,
@@ -1153,7 +1153,7 @@ func TestOpenBundleRejectsAggregateCapacityBeforeImageScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	relations := []RelationCollection{
+	relations := []RelationTable{
 		{Relation: 1, Kind: RelationJSON, Name: "bounded-base", Target: base},
 		{Relation: 2, Kind: RelationGlobalIndex, Name: "bounded-global", Target: global,
 			GlobalIndex: testGlobalIndexProfile(1, 1, 1, true)},
@@ -1168,7 +1168,7 @@ func TestOpenBundleRejectsAggregateCapacityBeforeImageScan(t *testing.T) {
 	systemBatchBytes := max(hotSystemBytes, releaseSystemBytes)
 	good := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 3,
+			MaxTables: 3,
 			MaxDocuments: base.Limits.MaxDistinctMutations +
 				global.Limits.MaxDistinctMutations + 4,
 			MaxBytes: int64(systemBatchBytes + base.Limits.MaxBatchBytes +
@@ -1177,15 +1177,15 @@ func TestOpenBundleRejectsAggregateCapacityBeforeImageScan(t *testing.T) {
 		MaxSessions: 128, RetryWindow: 8,
 	}
 	before := [...]uint64{
-		system.Collection.Stats().SnapshotFullScanCalls,
-		base.Collection.Stats().SnapshotFullScanCalls,
-		global.Collection.Stats().SnapshotFullScanCalls,
+		system.Table.Stats().SnapshotFullScanCalls,
+		base.Table.Stats().SnapshotFullScanCalls,
+		global.Table.Stats().SnapshotFullScanCalls,
 	}
 	for _, test := range []struct {
 		name   string
 		mutate func(*Options)
 	}{
-		{"collections", func(o *Options) { o.TxnLimits.MaxCollections-- }},
+		{"collections", func(o *Options) { o.TxnLimits.MaxTables-- }},
 		{"mutations", func(o *Options) {
 			o.TxnLimits.MaxDocuments--
 		}},
@@ -1202,9 +1202,9 @@ func TestOpenBundleRejectsAggregateCapacityBeforeImageScan(t *testing.T) {
 				t.Fatalf("OpenBundle = %v, want %v", err, ErrInvalidOptions)
 			}
 			after := [...]uint64{
-				system.Collection.Stats().SnapshotFullScanCalls,
-				base.Collection.Stats().SnapshotFullScanCalls,
-				global.Collection.Stats().SnapshotFullScanCalls,
+				system.Table.Stats().SnapshotFullScanCalls,
+				base.Table.Stats().SnapshotFullScanCalls,
+				global.Table.Stats().SnapshotFullScanCalls,
 			}
 			if after != before {
 				t.Fatalf("capacity refusal scanned an image: before=%v after=%v", before, after)
@@ -1258,7 +1258,7 @@ func TestRelationBundleSnapshotCertificateReopenAndManifestRejection(t *testing.
 	}
 	reopened, err := OpenBundle(
 		fixture.binding, testBootstrap(), fixture.system,
-		[]RelationCollection{
+		[]RelationTable{
 			{
 				Relation: 1, Kind: RelationJSON, Name: "base", Target: fixture.base,
 				LocalIndexes: []store.IndexDefinition{fixture.index},
@@ -1287,7 +1287,7 @@ func TestRelationBundleSnapshotCertificateReopenAndManifestRejection(t *testing.
 			m.Relations[1].Relation = m.Relations[0].Relation
 		}},
 		{"duplicate_name", func(m *SnapshotArtifactManifest) {
-			m.Relations[1].Collection = bytes.Clone(m.Relations[0].Collection)
+			m.Relations[1].Table = bytes.Clone(m.Relations[0].Table)
 		}},
 		{"sparse", func(m *SnapshotArtifactManifest) {
 			m.Relations[1].Relation = 3
@@ -1318,7 +1318,7 @@ func TestRelationBundleSnapshotCertificateReopenAndManifestRejection(t *testing.
 	wrongBinding.SchemaGeneration++
 	if _, err := OpenBundle(
 		wrongBinding, testBootstrap(), fixture.system,
-		[]RelationCollection{
+		[]RelationTable{
 			{Relation: 1, Kind: RelationJSON, Name: "base", Target: fixture.base,
 				LocalIndexes: []store.IndexDefinition{fixture.index}},
 			{Relation: 2, Kind: RelationGlobalIndex, Name: "global", Target: fixture.global,
@@ -1354,7 +1354,7 @@ func TestRelationBundleSnapshotCertificateReopenAndManifestRejection(t *testing.
 func TestRelationBundleSnapshotBindsActiveCaptureAndRejectsSelfConsistentForgeries(t *testing.T) {
 	fixture := newCapturedRelationBundleFixture(t)
 	encoder := &sessionLeaseCapture{target: TransitionCaptureTarget{
-		Name: TransitionCaptureCollectionName, Collection: fixture.capture.Collection,
+		Name: TransitionCaptureTableName, Table: fixture.capture.Table,
 	}}
 	if err := fixture.machine.BeginTransitionCapture(encoder); err != nil {
 		t.Fatal(err)
@@ -1384,12 +1384,12 @@ func TestRelationBundleSnapshotBindsActiveCaptureAndRejectsSelfConsistentForgeri
 		t.Fatalf("open active capture bundle: %+v, %v", opened.Manifest, err)
 	}
 	corruptKey := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	captureMember := []durable.NamedCollection{{
-		Name: TransitionCaptureCollectionName, Collection: fixture.capture.Collection,
+	captureMember := []durable.NamedTable{{
+		Name: TransitionCaptureTableName, Table: fixture.capture.Table,
 	}}
 	if err := fixture.group.Update(3, captureMember, fixture.options.TxnLimits,
 		func(batch *durable.DatabaseBatch) error {
-			captureBatch, err := batch.CollectionHandle(fixture.capture.Collection)
+			captureBatch, err := batch.TableHandle(fixture.capture.Table)
 			if err != nil {
 				return err
 			}
@@ -1405,7 +1405,7 @@ func TestRelationBundleSnapshotBindsActiveCaptureAndRejectsSelfConsistentForgeri
 	}
 	if err := fixture.group.Update(3, captureMember, fixture.options.TxnLimits,
 		func(batch *durable.DatabaseBatch) error {
-			captureBatch, err := batch.CollectionHandle(fixture.capture.Collection)
+			captureBatch, err := batch.TableHandle(fixture.capture.Table)
 			if err != nil {
 				return err
 			}
@@ -1418,7 +1418,7 @@ func TestRelationBundleSnapshotBindsActiveCaptureAndRejectsSelfConsistentForgeri
 	}
 	reopened, err := OpenBundle(
 		fixture.binding, testBootstrap(), fixture.system,
-		[]RelationCollection{
+		[]RelationTable{
 			{Relation: 1, Kind: RelationJSON, Name: "base", Target: fixture.base,
 				LocalIndexes: []store.IndexDefinition{fixture.index}},
 			{Relation: 2, Kind: RelationGlobalIndex, Name: "global", Target: fixture.global,
@@ -1465,7 +1465,7 @@ func TestRelationBundleSnapshotBindsActiveCaptureAndRejectsSelfConsistentForgeri
 	}
 
 	recovered := &sessionLeaseCapture{target: TransitionCaptureTarget{
-		Name: TransitionCaptureCollectionName, Collection: fixture.capture.Collection,
+		Name: TransitionCaptureTableName, Table: fixture.capture.Table,
 	}}
 	if err := reopened.BeginTransitionCapture(recovered); err != nil || recovered.current != 3 {
 		t.Fatalf("recover active capture at %d: %v", recovered.current, err)
@@ -1491,7 +1491,7 @@ func TestSingletonRelationSnapshotCanonicalModelAndReencode(t *testing.T) {
 	}
 	relation := opened.Manifest.Relations[0]
 	if relation.Relation != 1 || relation.Kind != RelationJSON ||
-		!bytes.Equal(relation.Collection, opened.Manifest.UserCollection) ||
+		!bytes.Equal(relation.Table, opened.Manifest.UserTable) ||
 		relation.Rows != opened.Manifest.UserRows ||
 		relation.ImageDigest != opened.Manifest.ImageDigest ||
 		opened.Manifest.RelationManifestDigest != fixture.machine.manifestDigest {
@@ -1516,7 +1516,7 @@ func TestSingletonRelationSnapshotCanonicalModelAndReencode(t *testing.T) {
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log,
 		fixture.machine.options,
 	)
 	if err != nil {
@@ -1606,14 +1606,14 @@ func assertRecoveredRelationBundleCut(
 			_ = file.Close()
 		}
 	}()
-	collections, log, group, err := durable.OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := durable.OpenTablesWithCheckpointGroup(
 		dir, durable.TxnLogOptions{},
-		[]durable.TransactionCollectionOpen{
+		[]durable.TransactionTableOpen{
 			{File: files[0], Options: durable.Options{OpaqueValues: true, MaxBatchDocuments: 32}},
 			{File: files[1], Options: durable.Options{Indexes: []store.IndexDefinition{index}}},
 			{File: files[2], Options: durable.Options{}},
 		},
-		[]string{systemCollectionName, "base", "global"},
+		[]string{systemTableName, "base", "global"},
 		durable.CheckpointGroupOptions{CheckpointEvery: 1024},
 	)
 	if err != nil {
@@ -1631,7 +1631,7 @@ func assertRecoveredRelationBundleCut(
 	global := targetOf(collections[2])
 	options := Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 3,
+			MaxTables: 3,
 			MaxDocuments: base.Limits.MaxDistinctMutations +
 				global.Limits.MaxDistinctMutations + 4,
 			MaxBytes: 64 << 20,
@@ -1640,7 +1640,7 @@ func assertRecoveredRelationBundleCut(
 	}
 	machine, err := OpenBundle(
 		binding, testBootstrap(), system,
-		[]RelationCollection{
+		[]RelationTable{
 			{Relation: 1, Kind: RelationJSON, Name: "base", Target: base,
 				LocalIndexes: []store.IndexDefinition{index}},
 			{Relation: 2, Kind: RelationGlobalIndex, Name: "global", Target: global,
@@ -1651,8 +1651,8 @@ func assertRecoveredRelationBundleCut(
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseValue, baseFound, baseErr := base.Collection.AppendRaw(nil, []byte("doc-crash"))
-	globalValue, globalFound, globalErr := global.Collection.AppendRaw(nil, []byte{0x91, 0x01, 'c'})
+	baseValue, baseFound, baseErr := base.Table.AppendRaw(nil, []byte("doc-crash"))
+	globalValue, globalFound, globalErr := global.Table.AppendRaw(nil, []byte{0x91, 0x01, 'c'})
 	if baseErr != nil || globalErr != nil || baseFound != globalFound {
 		t.Fatalf("recovered relation skew base=(%q,%v,%v) global=(%q,%v,%v)",
 			baseValue, baseFound, baseErr, globalValue, globalFound, globalErr)
@@ -1671,7 +1671,7 @@ func assertRecoveredRelationBundleCut(
 			bundleCompletionResult(t, machine, command) != ResultApplied {
 			t.Fatalf("complete cut values = %q/%q", baseValue, globalValue)
 		}
-		keys := exactIndexKeys(t, base.Collection, index.Name, []byte(`"crash"`))
+		keys := exactIndexKeys(t, base.Table, index.Name, []byte(`"crash"`))
 		if len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc-crash")) {
 			t.Fatalf("complete cut local index = %q", keys)
 		}
@@ -1741,7 +1741,7 @@ func BenchmarkMachineAdmitRelationBundleScaling(b *testing.B) {
 	for _, relationCount := range []int{1, 2, 8} {
 		b.Run(fmt.Sprintf("relations=%d", relationCount), func(b *testing.B) {
 			dir := b.TempDir()
-			open := func(name string, options durable.Options) CollectionTarget {
+			open := func(name string, options durable.Options) TableTarget {
 				file, err := os.OpenFile(
 					filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 				)
@@ -1758,12 +1758,12 @@ func BenchmarkMachineAdmitRelationBundleScaling(b *testing.B) {
 			}
 			system := systemTargetOf(open("system", durable.Options{
 				OpaqueValues: true, MaxBatchDocuments: 32,
-			}).Collection)
-			relations := make([]RelationCollection, relationCount)
+			}).Table)
+			relations := make([]RelationTable, relationCount)
 			batches := make([]replication.RelationMutationBatch, relationCount)
 			for ordinal := range relationCount {
 				name := fmt.Sprintf("relation-%02d", ordinal+1)
-				relations[ordinal] = RelationCollection{
+				relations[ordinal] = RelationTable{
 					Relation: replication.RelationID(ordinal + 1), Kind: RelationJSON,
 					Name: name, Target: open(name, durable.Options{}),
 				}
@@ -1784,9 +1784,9 @@ func BenchmarkMachineAdmitRelationBundleScaling(b *testing.B) {
 			machine, err := OpenBundle(
 				binding, testBootstrap(), system, relations, log, Options{
 					TxnLimits: durable.TxnLimits{
-						MaxCollections: relationCount + 1,
-						MaxDocuments:   replication.MaxMutations + 4,
-						MaxBytes:       32 << 20,
+						MaxTables:    relationCount + 1,
+						MaxDocuments: replication.MaxMutations + 4,
+						MaxBytes:     32 << 20,
 					},
 					MaxSessions: 128, RetryWindow: 8,
 				},

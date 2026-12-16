@@ -28,7 +28,7 @@ type primarySnapshotMaskGroup struct {
 // checkpoints, and Close may then proceed while the rooted graph and captured
 // immutable record chains remain protected by the reader pin. key and value
 // are borrowed only for the callback.
-func (c *Collection) RangeRawCurrent(fn func(key, value []byte) error) error {
+func (c *Table) RangeRawCurrent(fn func(key, value []byte) error) error {
 	_, err := c.RangeRawCurrentBuffer(nil, fn)
 	return err
 }
@@ -36,7 +36,7 @@ func (c *Collection) RangeRawCurrent(fn func(key, value []byte) error) error {
 // RangeRawCurrentBuffer is RangeRawCurrent with caller-owned reconstruction
 // storage. Reusing the returned slice makes warmed inline and overflow scans
 // allocation-free.
-func (c *Collection) RangeRawCurrentBuffer(
+func (c *Table) RangeRawCurrentBuffer(
 	scratch []byte,
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
@@ -160,7 +160,7 @@ func (p *primaryCurrentScanPin) release() {
 	}
 }
 
-func (c *Collection) capturePrimaryCurrentScan(
+func (c *Table) capturePrimaryCurrentScan(
 	captured *primaryCurrentScanOverlayCapture,
 ) (fileLogicalView, primaryCurrentScanPin, bool, error) {
 	c.writer.RLock()
@@ -178,7 +178,7 @@ func (c *Collection) capturePrimaryCurrentScan(
 // It takes the writer exclusively, folds any pending parents into a rooted
 // in-memory generation, and pins that generation before releasing the writer,
 // so no publication can interleave between the fold and the captured cut.
-func (c *Collection) capturePrimaryCurrentScanMaterialized(
+func (c *Table) capturePrimaryCurrentScanMaterialized(
 	captured *primaryCurrentScanOverlayCapture,
 ) (fileLogicalView, primaryCurrentScanPin, error) {
 	if concurrentPrimaryExclusiveWaitHook != nil {
@@ -207,7 +207,7 @@ func (c *Collection) capturePrimaryCurrentScanMaterialized(
 // capturePrimaryCurrentScanWriterHeld pins the current rooted generation and
 // copies the overlay directory. The caller holds writer (shared or exclusive)
 // and has proved the lane has no pending parents.
-func (c *Collection) capturePrimaryCurrentScanWriterHeld(
+func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	captured *primaryCurrentScanOverlayCapture,
 ) (fileLogicalView, primaryCurrentScanPin, bool, error) {
 	if view, epoch, ok := c.enterReadEpoch(); ok {
@@ -259,7 +259,7 @@ func (c *Collection) capturePrimaryCurrentScanWriterHeld(
 	return view, primaryCurrentScanPin{lease: lease}, true, nil
 }
 
-func (c *Collection) rangeRawCurrentAt(
+func (c *Table) rangeRawCurrentAt(
 	view fileLogicalView,
 	captured *primaryCurrentScanOverlayCapture,
 	scratch []byte,
@@ -496,7 +496,7 @@ func (c *Collection) rangeRawCurrentAt(
 // visitRangeRawCurrentBaseUntil drains one untouched base span, resolving any
 // overflow rows encountered before limit and then re-entering at the advanced
 // base rank. The cursor never retains scratch between calls.
-func (c *Collection) visitRangeRawCurrentBaseUntil(
+func (c *Table) visitRangeRawCurrentBaseUntil(
 	cursor *storeio.PrimaryGraphCursor,
 	decoder *storeio.CompactPrimaryScanDecoder,
 	limit int,
@@ -559,7 +559,7 @@ func (s *Snapshot) RangeRawBuffer(scratch []byte, fn func(key, value []byte) err
 }
 
 // rangeRawBuffer executes one already-accounted complete snapshot scan. It is
-// private so Collection.RangeRawCurrentBuffer can preserve one-call/one-count
+// private so Table.RangeRawCurrentBuffer can preserve one-call/one-count
 // semantics when its rare deferred-structural fallback materializes a Snapshot.
 func (s *Snapshot) rangeRawBuffer(scratch []byte, fn func(key, value []byte) error) ([]byte, error) {
 	if fn == nil {
@@ -678,7 +678,7 @@ func (s *Snapshot) exclusiveRangeLower(lower []byte, exclusive bool) []byte {
 // RangePrefixRaw visits only live rows whose bytewise key starts with prefix,
 // in the same lexical order as RangeRaw. The primary graph seeks directly to
 // the prefix floor and stops at its lexical successor; it never filters a full
-// collection scan. Key and value lifetimes match RangeRaw.
+// table scan. Key and value lifetimes match RangeRaw.
 func (s *Snapshot) RangePrefixRaw(
 	prefix []byte,
 	fn func(key, value []byte) error,

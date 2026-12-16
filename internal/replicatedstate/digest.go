@@ -153,7 +153,7 @@ func newCanonicalImageHasher(
 ) (*canonicalImageHasher, error) {
 	if validation != ValidationDeterministicMutation ||
 		validationDigest == ([32]byte{}) || validator == nil {
-		return nil, ErrInvalidCollection
+		return nil, ErrInvalidTable
 	}
 	h := sha256.New()
 	_, _ = h.Write(canonicalImageDigestDomain)
@@ -165,7 +165,7 @@ func newCanonicalImageHasher(
 
 func (h *canonicalImageHasher) add(key, value []byte) error {
 	if h == nil || h.h == nil || h.validator == nil {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	if err := vibejson.Validate(value); err != nil {
 		return fmt.Errorf("%w: malformed JSON in logical image", ErrSchemaProfile)
@@ -179,7 +179,7 @@ func (h *canonicalImageHasher) add(key, value []byte) error {
 	case MutationValidationWrongShard:
 		return fmt.Errorf("%w: logical image row belongs to another shard", ErrSchemaProfile)
 	default:
-		return fmt.Errorf("%w: mutation validator returned %d", ErrInvalidCollection, result)
+		return fmt.Errorf("%w: mutation validator returned %d", ErrInvalidTable, result)
 	}
 	_, _ = h.h.Write([]byte{1})
 	writeHashFrame(h.h, key)
@@ -262,7 +262,7 @@ func dataChainSeedDigest(
 	imageDigest [32]byte,
 ) ([32]byte, error) {
 	if applyContractDigest == ([32]byte{}) || imageDigest == ([32]byte{}) {
-		return [32]byte{}, ErrInvalidCollection
+		return [32]byte{}, ErrInvalidTable
 	}
 	var frame [128]byte
 	n := copy(frame[:], dataChainSeedDigestDomain)
@@ -285,12 +285,12 @@ func dataChainTransitionDigest(
 ) ([32]byte, error) {
 	if previous == ([32]byte{}) || applyContractDigest == ([32]byte{}) ||
 		len(changes) == 0 {
-		return [32]byte{}, ErrInvalidCollection
+		return [32]byte{}, ErrInvalidTable
 	}
 	if workspace == nil {
 		workspace = newDataChainHasher()
 	} else if workspace.h == nil {
-		return [32]byte{}, ErrInvalidCollection
+		return [32]byte{}, ErrInvalidTable
 	}
 	workspace.h.Reset()
 	workspace.previous = previous
@@ -307,11 +307,11 @@ func dataChainTransitionDigest(
 		var descriptor *mutationValueDescriptor
 		if change.described {
 			if int(change.descriptorIndex) >= len(descriptors) {
-				return [32]byte{}, ErrInvalidCollection
+				return [32]byte{}, ErrInvalidTable
 			}
 			descriptor = &descriptors[change.descriptorIndex]
 		} else if change.descriptorIndex != 0 {
-			return [32]byte{}, ErrInvalidCollection
+			return [32]byte{}, ErrInvalidTable
 		}
 		if len(change.key) == 0 || prior != nil && bytes.Compare(prior, change.key) >= 0 ||
 			change.delete && !change.beforeFound || descriptor != nil &&
@@ -319,7 +319,7 @@ func dataChainTransitionDigest(
 				descriptor.beforeDigest != ([sha256.Size]byte{}))) ||
 				(change.delete && (descriptor.afterLength != 0 ||
 					descriptor.afterDigest != ([sha256.Size]byte{})))) {
-			return [32]byte{}, ErrInvalidCollection
+			return [32]byte{}, ErrInvalidTable
 		}
 		if change.beforeFound {
 			if descriptor != nil {
@@ -328,7 +328,7 @@ func dataChainTransitionDigest(
 				)
 			} else {
 				if change.before == nil {
-					return [32]byte{}, ErrInvalidCollection
+					return [32]byte{}, ErrInvalidTable
 				}
 				workspace.result = sha256.Sum256(change.before)
 				workspace.writeValueDescriptor(
@@ -346,7 +346,7 @@ func dataChainTransitionDigest(
 			)
 		} else {
 			if change.value == nil {
-				return [32]byte{}, ErrInvalidCollection
+				return [32]byte{}, ErrInvalidTable
 			}
 			workspace.result = sha256.Sum256(change.value)
 			workspace.writeValueDescriptor(
@@ -366,7 +366,7 @@ func dataChainTransitionDigest(
 // independently.
 func bundleApplyContractDigest(
 	manifest [sha256.Size]byte,
-	relations []relationCollection,
+	relations []relationTable,
 	maxSessions uint64,
 	retryWindow uint16,
 	requestLedgerCapacity uint64,
@@ -376,7 +376,7 @@ func bundleApplyContractDigest(
 ) ([sha256.Size]byte, error) {
 	if manifest == ([sha256.Size]byte{}) || len(relations) == 0 ||
 		maxSessions == 0 || retryWindow == 0 || routeGateMaxRecords == 0 {
-		return [sha256.Size]byte{}, ErrInvalidCollection
+		return [sha256.Size]byte{}, ErrInvalidTable
 	}
 	h := sha256.New()
 	_, _ = h.Write(applyContractDigestDomain)
@@ -441,12 +441,12 @@ func bundleApplyContractDigest(
 	_, _ = h.Write(fixed[:])
 	executionSessions, ok := executionSessionContractFrame(retryWindow)
 	if !ok {
-		return [sha256.Size]byte{}, ErrInvalidCollection
+		return [sha256.Size]byte{}, ErrInvalidTable
 	}
 	_, _ = h.Write(executionSessions[:])
 	if requestLedgerCapacity != 0 || requestLedgerCleanupReserve != 0 {
 		if !requestLedgerRange.valid() {
-			return [sha256.Size]byte{}, ErrInvalidCollection
+			return [sha256.Size]byte{}, ErrInvalidTable
 		}
 		var ledger [16]byte
 		binary.LittleEndian.PutUint64(ledger[0:8], requestLedgerCapacity)
@@ -466,7 +466,7 @@ func bundleApplyContractDigest(
 		binary.LittleEndian.PutUint32(resultGrammar[18:22], RequestLedgerCompletionResultBytes)
 		_, _ = h.Write(resultGrammar[:])
 	} else if requestLedgerRange.enabled() {
-		return [sha256.Size]byte{}, ErrInvalidCollection
+		return [sha256.Size]byte{}, ErrInvalidTable
 	}
 	var result [sha256.Size]byte
 	_ = h.Sum(result[:0])

@@ -17,8 +17,8 @@ import (
 func PrepareStagedSnapshotBundle(
 	binding Binding,
 	bootstrap *pb.Snapshot,
-	system CollectionTarget,
-	relations []RelationCollection,
+	system TableTarget,
+	relations []RelationTable,
 	txnLog *durable.TxnLog,
 	options Options,
 	cut StagedSnapshotCut,
@@ -29,21 +29,21 @@ func PrepareStagedSnapshotBundle(
 	}
 	prepared, err := prepareOpenInputs(
 		binding, bootstrap, system,
-		UserCollection{Name: relations[0].Name, Target: relations[0].Target},
+		UserTable{Name: relations[0].Name, Target: relations[0].Target},
 		txnLog, options, true,
 	)
 	_, artifactErr := normalizeSnapshotArtifactOptions(artifactOptions)
 	capture := prepared.options.TransitionCaptureTarget
-	hasCapture := capture.Collection != nil || capture.Name != ""
+	hasCapture := capture.Table != nil || capture.Name != ""
 	if err != nil || options.TransitionCapture != nil ||
-		(hasCapture && (capture.Collection == nil || capture.Name != TransitionCaptureCollectionName)) ||
+		(hasCapture && (capture.Table == nil || capture.Name != TransitionCaptureTableName)) ||
 		cut.Applied <= 1 || cut.Applied == math.MaxUint64 || cut.Term == 0 ||
 		cut.Term == math.MaxUint64 || cut.EntryDigest == ([sha256.Size]byte{}) ||
 		len(bootstrap.GetMetadata().GetConfState().GetVoters()) == 0 || artifactErr != nil {
 		return nil, errors.Join(ErrStagedSnapshot, err, artifactErr)
 	}
 
-	preparedRelations, manifestDigest, err := prepareRelationCollections(binding, relations)
+	preparedRelations, manifestDigest, err := prepareRelationTables(binding, relations)
 	if err != nil {
 		return nil, errors.Join(ErrStagedSnapshot, err)
 	}
@@ -58,44 +58,44 @@ func PrepareStagedSnapshotBundle(
 	prepared.relations = preparedRelations
 	prepared.manifestDigest = manifestDigest
 	prepared.applyContract = contract
-	prepared.members = make([]durable.NamedCollection, 1, len(preparedRelations)+2)
-	prepared.members[0] = durable.NamedCollection{Name: systemCollectionName, Collection: system.Collection}
+	prepared.members = make([]durable.NamedTable, 1, len(preparedRelations)+2)
+	prepared.members[0] = durable.NamedTable{Name: systemTableName, Table: system.Table}
 	for i := range preparedRelations {
-		prepared.members = append(prepared.members, durable.NamedCollection{
-			Name: preparedRelations[i].name, Collection: preparedRelations[i].target.Collection,
+		prepared.members = append(prepared.members, durable.NamedTable{
+			Name: preparedRelations[i].name, Table: preparedRelations[i].target.Table,
 		})
 	}
 	if hasCapture {
 		if !validReservedTransitionCaptureTarget(capture, system, preparedRelations) {
 			return nil, ErrStagedSnapshot
 		}
-		prepared.members = append(prepared.members, durable.NamedCollection{
-			Name: capture.Name, Collection: capture.Collection,
+		prepared.members = append(prepared.members, durable.NamedTable{
+			Name: capture.Name, Table: capture.Table,
 		})
 	}
 	if options.CheckpointGroup != nil && !options.CheckpointGroup.Owns(prepared.members) {
 		return nil, ErrStagedSnapshot
 	}
-	if err := txnLog.ValidateCollections(prepared.members); err != nil {
+	if err := txnLog.ValidateTables(prepared.members); err != nil {
 		return nil, errors.Join(ErrStagedSnapshot, err)
 	}
 	if err := validateBundleTransactionProfile(system, preparedRelations, options); err != nil {
 		return nil, errors.Join(ErrStagedSnapshot, err)
 	}
 
-	snapshots, err := durable.SnapshotCollections(prepared.members)
+	snapshots, err := durable.SnapshotTables(prepared.members)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = snapshots.Close() }()
-	systemSnapshot, systemOK := snapshots.Collection(systemCollectionName)
+	systemSnapshot, systemOK := snapshots.Table(systemTableName)
 	if !systemOK || systemSnapshot == nil {
 		return nil, ErrStagedSnapshot
 	}
 	var captureGeneration uint64
 	var captureDigest [sha256.Size]byte
 	if hasCapture {
-		captureSnapshot, captureOK := snapshots.Collection(capture.Name)
+		captureSnapshot, captureOK := snapshots.Table(capture.Name)
 		if !captureOK || captureSnapshot == nil ||
 			captureSnapshot.Generation() == 0 || captureSnapshot.Len() != 0 {
 			return nil, ErrStagedSnapshot
@@ -115,7 +115,7 @@ func PrepareStagedSnapshotBundle(
 	var userRows uint64
 	for i := range preparedRelations {
 		relation := &preparedRelations[i]
-		snapshot, ok := snapshots.Collection(relation.name)
+		snapshot, ok := snapshots.Table(relation.name)
 		if !ok || snapshot == nil || snapshot.Generation() == 0 {
 			return nil, ErrStagedSnapshot
 		}
@@ -134,7 +134,7 @@ func PrepareStagedSnapshotBundle(
 		relation.placement = placement
 		relation.placementGen = snapshot.Generation()
 		manifestRelations[i] = SnapshotArtifactRelation{
-			Relation: relation.id, Kind: relation.kind, Collection: []byte(relation.name),
+			Relation: relation.id, Kind: relation.kind, Table: []byte(relation.name),
 			Rows: snapshot.Len(), ImageDigest: image,
 		}
 	}
@@ -173,7 +173,7 @@ func PrepareStagedSnapshotBundle(
 		return nil, err
 	}
 	manifest := SnapshotArtifactManifest{
-		State: cloneState(state), UserCollection: []byte(prepared.userName), Bundle: true,
+		State: cloneState(state), UserTable: []byte(prepared.userName), Bundle: true,
 		RelationManifestDigest: manifestDigest, Relations: manifestRelations,
 		SystemRows: 1, UserRows: userRows, ImageDigest: imageDigest,
 		CaptureImageDigest: captureDigest,

@@ -55,7 +55,7 @@ func TestFilePrimaryIndexedBatchAtomicPublication(t *testing.T) {
 			defer file.Close()
 			defer coll.Close()
 			if !coll.SupportsUpdate() {
-				t.Fatal("indexed deferred-canonical collection does not report Update support")
+				t.Fatal("indexed deferred-canonical table does not report Update support")
 			}
 			for i, country := range []string{"old", "gone", "stay"} {
 				key := fmt.Sprintf("indexed-%d", i)
@@ -351,7 +351,7 @@ func TestFilePrimaryIndexedBatchInsertOverlaysUntilSplit(t *testing.T) {
 	options.Indexes = []store.IndexDefinition{
 		{Name: "country", Paths: []string{"/country"}},
 	}
-	coll, _ := openBatchCollection(t, options)
+	coll, _ := openBatchTable(t, options)
 	if _, err := coll.Put([]byte("seed"), []byte(`{"country":"seed","i":-1}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +503,7 @@ func TestFilePrimaryIndexedBatchPrepareFailureRollsBackPostings(t *testing.T) {
 				t.Fatalf("changed postings survived rollback = %v", got)
 			}
 			if err := coll.PersistenceError(); err != nil {
-				t.Fatalf("prepare rejection poisoned collection: %v", err)
+				t.Fatalf("prepare rejection poisoned table: %v", err)
 			}
 		})
 	}
@@ -782,7 +782,7 @@ func TestFilePrimaryIndexedBatchSyncedUnpublishedRecovers(t *testing.T) {
 	}
 }
 
-func indexedBatchCrashSeed(t *testing.T, operations int) *store.Collection {
+func indexedBatchCrashSeed(t *testing.T, operations int) *store.Table {
 	t.Helper()
 	builder, err := store.NewBuilder(store.Options{})
 	if err != nil {
@@ -846,7 +846,7 @@ func runPrimaryIndexedBatchCheckpointFaultPass(
 	}
 
 	boundaries = []int{device.Commits()}
-	contents = []map[string]string{snapshotCollectionContent(t, coll)}
+	contents = []map[string]string{snapshotTableContent(t, coll)}
 	for i := range operations {
 		state := fmt.Sprintf("step-%d", i)
 		opErr := coll.Update(func(batch *WriteBatch) error {
@@ -874,7 +874,7 @@ func runPrimaryIndexedBatchCheckpointFaultPass(
 			t.Fatalf("operation %d: %v", i, opErr)
 		}
 		boundaries = append(boundaries, device.Commits())
-		contents = append(contents, snapshotCollectionContent(t, coll))
+		contents = append(contents, snapshotTableContent(t, coll))
 	}
 	faulted = device.Faulted()
 	records = device.Records()
@@ -907,7 +907,7 @@ func verifyIndexedBatchCrashImage(
 		t.Fatalf("%s: indexed oracle reopen: %v", label, err)
 	}
 	defer coll.Close()
-	content := snapshotCollectionContent(t, coll)
+	content := snapshotTableContent(t, coll)
 	matched := false
 	for _, candidate := range legal {
 		if mapsEqual(content, candidate) {

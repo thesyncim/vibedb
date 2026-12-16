@@ -34,7 +34,7 @@ func IsVirtualPGCatalogTable(name string) bool {
 }
 
 // BuildVirtualPGCatalogDB constructs an ephemeral in-memory store.Database
-// populated with the requested virtual catalog collections derived from the
+// populated with the requested virtual catalog tables derived from the
 // caller's catalog metadata (tables and views). Both embedded and distributed
 // cluster endpoints share the exact same pg_catalog and information_schema
 // layout and OID rules.
@@ -44,7 +44,7 @@ func BuildVirtualPGCatalogDB(tables []TableInfo, views []ViewInfo, depNames []st
 
 // BuildVirtualPGCatalogDBWithSequences constructs an ephemeral in-memory
 // store.Database populated with the requested virtual pg_catalog and
-// information_schema collections derived from tables, views, and cluster
+// information_schema tables derived from tables, views, and cluster
 // sequences.
 func BuildVirtualPGCatalogDBWithSequences(
 	tables []TableInfo,
@@ -60,7 +60,7 @@ func isInfoSchemaSequencesTable(name string) bool {
 		strings.EqualFold(name, "pg_catalog.information_schema_sequences")
 }
 
-func populateInfoSchemaSequences(col *store.Collection, snap *pgCatalogSnapshot, _ []SequenceInfo) error {
+func populateInfoSchemaSequences(col *store.Table, snap *pgCatalogSnapshot, _ []SequenceInfo) error {
 	return populateInfoSchemaSequencesFromSnap(col, snap)
 }
 
@@ -101,11 +101,11 @@ func BuildVirtualPGCatalogWithFuncs(
 		if canonical == "" {
 			continue
 		}
-		col, err := db.CreateCollection(depName, store.Options{})
+		col, err := db.CreateTable(depName, store.Options{})
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := populateVirtualCatalogCollection(col, canonical, snap); err != nil {
+		if err := populateVirtualCatalogTable(col, canonical, snap); err != nil {
 			return nil, nil, err
 		}
 	}

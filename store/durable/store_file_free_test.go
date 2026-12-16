@@ -148,7 +148,7 @@ func freeSetFromFile(t *testing.T, path string, pageSize int) []storeio.FreeExte
 // comparison is exact rather than one-sided.
 // It reports how many extents it compared, or -1 when there was nothing to
 // compare, so a caller can prove the assertion was not vacuous.
-func assertFreeSetMirror(t *testing.T, fs *Collection, context string) int {
+func assertFreeSetMirror(t *testing.T, fs *Table, context string) int {
 	t.Helper()
 	if !fs.freeLoaded {
 		// Nothing has been replayed yet, so the in-memory set is not a claim
@@ -201,7 +201,7 @@ func assertFreeSetMirror(t *testing.T, fs *Collection, context string) int {
 // advertised free space. The exhaustive half is
 // TestFileStoreFreeSpaceHoldsNothingReachable, which overwrites every free byte
 // and demands the store still reads.
-func assertFreeSetDisjointFromRoots(t *testing.T, fs *Collection, free []storeio.FreeExtent, context string) {
+func assertFreeSetDisjointFromRoots(t *testing.T, fs *Table, free []storeio.FreeExtent, context string) {
 	t.Helper()
 	state := fs.state.Load()
 	roots := []struct {
@@ -249,7 +249,7 @@ func assertFreeSetDisjointFromRoots(t *testing.T, fs *Collection, free []storeio
 // The rotation matters: a workload that touches one key retires a near-constant
 // handful of extents per commit, which the old one-edit-per-commit free tree
 // could keep up with, so it never exhibited the loss this change exists to fix.
-func freeChurnRound(t *testing.T, fs *Collection, keys, round int) {
+func freeChurnRound(t *testing.T, fs *Table, keys, round int) {
 	t.Helper()
 	for key := range keys {
 		padding := strings.Repeat("x", 120+(round*37+key*53)%300)
@@ -273,7 +273,7 @@ func TestForegroundReclaimServicesOneCompleteWindow(t *testing.T) {
 	options.MaxRetiredExtents = max(
 		options.MaxRetiredExtents, 2*freeReclaimBatch,
 	)
-	coll := buildTemplateHeavyOverlayCollection(
+	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 128, options,
 	)
 	key := []byte(templateHeavyOverlayKey(20))
@@ -300,7 +300,7 @@ func TestForegroundReclaimServicesOneCompleteWindow(t *testing.T) {
 	// corpus. The next transaction's foreground refresh must remove exactly its
 	// fixed batch even though more work remains, proving both progress and
 	// bounded cost. These extents sit beyond the selected FileEnd and are never
-	// consumed or persisted; the collection is closed immediately after the
+	// consumed or persisted; the table is closed immediately after the
 	// assertion.
 	const extra = 17
 	extents := make([]storeio.FreeExtent, freeReclaimBatch+extra)
@@ -774,7 +774,7 @@ func TestFileStoreResidentIndexedFirstFitAllocatesNothing(t *testing.T) {
 		{Offset: 32 << 10, Length: 64 << 10, RetiredGeneration: 1},
 	}
 	maxima := make([]uint64, storeio.FreeExtentIndexCapacity(len(reusable)))
-	c := &Collection{reusable: reusable, freeExtentMaxima: maxima}
+	c := &Table{reusable: reusable, freeExtentMaxima: maxima}
 	if err := c.rebuildReusableIndex(); err != nil {
 		t.Fatal(err)
 	}
@@ -852,7 +852,7 @@ func TestFileStoreInlineFreeLogSpillsAndReopens(t *testing.T) {
 	options.MaxRetiredExtents = 4096
 	// A batch cannot split a fresh leaf mid-fold, so the seed batch's documents
 	// must fit one leaf. Sixteen incompressible ~1.8 KiB inline documents stay
-	// within that budget; the collection has split into many leaves by the time
+	// within that budget; the table has split into many leaves by the time
 	// the later batches land, and the spill this test asserts comes from the
 	// retirement volume of deleting every key, not from any single batch's width.
 	options.MaxBatchDocuments = 16
@@ -943,7 +943,7 @@ func TestFileStoreInlineFreeLogSpillsAndReopens(t *testing.T) {
 func TestFreeFoldPlanRebuildsOnlyDirtySegments(t *testing.T) {
 	const pageSize = 4096
 	perSegment := storeio.FreeImageRecordCapacity(pageSize)
-	c := &Collection{
+	c := &Table{
 		freeImagePerPage: perSegment,
 		freeIndexPerPage: storeio.FreeIndexRecordCapacity(pageSize),
 	}
@@ -1047,7 +1047,7 @@ func TestFreeFoldPlanRebuildsOnlyDirtySegments(t *testing.T) {
 func TestFreeFoldPlanRefusesToExceedTheFoldReserve(t *testing.T) {
 	const pageSize = 4096
 	perSegment := storeio.FreeImageRecordCapacity(pageSize)
-	c := &Collection{
+	c := &Table{
 		freeImagePerPage: perSegment,
 		freeIndexPerPage: storeio.FreeIndexRecordCapacity(pageSize),
 	}
@@ -1095,8 +1095,8 @@ func TestFreeFoldPlanRefusesToExceedTheFoldReserve(t *testing.T) {
 // created them.
 func TestRetireFreeLogPagesSparesCarriedSegments(t *testing.T) {
 	const pageSize = 4096
-	newCollection := func() *Collection {
-		c := &Collection{
+	newTable := func() *Table {
+		c := &Table{
 			freeImagePerPage: storeio.FreeImageRecordCapacity(pageSize),
 			freeIndexPerPage: storeio.FreeIndexRecordCapacity(pageSize),
 			retireScratch:    make([]storeio.FreeExtent, 0, 16),
@@ -1122,7 +1122,7 @@ func TestRetireFreeLogPagesSparesCarriedSegments(t *testing.T) {
 	// The superseded index and chain pages are placed inside the range of the
 	// segment that is already dirty, so the only segment the fold must rewrite is
 	// the one whose extents actually moved.
-	c := newCollection()
+	c := newTable()
 	inside := c.freeSegments[1].FirstOffset
 	c.freeIndexPages = append(c.freeIndexPages, storeio.PageRef{
 		Offset: inside + pageSize, LogicalID: 200, Generation: 3,
@@ -1168,7 +1168,7 @@ func TestRetireFreeLogPagesSparesCarriedSegments(t *testing.T) {
 	// Now the other half: the superseded chain page falls inside a segment that
 	// had not changed, so that segment has to join the fold or the page it just
 	// freed would be described by nothing.
-	spread := newCollection()
+	spread := newTable()
 	spread.freeDeltaPages = append(spread.freeDeltaPages, storeio.PageRef{
 		Offset: spread.freeSegments[2].FirstOffset + pageSize, LogicalID: 300, Generation: 3,
 		Length: pageSize, Kind: storeio.PageFreeDelta,
@@ -1606,7 +1606,7 @@ func TestFileStoreRetirementOverflowNeverAbandonsSpace(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	collection := &Collection{
+	collection := &Table{
 		leases: leases, reclaimer: reclaimer,
 		retireScratch: []storeio.FreeExtent{{
 			Offset: 8192, Length: 4096, RetiredGeneration: 2,
@@ -1627,7 +1627,7 @@ func TestFileStoreRetirementOverflowNeverAbandonsSpace(t *testing.T) {
 }
 
 func TestNeverDurableRetirementOutputRespectsFreeSetRoom(t *testing.T) {
-	c := &Collection{
+	c := &Table{
 		freeSetLimit: 3,
 		reusable: []storeio.FreeExtent{
 			{Offset: 4096, Length: 4096, RetiredGeneration: 1},
@@ -1740,7 +1740,7 @@ func TestFileStoreRetirementsAreDurableBeforeTheyAreReserved(t *testing.T) {
 func TestFreeFoldPlanCarriesUnreadSegmentsForward(t *testing.T) {
 	const pageSize = 4096
 	perSegment := storeio.FreeImageRecordCapacity(pageSize)
-	c := &Collection{
+	c := &Table{
 		freeImagePerPage: perSegment,
 		freeIndexPerPage: storeio.FreeIndexRecordCapacity(pageSize),
 	}

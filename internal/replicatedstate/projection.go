@@ -16,7 +16,7 @@ func ProjectionImageDigest(name string, validationDigest [32]byte, rows []Projec
 	}
 	for i, row := range rows {
 		if len(row.Key) == 0 || i > 0 && bytes.Compare(rows[i-1].Key, row.Key) >= 0 {
-			return [32]byte{}, ErrInvalidCollection
+			return [32]byte{}, ErrInvalidTable
 		}
 		if err := h.add(row.Key, row.Value); err != nil {
 			return [32]byte{}, err

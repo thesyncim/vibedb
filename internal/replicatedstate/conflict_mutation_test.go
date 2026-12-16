@@ -71,7 +71,7 @@ func TestConflictMutationAppliesAtSnapshotAndRetainsResult(t *testing.T) {
 		if retryRows != rows || !bytes.Equal(retry, witness) || validator.calls != calls {
 			t.Fatal("retry reevaluated the conflict action")
 		}
-		raw, found, err := fixture.base.Collection.AppendRaw(nil, key)
+		raw, found, err := fixture.base.Table.AppendRaw(nil, key)
 		if err != nil || !found || string(raw) != tc.want {
 			t.Fatalf("raw=%s found=%v err=%v", raw, found, err)
 		}
@@ -85,7 +85,7 @@ func TestConflictMutationAppliesAtSnapshotAndRetainsResult(t *testing.T) {
 	if !result.AffectedRowsValid || result.AffectedRows != 1 {
 		t.Fatalf("participant result=%+v", result)
 	}
-	raw, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	raw, found, err := fixture.base.Table.AppendRaw(nil, key)
 	if err != nil || !found || string(raw) != `{"n":7}` {
 		t.Fatalf("participant raw=%s found=%v err=%v", raw, found, err)
 	}
@@ -136,7 +136,7 @@ func TestConflictConditionNoopRetainsParticipantResultAndCurrentOwnershipFence(t
 	if code := bundleCompletionResult(t, fixture.machine, outside); code != ResultWrongShard {
 		t.Fatalf("no-op bypassed new ownership: %d", code)
 	}
-	if raw, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || !found || string(raw) != `{"n":1}` {
+	if raw, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || !found || string(raw) != `{"n":1}` {
 		t.Fatalf("no-op mutated row: %s %v %v", raw, found, err)
 	}
 }
@@ -158,7 +158,7 @@ func TestConflictMutationRejectsBatchWithoutPartialPublication(t *testing.T) {
 		if completion.ResultCode != ResultInvalidDocument || rows != 0 {
 			t.Fatalf("result=%+v rows=%d", completion, rows)
 		}
-		if _, found, err := fixture.base.Collection.AppendRaw(nil, []byte("a")); err != nil || found {
+		if _, found, err := fixture.base.Table.AppendRaw(nil, []byte("a")); err != nil || found {
 			t.Fatalf("partial publication: found=%v err=%v", found, err)
 		}
 	}

@@ -240,6 +240,11 @@ func BenchmarkMemoryMaterializedRefresh(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer p.Close()
+	for range 2 {
+		if _, err := p.Exec(ctx, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
 	b.ReportAllocs()
 	for b.Loop() {
 		r, err := p.Exec(ctx, nil)
@@ -268,4 +273,40 @@ func TestMemoryRefreshRebindsDefinition(t *testing.T) {
 	refresh(40)
 	memoryViewExec(t, s, "DROP MATERIALIZED VIEW frozen", "CREATE MATERIALIZED VIEW frozen AS SELECT score FROM scores WHERE id=1")
 	refresh(10)
+}
+
+func TestMemoryRefreshReuseRollback(t *testing.T) {
+	s := memoryViewSession(t)
+	memoryViewExec(t, s, "CREATE MATERIALIZED VIEW frozen AS SELECT score FROM high_scores")
+	ctx := t.Context()
+	p, err := s.Prepare(ctx, "REFRESH MATERIALIZED VIEW frozen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	refresh := func(want int64) {
+		t.Helper()
+		for range 3 {
+			if _, err := p.Exec(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			memoryViewInt(t, s, "SELECT COUNT(*) FROM frozen", want)
+		}
+	}
+	refresh(1)
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewExec(t, s, "UPDATE scores SET score=1234 WHERE id=1")
+	refresh(2)
+	memoryViewExec(t, s, "DELETE FROM scores")
+	refresh(0)
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM frozen", 20)
+	refresh(1)
+	memoryViewExec(t, s, "UPDATE scores SET score=321 WHERE id=2")
+	refresh(1)
+	memoryViewInt(t, s, "SELECT score FROM frozen", 321)
 }

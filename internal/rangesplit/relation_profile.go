@@ -13,11 +13,11 @@ import (
 
 // RelationProfile is one dense physical slot. JSON relations use the
 // partitioner's compiled shard-key program; global indexes use their own exact
-// stored-key mapper. Collection names are cold metadata, never hot lookups.
+// stored-key mapper. Table names are cold metadata, never hot lookups.
 type RelationProfile struct {
 	Relation    replication.RelationID             `json:"relation"`
 	Kind        replicatedstate.RelationKind       `json:"kind"`
-	Collection  string                             `json:"collection"`
+	Table       string                             `json:"collection"`
 	GlobalIndex replicatedstate.GlobalIndexProfile `json:"global_index"`
 }
 
@@ -48,12 +48,12 @@ func (p *Partitioner) BindRelations(profile BundleProfile) (*Partitioner, error)
 		}
 	}
 	for ordinal, relation := range profile.Relations {
-		if relation.Relation != replication.RelationID(ordinal+1) || relation.Collection == "" ||
-			len(relation.Collection) > replication.MaxIdentityBytes || !utf8.ValidString(relation.Collection) ||
-			strings.IndexByte(relation.Collection, 0) >= 0 {
+		if relation.Relation != replication.RelationID(ordinal+1) || relation.Table == "" ||
+			len(relation.Table) > replication.MaxIdentityBytes || !utf8.ValidString(relation.Table) ||
+			strings.IndexByte(relation.Table, 0) >= 0 {
 			return nil, ErrInvalidPartition
 		}
-		if ordinal == 0 && (relation.Kind != replicatedstate.RelationJSON || relation.Collection != p.collection) {
+		if ordinal == 0 && (relation.Kind != replicatedstate.RelationJSON || relation.Table != p.collection) {
 			return nil, ErrInvalidPartition
 		}
 		switch relation.Kind {
@@ -69,7 +69,7 @@ func (p *Partitioner) BindRelations(profile BundleProfile) (*Partitioner, error)
 			return nil, ErrInvalidPartition
 		}
 		for prior := 0; prior < ordinal; prior++ {
-			if profile.Relations[prior].Collection == relation.Collection {
+			if profile.Relations[prior].Table == relation.Table {
 				return nil, ErrInvalidPartition
 			}
 		}
@@ -86,7 +86,7 @@ func (p *Partitioner) BindRelations(profile BundleProfile) (*Partitioner, error)
 	owned.Relations = make([]RelationProfile, len(profile.Relations))
 	for ordinal, relation := range profile.Relations {
 		owned.Relations[ordinal] = relation
-		owned.Relations[ordinal].Collection = strings.Clone(relation.Collection)
+		owned.Relations[ordinal].Table = strings.Clone(relation.Table)
 	}
 	bound := *p
 	bound.geometryDigest = p.GeometryDigest()
@@ -113,9 +113,9 @@ func (p *Partitioner) bundleDigest(profile BundleProfile) [sha256.Size]byte {
 		clear(fixed[:])
 		binary.LittleEndian.PutUint16(fixed[:2], uint16(relation.Relation))
 		fixed[2] = byte(relation.Kind)
-		binary.LittleEndian.PutUint16(fixed[3:5], uint16(len(relation.Collection)))
+		binary.LittleEndian.PutUint16(fixed[3:5], uint16(len(relation.Table)))
 		_, _ = h.Write(fixed[:5])
-		_, _ = h.Write([]byte(relation.Collection))
+		_, _ = h.Write([]byte(relation.Table))
 		global := relation.GlobalIndex
 		binary.LittleEndian.PutUint64(fixed[:8], global.IndexID)
 		binary.LittleEndian.PutUint64(fixed[8:16], global.Incarnation)
@@ -166,7 +166,7 @@ func (p *Partitioner) Relation(id replication.RelationID) (RelationProfile, bool
 		return RelationProfile{}, false
 	}
 	if p.bundle == nil {
-		return RelationProfile{Relation: 1, Kind: replicatedstate.RelationJSON, Collection: p.collection}, true
+		return RelationProfile{Relation: 1, Kind: replicatedstate.RelationJSON, Table: p.collection}, true
 	}
 	return p.bundle.Relations[int(id)-1], true
 }

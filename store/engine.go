@@ -16,11 +16,11 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Options fixes the representation of chunks created by a collection. The
+// Options fixes the representation of chunks created by a table. The
 // zero value selects 64-document chunks with the ordinary Segment layout.
 // ShapeTapes, Postings, ValueDict, and IndexOptions have the same semantics as
 // their Segment counterparts. Options are frozen by the first operation that
-// initializes the collection (currently Put or CreateIndex).
+// initializes the table (currently Put or CreateIndex).
 type Options struct {
 	// ChunkDocuments bounds documents rebuilt by one ordinary mutation. Zero
 	// selects 64; valid explicit values are 1 through 64.
@@ -48,7 +48,7 @@ type Options struct {
 	// Postings builds the physical posting layer from the first Put.
 	Postings bool
 	// ValueDict enables a value dictionary scoped to each immutable chunk. It
-	// increases the collection's live footprint — documents keep their verbatim
+	// increases the table's live footprint — documents keep their verbatim
 	// source for zero-copy reads, so the dictionary is purely additive — and
 	// pays only at rest, in repeated source a compacting or persisting writer can
 	// then drop. See [Segment.ValueDict].
@@ -59,7 +59,7 @@ type Options struct {
 }
 
 // StateOptions is the pointer-free subset copied into every immutable
-// collection generation. Collection-wide schema belongs to the collection, not
+// table generation. Table-wide schema belongs to the table, not
 // to each
 // publication; keeping it out of this value preserves the schemaless state
 // size class and avoids bytes/op growth on every mutation.
@@ -88,18 +88,18 @@ const MaxChunkDocuments = 64
 // The limit is 2^32-1 chunks (at most 274 billion documents with the default
 // chunk size), so reaching it indicates a caller architecture error rather
 // than an ordinary capacity event. The guard prevents uint32 wraparound.
-var ErrTooLarge = errors.New("vibedb: collection chunk address space exhausted")
+var ErrTooLarge = errors.New("vibedb: table chunk address space exhausted")
 
 // Normalized returns o with zero fields resolved to their defaults and every
 // bound validated, or an error describing the first invalid setting. Callers
-// pass the result to collection construction so later code can assume settled,
+// pass the result to table construction so later code can assume settled,
 // in-range values.
 func (o Options) Normalized() (Options, error) {
 	if o.ChunkDocuments == 0 {
 		o.ChunkDocuments = MaxChunkDocuments
 	}
 	if o.ChunkDocuments < 1 || o.ChunkDocuments > MaxChunkDocuments {
-		return Options{}, fmt.Errorf("vibedb: collection ChunkDocuments must be in [1,%d]", MaxChunkDocuments)
+		return Options{}, fmt.Errorf("vibedb: table ChunkDocuments must be in [1,%d]", MaxChunkDocuments)
 	}
 	if o.Schema != nil && !o.Schema.Valid() {
 		return Options{}, fmt.Errorf(
@@ -110,26 +110,26 @@ func (o Options) Normalized() (Options, error) {
 	return o, nil
 }
 
-// A Collection is a keyed set of JSON documents with immutable snapshots and a
+// A Table is a keyed set of JSON documents with immutable snapshots and a
 // lock-free raw read path. It is the in-memory source model the query engine
-// reads and durable collections are built from. Put and Delete rebuild at most
+// reads and durable tables are built from. Put and Delete rebuild at most
 // one bounded document chunk, path-copy only
 // bounded-radix metadata, and publish one new state through an atomic pointer. A
 // replacement parses only its new document; unchanged source and structural-tape
 // storage is immutable and shared into the new chunk.
 //
-// The zero Collection is ready to use: set Options before the first Put or
+// The zero Table is ready to use: set Options before the first Put or
 // CreateIndex, or use [New]. Invalid chunk bounds in a directly
-// constructed Collection are reported by the first operation that initializes
-// it, so only [New] reports configuration errors up front. A Collection is safe
+// constructed Table are reported by the first operation that initializes
+// it, so only [New] reports configuration errors up front. A Table is safe
 // for concurrent use. Snapshot readers take no writer lock; GetRaw and Range
 // take no lock at all. Get may enter the synchronized shape-tape widening cache
-// described on [Snapshot.Get]. A Collection must not be copied after first use.
-type Collection struct {
+// described on [Snapshot.Get]. A Table must not be copied after first use.
+type Table struct {
 	Options Options
 
-	// name is the catalog name a [Database] published this collection under.
-	// It is empty for a standalone collection and immutable afterwards, so
+	// name is the catalog name a [Database] published this table under.
+	// It is empty for a standalone table and immutable afterwards, so
 	// Name needs no lock.
 	name string
 
@@ -162,12 +162,12 @@ type Collection struct {
 }
 
 // WithBulkSnapshot runs fn with c's current State (materializing an
-// empty one from c.Options if the collection has never been written to),
+// empty one from c.Options if the table has never been written to),
 // holding c's writer lock for fn's duration. It exists so
-// package store/durable can bulk-serialize a collection as a durable collection
+// package store/durable can bulk-serialize a table as a durable table
 // without exposing the mutex, atomic state pointer, or option-normalization
 // internals that a direct field read would require.
-func (c *Collection) WithBulkSnapshot(fn func(state *State) error) error {
+func (c *Table) WithBulkSnapshot(fn func(state *State) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state := c.state.Load()
@@ -181,7 +181,7 @@ func (c *Collection) WithBulkSnapshot(fn func(state *State) error) error {
 	return fn(state)
 }
 
-// State is one immutable generation of a collection: its documents, keys, and
+// State is one immutable generation of a table: its documents, keys, and
 // exact-index snapshots at a single point in time. Mutations path-copy the
 // structures they touch and publish a new State, so a captured pointer keeps
 // naming the generation it was taken from even as writers advance. Exported
@@ -275,7 +275,7 @@ func initChunkSegment(
 		ShapeTapes: options.ShapeTapes,
 		Postings:   postings,
 		ValueDict:  options.ValueDict,
-		// A collection carries unchanged document sources directly into the next
+		// A table carries unchanged document sources directly into the next
 		// immutable chunk. Exact first source chunks prevent a short document
 		// from pinning stream-sized spare capacity for its whole live tenure.
 		arenaMinSrc:     1,
@@ -283,7 +283,7 @@ func initChunkSegment(
 		dropEmptySpill:  true,
 	}
 	// ShapeCache's default arenas amortize compilation across an unbounded
-	// Segment. A collection chunk is capped at 64 documents and is rebuilt by copy;
+	// Segment. A table chunk is capped at 64 documents and is rebuilt by copy;
 	// exact minima prevent one page-local shape from pinning bulk-sized field,
 	// table, record, and spelling slabs. The compiler and read representation
 	// stay identical, so this policy change has no query-path branch.
@@ -462,7 +462,7 @@ func copyStoreShapeTape(dst *Segment, index vibejson.Index) (vibejson.Index, Sha
 
 // chunkKeysCap sizes a rebuilt chunk's key directory to its highest
 // addressable slot instead of the chunk capacity. Slots address by position,
-// so sparse chunks (the common small-collection case) stop paying a full
+// so sparse chunks (the common small-table case) stop paying a full
 // capacity directory per rebuild. The bound covers every slot any reader can
 // observe: live slots (point lookups resolve through the key directory to
 // live slots; scans, indexes, and the compiled-key fast path all iterate or
@@ -983,7 +983,7 @@ func (c *Chunk) Key(slot int) string {
 	return c.mappedKeys.keyAt(c.mappedBase, c.Ord[slot])
 }
 
-func (c *Collection) initLocked() (*State, error) {
+func (c *Table) initLocked() (*State, error) {
 	if state := c.state.Load(); state != nil {
 		return state, nil
 	}
@@ -1004,7 +1004,7 @@ func (c *Collection) initLocked() (*State, error) {
 // a newly inserted key; callers may reuse them after return. created reports
 // whether key was absent.
 //
-// A failed validation leaves the collection and every Snapshot unchanged.
+// A failed validation leaves the table and every Snapshot unchanged.
 //
 // One Put rebuilds one whole chunk: it parses the new document and carries
 // every other row of that chunk into a fresh immutable chunk by reference, then
@@ -1013,7 +1013,7 @@ func (c *Collection) initLocked() (*State, error) {
 // snapshots that never see a partial edit, and deletes that leave no tombstone.
 // Loading a corpus through a loop of Put pays that factor on every row; use
 // [Builder], which does not rebuild at all.
-func (c *Collection) Put(key string, src []byte) (created bool, err error) {
+func (c *Table) Put(key string, src []byte) (created bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state, err := c.initLocked()
@@ -1111,7 +1111,7 @@ func (c *Collection) Put(key string, src []byte) (created bool, err error) {
 // Delete atomically removes key. It reports whether key was present. A miss is
 // a no-op and does not advance the generation. Existing snapshots retain the
 // removed row through their immutable chunk and key-directory roots.
-func (c *Collection) Delete(key string) (deleted bool, err error) {
+func (c *Table) Delete(key string) (deleted bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state, err := c.initLocked()
@@ -1153,7 +1153,7 @@ func (c *Collection) Delete(key string) (deleted bool, err error) {
 	return true, nil
 }
 
-func (c *Collection) allocateSlotLocked(state *State) (uint32, int, *Chunk) {
+func (c *Table) allocateSlotLocked(state *State) (uint32, int, *Chunk) {
 	if len(c.free.ids) == 0 {
 		return state.Chunks.Count, 0, nil
 	}
@@ -1168,20 +1168,20 @@ func (c *Collection) allocateSlotLocked(state *State) (uint32, int, *Chunk) {
 	}
 	free := ^chunk.Live & limitMask
 	if free == 0 {
-		panic("vibedb: full collection chunk in free set")
+		panic("vibedb: full table chunk in free set")
 	}
 	return id, bits.TrailingZeros64(free), chunk
 }
 
-func (c *Collection) addFreeLocked(id uint32) {
+func (c *Table) addFreeLocked(id uint32) {
 	c.free.add(id)
 }
 
-func (c *Collection) removeFreeLocked(id uint32) {
+func (c *Table) removeFreeLocked(id uint32) {
 	c.free.remove(id)
 }
 
-func (c *Collection) noteChunkPostingsLocked(id uint32, old, next *Chunk) {
+func (c *Table) noteChunkPostingsLocked(id uint32, old, next *Chunk) {
 	oldIndexed := old != nil && old.Docs.Postings
 	nextIndexed := next != nil && next.Docs.Postings
 	if oldIndexed == nextIndexed {
@@ -1194,18 +1194,18 @@ func (c *Collection) noteChunkPostingsLocked(id uint32, old, next *Chunk) {
 	}
 }
 
-// Snapshot returns this in-memory collection's current immutable view. This
+// Snapshot returns this in-memory table's current immutable view. This
 // heap-only operation is O(1), never blocks a writer, and remains valid while
-// later writes publish new views. Durable collection snapshots have a distinct
+// later writes publish new views. Durable table snapshots have a distinct
 // bounded-fold contract. The error return always reports nil; it exists so
-// Collection satisfies the same [Mutable] shape as durable.Collection, whose
+// Table satisfies the same [Mutable] shape as durable.Table, whose
 // Snapshot can fail on I/O.
-func (c *Collection) Snapshot() (Snapshot, error) {
+func (c *Table) Snapshot() (Snapshot, error) {
 	return Snapshot{state: c.state.Load(), coll: c}, nil
 }
 
 // Len returns the number of keys in the current snapshot.
-func (c *Collection) Len() uint64 {
+func (c *Table) Len() uint64 {
 	state := c.state.Load()
 	if state == nil {
 		return 0
@@ -1215,7 +1215,7 @@ func (c *Collection) Len() uint64 {
 
 // Generation returns the monotonically increasing publication number. Zero is
 // the empty initial state; every successful mutation publishes the next value.
-func (c *Collection) Generation() uint64 {
+func (c *Table) Generation() uint64 {
 	state := c.state.Load()
 	if state == nil {
 		return 0
@@ -1224,7 +1224,7 @@ func (c *Collection) Generation() uint64 {
 }
 
 // StateMetrics is one coherent, constant-size observation of an in-memory
-// collection generation.
+// table generation.
 type StateMetrics struct {
 	Documents  uint64
 	Generation uint64
@@ -1232,7 +1232,7 @@ type StateMetrics struct {
 
 // StateMetrics captures the current immutable state pointer once, so its
 // document count and generation cannot come from different publications.
-func (c *Collection) StateMetrics() StateMetrics {
+func (c *Table) StateMetrics() StateMetrics {
 	if c == nil {
 		return StateMetrics{}
 	}
@@ -1245,18 +1245,18 @@ func (c *Collection) StateMetrics() StateMetrics {
 	}
 }
 
-// A Snapshot is a logically immutable collection view. Its zero value is an empty
+// A Snapshot is a logically immutable view. Its zero value is an empty
 // snapshot. It is safe for concurrent use and remains valid independently of
-// later collection mutations. GetRaw takes no lock, clock call, or
+// later table mutations. GetRaw takes no lock, clock call, or
 // allocation; Get may populate an equivalent memoized shape-tape widening.
 type Snapshot struct {
 	state *State
-	// coll is the collection the snapshot was taken from, retained so
-	// execution can resolve that collection's index catalog (tin definitions
-	// live on the collection, not the state). It is never dereferenced for
+	// coll is the table the snapshot was taken from, retained so
+	// execution can resolve that table's index catalog (tin definitions
+	// live on the table, not the state). It is never dereferenced for
 	// document data: the pinned state stays the only read path, so a snapshot
 	// remains valid while later writes publish new views.
-	coll *Collection
+	coll *Table
 }
 
 // Chunks reports the snapshot's live chunk count, the unit the query work
@@ -1359,13 +1359,13 @@ func (s Snapshot) Range(fn func(key string, value vibejson.RawValue) bool) {
 }
 
 // GetRaw is the current-snapshot convenience form of Snapshot.GetRaw.
-func (c *Collection) GetRaw(key string) (vibejson.RawValue, bool) {
+func (c *Table) GetRaw(key string) (vibejson.RawValue, bool) {
 	snap, _ := c.Snapshot()
 	return snap.GetRaw(key)
 }
 
 // Get is the current-snapshot convenience form of Snapshot.Get.
-func (c *Collection) Get(key string) (vibejson.Index, bool) {
+func (c *Table) Get(key string) (vibejson.Index, bool) {
 	snap, _ := c.Snapshot()
 	return snap.Get(key)
 }

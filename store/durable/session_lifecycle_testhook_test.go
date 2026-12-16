@@ -2,11 +2,11 @@ package durable
 
 import "github.com/thesyncim/vibedb/internal/storeio"
 
-// InstallCollectionJournalFaultForSessionLifecycleTest wraps one exact live
+// InstallTableJournalFaultForSessionLifecycleTest wraps one exact live
 // target instead of relying on the global journal-open hook (which cannot
 // distinguish system, user, and capture files). It is test-archive-only.
-func InstallCollectionJournalFaultForSessionLifecycleTest(
-	collection *Collection,
+func InstallTableJournalFaultForSessionLifecycleTest(
+	collection *Table,
 	plan storeio.JournalFaultPlan,
 ) *storeio.FaultJournal {
 	if collection == nil || collection.journal == nil {

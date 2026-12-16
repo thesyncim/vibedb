@@ -1689,14 +1689,14 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		if i == 0 {
 			primaryTable = table
 		}
-		col, err := db.CreateCollection(table, store.Options{})
+		col, err := db.CreateTable(table, store.Options{})
 		if err != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
 		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		var rows []distributedCandidateRow
 		if len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
-			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationCollection &&
+			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
 			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
 			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
 				groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
@@ -1832,7 +1832,7 @@ func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
 		for i := range s.From {
 			rel := &s.From[i]
 			switch rel.Kind {
-			case sqlast.RelationCollection:
+			case sqlast.RelationTable:
 				if _, isCTE := localCTEs[rel.Name]; isCTE {
 					continue
 				}

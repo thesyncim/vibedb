@@ -11,17 +11,17 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func TestUpdateCollectionsPublishesAllOrNothing(t *testing.T) {
+func TestUpdateTablesPublishesAllOrNothing(t *testing.T) {
 	var db Database
-	orders := mustCollection(t, &db, "orders")
-	customers := mustCollection(t, &db, "customers")
+	orders := mustTable(t, &db, "orders")
+	customers := mustTable(t, &db, "customers")
 
-	err := UpdateCollections([]*Collection{orders, customers}, func(b *DatabaseBatch) error {
-		ob, err := b.Collection("orders")
+	err := UpdateTables([]*Table{orders, customers}, func(b *DatabaseBatch) error {
+		ob, err := b.Table("orders")
 		if err != nil {
 			return err
 		}
-		cb, err := b.Collection("customers")
+		cb, err := b.Table("customers")
 		if err != nil {
 			return err
 		}
@@ -31,12 +31,12 @@ func TestUpdateCollectionsPublishesAllOrNothing(t *testing.T) {
 		return cb.Put("c1", []byte(`{"tier":"pro"}`))
 	})
 	if err != nil {
-		t.Fatalf("UpdateCollections: %v", err)
+		t.Fatalf("UpdateTables: %v", err)
 	}
 
 	snapshot := db.Snapshot()
-	ordersView, _ := snapshot.Collection("orders")
-	customersView, _ := snapshot.Collection("customers")
+	ordersView, _ := snapshot.Table("orders")
+	customersView, _ := snapshot.Table("customers")
 	if raw, ok := ordersView.GetRaw("o1"); !ok || string(raw.Bytes()) != `{"customer":"c1"}` {
 		t.Fatalf("orders o1=%q,%v", raw.Bytes(), ok)
 	}
@@ -45,15 +45,15 @@ func TestUpdateCollectionsPublishesAllOrNothing(t *testing.T) {
 	}
 }
 
-func TestUpdateCollectionsRejectsFnErrorWithoutPublish(t *testing.T) {
+func TestUpdateTablesRejectsFnErrorWithoutPublish(t *testing.T) {
 	var db Database
-	orders := mustCollection(t, &db, "orders")
-	customers := mustCollection(t, &db, "customers")
+	orders := mustTable(t, &db, "orders")
+	customers := mustTable(t, &db, "customers")
 	sentinel := errors.New("boom")
 
-	err := UpdateCollections([]*Collection{orders, customers}, func(b *DatabaseBatch) error {
-		ob, _ := b.Collection("orders")
-		cb, _ := b.Collection("customers")
+	err := UpdateTables([]*Table{orders, customers}, func(b *DatabaseBatch) error {
+		ob, _ := b.Table("orders")
+		cb, _ := b.Table("customers")
 		_ = ob.Put("o1", []byte(`{"n":1}`))
 		_ = cb.Put("c1", []byte(`{"n":1}`))
 		return sentinel
@@ -66,18 +66,18 @@ func TestUpdateCollectionsRejectsFnErrorWithoutPublish(t *testing.T) {
 	}
 }
 
-func TestUpdateCollectionsRejectsMalformedJSONWithoutPublish(t *testing.T) {
+func TestUpdateTablesRejectsMalformedJSONWithoutPublish(t *testing.T) {
 	var db Database
-	orders := mustCollection(t, &db, "orders")
-	customers := mustCollection(t, &db, "customers")
+	orders := mustTable(t, &db, "orders")
+	customers := mustTable(t, &db, "customers")
 	if _, err := orders.Put("keep", []byte(`{"ok":true}`)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	before := orders.Generation()
 
-	err := UpdateCollections([]*Collection{orders, customers}, func(b *DatabaseBatch) error {
-		ob, _ := b.Collection("orders")
-		cb, _ := b.Collection("customers")
+	err := UpdateTables([]*Table{orders, customers}, func(b *DatabaseBatch) error {
+		ob, _ := b.Table("orders")
+		cb, _ := b.Table("customers")
 		if err := ob.Put("o1", []byte(`{"n":1}`)); err != nil {
 			return err
 		}
@@ -94,13 +94,13 @@ func TestUpdateCollectionsRejectsMalformedJSONWithoutPublish(t *testing.T) {
 	}
 }
 
-func TestUpdateCollectionsAdmissionBounds(t *testing.T) {
+func TestUpdateTablesAdmissionBounds(t *testing.T) {
 	var db Database
-	a := mustCollection(t, &db, "a")
-	b := mustCollection(t, &db, "b")
+	a := mustTable(t, &db, "a")
+	b := mustTable(t, &db, "b")
 
-	err := UpdateCollections([]*Collection{a, b}, func(batch *DatabaseBatch) error {
-		wb, err := batch.Collection("a")
+	err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
+		wb, err := batch.Table("a")
 		if err != nil {
 			return err
 		}
@@ -122,64 +122,64 @@ func TestUpdateCollectionsAdmissionBounds(t *testing.T) {
 	}
 }
 
-func TestUpdateCollectionsTargetCountBound(t *testing.T) {
+func TestUpdateTablesTargetCountBound(t *testing.T) {
 	var db Database
-	parts := make([]*Collection, defaultHeapMaxTxnCollections+1)
+	parts := make([]*Table, defaultHeapMaxTxnTables+1)
 	for i := range parts {
-		parts[i] = mustCollection(t, &db, fmt.Sprintf("c%02d", i))
+		parts[i] = mustTable(t, &db, fmt.Sprintf("c%02d", i))
 	}
-	err := UpdateCollections(parts, func(*DatabaseBatch) error { return nil })
+	err := UpdateTables(parts, func(*DatabaseBatch) error { return nil })
 	if !errors.Is(err, ErrTxnTooLarge) {
 		t.Fatalf("err=%v want ErrTxnTooLarge", err)
 	}
 }
 
-func TestUpdateCollectionsUnknownTarget(t *testing.T) {
+func TestUpdateTablesUnknownTarget(t *testing.T) {
 	var db Database
-	a := mustCollection(t, &db, "a")
-	err := UpdateCollections([]*Collection{a}, func(b *DatabaseBatch) error {
-		_, err := b.Collection("missing")
+	a := mustTable(t, &db, "a")
+	err := UpdateTables([]*Table{a}, func(b *DatabaseBatch) error {
+		_, err := b.Table("missing")
 		return err
 	})
-	if !errors.Is(err, ErrTxnCollection) {
-		t.Fatalf("err=%v want ErrTxnCollection", err)
+	if !errors.Is(err, ErrTxnTable) {
+		t.Fatalf("err=%v want ErrTxnTable", err)
 	}
 }
 
-func TestUpdateCollectionsLoneTargetCallerMutation(t *testing.T) {
+func TestUpdateTablesLoneTargetCallerMutation(t *testing.T) {
 	var db Database
-	original := mustCollection(t, &db, "original")
-	targets := []*Collection{original}
+	original := mustTable(t, &db, "original")
+	targets := []*Table{original}
 
-	err := UpdateCollections(targets, func(batch *DatabaseBatch) error {
+	err := UpdateTables(targets, func(batch *DatabaseBatch) error {
 		targets[0] = nil
-		wb, err := batch.Collection("original")
+		wb, err := batch.Table("original")
 		if err != nil {
 			return err
 		}
 		return wb.Put("k", []byte(`{"n":1}`))
 	})
 	if err != nil {
-		t.Fatalf("UpdateCollections: %v", err)
+		t.Fatalf("UpdateTables: %v", err)
 	}
 	if raw, ok := mustSnapshotRaw(t, original, "k"); !ok || string(raw) != `{"n":1}` {
 		t.Fatalf("original.k=%q,%v", raw, ok)
 	}
 }
 
-func TestUpdateCollectionsBatchClosedAfterReturn(t *testing.T) {
+func TestUpdateTablesBatchClosedAfterReturn(t *testing.T) {
 	var db Database
-	a := mustCollection(t, &db, "a")
+	a := mustTable(t, &db, "a")
 	var escaped *WriteBatch
-	if err := UpdateCollections([]*Collection{a}, func(b *DatabaseBatch) error {
-		wb, err := b.Collection("a")
+	if err := UpdateTables([]*Table{a}, func(b *DatabaseBatch) error {
+		wb, err := b.Table("a")
 		if err != nil {
 			return err
 		}
 		escaped = wb
 		return wb.Put("k", []byte(`{"n":1}`))
 	}); err != nil {
-		t.Fatalf("UpdateCollections: %v", err)
+		t.Fatalf("UpdateTables: %v", err)
 	}
 	if err := escaped.Put("k2", []byte(`{"n":2}`)); !errors.Is(err, ErrBatchClosed) {
 		t.Fatalf("escaped Put=%v want ErrBatchClosed", err)
@@ -188,14 +188,14 @@ func TestUpdateCollectionsBatchClosedAfterReturn(t *testing.T) {
 
 func TestDatabaseUpdateConvenience(t *testing.T) {
 	var db Database
-	mustCollection(t, &db, "orders")
-	mustCollection(t, &db, "customers")
+	mustTable(t, &db, "orders")
+	mustTable(t, &db, "customers")
 	if err := db.Update(func(b *DatabaseBatch) error {
-		ob, err := b.Collection("orders")
+		ob, err := b.Table("orders")
 		if err != nil {
 			return err
 		}
-		cb, err := b.Collection("customers")
+		cb, err := b.Table("customers")
 		if err != nil {
 			return err
 		}
@@ -213,12 +213,12 @@ func TestDatabaseUpdateConvenience(t *testing.T) {
 
 func TestDatabaseUpdateCallbackMayChangeCatalog(t *testing.T) {
 	var db Database
-	mustCollection(t, &db, "existing")
+	mustTable(t, &db, "existing")
 
 	done := make(chan error, 1)
 	go func() {
 		done <- db.Update(func(*DatabaseBatch) error {
-			_, err := db.CreateCollection("created", Options{})
+			_, err := db.CreateTable("created", Options{})
 			return err
 		})
 	}()
@@ -231,25 +231,25 @@ func TestDatabaseUpdateCallbackMayChangeCatalog(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Database.Update held the catalog lock while invoking its callback")
 	}
-	if _, ok := db.Collection("created"); !ok {
-		t.Fatal("callback-created collection was not published")
+	if _, ok := db.Table("created"); !ok {
+		t.Fatal("callback-created table was not published")
 	}
 }
 
-// Given concurrent multi-collection commits and Database.Snapshot cuts, every
+// Given concurrent multi-table commits and Database.Snapshot cuts, every
 // cut observes each transaction all-or-nothing: the paired keys either both
 // appear or neither does.
-func TestUpdateCollectionsSnapshotCutAllOrNothing(t *testing.T) {
+func TestUpdateTablesSnapshotCutAllOrNothing(t *testing.T) {
 	const (
 		writers = 4
 		commits = 200
 	)
 	var db Database
-	left := mustCollection(t, &db, "left")
-	right := mustCollection(t, &db, "right")
-	// A third collection is mutated by ordinary Put so single-collection
-	// writers remain live beside multi-collection commits.
-	other := mustCollection(t, &db, "other")
+	left := mustTable(t, &db, "left")
+	right := mustTable(t, &db, "right")
+	// A third table is mutated by ordinary Put so single-table
+	// writers remain live beside multi-table commits.
+	other := mustTable(t, &db, "other")
 
 	var (
 		writersWG   sync.WaitGroup
@@ -266,12 +266,12 @@ func TestUpdateCollectionsSnapshotCutAllOrNothing(t *testing.T) {
 			for i := 0; i < commits; i++ {
 				key := fmt.Sprintf("w%d-%d", w, i)
 				doc := fmt.Appendf(nil, `{"w":%d,"i":%d}`, w, i)
-				err := UpdateCollections([]*Collection{left, right}, func(b *DatabaseBatch) error {
-					lb, err := b.Collection("left")
+				err := UpdateTables([]*Table{left, right}, func(b *DatabaseBatch) error {
+					lb, err := b.Table("left")
 					if err != nil {
 						return err
 					}
-					rb, err := b.Collection("right")
+					rb, err := b.Table("right")
 					if err != nil {
 						return err
 					}
@@ -281,7 +281,7 @@ func TestUpdateCollectionsSnapshotCutAllOrNothing(t *testing.T) {
 					return rb.Put(key, doc)
 				})
 				if err != nil {
-					t.Errorf("UpdateCollections: %v", err)
+					t.Errorf("UpdateTables: %v", err)
 					return
 				}
 				commitsDone.Add(1)
@@ -312,8 +312,8 @@ func TestUpdateCollectionsSnapshotCutAllOrNothing(t *testing.T) {
 			default:
 			}
 			snapshot := db.Snapshot()
-			leftView, _ := snapshot.Collection("left")
-			rightView, _ := snapshot.Collection("right")
+			leftView, _ := snapshot.Table("left")
+			rightView, _ := snapshot.Table("right")
 			leftKeys := map[string]struct{}{}
 			leftView.Range(func(key string, _ vibejson.RawValue) bool {
 				leftKeys[key] = struct{}{}
@@ -347,20 +347,20 @@ func TestUpdateCollectionsSnapshotCutAllOrNothing(t *testing.T) {
 		t.Fatalf("commits=%d want %d", commitsDone.Load(), writers*commits)
 	}
 	if pointWrites.Load() == 0 {
-		t.Fatal("single-collection writer made no progress")
+		t.Fatal("single-table writer made no progress")
 	}
 	final := db.Snapshot()
-	leftView, _ := final.Collection("left")
-	rightView, _ := final.Collection("right")
+	leftView, _ := final.Table("left")
+	rightView, _ := final.Table("right")
 	if leftView.Len() != writers*commits || rightView.Len() != writers*commits {
 		t.Fatalf("final lens left=%d right=%d", leftView.Len(), rightView.Len())
 	}
 }
 
-func TestUpdateCollectionsSingleCollectionReadersUnaffected(t *testing.T) {
+func TestUpdateTablesSingleTableReadersUnaffected(t *testing.T) {
 	var db Database
-	a := mustCollection(t, &db, "a")
-	b := mustCollection(t, &db, "b")
+	a := mustTable(t, &db, "a")
+	b := mustTable(t, &db, "b")
 	if _, err := a.Put("seed", []byte(`{"n":0}`)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestUpdateCollectionsSingleCollectionReadersUnaffected(t *testing.T) {
 			default:
 			}
 			if _, ok := a.GetRaw("seed"); !ok {
-				t.Errorf("seed missing under concurrent multi-collection writes")
+				t.Errorf("seed missing under concurrent multi-table writes")
 				return
 			}
 			if raw, ok := snap.GetRaw("seed"); !ok || string(raw.Bytes()) != `{"n":0}` {
@@ -395,28 +395,28 @@ func TestUpdateCollectionsSingleCollectionReadersUnaffected(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		key := fmt.Sprintf("k%d", i)
-		if err := UpdateCollections([]*Collection{a, b}, func(batch *DatabaseBatch) error {
-			ab, _ := batch.Collection("a")
-			bb, _ := batch.Collection("b")
+		if err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
+			ab, _ := batch.Table("a")
+			bb, _ := batch.Table("b")
 			if err := ab.Put(key, []byte(`{"x":1}`)); err != nil {
 				return err
 			}
 			return bb.Put(key, []byte(`{"x":1}`))
 		}); err != nil {
-			t.Fatalf("UpdateCollections: %v", err)
+			t.Fatalf("UpdateTables: %v", err)
 		}
 	}
 	close(stop)
 	wg.Wait()
 }
 
-func TestMultiCollectionDeleteAndReplace(t *testing.T) {
+func TestMultiTableDeleteAndReplace(t *testing.T) {
 	var db Database
-	a := mustCollection(t, &db, "a")
-	b := mustCollection(t, &db, "b")
-	if err := UpdateCollections([]*Collection{a, b}, func(batch *DatabaseBatch) error {
-		ab, _ := batch.Collection("a")
-		bb, _ := batch.Collection("b")
+	a := mustTable(t, &db, "a")
+	b := mustTable(t, &db, "b")
+	if err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
+		ab, _ := batch.Table("a")
+		bb, _ := batch.Table("b")
 		if err := ab.Put("k", []byte(`{"n":1}`)); err != nil {
 			return err
 		}
@@ -424,9 +424,9 @@ func TestMultiCollectionDeleteAndReplace(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed txn: %v", err)
 	}
-	if err := UpdateCollections([]*Collection{a, b}, func(batch *DatabaseBatch) error {
-		ab, _ := batch.Collection("a")
-		bb, _ := batch.Collection("b")
+	if err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
+		ab, _ := batch.Table("a")
+		bb, _ := batch.Table("b")
 		if err := ab.Put("k", []byte(`{"n":2}`)); err != nil {
 			return err
 		}
@@ -442,7 +442,7 @@ func TestMultiCollectionDeleteAndReplace(t *testing.T) {
 	}
 }
 
-func mustSnapshotRaw(t *testing.T, c *Collection, key string) ([]byte, bool) {
+func mustSnapshotRaw(t *testing.T, c *Table, key string) ([]byte, bool) {
 	t.Helper()
 	snap, err := c.Snapshot()
 	if err != nil {
@@ -455,7 +455,7 @@ func mustSnapshotRaw(t *testing.T, c *Collection, key string) ([]byte, bool) {
 	return append([]byte(nil), raw.Bytes()...), true
 }
 
-func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
+func TestUpdateTablesCoalescedMixedOpsAndRollback(t *testing.T) {
 	schema, err := CompileSchema(SchemaDefinition{
 		Root: SchemaObject,
 		Fields: []SchemaField{
@@ -474,7 +474,7 @@ func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var db Database
-			c1, err := db.CreateCollection("items", Options{
+			c1, err := db.CreateTable("items", Options{
 				ChunkDocuments: 4,
 				ShapeTapes:     shapeTapes,
 				Postings:       true,
@@ -484,7 +484,7 @@ func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c2, err := db.CreateCollection("audit", Options{ChunkDocuments: 4})
+			c2, err := db.CreateTable("audit", Options{ChunkDocuments: 4})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -501,12 +501,12 @@ func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
 			// Coalesced batch: delete k0 & k1 in chunk 0, overwrite k2 in chunk 0,
 			// insert n0 & n1 (reusing k0 & k1 slots in chunk 0!), empty chunk 1
 			// by deleting k4 & k5, and insert n2 & n3 & n4 (allocating new slots).
-			if err := UpdateCollections([]*Collection{c1, c2}, func(b *DatabaseBatch) error {
-				ib, err := b.Collection("items")
+			if err := UpdateTables([]*Table{c1, c2}, func(b *DatabaseBatch) error {
+				ib, err := b.Table("items")
 				if err != nil {
 					return err
 				}
-				ab, err := b.Collection("audit")
+				ab, err := b.Table("audit")
 				if err != nil {
 					return err
 				}
@@ -556,9 +556,9 @@ func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
 			genBefore1, genBefore2 := c1.Generation(), c2.Generation()
 			stateBefore := c1.state.Load()
 			freeLenBefore := len(c1.free.ids)
-			err = UpdateCollections([]*Collection{c1, c2}, func(b *DatabaseBatch) error {
-				ib, _ := b.Collection("items")
-				ab, _ := b.Collection("audit")
+			err = UpdateTables([]*Table{c1, c2}, func(b *DatabaseBatch) error {
+				ib, _ := b.Table("items")
+				ab, _ := b.Table("audit")
 				_ = ib.Delete("k2")
 				_ = ib.Put("k3", []byte(`{"tag":"rollback","v":99}`))
 				_ = ib.Put("bad", []byte(`{"tag":"oops","v":"not-an-int"}`))
@@ -581,18 +581,18 @@ func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
 				t.Fatalf("index mutated on rollback: keys=%v err=%v", keys, err)
 			}
 
-			// Also verify >4 collections (binary search lookup path in DatabaseBatch).
-			extra := make([]*Collection, 6)
+			// Also verify >4 tables (binary search lookup path in DatabaseBatch).
+			extra := make([]*Table, 6)
 			for i := range extra {
-				c, err := db.CreateCollection(fmt.Sprintf("extra%02d", i), Options{})
+				c, err := db.CreateTable(fmt.Sprintf("extra%02d", i), Options{})
 				if err != nil {
 					t.Fatal(err)
 				}
 				extra[i] = c
 			}
-			if err := UpdateCollections(extra, func(b *DatabaseBatch) error {
+			if err := UpdateTables(extra, func(b *DatabaseBatch) error {
 				for i := range extra {
-					wb, err := b.Collection(fmt.Sprintf("extra%02d", i))
+					wb, err := b.Table(fmt.Sprintf("extra%02d", i))
 					if err != nil {
 						return err
 					}
@@ -602,7 +602,7 @@ func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
 				}
 				return nil
 			}); err != nil {
-				t.Fatalf("6-collection txn: %v", err)
+				t.Fatalf("6-table txn: %v", err)
 			}
 			for i := range extra {
 				if extra[i].Len() != 1 {

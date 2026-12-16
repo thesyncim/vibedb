@@ -205,7 +205,7 @@ func (c *conn) materializeDocIDsToSegment(
 }
 
 // saveSidecarMapFile atomically persists a checksummed docID <-> storageKey
-// mapping along with the table collection generation.
+// mapping along with the table generation.
 func saveSidecarMapFile(
 	path string,
 	magic [8]byte,
@@ -565,7 +565,7 @@ func (c *conn) execSidecarIndexDDL(ctx context.Context, ddl *preparedSidecarInde
 // sidecar pushdown plans apply (sparsevec top-K, rangeidx GiST, trgm GIN, or
 // pgfts GIN->TIN). Returns nil when no pushdown applies (0 allocations).
 func compileSidecarQueryPlans(src string, sel *sqlast.SelectStmt) *stmtSidecarState {
-	if sel == nil || len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationCollection {
+	if sel == nil || len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable {
 		return nil
 	}
 	if sel.Set != nil || sel.With != nil || len(sel.GroupBy) != 0 ||
@@ -626,7 +626,7 @@ func (c *conn) sidecarQuerySource(
 
 // populatePGSidecarIndexes appends GiST range, gin_trgm_ops, sparsevec, and
 // pgfts GIN indexes to pg_catalog.pg_indexes.
-func populatePGSidecarIndexes(col *store.Collection, snap *pgCatalogSnapshot, seq int, buf []byte) (int, []byte, error) {
+func populatePGSidecarIndexes(col *store.Table, snap *pgCatalogSnapshot, seq int, buf []byte) (int, []byte, error) {
 	if snap == nil {
 		return seq, buf, nil
 	}

@@ -81,7 +81,7 @@ func TestPointReadBatchGrammarAndPositionalValues(t *testing.T) {
 	if code := bundleCompletionResult(t, fixture.machine, command); code != ResultApplied {
 		t.Fatalf("apply result=%d", code)
 	}
-	if raw, found, readErr := fixture.base.Collection.AppendRaw(nil, reads[0].Key); readErr != nil ||
+	if raw, found, readErr := fixture.base.Table.AppendRaw(nil, reads[0].Key); readErr != nil ||
 		!found || !bytes.Equal(raw, baseValue) {
 		t.Fatalf("direct base read raw=%q found=%v err=%v", raw, found, readErr)
 	}
@@ -198,7 +198,7 @@ func TestPointReadBatchAppliesOwnershipProofToEveryRelation(t *testing.T) {
 }
 
 func BenchmarkPointReadBatchIntoFourMisses(b *testing.B) {
-	fixture := newRelationBundleFixtureWithCollectionOptions(
+	fixture := newRelationBundleFixtureWithTableOptions(
 		b, true, false,
 		durable.Options{MaxDocumentBytes: 64 << 10},
 		durable.Options{MaxDocumentBytes: 64 << 10},
@@ -228,7 +228,7 @@ func BenchmarkPointReadBatchIntoFourMisses(b *testing.B) {
 }
 
 func TestPointReadBatchMissesDoNotAllocateMaximumDocumentScratch(t *testing.T) {
-	fixture := newRelationBundleFixtureWithCollectionOptions(t, true, false,
+	fixture := newRelationBundleFixtureWithTableOptions(t, true, false,
 		durable.Options{MaxDocumentBytes: 64 << 10},
 		durable.Options{MaxDocumentBytes: 64 << 10})
 	packed, err := AppendPointReadBatch(nil, []PointRead{

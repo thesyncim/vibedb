@@ -216,7 +216,7 @@ func (p *Parser) parseAnalyze() error {
 	if p.tok.kind == tokEOF || p.tok.kind == tokSemicolon {
 		return p.expectEnd()
 	}
-	name, pos, err := p.parseCollectionName()
+	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
 	}

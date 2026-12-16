@@ -368,7 +368,7 @@ func TestVerifyIndexUniqueDuplicate(t *testing.T) {
 
 // TestVerifyIndexLiveStoreShapes covers stores written through Put: several
 // physical indexes (one compound, one unique), overflow-valued rows, deletes,
-// and an empty indexed collection.
+// and an empty indexed table.
 func TestVerifyIndexLiveStoreShapes(t *testing.T) {
 	options := Options{
 		Backend: BackendPortable, ResidentBytes: 32 << 20,
@@ -379,7 +379,7 @@ func TestVerifyIndexLiveStoreShapes(t *testing.T) {
 			{Name: "id", Paths: []string{"/id"}, Unique: true},
 		},
 	}
-	open := func(t *testing.T) (*os.File, *Collection) {
+	open := func(t *testing.T) (*os.File, *Table) {
 		file, err := os.OpenFile(
 			filepath.Join(t.TempDir(), "verify-index-live.vibe"),
 			os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600,

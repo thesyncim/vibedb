@@ -73,7 +73,7 @@ func fileStoreHolePunchCompletionSet(extent storeio.FreeExtent) int {
 	return int(hash & (fileStoreHolePunchCompletionSlots - 1))
 }
 
-func (c *Collection) holePunchCompleted(extent storeio.FreeExtent) bool {
+func (c *Table) holePunchCompleted(extent storeio.FreeExtent) bool {
 	base := fileStoreHolePunchCompletionSet(extent)
 	for probe := range fileStoreHolePunchCompletionSlots {
 		entry := c.holePunchCompletions[(base+probe)&
@@ -88,7 +88,7 @@ func (c *Collection) holePunchCompleted(extent storeio.FreeExtent) bool {
 	return false
 }
 
-func (c *Collection) rememberHolePunchCompletion(extent storeio.FreeExtent) {
+func (c *Table) rememberHolePunchCompletion(extent storeio.FreeExtent) {
 	base := fileStoreHolePunchCompletionSet(extent)
 	for probe := range fileStoreHolePunchCompletionSlots {
 		entry := &c.holePunchCompletions[(base+probe)&
@@ -217,7 +217,7 @@ func appendHolePunchIndexWindow(
 // to the offset sweep without throwing away progress below the affected point.
 // Reuse and removal do not call it: a remaining subset of an already-punched
 // hole is still punched, while an unvisited subset remains at or after cursor.
-func (c *Collection) rewindHolePunchReusable(offset uint64) {
+func (c *Table) rewindHolePunchReusable(offset uint64) {
 	if c == nil || offset == 0 {
 		return
 	}
@@ -232,26 +232,26 @@ func (c *Collection) rewindHolePunchReusable(offset uint64) {
 
 // Transient platform hole-punch errors (e.g. temporary EAGAIN/EIO) back off
 // exponentially on the write path instead of permanently disabling space
-// reclamation for the lifetime of the collection. Unsupported filesystems
+// reclamation for the lifetime of the table. Unsupported filesystems
 // (!supported / ENOTSUP) still disable permanently.
 const (
 	fileStoreHolePunchMinBackoff = 100 * time.Millisecond
 	fileStoreHolePunchMaxBackoff = 30 * time.Second
 )
 
-func (c *Collection) holePunchNow() time.Time {
+func (c *Table) holePunchNow() time.Time {
 	if c != nil && c.holePunchNowFn != nil {
 		return c.holePunchNowFn()
 	}
 	return time.Now()
 }
 
-func (c *Collection) holePunchInBackoff() bool {
+func (c *Table) holePunchInBackoff() bool {
 	return c != nil && !c.holePunchBackoffUntil.IsZero() &&
 		c.holePunchNow().Before(c.holePunchBackoffUntil)
 }
 
-func (c *Collection) recordHolePunchTransientError() {
+func (c *Table) recordHolePunchTransientError() {
 	c.holePunchConsecutiveErrors++
 	base := c.holePunchBaseBackoff
 	if base <= 0 {
@@ -268,7 +268,7 @@ func (c *Collection) recordHolePunchTransientError() {
 // punchNewPhysicalGenerationLocked grants exactly one bounded scheduler pass
 // to each newly authoritative physical generation. Journal-only Flushes never
 // call it; repeated Wait/Flush completion for the same root is a scalar no-op.
-func (c *Collection) punchNewPhysicalGenerationLocked(generation uint64) error {
+func (c *Table) punchNewPhysicalGenerationLocked(generation uint64) error {
 	if c == nil || generation == 0 || c.holePunchDisabled ||
 		c.holePunchInBackoff() ||
 		generation <= c.holePunchGeneration {
@@ -292,7 +292,7 @@ func (c *Collection) punchNewPhysicalGenerationLocked(generation uint64) error {
 // retirementAbsorbed, the reclaimer, or the durable free log: it changes only
 // filesystem allocation beneath byte ranges every possible reader/root has
 // already proved dead.
-func (c *Collection) punchDurableFreeExtentsLocked() error {
+func (c *Table) punchDurableFreeExtentsLocked() error {
 	_, err := c.punchDurableFreeExtentsBatchLocked()
 	return err
 }
@@ -302,7 +302,7 @@ func (c *Collection) punchDurableFreeExtentsLocked() error {
 // deferred them reuses the freed extents it would punch, so the punch would
 // only be paid for twice. The pass returns authority zero, so the first
 // physical generation after ResumeSyncs runs it as usual.
-func (c *Collection) punchDurableFreeExtentsBatchLocked() (uint64, error) {
+func (c *Table) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	if c == nil || c.file == nil || c.committer == nil || c.reclaimer == nil ||
 		c.holePunchDisabled || c.holePunchInBackoff() ||
 		c.syncDeferral.Deferred() ||
@@ -920,7 +920,7 @@ func validateFileStoreHolePunchExtent(
 // cursor advances after either a cache hit or a success, so eviction cannot
 // affect convergence. Any optional platform failure disables this optimization
 // for the process instead of repeatedly taxing later foreground boundaries.
-func (c *Collection) punchFileStoreExtent(extent storeio.FreeExtent) bool {
+func (c *Table) punchFileStoreExtent(extent storeio.FreeExtent) bool {
 	if c != nil && c.holePunchCompleted(extent) {
 		return true
 	}
@@ -932,7 +932,7 @@ func (c *Collection) punchFileStoreExtent(extent storeio.FreeExtent) bool {
 // only then records every exact source identity it covered. Recording the
 // synthetic union would be wrong: reusing one constituent and re-retiring it at
 // a newer generation must make that constituent visible again.
-func (c *Collection) punchFileStoreConstituents(
+func (c *Table) punchFileStoreConstituents(
 	extent storeio.FreeExtent, constituents []storeio.FreeExtent,
 ) bool {
 	if c == nil || c.holePunchDisabled || c.holePunchInBackoff() {

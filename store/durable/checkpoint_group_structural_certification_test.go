@@ -49,18 +49,18 @@ func structuralCertificationExactOptions(options Options) Options {
 
 func newStructuralCertificationGroup(
 	t *testing.T,
-) (string, []NamedCollection, *TxnLog, *CheckpointGroup, Options) {
+) (string, []NamedTable, *TxnLog, *CheckpointGroup, Options) {
 	return newStructuralCertificationGroupWithOptions(t, structuralCertificationOptions())
 }
 
 func newStructuralCertificationGroupWithOptions(
 	t *testing.T, options Options,
-) (string, []NamedCollection, *TxnLog, *CheckpointGroup, Options) {
+) (string, []NamedTable, *TxnLog, *CheckpointGroup, Options) {
 	t.Helper()
 	dir := t.TempDir()
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", options),
-		openTxnNamedCollection(t, dir, "user", options),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", options),
+		openTxnNamedTable(t, dir, "user", options),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -81,7 +81,7 @@ func newStructuralCertificationGroupWithOptions(
 func structuralCertificationBatch(
 	t testing.TB,
 	group *CheckpointGroup,
-	members []NamedCollection,
+	members []NamedTable,
 	firstApplied uint64,
 	writeNames map[string]bool,
 	callbackCount *int,
@@ -97,7 +97,7 @@ func structuralCertificationBatch(
 func structuralCertificationBatchWithValue(
 	t testing.TB,
 	group *CheckpointGroup,
-	members []NamedCollection,
+	members []NamedTable,
 	firstApplied uint64,
 	writeNames map[string]bool,
 	callbackCount *int,
@@ -113,7 +113,7 @@ func structuralCertificationBatchWithValue(
 				if !writeNames[member.Name] {
 					continue
 				}
-				write, err := database.Collection(member.Name)
+				write, err := database.Table(member.Name)
 				if err != nil {
 					return err
 				}
@@ -196,22 +196,22 @@ func structuralCertificationUnindexedBoundaryRows(t testing.TB) int {
 	return seedRows
 }
 
-func structuralNamedCollectionsFromHandles(
-	collections []*Collection,
-) []NamedCollection {
-	result := make([]NamedCollection, len(collections))
+func structuralNamedTablesFromHandles(
+	collections []*Table,
+) []NamedTable {
+	result := make([]NamedTable, len(collections))
 	for index, collection := range collections {
 		name := "system"
 		if index == 1 {
 			name = "user"
 		}
-		result[index] = NamedCollection{Name: name, Collection: collection}
+		result[index] = NamedTable{Name: name, Table: collection}
 	}
 	return result
 }
 
 func requireStructuralCertificationRows(
-	t testing.TB, collection *Collection, first, last int, present bool,
+	t testing.TB, collection *Table, first, last int, present bool,
 ) {
 	requireStructuralCertificationRowsWithValue(
 		t, collection, first, last, present,
@@ -220,7 +220,7 @@ func requireStructuralCertificationRows(
 }
 
 func requireStructuralCertificationRowsWithValue(
-	t testing.TB, collection *Collection, first, last int, present bool,
+	t testing.TB, collection *Table, first, last int, present bool,
 	valueFor func(int) []byte,
 ) {
 	t.Helper()
@@ -272,10 +272,10 @@ func requireStructuralCertificationSnapshotRowsWithValue(
 
 func openStructuralCertificationCopy(
 	t *testing.T, dir string, options Options,
-) ([]*Collection, *TxnLog, *CheckpointGroup) {
+) ([]*Table, *TxnLog, *CheckpointGroup) {
 	t.Helper()
 	names := []string{"system", "user"}
-	requests := make([]TransactionCollectionOpen, len(names))
+	requests := make([]TransactionTableOpen, len(names))
 	files := make([]*os.File, len(names))
 	for index, name := range names {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vjc"), os.O_RDWR, 0)
@@ -283,9 +283,9 @@ func openStructuralCertificationCopy(
 			t.Fatalf("open copied member %q: %v", name, err)
 		}
 		files[index] = file
-		requests[index] = TransactionCollectionOpen{File: file, Options: options}
+		requests[index] = TransactionTableOpen{File: file, Options: options}
 	}
-	collections, log, group, err := OpenCollectionsWithCheckpointGroup(
+	collections, log, group, err := OpenTablesWithCheckpointGroup(
 		dir, TxnLogOptions{}, requests, names,
 		CheckpointGroupOptions{CheckpointEvery: 128},
 	)
@@ -311,7 +311,7 @@ func openStructuralCertificationCopy(
 // TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut exercises a
 // byte-limited unindexed compact stripe wider than 256 rows. The next 64-row
 // publication requires a structural split. Certification advances only the
-// preceding group cut; the split collection performs its own durable
+// preceding group cut; the split table performs its own durable
 // structural flush while the idle member remains at its prior physical root.
 // The failed-prepare image contains only the newly certified preceding cut and
 // no decision; it must reopen at that exact prefix and accept the next-index
@@ -351,7 +351,7 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 			}
 			beforeSnapshot := group.Stats()
 			var err error
-			heldSnapshot, err = members[0].Collection.Snapshot()
+			heldSnapshot, err = members[0].Table.Snapshot()
 			if err != nil {
 				t.Fatalf("post-first-batch snapshot: %v", err)
 			}
@@ -374,19 +374,19 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 			)
 		}
 	}
-	if got := members[0].Collection.primaryRouter.Load().Len(); got != 1 {
+	if got := members[0].Table.primaryRouter.Load().Len(); got != 1 {
 		t.Fatalf("pre-split unindexed router leaves = %d, want one", got)
 	}
-	preSplitRoute, ok := members[0].Collection.primaryRouter.Load().RouteAtRank(0)
+	preSplitRoute, ok := members[0].Table.primaryRouter.Load().RouteAtRank(0)
 	if !ok {
 		t.Fatal("pre-split unindexed route missing")
 	}
-	preSplitLease, err := members[0].Collection.cache.Acquire(preSplitRoute.Ref)
+	preSplitLease, err := members[0].Table.cache.Acquire(preSplitRoute.Ref)
 	if err != nil {
 		t.Fatalf("acquire pre-split unindexed stripe: %v", err)
 	}
 	preSplitStripe, valid := storeio.AdmittedCompactPrimaryStripe(
-		preSplitLease.Page(), members[0].Collection.storeID, preSplitRoute.Bucket,
+		preSplitLease.Page(), members[0].Table.storeID, preSplitRoute.Bucket,
 	)
 	preSplitLease.Release()
 	if !valid || preSplitStripe.Len() != seedRows ||
@@ -401,9 +401,9 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 		before.CheckpointTransactions != 1 || before.PhysicalCheckpoints != 2 {
 		t.Fatalf("pre-split stats = %+v", before)
 	}
-	targetGenerationBefore := members[0].Collection.Generation()
-	targetSplitsBefore := members[0].Collection.Stats().PrimaryLeafSplits
-	idleDurableBefore := members[1].Collection.DurableGeneration()
+	targetGenerationBefore := members[0].Table.Generation()
+	targetSplitsBefore := members[0].Table.Stats().PrimaryLeafSplits
+	idleDurableBefore := members[1].Table.DurableGeneration()
 
 	fault := errors.New("stop after structural prepare")
 	preparedAfterCertification := false
@@ -438,14 +438,14 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 		faulted.PhysicalCheckpoints != before.PhysicalCheckpoints {
 		t.Fatalf("faulted split state before=%+v after=%+v", before, faulted)
 	}
-	if got := members[0].Collection.Generation(); got <= targetGenerationBefore {
+	if got := members[0].Table.Generation(); got <= targetGenerationBefore {
 		t.Fatalf("faulted split did not publish its content-equivalent shape: generation=%d before=%d",
 			got, targetGenerationBefore)
 	}
-	if got := members[0].Collection.Stats().PrimaryLeafSplits; got != targetSplitsBefore+1 {
+	if got := members[0].Table.Stats().PrimaryLeafSplits; got != targetSplitsBefore+1 {
 		t.Fatalf("faulted split count=%d, want %d", got, targetSplitsBefore+1)
 	}
-	if got := members[1].Collection.DurableGeneration(); got != idleDurableBefore {
+	if got := members[1].Table.DurableGeneration(); got != idleDurableBefore {
 		t.Fatalf("faulted split advanced idle generation to %d from %d", got, idleDurableBefore)
 	}
 	// The post-prepare hook simulates an interruption after an uncommitted
@@ -454,10 +454,10 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 	// while retaining the old snapshot view.
 	for _, member := range members {
 		requireStructuralCertificationRowsWithValue(
-			t, member.Collection, 0, seedRows, true, structuralCertificationWideValue,
+			t, member.Table, 0, seedRows, true, structuralCertificationWideValue,
 		)
 		requireStructuralCertificationRowsWithValue(
-			t, member.Collection, seedRows, finalRows, false, structuralCertificationWideValue,
+			t, member.Table, seedRows, finalRows, false, structuralCertificationWideValue,
 		)
 	}
 	requireStructuralCertificationSnapshotRowsWithValue(
@@ -490,7 +490,7 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 	}
 	faultRecoveryCallbacks := 0
 	if err := structuralCertificationBatchWithValue(
-		t, faultReopened, structuralNamedCollectionsFromHandles(faultRecovered),
+		t, faultReopened, structuralNamedTablesFromHandles(faultRecovered),
 		uint64(seedRows+1), targetOnly, &faultRecoveryCallbacks,
 		finalValue,
 	); err != nil {
@@ -533,7 +533,7 @@ func TestCheckpointGroupStructuralSplitCertifiesOnlyPrecedingCut(t *testing.T) {
 	}
 	callbackCount = 0
 	if err := structuralCertificationBatchWithValue(
-		t, mixedReopened, structuralNamedCollectionsFromHandles(mixedRecovered),
+		t, mixedReopened, structuralNamedTablesFromHandles(mixedRecovered),
 		uint64(seedRows+1), targetOnly, &callbackCount, finalValue,
 	); err != nil {
 		t.Fatalf("mixed-root exact next-index retry: %v", err)
@@ -575,7 +575,7 @@ func TestCheckpointGroupStructuralSplitCertificatePreflightRejectsTerminalMember
 			t.Fatalf("seed batch %d: %v", batch, err)
 		}
 	}
-	idle := members[1].Collection
+	idle := members[1].Table
 	originalRecycleCount := idle.journal.Header().RecycleCount
 	checkpointGroupTestRewriteLiveJournalHeader(
 		t, group, idle,
@@ -585,7 +585,7 @@ func TestCheckpointGroupStructuralSplitCertificatePreflightRejectsTerminalMember
 	)
 	beforeDirectory := checkpointGroupDirectoryBytes(t, dir)
 	beforeStats := group.Stats()
-	beforeTargetGeneration := members[0].Collection.Generation()
+	beforeTargetGeneration := members[0].Table.Generation()
 	if err := structuralCertificationBatch(
 		t, group, members[:1], 257, targetOnly, &callbackCount,
 	); !errors.Is(err, ErrCheckpointGroupSequence) {
@@ -594,7 +594,7 @@ func TestCheckpointGroupStructuralSplitCertificatePreflightRejectsTerminalMember
 	if callbackCount != 5 {
 		t.Fatalf("terminal rejection callbacks = %d, want one callback before certifier preflight", callbackCount)
 	}
-	if got := members[0].Collection.Generation(); got != beforeTargetGeneration {
+	if got := members[0].Table.Generation(); got != beforeTargetGeneration {
 		t.Fatalf("terminal rejection advanced target generation to %d from %d",
 			got, beforeTargetGeneration)
 	}
@@ -648,9 +648,9 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", smallOptions),
-		openTxnNamedCollection(t, dir, "user", wideOptions),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", smallOptions),
+		openTxnNamedTable(t, dir, "user", wideOptions),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -670,7 +670,7 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 	putRow := func(applied uint64, memberName string, row int) error {
 		return group.Update(applied, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			callbackCount++
-			write, err := batch.Collection(memberName)
+			write, err := batch.Table(memberName)
 			if err != nil {
 				return err
 			}
@@ -699,8 +699,8 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 		beforeSplit.CheckpointAppliedIndex != 256 {
 		t.Fatalf("pre-split certified suffix = %+v", beforeSplit)
 	}
-	small := members[0].Collection
-	wide := members[1].Collection
+	small := members[0].Table
+	wide := members[1].Table
 	smallBefore := small.DurableGeneration()
 	wideBefore := wide.DurableGeneration()
 	physicalBefore := beforeSplit.PhysicalCheckpoints
@@ -724,7 +724,7 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 	}
 	crashImage := copyCheckpointGroupDirectory(t, dir)
 
-	requests := make([]TransactionCollectionOpen, 2)
+	requests := make([]TransactionTableOpen, 2)
 	files := make([]*os.File, 2)
 	names := []string{"system", "user"}
 	options := []Options{smallOptions, wideOptions}
@@ -734,10 +734,10 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 			t.Fatal(openErr)
 		}
 		files[index] = file
-		requests[index] = TransactionCollectionOpen{File: file, Options: options[index]}
+		requests[index] = TransactionTableOpen{File: file, Options: options[index]}
 	}
-	recoveredCollections, recoveredLog, recoveredGroup, openErr :=
-		OpenCollectionsWithCheckpointGroup(
+	recoveredTables, recoveredLog, recoveredGroup, openErr :=
+		OpenTablesWithCheckpointGroup(
 			crashImage, TxnLogOptions{}, requests, names,
 			CheckpointGroupOptions{CheckpointEvery: 128},
 		)
@@ -749,7 +749,7 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = recoveredGroup.Close()
-		for _, collection := range recoveredCollections {
+		for _, collection := range recoveredTables {
 			_ = collection.Close()
 		}
 		_ = recoveredLog.Close()
@@ -764,13 +764,13 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 		recoveredStats.CheckpointTransactions != 257 {
 		t.Fatalf("recovered mixed structural cut = %+v", recoveredStats)
 	}
-	requireStructuralCertificationRows(t, recoveredCollections[0], 0, 256, true)
-	requireStructuralCertificationRows(t, recoveredCollections[0], 256, 320, false)
-	requireStructuralCertificationRows(t, recoveredCollections[1], 0, 1, true)
-	requireStructuralCertificationRows(t, recoveredCollections[1], 1, 320, false)
-	if err := recoveredGroup.Update(258, structuralNamedCollectionsFromHandles(recoveredCollections),
+	requireStructuralCertificationRows(t, recoveredTables[0], 0, 256, true)
+	requireStructuralCertificationRows(t, recoveredTables[0], 256, 320, false)
+	requireStructuralCertificationRows(t, recoveredTables[1], 0, 1, true)
+	requireStructuralCertificationRows(t, recoveredTables[1], 1, 320, false)
+	if err := recoveredGroup.Update(258, structuralNamedTablesFromHandles(recoveredTables),
 		defaultTxnLimits(), func(batch *DatabaseBatch) error {
-			write, err := batch.Collection("system")
+			write, err := batch.Table("system")
 			if err != nil {
 				return err
 			}
@@ -786,10 +786,10 @@ func TestCheckpointGroupStructuralSplitMixedMemberRoots(t *testing.T) {
 		finalStats.TransactionHighWater != 258 || finalStats.CheckpointTransactions != 258 {
 		t.Fatalf("mixed structural final stats = %+v", finalStats)
 	}
-	requireStructuralCertificationRows(t, recoveredCollections[0], 0, 257, true)
-	requireStructuralCertificationRows(t, recoveredCollections[0], 257, 320, false)
-	requireStructuralCertificationRows(t, recoveredCollections[1], 0, 1, true)
-	requireStructuralCertificationRows(t, recoveredCollections[1], 1, 320, false)
+	requireStructuralCertificationRows(t, recoveredTables[0], 0, 257, true)
+	requireStructuralCertificationRows(t, recoveredTables[0], 257, 320, false)
+	requireStructuralCertificationRows(t, recoveredTables[1], 0, 1, true)
+	requireStructuralCertificationRows(t, recoveredTables[1], 1, 320, false)
 }
 
 // TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure proves the
@@ -811,7 +811,7 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 	}
 	systemOptions := structuralCertificationExactOptions(options)
 	// Exact posting maintenance adds bounded descriptors to the system
-	// transaction geometry; leave the user collection at the smaller arena
+	// transaction geometry; leave the user table at the smaller arena
 	// because it is the member whose overlay bucket limit this test crosses.
 	systemOptions.BufferCount = 1024
 	if _, err := systemOptions.normalized(); err != nil {
@@ -819,9 +819,9 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 	}
 
 	dir := t.TempDir()
-	members := []NamedCollection{
-		openTxnNamedCollection(t, dir, "system", systemOptions),
-		openTxnNamedCollection(t, dir, "user", options),
+	members := []NamedTable{
+		openTxnNamedTable(t, dir, "system", systemOptions),
+		openTxnNamedTable(t, dir, "user", options),
 	}
 	log, err := NewTxnLog(dir, TxnLogOptions{})
 	if err != nil {
@@ -867,14 +867,14 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 		return canonicalValue(value)
 	}
 	writeRange := func(
-		member NamedCollection, firstApplied uint64, start, end int,
+		member NamedTable, firstApplied uint64, start, end int,
 		value func(int) []byte,
 	) error {
 		return group.UpdateConsecutive(
 			firstApplied, firstApplied+uint64(end-start)-1,
-			[]NamedCollection{member}, defaultTxnLimits(),
+			[]NamedTable{member}, defaultTxnLimits(),
 			func(batch *DatabaseBatch) error {
-				write, err := batch.Collection(member.Name)
+				write, err := batch.Table(member.Name)
 				if err != nil {
 					return err
 				}
@@ -919,10 +919,10 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 	// preserves its route buckets while leaving scalar overlay replacements room
 	// below the leaf extent ceiling for the actual pressure exercise.
 	countBuckets := func() int {
-		state := members[1].Collection.state.Load()
+		state := members[1].Table.state.Load()
 		seen := make(map[storeio.BucketID]struct{})
 		for _, key := range keys {
-			route, routeErr := members[1].Collection.currentPrimaryResidentRoute(
+			route, routeErr := members[1].Table.currentPrimaryResidentRoute(
 				state, []byte(key),
 			)
 			if routeErr != nil {
@@ -961,7 +961,7 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 		t.Fatalf("seed group state = %+v", baseline)
 	}
 
-	user := members[1].Collection
+	user := members[1].Table
 	pressureLimit := user.options.primaryUnifiedOverlayBuckets
 	if pressureLimit <= 1 || pressureLimit >= primaryUnifiedOverlayBuckets {
 		t.Fatalf("overlay pressure limit = %d, want (1,%d)",
@@ -996,11 +996,11 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 		t.Fatalf("overlay pressure split sizes pre=%d limit=%d", preCount, pressureLimit)
 	}
 	writeTargets := func(
-		applied uint64, targetMembers []NamedCollection, start, end, value int,
+		applied uint64, targetMembers []NamedTable, start, end, value int,
 	) error {
 		return group.Update(applied, targetMembers, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 			for _, member := range targetMembers {
-				write, err := batch.Collection(member.Name)
+				write, err := batch.Table(member.Name)
 				if err != nil {
 					return err
 				}
@@ -1029,7 +1029,7 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 			beforeOverlayBuckets, preCount, pressureLimit)
 	}
 
-	system := members[0].Collection
+	system := members[0].Table
 	systemGenerationBefore := system.Generation()
 	systemSplitsBefore := system.Stats().PrimaryLeafSplits
 	physicalHooks := 0
@@ -1049,14 +1049,14 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 	callbackCount := 0
 	err = group.Update(seedApplied+2, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
 		callbackCount++
-		system, err := batch.Collection("system")
+		system, err := batch.Table("system")
 		if err != nil {
 			return err
 		}
 		if err := system.Put([]byte("primary-key-000000256"), []byte(`{"n":256}`)); err != nil {
 			return err
 		}
-		userBatch, err := batch.Collection("user")
+		userBatch, err := batch.Table("user")
 		if err != nil {
 			return err
 		}
@@ -1103,7 +1103,7 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 				keys[target], got, found, readErr, want)
 		}
 	}
-	if got, found, readErr := members[0].Collection.AppendRaw(
+	if got, found, readErr := members[0].Table.AppendRaw(
 		nil, []byte("primary-key-000000256"),
 	); readErr != nil || !found || string(got) != `{"n":256}` {
 		t.Fatalf("system split row = %q/%v/%v", got, found, readErr)

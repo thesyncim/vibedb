@@ -102,7 +102,7 @@ type txTable struct {
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
 // snapshots at statement boundaries; fixed-cut modes retain the BEGIN cut. The
 // dirty set is every table with a non-empty overlay; COMMIT validates each
-// target and publishes through Collection.Update or UpdateCollections.
+// target and publishes through Table.Update or UpdateTables.
 type tx struct {
 	borrowedSnapshots bool
 	conn              *conn
@@ -184,7 +184,7 @@ func (c *conn) beginTx(
 	transaction.views = transaction.layoutEpoch.views
 	if names, ok := pinnedReadTables(c.pinnedNames[:0], scope, transaction.layoutEpoch); ok {
 		// A single-statement read pin leases only its executable closure:
-		// the driving collection plus the physical dependencies the join
+		// the driving table plus the physical dependencies the join
 		// executor trusts. Read-only closures stage no pending mutations.
 		// Each table reuses the connection's retained shell when one is
 		// available instead of allocating. The closure scratch is consumed
@@ -275,7 +275,7 @@ func (transaction *tx) materializeTable(
 }
 
 // pinnedReadTables resolves one prepared statement's executable closure —
-// its driving collection plus the physical dependencies the join executor
+// its driving table plus the physical dependencies the join executor
 // trusts — against the pinned layout epoch, appending deduped names to buf.
 // It reports false when there is no statement to scope to, or when a closure
 // name is already gone from the epoch; the caller then falls back to full
@@ -308,7 +308,7 @@ func pinnedReadTables(buf []string, scope *stmt, epoch *catalogLayoutEpoch) ([]s
 		}
 		return true
 	}
-	if !add(scope.query.Collection()) {
+	if !add(scope.query.Table()) {
 		return names, false
 	}
 	for i := range scope.dependencies {
@@ -795,7 +795,7 @@ func (t *tx) serializablePointQuery(statement *stmt) (*txTable, bool) {
 		statement.query == nil || !statement.serialPointSafe {
 		return nil, false
 	}
-	state := t.tables[statement.query.Collection()]
+	state := t.tables[statement.query.Table()]
 	return state, state != nil && statement.pointCandidate &&
 		statement.pointPath == state.primaryKey
 }
@@ -813,7 +813,7 @@ func serializableDirectRelationSelect(
 		return false
 	}
 	relation := &statement.From[0]
-	if relation.Kind != sqlast.RelationCollection ||
+	if relation.Kind != sqlast.RelationTable ||
 		relation.Name != collection || relation.Query != nil ||
 		relation.Lateral != nil || relation.On != nil {
 		return false
@@ -879,7 +879,7 @@ func (t *tx) beginQueryStatement(ctx context.Context, statement *stmt) error {
 	)
 	if statement != nil {
 		if statement.query != nil {
-			root = statement.query.Collection()
+			root = statement.query.Table()
 		}
 		if statement.views != nil {
 			views = statement.views.dependencies
@@ -896,7 +896,7 @@ func (t *tx) beginQueryStatement(ctx context.Context, statement *stmt) error {
 	_, exactDriving := t.serializablePointQuery(statement)
 	driving := ""
 	if statement.query != nil {
-		driving = statement.query.Collection()
+		driving = statement.query.Table()
 	}
 	for i := range statement.dependencies {
 		if exactDriving && statement.dependencies[i].name == driving {
@@ -945,7 +945,7 @@ func (t *tx) beginMutationStatement(
 		case query.DDLCreateTable, query.DDLCreateIndex, query.DDLAlterTable, query.DDLDropTable,
 			query.DDLTruncate, query.DDLDropIndex:
 		default:
-			root = statement.Collection()
+			root = statement.Table()
 			if prepared != nil {
 				dependencies = prepared.dependencies
 			} else {
@@ -964,7 +964,7 @@ func (t *tx) beginMutationStatement(
 	if t.isolation != IsolationSerializable || statement == nil {
 		return nil
 	}
-	target := statement.Collection()
+	target := statement.Table()
 	exactTarget := t.serializablePointMutation(statement, prepared)
 	if !exactTarget {
 		t.markSerializableRead(target)
@@ -982,7 +982,7 @@ func (t *tx) beginMutationStatement(
 			t.markSerializableRead(prepared.insertSource.dependencies[i].name)
 		}
 		if prepared.insertSource.statement != nil {
-			t.markSerializableRead(prepared.insertSource.statement.Collection())
+			t.markSerializableRead(prepared.insertSource.statement.Table())
 		}
 	}
 	return nil
@@ -1005,7 +1005,7 @@ func (t *tx) serializablePointMutation(
 	if statement == nil {
 		return false
 	}
-	state := t.tables[statement.Collection()]
+	state := t.tables[statement.Table()]
 	if state == nil {
 		return false
 	}
@@ -1123,7 +1123,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 
 	// A table without a durable file was empty at the selected isolation cut.
 	// Its transaction view therefore consists only of the bounded pending set.
-	// Refill one retained Segment rather than allocate a heap Collection on
+	// Refill one retained Segment rather than allocate a heap Table on
 	// every read.
 	state.emptyDocs.Reset()
 	for _, key := range state.order {
@@ -1320,7 +1320,7 @@ func (t *tx) execMutationCore(
 	if err := t.beginMutationStatement(ctx, statement, prepared); err != nil {
 		return nil, err
 	}
-	tableName := statement.Collection()
+	tableName := statement.Table()
 	state, ok := t.tables[tableName]
 	if !ok {
 		return nil, fmt.Errorf(
@@ -2245,26 +2245,26 @@ func (t *tx) runInsertSource(
 			}
 		}
 		source, err := t.conn.materializeTransactionJoinSource(
-			ctx, t, statement.Collection(), plan.dependencies,
+			ctx, t, statement.Table(), plan.dependencies,
 		)
 		if err != nil {
 			return query.Cursor{}, 0, err
 		}
 		return statement.RunIntermediateInto(&t.conn.exec, source, args)
 	}
-	if st := t.tables[statement.Collection()]; st != nil && st.incarnation != nil &&
+	if st := t.tables[statement.Table()]; st != nil && st.incarnation != nil &&
 		st.incarnation.meta.isUnpopulatedMatView() {
 		return query.Cursor{}, 0, fmt.Errorf(
 			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
-			ErrMaterializedViewNotPopulated, statement.Collection(),
+			ErrMaterializedViewNotPopulated, statement.Table(),
 		)
 	}
-	source, err := t.querySource(statement.Collection())
+	source, err := t.querySource(statement.Table())
 	if err != nil {
-		pos := insertSourceDependencyPosition(plan, statement.Collection())
+		pos := insertSourceDependencyPosition(plan, statement.Table())
 		if errors.Is(err, ErrTableNotFound) {
 			return query.Cursor{}, 0, missingTableDependency(
-				statement.Collection(), pos, true,
+				statement.Table(), pos, true,
 			)
 		}
 		return query.Cursor{}, 0, err
@@ -2275,7 +2275,7 @@ func (t *tx) runInsertSource(
 // matchingKeysTransaction evaluates a DML predicate directly over the BEGIN
 // snapshot plus the bounded pending overlay. Primary-key predicates stay
 // point reads; every other predicate streams the merged view once. No heap
-// collection proportional to the base table is built.
+// table proportional to the base table is built.
 func (c *conn) matchingKeysTransaction(
 	ctx context.Context,
 	transaction *tx,
@@ -2294,7 +2294,7 @@ func (c *conn) matchingKeysTransaction(
 		return c.matchKeys, nil
 	}
 	budget := transactionMatchBudget{
-		table:      statement.Collection(),
+		table:      statement.Table(),
 		state:      state,
 		valueBytes: valueBytes,
 		distinct:   len(state.order),
@@ -2777,7 +2777,7 @@ func (t *tx) Commit() error {
 		dirty[i].table = t.conn.db.tables[dirty[i].name]
 		if dirty[i].table == nil || dirty[i].table.collection == nil {
 			return fmt.Errorf(
-				"vibedb: materialize table %q left no durable collection",
+				"vibedb: materialize table %q left no durable table",
 				dirty[i].name,
 			)
 		}
@@ -2917,25 +2917,25 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	if t.conn.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
-	members := make([]durable.NamedCollection, 0, len(t.conn.db.tables)+1)
+	members := make([]durable.NamedTable, 0, len(t.conn.db.tables)+1)
 	for name, table := range t.conn.db.tables {
 		if table.collection == nil {
 			continue
 		}
-		members = append(members, durable.NamedCollection{
-			Name: name, Collection: table.collection,
+		members = append(members, durable.NamedTable{
+			Name: name, Table: table.collection,
 		})
 	}
 	if t.distributedTarget != nil {
-		if t.conn.db.distributedTxnCollection == nil {
-			return errors.New("vibedb: distributed transaction state collection is not open")
+		if t.conn.db.distributedTxnTable == nil {
+			return errors.New("vibedb: distributed transaction state table is not open")
 		}
-		members = append(members, durable.NamedCollection{
-			Name:       distributedTransactionMember,
-			Collection: t.conn.db.distributedTxnCollection,
+		members = append(members, durable.NamedTable{
+			Name:  distributedTransactionMember,
+			Table: t.conn.db.distributedTxnTable,
 		})
 	}
-	slices.SortFunc(members, func(a, b durable.NamedCollection) int {
+	slices.SortFunc(members, func(a, b durable.NamedTable) int {
 		if a.Name < b.Name {
 			return -1
 		}
@@ -2952,11 +2952,11 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	for i := range dirty {
 		before[dirty[i].name] = dirty[i].table.collection.Generation()
 	}
-	err := durable.UpdateCollections(
+	err := durable.UpdateTables(
 		t.conn.db.txnLog, members, t.conn.db.txnLimits,
 		func(batch *durable.DatabaseBatch) error {
 			for name, state := range byName {
-				wb, batchErr := batch.Collection(name)
+				wb, batchErr := batch.Table(name)
 				if batchErr != nil {
 					return batchErr
 				}
@@ -2965,7 +2965,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 				}
 			}
 			if t.distributedTarget != nil {
-				wb, batchErr := batch.Collection(distributedTransactionMember)
+				wb, batchErr := batch.Table(distributedTransactionMember)
 				if batchErr != nil {
 					return batchErr
 				}
@@ -3015,7 +3015,7 @@ func fillWriteBatchFromTxTable(batch *durable.WriteBatch, state *txTable) error 
 // caller runs under db.mu, so that state is stable for the duration of the
 // check and the subsequent apply.
 func (t *tx) validateWriteSet(
-	collection *durable.Collection, tableName string, state *txTable,
+	collection *durable.Table, tableName string, state *txTable,
 ) error {
 	live, err := collection.Snapshot()
 	if err != nil {

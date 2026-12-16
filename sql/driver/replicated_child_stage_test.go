@@ -170,7 +170,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 
 	core := db.connector.db
 	core.mu.RLock()
-	finalCollection := core.tables["docs"].collection
+	finalTable := core.tables["docs"].collection
 	core.mu.RUnlock()
 	stage, err := db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, nil,
@@ -216,7 +216,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("invalid artifact options activation = %+v, %v", result, err)
 	}
 	core.mu.RLock()
-	if core.catalog.ReplicatedApply != nil || core.replicatedApplyCollection != nil {
+	if core.catalog.ReplicatedApply != nil || core.replicatedApplyTable != nil {
 		core.mu.RUnlock()
 		t.Fatal("artifact preflight failure published hidden apply storage")
 	}
@@ -242,8 +242,8 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("unknown descriptor publication = %+v, %v", unknown, err)
 	}
 	if unknown.Apply != nil {
-		if unknown.Apply.table.collection != finalCollection {
-			t.Fatal("fresh activation copied the sealed user collection")
+		if unknown.Apply.table.collection != finalTable {
+			t.Fatal("fresh activation copied the sealed user table")
 		}
 		if err := unknown.Apply.Close(); err != nil {
 			t.Fatal(err)
@@ -291,7 +291,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	}
 	core = db.connector.db
 	core.mu.RLock()
-	finalCollection = core.tables["docs"].collection
+	finalTable = core.tables["docs"].collection
 	core.mu.RUnlock()
 	stage, err = db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, persisted,
@@ -340,7 +340,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	db = resumed
 	core = db.connector.db
 	core.mu.RLock()
-	finalCollection = core.tables["docs"].collection
+	finalTable = core.tables["docs"].collection
 	core.mu.RUnlock()
 	stage, err = db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, persisted,
@@ -364,7 +364,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	}
 	expectedDigest, err := replicatedstate.InitialJSONRelationManifest(
 		base.Binding.Authority.SchemaGeneration, base.UserTable,
-		replicatedStateCollectionLimits(base.UserLimits), activated.ApplyIdentity.ValidationDigest,
+		replicatedStateTableLimits(base.UserLimits), activated.ApplyIdentity.ValidationDigest,
 		replicatedApplyLocalIndexes(stage.table),
 	)
 	actualDigest, actualErr := activated.Apply.machine.RelationManifestDigest()
@@ -400,7 +400,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("wrong InstallSnapshot before base install = %v", err)
 	}
 	core.mu.RLock()
-	if core.tables["docs"].collection != finalCollection ||
+	if core.tables["docs"].collection != finalTable ||
 		core.replicatedChildStageClaim != nil || core.replicatedApplyClaim != activated.Apply {
 		core.mu.RUnlock()
 		t.Fatal("activation copied user storage or failed claim handoff")
@@ -455,7 +455,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	activated = retried
 	core = db.connector.db
 	core.mu.RLock()
-	finalCollection = core.tables["docs"].collection
+	finalTable = core.tables["docs"].collection
 	core.mu.RUnlock()
 	if _, err := activated.Apply.InstallSnapshot(activated.SnapshotBase); err != nil {
 		t.Fatal(err)
@@ -468,7 +468,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	} else if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	value, found, err := finalCollection.AppendRaw(nil, fixture.key)
+	value, found, err := finalTable.AppendRaw(nil, fixture.key)
 	if err != nil || !found || !bytes.Equal(value, fixture.document) {
 		t.Fatalf("final staged row = %q, found=%v, err=%v", value, found, err)
 	}
@@ -565,7 +565,7 @@ func newReplicatedChildSourceFixture(t testing.TB) *replicatedChildSourceFixture
 	document, key := documentForReplicatedChild(t, child.Range)
 
 	dir := t.TempDir()
-	create := func(name string, options durable.Options) *durable.Collection {
+	create := func(name string, options durable.Options) *durable.Table {
 		file, err := os.OpenFile(
 			filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
 		)
@@ -581,37 +581,37 @@ func newReplicatedChildSourceFixture(t testing.TB) *replicatedChildSourceFixture
 		return collection
 	}
 	systemLimits := replicatedApplySystemLimits(8)
-	systemCollection := create("system", durable.Options{
+	systemTable := create("system", durable.Options{
 		OpaqueValues: true,
 		MaxKeyBytes:  systemLimits.MaxKeyBytes, MaxDocumentBytes: systemLimits.MaxDocumentBytes,
 		MaxBatchDocuments: systemLimits.MaxBatchDocuments,
 		MaxBatchBytes:     systemLimits.MaxBatchBytes,
 	})
-	userCollection := create("user", durable.Options{
+	userTable := create("user", durable.Options{
 		MaxKeyBytes: 256, MaxDocumentBytes: 4096,
 		MaxBatchDocuments: 4, MaxBatchBytes: 32 << 10,
 	})
-	captureCollection := create("capture", durable.Options{
+	captureTable := create("capture", durable.Options{
 		OpaqueValues:     true,
 		MaxDocumentBytes: 128 << 10, MaxBatchDocuments: 1, MaxBatchBytes: 256 << 10,
 	})
-	target := func(collection *durable.Collection) replicatedstate.CollectionTarget {
-		return replicatedstate.CollectionTarget{
-			Collection: collection, Validation: replicatedstate.ValidationDeterministicMutation,
+	target := func(collection *durable.Table) replicatedstate.TableTarget {
+		return replicatedstate.TableTarget{
+			Table: collection, Validation: replicatedstate.ValidationDeterministicMutation,
 			ValidationDigest: sha256.Sum256([]byte("driver-range-split-source")),
 			Validator:        replicatedChildSourceValidator{},
-			Limits: replicatedstate.CollectionLimits{
+			Limits: replicatedstate.TableLimits{
 				MaxKeyBytes: collection.MaxKeyBytes(), MaxDocumentBytes: collection.MaxDocumentBytes(),
 				MaxDistinctMutations: collection.MaxBatchDocuments(),
 				MaxBatchBytes:        collection.MaxBatchBytes(),
 			},
 		}
 	}
-	system := target(systemCollection)
+	system := target(systemTable)
 	system.Validation = replicatedstate.ValidationOpaqueBinary
 	system.ValidationDigest = [32]byte{}
 	system.Validator = nil
-	user := target(userCollection)
+	user := target(userTable)
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -641,16 +641,16 @@ func newReplicatedChildSourceFixture(t testing.TB) *replicatedChildSourceFixture
 	}
 	machineOptions := replicatedstate.Options{
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 3,
-			MaxDocuments:   maxDocuments,
-			MaxBytes:       64 << 20,
+			MaxTables:    3,
+			MaxDocuments: maxDocuments,
+			MaxBytes:     64 << 20,
 		},
 		MaxSessions: 128,
 		RetryWindow: 8,
 	}
 	machine, err := replicatedstate.Open(
 		binding, bootstrap, system,
-		replicatedstate.UserCollection{Name: "docs", Target: user}, log, machineOptions,
+		replicatedstate.UserTable{Name: "docs", Target: user}, log, machineOptions,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -685,7 +685,7 @@ func newReplicatedChildSourceFixture(t testing.TB) *replicatedChildSourceFixture
 		t.Fatal(err)
 	}
 	capture, err := rangesplit.NewSourceCapture(
-		partitioner, "driver-child-capture", captureCollection,
+		partitioner, "driver-child-capture", captureTable,
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -45,11 +45,11 @@ func run() (err error) {
 	if _, err = db.Exec(ctx, "INSERT INTO counters (id, n) VALUES (?, ?) ON CONFLICT DO UPDATE SET n = counters.n + EXCLUDED.n", "runs", 1); err != nil {
 		return err
 	}
-	rows, err := db.Query(ctx, "SELECT n FROM counters WHERE id = ?", "runs")
-	if err != nil {
+	var rows vibedb.Cursor
+	if err = db.QueryInto(ctx, "SELECT n FROM counters WHERE id = ?", []any{"runs"}, &rows); err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	if !rows.Next() {
 		return errors.New("missing counter")
 	}

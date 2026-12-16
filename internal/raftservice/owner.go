@@ -545,7 +545,7 @@ type TransactionRecoverySource interface {
 
 // RequestLedgerSource exposes one exact full-key hidden-ledger row read. It is
 // intentionally a separate narrow interface so transaction recovery or data
-// read authority cannot name the private request-ledger collection.
+// read authority cannot name the private request-ledger table.
 type RequestLedgerSource interface {
 	RequestLedgerReadInto(
 		replicatedstate.RequestLedgerReadRequest,
@@ -1027,7 +1027,7 @@ type Owner struct {
 	pendingTransferCursor int
 	// transferCancelWake is set by a caller that wins Pending->Canceled.
 	// The Owner consumes it and budgets a complete bounded pass over the
-	// retained collection. No caller-side bookkeeping mirrors Owner removal;
+	// retained table. No caller-side bookkeeping mirrors Owner removal;
 	// a cancellation racing settlement can therefore only cause an extra pass.
 	transferCancelWake   atomic.Uint32
 	pendingTransferSweep int
@@ -1886,7 +1886,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				return nil
 			}
 			if leaderTransferRequest(request) {
-				// Transfer preparation is retained in its own bounded collection.
+				// Transfer preparation is retained in its own bounded table.
 				// Holding it outside ingressBarrier keeps ticks and peer messages
 				// flowing while the election promise or Ready boundary drains.
 				return handleRequest(request)
@@ -2678,7 +2678,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			if publicationErr == nil && publication.ReplicaSetVersion != 0 {
 				// A probe is the source of the caller's next serving fence. Read the
 				// same durable publication metadata as a full snapshot, but do not
-				// acquire collection generations or rescan the hidden state image.
+				// acquire table generations or rescan the hidden state image.
 				// Runtime retains the pending-result-settlement fence around this cut.
 				fence, fenceErr := owner.host.SnapshotAuthorizationFence(request.group)
 				reply.err = fenceErr
@@ -4058,7 +4058,7 @@ func (owner *Owner) applyMembership(request MembershipRequest) error {
 	}
 	if request.Kind == MembershipTransferLeader {
 		// Leader transfers are retained by handle in the bounded lifecycle
-		// collection. An unowned direct invocation must never recreate the old
+		// table. An unowned direct invocation must never recreate the old
 		// prepare/check/admit shortcut or mutate the owner membership cache.
 		return ErrInvalidOwner
 	}
@@ -4158,7 +4158,7 @@ func (owner *Owner) retainPendingLeaderTransfer(
 	if owner.pendingTransferSweep > 0 {
 		// The active cancellation sweep must also visit a request appended
 		// after its snapshot. One additional visit keeps the budget bounded by
-		// the live collection and preserves a full pass from the current cursor.
+		// the live table and preserves a full pass from the current cursor.
 		owner.pendingTransferSweep++
 	} else {
 		// A newly retained request starts a bounded pass from the current cursor
@@ -4185,7 +4185,7 @@ func (owner *Owner) untrackPendingLeaderTransfer(key raftmember.GroupKey) {
 		if owner.pendingTransferSweep > len(owner.pendingTransferOrder) {
 			// A canceled predecessor can be reaped by beginLeaderTransfer,
 			// outside the normal sweep.  Clamp the remaining dirty pass to the
-			// live collection so removal plus a successor cannot accumulate
+			// live table so removal plus a successor cannot accumulate
 			// duplicate work.
 			owner.pendingTransferSweep = len(owner.pendingTransferOrder)
 		}
@@ -4249,13 +4249,13 @@ func (owner *Owner) settlePendingLeaderTransfer(
 }
 
 // advancePendingLeaderTransfers services the separate bounded transfer
-// collection. It runs on every owner turn, so a multi-second authority or
+// table. It runs on every owner turn, so a multi-second authority or
 // Ready wait never occupies ingressBarrier and never prevents ticks, peer
 // traffic, or ReadIndex work. Only the final Pending->Dispatching CAS permits
 // the synchronous Host admission.
 func (owner *Owner) advancePendingLeaderTransfers() error {
 	if owner.transferCancelWake.Swap(0) != 0 {
-		// A dirty wake requests a complete pass over the collection as it
+		// A dirty wake requests a complete pass over the table as it
 		// exists now. Reset the remaining budget from the current cursor so a
 		// cancellation of an entry visited earlier in an older pass is revisited
 		// without accumulating unbounded work during a cancellation burst.
@@ -4542,7 +4542,7 @@ func (owner *Owner) stop(cause error) error {
 	owner.revokeAllServingFencePermits()
 	// Resolve retained pre-admission transfers while the Host is still live so
 	// their exact guards can be canceled. A dispatched transfer is already
-	// synchronous and therefore cannot remain in this collection.
+	// synchronous and therefore cannot remain in this table.
 	owner.finishPendingLeaderTransfers(errors.Join(ErrOwnerClosed, cause))
 	// Close is serialized with every earlier Host call. Its serving lifecycle
 	// callbacks resolve queued proposals and terminate admitted attempts that

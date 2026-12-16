@@ -8,7 +8,7 @@ import (
 
 const updateExpressionTestDocumentLimit = 1 << 20
 
-func TestDMLUpdateTargetAliasKeepsPhysicalCollectionAndProjectionSource(t *testing.T) {
+func TestDMLUpdateTargetAliasKeepsPhysicalTableAndProjectionSource(t *testing.T) {
 	const source = `UPDATE docs AS d SET total = d.total + 1 WHERE d.id = ? RETURNING d.total`
 	statement, err := PrepareDML(source)
 	if err != nil {
@@ -17,14 +17,14 @@ func TestDMLUpdateTargetAliasKeepsPhysicalCollectionAndProjectionSource(t *testi
 	defer statement.Release()
 
 	tree := statement.Tree()
-	if statement.Collection() != "docs" || tree.Update.Alias != "d" ||
+	if statement.Table() != "docs" || tree.Update.Alias != "d" ||
 		len(tree.Update.Filter.From) != 1 ||
 		tree.Update.Filter.From[0].Name != "docs" ||
 		tree.Update.Filter.From[0].Alias != "d" ||
 		!tree.Update.Filter.From[0].HasAlias {
 		t.Fatalf(
-			"aliased UPDATE identity = collection %q alias %q from %+v",
-			statement.Collection(), tree.Update.Alias, tree.Update.Filter.From,
+			"aliased UPDATE identity = table %q alias %q from %+v",
+			statement.Table(), tree.Update.Alias, tree.Update.Filter.From,
 		)
 	}
 
@@ -45,14 +45,14 @@ func TestDMLUpdateTargetAliasKeepsPhysicalCollectionAndProjectionSource(t *testi
 		t.Fatal(err)
 	}
 	defer returning.Release()
-	if returning.Collection() != "docs" ||
+	if returning.Table() != "docs" ||
 		len(tree.Update.Returning.From) != 1 ||
 		tree.Update.Returning.From[0].Name != "docs" ||
 		tree.Update.Returning.From[0].Alias != "d" ||
 		!tree.Update.Returning.From[0].HasAlias {
 		t.Fatalf(
-			"aliased UPDATE RETURNING identity = collection %q from %+v",
-			returning.Collection(), tree.Update.Returning.From,
+			"aliased UPDATE RETURNING identity = table %q from %+v",
+			returning.Table(), tree.Update.Returning.From,
 		)
 	}
 }

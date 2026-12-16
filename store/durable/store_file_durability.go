@@ -31,22 +31,22 @@ func fileVisibilitySlots(configured int) int {
 	return slots
 }
 
-func (c *Collection) synchronous() bool {
+func (c *Table) synchronous() bool {
 	return c.options.Durability == DurabilitySync
 }
 
-func (c *Collection) buffered() bool {
+func (c *Table) buffered() bool {
 	return c.options.Durability == DurabilityBufferedVisible
 }
 
-// syncJournalLane reports whether this collection acknowledges DurabilitySync
+// syncJournalLane reports whether this table acknowledges DurabilitySync
 // mutations through the recovery journal. It is true only for a synchronous
 // store whose journal is open, which is exactly a primary-layout synchronous
 // store (the journal has a mutation lane only there and is minted
 // unconditionally for it). On this lane the redo record is appended and synced
 // BEFORE the mutation is applied and published, so visibility strictly follows
 // durability and no reader observes an un-durable acknowledged mutation.
-func (c *Collection) syncJournalLane() bool {
+func (c *Table) syncJournalLane() bool {
 	return c.synchronous() && c.journalEnabled()
 }
 
@@ -59,18 +59,18 @@ func (c *Collection) syncJournalLane() bool {
 // empty for the whole bypass, every checkpoint still recycles it to the durable
 // generation, and ResumeSyncs folds the bypassed mutations into a root before
 // any later mutation may append (endJournalBypass). The caller holds c.writer.
-func (c *Collection) journalBypassed() bool {
+func (c *Table) journalBypassed() bool {
 	return c.journalBypass && c.syncJournalLane()
 }
 
-// chainFenceSync reports whether a synchronous collection still acknowledges
+// chainFenceSync reports whether a synchronous table still acknowledges
 // through the committer's root fence (publish, then wait) rather than the
 // journal. One configuration reaches it today: a store created async-visible
 // and reopened DurabilitySync carries no journal to open, so its sync lane
 // falls back to the fence. It is the only configuration that transiently holds
 // a visible generation ahead of its durable one, so it is precisely the set
 // the fail-closed read path still has to guard.
-func (c *Collection) chainFenceSync() bool {
+func (c *Table) chainFenceSync() bool {
 	return c.synchronous() && !c.journalEnabled()
 }
 
@@ -80,7 +80,7 @@ func (c *Collection) chainFenceSync() bool {
 // Buffered-visible always uses it; the journal-backed synchronous lane joins
 // it, differing only in that it makes each acknowledgement durable with a
 // journal append plus sync before the frame is published.
-func (c *Collection) deferredCanonicalLane() bool {
+func (c *Table) deferredCanonicalLane() bool {
 	return c.buffered() || c.syncJournalLane()
 }
 
@@ -97,12 +97,12 @@ func (c *Collection) deferredCanonicalLane() bool {
 // is deferred until every reader releases). This is a lane heuristic, not a
 // veto: the canonical publish sites re-check reader presence under a raised
 // reader fence, so a reader that arrives after this sample is still honored.
-func (c *Collection) canonicalFramePathEligible() bool {
+func (c *Table) canonicalFramePathEligible() bool {
 	return c.deferredCanonicalLane() &&
 		(!c.anyActiveReaders() || c.syncJournalLane())
 }
 
-func (c *Collection) initializeFileState(state *fileStoreState) {
+func (c *Table) initializeFileState(state *fileStoreState) {
 	c.state.Store(state)
 	c.durableState.Store(state)
 	c.visibleState.Store(state)
@@ -113,7 +113,7 @@ func (c *Collection) initializeFileState(state *fileStoreState) {
 // accepted its generation. The fixed ring is bounded by the same queue that
 // bounds unpublished durability work, so recording a generation allocates
 // nothing.
-func (c *Collection) publishFileState(state *fileStoreState) {
+func (c *Table) publishFileState(state *fileStoreState) {
 	c.state.Store(state)
 	c.visibilityMu.Lock()
 	if c.committer.Failure() != nil {
@@ -140,7 +140,7 @@ func (c *Collection) publishFileState(state *fileStoreState) {
 // select the just-recorded pointer in the same critical section.
 //
 // The caller holds visibilityMu.
-func (c *Collection) recordPendingFileStateLocked(
+func (c *Table) recordPendingFileStateLocked(
 	state *fileStoreState, durableGeneration uint64,
 ) {
 	slot := state.root.Generation & uint64(len(c.pendingVisible)-1)
@@ -168,7 +168,7 @@ func (c *Collection) recordPendingFileStateLocked(
 // The caller holds visibilityMu. The result is true when the scan ran; it is
 // exposed for the focused invariant tests and is otherwise intentionally
 // ignored.
-func (c *Collection) promoteDurableStateIfAdvancedLocked(
+func (c *Table) promoteDurableStateIfAdvancedLocked(
 	generation uint64,
 ) bool {
 	current := c.durableState.Load()
@@ -183,7 +183,7 @@ func (c *Collection) promoteDurableStateIfAdvancedLocked(
 // root barrier. Group commit can skip logical generations, so it selects the
 // newest recorded state at or below the durable generation instead of assuming
 // an exact predecessor.
-func (c *Collection) promoteDurableState(generation uint64) {
+func (c *Table) promoteDurableState(generation uint64) {
 	c.snapshotGate.Lock()
 	c.visibilityMu.Lock()
 	c.promoteDurableStateLocked(generation)
@@ -198,7 +198,7 @@ func (c *Collection) promoteDurableState(generation uint64) {
 	c.kickTinSidecarSaver()
 }
 
-func (c *Collection) promoteDurableStateLocked(generation uint64) {
+func (c *Table) promoteDurableStateLocked(generation uint64) {
 	current := c.durableState.Load()
 	var candidate *fileStoreState
 	if current != nil {
@@ -235,8 +235,8 @@ func (c *Collection) promoteDurableStateLocked(generation uint64) {
 // page they reference remains owned by the failed committer/cache until Close,
 // so reads may keep serving the already-acknowledged view. The committer
 // remains sticky-failed in either case, rejecting every later mutation,
-// checkpoint, and Close until the collection is reopened.
-func (c *Collection) poisonPersistence(_ error) {
+// checkpoint, and Close until the table is reopened.
+func (c *Table) poisonPersistence(_ error) {
 	c.snapshotGate.Lock()
 	c.visibilityMu.Lock()
 	// An asynchronous canonical replacement may have changed bytes addressed
@@ -260,15 +260,15 @@ func (c *Collection) poisonPersistence(_ error) {
 	c.snapshotGate.Unlock()
 }
 
-// joinCatalogCommitOutcomeUnknown joins a multi-collection decision append or sync
-// failure into this collection's sticky persistence-failure slot as
+// joinCatalogCommitOutcomeUnknown joins a multi-table decision append or sync
+// failure into this table's sticky persistence-failure slot as
 // ErrCommitOutcomeUnknown. A failed positional append may still have written a
 // complete checksummed body, and a failed sync may still have persisted it, so
-// every collection registered with the decision log must refuse
+// every table registered with the decision log must refuse
 // further writes until reopen resolves the atomic all-or-nothing outcome.
 // T4's TxnLog coordinator is the only caller; pre-append prepare failures must
 // never reach this hook.
-func joinCatalogCommitOutcomeUnknown(c *Collection, cause error) error {
+func joinCatalogCommitOutcomeUnknown(c *Table, cause error) error {
 	if c == nil {
 		return nil
 	}
@@ -276,10 +276,10 @@ func joinCatalogCommitOutcomeUnknown(c *Collection, cause error) error {
 }
 
 // PersistenceError reports the sticky I/O failure that stopped this
-// collection's writer. A non-nil result requires Close and Open before any
+// table's writer. A non-nil result requires Close and Open before any
 // further mutation; errors.Is may match ErrCommitOutcomeUnknown when recovery
 // must determine the last committed generation.
-func (c *Collection) PersistenceError() error {
+func (c *Table) PersistenceError() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
 	}
@@ -300,17 +300,17 @@ func (c *Collection) PersistenceError() error {
 // volatile generation. Buffered-visible mode deliberately retains that
 // acknowledged immutable view; canonical materialization always requires
 // reopen recovery after failure.
-func (c *Collection) readerFileState() (*fileStoreState, error) {
+func (c *Table) readerFileState() (*fileStoreState, error) {
 	state := c.visibleState.Load()
 	failure := c.PersistenceError()
 	if failure != nil {
-		// A journal-backed collection (buffered-visible, or the synchronous lane
+		// A journal-backed table (buffered-visible, or the synchronous lane
 		// whose records are synced before visibility) never holds a visible
 		// generation the journal has not already made durable, so it retains its
 		// last admitted view. A journal-less synchronous failure always fails
 		// closed: its resident router may already name the rejected COW generation
 		// even after visibleState rolls back. An unjournaled asynchronous
-		// collection also fails closed when its visible state leads the durable
+		// table also fails closed when its visible state leads the durable
 		// state or canonical materialization made recovery mandatory.
 		if !c.buffered() && !c.journalEnabled() &&
 			(c.chainFenceSync() ||
@@ -329,10 +329,10 @@ func (c *Collection) readerFileState() (*fileStoreState, error) {
 }
 
 // readerFileStateNoError supplies the safe side of the same decision to
-// observation methods without an error result. A failed canonical collection
+// observation methods without an error result. A failed canonical table
 // reports no live state until reopen; copy-on-write reports its last confirmed
 // durable state even before the poison callback finishes.
-func (c *Collection) readerFileStateNoError() *fileStoreState {
+func (c *Table) readerFileStateNoError() *fileStoreState {
 	if c == nil {
 		return nil
 	}

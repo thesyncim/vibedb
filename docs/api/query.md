@@ -82,7 +82,7 @@ for cur.Next() {
 ```
 
 Always iterate the returned `Cursor` (not raw `Result`), because `Result` may
-include hidden `HAVING` columns or pre-`OFFSET` rows. For multi-collection
+include hidden `HAVING` columns or pre-`OFFSET` rows. For multi-table
 queries, pass a coherent catalog cut (`FromDatabase` or `FromFileDatabase`).
 
 ## Sources and ownership

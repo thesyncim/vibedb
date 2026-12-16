@@ -23,7 +23,7 @@ type vibeDBEngine struct {
 	cfg         Config
 	path        string
 	file        *os.File
-	coll        *durable.Collection
+	coll        *durable.Table
 	snap        *durable.Snapshot
 	exec        query.Exec
 	filterQuery *query.Query
@@ -103,7 +103,7 @@ func (s *vibeDBScanState) consumeAllBytes(_ []byte, value []byte) error {
 // current-scan API. Keeping that boundary in one place makes scan API changes
 // mechanical without reintroducing per-call adapter closures.
 func rangeVibeDBCurrent(
-	coll *durable.Collection,
+	coll *durable.Table,
 	scratch []byte,
 	visit func(key, value []byte) error,
 ) ([]byte, error) {
@@ -111,7 +111,7 @@ func rangeVibeDBCurrent(
 }
 
 func (s *vibeDBScanState) run(
-	coll *durable.Collection,
+	coll *durable.Table,
 	visit func(key, value []byte) error,
 ) (int, error) {
 	s.rows = 0
@@ -248,8 +248,8 @@ func (v *vibeDBEngine) options() durable.Options {
 		opts.Durability = durable.DurabilityAsyncVisible
 	}
 	if !v.cfg.Untuned {
-		// This adapter cannot express Collection.Update, so reserving for the
-		// collection default's multi-document transaction would spend staging
+		// This adapter cannot express Table.Update, so reserving for the
+		// table default's multi-document transaction would spend staging
 		// memory on an operation the competitive interface cannot issue.
 		opts.MaxBatchDocuments = 1
 		// The benchmark corpus and its same-size replacements are all below
@@ -336,7 +336,7 @@ func (v *vibeDBEngine) loadBulk(f *os.File, docs []Doc) error {
 
 // loadByPut is the mutation-replay path, measured separately because the gap
 // between it and loadBulk is one of the more useful numbers in the report. It
-// creates an empty ordered-primary collection and replays every document through
+// creates an empty ordered-primary table and replays every document through
 // the primary mutation path — the synchronous lane acknowledging through its
 // recovery journal — exactly like the measured workload.
 func (v *vibeDBEngine) loadByPut(f *os.File, docs []Doc) error {
@@ -548,7 +548,7 @@ func (v *vibeDBEngine) MaintenanceFloor() error {
 	if v.coll == nil || v.file == nil {
 		return nil
 	}
-	// Repack is deliberately offline: close the live collection so its newest
+	// Repack is deliberately offline: close the live table so its newest
 	// journal-visible generation is folded into a quiescent source before the
 	// snapshot scan. The benchmark keeps both the pre-floor COW high-water and
 	// the post-floor row, so this stronger rewrite is never hidden inside timed
@@ -652,10 +652,10 @@ func (v *vibeDBEngine) Close() error {
 }
 
 // vibeDBEngineSession is one client's private view onto the shared durable
-// collection. The collection handle is shared and concurrency-safe; the key
+// table. The table handle is shared and concurrency-safe; the key
 // conversion and current-scan reconstruction buffers are per caller.
 type vibeDBEngineSession struct {
-	coll   *durable.Collection
+	coll   *durable.Table
 	keyBuf [vibeDBKeyBytes]byte
 	scan   *vibeDBScanState
 }
@@ -702,7 +702,7 @@ func (s *vibeDBEngineSession) ScanAllBytes() (int, error) {
 	return s.scan.run(s.coll, s.scan.all)
 }
 
-// Session vends per-client key and scan buffers over the shared collection.
+// Session vends per-client key and scan buffers over the shared table.
 func (v *vibeDBEngine) Session(int) EngineSession {
 	return &vibeDBEngineSession{coll: v.coll, scan: newVibeDBScanState()}
 }

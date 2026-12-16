@@ -31,7 +31,7 @@ var tailStreamRequestDiscriminator = [8]byte{'V', 'D', 'B', 'S', 'T', 'R', 'Q', 
 func TailStreamRequestDiscriminator() [8]byte { return tailStreamRequestDiscriminator }
 
 // TailStreamApplyTarget is the narrow durable destination required by the
-// network service. Observe must not scan the child collection.
+// network service. Observe must not scan the child table.
 type TailStreamApplyTarget interface {
 	ObserveTail(context.Context) (rangesplit.ChildStageCursor, bool, error)
 	ApplyTail(context.Context, rangesplit.TailBatch) error

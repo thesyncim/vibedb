@@ -63,9 +63,9 @@ func prepareMemoryStatement(tree *sqlast.Statement) error {
 	switch tree.Kind {
 	case sqlast.KindCreateTable:
 		tree.CreateTable.Temporary = true
-	case sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
+	case sqlast.KindCreateExtension, sqlast.KindDropExtension, sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
 	case sqlast.KindCreateIndex:
-		if tree.CreateIndex.Method != "" && tree.CreateIndex.Method != "btree" {
+		if tree.CreateIndex.Method != "" && tree.CreateIndex.Method != "btree" && tree.CreateIndex.Method != "tin" {
 			return fmt.Errorf("vibedb: index method %q requires a file catalog", tree.CreateIndex.Method)
 		}
 	case sqlast.KindSelect, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindTruncate, sqlast.KindDropIndex,

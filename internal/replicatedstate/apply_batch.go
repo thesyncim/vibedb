@@ -672,8 +672,8 @@ func (m *Machine) applyNormalBatch(
 		return 0, raftmodel.Publication{}, m.fail(deferredErr)
 	}
 	m.transitionMembers = m.transitionMembers[:0]
-	m.transitionMembers = append(m.transitionMembers, durable.NamedCollection{
-		Name: systemCollectionName, Collection: m.system.Collection,
+	m.transitionMembers = append(m.transitionMembers, durable.NamedTable{
+		Name: systemTableName, Table: m.system.Table,
 		BatchDocumentsHint: batch.system.netDocuments,
 	})
 	for ordinal := range m.relations {
@@ -682,8 +682,8 @@ func (m *Machine) applyNormalBatch(
 			continue
 		}
 		relation := &m.relations[ordinal]
-		m.transitionMembers = append(m.transitionMembers, durable.NamedCollection{
-			Name: relation.name, Collection: relation.target.Collection,
+		m.transitionMembers = append(m.transitionMembers, durable.NamedTable{
+			Name: relation.name, Table: relation.target.Table,
 			BatchDocumentsHint: overlay.netDocuments,
 		})
 	}
@@ -691,7 +691,7 @@ func (m *Machine) applyNormalBatch(
 		entries[0].Meta.Index, working.Applied, m.transitionMembers,
 		m.options.TxnLimits,
 		func(transaction *durable.DatabaseBatch) error {
-			systemBatch, batchErr := transaction.CollectionHandle(m.system.Collection)
+			systemBatch, batchErr := transaction.TableHandle(m.system.Table)
 			if batchErr != nil {
 				return batchErr
 			}
@@ -703,8 +703,8 @@ func (m *Machine) applyNormalBatch(
 				if overlay.netDocuments == 0 {
 					continue
 				}
-				relationBatch, relationErr := transaction.CollectionHandle(
-					m.relations[ordinal].target.Collection,
+				relationBatch, relationErr := transaction.TableHandle(
+					m.relations[ordinal].target.Table,
 				)
 				if relationErr != nil {
 					return relationErr
@@ -771,7 +771,7 @@ func (m *Machine) applyNormalBatch(
 		m.relations[ordinal].placement = nextPlacements[ordinal]
 		m.relations[ordinal].placementApplied = working.Applied
 		m.relations[ordinal].placementGen =
-			m.relations[ordinal].target.Collection.Generation()
+			m.relations[ordinal].target.Table.Generation()
 	}
 	m.state = working
 	m.applyRetiredTransactionRows(batch.controlUpdates)
@@ -838,7 +838,7 @@ func (m *Machine) recordBatchPlan(
 	plan commandPlan,
 ) error {
 	if batch == nil {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
 	for _, row := range plan.systemRows {
 		if err := batch.system.record(row.key, row.value, row.delete); err != nil {
@@ -893,7 +893,7 @@ func (m *Machine) recordBatchPlan(
 		relation := batch.relationOverlay(ordinal)
 		attempted := batch.attemptedOverlay(ordinal)
 		if relation == nil || attempted == nil {
-			return ErrInvalidCollection
+			return ErrInvalidTable
 		}
 		for mutationIndex := span.start; mutationIndex < span.end; mutationIndex++ {
 			mutation := plan.changes[mutationIndex]
@@ -946,7 +946,7 @@ func (m *Machine) batchFits(
 		documents += overlay.netDocuments
 		bytes += overlay.netBytes
 	}
-	return collections <= m.options.TxnLimits.MaxCollections &&
+	return collections <= m.options.TxnLimits.MaxTables &&
 		documents <= m.options.TxnLimits.MaxDocuments &&
 		int64(bytes) <= m.options.TxnLimits.MaxBytes
 }

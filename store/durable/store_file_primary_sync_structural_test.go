@@ -29,7 +29,7 @@ func primaryStructuralSplitValue(i int) []byte {
 // openSyncPrimaryStructuralStore builds a seeded ordered-primary store on the
 // journal-backed synchronous lane and opens it for mutation. The tests drive
 // split, empty-reclaim, and batch-split transactions across durable-root changes.
-func openSyncPrimaryStructuralStore(t *testing.T) (*Collection, *os.File, string) {
+func openSyncPrimaryStructuralStore(t *testing.T) (*Table, *os.File, string) {
 	t.Helper()
 	options := syncPrimaryJournalTestOptions()
 	dir := t.TempDir()
@@ -38,7 +38,7 @@ func openSyncPrimaryStructuralStore(t *testing.T) (*Collection, *os.File, string
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CreateFromPrimary(seedPrimaryCollection(t), file, options); err != nil {
+	if _, err := CreateFromPrimary(seedPrimaryTable(t), file, options); err != nil {
 		t.Fatalf("CreateFromPrimary: %v", err)
 	}
 	_ = file.Close()
@@ -53,13 +53,13 @@ func openSyncPrimaryStructuralStore(t *testing.T) (*Collection, *os.File, string
 	return coll, file, path
 }
 
-// reopenSyncPrimaryStore closes the live collection and file (a clean
+// reopenSyncPrimaryStore closes the live table and file (a clean
 // checkpointing close), then reopens the same path so a reopen replays whatever
 // the journal still holds. It proves the structural mutations survive as durable
 // state, not merely as a live in-memory graph.
 func reopenSyncPrimaryStore(
-	t *testing.T, coll *Collection, file *os.File, path string,
-) (*Collection, *os.File) {
+	t *testing.T, coll *Table, file *os.File, path string,
+) (*Table, *os.File) {
 	t.Helper()
 	if err := coll.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -141,7 +141,7 @@ func TestFilePrimarySyncLeafSplitSignal(t *testing.T) {
 	rc, rf := reopenSyncPrimaryStore(t, coll, file, path)
 	defer rf.Close()
 	defer rc.Close()
-	if got := snapshotCollectionContent(t, rc); !mapsEqual(got, oracle) {
+	if got := snapshotTableContent(t, rc); !mapsEqual(got, oracle) {
 		t.Fatalf("reopen after sync splits recovered %d keys, want %d", len(got), len(oracle))
 	}
 }
@@ -241,7 +241,7 @@ func TestFilePrimarySyncRoutedSplitDifferential(t *testing.T) {
 	rc, rf := reopenSyncPrimaryStore(t, coll, file, path)
 	defer rf.Close()
 	defer rc.Close()
-	if got := snapshotCollectionContent(t, rc); !mapsEqual(got, oracle) {
+	if got := snapshotTableContent(t, rc); !mapsEqual(got, oracle) {
 		t.Fatalf("reopen after sync shuffled splits recovered %d keys, want %d",
 			len(got), len(oracle))
 	}
@@ -317,7 +317,7 @@ func TestFilePrimarySyncEmptyLeafReclaim(t *testing.T) {
 	rc, rf := reopenSyncPrimaryStore(t, coll, file, path)
 	defer rf.Close()
 	defer rc.Close()
-	if got := snapshotCollectionContent(t, rc); !mapsEqual(got, oracle) {
+	if got := snapshotTableContent(t, rc); !mapsEqual(got, oracle) {
 		t.Fatalf("reopen after sync empty reclaim recovered %d keys, want %d",
 			len(got), len(oracle))
 	}
@@ -332,7 +332,7 @@ func TestFilePrimarySyncEmptyLeafReclaim(t *testing.T) {
 // commit, so this stays fast while still crossing several split points. The batched
 // result must equal the identical sequential application and survive a reopen.
 func TestFilePrimarySyncBatchSplit(t *testing.T) {
-	// perBatch stays under the collection's 64-document batch bound; total spans
+	// perBatch stays under the table's 64-document batch bound; total spans
 	// several narrow-leaf capacities so a batch fills the tail leaf mid-Update and
 	// commits its member split as a separate structural transaction before the one
 	// atomic publish.
@@ -400,7 +400,7 @@ func TestFilePrimarySyncBatchSplit(t *testing.T) {
 	rc, rf := reopenSyncPrimaryStore(t, batched, batFile, path)
 	defer rf.Close()
 	defer rc.Close()
-	if got := snapshotCollectionContent(t, rc); !mapsEqual(got, oracle) {
+	if got := snapshotTableContent(t, rc); !mapsEqual(got, oracle) {
 		t.Fatalf("reopen after sync batch splits recovered %d keys, want %d",
 			len(got), len(oracle))
 	}
@@ -455,7 +455,7 @@ func TestFilePrimarySyncSplitCrashReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: reopen crash image: %v", label, err)
 		}
-		if got := snapshotCollectionContent(t, rc); !mapsEqual(got, oracle) {
+		if got := snapshotTableContent(t, rc); !mapsEqual(got, oracle) {
 			t.Fatalf("%s: recovered %d keys, want %d", label, len(got), len(oracle))
 		}
 		if err := rc.Close(); err != nil {

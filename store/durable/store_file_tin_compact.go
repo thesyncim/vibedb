@@ -37,7 +37,7 @@ import (
 // (only the durability-gated saver writes `<primary>.tin`), it is unlinked as
 // soon as it is written where the platform allows (elsewhere its name goes
 // when its last reader releases it), and any `<primary>.tin.compact-*` a
-// crash leaves behind is removed when the collection opens or drops. A crash
+// crash leaves behind is removed when the table opens or drops. A crash
 // at any compaction step therefore reopens from the durable sidecar exactly as
 // if compaction never ran. Readers never block on it: the merge reads immutable
 // views, and the install is one cache update under tinMu.
@@ -106,7 +106,7 @@ var tinCompactHook func(stage tinCompactStage, generation uint64)
 // offerTinCompaction admits build as the pending compaction when it is at
 // least as new as the pending one, and starts the goroutine. The caller
 // holds tinMu; the compactor takes tinMu only without its own mutex held.
-func (c *Collection) offerTinCompaction(build *tinSnapshotBuild) {
+func (c *Table) offerTinCompaction(build *tinSnapshotBuild) {
 	if c.tinSidecarPath == "" {
 		return
 	}
@@ -138,7 +138,7 @@ func (c *Collection) offerTinCompaction(build *tinSnapshotBuild) {
 	go c.runTinCompactor(c.tinSidecarPath)
 }
 
-func (c *Collection) runTinCompactor(sidecar string) {
+func (c *Table) runTinCompactor(sidecar string) {
 	s := &c.tinCompactor
 	s.mu.Lock()
 	for s.pending != nil && !s.closed {
@@ -170,7 +170,7 @@ func (c *Collection) runTinCompactor(sidecar string) {
 
 // drainTinCompactor refuses later offers and waits for the goroutine to
 // exit; a pending build is dropped, never compacted.
-func (c *Collection) drainTinCompactor() {
+func (c *Table) drainTinCompactor() {
 	s := &c.tinCompactor
 	s.mu.Lock()
 	s.closed = true
@@ -186,7 +186,7 @@ func (c *Collection) drainTinCompactor() {
 
 // tinCompactStats reports completed compactions, failed ones, and the
 // newest failure.
-func (c *Collection) tinCompactStats() (runs, errs uint64, err error) {
+func (c *Table) tinCompactStats() (runs, errs uint64, err error) {
 	s := &c.tinCompactor
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -195,7 +195,7 @@ func (c *Collection) tinCompactStats() (runs, errs uint64, err error) {
 
 // compactTinBuild streams build's layered views into one scratch base and
 // installs a reader build over it.
-func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
+func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	var mem nodemem.Reservation
 	var memMark int64
 	mem.Begin(nodemem.Installed())
@@ -400,7 +400,7 @@ func removeTinCompactLeftovers(sidecar string) {
 	if sidecar == "" {
 		return
 	}
-	// The prefix matches literally: a directory or collection name may hold
+	// The prefix matches literally: a directory or table name may hold
 	// glob metacharacters.
 	dir, prefix := filepath.Dir(sidecar), filepath.Base(sidecar)+tinCompactInfix
 	entries, _ := os.ReadDir(dir)

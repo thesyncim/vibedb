@@ -94,7 +94,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 
 func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]byte, keys [][]byte) (*rows, error) {
 	p := s.conn.pointRead
-	if !s.replicatedReadReuseEligible() || s.query.Collection() != p.table {
+	if !s.replicatedReadReuseEligible() || s.query.Table() != p.table {
 		return nil, ErrReplicatedReadReuseUnsupported
 	}
 	found := p.found

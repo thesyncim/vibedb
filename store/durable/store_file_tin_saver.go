@@ -39,7 +39,7 @@ type tinSidecarSaver struct {
 	// saves and errs count completed attempts; err is the newest failure. A
 	// sidecar is a rebuildable accelerator, so a failure is reported here and
 	// in Stats like the other optional optimizations, never as a persistence
-	// failure of the collection.
+	// failure of the table.
 	saves uint64
 	errs  uint64
 	err   error
@@ -54,7 +54,7 @@ type tinSidecarSave struct {
 
 // offerTinSidecarSave admits save as the newest pending build when no newer
 // generation was admitted before, and starts the saver if it is eligible.
-func (c *Collection) offerTinSidecarSave(save *tinSidecarSave) {
+func (c *Table) offerTinSidecarSave(save *tinSidecarSave) {
 	s := &c.tinSaver
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -74,7 +74,7 @@ func (c *Collection) offerTinSidecarSave(save *tinSidecarSave) {
 // PageRefs on disk, so the save no longer pins the delta, tombstones, or
 // heap index compaction folded while it waits for the committer's root.
 // The caller holds tinMu, the order tinBuild uses.
-func (c *Collection) adoptTinCompactedSave(base *tinSnapshotBuild) {
+func (c *Table) adoptTinCompactedSave(base *tinSnapshotBuild) {
 	s := &c.tinSaver
 	s.mu.Lock()
 	if s.pending != nil && s.pending.build.generation == base.generation && base.acquire() {
@@ -86,14 +86,14 @@ func (c *Collection) adoptTinCompactedSave(base *tinSnapshotBuild) {
 
 // kickTinSidecarSaver re-evaluates the pending build after the committer's
 // durable generation advanced. It never blocks on a save in progress.
-func (c *Collection) kickTinSidecarSaver() {
+func (c *Table) kickTinSidecarSaver() {
 	s := &c.tinSaver
 	s.mu.Lock()
 	c.kickTinSidecarSaverLocked()
 	s.mu.Unlock()
 }
 
-func (c *Collection) kickTinSidecarSaverLocked() {
+func (c *Table) kickTinSidecarSaverLocked() {
 	s := &c.tinSaver
 	if s.running || s.closed || !c.tinSidecarSaveEligible(s.pending) {
 		return
@@ -105,12 +105,12 @@ func (c *Collection) kickTinSidecarSaverLocked() {
 	go c.runTinSidecarSaver()
 }
 
-func (c *Collection) tinSidecarSaveEligible(save *tinSidecarSave) bool {
+func (c *Table) tinSidecarSaveEligible(save *tinSidecarSave) bool {
 	return save != nil && c.committer != nil &&
 		c.committer.DurableGeneration() >= save.build.generation
 }
 
-func (c *Collection) runTinSidecarSaver() {
+func (c *Table) runTinSidecarSaver() {
 	s := &c.tinSaver
 	s.mu.Lock()
 	for c.tinSidecarSaveEligible(s.pending) {
@@ -144,7 +144,7 @@ func (s *tinSidecarSaver) recordLocked(err error) {
 // and writes the pending build when the final durable mark covers it; an
 // uncovered build is discarded, never waited for. The caller holds writer,
 // which the saver never takes.
-func (c *Collection) drainTinSidecarSaver() {
+func (c *Table) drainTinSidecarSaver() {
 	s := &c.tinSaver
 	s.mu.Lock()
 	s.closed = true
@@ -184,7 +184,7 @@ func (c *Collection) drainTinSidecarSaver() {
 // order tinBuild uses (tinMu, then s.mu through offerTinSidecarSave), so
 // the two never deadlock. Close drains the saver before it releases the
 // cache, so an install never races that release.
-func (c *Collection) installTinSidecar(save *tinSidecarSave) {
+func (c *Table) installTinSidecar(save *tinSidecarSave) {
 	if tinSidecarInstallHook != nil {
 		tinSidecarInstallHook(save.build.generation)
 	}
@@ -231,7 +231,7 @@ var tinSidecarInstallHook func(generation uint64)
 
 // tinSidecarSaveStats reports completed saves, failed saves, and the newest
 // failure.
-func (c *Collection) tinSidecarSaveStats() (saves, errs uint64, err error) {
+func (c *Table) tinSidecarSaveStats() (saves, errs uint64, err error) {
 	s := &c.tinSaver
 	s.mu.Lock()
 	defer s.mu.Unlock()

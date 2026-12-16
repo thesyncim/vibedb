@@ -91,7 +91,7 @@ const (
 	// 408-byte header (448 bytes when transaction accounting is present), two
 	// 255-byte identities, checksum, and a deterministic protobuf
 	// with at most 64 ten-byte member IDs fit below 1.6 KiB; 2 KiB retains a
-	// format margin without inflating every hidden collection. Session metadata
+	// format margin without inflating every hidden table. Session metadata
 	// and completion slots are independently bounded by their compact codecs.
 	// MaxRetainedSessions caps live sessions, and so their authority
 	// bindings: a binding lives exactly as long as its session. The retry ring
@@ -116,7 +116,7 @@ const (
 var (
 	ErrInvalidBinding              = errors.New("replicatedstate: invalid shard binding")
 	ErrInvalidOptions              = errors.New("replicatedstate: invalid options")
-	ErrInvalidCollection           = errors.New("replicatedstate: invalid collection profile")
+	ErrInvalidTable                = errors.New("replicatedstate: invalid collection profile")
 	ErrStateCorrupt                = errors.New("replicatedstate: corrupt state record")
 	ErrCompletionCorrupt           = errors.New("replicatedstate: corrupt completion record")
 	ErrCompletionNotFound          = errors.New("replicatedstate: completion not found")
@@ -208,11 +208,11 @@ func (b Binding) validate() error {
 }
 
 // ValidationProfile is a construction-time assertion about the exact
-// collection validation contract.
+// table validation contract.
 type ValidationProfile uint8
 
 const (
-	// ValidationOpaqueBinary is reserved for the hidden system collection. It
+	// ValidationOpaqueBinary is reserved for the hidden system table. It
 	// requires durable opaque-value mode, a zero ValidationDigest, and no
 	// MutationValidator.
 	ValidationOpaqueBinary ValidationProfile = 1
@@ -294,20 +294,20 @@ type ConflictMutationValidator interface {
 }
 
 // DeclaredSchemaValidator is a cold construction-time contract. A typed
-// collection is admissible only when its deterministic validator authenticates
+// table is admissible only when its deterministic validator authenticates
 // the exact immutable durable schema and commits it in ValidationDigest.
 // ValidatePut must enforce that same declaration before any durable mutation.
 type DeclaredSchemaValidator interface {
 	MutationValidator
-	ValidateCollectionSchema(*store.Schema) bool
+	ValidateTableSchema(*store.Schema) bool
 }
 
-func (t CollectionTarget) schemaMatches() bool {
-	if !t.Collection.HasSchema() {
+func (t TableTarget) schemaMatches() bool {
+	if !t.Table.HasSchema() {
 		return true
 	}
 	validator, ok := t.Validator.(DeclaredSchemaValidator)
-	return t.Validation == ValidationDeterministicMutation && ok && validator.ValidateCollectionSchema(t.Collection.Schema())
+	return t.Validation == ValidationDeterministicMutation && ok && validator.ValidateTableSchema(t.Table.Schema())
 }
 
 // OwnershipMutationValidator proves the actual placement point encoded by a
@@ -355,74 +355,74 @@ func (keys AttemptedMutationKeys) Key(index int) []byte { return keys.changes[in
 // final net value equals the initial cut. This deliberately includes definite
 // and outcome-unknown failures. updateErr is the exact durable-update result. A
 // caller that needs to publish conflict clocks only for actual or uncertain
-// storage publication must compare the collection Generation captured before
+// storage publication must compare the table Generation captured before
 // Apply, inspect PersistenceError, and conservatively accept an updateErr
 // classified ErrCommitOutcomeUnknown. Implementations must not retain key
 // slices or reenter the Machine.
 type MutationAttemptObserver func(AttemptedMutationKeys, error)
 
-// CollectionLimits repeats the collection's frozen durable bounds at the
+// TableLimits repeats the table's frozen durable bounds at the
 // integration boundary. Open compares every value to the live handle, so a
 // catalog/profile mismatch fails before any command can be proposed.
-type CollectionLimits struct {
+type TableLimits struct {
 	MaxKeyBytes          int
 	MaxDocumentBytes     int
 	MaxDistinctMutations int
 	MaxBatchBytes        int
 }
 
-// CollectionTarget binds a durable handle to its deterministic validation and
+// TableTarget binds a durable handle to its deterministic validation and
 // admission profile.
-type CollectionTarget struct {
-	Collection             *durable.Collection
+type TableTarget struct {
+	Table                  *durable.Table
 	Validation             ValidationProfile
 	ValidationDigest       [32]byte
 	Validator              MutationValidator
 	ObserveMutationAttempt MutationAttemptObserver
-	Limits                 CollectionLimits
+	Limits                 TableLimits
 }
 
-// UserCollection is the single logical collection owned by a Machine.
-type UserCollection struct {
+// UserTable is the single logical table owned by a Machine.
+type UserTable struct {
 	Name         string
-	Target       CollectionTarget
+	Target       TableTarget
 	LocalIndexes []store.IndexDefinition
 }
 
-func (t CollectionTarget) validate() error {
-	if t.Collection == nil || !t.schemaMatches() ||
-		(!t.Collection.HasSynchronousDurability() && !t.Collection.HasWALBackedCheckpointGroup()) ||
-		!t.Collection.SupportsUpdate() {
+func (t TableTarget) validate() error {
+	if t.Table == nil || !t.schemaMatches() ||
+		(!t.Table.HasSynchronousDurability() && !t.Table.HasWALBackedCheckpointGroup()) ||
+		!t.Table.SupportsUpdate() {
 		return ErrSchemaProfile
 	}
 	zeroDigest := t.ValidationDigest == ([32]byte{})
 	switch t.Validation {
 	case ValidationOpaqueBinary:
-		if !t.Collection.HasOpaqueValues() || !zeroDigest || t.Validator != nil {
-			return fmt.Errorf("%w: opaque validation requires opaque storage, zero digest, and no validator", ErrInvalidCollection)
+		if !t.Table.HasOpaqueValues() || !zeroDigest || t.Validator != nil {
+			return fmt.Errorf("%w: opaque validation requires opaque storage, zero digest, and no validator", ErrInvalidTable)
 		}
 	case ValidationDeterministicMutation:
-		if t.Collection.HasOpaqueValues() || zeroDigest || t.Validator == nil {
-			return fmt.Errorf("%w: deterministic validation requires digest and validator", ErrInvalidCollection)
+		if t.Table.HasOpaqueValues() || zeroDigest || t.Validator == nil {
+			return fmt.Errorf("%w: deterministic validation requires digest and validator", ErrInvalidTable)
 		}
 	default:
-		return fmt.Errorf("%w: unknown validation profile", ErrInvalidCollection)
+		return fmt.Errorf("%w: unknown validation profile", ErrInvalidTable)
 	}
 	l := t.Limits
 	if l.MaxKeyBytes <= 0 || l.MaxDocumentBytes <= 0 ||
 		l.MaxDistinctMutations <= 0 || l.MaxBatchBytes <= 0 {
-		return ErrInvalidCollection
+		return ErrInvalidTable
 	}
-	if l.MaxKeyBytes != t.Collection.MaxKeyBytes() ||
-		l.MaxDocumentBytes != t.Collection.MaxDocumentBytes() ||
-		l.MaxDistinctMutations != t.Collection.MaxBatchDocuments() ||
-		l.MaxBatchBytes != t.Collection.MaxBatchBytes() {
-		return fmt.Errorf("%w: explicit limits differ from durable handle", ErrInvalidCollection)
+	if l.MaxKeyBytes != t.Table.MaxKeyBytes() ||
+		l.MaxDocumentBytes != t.Table.MaxDocumentBytes() ||
+		l.MaxDistinctMutations != t.Table.MaxBatchDocuments() ||
+		l.MaxBatchBytes != t.Table.MaxBatchBytes() {
+		return fmt.Errorf("%w: explicit limits differ from durable handle", ErrInvalidTable)
 	}
 	return nil
 }
 
-// Options fixes the cross-collection and bounded-session admission profile.
+// Options fixes the cross-table and bounded-session admission profile.
 // Zero values fail closed.
 type Options struct {
 	TxnLimits   durable.TxnLimits
@@ -446,7 +446,7 @@ type Options struct {
 	// Raft-applied activation witness before Open permits subsequent apply.
 	TransitionCaptureFactory func(SplitCaptureActivation) (TransitionCapture, error)
 	// SplitCaptureHeader recognizes the header record (key zero) of a split
-	// source capture. The reserved capture collection is shared with schema
+	// source capture. The reserved capture table is shared with schema
 	// builds; only records under a recognized split header are reclaimed as a
 	// retired split capture's backlog when no activation row names them.
 	SplitCaptureHeader func(header []byte) bool
@@ -475,9 +475,9 @@ type Options struct {
 	// name this exact target. It may be installed later under the Machine lock.
 	TransitionCaptureTarget TransitionCaptureTarget
 	// CheckpointGroup selects the replay-backed replicated apply lane. The
-	// group must exclusively own the exact system and user collections before
+	// group must exclusively own the exact system and user tables before
 	// Open. Ordinary callers leave it nil and retain per-transition synchronous
-	// UpdateCollections semantics.
+	// UpdateTables semantics.
 	CheckpointGroup *durable.CheckpointGroup
 	// SchemaTransition is required only when the durable state's last record is
 	// RecordSchema. It lets first target-generation reopen authenticate the full
@@ -551,7 +551,7 @@ func (o Options) validate() error {
 	if o.MaxSessions == 0 || o.MaxSessions > MaxRetainedSessions ||
 		o.RetryWindow == 0 || o.RetryWindow > MaxSessionRetryWindow ||
 		(o.MaxRetainedTransactions != 0 && (o.MaxRetainedTransactions < 4 || o.MaxRetainedTransactions > MaxRetainedTransactions)) ||
-		o.TxnLimits.MaxCollections < 2 ||
+		o.TxnLimits.MaxTables < 2 ||
 		o.TxnLimits.MaxDocuments < 4 || o.TxnLimits.MaxBytes <= 0 {
 		return ErrInvalidOptions
 	}

@@ -82,13 +82,13 @@ func stalePrepareControl(
 	}
 }
 
-func targetControlFound(t *testing.T, machine *Machine, system CollectionTarget, id distributedtxn.ID) bool {
+func targetControlFound(t *testing.T, machine *Machine, system TableTarget, id distributedtxn.ID) bool {
 	t.Helper()
 	key, err := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, found, err := system.Collection.AppendRaw(nil, key[:])
+	_, found, err := system.Table.AppendRaw(nil, key[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,12 +105,12 @@ func requireStaleFenceAppliesNothing(
 	machine *Machine,
 	index uint64,
 	command []byte,
-	user CollectionTarget,
-	system CollectionTarget,
+	user TableTarget,
+	system TableTarget,
 	id distributedtxn.ID,
 ) {
 	t.Helper()
-	rows := user.Collection.Len()
+	rows := user.Table.Len()
 	active := machine.state.ActiveTransactionCount
 	if err := machine.AdmitCommand(command); !errors.Is(err, ErrStaleCommand) {
 		t.Fatalf("%s: admission = %v, want ErrStaleCommand", name, err)
@@ -126,7 +126,7 @@ func requireStaleFenceAppliesNothing(
 	if err != nil || completion.ResultCode != ResultStaleFence {
 		t.Fatalf("%s: result = %d, %v, want ResultStaleFence", name, completion.ResultCode, err)
 	}
-	if after := user.Collection.Len(); after != rows {
+	if after := user.Table.Len(); after != rows {
 		t.Fatalf("%s: relation rows %d -> %d", name, rows, after)
 	}
 	if machine.state.ActiveTransactionCount != active || targetControlFound(t, machine, system, id) {
@@ -145,8 +145,8 @@ func TestTransactionPrepareWithPreSchemaChangeCoordinatesIsStale(t *testing.T) {
 	}
 	toBinding := fixture.binding
 	toBinding.SchemaGeneration++
-	relationSpecs := []RelationCollection{{Relation: 1, Kind: RelationJSON, Name: "docs", Target: fixture.user}}
-	toRelations, toManifest, err := prepareRelationCollections(toBinding, relationSpecs)
+	relationSpecs := []RelationTable{{Relation: 1, Kind: RelationJSON, Name: "docs", Target: fixture.user}}
+	toRelations, toManifest, err := prepareRelationTables(toBinding, relationSpecs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestTransactionPrepareAfterTableRetirementVotesNo(t *testing.T) {
 	participant := newDrainParticipant(t)
 	participant.beginDrain(t)
 	requireDrainActive(t, "the retirement's drain on an idle group", participant)
-	rows := participant.fixture.base.Collection.Len()
+	rows := participant.fixture.base.Table.Len()
 	for _, operation := range []distributedtxn.ReplicatedOperation{
 		distributedtxn.ReplicatedStagePrepareTarget, distributedtxn.ReplicatedApplySingleTarget,
 	} {
@@ -233,7 +233,7 @@ func TestTransactionPrepareAfterTableRetirementVotesNo(t *testing.T) {
 		}
 		requireDrainActive(t, "after the refused stage-prepare", participant)
 	}
-	if after := participant.fixture.base.Collection.Len(); after != rows {
+	if after := participant.fixture.base.Table.Len(); after != rows {
 		t.Fatalf("refused commands changed the relation from %d to %d rows", rows, after)
 	}
 	requireDrainActive(t, "after the refused commands", participant)
@@ -362,7 +362,7 @@ func TestTransactionCommandForAnotherGroupIsRejectedAtAdmission(t *testing.T) {
 func readTargetControl(t *testing.T, participant *drainParticipant, id distributedtxn.ID) TransactionControl {
 	t.Helper()
 	key, _ := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, id)
-	raw, found, err := participant.fixture.system.Collection.AppendRaw(nil, key[:])
+	raw, found, err := participant.fixture.system.Table.AppendRaw(nil, key[:])
 	if err != nil || !found {
 		t.Fatalf("read participant control: found=%v err=%v", found, err)
 	}

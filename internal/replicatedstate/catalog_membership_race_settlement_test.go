@@ -37,7 +37,7 @@ func TestCatalogMutationPreparedBeforeMembershipApply(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seedEncoded); err != nil {
 		t.Fatalf("apply seed: %v", err)
 	}
-	before, found, err := fixture.user.Collection.AppendRaw(nil, []byte("k1"))
+	before, found, err := fixture.user.Table.AppendRaw(nil, []byte("k1"))
 	if err != nil || !found {
 		t.Fatalf("seed value=%q found=%t err=%v", before, found, err)
 	}
@@ -73,7 +73,7 @@ func TestCatalogMutationPreparedBeforeMembershipApply(t *testing.T) {
 	if err != nil || completion.ResultCode != ResultStaleFence || first.AppliedSequence == 0 {
 		t.Fatalf("stale completion=%+v applied=%d err=%v", completion, first.AppliedSequence, err)
 	}
-	after, found, err := fixture.user.Collection.AppendRaw(nil, []byte("k1"))
+	after, found, err := fixture.user.Table.AppendRaw(nil, []byte("k1"))
 	if err != nil || !found || !bytes.Equal(after, before) {
 		t.Fatalf("stale apply changed user value=%q found=%t err=%v want=%q", after, found, err, before)
 	}
@@ -82,7 +82,7 @@ func TestCatalogMutationPreparedBeforeMembershipApply(t *testing.T) {
 	}
 
 	reopened, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 	if err != nil {
 		t.Fatalf("reopen after stale settlement: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestCatalogMutationPreparedBeforeMembershipApply(t *testing.T) {
 	if err != nil || !bytes.Equal(retry.Bytes, first.Bytes) || retry.AppliedSequence == 0 {
 		t.Fatalf("retry completion=%+v err=%v first=%+v", retry, err, first)
 	}
-	after, found, err = fixture.user.Collection.AppendRaw(nil, []byte("k1"))
+	after, found, err = fixture.user.Table.AppendRaw(nil, []byte("k1"))
 	if err != nil || !found || !bytes.Equal(after, before) {
 		t.Fatalf("stale retry changed user value=%q found=%t err=%v want=%q", after, found, err, before)
 	}

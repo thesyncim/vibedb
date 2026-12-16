@@ -33,7 +33,7 @@ func durableScanCorpus(tb testing.TB, n int) *durable.Snapshot {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = file.Close() })
-	source := &store.Collection{}
+	source := &store.Table{}
 	for i := range n {
 		doc := fmt.Appendf(nil,
 			`{"id":%d,"bucket":%d,"score":%d,"label":"row-%06d","active":%t,`+
@@ -46,7 +46,7 @@ func durableScanCorpus(tb testing.TB, n int) *durable.Snapshot {
 			tb.Fatal(err)
 		}
 	}
-	options := durable.Options{Collection: store.Options{ChunkDocuments: 64}}
+	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestRunFileSnapshotBatchRingReuseDifferential(t *testing.T) {
 	}
 	defer file.Close()
 	fs, err := durable.Create(file, durable.Options{
-		Collection: store.Options{ChunkDocuments: 8},
+		Table: store.Options{ChunkDocuments: 8},
 	})
 	if err != nil {
 		t.Fatal(err)

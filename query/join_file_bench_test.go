@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/collectionname"
+	"github.com/thesyncim/vibedb/internal/tablename"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -16,7 +16,7 @@ import (
 // Every threshold in join.go and join_bloom.go was measured against the heap
 // backend, where an inner row is a pointer dereference into a live Go object
 // and a probe is a hash lookup plus a document decode. None of that transfers
-// unexamined to a page-backed collection, where a probe can fault a page and
+// unexamined to a page-backed table, where a probe can fault a page and
 // the scan reads through the page cache. These benchmarks re-derive the two
 // quantities the strategy choice compares — the cost of scanning one inner row
 // and the cost of probing one outer row — against a durable inner side, so
@@ -32,7 +32,7 @@ import (
 // cold cache from reopening the database, not from starving it.
 func durableBenchOptions() durable.Options {
 	return durable.Options{
-		Collection:    store.Options{ChunkDocuments: 64},
+		Table:         store.Options{ChunkDocuments: 64},
 		ResidentBytes: 64 << 20,
 	}
 }
@@ -40,20 +40,20 @@ func durableBenchOptions() durable.Options {
 // joinBenchDurableDatabase writes joinBenchDatabase's corpus into a durable
 // database directory, so the two backends are measured over identical data.
 //
-// Each collection is bulk-loaded from a heap one through CreateFrom rather than
-// written a document at a time. That is one commit per collection instead of
+// Each table is bulk-loaded from a heap one through CreateFrom rather than
+// written a document at a time. That is one commit per table instead of
 // one per document, which is the difference between a corpus that takes a
 // second to build and one that takes minutes — and the resulting file is the
 // same file, so nothing about what is being measured changes.
 func joinBenchDurableDatabase(b testing.TB, dir string, outerRows, customers, matching int) {
 	b.Helper()
 	options := durableBenchOptions()
-	load := func(name string, fill func(*store.Collection)) {
-		source := &store.Collection{}
+	load := func(name string, fill func(*store.Table)) {
+		source := &store.Table{}
 		fill(source)
-		filename, ok := collectionname.Encode(name)
+		filename, ok := tablename.Encode(name)
 		if !ok {
-			b.Fatalf("invalid collection name %q", name)
+			b.Fatalf("invalid table name %q", name)
 		}
 		file, err := os.Create(filepath.Join(dir, filename))
 		if err != nil {
@@ -64,7 +64,7 @@ func joinBenchDurableDatabase(b testing.TB, dir string, outerRows, customers, ma
 			b.Fatal(err)
 		}
 	}
-	load("orders", func(c *store.Collection) {
+	load("orders", func(c *store.Table) {
 		for i := 0; i < outerRows; i++ {
 			doc := fmt.Appendf(nil, `{"id":%d,"customer":"c%d","total":%d,"region":"r%d"}`,
 				i, i%customers, i%997, i%8)
@@ -73,7 +73,7 @@ func joinBenchDurableDatabase(b testing.TB, dir string, outerRows, customers, ma
 			}
 		}
 	})
-	load("customers", func(c *store.Collection) {
+	load("customers", func(c *store.Table) {
 		for i := 0; i < customers; i++ {
 			// Spread the matching customers evenly rather than putting them in a
 			// prefix, for the reason joinBenchDatabase gives: a prefix makes any
@@ -203,12 +203,12 @@ func BenchmarkDurableJoinCold(b *testing.B) {
 }
 
 // BenchmarkDurableJoinCostModel is BenchmarkJoinCostModel against durable
-// collections: it separates the two per-row costs joinBloomScanRatio compares,
+// tables: it separates the two per-row costs joinBloomScanRatio compares,
 // using the same three-arm method, so the constant can be re-derived rather
 // than inherited.
 //
 // The arms are the heap benchmark's, and the arithmetic is the same. The inner
-// scan is the inner collection queried alone, which is what building a filter
+// scan is the inner table queried alone, which is what building a filter
 // costs per candidate row. The outer scan with no join is the floor every
 // joined execution pays. The outer scan with an unfiltered lookup join on top
 // differs from that floor by exactly one probe per row, so the difference is
@@ -222,8 +222,8 @@ func BenchmarkDurableJoinCostModel(b *testing.B) {
 	for _, customers := range []int{1000, 10000, 100000} {
 		c := prepareDurableJoinCase(b, outerRows, customers, customers/10)
 		db := c.open(b)
-		orders, _ := db.Collection("orders")
-		buyers, _ := db.Collection("customers")
+		orders, _ := db.Table("orders")
+		buyers, _ := db.Table("customers")
 
 		b.Run(fmt.Sprintf("customers=%d/inner-row-scanned", customers), func(b *testing.B) {
 			q := Select(Count()).Where(Cmp("tier", Eq, "pro"))
@@ -367,7 +367,7 @@ func BenchmarkDurableJoinBloomPrefilter(b *testing.B) {
 }
 
 // BenchmarkDurableJoinFilterCrossover sweeps the inner candidate count against
-// a fixed driving collection with the filter forced on and forced off, which is
+// a fixed driving table with the filter forced on and forced off, which is
 // the crossover joinFileBloomScanRatio is a floor of, measured directly rather
 // than derived from two separately measured per-row costs.
 //

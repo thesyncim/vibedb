@@ -103,14 +103,14 @@ type Workspace struct {
 
 	// The fan-out expansion's pair space: per output row, the driving scan
 	// ordinal its filter columns are at, the driving address its output columns
-	// are read from, and the joined address the joined collection's columns are
+	// are read from, and the joined address the joined table's columns are
 	// read from. pairValues is the spread destination for the filter columns,
 	// swapped with ctx.values so both buffers keep their high-water capacity.
 	//
 	// These are the buffers a fan-out join scales its output through, and they
 	// are retained for exactly that reason: a fan-out produces more rows than
-	// the driving collection has, so anything allocated per pair would scale
-	// with the result rather than with the collection.
+	// the driving table has, so anything allocated per pair would scale
+	// with the result rather than with the table.
 	pairOuterScan []int
 	pairOuterRows []store.Location
 	pairInner     []store.Location
@@ -443,7 +443,7 @@ type evalScratch struct {
 // tape with [vibejson.RequiredIndexEntries] first. That count is a second
 // complete validation pass over the same bytes, and it runs once per row here.
 // The containment benchmark shows that exact pre-sizing costs more than the
-// build it sizes. Build-and-retry is the shape store.Collection.validateDocument
+// build it sizes. Build-and-retry is the shape store.Table.validateDocument
 // and store.Segment.buildDoc already use, for exactly this reason; measured
 // results live in docs/performance.md.
 //
@@ -463,7 +463,7 @@ func (s *evalScratch) containsTape(src []byte) (vibejson.Index, error) {
 // seam its growth test drives with a width too small for any real haystack.
 //
 // seed is deliberately an underestimate of a dense document rather than a
-// bound on one: it is the same len/8+8 store.Collection.validateDocument
+// bound on one: it is the same len/8+8 store.Table.validateDocument
 // opens with, and it is what keeps the retained buffer near the widest
 // haystack actually seen instead of near the widest one imaginable. A tape
 // sized to the theoretical maximum would be five times the true width on
@@ -783,8 +783,8 @@ func (p *plan) filterSegmentRows(ctx *execCtx, w *Workspace, candidates, sourceR
 
 // runSnapshotInto executes p over one heap snapshot. catalog is the database
 // snapshot that snapshot was captured with, or the zero value when the source
-// named a single collection; it is what a join clause resolves its inner
-// collection out of, and a plan carrying one never reaches here without it.
+// named a single table; it is what a join clause resolves its inner
+// table out of, and a plan carrying one never reaches here without it.
 func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCatalog) error {
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
@@ -815,9 +815,9 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCat
 	// the ON operator before LIMIT can discard its rows.
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
 		for i := range p.joins {
-			if _, ok := catalog.Collection(p.joins[i].collection); !ok {
+			if _, ok := catalog.Table(p.joins[i].collection); !ok {
 				return fmt.Errorf(
-					"query: join: collection %q is not in the database snapshot",
+					"query: join: table %q is not in the database snapshot",
 					p.joins[i].collection,
 				)
 			}
@@ -897,7 +897,7 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 		return err
 	}
 	if p.fanOutJoin < 0 && len(p.marks) == 0 {
-		// The direct-answer lanes count and reduce the driving collection's
+		// The direct-answer lanes count and reduce the driving table's
 		// rows. A fan-out plan's row count is its pairs, which those lanes have
 		// no way to reach, so they decline rather than answer confidently about
 		// the wrong cardinality.
@@ -1486,7 +1486,7 @@ func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols
 		// error and an absent member is simply absent. Routing every
 		// extraction of a single field through one primitive is what keeps a
 		// query's result — and whether it reports an error at all —
-		// independent of how much of the collection the planner chose to
+		// independent of how much of the table the planner chose to
 		// read, which block pruning and late materialization now both vary.
 		case cp.single && gather:
 			raws = snapshot.AppendFieldRows(w.raws[c][:0], rows, cp.name, &ctx.cache)
@@ -1659,7 +1659,7 @@ func (ctx *execCtx) extractSnapshotNums(p *plan, snapshot store.Snapshot, rows [
 }
 
 // extractSnapshotNumCols is extractSnapshotNums restricted to a column list, so
-// a fan-out clause can fill its own numeric columns from its own collection
+// a fan-out clause can fill its own numeric columns from its own table
 // through the same routine the driving side uses.
 func (ctx *execCtx) extractSnapshotNumCols(p *plan, snapshot store.Snapshot, cols []int, rows []store.Location, gather bool, w *Workspace) error {
 	ctx.nums = resize(ctx.nums, len(p.numPaths))
@@ -2222,7 +2222,7 @@ func growCap(old, need int) int {
 // than by driving row. That second half is the point: once the columns are
 // expanded, projection, ordering, grouping, aggregation, and result
 // materialization index them by row exactly as they always have, and none of
-// them has to know that two of the columns came from a different collection.
+// them has to know that two of the columns came from a different table.
 //
 // The order is defined and structural: driving ordinal ascending, and within
 // one driving row, joined-row address ascending. The first half is the
@@ -2340,7 +2340,7 @@ func (p *plan) pairLimit() int {
 }
 
 // locateSelected resolves the selection's scan ordinals to stable addresses in
-// the driving collection, which is what a gather at pair granularity needs.
+// the driving table, which is what a gather at pair granularity needs.
 func (ctx *execCtx) locateSelected(
 	snapshot store.Snapshot,
 	selected []int,
@@ -2380,12 +2380,12 @@ func (ctx *execCtx) locateSelected(
 
 // materializeFanOut is materializeSnapshot for a plan whose join produces pairs.
 //
-// Every column ends up indexed by pair. The driving collection's output columns
+// Every column ends up indexed by pair. The driving table's output columns
 // and its numeric columns are gathered directly at the pairs' driving
 // addresses, which repeat — a gather already accepts repeats, so fan-out needs
-// nothing new from the storage layer. The joined collection's columns are
+// nothing new from the storage layer. The joined table's columns are
 // gathered at the pairs' joined addresses through the same routine, against its
-// own snapshot. The driving collection's filter columns already exist at scan
+// own snapshot. The driving table's filter columns already exist at scan
 // granularity and are spread onto the pair positions instead of re-read.
 func (ctx *execCtx) materializeFanOut(p *plan, snapshot store.Snapshot, catalog heapCatalog, selected []int, compact bool, w *Workspace) ([]int, error) {
 	j := &p.joins[p.fanOutJoin]
@@ -2418,10 +2418,10 @@ func (ctx *execCtx) materializeFanOut(p *plan, snapshot store.Snapshot, catalog 
 	); err != nil {
 		return nil, err
 	}
-	joined, ok := catalog.Collection(j.collection)
+	joined, ok := catalog.Table(j.collection)
 	if !ok {
 		return nil, fmt.Errorf(
-			"query: join: collection %q is not in the database snapshot", j.collection)
+			"query: join: table %q is not in the database snapshot", j.collection)
 	}
 	if err := ctx.extractSnapshotValues(
 		p, joined, j.innerCols, w.pairInner, true, &w.lateText, w,
@@ -2467,7 +2467,7 @@ func (ctx *execCtx) nullExtendJoined(p *plan, j *planJoin, w *Workspace) {
 	}
 }
 
-// spreadOnto rewrites the driving collection's filter columns so that they are
+// spreadOnto rewrites the driving table's filter columns so that they are
 // indexed by pair, and renumbers the selection to the identity — the same
 // contract compactOnto has, for a permutation that repeats rather than one that
 // only ever moves a row down.

@@ -690,7 +690,7 @@ func newRF3FaultFixtureWithStorage(t testing.TB, maxRecords uint64, nodeLog bool
 			CreateTable: `CREATE TABLE controlplane (PRIMARY KEY (id))`, Identity: identity, Key: key,
 			WAL: walOptions, Bootstrap: rf3testfixture.InitialBootstrap([]uint64{1, 2, 3}), Authority: fixture.authority,
 			Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
-				TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
+				TxnLimits: durable.TxnLimits{MaxTables: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
 					ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}})

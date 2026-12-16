@@ -32,7 +32,7 @@ func (s SourceIdentity) valid() bool {
 // CapacitySet describes current, binary-child, and optional isolated-bucket
 // placements for one exact observation window. Source and WindowSequence must
 // match the sketch: capacity projected for another shard incarnation or
-// collection window is stale evidence and is refused before planning.
+// table window is stale evidence and is refused before planning.
 // Isolated is required before an IsolateBucket recommendation can be
 // actionable; a zero vector makes an observed hot bucket unsplittable.
 type CapacitySet struct {

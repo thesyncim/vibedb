@@ -107,7 +107,7 @@ func stringCompressionConsume(value []byte) byte {
 	return sink
 }
 
-func stringCompressionSource(tb testing.TB, keys []string, documents [][]byte) *store.Collection {
+func stringCompressionSource(tb testing.TB, keys []string, documents [][]byte) *store.Table {
 	tb.Helper()
 	builder, err := store.NewBuilder(store.Options{ChunkDocuments: 64})
 	if err != nil {
@@ -127,7 +127,7 @@ func stringCompressionSource(tb testing.TB, keys []string, documents [][]byte) *
 
 func stringCompressionOptions() Options {
 	return Options{
-		Collection:        store.Options{ChunkDocuments: 64},
+		Table:             store.Options{ChunkDocuments: 64},
 		ResidentBytes:     128 << 20,
 		Backend:           BackendPortable,
 		Durability:        DurabilityBufferedVisible,
@@ -157,7 +157,7 @@ func stringCompressionCreate(
 	return size
 }
 
-func stringCompressionOpen(tb testing.TB, path string) (*Collection, *os.File) {
+func stringCompressionOpen(tb testing.TB, path string) (*Table, *os.File) {
 	tb.Helper()
 	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -171,10 +171,10 @@ func stringCompressionOpen(tb testing.TB, path string) (*Collection, *os.File) {
 	return collection, file
 }
 
-func stringCompressionClose(tb testing.TB, collection *Collection, file *os.File) {
+func stringCompressionClose(tb testing.TB, collection *Table, file *os.File) {
 	tb.Helper()
 	if err := collection.Close(); err != nil {
-		tb.Errorf("close collection: %v", err)
+		tb.Errorf("close table: %v", err)
 	}
 	if err := file.Close(); err != nil {
 		tb.Errorf("close file: %v", err)
@@ -293,7 +293,7 @@ func BenchmarkStringCompressionBulkCheckpoint(b *testing.B) {
 }
 
 // BenchmarkStringCompressionGetRaw measures full-row reconstruction from a
-// reopened, resident collection. Setup and a complete warmup are untimed.
+// reopened, resident table. Setup and a complete warmup are untimed.
 func BenchmarkStringCompressionGetRaw(b *testing.B) {
 	for _, distinct := range stringCompressionBenchDistinct {
 		b.Run(fmt.Sprintf("distinct=%d", distinct), func(b *testing.B) {

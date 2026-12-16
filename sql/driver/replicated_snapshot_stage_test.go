@@ -33,10 +33,10 @@ func TestReplicatedSnapshotStageInstallsExactBaseAndRetriesActivation(t *testing
 	}
 	core := target.connector.db
 	core.mu.RLock()
-	members := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
-		{Name: "docs", Collection: core.tables["docs"].collection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
+	members := []durable.NamedTable{
+		{Name: replicatedstate.SystemTableName, Table: core.replicatedApplyTable},
+		{Name: "docs", Table: core.tables["docs"].collection},
+		{Name: replicatedstate.TransitionCaptureTableName, Table: core.replicatedCaptureTable},
 	}
 	group := core.checkpointGroup
 	core.mu.RUnlock()
@@ -172,28 +172,28 @@ func TestReplicatedSnapshotStageInstallsCompleteRelationBundle(t *testing.T) {
 		len(activation.ArtifactManifest.Relations) != 2 {
 		t.Fatalf("activation=%+v err=%v", activation, err)
 	}
-	activation.ArtifactManifest.Relations[1].Collection[0] ^= 0x20
+	activation.ArtifactManifest.Relations[1].Table[0] ^= 0x20
 	retried, err := stage.Activate(bootstrap)
 	if err != nil || retried.Apply != activation.Apply ||
-		!bytes.Equal(retried.ArtifactManifest.Relations[1].Collection, []byte("email_claims")) {
+		!bytes.Equal(retried.ArtifactManifest.Relations[1].Table, []byte("email_claims")) {
 		t.Fatalf("detached activation retry=%+v err=%v", retried, err)
 	}
 	activation = retried
 	core := target.connector.db
 	core.mu.RLock()
-	baseCollection := core.tables["docs"].collection
-	globalCollection := core.tables["email_claims"].collection
+	baseTable := core.tables["docs"].collection
+	globalTable := core.tables["email_claims"].collection
 	members, membersErr := replicatedApplyCheckpointMembers(targetIdentity, core)
 	group := core.checkpointGroup
 	core.mu.RUnlock()
 	if membersErr != nil || group == nil || !group.Owns(members) {
 		t.Fatalf("bundle checkpoint ownership members=%v group=%v", membersErr, group)
 	}
-	if value, found, readErr := baseCollection.AppendRaw(nil, baseKey); readErr != nil ||
+	if value, found, readErr := baseTable.AppendRaw(nil, baseKey); readErr != nil ||
 		!found || !bytes.Equal(value, document) {
 		t.Fatalf("activated base value=%q found=%v err=%v", value, found, readErr)
 	}
-	if value, found, readErr := globalCollection.AppendRaw(nil, globalKey); readErr != nil ||
+	if value, found, readErr := globalTable.AppendRaw(nil, globalKey); readErr != nil ||
 		!found || !bytes.Equal(value, locator) {
 		t.Fatalf("activated global value=%q found=%v err=%v", value, found, readErr)
 	}
@@ -235,7 +235,7 @@ func TestSnapshotArtifactCaptureCommitmentPrecedesBorrowedCallback(t *testing.T)
 	mutated := false
 	manifest, err := replicatedstate.VerifySnapshotArtifact(bytes.NewReader(artifact),
 		replicatedstate.SnapshotArtifactCallbacks{Row: func(
-			collection replicatedstate.SnapshotArtifactCollection, _, value []byte,
+			collection replicatedstate.SnapshotArtifactTable, _, value []byte,
 		) error {
 			if collection == replicatedstate.SnapshotArtifactCapture && len(value) != 0 {
 				value[0] ^= 1

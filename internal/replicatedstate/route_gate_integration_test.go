@@ -84,7 +84,7 @@ func TestRouteGateStaleMembershipSettlesWithoutCorruptingSession(t *testing.T) {
 				t.Fatalf("stale completion=%+v err=%v", completion, err)
 			}
 			reopened, err := Open(fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
+				UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options)
 			if err != nil {
 				t.Fatalf("reopen stale gate: %v", err)
 			}
@@ -174,7 +174,7 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	stageRoot := t.TempDir()
-	system := systemTargetOf(createTargetAt(t, stageRoot, "system", durable.Options{}).Collection)
+	system := systemTargetOf(createTargetAt(t, stageRoot, "system", durable.Options{}).Table)
 	user := createTargetAt(t, stageRoot, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {
@@ -197,7 +197,7 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 	}
 	var headRows, pinRows, resultRows int
 	if _, err = VerifySnapshotArtifact(bytes.NewReader(artifact.Bytes()), SnapshotArtifactCallbacks{
-		Row: func(collection SnapshotArtifactCollection, key, _ []byte) error {
+		Row: func(collection SnapshotArtifactTable, key, _ []byte) error {
 			if collection != SnapshotArtifactSystem || len(key) == 0 {
 				return nil
 			}
@@ -217,7 +217,7 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
-		UserCollection{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
+		UserTable{Name: "docs", Target: fixture.user}, fixture.log, fixture.machine.options,
 	)
 	if err != nil {
 		t.Fatalf("Open after route-gate apply: %v", err)
