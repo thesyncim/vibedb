@@ -9,17 +9,18 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// memoryRows keeps insertion order in a pointer-free directory. The hash
-// table holds one-based directory positions. Keys and values live together
-// in byte pages, so neither structure needs a string or slice per row.
+// memoryRows stores either typed columns or a pointer-free row directory.
+// Both representations preserve insertion order. The directory uses
+// one-based hash slots and stores keys beside values in byte pages.
 // The session is single-consumer. There are no concurrent readers to fence.
 type memoryRows struct {
+	columns    *memoryColumns
 	order      []memoryRow
 	slots      []int
 	pages      []memoryPage
 	seed       maphash.Seed
 	count      int
-	first      int64  // when slots is nil, row i has integer key first+i
+	first      int64  // starting key of the consecutive integer prefix
 	tail, free uint32 // one-based page numbers
 }
 
@@ -43,6 +44,10 @@ type memoryPage struct {
 // the transaction and its savepoints have been released.
 func (m *memoryRows) clone() memoryRows {
 	cp := *m
+	if m.columns != nil {
+		cp.columns = m.columns.clone()
+		return cp
+	}
 	cp.order = slices.Clone(m.order)
 	cp.slots = slices.Clone(m.slots)
 	cp.pages = slices.Clone(m.pages)
@@ -69,6 +74,10 @@ func (m *memoryRows) value(r memoryRow) []byte {
 }
 
 func (m *memoryRows) all(yield func(string, []byte) bool) {
+	if m.columns != nil {
+		m.columns.all(m.first, m.count, yield)
+		return
+	}
 	for _, r := range m.order {
 		if r.page != 0 && !yield(m.key(r), m.value(r)) {
 			return
@@ -79,6 +88,9 @@ func (m *memoryRows) all(yield func(string, []byte) bool) {
 // Probe the whole key even when hashes collide. All normal probes stop at
 // an empty slot. Deletion closes the gap without leaving hash tombstones.
 func (m *memoryRows) probe(key string) (int, int) {
+	if m.columns != nil {
+		m.unpack()
+	}
 	if len(m.slots) == 0 {
 		if m.count != 0 {
 			if n, ok := orderedkey.SmallInteger(key); ok && uint64(n-m.first) < uint64(len(m.order)) {
@@ -109,11 +121,41 @@ func (m *memoryRows) probe(key string) (int, int) {
 }
 
 func (m *memoryRows) get(key string) []byte {
+	_, doc := m.readKey(key, nil)
+	return doc
+}
+
+// A foreign key check or graph probe only needs membership. Avoid an
+// implicit document conversion when a parent uses typed columns.
+func (m *memoryRows) contains(key string) bool {
+	if m.columns != nil {
+		id, ok := orderedkey.SmallInteger(key)
+		return ok && m.columnRow(id) >= 0
+	}
+	_, row := m.probe(key)
+	return row >= 0
+}
+
+// Synchronous readers can supply a reusable buffer. Without it, synthesized
+// documents have the same stable lifetime as a row in a byte page.
+func (m *memoryRows) readKey(key string, scratch *[]byte) (int, []byte) {
+	if m.columns != nil {
+		n, ok := orderedkey.SmallInteger(key)
+		row := m.columnRow(n)
+		if !ok || row < 0 {
+			return -1, nil
+		}
+		if scratch == nil {
+			return row, m.columns.appendDocument(nil, row, m.first)
+		}
+		*scratch = m.columns.appendDocument((*scratch)[:0], row, m.first)
+		return row, *scratch
+	}
 	_, i := m.probe(key)
 	if i < 0 {
-		return nil
+		return -1, nil
 	}
-	return m.value(m.order[i])
+	return i, m.value(m.order[i])
 }
 
 func (m *memoryRows) index(i int, key string) {
@@ -210,6 +252,9 @@ func (m *memoryRows) retire(r memoryRow) {
 // insert is only used after ruling out a duplicate. Return the table's
 // owned key for foreign keys and RETURNING instead of the caller's scratch.
 func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
+	if m.columns != nil {
+		m.unpack()
+	}
 	// Consecutive integer keys need neither a per-row index nor a hash
 	// probe. A gap, mixed type or reinsert switches once to ordinary lookup.
 	if len(m.slots) == 0 {

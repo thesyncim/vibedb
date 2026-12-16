@@ -1,0 +1,408 @@
+package driver
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+)
+
+// These are admission thresholds for an encoding, never SQL limits.
+const maxColumnTextBytes = 256
+
+func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *memoryColumns {
+	schema := t.meta.Schema
+	if schema == nil || len(schema.Fields) != len(order) || len(order) == 0 || len(order) > 64 ||
+		store.SchemaType(schema.Root) != store.SchemaObject {
+		return nil
+	}
+	d := &memoryColumns{schema: schema, fields: make([]memoryField, len(order)), primary: -1}
+	maxDoc := 1
+	for i, j := range order {
+		path := insert.Columns[j]
+		if len(path.Segments) != 1 || path.Segments[0].IsIndex {
+			return nil
+		}
+		name := path.Segments[0].Key
+		if strings.ContainsAny(name, "~/") || i > 0 && d.fields[i-1].name == name {
+			return nil
+		}
+		var field *schemaFieldMeta
+		for k := range schema.Fields {
+			if schema.Fields[k].Path == "/"+name {
+				field = &schema.Fields[k]
+				break
+			}
+		}
+		if field == nil || field.Identity != "" || field.GeneratedExpr != "" || field.DefaultSQL != "" || field.SQLType != "" || field.ExactNumeric {
+			return nil
+		}
+		// Use the schema's name. The INSERT parser arena may be recycled.
+		f := &d.fields[i]
+		f.name = field.Path[1:]
+		sep := byte(',')
+		if i == 0 {
+			sep = '{'
+		}
+		f.prefix = append(appendJSONString([]byte{sep}, name), ':')
+		maxDoc += len(f.prefix)
+		switch store.SchemaType(field.Types) &^ store.SchemaNull {
+		case store.SchemaInteger:
+			maxDoc += 20
+			if field.Path == t.meta.PrimaryKey {
+				d.primary = i
+			}
+		case store.SchemaString:
+			maxDoc += 6*maxColumnTextBytes + 2
+			f.text = &memoryDictionary{codes: make(map[string]byte)}
+		default:
+			return nil
+		}
+	}
+	if d.primary < 0 || maxDoc > tempMutationLimits().MaxDocumentBytes {
+		return nil
+	}
+	return d
+}
+
+func columnInt(op *sqlast.Operand, args []any) (int64, bool) {
+	if op.Kind == sqlast.OperandNumber {
+		if op.Text == "-0" {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(op.Text, 10, 64)
+		return n, err == nil
+	}
+	if op.Kind != sqlast.OperandParam {
+		return 0, false
+	}
+	switch x := args[op.Ordinal].(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case *int64:
+		if x != nil {
+			return *x, true
+		}
+	case *int:
+		if x != nil {
+			return int64(*x), true
+		}
+	}
+	return 0, false
+}
+
+func (f *memoryField) encode(op *sqlast.Operand, args []any) (uint64, bool) {
+	if f.text != nil {
+		if op.Kind == sqlast.OperandString {
+			return f.text.code(op.Text)
+		}
+		if op.Kind != sqlast.OperandParam {
+			return 0, false
+		}
+		var s string
+		switch x := args[op.Ordinal].(type) {
+		case string:
+			s = x
+		case *string:
+			if x == nil {
+				return 0, false
+			}
+			s = *x
+		default:
+			return 0, false
+		}
+		if !utf8.ValidString(s) {
+			return 0, false
+		}
+		return f.text.code(s)
+	}
+	n, ok := columnInt(op, args)
+	return uint64(n<<1) ^ uint64(n>>63), ok
+}
+
+func (t *tempTable) allowsColumnWrite() bool {
+	return !t.syntheticPK && len(t.primaries) <= 1 && t.materialization == nil &&
+		len(t.meta.Checks) == 0 && (len(t.meta.Indexes) == 0 || !tableHasUniqueIndexes(t.asTableWrapper())) &&
+		len(t.meta.ForeignKeys) == 0 && len(t.fks) == 0 && t.incoming == 0
+}
+
+// Only the uncommitted suffix is written. A binding that needs SQL coercion,
+// an out-of-order key or a full dictionary defers the entire statement to
+// the ordinary writer, including its constraint and error ordering.
+func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (bool, error) {
+	in := s.tree.Insert
+	m := &t.rows
+	if !t.allowsColumnWrite() || in.HasConflictAction() || in.Source != nil || in.Overriding != 0 || len(in.Rows) == 0 ||
+		len(in.Columns) == 0 || len(in.Rows[0].Exprs) != 0 || (m.count != 0 && m.columns == nil) {
+		return false, nil
+	}
+	order := s.mutation.InsertFlatFieldOrdinals()
+	if len(order) != len(in.Columns) {
+		return false, nil
+	}
+	d := m.columns
+	tc := s.conn.temps
+	if d == nil && tc.recycled != nil && tc.recycled.schema == t.meta.Schema {
+		d, tc.recycled = tc.recycled, nil
+	}
+	if d == nil {
+		d = newMemoryColumns(t, in, order)
+		if d == nil {
+			return false, nil
+		}
+	} else {
+		if len(order) != len(d.fields) || d.schema != t.meta.Schema {
+			return false, nil
+		}
+		for i, j := range order {
+			path := in.Columns[j]
+			if len(path.Segments) != 1 || path.Segments[0].IsIndex || path.Segments[0].Key != d.fields[i].name {
+				return false, nil
+			}
+		}
+	}
+	first := m.first
+	var marks [64]dictionaryMark
+	for i := range d.fields {
+		if dict := d.fields[i].text; dict != nil {
+			marks[i] = dictionaryMark{uint16(len(dict.values)), uint32(len(dict.raw))}
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed && m.columns != nil {
+			d.rewind(m.count, marks[:len(d.fields)])
+		}
+	}()
+	for i := range in.Rows {
+		if i != 0 && i%256 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return false, err
+			}
+		}
+		r := &in.Rows[i]
+		if len(r.Exprs) != 0 || len(r.Values) != len(order) {
+			return false, nil
+		}
+		id, ok := columnInt(&r.Values[order[d.primary]], args)
+		if !ok || id <= -1e18 || id >= 1e18 {
+			return false, nil
+		}
+		at := m.count + i
+		if at == 0 {
+			first = id
+		} else if !d.appendID(at, first, id) {
+			return false, nil
+		}
+		for j, slot := range order {
+			if j == d.primary {
+				continue
+			}
+			f := &d.fields[j]
+			v, ok := f.encode(&r.Values[slot], args)
+			if !ok {
+				return false, nil
+			}
+			f.set(at, v)
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return false, err
+	}
+	m.columns, m.first, m.count = d, first, m.count+len(in.Rows)
+	committed = true
+	return true, nil
+}
+
+type dictionaryMark struct {
+	values uint16
+	raw    uint32
+}
+
+func (d *memoryColumns) rewind(count int, marks []dictionaryMark) {
+	for i := range d.fields {
+		length := count
+		if i == d.primary {
+			length = max(0, count-d.gap)
+			if length == 0 {
+				d.gap = 0
+			}
+		}
+		pages := (length + columnPageRows - 1) / columnPageRows
+		f := &d.fields[i]
+		if len(f.pages) > pages {
+			clear(f.pages[pages:])
+			f.pages = f.pages[:pages]
+		}
+		if dict := f.text; dict != nil {
+			tail := dict.values[marks[i].values:]
+			for _, cell := range tail {
+				s, _ := cell.Text()
+				delete(dict.codes, s)
+			}
+			clear(tail)
+			dict.values = dict.values[:marks[i].values]
+			dict.raw = dict.raw[:marks[i].raw]
+		}
+	}
+}
+
+func (d *memoryColumns) index(name string) int {
+	for i := range d.fields {
+		if d.fields[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func columnPoint(where *sqlast.Expr, args []any) (int64, bool) {
+	if where == nil || where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq || where.Negated ||
+		where.Subquery != nil || where.RightPath != nil {
+		return 0, false
+	}
+	return columnInt(&where.Value, args)
+}
+
+// Accept only an exact primary-key equality, without a residual predicate,
+// ordering, limit, RETURNING, generated values or unique index checks.
+func (s *stmt) updateColumns(ctx context.Context, t *tempTable, args []any) (int64, bool, error) {
+	u := s.tree.Update
+	m := &t.rows
+	d := m.columns
+	if !t.allowsColumnWrite() || t.meta.Schema != d.schema || len(u.Assignments) != 1 || u.Limit != nil ||
+		len(u.OrderBy) != 0 || u.Returning != nil || s.mutation.HasUpdateExpressions() {
+		return 0, false, nil
+	}
+	a := &u.Assignments[0]
+	if a.Expr != nil {
+		return 0, false, nil
+	}
+	k := d.index(a.Column)
+	if k < 0 || k == d.primary {
+		return 0, false, nil
+	}
+	key, ok := columnPoint(u.Filter.Where, args)
+	if !ok {
+		return 0, false, nil
+	}
+	row := m.columnRow(key)
+	if row < 0 {
+		// Even a miss must validate the SET arguments through the normal
+		// binder, which may reject a malformed value independently of rows.
+		return 0, false, nil
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return 0, false, err
+	}
+	value, ok := d.fields[k].encode(&a.Value, args)
+	if !ok {
+		return 0, false, nil
+	}
+	d.fields[k].set(row, value)
+	return 1, true, nil
+}
+
+type columnProjection struct {
+	schema  *schemaMeta
+	slots   []int
+	cells   []query.Cell
+	result  query.Result
+	scratch []byte
+}
+
+func (s *stmt) prepareColumnProjection(t *tempTable) *columnProjection {
+	sel := s.tree.Select
+	if !plainTableRead(sel) || sel.With != nil || sel.Set != nil || sel.Extensions != nil || sel.LockMode != 0 ||
+		sel.Limit != nil || sel.Offset != nil || sel.Correlation != nil || len(sel.Columns) != len(s.query.Columns()) {
+		return nil
+	}
+	d := t.rows.columns
+	n := len(sel.Columns)
+	var slots [64]int
+	if n > len(slots) {
+		return nil
+	}
+	for i, c := range sel.Columns {
+		if len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex {
+			return nil
+		}
+		slot := d.index(c.Path.Segments[0].Key)
+		if slot < 0 {
+			return nil
+		}
+		slots[i] = slot
+	}
+	tc := s.conn.temps
+	p := tc.spareProjection
+	tc.spareProjection = nil
+	if p == nil || cap(p.slots) < n {
+		p = &columnProjection{slots: make([]int, n), cells: make([]query.Cell, n), scratch: make([]byte, 0, 20*n)}
+		p.result.Columns = make([]query.ResultColumn, n)
+	}
+	p.schema = t.meta.Schema
+	p.slots = p.slots[:n]
+	copy(p.slots, slots[:n])
+	p.result.Columns = p.result.Columns[:n]
+	for i, header := range s.query.Columns() {
+		p.result.Columns[i] = query.ResultColumn{Header: header, Cells: p.cells[i : i : i+1]}
+	}
+	return p
+}
+
+func (s *stmt) queryColumns(t *tempTable, args []any) (query.Cursor, bool, error) {
+	m := &t.rows
+	d := m.columns
+	opts := &s.conn.exec.Options
+	if d.schema != t.meta.Schema || opts.ResultBytes > 0 || opts.Cancel.Canceled() {
+		return query.Cursor{}, false, nil
+	}
+	id, ok := columnPoint(s.tree.Select.Where, args)
+	if !ok {
+		return query.Cursor{}, false, nil
+	}
+	p := s.projection
+	if p == nil || p.schema != t.meta.Schema {
+		p = s.prepareColumnProjection(t)
+		if p == nil {
+			return query.Cursor{}, false, nil
+		}
+		s.projection = p
+	}
+	row := m.columnRow(id)
+	n := 0
+	if row >= 0 {
+		n = 1
+	}
+	p.result.RowCount = n
+	scratch := p.scratch[:0]
+	for i, slot := range p.slots {
+		col := &p.result.Columns[i]
+		col.Cells = col.Cells[:n]
+		if n == 0 {
+			continue
+		}
+		f := &d.fields[slot]
+		if f.text != nil {
+			col.Cells[0] = f.text.values[f.code(row)]
+			continue
+		}
+		start := len(scratch)
+		scratch = strconv.AppendInt(scratch, d.integer(slot, row, m.first), 10)
+		cell, err := query.ParseJSONCell(scratch[start:len(scratch):len(scratch)])
+		if err != nil {
+			return query.Cursor{}, true, err
+		}
+		col.Cells[0] = cell
+	}
+	cursor, err := query.NewResultCursor(&p.result)
+	return cursor, true, err
+}

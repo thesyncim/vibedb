@@ -893,7 +893,7 @@ func openRuntimeSession(t *testing.T) (*Database, *Session) {
 	return database, session
 }
 
-func runtimePrepare(t *testing.T, session *Session, statement string) *Prepared {
+func runtimePrepare(t testing.TB, session *Session, statement string) *Prepared {
 	t.Helper()
 	prepared, err := session.Prepare(context.Background(), statement)
 	if err != nil {

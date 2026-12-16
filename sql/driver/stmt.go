@@ -38,6 +38,7 @@ type stmt struct {
 	hnswPlan           *hnswQueryPlan
 	sidecar            *stmtSidecarState
 	pointPredicate     *sqlast.Expr
+	projection         *columnProjection
 	pointPath          string
 	pointCandidate     bool
 	primaryRange       *primaryRangeProgram
@@ -282,6 +283,13 @@ func (s *stmt) Close() error {
 	s.hnswPlan = nil
 	s.sidecar = nil
 	s.pointPredicate = nil
+	if p := s.projection; p != nil && s.conn != nil && s.conn.temps != nil {
+		p.schema = nil
+		clear(p.cells)
+		clear(p.result.Columns)
+		s.conn.temps.spareProjection = p
+	}
+	s.projection = nil
 	s.pointPath = ""
 	s.pointCandidate = false
 	s.primaryRange = nil
