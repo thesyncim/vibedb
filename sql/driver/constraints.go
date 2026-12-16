@@ -105,6 +105,8 @@ type compiledGenEvalCache struct {
 }
 
 type compiledTableConstraints struct {
+	fkPaths  [][]vibejson.CompiledPointer
+	fkErr    error
 	defaults []compiledDefaultField
 	checks   []compiledCheckConstraint
 	genCache atomic.Pointer[compiledGenEvalCache]
@@ -126,6 +128,15 @@ func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
 
 func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 	cc := &compiledTableConstraints{}
+	if len(meta.ForeignKeys) != 0 {
+		cc.fkPaths = make([][]vibejson.CompiledPointer, len(meta.ForeignKeys))
+		for i := range meta.ForeignKeys {
+			cc.fkPaths[i], cc.fkErr = compileFKPointers(meta.ForeignKeys[i].Columns)
+			if cc.fkErr != nil {
+				break
+			}
+		}
+	}
 	if meta.Schema != nil && len(meta.Schema.Fields) > 0 {
 		for i := range meta.Schema.Fields {
 			f := meta.Schema.Fields[i]

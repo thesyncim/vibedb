@@ -62,6 +62,10 @@ func matchColumnSetPermutation(target, cols []string) ([]int, bool) {
 	if len(target) == 0 || len(target) != len(cols) {
 		return nil, false
 	}
+	// A nil permutation means the identity to tuple encoders and probes.
+	if len(target) == 1 {
+		return nil, target[0] == cols[0]
+	}
 	perm := make([]int, len(target))
 	for i, tCol := range target {
 		found := -1
@@ -579,6 +583,10 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 	if childTable == nil || childTable.meta == nil || len(childTable.meta.ForeignKeys) == 0 || len(seeds) == 0 {
 		return nil
 	}
+	compiled := childTable.meta.compiledConstraintsFor()
+	if compiled.fkErr != nil {
+		return compiled.fkErr
+	}
 	// Cache parent snapshots per parent table name for this statement.
 	snaps := make(map[string]*durable.Snapshot, len(childTable.meta.ForeignKeys))
 	defer func() {
@@ -623,13 +631,17 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 		if !ok {
 			return fmt.Errorf("%w: referenced table %q has no matching unique constraint for %q", ErrForeignKeyViolation, fk.RefTable, fk.Name)
 		}
-		childPtrs, err := compileFKPointers(fk.Columns)
-		if err != nil {
-			return err
-		}
-		parentSnap, err := getSnap(fk.RefTable)
-		if err != nil {
-			return err
+		childPtrs := compiled.fkPaths[fkIdx]
+		// A single PK probe runs under the same catalog write lock as
+		// publication. No separate snapshot or index workspace is needed.
+		direct := isPK && len(seeds) == 1
+		var parentSnap *durable.Snapshot
+		if !direct {
+			var err error
+			parentSnap, err = getSnap(fk.RefTable)
+			if err != nil {
+				return err
+			}
 		}
 		isSelf := fk.RefTable == childName
 		var selfUniqueTuples map[string]struct{}
@@ -686,10 +698,12 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 						continue
 					}
 				}
-				if parentSnap == nil {
-					return fkViolationError(childName, fk.Name, fk.RefTable)
+				var exists bool
+				if direct && parentTable.collection != nil {
+					exists, err = collectionContainsKeyForTable(parentTable, keyBytes)
+				} else if parentSnap != nil {
+					exists, err = snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
 				}
-				exists, err := snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
 				if err != nil {
 					return err
 				}

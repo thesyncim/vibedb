@@ -1,11 +1,11 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -22,7 +22,7 @@ type memoryFK struct {
 	heads, children map[string]int
 	pages           []*[linksPerPage]memoryLink
 	used, free      int
-	scratch         []byte
+	scratch, spare  []byte
 }
 
 // Grow by fixed pages. A high-degree insert never copies existing links.
@@ -33,8 +33,9 @@ func (f *memoryFK) slot(i int) *memoryLink {
 }
 
 type memoryLink struct {
-	parent, child string
-	prev, next    int
+	parent     []byte
+	child      string
+	prev, next int
 }
 
 func (f *memoryFK) reset() {
@@ -43,21 +44,30 @@ func (f *memoryFK) reset() {
 	f.pages = nil
 	f.used = 0
 	f.free = 0
-	f.scratch = nil
+	f.scratch, f.spare = nil, nil
 }
 
 func cloneMemoryFKs(src []memoryFK) []memoryFK {
 	out := slices.Clone(src)
 	for i := range out {
 		f := &out[i]
-		f.heads = maps.Clone(f.heads)
+		f.heads = make(map[string]int, len(src[i].heads))
 		f.children = maps.Clone(f.children)
 		f.pages = slices.Clone(f.pages)
 		for j, page := range f.pages {
 			f.pages[j] = new([linksPerPage]memoryLink)
 			*f.pages[j] = *page
 		}
-		f.scratch = nil
+		// Parent bytes are recycled when the last sibling moves. Give each
+		// savepoint independent keys, shared only within its own sibling lists.
+		for key, h := range src[i].heads {
+			parent := []byte(key)
+			f.heads[byteview.String(parent)] = h
+			for at := h; at != 0; at = f.slot(at).next {
+				f.slot(at).parent = parent
+			}
+		}
+		f.scratch, f.spare = nil, nil
 	}
 	return out
 }
@@ -71,9 +81,13 @@ func (f *memoryFK) unlink(child string) {
 	if s.prev != 0 {
 		f.slot(s.prev).next = s.next
 	} else if s.next == 0 {
-		delete(f.heads, s.parent)
+		delete(f.heads, byteview.String(s.parent))
+		// No map key, sibling, or snapshot still refers to these bytes.
+		if cap(s.parent) <= maxRetainedFlatInsertBuf {
+			f.spare = s.parent[:0]
+		}
 	} else {
-		f.heads[s.parent] = s.next
+		f.heads[byteview.String(s.parent)] = s.next
 	}
 	if s.next != 0 {
 		f.slot(s.next).prev = s.prev
@@ -83,19 +97,20 @@ func (f *memoryFK) unlink(child string) {
 	f.free = i
 }
 
-func (f *memoryFK) link(child, parent string) {
+func (f *memoryFK) link(child string, parent []byte) {
 	if i := f.children[child]; i != 0 {
-		if f.slot(i).parent == parent {
+		if bytes.Equal(f.slot(i).parent, parent) {
 			return
 		}
 		f.unlink(child)
 	}
-	if parent == "" {
+	if len(parent) == 0 {
 		return
 	}
-	h := f.heads[parent]
+	h := f.heads[string(parent)]
 	if h == 0 {
-		parent = strings.Clone(parent)
+		parent = append(f.spare, parent...)
+		f.spare = nil
 	} else {
 		parent = f.slot(h).parent
 	}
@@ -113,7 +128,7 @@ func (f *memoryFK) link(child, parent string) {
 	if h != 0 {
 		f.slot(h).prev = i
 	}
-	f.heads[parent] = i
+	f.heads[byteview.String(parent)] = i
 	f.children[child] = i
 }
 
@@ -204,7 +219,7 @@ func (tc *tempCatalog) checkDirectFKs(t *tempTable, doc []byte) error {
 func (t *tempTable) publishFKs(key string) {
 	for i := range t.fks {
 		f := &t.fks[i]
-		f.link(key, byteview.String(f.scratch))
+		f.link(key, f.scratch)
 		if cap(f.scratch) > maxRetainedFlatInsertBuf {
 			f.scratch = nil
 		}
