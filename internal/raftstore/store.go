@@ -1138,6 +1138,11 @@ func (store *Store) BeginIncarnation() (uint64, error) {
 		store.poisonNamespace(err, false)
 		return 0, persistenceError("prove WAL before incarnation", false, err)
 	}
+	if store.image.tornTailBytes > 0 {
+		if err := store.clearTornReady(); err != nil {
+			return 0, persistenceError("clear incomplete Ready", false, err)
+		}
+	}
 	next := store.current
 	next.generation++
 	next.activeSlot = 1 - store.current.activeSlot
@@ -1154,6 +1159,34 @@ func (store *Store) BeginIncarnation() (uint64, error) {
 		return 0, err
 	}
 	return store.current.currentIncarnation, nil
+}
+
+// A shorter replacement must not leave ciphertext that looks like a
+// successor. Clear the body before the prefix so another crash during repair
+// leaves either the original incomplete record or a clean tail. This path
+// runs under the writer lock only after replay ruled out an interior hole.
+func (store *Store) clearTornReady() error {
+	ops := store.options.ops
+	start := store.current.walEnd
+	zeros := make([]byte, min(store.image.tornTailBytes, 64<<10))
+	for pos := recordPrefixBytes; pos < store.image.tornTailBytes; {
+		n := min(len(zeros), store.image.tornTailBytes-pos)
+		if err := writeExactAt(ops, store.file, zeros[:n], start+int64(pos)); err != nil {
+			return err
+		}
+		pos += n
+	}
+	if err := ops.sync(store.file); err != nil {
+		return err
+	}
+	if err := writeExactAt(ops, store.file, zeros[:recordPrefixBytes], start); err != nil {
+		return err
+	}
+	if err := ops.sync(store.file); err != nil {
+		return err
+	}
+	store.image.tornTailBytes = 0
+	return nil
 }
 
 // CurrentIncarnation reports the last durably selected incarnation. Normal
