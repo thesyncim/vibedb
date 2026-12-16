@@ -179,8 +179,9 @@ type Snapshot struct {
 	once  sync.Once
 	// tinPin holds the one full-text build this snapshot exposed, from its
 	// first resolution until Close; tinClosed refuses a pin after Close.
-	tinPin    atomic.Pointer[tinSnapshotPin]
-	tinClosed atomic.Bool
+	tinPin       atomic.Pointer[tinSnapshotPin]
+	tinClosed    atomic.Bool
+	exclusiveTin *tinReadScratch
 	// overflowScanValue reassembles each out-of-line value a range or mask scan
 	// encounters into one reused buffer. A Snapshot is single-consumer, so the
 	// buffer needs no synchronization; keeping it on the Snapshot rather than a
@@ -325,6 +326,24 @@ func (c *Table) Snapshot() (*Snapshot, error) {
 	return snapshot, nil
 }
 
+// SnapshotIntoExclusive lends the first full-text handle from reusable storage.
+// The caller must finish every search and discard all TinBuild pointers before
+// Close or rebind. Use SnapshotInto when handles can escape or race with Close.
+func (c *Table) SnapshotIntoExclusive(dst *Snapshot) error {
+	if dst == nil {
+		return c.SnapshotInto(nil)
+	}
+	scratch := dst.exclusiveTin
+	if err := c.SnapshotInto(dst); err != nil {
+		return err
+	}
+	if scratch == nil && len(dst.indexDefinitions) > 0 && dst.indexDefinitions[len(dst.indexDefinitions)-1].Kind == store.IndexTin {
+		scratch = new(tinReadScratch)
+	}
+	dst.exclusiveTin = scratch
+	return nil
+}
+
 // SnapshotInto is Snapshot using caller-owned reusable snapshot storage. It
 // closes any generation currently bound to dst before acquiring the next one,
 // while retaining dst's scan reconstruction and routing buffers. A warmed
@@ -337,6 +356,7 @@ func (c *Table) SnapshotInto(dst *Snapshot) error {
 	if err := dst.Close(); err != nil {
 		return err
 	}
+	dst.exclusiveTin = nil
 	// Rebinding has move-like ownership semantics: the old generation is no
 	// longer retained even when the source table cannot provide a new
 	// generation. Check the source only after releasing dst's prior lease.
@@ -397,21 +417,9 @@ func (c *Table) pinSnapshot() (*Snapshot, error) {
 	return snapshot, nil
 }
 
-// snapshotIndexDefinitions returns the exact aliases plus the declared tin
-// definitions in canonical order. The caller must hold snapshotGate: the
-// online index path replaces both lists under it. Without tin the shared
-// exact slice is returned directly; with tin a fresh concatenation is
-// built so the exact prefix keeps its identity for exact-only readers.
+// snapshotIndexDefinitions borrows the immutable catalog under snapshotGate.
 func (c *Table) snapshotIndexDefinitions() []store.IndexDefinition {
-	if len(c.options.tinIndexes) == 0 {
-		return c.options.Indexes
-	}
-	out := make(
-		[]store.IndexDefinition,
-		0, len(c.options.Indexes)+len(c.options.tinIndexes),
-	)
-	out = append(out, c.options.Indexes...)
-	return append(out, c.options.tinIndexes...)
+	return c.options.snapshotDefinitions
 }
 
 func (c *Table) pinSnapshotInto(snapshot *Snapshot) error {
@@ -462,6 +470,10 @@ func (s *Snapshot) Close() error {
 	}
 	s.once.Do(func() {
 		s.releaseTinPin()
+		if x := s.exclusiveTin; x != nil {
+			x.handle = TinBuild{}
+			x.pin.build = nil
+		}
 		s.lease.Release()
 		s.collection = nil
 		s.state = nil

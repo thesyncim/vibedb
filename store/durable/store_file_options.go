@@ -966,9 +966,10 @@ type normalizedFileStoreOptions struct {
 	// consults this list. Snapshots advertise it so readers observe the
 	// published catalog exactly, and the online index path preserves it
 	// across re-normalization.
-	tinIndexes   []store.IndexDefinition
-	skipIndexes  []vibejson.CompiledPointer
-	indexNameIDs map[string]uint32
+	tinIndexes          []store.IndexDefinition
+	snapshotDefinitions []store.IndexDefinition
+	skipIndexes         []vibejson.CompiledPointer
+	indexNameIDs        map[string]uint32
 	// uniqueIndexIDs is the normalized OR of alias-local Unique policy onto
 	// physical path-vector identities. Keeping it beside the compiled catalog
 	// makes the overwhelmingly common non-unique Put path a constant-time nil
@@ -1307,7 +1308,10 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	if compileErr != nil {
 		return normalizedFileStoreOptions{}, compileErr
 	}
-	definitions := make([]store.IndexDefinition, len(canonical.Indexes))
+	// Publish one immutable catalog. Cap the two sub-slices so append
+	// cannot overwrite the adjacent definitions.
+	catalogDefs := make([]store.IndexDefinition, len(canonical.Indexes)+len(canonical.TinIndexes))
+	definitions := catalogDefs[:len(canonical.Indexes):len(canonical.Indexes)]
 	indexNameIDs := make(map[string]uint32, len(canonical.Indexes))
 	uniqueIndexIDs := make([]uint32, 0, len(compiled))
 	var uniqueIndexSeen [fileStoreMaxPhysicalIndexes]bool
@@ -1345,7 +1349,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	// Tin definitions persist in canonical catalog order beside the exact
 	// aliases. The 0x54,0x49,0x4e marker keeps their hash domain disjoint
 	// from exact aliases, schema, and skip paths.
-	tinDefinitions := make([]store.IndexDefinition, len(canonical.TinIndexes))
+	tinDefinitions := catalogDefs[len(definitions):]
 	for i, tin := range canonical.TinIndexes {
 		tinDefinitions[i] = store.IndexDefinition{
 			Name: tin.Name, Paths: []string{tin.Path}, Kind: store.IndexTin,
@@ -1720,6 +1724,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		pageCatalog:                            pageCatalog,
 		indexes:                                compiled,
 		tinIndexes:                             tinDefinitions,
+		snapshotDefinitions:                    catalogDefs,
 		indexNameIDs:                           indexNameIDs,
 		uniqueIndexIDs:                         uniqueIndexIDs,
 		skipIndexes:                            compiledSkipIndexes,

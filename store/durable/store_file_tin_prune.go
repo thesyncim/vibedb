@@ -267,6 +267,9 @@ func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 		return nil, ErrClosed
 	}
 	defer pin.release()
+	if x := s.exclusiveTin; x != nil && x.handle.pin == nil {
+		return pin.build.handleInto(name, pin, &x.handle)
+	}
 	return pin.build.handle(name, pin)
 }
 
@@ -274,18 +277,25 @@ func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 // layered view, the sidecar reader, or the heap index, in that order. The
 // caller holds pin.
 func (b *tinSnapshotBuild) handle(name string, pin *tinSnapshotPin) (*TinBuild, error) {
+	return b.handleInto(name, pin, new(TinBuild))
+}
+
+func (b *tinSnapshotBuild) handleInto(name string, pin *tinSnapshotPin, dst *TinBuild) (*TinBuild, error) {
 	// layers and readers are immutable after publication: no lock.
 	if l := b.layers[name]; l != nil {
-		return &TinBuild{layered: l, slots: b.slots, pin: pin}, nil
+		*dst = TinBuild{layered: l, slots: b.slots, pin: pin}
+		return dst, nil
 	}
 	if sr := b.readers[name]; sr != nil {
-		return &TinBuild{reader: sr, slots: b.slots, pin: pin}, nil
+		*dst = TinBuild{reader: sr, slots: b.slots, pin: pin}
+		return dst, nil
 	}
 	ix, err := b.ensureIndex(name)
 	if err != nil {
 		return nil, err
 	}
-	return &TinBuild{index: ix, slots: b.slots, pin: pin}, nil
+	*dst = TinBuild{index: ix, slots: b.slots, pin: pin}
+	return dst, nil
 }
 
 // PrimaryRouter exposes the snapshot's live primary router for probe-time

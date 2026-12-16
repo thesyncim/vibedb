@@ -1083,7 +1083,7 @@ func (s *stmt) queryRowsCandidates(
 
 func (c *conn) acquireQuerySnapshot(collection *durable.Table) (*durable.Snapshot, bool, error) {
 	if !c.querySnapInUse && c.rowset.snapshot != &c.querySnap {
-		if err := collection.SnapshotInto(&c.querySnap); err != nil {
+		if err := collection.SnapshotIntoExclusive(&c.querySnap); err != nil {
 			return nil, false, err
 		}
 		c.querySnapInUse = true
