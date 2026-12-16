@@ -170,7 +170,21 @@ func (r *Report) MarshalJSONBytes() ([]byte, error) {
 // VibeDB DSNs.
 func Run(ctx context.Context, cfg Config) (*Report, error) {
 	pgDialer := func(dctx context.Context) (*Client, error) {
-		return Dial(dctx, cfg.PostgresDSN)
+		// Replay uses deterministic table names. Keep setup and cleanup
+		// private, even when two runs use the same seed on the same server.
+		client, err := Dial(dctx, cfg.PostgresDSN)
+		if err != nil {
+			return nil, err
+		}
+		result, err := client.Exec(dctx, "SET search_path = pg_temp")
+		if err == nil && result.Err != nil {
+			err = result.Err
+		}
+		if err != nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("isolate PostgreSQL reference schema: %w", err)
+		}
+		return client, nil
 	}
 	vibeDialer := func(dctx context.Context) (*Client, error) {
 		return Dial(dctx, cfg.VibeDBDSN)
@@ -243,8 +257,8 @@ func runSession(
 	}
 	defer func() { _ = vibeClient.Close() }()
 
-	// Best-effort pre-cleanup and deferred post-cleanup so repeated runs on a
-	// persistent PostgreSQL instance never collide on table names.
+	// Clean up persistent VibeDB tables and any custom dialer fixtures.
+	// Run isolates the reference schema before issuing any DROP statements.
 	runCleanup := func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), cfg.QueryTimeout)
 		defer cancel()

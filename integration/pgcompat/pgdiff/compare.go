@@ -61,6 +61,8 @@ const (
 	MismatchNone           MismatchKind = ""
 	MismatchErrorAgreement MismatchKind = "error_agreement"
 	MismatchColumnCount    MismatchKind = "column_count"
+	MismatchCommandTag     MismatchKind = "command_tag"
+	MismatchTransaction    MismatchKind = "transaction_status"
 	MismatchRowCount       MismatchKind = "row_count"
 	MismatchRowOrder       MismatchKind = "row_order_or_value"
 	MismatchRowBag         MismatchKind = "row_bag"
@@ -376,8 +378,20 @@ func CompareResults(pgRes, vibeRes QueryResult, ordered bool) Comparison {
 			Reason: reason,
 		}
 	}
+	if pgRes.TxStatus != vibeRes.TxStatus {
+		return Comparison{Kind: MismatchTransaction, Reason: fmt.Sprintf(
+			"transaction status mismatch: PostgreSQL=%q, VibeDB=%q", pgRes.TxStatus, vibeRes.TxStatus)}
+	}
 	if pgErr && vibeErr {
+		if pgRes.Err.Code != vibeRes.Err.Code {
+			return Comparison{Kind: MismatchErrorAgreement, Reason: fmt.Sprintf(
+				"SQLSTATE mismatch: PostgreSQL=%s, VibeDB=%s", pgRes.Err.Code, vibeRes.Err.Code)}
+		}
 		return Comparison{Match: true}
+	}
+	if pgRes.CommandTag != vibeRes.CommandTag {
+		return Comparison{Kind: MismatchCommandTag, Reason: fmt.Sprintf(
+			"command tag mismatch: PostgreSQL=%q, VibeDB=%q", pgRes.CommandTag, vibeRes.CommandTag)}
 	}
 
 	if len(pgRes.Columns) != len(vibeRes.Columns) {

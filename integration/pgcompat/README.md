@@ -67,6 +67,13 @@ joins, aggregates, `GROUP BY`/`HAVING`, `DISTINCT`, `CASE`/`COALESCE`/`NULLIF`,
 scalar functions, set operations, and window functions) identically against
 both VibeDB and live PostgreSQL 18.6 over the PostgreSQL v3 wire protocol.
 
+The runner sets `search_path` to `pg_temp` on every PostgreSQL reference
+connection. Replaying a seed twice in parallel therefore creates independent
+tables. Use a disposable VibeDB database because the runner drops generated
+tables there. On success it checks command tags, including affected row
+counts. On errors it compares SQLSTATE. It also checks the transaction
+status after each statement.
+
 ```sh
 cd integration/pgcompat
 GOEXPERIMENT=simd go run ./cmd/vibedb-pgdiff \

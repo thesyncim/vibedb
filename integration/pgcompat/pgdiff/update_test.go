@@ -62,9 +62,6 @@ func TestLivePostgresUpdates(t *testing.T) {
 				if (ref.Err != nil) != wantError {
 					t.Fatalf("unexpected reference result for %s: %v", sql, ref.Err)
 				}
-				if ref.TxStatus != got.TxStatus || ref.CommandTag != got.CommandTag || (got.Err != nil) != wantError || (wantError && ref.Err.Code != got.Err.Code) {
-					t.Fatalf("%s\nPostgreSQL %q %c %v, VibeDB %q %c %v", sql, ref.CommandTag, ref.TxStatus, ref.Err, got.CommandTag, got.TxStatus, got.Err)
-				}
 				if diff := pgdiff.CompareResults(ref, got, strings.HasPrefix(sql, "SELECT")); !diff.Match {
 					t.Fatalf("%s: %s", sql, diff.Reason)
 				}
