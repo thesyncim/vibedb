@@ -27,7 +27,10 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 	if len(args) != want {
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires %d arguments", ErrScalarType, name, want)
 	}
-	g := r.graph
+	var g *GraphBinding
+	if r.extState != nil {
+		g = r.extState.graph
+	}
 	if g == nil || g.Reader == nil || g.Context == nil {
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
 	}
