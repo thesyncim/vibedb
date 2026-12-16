@@ -24,7 +24,12 @@ EOF
   setup)
     sudo apt-get update -qq
     sudo apt-get install -y --no-install-recommends acl qemu-system-x86 linux-image-virtual busybox-static cpio nftables zstd
-    sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+    # Loading bridge modules can retrigger udev after setup. Reapply the
+    # runner-only grant whenever the KVM device is recreated.
+    printf 'KERNEL=="kvm", RUN+="/usr/bin/setfacl -m u:%s:rw /dev/kvm"\n' "$(id -un)" | sudo tee /etc/udev/rules.d/99-rf3-kvm.rules
+    sudo udevadm control --reload-rules
+    sudo udevadm trigger --name-match=kvm
+    sudo udevadm settle
     sudo ip link add rf3br type bridge
     sudo ip addr add 192.0.2.1/24 dev rf3br
     sudo ip link set rf3br up
@@ -96,6 +101,8 @@ INIT
     (cd root && find . -print0 | cpio --null -o -H newc --quiet) >initrd
     truncate -s 4G disk
     mkfs.ext4 -q -F disk
+    sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+    test -w /dev/kvm
     exec qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 1536 -display none -no-reboot \
       -kernel "$base/kernel" -initrd initrd -append 'quiet panic=1 net.ifnames=0 console=ttyS1' \
       -serial stdio -serial file:guest.log -monitor none \
