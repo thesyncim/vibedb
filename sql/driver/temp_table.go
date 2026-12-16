@@ -2619,6 +2619,16 @@ func (c *conn) execInsertTemp(
 		if !plannedFK {
 			staged.rows.tail = tbl.rows.tail
 		}
+	} else if batch && tbl.rows.columns != nil {
+		// The first ordinary row insert builds a separate directory and
+		// leaves the column pages untouched. Restore the original layout on
+		// error, including when a duplicate appears at the end of the batch.
+		before := tbl.rows
+		defer func() {
+			if !published {
+				tbl.rows = before
+			}
+		}()
 	} else if batch {
 		before := tbl.rows.count
 		defer func() {

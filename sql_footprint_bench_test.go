@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/metrics"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,7 +19,7 @@ import (
 // File sizes include the catalog, journal and indexes after a clean close.
 func BenchmarkNativeSQLRows(b *testing.B) {
 	for _, mode := range []string{"memory", "file"} {
-		for _, index := range []string{"primary", "team"} {
+		for _, index := range []string{"primary", "team", "text"} {
 			for _, n := range []int{16384, 65536} {
 				b.Run(fmt.Sprintf("%s/%s/%d", mode, index, n), func(b *testing.B) {
 					ctx := b.Context()
@@ -39,7 +40,11 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 							}
 						}
 					}()
-					if _, err := db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, team TEXT NOT NULL)"); err != nil {
+					keyType := "INTEGER"
+					if index == "text" {
+						keyType = "TEXT"
+					}
+					if _, err := db.Exec(ctx, "CREATE TABLE scores (id "+keyType+" PRIMARY KEY, score INTEGER NOT NULL, team TEXT NOT NULL)"); err != nil {
 						b.Fatal(err)
 					}
 					if index == "team" {
@@ -47,9 +52,9 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 							b.Fatal(err)
 						}
 					}
-					emptyHeap, emptyScan := nativeRowHeap()
-					loadNativeRows(b, db, n)
-					liveHeap, liveScan := nativeRowHeap()
+					empty := nativeRowMemory()
+					loadNativeRows(b, db, n, index == "text")
+					live := nativeRowMemory()
 					var size int64
 					if dir != "" {
 						if err := db.Close(); err != nil {
@@ -87,6 +92,15 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 					if err := c.Close(); err != nil {
 						b.Fatal(err)
 					}
+					// Keep the caller's key fixture outside both the retained
+					// memory measurement and the timed point operations.
+					var keys []string
+					if index == "text" {
+						keys = make([]string, n+1)
+						for i := 1; i <= n; i++ {
+							keys[i] = "item-" + strconv.Itoa(i)
+						}
+					}
 					b.Run("read", func(b *testing.B) {
 						p, err := db.Prepare(ctx, "SELECT score FROM scores WHERE id=?")
 						if err != nil {
@@ -96,8 +110,15 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 						var id int64
 						var rows vibedb.Cursor
 						args := []any{&id}
+						var key string
+						if keys != nil {
+							args[0] = &key
+						}
 						read := func() {
 							id = (id+8190)%int64(n) + 1
+							if keys != nil {
+								key = keys[id]
+							}
 							if err := p.QueryInto(ctx, args, &rows); err != nil {
 								b.Fatal(err)
 							}
@@ -116,8 +137,11 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 						for b.Loop() {
 							read()
 						}
-						b.ReportMetric(float64(liveHeap-emptyHeap)/float64(n), "heap-B/row")
-						b.ReportMetric(float64(liveScan-emptyScan)/float64(n), "scan-B/row")
+						b.ReportMetric(float64(live.heap-empty.heap)/float64(n), "heap-B/row")
+						b.ReportMetric(float64(live.scan-empty.scan)/float64(n), "scan-B/row")
+						b.ReportMetric(float64(live.stacks), "stack-B")
+						b.ReportMetric(float64(live.stacks-empty.stacks), "stack-delta-B")
+						b.ReportMetric(float64(live.stackScan), "stack-scan-B")
 						if dir != "" {
 							b.ReportMetric(float64(size)/float64(n), "file-B/row")
 						}
@@ -130,8 +154,15 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 						defer p.Close()
 						var id, score int64
 						args := []any{&score, &id}
+						var key string
+						if keys != nil {
+							args[1] = &key
+						}
 						update := func() {
 							id = (id+8190)%int64(n) + 1
+							if keys != nil {
+								key = keys[id]
+							}
 							score = (score + 1) % 997
 							if r, err := p.Exec(ctx, args); err != nil || r.RowsAffected != 1 {
 								b.Fatalf("update %d: %v", r.RowsAffected, err)
@@ -153,15 +184,27 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 	}
 }
 
-func nativeRowHeap() (int64, int64) {
-	runtime.GC()
-	runtime.GC()
-	s := [...]metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/scan/heap:bytes"}}
-	metrics.Read(s[:])
-	return int64(s[0].Value.Uint64()), int64(s[1].Value.Uint64())
+type nativeMemorySample struct {
+	heap, scan, stacks, stackScan int64
 }
 
-func loadNativeRows(b *testing.B, db *vibedb.Session, n int) {
+func nativeRowMemory() nativeMemorySample {
+	runtime.GC()
+	runtime.GC()
+	s := [...]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/gc/scan/heap:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/gc/scan/stack:bytes"},
+	}
+	metrics.Read(s[:])
+	return nativeMemorySample{
+		heap: int64(s[0].Value.Uint64()), scan: int64(s[1].Value.Uint64()),
+		stacks: int64(s[2].Value.Uint64()), stackScan: int64(s[3].Value.Uint64()),
+	}
+}
+
+func loadNativeRows(b *testing.B, db *vibedb.Session, n int, text bool) {
 	b.Helper()
 	const batch = 64
 	ctx := b.Context()
@@ -175,7 +218,12 @@ func loadNativeRows(b *testing.B, db *vibedb.Session, n int) {
 	for start := 1; start <= n; start += batch {
 		for i := range batch {
 			id := start + i
-			args[3*i], args[3*i+1], args[3*i+2] = id, id%997, teams[id%4]
+			if text {
+				args[3*i] = "item-" + strconv.Itoa(id)
+			} else {
+				args[3*i] = id
+			}
+			args[3*i+1], args[3*i+2] = id%997, teams[id%4]
 		}
 		if r, err := stmt.Exec(ctx, args); err != nil || r.RowsAffected != batch {
 			b.Fatalf("load %d: %v", r.RowsAffected, err)

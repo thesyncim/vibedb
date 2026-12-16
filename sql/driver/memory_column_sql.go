@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // These are admission thresholds for an encoding, never SQL limits.
@@ -58,7 +59,12 @@ func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *
 			}
 		case store.SchemaString:
 			maxDoc += 6*maxColumnTextBytes + 2
-			f.text = &memoryDictionary{codes: make(map[string]byte)}
+			if field.Path == t.meta.PrimaryKey {
+				d.primary = i
+				d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
+			} else {
+				f.text = &memoryDictionary{codes: make(map[string]byte)}
+			}
 		default:
 			return nil
 		}
@@ -99,27 +105,36 @@ func columnInt(op *sqlast.Operand, args []any) (int64, bool) {
 	return 0, false
 }
 
+func columnText(op *sqlast.Operand, args []any) (string, bool) {
+	if op.Kind == sqlast.OperandString {
+		return op.Text, true
+	}
+	if op.Kind != sqlast.OperandParam {
+		return "", false
+	}
+	switch x := args[op.Ordinal].(type) {
+	case string:
+		return x, true
+	case *string:
+		if x != nil {
+			return *x, true
+		}
+	case []byte:
+		if x != nil {
+			return byteview.String(x), true
+		}
+	case *[]byte:
+		if x != nil && *x != nil {
+			return byteview.String(*x), true
+		}
+	}
+	return "", false
+}
+
 func (f *memoryField) encode(op *sqlast.Operand, args []any) (uint64, bool) {
 	if f.text != nil {
-		if op.Kind == sqlast.OperandString {
-			return f.text.code(op.Text)
-		}
-		if op.Kind != sqlast.OperandParam {
-			return 0, false
-		}
-		var s string
-		switch x := args[op.Ordinal].(type) {
-		case string:
-			s = x
-		case *string:
-			if x == nil {
-				return 0, false
-			}
-			s = *x
-		default:
-			return 0, false
-		}
-		if !utf8.ValidString(s) {
+		s, ok := columnText(op, args)
+		if !ok || !utf8.ValidString(s) {
 			return 0, false
 		}
 		return f.text.code(s)
@@ -169,6 +184,9 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 			}
 		}
 	}
+	if d.keys != nil && !d.keys.reserve(m.count+len(in.Rows)) {
+		return false, nil
+	}
 	first := m.first
 	var marks [64]dictionaryMark
 	for i := range d.fields {
@@ -192,15 +210,23 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 		if len(r.Exprs) != 0 || len(r.Values) != len(order) {
 			return false, nil
 		}
-		id, ok := columnInt(&r.Values[order[d.primary]], args)
-		if !ok || id <= -1e18 || id >= 1e18 {
-			return false, nil
-		}
+		key := &r.Values[order[d.primary]]
 		at := m.count + i
-		if at == 0 {
-			first = id
-		} else if !d.appendID(at, first, id) {
-			return false, nil
+		if d.keys != nil {
+			text, ok := columnText(key, args)
+			if !ok || !d.keys.insert(text) {
+				return false, nil
+			}
+		} else {
+			id, ok := columnInt(key, args)
+			if !ok || id <= -1e18 || id >= 1e18 {
+				return false, nil
+			}
+			if at == 0 {
+				first = id
+			} else if !d.appendID(at, first, id) {
+				return false, nil
+			}
 		}
 		for j, slot := range order {
 			if j == d.primary {
@@ -228,6 +254,9 @@ type dictionaryMark struct {
 }
 
 func (d *memoryColumns) rewind(count int, marks []dictionaryMark) {
+	if d.keys != nil {
+		d.keys.rewind(count)
+	}
 	for i := range d.fields {
 		length := count
 		if i == d.primary {
@@ -264,12 +293,20 @@ func (d *memoryColumns) index(name string) int {
 	return -1
 }
 
-func columnPoint(where *sqlast.Expr, args []any) (int64, bool) {
+func (m *memoryRows) columnPoint(where *sqlast.Expr, args []any) (int, bool) {
 	if where == nil || where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq || where.Negated ||
 		where.Subquery != nil || where.RightPath != nil {
 		return 0, false
 	}
-	return columnInt(&where.Value, args)
+	if k := m.columns.keys; k != nil {
+		key, ok := columnText(&where.Value, args)
+		if !ok || !utf8.ValidString(key) {
+			return 0, false
+		}
+		return k.lookup(key), true
+	}
+	id, ok := columnInt(&where.Value, args)
+	return m.columnRow(id), ok
 }
 
 // Accept only an exact primary-key equality, without a residual predicate,
@@ -290,11 +327,10 @@ func (s *stmt) updateColumns(ctx context.Context, t *tempTable, args []any) (int
 	if k < 0 || k == d.primary {
 		return 0, false, nil
 	}
-	key, ok := columnPoint(u.Filter.Where, args)
+	row, ok := m.columnPoint(u.Filter.Where, args)
 	if !ok {
 		return 0, false, nil
 	}
-	row := m.columnRow(key)
 	if row < 0 {
 		// Even a miss must validate the SET arguments through the normal
 		// binder, which may reject a malformed value independently of rows.
@@ -365,7 +401,7 @@ func (s *stmt) queryColumns(t *tempTable, args []any) (query.Cursor, bool, error
 	if d.schema != t.meta.Schema || opts.ResultBytes > 0 || opts.Cancel.Canceled() {
 		return query.Cursor{}, false, nil
 	}
-	id, ok := columnPoint(s.tree.Select.Where, args)
+	row, ok := m.columnPoint(s.tree.Select.Where, args)
 	if !ok {
 		return query.Cursor{}, false, nil
 	}
@@ -377,13 +413,13 @@ func (s *stmt) queryColumns(t *tempTable, args []any) (query.Cursor, bool, error
 		}
 		s.projection = p
 	}
-	row := m.columnRow(id)
 	n := 0
 	if row >= 0 {
 		n = 1
 	}
 	p.result.RowCount = n
 	scratch := p.scratch[:0]
+	var textKey query.Cell
 	for i, slot := range p.slots {
 		col := &p.result.Columns[i]
 		col.Cells = col.Cells[:n]
@@ -395,14 +431,22 @@ func (s *stmt) queryColumns(t *tempTable, args []any) (query.Cursor, bool, error
 			col.Cells[0] = f.text.values[f.code(row)]
 			continue
 		}
-		start := len(scratch)
-		scratch = strconv.AppendInt(scratch, d.integer(slot, row, m.first), 10)
-		cell, err := query.ParseJSONCell(scratch[start:len(scratch):len(scratch)])
-		if err != nil {
-			return query.Cursor{}, true, err
+		if slot == d.primary && d.keys != nil {
+			if textKey.Kind() != query.TypeString {
+				start := len(scratch)
+				scratch = d.keys.appendKey(scratch, row)
+				var err error
+				scratch, textKey, err = query.AppendTextCell(scratch, byteview.String(scratch[start:]))
+				if err != nil {
+					return query.Cursor{}, true, err
+				}
+			}
+			col.Cells[0] = textKey
+			continue
 		}
-		col.Cells[0] = cell
+		scratch, col.Cells[0] = query.AppendInt64Cell(scratch, d.integer(slot, row, m.first))
 	}
+	p.scratch = scratch[:0]
 	cursor, err := query.NewResultCursor(&p.result)
 	return cursor, true, err
 }

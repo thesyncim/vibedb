@@ -19,6 +19,7 @@ import (
 // keys only the suffix after the first gap stores offsets.
 type memoryColumns struct {
 	schema  *schemaMeta
+	keys    *memoryTextKeys
 	fields  []memoryField // sorted in the same order as the flat insert encoder
 	primary int
 	gap     int // first nonconsecutive key, zero if all keys are implicit
@@ -54,6 +55,18 @@ const maxRecycledColumnBytes = 256 << 10
 
 func (d *memoryColumns) resetForReuse() bool {
 	left := maxRecycledColumnBytes
+	if keys := d.keys; keys != nil {
+		if keys.sharedSlabs {
+			return false
+		}
+		left -= 4*cap(keys.slots) + 24*cap(keys.slabs)
+		for _, p := range keys.slabs {
+			left -= cap(p)
+			if left < 0 {
+				return false
+			}
+		}
+	}
 	for i := range d.fields {
 		f := &d.fields[i]
 		left -= cap(f.prefix) + len(f.name) + cap(f.pages)*32
@@ -72,6 +85,10 @@ func (d *memoryColumns) resetForReuse() bool {
 		return false
 	}
 	d.gap = 0
+	if keys := d.keys; keys != nil {
+		clear(keys.slots)
+		keys.count = 0
+	}
 	for i := range d.fields {
 		if t := d.fields[i].text; t != nil {
 			clear(t.codes)
@@ -105,6 +122,9 @@ func (d *memoryDictionary) code(s string) (uint64, bool) {
 
 func (d *memoryColumns) clone() *memoryColumns {
 	cp := &memoryColumns{schema: d.schema, fields: slices.Clone(d.fields), primary: d.primary, gap: d.gap}
+	if d.keys != nil {
+		cp.keys = d.keys.clone()
+	}
 	for i := range cp.fields {
 		f := &cp.fields[i]
 		for j := range f.pages {
@@ -260,7 +280,9 @@ func (d *memoryColumns) appendDocument(dst []byte, row int, first int64) []byte 
 	for i := range d.fields {
 		f := &d.fields[i]
 		dst = append(dst, f.prefix...)
-		if f.text != nil {
+		if i == d.primary && d.keys != nil {
+			dst = d.keys.appendJSON(dst, row)
+		} else if f.text != nil {
 			dst = append(dst, f.text.values[f.code(row)].Payload()...)
 		} else {
 			dst = strconv.AppendInt(dst, d.integer(i, row, first), 10)
@@ -302,9 +324,14 @@ func (m *memoryRows) replaceInteger(row int, name string, old, doc []byte) bool 
 	return true
 }
 
-func denseKey(dst []byte, id int64) []byte {
+func (d *memoryColumns) orderedKey(dst []byte, row int, first int64) []byte {
+	if d.keys != nil {
+		var raw [maxPageKeyBytes]byte
+		dst, _ = orderedkey.AppendString(dst, d.keys.appendKey(raw[:0], row), orderedkey.Ascending)
+		return dst
+	}
 	var buf [20]byte
-	dst, _ = orderedkey.AppendNumber(dst, strconv.AppendInt(buf[:0], id, 10), orderedkey.Ascending)
+	dst, _ = orderedkey.AppendNumber(dst, strconv.AppendInt(buf[:0], d.id(row, first), 10), orderedkey.Ascending)
 	return dst
 }
 
@@ -317,7 +344,7 @@ func (d *memoryColumns) all(first int64, count int, yield func(string, []byte) b
 			data = make([]byte, 0, memoryPageBytes)
 		}
 		start := len(data)
-		data = denseKey(data, d.id(i, first))
+		data = d.orderedKey(data, i, first)
 		middle := len(data)
 		data = d.appendDocument(data, i, first)
 		if !yield(byteview.String(data[start:middle]), data[middle:len(data):len(data)]) {
@@ -331,7 +358,7 @@ func (d *memoryColumns) all(first int64, count int, yield func(string, []byte) b
 func (m *memoryRows) unpack() {
 	var out memoryRows
 	out.order = make([]memoryRow, 0, m.count)
-	if m.columns.gap > 0 {
+	if m.columns.gap > 0 || m.columns.keys != nil {
 		size := 8
 		for size*3/4 < m.count {
 			size *= 2
@@ -340,7 +367,7 @@ func (m *memoryRows) unpack() {
 	}
 	var key, doc []byte
 	for i := 0; i < m.count; i++ {
-		key = denseKey(key[:0], m.columns.id(i, m.first))
+		key = m.columns.orderedKey(key[:0], i, m.first)
 		doc = m.columns.appendDocument(doc[:0], i, m.first)
 		out.insert(byteview.String(key), doc)
 	}

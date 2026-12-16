@@ -1,10 +1,31 @@
 package query
 
 import (
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibejson"
 )
+
+func TestAppendTypedCells(t *testing.T) {
+	buf := make([]byte, 0, 512)
+	for _, n := range []int64{0, -1, math.MaxInt64, math.MinInt64} {
+		dst, c := AppendInt64Cell(append(buf, '!'), n)
+		if got, ok := c.Int64(); !ok || got != n || string(c.Payload()) != strconv.FormatInt(n, 10) || &c.Payload()[0] != &dst[1] {
+			t.Fatal(n, c)
+		}
+	}
+	for _, text := range []string{"", "naïve", "<>&\n\x00😀"} {
+		dst, c, err := AppendTextCell(append(buf, '!'), text)
+		if got, ok := c.Text(); err != nil || !ok || got != text || string(c.Payload()) != string(vibejson.AppendStringHTML(nil, text)) || &c.Payload()[0] != &dst[1] {
+			t.Fatal(text, c, err)
+		}
+	}
+	if dst, _, err := AppendTextCell(buf, "\xff"); err == nil || len(dst) != 0 {
+		t.Fatal("invalid text accepted")
+	}
+}
 
 func TestMaterializedWholeDocumentBorrowsPayloadWithoutAllocations(t *testing.T) {
 	raw := []byte(`{"id":"example","name":"Alex","team":"Engineering","score":92,"active":true}`)

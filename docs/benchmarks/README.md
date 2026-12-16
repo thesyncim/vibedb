@@ -15,7 +15,7 @@ Measure retained memory and bulk insert costs separately from point lookups.
 
 ```sh
 GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkMemoryBatchInsert$' -benchmem -cpu=1 -benchtime=1x -count=3 .
-GOEXPERIMENT=simd go test ./sql/driver -run '^$' -bench '^BenchmarkMemoryColumnSweep$' -benchmem -cpu=1 -benchtime=10x -count=3
+GOEXPERIMENT=simd go test ./sql/driver -run '^$' -bench '^BenchmarkMemory(Column|TextKey)Sweep$' -benchmem -cpu=1 -benchtime=10x -count=3
 ```
 
 Each operation loads 16,384 rows in batches of 64. The three key shapes
@@ -32,10 +32,16 @@ Each read checks both the integer and the text value. The benchmark uses
 prepared statements, a reusable cursor and four short labels. Each operation
 covers the entire cycle so an occasional allocation stays visible.
 
-The in-memory engine can store increasing integer keys, integer fields and
-short repeated text in typed pages. It keeps consecutive keys implicit and
-stores offsets after a gap. New pages, wider integers, new dictionary entries
-and writes to snapshot-shared pages can allocate. Out-of-order inserts,
+`MemoryTextKeySweep` uses 4,096 shuffled text keys containing Unicode and
+escaped characters. It truncates the table, inserts each row, updates it and
+reads the key and value back through prepared statements.
+
+The in-memory engine can store increasing integer keys, text keys, integer
+fields and short repeated text in typed pages. It keeps consecutive integer
+keys implicit and stores offsets after a gap. Text keys share prefixes within
+each page and use a hash index with no pointers per key. New pages, wider
+integers, index growth, new dictionary entries and writes to snapshot-shared
+pages can allocate. Out-of-order integer inserts,
 a full text dictionary and general mutations can convert a table to ordinary
 rows. That conversion costs time and memory proportional to table size.
 An explicit `TRUNCATE` outside a transaction can reuse one set of private
@@ -77,14 +83,20 @@ detector to check the warm allocation guarantees independently of timing.
 GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkNativeSQLRows$' -cpu=1 -count=1 -benchmem -benchtime=250ms .
 ```
 
-The benchmark loads 16,384 and 65,536 integer keys, scores and four repeating
-team names, with and without a secondary index on the team. Prepared point
-reads and score updates rotate through keys. File runs reopen before timing.
+The benchmark loads 16,384 and 65,536 rows with scores and four repeating
+team names. The `primary` and `team` cases use integer keys. The latter adds
+a secondary index on the team. The `text` case uses keys such as `item-123`.
+Prepared point reads and score updates rotate through keys. The benchmark
+builds the lookup keys after measuring storage and before timing the reads.
+File runs reopen before timing.
 Each update commits separately.
 
 Run in isolation. `heap-B/row` and `scan-B/row` measure changes in live Go heap
 and scannable heap after GC between the empty schema and the loaded table.
 They exclude the empty session's fixed cost and memory outside the Go heap.
+`stack-B` measures Go stack space reserved across the process. `stack-delta-B`
+measures its change from the empty table. `stack-scan-B` is the runtime's
+estimate of stack bytes scanned at the last GC. All three are process totals.
 `file-B/row` sums file lengths after a clean close, including indexes, catalog
 and journal. Repeated values compress well. Test your own data before sizing
 a deployment. `mallocs/update` shows fractional allocations that `allocs/op`
