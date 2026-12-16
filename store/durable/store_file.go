@@ -515,6 +515,10 @@ type Collection struct {
 	// fence is released. Production leaves it nil.
 	holePunchCandidateFenced func()
 
+	// foldParentScratch collects parent-page offsets when fold placement
+	// admission counts the distinct parents of a window near its limit.
+	foldParentScratch []uint64
+
 	retireScratch []storeio.FreeExtent
 	// retireRefScratch mirrors exact PageRefs opportunistically for cache
 	// cleanup. retireScratch remains the authoritative durable/reclaimer list
@@ -775,6 +779,9 @@ type Collection struct {
 	batchPrimaryOverflowPages   int
 	batchPrimaryOverflowDirty   uint64
 	batchPrimaryFileEnd         uint64
+	// batchPrimaryOverflowQuanta counts the batch's overflow pages that are
+	// one allocation quantum long, for fold placement admission.
+	batchPrimaryOverflowQuanta int
 }
 
 // Stats is a point-in-time resource and I/O accounting snapshot.

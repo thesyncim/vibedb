@@ -285,6 +285,24 @@ type PageCache struct {
 	// each extent's durability fence.
 	dirtyBytes         uint64
 	dirtyReservedBytes uint64
+	// dirtyZoneSlots counts, for each max-page-sized zone, the allocation
+	// quanta held by dirty extents, and dirtyFreeZones counts the whole zones
+	// (the first fullZones) at zero. An extent never crosses a zone, so each
+	// one charges exactly one counter. chargeDirtyLocked and
+	// dischargeDirtyLocked move these together with dirtyReservedBytes, so the
+	// byte answer (DirtyCapacityAvailable) and the placement answer
+	// (DirtyPlacement) always describe the same dirty set.
+	dirtyZoneSlots []uint16
+	dirtyFreeZones int
+	fullZones      int
+	// dirtyOpenZones has one bit per zone a single-quantum dirty extent can
+	// join without taking a zone free of dirty frames (see
+	// reserveOpenSlotLocked).
+	dirtyOpenZones []uint64
+	// unfencedExtents counts dirty extents at UnfencedDirtyGeneration, and
+	// unfencedValuePages the single-quantum PageOverflow ones among them.
+	unfencedExtents    int
+	unfencedValuePages int
 	// dirtyFrames contains only frames that transitioned from clean to dirty.
 	// It lets durability and abort fences visit outstanding writes rather than
 	// scan the complete resident arena on every small mutation.
@@ -342,6 +360,8 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: allocate Store page cache: %w", err)
 	}
+	zoneSlots := normalized.MaxPageSize / normalized.PageSize
+	fullZones := slotCount / zoneSlots
 	c := &PageCache{
 		file:           file,
 		options:        normalized,
@@ -349,6 +369,10 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 		arena:          arena,
 		frames:         make([]pageCacheFrame, slotCount),
 		dirtyFrames:    make([]pageCacheDirtyFrame, 0, slotCount),
+		dirtyZoneSlots: make([]uint16, (slotCount+zoneSlots-1)/zoneSlots),
+		dirtyFreeZones: fullZones,
+		fullZones:      fullZones,
+		dirtyOpenZones: make([]uint64, ((slotCount+zoneSlots-1)/zoneSlots+63)/64),
 		maxActiveSlots: slotCount,
 		blocks:         newPageCacheBlocks(slotCount, normalized.MaxPageSize/normalized.PageSize),
 		evictionScratch: make(
@@ -362,6 +386,7 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 		tableSize <<= 1
 	}
 	c.table = make([]atomic.Uint32, tableSize)
+	c.resetOpenZonesLocked()
 	c.cond = sync.NewCond(&c.mu)
 	if err := c.startPrefetchWorkers(); err != nil {
 		_ = releaseArena(arena)
@@ -591,7 +616,12 @@ func (c *PageCache) reserveDirtyFrame(
 			continue
 		}
 		var ok bool
-		index, ok = c.reserveLocked(reservedSpan)
+		if reservedSpan == 1 {
+			index, ok = c.reserveOpenSlotLocked()
+		}
+		if !ok {
+			index, ok = c.reserveLocked(reservedSpan)
+		}
 		if ok {
 			break
 		}
@@ -610,8 +640,7 @@ func (c *PageCache) reserveDirtyFrame(
 	frame.dirty = dirtyGeneration
 	frame.flags.Or(pageCacheFrameWritePinned)
 	c.dirtyBytes += uint64(frame.key.length)
-	c.dirtyReservedBytes +=
-		uint64(frame.reservationSpan) * uint64(c.options.PageSize)
+	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
 	c.recordDirtyFrameLocked(index, dirtyGeneration)
 	page := c.extentBytes(index, ref.Length)
 	frame.lock.Unlock()
@@ -627,7 +656,7 @@ func (c *PageCache) reserveDirtyFrame(
 // MaxPageSize zone: scattered free quanta do not add up to a span.
 func (c *PageCache) dirtyReservationRefusal(length uint32, generation uint64) error {
 	quantum := uint64(c.options.PageSize)
-	var own, unfenced, leased, free uint64
+	var own, awaiting, buffered, leased, free uint64
 	c.mu.Lock()
 	for index := range c.frames {
 		frame := &c.frames[index]
@@ -640,7 +669,10 @@ func (c *PageCache) dirtyReservationRefusal(length uint32, generation uint64) er
 			case frame.dirty == generation:
 				own += reserved
 			case frame.dirty != 0:
-				unfenced += reserved
+				awaiting += reserved
+				if frame.dirty == UnfencedDirtyGeneration {
+					buffered += reserved
+				}
 			case frame.pins.Load() != 0 ||
 				frame.flags.Load()&pageCacheFrameWritePinned != 0:
 				leased += reserved
@@ -648,13 +680,16 @@ func (c *PageCache) dirtyReservationRefusal(length uint32, generation uint64) er
 		}
 	}
 	capacity := uint64(len(c.frames)) * quantum
+	freeZones, zones := c.dirtyFreeZones, c.fullZones
 	c.mu.Unlock()
 	return fmt.Errorf(
-		"%w: a %d-byte extent needs one contiguous run inside a %d-byte zone; "+
-			"of %d cache bytes, generation %d's own transaction holds %d dirty, "+
-			"frames awaiting a checkpoint hold %d, leases hold %d, and %d are free",
-		ErrPageCachePinned, length, c.options.MaxPageSize,
-		capacity, generation, own, unfenced, leased, free,
+		"%w: a %d-byte extent needs one contiguous run inside a %d-byte zone, "+
+			"and %d of %d zones are free of dirty frames; of %d cache bytes, "+
+			"generation %d's own transaction holds %d dirty, frames awaiting a "+
+			"checkpoint hold %d (%d of them buffered writes no checkpoint has "+
+			"copied yet), leases hold %d, and %d are free",
+		ErrPageCachePinned, length, c.options.MaxPageSize, freeZones, zones,
+		capacity, generation, own, awaiting, buffered, leased, free,
 	)
 }
 
@@ -855,7 +890,12 @@ func (c *PageCache) admitDirtyValidated(
 			continue
 		}
 		var ok bool
-		index, ok = c.reserveLocked(reservedSpan)
+		if reservedSpan == 1 {
+			index, ok = c.reserveOpenSlotLocked()
+		}
+		if !ok {
+			index, ok = c.reserveLocked(reservedSpan)
+		}
 		if ok {
 			break
 		}
@@ -876,7 +916,7 @@ func (c *PageCache) admitDirtyValidated(
 	copy(page, src)
 	frame.payloadLength = header.PayloadLength
 	c.dirtyBytes += uint64(frame.key.length)
-	c.dirtyReservedBytes += uint64(frame.reservationSpan) * uint64(c.options.PageSize)
+	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
 	frame.dirty = dirtyGeneration
 	if bufferedOwned {
 		frame.flags.Or(pageCacheFrameBufferedOwned)
@@ -907,8 +947,7 @@ func (c *PageCache) MarkDurable(generation uint64) {
 		}
 		if dirty.generation <= generation {
 			c.dirtyBytes -= uint64(frame.key.length)
-			c.dirtyReservedBytes -=
-				uint64(frame.reservationSpan) * uint64(c.options.PageSize)
+			c.dischargeDirtyLocked(int(dirty.frame), frame.reservationSpan, frame.dirty)
 			frame.dirty = 0
 		} else {
 			kept = append(kept, dirty)
@@ -961,8 +1000,7 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 		} else {
 			if frame.dirty != 0 {
 				c.dirtyBytes -= uint64(frame.key.length)
-				c.dirtyReservedBytes -=
-					uint64(frame.reservationSpan) * uint64(c.options.PageSize)
+				c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
 				frame.dirty = 0
 			}
 			frame.flags.Or(pageCacheFrameDoomed)
@@ -1618,7 +1656,7 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// anyway: the counter must never survive a frame it no longer describes.
 	if frame.dirty != 0 {
 		c.dirtyBytes -= uint64(frame.key.length)
-		c.dirtyReservedBytes -= uint64(frame.reservationSpan) * uint64(c.options.PageSize)
+		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
 	}
 	// Drain transient fast pins from stale hints. Only validations that
 	// already aborted can be here: slow pins refuse non-ready frames without
@@ -1677,7 +1715,7 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 	reservedSpan := int(frame.reservationSpan)
 	if frame.dirty != 0 {
 		c.dirtyBytes -= uint64(frame.key.length)
-		c.dirtyReservedBytes -= uint64(reservedSpan) * uint64(c.options.PageSize)
+		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
 	}
 	frame.key = pageCacheKey{}
 	frame.dirty = 0
@@ -2680,6 +2718,11 @@ func (c *PageCache) Close() error {
 	c.reservedSlots = 0
 	c.dirtyBytes = 0
 	c.dirtyReservedBytes = 0
+	clear(c.dirtyZoneSlots)
+	c.dirtyFreeZones = c.fullZones
+	c.resetOpenZonesLocked()
+	c.unfencedExtents = 0
+	c.unfencedValuePages = 0
 	clear(c.dirtyFrames)
 	c.dirtyFrames = c.dirtyFrames[:0]
 	c.closed = true

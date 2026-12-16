@@ -98,10 +98,10 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 
 	if previousDirty == 0 {
 		c.dirtyBytes += uint64(frame.key.length)
-		c.dirtyReservedBytes +=
-			uint64(frame.reservationSpan) * uint64(c.options.PageSize)
+		c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
 	} else if previousDirty != dirtyGeneration {
 		c.removeDirtyFrameLocked(index, previousDirty)
+		c.moveDirtyGenerationLocked(index, previousDirty, dirtyGeneration)
 	}
 	frame.dirty = dirtyGeneration
 	frame.referenced.Store(true)

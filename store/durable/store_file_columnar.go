@@ -1116,7 +1116,12 @@ func (c *Collection) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Ba
 			&src,
 			&hintRows,
 		)
-		if errors.Is(err, storeio.ErrTooManyPages) || errors.Is(err, errColumnarChunkTooLarge) {
+		// Each chunk is one structural transaction over an empty buffered
+		// window, so a chunk the cache cannot place (no zone left for its next
+		// extent) is relieved the same way as one over the page limit: a half
+		// chunk stages about half the extents.
+		if errors.Is(err, storeio.ErrTooManyPages) || errors.Is(err, errColumnarChunkTooLarge) ||
+			errors.Is(err, storeio.ErrPageCachePinned) {
 			path.Release()
 			if subEnd-idx > 1 {
 				chunkLimit = (subEnd - idx) / 2

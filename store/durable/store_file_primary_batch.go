@@ -873,6 +873,9 @@ func (c *Collection) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			return stagedPrimaryBatch{}, true, false, ErrCheckpointGroupPressure
 		}
 	}
+	if !c.primaryOverlayFoldFitsLocked(len(c.batchPrimaryLeaves)) {
+		return stagedPrimaryBatch{}, false, true, nil
+	}
 	prepared, prepareErr := overlay.prepareBatch(generation, c.batchOverlayMutations)
 	if prepareErr != nil {
 		if errors.Is(prepareErr, storeio.ErrPageCachePinned) {
@@ -1219,7 +1222,8 @@ func (c *Collection) stagePrimaryBatchUnifiedOverlayLocked(
 	}
 	c.clearPrimaryVolatileRetiredLocked()
 	if c.cache == nil || c.cache.DirtyCapacityAvailable() <
-		c.primaryTailCurrentChargeBytes.Load() {
+		c.primaryTailCurrentChargeBytes.Load() ||
+		!c.primaryOverlayFoldFitsLocked(len(c.batchPrimaryLeaves)) {
 		return stagedPrimaryBatch{}, true, ErrCheckpointGroupPressure
 	}
 	prepared, prepareErr := overlay.prepareBatch(generation, mutations)
@@ -1415,6 +1419,7 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 		return stagedPrimaryBatch{}, ErrBatchTooLarge
 	}
 	var lastErr error
+	splitRelieved := false
 	for attempt := 0; attempt < budget; attempt++ {
 		// A topology or checkpoint retry starts from no staged frames and no
 		// retirements borrowed from the superseded state. The ordinary retry paths
@@ -1520,6 +1525,22 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 			if splitErr := c.preparePrimaryBatchTopology(
 				state, batch, splitKey,
 			); splitErr != nil {
+				// Admission keeps the buffered window's fold placeable, and the
+				// fold drains published cuts itself. A topology transaction that
+				// absorbs the overlay skips that fold, so published or buffered
+				// frames can still hold the zones it needs: checkpoint them once.
+				if errors.Is(splitErr, storeio.ErrPageCachePinned) &&
+					!splitRelieved && c.primaryFoldReliefAvailableLocked() {
+					splitRelieved = true
+					// The checkpoint's own error (ErrCheckpointGroupPressure for a
+					// group member) is returned bare, as at the exact-index
+					// checkpoint below, so callers match it first.
+					if err := c.checkpointBufferedLocked(); err != nil {
+						return stagedPrimaryBatch{}, err
+					}
+					c.automaticCheckpoints.Add(1)
+					continue
+				}
 				return stagedPrimaryBatch{}, errors.Join(buildErr, splitErr)
 			}
 			continue
@@ -1984,6 +2005,7 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 	}
 	nextLogicalID := state.root.NextLogicalID
 	c.batchPrimaryOverflowPages = 0
+	c.batchPrimaryOverflowQuanta = 0
 	c.batchPrimaryOverflowDirty = 0
 	c.resetBatchOverflowPrepared(0)
 	if c.isColumnar() {
@@ -2039,6 +2061,10 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 			return storeio.ErrInvalidWrite
 		}
 		c.batchPrimaryOverflowPages += pages
+		if bytes == uint64(pages)*uint64(c.options.PageSize) {
+			// Every page of this chain is one quantum.
+			c.batchPrimaryOverflowQuanta += pages
+		}
 		c.batchPrimaryOverflowDirty += dirtyBytes
 	}
 	c.batchPrimaryOverflowFileEnd = running
@@ -2179,6 +2205,17 @@ func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
 			)
 		}
 		return true, nil
+	}
+	// Bytes are not placement: the window this batch leaves must still fit its
+	// fold extent by extent (see store_file_fold_placement.go).
+	if relieved, err := c.ensurePrimaryFoldPlacementLocked(primaryFoldWrite{
+		place: liveLeaves + c.batchPrimaryOverflowPages -
+			c.batchPrimaryOverflowQuanta,
+		placeValues: c.batchPrimaryOverflowQuanta,
+		superseded:  volatileRetirements,
+		batch:       true,
+	}, checkpointOnPressure); err != nil || relieved {
+		return relieved, err
 	}
 	// primaryPendingOverflowRetire grows lazily up to MaxRetiredExtents before
 	// admission; check the configured bound here and reserve concrete slice

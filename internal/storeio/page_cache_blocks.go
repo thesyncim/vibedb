@@ -88,6 +88,38 @@ func (b *pageCacheBlocks) take(span int) (int, bool) {
 	return int(index), true
 }
 
+// takeAt removes the one free quantum at index from the run that holds it and
+// returns the run's remainders to their lists. A wholly free zone becomes a
+// small-class zone, as take assigns it.
+func (b *pageCacheBlocks) takeAt(index int) {
+	at := uint32(index)
+	zone := at / b.zoneSlots
+	head, span := pageCacheNoBlock, uint8(0)
+	for candidate := zone * b.zoneSlots; candidate <= at; candidate++ {
+		if runSpan := b.links[candidate].span; runSpan != 0 &&
+			candidate+uint32(runSpan) > at {
+			head, span = candidate, runSpan
+			break
+		}
+	}
+	if head == pageCacheNoBlock {
+		panic("storeio: page-cache free-run invariant")
+	}
+	b.remove(head, span)
+	switch b.zoneClasses[zone] {
+	case pageCacheBlockUnassigned:
+		b.setZoneClass(zone, pageCacheBlockSmall)
+	case pageCacheBlockLarge:
+		b.crossClassTakes++
+	}
+	if left := at - head; left != 0 {
+		b.add(head, uint8(left))
+	}
+	if right := head + uint32(span) - at - 1; right != 0 {
+		b.add(at+1, uint8(right))
+	}
+}
+
 // put returns one allocated span and coalesces adjacent free runs within its
 // max-page-sized zone. The bounded preceding-run scan is at most zoneSlots
 // iterations and avoids a second per-frame metadata array.
