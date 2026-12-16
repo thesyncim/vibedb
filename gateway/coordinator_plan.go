@@ -99,7 +99,7 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 		countedManifest := false
 		for _, index := range groups[name] {
 			scan := Query{
-				SQL:           "SELECT * FROM " + quoteSQLIdentifier(tables[index]),
+				SQL:           `SELECT "$doc" FROM ` + quoteSQLIdentifier(tables[index]),
 				Class:         q.Class,
 				ReadCut:       scanReadCut,
 				ReadCutPinned: scanReadCutPinned,
@@ -1073,7 +1073,7 @@ func isSafeProjectedColumnName(col string) bool {
 // those columns via json_build_object(...) so unused wide payload columns never
 // cross the wire or enter coordinator JSON indexing. Whenever any construct
 // requires the full document (or cannot be proven safe), it falls back cleanly
-// to SELECT *.
+// to the explicit "$doc" projection.
 func coordinatorSourceFragment(table string, index int, liveCols map[string][]string) (sqlText string, projected []string, isProjected bool) {
 	quotedTable := quoteSQLIdentifier(table)
 	if liveCols != nil {
@@ -1092,7 +1092,7 @@ func coordinatorSourceFragment(table string, index int, liveCols map[string][]st
 			return b.String(), cols, true
 		}
 	}
-	return fmt.Sprintf("SELECT *, %d AS __source FROM %s", index, quotedTable), nil, false
+	return fmt.Sprintf(`SELECT "$doc", %d AS __source FROM %s`, index, quotedTable), nil, false
 }
 
 // coordinatorLiveColumns computes the sorted list of top-level column names
@@ -1105,7 +1105,7 @@ func coordinatorSourceFragment(table string, index int, liveCols map[string][]st
 // A table present in the returned map is strictly proven safe to project to
 // exactly those top-level columns (including []string{} when zero columns are
 // needed, e.g. SELECT COUNT(*)). Any table omitted from the map (or nil return)
-// must fall back to full-document SELECT *.
+// must fall back to the full document.
 func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 	if root == nil {
 		return nil
