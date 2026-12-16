@@ -109,16 +109,8 @@ func (t *tempTable) deleteKey(key string) bool {
 		return false
 	}
 	delete(t.docs, key)
-	// Compact order lazily when dead entries accumulate.
-	if len(t.order) > 2*len(t.docs)+32 {
-		compacted := t.order[:0]
-		for _, k := range t.order {
-			if _, ok := t.docs[k]; ok {
-				compacted = append(compacted, k)
-			}
-		}
-		t.order = compacted
-	}
+	// Reinserting a key must not revive its previous position.
+	t.order = slices.DeleteFunc(t.order, func(k string) bool { return k == key })
 	return true
 }
 
@@ -137,6 +129,7 @@ func (t *tempTable) liveOrder() []string {
 
 func (t *tempTable) truncateRows() {
 	clear(t.docs)
+	clear(t.order)
 	t.order = t.order[:0]
 }
 
@@ -645,6 +638,9 @@ func (c *conn) isReadOnlyTx() bool {
 
 func (c *conn) activeSeqProvider() query.SequenceProvider {
 	if c != nil && c.temps != nil {
+		if provider, ok := c.exec.Options.Sequences.(*tempSeqProvider); ok && provider != nil && provider.conn == c {
+			return provider
+		}
 		return &tempSeqProvider{conn: c}
 	}
 	if c != nil && c.db != nil {
@@ -843,10 +839,15 @@ func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
 	return walkSel(sel)
 }
 
-func tempMutationLimits() durable.Options {
-	opts, _ := durable.NormalizeOptions(durable.Options{})
+// Only scalar bounds are consumed here. Normalization builds a page
+// catalog, so do it once rather than for every lookup and mutation.
+var tempMutationLimits = sync.OnceValue(func() durable.Options {
+	opts, err := durable.NormalizeOptions(durable.Options{})
+	if err != nil {
+		panic(err)
+	}
 	return opts
-}
+})
 
 // --- Execution Entry Points --------------------------------------------------
 
@@ -946,6 +947,36 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 		}
 		s.conn.open = true
 		return s.conn.resetRows(s, cursor, nil), nil
+	}
+
+	// Revalidate the primary key against the current table. A prepared
+	// statement can outlive DROP/CREATE or transaction rollback.
+	if s.pointCandidate && s.conn.memory != nil {
+		if tbl, _, _ := s.conn.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
+			keys, err := s.conn.bindPointPredicateKeys(s.pointPredicate, args, tempMutationLimits().MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if len(keys) <= 1 {
+				source := query.FromSnapshot(store.Snapshot{})
+				if len(keys) == 1 {
+					if doc, ok := tbl.docs[keys[0]]; ok {
+						s.conn.pointSource.Bind(doc)
+						source = query.FromValidatedRaw(&s.conn.pointSource)
+					}
+				}
+				cursor, err := s.query.RunInto(&s.conn.exec, source, args)
+				s.conn.pointSource.Bind(nil)
+				if err != nil {
+					return nil, err
+				}
+				if err := contextCheckpoint(ctx); err != nil {
+					return nil, err
+				}
+				s.conn.open = true
+				return s.conn.resetRows(s, cursor, nil), nil
+			}
+		}
 	}
 
 	// SELECT / EXPLAIN / EXPLAIN ANALYZE involving temp tables:
@@ -2421,7 +2452,11 @@ func (c *conn) execInsertTemp(
 			rowIdx++
 		}
 	} else {
-		candidateDocs = make([][]byte, 0, len(tree.Rows))
+		var single [1][]byte
+		candidateDocs = single[:0]
+		if len(tree.Rows) > 1 {
+			candidateDocs = make([][]byte, 0, len(tree.Rows))
+		}
 		for i := range tree.Rows {
 			row := &tree.Rows[i]
 			var doc []byte
@@ -2436,10 +2471,17 @@ func (c *conn) execInsertTemp(
 					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv,
 				)
 			} else {
+				var buf []byte
+				if len(tree.Rows) == 1 {
+					buf = c.flatInsertBuf[:0]
+				}
 				doc, err = encodeFlatInsertDocumentInto(
-					nil, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
+					buf, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
 					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated,
 				)
+				if len(tree.Rows) == 1 && cap(doc) <= maxRetainedFlatInsertBuf {
+					c.flatInsertBuf = doc[:0]
+				}
 			}
 			if err != nil {
 				return nil, err
@@ -2448,11 +2490,18 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
-	// Stage mutations onto a clone of the table so statement failure is 100% atomic.
-	staged := tbl.clone()
+	// A single explicit key with no secondary checks or RETURNING has
+	// no fallible work after appendDoc. Other statements need rollback.
+	staged := tbl
+	if len(candidateDocs) != 1 || tbl.syntheticPK || len(tbl.meta.Indexes) != 0 || returning != nil {
+		staged = tbl.clone()
+	}
 	var returningDocs [][]byte
 	batchSeen := make(map[string]struct{}, len(candidateDocs))
-	var tape []vibejson.IndexEntry
+	probeConflict := len(candidateDocs) == 1 && tree.OnConflictDoNothing && !staged.syntheticPK && len(staged.primaries) <= 1
+	if probeConflict {
+		defer c.resetInsertKeyRaw()
+	}
 	affected := int64(0)
 
 	for _, rawDoc := range candidateDocs {
@@ -2463,13 +2512,27 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
+		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, err
 		}
 		if err := validateCheckConstraints(staged.meta, doc); err != nil {
 			return nil, err
 		}
-		key, err := staged.documentKey(doc, limits.MaxKeyBytes)
+		var key string
+		if probeConflict {
+			// The lookup borrows the key buffer. Only a new row needs an owned key.
+			var lookup string
+			c.insertKeyRaw, lookup, err = appendDocumentKey(c.insertKeyRaw[:0], doc, staged.meta.PrimaryKey, staged.primary, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := staged.docs[lookup]; exists {
+				continue
+			}
+			key = strings.Clone(lookup)
+		} else {
+			key, err = staged.documentKey(doc, limits.MaxKeyBytes)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2507,7 +2570,7 @@ func (c *conn) execInsertTemp(
 				if err != nil {
 					return nil, err
 				}
-				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &tape); err != nil {
+				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 					return nil, err
 				}
 				if err := validateCheckConstraints(staged.meta, updatedDoc); err != nil {
@@ -2522,6 +2585,11 @@ func (c *conn) execInsertTemp(
 				}
 				doc = append([]byte(nil), updatedDoc...)
 				staged.appendDoc(key, doc)
+				if len(staged.meta.Indexes) > 0 {
+					if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); err != nil {
+						return nil, err
+					}
+				}
 				batchSeen[key] = struct{}{}
 				affected++
 				if returning != nil {
@@ -2873,11 +2941,13 @@ func (c *conn) execDeleteTemp(
 		*returned = cursor
 	}
 
-	deleted := int64(0)
+	before := len(tbl.docs)
 	for _, k := range keys {
-		if tbl.deleteKey(k) {
-			deleted++
-		}
+		delete(tbl.docs, k)
+	}
+	deleted := int64(before - len(tbl.docs))
+	if deleted != 0 {
+		tbl.order = slices.DeleteFunc(tbl.order, func(k string) bool { _, live := tbl.docs[k]; return !live })
 	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()

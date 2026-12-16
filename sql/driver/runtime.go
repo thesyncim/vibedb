@@ -166,9 +166,6 @@ func (s *Session) SetCancelFlag(flag *query.CancelFlag) error {
 	if s.current != nil {
 		return ErrCursorOpen
 	}
-	if s.conn.db == nil {
-		return s.commitTempOnly()
-	}
 	if s.state == SessionFailedTransaction {
 		return ErrTransactionFailed
 	}
@@ -350,12 +347,12 @@ func (s *Session) Begin(ctx context.Context, options TxOptions) error {
 	if s.state != SessionIdle || s.conn.tx != nil {
 		return ErrTransactionActive
 	}
-	if s.conn.db == nil {
-		return s.beginTempOnly(options)
-	}
 	isolation, err := driverIsolationLevel(options.Isolation)
 	if err != nil {
 		return err
+	}
+	if s.conn.db == nil {
+		return s.beginTempOnly(options)
 	}
 	if _, err := s.conn.BeginTx(ctx, sqldriver.TxOptions{
 		ReadOnly: options.ReadOnly, Isolation: isolation,
@@ -381,6 +378,9 @@ func (s *Session) BeginPinnedRead(ctx context.Context, p *Prepared) error {
 	}
 	if s.state != SessionIdle || s.conn.tx != nil {
 		return ErrTransactionActive
+	}
+	if s.conn.db == nil {
+		return s.beginTempOnly(TxOptions{ReadOnly: true})
 	}
 	var scope *stmt
 	if p != nil {
@@ -1562,4 +1562,18 @@ func runtimeArgumentBytes(value any) int {
 	default:
 		return 8
 	}
+}
+
+// Exec runs one statement without rows. Prepare once and use Prepared.Exec
+// in a loop to reuse the compiled statement and argument storage.
+func (s *Session) Exec(ctx context.Context, text string, args ...any) (Result, error) {
+	p, err := s.Prepare(ctx, text)
+	if err != nil {
+		return Result{}, err
+	}
+	result, err := p.Exec(ctx, args)
+	if closeErr := p.Close(); closeErr != nil {
+		return result, errors.Join(err, closeErr)
+	}
+	return result, err
 }

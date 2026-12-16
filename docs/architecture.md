@@ -12,7 +12,7 @@ agreement among replicas and a way to recognize a retry.
 ```mermaid
 flowchart TB
     App[Go application] --> Native[Native API]
-    App --> Driver[database/sql driver]
+    App --> Root[vibedb] --> Driver[database/sql driver]
     Client[PostgreSQL client] --> Frontend[pgwire frontend]
     Native --> Query[Query engine]
     Driver --> Query
@@ -23,7 +23,7 @@ flowchart TB
     Storage --> Files[Pages & recovery journals]
 ```
 
-- **Native facade (`vibedb`):** Owns database lifecycle, collections, exact and
+- **Document collections (`documents`):** Owns database lifecycle, collections, exact and
   `tin` indexes, typed queries, and serializable transactions.
 - **SQL driver (`sql/driver`):** Adds a relational catalog, table schemas,
   isolation levels, and savepoints over durable collections.
@@ -110,7 +110,7 @@ readers finish using the previous version.
 
 ## Source map
 
-- Native facade & transactions: [vibedb.go](../vibedb.go), [vibedb_txn.go](../vibedb_txn.go)
+- Native facade & transactions: [vibedb.go](../documents/vibedb.go), [vibedb_txn.go](../documents/vibedb_txn.go)
 - Query & planner: [query/](../query/), [planner/](../planner/), [query execution](design/query-execution.md)
 - Physical node & gateway: [cmd/vibedb-shard/serve_node.go](../cmd/vibedb-shard/serve_node.go), [internal/gatewayruntime/](../internal/gatewayruntime/)
 - Consensus & storage: [internal/raftmember/](../internal/raftmember/), [internal/multiraft/](../internal/multiraft/), [internal/raftstore/](../internal/raftstore/), [store/durable/](../store/durable/)

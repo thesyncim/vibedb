@@ -1730,6 +1730,16 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
 	}
 	if s.tree != nil && isSavepointKind(s.tree.Kind) {
+		if s.conn.memory != nil {
+			switch s.tree.Kind {
+			case sqlast.KindSavepoint:
+				return result{}, s.conn.temps.savepoint(s.tree.Savepoint.Name)
+			case sqlast.KindReleaseSavepoint:
+				return result{}, s.conn.temps.releaseSavepoint(s.tree.ReleaseSavepoint.Name)
+			case sqlast.KindRollbackToSavepoint:
+				return result{}, s.conn.temps.rollbackToSavepoint(s.tree.RollbackToSavepoint.Name)
+			}
+		}
 		if s.conn.tx == nil {
 			return nil, ErrNoTransaction
 		}

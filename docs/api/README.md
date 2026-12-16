@@ -2,13 +2,13 @@
 
 [Documentation](../README.md) · [Stability](../status.md)
 
-Choose the storage layout first. Use a native directory for keyed JSON or
-a SQL catalog for tables. To publish a searchable dataset together with
+Start with the root Go package for SQL. Use a collection directory for keyed documents. To publish a searchable dataset together with
 its graph, use a corpus snapshot.
 
 | Interface | Choose it when | Primary boundary |
 | --- | --- | --- |
-| [`vibedb`](native.md) | Embedded JSON CRUD, exact indexes, typed queries, serializable transactions | Recommended default; builder queries only (no SQL text) |
+| [`vibedb`](sql.md) | Embedded SQL in memory or on disk | Standard pools or single-consumer sessions |
+| [`documents`](native.md) | Embedded JSON CRUD, exact indexes, typed queries, serializable transactions | Builder queries over keyed documents |
 | [Corpus and graph](corpus.md) | Search and traverse one generation | Release every acquired snapshot |
 | [Full-text search](search.md) | BM25-ranked TINQL search over one string path (`==>`, `SCORE()`) | One string path per index |
 | [`query`](query.md) | Reusable compiled plans, SQL `SELECT` over custom sources, explicit snapshot control | Caller manages snapshots, `Exec`, and result lifetimes |

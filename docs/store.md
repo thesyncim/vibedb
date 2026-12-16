@@ -15,7 +15,7 @@ lists who releases each resource.
 
 | Package | Residency | Lifecycle owner | Snapshot rule |
 | --- | --- | --- | --- |
-| `vibedb` | Memory or disk | Database owns managed handles | Hidden behind facade |
+| `documents` | Memory or disk | Database owns managed handles | Hidden behind facade |
 | `store` | Heap / off-heap RAM | Go object owner | Immutable value; no `Close` |
 | `store/durable` collection | Bounded cache + 1 file | Caller owns `*os.File`; engine owns I/O & lease | Explicit lease; must `Close` |
 | `store/durable` database | Directory of `.vjc` + `txn.vtm` | Database owns descriptors | Explicit multi-collection lease; must `Close` |

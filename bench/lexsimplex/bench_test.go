@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thesyncim/vibedb"
+	vibedb "github.com/thesyncim/vibedb/documents"
 	"github.com/thesyncim/vibedb/bench/lexsimplex"
 )
 

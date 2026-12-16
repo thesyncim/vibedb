@@ -88,13 +88,13 @@ func (d Driver) Open(dsn string) (sqldriver.Conn, error) {
 	}
 	c, err := connector.Connect(context.Background())
 	if err != nil {
-		_ = connector.(*dbConnector).Close()
+		_ = connector.(io.Closer).Close()
 		return nil, err
 	}
 	// Driver.Open hands out exactly one connection. Retire its private
 	// connector now; the connector's live-connection reference keeps the
 	// database open until that connection closes.
-	if err := connector.(*dbConnector).Close(); err != nil {
+	if err := connector.(io.Closer).Close(); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
@@ -104,6 +104,9 @@ func (d Driver) Open(dsn string) (sqldriver.Conn, error) {
 // OpenConnector opens the catalog once and returns a connector that shares it
 // across database/sql's connection pool.
 func (Driver) OpenConnector(dsn string) (sqldriver.Connector, error) {
+	if dsn == ":memory:" {
+		return &memoryConnector{catalog: newTempCatalog()}, nil
+	}
 	return openConnector(dsn)
 }
 
@@ -112,6 +115,9 @@ func (Driver) OpenConnector(dsn string) (sqldriver.Connector, error) {
 // reference-counted owner means neither adapter can accidentally invent a
 // second close policy.
 func openConnector(dsn string) (*dbConnector, error) {
+	if dsn == ":memory:" {
+		return nil, errors.New("vibedb: use NewMemorySession for in-memory sessions")
+	}
 	db, err := openDatabase(dsn)
 	if err != nil {
 		return nil, err
@@ -297,6 +303,7 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
+	memory           *memoryConnector
 	db               *database
 	exec             query.Exec
 	args             []any
@@ -659,6 +666,11 @@ func (c *conn) prepareContextMode(
 	if err := sqlast.RefusePropertyGraphDDL(src, tree); err != nil {
 		return nil, err
 	}
+	if c.memory != nil {
+		if err := prepareMemoryStatement(tree); err != nil {
+			return nil, err
+		}
+	}
 	if partialAggregate {
 		if tree.Kind != sqlast.KindSelect || tree.Select == nil ||
 			len(tree.Select.GroupBy) == 0 ||
@@ -773,7 +785,7 @@ func (c *conn) prepareContextMode(
 	if tree.Kind == sqlast.KindSetConfig || tree.Kind == sqlast.KindComment || tree.Kind == sqlast.KindAlterOwner {
 		return s, nil
 	}
-	if tree.Kind == sqlast.KindCreateIndex && tree.CreateIndex != nil {
+	if c.memory == nil && tree.Kind == sqlast.KindCreateIndex && tree.CreateIndex != nil {
 		if scKind, isSidecar := c.classifySidecarCreateIndex(ctx, tree.CreateIndex); isSidecar {
 			var ddl *preparedSidecarIndexDDL
 			ddl, err = c.prepareSidecarIndexDDL(scKind, tree)
@@ -809,7 +821,12 @@ func (c *conn) prepareContextMode(
 		}
 		return s, nil
 	}
-	s.tempOp, s.hasTempDep = c.classifyTempStatement(tree)
+	if c.memory != nil {
+		s.tempOp = tree.Kind != sqlast.KindSelect
+		s.hasTempDep = true
+	} else {
+		s.tempOp, s.hasTempDep = c.classifyTempStatement(tree)
+	}
 	if c.db != nil && !s.tempOp {
 		if err := c.validateViewStatementContext(ctx, src, tree); err != nil {
 			return nil, err
@@ -891,6 +908,12 @@ func (c *conn) prepareContextMode(
 					selectExecutablePhysicalDependencies(tree.Select), tree.Select,
 				)
 				s.catalogJoin = selectContainsJoin(tree.Select)
+			}
+			if c.memory != nil && !s.explain && !s.query.RequiresCatalog() && serializableDirectRelationSelect(tree.Select, s.query.Collection()) {
+				if tbl, _, _ := c.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 {
+					s.pointPredicate = compilePrimaryPointPredicate(s.query.DrivingPredicate(), tbl.meta.PrimaryKey)
+					s.pointPath, s.pointCandidate = primaryPredicateIdentity(s.pointPredicate)
+				}
 			}
 			// Detect references to virtual pg_catalog introspection tables
 			// (qualified pg_catalog.* or unqualified when not shadowed by a user table).
@@ -1121,6 +1144,16 @@ func (c *conn) BeginTx(ctx context.Context, options sqldriver.TxOptions) (sqldri
 			return nil, err
 		}
 	}
+	if c.memory != nil {
+		if _, err := runtimeIsolationLevel(options.Isolation); err != nil {
+			return nil, err
+		}
+		if c.temps.inTx {
+			return nil, ErrTransactionActive
+		}
+		c.temps.beginTx(options.ReadOnly)
+		return &memoryTx{catalog: c.temps}, nil
+	}
 	transaction, err := c.beginTx(ctx, options, nil)
 	if err != nil {
 		return nil, err
@@ -1200,6 +1233,13 @@ func (c *conn) Close() error {
 	c.colDocs = nil
 	c.rowset = rows{closed: true}
 	c.tx = nil
+	if c.memory != nil {
+		if c.temps.inTx {
+			c.temps.rollbackTx()
+		}
+		c.memory.release()
+		c.memory = nil
+	}
 	c.temps = nil
 	c.routing = nil
 	c.activeRole = ""

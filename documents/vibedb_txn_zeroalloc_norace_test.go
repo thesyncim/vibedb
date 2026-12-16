@@ -1,6 +1,6 @@
 //go:build !race
 
-package vibedb
+package documents
 
 import (
 	"path/filepath"

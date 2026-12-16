@@ -2,8 +2,61 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Use Go’s `database/sql` for pooling and scanning. The [typed runtime](#typed-runtime-sqldriver)
-gives you direct control over sessions and cursors. Both open a SQL catalog.
+Use `vibedb.Open("app.vdb")` for a file-backed SQL pool or
+`vibedb.OpenMemory()` for a private in-memory pool. Both return a Go
+`*sql.DB`. Opening a file acquires its writer lease immediately.
+
+## Embedded sessions
+
+For one caller, use `s := vibedb.NewMemorySession()` or
+`s, err := vibedb.OpenSession(ctx, "app.vdb")`. Close the session when done.
+Create the table and prepare the lookup on the same session. This example
+assumes a function that takes a context and returns an error.
+
+```go
+s := vibedb.NewMemorySession()
+defer s.Close()
+if _, err := s.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
+	return err
+}
+if _, err := s.Exec(ctx, "INSERT INTO scores (id, score) VALUES (?, ?)", 1, 42); err != nil {
+	return err
+}
+p, err := s.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
+if err != nil {
+	return err
+}
+defer p.Close()
+
+var cur vibedb.Cursor
+args := []any{int64(1)}
+if err := p.QueryInto(ctx, args, &cur); err != nil {
+	return err
+}
+if cur.Next() {
+	score, ok := cur.Cell(0).Int64()
+	fmt.Println(score, ok)
+}
+return cur.Close()
+```
+
+Close the cursor before issuing another command. The session, statement
+and cursor types are aliases of the [driver types](#typed-runtime-sqldriver).
+The prepared in-memory point read can reuse all its storage. Preparing SQL,
+inserting rows and materializing larger results may allocate.
+
+## In-memory limits
+
+Each memory pool or session owns a separate catalog. Tables survive idle
+connection eviction until the pool closes. Keep the pool at one connection,
+close rows promptly and use only the supplied `*sql.Tx` inside a
+`vibedb.WithTx` callback. Returning an error rolls back the transaction.
+
+Memory mode supports tables, joins, transactions and savepoints. Use a file
+for persistent views, extensions, sequence DDL, specialized index methods
+and data-changing CTEs. The root constructors also accept `:memory:`.
+When using `sql.Open("vibedb", ":memory:")` directly, set
+`db.SetMaxOpenConns(1)` before concurrent use.
 
 ## `database/sql` quick start
 
