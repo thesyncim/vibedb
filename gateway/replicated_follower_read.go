@@ -66,7 +66,7 @@ func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
 	defer func() {
 		req.ReadPolicy, req.ReadAppliedFloor, req.Deadline = policy, 0, deadline
 	}()
-	floor, err := executor.replicatedReadBarrier(ctx, route, staleDemand)
+	floor, err := executor.replicatedReadBarrier(ctx, route, req.Authority, staleDemand)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -111,7 +111,7 @@ func (executor *ReplicatedExecutor) observeTwoLegServed(staleDemand, byFollower 
 // during the barrier surfaces as NotLeader and is retried against the hinted
 // leader; no leader at all is the retryable ErrReplicatedLeader. staleDemand
 // selects the barrier variant that also has the leader append a clock tick.
-func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, route ReplicatedRoute, staleDemand bool) (uint64, error) {
+func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, route ReplicatedRoute, authority serviceauthz.Authority, staleDemand bool) (uint64, error) {
 	operation := shardservice.ReplicatedReadBarrier
 	if staleDemand {
 		operation = shardservice.ReplicatedReadBarrierStaleDemand
@@ -132,10 +132,15 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			continue
 		}
 		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead, leaderCallBarrier)
-		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
-			Operation: operation, Capability: serviceauthz.CapabilityDataRead,
-			Fence: state.Fence,
-		})
+		// Keep the envelope and the reply in the same reusable transport
+		// workspace as the SQL read that this barrier validates.
+		call := getReplicatedCall()
+		call.Request = shardservice.ReplicatedRequest{
+			Operation: operation, Authority: authority,
+			Capability: serviceauthz.CapabilityDataRead, Fence: state.Fence,
+		}
+		reply, err := executor.doReplicatedCall(callCtx, endpoint, call)
+		putReplicatedCall(call)
 		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
@@ -143,6 +148,10 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			preferred = 0
 			continue
 		}
+		if reply == nil {
+			return 0, ErrReplicatedRoute
+		}
+		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
 			return 0, &ReplicatedRefusalError{Code: response.Refusal}
 		}

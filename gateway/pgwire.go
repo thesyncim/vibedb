@@ -236,6 +236,7 @@ type postgresSession struct {
 	exclusive           bool
 	scalarExec          *query.Exec
 	scalarGraph         query.GraphBinding
+	liveGraphs          *liveGraphCatalog
 	graph               query.GraphReader
 	backend             *PostgreSQLBackend
 	authority           serviceauthz.Authority
@@ -810,6 +811,7 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 }
 func (s *postgresSession) Close() error {
 	s.Cancel()
+	s.liveGraphs = nil
 	s.txDDL = nil
 	s.ddlSavepoints = nil
 	if s.stmtCtx != nil {
@@ -1060,6 +1062,9 @@ func (s *postgresSession) prepare(
 	}
 	if isClusterRBACStatementKind(parsed.Kind) {
 		return s.prepareRBAC(ctx, text, &parsed)
+	}
+	if s.liveGraphDDL(&parsed) {
+		return &liveGraphStatement{s: s, tree: &parsed}, nil
 	}
 	rbacPlan := driver.ExtractStatementRBAC(&parsed)
 	if tempStmt, handled, tempErr := s.tryPrepareTemp(ctx, text, &parsed, parameterTypes, queryParameterTypes); handled {
@@ -1534,12 +1539,15 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			}
 			exec := s.scalarExec
 			exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}
-			if s.graph != nil {
+			if s.graph != nil || s.liveGraphs != nil {
 				s.scalarGraph = query.GraphBinding{Reader: s.graph, Context: ctx}
+				if s.liveGraphs != nil {
+					s.scalarGraph.Catalog = s.liveGraphs
+				}
 				exec.Options.Graph = &s.scalarGraph
 			}
 			defer func() { exec.Options = query.ExecOptions{}; s.scalarGraph = query.GraphBinding{} }()
-			cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
+			cursor, err := p.runScalar(ctx, exec, args)
 			if err != nil {
 				return err
 			}
@@ -1547,7 +1555,10 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		started := time.Now()
 		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession()}}
-		cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
+		if s.liveGraphs != nil {
+			exec.Options.Graph = &query.GraphBinding{Reader: s.graph, Catalog: s.liveGraphs, Context: ctx}
+		}
+		cursor, err := p.runScalar(ctx, exec, args)
 		if err != nil {
 			exec.Release()
 			return err

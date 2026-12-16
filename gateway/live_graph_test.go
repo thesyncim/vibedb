@@ -1,0 +1,389 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/sql/driver"
+)
+
+const liveCities = "CREATE TABLE cities (id INTEGER PRIMARY KEY, label TEXT)"
+const liveEdges = "CREATE TABLE services (id INTEGER PRIMARY KEY, origin INTEGER NOT NULL REFERENCES cities(id), destination INTEGER NOT NULL REFERENCES cities(id))"
+const liveRail = "CREATE TEMP PROPERTY GRAPH rail VERTEX TABLES (cities) EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities DESTINATION KEY (destination) REFERENCES cities)"
+const liveDistance = "SELECT graph_distance('rail', ?, ?)"
+
+// Three independent Raft groups, each backed by three WALs and connected
+// through the authenticated transport. Split the edges by service ID so
+// neither the client nor the vertex owner can answer from a local graph.
+func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
+	t.Helper()
+	tls := newGatewayTLSAuthority(t)
+	domain := rafttransport.TrustDomain{ClusterID: [16]byte{13, 2}, ClusterIncarnation: [16]byte{16, 3}}
+	gatewayNode, user := rafttransport.NodeID{0x53}, rafttransport.NodeID{0x63}
+	auth := serviceauthz.Authority{Node: user, Generation: 1}
+	boundary := distribution.KeyspacePoint{0x80}
+	specs := []liveRF3BundleShardSpec{
+		{dist: "cities-data", shard: "all", allocGen: 1, keyRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, baseTable: "cities", baseCreateSQL: liveCities, nodeBase: 0x10, groupSalt: 0x41, endpointPref: "cities"},
+		{dist: "services-data", shard: "left", allocGen: 2, keyRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Point: boundary}}, baseTable: "services", baseCreateSQL: liveEdges, nodeBase: 0x20, groupSalt: 0x42, endpointPref: "sl"},
+		{dist: "services-data", shard: "right", allocGen: 3, keyRange: distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}, baseTable: "services", baseCreateSQL: liveEdges, nodeBase: 0x30, groupSalt: 0x43, endpointPref: "sr"},
+	}
+	var descriptors []ReplicatedShardDescriptor
+	var profiles []ReplicatedTableProfile
+	endpoints := make(map[distribution.EndpointID]string)
+	var shards []distribution.Shard
+	for i, spec := range specs {
+		if i != 0 {
+			spec.localIndexSQL = "CREATE INDEX outgoing ON services(origin)"
+		}
+		group := startLiveRF3BundleShardGroup(t, tls, domain, gatewayNode, user, spec)
+		descriptors = append(descriptors, group.descriptor)
+		if i < 2 {
+			profiles = append(profiles, group.profile)
+		}
+		sh := distribution.Shard{ID: spec.shard, AllocationGeneration: distribution.ShardAllocationGeneration(spec.allocGen), Range: spec.keyRange, Epoch: 11}
+		for j, letter := range []string{"a", "b", "c"} {
+			pref := spec.endpointPref
+			ep := distribution.EndpointID(pref + "-" + letter)
+			sh.Leaders = append(sh.Leaders, ep)
+			endpoints[ep] = fmt.Sprintf("127.0.0.1:%d", 31001+i*200+j)
+			endpoints[distribution.EndpointID(pref+"-native-"+letter)] = group.rpcAddrs[j]
+			endpoints[distribution.EndpointID(pref+"-control-"+letter)] = fmt.Sprintf("127.0.0.1:%d", 31101+i*200+j)
+		}
+		shards = append(shards, sh)
+	}
+	var cfg distribution.ClusterConfig
+	for i, set := range [][]distribution.Shard{shards[:1], shards[1:]} {
+		spec := specs[i]
+		m, err := distribution.NewManifest(spec.dist, 17, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Manifests = append(cfg.Manifests, m)
+		cfg.Distributions = append(cfg.Distributions, distribution.DistributionSpec{Name: spec.dist, Arity: 1, MapperVersion: distribution.NativeMapperVersion})
+		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: spec.baseTable, Distribution: spec.dist, Columns: []string{"/id"}})
+	}
+	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}, nil, descriptors, profiles, []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: liveEdges}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, _, exec, coord, _ := openLiveRF3BundleGateway(t, tls, domain, gatewayNode, auth, snap)
+	backend := &PostgreSQLBackend{Executor: exec, Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return auth, nil }, DistributedTxn: coord}
+	db, err := backend.OpenSession(t.Context(), pgwire.SessionIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, holder
+}
+
+func liveExec(t testing.TB, db vibedb.DB, sql string) {
+	t.Helper()
+	if _, err := db.Exec(t.Context(), sql); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+// Interrupt a real read at its validation barrier or remove a required group.
+type graphFault struct {
+	ReplicatedRoundTripper
+	beforeBarrier func()
+	missing       distribution.ShardID
+	continuations int
+}
+
+func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	if r.Operation == shardservice.ReplicatedReadBarrier && f.beforeBarrier != nil {
+		run := f.beforeBarrier
+		f.beforeBarrier = nil
+		run()
+	}
+	if r.Operation == shardservice.ReplicatedQueryLeader {
+		inner, err := shardservice.DecodeRequest(bytes.NewReader(r.Query))
+		if err != nil {
+			return nil, err
+		}
+		if len(inner.GraphRead.Start) > 0 {
+			f.continuations++
+		}
+		if inner.Shard == f.missing {
+			return nil, ErrReplicatedDial
+		}
+	}
+	return f.ReplicatedRoundTripper.DoReplicated(ctx, ep, r)
+}
+
+// Choose service IDs on opposite owners so both probes are necessary.
+func splitServices(t testing.TB, db *SQLSession) (int, int) {
+	t.Helper()
+	e := &db.session.liveGraphs.plan.edge
+	var left, right int
+	for n := 1; n <= 256; n++ {
+		v, err := distribution.NewNumber(strconv.Itoa(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		point, err := e.mapper.PointFor([]distribution.Scalar{v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest, ok := e.manifest.ResolvePointTarget(point)
+		if !ok {
+			t.Fatal("unroutable edge")
+		}
+		if dest.Shard == "left" {
+			left = n
+		} else {
+			right = n
+		}
+		if left != 0 && right != 0 {
+			return left, right
+		}
+	}
+	t.Fatal("no split")
+	return 0, 0
+}
+
+// Exercise PostgreSQL's extended protocol against a transactional gateway
+// without a separate autocommit writer. It normally wraps Execute in BEGIN.
+func liveWirePath(t *testing.T, db *SQLSession) func(string, string) {
+	t.Helper()
+	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	c := openSQLDiagnosticWireSession(t, server)
+	wireRequireOK(t, c.extendedQuery(t, liveRail), 'I')
+	typedProtocolPipeline(c.conn, wireParseFrame("path", "SELECT graph_distance('rail',$1,$2)"), typedProtocolFrame('S', nil))
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, c.conn, c.reader), 'I')
+	exec := func(to string) map[byte][][]byte {
+		typedProtocolPipeline(c.conn, wireExtendedBindParamsFrame("", "path", [][]byte{[]byte("0"), []byte(to)}),
+			wireExecuteFrame("", 0), typedProtocolFrame('S', nil))
+		return sqlDiagnosticProtocolMessages(t, c.conn, c.reader)
+	}
+	wireRequireOK(t, c.query(t, "BEGIN"), 'T')
+	if code := wireErrorSQLState(t, exec("3")); code != "25001" {
+		t.Fatalf("explicit transaction SQLSTATE %s", code)
+	}
+	wireRequireOK(t, c.query(t, "ROLLBACK"), 'I')
+	return func(to, want string) {
+		t.Helper()
+		msg := exec(to)
+		wireRequireOK(t, msg, 'I')
+		rows := wireRows(t, msg)
+		if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != want {
+			t.Fatalf("wire path to %s returned %v, want %s", to, rows, want)
+		}
+	}
+}
+
+func TestLiveRF3Graph(t *testing.T) {
+	db, _ := openLiveGraph(t)
+	ctx := t.Context()
+	liveExec(t, db, liveRail)
+	liveExec(t, db, "INSERT INTO cities (id,label) VALUES (0,'A'),(2,'B'),(3,'C'),(4294967295,'D')")
+	left, right := splitServices(t, db)
+	liveExec(t, db, fmt.Sprintf("INSERT INTO services (id,origin,destination) VALUES (%d,0,2),(%d,2,3),(300,3,0)", left, right))
+	p, err := db.Prepare(ctx, liveDistance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(from, to, want int64) {
+		t.Helper()
+		var rows vibedb.Cursor
+		if err := p.QueryInto(ctx, []any{from, to}, &rows); err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatal("no row")
+		}
+		if got, ok := rows.Cell(0).Int64(); want < 0 && !rows.Cell(0).IsNull() || want >= 0 && (!ok || got != want) {
+			t.Fatalf("%d -> %d got %d,%t want %d", from, to, got, ok, want)
+		}
+	}
+	check(0, 3, 2)
+	wirePath := liveWirePath(t, db)
+	wirePath("3", "2")
+	check(9, 9, -1)
+	check(4294967295, 4294967295, 0)
+	g := db.session.liveGraphs
+	original := g.data
+	fault := &graphFault{ReplicatedRoundTripper: original.client}
+	g.data, err = NewReplicatedExecutor(fault, 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.session.backend.OpenSession(ctx, pgwire.SessionIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	fault.beforeBarrier = func() { liveExec(t, other, "INSERT INTO cities (id,label) VALUES (8,'E')") }
+	var rejected vibedb.Cursor
+	if err := p.QueryInto(ctx, []any{0, 3}, &rejected); !errors.Is(err, driver.ErrTransactionConflict) || fault.beforeBarrier != nil {
+		t.Fatalf("mixed reads: %v", err)
+	}
+	fault.missing = "right"
+	if err := p.QueryInto(ctx, []any{0, 3}, &rejected); err == nil {
+		t.Fatal("missing edge owner reported as unreachable")
+	}
+	g.data = original
+	check(0, 3, 2)
+	if err := db.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.QueryInto(ctx, []any{0, 3}, &rejected); err == nil {
+		t.Fatal("ignored pending transaction")
+	}
+	if err := db.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	liveExec(t, db, fmt.Sprintf("UPDATE services SET destination=4294967295 WHERE id=%d", right))
+	check(0, 3, -1)
+	check(0, 4294967295, 2)
+	wirePath("4294967295", "2")
+	liveExec(t, db, fmt.Sprintf("DELETE FROM services WHERE id=%d", left))
+	check(0, 4294967295, -1)
+	wirePath("4294967295", "<NULL>")
+	var rows vibedb.Cursor
+	if err := db.QueryInto(ctx, "SELECT graph_node_count('rail'),graph_reachable('rail',2,4294967295)", nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal("no count")
+	}
+	if n, ok := rows.Cell(0).Int64(); !ok || n != 5 {
+		t.Fatal(n, ok)
+	}
+	if yes, ok := rows.Cell(1).Bool(); !ok || !yes {
+		t.Fatal(yes, ok)
+	}
+	rows.Close()
+	if err := other.QueryInto(ctx, liveDistance, []any{2, int64(4294967295)}, &rows); err == nil {
+		t.Fatal("session graph leaked")
+	}
+	// Reuse the native wire client against the same three live groups.
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- vibedb.ServeRemote(context.Background(), a, other) }()
+	remote, err := vibedb.OpenRemote(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Close()
+	liveExec(t, remote, liveRail)
+	if err := remote.QueryInto(ctx, liveDistance, []any{2, int64(4294967295)}, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal("no remote row")
+	}
+	if got, ok := rows.Cell(0).Int64(); !ok || got != 1 {
+		t.Fatal(got, ok)
+	}
+	rows.Close()
+	remote.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Force a continuation across TLS. The only useful edge follows 48
+	// parallel self loops on the same owner. The first page fills exactly.
+	var batch strings.Builder
+	batch.WriteString("INSERT INTO services (id,origin,destination) VALUES ")
+	for id, n := 400, 0; n < 49 && id < 2000; id++ {
+		v, err := distribution.NewNumber(strconv.Itoa(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		point, err := g.plan.edge.mapper.PointFor([]distribution.Scalar{v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, ok := g.plan.edge.manifest.ResolvePointTarget(point)
+		if !ok {
+			t.Fatal("owner")
+		}
+		if owner.Shard != "left" {
+			continue
+		}
+		if n != 0 {
+			batch.WriteByte(',')
+		}
+		dst := int64(8)
+		if n == 48 {
+			dst = 4294967295
+		}
+		fmt.Fprintf(&batch, "(%d,8,%d)", id, dst)
+		n++
+	}
+	liveExec(t, db, batch.String())
+	fault.missing = ""
+	g.data, err = NewReplicatedExecutor(fault, 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetIntermediateLimit(g.plan.routeBytes + 1024); err != nil {
+		t.Fatal(err)
+	}
+	check(8, 4294967295, 1)
+	if fault.continuations == 0 {
+		t.Fatal("no resume request")
+	}
+	if err := db.SetIntermediateLimit(0); err != nil {
+		t.Fatal(err)
+	}
+	g.data = original
+	liveExec(t, db, "DROP PROPERTY GRAPH rail")
+	if err := p.QueryInto(ctx, []any{0, 3}, &rows); err == nil {
+		t.Fatal("dropped graph is still accessible")
+	}
+}
+
+func BenchmarkLiveRF3Graph(b *testing.B) {
+	db, _ := openLiveGraph(b)
+	liveExec(b, db, liveRail)
+	liveExec(b, db, "INSERT INTO cities (id,label) VALUES (0,'A'),(2,'B'),(3,'C')")
+	left, right := splitServices(b, db)
+	liveExec(b, db, fmt.Sprintf("INSERT INTO services (id,origin,destination) VALUES (%d,0,2),(%d,2,3)", left, right))
+	ctx := b.Context()
+	p, err := db.Prepare(ctx, liveDistance)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	var rows vibedb.Cursor
+	args := []any{0, 3}
+	run := func() {
+		if err := p.QueryInto(ctx, args, &rows); err != nil {
+			b.Fatal(err)
+		}
+		if !rows.Next() {
+			b.Fatal("no row")
+		}
+		if v, ok := rows.Cell(0).Int64(); !ok || v != 2 {
+			b.Fatal(v, ok)
+		}
+		rows.Close()
+	}
+	run()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		run()
+	}
+}

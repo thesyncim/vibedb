@@ -41,6 +41,7 @@ type liveRF3BundleShardSpec struct {
 	baseTable     string
 	baseCreateSQL string
 	globalIndexes []sqldriver.ReplicatedGlobalIndexRelation
+	localIndexSQL string
 	nodeBase      byte
 	groupSalt     byte
 	endpointPref  string
@@ -131,6 +132,9 @@ func startLiveRF3BundleShardGroup(
 			return prepErr
 		}
 		ddlErr := execDDL(spec.baseCreateSQL)
+		if ddlErr == nil && spec.localIndexSQL != "" {
+			ddlErr = execDDL(spec.localIndexSQL)
+		}
 		for _, gidx := range spec.globalIndexes {
 			if ddlErr != nil {
 				break

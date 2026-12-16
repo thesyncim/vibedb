@@ -204,12 +204,20 @@ func (s *Snapshot) ReplicatedTableDeclarations() []ReplicatedTableDeclaration {
 	return result
 }
 
-func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
+// lookupDeclaration borrows immutable metadata for the lifetime of s.
+func (s *Snapshot) lookupDeclaration(table string) (driver.TableInfo, bool) {
 	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
 	if !found {
 		return driver.TableInfo{}, false
 	}
-	info := s.replicatedTableDeclarations[i].info
+	return s.replicatedTableDeclarations[i].info, true
+}
+
+func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
+	info, ok := s.lookupDeclaration(table)
+	if !ok {
+		return driver.TableInfo{}, false
+	}
 	info.PrimaryKeys = slices.Clone(info.PrimaryKeys)
 	info.Columns = slices.Clone(info.Columns)
 	info.Checks = slices.Clone(info.Checks)

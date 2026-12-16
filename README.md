@@ -146,11 +146,15 @@ DELETE FROM services WHERE id = 1;
 SELECT graph_distance('rail', 10, 30);  -- NULL
 ```
 
-The graph name lasts for the session. Memory and file sessions, including
-native TCP clients of either, read current rows. For distributed traversal,
-[export indexed ranges](docs/api/sql.md#export-a-graph-to-shards) and query
-the published snapshot by name. The [builder example](examples/graph/main.go)
-shows how to edit a sealed graph directly in Go.
+The graph name lasts for the session. Memory, file and
+[replicated sessions](docs/api/sql.md#read-live-replicated-edges) use the
+same SQL, including over native TCP. On an RF3 cluster, run each graph
+query in autocommit. The next execution sees committed edits through the
+source index. No export or refresh is needed.
+
+For repeated analysis of a fixed generation, [export indexed ranges](docs/api/sql.md#export-a-graph-to-shards).
+The [builder example](examples/graph/main.go) shows how to edit a sealed
+graph directly in Go.
 
 ## Switch between memory, disk and a cluster
 

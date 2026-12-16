@@ -158,17 +158,54 @@ the temporary binding on each new session. Persistent graph DDL, labels,
 filters, composite vertex keys and multiple element tables are unsupported.
 
 Use a literal graph name and a standalone scalar `SELECT` over one session
-graph. Bind both vertex IDs as usual. A prepared query sees the current
-statement snapshot, including the transaction's pending edits. A savepoint
+graph. Bind both vertex IDs as usual. In memory or on disk a prepared query
+sees the statement snapshot, including the transaction's pending edits. A savepoint
 rollback restores the old routes. Memory uses the outgoing foreign-key
 lookup. File sessions require a single-column exact index on the source
 and return an error if it disappears. No lookup builds an index.
 
-Breadth-first search keeps a queue and a set of visited IDs. A search can
-enqueue 65,536 vertices and inspect 1,048,576 adjacency or pending entries.
-For a file the exact-index workspace estimate must fit 16 MiB. A transaction
-checks pending edges on each expansion. Reaching a bound returns
-`driver.ErrGraphLimit`. An interrupted search never reports a missing route.
+Breadth-first search stores the IDs it has reached. The queue and lookup
+table use 12 bytes per slot, with extra space during growth. File reads
+also budget for the exact-index lookup and its output masks. A transaction
+checks pending edges on each expansion.
+
+Use `SetIntermediateLimit(bytes)` on a `vibedb.Session` or
+`gateway.SQLSession` before a walk. Zero restores the 64 MiB default and
+`-1` disables this limit. A positive `SetMemoryLimit` on an embedded session
+can lower the traversal budget further. Exceeding the graph workspace
+returns `driver.ErrGraphLimit`. An interrupted search never reports a
+missing route. Use a context deadline to bound elapsed time.
+
+### Read live replicated edges
+
+Use the same declaration and prepared statement through a gateway with RF3
+replicated SQL transport. The catalog must declare both tables, their keys
+and foreign keys, and a ready local exact index on the edge source. The
+session needs read access to both tables. Use strong autocommit reads.
+With PostgreSQL's extended protocol, give each graph declaration, read
+or drop its own Sync. You can reuse the named prepared statement across
+Sync points. Commit a write before querying the changed route. Explicit
+transactions, follower reads and historical reads cannot run a live walk.
+
+The gateway routes the endpoint checks by city ID. It sends up to 64 source
+IDs at a time to each edge shard because a service is placed by service ID.
+Each owner reads its source index at a quorum-confirmed version and sends
+back packed destination IDs. The gateway checks that the versions overlap
+before returning a row. A concurrent commit can cause a serialization
+conflict, even if it touched an unrelated route in the same group. Retry the
+whole statement. A lost shard, a changed schema or a limit error cannot
+produce an unreachable result.
+
+The gateway budgets for shard routes, a reusable reply of up to 64 KiB
+and the visited IDs. A busy origin can span many replies. Each continuation
+starts at the first unread edge key and must see the same applied index.
+The gateway keeps one page at a time. Each shard's index lookup must fit
+its own work budget. A full-range vertex count uses table metadata. A split
+range checks ownership as it scans the physical rows.
+
+The [replicated test](../../gateway/live_graph_test.go) changes a route,
+drops an edge, follows a continuation across TLS and exercises a concurrent
+write and an unavailable owner.
 
 ### Export a graph to shards
 
@@ -192,16 +229,16 @@ Import `github.com/thesyncim/vibedb/graph/sqlgraph`. Choose a disk-backed
 directory and an authenticated stream. The export writes a temporary mapping
 with both directions, one adjacency row at a time. It preserves parallel
 edges and supplies unweighted topology. The files live until the shard closes.
-A range with a missing vertex fails. Each row has the same probe budget as
-a local traversal. Publish a complete set of routes for the new generation
+A range with a missing vertex fails. Each row uses the local traversal
+workspace budget. Publish a complete set of routes for the new generation
 only after every range succeeds. Later edits need another explicit export.
 
 At the gateway, return `query.NamedGraph{Name: "rail", GraphReader: reader}`
 from `GraphForSession` for authorized identities. Here `reader` comes from
 `traversal.DistanceReader()`. Clients use the same named SQL functions.
 The [gateway test](../../gateway/sql_session_test.go) runs a prepared native
-query through three streams. The gateway currently reads published graphs.
-It does not maintain adjacency from replicated SQL writes.
+query through three streams. Exported graphs keep their published generation
+when the underlying SQL rows change.
 
 ### Query a sealed graph
 
@@ -268,8 +305,9 @@ For PostgreSQL clients, configure `pgwire.Options.GraphForSession` on an
 embedded server or `gateway.PostgreSQLBackend.GraphForSession` on the
 cluster gateway. Return nil for identities without graph access. The gateway
 supports standalone graph SELECTs. It does not distribute graph expressions
-inside scans of replicated SQL tables. SQL writes do not update a bound
-graph, and graph snapshots have their own lifetime outside SQL transactions.
+inside scans of replicated SQL tables. A reader installed through
+`GraphForSession` keeps its own generation outside SQL transactions.
+Use a [live session graph](#read-live-replicated-edges) to follow commits.
 
 ## In-memory limits
 

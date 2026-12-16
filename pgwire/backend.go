@@ -260,6 +260,13 @@ type BackendStatementParseReuser interface {
 	ReusableForParse() bool
 }
 
+// BackendStatementAutocommit identifies operations that establish their
+// own read cut or change state outside the transaction overlay. Such an
+// operation requires an idle session and its own extended-query batch.
+type BackendStatementAutocommit interface {
+	RequiresAutocommit() bool
+}
+
 // BackendStatementSessionLocal marks a prepared statement that operates on or
 // depends on session-scoped state (such as temporary tables) and therefore must
 // execute on the owning BackendSession rather than a pooled session or the

@@ -32,6 +32,25 @@ func (b *PostgreSQLBackend) OpenSession(ctx context.Context, id pgwire.SessionId
 	return &SQLSession{session: p, plans: make(map[*sqlPlan]struct{})}, nil
 }
 
+// SetIntermediateLimit configures the same byte budget used by embedded
+// sessions. Zero restores the default and -1 disables the session limit.
+func (s *SQLSession) SetIntermediateLimit(bytes int64) error {
+	if s.State() == driver.SessionClosed {
+		return driver.ErrSessionClosed
+	}
+	if s.current != nil {
+		return driver.ErrCursorOpen
+	}
+	if s.State() != driver.SessionIdle {
+		return driver.ErrTransactionActive
+	}
+	if bytes < -1 {
+		return ErrResultLimit
+	}
+	s.session.intermediate = bytes
+	return nil
+}
+
 func (s *SQLSession) State() driver.SessionState {
 	if s == nil || s.session == nil {
 		return driver.SessionClosed

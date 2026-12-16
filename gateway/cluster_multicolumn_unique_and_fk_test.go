@@ -30,7 +30,7 @@ import (
 )
 
 func openLiveRF3BundleGateway(
-	t *testing.T,
+	t testing.TB,
 	tlsAuth *gatewayTLSAuthority,
 	domain rafttransport.TrustDomain,
 	gatewayNode rafttransport.NodeID,

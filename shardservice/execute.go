@@ -215,7 +215,7 @@ func sealedRequestCapability(request *ShardRequest) (serviceauthz.Capability, bo
 	if request.mutationCapturePresent() {
 		return serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite, true
 	}
-	if request.Exchange.present() || request.GlobalIndexLookup.present() || request.DocumentScan.present() || request.FTSStats.present() {
+	if request.GraphRead.Present() || request.Exchange.present() || request.GlobalIndexLookup.present() || request.DocumentScan.present() || request.FTSStats.present() {
 		return serviceauthz.CapabilityDataRead, true
 	}
 	if request.SQL != "" {
@@ -462,6 +462,9 @@ func (c *shardConn) handleAdmitted(req *ShardRequest, write func(*ShardResponse)
 	}
 	if req.Repartition.present() {
 		return write(c.executeRepartition(req))
+	}
+	if req.GraphRead.Present() {
+		return write(NewErrorResponse(ErrorMalformedRequest, "graph reads require a replicated data cut"))
 	}
 	if req.GlobalIndexLookup.present() {
 		return write(c.executeGlobalIndexLookup(req))

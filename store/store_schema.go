@@ -235,6 +235,36 @@ func (s *Schema) Valid() bool {
 	return true
 }
 
+// FieldOrdinal resolves a path in canonical order. An ordinal is valid only
+// for the same schema identity.
+func (s *Schema) FieldOrdinal(path string) (int, bool) {
+	if s == nil {
+		return 0, false
+	}
+	return slices.BinarySearchFunc(s.fields, path, func(f compiledStoreSchemaField, path string) int { return strings.Compare(f.path, path) })
+}
+
+// FieldAt returns one immutable constraint without copying the entire schema.
+func (s *Schema) FieldAt(i int) (SchemaField, bool) {
+	if s == nil || i < 0 || i >= len(s.fields) {
+		return SchemaField{}, false
+	}
+	f := &s.fields[i]
+	return SchemaField{Path: f.path, Types: f.types, Required: f.required}, true
+}
+
+// RawField evaluates an already compiled field pointer. The result borrows doc.
+func (s *Schema) RawField(i int, doc []byte) ([]byte, bool, error) {
+	if s == nil || i < 0 || i >= len(s.fields) {
+		return nil, false, ErrSchemaDefinition
+	}
+	v, ok, err := s.fields[i].pointer.GetRaw(doc)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return v.Bytes(), true, nil
+}
+
 // Definition returns an independent canonical declarative copy of s.
 func (s *Schema) Definition() SchemaDefinition {
 	if s == nil {

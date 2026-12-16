@@ -203,9 +203,8 @@ func (s *Session) SetResultLimits(rows int, bytes int64) error {
 
 // SetIntermediateLimit configures the statement-wide byte allowance shared by
 // relation-valued subplans, including derived tables, predicate subqueries,
-// and CTE materializations. Zero selects the query package default and -1
-// disables the limit. The option is only read when a statement has nested
-// relational work, so configuring it adds no branch to ordinary row loops.
+// and CTE materializations. It also bounds the workspace for a session graph
+// traversal. Zero selects the query package default and -1 disables the limit.
 // Configure a session before preparing or executing statements.
 func (s *Session) SetIntermediateLimit(bytes int64) error {
 	if err := s.live(); err != nil {

@@ -1,0 +1,480 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"math"
+	"strconv"
+	"unsafe"
+
+	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/shardservice"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// A page bounds one reply, regardless of vertex degree.
+const graphPageBytes = 64 << 10
+
+func (s *postgresSession) graphBudget() int64 {
+	if s.intermediate == 0 {
+		return query.DefaultIntermediateBytes
+	}
+	return s.intermediate
+}
+
+type liveGraphPlan struct {
+	definition      driver.SessionGraphDefinition
+	vertices, edges graphwalk.Probe
+	generation      uint64
+	vertex, edge    replicatedTableResolvePrep
+	groups          []ReplicatedRoute
+	edgeBase        int
+	routeBytes      int64
+}
+
+// One workspace per interested session, shared across statements and names.
+// The cached plan contains routes and column paths only. No data snapshot or
+// adjacency survives the statement.
+type liveGraphCatalog struct {
+	s              *postgresSession
+	data           *ReplicatedExecutor
+	names          map[string]driver.SessionGraphDefinition
+	plan           liveGraphPlan
+	lease          catalogLease
+	active         string
+	applied        []uint64
+	last           int
+	pageBytes      int64
+	resume         [replication.MaxMutationKeyBytes]byte
+	count          uint32
+	counted        bool
+	frontier       graphwalk.Frontier
+	memoryMark     int64
+	cached         bool
+	src, dst, hops uint32
+	found          bool
+	req            shardservice.ShardRequest
+	ids            [graphwalk.Batch * 4]byte
+	direct         shardservice.DirectSQLTarget
+	result         shardservice.GraphReadResult
+}
+
+func (g *liveGraphCatalog) check(ctx context.Context, d driver.SessionGraphDefinition) error {
+	if err := g.s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+		return err
+	}
+	return g.s.checkSelectRBAC(ctx, []driver.RBACRequirement{
+		{Table: d.Vertices, Priv: uint8(sqlast.PrivSelect)},
+		{Table: d.Edges, Priv: uint8(sqlast.PrivSelect)},
+	})
+}
+
+func graphColumn(t driver.TableInfo, path string) bool {
+	for _, c := range t.Columns {
+		if c.Path == path {
+			return c.Types == sqlast.TypeInteger && (c.Required || path == t.PrimaryKey)
+		}
+	}
+	return false
+}
+
+func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64) (liveGraphPlan, error) {
+	var p liveGraphPlan
+	if snap == nil {
+		return p, ErrNoCatalog
+	}
+	v, vok := snap.lookupDeclaration(d.Vertices)
+	e, eok := snap.lookupDeclaration(d.Edges)
+	if !vok || !eok {
+		return p, driver.ErrTableNotFound
+	}
+	if len(v.PrimaryKeys) != 1 || len(e.PrimaryKeys) != 1 || d.VertexKey != "" && d.VertexKey != v.PrimaryKey || d.EdgeKey != "" && d.EdgeKey != e.PrimaryKey ||
+		!graphColumn(v, v.PrimaryKey) || !graphColumn(e, d.Source) || !graphColumn(e, d.Target) {
+		return p, errors.New("gateway: expected scalar primary keys and non-null integer graph endpoints")
+	}
+	var src, dst bool
+	for _, fk := range e.ForeignKeys {
+		if len(fk.Columns) == 1 && fk.RefTable == v.Name && (len(fk.RefColumns) == 0 || len(fk.RefColumns) == 1 && fk.RefColumns[0] == v.PrimaryKey) {
+			src = src || fk.Columns[0] == d.Source
+			dst = dst || fk.Columns[0] == d.Target
+		}
+	}
+	if !src || !dst {
+		return p, driver.ErrInvalidForeignKey
+	}
+	indexes := snap.Indexes(e.Name)
+	indexed := false
+	for i := 0; i < indexes.Len(); i++ {
+		idx, _ := indexes.At(i)
+		if idx.Ready() && idx.Flags&IndexLocal != 0 && idx.PathCount == 1 && idx.Paths[0] == d.Source {
+			indexed = true
+			break
+		}
+	}
+	if !indexed {
+		return p, errors.New("gateway: a replicated graph needs a ready local exact index on the source column")
+	}
+	p.vertex, vok = snap.replicatedTableResolvePrepFor([]byte(v.Name))
+	p.edge, eok = snap.replicatedTableResolvePrepFor([]byte(e.Name))
+	if !vok || !eok {
+		return p, ErrReplicatedRoute
+	}
+	vSchema, eSchema := snap.declaredTableSchema(d.Vertices), snap.declaredTableSchema(d.Edges)
+	source, srcOK := eSchema.FieldOrdinal(d.Source)
+	target, dstOK := eSchema.FieldOrdinal(d.Target)
+	if vSchema == nil || !srcOK || !dstOK || max(source, target) >= math.MaxUint16 {
+		return p, ErrStaleGeneration
+	}
+	p.vertices = graphwalk.Probe{Relation: uint16(p.vertex.profile.Relation), SchemaHash: vSchema.Hash}
+	p.edges = graphwalk.Probe{Relation: uint16(p.edge.profile.Relation), SchemaHash: eSchema.Hash, Source: uint16(source + 1), Target: uint16(target + 1)}
+	p.definition, p.generation = d, snap.Generation()
+	if p.vertex.manifest == nil || p.edge.manifest == nil {
+		return p, ErrReplicatedRoute
+	}
+	n := p.vertex.manifest.ShardCount()
+	if p.edge.specName != p.vertex.specName {
+		n += p.edge.manifest.ShardCount()
+	}
+	const groupBytes = int64(unsafe.Sizeof(ReplicatedRoute{}) + ServingReplicaCount*unsafe.Sizeof(ReplicatedEndpoint{}) + 8)
+	p.routeBytes = int64(n) * groupBytes
+	if budget >= 0 && p.routeBytes >= budget {
+		return p, driver.ErrGraphLimit
+	}
+	p.groups = make([]ReplicatedRoute, 0, n)
+	for i, prep := range []*replicatedTableResolvePrep{&p.vertex, &p.edge} {
+		if i == 1 {
+			if prep.specName == p.vertex.specName {
+				break
+			}
+			p.edgeBase = len(p.groups)
+		}
+		if prep.manifest == nil || prep.manifest.ShardCount() == 0 {
+			return p, ErrReplicatedRoute
+		}
+		for j := 0; j < prep.manifest.ShardCount(); j++ {
+			m, ok := prep.manifest.ShardMetadataAt(j)
+			route, found := snap.ResolveReplicatedRoute(prep.specName, m.ID, nil)
+			if !ok || !found || route.AllocationGeneration != uint64(m.AllocationGeneration) || route.Command.OwnershipEpoch != uint64(m.Epoch) || route.Command.SchemaGeneration != prep.profile.SchemaGeneration {
+				return p, ErrStaleGeneration
+			}
+			p.groups = append(p.groups, route)
+		}
+	}
+	return p, nil
+}
+
+func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.GraphReader, error) {
+	d, ok := g.names[name]
+	if !ok {
+		return nil, nil
+	}
+	if g.active != "" {
+		if name != g.active {
+			return nil, errors.New("gateway: use one live graph per statement")
+		}
+		return g, nil
+	}
+	if g.s.state != driver.SessionIdle || g.s.distTx != nil || g.s.readPolicy != shardservice.ReadStrong {
+		return nil, errors.New("gateway: a live graph requires a strong autocommit read")
+	}
+	if err := g.check(ctx, d); err != nil {
+		return nil, err
+	}
+	g.lease = g.s.backend.Executor.catalog.pinCurrent()
+	snap := g.lease.snapshot
+	if snap == nil {
+		return nil, ErrNoCatalog
+	}
+	if g.plan.generation != snap.Generation() || g.plan.definition != d {
+		p, err := planLiveGraph(snap, d, g.s.graphBudget())
+		if err != nil {
+			return nil, err
+		}
+		g.plan = p
+	}
+	if cap(g.applied) < len(g.plan.groups) {
+		g.applied = make([]uint64, len(g.plan.groups))
+	}
+	g.applied = g.applied[:len(g.plan.groups)]
+	clear(g.applied)
+	g.last, g.counted = -1, false
+	g.pageBytes = graphPageBytes
+	g.frontier.Limit = -1
+	if limit := g.s.graphBudget(); limit >= 0 {
+		available := limit - g.plan.routeBytes
+		if available < 1024 {
+			return nil, driver.ErrGraphLimit
+		}
+		g.pageBytes = min(g.pageBytes, available/2)
+		g.frontier.Limit = available - g.pageBytes
+	}
+	if g.frontier.Limit >= 0 && g.frontier.Bytes() > g.frontier.Limit {
+		g.frontier.Reset()
+	}
+	if g.frontier.Charge == nil {
+		g.frontier.Charge = g.charge
+	}
+
+	g.cached, g.count, g.memoryMark = false, 0, 0
+	g.active = name
+	return g, nil
+}
+
+func (g *liveGraphCatalog) charge(frontier int64) error {
+	return g.s.statementMemory().RaiseOwned(&g.memoryMark, g.plan.routeBytes+g.pageBytes+frontier)
+}
+
+func (g *liveGraphCatalog) finish() {
+	g.lease.release()
+	g.lease = catalogLease{}
+	g.active = ""
+	g.result.Trim()
+	if g.frontier.Bytes() > 1<<20 {
+		g.frontier = graphwalk.Frontier{}
+	}
+}
+
+// The final successful probe supplies the common linearization point. All
+// prior reads of its group returned that same applied index. Every other
+// observed group must still have that index at a subsequent quorum barrier.
+// A concurrent mutation (even an unrelated one) can force a retry. Never
+// report a negative traversal or emit a partial scalar on a failed check.
+func (g *liveGraphCatalog) validate(ctx context.Context) error {
+	for i, old := range g.applied {
+		if old == 0 || i == g.last {
+			continue
+		}
+		now, err := g.data.replicatedReadBarrier(ctx, g.plan.groups[i], g.req.Authority, false)
+		if err != nil {
+			return err
+		}
+		if now != old {
+			return driver.ErrTransactionConflict
+		}
+	}
+	if g.s.backend.Executor.catalog.Current() != g.lease.snapshot {
+		return ErrStaleGeneration
+	}
+	return ctx.Err()
+}
+
+func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Probe) (graphwalk.Page, error) {
+	if g.s.flag.Canceled() {
+		return graphwalk.Page{}, query.ErrCanceled
+	}
+	if err := ctx.Err(); err != nil {
+		return graphwalk.Page{}, err
+	}
+	route := g.plan.groups[i]
+	req := &g.req
+	req.Authority = g.s.authority
+	req.GraphRead = probe
+	req.Distribution, req.Shard = route.Distribution, route.Shard
+	req.AllocationGeneration = distribution.ShardAllocationGeneration(route.AllocationGeneration)
+	req.RoutingVersion = distribution.RoutingVersion(route.Command.RoutingVersion)
+	req.OwnershipEpoch = distribution.OwnershipEpoch(route.Command.OwnershipEpoch)
+	req.ExecutionMode, req.ReadPolicy = shardservice.ExecutionReadOnly, shardservice.ReadStrong
+	limit := g.pageBytes
+	if probe.Source == 0 {
+		limit = 128
+	}
+	if err := g.charge(g.frontier.Bytes()); err != nil {
+		return graphwalk.Page{}, err
+	}
+	req.MaxRows, req.MaxResultBytes = 1, uint64(limit)
+	g.direct.Graph = &g.result
+	var applied uint64
+	resp, _, err := g.data.querySQLDirect(ctx, route, req, &g.direct, &applied)
+	if err != nil {
+		return graphwalk.Page{}, err
+	}
+	if applied == 0 || g.applied[i] != 0 && g.applied[i] != applied {
+		return graphwalk.Page{}, driver.ErrTransactionConflict
+	}
+	g.applied[i], g.last = applied, i
+	page, err := resp.GraphPage()
+	if err != nil {
+		return graphwalk.Page{}, err
+	}
+	if len(page.IDs)+len(page.Next) > int(limit)-64 {
+		return graphwalk.Page{}, graphwalk.ErrPage
+	}
+	if len(page.Next) > 0 {
+		if probe.Source == 0 || 4*int(page.Skip) >= len(probe.IDs) || page.Skip == 0 && bytes.Compare(page.Next, probe.Start) <= 0 {
+			return graphwalk.Page{}, graphwalk.ErrPage
+		}
+	}
+	return page, nil
+}
+
+func (g *liveGraphCatalog) NodeCount() uint32 { return g.count }
+
+func (g *liveGraphCatalog) NodeCountContext(ctx context.Context) (uint32, error) {
+	if !g.counted {
+		var n uint64
+		for i := 0; i < g.plan.vertex.manifest.ShardCount(); i++ {
+			page, err := g.read(ctx, i, g.plan.vertices)
+			ids := page.IDs
+			if err != nil {
+				return 0, err
+			}
+			if len(ids) != 4 {
+				return 0, ErrReplicatedRoute
+			}
+			n += uint64(binary.LittleEndian.Uint32(ids))
+			if n > math.MaxUint32 {
+				return 0, driver.ErrGraphLimit
+			}
+		}
+		g.count, g.counted = uint32(n), true
+	}
+	return g.count, nil
+}
+
+// Route vertices by their primary key. Edge rows, in contrast, are usually
+// placed by service ID, so every edge group may have matches for an origin.
+func (g *liveGraphCatalog) owner(n uint32) (int, error) {
+	v := &g.plan.vertex
+	if v.manifest.ShardCount() == 1 {
+		return 0, nil
+	}
+	var buf [10]byte
+	value, err := distribution.NewNumber(byteview.String(strconv.AppendUint(buf[:0], uint64(n), 10)))
+	if err != nil {
+		return 0, err
+	}
+	point, err := v.mapper.PointFor([]distribution.Scalar{value})
+	if err != nil {
+		return 0, err
+	}
+	target, ok := v.manifest.ResolvePointTarget(point)
+	if !ok {
+		return 0, ErrReplicatedRoute
+	}
+	i, _ := manifestShardOrdinal(v.manifest, target.Shard)
+	if i < 0 {
+		return 0, ErrReplicatedRoute
+	}
+	return i, nil
+}
+
+func (g *liveGraphCatalog) endpoints(ctx context.Context, a, b uint32) (bool, error) {
+	first, err := g.owner(a)
+	if err != nil {
+		return false, err
+	}
+	last, err := g.owner(b)
+	if err != nil {
+		return false, err
+	}
+	ids := binary.LittleEndian.AppendUint32(g.ids[:0], a)
+	if a != b {
+		ids = binary.LittleEndian.AppendUint32(ids, b)
+	}
+	for len(ids) > 0 {
+		n := len(ids)
+		if first != last {
+			n = 4
+		}
+		probe := g.plan.vertices
+		probe.IDs = ids[:n]
+		page, err := g.read(ctx, first, probe)
+		got := page.IDs
+		if err != nil {
+			return false, err
+		}
+		if len(got) > n {
+			return false, ErrReplicatedRoute
+		}
+		if len(got) < n {
+			return false, nil
+		}
+		if !bytes.Equal(got, ids[:n]) {
+			return false, ErrReplicatedRoute
+		}
+		ids = ids[n:]
+		first = last
+	}
+	return true, nil
+}
+
+func (g *liveGraphCatalog) Distance(ctx context.Context, src, dst uint32) (uint32, bool, error) {
+	// A projection can request distance and reachability for the same
+	// pair. Share the completed walk only within this statement's cut.
+	if g.cached && src == g.src && dst == g.dst {
+		return g.hops, g.found, ctx.Err()
+	}
+	hops, found, err := g.walk(ctx, src, dst)
+	if err == nil {
+		g.cached, g.src, g.dst, g.hops, g.found = true, src, dst, hops, found
+	}
+	return hops, found, err
+}
+
+func (g *liveGraphCatalog) walk(ctx context.Context, src, dst uint32) (uint32, bool, error) {
+	ok, err := g.endpoints(ctx, src, dst)
+	if err != nil || !ok || src == dst {
+		return 0, ok, err
+	}
+	w := &g.frontier
+	w.Reset()
+	if err := w.Enqueue(src); err != nil {
+		return 0, false, err
+	}
+	probe := g.plan.edges
+	var depth uint32
+	for head := 0; head < len(w.Queue); {
+		depth++
+		for end := len(w.Queue); head < end; {
+			stop := min(head+graphwalk.Batch, end)
+			probe.IDs = g.ids[:0]
+			for _, v := range w.Queue[head:stop] {
+				probe.IDs = binary.LittleEndian.AppendUint32(probe.IDs, v)
+			}
+			head = stop
+			for i := g.plan.edgeBase; i < len(g.plan.groups); i++ {
+				found, err := g.expand(ctx, i, probe, dst)
+				if err != nil {
+					return 0, false, err
+				}
+				if found {
+					return depth, true, nil
+				}
+			}
+		}
+	}
+	return 0, false, nil
+}
+
+// A continuation is scoped to one owner and its applied index. The next
+// request can overwrite its predecessor's receive arena, so retain just the
+// bounded primary key and advance the slice of input IDs in place.
+func (g *liveGraphCatalog) expand(ctx context.Context, i int, probe graphwalk.Probe, dst uint32) (bool, error) {
+	for {
+		page, err := g.read(ctx, i, probe)
+		if err != nil {
+			return false, err
+		}
+		if graphwalk.Contains(page.IDs, dst) {
+			return true, nil
+		}
+		for ids := page.IDs; len(ids) > 0; ids = ids[4:] {
+			if err := g.frontier.Enqueue(binary.LittleEndian.Uint32(ids)); err != nil {
+				return false, err
+			}
+		}
+		if len(page.Next) == 0 {
+			return false, nil
+		}
+		probe.Start = append(g.resume[:0], page.Next...)
+		probe.IDs = probe.IDs[4*int(page.Skip):]
+	}
+}

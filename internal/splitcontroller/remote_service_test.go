@@ -3,6 +3,7 @@ package splitcontroller
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/shardcontrol"
 	"go.etcd.io/raft/v3"
 )
 
@@ -19,7 +21,10 @@ type testShardActionRuntime struct {
 	calls    int
 }
 
-type witnessedActionExecutorStub struct{ calls int }
+type witnessedActionExecutorStub struct {
+	calls int
+	run   func() error
+}
 
 func (stub *witnessedActionExecutorStub) ExecuteSplitAction(
 	context.Context, *Plan, Observation, Action,
@@ -34,6 +39,9 @@ func (stub *witnessedActionExecutorStub) ExecuteAuthorizedSplitAction(
 		return ErrRemoteExecution
 	}
 	stub.calls++
+	if stub.run != nil {
+		return stub.run()
+	}
 	return nil
 }
 
@@ -87,7 +95,8 @@ func TestRemoteActionServiceReconcilesExactRequestBeforeExecution(t *testing.T) 
 	}
 }
 
-func TestRemoteActionServiceExecutesGatewayWitnessWithoutShardController(t *testing.T) {
+func witnessedActionFixture(t *testing.T, probe sourceServingProbe) (*RemoteActionService, *witnessedActionExecutorStub, shardcontrol.Request, *RuntimeStoreLease) {
+	t.Helper()
 	plan, catalog, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
@@ -157,16 +166,120 @@ func TestRemoteActionServiceExecutesGatewayWitnessWithoutShardController(t *test
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	runtime, err := NewShardActionRuntimeDispatcher(grants)
+	var service *RemoteActionService
+	if probe != nil {
+		service, err = NewServingRemoteActionService(grants, probe)
+	} else {
+		runtime, runtimeErr := NewShardActionRuntimeDispatcher(grants)
+		if runtimeErr != nil {
+			t.Fatal(runtimeErr)
+		}
+		service, err = NewRemoteActionService(runtime)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := NewRemoteActionService(runtime)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return service, executor, request, lease
+}
+
+func TestRemoteActionServiceExecutesGatewayWitnessWithoutShardController(t *testing.T) {
+	service, executor, request, _ := witnessedActionFixture(t, nil)
 	response, err := service.ExecuteAction(t.Context(), rafttransport.PeerIdentity{}, request)
 	if err != nil || response.Code == 0 || executor.calls != 1 {
 		t.Fatalf("response=%+v calls=%d err=%v", response, executor.calls, err)
+	}
+}
+
+// Each terminal answer lets the controller advance to a new wave. It must
+// also retire the corresponding local intent before returning that answer.
+func TestWitnessSettlesBeforeStaleConflict(t *testing.T) {
+	service, executor, request, lease := witnessedActionFixture(t, nil)
+	first, next := witnessedRevisions(t, request)
+	executor.run = func() error { return errors.Join(ErrActionWitnessStale, ErrTopologyConflict) }
+	peer := rafttransport.PeerIdentity{}
+	response, err := service.ExecuteAction(t.Context(), peer, first)
+	if err != nil || response.Code != shardcontrol.ResultConflict {
+		t.Fatalf("stale code=%d err=%v", response.Code, err)
+	}
+	executor.run = nil
+	response, err = service.ExecuteAction(t.Context(), peer, next)
+	if err != nil || response.Code != shardcontrol.ResultAccepted || executor.calls != 2 {
+		t.Fatalf("next code=%d calls=%d err=%v", response.Code, executor.calls, err)
+	}
+	current, ok, err := lease.Load(RuntimeStateActionWitness, 0)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	w, err := OpenActionWitness(current.Payload)
+	if err != nil || !w.Settled || w.Step != next.Step {
+		t.Fatalf("settled=%t step=%x err=%v", w.Settled, w.Step, err)
+	}
+}
+
+func witnessedRevisions(t *testing.T, request shardcontrol.Request) (shardcontrol.Request, shardcontrol.Request) {
+	t.Helper()
+	action := Action{Kind: ActionKind(request.Action), Child: request.Child}
+	first, err := bindRemoteExecutionRevision(request, action, 38)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := bindRemoteExecutionRevision(request, action, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return first, next
+}
+
+func TestWitnessReplayAfterTermChange(t *testing.T) {
+	var current raftservice.ServingState
+	service, executor, request, _ := witnessedActionFixture(t, probeFunc(func(context.Context, raftmember.GroupKey) (raftservice.ServingState, error) {
+		return current, nil
+	}))
+	first, next := witnessedRevisions(t, request)
+	current, err := RemoteActionWitnessServing(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := rafttransport.PeerIdentity{}
+	executor.run = func() error { return ErrTopologyConflict }
+	if response, err := service.ExecuteAction(t.Context(), peer, first); !errors.Is(err, ErrTopologyConflict) || response.Code != 0 {
+		t.Fatalf("transient code=%d err=%v", response.Code, err)
+	}
+	if _, err := service.ExecuteAction(t.Context(), peer, next); !errors.Is(err, ErrRemoteExecution) || executor.calls != 1 {
+		t.Fatalf("advanced past pending intent, calls=%d err=%v", executor.calls, err)
+	}
+
+	current.Status.Term++
+	if response, err := service.ExecuteAction(t.Context(), peer, first); err != nil || response.Code != shardcontrol.ResultConflict || executor.calls != 1 {
+		t.Fatalf("replay code=%d calls=%d err=%v", response.Code, executor.calls, err)
+	}
+
+	payload, err := openRemoteStepPayload(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload.Serving = appendWireServingState(current)
+	payload.PredecessorDigest = remoteStepPredecessorDigest(payload)
+	next.Payload, err = appendCanonicalVibeJSON(nil, &payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor.run = nil
+	if response, err := service.ExecuteAction(t.Context(), peer, next); err != nil || response.Code != shardcontrol.ResultAccepted || executor.calls != 2 {
+		t.Fatalf("next code=%d calls=%d err=%v", response.Code, executor.calls, err)
+	}
+}
+
+func TestWitnessStaleConflictRequiresDurableSettlement(t *testing.T) {
+	service, executor, request, lease := witnessedActionFixture(t, nil)
+	executor.run = func() error {
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+		return ErrActionWitnessStale
+	}
+	response, err := service.ExecuteAction(t.Context(), rafttransport.PeerIdentity{}, request)
+	if !errors.Is(err, ErrRuntimeStore) || errors.Is(err, ErrActionWitnessStale) || response.Code != 0 {
+		t.Fatalf("failed settlement code=%d err=%v", response.Code, err)
 	}
 }
