@@ -29,7 +29,9 @@ var (
 )
 
 // ReplicatedSQLBatchReadRequest is an ordered set of exact-primary-key SELECT
-// statements. There is no target-count ceiling: the packed request,
+// statements. Use SELECT "$doc" for a whole document on any table. A star
+// only qualifies when the catalog leaves it as a single document.
+// There is no target-count ceiling: the packed request,
 // result, and uint32 ordinal representation are the admission bounds.
 type ReplicatedSQLBatchReadRequest struct {
 	Queries        []Query
@@ -300,9 +302,12 @@ func replicatedSQLWholeDocumentPointSelect(
 		!replicatedSQLExactPrimaryFilter(statement, primaries) {
 		return false
 	}
+	// The parser labels the explicit document root "$doc". The empty
+	// source-zero path proves it is the root, even if a field is aliased "$doc".
 	column := statement.Columns[0]
 	return column.Agg == sqlast.AggNone && column.Path != nil &&
-		column.Window == nil && column.Scalar == nil && column.Alias == "" &&
+		column.Window == nil && column.Scalar == nil &&
+		(column.Alias == "" || column.Alias == sqlast.DocumentColumn) &&
 		column.Path.Source == 0 && column.Path.MergedUsing == 0 &&
 		len(column.Path.Segments) == 0
 }

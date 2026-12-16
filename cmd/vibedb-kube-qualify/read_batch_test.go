@@ -18,7 +18,7 @@ func TestQualificationUsesShippedRF3BatchRead(t *testing.T) {
 	raw := qualificationQuery()
 	if err := vibejson.Unmarshal(raw, &request); err != nil || request.Op != "read_batch" ||
 		request.Class != "interactive" || request.MaxResultBytes != qualificationMaxResponseBytes ||
-		len(request.Statements) != 1 || request.Statements[0].SQL != "SELECT * FROM documents WHERE id = ?" ||
+		len(request.Statements) != 1 || request.Statements[0].SQL != `SELECT "$doc" FROM documents WHERE id = ?` ||
 		len(request.Statements[0].Params) != 1 || request.Statements[0].Params[0] != (qualifyParam{Kind: "string", Text: "kind-proof"}) {
 		t.Fatalf("qualification left the native RF3 exact-point path: %s (%v)", raw, err)
 	}

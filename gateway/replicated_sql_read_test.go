@@ -21,7 +21,7 @@ func scatterSQLReadRequest(
 	request.Queries = make([]Query, len(fixture.request.Points))
 	for index := range fixture.request.Points {
 		request.Queries[index] = Query{
-			SQL: fmt.Sprintf("SELECT * FROM %s WHERE id = ?", fixture.request.Points[index].Table),
+			SQL: fmt.Sprintf(`SELECT "$doc" FROM %s WHERE id = ?`, fixture.request.Points[index].Table),
 			Params: []shardservice.Param{
 				shardservice.StringParam(fmt.Sprintf("key-%03d", index)),
 			},
@@ -62,7 +62,7 @@ func sameGroupSQLReadFixture(t testing.TB) (scatterCatalogFixture, ReplicatedSQL
 		fixture.request.Points = append(fixture.request.Points,
 			ReplicatedTableBatchPoint{Table: []byte(table), Key: key})
 		request.Queries = append(request.Queries, Query{
-			SQL:    "SELECT * FROM " + table + " WHERE id = ?",
+			SQL:    `SELECT "$doc" FROM ` + table + " WHERE id = ?",
 			Params: []shardservice.Param{shardservice.StringBytesParam(text)},
 		})
 		var replicas [ServingReplicaCount]ReplicatedEndpoint
@@ -76,6 +76,53 @@ func sameGroupSQLReadFixture(t testing.TB) (scatterCatalogFixture, ReplicatedSQL
 		fixture.routes = append(fixture.routes, resolved)
 	}
 	return fixture, request
+}
+
+func TestReplicatedSQLReadDeclaredDocumentProjection(t *testing.T) {
+	fixture, request := sameGroupSQLReadFixture(t)
+	snap := fixture.snapshot
+	if err := snap.attachReplicatedTableDeclarations([]ReplicatedTableDeclaration{{
+		Table: "accounts", CreateTable: `CREATE TABLE accounts (id TEXT PRIMARY KEY, note TEXT)`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var ws sqlBatchReadWorkspace
+	for _, text := range []string{
+		`SELECT "$doc" FROM accounts WHERE id = ?`,
+		`SELECT a."$doc" FROM accounts AS a WHERE a.id = ?`,
+	} {
+		request.Queries[0].SQL = text
+		// The other table has no declaration, so its star is still a document.
+		request.Queries[1].SQL = "SELECT * FROM messages WHERE id = ?"
+		points, err := lowerReplicatedSQLBatchReadInto(ctx, snap, request.Queries, &ws)
+		if err != nil || len(points) != 2 {
+			t.Fatalf("%s points=%d err=%v", text, len(points), err)
+		}
+		for i, point := range points {
+			want := fixture.request.Points[i]
+			if !bytes.Equal(point.Table, want.Table) || !bytes.Equal(point.Key, want.Key) {
+				t.Fatalf("point %d got %+v want %+v", i, point, want)
+			}
+		}
+		ws.reset()
+	}
+	for _, text := range []string{
+		"SELECT * FROM accounts WHERE id = ?",
+		"SELECT a.* FROM accounts a WHERE a.id = ?",
+		`SELECT id AS "$doc" FROM accounts WHERE id = ?`,
+		`SELECT "$doc".id AS "$doc" FROM accounts WHERE id = ?`,
+		`SELECT "$doc" FROM accounts WHERE note = ?`,
+	} {
+		if _, err := snap.Prepare(ctx, text); err != nil {
+			t.Fatalf("ordinary SQL rejected %s: %v", text, err)
+		}
+		request.Queries[0].SQL = text
+		if points, err := lowerReplicatedSQLBatchReadInto(ctx, snap, request.Queries, &ws); !errors.Is(err, ErrReplicatedSQLReadUnsupported) || points != nil {
+			t.Fatalf("%s points=%v err=%v", text, points, err)
+		}
+		ws.reset()
+	}
 }
 
 func TestReplicatedSQLReadSameGroupMultiRelationUsesOneCoherentCut(t *testing.T) {
