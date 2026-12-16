@@ -400,6 +400,9 @@ func (owners *ExecutionOwners) TryInboundBestEffort(ctx context.Context, inbound
 	owner, err := owners.owner(inbound.Group)
 	if err != nil {
 		if err == ErrExecutionGroup {
+			if release := inbound.HeartbeatRelease(); release != nil {
+				release()
+			}
 			owners.inboundDropped.Add(1)
 			return nil
 		}

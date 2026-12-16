@@ -379,7 +379,7 @@ func appendCanonicalOrdinaryMessage(dst []byte, m *pb.Message) []byte {
 func decodeCanonicalOrdinaryMessage(
 	payload []byte,
 	expectedFrom, expectedTo uint64,
-	slab *InboundDecodeSlab,
+	slab *InboundDecodeSlab, pool *heartbeatPool, slot **heartbeatSlot,
 ) (*pb.Message, error) {
 	if len(payload) > raftmodel.MaxInboundMessageBytes {
 		return nil, fmt.Errorf("%w: encoded Raft message exceeds bound", ErrFrameTooLarge)
@@ -546,13 +546,16 @@ func decodeCanonicalOrdinaryMessage(
 	}
 
 	var (
-		box        *decodedMessageSlab
-		inlineBuf  []byte
+		box       *decodedMessageSlab
+		inlineBuf []byte
 	)
 	if slab != nil {
 		slab.Reset()
 		box = &slab.box.decodedMessageSlab
 		inlineBuf = slab.box.contextBuf[:]
+	} else if pool != nil && len(rawContext) == 0 && (msgType == pb.MsgHeartbeat || msgType == pb.MsgHeartbeatResp) {
+		*slot = pool.take(fromVal)
+		box = &(*slot).box
 	} else if hasContext && len(rawContext) > 0 && len(rawContext) <= inlineContextBytes {
 		withCtx := new(decodedMessageWithContextSlab)
 		box = &withCtx.decodedMessageSlab
@@ -572,6 +575,9 @@ func decodeCanonicalOrdinaryMessage(
 	if seen&(1<<3) != 0 {
 		box.from = fromVal
 		msg.From = &box.from
+		if *slot != nil {
+			msg.From = (*slot).sender
+		}
 	}
 	if seen&(1<<4) != 0 {
 		box.term = termVal

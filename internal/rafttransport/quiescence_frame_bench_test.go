@@ -54,4 +54,16 @@ func BenchmarkMarkedHeartbeatFrame(b *testing.B) {
 			}
 		}
 	})
+	b.Run("StreamRecycle", func(b *testing.B) {
+		pool := newHeartbeatPool()
+		b.ReportAllocs()
+		b.SetBytes(int64(len(frame)))
+		for b.Loop() {
+			in, err := receiver.decodeInbound(identity, frame, nil, pool)
+			if err != nil {
+				b.Fatal(err)
+			}
+			in.HeartbeatRelease()()
+		}
+	})
 }
