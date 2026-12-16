@@ -156,6 +156,40 @@ func splitServices(t testing.TB, db *SQLSession) (int, int) {
 	return 0, 0
 }
 
+// Exercise PostgreSQL's extended protocol against a transactional gateway
+// without a separate autocommit writer. It normally wraps Execute in BEGIN.
+func liveWirePath(t *testing.T, db *SQLSession) func(string, string) {
+	t.Helper()
+	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	c := openSQLDiagnosticWireSession(t, server)
+	wireRequireOK(t, c.extendedQuery(t, liveRail), 'I')
+	typedProtocolPipeline(c.conn, wireParseFrame("path", "SELECT graph_distance('rail',$1,$2)"), typedProtocolFrame('S', nil))
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, c.conn, c.reader), 'I')
+	exec := func(to string) map[byte][][]byte {
+		typedProtocolPipeline(c.conn, wireExtendedBindParamsFrame("", "path", [][]byte{[]byte("0"), []byte(to)}),
+			wireExecuteFrame("", 0), typedProtocolFrame('S', nil))
+		return sqlDiagnosticProtocolMessages(t, c.conn, c.reader)
+	}
+	wireRequireOK(t, c.query(t, "BEGIN"), 'T')
+	if code := wireErrorSQLState(t, exec("3")); code != "25001" {
+		t.Fatalf("explicit transaction SQLSTATE %s", code)
+	}
+	wireRequireOK(t, c.query(t, "ROLLBACK"), 'I')
+	return func(to, want string) {
+		t.Helper()
+		msg := exec(to)
+		wireRequireOK(t, msg, 'I')
+		rows := wireRows(t, msg)
+		if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != want {
+			t.Fatalf("wire path to %s returned %v, want %s", to, rows, want)
+		}
+	}
+}
+
 func TestLiveRF3Graph(t *testing.T) {
 	db, _ := openLiveGraph(t)
 	ctx := t.Context()
@@ -183,6 +217,8 @@ func TestLiveRF3Graph(t *testing.T) {
 		}
 	}
 	check(0, 3, 2)
+	wirePath := liveWirePath(t, db)
+	wirePath("3", "2")
 	check(9, 9, -1)
 	check(4294967295, 4294967295, 0)
 	g := db.session.liveGraphs
@@ -220,8 +256,10 @@ func TestLiveRF3Graph(t *testing.T) {
 	liveExec(t, db, fmt.Sprintf("UPDATE services SET destination=4294967295 WHERE id=%d", right))
 	check(0, 3, -1)
 	check(0, 4294967295, 2)
+	wirePath("4294967295", "2")
 	liveExec(t, db, fmt.Sprintf("DELETE FROM services WHERE id=%d", left))
 	check(0, 4294967295, -1)
+	wirePath("4294967295", "<NULL>")
 	var rows vibedb.Cursor
 	if err := db.QueryInto(ctx, "SELECT graph_node_count('rail'),graph_reachable('rail',2,4294967295)", nil, &rows); err != nil {
 		t.Fatal(err)

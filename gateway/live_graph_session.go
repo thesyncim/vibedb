@@ -11,6 +11,21 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
+// The extended protocol normally opens an implicit transaction. A live
+// graph establishes its own validated read cut, so execute it on its own.
+// Ordinary reads and exported graphs keep the normal transaction policy.
+func (p *postgresStatement) RequiresAutocommit() bool {
+	if !p.local || p.session == nil || p.session.liveGraphs == nil || p.explain && !p.analyze {
+		return false
+	}
+	return p.compiled.ReferencesGraph(func(name string) bool {
+		_, ok := p.session.liveGraphs.names[name]
+		return ok
+	})
+}
+
+func (p *liveGraphStatement) RequiresAutocommit() bool { return true }
+
 // Only source-free scalar queries may open live graph reads. Validate after
 // every projection has run and before making even the first row visible.
 func (p *postgresStatement) runScalar(ctx context.Context, exec *query.Exec, args []any) (query.Cursor, error) {

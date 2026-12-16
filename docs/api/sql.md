@@ -182,8 +182,10 @@ Use the same declaration and prepared statement through a gateway with RF3
 replicated SQL transport. The catalog must declare both tables, their keys
 and foreign keys, and a ready local exact index on the edge source. The
 session needs read access to both tables. Use strong autocommit reads.
-Commit a write before querying the changed route. Explicit transactions,
-follower reads and historical reads cannot run a live walk.
+With PostgreSQL's extended protocol, give each graph declaration, read
+or drop its own Sync. You can reuse the named prepared statement across
+Sync points. Commit a write before querying the changed route. Explicit
+transactions, follower reads and historical reads cannot run a live walk.
 
 The gateway routes the endpoint checks by city ID. It sends up to 64 source
 IDs at a time to each edge shard because a service is placed by service ID.
