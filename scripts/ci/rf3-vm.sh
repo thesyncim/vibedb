@@ -18,8 +18,11 @@ table bridge rf3 {
 EOF
     ;;
   heal)
-    sudo nft list table bridge rf3
+    counters=$(sudo nft list table bridge rf3)
     sudo nft delete table bridge rf3
+    echo "$counters"
+    # Both directions must have dropped traffic.
+    test "$(grep -cE 'counter packets [1-9][0-9]* bytes' <<<"$counters")" -eq 2
     ;;
   setup)
     sudo apt-get update -qq

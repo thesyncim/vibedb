@@ -52,6 +52,9 @@ jobs:
           go test -c ./internal/raftservice -o "$RUNNER_TEMP/rf3.test"
           "$RUNNER_TEMP/rf3.test" -test.run='^$' -test.bench='^BenchmarkRF3PeerPartition$' -test.benchtime=1x -test.v | tee "$RUNNER_TEMP/partition.log"
           grep 'ms/failover' "$RUNNER_TEMP/partition.log"
+          for id in 1 2 3; do
+            grep -q '^--- PASS: TestRF3NativeServingProcessHelper' "$RUNNER_TEMP/voter-$id/guest.log"
+          done
           grep -h '^voter .* boot ' "$RUNNER_TEMP"/voter-*/guest.log | awk '{print $4}' | sort -u > "$RUNNER_TEMP/boots"
           test "$(wc -l < "$RUNNER_TEMP/boots")" -eq 3
       - uses: actions/upload-artifact@v4

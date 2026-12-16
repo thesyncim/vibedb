@@ -102,8 +102,12 @@ func (cluster *processRF3Cluster) partition(t testing.TB, id uint64, blocked boo
 		if blocked {
 			action = "cut"
 		}
-		if out, err := exec.CommandContext(t.Context(), runner, action, strconv.FormatUint(id, 10)).CombinedOutput(); err != nil {
+		out, err := exec.CommandContext(t.Context(), runner, action, strconv.FormatUint(id, 10)).CombinedOutput()
+		if err != nil {
 			t.Fatalf("VM %s: %v %s", action, err, out)
+		}
+		if !blocked {
+			t.Logf("bridge counters before healing: %s", out)
 		}
 		return
 	}
