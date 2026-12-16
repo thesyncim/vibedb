@@ -5,7 +5,6 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson"
@@ -18,7 +17,6 @@ type memoryUpdateScratch struct {
 	scalar  [4][64]byte
 	matched bool
 	visit   func([]byte, []byte) error
-	key     string
 }
 
 func (w *memoryUpdateScratch) match(_, _ []byte) error { w.matched = true; return nil }
@@ -45,13 +43,10 @@ func (c *conn) updateMemoryPoint(
 		w.visit = w.match
 		c.temps.updateScratch = w
 	}
-	// Do not retain a large row’s index or primary key after the call.
+	// Do not retain a large row’s index after the call.
 	defer func() {
 		if cap(w.tape) > 16<<10 {
 			w.tape = nil
-		}
-		if len(w.key) > maxRetainedFlatInsertBuf {
-			w.key = ""
 		}
 	}()
 	w.matched = false
@@ -60,8 +55,10 @@ func (c *conn) updateMemoryPoint(
 		return nil, err
 	}
 	var old []byte
+	var row int
 	if len(keys) == 1 && (!win.limited || win.limit > 0) {
-		if old = tbl.docs[keys[0]]; old != nil {
+		if _, row = tbl.rows.probe(keys[0]); row >= 0 {
+			old = tbl.rows.value(tbl.rows.order[row])
 			if err := filter.Add(nil, old); err != nil {
 				return nil, err
 			}
@@ -111,7 +108,7 @@ func (c *conn) updateMemoryPoint(
 				return nil, err
 			}
 		}
-		if nextKey != keys[0] && tbl.docs[nextKey] != nil {
+		if nextKey != keys[0] && tbl.rows.get(nextKey) != nil {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, nextKey)
 		}
 	}
@@ -136,34 +133,20 @@ func (c *conn) updateMemoryPoint(
 	}
 	var affected int64
 	if w.matched {
-		if len(tbl.fks) != 0 {
-			if w.key != nextKey {
-				w.key = strings.Clone(nextKey)
+		// The row owns its key. A variable-width edit that still fits needs
+		// no index update, and the borrowed predicate never escapes.
+		if nextKey == keys[0] {
+			tbl.rows.replace(row, doc, !c.inActiveTx())
+			if len(tbl.fks) != 0 {
+				tbl.publishFKs(tbl.rows.key(tbl.rows.order[row]))
 			}
-			if nextKey != keys[0] {
-				for i := range tbl.fks {
-					tbl.fks[i].unlink(keys[0])
-				}
-			}
-			tbl.publishFKs(w.key)
-		}
-		// Transaction snapshots share old bytes. Outside transactions,
-		// equal-length updates can reuse them without touching the map.
-		if !c.inActiveTx() && nextKey == keys[0] && len(old) == len(doc) {
-			copy(old, doc)
 		} else {
-			// Map assignment may replace the string header. Never publish
-			// either borrowed key buffer into the table.
-			if w.key != nextKey {
-				w.key = strings.Clone(nextKey)
+			for i := range tbl.fks {
+				tbl.fks[i].unlink(keys[0])
 			}
-			if nextKey != keys[0] {
-				tbl.deleteKey(keys[0])
-			}
-			if c.inActiveTx() || (cap(old) > maxRetainedFlatInsertBuf && len(doc) < cap(old)/2) {
-				old = nil
-			}
-			tbl.appendDoc(w.key, append(old[:0], doc...))
+			tbl.rows.remove(keys[0])
+			owned, _ := tbl.rows.insert(nextKey, doc)
+			tbl.publishFKs(owned)
 		}
 		affected = 1
 	}

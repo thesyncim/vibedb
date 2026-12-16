@@ -663,7 +663,7 @@ func (c *conn) tempJoinStats(name string) (planner.JoinTableStats, bool) {
 	if t == nil {
 		return planner.JoinTableStats{}, false
 	}
-	return planner.JoinTableStats{RowCount: uint64(len(t.docs))}, true
+	return planner.JoinTableStats{RowCount: uint64(t.rows.count)}, true
 }
 
 // optimizePreparedJoins wires persisted ANALYZE HLL/min-max statistics (or

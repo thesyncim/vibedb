@@ -202,7 +202,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	next := work.spare
 	work.spare = nil
 	if next == nil {
-		next = &tempTable{name: name, materialization: def, meta: &tableMeta{MaterializedView: &materializedViewMeta{Query: def.Query, Columns: def.Columns, Outputs: def.Outputs}}, syntheticPK: true, docs: make(map[string][]byte)}
+		next = &tempTable{name: name, materialization: def, meta: &tableMeta{MaterializedView: &materializedViewMeta{Query: def.Query, Columns: def.Columns, Outputs: def.Outputs}}, syntheticPK: true}
 	}
 	next.meta.MaterializedView.Populated = !noData
 	if old != nil {
@@ -233,14 +233,10 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 			return nil, err
 		}
 	}
-	for _, key := range next.order[count:] {
-		delete(next.docs, key)
-	}
-	clear(next.order[count:])
-	next.order = next.order[:count]
+	next.rows.rewind(count)
 	meta := next.meta
 	if len(meta.Indexes) > 0 {
-		if err := validateTempUniqueIndexOverDocs(next, meta.Indexes, next.docs); err != nil {
+		if err := validateTempUniqueIndexOverDocs(next, meta.Indexes, &next.rows); err != nil {
 			return nil, err
 		}
 	}
@@ -272,12 +268,12 @@ type memoryRefresh struct {
 }
 
 func reusableRefreshTable(t *tempTable) bool {
-	if cap(t.order) > 4096 {
+	if cap(t.rows.order) > 4096 {
 		return false
 	}
 	budget := 256 << 10
-	for _, doc := range t.docs {
-		budget -= cap(doc)
+	for _, page := range t.rows.pages {
+		budget -= cap(page.data)
 		if budget < 0 {
 			return false
 		}
@@ -297,10 +293,12 @@ func (w *memoryRefresh) fill(ctx context.Context, c *conn, rs *rows, t *tempTabl
 		if err = contextCheckpoint(ctx); err != nil {
 			return 0, err
 		}
-		if i == len(t.order) {
-			t.order = append(t.order, string(encodeMatViewRowKey(uint64(i))))
+		if i == t.rows.count {
+			doc := appendMaterializedRow(nil, &rs.cursor, w.keys)
+			t.rows.insert(string(encodeMatViewRowKey(uint64(i))), doc)
+		} else {
+			doc := appendMaterializedRow(t.rows.value(t.rows.order[i]), &rs.cursor, w.keys)
+			t.rows.replace(i, doc, true)
 		}
-		key := t.order[i]
-		t.docs[key] = appendMaterializedRow(t.docs[key], &rs.cursor, w.keys)
 	}
 }

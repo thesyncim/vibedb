@@ -11,6 +11,19 @@ See [performance evidence](../performance.md) for publication rules.
 
 ## Embedded SQL allocations
 
+Measure retained memory and bulk insert costs separately from point lookups.
+
+```sh
+GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkMemoryBatchInsert$' -benchmem -cpu=1 -benchtime=2x -count=3 .
+```
+
+Each operation loads 16,384 rows in batches of 64. The three key shapes
+use consecutive integers, sparse integers and text. The benchmark excludes
+fixture generation and truncation from timing. Compare `ns/row` for throughput,
+`heap-B/row` for retained Go heap and `scan-B/row` for the part the GC scans.
+Both memory figures subtract the empty table after GC. The ordinary `B/op`
+and `allocs/op` columns count all allocations for a complete load.
+
 Run the direct-session and adapter benchmarks from the repository root.
 
 ```sh
