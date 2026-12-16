@@ -6,16 +6,10 @@ import (
 	"fmt"
 )
 
-// AppendCommonPrimaryUnifiedLeafStarts appends the inclusive row index of each
-// range selected by the canonical class-5 packing planner. The first appended
-// index is zero. Records must be strictly key ordered. Their Slot fields are
-// planner scratch and may be changed; keys and values are only borrowed.
-//
-// builder is caller-owned reusable workspace. The planner is deterministic in
-// (seed, records) and is exactly the planner used by BuildPrimaryGraph: each
-// range contains at most 256 rows and selects the extent with the best encoded
-// bytes-per-row ratio. Runtime topology preparation therefore cannot acquire a
-// second, subtly different opinion about byte-aware primary-leaf boundaries.
+// AppendCommonPrimaryUnifiedLeafStarts splits an indexed mutation window
+// into independently placeable compact stripes. A full window that fits the
+// smallest extent is optimal. Larger payloads use the byte-aware planner.
+// Records must be strictly key ordered. Slot fields are placement scratch.
 func AppendCommonPrimaryUnifiedLeafStarts(
 	dst []int,
 	builder *UnifiedPrimaryLeafBuilder,
@@ -38,6 +32,17 @@ func AppendCommonPrimaryUnifiedLeafStarts(
 	for first := 0; first < len(records); {
 		dst = append(dst, first)
 		last := min(first+CommonPrimaryLeafWideSlots, len(records))
+		// The class-5 size estimate includes a hash directory that VCS1
+		// does not store. Try the actual wire format first, including its
+		// posting-slot map. A placement failure must still split the leaf.
+		window := records[first:last]
+		if PlaceCommonPrimaryLeafRecords(CommonPrimaryLeafWide, seed, window) == nil {
+			payload, err := BuildCompactPrimaryStripePayload(window, builder)
+			if err == nil && PageHeaderSize+len(payload)+PageTrailerSize <= CommonPrimaryLeafNarrowBytes {
+				first = last
+				continue
+			}
+		}
 		count, extent, err := planUnifiedLeaf(
 			builder, seed, records[first:last],
 		)

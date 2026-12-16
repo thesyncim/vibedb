@@ -280,6 +280,9 @@ func newTableResources(
 		storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages +
 		options.freeFoldLimit
 	collection := &Table{
+		syncReplacementCuts: options.Durability == DurabilitySync && options.Table.Schema != nil &&
+			!options.OpaqueValues && len(options.uniqueIndexIDs) == 0 && len(options.ColumnarCols) == 0 &&
+			options.SealedRecoveryJournalBytes == 0,
 		file: file, options: options, storeID: storeID, committer: committer, cache: cache,
 		holePunchDisabled: options.PhysicalCapacityBytes != 0,
 		syncCounters:      syncCounters,
@@ -354,6 +357,9 @@ func newTableResources(
 		),
 		primaryConcurrentContexts: concurrentContexts,
 		primaryConcurrentStripes:  concurrentStripes,
+	}
+	if overlay := collection.primaryUnifiedOverlay; overlay != nil {
+		overlay.tableOwned = true
 	}
 	if options.MaterializationDamageGranule != 0 {
 		imageArenaBytes := options.MaxPageSize + options.PageSize

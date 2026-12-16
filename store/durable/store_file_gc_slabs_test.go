@@ -42,6 +42,7 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 		name string
 		typ  reflect.Type
 	}{
+		{"primaryUnifiedOverlayRecord", reflect.TypeFor[primaryUnifiedOverlayRecord]()},
 		{"journalDeltaDesc", reflect.TypeFor[journalDeltaDesc]()},
 		{"primaryLiveTableSlot", reflect.TypeFor[primaryLiveTableSlot]()},
 		{"primaryExactTermRecord", reflect.TypeFor[primaryExactTermRecord]()},

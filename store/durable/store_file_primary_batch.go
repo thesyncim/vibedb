@@ -1295,7 +1295,7 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 			return ErrCheckpointGroupPressure
 		}
 	}
-	if count > cap(c.primaryPendingParents) {
+	if !c.reservePrimaryParents(count) {
 		return ErrCheckpointGroupPressure
 	}
 	if err := c.reservePrimaryVolatileRetiredCapacityLocked(
@@ -1347,7 +1347,7 @@ func (c *Table) appendPendingOverlayLeavesLocked(state *fileStoreState) error {
 		if present {
 			continue
 		}
-		if len(c.batchPrimaryLeaves) >= cap(c.primaryPendingParents) {
+		if !c.reservePrimaryParents(len(c.batchPrimaryLeaves) + 1) {
 			return ErrCheckpointGroupPressure
 		}
 		resident, routeErr := c.currentPrimaryResidentRoute(state, overlayKeys[i])
@@ -1466,7 +1466,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			// nothing is journaled, nothing is published.
 			return stagedPrimaryBatch{}, nil
 		}
-		if leafCount > cap(c.primaryPendingParents) {
+		if !c.reservePrimaryParents(leafCount) {
 			// More distinct leaves than one atomic generation can hold pending. This
 			// is the reservation ceiling; a batch that would exceed it is refused
 			// whole rather than split across generations.
@@ -2146,7 +2146,7 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 		return false, storeio.ErrInvalidWrite
 	}
 	requiredDirty += historyCharge
-	if len(c.primaryPendingParents)+newDistinct > cap(c.primaryPendingParents) {
+	if !c.reservePrimaryParents(len(c.primaryPendingParents) + newDistinct) {
 		if !checkpointOnPressure {
 			return false, ErrCheckpointGroupPressure
 		}

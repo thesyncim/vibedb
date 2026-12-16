@@ -190,7 +190,7 @@ type tempCatalog struct {
 	insertDocs      [][]byte
 	recycled        *memoryColumns
 	spareProjection *columnProjection
-	updateScratch   *memoryUpdateScratch
+	updateScratch   *columnUpdateScratch
 	extensions      *ext.Manager
 	readSnapshot    store.DatabaseSnapshot
 	views           map[string]*viewMeta

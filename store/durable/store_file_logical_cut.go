@@ -78,7 +78,7 @@ func fileLogicalDocumentCount(base uint64, delta int) (uint64, bool) {
 // smaller sibling journal used by Flush to persist a complete overlay suffix.
 // It simply has no per-mutation durable-journal acknowledgement.
 func (c *Table) packedLogicalCutEnabled() bool {
-	return c != nil && c.primaryConcurrentContexts != nil &&
+	return c != nil && (c.primaryConcurrentContexts != nil || c.syncReplacementCuts) &&
 		!c.packedLogicalCutDisabled.Load()
 }
 

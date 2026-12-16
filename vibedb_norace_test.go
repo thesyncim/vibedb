@@ -4,6 +4,8 @@ package vibedb_test
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -230,5 +232,51 @@ func TestPreparedRailMoveZeroAlloc(t *testing.T) {
 	run()
 	if got := testing.AllocsPerRun(1000, run); got != 0 {
 		t.Fatalf("moving the only child = %v allocations", got)
+	}
+}
+
+// Measure entire 32-commit windows to catch periodic descriptor allocation.
+func TestDurablePointCommitZeroAlloc(t *testing.T) {
+	// AllocsPerRun counts the whole process. Isolate the fsync loop from
+	// timers and network workers left draining by unrelated integration tests.
+	const child = "VIBEDB_POINT_COMMIT_ALLOC_CHILD"
+	if os.Getenv(child) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDurablePointCommitZeroAlloc$")
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("commit allocation check: %v\n%s", err, out)
+		}
+		return
+	}
+	ctx := t.Context()
+	s := durableScoreTable(t, filepath.Join(t.TempDir(), "scores.vdb"))
+	defer s.Close()
+	p, err := s.Prepare(ctx, "UPDATE scores SET team=?, score=? WHERE id=?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var id, score int64
+	var team string
+	args := []any{&team, &score, &id}
+	labels := [...]string{"blue", "gold", "teal", "pink"}
+	pass := 0
+	run := func() {
+		pass++
+		for i := range 32 {
+			id = int64(1 + i)
+			score = int64(1000 + i + pass)
+			team = labels[(int(id)+pass)%4]
+			if r, err := p.Exec(ctx, args); err != nil || r.RowsAffected != 1 {
+				t.Fatalf("update %d: %v", id, err)
+			}
+		}
+	}
+	// Warm all four label rotations before testing the full commit block.
+	for range len(labels) {
+		run()
+	}
+	if got := testing.AllocsPerRun(1, run); got != 0 {
+		t.Fatalf("32 journaled replacements allocated %g times", got)
 	}
 }

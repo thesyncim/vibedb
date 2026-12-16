@@ -84,12 +84,15 @@ GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkNativeSQLRows$' -cpu=1 -co
 ```
 
 The benchmark loads 16,384 and 65,536 rows with scores and four repeating
-team names. The `primary` and `team` cases use integer keys. The latter adds
-a secondary index on the team. The `text` case uses keys such as `item-123`.
-Prepared point reads and score updates rotate through keys. The benchmark
+team names. The `primary` case uses integer keys. Both `team` and `mutate`
+add an index on the team. The `text` case uses keys such as `item-123`.
+Prepared point operations rotate through keys. Updates change the score
+except in `mutate`, which changes the indexed team on every visit. The benchmark
 builds the lookup keys after measuring storage and before timing the reads.
 File runs reopen before timing.
-Each update commits separately.
+Each update commits separately. Compare the total file sizes of `team` and
+`primary` to estimate the cost of adding that index, including any change in
+the primary leaf layout. Free space retained for reuse also counts.
 
 Run in isolation. `heap-B/row` and `scan-B/row` measure changes in live Go heap
 and scannable heap after GC between the empty schema and the loaded table.
@@ -100,7 +103,11 @@ estimate of stack bytes scanned at the last GC. All three are process totals.
 `file-B/row` sums file lengths after a clean close, including indexes, catalog
 and journal. Repeated values compress well. Test your own data before sizing
 a deployment. `mallocs/update` shows fractional allocations that `allocs/op`
-rounds down.
+rounds down. Run `go test . -run '^TestDurablePointCommit'` to check a
+warmed block of 32 synchronous replacements and journal replay after process
+exit. Setup, scratch growth, checkpoints and queries that need a full snapshot
+can allocate. The write buffer reserves address space on demand and releases
+it at table close. Include process RSS when comparing total memory.
 
 ## Comparison methods
 

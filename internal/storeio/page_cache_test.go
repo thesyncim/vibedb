@@ -137,6 +137,43 @@ func TestPageCacheFrameHintBypassesTableAndChecksExactIdentity(t *testing.T) {
 	}
 }
 
+func TestPageCachePortablePrefetchStartsOnDemand(t *testing.T) {
+	file, storeID, refs := newPageCacheFixture(t, 3)
+	for i := range 12 {
+		cache, err := NewPageCache(file, PageCacheOptions{
+			PageSize: pageCacheTestPageSize, ResidentBytes: 3 * pageCacheTestPageSize,
+			StoreID: storeID, Backend: BackendPortable, PrefetchQueue: 3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := cache.Acquire(refs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+		if queued, err := cache.Prefetch(nil); err != nil || queued != 0 || cache.prefetch != nil {
+			t.Fatalf("point access started prefetch, queued=%d err=%v", queued, err)
+		}
+		if i == 0 {
+			if queued, err := cache.Prefetch(refs[1:]); err != nil || queued != 2 || cache.prefetch == nil {
+				t.Fatalf("first prefetch queued=%d err=%v", queued, err)
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := cache.Prefetch(refs)
+			done <- err
+		}()
+		if err := cache.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil && !errors.Is(err, ErrPageCacheClosed) {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestPageCachePrefetchOrderingAndHit(t *testing.T) {
 	file, storeID, refs := newPageCacheFixture(t, 3)
 	cache, err := NewPageCache(file, PageCacheOptions{

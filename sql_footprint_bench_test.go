@@ -19,7 +19,7 @@ import (
 // File sizes include the catalog, journal and indexes after a clean close.
 func BenchmarkNativeSQLRows(b *testing.B) {
 	for _, mode := range []string{"memory", "file"} {
-		for _, index := range []string{"primary", "team", "text"} {
+		for _, index := range []string{"primary", "team", "mutate", "text"} {
 			for _, n := range []int{16384, 65536} {
 				b.Run(fmt.Sprintf("%s/%s/%d", mode, index, n), func(b *testing.B) {
 					ctx := b.Context()
@@ -47,7 +47,7 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 					if _, err := db.Exec(ctx, "CREATE TABLE scores (id "+keyType+" PRIMARY KEY, score INTEGER NOT NULL, team TEXT NOT NULL)"); err != nil {
 						b.Fatal(err)
 					}
-					if index == "team" {
+					if index == "team" || index == "mutate" {
 						if _, err := db.Exec(ctx, "CREATE INDEX scores_by_team ON scores(team)"); err != nil {
 							b.Fatal(err)
 						}
@@ -147,13 +147,23 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 						}
 					})
 					b.Run("update", func(b *testing.B) {
-						p, err := db.Prepare(ctx, "UPDATE scores SET score=? WHERE id=?")
+						sql := "UPDATE scores SET score=? WHERE id=?"
+						if index == "mutate" {
+							sql = "UPDATE scores SET team=? WHERE id=?"
+						}
+						p, err := db.Prepare(ctx, sql)
 						if err != nil {
 							b.Fatal(err)
 						}
 						defer p.Close()
 						var id, score int64
 						args := []any{&score, &id}
+						teams := [...]string{"blue", "gold", "teal", "pink"}
+						var label string
+						if index == "mutate" {
+							args[0] = &label
+						}
+						var pass, seen int
 						var key string
 						if keys != nil {
 							args[1] = &key
@@ -164,6 +174,14 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 								key = keys[id]
 							}
 							score = (score + 1) % 997
+							if index == "mutate" {
+								label = teams[(int(id)+1+pass)%len(teams)]
+								seen++
+								if seen == n {
+									pass++
+									seen = 0
+								}
+							}
 							if r, err := p.Exec(ctx, args); err != nil || r.RowsAffected != 1 {
 								b.Fatalf("update %d: %v", r.RowsAffected, err)
 							}
@@ -204,7 +222,7 @@ func nativeRowMemory() nativeMemorySample {
 	}
 }
 
-func loadNativeRows(b *testing.B, db *vibedb.Session, n int, text bool) {
+func loadNativeRows(b testing.TB, db *vibedb.Session, n int, text bool) {
 	b.Helper()
 	const batch = 64
 	ctx := b.Context()

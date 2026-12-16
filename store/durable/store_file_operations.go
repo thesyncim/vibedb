@@ -307,15 +307,15 @@ func (c *Table) SnapshotLagExceeded() bool {
 	if c == nil || c.options.MaxSnapshotGenerationLag == 0 {
 		return false
 	}
-	state := c.state.Load()
-	if state == nil {
+	generation := c.Generation()
+	if generation == 0 {
 		return false
 	}
-	leases := c.leases.Stats(state.root.Generation)
-	if leases.Active == 0 || state.root.Generation <= leases.MinimumGeneration {
+	leases := c.leases.Stats(generation)
+	if leases.Active == 0 || generation <= leases.MinimumGeneration {
 		return false
 	}
-	return state.root.Generation-leases.MinimumGeneration > c.options.MaxSnapshotGenerationLag
+	return generation-leases.MinimumGeneration > c.options.MaxSnapshotGenerationLag
 }
 
 func (c *Table) Snapshot() (*Snapshot, error) {

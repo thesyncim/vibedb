@@ -10,8 +10,8 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-// memoryUpdateScratch belongs to one single-consumer catalog.
-type memoryUpdateScratch struct {
+// columnUpdateScratch belongs to a single connection or memory catalog.
+type columnUpdateScratch struct {
 	doc     []byte
 	tape    []vibejson.IndexEntry
 	scalar  [4][64]byte
@@ -19,7 +19,7 @@ type memoryUpdateScratch struct {
 	visit   func([]byte, []byte) error
 }
 
-func (w *memoryUpdateScratch) match(_, _ []byte) error { w.matched = true; return nil }
+func (w *columnUpdateScratch) match(_, _ []byte) error { w.matched = true; return nil }
 
 // A point update stages only the proposed row. All potentially failing work,
 // including RETURNING, precedes the single publication to the memory table.
@@ -39,7 +39,7 @@ func (c *conn) updateMemoryPoint(
 	}
 	w := c.temps.updateScratch
 	if w == nil {
-		w = new(memoryUpdateScratch)
+		w = new(columnUpdateScratch)
 		w.visit = w.match
 		c.temps.updateScratch = w
 	}

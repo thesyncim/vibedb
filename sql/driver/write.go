@@ -3747,6 +3747,41 @@ func (c *conn) updateLockedReturning(
 	return affectedResult(int64(len(keys))), nil
 }
 
+// readUpdatePoint resolves one equality under the SQL writer lock. AppendRaw
+// reads the current generation, including journaled replacements. Taking a
+// scan snapshot here would force the previous write to rebuild its parents.
+// The connection owns both the encoded key and preimage through publication.
+// Routes that can retain a seed beyond this operation use the ordinary path.
+func (c *conn) readUpdatePoint(ctx context.Context, stmt *query.DMLStatement, t *table, args []any, limits durable.Options) ([]string, bool, error) {
+	u := stmt.Tree().Update
+	if u.Filter == nil || u.Filter.Where == nil || u.Filter.Where.Kind != sqlast.ExprCompare ||
+		u.Filter.Where.Negated || u.Limit != nil || len(u.OrderBy) != 0 || stmt.HasUpdateExpressions() ||
+		t.collection == nil || t.isColumnar() || len(t.primaries) > 1 || !isPrimaryPredicate(u.Filter.Where, t.meta.PrimaryKey) ||
+		len(t.meta.ForeignKeys) != 0 || c.db.hasReferencingForeignKeysLocked(stmt.Table()) ||
+		c.db.hnsw != nil && c.db.hnsw.hasTableIndexes(stmt.Table()) ||
+		c.db.rangeIdx != nil && c.db.rangeIdx.hasTableEntries(stmt.Table()) ||
+		c.db.trgmIdx != nil && c.db.trgmIdx.hasTableIndexes(stmt.Table()) ||
+		c.db.sparseIdx != nil && c.db.sparseIdx.hasTableIndexes(stmt.Table()) ||
+		c.db.pgftsIdx != nil && c.db.pgftsIdx.hasTableIndexes(stmt.Table()) ||
+		t.collection.SnapshotLagExceeded() {
+		return nil, false, nil
+	}
+	keys, err := c.bindPointPredicateKeys(u.Filter.Where, args, limits.MaxKeyBytes)
+	if err != nil || len(keys) == 0 {
+		return nil, true, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, true, err
+	}
+	var found bool
+	c.pointRaw, found, err = t.collection.AppendRaw(c.pointRaw[:0], byteview.Bytes(keys[0]))
+	if err != nil || !found {
+		return nil, true, err
+	}
+	budget := mutationMatchBudget{table: stmt.Table(), maxDocuments: limits.MaxBatchDocuments, maxBytes: limits.MaxBatchBytes}
+	return keys, true, budget.admit(len(keys[0]))
+}
+
 func (c *conn) updateColumnsLockedReturning(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -3780,9 +3815,10 @@ func (c *conn) updateColumnsLockedReturning(
 	if jf := statement.JoinFilter(); jf != nil {
 		return c.updateFromJoinLockedReturning(ctx, statement, jf, args, t, assignments, limits, returning, returned)
 	}
-	keys, err := c.matchingKeysLocked(
-		ctx, statement, args, t, limits, 0,
-	)
+	keys, point, err := c.readUpdatePoint(ctx, statement, t, args, limits)
+	if !point && err == nil {
+		keys, err = c.matchingKeysLocked(ctx, statement, args, t, limits, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3803,12 +3839,13 @@ func (c *conn) updateColumnsLockedReturning(
 				"vibedb: selected UPDATE keys have no materialized table",
 			)
 		}
-		if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
-			return nil, snapshotErr
+		if !point {
+			if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
+				return nil, snapshotErr
+			}
+			defer c.insertSnapshot.Close()
+			c.pointRaw = c.pointRaw[:0]
 		}
-		defer c.insertSnapshot.Close()
-
-		c.pointRaw = c.pointRaw[:0]
 		defer c.resetPointRaw()
 		stagedBytes := 0
 		cancellable := contextCanCancel(ctx)
@@ -3818,20 +3855,31 @@ func (c *conn) updateColumnsLockedReturning(
 					return nil, err
 				}
 			}
-			var found bool
-			c.pointRaw, found, err = snapshotAppendRawForTable(
-				t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(key),
-			)
-			if err != nil {
-				return nil, err
+			var document []byte
+			if point {
+				if c.pointUpdate == nil {
+					c.pointUpdate = new(columnUpdateScratch)
+				}
+				document, err = applyColumnAssignmentsInto(c.pointUpdate, c.pointRaw, nil, assignments, args, nil, limits.MaxDocumentBytes, t.meta, &c.seqSession)
+				if cap(c.pointUpdate.tape) > 16<<10 {
+					c.pointUpdate.tape = nil
+				}
+			} else {
+				var found bool
+				c.pointRaw, found, err = snapshotAppendRawForTable(
+					t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(key),
+				)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					return nil, ErrTransactionConflict
+				}
+				document, err = materializeColumnAssignmentsWithMeta(
+					statement, &c.exec, c.pointRaw, assignments, args,
+					limits.MaxDocumentBytes, t.meta, &c.seqSession,
+				)
 			}
-			if !found {
-				return nil, ErrTransactionConflict
-			}
-			document, err := materializeColumnAssignmentsWithMeta(
-				statement, &c.exec, c.pointRaw, assignments, args,
-				limits.MaxDocumentBytes, t.meta, &c.seqSession,
-			)
 			if err != nil {
 				return nil, err
 			}
@@ -3884,7 +3932,9 @@ func (c *conn) updateColumnsLockedReturning(
 				}
 			}
 		}
-		_ = c.insertSnapshot.Close()
+		if !point {
+			_ = c.insertSnapshot.Close()
+		}
 	}
 	if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
 		return nil, err

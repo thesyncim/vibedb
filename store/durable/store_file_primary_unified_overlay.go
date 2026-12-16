@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/storemem"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -127,12 +128,14 @@ type primaryUnifiedOverlay struct {
 	// bounded allocation shape after publication starts.
 	backingBytes int
 	backingOnce  sync.Once
-	buckets      [primaryUnifiedOverlayBucketTable]primaryUnifiedOverlayBucket
+	// Only tables have a close barrier for epochs, leases and writers.
+	tableOwned bool
+	block      *storemem.Block
 	// bucketCount belongs to the writer, but an atomic keeps the directory's
 	// reset/publication protocol explicit alongside count and used.
 	bucketCount atomic.Uint32
 	// bucketLimit is the table's normalized runtime dirty-leaf bound. The
-	// fixed directory above is the 1,024-bucket maximum; explicit smaller
+	// fixed directory is the 1,024-bucket maximum; explicit smaller
 	// BufferCount or ResidentBytes configurations use only this prefix budget.
 	bucketLimit uint32
 	// dirtyByteLimit bounds the physical leaf extents plus conservative parent
@@ -170,6 +173,9 @@ type primaryUnifiedOverlay struct {
 	prepareBatchBuckets []primaryUnifiedOverlayBatchBucket
 	prepareBatchHashes  []primaryUnifiedOverlayBatchHash
 	prepareBatchKeys    []primaryUnifiedOverlayBatchKey
+
+	// Keep the pointer-free directory beyond the GC scan prefix.
+	buckets [primaryUnifiedOverlayBucketTable]primaryUnifiedOverlayBucket
 }
 
 type primaryUnifiedOverlayPrepared struct {
@@ -322,6 +328,21 @@ func newLazyPrimaryUnifiedOverlay(
 
 func (o *primaryUnifiedOverlay) ensureBacking() {
 	o.backingOnce.Do(func() {
+		// A single demand-paged mapping keeps the same admission limits and
+		// touches only the record and byte prefixes the table actually uses.
+		// Keep standalone overlays and a failed optional mapping on the heap.
+		const headsAt = primaryUnifiedOverlayRecords * primaryUnifiedOverlayRecordBytes
+		const arenaAt = headsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
+		if o.tableOwned && o.backingBytes <= int(^uint(0)>>1)-arenaAt {
+			if block, err := storemem.Allocate(arenaAt + o.backingBytes); err == nil {
+				data := block.Bytes()
+				o.block = block
+				o.records = unsafe.Slice((*primaryUnifiedOverlayRecord)(unsafe.Pointer(&data[0])), primaryUnifiedOverlayRecords)
+				o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[headsAt])), primaryUnifiedOverlayTable)
+				o.arena = data[arenaAt:]
+				return
+			}
+		}
 		o.records = make([]primaryUnifiedOverlayRecord, primaryUnifiedOverlayRecords)
 		o.heads = make([]atomic.Uint32, primaryUnifiedOverlayTable)
 		o.arena = make([]byte, o.backingBytes)
@@ -2376,7 +2397,15 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if !found {
 		nextRoot.DocumentCount++
 	}
-	nextState := overlay.nextState(state, nextRoot)
+	// A journaled replacement changes neither the physical root nor the
+	// document count. Publish the logical generation with the same atomic
+	// cut as concurrent writers, after sync and after installing both indexes.
+	// Inserts still publish a new state that includes the new count.
+	var nextState *fileStoreState
+	cut, packed := packFileLogicalCut(generation, 0)
+	if !packed || !found || !c.useSyncReplacementCut() {
+		nextState = overlay.nextState(state, nextRoot)
+	}
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
@@ -2387,8 +2416,13 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if !found && leafWasEmpty && router.ClearEmpty(route) {
 		c.removePrimaryEmptyLeaf()
 	}
-	c.pageValidator.update(nextState)
-	c.publishFileState(nextState)
+	if nextState == nil {
+		c.pageValidator.advanceGeneration(generation)
+		c.logicalCut.Store(cut)
+	} else {
+		c.pageValidator.update(nextState)
+		c.publishFileState(nextState)
+	}
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	return true, !found, false, nil
@@ -2565,6 +2599,9 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	for i := 0; i < count; i++ {
 		if c.primaryPendingParentIndex(buckets[i]) >= 0 {
 			continue
+		}
+		if !c.reservePrimaryParents(len(c.primaryPendingParents) + 1) {
+			return storeio.ErrCheckpointRequired
 		}
 		resident, ok := router.Route(keys[i])
 		if !ok || resident.Bucket != buckets[i] {

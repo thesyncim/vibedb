@@ -541,6 +541,23 @@ func (c *Table) unadmitPrimaryMutationFrames() {
 	c.primaryMutationAdmitted = c.primaryMutationAdmitted[:0]
 }
 
+// reservePrimaryParents runs under the writer lock before publication.
+// Only synchronous schema tables grow this workspace. Other lanes use
+// their preallocated slice capacity as the admission limit as before.
+func (c *Table) reservePrimaryParents(n int) bool {
+	if n <= cap(c.primaryPendingParents) {
+		return true
+	}
+	if n > c.primaryParentBudget {
+		return false
+	}
+	size := min(c.primaryParentBudget, max(n, 2*cap(c.primaryPendingParents)))
+	next := make([]filePrimaryPendingParent, len(c.primaryPendingParents), size)
+	copy(next, c.primaryPendingParents)
+	c.primaryPendingParents = next
+	return true
+}
+
 func (c *Table) ensureBufferedPrimaryMutationCapacity(
 	resident storeio.ResidentPrimaryRoute,
 	valueLen int,
@@ -559,7 +576,7 @@ func (c *Table) ensureBufferedPrimaryMutationCapacity(
 	}
 	c.clearPrimaryVolatileRetiredLocked()
 	if c.primaryPendingParentIndex(resident.Bucket) < 0 &&
-		len(c.primaryPendingParents) == cap(c.primaryPendingParents) {
+		!c.reservePrimaryParents(len(c.primaryPendingParents)+1) {
 		if err := c.checkpointBufferedLocked(); err != nil {
 			return err
 		}
@@ -692,7 +709,13 @@ func (c *Table) validatePrimarySchema(src []byte) error {
 	// entries; sizing the arena up front keeps a steady-state schema Put from
 	// growing it (mirrors the heap builder's segment scratch).
 	if cap(c.schemaIndexScratch) < len(src)+2 {
-		c.schemaIndexScratch = make([]vibejson.IndexEntry, 0, len(src)+2)
+		// A change of numeric width must not allocate another tape.
+		// Round small rows up within a bounded size class.
+		n := len(src) + 2
+		if n < 1024 {
+			n = (n + 63) &^ 63
+		}
+		c.schemaIndexScratch = make([]vibejson.IndexEntry, 0, n)
 	}
 	index, err := vibejson.BuildIndexOptions(
 		src, c.schemaIndexScratch[:0], c.options.Table.IndexOptions,
@@ -702,6 +725,42 @@ func (c *Table) validatePrimarySchema(src []byte) error {
 	}
 	c.schemaIndexScratch = index.Entries
 	return schema.ValidateIndex(index)
+}
+
+// These writes already sync the recovery journal under writer. Keep the
+// physical state immutable until the next fold. Recovery, online index work
+// and exceptional operations retain their established publication path.
+func (c *Table) useSyncReplacementCut() bool {
+	return c.syncReplacementCuts && c.packedLogicalCutEnabled() && c.syncJournalLane() &&
+		!c.journalBypass && !c.journalReplaying && !c.onlineIndexBuild.Load() &&
+		c.primaryTailSplit == nil && len(c.primaryPendingParents) == 0
+}
+
+// Try another journaled mutation on the current logical generation. Any
+// pressure, including the need to grow the journal, rejoins the ordinary
+// checkpoint path. The borrowed view cannot escape to an installed state.
+func (c *Table) putOnSyncCut(key, src []byte, canonicalReady bool) (bool, bool, error) {
+	if !c.useSyncReplacementCut() || !c.journal.Fits(c.options.MaxKeyBytes, max(c.options.InlineValueBytes, len(src))) {
+		return false, false, nil
+	}
+	view, ok := c.writerLogicalView()
+	if !ok || view.state == nil {
+		return false, false, storeio.ErrGenerationOrder
+	}
+	current := *view.state
+	current.root.Generation = view.generation
+	current.root.DocumentCount = view.documentCount
+	route, err := c.currentPrimaryResidentRoute(&current, key)
+	if err != nil {
+		return false, false, err
+	}
+	lease, err := c.primaryRouter.Load().AcquireLeaf(c.cache, route)
+	if err != nil {
+		return false, false, err
+	}
+	defer lease.Release()
+	handled, created, _, err := c.tryPrimaryUnifiedOverlayPut(&current, route, &lease, key, src, canonicalReady)
+	return handled, created, err
 }
 
 func (c *Table) putPrimary(
@@ -779,6 +838,9 @@ retryAfterUnifiedFold:
 	// physical state so every mature path below can continue to use root fields
 	// as its transaction base without learning a second metadata model.
 	if c.packedLogicalCutPending() {
+		if handled, inserted, err := c.putOnSyncCut(key, src, canonicalReady); handled || err != nil {
+			return inserted, err
+		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 			return false, err
 		}
@@ -1406,8 +1468,7 @@ func (c *Table) cowBufferedPrimaryMutation(
 	pendingIndex := c.primaryPendingParentIndex(resident.Bucket)
 	var pending filePrimaryPendingParent
 	if pendingIndex < 0 {
-		if len(c.primaryPendingParents) ==
-			cap(c.primaryPendingParents) {
+		if !c.reservePrimaryParents(len(c.primaryPendingParents) + 1) {
 			return storeio.PageRef{}, false, false,
 				storeio.ErrCheckpointRequired
 		}

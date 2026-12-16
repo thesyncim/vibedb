@@ -322,7 +322,6 @@ type PageCache struct {
 	activeLoads       int
 	prefetchCloseOnce sync.Once
 	prefetch          chan PageRef
-	done              chan struct{}
 	workers           sync.WaitGroup
 	readBackend       atomic.Uint32
 
@@ -378,8 +377,6 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 		evictionScratch: make(
 			[]uint32, normalized.MaxPageSize/normalized.PageSize,
 		),
-		prefetch: make(chan PageRef, normalized.PrefetchQueue),
-		done:     make(chan struct{}),
 	}
 	tableSize := 2
 	for tableSize < slotCount*2 {
@@ -388,18 +385,16 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 	c.table = make([]atomic.Uint32, tableSize)
 	c.resetOpenZonesLocked()
 	c.cond = sync.NewCond(&c.mu)
-	if err := c.startPrefetchWorkers(); err != nil {
+	if err := c.initReadBackend(); err != nil {
 		_ = releaseArena(arena)
 		return nil, err
 	}
-	go func() {
-		c.workers.Wait()
-		close(c.done)
-	}()
 	return c, nil
 }
 
-func (c *PageCache) startPrefetchWorkers() error {
+// Ring setup can fail and must finish during open. Portable point readers
+// and writers need neither a queue nor workers until the first prefetch.
+func (c *PageCache) initReadBackend() error {
 	if c.options.Backend != BackendPortable {
 		initialized := make(chan error)
 		c.workers.Add(1)
@@ -413,10 +408,6 @@ func (c *PageCache) startPrefetchWorkers() error {
 		c.workers.Wait()
 	}
 	c.readBackend.Store(uint32(BackendPortable))
-	c.workers.Add(c.options.ReadConcurrency)
-	for range c.options.ReadConcurrency {
-		go c.runPrefetch()
-	}
 	return nil
 }
 
@@ -2140,6 +2131,15 @@ func (c *PageCache) Prefetch(refs []PageRef) (int, error) {
 	if c.closing.Load() || c.closed {
 		return 0, ErrPageCacheClosed
 	}
+	if len(refs) != 0 && c.prefetch == nil {
+		// The close barrier shares mu. Every Add completes before Close
+		// can close the queue and wait, even if the first request races it.
+		c.prefetch = make(chan PageRef, c.options.PrefetchQueue)
+		c.workers.Add(c.options.ReadConcurrency)
+		for range c.options.ReadConcurrency {
+			go c.runPrefetch()
+		}
+	}
 	queued := 0
 	for _, ref := range refs {
 		select {
@@ -2196,6 +2196,7 @@ func (c *PageCache) runRingPrefetch(initialized chan<- error) {
 		initialized <- err
 		return
 	}
+	c.prefetch = make(chan PageRef, c.options.PrefetchQueue)
 	c.readBackend.Store(uint32(BackendIOUring))
 	initialized <- nil
 
@@ -2669,10 +2670,12 @@ func (c *PageCache) Close() error {
 		c.mu.Unlock()
 		return nil
 	}
-	c.prefetchCloseOnce.Do(func() { close(c.prefetch) })
+	if c.prefetch != nil {
+		c.prefetchCloseOnce.Do(func() { close(c.prefetch) })
+	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
-	<-c.done
+	c.workers.Wait()
 
 	c.mu.Lock()
 	for c.activeLoads != 0 {
