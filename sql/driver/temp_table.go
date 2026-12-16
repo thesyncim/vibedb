@@ -1543,7 +1543,7 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		return nil, err
 	}
 
-	schemaMetaVal := schemaMetaFrom(definition.Schema)
+	schemaMetaVal := schemaMetaForCreate(definition.Schema, ct)
 	var checkSQLs []string
 	var checkNames []string
 	addCheck := func(cname, sqlText string) {
@@ -2109,7 +2109,7 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 		prevMeta := next.meta.Schema
 		newMeta := schemaMetaFrom(schema)
-		preserveTempFieldExtras(newMeta, prevMeta)
+		preserveSchemaFieldMetadata(newMeta, prevMeta)
 		if alt != nil && alt.Column.Path != nil {
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			for i := range newMeta.Fields {
@@ -2172,19 +2172,22 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 				return nil, err
 			}
 			newMeta = schemaMetaFrom(schema)
-			preserveTempFieldExtras(newMeta, next.meta.Schema)
+			preserveSchemaFieldMetadata(newMeta, next.meta.Schema)
 		}
 		next.meta.Schema = newMeta
 		next.meta.invalidateCompiledConstraints()
 		next.schema = schema
 		// Drop column field from existing rows.
-		colName := strings.TrimPrefix(def.Field.Path, "/")
+		colName, ok := unescapeTopLevelPointerKey(def.Field.Path)
+		if !ok {
+			return nil, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
+		}
 		for _, k := range next.order {
 			doc, ok := next.docs[k]
 			if !ok {
 				continue
 			}
-			updated, err := removeJSONTopLevelField(doc, colName)
+			updated, err := RewriteJSONDocumentDropColumn(doc, colName, limits.MaxDocumentBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -2282,8 +2285,11 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
 			return nil, fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", def.Field.Path)
 		}
-		oldCol := strings.TrimPrefix(def.Field.Path, "/")
-		newPtr := "/" + def.NewName
+		oldCol, ok := unescapeTopLevelPointerKey(def.Field.Path)
+		if !ok {
+			return nil, fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
+		}
+		newPtr := string(appendUpdateColumnPointer(nil, def.NewName))
 		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
 			f.Path = newPtr
 			return nil
@@ -2295,7 +2301,7 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			if !ok {
 				continue
 			}
-			updated, err := renameJSONTopLevelField(doc, oldCol, def.NewName)
+			updated, err := rewriteJSONDocumentRenameColumn(doc, oldCol, def.NewName, limits.MaxDocumentBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -2381,26 +2387,6 @@ func isTempPKPath(meta *tableMeta, ptr string) bool {
 	return false
 }
 
-func preserveTempFieldExtras(dst, src *schemaMeta) {
-	if dst == nil || src == nil {
-		return
-	}
-	byPath := make(map[string]schemaFieldMeta, len(src.Fields))
-	for _, f := range src.Fields {
-		byPath[f.Path] = f
-	}
-	for i := range dst.Fields {
-		if old, ok := byPath[dst.Fields[i].Path]; ok {
-			dst.Fields[i].DefaultSQL = old.DefaultSQL
-			dst.Fields[i].Identity = old.Identity
-			dst.Fields[i].IdentitySequence = old.IdentitySequence
-			dst.Fields[i].GeneratedExpr = old.GeneratedExpr
-			dst.Fields[i].ExactNumeric = old.ExactNumeric
-			dst.Fields[i].SQLType = old.SQLType
-		}
-	}
-}
-
 func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.SchemaField) error) error {
 	if tbl.meta == nil || tbl.meta.Schema == nil {
 		return fmt.Errorf("vibedb: column %q does not exist", ptr)
@@ -2424,7 +2410,7 @@ func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.Schema
 		return err
 	}
 	newMeta := schemaMetaFrom(schema)
-	preserveTempFieldExtras(newMeta, tbl.meta.Schema)
+	preserveSchemaFieldMetadata(newMeta, tbl.meta.Schema)
 	if fields[foundIdx].Path != ptr {
 		for _, old := range tbl.meta.Schema.Fields {
 			if old.Path == ptr {
@@ -2475,47 +2461,6 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 		tbl.docs[k] = doc
 	}
 	return nil
-}
-
-func removeJSONTopLevelField(doc []byte, field string) ([]byte, error) {
-	var obj map[string]vibejson.RawValue
-	if err := vibejson.Unmarshal(doc, &obj); err != nil {
-		return nil, err
-	}
-	delete(obj, field)
-	return marshalOrderedRawObject(obj), nil
-}
-
-func renameJSONTopLevelField(doc []byte, oldField, newField string) ([]byte, error) {
-	var obj map[string]vibejson.RawValue
-	if err := vibejson.Unmarshal(doc, &obj); err != nil {
-		return nil, err
-	}
-	if val, ok := obj[oldField]; ok {
-		delete(obj, oldField)
-		obj[newField] = val
-	}
-	return marshalOrderedRawObject(obj), nil
-}
-
-func marshalOrderedRawObject(obj map[string]vibejson.RawValue) []byte {
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	var buf []byte
-	buf = append(buf, '{')
-	for i, k := range keys {
-		if i > 0 {
-			buf = append(buf, ',')
-		}
-		buf = strconv.AppendQuote(buf, k)
-		buf = append(buf, ':')
-		buf = append(buf, obj[k].Bytes()...)
-	}
-	buf = append(buf, '}')
-	return buf
 }
 
 // --- Temp DML ----------------------------------------------------------------

@@ -171,6 +171,7 @@ type Parser struct {
 	createGraph           CreatePropertyGraphStmt
 	dropGraph             DropPropertyGraphStmt
 	funcResolver          func(name string) bool
+	binding               columnBinding
 	allowTrailingWithData bool
 	trailingWithDataPos   int
 	lockPos               int

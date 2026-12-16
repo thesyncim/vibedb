@@ -10,7 +10,7 @@ const (
 	// IndexTermMaxComponents matches the table's bounded compound-index
 	// width. Keeping the bound here lets storage reject an untrusted tuple
 	// without importing the owning store package and creating a package cycle.
-	IndexTermMaxComponents = 4
+	IndexTermMaxComponents = PageCatalogMaxIndexColumns
 
 	// IndexTermMaxKeyBytes bounds the complete canonical tuple, including its
 	// format byte and terminator. Terms above this limit remain eligible for a

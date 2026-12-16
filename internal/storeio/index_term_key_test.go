@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +11,28 @@ import (
 func indexTerm(kind IndexTermKind, raw string) IndexTermComponent {
 	return IndexTermComponent{
 		Kind: kind, Direction: IndexTermAscending, JSON: []byte(raw),
+	}
+}
+
+func TestIndexTermCatalogWidth(t *testing.T) {
+	var terms [PageCatalogMaxIndexColumns + 1]IndexTermComponent
+	for i := range terms {
+		terms[i] = indexTerm(IndexTermNumber, strconv.Itoa(i))
+	}
+	for width := 1; width <= PageCatalogMaxIndexColumns; width++ {
+		key := mustIndexTermKey(t, terms[:width]...)
+		if size, ok := IndexTermKeyEncodedSize(terms[:width]); !ok || size != len(key) {
+			t.Fatalf("width %d size %d, want %d", width, size, len(key))
+		}
+		if null, ok := IndexTermKeyContainsNull(key); !ok || null {
+			t.Fatalf("invalid key at width %d", width)
+		}
+	}
+	// A well-formed ninth component must be rejected on decode too.
+	key := mustIndexTermKey(t, terms[:PageCatalogMaxIndexColumns]...)
+	extra := mustIndexTermKey(t, terms[PageCatalogMaxIndexColumns])
+	if ValidIndexTermKey(append(key[:len(key)-1], extra[1:]...)) {
+		t.Fatal("accepted a tuple wider than the page catalog")
 	}
 }
 
@@ -129,13 +152,7 @@ func TestIndexTermRejectsInvalidWithoutPartialAppend(t *testing.T) {
 			indexTerm(IndexTermString, wideString),
 			indexTerm(IndexTermString, wideString),
 		}},
-		{name: "too many", components: []IndexTermComponent{
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-		}},
+		{name: "too many", components: slices.Repeat([]IndexTermComponent{indexTerm(IndexTermNull, "null")}, PageCatalogMaxIndexColumns+1)},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -186,7 +203,7 @@ func TestIndexTermKeyValidationRejectsMalformed(t *testing.T) {
 		append([]byte(nil), valid[:len(valid)-1]...),
 		append(append([]byte(nil), valid...), 1),
 		{indexTermKeyVersion, 0xff, indexTermKeyTerminator},
-		{indexTermKeyVersion, 0x10, 0x10, 0x10, 0x10, 0x10, indexTermKeyTerminator},
+		append(append([]byte{indexTermKeyVersion}, bytes.Repeat([]byte{0x10}, PageCatalogMaxIndexColumns+1)...), indexTermKeyTerminator),
 		nonCanonicalNumber,
 	}
 	for _, key := range cases {
@@ -536,13 +553,7 @@ func TestIndexTermPrefixBoundsRejectInvalidWithoutPartialAppend(t *testing.T) {
 		nil,
 		{indexTerm(IndexTermArray, "[]")},
 		{tooLarge},
-		{
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-			indexTerm(IndexTermNull, "null"),
-		},
+		slices.Repeat([]IndexTermComponent{indexTerm(IndexTermNull, "null")}, PageCatalogMaxIndexColumns+1),
 	}
 	for i, components := range badCases {
 		backing := make([]byte, 3, 64)

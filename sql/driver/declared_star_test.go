@@ -1,0 +1,173 @@
+package driver
+
+import (
+	"database/sql"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestDeclaredStar(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			var db *sql.DB
+			if mode == "file" {
+				db = openTestDB(t)
+			} else {
+				db = OpenMemory()
+				defer db.Close()
+			}
+			ctx := t.Context()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			for _, q := range []string{
+				"CREATE TABLE products (z INTEGER, id INTEGER PRIMARY KEY, \"a/b\" INTEGER, note TEXT)",
+				"INSERT INTO products (z, id, \"a/b\", note) VALUES (9, 1, 21, NULL)",
+			} {
+				if _, err := conn.ExecContext(ctx, q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			p, err := conn.PrepareContext(ctx, "SELECT * FROM products AS p WHERE p.id = ?")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			for _, id := range []int{1, 2, 1} {
+				rows, err := p.QueryContext(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				cols, err := rows.Columns()
+				if err != nil || !slices.Equal(cols, []string{"z", "id", "a/b", "note"}) {
+					t.Fatalf("columns %q, %v", cols, err)
+				}
+				if rows.Next() != (id == 1) {
+					t.Fatal("wrong number of rows", rows.Err())
+				}
+				if id == 1 {
+					var z, key, a int
+					var note sql.NullString
+					if err := rows.Scan(&z, &key, &a, &note); err != nil || z != 9 || key != 1 || a != 21 || note.Valid {
+						t.Fatalf("row %d %d %d %v: %v", z, key, a, note, err)
+					}
+				}
+				if rows.Next() || rows.Err() != nil {
+					t.Fatal("extra row or error", rows.Err())
+				}
+				rows.Close()
+			}
+			var raw []byte
+			if err := conn.QueryRowContext(ctx, "SELECT p.* FROM products AS p").Scan(&raw); err != nil || len(raw) == 0 || raw[0] != '{' {
+				t.Fatalf("qualified document = %s, %v", raw, err)
+			}
+		})
+	}
+}
+
+func TestDeclaredPositionalInsert(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			var db *sql.DB
+			if mode == "file" {
+				db = openTestDB(t)
+			} else {
+				db = OpenMemory()
+				defer db.Close()
+			}
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := conn.ExecContext(ctx, q, args...); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			exec("CREATE TABLE counter (z INTEGER, id INTEGER PRIMARY KEY, b INTEGER)")
+			exec("INSERT INTO counter VALUES (?, ?, ?), (?, ?, ?)", 10, 1, 7, 11, 2, nil)
+			for _, q := range []string{"INSERT INTO counter VALUES (1,3)", "INSERT INTO counter VALUES (1,3,4,5)", "INSERT INTO counter VALUES (1,3,4),(1,4)"} {
+				if _, err := conn.ExecContext(ctx, q); err == nil {
+					t.Fatalf("accepted wrong arity: %s", q)
+				}
+			}
+			for _, tc := range []struct {
+				filter string
+				want   int
+			}{
+				{"b IN (7, NULL)", 1}, {"b NOT IN (8, NULL)", 0}, {"b NOT IN (NULL)", 0}, {"NOT (b IN (NULL, 8))", 0}, {"b IN (8, NULL) OR b IS NULL", 1},
+			} {
+				var count int
+				if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM counter WHERE "+tc.filter).Scan(&count); err != nil || count != tc.want {
+					t.Fatalf("%s: got %d,%v, want %d", tc.filter, count, err, tc.want)
+				}
+			}
+			exec("ALTER TABLE counter ADD COLUMN a INTEGER")
+			exec("INSERT INTO counter VALUES (12,3,8,90)")
+			var z, id, b, a int
+			if err := conn.QueryRowContext(ctx, "SELECT * FROM counter WHERE id=3").Scan(&z, &id, &b, &a); err != nil || z != 12 || id != 3 || b != 8 || a != 90 {
+				t.Fatalf("after ADD COLUMN got %d %d %d %d, %v", z, id, b, a, err)
+			}
+			if mode == "memory" {
+				exec("ALTER TABLE counter RENAME COLUMN z TO total")
+				if err := conn.QueryRowContext(ctx, "SELECT * FROM counter WHERE id=3").Scan(&z, &id, &b, &a); err != nil || z != 12 || id != 3 || b != 8 || a != 90 {
+					t.Fatalf("after RENAME COLUMN got %d %d %d %d, %v", z, id, b, a, err)
+				}
+			}
+			exec("ALTER TABLE counter DROP COLUMN b")
+			exec("INSERT INTO counter VALUES (13,4,91)")
+			if err := conn.QueryRowContext(ctx, "SELECT * FROM counter WHERE id=4").Scan(&z, &id, &a); err != nil || z != 13 || id != 4 || a != 91 {
+				t.Fatalf("after DROP COLUMN got %d %d %d, %v", z, id, a, err)
+			}
+		})
+	}
+}
+
+func TestDeclaredWideIndexReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wide.vdb")
+	open := func() *sql.DB {
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	db := open()
+	for _, q := range []string{
+		"CREATE TABLE wide (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER, f INTEGER, g INTEGER, h INTEGER)",
+		"INSERT INTO wide (id,a,b,c,d,e,f,g,h) VALUES (1,1,2,3,4,5,6,7,8)",
+		"CREATE UNIQUE INDEX wide_key ON wide(a,b,c,d,e,f,g,h)",
+		"INSERT INTO wide (id,a,b,c,d,e,f,g,h) VALUES (2,1,2,3,4,5,6,7,9)",
+		"UPDATE wide SET h=10 WHERE id=2",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	var first, last, aa, bb, cc, dd, ee, ff, gg int
+	if err := db.QueryRow("SELECT * FROM wide WHERE id=1").Scan(&first, &aa, &bb, &cc, &dd, &ee, &ff, &gg, &last); err != nil || first != 1 || last != 8 {
+		t.Fatalf("after reopen got first %d last %d, %v", first, last, err)
+	}
+	var id int
+	if err := db.QueryRow("SELECT id FROM wide WHERE a=1 AND b=2 AND c=3 AND d=4 AND e=5 AND f=6 AND g=7 AND h=10").Scan(&id); err != nil || id != 2 {
+		t.Fatalf("after reopen got id %d, %v", id, err)
+	}
+	if _, err := db.Exec("INSERT INTO wide (id,a,b,c,d,e,f,g,h) VALUES (3,1,2,3,4,5,6,7,10)"); err == nil {
+		t.Fatal("duplicate key accepted after reopen")
+	}
+	if _, err := db.Exec("INSERT INTO wide VALUES (3,1,2,3,4,5,6,7,9)"); err != nil {
+		t.Fatal("old index key retained after update", err)
+	}
+}

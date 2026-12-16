@@ -709,27 +709,69 @@ func (d *database) attachAddedColumnMetadataLocked(
 	return nil
 }
 
+// The storage schema sorts paths for stable hashing. The SQL catalog keeps
+// declaration order so SELECT * and positional INSERT agree across reopen.
+// Only DDL builds this temporary lookup. No ordinal is stored per field.
+func (m *schemaMeta) fieldPositions() map[string]int {
+	positions := make(map[string]int, len(m.Fields))
+	for i := range m.Fields {
+		positions[m.Fields[i].Path] = i
+	}
+	return positions
+}
+
+func (m *schemaMeta) moveField(positions map[string]int, from, to int) {
+	if from != to {
+		m.Fields[to], m.Fields[from] = m.Fields[from], m.Fields[to]
+		positions[m.Fields[from].Path] = from
+		positions[m.Fields[to].Path] = to
+	}
+}
+
+func schemaMetaForCreate(schema *store.Schema, ct *sqlast.CreateTableStmt) *schemaMeta {
+	m := schemaMetaFrom(schema)
+	if m == nil || ct == nil || len(m.Fields) < 2 {
+		return m
+	}
+	positions := m.fieldPositions()
+	var buf [128]byte
+	n := 0
+	for i := range ct.Columns {
+		if path := ct.Columns[i].Path; path != nil {
+			if at, ok := positions[string(path.AppendPointer(buf[:0]))]; ok && at >= n {
+				m.moveField(positions, at, n)
+				n++
+			}
+		}
+	}
+	return m
+}
+
+// Keep surviving fields in their SQL order. A newly added field follows
+// them. The compiled schema supplies the new type mask and nullability.
 func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 	if dst == nil || src == nil || len(dst.Fields) == 0 || len(src.Fields) == 0 {
 		return
 	}
-	byPath := make(map[string]schemaFieldMeta, len(src.Fields))
-	for _, f := range src.Fields {
-		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" || f.ExactNumeric {
-			byPath[f.Path] = f
+	positions := dst.fieldPositions()
+	n, missing := 0, -1
+	for i, old := range src.Fields {
+		at, ok := positions[old.Path]
+		if !ok {
+			missing = i
+			continue
 		}
+		dst.moveField(positions, at, n)
+		old.Types, old.Required = dst.Fields[n].Types, dst.Fields[n].Required
+		dst.Fields[n] = old
+		n++
 	}
-	if len(byPath) == 0 {
-		return
-	}
-	for i := range dst.Fields {
-		if prev, ok := byPath[dst.Fields[i].Path]; ok {
-			dst.Fields[i].DefaultSQL = prev.DefaultSQL
-			dst.Fields[i].Identity = prev.Identity
-			dst.Fields[i].IdentitySequence = prev.IdentitySequence
-			dst.Fields[i].GeneratedExpr = prev.GeneratedExpr
-			dst.Fields[i].ExactNumeric = prev.ExactNumeric
-		}
+	// A single-column rename leaves exactly one new path at the end.
+	// Keep the column at its old SQL ordinal.
+	if missing >= 0 && len(dst.Fields) == len(src.Fields) && n+1 == len(dst.Fields) {
+		renamed := dst.Fields[n]
+		copy(dst.Fields[missing+1:], dst.Fields[missing:n])
+		dst.Fields[missing] = renamed
 	}
 }
 

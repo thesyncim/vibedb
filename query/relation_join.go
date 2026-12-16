@@ -2400,6 +2400,8 @@ func (j *statementRelationJoin) joinOperand(
 ) (scalar, bool, error) {
 	j.literalText = j.literalText[:0]
 	switch operand.Kind {
+	case sqlast.OperandNull:
+		return scalar{}, false, nil
 	case sqlast.OperandString:
 		return scalar{kind: kindString, sval: operand.Text}, true, nil
 	case sqlast.OperandNumber:

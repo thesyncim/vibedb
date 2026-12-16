@@ -1506,6 +1506,8 @@ func (s *Statement) inForm(e *sqlast.Expr, spec string, args []any) (leafForm, e
 // caller's buffer once the query returns.
 func (s *Statement) operand(o sqlast.Operand, args []any) (any, bool, error) {
 	switch o.Kind {
+	case sqlast.OperandNull:
+		return nil, false, nil
 	case sqlast.OperandString:
 		box := s.c.strs.one()
 		*box = o.Text

@@ -105,11 +105,18 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
 ## INSERT and upsert
 
 ```sql
-INSERT INTO accounts VALUES (?); -- whole JSON document
 INSERT INTO accounts AS t (id, balance, active) VALUES (?, ?, TRUE)
 ON CONFLICT (id) DO UPDATE SET balance = t.balance + EXCLUDED.balance
 RETURNING id, balance;
 ```
+
+In memory and file sessions, you can omit the column list for a positional
+row on a flat declared table. For example, after
+`CREATE TABLE scores (player INTEGER PRIMARY KEY, points INTEGER)`,
+`INSERT INTO scores VALUES (7, 25)` assigns 7 to `player` and 25 to `points`.
+A single placeholder, quoted string or JSON literal without a column list
+still supplies a whole document. Name the column for a single scalar value.
+Use explicit column lists for SQL shared with RF3.
 
 Use `DO NOTHING` to skip a conflict or `DO UPDATE` to change the existing
 row. The target must identify a suitable key. See the
@@ -154,6 +161,17 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
+- In memory and file sessions, `SELECT * FROM scores` returns the declared
+  columns of a flat table in catalog order. Use `SELECT s.* FROM scores AS s`
+  for a single document, including undeclared fields. Schemaless tables
+  and tables with nested field declarations keep their document projection.
+  Catalogs created before column order was recorded retain their stored order.
+- In memory and file sessions, a join can use an unqualified column if
+  every source is a declared table and exactly one declares that column.
+  Given `tickets(ticket, seat)` and `fares(fare, price)`, use
+  `SELECT seat, price FROM tickets, fares WHERE ticket = fare`.
+  Qualify shared names, derived columns and paths in schemaless joins.
+  For portable SQL across embedded and RF3 sessions, use table aliases.
 - For both `SELECT` and the combined result of `UNION`, `INTERSECT` or
   `EXCEPT`, you can use `OFFSET n ROWS FETCH NEXT m ROWS ONLY`.
   `FETCH FIRST ROW ONLY` returns at most one row. Use either `LIMIT` or

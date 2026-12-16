@@ -643,7 +643,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			parser.SetCancellationCheck(hook.check)
 		}
 		tree = reusable.tree
-		err = parser.ParseStatement(tree, src)
+		err = parser.ParseStatementWithCatalog(ctx, tree, src, c)
 		if hook := reusable.hook; hook != nil {
 			parser.SetCancellationCheck(nil)
 			hook.ctx, hook.flag = nil, nil
@@ -658,9 +658,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		}
 		setReadPreparationCancellation(parser, ctx, cancel)
 		tree = new(sqlast.Statement)
-		err = parser.ParseStatement(tree, src)
-	} else if ctx.Done() == nil && cancel == nil && !hasCustomFuncs {
-		tree, err = sqlast.ParseStatement(src)
+		err = parser.ParseStatementWithCatalog(ctx, tree, src, c)
 	} else {
 		var transient sqlast.Parser
 		if hasCustomFuncs {
@@ -668,7 +666,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		}
 		setReadPreparationCancellation(&transient, ctx, cancel)
 		tree = new(sqlast.Statement)
-		err = transient.ParseStatement(tree, src)
+		err = transient.ParseStatementWithCatalog(ctx, tree, src, c)
 	}
 	if err != nil {
 		var parseErr *sqlast.ParseError
@@ -950,8 +948,12 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		if err == nil {
 			err = c.proveSQLPathComparisonDomains(ctx, src, tree.Select, s.query)
 		}
-		if err == nil && s.query.RequiresCatalog() && c.db != nil && !s.hasTempDep {
-			err = c.optimizePreparedJoins(ctx, s.query)
+		if err == nil && s.query.RequiresCatalog() {
+			if c.db != nil && !s.hasTempDep {
+				err = c.optimizePreparedJoins(ctx, s.query)
+			} else if len(tree.Select.From) > 1 {
+				err = s.query.OptimizeJoins(c.tempJoinStats)
+			}
 		}
 		if err == nil {
 			s.explain = tree.Explain

@@ -262,49 +262,50 @@ func parseDriverTimestampBytesForKind(raw []byte, kind sqlast.TimestampTypeKind)
 	return parseDriverTimestampBytes(raw)
 }
 
+// columnTableMetaLocked gives temporary tables and transaction-local DDL
+// the same precedence when binding a path and determining its type.
+func (c *conn) columnTableMetaLocked(name string) *tableMeta {
+	if name == "" {
+		return nil
+	}
+	// Temp tables shadow catalog tables of the same name.
+	if tempTbl := c.lookupTempTable(name); tempTbl != nil {
+		return tempTbl.meta
+	}
+	if _, explicit := stripPGTempPrefix(name); explicit || c.db == nil {
+		return nil
+	}
+	if c.tx != nil {
+		if c.tx.ddl != nil {
+			if t, ok := c.tx.shadowTableLocked(name); ok && t != nil {
+				return t.meta
+			}
+		}
+		if layout, exists := c.tx.tableLayoutAtBegin(name); exists && layout.incarnation != nil {
+			return layout.incarnation.meta
+		}
+	}
+	if t := c.db.tables[name]; t != nil {
+		return t.meta
+	}
+	return nil
+}
+
 func (c *conn) resolveStatementTimestampCols(ctx context.Context, preparedQuery *query.Statement, sel *sqlast.SelectStmt) ([]sqlast.TimestampTypeKind, error) {
 	if c == nil || preparedQuery == nil {
 		return nil, nil
 	}
-	locked := false
+
 	if c.db != nil {
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		locked = true
 		defer c.db.mu.RUnlock()
-	}
-
-	lookupMeta := func(name string) *tableMeta {
-		if name == "" {
-			return nil
-		}
-		// Temp tables shadow catalog tables of the same name.
-		if tempTbl := c.lookupTempTable(name); tempTbl != nil {
-			return tempTbl.meta
-		}
-		if _, explicit := stripPGTempPrefix(name); explicit || !locked || c.db == nil {
-			return nil
-		}
-		if c.tx != nil {
-			if c.tx.ddl != nil {
-				if t, ok := c.tx.shadowTableLocked(name); ok && t != nil {
-					return t.meta
-				}
-			}
-			if layout, exists := c.tx.tableLayoutAtBegin(name); exists && layout.incarnation != nil {
-				return layout.incarnation.meta
-			}
-		}
-		if t := c.db.tables[name]; t != nil {
-			return t.meta
-		}
-		return nil
 	}
 
 	// A plain projection can only inherit a timestamp from a source field.
 	if plainTableRead(sel) {
-		meta := lookupMeta(sel.From[0].Name)
+		meta := c.columnTableMetaLocked(sel.From[0].Name)
 		if meta != nil && meta.Schema != nil {
 			hasTimestamp := false
 			for i := range meta.Schema.Fields {
@@ -319,7 +320,7 @@ func (c *conn) resolveStatementTimestampCols(ctx context.Context, preparedQuery 
 		}
 	}
 	return preparedQuery.ResolveTimestampKinds(func(tableName, jsonPtr string) sqlast.TimestampTypeKind {
-		meta := lookupMeta(tableName)
+		meta := c.columnTableMetaLocked(tableName)
 		if meta == nil || meta.Schema == nil {
 			return sqlast.TimestampTypeNone
 		}

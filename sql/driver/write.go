@@ -720,7 +720,7 @@ func (d *database) createTableLockedContext(
 		primaryKeysMeta = pointers
 		tablePrimaries = primaries
 	}
-	schemaMetaVal := schemaMetaFrom(definition.Schema)
+	schemaMetaVal := schemaMetaForCreate(definition.Schema, statement.Tree().CreateTable)
 	var checkSQLs []string
 	var checkNames []string
 	addCheck := func(name, sqlText string) {

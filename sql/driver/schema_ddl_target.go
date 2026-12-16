@@ -451,7 +451,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			if nextSchema != nil && alt.Column.Path != nil {
 				colPtr := string(alt.Column.Path.AppendPointer(nil))
@@ -546,7 +546,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			meta.Schema = nextSchema
 			if len(meta.Checks) != 0 {
@@ -623,7 +623,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 				for i := range nextSchema.Fields {
 					if nextSchema.Fields[i].Path == newPtr {
 						nextSchema.Fields[i].DefaultSQL = renamedField.DefaultSQL
@@ -661,7 +661,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			meta.Schema = nextSchema
 		case sqlast.AlterDropNotNull:
@@ -685,7 +685,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			meta.Schema = nextSchema
 		case sqlast.AlterSetType:
@@ -747,7 +747,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 				for i := range nextSchema.Fields {
 					if nextSchema.Fields[i].Path == colPtr {
 						nextSchema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
@@ -1361,29 +1361,4 @@ func isPlainSQLIdent(s string) bool {
 		}
 	}
 	return true
-}
-
-func preservePreviousFieldMetadata(prev, next *schemaMeta) {
-	if prev == nil || next == nil || len(prev.Fields) == 0 || len(next.Fields) == 0 {
-		return
-	}
-	byPath := make(map[string]schemaFieldMeta, len(prev.Fields))
-	for _, f := range prev.Fields {
-		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" || f.ExactNumeric || f.SQLType != "" {
-			byPath[f.Path] = f
-		}
-	}
-	if len(byPath) == 0 {
-		return
-	}
-	for i := range next.Fields {
-		if old, ok := byPath[next.Fields[i].Path]; ok {
-			next.Fields[i].DefaultSQL = old.DefaultSQL
-			next.Fields[i].Identity = old.Identity
-			next.Fields[i].IdentitySequence = old.IdentitySequence
-			next.Fields[i].GeneratedExpr = old.GeneratedExpr
-			next.Fields[i].ExactNumeric = old.ExactNumeric
-			next.Fields[i].SQLType = old.SQLType
-		}
-	}
 }

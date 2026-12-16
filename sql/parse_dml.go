@@ -391,7 +391,7 @@ func (p *Parser) parseInsert() error {
 		}
 		rows := p.rows[:0]
 		for {
-			row, err := p.parseInsertRow()
+			row, err := p.parseInsertRow(len(rows) == 0)
 			if err != nil {
 				return err
 			}
@@ -866,6 +866,7 @@ func (p *Parser) parseInsertSource() error {
 	start := p.tok.pos
 	child := p.nextSetLeafParser()
 	child.cancel = p.cancel
+	child.binding = p.binding
 	child.funcResolver = p.funcResolver
 	// The target range is not visible inside INSERT's independent source
 	// query. It becomes lexical context only for conflict/RETURNING expressions.
@@ -1097,12 +1098,41 @@ func (p *Parser) parseInsertColumns() error {
 	return p.expect(tokRParen, "')'")
 }
 
-func (p *Parser) parseInsertRow() (InsertRow, error) {
+// Single strings, parameters and JSON literals already denote a complete
+// document. For a positional row, bind the declaration once and let the
+// explicit-column parser validate all rows, expressions and placeholders.
+func (p *Parser) bindInsertColumns() error {
+	switch p.tok.kind {
+	case tokLBracket, tokLBrace:
+		return nil
+	case tokParam, tokString:
+		peek := p.lx
+		if peek.next().kind == tokRParen {
+			return nil
+		}
+	}
+	names, err := p.declaredColumns(p.ins.Table, p.ins.Pos)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		p.idxPaths = append(p.idxPaths, p.declaredPath(name, p.ins.Pos))
+	}
+	p.ins.Columns = p.idxPaths
+	return nil
+}
+
+func (p *Parser) parseInsertRow(first bool) (InsertRow, error) {
 	row := InsertRow{Pos: p.tok.pos}
 	if p.tok.kind != tokLParen {
 		return row, p.errHere("expected '(' to open a VALUES row")
 	}
 	p.advance()
+	if first && len(p.ins.Columns) == 0 && p.binding.catalog != nil {
+		if err := p.bindInsertColumns(); err != nil {
+			return row, err
+		}
+	}
 	if len(p.ins.Columns) != 0 {
 		// Values are retained by the parsed row, so they must come from the
 		// Parser's stable arena rather than a per-row heap allocation. The
@@ -1188,7 +1218,7 @@ func (p *Parser) parseInsertRow() (InsertRow, error) {
 		row.Values = values
 		return row, nil
 	}
-	// Without a column list, a VALUES row is exactly one complete JSON
+	// Without explicit or inferred columns, the row is one complete JSON
 	// document. Its storage identity is derived later from the table's declared
 	// scalar JSON PRIMARY KEY.
 	document, err := p.parseDocumentOperand()
