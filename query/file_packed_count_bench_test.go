@@ -51,7 +51,10 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 
-	source := &store.Table{}
+	source, err := store.New(store.Options{})
+	if err != nil {
+		tb.Fatal(err)
+	}
 	for row := range rows {
 		doc := fmt.Appendf(nil,
 			`{"label":"c%016x","n":%d}`,
@@ -62,7 +65,8 @@ func filePackedCountSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
-	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
+	// The same fixture compiles against the PR base and head. Both default to 64 rows per chunk.
+	options := durable.Options{}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary: %v", err)
 	}
@@ -87,7 +91,10 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 	}
 	tb.Cleanup(func() { _ = file.Close() })
 
-	source := &store.Table{}
+	source, err := store.New(store.Options{})
+	if err != nil {
+		tb.Fatal(err)
+	}
 	for row := range rows {
 		doc := fmt.Appendf(nil,
 			`{"label":"%s","n":%d}`,
@@ -98,7 +105,8 @@ func filePackedCountWideSnapshot(tb testing.TB, rows int) *durable.Snapshot {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
-	options := durable.Options{Table: store.Options{ChunkDocuments: 64}}
+	// The same fixture compiles against the PR base and head. Both default to 64 rows per chunk.
+	options := durable.Options{}
 	if _, err := durable.CreateFromPrimary(source, file, options); err != nil {
 		tb.Fatalf("CreateFromPrimary wide: %v", err)
 	}
