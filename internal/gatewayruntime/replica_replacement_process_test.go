@@ -889,6 +889,21 @@ func replicaProcessControlManifest(t testing.TB, nodes [5]rafttransport.NodeID,
 	return raw
 }
 
+// buildDevClusterBinaries builds the two executables used by cluster dev.
+// Bound compilation by the test deadline so cold builds cannot consume the
+// time reserved for process startup, SQL and recovery checks.
+func buildDevClusterBinaries(t testing.TB, root string) (cli, shard string) {
+	t.Helper()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"vibedb", "vibedb-shard"} {
+		replicaProcessBuild(t, t.Context(), filepath.Join(bin, command), "./cmd/"+command)
+	}
+	return filepath.Join(bin, "vibedb"), filepath.Join(bin, "vibedb-shard")
+}
+
 func replicaProcessBuild(t testing.TB, ctx context.Context, output, pkg string) {
 	t.Helper()
 	command := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", output, pkg)

@@ -105,27 +105,6 @@ func validatePGEndpointOptions(opts PGEndpointOptions) error {
 	return nil
 }
 
-// startGatewayPostgreSQLWithFrontend keeps the public PostgreSQL listener
-// behind the same admission fence as the native frontend. The wrapper owns
-// only token admission; pgwire remains the authority for exact connection and
-// SQL-session counts.
-func startGatewayPostgreSQLWithFrontend(
-	ctx context.Context,
-	address string,
-	executor *gateway.Executor,
-	authority serviceauthz.Authority,
-	write func(context.Context, serviceauthz.Authority, gateway.Query) (*gateway.Result, error),
-	logf func(string, ...any),
-	frontend *frontendAdmission,
-	ddl ...func(context.Context, serviceauthz.Authority, string) error,
-) (*pgwire.Server, error) {
-	return startGatewayPostgreSQLWithOptions(
-		ctx,
-		PGEndpointOptions{Address: address},
-		executor, authority, write, logf, frontend, ddl...,
-	)
-}
-
 func startGatewayPostgreSQLWithOptions(
 	ctx context.Context,
 	opts PGEndpointOptions,

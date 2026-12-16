@@ -20,49 +20,27 @@ import (
 // Only the local dev supervisor owns provisioning paths and child processes.
 // A private Unix socket exposes that cold capability to its gateway, without
 // putting filesystem paths or process control in the SQL/query protocol.
-func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string, children []*devChild) (string, func(), error) {
-	return startDevDDLAt(ctx, cluster, binary, children, "")
-}
-
-// startDevDDLAt is the same supervisor used by the legacy gateway, with an
-// optional persisted socket path for an embedded physical-node frontend. The
-// socket belongs to the node manifest's designated controller and is removed
-// when the supervisor stops.
-func startDevDDLAt(ctx context.Context, cluster devClusterManifest, binary string, children []*devChild, requestedPath string) (string, func(), error) {
+func startDevDDL(ctx context.Context, cluster devClusterManifest, binary string, children []*devChild, path string) (func(), error) {
 	root := filepath.Dir(cluster.CatalogPath)
-	directory := ""
-	path := requestedPath
-	if path == "" {
-		var err error
-		directory, err = os.MkdirTemp("", "vibedb-ddl-")
-		if err != nil {
-			return "", nil, err
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, fmt.Errorf("%w: DDL socket path must be canonical absolute", errDevCluster)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%w: DDL socket path is not a socket", errDevCluster)
 		}
-		path = filepath.Join(directory, "control.sock")
-	} else {
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-			return "", nil, fmt.Errorf("%w: DDL socket path must be canonical absolute", errDevCluster)
+		if err := os.Remove(path); err != nil {
+			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return "", nil, err
-		}
-		if info, err := os.Lstat(path); err == nil {
-			if info.Mode()&os.ModeSocket == 0 {
-				return "", nil, fmt.Errorf("%w: DDL socket path is not a socket", errDevCluster)
-			}
-			if err := os.Remove(path); err != nil {
-				return "", nil, err
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", nil, err
-		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {
-		if directory != "" {
-			_ = os.Remove(directory)
-		}
-		return "", nil, err
+		return nil, err
 	}
 	var mu sync.Mutex
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
@@ -127,7 +105,7 @@ func startDevDDLAt(ctx context.Context, cluster devClusterManifest, binary strin
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			fmt.Fprintf(os.Stdout, "development DDL prepared table=%q; loading three members\n", name)
+			fmt.Fprintf(os.Stdout, "development DDL prepared table=%q; reloading %d nodes\n", name, len(children))
 			// Signal follower nodes first so they register the group before the
 			// primary PG frontend node (children[0]) loads and campaigns locally.
 			if len(children) > 1 {
@@ -145,11 +123,8 @@ func startDevDDLAt(ctx context.Context, cluster devClusterManifest, binary strin
 					return
 				case <-timer.C:
 				}
-				if err := children[0].command.Process.Signal(syscall.SIGHUP); err != nil {
-					http.Error(w, err.Error(), http.StatusServiceUnavailable)
-					return
-				}
-			} else if len(children) == 1 {
+			}
+			if len(children) > 0 {
 				if err := children[0].command.Process.Signal(syscall.SIGHUP); err != nil {
 					http.Error(w, err.Error(), http.StatusServiceUnavailable)
 					return
@@ -178,13 +153,10 @@ func startDevDDLAt(ctx context.Context, cluster devClusterManifest, binary strin
 		mu.Lock()
 		mu.Unlock()
 		_ = os.Remove(path)
-		if directory != "" {
-			_ = os.Remove(directory)
-		}
 	}
 	if err := os.Chmod(path, 0600); err != nil {
 		stop()
-		return "", nil, errors.Join(err, ctx.Err())
+		return nil, errors.Join(err, ctx.Err())
 	}
-	return path, stop, nil
+	return stop, nil
 }

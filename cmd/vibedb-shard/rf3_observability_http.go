@@ -163,13 +163,6 @@ func startRF3ShardObservability(ctx context.Context, cfg rf3ShardObservabilityCo
 	return rt, nil
 }
 
-func (r *rf3ShardObservabilityRuntime) Handler() http.Handler {
-	if r == nil {
-		return nil
-	}
-	return r.handler
-}
-
 func (r *rf3ShardObservabilityRuntime) Listener() net.Listener {
 	if r == nil {
 		return nil

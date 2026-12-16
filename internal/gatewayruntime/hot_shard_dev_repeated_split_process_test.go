@@ -90,23 +90,12 @@ func startDevRepeatedSplitHarness(t *testing.T, table string, extra []string) *d
 			t.Errorf("remove development cluster fixture root: %v", err)
 		}
 	})
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	vibedbBinary := filepath.Join(bin, "vibedb")
-	shardBinary := filepath.Join(bin, "vibedb-shard")
-	gatewayBinary := filepath.Join(bin, "vibedb-gateway")
-	replicaProcessBuild(t, t.Context(), vibedbBinary, "./cmd/vibedb")
-	replicaProcessBuild(t, t.Context(), shardBinary, "./cmd/vibedb-shard")
-	replicaProcessBuild(t, t.Context(), gatewayBinary, "./cmd/vibedb-gateway")
-	// Cold compilation is bounded by the test deadline; the qualification
-	// budget starts once the binaries exist.
+	vibedbBinary, shardBinary := buildDevClusterBinaries(t, root)
 	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Minute)
 	t.Cleanup(cancel)
 	h := &devRepeatedSplitHarness{t: t, ctx: ctx, state: filepath.Join(root, "state"), table: table}
 	args := append([]string{"cluster", "dev", "--replicas", "3", "--root", h.state, "--diagnostics-on-exit",
-		"--shard-binary", shardBinary, "--gateway-binary", gatewayBinary}, extra...)
+		"--shard-binary", shardBinary}, extra...)
 	h.process = &rf3testfixture.ExternalProcess{Binary: vibedbBinary, Args: args}
 	if err := h.process.Start(); err != nil {
 		t.Fatal(err)

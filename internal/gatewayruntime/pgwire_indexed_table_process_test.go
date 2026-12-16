@@ -39,20 +39,14 @@ CREATE INDEX by_team ON dev_indexed (team);
 // takes the new one, and a DELETE frees its value. Lookups by the indexed
 // columns must return exact rows before and after a supervisor restart.
 func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
-	defer cancel()
 	root, err := os.MkdirTemp("/tmp", "vdb-idx-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
-		replicaProcessBuild(t, ctx, filepath.Join(bin, command), "./cmd/"+command)
-	}
+	vibedbBinary, _ := buildDevClusterBinaries(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
 	schemaPath := filepath.Join(root, "dev-indexed.sql")
 	if err := os.WriteFile(schemaPath, []byte(devIndexedTableSchema), 0o600); err != nil {
 		t.Fatal(err)
@@ -70,7 +64,7 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 		return process.Stop(stopCtx)
 	}
 	start := func() *rf3testfixture.ExternalProcess {
-		process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"), Args: args}
+		process := &rf3testfixture.ExternalProcess{Binary: vibedbBinary, Args: args}
 		if err := process.Start(); err != nil {
 			t.Fatal(err)
 		}

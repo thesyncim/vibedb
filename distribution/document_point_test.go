@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -114,7 +115,7 @@ func TestDocumentPointProgramAllocatesZeroWhenWarm(t *testing.T) {
 	}
 }
 
-func TestDocumentPointProgramReleasesBorrowedScalarsOnEveryExit(t *testing.T) {
+func TestDocumentPointProgramReusesWorkspaceAfterLateError(t *testing.T) {
 	program, err := CompileDocumentPointProgram(
 		[]string{"/tenant", "/sequence"}, DefaultVirtualBucketBits,
 	)
@@ -122,24 +123,20 @@ func TestDocumentPointProgramReleasesBorrowedScalarsOnEveryExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var workspace DocumentPointWorkspace
-	assertReleased := func(stage string) {
-		t.Helper()
-		for ordinal := range workspace.scalars {
-			if workspace.scalars[ordinal] != (Scalar{}) {
-				t.Fatalf("%s retained borrowed scalar %d: %+v", stage, ordinal, workspace.scalars[ordinal])
-			}
-		}
-	}
 	success := []byte(`{"tenant":"borrowed-success","sequence":7}`)
-	if _, err := program.Point(success, &workspace); err != nil {
+	want, err := program.Point(success, &workspace)
+	if err != nil {
 		t.Fatal(err)
 	}
-	assertReleased("success")
 	lateError := []byte(`{"tenant":"borrowed-before-error","sequence":{}}`)
 	if _, err := program.Point(lateError, &workspace); !errors.Is(err, ErrDocumentPoint) {
 		t.Fatalf("late scalar error=%v", err)
 	}
-	assertReleased("late error")
+	clear(lateError)
+	got, err := program.Point(success, &workspace)
+	if err != nil || got != want {
+		t.Fatalf("point after failed call = %x, %v, want %x", got, err, want)
+	}
 }
 
 func TestDocumentPointProgramReusesIndexAndValidatesGrowth(t *testing.T) {
@@ -202,6 +199,7 @@ func BenchmarkDocumentPointProgram(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(document)))
 	b.ResetTimer()
+	b.ReportMetric(float64(reflect.TypeFor[DocumentPointWorkspace]().Size()), "B/workspace")
 	for range b.N {
 		if _, err := program.Point(document, &workspace); err != nil {
 			b.Fatal(err)

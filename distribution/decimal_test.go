@@ -1,43 +1,42 @@
 package distribution
 
-// compareDigitsToUint decides how a JSON exponent literal combines with the
-// mantissa-position adjustment, and the digit-run bounds on that adjustment
-// keep its operands well inside uint64 for any spelling short enough to exist.
-// The comparison is nonetheless written to stay correct at and past the 20-digit
-// uint64 boundary, so a naive value-parse can never silently wrap. These cases
-// exercise that boundary directly, since no reachable spelling can.
+import (
+	"bytes"
+	"testing"
+)
 
-import "testing"
-
-func TestCompareDigitsToUintBoundary(t *testing.T) {
-	const maxUint64 = 18446744073709551615 // 1<<64 - 1, 20 digits
-
-	cases := []struct {
-		digits string
-		v      uint64
-		want   int
-	}{
-		{"1", 1, 0},
-		{"9", 1, 1},
-		{"1", 9, -1},
-		{"10", 9, 1},
-		{"9", 10, -1},
-		{"123", 124, -1},
-		{"124", 123, 1},
-		// 19-digit magnitude is always below a 20-digit v.
-		{"9999999999999999999", maxUint64, -1},
-		// Exactly maxUint64, the widest value uintFromDigits could parse safely.
-		{"18446744073709551615", maxUint64, 0},
-		{"18446744073709551614", maxUint64, -1},
-		{"18446744073709551616", maxUint64, 1},
-		// 20 digits above maxUint64: parsing digits back into a uint64 would wrap
-		// to a small value and mis-report -1; the string compare must return 1.
-		{"99999999999999999999", maxUint64, 1},
-		{"20000000000000000000", maxUint64, 1},
+// Exercise the canonical tuple bytes used for placement. Moving a decimal
+// point across a 64-bit exponent boundary must carry or borrow exactly.
+func TestTupleExponentBoundaries(t *testing.T) {
+	encode := func(s string) []byte {
+		t.Helper()
+		n, err := NewNumber(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := CurrentTupleCodec.AppendScalar(nil, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
-	for _, c := range cases {
-		if got := compareDigitsToUint(c.digits, c.v); got != c.want {
-			t.Errorf("compareDigitsToUint(%q, %d) = %d, want %d", c.digits, c.v, got, c.want)
+	for _, tc := range []struct{ lower, upper string }{
+		{"9", "10"},
+		{"9223372036854775807", "9223372036854775808"},
+		{"9999999999999999999", "10000000000000000000"},
+		{"18446744073709551614", "18446744073709551615"},
+		{"18446744073709551615", "18446744073709551616"},
+		{"99999999999999999999", "100000000000000000000"},
+	} {
+		small, large := encode("1e"+tc.lower), encode("1e"+tc.upper)
+		if bytes.Compare(small, large) >= 0 || !bytes.Equal(encode("10e"+tc.lower), large) ||
+			!bytes.Equal(encode("0.1e"+tc.upper), small) {
+			t.Errorf("incorrect positive exponent ordering or normalization for %s and %s", tc.lower, tc.upper)
+		}
+		small, large = encode("1e-"+tc.upper), encode("1e-"+tc.lower)
+		if bytes.Compare(small, large) >= 0 || !bytes.Equal(encode("10e-"+tc.upper), large) ||
+			!bytes.Equal(encode("0.1e-"+tc.lower), small) {
+			t.Errorf("incorrect negative exponent ordering or normalization for %s and %s", tc.lower, tc.upper)
 		}
 	}
 }

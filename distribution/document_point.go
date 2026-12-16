@@ -35,7 +35,6 @@ type DocumentPointWorkspace struct {
 	text       []byte
 	encoded    []byte
 	encodedBuf [256]byte
-	scalars    [KeyspaceWidth]Scalar
 }
 
 // CompileDocumentPointProgram compiles one complete ordered placement tuple.
@@ -180,8 +179,4 @@ func (p *DocumentPointProgram) Point(
 	}
 	_, point, _ := VirtualBucketForHash(xxhash.Sum64(enc), p.mapper.bucketBits)
 	return point, nil
-}
-
-func (workspace *DocumentPointWorkspace) releaseScalars() {
-	clear(workspace.scalars[:])
 }

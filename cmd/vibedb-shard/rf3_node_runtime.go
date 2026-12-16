@@ -149,10 +149,6 @@ func (runtime *rf3NodeRuntime) UnregisterExecutionGroup(identity raftmember.Runt
 	return cleanup
 }
 
-func (runtime *rf3NodeRuntime) nativeServing() bool {
-	return runtime != nil && runtime.servingGroups != nil && runtime.servingGroups.Load() > 0
-}
-
 func (runtime *rf3NodeRuntime) IntentReaderSlot() *nodecontrol.IntentReaderSlot {
 	if runtime == nil {
 		return nil

@@ -81,7 +81,6 @@ var errDevCluster = errors.New("vibedb: invalid local development cluster")
 
 type devClusterManifest struct {
 	additionalCatalogs []string
-	dataServeManifests []string
 	Format             uint16 `json:"format"`
 	// Nodes retains the historical replication-factor spelling used by the
 	// catalog and existing operator scripts. PhysicalNodes is the number of
@@ -573,17 +572,17 @@ type devPrincipal struct {
 }
 
 type devClusterOptions struct {
-	root, shardBinary, gatewayBinary string
-	replicas                         int
-	nodeLog                          bool
-	physicalNodes                    int
-	pgListen                         string
-	pgListens                        []string
-	metricsHTTPListens               []string
-	tlsCACertificate                 string
-	tlsCAKey                         string
-	readAuthority                    bool
-	readAuthoritySet                 bool
+	root, shardBinary  string
+	replicas           int
+	nodeLog            bool
+	physicalNodes      int
+	pgListen           string
+	pgListens          []string
+	metricsHTTPListens []string
+	tlsCACertificate   string
+	tlsCAKey           string
+	readAuthority      bool
+	readAuthoritySet   bool
 }
 
 func runClusterDev(args []string) int {
@@ -592,10 +591,8 @@ func runClusterDev(args []string) int {
 	replicas := fs.Int("replicas", devClusterRF3, "Raft replicas: 1 for dev-only/no-HA or 3 for RF3")
 	physicalNodes := fs.Int("physical-nodes", 0, "serving physical nodes: 3 or 6 for RF3; defaults to 3")
 	nodeLog := fs.Bool("node-log", false, "use shared node logs for a fresh RF3 cluster")
-	nodes := fs.Int("nodes", 0, "deprecated alias for --replicas")
 	shardBinary := fs.String("shard-binary", "", "vibedb-shard executable; defaults beside vibedb or PATH")
-	gatewayBinary := fs.String("gateway-binary", "", "vibedb-gateway executable; defaults beside vibedb or PATH")
-	diagnosticsOnExit := fs.Bool("diagnostics-on-exit", false, "print bounded shard and gateway log tails when the development cluster stops")
+	diagnosticsOnExit := fs.Bool("diagnostics-on-exit", false, "print bounded child log tails when the development cluster stops")
 	pgListen := fs.String("pg-listen", "", "optional loopback PostgreSQL endpoint (RF3 only)")
 	pgListens := fs.String("pg-listens", "", "comma-separated PostgreSQL loopback endpoints, one per physical node (RF3 only)")
 	nodeMaxMemoryBytes := fs.Uint64("node-max-memory-bytes", 0, "-max-memory-bytes for every physical node (RF3 only; 0 lets each node derive its memory bound from a cgroup limit; not retained)")
@@ -629,21 +626,11 @@ func runClusterDev(args []string) int {
 			}
 		}
 	}
-	replicasSet, nodesSet, physicalNodesSet, readAuthoritySet := false, false, false, false
+	physicalNodesSet, readAuthoritySet := false, false
 	fs.Visit(func(f *flag.Flag) {
-		replicasSet = replicasSet || f.Name == "replicas"
-		nodesSet = nodesSet || f.Name == "nodes"
 		physicalNodesSet = physicalNodesSet || f.Name == "physical-nodes"
 		readAuthoritySet = readAuthoritySet || f.Name == "read-authority"
 	})
-	if nodesSet {
-		if (*nodes != devClusterRF1 && *nodes != devClusterRF3) ||
-			replicasSet && *nodes != *replicas {
-			usage()
-			return 2
-		}
-		*replicas = *nodes
-	}
 	if *replicas != devClusterRF1 && *replicas != devClusterRF3 || *nodeLog && *replicas != devClusterRF3 || *readAuthority && *replicas != devClusterRF3 {
 		usage()
 		return 2
@@ -653,7 +640,6 @@ func runClusterDev(args []string) int {
 			usage()
 			return 2
 		}
-		*physicalNodes = 0
 	} else {
 		if physicalNodesSet && *physicalNodes == 0 {
 			fmt.Fprintln(os.Stderr, "cluster dev: --physical-nodes=0 is not a managed RF3 topology")
@@ -691,17 +677,6 @@ func runClusterDev(args []string) int {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
 	}
-	gw := ""
-	// RF3 frontends are embedded in the shard process. Keep resolving the
-	// optional gateway binary only for callers that explicitly request the
-	// legacy RF1 path; RF3 must not start a ninth role process.
-	if *replicas == devClusterRF1 && *gatewayBinary != "" {
-		gw, err = resolveDevBinary(*gatewayBinary, "vibedb-gateway")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
-			return 1
-		}
-	}
 	// Refuse an unknown or ambiguous --global-index before any durable effect.
 	schemaGlobals, err := partitionDevGlobalIndexes(tableSchemas, globalIndexes)
 	if err != nil {
@@ -714,7 +689,13 @@ func runClusterDev(args []string) int {
 		return 1
 	}
 	defer unlock()
-	manifest, err := ensureDevCluster(devClusterOptions{root: abs, replicas: *replicas, shardBinary: shard, gatewayBinary: gw, nodeLog: *nodeLog, physicalNodes: *physicalNodes, pgListen: *pgListen, pgListens: listeners, metricsHTTPListens: metricsListeners, tlsCACertificate: *tlsCACertificate, tlsCAKey: *tlsCAKey, readAuthority: *readAuthority, readAuthoritySet: readAuthoritySet})
+	manifest, err := ensureDevCluster(devClusterOptions{
+		root: abs, shardBinary: shard, replicas: *replicas,
+		nodeLog: *nodeLog, physicalNodes: *physicalNodes,
+		pgListen: *pgListen, pgListens: listeners, metricsHTTPListens: metricsListeners,
+		tlsCACertificate: *tlsCACertificate, tlsCAKey: *tlsCAKey,
+		readAuthority: *readAuthority, readAuthoritySet: readAuthoritySet,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
@@ -738,7 +719,7 @@ func runClusterDev(args []string) int {
 	if *nodeMaxMemoryBytes != 0 {
 		nodeArgs = append(nodeArgs, "-max-memory-bytes", strconv.FormatUint(*nodeMaxMemoryBytes, 10))
 	}
-	if err := serveDevCluster(ctx, manifest, shard, gw, diagnostics, metricsListeners, nodeArgs, *pgListen); err != nil {
+	if err := serveDevCluster(ctx, manifest, shard, diagnostics, metricsListeners, nodeArgs); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
 	}
@@ -1752,52 +1733,83 @@ type devChildExit struct {
 	err  error
 }
 
-func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gatewayBinary string, diagnostics io.Writer, metricsListens, nodeArgs []string, pgListen ...string) error {
-	if m.PhysicalNodes != 0 {
-		return serveDevPhysicalCluster(ctx, m, shardBinary, diagnostics, metricsListens, nodeArgs)
+// RF1 runs one member per role. RF3 embeds its gateway on each physical node.
+// Both layouts share readiness, exit handling and cleanup of partial starts.
+func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary string, diagnostics io.Writer, metricsListens, nodeArgs []string) error {
+	count := len(m.NodeManifests)
+	label := "physical node"
+	switch m.Nodes {
+	case devClusterRF1:
+		if m.PhysicalNodes != 0 || len(m.Members) != 1 || len(m.LedgerMembers) != 1 || len(m.DataMembers) != 1 {
+			return errDevCluster
+		}
+		if len(metricsListens) != 0 {
+			return fmt.Errorf("%w: metrics endpoints require RF3 physical nodes", errDevCluster)
+		}
+		count, label = 3, "child"
+	case devClusterRF3:
+		if count != int(m.PhysicalNodes) || count != devClusterPhysicalNodes3 && count != devClusterPhysicalNodes6 {
+			return errDevCluster
+		}
+		if len(metricsListens) != 0 && len(metricsListens) != count {
+			return fmt.Errorf("%w: --metrics-http-listens needs exactly %d endpoints", errDevCluster, count)
+		}
+	default:
+		return errDevCluster
 	}
-	if len(metricsListens) != 0 {
-		return fmt.Errorf("%w: metrics endpoints require RF3 physical nodes", errDevCluster)
-	}
-	memberCount := len(m.Members) + len(m.LedgerMembers) + len(m.DataMembers)
-	children := make([]*devChild, 0, memberCount+1)
-	var dataChildren []*devChild
-	exits := make(chan devChildExit, memberCount+1)
+
+	children := make([]*devChild, 0, count)
+	exits := make(chan devChildExit, count)
 	defer func() {
 		stopDevChildren(children)
 		if diagnostics != nil {
 			for index, child := range children {
-				fmt.Fprintf(diagnostics, "development child %d (%s), last %d bytes:\n%s\n",
-					index+1, filepath.Base(child.command.Path), devChildDiagnosticBytes, child.diagnostics.String())
+				fmt.Fprintf(diagnostics, "development %s %d (%s), last %d bytes:\n%s\n",
+					label, index+1, filepath.Base(child.command.Path), devChildDiagnosticBytes, child.diagnostics.String())
 			}
 		}
 	}()
-	for _, role := range []struct {
-		name    string
-		members []devClusterMember
-	}{{"catalog", m.Members}, {"request-ledger", m.LedgerMembers}, {"data", m.DataMembers}} {
-		for index, member := range role.members {
-			marker := "vibedb-shard RF3 ready"
-			if m.Nodes == devClusterRF1 {
-				marker = "vibedb-shard RF1-development-only-no-HA ready"
+	start := func(name string, args []string, marker string) error {
+		child, err := startDevChild(shardBinary, args, marker)
+		if err != nil {
+			return err
+		}
+		children = append(children, child)
+		watchDevChildExit(exits, name, child)
+		return nil
+	}
+	if m.Nodes == devClusterRF1 {
+		for _, role := range []struct {
+			name   string
+			member devClusterMember
+		}{{"catalog", m.Members[0]}, {"request-ledger", m.LedgerMembers[0]}, {"data", m.DataMembers[0]}} {
+			args := []string{"serve-rf3", "-manifest", role.member.ServeManifest}
+			name := fmt.Sprintf("%s shard member %d", role.name, role.member.Member)
+			if err := start(name, args, "vibedb-shard RF1-development-only-no-HA ready"); err != nil {
+				return err
 			}
-			serveManifest := member.ServeManifest
-			if role.name == "data" && len(m.dataServeManifests) != 0 {
-				serveManifest = m.dataServeManifests[index]
+		}
+	} else {
+		ddlSocket, err := devPhysicalDDLSocket(m)
+		if err != nil {
+			return err
+		}
+		for index, node := range m.NodeManifests {
+			args := []string{"serve-node", "-manifest", node.ServeManifest, "-reload-prepared-groups"}
+			args = append(args, nodeArgs...)
+			if len(metricsListens) != 0 {
+				args = append(args, "-metrics-http-listen", metricsListens[index])
 			}
-			childArgs := []string{"serve-rf3", "-manifest", serveManifest}
-			if role.name == "data" && m.Nodes == devClusterRF3 && len(m.dataServeManifests) != 0 {
-				childArgs = append(childArgs, "-reload-prepared-groups")
+			if err := start(fmt.Sprintf("physical node %d", index+1), args, "vibedb-shard RF3 ready"); err != nil {
+				return err
 			}
-			child, err := startDevChild(shardBinary, childArgs, marker)
+		}
+		if ddlSocket != "" {
+			stopDDL, err := startDevDDL(ctx, m, shardBinary, children, ddlSocket)
 			if err != nil {
 				return err
 			}
-			children = append(children, child)
-			if role.name == "data" {
-				dataChildren = append(dataChildren, child)
-			}
-			watchDevChildExit(exits, fmt.Sprintf("%s shard member %d", role.name, member.Member), child)
+			defer stopDDL()
 		}
 	}
 	for _, child := range children {
@@ -1807,43 +1819,9 @@ func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gat
 	}
 	if m.Nodes == devClusterRF1 {
 		fmt.Fprintf(os.Stdout, "VibeDB development RF1 ready (no HA): %s\n", m.DataMembers[0].Native)
-		select {
-		case <-ctx.Done():
-			return nil
-		case exit := <-exits:
-			return errors.Join(fmt.Errorf("%s exited", exit.name), exit.err)
-		}
+	} else {
+		fmt.Fprintf(os.Stdout, "VibeDB development RF3 physical cluster ready: %s (%d nodes)\n", m.ClientEndpoint, m.PhysicalNodes)
 	}
-	args := []string{"serve", "-catalog", m.CatalogPath, "-catalog-route-seed", m.CatalogPath + ".route-seed", "-catalog-bootstrap-if-missing", "-catalog-relation", "1", "-catalog-session-journal", filepath.Join(filepath.Dir(m.CatalogPath), "gateway-session"), "-catalog-client-id", m.GatewayNode, "-catalog-retry-home", m.GatewayNode[:16], "-durable-ack-key", m.DurableAckKey, "-listen", m.ClientEndpoint, "-tls-certificate", m.GatewayCertificate, "-tls-key", m.GatewayKey, "-tls-roots", m.Roots, "-tls-identity-oid", devClusterOID, "-authorization-policy", m.AuthorizationPolicy, "-hot-shard-capacity", m.HotShardCapacity, "-replica-control-manifest", m.ReplicaControl}
-	for _, members := range [][]devClusterMember{m.Members, m.LedgerMembers, m.DataMembers} {
-		for _, member := range members {
-			args = append(args, "-shard-peer", member.Native+"="+member.Node)
-		}
-	}
-	if len(pgListen) != 0 && pgListen[0] != "" {
-		args = append(args, "-pg-dev-listen", pgListen[0])
-		if len(m.dataServeManifests) == devClusterRF3 {
-			socket, stopDDL, err := startDevDDL(ctx, m, shardBinary, dataChildren)
-			if err != nil {
-				return err
-			}
-			defer stopDDL()
-			args = append(args, "-pg-dev-ddl-socket", socket)
-		}
-	}
-	for _, catalog := range m.additionalCatalogs {
-		args = append(args, "-register-table-catalog", catalog)
-	}
-	gatewayChild, err := startDevChild(gatewayBinary, args, "vibedb-gateway serving")
-	if err != nil {
-		return err
-	}
-	children = append(children, gatewayChild)
-	watchDevChildExit(exits, "gateway", gatewayChild)
-	if err = waitDevReadyOrExit(ctx, gatewayChild, exits); err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stdout, "VibeDB development cluster ready: %s\n", m.ClientEndpoint)
 	select {
 	case <-ctx.Done():
 		return nil
@@ -1852,63 +1830,8 @@ func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gat
 	}
 }
 
-func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, shardBinary string, diagnostics io.Writer, metricsListens, nodeArgs []string) error {
-	if len(metricsListens) != 0 && len(metricsListens) != len(manifest.NodeManifests) {
-		return fmt.Errorf("%w: --metrics-http-listens needs exactly %d endpoints", errDevCluster, len(manifest.NodeManifests))
-	}
-	children := make([]*devChild, 0, len(manifest.NodeManifests))
-	exits := make(chan devChildExit, len(manifest.NodeManifests)+1)
-	defer func() {
-		stopDevChildren(children)
-		if diagnostics != nil {
-			for index, child := range children {
-				fmt.Fprintf(diagnostics, "development physical node %d (%s), last %d bytes:\n%s\n",
-					index+1, filepath.Base(child.command.Path), devChildDiagnosticBytes, child.diagnostics.String())
-			}
-		}
-	}()
-	for index, node := range manifest.NodeManifests {
-		args := []string{"serve-node", "-manifest", node.ServeManifest, "-reload-prepared-groups"}
-		args = append(args, nodeArgs...)
-		if len(metricsListens) != 0 {
-			args = append(args, "-metrics-http-listen", metricsListens[index])
-		}
-		child, err := startDevChild(shardBinary, args, "vibedb-shard RF3 ready")
-		if err != nil {
-			return err
-		}
-		children = append(children, child)
-		watchDevChildExit(exits, fmt.Sprintf("physical node %d", index+1), child)
-	}
-	ddlSocket, err := devPhysicalDDLSocket(manifest)
-	if err != nil {
-		return err
-	}
-	if ddlSocket != "" {
-		_, stopDDL, err := startDevDDLAt(ctx, manifest, shardBinary, children, ddlSocket)
-		if err != nil {
-			return err
-		}
-		defer stopDDL()
-	}
-	for _, child := range children {
-		if err := waitDevReadyOrExit(ctx, child, exits); err != nil {
-			return err
-		}
-	}
-	fmt.Fprintf(os.Stdout, "VibeDB development RF3 physical cluster ready: %s (%d nodes)\n", manifest.ClientEndpoint, manifest.PhysicalNodes)
-	select {
-	case <-ctx.Done():
-		return nil
-	case exit := <-exits:
-		return errors.Join(fmt.Errorf("%s exited", exit.name), exit.err)
-	}
-}
-
-// devPhysicalDDLSocket extracts the canonical gateway settings from every
-// generated node manifest. Only node zero may own a PostgreSQL listener and
-// its one supervisor socket; accepting a second endpoint would make a table
-// DDL request race two local inventories.
+// Every PostgreSQL listener must resolve DDL to the same supervisor on the
+// first physical node. Only that supervisor can change the local inventory.
 func devPhysicalDDLSocket(manifest devClusterManifest) (string, error) {
 	if len(manifest.NodeManifests) == 0 {
 		return "", errDevCluster
