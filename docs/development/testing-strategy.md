@@ -21,6 +21,34 @@ shows which rows survived a crash.
 | Allocation or concurrency | Run allocation checks and the race detector | [Allocation gate](../../bench/gate/README.md) and [build guide](build-and-test.md) |
 | Deployment | Run the built binaries under process faults | [Qualification workflows](../qualification/README.md) |
 
+### Check SELECT results against SQLite
+
+[Small regression cases](../../internal/sqllogictest/testdata/sqlite_conditions.test)
+run offline with `go test ./internal/sqllogictest`. For the larger suite, fetch
+the five [SQLLogicTest SELECT files](https://github.com/gregrahn/sqllogictest/tree/c93ac416f05635ff5cc490009add936d9753d01d/test)
+into a temporary directory. The [comparison test](../../bench/competitive/sqlitecheck/sqlite_test.go)
+checks each file's SHA-256, verifies the expected answers with SQLite, then
+runs the same queries against VibeDB in memory and on disk. It uses the
+benchmark module's SQLite driver.
+
+Run these commands from the repository root to check the first 5,320 queries.
+
+```sh
+export VIBEDB_SQLITE_SELECT_DIR="$(mktemp -d)"
+rev=c93ac416f05635ff5cc490009add936d9753d01d
+curl -fsSL "https://raw.githubusercontent.com/gregrahn/sqllogictest/$rev/test/select[1-5].test" \
+  -o "$VIBEDB_SQLITE_SELECT_DIR/select#1.test"
+cd bench/competitive
+go test ./sqlitecheck -count=1 -v -run '^TestSQLiteSelects$/^select[123]$'
+```
+
+For all 8,884 queries, run `go test ./sqlitecheck -count=1 -v` in the same
+directory. This reports outstanding differences as failures. Files 4 and 5
+omit column names in their setup inserts. The test supplies those names for
+VibeDB and logs the number of adjusted statements. Every SELECT and expected
+result stays unchanged. Check setup failures first, since a missing table or
+index may affect later queries.
+
 ### Reproduce a seeded failure
 
 - For state-machine divergence, retain `VIBEDB_MACHINE_MODEL_SEED` and
