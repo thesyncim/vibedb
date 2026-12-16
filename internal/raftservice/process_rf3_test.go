@@ -667,7 +667,11 @@ func startRF3Child(member uint64, command *exec.Cmd, peer, native *net.TCPListen
 }
 
 func (cluster *processRF3Cluster) ready(child *processChild) error {
-	line, err := child.readStatus(30 * time.Second)
+	timeout := 30 * time.Second
+	if os.Getenv("VIBEDB_RF3_VM_RUNNER") != "" {
+		timeout = 90 * time.Second
+	}
+	line, err := child.readStatus(timeout)
 	if err != nil {
 		return fmt.Errorf(
 			"member %d readiness: %w%s", child.member, err, child.exitedDiagnostic(),

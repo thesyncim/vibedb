@@ -50,6 +50,7 @@ jobs:
           install -m 0755 scripts/ci/rf3-vm.sh "$VIBEDB_RF3_VM_RUNNER"
           "$VIBEDB_RF3_VM_RUNNER" setup
           go test -c ./internal/raftservice -o "$RUNNER_TEMP/rf3.test"
+          "$VIBEDB_RF3_VM_RUNNER" prepare
           "$RUNNER_TEMP/rf3.test" -test.run='^$' -test.bench='^BenchmarkRF3PeerPartition$' -test.benchtime=1x -test.v | tee "$RUNNER_TEMP/partition.log"
           grep 'ms/failover' "$RUNNER_TEMP/partition.log"
           for id in 1 2 3; do
