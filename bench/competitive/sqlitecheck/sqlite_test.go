@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	slt "github.com/thesyncim/vibedb/internal/sqllogictest"
@@ -49,11 +48,6 @@ func TestSQLiteSelects(t *testing.T) {
 			if t.Failed() {
 				return
 			}
-			// The fourth and fifth files omit INSERT column lists. This changes
-			// setup only and leaves every query and expected result byte-identical.
-			if i >= 3 {
-				explicitColumns(t, script, i == 3)
-			}
 			check(t, script, "VibeDB memory", slt.Options{OpenDB: memoryDB})
 			check(t, script, "VibeDB file", slt.Options{})
 		})
@@ -71,30 +65,6 @@ func sqliteDB(context.Context) (*sql.DB, func() error, error) {
 func memoryDB(context.Context) (*sql.DB, func() error, error) {
 	db := driver.OpenMemory()
 	return db, db.Close, nil
-}
-
-func explicitColumns(t *testing.T, script *slt.Script, wide bool) {
-	t.Helper()
-	n := 0
-	for i := range script.Records {
-		rec := &script.Records[i]
-		if rec.Kind != slt.RecordStatement || !strings.HasPrefix(rec.SQL, "INSERT INTO t") {
-			continue
-		}
-		table, values, ok := strings.Cut(rec.SQL, " VALUES(")
-		if !ok {
-			t.Fatalf("unrecognized setup at %s:%d", script.File, rec.Line)
-		}
-		id := strings.TrimPrefix(table, "INSERT INTO t")
-		cols := []string{"a" + id, "b" + id}
-		if wide {
-			cols = append(cols, "c"+id, "d"+id, "e"+id)
-		}
-		cols = append(cols, "x"+id)
-		rec.SQL = table + "(" + strings.Join(cols, ",") + ") VALUES(" + values
-		n++
-	}
-	t.Logf("added column lists to %d setup statements", n)
 }
 
 func check(t *testing.T, script *slt.Script, engine string, opts slt.Options) {
