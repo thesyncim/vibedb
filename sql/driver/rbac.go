@@ -898,6 +898,7 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 		s.rbacAction = tree.Kind.String()
 	case sqlast.KindCreateTable, sqlast.KindDropTable,
 		sqlast.KindCreateIndex, sqlast.KindDropIndex,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph,
 		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView,
 		sqlast.KindCreateSequence, sqlast.KindDropSequence,
 		sqlast.KindAnalyze,

@@ -282,7 +282,7 @@ func (r *Reader) SignedComponentsInto(
 		return SignedResult{}, ErrClosed
 	}
 	defer r.Unpin()
-	return signedComponentsInto(r, nil, nodes, posEdgeMask, negEdgeMask, asOf, scratch)
+	return signedComponentsInto(r, nil, nodes, posEdgeMask, negEdgeMask, asOf, scratch, nil)
 }
 
 func signedComponentsInto(
@@ -292,6 +292,7 @@ func signedComponentsInto(
 	posEdgeMask, negEdgeMask uint64,
 	asOf int32,
 	scratch *SignedScratch,
+	src PageSource,
 ) (SignedResult, error) {
 	if (posEdgeMask & negEdgeMask) != 0 {
 		return SignedResult{}, fmt.Errorf("%w: overlap mask=0x%x", ErrInvalidSignedMasks, posEdgeMask&negEdgeMask)
@@ -300,6 +301,9 @@ func signedComponentsInto(
 		return SignedResult{}, nil
 	}
 	n := graphNodeCount(base, delta)
+	if src != nil {
+		n = src.NodeCount()
+	}
 	for _, id := range nodes {
 		if id >= n {
 			return SignedResult{}, fmt.Errorf("%w: node %d out of range [0, %d)", ErrInvalidNodeID, id, n)
@@ -394,71 +398,85 @@ func signedComponentsInto(
 		for ui := uint32(0); ui < uint32(m); ui++ {
 			u := uniq[ui]
 			var edges []CSREdge
-			if delta == nil || !delta.nodeHasDelta(u) {
-				if u < baseNodeCount && len(outOffsets) > 0 {
-					edges = outEdges[outOffsets[u]:outOffsets[u+1]]
-				}
-			} else {
-				if fixedCap {
-					if deg := delta.liveOutDeg[u]; deg > uint64(cap(scratch.edgeBuf)) {
+			var skip uint64
+			for {
+				if src != nil {
+					var err error
+					edges, skip, err = src.Page(u, DirOut, skip)
+					if err != nil {
 						scratch.clearBuckets()
 						scratch.pendingNeg = pendingNeg[:0]
-						return SignedResult{}, fmt.Errorf("%w: node %d out-degree %d exceeds edge buffer capacity %d",
-							ErrScratchTooSmall, u, deg, cap(scratch.edgeBuf))
+						return SignedResult{}, err
 					}
-				}
-				scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, EdgeFilter{}, scratch.edgeBuf[:0])
-				edges = scratch.edgeBuf
-			}
-			for i := range edges {
-				e := edges[i]
-				cls := e.Type
-				if typeClass != nil {
-					cls = typeClass[e.Type]
-				}
-				if cls >= 64 {
-					continue
-				}
-				bit := uint64(1) << cls
-				if (combinedMask & bit) == 0 {
-					continue
-				}
-				if asOf != UnknownDay && e.FromDay != UnknownDay && e.FromDay > asOf {
-					continue
-				}
-				vi, ok := scratch.lookupNode(e.Target)
-				if !ok {
-					continue
-				}
-				if (posEdgeMask & bit) != 0 {
-					ru := scratch.find(ui)
-					rv := scratch.find(vi)
-					if ru != rv {
-						if rank[ru] < rank[rv] {
-							parent[ru] = rv
-						} else {
-							parent[rv] = ru
-							if rank[ru] == rank[rv] {
-								rank[ru]++
-							}
-						}
+				} else if delta == nil || !delta.nodeHasDelta(u) {
+					if u < baseNodeCount && len(outOffsets) > 0 {
+						edges = outEdges[outOffsets[u]:outOffsets[u+1]]
 					}
 				} else {
-					if fixedCap && len(pendingNeg) == cap(pendingNeg) {
-						scratch.clearBuckets()
-						scratch.pendingNeg = pendingNeg[:0]
-						return SignedResult{}, fmt.Errorf("%w: negative edges exceed capacity %d",
-							ErrScratchTooSmall, cap(pendingNeg))
+					if fixedCap {
+						if deg := delta.liveOutDeg[u]; deg > uint64(cap(scratch.edgeBuf)) {
+							scratch.clearBuckets()
+							scratch.pendingNeg = pendingNeg[:0]
+							return SignedResult{}, fmt.Errorf("%w: node %d out-degree %d exceeds edge buffer capacity %d",
+								ErrScratchTooSmall, u, deg, cap(scratch.edgeBuf))
+						}
 					}
-					pendingNeg = append(pendingNeg, pendingNegEdge{
-						ui:       ui,
-						vi:       vi,
-						src:      u,
-						dst:      e.Target,
-						span:     e.Span,
-						fromDay:  e.FromDay,
-						edgeType: e.Type,
-					})
+					scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, EdgeFilter{}, scratch.edgeBuf[:0])
+					edges = scratch.edgeBuf
+				}
+				for i := range edges {
+					e := edges[i]
+					cls := e.Type
+					if typeClass != nil {
+						cls = typeClass[e.Type]
+					}
+					if cls >= 64 {
+						continue
+					}
+					bit := uint64(1) << cls
+					if (combinedMask & bit) == 0 {
+						continue
+					}
+					if asOf != UnknownDay && e.FromDay != UnknownDay && e.FromDay > asOf {
+						continue
+					}
+					vi, ok := scratch.lookupNode(e.Target)
+					if !ok {
+						continue
+					}
+					if (posEdgeMask & bit) != 0 {
+						ru := scratch.find(ui)
+						rv := scratch.find(vi)
+						if ru != rv {
+							if rank[ru] < rank[rv] {
+								parent[ru] = rv
+							} else {
+								parent[rv] = ru
+								if rank[ru] == rank[rv] {
+									rank[ru]++
+								}
+							}
+						}
+					} else {
+						if fixedCap && len(pendingNeg) == cap(pendingNeg) {
+							scratch.clearBuckets()
+							scratch.pendingNeg = pendingNeg[:0]
+							return SignedResult{}, fmt.Errorf("%w: negative edges exceed capacity %d",
+								ErrScratchTooSmall, cap(pendingNeg))
+						}
+						pendingNeg = append(pendingNeg, pendingNegEdge{
+							ui:       ui,
+							vi:       vi,
+							src:      u,
+							dst:      e.Target,
+							span:     e.Span,
+							fromDay:  e.FromDay,
+							edgeType: e.Type,
+						})
+					}
+				}
+				if skip == 0 {
+					break
 				}
 			}
 		}

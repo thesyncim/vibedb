@@ -364,6 +364,7 @@ func raftauthorityGroup(group raftmember.GroupKey) raftauthority.GroupIdentity {
 }
 
 type queuedMessage struct {
+	release         func()
 	message         *pb.Message
 	authority       *raftauthority.Message
 	authoritySource uint64
@@ -429,6 +430,11 @@ func (queue *messageQueue) compact() {
 }
 
 func (queue *messageQueue) clear() {
+	for _, m := range queue.items[queue.head:] {
+		if m.release != nil {
+			m.release()
+		}
+	}
 	clear(queue.items)
 	queue.items = nil
 	queue.head = 0
@@ -1021,7 +1027,7 @@ func (host *Host) EnqueueMessage(key raftmember.GroupKey, message *pb.Message) e
 		return err
 	}
 	owned := raftmodel.CloneMessage(message)
-	host.enqueueOwnedMessage(group, owned, size, raftmember.QuiescenceMarker{})
+	host.enqueueOwnedMessage(group, owned, size, raftmember.QuiescenceMarker{}, nil)
 	return nil
 }
 
@@ -1043,6 +1049,15 @@ func (host *Host) AdoptMarkedMessage(
 	message *pb.Message,
 	marker raftmember.QuiescenceMarker,
 ) error {
+	return host.AdoptRecyclableHeartbeat(key, message, marker, nil)
+}
+
+// AdoptRecyclableHeartbeat transfers release on successful admission. Only
+// context-free heartbeats can be recycled after the synchronous Step call.
+func (host *Host) AdoptRecyclableHeartbeat(key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func()) error {
+	if release != nil && !raftmember.CarriesQuiescence(message) {
+		return errors.New("multiraft: non-heartbeat release")
+	}
 	group, err := host.lookup(key)
 	if err != nil {
 		return err
@@ -1057,7 +1072,7 @@ func (host *Host) AdoptMarkedMessage(
 	if err := host.admitInput(group, int64(size)); err != nil {
 		return err
 	}
-	host.enqueueOwnedMessage(group, message, size, marker)
+	host.enqueueOwnedMessage(group, message, size, marker, release)
 	return nil
 }
 
@@ -1073,7 +1088,7 @@ func (host *Host) enqueueOwnedMessage(
 	group *groupState,
 	message *pb.Message,
 	size int,
-	marker raftmember.QuiescenceMarker,
+	marker raftmember.QuiescenceMarker, release func(),
 ) {
 	if !host.quiescenceKeepalive(group, message, marker) {
 		host.recordActivity(group)
@@ -1082,7 +1097,7 @@ func (host *Host) enqueueOwnedMessage(
 		// Queue order: the marker belongs to the latest heartbeat queued.
 		group.agreement.offered = marker
 	}
-	group.messages.push(queuedMessage{message: message, size: int64(size)})
+	group.messages.push(queuedMessage{message: message, size: int64(size), release: release})
 	host.chargeInput(group, int64(size))
 	host.wake(group)
 }
@@ -2584,6 +2599,9 @@ func (host *Host) runInputBounded(
 				stepErr = ownedStepper.StepOwnedMessage(item.message)
 			} else {
 				stepErr = group.runtime.StepMessage(item.message)
+			}
+			if item.release != nil {
+				item.release()
 			}
 			if errors.Is(stepErr, raftmember.ErrAuthorityElectionBlocked) {
 				// A voter promise intentionally refuses election-bearing

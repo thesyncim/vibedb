@@ -1,21 +1,24 @@
 # Contributing to VibeDB
 
-VibeDB is unreleased development software. Breaking a contract deliberately is
-fine when code, tests, fixtures, generators, and docs are updated together.
-Read [stability](docs/status.md) and the [developer guide](docs/development/README.md)
-before making large changes.
+Start with the behavior a user can observe. Add a test that would fail
+without the change and update the guide that shows that behavior. If a
+format changes, include the codec, fixtures and generated documentation
+in the same review.
+
+For a docs-only change, run the [Markdown checks](docs/STYLE.md#verify-changes)
+and execute any changed examples. See the [package map](docs/development/repository-map.md)
+to find the tests that own a claim.
 
 ## Build, test, and benchmark
 
-Requires Go 1.27+ (`go.mod`). `Makefile` enables `GOEXPERIMENT=simd` by
-default; pass `GOEXPERIMENT=nosimd` for portable checks, and set
-`GOEXPERIMENT=simd` explicitly for raw `go` commands.
+Use Go 1.27 or later. Make enables the SIMD experiment by default.
+Run a portable build too when changing a platform-specific path.
 
 ```sh
 make build
 make vet
-make test PACKAGES=./path/to/pkg TEST_FLAGS='-run ^TestName$ -count=1'
-make test PACKAGES=./path/to/pkg TEST_FLAGS='-race -run ^TestName$ -count=1'
+make test PACKAGES=./internal/conformance TEST_FLAGS='-count=1'
+make test PACKAGES=./distribution TEST_FLAGS='-race -count=1'
 make test GOEXPERIMENT=nosimd PACKAGES='./distribution ./internal/rangesplit ./sql/driver'
 ```
 

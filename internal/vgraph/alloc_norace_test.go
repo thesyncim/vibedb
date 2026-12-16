@@ -3,10 +3,18 @@
 package vgraph
 
 import (
+	"math/rand/v2"
 	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
+// assertZeroAllocsAndMallocs requires fn to allocate nothing: 0 allocs/op
+// from testing.AllocsPerRun, then a window of runs calls with zero
+// process-wide heap mallocs. The window runs on one P with GC disabled, and is
+// retried up to three times, because the runtime itself occasionally mallocs
+// outside fn (for example when it starts an OS thread); an fn that allocates
+// on any call can never produce a clean window.
 func assertZeroAllocsAndMallocs(t *testing.T, name string, runs int, fn func()) {
 	t.Helper()
 	// Warm up once before measuring.
@@ -17,15 +25,24 @@ func assertZeroAllocsAndMallocs(t *testing.T, name string, runs int, fn func()) 
 		t.Fatalf("%s allocated %v allocs/op, want 0", name, allocs)
 	}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		fn()
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+	var delta uint64
+	for range 3 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		if delta = after.Mallocs - before.Mallocs; delta == 0 {
+			return
+		}
+		runtime.Gosched()
 	}
-	runtime.ReadMemStats(&after)
-	if delta := after.Mallocs - before.Mallocs; delta != 0 {
-		t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
-	}
+	t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
 }
 
 func TestSealedAndDeltaHotPathsZeroAlloc(t *testing.T) {
@@ -434,4 +451,292 @@ func TestPR5PrimitivesZeroAlloc(t *testing.T) {
 			panic("overlay ancestor intersect unexpected len")
 		}
 	})
+}
+
+func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
+	b := NewBuilder(100)
+	if err := b.SetEdgePayloadWidth(1, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetEdgePayloadWidth(64, 32); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		if _, err := b.AddNode(NodeMeta{KeyHash: uint64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p8 := []byte("01234567")
+	p32 := []byte("0123456789abcdef0123456789abcdef")
+	if err := b.AddEdgeWithPayload(0, CSREdge{Target: 1, Span: InvalidSpanID, FromDay: -100, Type: 1, Conf: 200}, p8); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdgeWithPayload(0, CSREdge{Target: 2, Span: InvalidSpanID, FromDay: 0, Type: 64, Conf: 200}, p32); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdge(0, CSREdge{Target: 3, Span: InvalidSpanID, FromDay: 0, Type: 2, Conf: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdgeWithPayload(4, CSREdge{Target: 5, Span: InvalidSpanID, FromDay: -50, Type: 1, Conf: 200}, p8); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := b.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Build a DeltaOverlay mutating node 0/1 while leaving node 4/5 on sealed fast path.
+	db, err := NewDeltaBuilder(r, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdgeWithPayload(0, CSREdge{Target: 1, Span: InvalidSpanID, FromDay: 10, Type: 1, Conf: 220}, []byte("abcdefgh")); err != nil {
+		t.Fatal(err)
+	}
+	delta, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delta.Close()
+
+	var dstBuf [MaxEdgePayloadWidth]byte
+	mask := EdgeTypeMaskOf(1, 2, 64)
+	var sinkByte byte
+
+	assertZeroAllocsAndMallocs(t, "Reader.PayloadWidth", 200, func() {
+		if r.PayloadWidth(64) != 32 || r.PayloadWidth(2) != 0 {
+			panic("width mismatch")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.RawOutEdgePayload(pinned)", 200, func() {
+		if !r.Pin() {
+			panic("pin")
+		}
+		p, ok := r.RawOutEdgePayload(0)
+		if !ok || len(p) != 8 {
+			r.Unpin()
+			panic("out payload")
+		}
+		sinkByte ^= p[0]
+		r.Unpin()
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.OutEdgePayloadCopy", 200, func() {
+		if !r.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("out payload copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.RawInEdgePayload(pinned)", 200, func() {
+		if !r.Pin() {
+			panic("pin")
+		}
+		p, ok := r.RawInEdgePayload(0)
+		if !ok || len(p) != 8 {
+			r.Unpin()
+			panic("in payload")
+		}
+		sinkByte ^= p[0]
+		r.Unpin()
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.InEdgePayloadCopy", 200, func() {
+		if !r.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("in payload copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.ForEachOutWithPayload", 200, func() {
+		cnt := 0
+		r.ForEachOutWithPayload(0, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 3 {
+			panic("forEach out count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.ForEachInWithPayload", 200, func() {
+		cnt := 0
+		r.ForEachInWithPayload(1, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 1 {
+			panic("forEach in count")
+		}
+	})
+
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.PayloadWidth", 200, func() {
+		if delta.PayloadWidth(1) != 8 || delta.PayloadWidth(64) != 32 {
+			panic("delta width")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.RawOutEdgePayload(pinned)", 200, func() {
+		if !delta.Pin() {
+			panic("delta pin")
+		}
+		p, ok := delta.RawOutEdgePayload(0)
+		if !ok || len(p) != 8 {
+			delta.Unpin()
+			panic("delta out payload")
+		}
+		sinkByte ^= p[0]
+		delta.Unpin()
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.OutEdgePayloadCopy", 200, func() {
+		if !delta.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta out copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.RawInEdgePayload(pinned)", 200, func() {
+		if !delta.Pin() {
+			panic("delta pin")
+		}
+		p, ok := delta.RawInEdgePayload(0)
+		if !ok || len(p) != 8 {
+			delta.Unpin()
+			panic("delta in payload")
+		}
+		sinkByte ^= p[0]
+		delta.Unpin()
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.InEdgePayloadCopy", 200, func() {
+		if !delta.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta in copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachOutWithPayload(fast)", 200, func() {
+		cnt := 0
+		delta.ForEachOutWithPayload(4, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 1 {
+			panic("delta fast out count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachOutWithPayload(delta)", 200, func() {
+		cnt := 0
+		delta.ForEachOutWithPayload(0, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 4 {
+			panic("delta mutated out count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachInWithPayload(fast)", 200, func() {
+		cnt := 0
+		delta.ForEachInWithPayload(5, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 1 {
+			panic("delta fast in count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachInWithPayload(delta)", 200, func() {
+		cnt := 0
+		delta.ForEachInWithPayload(1, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 2 {
+			panic("delta mutated in count")
+		}
+	})
+	_ = sinkByte
+}
+
+func TestShortestPathAndComponentsZeroAlloc(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 7))
+	r := randomAlgoReader(t, rng, 600, 2400)
+	delta := randomAlgoOverlay(t, rng, r)
+
+	weight := func(e CSREdge) uint64 { return uint64(e.Cond) }
+	filter := EdgeFilter{MinConfidence: 30}
+	pathBuf := make([]uint32, 0, 1024)
+	members := make([]uint32, 0, delta.NodeCount())
+	offsets := make([]uint32, 0, delta.NodeCount()+1)
+
+	for _, g := range []struct {
+		name string
+		sp   func(src, dst uint32, dir Direction, w func(CSREdge) uint64, s *ShortestPathScratch, path []uint32) ([]uint32, uint64, bool)
+		scc  func(EdgeFilter, *ComponentScratch, []uint32, []uint32) ([]uint32, []uint32)
+		wcc  func(EdgeFilter, *ComponentScratch, []uint32, []uint32) ([]uint32, []uint32)
+		n    uint32
+	}{
+		{"Reader", func(src, dst uint32, dir Direction, w func(CSREdge) uint64, s *ShortestPathScratch, path []uint32) ([]uint32, uint64, bool) {
+			return r.ShortestPathInto(src, dst, dir, filter, w, s, path)
+		}, r.StronglyConnectedComponentsInto, r.WeaklyConnectedComponentsInto, r.NodeCount()},
+		{"DeltaOverlay", func(src, dst uint32, dir Direction, w func(CSREdge) uint64, s *ShortestPathScratch, path []uint32) ([]uint32, uint64, bool) {
+			return delta.ShortestPathInto(src, dst, dir, filter, w, s, path)
+		}, delta.StronglyConnectedComponentsInto, delta.WeaklyConnectedComponentsInto, delta.NodeCount()},
+	} {
+		var sp ShortestPathScratch
+		sp.Prepare(g.n)
+		var cs ComponentScratch
+		cs.Prepare(g.n)
+
+		// Pick a far reachable target so both search frontiers do real work.
+		var dst uint32
+		for d := g.n - 1; d > 0; d-- {
+			if p, _, ok := g.sp(0, d, DirBoth, weight, &sp, pathBuf[:0]); ok && len(p) >= 4 {
+				dst = d
+				break
+			}
+		}
+		if dst == 0 {
+			t.Fatalf("%s: no reachable target with a 3+ hop path", g.name)
+		}
+		for _, dir := range []Direction{DirOut, DirBoth} {
+			assertZeroAllocsAndMallocs(t, g.name+".ShortestPathInto(BFS)", 200, func() {
+				pathBuf, _, _ = g.sp(0, dst, dir, nil, &sp, pathBuf[:0])
+			})
+			assertZeroAllocsAndMallocs(t, g.name+".ShortestPathInto(Dijkstra)", 200, func() {
+				pathBuf, _, _ = g.sp(0, dst, dir, weight, &sp, pathBuf[:0])
+			})
+		}
+		if p, _, ok := g.sp(0, dst, DirBoth, weight, &sp, pathBuf[:0]); !ok || len(p) < 2 {
+			t.Fatalf("%s: measured path vanished", g.name)
+		}
+		for _, f := range []EdgeFilter{{}, filter} {
+			assertZeroAllocsAndMallocs(t, g.name+".StronglyConnectedComponentsInto", 50, func() {
+				members, offsets = g.scc(f, &cs, members[:0], offsets[:0])
+				if len(members) != int(g.n) {
+					panic("scc lost nodes")
+				}
+			})
+			assertZeroAllocsAndMallocs(t, g.name+".WeaklyConnectedComponentsInto", 50, func() {
+				members, offsets = g.wcc(f, &cs, members[:0], offsets[:0])
+				if len(members) != int(g.n) {
+					panic("wcc lost nodes")
+				}
+			})
+		}
+	}
 }

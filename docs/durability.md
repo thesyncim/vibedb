@@ -2,9 +2,14 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-VibeDB separates four write boundaries: **visible** (readers see the
-generation), **acknowledged** (call returned), **recoverable** (reopen
-reconstructs it), and **physically rooted** (primary root points to it).
+A reader can see a buffered write that would disappear after a crash.
+A durable write can survive a crash even while the primary file still
+contains the previous value. The journal bridges that gap.
+
+Use the default profile if the caller needs to rely on a successful
+return. With buffered writes, decide where the application can afford
+to lose recent work and call `Flush` at that boundary. Check the error
+before reporting success.
 
 ## Facade profiles
 

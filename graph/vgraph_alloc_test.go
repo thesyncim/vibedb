@@ -4,9 +4,16 @@ package graph
 
 import (
 	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
+// assertGraphZeroAlloc requires fn to allocate nothing: 0 allocs/op from
+// testing.AllocsPerRun, then a window of runs calls with zero process-wide heap
+// mallocs. The window runs on one P with GC disabled, and is retried up to
+// three times, because the runtime itself occasionally mallocs outside fn (for
+// example when it starts an OS thread); an fn that allocates on any call can
+// never produce a clean window.
 func assertGraphZeroAlloc(t *testing.T, name string, runs int, fn func()) {
 	t.Helper()
 	fn()
@@ -16,15 +23,24 @@ func assertGraphZeroAlloc(t *testing.T, name string, runs int, fn func()) {
 		t.Fatalf("%s allocated %v allocs/op, want 0", name, allocs)
 	}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		fn()
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+	var delta uint64
+	for range 3 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		if delta = after.Mallocs - before.Mallocs; delta == 0 {
+			return
+		}
+		runtime.Gosched()
 	}
-	runtime.ReadMemStats(&after)
-	if delta := after.Mallocs - before.Mallocs; delta != 0 {
-		t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
-	}
+	t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
 }
 
 func TestVGraphAndDeltaHotPathsZeroAlloc(t *testing.T) {
@@ -307,4 +323,250 @@ func TestVGraphAndDeltaPR5PrimitivesZeroAlloc(t *testing.T) {
 			panic("hub lookup ppr empty")
 		}
 	})
+}
+
+func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
+	vb := NewVGraphBuilder(1)
+	if err := vb.SetEdgePayloadWidth(1, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.SetEdgePayloadWidth(128, 32); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if _, err := vb.AddNode(NodeMeta{KeyHash: uint64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p8 := []byte("01234567")
+	p32 := []byte("0123456789abcdef0123456789abcdef")
+	if err := vb.AddEdgeWithPayload(0, Edge{Target: 1, Span: InvalidSpanID, FromDay: -10, Type: 1, Confidence: 200}, p8); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdgeWithPayload(0, Edge{Target: 2, Span: InvalidSpanID, FromDay: 0, Type: 128, Confidence: 200}, p32); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdge(2, Edge{Target: 3, Span: InvalidSpanID, FromDay: 0, Type: 5, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := vb.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr, err := OpenVGraphBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vr.Close()
+
+	db, err := NewDeltaBuilder(vr, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdgeWithPayload(0, Edge{Target: 1, Span: InvalidSpanID, FromDay: 5, Type: 1, Confidence: 220}, []byte("abcdefgh")); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ov.Close()
+
+	mb := NewMemoryBuilder(1)
+	_ = mb.SetEdgePayloadWidth(1, 8)
+	_, _ = mb.AddNode(NodeMeta{})
+	_, _ = mb.AddNode(NodeMeta{})
+	_ = mb.AddEdgeWithPayload(0, Edge{Target: 1, Span: InvalidSpanID, Type: 1}, p8)
+	mr, err := mb.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+
+	h := NewHandle(vr)
+	defer h.Close()
+
+	var dstBuf [MaxEdgePayloadWidth]byte
+	mask := EdgeTypeMaskOf(1, 5, 128)
+	var sink byte
+
+	assertGraphZeroAlloc(t, "VGraphReader.EdgePayloads", 200, func() {
+		if vr.PayloadWidth(128) != 32 {
+			panic("width")
+		}
+		if !vr.OutEdgePayloadCopy(0, dstBuf[:]) {
+			panic("out copy 0")
+		}
+		sink ^= dstBuf[0]
+		if !vr.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("out copy 1")
+		}
+		if !vr.InEdgePayloadCopy(0, dstBuf[:]) {
+			panic("in copy 0")
+		}
+		sink ^= dstBuf[0]
+		if !vr.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("in copy 1")
+		}
+		cnt := 0
+		vr.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		vr.ForEachInWithPayload(1, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		if cnt != 3 {
+			panic("count")
+		}
+	})
+
+	assertGraphZeroAlloc(t, "DeltaOverlay.EdgePayloads", 200, func() {
+		if ov.PayloadWidth(1) != 8 {
+			panic("delta width")
+		}
+		if !ov.OutEdgePayloadCopy(0, dstBuf[:]) {
+			panic("delta out copy 0")
+		}
+		sink ^= dstBuf[0]
+		if !ov.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta out copy 1")
+		}
+		if !ov.InEdgePayloadCopy(0, dstBuf[:]) {
+			panic("delta in copy 0")
+		}
+		if !ov.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta in copy 1")
+		}
+		cnt := 0
+		ov.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		ov.ForEachOutWithPayload(2, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		ov.ForEachInWithPayload(1, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		if cnt != 6 {
+			panic("delta count")
+		}
+	})
+
+	assertGraphZeroAlloc(t, "MemoryReader.ForEachWithPayload", 200, func() {
+		cnt := 0
+		mr.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		mr.ForEachInWithPayload(1, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		if cnt != 2 {
+			panic("mem count")
+		}
+	})
+
+	// Reusable callback across Handle's interface-delegated View dispatch allocates 0 B/op.
+	var handleCnt int
+	handleCB := func(_ Edge, pay []byte) bool {
+		handleCnt++
+		if len(pay) > 0 {
+			sink ^= pay[0]
+		}
+		return true
+	}
+	assertGraphZeroAlloc(t, "Handle.ForEachWithPayload", 200, func() {
+		handleCnt = 0
+		h.ForEachOutWithPayload(0, mask, 20, handleCB)
+		h.ForEachInWithPayload(1, mask, 20, handleCB)
+		if handleCnt != 3 {
+			panic("handle count")
+		}
+	})
+	_ = sink
+}
+
+func TestAnalyzerShortestPathAndComponentsZeroAlloc(t *testing.T) {
+	f := buildAnalyzerFixture(t, 3, 500, 2000)
+	n := f.sealed.NodeCount()
+	weight := func(e Edge) uint64 { return uint64(e.Condition) }
+	filter := EdgeFilter{MinConfidence: 30}
+	pathBuf := make([]NodeID, 0, 1024)
+	members := make([]NodeID, 0, n)
+	offsets := make([]uint32, 0, n+1)
+
+	for _, g := range []struct {
+		name string
+		a    Analyzer
+	}{
+		{"VGraphReader", f.sealed},
+		{"DeltaOverlay", f.overlay},
+		{"MemoryReader", f.memory},
+		{"Handle(DeltaOverlay)", NewHandle(f.overlay)},
+	} {
+		var sp ShortestPathScratch
+		sp.Prepare(n)
+		var cs ComponentScratch
+		cs.Prepare(n)
+
+		var dst NodeID
+		for d := NodeID(n - 1); d > 0; d-- {
+			if p, _, ok := g.a.ShortestPathInto(0, d, DirBoth, filter, weight, &sp, pathBuf[:0]); ok && len(p) >= 4 {
+				dst = d
+				break
+			}
+		}
+		if dst == 0 {
+			t.Fatalf("%s: no reachable target with a 3+ hop path", g.name)
+		}
+		for _, dir := range []Direction{DirOut, DirBoth} {
+			assertGraphZeroAlloc(t, g.name+".ShortestPathInto(BFS)", 200, func() {
+				pathBuf, _, _ = g.a.ShortestPathInto(0, dst, dir, filter, nil, &sp, pathBuf[:0])
+			})
+			assertGraphZeroAlloc(t, g.name+".ShortestPathInto(Dijkstra)", 200, func() {
+				pathBuf, _, _ = g.a.ShortestPathInto(0, dst, dir, filter, weight, &sp, pathBuf[:0])
+			})
+		}
+		for _, ef := range []EdgeFilter{{}, filter} {
+			assertGraphZeroAlloc(t, g.name+".StronglyConnectedComponentsInto", 50, func() {
+				members, offsets = g.a.StronglyConnectedComponentsInto(ef, &cs, members[:0], offsets[:0])
+				if len(members) != int(n) {
+					panic("scc lost nodes")
+				}
+			})
+			assertGraphZeroAlloc(t, g.name+".WeaklyConnectedComponentsInto", 50, func() {
+				members, offsets = g.a.WeaklyConnectedComponentsInto(ef, &cs, members[:0], offsets[:0])
+				if len(members) != int(n) {
+					panic("wcc lost nodes")
+				}
+			})
+		}
+	}
 }

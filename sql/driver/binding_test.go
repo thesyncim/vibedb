@@ -9,7 +9,6 @@ import (
 	"math"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson"
@@ -72,7 +71,7 @@ func TestEmptyTableMutationsStillValidateEveryBinding(t *testing.T) {
 			int64(1), "missing",
 		)
 		_, deleteErr = db.Exec(
-			`DELETE FROM docs WHERE id = ?`, time.Unix(0, 0),
+			`DELETE FROM docs WHERE id = ?`, vibejson.RawValue{Src: []byte(`{"bad":1}`)},
 		)
 		return updateErr, deleteErr
 	}
@@ -91,7 +90,7 @@ func TestEmptyTableMutationsStillValidateEveryBinding(t *testing.T) {
 		},
 		{
 			name: "predicate", never: neverDelete,
-			materialized: materializedDelete, contains: "time.Time",
+			materialized: materializedDelete, contains: "must be a JSON number",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

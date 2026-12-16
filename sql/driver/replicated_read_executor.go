@@ -1420,12 +1420,20 @@ func (s *stmt) readReuseRetainedBytes() (int64, bool) {
 	}
 	total := parserBytes + queryBytes
 	if !addRetainedBytes(&total, int64(unsafe.Sizeof(*s))) || !addRetainedBytes(&total, int64(unsafe.Sizeof(*s.tree))) ||
-		!addRetainedBytes(&total, int64(len(s.text))) || !addRetainedBytes(&total, int64(len(s.pointPath))) ||
+		!addRetainedBytes(&total, int64(len(s.text))) || !addRetainedBytes(&total, int64(len(s.origText))) || !addRetainedBytes(&total, int64(len(s.pointPath))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramOrder), unsafe.Sizeof(int(0))) ||
 		!addRetainedCapacityBytes(&total, cap(s.paramKinds), unsafe.Sizeof(ParamKind(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.inputParamKinds), unsafe.Sizeof(ParamKind(0))) ||
 		!addRetainedCapacityBytes(&total, cap(s.paramTypes), unsafe.Sizeof(ParamType(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.inputParamTypes), unsafe.Sizeof(ParamType(0))) ||
 		!addRetainedCapacityBytes(&total, cap(s.paramPositions), unsafe.Sizeof(int(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.inputParamPositions), unsafe.Sizeof(int(0))) ||
 		!addRetainedCapacityBytes(&total, cap(s.paramTypePositions), unsafe.Sizeof(int(0))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramTypeTargetDefaults), unsafe.Sizeof(bool(false))) {
+		!addRetainedCapacityBytes(&total, cap(s.inputParamTypePositions), unsafe.Sizeof(int(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramTypeTargetDefaults), unsafe.Sizeof(bool(false))) ||
+		!addRetainedCapacityBytes(&total, cap(s.inputParamTypeTargetDefaults), unsafe.Sizeof(bool(false))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramTimestampSlots), unsafe.Sizeof(sqlast.TimestampTypeKind(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.timestampCols), unsafe.Sizeof(sqlast.TimestampTypeKind(0))) {
 		return 0, false
 	}
 	if s.primaryRange != nil {

@@ -50,6 +50,19 @@ func (c *Collection) syncJournalLane() bool {
 	return c.synchronous() && c.journalEnabled()
 }
 
+// journalBypassed reports whether the journal-backed synchronous lane is
+// between DeferSyncs and ResumeSyncs. Its redo records exist only to be
+// replayed after a crash, and a crash while barriers are deferred leaves a file
+// set nobody may trust, so the lane appends no record of any kind and reserves
+// no journal room: mutations publish into canonical frames exactly as before
+// and reach the file at the next checkpoint. The journal window therefore stays
+// empty for the whole bypass, every checkpoint still recycles it to the durable
+// generation, and ResumeSyncs folds the bypassed mutations into a root before
+// any later mutation may append (endJournalBypass). The caller holds c.writer.
+func (c *Collection) journalBypassed() bool {
+	return c.journalBypass && c.syncJournalLane()
+}
+
 // chainFenceSync reports whether a synchronous collection still acknowledges
 // through the committer's root fence (publish, then wait) rather than the
 // journal. One configuration reaches it today: a store created async-visible

@@ -1,86 +1,38 @@
 # VibeDB documentation
 
-VibeDB is a JSON document database for Go with embedded, SQL, PostgreSQL wire,
-and replicated RF3 cluster modes. All documentation describes the revision
-checked out beside it; see [stability and compatibility](status.md) for
-current boundaries and platform support.
+[Project home](../README.md) · [Compatibility](status.md)
 
-## Quick start
+## Try VibeDB
 
-- [Embedded tutorial](getting-started.md) — write, read, close, and reopen a local database.
-- [Local RF3 cluster](operations/local-cluster.md) — launch a 3-node cluster and connect with `psql`.
-- [API chooser](api/README.md) — pick between native Go, search, typed queries, `database/sql`, and `pgwire`.
+- [Store a document and check it after restart](getting-started.md) with Go.
+- [Create a table on a local cluster](operations/local-cluster.md) with `psql`.
+- [Choose an API](api/README.md) if you already have a workload in mind.
 
-## Application guides
+## Build an application
 
-| Guide | Covers |
+| Task | Guides |
 | --- | --- |
-| [Native API](api/native.md) | Collections, durability profiles, exact indexes, transactions, lifecycle |
-| [Full-text search](api/search.md) | `tin` indexes, TINQL `==>`, BM25 `SCORE()`, `.tin` sidecars |
-| [Query API](api/query.md) | Compiled plans, snapshots, workspaces, sessions |
-| [SQL API](api/sql.md) | Embedded `database/sql` driver, schemas, transactions |
-| [PostgreSQL wire](api/pgwire.md) | `psql`, `pgx`, `lib/pq`, JDBC, TLS + SCRAM, `pg_stat_*`, timeouts |
-| [Data model](data-model.md) | Keys, canonical JSON, schemas, exact indexes |
-| [Transactions](transactions.md) | Embedded serializable isolation, conflict detection, atomic commit |
-| [Durability](durability.md) | Write profiles, recovery journals, crash boundaries |
-| [SQL compatibility tracker](compatibility/sql-workload.md) | Tracked SQL dialect gaps and validation |
+| Model a record | [Keys and JSON](data-model.md) · [Collections and indexes](api/native.md) |
+| Find records | [Typed queries](api/query.md) · [Text search](api/search.md) · [Corpus and graph](api/corpus.md) |
+| Use SQL | [Go driver](api/sql.md) · [PostgreSQL clients](api/pgwire.md) · [SQL reference](reference/sql.md) · [Porting checks](compatibility/sql-workload.md) |
+| Handle failures | [Transaction retries](transactions.md) · [Durability](durability.md) · [Distributed write retries](design/exactly-once-writes.md) |
 
-## Architecture and design
+## Run a database
 
-Start with [Architecture](architecture.md) and the [Design guide](design/README.md).
+The [operations guide](operations/README.md) covers deployment, monitoring,
+scaling and recovery. Start with [embedded backups](operations/embedded-backup.md)
+for local files or [deployment readiness](operations/production-readiness.md)
+for a cluster. Look up [commands](reference/cli.md), [limits](reference/limits.md)
+and [protocols](reference/protocols.md) in the [reference](reference/README.md).
 
-- **Storage & execution:** [Query execution](design/query-execution.md) ·
-  [Storage engines](store.md) · [On-disk format](format.md) ·
-  [SIMD kernels](simd.md) · [Distributed optimizer](distributed-optimizer.md)
-- **Distributed RF3:** [Routing](design/routing.md) ·
-  [Replication](design/replication.md) ·
-  [Exactly-once writes](design/exactly-once-writes.md) ·
-  [Distributed transactions](design/distributed-transactions.md) ·
-  [Reads, leases, and time](design/reads-and-time.md) ·
-  [Snapshot-read checker](design/snapshot-history-checker.md) ·
-  [Topology changes](design/topology-changes.md) ·
-  [Backup and restore](design/backup-restore.md) ·
-  [Security model](design/security.md)
+## Understand or change the code
 
-## Operations
+Follow a request through the [architecture](architecture.md), then use the
+[design notes](design/README.md) to find the relevant protocol. The
+[developer guide](development/README.md) covers building, testing and debugging.
+Read [contributing](../CONTRIBUTING.md) before opening a change.
 
-Start with the [Operator guide](operations/README.md).
-
-- **Deployment & planning:** [Production readiness](operations/production-readiness.md) ·
-  [Capacity planning](operations/capacity-planning.md) ·
-  [Local cluster](operations/local-cluster.md) ·
-  [Upgrades](operations/upgrades.md) ·
-  [Kubernetes (Kind)](operations/kubernetes.md)
-- **Day-2 operations:** [Observability](operations/observability.md) ·
-  [Scaling and decommission](operations/scaling.md) ·
-  [Hot-shard splits](operations/hot-shard-splits.md) ·
-  [Replica migration](operations/migration.md) ·
-  [Node failure](operations/node-failure.md) ·
-  [Schema rollouts](operations/schema-rollouts.md) ·
-  [Troubleshooting](operations/troubleshooting.md) ·
-  [Distributed internals](operations/distributed.md)
-- **Data protection:** [Embedded backup](operations/embedded-backup.md) ·
-  [Distributed backup & restore](operations/backup-restore.md) ·
-  [Offline verification](operations/verification.md)
-
-## Reference and contracts
-
-- [Reference index](reference/README.md): [SQL](reference/sql.md) ·
-  [CLI](reference/cli.md) · [Protocols](reference/protocols.md) ·
-  [Defaults and limits](reference/limits.md)
-- Generated contracts: [Embedded capability matrix](capabilities.md) ·
-  [Distributed feature ledger](distributed-feature-state.md)
-
-## Development and verification
-
-- [Developer guide](development/README.md): [Build & test](development/build-and-test.md) ·
-  [Repository map](development/repository-map.md) ·
-  [Testing strategy](development/testing-strategy.md) ·
-  [Debugging](development/debugging.md) ·
-  [Conventions](development/conventions.md)
-- [Qualification workflows](qualification/README.md) ·
-  [Performance & benchmarks](performance.md) ·
-  [Benchmark methods](benchmarks/README.md)
-- [Contributing](../CONTRIBUTING.md) · [Documentation style](STYLE.md) ·
-  [Source provenance](provenance.md) · [Unsafe boundary](../UNSAFE.md) ·
-  [Security](../SECURITY.md)
+For evidence about a specific build, check the [embedded tests](capabilities.md),
+[distributed feature tests](distributed-feature-state.md) and
+[CI workflows](qualification/README.md). For performance questions, start with
+[benchmark methods](benchmarks/README.md) and [interpreting results](performance.md).

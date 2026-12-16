@@ -17,4 +17,6 @@ var UnsupportedSQLCases = []UnsupportedSQLCase{
 	{ID: "maintenance", Statement: "VACUUM docs", ReasonContains: "storage maintenance"},
 	{ID: "procedure", Statement: "CALL refresh_docs()", ReasonContains: "there are no stored procedures"},
 	{ID: "recursive_search", Statement: "WITH RECURSIVE x(id) AS (SELECT id FROM docs UNION ALL SELECT id FROM x) SEARCH DEPTH FIRST BY id SET ord SELECT id FROM x", ReasonContains: "SEARCH"},
+	{ID: "create_property_graph", Statement: "CREATE PROPERTY GRAPH docs_graph VERTEX TABLES (docs KEY (id)) EDGE TABLES (docs AS revisions SOURCE KEY (id) REFERENCES docs DESTINATION KEY (parent_id) REFERENCES docs (id))", ReasonContains: "CREATE PROPERTY GRAPH is not supported"},
+	{ID: "drop_property_graph", Statement: "DROP PROPERTY GRAPH IF EXISTS docs_graph", ReasonContains: "DROP PROPERTY GRAPH is not supported"},
 }

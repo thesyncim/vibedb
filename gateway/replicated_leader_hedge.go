@@ -160,8 +160,10 @@ type leaderWatch struct {
 	rearmed atomic.Bool
 	sweeps  uint
 
-	mu       sync.Mutex
-	finished bool
+	mu             sync.Mutex
+	finished       bool
+	stopSweep      context.CancelFunc
+	sweepsInFlight sync.WaitGroup
 }
 
 func (executor *ReplicatedExecutor) getLeaderWatch() *leaderWatch {
@@ -222,7 +224,14 @@ func (watch *leaderWatch) finish(answered bool) (superseded bool) {
 	watch.finished = true
 	watch.timer.Stop()
 	watch.rearmed.Store(false)
+	stop := watch.stopSweep
 	watch.mu.Unlock()
+	// The route may borrow the statement's endpoint array. Cancel and
+	// join every probe before the caller can recycle that storage.
+	if stop != nil {
+		stop()
+	}
+	watch.sweepsInFlight.Wait()
 	superseded = watch.superseded.Load()
 	if answered && !watch.newerLeader.Load() {
 		executor.leaderAnswered(route, member, class, elapsed)
@@ -251,7 +260,18 @@ func (watch *leaderWatch) fire() {
 	if !first && !watch.rearmed.CompareAndSwap(true, false) {
 		return
 	}
+	watch.mu.Lock()
+	if watch.finished {
+		watch.mu.Unlock()
+		return
+	}
 	executor, route, hinted := watch.executor, watch.route, watch.hinted
+	ctx, stop := context.WithTimeout(watch.parent, executor.attemptTimeout)
+	watch.stopSweep = stop
+	watch.sweepsInFlight.Add(1)
+	watch.mu.Unlock()
+	defer watch.sweepsInFlight.Done()
+	defer stop()
 	if first {
 		executor.readServing.leaderHedges[watch.class].Add(1)
 	}
@@ -260,8 +280,6 @@ func (watch *leaderWatch) fire() {
 	type answer struct {
 		result replicaProbeResult
 	}
-	ctx, stop := context.WithTimeout(watch.parent, executor.attemptTimeout)
-	defer stop()
 	answers := make(chan answer, len(candidates))
 	pending := 0
 	for _, candidate := range candidates {

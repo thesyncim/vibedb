@@ -2,14 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Hot-shard splits
 
-Hot data shards split automatically into three-replica child groups while
-traffic continues. There is no manual split or merge command. The Linux
-`dev-hot-split.yml` workflow checks one split of a PK-only base relation,
-repeated splits of the default table across a restart, and a split, child
-split, and restart of an indexed table
-([deployment readiness](production-readiness.md) lists the other gates). See
-[topology changes](../design/topology-changes.md#hot-shard-splits) for the
-cutover pipeline.
+Use this guide when one range receives a disproportionate share of writes.
+Splits run automatically. There is no manual split or merge command.
+
+Check whether the trigger fired, whether a child can receive its snapshot
+and whether an open transaction blocks cutover. A split can spread traffic
+across distinct keys. Repeated writes to one key still reach one owner.
+See [how ownership changes](../design/topology-changes.md#hot-shard-splits).
 
 ## Trigger policy
 

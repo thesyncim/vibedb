@@ -2,8 +2,9 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Run commands from the repository root with Go 1.27+ (`go.mod`). Use the
-standard `go env GOCACHE`.
+Run commands from the repository root with Go 1.27 or later. Start with
+one package and force a fresh test run. The [Makefile](../../Makefile)
+passes `TEST_FLAGS` to `go test` and uses the standard Go build cache.
 
 ## Make targets
 
@@ -13,10 +14,10 @@ portable builds):
 ```sh
 make build
 make vet
-make test PACKAGES=./distribution TEST_FLAGS='-run ^TestName$ -count=1'
+make test PACKAGES=./distribution TEST_FLAGS='-count=1'
 make test GOEXPERIMENT=nosimd PACKAGES=./distribution TEST_FLAGS='-short -count=1'
 make bench                # curated public-op benchmarks at -cpu=1
-make docs-check           # Markdown links, anchors, and structure
+make docs-check           # install scripts/docs/requirements.txt first
 ```
 
 For full root runs, use `make test TEST_FLAGS='-p=1 -timeout=25m'` or run CI

@@ -18,6 +18,10 @@ import (
 type stmt struct {
 	conn *conn
 	text string
+	// origText retains the caller's pre-rewrite SQL whenever $n numbered
+	// parameters were translated into positional '?' placeholders so original
+	// SQL identity is never collapsed to rewritten '?' text.
+	origText string
 	// parser owns the arenas backing tree. Keeping it beside the AST makes the
 	// retained preparation lifetime explicit; the reuse lane can account every
 	// parser chunk before parking a statement.
@@ -46,7 +50,16 @@ type stmt struct {
 	tempOp             bool
 	hasTempDep         bool
 	params             int
+	paramOrder         []int
+	paramInputs        int
 	paramKinds         []ParamKind
+	// inputParam* slices store per-$n-input metadata mapped through paramOrder
+	// for Prepared inspection APIs; they remain nil for positional '?' queries.
+	inputParamKinds              []ParamKind
+	inputParamTypes              []ParamType
+	inputParamTypePositions      []int
+	inputParamTypeTargetDefaults []bool
+	inputParamPositions          []int
 	// paramTypes is absent for the ordinary schemaless path. It is allocated
 	// only when statement analysis constrains at least one scalar parameter to
 	// an exact SQL input domain.
@@ -62,6 +75,10 @@ type stmt struct {
 	// paramPositions stores authored byte positions plus one for document
 	// placeholders only. It remains nil for the scalar-only path.
 	paramPositions        []int
+	paramTimestampSlots   []sqlast.TimestampTypeKind
+	timestampCols         []sqlast.TimestampTypeKind
+	mutCTECols            []string
+	mutCTESchema          []query.OutputColumn
 	dependencies          []physicalDependency
 	rbacChecks            []rbacRequirement
 	rbacSuperuser         bool
@@ -82,7 +99,12 @@ var (
 	_ sqldriver.StmtQueryContext = (*stmt)(nil)
 )
 
-func (s *stmt) NumInput() int { return s.params }
+func (s *stmt) NumInput() int {
+	if s.paramInputs > 0 {
+		return s.paramInputs
+	}
+	return s.params
+}
 
 type preparedParameterTyper interface {
 	NumParams() int
@@ -184,6 +206,17 @@ func (s *stmt) checkArgumentCount(got int) error {
 	)
 }
 
+func (s *stmt) checkPositionalArgumentCount(got int) error {
+	want := s.params
+	if got == want {
+		return nil
+	}
+	return fmt.Errorf(
+		"vibedb: statement expects %d arguments, got %d",
+		want, got,
+	)
+}
+
 func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
@@ -250,11 +283,25 @@ func (s *stmt) Close() error {
 	s.virtualCatalog = false
 	s.tempOp = false
 	s.hasTempDep = false
+	if s.paramInputs > 0 {
+		s.params = s.paramInputs
+		s.paramInputs = 0
+	}
+	s.paramOrder = nil
 	s.paramKinds = nil
+	s.inputParamKinds = nil
+	s.inputParamTypes = nil
+	s.inputParamTypePositions = nil
+	s.inputParamTypeTargetDefaults = nil
+	s.inputParamPositions = nil
 	s.paramTypes = nil
 	s.paramTypePositions = nil
 	s.paramTypeTargetDefaults = nil
 	s.paramPositions = nil
+	s.paramTimestampSlots = nil
+	s.timestampCols = nil
+	s.mutCTECols = nil
+	s.mutCTESchema = nil
 	s.dependencies = nil
 	s.rbacChecks = nil
 	s.rbacSuperuser = false
@@ -264,6 +311,7 @@ func (s *stmt) Close() error {
 	s.primaryRangePathOwned = false
 	s.conn = nil
 	s.text = ""
+	s.origText = ""
 	s.reuseRetainedBytes = 0
 	return nil
 }
@@ -276,11 +324,17 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 		if err := s.checkRBAC(); err != nil {
 			return nil, err
 		}
-		named := make([]sqldriver.NamedValue, len(values))
-		for i, v := range values {
-			named[i] = sqldriver.NamedValue{Ordinal: i + 1, Value: v}
+		if err := s.checkArgumentCount(len(values)); err != nil {
+			return nil, err
 		}
-		return s.conn.queryMutationCTE(backgroundContext, s.text, s.tree.Select, named)
+		if err := checkSQLValues(values); err != nil {
+			return nil, err
+		}
+		args, err := s.conn.bindPositionalValues(values, s.paramOrder, s.NumInput())
+		if err != nil {
+			return nil, err
+		}
+		return s.queryMutationCTEArgs(backgroundContext, args)
 	}
 	if s.query == nil && !s.explain {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
@@ -291,7 +345,10 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 	if err := checkSQLValues(values); err != nil {
 		return nil, err
 	}
-	args := s.conn.positionalValues(values)
+	args, err := s.conn.bindPositionalValues(values, s.paramOrder, s.NumInput())
+	if err != nil {
+		return nil, err
+	}
 	return s.queryRows(backgroundContext, args)
 }
 
@@ -309,7 +366,17 @@ func (s *stmt) QueryContext(
 		if err := s.checkRBAC(); err != nil {
 			return nil, err
 		}
-		return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, values)
+		if err := s.checkArgumentCount(len(values)); err != nil {
+			return nil, err
+		}
+		if err := checkSQLNamedValues(values); err != nil {
+			return nil, err
+		}
+		args, err := s.conn.bindNamedValues(values, s.paramOrder, s.NumInput())
+		if err != nil {
+			return nil, err
+		}
+		return s.queryMutationCTEArgs(ctx, args)
 	}
 	if s.query == nil && !s.explain {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
@@ -320,7 +387,7 @@ func (s *stmt) QueryContext(
 	if err := checkSQLNamedValues(values); err != nil {
 		return nil, err
 	}
-	args, err := s.conn.values(values)
+	args, err := s.conn.bindNamedValues(values, s.paramOrder, s.NumInput())
 	if err != nil {
 		return nil, err
 	}
@@ -354,12 +421,34 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	if s.mutationCTE {
+		if candidateRead {
+			return nil, errors.New("vibedb: candidate keys do not support data-modifying CTEs")
+		}
+		if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+			return nil, err
+		}
+		if err := s.conn.usable(ctx); err != nil {
+			return nil, err
+		}
+		if s.conn.open {
+			return nil, errors.New("vibedb: close the current rows before querying again on this connection")
+		}
+		if err := s.checkRBAC(); err != nil {
+			return nil, err
+		}
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		return s.queryMutationCTEArgs(ctx, args)
+	}
 	if s.query == nil && !s.explain {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
-	if err := s.checkArgumentCount(len(args)); err != nil {
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, err
 	}
+	s.canonicalizeTimestampArgs(args)
 	if err := s.conn.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -541,6 +630,17 @@ func (s *stmt) queryRowsCandidates(
 				s.conn.exec.Options.JoinIndexSource = nil
 				s.conn.exec.Options.Workers = prevWorkers
 				s.conn.unbindJoinIndexSource()
+				if err != nil {
+					return nil, err
+				}
+				if err := contextCheckpoint(ctx); err != nil {
+					return nil, err
+				}
+				s.conn.open = true
+				return s.conn.resetRows(s, cursor, nil), nil
+			}
+			if len(s.dependencies) == 0 && s.query.Collection() == "" {
+				cursor, err := s.query.RunInto(&s.conn.exec, query.Source{}, args)
 				if err != nil {
 					return nil, err
 				}
@@ -759,6 +859,20 @@ func (s *stmt) queryRowsCandidates(
 			}
 			if closeErr != nil {
 				return nil, closeErr
+			}
+			if err := contextCheckpoint(ctx); err != nil {
+				return nil, err
+			}
+			s.conn.open = true
+			return s.conn.resetRows(s, cursor, nil), nil
+		}
+		if len(s.dependencies) == 0 && s.query.Collection() == "" {
+			if closeErr := catalog.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+			cursor, runErr := s.query.RunInto(&s.conn.exec, query.Source{}, args)
+			if runErr != nil {
+				return nil, runErr
 			}
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
@@ -1534,7 +1648,11 @@ func (s *stmt) Exec(values []sqldriver.Value) (sqldriver.Result, error) {
 	if err := checkSQLValues(values); err != nil {
 		return nil, err
 	}
-	return s.exec(backgroundContext, s.conn.positionalValues(values))
+	args, err := s.conn.bindPositionalValues(values, s.paramOrder, s.NumInput())
+	if err != nil {
+		return nil, err
+	}
+	return s.exec(backgroundContext, args)
 }
 
 // ExecContext is the context-aware mutation boundary required by database/sql.
@@ -1551,7 +1669,7 @@ func (s *stmt) ExecContext(
 	if err := checkSQLNamedValues(arguments); err != nil {
 		return nil, err
 	}
-	args, err := s.conn.values(arguments)
+	args, err := s.conn.bindNamedValues(arguments, s.paramOrder, s.NumInput())
 	if err != nil {
 		return nil, err
 	}
@@ -1571,6 +1689,10 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+		return nil, err
+	}
+	s.canonicalizeTimestampArgs(args)
 	if err := s.conn.usable(ctx); err != nil {
 		return nil, err
 	}

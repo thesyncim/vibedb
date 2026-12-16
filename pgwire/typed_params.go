@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -897,42 +898,7 @@ func parsePGTimeText(s []byte) (int64, bool) {
 }
 
 func parsePGUUIDText(raw []byte, out *[16]byte) bool {
-	s := trimASCIIBytes(raw)
-	if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
-		s = s[1 : len(s)-1]
-	}
-	switch len(s) {
-	case 32:
-		for i := range 16 {
-			hi, ok1 := hexNibble(s[2*i])
-			lo, ok2 := hexNibble(s[2*i+1])
-			if !ok1 || !ok2 {
-				return false
-			}
-			out[i] = hi<<4 | lo
-		}
-		return true
-	case 36:
-		if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
-			return false
-		}
-		srcIdx := 0
-		for i := range 16 {
-			if srcIdx == 8 || srcIdx == 13 || srcIdx == 18 || srcIdx == 23 {
-				srcIdx++
-			}
-			hi, ok1 := hexNibble(s[srcIdx])
-			lo, ok2 := hexNibble(s[srcIdx+1])
-			if !ok1 || !ok2 {
-				return false
-			}
-			out[i] = hi<<4 | lo
-			srcIdx += 2
-		}
-		return true
-	default:
-		return false
-	}
+	return pginput.UUID(byteview.String(trimASCIIBytes(raw)), out)
 }
 
 func isCanonicalLowerUUID(raw []byte) bool {
@@ -948,19 +914,6 @@ func isCanonicalLowerUUID(raw []byte) bool {
 		}
 	}
 	return true
-}
-
-func hexNibble(b byte) (byte, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return b - '0', true
-	case b >= 'a' && b <= 'f':
-		return b - 'a' + 10, true
-	case b >= 'A' && b <= 'F':
-		return b - 'A' + 10, true
-	default:
-		return 0, false
-	}
 }
 
 func isPGWhitespace(b byte) bool {

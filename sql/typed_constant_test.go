@@ -366,9 +366,6 @@ func TestPostgreSQLUnsupportedTypedStringTargetsArePositioned0A000(t *testing.T)
 		`SELECT NUMERIC '1'`,
 		`SELECT JSON '{"x":1}'`,
 		`SELECT JSONB '{}'`,
-		`SELECT INT2 '1'`,
-		`SELECT INT4 '1'`,
-		`SELECT INT8 '1'`,
 	} {
 		_, err := Parse(source)
 		var unsupported *FeatureNotSupportedError
@@ -394,5 +391,59 @@ func TestPostgreSQLTypedStringConstantWarmParseIsAllocationFree(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("warmed typed-constant parse allocated %.2f/run", allocs)
+	}
+}
+
+func BenchmarkPostgresIntegerInput(b *testing.B) {
+	for _, tc := range []struct{ name, source string }{
+		{"native", "SELECT id FROM docs WHERE id >= 123456"},
+		{"typed", "SELECT id FROM docs WHERE id >= int8 '123456'"},
+		{"hex", "SELECT id FROM docs WHERE id >= int8 '0x1_e240'"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var p Parser
+			var st SelectStmt
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := p.Parse(&st, tc.source); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestPostgresIntegerInput(t *testing.T) {
+	for _, tc := range []struct{ source, alias, number string }{
+		{"int2 ' +032767 '", "int2", "32767"},
+		{"smallint '-0x8000'", "int2", "-32768"},
+		{"INT '0B_101'", "int4", "5"},
+		{"int4 '0o273'", "int4", "187"},
+		{"integer '-2147483648'", "int4", "-2147483648"},
+		{"bigint '9_223_372_036_854_775_807'", "int8", "9223372036854775807"},
+		{"int8 '-0x8000000000000000'", "int8", "-9223372036854775808"},
+		{`"int8" '-0'`, "int8", "0"},
+	} {
+		st, err := Parse("SELECT " + tc.source + " FROM docs WHERE " + tc.source + " < id")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.source, err)
+		}
+		if st.Columns[0].Alias != tc.alias || st.Where.Kind != ExprCompare || st.Where.Op != OpGt || st.Where.Value.Kind != OperandNumber || st.Where.Value.Text != tc.number {
+			t.Fatalf("%s: %s %+v", tc.source, st.Columns[0].Alias, st.Where)
+		}
+	}
+	for _, s := range []string{"0x", "0o8", "0b2", "0x__F", "_1", "1__2", "1_", "2.0", "-", "+ 1", "1e3", "  ", "0x_"} {
+		_, err := Parse("SELECT int8 '" + s + "'")
+		var invalid *InvalidTextRepresentationError
+		if !errors.As(err, &invalid) || invalid.Pos != 12 {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	for _, s := range []string{"int2 '32768'", "int2 '-32769'", "int4 '0x80000000'", "int4 '-2147483649'", "int8 '9223372036854775808'", "int8 '-0x8000000000000001'"} {
+		_, err := Parse("SELECT " + s)
+		var out *IntegerRangeError
+		if !errors.As(err, &out) || out.Pos != 12 {
+			t.Fatalf("%s: %v", s, err)
+		}
 	}
 }

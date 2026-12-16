@@ -2,11 +2,13 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-VibeDB uses Go 1.27 experimental SIMD (`go1.27 && !go1.28 && goexperiment.simd`)
-on ARM64 (NEON) and AMD64 (AVX2 with runtime feature check; no AVX-512) for
-contiguous typed kernels where exact scalar parity holds. `make` enables
-`GOEXPERIMENT=simd`; raw Go builds and other Go versions/architectures fall
-back to identical scalar code.
+Compare the same query with `GOEXPERIMENT=simd` and `GOEXPERIMENT=nosimd`.
+The Makefile enables the experiment by default. Eligible Go 1.27 builds
+use NEON on arm64 or AVX2 on supported amd64 CPUs. A query can still take
+a scalar path when the data layout does not match the kernel.
+
+Check result equality first, including short inputs and the final partial
+vector. Then measure the specific path on the target machine.
 
 ## Vectorized paths
 
@@ -17,6 +19,7 @@ back to identical scalar code.
 | Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | 10/16-bit FOR (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
 | Blocked Bloom insert | Join Bloom filter signature insertion (`query/join_bloom.go`) | 8 signature words in registers (probes stay scalar) | Fused scalar insert |
 | Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 | NEON `Float64x2` / AVX2 `Float64x4` | Scalar fold & BM25 |
+| Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 |
 
 Exact decimal `SUM` and `AVG` are never vectorized. Every packed vector loop
 only loads complete in-bounds vectors and handles tails in scalar code so
@@ -29,6 +32,17 @@ lane performs the scalar operation order with separate multiply and add (no
 FMA) and the scalar form forces the same roundings
 (`TestBM25WideMatchesScalar`, `TestBM25BatchingIndependent`).
 Single-document `ScoreSingle` (SQL `SCORE()`) uses the scalar form.
+
+## Graph adjacency
+
+A directed edge occupies four 32-bit words. The ARM64 kernel uses NEON
+`UZP1` to collect the target from each of four records while preserving
+order. It handles the last one to three edges individually. Short rows,
+filtered rows, weighted edges and other architectures use scalar code.
+Use `TestExpansionTails` and `BenchmarkShardExpand` in
+[the graph package](../graph/targets_test.go) to compare builds.
+The [analysis benchmarks](../graph/analysis_bench_test.go) include loopback
+TCP and file-backed scratch.
 
 ## Testing and verification
 

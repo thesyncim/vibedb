@@ -2,12 +2,13 @@
 
 [Documentation](../README.md) / [Design](README.md) / Snapshot-read checker
 
-No snapshot-read feature exists yet. This page covers two things built
-ahead of it: an executable model of the intended design and an independent
-history checker that the snapshot-read work must pass. The guarantees are
-one HLC timestamp `T` per read across groups, refusal instead of a wrong
-answer, and linearizable strong reads and writes. The model has two modes,
-compared below. Everything here describes the model, not production.
+To detect a fractured read, record what the client observed. If a transaction
+changes rows on two groups together, a snapshot must show both changes or
+neither. The checker tests that condition independently of the code that
+served the read.
+
+The two modes below belong to a simulator. For the running database see
+[as-of SQL](as-of-reads.md) and [ordinary read policies](reads-and-time.md).
 
 ## Status
 
@@ -28,12 +29,10 @@ compared below. Everything here describes the model, not production.
   (`TestRF3CrossGroupReadBatchFracturesADurableWrite`). The test keeps that
   as the documented current limitation.
 
-The model's *closed timestamp* is `min(CommitClock, MinPreparedTS.Prev())`,
-derived from replicated state. Production computes the same closure and admits
-`ReadStale` against it
-([reads and time](reads-and-time.md#bounded-staleness-follower-reads)), but
-serves current state, not a snapshot at `T`: the before-image window below is
-not built. It is not the interactive-transaction `ReadCut`.
+The model computes a closed timestamp from the commit clock and the
+earliest prepared transaction. Ordinary stale reads use that lower bound
+for freshness. Explicit [as-of reads](as-of-reads.md) also consult old row
+values to exclude later changes.
 
 ## What the model guarantees
 

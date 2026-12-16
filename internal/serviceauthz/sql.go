@@ -51,7 +51,8 @@ func SQLCapability(sql string) Capability {
 	}
 	switch kind {
 	case sqlast.KindCreateTable, sqlast.KindCreateIndex, sqlast.KindAlterTable, sqlast.KindCreateView,
-		sqlast.KindDropTable, sqlast.KindDropIndex, sqlast.KindDropView, sqlast.KindTruncate:
+		sqlast.KindDropTable, sqlast.KindDropIndex, sqlast.KindDropView, sqlast.KindTruncate,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
 		return CapabilitySchema
 	case sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete,
 		sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint:

@@ -2,6 +2,8 @@ package query
 
 import (
 	"fmt"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // Prepare compiles q now instead of at its first execution, so a malformed
@@ -75,6 +77,12 @@ type OutputColumn struct {
 	// still retaining exact JSON encoding. Computed arithmetic, concatenation,
 	// and explicit CAST targets select their SQL boundary representation.
 	Representation OutputRepresentation
+	// IsTimestamp marks statically known timestamp outputs (e.g. NOW(),
+	// TO_TIMESTAMP(), TIMESTAMP casts, timestamp ± interval) so drivers can
+	// decode them as native time.Time values without re-walking raw ASTs.
+	// TimestampKind distinguishes TIMESTAMP WITHOUT TIME ZONE from TIMESTAMPTZ.
+	IsTimestamp   bool
+	TimestampKind sqlast.TimestampTypeKind
 }
 
 // AppendSchema appends q's output schema to dst, compiling q if execution has

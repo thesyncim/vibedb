@@ -1,23 +1,28 @@
 package driver
 
 import (
+	"context"
 	sqldriver "database/sql/driver"
 	"io"
 	"reflect"
+	"time"
 
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type rows struct {
-	conn     *conn
-	stmt     *stmt
-	cursor   query.Cursor
-	snapshot *durable.Snapshot
-	scratch  []byte
-	schema   []query.OutputColumn
-	schemaOK bool
-	closed   bool
+	conn      *conn
+	stmt      *stmt
+	ownedStmt *stmt
+	cursor    query.Cursor
+	snapshot  *durable.Snapshot
+	scratch   []byte
+	schema    []query.OutputColumn
+	schemaOK  bool
+	closed    bool
 }
 
 var (
@@ -58,6 +63,10 @@ func (r *rows) Close() error {
 	r.cursor = query.Cursor{}
 	r.conn = nil
 	r.stmt = nil
+	if owned := r.ownedStmt; owned != nil {
+		r.ownedStmt = nil
+		_ = owned.Close()
+	}
 	// Output headers borrow the compiled statement's immutable plan storage.
 	// ColumnTypes may have populated this connection-owned cache, so merely
 	// dropping stmt would still retain the plan through these strings. Clear
@@ -73,8 +82,21 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 		return io.EOF
 	}
 	r.scratch = r.scratch[:0]
+	var tsCols []sqlast.TimestampTypeKind
+	if r.stmt != nil {
+		tsCols = r.stmt.timestampCols
+	}
 	for i := range dest {
-		dest[i] = r.value(r.cursor.Cell(i))
+		cell := r.cursor.Cell(i)
+		if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone && cell.Kind() == query.TypeString {
+			if raw, ok := cell.TextBytes(); ok {
+				if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
+					dest[i] = parsed
+					continue
+				}
+			}
+		}
+		dest[i] = r.value(cell)
 	}
 	return nil
 }
@@ -138,6 +160,7 @@ func (c *conn) resetRows(
 	r := &c.rowset
 	r.conn = c
 	r.stmt = statement
+	r.ownedStmt = nil
 	r.cursor = cursor
 	r.snapshot = snapshot
 	r.scratch = r.scratch[:0]
@@ -150,6 +173,9 @@ func (c *conn) resetRows(
 func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 	if r.stmt != nil && r.stmt.explain {
 		return reflect.TypeFor[string]()
+	}
+	if r.stmt != nil && index >= 0 && index < len(r.stmt.timestampCols) && r.stmt.timestampCols[index] != sqlast.TimestampTypeNone {
+		return reflect.TypeFor[time.Time]()
 	}
 	schema := r.columnSchema()
 	if index >= 0 && index < len(schema) {
@@ -172,6 +198,12 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 	if r.stmt != nil && r.stmt.explain {
 		return "TEXT"
+	}
+	if r.stmt != nil && index >= 0 && index < len(r.stmt.timestampCols) && r.stmt.timestampCols[index] != sqlast.TimestampTypeNone {
+		if r.stmt.timestampCols[index] == sqlast.TimestampTypeNoTZ {
+			return "TIMESTAMP"
+		}
+		return "TIMESTAMPTZ"
 	}
 	schema := r.columnSchema()
 	if index < 0 || index >= len(schema) {
@@ -213,4 +245,74 @@ func (r *rows) ColumnTypeNullable(index int) (bool, bool) {
 	reduction := schema[index].Reduction
 	return reduction != query.ReductionCount &&
 		reduction != query.ReductionWindowInteger, true
+}
+
+func parseDriverTimestampBytes(raw []byte) (time.Time, bool) {
+	parsed, ok := sqlast.ParseTimestamp(byteview.String(raw))
+	if !ok {
+		return time.Time{}, false
+	}
+	return parsed.UTC(), true
+}
+
+func parseDriverTimestampBytesForKind(raw []byte, kind sqlast.TimestampTypeKind) (time.Time, bool) {
+	if kind == sqlast.TimestampTypeNoTZ {
+		return sqlast.ParseTimestampNoTZ(byteview.String(raw))
+	}
+	return parseDriverTimestampBytes(raw)
+}
+
+func (c *conn) resolveStatementTimestampCols(ctx context.Context, preparedQuery *query.Statement) ([]sqlast.TimestampTypeKind, error) {
+	if c == nil || preparedQuery == nil {
+		return nil, nil
+	}
+	locked := false
+	if c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return nil, err
+		}
+		locked = true
+		defer c.db.mu.RUnlock()
+	}
+
+	lookupMeta := func(name string) *tableMeta {
+		if name == "" {
+			return nil
+		}
+		// Temp tables shadow catalog tables of the same name.
+		if tempTbl := c.lookupTempTable(name); tempTbl != nil {
+			return tempTbl.meta
+		}
+		if _, explicit := stripPGTempPrefix(name); explicit || !locked || c.db == nil {
+			return nil
+		}
+		if c.tx != nil {
+			if c.tx.ddl != nil {
+				if t, ok := c.tx.shadowTableLocked(name); ok && t != nil {
+					return t.meta
+				}
+			}
+			if layout, exists := c.tx.tableLayoutAtBegin(name); exists && layout.incarnation != nil {
+				return layout.incarnation.meta
+			}
+		}
+		if t := c.db.tables[name]; t != nil {
+			return t.meta
+		}
+		return nil
+	}
+
+	return preparedQuery.ResolveTimestampKinds(func(tableName, jsonPtr string) sqlast.TimestampTypeKind {
+		meta := lookupMeta(tableName)
+		if meta == nil || meta.Schema == nil {
+			return sqlast.TimestampTypeNone
+		}
+		for i := range meta.Schema.Fields {
+			f := &meta.Schema.Fields[i]
+			if f.Path == jsonPtr {
+				return sqlast.ClassifyTimestampSQLType(f.SQLType)
+			}
+		}
+		return sqlast.TimestampTypeNone
+	}), nil
 }

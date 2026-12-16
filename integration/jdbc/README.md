@@ -2,8 +2,13 @@
 
 [Client guide](../../docs/api/pgwire.md)
 
-Manual Java 17+ probes against a disposable local `pgwire` endpoint using
-PostgreSQL JDBC 42.7.3 (`PGJDBC_JAR`). Not run by `go test` or CI.
+Start a [disposable cluster](../../docs/operations/local-cluster.md) on
+port 7432. Set `PGJDBC_JAR` to the PostgreSQL JDBC 42.7.3 jar and run
+the commands from the repository root with Java 17 or later.
+
+Run discovery first to check what a JDBC client sees. Use the write
+cycle only on a test database. These are manual probes outside Go tests
+and CI.
 
 ## Discovery and write-cycle probe
 

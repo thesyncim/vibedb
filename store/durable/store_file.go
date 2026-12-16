@@ -347,6 +347,10 @@ type Collection struct {
 	// records through the ordinary mutation path: those records are already
 	// durable, and the recycle that follows replay discards them regardless.
 	journalReplaying bool
+	// journalBypass is set by DeferSyncs and cleared by ResumeSyncs, both under
+	// c.writer. While it is set the journal-backed synchronous lane appends no
+	// recovery record and reserves no journal room; see journalBypassed.
+	journalBypass bool
 	// primaryUniqueReplayValidated is a record-local Open-only certificate: the
 	// complete final image of one oversized atomic journal batch has already
 	// passed unique validation. Its sequential point applications still maintain
@@ -569,8 +573,8 @@ type Collection struct {
 	// overflowRefScratch and overflowPageScratch stage one out-of-line value's
 	// VOLATILE overflow chain on the deferred-canonical lane: the freshly minted
 	// extent identities and one reusable MaxPageSize encode buffer admitted through
-	// AdmitBufferedDirty. overflowValueScratch reassembles a volatile chain's value
-	// when the checkpoint re-mints it durable or the exact index derives its terms.
+	// AdmitBufferedDirty. overflowValueScratch reassembles a chain's value when
+	// the exact index derives its terms or tail reclaim relocates the chain.
 	// All three are writer-private and reused, so a steady-state buffered overflow
 	// Put allocates nothing here.
 	overflowRefScratch      []storeio.PageRef
@@ -578,6 +582,9 @@ type Collection struct {
 	overflowValueScratch    []byte
 	overflowCompressScratch []byte
 	overflowPreparedScratch []storeio.OverflowPreparedPiece
+	// overflowCarryScratch holds the stored bytes of the volatile chain a
+	// checkpoint carries into durable extents (restagePrimaryOverflowChain).
+	overflowCarryScratch []byte
 	// batchOverflow* hold every out-of-line value of the batch being planned in
 	// its stored form: planPrimaryBatchOverflow compresses each piece once into
 	// batchOverflowArena and admitPrimaryBatchOverflow encodes from there. They

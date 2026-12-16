@@ -2,16 +2,14 @@
 
 [Performance guide](../../docs/performance.md)
 
-Compares `allocs/op` and `B/op` against a Git base built in a temporary
-detached worktree on the same machine (`GOEXPERIMENT=simd` default; set
-`GOEXPERIMENT=nosimd` for portable). Never gates elapsed time.
+Run this check to catch increases in allocations or bytes per operation.
+It builds the base revision in a temporary detached worktree and measures
+both versions on the same host. Use the same `GOEXPERIMENT` setting for
+both builds.
 
-Each benchmark runs three times per revision and is judged on the smallest
-`allocs/op` and `B/op` seen. A benchmark's own allocations repeat exactly;
-the runtime's background work can add an allocation to a timed section, and at
-5 or 20 iterations a single one is visible (120 stray bytes over 20 iterations
-read as 6 B/op). That noise only adds, so the minimum is the benchmark's own
-cost, and a regression still shows in every measurement.
+The gate takes the minimum of three measurements per metric to reduce
+the effect of background runtime allocations. A single extra allocation
+in a short run can move the reported result. Measure latency separately.
 
 ## Run
 

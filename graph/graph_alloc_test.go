@@ -82,3 +82,102 @@ func TestMemoryReaderHotPathsZeroAlloc(t *testing.T) {
 		t.Fatalf("graph.View hot-path queries caused %d total mallocs across 200 runs, want 0", delta)
 	}
 }
+
+func TestDistributedTraversalZeroAlloc(t *testing.T) {
+	v := buildAnalyzerFixture(t, 55, 400, 4000).sealed
+	d := splitTraversal(t, v, 4, false)
+	var s DistributedScratch
+	seeds := []NodeID{9, 300, 1}
+	dst := make([]NodeID, 0, v.NodeCount())
+	if n := testing.AllocsPerRun(100, func() {
+		got, err := d.TraverseTypedInto(t.Context(), seeds, 5, DirBoth, EdgeFilter{}, &s, dst)
+		if err != nil || len(got) < 10 {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("got %g allocs per traversal", n)
+	}
+}
+
+func TestAnalysisNetworkZeroAlloc(t *testing.T) {
+	v, d := mappedGraph(t, 257)
+	tcpTraversal(t, d)
+	w := fileWork(t, v.NodeCount())
+	for _, op := range analysisCases {
+		t.Run(op, func(t *testing.T) {
+			run := analysisCase(t, d, op, w)
+			if n := testing.AllocsPerRun(10, run); n != 0 {
+				t.Fatalf("%s: %g allocations per TCP call", op, n)
+			}
+		})
+	}
+}
+
+func TestBulkNetworkZeroAlloc(t *testing.T) { testBigPageAlloc(t, false) }
+func TestScanNetworkZeroAlloc(t *testing.T) { testBigPageAlloc(t, true) }
+func testBigPageAlloc(t *testing.T, scan bool) {
+	v, d := splitHub(t)
+	w := fileWork(t, v.NodeCount())
+	w.Analysis.BulkPages = true
+	w.Analysis.ScanPages = scan
+	w.Analysis.ReservePages()
+	for _, op := range []string{"Weighted", "GlobalRank10", "PageRank"} {
+		t.Run(op, func(t *testing.T) {
+			run := analysisCase(t, d, op, w)
+			if op == "PageRank" {
+				seed := []NodeID{0}
+				dst := make([]PPRScore, 0, v.NodeCount())
+				run = func() {
+					if _, err := d.PPRInto(t.Context(), seed, PPRConfig{Epsilon: 1, MaxPushes: 4}, &w.Analysis, dst); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if a := testing.AllocsPerRun(5, run); a != 0 {
+				t.Fatalf("%g allocations per call", a)
+			}
+		})
+	}
+	if len(w.Analysis.bulkNeighbors) <= expansionPage {
+		t.Fatal("missing bulk PPR replay")
+	}
+}
+
+func TestPagedNetworkAllocations(t *testing.T) {
+	v := richView(t)
+	d := fullRoutes(t, v, true)
+	for _, op := range pageOps {
+		t.Run(op, func(t *testing.T) {
+			run := pagedOperation(t, d, op)
+			if a := testing.AllocsPerRun(30, run); a != 0 {
+				t.Fatalf("%g allocations per call", a)
+			}
+		})
+	}
+}
+
+func TestFileShardAnalysisZeroAlloc(t *testing.T) {
+	v, _ := mappedGraph(t, 257)
+	d := diskRoutes(t, v)
+	tcpTraversal(t, d)
+	w := fileWork(t, v.NodeCount())
+	for _, op := range analysisCases {
+		t.Run(op, func(t *testing.T) {
+			run := analysisCase(t, d, op, w)
+			if a := testing.AllocsPerRun(10, run); a != 0 {
+				t.Fatalf("%g allocations per call", a)
+			}
+		})
+	}
+}
+
+func TestLocalPageRankZeroAlloc(t *testing.T) {
+	v, _ := mappedGraph(t, 149)
+	var s AnalysisScratch
+	ctx := t.Context()
+	assertGraphZeroAlloc(t, "local PageRank", 20, func() {
+		if _, _, err := v.PageRank(ctx, PageRankConfig{MaxIterations: 5}, &s); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

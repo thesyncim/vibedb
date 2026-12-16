@@ -2,10 +2,12 @@
 
 [Documentation](../README.md) / [Design](README.md) / Security model
 
-Distributed VibeDB processes authenticate every peer and client with mutual
-TLS 1.3 and authorize operations via explicit per-NodeID capability policies.
-Embedded packages open no network sockets. See [SECURITY.md](../../SECURITY.md)
-for trust boundaries and reporting.
+Start with the listener. Internal services identify peers by certificate
+and check their allowed operations. PostgreSQL clients authenticate at a
+separate endpoint. An embedded application controls access to the files
+it opens.
+
+For deployment precautions and private reporting see [Security](../../SECURITY.md).
 
 ## Trust model and transport (`servicetls`)
 

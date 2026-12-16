@@ -2,10 +2,13 @@
 
 [Format guide](../../../../docs/format.md)
 
-Sparse hex fixtures for `internal/storeio` that pin exact Format 0 byte
-layouts, reserved-zero ranges, checksums, complements, and corruption rejection
-for the current unreleased commit (test oracles only—never use for migration or
-production stores).
+These sparse hex files pin the bytes of Format 0 records, including
+reserved space, checksums and complements. Use them to detect a codec
+change that an encode/decode round trip could miss.
+
+Review changed offsets against the [format](../../../../docs/format.md)
+before regenerating the fixtures. They are test inputs, unsuitable as
+migration images.
 
 ## Sparse `.hex` grammar
 

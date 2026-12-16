@@ -36,7 +36,7 @@ type primaryTailSplitStage struct {
 func (c *Collection) ensurePrimaryBatchConditionalJournalRoomNoCheckpoint(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
-	if c.journalReplaying || !c.journalEnabled() {
+	if c.journalReplaying || !c.journalEnabled() || c.journalBypassed() {
 		return nil
 	}
 	plan, err := c.journal.PrepareConditionalBatch(entries)

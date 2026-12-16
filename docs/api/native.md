@@ -2,15 +2,9 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-`github.com/thesyncim/vibedb` is the recommended embedded Go interface. It owns
-the database directory, collection files, recovery journals, transaction
-decision log (`txn.vtm`), and writer locks—providing named JSON collections,
-exact indexes, `tin` full-text indexes, typed queries, and serializable
-transactions.
-
-For low-level page/snapshot handles, read [storage engines](../store.md) first.
-For SQL tables, use [SQL API](sql.md) (SQL catalogs use a separate directory
-format).
+Open one database per directory. The database owns its collections, files
+and writer locks. Use [SQL](sql.md) for a table catalog or
+[storage handles](../store.md) for direct access to snapshots and pages.
 
 ## Open, write, read, and close
 
@@ -100,8 +94,9 @@ collection written by `store/durable` with opaque values.
   when inserting a new key. Invalid JSON/schema writes publish nothing.
 - `Delete(key)` — returns `deleted == false` on miss; does not materialize a
   lazy collection.
-- `Get(key)` / `Append(dst, key)` — return caller-owned canonical JSON; miss is
-  `(nil, false, nil)`.
+- `Get(key)` returns caller-owned JSON. A missing key returns `(nil, false, nil)`.
+- `Append(dst, key)` appends the document to your buffer. A miss returns
+  the original `dst` unchanged with `found=false`.
 - `Range(fn)` — scans one immutable generation. Callback key/doc bytes are
   borrowed read-only views valid only during the callback; copy to retain.
   Order is bytewise lexical on disk and physical slot order on `Memory`—use a
@@ -110,13 +105,20 @@ collection written by `store/durable` with opaque values.
 ## Exact and full-text indexes
 
 ```go
-_ = users.CreateIndex("by_team", "/team")
-_ = users.CreateIndex("by_team_active", "/team", "/active")
-_ = users.CreateTinIndex("bio_tin", "/bio")
-hits, _ := users.TinSearch("/bio", `compiler AND "systems"`, 10)
+if err := users.CreateIndex("by_team_active", "/team", "/active"); err != nil {
+	return err
+}
+if err := users.CreateTinIndex("bio_tin", "/bio"); err != nil {
+	return err
+}
+hits, err := users.TinSearch("/bio", `compiler AND "systems"`, 10)
+if err != nil {
+	return err
+}
+fmt.Println(hits)
 ```
 
-- **Exact indexes (`CreateIndex`):** 1–4 distinct RFC 6901 JSON Pointers;
+- **Exact indexes (`CreateIndex`):** 1–8 distinct RFC 6901 JSON Pointers;
   indexes null, bool, number, and string values (omits missing, arrays,
   objects). Candidates are always rechecked against the document. No
   `DropIndex` or unique indexes in the facade (use SQL or `store/durable`).
@@ -133,14 +135,24 @@ compiled := query.Select(query.Path("name")).
 	Where(query.Cmp("active", query.Eq, true)).
 	OrderBy("name", query.Asc)
 
-// One-off execution
 res, err := users.Run(compiled)
+if err != nil {
+	return err
+}
 defer res.Release()
+```
 
-// Reusable hot-loop session (one consumer per goroutine)
+For repeated queries, create a session once per worker. The session owns
+the result. Finish reading it before the next call or the session release.
+
+```go
 sess := users.NewSession()
 defer sess.Release()
-res, err = sess.Run(compiled) // valid until next sess.Run or sess.Release
+rows, err := sess.Run(compiled)
+if err != nil {
+	return err
+}
+fmt.Println(rows.RowCount)
 ```
 
 Compiled `*query.Query` values are immutable and goroutine-safe; `*Session` is
@@ -175,7 +187,7 @@ err := db.Update(func(tx *vibedb.Tx) error {
 | Scope | Limit | Default |
 | --- | --- | ---: |
 | Collection name / key / document | Bytes | 120 B / 256 B / 4 MiB |
-| Exact index / Tin index | Paths | 1–4 / 1 |
+| Exact index / Tin index | Paths | 1–8 / 1 |
 | Per dirty collection in Tx | Staged keys / bytes | 64 / 16,793,600 B |
 | Whole transaction | Dirty collections / keys / bytes | 16 / 256 / 67,174,400 B |
 | Read-write Tx read tracking | Exact keys / bytes / collections | 4,096 / 1 MiB / 128 |
@@ -191,7 +203,7 @@ Query execution budgets are documented in [Query API](query.md#resource-controls
   `PublishedGeneration`, and `DurableGeneration` (observability only, not a
   transaction ID).
 - `Database.Close()` stops admission, flushes as needed, and releases locks.
-  Check `CloseCompleted(err)` to distinguish retryable teardown (release open
+  Check `db.CloseCompleted()` to distinguish retryable teardown (release open
   transactions/snapshots and retry) from a completed close with a sticky
   persistence error.
 - `OpenFile(file, opts)` lends a caller-owned `*os.File` exclusively for one

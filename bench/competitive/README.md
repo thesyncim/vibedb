@@ -2,10 +2,13 @@
 
 [Performance guide](../../docs/performance.md) · [Results registry](RESULTS.md) · [Coverage matrix](COVERAGE.md)
 
-Separate Go 1.27 module isolating competitor dependencies (`Badger v4.9.5`,
-`bbolt v1.5.0`, `Pebble v1.1.5`, `modernc.org/sqlite v1.54.0`; `go.mod` is
-authoritative). Defaults to `GOEXPERIMENT=simd`; pass `GOEXPERIMENT=nosimd` for
-portable runs.
+Start with one engine to verify the workload, then use `mixedsuite`
+for repeated comparisons. Keep the raw runs and configuration together.
+The [coverage table](COVERAGE.md) lists which questions each command can
+answer.
+
+This directory has a separate [Go module](go.mod). Run the checks here
+so they include the other engines and their adapters.
 
 ## Verify harness
 

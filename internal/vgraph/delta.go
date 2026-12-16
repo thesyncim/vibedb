@@ -31,6 +31,12 @@ type addedAncestorEntry struct {
 // Out-edge and In-edge 4096-bit CoW Tombstones so chained derivations share
 // unchanged chunks without copying.
 type DeltaOverlay struct {
+	// Keep 64-bit atomic pin counter at offset 0 (guaranteed 8-byte aligned on
+	// 32-bit 386 targets) and isolated on its own 64-byte cache line to prevent
+	// false sharing with hot immutable overlay fields during concurrent reads.
+	pinState atomic.Int64
+	_        [56]byte
+
 	base           *Reader
 	baseSHA256     [32]byte
 	generation     uint64
@@ -80,6 +86,13 @@ type DeltaOverlay struct {
 	addedOut map[uint32][]CSREdge
 	addedIn  map[uint32][]CSREdge
 
+	// Per-EdgeType fixed-width payload schema (inherited from base plus any
+	// overlay-configured widths) and canonical shared 3-index payload slices
+	// parallel to addedOut / addedIn (allocated only for nodes with payloads).
+	payloadWidths    [256]uint8
+	addedOutPayloads map[uint32][][]byte
+	addedInPayloads  map[uint32][][]byte
+
 	// Added provenance spans (SpanID = base.SpanCount() + index).
 	addedSpans []ProvenanceSpan
 
@@ -93,12 +106,6 @@ type DeltaOverlay struct {
 
 	// Optional cold payload overrides keyed by NodeID.
 	coldOverrides map[uint32][]byte
-
-	// Isolate mutable atomic pin counter on its own cache line to prevent
-	// false sharing with hot immutable overlay fields during concurrent reads.
-	_        [56]byte
-	pinState atomic.Int64
-	_        [56]byte
 }
 
 // DeltaBuilder constructs an immutable DeltaOverlay on top of a sealed base
@@ -121,19 +128,23 @@ type DeltaBuilder struct {
 	inTombstones  *Tombstones
 	tombOutCount  map[uint32]uint64
 
-	addedNodes    []NodeMeta
-	amendedNodes  map[uint32]NodeMeta
-	addedBaseAnc  map[uint32]uint32
-	hashEntries   map[uint64]uint32 // KeyHash -> NodeID (or InvalidNodeID for tombstone)
-	addedOut      map[uint32][]CSREdge
-	addedIn       map[uint32][]CSREdge
-	addedEdgeCnt  uint64
-	addedSpans    []ProvenanceSpan
-	addedHypers   map[uint32][]HyperTuple
-	extraDocSpans map[uint32][]DocSpanRange
-	overlayOrds   []uint32
-	coldOverrides map[uint32][]byte
-	deltaNodes    map[uint32]struct{}
+	addedNodes        []NodeMeta
+	amendedNodes      map[uint32]NodeMeta
+	addedBaseAnc      map[uint32]uint32
+	hashEntries       map[uint64]uint32 // KeyHash -> NodeID (or InvalidNodeID for tombstone)
+	addedOut          map[uint32][]CSREdge
+	addedIn           map[uint32][]CSREdge
+	addedEdgeCnt      uint64
+	payloadWidths     [256]uint8
+	addedEdgeTypeSeen [256]bool
+	addedOutPayloads  map[uint32][][]byte
+	addedInPayloads   map[uint32][][]byte
+	addedSpans        []ProvenanceSpan
+	addedHypers       map[uint32][]HyperTuple
+	extraDocSpans     map[uint32][]DocSpanRange
+	overlayOrds       []uint32
+	coldOverrides     map[uint32][]byte
+	deltaNodes        map[uint32]struct{}
 }
 
 // NewDeltaBuilder pins base, ensures base's full BaseContentSHA256 digest is
@@ -180,6 +191,7 @@ func newDeltaBuilderFromPinnedBase(base *Reader, sha [32]byte, generation uint64
 		hashEntries:   make(map[uint64]uint32),
 		addedOut:      make(map[uint32][]CSREdge),
 		addedIn:       make(map[uint32][]CSREdge),
+		payloadWidths: base.payloadWidths,
 		addedHypers:   make(map[uint32][]HyperTuple),
 		extraDocSpans: make(map[uint32][]DocSpanRange),
 		coldOverrides: make(map[uint32][]byte),
@@ -226,6 +238,7 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 		hashEntries:   make(map[uint64]uint32, len(parent.hashDelta)),
 		addedOut:      make(map[uint32][]CSREdge, len(parent.addedOut)),
 		addedIn:       make(map[uint32][]CSREdge, len(parent.addedIn)),
+		payloadWidths: parent.payloadWidths,
 		addedSpans:    append([]ProvenanceSpan(nil), parent.addedSpans...),
 		addedHypers:   make(map[uint32][]HyperTuple, len(parent.addedHypers)),
 		extraDocSpans: make(map[uint32][]DocSpanRange, len(parent.extraDocSpans)),
@@ -256,10 +269,25 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 		b.addedOut[id] = append([]CSREdge(nil), edges...)
 		b.addedEdgeCnt += uint64(len(edges))
 		b.deltaNodes[id] = struct{}{}
+		for _, e := range edges {
+			b.addedEdgeTypeSeen[e.Type] = true
+		}
 	}
 	for id, edges := range parent.addedIn {
 		b.addedIn[id] = append([]CSREdge(nil), edges...)
 		b.deltaNodes[id] = struct{}{}
+	}
+	if len(parent.addedOutPayloads) > 0 {
+		b.addedOutPayloads = make(map[uint32][][]byte, len(parent.addedOutPayloads))
+		for id, ps := range parent.addedOutPayloads {
+			b.addedOutPayloads[id] = append([][]byte(nil), ps...)
+		}
+	}
+	if len(parent.addedInPayloads) > 0 {
+		b.addedInPayloads = make(map[uint32][][]byte, len(parent.addedInPayloads))
+		for id, ps := range parent.addedInPayloads {
+			b.addedInPayloads[id] = append([][]byte(nil), ps...)
+		}
 	}
 	for id, hypers := range parent.addedHypers {
 		b.addedHypers[id] = append([]HyperTuple(nil), hypers...)
@@ -576,26 +604,183 @@ func (b *DeltaBuilder) AddSpan(sp ProvenanceSpan) (uint32, error) {
 	return id, nil
 }
 
-// AddEdge records a directed edge (src -> e.Target) and its reverse incoming
-// edge (Target = src) in the overlay generation.
-func (b *DeltaBuilder) AddEdge(src uint32, e CSREdge) error {
+// SetEdgePayloadWidth configures the fixed opaque payload width [0, MaxEdgePayloadWidth]
+// for edgeType in the overlay generation. It rejects conflicting changes against
+// any non-zero width on the sealed base Reader, rejects 0 -> N transitions when
+// the sealed base Reader already contains edges of edgeType, and rejects changes
+// after overlay edges of edgeType have already been added.
+func (b *DeltaBuilder) SetEdgePayloadWidth(edgeType uint8, width uint8) error {
 	if !b.active() {
 		return ErrAlreadySealed
 	}
+	if width > MaxEdgePayloadWidth {
+		return fmt.Errorf("%w: edge type %d width %d > %d",
+			ErrInvalidPayloadWidth, edgeType, width, MaxEdgePayloadWidth)
+	}
+	if b.payloadWidths[edgeType] == width {
+		return nil
+	}
+	if baseW := b.base.PayloadWidth(edgeType); baseW != 0 && width != baseW {
+		return fmt.Errorf("%w: edge type %d width %d conflicts with base width %d",
+			ErrInvalidPayloadWidth, edgeType, width, baseW)
+	}
+	if width > 0 && b.base.PayloadWidth(edgeType) == 0 && b.base.HasEdgeType(edgeType) {
+		return fmt.Errorf("%w: edge type %d already has base edges with width 0",
+			ErrInvalidPayloadWidth, edgeType)
+	}
+	if b.addedEdgeTypeSeen[edgeType] {
+		return fmt.Errorf("%w: edge type %d already has overlay edges with width %d",
+			ErrInvalidPayloadWidth, edgeType, b.payloadWidths[edgeType])
+	}
+	b.payloadWidths[edgeType] = width
+	return nil
+}
+
+// AddEdge records a directed edge (src -> e.Target) and its reverse incoming
+// edge (Target = src) in the overlay generation. Fails closed with
+// ErrInvalidPayloadWidth if e.Type has a non-zero configured payload width;
+// use AddEdgeWithPayload or UpsertEdgeWithPayload instead.
+func (b *DeltaBuilder) AddEdge(src uint32, e CSREdge) error {
+	return b.AddEdgeWithPayload(src, e, nil)
+}
+
+func (b *DeltaBuilder) validateEdgeAndPayload(src uint32, e CSREdge, payload []byte) ([]byte, error) {
+	if !b.active() {
+		return nil, ErrAlreadySealed
+	}
 	n := b.totalNodes()
 	if src >= n || e.Target >= n {
-		return fmt.Errorf("%w: edge (%d -> %d) nodes=%d", ErrInvalidNodeID, src, e.Target, n)
+		return nil, fmt.Errorf("%w: edge (%d -> %d) nodes=%d", ErrInvalidNodeID, src, e.Target, n)
 	}
 	if e.Span != InvalidSpanID && e.Span >= b.totalSpans() {
-		return fmt.Errorf("%w: edge span %d >= %d", ErrInvalidSpanID, e.Span, b.totalSpans())
+		return nil, fmt.Errorf("%w: edge span %d >= %d", ErrInvalidSpanID, e.Span, b.totalSpans())
 	}
+	if len(payload) > int(MaxEdgePayloadWidth) {
+		return nil, fmt.Errorf("%w: edge type %d payload length %d > %d",
+			ErrInvalidPayloadWidth, e.Type, len(payload), MaxEdgePayloadWidth)
+	}
+	want := int(b.payloadWidths[e.Type])
+	if len(payload) != want {
+		return nil, fmt.Errorf("%w: edge type %d payload length %d != configured width %d",
+			ErrInvalidPayloadWidth, e.Type, len(payload), want)
+	}
+	if want == 0 {
+		return nil, nil
+	}
+	cp := make([]byte, want)
+	copy(cp, payload)
+	return cp[:want:want], nil
+}
+
+func setPayloadSlot(m *map[uint32][][]byte, id uint32, idx, total int, cp []byte) {
+	if *m == nil {
+		*m = make(map[uint32][][]byte)
+	}
+	ps := (*m)[id]
+	if len(ps) < total {
+		padded := make([][]byte, total)
+		copy(padded, ps)
+		ps = padded
+	}
+	ps[idx] = cp
+	(*m)[id] = ps
+}
+
+func (b *DeltaBuilder) appendOverlayEdge(src uint32, e CSREdge, cp []byte) {
+	outIdx := len(b.addedOut[src])
+	inIdx := len(b.addedIn[e.Target])
 	b.addedOut[src] = append(b.addedOut[src], e)
 	rev := e
 	rev.Target = src
 	b.addedIn[e.Target] = append(b.addedIn[e.Target], rev)
+	if len(cp) > 0 {
+		setPayloadSlot(&b.addedOutPayloads, src, outIdx, outIdx+1, cp)
+		setPayloadSlot(&b.addedInPayloads, e.Target, inIdx, inIdx+1, cp)
+	} else {
+		if b.addedOutPayloads != nil && b.addedOutPayloads[src] != nil {
+			b.addedOutPayloads[src] = append(b.addedOutPayloads[src], nil)
+		}
+		if b.addedInPayloads != nil && b.addedInPayloads[e.Target] != nil {
+			b.addedInPayloads[e.Target] = append(b.addedInPayloads[e.Target], nil)
+		}
+	}
+	b.addedEdgeTypeSeen[e.Type] = true
 	b.addedEdgeCnt++
 	b.deltaNodes[src] = struct{}{}
 	b.deltaNodes[e.Target] = struct{}{}
+}
+
+// AddEdgeWithPayload records a directed edge (src -> e.Target) along with its
+// fixed-width opaque payload and mirrors both into incoming adjacency.
+// len(payload) must strictly match the configured width for e.Type (and <= 64 B);
+// mismatches fail closed with ErrInvalidPayloadWidth.
+func (b *DeltaBuilder) AddEdgeWithPayload(src uint32, e CSREdge, payload []byte) error {
+	cp, err := b.validateEdgeAndPayload(src, e, payload)
+	if err != nil {
+		return err
+	}
+	b.appendOverlayEdge(src, e, cp)
+	return nil
+}
+
+// UpsertEdgeWithPayload replaces the payload of the first live edge matching
+// (src, e) or inserts a new overlay edge if no matching edge exists.
+//   - If an overlay-added edge from src equals e, its payload is replaced in
+//     both outgoing and incoming overlay views without duplicating the edge.
+//   - Otherwise, if a live sealed base edge from src equals e, that base edge
+//     (and its mirror incoming edge) is tombstoned and replaced with an overlay
+//     edge carrying payload.
+//   - Otherwise, a new overlay edge with payload is appended.
+func (b *DeltaBuilder) UpsertEdgeWithPayload(src uint32, e CSREdge, payload []byte) error {
+	cp, err := b.validateEdgeAndPayload(src, e, payload)
+	if err != nil {
+		return err
+	}
+	out := b.addedOut[src]
+	for outIdx := range out {
+		if out[outIdx] != e {
+			continue
+		}
+		revWant := e
+		revWant.Target = src
+		in := b.addedIn[e.Target]
+		inIdx := -1
+		for j := range in {
+			if in[j] == revWant {
+				inIdx = j
+				break
+			}
+		}
+		if inIdx < 0 {
+			return fmt.Errorf("%w: missing mirror overlay in-edge for src=%d target=%d", ErrCorrupt, src, e.Target)
+		}
+		if len(cp) > 0 {
+			setPayloadSlot(&b.addedOutPayloads, src, outIdx, len(out), cp)
+			setPayloadSlot(&b.addedInPayloads, e.Target, inIdx, len(in), cp)
+		}
+		b.deltaNodes[src] = struct{}{}
+		b.deltaNodes[e.Target] = struct{}{}
+		return nil
+	}
+
+	if src < b.base.header.NodeCount && len(b.base.outOffsets) > 0 {
+		start := b.base.outOffsets[src]
+		end := b.base.outOffsets[src+1]
+		for pos := start; pos < end; pos++ {
+			if !b.outTombstones.Has(pos) && b.base.outEdges[pos] == e {
+				if len(cp) == 0 {
+					return nil
+				}
+				if err := b.TombstoneBaseEdge(src, pos); err != nil {
+					return err
+				}
+				b.appendOverlayEdge(src, e, cp)
+				return nil
+			}
+		}
+	}
+
+	b.appendOverlayEdge(src, e, cp)
 	return nil
 }
 
@@ -639,13 +824,21 @@ func (b *DeltaBuilder) RemoveAddedEdgeMatching(src uint32, e CSREdge) (bool, err
 	// Non-aliasing removal (belt-and-suspenders on top of DeriveDeltaBuilder's deep copy).
 	if len(out) == 1 {
 		delete(b.addedOut, src)
+		delete(b.addedOutPayloads, src)
 	} else {
 		b.addedOut[src] = slices.Concat(out[:outIdx], out[outIdx+1:])
+		if ps := b.addedOutPayloads[src]; outIdx < len(ps) {
+			b.addedOutPayloads[src] = slices.Concat(ps[:outIdx], ps[outIdx+1:])
+		}
 	}
 	if len(in) == 1 {
 		delete(b.addedIn, e.Target)
+		delete(b.addedInPayloads, e.Target)
 	} else {
 		b.addedIn[e.Target] = slices.Concat(in[:inIdx], in[inIdx+1:])
+		if ps := b.addedInPayloads[e.Target]; inIdx < len(ps) {
+			b.addedInPayloads[e.Target] = slices.Concat(ps[:inIdx], ps[inIdx+1:])
+		}
 	}
 	if b.addedEdgeCnt > 0 {
 		b.addedEdgeCnt--
@@ -1079,6 +1272,9 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 		addedBaseAncExplicit: addedBaseAncExplicit,
 		addedOut:             b.addedOut,
 		addedIn:              b.addedIn,
+		payloadWidths:        b.payloadWidths,
+		addedOutPayloads:     b.addedOutPayloads,
+		addedInPayloads:      b.addedInPayloads,
 		addedSpans:           b.addedSpans,
 		addedHypers:          b.addedHypers,
 		extraDocSpans:        b.extraDocSpans,
@@ -1263,6 +1459,230 @@ func (d *DeltaOverlay) AddedInEdges(id uint32) []CSREdge {
 	}
 	s := d.addedIn[id]
 	return s[:len(s):len(s)]
+}
+
+// AddedOutEdgePayloads returns the read-only slice of overlay-added outgoing
+// edge payload views parallel to AddedOutEdges(id), or nil when id has no
+// payload-bearing overlay outgoing edges.
+func (d *DeltaOverlay) AddedOutEdgePayloads(id uint32) [][]byte {
+	if d == nil {
+		return nil
+	}
+	s := d.addedOutPayloads[id]
+	return s[:len(s):len(s)]
+}
+
+// AddedInEdgePayloads returns the read-only slice of overlay-added incoming
+// edge payload views parallel to AddedInEdges(id), or nil when id has no
+// payload-bearing overlay incoming edges.
+func (d *DeltaOverlay) AddedInEdgePayloads(id uint32) [][]byte {
+	if d == nil {
+		return nil
+	}
+	s := d.addedInPayloads[id]
+	return s[:len(s):len(s)]
+}
+
+// PayloadWidth returns the fixed opaque payload byte width configured for
+// edgeType in this overlay generation (inheriting from the sealed base Reader).
+// Zero allocations.
+func (d *DeltaOverlay) PayloadWidth(edgeType uint8) uint8 {
+	if d == nil {
+		return 0
+	}
+	return d.payloadWidths[edgeType]
+}
+
+// RawOutEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
+// slice of the payload attached to sealed base outgoing CSR edge pos, or
+// (nil, false) if tombstoned, out of range, or width == 0.
+// Caller MUST retain an active d.Pin() for the entire lifetime of the returned
+// slice. Zero allocations.
+func (d *DeltaOverlay) RawOutEdgePayload(pos uint64) ([]byte, bool) {
+	if d == nil || d.outTombstones.Has(pos) {
+		return nil, false
+	}
+	return d.base.RawOutEdgePayload(pos)
+}
+
+// RawInEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
+// slice of the payload attached to sealed base incoming CSR edge pos, or
+// (nil, false) if tombstoned, out of range, or width == 0.
+// Caller MUST retain an active d.Pin() for the entire lifetime of the returned
+// slice. Zero allocations.
+func (d *DeltaOverlay) RawInEdgePayload(pos uint64) ([]byte, bool) {
+	if d == nil || d.inTombstones.Has(pos) {
+		return nil, false
+	}
+	return d.base.RawInEdgePayload(pos)
+}
+
+// OutEdgePayloadCopy copies the fixed-width payload of sealed base outgoing CSR
+// edge edgeIdx into dst[:width] while pinned and returns true. Returns false if
+// closed, tombstoned, out of range, width == 0, or len(dst) < width.
+// Copied bytes remain safe after Close. Zero allocations.
+func (d *DeltaOverlay) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if !d.Pin() {
+		return false
+	}
+	defer d.Unpin()
+	if d.outTombstones.Has(edgeIdx) {
+		return false
+	}
+	p, ok := d.base.RawOutEdgePayload(edgeIdx)
+	if !ok || len(dst) < len(p) {
+		return false
+	}
+	copy(dst[:len(p)], p)
+	return true
+}
+
+// InEdgePayloadCopy copies the fixed-width payload of sealed base incoming CSR
+// edge edgeIdx into dst[:width] while pinned and returns true. Returns false if
+// closed, tombstoned, out of range, width == 0, or len(dst) < width.
+// Copied bytes remain safe after Close. Zero allocations.
+func (d *DeltaOverlay) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if !d.Pin() {
+		return false
+	}
+	defer d.Unpin()
+	if d.inTombstones.Has(edgeIdx) {
+		return false
+	}
+	p, ok := d.base.RawInEdgePayload(edgeIdx)
+	if !ok || len(dst) < len(p) {
+		return false
+	}
+	copy(dst[:len(p)], p)
+	return true
+}
+
+func forEachOverlayAddedWithPayload(
+	added []CSREdge,
+	payloads [][]byte,
+	mask EdgeTypeMask,
+	asOfDay int32,
+	fn func(e CSREdge, payload []byte) bool,
+) {
+	if len(added) == 0 {
+		return
+	}
+	allTypes := mask.IsAll()
+	filterDay := asOfDay != UnknownDay
+	for i := range added {
+		e := added[i]
+		if !allTypes && !mask.Has(e.Type) {
+			continue
+		}
+		if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {
+			continue
+		}
+		var payload []byte
+		if i < len(payloads) {
+			payload = payloads[i]
+		}
+		if !fn(e, payload) {
+			return
+		}
+	}
+}
+
+// ForEachOutWithPayload invokes fn for each live outgoing edge from node across
+// base and overlay matching mask (empty mask matches zero types; use
+// AllEdgeTypesMask() for all types) and asOfDay, passing nil for width == 0 edge
+// types and a pinned 3-index (cap == len == width) read-only payload slice for
+// width > 0 edge types. Unmodified nodes stay on the sealed base fast path.
+// Iteration stops immediately when fn returns false. Zero allocations.
+func (d *DeltaOverlay) ForEachOutWithPayload(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
+	if fn == nil || mask.IsZero() || !d.Pin() {
+		return
+	}
+	defer d.Unpin()
+	if node >= d.totalNodeCount {
+		return
+	}
+	if !d.nodeHasDelta(node) {
+		d.base.forEachOutWithPayloadUnpinned(node, mask, asOfDay, fn)
+		return
+	}
+	allTypes := mask.IsAll()
+	filterDay := asOfDay != UnknownDay
+	if node < d.baseNodeCount && len(d.base.outOffsets) > 0 {
+		start := d.base.outOffsets[node]
+		end := d.base.outOffsets[node+1]
+		hasBasePay := d.base.hasPayloads && d.base.payloadEdgeCount > 0
+		for pos := start; pos < end; pos++ {
+			if d.outTombstones.Has(pos) {
+				continue
+			}
+			e := d.base.outEdges[pos]
+			if !allTypes && !mask.Has(e.Type) {
+				continue
+			}
+			if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {
+				continue
+			}
+			var payload []byte
+			if hasBasePay {
+				if w := d.base.payloadWidths[e.Type]; w > 0 {
+					payload = d.base.outEdgePayloadAtKnownWidth(pos, w)
+				}
+			}
+			if !fn(e, payload) {
+				return
+			}
+		}
+	}
+	forEachOverlayAddedWithPayload(d.addedOut[node], d.addedOutPayloads[node], mask, asOfDay, fn)
+}
+
+// ForEachInWithPayload invokes fn for each live incoming edge targeting node
+// across base and overlay matching mask (empty mask matches zero types; use
+// AllEdgeTypesMask() for all types) and asOfDay, passing nil for width == 0 edge
+// types and a pinned 3-index (cap == len == width) read-only payload slice
+// for width > 0 edge types. Unmodified nodes stay on the sealed base fast path.
+// Iteration stops immediately when fn returns false. Zero allocations.
+func (d *DeltaOverlay) ForEachInWithPayload(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
+	if fn == nil || mask.IsZero() || !d.Pin() {
+		return
+	}
+	defer d.Unpin()
+	if node >= d.totalNodeCount {
+		return
+	}
+	if !d.nodeHasDelta(node) {
+		d.base.forEachInWithPayloadUnpinned(node, mask, asOfDay, fn)
+		return
+	}
+	allTypes := mask.IsAll()
+	filterDay := asOfDay != UnknownDay
+	if node < d.baseNodeCount && len(d.base.inOffsets) > 0 {
+		start := d.base.inOffsets[node]
+		end := d.base.inOffsets[node+1]
+		hasBasePay := d.base.hasPayloads && d.base.payloadEdgeCount > 0
+		for pos := start; pos < end; pos++ {
+			if d.inTombstones.Has(pos) {
+				continue
+			}
+			e := d.base.inEdges[pos]
+			if !allTypes && !mask.Has(e.Type) {
+				continue
+			}
+			if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {
+				continue
+			}
+			var payload []byte
+			if hasBasePay {
+				if w := d.base.payloadWidths[e.Type]; w > 0 {
+					payload = d.base.inEdgePayloadAtKnownWidth(pos, w)
+				}
+			}
+			if !fn(e, payload) {
+				return
+			}
+		}
+	}
+	forEachOverlayAddedWithPayload(d.addedIn[node], d.addedInPayloads[node], mask, asOfDay, fn)
 }
 
 // AddedHypers returns the read-only slice of overlay-added hyperedges for contextID.
@@ -1910,7 +2330,7 @@ func (d *DeltaOverlay) PushPPRInto(
 		return dst
 	}
 	defer d.Unpin()
-	return pushPPRInto(d.base, d, seeds, cfg, scratch, dst)
+	return pushPPRInto(d.base, d, seeds, cfg, scratch, dst, nil, nil)
 }
 
 // TypedWalkInto runs a bounded multi-hop DFA traversal over base + overlay,
@@ -1930,7 +2350,7 @@ func (d *DeltaOverlay) TypedWalkInto(
 		return out, WalkTruncatedNone, ErrClosed
 	}
 	defer d.Unpin()
-	return typedWalkInto(d.base, d, dfa, seeds, asOf, scratch, out)
+	return typedWalkInto(d.base, d, dfa, seeds, asOf, scratch, out, nil)
 }
 
 // SignedComponentsInto runs Davis clusterability decomposition over the induced
@@ -1945,7 +2365,7 @@ func (d *DeltaOverlay) SignedComponentsInto(
 		return SignedResult{}, ErrClosed
 	}
 	defer d.Unpin()
-	return signedComponentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, scratch)
+	return signedComponentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, scratch, nil)
 }
 
 // TraverseTypedInto runs bounded-hop deterministic BFS over base + overlay.
@@ -1961,32 +2381,56 @@ func (d *DeltaOverlay) TraverseTypedInto(
 		return dst
 	}
 	defer d.Unpin()
-	return traverseTypedInto(d.base, d, seeds, maxHops, dir, filter, scratch, dst)
+	return TraversePinnedInto(nil, d, seeds, maxHops, dir, filter, scratch, dst)
 }
 
-// ShortestPath computes deterministic shortest path over base + overlay.
-// Allocates bounded O(N) traversal scratch (outside the hot-path 0 B/op contract).
-func (d *DeltaOverlay) ShortestPath(
+// ShortestPathInto runs Reader.ShortestPathInto over base + overlay live edges
+// with the same cost model, tie-break rule, and allocation contract. Because
+// the tie-break depends only on the logical edge set, the result equals that
+// of a sealed graph holding the same live edges.
+func (d *DeltaOverlay) ShortestPathInto(
 	src, dst uint32,
 	dir Direction,
 	filter EdgeFilter,
 	weightFn func(CSREdge) uint64,
+	scratch *ShortestPathScratch,
+	path []uint32,
 ) ([]uint32, uint64, bool) {
 	if !d.Pin() {
-		return nil, 0, false
+		return path, 0, false
 	}
 	defer d.Unpin()
-	return shortestPath(d.base, d, src, dst, dir, filter, weightFn)
+	return shortestPathInto(d.base, d, src, dst, dir, filter, weightFn, scratch, path)
 }
 
-// StronglyConnectedComponents computes Tarjan SCCs over base + overlay.
-// Allocates bounded O(N) traversal scratch (outside the hot-path 0 B/op contract).
-func (d *DeltaOverlay) StronglyConnectedComponents(filter EdgeFilter) [][]uint32 {
+// StronglyConnectedComponentsInto runs Reader.StronglyConnectedComponentsInto
+// over base + overlay live edges (sealed edges in CSR order minus tombstones,
+// then overlay-added edges), filtering inline without copying adjacency.
+func (d *DeltaOverlay) StronglyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members, offsets []uint32,
+) ([]uint32, []uint32) {
 	if !d.Pin() {
-		return nil
+		return members, append(offsets, 0)
 	}
 	defer d.Unpin()
-	return stronglyConnectedComponents(d.base, d, filter)
+	return stronglyConnectedComponentsInto(d.base, d, filter, scratch, members, offsets)
+}
+
+// WeaklyConnectedComponentsInto runs Reader.WeaklyConnectedComponentsInto over
+// base + overlay live edges; the canonical output is independent of adjacency
+// order.
+func (d *DeltaOverlay) WeaklyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members, offsets []uint32,
+) ([]uint32, []uint32) {
+	if !d.Pin() {
+		return members, append(offsets, 0)
+	}
+	defer d.Unpin()
+	return weaklyConnectedComponentsInto(d.base, d, filter, scratch, members, offsets)
 }
 
 // Closed reports whether Close has been initiated on d.

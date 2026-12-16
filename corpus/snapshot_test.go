@@ -49,6 +49,13 @@ func TestSnapshotStandaloneCASLifecycle(t *testing.T) {
 	if g := snap.Graph(); g == nil || g.Generation() != 7 || g.NodeCount() != 0 {
 		t.Fatalf("default Graph() = %v (gen=%d)", g, g.Generation())
 	}
+	// The empty graph still answers algorithm calls with empty results.
+	if p, _, ok := snap.Graph().ShortestPathInto(0, 0, graph.DirOut, graph.EdgeFilter{}, nil, nil, nil); ok || len(p) != 0 {
+		t.Fatalf("empty Graph().ShortestPathInto = (%v, %v), want no path", p, ok)
+	}
+	if m, o := snap.Graph().StronglyConnectedComponentsInto(graph.EdgeFilter{}, nil, nil, nil); len(m) != 0 || len(o) != 1 || o[0] != 0 {
+		t.Fatalf("empty Graph().StronglyConnectedComponentsInto = (%v, %v), want ([], [0])", m, o)
+	}
 
 	if !snap.Pin() || !snap.Pin() {
 		t.Fatal("expected two Pin calls to succeed")

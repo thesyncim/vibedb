@@ -2,10 +2,12 @@ package driver
 
 import (
 	"context"
+	stdsql "database/sql"
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/query"
@@ -751,9 +753,10 @@ func (p *Prepared) Kind() sqlast.Kind {
 }
 
 // ReturnsRows reports whether this statement must be executed through Query.
-// It is true for SELECT, EXPLAIN, and for a mutation with a RETURNING projection.
+// It is true for SELECT, EXPLAIN, data-modifying CTE queries, and for a
+// mutation with a RETURNING projection.
 func (p *Prepared) ReturnsRows() bool {
-	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain)
+	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE)
 }
 
 // NumParams reports the statement's placeholder count.
@@ -761,43 +764,58 @@ func (p *Prepared) NumParams() int {
 	if p == nil || p.statement == nil {
 		return 0
 	}
-	return p.statement.params
+	return p.statement.NumInput()
 }
 
 // ParamKind reports the role of zero-based placeholder index.
 //
 // It performs one bounded slice lookup and allocates nothing.
 func (p *Prepared) ParamKind(index int) ParamKind {
-	if p == nil || p.statement == nil ||
-		index < 0 || index >= len(p.statement.paramKinds) {
+	if p == nil || p.statement == nil {
 		return ParamInvalid
 	}
-	return p.statement.paramKinds[index]
+	kinds := p.statement.paramKinds
+	if len(p.statement.paramOrder) > 0 {
+		kinds = p.statement.inputParamKinds
+	}
+	if index < 0 || index >= len(kinds) {
+		return ParamInvalid
+	}
+	return kinds[index]
 }
 
 // ParamType reports the SQL input type inferred for a zero-based placeholder.
 // Unrelated scalar parameters remain unspecified. The lookup is bounded and
 // allocation-free.
 func (p *Prepared) ParamType(index int) ParamType {
-	if p == nil || p.statement == nil || index < 0 || index >= p.statement.params {
+	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return ParamTypeInvalid
 	}
-	if index >= len(p.statement.paramTypes) {
+	types := p.statement.paramTypes
+	if len(p.statement.paramOrder) > 0 {
+		types = p.statement.inputParamTypes
+	}
+	if index >= len(types) {
 		return ParamTypeUnspecified
 	}
-	return p.statement.paramTypes[index]
+	return types[index]
 }
 
 // ParamTypePosition reports the zero-based authored byte offset at which a
 // placeholder acquired its analyzed SQL type. It returns -1 when the type was
 // not inferred from a positioned SQL context or the index is out of range.
 func (p *Prepared) ParamTypePosition(index int) int {
-	if p == nil || p.statement == nil || index < 0 ||
-		index >= len(p.statement.paramTypePositions) ||
-		p.statement.paramTypePositions[index] == 0 {
+	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return -1
 	}
-	return p.statement.paramTypePositions[index] - 1
+	positions := p.statement.paramTypePositions
+	if len(p.statement.paramOrder) > 0 {
+		positions = p.statement.inputParamTypePositions
+	}
+	if index >= len(positions) || positions[index] == 0 {
+		return -1
+	}
+	return positions[index] - 1
 }
 
 // ParamTypeTargetDefault reports whether ParamType was chosen only by
@@ -805,10 +823,14 @@ func (p *Prepared) ParamTypePosition(index int) int {
 // provenance when repeated numbered parameters map to several runtime
 // occurrences; execution does not consult it.
 func (p *Prepared) ParamTypeTargetDefault(index int) bool {
-	return p != nil && p.statement != nil && index >= 0 &&
-		index < p.statement.params &&
-		index < len(p.statement.paramTypeTargetDefaults) &&
-		p.statement.paramTypeTargetDefaults[index]
+	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
+		return false
+	}
+	defaults := p.statement.paramTypeTargetDefaults
+	if len(p.statement.paramOrder) > 0 {
+		defaults = p.statement.inputParamTypeTargetDefaults
+	}
+	return index < len(defaults) && defaults[index]
 }
 
 // ParamPosition reports the zero-based authored byte offset of a document
@@ -816,12 +838,17 @@ func (p *Prepared) ParamTypeTargetDefault(index int) bool {
 // contain multi-byte UTF-8; protocol adapters convert this byte offset to their
 // own character-position convention.
 func (p *Prepared) ParamPosition(index int) int {
-	if p == nil || p.statement == nil || index < 0 ||
-		index >= len(p.statement.paramPositions) ||
-		p.statement.paramPositions[index] == 0 {
+	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return -1
 	}
-	return p.statement.paramPositions[index] - 1
+	positions := p.statement.paramPositions
+	if len(p.statement.paramOrder) > 0 {
+		positions = p.statement.inputParamPositions
+	}
+	if index >= len(positions) || positions[index] == 0 {
+		return -1
+	}
+	return positions[index] - 1
 }
 
 // Columns returns immutable borrowed output names for a SELECT. It returns nil
@@ -832,6 +859,9 @@ func (p *Prepared) Columns() []string {
 	}
 	if p.statement.explain {
 		return []string{"QUERY PLAN"}
+	}
+	if p.statement.mutationCTE {
+		return p.statement.mutCTECols
 	}
 	if p.statement.query == nil {
 		return nil
@@ -848,6 +878,9 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 		return append(dst, query.OutputColumn{
 			Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString,
 		})
+	}
+	if p.statement.mutationCTE {
+		return append(dst, p.statement.mutCTESchema...)
 	}
 	if p.statement.query == nil {
 		return dst
@@ -934,7 +967,7 @@ func (p *Prepared) queryInto(
 	if err := p.statement.checkArgumentCount(len(values)); err != nil {
 		return p.fail(err)
 	}
-	args, err := p.session.conn.runtimeValues(p.statement.paramKinds, values)
+	args, err := p.session.conn.runtimeValuesOrdered(p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values)
 	if err != nil {
 		return p.fail(err)
 	}
@@ -979,7 +1012,7 @@ func (p *Prepared) Exec(ctx context.Context, values []any) (Result, error) {
 	if err := p.statement.checkArgumentCount(len(values)); err != nil {
 		return Result{}, p.fail(err)
 	}
-	args, err := p.session.conn.runtimeValues(p.statement.paramKinds, values)
+	args, err := p.session.conn.runtimeValuesOrdered(p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values)
 	if err != nil {
 		return Result{}, p.fail(err)
 	}
@@ -1312,6 +1345,31 @@ func markDocumentParam(kinds []ParamKind, operand sqlast.Operand) {
 // runtimeValues validates and copies caller-owned interface headers into the
 // connection arena. queryRows and stmt.exec may clear the returned slice; they
 // can therefore never mutate the caller's args slice.
+func (c *conn) runtimeValuesOrdered(kinds []ParamKind, order []int, expectedInputs int, values []any) ([]any, error) {
+	if len(values) != expectedInputs {
+		return nil, fmt.Errorf("vibedb: statement expects %d arguments, got %d", expectedInputs, len(values))
+	}
+	if len(order) == 0 {
+		return c.runtimeValues(kinds, values)
+	}
+	if cap(c.runtimeArgs) < len(order) {
+		c.runtimeArgs = make([]any, len(order))
+	} else if len(c.runtimeArgs) > len(order) {
+		clear(c.runtimeArgs[len(order):])
+	}
+	expanded := c.runtimeArgs[:len(order)]
+	for i, paramNum := range order {
+		if paramNum < 1 || paramNum > len(values) {
+			clear(expanded)
+			return nil, fmt.Errorf("vibedb: parameter $%d out of range for %d arguments", paramNum, len(values))
+		}
+		expanded[i] = values[paramNum-1]
+	}
+	res, err := c.runtimeValues(kinds, expanded)
+	clear(expanded)
+	return res, err
+}
+
 func (c *conn) runtimeValues(kinds []ParamKind, values []any) ([]any, error) {
 	if cap(c.args) < len(values) {
 		c.args = make([]any, len(values))
@@ -1436,6 +1494,23 @@ func normalizeRuntimeValue(argument any) (any, error) {
 		return argument, nil
 	case *query.Number:
 		return argument, nil
+	case time.Time:
+		return formatCanonicalTimestampUTC(value), nil
+	case *time.Time:
+		if value == nil {
+			return nil, nil
+		}
+		return formatCanonicalTimestampUTC(*value), nil
+	case stdsql.NullTime:
+		if !value.Valid {
+			return nil, nil
+		}
+		return formatCanonicalTimestampUTC(value.Time), nil
+	case *stdsql.NullTime:
+		if value == nil || !value.Valid {
+			return nil, nil
+		}
+		return formatCanonicalTimestampUTC(value.Time), nil
 	default:
 		return nil, fmt.Errorf(
 			"vibedb: cannot bind %T as a SQL parameter", argument)

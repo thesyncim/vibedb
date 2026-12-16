@@ -43,24 +43,21 @@ unset, each node derives its bound from a cgroup limit.
 -metrics-http-listen`). It needs exactly one distinct literal loopback address
 per physical node and is not retained across restarts.
 
-`--table-schema` takes one `CREATE TABLE` followed by zero or more
-`CREATE [UNIQUE] INDEX name ON table (cols);` statements. A non-unique index
-is local; `UNIQUE` is a global unique index; a non-unique index named by
-`--global-index` is a global non-unique index. A global index has exactly one
-column, which is not the primary key; its hidden relation is
-`<table>__<index>` in the table's own distribution. Each index needs an
-explicit lowercase name, `USING tin` is not accepted, and creation-time
-indexes need physical-node RF3. Indexes are created with the empty table, so
-no uniqueness build runs; online `CREATE UNIQUE INDEX` stays refused, a table
-with a global index cannot be dropped, and a duplicate unique value is
-reported as a transaction conflict (`40001`). SQL lookups by an indexed column
-are still scatter reads: the replicated read path has no global-index plan.
+`--table-schema` reads a startup file with one `CREATE TABLE` and optional
+named indexes. Declare unique indexes to make them global. Use
+`--global-index` to select a named non-unique index for global placement.
+The supervisor retains the declaration in `tables.vibejson`.
+
+The startup loader and [online DDL](../api/pgwire.md) use different
+validation paths. Test an online index build on a populated table through
+SQL. See the [gateway tests](../../gateway/cluster_multicolumn_unique_and_fk_test.go)
+for composite keys, duplicate rejection and rollback.
 
 ### `import` (`pg_dump` streaming loader)
 
-Streams PG16 `pg_dump` SQL dumps (including `COPY ... FROM stdin` and
-`--inserts`) into an embedded database or live `pgwire` server in O(1) RAM with
-zero-alloc TSV decoding (`internal/pgdump`):
+Load a PostgreSQL 16 plain SQL dump into an embedded catalog or a live
+wire endpoint. The importer accepts `COPY ... FROM stdin` and `--inserts`.
+Use a fresh destination and check the import report before switching over.
 
 ```sh
 vibedb import (--db <path> | --dsn <postgres://...>) \
@@ -77,10 +74,18 @@ embedded store) with a power-safe journal sync (`F_FULLFSYNC` on macOS).
   importer writes and fences `<db>.bulkload` beside the catalog.
 - Table files are written without fsync; `ALTER TABLE ... ADD PRIMARY KEY`
   rebuilds and `CREATE INDEX` leaf splits skip their checkpoint barriers too.
-- At the end every table is checkpointed and fenced at power-safe strength, the
-  catalog and table directories are fenced, and only then is the marker removed.
-  The command reports success after that, so a successful `--bulk` import is as
-  durable as an ordinary one.
+- Tables also write nothing that exists only for crash recovery: no
+  recovery-journal record (a record only replays a write after a crash, and
+  after a crash the marker refuses the database), so the journal neither grows
+  nor forces a checkpoint each time it fills, and no hole punch releases file
+  space a checkpoint freed (the load reuses that space). A table checkpoints
+  when its dirty pages would pass a quarter of its page cache (64 MiB by
+  default).
+- At the end every table folds the loaded rows into a checkpoint before its
+  journal accepts another record, is fenced at power-safe strength, the catalog
+  and table directories are fenced, and only then is the marker removed. The
+  command reports success after that, so a successful `--bulk` import is as
+  durable as an ordinary one, and writes made after it are journaled as usual.
 - If the import fails, is cancelled, or the process or machine dies before the
   end, the marker stays and every later open of the database fails with
   `database was left by an interrupted bulk load`. Delete `<db>`, `<db>.tables`,
@@ -210,6 +215,26 @@ A CPU profile of a `--bulk` import shows the remaining per-row cost: most COPY
 CPU, and most of the `ADD PRIMARY KEY` rebuild, re-renders and re-encodes the
 target compact primary leaf for every 64-row batch.
 
+`--bulk` on a synthetic dump of one 12,000-row table (226.99 MiB, about 19 KB
+of text per row, a generated `tsvector` column), before and after `--bulk`
+stopped writing recovery records and hole punches and checkpoints stopped
+re-compressing out-of-line values, back to back on the loaded machine (load
+average 26-53):
+
+| | before | after |
+|---|---|---|
+| CPU profile samples | 13.30 s | 10.29 s |
+| of which checkpoints | 2.18 s | 0.17 s |
+| of which LZ4 compression | 3.91 s | 1.79 s |
+| journal appends / grows / recycles (3,000-row prefix) | 78 / 48 / 97 | 3 / 2 / 9 |
+| hole punches (3,000-row prefix) | 97 | 6 |
+| user CPU of the whole command, two runs | 14.6 s / 13.0 s | 9.8 s / 10.8 s |
+| peak RSS | 147 MB / 145 MB | 139 MB / 139 MB |
+| database size on disk | 278 MB | 279 MB |
+
+Wall time on that machine varied from 13 s to 60 s for the same binary, so it
+is not reported. Generated columns are now 56% of the remaining CPU.
+
 ### `cluster doctor`
 
 Probes gateway and shard observability endpoints (`/healthz`, `/readyz`,
@@ -265,6 +290,18 @@ vibedb cluster pitr export --archive <path|s3://...> (--to-timestamp <RFC3339> |
 # strings you supply against it and does not query running nodes
 vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json]
 ```
+
+### Backup and archive replay
+
+```sh
+vibedb cluster backup create --profile <file> [--backup-id <hex>] [--consistent] [--json]
+vibedb cluster backup status --profile <file> --backup-id <hex> [--json]
+vibedb cluster backup list --profile <file> [--json]
+vibedb cluster pitr restore --archive <path> --output-dir <dir> [--group-id <group>] [--until-index <n>] [--until-time <RFC3339>] [--json]
+```
+
+Use [backup and restore](../operations/backup-restore.md) to choose between
+a coordinated snapshot, independent group backups and a single group replay.
 
 ### Online cluster scaling
 

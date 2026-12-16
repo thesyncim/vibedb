@@ -1,8 +1,10 @@
 # Unsafe-code boundary
 
-VibeDB uses `unsafe` for pointer-free external storage, mapped byte views,
-word/SIMD loads, and platform I/O. Unsafe code does not bypass validation: each
-use must prove bounds, alignment, ownership, and lifetime.
+[Contributor guide](CONTRIBUTING.md) · [Storage ownership](store/durable/OWNERSHIP.md)
+
+Before adding a typed view over mapped bytes, identify the backing owner,
+which checks establish the valid byte range and what invalidates the view.
+A reference to a slice cannot keep a mapping open.
 
 ## Review contract
 
@@ -20,7 +22,7 @@ or I/O lifetime documented by the owning API.
 
 Regenerate the inventory after a production `unsafe` import changes:
 
-```bash
+```sh
 go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update
 ```
 
@@ -32,7 +34,7 @@ modules, dependencies, Cgo, and the Git directory. It is an import inventory,
 not a proof that all transitive code is memory-safe.
 
 <!-- unsafe-file-list:start -->
-The root module contains 97 non-test Go files that import `unsafe`:
+The root module contains 102 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -41,6 +43,11 @@ gateway/index_metadata.go
 gateway/pgwire_write.go
 gateway/replicated_request_ledger_stream_reader.go
 gateway/replicated_table.go
+graph/analysis.go
+graph/shard_file.go
+graph/targets_arm64.go
+graph/traversal_stream.go
+graph/workspace.go
 internal/colbert/sealed_v2.go
 internal/distributedtxn/replicated_codec.go
 internal/gatewayruntime/serve_request_wire.go

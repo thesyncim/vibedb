@@ -38,6 +38,7 @@ func FuzzParseSQL(f *testing.F) {
 		`SELECT a FROM t WHERE m @> {"k": [1, 2, {"n": null}]}`,
 		`SELECT id FROM orders WHERE customer IN (SELECT id FROM customers WHERE tier = ?)`,
 		`SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM customers WHERE active = TRUE)`,
+		`SELECT (SELECT id FROM customers WHERE id = ?), EXISTS (SELECT 1 FROM orders WHERE total > ?)`,
 		`SELECT o.id FROM orders o WHERE EXISTS (` +
 			`SELECT i.id FROM items i WHERE i.owner = o.id AND i.active = TRUE)`,
 		`SELECT o.id FROM orders o WHERE NOT EXISTS (` +
@@ -71,6 +72,7 @@ func FuzzParseSQL(f *testing.F) {
 			`framed AS (ordered ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP)`,
 		`SELECT "select"."from" FROM "where" WHERE a['x.y'] = 'it''s'`,
 		`SELECT a.b[0].c FROM t`,
+		`SELECT id FROM docs WHERE body @@ ?`,
 		`-- comment` + "\n" + `SELECT a /* x */ FROM t`,
 		`SELECT a FROM t WHERE b LIKE 'x'`,
 		`SELECT a-1, a -1, a - 1, - - -a, a*2, 1e-2 + 3E+4 FROM t`,
@@ -613,7 +615,7 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 	if e == nil {
 		t.Fatal("nil scalar node")
 	}
-	if e.Kind != ScalarCase && e.Kind != ScalarFunc && e.Kind != ScalarPredicate &&
+	if e.Kind != ScalarCase && e.Kind != ScalarFunc && e.Kind != ScalarPredicate && e.Kind != ScalarSubquery &&
 		(len(e.Whens) != 0 || e.Else != nil) {
 		t.Fatalf("non-CASE scalar retained CASE payload: %+v", e)
 	}
@@ -664,7 +666,9 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		}
 		return checkScalarInvariants(t, s, e.Left, outer)
 	case ScalarBinary:
-		if e.Left == nil || e.Right == nil || (e.Op > ScalarConcat && !e.Op.Conditional() && !e.Op.VectorDistance() && !e.Op.RangePredicate()) {
+		validOp := e.Op <= ScalarConcat || e.Op.Conditional() || e.Op.VectorDistance() ||
+			e.Op.RangePredicate() || e.Op == ScalarSubscript || e.Op == ScalarTSMatch
+		if e.Left == nil || e.Right == nil || !validOp {
 			t.Fatalf("scalar binary has invalid payload: %+v", e)
 		}
 		return checkScalarInvariants(t, s, e.Left, outer) +
@@ -673,10 +677,13 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		if e.Left == nil || e.Right != nil || e.Path != nil || e.Cast > ScalarCastVector {
 			t.Fatalf("scalar CAST has invalid payload: %+v", e)
 		}
-		if e.TypedConstant && (e.Left.Kind != ScalarLiteral ||
-			(e.Cast != ScalarCastText && e.Cast != ScalarCastBoolean) ||
-			(e.Left.Value.Kind != OperandString && e.Left.Value.Kind != OperandBool)) {
-			t.Fatalf("typed-string constant has invalid payload: %+v", e)
+		if e.TypedConstant {
+			valid := e.Cast == ScalarCastText && e.Left.Value.Kind == OperandString ||
+				e.Cast == ScalarCastBoolean && e.Left.Value.Kind == OperandBool ||
+				e.Cast == ScalarCastNumeric && e.Left.Value.Kind == OperandNumber
+			if e.Left.Kind != ScalarLiteral || !valid {
+				t.Fatalf("typed-string constant has invalid payload: %+v", e)
+			}
 		}
 		return checkScalarInvariants(t, s, e.Left, outer)
 	case ScalarCase:
@@ -704,13 +711,24 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 			total += checkScalarInvariants(t, s, e.Else, outer)
 		}
 		return total
-	case ScalarPredicate:
+	case ScalarPredicate, ScalarSubquery:
 		if e.Left != nil || e.Right != nil || e.Path != nil || e.Else != nil ||
 			len(e.Whens) != 1 || e.Whens[0].Predicate == nil ||
 			e.Whens[0].Match != nil || e.Whens[0].Result != nil {
-			t.Fatalf("scalar predicate has invalid payload: %+v", e)
+			t.Fatalf("invalid scalar predicate or subquery payload: %+v", e)
 		}
-		return checkExprScoped(t, s, e.Whens[0].Predicate, false, outer)
+		holder := e.Whens[0].Predicate
+		if e.Kind == ScalarSubquery {
+			// A scalar SELECT uses a path-free holder, unlike an IN or
+			// comparison subquery in checkExprScoped.
+			sub := e.Subquery()
+			if sub == nil || holder.Path != nil || (holder.Kind != ExprConstant && holder.Kind != ExprExists) {
+				t.Fatalf("invalid scalar subquery holder: %+v", holder)
+			}
+			checkStatementInvariantsScoped(t, sub, sub.Correlation)
+			return sub.Params
+		}
+		return checkExprScoped(t, s, holder, false, outer)
 	case ScalarFunc:
 		total := 0
 		for i := range e.Whens {

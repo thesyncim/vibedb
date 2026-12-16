@@ -73,9 +73,8 @@ func (s *IntersectScratch) nextEpoch(nodeCount uint32) uint32 {
 // TraverseScratch holds reusable epoch-stamped working memory for
 // TraverseTypedInto so repeated multi-hop traversals run with 0 B/op.
 type TraverseScratch struct {
-	epoch   uint32
-	visited []uint32
-	queue   []uint32
+	epoch   uint16
+	visited []uint16
 	edgeBuf []CSREdge
 }
 
@@ -83,30 +82,21 @@ type TraverseScratch struct {
 func (s *TraverseScratch) Prepare(nodeCount uint32) {
 	n := int(nodeCount)
 	if len(s.visited) < n {
-		s.visited = make([]uint32, n)
-	}
-	if len(s.queue) < n {
-		s.queue = make([]uint32, n)
+		s.visited = make([]uint16, n)
 	}
 	if cap(s.edgeBuf) < 256 {
 		s.edgeBuf = make([]CSREdge, 0, 256)
 	}
 }
 
-func (s *TraverseScratch) nextEpoch(nodeCount uint32) uint32 {
+func (s *TraverseScratch) nextEpoch(nodeCount uint32) uint16 {
 	n := int(nodeCount)
 	if len(s.visited) < n {
-		s.visited = make([]uint32, n)
-		if len(s.queue) < n {
-			s.queue = make([]uint32, n)
-		}
+		s.visited = make([]uint16, n)
 		s.epoch = 1
 		return 1
 	}
-	if len(s.queue) < n {
-		s.queue = make([]uint32, n)
-	}
-	if s.epoch == math.MaxUint32 {
+	if s.epoch == math.MaxUint16 {
 		// Clear the full visited slice (not just [:n]) across wraparound.
 		clear(s.visited)
 		s.epoch = 1
@@ -153,7 +143,7 @@ func (r *Reader) TraverseTypedInto(
 		return dst
 	}
 	defer r.Unpin()
-	return traverseTypedInto(r, nil, seeds, maxHops, dir, filter, scratch, dst)
+	return TraversePinnedInto(r, nil, seeds, maxHops, dir, filter, scratch, dst)
 }
 
 func graphNodeCount(base *Reader, delta *DeltaOverlay) uint32 {
@@ -425,7 +415,9 @@ func subtreeUnionIntersectInto(
 	return dst
 }
 
-func traverseTypedInto(
+// TraversePinnedInto writes directly to the caller's ordinal slice. The caller
+// pins the reader or overlay for the entire walk.
+func TraversePinnedInto[T ~uint32](
 	base *Reader,
 	delta *DeltaOverlay,
 	seeds []uint32,
@@ -433,8 +425,11 @@ func traverseTypedInto(
 	dir Direction,
 	filter EdgeFilter,
 	scratch *TraverseScratch,
-	dst []uint32,
-) []uint32 {
+	dst []T,
+) []T {
+	if delta != nil {
+		base = delta.base
+	}
 	n := graphNodeCount(base, delta)
 	if n == 0 || maxHops < 0 || len(seeds) == 0 {
 		return dst
@@ -447,8 +442,7 @@ func traverseTypedInto(
 	}
 	epoch := scratch.nextEpoch(n)
 	visited := scratch.visited
-	queue := scratch.queue
-	head, tail := 0, 0
+	head := len(dst)
 	filterZero := filter.IsZero()
 
 	for _, s := range seeds {
@@ -456,15 +450,13 @@ func traverseTypedInto(
 			continue
 		}
 		visited[s] = epoch
-		queue[tail] = s
-		tail++
-		dst = append(dst, s)
+		dst = append(dst, T(s))
 	}
 
-	for hop := 0; hop < maxHops && head < tail; hop++ {
-		levelEnd := tail
+	for hop := 0; hop < maxHops && head < len(dst); hop++ {
+		levelEnd := len(dst)
 		for head < levelEnd {
-			u := queue[head]
+			u := uint32(dst[head])
 			head++
 			if dir&DirOut != 0 {
 				if delta == nil || !delta.nodeHasDelta(u) {
@@ -475,9 +467,7 @@ func traverseTypedInto(
 								v := edges[i].Target
 								if visited[v] != epoch {
 									visited[v] = epoch
-									queue[tail] = v
-									tail++
-									dst = append(dst, v)
+									dst = append(dst, T(v))
 								}
 							}
 						} else {
@@ -486,9 +476,7 @@ func traverseTypedInto(
 								if filter.Matches(e) && visited[e.Target] != epoch {
 									v := e.Target
 									visited[v] = epoch
-									queue[tail] = v
-									tail++
-									dst = append(dst, v)
+									dst = append(dst, T(v))
 								}
 							}
 						}
@@ -499,9 +487,7 @@ func traverseTypedInto(
 						v := scratch.edgeBuf[i].Target
 						if v < n && visited[v] != epoch {
 							visited[v] = epoch
-							queue[tail] = v
-							tail++
-							dst = append(dst, v)
+							dst = append(dst, T(v))
 						}
 					}
 				}
@@ -515,9 +501,7 @@ func traverseTypedInto(
 								v := edges[i].Target
 								if visited[v] != epoch {
 									visited[v] = epoch
-									queue[tail] = v
-									tail++
-									dst = append(dst, v)
+									dst = append(dst, T(v))
 								}
 							}
 						} else {
@@ -526,9 +510,7 @@ func traverseTypedInto(
 								if filter.Matches(e) && visited[e.Target] != epoch {
 									v := e.Target
 									visited[v] = epoch
-									queue[tail] = v
-									tail++
-									dst = append(dst, v)
+									dst = append(dst, T(v))
 								}
 							}
 						}
@@ -539,9 +521,7 @@ func traverseTypedInto(
 						v := scratch.edgeBuf[i].Target
 						if v < n && visited[v] != epoch {
 							visited[v] = epoch
-							queue[tail] = v
-							tail++
-							dst = append(dst, v)
+							dst = append(dst, T(v))
 						}
 					}
 				}

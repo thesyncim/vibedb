@@ -2,10 +2,12 @@
 
 [Documentation](../README.md) / Benchmarks
 
-Use [performance evidence](../performance.md) to pick a benchmark harness and
-check publication rules. This directory holds reusable benchmark methods and
-CI-referenced control fixtures; dated raw captures belong in CI artifacts or
-git history rather than the working tree.
+Use the SQL comparison to compare engines, the physical-node comparison
+to isolate a revision change and the scaling test to look for disruption
+while replicas move. Each method defines its workload and pass criteria.
+
+Record the exact binaries, configuration and raw results with the run.
+See [performance evidence](../performance.md) for publication rules.
 
 ## Comparison methods
 

@@ -2,9 +2,12 @@
 
 [Documentation](../README.md) / [Design](README.md) / Replication
 
-Each data shard, the catalog, and the request ledger is an independent RF3 Raft
-group (`go.etcd.io/raft/v3`). Physical nodes colocate replicas from many groups
-and share persistence and scheduling without merging consensus domains.
+Each data shard, the catalog and the request ledger elect leaders separately.
+A node can host a leader for one group and a follower for another. They
+share I/O, but a majority in one group cannot commit a write for another.
+
+For a concrete failure, see [loss of a voter](../operations/node-failure.md).
+The sections below explain how a replica earns the right to acknowledge work.
 
 ## Consensus configuration
 
@@ -195,7 +198,7 @@ ping, its hello.
 - Torn-slot quarantine requires replica replacement (no automatic local repair).
 - Several process fault and replica-replacement gates are Linux-only (skip on
   Darwin).
-- No mixed-build rolling upgrades yet.
+- Check the [upgrade window](../operations/upgrades.md) before mixing builds. A version match alone does not establish wire compatibility.
 
 ## Source map
 

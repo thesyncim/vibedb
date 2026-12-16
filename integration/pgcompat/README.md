@@ -1,13 +1,15 @@
-# PostgreSQL upstream regression frontier
+# Compare PostgreSQL regression output
 
 [Client guide](../../docs/api/pgwire.md)
 
-Compares VibeDB's `pgwire` server against unmodified PostgreSQL `REL_18_6`
-(`724edf9bde9d356724ad384a2e196edc3c9f80f7`) regression scripts.
+Run upstream PostgreSQL regression scripts against VibeDB and inspect
+the differences. The suite uses `REL_18_6` at commit
+`724edf9bde9d356724ad384a2e196edc3c9f80f7`.
 
-> **Status:** `approved-tests.txt` has **0 approved tests**. Semantic
-> mismatches are recorded without failing the run; only timeouts, client
-> failures, or regressions in approved tests exit `1`.
+A successful exit can still include SQL mismatches. Only tests listed
+in [approved-tests.txt](approved-tests.txt) require exact output. The
+list currently has no entries. Timeouts and client failures also fail
+the run.
 
 ## Run
 

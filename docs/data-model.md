@@ -2,11 +2,10 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-VibeDB stores keyed JSON values in named collections. Each API layer applies
-its own contract over this model: `vibedb` owns canonical JSON and lifecycle,
-`sql/driver` adds declared table schemas, `store` is heap-resident, and
-`store/durable` exposes low-level files (including optional `OpaqueValues`
-byte-for-byte storage outside the facade).
+A record has a collection name, a key and a JSON value. For example,
+``users.Put("u1", []byte(`{"name":"Ada"}`))`` stores the value under `u1`.
+The key is separate from the JSON. Writing to `u1` again replaces the whole
+document, including any fields omitted from the new value.
 
 ## Logical shape and bounds
 
@@ -14,7 +13,7 @@ byte-for-byte storage outside the facade).
 Database
 └── Collection (logical UTF-8 name, ≤ 120 B, no NUL)
     ├── key (nonempty bytes, ≤ 256 B) → canonical JSON value (≤ 4 MiB)
-    ├── exact indexes (1–4 RFC 6901 JSON Pointer paths)
+    ├── exact indexes (1–8 RFC 6901 JSON Pointer paths)
     └── tin full-text indexes (1 string path each)
 ```
 
@@ -45,7 +44,7 @@ Compile an open schema with `store.CompileSchema` (`Root` type + RFC 6901
 creation (`store.ErrSchemaViolation` publishes nothing). SQL tables derive
 their schema from declared columns.
 
-- **Exact indexes (`CreateIndex`):** 1–4 ordered RFC 6901 pointers; indexes
+- **Exact indexes (`CreateIndex`):** 1–8 ordered RFC 6901 pointers; indexes
   null, bool, exact numbers, and strings (omits missing, arrays, objects).
   Candidates are always rechecked. Unique exact indexes are available in SQL
   and `store/durable`.
@@ -62,12 +61,15 @@ bytes for the callback (lexical key order on disk, physical slot order on
 numbers are per-collection observability counters, not transaction IDs or
 content versions (topology preparation can advance them on a failed batch).
 
-## Limitations
+## Choosing a representation
 
-- No partial JSON patch in the native facade (use SQL `UPDATE` for field-level
-  mutations).
-- No array-element, expression, or partial secondary indexes.
-- No key-range scan in the facade (use typed queries with `OrderBy`).
+Use `{"team":null}` when the field is present with an explicit null value.
+Use `{}` when the field is absent. An exact index can contain the first
+value and skips the second. In SQL, `IS MISSING` distinguishes the two.
+
+For a partial update use [SQL](api/sql.md) or read and replace the document
+inside a [transaction](transactions.md). For arbitrary non-JSON bytes see
+[opaque storage](store.md).
 
 ## Source map
 

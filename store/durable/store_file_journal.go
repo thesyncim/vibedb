@@ -1383,11 +1383,12 @@ func (c *Collection) finishRecoveryJournalRecycleLocked(
 
 // ensurePrimaryBatchConditionalJournalRoom guarantees a kind-4 record carrying
 // entries fits before prepare appends. Capacity shortfalls take the ordinary
-// pressure-checkpoint path and are not persistence poisons.
+// pressure-checkpoint path and are not persistence poisons. A bypassed sync
+// lane appends no conditional record either, so it needs no room.
 func (c *Collection) ensurePrimaryBatchConditionalJournalRoom(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
-	if c.journalReplaying || !c.journalEnabled() {
+	if c.journalReplaying || !c.journalEnabled() || c.journalBypassed() {
 		return nil
 	}
 	if c.checkpointGroup.Load() != nil {
@@ -1619,8 +1620,9 @@ func (c *Collection) journalDepositLocked(
 // step (routing, eligibility, split detection, dirty admission) has succeeded
 // and before any reader-visible or in-memory-committed state changes — so
 // visibility strictly follows durability. It is a no-op for buffered-visible
-// (which journals after publishing, per its volatile-window contract) and during
-// replay. Journal capacity is ensured before the leaf frame is prepared
+// (which journals after publishing, per its volatile-window contract), during
+// replay, and while the lane is bypassed (journalBypassed). Journal capacity is
+// ensured before the leaf frame is prepared
 // (ensureBufferedPrimaryMutationCapacity), so the append cannot report full
 // here; any append or sync error is a device failure and is terminal for the
 // journal lane, poisoning die-don't-retry with nothing published. Append and
@@ -1629,7 +1631,7 @@ func (c *Collection) journalDepositLocked(
 func (c *Collection) journalBeforePublishLocked(
 	deleting bool, generation uint64, key, value []byte,
 ) error {
-	if !c.syncJournalLane() || c.journalReplaying {
+	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
 		return nil
 	}
 	kind := uint16(storeio.RecoveryRecordKindPut)
@@ -1668,11 +1670,12 @@ func (c *Collection) journalBeforePublishLocked(
 // the append cannot report full here; an append or sync error is a device failure
 // and poisons die-don't-retry with unknown outcome because recovery may accept
 // the checksummed body and replay it atomically. It is a no-op for buffered-
-// visible (which journals its batch after publishing) and during replay.
+// visible (which journals its batch after publishing), during replay, and while
+// the lane is bypassed (journalBypassed).
 func (c *Collection) journalBatchBeforePublishLocked(
 	generation uint64, entries []storeio.RecoveryBatchEntry,
 ) error {
-	if !c.syncJournalLane() || c.journalReplaying {
+	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
 		return nil
 	}
 	before := c.journal.Cursor()
@@ -1738,11 +1741,12 @@ func (c *Collection) journalBatchDepositLocked(
 // a full journal now — exactly as the single-document sync lane folds a full
 // journal in ensureBufferedPrimaryMutationCapacity — so neither the sync lane's
 // point-of-no-return append nor the buffered lane's post-publish append can meet
-// a full journal mid-commit. It is a no-op when no journal is configured.
+// a full journal mid-commit. It is a no-op when no journal is configured and
+// while the sync lane is bypassed, which appends no record to make room for.
 func (c *Collection) ensurePrimaryBatchJournalRoom(
 	entries []storeio.RecoveryBatchEntry,
 ) error {
-	if c.journalReplaying ||
+	if c.journalReplaying || c.journalBypassed() ||
 		!c.bufferedJournalAckLane() && !c.syncJournalLane() {
 		return nil
 	}

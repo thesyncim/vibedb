@@ -2,10 +2,14 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Curated defaults and hard bounds by subsystem (binary units: MiB, GiB). Tighter
-downstream limits always win. Zero selects a finite default unless noted; only
-explicitly documented `-1` fields disable a cap. Byte budgets account logical
-payloads/arenas, not total OS RSS; the process-wide bounds below do.
+A request must fit every limit it crosses. A SQL result that fits the
+query workspace can still exceed the client frame limit. Identify the
+component that refused the request before changing a setting.
+
+Sizes use binary units. A workspace budget covers the named allocations.
+Measure process memory separately. Read the zero-value rule for each flag,
+especially `-max-memory-bytes`, where explicit zero disables admission checks
+based on that watermark.
 
 ## Process memory and file descriptors
 

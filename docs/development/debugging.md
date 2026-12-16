@@ -2,8 +2,12 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Use this workflow to diagnose failed multi-process tests or CI qualifications.
-For live cluster operations, see [troubleshooting](../operations/troubleshooting.md).
+Save the failing commit, seed, runner, command and artifacts before
+rerunning a distributed test. Identify the first failed assertion or
+process exit. Errors from other processes during shutdown can obscure it.
+
+Use [cluster troubleshooting](../operations/troubleshooting.md) for an
+incident involving live data.
 
 ## 1. Classify and download CI evidence
 

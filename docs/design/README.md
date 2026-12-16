@@ -2,9 +2,9 @@
 
 [Documentation](../README.md) / Design · [Stability](../status.md)
 
-VibeDB shares one JSON document and storage engine across embedded Go, SQL,
-and RF3 distributed execution. These guides cover ownership, invariants,
-failure models, and source maps.
+Start with the [architecture](../architecture.md). For a local write,
+follow the collection through validation, publication and recovery. For a
+cluster write, first identify the groups that own the row and its indexes.
 
 ## Embedded and storage layers
 
@@ -32,10 +32,10 @@ operator view):
 | [Exactly-once writes](exactly-once-writes.md) | Request identity, direct vs coordinated lanes, request ledger, route gates, execution pins |
 | [Distributed transactions](distributed-transactions.md) | Fused prepare/decide/apply waves, intents, deterministic recovery, static lane |
 | [Reads, leases, and time](reads-and-time.md) | `ReadIndex`, quorum read authority, follower floors, time domains, clock faults |
-| [Snapshot-read model and history checker](snapshot-history-checker.md) | Executable model and independent checker for timestamped cross-group snapshot reads, default and StrictOrder modes (no such feature exists yet) |
-| [As-of reads](as-of-reads.md) | In-memory before-image window: exact point reads at `T` on one replica, floor, bounds, cost, limits, the backup-at-`T` plan |
+| [Snapshot-read model and history checker](snapshot-history-checker.md) | Executable model and independent checker for timestamped cross-group snapshot reads, default and StrictOrder modes |
+| [As-of reads](as-of-reads.md) | In-memory before-image window: SQL reads at `T`, history limits and backup checks |
 | [Topology changes](topology-changes.md) | Snapshot transfer, replica moves, 3↔4 scaling, frontend drain, hot-shard splits, migration pacing |
-| [Backup and restore](backup-restore.md) | Per-group cut vectors, certificate-last publication, fresh-identity restore |
+| [Backup and restore](backup-restore.md) | Independent or coordinated cuts, certificates and restore activation |
 | [Security model](security.md) | mTLS 1.3 binary NodeIDs, ALPN separation, capabilities, delegation, WAL encryption |
 
 ## Core glossary

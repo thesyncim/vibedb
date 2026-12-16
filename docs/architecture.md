@@ -2,9 +2,10 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-VibeDB is an embedded JSON document engine first. SQL, PostgreSQL wire, and
-RF3 distributed execution reuse the same collection, index, and publication
-machinery.
+A write has two questions to answer. Which records change together, and
+what must survive a crash before the caller gets a reply? In an embedded
+database the collection and its journal answer both. A cluster also needs
+agreement among replicas and a way to recognize a retry.
 
 ## Embedded layers
 
@@ -59,38 +60,43 @@ count, and replication factor are independent.
 
 ## Core data flows
 
-- **Embedded writes:** Validate & canonicalize JSON → build immutable logical
-  generation (rows + exact indexes together) → apply durability fence → publish
-  atomically. Three publication layers stay distinct: **logical** (logical
-  failure-atomic publication of visible rows/indexes), **topology** (a
-  content-equivalent topology generation where `Generation may advance` on a
-  rejected batch), and **durable** (recoverable journal/root cut).
-- **Embedded transactions:** Single-collection commits use the collection batch
-  path. Multi-collection durable commits prepare each participant journal, sync
-  all `K` prepares, append/sync one decision in `txn.vtm` (`K+1` syncs), then
-  publish atomically.
-- **Distributed writes:** Single-group writes commit in one proposal keyed by
-  durable request identity. Multi-group writes run a sealed request-ledger
-  program through fused prepare/decide/apply waves; the participant state
-  machine refuses a new transaction on a group while the group drains.
-- **Distributed reads:** Leader reads provide per-group linearizability via
-  `ReadIndex` or quorum read authority; follower reads enforce an applied-index
-  floor. Default non-transactional multi-group reads combine independent
-  per-group cuts, while interactive multi-shard transactions
-  (`internal/distributedtxn`) coordinate HLC global MVCC `ReadCut` snapshots
-  (`internal/hlc`).
-- **Topology changes:** Replica moves, online 3↔4 scaling, and hot-shard
-  splits are durable, catalog-fenced operations that move state via certified
-  snapshots rather than Raft `MsgSnap`. An active-standby controller lease
-  (`internal/controllerlease`) gates the controllers only when
-  `-controller-lease-dir` is set; it defaults to empty, `vibedb cluster dev`
-  never sets it, and it has in-process tests only.
+### An embedded update
+
+1. Validate the document, canonicalize JSON and compute index changes.
+2. For durable writes, sync the recovery record before readers see the
+   change. For multiple collections, [one transaction decision](transactions.md)
+   covers all journals.
+3. Publish the row and its index entries together. A later checkpoint
+   folds durable changes into the primary pages.
+
+This gives `Update` logical failure-atomic publication. Preparing space
+can publish a content-equivalent topology generation first.
+`Generation may advance` even when the row update fails.
+
+### A replicated update
+
+The gateway looks up the groups that own the row and indexes. An eligible
+single-group write can commit directly. If several groups participate, the
+[request ledger](design/exactly-once-writes.md) records work and the
+[coordinator](design/distributed-transactions.md) records the decision.
+[Topology changes](design/topology-changes.md) can delay or invalidate a route.
+
+### A read
+
+An embedded reader pins a generation. An ordinary distributed query can
+observe a different point in each group. [Read policies](design/reads-and-time.md)
+determine which replicas may answer. An [as-of query](design/as-of-reads.md)
+asks each target to reconstruct the same time.
+
+[Corpus snapshots](api/corpus.md) have a separate publication boundary.
+An application can replace a search index and its graph together while
+readers finish using the previous version.
 
 ## Key tradeoffs and boundaries
 
 | Choice | Benefit | Constraint |
 | --- | --- | --- |
-| Immutable generations | Readers never block writers | Long-held snapshots pin extents and must be closed |
+| Immutable generations | Readers keep a stable view | Long-held snapshots pin extents and must be closed |
 | Exact-index candidate rechecks | Exact JSON comparison semantics preserved | Recheck work scales with candidate count |
 | Bounded workspaces & admission | Predictable memory and fail-closed errors | Queries fall back to scan or return budget errors |
 | Shared node log | One sync per multi-group wave | Group ordering and fences remain strictly independent |

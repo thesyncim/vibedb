@@ -2,10 +2,13 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
-Use this guide to choose a benchmark harness and follow VibeDB's measurement
-rules. Reusable comparison methods live in [benchmark methods](benchmarks/README.md);
-the separate formal registry [`bench/competitive/RESULTS.md`](../bench/competitive/RESULTS.md)
-has no endorsed entries.
+Decide which quantity matters before running a benchmark. A change can
+reduce allocations while increasing elapsed time. A smaller file can
+still occupy more filesystem blocks. Keep those measurements separate.
+
+Use the [methods](benchmarks/README.md) to reproduce a comparison.
+Check the [results registry](../bench/competitive/RESULTS.md) before
+quoting a figure for any revision.
 
 ## Harnesses
 

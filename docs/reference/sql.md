@@ -2,8 +2,9 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Executable SQL dialect shared by `sql/driver` and `pgwire`. Syntax not listed
-here is unsupported.
+Examples use the Go driver's `?` parameters. With a PostgreSQL client use
+`$1`, `$2` and so on. Check [cluster restrictions](../api/pgwire.md) before
+running embedded migrations on RF3.
 
 ## Lexical rules and statements
 
@@ -78,25 +79,19 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   `DESC`/`NULLS` and wires specialized SIMD index engines (`USING tin`, HNSW
   `.vhnsw`, BGE-M3 `SPARSEVEC` `.vspv`, PG FTS `.vfts`, `pg_trgm` `.vtrgm`,
   and `DATERANGE` `.vrng`). Locale collations are unsupported.
-- **Extensions & functions:** Compile-time zero-alloc `CREATE`/`DROP EXTENSION`
-  (`ext/`: `uuid-ossp`, `pgcrypto`, `citext`, `pg_trgm`, `pg_stat_statements`,
-  `vector`, `unaccent`, `fuzzystrmatch`, `btree_gist`, `plpgsql`), zero-alloc
-  `LANGUAGE sql` / `LANGUAGE plpgsql` stored functions (`internal/sqlfunc`), and
-  zero-alloc batched columnar TinyGo WASM 2.0 + SIMD JIT UDFs
-  (`internal/wasmext`, `sdk/wasmext`).
+- Use `CREATE EXTENSION` for a name in the [registry](../../ext/registry.go).
+  For functions, see [embedded SQL](../api/sql.md#extending-sql).
+
 - **Sequences:** Durable `CREATE`/`ALTER`/`DROP SEQUENCE` with `nextval()`,
   `currval()`, `setval()`, and `lastval()`, backing `SMALLSERIAL`/`SERIAL`/
   `BIGSERIAL` and `GENERATED ... AS IDENTITY` columns.
-- **Exact indexes:** 1–8 scalar paths (`store.MaxIndexColumns = 8`), supporting
-  composite leftmost-prefix scans, multi-probe `IN` index scans, and zero-alloc
-  INLJ streaming joins (indexes null; omits missing paths and containers; unique
-  rejects duplicate tuples that contain no null).
-- **Full-text (`USING tin` & PG FTS):** Single string path for `==>` and
-  `SCORE()` (max 64 per collection; `UNIQUE` refused; incremental `.tin`
-  sidecar; SIMD AVX2/NEON, Block-Max WAND Top-K & JOIN pushdown; distributed
-  `==>`/`SCORE()` with exact global BM25 in RF3 gateway), plus PostgreSQL FTS
-  (`to_tsvector`, `ts_rank_cd`, `tsvector_to_array`, `@@`, `.vfts` Portuguese
-  `TIN`). See [search](../api/search.md).
+- Exact indexes cover one to eight scalar paths. They include JSON null
+  and omit missing fields and containers. A unique index rejects duplicate
+  tuples when every component is non-null.
+- Use `USING tin` for a single string path with `==>` and `SCORE()`.
+  PostgreSQL-style queries use `to_tsvector` and `@@`. See the
+  [search guide](../api/search.md).
+
 - **Views, materialized views, and `ANALYZE`:** Durable read-only
   `CREATE [OR REPLACE] VIEW` (no params; expansion cap: depth 32, 1,024 refs,
   16 MiB), durable `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, and `ANALYZE`
@@ -116,9 +111,10 @@ ON CONFLICT (id) DO UPDATE SET balance = t.balance + EXCLUDED.balance
 RETURNING id, balance;
 ```
 
-- Supports `ON CONFLICT DO NOTHING` and `DO UPDATE` (including `WHERE`
-  predicates and composite PK targets in embedded SQL; branch-aware
-  `ON CONFLICT DO NOTHING/UPDATE` with global indexes in RF3 SQL).
+Use `DO NOTHING` to skip a conflict or `DO UPDATE` to change the existing
+row. The target must identify a suitable key. See the
+[unique email example](../compatibility/sql-workload.md#check-conflict-targets).
+
 - Qualify current-row fields with the table name/alias and incoming fields with
   `EXCLUDED`. `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES`, and
   `OVERRIDING {SYSTEM | USER} VALUE` (for identity columns) are supported in
@@ -140,25 +136,65 @@ RETURNING t.id, t.balance;
   PostgreSQL 15+ `MERGE INTO` (`WHEN [NOT] MATCHED [AND ...] THEN UPDATE |
   DELETE | INSERT | DO NOTHING`), data-modifying CTEs, `ORDER BY ... LIMIT`,
   and `RETURNING`. Primary keys cannot be modified in place.
-- **RF3 gateway boundary:** Standalone SQL writes support `INSERT VALUES`
-  (including branch-aware `ON CONFLICT`), `INSERT ... SELECT`, and exact-PK or
-  non-PK `UPDATE`/`DELETE` guarded by old-length + SHA-256 CAS fencing;
-  `ORDER BY`/`LIMIT` and nested targets remain fenced on RF3 mutations.
-  `RETURNING` and `BEGIN`…`COMMIT` blocks follow
-  [PostgreSQL wire](../api/pgwire.md).
-  Interactive multi-shard transactions with HLC global MVCC live in
-  `internal/distributedtxn`.
+The gateway also supports ordered and limited updates and deletes on
+non-primary-key predicates. See the [RF3 tests](../../gateway/replicated_sql_dml_test.go)
+and [cluster transaction limits](../api/pgwire.md#writes-on-the-cluster-endpoint).
 
 ## SELECT, expressions, and predicates
+
+For a historical read on RF3, see [`AS OF SYSTEM TIME`](../design/as-of-reads.md).
+The timestamp must fall inside the history retained by each target.
 
 ```sql
 WITH [RECURSIVE] ...
 SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FROM relation] [WHERE predicate] [GROUP BY ...] [HAVING predicate]
 [WINDOW name AS (...)] [ORDER BY key [ASC|DESC] [NULLS FIRST|LAST]]
-[LIMIT n] [OFFSET n] [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
+[LIMIT {n | ALL}] [OFFSET n [ROW | ROWS]]
+[FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
+- For both `SELECT` and the combined result of `UNION`, `INTERSECT` or
+  `EXCEPT`, you can use `OFFSET n ROWS FETCH NEXT m ROWS ONLY`.
+  `FETCH FIRST ROW ONLY` returns at most one row. Use either `LIMIT` or
+  `FETCH` for the same result. `WITH TIES` is unsupported.
+- Integer constants accept a signed string after `INT2` (`SMALLINT`), `INT4`
+  (`INTEGER`, `INT`) or `INT8` (`BIGINT`). For example, `INT2 '-0x8000'`
+  gives −32768 and `INT4 '1_000'` gives 1000. Use `0b`, `0o` or `0x` for
+  binary, octal or hex. A leading zero alone keeps the number decimal.
+  Parsing checks the signed 16-, 32- or 64-bit range. Invalid syntax reports
+  `22P02` and overflow reports `22003`. Subsequent arithmetic and result
+  metadata use VibeDB's exact numeric type. The width applies only to input.
+- Use `pg_input_is_valid(value, type_name)` to check text before conversion.
+  For example, `SELECT pg_input_is_valid('50000', 'int2')` returns false.
+  A SQL null in either argument returns null. Supported targets include
+  `bool`, the integer types above, `int2vector`, `text`, `name`, `varchar`,
+  `char(n)`, `varchar(n)`, `json` and `uuid`. Bare `char` means `char(1)`.
+  Character limits count Unicode characters and allow extra trailing spaces.
+  Numeric targets include `numeric`, `decimal`, `numeric(p,s)`, `float4`
+  (`real`), `float8` (`double precision`) and `float(p)`. For `numeric(p,s)`,
+  PostgreSQL rounds to the declared scale before checking the precision.
+  For example, `99.994` fits `numeric(4,2)` and `99.995` rounds to 100 and
+  fails. Precision ranges from 1 to 1000 and scale from −1000 to 1000.
+  Network targets `inet` and `cidr` accept IPv4 and IPv6. For example,
+  `192.0.2.5/24` is valid for `inet`. For `cidr`, the host bits must be
+  zero, as in `192.0.2.0/24`. The `cidr` validator also accepts short and
+  hexadecimal IPv4 networks such as `10/8` and `0xc00002/24`.
+  Both `macaddr` and `macaddr8` accept six-byte addresses such as
+  `08:00:2b:01:02:03` and `0800.2b01.0203`. Use `macaddr8` for eight-byte
+  addresses such as `08:00:2b:ff:fe:01:02:03`. Only `macaddr` accepts
+  unpadded fields such as `8:0:2b:1:2:3`.
+  Binary inputs include `bytea` with hex pairs or octal escapes. Bare `bit`
+  requires one bit. Use `bit(n)` for exactly n bits and `bit varying(n)`
+  or `varbit(n)` for up to n bits. Each hex digit in an `X`-prefixed value
+  counts as four bits. The catalog type `pg_catalog.bit` has no default
+  length limit.
+  Both `json` and `jsonb` check JSON syntax. For `jsonb`, numbers must
+  also fit `numeric`, and strings and keys must have paired Unicode
+  surrogates and no `\u0000` escapes.
+  These checks validate input only. Unsupported targets such as
+  user-defined domains raise `0A000`. The function uses a
+  built-in list and never executes SQL supplied in `type_name`.
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
   `ALL` (over a placeholder, a literal, a path, or a computed array such as
@@ -220,8 +256,15 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   SQL cursors (`DECLARE`/`FETCH`/`MOVE`), stored procedures, triggers, and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
+- **Property graphs:** `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse
+  (SQL:2023 SQL/PGQ element tables with `KEY`, `SOURCE`/`DESTINATION KEY ...
+  REFERENCES`, `LABEL`, `DEFAULT LABEL` and `PROPERTIES`, plus a per-element
+  `WHERE` filter, `LABEL COLUMN`, edge `VALID FROM`, and a trailing
+  `WITH (...)`), and execution is refused with `0A000` in embedded
+  `database/sql`, `pgwire`, and the cluster endpoint. Use the
+  [Go graph API](../api/corpus.md) for traversal.
 
 ## Source map
 
-- Parser: [sql/parser.go](../../sql/parser.go), [sql/lexer.go](../../sql/lexer.go), [sql/parse_dml.go](../../sql/parse_dml.go), [sql/parse_ddl.go](../../sql/parse_ddl.go), [sql/merge.go](../../sql/merge.go), [sql/parse_sequence.go](../../sql/parse_sequence.go), [sql/parse_rbac.go](../../sql/parse_rbac.go)
+- Parser: [sql/parser.go](../../sql/parser.go), [sql/lexer.go](../../sql/lexer.go), [sql/parse_dml.go](../../sql/parse_dml.go), [sql/parse_ddl.go](../../sql/parse_ddl.go), [sql/merge.go](../../sql/merge.go), [sql/parse_sequence.go](../../sql/parse_sequence.go), [sql/parse_rbac.go](../../sql/parse_rbac.go), [sql/property_graph.go](../../sql/property_graph.go)
 - Execution & RF3: [sql/driver/write.go](../../sql/driver/write.go), [sql/driver/tx.go](../../sql/driver/tx.go), [sql/driver/foreign_key.go](../../sql/driver/foreign_key.go), [sql/driver/matview.go](../../sql/driver/matview.go), [sql/driver/analyze.go](../../sql/driver/analyze.go), [sql/driver/rbac.go](../../sql/driver/rbac.go), [gateway/replicated_sql_dml.go](../../gateway/replicated_sql_dml.go), [gateway/replicated_sql_transaction.go](../../gateway/replicated_sql_transaction.go)

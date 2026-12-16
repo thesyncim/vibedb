@@ -123,12 +123,41 @@ func (b *DeltaBuilder) AddSpan(sp Span) (SpanID, error) {
 	return SpanID(id), err
 }
 
+// SetEdgePayloadWidth configures the fixed opaque payload byte width
+// [0, MaxEdgePayloadWidth] for edgeType in the overlay generation.
+func (b *DeltaBuilder) SetEdgePayloadWidth(edgeType EdgeType, width uint8) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.SetEdgePayloadWidth(uint8(edgeType), width)
+}
+
 // AddEdge records a directed edge and its reverse incoming edge in the overlay.
+// Fails closed with ErrInvalidPayloadWidth if e.Type has a non-zero configured payload width.
 func (b *DeltaBuilder) AddEdge(src NodeID, e Edge) error {
 	if b == nil || b.inner == nil {
 		return vgraph.ErrClosed
 	}
 	return b.inner.AddEdge(uint32(src), toVGraphEdge(e))
+}
+
+// AddEdgeWithPayload records a directed edge along with its fixed-width opaque
+// payload and mirrors both into incoming adjacency in the overlay.
+func (b *DeltaBuilder) AddEdgeWithPayload(src NodeID, e Edge, payload []byte) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AddEdgeWithPayload(uint32(src), toVGraphEdge(e), payload)
+}
+
+// UpsertEdgeWithPayload replaces the payload of the first live edge matching
+// (src, e) across overlay and sealed base, or appends a new overlay edge if
+// none exists.
+func (b *DeltaBuilder) UpsertEdgeWithPayload(src NodeID, e Edge, payload []byte) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.UpsertEdgeWithPayload(uint32(src), toVGraphEdge(e), payload)
 }
 
 // RemoveAddedEdgeMatching removes the first overlay-added outgoing edge from
@@ -449,6 +478,143 @@ func (d *DeltaOverlay) InEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []E
 	return dst
 }
 
+// PayloadWidth implements View with zero allocations.
+func (d *DeltaOverlay) PayloadWidth(edgeType EdgeType) uint8 {
+	if d == nil || d.inner == nil {
+		return 0
+	}
+	return d.inner.PayloadWidth(uint8(edgeType))
+}
+
+// OutEdgePayloadCopy copies the fixed-width payload of sealed base outgoing CSR
+// edge edgeIdx into dst[:width] while pinned and returns true. Copied bytes
+// remain safely valid after Close. Zero allocations.
+func (d *DeltaOverlay) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if d == nil || d.inner == nil {
+		return false
+	}
+	return d.inner.OutEdgePayloadCopy(edgeIdx, dst)
+}
+
+// InEdgePayloadCopy copies the fixed-width payload of sealed base incoming CSR
+// edge edgeIdx into dst[:width] while pinned and returns true. Copied bytes
+// remain safely valid after Close. Zero allocations.
+func (d *DeltaOverlay) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if d == nil || d.inner == nil {
+		return false
+	}
+	return d.inner.InEdgePayloadCopy(edgeIdx, dst)
+}
+
+func forEachGraphAddedWithPayload(
+	added []vgraph.CSREdge,
+	payloads [][]byte,
+	mask EdgeTypeMask,
+	asOf Day,
+	fn func(e Edge, payload []byte) bool,
+) {
+	if len(added) == 0 {
+		return
+	}
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	for i := range added {
+		e := added[i]
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
+			continue
+		}
+		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+			continue
+		}
+		var payload []byte
+		if i < len(payloads) {
+			payload = payloads[i]
+		}
+		if !fn(fromVGraphEdge(e), payload) {
+			return
+		}
+	}
+}
+
+// ForEachOutWithPayload implements View with zero allocations under a single
+// lock-free pin. Unmodified nodes execute on the sealed base fast path.
+// Empty masks fail closed and visit zero edges.
+func (d *DeltaOverlay) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	if d == nil || d.inner == nil || fn == nil || mask.IsZero() || !d.inner.Pin() {
+		return
+	}
+	defer d.inner.Unpin()
+	uid := uint32(node)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	base := d.inner.Base()
+	hasDelta := d.inner.NodeHasDelta(uid)
+	if start, end, ok := base.OutEdgeRangeUnpinned(uid); ok && start < end {
+		raw := base.RawOutEdges(uid)
+		for i := range raw {
+			pos := start + uint64(i)
+			if hasDelta && d.inner.OutTombstoned(pos) {
+				continue
+			}
+			e := raw[i]
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
+				continue
+			}
+			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+				continue
+			}
+			payload, _ := base.RawOutEdgePayload(pos)
+			if !fn(fromVGraphEdge(e), payload) {
+				return
+			}
+		}
+	}
+	if hasDelta {
+		forEachGraphAddedWithPayload(d.inner.AddedOutEdges(uid), d.inner.AddedOutEdgePayloads(uid), mask, asOf, fn)
+	}
+}
+
+// ForEachInWithPayload implements View with zero allocations under a single
+// lock-free pin. Unmodified nodes execute on the sealed base fast path.
+// Empty masks fail closed and visit zero edges.
+func (d *DeltaOverlay) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	if d == nil || d.inner == nil || fn == nil || mask.IsZero() || !d.inner.Pin() {
+		return
+	}
+	defer d.inner.Unpin()
+	uid := uint32(node)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	base := d.inner.Base()
+	hasDelta := d.inner.NodeHasDelta(uid)
+	if start, end, ok := base.InEdgeRangeUnpinned(uid); ok && start < end {
+		raw := base.RawInEdges(uid)
+		for i := range raw {
+			pos := start + uint64(i)
+			if hasDelta && d.inner.InTombstoned(pos) {
+				continue
+			}
+			e := raw[i]
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
+				continue
+			}
+			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+				continue
+			}
+			payload, _ := base.RawInEdgePayload(pos)
+			if !fn(fromVGraphEdge(e), payload) {
+				return
+			}
+		}
+	}
+	if hasDelta {
+		forEachGraphAddedWithPayload(d.inner.AddedInEdges(uid), d.inner.AddedInEdgePayloads(uid), mask, asOf, fn)
+	}
+}
+
 // Span implements View with zero allocations.
 func (d *DeltaOverlay) Span(spanID SpanID) (Span, bool) {
 	if d == nil || d.inner == nil {
@@ -677,47 +843,91 @@ func (d *DeltaOverlay) TraverseTypedInto(
 	for _, s := range seeds {
 		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
 	}
-	scratch.outBuf = d.inner.TraverseTypedInto(
-		scratch.seedBuf, maxHops, vgraph.Direction(dir),
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
-	)
-	for _, id := range scratch.outBuf {
-		dst = append(dst, NodeID(id))
+	if !d.inner.Pin() {
+		return dst
 	}
-	return dst
+	defer d.inner.Unpin()
+	return vgraph.TraversePinnedInto(nil, d.inner, scratch.seedBuf, maxHops, vgraph.Direction(dir), toVGraphEdgeFilter(filter), &scratch.inner, dst)
 }
 
-// ShortestPath computes deterministic shortest path over base + overlay.
-func (d *DeltaOverlay) ShortestPath(
+// ShortestPathInto appends a deterministic minimum-cost path from src to dst
+// over base + overlay; see Analyzer.ShortestPathInto for the cost model and
+// tie-break rule, which depend only on the live edge set (never on tombstone
+// or add order). Once scratch has reached the high-water mark of the queries it
+// serves and path has spare capacity, it allocates 0 B/op, including when
+// weight is non-nil.
+func (d *DeltaOverlay) ShortestPathInto(
 	src, dst NodeID,
 	dir Direction,
 	filter EdgeFilter,
-	weightFn func(Edge) uint64,
+	weight func(Edge) uint64,
+	scratch *ShortestPathScratch,
+	path []NodeID,
 ) ([]NodeID, uint64, bool) {
 	if d == nil || d.inner == nil {
-		return nil, 0, false
+		return path, 0, false
 	}
-	var vw func(vgraph.CSREdge) uint64
-	if weightFn != nil {
-		vw = func(e vgraph.CSREdge) uint64 { return weightFn(fromVGraphEdge(e)) }
+	if scratch == nil {
+		scratch = &ShortestPathScratch{}
 	}
-	raw, cost, ok := d.inner.ShortestPath(uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), vw)
+	wf := scratch.bindWeight(weight)
+	if weight != nil {
+		defer scratch.clearWeight()
+	}
+	var cost uint64
+	var ok bool
+	scratch.pathBuf, cost, ok = d.inner.ShortestPathInto(
+		uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), wf, &scratch.inner, scratch.pathBuf[:0],
+	)
 	if !ok {
-		return nil, 0, false
+		return path, 0, false
 	}
-	path := make([]NodeID, len(raw))
-	for i, id := range raw {
-		path[i] = NodeID(id)
-	}
-	return path, cost, true
+	return appendNodeIDs(path, scratch.pathBuf), cost, true
 }
 
-// StronglyConnectedComponents computes Tarjan SCCs over base + overlay.
-func (d *DeltaOverlay) StronglyConnectedComponents(filter EdgeFilter) [][]NodeID {
+// StronglyConnectedComponentsInto partitions base + overlay nodes into
+// strongly connected components over live edges; see
+// Analyzer.StronglyConnectedComponentsInto. Edges are filtered inline. With a
+// prepared or reused scratch and output slices with spare capacity it
+// allocates 0 B/op.
+func (d *DeltaOverlay) StronglyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members []NodeID,
+	offsets []uint32,
+) ([]NodeID, []uint32) {
 	if d == nil || d.inner == nil {
-		return nil
+		return members, append(offsets, 0)
 	}
-	return convertSCCs(d.inner.StronglyConnectedComponents(toVGraphEdgeFilter(filter)))
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	scratch.memberBuf, offsets = d.inner.StronglyConnectedComponentsInto(
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+	)
+	return appendNodeIDs(members, scratch.memberBuf), offsets
+}
+
+// WeaklyConnectedComponentsInto partitions base + overlay nodes into weakly
+// connected components over live edges; see
+// Analyzer.WeaklyConnectedComponentsInto. With a prepared or reused scratch
+// and output slices with spare capacity it allocates 0 B/op.
+func (d *DeltaOverlay) WeaklyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members []NodeID,
+	offsets []uint32,
+) ([]NodeID, []uint32) {
+	if d == nil || d.inner == nil {
+		return members, append(offsets, 0)
+	}
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	scratch.memberBuf, offsets = d.inner.WeaklyConnectedComponentsInto(
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+	)
+	return appendNodeIDs(members, scratch.memberBuf), offsets
 }
 
 // Closed reports whether Close has already been initiated on d.

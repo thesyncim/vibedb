@@ -28,7 +28,7 @@ func TestSQLScalarFuncWarmZeroAllocs(t *testing.T) {
 	docs := make([]string, 32)
 	for i := range docs {
 		docs[i] = fmt.Sprintf(
-			`{"id":%d,"name":"  Ada Lovelace %d  ","uname":"  Éclair Café %d  ","score":%d.75,"neg":-12.345,"ts":"2026-11-26T15:30:45Z","csv":"a,b,c","tags":["alpha","beta","gamma"],"meta":{"nested":{"k":"v%d"},"drop":null,"arr":[1,2,3]}}`,
+			`{"id":%d,"name":"  Ada Lovelace %d  ","uname":"  Éclair Café %d  ","score":%d.75,"neg":-12.345,"ts":"2026-11-26T15:30:45Z","csv":"a,b,c","tags":["alpha","beta","gamma"],"matrix":[["a",null],["c","d"]],"meta":{"nested":{"k":"v%d"},"drop":null,"arr":[1,2,3]}}`,
 			i+1, i+1, i+1, i+1, i+1,
 		)
 	}
@@ -88,7 +88,10 @@ func TestSQLScalarFuncWarmZeroAllocs(t *testing.T) {
 			             TO_JSON(TRIM(name)),
 			             JSON_TYPEOF(meta), JSON_TYPEOF(tags), JSON_TYPEOF(id),
 			             JSON_ARRAY_LENGTH(tags), CARDINALITY(tags), ARRAY_LENGTH(tags, 1),
+			             CARDINALITY(matrix), ARRAY_LENGTH(matrix, 2), ARRAY_TO_STRING(matrix, '|', '?'),
 			             ARRAY_TO_STRING(tags, '|'), STRING_TO_ARRAY(csv, ','),
+			             STRING_TO_ARRAY(uname, NULL, 'é'),
+			             ARRAY_TO_STRING(STRING_TO_ARRAY(csv, ',', 'b'), '|', NULL),
 			             JSON_EXTRACT_PATH(meta, 'nested', 'k'),
 			             JSON_EXTRACT_PATH_TEXT(meta, 'nested', 'k'),
 			             JSON_STRIP_NULLS(meta),
@@ -632,6 +635,10 @@ func benchmarkScalarFuncQuery(b *testing.B, rows int, sql string) {
 			i+1, i+1, i+1, i+1, i+1,
 		)
 	}
+	benchmarkScalarFuncDocs(b, docs, sql)
+}
+
+func benchmarkScalarFuncDocs(b *testing.B, docs []string, sql string) {
 	seg := FromSegment(mustSegment(b, docs...))
 	stmt, err := PrepareStatement(sql)
 	if err != nil {

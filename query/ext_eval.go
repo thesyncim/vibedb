@@ -62,25 +62,25 @@ type BatchCustomFunc interface {
 // extEvalState owns reusable per-statement scratch storage for ext/ and WASM
 // function evaluation so warm executions achieve 0 B/op, 0 allocs/op.
 type extEvalState struct {
-	extensions  *ext.Manager
-	customFuncs CustomFuncProvider
-	args        [8]ext.Arg
-	argsSlice   []ext.Arg
-	scratch     []byte
-	inI64       []int64
-	inI64B      []int64
-	outI64      []int64
-	inF64       []float64
-	outF64      []float64
-	inF32       []float32
-	outF32      []float32
-	inBytes     []byte
-	inOffsets   []uint32
-	dstBytes    []byte
-	dstOffsets  []uint32
-	nulls       []bool
-	staged      []Cell
-	vecBufA     []float32
+	extensions       *ext.Manager
+	customFuncs      CustomFuncProvider
+	args             [8]ext.Arg
+	argsSlice        []ext.Arg
+	scratch          []byte
+	inI64            []int64
+	inI64B           []int64
+	outI64           []int64
+	inF64            []float64
+	outF64           []float64
+	inF32            []float32
+	outF32           []float32
+	inBytes          []byte
+	inOffsets        []uint32
+	dstBytes         []byte
+	dstOffsets       []uint32
+	nulls            []bool
+	staged           []Cell
+	vecBufA          []float32
 	vecCacheRaw      []byte
 	vecCacheF32      []float32
 	pgfts            *pgftsEvalScratch
@@ -129,7 +129,7 @@ func maybeExtOrCustomFuncName(name string) bool {
 		"jsonb_extract_path", "jsonb_extract_path_text", "jsonb_pretty", "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof",
 		"lastval", "left", "length", "ln", "log", "log10", "lower", "lpad", "ltrim",
 		"md5", "mod", "nextval", "now", "obj_description", "octet_length",
-		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence", "pg_table_is_visible",
+		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence", "pg_input_is_valid", "pg_table_is_visible",
 		"pi", "pow", "power",
 		"regexp_count", "regexp_like", "regexp_replace", "regexp_substr",
 		"repeat", "replace", "reverse", "right", "round", "rpad", "rtrim",

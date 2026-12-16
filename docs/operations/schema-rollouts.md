@@ -2,10 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Schema rollouts
 
-`vibedb-gateway schema-rollout` advances every replica of each changed RF3
-group from schema generation `N` to `N+1` using a sealed target catalog and
-prebuilt canonical SQL catalog bundles. It does not accept arbitrary SQL or
-backfill schemas (RF3 `CREATE UNIQUE INDEX` is rejected).
+Use `vibedb-gateway schema-rollout` when you already have a sealed target
+catalog and one SQL catalog bundle per replica. The command installs the
+next schema generation. For application DDL or an online index build,
+use the [SQL endpoint](../api/pgwire.md#cluster-schema-changes).
+
+Keep the plan and all bundles unchanged until every target has applied
+the new generation. Recovery uses the same operation ID and digests.
 
 ## Prerequisites and plan
 

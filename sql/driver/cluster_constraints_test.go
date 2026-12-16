@@ -68,9 +68,9 @@ func TestReplicatedSQLMutationValidatorEnforcesCheckConstraints(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := ReplicatedShardStoreIdentity{
-		UserTable:      "accounts",
+		UserTable:       "accounts",
 		UserPrimaryKeys: []string{"/id"},
-		UserLimits:     ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 64 << 10},
+		UserLimits:      ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 64 << 10},
 	}
 	tbl := &table{
 		primary: primary,
@@ -137,5 +137,90 @@ func TestClusterTableConstraintsGeneratedStoredColumns(t *testing.T) {
 	}
 	if !strings.Contains(string(updated), `"total":100`) {
 		t.Fatalf("recomputed generated doc = %s, want total=100", updated)
+	}
+}
+
+func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testing.T) {
+	ddl := `CREATE TABLE cluster_ts_items (
+		id TEXT PRIMARY KEY,
+		raw_ts TEXT NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		local_ts TIMESTAMP(3) NOT NULL DEFAULT '2024-05-01 14:30:00+02:00',
+		gen_ts TIMESTAMPTZ GENERATED ALWAYS AS (raw_ts) STORED
+	)`
+	c, err := CompileClusterTableConstraints(ddl)
+	if err != nil {
+		t.Fatalf("CompileClusterTableConstraints: %v", err)
+	}
+	if !c.HasDefaults() || !c.HasGenerated() || !c.HasTimestampColumns() {
+		t.Fatalf("flags = (def=%v gen=%v ts=%v), want all true", c.HasDefaults(), c.HasGenerated(), c.HasTimestampColumns())
+	}
+
+	// 1. ApplyDefaultsWithIdentity injects NOW(), coerces precision TIMESTAMP(3)
+	//    default by stripping offset, and coerces generated TIMESTAMPTZ by shifting to UTC.
+	doc, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"c1","raw_ts":"2024-06-01 16:00:00+02:00"}`), 64<<10, 0, nil)
+	if err != nil {
+		t.Fatalf("ApplyDefaultsWithIdentity: %v", err)
+	}
+	if !strings.Contains(string(doc), `"local_ts":"2024-05-01T14:30:00.000000Z"`) {
+		t.Fatalf("local_ts default not offset-stripped canonical: %s", doc)
+	}
+	if !strings.Contains(string(doc), `"gen_ts":"2024-06-01T14:00:00.000000Z"`) {
+		t.Fatalf("gen_ts not UTC-shifted canonical: %s", doc)
+	}
+	if !strings.Contains(string(doc), `"created_at":"`) {
+		t.Fatalf("created_at default missing: %s", doc)
+	}
+
+	// 2. Explicit non-canonical TIMESTAMPTZ value on defaulted column is still coerced.
+	doc2, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"c2","raw_ts":"2024-06-01 10:00:00+00","created_at":"2024-06-01 12:00:00+02:00","local_ts":"2024-06-01 12:00:00+02:00"}`), 64<<10, 0, nil)
+	if err != nil {
+		t.Fatalf("ApplyDefaultsWithIdentity explicit ts: %v", err)
+	}
+	if !strings.Contains(string(doc2), `"created_at":"2024-06-01T10:00:00.000000Z"`) {
+		t.Fatalf("explicit created_at not UTC-shifted: %s", doc2)
+	}
+	if !strings.Contains(string(doc2), `"local_ts":"2024-06-01T12:00:00.000000Z"`) {
+		t.Fatalf("explicit local_ts not offset-stripped: %s", doc2)
+	}
+
+	// 3. ApplyGenerated on UPDATE recomputes generated TIMESTAMPTZ and coerces explicit columns.
+	updated, err := c.ApplyGenerated([]byte(`{"id":"c1","raw_ts":"2024-07-01 09:00:00-03:00","created_at":"2024-06-01 10:00:00+00","local_ts":"2024-07-01 09:00:00-03:00","gen_ts":"2024-06-01T14:00:00.000000Z"}`), 64<<10)
+	if err != nil {
+		t.Fatalf("ApplyGenerated: %v", err)
+	}
+	if !strings.Contains(string(updated), `"gen_ts":"2024-07-01T12:00:00.000000Z"`) {
+		t.Fatalf("recomputed gen_ts not UTC-shifted: %s", updated)
+	}
+	if !strings.Contains(string(updated), `"local_ts":"2024-07-01T09:00:00.000000Z"`) {
+		t.Fatalf("updated local_ts not offset-stripped: %s", updated)
+	}
+
+	// 4. Unparseable timestamp values MUST error through both ApplyDefaultsWithIdentity and ApplyGenerated.
+	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad1","raw_ts":"2024-06-01 10:00:00+00","created_at":"garbage"}`), 64<<10, 0, nil); err == nil {
+		t.Fatalf("ApplyDefaultsWithIdentity accepted 'garbage' on TIMESTAMPTZ column")
+	}
+	if _, err := c.ApplyDefaultsWithIdentity([]byte(`{"id":"bad2","raw_ts":"infinity"}`), 64<<10, 0, nil); err == nil {
+		t.Fatalf("ApplyDefaultsWithIdentity accepted 'infinity' on generated TIMESTAMPTZ column")
+	}
+	if _, err := c.ApplyGenerated([]byte(`{"id":"bad3","raw_ts":"2024-06-01 10:00:00+00","created_at":12345,"local_ts":"2024-06-01 10:00:00"}`), 64<<10); err == nil {
+		t.Fatalf("ApplyGenerated accepted bare number 12345 on TIMESTAMPTZ column")
+	}
+
+	// 5. A timestamp-only table (no DEFAULT, no IDENTITY, no GENERATED) MUST still
+	//    report HasDefaults() == true so gateway INSERT paths coerce timestamps.
+	tsOnly, err := CompileClusterTableConstraints(`CREATE TABLE ts_only_cluster (id TEXT PRIMARY KEY, occurred_at TIMESTAMPTZ NOT NULL)`)
+	if err != nil {
+		t.Fatalf("CompileClusterTableConstraints(ts_only): %v", err)
+	}
+	if !tsOnly.HasDefaults() || !tsOnly.HasTimestampColumns() {
+		t.Fatalf("ts_only flags = (HasDefaults=%v, HasTimestampColumns=%v), want both true", tsOnly.HasDefaults(), tsOnly.HasTimestampColumns())
+	}
+	coercedOnly, err := tsOnly.ApplyDefaultsWithIdentity([]byte(`{"id":"o1","occurred_at":"2024-06-01 12:00:00+02:00"}`), 64<<10, 0, nil)
+	if err != nil {
+		t.Fatalf("ts_only ApplyDefaultsWithIdentity: %v", err)
+	}
+	if !strings.Contains(string(coercedOnly), `"occurred_at":"2024-06-01T10:00:00.000000Z"`) {
+		t.Fatalf("ts_only coerced doc = %s, want UTC canonical", coercedOnly)
 	}
 }

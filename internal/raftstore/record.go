@@ -265,7 +265,7 @@ func inspectRecordPrefix(prefix []byte, header headerState, options normalizedOp
 	return inspectRecordPrefixWithWorkspace(prefix, header, options, nil)
 }
 
-// inspectRecordPrefixWithWorkspace is the GenerationBuilder-only variant. Its
+// inspectRecordPrefixWithWorkspace supports sequential replay. Its
 // workspace owns mutable keyed HMAC state and therefore belongs to exactly one
 // sequential scanner.
 func inspectRecordPrefixWithWorkspace(

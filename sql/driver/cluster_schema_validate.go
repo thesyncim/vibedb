@@ -184,6 +184,8 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if index.Method != "" || index.Where != nil || len(index.Include) != 0 {
 			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only exact scalar indexes over all rows: no access method, WHERE, or INCLUDE")
 		}
+	case vibesql.KindCreatePropertyGraph, vibesql.KindDropPropertyGraph:
+		return vibesql.RefusePropertyGraphDDL(text, statement)
 	}
 	return nil
 }

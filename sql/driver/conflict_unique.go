@@ -281,40 +281,21 @@ func (c *conn) resolveUniqueConflictCandidatesLocked(
 			if tree.OnConflictDoNothing {
 				continue
 			}
-			finalDocument, matched, matErr := materializeConflictUpdateWithMeta(
-				statement, &c.exec, scratch, candidate.document, args,
-				limits.MaxDocumentBytes, t.meta, &c.seqSession,
+			var extractKey func([]byte) (string, error)
+			if t.meta == nil || !isSyntheticRowID(t.meta.PrimaryKey) {
+				extractKey = func(doc []byte) (string, error) {
+					return tableDocumentKey(t, doc, limits.MaxKeyBytes)
+				}
+			}
+			finalDocument, matched, matErr := c.resolveConflictUpdateDocument(
+				statement, tree.Table, existingKey, scratch, candidate.document,
+				args, t.schema, t.meta, limits, &c.insertTape, extractKey,
 			)
 			if matErr != nil {
 				return nil, matErr
 			}
 			if !matched {
 				continue
-			}
-			finalDocument, err = applyGeneratedColumns(finalDocument, t.meta, limits.MaxDocumentBytes, false)
-			if err != nil {
-				return nil, err
-			}
-			if err := validateDocument(
-				t.schema, finalDocument, limits.MaxDocumentBytes, &c.insertTape,
-			); err != nil {
-				return nil, err
-			}
-			if err := validateCheckConstraints(t.meta, finalDocument); err != nil {
-				return nil, err
-			}
-			if err := c.checkUpsertShardKeyImmutable(tree.Table, scratch, finalDocument); err != nil {
-				return nil, err
-			}
-			finalKey, err := tableDocumentKey(t, finalDocument, limits.MaxKeyBytes)
-			if err != nil {
-				return nil, err
-			}
-			if finalKey != existingKey {
-				return nil, fmt.Errorf(
-					"%w: conflict replacement key %q does not match existing key %q",
-					ErrUpdatePrimaryKey, finalKey, existingKey,
-				)
 			}
 			if len(existingKey) > limits.MaxBatchBytes-stagedBytes ||
 				len(finalDocument) > limits.MaxBatchBytes-stagedBytes-len(existingKey) {
@@ -346,7 +327,7 @@ func (c *conn) resolveUniqueConflictCandidatesLocked(
 				limits.MaxBatchBytes, tree.Table, durable.ErrBatchTooLarge,
 			)
 		}
-		seeds = append(seeds, seedDocument{key: candidate.key, document: candidate.document})
+		seeds = append(seeds, seedDocument{key: candidate.key, document: bytes.Clone(candidate.document)})
 		stagedBytes += len(candidate.key) + len(candidate.document)
 	}
 
@@ -533,8 +514,15 @@ func (s *stmt) captureUniqueInsertConflictImagesLocked(
 			})
 			continue
 		}
-		finalDoc, matched, matErr := materializeConflictUpdate(
-			statement, &c.exec, scratch, cand.document, args, limits.MaxDocumentBytes,
+		var extractKey func([]byte) (string, error)
+		if t.meta == nil || !isSyntheticRowID(t.meta.PrimaryKey) {
+			extractKey = func(doc []byte) (string, error) {
+				return tableDocumentKey(t, doc, limits.MaxKeyBytes)
+			}
+		}
+		finalDoc, matched, matErr := c.resolveConflictUpdateDocument(
+			statement, tree.Table, existingKey, scratch, cand.document,
+			args, t.schema, t.meta, limits, &c.insertTape, extractKey,
 		)
 		if matErr != nil {
 			return matErr
@@ -546,33 +534,6 @@ func (s *stmt) captureUniqueInsertConflictImagesLocked(
 				after:  beforeCopy,
 			})
 			continue
-		}
-		finalDoc, err = applyUpdateAssignmentDefaults(finalDoc, conflictUpdate.Assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
-		if err != nil {
-			return err
-		}
-		finalDoc, err = applyGeneratedColumns(finalDoc, t.meta, limits.MaxDocumentBytes, false)
-		if err != nil {
-			return err
-		}
-		if err := validateDocument(t.schema, finalDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
-			return err
-		}
-		if err := validateCheckConstraints(t.meta, finalDoc); err != nil {
-			return err
-		}
-		if err := c.checkUpsertShardKeyImmutable(tree.Table, scratch, finalDoc); err != nil {
-			return err
-		}
-		newKey, err := tableDocumentKey(t, finalDoc, limits.MaxKeyBytes)
-		if err != nil {
-			return err
-		}
-		if newKey != existingKey {
-			return fmt.Errorf(
-				"%w: replacement key %q does not match existing key %q",
-				ErrUpdatePrimaryKey, newKey, existingKey,
-			)
 		}
 		canonAfter, err := canonicalMutationCapturePostimage(finalDoc, limits.MaxDocumentBytes)
 		if err != nil {

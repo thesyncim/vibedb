@@ -245,6 +245,48 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 	}
 	r.cases[caseIndex] = program
 	r.nodes[root].skip = int32(len(r.nodes))
+	r.nodes[root].isJSON = domain == caseDomainJSON
+	hasInterval := false
+	hasTimestamp := sqlast.TimestampTypeNone
+	mergeTS := func(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeKind {
+		if a == sqlast.TimestampTypeWithTZ || b == sqlast.TimestampTypeWithTZ {
+			return sqlast.TimestampTypeWithTZ
+		}
+		if a != sqlast.TimestampTypeNone {
+			return a
+		}
+		return b
+	}
+	for i := int32(0); i < int32(len(expr.Whens)); i++ {
+		armRoot := r.caseArms[armStart+i].result.root
+		if armRoot >= 0 && int(armRoot) < len(r.nodes) {
+			if r.nodes[armRoot].isInterval {
+				hasInterval = true
+			}
+			if r.nodes[armRoot].isTimestamp {
+				k := r.nodes[armRoot].timestampKind
+				if k == sqlast.TimestampTypeNone {
+					k = sqlast.TimestampTypeWithTZ
+				}
+				hasTimestamp = mergeTS(hasTimestamp, k)
+			}
+		}
+	}
+	if program.fallback.root >= 0 && int(program.fallback.root) < len(r.nodes) {
+		if r.nodes[program.fallback.root].isInterval {
+			hasInterval = true
+		}
+		if r.nodes[program.fallback.root].isTimestamp {
+			k := r.nodes[program.fallback.root].timestampKind
+			if k == sqlast.TimestampTypeNone {
+				k = sqlast.TimestampTypeWithTZ
+			}
+			hasTimestamp = mergeTS(hasTimestamp, k)
+		}
+	}
+	r.nodes[root].isInterval = hasInterval
+	r.nodes[root].isTimestamp = hasTimestamp != sqlast.TimestampTypeNone
+	r.nodes[root].timestampKind = hasTimestamp
 	return root, nil
 }
 
@@ -1606,7 +1648,30 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	case statementScalarBinary:
 		switch node.op {
 		case sqlast.ScalarConcat:
+			if node.isJSON {
+				return caseDomainJSON
+			}
 			return caseDomainText
+		case sqlast.ScalarSubtract:
+			if node.isJSON {
+				return caseDomainJSON
+			}
+			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+			if (ld == caseDomainText && rd == caseDomainText) || node.isTimestamp || r.nodes[node.right].isInterval {
+				return caseDomainText
+			}
+			return caseDomainNumeric
+		case sqlast.ScalarAdd:
+			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+			if ld == caseDomainText || rd == caseDomainText || node.isTimestamp || node.isInterval {
+				return caseDomainText
+			}
+			return caseDomainNumeric
+		case sqlast.ScalarMultiply, sqlast.ScalarDivide:
+			if node.isInterval {
+				return caseDomainText
+			}
+			return caseDomainNumeric
 		case sqlast.ScalarTSMatch, sqlast.ScalarOverlaps:
 			return caseDomainBoolean
 		case sqlast.ScalarSubscript:

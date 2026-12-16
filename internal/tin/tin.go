@@ -17,6 +17,8 @@
 package tin
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -68,8 +70,15 @@ type Index struct {
 	// pointer-free so the Go GC does not scan the vocabulary. Spellings are
 	// never pruned on Remove: a removed term keeps its spelling but its posting
 	// list is gone, so expansions over it simply match nothing.
+	//
+	// A new term is appended to spellIdx; its last spellTail entries are the
+	// terms learned since the table was last ordered, in arrival order.
+	// orderVocabulary merges them in under the write lock, and every reader
+	// of spellIdx takes its lock through rlockVocab or rlockSorted, so
+	// readers only ever see the table fully ordered.
 	dict       map[uint64]spellSpan
 	spellIdx   []spellEntry
+	spellTail  int
 	spellArena []byte
 	// maxSpell bounds fuzzy DP scratch; it only grows with the vocabulary.
 	maxSpell int
@@ -198,17 +207,29 @@ func (sc *queryScratch) dropRefs() {
 }
 
 // rlockSorted acquires a shared read lock on ix, ensuring all posting lists
-// are sorted. In steady state (ix.sorted == true, including all sealed
-// indexes) this takes only RLock with zero exclusive-lock contention.
+// are sorted and the vocabulary is ordered. In steady state (ix.sorted ==
+// true and no newly learned terms, including all sealed indexes) this takes
+// only RLock with zero exclusive-lock contention.
 func (ix *Index) rlockSorted() {
 	ix.mu.RLock()
-	if ix.sorted {
-		return
-	}
-	for !ix.sorted {
+	for !ix.sorted || ix.spellTail != 0 {
 		ix.mu.RUnlock()
 		ix.mu.Lock()
 		ix.ensureSorted()
+		ix.mu.Unlock()
+		ix.mu.RLock()
+	}
+}
+
+// rlockVocab acquires a shared read lock on ix, ensuring the vocabulary is
+// ordered. Query parsing expands patterns over the vocabulary without
+// reading a posting list's order, so it does not pay for the posting sort.
+func (ix *Index) rlockVocab() {
+	ix.mu.RLock()
+	for ix.spellTail != 0 {
+		ix.mu.RUnlock()
+		ix.mu.Lock()
+		ix.orderVocabulary()
 		ix.mu.Unlock()
 		ix.mu.RLock()
 	}
@@ -652,20 +673,22 @@ func (ix *Index) compactDocTermsLocked() {
 	ix.deadDocTerms = 0
 }
 
-// ensureSorted orders every posting list by document. Adds append in
-// document-id order only by luck, so the first Match or Score after a batch
-// of Adds pays one amortized sort.
+// ensureSorted orders every posting list by document and the vocabulary by
+// spelling. Adds append in document-id order only by luck, so the first
+// Match or Score after a batch of Adds pays one amortized sort.
 func (ix *Index) ensureSorted() {
+	ix.orderVocabulary()
 	if ix.sorted {
 		return
 	}
+	var ordScratch []int
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		// Sealed lists are sorted by construction; mutators unseal.
 		if p.sealed != nil || len(p.ids) < 2 {
 			continue
 		}
-		sortPostings(p)
+		ordScratch = sortPostings(p, ordScratch)
 	}
 	ix.sorted = true
 }
@@ -701,42 +724,54 @@ func openBytesOf(p *postings) uint64 {
 	return 8*uint64(len(p.ids)) + 4*uint64(len(p.off)) + 4*uint64(len(p.pos))
 }
 
-// sortPostings orders one posting list by document. Adds usually arrive in
-// document order already, so insertion sort is effectively linear; the
-// general case stays quadratic but runs only on the amortized sort path,
-// never per query.
-func sortPostings(p *postings) {
+// sortPostings orders one posting list by ascending DocID. Already-sorted lists
+// return in O(n) with zero allocations; unsorted lists use O(n log n) sorting
+// with a caller-owned scratch buffer to avoid quadratic worst-case stalls on
+// multi-tier or out-of-order bulk ingestion.
+func sortPostings(p *postings, ordBuf []int) []int {
 	n := len(p.ids)
-	ord := make([]int, n)
-	for i := range ord {
-		ord[i] = i
+	if n <= 1 {
+		return ordBuf
 	}
+	sorted := true
 	for i := 1; i < n; i++ {
-		j := i
-		for j > 0 && p.ids[ord[j-1]] > p.ids[ord[j]] {
-			ord[j-1], ord[j] = ord[j], ord[j-1]
-			j--
+		if p.ids[i-1] > p.ids[i] {
+			sorted = false
+			break
 		}
 	}
-	if isIdentity(ord) {
-		return
+	if sorted {
+		return ordBuf
 	}
+	if cap(ordBuf) < n {
+		ordBuf = make([]int, n)
+	} else {
+		ordBuf = ordBuf[:n]
+	}
+	for i := range ordBuf {
+		ordBuf[i] = i
+	}
+	slices.SortFunc(ordBuf, func(a, b int) int {
+		if c := cmp.Compare(p.ids[a], p.ids[b]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
 	ids := make([]DocID, n)
-	widths := make([]uint32, n)
-	total := uint32(0)
-	for i, o := range ord {
+	total := uint64(0)
+	for i, o := range ordBuf {
 		ids[i] = p.ids[o]
-		widths[i] = p.off[o+1] - p.off[o]
-		total += widths[i]
+		total += uint64(p.off[o+1] - p.off[o])
 	}
 	pos := make([]uint32, 0, total)
 	off := make([]uint32, n+1)
-	for i, o := range ord {
+	for i, o := range ordBuf {
 		off[i] = uint32(len(pos))
 		pos = append(pos, p.pos[p.off[o]:p.off[o+1]]...)
 	}
 	off[n] = uint32(len(pos))
 	p.ids, p.pos, p.off = ids, pos, off
+	return ordBuf
 }
 
 // AppendLiveDocIDs appends all live document IDs in ix in ascending order to dst.
@@ -762,14 +797,4 @@ func (ix *Index) ForEachLiveDocID(fn func(DocID) bool) {
 			return
 		}
 	}
-}
-
-// isIdentity reports whether ord is the identity permutation.
-func isIdentity(ord []int) bool {
-	for i, o := range ord {
-		if o != i {
-			return false
-		}
-	}
-	return true
 }

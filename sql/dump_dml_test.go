@@ -60,6 +60,10 @@ func dumpAny(s *Statement) string {
 			b.WriteString(s.DropIndex.Table)
 		}
 		return b.String()
+	case KindCreatePropertyGraph:
+		return dumpCreatePropertyGraph(s.CreatePropertyGraph, true)
+	case KindDropPropertyGraph:
+		return dumpDropPropertyGraph(s.DropPropertyGraph, true)
 	}
 	return dumpStmt(s.Select)
 }

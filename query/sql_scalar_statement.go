@@ -79,28 +79,32 @@ const (
 )
 
 type statementScalarNode struct {
-	kind             statementScalarNodeKind
-	op               sqlast.ScalarOp
-	cast             sqlast.ScalarCastTarget
-	left             int32
-	right            int32
-	dependency       int32
-	caseIndex        int32
-	conditionalIndex int32
-	skip             int32
-	operand          sqlast.Operand
-	pos              int
-	bound            scalar
-	known            bool
-	representation   OutputRepresentation
-	funcName         string
-	funcArgs         []int32
+	kind              statementScalarNodeKind
+	op                sqlast.ScalarOp
+	cast              sqlast.ScalarCastTarget
+	left              int32
+	right             int32
+	dependency        int32
+	caseIndex         int32
+	conditionalIndex  int32
+	skip              int32
+	operand           sqlast.Operand
+	pos               int
+	bound             scalar
+	known             bool
+	representation    OutputRepresentation
+	funcName          string
+	funcArgs          []int32
 	compiledRegex     *compiledPGRegexp
 	boundRegex        *compiledPGRegexp
 	arrayParam        bool
 	boundArray        []scalar
 	boundArrayHasNull bool
 	boundArrayIsNull  bool
+	isJSON            bool
+	isInterval        bool
+	isTimestamp       bool
+	timestampKind     sqlast.TimestampTypeKind
 	subqueryIndex     int32
 }
 
@@ -770,13 +774,51 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 				r.hasExtOrCustom = true
 			}
 		}
+		isJSON := false
+		isInterval := false
+		var tsKind sqlast.TimestampTypeKind
+		switch expr.Op {
+		case sqlast.ScalarConcat:
+			isJSON = r.nodes[left].isJSON || r.nodes[right].isJSON
+		case sqlast.ScalarSubtract:
+			isJSON = r.nodes[left].isJSON
+			if r.nodes[left].isTimestamp && r.nodes[right].isInterval {
+				tsKind = r.nodes[left].timestampKind
+				if tsKind == sqlast.TimestampTypeNone {
+					tsKind = sqlast.TimestampTypeWithTZ
+				}
+			}
+		case sqlast.ScalarAdd:
+			if r.nodes[left].isTimestamp && r.nodes[right].isInterval {
+				tsKind = r.nodes[left].timestampKind
+				if tsKind == sqlast.TimestampTypeNone {
+					tsKind = sqlast.TimestampTypeWithTZ
+				}
+			} else if r.nodes[left].isInterval && r.nodes[right].isTimestamp {
+				tsKind = r.nodes[right].timestampKind
+				if tsKind == sqlast.TimestampTypeNone {
+					tsKind = sqlast.TimestampTypeWithTZ
+				}
+			}
+		case sqlast.ScalarMultiply:
+			isInterval = r.nodes[left].isInterval || r.nodes[right].isInterval
+		case sqlast.ScalarDivide:
+			isInterval = r.nodes[left].isInterval
+		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarBinary, op: expr.Op, left: left, right: right, pos: expr.Pos,
+			isJSON: isJSON, isInterval: isInterval, isTimestamp: tsKind != sqlast.TimestampTypeNone, timestampKind: tsKind,
 		})
 	case sqlast.ScalarCast:
 		if expr.Cast > sqlast.ScalarCastVector {
 			return 0, fmt.Errorf("query: invalid scalar CAST target %d", expr.Cast)
 		}
+		if expr.TypedConstant && expr.Cast == sqlast.ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandNumber {
+			// The parser already validated width and normalized the integer.
+			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarLiteral, cast: expr.Cast, operand: expr.Left.Value, pos: expr.Pos, representation: OutputSQLNumber})
+			break
+		}
+		castTSKind := expr.CastHint.TimestampTypeKind()
 		if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
 			return 0, err
 		} else if typed && ok {
@@ -787,6 +829,10 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			r.nodes = append(r.nodes, statementScalarNode{
 				kind: statementScalarLiteral, cast: expr.Cast,
 				operand: operand, pos: expr.Pos, representation: representation,
+				isJSON:        expr.Cast == sqlast.ScalarCastJSON,
+				isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
+				isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
+				timestampKind: castTSKind,
 			})
 			break
 		}
@@ -796,6 +842,10 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarCast, cast: expr.Cast, left: left, right: -1, pos: expr.Pos,
+			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
+			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
+			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
+			timestampKind: castTSKind,
 		})
 	case sqlast.ScalarCase:
 		return r.compileCase(s, expr)
@@ -819,10 +869,20 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if maybeExtOrCustomFuncName(expr.Value.Text) {
 			r.hasExtOrCustom = true
 		}
+		fnTSKind := timestampReturningFuncKind(expr.Value.Text)
+		if expr.Value.Text == "date_trunc" && len(argNodes) >= 2 && r.nodes[argNodes[1]].isTimestamp {
+			fnTSKind = r.nodes[argNodes[1]].timestampKind
+			if fnTSKind == sqlast.TimestampTypeNone {
+				fnTSKind = sqlast.TimestampTypeWithTZ
+			}
+		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
 			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
 			compiledRegex: compiledRegex,
+			isJSON:        isJSONReturningFunc(expr.Value.Text),
+			isTimestamp:   fnTSKind != sqlast.TimestampTypeNone,
+			timestampKind: fnTSKind,
 		})
 	case sqlast.ScalarPredicate:
 		return r.compileScalarPredicate(s, expr)
@@ -936,6 +996,11 @@ func foldTextBooleanConstant(expr *sqlast.ScalarExpr) (sqlast.Operand, bool, boo
 	if expr.Cast == sqlast.ScalarCastText {
 		switch operand.Kind {
 		case sqlast.OperandString:
+			if tsKind := expr.CastHint.TimestampTypeKind(); tsKind != sqlast.TimestampTypeNone {
+				if canonical, ok := sqlast.CanonicalizeTimestampForKind(operand.Text, tsKind); ok {
+					operand.Text = canonical
+				}
+			}
 			return operand, true, true, nil
 		case sqlast.OperandBool:
 			text := "false"
@@ -1314,7 +1379,12 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 		return TypeNumber
 	case statementScalarBinary:
 		if node.op == sqlast.ScalarConcat {
-			return TypeString
+			switch r.nodeDomain(root) {
+			case caseDomainText:
+				return TypeString
+			default:
+				return TypeAny
+			}
 		}
 		if node.op == sqlast.ScalarSubscript {
 			return TypeAny
@@ -1331,6 +1401,28 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 				return TypeNumber
 			}
 			return TypeAny
+		}
+		if node.op == sqlast.ScalarSubtract {
+			switch r.nodeDomain(root) {
+			case caseDomainNumeric:
+				return TypeNumber
+			case caseDomainText:
+				return TypeString
+			default:
+				return TypeAny
+			}
+		}
+		if node.op == sqlast.ScalarAdd {
+			if r.nodeDomain(root) == caseDomainText {
+				return TypeString
+			}
+			return TypeNumber
+		}
+		if node.op == sqlast.ScalarMultiply || node.op == sqlast.ScalarDivide {
+			if node.isInterval {
+				return TypeString
+			}
+			return TypeNumber
 		}
 		return TypeNumber
 	case statementScalarCast:
@@ -1366,9 +1458,19 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 
 func (r *statementScalar) appendSchema(dst []OutputColumn, names []string) []OutputColumn {
 	for i := range r.outputs {
+		root := r.outputs[i]
+		var tsKind sqlast.TimestampTypeKind
+		if root >= 0 && int(root) < len(r.nodes) && r.nodes[root].isTimestamp {
+			tsKind = r.nodes[root].timestampKind
+			if tsKind == sqlast.TimestampTypeNone {
+				tsKind = sqlast.TimestampTypeWithTZ
+			}
+		}
 		dst = append(dst, OutputColumn{
 			Header: names[i], Ordinal: uint32(i), Type: r.types[i],
-			Representation: r.nodeRepresentation(r.outputs[i]),
+			Representation: r.nodeRepresentation(root),
+			IsTimestamp:    tsKind != sqlast.TimestampTypeNone,
+			TimestampKind:  tsKind,
 		})
 	}
 	return dst
@@ -1386,7 +1488,12 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 		return OutputSQLNumber
 	case statementScalarBinary:
 		if node.op == sqlast.ScalarConcat {
-			return OutputSQLText
+			switch r.nodeDomain(root) {
+			case caseDomainText:
+				return OutputSQLText
+			default:
+				return OutputJSON
+			}
 		}
 		if node.op == sqlast.ScalarSubscript {
 			return OutputJSON
@@ -1403,6 +1510,28 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 				return OutputSQLNumber
 			}
 			return OutputJSON
+		}
+		if node.op == sqlast.ScalarSubtract {
+			switch r.nodeDomain(root) {
+			case caseDomainNumeric:
+				return OutputSQLNumber
+			case caseDomainText:
+				return OutputSQLText
+			default:
+				return OutputJSON
+			}
+		}
+		if node.op == sqlast.ScalarAdd {
+			if r.nodeDomain(root) == caseDomainText {
+				return OutputSQLText
+			}
+			return OutputSQLNumber
+		}
+		if node.op == sqlast.ScalarMultiply || node.op == sqlast.ScalarDivide {
+			if node.isInterval {
+				return OutputSQLText
+			}
+			return OutputSQLNumber
 		}
 		return OutputSQLNumber
 	case statementScalarCast:
@@ -1559,6 +1688,15 @@ func (r *statementScalar) evalNodes(
 					value = tsvVal
 					break
 				}
+				if left.value.kind == kindContainer || right.value.kind == kindContainer ||
+					r.nodes[node.left].isJSON || r.nodes[node.right].isJSON {
+					jbVal, jbErr := evalJSONBConcat(left, right, arena, intermediate, intermediateCharge)
+					if jbErr != nil {
+						return jbErr
+					}
+					value = jbVal
+					break
+				}
 				if left.value.kind != kindString || right.value.kind != kindString {
 					return &ScalarTypeError{Pos: node.pos, Operation: "concatenation", Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 				}
@@ -1573,11 +1711,49 @@ func (r *statementScalar) evalNodes(
 				value.value = scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}
 				break
 			}
+			if node.op == sqlast.ScalarSubtract && left.value.kind == kindContainer {
+				jbVal, jbErr := evalJSONBDelete(node.pos, left, right, arena, intermediate, intermediateCharge)
+				if jbErr != nil {
+					return jbErr
+				}
+				value = jbVal
+				break
+			}
 			if (node.op == sqlast.ScalarAdd || node.op == sqlast.ScalarSubtract) &&
 				left.value.kind == kindString && right.value.kind == kindString {
 				if out, ok := evalTimestampIntervalArith(arena, left.value.sval, right.value.sval, node.op == sqlast.ScalarSubtract); ok {
 					value.value = out
 					break
+				}
+			}
+			if node.op == sqlast.ScalarMultiply {
+				if left.value.kind == kindNumber && right.value.kind == kindString && r.nodes[node.right].isInterval {
+					if factor, ok := scalarNumberToFloat64(left.value); ok {
+						if out, scaled := evalIntervalScale(arena, right.value.sval, factor, false); scaled {
+							value.value = out
+							break
+						}
+					}
+				} else if left.value.kind == kindString && right.value.kind == kindNumber && r.nodes[node.left].isInterval {
+					if factor, ok := scalarNumberToFloat64(right.value); ok {
+						if out, scaled := evalIntervalScale(arena, left.value.sval, factor, false); scaled {
+							value.value = out
+							break
+						}
+					}
+				}
+			}
+			if node.op == sqlast.ScalarDivide && left.value.kind == kindString && right.value.kind == kindNumber && r.nodes[node.left].isInterval {
+				if factor, ok := scalarNumberToFloat64(right.value); ok {
+					if _, _, _, _, isInterval := parsePGInterval(left.value.sval); isInterval {
+						if factor == 0 {
+							return &ScalarDivisionByZeroError{Pos: node.pos}
+						}
+						if out, scaled := evalIntervalScale(arena, left.value.sval, factor, true); scaled {
+							value.value = out
+							break
+						}
+					}
 				}
 			}
 			if node.op == sqlast.ScalarModulo &&

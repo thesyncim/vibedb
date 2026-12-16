@@ -221,3 +221,53 @@ func TestQuiescenceAndPingFramesAllocateNothing(t *testing.T) {
 		t.Fatalf("ping encode+decode allocations = %v, want 0", got)
 	}
 }
+
+func TestHeartbeatReleaseAfterQueue(t *testing.T) {
+	group := testGroup(136)
+	sender, receiver, from, to := frameTestRegistries(t, 3, group)
+	identity := testPeerIdentity(receiver, sender.LocalNode())
+	pool := newHeartbeatPool()
+	request := quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to)
+	response := quiescenceTestHeartbeat(pb.MsgHeartbeatResp, from, to)
+	first := frameTestEncode(t, sender, group, request)
+	second := frameTestEncode(t, sender, group, response)
+	decode := func(frame []byte) Inbound {
+		in, err := receiver.decodeInbound(identity, frame, nil, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	a, b := decode(first), decode(second)
+	if a.Message == b.Message || a.Message.GetType() != pb.MsgHeartbeat || b.Message.GetType() != pb.MsgHeartbeatResp {
+		t.Fatal("outstanding messages share storage")
+	}
+	destination := a.Message.From
+	a.HeartbeatRelease()()
+	// RawNode can retain this pointer in an unsent reply across slot reuse.
+	other := pool.take(from + 64)
+	if other != a.heartbeat || *destination != from || *other.sender != from+64 {
+		t.Fatal("recycled sender changed reply destination")
+	}
+	other.put()
+	b.HeartbeatRelease()()
+	request.Context = []byte("ReadIndex")
+	read := decode(frameTestEncode(t, sender, group, request))
+	if read.HeartbeatRelease() != nil {
+		t.Fatal("ReadIndex context may escape Step")
+	}
+	if owned, err := receiver.DecodeInbound(identity, first); err != nil || owned.HeartbeatRelease() != nil {
+		t.Fatal("ordinary decoder must remain detached", err)
+	}
+	if got := testing.AllocsPerRun(1000, func() {
+		for _, frame := range [][]byte{first, second} {
+			in := decode(frame)
+			in.HeartbeatRelease()()
+		}
+	}); got != 0 {
+		t.Fatalf("warm heartbeat pair allocated %v", got)
+	}
+	if string(read.Message.Context) != "ReadIndex" {
+		t.Fatal("retained context changed")
+	}
+}

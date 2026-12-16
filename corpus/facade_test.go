@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -351,10 +352,19 @@ func TestPublicFacadeEndToEndHybridAndAtomicSwap(t *testing.T) {
 	if err != nil || len(hits1) != 5 || hits1[0].DocID != targetGen1 {
 		t.Fatalf("pinned gen-1 search = %+v (err=%v), want top hit %d", hits1, err, targetGen1)
 	}
-	// Graph() returns read-only graph.View (no Close method).
-	var gv graph.View = gen1Reader.Graph()
+	// Graph() returns a read-only graph.Analyzer (no Close method) that runs
+	// the graph algorithms without type assertions.
+	var gv graph.Analyzer = gen1Reader.Graph()
 	if id, ok := gv.LookupByHash(0x1000 + targetGen1); !ok || id != 0 {
 		t.Fatalf("gen-1 graph LookupByHash = (%d, %v), want (0, true)", id, ok)
+	}
+	var sps graph.ShortestPathScratch
+	if path, cost, ok := gv.ShortestPathInto(0, 1, graph.DirOut, graph.EdgeFilter{}, nil, &sps, nil); !ok || cost != 1 || !slices.Equal(path, []graph.NodeID{0, 1}) {
+		t.Fatalf("gen-1 graph ShortestPathInto(0->1) = (%v, %d, %v), want ([0 1], 1, true)", path, cost, ok)
+	}
+	var cs graph.ComponentScratch
+	if members, offsets := gv.WeaklyConnectedComponentsInto(graph.EdgeFilter{}, &cs, nil, nil); !slices.Equal(members, []graph.NodeID{0, 1}) || !slices.Equal(offsets, []uint32{0, 2}) {
+		t.Fatalf("gen-1 graph WeaklyConnectedComponentsInto = (%v, %v), want ([0 1], [0 2])", members, offsets)
 	}
 
 	// Verify explicit empty non-nil TextHits suppresses fallback to Query.Text.

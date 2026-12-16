@@ -489,6 +489,15 @@ func (lane *ExecutionLane) AdoptMarkedMessage(
 	return lane.set.AdoptMarkedMessage(key, message, marker)
 }
 
+func (lane *ExecutionLane) AdoptRecyclableHeartbeat(
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func(),
+) error {
+	if err := lane.accepts(key); err != nil {
+		return err
+	}
+	return lane.set.AdoptRecyclableHeartbeat(key, message, marker, release)
+}
+
 func (lane *ExecutionLane) AdoptAuthorityMessage(
 	key raftmember.GroupKey,
 	message *raftauthority.Message,
@@ -1320,6 +1329,12 @@ func (set *ExecutionLanes) AdoptMarkedMessage(
 	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
 ) error {
 	return set.withGroupQueued(key, func(host *Host) error { return host.AdoptMarkedMessage(key, message, marker) })
+}
+
+func (set *ExecutionLanes) AdoptRecyclableHeartbeat(
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func(),
+) error {
+	return set.withGroupQueued(key, func(host *Host) error { return host.AdoptRecyclableHeartbeat(key, message, marker, release) })
 }
 
 // BootIncarnation reports the boot incarnation every lane binds into its

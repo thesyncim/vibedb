@@ -3,6 +3,7 @@ package vgraph
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"math"
 
@@ -14,8 +15,23 @@ const (
 	// Magic identifies the sealed VGRAPH01 bidirectional graph binary format.
 	Magic = "VGRAPH01"
 
-	// FormatVersion is the binary format version for VGRAPH01.
+	// FormatVersion is the binary format version for base VGRAPH01 images
+	// (no per-edge-type fixed-width payload tables).
 	FormatVersion uint32 = 1
+
+	// FormatVersion2 is the backward-compatible VGRAPH01 v2 format version
+	// carrying per-EdgeType fixed-width opaque edge payload metadata and
+	// zero-duplicate canonical payload storage.
+	FormatVersion2 uint32 = 2
+
+	// HeaderFlagEdgePayloads indicates that FileHeader is followed at offset
+	// HeaderSize by a 512-byte PayloadHeader describing fixed-width edge
+	// payloads. Required in FormatVersion2 and forbidden in FormatVersion (v1).
+	HeaderFlagEdgePayloads uint32 = 1 << 0
+
+	// MaxEdgePayloadWidth is the maximum fixed payload width in bytes allowed
+	// for any EdgeType (0 disables payloads; 1..64 enables fixed-width payloads).
+	MaxEdgePayloadWidth uint8 = 64
 
 	// FileAlign is the 64 KB region and file-size alignment. It aligns cleanly
 	// with 4 KB, 16 KB (Apple Silicon), and 64 KB OS page granularities as well
@@ -30,8 +46,16 @@ const (
 	// HeaderSize is the exact serialized size of FileHeader in bytes.
 	HeaderSize uint64 = 768
 
-	// SectionCount is the fixed number of section descriptors in FileHeader.
+	// PayloadHeaderSize is the exact serialized size of PayloadHeader in bytes
+	// stored at [HeaderSize, HeaderSize+PayloadHeaderSize) in FormatVersion2.
+	PayloadHeaderSize uint64 = 512
+
+	// SectionCount is the fixed number of base section descriptors in FileHeader.
 	SectionCount = 18
+
+	// PayloadSectionCount is the fixed number of edge-payload section
+	// descriptors in PayloadHeader for FormatVersion2 images.
+	PayloadSectionCount = 5
 
 	// InvalidNodeID is the sentinel node ordinal denoting absence (e.g. root parent).
 	InvalidNodeID uint32 = math.MaxUint32
@@ -80,6 +104,94 @@ const (
 	SecColdOffsets  = 16
 	SecColdBlob     = 17
 )
+
+// Fixed section indices inside PayloadHeader.Sections for FormatVersion2.
+// All non-empty payload sections reside in the 64 KB-aligned sequential/CSR
+// region immediately after the base CSR sections.
+const (
+	PayloadSecOutRank = 0
+	PayloadSecInRank  = 1
+	PayloadSecOffsets = 2
+	PayloadSecInMap   = 3
+	PayloadSecBlob    = 4
+)
+
+// EdgeTypeMask is a 256-bit bitmask over all possible uint8 edge types [0, 255].
+// The zero value (and EdgeTypeMaskOf() with no arguments) matches ZERO edge
+// types (fail-closed); use AllEdgeTypesMask() to match every edge type, or
+// EdgeTypeMaskOf / With to select specific types without heap allocations.
+type EdgeTypeMask [4]uint64
+
+// AllEdgeTypesMask returns an EdgeTypeMask with all 256 edge-type bits set.
+func AllEdgeTypesMask() EdgeTypeMask {
+	return EdgeTypeMask{math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64}
+}
+
+// EdgeTypeMaskOf builds an EdgeTypeMask selecting the provided edge types.
+// Calling EdgeTypeMaskOf() with no arguments returns the empty (match-none) mask.
+func EdgeTypeMaskOf(types ...uint8) EdgeTypeMask {
+	var m EdgeTypeMask
+	for _, t := range types {
+		m[t>>6] |= uint64(1) << (t & 63)
+	}
+	return m
+}
+
+// IsZero reports whether m has no edge-type bits set (matches zero edge types).
+func (m EdgeTypeMask) IsZero() bool {
+	return (m[0] | m[1] | m[2] | m[3]) == 0
+}
+
+// IsAll reports whether all 256 edge-type bits are set in m.
+func (m EdgeTypeMask) IsAll() bool {
+	return (m[0] & m[1] & m[2] & m[3]) == math.MaxUint64
+}
+
+// With returns a copy of m with edge type t enabled.
+func (m EdgeTypeMask) With(t uint8) EdgeTypeMask {
+	m[t>>6] |= uint64(1) << (t & 63)
+	return m
+}
+
+// Without returns a copy of m with edge type t cleared.
+func (m EdgeTypeMask) Without(t uint8) EdgeTypeMask {
+	m[t>>6] &^= uint64(1) << (t & 63)
+	return m
+}
+
+// Has reports whether bit t is set in m.
+func (m EdgeTypeMask) Has(t uint8) bool {
+	return (m[t>>6] & (uint64(1) << (t & 63))) != 0
+}
+
+// Matches reports whether edge type t passes m (equivalent to Has(t); empty
+// masks fail closed and match no edge types).
+func (m EdgeTypeMask) Matches(t uint8) bool {
+	return m.Has(t)
+}
+
+// PayloadRankBlock is the exact 16-byte rank directory entry covering 64
+// consecutive CSR edge ordinals [block*64, block*64+64).
+// Bit (i & 63) of Mask is 1 iff CSR edge i belongs to an EdgeType with
+// PayloadWidth > 0, and Base stores the exact popcount of all payload-bearing
+// edges strictly before block*64, enabling O(1) rank lookup via POPCNT.
+type PayloadRankBlock struct {
+	Mask uint64
+	Base uint64
+}
+
+// PayloadHeader is the exact 512-byte FormatVersion2 extension header located
+// at file offset HeaderSize (768). Every uint64 field sits on an 8-byte
+// boundary so its binary layout is identical across 32-bit and 64-bit targets.
+type PayloadHeader struct {
+	PayloadEdgeCount    uint64
+	Flags               uint32
+	Reserved0           uint32
+	Widths              [256]uint8
+	Sections            [PayloadSectionCount]SectionDesc
+	Reserved1           [76]byte
+	PayloadHeaderCRC32C uint32
+}
 
 // Direction selects adjacency traversal orientation.
 type Direction uint8
@@ -323,13 +435,153 @@ func alignUp(n, align uint64) uint64 {
 	return n + (align - rem)
 }
 
-// Header offsets for BaseContentSHA256 and HeaderCRC32C used during canonical
-// header serialization and SHA-256 verification.
+func alignUpChecked(n, align uint64) (uint64, bool) {
+	if align <= 1 {
+		return n, true
+	}
+	rem := n % align
+	if rem == 0 {
+		return n, true
+	}
+	return addUint64(n, align-rem)
+}
+
+func mulUint64(a, b uint64) (uint64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxUint64/b {
+		return 0, false
+	}
+	return a * b, true
+}
+
+func addUint64(a, b uint64) (uint64, bool) {
+	if a > math.MaxUint64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func rankBlockCount(edgeCount uint64) uint64 {
+	if edgeCount == 0 {
+		return 0
+	}
+	return ((edgeCount - 1) >> 6) + 1
+}
+
+// checkPayloadLayoutLimits validates payload counts and total section byte
+// footprints against structural invariants and architecture addressable limits
+// (such as math.MaxInt32 on 32-bit 386 targets).
+func checkPayloadLayoutLimits(edgeCount, payloadEdgeCount, payloadBlobLen, maxBytes uint64) error {
+	if payloadEdgeCount > edgeCount {
+		return fmt.Errorf("%w: payload_edge_count=%d exceeds edge_count=%d", ErrCorrupt, payloadEdgeCount, edgeCount)
+	}
+	if payloadEdgeCount == 0 {
+		if payloadBlobLen != 0 {
+			return fmt.Errorf("%w: payload_blob_len=%d with zero payload edges", ErrCorrupt, payloadBlobLen)
+		}
+		return nil
+	}
+	if payloadEdgeCount > uint64(math.MaxUint32) {
+		return fmt.Errorf("%w: payload_edge_count=%d exceeds uint32 index capacity", ErrTooLarge, payloadEdgeCount)
+	}
+	if payloadBlobLen < payloadEdgeCount {
+		return fmt.Errorf("%w: payload_blob_len=%d < payload_edge_count=%d", ErrCorrupt, payloadBlobLen, payloadEdgeCount)
+	}
+	maxBlob, ok := mulUint64(payloadEdgeCount, uint64(MaxEdgePayloadWidth))
+	if !ok || payloadBlobLen > maxBlob {
+		return fmt.Errorf("%w: payload_blob_len=%d exceeds max possible %d", ErrCorrupt, payloadBlobLen, maxBlob)
+	}
+
+	rankBlocks := rankBlockCount(edgeCount)
+	if rankBlocks > maxBytes || payloadEdgeCount >= maxBytes {
+		return ErrTooLarge
+	}
+	rankBytes, ok := mulUint64(rankBlocks, 16)
+	if !ok || rankBytes > maxBytes {
+		return ErrTooLarge
+	}
+	offBytes, ok := mulUint64(payloadEdgeCount+1, 8)
+	if !ok || offBytes > maxBytes {
+		return ErrTooLarge
+	}
+	mapBytes, ok := mulUint64(payloadEdgeCount, 4)
+	if !ok || mapBytes > maxBytes {
+		return ErrTooLarge
+	}
+	if payloadBlobLen > maxBytes {
+		return ErrTooLarge
+	}
+	total, ok := addUint64(rankBytes, rankBytes)
+	if !ok || total > maxBytes {
+		return ErrTooLarge
+	}
+	if total, ok = addUint64(total, offBytes); !ok || total > maxBytes {
+		return ErrTooLarge
+	}
+	if total, ok = addUint64(total, mapBytes); !ok || total > maxBytes {
+		return ErrTooLarge
+	}
+	if total, ok = addUint64(total, payloadBlobLen); !ok || total > maxBytes {
+		return ErrTooLarge
+	}
+	return nil
+}
+
+// Header offsets for BaseContentSHA256, HeaderCRC32C, and PayloadHeaderCRC32C
+// used during canonical serialization and SHA-256 verification.
 const (
-	headerBaseSHAOff = 144
-	headerBaseSHAEnd = 176
-	headerCRC32COff  = 764
+	headerBaseSHAOff       = 144
+	headerBaseSHAEnd       = 176
+	headerCRC32COff        = 764
+	payloadHeaderCRC32COff = 508
 )
+
+// encodePayloadHeader serializes ph into dst (len >= PayloadHeaderSize) in
+// deterministic little-endian byte order.
+func encodePayloadHeader(dst []byte, ph *PayloadHeader) {
+	binary.LittleEndian.PutUint64(dst[0:8], ph.PayloadEdgeCount)
+	binary.LittleEndian.PutUint32(dst[8:12], ph.Flags)
+	binary.LittleEndian.PutUint32(dst[12:16], ph.Reserved0)
+	copy(dst[16:272], ph.Widths[:])
+	off := 272
+	for i := range PayloadSectionCount {
+		s := ph.Sections[i]
+		binary.LittleEndian.PutUint64(dst[off:off+8], s.Offset)
+		binary.LittleEndian.PutUint64(dst[off+8:off+16], s.Length)
+		binary.LittleEndian.PutUint64(dst[off+16:off+24], s.XXH64)
+		binary.LittleEndian.PutUint32(dst[off+24:off+28], s.CRC32C)
+		binary.LittleEndian.PutUint32(dst[off+28:off+32], s.Flags)
+		off += 32
+	}
+	copy(dst[432:508], ph.Reserved1[:])
+	binary.LittleEndian.PutUint32(dst[508:512], ph.PayloadHeaderCRC32C)
+}
+
+// decodePayloadHeader deserializes a FormatVersion2 PayloadHeader from src
+// (len >= PayloadHeaderSize).
+func decodePayloadHeader(src []byte) PayloadHeader {
+	var ph PayloadHeader
+	ph.PayloadEdgeCount = binary.LittleEndian.Uint64(src[0:8])
+	ph.Flags = binary.LittleEndian.Uint32(src[8:12])
+	ph.Reserved0 = binary.LittleEndian.Uint32(src[12:16])
+	copy(ph.Widths[:], src[16:272])
+	off := 272
+	for i := range PayloadSectionCount {
+		ph.Sections[i] = SectionDesc{
+			Offset: binary.LittleEndian.Uint64(src[off : off+8]),
+			Length: binary.LittleEndian.Uint64(src[off+8 : off+16]),
+			XXH64:  binary.LittleEndian.Uint64(src[off+16 : off+24]),
+			CRC32C: binary.LittleEndian.Uint32(src[off+24 : off+28]),
+			Flags:  binary.LittleEndian.Uint32(src[off+28 : off+32]),
+		}
+		off += 32
+	}
+	copy(ph.Reserved1[:], src[432:508])
+	ph.PayloadHeaderCRC32C = binary.LittleEndian.Uint32(src[508:512])
+	return ph
+}
 
 // encodeHeader serializes h into dst (which must have length >= HeaderSize) in
 // deterministic little-endian byte order.

@@ -2,9 +2,12 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-The `query` package executes compiled typed queries and read-only SQL `SELECT`
-statements over JSON document sources, returning column-oriented results. Use
-the [SQL driver](sql.md) for DDL, DML, and transactions.
+Use a builder for a reusable Go query or prepare a SQL `SELECT` against
+a document source. For writes and DDL use the [SQL driver](sql.md).
+
+Keep the source alive until you finish reading. A one-off result belongs
+to the caller. A reused workspace can invalidate the previous result on
+the next call, even if that call fails.
 
 ## Entry points
 
@@ -19,8 +22,14 @@ the [SQL driver](sql.md) for DDL, DML, and transactions.
 
 ```go
 var docs store.Segment
-_, _ = docs.Append([]byte(`{"team":"red","active":true,"score":4}`))
-_, _ = docs.Append([]byte(`{"team":"red","active":true,"score":7}`))
+for _, row := range []string{
+	`{"team":"red","active":true,"score":4}`,
+	`{"team":"red","active":true,"score":7}`,
+} {
+	if _, err := docs.Append([]byte(row)); err != nil {
+		return err
+	}
+}
 
 q := query.Select(query.Path("team"), query.Sum("score")).
 	Where(query.Cmp("active", query.Eq, true)).
@@ -29,6 +38,9 @@ q := query.Select(query.Path("team"), query.Sum("score")).
 	Limit(10)
 
 res, err := q.Run(query.FromSegment(&docs))
+if err != nil {
+	return err
+}
 defer res.Release()
 // Row 0: "red", 11
 ```
@@ -53,13 +65,19 @@ joins, subqueries, CTEs, set ops, windows, scalar expressions):
 stmt, err := query.PrepareStatement(`
 	SELECT team, SUM(score) AS total FROM events
 	WHERE active = ? GROUP BY team ORDER BY total DESC LIMIT 10`)
+if err != nil {
+	return err
+}
 defer stmt.Release()
 
 res, cur, err := stmt.Run(query.FromDatabase(catalog.Snapshot(), "events"), []any{true})
+if err != nil {
+	return err
+}
 defer res.Release()
 for cur.Next() {
 	team, _ := cur.Cell(0).Text()
-	fmt.Println(team, cur.Cell(1).JSON())
+	fmt.Println(team, string(cur.Cell(1).JSON()))
 }
 ```
 
@@ -89,8 +107,8 @@ queries, pass a coherent catalog cut (`FromDatabase` or `FromFileDatabase`).
 - Comparisons operate within one JSON type; numbers compare by exact decimal
   value (`1 == 1.0 == 1e0`).
 - `ORDER BY` / `GROUP BY` total type order: `null < bool < number < string < container`.
-- `Match(path, tinql)` requires a tin index and is refused on overlays with
-  staged writes, segments, and validated raw sources.
+- `Match(path, tinql)` requires a tin index. Bare segments and validated
+  raw sources have no index catalog.
 
 ## Resource controls
 

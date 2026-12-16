@@ -2,9 +2,12 @@
 
 [Documentation](../README.md) / [Operations](README.md) · [Design](../design/README.md)
 
-Operator quick-reference for RF3 ownership, quorum, retries, and failure
-handling. See the [design guide](../design/README.md#distributed-rf3-design)
-for full protocol details.
+Trace a failed write from the frontend to the group that owns the key.
+A healthy SQL connection only establishes that the frontend answered.
+Check the catalog route, group leader and quorum before attempting recovery.
+
+For a timeout, use the [uncertain write procedure](troubleshooting.md#resolve-an-uncertain-write).
+For a stopped replica, use [node recovery](node-failure.md).
 
 ## Ownership chain
 
@@ -18,13 +21,10 @@ flowchart LR
     R --> M[(Replicated state)]
 ```
 
-- **Never equate static and RF3:** Static `vibedb-shard serve` endpoints lack
-  RF3 request identity, recovery, and quorum guarantees.
-- **Physical node ≠ consensus domain:** One `serve-node` process shares a node
-  log and execution lanes across many independent RF3 Raft groups.
-- **Hard invariants:** Never reuse or copy identities across nodes; never
-  hand-edit catalogs, route seeds, or journals; membership changes only via
-  catalog-committed grants; every process runs one exact build.
+One `serve-node` process hosts many independent Raft groups. Static
+`vibedb-shard serve` endpoints lack the RF3 quorum and retry protocol.
+Keep each node’s identity, catalog and journals intact. Membership changes
+require a grant committed through the catalog.
 
 ## RF3 quorum and replica replacement
 
@@ -66,14 +66,16 @@ closed.
 | Torn-slot WAL quarantine | Keep non-serving; replace replica |
 | Route-seed durability failure | Quiesce and restart frontend |
 
-## Current gaps
+## Before a change
 
-- Request-ledger ranges do not split online; globally indexed splits lack
-  end-to-end process qualification; local `UNIQUE` indexes are unsupported on
-  replicated relations.
-- Coordinated multi-group writes prepare participants sequentially.
-- Mixed-build rolling upgrades and external CA lifecycle are out of scope.
-  See the generated [distributed feature ledger](../distributed-feature-state.md).
+- Request-ledger ranges do not split online. Watch [ledger capacity](capacity-planning.md#request-ledger-budget)
+  when increasing write concurrency.
+- Check [split coverage](hot-shard-splits.md) for the indexes on your table.
+- Review the [version window](upgrades.md) and certificate rotation procedure
+  before replacing a process. The operator owns the external CA lifecycle.
+
+The [distributed ledger](../distributed-feature-state.md) lists the evidence
+for each workflow.
 
 ## Source map
 

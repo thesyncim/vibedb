@@ -65,4 +65,9 @@ var (
 
 	// ErrScratchTooSmall indicates a fixed-capacity scratch buffer cannot hold the requested workload.
 	ErrScratchTooSmall = errors.New("vgraph: scratch capacity too small")
+
+	// ErrInvalidPayloadWidth indicates an edge payload width exceeding MaxEdgePayloadWidth,
+	// a payload slice whose length disagrees with its EdgeType's configured width, or an
+	// attempt to change a fixed width after incompatible edges already exist.
+	ErrInvalidPayloadWidth = errors.New("vgraph: invalid edge payload width")
 )

@@ -94,6 +94,12 @@ const (
 	KindComment
 	// KindAlterOwner is ALTER FUNCTION|VIEW|MATERIALIZED VIEW ... OWNER TO <role>.
 	KindAlterOwner
+	// KindCreatePropertyGraph is CREATE PROPERTY GRAPH, carried in
+	// [Statement.CreatePropertyGraph].
+	KindCreatePropertyGraph
+	// KindDropPropertyGraph is DROP PROPERTY GRAPH, carried in
+	// [Statement.DropPropertyGraph].
+	KindDropPropertyGraph
 )
 
 // String answers the statement's leading keyword.
@@ -167,6 +173,10 @@ func (k Kind) String() string {
 		return "COMMENT"
 	case KindAlterOwner:
 		return "ALTER"
+	case KindCreatePropertyGraph:
+		return "CREATE PROPERTY GRAPH"
+	case KindDropPropertyGraph:
+		return "DROP PROPERTY GRAPH"
 	}
 	return "SELECT"
 }
@@ -193,23 +203,23 @@ type Statement struct {
 	// Explain marks a SELECT whose caller requested plan output instead of the
 	// target rows. Analyze additionally asks the driver to execute that target
 	// and attach measured runtime work to the plan.
-	Explain             bool
-	Analyze             bool
-	Select              *SelectStmt
-	Insert              *InsertStmt
-	Update              *UpdateStmt
-	Delete              *DeleteStmt
-	CreateTable         *CreateTableStmt
-	CreateIndex         *CreateIndexStmt
-	AlterTable          *AlterTableStmt
-	DropTable           *DropTableStmt
-	Truncate            *TruncateStmt
-	DropIndex           *DropIndexStmt
-	CreateView          *CreateViewStmt
-	DropView            *DropViewStmt
-	Savepoint           *SavepointStmt
-	ReleaseSavepoint    *SavepointStmt
-	RollbackToSavepoint *SavepointStmt
+	Explain                 bool
+	Analyze                 bool
+	Select                  *SelectStmt
+	Insert                  *InsertStmt
+	Update                  *UpdateStmt
+	Delete                  *DeleteStmt
+	CreateTable             *CreateTableStmt
+	CreateIndex             *CreateIndexStmt
+	AlterTable              *AlterTableStmt
+	DropTable               *DropTableStmt
+	Truncate                *TruncateStmt
+	DropIndex               *DropIndexStmt
+	CreateView              *CreateViewStmt
+	DropView                *DropViewStmt
+	Savepoint               *SavepointStmt
+	ReleaseSavepoint        *SavepointStmt
+	RollbackToSavepoint     *SavepointStmt
 	CreateSequence          *CreateSequenceStmt
 	AlterSequence           *AlterSequenceStmt
 	DropSequence            *DropSequenceStmt
@@ -230,6 +240,8 @@ type Statement struct {
 	SetConfig               *SetConfigStmt
 	Comment                 *CommentStmt
 	AlterOwner              *AlterOwnerStmt
+	CreatePropertyGraph     *CreatePropertyGraphStmt
+	DropPropertyGraph       *DropPropertyGraphStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -273,6 +285,10 @@ func (s *Statement) Table() string {
 		return s.RefreshMaterializedView.Name
 	case KindAnalyze:
 		return s.AnalyzeStmt.Table
+	case KindCreatePropertyGraph:
+		return s.CreatePropertyGraph.Name
+	case KindDropPropertyGraph:
+		return s.DropPropertyGraph.Name
 	}
 	if s.Select == nil || len(s.Select.From) == 0 {
 		return ""
@@ -299,7 +315,8 @@ func (s *Statement) Params() int {
 		KindSetRole, KindResetRole,
 		KindCreateExtension, KindDropExtension,
 		KindCreateFunction, KindDropFunction, KindSetConfig,
-		KindComment, KindAlterOwner:
+		KindComment, KindAlterOwner,
+		KindCreatePropertyGraph, KindDropPropertyGraph:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
 		// statement is prepared, so there is nothing left for a bind to supply.

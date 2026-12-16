@@ -2,10 +2,15 @@
 
 [Documentation](../README.md) / [Design](README.md) / Backup and restore
 
-An RF3 backup is a certified **vector** of independent per-group Raft cuts.
-Restore materializes that vector into a fresh cluster with brand-new
-identities, closed to serving until explicitly activated. For commands, see
-[RF3 backup and restore](../operations/backup-restore.md).
+A certificate ties every exported group to the catalog that owned it.
+Restore verifies that evidence before a fresh cluster can serve requests.
+A certificate alone says nothing about whether all groups used one time.
+
+The default protocol below collects independent cuts. With `--consistent`,
+the [coordinator](../../internal/gatewayruntime/backup_operator.go) requests
+one hybrid logical timestamp and the repository verifies a companion
+certificate. Each shard can [refuse the requested time](as-of-reads.md#backup-at-a-timestamp).
+See the [operator procedure](../operations/backup-restore.md).
 
 ## Backup: certificate-last cut vector
 
@@ -72,12 +77,11 @@ staging root is a separate repository.
 
 ## Limitations
 
-- Per-group cuts only (no cluster-wide MVCC snapshot, RPO, or RTO). A
-  certified backup is not yet transaction-consistent across groups: a fused
-  multi-group transaction can be released in one group's cut and only staged,
-  or absent, in another's, and restore drops staged transaction state. When the
-  torn pair is a base row and its global-index entry, the restore global-index
-  audit refuses activation; other torn transactions restore silently.
+- Default backups can capture a committed update on one group while another
+  group still holds its prepare. Restore discards staged state. A mismatch
+  between a row and its global index blocks activation. Other partial
+  transactions can pass that check.
+
 - Restore does not fence the source cluster; the restored cluster is a fork
   in a separate trust domain.
 - Cross-build restore is refused; schema migration during restore is

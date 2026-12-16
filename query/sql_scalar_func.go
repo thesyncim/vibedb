@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -29,7 +30,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 		"array_length", "cardinality", "regexp_count",
 		"nextval", "currval", "setval", "lastval":
 		return TypeNumber
-	case "starts_with", "regexp_like", "pg_table_is_visible":
+	case "starts_with", "regexp_like", "pg_table_is_visible", "pg_input_is_valid":
 		return TypeBool
 	case "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
 		"to_json", "to_jsonb", "json_extract_path", "jsonb_extract_path",
@@ -149,7 +150,7 @@ func (r *statementScalar) evalFunc(
 		return arenaStringValue(arena, start), nil
 	case "now", "current_timestamp", "clock_timestamp", "statement_timestamp":
 		start := len(*arena)
-		*arena = time.Now().UTC().AppendFormat(*arena, time.RFC3339Nano)
+		*arena = appendCanonicalTimestampUTC(*arena, time.Now())
 		return arenaStringValue(arena, start), nil
 	case "current_date":
 		start := len(*arena)
@@ -514,9 +515,13 @@ func (r *statementScalar) evalFunc(
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
 
-	// Strict functions: any NULL argument yields NULL.
-	for _, idx := range argIdx {
+	// Array conversions accept a NULL marker, and a NULL split delimiter
+	// selects character splitting. Other arguments are strict.
+	for i, idx := range argIdx {
 		if r.values[idx].isNull() {
+			if (name == "string_to_array" && i > 0) || (name == "array_to_string" && i == 2) {
+				continue
+			}
 			return nullScalarValue(), nil
 		}
 	}
@@ -977,6 +982,23 @@ func (r *statementScalar) evalFunc(
 		start := len(*arena)
 		*arena = utf8.AppendRune(*arena, ch)
 		return arenaStringValue(arena, start), nil
+	case "pg_input_is_valid":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_input_is_valid requires 2 arguments", ErrScalarType)
+		}
+		text, err := requireStringArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		target, err := requireStringArg(name, r.values[argIdx[1]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		valid, err := pgInputIsValid(text, target, cancel)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindBool, bval: valid}}, nil
 	case "starts_with":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: starts_with requires 2 arguments", ErrScalarType)
@@ -1224,7 +1246,7 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
-		*arena = tm.AppendFormat(*arena, time.RFC3339Nano)
+		*arena = appendCanonicalTimestampUTC(*arena, tm)
 		return arenaStringValue(arena, start), nil
 	case "date_trunc":
 		if argc != 2 {
@@ -1261,7 +1283,7 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
 		}
 		start := len(*arena)
-		*arena = trunc.AppendFormat(*arena, time.RFC3339)
+		*arena = appendCanonicalTimestampUTC(*arena, trunc)
 		return arenaStringValue(arena, start), nil
 	case "extract":
 		if argc != 2 {
@@ -1304,7 +1326,7 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: unsupported extract field %q", ErrScalarInvalidText, field)
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, out)}, nil
-	case "json_array_length", "jsonb_array_length", "cardinality":
+	case "json_array_length", "jsonb_array_length":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
@@ -1317,27 +1339,37 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %s expects a JSON array", ErrScalarType, name)
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
-	case "array_length":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: array_length requires 2 arguments", ErrScalarType)
+	case "array_length", "cardinality":
+		var shape sqlArrayShape
+		var dim int
+		if name == "array_length" {
+			if argc != 2 {
+				return statementScalarValue{}, fmt.Errorf("%w: array_length requires 2 arguments", ErrScalarType)
+			}
+			d, err := requireNumberArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			dim = int(d)
+			if dim < 1 || dim > len(shape.lengths) {
+				return nullScalarValue(), nil
+			}
+		} else if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: cardinality requires 1 argument", ErrScalarType)
 		}
-		dim, err := requireNumberArg(name, r.values[argIdx[1]])
+		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array workspace")
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		if int(dim) != 1 {
-			return nullScalarValue(), nil
+		if err := shape.walk(raw, 0, cancel, nil); err != nil {
+			return statementScalarValue{}, err
 		}
-		raw := scalarJSONBytes(r.values[argIdx[0]], arena)
-		var count int64
-		if err := vibejson.EachArray(raw, func(_ int, _ vibejson.RawValue) error {
-			count++
-			return nil
-		}); err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: array_length expects a JSON array", ErrScalarType)
-		}
-		if count == 0 {
-			return nullScalarValue(), nil
+		count := shape.cardinality
+		if dim != 0 {
+			if count == 0 || dim > shape.rank {
+				return nullScalarValue(), nil
+			}
+			count = shape.lengths[dim-1]
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
 	case "array_to_string":
@@ -1348,7 +1380,7 @@ func (r *statementScalar) evalFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		hasNullStr := argc == 3
+		hasNullStr := argc == 3 && !r.values[argIdx[2]].isNull()
 		nullStr := ""
 		if hasNullStr {
 			nullStr, err = requireStringArg(name, r.values[argIdx[2]])
@@ -1362,12 +1394,8 @@ func (r *statementScalar) evalFunc(
 		}
 		start := len(*arena)
 		wrote := false
-		var opErr error
-		if err := vibejson.EachArray(raw, func(i int, elem vibejson.RawValue) error {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
-				opErr = err
-				return err
-			}
+		var shape sqlArrayShape
+		if err := shape.walk(raw, 0, cancel, func(elem vibejson.RawValue) error {
 			if elem.IsNull() {
 				if !hasNullStr {
 					return nil
@@ -1377,7 +1405,6 @@ func (r *statementScalar) evalFunc(
 					add = saturatedBytes(add, int64(len(delim)))
 				}
 				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
-					opErr = err
 					return err
 				}
 				if wrote {
@@ -1393,7 +1420,6 @@ func (r *statementScalar) evalFunc(
 				add = saturatedBytes(add, int64(len(delim)))
 			}
 			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
-				opErr = err
 				return err
 			}
 			if wrote {
@@ -1412,83 +1438,72 @@ func (r *statementScalar) evalFunc(
 			wrote = true
 			return nil
 		}); err != nil {
-			if opErr != nil {
-				return statementScalarValue{}, opErr
-			}
-			return statementScalarValue{}, fmt.Errorf("%w: array_to_string expects an array", ErrScalarType)
+			return statementScalarValue{}, err
 		}
 		return arenaStringValue(arena, start), nil
 	case "string_to_array":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: string_to_array requires 2 arguments", ErrScalarType)
+		if argc < 2 || argc > 3 {
+			return statementScalarValue{}, fmt.Errorf("%w: string_to_array takes 2 or 3 arguments", ErrScalarType)
 		}
 		s, err := requireStringArg(name, r.values[argIdx[0]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		delim, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
+		byRune := r.values[argIdx[1]].isNull()
+		hasMarker := argc == 3 && !r.values[argIdx[2]].isNull()
+		var delim, marker string
+		if !byRune {
+			delim, err = requireStringArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		if hasMarker {
+			marker, err = requireStringArg(name, r.values[argIdx[2]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
 		}
 		if err := reserveScalarArena(intermediate, intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
 		*arena = append(*arena, '[')
-		if delim == "" {
-			first := true
-			iter := 0
-			for i := 0; i < len(s); {
-				if err := cancellationCheckpoint(cancel, iter); err != nil {
-					return statementScalarValue{}, err
-				}
-				iter++
-				_, size := utf8.DecodeRuneInString(s[i:])
-				part := s[i : i+size]
-				add := jsonStringEncodedLen(part)
-				if !first {
-					add = saturatedBytes(add, 1)
-				}
-				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
-					return statementScalarValue{}, err
-				}
-				if !first {
-					*arena = append(*arena, ',')
-				}
-				*arena = appendJSONString(*arena, part)
-				first = false
-				i += size
+		// Empty input has no fields. A trailing delimiter adds an empty field.
+		rem := s
+		for iter, more := 0, s != ""; more; iter++ {
+			if err := cancellationCheckpoint(cancel, iter); err != nil {
+				return statementScalarValue{}, err
 			}
-		} else {
-			rem := s
-			first := true
-			iter := 0
-			for {
-				if err := cancellationCheckpoint(cancel, iter); err != nil {
-					return statementScalarValue{}, err
-				}
-				iter++
-				idx := strings.Index(rem, delim)
-				part := rem
-				if idx >= 0 {
-					part = rem[:idx]
-				}
-				add := jsonStringEncodedLen(part)
-				if !first {
-					add = saturatedBytes(add, 1)
-				}
-				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
-					return statementScalarValue{}, err
-				}
-				if !first {
-					*arena = append(*arena, ',')
-				}
-				first = false
+			var part string
+			switch {
+			case byRune:
+				_, size := utf8.DecodeRuneInString(rem)
+				part, rem = rem[:size], rem[size:]
+				more = rem != ""
+			case delim == "":
+				part, more = rem, false
+			default:
+				part, rem, more = strings.Cut(rem, delim)
+			}
+			isNull := hasMarker && part == marker
+			add := int64(4)
+			if !isNull {
+				add = jsonStringEncodedLen(part)
+			}
+			if iter != 0 {
+				add = saturatedBytes(add, 1)
+			}
+			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
+				return statementScalarValue{}, err
+			}
+			if iter != 0 {
+				*arena = append(*arena, ',')
+			}
+			if isNull {
+				*arena = append(*arena, "null"...)
+			} else {
 				*arena = appendJSONString(*arena, part)
-				if idx < 0 {
-					break
-				}
-				rem = rem[idx+len(delim):]
 			}
 		}
 		*arena = append(*arena, ']')
@@ -3123,29 +3138,63 @@ func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
 	return res, nil
 }
 
-var arithTimestampLayouts = [...]string{
-	time.RFC3339Nano,
-	time.RFC3339,
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05Z07:00",
-	"2006-01-02 15:04:05.999999999",
-	"2006-01-02 15:04:05",
-	"2006-01-02T15:04:05.999999999",
-	"2006-01-02T15:04:05",
+// canonicalTimestampLayout uses fixed-width 6-digit UTC microseconds so
+// string-ordered comparisons, range scans, and ORDER BY agree with temporal
+// ordering (unlike RFC3339Nano, where "...00Z" sorts after "...00.5Z").
+func appendCanonicalTimestampUTC(dst []byte, tm time.Time) []byte {
+	return sqlast.AppendCanonicalTimestamptzUTC(dst, tm)
 }
 
-var flexibleTimestampLayouts = [...]string{
-	time.RFC3339Nano,
-	time.RFC3339,
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05.999999999",
-	"2006-01-02 15:04:05",
-	"2006-01-02",
+// addPGInterval adds years, months, days, and sub-day duration to ts using
+// PostgreSQL's month-end clamping semantics (e.g. Jan 31 + 1 month = Feb 28
+// rather than Go's time.AddDate overflow to Mar 3).
+func addPGInterval(ts time.Time, years, months, days int, dur time.Duration) time.Time {
+	if years != 0 || months != 0 {
+		y := ts.Year() + years
+		m := int(ts.Month()) - 1 + months
+		q := m / 12
+		r := m % 12
+		if r < 0 {
+			r += 12
+			q--
+		}
+		y += q
+		targetMonth := time.Month(r + 1)
+		lastDay := time.Date(y, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		d := ts.Day()
+		if d > lastDay {
+			d = lastDay
+		}
+		ts = time.Date(y, targetMonth, d, ts.Hour(), ts.Minute(), ts.Second(), ts.Nanosecond(), ts.Location())
+	}
+	if days != 0 {
+		ts = ts.AddDate(0, 0, days)
+	}
+	if dur != 0 {
+		ts = ts.Add(dur)
+	}
+	return ts
 }
 
 func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtract bool) (scalar, bool) {
 	ts, hasTime, ok := parseTimestampForArith(tsStr)
 	if !ok {
+		if !subtract {
+			// Support commutative INTERVAL + TIMESTAMP addition.
+			if ts2, hasTime2, ok2 := parseTimestampForArith(intervalStr); ok2 {
+				years, months, days, dur, iok := parsePGInterval(tsStr)
+				if iok {
+					res := addPGInterval(ts2, years, months, days, dur)
+					start := len(*arena)
+					if !hasTime2 && dur == 0 {
+						*arena = res.AppendFormat(*arena, "2006-01-02")
+					} else {
+						*arena = appendCanonicalTimestampUTC(*arena, res)
+					}
+					return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
+				}
+			}
+		}
 		return scalar{}, false
 	}
 	years, months, days, dur, ok := parsePGInterval(intervalStr)
@@ -3155,22 +3204,20 @@ func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtra
 	if subtract {
 		years, months, days, dur = -years, -months, -days, -dur
 	}
-	res := ts.AddDate(years, months, days).Add(dur)
+	res := addPGInterval(ts, years, months, days, dur)
 	start := len(*arena)
 	if !hasTime && dur == 0 {
 		*arena = res.AppendFormat(*arena, "2006-01-02")
 	} else {
-		*arena = res.UTC().AppendFormat(*arena, time.RFC3339Nano)
+		*arena = appendCanonicalTimestampUTC(*arena, res)
 	}
 	return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
 }
 
 func parseTimestampForArith(s string) (time.Time, bool, bool) {
 	s = strings.TrimSpace(s)
-	for i := range arithTimestampLayouts {
-		if t, err := time.Parse(arithTimestampLayouts[i], s); err == nil {
-			return t, true, true
-		}
+	if t, ok := sqlast.ParseTimestampWithTime(s); ok {
+		return t, true, true
 	}
 	if t, err := time.Parse("2006-01-02", s); err == nil {
 		return t, false, true
@@ -3931,10 +3978,8 @@ func timestampFromEpochSeconds(secs float64) (time.Time, error) {
 }
 
 func parseFlexibleTimestamp(s string) (time.Time, error) {
-	for i := range flexibleTimestampLayouts {
-		if t, err := time.Parse(flexibleTimestampLayouts[i], s); err == nil {
-			return t, nil
-		}
+	if t, ok := sqlast.ParseTimestamp(s); ok {
+		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("cannot parse timestamp %q", s)
 }

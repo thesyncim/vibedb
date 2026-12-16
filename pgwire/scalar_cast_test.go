@@ -208,3 +208,134 @@ func TestPostgreSQLTypedStringConstantsWireMetadataValuesAndErrors(t *testing.T)
 		}
 	}
 }
+
+func TestPostgreSQLIntegerConstantsWire(t *testing.T) {
+	c := connect(t)
+	msg := c.query(`SELECT int2 '-0x8000', int4 '0b_10_0101', int8 '9223372036854775807' FROM users WHERE id=int4 '01'`)
+	desc := decodeRowDescription(t, find(t, msg, msgRowDescription).body)
+	rows := rowsOf(t, msg)
+	if len(desc) != 3 || len(rows) != 1 {
+		t.Fatalf("columns=%v rows=%q", desc, rows)
+	}
+	for i, want := range []string{"-32768", "37", "9223372036854775807"} {
+		if string(rows[0][i]) != want || desc[i].name != []string{"int2", "int4", "int8"}[i] {
+			t.Fatalf("columns=%v rows=%q", desc, rows)
+		}
+	}
+	for _, tc := range []struct{ source, state string }{
+		{"SELECT int2 '32768'", sqlstateNumericValueOutOfRange},
+		{"SELECT int4 '1__2'", sqlstateInvalidTextRepresentation},
+		{"SELECT int8 '-9223372036854775809' WHERE FALSE", sqlstateNumericValueOutOfRange},
+	} {
+		fields := expectError(t, c.query(tc.source), tc.state)
+		if fields['P'] != "13" {
+			t.Fatalf("%s: %v", tc.source, fields)
+		}
+	}
+	rows = rowsOf(t, c.query("SELECT int4 '012' + int2 '-2', int8 '0xff' * 2"))
+	if len(rows) != 1 || len(rows[0]) != 2 {
+		t.Fatalf("arithmetic rows=%q", rows)
+	}
+	// Computed NUMERIC values can use scientific notation on the wire.
+	for i, want := range []float64{10, 510} {
+		got, err := strconv.ParseFloat(string(rows[0][i]), 64)
+		if err != nil || got != want {
+			t.Fatalf("arithmetic rows=%q", rows)
+		}
+	}
+	rows = rowsOf(t, c.query("VALUES (int2 '0o273'), (int8 '-12')"))
+	if len(rows) != 2 || string(rows[0][0]) != "187" || string(rows[1][0]) != "-12" {
+		t.Fatalf("VALUES rows=%q", rows)
+	}
+}
+
+func TestPGInputIsValidWire(t *testing.T) {
+	c := connect(t)
+	msg := c.query(`SELECT pg_input_is_valid('50000','int2'), pg_catalog.pg_input_is_valid('0X_FFFF','bigint'), pg_input_is_valid(NULL,'bool'), pg_input_is_valid('foo',NULL)`)
+	if has(msg, msgErrorResponse) {
+		t.Fatalf("validation failed: %s", tags(msg))
+	}
+	desc := decodeRowDescription(t, find(t, msg, msgRowDescription).body)
+	for _, column := range desc {
+		if column.name != "pg_input_is_valid" || column.oid != oidBool {
+			t.Fatalf("metadata %+v", desc)
+		}
+	}
+	rows := rowsOf(t, msg)
+	if len(rows) != 1 || len(rows[0]) != 4 || string(rows[0][0]) != "f" || string(rows[0][1]) != "t" || rows[0][2] != nil || rows[0][3] != nil {
+		t.Fatalf("rows %q", rows)
+	}
+	bound := extendedSQL(c, `SELECT pg_input_is_valid($1,$2)`, [][]byte{[]byte("-32768"), []byte("SMALLINT")})
+	rows = rowsOf(t, bound)
+	if len(rows) != 1 || string(rows[0][0]) != "t" {
+		t.Fatalf("bound rows %q", rows)
+	}
+	expectError(t, c.query("SELECT pg_input_is_valid('1','my_domain')"), sqlstateFeatureNotSupported)
+	rows = rowsOf(t, c.query("SELECT id FROM users WHERE pg_input_is_valid('true', 'bool') AND id = 1"))
+	if len(rows) != 1 || string(rows[0][0]) != "1" {
+		t.Fatalf("predicate rows %q", rows)
+	}
+}
+
+func TestPGNumericInputWire(t *testing.T) {
+	c := connect(t)
+	msgs := c.query(`SELECT pg_input_is_valid('1234.567','numeric(8,4)'),
+  pg_catalog.pg_input_is_valid('1234.567','numeric(7,4)'),
+  pg_input_is_valid('1e400000','numeric'),pg_input_is_valid('34xyz','decimal'),
+  pg_input_is_valid('34.5','numeric'),pg_input_is_valid('1e400','float4'),
+  pg_input_is_valid('1e4000','float8')`)
+	rows := rowsOf(t, msgs)
+	if len(rows) != 1 || len(rows[0]) != 7 {
+		t.Fatalf("rows %q", rows)
+	}
+	for i, want := range []string{"t", "f", "f", "f", "t", "f", "f"} {
+		if string(rows[0][i]) != want {
+			t.Fatalf("rows %q", rows)
+		}
+	}
+	bound := extendedSQL(c, "SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte("-99500"), []byte("numeric(2,-3)")})
+	rows = rowsOf(t, bound)
+	if len(rows) != 1 || string(rows[0][0]) != "f" {
+		t.Fatalf("bound rows %q", rows)
+	}
+}
+
+func TestPGBinaryInputWire(t *testing.T) {
+	c := connect(t)
+	msg := c.query(`SELECT pg_input_is_valid('xF','bit(4)'), pg_input_is_valid('01','bit'),
+ pg_catalog.pg_input_is_valid('01','pg_catalog.bit'), pg_input_is_valid('Xff','varbit(7)'),
+ pg_input_is_valid('{"x":1e131072}', 'jsonb'), pg_input_is_valid('{"x":1e131072}', 'json')`)
+	rows := rowsOf(t, msg)
+	if len(rows) != 1 || len(rows[0]) != 6 {
+		t.Fatalf("rows %q", rows)
+	}
+	for i, want := range []string{"t", "f", "t", "f", "f", "t"} {
+		if string(rows[0][i]) != want {
+			t.Fatalf("rows %q", rows)
+		}
+	}
+	for _, tc := range []struct{ value, target, want string }{
+		{`\x00 FF`, "bytea", "t"}, {`\x0`, "bytea", "f"}, {`"\u0000"`, "jsonb", "f"}, {`"\ud800\udfff"`, "jsonb", "t"},
+	} {
+		rows := rowsOf(t, extendedSQL(c, "SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
+			t.Fatalf("%+v rows %q", tc, rows)
+		}
+	}
+}
+
+func TestPGNetworkInputWire(t *testing.T) {
+	c := connect(t)
+	for _, tc := range []struct{ value, target, want string }{
+		{"0800.2b01.0203", "pg_catalog.macaddr", "t"}, {"08:00:2b:ff:fe:01:02:03", "macaddr", "f"},
+		{"0800.2bff.fe01.0203", "pg_catalog.macaddr8", "t"}, {"08:00-2b:01:02:03", "macaddr8", "f"},
+		{"192.0.2.5/24", "inet", "t"}, {"192.0.2.5/24", "cidr", "f"},
+		{"0xc00002/24", "pg_catalog.cidr", "t"}, {"2001:db8::/32", "cidr", "t"},
+		{"2001:db8::1/32", "pg_catalog.cidr", "f"}, {"::ffff:192.0.2.1", "pg_catalog.inet", "t"},
+	} {
+		rows := rowsOf(t, extendedSQL(c, "SELECT pg_catalog.pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
+			t.Fatalf("%+v rows %q", tc, rows)
+		}
+	}
+}
