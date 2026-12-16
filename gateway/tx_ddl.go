@@ -2340,7 +2340,7 @@ func (s *postgresSession) execEphemeralInsert(
 	var docs [][]byte
 	switch {
 	case len(insert.Columns) > 0:
-		encoder, encErr := driver.PrepareFlatInsertEncoder(insert)
+		encoder, encErr := constraints.PrepareFlatInsertEncoder(insert)
 		if encErr != nil {
 			return nil, encErr
 		}

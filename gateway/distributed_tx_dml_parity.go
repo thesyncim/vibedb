@@ -285,7 +285,7 @@ func materializeInteractiveConflictUpdate(
 				}
 			default:
 				var encErr error
-				val, encErr = resolveInteractiveDirectAssignmentJSON(*a, args, maxDocBytes)
+				val, encErr = resolveInteractiveDirectAssignmentJSON(*a, args, maxDocBytes, constraints)
 				if encErr != nil {
 					return nil, false, encErr
 				}
@@ -767,11 +767,12 @@ func resolveInteractiveDirectAssignmentJSON(
 	assignment sqlast.UpdateAssignment,
 	args []any,
 	maxBytes int,
+	constraints *driver.ClusterTableConstraints,
 ) ([]byte, error) {
-	patched, err := driver.ApplyColumnAssignments(
+	patched, err := driver.ApplyColumnAssignmentsWithDefaults(
 		[]byte("{}"),
 		[]sqlast.UpdateAssignment{assignment},
-		args, maxBytes,
+		args, maxBytes, constraints, nil,
 	)
 	if err != nil {
 		return nil, err

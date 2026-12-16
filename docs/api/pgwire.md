@@ -52,6 +52,27 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 - `NewServerWithBackend` attaches a custom `Backend` (such as the RF3 gateway)
   binding authenticated `SessionIdentity` to execution authority.
 
+## Bun connections
+
+To use [Bun](sql.md#bun-orm) over TCP, pass the server's PostgreSQL URL as
+`dsn`. Enable typed results on **each connection** so model fields receive
+PostgreSQL values. A single `SET` on the pool only updates one session.
+
+```go
+pool := sql.OpenDB(pgdriver.NewConnector(
+    pgdriver.WithDSN(dsn),
+    pgdriver.WithConnParams(map[string]any{"vibedb.typed_results": "on"}),
+))
+db := bun.NewDB(pool, pgdialect.New())
+defer db.Close()
+```
+
+The connector is `github.com/uptrace/bun/driver/pgdriver` and the dialect is
+`github.com/uptrace/bun/dialect/pgdialect`. Run the same Bun tests against
+the embedded server and a local three-node cluster with
+`VIBEDB_TEST_CLUSTER_PGX=1 go test -timeout=8m -run '^TestBun$' -v .` from
+`integration/pgclient`.
+
 ## Protocol, timeouts, and live introspection
 
 | Area | Behavior |

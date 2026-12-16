@@ -328,7 +328,7 @@ type sharedORMClusterManager struct {
 
 var sharedORMCluster = &sharedORMClusterManager{}
 
-func acquireSharedORMCluster(t *testing.T) (string, *processLog) {
+func acquireSharedORMCluster(t testing.TB) (string, *processLog) {
 	t.Helper()
 	sharedORMCluster.mu.Lock()
 	defer sharedORMCluster.mu.Unlock()

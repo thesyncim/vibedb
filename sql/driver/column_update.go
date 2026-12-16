@@ -428,7 +428,7 @@ func applyColumnAssignmentsInto(
 			if scratch != nil && i < len(scratch.scalar) {
 				buf = scratch.scalar[i][:0]
 			}
-			value, err = encodeAssignmentScalarInto(buf, assignments[i].Value, args)
+			value, err = encodeAssignmentScalarInto(buf, assignments[i].Value, args, meta, assignments[i].Column)
 			if err != nil {
 				return nil, err
 			}
@@ -1036,7 +1036,7 @@ func validateColumnAssignmentBindings(
 		if assignments[i].Value.Kind == sqlast.OperandExcluded || assignments[i].Value.Kind == sqlast.OperandDefault {
 			continue
 		}
-		if _, err := encodeAssignmentScalarInto(buf[:0], assignments[i].Value, args); err != nil {
+		if _, err := encodeAssignmentScalarInto(buf[:0], assignments[i].Value, args, nil, ""); err != nil {
 			return err
 		}
 	}
@@ -1099,11 +1099,11 @@ func appendUpdateColumnPointer(dst []byte, column string) []byte {
 }
 
 func encodeAssignmentScalar(operand sqlast.Operand, args []any) ([]byte, error) {
-	return encodeAssignmentScalarInto(nil, operand, args)
+	return encodeAssignmentScalarInto(nil, operand, args, nil, "")
 }
 
-func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any) ([]byte, error) {
-	value, err := flatInsertOperandValue(operand, args)
+func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any, meta *tableMeta, column string) ([]byte, error) {
+	value, err := operandValueWithValidation(operand, args, false, true, meta, column)
 	if err != nil {
 		return nil, err
 	}

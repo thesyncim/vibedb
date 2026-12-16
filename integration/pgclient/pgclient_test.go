@@ -391,7 +391,7 @@ func pqCode(err error) string {
 	return ""
 }
 
-func openCatalog(t *testing.T, path string) *vibedriver.Database {
+func openCatalog(t testing.TB, path string) *vibedriver.Database {
 	t.Helper()
 	database, err := vibedriver.Open(path)
 	if err != nil {
@@ -406,20 +406,20 @@ func openCatalog(t *testing.T, path string) *vibedriver.Database {
 }
 
 type catalogServer struct {
-	t        *testing.T
+	t        testing.TB
 	server   *pgwire.Server
 	listener net.Listener
 	served   chan error
 	stopOnce sync.Once
 }
 
-func serveCatalog(t *testing.T, database *vibedriver.Database) (*catalogServer, string) {
+func serveCatalog(t testing.TB, database *vibedriver.Database) (*catalogServer, string) {
 	t.Helper()
 	return serveCatalogAt(t, database, "127.0.0.1:0", nil)
 }
 
 func serveCatalogAt(
-	t *testing.T,
+	t testing.TB,
 	database *vibedriver.Database,
 	address string,
 	configure func(*pgwire.Options),
