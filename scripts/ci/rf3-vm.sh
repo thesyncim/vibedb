@@ -27,12 +27,6 @@ EOF
   setup)
     sudo apt-get update -qq
     sudo apt-get install -y --no-install-recommends acl qemu-system-x86 linux-image-virtual busybox-static cpio nftables zstd
-    # Loading bridge modules can retrigger udev after setup. Reapply the
-    # runner-only grant whenever the KVM device is recreated.
-    printf 'KERNEL=="kvm", RUN+="/usr/bin/setfacl -m u:%s:rw /dev/kvm"\n' "$(id -un)" | sudo tee /etc/udev/rules.d/99-rf3-kvm.rules
-    sudo udevadm control --reload-rules
-    sudo udevadm trigger --name-match=kvm
-    sudo udevadm settle
     sudo ip link add rf3br type bridge
     sudo ip addr add 192.0.2.1/24 dev rf3br
     sudo ip link set rf3br up
@@ -67,6 +61,14 @@ EOF
       echo "insmod /$name" >>root/load
     done
     ;;
+  prepare)
+    # Grant access once, after all device setup and immediately before the
+    # parallel boots. Never change device ACLs while another VM is opening it.
+    if [[ -e /dev/kvm ]]; then
+      sudo udevadm settle
+      sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+    fi
+    ;;
   boot)
     # The Go parent passes the control and status pipes as fd 3 and 4.
     id=$VIBEDB_RF3_PROCESS_MEMBER
@@ -98,6 +100,7 @@ ip link set eth0 up
 ip addr add "192.0.2.$((1+VIBEDB_RF3_PROCESS_MEMBER))/24" dev eth0
 mount -t ext4 /dev/vda /wal
 echo "voter $VIBEDB_RF3_PROCESS_MEMBER boot $(cat /proc/sys/kernel/random/boot_id)"
+grep -m1 'model name' /proc/cpuinfo
 /test -test.run='^TestRF3NativeServingProcessHelper$' -test.v 5</dev/ttyS0 6>/dev/ttyS0
 poweroff -f
 INIT
@@ -105,9 +108,9 @@ INIT
     (cd root && find . -print0 | cpio --null -o -H newc --quiet) >initrd
     truncate -s 4G disk
     mkfs.ext4 -q -F disk
-    sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-    test -w /dev/kvm
-    exec qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 1536 -display none -no-reboot \
+    # Hosted runners vary in nested virtualization support. Both backends
+    # boot real, independent kernels and use the same bridge fault injection.
+    exec qemu-system-x86_64 -accel kvm -accel tcg -cpu max -smp 2 -m 1536 -display none -no-reboot \
       -kernel "$base/kernel" -initrd initrd -append 'quiet panic=1 net.ifnames=0 console=ttyS1' \
       -serial stdio -serial file:guest.log -monitor none \
       -drive file=disk,if=virtio,format=raw -netdev "tap,id=n,ifname=rf3tap$id,script=no,downscript=no" \
