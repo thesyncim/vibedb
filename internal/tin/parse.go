@@ -236,6 +236,9 @@ func isKeyword(w, kw string) bool {
 // else it stays literal (`foo\bar`, `C:\path`). A trailing backslash
 // stays literal too.
 func unescapeWord(raw string) (unescaped string, sawWild bool, err error) {
+	if !strings.Contains(raw, "\\") {
+		return raw, strings.ContainsAny(raw, "*?"), nil
+	}
 	var sb []byte
 	for i := 0; i < len(raw); {
 		c := raw[i]
@@ -933,7 +936,16 @@ func (p *tinParser) parseBareTerm(w string) (Query, error) {
 	if sawWild {
 		return p.finishWildcard(unescaped)
 	}
-	hashes := p.foldTermTokens(unescaped)
+	// Most bare terms analyze to a single hash. Preserve the parser's
+	// keyword, escaping and expansion checks above, but avoid a heap
+	// slice for the common case.
+	var single [1]uint64
+	hashes := single[:0]
+	if p.analyzer == AnalyzerDefault {
+		scanString(unescaped, func(h uint64, _ uint32) { hashes = append(hashes, h) })
+	} else {
+		hashes = p.foldTermTokens(unescaped)
+	}
 	switch len(hashes) {
 	case 0:
 		return Query{}, p.errorf("term %q analyzes to no tokens", w)

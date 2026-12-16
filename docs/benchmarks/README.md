@@ -20,15 +20,24 @@ go test . ./sql/driver -run '^$' -bench '^Benchmark(Memory|EmbeddedRead|Embedded
 `EmbeddedJSON` reads an integer and a nested JSON field in one lookup.
 In `EmbeddedRead`, compare `Prepared` with repeated `QueryInto` calls using
 the same caller-owned cursor. `Query` allocates a new cursor. `AlternatingSQL`
-changes the SQL on every call to include parsing and planning. `MemorySearch`
-includes ranking against an in-memory text index. `MemoryPoint/Pool` includes
+alternates two statements. `DistinctSQL` cycles through 10,000 different
+numeric predicates. Both include parsing, validation, planning, execution,
+typed cell access and close. SQL string generation happens before timing.
+
+`MemorySearch` ranks one term. `MemorySearchChangingTerm` alternates
+equal-length terms to check that the cached parse follows the current
+argument. `MemorySearchTop10` checks the top ten rows among 2,048 matches
+on a 4,096-row table. All three use a warm, unchanged in-memory text index.
+Cold index construction, writes, complex TINQL and larger inputs can allocate.
+
+`MemoryPoint/Pool` includes
 Go’s `database/sql` adapter. `MemoryView` measures repeated queries over a
 small, unchanged input. A write invalidates the retained scan snapshot.
 `MemoryConflict` inserts an existing key and keeps the original row.
 `MemoryMutationCTE` updates a row and returns its new value.
 `MemoryMaterializedRefresh` replaces a view’s stored rows.
 
-Run `go test . ./sql/driver -run 'Test(Memory|SessionQueryInto|EmbeddedJSON).*ZeroAlloc'` without the race
+Run `go test . ./sql/driver -run 'Test(Memory|SessionQueryInto|EmbeddedJSON|EmbeddedRecompile).*ZeroAlloc'` without the race
 detector to check the warm allocation guarantees independently of timing.
 
 ## Comparison methods

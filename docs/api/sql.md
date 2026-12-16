@@ -13,10 +13,17 @@ Use `s.QueryInto(ctx, text, args, &rows)` with a `vibedb.Cursor` as in the
 closing the cursor. Check `rows.Close()` for execution errors.
 
 Outside transactions a session can keep one direct SELECT of up to 2,048
-bytes. Repeating the same text binds fresh arguments. Changing the text
-can reuse parser storage but still incurs compilation costs. `s.Query`
-returns a new cursor on each call. Use `s.Prepare` and `stmt.QueryInto` to
-control statement lifetime or alternate between several queries.
+bytes. Repeating the same text binds fresh arguments. A different SQL
+text still goes through parsing, validation and planning. For simple reads
+it can reuse the previous compiler buffers. The [allocation tests](../benchmarks/README.md#embedded-sql-allocations)
+cover changing numeric predicates in memory and on disk.
+
+The session skips reuse when expanded arguments exceed 16 KiB, when a
+caller saves the schema with `AppendSchema`, or when the parser needs
+more than 64 KiB of retained storage. Compiler buffers have a separate
+64 KiB reuse budget. These limits govern reuse, not SQL validity or total
+session memory. Use `s.Prepare` and `stmt.QueryInto` to keep multiple plans.
+`s.Query` returns a new cursor on each call.
 
 For a transaction, pass a callback to `vibedb.WithTx`. Returning an error
 or panicking rolls back the transaction. The session remains open.

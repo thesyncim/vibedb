@@ -55,3 +55,40 @@ func TestMemoryRefreshZeroAlloc(t *testing.T) {
 		t.Fatalf("warm refresh allocated %g", got)
 	}
 }
+
+func TestMemoryRankedZeroAlloc(t *testing.T) {
+	s := memorySearchSession(t)
+	ctx := t.Context()
+	var cur Cursor
+	args := []any{"quantum"}
+	const q = "SELECT id FROM posts WHERE title ==> ? ORDER BY SCORE() DESC LIMIT 1"
+	run := func() {
+		if err := s.QueryInto(ctx, q, args, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if !cur.Next() {
+			t.Fatal("missing row")
+		}
+		if got, ok := cur.Cell(0).Int64(); !ok || got != 1 {
+			t.Fatal(got)
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	if got := testing.AllocsPerRun(1000, run); got != 0 {
+		t.Fatalf("warm ranked lookup allocated %g objects", got)
+	}
+}
+
+func TestMemoryRankedChangingTermZeroAlloc(t *testing.T) {
+	s := memorySearchSession(t)
+	memoryViewExec(t, s, "INSERT INTO posts (id,title) VALUES (3,'physics')")
+	run := changingTermLookup(t, s)
+	run()
+	run()
+	if got := testing.AllocsPerRun(1000, run); got != 0 {
+		t.Fatalf("warm alternating terms allocated %g objects", got)
+	}
+}

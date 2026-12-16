@@ -16,6 +16,15 @@ import "unsafe"
 // parser out of the reuse pool. A false result is a safe decline, never a
 // partial byte estimate.
 func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
+	if p == nil || p.scalar != nil {
+		return 0, false
+	}
+	return p.SessionReadRetainedBytes()
+}
+
+// SessionReadRetainedBytes includes scalar expression storage (e.g. SCORE())
+// for single-session reuse. Replicated reads keep the stricter shape above.
+func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 	if p == nil || !readReuseParserShape(p) {
 		return 0, false
 	}
@@ -37,7 +46,7 @@ func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 			*ok = add(n)
 		}
 	}
-	ok = true
+	ok := true
 	addArena(&ok, readReuseChunkArenaBytes(&p.text))
 	addArena(&ok, readReuseChunkArenaBytes(&p.exprs))
 	addArena(&ok, readReuseChunkArenaBytes(&p.kids))
@@ -83,6 +92,13 @@ func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 	addSlice(readReuseSliceBytes(p.pending))
 	addSlice(readReuseSliceBytes(p.funcArgScopes))
 	addSlice(readReuseSliceBytes(p.tmp))
+	if scalar := p.scalar; scalar != nil {
+		addSlice(int64(unsafe.Sizeof(*scalar)))
+		addArena(&ok, readReuseChunkArenaBytes(&scalar.nodes))
+		addArena(&ok, readReuseChunkArenaBytes(&scalar.whenRuns))
+		addSlice(readReuseSliceBytes(scalar.whenScratch))
+		addSlice(readReuseSliceBytes(scalar.arguments))
+	}
 	if !ok {
 		return 0, false
 	}
@@ -92,7 +108,7 @@ func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 // readReuseParserShape is intentionally conservative. The bounded native-read
 // lane only needs the ordinary SELECT parser state; rejecting an optional state
 // avoids claiming ownership for nested parser arenas, correlation links,
-// window/set/scalar state, or a cancellation closure that can retain a context.
+// window/set state, or a cancellation closure that can retain a context.
 func readReuseParserShape(p *Parser) bool {
 	return p.cancel == nil &&
 		p.lx.cancel == nil &&
@@ -101,7 +117,6 @@ func readReuseParserShape(p *Parser) bool {
 		p.window == nil &&
 		p.correlation == nil &&
 		p.set == nil &&
-		p.scalar == nil &&
 		p.selectSRF == nil &&
 		p.hiddenMutationTable == "" && p.hiddenMutationAlias == "" &&
 		p.outerCTEs == nil &&

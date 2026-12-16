@@ -444,9 +444,11 @@ func (c *conn) canonicalizeStatementTimestampPredicates(
 	}
 	var selectColMemo map[selectColMemoKey]selectColMemoEntry
 
-	var ptrBuf []byte
+	var ptrStorage [128]byte
+	ptrBuf := ptrStorage[:0]
 	var cteColumns map[*sqlast.SelectStmt][]string
-	var outerStack []*sqlast.SelectStmt
+	var outerStorage [2]*sqlast.SelectStmt
+	outerStack := outerStorage[:0]
 
 	var isPathTimestamp func(sel *sqlast.SelectStmt, fallbackTable string, path *sqlast.PathExpr, depth int) sqlast.TimestampTypeKind
 	var isSelectOutputTimestamp func(q *sqlast.SelectStmt, colName string, depth int) sqlast.TimestampTypeKind

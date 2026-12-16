@@ -45,7 +45,7 @@ func compilePrimaryRangeProgram(
 	if where == nil || primaryPath == "" || containsRuntimeSQLPathComparison(where) {
 		return nil
 	}
-	program := &primaryRangeProgram{path: primaryPath}
+	var terms []primaryRangeTerm
 	var collect func(*sqlast.Expr) bool
 	collect = func(expr *sqlast.Expr) bool {
 		if expr == nil {
@@ -58,8 +58,9 @@ func compilePrimaryRangeProgram(
 			}
 			return covered
 		}
+		var scratch [128]byte
 		if expr.Path == nil || expr.Agg != sqlast.AggNone ||
-			string(expr.Path.AppendPointer(nil)) != primaryPath {
+			string(expr.Path.AppendPointer(scratch[:0])) != primaryPath {
 			return false
 		}
 		switch expr.Kind {
@@ -79,13 +80,13 @@ func compilePrimaryRangeProgram(
 			default:
 				return false
 			}
-			program.terms = append(program.terms, term)
+			terms = append(terms, term)
 			return true
 		case sqlast.ExprBetween:
 			if expr.Negated || len(expr.List) != 2 {
 				return false
 			}
-			program.terms = append(program.terms,
+			terms = append(terms,
 				primaryRangeTerm{operand: expr.List[0], lower: true, inclusive: true},
 				primaryRangeTerm{operand: expr.List[1], inclusive: true},
 			)
@@ -93,11 +94,11 @@ func compilePrimaryRangeProgram(
 		}
 		return false
 	}
-	program.coversPredicate = collect(where)
-	if len(program.terms) == 0 {
+	covered := collect(where)
+	if len(terms) == 0 {
 		return nil
 	}
-	return program
+	return &primaryRangeProgram{path: primaryPath, terms: terms, coversPredicate: covered}
 }
 
 // compileCompositePrimaryRangeProgram extracts leading-prefix equalities and
