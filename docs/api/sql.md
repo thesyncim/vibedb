@@ -126,6 +126,27 @@ return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error 
 
 ## Graph queries
 
+The [route example](../../examples/graph/main.go) shows how to add cities,
+connect them, replace a route and read the changed distance with the same
+prepared query. Run it with `go run ./examples/graph`.
+
+| Task | Current Go operation |
+| --- | --- |
+| Add a node | `id, err := builder.AddNode(graph.NodeMeta{})` |
+| Connect two nodes | `builder.AddEdge(src, graph.Edge{Target: dst, Span: graph.InvalidSpanID})` |
+| Start an edit on a sealed image | `edit, err := graph.NewDeltaBuilder(base, nextGeneration)` |
+| Change node metadata | Read `base.NodeMeta(id)`, change the fields, then call `edit.AmendNode(id, meta)` |
+| Replace a base edge | Check the result of `edit.TombstoneBaseEdgeMatching(src, old)`, then call `edit.AddEdge(src, replacement)` |
+| Remove an added edge | `edit.RemoveAddedEdgeMatching(src, edge)` |
+| Finish or abandon the edit | `edit.Build()` or `edit.Discard()` |
+| Continue from an edited snapshot | `graph.DeriveDeltaBuilder(previous, nextGeneration)` |
+
+Keep the IDs returned by `AddNode`. An edge points from `src` to `dst`.
+`InvalidSpanID` means the edge has no provenance. Zero refers to the first
+span. Matching compares all edge fields and removes one matching edge.
+An overlay keeps the old snapshot readable. Building an overlay does not
+rewrite the base file or replicate changes to other machines.
+
 Use `reader := graph.NewDistanceReader(view)` for a local graph. For remote
 shards, use `reader := traversal.DistanceReader()` on a
 `*graph.DistributedTraversal`. Both read one immutable generation. The

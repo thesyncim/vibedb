@@ -99,7 +99,7 @@ for _, id := range ids {
 return nil
 ```
 
-## Write rows and query graphs
+## Write rows
 
 For repeated inserts, name the columns once and pass Go values in that order.
 The [embedded example](examples/embedded/main.go) creates a table with three
@@ -115,15 +115,31 @@ _, err = insert.Exec(ctx, []any{1, 42, "blue"})
 return err
 ```
 
-[Bind a graph](docs/api/sql.md#graph-queries) to use the same SQL against
-an in-process view or a set of remote graph shards.
+[JSON columns](docs/data-model.md) are optional. Use them for nested fields
+that vary between rows.
+
+## Add and change graph edges
+
+Run the [route example](examples/graph/main.go) to create three cities,
+link Porto to Lisbon via Coimbra, then replace the first leg with a direct
+service. One prepared SQL query reads both snapshots.
+
+```sh
+go run ./examples/graph
+```
+
+```text
+Generation 1, Porto to Lisbon, hops = 2
+Generation 2, Porto to Lisbon, hops = 1
+```
+
+[Bind a graph](docs/api/sql.md#graph-queries) to query an in-process view
+or remote graph shards. Today a graph edit creates a new snapshot. SQL
+writes update tables independently.
 
 ```sql
 SELECT graph_distance(0, 7), graph_reachable(7, 0);
 ```
-
-[JSON columns](docs/data-model.md) are optional. Use them for nested fields
-that vary between rows.
 
 ## Switch between memory, disk and a cluster
 
