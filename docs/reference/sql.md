@@ -164,11 +164,18 @@ WHERE t.id = v.id
 RETURNING t.id, t.available;
 ```
 
-On a flat declared table in an embedded session, `INSERT`, `UPDATE` and
+On one flat declared table in an embedded session, `INSERT`, `UPDATE` and
 `DELETE` with `RETURNING *` return the target columns in declaration order.
 `RETURNING t.*` does the same for target alias `t`. Use `RETURNING "$doc"`
 to get one document. For `MERGE`, name the columns you need. Its
 `RETURNING *` still yields only the target document.
+
+For joined updates and deletes, use `RETURNING t.*` or name target columns.
+PostgreSQL also includes the joined sources in a bare `RETURNING *`.
+VibeDB rejects that form and source projections before writing. Row-store
+tables without a declared primary key keep separate identities for duplicate
+rows. Each target changes at most once per statement. Ensure at most one
+source matches each target if the source values differ.
 
 - Embedded SQL supports `UPDATE ... FROM`, `DELETE ... USING`, SQL:2003 /
   PostgreSQL 15+ `MERGE INTO` (`WHEN [NOT] MATCHED [AND ...] THEN UPDATE |

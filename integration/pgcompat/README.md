@@ -54,7 +54,8 @@ The [update tests](pgdiff/update_test.go) use private temporary tables in
 PostgreSQL. They run the same statements against VibeDB temporary and durable
 tables over the wire. They compare command tags (including affected counts),
 SQLSTATEs, transaction status, column names and returned values. They read
-the stored rows after successful updates, rollback and commit. Unordered
+the stored rows after successful updates, rollback and commit. Joined writes
+also cover duplicate rows in tables without a primary key. Unordered
 `RETURNING` results are compared as multisets.
 
 ## Live PostgreSQL 18.6 Differential Oracle (`vibedb-pgdiff`)

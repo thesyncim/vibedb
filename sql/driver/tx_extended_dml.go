@@ -195,7 +195,7 @@ func (t *tx) execTxJoinMutationContext(
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := jf.RunInto(&t.conn.exec, source, args)
+	cursor, err := runMutationJoin(jf, &t.conn.exec, source, args, state.incarnation)
 	if err != nil {
 		return nil, err
 	}
@@ -215,8 +215,7 @@ func (t *tx) execTxJoinMutationContext(
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
-			oldDoc := cursor.Cell(0).Payload()
-			key, err := txTableDocumentKey(state, oldDoc, limits.MaxKeyBytes)
+			key, err := txJoinedTargetKey(state, &cursor, limits.MaxKeyBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -248,7 +247,7 @@ func (t *tx) execTxJoinMutationContext(
 			return nil, err
 		}
 		oldDoc := cursor.Cell(0).Payload()
-		key, err := txTableDocumentKey(state, oldDoc, limits.MaxKeyBytes)
+		key, err := txJoinedTargetKey(state, &cursor, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -297,15 +296,17 @@ func (t *tx) execTxJoinMutationContext(
 		if err != nil {
 			return nil, err
 		}
-		newKey, err := txTableDocumentKey(state, patched, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, err
-		}
-		if newKey != key {
-			return nil, fmt.Errorf(
-				"%w: replacement key %q does not match selected key %q",
-				ErrUpdatePrimaryKey, newKey, key,
-			)
+		if txMeta == nil || !isSyntheticRowID(txMeta.PrimaryKey) {
+			newKey, err := txTableDocumentKey(state, patched, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if newKey != key {
+				return nil, fmt.Errorf(
+					"%w: replacement key %q does not match selected key %q",
+					ErrUpdatePrimaryKey, newKey, key,
+				)
+			}
 		}
 		keys = append(keys, key)
 		staged = append(staged, stagedTxMutation{key: key, document: patched})
@@ -720,6 +721,13 @@ func findUniqueConflictRowInTxLocked(
 		return "", dstDoc[:0], false, scanErr
 	}
 	return existingKey, existingDoc, found, nil
+}
+
+func txJoinedTargetKey(state *txTable, cursor *query.Cursor, maxKeyBytes int) (string, error) {
+	if state.incarnation != nil {
+		return joinedTargetKey(state.incarnation, cursor, maxKeyBytes)
+	}
+	return txTableDocumentKey(state, cursor.Cell(0).Payload(), maxKeyBytes)
 }
 
 func txTableDocumentKey(state *txTable, document []byte, maxKeyBytes int) (string, error) {

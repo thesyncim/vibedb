@@ -81,11 +81,12 @@ type relationJoinExecPlan struct {
 }
 
 type relationJoinOperand struct {
-	ref      *sqlast.TableRef
-	physical bool
-	names    []string
-	offset   int
-	columns  int
+	ref        *sqlast.TableRef
+	physical   bool
+	captureKey bool
+	names      []string
+	offset     int
+	columns    int
 
 	query   *Query
 	cursor  Statement

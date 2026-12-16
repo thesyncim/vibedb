@@ -3,7 +3,8 @@
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
 Connect a PostgreSQL v3 client to an embedded SQL catalog or an RF3 gateway.
-The server reports `16.0` during startup. Check your queries against the
+The server reports `16.0` during startup. Review the
+[compatibility limits](../status.md#postgresql-compatibility), check the
 [SQL dialect](../reference/sql.md) and test client type conversions.
 For a running example, [start a local cluster](../operations/local-cluster.md).
 

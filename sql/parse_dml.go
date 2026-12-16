@@ -1714,6 +1714,25 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int) error {
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
+	// PostgreSQL includes FROM/USING columns in an unqualified star.
+	// This projection runs only on target images. Refuse an incomplete
+	// result before the mutation executes, including for empty joins.
+	if len(p.filterFrom) > 1 {
+		for _, path := range p.pending {
+			if path.star && !path.eligible && !path.document {
+				return newFeatureNotSupportedError(p.lx.src, path.path.Pos,
+					"RETURNING * includes joined source columns; use target_alias.* or explicit target columns")
+			}
+			if path.eligible {
+				for _, source := range p.filterFrom[1:] {
+					if path.path.Segments[0].Key == source.Alias {
+						return newFeatureNotSupportedError(p.lx.src, path.path.Pos,
+							"RETURNING cannot project joined source columns yet")
+					}
+				}
+			}
+		}
+	}
 	if err := p.resolvePaths(); err != nil {
 		return err
 	}

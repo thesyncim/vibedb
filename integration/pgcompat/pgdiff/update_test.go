@@ -44,6 +44,7 @@ func TestLivePostgresUpdates(t *testing.T) {
 			for _, def := range []string{
 				"pgdiff_target (id INTEGER PRIMARY KEY, z INTEGER DEFAULT 10, a INTEGER, label TEXT)",
 				"pgdiff_delta (id INTEGER PRIMARY KEY, delta INTEGER)",
+				"pgdiff_unkeyed (a INTEGER DEFAULT 10, b INTEGER, c TEXT)",
 			} {
 				for _, conn := range []*pgdiff.Client{pg, vibe} {
 					create := "CREATE TEMP TABLE "
@@ -121,6 +122,25 @@ func TestLivePostgresUpdates(t *testing.T) {
 			check(t, "UPDATE pgdiff_target SET a=z WHERE id=3 RETURNING id,a", false)
 			check(t, "COMMIT", false)
 			check(t, rows, false)
+			// Duplicate targets must remain distinct, even if each joins twice.
+			const unkeyed = "SELECT a,b,c FROM pgdiff_unkeyed ORDER BY b,a"
+			const update = "UPDATE pgdiff_unkeyed SET a=v.i FROM (VALUES(100,20),(100,20)) AS v(i,j) WHERE pgdiff_unkeyed.b=v.j RETURNING pgdiff_unkeyed.*"
+			const remove = "DELETE FROM pgdiff_unkeyed USING pgdiff_delta d WHERE pgdiff_unkeyed.a=d.id RETURNING pgdiff_unkeyed.*"
+			check(t, "INSERT INTO pgdiff_unkeyed VALUES (1,20,'foo'),(1,20,'foo'),(2,21,NULL)", false)
+			check(t, "BEGIN", false)
+			check(t, update, false)
+			check(t, remove, false)
+			check(t, unkeyed, false)
+			check(t, "ROLLBACK", false)
+			check(t, unkeyed, false)
+			check(t, update, false)
+			check(t, unkeyed, false)
+			check(t, remove, false)
+			check(t, unkeyed, false)
+			check(t, "BEGIN", false)
+			check(t, "UPDATE pgdiff_unkeyed SET a=v.i FROM (VALUES(1,20)) AS v(i,j) WHERE pgdiff_unkeyed.b=v.j RETURNING pgdiff_unkeyed.*", false)
+			check(t, "COMMIT", false)
+			check(t, unkeyed, false)
 		})
 	}
 }

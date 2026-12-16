@@ -331,7 +331,16 @@ func TestDeclaredReturningRowAssignments(t *testing.T) {
 			const del = "DELETE FROM tally WHERE id=2 RETURNING *"
 			rows, err = db.QueryContext(ctx, del)
 			check(del, rows, err, 2, 10, 8)
-			const fromValues = "UPDATE tally AS t SET z=v.i FROM (VALUES(100,9),(105,7)) AS v(i,j) WHERE t.a=v.j RETURNING *"
+			for _, q := range []string{
+				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *",
+				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING v.i",
+				"DELETE FROM tally AS t USING (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *",
+			} {
+				if _, err := db.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "joined source columns") {
+					t.Fatalf("unsafe joined projection %s: %v", q, err)
+				}
+			}
+			const fromValues = "UPDATE tally AS t SET z=v.i FROM (VALUES(100,9),(105,7)) AS v(i,j) WHERE t.a=v.j RETURNING t.*"
 			rows, err = db.QueryContext(ctx, fromValues)
 			check(fromValues, rows, err, 1, 100, 9)
 			// A fractional expression must not be truncated or leave a partial insert.

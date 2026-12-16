@@ -4041,6 +4041,7 @@ func (c *conn) runJoinFilterLocked(
 	filterTree *sqlast.SelectStmt,
 	jf *query.Statement,
 	args []any,
+	t *table,
 ) (query.Cursor, error) {
 	deps := appendSelectScalarSubqueryDependencies(
 		selectExecutablePhysicalDependencies(filterTree), filterTree,
@@ -4071,12 +4072,12 @@ func (c *conn) runJoinFilterLocked(
 		err    error
 	)
 	if jf.UsesDirectCatalogExecution() && !hasColumnarDep {
-		cursor, err = jf.RunInto(&c.exec, query.FromFileDatabase(c.joinSnapshot, jf.Table()), args)
+		cursor, err = runMutationJoin(jf, &c.exec, query.FromFileDatabase(c.joinSnapshot, jf.Table()), args, t)
 	} else {
 		var src query.Source
 		src, err = c.materializeDurableJoinSource(ctx, &c.joinSnapshot, jf.Table(), deps)
 		if err == nil {
-			cursor, err = jf.RunInto(&c.exec, src, args)
+			cursor, err = runMutationJoin(jf, &c.exec, src, args, t)
 		}
 	}
 	closeErr := c.joinSnapshot.Close()
@@ -4094,15 +4095,14 @@ func (c *conn) matchingJoinKeysLocked(
 	t *table,
 	limits durable.Options,
 ) ([]string, error) {
-	cursor, err := c.runJoinFilterLocked(ctx, filterTree, jf, args)
+	cursor, err := c.runJoinFilterLocked(ctx, filterTree, jf, args, t)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]struct{})
 	var keys []string
 	for cursor.Next() {
-		doc := cursor.Cell(0).Payload()
-		key, err := tableDocumentKey(t, doc, limits.MaxKeyBytes)
+		key, err := joinedTargetKey(t, &cursor, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, err
 		}

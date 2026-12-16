@@ -1650,6 +1650,9 @@ func (j *statementRelationJoin) materializeOperandSmart(
 	canPushLocal bool,
 ) error {
 	op := &j.operands[index]
+	if op.captureKey {
+		return op.materializeMutationTarget(src, parent.Options.Cancel, frame)
+	}
 	if op.physical && canPushLocal && idxSource != nil && j.inlj != nil &&
 		index < len(j.inlj.operandFilters) {
 		f := &j.inlj.operandFilters[index]

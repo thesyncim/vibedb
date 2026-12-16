@@ -16,6 +16,26 @@ backups. Test an upgrade on a copy before opening the original.
 | [Corpus and graph](api/corpus.md) | Test publication while readers still hold the previous generation. |
 | [Replication](operations/README.md) | Rehearse node loss, backup and restore on the intended topology. Three local processes share a failure domain. |
 
+## PostgreSQL compatibility
+
+VibeDB accepts PostgreSQL v3 clients and implements part of the PostgreSQL
+SQL dialect. The server reports `16.0` on connection. We compare query
+behavior against PostgreSQL 18.6.
+
+Use the [live PostgreSQL tests](../integration/pgcompat/README.md) to check
+affected rows, returned values, errors and transaction state. For example,
+the [joined update](reference/sql.md#update-delete-and-merge) supports
+`RETURNING t.*`. Returning columns from joined sources and assigning a row
+from a subquery are still unsupported. Test migrations that rely on
+PostgreSQL type coercion, length limits, triggers or partitioned tables
+before adopting a build.
+
+The upstream smoke suite compares complete `psql` transcripts. Its
+[required matches](../integration/pgcompat/approved-tests.txt) are a
+regression check. Other scripts can report differences even when CI passes.
+The [SQLite tests](development/testing-strategy.md#check-select-results-against-sqlite)
+cover shared SELECT behavior only.
+
 ## Build and data compatibility
 
 The [version command](operations/upgrades.md) checks the versions you supply.
