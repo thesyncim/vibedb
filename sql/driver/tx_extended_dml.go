@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -380,14 +379,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			extMgr = t.conn.db.extensions
 			customFuncs = t.conn.db.wasmFuncs
 		}
-		var colKeyJSON [][]byte
 		var rowDocBuf []byte
-		if len(tree.Columns) > 0 {
-			colKeyJSON = make([][]byte, len(tree.Columns))
-			for i, col := range tree.Columns {
-				colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
-			}
-		}
 		seenPK := make(map[string]struct{})
 		candidateBytes := 0
 		row := 0
@@ -403,22 +395,8 @@ func (t *tx) execTxInsertUniqueConflictContext(
 				return nil, err
 			}
 			var document []byte
-			if len(colKeyJSON) > 0 {
-				rowDocBuf = append(rowDocBuf[:0], '{')
-				for ci, keyBytes := range colKeyJSON {
-					if ci > 0 {
-						rowDocBuf = append(rowDocBuf, ',')
-					}
-					rowDocBuf = append(rowDocBuf, keyBytes...)
-					rowDocBuf = append(rowDocBuf, ':')
-					cell := cursor.Cell(ci)
-					if cell.IsNull() {
-						rowDocBuf = append(rowDocBuf, "null"...)
-					} else {
-						rowDocBuf = cell.AppendJSON(rowDocBuf)
-					}
-				}
-				rowDocBuf = append(rowDocBuf, '}')
+			if len(prepared.insertSource.fields) > 0 {
+				rowDocBuf = prepared.insertSource.appendRow(rowDocBuf[:0], &cursor, limits.MaxDocumentBytes)
 				document = bytes.Clone(rowDocBuf)
 			} else {
 				cell := cursor.Cell(0)

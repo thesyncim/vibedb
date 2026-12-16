@@ -43,7 +43,7 @@ func TestUpdateAndDeleteReturning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err = db.Query(`DELETE FROM docs WHERE id = 'b' RETURNING *`)
+	rows, err = db.Query(`DELETE FROM docs WHERE id = 'b' RETURNING "$doc"`)
 	if err != nil {
 		t.Fatal(err)
 	}

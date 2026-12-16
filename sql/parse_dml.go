@@ -373,6 +373,13 @@ func (p *Parser) parseInsert() error {
 		if err := p.parseInsertSource(); err != nil {
 			return err
 		}
+		// A single projected value can be an entire document. Multiple
+		// projections follow the same declared order as positional VALUES.
+		if len(p.ins.Columns) == 0 && p.binding.catalog != nil && len(p.ins.Source.Columns) > 1 {
+			if err := p.bindDeclaredInsertColumns(); err != nil {
+				return err
+			}
+		}
 	case p.atKeyword(kwDefault):
 		defPos := p.tok.pos
 		p.advance() // DEFAULT
@@ -1111,6 +1118,10 @@ func (p *Parser) bindInsertColumns() error {
 			return nil
 		}
 	}
+	return p.bindDeclaredInsertColumns()
+}
+
+func (p *Parser) bindDeclaredInsertColumns() error {
 	names, err := p.declaredColumns(p.ins.Table, p.ins.Pos)
 	if err != nil {
 		return err
@@ -1394,38 +1405,28 @@ func (p *Parser) parseUpdate() error {
 		return err
 	}
 	p.upd.SetPos = p.tok.pos
-	whole, wholeDocument, assignment, err := p.parseAssignment()
-	if err != nil {
-		return err
-	}
-	if wholeDocument {
-		p.upd.Doc = whole
+	if p.isDocumentAssignment() {
+		p.advance()
+		if p.tok.kind != tokEq {
+			return p.errfHere("expected '=' after %q", DocumentColumn)
+		}
+		p.advance()
+		p.upd.Doc, err = p.parseDocumentOperand()
+		if err != nil {
+			return err
+		}
 		if p.tok.kind == tokComma {
 			return p.errHere("a whole-document UPDATE cannot be combined with column assignments")
 		}
 	} else {
-		p.updateAssignments = append(p.updateAssignments, assignment)
-		for p.tok.kind == tokComma {
-			p.advance()
-			_, wholeDocument, assignment, err = p.parseAssignment()
-			if err != nil {
+		for {
+			if err := p.parseUpdateSetItem(); err != nil {
 				return err
 			}
-			if wholeDocument {
-				return p.errHere("a whole-document UPDATE cannot be combined with column assignments")
+			if p.tok.kind != tokComma {
+				break
 			}
-			if len(p.updateAssignments) >= maxClauseItems {
-				return p.errfAt(
-					assignment.Pos,
-					"UPDATE may assign at most %d columns", maxClauseItems,
-				)
-			}
-			for i := range p.updateAssignments {
-				if p.updateAssignments[i].Column == assignment.Column {
-					return p.errfAt(assignment.Pos, "UPDATE assigns column %q more than once", assignment.Column)
-				}
-			}
-			p.updateAssignments = append(p.updateAssignments, assignment)
+			p.advance()
 		}
 		p.upd.Assignments = p.updateAssignments
 	}
@@ -1451,59 +1452,116 @@ func (p *Parser) parseUpdate() error {
 	return nil
 }
 
-// parseAssignment parses either the single whole-document replacement or one
-// declared top-level column assignment. The explicit boolean keeps the common
-// whole-document path allocation-free without making a local Operand escape.
-func (p *Parser) parseAssignment() (Operand, bool, UpdateAssignment, error) {
-	if p.tok.kind == tokQuotedIdent && !p.tok.esc && p.tok.text == DocumentColumn {
+func (p *Parser) isDocumentAssignment() bool {
+	return p.tok.kind == tokQuotedIdent && !p.tok.esc && p.tok.text == DocumentColumn
+}
+
+// Row constructors share the existing simultaneous-assignment executor. All
+// right-hand expressions read the same old row, including across SET items.
+func (p *Parser) parseUpdateSetItem() error {
+	start := len(p.updateAssignments)
+	group := p.tok.kind == tokLParen
+	if group {
 		p.advance()
-		if p.tok.kind != tokEq {
-			return Operand{}, false, UpdateAssignment{}, p.errfHere("expected '=' after %q", DocumentColumn)
+	}
+	for {
+		if p.isDocumentAssignment() {
+			return p.errHere("a whole-document UPDATE cannot be combined with column assignments")
+		}
+		if err := p.parseUpdateTarget(); err != nil {
+			return err
+		}
+		if !group || p.tok.kind != tokComma {
+			break
 		}
 		p.advance()
-		doc, err := p.parseDocumentOperand()
-		return doc, true, UpdateAssignment{}, err
 	}
+	if group {
+		if err := p.expect(tokRParen, "')' after UPDATE targets"); err != nil {
+			return err
+		}
+	}
+	if err := p.expect(tokEq, "'=' after UPDATE target"); err != nil {
+		return err
+	}
+	if group {
+		explicit := p.acceptKeyword(kwRow)
+		if err := p.expect(tokLParen, "'(' before UPDATE row values"); err != nil {
+			return err
+		}
+		if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
+			return newFeatureNotSupportedError(p.lx.src, p.tok.pos, "a subquery cannot yet supply a multi-column UPDATE assignment")
+		}
+		if !explicit && len(p.updateAssignments)-start == 1 {
+			return p.errHere("use ROW(value) for a single-column row assignment")
+		}
+	}
+	for i := start; i < len(p.updateAssignments); i++ {
+		if i > start {
+			if p.tok.kind != tokComma {
+				return p.errHere("number of columns does not match number of values")
+			}
+			p.advance()
+		}
+		if err := p.parseUpdateValue(&p.updateAssignments[i]); err != nil {
+			return err
+		}
+	}
+	if group {
+		if p.tok.kind == tokComma {
+			return p.errHere("number of columns does not match number of values")
+		}
+		return p.expect(tokRParen, "')' after UPDATE row values")
+	}
+	return nil
+}
+
+func (p *Parser) parseUpdateTarget() error {
 	lhsPendingBase := len(p.pending)
 	path, err := p.parsePath(false)
 	if err != nil {
-		return Operand{}, false, UpdateAssignment{}, err
+		return err
 	}
 	if err := p.rejectQualifiedAssignmentTarget(
 		lhsPendingBase, path, p.upd.Table, p.upd.Alias, false,
 	); err != nil {
-		return Operand{}, false, UpdateAssignment{}, err
+		return err
 	}
 	if p.assignmentTargetHasDocumentRootAccessor(lhsPendingBase, path) ||
 		len(path.Segments) != 1 || path.Segments[0].IsIndex {
-		return Operand{}, false, UpdateAssignment{}, p.errfAt(path.Pos, "SET %s = ... must name one declared top-level column", path.Spec())
+		return p.errfAt(path.Pos, "SET %s = ... must name one declared top-level column", path.Spec())
 	}
 	column := path.Segments[0].Key
 	p.pending = p.pending[:lhsPendingBase]
 	if column == DocumentColumn || column == "$key" {
-		return Operand{}, false, UpdateAssignment{}, p.errfAt(path.Pos, "SET %s = ... names a reserved column", path.Spec())
+		return p.errfAt(path.Pos, "SET %s = ... names a reserved column", path.Spec())
 	}
-	if p.tok.kind != tokEq {
-		return Operand{}, false, UpdateAssignment{}, p.errfHere("expected '=' after %s", path.Spec())
+	if len(p.updateAssignments) >= maxClauseItems {
+		return p.errfAt(path.Pos, "UPDATE may assign at most %d columns", maxClauseItems)
 	}
-	p.advance()
+	for i := range p.updateAssignments {
+		if p.updateAssignments[i].Column == column {
+			return p.errfAt(path.Pos, "UPDATE assigns column %q more than once", column)
+		}
+	}
+	p.updateAssignments = append(p.updateAssignments, UpdateAssignment{Column: column, Pos: path.Pos})
+	return nil
+}
+
+func (p *Parser) parseUpdateValue(assignment *UpdateAssignment) error {
 	if p.atKeyword(kwDefault) {
 		defPos := p.tok.pos
 		p.advance()
-		return Operand{}, false, UpdateAssignment{
-			Column: column,
-			Pos:    path.Pos,
-			Value:  Operand{Kind: OperandDefault, Pos: defPos},
-		}, nil
+		assignment.Value = Operand{Kind: OperandDefault, Pos: defPos}
+		return nil
 	}
 	expr, err := p.parseScalarExpression(scalarUpdate)
 	if err != nil {
-		return Operand{}, false, UpdateAssignment{}, p.normalizeUpdateScalarError(err)
+		return p.normalizeUpdateScalarError(err)
 	}
 	if err := p.validateUpdateScalarExpression(expr); err != nil {
-		return Operand{}, false, UpdateAssignment{}, err
+		return err
 	}
-	assignment := UpdateAssignment{Column: column, Pos: path.Pos}
 	switch expr.Kind {
 	case ScalarLiteral:
 		assignment.Value = expr.Value
@@ -1517,7 +1575,7 @@ func (p *Parser) parseAssignment() (Operand, bool, UpdateAssignment, error) {
 			assignment.Expr = expr
 		}
 	}
-	return Operand{}, false, assignment, nil
+	return nil
 }
 
 // --- DELETE ------------------------------------------------------------------

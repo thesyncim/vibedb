@@ -155,15 +155,23 @@ func TestRowDescriptionTableOIDAndAttrNumSimpleAndTyped(t *testing.T) {
 			for i, name := range []string{"id", "name", "age", "email"} {
 				assertRowDescOrigin(t, starDesc, i, name, usersOID, int16(i+1))
 			}
-			// A qualified wildcard requests the complete document. Its
-			// attribute number is zero even when typed results are enabled.
-			docMsgs := c.query(`SELECT u.* FROM users AS u`)
+			qualified := c.query(`SELECT u.* FROM users AS u`)
+			requireWireOK(t, qualified)
+			qualifiedDesc := decodeRowDescription(t, find(t, qualified, msgRowDescription).body)
+			if len(qualifiedDesc) != len(starDesc) {
+				t.Fatalf("qualified star = %+v, want %+v", qualifiedDesc, starDesc)
+			}
+			for i, col := range starDesc {
+				assertRowDescOrigin(t, qualifiedDesc, i, col.name, usersOID, int16(i+1))
+			}
+			// The explicit document has no individual attribute number.
+			docMsgs := c.query(`SELECT u."$doc" FROM users AS u`)
 			requireWireOK(t, docMsgs)
 			docDesc := decodeRowDescription(t, find(t, docMsgs, msgRowDescription).body)
 			if len(docDesc) != 1 {
-				t.Fatalf("SELECT u.* FROM users AS u columns = %+v, want one document", docDesc)
+				t.Fatalf("document columns = %+v, want one document", docDesc)
 			}
-			assertRowDescOrigin(t, docDesc, 0, "*", usersOID, 0)
+			assertRowDescOrigin(t, docDesc, 0, "$doc", usersOID, 0)
 
 			// Expanded wildcard over a derived subquery preserves underlying table OID & 1-based attnum.
 			subMsgs := c.query(`SELECT * FROM (SELECT id, name FROM users) sub`)
@@ -272,14 +280,16 @@ func TestRowDescriptionTableOIDAndAttrNumDMLReturning(t *testing.T) {
 	assertRowDescOrigin(t, insColsDesc, 1, "item_name", itemsOID, nameAttr)
 	assertRowDescOrigin(t, insColsDesc, 2, "next_qty", 0, 0)
 
-	// INSERT ... RETURNING * (whole-document projection carries real tableOID, attrNum=0).
+	// RETURNING * uses the target table attributes in declaration order.
 	insStarMsgs := c.query(`INSERT INTO items (id, name, qty) VALUES (2, 'nut', 20) RETURNING *`)
 	requireWireOK(t, insStarMsgs)
 	insStarDesc := decodeRowDescription(t, find(t, insStarMsgs, msgRowDescription).body)
-	if len(insStarDesc) != 1 {
-		t.Fatalf("INSERT RETURNING * columns = %+v, want 1", insStarDesc)
+	if len(insStarDesc) != 3 {
+		t.Fatalf("INSERT RETURNING * columns = %+v, want 3", insStarDesc)
 	}
-	assertRowDescOrigin(t, insStarDesc, 0, "*", itemsOID, 0)
+	assertRowDescOrigin(t, insStarDesc, 0, "id", itemsOID, idAttr)
+	assertRowDescOrigin(t, insStarDesc, 1, "name", itemsOID, nameAttr)
+	assertRowDescOrigin(t, insStarDesc, 2, "qty", itemsOID, qtyAttr)
 
 	// UPDATE ... RETURNING id, name.
 	updMsgs := c.query(`UPDATE items SET name = 'washer' WHERE id = 1 RETURNING id, name`)

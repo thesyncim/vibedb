@@ -3709,16 +3709,14 @@ func (p *Parser) parseDerivedTableRef(
 	capture *correlationCapture,
 ) (TableRef, error) {
 	p.advance() // consume '('
-	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) {
-		return ref, p.errHere("expected SELECT after '(' in a derived table, optionally preceded by WITH definitions")
+	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && !p.atKeyword(kwValues) {
+		return ref, p.errHere("expected SELECT, WITH or VALUES in a derived table")
 	}
-	var query *SelectStmt
-	var err error
-	if capture == nil {
-		query, err = p.parseSubquery(false)
-	} else {
-		query, err = p.parseSubqueryScoped(false, &capture.scope, capture)
+	var scope *correlationRangeScope
+	if capture != nil {
+		scope = &capture.scope
 	}
+	query, err := p.parseSubqueryScopedInternal(false, scope, capture, true)
 	if err != nil {
 		return ref, err
 	}
@@ -3730,7 +3728,9 @@ func (p *Parser) parseDerivedTableRef(
 		return ref, p.errHere("a derived table requires a non-empty alias, written AS alias or directly after ')'")
 	}
 	if p.tok.kind == tokLParen {
-		return ref, p.rejectDerivedColumnAliasList()
+		if err := p.parseDerivedColumnAliases(query); err != nil {
+			return ref, err
+		}
 	}
 	ref.Kind = RelationDerived
 	ref.Query = query
@@ -3849,13 +3849,11 @@ func (p *Parser) finishCorrelationCapture(
 	return spec
 }
 
-// rejectDerivedColumnAliasList distinguishes a valid-but-unsupported SQL
-// column alias list from malformed punctuation. Refusing immediately at the
-// opening parenthesis would turn d(), d(id,), and d(id name) into 0A000 even
-// though those inputs are not valid instances of the feature. Walking this
-// small grammar first keeps protocol classification honest and retains the
-// same clause-item bound used by accepted identifier lists.
-func (p *Parser) rejectDerivedColumnAliasList() error {
+// A VALUES operand has a fixed width and synthetic names column1, column2,
+// etc. Replace the named prefix on this child only. A general SELECT may
+// defer its width (for instance until a wildcard is expanded).
+func (p *Parser) parseDerivedColumnAliases(query *SelectStmt) error {
+	values := query.Set != nil && query.Set.Root.Kind == SetValuesExpr
 	pos := p.tok.pos
 	p.advance() // consume '('
 	items := 0
@@ -3870,6 +3868,14 @@ func (p *Parser) rejectDerivedColumnAliasList() error {
 		default:
 			return p.errHere("expected a column name in the derived-table alias list")
 		}
+		if values {
+			if items >= len(query.Columns) {
+				return p.errHere("more column aliases than VALUES columns")
+			}
+			name := p.internToken(p.tok)
+			query.Columns[items].Alias = name
+			query.Set.Outputs[items].Name = name
+		}
 		items++
 		if items > maxClauseItems {
 			return p.errfAt(pos,
@@ -3877,6 +3883,10 @@ func (p *Parser) rejectDerivedColumnAliasList() error {
 		}
 		p.advance()
 		if p.tok.kind == tokRParen {
+			if values {
+				p.advance()
+				return nil
+			}
 			return newFeatureNotSupportedError(
 				p.lx.src,
 				pos,

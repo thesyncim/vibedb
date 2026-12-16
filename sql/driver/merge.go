@@ -120,6 +120,17 @@ func (c *conn) runMergeInternal(
 		args = argsCopy
 	}
 
+	// MERGE has its own projection. It still exposes one whole target
+	// document for a bare star. Its internal INSERT/UPDATE/DELETE must
+	// request that document explicitly so row widths match the prepared
+	// result even when the target has declared columns.
+	returningSQL := m.ReturningSQL
+	if wantReturning && m.Returning != nil && len(m.Returning.Columns) == 1 {
+		col := &m.Returning.Columns[0]
+		if col.Path != nil && len(col.Path.Segments) == 0 && col.Alias == "" {
+			returningSQL = `"$doc" AS "*"`
+		}
+	}
 	targetAlias := m.TargetAlias
 	if targetAlias == "" {
 		targetAlias = m.TargetTable
@@ -452,7 +463,7 @@ func (c *conn) runMergeInternal(
 							rollbackMerge()
 							return 0, nil, nil, pkErr
 						}
-						delSQL := buildMergeDeleteSQL(qTargetTable, m.TargetAlias, pkCols, wantReturning, m.ReturningSQL)
+						delSQL := buildMergeDeleteSQL(qTargetTable, m.TargetAlias, pkCols, wantReturning, returningSQL)
 						cols, rows, execErr := c.execMergeSubStmt(ctx, delSQL, pkVals, wantReturning)
 						if execErr != nil {
 							rollbackMerge()
@@ -493,7 +504,7 @@ func (c *conn) runMergeInternal(
 							rollbackMerge()
 							return 0, nil, nil, pkErr
 						}
-						updSQL := buildMergeUpdateSQL(qTargetTable, m.TargetAlias, cl.Assignments, pkCols, wantReturning, m.ReturningSQL)
+						updSQL := buildMergeUpdateSQL(qTargetTable, m.TargetAlias, cl.Assignments, pkCols, wantReturning, returningSQL)
 						subArgs := append(evalVals, pkVals...)
 						cols, rows, execErr := c.execMergeSubStmt(ctx, updSQL, subArgs, wantReturning)
 						if execErr != nil {
@@ -547,7 +558,7 @@ func (c *conn) runMergeInternal(
 						}
 						insSQL += " DEFAULT VALUES"
 						if wantReturning {
-							insSQL += " RETURNING " + m.ReturningSQL
+							insSQL += " RETURNING " + returningSQL
 						}
 					} else {
 						insertCols := cl.Columns
@@ -584,7 +595,7 @@ func (c *conn) runMergeInternal(
 								evalVals[vi] = mergeCellToGoArg(pcur.Cell(vi), limits.MaxDocumentBytes)
 							}
 						}
-						insSQL = buildMergeInsertSQL(qTargetTable, m.TargetAlias, insertCols, cl.ValueIsDefault, wantReturning, m.ReturningSQL)
+						insSQL = buildMergeInsertSQL(qTargetTable, m.TargetAlias, insertCols, cl.ValueIsDefault, wantReturning, returningSQL)
 					}
 					cols, rows, execErr := c.execMergeSubStmt(ctx, insSQL, evalVals, wantReturning)
 					if execErr != nil {
@@ -625,7 +636,7 @@ func (c *conn) runMergeInternal(
 		if m.TargetAlias != "" {
 			fromClause += " AS " + quoteSQLIdent(m.TargetAlias)
 		}
-		probeSQL := fmt.Sprintf("SELECT %s FROM %s WHERE FALSE", m.ReturningSQL, fromClause)
+		probeSQL := fmt.Sprintf("SELECT %s FROM %s WHERE FALSE", returningSQL, fromClause)
 		if probeStmt, pErr := c.prepareContext(ctx, probeSQL); pErr == nil {
 			if pr, qErr := probeStmt.QueryContext(ctx, nil); qErr == nil {
 				retCols = append([]string(nil), pr.Columns()...)

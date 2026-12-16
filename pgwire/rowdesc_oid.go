@@ -812,6 +812,20 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	if sel == nil || len(sel.Columns) == 0 {
 		return
 	}
+	// These built-ins return PostgreSQL int4, including calls with no FROM
+	// clause. A UNION may widen the output beyond the first branch's type.
+	if applyTyped && allowOID && len(cols) == len(sel.Columns) {
+		for i := range sel.Columns {
+			expr := sel.Columns[i].Scalar
+			if expr == nil || expr.Kind != sqlast.ScalarFunc || len(expr.Whens) != 1 {
+				continue
+			}
+			switch expr.Value.Text {
+			case "length", "char_length", "character_length", "octet_length":
+				cols[i].typ = typeInt4
+			}
+		}
+	}
 	hasPhys := hasPhysicalSource(sel, dmlTable, 0)
 	if !hasCandidateColumn(sel) || (!hasPhys && (!applyTyped || !hasEnrichableSource(sel, dmlTable, true, 0))) {
 		return
@@ -1292,7 +1306,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 	}
 
 	// Check whether every wildcard stayed an unexpanded whole-document column
-	// (qualified table wildcards, schemaless tables or RETURNING *).
+	// (explicit "$doc", a nested declaration or a schemaless table).
 	if len(sel.Columns) == len(cols) {
 		allUnexpanded := true
 		for i := range sel.Columns {

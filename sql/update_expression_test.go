@@ -206,3 +206,61 @@ func TestUpdateAssignmentPositionsSurviveParserReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateRowAssignment(t *testing.T) {
+	var parser Parser
+	var stmt Statement
+	for _, src := range []string{
+		"UPDATE t SET (a,b)=(b+?,a),c=? WHERE id=?",
+		"UPDATE t SET (a,b)=ROW(b+?,a),c=? WHERE id=?",
+		"UPDATE t SET (a,b)=(b+?,a),(c)=ROW(?) WHERE id=?",
+	} {
+		if err := parser.ParseStatement(&stmt, src); err != nil {
+			t.Fatal(src, err)
+		}
+		u := stmt.Update
+		if u.Params != 3 || len(u.Assignments) != 3 {
+			t.Fatalf("%s: %+v", src, u)
+		}
+		a, b, c := u.Assignments[0], u.Assignments[1], u.Assignments[2]
+		if a.Column != "a" || b.Column != "b" || c.Column != "c" || a.Expr.Right.Value.Ordinal != 0 || b.Expr.Path.Segments[0].Key != "a" || c.Value.Ordinal != 1 || u.Filter.Where.Value.Ordinal != 2 {
+			t.Fatalf("%s: %+v", src, u.Assignments)
+		}
+	}
+	for _, src := range []string{
+		"UPDATE t SET (a,b)=(1,2),a=3",
+		"UPDATE t SET a=1,(a,b)=(1,2)",
+		"UPDATE t SET (a,a)=(1,2)",
+		"UPDATE t SET (a,b)=(1,2,3)",
+		"UPDATE t SET (a,b)=ROW(1)",
+		"UPDATE t SET (a)=(1)",
+		"UPDATE t SET (a,b)=(SELECT x,y FROM s)",
+		"UPDATE t AS q SET (q.a,b)=(2,3)",
+		`UPDATE t SET (a,"$doc")=(2,3)`,
+	} {
+		if err := parser.ParseStatement(&stmt, src); err == nil {
+			t.Fatalf("accepted %s", src)
+		}
+	}
+}
+
+func BenchmarkUpdateRowParser(b *testing.B) {
+	for _, tc := range []struct{ name, sql string }{
+		{"columns", "UPDATE t SET a=b,b=a WHERE id=?"},
+		{"row", "UPDATE t SET (a,b)=(b,a) WHERE id=?"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var parser Parser
+			var stmt Statement
+			if err := parser.ParseStatement(&stmt, tc.sql); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := parser.ParseStatement(&stmt, tc.sql); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

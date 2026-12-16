@@ -1116,6 +1116,9 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 				),
 				catalogJoin: selectContainsJoin(tree.Insert.Source),
 			}
+			if len(tree.Insert.Columns) != 0 {
+				err = c.prepareInsertSelectFields(ctx, s.insertSource, tree.Insert.Table, tree.Insert.Columns)
+			}
 		}
 		if err == nil && tree.Kind == sqlast.KindInsert &&
 			tree.Insert.Returning != nil {

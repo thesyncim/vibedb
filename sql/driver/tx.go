@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"unsafe"
 
@@ -1945,14 +1944,7 @@ func (t *tx) stageInsertSelect(
 			"non-primary-key ON CONFLICT target must execute through the unique-index conflict path",
 		)
 	}
-	var colKeyJSON [][]byte
 	var rowDocBuf []byte
-	if len(insert.Columns) > 0 {
-		colKeyJSON = make([][]byte, len(insert.Columns))
-		for i, col := range insert.Columns {
-			colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
-		}
-	}
 	var conflictCandidates []seedDocument
 	cancellable := ctx.Done() != nil
 	row := 0
@@ -1972,22 +1964,8 @@ func (t *tx) stageInsertSelect(
 			}
 		}
 		var document []byte
-		if len(colKeyJSON) > 0 {
-			rowDocBuf = append(rowDocBuf[:0], '{')
-			for ci, keyBytes := range colKeyJSON {
-				if ci > 0 {
-					rowDocBuf = append(rowDocBuf, ',')
-				}
-				rowDocBuf = append(rowDocBuf, keyBytes...)
-				rowDocBuf = append(rowDocBuf, ':')
-				cell := cursor.Cell(ci)
-				if cell.IsNull() {
-					rowDocBuf = append(rowDocBuf, "null"...)
-				} else {
-					rowDocBuf = cell.AppendJSON(rowDocBuf)
-				}
-			}
-			rowDocBuf = append(rowDocBuf, '}')
+		if len(plan.fields) > 0 {
+			rowDocBuf = plan.appendRow(rowDocBuf[:0], &cursor, state.limits.MaxDocumentBytes)
 			document = append([]byte(nil), rowDocBuf...)
 		} else {
 			cell := cursor.Cell(0)

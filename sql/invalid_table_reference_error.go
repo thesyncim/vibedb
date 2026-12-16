@@ -36,8 +36,8 @@ func newInvalidTableReferenceError(
 ) *InvalidTableReferenceError {
 	return &InvalidTableReferenceError{
 		ParseError: parseErrorAt(src, pos, fmt.Sprintf(
-			"invalid reference to target table %q after it was aliased as %q",
-			table, alias,
+			"invalid reference to FROM-clause entry for table %s",
+			quoteSQLIdentifier(table),
 		)),
 		Table: strings.Clone(table),
 		Alias: strings.Clone(alias),

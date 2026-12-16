@@ -66,7 +66,7 @@ func TestDeclaredStar(t *testing.T) {
 				rows.Close()
 			}
 			var raw []byte
-			if err := conn.QueryRowContext(ctx, "SELECT p.* FROM products AS p").Scan(&raw); err != nil || len(raw) == 0 || raw[0] != '{' {
+			if err := conn.QueryRowContext(ctx, `SELECT p."$doc" FROM products AS p`).Scan(&raw); err != nil || len(raw) == 0 || raw[0] != '{' {
 				t.Fatalf("qualified document = %s, %v", raw, err)
 			}
 		})
@@ -218,7 +218,7 @@ func TestDeclaredRenameDropTransaction(t *testing.T) {
 				t.Fatalf("committed row %d %d, %v", amount, id, err)
 			}
 			var raw string
-			if err := db.QueryRowContext(ctx, "SELECT o.* FROM orders AS o").Scan(&raw); err != nil || strings.Contains(raw, "\"extra\"") || strings.Contains(raw, "\"z\"") {
+			if err := db.QueryRowContext(ctx, `SELECT o."$doc" FROM orders AS o`).Scan(&raw); err != nil || strings.Contains(raw, "\"extra\"") || strings.Contains(raw, "\"z\"") {
 				t.Fatalf("dropped or renamed field retained: %q, %v", raw, err)
 			}
 		} else {
@@ -270,5 +270,117 @@ func TestDeclaredRenameBudgetRollback(t *testing.T) {
 	}
 	if got, ok := row.Cell(0).Int64(); !ok || got != 42 {
 		t.Fatalf("after rollback got %d,%v", got, ok)
+	}
+}
+
+func TestDeclaredReturningRowAssignments(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			var db *sql.DB
+			if mode == "file" {
+				db = openTestDB(t)
+			} else {
+				db = OpenMemory()
+				defer db.Close()
+			}
+			if _, err := db.ExecContext(ctx, "CREATE TABLE tally (id INTEGER PRIMARY KEY, z INTEGER DEFAULT 10, a INTEGER, label TEXT)"); err != nil {
+				t.Fatal(err)
+			}
+			check := func(src string, rows *sql.Rows, err error, wantID, wantZ, wantA int) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(src, err)
+				}
+				defer rows.Close()
+				cols, err := rows.Columns()
+				if err != nil || !slices.Equal(cols, []string{"id", "z", "a", "label"}) {
+					t.Fatalf("%s: columns %v, %v", src, cols, err)
+				}
+				var id, z, a int
+				var label string
+				if !rows.Next() {
+					t.Fatal(src, rows.Err())
+				}
+				if err := rows.Scan(&id, &z, &a, &label); err != nil || id != wantID || z != wantZ || a != wantA || label != "dog" {
+					t.Fatalf("%s: %d %d %d %q %v", src, id, z, a, label, err)
+				}
+				if rows.Next() || rows.Err() != nil {
+					t.Fatal(src, rows.Err())
+				}
+			}
+			const insert = "INSERT INTO tally (id,z,a,label) VALUES (1,5,7,'dog') RETURNING *"
+			rows, err := db.QueryContext(ctx, insert)
+			check(insert, rows, err, 1, 5, 7)
+			const change = "UPDATE tally AS x SET (z,a)=ROW(x.a+?,x.z) WHERE x.id=? RETURNING x.*"
+			st, err := db.PrepareContext(ctx, change)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			rows, err = st.QueryContext(ctx, 2, 1)
+			check(change, rows, err, 1, 9, 5)
+			rows, err = st.QueryContext(ctx, 3, 1)
+			check(change, rows, err, 1, 8, 9)
+			const copySQL = "INSERT INTO tally SELECT id+1,z,a+1,label FROM tally WHERE id=1 RETURNING *"
+			rows, err = db.QueryContext(ctx, copySQL)
+			check(copySQL, rows, err, 2, 8, 10)
+			const defaults = "UPDATE tally SET (z,a)=(DEFAULT,z) WHERE id=2 RETURNING *"
+			rows, err = db.QueryContext(ctx, defaults)
+			check(defaults, rows, err, 2, 10, 8)
+			const del = "DELETE FROM tally WHERE id=2 RETURNING *"
+			rows, err = db.QueryContext(ctx, del)
+			check(del, rows, err, 2, 10, 8)
+			const fromValues = "UPDATE tally AS t SET z=v.i FROM (VALUES(100,9),(105,7)) AS v(i,j) WHERE t.a=v.j RETURNING *"
+			rows, err = db.QueryContext(ctx, fromValues)
+			check(fromValues, rows, err, 1, 100, 9)
+			// A fractional expression must not be truncated or leave a partial insert.
+			if _, err := db.ExecContext(ctx, "INSERT INTO tally SELECT id+2,z,a+0.5,label FROM tally"); err == nil {
+				t.Fatal("accepted a fraction for an integer column")
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tally").Scan(&count); err != nil || count != 1 {
+				t.Fatalf("rows after rejection = %d, %v", count, err)
+			}
+		})
+	}
+}
+
+func BenchmarkDeclaredRowAssignment(b *testing.B) {
+	ctx := b.Context()
+	s := NewMemorySession()
+	defer s.Close()
+	for _, sql := range []string{"CREATE TABLE tally (id INTEGER PRIMARY KEY, z INTEGER, a INTEGER)", "INSERT INTO tally (id,z,a) VALUES (1,5,7)"} {
+		if _, err := s.Exec(ctx, sql); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ name, sql string }{
+		{"columns", "UPDATE tally SET z=a,a=z WHERE id=?"},
+		{"row", "UPDATE tally SET (z,a)=(a,z) WHERE id=?"},
+		{"bound_columns", "UPDATE tally SET z=?,a=? WHERE id=?"},
+		{"bound_row", "UPDATE tally SET (z,a)=(?,?) WHERE id=?"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			st, err := s.Prepare(ctx, tc.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.Close()
+			args := []any{int64(1)}
+			if strings.HasPrefix(tc.name, "bound_") {
+				args = []any{int64(5), int64(7), int64(1)}
+			}
+			if _, err := st.Exec(ctx, args); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				r, err := st.Exec(ctx, args)
+				if err != nil || r.RowsAffected != 1 {
+					b.Fatal(r, err)
+				}
+			}
+		})
 	}
 }

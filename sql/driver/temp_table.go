@@ -2568,34 +2568,12 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
-		var colKeyJSON [][]byte
-		if len(tree.Columns) > 0 {
-			colKeyJSON = make([][]byte, len(tree.Columns))
-			for i, col := range tree.Columns {
-				colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
-			}
-		}
+
 		rowIdx := 0
 		for srcCur.Next() {
 			var doc []byte
-			if len(tree.Columns) > 0 {
-				var rowBuf []byte
-				rowBuf = append(rowBuf, '{')
-				for ci, keyBytes := range colKeyJSON {
-					if ci > 0 {
-						rowBuf = append(rowBuf, ',')
-					}
-					rowBuf = append(rowBuf, keyBytes...)
-					rowBuf = append(rowBuf, ':')
-					cell := srcCur.Cell(ci)
-					if cell.IsNull() {
-						rowBuf = append(rowBuf, "null"...)
-					} else {
-						rowBuf = cell.AppendJSON(rowBuf)
-					}
-				}
-				rowBuf = append(rowBuf, '}')
-				doc = rowBuf
+			if len(s.insertSource.fields) > 0 {
+				doc = s.insertSource.appendRow(nil, &srcCur, limits.MaxDocumentBytes)
 			} else {
 				cell := srcCur.Cell(0)
 				if cell.Kind() != query.TypeJSON {
@@ -3295,35 +3273,12 @@ func (c *conn) execInsertPermFromTemp(
 		return nil, err
 	}
 
-	var colKeyJSON [][]byte
-	if len(tree.Columns) > 0 {
-		colKeyJSON = make([][]byte, len(tree.Columns))
-		for i, col := range tree.Columns {
-			colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
-		}
-	}
 	var docs []any
 	rowIdx := 0
 	for srcCur.Next() {
 		var docBytes []byte
-		if len(tree.Columns) > 0 {
-			var rowBuf []byte
-			rowBuf = append(rowBuf, '{')
-			for ci, keyBytes := range colKeyJSON {
-				if ci > 0 {
-					rowBuf = append(rowBuf, ',')
-				}
-				rowBuf = append(rowBuf, keyBytes...)
-				rowBuf = append(rowBuf, ':')
-				cell := srcCur.Cell(ci)
-				if cell.IsNull() {
-					rowBuf = append(rowBuf, "null"...)
-				} else {
-					rowBuf = cell.AppendJSON(rowBuf)
-				}
-			}
-			rowBuf = append(rowBuf, '}')
-			docBytes = rowBuf
+		if len(s.insertSource.fields) > 0 {
+			docBytes = s.insertSource.appendRow(nil, &srcCur, tempMutationLimits().MaxDocumentBytes)
 		} else {
 			cell := srcCur.Cell(0)
 			if cell.Kind() != query.TypeJSON {

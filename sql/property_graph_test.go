@@ -319,7 +319,7 @@ func TestPropertyGraphDDLRejections(t *testing.T) {
 		{"filter parameter", `CREATE PROPERTY GRAPH g VERTEX TABLES (people WHERE id = ? KEY (id))`, `?`, `a property graph element filter cannot contain parameters: a graph definition binds no values`, true},
 		{"filter subquery", `CREATE PROPERTY GRAPH g VERTEX TABLES (people WHERE EXISTS (SELECT 1 FROM accounts))`, `EXISTS`, `a property graph element filter cannot contain a subquery`, true},
 		{"filter aggregate", `CREATE PROPERTY GRAPH g VERTEX TABLES (people WHERE count(*) > 1)`, `(*)`, `an aggregate is not allowed in WHERE: rows are filtered before they are reduced; use HAVING`, false},
-		{"filter names the aliased table", `CREATE PROPERTY GRAPH g VERTEX TABLES (people AS p WHERE people.age > 1)`, `people.age`, `invalid reference to target table "people" after it was aliased as "p"`, false},
+		{"filter names the aliased table", `CREATE PROPERTY GRAPH g VERTEX TABLES (people AS p WHERE people.age > 1)`, `people.age`, `invalid reference to FROM-clause entry for table "people"`, false},
 		{"drop without name", `DROP PROPERTY GRAPH`, ``, `expected a property graph name`, false},
 		{"drop without GRAPH", `DROP PROPERTY g`, `g`, `expected GRAPH after PROPERTY`, false},
 		{"drop IF without EXISTS", `DROP PROPERTY GRAPH IF g`, `g`, `expected EXISTS after IF`, false},

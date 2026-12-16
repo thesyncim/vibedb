@@ -3,12 +3,14 @@
 [Client guide](../../docs/api/pgwire.md)
 
 Run upstream PostgreSQL regression scripts against VibeDB and inspect
-the differences. The suite uses `REL_18_6` at commit
+the differences. The disposable VibeDB server enables native typed results
+so `psql` formats declared values using PostgreSQL types. The suite uses `REL_18_6` at commit
 `724edf9bde9d356724ad384a2e196edc3c9f80f7`.
 
 A successful exit can still include SQL mismatches. Only tests listed
 in [approved-tests.txt](approved-tests.txt) require exact output. The
-list currently has no entries. Timeouts and client failures also fail
+list currently includes `delete` which checks aliases, hidden target names,
+affected rows and large text values. Timeouts and client failures also fail
 the run.
 
 ## Run
@@ -35,6 +37,25 @@ Each run writes `report.md`, `results.tsv`, `results/*.out`, `diffs/*.diff`,
 
 Add a script name to `approved-tests.txt` only after reviewing an exact match
 to lock it in as a non-regression contract.
+
+## Compare UPDATE statements with PostgreSQL
+
+Use PostgreSQL as the reference for SQL behavior. The SQLite comparison
+covers the subset shared by both engines.
+
+From `integration/pgcompat`, point `VIBEDB_PGDIFF_PG_DSN` at a disposable
+PostgreSQL 18.6 database and run the live update tests.
+
+```sh
+GOEXPERIMENT=simd go test -count=1 -v -run '^TestLivePostgresUpdates$' ./pgdiff
+```
+
+The [update tests](pgdiff/update_test.go) use private temporary tables in
+PostgreSQL. They run the same statements against VibeDB temporary and durable
+tables over the wire. They compare command tags (including affected counts),
+SQLSTATEs, transaction status, column names and returned values. They read
+the stored rows after successful updates, rollback and commit. Unordered
+`RETURNING` results are compared as multisets.
 
 ## Live PostgreSQL 18.6 Differential Oracle (`vibedb-pgdiff`)
 
@@ -68,7 +89,7 @@ live PostgreSQL test:
 ```sh
 cd integration/pgcompat
 GOEXPERIMENT=simd go test -race -v -count=1 ./...
-# With live PostgreSQL 18.6:
+# Use a dedicated test database. The generator creates and drops its tables.
 VIBEDB_PGDIFF_PG_DSN="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" \
-  GOEXPERIMENT=simd go test -race -v -count=1 ./pgdiff -run TestLivePostgresDifferential
+  GOEXPERIMENT=simd go test -race -v -count=1 ./pgdiff -run '^TestLivePostgres'
 ```

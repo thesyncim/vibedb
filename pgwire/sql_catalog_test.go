@@ -310,12 +310,12 @@ func TestSQLCatalogInsertReturning(t *testing.T) {
 	}
 
 	whole := c.query(
-		`INSERT INTO users VALUES ({"id":"c","name":"Lin"}) RETURNING *`,
+		`INSERT INTO users VALUES ({"id":"c","name":"Lin"}) RETURNING "$doc"`,
 	)
 	rows = rowsOf(t, whole)
 	if len(rows) != 1 ||
 		string(rows[0][0]) != `{"id":"c","name":"Lin"}` {
-		t.Fatalf("simple INSERT RETURNING * rows = %q", rows)
+		t.Fatalf("simple INSERT RETURNING $doc rows = %q", rows)
 	}
 	if got := commandTagOf(t, whole); got != "INSERT 0 1" {
 		t.Fatalf("simple INSERT RETURNING tag = %q", got)

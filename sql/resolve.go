@@ -35,8 +35,22 @@ func (p *Parser) ParseStatementWithCatalog(ctx context.Context, dst *Statement, 
 	if err := p.ParseStatement(dst, src); err != nil {
 		return err
 	}
-	if catalog != nil && dst.Kind == KindSelect && dst.Select != nil {
-		if err := p.expandDeclaredStar(src, dst.Select); err != nil {
+	if catalog == nil {
+		return nil
+	}
+	var projection *SelectStmt
+	switch dst.Kind {
+	case KindSelect:
+		projection = dst.Select
+	case KindInsert:
+		projection = dst.Insert.Returning
+	case KindUpdate:
+		projection = dst.Update.Returning
+	case KindDelete:
+		projection = dst.Delete.Returning
+	}
+	if projection != nil {
+		if err := p.expandDeclaredStar(projection); err != nil {
 			*dst = Statement{}
 			return err
 		}
@@ -73,15 +87,14 @@ func (p *Parser) declaredPath(name string, pos int) *PathExpr {
 	return path
 }
 
-// A bare star over one declared table projects its columns. A qualified
-// alias.* still selects the complete document, including undeclared fields.
-func (p *Parser) expandDeclaredStar(src string, sel *SelectStmt) error {
+// Both * and alias.* expand on one declared table. The explicit "$doc"
+// path carries its own alias, so it remains one complete document.
+func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
 	if len(sel.Columns) != 1 || len(sel.From) != 1 || sel.From[0].Kind != RelationTable || sel.Set != nil {
 		return nil
 	}
 	col := sel.Columns[0]
-	if col.Path == nil || len(col.Path.Segments) != 0 || col.Agg != AggNone || col.Alias != "" ||
-		col.Pos < 0 || col.Pos >= len(src) || src[col.Pos] != '*' {
+	if col.Path == nil || len(col.Path.Segments) != 0 || col.Agg != AggNone || col.Alias != "" {
 		return nil
 	}
 	names, err := p.declaredColumns(sel.From[0].Name, col.Pos)

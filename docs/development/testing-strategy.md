@@ -21,6 +21,14 @@ shows which rows survived a crash.
 | Allocation or concurrency | Run allocation checks and the race detector | [Allocation gate](../../bench/gate/README.md) and [build guide](build-and-test.md) |
 | Deployment | Run the built binaries under process faults | [Qualification workflows](../qualification/README.md) |
 
+### PostgreSQL behavior
+
+Use [PostgreSQL 18.6](../../integration/pgcompat/README.md) to settle dialect
+differences. The live `UPDATE` tests compare returned rows, stored data,
+command tags and SQLSTATEs for temporary and durable tables. The upstream
+regression scripts also check client formatting. Inspect their individual
+results because the runner only enforces exact matches for approved scripts.
+
 ### Check SELECT results against SQLite
 
 [Small regression cases](../../internal/sqllogictest/testdata/sqlite_conditions.test)

@@ -24,7 +24,7 @@ func (e *QualifiedAssignmentTargetError) Unwrap() error {
 }
 
 func (e *QualifiedAssignmentTargetError) SQLHint() string {
-	return "SET target columns cannot be qualified."
+	return "SET target columns cannot be qualified with the relation name."
 }
 
 func newQualifiedAssignmentTargetError(

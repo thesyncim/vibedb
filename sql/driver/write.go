@@ -30,13 +30,77 @@ var errNoLastInsertID = errors.New("vibedb: LastInsertId is unavailable; primary
 
 // insertSelectPlan is the driver-owned catalog binding for the independently
 // compiled source of INSERT ... SELECT. The query.Statement itself is owned
-// and released by DMLStatement; this sidecar retains only immutable routing
-// metadata computed once at prepare time.
+// and released by DMLStatement. Prepare the routing and target fields once
+// so each execution can reuse the same encoded keys.
 type insertSelectPlan struct {
 	statement    *query.Statement
 	tree         *sqlast.SelectStmt
 	dependencies []physicalDependency
 	catalogJoin  bool
+	fields       []insertSelectField
+}
+
+type insertSelectField struct {
+	key     []byte
+	integer bool
+}
+
+func (c *conn) prepareInsertSelectFields(ctx context.Context, plan *insertSelectPlan, table string, columns []*sqlast.PathExpr) error {
+	if c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return err
+		}
+		defer c.db.mu.RUnlock()
+	}
+	meta := c.columnTableMetaLocked(table)
+	plan.fields = make([]insertSelectField, len(columns))
+	var buf [128]byte
+	for i, col := range columns {
+		key := col.Segments[0].Key
+		field := &plan.fields[i]
+		field.key = append(appendJSONString(nil, key), ':')
+		if meta == nil || meta.Schema == nil {
+			continue
+		}
+		ptr := appendUpdateColumnPointer(buf[:0], key)
+		for j := range meta.Schema.Fields {
+			decl := &meta.Schema.Fields[j]
+			if decl.Path == string(ptr) {
+				field.integer = store.SchemaType(decl.Types)&^store.SchemaNull == store.SchemaInteger
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// Computed SQL numbers may have exact exponent notation (e.g. 1e1). A
+// declared integer needs the plain spelling. Never round a fractional value
+// or convert through float64, and leave decimal or document columns untouched.
+func (plan *insertSelectPlan) appendRow(dst []byte, cursor *query.Cursor, maxBytes int) []byte {
+	dst = append(dst, '{')
+	var buf [32]byte
+	for i, field := range plan.fields {
+		if i != 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, field.key...)
+		cell := cursor.Cell(i)
+		if field.integer && cell.Kind() == query.TypeNumber {
+			if v, ok := cell.Int64(); ok {
+				dst = strconv.AppendInt(dst, v, 10)
+				continue
+			}
+			if raw := cell.Payload(); len(raw) != 0 {
+				if integer, ok := canonicalComputedIntegerInto(buf[:0], raw, maxBytes-len(dst)); ok {
+					dst = append(dst, integer...)
+					continue
+				}
+			}
+		}
+		dst = cell.AppendJSON(dst)
+	}
+	return append(dst, '}')
 }
 
 const insertSelectIntermediateResource = "INSERT SELECT source, atomic staging, and RETURNING"
@@ -1819,14 +1883,7 @@ func (c *conn) insertSelectLocked(
 	}()
 	c.pointDocs.Reset()
 	conflictScratch := c.pointRaw[:0]
-	var colKeyJSON [][]byte
 	var rowDocBuf []byte
-	if len(tree.Columns) > 0 {
-		colKeyJSON = make([][]byte, len(tree.Columns))
-		for i, col := range tree.Columns {
-			colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
-		}
-	}
 	stagedBytes := 0
 	cancellable := ctx.Done() != nil
 	row := 0
@@ -1846,22 +1903,8 @@ func (c *conn) insertSelectLocked(
 			}
 		}
 		var document []byte
-		if len(colKeyJSON) > 0 {
-			rowDocBuf = append(rowDocBuf[:0], '{')
-			for ci, keyBytes := range colKeyJSON {
-				if ci > 0 {
-					rowDocBuf = append(rowDocBuf, ',')
-				}
-				rowDocBuf = append(rowDocBuf, keyBytes...)
-				rowDocBuf = append(rowDocBuf, ':')
-				cell := cursor.Cell(ci)
-				if cell.IsNull() {
-					rowDocBuf = append(rowDocBuf, "null"...)
-				} else {
-					rowDocBuf = cell.AppendJSON(rowDocBuf)
-				}
-			}
-			rowDocBuf = append(rowDocBuf, '}')
+		if len(source.fields) > 0 {
+			rowDocBuf = source.appendRow(rowDocBuf[:0], &cursor, limits.MaxDocumentBytes)
 			document = append([]byte(nil), rowDocBuf...)
 		} else {
 			cell := cursor.Cell(0)
