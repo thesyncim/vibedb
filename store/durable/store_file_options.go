@@ -1605,9 +1605,17 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		if resident <= reservedWithoutArena {
 			primaryOverlayTargetBytes = 0
 		} else {
+			spare := resident - reservedWithoutArena
+			// Indexed stores share the cache between the exact-index fold and
+			// the buffered primary window. Giving the overlay every spare byte
+			// can leave fewer zones than even the fixed fold reservation and
+			// force a checkpoint on every write. Split the slack between the
+			// overlay and dirty extents, retaining the minimum usable arena.
+			if exactIndexPages != 0 && spare > 64<<10 {
+				spare = max(spare/2, 64<<10)
+			}
 			primaryOverlayTargetBytes = min(
-				primaryOverlayTargetBytes,
-				(resident-reservedWithoutArena)/uint64(o.PageSize)*uint64(o.PageSize),
+				primaryOverlayTargetBytes, spare/uint64(o.PageSize)*uint64(o.PageSize),
 			)
 		}
 	}
