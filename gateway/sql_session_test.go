@@ -346,21 +346,3 @@ func TestNamedGraphSQLSession(t *testing.T) {
 		})
 	}
 }
-
-func TestClosedGatewayDetachesGraph(t *testing.T) {
-	db := unifiedSession(t, "gateway-shards").(*SQLSession)
-	session := db.session
-	reader := session.graph
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if session.graph != nil || session.scalarGraph.Reader != nil || session.backend != nil {
-		t.Fatal("closed session retained the graph or its owner")
-	}
-	if _, err := session.Tables(t.Context()); !errors.Is(err, driver.ErrSessionClosed) {
-		t.Fatal(err)
-	}
-	if n, ok, err := reader.Distance(t.Context(), 0, 2); err != nil || !ok || n != 2 {
-		t.Fatal("session closed a shared reader", n, ok, err)
-	}
-}

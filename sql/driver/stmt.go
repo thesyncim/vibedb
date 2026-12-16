@@ -431,13 +431,17 @@ func (s *stmt) queryRowsCandidates(
 		return nil, errors.New("vibedb: statement is closed")
 	}
 	if g := s.conn.exec.Options.Graph; g != nil {
-		if catalog, ok := g.Catalog.(*sessionGraphs); ok {
-			catalog.scalar = s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
-			defer catalog.finish()
-		}
 		previous := g.Context
 		g.Context = ctx
-		defer func() { g.Context = previous }()
+		if catalog, ok := g.Catalog.(*sessionGraphs); ok {
+			catalog.scalar = s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
+		}
+		defer func() {
+			if catalog, ok := g.Catalog.(*sessionGraphs); ok {
+				catalog.finish()
+			}
+			g.Context = previous
+		}()
 	}
 	if s.mutationCTE {
 		if candidateRead {

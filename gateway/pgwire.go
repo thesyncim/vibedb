@@ -838,11 +838,6 @@ func (s *postgresSession) Close() error {
 		s.scalarExec = nil
 	}
 	s.materializedArena = nil
-	// A retained portal or statement may still point at this closed session.
-	// Detach borrowed graph routes and the backend that supplied them.
-	s.graph, s.backend, s.seqSession = nil, nil, nil
-	s.scalarGraph = query.GraphBinding{}
-	s.paramTextBuf, s.txWrites, s.savepoints = nil, nil, nil
 	return nil
 }
 
@@ -943,9 +938,6 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 	return true
 }
 func (s *postgresSession) Tables(ctx context.Context) ([]driver.TableInfo, error) {
-	if s.state == driver.SessionClosed {
-		return nil, driver.ErrSessionClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

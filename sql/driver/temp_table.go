@@ -47,8 +47,6 @@ func (s *tempSeqState) clone() *tempSeqState {
 
 // tempTable holds one session-scoped in-memory temporary table.
 type tempTable struct {
-	fks             []memoryFK
-	incoming        int
 	materialization *viewMeta
 	name            string
 	meta            *tableMeta
@@ -61,6 +59,8 @@ type tempTable struct {
 	docs            map[string][]byte
 	order           []string
 	rowTail         []byte // unused bytes only. Clones never inherit this writable tail.
+	fks             []memoryFK
+	incoming        int
 }
 
 func (t *tempTable) clone() *tempTable {

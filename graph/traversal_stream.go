@@ -196,26 +196,19 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 		b[37] |= 2
 	}
 	if err := writeIDs(c.writer, b, requestHeader, q.Sources); err != nil {
-		return c.fail(err)
+		c.failed = err
+		return err
 	}
-	var err error
-	p.IDs, err = readIDs(c.reader, b, responseHeader, p.IDs, q.pageWords()+len(q.Sources))
-	if err == ErrMissingView {
+	p.IDs, c.failed = readIDs(c.reader, b, responseHeader, p.IDs, q.pageWords()+len(q.Sources))
+	if c.failed == ErrMissingView {
+		c.failed = nil
 		return ErrMissingView
 	}
-	if err != nil {
-		return c.fail(err)
+	if c.failed != nil {
+		return c.failed
 	}
 	p.Next = le.Uint64(b[8:])
 	return nil
-}
-
-// A terminal error poisons this route. Drop borrowed references without
-// closing the caller's stream. Missing views are retryable on the same stream.
-func (c *TraversalClient) fail(err error) error {
-	c.failed = err
-	c.reader, c.writer, c.bulk = nil, nil, nil
-	return err
 }
 
 // ServeTraversal serves one trusted stream until EOF or the first error.
