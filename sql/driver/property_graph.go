@@ -301,11 +301,11 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 			return err
 		}
 		if read {
-			if uint64(len(v.docs)) > math.MaxUint32 {
+			if uint64(v.rows.count) > math.MaxUint32 {
 				return ErrGraphLimit
 			}
 			w.vertices, w.edges, w.indexes = v, e, indexes
-			w.count = uint32(len(v.docs))
+			w.count = uint32(v.rows.count)
 			w.graph = p
 		}
 		return nil

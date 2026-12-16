@@ -56,7 +56,7 @@ func (w *graphWalk) encoded(id uint32) []byte {
 func (w *graphWalk) contains(id uint32) (bool, error) {
 	key := w.encoded(id)
 	if w.vertices != nil {
-		return w.vertices.docs[string(key)] != nil, nil
+		return w.vertices.rows.get(byteview.String(key)) != nil, nil
 	}
 	if w.vtx != nil {
 		return w.vtx.contains(byteview.String(key))
@@ -143,7 +143,7 @@ func (w *graphWalk) expand(id uint32) error {
 				return err
 			}
 			s := f.slot(i)
-			if err := w.accept(w.edges.docs[s.child]); err != nil {
+			if err := w.accept(w.edges.rows.get(s.child)); err != nil {
 				return err
 			}
 			i = s.next

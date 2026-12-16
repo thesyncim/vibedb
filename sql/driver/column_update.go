@@ -599,7 +599,13 @@ func applyColumnAssignmentsInto(
 		updated = scratch.doc[:0]
 	}
 	if cap(updated) < updatedBytes {
-		updated = make([]byte, 0, updatedBytes)
+		size := updatedBytes
+		if scratch != nil && size <= maxRetainedFlatInsertBuf {
+			// Reserve room for wider numbers and keys. Growing by a byte
+			// on each new digit defeats reuse across variable-width rows.
+			size = min(maxRetainedFlatInsertBuf, max(size, 64, cap(updated)*2))
+		}
+		updated = make([]byte, 0, size)
 	}
 	if scratch != nil && cap(updated) <= maxRetainedFlatInsertBuf {
 		scratch.doc = updated

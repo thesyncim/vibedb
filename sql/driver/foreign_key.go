@@ -995,8 +995,8 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 		}
 	}
 	if p.memory != nil {
-		doc, ok := p.memory.tables[tableName].docs[key]
-		return doc, ok, nil
+		doc := p.memory.tables[tableName].rows.get(key)
+		return doc, doc != nil, nil
 	}
 	snap, err := p.getSnapshot(tableName)
 	if err != nil || snap == nil {
@@ -1085,7 +1085,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			}
 		}
 		if p.memory != nil {
-			return p.memory.tables[parentName].docs[keyStr] != nil, nil
+			return p.memory.tables[parentName].rows.get(keyStr) != nil, nil
 		}
 		snap, err := p.getSnapshot(parentName)
 		if err != nil || snap == nil {
@@ -1158,11 +1158,11 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	}
 	if p.memory != nil {
 		parent := p.memory.tables[parentName]
-		for _, k := range parent.order {
+		for k, doc := range parent.rows.all {
 			if p.isKeyShadowed(parentName, k) {
 				continue
 			}
-			if found, err := docMatches(parent.docs[k]); err != nil || found {
+			if found, err := docMatches(doc); err != nil || found {
 				return found, err
 			}
 		}

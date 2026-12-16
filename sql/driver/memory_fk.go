@@ -208,7 +208,7 @@ func (tc *tempCatalog) checkDirectFKs(t *tempTable, doc []byte) error {
 			return err
 		}
 		ref := t.meta.ForeignKeys[i]
-		if len(f.scratch) > 0 && tc.tables[ref.RefTable].docs[string(f.scratch)] == nil {
+		if len(f.scratch) > 0 && tc.tables[ref.RefTable].rows.get(byteview.String(f.scratch)) == nil {
 			f.scratch = nil
 			return fkViolationError(t.name, ref.Name, ref.RefTable)
 		}
@@ -244,16 +244,16 @@ func (p *fkMutationPlan) commitMemory(ctx context.Context) error {
 		if !tableHasUniqueIndexes(p.db.tables[name]) {
 			continue
 		}
-		docs := maps.Clone(t.docs)
+		rows := t.rows.clone()
 		for _, key := range p.editOrder[name] {
 			ed := p.edits[name][key]
 			if ed.remove {
-				delete(docs, key)
+				rows.remove(key)
 			} else {
-				docs[key] = ed.newDoc
+				rows.put(key, ed.newDoc)
 			}
 		}
-		if err := validateTempUniqueIndexOverDocs(t, t.meta.Indexes, docs); err != nil {
+		if err := validateTempUniqueIndexOverDocs(t, t.meta.Indexes, &rows); err != nil {
 			return err
 		}
 	}
@@ -262,26 +262,21 @@ func (p *fkMutationPlan) commitMemory(ctx context.Context) error {
 	}
 	for _, name := range p.dirtyTables {
 		t := p.memory.tables[name]
-		deleted := false
 		for _, key := range p.editOrder[name] {
 			ed := p.edits[name][key]
 			if ed.remove {
 				for i := range t.fks {
 					t.fks[i].unlink(key)
 				}
-				delete(t.docs, key)
-				deleted = true
+				t.rows.remove(key)
 				continue
 			}
-			t.appendDoc(key, ed.newDoc)
+			owned, _ := t.rows.put(key, ed.newDoc)
 			for i := range t.fks {
 				// validateAllFinalOutgoingFKs already checked these exact bytes.
 				_ = t.fks[i].encode(ed.newDoc)
 			}
-			t.publishFKs(key)
-		}
-		if deleted {
-			t.order = slices.DeleteFunc(t.order, func(k string) bool { return t.docs[k] == nil })
+			t.publishFKs(owned)
 		}
 	}
 	return nil
@@ -301,7 +296,7 @@ func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk for
 			}
 			key := f.slot(slot).child
 			if !p.isKeyShadowed(name, key) {
-				rows = append(rows, fkMatchedRow{key: key, doc: t.docs[key]})
+				rows = append(rows, fkMatchedRow{key: key, doc: t.rows.get(key)})
 				if (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) &&
 					(fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
 					break

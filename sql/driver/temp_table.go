@@ -21,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const tempRowIDField = "__vibedb_temp_rowid"
@@ -56,9 +55,7 @@ type tempTable struct {
 	syntheticPK     bool
 	nextRowID       int64
 	onCommit        sqlast.TempTableOnCommit
-	docs            map[string][]byte
-	order           []string
-	rowTail         []byte // unused bytes only. Clones never inherit this writable tail.
+	rows            memoryRows
 	fks             []memoryFK
 	incoming        int
 }
@@ -88,11 +85,7 @@ func (t *tempTable) cloneRows() *tempTable {
 		syntheticPK:     t.syntheticPK,
 		nextRowID:       t.nextRowID,
 		onCommit:        t.onCommit,
-		docs:            maps.Clone(t.docs),
-		order:           slices.Clone(t.order),
-	}
-	if cp.docs == nil {
-		cp.docs = make(map[string][]byte)
+		rows:            t.rows.clone(),
 	}
 	return cp
 }
@@ -118,70 +111,15 @@ func (t *tempTable) documentKey(document []byte, maxKeyBytes int) (string, error
 	return tableDocumentKey(t.asTableWrapper(), document, maxKeyBytes)
 }
 
-// ownRow freezes the key and value together. Never recycle published bytes:
-// readers and transaction snapshots can outlive a delete or rollback.
-func (t *tempTable) ownRow(key string, doc []byte) (string, []byte) {
-	n := len(key) + len(doc)
-	buf := t.rowTail
-	if n > 2048 {
-		buf = make([]byte, n)
-	} else {
-		if len(buf) < n {
-			buf = make([]byte, 4096)
-		}
-		t.rowTail = buf[n:]
-	}
-	copy(buf, key)
-	copy(buf[len(key):], doc)
-	return byteview.String(buf[:len(key)]), buf[len(key):n:n]
-}
-
-func (t *tempTable) appendDoc(key string, doc []byte) {
-	if _, exists := t.docs[key]; !exists {
-		t.order = append(t.order, key)
-	}
-	t.docs[key] = doc
-}
-
-func (t *tempTable) deleteKey(key string) bool {
-	if _, exists := t.docs[key]; !exists {
-		return false
-	}
-	delete(t.docs, key)
-	// Reinserting a key must not revive its previous position.
-	t.order = slices.DeleteFunc(t.order, func(k string) bool { return k == key })
-	return true
-}
-
-func (t *tempTable) liveOrder() []string {
-	if len(t.docs) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(t.docs))
-	for _, k := range t.order {
-		if _, ok := t.docs[k]; ok {
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
 func (t *tempTable) truncateRows() {
-	t.rowTail = nil
+	t.rows = memoryRows{}
 	for i := range t.fks {
 		t.fks[i].reset()
 	}
-	clear(t.docs)
-	clear(t.order)
-	t.order = t.order[:0]
 }
 
 func (t *tempTable) populateTable(col *store.Table, injectRowID bool) error {
-	for _, key := range t.order {
-		doc, ok := t.docs[key]
-		if !ok {
-			continue
-		}
+	for key, doc := range t.rows.all {
 		payload := doc
 		if injectRowID {
 			payload = injectTempRowID(doc, key)
@@ -246,6 +184,7 @@ type tempSavepointFrame struct {
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
+	insertDocs    [][]byte
 	updateScratch *memoryUpdateScratch
 	extensions    *ext.Manager
 	readSnapshot  store.DatabaseSnapshot
@@ -1089,7 +1028,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 			if len(keys) <= 1 {
 				source := query.FromSnapshot(store.Snapshot{})
 				if len(keys) == 1 {
-					if doc, ok := tbl.docs[keys[0]]; ok {
+					if doc := tbl.rows.get(keys[0]); doc != nil {
 						s.conn.pointSource.Bind(doc)
 						source = query.FromValidatedRaw(&s.conn.pointSource)
 					}
@@ -1696,7 +1635,6 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		primaries:   tablePrimaries,
 		syntheticPK: syntheticPK,
 		onCommit:    ct.OnCommit,
-		docs:        make(map[string][]byte),
 	}
 	for _, fk := range meta.ForeignKeys {
 		tc.tables[fk.RefTable].incoming++
@@ -1797,8 +1735,6 @@ func (c *conn) execCreateTempTableAsSelect(
 		schema:      schema,
 		syntheticPK: true,
 		onCommit:    ct.OnCommit,
-		docs:        make(map[string][]byte, len(collected)),
-		order:       make([]string, 0, len(collected)),
 	}
 
 	colKeyJSON := make([][]byte, len(cols))
@@ -1835,7 +1771,7 @@ func (c *conn) execCreateTempTableAsSelect(
 			doc = buf
 		}
 		key := tbl.nextSyntheticKey()
-		tbl.appendDoc(key, doc)
+		tbl.rows.insert(key, doc)
 	}
 
 	tc.tables[name] = tbl
@@ -1964,7 +1900,7 @@ func (c *conn) execCreateTempIndex(ctx context.Context, s *stmt) (sqldriver.Resu
 		Unique: def.Unique,
 	}
 	if def.Unique {
-		if err := validateTempUniqueIndexOverDocs(tbl, []indexMeta{newIdx}, tbl.docs); err != nil {
+		if err := validateTempUniqueIndexOverDocs(tbl, []indexMeta{newIdx}, &tbl.rows); err != nil {
 			return nil, err
 		}
 	}
@@ -2182,16 +2118,12 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		if !ok {
 			return nil, fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
 		}
-		for _, k := range next.order {
-			doc, ok := next.docs[k]
-			if !ok {
-				continue
-			}
+		for k, doc := range next.rows.all {
 			updated, err := RewriteJSONDocumentDropColumn(doc, colName, limits.MaxDocumentBytes)
 			if err != nil {
 				return nil, err
 			}
-			next.docs[k] = updated
+			next.rows.put(k, updated)
 		}
 		if c.memory != nil {
 			c.temps.alterOwnedSequenceColumn(bare, colName, "")
@@ -2296,16 +2228,12 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}); err != nil {
 			return nil, err
 		}
-		for _, k := range next.order {
-			doc, ok := next.docs[k]
-			if !ok {
-				continue
-			}
+		for k, doc := range next.rows.all {
 			updated, err := rewriteJSONDocumentRenameColumn(doc, oldCol, def.NewName, limits.MaxDocumentBytes)
 			if err != nil {
 				return nil, err
 			}
-			next.docs[k] = updated
+			next.rows.put(k, updated)
 		}
 		if c.memory != nil {
 			c.temps.alterOwnedSequenceColumn(bare, oldCol, def.NewName)
@@ -2438,11 +2366,7 @@ func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.Schema
 func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) error {
 	var tape []vibejson.IndexEntry
 	seqProv := c.activeSeqProvider()
-	for _, k := range tbl.order {
-		doc, ok := tbl.docs[k]
-		if !ok {
-			continue
-		}
+	for k, doc := range tbl.rows.all {
 		var err error
 		doc, err = applyColumnDefaultsAndIdentityOnly(doc, tbl.meta, limits.MaxDocumentBytes, sqlast.InsertOverridingNone, seqProv)
 		if err != nil {
@@ -2458,14 +2382,14 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 		if err := validateCheckConstraints(tbl.meta, doc); err != nil {
 			return err
 		}
-		tbl.docs[k] = doc
+		tbl.rows.put(k, doc)
 	}
 	return nil
 }
 
 // --- Temp DML ----------------------------------------------------------------
 
-func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, docs map[string][]byte) error {
+func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *memoryRows) error {
 	compiled, err := compileUniqueIndexes(indexes)
 	if err != nil {
 		return err
@@ -2475,8 +2399,8 @@ func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, docs m
 	}
 	var scratch []byte
 	for _, idx := range compiled {
-		seen := make(map[string]string, len(docs))
-		for pk, doc := range docs {
+		seen := make(map[string]string, rows.count)
+		for pk, doc := range rows.all {
 			var participates bool
 			scratch, participates, err = appendUniqueTupleKey(scratch[:0], doc, idx)
 			if err != nil {
@@ -2590,9 +2514,18 @@ func (c *conn) execInsertTemp(
 	} else {
 		var single [1][]byte
 		candidateDocs = single[:0]
-		if len(tree.Rows) > 1 {
-			candidateDocs = make([][]byte, 0, len(tree.Rows))
+		if n := len(tree.Rows); n > 1 {
+			if n <= maxRetainedInsertSeeds {
+				c.temps.insertDocs = slices.Grow(c.temps.insertDocs[:0], n)
+				candidateDocs = c.temps.insertDocs
+				defer clear(candidateDocs[:n])
+			} else {
+				candidateDocs = make([][]byte, 0, n)
+			}
 		}
+		// Pack a batch into a reusable buffer. Cap each candidate at its
+		// own boundary before defaults or generated fields can append to it.
+		flat := c.flatInsertBuf[:0]
 		for i := range tree.Rows {
 			row := &tree.Rows[i]
 			var doc []byte
@@ -2607,16 +2540,19 @@ func (c *conn) execInsertTemp(
 					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv, tbl.meta,
 				)
 			} else {
-				var buf []byte
-				if len(tree.Rows) == 1 {
-					buf = c.flatInsertBuf[:0]
-				}
-				doc, err = encodeFlatInsertDocumentInto(
-					buf, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
+				start := len(flat)
+				flat, err = encodeFlatInsertDocumentInto(
+					flat, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
 					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated, tbl.meta,
 				)
-				if len(tree.Rows) == 1 && cap(doc) <= maxRetainedFlatInsertBuf {
-					c.flatInsertBuf = doc[:0]
+				if err != nil {
+					return nil, err
+				}
+				doc = flat[start:len(flat):len(flat)]
+				if cap(flat) <= maxRetainedFlatInsertBuf {
+					c.flatInsertBuf = flat[:0]
+				} else {
+					flat = nil
 				}
 			}
 			if err != nil {
@@ -2626,19 +2562,39 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
-	// A single explicit key with no secondary checks or RETURNING has
-	// no fallible work after appendDoc. Other statements need rollback.
+	// An append-only VALUES batch can roll back by removing its suffix.
+	// All input expressions have already run. No other session can observe
+	// these private rows. Cascades, updates and unique checks still stage
+	// separately when an existing row might change.
 	staged := tbl
 	var fkKeys []string
 	hasUnique := len(tbl.meta.Indexes) != 0 && tableHasUniqueIndexes(tbl.asTableWrapper())
-	stageRows := len(candidateDocs) != 1 || tbl.syntheticPK || hasUnique || returning != nil
+	batch := len(candidateDocs) > 1
+	stageRows := tbl.syntheticPK || hasUnique || returning != nil || batch && (conflictUpdate != nil || len(tbl.fks) != 0)
 	plannedFK := len(tbl.fks) != 0 && (stageRows || conflictUpdate != nil || !tbl.directFKs()) ||
 		tbl.incoming != 0 && conflictUpdate != nil
+	published := false
 	if plannedFK || stageRows {
 		staged = tbl.cloneRows()
+		// A successful staged statement replaces the live table. It may
+		// fill the unused suffix, which the original never reads. Cascades
+		// instead publish back into the original and need a separate tail.
+		if !plannedFK {
+			staged.rows.tail = tbl.rows.tail
+		}
+	} else if batch {
+		before := tbl.rows.count
+		defer func() {
+			if !published {
+				tbl.rows.rewind(before)
+			}
+		}()
 	}
 	var returningDocs [][]byte
-	batchSeen := make(map[string]struct{}, len(candidateDocs))
+	var batchSeen map[string]struct{}
+	if batch && conflictUpdate != nil {
+		batchSeen = make(map[string]struct{}, len(candidateDocs))
+	}
 	borrowInsertKey := staged == tbl && conflictUpdate == nil && len(staged.primaries) <= 1
 	if borrowInsertKey {
 		defer c.resetInsertKeyRaw()
@@ -2674,19 +2630,10 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
-		if !staged.syntheticPK {
-			if _, dupInBatch := batchSeen[key]; dupInBatch {
-				if tree.OnConflictDoNothing {
-					continue
-				}
-				if conflictUpdate != nil {
-					return nil, ErrUpsertCardinality
-				}
-				return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
-			}
+		if _, duplicate := batchSeen[key]; duplicate {
+			return nil, ErrUpsertCardinality
 		}
-		existing, exists := staged.docs[key]
-		if exists {
+		if existing := staged.rows.get(key); existing != nil {
 			if tree.OnConflictDoNothing {
 				continue
 			}
@@ -2721,14 +2668,15 @@ func (c *conn) execInsertTemp(
 				if newKey != key {
 					return nil, fmt.Errorf("%w: conflict update changed key from %q to %q", ErrUpdatePrimaryKey, key, newKey)
 				}
-				doc = append([]byte(nil), updatedDoc...)
-				staged.appendDoc(key, doc)
+				key, doc = staged.rows.put(key, updatedDoc)
 				if hasUnique {
-					if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); err != nil {
+					if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); err != nil {
 						return nil, err
 					}
 				}
-				batchSeen[key] = struct{}{}
+				if batchSeen != nil {
+					batchSeen[key] = struct{}{}
+				}
 				if plannedFK {
 					fkKeys = append(fkKeys, key)
 				}
@@ -2747,17 +2695,11 @@ func (c *conn) execInsertTemp(
 				return nil, err
 			}
 		}
-		var docCopy []byte
-		if borrowInsertKey {
-			key, docCopy = staged.ownRow(key, doc)
-		} else {
-			docCopy = append([]byte(nil), doc...)
-		}
-		staged.appendDoc(key, docCopy)
-		if len(staged.meta.Indexes) > 0 {
-			if uqErr := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); uqErr != nil {
+		key, docCopy := staged.rows.insert(key, doc)
+		if hasUnique {
+			if uqErr := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); uqErr != nil {
 				if tree.OnConflictDoNothing && tree.ConflictTarget == nil && len(tree.ConflictTargets) == 0 {
-					staged.deleteKey(key)
+					staged.rows.remove(key)
 					continue
 				}
 				return nil, uqErr
@@ -2768,7 +2710,9 @@ func (c *conn) execInsertTemp(
 		} else if len(tbl.fks) > 0 {
 			tbl.publishFKs(key)
 		}
-		batchSeen[key] = struct{}{}
+		if batchSeen != nil {
+			batchSeen[key] = struct{}{}
+		}
 		affected++
 		if returning != nil {
 			returningDocs = append(returningDocs, docCopy)
@@ -2796,8 +2740,8 @@ func (c *conn) execInsertTemp(
 		plan := c.memoryFKPlan()
 		var updates []fkRowUpdate
 		for _, k := range fkKeys {
-			old := tbl.docs[k]
-			doc := staged.docs[k]
+			old := tbl.rows.get(k)
+			doc := staged.rows.get(k)
 			plan.recordEdit(tbl.name, k, old, doc, false, old != nil)
 			if old != nil {
 				updates = append(updates, fkRowUpdate{oldDoc: old, newDoc: doc})
@@ -2810,6 +2754,7 @@ func (c *conn) execInsertTemp(
 	} else {
 		c.temps.tables[tbl.name] = staged
 	}
+	published = true
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}
@@ -2894,8 +2839,8 @@ func (c *conn) execUpdateTemp(
 				continue
 			}
 			seen[key] = struct{}{}
-			origDoc, ok := tbl.docs[key]
-			if !ok {
+			origDoc := tbl.rows.get(key)
+			if origDoc == nil {
 				continue
 			}
 			var newDoc []byte
@@ -2937,8 +2882,8 @@ func (c *conn) execUpdateTemp(
 			return nil, err
 		}
 		for _, key := range keys {
-			origDoc, ok := tbl.docs[key]
-			if !ok {
+			origDoc := tbl.rows.get(key)
+			if origDoc == nil {
 				continue
 			}
 			var newDoc []byte
@@ -2985,12 +2930,9 @@ func (c *conn) execUpdateTemp(
 		if err := validateCheckConstraints(staged.meta, doc); err != nil {
 			return nil, err
 		}
-		docCopy := append([]byte(nil), doc...)
 		changedKey := cand.oldKey
-		if staged.syntheticPK {
-			staged.docs[cand.oldKey] = docCopy
-		} else {
-			newKey, err := staged.documentKey(docCopy, limits.MaxKeyBytes)
+		if !staged.syntheticPK {
+			newKey, err := staged.documentKey(doc, limits.MaxKeyBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -2998,22 +2940,20 @@ func (c *conn) execUpdateTemp(
 				if len(assignments) == 0 {
 					return nil, fmt.Errorf("%w: replacement key %q does not match selected key %q", ErrUpdatePrimaryKey, newKey, cand.oldKey)
 				}
-				staged.deleteKey(cand.oldKey)
-				if _, dup := staged.docs[newKey]; dup {
+				staged.rows.remove(cand.oldKey)
+				if staged.rows.get(newKey) != nil {
 					return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
 				}
 				changedKey = newKey
-				staged.appendDoc(newKey, docCopy)
-			} else {
-				staged.docs[cand.oldKey] = docCopy
 			}
 		}
+		changedKey, docCopy := staged.rows.put(changedKey, doc)
 		if plan != nil {
-			old := tbl.docs[cand.oldKey]
+			old := tbl.rows.get(cand.oldKey)
 			if changedKey != cand.oldKey {
 				plan.recordEdit(tbl.name, cand.oldKey, old, nil, true, true)
 			}
-			plan.recordEdit(tbl.name, changedKey, tbl.docs[changedKey], docCopy, false, tbl.docs[changedKey] != nil)
+			plan.recordEdit(tbl.name, changedKey, tbl.rows.get(changedKey), docCopy, false, tbl.rows.get(changedKey) != nil)
 			updates = append(updates, fkRowUpdate{oldDoc: old, newDoc: docCopy})
 		}
 		if returning != nil {
@@ -3021,7 +2961,7 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 	if len(staged.meta.Indexes) > 0 && len(candidates) > 0 {
-		if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); err != nil {
+		if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); err != nil {
 			return nil, err
 		}
 	}
@@ -3123,7 +3063,7 @@ func (c *conn) execDeleteTemp(
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
 		}
 		for _, k := range keys {
-			if doc, ok := tbl.docs[k]; ok {
+			if doc := tbl.rows.get(k); doc != nil {
 				returningDocs = append(returningDocs, doc)
 			}
 		}
@@ -3140,14 +3080,14 @@ func (c *conn) execDeleteTemp(
 		*returned = cursor
 	}
 
-	before := len(tbl.docs)
+	before := tbl.rows.count
 	if tbl.incoming != 0 && len(keys) > 0 {
 		plan := c.memoryFKPlan()
 		for _, k := range keys {
-			plan.recordEdit(tbl.name, k, tbl.docs[k], nil, true, true)
+			plan.recordEdit(tbl.name, k, tbl.rows.get(k), nil, true, true)
 		}
 		for _, k := range keys {
-			if err := plan.propagateDelete(ctx, tbl.name, tbl.docs[k], 0); err != nil {
+			if err := plan.propagateDelete(ctx, tbl.name, tbl.rows.get(k), 0); err != nil {
 				return nil, err
 			}
 		}
@@ -3163,12 +3103,9 @@ func (c *conn) execDeleteTemp(
 		for i := range tbl.fks {
 			tbl.fks[i].unlink(k)
 		}
-		delete(tbl.docs, k)
+		tbl.rows.remove(k)
 	}
-	deleted := int64(before - len(tbl.docs))
-	if deleted != 0 {
-		tbl.order = slices.DeleteFunc(tbl.order, func(k string) bool { _, live := tbl.docs[k]; return !live })
-	}
+	deleted := int64(before - tbl.rows.count)
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}
@@ -3202,11 +3139,7 @@ func (c *conn) matchTempFilterKeys(
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range tbl.order {
-		doc, ok := tbl.docs[key]
-		if !ok {
-			continue
-		}
+	for key, doc := range tbl.rows.all {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
 		}
@@ -3820,11 +3753,9 @@ func (s *Session) TempTableDocs(name string) ([][]byte, bool) {
 	if tbl == nil {
 		return nil, false
 	}
-	out := make([][]byte, 0, len(tbl.docs))
-	for _, k := range tbl.order {
-		if doc, ok := tbl.docs[k]; ok {
-			out = append(out, doc)
-		}
+	out := make([][]byte, 0, tbl.rows.count)
+	for _, doc := range tbl.rows.all {
+		out = append(out, slices.Clone(doc))
 	}
 	return out, true
 }
@@ -3912,11 +3843,11 @@ func (tc *tempCatalog) smallReadSet(deps []physicalDependency) bool {
 		if tbl == nil && canonicalVirtualCatalogTable(dep.name) == "pg_extension" {
 			continue
 		}
-		if tbl == nil || len(tbl.docs) > rows {
+		if tbl == nil || tbl.rows.count > rows {
 			return false
 		}
-		rows -= len(tbl.docs)
-		for k, v := range tbl.docs {
+		rows -= tbl.rows.count
+		for k, v := range tbl.rows.all {
 			bytesLeft -= len(k) + len(v)
 			if bytesLeft < 0 {
 				return false
