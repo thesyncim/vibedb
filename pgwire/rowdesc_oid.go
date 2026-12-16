@@ -386,7 +386,7 @@ func (c *rowDescCatalog) ensureTableCols(idx int) map[string]rowDescTableCol {
 	info := &c.tables[idx]
 	cols := make(map[string]rowDescTableCol, len(info.Columns)+1)
 	attnum := int32(0)
-	// 1. Declared schema columns in canonical order, skipping duplicates.
+	// 1. Declared schema columns in catalog order, skipping duplicates.
 	for i := range info.Columns {
 		p := info.Columns[i].Path
 		if _, dup := cols[p]; dup {
@@ -460,7 +460,7 @@ func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTab
 // ColumnInfo (when present) on info, matching sql/driver's pg_attribute layout.
 func lookupTableColumn(info sqldriver.TableInfo, pointer string) (attrNum int16, col sqldriver.ColumnInfo, hasCol bool, ok bool) {
 	attnum := int32(0)
-	// 1. Declared schema columns in canonical order, skipping duplicates.
+	// 1. Declared schema columns in catalog order, skipping duplicates.
 	for i := range info.Columns {
 		p := info.Columns[i].Path
 		dup := false
@@ -1292,7 +1292,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 	}
 
 	// Check whether every wildcard stayed an unexpanded whole-document column
-	// (the standard VibeDB representation for SELECT * / RETURNING * on tables).
+	// (qualified table wildcards, schemaless tables or RETURNING *).
 	if len(sel.Columns) == len(cols) {
 		allUnexpanded := true
 		for i := range sel.Columns {

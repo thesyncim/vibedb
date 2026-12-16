@@ -244,7 +244,7 @@ func TestSelfCorrelatedCatalogTransactionsAndInsertSelect(t *testing.T) {
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		t.Fatalf("autocommit INSERT SELECT affected = %d, want 1", affected)
 	}
-	rows, err = db.Query(`SELECT * FROM self_catalog_matches`)
+	rows, err = db.Query(`SELECT m.* FROM self_catalog_matches AS m`)
 	if err != nil {
 		t.Fatal(err)
 	}

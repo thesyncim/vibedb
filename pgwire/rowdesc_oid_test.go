@@ -146,16 +146,24 @@ func TestRowDescriptionTableOIDAndAttrNumSimpleAndTyped(t *testing.T) {
 		})
 
 		t.Run(label+"/select_star_whole_row_and_derived_expansion", func(t *testing.T) {
-			// On a physical table in VibeDB, SELECT * emits one whole-document
-			// column "*": TableOID matches pg_class.oid and AttrNum is 0
-			// (PostgreSQL InvalidAttrNumber for whole-row tuple references).
 			starMsgs := c.query(`SELECT * FROM users`)
 			requireWireOK(t, starMsgs)
 			starDesc := decodeRowDescription(t, find(t, starMsgs, msgRowDescription).body)
-			if len(starDesc) != 1 {
-				t.Fatalf("SELECT * FROM users columns = %+v, want 1 whole-document column", starDesc)
+			if len(starDesc) != 4 {
+				t.Fatalf("SELECT * FROM users columns = %+v, want 4 declared columns", starDesc)
 			}
-			assertRowDescOrigin(t, starDesc, 0, "*", usersOID, 0)
+			for i, name := range []string{"id", "name", "age", "email"} {
+				assertRowDescOrigin(t, starDesc, i, name, usersOID, int16(i+1))
+			}
+			// A qualified wildcard requests the complete document. Its
+			// attribute number is zero even when typed results are enabled.
+			docMsgs := c.query(`SELECT u.* FROM users AS u`)
+			requireWireOK(t, docMsgs)
+			docDesc := decodeRowDescription(t, find(t, docMsgs, msgRowDescription).body)
+			if len(docDesc) != 1 {
+				t.Fatalf("SELECT u.* FROM users AS u columns = %+v, want one document", docDesc)
+			}
+			assertRowDescOrigin(t, docDesc, 0, "*", usersOID, 0)
 
 			// Expanded wildcard over a derived subquery preserves underlying table OID & 1-based attnum.
 			subMsgs := c.query(`SELECT * FROM (SELECT id, name FROM users) sub`)
@@ -413,11 +421,12 @@ func TestRowDescriptionTableOIDAndAttrNumViewsSchemalessAndAlterTable(t *testing
 	assertRowDescOrigin(t, beforeDesc, 0, "id", relOIDs["profiles"], attrs["profiles"]["id"])
 	assertRowDescOrigin(t, beforeDesc, 1, "handle", relOIDs["profiles"], attrs["profiles"]["handle"])
 
-	// Add a column ("alpha_bio") that sorts BEFORE "handle" and "id" in canonical path order!
+	// Adding a lexically earlier name must not renumber the existing attributes.
 	requireWireOK(t, c.query(`ALTER TABLE profiles ADD COLUMN alpha_bio TEXT`))
 	relOIDsAfter, attrsAfter := loadPGCatalogRelAndAttrs(t, c)
-	if attrsAfter["profiles"]["alpha_bio"] != 1 {
-		t.Fatalf("expected alpha_bio attnum=1 after ALTER TABLE, got %+v", attrsAfter["profiles"])
+	if attrsAfter["profiles"]["alpha_bio"] != 3 || attrsAfter["profiles"]["handle"] != attrs["profiles"]["handle"] ||
+		attrsAfter["profiles"]["id"] != attrs["profiles"]["id"] {
+		t.Fatalf("expected stable existing attributes and alpha_bio attnum=3, got %+v", attrsAfter["profiles"])
 	}
 	afterMsgs := c.query(probeSQL)
 	requireWireOK(t, afterMsgs)
