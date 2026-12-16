@@ -125,11 +125,22 @@ mkdir -m 0700 "${state_dir}"
 "${image_context}/vibedb-operator" render -namespace "${namespace}" -image "${image}" \
   -bootstrap-state-dir "${state_dir}" > "${topology_yaml}"
 "${image_context}/vibedb-operator" validate -manifest "${topology_yaml}"
+kind_config="${root_dir}/deploy/kubernetes/kind-3-worker.yaml"
+# Hosted runners can exhaust Docker Hub's shared quota. If the pull fails,
+# change only the registry of the pinned node images, never the cluster spec.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  node_image=$(awk '$1 == "image:" {print $2}' "${kind_config}" | sort -u)
+  [[ "${node_image}" =~ ^kindest/node:[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]
+  if ! docker pull "${node_image}"; then
+    sed 's|image: kindest/node:|image: mirror.gcr.io/kindest/node:|' "${kind_config}" > "${work_dir}/kind.yaml"
+    kind_config="${work_dir}/kind.yaml"
+  fi
+fi
 # From this point cleanup owns this newly created test cluster, including a
 # partially failed create. The earlier existence check never grants ownership.
 cluster_created=true
 kind create cluster --name "${cluster_name}" \
-  --config "${root_dir}/deploy/kubernetes/kind-3-worker.yaml" --wait 120s &
+  --config "${kind_config}" --wait 120s &
 cluster_create_pid=$!
 image_status=0
 if ! CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "${image_context}/" \
