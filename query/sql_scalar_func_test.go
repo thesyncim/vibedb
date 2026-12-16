@@ -89,6 +89,8 @@ func TestSQLScalarFuncWarmZeroAllocs(t *testing.T) {
 			             JSON_TYPEOF(meta), JSON_TYPEOF(tags), JSON_TYPEOF(id),
 			             JSON_ARRAY_LENGTH(tags), CARDINALITY(tags), ARRAY_LENGTH(tags, 1),
 			             ARRAY_TO_STRING(tags, '|'), STRING_TO_ARRAY(csv, ','),
+			             STRING_TO_ARRAY(uname, NULL, 'é'),
+			             ARRAY_TO_STRING(STRING_TO_ARRAY(csv, ',', 'b'), '|', NULL),
 			             JSON_EXTRACT_PATH(meta, 'nested', 'k'),
 			             JSON_EXTRACT_PATH_TEXT(meta, 'nested', 'k'),
 			             JSON_STRIP_NULLS(meta),
