@@ -281,6 +281,7 @@ func NewAuthenticatedPeerRuntime(options AuthenticatedPeerOptions) (*Authenticat
 
 	receiverOptions := options.Receiver
 	receiverOptions.Registry = options.Registry
+	receiverOptions.RecycleHeartbeats = true
 	receiverOptions.Handle = owner.TryInboundBestEffort
 	userReceiverDisconnect := receiverOptions.OnPeerDisconnect
 	receiverOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {

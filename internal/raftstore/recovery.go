@@ -3,6 +3,7 @@ package raftstore
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -377,8 +378,12 @@ func recoverReadyTail(
 			}
 			break
 		}
+		// A previous Open may have published a new incarnation before
+		// replacing its predecessor's torn append. Only the first unanchored
+		// record can be such a remnant. Never replay a stale writer.
+		stale := sequence == current.recordSequence+1 && !current.retryPresent && envelope.incarnation < current.currentIncarnation
 		if envelope.kind != recordKindReady || envelope.sequence != sequence ||
-			envelope.previous != previousDigest || envelope.incarnation != current.currentIncarnation ||
+			envelope.previous != previousDigest || (!stale && envelope.incarnation != current.currentIncarnation) ||
 			envelope.readyID < minimumReadyID {
 			return currentState{}, logImage{}, fmt.Errorf(
 				"%w: Ready tail identity kind=%d sequence=%d/%d incarnation=%d/%d ready=%d/min-%d",
@@ -396,12 +401,22 @@ func recoverReadyTail(
 		}
 		if err = scan.readBody(file, offset, envelope.total); err != nil {
 			if errors.Is(err, io.EOF) {
+				image.tornTailBytes = envelope.total
 				break
 			}
 			return currentState{}, logImage{}, fmt.Errorf("%w: read Ready tail record: %v", ErrCorrupt, err)
 		}
+		trailer := scan.data[len(scan.data)-recordChecksumBytes:]
+		if stale && !allZero(trailer) {
+			return currentState{}, logImage{}, fmt.Errorf("%w: stale Ready tail with populated checksum", ErrCorrupt)
+		}
 		record, err := unmarshalInspectedRecord(scan.data, envelope, header, &scan.decode)
 		if err != nil {
+			// A complete checksum and complement indicate an emitted frame.
+			// Never scrub it on a CRC, key or authentication failure.
+			if binary.LittleEndian.Uint32(trailer[4:]) == ^binary.LittleEndian.Uint32(trailer[:4]) {
+				return currentState{}, logImage{}, fmt.Errorf("%w: damaged Ready tail with complete trailer: %w", ErrCorrupt, err)
+			}
 			// A crash can leave only one incomplete final record because the
 			// writer does not begin its successor until this record's sync has
 			// succeeded. Nonzero bytes at the next framed boundary or any valid
@@ -413,13 +428,14 @@ func recoverReadyTail(
 			} else if nextErr != nil && !errors.Is(nextErr, io.EOF) {
 				return currentState{}, logImage{}, fmt.Errorf("%w: inspect Ready tail successor: %v", ErrCorrupt, nextErr)
 			}
-			subsequent, subErr := hasSubsequentReadyRecord(file, end, fileEnd, sequence, current.currentIncarnation, header, options)
+			subsequent, subErr := hasSubsequentReadyRecord(file, offset+recordDamageGranule, fileEnd, sequence, 0, header, options)
 			if subErr != nil {
 				return currentState{}, logImage{}, fmt.Errorf("%w: scan Ready tail successors: %v", ErrCorrupt, subErr)
 			}
 			if subsequent {
 				return currentState{}, logImage{}, fmt.Errorf("%w: invalid interior Ready tail record: %v", ErrCorrupt, err)
 			}
+			image.tornTailBytes = envelope.total
 			break
 		}
 		payload, err := unmarshalReadyPayload(record.payload, options)
@@ -451,7 +467,7 @@ func recoverReadyTail(
 }
 
 // hasSubsequentReadyRecord scans 4 KiB record granules in [start, fileEnd) for
-// any valid subsequent Ready record belonging to this file and incarnation. It
+// any valid subsequent Ready record in this file (zero matches all incarnations). It
 // runs only when tail recovery encounters a corrupt or malformed candidate so
 // clean opens incur zero extra I/O.
 func hasSubsequentReadyRecord(
@@ -481,7 +497,7 @@ func hasSubsequentReadyRecord(
 			}
 			env, envErr := inspectRecordPrefix(buf[off:off+recordPrefixBytes], header, options)
 			if envErr == nil && env.kind == recordKindReady &&
-				env.sequence > minSequence && env.incarnation == incarnation {
+				env.sequence > minSequence && (incarnation == 0 || env.incarnation == incarnation) {
 				return true, nil
 			}
 		}

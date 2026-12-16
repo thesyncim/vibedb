@@ -1013,7 +1013,7 @@ type Owner struct {
 	sharedBarrierWaiters   map[[16]byte][]*readDelivery
 	sharedBarrierSlicePool [][]*readDelivery
 	sharedReadWaiterCount  int // includes abandoned deliveries until their barrier settles
-	inflightBarrier       map[raftmember.GroupKey]sharedReadBarrier
+	inflightBarrier        map[raftmember.GroupKey]sharedReadBarrier
 	// parkedReads holds applied-floor follower reads whose floor the local
 	// replica has not applied yet. The lists are owned by the serialized owner
 	// lane and reuse their capacity, so settling allocates nothing in steady
@@ -1149,6 +1149,10 @@ func (owner *Owner) wakeRefusingFollower(group raftmember.GroupKey, status raftm
 func (owner *Owner) notLeader(group raftmember.GroupKey, status raftmember.RuntimeStatus) error {
 	owner.wakeRefusingFollower(group, status)
 	return &NotLeaderError{Status: status}
+}
+
+type recyclingHeartbeatHost interface {
+	AdoptRecyclableHeartbeat(raftmember.GroupKey, *pb.Message, raftmember.QuiescenceMarker, func()) error
 }
 
 // markedMessageHost adopts an ordinary message with the quiescence marker the
@@ -2610,6 +2614,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.waiter, reply.err = handoffProposalWaiter(request.delivery, reply.waiter)
 		}
 	case requestInbound:
+		release := request.inbound.HeartbeatRelease()
 		if request.inbound.Group != request.group || inboundPayloadCount(request.inbound) != 1 {
 			reply.err = ErrInvalidOwner
 		} else if member, found := owner.members[request.group]; found &&
@@ -2621,10 +2626,15 @@ func (owner *Owner) handle(request ownerRequest) error {
 			// peer heartbeats keep quiescence permanently busy.
 			reply.err = nil
 		} else if request.inbound.Message != nil {
-			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence.Present() {
+			if host, ok := owner.host.(recyclingHeartbeatHost); ok && release != nil {
+				reply.err = host.AdoptRecyclableHeartbeat(request.group, request.inbound.Message, request.inbound.Quiescence, release)
+			} else if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence.Present() {
 				reply.err = marked.AdoptMarkedMessage(request.group, request.inbound.Message, request.inbound.Quiescence)
 			} else {
 				reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)
+			}
+			if reply.err == nil {
+				release = nil
 			}
 		} else if authorityHost, ok := owner.host.(authenticatedAuthorityInboundHost); ok &&
 			request.inbound.From != 0 {
@@ -2643,6 +2653,9 @@ func (owner *Owner) handle(request ownerRequest) error {
 			if errors.Is(reply.err, raftauthority.ErrPolicyDisabled) {
 				reply.err = nil
 			}
+		}
+		if release != nil {
+			release()
 		}
 		if request.dropTransient && isTransientInboundAdoptError(reply.err) {
 			owner.inboundDropped.Add(1)
@@ -5735,6 +5748,9 @@ func (owner *Owner) TryInboundBestEffort(ctx context.Context, inbound rafttransp
 	}
 	if err := owner.publish(request); err != nil {
 		if err == ErrIngressFull {
+			if release := inbound.HeartbeatRelease(); release != nil {
+				release()
+			}
 			owner.inboundDropped.Add(1)
 			return nil
 		}

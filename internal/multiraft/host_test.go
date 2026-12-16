@@ -2309,3 +2309,45 @@ func TestHostShareRaftMemoryRefusalDoesNotStallLane(t *testing.T) {
 }
 
 func hostUint64Ptr(value uint64) *uint64 { return &value }
+
+func TestHostHeartbeatReleaseFollowsStep(t *testing.T) {
+	host, err := NewHost(testHostLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := newFakeRuntime(93)
+	if err = host.addRuntime(runtime); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = host.RunOne(); err != nil {
+		t.Fatal(err)
+	}
+	key := runtime.identity.Group
+	message := &pb.Message{Type: pb.MsgHeartbeat.Enum(), From: new(uint64(1)), To: new(runtime.identity.MemberID), Term: new(uint64(1))}
+	released := 0
+	release := func() { released++; message.Term = nil }
+	if err := host.AdoptRecyclableHeartbeat(key, message, raftmember.QuiescenceMarker{}, release); err != nil {
+		t.Fatal(err)
+	}
+	if released != 0 {
+		t.Fatal("released while queued")
+	}
+	if _, ok, err := host.RunOne(); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if released != 1 || len(runtime.messages) != 1 || runtime.messages[0].GetTerm() != 1 {
+		t.Fatal("heartbeat must be released once after Step")
+	}
+	message.Term = new(uint64(1))
+	message.Context = []byte("read")
+	if err := host.AdoptRecyclableHeartbeat(key, message, raftmember.QuiescenceMarker{}, release); err == nil || released != 1 {
+		t.Fatal("context-bearing heartbeat admitted or released on refusal")
+	}
+	var queue messageQueue
+	queue.push(queuedMessage{release: release})
+	queue.clear()
+	queue.clear()
+	if released != 2 {
+		t.Fatal("queue teardown must release each pending message once")
+	}
+}

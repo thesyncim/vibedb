@@ -777,3 +777,58 @@ func TestOrdinaryReceiverOnPeerDisconnectFiresOnPeerCloseAndSkipsLocalCancel(t *
 		t.Fatalf("OnPeerDisconnect unexpectedly fired on local cancel: %v", disconnected)
 	}
 }
+
+// Keep the stream open for all b.N heartbeats so connection setup, hello and
+// shutdown costs are charged once. Bound the input buffer independently of b.N.
+type heartbeatStream struct {
+	*streamTestConnection
+	record    []byte
+	remaining int
+}
+
+func (s *heartbeatStream) Read(dst []byte) (int, error) {
+	if s.reader.Len() == 0 && s.remaining > 0 {
+		s.remaining--
+		s.reader.Reset(s.record)
+	}
+	return s.reader.Read(dst)
+}
+
+func BenchmarkOrdinaryReceiverHeartbeat(b *testing.B) {
+	group := testGroup(137)
+	sender, registry, from, to := frameTestRegistries(b, 2, group)
+	frame := frameTestEncode(b, sender, group, quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to))
+	record, err := appendStreamRecord(nil, frame)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"Owned", "Recycle"} {
+		b.Run(name, func(b *testing.B) {
+			connection := &heartbeatStream{newStreamTestConnection(testPeerIdentity(registry, sender.LocalNode()), helloStreamRecord(b)), record, b.N}
+			count := 0
+			deadline := time.Now().Add(time.Hour)
+			receiver, err := NewOrdinaryReceiver(OrdinaryReceiverOptions{
+				Registry: registry, RecycleHeartbeats: name == "Recycle", ReadDeadline: func() time.Time { return deadline },
+				Handle: func(_ context.Context, in Inbound) error {
+					if in.Ping != 0 {
+						return nil
+					}
+					count++
+					if release := in.HeartbeatRelease(); release != nil {
+						release()
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(record)))
+			b.ResetTimer()
+			if err := receiver.Serve(b.Context(), connection); err != nil || count != b.N {
+				b.Fatal(count, err)
+			}
+		})
+	}
+}

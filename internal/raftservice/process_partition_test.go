@@ -8,6 +8,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -92,6 +95,22 @@ func (l *processPeerLinks) dial(ctx context.Context, address string) (net.Conn, 
 
 func (cluster *processRF3Cluster) partition(t testing.TB, id uint64, blocked bool) {
 	t.Helper()
+	// The VM runner filters forwarded packets outside the guests. No in-process
+	// disconnect or synthetic Raft notification participates in this case.
+	if runner := os.Getenv("VIBEDB_RF3_VM_RUNNER"); runner != "" {
+		action := "heal"
+		if blocked {
+			action = "cut"
+		}
+		out, err := exec.CommandContext(t.Context(), runner, action, strconv.FormatUint(id, 10)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("VM %s: %v %s", action, err, out)
+		}
+		if !blocked {
+			t.Logf("bridge counters before healing: %s", out)
+		}
+		return
+	}
 	cmd := byte('H')
 	if blocked {
 		cmd = 'P'
@@ -202,4 +221,40 @@ func runPeerPartition(t testing.TB) (time.Duration, time.Duration) {
 	cluster.waitLeader(t, ctx)
 	t.Logf("leader=%d replacement=%d majority_write=%v catchup=%v", leader, replacement, write, catchup)
 	return write, catchup
+}
+
+// serveGuestCoordinator is confined to the private CI bridge. The host at
+// .1 drives the native client. Voters use their separate mTLS peer listener.
+func serveGuestCoordinator(ctx context.Context, server *shardservice.ReplicatedServer, listener net.Listener) error {
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
+	var workers sync.WaitGroup
+	ctx, cancel := context.WithCancel(ctx)
+	defer workers.Wait()
+	defer cancel()
+	slots := make(chan struct{}, 64)
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		remote, ok := conn.RemoteAddr().(*net.TCPAddr)
+		if !ok || !remote.IP.Equal(net.IPv4(192, 0, 2, 1)) {
+			_ = conn.Close()
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			workers.Go(func() {
+				defer func() { <-slots }()
+				defer conn.Close()
+				_ = server.ServeReplicatedConn(ctx, conn)
+			})
+		default:
+			_ = conn.Close()
+		}
+	}
 }

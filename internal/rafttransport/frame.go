@@ -73,6 +73,7 @@ type Inbound struct {
 	Quiescence   raftmember.QuiescenceMarker
 	Ping         uint64
 	payloadBytes int
+	heartbeat    *heartbeatSlot
 }
 
 // PayloadBytes returns the validated encoded payload size measured by
@@ -397,7 +398,7 @@ func validateQuiescenceMarker(marker raftmember.QuiescenceMarker, message *pb.Me
 // authenticated node comes from PeerTLS. This method neither performs TLS nor
 // derives identity from frame bytes.
 func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame []byte) (Inbound, error) {
-	return registry.decodeInbound(authenticated, frame, nil)
+	return registry.decodeInbound(authenticated, frame, nil, nil)
 }
 
 // DecodeInboundInto admits and decodes one complete canonical frame into slab
@@ -408,13 +409,13 @@ func (registry *StaticRegistry) DecodeInboundInto(
 	frame []byte,
 	slab *InboundDecodeSlab,
 ) (Inbound, error) {
-	return registry.decodeInbound(authenticated, frame, slab)
+	return registry.decodeInbound(authenticated, frame, slab, nil)
 }
 
 func (registry *StaticRegistry) decodeInbound(
 	authenticated PeerIdentity,
 	frame []byte,
-	slab *InboundDecodeSlab,
+	slab *InboundDecodeSlab, pool *heartbeatPool,
 ) (Inbound, error) {
 	if registry == nil || !validPeerIdentity(authenticated) ||
 		authenticated.TrustDomain != registry.trustDomain {
@@ -453,7 +454,8 @@ func (registry *StaticRegistry) decodeInbound(
 		return inbound, err
 	}
 
-	message, err := decodeCanonicalOrdinaryMessage(payload, header.from, header.to, slab)
+	var heartbeat *heartbeatSlot
+	message, err := decodeCanonicalOrdinaryMessage(payload, header.from, header.to, slab, pool, &heartbeat)
 	if err != nil {
 		return Inbound{}, err
 	}
@@ -499,7 +501,7 @@ func (registry *StaticRegistry) decodeInbound(
 	}
 	inbound := Inbound{
 		Group: header.group, From: header.from, Node: authenticated.Node,
-		Message: message, payloadBytes: measured,
+		Message: message, payloadBytes: measured, heartbeat: heartbeat,
 	}
 	if header.flags == frameFlagQuiescence {
 		inbound.Quiescence = marker

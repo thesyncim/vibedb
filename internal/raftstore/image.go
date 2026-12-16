@@ -11,12 +11,14 @@ import (
 )
 
 type logImage struct {
-	hard      *pb.HardState
-	first     uint64
-	last      uint64
-	baseTerm  uint64
-	entries   []*pb.Entry
-	liveBytes int64
+	// Recovery-only extent of an incomplete final Ready after walEnd.
+	tornTailBytes int
+	hard          *pb.HardState
+	first         uint64
+	last          uint64
+	baseTerm      uint64
+	entries       []*pb.Entry
+	liveBytes     int64
 }
 
 type imageDelta struct {

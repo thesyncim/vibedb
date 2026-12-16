@@ -80,12 +80,22 @@ The partition test cuts incoming and outgoing Raft connections on the
 leader while clients can still reach it. The majority must elect a leader
 and apply a conditional write. The isolated voter must refuse a read
 barrier and catch up after the connections reopen. All three voters run
-on one host over loopback.
+on one host over loopback in the local test.
+
+The [CI guest partition job](../../.github/workflows/clock-fault-matrix.yml)
+also runs this benchmark across three Linux VMs. Each has its own kernel,
+ext4 disk and network interface. Bridge rules drop traffic between the
+leader and both peers while the coordinator can still reach every guest.
+The job checks both packet counters and records the three boot IDs.
+The VMs share one physical runner.
 
 The WAL test kills a writer during a partial append, before sync, after
 sync and after acknowledgement. A complete unsynced record may survive
 a process kill. A partial record must be discarded and synced records
-must survive. Each case checks a new write and a second reopen. The OS
+must survive. The repeated restart case kills the
+writer three times, including once after a new incarnation becomes durable
+and before it writes a replacement. Recovery must preserve the acknowledged
+prefix and reject every previous writer. The OS
 page cache survives the kill, so this test cannot establish power-loss
 durability.
 

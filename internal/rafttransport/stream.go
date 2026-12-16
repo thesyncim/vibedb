@@ -180,7 +180,7 @@ func (opener TLSSnapshotStreamOpener) OpenSnapshot(
 
 // InboundHandler receives one owned, fully authenticated, and statically
 // admitted ordinary frame. The handler may retain Inbound and its Message.
-// The transport never reuses their storage. A nonnil error stops the stream.
+// Storage is reused only after explicit HeartbeatRelease. A nonnil error stops the stream.
 type InboundHandler func(ctx context.Context, inbound Inbound) error
 
 // OrdinaryReceiverOptions bounds one long-lived ordinary peer reader.
@@ -189,6 +189,8 @@ type OrdinaryReceiverOptions struct {
 	ReadDeadline       DeadlineFunc
 	Handle             InboundHandler
 	RetainedFrameBytes int
+	// RecycleHeartbeats enables explicit final-owner release via Inbound.HeartbeatRelease.
+	RecycleHeartbeats bool
 	// OnPeerDisconnect is an optional nonblocking callback invoked when an
 	// authenticated inbound peer stream terminates while the local receiver
 	// context is still live (EOF, reset, or read deadline timeout).
@@ -201,6 +203,7 @@ type OrdinaryReceiver struct {
 	registry         *StaticRegistry
 	readDeadline     DeadlineFunc
 	handle           InboundHandler
+	heartbeats       *heartbeatPool
 	onPeerDisconnect func(NodeID)
 	frames           frameBufferPool
 	readers          sync.Pool
@@ -216,7 +219,11 @@ func NewOrdinaryReceiver(options OrdinaryReceiverOptions) (*OrdinaryReceiver, er
 		retain < FrameHeaderBytes || retain > MaxFrameBytes {
 		return nil, ErrInvalidTransport
 	}
-	return &OrdinaryReceiver{
+	var heartbeats *heartbeatPool
+	if options.RecycleHeartbeats {
+		heartbeats = newHeartbeatPool()
+	}
+	return &OrdinaryReceiver{heartbeats: heartbeats,
 		registry: options.Registry, readDeadline: options.ReadDeadline,
 		handle: options.Handle, onPeerDisconnect: options.OnPeerDisconnect,
 		frames: frameBufferPool{retain: retain},
@@ -352,7 +359,7 @@ func (receiver *OrdinaryReceiver) Serve(
 				!errors.Is(err, ErrPeerUnauthorized) {
 				return err
 			}
-			inbound, decodeErr = receiver.registry.DecodeInbound(identity, frame)
+			inbound, decodeErr = receiver.registry.decodeInbound(identity, frame, nil, receiver.heartbeats)
 			if _, discardErr := reader.Discard(frameLen); discardErr != nil {
 				if contextErr := context.Cause(ctx); contextErr != nil {
 					return contextErr
@@ -385,7 +392,7 @@ func (receiver *OrdinaryReceiver) Serve(
 				receiver.frames.put(ownedFrame)
 				return err
 			}
-			inbound, decodeErr = receiver.registry.DecodeInbound(identity, frame)
+			inbound, decodeErr = receiver.registry.decodeInbound(identity, frame, nil, receiver.heartbeats)
 			receiver.frames.put(ownedFrame)
 		}
 		if errors.Is(decodeErr, ErrRetiredSourceResponse) {
