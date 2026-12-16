@@ -1207,6 +1207,15 @@ func (c *Cursor) Columns() []string {
 	return c.prepared.Columns()
 }
 
+// AppendBorrowedSchema lends the output schema to protocol encoders.
+// Copy header strings before Close if they must outlive the current cursor.
+func (c *Cursor) AppendBorrowedSchema(dst []query.OutputColumn) []query.OutputColumn {
+	if c == nil || c.closed || c.prepared == nil {
+		return dst
+	}
+	return c.prepared.AppendSchema(dst)
+}
+
 // AppendSchema appends the typed output schema to dst.
 func (c *Cursor) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	if c == nil || c.closed || c.prepared == nil {

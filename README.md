@@ -2,7 +2,7 @@
 
 VibeDB is a Go database for embedded applications and replicated SQL
 clusters. Run queries in memory, persist tables in a local catalog, or
-connect to a cluster with a PostgreSQL client. The engine also supports
+connect to a cluster with the same Go API or a PostgreSQL client. The engine also supports
 [full-text search](docs/api/search.md), [vectors](docs/reference/sql.md)
 and [graph traversal](docs/api/corpus.md).
 
@@ -135,11 +135,31 @@ and transaction code stay the same.
 | --- | --- |
 | In memory | `db := vibedb.OpenMemory()` |
 | Local file | `db, err := vibedb.Open("app.vdb")` |
+| Remote Go client | `db, err := vibedb.OpenRemote(ctx, conn)` |
 | Inside an authorized cluster coordinator | `db, err := backend.OpenSession(ctx, identity)` |
 
-The [native gateway session](docs/api/sql.md#one-api-for-three-deployments)
-uses an existing coordinator. A separate process can connect over PostgreSQL.
-Both paths enforce the gateway's routing and transaction policies.
+For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
+authenticated connection to `OpenRemote`. The server runs `ServeRemote`
+with a dedicated session. Prepare once and each subsequent execution
+sends the statement ID and arguments in one round trip. PostgreSQL clients
+can continue using the [PostgreSQL endpoint](docs/api/pgwire.md).
+
+For a changing integer key, bind its address once to avoid allocating a
+new interface value on each write.
+
+```go
+var id int64
+args := []any{&id, 42, "blue"}
+for id = 1; id <= 1000; id++ {
+    if _, err := insert.Exec(ctx, args); err != nil {
+        return err
+    }
+}
+return nil
+```
+
+Storage grows as rows are added. [Benchmark the write paths](docs/benchmarks/README.md#sql-graph-distance-and-typed-inserts)
+with both value and pointer arguments.
 
 ## Choose a Go API
 

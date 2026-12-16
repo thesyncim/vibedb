@@ -19,6 +19,23 @@ var _ vibedb.DB = (*SQLSession)(nil)
 
 func unifiedSession(t testing.TB, mode string) vibedb.DB {
 	t.Helper()
+	if mode == "network" {
+		server := unifiedSession(t, "gateway-shards")
+		a, b := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- vibedb.ServeRemote(context.Background(), a, server) }()
+		client, err := vibedb.OpenRemote(t.Context(), b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			client.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+		return client
+	}
 	b := graph.NewMemoryBuilder(1)
 	for i := range 3 {
 		if _, err := b.AddNode(graph.NodeMeta{Tree: graph.TreeLink{Parent: graph.InvalidNodeID, SubtreeEnd: graph.NodeID(i)}}); err != nil {
@@ -93,7 +110,7 @@ func unifiedSession(t testing.TB, mode string) vibedb.DB {
 }
 
 func TestUnifiedSQLSession(t *testing.T) {
-	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards"} {
+	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards", "network"} {
 		t.Run(mode, func(t *testing.T) {
 			db := unifiedSession(t, mode)
 			defer db.Close()
@@ -167,7 +184,7 @@ func TestUnifiedSQLSession(t *testing.T) {
 }
 
 func BenchmarkUnifiedSQLSession(b *testing.B) {
-	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards"} {
+	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards", "network"} {
 		b.Run(mode, func(b *testing.B) {
 			db := unifiedSession(b, mode)
 			defer db.Close()

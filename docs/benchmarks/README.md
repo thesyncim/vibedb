@@ -71,13 +71,21 @@ optional primary-format comparison job is triggered manually.
 ```sh
 go test ./gateway -run '^$' -bench '^BenchmarkUnifiedSQLSession$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
-go test . -run '^$' -bench '^BenchmarkPreparedInsert$' -benchmem -benchtime=100x
+go test . -run '^$' -bench '^Benchmark(PreparedInsert|RemoteTCP)$' -benchmem -benchtime=2000x -count=3
 VIBEDB_CLUSTER_NODES=20480 GRAPH_MEMORY=128m bash scripts/bench/run-graph-cluster.sh
 ```
 
 The unified benchmark passes a `vibedb.DB` to the same two-hop query in
 memory, on disk, at the gateway and through the gateway to three graph
-shards over in-process pipes. It measures both implicit and explicit reuse.
+shards over in-process pipes. The network case adds a native protocol hop
+over another pipe. It measures both implicit and explicit reuse.
+
+`RemoteTCP` uses loopback TCP with an in-process server, so the counters
+include both ends. It excludes connection setup, TLS and preparation.
+`PreparedInsert` compares a changing boxed integer with a stable pointer
+in the `-bound` cases. The benchmark includes growth of row storage,
+indexes and journal buffers. Go truncates allocations per operation to
+an integer. Check bytes and allocation profiles before interpreting a zero.
 
 The embedded graph test compares the native reader with SQL on the same
 four-hop path. The remote case uses two in-process pipes. The insert test

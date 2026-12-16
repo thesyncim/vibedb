@@ -1,0 +1,443 @@
+package vibedb
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
+)
+
+// Remote is a single-consumer native SQL session. Prepared statements are
+// scoped to this connection. The client never reconnects or replays writes.
+type Remote struct {
+	conn             net.Conn
+	watch            chan (<-chan struct{})
+	finished         chan bool
+	state            SessionState
+	send, recv, data packet
+	plans            map[*remotePlan]struct{}
+	direct           remotePlan
+	active           *remotePlan
+	result           query.Result
+	cells            []query.Cell
+}
+
+var _ DB = (*Remote)(nil)
+
+// OpenRemote takes ownership of an authenticated stream to ServeRemote.
+// Use TLS with peer verification across untrusted networks. Cancellation
+// during a request closes the connection to avoid consuming a stale reply.
+func OpenRemote(ctx context.Context, conn net.Conn) (*Remote, error) {
+	if conn == nil {
+		return nil, ErrRemoteProtocol
+	}
+	r := &Remote{conn: conn, plans: make(map[*remotePlan]struct{})}
+	r.direct.owner = r
+	r.direct.handle = driver.NewBackendPrepared(&r.direct)
+	if _, err := r.call(ctx, r.send.start(helloOp)); err != nil {
+		r.abort(err)
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *Remote) State() SessionState {
+	if r == nil || r.conn == nil {
+		return driver.SessionClosed
+	}
+	return r.state
+}
+
+// watchRequests synchronizes both edges of each cancellable operation.
+// A cancellation from an earlier request can never close a later one.
+// The watcher is created once and exits when the transport closes.
+func watchRequests(c net.Conn, watch <-chan (<-chan struct{}), finished chan<- bool) {
+	for done := range watch {
+		select {
+		case <-done:
+			c.Close()
+			finished <- true
+		case finished <- false:
+		}
+	}
+}
+
+func (r *Remote) stopWatcher() {
+	if r.watch != nil {
+		close(r.watch)
+		r.watch = nil
+	}
+}
+
+func (r *Remote) abort(err error) error {
+	r.stopWatcher()
+	r.state = driver.SessionClosed
+	if r.conn != nil {
+		r.conn.Close()
+		r.conn = nil
+	}
+	return err
+}
+func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
+	if r.State() == driver.SessionClosed {
+		return nil, driver.ErrSessionClosed
+	}
+	op := p[3]
+	if r.active != nil && op != releaseOp {
+		return nil, driver.ErrCursorOpen
+	}
+	if ctx == nil {
+		return nil, errors.New("vibedb: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(p)-remoteHeader > remoteLimit {
+		return nil, ErrRemoteLimit
+	}
+	if cap(p) <= 1<<20 {
+		r.send = p[:0]
+	} else {
+		r.send = nil
+	}
+	done := ctx.Done()
+	if done != nil {
+		if r.watch == nil {
+			r.watch = make(chan (<-chan struct{}))
+			r.finished = make(chan bool)
+			go watchRequests(r.conn, r.watch, r.finished)
+		}
+		r.watch <- done
+	}
+	err := p.send(r.conn)
+	var status byte
+	var body packet
+	if err == nil {
+		dst := &r.recv
+		if op == queryOp {
+			dst = &r.data
+		}
+		status, body, err = dst.receive(r.conn)
+	}
+	if done != nil && <-r.finished {
+		err = ctx.Err()
+	}
+	if err != nil || len(body) == 0 || body[0] > byte(driver.SessionClosed) {
+		if err == nil {
+			err = ErrRemoteProtocol
+		}
+		if op == execOp || op == commitOp || op == queryOp {
+			err = errors.Join(ErrRemoteOutcomeUnknown, err)
+		}
+		return nil, r.abort(errors.Join(ctx.Err(), err))
+	}
+	r.state = SessionState(body[0])
+	body = body[1:]
+	if cap(r.recv) > 1<<20 {
+		r.recv = nil
+	}
+	if status != 0 {
+		msg := errors.New(string(body))
+		if int(status) < len(remoteErrors) {
+			cause := remoteErrors[status]
+			if op == queryOp && cause == ErrRemoteLimit {
+				// RETURNING may already have published before encoding failed.
+				cause = errors.Join(cause, ErrRemoteOutcomeUnknown)
+			}
+			return nil, &remoteError{msg.Error(), cause}
+		}
+		return nil, msg
+	}
+	return body, nil
+}
+
+type remoteError struct {
+	msg   string
+	cause error
+}
+
+func (e *remoteError) Error() string { return e.msg }
+func (e *remoteError) Unwrap() error { return e.cause }
+
+func (r *Remote) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.stopWatcher()
+	var err error
+	if r.conn != nil {
+		// Closing the transport also releases all server plans and rolls back.
+		err = r.conn.Close()
+		r.conn = nil
+	}
+	if r.active != nil {
+		_ = r.active.handle.Close()
+	}
+	for p := range r.plans {
+		_ = p.handle.Close()
+	}
+	r.direct.Names = nil
+	r.direct.Schema = nil
+	r.data = nil
+	r.send = nil
+	r.recv = nil
+	r.result = query.Result{}
+	r.cells = nil
+	return err
+}
+func (r *Remote) control(ctx context.Context, p packet) error {
+	b, err := r.call(ctx, p)
+	if err == nil && !b.done() {
+		return r.abort(ErrRemoteProtocol)
+	}
+	return err
+}
+func (r *Remote) Begin(ctx context.Context, opts TxOptions) error {
+	return r.control(ctx, append(r.send.start(beginOp), boolByte(opts.ReadOnly), byte(opts.Isolation)))
+}
+func (r *Remote) Commit(ctx context.Context) error { return r.control(ctx, r.send.start(commitOp)) }
+func (r *Remote) Rollback(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+	return r.control(ctx, r.send.start(rollbackOp))
+}
+func (r *Remote) Savepoint(ctx context.Context, name string) error {
+	return r.control(ctx, append(r.send.start(saveOp), name...))
+}
+func (r *Remote) RollbackTo(ctx context.Context, name string) error {
+	return r.control(ctx, append(r.send.start(rollbackToOp), name...))
+}
+func (r *Remote) ReleaseSavepoint(ctx context.Context, name string) error {
+	return r.control(ctx, append(r.send.start(releaseSaveOp), name...))
+}
+func (r *Remote) Tables(ctx context.Context) ([]TableInfo, error) {
+	b, err := r.call(ctx, r.send.start(tablesOp))
+	if err != nil {
+		return nil, err
+	}
+	var tables []TableInfo
+	if json.Unmarshal(b, &tables) != nil {
+		return nil, r.abort(ErrRemoteProtocol)
+	}
+	return tables, nil
+}
+func (r *Remote) PrepareInsert(ctx context.Context, table string, cols ...string) (*Prepared, error) {
+	text, err := driver.InsertSQL(table, cols...)
+	if err != nil {
+		return nil, err
+	}
+	return r.Prepare(ctx, text)
+}
+func (r *Remote) Prepare(ctx context.Context, text string) (*Prepared, error) {
+	if len(text) > remoteLimit {
+		return nil, ErrRemoteLimit
+	}
+	b, err := r.call(ctx, append(r.send.start(prepareOp), text...))
+	if err != nil {
+		return nil, err
+	}
+	p := &remotePlan{owner: r}
+	if json.Unmarshal(b, &p.descriptor) != nil || p.ID == 0 || len(p.Names) > 65535 {
+		return nil, r.abort(ErrRemoteProtocol)
+	}
+	p.handle = driver.NewBackendPrepared(p)
+	r.plans[p] = struct{}{}
+	return p.handle, nil
+}
+func (r *Remote) Query(ctx context.Context, text string, args ...any) (*Cursor, error) {
+	c := new(Cursor)
+	if err := r.QueryInto(ctx, text, args, c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+func (r *Remote) QueryInto(ctx context.Context, text string, args []any, dst *Cursor) error {
+	if r.State() == driver.SessionClosed {
+		return driver.ErrSessionClosed
+	}
+	r.direct.text = text
+	err := r.direct.handle.QueryInto(ctx, args, dst)
+	r.direct.text = ""
+	return err
+}
+func (r *Remote) Exec(ctx context.Context, text string, args ...any) (Result, error) {
+	r.direct.text = text
+	res, err := r.direct.Exec(ctx, args)
+	r.direct.text = ""
+	return res, err
+}
+
+type remotePlan struct {
+	descriptor
+	owner  *Remote
+	handle *Prepared
+	text   string
+}
+
+func (p *remotePlan) Kind() sqlast.Kind { return p.Statement }
+func (p *remotePlan) ReturnsRows() bool { return p.Rows }
+func (p *remotePlan) NumParams() int    { return len(p.Params) }
+func (p *remotePlan) param(i int) remoteParam {
+	if i < 0 || i >= len(p.Params) {
+		return remoteParam{Kind: driver.ParamInvalid, Type: driver.ParamTypeInvalid, Position: -1, TypePosition: -1}
+	}
+	return p.Params[i]
+}
+func (p *remotePlan) ParamKind(i int) driver.ParamKind  { return p.param(i).Kind }
+func (p *remotePlan) ParamType(i int) driver.ParamType  { return p.param(i).Type }
+func (p *remotePlan) ParamPosition(i int) int           { return p.param(i).Position }
+func (p *remotePlan) ParamTypePosition(i int) int       { return p.param(i).TypePosition }
+func (p *remotePlan) ParamTypeTargetDefault(i int) bool { return p.param(i).TargetDefault }
+func (p *remotePlan) Columns() []string                 { return p.Names }
+func (p *remotePlan) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	return append(dst, p.Schema...)
+}
+func (p *remotePlan) Close() error {
+	r := p.owner
+	delete(r.plans, p)
+	if r.State() == driver.SessionClosed || p.ID == 0 {
+		return nil
+	}
+	return r.control(context.Background(), r.send.start(releaseOp).uint(p.ID))
+}
+func (p *remotePlan) execute(ctx context.Context, op byte, args []any) (packet, error) {
+	r := p.owner
+	if len(args) > 65535 || len(p.text) > remoteLimit {
+		return nil, ErrRemoteLimit
+	}
+	b := r.send.start(op).uint(p.ID)
+	if p.ID == 0 {
+		b = b.text(p.text)
+	}
+	b = b.uint(uint32(len(args)))
+	for _, arg := range args {
+		var err error
+		b, err = b.argument(arg)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > remoteHeader+remoteLimit {
+			return nil, ErrRemoteLimit
+		}
+	}
+	return r.call(ctx, b)
+}
+func (p *remotePlan) Exec(ctx context.Context, args []any) (Result, error) {
+	b, err := p.execute(ctx, execOp, args)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(b) != 8 {
+		return Result{}, p.owner.abort(errors.Join(ErrRemoteProtocol, ErrRemoteOutcomeUnknown))
+	}
+	return Result{RowsAffected: int64(binary.LittleEndian.Uint64(b))}, nil
+}
+
+func (p *remotePlan) describe(b *packet) bool {
+	n := int(b.u32())
+	if n < 0 || n > 65535 {
+		return false
+	}
+	if cap(p.Names) < n {
+		p.Names = make([]string, n)
+	}
+	p.Names = p.Names[:n]
+	for i := range p.Names {
+		v := b.bytes()
+		if string(v) != p.Names[i] {
+			p.Names[i] = string(v)
+		}
+	}
+	n = int(b.u32())
+	if n < 0 || n > 65535 {
+		return false
+	}
+	if cap(p.Schema) < n {
+		p.Schema = make([]query.OutputColumn, n)
+	}
+	p.Schema = p.Schema[:n]
+	for i := range p.Schema {
+		c := &p.Schema[i]
+		v := b.bytes()
+		if string(v) != c.Header {
+			c.Header = string(v)
+		}
+		c.Ordinal = b.u32()
+		tail := b.take(6)
+		if tail == nil {
+			return false
+		}
+		c.Type = query.ValueType(binary.LittleEndian.Uint16(tail))
+		c.Reduction = query.Reduction(tail[2])
+		c.Representation = query.OutputRepresentation(tail[3])
+		c.TimestampKind = sqlast.TimestampTypeKind(tail[4])
+		c.IsTimestamp = tail[5] != 0
+	}
+	return *b != nil
+}
+func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Cursor, error) {
+	b, err := p.execute(ctx, queryOp, args)
+	if err != nil {
+		return query.Cursor{}, err
+	}
+	r := p.owner
+	if p.ID == 0 && !p.describe(&b) {
+		return query.Cursor{}, r.abort(ErrRemoteProtocol)
+	}
+	rows, n := int(b.u32()), len(p.Names)
+	if b == nil || rows < 0 || rows > maxRemoteCells/max(1, n) || rows*n > len(b)/5 {
+		return query.Cursor{}, r.abort(ErrRemoteProtocol)
+	}
+	if cap(r.cells) < rows*n {
+		r.cells = make([]query.Cell, rows*n)
+	}
+	r.cells = r.cells[:rows*n]
+	if cap(r.result.Columns) < n {
+		r.result.Columns = make([]query.ResultColumn, n)
+	}
+	r.result.Columns = r.result.Columns[:n]
+	r.result.RowCount = rows
+	for j, name := range p.Names {
+		r.result.Columns[j] = query.ResultColumn{Header: name, Cells: r.cells[j*rows : (j+1)*rows]}
+	}
+	for i := range rows {
+		for j := range n {
+			raw := b.bytes()
+			if len(raw) == 0 {
+				return query.Cursor{}, r.abort(ErrRemoteProtocol)
+			}
+			cell, e := query.ParseJSONCell(raw)
+			if e != nil {
+				return query.Cursor{}, r.abort(ErrRemoteProtocol)
+			}
+			r.cells[j*rows+i] = cell
+		}
+	}
+	if !b.done() {
+		return query.Cursor{}, r.abort(ErrRemoteProtocol)
+	}
+	cur, err := query.NewResultCursor(&r.result)
+	if err == nil {
+		r.active = p
+	}
+	return cur, err
+}
+func (p *remotePlan) ReleaseRows() error {
+	r := p.owner
+	r.active = nil
+	clear(r.cells)
+	clear(r.result.Columns)
+	if cap(r.data) > 1<<20 {
+		r.data = nil
+	}
+	if cap(r.cells) > 16384 {
+		r.cells = nil
+	}
+	return nil
+}

@@ -9,7 +9,7 @@ import (
 )
 
 func TestUnifiedSQLSessionZeroAlloc(t *testing.T) {
-	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards"} {
+	for _, mode := range []string{"memory", "file", "gateway", "gateway-shards", "network"} {
 		t.Run(mode, func(t *testing.T) {
 			db := unifiedSession(t, mode)
 			defer db.Close()

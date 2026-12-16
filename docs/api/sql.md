@@ -24,13 +24,72 @@ configured `*gateway.PostgreSQLBackend`. Authenticate the caller before
 supplying a `pgwire.SessionIdentity`. The backend still authorizes each
 session. Its executor handles replicated reads. Writes need a configured
 write path, and explicit multi-shard writes need the distributed transaction
-coordinator. Remote applications can use [PostgreSQL](pgwire.md).
+coordinator. The same session can serve a native Go client over a network.
 
 The native gateway passes the materialized cursor by value without
 serializing or copying rows. Each session allows one open result.
 Use `QueryInto` with reusable arguments and a reusable cursor. Preparation,
 storage, transport and result materialization have their own costs.
 [Benchmark the shared API](../benchmarks/README.md#sql-graph-distance-and-typed-inserts).
+
+## Native remote sessions
+
+`vibedb.OpenRemote` and `vibedb.ServeRemote` speak the native protocol on
+a dedicated connection. They do not use a PostgreSQL listener. For other
+languages, use the [PostgreSQL endpoint](pgwire.md).
+
+On the server, authenticate the peer, map its verified identity to a
+session and hand ownership of both the session and the connection to
+`ServeRemote`. One connection gets one session. For an embedded server you
+can also pass a dedicated `*vibedb.Session`.
+
+```go
+func serve(ctx context.Context, conn net.Conn, backend *gateway.PostgreSQLBackend,
+    identity pgwire.SessionIdentity) error {
+    db, err := backend.OpenSession(ctx, identity)
+    if err != nil {
+        conn.Close()
+        return err
+    }
+    return vibedb.ServeRemote(ctx, conn, db)
+}
+```
+
+The example assumes the caller has already authenticated the connection.
+The protocol does not authenticate or encrypt traffic. For TCP across hosts,
+require verified client certificates on the TLS server and verify the server
+name on the client. Never trust a client-supplied identity.
+
+```go
+func connect(ctx context.Context, address string, config *tls.Config) (vibedb.DB, error) {
+    dialer := tls.Dialer{Config: config}
+    conn, err := dialer.DialContext(ctx, "tcp", address)
+    if err != nil {
+        return nil, err
+    }
+    return vibedb.OpenRemote(ctx, conn)
+}
+```
+
+Use one goroutine at a time. Close the cursor before issuing another
+statement. `Prepare` and `PrepareInsert` keep plans on the server until
+statement or session close. Each execution takes one round trip. Direct
+`Exec` and `QueryInto` send the SQL in one round trip. Prepared handles
+are connection-specific. Each session accepts up to 1,024 open statements
+and 65,535 parameters per call.
+
+The protocol materializes a result before returning the cursor. A frame
+holds up to 16 MiB of payload and a result up to 1,048,576 cells. Use
+bounded pages for larger results. Graph traversal runs on the server, so
+a scalar distance result can refer to a graph much larger than the frame.
+The client and server must use compatible native protocol versions.
+
+Cancellation before dispatch leaves the session usable. In-flight
+cancellation closes the connection. A server may finish an in-flight
+operation before it observes disconnect. After `vibedb.ErrRemoteOutcomeUnknown`,
+reconcile any write or commit before retrying. The client never reconnects
+or retries a command automatically. Cancel the server context to close an
+idle connection and stop the session.
 
 ## Embedded sessions
 
@@ -291,7 +350,7 @@ start with the [search examples](search.md).
 ## Distributed RF3 differences
 
 The embedded driver holds a single-process catalog lock and uses synchronous
-durability. For multiple processes, use the [cluster endpoint](pgwire.md).
+durability. For multiple processes, use [native remote sessions](#native-remote-sessions) or the [PostgreSQL endpoint](pgwire.md).
 Check [statement restrictions](../reference/sql.md#update-delete-and-merge)
 and [write recovery](../design/exactly-once-writes.md) before porting a
 transaction. Test your migrations with the [workload checks](../compatibility/sql-workload.md).
