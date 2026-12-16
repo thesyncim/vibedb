@@ -109,6 +109,13 @@ exit. Setup, scratch growth, checkpoints and queries that need a full snapshot
 can allocate. The write buffer reserves address space on demand and releases
 it at table close. Include process RSS when comparing total memory.
 
+File length and allocated space can differ. To measure allocated space on
+macOS, sum `st_blocks * 512` for the same files after close. APFS can reserve
+blocks beyond the end of a growing file. On a clean close, VibeDB releases
+large excess reservations on eligible elastic tables. This work runs once
+while the writer still holds the file lock. To measure its cost separately,
+run `go test ./store/durable -run '^$' -bench '^BenchmarkFileCloseReservation$' -benchmem -benchtime=128x` on APFS.
+
 ## Comparison methods
 
 | Method | Covers |
