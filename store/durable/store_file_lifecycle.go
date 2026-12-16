@@ -438,6 +438,11 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 			c.rememberCloseError(writeFile.Close())
 		}
 		c.rememberCloseError(c.closeTinSidecars())
+		// All publishers, readers and cache I/O have drained. Keep the writer
+		// lease through any filesystem-specific cleanup of excess reservation.
+		if c.closed && c.closeErr == nil && c.writerLocked {
+			c.rememberCloseError(c.releaseExcessReservation())
+		}
 		c.closePhase = closePhaseFiles
 	}
 	if c.closePhase < closePhaseBlocks {
