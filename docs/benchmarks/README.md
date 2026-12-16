@@ -9,6 +9,25 @@ while replicas move. Each method defines its workload and pass criteria.
 Record the exact binaries, configuration and raw results with the run.
 See [performance evidence](../performance.md) for publication rules.
 
+## Embedded SQL allocations
+
+Run the direct-session and adapter benchmarks from the repository root.
+
+```sh
+go test . ./sql/driver -run '^$' -bench '^Benchmark(Memory|EmbeddedRead)' -benchmem -benchtime=10000x -count=3
+```
+
+Compare `EmbeddedRead` prepared and one-off reads separately. One-off reads
+include parsing, planning and cursor creation. `MemoryPoint/Pool` includes
+Go’s `database/sql` adapter. `MemoryView` measures repeated queries over a
+small, unchanged input. A write invalidates the retained scan snapshot.
+`MemoryConflict` inserts an existing key and keeps the original row.
+`MemoryMutationCTE` updates a row and returns its new value.
+`MemoryMaterializedRefresh` replaces a view’s stored rows.
+
+Run `go test . ./sql/driver -run 'TestMemory.*ZeroAlloc'` without the race
+detector to check the warm allocation guarantees independently of timing.
+
 ## Comparison methods
 
 | Method | Covers |

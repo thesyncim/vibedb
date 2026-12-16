@@ -1,14 +1,12 @@
 # VibeDB
 
-VibeDB is a database written in Go. Embed it in an application to store JSON
-documents or run SQL against tables. To share data between processes, run a
-cluster and connect with a PostgreSQL client.
+VibeDB is a Go database for embedded applications and replicated SQL
+clusters. Run queries in memory, persist tables in a local catalog, or
+connect to a cluster with a PostgreSQL client. The engine also supports
+[full-text search](docs/api/search.md), [vectors](docs/reference/sql.md)
+and [graph traversal](docs/api/corpus.md).
 
-**Development status.** APIs and file formats can change. Keep a recoverable
-copy of your data and pin the revision you use. Check [compatibility](docs/status.md)
-before changing builds.
-
-## Save a document
+## Try it in memory
 
 With Go 1.27 or later, save this as `main.go` in a new directory.
 
@@ -16,7 +14,7 @@ With Go 1.27 or later, save this as `main.go` in a new directory.
 package main
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"log"
 
@@ -29,59 +27,67 @@ func main() {
 	}
 }
 
-func run() (err error) {
-	db, err := vibedb.Open("./data")
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
+func run() error {
+	ctx := context.Background()
+	db := vibedb.OpenMemory()
+	defer db.Close()
 
-	users := db.Collection("users")
-	created, err := users.Put("u1", []byte(`{"name":"Ada","active":true}`))
+	if _, err := db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO scores (id, score) VALUES (?, ?)", 1, 42); err != nil {
+		return err
+	}
+
+	get, err := db.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
 	if err != nil {
 		return err
 	}
-	doc, found, err := users.Get("u1")
-	if err != nil {
+	defer get.Close()
+
+	var rows vibedb.Cursor
+	if err := get.QueryInto(ctx, []any{1}, &rows); err != nil {
 		return err
 	}
-	fmt.Printf("created=%t found=%t %s\n", created, found, doc)
-	return nil
+	if rows.Next() {
+		score, _ := rows.Cell(0).Int64()
+		fmt.Println(score)
+	}
+	return rows.Close()
 }
 ```
 
 ```sh
-go mod init example.com/users
+go mod init example.com/scores
 go get github.com/thesyncim/vibedb@main
 go run .
-go run .
 ```
 
-The first run creates the key. The second opens the same directory and
-replaces its value. VibeDB sorts object keys when it writes JSON.
+The program prints `42`. Keep the prepared statement and cursor for the next
+lookup. Close the cursor before reusing it. The prepared integer lookup
+runs with **zero heap allocations after warmup** in memory and on disk.
+Creating the session, preparing SQL and storing new rows can allocate.
 
-```text
-created=true found=true {"active":true,"name":"Ada"}
-created=false found=true {"active":true,"name":"Ada"}
-```
+## Choose a Go API
 
-The [embedded tutorial](docs/getting-started.md) shows how to verify the
-saved value without writing it again.
-
-## Choose a starting point
-
-| I want to… | Start here |
+| Use case | Entry point |
 | --- | --- |
-| Index a field or update several documents together | [Native Go API](docs/api/native.md) |
-| Define tables and use Go connection pools | [Embedded SQL](docs/api/sql.md) |
-| Rank text matches in a collection | [Full-text search](docs/api/search.md) |
-| Combine search results with graph traversal | [Corpus snapshots](docs/api/corpus.md) |
-| Try replication with three local processes and `psql` | [Local cluster](docs/operations/local-cluster.md) |
-| Check whether a client or query works | [PostgreSQL protocol](docs/api/pgwire.md) and [SQL dialect](docs/reference/sql.md) |
+| Private in-memory session | `db := vibedb.OpenMemory()` |
+| [Persistent session](docs/getting-started.md) | `db, err := vibedb.Open("app.vdb")` |
+| One-off query | `rows, err := db.Query(ctx, sql, args...)` |
+| Repeated execution | `db.Prepare` then `QueryInto` or `Exec` |
+| Transaction with automatic cleanup | `vibedb.WithTx(ctx, db, vibedb.TxOptions{}, fn)` |
+| [Go database/sql adapter](docs/api/sql.md) | `driver.OpenPool("app.vdb")` or `driver.OpenMemory()` |
+| Replicated SQL | [Start a three-node cluster](docs/operations/local-cluster.md) |
 
-A native database directory and a SQL catalog have different layouts. Choose
-one before importing data. The local cluster replicates each group three
-ways (RF3), but all three processes still share one host.
+Use each session from one goroutine at a time. See [the SQL guide](docs/api/sql.md)
+for memory-mode limits, connection pooling and transactions.
+
+**Migrating from the collection API?** Change the import to
+[`github.com/thesyncim/vibedb/documents`](docs/api/native.md). Existing collection
+directories keep their format. The root `Open` now takes a SQL catalog filename.
+
+VibeDB is in development. Check [compatibility](docs/status.md) before upgrading.
 
 [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

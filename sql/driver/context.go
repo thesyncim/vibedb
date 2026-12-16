@@ -70,22 +70,9 @@ func contextCancellationError(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// contextCancelScope bridges one request context into the query executor's
-// cooperative cancellation flag. It reuses a flag installed by the typed
-// runtime, or owns a local flag when the connection has none. It exists only
-// when ctx has a Done channel that its installed flag does not already observe.
-// Background contexts and directly bound request channels need no watcher.
-//
-// The watcher is joined before finish returns. That makes restoring the
-// connection's prior flag race-free and prevents a canceled request from
-// poisoning the next statement on the pooled connection.
-//
-// A joined watcher goroutine is used instead of context.AfterFunc: AfterFunc
-// on a context without its own AfterFunc method still spawns a propagation
-// goroutine (no stdlib context type implements the AfterFunc fast path), so
-// it costs the same goroutine plus an arm allocation — and a leaked
-// propagation arm panics the process ("missing cancel error") if Done ever
-// closes while Err reports nil, which contract-loose contexts can do.
+// A single-consumer connection can borrow the request's Done channel
+// directly. Only a separate, caller-owned cancellation flag needs a watcher
+// to merge two independent signals. Join it before returning the connection.
 type contextCancelScope struct {
 	conn     *conn
 	ctx      context.Context
@@ -108,15 +95,19 @@ func (c *conn) beginContextCancellation(
 	if c.exec.Options.Cancel.ObservesDone(ctx.Done()) {
 		return nil, nil
 	}
+	if c.exec.Options.Cancel == nil {
+		scope := &c.requestCancel
+		scope.conn, scope.ctx = c, ctx
+		scope.local.BindDone(ctx.Done())
+		scope.flag = &scope.local
+		c.exec.Options.Cancel = scope.flag
+		return scope, nil
+	}
 	scope := &contextCancelScope{
 		conn: c, ctx: ctx, previous: c.exec.Options.Cancel,
 		stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 	scope.flag = scope.previous
-	if scope.flag == nil {
-		scope.flag = &scope.local
-	}
-	c.exec.Options.Cancel = scope.flag
 	go func() {
 		defer close(scope.stopped)
 		select {
@@ -132,10 +123,17 @@ func (s *contextCancelScope) finish(err error) error {
 	if s == nil {
 		return err
 	}
-	close(s.stop)
-	<-s.stopped
+	if s.stop != nil {
+		close(s.stop)
+		<-s.stopped
+	}
 	s.conn.exec.Options.Cancel = s.previous
 	contextErr := s.ctx.Err()
+	if s.previous == nil {
+		s.local.BindDone(nil)
+		s.local.Reset()
+		s.ctx, s.conn, s.flag = nil, nil, nil
+	}
 	if contextErr != nil && s.previous != nil {
 		// The installed flag belongs to the typed caller, but this operation's
 		// context armed it. Execution has joined every worker, so it is now safe

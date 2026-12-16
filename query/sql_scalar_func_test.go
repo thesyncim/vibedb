@@ -89,6 +89,7 @@ func TestSQLScalarFuncWarmZeroAllocs(t *testing.T) {
 			             JSON_TYPEOF(meta), JSON_TYPEOF(tags), JSON_TYPEOF(id),
 			             JSON_ARRAY_LENGTH(tags), CARDINALITY(tags), ARRAY_LENGTH(tags, 1),
 			             CARDINALITY(matrix), ARRAY_LENGTH(matrix, 2), ARRAY_TO_STRING(matrix, '|', '?'),
+			             ARRAY_DIMS(matrix), ARRAY_NDIMS(matrix), ARRAY_LOWER(matrix, 1), ARRAY_UPPER(matrix, 2),
 			             ARRAY_TO_STRING(tags, '|'), STRING_TO_ARRAY(csv, ','),
 			             STRING_TO_ARRAY(uname, NULL, 'é'),
 			             ARRAY_TO_STRING(STRING_TO_ARRAY(csv, ',', 'b'), '|', NULL),
@@ -365,6 +366,10 @@ func TestSQLScalarFuncNumericEdgeCases(t *testing.T) {
 		{`SELECT SUBSTR('abc', 1, -1) FROM docs`, ErrScalarNumericRange},
 		{`SELECT SPLIT_PART('a,b', ',', 0) FROM docs`, ErrScalarNumericRange},
 		{`SELECT REPEAT('abc', 1000000) FROM docs`, ErrScalarNumericRange},
+		{`SELECT ARRAY_DIMS(1, 2) FROM docs`, ErrScalarType},
+		{`SELECT ARRAY_NDIMS(1) FROM docs`, ErrScalarType},
+		{`SELECT ARRAY_UPPER(1) FROM docs`, ErrScalarType},
+		{`SELECT ARRAY_LOWER(STRING_TO_ARRAY('abc', NULL), 1.5) FROM docs`, ErrScalarNumericRange},
 		{`SELECT JSON_BUILD_OBJECT('a') FROM docs`, ErrScalarType},
 		{`SELECT JSON_BUILD_OBJECT(NULL, 1) FROM docs`, ErrScalarType},
 	}

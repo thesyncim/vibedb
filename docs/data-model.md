@@ -2,7 +2,7 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-A record has a collection name, a key and a JSON value. For example,
+SQL applications work with [tables and rows](api/sql.md). In the [documents package](api/native.md), a record has a collection name, a key and a JSON value. For example,
 ``users.Put("u1", []byte(`{"name":"Ada"}`))`` stores the value under `u1`.
 The key is separate from the JSON. Writing to `u1` again replaces the whole
 document, including any fields omitted from the new value.
@@ -73,5 +73,5 @@ inside a [transaction](transactions.md). For arbitrary non-JSON bytes see
 
 ## Source map
 
-- [vibedb.go](../vibedb.go) · [vibedb_txn.go](../vibedb_txn.go) · [internal/collectionname/collectionname.go](../internal/collectionname/collectionname.go)
+- [vibedb.go](../documents/vibedb.go) · [vibedb_txn.go](../documents/vibedb_txn.go) · [internal/collectionname/collectionname.go](../internal/collectionname/collectionname.go)
 - [store/store_schema.go](../store/store_schema.go) · [store/store_index_exact.go](../store/store_index_exact.go) · [store/durable/store_file_options.go](../store/durable/store_file_options.go)

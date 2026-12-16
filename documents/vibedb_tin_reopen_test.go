@@ -1,10 +1,10 @@
-package vibedb_test
+package documents_test
 
 import (
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb"
+	vibedb "github.com/thesyncim/vibedb/documents"
 )
 
 // A durable tin declaration is catalog state: it must survive close and

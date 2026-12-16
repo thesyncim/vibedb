@@ -480,21 +480,27 @@ func marshalReadyPayloadInto(destination []byte, batch raftmodel.PersistBatch) (
 	return result, nil
 }
 
-func unmarshalReadyPayload(data []byte, options normalizedOptions) (readyPayload, error) {
-	return unmarshalReadyPayloadMode(data, options, true)
+// A scan reuses only the pointer vector. commitImageDelta copies that
+// vector into the image and takes ownership of its detached entries.
+type readyDecoder struct {
+	entries []*pb.Entry
+}
+
+func (d *readyDecoder) decode(data []byte, options normalizedOptions) (readyPayload, error) {
+	return unmarshalReadyPayloadMode(data, options, d)
 }
 
 // unmarshalReadyPayloadView is the bounded-replay variant used while building
 // an offline generation. Entry data aliases data and is valid only until the
 // caller releases that authenticated record buffer.
 func unmarshalReadyPayloadView(data []byte, options normalizedOptions) (readyPayload, error) {
-	return unmarshalReadyPayloadMode(data, options, false)
+	return unmarshalReadyPayloadMode(data, options, nil)
 }
 
 func unmarshalReadyPayloadMode(
 	data []byte,
 	options normalizedOptions,
-	detach bool,
+	owned *readyDecoder,
 ) (readyPayload, error) {
 	reader := decoder{data: data}
 	version, err := reader.u16()
@@ -532,9 +538,18 @@ func unmarshalReadyPayloadMode(
 	if uint64(entryCount) > uint64(len(data)-reader.offset)/32 {
 		return readyPayload{}, fmt.Errorf("%w: impossible Ready entry geometry", ErrCorrupt)
 	}
-	result := readyPayload{mustSync: flags&1 != 0, entries: make([]*pb.Entry, int(entryCount))}
+	result := readyPayload{mustSync: flags&1 != 0, owned: owned != nil}
+	if owned != nil && cap(owned.entries) >= int(entryCount) {
+		clear(owned.entries)
+		result.entries = owned.entries[:entryCount]
+	} else {
+		result.entries = make([]*pb.Entry, int(entryCount))
+	}
+	if owned != nil {
+		owned.entries = result.entries
+	}
 	if hardPresent == 1 {
-		result.hard = &pb.HardState{Term: uint64Pointer(term), Vote: uint64Pointer(vote), Commit: uint64Pointer(commit)}
+		result.hard = newHardState(term, vote, commit)
 	} else if term != 0 || vote != 0 || commit != 0 {
 		return readyPayload{}, fmt.Errorf("%w: absent HardState has data", ErrCorrupt)
 	}
@@ -573,13 +588,10 @@ func unmarshalReadyPayloadMode(
 		}
 		typeValue := pb.EntryType(entryType)
 		entryData := payload
-		if detach {
+		if owned != nil {
 			entryData = append([]byte(nil), payload...)
 		}
-		result.entries[position] = &pb.Entry{
-			Type: entryTypePointer(typeValue), Term: uint64Pointer(entryTerm),
-			Index: uint64Pointer(entryIndex), Data: entryData,
-		}
+		result.entries[position] = newEntrySlab(entryTerm, entryIndex, typeValue, entryData)
 		totalData += int64(dataLength)
 	}
 	if err := reader.done(); err != nil {

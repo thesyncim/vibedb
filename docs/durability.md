@@ -13,6 +13,8 @@ before reporting success.
 
 ## Facade profiles
 
+These profiles belong to [document collections](api/native.md). The root SQL API offers a private memory database or a synchronous file catalog.
+
 | Profile | Visible when | Success guarantees | Persistence action |
 | --- | --- | --- | --- |
 | `Durable` (default) | After power-safe journal sync | Recoverable before visibility | `Flush` folds/recycles as needed |
@@ -129,7 +131,7 @@ before reporting success.
 
 ## Source map
 
-- Profiles & modes: [vibedb.go](../vibedb.go), [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_durability.go](../store/durable/store_file_durability.go)
+- Profiles & modes: [vibedb.go](../documents/vibedb.go), [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_durability.go](../store/durable/store_file_durability.go)
 - Page-cache admission: [internal/storeio/write_transaction.go](../internal/storeio/write_transaction.go), [page_cache.go](../internal/storeio/page_cache.go), [write_transaction_dirty_fence_test.go](../internal/storeio/write_transaction_dirty_fence_test.go), [page_cache_dirty_zones.go](../internal/storeio/page_cache_dirty_zones.go), [page_cache_dirty_zones_test.go](../internal/storeio/page_cache_dirty_zones_test.go), [store/durable/store_file_fold_placement.go](../store/durable/store_file_fold_placement.go), [store_file_fold_placement_test.go](../store/durable/store_file_fold_placement_test.go)
 - Journal, lifecycle & crash tests: [store/durable/store_file_journal.go](../store/durable/store_file_journal.go), [store_file_lifecycle.go](../store/durable/store_file_lifecycle.go), [store_file_journal_crash_test.go](../store/durable/store_file_journal_crash_test.go)
 - Checkpoint-group reads: [store/durable/checkpoint_group.go](../store/durable/checkpoint_group.go) (`checkpointGroupPhysicalFence`), [store_file_scan.go](../store/durable/store_file_scan.go), [checkpoint_group_read_fence_test.go](../store/durable/checkpoint_group_read_fence_test.go), [checkpoint_group_read_fence_crash_test.go](../store/durable/checkpoint_group_read_fence_crash_test.go), [checkpoint_group_uncertified_read_test.go](../store/durable/checkpoint_group_uncertified_read_test.go)

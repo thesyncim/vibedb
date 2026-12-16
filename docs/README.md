@@ -4,7 +4,7 @@
 
 ## Try VibeDB
 
-- [Store a document and check it after restart](getting-started.md) with Go.
+- [Persist a SQL counter across restarts](getting-started.md) with Go.
 - [Create a table on a local cluster](operations/local-cluster.md) with `psql`.
 - [Choose an API](api/README.md) if you already have a workload in mind.
 

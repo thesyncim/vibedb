@@ -1,4 +1,4 @@
-# Native Go API
+# Document collections
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
@@ -16,7 +16,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/documents"
 )
 
 func main() {
@@ -33,7 +33,7 @@ func run() (err error) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := vibedb.Open(dir)
+	db, err := documents.Open(dir)
 	if err != nil {
 		return err
 	}
@@ -68,8 +68,8 @@ Never modify files inside an open directory (`c-<hex>.vjc`, `.rjournal`,
 | `Buffered` | Visible in-process; recoverable after `Flush` or `Close` | Refused (`ErrTxUnsupportedLane`) |
 | `Memory` | In-process only; path ignored, no filesystem I/O | Visibility-atomic |
 
-Select a profile with `vibedb.WithDurability(p)` or configure
-`vibedb.WithAdvancedOptions(vibedb.AdvancedOptions{...})`:
+Select a profile with `documents.WithDurability(p)` or configure
+`documents.WithAdvancedOptions(documents.AdvancedOptions{...})`:
 
 - `Durability` — `Durable`, `Buffered`, or `Memory`.
 - `Engine` — `durable.Options` (schema, indexes, geometry, bounds) for newly
@@ -162,7 +162,7 @@ or `query.PrepareStatement` ([Query API](query.md)) for SQL text.
 ## Serializable transactions
 
 ```go
-err := db.Update(func(tx *vibedb.Tx) error {
+err := db.Update(func(tx *documents.Tx) error {
 	if _, err := tx.Collection("users").Put("user:42", updatedUser); err != nil {
 		return err
 	}
@@ -234,12 +234,12 @@ Match errors with `errors.Is` (lower-level `store.Err*` errors pass through):
 ## Limitations
 
 - No SQL text, joins, unique indexes, `DropIndex`, collection drop/rename,
-  savepoints, or context deadlines in the root facade.
+  savepoints, or context deadlines in the documents package.
 - `Range` order differs between disk (lexical) and `Memory` (physical slot).
 - `Buffered` rejects multi-collection write transactions.
 
 ## Source map
 
-- [vibedb.go](../../vibedb.go) · [vibedb_query.go](../../vibedb_query.go) · [vibedb_txn.go](../../vibedb_txn.go)
+- [vibedb.go](../../documents/vibedb.go) · [vibedb_query.go](../../documents/vibedb_query.go) · [vibedb_txn.go](../../documents/vibedb_txn.go)
 - [internal/collectionname/collectionname.go](../../internal/collectionname/collectionname.go)
-- Tests: [vibedb_test.go](../../vibedb_test.go) · [vibedb_txn_serializable_test.go](../../vibedb_txn_serializable_test.go) · [vibedb_lifecycle_internal_test.go](../../vibedb_lifecycle_internal_test.go) · [capability_matrix_facade_test.go](../../capability_matrix_facade_test.go)
+- Tests: [vibedb_test.go](../../documents/vibedb_test.go) · [vibedb_txn_serializable_test.go](../../documents/vibedb_txn_serializable_test.go) · [vibedb_lifecycle_internal_test.go](../../documents/vibedb_lifecycle_internal_test.go) · [capability_matrix_facade_test.go](../../documents/capability_matrix_facade_test.go)

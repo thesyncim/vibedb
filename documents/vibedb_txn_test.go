@@ -1,4 +1,4 @@
-package vibedb_test
+package documents_test
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibedb"
+	vibedb "github.com/thesyncim/vibedb/documents"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 )

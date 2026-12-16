@@ -91,6 +91,6 @@ Configure whole-transaction write limits via `AdvancedOptions.TxnLimits`.
 
 ## Source map
 
-- Facade & clock: [vibedb_txn.go](../vibedb_txn.go), [internal/txnclock/clock.go](../internal/txnclock/clock.go), [history.go](../internal/txnclock/history.go)
+- Facade & clock: [vibedb_txn.go](../documents/vibedb_txn.go), [internal/txnclock/clock.go](../internal/txnclock/clock.go), [history.go](../internal/txnclock/history.go)
 - Durable decision & recovery: [store/durable/store_database_txn.go](../store/durable/store_database_txn.go), [store_database_txn_recovery.go](../store/durable/store_database_txn_recovery.go)
-- Tests: [vibedb_txn_serializable_test.go](../vibedb_txn_serializable_test.go), [store/durable/store_database_txn_crash_test.go](../store/durable/store_database_txn_crash_test.go)
+- Tests: [vibedb_txn_serializable_test.go](../documents/vibedb_txn_serializable_test.go), [store/durable/store_database_txn_crash_test.go](../store/durable/store_database_txn_crash_test.go)

@@ -18,12 +18,12 @@ and [search](api/search.md). For cluster behavior use the
 | Term | Meaning |
 | --- | --- |
 | Atomic unit | One native call, statement, simple-query batch, or explicit transaction |
-| Native lane | A low-level `store/durable` publication configuration; not every lane is exposed by the root facade |
+| Native lane | A low-level `store/durable` publication configuration; not every lane is exposed by the documents package |
 | Fixed SQL default | Synchronous journal with a power-safe acknowledgement contract |
 | Documented error | The executable case requires the named refusal and unchanged logical state |
 
 Separate native point calls are separate publications. Use `Collection.Update`
-or `(*vibedb.Database).Update` for a grouped native mutation. The root facade's
+or `(*documents.Database).Update` for a grouped native mutation. The documents package’s
 three profiles are summarized in [durability](durability.md); the detailed
 lanes below exercise the low-level durable engine.
 
@@ -43,7 +43,7 @@ lanes below exercise the low-level durable engine.
 | `native-batch-fence-lane` | native | unindexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | async COW / power-safe<br>sync chain-fence / power-safe | documented error: `durable.ErrPrimaryBatchUnsupportedLane` | no |
 | `native-batch-indexed` | native | indexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; primary rows and exact postings publish in the same logical batch cut; topology preparation may advance Generation without changing either | yes; rejected sibling rolls back all participants |
 | `native-batch-indexed-fence-lane` | native | indexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | async COW / power-safe<br>sync chain-fence / power-safe | documented error: `durable.ErrPrimaryBatchUnsupportedLane` | no |
-| `native-database-txn-unindexed` | native | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; Database.Update / (*vibedb.Database).Update: sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync; buffered-journal acknowledgement follows its durability fence; Memory profile is visibility-atomic with no crash dimension | yes; rejected sibling rolls back all participants |
+| `native-database-txn-unindexed` | native | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; Database.Update / (*documents.Database).Update: sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync; buffered-journal acknowledgement follows its durability fence; Memory profile is visibility-atomic with no crash dimension | yes; rejected sibling rolls back all participants |
 | `native-database-txn-indexed` | native | indexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; primary rows and exact postings publish together across every participant; sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync | yes; rejected sibling rolls back all participants |
 | `native-database-txn-unsupported-lane` | native | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | documented error: `durable.ErrDatabaseTransactionUnsupportedLane`; buffered-volatile, async-COW, and sync chain-fence refuse multi-collection commits; the facade Buffered profile maps to the same typed refusal | no |
 | `database-sql-autocommit-unindexed-one` | database/sql | unindexed | one table | autocommit | one key | insert<br>update<br>delete | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
@@ -103,5 +103,5 @@ Do not edit the marked block by hand.
 
 - `internal/conformance/capability_matrix.go`
 - `internal/conformance/capability_matrix_test.go`
-- `capability_matrix_facade_test.go`
+- `documents/capability_matrix_facade_test.go`
 - SQL and pgwire conformance tests in `sql/driver` and `pgwire`

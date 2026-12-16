@@ -114,6 +114,7 @@ type recoveryScanner struct {
 	prefix [recordPrefixBytes]byte
 	data   []byte
 	decode recordDecodeWorkspace
+	ready  readyDecoder
 }
 
 func (s *recoveryScanner) clear() {
@@ -265,7 +266,7 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 			if generation.present && !generationReadyAfterSource(generation.seal, record.envelope.incarnation, record.envelope.readyID) {
 				return logImage{}, generationRecovery{}, fmt.Errorf("%w: generation Ready regressed source cursor", ErrCorrupt)
 			}
-			payload, decodeErr := unmarshalReadyPayload(record.payload, options)
+			payload, decodeErr := scan.ready.decode(record.payload, options)
 			if decodeErr != nil {
 				return logImage{}, generationRecovery{}, decodeErr
 			}
@@ -438,7 +439,7 @@ func recoverReadyTail(
 			image.tornTailBytes = envelope.total
 			break
 		}
-		payload, err := unmarshalReadyPayload(record.payload, options)
+		payload, err := scan.ready.decode(record.payload, options)
 		if err != nil || bool(record.envelope.flags&1 != 0) != payload.mustSync {
 			return currentState{}, logImage{}, errors.Join(ErrCorrupt, err,
 				errors.New("authenticated Ready tail payload is invalid"))
@@ -451,7 +452,7 @@ func recoverReadyTail(
 		current.walEnd = end
 		current.recordSequence = sequence
 		current.chainDigest = record.digest
-		current.hard = cloneHardState(delta.hard)
+		current.hard = delta.hard
 		current.last = delta.last
 		current.retryPresent = true
 		current.retry = retryKey{incarnation: record.envelope.incarnation, readyID: record.envelope.readyID}
@@ -462,6 +463,10 @@ func recoverReadyTail(
 			return currentState{}, logImage{}, fmt.Errorf("%w: Ready tail identity exhausted", ErrCorrupt)
 		}
 		minimumReadyID = record.envelope.readyID + 1
+	}
+	// Keep the anchor independent of the live image after the scan.
+	if current.hard == image.hard {
+		current.hard = cloneHardState(current.hard)
 	}
 	return current, image, nil
 }

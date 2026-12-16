@@ -41,4 +41,4 @@ copies for [diagnosis](verification.md).
 
 ## Source map
 
-- [vibedb.go](../../vibedb.go) · [cmd/vibedb-verify/main.go](../../cmd/vibedb-verify/main.go)
+- [vibedb.go](../../documents/vibedb.go) · [cmd/vibedb-verify/main.go](../../cmd/vibedb-verify/main.go)

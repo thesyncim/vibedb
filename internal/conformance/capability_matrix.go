@@ -230,7 +230,7 @@ var Cases = []Case{
 		Tables:      []Tables{MultipleTables},
 		Transaction: Explicit, Keys: []Keys{OneKey, MultipleKeys}, Operations: AllOperations,
 		Lanes: DatabaseTxnLanes, Result: Success, Atomic: true, Rollback: true,
-		Note: "Database.Update / (*vibedb.Database).Update: sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync; buffered-journal acknowledgement follows its durability fence; Memory profile is visibility-atomic with no crash dimension",
+		Note: "Database.Update / (*documents.Database).Update: sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync; buffered-journal acknowledgement follows its durability fence; Memory profile is visibility-atomic with no crash dimension",
 	},
 	{
 		ID: "native-database-txn-indexed", Entry: Native, Indexing: Indexed,

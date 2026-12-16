@@ -176,6 +176,11 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   PostgreSQL rounds to the declared scale before checking the precision.
   For example, `99.994` fits `numeric(4,2)` and `99.995` rounds to 100 and
   fails. Precision ranges from 1 to 1000 and scale from −1000 to 1000.
+  Use `oid` for an object ID and `oidvector` for a list such as `20 23 25`.
+  OIDs use octal for a leading zero and hexadecimal for a `0x` prefix.
+  The `tid` target checks a block number and tuple offset such as `(24,7)`.
+  For a WAL location, use `pg_lsn` with one to eight hexadecimal digits on
+  each side of the slash, as in `16/B374D848`.
   Network targets `inet` and `cidr` accept IPv4 and IPv6. For example,
   `192.0.2.5/24` is valid for `inet`. For `cidr`, the host bits must be
   zero, as in `192.0.2.0/24`. The `cidr` validator also accepts short and
