@@ -2,9 +2,11 @@ package driver
 
 import (
 	"bytes"
+	"database/sql"
 	stdjson "encoding/json"
 	"errors"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,6 +15,55 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
+
+func TestFlatInsertJSONNullLiteral(t *testing.T) {
+	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "json.vdb")} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			db, err := OpenPool(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := db.Exec(query, args...); err != nil {
+					t.Fatalf("%s: %v", query, err)
+				}
+			}
+			exec(`CREATE TABLE docs (id BIGINT PRIMARY KEY, label TEXT, payload JSONB, "a/b" JSON)`)
+			exec(`INSERT INTO docs (id, label, payload, "a/b") VALUES
+                (1, 'null', 'null', 'null'), (2, 'null', '{}', '[]')`)
+			exec(`UPDATE docs SET payload = 'null', "a/b" = 'null' WHERE id = 2`)
+			// Documents and bound strings are already typed. An unrelated
+			// update must leave their JSON strings unchanged.
+			exec(`INSERT INTO docs VALUES (?)`, `{"id":3,"label":"raw","payload":"null","a/b":"null"}`)
+			exec(`INSERT INTO docs (id, label, payload, "a/b") VALUES (4, 'bound', ?, ?)`, "null", "null")
+			exec(`UPDATE docs SET label = 'null' WHERE id >= 3`)
+			for id := 1; id <= 4; id++ {
+				var label string
+				var payload, other sql.NullString
+				if err := db.QueryRow(`SELECT label, payload, "a/b" FROM docs WHERE id = ?`, id).Scan(&label, &payload, &other); err != nil {
+					t.Fatal(err)
+				}
+				var want sql.NullString
+				if id >= 3 {
+					want = sql.NullString{String: "null", Valid: true}
+				}
+				if label != "null" || payload != want || other != want {
+					t.Fatalf("id %d got label=%q payload=%+v other=%+v, want text null and JSON fields %+v", id, label, payload, other, want)
+				}
+			}
+			var n int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM docs WHERE payload IS NULL AND "a/b" IS NULL`).Scan(&n); err != nil || n != 2 {
+				t.Fatalf("null row count %d want 2, err %v", n, err)
+			}
+			exec(`CREATE TABLE required (id BIGINT PRIMARY KEY, payload JSONB NOT NULL)`)
+			if _, err := db.Exec(`INSERT INTO required (id, payload) VALUES (1, 'null')`); err == nil {
+				t.Fatal("JSON null passed a NOT NULL constraint")
+			}
+		})
+	}
+}
 
 func TestFlatInsertVibeJSONMatchesLegacyScalarBytes(t *testing.T) {
 	statement, err := query.PrepareDML(
@@ -578,7 +629,7 @@ func BenchmarkFlatInsertRawValueScratch(b *testing.B) {
 	encoded, err := encodeFlatInsertDocumentInto(
 		scratch[:0],
 		statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
-		insert, row, args, 1<<20, true,
+		insert, row, args, 1<<20, true, nil,
 	)
 	if err != nil {
 		b.Fatal(err)
@@ -590,7 +641,7 @@ func BenchmarkFlatInsertRawValueScratch(b *testing.B) {
 		scratch, err = encodeFlatInsertDocumentInto(
 			scratch[:0],
 			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
-			insert, row, args, 1<<20, true,
+			insert, row, args, 1<<20, true, nil,
 		)
 		if err != nil {
 			b.Fatal(err)

@@ -199,6 +199,7 @@ with both value and pointer arguments.
 | Reuse several statements | `db.Prepare` then `QueryInto` or `Exec` |
 | Transaction with automatic cleanup | `vibedb.WithTx(ctx, db, vibedb.TxOptions{}, fn)` |
 | [Go database/sql adapter](docs/api/sql.md) | `driver.OpenPool("app.vdb")` or `driver.OpenMemory()` |
+| [Bun ORM](docs/api/sql.md#bun-orm) | `bun.NewDB(driver.OpenMemory(), pgdialect.New())` or [connect over TCP](docs/api/pgwire.md#bun-connections) |
 | Replicated SQL | [Start a three-node cluster](docs/operations/local-cluster.md) |
 
 Use each session from one goroutine at a time. See [the SQL guide](docs/api/sql.md)

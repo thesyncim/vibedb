@@ -2551,7 +2551,7 @@ func resolveInsertRowIntoWithKeyBuf(
 		document, err = operandDocument(statement, row.Values[0], args)
 	} else if len(row.Exprs) > 0 {
 		document, err = encodeFlatInsertDocumentWithExprs(
-			statement.SQL(), insert, row, args, limits.MaxDocumentBytes, seqProvider,
+			statement.SQL(), insert, row, args, limits.MaxDocumentBytes, seqProvider, meta,
 		)
 	} else if bufPtr != nil {
 		start := len(*bufPtr)
@@ -2561,7 +2561,7 @@ func resolveInsertRowIntoWithKeyBuf(
 			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
 			insert, row, args,
 			limits.MaxDocumentBytes,
-			rawValidated,
+			rawValidated, meta,
 		)
 		if err != nil {
 			*bufPtr = next[:start]
@@ -2575,7 +2575,7 @@ func resolveInsertRowIntoWithKeyBuf(
 			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
 			insert, row, args,
 			limits.MaxDocumentBytes,
-			rawValidated,
+			rawValidated, meta,
 		)
 	}
 	if err != nil {
@@ -2604,6 +2604,7 @@ func resolveInsertRowIntoWithKeyBuf(
 }
 
 type flatInsertDocument struct {
+	meta     *tableMeta
 	insert   *sqlast.InsertStmt
 	row      *sqlast.InsertRow
 	args     []any
@@ -2648,7 +2649,7 @@ func (d *flatInsertDocument) MarshalVibeJSON(
 			w = w.Null()
 			continue
 		}
-		value, err := operandValueWithValidation(d.row.Values[ordinal], d.args, false, false)
+		value, err := operandValueWithValidation(d.row.Values[ordinal], d.args, false, false, d.meta, column.Segments[0].Key)
 		if err == nil {
 			w, err = appendFlatInsertScalar(w, value)
 		}
@@ -2667,6 +2668,7 @@ func encodeFlatInsertDocumentWithExprs(
 	args []any,
 	maxDocumentBytes int,
 	seqProvider query.SequenceProvider,
+	meta *tableMeta,
 ) ([]byte, error) {
 	if len(insert.Columns) != len(row.Values) {
 		return nil, errors.New("vibedb: internal flat INSERT shape is incomplete")
@@ -2728,7 +2730,7 @@ func encodeFlatInsertDocumentWithExprs(
 			}
 			continue
 		}
-		val, err := flatInsertOperandValue(row.Values[i], args)
+		val, err := operandValueWithValidation(row.Values[i], args, false, true, meta, col.Segments[0].Key)
 		if err != nil {
 			return nil, err
 		}
@@ -2752,7 +2754,7 @@ func encodeFlatInsertDocument(
 	args []any,
 	maxDocumentBytes int,
 ) ([]byte, error) {
-	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false)
+	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false, nil)
 }
 
 func encodeFlatInsertDocumentInto(
@@ -2764,6 +2766,7 @@ func encodeFlatInsertDocumentInto(
 	args []any,
 	maxDocumentBytes int,
 	rawValidated bool,
+	meta *tableMeta,
 ) ([]byte, error) {
 	if len(ordinals) == 0 || len(insert.Columns) != len(row.Values) {
 		return dst, errors.New("vibedb: internal flat INSERT shape is incomplete")
@@ -2781,7 +2784,7 @@ func encodeFlatInsertDocumentInto(
 		if row.Values[index].Kind == sqlast.OperandDefault {
 			continue
 		}
-		value, err := operandValueWithValidation(row.Values[index], args, false, false)
+		value, err := operandValueWithValidation(row.Values[index], args, false, false, meta, insert.Columns[index].Segments[0].Key)
 		if err != nil {
 			return dst, err
 		}
@@ -2801,7 +2804,7 @@ func encodeFlatInsertDocumentInto(
 	}
 	document := flatInsertDocumentPool.Get().(*flatInsertDocument)
 	*document = flatInsertDocument{
-		insert: insert, row: row, args: args, ordinals: ordinals,
+		insert: insert, row: row, args: args, ordinals: ordinals, meta: meta,
 	}
 	need := int(encodedBytes)
 	if dst == nil {
@@ -3104,11 +3107,7 @@ func operandDocument(statement *query.DMLStatement, operand sqlast.Operand, args
 }
 
 func operandValue(operand sqlast.Operand, args []any) (any, error) {
-	return operandValueWithValidation(operand, args, true, true)
-}
-
-func flatInsertOperandValue(operand sqlast.Operand, args []any) (any, error) {
-	return operandValueWithValidation(operand, args, false, true)
+	return operandValueWithValidation(operand, args, true, true, nil, "")
 }
 
 func operandValueWithValidation(
@@ -3116,6 +3115,8 @@ func operandValueWithValidation(
 	args []any,
 	validateUTF8 bool,
 	validateRaw bool,
+	meta *tableMeta,
+	column string,
 ) (any, error) {
 	switch operand.Kind {
 	case sqlast.OperandParam:
@@ -3202,6 +3203,12 @@ func operandValueWithValidation(
 			return nil, fmt.Errorf("vibedb: %T is not a JSON scalar driver value", value)
 		}
 	case sqlast.OperandString:
+		// JSON clients send the literal 'null' for nil maps and slices.
+		// Resolve it before encoding the row. At document level it would
+		// be indistinguishable from an existing JSON string containing null.
+		if operand.Text == "null" && isJSONColumn(meta, column) {
+			return nil, nil
+		}
 		if validateUTF8 && !utf8.ValidString(operand.Text) {
 			return nil, errors.New(
 				"vibedb: a flat INSERT string must be valid UTF-8")

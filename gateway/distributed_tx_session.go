@@ -839,7 +839,7 @@ func (s *DistributedTxSession) execInsert(
 		}
 	case len(insert.Columns) != 0:
 		docs = make([][]byte, 0, len(insert.Rows))
-		encoder, encErr := driver.PrepareFlatInsertEncoder(insert)
+		encoder, encErr := constraints.PrepareFlatInsertEncoder(insert)
 		if encErr != nil {
 			return driver.Result{}, nil, encErr
 		}
