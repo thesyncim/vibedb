@@ -59,6 +59,11 @@ engine also exposes lower-level batch publication through `store.UpdateTables`
 and `durable.Database.Update`. See the [capability matrix](capabilities.md)
 for supported index and durability combinations.
 
+At the storage layer, `Table.Update` provides logical failure-atomic publication
+of rows and exact indexes. Preparing a split can publish a content-equivalent
+topology generation before a later step fails. `Generation` may advance
+even when the batch changes no rows.
+
 See [SQL isolation tests](../sql/driver/isolation_test.go),
 [storage crash tests](../store/durable/store_database_txn_crash_test.go)
 and [gateway sessions](../gateway/sql_session.go).
