@@ -126,6 +126,105 @@ return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error 
 
 ## Graph queries
 
+### Query a graph over tables
+
+The [rail example](../../examples/rail/main.go) writes rows with
+`PrepareInsert`, changes a route with `UPDATE` and reuses a single prepared
+query across edits. Run it with `go run ./examples/rail`.
+
+```sql
+CREATE TEMP PROPERTY GRAPH rail
+    VERTEX TABLES (cities KEY (id))
+    EDGE TABLES (services KEY (id)
+        SOURCE KEY (origin) REFERENCES cities (id)
+        DESTINATION KEY (destination) REFERENCES cities (id));
+
+SELECT graph_distance('rail', 10, 30), graph_reachable('rail', 30, 10);
+SELECT graph_node_count('rail');
+DROP PROPERTY GRAPH rail;
+```
+
+Create the [tables and outgoing index](../../README.md#add-and-change-graph-edges)
+first. Use one vertex table and one edge table, each with a scalar primary
+key. Vertex IDs and both endpoints must be non-null integers in the range
+0 through 4,294,967,295. Local IDs can have gaps. Both endpoints must have
+foreign keys to the vertex key. Each service has its own identity, so
+parallel edges are allowed.
+
+Declare and drop the graph outside a transaction on the same session.
+`DROP PROPERTY GRAPH` removes the name and leaves the rows and indexes
+intact. A file keeps the tables and indexes across restarts. Recreate
+the temporary binding on each new session. Persistent graph DDL, labels,
+filters, composite vertex keys and multiple element tables are unsupported.
+
+Use a literal graph name and a standalone scalar `SELECT` over one session
+graph. Bind both vertex IDs as usual. A prepared query sees the current
+statement snapshot, including the transaction's pending edits. A savepoint
+rollback restores the old routes. Memory uses the outgoing foreign-key
+lookup. File sessions require a single-column exact index on the source
+and return an error if it disappears. No lookup builds an index.
+
+Breadth-first search keeps a queue and a set of visited IDs. A search can
+enqueue 65,536 vertices and inspect 1,048,576 adjacency or pending entries.
+For a file the exact-index workspace estimate must fit 16 MiB. A transaction
+checks pending edges on each expansion. Reaching a bound returns
+`driver.ErrGraphLimit`. An interrupted search never reports a missing route.
+
+### Export a graph to shards
+
+For the distributed traversal format, number cities densely from zero and
+also index the destination with `CREATE INDEX incoming ON services(destination)`.
+Memory already indexes both foreign keys. Export each half-open ID range
+in the same read-only repeatable-read transaction. Give all ranges a common
+generation. This example exports the first 1,000 vertices of a larger graph.
+
+```go
+owned := graph.TraversalRange{Generation: 7, Start: 0, End: 1000}
+shard, err := sqlgraph.NewFileShard(ctx, dir, db, "rail", owned)
+if err != nil {
+    return err
+}
+defer shard.Close()
+return shard.ServeTraversal(stream)
+```
+
+Import `github.com/thesyncim/vibedb/graph/sqlgraph`. Choose a disk-backed
+directory and an authenticated stream. The export writes a temporary mapping
+with both directions, one adjacency row at a time. It preserves parallel
+edges and supplies unweighted topology. The files live until the shard closes.
+A range with a missing vertex fails. Each row has the same probe budget as
+a local traversal. Publish a complete set of routes for the new generation
+only after every range succeeds. Later edits need another explicit export.
+
+At the gateway, return `query.NamedGraph{Name: "rail", GraphReader: reader}`
+from `GraphForSession` for authorized identities. Here `reader` comes from
+`traversal.DistanceReader()`. Clients use the same named SQL functions.
+The [gateway test](../../gateway/sql_session_test.go) runs a prepared native
+query through three streams. The gateway currently reads published graphs.
+It does not maintain adjacency from replicated SQL writes.
+
+### Query a sealed graph
+
+The [builder example](../../examples/graph/main.go) adds cities, replaces
+a route and reads both generations. Run it with `go run ./examples/graph`.
+
+| Task | Current Go operation |
+| --- | --- |
+| Add a node | `id, err := builder.AddNode(graph.NodeMeta{})` |
+| Connect two nodes | `builder.AddEdge(src, graph.Edge{Target: dst, Span: graph.InvalidSpanID})` |
+| Start an edit on a sealed image | `edit, err := graph.NewDeltaBuilder(base, nextGeneration)` |
+| Change node metadata | Read `base.NodeMeta(id)`, change the fields, then call `edit.AmendNode(id, meta)` |
+| Replace a base edge | Check the result of `edit.TombstoneBaseEdgeMatching(src, old)`, then call `edit.AddEdge(src, replacement)` |
+| Remove an added edge | `edit.RemoveAddedEdgeMatching(src, edge)` |
+| Finish or abandon the edit | `edit.Build()` or `edit.Discard()` |
+| Continue from an edited snapshot | `graph.DeriveDeltaBuilder(previous, nextGeneration)` |
+
+Keep the IDs returned by `AddNode`. An edge points from `src` to `dst`.
+`InvalidSpanID` means the edge has no provenance. Zero refers to the first
+span. Matching compares all edge fields and removes one matching edge.
+An overlay keeps the old snapshot readable. Building an overlay does not
+rewrite the base file or replicate changes to other machines.
+
 Use `reader := graph.NewDistanceReader(view)` for a local graph. For remote
 shards, use `reader := traversal.DistanceReader()` on a
 `*graph.DistributedTraversal`. Both read one immutable generation. The
@@ -179,6 +278,12 @@ sequences, transactions and savepoints. Refresh a materialized view with
 `REFRESH MATERIALIZED VIEW name` to see changes to its source tables.
 A data-changing CTE can feed `RETURNING` rows into a query. If a later
 mutation fails, the memory session rolls back the statement’s table changes.
+
+Declare foreign keys in `CREATE TABLE`. Memory validates the referenced key,
+rejects orphan writes and applies referential actions in the statement.
+Primary-key references use direct probes. Alternate unique keys can require
+a scan. Reverse lookups exist only on tables with foreign keys. Adding a
+foreign key by `ALTER TABLE` requires a file catalog.
 
 Memory mode also supports [full-text search](search.md#search-from-sql),
 extension DDL such as `CREATE EXTENSION pg_trgm`, and catalog queries such

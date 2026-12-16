@@ -223,7 +223,7 @@ func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
 	}
-	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig || s.tree.Kind == sqlast.KindComment || s.tree.Kind == sqlast.KindAlterOwner) {
+	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig || s.tree.Kind == sqlast.KindComment || s.tree.Kind == sqlast.KindAlterOwner || s.tree.Kind == sqlast.KindCreatePropertyGraph || s.tree.Kind == sqlast.KindDropPropertyGraph) {
 		return s.checkArgumentCount(got)
 	}
 	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil && (s.sidecar == nil || s.sidecar.ddl == nil) {
@@ -433,7 +433,15 @@ func (s *stmt) queryRowsCandidates(
 	if g := s.conn.exec.Options.Graph; g != nil {
 		previous := g.Context
 		g.Context = ctx
-		defer func() { g.Context = previous }()
+		if catalog, ok := g.Catalog.(*sessionGraphs); ok {
+			catalog.scalar = s.query != nil && s.query.Table() == "" && len(s.dependencies) == 0 && !s.mutationCTE && !s.explain
+		}
+		defer func() {
+			if catalog, ok := g.Catalog.(*sessionGraphs); ok {
+				catalog.finish()
+			}
+			g.Context = previous
+		}()
 	}
 	if s.mutationCTE {
 		if candidateRead {
@@ -1727,6 +1735,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if err := s.checkRBAC(); err != nil {
 		return nil, err
+	}
+	if s.tree != nil && (s.tree.Kind == sqlast.KindCreatePropertyGraph || s.tree.Kind == sqlast.KindDropPropertyGraph) {
+		return s.conn.execSessionGraph(ctx, s.tree)
 	}
 	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
 		return s.conn.execRBACStatement(ctx, s.tree)

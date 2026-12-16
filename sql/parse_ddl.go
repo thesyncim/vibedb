@@ -120,6 +120,14 @@ func (p *Parser) parseCreateTemporary(dst *Statement) error {
 		}
 	}
 	p.advance() // TEMP or TEMPORARY
+	if tokenTextEqual(p.tok, "PROPERTY") {
+		dst.Kind, dst.CreatePropertyGraph = KindCreatePropertyGraph, &p.createGraph
+		if err := p.parseCreatePropertyGraph(); err != nil {
+			return err
+		}
+		p.createGraph.Temporary = true
+		return nil
+	}
 	if p.acceptKeyword(kwTable) {
 		dst.Kind, dst.CreateTable = KindCreateTable, &p.tbl
 		return p.parseCreateTableWithTemporary(true)

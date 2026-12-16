@@ -681,8 +681,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if err := sqlast.RefusePropertyGraphDDL(src, tree); err != nil {
-		return nil, err
+	if !c.sessionGraphDDL(tree) {
+		if err := sqlast.RefusePropertyGraphDDL(src, tree); err != nil {
+			return nil, err
+		}
 	}
 	if c.memory != nil {
 		if err := prepareMemoryStatement(tree); err != nil {
@@ -773,7 +775,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if err != nil {
 		return nil, err
 	}
-	if isRBACStatementKind(tree.Kind) {
+	if isRBACStatementKind(tree.Kind) || tree.Kind == sqlast.KindCreatePropertyGraph || tree.Kind == sqlast.KindDropPropertyGraph {
 		return s, nil
 	}
 	if tree.Kind == sqlast.KindCreateView || tree.Kind == sqlast.KindDropView ||
@@ -1256,6 +1258,7 @@ func (c *conn) Close() error {
 	if c.tx != nil {
 		_ = c.tx.Rollback()
 	}
+	c.releaseSessionGraphs()
 	c.exec.Release()
 	c.releaseJoinIndexSource()
 	snapshotErr := c.joinSnapshot.Close()
@@ -1312,6 +1315,7 @@ func (c *conn) Close() error {
 func (c *conn) Ping(ctx context.Context) error { return c.usable(ctx) }
 func (c *conn) IsValid() bool                  { return !c.closed }
 func (c *conn) ResetSession(ctx context.Context) error {
+	c.releaseSessionGraphs()
 	c.exec.Options.Graph = nil
 	return c.usable(ctx)
 }

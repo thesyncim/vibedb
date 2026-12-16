@@ -62,6 +62,10 @@ func matchColumnSetPermutation(target, cols []string) ([]int, bool) {
 	if len(target) == 0 || len(target) != len(cols) {
 		return nil, false
 	}
+	// A nil permutation means the identity to tuple encoders and probes.
+	if len(target) == 1 {
+		return nil, target[0] == cols[0]
+	}
 	perm := make([]int, len(target))
 	for i, tCol := range target {
 		found := -1
@@ -579,6 +583,10 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 	if childTable == nil || childTable.meta == nil || len(childTable.meta.ForeignKeys) == 0 || len(seeds) == 0 {
 		return nil
 	}
+	compiled := childTable.meta.compiledConstraintsFor()
+	if compiled.fkErr != nil {
+		return compiled.fkErr
+	}
 	// Cache parent snapshots per parent table name for this statement.
 	snaps := make(map[string]*durable.Snapshot, len(childTable.meta.ForeignKeys))
 	defer func() {
@@ -623,13 +631,17 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 		if !ok {
 			return fmt.Errorf("%w: referenced table %q has no matching unique constraint for %q", ErrForeignKeyViolation, fk.RefTable, fk.Name)
 		}
-		childPtrs, err := compileFKPointers(fk.Columns)
-		if err != nil {
-			return err
-		}
-		parentSnap, err := getSnap(fk.RefTable)
-		if err != nil {
-			return err
+		childPtrs := compiled.fkPaths[fkIdx]
+		// A single PK probe runs under the same catalog write lock as
+		// publication. No separate snapshot or index workspace is needed.
+		direct := isPK && len(seeds) == 1
+		var parentSnap *durable.Snapshot
+		if !direct {
+			var err error
+			parentSnap, err = getSnap(fk.RefTable)
+			if err != nil {
+				return err
+			}
 		}
 		isSelf := fk.RefTable == childName
 		var selfUniqueTuples map[string]struct{}
@@ -686,10 +698,12 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 						continue
 					}
 				}
-				if parentSnap == nil {
-					return fkViolationError(childName, fk.Name, fk.RefTable)
+				var exists bool
+				if direct && parentTable.collection != nil {
+					exists, err = collectionContainsKeyForTable(parentTable, keyBytes)
+				} else if parentSnap != nil {
+					exists, err = snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
 				}
-				exists, err := snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
 				if err != nil {
 					return err
 				}
@@ -859,6 +873,7 @@ type fkMatchedRow struct {
 // tables in memory, validates all constraints, and then commits atomically
 // (via single-table Update, multi-table durable.UpdateTables, or tx staging).
 type fkMutationPlan struct {
+	memory      *tempCatalog
 	db          *database
 	tx          *tx // nil in autocommit
 	seqProvider query.SequenceProvider
@@ -979,6 +994,10 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 			return m.document, true, nil
 		}
 	}
+	if p.memory != nil {
+		doc, ok := p.memory.tables[tableName].docs[key]
+		return doc, ok, nil
+	}
 	snap, err := p.getSnapshot(tableName)
 	if err != nil || snap == nil {
 		return nil, false, err
@@ -1065,6 +1084,9 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 				return !m.remove, nil
 			}
 		}
+		if p.memory != nil {
+			return p.memory.tables[parentName].docs[keyStr] != nil, nil
+		}
 		snap, err := p.getSnapshot(parentName)
 		if err != nil || snap == nil {
 			return false, err
@@ -1133,6 +1155,18 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 				return true, nil
 			}
 		}
+	}
+	if p.memory != nil {
+		parent := p.memory.tables[parentName]
+		for _, k := range parent.order {
+			if p.isKeyShadowed(parentName, k) {
+				continue
+			}
+			if found, err := docMatches(parent.docs[k]); err != nil || found {
+				return found, err
+			}
+		}
+		return false, nil
 	}
 	// 3. Probe parent snapshot unique index, skipping shadowed keys.
 	snap, err := p.getSnapshot(parentName)
@@ -1239,6 +1273,12 @@ func (p *fkMutationPlan) findReferencingChildren(
 		return ok && bytes.Equal(tk, targetTuple), nil
 	}
 
+	if p.memory != nil {
+		matched, err = p.memoryChildren(ctx, childName, fk, targetTuple)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// 1. Check committed snapshot (via exact index if available, else full scan).
 	snap, err := p.getSnapshot(childName)
 	if err != nil {
@@ -1611,7 +1651,10 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err := validateCheckConstraints(childTable.meta, patched); err != nil {
 				return err
 			}
-			newKey, err := tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+			newKey := child.key
+			if p.memory == nil || !p.memory.tables[childName].syntheticPK {
+				newKey, err = tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+			}
 			if err != nil {
 				return err
 			}

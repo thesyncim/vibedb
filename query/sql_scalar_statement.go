@@ -868,6 +868,16 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
 		switch expr.Value.Text {
 		case "graph_distance", "graph_reachable", "graph_node_count":
+			want := 2
+			if expr.Value.Text == "graph_node_count" {
+				want = 0
+			}
+			if len(argNodes) == want+1 {
+				node := &r.nodes[argNodes[0]]
+				if node.kind != statementScalarLiteral || node.operand.Kind != sqlast.OperandString || node.operand.Text == "" {
+					return 0, fmt.Errorf("%w: a named graph requires a nonempty string literal", ErrScalarType)
+				}
+			}
 			// Keep graph state off the common scalar program on both
 			// 32- and 64-bit targets. Only the binding changes at execution.
 			if r.extState == nil {

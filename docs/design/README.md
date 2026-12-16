@@ -12,6 +12,7 @@ cluster write, first identify the groups that own the row and its indexes.
 | --- | --- | --- |
 | System | Embedded layers and distributed physical nodes | [Architecture](../architecture.md) |
 | Data | Tables, keys, canonical JSON, schemas, indexes | [Data model](../data-model.md) |
+| Property graphs | Proposed table-backed graph writes and distributed traversal | [Graph design](property-graphs.md) |
 | Execution | Access paths, relational operators, plans, budgets | [Query execution](query-execution.md) |
 | Transactions | Serializable conflict detection and crash-atomic commit | [Transactions](../transactions.md) |
 | Persistence | Write profiles, recovery journals, crash boundaries | [Durability](../durability.md) |

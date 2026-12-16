@@ -15,7 +15,7 @@ import (
 type memoryUpdateScratch struct {
 	doc     []byte
 	tape    []vibejson.IndexEntry
-	integer [64]byte
+	scalar  [4][64]byte
 	matched bool
 	visit   func([]byte, []byte) error
 	key     string
@@ -106,6 +106,11 @@ func (c *conn) updateMemoryPoint(
 		if err != nil {
 			return nil, err
 		}
+		if len(tbl.fks) != 0 {
+			if err := c.temps.checkDirectFKs(tbl, doc); err != nil {
+				return nil, err
+			}
+		}
 		if nextKey != keys[0] && tbl.docs[nextKey] != nil {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, nextKey)
 		}
@@ -131,6 +136,17 @@ func (c *conn) updateMemoryPoint(
 	}
 	var affected int64
 	if w.matched {
+		if len(tbl.fks) != 0 {
+			if w.key != nextKey {
+				w.key = strings.Clone(nextKey)
+			}
+			if nextKey != keys[0] {
+				for i := range tbl.fks {
+					tbl.fks[i].unlink(keys[0])
+				}
+			}
+			tbl.publishFKs(w.key)
+		}
 		// Transaction snapshots share old bytes. Outside transactions,
 		// equal-length updates can reuse them without touching the map.
 		if !c.inActiveTx() && nextKey == keys[0] && len(old) == len(doc) {

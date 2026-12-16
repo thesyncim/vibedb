@@ -385,8 +385,8 @@ func applyColumnAssignmentsInto(
 			value = cell.JSON()
 			if cell.Kind() == query.TypeNumber {
 				var buf []byte
-				if scratch != nil && len(assignments) == 1 {
-					buf = scratch.integer[:0]
+				if scratch != nil && i < len(scratch.scalar) {
+					buf = scratch.scalar[i][:0]
 				}
 				if integer, ok := canonicalComputedIntegerInto(
 					buf, value, maxBytes,
@@ -424,7 +424,11 @@ func applyColumnAssignmentsInto(
 			}
 		} else {
 			var err error
-			value, err = encodeAssignmentScalar(assignments[i].Value, args)
+			var buf []byte
+			if scratch != nil && i < len(scratch.scalar) {
+				buf = scratch.scalar[i][:0]
+			}
+			value, err = encodeAssignmentScalarInto(buf, assignments[i].Value, args)
 			if err != nil {
 				return nil, err
 			}
@@ -1012,6 +1016,7 @@ func validateColumnAssignmentBindings(
 	assignments []sqlast.UpdateAssignment,
 	args []any,
 ) error {
+	var buf [64]byte
 	for i := range assignments {
 		if assignments[i].Expr != nil {
 			if assignments[i].Value.Kind != sqlast.OperandExpression {
@@ -1031,7 +1036,7 @@ func validateColumnAssignmentBindings(
 		if assignments[i].Value.Kind == sqlast.OperandExcluded || assignments[i].Value.Kind == sqlast.OperandDefault {
 			continue
 		}
-		if _, err := encodeAssignmentScalar(assignments[i].Value, args); err != nil {
+		if _, err := encodeAssignmentScalarInto(buf[:0], assignments[i].Value, args); err != nil {
 			return err
 		}
 	}
@@ -1094,6 +1099,10 @@ func appendUpdateColumnPointer(dst []byte, column string) []byte {
 }
 
 func encodeAssignmentScalar(operand sqlast.Operand, args []any) ([]byte, error) {
+	return encodeAssignmentScalarInto(nil, operand, args)
+}
+
+func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any) ([]byte, error) {
 	value, err := flatInsertOperandValue(operand, args)
 	if err != nil {
 		return nil, err
@@ -1112,7 +1121,7 @@ func encodeAssignmentScalar(operand sqlast.Operand, args []any) ([]byte, error) 
 			if v == nil {
 				return jsonNullBytes, nil
 			}
-			value = *v
+			return strconv.AppendInt(buf, *v, 10), nil
 		case *float64:
 			if v == nil {
 				return jsonNullBytes, nil
@@ -1141,19 +1150,6 @@ encode:
 			return jsonTrueBytes, nil
 		}
 		return jsonFalseBytes, nil
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-		return appendScalarJSON(make([]byte, 0, 20), value)
-	case float32, float64:
-		return appendScalarJSON(make([]byte, 0, 24), value)
-	case string:
-		return appendScalarJSON(make([]byte, 0, len(v)+2), value)
-	case []byte:
-		return appendScalarJSON(make([]byte, 0, len(v)+2), value)
-	case query.Number:
-		if !validJSONNumber(string(v)) {
-			return nil, errors.New("vibedb: invalid numeric parameter")
-		}
-		return []byte(v), nil
 	case vibejson.RawValue:
 		raw, ok := flatInsertRawValueBytes(v)
 		if !ok {
@@ -1161,5 +1157,5 @@ encode:
 		}
 		return raw, nil
 	}
-	return appendScalarJSON(nil, value)
+	return appendScalarJSON(buf, value)
 }
