@@ -87,6 +87,9 @@ func (t *tempTable) cloneRows() *tempTable {
 		onCommit:        t.onCommit,
 		rows:            t.rows.clone(),
 	}
+	if cp.rows.columns != nil && t.rows.columns.schema == t.meta.Schema {
+		cp.rows.columns.schema = cp.meta.Schema
+	}
 	return cp
 }
 
@@ -184,19 +187,21 @@ type tempSavepointFrame struct {
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
-	insertDocs    [][]byte
-	updateScratch *memoryUpdateScratch
-	extensions    *ext.Manager
-	readSnapshot  store.DatabaseSnapshot
-	views         map[string]*viewMeta
-	tables        map[string]*tempTable
-	sequences     map[string]*tempSeqState
-	seqGen        uint64
-	epoch         uint64
-	inTx          bool
-	txReadOnly    bool
-	txBase        tempCatalogSnapshot
-	savepoints    []tempSavepointFrame
+	insertDocs      [][]byte
+	recycled        *memoryColumns
+	spareProjection *columnProjection
+	updateScratch   *memoryUpdateScratch
+	extensions      *ext.Manager
+	readSnapshot    store.DatabaseSnapshot
+	views           map[string]*viewMeta
+	tables          map[string]*tempTable
+	sequences       map[string]*tempSeqState
+	seqGen          uint64
+	epoch           uint64
+	inTx            bool
+	txReadOnly      bool
+	txBase          tempCatalogSnapshot
+	savepoints      []tempSavepointFrame
 
 	seqMu   sync.Mutex
 	currval map[string]int64
@@ -349,6 +354,9 @@ func (tc *tempCatalog) applyOnCommit() {
 
 func (tc *tempCatalog) dropTableMetadata(name string) {
 	if t := tc.tables[name]; t != nil && t.meta != nil {
+		if tc.recycled != nil && tc.recycled.schema == t.meta.Schema {
+			tc.recycled = nil
+		}
 		for _, fk := range t.meta.ForeignKeys {
 			if parent := tc.tables[fk.RefTable]; parent != nil {
 				parent.incoming--
@@ -369,6 +377,8 @@ func (tc *tempCatalog) discardAll() {
 		return
 	}
 	clear(tc.tables)
+	tc.recycled = nil
+	tc.spareProjection = nil
 	clear(tc.views)
 	clear(tc.sequences)
 	tc.txBase = tempCatalogSnapshot{}
@@ -1021,6 +1031,18 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	// statement can outlive DROP/CREATE or transaction rollback.
 	if s.pointCandidate && s.conn.memory != nil {
 		if tbl, _, _ := s.conn.temps.lookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
+			if tbl.rows.columns != nil {
+				if cur, used, err := s.queryColumns(tbl, args); used {
+					if err != nil {
+						return nil, err
+					}
+					if err := contextCheckpoint(ctx); err != nil {
+						return nil, err
+					}
+					s.conn.open = true
+					return s.conn.resetRows(s, cur, nil), nil
+				}
+			}
 			keys, err := s.conn.bindPointPredicateKeys(s.pointPredicate, args, tempMutationLimits().MaxKeyBytes)
 			if err != nil {
 				return nil, err
@@ -1028,7 +1050,7 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 			if len(keys) <= 1 {
 				source := query.FromSnapshot(store.Snapshot{})
 				if len(keys) == 1 {
-					if doc := tbl.rows.get(keys[0]); doc != nil {
+					if _, doc := tbl.rows.readKey(keys[0], &s.conn.pointRaw); doc != nil {
 						s.conn.pointSource.Bind(doc)
 						source = query.FromValidatedRaw(&s.conn.pointSource)
 					}
@@ -1822,8 +1844,10 @@ func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.Truncat
 	if len(names) == 0 && trunc.Table != "" {
 		names = []string{trunc.Table}
 	}
-	var targets []*tempTable
-	var bareNames []string
+	var single [1]*tempTable
+	var singleName [1]string
+	targets := single[:0]
+	bareNames := singleName[:0]
 	for _, rawName := range names {
 		tbl, bare, explicit := c.temps.lookup(rawName)
 		if tbl == nil {
@@ -1848,6 +1872,9 @@ func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.Truncat
 		}
 	}
 	for i, tbl := range targets {
+		if d := tbl.rows.columns; d != nil && !c.inActiveTx() && d.schema == tbl.meta.Schema && d.resetForReuse() {
+			c.temps.recycled = d
+		}
 		tbl.truncateRows()
 		if trunc.RestartIdentity && c.temps != nil {
 			for seqName, seq := range c.temps.sequences {
@@ -2465,6 +2492,16 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
+	if c.memory != nil && returning == nil && s.insertSource == nil {
+		if ok, err := s.insertColumns(ctx, tbl, args); err != nil {
+			return nil, err
+		} else if ok {
+			if !c.inActiveTx() {
+				c.temps.applyOnCommit()
+			}
+			return result{affected: int64(len(tree.Rows))}, nil
+		}
+	}
 	// Collect candidate documents from either INSERT ... SELECT or VALUES.
 	var candidateDocs [][]byte
 	if s.insertSource != nil {
@@ -2775,6 +2812,16 @@ func (c *conn) execUpdateTemp(
 	tbl, _, _ := c.temps.lookup(tree.Table)
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	if tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
+		if n, ok, err := s.updateColumns(ctx, tbl, args); err != nil {
+			return nil, err
+		} else if ok {
+			if !c.inActiveTx() {
+				c.temps.applyOnCommit()
+			}
+			return result{affected: n}, nil
+		}
 	}
 	limits := tempMutationLimits()
 	seqProv := c.activeSeqProvider()

@@ -56,7 +56,7 @@ func (w *graphWalk) encoded(id uint32) []byte {
 func (w *graphWalk) contains(id uint32) (bool, error) {
 	key := w.encoded(id)
 	if w.vertices != nil {
-		return w.vertices.rows.get(byteview.String(key)) != nil, nil
+		return w.vertices.rows.contains(byteview.String(key)), nil
 	}
 	if w.vtx != nil {
 		return w.vtx.contains(byteview.String(key))

@@ -1085,7 +1085,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			}
 		}
 		if p.memory != nil {
-			return p.memory.tables[parentName].rows.get(keyStr) != nil, nil
+			return p.memory.tables[parentName].rows.contains(keyStr), nil
 		}
 		snap, err := p.getSnapshot(parentName)
 		if err != nil || snap == nil {

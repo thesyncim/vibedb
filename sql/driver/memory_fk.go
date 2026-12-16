@@ -208,7 +208,7 @@ func (tc *tempCatalog) checkDirectFKs(t *tempTable, doc []byte) error {
 			return err
 		}
 		ref := t.meta.ForeignKeys[i]
-		if len(f.scratch) > 0 && tc.tables[ref.RefTable].rows.get(byteview.String(f.scratch)) == nil {
+		if len(f.scratch) > 0 && !tc.tables[ref.RefTable].rows.contains(byteview.String(f.scratch)) {
 			f.scratch = nil
 			return fkViolationError(t.name, ref.Name, ref.RefTable)
 		}

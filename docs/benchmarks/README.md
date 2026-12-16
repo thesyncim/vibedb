@@ -14,7 +14,8 @@ See [performance evidence](../performance.md) for publication rules.
 Measure retained memory and bulk insert costs separately from point lookups.
 
 ```sh
-GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkMemoryBatchInsert$' -benchmem -cpu=1 -benchtime=2x -count=3 .
+GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkMemoryBatchInsert$' -benchmem -cpu=1 -benchtime=1x -count=3 .
+GOEXPERIMENT=simd go test ./sql/driver -run '^$' -bench '^BenchmarkMemoryColumnSweep$' -benchmem -cpu=1 -benchtime=10x -count=3
 ```
 
 Each operation loads 16,384 rows in batches of 64. The three key shapes
@@ -22,7 +23,23 @@ use consecutive integers, sparse integers and text. The benchmark excludes
 fixture generation and truncation from timing. Compare `ns/row` for throughput,
 `heap-B/row` for retained Go heap and `scan-B/row` for the part the GC scans.
 Both memory figures subtract the empty table after GC. The ordinary `B/op`
-and `allocs/op` columns count all allocations for a complete load.
+and `allocs/op` columns count all allocations for a complete load. Use one
+iteration per process sample to include the first allocation of row storage.
+
+`MemoryColumnSweep` measures a complete cycle after warmup. It truncates the
+table, loads 8,192 rows in batches of 64, then updates and reads every row.
+Each read checks both the integer and the text value. The benchmark uses
+prepared statements, a reusable cursor and four short labels. Each operation
+covers the entire cycle so an occasional allocation stays visible.
+
+The in-memory engine can store increasing integer keys, integer fields and
+short repeated text in typed pages. It keeps consecutive keys implicit and
+stores offsets after a gap. New pages, wider integers, new dictionary entries
+and writes to snapshot-shared pages can allocate. Out-of-order inserts,
+a full text dictionary and general mutations can convert a table to ordinary
+rows. That conversion costs time and memory proportional to table size.
+An explicit `TRUNCATE` outside a transaction can reuse one set of private
+buffers per session within a 256 KiB budget. Larger sets are released.
 
 Run the direct-session and adapter benchmarks from the repository root.
 

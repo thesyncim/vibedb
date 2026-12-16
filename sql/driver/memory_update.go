@@ -57,8 +57,7 @@ func (c *conn) updateMemoryPoint(
 	var old []byte
 	var row int
 	if len(keys) == 1 && (!win.limited || win.limit > 0) {
-		if _, row = tbl.rows.probe(keys[0]); row >= 0 {
-			old = tbl.rows.value(tbl.rows.order[row])
+		if row, old = tbl.rows.readKey(keys[0], &c.pointRaw); row >= 0 {
 			if err := filter.Add(nil, old); err != nil {
 				return nil, err
 			}
@@ -136,7 +135,14 @@ func (c *conn) updateMemoryPoint(
 		// The row owns its key. A variable-width edit that still fits needs
 		// no index update, and the borrowed predicate never escapes.
 		if nextKey == keys[0] {
-			tbl.rows.replace(row, doc, !c.inActiveTx())
+			kept := tbl.rows.columns != nil && len(tbl.fks) == 0 && len(tree.Assignments) == 1 &&
+				tbl.rows.replaceInteger(row, tree.Assignments[0].Column, old, doc)
+			if !kept {
+				if tbl.rows.columns != nil {
+					tbl.rows.unpack()
+				}
+				tbl.rows.replace(row, doc, !c.inActiveTx())
+			}
 			if len(tbl.fks) != 0 {
 				tbl.publishFKs(tbl.rows.key(tbl.rows.order[row]))
 			}
