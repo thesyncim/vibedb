@@ -781,7 +781,7 @@ func (p *Parser) parseLeafTail(
 		return p.parseInTail(ctx, agg, path, pos, operatorPos, negated)
 	case p.atKeyword(kwBetween):
 		p.advance()
-		return p.parseBetweenTail(agg, path, pos, negated)
+		return p.parseBetweenTail(scalarContextForPredicate(ctx), agg, path, pos, negated)
 	case p.atKeyword(kwLike), p.atKeyword(kwIlike):
 		insensitive := p.atKeyword(kwIlike)
 		p.advance()
@@ -1009,8 +1009,9 @@ func (p *Parser) parseLeafTail(
 	}
 	if p.tok.kind == tokLParen {
 		peek := p.lx
-		if next := peek.next(); !(next.kind == tokIdent && (next.kw == kwSelect || next.kw == kwWith)) {
-			// A parenthesized value: x >= (100)::numeric, x = (a + b).
+		if next := peek.next(); p.inSelectList || !(next.kind == tokIdent && (next.kw == kwSelect || next.kw == kwWith)) {
+			// A SELECT target (including CASE WHEN) must defer scalar subquery
+			// resolution until FROM is known. WHERE keeps its predicate plan.
 			right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
 			if err != nil {
 				return nil, err
@@ -3201,19 +3202,55 @@ func shiftExprPositions(e *Expr, delta int) {
 	}
 }
 
-// parseBetweenTail parses BETWEEN lo AND hi. The AND belongs to BETWEEN, not to
-// the boolean ladder; see the file comment.
-func (p *Parser) parseBetweenTail(agg AggKind, path *PathExpr, pos int, negated bool) (*Expr, error) {
-	lo, err := p.parseOperand()
+// parseBetweenBound keeps ordinary literals and parameters out of the scalar
+// arena. A column, function or arithmetic expression can vary on every row.
+func (p *Parser) parseBetweenBound(ctx scalarExprContext) (Operand, *ScalarExpr, error) {
+	if p.tok.kind == tokNumber || p.tok.kind == tokString || p.tok.kind == tokParam ||
+		p.atKeyword(kwTrue) || p.atKeyword(kwFalse) {
+		v, err := p.parseOperand()
+		if err != nil || !scalarContinues(p.tok) {
+			return v, nil, err
+		}
+		head := p.newScalar(ScalarLiteral, v.Pos)
+		head.Value = v
+		x, err := p.continueScalarExpression(head, ctx)
+		return Operand{}, x, err
+	}
+	x, err := p.parseScalarExpression(ctx)
+	if err != nil {
+		return Operand{}, nil, err
+	}
+	if v, ok := directTypedConstantOperand(x); ok {
+		return v, nil, nil
+	}
+	return Operand{}, x, nil
+}
+
+// Keep two constant bounds together for native range scans. A computed
+// bound uses the same three-valued comparison pair as a computed left side.
+func (p *Parser) parseBetweenTail(ctx scalarExprContext, agg AggKind, path *PathExpr, pos int, negated bool) (*Expr, error) {
+	lo, low, err := p.parseBetweenBound(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if err := p.expectKeyword(kwAnd, "AND between the bounds of BETWEEN"); err != nil {
 		return nil, err
 	}
-	hi, err := p.parseOperand()
+	hi, high, err := p.parseBetweenBound(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if low != nil || high != nil {
+		if low == nil {
+			low = p.newScalar(ScalarLiteral, lo.Pos)
+			low.Value = lo
+		}
+		if high == nil {
+			high = p.newScalar(ScalarLiteral, hi.Pos)
+			high.Value = hi
+		}
+		left := p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})
+		return p.scalarBetween(left, low, high, pos, negated), nil
 	}
 	list := p.ops.allocDirty(2)
 	list[0], list[1] = lo, hi
@@ -3293,6 +3330,10 @@ func (p *Parser) parseScalarBetweenTail(
 	if err != nil {
 		return nil, err
 	}
+	return p.scalarBetween(left, lo, hi, pos, negated), nil
+}
+
+func (p *Parser) scalarBetween(left, lo, hi *ScalarExpr, pos int, negated bool) *Expr {
 	ge := p.exprs.one()
 	*ge = Expr{Kind: ExprScalarCompare, Op: OpGe, Column: -1, ScalarLeft: left, ScalarRight: lo, Pos: pos}
 	le := p.exprs.one()
@@ -3306,9 +3347,9 @@ func (p *Parser) parseScalarBetweenTail(
 		notKids[0] = out
 		notNode := p.exprs.one()
 		*notNode = Expr{Kind: ExprNot, Column: -1, Kids: notKids, Pos: pos}
-		return notNode, nil
+		return notNode
 	}
-	return out, nil
+	return out
 }
 
 // parseContainsTail parses '@>' and its right-hand operand.
