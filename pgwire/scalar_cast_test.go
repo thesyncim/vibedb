@@ -327,6 +327,8 @@ func TestPGBinaryInputWire(t *testing.T) {
 func TestPGNetworkInputWire(t *testing.T) {
 	c := connect(t)
 	for _, tc := range []struct{ value, target, want string }{
+		{"0800.2b01.0203", "pg_catalog.macaddr", "t"}, {"08:00:2b:ff:fe:01:02:03", "macaddr", "f"},
+		{"0800.2bff.fe01.0203", "pg_catalog.macaddr8", "t"}, {"08:00-2b:01:02:03", "macaddr8", "f"},
 		{"192.0.2.5/24", "inet", "t"}, {"192.0.2.5/24", "cidr", "f"},
 		{"0xc00002/24", "pg_catalog.cidr", "t"}, {"2001:db8::/32", "cidr", "t"},
 		{"2001:db8::1/32", "pg_catalog.cidr", "f"}, {"::ffff:192.0.2.1", "pg_catalog.inet", "t"},

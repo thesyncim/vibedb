@@ -180,6 +180,10 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   `192.0.2.5/24` is valid for `inet`. For `cidr`, the host bits must be
   zero, as in `192.0.2.0/24`. The `cidr` validator also accepts short and
   hexadecimal IPv4 networks such as `10/8` and `0xc00002/24`.
+  Both `macaddr` and `macaddr8` accept six-byte addresses such as
+  `08:00:2b:01:02:03` and `0800.2b01.0203`. Use `macaddr8` for eight-byte
+  addresses such as `08:00:2b:ff:fe:01:02:03`. Only `macaddr` accepts
+  unpadded fields such as `8:0:2b:1:2:3`.
   Binary inputs include `bytea` with hex pairs or octal escapes. Bare `bit`
   requires one bit. Use `bit(n)` for exactly n bits and `bit varying(n)`
   or `varbit(n)` for up to n bits. Each hex digit in an `X`-prefixed value
