@@ -29,27 +29,20 @@ import (
 //     pinned gateway HLC read cut across independent RF3 groups and returns a
 //     consistent historical snapshot after subsequent mutations on both groups.
 func TestPostgreSQLDevClusterConstraintsAndMultiGroupAsOf(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-	defer cancel()
-
 	root, err := os.MkdirTemp("/tmp", "vdb-constr-asof-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
-		replicaProcessBuild(t, ctx, filepath.Join(bin, command), "./cmd/"+command)
-	}
+	vibedbBinary, _ := buildDevClusterBinaries(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
 	address, err := loopbackport.Reserve()
 	if err != nil {
 		t.Fatal(err)
 	}
 	process := &rf3testfixture.ExternalProcess{
-		Binary: filepath.Join(bin, "vibedb"),
+		Binary: vibedbBinary,
 		Args:   []string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit"},
 	}
 	if err := process.Start(); err != nil {

@@ -22,21 +22,14 @@ import (
 // PostgreSQL wire endpoint preserve cross-shard atomicity, rollback semantics,
 // and durability across a full multi-process cluster stop and restart.
 func TestPostgreSQLDevInteractiveMultiShardTxnProcessFault(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-	defer cancel()
-
 	root, err := os.MkdirTemp("/tmp", "vdb-itxn-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
-		replicaProcessBuild(t, ctx, filepath.Join(bin, command), "./cmd/"+command)
-	}
+	vibedbBinary, _ := buildDevClusterBinaries(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
 	address, err := loopbackport.Reserve()
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +41,7 @@ func TestPostgreSQLDevInteractiveMultiShardTxnProcessFault(t *testing.T) {
 		return process.Stop(stopCtx)
 	}
 	start := func() *rf3testfixture.ExternalProcess {
-		process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"), Args: args}
+		process := &rf3testfixture.ExternalProcess{Binary: vibedbBinary, Args: args}
 		if err := process.Start(); err != nil {
 			t.Fatal(err)
 		}

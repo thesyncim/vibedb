@@ -19,8 +19,6 @@ import (
 // This is the public SQL endpoint, not the offline --table-schema helper.
 // Its small wire client has no JDBC/psql dependency in the Go test suite.
 func TestPostgreSQLDevOnlineCreateTableAndRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-	defer cancel()
 	// Keep the persisted DDL Unix socket below both platforms' pathname bound;
 	// macOS's default test temporary directory includes a long /var prefix.
 	root, err := os.MkdirTemp("/tmp", "vdb-ddl-")
@@ -28,13 +26,9 @@ func TestPostgreSQLDevOnlineCreateTableAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
-		replicaProcessBuild(t, ctx, filepath.Join(bin, command), "./cmd/"+command)
-	}
+	vibedbBinary, _ := buildDevClusterBinaries(t, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
 	// The PostgreSQL endpoint is rebound after the restart below.
 	address, err := loopbackport.Reserve()
 	if err != nil {
@@ -49,7 +43,7 @@ func TestPostgreSQLDevOnlineCreateTableAndRestart(t *testing.T) {
 		return process.Stop(stopCtx)
 	}
 	start := func() *rf3testfixture.ExternalProcess {
-		process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"), Args: args}
+		process := &rf3testfixture.ExternalProcess{Binary: vibedbBinary, Args: args}
 		if err := process.Start(); err != nil {
 			t.Fatal(err)
 		}

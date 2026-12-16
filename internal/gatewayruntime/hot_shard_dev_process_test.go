@@ -98,16 +98,7 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 	if liveDDL && !customTable {
 		t.Fatal("VIBEDB_DEV_HOT_SPLIT_LIVE_DDL requires VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE")
 	}
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	vibedbBinary := filepath.Join(bin, "vibedb")
-	shardBinary := filepath.Join(bin, "vibedb-shard")
-	// Cold compilation is bounded by the test runner's deadline. The serving
-	// qualification keeps its full four-minute budget regardless of cache state.
-	replicaProcessBuild(t, t.Context(), vibedbBinary, "./cmd/vibedb")
-	replicaProcessBuild(t, t.Context(), shardBinary, "./cmd/vibedb-shard")
+	vibedbBinary, shardBinary := buildDevClusterBinaries(t, root)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	state := filepath.Join(root, "state")

@@ -63,13 +63,7 @@ func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard"} {
-		replicaProcessBuild(t, t.Context(), filepath.Join(bin, command), "./cmd/"+command)
-	}
+	vibedbBinary, shardBinary := buildDevClusterBinaries(t, root)
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	t.Cleanup(cancel)
 	f := &preparedWriteDDLFixture{ctx: ctx, fault: filepath.Join(root, "fault"), metrics: make([]string, 3)}
@@ -84,10 +78,10 @@ func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
 	f.pgListen = reservedPorts[0]
 	copy(f.metrics, reservedPorts[1:])
 	state := filepath.Join(root, "state")
-	process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"),
+	process := &rf3testfixture.ExternalProcess{Binary: vibedbBinary,
 		Args: []string{"cluster", "dev", "--root", state, "--pg-listen", f.pgListen,
 			"--metrics-http-listens", strings.Join(f.metrics, ","), "--diagnostics-on-exit",
-			"--shard-binary", filepath.Join(bin, "vibedb-shard")},
+			"--shard-binary", shardBinary},
 		Env: append(os.Environ(), "VIBEDB_QUALIFICATION_ABANDON_DECISION="+f.fault)}
 	if err := process.Start(); err != nil {
 		t.Fatal(err)

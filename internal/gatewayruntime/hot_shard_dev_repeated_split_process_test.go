@@ -90,16 +90,7 @@ func startDevRepeatedSplitHarness(t *testing.T, table string, extra []string) *d
 			t.Errorf("remove development cluster fixture root: %v", err)
 		}
 	})
-	bin := filepath.Join(root, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	vibedbBinary := filepath.Join(bin, "vibedb")
-	shardBinary := filepath.Join(bin, "vibedb-shard")
-	replicaProcessBuild(t, t.Context(), vibedbBinary, "./cmd/vibedb")
-	replicaProcessBuild(t, t.Context(), shardBinary, "./cmd/vibedb-shard")
-	// Cold compilation is bounded by the test deadline; the qualification
-	// budget starts once the binaries exist.
+	vibedbBinary, shardBinary := buildDevClusterBinaries(t, root)
 	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Minute)
 	t.Cleanup(cancel)
 	h := &devRepeatedSplitHarness{t: t, ctx: ctx, state: filepath.Join(root, "state"), table: table}
