@@ -129,20 +129,29 @@ func (m *memoryRows) get(key string) []byte {
 // implicit document conversion when a parent uses typed columns.
 func (m *memoryRows) contains(key string) bool {
 	if m.columns != nil {
-		id, ok := orderedkey.SmallInteger(key)
-		return ok && m.columnRow(id) >= 0
+		return m.columnKeyRow(key) >= 0
 	}
 	_, row := m.probe(key)
 	return row >= 0
+}
+
+func (m *memoryRows) columnKeyRow(key string) int {
+	if k := m.columns.keys; k != nil {
+		return k.orderedRow(key)
+	}
+	id, ok := orderedkey.SmallInteger(key)
+	if !ok {
+		return -1
+	}
+	return m.columnRow(id)
 }
 
 // Synchronous readers can supply a reusable buffer. Without it, synthesized
 // documents have the same stable lifetime as a row in a byte page.
 func (m *memoryRows) readKey(key string, scratch *[]byte) (int, []byte) {
 	if m.columns != nil {
-		n, ok := orderedkey.SmallInteger(key)
-		row := m.columnRow(n)
-		if !ok || row < 0 {
+		row := m.columnKeyRow(key)
+		if row < 0 {
 			return -1, nil
 		}
 		if scratch == nil {

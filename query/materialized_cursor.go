@@ -2,6 +2,8 @@ package query
 
 import (
 	"errors"
+	"strconv"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -10,6 +12,26 @@ import (
 // NullCell constructs a SQL NULL for materialized native results. Cell's zero
 // value is invalid, not NULL; adapters must preserve this distinction.
 func NullCell() Cell { return nullCell() }
+
+// AppendInt64Cell writes the decimal representation once. The result cell
+// borrows the appended span and keeps the original integer for typed reads.
+func AppendInt64Cell(dst []byte, n int64) ([]byte, Cell) {
+	start := len(dst)
+	dst = strconv.AppendInt(dst, n, 10)
+	return dst, Cell{kind: TypeNumber, flag: cellInteger, word: uint64(n), raw: dst[start:len(dst):len(dst)]}
+}
+
+// AppendTextCell appends the stored JSON representation of decoded UTF-8.
+// The cell borrows both the input text and the appended bytes. Keep them
+// immutable for the lifetime of the result, including cursor snapshots.
+func AppendTextCell(dst []byte, text string) ([]byte, Cell, error) {
+	if !utf8.ValidString(text) {
+		return dst, Cell{}, errors.New("query: invalid UTF-8 text cell")
+	}
+	start := len(dst)
+	dst = vibejson.AppendStringHTML(dst, text)
+	return dst, Cell{kind: TypeString, text: text, raw: dst[start:len(dst):len(dst)]}, nil
+}
 
 // ParseJSONCell validates one native wire value and borrows its exact JSON.
 // Escaped strings own their decoded spelling. The caller retains raw until
