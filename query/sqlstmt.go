@@ -392,6 +392,7 @@ func prepareTreeWithParameterTypesPreservingUnknownOutput(
 }
 
 type unknownOutputPrepareMode struct {
+	reuse            *Statement
 	deferScalar      bool
 	preserveDocument bool
 }
@@ -479,11 +480,13 @@ func prepareTreeInCorrelationContext(
 		return nil, err
 	}
 	tree = staged
-	s := &Statement{
-		text: src, tree: tree, params: tree.Params, paramBase: argBase,
-		subqueryLimit: subqueryLimit, parameterTypeHints: parameterTypes,
-		preserveDocumentUnknown: preserveDocumentUnknown,
+	s := mode.reuse
+	if s == nil {
+		s = new(Statement)
 	}
+	s.text, s.tree, s.params, s.paramBase = src, tree, tree.Params, argBase
+	s.subqueryLimit, s.parameterTypeHints = subqueryLimit, parameterTypes
+	s.preserveDocumentUnknown = preserveDocumentUnknown
 	if err := s.seedParameterTypes(parameterTypes); err != nil {
 		return nil, err
 	}

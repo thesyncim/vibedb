@@ -288,6 +288,7 @@ func (c *conn) validateSelectTables(selectStmt *sqlast.SelectStmt) error {
 }
 
 type selectTableValidation struct {
+	root    *sqlast.SelectStmt
 	conn    *conn
 	visited []*sqlast.SelectStmt
 }
@@ -296,12 +297,19 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 	if selectStmt == nil {
 		return errors.New("vibedb: SELECT has no query")
 	}
+	if w.root == selectStmt {
+		return nil
+	}
 	for i := range w.visited {
 		if w.visited[i] == selectStmt {
 			return nil
 		}
 	}
-	w.visited = append(w.visited, selectStmt)
+	if w.root == nil {
+		w.root = selectStmt
+	} else {
+		w.visited = append(w.visited, selectStmt)
+	}
 	// PostgreSQL resolves every lexical WITH body even when the optimizer can
 	// prove that the definition is dormant. Preserve that prepare-time contract
 	// independently from executable dependency/source routing.

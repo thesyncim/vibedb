@@ -130,12 +130,13 @@ type TxOptions struct {
 
 // Session is one typed SQL execution session.
 type Session struct {
-	conn     *conn
-	state    SessionState
-	prepared map[*Prepared]struct{}
-	current  *Cursor
-	lastRead *Prepared
-	lastSQL  string
+	conn       *conn
+	state      SessionState
+	prepared   map[*Prepared]struct{}
+	current    *Cursor
+	lastRead   *Prepared
+	lastSQL    []byte
+	readCancel *readCancel
 }
 
 // State reports the session's transaction/lifecycle state.
@@ -554,7 +555,7 @@ func (s *Session) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	s.lastRead, s.lastSQL = nil, ""
+	s.lastRead, s.lastSQL = nil, nil
 	for prepared := range s.prepared {
 		if err := prepared.Close(); err != nil {
 			errs = append(errs, err)
@@ -980,6 +981,19 @@ func (p *Prepared) queryInto(
 	if err != nil {
 		return p.fail(err)
 	}
+	// Large literals can grow the compiler arena well beyond the SQL
+	// text. Charge expanded parameters (including repeated $n references)
+	// before queryRows clears them. The cursor will close an evicted plan.
+	if p.session.lastRead == p {
+		budget := 16 << 10
+		for _, arg := range args {
+			budget -= runtimeArgumentBytes(arg)
+			if budget < 0 {
+				p.session.lastRead, p.session.lastSQL = nil, nil
+				break
+			}
+		}
+	}
 	scope, err := p.session.conn.beginContextCancellation(ctx)
 	if err != nil {
 		clear(args)
@@ -1149,6 +1163,13 @@ func (c *Cursor) Columns() []string {
 func (c *Cursor) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	if c == nil || c.closed || c.prepared == nil {
 		return dst
+	}
+	// Unlike Columns, the appended schema belongs to the caller. Retire
+	// the implicit preparation with this cursor so header strings cannot
+	// alias a source or compiler buffer used by a later call.
+	if c.session != nil && c.session.lastRead == c.prepared {
+		c.session.lastRead, c.session.lastSQL = nil, nil
+		c.ownsPrepared = true
 	}
 	return c.prepared.AppendSchema(dst)
 }
@@ -1618,7 +1639,7 @@ func (s *Session) QueryInto(ctx context.Context, text string, args []any, dst *C
 	err = p.QueryInto(ctx, args, dst)
 	if err != nil {
 		if s.lastRead == p {
-			s.lastRead, s.lastSQL = nil, ""
+			s.lastRead, s.lastSQL = nil, nil
 		}
 		if closeErr := p.Close(); closeErr != nil {
 			return errors.Join(err, closeErr)

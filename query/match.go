@@ -152,7 +152,7 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCa
 		w.matchShards = append(w.matchShards, nil)
 	}
 	for len(w.matchPatterns) < p.matchCount {
-		w.matchPatterns = append(w.matchPatterns, "")
+		w.matchPatterns = append(w.matchPatterns, nil)
 	}
 	// Reslice to the exact count so workers aliasing w.matchQueries see the
 	// same binding the calling evaluator gets; retained capacity past the
@@ -178,7 +178,7 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCa
 // recursing into join and mark inner plans with theirs. indexes parallels
 // queries: the generation-pinned build each slot parsed against, retained
 // for index-pruned candidate masks.
-func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns []string) error {
+func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
 	if err := bindPredMatches(p.where, p, snapshot, queries, indexes, shards, patterns); err != nil {
 		return err
 	}
@@ -213,7 +213,7 @@ func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, quer
 // against the owning plan's table, then one ParseTINQL against that
 // snapshot's index. A missing tin index and an invalid query are both
 // statement errors naming the path.
-func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns []string) error {
+func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns [][]byte) error {
 	if pd == nil {
 		return nil
 	}
@@ -228,8 +228,10 @@ func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot
 		// or postings state), and one index pointer means one immutable
 		// dictionary, so expansions agree. Same-snapshot executions
 		// then skip the re-parse outright.
-		prevPattern := patterns[pd.slot]
-		patterns[pd.slot] = pd.pattern
+		// The compiler reuses its text arena on the next bind, even
+		// when the new pattern has the same length. Keep our own key.
+		previous := patterns[pd.slot]
+		samePattern := string(previous) == pd.pattern
 		if segs, ok := bindTinSegments(snapshot, path); ok {
 			// Segmented heap path: the single index stays unbuilt.
 			// Shard buffers persist across executions; only the
@@ -247,9 +249,10 @@ func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot
 			// The shared parse runs against the first segment.
 			// Masks re-parse per shard when it reports Expanded,
 			// and top-K serves only unexpanded shapes from it.
-			if !(sameSeg && prevPattern == pd.pattern) {
+			if !(sameSeg && samePattern) {
 				q, err := segs[0].ParseTINQL(pd.pattern)
 				if err != nil {
+					shards[pd.slot] = nil
 					return fmt.Errorf("query: ==> over %s: invalid TINQL query: %v", path, err)
 				}
 				queries[pd.slot] = q
@@ -264,7 +267,7 @@ func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot
 					path,
 				)
 			}
-			if !(indexes[pd.slot] == ix && prevPattern == pd.pattern) {
+			if !(indexes[pd.slot] == ix && samePattern) {
 				q, err := ix.ParseTINQL(pd.pattern)
 				if err != nil {
 					return fmt.Errorf("query: ==> over %s: invalid TINQL query: %v", path, err)
@@ -272,6 +275,12 @@ func bindPredMatches(pd *compiledPredicate, owner *plan, snapshot store.Snapshot
 				queries[pd.slot] = q
 			}
 			indexes[pd.slot] = ix
+		}
+		if !samePattern {
+			if cap(previous) > 4096 && len(pd.pattern) < cap(previous)/2 {
+				previous = nil
+			}
+			patterns[pd.slot] = append(previous[:0], pd.pattern...)
 		}
 	}
 	for _, kid := range pd.kids {

@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"fmt"
 	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -381,3 +382,39 @@ func readReuseStatementSliceBytes[T any](slice []T) int64 {
 
 const maxReadReuseUint64 = uint64(^uint64(0) >> 1)
 const maxReadReuseInt64 = int64(^uint64(0) >> 1)
+
+// ReadScratch transfers bounded compiler storage between independent parsed
+// reads. It never keeps the previous plan, AST or bound arguments.
+type ReadScratch struct{ next *Statement }
+
+// Take consumes s on success. All cursors and borrowed metadata must have
+// been released before calling Take. On failure s remains caller-owned.
+func (r *ReadScratch) Take(s *Statement) bool {
+	if !readReuseStatementShape(s) || s.distinctOn != nil || s.extAgg != nil {
+		return false
+	}
+	if n, ok := readReuseStatementBytes(s); !ok || n > 64<<10 || cap(s.args) > readReuseMaxParams {
+		return false
+	}
+	s.c.resetReadReuse()
+	*s = Statement{
+		c:       s.c,
+		names:   scrubReadReuseSlice(s.names),
+		specBuf: s.specBuf[:0],
+		specs:   scrubReadReuseSlice(s.specs),
+		stack:   scrubReadReuseSlice(s.stack),
+		args:    scrubReadReuseSlice(s.args),
+	}
+	r.next = s
+	return true
+}
+
+// Prepare compiles a fresh SELECT, consuming any storage saved by Take.
+func (r *ReadScratch) Prepare(src string, tree *sqlast.SelectStmt) (*Statement, error) {
+	if tree == nil {
+		return nil, fmt.Errorf("query: missing SELECT")
+	}
+	next := r.next
+	r.next = nil
+	return prepareTreeInCorrelationContext(src, tree, 0, nil, 0, nil, nil, unknownOutputPrepareMode{reuse: next})
+}

@@ -7,6 +7,11 @@ The same SQL works in a private memory session and a file catalog.
 
 ## Search from SQL
 
+For repeated ranked reads, use `Session.QueryInto` with a caller-owned
+cursor. Bind the search term as a string, read the results and close the
+cursor before the next search. The [benchmarks](../benchmarks/README.md#embedded-sql-allocations)
+cover repeated and changing single terms, including a top-ten query.
+
 ```sql
 CREATE TABLE docs (id STRING PRIMARY KEY, body STRING);
 INSERT INTO docs (id, body) VALUES

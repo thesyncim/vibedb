@@ -608,7 +608,7 @@ func (c *conn) prepareContextMode(
 	return c.prepareWithParser(ctx, origSrc, partialAggregate, parameterTypes, nil)
 }
 
-func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *sqlast.Parser) (*stmt, error) {
+func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *readScratch) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -636,12 +636,18 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	cancel := c.exec.Options.Cancel
 	hasCustomFuncs := c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() > 0
 	if reusable != nil {
-		parser = reusable
+		parser = reusable.parser
 		ownedText = src
-		setReadPreparationCancellation(parser, ctx, cancel)
-		tree = new(sqlast.Statement)
+		if hook := reusable.hook; hook != nil {
+			hook.ctx, hook.flag = ctx, cancel
+			parser.SetCancellationCheck(hook.check)
+		}
+		tree = reusable.tree
 		err = parser.ParseStatement(tree, src)
-		parser.SetCancellationCheck(nil)
+		if hook := reusable.hook; hook != nil {
+			parser.SetCancellationCheck(nil)
+			hook.ctx, hook.flag = nil, nil
+		}
 	} else if c.retainReadPreparation {
 		// Parser tokens and query metadata borrow src. Own it before parsing.
 		src = strings.Clone(src)
@@ -730,10 +736,24 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if isMutationCTE {
 		paramKinds, paramPositions = mutationCTEParamKindsAndPositions(tree, mutCTESubTrees, totalParams)
 	} else {
-		paramKinds = statementParamKinds(tree)
+		if reusable != nil && tree.Kind == sqlast.KindSelect && totalParams <= cap(reusable.kinds) {
+			paramKinds = reusable.kinds[:totalParams]
+			for i := range paramKinds {
+				paramKinds[i] = ParamScalar
+			}
+		} else {
+			paramKinds = statementParamKinds(tree)
+		}
 		paramPositions = statementDocumentParamPositions(tree, paramKinds)
 	}
-	s := &stmt{
+	var s *stmt
+	if reusable != nil {
+		s = reusable.stmt
+	}
+	if s == nil {
+		s = new(stmt)
+	}
+	*s = stmt{
 		conn:           c,
 		text:           ownedText,
 		origText:       origText,
@@ -744,6 +764,9 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		paramInputs:    paramInputs,
 		paramKinds:     paramKinds,
 		paramPositions: paramPositions,
+	}
+	if reusable != nil {
+		s.rbacChecks = reusable.checks
 	}
 	populateStatementRBAC(s, tree)
 	queryParameterTypes, err := queryParameterTypes(parameterTypes, s.paramKinds)
@@ -917,9 +940,11 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			_ = s.Close()
 			return nil, err
 		}
-		s.query, err = query.PrepareParsedStatementWithParameterTypes(
-			src, tree.Select, queryParameterTypes,
-		)
+		if reusable != nil && len(queryParameterTypes) == 0 {
+			s.query, err = reusable.compiler.Prepare(src, tree.Select)
+		} else {
+			s.query, err = query.PrepareParsedStatementWithParameterTypes(src, tree.Select, queryParameterTypes)
+		}
 		if err == nil {
 			err = c.proveSQLPathComparisonDomains(ctx, src, tree.Select, s.query)
 		}
@@ -934,16 +959,23 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			// ordinary execution path, so it must retain the same join catalog or
 			// primary-point fact as SELECT.
 			if s.query.RequiresCatalog() || tree.Select.With != nil || s.hasTempDep {
-				s.dependencies = appendSelectScalarSubqueryDependencies(
-					selectExecutablePhysicalDependencies(tree.Select), tree.Select,
-				)
+				if reusable != nil && plainTableRead(tree.Select) {
+					ref := tree.Select.From[0]
+					s.dependencies = append(reusable.deps, physicalDependency{name: ref.Name, pos: ref.Pos})
+				} else {
+					s.dependencies = appendSelectScalarSubqueryDependencies(
+						selectExecutablePhysicalDependencies(tree.Select), tree.Select,
+					)
+				}
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
 			// A full-text residual needs the table postings even on a primary-key lookup.
 			if c.memory != nil && !s.explain && !strings.Contains(src, "==>") && !s.query.RequiresCatalog() && serializableDirectRelationSelect(tree.Select, s.query.Table()) {
 				if tbl, _, _ := c.temps.lookup(s.query.Table()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 {
 					s.pointPredicate = compilePrimaryPointPredicate(s.query.DrivingPredicate(), tbl.meta.PrimaryKey)
-					s.pointPath, s.pointCandidate = primaryPredicateIdentity(s.pointPredicate)
+					if s.pointPredicate != nil {
+						s.pointPath, s.pointCandidate = tbl.meta.PrimaryKey, true
+					}
 				}
 			}
 			// Detect references to virtual pg_catalog introspection tables
@@ -1017,9 +1049,9 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 							s.pointPredicate = compilePrimaryPointPredicate(
 								drivingPredicate, t.meta.PrimaryKey,
 							)
-							s.pointPath, s.pointCandidate = primaryPredicateIdentity(
-								s.pointPredicate,
-							)
+							if s.pointPredicate != nil {
+								s.pointPath, s.pointCandidate = t.meta.PrimaryKey, true
+							}
 							s.serialPointSafe = s.pointCandidate &&
 								serializableDirectRelationSelect(
 									tree.Select, s.query.Table(),
@@ -1139,7 +1171,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		return nil, err
 	}
 	if s.query != nil && !s.explain {
-		tsCols, tsErr := c.resolveStatementTimestampCols(ctx, s.query)
+		tsCols, tsErr := c.resolveStatementTimestampCols(ctx, s.query, tree.Select)
 		if tsErr != nil {
 			_ = s.Close()
 			return nil, tsErr

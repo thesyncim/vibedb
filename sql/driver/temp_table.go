@@ -818,6 +818,9 @@ func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
 	if sel == nil {
 		return false
 	}
+	if plainTableRead(sel) {
+		return c.isTempName(sel.From[0].Name)
+	}
 	for _, dep := range selectExecutablePhysicalDependencies(sel) {
 		if c.isTempName(dep.name) {
 			return true

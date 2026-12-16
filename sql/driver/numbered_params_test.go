@@ -509,7 +509,7 @@ func TestTimestampCanonicalizerThreeThousandOrTermsAndCancel(t *testing.T) {
 	if err := sess.conn.canonicalizeStatementTimestampPredicates(canceledCtx, stValid.tree, stValid); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canonicalizeStatementTimestampPredicates(canceled) = %v, want context.Canceled", err)
 	}
-	if _, err := sess.conn.resolveStatementTimestampCols(canceledCtx, stValid.query); !errors.Is(err, context.Canceled) {
+	if _, err := sess.conn.resolveStatementTimestampCols(canceledCtx, stValid.query, stValid.tree.Select); !errors.Is(err, context.Canceled) {
 		t.Fatalf("resolveStatementTimestampCols(canceled) = %v, want context.Canceled", err)
 	}
 
