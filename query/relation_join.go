@@ -2463,6 +2463,12 @@ func (j *statementRelationJoin) joinArgument(arg any) (scalar, bool, error) {
 		return scalar{kind: kindString, sval: *value}, true, nil
 	case []byte:
 		return scalar{kind: kindString, sval: byteview.String(value)}, true, nil
+	case vibejson.RawValue:
+		number, ok := value.NumberBytes()
+		if !ok {
+			return scalar{}, false, fmt.Errorf("query: raw ON literal is not a JSON number")
+		}
+		return joinNumberScalar(number), true, nil
 	case Number:
 		if err := value.validate(); err != nil {
 			return scalar{}, false, fmt.Errorf("query: ON literal: %w", err)

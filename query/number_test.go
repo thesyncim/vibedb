@@ -45,6 +45,24 @@ func TestRawNumberLiteralUsesBorrowedExactSpelling(t *testing.T) {
 	}
 }
 
+func TestRawNumberBindsAsExactJoinOperand(t *testing.T) {
+	var join statementRelationJoin
+	operand := sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: 0}
+	for _, spelling := range []string{"9007199254740993", "-0.0123400e+12"} {
+		raw := vibejson.RawValue{Src: []byte(spelling)}
+		args := []any{raw}
+		v, ok, err := join.joinOperand(operand, args)
+		if err != nil || !ok || v.kind != kindNumber || string(v.num) != spelling || &v.num[0] != &raw.Src[0] {
+			t.Fatalf("bound %q as %+v, valid=%t err=%v", spelling, v, ok, err)
+		}
+	}
+	for _, spelling := range []string{"01", "1e", "null", `"42"`, "true"} {
+		if _, _, err := join.joinOperand(operand, []any{vibejson.RawValue{Src: []byte(spelling)}}); err == nil {
+			t.Fatalf("accepted invalid raw numeric parameter %q", spelling)
+		}
+	}
+}
+
 func TestRawNumberBindsAsRowCount(t *testing.T) {
 	var statement Statement
 	operand := sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: 0}
