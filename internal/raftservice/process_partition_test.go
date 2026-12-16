@@ -126,17 +126,19 @@ func (cluster *processRF3Cluster) partition(t testing.TB, id uint64, blocked boo
 
 func TestRF3PeerPartition(t *testing.T) { runPeerPartition(t) }
 func BenchmarkRF3PeerPartition(b *testing.B) {
-	var write, catchup time.Duration
+	var write, catchup, secondWrite time.Duration
 	for b.Loop() {
-		w, c := runPeerPartition(b)
+		w, c, second := runPeerPartition(b)
+		secondWrite += second
 		write += w
 		catchup += c
 	}
+	b.ReportMetric(float64(secondWrite)/float64(b.N)/1e6, "ms/second-failover")
 	b.ReportMetric(float64(write)/float64(b.N)/1e6, "ms/failover")
 	b.ReportMetric(float64(catchup)/float64(b.N)/1e6, "ms/catchup")
 }
 
-func runPeerPartition(t testing.TB) (time.Duration, time.Duration) {
+func runPeerPartition(t testing.TB) (time.Duration, time.Duration, time.Duration) {
 	t.Helper()
 	cluster, err := startProcessRF3Cluster(t)
 	if errors.Is(err, errProcessStrictAllocation) {
@@ -218,9 +220,47 @@ func runPeerPartition(t testing.TB) (time.Duration, time.Duration) {
 	cluster.partition(t, leader, false)
 	cluster.waitCommittedApplied(t, ctx, leader, next.Outcome.AppliedIndex, before.CheckpointApplied)
 	catchup := time.Since(heal)
+	// The healed former leader must now participate in quorum. Isolate
+	// its replacement without refreshing the client route or campaigning.
+	if current := cluster.waitLeader(t, ctx); current != replacement {
+		t.Fatalf("unexpected leader after heal: %d", current)
+	}
+	prior, err := cluster.probe(ctx, replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third := []byte(`{"id":"partition","version":3}`)
+	client.resetAttempts()
+	start = time.Now()
+	cluster.partition(t, replacement, true)
+	final, err := session.ComparePut(ctx, key, third, uint64(len(second)), sha256.Sum256(second))
+	if err != nil || final.Completion.ResultCode != replicatedstate.ResultApplied || final.Outcome.AppliedIndex <= next.Outcome.AppliedIndex {
+		t.Fatalf("second majority overwrite: %v %v", final.Completion.ResultCode, err)
+	}
+	secondWrite := time.Since(start)
+	elected := cluster.waitLeaderExcept(t, ctx, replacement)
+	attempts, _ = client.snapshot()
+	if len(attempts) < 2 {
+		t.Fatalf("second failover attempts=%d", len(attempts))
+	}
+	for _, attempt := range attempts {
+		if !bytes.Equal(attempt, attempts[0]) {
+			t.Fatal("second failover changed command bytes")
+		}
+	}
+	if r := barrier(elected); r.Kind != shardservice.ReplicatedReadBarrierResult || r.ReadApplied < final.Outcome.AppliedIndex || r.State.Fence.Term <= prior.Fence.Term {
+		t.Fatalf("second majority read failed: %+v", r)
+	}
+	if r := barrier(replacement); r.Kind != shardservice.ReplicatedNotLeader || r.ReadApplied != 0 || !r.HasState || r.State.Applied >= final.Outcome.AppliedIndex {
+		t.Fatalf("second isolated voter returned unexpected state: %+v", r)
+	}
+	cluster.partition(t, replacement, false)
+	for id := uint64(1); id <= processVoters; id++ {
+		cluster.waitCommittedApplied(t, ctx, id, final.Outcome.AppliedIndex, 0)
+	}
 	cluster.waitLeader(t, ctx)
-	t.Logf("leader=%d replacement=%d majority_write=%v catchup=%v", leader, replacement, write, catchup)
-	return write, catchup
+	t.Logf("leaders=%d/%d/%d majority_write=%v catchup=%v second_write=%v", leader, replacement, elected, write, catchup, secondWrite)
+	return write, catchup, secondWrite
 }
 
 // serveGuestCoordinator is confined to the private CI bridge. The host at
