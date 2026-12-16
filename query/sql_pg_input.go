@@ -45,7 +45,7 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 		base, _, _ := strings.Cut(typ, "(")
 		switch strings.TrimRight(base, pgSpace) {
 		case "bool", "text", "varchar", "name", "uuid", "inet", "cidr", "macaddr", "macaddr8", "json", "jsonb", "bytea", "bit", "varbit", "int2vector",
-			"int2", "int4", "int8", "bpchar", "numeric", "float4", "float8":
+			"oid", "oidvector", "tid", "pg_lsn", "int2", "int4", "int8", "bpchar", "numeric", "float4", "float8":
 			target = typ
 		default:
 			return false, unsupportedInputType{}
@@ -63,6 +63,12 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 		return utf8.RuneCountInString(strings.TrimRight(text, " ")) <= 1, nil
 	case "text", "varchar", "character varying", "name", "bpchar":
 		return true, nil
+	case "oid", "oidvector":
+		return pginput.OID(text, target == "oidvector", check)
+	case "tid":
+		return pginput.TID(text, check)
+	case "pg_lsn":
+		return pginput.LSN(text), nil
 	case "uuid":
 		var id [16]byte
 		return pginput.UUID(text, &id), nil

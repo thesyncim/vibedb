@@ -18,6 +18,11 @@ func BenchmarkPGInputValidation(b *testing.B) {
 		{"macaddr", "pg_input_is_valid", "08:00:2b:01:02:03", "macaddr", true},
 		{"macaddr8", "pg_input_is_valid", "0800.2bff.fe01.0203", "macaddr8", true},
 		{"mixedMAC", "pg_input_is_valid", "08:00-2b:01:02:03", "macaddr8", false},
+		{"oid", "pg_input_is_valid", "4294967295", "oid", true},
+		{"oidvector", "pg_input_is_valid", "20 23 25 1184 1700 3802", "oidvector", true},
+		{"tid", "pg_input_is_valid", "(347893,21)", "tid", true},
+		{"pg_lsn", "pg_input_is_valid", "16/B374D848", "pg_lsn", true},
+		{"badLSN", "pg_input_is_valid", "16/B374D848A", "pg_lsn", false},
 		{"inet4", "pg_input_is_valid", "192.0.2.10/24", "inet", true},
 		{"inet6", "pg_input_is_valid", "2001:db8:0:1::1/64", "inet", true},
 		{"cidr", "pg_input_is_valid", "2001:db8::/32", "pg_catalog.cidr", true},
@@ -50,6 +55,10 @@ func TestPGInputValidation(t *testing.T) {
 	}{
 		{"pg_catalog.macaddr", "8:0:2b:1:2:3", true}, {"MACADDR8", "8:0:2b:1:2:3", false},
 		{"pg_catalog.macaddr8", "08002bfffe010203", true}, {"macaddr", "08002bfffe010203", false},
+		{"pg_catalog.oid", "4294967295", true}, {"OID", "4294967296", false},
+		{"pg_catalog.oidvector", "16 23 25", true}, {"oidvector", "1_2", false},
+		{"pg_catalog.pg_lsn", "16/B374D848", true}, {"pg_lsn", "0/000000000", false},
+		{"pg_catalog.tid", "(24,7)", true}, {"TID", "(0,65536)", false},
 		{"pg_catalog.inet", "10.0.0.1/8", true}, {"CIDR", "10.0.0.1/8", false},
 		{"pg_catalog.cidr", "0xC00002/24", true}, {"inet", "::ffff:192.0.2.1/129", false},
 		{"bool", "of", true}, {"boolean", "o", false},
@@ -71,7 +80,7 @@ func TestPGInputValidation(t *testing.T) {
 			t.Errorf("%s %q: %v %v", tc.target, tc.text, got, err)
 		}
 	}
-	for _, target := range []string{"macaddr(6)", "macaddr8(8)", "inet(4)", "cidr(24)", "pg_catalog.integer", "pg_catalog.boolean", "pg_catalog.char", "my_domain", "int4[]", "varchar(0)", "char(10485761)", "char()", "char(+1)", "varchar(2) junk", "text; SELECT 1"} {
+	for _, target := range []string{"macaddr(6)", "macaddr8(8)", "oid(1)", "tid(1)", "oidvector(4)", "pg_lsn(2)", "inet(4)", "cidr(24)", "pg_catalog.integer", "pg_catalog.boolean", "pg_catalog.char", "my_domain", "int4[]", "varchar(0)", "char(10485761)", "char()", "char(+1)", "varchar(2) junk", "text; SELECT 1"} {
 		if _, err := pgInputIsValid("x", target, nil); err == nil {
 			t.Errorf("%s: unsupported target accepted", target)
 		}
