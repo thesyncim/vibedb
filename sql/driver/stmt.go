@@ -430,6 +430,11 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
+	if g := s.conn.exec.Options.Graph; g != nil {
+		previous := g.Context
+		g.Context = ctx
+		defer func() { g.Context = previous }()
+	}
 	if s.mutationCTE {
 		if candidateRead {
 			return nil, errors.New("vibedb: candidate keys do not support data-modifying CTEs")
@@ -1078,7 +1083,7 @@ func (s *stmt) queryRowsCandidates(
 
 func (c *conn) acquireQuerySnapshot(collection *durable.Table) (*durable.Snapshot, bool, error) {
 	if !c.querySnapInUse && c.rowset.snapshot != &c.querySnap {
-		if err := collection.SnapshotInto(&c.querySnap); err != nil {
+		if err := collection.SnapshotIntoExclusive(&c.querySnap); err != nil {
 			return nil, false, err
 		}
 		c.querySnapInUse = true

@@ -388,12 +388,21 @@ func (rows *BackendRows) Close() error {
 	return nil
 }
 
-type embeddedBackend struct{ database *sqldriver.Database }
+type embeddedBackend struct {
+	database *sqldriver.Database
+	graph    func(SessionIdentity) query.GraphReader
+}
 
-func (backend embeddedBackend) NewSession(ctx context.Context, _ SessionIdentity) (BackendSession, error) {
+func (backend embeddedBackend) NewSession(ctx context.Context, identity SessionIdentity) (BackendSession, error) {
 	session, err := backend.database.NewSession(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if backend.graph != nil {
+		if err := session.BindGraph(backend.graph(identity)); err != nil {
+			session.Close()
+			return nil, err
+		}
 	}
 	return &embeddedSession{session}, nil
 }

@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb"
 )
 
-// Exercise the mixed typed/JSON read in examples/embedded. The timed path
+// Exercise an optional nested JSON column alongside typed data. The timed path
 // includes binding, projection, typed access and close, excluding setup.
 func mixedRead(t testing.TB, mode string) func() {
 	t.Helper()

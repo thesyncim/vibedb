@@ -237,7 +237,7 @@ type statementScalar struct {
 	// compact and avoiding per-execution context zeroing when unused.
 	subqueries *statementScalarSubqueries
 	// extState is allocated lazily only for statements invoking ext/ built-ins,
-	// runtime WASM UDFs, or vector distance operators.
+	// runtime WASM UDFs, graph reads or vector distance operators.
 	extState *extEvalState
 }
 
@@ -866,8 +866,17 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			argNodes[i] = compiledArg
 		}
 		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
-		if maybeExtOrCustomFuncName(expr.Value.Text) {
-			r.hasExtOrCustom = true
+		switch expr.Value.Text {
+		case "graph_distance", "graph_reachable", "graph_node_count":
+			// Keep graph state off the common scalar program on both
+			// 32- and 64-bit targets. Only the binding changes at execution.
+			if r.extState == nil {
+				r.extState = new(extEvalState)
+			}
+		default:
+			if maybeExtOrCustomFuncName(expr.Value.Text) {
+				r.hasExtOrCustom = true
+			}
 		}
 		fnTSKind := timestampReturningFuncKind(expr.Value.Text)
 		if expr.Value.Text == "date_trunc" && len(argNodes) >= 2 && r.nodes[argNodes[1]].isTimestamp {
@@ -2296,6 +2305,9 @@ func (r *statementScalar) execute(
 		}
 		r.resetSubqueryCache()
 	}
+	if r.extState != nil {
+		r.extState.graph = options.Graph
+	}
 	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet) {
 		st := r.ensureExtState()
 		st.extensions = options.Extensions
@@ -2311,6 +2323,7 @@ func (r *statementScalar) execute(
 			r.releaseSubqueryRelations(frame)
 		}
 		if r.extState != nil {
+			r.extState.graph = nil
 			r.extState.extensions = nil
 			r.extState.customFuncs = nil
 			r.extState.trgmThreshold = 0

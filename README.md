@@ -2,7 +2,7 @@
 
 VibeDB is a Go database for embedded applications and replicated SQL
 clusters. Run queries in memory, persist tables in a local catalog, or
-connect to a cluster with a PostgreSQL client. The engine also supports
+connect to a cluster with the same Go API or a PostgreSQL client. The engine also supports
 [full-text search](docs/api/search.md), [vectors](docs/reference/sql.md)
 and [graph traversal](docs/api/corpus.md).
 
@@ -67,22 +67,99 @@ lookup runs with **zero heap allocations after warmup** in both memory and
 file sessions. Opening a database, compiling new SQL and inserting rows can
 allocate. [Measure the Go APIs](docs/benchmarks/README.md#embedded-sql-allocations).
 
-## Mix typed columns and JSON
+## Prepare frequent queries
 
-Keep IDs and scores in typed columns. Add a JSON column for details that
-vary by player. The [runnable example](examples/embedded/main.go) binds
-a JSON value as bytes and reads a nested field alongside the score.
-This lookup also runs without heap allocations after warmup in memory
-and on disk. The measurement includes reading both cells and closing
-the cursor. Printing the result is outside the measurement.
+`QueryInto` can reuse the last eligible statement. If you alternate between
+several queries, prepare each once per session and bind values on each call.
+Close the cursor before the next query. Close the statements when you finish
+with the session.
 
-```sql
-SELECT score, profile.team FROM scores WHERE id = ?;
+```go
+lookup, err := db.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
+if err != nil {
+    return err
+}
+defer lookup.Close()
+
+var rows vibedb.Cursor
+args := make([]any, 1)
+for _, id := range ids {
+    args[0] = id
+    if err := lookup.QueryInto(ctx, args, &rows); err != nil {
+        return err
+    }
+    if rows.Next() {
+        score, _ := rows.Cell(0).Int64()
+        fmt.Println(score)
+    }
+    if err := rows.Close(); err != nil {
+        return err
+    }
+}
+return nil
 ```
 
-Run `go run ./examples/embedded` from the repository root to print `blue 42`.
-See [tables, indexes and JSON](docs/data-model.md) for missing fields,
-whole-row writes and search.
+## Write rows and query graphs
+
+For repeated inserts, name the columns once and pass Go values in that order.
+The [embedded example](examples/embedded/main.go) creates a table with three
+columns and prints `blue 42`.
+
+```go
+insert, err := db.PrepareInsert(ctx, "scores", "id", "score", "team")
+if err != nil {
+    return err
+}
+defer insert.Close()
+_, err = insert.Exec(ctx, []any{1, 42, "blue"})
+return err
+```
+
+[Bind a graph](docs/api/sql.md#graph-queries) to use the same SQL against
+an in-process view or a set of remote graph shards.
+
+```sql
+SELECT graph_distance(0, 7), graph_reachable(7, 0);
+```
+
+[JSON columns](docs/data-model.md) are optional. Use them for nested fields
+that vary between rows.
+
+## Switch between memory, disk and a cluster
+
+Pass `vibedb.DB` to code that needs to run in all three modes. Choose the
+session once when the application starts. The prepared statement, cursor
+and transaction code stay the same.
+
+| Where the application runs | Open a session |
+| --- | --- |
+| In memory | `db := vibedb.OpenMemory()` |
+| Local file | `db, err := vibedb.Open("app.vdb")` |
+| Remote Go client | `db, err := vibedb.OpenRemote(ctx, conn)` |
+| Inside an authorized cluster coordinator | `db, err := backend.OpenSession(ctx, identity)` |
+
+For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
+authenticated connection to `OpenRemote`. The server runs `ServeRemote`
+with a dedicated session. Prepare once and each subsequent execution
+sends the statement ID and arguments in one round trip. PostgreSQL clients
+can continue using the [PostgreSQL endpoint](docs/api/pgwire.md).
+
+For a changing integer key, bind its address once to avoid allocating a
+new interface value on each write.
+
+```go
+var id int64
+args := []any{&id, 42, "blue"}
+for id = 1; id <= 1000; id++ {
+    if _, err := insert.Exec(ctx, args); err != nil {
+        return err
+    }
+}
+return nil
+```
+
+Storage grows as rows are added. [Benchmark the write paths](docs/benchmarks/README.md#sql-graph-distance-and-typed-inserts)
+with both value and pointer arguments.
 
 ## Choose a Go API
 
@@ -100,10 +177,10 @@ whole-row writes and search.
 Use each session from one goroutine at a time. See [the SQL guide](docs/api/sql.md)
 for memory-mode limits, connection pooling and transactions.
 
-Upgrading from the earlier Go API? The root `Open` takes a SQL catalog
-filename. For existing keyed document directories, use the
-[`documents` package](docs/api/native.md). Open a table with `db.Table("users")`
-or `tx.Table("users")`. The directory format is unchanged.
+The keyed JSON API has been removed. SQL catalogs and old keyed directories
+use different layouts. To migrate, export the rows with the revision that
+wrote the directory and load them into a new SQL catalog. Keep the original
+until you verify the keys, counts and values.
 
 VibeDB is in development. Check [compatibility](docs/status.md) before upgrading.
 

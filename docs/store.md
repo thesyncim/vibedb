@@ -3,7 +3,7 @@
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
 Choose the lowest layer that gives you the control you need. The
-[native API](api/native.md) manages table files and writer locks.
+[SQL session](api/sql.md) manages table files and writer locks.
 Use `store` for in-memory tables and `store/durable` when you need
 direct access to files, snapshots or opaque bytes.
 
@@ -15,7 +15,7 @@ lists who releases each resource.
 
 | Package | Residency | Lifecycle owner | Snapshot rule |
 | --- | --- | --- | --- |
-| `documents` | Memory or disk | Database owns managed handles | Hidden behind facade |
+| `vibedb.DB` | Memory, disk or cluster | Caller closes the session | Close each cursor before reuse |
 | `store` | Heap / off-heap RAM | Go object owner | Immutable value; no `Close` |
 | `store/durable` table | Bounded cache + 1 file | Caller owns `*os.File`; engine owns I/O & lease | Explicit lease; must `Close` |
 | `store/durable` database | Directory of `.vjc` + `txn.vtm` | Database owns descriptors | Explicit multi-table lease; must `Close` |

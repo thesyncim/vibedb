@@ -323,7 +323,11 @@ func (c *conn) execMutationCoreContext(
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
-	ctx = withCooperativeCancellation(ctx, c.exec.Options.Cancel)
+	// The connection-local flag only mirrors this request's Done channel.
+	// Preserve independent CancelRequest flags from protocol adapters.
+	if c.exec.Options.Cancel != &c.requestCancel.local || !c.requestCancel.local.ObservesDone(ctx.Done()) {
+		ctx = withCooperativeCancellation(ctx, c.exec.Options.Cancel)
+	}
 	d := c.db
 	if statement.Kind() == query.DDLCreateIndex {
 		return d.createIndexContext(ctx, statement)

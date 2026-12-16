@@ -1312,6 +1312,7 @@ func (c *conn) Close() error {
 func (c *conn) Ping(ctx context.Context) error { return c.usable(ctx) }
 func (c *conn) IsValid() bool                  { return !c.closed }
 func (c *conn) ResetSession(ctx context.Context) error {
+	c.exec.Options.Graph = nil
 	return c.usable(ctx)
 }
 

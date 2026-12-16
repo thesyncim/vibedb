@@ -13,7 +13,7 @@
 
 | Task | Guides |
 | --- | --- |
-| Design a table | [Columns, indexes and JSON](data-model.md) · [Keyed documents](api/native.md) |
+| Design a table | [Columns, indexes and JSON](data-model.md) · [Storage encoding](document-model.md) |
 | Find records | [Typed queries](api/query.md) · [Text search](api/search.md) · [Corpus and graph](api/corpus.md) |
 | Use SQL | [Go sessions](api/sql.md) · [PostgreSQL clients](api/pgwire.md) · [SQL reference](reference/sql.md) · [Porting checks](compatibility/sql-workload.md) |
 | Handle failures | [Transaction retries](transactions.md) · [Durability](durability.md) · [Distributed write retries](design/exactly-once-writes.md) |

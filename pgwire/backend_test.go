@@ -80,7 +80,7 @@ func (session *recordingBackendSession) Close() error {
 }
 
 func TestExecutionBackendReceivesAuthenticatedIdentityAndCloses(t *testing.T) {
-	backend := &recordingBackend{embeddedBackend: embeddedBackend{testDatabase(t, "users", corpus)}}
+	backend := &recordingBackend{embeddedBackend: embeddedBackend{database: testDatabase(t, "users", corpus)}}
 	server, err := NewServerWithBackend(backend, Options{Auth: Trust(), Database: "app"})
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestExecutionBackendRetainsFrontendContinuationCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backend := &frontendContextRecordingBackend{embeddedBackend: embeddedBackend{testDatabase(t, "users", corpus)}}
+	backend := &frontendContextRecordingBackend{embeddedBackend: embeddedBackend{database: testDatabase(t, "users", corpus)}}
 	server, err := NewServerWithBackend(backend, Options{Auth: Trust(), Database: "app"})
 	if err != nil {
 		t.Fatal(err)
@@ -145,14 +145,14 @@ func TestExecutionBackendRejectsInvalidComposition(t *testing.T) {
 	if _, err := NewServerWithBackend(nil, Options{Auth: Trust()}); err == nil {
 		t.Fatal("nil backend accepted")
 	}
-	backend := &recordingBackend{embeddedBackend: embeddedBackend{testDatabase(t, "users", nil)}}
+	backend := &recordingBackend{embeddedBackend: embeddedBackend{database: testDatabase(t, "users", nil)}}
 	if _, err := NewServerWithBackend(backend, Options{}); err == nil {
 		t.Fatal("implicit authentication accepted")
 	}
 }
 
 func TestExecutionBackendIsNotOpenedBeforeAuthentication(t *testing.T) {
-	backend := &recordingBackend{embeddedBackend: embeddedBackend{testDatabase(t, "users", nil)}}
+	backend := &recordingBackend{embeddedBackend: embeddedBackend{database: testDatabase(t, "users", nil)}}
 	verifier, err := NewVerifier("correct-password")
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +191,7 @@ func TestEmbeddedBackendAddsNoWarmExecutionAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer directStatement.Close()
-	wrapped, err := (embeddedBackend{db}).NewSession(ctx, SessionIdentity{})
+	wrapped, err := (embeddedBackend{database: db}).NewSession(ctx, SessionIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}

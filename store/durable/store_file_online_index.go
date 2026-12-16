@@ -1506,6 +1506,7 @@ catalogAddsName:
 	// such as MaxDocumentBytes; those fields are intentionally untouched.
 	c.options.Options.Indexes = candidate.Options.Indexes
 	c.options.tinIndexes = candidate.tinIndexes
+	c.options.snapshotDefinitions = candidate.snapshotDefinitions
 	c.options.maxTransactionBytes = candidate.maxTransactionBytes
 	c.options.maxTransactionPhysicalBytes =
 		candidate.maxTransactionPhysicalBytes

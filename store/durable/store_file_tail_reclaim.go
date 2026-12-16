@@ -296,7 +296,7 @@ func (c *Table) hasWALBackedTailReclaimWorkLocked() bool {
 		tailRelocateThresholdMet(c.totalReusableBytesLocked(), state.fileEnd)
 }
 
-// reclaimTrailingSpaceLocked performs up to tailReclaimMaxRootAdvances bounded
+// reclaimTrailingSpaceLocked performs at most two bounded passes of
 // O(1) metadata-only root advances at a checkpoint boundary when bulk deletes
 // or churn left substantial unpinned space at the file tail. No background
 // goroutines are used, no live documents are scanned, and active snapshots
@@ -353,34 +353,55 @@ func (c *Table) reclaimTrailingSpaceLocked() {
 	// Opportunistically pull up to tailRelocateMaxLeaves high-offset leaves
 	// (and their routing path) down into low-offset free holes when at least
 	// a quarter of the file is free space.
+	before := c.state.Load()
+	if before == nil {
+		return
+	}
+	end := before.fileEnd
 	c.relocateTailLeavesLocked()
+	if !c.advanceTailRootsLocked() {
+		return
+	}
+	// A large trim can release low holes that were still protected during
+	// relocation. Only revisit a shrinking file that remains mostly empty.
+	// Bound the extra work to one pass, even if it exposes more holes.
+	after := c.state.Load()
+	if after != nil && after.fileEnd < end && after.fileEnd >= tailReclaimMinFileBytes &&
+		c.totalReusableBytesLocked() >= after.fileEnd/2 {
+		c.relocateTailLeavesLocked()
+		c.advanceTailRootsLocked()
+	}
+}
 
+// advanceTailRootsLocked reports whether reclamation can safely continue.
+func (c *Table) advanceTailRootsLocked() bool {
 	for range tailReclaimMaxRootAdvances {
 		if c.closed || c.leases.AnyActive() {
-			return
+			return false
 		}
 		state := c.state.Load()
 		if !c.shouldAdvanceTailReclaimLocked(state) {
-			return
+			return true
 		}
 		beforeFileEnd := state.fileEnd
 		beforeMaxDurable := c.committer.MaxDurableFileEnd()
 		beforePending := c.reclaimer.Stats().PendingBytes
 		beforeFloor := c.effectiveRecoveryFloor(state.root.Generation)
 		if err := c.advanceFreeReclaimRootLocked(); err != nil {
-			return
+			return false
 		}
 		afterState := c.state.Load()
 		if afterState == nil {
-			return
+			return false
 		}
 		if afterState.fileEnd == beforeFileEnd &&
 			c.committer.MaxDurableFileEnd() == beforeMaxDurable &&
 			c.reclaimer.Stats().PendingBytes == beforePending &&
 			c.effectiveRecoveryFloor(afterState.root.Generation) == beforeFloor {
-			return
+			return false
 		}
 	}
+	return true
 }
 
 func (c *Table) relocateTailLeavesLocked() {

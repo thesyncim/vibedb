@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Developer guide](README.md)
 
 Follow the request from its entry point. Embedded SQL starts in
-[the root package](../../vibedb.go), keyed JSON in [documents](../../documents/), PostgreSQL connections in
+[the root package](../../vibedb.go), PostgreSQL connections in
 [pgwire](../../pgwire/) and replicated SQL in the [gateway](../../gateway/).
 For an index and graph published together, start with
 [corpus snapshots](../../corpus/snapshot.go).
@@ -13,7 +13,6 @@ For an index and graph published together, start with
 ```mermaid
 flowchart TD
   subgraph Embedded["Embedded engine"]
-    facade[documents] --> query
     vibedb --> driver
     driver[sql/driver] --> query & sql
     query --> store & durable[store/durable]
@@ -42,7 +41,7 @@ flowchart TD
 | Package | Responsibility |
 | --- | --- |
 | `vibedb` (root) | Direct SQL sessions and transaction callbacks |
-| `documents` | Keyed JSON access, profiles, indexes, serializable transactions |
+| [`gateway/sql_session.go`](../../gateway/sql_session.go) | Native cluster sessions and cursor ownership |
 | `store`, `store/durable` | Heap reference engine and file-backed durable table/database engine |
 | [`corpus`](../../corpus/), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal and analysis |
 | `query`, `planner` | Typed query engine, SQL `SELECT` executor, and bounded memo optimizer |

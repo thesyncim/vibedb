@@ -1,4 +1,4 @@
-package durable_test
+package durable
 
 import (
 	"errors"
@@ -6,13 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	vibedb "github.com/thesyncim/vibedb/documents"
 	"github.com/thesyncim/vibedb/internal/storeio"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func TestFacadeOpenFileCloseCachesTerminalPersistenceError(t *testing.T) {
-	getFault, restore := durable.InstallJournalFaultForFacadeTest()
+func TestTableCloseCachesTerminalPersistenceError(t *testing.T) {
+	getFault, restore := installJournalFaultSeam(t)
 	defer restore()
 	file, err := os.OpenFile(
 		filepath.Join(t.TempDir(), "terminal-close.vjc"),
@@ -22,19 +20,19 @@ func TestFacadeOpenFileCloseCachesTerminalPersistenceError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	collection, err := vibedb.OpenFile(file, vibedb.AdvancedOptions{
-		Durability: vibedb.Buffered,
+	table, err := Create(file, Options{Backend: BackendPortable, ResidentBytes: 32 << 20, CheckpointStrength: CheckpointPowerSafe,
+		Durability: DurabilityBufferedVisible,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("k", []byte(`{"n":1}`)); err != nil {
+	if _, err := table.Put([]byte("k"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := collection.Flush(); err != nil {
+	if err := table.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("k", []byte(`{"n":2}`)); err != nil {
+	if _, err := table.Put([]byte("k"), []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	fault := getFault()
@@ -45,18 +43,18 @@ func TestFacadeOpenFileCloseCachesTerminalPersistenceError(t *testing.T) {
 		Phase:       storeio.JournalFaultENOSPCAppend,
 		AppendIndex: fault.Appends(),
 	})
-	flushErr := collection.Flush()
+	flushErr := table.Flush()
 	if flushErr == nil || !fault.Faulted() {
 		t.Fatalf("faulted Flush = %v, fired=%v", flushErr, fault.Faulted())
 	}
-	first := collection.Close()
+	first := table.Close()
 	if first == nil || !errors.Is(first, flushErr) {
 		t.Fatalf("first Close = %v, want sticky Flush error %v", first, flushErr)
 	}
-	if !collection.CloseCompleted() {
-		t.Fatal("terminal Close did not release the facade's descriptor borrow")
+	if !table.CloseCompleted() {
+		t.Fatal("terminal Close did not release the table's descriptor borrow")
 	}
-	if second := collection.Close(); second != first {
+	if second := table.Close(); second != first {
 		t.Fatalf("second Close = %v, want cached exact error %v", second, first)
 	}
 }

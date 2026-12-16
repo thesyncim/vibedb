@@ -1,0 +1,251 @@
+package vibedb_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/sql/driver"
+)
+
+func nativeTCP(t testing.TB, db vibedb.DB) *vibedb.Remote {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	done := make(chan error, 1)
+	go func() {
+		c, e := l.Accept()
+		if e == nil {
+			e = vibedb.ServeRemote(context.Background(), c, db)
+		}
+		done <- e
+	}()
+	c, err := net.DialTimeout("tcp", l.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := vibedb.OpenRemote(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		r.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("remote server leaked")
+		}
+	})
+	return r
+}
+
+func TestRemoteSQL(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			path := ":memory:"
+			if mode == "file" {
+				path = t.TempDir() + "/test.vdb"
+			}
+			s, err := vibedb.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := nativeTCP(t, s)
+			ctx := t.Context()
+			if _, err = db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, team STRING)"); err != nil {
+				t.Fatal(err)
+			}
+			tables, err := db.Tables(ctx)
+			if err != nil || len(tables) != 1 || tables[0].Name != "scores" {
+				t.Fatal(tables, err)
+			}
+			w, err := db.PrepareInsert(ctx, "scores", "id", "score", "team")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			if w.NumParams() != 3 || w.ReturnsRows() {
+				t.Fatal("writer metadata")
+			}
+			var id int64
+			args := []any{&id, 42, "blue"}
+			for id = 1; id <= 300; id++ {
+				res, err := w.Exec(ctx, args)
+				if err != nil || res.RowsAffected != 1 {
+					t.Fatal(id, res, err)
+				}
+			}
+			id = 2
+			if _, err = w.Exec(ctx, args); !errors.Is(err, driver.ErrDuplicatePrimaryKey) {
+				t.Fatal(err)
+			}
+			const q = "SELECT id, team FROM scores WHERE id = ?"
+			p, err := db.Prepare(ctx, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			if !p.ReturnsRows() || p.NumParams() != 1 || len(p.Columns()) != 2 || len(p.AppendSchema(nil)) != 2 {
+				t.Fatal("metadata")
+			}
+			var rows vibedb.Cursor
+			for id = 1; id <= 300; id++ {
+				if err = p.QueryInto(ctx, args[:1], &rows); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = w.Exec(ctx, args); !errors.Is(err, driver.ErrCursorOpen) {
+					t.Fatal(err)
+				}
+				if !rows.Next() {
+					t.Fatal("missing row", id)
+				}
+				if v, ok := rows.Cell(0).Int64(); !ok || v != id {
+					t.Fatal(id, v)
+				}
+				if v, ok := rows.Cell(1).Text(); !ok || v != "blue" {
+					t.Fatal(v, ok)
+				}
+				if rows.Next() {
+					t.Fatal("extra row")
+				}
+				if err = rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.Savepoint(ctx, "start"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = w.Exec(ctx, args); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.RollbackTo(ctx, "start"); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.ReleaseSavepoint(ctx, "start"); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.QueryInto(ctx, q, args[:1], &rows); err != nil {
+				t.Fatal(err)
+			}
+			if rows.Next() || len(rows.AppendSchema(nil)) != 2 {
+				t.Fatal("rollback or schema")
+			}
+			rows.Close()
+			if err = db.QueryInto(ctx, "SELECT id, team FROM scores ORDER BY id", nil, &rows); err != nil {
+				t.Fatal(err)
+			}
+			if err = w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for rows.Next() {
+				n++
+				if v, _ := rows.Cell(0).Int64(); v != int64(n) {
+					t.Fatal(v)
+				}
+			}
+			if n != 300 {
+				t.Fatal(n)
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if rows.Next() {
+				t.Fatal("cursor survived close")
+			}
+			if _, err = p.Query(ctx, args[:1]); !errors.Is(err, driver.ErrPreparedClosed) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func BenchmarkRemoteTCP(b *testing.B) {
+	for _, mode := range []string{"memory", "file"} {
+		b.Run(mode, func(b *testing.B) {
+			path := ":memory:"
+			if mode == "file" {
+				path = b.TempDir() + "/test.vdb"
+			}
+			s, err := vibedb.Open(path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			db := nativeTCP(b, s)
+			ctx := b.Context()
+			if _, err = db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, team STRING)"); err != nil {
+				b.Fatal(err)
+			}
+			w, err := db.PrepareInsert(ctx, "scores", "id", "score", "team")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer w.Close()
+			var id int64
+			args := []any{&id, 42, "blue"}
+			if _, err = w.Exec(ctx, args); err != nil {
+				b.Fatal(err)
+			}
+			const q = "SELECT score FROM scores WHERE id = ?"
+			p, err := db.Prepare(ctx, q)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer p.Close()
+			var rows vibedb.Cursor
+			for _, kind := range []string{"QueryInto", "Prepared", "Insert"} {
+				b.Run(kind, func(b *testing.B) {
+					run := func() {
+						if kind == "Insert" {
+							id++
+							if _, err := w.Exec(ctx, args); err != nil {
+								b.Fatal(err)
+							}
+							return
+						}
+						var err error
+						if kind == "Prepared" {
+							err = p.QueryInto(ctx, args[:1], &rows)
+						} else {
+							err = db.QueryInto(ctx, q, args[:1], &rows)
+						}
+						if err != nil || !rows.Next() {
+							b.Fatal(err)
+						}
+						if v, ok := rows.Cell(0).Int64(); !ok || v != 42 {
+							b.Fatal(v)
+						}
+						if err = rows.Close(); err != nil {
+							b.Fatal(err)
+						}
+					}
+					run()
+					b.ReportAllocs()
+					var before, after runtime.MemStats
+					runtime.ReadMemStats(&before)
+					for b.Loop() {
+						run()
+					}
+					runtime.ReadMemStats(&after)
+					b.ReportMetric(float64(after.Mallocs-before.Mallocs)/float64(b.N), "mallocs/call")
+				})
+			}
+		})
+	}
+}

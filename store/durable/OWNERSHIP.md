@@ -41,4 +41,4 @@ yourself only when `col.CloseCompleted()` returns true.
 ## Source map
 
 - [store/durable/durable.go](durable.go) · [store_file.go](store_file.go) · [store_file_batch.go](store_file_batch.go) · [store_database.go](store_database.go) · [store_database_txn.go](store_database_txn.go)
-- Tests: [facade_close_external_test.go](facade_close_external_test.go) · [store_file_admission_test.go](store_file_admission_test.go)
+- Tests: [table_close_fault_test.go](table_close_fault_test.go) · [store_file_admission_test.go](store_file_admission_test.go)

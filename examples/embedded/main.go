@@ -19,15 +19,20 @@ func run() error {
 	db := vibedb.OpenMemory()
 	defer db.Close()
 
-	if _, err := db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, profile JSON)"); err != nil {
+	if _, err := db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, team STRING)"); err != nil {
 		return err
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO scores (id, score, profile) VALUES (?, ?, ?)", 1, 42, []byte(`{"team":"blue"}`)); err != nil {
+	insert, err := db.PrepareInsert(ctx, "scores", "id", "score", "team")
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	if _, err := insert.Exec(ctx, []any{1, 42, "blue"}); err != nil {
 		return err
 	}
 
 	var rows vibedb.Cursor
-	const lookup = "SELECT score, profile.team FROM scores WHERE id = ?"
+	const lookup = "SELECT score, team FROM scores WHERE id = ?"
 	if err := db.QueryInto(ctx, lookup, []any{1}, &rows); err != nil {
 		return err
 	}

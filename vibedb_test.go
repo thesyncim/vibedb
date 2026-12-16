@@ -487,7 +487,7 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer p.Close()
-			for _, kind := range []string{"Prepared", "QueryInto", "Query", "AlternatingSQL", "DistinctSQL"} {
+			for _, kind := range []string{"Prepared", "QueryInto", "Query", "AlternatingPrepared", "AlternatingSQL", "DistinctSQL"} {
 				b.Run(kind, func(b *testing.B) {
 					var storage vibedb.Cursor
 					cur := &storage
@@ -508,6 +508,23 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 						}
 					}
 					queries := []string{q + " AND score > 0", q}
+					var plans [2]*vibedb.Prepared
+					if kind == "AlternatingPrepared" {
+						for i, text := range queries {
+							plan, err := s.Prepare(ctx, text)
+							if err != nil {
+								b.Fatal(err)
+							}
+							defer plan.Close()
+							plans[i] = plan
+							if err := plan.QueryInto(ctx, args, cur); err != nil {
+								b.Fatal(err)
+							}
+							if err := cur.Close(); err != nil {
+								b.Fatal(err)
+							}
+						}
+					}
 					if kind == "DistinctSQL" {
 						// Generate outside the measured region. Every call changes the
 						// predicate and must parse, validate and lower the SQL again.
@@ -534,6 +551,9 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 							err = s.QueryInto(ctx, q, args, cur)
 						case "Query":
 							cur, err = s.Query(ctx, q, args...)
+						case "AlternatingPrepared":
+							err = plans[i].QueryInto(ctx, args, cur)
+							i = (i + 1) % len(plans)
 						case "AlternatingSQL", "DistinctSQL":
 							err = s.QueryInto(ctx, queries[i], args, cur)
 							i = (i + 1) % len(queries)

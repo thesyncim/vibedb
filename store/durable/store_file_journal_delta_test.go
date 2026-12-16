@@ -25,6 +25,21 @@ func journalDeltaTestOptions() Options {
 	return o
 }
 
+func journalPressureOptions() Options {
+	o := journalDeltaTestOptions()
+	// Reserve room for a complete exact-term window of 4,096 replacements
+	// (129 bytes each). At 32 MiB the byte arena folds first at 2,730.
+	o.ResidentBytes = 33 << 20
+	return o
+}
+
+func journalDrainOptions() Options {
+	o := journalPressureOptions()
+	// One staged generation reaches the physical drain threshold.
+	o.QueueSlots = 2
+	return o
+}
+
 // The journal-delta corpus toggles one exact-indexed scalar. Every replacement
 // can consume two exact term records (remove old, add new), so its device-silent
 // fold cadence is bounded by both the primary record overlay and the exact term
@@ -864,7 +879,7 @@ func TestBufferedJournalDeltaContinuesAcrossDeviceSilentFolds(t *testing.T) {
 	const checkpointEvery = 64
 	const mutations = journalDeltaTestPressureMutations + checkpointEvery
 
-	options := journalDeltaTestOptions()
+	options := journalDrainOptions()
 	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), 320, options,
 	)
@@ -1027,8 +1042,8 @@ func TestBufferedJournalDeltaContinuesAcrossDeviceSilentFolds(t *testing.T) {
 }
 
 // TestBufferedJournalDeltaScheduledPhysicalDrain bounds the resource lag behind
-// journal durability. One device-silent fold consumes the deliberately
-// retained physical-fold reserve; the next explicit Flush must fence that older
+// journal durability. One device-silent fold reaches the configured
+// queue threshold; the next explicit Flush must fence that older
 // root, restore the reserve, and journal the current suffix instead of leaving a
 // later mutation to force an automatic checkpoint. Descriptor pressure can
 // request the same drain independently.
@@ -1038,8 +1053,7 @@ func TestBufferedJournalDeltaScheduledPhysicalDrain(t *testing.T) {
 		checkpointEvery = 64
 		mutations       = journalDeltaTestPressureMutations + checkpointEvery
 	)
-	options := journalDeltaTestOptions()
-	options.QueueSlots = 4
+	options := journalDrainOptions()
 	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
 	)
@@ -1320,7 +1334,7 @@ func TestBufferedJournalDeltaNonAlignedPressureCarryCrashReplay(t *testing.T) {
 		mutations = (2*pressure + checkpointEvery - 1) /
 			checkpointEvery * checkpointEvery
 	)
-	options := journalDeltaTestOptions()
+	options := journalDrainOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildTemplateHeavyOverlayTable(
@@ -1513,7 +1527,7 @@ func TestBufferedJournalDeltaTornUnsyncedCarryTruncates(t *testing.T) {
 		documents       = 320
 		checkpointEvery = 100
 	)
-	options := journalDeltaTestOptions()
+	options := journalPressureOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	coll := buildTemplateHeavyOverlayTable(
 		t, t.TempDir(), documents, options,
@@ -1604,7 +1618,7 @@ func TestBufferedJournalDeltaRetainsCarryAcrossOlderStagedFlush(t *testing.T) {
 		documents = 320
 		mutations = journalDeltaTestPressureMutations + 17
 	)
-	options := journalDeltaTestOptions()
+	options := journalPressureOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildTemplateHeavyOverlayTable(
@@ -1832,7 +1846,7 @@ func TestBufferedJournalDeltaSnapshotKeepsPhysicalBase(t *testing.T) {
 // no bytes, leaving this particular crash image at the original generation.
 func TestBufferedJournalDeltaCarryAppendFailureIsSticky(t *testing.T) {
 	const documents = 320
-	options := journalDeltaTestOptions()
+	options := journalPressureOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildTemplateHeavyOverlayTable(
@@ -1977,7 +1991,7 @@ func TestBufferedJournalDeltaBarrierFailureOutcomeUnknownMayReplay(t *testing.T)
 // physical root and durable watermark therefore stop at the older cut, while
 // the appended target has an unknown crash outcome and poisons the table.
 func TestBufferedJournalDeltaResourceDrainSuffixSyncFailureMayReplay(t *testing.T) {
-	options := journalDeltaTestOptions()
+	options := journalDrainOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 320, options)
@@ -2060,7 +2074,7 @@ func TestBufferedJournalDeltaResourceDrainSuffixSyncFailureMayReplay(t *testing.
 // one-record suffix is admitted. Neither watermark reaches the target, and
 // every later write/checkpoint/Close returns the same poison.
 func TestBufferedJournalDeltaSyncFailureIsSticky(t *testing.T) {
-	options := journalDeltaTestOptions()
+	options := journalDrainOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildTemplateHeavyOverlayTable(t, t.TempDir(), 320, options)
@@ -2149,7 +2163,7 @@ func TestBufferedJournalDeltaSyncFailureIsSticky(t *testing.T) {
 // recycle the unsynced journal, and reopen with exact rows and postings.
 func TestBufferedJournalDeltaCloseFoldsUnsyncedCarry(t *testing.T) {
 	const documents = 320
-	options := journalDeltaTestOptions()
+	options := journalPressureOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildTemplateHeavyOverlayTable(
@@ -2458,7 +2472,7 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 // physical drain: after a carried prefix there is mathematically no room to
 // retain the required complete future-window reserve.
 func TestBufferedJournalDeltaOverlayPressureCarriesUnsynced(t *testing.T) {
-	options := journalDeltaTestOptions()
+	options := journalPressureOptions()
 	getFault, restoreFault := installJournalFaultSeam(t)
 	defer restoreFault()
 	coll := buildJournalDeltaFallbackTable(t, options)

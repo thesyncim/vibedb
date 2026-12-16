@@ -495,3 +495,43 @@ func TestTinPendingSlotsHoldTheirBase(t *testing.T) {
 		t.Fatalf("open=%d closes=%d forced=%d, want 0/1/0", open, closes, forced)
 	}
 }
+
+func TestTinExclusiveSnapshotRebind(t *testing.T) {
+	_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
+	var s Snapshot
+	defer s.Close()
+	if err := c.SnapshotInto(&s); err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.TinBuildForPath("/body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() {
+		if err := c.SnapshotIntoExclusive(&s); err != nil {
+			t.Fatal(err)
+		}
+		b, err := s.TinBuildForPath("/body")
+		if err != nil || !b.Ready() || old.Ready() {
+			t.Fatal("wrong pin lifetime", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if s.exclusiveTin.pin.build != nil || s.exclusiveTin.handle.pin != nil {
+			t.Fatal("build retained after close")
+		}
+	}
+	run()
+	if n := testing.AllocsPerRun(100, run); n != 0 {
+		t.Errorf("exclusive snapshot took %v allocs", n)
+	}
+	mustPut(t, c, "doc-00077", layeredDoc(77, 5))
+	run()
+	if err := c.SnapshotInto(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s.exclusiveTin != nil {
+		t.Fatal("ordinary snapshot borrowed reusable pin")
+	}
+}

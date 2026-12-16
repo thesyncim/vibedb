@@ -20,8 +20,9 @@ go test . ./sql/driver -run '^$' -bench '^Benchmark(Memory|EmbeddedRead|Embedded
 `EmbeddedJSON` reads an integer and a nested JSON field in one lookup.
 In `EmbeddedRead`, compare `Prepared` with repeated `QueryInto` calls using
 the same caller-owned cursor. `Query` allocates a new cursor. `AlternatingSQL`
-alternates two statements. `DistinctSQL` cycles through 10,000 different
-numeric predicates. Both include parsing, validation, planning, execution,
+alternates two statements. `AlternatingPrepared` runs the same pair with both
+plans compiled before timing. `DistinctSQL` cycles through 10,000 different
+numeric predicates. `AlternatingSQL` and `DistinctSQL` include parsing, validation, planning, execution,
 typed cell access and close. SQL string generation happens before timing.
 
 `MemorySearch` ranks one term. `MemorySearchChangingTerm` alternates
@@ -64,3 +65,37 @@ detector to check the warm allocation guarantees independently of timing.
 `format-research-2026-09-05/rank-affine/checksum-alignment-control/` is a small
 control fixture consumed by `.github/workflows/fused-node-rf3.yml` when the
 optional primary-format comparison job is triggered manually.
+
+## SQL graph distance and typed inserts
+
+```sh
+go test ./gateway -run '^$' -bench '^BenchmarkUnifiedSQLSession$' -benchmem -benchtime=10000x
+go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
+go test . -run '^$' -bench '^Benchmark(PreparedInsert|RemoteTCP)$' -benchmem -benchtime=2000x -count=3
+VIBEDB_CLUSTER_NODES=20480 GRAPH_MEMORY=128m bash scripts/bench/run-graph-cluster.sh
+```
+
+The unified benchmark passes a `vibedb.DB` to the same two-hop query in
+memory, on disk, at the gateway and through the gateway to three graph
+shards over in-process pipes. The network case adds a native protocol hop
+over another pipe. It measures both implicit and explicit reuse.
+
+`RemoteTCP` uses loopback TCP with an in-process server, so the counters
+include both ends. It excludes connection setup, TLS and preparation.
+`PreparedInsert` compares a changing boxed integer with a stable pointer
+in the `-bound` cases. The benchmark includes growth of row storage,
+indexes and journal buffers. Go truncates allocations per operation to
+an integer. Check bytes and allocation profiles before interpreting a zero.
+
+The embedded graph test compares the native reader with SQL on the same
+four-hop path. The remote case uses two in-process pipes. The insert test
+includes storage and commit work for each new row. It excludes preparation.
+
+The Docker command creates four shard processes and one client with swap
+disabled. Each process has a 128 MiB memory limit. The directed graph has
+20,480 nodes and 20,971,520 edges, about 640 MiB of shard files. Each shard
+file exceeds the memory available to its process. The SQL case checks the
+40-hop result and verifies that all four shards received requests. The
+client uses a file-backed queue and bitmap with scan pages enabled. Timing
+starts after preparing the statement, touching each stream and reserving
+page buffers. Memory peaks include setup. Containers share a host.

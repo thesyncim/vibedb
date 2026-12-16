@@ -2,15 +2,14 @@
 
 [Documentation](../README.md) · [Stability](../status.md)
 
-Use `vibedb.OpenMemory()` or `vibedb.Open(path)` for a typed SQL session.
+Use [`vibedb.DB`](sql.md#one-api-for-three-deployments) for memory, file and native gateway sessions.
 A table can combine ordinary columns and JSON. Use `database/sql` when an
 existing library needs a pool. Use a corpus snapshot to publish a searchable
 dataset together with its graph.
 
 | Interface | Choose it when | Primary boundary |
 | --- | --- | --- |
-| [`vibedb`](sql.md) | Embedded SQL in memory or on disk | One caller per session |
-| [`documents`](native.md) | Embedded JSON CRUD, exact indexes, typed queries, serializable transactions | Builder queries over keyed documents |
+| [`vibedb.DB`](sql.md) | Typed SQL in memory, on disk or at a cluster coordinator | One caller and one open cursor per session |
 | [Corpus and graph](corpus.md) | Search and traverse one generation | Release every acquired snapshot |
 | [Full-text search](search.md) | BM25-ranked TINQL search over one string path (`==>`, `SCORE()`) | One string path per index |
 | [`query`](query.md) | Reusable compiled plans, SQL `SELECT` over custom sources, explicit snapshot control | Caller manages snapshots, `Exec`, and result lifetimes |

@@ -2,6 +2,95 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
+## One API for three deployments
+
+Use `vibedb.DB` for application code that accepts a memory session, a local
+file session or a native cluster session. All three expose `PrepareInsert`,
+`Prepare`, `Exec`, `QueryInto`, `Query`, transactions, savepoints and table
+metadata. Use `vibedb.WithTx` with a callback taking the same session type.
+
+```go
+func writeScore(ctx context.Context, db vibedb.DB, id, score int64) error {
+    return vibedb.WithTx(ctx, db, vibedb.TxOptions{}, func(tx vibedb.DB) error {
+        _, err := tx.Exec(ctx, "INSERT INTO scores (id, score) VALUES (?, ?)", id, score)
+        return err
+    })
+}
+```
+
+Open an embedded session with `vibedb.OpenMemory()` or `vibedb.Open(path)`.
+Inside a trusted coordinator, use `backend.OpenSession(ctx, identity)` on a
+configured `*gateway.PostgreSQLBackend`. Authenticate the caller before
+supplying a `pgwire.SessionIdentity`. The backend still authorizes each
+session. Its executor handles replicated reads. Writes need a configured
+write path, and explicit multi-shard writes need the distributed transaction
+coordinator. The same session can serve a native Go client over a network.
+
+The native gateway passes the materialized cursor by value without
+serializing or copying rows. Each session allows one open result.
+Use `QueryInto` with reusable arguments and a reusable cursor. Preparation,
+storage, transport and result materialization have their own costs.
+[Benchmark the shared API](../benchmarks/README.md#sql-graph-distance-and-typed-inserts).
+
+## Native remote sessions
+
+`vibedb.OpenRemote` and `vibedb.ServeRemote` speak the native protocol on
+a dedicated connection. They do not use a PostgreSQL listener. For other
+languages, use the [PostgreSQL endpoint](pgwire.md).
+
+On the server, authenticate the peer, map its verified identity to a
+session and hand ownership of both the session and the connection to
+`ServeRemote`. One connection gets one session. For an embedded server you
+can also pass a dedicated `*vibedb.Session`.
+
+```go
+func serve(ctx context.Context, conn net.Conn, backend *gateway.PostgreSQLBackend,
+    identity pgwire.SessionIdentity) error {
+    db, err := backend.OpenSession(ctx, identity)
+    if err != nil {
+        conn.Close()
+        return err
+    }
+    return vibedb.ServeRemote(ctx, conn, db)
+}
+```
+
+The example assumes the caller has already authenticated the connection.
+The protocol does not authenticate or encrypt traffic. For TCP across hosts,
+require verified client certificates on the TLS server and verify the server
+name on the client. Never trust a client-supplied identity.
+
+```go
+func connect(ctx context.Context, address string, config *tls.Config) (vibedb.DB, error) {
+    dialer := tls.Dialer{Config: config}
+    conn, err := dialer.DialContext(ctx, "tcp", address)
+    if err != nil {
+        return nil, err
+    }
+    return vibedb.OpenRemote(ctx, conn)
+}
+```
+
+Use one goroutine at a time. Close the cursor before issuing another
+statement. `Prepare` and `PrepareInsert` keep plans on the server until
+statement or session close. Each execution takes one round trip. Direct
+`Exec` and `QueryInto` send the SQL in one round trip. Prepared handles
+are connection-specific. Each session accepts up to 1,024 open statements
+and 65,535 parameters per call.
+
+The protocol materializes a result before returning the cursor. A frame
+holds up to 16 MiB of payload and a result up to 1,048,576 cells. Use
+bounded pages for larger results. Graph traversal runs on the server, so
+a scalar distance result can refer to a graph much larger than the frame.
+The client and server must use compatible native protocol versions.
+
+Cancellation before dispatch leaves the session usable. In-flight
+cancellation closes the connection. A server may finish an in-flight
+operation before it observes disconnect. After `vibedb.ErrRemoteOutcomeUnknown`,
+reconcile any write or commit before retrying. The client never reconnects
+or retries a command automatically. Cancel the server context to close an
+idle connection and stop the session.
+
 ## Embedded sessions
 
 `vibedb.Open("app.vdb")` opens a file and acquires its writer lease.
@@ -34,6 +123,54 @@ return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error 
 	return err
 })
 ```
+
+## Graph queries
+
+Use `reader := graph.NewDistanceReader(view)` for a local graph. For remote
+shards, use `reader := traversal.DistanceReader()` on a
+`*graph.DistributedTraversal`. Both read one immutable generation. The
+session borrows the reader. Detach it with `db.BindGraph(nil)` or close
+the session before closing the reader and its underlying view or streams.
+
+```go
+if err := db.BindGraph(reader); err != nil {
+    return err
+}
+var rows vibedb.Cursor
+if err := db.QueryInto(ctx, "SELECT graph_distance(?, ?)", []any{0, 7}, &rows); err != nil {
+    return err
+}
+if rows.Next() && !rows.Cell(0).IsNull() {
+    hops, _ := rows.Cell(0).Int64()
+    fmt.Println(hops)
+}
+return rows.Close()
+```
+
+| Expression | Result |
+| --- | --- |
+| `graph_node_count()` | Number of nodes in the generation |
+| `graph_distance(src, dst)` | Minimum outgoing hops, zero for an existing node to itself, NULL if absent or unreachable |
+| `graph_reachable(src, dst)` | True when a directed path exists, false for absent nodes |
+
+IDs are zero-based unsigned 32-bit ordinals. NULL inputs produce NULL.
+Each call searches independently. Embedded queries can use columns as
+arguments, for example `SELECT graph_distance(src, dst) FROM routes`.
+
+The local reader walks adjacency directly. The distributed reader fetches
+pages from the owning shards. To put the queue and visited bitmap on disk,
+call `reader.UseFile(dir)` before the first traversal. Choose a disk-backed
+directory with four bytes per node plus one bit per node rounded to 64 bits.
+Leave additional RAM for page buffers and the OS page cache. A reader
+serializes searches sharing its workspace. Use separate readers for parallelism.
+
+For a checked-out Go SQL connection use `driver.BindGraph(conn, reader)`.
+For PostgreSQL clients, configure `pgwire.Options.GraphForSession` on an
+embedded server or `gateway.PostgreSQLBackend.GraphForSession` on the
+cluster gateway. Return nil for identities without graph access. The gateway
+supports standalone graph SELECTs. It does not distribute graph expressions
+inside scans of replicated SQL tables. SQL writes do not update a bound
+graph, and graph snapshots have their own lifetime outside SQL transactions.
 
 ## In-memory limits
 
@@ -121,7 +258,7 @@ func run() (err error) {
 
 ```sql
 CREATE TABLE users (id STRING PRIMARY KEY, name STRING, visits INTEGER);
-INSERT INTO users VALUES ('{"id":"u1","name":"Ada","visits":1}');
+INSERT INTO users (id, name, visits) VALUES ('u1', 'Ada', 1);
 
 INSERT INTO users (id, name, visits) VALUES ('u1', 'Ada Lovelace', 1)
 ON CONFLICT DO UPDATE SET visits = users.visits + EXCLUDED.visits, name = EXCLUDED.name;
@@ -213,7 +350,7 @@ start with the [search examples](search.md).
 ## Distributed RF3 differences
 
 The embedded driver holds a single-process catalog lock and uses synchronous
-durability. For multiple processes, use the [cluster endpoint](pgwire.md).
+durability. For multiple processes, use [native remote sessions](#native-remote-sessions) or the [PostgreSQL endpoint](pgwire.md).
 Check [statement restrictions](../reference/sql.md#update-delete-and-merge)
 and [write recovery](../design/exactly-once-writes.md) before porting a
 transaction. Test your migrations with the [workload checks](../compatibility/sql-workload.md).

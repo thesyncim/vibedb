@@ -188,6 +188,11 @@ func shareTinBase(parent *tinSnapshotBuild) (*tinBaseFile, bool) {
 	return parent.base, parent.base.acquire()
 }
 
+type tinReadScratch struct {
+	pin    tinSnapshotPin
+	handle TinBuild
+}
+
 // tinSnapshotPin is a snapshot's hold on the one build it exposes: the
 // snapshot owns one reference for its lifetime, and every TinBuild call
 // holds another while it reads, so Snapshot.Close never closes a file under a
@@ -231,7 +236,13 @@ func (c *Table) tinPin(snap *Snapshot) (*tinSnapshotPin, error) {
 		c.tinMu.Unlock()
 		return nil, err
 	}
-	p := &tinSnapshotPin{build: build}
+	var p *tinSnapshotPin
+	if x := snap.exclusiveTin; x != nil {
+		p = &x.pin
+	} else {
+		p = new(tinSnapshotPin)
+	}
+	p.build = build
 	p.refs.init()
 	snap.tinPin.Store(p)
 	c.tinMu.Unlock()

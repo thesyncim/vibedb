@@ -62,6 +62,7 @@ type BatchCustomFunc interface {
 // extEvalState owns reusable per-statement scratch storage for ext/ and WASM
 // function evaluation so warm executions achieve 0 B/op, 0 allocs/op.
 type extEvalState struct {
+	graph            *GraphBinding
 	extensions       *ext.Manager
 	customFuncs      CustomFuncProvider
 	args             [8]ext.Arg

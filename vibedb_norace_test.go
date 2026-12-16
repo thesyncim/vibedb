@@ -101,3 +101,32 @@ func TestEmbeddedRecompileZeroAlloc(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedGraphZeroAlloc(t *testing.T) {
+	for _, mode := range []string{"memory", "file", "remote"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := graphSession(t, mode)
+			var c vibedb.Cursor
+			ctx := t.Context()
+			args := []any{0, 7}
+			run := func() {
+				if err := s.QueryInto(ctx, "SELECT graph_distance(?, ?)", args, &c); err != nil {
+					t.Fatal(err)
+				}
+				if !c.Next() {
+					t.Fatal("missing row")
+				}
+				if got, ok := c.Cell(0).Int64(); !ok || got != 4 {
+					t.Fatal(got, ok)
+				}
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run()
+			if got := testing.AllocsPerRun(1000, run); got != 0 {
+				t.Fatalf("warm graph distance allocated %g objects", got)
+			}
+		})
+	}
+}

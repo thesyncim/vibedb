@@ -412,7 +412,7 @@ func TestDirectPipeline16DeepConcurrentParameterizedWrites(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			base := atomicTestBackend{embeddedBackend{testDatabase(t, "items", nil)}}
+			base := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", nil)}}
 			probe := newPipelineProbeBackend(base, "INSERT", directPipelineDepth, 0)
 			srv, err := NewServerWithBackend(probe, Options{Auth: Trust(), Database: "pipe16"})
 			if err != nil {
@@ -532,7 +532,7 @@ func TestDirectPipelineDuplicateKeySerializesStrictlyInOrder(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			base := atomicTestBackend{embeddedBackend{testDatabase(t, "items", nil)}}
+			base := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", nil)}}
 			probe := newPipelineProbeBackend(base, "UPDATE", 0, 40*time.Millisecond)
 			srv, err := NewServerWithBackend(probe, Options{Auth: Trust(), Database: "pipedup"})
 			if err != nil {
@@ -1179,7 +1179,7 @@ func BenchmarkDirectPipeline16DeepWrites(b *testing.B) {
 		{name: "latency_500us_binary_id", delay: 500 * time.Microsecond, binaryID: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			base := atomicTestBackend{embeddedBackend{testDatabase(b, "items", nil)}}
+			base := atomicTestBackend{embeddedBackend{database: testDatabase(b, "items", nil)}}
 			backend := &benchPipelineLatencyBackend{Backend: base, delay: tc.delay}
 			srv, err := NewServerWithBackend(backend, Options{Auth: Trust(), Database: "benchpipe"})
 			if err != nil {

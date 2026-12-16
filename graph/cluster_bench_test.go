@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Each vertex connects to its next 512 neighbors. Even targets have
@@ -175,6 +177,55 @@ func BenchmarkGraphCluster(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.Run("SQLDistance", func(b *testing.B) {
+		reader := d.DistanceReader()
+		reader.BulkPages = true
+		reader.ScanPages = os.Getenv("GRAPH_PAGE_MODE") == "scan"
+		if err := reader.UseFile(b.TempDir()); err != nil {
+			b.Fatal(err)
+		}
+		defer reader.Close()
+		db := driver.NewMemorySession()
+		defer db.Close()
+		if err := db.BindGraph(reader); err != nil {
+			b.Fatal(err)
+		}
+		var rows driver.Cursor
+		args := []any{0, 0}
+		read := func(want int64) {
+			if err := db.QueryInto(b.Context(), "SELECT graph_distance(?, ?)", args, &rows); err != nil {
+				b.Fatal(err)
+			}
+			if !rows.Next() {
+				b.Fatal("no graph result")
+			}
+			if v, ok := rows.Cell(0).Int64(); !ok || v != want {
+				b.Fatal(v, want)
+			}
+			if err := rows.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for _, route := range routes {
+			args[0], args[1] = int(route.Range.Start), int(route.Range.Start+clusterReach+1)
+			read(2)
+		}
+		reader.pages.ReservePages()
+		args[0], args[1] = 0, int(n-1)
+		clear(calls[:])
+		received = 0
+		b.ReportAllocs()
+		for b.Loop() {
+			read(int64(n / clusterReach))
+		}
+		for i, c := range calls {
+			if c == 0 {
+				b.Fatalf("shard %d unused", i)
+			}
+		}
+		b.ReportMetric(float64(received)/float64(b.N), "response-bytes/op")
+		clusterMemory(b)
+	})
 	w := fileWork(b, uint32(n))
 	w.Analysis.BulkPages = true
 	w.Analysis.ScanPages = os.Getenv("GRAPH_PAGE_MODE") == "scan"

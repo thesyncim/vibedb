@@ -10,7 +10,7 @@ backups. Test an upgrade on a copy before opening the original.
 
 | If you depend on… | Check before adopting a build |
 | --- | --- |
-| [Native Go](api/native.md) | Reopen a copy, read representative keys and test conflict retries under your chosen durability profile. |
+| [Go sessions](api/sql.md#one-api-for-three-deployments) | Run the same prepared workload against each intended deployment and verify transaction support. |
 | [Embedded SQL](api/sql.md) | Run migrations and queries through the driver. Parser acceptance alone tells you little about execution. |
 | [PostgreSQL clients](api/pgwire.md) | Exercise parameter binding, result types, catalog discovery and transaction handling with your driver version. |
 | [Corpus and graph](api/corpus.md) | Test publication while readers still hold the previous generation. |

@@ -138,7 +138,7 @@ func (s countingPrepareSession) AutocommitWrites() bool {
 
 func TestDirectPooledSessionPreparedCacheReuseAndDDLInvalidation(t *testing.T) {
 	var prepares atomic.Int64
-	base := atomicTestBackend{embeddedBackend{testDatabase(t, "items", nil)}}
+	base := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", nil)}}
 	backend := countingPrepareBackend{Backend: base, prepares: &prepares}
 	srv, err := NewServerWithBackend(backend, Options{Auth: Trust(), Database: "cachepipe"})
 	if err != nil {
@@ -266,7 +266,7 @@ func TestStagedDataRowSuspendedPortalRejectsOversizedRow(t *testing.T) {
 
 func TestDirectPooledSessionDiscardAllClearsCache(t *testing.T) {
 	var prepares atomic.Int64
-	base := atomicTestBackend{embeddedBackend{testDatabase(t, "items", []string{`{"_pgwire_key":"seed","id":0}`})}}
+	base := atomicTestBackend{embeddedBackend{database: testDatabase(t, "items", []string{`{"_pgwire_key":"seed","id":0}`})}}
 	backend := countingPrepareBackend{Backend: base, prepares: &prepares}
 	srv, err := NewServerWithBackend(backend, Options{Auth: Trust(), Database: "discardpipe"})
 	if err != nil {
@@ -318,7 +318,7 @@ func TestDirectPooledSessionDiscardAllClearsCache(t *testing.T) {
 
 func TestDirectPooledSessionFIFOEvictionBoundsOrder(t *testing.T) {
 	db := testDatabase(t, "items", nil)
-	sess, err := embeddedBackend{db}.NewSession(context.Background(), SessionIdentity{User: "tester"})
+	sess, err := embeddedBackend{database: db}.NewSession(context.Background(), SessionIdentity{User: "tester"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestDirectPooledSessionFIFOEvictionBoundsOrder(t *testing.T) {
 
 func BenchmarkDirectPooledSessionPreparedCacheHit(b *testing.B) {
 	db := testDatabase(b, "items", nil)
-	sess, err := embeddedBackend{db}.NewSession(context.Background(), SessionIdentity{User: "tester"})
+	sess, err := embeddedBackend{database: db}.NewSession(context.Background(), SessionIdentity{User: "tester"})
 	if err != nil {
 		b.Fatal(err)
 	}

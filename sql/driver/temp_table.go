@@ -21,6 +21,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const tempRowIDField = "__vibedb_temp_rowid"
@@ -57,6 +58,7 @@ type tempTable struct {
 	onCommit        sqlast.TempTableOnCommit
 	docs            map[string][]byte
 	order           []string
+	rowTail         []byte // unused bytes only. Clones never inherit this writable tail.
 }
 
 func (t *tempTable) clone() *tempTable {
@@ -103,6 +105,24 @@ func (t *tempTable) documentKey(document []byte, maxKeyBytes int) (string, error
 	return tableDocumentKey(t.asTableWrapper(), document, maxKeyBytes)
 }
 
+// ownRow freezes the key and value together. Never recycle published bytes:
+// readers and transaction snapshots can outlive a delete or rollback.
+func (t *tempTable) ownRow(key string, doc []byte) (string, []byte) {
+	n := len(key) + len(doc)
+	buf := t.rowTail
+	if n > 2048 {
+		buf = make([]byte, n)
+	} else {
+		if len(buf) < n {
+			buf = make([]byte, 4096)
+		}
+		t.rowTail = buf[n:]
+	}
+	copy(buf, key)
+	copy(buf[len(key):], doc)
+	return byteview.String(buf[:len(key)]), buf[len(key):n:n]
+}
+
 func (t *tempTable) appendDoc(key string, doc []byte) {
 	if _, exists := t.docs[key]; !exists {
 		t.order = append(t.order, key)
@@ -134,6 +154,7 @@ func (t *tempTable) liveOrder() []string {
 }
 
 func (t *tempTable) truncateRows() {
+	t.rowTail = nil
 	clear(t.docs)
 	clear(t.order)
 	t.order = t.order[:0]
@@ -2629,8 +2650,8 @@ func (c *conn) execInsertTemp(
 	}
 	var returningDocs [][]byte
 	batchSeen := make(map[string]struct{}, len(candidateDocs))
-	probeConflict := len(candidateDocs) == 1 && tree.OnConflictDoNothing && !staged.syntheticPK && len(staged.primaries) <= 1
-	if probeConflict {
+	borrowInsertKey := staged == tbl && conflictUpdate == nil && len(staged.primaries) <= 1
+	if borrowInsertKey {
 		defer c.resetInsertKeyRaw()
 	}
 	affected := int64(0)
@@ -2650,17 +2671,14 @@ func (c *conn) execInsertTemp(
 			return nil, err
 		}
 		var key string
-		if probeConflict {
+		if borrowInsertKey {
 			// The lookup borrows the key buffer. Only a new row needs an owned key.
 			var lookup string
 			c.insertKeyRaw, lookup, err = appendDocumentKey(c.insertKeyRaw[:0], doc, staged.meta.PrimaryKey, staged.primary, limits.MaxKeyBytes)
 			if err != nil {
 				return nil, err
 			}
-			if _, exists := staged.docs[lookup]; exists {
-				continue
-			}
-			key = strings.Clone(lookup)
+			key = lookup
 		} else {
 			key, err = staged.documentKey(doc, limits.MaxKeyBytes)
 		}
@@ -2732,7 +2750,12 @@ func (c *conn) execInsertTemp(
 		}
 
 		// Secondary UNIQUE index check on ON CONFLICT DO NOTHING vs error.
-		docCopy := append([]byte(nil), doc...)
+		var docCopy []byte
+		if borrowInsertKey {
+			key, docCopy = staged.ownRow(key, doc)
+		} else {
+			docCopy = append([]byte(nil), doc...)
+		}
 		staged.appendDoc(key, docCopy)
 		if len(staged.meta.Indexes) > 0 {
 			if uqErr := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); uqErr != nil {

@@ -14,19 +14,18 @@ flowchart TB
     App --> Pool[database/sql adapter] --> Driver
     Client[PostgreSQL client] --> Frontend[pgwire frontend]
     Driver --> Query[Query engine]
-    App --> Native[Keyed documents] --> Query
+    Root --> Coordinator
     Frontend --> Coordinator[SQL coordinator]
     Coordinator --> Query
-    Native --> Storage[File storage]
-    Query --> Storage
+    Query --> Storage[File storage]
     Query --> Heap[In-memory tables]
     Storage --> Files[Pages & recovery journals]
 ```
 
 - The root Go package exposes sessions, statements, transactions and typed
   cursors. The SQL driver manages schemas, isolation levels and savepoints.
-- The optional `documents` package provides keyed JSON reads and writes,
-  exact and `tin` indexes, and serializable transactions.
+- Native gateway sessions use the same prepared statements and cursors.
+  The gateway handles authorization, routing and distributed transactions.
 - **Query engine (`query`):** Compiles immutable plans, late-binds persistent
   exact and `tin` indexes, enforces bounded workspaces, and rechecks every
   index candidate against the document.
@@ -111,7 +110,7 @@ readers finish using the previous version.
 
 ## Source map
 
-- Keyed documents & transactions: [vibedb.go](../documents/vibedb.go), [vibedb_txn.go](../documents/vibedb_txn.go)
+- Go sessions and transactions are implemented in [the driver](../sql/driver/runtime.go) and [the gateway](../gateway/sql_session.go).
 - Query & planner: [query/](../query/), [planner/](../planner/), [query execution](design/query-execution.md)
 - Physical node & gateway: [cmd/vibedb-shard/serve_node.go](../cmd/vibedb-shard/serve_node.go), [internal/gatewayruntime/](../internal/gatewayruntime/)
 - Consensus & storage: [internal/raftmember/](../internal/raftmember/), [internal/multiraft/](../internal/multiraft/), [internal/raftstore/](../internal/raftstore/), [store/durable/](../store/durable/)

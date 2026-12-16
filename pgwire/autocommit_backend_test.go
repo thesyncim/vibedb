@@ -18,7 +18,7 @@ func (b atomicTestBackend) NewSession(ctx context.Context, id SessionIdentity) (
 }
 
 func TestAutocommitBackendWriteProtocolBoundaries(t *testing.T) {
-	b := atomicTestBackend{embeddedBackend{testDatabase(t, "users", nil)}}
+	b := atomicTestBackend{embeddedBackend{database: testDatabase(t, "users", nil)}}
 	s, err := NewServerWithBackend(b, Options{Auth: Trust()})
 	if err != nil {
 		t.Fatal(err)

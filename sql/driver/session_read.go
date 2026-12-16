@@ -101,7 +101,7 @@ func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, erro
 	// virtual catalogs and expanded views follow ordinary cursor ownership.
 	if (c.memory != nil || p.LayoutCurrent()) && st.query != nil && st.tree.Kind == sqlast.KindSelect &&
 		!st.explain && !st.virtualCatalog && st.views == nil && !st.query.RequiresCatalog() &&
-		serializableDirectRelationSelect(st.tree.Select, st.query.Table()) {
+		(serializableDirectRelationSelect(st.tree.Select, st.query.Table()) || reusableScalarRead(st)) {
 		if n, ok := reuse.parser.SessionReadRetainedBytes(); ok && n <= 64<<10 {
 			if s.prepared == nil {
 				s.prepared = make(map[*Prepared]struct{})
@@ -111,6 +111,14 @@ func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, erro
 		}
 	}
 	return p, nil
+}
+
+// Keep small projections without FROM under the same one-plan limit.
+// Function values, graph bindings and arguments are evaluated on every call.
+func reusableScalarRead(st *stmt) bool {
+	sel := st.tree.Select
+	return sel != nil && len(sel.From) == 0 && sel.With == nil && sel.Set == nil &&
+		len(sel.Columns) <= 8 && len(st.dependencies) == 0 && sourceIndependentStatement(st.query)
 }
 
 // plainTableRead has no other relation or computed output to discover.

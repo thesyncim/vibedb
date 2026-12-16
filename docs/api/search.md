@@ -37,8 +37,7 @@ LIMIT 10;
 
 | Interface | Declare | Search |
 | --- | --- | --- |
-| Keyed documents | `Table.CreateTinIndex(name, path)` | `Table.TinSearch(path, tinql, topK)` |
-| Typed query | Declare via native API | `query.Match(path, tinql)` |
+| Typed query | Use a storage index | `query.Match(path, tinql)` |
 | SQL / pgwire | `CREATE INDEX name ON tbl(path) USING tin` | `path ==> 'tinql'` and `SCORE()` |
 
 On disk, postings are maintained incrementally across generations and persisted in a
@@ -48,50 +47,21 @@ into memory (see [layered builds](#layered-builds)).
 
 ## Search from Go
 
-For the [documents package](native.md), use `TinSearch` for ranked matches or
-`query.Match` to combine a text predicate with other conditions.
+Use the same query for a typed Go session. This example reads the top ten
+IDs from the indexed table above.
 
 ```go
-articles := db.Table("articles")
-for key, doc := range map[string]string{
-	"a1": `{"title":"Vintage watches","body":"Collecting vintage watches at auction"}`,
-	"a2": `{"title":"Café guide","body":"The best CAFÉS for watching the harbour"}`,
-} {
-	if _, err := articles.Put(key, []byte(doc)); err != nil {
-		return err
-	}
+var rows vibedb.Cursor
+const q = "SELECT id FROM docs WHERE body ==> ? ORDER BY SCORE() DESC LIMIT 10"
+if err := db.QueryInto(ctx, q, []any{"vintage"}, &rows); err != nil {
+    return err
 }
-if err := articles.CreateTinIndex("articles_body", "/body"); err != nil {
-	return err
+for rows.Next() {
+    id, _ := rows.Cell(0).Text()
+    fmt.Println(id)
 }
-hits, err := articles.TinSearch("/body", `vintage AND watch*`, 10)
-if err != nil {
-	return err
-}
-fmt.Println(hits)
-
-q := query.Select(query.Path("title")).
-	Where(query.Match("body", "cafes")).
-	OrderBy("title", query.Asc)
-res, err := articles.Run(q)
-if err != nil {
-	return err
-}
-defer res.Release()
+return rows.Close()
 ```
-
-The prefix search finds `a1`. The title query matches `a2` because the
-default analyzer folds case and accents.
-
-- `CreateTinIndex(name, path)` takes one RFC 6901 JSON Pointer and materializes
-  a lazy table (`store.ErrIndexExists` on duplicate; `UNIQUE` unsupported).
-  On `Memory`, postings build immediately; on `Durable`/`Buffered`, the
-  declaration publishes and postings build on first search (may split wide
-  primary leaves to 256-slot geometry).
-- `TinSearch(path, tinql, topK)` requires the exact declared path spelling
-  (`/body`), returns at most `topK` hits by descending BM25 score (`topK <= 0`
-  returns empty; missing index returns `store.ErrIndexNotFound`). Tie order
-  depends on profile (lexical key on disk, slot order on `Memory`).
 
 ## Text analysis and TINQL
 
@@ -232,7 +202,7 @@ use a [corpus snapshot](corpus.md).
 ## Limitations
 
 - **Write amplification and metadata copies:** A reopened durable table
-  serves every operator from disk-backed postings for `TinSearch` and SQL
+  serves every operator from disk-backed postings for SQL
   `==>`/`SCORE()`, before and after writes; a corrupt block fails the query
   closed. Each durable save rewrites the whole sidecar (a streaming merge of
   base minus dead plus delta, not a delta file), compaction rewrites the whole
@@ -299,4 +269,4 @@ use a [corpus snapshot](corpus.md).
 - Layered view and streaming merge: [internal/tin/layered.go](../../internal/tin/layered.go), [layered_write.go](../../internal/tin/layered_write.go), [tombstones.go](../../internal/tin/tombstones.go)
 - Vector, sparse, ColBERT, hybrid, PG FTS, trigram & range: [internal/hnsw/index.go](../../internal/hnsw/index.go), [internal/hnsw/distributed.go](../../internal/hnsw/distributed.go), [internal/sparsevec/wand.go](../../internal/sparsevec/wand.go), [internal/colbert/index.go](../../internal/colbert/index.go), [internal/hybrid/engine.go](../../internal/hybrid/engine.go), [internal/pgfts/config.go](../../internal/pgfts/config.go), [internal/trgm/index.go](../../internal/trgm/index.go), [internal/rangeidx/partitioned_index.go](../../internal/rangeidx/partitioned_index.go)
 - Query binding & scoring: [query/match.go](../../query/match.go), [query/tin_topk.go](../../query/tin_topk.go), [query/score.go](../../query/score.go)
-- Tests: [internal/tin/parse_parity_test.go](../../internal/tin/parse_parity_test.go), [sql/driver/tin_fulltext_test.go](../../sql/driver/tin_fulltext_test.go), [vibedb_tin_test.go](../../documents/vibedb_tin_test.go)
+- Tests: [internal/tin/parse_parity_test.go](../../internal/tin/parse_parity_test.go), [sql/driver/tin_fulltext_test.go](../../sql/driver/tin_fulltext_test.go)
