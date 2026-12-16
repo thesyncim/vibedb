@@ -1,0 +1,65 @@
+package driver
+
+import (
+	"context"
+	"errors"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+)
+
+// StatementBackend supplies an already authorized cluster statement. QuerySnapshot
+// lends one materialized result until ReleaseRows. Implementations retain
+// ownership of the session and must reject a second concurrent result.
+type StatementBackend interface {
+	Kind() sqlast.Kind
+	ReturnsRows() bool
+	NumParams() int
+	ParamKind(int) ParamKind
+	ParamType(int) ParamType
+	ParamTypePosition(int) int
+	ParamTypeTargetDefault(int) bool
+	ParamPosition(int) int
+	Columns() []string
+	AppendSchema([]query.OutputColumn) []query.OutputColumn
+	Exec(context.Context, []any) (Result, error)
+	QuerySnapshot(context.Context, []any) (query.Cursor, error)
+	ReleaseRows() error
+	Close() error
+}
+
+type backendPlan struct {
+	handle Prepared
+	StatementBackend
+	result rows
+	active *Cursor
+}
+
+// NewBackendPrepared adapts a cluster plan once, at preparation time. The
+// underlying cursor is borrowed by value so Next and Cell keep their local path.
+func NewBackendPrepared(plan StatementBackend) *Prepared {
+	b := &backendPlan{StatementBackend: plan}
+	b.handle.backend = b
+	return &b.handle
+}
+
+func (p *Prepared) queryBackend(ctx context.Context, args []any, dst *Cursor) error {
+	if dst == nil {
+		return errors.New("vibedb: QueryInto requires a non-nil cursor destination")
+	}
+	b := p.backend
+	if b.active != nil || (!dst.closed && dst.rows != nil) {
+		return ErrCursorOpen
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	cur, err := b.QuerySnapshot(ctx, args)
+	if err != nil {
+		return err
+	}
+	b.result.cursor = cur
+	*dst = Cursor{rows: &b.result, prepared: p}
+	b.active = dst
+	return nil
+}

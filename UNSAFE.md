@@ -34,7 +34,7 @@ modules, dependencies, Cgo, and the Git directory. It is an import inventory,
 not a proof that all transitive code is memory-safe.
 
 <!-- unsafe-file-list:start -->
-The root module contains 102 non-test Go files that import `unsafe`:
+The root module contains 103 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -44,6 +44,7 @@ gateway/pgwire_write.go
 gateway/replicated_request_ledger_stream_reader.go
 gateway/replicated_table.go
 graph/analysis.go
+graph/distance.go
 graph/shard_file.go
 graph/targets_arm64.go
 graph/traversal_stream.go

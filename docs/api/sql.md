@@ -2,6 +2,36 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
+## One API for three deployments
+
+Use `vibedb.DB` for application code that accepts a memory session, a local
+file session or a native cluster session. All three expose `PrepareInsert`,
+`Prepare`, `Exec`, `QueryInto`, `Query`, transactions, savepoints and table
+metadata. Use `vibedb.WithTx` with a callback taking the same session type.
+
+```go
+func writeScore(ctx context.Context, db vibedb.DB, id, score int64) error {
+    return vibedb.WithTx(ctx, db, vibedb.TxOptions{}, func(tx vibedb.DB) error {
+        _, err := tx.Exec(ctx, "INSERT INTO scores (id, score) VALUES (?, ?)", id, score)
+        return err
+    })
+}
+```
+
+Open an embedded session with `vibedb.OpenMemory()` or `vibedb.Open(path)`.
+Inside a trusted coordinator, use `backend.OpenSession(ctx, identity)` on a
+configured `*gateway.PostgreSQLBackend`. Authenticate the caller before
+supplying a `pgwire.SessionIdentity`. The backend still authorizes each
+session. Its executor handles replicated reads. Writes need a configured
+write path, and explicit multi-shard writes need the distributed transaction
+coordinator. Remote applications can use [PostgreSQL](pgwire.md).
+
+The native gateway passes the materialized cursor by value without
+serializing or copying rows. Each session allows one open result.
+Use `QueryInto` with reusable arguments and a reusable cursor. Preparation,
+storage, transport and result materialization have their own costs.
+[Benchmark the shared API](../benchmarks/README.md#sql-graph-distance-and-typed-inserts).
+
 ## Embedded sessions
 
 `vibedb.Open("app.vdb")` opens a file and acquires its writer lease.

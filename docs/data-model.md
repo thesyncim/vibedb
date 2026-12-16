@@ -40,5 +40,4 @@ use decimal value, so `1`, `1.0` and `1e0` compare equal.
   searches, build a [tin index](api/search.md#search-from-sql) on a string.
 - Use [graph traversal](api/corpus.md) to follow relationships in a corpus snapshot.
 
-If your application supplies its own keys and replaces entire JSON values,
-see [keyed documents](api/native.md) and their [encoding and limits](document-model.md).
+See [storage encoding and limits](document-model.md) for lower-level keys and values.

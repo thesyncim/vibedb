@@ -89,16 +89,12 @@ responses a gateway buffers before they become coordinator sources; SQL write ex
 snapshot-transfer buffers. The embedded library has no plan. The kernel OOM
 killer and `EMFILE` remain the hard ceilings.
 
-## Facade, transactions, and full-text search
+## Storage and full-text search
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
 | Table name / key / document | 120 B / 256 B / 4 MiB | hard / default / default |
 | Heap chunk size | 64 docs | hard |
-| Single-table Tx batch | 64 docs / 16,793,600 B | default |
-| Multi-table Tx | 16 tables / 256 docs / 67,174,400 B | default |
-| Exact serializable read tracking | 4,096 keys & 1 MiB (then coarse); 128 tables | threshold / hard |
-| Conflict history per table | 4,096 written keys | hard |
 | Exact scalar / composite index width | 8 paths (`store.MaxIndexColumns`, `PageCatalogMaxIndexColumns`) | hard |
 | Tin full-text indexes | 1 path/index; 64 declarations/table; 4 cached generations; parallel ≥32,768 docs (≤8 segments) | hard / threshold |
 
@@ -173,5 +169,5 @@ killer and `EMFILE` remain the hard ceilings.
 
 ## Source map
 
-- [vibedb.go](../../documents/vibedb.go) · [query/](../../query/) · [sql/parser.go](../../sql/parser.go) · [pgwire/proto.go](../../pgwire/proto.go)
+- [vibedb.go](../../vibedb.go) · [query/](../../query/) · [sql/parser.go](../../sql/parser.go) · [pgwire/proto.go](../../pgwire/proto.go)
 - [gateway/profile.go](../../gateway/profile.go) · [shardservice/replicated_server.go](../../shardservice/replicated_server.go) · [store/durable/store_file_options.go](../../store/durable/store_file_options.go) · [internal/raftstore/types.go](../../internal/raftstore/types.go)

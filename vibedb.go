@@ -1,5 +1,5 @@
-// Package vibedb opens single-consumer embedded SQL sessions.
-// Use sql/driver.OpenPool for database/sql and documents for keyed JSON values.
+// Package vibedb provides typed SQL for embedded and cluster sessions.
+// Use sql/driver.OpenPool for database/sql.
 package vibedb
 
 import (
@@ -9,6 +9,27 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
+// DB is the common application API implemented by an embedded Session and
+// gateway.SQLSession. Use concrete sessions directly when switching is unnecessary.
+type DB interface {
+	Exec(context.Context, string, ...any) (Result, error)
+	Query(context.Context, string, ...any) (*Cursor, error)
+	QueryInto(context.Context, string, []any, *Cursor) error
+	Prepare(context.Context, string) (*Prepared, error)
+	PrepareInsert(context.Context, string, ...string) (*Prepared, error)
+	Begin(context.Context, TxOptions) error
+	Commit(context.Context) error
+	Rollback(context.Context) error
+	Savepoint(context.Context, string) error
+	ReleaseSavepoint(context.Context, string) error
+	RollbackTo(context.Context, string) error
+	State() SessionState
+	Tables(context.Context) ([]TableInfo, error)
+	Close() error
+}
+
+var _ DB = (*Session)(nil)
+
 // Session executes one operation at a time. Reuse prepared statements and
 // a Cursor for repeated reads. These are the driver's types, without wrappers.
 type Session = driver.Session
@@ -16,6 +37,8 @@ type Cursor = driver.Cursor
 type TxOptions = driver.TxOptions
 type Prepared = driver.Prepared
 
+type SessionState = driver.SessionState
+type TableInfo = driver.TableInfo
 type Result = driver.Result
 type IsolationLevel = driver.IsolationLevel
 
@@ -61,8 +84,8 @@ func OpenContext(ctx context.Context, path string) (*Session, error) {
 
 // WithTx commits on success and rolls back on error, cancellation or panic.
 // The callback owns neither the transaction boundary nor the session.
-func WithTx(ctx context.Context, s *Session, opts TxOptions, fn func(*Session) error) (err error) {
-	if ctx == nil || s == nil || fn == nil {
+func WithTx[S DB](ctx context.Context, s S, opts TxOptions, fn func(S) error) (err error) {
+	if ctx == nil || any(s) == nil || fn == nil {
 		return errors.New("vibedb: WithTx requires a context, session and callback")
 	}
 	if err = s.Begin(ctx, opts); err != nil {

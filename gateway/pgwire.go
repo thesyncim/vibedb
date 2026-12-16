@@ -231,6 +231,11 @@ type postgresSavepoint struct {
 const maxPostgresSavepoints = 64
 
 type postgresSession struct {
+	// Native clients enforce one open cursor, so a scalar execution can
+	// borrow this session's buffers. Wire portals retain separate lifetimes.
+	exclusive           bool
+	scalarExec          *query.Exec
+	scalarGraph         query.GraphBinding
 	graph               query.GraphReader
 	backend             *PostgreSQLBackend
 	authority           serviceauthz.Authority
@@ -828,6 +833,10 @@ func (s *postgresSession) Close() error {
 	s.writeCacheExtra = [15]postgresWriteCache{}
 	s.params = nil
 	s.materialized.Release()
+	if s.scalarExec != nil {
+		s.scalarExec.Release()
+		s.scalarExec = nil
+	}
 	s.materializedArena = nil
 	return nil
 }
@@ -1519,6 +1528,23 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			}
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
+		if s.exclusive && !p.explain {
+			if s.scalarExec == nil {
+				s.scalarExec = new(query.Exec)
+			}
+			exec := s.scalarExec
+			exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}
+			if s.graph != nil {
+				s.scalarGraph = query.GraphBinding{Reader: s.graph, Context: ctx}
+				exec.Options.Graph = &s.scalarGraph
+			}
+			defer func() { exec.Options = query.ExecOptions{}; s.scalarGraph = query.GraphBinding{} }()
+			cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
+			if err != nil {
+				return err
+			}
+			return rows.SetMaterialized(cursor, nil)
+		}
 		started := time.Now()
 		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession()}}
 		cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
@@ -1757,6 +1783,10 @@ func (s *postgresSession) encodeQueryParams(args []any) ([]shardservice.Param, e
 			params[i] = shardservice.StringParam(v)
 		case []byte:
 			params[i] = shardservice.StringBytesParam(v)
+		case int:
+			start := len(s.paramTextBuf)
+			s.paramTextBuf = strconv.AppendInt(s.paramTextBuf, int64(v), 10)
+			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
 		case int64:
 			start := len(s.paramTextBuf)
 			s.paramTextBuf = strconv.AppendInt(s.paramTextBuf, v, 10)

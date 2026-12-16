@@ -67,6 +67,38 @@ lookup runs with **zero heap allocations after warmup** in both memory and
 file sessions. Opening a database, compiling new SQL and inserting rows can
 allocate. [Measure the Go APIs](docs/benchmarks/README.md#embedded-sql-allocations).
 
+## Prepare frequent queries
+
+`QueryInto` can reuse the last eligible statement. If you alternate between
+several queries, prepare each once per session and bind values on each call.
+Close the cursor before the next query. Close the statements when you finish
+with the session.
+
+```go
+lookup, err := db.Prepare(ctx, "SELECT score FROM scores WHERE id = ?")
+if err != nil {
+    return err
+}
+defer lookup.Close()
+
+var rows vibedb.Cursor
+args := make([]any, 1)
+for _, id := range ids {
+    args[0] = id
+    if err := lookup.QueryInto(ctx, args, &rows); err != nil {
+        return err
+    }
+    if rows.Next() {
+        score, _ := rows.Cell(0).Int64()
+        fmt.Println(score)
+    }
+    if err := rows.Close(); err != nil {
+        return err
+    }
+}
+return nil
+```
+
 ## Write rows and query graphs
 
 For repeated inserts, name the columns once and pass Go values in that order.
@@ -93,6 +125,22 @@ SELECT graph_distance(0, 7), graph_reachable(7, 0);
 [JSON columns](docs/data-model.md) are optional. Use them for nested fields
 that vary between rows.
 
+## Switch between memory, disk and a cluster
+
+Pass `vibedb.DB` to code that needs to run in all three modes. Choose the
+session once when the application starts. The prepared statement, cursor
+and transaction code stay the same.
+
+| Where the application runs | Open a session |
+| --- | --- |
+| In memory | `db := vibedb.OpenMemory()` |
+| Local file | `db, err := vibedb.Open("app.vdb")` |
+| Inside an authorized cluster coordinator | `db, err := backend.OpenSession(ctx, identity)` |
+
+The [native gateway session](docs/api/sql.md#one-api-for-three-deployments)
+uses an existing coordinator. A separate process can connect over PostgreSQL.
+Both paths enforce the gateway's routing and transaction policies.
+
 ## Choose a Go API
 
 | Use case | Entry point |
@@ -109,10 +157,10 @@ that vary between rows.
 Use each session from one goroutine at a time. See [the SQL guide](docs/api/sql.md)
 for memory-mode limits, connection pooling and transactions.
 
-Upgrading from the earlier Go API? The root `Open` takes a SQL catalog
-filename. For existing keyed document directories, use the
-[`documents` package](docs/api/native.md). Open a table with `db.Table("users")`
-or `tx.Table("users")`. The directory format is unchanged.
+The keyed JSON API has been removed. SQL catalogs and old keyed directories
+use different layouts. To migrate, export the rows with the revision that
+wrote the directory and load them into a new SQL catalog. Keep the original
+until you verify the keys, counts and values.
 
 VibeDB is in development. Check [compatibility](docs/status.md) before upgrading.
 

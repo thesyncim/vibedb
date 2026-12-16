@@ -13,8 +13,18 @@ func (s *Session) PrepareInsert(ctx context.Context, table string, columns ...st
 	if err := s.ready(ctx); err != nil {
 		return nil, err
 	}
+	text, err := InsertSQL(table, columns...)
+	if err != nil {
+		return nil, err
+	}
+	return s.Prepare(ctx, text)
+}
+
+// InsertSQL builds the shared parameterized row writer for embedded and
+// cluster sessions. Identifiers are quoted separately from values.
+func InsertSQL(table string, columns ...string) (string, error) {
 	if table == "" || len(columns) == 0 {
-		return nil, errors.New("vibedb: insert requires a table and columns")
+		return "", errors.New("vibedb: insert requires a table and columns")
 	}
 	var q strings.Builder
 	q.WriteString("INSERT INTO ")
@@ -22,7 +32,7 @@ func (s *Session) PrepareInsert(ctx context.Context, table string, columns ...st
 	q.WriteByte('(')
 	for i, c := range columns {
 		if c == "" {
-			return nil, errors.New("vibedb: empty insert column")
+			return "", errors.New("vibedb: empty insert column")
 		}
 		if i > 0 {
 			q.WriteByte(',')
@@ -34,5 +44,5 @@ func (s *Session) PrepareInsert(ctx context.Context, table string, columns ...st
 		q.WriteString(",?")
 	}
 	q.WriteByte(')')
-	return s.Prepare(ctx, q.String())
+	return q.String(), nil
 }

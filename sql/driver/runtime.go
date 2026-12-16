@@ -682,6 +682,7 @@ func (t ParamType) String() string {
 
 // Prepared owns one parsed AST and its reusable lowered statement.
 type Prepared struct {
+	backend   *backendPlan
 	session   *Session
 	statement *stmt
 	// layout is the catalog/layout generation the statement was lowered
@@ -753,6 +754,9 @@ func (p *Prepared) LayoutCurrent() bool {
 // Kind reports the parsed statement kind. Call it before Close; sql.Kind has no
 // invalid value, so a closed Prepared cannot represent meaningful metadata.
 func (p *Prepared) Kind() sqlast.Kind {
+	if p != nil && p.backend != nil {
+		return p.backend.Kind()
+	}
 	if p == nil || p.statement == nil || p.statement.tree == nil {
 		return sqlast.KindSelect
 	}
@@ -766,11 +770,17 @@ func (p *Prepared) Kind() sqlast.Kind {
 // It is true for SELECT, EXPLAIN, data-modifying CTE queries, and for a
 // mutation with a RETURNING projection.
 func (p *Prepared) ReturnsRows() bool {
+	if p != nil && p.backend != nil {
+		return p.backend.ReturnsRows()
+	}
 	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE)
 }
 
 // NumParams reports the statement's placeholder count.
 func (p *Prepared) NumParams() int {
+	if p != nil && p.backend != nil {
+		return p.backend.NumParams()
+	}
 	if p == nil || p.statement == nil {
 		return 0
 	}
@@ -781,6 +791,9 @@ func (p *Prepared) NumParams() int {
 //
 // It performs one bounded slice lookup and allocates nothing.
 func (p *Prepared) ParamKind(index int) ParamKind {
+	if p != nil && p.backend != nil {
+		return p.backend.ParamKind(index)
+	}
 	if p == nil || p.statement == nil {
 		return ParamInvalid
 	}
@@ -798,6 +811,9 @@ func (p *Prepared) ParamKind(index int) ParamKind {
 // Unrelated scalar parameters remain unspecified. The lookup is bounded and
 // allocation-free.
 func (p *Prepared) ParamType(index int) ParamType {
+	if p != nil && p.backend != nil {
+		return p.backend.ParamType(index)
+	}
 	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return ParamTypeInvalid
 	}
@@ -815,6 +831,9 @@ func (p *Prepared) ParamType(index int) ParamType {
 // placeholder acquired its analyzed SQL type. It returns -1 when the type was
 // not inferred from a positioned SQL context or the index is out of range.
 func (p *Prepared) ParamTypePosition(index int) int {
+	if p != nil && p.backend != nil {
+		return p.backend.ParamTypePosition(index)
+	}
 	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return -1
 	}
@@ -833,6 +852,9 @@ func (p *Prepared) ParamTypePosition(index int) int {
 // provenance when repeated numbered parameters map to several runtime
 // occurrences; execution does not consult it.
 func (p *Prepared) ParamTypeTargetDefault(index int) bool {
+	if p != nil && p.backend != nil {
+		return p.backend.ParamTypeTargetDefault(index)
+	}
 	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return false
 	}
@@ -848,6 +870,9 @@ func (p *Prepared) ParamTypeTargetDefault(index int) bool {
 // contain multi-byte UTF-8; protocol adapters convert this byte offset to their
 // own character-position convention.
 func (p *Prepared) ParamPosition(index int) int {
+	if p != nil && p.backend != nil {
+		return p.backend.ParamPosition(index)
+	}
 	if p == nil || p.statement == nil || index < 0 || index >= p.statement.NumInput() {
 		return -1
 	}
@@ -864,6 +889,9 @@ func (p *Prepared) ParamPosition(index int) int {
 // Columns returns immutable borrowed output names for a SELECT. It returns nil
 // for statements that do not return rows and after Close.
 func (p *Prepared) Columns() []string {
+	if p != nil && p.backend != nil {
+		return p.backend.Columns()
+	}
 	if p == nil || p.statement == nil {
 		return nil
 	}
@@ -881,6 +909,9 @@ func (p *Prepared) Columns() []string {
 
 // AppendSchema appends the typed SELECT output schema to dst.
 func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	if p != nil && p.backend != nil {
+		return p.backend.AppendSchema(dst)
+	}
 	if p == nil || p.statement == nil {
 		return dst
 	}
@@ -928,6 +959,9 @@ func (p *Prepared) QueryInto(
 	values []any,
 	dst *Cursor,
 ) error {
+	if p != nil && p.backend != nil {
+		return p.queryBackend(ctx, values, dst)
+	}
 	return p.queryInto(ctx, values, nil, nil, dst)
 }
 
@@ -1022,6 +1056,9 @@ func (p *Prepared) queryInto(
 
 // Exec executes DDL or DML and reports its affected-row count.
 func (p *Prepared) Exec(ctx context.Context, values []any) (Result, error) {
+	if p != nil && p.backend != nil {
+		return p.backend.Exec(ctx, values)
+	}
 	if err := p.usable(); err != nil {
 		return Result{}, p.fail(err)
 	}
@@ -1063,6 +1100,17 @@ func (p *Prepared) Exec(ctx context.Context, values []any) (Result, error) {
 func (p *Prepared) Close() error {
 	if p == nil || p.closed {
 		return nil
+	}
+	if b := p.backend; b != nil {
+		p.closed = true
+		var err error
+		if b.active != nil {
+			err = b.active.Close()
+		}
+		p.backend = nil
+		closeErr := b.Close()
+		b.StatementBackend = nil
+		return errors.Join(err, closeErr)
 	}
 	var err error
 	if p.session != nil && p.session.current != nil &&
@@ -1182,7 +1230,12 @@ func (c *Cursor) Close() error {
 	}
 	c.closed = true
 	var err error
-	if c.rows != nil {
+	if c.prepared != nil && c.prepared.backend != nil {
+		b := c.prepared.backend
+		b.active = nil
+		b.result.cursor = query.Cursor{}
+		err = b.ReleaseRows()
+	} else if c.rows != nil {
 		err = c.rows.Close()
 	}
 	if c.session != nil && c.session.current == c {

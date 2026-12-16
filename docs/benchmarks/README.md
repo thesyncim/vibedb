@@ -20,8 +20,9 @@ go test . ./sql/driver -run '^$' -bench '^Benchmark(Memory|EmbeddedRead|Embedded
 `EmbeddedJSON` reads an integer and a nested JSON field in one lookup.
 In `EmbeddedRead`, compare `Prepared` with repeated `QueryInto` calls using
 the same caller-owned cursor. `Query` allocates a new cursor. `AlternatingSQL`
-alternates two statements. `DistinctSQL` cycles through 10,000 different
-numeric predicates. Both include parsing, validation, planning, execution,
+alternates two statements. `AlternatingPrepared` runs the same pair with both
+plans compiled before timing. `DistinctSQL` cycles through 10,000 different
+numeric predicates. `AlternatingSQL` and `DistinctSQL` include parsing, validation, planning, execution,
 typed cell access and close. SQL string generation happens before timing.
 
 `MemorySearch` ranks one term. `MemorySearchChangingTerm` alternates
@@ -68,10 +69,15 @@ optional primary-format comparison job is triggered manually.
 ## SQL graph distance and typed inserts
 
 ```sh
+go test ./gateway -run '^$' -bench '^BenchmarkUnifiedSQLSession$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^BenchmarkPreparedInsert$' -benchmem -benchtime=100x
 VIBEDB_CLUSTER_NODES=20480 GRAPH_MEMORY=128m bash scripts/bench/run-graph-cluster.sh
 ```
+
+The unified benchmark passes a `vibedb.DB` to the same two-hop query in
+memory, on disk, at the gateway and through the gateway to three graph
+shards over in-process pipes. It measures both implicit and explicit reuse.
 
 The embedded graph test compares the native reader with SQL on the same
 four-hop path. The remote case uses two in-process pipes. The insert test

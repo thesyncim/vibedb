@@ -7,19 +7,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/bench/lexsimplex"
-	vibedb "github.com/thesyncim/vibedb/documents"
 )
 
 type sharedBenchEnv struct {
-	once    sync.Once
-	err     error
-	dir     string
-	rowDB   *sql.DB
-	colDB   *sql.DB
-	tinDB   *vibedb.Database
-	tinColl *vibedb.Table
-	stats   *lexsimplex.CorpusStats
+	once  sync.Once
+	err   error
+	dir   string
+	rowDB *sql.DB
+	colDB *sql.DB
+	tinDB *vibedb.Session
+	stats *lexsimplex.CorpusStats
 }
 
 var benchEnv sharedBenchEnv
@@ -95,78 +94,24 @@ func getBenchEnv(b *testing.B) *sharedBenchEnv {
 		}
 		benchEnv.colDB = colDB
 
-		// 3. Native VibeDB facade table with TinIndex for zero-overhead BM25 comparison
-		nativePath := filepath.Join(dir, "lexsimplex_native.vdb")
-		ndb, err := vibedb.Open(nativePath, vibedb.WithDurability(vibedb.Durable))
-		if err != nil {
-			benchEnv.err = fmt.Errorf("open native db: %w", err)
-			return
-		}
-		coll := ndb.Table("articles")
-		if err := coll.CreateTinIndex("body_tin", "/body"); err != nil {
-			_ = ndb.Close()
-			benchEnv.err = fmt.Errorf("create native tin: %w", err)
-			return
-		}
-		// Mirror the exact 4,000 synthetic article rows into the native table.
-		rows, err := rowDB.Query(`SELECT id, body FROM article_versions`)
-		if err != nil {
-			_ = ndb.Close()
-			benchEnv.err = err
-			return
-		}
-		type artPair struct {
-			id   int64
-			body string
-		}
-		var batch []artPair
-		for rows.Next() {
-			var p artPair
-			if sErr := rows.Scan(&p.id, &p.body); sErr == nil {
-				batch = append(batch, p)
-			}
-		}
-		_ = rows.Close()
-		for i := 0; i < len(batch); i += 64 {
-			end := min(i+64, len(batch))
-			if err := ndb.Update(func(tx *vibedb.Tx) error {
-				txColl := tx.Table("articles")
-				for _, p := range batch[i:end] {
-					key := fmt.Sprintf("art_%06d", p.id)
-					doc := fmt.Appendf(nil, `{"id":%d,"body":%q}`, p.id, p.body)
-					if _, pErr := txColl.Put(key, doc); pErr != nil {
-						return pErr
-					}
-				}
-				return nil
-			}); err != nil {
-				_ = ndb.Close()
-				benchEnv.err = fmt.Errorf("populate native tin: %w", err)
-				return
-			}
-		}
-		if err := coll.Flush(); err != nil {
-			_ = ndb.Close()
-			benchEnv.err = err
-			return
-		}
-		// Warm native TIN sidecar & reopen so sealed reader serves zero-scan.
-		if _, err := coll.TinSearch("/body", "contrato promessa sinal", 20); err != nil {
-			_ = ndb.Close()
-			benchEnv.err = err
-			return
-		}
-		if err := ndb.Close(); err != nil {
-			benchEnv.err = err
-			return
-		}
-		ndb, err = vibedb.Open(nativePath, vibedb.WithDurability(vibedb.Durable))
+		// The direct session uses a separate catalog with the same corpus.
+		directPath := filepath.Join(dir, "lexsimplex_direct.vdb")
+		mirror, err := sql.Open("vibedb", directPath)
 		if err != nil {
 			benchEnv.err = err
 			return
 		}
-		benchEnv.tinDB = ndb
-		benchEnv.tinColl = ndb.Table("articles")
+		mirror.SetMaxOpenConns(1)
+		if _, err = lexsimplex.PopulateLexSimplexRowDB(mirror, "", cfg, true); err != nil {
+			mirror.Close()
+			benchEnv.err = err
+			return
+		}
+		if err = mirror.Close(); err != nil {
+			benchEnv.err = err
+			return
+		}
+		benchEnv.tinDB, benchEnv.err = vibedb.Open(directPath)
 	})
 	if benchEnv.err != nil {
 		b.Fatalf("bench env init: %v", benchEnv.err)
@@ -734,16 +679,30 @@ func BenchmarkLexSimplex_ArticleFTS_TIN_SQL_Top20(b *testing.B) {
 
 func BenchmarkLexSimplex_ArticleFTS_TIN_Native_Top20(b *testing.B) {
 	env := getBenchEnv(b)
+	ctx := b.Context()
+	var rows vibedb.Cursor
+	const q = "SELECT id, SCORE() FROM article_versions WHERE body ==> ? ORDER BY SCORE() DESC LIMIT 20"
+	args := []any{"contrato AND promessa AND sinal AND execucao"}
+	run := func() {
+		if err := env.tinDB.QueryInto(ctx, q, args, &rows); err != nil {
+			b.Fatal(err)
+		}
+		hits := 0
+		for rows.Next() {
+			hits++
+		}
+		if err := rows.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if hits == 0 {
+			b.Fatal("expected ranked results")
+		}
+	}
+	run()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		hits, err := env.tinColl.TinSearch("/body", "contrato AND promessa AND sinal AND execucao", 20)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if len(hits) == 0 {
-			b.Fatal("expected native TIN hits")
-		}
+		run()
 	}
 	reportQPS(b)
 }

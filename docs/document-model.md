@@ -1,11 +1,10 @@
-# Keyed documents
+# Storage keys and JSON encoding
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-SQL applications work with [tables and rows](api/sql.md). In the [documents package](api/native.md), a record has a table name, a key and a JSON value. For example,
-``users.Put("u1", []byte(`{"name":"Ada"}`))`` stores the value under `u1`.
-The key is separate from the JSON. Writing to `u1` again replaces the whole
-document, including any fields omitted from the new value.
+SQL applications write [typed rows](api/sql.md). At the storage layer,
+the table key and canonical JSON bytes are separate. A SQL primary key
+determines the storage key. JSON columns can contain nested values.
 
 ## Logical shape and bounds
 
@@ -54,12 +53,9 @@ their schema from declared columns.
 
 ## Generations and reads
 
-Every mutation publishes a new immutable generation; existing readers keep
-their pinned view. `Get`/`Append` return caller-owned bytes; `Range` borrows
-bytes for the callback (lexical key order on disk, physical slot order on
-`Memory`). Use `Database.View` for a coherent multi-table cut. Generation
-numbers are per-table observability counters, not transaction IDs or
-content versions (topology preparation can advance them on a failed batch).
+Snapshots pin a generation until released. Generation counters are local
+to each table and can advance during structural changes. Use a transaction
+for a consistent view across tables.
 
 ## Choosing a representation
 
@@ -73,5 +69,5 @@ inside a [transaction](transactions.md). For arbitrary non-JSON bytes see
 
 ## Source map
 
-- [vibedb.go](../documents/vibedb.go) · [vibedb_txn.go](../documents/vibedb_txn.go) · [internal/tablename/tablename.go](../internal/tablename/tablename.go)
+- [internal/tablename/tablename.go](../internal/tablename/tablename.go)
 - [store/store_schema.go](../store/store_schema.go) · [store/store_index_exact.go](../store/store_index_exact.go) · [store/durable/store_file_options.go](../store/durable/store_file_options.go)
