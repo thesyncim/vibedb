@@ -8,11 +8,21 @@ func entryTypePointer(value pb.EntryType) *pb.EntryType { return &value }
 
 func boolPointer(value bool) *bool { return &value }
 
+// Keep protobuf scalars with their owner instead of allocating three pointers.
+func newHardState(term, vote, commit uint64) *pb.HardState {
+	h := &struct {
+		state              pb.HardState
+		term, vote, commit uint64
+	}{term: term, vote: vote, commit: commit}
+	h.state.Term, h.state.Vote, h.state.Commit = &h.term, &h.vote, &h.commit
+	return &h.state
+}
+
 func cloneHardState(state *pb.HardState) *pb.HardState {
 	if state == nil {
 		return nil
 	}
-	return &pb.HardState{Term: uint64Pointer(state.GetTerm()), Vote: uint64Pointer(state.GetVote()), Commit: uint64Pointer(state.GetCommit())}
+	return newHardState(state.GetTerm(), state.GetVote(), state.GetCommit())
 }
 
 func cloneConfState(state *pb.ConfState) *pb.ConfState {
