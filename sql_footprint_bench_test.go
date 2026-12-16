@@ -195,6 +195,8 @@ func BenchmarkNativeSQLRows(b *testing.B) {
 						}
 						runtime.ReadMemStats(&after)
 						b.ReportMetric(float64(after.Mallocs-before.Mallocs)/float64(b.N), "mallocs/update")
+						b.ReportMetric(float64(after.Mallocs-before.Mallocs), "total-mallocs")
+						b.ReportMetric(float64(after.TotalAlloc-before.TotalAlloc), "total-alloc-B")
 					})
 				})
 			}

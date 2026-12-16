@@ -138,13 +138,13 @@ func (c *Table) truncateTailIfSafeLocked() error {
 	if activeReaders || logical == nil || logical.fileEnd > target {
 		return nil
 	}
-	info, err := c.file.Stat()
+	size, err := reclaimFileSize(c.file)
 	if err != nil {
 		return err
 	}
-	if info.Size() < 0 || uint64(info.Size()) <= target {
-		if info.Size() >= 0 {
-			c.observedFileSize = uint64(info.Size())
+	if size < 0 || uint64(size) <= target {
+		if size >= 0 {
+			c.observedFileSize = uint64(size)
 		}
 		return nil
 	}
@@ -1151,9 +1151,7 @@ func (c *Table) advanceFreeReclaimRootLocked() (err error) {
 	if err != nil {
 		return err
 	}
-	next := &fileStoreState{
-		root: state.root, fileEnd: tx.FileEnd(), freeHead: freeLog.head,
-	}
+	next := c.nextFileState(state.root, tx.FileEnd(), freeLog.head)
 	next.root.Generation = generation
 	next.root.NextLogicalID = tx.NextLogicalID()
 	nextInline := *freeLog.inline

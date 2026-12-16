@@ -81,7 +81,7 @@ func TestPrimaryExactQuietStagingMetadataIsPrivate(t *testing.T) {
 		leaves:  []primaryExactLeaf{{ref: oldLeaf}},
 		catalog: []storeio.PageRef{oldCatalog},
 	}}
-	staged := clonePrimaryExactResidentsForStaging(installed)
+	staged := clonePrimaryExactResidentsForStaging(nil, installed)
 	newLeaf, newCatalog := oldLeaf, oldCatalog
 	newLeaf.LogicalID, newLeaf.Offset = 20, 12288
 	newCatalog.LogicalID, newCatalog.Offset = 21, 16384

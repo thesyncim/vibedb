@@ -238,16 +238,15 @@ type indexTermLeafDerivedPosting struct {
 	rows   uint16
 	kind   byte
 	codec  TermPostingCodec
-	// payload borrows the input posting's inline array or component for the
-	// duration of one build. dictionaryEligible marks payloads long enough
-	// to be dictionary candidates; payloadHash keys the builder's
-	// use-counting table so no per-posting identity string is materialized.
-	payload            []byte
-	direct             [2]TermPostingMask
-	directCount        uint8
-	dictionaryEligible bool
-	payloadHash        uint64
-	dictionary         uint16
+	// Adaptive postings refer to the caller's validated input by ordinal.
+	// The large direct posting slab stays pointer-free and can be reused
+	// without a clearing pass. The leaf format bounds both counts to uint16.
+	direct                  [2]TermPostingMask
+	payloadHash             uint64
+	inputTerm, inputPosting uint16
+	payloadBytes            uint16
+	dictionary              uint16
+	directCount             uint8
 }
 
 type indexTermLeafDerivedTerm struct {
@@ -288,16 +287,21 @@ func AppendIndexTermLeaf(
 	storeID [16]byte,
 	terms []IndexTermLeafTerm,
 ) ([]byte, error) {
+	scratch := indexTermLeafBuilderPool.Get().(*IndexTermLeafBuilder)
+	defer indexTermLeafBuilderPool.Put(scratch)
+	return scratch.Append(dst, storeID, terms)
+}
+
+// Append uses the caller's workspace. The output only borrows dst, so the
+// next call can reuse the workspace even when a snapshot pins this leaf.
+func (scratch *IndexTermLeafBuilder) Append(
+	dst []byte, storeID [16]byte, terms []IndexTermLeafTerm,
+) ([]byte, error) {
 	original := dst
 	if len(terms) == 0 || len(terms) > int(^uint16(0)) {
 		return original, fmt.Errorf("%w: exact-term leaf term count", ErrInvalidWrite)
 	}
 
-	// The builder runs once per bulk build AND once per exact-index
-	// checkpoint fold, so its working set comes from a pooled scratch and
-	// the derived postings live in one flat slab. This avoids per-call map,
-	// string, and per-term slice churn on dirty indexed checkpoints; measured
-	// allocation provenance lives in docs/performance.md.
 	totalPostings := 0
 	for i := range terms {
 		if totalPostings > int(^uint16(0))-len(terms[i].Postings) {
@@ -305,11 +309,10 @@ func AppendIndexTermLeaf(
 		}
 		totalPostings += len(terms[i].Postings)
 	}
-	scratch := indexTermLeafBuilderPool.Get().(*indexTermLeafBuilderScratch)
-	defer scratch.release()
+	defer scratch.reset()
 	derived := scratch.derivedTerms(len(terms))
 	postingSlab := scratch.derivedPostings(totalPostings)
-	scratch.resetUses(totalPostings)
+	haveDictionaryCandidates := false
 
 	keyBytes := 0
 	slabAt := 0
@@ -370,10 +373,17 @@ func AppendIndexTermLeaf(
 				if !view.MasksInto(&masks) {
 					return original, fmt.Errorf("%w: exact-term leaf posting masks", ErrInvalidWrite)
 				}
-				posting := deriveIndexTermLeafPosting(input.Posting, input.Component, &masks)
-				derived[i].postings[j] = posting
-				if posting.dictionaryEligible {
-					scratch.countUse(&derived[i].postings[j], int32(slabAt+j))
+				posting := &derived[i].postings[j]
+				*posting = deriveIndexTermLeafPosting(input, &masks)
+				if posting.kind == indexTermLeafAdaptiveInline {
+					posting.inputTerm, posting.inputPosting = uint16(i), uint16(j)
+				}
+				if posting.payloadBytes > TermPostingInlineBytes {
+					if !haveDictionaryCandidates {
+						scratch.resetUses(totalPostings)
+						haveDictionaryCandidates = true
+					}
+					scratch.countUse(terms, posting, int32(slabAt+j))
 				}
 			}
 			previousTile = input.Posting.TileID
@@ -405,15 +415,15 @@ func AppendIndexTermLeaf(
 		var previousTile uint32
 		for j := range derived[i].postings {
 			posting := &derived[i].postings[j]
-			if posting.dictionaryEligible {
-				use := scratch.lookupUse(posting)
-				if int(use.uses-1)*len(posting.payload) >
+			if posting.payloadBytes > TermPostingInlineBytes {
+				use := scratch.lookupUse(terms, posting)
+				if int(use.uses-1)*int(posting.payloadBytes) >
 					indexTermLeafDictionaryBytes {
 					if !use.assigned {
 						use.assigned = true
 						use.dictionary = uint16(len(dictionaries))
 						dictionaries = append(dictionaries, indexTermLeafDictionary{
-							codec: posting.codec, rows: posting.rows, payload: posting.payload,
+							codec: posting.codec, rows: posting.rows, payload: posting.payload(terms),
 						})
 					}
 					posting.kind = indexTermLeafAdaptiveDictionary
@@ -528,7 +538,7 @@ func AppendIndexTermLeaf(
 					delta = uint64(posting.tileID - previousTile - 1)
 				}
 				postingPosition = appendIndexTermLeafPosting(
-					encoded, postingPosition, posting, delta,
+					encoded, postingPosition, posting, delta, terms,
 				)
 				previousTile = posting.tileID
 			}
@@ -557,12 +567,10 @@ func AppendIndexTermLeaf(
 	return dst, nil
 }
 
-// indexTermLeafBuilderScratch is AppendIndexTermLeaf's pooled working set:
-// the derived term/posting slabs, the dictionary accumulator, and the
-// open-addressed payload-identity table that replaced the per-posting string
-// keyed maps. release clears every borrowed reference (payload and key
-// slices point into caller storage) before returning to the pool.
-type indexTermLeafBuilderScratch struct {
+// IndexTermLeafBuilder retains a flat posting slab and dictionary census
+// for a single writer. Its zero value is ready to use. It clears borrowed
+// keys and payloads on every return, including errors.
+type IndexTermLeafBuilder struct {
 	derived      []indexTermLeafDerivedTerm
 	postings     []indexTermLeafDerivedPosting
 	dictionaries []indexTermLeafDictionary
@@ -579,10 +587,10 @@ type indexTermLeafPayloadUse struct {
 }
 
 var indexTermLeafBuilderPool = sync.Pool{
-	New: func() any { return &indexTermLeafBuilderScratch{} },
+	New: func() any { return &IndexTermLeafBuilder{} },
 }
 
-func (s *indexTermLeafBuilderScratch) derivedTerms(
+func (s *IndexTermLeafBuilder) derivedTerms(
 	n int,
 ) []indexTermLeafDerivedTerm {
 	if cap(s.derived) < n {
@@ -592,17 +600,21 @@ func (s *indexTermLeafBuilderScratch) derivedTerms(
 	return s.derived
 }
 
-func (s *indexTermLeafBuilderScratch) derivedPostings(
+func (s *IndexTermLeafBuilder) derivedPostings(
 	n int,
 ) []indexTermLeafDerivedPosting {
 	if cap(s.postings) < n {
-		s.postings = make([]indexTermLeafDerivedPosting, n)
+		// Occupancy changes as commits move rows between indexed terms.
+		// Geometric growth avoids replacing the slab at each checkpoint.
+		// Cap unused space at one 256-entry block (16 KiB on 64-bit).
+		size := min(1<<bits.Len(uint(n-1)), (n+255)&^255)
+		s.postings = make([]indexTermLeafDerivedPosting, n, size)
 	}
 	s.postings = s.postings[:n]
 	return s.postings
 }
 
-func (s *indexTermLeafBuilderScratch) resetUses(totalPostings int) {
+func (s *IndexTermLeafBuilder) resetUses(totalPostings int) {
 	size := 8
 	for size < 2*totalPostings {
 		size <<= 1
@@ -620,8 +632,8 @@ func (s *indexTermLeafBuilderScratch) resetUses(totalPostings int) {
 // countUse records one dictionary-eligible payload occurrence, resolving
 // hash collisions by full identity comparison against the representative
 // posting already in the slab.
-func (s *indexTermLeafBuilderScratch) countUse(
-	posting *indexTermLeafDerivedPosting, slabIndex int32,
+func (s *IndexTermLeafBuilder) countUse(
+	terms []IndexTermLeafTerm, posting *indexTermLeafDerivedPosting, slabIndex int32,
 ) {
 	mask := uint64(len(s.useTable) - 1)
 	for at := posting.payloadHash & mask; ; at = (at + 1) & mask {
@@ -636,7 +648,7 @@ func (s *indexTermLeafBuilderScratch) countUse(
 		use := &s.uses[index]
 		if use.hash == posting.payloadHash &&
 			indexTermLeafPayloadIdentityEqual(
-				&s.postings[use.first], posting,
+				terms, &s.postings[use.first], posting,
 			) {
 			use.uses++
 			return
@@ -644,8 +656,8 @@ func (s *indexTermLeafBuilderScratch) countUse(
 	}
 }
 
-func (s *indexTermLeafBuilderScratch) lookupUse(
-	posting *indexTermLeafDerivedPosting,
+func (s *IndexTermLeafBuilder) lookupUse(
+	terms []IndexTermLeafTerm, posting *indexTermLeafDerivedPosting,
 ) *indexTermLeafPayloadUse {
 	mask := uint64(len(s.useTable) - 1)
 	for at := posting.payloadHash & mask; ; at = (at + 1) & mask {
@@ -658,19 +670,17 @@ func (s *indexTermLeafBuilderScratch) lookupUse(
 		use := &s.uses[index]
 		if use.hash == posting.payloadHash &&
 			indexTermLeafPayloadIdentityEqual(
-				&s.postings[use.first], posting,
+				terms, &s.postings[use.first], posting,
 			) {
 			return use
 		}
 	}
 }
 
-func (s *indexTermLeafBuilderScratch) release() {
+func (s *IndexTermLeafBuilder) reset() {
 	clear(s.derived[:cap(s.derived)])
-	clear(s.postings[:cap(s.postings)])
 	clear(s.dictionaries[:cap(s.dictionaries)])
 	s.dictionaries = s.dictionaries[:0]
-	indexTermLeafBuilderPool.Put(s)
 }
 
 // OpenIndexTermLeaf validates checksum, exact section layout, restart-front
@@ -1598,11 +1608,23 @@ func (it *IndexTermLeafMaskIterator) Next() (TermPostingMask, bool) {
 	}
 }
 
+func (p *indexTermLeafDerivedPosting) payload(terms []IndexTermLeafTerm) []byte {
+	return terms[p.inputTerm].Postings[p.inputPosting].payload()
+}
+
+func (input *IndexTermLeafPosting) payload() []byte {
+	if input.Posting.Placement == TermPostingInline {
+		n := input.Posting.EncodedBytes
+		return input.Posting.Inline[:n:n]
+	}
+	return input.Component
+}
+
 func deriveIndexTermLeafPosting(
-	posting TermPosting,
-	component []byte,
+	input *IndexTermLeafPosting,
 	masks *[TermPostingTileChunks]uint64,
 ) indexTermLeafDerivedPosting {
+	posting := &input.Posting
 	derived := indexTermLeafDerivedPosting{
 		tileID: posting.TileID, rows: posting.Rows,
 		codec: posting.Codec, kind: indexTermLeafAdaptiveInline,
@@ -1626,16 +1648,10 @@ func deriveIndexTermLeafPosting(
 		derived.kind = indexTermLeafDirectN
 		return derived
 	}
-	if posting.Placement == TermPostingInline {
-		derived.payload = posting.Inline[:posting.EncodedBytes:posting.EncodedBytes]
-	} else {
-		derived.payload = component
-	}
-	if len(derived.payload) > TermPostingInlineBytes {
-		derived.dictionaryEligible = true
-		derived.payloadHash = indexTermLeafPayloadHash(
-			posting.Codec, posting.Rows, derived.payload,
-		)
+	payload := input.payload()
+	derived.payloadBytes = uint16(len(payload))
+	if len(payload) > TermPostingInlineBytes {
+		derived.payloadHash = indexTermLeafPayloadHash(posting.Codec, posting.Rows, payload)
 	}
 	return derived
 }
@@ -1681,10 +1697,10 @@ func indexTermLeafPayloadHash(
 }
 
 func indexTermLeafPayloadIdentityEqual(
-	a, b *indexTermLeafDerivedPosting,
+	terms []IndexTermLeafTerm, a, b *indexTermLeafDerivedPosting,
 ) bool {
 	return a.codec == b.codec && a.rows == b.rows &&
-		bytes.Equal(a.payload, b.payload)
+		bytes.Equal(a.payload(terms), b.payload(terms))
 }
 
 func indexTermLeafPostingBytes(
@@ -1698,7 +1714,7 @@ func indexTermLeafPostingBytes(
 	case indexTermLeafDirectN:
 		return base + 1 + int(posting.directCount)*9
 	case indexTermLeafAdaptiveInline:
-		return base + 5 + len(posting.payload)
+		return base + 5 + int(posting.payloadBytes)
 	case indexTermLeafAdaptiveDictionary:
 		return base + 5
 	default:
@@ -2065,6 +2081,7 @@ func appendIndexTermLeafPosting(
 	position int,
 	posting *indexTermLeafDerivedPosting,
 	tileDelta uint64,
+	terms []IndexTermLeafTerm,
 ) int {
 	dst[position] = posting.kind
 	position++
@@ -2092,9 +2109,8 @@ func appendIndexTermLeafPosting(
 	case indexTermLeafAdaptiveInline:
 		binary.LittleEndian.PutUint16(dst[position:position+2], posting.rows)
 		dst[position+2] = byte(posting.codec)
-		binary.LittleEndian.PutUint16(dst[position+3:position+5], uint16(len(posting.payload)))
-		copy(dst[position+5:], posting.payload)
-		return position + 5 + len(posting.payload)
+		binary.LittleEndian.PutUint16(dst[position+3:position+5], posting.payloadBytes)
+		return position + 5 + copy(dst[position+5:], posting.payload(terms))
 	case indexTermLeafAdaptiveDictionary:
 		binary.LittleEndian.PutUint16(dst[position:position+2], posting.rows)
 		dst[position+2] = byte(posting.codec)

@@ -1514,27 +1514,44 @@ func (c *Table) appendFreeAllocationDeltas(
 	if start >= len(edits) {
 		return dst, nil
 	}
-	if len(c.freeAllocMark) < c.freeSetLimit {
-		c.freeAllocMark = make([]uint32, c.freeSetLimit)
-		c.freeAllocStamp = 0
-	}
-	c.freeAllocStamp++
-	if c.freeAllocStamp == 0 {
-		clear(c.freeAllocMark)
-		c.freeAllocStamp = 1
+	// Small free sets need only one stack word to suppress duplicate edits.
+	// For large sets, grow the stamp table with actual residency. Preserve
+	// O(edits) work even when most resident extents are untouched.
+	var seen uint64
+	large := len(c.reusable) > 64
+	if large {
+		need := min(len(c.reusable), c.freeSetLimit)
+		if len(c.freeAllocMark) < need {
+			size := min(c.freeSetLimit, max(need, 2*len(c.freeAllocMark)))
+			c.freeAllocMark = make([]uint32, size)
+			c.freeAllocStamp = 0
+		}
+		c.freeAllocStamp++
+		if c.freeAllocStamp == 0 {
+			clear(c.freeAllocMark)
+			c.freeAllocStamp = 1
+		}
 	}
 	// Walk the journal oldest first so the first edit for each index carries
 	// the exact pre-transaction offset on disk while c.reusable[index] holds
 	// the final post-transaction extent.
 	for i := start; i < len(edits); i++ {
 		index := int(edits[i].Index)
-		if index >= len(c.freeAllocMark) || index >= len(c.reusable) {
+		if index < 0 || index >= c.freeSetLimit || index >= len(c.reusable) {
 			return dst, fmt.Errorf("%w: reuse journal index", storeio.ErrInvalidWrite)
 		}
-		if c.freeAllocMark[index] == c.freeAllocStamp {
-			continue
+		if large {
+			if c.freeAllocMark[index] == c.freeAllocStamp {
+				continue
+			}
+			c.freeAllocMark[index] = c.freeAllocStamp
+		} else {
+			bit := uint64(1) << index
+			if seen&bit != 0 {
+				continue
+			}
+			seen |= bit
 		}
-		c.freeAllocMark[index] = c.freeAllocStamp
 		origOffset := edits[i].Before.Offset
 		if current := c.reusable[index]; current.Length != 0 {
 			if current.Offset != origOffset {

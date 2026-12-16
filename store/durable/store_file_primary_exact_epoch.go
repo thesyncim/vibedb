@@ -341,6 +341,15 @@ func (t *primaryLiveTable) patch(tileID uint32, word uint64) {
 // pins (epoch pointer, generation) and resolves postings as
 // (fold base + records with gen ≤ G) indefinitely.
 type primaryExactEpoch struct {
+	// Only dirty folds bind these callbacks. The receiver is always this
+	// epoch's liveStorage, which is not reused until its readers drain.
+	foldLookup   storeio.IndexTermLeafLiveLookup
+	foldAdmit    storeio.IndexTermLeafLiveLookup
+	initialTerms []byte
+	// A displaced image is writable only after this epoch has passed the
+	// reader and recovery floors and returned to the writer's pool.
+	spareLeaf []byte
+
 	// Fold base — immutable between folds. exact holds each physical index's
 	// spanned leaf set (the resident leaf router); views close over
 	// live.lookup for their lifetime. Leaf encoded bytes and first-key copies
@@ -415,21 +424,33 @@ func (e *primaryExactEpoch) overlayAllocated() bool {
 	return e != nil && len(e.termTable) != 0
 }
 
-// ensureOverlayLocked materializes the six fixed overlay slabs on demand on the
-// first overlay write under c.writer. Readers short-circuit when
-// termRecordCount.Load() == 0 && tileRecordCount.Load() == 0, and every
-// publication executes an atomic Add on those counters strictly after this
-// method populates the slice headers. Term bytes grow on first use.
+// These arrays share an epoch lifetime. Keep them in one pointer-free
+// allocation and retain the slice bounds used by the admission checks.
+type primaryExactSlabs struct {
+	termTable   [primaryExactOverlayTermTableSlots]atomic.Uint32
+	tileTable   [primaryExactOverlayTileTableSlots]atomic.Uint32
+	termEntries [primaryExactOverlayTermEntryCap]primaryExactTermEntry
+	tileEntries [primaryExactOverlayTileEntryCap]primaryExactTileEntry
+	termRecords [primaryExactOverlayTermRecordCap]primaryExactTermRecord
+	tileRecords [primaryExactOverlayTileRecordCap]primaryExactTileRecord
+	terms       [primaryExactInitialTermBytes]byte
+}
+
+// Readers gate access on the published record counts. Initialize the slice
+// headers under the writer lock before publishing any entry or record.
 func (e *primaryExactEpoch) ensureOverlayLocked() {
 	if len(e.termTable) != 0 {
 		return
 	}
-	e.termTable = make([]atomic.Uint32, primaryExactOverlayTermTableSlots)
-	e.tileTable = make([]atomic.Uint32, primaryExactOverlayTileTableSlots)
-	e.termEntries = make([]primaryExactTermEntry, primaryExactOverlayTermEntryCap)
-	e.tileEntries = make([]primaryExactTileEntry, primaryExactOverlayTileEntryCap)
-	e.termRecords = make([]primaryExactTermRecord, primaryExactOverlayTermRecordCap)
-	e.tileRecords = make([]primaryExactTileRecord, primaryExactOverlayTileRecordCap)
+	slab := new(primaryExactSlabs)
+	e.termTable = slab.termTable[:]
+	e.tileTable = slab.tileTable[:]
+	e.termEntries = slab.termEntries[:]
+	e.tileEntries = slab.tileEntries[:]
+	e.termRecords = slab.termRecords[:]
+	e.tileRecords = slab.tileRecords[:]
+	e.initialTerms = slab.terms[:]
+	e.termBytes.Store(&e.initialTerms)
 }
 
 func (e *primaryExactEpoch) dropOverlaySlabs() {
@@ -440,6 +461,7 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 	e.termRecords = nil
 	e.tileRecords = nil
 	e.termBytes.Store(nil)
+	e.initialTerms = nil
 	e.termEntryN, e.tileEntryN = 0, 0
 	e.termRecordN, e.tileRecordN = 0, 0
 	e.termBytesN = 0
@@ -1124,6 +1146,7 @@ type primaryExactFoldPlan struct {
 	homeLeaf    int // last leaf ≤ (term, 0); -1 before every leaf
 	pieceLo     int // first leaf whose firstKey == term, -1 when none
 	pieceHi     int
+	newPostings int // overlay postings without a matching base tile
 	giantBefore bool
 	giantNow    bool
 	presentNow  bool
@@ -1167,7 +1190,7 @@ func (c *Table) prepareDirtyPrimaryExactFold(
 
 	for indexID := range epoch.exact {
 		resident := &epoch.exact[indexID]
-		entries := c.foldEntryScratch[:0]
+		entries := slices.Grow(c.foldEntryScratch[:0], min(epoch.termEntryN, 16))
 		for i := 0; i < epoch.termEntryN; i++ {
 			entryIdx := uint32(i + 1)
 			entry := &epoch.termEntries[i]
@@ -1193,7 +1216,7 @@ func (c *Table) prepareDirtyPrimaryExactFold(
 			// posting of these leaves changed liveness, see WithLive).
 			for at := range resident.leaves {
 				leaf := resident.leaves[at]
-				leaf.view = leaf.view.WithLive(fresh.live.lookup)
+				leaf.view = leaf.view.WithLive(fresh.foldLookup)
 				out = append(out, leaf)
 			}
 			fresh.exact[indexID].leaves = out
@@ -1262,6 +1285,10 @@ func (c *Table) foldLiveTable(
 	}
 	fresh.liveStorage.count = 0
 	fresh.live = &fresh.liveStorage
+	if fresh.foldLookup == nil {
+		fresh.foldLookup = fresh.liveStorage.lookup
+		fresh.foldAdmit = fresh.liveStorage.admitLookup(new([storeio.TermPostingTileChunks]uint64))
+	}
 	if need == oldSlots {
 		copy(fresh.liveStorage.slots, old.slots)
 		fresh.liveStorage.count = oldCount
@@ -1300,8 +1327,12 @@ func (c *Table) foldDirtyIndex(
 	// Resolve every touched term's overlay tiles into one shared slab
 	// (sorted ascending, newest record ≤ atGen wins; no rebase exists in a
 	// dirty window) and classify the term against the base.
-	overlaySlab := c.foldTileScratch[:0]
-	plans := c.foldPlanScratch[:0]
+	// A record may overwrite an older version of the same tile. Bound
+	// initial growth by both the observed window and a modest tile count,
+	// leaving the append path free to grow for larger sparse workloads.
+	hint := min(epoch.termRecordN, 1024, len(entries)*fresh.live.count)
+	overlaySlab := slices.Grow(c.foldTileScratch[:0], hint)
+	plans := slices.Grow(c.foldPlanScratch[:0], len(entries))
 	for _, entryIdx := range entries {
 		entry := &epoch.termEntries[entryIdx-1]
 		term := epoch.termBytesFor(entry)
@@ -1372,6 +1403,7 @@ func (c *Table) foldDirtyIndex(
 				mergedCount--
 			} else if baseBits == 0 && overlaySlab[at].bits != 0 {
 				mergedCount++
+				plan.newPostings++
 			}
 		}
 		plan.presentNow = mergedCount > 0
@@ -1385,6 +1417,7 @@ func (c *Table) foldDirtyIndex(
 	}
 	c.foldTileScratch = overlaySlab
 	c.foldPlanScratch = plans
+	defer clear(plans)
 
 	if len(leaves) == 0 {
 		// Empty base: the whole index is one dirty run built from overlay
@@ -1419,10 +1452,8 @@ func (c *Table) foldDirtyIndex(
 	// other touched term dirties the run containing its position, and a
 	// deleted rule-1 cut term additionally dirties the previous run (its
 	// wall falls, so the two runs' contents re-cut as one).
-	dirty := c.foldDirtyRunScratch[:0]
-	for range runs {
-		dirty = append(dirty, false)
-	}
+	dirty := slices.Grow(c.foldDirtyRunScratch[:0], len(runs))[:len(runs)]
+	clear(dirty)
 	c.foldDirtyRunScratch = dirty
 	for at := range plans {
 		plan := &plans[at]
@@ -1568,7 +1599,7 @@ func (c *Table) foldCarryRun(
 		plan := foldStripePlanFor(plans, leaf, at)
 		if plan == nil {
 			carried := *leaf
-			carried.view = carried.view.WithLive(fresh.live.lookup)
+			carried.view = carried.view.WithLive(fresh.foldLookup)
 			out = append(out, carried)
 			at++
 			continue
@@ -1654,7 +1685,7 @@ func (c *Table) foldPatchGiantTerm(
 			// Untouched stripe: carry its pieces byte-for-byte.
 			for ; pieceAt < basePieceEnd; pieceAt++ {
 				carried := leaves[pieceAt]
-				carried.view = carried.view.WithLive(fresh.live.lookup)
+				carried.view = carried.view.WithLive(fresh.foldLookup)
 				out = append(out, carried)
 			}
 			continue
@@ -1800,7 +1831,8 @@ func (c *Table) foldRebuildRange(
 		maxKeyBytes += leaves[at].view.EncodedBytes()
 	}
 	for at := range runPlans {
-		maxPostings += runPlans[at].overlayHi - runPlans[at].overlayLo
+		// Replaced and deleted tiles are already counted in the base.
+		maxPostings += runPlans[at].newPostings
 		maxTerms++
 	}
 	if cap(c.foldPostingScratch) < maxPostings {
@@ -1981,6 +2013,7 @@ func (c *Table) foldRebuildRange(
 	if len(terms) == 0 {
 		return out, nil
 	}
+	defer clear(terms) // Release borrowed keys and live posting slices after encoding.
 	return c.foldEmitCutLeaves(fresh, terms, budget, out, false)
 }
 
@@ -1996,20 +2029,33 @@ func (c *Table) foldEmitCutLeaves(
 	out []primaryExactLeaf,
 	stripeOnly bool,
 ) ([]primaryExactLeaf, error) {
-	var admitTile [storeio.TermPostingTileChunks]uint64
-	admitLookup := fresh.live.admitLookup(&admitTile)
+	// Online index building runs outside the writer lock. Only the
+	// foreground fold, whose live table is epoch-owned, can borrow
+	// the table's encoder.
+	writer := fresh.live == &fresh.liveStorage
+	admit, lookup := fresh.foldAdmit, fresh.foldLookup
+	if !writer {
+		admit = fresh.live.admitLookup(new([storeio.TermPostingTileChunks]uint64))
+		lookup = fresh.live.lookup
+	}
 	emit := func(leafTerms []storeio.IndexTermLeafTerm, piece bool) error {
-		encoded, err := storeio.AppendIndexTermLeaf(nil, c.storeID, leafTerms)
+		var encoded []byte
+		var err error
+		if writer {
+			dst := fresh.spareLeaf
+			fresh.spareLeaf = nil
+			encoded, err = c.foldLeafBuilder.Append(dst[:0], c.storeID, leafTerms)
+		} else {
+			encoded, err = storeio.AppendIndexTermLeaf(nil, c.storeID, leafTerms)
+		}
 		if err != nil {
 			return err
 		}
-		view, err := storeio.OpenIndexTermLeaf(
-			encoded, c.storeID, admitLookup,
-		)
+		view, err := storeio.OpenIndexTermLeaf(encoded, c.storeID, admit)
 		if err != nil {
 			return err
 		}
-		view = view.WithLive(fresh.live.lookup)
+		view = view.WithLive(lookup)
 		leaf, err := c.newPrimaryExactResidentLeaf(encoded, view, piece)
 		if err != nil {
 			return err

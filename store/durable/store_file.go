@@ -167,6 +167,9 @@ type Table struct {
 	// persistence error already discovered while retryable cleanup (active
 	// readers or writer unlock) still prevents completion. writer protects it.
 	closeErr error
+	// Only the writer consumes this unused tail. Readers may keep published
+	// entries alive beyond the lifetime of a physical generation.
+	unpublishedStates []fileStoreState
 	// state and visibleState are the newest published physical roots. On the
 	// packed buffered lane logicalCut may lead those roots while mutations live
 	// only in the resident overlay. Readers sample the physical pointer and cut
@@ -264,6 +267,8 @@ type Table struct {
 	exactTermLinkScratch []primaryExactTermLink
 	exactTileLinkScratch []primaryExactTileLink
 	exactPackWire        []byte
+	quietExactScratch    []primaryExactResident
+	foldLeafBuilder      storeio.IndexTermLeafBuilder
 	// fold* slices are the streamed checkpoint fold's writer-owned scratch:
 	// the resolved changed-tile set, per-index entry ordering, per-term
 	// overlay tiles, the flat term/posting builder inputs, and the base-key

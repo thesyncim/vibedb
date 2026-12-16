@@ -95,7 +95,7 @@ func buildPrimaryExactIndexesFromMergedRun(
 				if err != nil {
 					return err
 				}
-				pack, err = newPrimaryExactPackBuilder(sink, pageSize, maxPageSize, indexID, nil, nil)
+				pack, err = newPrimaryExactPackBuilder(sink, pageSize, maxPageSize, indexID)
 				if err != nil {
 					return err
 				}

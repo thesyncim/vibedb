@@ -118,10 +118,9 @@ type primaryUnifiedOverlayBucket struct {
 }
 
 type primaryUnifiedOverlay struct {
-	unpublished []fileStoreState // writer only, never recycled after publication
-	records     []primaryUnifiedOverlayRecord
-	heads       []atomic.Uint32
-	arena       []byte
+	records []primaryUnifiedOverlayRecord
+	heads   []atomic.Uint32
+	arena   []byte
 	// backingBytes is the configured arena capacity even before a read-only
 	// table performs its first mutation. backingOnce keeps the sizeable
 	// record/hash/byte backing pay-for-use while preserving one immutable,
@@ -2404,7 +2403,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	var nextState *fileStoreState
 	cut, packed := packFileLogicalCut(generation, 0)
 	if !packed || !found || !c.useSyncReplacementCut() {
-		nextState = overlay.nextState(state, nextRoot)
+		nextState = c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 	}
 
 	c.snapshotGate.Lock()
@@ -2556,7 +2555,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	nextRoot := state.root
 	nextRoot.Generation = generation
 	nextRoot.DocumentCount--
-	nextState := overlay.nextState(state, nextRoot)
+	nextState := c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
@@ -2596,6 +2595,11 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	if router == nil || router.Generation() != state.root.Generation {
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
+	// With no previously staged parents the distinct bucket count is the
+	// exact reservation. Mixed batches can overlap and still admit per key.
+	if len(c.primaryPendingParents) == 0 && !c.reservePrimaryParents(count) {
+		return storeio.ErrCheckpointRequired
+	}
 	for i := 0; i < count; i++ {
 		if c.primaryPendingParentIndex(buckets[i]) >= 0 {
 			continue
@@ -2619,17 +2623,4 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 		c.primaryPendingParents = append(c.primaryPendingParents, pending)
 	}
 	return nil
-}
-
-// nextState amortizes allocation without reusing any reader-visible address.
-// Keep chunks small so a long-lived snapshot pins only a bounded amount of
-// adjacent state. The writer lock serializes consumption of the unused tail.
-func (o *primaryUnifiedOverlay) nextState(prev *fileStoreState, root storeio.StateRoot) *fileStoreState {
-	if len(o.unpublished) == 0 {
-		o.unpublished = make([]fileStoreState, 16)
-	}
-	next := &o.unpublished[0]
-	o.unpublished = o.unpublished[1:]
-	*next = fileStoreState{root: root, fileEnd: prev.fileEnd, freeHead: prev.freeHead}
-	return next
 }

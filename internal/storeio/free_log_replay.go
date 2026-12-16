@@ -142,7 +142,7 @@ func replayExternalFreeLog(
 	if cache == nil || limit < len(dst) {
 		return dst, pages, fmt.Errorf("%w: free log replay", ErrInvalidWrite)
 	}
-	records, indexHead, err := collectFreeLogDeltas(cache, head, bounds, &pages)
+	records, indexHead, err := collectFreeLogDeltas(cache, head, bounds, &pages, nil)
 	if err != nil {
 		return dst, pages, err
 	}
@@ -175,12 +175,16 @@ func ReplayInlineFreeLog(
 	}
 
 	indexHead := inline.IndexHead()
-	var records []freeLogRecord
+	// Inline records are the newest. Append older records behind them so
+	// rank breaks ties correctly in a single canonicalization pass.
+	records, err := collectInlineFreeLogDeltas(inline)
+	if err != nil {
+		return dst, pages, err
+	}
 	if externalPrev := inline.ExternalPrev(); externalPrev != (PageRef{}) {
 		var externalIndex PageRef
-		var err error
 		records, externalIndex, err = collectFreeLogDeltas(
-			cache, externalPrev, bounds, &pages,
+			cache, externalPrev, bounds, &pages, records,
 		)
 		if err != nil {
 			return dst, pages, err
@@ -193,11 +197,6 @@ func ReplayInlineFreeLog(
 				"%w: inline and external chain span two images", ErrFreeLogCorrupt,
 			)
 		}
-	}
-	var err error
-	records, err = collectInlineFreeLogDeltas(inline, records)
-	if err != nil {
-		return dst, pages, err
 	}
 	return replayCollectedFreeLog(
 		cache, indexHead, bounds, dst, limit, segmentBudget, records, pages,
@@ -236,8 +235,8 @@ type freeLogRecord struct {
 
 func collectFreeLogDeltas(
 	cache *PageCache, head PageRef, bounds FreeLogBounds, pages *FreeLogPages,
+	records []freeLogRecord,
 ) ([]freeLogRecord, PageRef, error) {
-	records := make([]freeLogRecord, 0, FreeLogMaxChainPages*FreeDeltaRecordCapacity(head.Length))
 	var indexHead PageRef
 	for ref := head; ref != (PageRef{}); {
 		if len(pages.Delta) == FreeLogMaxChainPages {
@@ -262,6 +261,9 @@ func collectFreeLogDeltas(
 			lease.Release()
 			return nil, PageRef{}, fmt.Errorf("%w: chain spans two images", ErrFreeLogCorrupt)
 		}
+		// Size against validated records, never the maximum length of a
+		// possible chain. The chain-page limit above is still authoritative.
+		records = slices.Grow(records, view.Len())
 		for i := view.Len() - 1; i >= 0; i-- {
 			delta, ok := view.DeltaAt(i)
 			if !ok {
@@ -279,15 +281,15 @@ func collectFreeLogDeltas(
 	return canonicalFreeLogRecords(records), indexHead, nil
 }
 
-// collectInlineFreeLogDeltas gives every inline record a lower (newer) rank
-// than every external record, then performs the same offset canonicalization as
-// external replay. InlineFreeDelta's production codec already validates record
-// bounds; this seam still checks decode and canonical ordering so a malformed
-// in-memory value cannot silently change which record wins.
-func collectInlineFreeLogDeltas(
-	inline *InlineFreeDelta, external []freeLogRecord,
-) ([]freeLogRecord, error) {
-	records := make([]freeLogRecord, 0, inline.Len()+len(external))
+// The inline prefix must already be in strictly ascending offset order.
+func collectInlineFreeLogDeltas(inline *InlineFreeDelta) ([]freeLogRecord, error) {
+	capacity := inline.Len()
+	if prev := inline.ExternalPrev(); prev != (PageRef{}) {
+		// One regular spill is common. Do not size scratch from an
+		// unvalidated external page length.
+		capacity += FreeDeltaRecordCapacity(4096)
+	}
+	records := make([]freeLogRecord, 0, capacity)
 	var previousOffset uint64
 	for rank := 0; rank < inline.Len(); rank++ {
 		delta, ok := inline.DeltaAt(rank)
@@ -297,10 +299,7 @@ func collectInlineFreeLogDeltas(
 		previousOffset = delta.Extent.Offset
 		records = append(records, freeLogRecord{rank: len(records), delta: delta})
 	}
-	for _, record := range external {
-		records = append(records, freeLogRecord{rank: len(records), delta: record.delta})
-	}
-	return canonicalFreeLogRecords(records), nil
+	return records, nil
 }
 
 func canonicalFreeLogRecords(records []freeLogRecord) []freeLogRecord {

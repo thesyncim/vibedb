@@ -262,6 +262,9 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		return s.finishDictionary(values)
 	}
 	if bestSlot < 0 {
+		// The sizing pass already knows the exact serialized length. Grow
+		// once, before emitting the restart directory and suffix stream.
+		s.data[1] = slices.Grow(s.data[1][:0], frontBytes-compactStreamHeader)
 		return s.encodeFront(1, values)
 	}
 	if bestSlot == 2 {
