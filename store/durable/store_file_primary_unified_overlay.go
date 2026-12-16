@@ -117,9 +117,10 @@ type primaryUnifiedOverlayBucket struct {
 }
 
 type primaryUnifiedOverlay struct {
-	records []primaryUnifiedOverlayRecord
-	heads   []atomic.Uint32
-	arena   []byte
+	unpublished []fileStoreState // writer only, never recycled after publication
+	records     []primaryUnifiedOverlayRecord
+	heads       []atomic.Uint32
+	arena       []byte
 	// backingBytes is the configured arena capacity even before a read-only
 	// table performs its first mutation. backingOnce keeps the sizeable
 	// record/hash/byte backing pay-for-use while preserving one immutable,
@@ -2375,10 +2376,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if !found {
 		nextRoot.DocumentCount++
 	}
-	nextState := &fileStoreState{
-		root: nextRoot, fileEnd: state.fileEnd,
-		freeHead: state.freeHead,
-	}
+	nextState := overlay.nextState(state, nextRoot)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
@@ -2524,10 +2522,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	nextRoot := state.root
 	nextRoot.Generation = generation
 	nextRoot.DocumentCount--
-	nextState := &fileStoreState{
-		root: nextRoot, fileEnd: state.fileEnd,
-		freeHead: state.freeHead,
-	}
+	nextState := overlay.nextState(state, nextRoot)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
@@ -2587,4 +2582,17 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 		c.primaryPendingParents = append(c.primaryPendingParents, pending)
 	}
 	return nil
+}
+
+// nextState amortizes allocation without reusing any reader-visible address.
+// Keep chunks small so a long-lived snapshot pins only a bounded amount of
+// adjacent state. The writer lock serializes consumption of the unused tail.
+func (o *primaryUnifiedOverlay) nextState(prev *fileStoreState, root storeio.StateRoot) *fileStoreState {
+	if len(o.unpublished) == 0 {
+		o.unpublished = make([]fileStoreState, 16)
+	}
+	next := &o.unpublished[0]
+	o.unpublished = o.unpublished[1:]
+	*next = fileStoreState{root: root, fileEnd: prev.fileEnd, freeHead: prev.freeHead}
+	return next
 }

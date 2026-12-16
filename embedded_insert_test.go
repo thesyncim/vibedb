@@ -1,6 +1,7 @@
 package vibedb_test
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb"
@@ -51,10 +52,10 @@ func TestPreparedRowGraphProjection(t *testing.T) {
 }
 
 func BenchmarkPreparedInsert(b *testing.B) {
-	for _, mode := range []string{"memory", "file"} {
+	for _, mode := range []string{"memory", "file", "memory-bound", "file-bound"} {
 		b.Run(mode, func(b *testing.B) {
 			path := ":memory:"
-			if mode == "file" {
+			if mode == "file" || mode == "file-bound" {
 				path = b.TempDir() + "/data.vdb"
 			}
 			s, err := vibedb.Open(path)
@@ -71,16 +72,26 @@ func BenchmarkPreparedInsert(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer p.Close()
-			args := []any{0, 42, "blue"}
-			i := 0
+			var id int64
+			args := []any{&id, 42, "blue"}
+			// Grow the initial storage before counting steady inserts.
+			if _, err := p.Exec(ctx, args); err != nil {
+				b.Fatal(err)
+			}
 			b.ReportAllocs()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
 			for b.Loop() {
-				args[0] = i
-				i++
+				id++
+				if mode == "memory" || mode == "file" {
+					args[0] = int(id)
+				}
 				if _, err := p.Exec(ctx, args); err != nil {
 					b.Fatal(err)
 				}
 			}
+			runtime.ReadMemStats(&after)
+			b.ReportMetric(float64(after.Mallocs-before.Mallocs)/float64(b.N), "mallocs/row")
 		})
 	}
 }
