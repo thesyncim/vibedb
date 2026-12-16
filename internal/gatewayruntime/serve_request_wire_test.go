@@ -45,7 +45,7 @@ func TestServeRequestWireBorrowsCleanSQLAndOwnsEscapedSQL(t *testing.T) {
 }
 
 func TestServeRequestWireSteadyStateAllocations(t *testing.T) {
-	raw := []byte(`{"op":"read_batch","class":"batch","max_result_bytes":1048576,"statements":[{"sql":"SELECT * FROM a WHERE id = ?","params":[{"kind":"string","text":"a"}]},{"sql":"SELECT * FROM b WHERE id = ?","params":[{"kind":"number","text":"7"}]}]}`)
+	raw := []byte(`{"op":"read_batch","class":"batch","max_result_bytes":1048576,"statements":[{"sql":"SELECT \"$doc\" FROM a WHERE id = ?","params":[{"kind":"string","text":"a"}]},{"sql":"SELECT \"$doc\" FROM b WHERE id = ?","params":[{"kind":"number","text":"7"}]}]}`)
 	var request serveRequest
 	var scratch serveRequestDecodeScratch
 	if err := decodeServeRequest(raw, &request, &scratch); err != nil {

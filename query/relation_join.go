@@ -81,11 +81,12 @@ type relationJoinExecPlan struct {
 }
 
 type relationJoinOperand struct {
-	ref      *sqlast.TableRef
-	physical bool
-	names    []string
-	offset   int
-	columns  int
+	ref        *sqlast.TableRef
+	physical   bool
+	captureKey bool
+	names      []string
+	offset     int
+	columns    int
 
 	query   *Query
 	cursor  Statement
@@ -2400,6 +2401,8 @@ func (j *statementRelationJoin) joinOperand(
 ) (scalar, bool, error) {
 	j.literalText = j.literalText[:0]
 	switch operand.Kind {
+	case sqlast.OperandNull:
+		return scalar{}, false, nil
 	case sqlast.OperandString:
 		return scalar{kind: kindString, sval: operand.Text}, true, nil
 	case sqlast.OperandNumber:
@@ -2461,6 +2464,12 @@ func (j *statementRelationJoin) joinArgument(arg any) (scalar, bool, error) {
 		return scalar{kind: kindString, sval: *value}, true, nil
 	case []byte:
 		return scalar{kind: kindString, sval: byteview.String(value)}, true, nil
+	case vibejson.RawValue:
+		number, ok := value.NumberBytes()
+		if !ok {
+			return scalar{}, false, fmt.Errorf("query: raw ON literal is not a JSON number")
+		}
+		return joinNumberScalar(number), true, nil
 	case Number:
 		if err := value.validate(); err != nil {
 			return scalar{}, false, fmt.Errorf("query: ON literal: %w", err)

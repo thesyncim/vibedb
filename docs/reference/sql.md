@@ -105,11 +105,19 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
 ## INSERT and upsert
 
 ```sql
-INSERT INTO accounts VALUES (?); -- whole JSON document
 INSERT INTO accounts AS t (id, balance, active) VALUES (?, ?, TRUE)
 ON CONFLICT (id) DO UPDATE SET balance = t.balance + EXCLUDED.balance
 RETURNING id, balance;
 ```
+
+In memory and file sessions, you can omit the column list for a positional
+row on a flat declared table. For example, after
+`CREATE TABLE scores (player INTEGER PRIMARY KEY, points INTEGER)`,
+`INSERT INTO scores VALUES (7, 25)` assigns 7 to `player` and 25 to `points`.
+A multi-column `INSERT INTO scores SELECT player, points FROM staging`
+uses the same order. A single placeholder, quoted string or JSON literal
+without a column list still supplies a whole document. Name the column for a single scalar value.
+Use explicit column lists for SQL shared with RF3.
 
 Use `DO NOTHING` to skip a conflict or `DO UPDATE` to change the existing
 row. The target must identify a suitable key. See the
@@ -131,6 +139,43 @@ WHEN MATCHED THEN UPDATE SET balance = t.balance + s.delta
 WHEN NOT MATCHED THEN INSERT (id, balance) VALUES (s.id, s.delta)
 RETURNING t.id, t.balance;
 ```
+
+Use a row constructor to update several columns from the same original row.
+For example, this swaps two values and resets a third to its declared default.
+
+```sql
+UPDATE inventory SET (reserved, available) = (available, reserved),
+                     note = DEFAULT
+WHERE id = 7
+RETURNING *;
+```
+
+`ROW(available, reserved)` also works. Each target must occur once, and
+the number of expressions must match the target list. A subquery cannot
+supply a row assignment yet.
+
+To apply different changes by key in one statement, join a small set of values.
+
+```sql
+UPDATE inventory AS t
+SET available = t.available + v.delta
+FROM (VALUES (7, 2), (9, -1)) AS v(id, delta)
+WHERE t.id = v.id
+RETURNING t.id, t.available;
+```
+
+On one flat declared table in an embedded session, `INSERT`, `UPDATE` and
+`DELETE` with `RETURNING *` return the target columns in declaration order.
+`RETURNING t.*` does the same for target alias `t`. Use `RETURNING "$doc"`
+to get one document. For `MERGE`, name the columns you need. Its
+`RETURNING *` still yields only the target document.
+
+For joined updates and deletes, use `RETURNING t.*` or name target columns.
+PostgreSQL also includes the joined sources in a bare `RETURNING *`.
+VibeDB rejects that form and source projections before writing. Row-store
+tables without a declared primary key keep separate identities for duplicate
+rows. Each target changes at most once per statement. Ensure at most one
+source matches each target if the source values differ.
 
 - Embedded SQL supports `UPDATE ... FROM`, `DELETE ... USING`, SQL:2003 /
   PostgreSQL 15+ `MERGE INTO` (`WHEN [NOT] MATCHED [AND ...] THEN UPDATE |
@@ -154,6 +199,17 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
+- On one flat declared table, `SELECT * FROM scores` and
+  `SELECT s.* FROM scores AS s` return the declared columns in catalog order.
+  Use `SELECT "$doc" FROM scores` for one document including undeclared fields.
+  Schemaless tables and tables with nested field declarations keep their document projection.
+  Catalogs created before column order was recorded retain their stored order.
+- In memory and file sessions, a join can use an unqualified column if
+  every source is a declared table and exactly one declares that column.
+  Given `tickets(ticket, seat)` and `fares(fare, price)`, use
+  `SELECT seat, price FROM tickets, fares WHERE ticket = fare`.
+  Qualify shared names, derived columns and paths in schemaless joins.
+  For portable SQL across embedded and RF3 sessions, use table aliases.
 - For both `SELECT` and the combined result of `UNION`, `INTERSECT` or
   `EXCEPT`, you can use `OFFSET n ROWS FETCH NEXT m ROWS ONLY`.
   `FETCH FIRST ROW ONLY` returns at most one row. Use either `LIMIT` or

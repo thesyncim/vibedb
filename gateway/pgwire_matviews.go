@@ -229,7 +229,7 @@ func tryExpandSingleTableMatViewWildcard(
 			proj.WriteString(", ")
 		}
 		proj.WriteString(qualifier)
-		proj.WriteString(quoteSQLIdentifier(c))
+		writeViewProjectionColumn(&proj, c, c)
 	}
 	expanded, ok := applySQLTextEdits(querySQL, []sqlTextEdit{{
 		start:       wStart,

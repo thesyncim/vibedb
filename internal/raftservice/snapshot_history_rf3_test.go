@@ -186,9 +186,9 @@ func TestRF3CrossGroupReadBatchFracturesADurableWrite(t *testing.T) {
 		result, err := reader.ReadSQLBatch(ctx, gateway.ReplicatedSQLBatchReadRequest{
 			MaxResultBytes: 1 << 20,
 			Queries: []gateway.Query{
-				{SQL: `SELECT * FROM orders_a WHERE id = ?`, Class: gateway.ClassInteractive,
+				{SQL: `SELECT "$doc" FROM orders_a WHERE id = ?`, Class: gateway.ClassInteractive,
 					Params: []shardservice.Param{shardservice.StringParam(id)}},
-				{SQL: `SELECT * FROM orders_b WHERE id = ?`, Class: gateway.ClassInteractive,
+				{SQL: `SELECT "$doc" FROM orders_b WHERE id = ?`, Class: gateway.ClassInteractive,
 					Params: []shardservice.Param{shardservice.StringParam(id)}},
 			},
 		})

@@ -50,13 +50,13 @@ func TestInsertReturningDatabaseSQL(t *testing.T) {
 
 	var document []byte
 	if err := db.QueryRow(
-		`INSERT INTO users VALUES (?) RETURNING *`,
+		`INSERT INTO users VALUES (?) RETURNING "$doc"`,
 		`{"id":"c","name":"Lin","score":11}`,
 	).Scan(&document); err != nil {
 		t.Fatal(err)
 	}
 	if string(document) != `{"id":"c","name":"Lin","score":11}` {
-		t.Fatalf("RETURNING * = %s", document)
+		t.Fatalf("RETURNING $doc = %s", document)
 	}
 	assertSurfaceCount(t, db, `SELECT COUNT(*) FROM users`, 3)
 }

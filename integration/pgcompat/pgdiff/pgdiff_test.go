@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibedb/integration/pgcompat/pgdiff"
 	"github.com/thesyncim/vibedb/pgwire"
 	vibedriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 func TestParseDSN(t *testing.T) {
@@ -199,6 +199,21 @@ func TestCanonicalizeAndCompare(t *testing.T) {
 		}
 	})
 
+	t.Run("statement_outcome", func(t *testing.T) {
+		for _, tc := range []struct {
+			ref, got pgdiff.QueryResult
+			kind     pgdiff.MismatchKind
+		}{
+			{pgdiff.QueryResult{CommandTag: "UPDATE 2"}, pgdiff.QueryResult{CommandTag: "UPDATE 0"}, pgdiff.MismatchCommandTag},
+			{pgdiff.QueryResult{TxStatus: 'T'}, pgdiff.QueryResult{TxStatus: 'I'}, pgdiff.MismatchTransaction},
+			{pgdiff.QueryResult{Err: &pgdiff.PGError{Code: "23503"}}, pgdiff.QueryResult{Err: &pgdiff.PGError{Code: "23505"}}, pgdiff.MismatchErrorAgreement},
+		} {
+			if cmp := pgdiff.CompareResults(tc.ref, tc.got, false); cmp.Match || cmp.Kind != tc.kind {
+				t.Fatalf("want %s, got %+v", tc.kind, cmp)
+			}
+		}
+	})
+
 	t.Run("non_finite_number_strict_weak_order_and_bag", func(t *testing.T) {
 		cols := []pgdiff.ColumnDesc{{Name: "x", TypeOID: pgdiff.OIDFloat8}}
 		vals := []pgdiff.CanonicalValue{
@@ -376,15 +391,18 @@ func TestSelfDifferentialInProcessVibeDB(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	report, err := pgdiff.Run(ctx, pgdiff.Config{
-		PostgresDSN:         dsnA,
-		VibeDBDSN:           dsnB,
+	dial := func(dsn string) pgdiff.EndpointDialer {
+		return func(ctx context.Context) (*pgdiff.Client, error) {
+			return pgdiff.Dial(ctx, dsn)
+		}
+	}
+	report, err := pgdiff.RunWithDialers(ctx, pgdiff.Config{
 		Seeds:               4,
 		QueriesPerSeed:      50,
 		BaseSeed:            0x5649424544423031,
 		QueryTimeout:        10 * time.Second,
 		StopOnFirstMismatch: true,
-	})
+	}, dial(dsnA), dial(dsnB))
 	if err != nil {
 		t.Fatalf("self-differential run failed: %v", err)
 	}

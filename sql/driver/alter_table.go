@@ -130,7 +130,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, t.meta.Indexes, schema, true,
-			addedGeneratedPath, addedGeneratedExpr, mutateAddedMeta,
+			addedGeneratedPath, addedGeneratedExpr, mutateAddedMeta, nil,
 		); err != nil {
 			return err
 		}
@@ -174,10 +174,15 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		if err := d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true); err != nil {
+		key, ok := unescapeTopLevelPointerKey(definition.Field.Path)
+		if !ok {
+			return fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
+		}
+		if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, "", "", nil,
+			&schemaDDLTransform{dropKey: key}); err != nil {
 			return err
 		}
-		return d.dropOwnedColumnSequencesLocked(definition.Table, strings.TrimPrefix(definition.Field.Path, "/"))
+		return d.dropOwnedColumnSequencesLocked(definition.Table, key)
 	case sqlast.AlterSetNotNull:
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = true
@@ -214,8 +219,10 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return err
 		}
 		exactNumeric := false
+		sqlType := ""
 		if alt := statement.Tree().AlterTable; alt != nil {
 			exactNumeric = alt.Column.ExactNumeric
+			sqlType = alt.Column.SQLType
 		}
 		targetPtr := definition.Field.Path
 		return d.replaceTableStorageWithGeneratedLockedContext(
@@ -224,10 +231,11 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				for i := range sm.Fields {
 					if sm.Fields[i].Path == targetPtr {
 						sm.Fields[i].ExactNumeric = exactNumeric
+						sm.Fields[i].SQLType = sqlType
 						break
 					}
 				}
-			},
+			}, nil,
 		)
 	case sqlast.AlterRenameColumn:
 		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
@@ -239,7 +247,11 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
 			)
 		}
-		newPtr := "/" + definition.NewName
+		oldKey, ok := unescapeTopLevelPointerKey(definition.Field.Path)
+		if !ok {
+			return fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
+		}
+		newPtr := string(appendUpdateColumnPointer(nil, definition.NewName))
 		var renamedMeta schemaFieldMeta
 		if t.meta != nil && t.meta.Schema != nil {
 			for _, f := range t.meta.Schema.Fields {
@@ -282,12 +294,13 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, renamedIndexes, schema, true, "", "", mutateRenamedMeta,
+			&schemaDDLTransform{renameOldKey: oldKey, renameNewKey: definition.NewName},
 		); err != nil {
 			return err
 		}
 		return d.updateRenamedColumnMetadataLocked(
 			definition.Table,
-			strings.TrimPrefix(definition.Field.Path, "/"),
+			oldKey,
 			definition.NewName,
 			newPtr,
 			renamedMeta,
@@ -709,27 +722,69 @@ func (d *database) attachAddedColumnMetadataLocked(
 	return nil
 }
 
+// The storage schema sorts paths for stable hashing. The SQL catalog keeps
+// declaration order so SELECT * and positional INSERT agree across reopen.
+// Only DDL builds this temporary lookup. No ordinal is stored per field.
+func (m *schemaMeta) fieldPositions() map[string]int {
+	positions := make(map[string]int, len(m.Fields))
+	for i := range m.Fields {
+		positions[m.Fields[i].Path] = i
+	}
+	return positions
+}
+
+func (m *schemaMeta) moveField(positions map[string]int, from, to int) {
+	if from != to {
+		m.Fields[to], m.Fields[from] = m.Fields[from], m.Fields[to]
+		positions[m.Fields[from].Path] = from
+		positions[m.Fields[to].Path] = to
+	}
+}
+
+func schemaMetaForCreate(schema *store.Schema, ct *sqlast.CreateTableStmt) *schemaMeta {
+	m := schemaMetaFrom(schema)
+	if m == nil || ct == nil || len(m.Fields) < 2 {
+		return m
+	}
+	positions := m.fieldPositions()
+	var buf [128]byte
+	n := 0
+	for i := range ct.Columns {
+		if path := ct.Columns[i].Path; path != nil {
+			if at, ok := positions[string(path.AppendPointer(buf[:0]))]; ok && at >= n {
+				m.moveField(positions, at, n)
+				n++
+			}
+		}
+	}
+	return m
+}
+
+// Keep surviving fields in their SQL order. A newly added field follows
+// them. The compiled schema supplies the new type mask and nullability.
 func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 	if dst == nil || src == nil || len(dst.Fields) == 0 || len(src.Fields) == 0 {
 		return
 	}
-	byPath := make(map[string]schemaFieldMeta, len(src.Fields))
-	for _, f := range src.Fields {
-		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" || f.ExactNumeric {
-			byPath[f.Path] = f
+	positions := dst.fieldPositions()
+	n, missing := 0, -1
+	for i, old := range src.Fields {
+		at, ok := positions[old.Path]
+		if !ok {
+			missing = i
+			continue
 		}
+		dst.moveField(positions, at, n)
+		old.Types, old.Required = dst.Fields[n].Types, dst.Fields[n].Required
+		dst.Fields[n] = old
+		n++
 	}
-	if len(byPath) == 0 {
-		return
-	}
-	for i := range dst.Fields {
-		if prev, ok := byPath[dst.Fields[i].Path]; ok {
-			dst.Fields[i].DefaultSQL = prev.DefaultSQL
-			dst.Fields[i].Identity = prev.Identity
-			dst.Fields[i].IdentitySequence = prev.IdentitySequence
-			dst.Fields[i].GeneratedExpr = prev.GeneratedExpr
-			dst.Fields[i].ExactNumeric = prev.ExactNumeric
-		}
+	// A single-column rename leaves exactly one new path at the end.
+	// Keep the column at its old SQL ordinal.
+	if missing >= 0 && len(dst.Fields) == len(src.Fields) && n+1 == len(dst.Fields) {
+		renamed := dst.Fields[n]
+		copy(dst.Fields[missing+1:], dst.Fields[missing:n])
+		dst.Fields[missing] = renamed
 	}
 }
 
@@ -804,7 +859,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 			changed = true
 		}
 	}
-	oldPtr := "/" + oldColName
+	oldPtr := string(appendUpdateColumnPointer(nil, oldColName))
 	for i := range t.meta.ForeignKeys {
 		for j := range t.meta.ForeignKeys[i].Columns {
 			if t.meta.ForeignKeys[i].Columns[j] == oldPtr {

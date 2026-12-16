@@ -1004,7 +1004,7 @@ func (run *txnHistoryRun) read(round, client int, plan txnHistoryPlan) {
 	request := gateway.ReplicatedSQLBatchReadRequest{MaxResultBytes: 1 << 20}
 	for _, cell := range plan.cells {
 		request.Queries = append(request.Queries, gateway.Query{
-			SQL: `SELECT * FROM ` + cell.Table + ` WHERE id = ?`, Class: gateway.ClassInteractive,
+			SQL: `SELECT "$doc" FROM ` + cell.Table + ` WHERE id = ?`, Class: gateway.ClassInteractive,
 			Params: []shardservice.Param{shardservice.StringParam(cell.Key)},
 		})
 	}

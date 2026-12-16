@@ -121,7 +121,7 @@ func TestRawMessageDocumentParameterUsesDatabaseSQLBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var raw []byte
-	if err := db.QueryRow(`SELECT * FROM docs WHERE id = ?`, "raw").Scan(&raw); err != nil {
+	if err := db.QueryRow(`SELECT d."$doc" FROM docs AS d WHERE id = ?`, "raw").Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if string(raw) != string(document) {

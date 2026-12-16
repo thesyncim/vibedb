@@ -876,7 +876,7 @@ func (s *postgresSession) takeCachedRead(
 	}
 	materialize := func(c *postgresReadCache) *postgresStatement {
 		statement := &postgresStatement{
-			session: s, compiled: c.compiled, tree: c.tree,
+			session: s, compiled: c.compiled, tree: c.tree, cacheText: c.text,
 			explain:             c.explain,
 			analyze:             c.analyze,
 			paramTypes:          c.resultParamTypes,
@@ -906,7 +906,7 @@ func (s *postgresSession) takeCachedRead(
 func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 	if s == nil || s.txDDL != nil || s.state == driver.SessionClosed || statement == nil ||
 		statement.compiled == nil || statement.local || statement.txDDLLocal || len(statement.virtualCatalogDeps) != 0 ||
-		len(statement.compiled.SQL()) > maxPostgresReadCacheSQLBytes ||
+		len(statement.compiled.SQL()) > maxPostgresReadCacheSQLBytes || len(statement.cacheText) > maxPostgresReadCacheSQLBytes ||
 		statement.compiled.NumParams() > maxPostgresReadCacheParameters {
 		return false
 	}
@@ -920,7 +920,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		s.readCacheExtra[0] = s.readCache
 	}
 	s.readCache = postgresReadCache{
-		text:              statement.compiled.SQL(),
+		text:              statement.cacheText,
 		parameterTypes:    statement.cacheParameterTypes,
 		compiled:          statement.compiled,
 		tree:              statement.tree,
@@ -1047,12 +1047,17 @@ func (s *postgresSession) prepare(
 	// retained routing must share an owned, immutable SQL identity. Cache hits
 	// above already own their text and need no additional copy.
 	text = strings.Clone(text)
+	cacheText := text
 	if rewritten, ok := rewriteInfoSchemaSequencesSQL(text); ok {
 		text = rewritten
 	}
 	var parser sqlast.Parser
 	var parsed sqlast.Statement
-	err := parser.ParseStatement(&parsed, text)
+	var snapshot *Snapshot
+	if s.txDDL == nil && !s.hasActiveTempTables() && s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+		snapshot = s.backend.Executor.catalog.Current()
+	}
+	err := snapshot.parseSQL(ctx, &parser, &parsed, text)
 	if err != nil {
 		return nil, err
 	}
@@ -1096,7 +1101,7 @@ func (s *postgresSession) prepare(
 		if changed {
 			var expandedParsed sqlast.Statement
 			var expandedParser sqlast.Parser
-			if parseErr := expandedParser.ParseStatement(&expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
+			if parseErr := snapshot.parseSQL(ctx, &expandedParser, &expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
 				text = expanded
 				parsed = expandedParsed
 			}
@@ -1111,11 +1116,18 @@ func (s *postgresSession) prepare(
 		if changed {
 			var expandedParsed sqlast.Statement
 			var expandedParser sqlast.Parser
-			if parseErr := expandedParser.ParseStatement(&expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
+			if parseErr := snapshot.parseSQL(ctx, &expandedParser, &expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
 				text = expanded
 				parsed = expandedParsed
 			}
 		}
+	}
+	if projected, ok := snapshot.documentProjection(text, parsed.Select); ok {
+		var projectedParser sqlast.Parser
+		if err := snapshot.parseSQL(ctx, &projectedParser, &parsed, projected); err != nil {
+			return nil, err
+		}
+		text = projected
 	}
 	tree := parsed.Select
 	var compiled *query.Statement
@@ -1225,7 +1237,7 @@ func (s *postgresSession) prepare(
 		}
 	}
 	statement := &postgresStatement{
-		session: s, compiled: compiled, tree: tree, local: local,
+		session: s, compiled: compiled, tree: tree, local: local, cacheText: cacheText,
 		explain:           parsed.Explain,
 		analyze:           parsed.Analyze,
 		paramTypes:        postgresSelectParameterTypes(compiled),
@@ -1329,6 +1341,8 @@ func postgresSelectParameterTypes(statement *query.Statement) []driver.ParamType
 }
 
 type postgresStatement struct {
+	// Cache under the client's SQL even when a view or document read rewrites the dispatched text.
+	cacheText          string
 	session            *postgresSession
 	compiled           *query.Statement
 	tree               *sqlast.SelectStmt
@@ -1423,6 +1437,7 @@ func (p *postgresStatement) Close() error {
 	}
 	p.paramTypes = nil
 	p.cacheParameterTypes = nil
+	p.cacheText = ""
 	delete(p.session.statements, p)
 	return nil
 }

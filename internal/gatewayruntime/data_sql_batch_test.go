@@ -158,6 +158,7 @@ func newSQLBatchWireFixture(
 		})
 	}
 	request := serveRequest{Op: "read_batch", MaxResultBytes: 1 << 20}
+	var declarations []gateway.ReplicatedTableDeclaration
 	for pointIndex := range pointCount {
 		groupIndex := pointIndex
 		if sameGroupRelations {
@@ -177,13 +178,15 @@ func newSQLBatchWireFixture(
 			LogicalSchemaDigest: replication.Digest{0x19}, MaxKeyBytes: 256,
 			MaxDocumentBytes: 1 << 20,
 		})
-		request.Statements = append(request.Statements, serveStatement{
-			SQL:    "SELECT * FROM " + table + " WHERE id = ?",
-			Params: []serveParam{{Kind: "string", Text: fmt.Sprintf("key-%03d", pointIndex)}},
-		})
+		if sameGroupRelations {
+			declarations = append(declarations, gateway.ReplicatedTableDeclaration{
+				Table: table, CreateTable: "CREATE TABLE " + table + " (id TEXT PRIMARY KEY, score INTEGER)",
+			})
+		}
+		request.Statements = append(request.Statements, rf3FixturePointStatement(table, fmt.Sprintf("key-%03d", pointIndex)))
 	}
 	snapshot, err := gateway.NewSnapshotWithReplicatedTableMetadata(
-		config, endpoints, 5, nil, nil, descriptors, profiles,
+		config, endpoints, 5, nil, nil, descriptors, profiles, declarations,
 	)
 	if err != nil {
 		t.Fatal(err)

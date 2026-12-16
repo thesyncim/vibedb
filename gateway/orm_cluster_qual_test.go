@@ -594,6 +594,25 @@ func TestORMClusterUpsertReturningTypedParamsAndSavepointRecovery(t *testing.T) 
 		t.Fatalf("standalone upsert insert row = %v", r1)
 	}
 
+	// Both star forms must describe and return the same typed columns as
+	// the explicit RETURNING list, in declaration order.
+	for _, text := range []string{
+		`SELECT * FROM accounts WHERE id = 1`,
+		`SELECT a.* FROM accounts AS a WHERE a.id = 1`,
+	} {
+		result := c.query(t, text)
+		wireRequireOK(t, result, 'I')
+		if got := wireColumnNames(t, result); !slices.Equal(got, []string{"id", "email", "name", "active", "balance", "meta", "created_at", "u", "raw"}) {
+			t.Fatalf("%s names=%q", text, got)
+		}
+		if got := decodeWireRowDescOIDs(t, result); !slices.Equal(got, wantRetOIDs) {
+			t.Fatalf("%s OIDs=%v want %v", text, got, wantRetOIDs)
+		}
+		if got := wireRows(t, result); len(got) != 1 || !slices.Equal(got[0], r1[0]) {
+			t.Fatalf("%s rows=%q want %q", text, got, r1)
+		}
+	}
+
 	// Execute standalone ON CONFLICT DO UPDATE (using COALESCE + arithmetic + EXCLUDED JSONB!).
 	typedProtocolPipeline(c.conn,
 		wireExtendedBindParamsFrame("", "upsert_acc", [][]byte{

@@ -386,7 +386,7 @@ func (c *rowDescCatalog) ensureTableCols(idx int) map[string]rowDescTableCol {
 	info := &c.tables[idx]
 	cols := make(map[string]rowDescTableCol, len(info.Columns)+1)
 	attnum := int32(0)
-	// 1. Declared schema columns in canonical order, skipping duplicates.
+	// 1. Declared schema columns in catalog order, skipping duplicates.
 	for i := range info.Columns {
 		p := info.Columns[i].Path
 		if _, dup := cols[p]; dup {
@@ -460,7 +460,7 @@ func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTab
 // ColumnInfo (when present) on info, matching sql/driver's pg_attribute layout.
 func lookupTableColumn(info sqldriver.TableInfo, pointer string) (attrNum int16, col sqldriver.ColumnInfo, hasCol bool, ok bool) {
 	attnum := int32(0)
-	// 1. Declared schema columns in canonical order, skipping duplicates.
+	// 1. Declared schema columns in catalog order, skipping duplicates.
 	for i := range info.Columns {
 		p := info.Columns[i].Path
 		dup := false
@@ -811,6 +811,20 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	}
 	if sel == nil || len(sel.Columns) == 0 {
 		return
+	}
+	// These built-ins return PostgreSQL int4, including calls with no FROM
+	// clause. A UNION may widen the output beyond the first branch's type.
+	if applyTyped && allowOID && len(cols) == len(sel.Columns) {
+		for i := range sel.Columns {
+			expr := sel.Columns[i].Scalar
+			if expr == nil || expr.Kind != sqlast.ScalarFunc || len(expr.Whens) != 1 {
+				continue
+			}
+			switch expr.Value.Text {
+			case "length", "char_length", "character_length", "octet_length":
+				cols[i].typ = typeInt4
+			}
+		}
 	}
 	hasPhys := hasPhysicalSource(sel, dmlTable, 0)
 	if !hasCandidateColumn(sel) || (!hasPhys && (!applyTyped || !hasEnrichableSource(sel, dmlTable, true, 0))) {
@@ -1292,7 +1306,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 	}
 
 	// Check whether every wildcard stayed an unexpanded whole-document column
-	// (the standard VibeDB representation for SELECT * / RETURNING * on tables).
+	// (explicit "$doc", a nested declaration or a schemaless table).
 	if len(sel.Columns) == len(cols) {
 		allUnexpanded := true
 		for i := range sel.Columns {

@@ -42,8 +42,8 @@ func main() {
 	server, err := pgwire.NewServer(database, pgwire.Options{
 		// This executable only binds to loopback and exists solely for a local
 		// disposable test target. Trust is deliberately explicit.
-		Auth:     pgwire.Trust(),
-		Database: "",
+		Auth:                pgwire.Trust(),
+		DefaultTypedResults: true,
 	})
 	if err != nil {
 		log.Fatalf("create pgwire server: %v", err)

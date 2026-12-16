@@ -499,7 +499,7 @@ func qualificationQuery() []byte {
 	// Legacy query would use SQL endpoints and would not qualify a ReadIndex.
 	raw, _ := vibejson.Marshal(&queryRequest{Op: "read_batch", Class: "interactive",
 		MaxResultBytes: qualificationMaxResponseBytes,
-		Statements: []qualifyStatement{{SQL: "SELECT * FROM documents WHERE id = ?",
+		Statements: []qualifyStatement{{SQL: `SELECT "$doc" FROM documents WHERE id = ?`,
 			Params: []qualifyParam{{Kind: "string", Text: "kind-proof"}}}}})
 	return raw
 }

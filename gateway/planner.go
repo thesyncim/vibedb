@@ -254,7 +254,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	if ctx != nil {
 		plan.parser.SetCancellationCheck(ctx.Err)
 	}
-	err := plan.parser.ParseStatement(&plan.statement, sqlText)
+	err := s.parseSQL(ctx, &plan.parser, &plan.statement, sqlText)
 	// PreparedPlan owns parser-backed AST storage for its lifetime, but it must
 	// not retain a request context after parsing or call it during concurrent
 	// binds and cache hits.

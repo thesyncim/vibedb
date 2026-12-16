@@ -27,12 +27,13 @@ func TestORMCompatEdge_SelectStarForUpdate(t *testing.T) {
 	defer func() { _ = tx1.Rollback() }()
 
 	// SELECT * FOR UPDATE must lock row 1 using its real primary key!
-	var doc1 string
-	if err := tx1.QueryRowContext(ctx, `SELECT * FROM jobs WHERE id = 1 FOR UPDATE`).Scan(&doc1); err != nil {
+	var id1 int64
+	var state, payload string
+	if err := tx1.QueryRowContext(ctx, `SELECT * FROM jobs WHERE id = 1 FOR UPDATE`).Scan(&id1, &state, &payload); err != nil {
 		t.Fatalf("tx1 SELECT * FOR UPDATE: %v", err)
 	}
-	if doc1 == "" {
-		t.Fatal("tx1 SELECT * returned empty doc")
+	if id1 != 1 || state != "queued" || payload != "p1" {
+		t.Fatalf("locked row = %d, %q, %q", id1, state, payload)
 	}
 
 	tx2, err := db.BeginTx(ctx, &gosql.TxOptions{Isolation: gosql.LevelReadCommitted})
@@ -42,8 +43,7 @@ func TestORMCompatEdge_SelectStarForUpdate(t *testing.T) {
 	defer func() { _ = tx2.Rollback() }()
 
 	// NOWAIT on row 1 must fail with ErrLockNotAvailable (55P03)!
-	var doc2 string
-	err = tx2.QueryRowContext(ctx, `SELECT * FROM jobs WHERE id = 1 FOR UPDATE NOWAIT`).Scan(&doc2)
+	err = tx2.QueryRowContext(ctx, `SELECT * FROM jobs WHERE id = 1 FOR UPDATE NOWAIT`).Scan(&id1, &state, &payload)
 	if !errors.Is(err, ErrLockNotAvailable) {
 		t.Fatalf("tx2 SELECT * FOR UPDATE NOWAIT on locked row 1 = %v, want ErrLockNotAvailable", err)
 	}

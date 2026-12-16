@@ -219,7 +219,9 @@ func cellFromScalar(s scalar) Cell {
 	case kindString:
 		return Cell{kind: TypeString, text: s.sval, raw: s.raw}
 	default:
-		return Cell{kind: TypeJSON, raw: s.raw}
+		// A joined mutation can carry the storage key beside a whole
+		// target document. SQL text access remains exclusive to TypeString.
+		return Cell{kind: TypeJSON, raw: s.raw, text: s.sval}
 	}
 }
 

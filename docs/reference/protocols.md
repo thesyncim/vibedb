@@ -49,6 +49,18 @@ control). Recognized `op` values:
   `cluster_nodes`, `cluster_join`, `cluster_rebalance`, `cluster_decommission`,
   `cluster_status`, and `ddl_forward` (gateway-to-gateway DDL forwarding).
 
+For `read_batch`, select `"$doc"` and bind every primary-key column by
+equality. This reads one whole document per statement, even on a table
+with declared SQL columns. Use `query` for `SELECT *` or individual fields.
+
+```json
+{"op":"read_batch","class":"interactive","max_result_bytes":65536,"statements":[{"sql":"SELECT \"$doc\" FROM documents WHERE id = ?","params":[{"kind":"string","text":"doc-7"}]}]}
+```
+
+The `found` and `documents` arrays follow statement order. Missing keys
+have `false` and `null` in the same position. Each entry in `observations`
+reports the read position for one replication group.
+
 ## RF3 native service and static shard
 
 - **RF3 native:** Binary v1 frames carrying exact capability and serving

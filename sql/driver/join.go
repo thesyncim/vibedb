@@ -655,6 +655,17 @@ func joinTableNames(statement *sqlast.SelectStmt) []string {
 	return names
 }
 
+// Memory tables have exact row counts even without ANALYZE. Supplying
+// them lets the planner promote WHERE equalities in a comma join to hash
+// keys before any intermediate rows are built.
+func (c *conn) tempJoinStats(name string) (planner.JoinTableStats, bool) {
+	t := c.lookupTempTable(name)
+	if t == nil {
+		return planner.JoinTableStats{}, false
+	}
+	return planner.JoinTableStats{RowCount: uint64(len(t.docs))}, true
+}
+
 // optimizePreparedJoins wires persisted ANALYZE HLL/min-max statistics (or
 // exact table row-count fallbacks when ANALYZE has not run) into
 // statement's cost-based join order and build-side selection.

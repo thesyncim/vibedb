@@ -127,11 +127,11 @@ func TestDerivedTableSyntaxErrorsArePrecise(t *testing.T) {
 	runRejections(t, []rejection{
 		{
 			name: "empty body", src: `SELECT * FROM () AS d`, pos: 15,
-			want: "expected SELECT after '('",
+			want: "expected SELECT, WITH or VALUES in a derived table",
 		},
 		{
 			name: "non SELECT body", src: `SELECT * FROM (docs) AS d`, pos: 15,
-			want: "expected SELECT after '('",
+			want: "expected SELECT, WITH or VALUES in a derived table",
 		},
 		{
 			name: "missing alias", src: `SELECT * FROM (SELECT * FROM docs)`, pos: 34,
@@ -159,7 +159,7 @@ func TestDerivedTableSyntaxErrorsArePrecise(t *testing.T) {
 		},
 		{
 			name: "double opening parenthesis", src: `SELECT * FROM ((SELECT * FROM docs)) AS d`, pos: 15,
-			want: "expected SELECT after '('",
+			want: "expected SELECT, WITH or VALUES in a derived table",
 		},
 	})
 }
@@ -324,4 +324,28 @@ func positionsOf(src string, needle byte) []int {
 		}
 	}
 	return positions
+}
+
+func TestValuesDerivedTableColumns(t *testing.T) {
+	var parser Parser
+	var stmt Statement
+	for _, tc := range []struct{ list, left, right string }{
+		{"(i,j)", "i", "j"},
+		{`("a/b")`, "a/b", "column2"},
+		{"", "column1", "column2"},
+	} {
+		src := "SELECT v.* FROM (VALUES(?,20),(2,?)) AS v" + tc.list
+		if err := parser.ParseStatement(&stmt, src); err != nil {
+			t.Fatal(src, err)
+		}
+		child := stmt.Select.From[0].Query
+		if child.Params != 2 || len(child.Columns) != 2 || child.Columns[0].Alias != tc.left || child.Columns[1].Alias != tc.right || child.Set.Outputs[0].Name != tc.left || child.Set.Outputs[1].Name != tc.right {
+			t.Fatalf("%s: %+v", src, child)
+		}
+	}
+	for _, suffix := range []string{"(x,y,z)", "()", "(a,)", "(a b)"} {
+		if err := parser.ParseStatement(&stmt, "SELECT v.* FROM (VALUES(1,2)) AS v"+suffix); err == nil {
+			t.Fatalf("accepted aliases %s", suffix)
+		}
+	}
 }

@@ -634,19 +634,17 @@ func (p *Parser) parseScalarCondition(
 		Kind: ExprScalarCompare, Op: op, Column: -1,
 		ScalarLeft: left, ScalarRight: right, Pos: pos,
 	}
-	if lowerTypedConstantPathComparison(node) {
+	if lowerConstantPathComparison(node) {
 		return node, nil
 	}
 	lowerTextPathEquality(node)
 	return node, nil
 }
 
-// lowerTypedConstantPathComparison keeps PostgreSQL typed-string constants on
-// the established path/literal predicate lane in WHERE, CASE, and JOIN. Their
-// input conversion already happened while parsing type 'string', so retaining
-// a scalar expression would add per-row work and forfeit native pushdown. When
-// the constant is on the left, reverse the operator to retain Path <op> Value.
-func lowerTypedConstantPathComparison(node *Expr) bool {
+// lowerConstantPathComparison keeps typed constants and reversed numeric
+// comparisons on the same path/literal plan as their forward forms. This
+// lets the join planner filter a table before building intermediate rows.
+func lowerConstantPathComparison(node *Expr) bool {
 	if node == nil || node.Kind != ExprScalarCompare {
 		return false
 	}
@@ -660,9 +658,12 @@ func lowerTypedConstantPathComparison(node *Expr) bool {
 		}
 		return false
 	}
-	value, typed := directTypedConstantOperand(node.ScalarLeft)
 	path, ok := scalarPathExpression(node.ScalarRight)
-	if !typed || !ok {
+	if !ok {
+		return false
+	}
+	value, typed := directTypedConstantOperand(node.ScalarLeft)
+	if !typed && (node.ScalarLeft == nil || node.ScalarLeft.Kind != ScalarLiteral || value.Kind != OperandNumber) {
 		return false
 	}
 	*node = Expr{
@@ -2528,9 +2529,16 @@ func (p *Parser) parseInTail(
 		if !p.atSimpleInOperand() {
 			return p.parseInExprListTail(ctx, agg, path, pos, operatorPos, negated, p.opScratch[base:])
 		}
-		value, err := p.parseOperand()
-		if err != nil {
-			return nil, err
+		var value Operand
+		if p.atKeyword(kwNull) {
+			value = Operand{Kind: OperandNull, Pos: p.tok.pos}
+			p.advance()
+		} else {
+			var err error
+			value, err = p.parseOperand()
+			if err != nil {
+				return nil, err
+			}
 		}
 		p.opScratch = append(p.opScratch, value)
 		if p.tok.kind != tokComma {
@@ -2795,6 +2803,7 @@ func (p *Parser) parseSubqueryScopedInternal(
 	child := p.nested.parsers[p.nested.used]
 	p.nested.used++
 	child.cancel = p.cancel
+	child.binding = p.binding
 	child.funcResolver = p.funcResolver
 	child.hiddenMutationTable = p.hiddenMutationTable
 	child.hiddenMutationAlias = p.hiddenMutationAlias
@@ -2857,6 +2866,7 @@ func (p *Parser) parseDeferredSelectScalarSubquery(openPos int, exists bool) (*S
 	child := p.nested.parsers[p.nested.used]
 	p.nested.used++
 	child.cancel = p.cancel
+	child.binding = p.binding
 	child.hiddenMutationTable = p.hiddenMutationTable
 	child.hiddenMutationAlias = p.hiddenMutationAlias
 	sub := &child.sel

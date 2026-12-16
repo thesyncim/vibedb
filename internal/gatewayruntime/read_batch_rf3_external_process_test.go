@@ -199,10 +199,10 @@ func readBatchRF3ExternalRequest(t testing.TB) []byte {
 	t.Helper()
 	raw, err := vibejson.Marshal(&serveRequest{Op: "read_batch", Class: "interactive",
 		MaxResultBytes: 1 << 20, Statements: []serveStatement{
-			{SQL: "SELECT * FROM orders_b WHERE id = ?", Params: []serveParam{{Kind: "string", Text: "seed-b"}}},
-			{SQL: "SELECT * FROM orders_a WHERE id = ?", Params: []serveParam{{Kind: "string", Text: "missing-a"}}},
-			{SQL: "SELECT * FROM orders_a WHERE id = ?", Params: []serveParam{{Kind: "string", Text: "seed-a"}}},
-			{SQL: "SELECT * FROM orders_b WHERE id = ?", Params: []serveParam{{Kind: "string", Text: "seed-b"}}},
+			rf3FixturePointStatement("orders_b", "seed-b"),
+			rf3FixturePointStatement("orders_a", "missing-a"),
+			rf3FixturePointStatement("orders_a", "seed-a"),
+			rf3FixturePointStatement("orders_b", "seed-b"),
 		},
 	})
 	if err != nil {

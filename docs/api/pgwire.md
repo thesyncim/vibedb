@@ -3,7 +3,8 @@
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
 Connect a PostgreSQL v3 client to an embedded SQL catalog or an RF3 gateway.
-The server reports `16.0` during startup. Check your queries against the
+The server reports `16.0` during startup. Review the
+[compatibility limits](../status.md#postgresql-compatibility), check the
 [SQL dialect](../reference/sql.md) and test client type conversions.
 For a running example, [start a local cluster](../operations/local-cluster.md).
 
@@ -184,7 +185,11 @@ explains why a lost response needs special handling.
   `COUNT` and integer windows return `int8`; expressions with a SQL scalar type,
   such as `CAST(x AS TEXT)` or a comparison, return native `text`/`bool`, and
   `SET vibedb.typed_results = on` emits native PostgreSQL text and binary wire
-  OIDs. `RowDescription` populates real deterministic `pg_class.oid` table OIDs
+  OIDs. Set `pgwire.Options.DefaultTypedResults` to `true` for typed results
+  when a session starts or a client resets the setting. The default is off.
+  In typed sessions, `length`, `char_length`, `character_length` and
+  `octet_length` return `int4` (OID 23).
+  `RowDescription` populates real deterministic `pg_class.oid` table OIDs
   and 1-based `pg_attribute.attnum` attribute numbers for resolved table and
   view columns (zero for computed expressions). Complete results are
   preflighted before sending the first `DataRow`.

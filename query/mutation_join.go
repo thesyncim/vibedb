@@ -1,0 +1,102 @@
+package query
+
+import (
+	"fmt"
+
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// RunWithTargetKeysInto executes a joined mutation filter while preserving
+// physical keys on the first operand. A table without a declared primary key
+// may have several byte-identical rows, and its key cannot be reconstructed
+// from the document. No user-visible column or JSON field carries the key.
+func (s *Statement) RunWithTargetKeysInto(e *Exec, src Source, args []any) (Cursor, error) {
+	j := s.relationJoin()
+	if j == nil || len(j.operands) == 0 || !j.operands[0].physical {
+		return Cursor{}, fmt.Errorf("query: joined mutation requires a physical target")
+	}
+	target := &j.operands[0]
+	target.captureKey = true
+	defer func() { target.captureKey = false }()
+	return s.RunInto(e, src, args)
+}
+
+// TargetKey returns the borrowed physical key of the current target document
+// produced by RunWithTargetKeysInto. It expires with the cursor.
+func (c *Cursor) TargetKey() string {
+	cell := c.Cell(0)
+	if cell.kind != TypeJSON {
+		return ""
+	}
+	return cell.text
+}
+
+// Materialize the key and document in one pass into the same accounted
+// slabs. For containers the string slot is otherwise unused. Join reordering
+// and fan-out copy the scalar as a unit, preserving physical row identity.
+func (op *relationJoinOperand) materializeMutationTarget(src Source, cancel *CancelFlag, frame *statementFrame) error {
+	const resource = "joined mutation target"
+	op.bound, op.active = nil, 0
+	spool := &op.spool
+	spool.reset()
+	if err := cancellationError(cancel); err != nil {
+		return err
+	}
+	if err := reserveSpoolBytes(frame, resource, &op.active, relationSpoolRetainedBytes(0, 1, 0)); err != nil {
+		return err
+	}
+	if err := spool.beginGrow(0, 1); err != nil {
+		return err
+	}
+	visit := func(key, doc []byte) error {
+		if err := cancellationCheckpoint(cancel, spool.rows); err != nil {
+			return err
+		}
+		if err := reserveSpoolBytes(frame, resource, &op.active, int64(scalarStructBytes)); err != nil {
+			return err
+		}
+		raw, err := spool.appendOwnedBytesGrow(doc, cancel, frame, resource, &op.active)
+		if err != nil {
+			return err
+		}
+		id, err := spool.appendOwnedBytesGrow(key, cancel, frame, resource, &op.active)
+		if err != nil {
+			return err
+		}
+		spool.columns[0] = append(spool.columns[0], scalar{kind: kindContainer, raw: raw, sval: byteview.String(id)})
+		spool.rows++
+		return nil
+	}
+	name := op.ref.Name
+	switch src.kind {
+	case sourceDatabase:
+		snap, ok := src.catalog.Table(name)
+		if !ok {
+			return fmt.Errorf("query: missing mutation target %q", name)
+		}
+		var err error
+		snap.Range(func(key string, doc vibejson.RawValue) bool {
+			err = visit(byteview.Bytes(key), doc.Bytes())
+			return err == nil
+		})
+		if err != nil {
+			return err
+		}
+	case sourceFileDatabase:
+		snap, ok := src.files.Table(name)
+		if !ok {
+			return fmt.Errorf("query: missing mutation target %q", name)
+		}
+		if snap != nil {
+			if err := snap.RangeRaw(visit); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("query: missing mutation catalog for %q", name)
+	}
+	spool.plannedData = spool.dataLen
+	op.bound = spool
+	return nil
+}

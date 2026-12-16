@@ -9,7 +9,7 @@ import (
 )
 
 const selfCorrelatedDriverLeaf = `
-	SELECT o.*
+	SELECT o."$doc"
 	FROM self_catalog_nodes AS o
 	WHERE EXISTS (
 		SELECT 1
@@ -107,7 +107,7 @@ func TestSelfCorrelatedCatalogAutocommitPreparedEmptyAndWrappers(t *testing.T) {
 		}
 	}
 
-	empty := `SELECT o.* FROM self_catalog_empty AS o WHERE EXISTS (` +
+	empty := `SELECT o."$doc" FROM self_catalog_empty AS o WHERE EXISTS (` +
 		`SELECT 1 FROM self_catalog_empty AS i ` +
 		`WHERE i.parent = o.id AND i.active = TRUE)`
 	rows, err = db.Query(empty)
@@ -244,7 +244,7 @@ func TestSelfCorrelatedCatalogTransactionsAndInsertSelect(t *testing.T) {
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		t.Fatalf("autocommit INSERT SELECT affected = %d, want 1", affected)
 	}
-	rows, err = db.Query(`SELECT * FROM self_catalog_matches`)
+	rows, err = db.Query(`SELECT m."$doc" FROM self_catalog_matches AS m`)
 	if err != nil {
 		t.Fatal(err)
 	}

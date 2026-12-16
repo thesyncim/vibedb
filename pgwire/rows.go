@@ -117,6 +117,7 @@ type columnType struct {
 var (
 	typeJSON        = columnType{oid: oidJSON, size: -1}
 	typeJSONB       = columnType{oid: oidJSONB, size: -1}
+	typeInt4        = columnType{oid: oidInt4, size: 4}
 	typeInt8        = columnType{oid: oidInt8, size: 8}
 	typeFloat8      = columnType{oid: oidFloat8, size: 8}
 	typeBool        = columnType{oid: oidBool, size: 1}
@@ -279,11 +280,33 @@ func checkDataRows(cursor query.Cursor, cols []column, formats []int16) error {
 	return nil
 }
 
+// Length functions produce a decimal spelling in the scalar result arena.
+// A binary int4 must be range checked before the first row is sent.
+func int4Cell(cell query.Cell) (int32, bool) {
+	v, ok := cell.Int64()
+	if !ok && cell.Kind() == query.TypeNumber && len(cell.Payload()) != 0 {
+		var err error
+		v, err = parseASCIIInt64(cell.Payload())
+		ok = err == nil
+	}
+	return int32(v), ok && v >= math.MinInt32 && v <= math.MaxInt32
+}
+
 // cellWireSize is the allocation-free size twin of appendDataRow. Keep the two
 // switches exhaustive together: preflight must reject every value appendDataRow
 // would reject, and must return exactly the number of bytes appendDataRow writes.
 func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 	switch typ.oid {
+	case oidInt4:
+		v, ok := int4Cell(cell)
+		if !ok {
+			return 0, newError(sqlstateInternalError, "invalid int4 result")
+		}
+		if format == formatBinary {
+			return 4, nil
+		}
+		var scratch [12]byte
+		return len(strconv.AppendInt(scratch[:0], int64(v), 10)), nil
 	case oidInt8:
 		v, ok := cell.Int64()
 		if !ok {
@@ -493,11 +516,30 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 			rem -= valLen
 			binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
 
-		case oidInt8:
-			v, ok := cell.Int64()
-			if !ok {
-				return dst[:msgStart], newError(sqlstateInternalError,
-					"a column declared int8 produced a value that is not an integer")
+		case oidInt4, oidInt8:
+			var v int64
+			if cols[i].typ.oid == oidInt4 {
+				n, ok := int4Cell(cell)
+				if !ok {
+					return dst[:msgStart], newError(sqlstateInternalError, "invalid int4 result")
+				}
+				if format == formatBinary {
+					if rem < 4 {
+						return dst[:msgStart], newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
+					}
+					rem -= 4
+					dst = append(dst, 0, 0, 0, 4)
+					dst = binary.BigEndian.AppendUint32(dst, uint32(n))
+					continue
+				}
+				v = int64(n)
+			} else {
+				var ok bool
+				v, ok = cell.Int64()
+				if !ok {
+					return dst[:msgStart], newError(sqlstateInternalError,
+						"a column declared int8 produced a value that is not an integer")
+				}
 			}
 			if format == formatBinary {
 				if 8 > rem {

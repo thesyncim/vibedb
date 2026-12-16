@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -196,7 +195,7 @@ func (t *tx) execTxJoinMutationContext(
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := jf.RunInto(&t.conn.exec, source, args)
+	cursor, err := runMutationJoin(jf, &t.conn.exec, source, args, state.incarnation)
 	if err != nil {
 		return nil, err
 	}
@@ -216,8 +215,7 @@ func (t *tx) execTxJoinMutationContext(
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
-			oldDoc := cursor.Cell(0).Payload()
-			key, err := txTableDocumentKey(state, oldDoc, limits.MaxKeyBytes)
+			key, err := txJoinedTargetKey(state, &cursor, limits.MaxKeyBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -249,7 +247,7 @@ func (t *tx) execTxJoinMutationContext(
 			return nil, err
 		}
 		oldDoc := cursor.Cell(0).Payload()
-		key, err := txTableDocumentKey(state, oldDoc, limits.MaxKeyBytes)
+		key, err := txJoinedTargetKey(state, &cursor, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -298,15 +296,17 @@ func (t *tx) execTxJoinMutationContext(
 		if err != nil {
 			return nil, err
 		}
-		newKey, err := txTableDocumentKey(state, patched, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, err
-		}
-		if newKey != key {
-			return nil, fmt.Errorf(
-				"%w: replacement key %q does not match selected key %q",
-				ErrUpdatePrimaryKey, newKey, key,
-			)
+		if txMeta == nil || !isSyntheticRowID(txMeta.PrimaryKey) {
+			newKey, err := txTableDocumentKey(state, patched, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if newKey != key {
+				return nil, fmt.Errorf(
+					"%w: replacement key %q does not match selected key %q",
+					ErrUpdatePrimaryKey, newKey, key,
+				)
+			}
 		}
 		keys = append(keys, key)
 		staged = append(staged, stagedTxMutation{key: key, document: patched})
@@ -380,14 +380,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			extMgr = t.conn.db.extensions
 			customFuncs = t.conn.db.wasmFuncs
 		}
-		var colKeyJSON [][]byte
 		var rowDocBuf []byte
-		if len(tree.Columns) > 0 {
-			colKeyJSON = make([][]byte, len(tree.Columns))
-			for i, col := range tree.Columns {
-				colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
-			}
-		}
 		seenPK := make(map[string]struct{})
 		candidateBytes := 0
 		row := 0
@@ -403,22 +396,8 @@ func (t *tx) execTxInsertUniqueConflictContext(
 				return nil, err
 			}
 			var document []byte
-			if len(colKeyJSON) > 0 {
-				rowDocBuf = append(rowDocBuf[:0], '{')
-				for ci, keyBytes := range colKeyJSON {
-					if ci > 0 {
-						rowDocBuf = append(rowDocBuf, ',')
-					}
-					rowDocBuf = append(rowDocBuf, keyBytes...)
-					rowDocBuf = append(rowDocBuf, ':')
-					cell := cursor.Cell(ci)
-					if cell.IsNull() {
-						rowDocBuf = append(rowDocBuf, "null"...)
-					} else {
-						rowDocBuf = cell.AppendJSON(rowDocBuf)
-					}
-				}
-				rowDocBuf = append(rowDocBuf, '}')
+			if len(prepared.insertSource.fields) > 0 {
+				rowDocBuf = prepared.insertSource.appendRow(rowDocBuf[:0], &cursor, limits.MaxDocumentBytes)
 				document = bytes.Clone(rowDocBuf)
 			} else {
 				cell := cursor.Cell(0)
@@ -742,6 +721,13 @@ func findUniqueConflictRowInTxLocked(
 		return "", dstDoc[:0], false, scanErr
 	}
 	return existingKey, existingDoc, found, nil
+}
+
+func txJoinedTargetKey(state *txTable, cursor *query.Cursor, maxKeyBytes int) (string, error) {
+	if state.incarnation != nil {
+		return joinedTargetKey(state.incarnation, cursor, maxKeyBytes)
+	}
+	return txTableDocumentKey(state, cursor.Cell(0).Payload(), maxKeyBytes)
 }
 
 func txTableDocumentKey(state *txTable, document []byte, maxKeyBytes int) (string, error) {

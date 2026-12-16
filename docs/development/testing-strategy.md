@@ -21,6 +21,14 @@ shows which rows survived a crash.
 | Allocation or concurrency | Run allocation checks and the race detector | [Allocation gate](../../bench/gate/README.md) and [build guide](build-and-test.md) |
 | Deployment | Run the built binaries under process faults | [Qualification workflows](../qualification/README.md) |
 
+### PostgreSQL behavior
+
+Use [PostgreSQL 18.6](../../integration/pgcompat/README.md) to settle dialect
+differences. The live `UPDATE` tests compare returned rows, stored data,
+command tags and SQLSTATEs for temporary and durable tables. The upstream
+regression scripts also check client formatting. Inspect their individual
+results because the runner only enforces exact matches for approved scripts.
+
 ### Check SELECT results against SQLite
 
 [Small regression cases](../../internal/sqllogictest/testdata/sqlite_conditions.test)
@@ -31,7 +39,8 @@ checks each file's SHA-256, verifies the expected answers with SQLite, then
 runs the same queries against VibeDB in memory and on disk. It uses the
 benchmark module's SQLite driver.
 
-Run these commands from the repository root to check the first 5,320 queries.
+Run these commands from the repository root to check all 8,884 queries and
+1,822 setup statements on each engine.
 
 ```sh
 export VIBEDB_SQLITE_SELECT_DIR="$(mktemp -d)"
@@ -39,15 +48,13 @@ rev=c93ac416f05635ff5cc490009add936d9753d01d
 curl -fsSL "https://raw.githubusercontent.com/gregrahn/sqllogictest/$rev/test/select[1-5].test" \
   -o "$VIBEDB_SQLITE_SELECT_DIR/select#1.test"
 cd bench/competitive
-go test ./sqlitecheck -count=1 -v -run '^TestSQLiteSelects$/^select[123]$'
+go test ./sqlitecheck -count=1 -v -timeout 12m
 ```
 
-For all 8,884 queries, run `go test ./sqlitecheck -count=1 -v` in the same
-directory. This reports outstanding differences as failures. Files 4 and 5
-omit column names in their setup inserts. The test supplies those names for
-VibeDB and logs the number of adjusted statements. Every SELECT and expected
-result stays unchanged. Check setup failures first, since a missing table or
-index may affect later queries.
+All three engines receive the same setup statements, queries and expected
+results. The runner reports skipped records and any mismatches as failures.
+Start with setup failures, since a missing table or index may affect later
+queries. To rerun a single file, add `-run '^TestSQLiteSelects$/^select4$'`.
 
 ### Reproduce a seeded failure
 

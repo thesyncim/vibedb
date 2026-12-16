@@ -7,10 +7,14 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+func rf3FixturePointStatement(table, identifier string) serveStatement {
+	return serveStatement{SQL: `SELECT "$doc" FROM ` + table + " WHERE id = ?",
+		Params: []serveParam{{Kind: "string", Text: identifier}}}
+}
+
 func rf3FixturePointRequest(table, identifier string) serveRequest {
 	return serveRequest{Op: "read_batch", Class: "interactive", MaxResultBytes: 1 << 20,
-		Statements: []serveStatement{{SQL: "SELECT * FROM " + table + " WHERE id = ?",
-			Params: []serveParam{{Kind: "string", Text: identifier}}}}}
+		Statements: []serveStatement{rf3FixturePointStatement(table, identifier)}}
 }
 
 // Require the replicated read envelope and a nonzero group cut, not a legacy

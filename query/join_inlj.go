@@ -770,6 +770,7 @@ func (j *statementRelationJoin) prepareOperandFilters(owner *Statement) {
 	}
 	st.whereConjuncts = st.whereConjuncts[:0]
 	if owner.tree.Where == nil {
+		st.extraPrepared = true
 		return
 	}
 	collectWhereConjuncts(owner.tree.Where, &st.whereConjuncts)
@@ -816,8 +817,7 @@ func (j *statementRelationJoin) attachStageExtraWhere(owner *Statement) {
 	for i := range st.stagePlans {
 		st.stagePlans[i].extraWhere = st.stagePlans[i].extraWhere[:0]
 	}
-	var conjuncts []*sqlast.Expr
-	collectWhereConjuncts(owner.tree.Where, &conjuncts)
+	conjuncts := st.whereConjuncts
 
 	for i := range j.stages {
 		stage := &j.stages[i]
@@ -867,8 +867,7 @@ func (j *statementRelationJoin) attachStageExtraWhere(owner *Statement) {
 			}
 		}
 	}
-	// Also prepare operand 0's local expressions against stage 0 for local
-	// filtering on the driving operand.
+	// Single-source filters on scans and probes share the stage 0 evaluator.
 	if len(j.stages) > 0 {
 		for opIdx := range st.operandFilters {
 			for _, expr := range st.operandFilters[opIdx].exprs {
@@ -1475,10 +1474,10 @@ func (j *statementRelationJoin) runWithINLJ(
 		st := j.ensureINLJ()
 		clear(st.operandFiltered)
 		clear(st.stageFiltered)
-		if !st.configured {
-			j.prepareOperandFilters(owner)
-			j.attachStageExtraWhere(owner)
-		} else if !st.extraPrepared {
+		if !st.extraPrepared {
+			if !st.configured {
+				j.prepareOperandFilters(owner)
+			}
 			j.attachStageExtraWhere(owner)
 		}
 	}
@@ -1651,6 +1650,9 @@ func (j *statementRelationJoin) materializeOperandSmart(
 	canPushLocal bool,
 ) error {
 	op := &j.operands[index]
+	if op.captureKey {
+		return op.materializeMutationTarget(src, parent.Options.Cancel, frame)
+	}
 	if op.physical && canPushLocal && idxSource != nil && j.inlj != nil &&
 		index < len(j.inlj.operandFilters) {
 		f := &j.inlj.operandFilters[index]
@@ -1666,7 +1668,51 @@ func (j *statementRelationJoin) materializeOperandSmart(
 			}
 		}
 	}
-	return j.materializeOperandWithProvider(owner, parent, src, idxSource, args, frame, index)
+	if err := j.materializeOperandWithProvider(owner, parent, src, idxSource, args, frame, index); err != nil {
+		return err
+	}
+	if !op.physical || !j.provenDomains || owner.tree.Correlation != nil || owner.correlation != nil ||
+		j.inlj == nil || index >= len(j.inlj.operandFilters) || len(j.stages) == 0 {
+		return nil
+	}
+	f := &j.inlj.operandFilters[index]
+	if f.nullable || len(f.exprs) == 0 || op.bound != &op.spool || len(op.spool.columns) != 1 {
+		return nil
+	}
+	return j.filterScannedOperand(index, f.exprs, args, parent.Options.Cancel)
+}
+
+// filterScannedOperand applies single-source WHERE conjuncts before joining.
+// Its private physical spool owns one document per row. Compact references
+// in place, keeping the original slab charge until the operand is released.
+// The completed join still evaluates the original WHERE expression.
+func (j *statementRelationJoin) filterScannedOperand(index int, exprs []*sqlast.Expr, args []any, cancel *CancelFlag) error {
+	st := j.inlj
+	input := &j.operands[index].spool
+	rows := input.columns[0]
+	j.bindOperandView(index, input)
+	n := 0
+next:
+	for i := range rows {
+		if err := cancellationCheckpoint(cancel, i); err != nil {
+			return err
+		}
+		for _, expr := range exprs {
+			value, err := j.evalJoinExpr(&j.stages[0], expr, &st.evalView, input, i, i, args)
+			if err != nil {
+				return err
+			}
+			if value != triTrue {
+				continue next
+			}
+		}
+		rows[n] = rows[i]
+		n++
+	}
+	clear(rows[n:])
+	input.columns[0], input.rows = rows[:n], n
+	st.operandFiltered[index] = true
+	return nil
 }
 
 func (j *statementRelationJoin) materializeOperandWithProvider(
@@ -1809,6 +1855,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 		st.evalScratchCols[0] = st.evalScratchCol[:]
 		st.evalScratch.columns = st.evalScratchCols[:]
 		st.evalScratch.rows = 1
+		j.bindOperandView(index, &st.evalScratch)
 	}
 
 	emitted := 0
@@ -1823,7 +1870,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 			st.evalScratchCol[0] = scalar{kind: kindContainer, raw: doc}
 			keep := true
 			for _, expr := range localExprs {
-				tv, err := j.evalSingleOperandExpr(stage0, expr, index, args)
+				tv, err := j.evalJoinExpr(stage0, expr, &st.evalView, &st.evalScratch, 0, 0, args)
 				if err != nil {
 					op.spool.reset()
 					frame.intermediate.release(charge)
@@ -1862,30 +1909,20 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 	return nil
 }
 
-// evalSingleOperandExpr evaluates a single-table predicate against st.evalScratch
-// (representing operand opIdx) without allocating on warm executions.
-func (j *statementRelationJoin) evalSingleOperandExpr(
-	stage *relationJoinStage,
-	expr *sqlast.Expr,
-	opIdx int,
-	args []any,
-) (tri, error) {
+// bindOperandView lets the same evaluator filter a full scan or an indexed
+// probe. Stage 0 reads its right operand from column zero and all others
+// at their original offsets. Bind once per operand, outside the row loop.
+func (j *statementRelationJoin) bindOperandView(index int, input *relationSpool) {
 	st := j.inlj
-	offset := j.sources[opIdx].offset
-	needCols := offset + 1
-	if cap(st.evalViewCols) < needCols {
-		st.evalViewCols = make([][]scalar, needCols)
+	offset := j.sources[index].offset
+	if cap(st.evalViewCols) <= offset {
+		st.evalViewCols = make([][]scalar, max(len(j.operands), offset+1))
 	} else {
-		st.evalViewCols = st.evalViewCols[:needCols]
 		clear(st.evalViewCols)
 	}
-	st.evalViewCols[offset] = st.evalScratch.columns[0]
-	st.evalView.columns = st.evalViewCols
-	st.evalView.rows = 1
-	// If stage.index == opIdx, joinExprPath reads from right (col 0); otherwise
-	// from left (col j.sources[opIdx].offset). Passing &st.evalView as left and
-	// &st.evalScratch as right handles both transparently with 0 allocs.
-	return j.evalJoinExpr(stage, expr, &st.evalView, &st.evalScratch, 0, 0, args)
+	st.evalViewCols = st.evalViewCols[:offset+1]
+	st.evalViewCols[offset] = input.columns[0]
+	st.evalView.columns, st.evalView.rows = st.evalViewCols, input.rows
 }
 
 func (j *statementRelationJoin) tryRunStageINLJ(

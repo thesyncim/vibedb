@@ -401,6 +401,23 @@ type schemaDDLTransform struct {
 	typeConv      *AlterTypeConverter
 }
 
+// copyDocument always returns owned bytes. The local replacement and shard
+// copy paths can both release their source row as soon as this returns.
+func (t *schemaDDLTransform) copyDocument(value []byte, maxBytes int) ([]byte, error) {
+	switch {
+	case t == nil:
+	case t.renameOldKey != "" && t.renameNewKey != "":
+		return rewriteJSONDocumentRenameColumn(value, t.renameOldKey, t.renameNewKey, maxBytes)
+	case t.dropKey != "":
+		return RewriteJSONDocumentDropColumn(value, t.dropKey, maxBytes)
+	case t.addDefaultKey != "":
+		return RewriteJSONDocumentAddDefaultColumn(value, t.addDefaultKey, t.addDefaultVal, maxBytes)
+	case t.typeConv != nil:
+		return t.typeConv.ConvertDocument(value, maxBytes)
+	}
+	return append([]byte(nil), value...), nil
+}
+
 func (t *schemaDDLTransform) close() {
 	if t != nil && t.typeConv != nil {
 		t.typeConv.Close()
@@ -451,7 +468,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			if nextSchema != nil && alt.Column.Path != nil {
 				colPtr := string(alt.Column.Path.AppendPointer(nil))
@@ -546,7 +563,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			meta.Schema = nextSchema
 			if len(meta.Checks) != 0 {
@@ -623,7 +640,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 				for i := range nextSchema.Fields {
 					if nextSchema.Fields[i].Path == newPtr {
 						nextSchema.Fields[i].DefaultSQL = renamedField.DefaultSQL
@@ -661,7 +678,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			meta.Schema = nextSchema
 		case sqlast.AlterDropNotNull:
@@ -685,7 +702,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 			}
 			meta.Schema = nextSchema
 		case sqlast.AlterSetType:
@@ -747,7 +764,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if nextSchema != nil {
-				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				preserveSchemaFieldMetadata(nextSchema, prevSchema)
 				for i := range nextSchema.Fields {
 					if nextSchema.Fields[i].Path == colPtr {
 						nextSchema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
@@ -1058,20 +1075,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		if !cut.OwnsKey(id, key) {
 			return nil
 		}
-		var doc []byte
-		var rewriteErr error
-		switch {
-		case transform != nil && transform.renameOldKey != "" && transform.renameNewKey != "":
-			doc, rewriteErr = rewriteJSONDocumentRenameColumn(value, transform.renameOldKey, transform.renameNewKey, maxDocumentBytes)
-		case transform != nil && transform.dropKey != "":
-			doc, rewriteErr = RewriteJSONDocumentDropColumn(value, transform.dropKey, maxDocumentBytes)
-		case transform != nil && transform.addDefaultKey != "":
-			doc, rewriteErr = RewriteJSONDocumentAddDefaultColumn(value, transform.addDefaultKey, transform.addDefaultVal, maxDocumentBytes)
-		case transform != nil && transform.typeConv != nil:
-			doc, rewriteErr = transform.typeConv.ConvertDocument(value, maxDocumentBytes)
-		default:
-			doc = append([]byte(nil), value...)
-		}
+		doc, rewriteErr := transform.copyDocument(value, maxDocumentBytes)
 		if rewriteErr != nil {
 			return rewriteErr
 		}
@@ -1361,29 +1365,4 @@ func isPlainSQLIdent(s string) bool {
 		}
 	}
 	return true
-}
-
-func preservePreviousFieldMetadata(prev, next *schemaMeta) {
-	if prev == nil || next == nil || len(prev.Fields) == 0 || len(next.Fields) == 0 {
-		return
-	}
-	byPath := make(map[string]schemaFieldMeta, len(prev.Fields))
-	for _, f := range prev.Fields {
-		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" || f.ExactNumeric || f.SQLType != "" {
-			byPath[f.Path] = f
-		}
-	}
-	if len(byPath) == 0 {
-		return
-	}
-	for i := range next.Fields {
-		if old, ok := byPath[next.Fields[i].Path]; ok {
-			next.Fields[i].DefaultSQL = old.DefaultSQL
-			next.Fields[i].Identity = old.Identity
-			next.Fields[i].IdentitySequence = old.IdentitySequence
-			next.Fields[i].GeneratedExpr = old.GeneratedExpr
-			next.Fields[i].ExactNumeric = old.ExactNumeric
-			next.Fields[i].SQLType = old.SQLType
-		}
-	}
 }

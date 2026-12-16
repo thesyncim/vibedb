@@ -275,18 +275,16 @@ func TestPSQLDescribeTableSequenceAnswersFromCatalog(t *testing.T) {
 			oidBool, oidBool, oidText, oidInt8, oidText, oidText, oidText, oidText},
 		[][]any{{"0", "r", "t", "f", "f", "f", "f", "f", "f", "", "0", "", "p", "d", nil}})
 
-	// Step 3: the pg_attribute rows, in the catalog's canonical path-sorted
-	// order, with the dialect's own type vocabulary and the catalog's real
-	// nullability.
+	// pg_attribute reports names, types and nullability in declaration order.
 	expectShimResult(t, c.query(catalogQueryFor(t, `\d name: pg_attribute rows`, oid)),
 		[]string{"attname", "format_type", "default", "attnotnull", "attcollation",
 			"attidentity", "attgenerated"},
 		[]int32{oidText, oidText, oidText, oidBool, oidText, oidText, oidText},
 		[][]any{
 			{"id", "string", nil, "t", nil, "", ""},
-			{"n", "integer", nil, "f", nil, "", ""},
 			{"name", "string", nil, "t", nil, "", ""},
 			{"tier", "string", nil, "f", nil, "", ""},
+			{"n", "integer", nil, "f", nil, "", ""},
 		})
 
 	// Step 4: the index list, primary key first, definitions spelled as the

@@ -59,7 +59,7 @@ func (t *inspectingShardTransport) maybeRewrite(req *shardservice.ShardRequest) 
 		return req
 	}
 	clone := *req
-	// Replace every `SELECT json_build_object(...) AS __doc,` branch with `SELECT *,`
+	// Replace every `SELECT json_build_object(...) AS __doc,` branch with `SELECT "$doc",`
 	// for apples-to-apples before/after benchmarking on the exact same cluster.
 	s := clone.SQL
 	var out strings.Builder
@@ -78,7 +78,7 @@ func (t *inspectingShardTransport) maybeRewrite(req *shardservice.ShardRequest) 
 			out.WriteString(s[idx:])
 			break
 		}
-		out.WriteString("SELECT *,")
+		out.WriteString(`SELECT "$doc",`)
 		s = rest[end+len(suffix):]
 	}
 	clone.SQL = out.String()
@@ -326,11 +326,11 @@ func TestCoordinatorLiveColumnsExhaustive(t *testing.T) {
 			}
 			for _, table := range tc.wantWildcard {
 				if cols, ok := got[table]; ok {
-					t.Fatalf("table %q unexpectedly projected to %v, must fall back to SELECT *", table, cols)
+					t.Fatalf("table %q unexpectedly projected to %v, must read the full document", table, cols)
 				}
 				frag, _, isProj := coordinatorSourceFragment(table, 0, got)
-				if isProj || !strings.HasPrefix(frag, "SELECT *, ") {
-					t.Fatalf("table %q wildcard fragment = %q (isProj=%v), want SELECT *", table, frag, isProj)
+				if isProj || !strings.HasPrefix(frag, `SELECT "$doc", 0 AS __source FROM `) {
+					t.Fatalf("table %q wildcard fragment = %q (isProj=%v), want a full document", table, frag, isProj)
 				}
 			}
 		})
@@ -558,14 +558,14 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			sql:            `SELECT w.*, u.name FROM wide_items AS w INNER JOIN users AS u ON w.id = u.uid ORDER BY w.id LIMIT 5`,
 			expectProj:     true,
 			expectStar:     true,
-			expectContains: []string{`SELECT *, 1 AS __source FROM "wide_items"`, `json_build_object('name',"name",'uid',"uid")`},
+			expectContains: []string{`SELECT "$doc", 1 AS __source FROM "wide_items"`, `json_build_object('name',"name",'uid',"uid")`},
 			expectAbsent:   []string{`bio`},
 		},
 		{
 			name:           "select_star_full_row_fallback",
 			sql:            `SELECT * FROM wide_items ORDER BY -id LIMIT 3`,
 			expectStar:     true,
-			expectContains: []string{`SELECT *, 0 AS __source FROM "wide_items"`},
+			expectContains: []string{`SELECT "$doc", 0 AS __source FROM "wide_items"`},
 		},
 		{
 			name:           "nested_json_and_contains_and_expressions",
@@ -592,13 +592,13 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			name:           "is_missing_preserves_absent_vs_explicit_null",
 			sql:            `SELECT id FROM wide_items WHERE note IS MISSING ORDER BY -id`,
 			expectStar:     true,
-			expectContains: []string{`SELECT *, 0 AS __source FROM "wide_items"`},
+			expectContains: []string{`SELECT "$doc", 0 AS __source FROM "wide_items"`},
 		},
 		{
 			name:           "is_not_missing_preserves_explicit_null",
 			sql:            `SELECT id FROM wide_items WHERE note IS NOT MISSING AND note IS NULL ORDER BY -id`,
 			expectStar:     true,
-			expectContains: []string{`SELECT *, 0 AS __source FROM "wide_items"`},
+			expectContains: []string{`SELECT "$doc", 0 AS __source FROM "wide_items"`},
 		},
 		{
 			name:           "special_quoted_columns",

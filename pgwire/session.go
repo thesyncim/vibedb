@@ -992,10 +992,13 @@ func formatDurationGUCParam(d time.Duration) string {
 }
 
 // initialParam is the value a fresh session has and RESET restores. Every
-// setting starts at its fixed initial value except the timeout GUCs whose
-// server-level defaults are configured on Server Options.
+// setting starts at its fixed initial value unless the server overrides it.
 func (s *session) initialParam(name string, p *parameter) string {
 	switch name {
+	case typedResultsParameter:
+		if s.server.opts.DefaultTypedResults {
+			return "on"
+		}
 	case "idle_session_timeout":
 		if s.server.opts.IdleSessionTimeout > 0 {
 			return formatDurationGUCParam(s.server.opts.IdleSessionTimeout)

@@ -109,6 +109,10 @@ type Options struct {
 	// already the whole SQL catalog this server can reach.
 	Database string
 
+	// DefaultTypedResults enables native PostgreSQL types on declared projections
+	// at startup and on RESET. Clients can override it with vibedb.typed_results.
+	DefaultTypedResults bool
+
 	// MaxConnections bounds authenticated and authenticating ordinary
 	// sessions. Zero selects DefaultMaxConnections; UnlimitedConnections is the
 	// explicit unbounded opt-out. The server additionally holds a fixed,

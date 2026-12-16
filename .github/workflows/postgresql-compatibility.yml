@@ -92,7 +92,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27'
-      - name: Run pgdiff unit & self-differential tests
+      - name: Run pgdiff unit, UPDATE and live differential tests
+        env:
+          VIBEDB_PGDIFF_PG_DSN: "postgres://postgres:pgdiff-ci-password@127.0.0.1:5432/postgres?sslmode=disable"
         shell: bash
         run: |
           set -euo pipefail

@@ -997,8 +997,8 @@ const (
 	// OperandParam is a '?' placeholder. Ordinal is its 0-based position.
 	OperandParam
 	// OperandNull is the NULL literal accepted by value-producing clauses such
-	// as a declared-column UPDATE assignment. Comparisons deliberately continue
-	// to reject NULL in favor of IS NULL.
+	// as a declared-column UPDATE assignment and by IN lists. Direct
+	// comparisons still require IS NULL or IS NOT NULL.
 	OperandNull
 	// OperandExcluded is one value from the candidate document of INSERT ...
 	// ON CONFLICT DO UPDATE. Text is the declared top-level source column, or

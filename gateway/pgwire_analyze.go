@@ -1227,7 +1227,7 @@ func (e *Executor) analyzeShard(
 	if result.exactRows <= analyzeExactScanRowCap {
 		scanResp, scanErr = e.execAnalyzeShardSQL(
 			ctx, snap, placement, spec, manifest, shardIdx, readCut, profile,
-			"SELECT * FROM "+quotedTable,
+			`SELECT "$doc" FROM `+quotedTable,
 			max(result.exactRows+1, analyzeExactScanRowCap),
 			maxBytes,
 		)
@@ -1241,7 +1241,7 @@ func (e *Executor) analyzeShard(
 		sampleLimit := min(result.exactRows, uint64(analyzeSampleRowCap))
 		scanResp, scanErr = e.execAnalyzeShardSQL(
 			ctx, snap, placement, spec, manifest, shardIdx, readCut, profile,
-			fmt.Sprintf("SELECT * FROM %s LIMIT %d", quotedTable, sampleLimit),
+			fmt.Sprintf(`SELECT "$doc" FROM %s LIMIT %d`, quotedTable, sampleLimit),
 			sampleLimit+1,
 			maxBytes,
 		)

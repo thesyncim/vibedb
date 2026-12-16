@@ -414,3 +414,75 @@ func TestWriterFlushReleasesOversizedBuffer(t *testing.T) {
 		t.Fatalf("follow-up ReadyForQuery bytes = %x", got)
 	}
 }
+
+func TestServerDefaultTypedResults(t *testing.T) {
+	srv, err := NewServer(testDatabase(t, "items", nil), Options{Auth: Trust(), Database: "typed", DefaultTypedResults: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "bob", "database": "typed"})
+	requireWireOK(t, c.query("CREATE TABLE typed_default (id INTEGER PRIMARY KEY, label TEXT)"))
+	for _, tc := range []struct {
+		command string
+		oid     int32
+	}{
+		{"", oidText}, {"SET vibedb.typed_results = off", oidJSON}, {"RESET vibedb.typed_results", oidText}, {"SET vibedb.typed_results = off", oidJSON}, {"RESET ALL", oidText},
+	} {
+		if tc.command != "" {
+			requireWireOK(t, c.query(tc.command))
+		}
+		msgs := c.query("SELECT label FROM typed_default")
+		requireWireOK(t, msgs)
+		cols := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+		if len(cols) != 1 || cols[0].oid != tc.oid {
+			t.Fatalf("after %q: columns %+v, want OID %d", tc.command, cols, tc.oid)
+		}
+	}
+}
+
+func TestTypedLengthResults(t *testing.T) {
+	srv, err := NewServer(testDatabase(t, "items", nil), Options{Auth: Trust(), Database: "typed", DefaultTypedResults: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "bob", "database": "typed"})
+	msgs := c.query("SELECT length('été'), char_length('é'), character_length('hello'), octet_length('é')")
+	requireWireOK(t, msgs)
+	desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+	rows := rowsOf(t, msgs)
+	if len(desc) != 4 || len(rows) != 1 {
+		t.Fatalf("description %v, rows %q", desc, rows)
+	}
+	for i, want := range []string{"3", "1", "5", "2"} {
+		if desc[i].oid != oidInt4 || desc[i].size != 4 || string(rows[0][i]) != want {
+			t.Fatalf("column %d: %+v, %q", i, desc[i], rows[0][i])
+		}
+	}
+	cells, _ := querySingleRowCells(t, []string{`{"v":"abcdef","big":2147483648,"f":1.5}`}, "SELECT char_length(v), big, f FROM items")
+	for _, format := range []int16{formatText, formatBinary} {
+		frame, err := appendDataRow(nil, cells[:1], []column{{typ: typeInt4}}, []int16{format})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := decodeSingleDataRowFrame(t, frame)[0]
+		n, err := cellWireSize(cells[0], typeInt4, format)
+		if err != nil || len(raw) != n {
+			t.Fatalf("int4 length = %d, want %d, %v", len(raw), n, err)
+		}
+		if format == formatBinary && (len(raw) != 4 || binary.BigEndian.Uint32(raw) != 6) || format == formatText && string(raw) != "6" {
+			t.Fatalf("length format %d: %x", format, raw)
+		}
+		for i := 1; i < len(cells); i++ {
+			if _, err := cellWireSize(cells[i], typeInt4, format); err == nil {
+				t.Fatalf("invalid int4 passed preflight: %s", cells[i])
+			}
+			if _, err := appendDataRow(nil, cells[i:i+1], []column{{typ: typeInt4}}, []int16{format}); err == nil {
+				t.Fatalf("invalid int4 encoded: %s", cells[i])
+			}
+		}
+	}
+}

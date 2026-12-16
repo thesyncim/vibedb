@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -23,7 +24,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 	limits durable.Options,
 	canonicalize bool,
 ) ([]string, []seedDocument, error) {
-	cursor, err := c.runJoinFilterLocked(ctx, statement.Tree().Update.Filter, jf, args)
+	cursor, err := c.runJoinFilterLocked(ctx, statement.Tree().Update.Filter, jf, args, t)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -44,7 +45,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			return nil, nil, err
 		}
 		oldDoc := cursor.Cell(0).Payload()
-		key, err := tableDocumentKey(t, oldDoc, limits.MaxKeyBytes)
+		key, err := joinedTargetKey(t, &cursor, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -97,15 +98,17 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		if err != nil {
 			return nil, nil, err
 		}
-		newKey, err := tableDocumentKey(t, patched, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, nil, err
-		}
-		if newKey != key {
-			return nil, nil, fmt.Errorf(
-				"%w: replacement key %q does not match selected key %q",
-				ErrUpdatePrimaryKey, newKey, key,
-			)
+		if !isSyntheticRowID(t.meta.PrimaryKey) {
+			newKey, err := tableDocumentKey(t, patched, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, nil, err
+			}
+			if newKey != key {
+				return nil, nil, fmt.Errorf(
+					"%w: replacement key %q does not match selected key %q",
+					ErrUpdatePrimaryKey, newKey, key,
+				)
+			}
 		}
 		if len(key) > limits.MaxBatchBytes-stagedBytes ||
 			len(patched) > limits.MaxBatchBytes-stagedBytes-len(key) {
@@ -129,4 +132,27 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		}
 	}
 	return keys, seeds, nil
+}
+
+// Ownership of keys passes to staged writes and conflict tracking, which
+// can outlive the join cursor. Validate the binary row ID before staging.
+func joinedTargetKey(t *table, cursor *query.Cursor, maxKeyBytes int) (string, error) {
+	if !isSyntheticRowID(t.meta.PrimaryKey) {
+		return tableDocumentKey(t, cursor.Cell(0).Payload(), maxKeyBytes)
+	}
+	key := cursor.TargetKey()
+	if len(key) != syntheticRowIDKeyBytes || key[0] != 1 {
+		return "", fmt.Errorf("vibedb: missing physical key for joined mutation")
+	}
+	return strings.Clone(key), nil
+}
+
+func runMutationJoin(jf *query.Statement, exec *query.Exec, src query.Source, args []any, t *table) (query.Cursor, error) {
+	if t != nil && isSyntheticRowID(t.meta.PrimaryKey) {
+		if t.isColumnar() {
+			return query.Cursor{}, fmt.Errorf("vibedb: columnar joined mutations require a primary key")
+		}
+		return jf.RunWithTargetKeysInto(exec, src, args)
+	}
+	return jf.RunInto(exec, src, args)
 }

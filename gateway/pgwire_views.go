@@ -1438,13 +1438,19 @@ func formatTransparentProjectionList(outerAlias string, cols []transparentViewCo
 		}
 		b.WriteString(quotedAlias)
 		b.WriteByte('.')
-		b.WriteString(quoteSQLIdentifier(col.baseColumn))
-		if col.exposedName != col.baseColumn {
-			b.WriteString(" AS ")
-			b.WriteString(quoteSQLIdentifier(col.exposedName))
-		}
+		writeViewProjectionColumn(&b, col.baseColumn, col.exposedName)
 	}
 	return b.String()
+}
+
+// An unaliased path containing a pointer escape is labeled by its JSON
+// pointer. A view keeps the declared SQL name in both execution paths.
+func writeViewProjectionColumn(b *strings.Builder, column, name string) {
+	b.WriteString(quoteSQLIdentifier(column))
+	if name != column || strings.ContainsAny(column, "./~") {
+		b.WriteString(" AS ")
+		b.WriteString(quoteSQLIdentifier(name))
+	}
 }
 
 func joinTransparentPredicates(preds []string) string {

@@ -489,8 +489,7 @@ func devHotReadRequestForTable(t *testing.T, table string, keys []string) []byte
 	t.Helper()
 	statements := make([]serveStatement, len(keys))
 	for index, key := range keys {
-		statements[index] = serveStatement{SQL: "SELECT * FROM " + table + " WHERE id = ?",
-			Params: []serveParam{{Kind: "string", Text: key}}}
+		statements[index] = rf3FixturePointStatement(table, key)
 	}
 	raw, err := vibejson.Marshal(&serveRequest{Op: "read_batch", Class: "interactive",
 		Statements: statements, MaxResultBytes: 64 << 10})

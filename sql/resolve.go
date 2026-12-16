@@ -1,5 +1,7 @@
 package sql
 
+import "context"
+
 // Path resolution and the semantic checks that keep an accepted statement
 // executable.
 //
@@ -10,13 +12,110 @@ package sql
 // SELECT is resolved by exactly the same rule as a path in HAVING, rather than
 // by whatever happened to be known when it was read.
 
+// ColumnResolver supplies declared table columns during statement parsing.
+// ResolveColumnSource returns the only source declaring a name or -1.
+// AppendTableColumns appends the flat declaration in ordinal order or leaves
+// dst unchanged for an unknown, schemaless or nested table. Implementations
+// must not retain parser buffers or consult the contents of individual rows.
+type ColumnResolver interface {
+	ResolveColumnSource(context.Context, []TableRef, string) (int, error)
+	AppendTableColumns(context.Context, []string, string) ([]string, error)
+}
+
+type columnBinding struct {
+	ctx     context.Context
+	catalog ColumnResolver
+}
+
+// ParseStatementWithCatalog adds declared-column binding to ParseStatement.
+// The parser borrows the catalog and context only for this call.
+func (p *Parser) ParseStatementWithCatalog(ctx context.Context, dst *Statement, src string, catalog ColumnResolver) error {
+	p.binding = columnBinding{ctx, catalog}
+	defer p.clearBinding()
+	if err := p.ParseStatement(dst, src); err != nil {
+		return err
+	}
+	if catalog == nil {
+		return nil
+	}
+	var projection *SelectStmt
+	switch dst.Kind {
+	case KindSelect:
+		projection = dst.Select
+	case KindInsert:
+		projection = dst.Insert.Returning
+	case KindUpdate:
+		projection = dst.Update.Returning
+	case KindDelete:
+		projection = dst.Delete.Returning
+	}
+	if projection != nil {
+		if err := p.expandDeclaredStar(projection); err != nil {
+			*dst = Statement{}
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Parser) clearBinding() {
+	p.binding = columnBinding{}
+	if p.nested != nil {
+		for _, child := range p.nested.parsers[:p.nested.used] {
+			child.clearBinding()
+		}
+	}
+}
+
+func (p *Parser) declaredColumns(table string, pos int) ([]string, error) {
+	names, err := p.binding.catalog.AppendTableColumns(p.binding.ctx, p.joinNameScratch[:0], table)
+	if err != nil {
+		return nil, err
+	}
+	if len(names) > maxClauseItems {
+		return nil, p.errfAt(pos, "too many columns in %q (maximum %d)", table, maxClauseItems)
+	}
+	p.joinNameScratch = names[:0]
+	return names, nil
+}
+
+func (p *Parser) declaredPath(name string, pos int) *PathExpr {
+	path := p.paths.one()
+	segments := p.segs.allocDirty(1)
+	segments[0] = Segment{Key: name}
+	*path = PathExpr{Segments: segments, Pos: pos}
+	return path
+}
+
+// Both * and alias.* expand on one declared table. The explicit "$doc"
+// path carries its own alias, so it remains one complete document.
+func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
+	if len(sel.Columns) != 1 || len(sel.From) != 1 || sel.From[0].Kind != RelationTable || sel.Set != nil {
+		return nil
+	}
+	col := sel.Columns[0]
+	if col.Path == nil || len(col.Path.Segments) != 0 || col.Agg != AggNone || col.Alias != "" {
+		return nil
+	}
+	names, err := p.declaredColumns(sel.From[0].Name, col.Pos)
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	columns := p.columns[:0]
+	for _, name := range names {
+		columns = append(columns, ResultColumn{Path: p.declaredPath(name, col.Pos), Alias: name, Pos: col.Pos})
+	}
+	p.columns, sel.Columns = columns, columns
+	return nil
+}
+
 // resolvePaths binds every parsed path to a range variable.
 //
 // The rule is stated once here and in the package documentation, because it is
 // the one place this dialect makes a decision SQL does not have to: SQL knows
 // its tables' columns, so `u.address` is unambiguous, while a schemaless
-// document may itself contain a field called `u`. The rule is purely syntactic
-// and needs no schema:
+// document may itself contain a field called `u`. With no catalog, binding uses the
+// following rules:
 //
 //   - A leading identifier immediately followed by '.' is a range variable if
 //     the statement declares one by that name; the rest of the chain is then
@@ -100,6 +199,16 @@ func (p *Parser) resolvePaths() error {
 			if entry.star {
 				return p.errAt(path.Pos,
 					"'*' is ambiguous when the statement joins more than one table; write alias.* to name one")
+			}
+			if p.binding.catalog != nil && len(path.Segments) > 0 && !path.Segments[0].IsIndex {
+				source, err := p.binding.catalog.ResolveColumnSource(p.binding.ctx, p.out.From[:limit], path.Segments[0].Key)
+				if err != nil {
+					return err
+				}
+				if source >= 0 && source < limit {
+					path.Source = source
+					continue
+				}
 			}
 			return p.errfAt(path.Pos,
 				"path %q is unqualified and the statement declares %d tables; qualify it with a range variable, as in %s.%s",
