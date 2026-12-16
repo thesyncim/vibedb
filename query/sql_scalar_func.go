@@ -27,7 +27,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 		"abs", "ceil", "ceiling", "floor", "round", "trunc", "power", "pow", "sqrt",
 		"mod", "sign", "ln", "log", "log10", "exp", "pi",
 		"extract", "json_array_length", "jsonb_array_length",
-		"array_length", "cardinality", "regexp_count",
+		"array_length", "array_lower", "array_ndims", "array_upper", "cardinality", "regexp_count",
 		"nextval", "currval", "setval", "lastval":
 		return TypeNumber
 	case "starts_with", "regexp_like", "pg_table_is_visible", "pg_input_is_valid":
@@ -1339,23 +1339,23 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %s expects a JSON array", ErrScalarType, name)
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
-	case "array_length", "cardinality":
+	case "array_dims", "array_length", "array_lower", "array_ndims", "array_upper", "cardinality":
 		var shape sqlArrayShape
 		var dim int
-		if name == "array_length" {
+		if name == "array_length" || name == "array_lower" || name == "array_upper" {
 			if argc != 2 {
-				return statementScalarValue{}, fmt.Errorf("%w: array_length requires 2 arguments", ErrScalarType)
+				return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
 			}
-			d, err := requireNumberArg(name, r.values[argIdx[1]])
+			d, err := requireInt64Arg(name, r.values[argIdx[1]])
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			dim = int(d)
-			if dim < 1 || dim > len(shape.lengths) {
+			if d < 1 || d > int64(len(shape.lengths)) {
 				return nullScalarValue(), nil
 			}
+			dim = int(d)
 		} else if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: cardinality requires 1 argument", ErrScalarType)
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
 		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array workspace")
 		if err != nil {
@@ -1364,14 +1364,38 @@ func (r *statementScalar) evalFunc(
 		if err := shape.walk(raw, 0, cancel, nil); err != nil {
 			return statementScalarValue{}, err
 		}
-		count := shape.cardinality
-		if dim != 0 {
-			if count == 0 || dim > shape.rank {
-				return nullScalarValue(), nil
-			}
-			count = shape.lengths[dim-1]
+		if name == "cardinality" {
+			return statementScalarValue{value: arenaIntScalar(arena, shape.cardinality)}, nil
 		}
-		return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
+		if shape.cardinality == 0 || dim > shape.rank {
+			return nullScalarValue(), nil
+		}
+		// JSON arrays carry no explicit lower bounds. SQL uses one-based
+		// indexing, so each upper bound equals its dimension's length.
+		switch name {
+		case "array_dims":
+			lengths := shape.lengths[:shape.rank]
+			size := 0
+			for _, n := range lengths {
+				size += 4 + intDigits64(n) // [1:n]
+			}
+			if err := reserveScalarArena(intermediate, intermediateCharge, arena, int64(size), "scalar array_dims workspace"); err != nil {
+				return statementScalarValue{}, err
+			}
+			start := len(*arena)
+			for _, n := range lengths {
+				*arena = append(*arena, '[', '1', ':')
+				*arena = strconv.AppendInt(*arena, n, 10)
+				*arena = append(*arena, ']')
+			}
+			return arenaStringValue(arena, start), nil
+		case "array_ndims":
+			return statementScalarValue{value: arenaIntScalar(arena, int64(shape.rank))}, nil
+		case "array_lower":
+			return statementScalarValue{value: arenaIntScalar(arena, 1)}, nil
+		default: // array_length, array_upper
+			return statementScalarValue{value: arenaIntScalar(arena, shape.lengths[dim-1])}, nil
+		}
 	case "array_to_string":
 		if argc < 2 || argc > 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: array_to_string takes 2 or 3 arguments", ErrScalarType)

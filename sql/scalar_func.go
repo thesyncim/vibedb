@@ -20,10 +20,18 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		switch {
 		case equalFoldASCII(s, "abs"):
 			return "abs", true
+		case equalFoldASCII(s, "array_dims"):
+			return "array_dims", true
 		case equalFoldASCII(s, "array_length"):
 			return "array_length", true
+		case equalFoldASCII(s, "array_lower"):
+			return "array_lower", true
+		case equalFoldASCII(s, "array_ndims"):
+			return "array_ndims", true
 		case equalFoldASCII(s, "array_to_string"):
 			return "array_to_string", true
+		case equalFoldASCII(s, "array_upper"):
+			return "array_upper", true
 		case equalFoldASCII(s, "ascii"):
 			return "ascii", true
 		}

@@ -117,7 +117,7 @@ func maybeExtOrCustomFuncName(name string) bool {
 		return true
 	}
 	switch name {
-	case "abs", "array_length", "array_to_string", "ascii",
+	case "abs", "array_dims", "array_length", "array_lower", "array_ndims", "array_to_string", "array_upper", "ascii",
 		"btrim", "cardinality", "ceil", "ceiling", "char_length", "character_length",
 		"chr", "clock_timestamp", "col_description", "concat", "concat_ws",
 		"current_database", "current_date", "current_schema", "current_schemas",
@@ -241,7 +241,7 @@ func isBuiltinSQLStringFunc(name string) bool {
 		"regexp_replace", "regexp_substr", "repeat", "replace", "reverse", "right",
 		"rpad", "rtrim", "session_user", "split_part", "statement_timestamp",
 		"substr", "substring", "to_timestamp", "translate", "trim", "upper", "version",
-		"json_typeof", "jsonb_typeof", "array_to_string":
+		"json_typeof", "jsonb_typeof", "array_dims", "array_to_string":
 		return true
 	default:
 		return false
