@@ -29,8 +29,15 @@ return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error 
 Memory sessions support tables, joins, ordinary and materialized views,
 sequences, transactions and savepoints. Refresh a materialized view with
 `REFRESH MATERIALIZED VIEW name` to see changes to its source tables.
-Use a file for catalog extensions, specialized indexes and
-data-changing CTEs. Memory mode has no recovery log or replication.
+A data-changing CTE can feed `RETURNING` rows into a query. If a later
+mutation fails, the memory session rolls back the statement’s table changes.
+
+Use a file for catalog extensions, sequence ownership transfers to a role
+and specialized index methods. Memory mode has no recovery log or replication.
+
+The memory session retains one scan snapshot for reuse across reads when
+the input has at most 16 dependencies, 4,096 rows and 256 KiB of key and
+row data. Mutations invalidate it. Result sizes have separate limits. Larger scans can use more working memory.
 
 ## Connection pooling
 

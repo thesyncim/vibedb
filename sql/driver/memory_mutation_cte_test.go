@@ -1,0 +1,105 @@
+package driver
+
+import (
+	"errors"
+	"testing"
+)
+
+func TestMemoryMutationCTE(t *testing.T) {
+	s := memoryViewSession(t)
+	memoryCTEValue(t, s, "WITH bumped AS (UPDATE scores SET score=score+1 WHERE id=2 RETURNING score) SELECT score FROM bumped", 21)
+	memoryViewInt(t, s, "SELECT score FROM high_scores", 21)
+	_, err := s.Query(t.Context(), "WITH gone AS (DELETE FROM scores WHERE id=2 RETURNING score), dup AS (INSERT INTO owners (id,item) VALUES (8,1) RETURNING item) SELECT score FROM gone")
+	if !errors.Is(err, ErrDuplicatePrimaryKey) {
+		t.Fatalf("expected duplicate key, got %v", err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM high_scores", 21)
+	ctx := t.Context()
+	if err = s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	memoryCTEValue(t, s, "WITH gone AS (DELETE FROM scores WHERE id=2 RETURNING score) SELECT score FROM gone", 21)
+	memoryViewInt(t, s, "SELECT count(*) FROM scores", 1)
+	if err = s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM high_scores", 21)
+}
+
+func BenchmarkMemoryMutationCTE(b *testing.B) {
+	s := memoryViewSession(b)
+	ctx := b.Context()
+	p, err := s.Prepare(ctx, "WITH bumped AS (UPDATE scores SET score=score+1 WHERE id=2 RETURNING score) SELECT score FROM bumped")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	var cur Cursor
+	b.ReportAllocs()
+	for b.Loop() {
+		if err = p.QueryInto(ctx, nil, &cur); err != nil {
+			b.Fatal(err)
+		}
+		if !cur.Next() {
+			b.Fatal("no row")
+		}
+		if err = cur.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func memoryCTEValue(t *testing.T, s *Session, text string, want float64) {
+	t.Helper()
+	cur, err := s.Query(t.Context(), text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Close()
+	if !cur.Next() {
+		t.Fatal("no row")
+	}
+	got, ok := cur.Cell(0).Float64()
+	if n, isInt := cur.Cell(0).Int64(); isInt {
+		got, ok = float64(n), true
+	}
+	if !ok || got != want || cur.Next() {
+		t.Fatalf("%s: got %v (%v), want %v", text, got, ok, want)
+	}
+}
+
+func TestMemoryMutationCTEProjection(t *testing.T) {
+	s := memoryViewSession(t)
+	ctx := t.Context()
+	p, err := s.Prepare(ctx, "WITH bumped AS (UPDATE scores SET score=score+? WHERE id=? RETURNING score) SELECT score FROM bumped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for i := 1; i <= 2; i++ {
+		cur, err := p.Query(ctx, []any{1, 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cur.Next() {
+			t.Fatal("missing row")
+		}
+		if got, ok := cur.Cell(0).Int64(); !ok || got != int64(20+i) {
+			t.Fatalf("score %d (%v)", got, ok)
+		}
+		if err = cur.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur, err := s.Query(ctx, "WITH bumped AS (UPDATE scores SET score=score+1 WHERE id=2 RETURNING score) SELECT score FROM bumped WHERE score>100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Next() {
+		t.Fatal("outer predicate ignored")
+	}
+	if err = cur.Close(); err != nil {
+		t.Fatal(err)
+	}
+	memoryViewInt(t, s, "SELECT score FROM high_scores", 23)
+}

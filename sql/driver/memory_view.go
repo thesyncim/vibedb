@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/store"
+
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -84,7 +86,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		if tbl.materialization == nil {
 			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "table")
 		}
-		return c.publishMemoryMaterialization(ctx, tbl.name, tbl.materialization, refresh.WithNoData, tbl)
+		return c.publishMemoryMaterialization(ctx, ddl, tbl.name, tbl.materialization, refresh.WithNoData, tbl)
 	}
 	if drop := ddl.drop; drop != nil {
 		if drop.Materialized {
@@ -165,7 +167,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		}
 	}
 	if def.Materialized {
-		return c.publishMemoryMaterialization(ctx, name, meta, def.WithNoData, nil)
+		return c.publishMemoryMaterialization(ctx, ddl, name, meta, def.WithNoData, nil)
 	}
 	var dependents map[string]*viewMeta
 	if replacing {
@@ -190,11 +192,28 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 
 // Refresh builds an independent replacement. Until validation succeeds,
 // readers and transaction snapshots retain the previous materialization.
-func (c *conn) publishMemoryMaterialization(ctx context.Context, name string, def *viewMeta, noData bool, old *tempTable) (driver.Result, error) {
+func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedViewDDL, name string, def *viewMeta, noData bool, old *tempTable) (driver.Result, error) {
 	var docs []seedDocument
 	if !noData {
-		var err error
-		docs, err = c.collectMaterializedViewRows(ctx, def.Query, def.Outputs)
+		if ddl.refreshPlan == nil || ddl.refreshEpoch != c.temps.epoch {
+			if ddl.refreshPlan != nil {
+				_ = ddl.refreshPlan.Close()
+				ddl.refreshPlan = nil
+			}
+			plan, err := c.prepareContext(ctx, def.Query)
+			if err != nil {
+				return nil, err
+			}
+			ddl.refreshPlan, ddl.refreshEpoch = plan, c.temps.epoch
+		}
+		rs, err := ddl.refreshPlan.queryRows(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		docs, err = c.encodeMaterializedRows(ctx, rs, def.Outputs)
+		if closeErr := rs.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +234,14 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, name string, de
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
+	if _, ok := c.temps.readSnapshot.Collection(name); ok {
+		c.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
 	c.temps.tables[name] = next
-	c.temps.epoch++
+	// A refresh changes rows only. CREATE, DROP and transaction restore
+	// change the schema epoch and force a fresh plan on the next execution.
+	if old == nil {
+		c.temps.epoch++
+	}
 	return result{affected: int64(len(docs))}, nil
 }

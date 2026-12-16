@@ -47,6 +47,8 @@ type stmt struct {
 	catalogJoin        bool
 	virtualCatalog     bool
 	mutationCTE        bool
+	returningCTE       *stmt
+	returningEpoch     uint64
 	tempOp             bool
 	hasTempDep         bool
 	params             int
@@ -259,7 +261,14 @@ func (s *stmt) Close() error {
 	s.query = nil
 	s.mutation = nil
 	s.insertSource = nil
+	if s.views != nil && s.views.ddl != nil && s.views.ddl.refreshPlan != nil {
+		_ = s.views.ddl.refreshPlan.Close()
+	}
 	s.views = nil
+	if s.returningCTE != nil {
+		_ = s.returningCTE.Close()
+		s.returningCTE = nil
+	}
 	if s.hnswPlan != nil {
 		s.hnswPlan.release()
 	}

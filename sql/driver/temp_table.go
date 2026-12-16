@@ -909,7 +909,7 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if s.conn.memory != nil {
+	if s.conn.memory != nil && s.tree.Kind != sqlast.KindRefreshMaterializedView {
 		s.conn.temps.readSnapshot = store.DatabaseSnapshot{}
 	}
 	if s.conn.isReadOnlyTx() {

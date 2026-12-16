@@ -44,6 +44,10 @@ func (c *conn) collectMaterializedViewRows(
 	if !ok {
 		return nil, errors.New("vibedb: materialized view query did not return a driver cursor")
 	}
+	return c.encodeMaterializedRows(ctx, rs, outputs)
+}
+
+func (c *conn) encodeMaterializedRows(ctx context.Context, rs *rows, outputs []string) ([]seedDocument, error) {
 	if gotCols := len(rs.Columns()); gotCols != len(outputs) {
 		return nil, fmt.Errorf(
 			"vibedb: materialized view query returned %d columns, expected %d",

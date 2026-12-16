@@ -68,11 +68,7 @@ func prepareMemoryStatement(tree *sqlast.Statement) error {
 		if tree.CreateIndex.Method != "" && tree.CreateIndex.Method != "btree" {
 			return fmt.Errorf("vibedb: index method %q requires a file catalog", tree.CreateIndex.Method)
 		}
-	case sqlast.KindSelect:
-		if hasMutationCTE(tree.Select) {
-			return errors.New("vibedb: data-changing CTEs require a file catalog")
-		}
-	case sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindTruncate, sqlast.KindDropIndex,
+	case sqlast.KindSelect, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindTruncate, sqlast.KindDropIndex,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
 		sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete, sqlast.KindMerge,
 		sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint:

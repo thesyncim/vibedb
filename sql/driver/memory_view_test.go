@@ -248,3 +248,24 @@ func BenchmarkMemoryMaterializedRefresh(b *testing.B) {
 		}
 	}
 }
+
+func TestMemoryRefreshRebindsDefinition(t *testing.T) {
+	s := memoryViewSession(t)
+	memoryViewExec(t, s, "CREATE MATERIALIZED VIEW frozen AS SELECT score FROM high_scores")
+	p, err := s.Prepare(t.Context(), "REFRESH MATERIALIZED VIEW frozen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	refresh := func(want int64) {
+		if _, err := p.Exec(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		memoryViewInt(t, s, "SELECT score FROM frozen", want)
+	}
+	refresh(20)
+	memoryViewExec(t, s, "UPDATE scores SET score=40 WHERE id=2")
+	refresh(40)
+	memoryViewExec(t, s, "DROP MATERIALIZED VIEW frozen", "CREATE MATERIALIZED VIEW frozen AS SELECT score FROM scores WHERE id=1")
+	refresh(10)
+}
