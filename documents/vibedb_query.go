@@ -1,4 +1,4 @@
-package vibedb
+package documents
 
 import (
 	"errors"

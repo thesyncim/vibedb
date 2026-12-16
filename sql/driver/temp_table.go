@@ -24,17 +24,19 @@ import (
 
 const tempRowIDField = "__vibedb_temp_rowid"
 
-// tempSeqState holds an in-memory session-private sequence owned by a temporary
-// table's SERIAL or GENERATED AS IDENTITY column.
+// tempSeqState holds a temporary table sequence or a memory catalog sequence.
 type tempSeqState struct {
+	memory    *memorySequenceSession
 	meta      sequenceMeta
 	curValue  int64
 	curCalled bool
 }
 
 func (s *tempSeqState) clone() *tempSeqState {
-	if s == nil {
-		return nil
+	// Memory snapshots share ordinary nextval/setval advances. DDL replaces
+	// the state so a rollback can still restore the prior counter and bounds.
+	if s == nil || s.memory != nil {
+		return s
 	}
 	cp := *s
 	return &cp
@@ -42,16 +44,17 @@ func (s *tempSeqState) clone() *tempSeqState {
 
 // tempTable holds one session-scoped in-memory temporary table.
 type tempTable struct {
-	name        string
-	meta        *tableMeta
-	schema      *store.Schema
-	primary     vibejson.CompiledPointer
-	primaries   []vibejson.CompiledPointer
-	syntheticPK bool
-	nextRowID   int64
-	onCommit    sqlast.TempTableOnCommit
-	docs        map[string][]byte
-	order       []string
+	materialization *viewMeta
+	name            string
+	meta            *tableMeta
+	schema          *store.Schema
+	primary         vibejson.CompiledPointer
+	primaries       []vibejson.CompiledPointer
+	syntheticPK     bool
+	nextRowID       int64
+	onCommit        sqlast.TempTableOnCommit
+	docs            map[string][]byte
+	order           []string
 }
 
 func (t *tempTable) clone() *tempTable {
@@ -59,16 +62,17 @@ func (t *tempTable) clone() *tempTable {
 		return nil
 	}
 	cp := &tempTable{
-		name:        t.name,
-		meta:        cloneTableMeta(t.meta),
-		schema:      t.schema,
-		primary:     t.primary,
-		primaries:   slices.Clone(t.primaries),
-		syntheticPK: t.syntheticPK,
-		nextRowID:   t.nextRowID,
-		onCommit:    t.onCommit,
-		docs:        maps.Clone(t.docs),
-		order:       slices.Clone(t.order),
+		materialization: t.materialization,
+		name:            t.name,
+		meta:            cloneTableMeta(t.meta),
+		schema:          t.schema,
+		primary:         t.primary,
+		primaries:       slices.Clone(t.primaries),
+		syntheticPK:     t.syntheticPK,
+		nextRowID:       t.nextRowID,
+		onCommit:        t.onCommit,
+		docs:            maps.Clone(t.docs),
+		order:           slices.Clone(t.order),
 	}
 	if cp.docs == nil {
 		cp.docs = make(map[string][]byte)
@@ -109,16 +113,8 @@ func (t *tempTable) deleteKey(key string) bool {
 		return false
 	}
 	delete(t.docs, key)
-	// Compact order lazily when dead entries accumulate.
-	if len(t.order) > 2*len(t.docs)+32 {
-		compacted := t.order[:0]
-		for _, k := range t.order {
-			if _, ok := t.docs[k]; ok {
-				compacted = append(compacted, k)
-			}
-		}
-		t.order = compacted
-	}
+	// Reinserting a key must not revive its previous position.
+	t.order = slices.DeleteFunc(t.order, func(k string) bool { return k == key })
 	return true
 }
 
@@ -137,6 +133,7 @@ func (t *tempTable) liveOrder() []string {
 
 func (t *tempTable) truncateRows() {
 	clear(t.docs)
+	clear(t.order)
 	t.order = t.order[:0]
 }
 
@@ -195,6 +192,7 @@ func extractTempRowID(doc []byte) (string, bool) {
 }
 
 type tempCatalogSnapshot struct {
+	views     map[string]*viewMeta
 	tables    map[string]*tempTable
 	sequences map[string]*tempSeqState
 	seqGen    uint64
@@ -208,14 +206,16 @@ type tempSavepointFrame struct {
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
-	tables     map[string]*tempTable
-	sequences  map[string]*tempSeqState
-	seqGen     uint64
-	epoch      uint64
-	inTx       bool
-	txReadOnly bool
-	txBase     tempCatalogSnapshot
-	savepoints []tempSavepointFrame
+	readSnapshot store.DatabaseSnapshot
+	views        map[string]*viewMeta
+	tables       map[string]*tempTable
+	sequences    map[string]*tempSeqState
+	seqGen       uint64
+	epoch        uint64
+	inTx         bool
+	txReadOnly   bool
+	txBase       tempCatalogSnapshot
+	savepoints   []tempSavepointFrame
 
 	seqMu   sync.Mutex
 	currval map[string]int64
@@ -241,6 +241,7 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 		seqs[k] = v.clone()
 	}
 	return tempCatalogSnapshot{
+		views:     maps.Clone(tc.views),
 		tables:    tables,
 		sequences: seqs,
 		seqGen:    tc.seqGen,
@@ -248,6 +249,8 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 }
 
 func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
+	tc.readSnapshot = store.DatabaseSnapshot{}
+	tc.views = maps.Clone(snap.views)
 	tc.tables = make(map[string]*tempTable, len(snap.tables))
 	for k, v := range snap.tables {
 		tc.tables[k] = v.clone()
@@ -346,6 +349,7 @@ func (tc *tempCatalog) applyOnCommit() {
 	if tc == nil || len(tc.tables) == 0 {
 		return
 	}
+	tc.readSnapshot = store.DatabaseSnapshot{}
 	var toDrop []string
 	for name, tbl := range tc.tables {
 		switch tbl.onCommit {
@@ -375,6 +379,7 @@ func (tc *tempCatalog) discardAll() {
 		return
 	}
 	clear(tc.tables)
+	clear(tc.views)
 	clear(tc.sequences)
 	tc.txBase = tempCatalogSnapshot{}
 	tc.savepoints = nil
@@ -390,14 +395,14 @@ func (tc *tempCatalog) discardAll() {
 
 func (tc *tempCatalog) allocateOwnedSequenceName(tableName, colName string, pending map[string]*tempSeqState) string {
 	base := tableName + "_" + colName + "_seq"
-	if _, exists := tc.sequences[base]; !exists {
+	if tc.sequences[base] == nil && tc.tables[base] == nil && tc.views[base] == nil {
 		if _, p := pending[base]; !p {
 			return base
 		}
 	}
 	for i := 1; ; i++ {
 		cand := fmt.Sprintf("%s%d", base, i)
-		if _, exists := tc.sequences[cand]; !exists {
+		if tc.sequences[cand] == nil && tc.tables[cand] == nil && tc.views[cand] == nil {
 			if _, p := pending[cand]; !p {
 				return cand
 			}
@@ -437,18 +442,26 @@ func (tc *tempCatalog) tableInfos() []TableInfo {
 // tempSeqProvider resolves session-private temp table sequences before falling
 // back to the connection's permanent database sequences.
 type tempSeqProvider struct {
-	conn *conn
+	memorySession *byte
+	lastMemory    *memorySequenceSession
+	conn          *conn
 }
 
 var _ query.SequenceProvider = (*tempSeqProvider)(nil)
 
 func (p *tempSeqProvider) NextVal(name string) (int64, error) {
 	if p != nil && p.conn != nil && p.conn.temps != nil {
+		if p.conn.memory != nil {
+			name = normalizeSequenceName(name)
+			if p.conn.isReadOnlyTx() {
+				return 0, ErrReadOnlyTransaction
+			}
+		}
 		tc := p.conn.temps
 		if seq, ok := tc.sequences[name]; ok && seq != nil {
 			var next int64
 			if !seq.curCalled {
-				next = seq.meta.Start
+				next = seq.curValue
 			} else {
 				var err error
 				next, _, err = stepSequenceValue(name, seq.curValue, seq.meta.Increment, seq.meta.MinValue, seq.meta.MaxValue, seq.meta.Cycle)
@@ -458,6 +471,11 @@ func (p *tempSeqProvider) NextVal(name string) (int64, error) {
 			}
 			seq.curValue = next
 			seq.curCalled = true
+			if seq.memory != nil {
+				p.recordMemoryValue(seq.memory, next)
+				p.lastMemory = seq.memory
+				return next, nil
+			}
 			tc.seqMu.Lock()
 			if tc.currval == nil {
 				tc.currval = make(map[string]int64, 4)
@@ -484,8 +502,14 @@ func (p *tempSeqProvider) NextVal(name string) (int64, error) {
 
 func (p *tempSeqProvider) CurrVal(name string) (int64, error) {
 	if p != nil && p.conn != nil && p.conn.temps != nil {
+		if p.conn.memory != nil {
+			name = normalizeSequenceName(name)
+		}
 		tc := p.conn.temps
-		if _, ok := tc.sequences[name]; ok {
+		if seq, ok := tc.sequences[name]; ok {
+			if seq.memory != nil {
+				return seq.memory.currval(p.memorySession)
+			}
 			tc.seqMu.Lock()
 			val, defined := tc.currval[name]
 			tc.seqMu.Unlock()
@@ -503,6 +527,12 @@ func (p *tempSeqProvider) CurrVal(name string) (int64, error) {
 
 func (p *tempSeqProvider) SetVal(name string, value int64, isCalled bool) (int64, error) {
 	if p != nil && p.conn != nil && p.conn.temps != nil {
+		if p.conn.memory != nil {
+			name = normalizeSequenceName(name)
+			if p.conn.isReadOnlyTx() {
+				return 0, ErrReadOnlyTransaction
+			}
+		}
 		tc := p.conn.temps
 		if seq, ok := tc.sequences[name]; ok && seq != nil {
 			if value < seq.meta.MinValue || value > seq.meta.MaxValue {
@@ -511,6 +541,12 @@ func (p *tempSeqProvider) SetVal(name string, value int64, isCalled bool) (int64
 			}
 			seq.curValue = value
 			seq.curCalled = isCalled
+			if seq.memory != nil {
+				if isCalled {
+					p.recordMemoryValue(seq.memory, value)
+				}
+				return value, nil
+			}
 			if isCalled {
 				tc.seqMu.Lock()
 				if tc.currval == nil {
@@ -540,6 +576,14 @@ func (p *tempSeqProvider) SetVal(name string, value int64, isCalled bool) (int64
 func (p *tempSeqProvider) LastVal() (int64, error) {
 	if p != nil && p.conn != nil && p.conn.temps != nil {
 		tc := p.conn.temps
+		if p.conn.memory != nil {
+			if last := p.lastMemory; last != nil {
+				if seq := tc.sequences[last.name]; seq != nil && seq.memory == last {
+					return last.value, nil
+				}
+			}
+			return 0, ErrSequenceStateNotInitialized
+		}
 		tc.seqMu.Lock()
 		hasLast := tc.hasLast
 		lastval := tc.lastval
@@ -645,6 +689,9 @@ func (c *conn) isReadOnlyTx() bool {
 
 func (c *conn) activeSeqProvider() query.SequenceProvider {
 	if c != nil && c.temps != nil {
+		if provider, ok := c.exec.Options.Sequences.(*tempSeqProvider); ok && provider != nil && provider.conn == c {
+			return provider
+		}
 		return &tempSeqProvider{conn: c}
 	}
 	if c != nil && c.db != nil {
@@ -843,10 +890,15 @@ func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
 	return walkSel(sel)
 }
 
-func tempMutationLimits() durable.Options {
-	opts, _ := durable.NormalizeOptions(durable.Options{})
+// Only scalar bounds are consumed here. Normalization builds a page
+// catalog, so do it once rather than for every lookup and mutation.
+var tempMutationLimits = sync.OnceValue(func() durable.Options {
+	opts, err := durable.NormalizeOptions(durable.Options{})
+	if err != nil {
+		panic(err)
+	}
 	return opts
-}
+})
 
 // --- Execution Entry Points --------------------------------------------------
 
@@ -857,10 +909,22 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
+	if s.conn.memory != nil && s.tree.Kind != sqlast.KindRefreshMaterializedView {
+		s.conn.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
 	if s.conn.isReadOnlyTx() {
 		return nil, ErrReadOnlyTransaction
 	}
+	if s.conn.memory != nil {
+		if err := s.validateMemoryViews(ctx); err != nil {
+			return nil, err
+		}
+	}
 	switch s.tree.Kind {
+	case sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
+		return s.conn.execMemoryView(ctx, s.views.ddl)
+	case sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
+		return s.conn.execMemorySequence(s.seqDDL)
 	case sqlast.KindCreateTable:
 		if s.tree.CreateTable != nil && s.tree.CreateTable.Temporary {
 			if s.tree.CreateTable.AsQuery != nil {
@@ -912,6 +976,14 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
+	if s.conn.memory != nil {
+		if err := s.validateMemoryViews(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if s.conn.memory != nil && s.tree.Kind != sqlast.KindSelect {
+		s.conn.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
 	// Mutation RETURNING on a temp table or permanent table with temp source:
 	if s.mutation != nil && s.tree.Kind != sqlast.KindSelect {
 		if s.conn.isReadOnlyTx() {
@@ -948,9 +1020,41 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 		return s.conn.resetRows(s, cursor, nil), nil
 	}
 
+	// Revalidate the primary key against the current table. A prepared
+	// statement can outlive DROP/CREATE or transaction rollback.
+	if s.pointCandidate && s.conn.memory != nil {
+		if tbl, _, _ := s.conn.temps.lookup(s.query.Collection()); tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath {
+			keys, err := s.conn.bindPointPredicateKeys(s.pointPredicate, args, tempMutationLimits().MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if len(keys) <= 1 {
+				source := query.FromSnapshot(store.Snapshot{})
+				if len(keys) == 1 {
+					if doc, ok := tbl.docs[keys[0]]; ok {
+						s.conn.pointSource.Bind(doc)
+						source = query.FromValidatedRaw(&s.conn.pointSource)
+					}
+				}
+				cursor, err := s.query.RunInto(&s.conn.exec, source, args)
+				s.conn.pointSource.Bind(nil)
+				if err != nil {
+					return nil, err
+				}
+				if err := contextCheckpoint(ctx); err != nil {
+					return nil, err
+				}
+				s.conn.open = true
+				return s.conn.resetRows(s, cursor, nil), nil
+			}
+		}
+	}
+
 	// SELECT / EXPLAIN / EXPLAIN ANALYZE involving temp tables:
 	deps := s.dependencies
-	if len(deps) == 0 && s.tree.Select != nil {
+	// Memory plans always compute dependencies during preparation. An
+	// empty set is final for a scalar SELECT such as nextval().
+	if s.conn.memory == nil && len(deps) == 0 && s.tree.Select != nil {
 		deps = selectExecutablePhysicalDependencies(s.tree.Select)
 	}
 	driving := s.query.Collection()
@@ -972,11 +1076,11 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 	}
 
 	started := time.Now()
-	memDB, err := s.conn.buildMixedStoreDB(ctx, deps, "")
+	snapshot, err := s.conn.tempReadSnapshot(ctx, deps)
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := s.query.RunInto(&s.conn.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+	cursor, err := s.query.RunInto(&s.conn.exec, query.FromDatabase(snapshot, driving), args)
 	if err != nil {
 		return nil, err
 	}
@@ -1055,6 +1159,9 @@ func (c *conn) buildMixedStoreDB(
 		seen[dep.name] = struct{}{}
 		tbl, _, explicitTemp := c.temps.lookup(dep.name)
 		if tbl != nil {
+			if tbl.meta.isUnpopulatedMatView() {
+				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotPopulated, dep.name)
+			}
 			col, err := memDB.CreateCollection(dep.name, store.Options{})
 			if err != nil {
 				return nil, err
@@ -1290,7 +1397,7 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE: %w", err)
 	}
-	if _, exists := tc.tables[name]; exists {
+	if tc.tables[name] != nil || c.memory != nil && (tc.sequences[name] != nil || tc.views[name] != nil) {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
@@ -1423,6 +1530,9 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 						curValue:  seqMeta.Start,
 						curCalled: false,
 					}
+					if c.memory != nil {
+						createdSeqs[seqName].memory = &memorySequenceSession{name: seqName}
+					}
 					identitySeqByPath[colPath] = seqName
 					if col.Serial != sqlast.SerialNone {
 						defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
@@ -1525,7 +1635,7 @@ func (c *conn) execCreateTempTableAsSelect(
 	}
 	tc := c.ensureTemps()
 	name, _ := stripPGTempPrefix(ct.Table)
-	if _, exists := tc.tables[name]; exists {
+	if tc.tables[name] != nil || c.memory != nil && (tc.sequences[name] != nil || tc.views[name] != nil) {
 		if ct.IfNotExists {
 			return result{}, nil
 		}
@@ -1667,6 +1777,9 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, drop.Table)
 	}
+	if err := c.temps.checkViewDependents(bare, false); err != nil {
+		return nil, err
+	}
 	c.temps.dropTableMetadata(bare)
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
@@ -1695,16 +1808,20 @@ func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.Truncat
 			}
 			return nil, fmt.Errorf("vibedb: TRUNCATE cannot mix permanent table %q with temporary tables in one statement", rawName)
 		}
+		if tbl.materialization != nil {
+			return nil, fmt.Errorf("%w: cannot truncate materialized view %q", ErrWrongObjectType, bare)
+		}
 		targets = append(targets, tbl)
 		bareNames = append(bareNames, bare)
 	}
 	for i, tbl := range targets {
 		tbl.truncateRows()
 		if trunc.RestartIdentity && c.temps != nil {
-			for _, seq := range c.temps.sequences {
+			for seqName, seq := range c.temps.sequences {
 				if seq != nil && seq.meta.OwnerTable == bareNames[i] {
-					seq.curValue = seq.meta.Start
-					seq.curCalled = false
+					updated := *seq
+					updated.curValue, updated.curCalled = seq.meta.Start, false
+					c.temps.sequences[seqName] = &updated
 				}
 			}
 		}
@@ -1841,6 +1958,12 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, def.Table)
 	}
 	alt := s.tree.AlterTable
+	switch def.Action {
+	case sqlast.AlterRenameTable, sqlast.AlterRenameColumn, sqlast.AlterDropColumn, sqlast.AlterSetType:
+		if err := c.temps.checkViewDependents(bare, false); err != nil {
+			return nil, err
+		}
+	}
 	limits := tempMutationLimits()
 	next := tbl.clone()
 
@@ -1954,6 +2077,9 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			}
 			next.docs[k] = updated
 		}
+		if c.memory != nil {
+			c.temps.alterOwnedSequenceColumn(bare, colName, "")
+		}
 
 	case sqlast.AlterSetNotNull:
 		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
@@ -2062,20 +2188,25 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			}
 			next.docs[k] = updated
 		}
+		if c.memory != nil {
+			c.temps.alterOwnedSequenceColumn(bare, oldCol, def.NewName)
+		}
 
 	case sqlast.AlterRenameTable:
 		newName, _ := stripPGTempPrefix(def.NewName)
 		if err := validateCatalogTableName(newName); err != nil {
 			return nil, err
 		}
-		if _, exists := c.temps.tables[newName]; exists {
+		if c.temps.tables[newName] != nil || c.memory != nil && (c.temps.sequences[newName] != nil || c.temps.views[newName] != nil) {
 			return nil, fmt.Errorf("%w: %q", ErrTableExists, newName)
 		}
 		next.name = newName
 		delete(c.temps.tables, bare)
-		for _, seq := range c.temps.sequences {
+		for seqName, seq := range c.temps.sequences {
 			if seq != nil && seq.meta.OwnerTable == bare {
-				seq.meta.OwnerTable = newName
+				updated := *seq
+				updated.meta.OwnerTable = newName
+				c.temps.sequences[seqName] = &updated
 			}
 		}
 		c.temps.tables[newName] = next
@@ -2421,7 +2552,11 @@ func (c *conn) execInsertTemp(
 			rowIdx++
 		}
 	} else {
-		candidateDocs = make([][]byte, 0, len(tree.Rows))
+		var single [1][]byte
+		candidateDocs = single[:0]
+		if len(tree.Rows) > 1 {
+			candidateDocs = make([][]byte, 0, len(tree.Rows))
+		}
 		for i := range tree.Rows {
 			row := &tree.Rows[i]
 			var doc []byte
@@ -2436,10 +2571,17 @@ func (c *conn) execInsertTemp(
 					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv,
 				)
 			} else {
+				var buf []byte
+				if len(tree.Rows) == 1 {
+					buf = c.flatInsertBuf[:0]
+				}
 				doc, err = encodeFlatInsertDocumentInto(
-					nil, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
+					buf, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
 					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated,
 				)
+				if len(tree.Rows) == 1 && cap(doc) <= maxRetainedFlatInsertBuf {
+					c.flatInsertBuf = doc[:0]
+				}
 			}
 			if err != nil {
 				return nil, err
@@ -2448,11 +2590,18 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
-	// Stage mutations onto a clone of the table so statement failure is 100% atomic.
-	staged := tbl.clone()
+	// A single explicit key with no secondary checks or RETURNING has
+	// no fallible work after appendDoc. Other statements need rollback.
+	staged := tbl
+	if len(candidateDocs) != 1 || tbl.syntheticPK || len(tbl.meta.Indexes) != 0 || returning != nil {
+		staged = tbl.clone()
+	}
 	var returningDocs [][]byte
 	batchSeen := make(map[string]struct{}, len(candidateDocs))
-	var tape []vibejson.IndexEntry
+	probeConflict := len(candidateDocs) == 1 && tree.OnConflictDoNothing && !staged.syntheticPK && len(staged.primaries) <= 1
+	if probeConflict {
+		defer c.resetInsertKeyRaw()
+	}
 	affected := int64(0)
 
 	for _, rawDoc := range candidateDocs {
@@ -2463,13 +2612,27 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
+		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, err
 		}
 		if err := validateCheckConstraints(staged.meta, doc); err != nil {
 			return nil, err
 		}
-		key, err := staged.documentKey(doc, limits.MaxKeyBytes)
+		var key string
+		if probeConflict {
+			// The lookup borrows the key buffer. Only a new row needs an owned key.
+			var lookup string
+			c.insertKeyRaw, lookup, err = appendDocumentKey(c.insertKeyRaw[:0], doc, staged.meta.PrimaryKey, staged.primary, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := staged.docs[lookup]; exists {
+				continue
+			}
+			key = strings.Clone(lookup)
+		} else {
+			key, err = staged.documentKey(doc, limits.MaxKeyBytes)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2507,7 +2670,7 @@ func (c *conn) execInsertTemp(
 				if err != nil {
 					return nil, err
 				}
-				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &tape); err != nil {
+				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 					return nil, err
 				}
 				if err := validateCheckConstraints(staged.meta, updatedDoc); err != nil {
@@ -2522,6 +2685,11 @@ func (c *conn) execInsertTemp(
 				}
 				doc = append([]byte(nil), updatedDoc...)
 				staged.appendDoc(key, doc)
+				if len(staged.meta.Indexes) > 0 {
+					if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); err != nil {
+						return nil, err
+					}
+				}
 				batchSeen[key] = struct{}{}
 				affected++
 				if returning != nil {
@@ -2873,11 +3041,13 @@ func (c *conn) execDeleteTemp(
 		*returned = cursor
 	}
 
-	deleted := int64(0)
+	before := len(tbl.docs)
 	for _, k := range keys {
-		if tbl.deleteKey(k) {
-			deleted++
-		}
+		delete(tbl.docs, k)
+	}
+	deleted := int64(before - len(tbl.docs))
+	if deleted != 0 {
+		tbl.order = slices.DeleteFunc(tbl.order, func(k string) bool { _, live := tbl.docs[k]; return !live })
 	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
@@ -3598,4 +3768,58 @@ func (s *Session) DiscardTemp() {
 // temp DDL in the global catalog metadata registry.
 func (p *Prepared) SessionLocal() bool {
 	return p != nil && p.statement != nil && (p.statement.tempOp || p.statement.hasTempDep)
+}
+
+// tempReadSnapshot reuses one immutable catalog cut across scans on the
+// single-consumer memory connection. Writes, rollback and ON COMMIT discard
+// the cut. File-backed relations can change concurrently and always rebuild.
+func (c *conn) tempReadSnapshot(ctx context.Context, deps []physicalDependency) (store.DatabaseSnapshot, error) {
+	if c.memory != nil {
+		if len(deps) == 0 {
+			return store.DatabaseSnapshot{}, nil
+		}
+		hit := true
+		for _, dep := range deps {
+			if _, ok := c.temps.readSnapshot.Collection(dep.name); !ok {
+				hit = false
+				break
+			}
+		}
+		if hit {
+			return c.temps.readSnapshot, nil
+		}
+		c.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
+	db, err := c.buildMixedStoreDB(ctx, deps, "")
+	if err != nil {
+		return store.DatabaseSnapshot{}, err
+	}
+	snap := db.Snapshot()
+	if c.memory != nil && c.temps.smallReadSet(deps) {
+		c.temps.readSnapshot = snap
+	}
+	return snap, nil
+}
+
+// Limit retained input independently of the size of the user's database.
+// Large queries release their materialized catalog after execution.
+func (tc *tempCatalog) smallReadSet(deps []physicalDependency) bool {
+	if len(deps) > 16 {
+		return false
+	}
+	rows, bytesLeft := 4096, 256<<10
+	for _, dep := range deps {
+		tbl, _, _ := tc.lookup(dep.name)
+		if tbl == nil || len(tbl.docs) > rows {
+			return false
+		}
+		rows -= len(tbl.docs)
+		for k, v := range tbl.docs {
+			bytesLeft -= len(k) + len(v)
+			if bytesLeft < 0 {
+				return false
+			}
+		}
+	}
+	return true
 }

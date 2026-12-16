@@ -1,11 +1,11 @@
-package vibedb_test
+package documents_test
 
 import (
 	"errors"
 	"path/filepath"
 	"testing"
 
-	"github.com/thesyncim/vibedb"
+	vibedb "github.com/thesyncim/vibedb/documents"
 	"github.com/thesyncim/vibedb/store"
 )
 

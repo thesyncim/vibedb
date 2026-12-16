@@ -2,8 +2,51 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Use Go’s `database/sql` for pooling and scanning. The [typed runtime](#typed-runtime-sqldriver)
-gives you direct control over sessions and cursors. Both open a SQL catalog.
+## Embedded sessions
+
+`vibedb.Open("app.vdb")` opens a file and acquires its writer lease.
+`vibedb.OpenMemory()` creates a private database that disappears on close.
+Both return a direct session. Use it from one goroutine at a time.
+
+Use `s.Query(ctx, text, args...)` for a one-off query. Closing the cursor
+also releases that statement. Repeated calls compile the SQL each time.
+For repeated execution, prepare once as in the [quick start](../../README.md#try-it-in-memory)
+and reuse the statement, argument slice and cursor. Read or copy borrowed
+values before closing the cursor.
+
+For a transaction, pass a callback to `vibedb.WithTx`. Returning an error
+or panicking rolls back the transaction. The session remains open.
+
+```go
+return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error {
+	_, err := tx.Exec(ctx, "UPDATE scores SET score = score + 1 WHERE id = ?", 1)
+	return err
+})
+```
+
+## In-memory limits
+
+Memory sessions support tables, joins, ordinary and materialized views,
+sequences, transactions and savepoints. Refresh a materialized view with
+`REFRESH MATERIALIZED VIEW name` to see changes to its source tables.
+A data-changing CTE can feed `RETURNING` rows into a query. If a later
+mutation fails, the memory session rolls back the statement’s table changes.
+
+Use a file for catalog extensions, sequence ownership transfers to a role
+and specialized index methods. Memory mode has no recovery log or replication.
+
+The memory session retains one scan snapshot for reuse across reads when
+the input has at most 16 dependencies, 4,096 rows and 256 KiB of key and
+row data. Mutations invalidate it. Result sizes have separate limits. Larger scans can use more working memory.
+
+## Connection pooling
+
+For a standard `*sql.DB`, import `github.com/thesyncim/vibedb/sql/driver`
+and call `driver.OpenPool(path)` or `driver.OpenMemory()`. The memory pool
+uses one connection and keeps its catalog across idle connection eviction.
+Close rows promptly and use the supplied `*sql.Tx` inside `driver.WithTx`.
+With `sql.Open("vibedb", ":memory:")`, set `db.SetMaxOpenConns(1)` before
+concurrent use. The standard library allocates row and argument storage.
 
 ## `database/sql` quick start
 

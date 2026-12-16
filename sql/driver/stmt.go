@@ -47,6 +47,8 @@ type stmt struct {
 	catalogJoin        bool
 	virtualCatalog     bool
 	mutationCTE        bool
+	returningCTE       *stmt
+	returningEpoch     uint64
 	tempOp             bool
 	hasTempDep         bool
 	params             int
@@ -259,7 +261,14 @@ func (s *stmt) Close() error {
 	s.query = nil
 	s.mutation = nil
 	s.insertSource = nil
+	if s.views != nil && s.views.ddl != nil && s.views.ddl.refreshPlan != nil {
+		_ = s.views.ddl.refreshPlan.Close()
+	}
 	s.views = nil
+	if s.returningCTE != nil {
+		_ = s.returningCTE.Close()
+		s.returningCTE = nil
+	}
 	if s.hnswPlan != nil {
 		s.hnswPlan.release()
 	}
@@ -1730,6 +1739,16 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
 	}
 	if s.tree != nil && isSavepointKind(s.tree.Kind) {
+		if s.conn.memory != nil {
+			switch s.tree.Kind {
+			case sqlast.KindSavepoint:
+				return result{}, s.conn.temps.savepoint(s.tree.Savepoint.Name)
+			case sqlast.KindReleaseSavepoint:
+				return result{}, s.conn.temps.releaseSavepoint(s.tree.ReleaseSavepoint.Name)
+			case sqlast.KindRollbackToSavepoint:
+				return result{}, s.conn.temps.rollbackToSavepoint(s.tree.RollbackToSavepoint.Name)
+			}
+		}
 		if s.conn.tx == nil {
 			return nil, ErrNoTransaction
 		}

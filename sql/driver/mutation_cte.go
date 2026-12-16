@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 )
 
 func hasMutationCTE(sel *sqlast.SelectStmt) bool {
@@ -133,7 +135,11 @@ func (c *conn) populateMutationCTEPreparedSchema(ctx context.Context, s *stmt) e
 		} else {
 			stub.WriteString("SELECT 1 WHERE FALSE")
 		}
-		_ = subStmt.Close()
+		if c.memory != nil && subStmt.query != nil && directReturningCTE(sel, subStmt.query.Columns()) {
+			s.returningCTE, s.returningEpoch = subStmt, c.temps.epoch
+		} else {
+			_ = subStmt.Close()
+		}
 		reps = append(reps, stubRep{start: cte.MutationStart, end: cte.MutationEnd, sql: stub.String()})
 	}
 	if canProbe && len(reps) > 0 {
@@ -239,10 +245,36 @@ func derefMutationCTEArg(v any) any {
 	}
 }
 
+// A SELECT that forwards all RETURNING columns in order needs no SQL
+// literal serialization or second query. Keep every other shape on the
+// general path, including aliases, filtering, sorting and row limits.
+func directReturningCTE(sel *sqlast.SelectStmt, cols []string) bool {
+	if len(sel.With.CTEs) != 1 || len(sel.From) != 1 || sel.Set != nil || sel.Extensions != nil ||
+		sel.Distinct || sel.LockMode != 0 || sel.Where != nil || len(sel.GroupBy) != 0 || sel.Having != nil ||
+		len(sel.Windows) != 0 || len(sel.OrderBy) != 0 || sel.Limit != nil || sel.Offset != nil ||
+		sel.Correlation != nil || len(cols) == 0 || len(sel.Columns) != len(cols) {
+		return false
+	}
+	cte := &sel.With.CTEs[0]
+	if len(cte.Columns) != 0 || sel.From[0].Name != cte.Name || sel.From[0].Kind != sqlast.RelationCTE {
+		return false
+	}
+	for i, col := range sel.Columns {
+		if col.Agg != sqlast.AggNone || col.Scalar != nil || col.Window != nil || col.Alias != "" ||
+			col.Path == nil || col.Path.Source != 0 || len(col.Path.Segments) != 1 || col.Path.Segments[0].IsIndex || col.Path.Segments[0].Key != cols[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // queryMutationCTEArgs copies connection-owned positional args (already
 // expanded in exact lexical '?' order) into a standalone NamedValue slice so
 // nested sub-statement preparations/executions cannot alias c.args.
 func (s *stmt) queryMutationCTEArgs(ctx context.Context, args []any) (*rows, error) {
+	if s.returningCTE != nil && s.conn.temps.epoch == s.returningEpoch {
+		return s.returningCTE.queryRows(ctx, args)
+	}
 	var named []sqldriver.NamedValue
 	if len(args) > 0 {
 		named = make([]sqldriver.NamedValue, len(args))
@@ -345,6 +377,42 @@ func (c *conn) queryMutationCTE(
 		outerValues[i].Ordinal = i + 1
 	}
 
+	// A memory statement must publish every sub-mutation or none. Copy
+	// only the targeted table maps and share their immutable row bytes.
+	// Keep sequence advances, as for an ordinary transaction rollback.
+	published := false
+	if c.memory != nil {
+		tc := c.temps
+		if tc.txReadOnly {
+			return nil, ErrReadOnlyTransaction
+		}
+		before := tc.tables
+		staged := maps.Clone(before)
+		for _, sub := range prepared {
+			target, ok := tableTargetRequiringBaseRelation(sub.stmt.tree)
+			if !ok {
+				return nil, fmt.Errorf("vibedb: unsupported mutation CTE target")
+			}
+			name, _ := stripPGTempPrefix(target.name)
+			if before[name] == nil {
+				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
+			}
+			if staged[name] == before[name] {
+				staged[name] = before[name].clone()
+			}
+		}
+		outerTx := tc.inTx
+		tc.tables, tc.inTx = staged, true
+		defer func() {
+			tc.inTx = outerTx
+			if !published {
+				tc.tables = before
+				tc.readSnapshot = store.DatabaseSnapshot{}
+			} else if !outerTx {
+				tc.applyOnCommit()
+			}
+		}()
+	}
 	var reps []replacement
 	for pi := range prepared {
 		cte := prepared[pi].cte
@@ -454,6 +522,7 @@ func (c *conn) queryMutationCTE(
 		return nil, fmt.Errorf("vibedb: unexpected rows implementation %T from mutation CTE", res)
 	}
 	rs.ownedStmt = finalStmt
+	published = true
 	return rs, nil
 }
 

@@ -1077,8 +1077,12 @@ func buildShadowForeignKeyMeta(
 }
 
 func (t *tx) firstDependentShadowView(name string, isView bool) string {
+	return firstDependentView(t.views, name, isView)
+}
+
+func firstDependentView(views map[string]*viewMeta, name string, isView bool) string {
 	var deps []string
-	for candidate, meta := range t.views {
+	for candidate, meta := range views {
 		if candidate == name || meta == nil {
 			continue
 		}
@@ -2374,13 +2378,13 @@ func (t *tx) stageCreateView(
 	return result{}, nil
 }
 
-func revalidateShadowDependentViews(
+func revalidateShadowDependentViews[T *table | *tempTable](
 	ctx context.Context,
 	cancel *query.CancelFlag,
 	replacedName string,
 	candidateMeta *viewMeta,
 	views map[string]*viewMeta,
-	tables map[string]*table,
+	tables map[string]T,
 ) (map[string]*viewMeta, error) {
 	affected := map[string]bool{replacedName: true}
 	for {

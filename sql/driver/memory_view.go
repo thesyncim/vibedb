@@ -1,0 +1,247 @@
+package driver
+
+import (
+	"context"
+	"database/sql/driver"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/thesyncim/vibedb/store"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+)
+
+// Memory sessions are single-consumer. The view catalog is stable throughout
+// preparation, but definitions can change before a prepared plan executes.
+func (s *stmt) expandMemoryViews(ctx context.Context, src string) error {
+	views := s.conn.temps.views
+	if err := wrongViewTableTarget(s.tree, views); err != nil {
+		return err
+	}
+	if err := rejectUnexpandedDMLViewReferences(src, s.tree, views); err != nil {
+		return err
+	}
+	tree := s.tree.Select
+	if s.tree.Kind == sqlast.KindInsert {
+		tree = s.tree.Insert.Source
+	}
+	if tree == nil {
+		return nil
+	}
+	deps, err := s.conn.expandPreparedViewsFromCatalog(ctx, src, tree, views)
+	if err != nil {
+		return err
+	}
+	if len(deps) != 0 {
+		s.views = &preparedViewState{dependencies: deps}
+	}
+	return nil
+}
+
+func (s *stmt) validateMemoryViews(ctx context.Context) error {
+	if target, ok := tableTargetRequiringBaseRelation(s.tree); ok && s.tree.Kind != sqlast.KindCreateIndex && s.tree.Kind != sqlast.KindDropIndex {
+		if tbl, _, _ := s.conn.temps.lookup(target.name); tbl != nil && tbl.materialization != nil {
+			return &wrongObjectTypeError{operation: target.operation, name: target.name, actual: "materialized view", expected: "table", hint: "use REFRESH or DROP MATERIALIZED VIEW", pos: target.pos}
+		}
+	}
+	if s.views != nil {
+		if err := s.validatePreparedViewDependencies(ctx); err != nil {
+			return err
+		}
+	}
+	views := s.conn.temps.views
+	if len(views) == 0 || s.tree.Kind == sqlast.KindSelect {
+		return nil
+	}
+	if err := wrongViewTableTarget(s.tree, views); err != nil {
+		return err
+	}
+	return rejectReboundPreparedDMLViewReferences(s.tree, views)
+}
+
+func (tc *tempCatalog) checkViewDependents(name string, view bool) error {
+	for _, tbl := range tc.tables {
+		if def := tbl.materialization; def != nil && ((view && slices.Contains(def.ViewDependencies, name)) || (!view && slices.Contains(def.TableDependencies, name))) {
+			return fmt.Errorf("%w: %q is required by materialized view %q", ErrDependentObjects, name, tbl.name)
+		}
+	}
+	if dep := firstDependentView(tc.views, name, view); dep != "" {
+		return fmt.Errorf("%w: %q is required by view %q", ErrDependentObjects, name, dep)
+	}
+	return nil
+}
+
+func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver.Result, error) {
+	tc := c.temps
+	if refresh := ddl.refresh; refresh != nil {
+		tbl := tc.tables[refresh.Name]
+		if tc.views[refresh.Name] != nil {
+			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
+		}
+		if tbl == nil {
+			return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
+		}
+		if tbl.materialization == nil {
+			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "table")
+		}
+		return c.publishMemoryMaterialization(ctx, ddl, tbl.name, tbl.materialization, refresh.WithNoData, tbl)
+	}
+	if drop := ddl.drop; drop != nil {
+		if drop.Materialized {
+			tbl := tc.tables[drop.Name]
+			if tc.views[drop.Name] != nil {
+				return nil, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "view")
+			}
+			if tbl == nil {
+				if drop.IfExists {
+					return result{}, nil
+				}
+				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, drop.Name)
+			}
+			if tbl.materialization == nil {
+				return nil, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "table")
+			}
+			if err := tc.checkViewDependents(drop.Name, false); err != nil {
+				return nil, err
+			}
+			delete(tc.tables, drop.Name)
+			tc.epoch++
+			return result{}, nil
+		}
+		if tbl := tc.tables[drop.Name]; tbl != nil {
+			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl.asTableWrapper())
+		}
+		if tc.views[drop.Name] == nil {
+			if drop.IfExists {
+				return result{}, nil
+			}
+			return nil, fmt.Errorf("%w: %q", ErrViewNotFound, drop.Name)
+		}
+		if err := tc.checkViewDependents(drop.Name, true); err != nil {
+			return nil, err
+		}
+		delete(tc.views, drop.Name)
+		tc.epoch++
+		return result{}, nil
+	}
+
+	def := ddl.create
+	name := def.Name
+	if err := validateCatalogTableName(name); err != nil {
+		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
+	}
+	if def.Materialized && (tc.tables[name] != nil || tc.views[name] != nil || tc.sequences[name] != nil) {
+		if tbl := tc.tables[name]; tbl != nil && tbl.materialization != nil && def.IfNotExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
+	}
+	if tbl := tc.tables[name]; tbl != nil && def.OrReplace {
+		return nil, wrongCreateOrReplaceViewObjectType(name, def.Pos, tbl.asTableWrapper())
+	}
+	if tc.tables[name] != nil || tc.sequences[name] != nil {
+		return nil, fmt.Errorf("%w: relation %q already exists", ErrViewExists, name)
+	}
+	replacing := tc.views[name] != nil
+	if replacing && !def.OrReplace {
+		if def.IfNotExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
+	}
+	if !replacing {
+		if err := checkCatalogViewCount(len(tc.views) + 1); err != nil {
+			return nil, err
+		}
+	}
+
+	meta, err := buildViewMeta(ctx, c.exec.Options.Cancel, name, def.QuerySQL, def.Columns, tc.views, tc.tables, def.QueryPos)
+	if err != nil {
+		return nil, err
+	}
+	for _, dep := range meta.TableDependencies {
+		if tc.tables[dep].onCommit == sqlast.OnCommitDrop {
+			return nil, fmt.Errorf("%w: table %q will be dropped on commit", ErrDependentObjects, dep)
+		}
+	}
+	if def.Materialized {
+		return c.publishMemoryMaterialization(ctx, ddl, name, meta, def.WithNoData, nil)
+	}
+	var dependents map[string]*viewMeta
+	if replacing {
+		dependents, err = revalidateShadowDependentViews(ctx, c.exec.Options.Cancel, name, meta, tc.views, tc.tables)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	// Immutable metadata pointers double as prepared-statement generations.
+	// Publish only after every dependent definition validated successfully.
+	if tc.views == nil {
+		tc.views = make(map[string]*viewMeta)
+	}
+	tc.views[strings.Clone(name)] = meta
+	maps.Copy(tc.views, dependents)
+	tc.epoch++
+	return result{}, nil
+}
+
+// Refresh builds an independent replacement. Until validation succeeds,
+// readers and transaction snapshots retain the previous materialization.
+func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedViewDDL, name string, def *viewMeta, noData bool, old *tempTable) (driver.Result, error) {
+	var docs []seedDocument
+	if !noData {
+		if ddl.refreshPlan == nil || ddl.refreshEpoch != c.temps.epoch {
+			if ddl.refreshPlan != nil {
+				_ = ddl.refreshPlan.Close()
+				ddl.refreshPlan = nil
+			}
+			plan, err := c.prepareContext(ctx, def.Query)
+			if err != nil {
+				return nil, err
+			}
+			ddl.refreshPlan, ddl.refreshEpoch = plan, c.temps.epoch
+		}
+		rs, err := ddl.refreshPlan.queryRows(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		docs, err = c.encodeMaterializedRows(ctx, rs, def.Outputs)
+		if closeErr := rs.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	meta := &tableMeta{MaterializedView: &materializedViewMeta{Query: def.Query, Columns: def.Columns, Outputs: def.Outputs, Populated: !noData}}
+	if old != nil {
+		meta.Indexes = old.meta.Indexes
+	}
+	next := &tempTable{name: name, materialization: def, meta: meta, syntheticPK: true, docs: make(map[string][]byte, len(docs)), order: make([]string, 0, len(docs))}
+	for _, doc := range docs {
+		next.appendDoc(doc.key, doc.document)
+	}
+	if len(meta.Indexes) > 0 {
+		if err := validateTempUniqueIndexOverDocs(next, meta.Indexes, next.docs); err != nil {
+			return nil, err
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	if _, ok := c.temps.readSnapshot.Collection(name); ok {
+		c.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
+	c.temps.tables[name] = next
+	// A refresh changes rows only. CREATE, DROP and transaction restore
+	// change the schema epoch and force a fresh plan on the next execution.
+	if old == nil {
+		c.temps.epoch++
+	}
+	return result{affected: int64(len(docs))}, nil
+}
