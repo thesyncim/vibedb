@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -115,6 +116,9 @@ func TestRF3DistributedDMLOnConflictReturningPlannerAndPGWireStandalone(t *testi
 	if tag := wireCommandTag(t, allConflict); tag != "INSERT 0 0" {
 		t.Fatalf("all-conflict DO NOTHING RETURNING tag = %q, want INSERT 0 0", tag)
 	}
+	if got := wireColumnNames(t, allConflict); !slices.Equal(got, []string{"id", "n"}) {
+		t.Fatalf("all-conflict DO NOTHING RETURNING * columns = %q, want [id n]", got)
+	}
 	if rows := wireRows(t, allConflict); len(rows) != 0 {
 		t.Fatalf("all-conflict DO NOTHING RETURNING rows = %v, want empty", rows)
 	}
@@ -189,18 +193,25 @@ func TestRF3DistributedDMLOnConflictReturningPlannerAndPGWireStandalone(t *testi
 		t.Fatalf("parameterized DO UPDATE RETURNING rows = %v, want [[%q 40]]", rows, leftKeys[0])
 	}
 
-	// 6b. Whole-document ON CONFLICT (id) DO UPDATE SET "$doc" = EXCLUDED."$doc" RETURNING *
-	//     and multi-shard concurrent CAS abort atomicity!
-	wholeUpsert := client.extendedQuery(t,
-		`INSERT INTO archive_noidx VALUES ($1) ON CONFLICT (id) DO UPDATE SET "$doc" = EXCLUDED."$doc" RETURNING *`,
-		fmt.Sprintf(`{"id":%q,"n":55}`, leftKeys[0]),
-	)
-	wireRequireOK(t, wholeUpsert, 'I')
-	if tag := wireCommandTag(t, wholeUpsert); tag != "INSERT 0 1" {
-		t.Fatalf("whole-doc DO UPDATE RETURNING * tag = %q, want INSERT 0 1", tag)
-	}
-	if rows := wireRows(t, wholeUpsert); len(rows) != 1 || !strings.Contains(rows[0][0], `"n":55`) {
-		t.Fatalf("whole-doc DO UPDATE RETURNING * rows = %v, want doc with n:55", rows)
+	// Replacing the whole document leaves RETURNING * in declared column order.
+	const replaceDoc = `INSERT INTO archive_noidx VALUES ($1) ON CONFLICT (id) DO UPDATE SET "$doc" = EXCLUDED."$doc" RETURNING `
+	for _, tc := range []struct {
+		projection string
+		n          int
+		want       []string
+	}{
+		{"*", 53, []string{strconv.Quote(leftKeys[0]), "53"}},
+		{"archive_noidx.*", 54, []string{strconv.Quote(leftKeys[0]), "54"}},
+		{`"$doc"`, 55, []string{fmt.Sprintf(`{"id":%q,"n":55}`, leftKeys[0])}},
+	} {
+		upsert := client.extendedQuery(t, replaceDoc+tc.projection, fmt.Sprintf(`{"id":%q,"n":%d}`, leftKeys[0], tc.n))
+		wireRequireOK(t, upsert, 'I')
+		if tag := wireCommandTag(t, upsert); tag != "INSERT 0 1" {
+			t.Fatalf("whole-doc DO UPDATE RETURNING %s tag = %q, want INSERT 0 1", tc.projection, tag)
+		}
+		if rows := wireRows(t, upsert); len(rows) != 1 || !slices.Equal(rows[0], tc.want) {
+			t.Fatalf("whole-doc DO UPDATE RETURNING %s rows = %q, want [%q]", tc.projection, rows, tc.want)
+		}
 	}
 
 	// Verify multi-shard CAS abort atomicity on ON CONFLICT DO UPDATE RETURNING:
