@@ -89,26 +89,28 @@ func TestLiveRF3CompositePrimaryKey2ColEndToEnd(t *testing.T) {
 		},
 		Manifests: []*distribution.Manifest{manifest},
 	}
+	// Keep placeholder addresses distinct from the native listeners on
+	// 127.0.0.1 even when the OS assigns one of these ephemeral ports.
 	endpoints := map[distribution.EndpointID]string{
-		"eleft-a":         "127.0.0.1:37101",
-		"eleft-b":         "127.0.0.1:37102",
-		"eleft-c":         "127.0.0.1:37103",
+		"eleft-a":         "127.0.0.2:37101",
+		"eleft-b":         "127.0.0.2:37102",
+		"eleft-c":         "127.0.0.2:37103",
 		"eleft-native-a":  left.rpcAddrs[0],
 		"eleft-native-b":  left.rpcAddrs[1],
 		"eleft-native-c":  left.rpcAddrs[2],
-		"eleft-control-a": "127.0.0.1:37301",
-		"eleft-control-b": "127.0.0.1:37302",
-		"eleft-control-c": "127.0.0.1:37303",
+		"eleft-control-a": "127.0.0.2:37301",
+		"eleft-control-b": "127.0.0.2:37302",
+		"eleft-control-c": "127.0.0.2:37303",
 
-		"eright-a":         "127.0.0.1:38101",
-		"eright-b":         "127.0.0.1:38102",
-		"eright-c":         "127.0.0.1:38103",
+		"eright-a":         "127.0.0.2:38101",
+		"eright-b":         "127.0.0.2:38102",
+		"eright-c":         "127.0.0.2:38103",
 		"eright-native-a":  right.rpcAddrs[0],
 		"eright-native-b":  right.rpcAddrs[1],
 		"eright-native-c":  right.rpcAddrs[2],
-		"eright-control-a": "127.0.0.1:38301",
-		"eright-control-b": "127.0.0.1:38302",
-		"eright-control-c": "127.0.0.1:38303",
+		"eright-control-a": "127.0.0.2:38301",
+		"eright-control-b": "127.0.0.2:38302",
+		"eright-control-c": "127.0.0.2:38303",
 	}
 
 	uqCodeProfile := left.profile
@@ -350,12 +352,12 @@ func TestLiveRF3CompositePrimaryKey3And4ColEndToEnd(t *testing.T) {
 		Manifests: []*distribution.Manifest{m3, m4},
 	}
 	endpoints := map[distribution.EndpointID]string{
-		"c3-a": "127.0.0.1:39101", "c3-b": "127.0.0.1:39102", "c3-c": "127.0.0.1:39103",
+		"c3-a": "127.0.0.2:39101", "c3-b": "127.0.0.2:39102", "c3-c": "127.0.0.2:39103",
 		"c3-native-a": g3.rpcAddrs[0], "c3-native-b": g3.rpcAddrs[1], "c3-native-c": g3.rpcAddrs[2],
-		"c3-control-a": "127.0.0.1:39301", "c3-control-b": "127.0.0.1:39302", "c3-control-c": "127.0.0.1:39303",
-		"g4-a": "127.0.0.1:39401", "g4-b": "127.0.0.1:39402", "g4-c": "127.0.0.1:39403",
+		"c3-control-a": "127.0.0.2:39301", "c3-control-b": "127.0.0.2:39302", "c3-control-c": "127.0.0.2:39303",
+		"g4-a": "127.0.0.2:39401", "g4-b": "127.0.0.2:39402", "g4-c": "127.0.0.2:39403",
 		"g4-native-a": g4.rpcAddrs[0], "g4-native-b": g4.rpcAddrs[1], "g4-native-c": g4.rpcAddrs[2],
-		"g4-control-a": "127.0.0.1:39601", "g4-control-b": "127.0.0.1:39602", "g4-control-c": "127.0.0.1:39603",
+		"g4-control-a": "127.0.0.2:39601", "g4-control-b": "127.0.0.2:39602", "g4-control-c": "127.0.0.2:39603",
 	}
 	snap, err := NewSnapshotWithReplicatedTableMetadata(
 		cfg, endpoints, 5, nil, nil,
@@ -550,9 +552,9 @@ func TestLiveRF3ClusterCreateTableUsingColumnarVCSB(t *testing.T) {
 		Manifests: []*distribution.Manifest{manifest},
 	}
 	endpoints := map[distribution.EndpointID]string{
-		"met-a": "127.0.0.1:40101", "met-b": "127.0.0.1:40102", "met-c": "127.0.0.1:40103",
+		"met-a": "127.0.0.2:40101", "met-b": "127.0.0.2:40102", "met-c": "127.0.0.2:40103",
 		"met-native-a": g.rpcAddrs[0], "met-native-b": g.rpcAddrs[1], "met-native-c": g.rpcAddrs[2],
-		"met-control-a": "127.0.0.1:40301", "met-control-b": "127.0.0.1:40302", "met-control-c": "127.0.0.1:40303",
+		"met-control-a": "127.0.0.2:40301", "met-control-b": "127.0.0.2:40302", "met-control-c": "127.0.0.2:40303",
 	}
 	snap, err := NewSnapshotWithReplicatedTableMetadata(
 		cfg, endpoints, 5, nil, nil,
