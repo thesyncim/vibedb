@@ -114,11 +114,17 @@ func TestStagePackedExactLeavesAllCarriedWritesNothing(t *testing.T) {
 		{encoded: []byte("a"), firstKey: []byte("a"), ref: ref, member: 0},
 		{encoded: []byte("b"), firstKey: []byte("b"), ref: ref, member: 1},
 	}
-	staged, err := stagePackedExactLeaves(
-		sink, 4096, 64<<10, 1, leaves, nil, nil, nil,
-	)
-	if err != nil {
-		t.Fatal(err)
+	var wire []byte
+	staged := make([]primaryExactStagedLeaf, 0, len(leaves))
+	run := func() {
+		var err error
+		staged, err = stagePackedExactLeaves(sink, 4096, 64<<10, 1, leaves, staged[:0], nil, &wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := testing.AllocsPerRun(100, run); got != 0 || wire != nil {
+		t.Fatalf("carried members allocated %g objects and reserved %d wire bytes", got, cap(wire))
 	}
 	if sink.packs != 0 {
 		t.Fatalf("pack pages = %d, want 0", sink.packs)

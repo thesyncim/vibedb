@@ -24,7 +24,6 @@ type primaryExactPackBuilder struct {
 	sink                  storeio.PrimaryGraphBuildSink
 	pageSize, maxPageSize uint32
 	indexID               uint32
-	owned                 storeio.PrimaryExactPackEncoder
 	encoder               *storeio.PrimaryExactPackEncoder
 	pending               []packPendingLeaf
 	staged                []primaryExactStagedLeaf
@@ -52,7 +51,9 @@ func newPrimaryExactPackBuilder(
 	if reuse != nil {
 		builder.encoder = reuse
 	} else {
-		builder.encoder = &builder.owned
+		// The encoder contains the compressor table. A resident writer
+		// already owns that table and should never allocate a second one.
+		builder.encoder = new(storeio.PrimaryExactPackEncoder)
 	}
 	if err := builder.encoder.Prepare(storeio.PrimaryExactPackMaxMembers, maxLeaf); err != nil {
 		return nil, err
@@ -192,29 +193,35 @@ func stagePackedExactLeaves(
 	reuse *storeio.PrimaryExactPackEncoder,
 	wire *[]byte,
 ) ([]primaryExactStagedLeaf, error) {
-	var reuseWire []byte
-	if wire != nil {
-		reuseWire = *wire
-	}
-	pack, err := newPrimaryExactPackBuilder(
-		sink, pageSize, maxPageSize, indexID, reuse, reuseWire,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if wire != nil {
-		defer func() { *wire = pack.wire }()
-	}
+	// A non-indexed column update can carry every member. Leave both
+	// compression scratch buffers untouched until the first dirty leaf.
+	var pack *primaryExactPackBuilder
 	for at := range leaves {
 		if leaves[at].ref != (storeio.PageRef{}) {
 			continue
+		}
+		if pack == nil {
+			var reuseWire []byte
+			if wire != nil {
+				reuseWire = *wire
+			}
+			var err error
+			pack, err = newPrimaryExactPackBuilder(sink, pageSize, maxPageSize, indexID, reuse, reuseWire)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := pack.AddLeaf(&leaves[at]); err != nil {
 			return nil, err
 		}
 	}
-	if err := pack.Finish(); err != nil {
-		return nil, err
+	if pack != nil {
+		if err := pack.Finish(); err != nil {
+			return nil, err
+		}
+		if wire != nil {
+			*wire = pack.wire
+		}
 	}
 	if cap(staged) < len(leaves) {
 		staged = make([]primaryExactStagedLeaf, 0, len(leaves))
