@@ -854,12 +854,13 @@ func setDrivingTable(expr *sqlast.SetExpr, visited []*sqlast.SelectStmt) string 
 // SQL does not execute them and they must not make an otherwise source-free
 // statement require a physical catalog.
 type selectCatalogScan struct {
+	root    *sqlast.SelectStmt
 	first   string
 	visited []*sqlast.SelectStmt
 }
 
 func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
-	if tree == nil || s.saw(tree) {
+	if tree == nil || tree == s.root || s.saw(tree) {
 		return false
 	}
 	// A source-free intermediate cannot forward one plain table snapshot
@@ -870,7 +871,11 @@ func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
 		selectHasReachablePhysical(tree, nil) {
 		return true
 	}
-	s.visited = append(s.visited, tree)
+	if s.root == nil {
+		s.root = tree
+	} else {
+		s.visited = append(s.visited, tree)
+	}
 	if tree.Set != nil {
 		return s.setExpr(tree.Set.Root)
 	}

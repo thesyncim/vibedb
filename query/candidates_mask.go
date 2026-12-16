@@ -1872,7 +1872,7 @@ func matchCandidateMasks(
 		if q.Expanded && p.slot < len(w.matchPatterns) {
 			// Expansion needs syntax, so a shared Expanded parse
 			// always has a pattern to re-parse per shard.
-			pattern := w.matchPatterns[p.slot]
+			pattern := byteview.String(w.matchPatterns[p.slot])
 			queries := make([]tin.Query, len(shards))
 			for i := range shards {
 				if shards[i].Ix == nil {

@@ -115,3 +115,27 @@ func TestParserReadPreparationRetainedBytesDeclinesUnownedState(t *testing.T) {
 		t.Fatalf("scalar parser retained bytes = (%d, %v), want (0, false)", got, ok)
 	}
 }
+
+func TestSessionReadScalarBudget(t *testing.T) {
+	var p Parser
+	var tree SelectStmt
+	if err := p.Parse(&tree, "SELECT id FROM posts WHERE title ==> ? ORDER BY SCORE() DESC LIMIT 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.ReadPreparationRetainedBytes(); ok {
+		t.Fatal("replicated parser should decline scalar state")
+	}
+	before, ok := p.SessionReadRetainedBytes()
+	if !ok || before < int64(unsafe.Sizeof(p))+int64(unsafe.Sizeof(*p.scalar)) {
+		t.Fatal(before, ok)
+	}
+	p.scalar.arguments = make([]*ScalarExpr, 0, 100)
+	after, ok := p.SessionReadRetainedBytes()
+	if !ok || after-before != 100*int64(unsafe.Sizeof((*ScalarExpr)(nil))) {
+		t.Fatal(before, after, ok)
+	}
+	p.SetCancellationCheck(func() error { return nil })
+	if _, ok := p.SessionReadRetainedBytes(); ok {
+		t.Fatal("retained cancellation callback")
+	}
+}

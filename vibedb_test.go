@@ -487,7 +487,7 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer p.Close()
-			for _, kind := range []string{"Prepared", "QueryInto", "Query", "AlternatingSQL"} {
+			for _, kind := range []string{"Prepared", "QueryInto", "Query", "AlternatingSQL", "DistinctSQL"} {
 				b.Run(kind, func(b *testing.B) {
 					var storage vibedb.Cursor
 					cur := &storage
@@ -507,7 +507,23 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 							b.Fatal(err)
 						}
 					}
-					queries := [2]string{q + " AND score > 0", q}
+					queries := []string{q + " AND score > 0", q}
+					if kind == "DistinctSQL" {
+						// Generate outside the measured region. Every call changes the
+						// predicate and must parse, validate and lower the SQL again.
+						queries = make([]string, 10000)
+						for j := range queries {
+							queries[j] = fmt.Sprintf("%s AND score < %d", q, 10000+j)
+						}
+						for _, sql := range queries[:2] {
+							if err := s.QueryInto(ctx, sql, args, cur); err != nil {
+								b.Fatal(err)
+							}
+							if err := cur.Close(); err != nil {
+								b.Fatal(err)
+							}
+						}
+					}
 					i := 0
 					b.ReportAllocs()
 					for b.Loop() {
@@ -518,9 +534,9 @@ func BenchmarkEmbeddedRead(b *testing.B) {
 							err = s.QueryInto(ctx, q, args, cur)
 						case "Query":
 							cur, err = s.Query(ctx, q, args...)
-						case "AlternatingSQL":
+						case "AlternatingSQL", "DistinctSQL":
 							err = s.QueryInto(ctx, queries[i], args, cur)
-							i ^= 1
+							i = (i + 1) % len(queries)
 						}
 						if err != nil {
 							b.Fatal(err)
@@ -588,5 +604,55 @@ func TestEmbeddedReadReuse(t *testing.T) {
 		exec("CREATE TABLE scores (score INTEGER PRIMARY KEY, id INTEGER)")
 		exec("INSERT INTO scores (id,score) VALUES (1,30)")
 		read(30)
+	}
+}
+
+func TestEmbeddedRecompile(t *testing.T) {
+	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "reads.vdb")} {
+		s, err := vibedb.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		ctx := t.Context()
+		for _, q := range []string{"CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)", "INSERT INTO scores (id,score) VALUES (1,42),(2,9)"} {
+			if _, err := s.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var rows vibedb.Cursor
+		if err := s.QueryInto(ctx, "SELECT score AS previous FROM scores WHERE id = ?", []any{1}, &rows); err != nil {
+			t.Fatal(err)
+		}
+		schema := rows.AppendSchema(nil)
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 100 {
+			q := fmt.Sprintf("SELECT score AS col%d FROM scores WHERE id = ? AND score > %d", i, i)
+			if err := s.QueryInto(ctx, q, []any{1 + i%2}, &rows); err != nil {
+				t.Fatal(err)
+			}
+			want := []int64{42, 9}[i%2]
+			if rows.Columns()[0] != fmt.Sprintf("col%d", i) || rows.Next() != (want > int64(i)) {
+				t.Fatal(q)
+			}
+			if want > int64(i) {
+				if v, ok := rows.Cell(0).Int64(); !ok || v != want {
+					t.Fatal(q, v)
+				}
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if i == 50 {
+				if err := s.QueryInto(ctx, "SELECT score FROM scores WHERE id = ", nil, &rows); err == nil {
+					t.Fatal("invalid SQL accepted")
+				}
+			}
+		}
+		if len(schema) != 1 || schema[0].Header != "previous" {
+			t.Fatal(schema)
+		}
 	}
 }

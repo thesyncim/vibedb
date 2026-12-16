@@ -163,7 +163,7 @@ type Workspace struct {
 	// matchPatterns parallels matchQueries: the raw TINQL pattern each
 	// slot parsed, for per-shard expansion when the shared parse reports
 	// Expanded. Set alongside every binding; empty when unbound.
-	matchPatterns []string
+	matchPatterns [][]byte
 	// matchTinBuilds parallels matchQueries on the durable path: the
 	// generation-pinned build each ==> slot parsed against, carrying the
 	// ordinal-to-stable-slot map for pruned candidate masks. Nil entries

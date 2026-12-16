@@ -262,7 +262,7 @@ func parseDriverTimestampBytesForKind(raw []byte, kind sqlast.TimestampTypeKind)
 	return parseDriverTimestampBytes(raw)
 }
 
-func (c *conn) resolveStatementTimestampCols(ctx context.Context, preparedQuery *query.Statement) ([]sqlast.TimestampTypeKind, error) {
+func (c *conn) resolveStatementTimestampCols(ctx context.Context, preparedQuery *query.Statement, sel *sqlast.SelectStmt) ([]sqlast.TimestampTypeKind, error) {
 	if c == nil || preparedQuery == nil {
 		return nil, nil
 	}
@@ -302,6 +302,22 @@ func (c *conn) resolveStatementTimestampCols(ctx context.Context, preparedQuery 
 		return nil
 	}
 
+	// A plain projection can only inherit a timestamp from a source field.
+	if plainTableRead(sel) {
+		meta := lookupMeta(sel.From[0].Name)
+		if meta != nil && meta.Schema != nil {
+			hasTimestamp := false
+			for i := range meta.Schema.Fields {
+				if sqlast.ClassifyTimestampSQLType(meta.Schema.Fields[i].SQLType) != sqlast.TimestampTypeNone {
+					hasTimestamp = true
+					break
+				}
+			}
+			if !hasTimestamp {
+				return nil, nil
+			}
+		}
+	}
 	return preparedQuery.ResolveTimestampKinds(func(tableName, jsonPtr string) sqlast.TimestampTypeKind {
 		meta := lookupMeta(tableName)
 		if meta == nil || meta.Schema == nil {
