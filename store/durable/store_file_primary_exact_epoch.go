@@ -2062,13 +2062,7 @@ func (c *Table) foldEmitCutLeaves(
 		var encoded []byte
 		var err error
 		if writer {
-			var dst []byte
-			if n := len(fresh.spareLeaves); n > 0 {
-				dst = fresh.spareLeaves[n-1]
-				fresh.spareLeaves[n-1] = nil
-				fresh.spareLeaves = fresh.spareLeaves[:n-1]
-			}
-			encoded, err = c.foldLeafBuilder.Append(dst[:0], c.storeID, leafTerms)
+			encoded, err = c.foldLeafBuilder.AppendReusing(&fresh.spareLeaves, c.storeID, leafTerms)
 		} else {
 			encoded, err = storeio.AppendIndexTermLeaf(nil, c.storeID, leafTerms)
 		}

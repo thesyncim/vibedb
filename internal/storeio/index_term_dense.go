@@ -14,7 +14,17 @@ import (
 // uint16, packed (9–15 bits) or block-coded offsets.
 const denseLeafMagic = "VJDS"
 
-func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int) ([]byte, bool) {
+func takeRetiredLeaf(spares *[][]byte, i int) []byte {
+	pool := *spares
+	buf := pool[i]
+	last := len(pool) - 1
+	pool[i] = pool[last]
+	pool[last] = nil
+	*spares = pool[:last]
+	return buf[:0]
+}
+
+func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int, spares *[][]byte) ([]byte, bool) {
 	if len(terms) < 4 {
 		return dst, false
 	}
@@ -81,6 +91,24 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int)
 	// A sparse outlier can widen the middle beyond the front-coded budget.
 	if at > indexTermLeafHeaderBytes+keyBytes+len(terms)*indexTermLeafDescriptorBytes || total > IndexTermLeafMaxBytes {
 		return dst, false
+	}
+	if spares != nil {
+		best := -1
+		for i, b := range *spares {
+			if cap(b) >= total && (best < 0 || cap(b) < cap((*spares)[best])) {
+				best = i
+				if cap(b) == total {
+					break
+				}
+			}
+		}
+		if best >= 0 {
+			dst = takeRetiredLeaf(spares, best)
+		} else if total <= 4096 {
+			// Leave modest room for the next dirty run without copying
+			// any bytes from a retired image that is too small.
+			dst = make([]byte, 0, total+total/8)
+		}
 	}
 	old := len(dst)
 	dst = slices.Grow(dst, total)[:old+total]

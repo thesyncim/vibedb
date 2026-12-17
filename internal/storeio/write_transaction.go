@@ -585,10 +585,17 @@ func (t *WriteTransaction) allocatePageExtent(length uint32, hint uint64, lowEnd
 		// Bound the search regardless of fragmentation. Never load a free
 		// segment just for this hint. The normal allocator owns every miss.
 		runs := t.options.Reusable
+		// Prefer the tightest fit, breaking ties towards the high end so
+		// lower holes can coalesce. Preserve locality on large free lists
+		// unless there is an exact match in the bounded window.
+		best := -1
 		for i, e := range runs[:min(64, len(runs))] {
-			if e.Length == uint64(length) {
-				return t.allocateFromReusable(i, e, uint64(length))
+			if e.Length >= uint64(length) && (best < 0 || e.Length <= runs[best].Length) {
+				best = i
 			}
+		}
+		if best >= 0 && (len(runs) <= 64 || runs[best].Length == uint64(length)) {
+			return t.allocateFromReusable(best, runs[best], uint64(length))
 		}
 	}
 	return t.allocatePhysicalNear(length, hint, lowEnd)

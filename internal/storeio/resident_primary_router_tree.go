@@ -38,7 +38,11 @@ type residentRouteNode struct {
 }
 
 func newResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
-	owned := append([]residentRouteEntry(nil), entries...)
+	return ownedResidentRouteLeaf(append([]residentRouteEntry(nil), entries...))
+}
+
+func ownedResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
+	owned := entries
 	n := &residentRouteNode{leaves: owned, total: len(owned)}
 	if len(entries) > 0 {
 		n.first = entries[0].fence
@@ -276,6 +280,9 @@ func replaceResidentTreeRange(root *residentRouteNode, rank, remove int, repl []
 		out = append(out, root.leaves[:rank]...)
 		out = append(out, repl...)
 		out = append(out, root.leaves[rank+remove:]...)
+		if len(out) > 0 && len(out) <= residentRouteBlockSize {
+			return []*residentRouteNode{ownedResidentRouteLeaf(out)}
+		}
 		nodes := make([]*residentRouteNode, 0, (len(out)+residentRouteBlockSize-1)/residentRouteBlockSize)
 		for len(out) > 0 {
 			parts := (len(out) + residentRouteBlockSize - 1) / residentRouteBlockSize
@@ -392,7 +399,17 @@ func newResidentRouteEntry(fence []byte, ref PageRef, bucket BucketID) residentR
 
 func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRouteEntry, generation uint64) *ResidentPrimaryRouter {
 	old, _ := r.tree.at(rank)
-	root := residentTreeRoot(replaceResidentTree(r.tree, rank, repl))
+	var root *residentRouteNode
+	if n := len(r.tree.leaves) + len(repl) - 1; len(r.tree.children) == 0 && n > 0 && n <= residentRouteBlockSize {
+		// A single leaf needs no temporary level or second copy.
+		entries := make([]residentRouteEntry, n)
+		copy(entries, r.tree.leaves[:rank])
+		copy(entries[rank:], repl)
+		copy(entries[rank+len(repl):], r.tree.leaves[rank+1:])
+		root = ownedResidentRouteLeaf(entries)
+	} else {
+		root = residentTreeRoot(replaceResidentTree(r.tree, rank, repl))
+	}
 	buckets := r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
 	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, treeBytes: root.bytes, buckets: buckets}
 	next.generation.Store(generation)

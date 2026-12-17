@@ -172,8 +172,36 @@ func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry)
 	}
 	old, existed := index.lookup(bucket)
 	_ = old
-	root := residentBucketSet(indexRoot(index), bucket, entry, 0)
-	next := &residentBucketIndex{root: root, count: indexCount(index), maximum: bucket, hasMax: true}
+	// Within tablet zero the five upper radix levels have only
+	// one child. Copy the common spine together without retaining
+	// siblings from unrelated persistent versions.
+	var root *residentBucketBranch
+	var next *residentBucketIndex
+	if uint32(bucket) < TabletLocalIdentityLocalCount && (index == nil || uint32(index.maximum) < TabletLocalIdentityLocalCount) {
+		image := new(struct {
+			index  residentBucketIndex
+			spine  [6]residentBucketBranch
+			locals residentTabletLocalSet
+		})
+		next = &image.index
+		spine := &image.spine
+		prev := indexRoot(index)
+		for i := 0; i < 5; i++ {
+			spine[i].child[0] = &spine[i+1]
+			if prev != nil {
+				prev = prev.child[0]
+			}
+		}
+		fillResidentBucketBranch(&spine[5], prev, bucket, entry, 5, &image.locals)
+		for i := 4; i >= 0; i-- {
+			residentBucketRecountBytes(&spine[i])
+		}
+		root = &spine[0]
+	} else {
+		root = residentBucketSet(indexRoot(index), bucket, entry, 0)
+		next = new(residentBucketIndex)
+	}
+	*next = residentBucketIndex{root: root, count: indexCount(index), maximum: bucket, hasMax: true}
 	if existed {
 		next.maximum, next.hasMax = index.maximum, index.hasMax
 	} else if index != nil && index.hasMax && index.maximum > bucket {
@@ -200,30 +228,40 @@ func indexCount(index *residentBucketIndex) int {
 }
 
 func residentBucketSet(node *residentBucketBranch, bucket BucketID, entry residentRouteEntry, depth uint8) *residentBucketBranch {
-	next := &residentBucketBranch{}
+	// A terminal branch and its leaf always have the same lifetime.
+	if depth == 7 {
+		pair := new(struct {
+			branch residentBucketBranch
+			leaf   residentBucketLeaf
+		})
+		if node != nil && node.leaf != nil {
+			pair.leaf = *node.leaf
+		}
+		slot := residentBucketNibble(bucket, 7)
+		pair.leaf.present |= uint16(1) << slot
+		pair.leaf.entry[slot] = entry
+		pair.branch.leaf = &pair.leaf
+		residentBucketRecountBytes(&pair.branch)
+		return &pair.branch
+	}
+	var locals *residentTabletLocalSet
+	if depth == 5 {
+		locals = new(residentTabletLocalSet)
+	}
+	return fillResidentBucketBranch(new(residentBucketBranch), node, bucket, entry, depth, locals)
+}
+
+func fillResidentBucketBranch(next, node *residentBucketBranch, bucket BucketID, entry residentRouteEntry, depth uint8, set *residentTabletLocalSet) *residentBucketBranch {
 	if node != nil {
 		*next = *node
 	}
 	if depth == 5 {
-		set := &residentTabletLocalSet{}
 		if next.locals != nil {
 			*set = *next.locals
 		}
 		_, localID, _ := SplitTabletLocalIdentityBucket(uint32(bucket))
 		set.words[localID>>6] |= uint64(1) << (localID & 63)
 		next.locals = set
-	}
-	if depth == 7 {
-		leaf := &residentBucketLeaf{}
-		if next.leaf != nil {
-			*leaf = *next.leaf
-		}
-		slot := residentBucketNibble(bucket, 7)
-		leaf.present |= uint16(1) << slot
-		leaf.entry[slot] = entry
-		next.leaf = leaf
-		residentBucketRecountBytes(next)
-		return next
 	}
 	nibble := residentBucketNibble(bucket, depth)
 	next.child[nibble] = residentBucketSet(next.child[nibble], bucket, entry, depth+1)

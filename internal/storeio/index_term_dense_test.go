@@ -28,6 +28,15 @@ func TestDenseLeafSingletons(t *testing.T) {
 		if raw[22] == 0 {
 			t.Fatal("expected implicit key sequence")
 		}
+		var builder IndexTermLeafBuilder
+		small := make([]byte, 0, len(raw)-1)
+		fit := make([]byte, 0, len(raw))
+		large := make([]byte, 0, len(raw)+64)
+		pool := [][]byte{small, fit, large}
+		reused, err := builder.AppendReusing(&pool, id, f.terms)
+		if err != nil || !bytes.Equal(raw, reused) || &reused[0] != &fit[:1][0] || len(pool) != 2 || cap(pool[1]) != cap(large) {
+			t.Fatalf("dense buffer selection failed, err %v", err)
+		}
 		v, err := OpenIndexTermLeaf(raw, id, f.lookup)
 		if err != nil {
 			t.Fatal(err)
