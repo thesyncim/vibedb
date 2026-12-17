@@ -359,10 +359,23 @@ unchanged). On
   `ReplicatedTransactionResult.CommitTimestamp` exposes it; nothing consumes it
   yet.
 
-Single-group writes keep the entry's commit clock. Interactive transactions
-are a gap: `ReplicatedShardParticipantStore` sends apply-release without a
-commit timestamp, and such a participant keeps the per-group rule. The gap
-closes when interactive commits run on the ledger runner.
+Interactive RF3 transactions also commit at one timestamp. The gateway
+collects the clocks returned by successful prepare votes. If the largest
+exceeds the proposed commit time, the coordinator advances its HLC past
+that vote before validating serializable reads. It stores the final time in
+the committed decision and sends it to every participant, including on
+recovery. The pending decision contains only a provisional time. A missing
+vote prevents commit. Single-group writes using one-phase commit keep the
+entry's commit clock.
+
+The gateway journal uses decision version 2 for RF3 commits with a shared
+clock. The record size stays the same. Recovery reads version 1 as well
+and replays its original unstamped release, since the recorded time could
+precede a participant's prepare. Older gateways cannot read version 2
+decisions. Use an upgraded gateway when reopening the journal.
+
+`TestLiveRF3PGWireMultiShardAtomicCommitAndReopenDurability` checks the
+timestamps in both release commands and the rows after reopening the groups.
 
 Each transaction adds 12 bytes to every participant's control and to the
 coordinator's. They live as long as the control, and controls are not
@@ -415,8 +428,6 @@ and process `SIGSTOP`/resume.
   `internal/distributedtxn` for interactive multi-shard transactions).
 - Read authority is Linux-only and adds up to `D` to crash failover latency.
 - Live process UTC stepping is not injected by the clock-fault matrix.
-- Interactive multi-group commits do not yet commit at one timestamp (see
-  [Transaction commit timestamp](#transaction-commit-timestamp)).
 
 ## Source map
 

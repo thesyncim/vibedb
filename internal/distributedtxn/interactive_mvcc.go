@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	decisionFormatVersion = 1
-	intentFormatVersion   = 1
+	decisionFormatVersion      = 1
+	decisionSharedClockVersion = 2
+	intentFormatVersion        = 1
 
 	// decisionHeaderBytes = magic(4) + version(1) + status(1) + reserved(2) +
 	// txnID(8) + commitTS(12) + participantCount(4) = 32 bytes.
@@ -107,8 +108,10 @@ func (s TxnDecisionStatus) CanTransitionTo(next TxnDecisionStatus) bool {
 // DecisionRecord is the durable atomic commit/abort decision record written
 // by the interactive distributed transaction coordinator.
 type DecisionRecord struct {
-	TxnID        uint64
-	Status       TxnDecisionStatus
+	TxnID  uint64
+	Status TxnDecisionStatus
+	// SharedClock marks RF3 decisions made from durable prepare timestamps.
+	SharedClock  bool
 	CommitTS     hlc.Timestamp
 	Participants []uint64
 }
@@ -147,6 +150,12 @@ func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
 
 	copy(buf[0:4], decisionMagic[:])
 	buf[4] = decisionFormatVersion
+	if rec.SharedClock {
+		if rec.Status != TxnDecisionCommitted || rec.CommitTS.IsEmpty() {
+			return nil, ErrInvalidState
+		}
+		buf[4] = decisionSharedClockVersion
+	}
 	buf[5] = byte(rec.Status)
 	buf[6] = 0
 	buf[7] = 0
@@ -181,7 +190,7 @@ func DecodeDecisionRecordInto(src []byte, participantsBuf []uint64) (DecisionRec
 	if !equal4(src[0:4], decisionMagic) {
 		return DecisionRecord{}, ErrCorrupt
 	}
-	if src[4] != decisionFormatVersion {
+	if src[4] != decisionFormatVersion && src[4] != decisionSharedClockVersion {
 		return DecisionRecord{}, ErrUnsupported
 	}
 	if src[6] != 0 || src[7] != 0 {
@@ -243,7 +252,12 @@ func DecodeDecisionRecordInto(src []byte, participantsBuf []uint64) (DecisionRec
 		}
 	}
 
+	shared := src[4] == decisionSharedClockVersion
+	if shared && (status != TxnDecisionCommitted || commitTS.IsEmpty()) {
+		return DecisionRecord{}, ErrCorrupt
+	}
 	return DecisionRecord{
+		SharedClock:  shared,
 		TxnID:        txnID,
 		Status:       status,
 		CommitTS:     commitTS,

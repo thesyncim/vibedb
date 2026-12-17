@@ -145,6 +145,7 @@ type replicatedPreImage struct {
 }
 
 type replicatedStagedTxn struct {
+	prepareTS  hlc.Timestamp
 	txnID      uint64
 	commitTS   hlc.Timestamp
 	stagedRPC  bool
@@ -2555,7 +2556,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			g.mu.Unlock()
 			return propErr
 		}
-		code, _, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
+		code, vote, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
 		if compErr != nil {
 			g.mu.Lock()
 			g.stagedTxns[txnID] = &replicatedStagedTxn{
@@ -2586,6 +2587,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				txnID:      txnID,
 				commitTS:   commitTS,
 				stagedRPC:  true,
+				prepareTS:  vote.Timestamp,
 				intents:    clonedIntents,
 				preImages:  preImages,
 				scalarKind: scalarKinds,
@@ -2774,6 +2776,18 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 	return ErrStaleGeneration
 }
 
+// PreparedTimestamp returns the validated Raft prepare vote without another RPC.
+func (s *ReplicatedShardParticipantStore) PreparedTimestamp(groupID, txnID uint64) (hlc.Timestamp, error) {
+	g := s.getOrCreateGroup(groupID)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	stage := g.stagedTxns[txnID]
+	if stage == nil || stage.prepareTS.IsEmpty() {
+		return hlc.Timestamp{}, ErrReplicatedTransaction
+	}
+	return stage.prepareTS, nil
+}
+
 // ResolveIntent implements distributedtxn.ParticipantStore by proposing
 // ReplicatedApplyReleaseTarget (commit=true) or ReplicatedAbortReleaseTarget
 // (commit=false) over real RF3 shardservice RPCs and updating local MVCC state.
@@ -2839,10 +2853,15 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 			ControllerEpoch:    1,
 			ExecutionPinDigest: pinDigest,
 		}
+		if commit {
+			// Recovery uses the same durable decision even with a cold gateway.
+			control.CommitTimestamp = commitTS
+		}
 		cmd, encErr := s.encodeTargetCommand(route, control, nil)
 		if encErr != nil {
 			return encErr
 		}
+		s.invokeBeforePropose(control.Operation, groupID, cmd)
 		proposal, propErr := s.executor.Propose(authCtx, route, cmd)
 		var code uint32
 		if propErr != nil {

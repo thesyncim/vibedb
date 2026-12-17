@@ -20,7 +20,10 @@ RF3 supports two distributed transaction surfaces:
   `internal/hlc`):** A Go coordinator supporting multi-statement `Read`/`Write`,
   savepoints (`Savepoint`/`RollbackTo`/`ReleaseSavepoint`), HLC global MVCC
   `ReadCut` snapshots with uncertainty-window restarts, and 2PC commit/abort
-  recovery.
+  recovery. Before validating reads, the coordinator combines the RF3
+  prepare votes into [one commit time](reads-and-time.md#transaction-commit-timestamp).
+  If an abort write fails, it checks the decision store. When the outcome
+  is still unknown, the intents stay in place for recovery.
 
 In the fused write-program lane:
 
@@ -155,12 +158,11 @@ lane).
   and answered as the same wave; one whose keys the step moved away is a
   wrong-shard vote and the request aborts
   ([overtaken waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
-  A request whose sealed target no longer resolves, whose large manifest a
-  participant's step split, or whose unsealed staging was rebuilt
-  differently stays stuck
-  (`vibedb_txn_recovery_stuck{reason="route_mismatch"|"descriptor_mismatch"|"payload_mismatch"}`)
-  with its intents held; no abort path exists for it
-  ([limitations](exactly-once-writes.md#limitations)). Interactive `BEGIN`
+  Recovery can abort a staging coordinator after a manifest change.
+  After a confirmed abort it can skip a missing target only if the ledger
+  proves that no prepare reached it. Rebuilding an unsealed payload requires
+  the original digest to match. See the [remaining recovery limits](exactly-once-writes.md#limitations)
+  for each `vibedb_txn_recovery_stuck` reason. Interactive `BEGIN`
   transactions are not ledger-bound and are not recovered by the driver.
 
 ## Source map

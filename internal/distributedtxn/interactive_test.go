@@ -1169,10 +1169,10 @@ func isRetryableTxnErr(err error) bool {
 }
 
 type faultDecisionStore struct {
-	base    DecisionStore
-	mu      sync.Mutex
-	onPut   func(ctx context.Context, rec DecisionRecord, base DecisionStore) error
-	onGet   func(ctx context.Context, txnID uint64, base DecisionStore) (DecisionRecord, bool, error)
+	base  DecisionStore
+	mu    sync.Mutex
+	onPut func(ctx context.Context, rec DecisionRecord, base DecisionStore) error
+	onGet func(ctx context.Context, txnID uint64, base DecisionStore) (DecisionRecord, bool, error)
 }
 
 func (f *faultDecisionStore) PutDecision(ctx context.Context, rec DecisionRecord) error {
@@ -1931,5 +1931,99 @@ func TestInteractiveWorkspaceArenaBoundedOnRepeatedOverwrites(t *testing.T) {
 	got, found, err := tx.Read(ctx, 1, key)
 	if err != nil || !found || !bytes.Equal(got, val) {
 		t.Fatalf("Read after arena cap rejection: found=%v err=%v len=%d", found, err, len(got))
+	}
+}
+
+type clockVoteStore struct {
+	*MemoryParticipantStore
+	floor     hlc.Timestamp
+	missing   bool
+	validated hlc.Timestamp
+}
+
+func (s *clockVoteStore) PreparedTimestamp(group, txn uint64) (hlc.Timestamp, error) {
+	if s.missing {
+		return hlc.Timestamp{}, errors.New("missing vote")
+	}
+	if group == 1 {
+		return s.floor, nil
+	}
+	return hlc.Timestamp{WallTime: 1}, nil
+}
+
+func (s *clockVoteStore) ValidateReads(ctx context.Context, group, id uint64, read, commit hlc.Timestamp, keys [][]byte) error {
+	s.validated = commit
+	return s.MemoryParticipantStore.ValidateReads(ctx, group, id, read, commit, keys)
+}
+
+func TestInteractivePrepareClockAndAbortRecovery(t *testing.T) {
+	ctx := context.Background()
+	for _, fail := range []bool{false, true} {
+		coord, decisions, store, clock := newTestCoordinator(t, nil, 0, IsolationSerializable)
+		votes := &clockVoteStore{MemoryParticipantStore: store, floor: hlc.Timestamp{WallTime: time.Now().Add(time.Hour).UnixNano()}, missing: fail}
+		coord.cfg.Participants = votes
+		if fail {
+			coord.cfg.Decisions = &faultDecisionStore{base: decisions, onPut: func(ctx context.Context, rec DecisionRecord, base DecisionStore) error {
+				if rec.Status == TxnDecisionAborted {
+					return context.DeadlineExceeded
+				}
+				return base.PutDecision(ctx, rec)
+			}}
+		}
+		tx, err := coord.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.Read(ctx, 3, []byte("seen")); err != nil {
+			t.Fatal(err)
+		}
+		for _, gid := range []uint64{1, 2} {
+			if err := tx.Put(ctx, gid, []byte("k"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		id := tx.ID()
+		ts, err := tx.Commit(ctx)
+		rec, found, getErr := decisions.GetDecision(ctx, id)
+		if getErr != nil || !found {
+			t.Fatalf("decision found=%t err=%v", found, getErr)
+		}
+		if fail {
+			if !errors.Is(err, ErrCommitOutcomeUnknown) || rec.Status != TxnDecisionPending || store.PendingIntentCount(1) != 1 || store.PendingIntentCount(2) != 1 {
+				t.Fatalf("unconfirmed abort released intents: status=%v err=%v", rec.Status, err)
+			}
+			coord.cfg.Decisions = decisions
+			if status, err := coord.RecoverTransaction(ctx, id); err != nil || status != TxnDecisionAborted {
+				t.Fatalf("recover=%v err=%v", status, err)
+			}
+		} else if err != nil || ts.Less(votes.floor) || ts != votes.validated || ts != rec.CommitTS || !rec.SharedClock || rec.Status != TxnDecisionCommitted || !ts.Less(clock.Now()) {
+			t.Fatalf("vote=%v validated=%v commit=%v decision=%v err=%v", votes.floor, votes.validated, ts, rec, err)
+		}
+		if store.PendingIntentCount(1)+store.PendingIntentCount(2) != 0 {
+			t.Fatal("unresolved intents")
+		}
+	}
+}
+
+func TestInteractiveReleaseTimestampJournalVersions(t *testing.T) {
+	coord, _, store, _ := newTestCoordinator(t, nil, 0, IsolationSerializable)
+	coord.cfg.Participants = &clockVoteStore{MemoryParticipantStore: store}
+	for _, shared := range []bool{false, true} {
+		rec := DecisionRecord{TxnID: 1, Status: TxnDecisionCommitted, SharedClock: shared, CommitTS: hlc.Timestamp{WallTime: 42}, Participants: []uint64{1, 2}}
+		raw, err := AppendDecisionRecord(nil, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DecodeDecisionRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := hlc.Timestamp{}
+		if shared {
+			want = rec.CommitTS
+		}
+		if ts := coord.releaseTimestamp(got); ts != want {
+			t.Fatalf("shared=%t release=%v want=%v", shared, ts, want)
+		}
 	}
 }
