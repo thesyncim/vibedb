@@ -13,30 +13,105 @@ import (
 )
 
 type promotionTail struct {
-	job       *dbimage.Job
-	mirror    string
-	hook      func(string) error
-	changes   snapshot.JournalChanges
-	inventory devTableInventory
-	handles   map[string]*sqldriver.BootstrapTail
+	job        *dbimage.Job
+	mirror     string
+	hook       func(string) error
+	changes    snapshot.JournalChanges
+	inventory  devTableInventory
+	journals   map[string]uint32
+	tables     []tailTable
+	window     tailWindow
+	dirty      []*tailTable
+	current    *tailTable
+	voters     [3]tailVoter
+	afterFirst func() error // fault injection between durable member checkpoints
 }
 
-func (t *promotionTail) close() error { return errors.Join(t.closeMembers(), t.changes.Close()) }
+type tailTable struct {
+	table *devTableProvision
+	dirty bool
+}
+
+// Two workers and the caller share the decoder's immutable batch. A worker
+// owns one voter at a time. Both workers must finish before Visit can
+// recycle the rows, even when the caller's own checkpoint fails.
+type tailVoter struct {
+	member string
+	handle *sqldriver.BootstrapTail
+	input  chan []storeio.RecoveryBatchEntry
+	done   chan struct{}
+	count  uint64
+	digest [32]byte
+	err    error
+}
+
+func (v *tailVoter) start() {
+	v.input = make(chan []storeio.RecoveryBatchEntry)
+	v.done = make(chan struct{})
+	go func() {
+		defer close(v.done)
+		for rows := range v.input {
+			v.write(rows)
+			v.done <- struct{}{}
+		}
+	}()
+}
+func (v *tailVoter) write(rows []storeio.RecoveryBatchEntry) {
+	v.count, v.digest, v.err = v.handle.Apply(rows)
+}
+func (t *promotionTail) close() error {
+	for i := 1; i < len(t.voters); i++ {
+		v := &t.voters[i]
+		if v.input != nil {
+			close(v.input)
+			<-v.done
+			v.input = nil
+		}
+	}
+	return errors.Join(t.closeMembers(), t.changes.Close())
+}
 
 func (t *promotionTail) closeMembers() error {
 	var err error
-	for _, h := range t.handles {
-		err = errors.Join(err, h.Close())
+	for i := range t.voters {
+		v := &t.voters[i]
+		if v.handle != nil {
+			err = errors.Join(err, v.handle.Close())
+			v.handle = nil
+		}
 	}
-	clear(t.handles)
+	t.current = nil
 	return err
 }
+
+func (t *promotionTail) indexTables() error {
+	if len(t.inventory.Tables) != len(t.job.Schemas) {
+		return errors.New("incomplete bootstrap inventory")
+	}
+	t.journals = make(map[string]uint32, len(t.inventory.Tables))
+	t.tables = make([]tailTable, len(t.inventory.Tables))
+	for i := range t.inventory.Tables {
+		table := &t.inventory.Tables[i]
+		image, ok := t.job.Images[table.Table]
+		if !ok || image.Path == "" || len(table.GroupRoots) != 3 {
+			return errors.New("incomplete bootstrap group")
+		}
+		name := filepath.Base(image.Path) + ".rjournal"
+		if _, exists := t.journals[name]; exists {
+			return errors.New("duplicate promotion journal")
+		}
+		t.journals[name] = uint32(i)
+		t.tables[i].table = table
+	}
+	return nil
+}
+
 func (t *promotionTail) advance(from, to snapshot.Position) error {
 	if from.Base != to.Base || from.End >= to.End {
 		return storeio.ErrJournalGap
 	}
 	j := t.job
-	if t.handles == nil {
+	if t.journals == nil {
 		raw, e := readDevFile(filepath.Join(j.Root, "tables.vibejson"), 4<<20)
 		if e != nil {
 			return e
@@ -44,67 +119,115 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		if e = vibejson.Unmarshal(raw, &t.inventory); e != nil {
 			return e
 		}
-		t.handles = make(map[string]*sqldriver.BootstrapTail)
+		if e := t.indexTables(); e != nil {
+			return e
+		}
 	}
 	// Pending must precede the first member checkpoint. All changes are
 	// absolute puts/deletes, so replay after a partial publication is safe.
-	if j.Pending == "" {
+	resuming := j.Pending != ""
+	if !resuming {
 		j.Pending = to.String()
 		if e := savePromotion(*j); e != nil {
 			return e
 		}
 	}
-	if e := t.changes.Visit(t.mirror, from, to, t.apply); e != nil {
+	if e := t.changes.Visit(t.mirror, from, to, t.collect); e != nil {
 		return e
 	}
-	if e := verifyPromotion(j, nil); e != nil {
+	if e := t.window.flush(t.apply); e != nil {
 		return e
 	}
+	// A resumed cut may follow a crash between checkpoints, so audit
+	// the complete inventory once. Live cuts only changed the dirty roots.
+	if resuming {
+		if e := verifyPromotion(j, nil); e != nil {
+			return e
+		}
+	} else {
+		for _, entry := range t.dirty {
+			table := entry.table
+			for _, member := range table.GroupRoots {
+				if e := verifyMember(sqldriver.ImageTable{}, table.Table, member, j.Images[table.Table], false); e != nil {
+					return fmt.Errorf("verify %s: %w", member, e)
+				}
+			}
+		}
+	}
+	for _, entry := range t.dirty {
+		entry.dirty = false
+	}
+	t.dirty = t.dirty[:0]
 	j.CaughtUp, j.Pending = j.Pending, ""
 	return savePromotion(*j)
 }
-func (t *promotionTail) apply(file string, rows []storeio.RecoveryBatchEntry) error {
-	for _, table := range t.inventory.Tables {
-		image := t.job.Images[table.Table]
-		if filepath.Base(image.Path)+".rjournal" != file {
-			continue
+
+func (t *promotionTail) collect(file string, rows []storeio.RecoveryBatchEntry) error {
+	id, ok := t.journals[file]
+	if !ok {
+		return fmt.Errorf("missing journal target %q", file)
+	}
+	return t.window.add(id, rows, t.apply)
+}
+
+func (t *promotionTail) apply(id uint32, rows []storeio.RecoveryBatchEntry) error {
+	entry := &t.tables[id]
+	table := entry.table
+	// Bound live SQL caches to one group regardless of catalog size.
+	if entry != t.current {
+		if err := t.closeMembers(); err != nil {
+			return err
 		}
-		if len(table.GroupRoots) != 3 {
-			return errors.New("incomplete bootstrap group")
+		for i, member := range table.GroupRoots {
+			v := &t.voters[i]
+			h, err := sqldriver.OpenBootstrapTail(t.job.Root, member, table.Table)
+			if err != nil {
+				return fmt.Errorf("open private member %s: %w", member, err)
+			}
+			v.member, v.handle = member, h
+			if i > 0 && v.input == nil {
+				v.start()
+			}
 		}
-		// Keep at most one RF3 group open, independent of catalog size.
-		if len(t.handles) > 0 && t.handles[table.GroupRoots[0]] == nil {
-			if e := t.closeMembers(); e != nil {
+		t.current = entry
+	}
+	first := &t.voters[0]
+	if t.afterFirst != nil {
+		first.write(rows)
+		if first.err != nil {
+			return first.err
+		}
+		if err := t.afterFirst(); err != nil {
+			return err
+		}
+	}
+	t.voters[1].input <- rows
+	t.voters[2].input <- rows
+	if t.afterFirst == nil {
+		first.write(rows)
+	}
+	<-t.voters[1].done
+	<-t.voters[2].done
+	for i := range t.voters {
+		v := &t.voters[i]
+		if v.err != nil {
+			return fmt.Errorf("advance %s: %w", v.member, v.err)
+		}
+		if v.count != first.count || v.digest != first.digest {
+			return errors.New("bootstrap members diverged")
+		}
+		if t.hook != nil {
+			if e := t.hook("advanced"); e != nil {
 				return e
 			}
 		}
-		var digest [32]byte
-		for i, member := range table.GroupRoots {
-			h := t.handles[member]
-			if h == nil {
-				var e error
-				h, e = sqldriver.OpenBootstrapTail(t.job.Root, member, table.Table)
-				if e != nil {
-					return fmt.Errorf("open private member %s: %w", member, e)
-				}
-				t.handles[member] = h
-			}
-			n, sum, e := h.Apply(rows)
-			if e != nil {
-				return fmt.Errorf("advance %s: %w", member, e)
-			}
-			if i != 0 && (n != image.Rows || sum != digest) {
-				return errors.New("bootstrap members diverged")
-			}
-			image.Rows, digest = n, sum
-			if t.hook != nil {
-				if e = t.hook("advanced"); e != nil {
-					return e
-				}
-			}
-		}
-		t.job.Images[table.Table] = image
-		return nil
 	}
-	return fmt.Errorf("missing journal target %q", file)
+	image := t.job.Images[table.Table]
+	image.Rows = first.count
+	t.job.Images[table.Table] = image
+	if !entry.dirty {
+		entry.dirty = true
+		t.dirty = append(t.dirty, entry)
+	}
+	return nil
 }

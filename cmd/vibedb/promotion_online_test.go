@@ -29,6 +29,12 @@ func TestPromotionOnline(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path, schema := promotionFixture(t, dir)
+	const ddl = "CREATE TABLE dev_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"
+	extra := filepath.Join(dir, "items.sql")
+	localExec(t, path, ddl, "INSERT INTO dev_items (id,kind) VALUES ('old','obsolete')")
+	if err := os.WriteFile(extra, []byte(ddl), 0600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	sessions := func(path string) (*sqldriver.Session, *sqldriver.Session) {
@@ -69,7 +75,7 @@ func TestPromotionOnline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema}, shard: shard}
+	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema, extra}, shard: shard}
 	interrupted := errors.New("coordinator stopped")
 	wrote, partial := false, false
 	finished := make(chan error, 1)
@@ -81,19 +87,30 @@ func TestPromotionOnline(t *testing.T) {
 		}
 		finished <- e
 	}()
+	p.afterFirst = func() error { partial = true; return interrupted }
 	p.hook = func(phase string) error {
 		switch phase {
 		case "seed":
 			if !wrote {
-				if _, e := writer.Exec(ctx, "INSERT INTO dev_local (id,kind) VALUES ('late','c')"); e != nil {
-					return e
+				if err := writer.Begin(ctx, vibedb.TxOptions{}); err != nil {
+					return err
+				}
+				for _, q := range []string{
+					"INSERT INTO dev_local (id,kind) VALUES ('late','c')",
+					"DELETE FROM dev_items WHERE id = 'old'",
+					"INSERT INTO dev_items (id,kind) VALUES ('second','before')",
+				} {
+					if _, err := writer.Exec(ctx, q); err != nil {
+						return err
+					}
+				}
+				if err := writer.Commit(ctx); err != nil {
+					return err
+				}
+				if _, err := writer.Exec(ctx, "UPDATE dev_items SET kind = 'after' WHERE id = 'second'"); err != nil {
+					return err
 				}
 				wrote = true
-			}
-		case "advanced":
-			if !partial {
-				partial = true
-				return interrupted
 			}
 		case "claimed":
 			return interrupted
@@ -105,6 +122,7 @@ func TestPromotionOnline(t *testing.T) {
 		cancel()
 		t.Fatalf("partial checkpoint: %v", err)
 	}
+	p.afterFirst = nil
 	err = superviseRoot(ctx, p.root, true, func() error { _, e := p.run(ctx); return e })
 	if !errors.Is(err, interrupted) {
 		cancel()
@@ -140,11 +158,13 @@ func TestPromotionOnline(t *testing.T) {
 		t.Fatal(err)
 	}
 	j, err := dbimage.ReadJob(active)
-	if err != nil || j.Phase != "active" || j.Completed != 3 || j.Images["dev_local"].Rows != 2 || j.CaughtUp != pub.Position().String() {
+	if err != nil || j.Phase != "active" || j.Completed != 6 || j.Images["dev_items"].Rows != 1 || j.Images["dev_local"].Rows != 2 || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, err)
 	}
 	if _, err = exec.LookPath("psql"); err == nil {
-		checkPromotionRead(t, active, p.listen, shard, "c", "late")
+		checkPromotionRead(t, active, p.listen, shard,
+			promotionRead{"SELECT id FROM dev_local WHERE kind = 'c'", "late"},
+			promotionRead{"SELECT id FROM dev_items WHERE kind = 'after'", "second"})
 	}
 }
 
