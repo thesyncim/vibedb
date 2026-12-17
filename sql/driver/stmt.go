@@ -1753,8 +1753,11 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	var catalogJobID uint64
 	if table, op := SchemaJobTarget(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {
 		r, owner := s.conn.jobRegistry(), s.conn.jobOwner
-		if m := s.conn.memory; m != nil && s.tree.Kind == sqlast.KindTruncate && r.TryStartSealed(ctx, &m.truncate, owner, table, op) {
-			defer func() { m.truncate.Finish(resultErr) }()
+		if m := s.conn.memory; m != nil && s.tree.Kind == sqlast.KindTruncate && r.TryStartSealed(ctx, &m.schemaJob, owner, table, op) {
+			defer func() { m.schemaJob.Finish(resultErr) }()
+		} else if m != nil && s.tree.Kind == sqlast.KindRefreshMaterializedView && r.TryStartRunning(ctx, &m.schemaJob, owner, table, op, &m.stopRefresh) {
+			m.refreshing = true
+			defer func() { m.refreshing = false; m.schemaJob.Finish(resultErr) }()
 		} else if !r.Committing(ctx, owner, table) {
 			// CTAS propagates its job into a nested CREATE. Refresh stays
 			// cancellable until publication. Other disk DDL seals at admission.

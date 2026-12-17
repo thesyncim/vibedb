@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type Info struct {
@@ -33,6 +34,7 @@ type Job struct {
 	entry
 	registry *Registry
 	cancel   context.CancelFunc
+	stop     *atomic.Bool
 	ready    chan struct{}
 	attempt  uint64
 }
@@ -73,6 +75,16 @@ func newID() uint64 {
 // TryStartSealed admits an immediately committing operation using caller-owned
 // storage. On contention the caller must use Start to respect the queue.
 func (r *Registry) TryStartSealed(ctx context.Context, j *Job, owner, table, op string) bool {
+	return r.tryStart(ctx, j, owner, table, op, nil)
+}
+
+// TryStartRunning borrows a stop flag until Finish. A caller must poll it
+// during work and seal the job before publishing any result.
+func (r *Registry) TryStartRunning(ctx context.Context, j *Job, owner, table, op string, stop *atomic.Bool) bool {
+	return stop != nil && r.tryStart(ctx, j, owner, table, op, stop)
+}
+
+func (r *Registry) tryStart(ctx context.Context, j *Job, owner, table, op string, stop *atomic.Bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.Store != nil || len(r.active) != 0 || ctx.Err() != nil {
@@ -91,8 +103,14 @@ func (r *Registry) TryStartSealed(ctx context.Context, j *Job, owner, table, op 
 		copy(h, r.history)
 		r.history = h
 	}
+	j.Progress = 0
+	j.stop = stop
 	j.Kind = Schema
 	j.ID, j.Operation, j.State, j.registry = newID(), op, "committing", r
+	if stop != nil {
+		stop.Store(false)
+		j.State = "running"
+	}
 	r.active = append(r.active, j)
 	return true
 }
@@ -148,6 +166,9 @@ func (j *Job) Seal(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if j.State == "cancelling" {
+		return context.Canceled
+	}
 	j.State = "committing"
 	return ctx.Err()
 }
@@ -156,6 +177,7 @@ func (j *Job) Finish(err error) {
 	r := j.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	j.stop = nil
 	if j.cancel != nil {
 		j.cancel()
 	}
@@ -217,7 +239,11 @@ func (r *Registry) Cancel(owner string, id uint64) bool {
 	for _, j := range r.active {
 		if j.ID == id && j.owner == owner && (j.State == "running" || j.State == "queued") {
 			j.State = "cancelling"
-			j.cancel()
+			if j.stop != nil {
+				j.stop.Store(true)
+			} else {
+				j.cancel()
+			}
 			return true
 		}
 	}
