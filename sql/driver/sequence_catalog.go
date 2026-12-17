@@ -43,7 +43,7 @@ type seqStateFileVibe map[string]seqStateEntry
 
 var seqStateEntryFields = vibejson.MakeFieldSet("persisted_value", "is_called", "generation")
 
-var seqStateVibeDecoder = func() vibejson.Decoder[seqStateFileVibe] {
+var seqStateVibeDecoder = sync.OnceValue(func() vibejson.Decoder[seqStateFileVibe] {
 	dec, err := vibejson.CompileDecoder[seqStateFileVibe](vibejson.DecoderOptions{
 		MaxDepth:      4,
 		CaseSensitive: true,
@@ -53,15 +53,15 @@ var seqStateVibeDecoder = func() vibejson.Decoder[seqStateFileVibe] {
 		panic("driver: compile sequence state decoder: " + err.Error())
 	}
 	return dec
-}()
+})
 
-var seqStateVibeEncoder = func() vibejson.Encoder[seqStateFileVibe] {
+var seqStateVibeEncoder = sync.OnceValue(func() vibejson.Encoder[seqStateFileVibe] {
 	enc, err := vibejson.CompileEncoder[seqStateFileVibe](vibejson.EncoderOptions{})
 	if err != nil {
 		panic("driver: compile sequence state encoder: " + err.Error())
 	}
 	return enc
-}()
+})
 
 func (m *seqStateFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
 	entries := map[string]seqStateEntry(*m)
@@ -210,7 +210,7 @@ func (d *database) loadSequenceCatalog() error {
 	}
 	if exists {
 		var parsed seqStateFileVibe
-		if err := seqStateVibeDecoder.Decode(payload, &parsed); err != nil {
+		if err := seqStateVibeDecoder().Decode(payload, &parsed); err != nil {
 			return fmt.Errorf("vibedb: decode SQL sequence state: %w", err)
 		}
 		diskState = map[string]seqStateEntry(parsed)
@@ -289,7 +289,7 @@ func (d *database) persistSequenceStateLocked() error {
 		return nil
 	}
 	v := seqStateFileVibe(d.seqPersisted)
-	payload, err := seqStateVibeEncoder.AppendJSON(make([]byte, 0, len(d.seqPersisted)*96+8), &v)
+	payload, err := seqStateVibeEncoder().AppendJSON(make([]byte, 0, len(d.seqPersisted)*96+8), &v)
 	if err != nil {
 		return err
 	}

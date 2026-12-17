@@ -1027,6 +1027,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 						)
 					}
 				}
+				if s.catalogJoin && !s.virtualCatalog && !s.hasTempDep && !s.explain && s.views == nil && len(s.dependencies) == 1 &&
+					len(tree.Select.From) == 2 && s.query.Table() == tree.Select.From[0].Name && s.dependencies[0].name == s.query.Table() {
+					s.joinScan = compilePrimarySelfScan(src, tree.Select, queryParameterTypes)
+				}
 				if !s.query.RequiresCatalog() && !s.virtualCatalog && !s.hasTempDep {
 					if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
 						s.query.Release()

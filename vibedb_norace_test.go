@@ -280,3 +280,51 @@ func TestDurablePointCommitZeroAlloc(t *testing.T) {
 		t.Fatalf("32 journaled replacements allocated %g times", got)
 	}
 }
+
+func TestPreparedSelfScanZeroAlloc(t *testing.T) {
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "join")
+	db, err := vibedb.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"CREATE TABLE nums(id INTEGER PRIMARY KEY, score INTEGER)", "INSERT INTO nums(id,score) VALUES (1,7),(2,8),(3,9)"} {
+		if _, err = db.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = vibedb.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p, err := db.Prepare(ctx, "SELECT b.score FROM nums a JOIN nums b ON a.id=b.id WHERE a.id>=1 AND a.id<3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var rows vibedb.Cursor
+	run := func() {
+		if err := p.QueryInto(ctx, nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		var sum int64
+		for rows.Next() {
+			v, ok := rows.Cell(0).Int64()
+			if !ok {
+				t.Fatal("expected integer")
+			}
+			sum += v
+		}
+		if err := rows.Close(); err != nil || sum != 15 {
+			t.Fatal(sum, err)
+		}
+	}
+	run()
+	if got := testing.AllocsPerRun(100, run); got != 0 {
+		t.Fatalf("got %g allocations", got)
+	}
+}

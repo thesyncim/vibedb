@@ -29,6 +29,7 @@ type stmt struct {
 	parser             *sqlast.Parser
 	tree               *sqlast.Statement
 	query              *query.Statement
+	joinScan           *primarySelfScan
 	mutation           *query.DMLStatement
 	insertSource       *insertSelectPlan
 	views              *preparedViewState
@@ -245,6 +246,10 @@ func (s *stmt) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.joinScan != nil {
+		s.joinScan.query.Release()
+		s.joinScan = nil
+	}
 	if s.query != nil {
 		s.query.Release()
 	}
@@ -819,7 +824,16 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.db.mu.RUnlock()
 		return nil, err
 	}
-	if s.requiresCatalogSource() {
+	execution, span := s.query, s.primaryRange
+	if scan := s.joinScan; scan != nil && !candidateRead && s.conn.tx == nil {
+		// Recheck the key contract under the same catalog lock used to
+		// pin the snapshot. A replacement table may have a different key.
+		t := s.conn.db.tables[execution.Table()]
+		if t != nil && t.meta != nil && !t.isColumnar() && len(t.primaries) <= 1 && t.meta.PrimaryKey == scan.bounds.path {
+			execution, span = scan.query, scan.bounds
+		}
+	}
+	if execution == s.query && s.requiresCatalogSource() {
 		if candidateRead {
 			s.conn.db.mu.RUnlock()
 			return nil, errors.New("vibedb: candidate keys do not support catalog joins")
@@ -994,13 +1008,13 @@ func (s *stmt) queryRowsCandidates(
 				}
 			}
 		}
-	} else if !t.isColumnar() && s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey {
+	} else if !t.isColumnar() && span != nil && span.path == t.meta.PrimaryKey {
 		limits, limitErr := tableMutationLimits(t)
 		if limitErr != nil {
 			err = limitErr
 		} else {
 			bounds, eligible, empty, bindErr := s.conn.bindPrimaryRangeProgram(
-				s.primaryRange, args, limits.MaxKeyBytes,
+				span, args, limits.MaxKeyBytes,
 			)
 			switch {
 			case bindErr != nil:
@@ -1018,9 +1032,9 @@ func (s *stmt) queryRowsCandidates(
 					s.conn.fileRange.Bind(
 						bounds.lower, bounds.upper, bounds.lowerExclusive,
 					)
-					s.conn.fileRange.BindPrimaryOrder(s.primaryRange.path)
-					if s.primaryRange.coversPredicate {
-						s.conn.fileRange.BindPrimaryPredicate(s.primaryRange.path)
+					s.conn.fileRange.BindPrimaryOrder(span.path)
+					if span.coversPredicate {
+						s.conn.fileRange.BindPrimaryPredicate(span.path)
 					}
 					source = query.FromFileRange(snapshot, &s.conn.fileRange)
 				}
@@ -1075,7 +1089,7 @@ func (s *stmt) queryRowsCandidates(
 		defer func() { s.conn.exec.Options.Extensions = prevExt }()
 	}
 	s.conn.applyTrgmExecOptions()
-	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
+	cursor, err := execution.RunInto(&s.conn.exec, source, args)
 	if inlineColumnarSnap {
 		closeErr := s.conn.columnarSnap.Close()
 		if err == nil {

@@ -2687,7 +2687,7 @@ type flatInsertDocument struct {
 	err      error
 }
 
-var flatInsertEncoder = compileFlatInsertEncoder()
+var flatInsertEncoder = sync.OnceValue(compileFlatInsertEncoder)
 
 var flatInsertDocumentPool = sync.Pool{
 	New: func() any { return new(flatInsertDocument) },
@@ -2889,7 +2889,7 @@ func encodeFlatInsertDocumentInto(
 		copy(grown, dst)
 		dst = grown
 	}
-	encoded, err := flatInsertEncoder.AppendJSON(dst, document)
+	encoded, err := flatInsertEncoder().AppendJSON(dst, document)
 	documentErr := document.err
 	releaseFlatInsertDocument(document)
 	if documentErr != nil {

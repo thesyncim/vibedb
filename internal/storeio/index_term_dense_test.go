@@ -125,3 +125,45 @@ func TestDenseGappedKeys(t *testing.T) {
 		t.Fatal("accepted invalid bitmap")
 	}
 }
+
+func TestDenseLeafPackedPositions(t *testing.T) {
+	for width := 9; width <= 16; width++ {
+		f := makeIndexTermLeafFixture(t, 63, 1)
+		var live [TermPostingTileChunks]uint64
+		live[0] = ^uint64(0)
+		for i := range f.terms {
+			pos := uint32(77 + (i*i*1371)&((1<<width)-1))
+			if i == 1 {
+				pos = 77 + (1 << width) - 1
+			}
+			mask := [TermPostingTileChunks]uint64{1 << (pos % 64)}
+			f.terms[i].Postings[0] = buildIndexTermLeafPosting(t, pos/64, &mask, &live)
+			f.live[pos/64] = &live
+		}
+		id := indexTermLeafTestStoreID()
+		raw, err := AppendIndexTermLeaf(nil, id, f.terms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := width
+		if width == 16 {
+			want = 2
+		}
+		if int(raw[5]) != want {
+			t.Fatalf("width %d stride %d", width, raw[5])
+		}
+		v, err := OpenIndexTermLeaf(raw, id, f.lookup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range f.terms {
+			pos := uint64(77 + (i*i*1371)&((1<<width)-1))
+			if i == 1 {
+				pos = 77 + (1 << width) - 1
+			}
+			if v.densePosition(i) != pos {
+				t.Fatalf("width %d index %d: got %d want %d", width, i, v.densePosition(i), pos)
+			}
+		}
+	}
+}
