@@ -407,3 +407,25 @@ func TestFilePrimaryIndexedSpannedStripePatch(t *testing.T) {
 			carried, byteCarried)
 	}
 }
+
+func TestPrimaryExactDisplacedBuffers(t *testing.T) {
+	old, next := newPrimaryExactEpoch(1), newPrimaryExactEpoch(1)
+	makeLeaf := func(k byte) primaryExactLeaf {
+		return primaryExactLeaf{firstKey: []byte{k}, encoded: []byte{k, 1, 2, 3}, writerOwned: true}
+	}
+	a, b, c, d, e := makeLeaf('a'), makeLeaf('b'), makeLeaf('c'), makeLeaf('d'), makeLeaf('e')
+	c.piece = true
+	d.writerOwned = false
+	e.encoded = make([]byte, 65537)
+	old.exact[0].leaves = []primaryExactLeaf{a, b, c, d, e}
+	next.exact[0].leaves = []primaryExactLeaf{makeLeaf('a'), b, makeLeaf('f')}
+	old.retainDisplacedLeaves(next)
+	if len(old.spareLeaves) != 1 || &old.spareLeaves[0][:1][0] != &a.encoded[0] {
+		t.Fatalf("expected only the displaced writer buffer, retained %d leaves", len(old.spareLeaves))
+	}
+	old.reset()
+	scratch := append(old.spareLeaves[0], 42)
+	if scratch[0] != 42 || next.exact[0].leaves[0].encoded[0] != 'a' || next.exact[0].leaves[1].encoded[0] != 'b' {
+		t.Fatal("recycled buffer aliases a live posting")
+	}
+}

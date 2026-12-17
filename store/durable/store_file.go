@@ -473,6 +473,8 @@ type Table struct {
 	lastFlushReclaimGen             uint64
 	primaryStructuralActive         bool
 	deferTopologyRecycle            bool
+	orderSplitHeader                bool
+	pendingSplitFence               uint64
 	primaryMacroSplits              atomic.Uint64
 	primaryTabletRoutingRebuilds    atomic.Uint64
 	primaryCatalogLeafSplits        atomic.Uint64

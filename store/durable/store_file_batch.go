@@ -293,6 +293,22 @@ func (c *Table) Update(fn func(*WriteBatch) error) (err error) {
 	return c.updatePrimaryBatch(fn)
 }
 
+// PutBatch copies a slice of rows into one atomic write. The extractor
+// never receives the private batch handle and must not reenter the table.
+func PutBatch[T any](c *Table, rows []T, extract func(T) ([]byte, []byte)) error {
+	if extract == nil {
+		return errors.New("vibedb: PutBatch requires a row extractor")
+	}
+	return c.updatePrimaryBatchPrivate(func(b *WriteBatch) error {
+		for _, row := range rows {
+			if err := b.Put(extract(row)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // fileWriteBatch borrows the reusable private workspace, resets it for a fresh
 // Update, and returns a new small public owner wrapper. The dedup map and byte
 // arenas remain pooled on the Table.

@@ -594,6 +594,18 @@ func TestFileStoreCommitSpansSeveralFreeExtents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Match the allocator's view at the start of a commit. Retirement
+	// becomes eligible after the checkpoint, but promotion into reusable
+	// happens lazily when the next transaction asks for free space.
+	refresh := func() {
+		t.Helper()
+		fs.writer.Lock()
+		defer fs.writer.Unlock()
+		if err := fs.refreshReusable(fs.state.Load()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
 	if len(fs.reusable) == 0 {
 		t.Fatal("workload left no reusable compact extent")
 	}
@@ -605,6 +617,7 @@ func TestFileStoreCommitSpansSeveralFreeExtents(t *testing.T) {
 	before := fs.state.Load().fileEnd
 	spread, grew := 0, false
 	for round := 15; round < 25; round++ {
+		refresh()
 		reuseBefore := len(fs.reusable)
 		freeChurnRound(t, fs, keys, round)
 		// assertFreeSetMirror flushes, so the FileEnd sampled after it is the durable
@@ -619,6 +632,9 @@ func TestFileStoreCommitSpansSeveralFreeExtents(t *testing.T) {
 	}
 	t.Logf("largest free extent %d, total free %d, FileEnd %d -> %d over %d fragmented rounds",
 		largest, total, before, fs.state.Load().fileEnd, spread)
+	if spread == 0 {
+		t.Fatal("no round exercised a fragmented free set")
+	}
 	if grew {
 		t.Fatalf("FileEnd advanced from %d to %d while %d bytes were free across %d extents",
 			before, fs.state.Load().fileEnd, total, len(fs.reusable))

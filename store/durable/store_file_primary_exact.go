@@ -31,14 +31,15 @@ type primaryExactTermPostings map[uint32]uint64
 // stripe pieces of one giant term share firstKey and ascend by firstTile —
 // and piece marks a rule-2 stripe piece (always a single-term leaf).
 type primaryExactLeaf struct {
-	encoded   []byte
-	view      storeio.IndexTermLeafView
-	ref       storeio.PageRef
-	member    uint16
-	firstKey  []byte
-	firstTile uint32
-	piece     bool
-	runCut    bool
+	encoded     []byte
+	view        storeio.IndexTermLeafView
+	ref         storeio.PageRef
+	member      uint16
+	firstKey    []byte
+	firstTile   uint32
+	piece       bool
+	runCut      bool
+	writerOwned bool
 }
 
 // primaryExactResident is one physical exact index resident for reads: its

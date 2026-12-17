@@ -247,6 +247,40 @@ type primaryExactPrepared struct {
 	tileRecordMark int
 }
 
+// Retain only private writer buffers, never slices into mapped or decoded
+// packs. A carried leaf keeps its first key and byte address. Skip pieces
+// (which can repeat keys), and bound both the scan and retained capacity.
+// Retired readers still own these bytes until the epoch is recycled.
+func (old *primaryExactEpoch) retainDisplacedLeaves(next *primaryExactEpoch) {
+	clear(old.spareLeaves)
+	old.spareLeaves = old.spareLeaves[:0]
+	if !old.hydrated.Load() || !next.hydrated.Load() || len(old.exact) != 1 || len(next.exact) != 1 {
+		return
+	}
+	prev, now := old.exact[0].leaves, next.exact[0].leaves
+	if len(prev) > 128 || len(now) > 128 {
+		return
+	}
+	remaining := 64 << 10
+	j := 0
+	for i := range prev {
+		leaf := &prev[i]
+		buf := leaf.encoded
+		if !leaf.writerOwned || leaf.piece || len(buf) == 0 || cap(buf) > remaining {
+			continue
+		}
+		for j < len(now) && bytes.Compare(now[j].firstKey, leaf.firstKey) < 0 {
+			j++
+		}
+		if j < len(now) && bytes.Equal(now[j].firstKey, leaf.firstKey) && (now[j].piece || len(now[j].encoded) == 0 || &now[j].encoded[0] == &buf[0]) {
+			continue
+		}
+		old.spareLeaves = append(old.spareLeaves, buf[:0])
+		remaining -= cap(buf)
+	}
+	slices.Reverse(old.spareLeaves)
+}
+
 // installPrimaryExactResidentLocked installs a prepared exact-index effect.
 // It must run inside the same snapshotGate (+ reader fence on the buffered
 // lane) section that publishes the mutation's state, so "state at G visible"
@@ -262,18 +296,7 @@ func (c *Table) installPrimaryExactResidentLocked(
 		old := c.primaryEpoch
 		c.primaryEpoch = prepared.epoch
 		if old != nil {
-			// A singleton replaced outright cannot be carried into the new
-			// epoch. Retain its private image for the old epoch's next use.
-			// A carried image, a split or a multi-index build can still
-			// share bytes, so leave ownership with the immutable leaves.
-			if len(old.exact) == 1 && len(prepared.epoch.exact) == 1 &&
-				len(old.exact[0].leaves) == 1 && len(prepared.epoch.exact[0].leaves) == 1 {
-				prev := old.exact[0].leaves[0].encoded
-				next := prepared.epoch.exact[0].leaves[0].encoded
-				if len(prev) != 0 && len(next) != 0 && &prev[0] != &next[0] {
-					old.spareLeaf = prev[:0]
-				}
-			}
+			old.retainDisplacedLeaves(prepared.epoch)
 			// The generation-keyed pending list: a Snapshot pinned below
 			// prepared.gen still resolves through the old epoch; it recycles
 			// once the reclaim floor passes (invariant 6).

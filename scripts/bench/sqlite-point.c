@@ -1,5 +1,6 @@
 // SQLite counterpart to BenchmarkNativeSQLRows, 65536 integer-key rows.
 #include <errno.h>
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -123,6 +124,7 @@ static void dense(const char *path, const char *stage) {
     sqlite3 *db;
     sqlite3_stmt *p;
     check(sqlite3_open(path, &db));
+    int wal_fd = -1;
     if (!strcmp(stage, "queries")) {
         const char *names[] = {"range", "join", "sum"};
         const char *queries[] = {
@@ -174,6 +176,19 @@ static void dense(const char *path, const char *stage) {
         if (grouped || !strcmp(stage, "indexed"))
             check(sqlite3_exec(db, "CREATE INDEX scores_by_team ON scores(team)", NULL, NULL, NULL));
         else if (strcmp(stage, "base")) abort();
+        const char *extra = getenv("DENSE_EXTRA_FULLSYNC");
+        if (extra && !strcmp(extra, "1")) {
+#ifdef __APPLE__
+            char *wal = sqlite3_mprintf("%s-wal", sqlite3_db_filename(db, "main"));
+            if (!wal) abort();
+            wal_fd = open(wal, O_RDWR);
+            sqlite3_free(wal);
+            if (wal_fd < 0) { perror("open WAL"); exit(1); }
+#else
+            fprintf(stderr, "DENSE_EXTRA_FULLSYNC requires macOS\n");
+            exit(1);
+#endif
+        }
         int rows = grouped ? 16 : batch;
         char insert[64 + batch * 8] = "INSERT INTO scores(id,score,team) VALUES (?,?,?)";
         for (int i = 1; i < rows; i++) strcat(insert, ",(?,?,?)");
@@ -189,12 +204,19 @@ static void dense(const char *path, const char *stage) {
             }
             if (sqlite3_step(p) != SQLITE_DONE || sqlite3_changes(db) != rows) abort();
             if (grouped && (i + rows - 1) % batch == 0) check(sqlite3_exec(db, "COMMIT", NULL, NULL, NULL));
+#ifdef __APPLE__
+            if (wal_fd >= 0 && (i + rows - 1) % batch == 0 && fcntl(wal_fd, F_FULLFSYNC, 0) < 0) {
+                perror("F_FULLFSYNC");
+                exit(1);
+            }
+#endif
             check(sqlite3_reset(p));
         }
-        printf("load %.4f s\n", (now_ns() - start) / 1e9);
+        printf("%s %.4f s\n", wal_fd >= 0 ? "load+fullsync" : "load", (now_ns() - start) / 1e9);
         check(sqlite3_finalize(p));
     }
     check(sqlite3_close(db));
+    if (wal_fd >= 0 && close(wal_fd)) abort();
 }
 
 int main(int argc, char **argv) {

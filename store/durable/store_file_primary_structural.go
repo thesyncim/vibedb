@@ -352,22 +352,28 @@ func (c *Table) encodeStructuralLeaf(
 	bucket storeio.BucketID,
 	rows []storeio.CommonPrimaryLeafRecord,
 ) (storeio.PageRef, error) {
+	return c.encodeStructuralLeafExact(tx, generation, bucket, rows, true)
+}
+
+func (c *Table) encodeStructuralLeafExact(tx *storeio.WriteTransaction, generation uint64, bucket storeio.BucketID, rows []storeio.CommonPrimaryLeafRecord, capture bool) (storeio.PageRef, error) {
 	extent, err := c.fitStructuralLeaf(tx, generation, bucket, rows)
 	if err != nil {
 		return storeio.PageRef{}, err
 	}
-	// Capture this re-encoded leaf's exact-index contribution from the fitted
-	// image before the scratch is reused, so the structural transaction can
-	// rebuild the affected postings atomically with the tablet.
-	if err := c.accumulateStructuralLeafLocked(
-		bucket, c.primaryLeafScratch[:extent],
-		storeio.CommonPrimaryLeafBounds{
-			FileEnd:           tx.FileEnd(),
-			NextLogicalID:     tx.NextLogicalID(),
-			AllocationQuantum: uint32(c.options.PageSize),
-		},
-	); err != nil {
-		return storeio.PageRef{}, err
+	if capture {
+		// Capture this re-encoded leaf's exact-index contribution from the fitted
+		// image before the scratch is reused, so the structural transaction can
+		// rebuild the affected postings atomically with the tablet.
+		if err := c.accumulateStructuralLeafLocked(
+			bucket, c.primaryLeafScratch[:extent],
+			storeio.CommonPrimaryLeafBounds{
+				FileEnd:           tx.FileEnd(),
+				NextLogicalID:     tx.NextLogicalID(),
+				AllocationQuantum: uint32(c.options.PageSize),
+			},
+		); err != nil {
+			return storeio.PageRef{}, err
+		}
 	}
 	logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
 	if !ok {

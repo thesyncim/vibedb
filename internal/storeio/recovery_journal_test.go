@@ -1148,3 +1148,49 @@ func TestRecoveryJournalShrinkCapacity(t *testing.T) {
 		t.Fatalf("sealed ShrinkCapacity = %v, want ErrSealedCapacityMismatch", err)
 	}
 }
+
+func TestRecoveryJournalOrderedSplit(t *testing.T) {
+	for _, phase := range []JournalFaultPhase{JournalFaultNone, JournalFaultTornRecycle, JournalFaultSyncError} {
+		name := map[JournalFaultPhase]string{JournalFaultNone: "success", JournalFaultTornRecycle: "torn", JournalFaultSyncError: "barrier-error"}[phase]
+		t.Run(name, func(t *testing.T) {
+			rj, path := createTestJournal(t, 64*RecoveryJournalMinSectorSize)
+			appendPut(t, rj, 2, "old", "value")
+			if err := rj.Sync(true); err != nil {
+				t.Fatal(err)
+			}
+			fj := NewFaultJournal(rj)
+			fj.Program(JournalFaultPlan{Phase: phase})
+			if ok, err := rj.OrderRecycleBeforeBatch(1); ok || !errors.Is(err, ErrGenerationOrder) {
+				t.Fatalf("uncovered record %v %v", ok, err)
+			}
+			ordered, err := rj.OrderRecycleBeforeBatch(3)
+			if phase == JournalFaultNone {
+				if err != nil || !ordered || fj.Syncs() != 1 || fj.DataSyncs() != 0 {
+					t.Fatalf("ordered=%v err=%v syncs=%d", ordered, err, fj.Syncs())
+				}
+				appendPut(t, rj, 4, "new", "value")
+				if err := rj.Sync(true); err != nil || fj.DataSyncs() != 1 {
+					t.Fatalf("record fence: %v", err)
+				}
+			} else if err == nil || ordered || !fj.Faulted() || rj.BaseGeneration() != 1 {
+				t.Fatalf("failed header advanced: %v %v", ordered, err)
+			}
+			rj.Close()
+			rj = reopenTestJournal(t, path)
+			defer rj.Close()
+			base := rj.BaseGeneration()
+			records := replayAll(t, rj, base)
+			if phase == JournalFaultNone {
+				if base != 3 || len(records) != 1 || records[0].Generation != 4 {
+					t.Fatalf("new window %d: %v", base, records)
+				}
+			} else if base == 1 {
+				if len(records) != 1 || records[0].Generation != 2 {
+					t.Fatal("old prefix lost")
+				}
+			} else if base != 3 || len(records) != 0 || phase == JournalFaultTornRecycle {
+				t.Fatalf("invalid recovery %d: %v", base, records)
+			}
+		})
+	}
+}

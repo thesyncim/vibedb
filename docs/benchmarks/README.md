@@ -293,3 +293,15 @@ file exceeds the memory available to its process. The SQL case checks the
 client uses a file-backed queue and bitmap with scan pages enabled. Timing
 starts after preparing the statement, touching each stream and reserving
 page buffers. Memory peaks include setup. Containers share a host.
+
+For a separate allocation run, set `DENSE_ALLOCS=1` on the Go load
+command. It samples process-wide allocator counters around each prepared
+Exec, excluding argument setup and explicit Begin and Commit calls. The
+first call, splits and state slab refills are included. Run timings
+separately because reading the counters pauses the runtime.
+
+On macOS, set `DENSE_EXTRA_FULLSYNC=1` on the SQLite load command to
+measure the cost of adding an explicit `F_FULLFSYNC` on the WAL after
+each transaction. This preserves SQLite's own syncs and may duplicate
+work. Report the control separately from stock SQLite. Neither timing
+alone establishes power-loss equivalence.
