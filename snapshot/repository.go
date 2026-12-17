@@ -150,6 +150,21 @@ func parseSnapshot(id string, data []byte) (snapshotManifest, error) {
 // Restore verifies an immutable version and publishes a new database directory.
 // An empty id selects the latest completed version.
 func Restore(root, id, dst string) error {
+	return restore(root, id, dst, false)
+}
+
+// StagePromotion installs the private seed for a supervised RF3 job. Its
+// mandatory WithLocalImage open performs recovery and validation once, before
+// any member can be provisioned. Public restores always validate before rename.
+func StagePromotion(root string, job dbimage.Job) error {
+	dst := filepath.Join(job.Root, dbimage.Directory, "image")
+	if job.Phase != "preparing" || job.Online == "" || job.Source != filepath.Join(dst, "data.vdb") {
+		return errors.New("invalid promotion seed")
+	}
+	return restore(root, job.Online, dst, true)
+}
+
+func restore(root, id, dst string, private bool) error {
 	if _, e := os.Lstat(dst); !errors.Is(e, os.ErrNotExist) {
 		return errors.Join(os.ErrExist, e)
 	}
@@ -207,11 +222,16 @@ func Restore(root, id, dst string) error {
 			return err
 		}
 	}
-	check, err := sqldriver.Open(db)
-	if err != nil {
-		return err
+	if !private {
+		check, err := sqldriver.Open(db)
+		if err != nil {
+			return err
+		}
+		if err = check.Close(); err != nil {
+			return err
+		}
 	}
-	if err = errors.Join(check.Close(), dbimage.SyncDir(dir), dbimage.SyncDir(stage)); err != nil {
+	if err = errors.Join(dbimage.SyncDir(dir), dbimage.SyncDir(stage)); err != nil {
 		return err
 	}
 	if err = os.Rename(stage, dst); err != nil {

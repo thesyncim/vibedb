@@ -255,6 +255,29 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 	}
+	// A crash can leave the first page durable before the wave is sealed.
+	// Reconstruct its original envelope, then authenticate even the unstaged
+	// suffix against Begin's root. Never replace a ledger page or its digest.
+	if buildRow.Found && build.Phase == requestledger.PayloadBuildStaging && build.NextChunkOrdinal > 0 &&
+		build.CommandEpoch == commandEpoch && build.ContentRoot != root &&
+		durableRequestDynamicBuildMatches(build, head, build.ContentRoot, uint64(len(exact))) {
+		row, e := store.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
+			Key: key, Kind: replicatedstate.RequestLedgerReadPayloadChunk, Ordinal: 0, ContentRoot: build.ContentRoot, MinimumApplied: buildRow.Applied})
+		if e != nil {
+			return DurableRequestDynamicPayload{}, e
+		}
+		chunk := row.PayloadChunk
+		if !row.Found || row.Kind != replicatedstate.RequestLedgerReadPayloadChunk ||
+			chunk.BuildDigest != build.BuildDigest || chunk.ContentRoot != build.ContentRoot || chunk.Ordinal != 0 || chunk.Offset != 0 ||
+			len(chunk.Data) != min(len(exact), requestledger.MaxPlanPageBytes) || len(chunk.Data) <= len(target) ||
+			!bytes.Equal(chunk.Data[:len(target)], target) || !replication.RestoreTransactionFences(exact[len(target):], chunk.Data[len(target):]) {
+			return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
+		}
+		root, err = durableRequestDynamicPayloadRoot(key, exact)
+		if err != nil {
+			return DurableRequestDynamicPayload{}, err
+		}
+	}
 	if buildRow.Found && build.Phase == requestledger.PayloadBuildSealed &&
 		build.CommandEpoch == commandEpoch && build.ContentRoot != root &&
 		durableRequestDynamicBuildMatches(build, head, build.ContentRoot, build.TotalBytes) {

@@ -151,7 +151,7 @@ func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 		} else {
 			name, off, b, e = c.tail.Read(ctx)
 		}
-		if errors.Is(e, storeio.ErrJournalGap) {
+		if !cut && errors.Is(e, storeio.ErrJournalGap) {
 			if e = c.rebase(ctx); e != nil {
 				return false, e
 			}

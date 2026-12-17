@@ -19,16 +19,16 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// One private RF3 root per immutable cut. The ordinary startup gates stay
+// One private RF3 root per seed, retained through catch-up. The ordinary startup gates stay
 // closed until both verification and an exclusive ledger claim succeed.
 type onlineCut struct {
 	position snapshot.Position
 	mirror   string
-	claim    func(string) error
+	claim    func(*dbimage.Job) error
 }
 
-func (c *onlineCut) restore(dst string) error {
-	return snapshot.Restore(c.mirror, c.position.String(), dst)
+func (c *onlineCut) restore(job dbimage.Job) error {
+	return snapshot.StagePromotion(c.mirror, job)
 }
 
 type onlinePromotion struct {
@@ -169,8 +169,10 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 		if next == pos {
 			return nil
 		}
-		if e = dbimage.Replace(checkpoint, []byte(next.String())); e != nil {
-			return e
+		if pos.Base == "" {
+			if e = dbimage.Replace(checkpoint, []byte(next.String())); e != nil {
+				return e
+			}
 		}
 		pos = next
 		return errNewCut
@@ -180,71 +182,74 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			return "", errors.Join(e, errors.New("missing initial position"))
 		}
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		root := filepath.Join(p.root, fmt.Sprintf("rf3-%.8x", sha256.Sum256([]byte(pos.String()))))
-		cut := onlineCut{position: pos, mirror: mirror}
-		cut.claim = func(owner string) error {
-			for {
-				e := p.handoff.TryClaim(ctx, cut.position, owner)
-				if e != snapshot.ErrNotReady {
-					return e
-				}
-				if p.hook != nil {
-					if e = p.hook("ready"); e != nil {
-						return e
-					}
-				}
-				// The source may have fenced itself between the ledger read and
-				// the poll. Reconcile against the ledger before returning a failure.
-				if e = pull(); e != nil {
-					if e == errNewCut {
-						return e
-					}
-					if claim := p.handoff.TryClaim(ctx, cut.position, owner); claim != snapshot.ErrNotReady {
-						return claim
-					}
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					var network net.Error
-					if !errors.As(e, &network) && !errors.Is(e, snapshot.ErrPublisherUnavailable) {
-						return e
-					}
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(100 * time.Millisecond):
-				}
-			}
-		}
-		err := superviseRoot(ctx, root, false, func() error {
-			err := seedPromotion(root, "", p.listen, p.shard, p.schemas, p.hook, &cut)
-			if err == errNewCut {
-				// The new position is durable and this root never claimed the
-				// ledger. Retire only this supervisor's verified private seed.
-				j, e := dbimage.ReadJob(root)
-				if e != nil || j.Phase != "prepared" || j.Online != cut.position.String() {
-					return errors.Join(e, errors.New("unexpected stale promotion state"))
-				}
-				if e = os.RemoveAll(root); e != nil {
-					return e
-				}
-				if e = dbimage.SyncDir(p.root); e != nil {
-					return e
-				}
-			}
-			return err
-		})
-		if err == errNewCut {
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		return root, nil
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
+	root := filepath.Join(p.root, fmt.Sprintf("rf3-%.8x", sha256.Sum256([]byte(pos.String()))))
+	cut := onlineCut{position: pos, mirror: mirror}
+	cut.claim = func(job *dbimage.Job) (result error) {
+		owner := job.ID
+		tail := promotionTail{job: job, mirror: mirror, hook: p.hook}
+		defer func() { result = errors.Join(result, tail.close()) }()
+		if job.CaughtUp != "" {
+			var err error
+			pos, err = snapshot.ParsePosition(job.CaughtUp)
+			if err != nil {
+				return err
+			}
+		}
+		if job.Pending != "" {
+			next, err := snapshot.ParsePosition(job.Pending)
+			if err != nil {
+				return err
+			}
+			if err = tail.advance(pos, next); err != nil {
+				return err
+			}
+			pos = next
+		}
+
+		for {
+			e := p.handoff.TryClaim(ctx, pos, owner)
+			if e != snapshot.ErrNotReady {
+				return e
+			}
+			if p.hook != nil {
+				if e = p.hook("ready"); e != nil {
+					return e
+				}
+			}
+			// The source may have fenced itself between the ledger read and
+			// the poll. Reconcile against the ledger before returning a failure.
+			previous := pos
+			if e = pull(); e != nil {
+				if e == errNewCut {
+					if err := tail.advance(previous, pos); err != nil {
+						return err
+					}
+					continue
+				}
+				if claim := p.handoff.TryClaim(ctx, pos, owner); claim != snapshot.ErrNotReady {
+					return claim
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				var network net.Error
+				if !errors.As(e, &network) && !errors.Is(e, snapshot.ErrPublisherUnavailable) {
+					return e
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	err := superviseRoot(ctx, root, false, func() error { return seedPromotion(root, "", p.listen, p.shard, p.schemas, p.hook, &cut) })
+	if err != nil {
+		return "", err
+	}
+	return root, nil
 }

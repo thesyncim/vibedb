@@ -116,3 +116,8 @@ func (l *TxnLog) WithJournalCut(ctx context.Context, order []*Table, visit func(
 func (t *Table) AppendImage(dst *storeio.ImageDelta, name string, p storeio.RecoveryPosition) error {
 	return t.journal.AppendImage(dst, name, p)
 }
+
+// RetireImageWriter requires WithJournalCut and terminal ownership of the
+// catalog. Reject queued mutations but retain existing read leases. Close
+// performs the normal teardown when the last connection releases the owner.
+func (t *Table) RetireImageWriter() { t.closed = true }

@@ -229,7 +229,9 @@ its request has no other row and no open-request row.
 
 Each attempt is classified once as resolved (committed, aborted, expired),
 advanced, live (including a pin held by a live controller), waiting, or
-stuck. A stuck request carries a stall reason, is logged once, and is not
+stuck. For deterministic pre-commit stalls, recovery first attempts an
+abort unless automatic abort is disabled. A temporary outage during
+cleanup schedules another attempt. A stuck request carries a stall reason, is logged once, and is not
 attempted again until its head revision or the catalog generation changes.
 A Create refused for capacity signals its ledger range without blocking, and
 the driver runs a pass on that range at once, on its own goroutine, under
@@ -275,20 +277,21 @@ also retains recipes recovered from disk.
 
 - Direct retries cannot recover across a split of their target group.
 - Coordinated work runs sequentially per target. Ledger ranges do not split online.
-- An unresolved request can hold ledger space and prepared state indefinitely.
+- Recovery retains prepared state when it cannot prove the outcome.
   Check `vibedb_txn_recovery_stuck{reason}` and preserve the request digest,
   phase and wave from the logs.
 
-| Reason | Why replay stopped |
+| Reason | What recovery can do |
 | --- | --- |
-| `route_mismatch` | A schema change or drop made a sealed target unreachable. |
-| `descriptor_mismatch` | A route changed during a multi-command manifest and the remaining segments no longer match the recorded descriptor. |
-| `payload_mismatch` | Staging stopped before sealing. New routing metadata changes the bytes and the ledger cannot replace the partial build. |
+| `route_mismatch` | After a confirmed coordinator abort, the ledger can prove that a missing target never received a prepare wave. A pending or previously admitted target still requires resolution. |
+| `descriptor_mismatch` | If routing changes during a multi-command manifest, recovery can abort a staging coordinator. It cannot replace the recorded descriptor. |
+| `payload_mismatch` | With a durable first chunk, recovery can restore older serving fences and verify the full payload against its original digest. A missing first chunk or a changed body can still prevent reconstruction. |
 
-For example, the coordinator on A can begin before the gateway reaches B.
-If the gateway fails and B is dropped meanwhile, replay can no longer resolve
-B. A still holds transaction state. Its schema changes and ownership transfers
-can wait indefinitely. A new request ID cannot release that state.
+If A began the transaction before B was dropped, recovery checks the
+coordinator decision and the ledger's prepare order. It may skip B only
+when B could never have received a prepare. Otherwise it retains the
+request until it can confirm cleanup. A committed decision cannot be
+converted to an abort. A new request ID cannot release the old state.
 
 ## Source map
 

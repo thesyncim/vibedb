@@ -200,8 +200,9 @@ A [planned handoff](docs/design/local-promotion.md#transfer-a-live-database-betw
 moves write ownership to one prepared mirror after fencing the source.
 To [bootstrap a new RF3 cluster from a live publisher](docs/design/local-promotion.md#bootstrap-rf3-from-a-live-publisher),
 use `cluster promote --from` and a standby supervisor. The source can
-serve writes during preparation. Cutover drains sessions and permanently
-fences the source. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
+serve writes while the three voters catch up from its journal. Cutover
+permanently fences the source without waiting for sessions to close.
+Start the selected cluster and reconnect clients after quorum forms. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
 remains available with `--db`.
 
 For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
