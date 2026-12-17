@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -39,7 +39,9 @@ type gatewaySchemaDDLRuntime struct {
 	journal   string
 	principal serviceauthz.Authority
 	refresh   func(context.Context) error
-	mu        sync.Mutex
+	// One publication at a time per catalog. Competing DDL returns 40001
+	// immediately. Reads and writes never acquire this admission flag.
+	publishing atomic.Bool
 }
 
 type gatewaySchemaDDLBuilder interface {
@@ -860,12 +862,15 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !r.publishing.CompareAndSwap(false, true) {
+		return gateway.ErrSchemaRolloutConflict
+	}
 	if err := r.releaseOrphanedDrains(ctx); err != nil {
+		r.publishing.Store(false)
 		return fmt.Errorf("release orphaned schema drains: %w", err)
 	}
-	r.mu.Lock()
 	_, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, [32]byte{})
-	r.mu.Unlock()
+	r.publishing.Store(false)
 	if recoverErr != nil {
 		return recoverErr
 	}
@@ -1059,8 +1064,10 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	if err != nil {
 		return err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if !r.publishing.CompareAndSwap(false, true) {
+		return gateway.ErrSchemaRolloutConflict
+	}
+	defer r.publishing.Store(false)
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return fmt.Errorf("read schema catalog head: %w", err)
@@ -1622,8 +1629,10 @@ func (r *gatewaySchemaDDLRuntime) DropTable(ctx context.Context, table string, i
 	if err != nil {
 		return err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if !r.publishing.CompareAndSwap(false, true) {
+		return gateway.ErrSchemaRolloutConflict
+	}
+	defer r.publishing.Store(false)
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return err

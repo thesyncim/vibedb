@@ -99,7 +99,7 @@ func (p *Parser) parseDropIndex() error {
 		p.dropIndex.IfExists = true
 	}
 	p.dropIndex.Pos = p.tok.pos
-	name, err := p.parseAliasName("an index name")
+	name, err := p.parseIndexName("an index name")
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func (p *Parser) parseDropIndex() error {
 		multiple = true
 		for p.tok.kind == tokComma {
 			p.advance()
-			if _, err := p.parseAliasName("an index name"); err != nil {
+			if _, err := p.parseIndexName("an index name"); err != nil {
 				return err
 			}
 		}

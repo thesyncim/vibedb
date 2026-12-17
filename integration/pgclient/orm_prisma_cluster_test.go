@@ -689,6 +689,18 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		globalORMScorecard.pass(orm, "ALTER Migrations", "ALTER COLUMN SET/DROP DEFAULT & NOT NULL", ep.kind, seqSQL)
 	})
 
+	t.Run("AlterMigrations/DropPublicIndex", func(t *testing.T) {
+		c := ep.connectPGXTyped(t, ctx)
+		const dropSQL = `DROP INDEX public.idx_prisma_mig_score`
+		if _, err := c.Exec(ctx, dropSQL); err != nil {
+			t.Fatalf("%s: %v", dropSQL, err)
+		}
+		if _, err := c.Exec(ctx, `DROP INDEX IF EXISTS public.idx_prisma_mig_score`); err != nil {
+			t.Fatalf("repeat drop: %v", err)
+		}
+		globalORMScorecard.pass(orm, "ALTER Migrations", "DROP INDEX with public schema", ep.kind, dropSQL)
+	})
+
 	t.Run("AlterMigrations/DropColumn", func(t *testing.T) {
 		c := ep.connectPGXTyped(t, ctx)
 		if _, err := c.Exec(ctx, `CREATE TABLE prisma_mig_drop (id BIGINT PRIMARY KEY, keep_col TEXT NOT NULL, drop_me TEXT)`); err != nil {

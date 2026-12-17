@@ -272,3 +272,28 @@ func TestTypedRuntimeStorageDDLFailedTransactionState(t *testing.T) {
 		t.Fatalf("typed autocommit TRUNCATE after rollback: %v", err)
 	}
 }
+
+func TestDropPublicIndex(t *testing.T) {
+	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "index.vdb")} {
+		db, err := OpenPool(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range []string{
+			`CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)`,
+			`CREATE UNIQUE INDEX "ByLabel" ON items (label)`,
+			`INSERT INTO items (id,label) VALUES (1,'same')`,
+			`DROP INDEX public."ByLabel" RESTRICT`,
+			`DROP INDEX IF EXISTS public."ByLabel"`,
+			`INSERT INTO items (id,label) VALUES (2,'same')`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatalf("%s %s: %v", path, q, err)
+			}
+		}
+		if _, err := db.Exec("DROP INDEX IF EXISTS other.unknown"); err == nil {
+			t.Fatal("accepted foreign schema")
+		}
+	}
+}
