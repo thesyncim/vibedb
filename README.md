@@ -169,10 +169,10 @@ and transaction code stay the same.
 | Remote Go client | `db, err := vibedb.OpenRemote(ctx, conn)` |
 | Inside an authorized cluster coordinator | `db, err := backend.OpenSession(ctx, identity)` |
 
-To move an existing local database, [take a snapshot, restore a clone or
-promote the original](docs/design/local-promotion.md). Promotion is offline
-and currently targets a fresh three-process cluster on one host. It permanently
-disables local writes to the original at cutover.
+To move an existing local database, [take a snapshot, continuously mirror it
+over HTTPS, restore a clone or promote the original](docs/design/local-promotion.md).
+Promotion runs offline and targets a fresh three-process cluster on one
+host. It permanently disables local writes to the original at cutover.
 
 For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
 authenticated connection to `OpenRemote`. The server runs `ServeRemote`

@@ -1,0 +1,295 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+)
+
+const snapshotBlock = 64 << 10
+
+var snapshotBuffers = sync.Pool{New: func() any { return new([snapshotBlock]byte) }}
+
+// Serve only content-addressed repository objects. Never expose the
+// supervisor's state, private keys or temporary files via a file server.
+func snapshotHandler(root, token string) http.Handler {
+	auth := "Bearer " + token
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(auth)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		ext := filepath.Ext(name)
+		if r.Method != "GET" || name != "CURRENT" && ((ext != ".manifest" && ext != ".blob") || !validSnapshotID(strings.TrimSuffix(name, ext))) {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := openSnapshotObject(filepath.Join(root, name))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if base := r.URL.Query().Get("base"); ext == ".blob" && validSnapshotID(base) {
+			if prev, e := openSnapshotObject(filepath.Join(root, base+".blob")); e == nil {
+				defer prev.Close()
+				w.Header().Set("Vibedb-Delta", "1")
+				if writeSnapshotDelta(r.Context(), w, f, prev) != nil {
+					panic(http.ErrAbortHandler)
+				}
+				return
+			}
+		}
+		if _, err = io.Copy(w, f); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	})
+}
+
+func openSnapshotObject(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("invalid snapshot object")
+	}
+	return os.Open(path)
+}
+
+// One ordered stream per changed file. Each frame carries an offset,
+// length and payload. The zero-length trailer gives the new file size.
+func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) error {
+	buf := snapshotBuffers.Get().(*[snapshotBlock]byte)
+	defer snapshotBuffers.Put(buf)
+	prev := snapshotBuffers.Get().(*[snapshotBlock]byte)
+	defer snapshotBuffers.Put(prev)
+	var frame [12]byte
+	for off := uint64(0); ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, e := io.ReadFull(next, buf[:])
+		if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
+			return e
+		}
+		m, err := io.ReadFull(base, prev[:n])
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			return err
+		}
+		if n == 0 || !bytes.Equal(buf[:n], prev[:m]) {
+			binary.LittleEndian.PutUint64(frame[:], off)
+			binary.LittleEndian.PutUint32(frame[8:], uint32(n))
+			if _, err = w.Write(frame[:]); err != nil {
+				return err
+			}
+			if n == 0 {
+				return nil
+			}
+			if _, err = w.Write(buf[:n]); err != nil {
+				return err
+			}
+		}
+		off += uint64(n)
+	}
+}
+
+func applySnapshotDelta(dst *os.File, src io.Reader, buf []byte) error {
+	info, err := dst.Stat()
+	if err != nil {
+		return err
+	}
+	limit := info.Size()
+	var frame [12]byte
+	var end int64
+	for {
+		if _, err = io.ReadFull(src, frame[:]); err != nil {
+			return err
+		}
+		off := int64(binary.LittleEndian.Uint64(frame[:]))
+		n := int64(binary.LittleEndian.Uint32(frame[8:]))
+		if off < end || off > limit || n > snapshotBlock || off+n < off {
+			return errors.New("invalid snapshot delta")
+		}
+		if n == 0 {
+			if _, err = io.ReadFull(src, frame[:1]); err != io.EOF {
+				return errors.New("invalid snapshot trailer")
+			}
+			return dst.Truncate(off)
+		}
+		if _, err = io.ReadFull(src, buf[:n]); err != nil {
+			return err
+		}
+		if _, err = dst.WriteAt(buf[:n], off); err != nil {
+			return err
+		}
+		end = off + n
+		limit = max(limit, end)
+	}
+}
+
+type snapshotPeer struct {
+	url, token string
+	client     *http.Client
+}
+
+func (p snapshotPeer) get(ctx context.Context, name string) (*http.Response, error) {
+	r, err := http.NewRequestWithContext(ctx, "GET", p.url+"/"+name, nil)
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Authorization", "Bearer "+p.token)
+	resp, err := p.client.Do(r)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("snapshot peer returned %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+func (p snapshotPeer) metadata(ctx context.Context, name string, limit int64) ([]byte, error) {
+	resp, err := p.get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("oversized snapshot metadata")
+	}
+	return data, err
+}
+
+// pull runs under the repository writer lock. After a crash, fully
+// verified objects survive and an incomplete version remains invisible.
+func (p snapshotPeer) pull(ctx context.Context, root string) (string, error) {
+	current, err := p.metadata(ctx, "CURRENT", 64)
+	if err != nil {
+		return "", err
+	}
+	id := string(current)
+	if !validSnapshotID(id) {
+		return "", errors.New("invalid remote snapshot ID")
+	}
+	old, err := readDevFile(filepath.Join(root, "CURRENT"), 64)
+	var base snapshotManifest
+	if err == nil {
+		if !validSnapshotID(string(old)) {
+			return "", errors.New("invalid local snapshot ID")
+		}
+		if bytes.Equal(old, current) {
+			return id, nil
+		}
+		data, e := readDevFile(filepath.Join(root, string(old)+".manifest"), 4<<20)
+		if e != nil {
+			return "", e
+		}
+		base, e = parseSnapshot(string(old), data)
+		if e != nil {
+			return "", e
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	data, err := p.metadata(ctx, id+".manifest", 4<<20)
+	if err != nil {
+		return "", err
+	}
+	m, err := parseSnapshot(id, data)
+	if err != nil {
+		return "", err
+	}
+	// A deterministic private staging directory bounds leftovers after kills.
+	stage := filepath.Join(root, ".incoming")
+	if err = os.Mkdir(stage, 0700); errors.Is(err, os.ErrExist) {
+		info, e := os.Lstat(stage)
+		if e != nil || !info.IsDir() {
+			return "", errors.New("invalid snapshot staging directory")
+		}
+	} else if err != nil {
+		return "", err
+	}
+	buf := snapshotBuffers.Get().(*[snapshotBlock]byte)
+	defer snapshotBuffers.Put(buf)
+	for name, hash := range m.Files {
+		if err = ctx.Err(); err != nil {
+			return "", err
+		}
+		if err = p.fetch(ctx, root, stage, hash, base.Files[name], buf[:]); err != nil {
+			return "", err
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
+	return id, publishSnapshot(root, id, data)
+}
+
+func (p snapshotPeer) fetch(ctx context.Context, root, stage string, hash, base [32]byte, buf []byte) error {
+	name := fmt.Sprintf("%x.blob", hash)
+	dst := filepath.Join(root, name)
+	if got, err := dbimage.Digest(dst, buf); err == nil {
+		if got != hash {
+			return errors.New("corrupt local snapshot object")
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if base != ([32]byte{}) {
+		name += fmt.Sprintf("?base=%x", base)
+	}
+	resp, err := p.get(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	path := filepath.Join(stage, "data")
+	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	defer os.Remove(path)
+	var f *os.File
+	delta := resp.Header.Get("Vibedb-Delta") == "1"
+	if delta {
+		f, err = dbimage.StageCopy(filepath.Join(root, fmt.Sprintf("%x.blob", base)), path, buf)
+	} else {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	}
+	if err != nil {
+		return err
+	}
+	if delta {
+		err = applySnapshotDelta(f, resp.Body, buf)
+	} else {
+		_, err = io.CopyBuffer(struct{ io.Writer }{f}, resp.Body, buf)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	got, err := dbimage.Digest(path, buf)
+	if err != nil || got != hash {
+		return errors.Join(err, errors.New("snapshot object checksum mismatch"))
+	}
+	return os.Rename(path, dst)
+}

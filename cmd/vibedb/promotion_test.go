@@ -102,10 +102,24 @@ func TestPromotion(t *testing.T) {
 		db.Close()
 		t.Fatal("promoted source writable")
 	}
-	for range 2 {
-		if err = promote(root, "", "", shard, nil, nil); err != nil {
-			t.Fatal(err)
-		}
+	unlock, err := lockClusterRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- awaitPromotion(t.Context(), root, shard) }()
+	select {
+	case e := <-done:
+		unlock()
+		t.Fatal("standby bypassed owner", e)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err = promote(root, "", "", shard, nil, nil); err != nil {
+		t.Fatal(err)
 	}
 	j, err := dbimage.ReadJob(root)
 	if err != nil || j.Phase != "active" || j.Completed != 3 {

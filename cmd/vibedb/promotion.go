@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -33,10 +35,11 @@ func runPromotion(args []string) int {
 	listen := fs.String("pg-listen", "", "loopback endpoint")
 	binary := fs.String("shard-binary", "", "vibedb-shard executable")
 	cancel := fs.Bool("cancel", false, "cancel an interrupted promotion before cutover")
+	standby := fs.Bool("standby", false, "wait for ownership and resume a retained job")
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
 	fs.Func("table-schema", "one table declaration and local indexes per file", func(s string) error { schemas = append(schemas, s); return nil })
-	if fs.Parse(args) != nil || *root == "" || fs.NArg() != 0 || *status && *cancel || (*status || *cancel) && (*path != "" || *listen != "" || len(schemas) != 0) {
+	if fs.Parse(args) != nil || *root == "" || fs.NArg() != 0 || *status && *cancel || *standby && (*status || *cancel) || (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0) {
 		return 2
 	}
 	abs, err := filepath.Abs(*root)
@@ -46,7 +49,11 @@ func runPromotion(args []string) int {
 		var shard string
 		shard, err = resolveDevBinary(*binary, "vibedb-shard")
 		if err == nil {
-			err = promote(abs, *path, *listen, shard, schemas, nil)
+			if *standby {
+				err = awaitPromotion(context.Background(), abs, shard)
+			} else {
+				err = promote(abs, *path, *listen, shard, schemas, nil)
+			}
 		}
 	}
 	if err == nil {
@@ -59,6 +66,23 @@ func runPromotion(args []string) int {
 	}
 	fmt.Fprintln(os.Stderr, "cluster promote", err)
 	return 1
+}
+
+func awaitPromotion(ctx context.Context, root, shard string) error {
+	for {
+		_, err := os.Stat(filepath.Join(root, promotionName, "job"))
+		if err == nil {
+			return superviseRoot(ctx, root, true, func() error { return promoteLocked(root, "", "", shard, nil, nil) })
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func cancelPromotion(root string) error {
@@ -95,11 +119,10 @@ func cancelPromotion(root string) error {
 }
 
 func promote(root, path, listen, shard string, schemas []string, hook func(string) error) error {
-	unlock, err := lockClusterRoot(root)
-	if err != nil {
-		return err
-	}
-	defer unlock()
+	return superviseRoot(context.Background(), root, false, func() error { return promoteLocked(root, path, listen, shard, schemas, hook) })
+}
+
+func promoteLocked(root, path, listen, shard string, schemas []string, hook func(string) error) error {
 	dir := filepath.Join(root, promotionName)
 	j, err := dbimage.ReadJob(root)
 	if errors.Is(err, os.ErrNotExist) {

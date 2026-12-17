@@ -1613,11 +1613,22 @@ func writeReplicatedRelationDescriptors(
 	includeStorage bool,
 ) {
 	var fixed [56]byte
+	// Hash strings in bounded pieces using the same scratch as the fixed
+	// fields. The byte stream and its uint64 length prefixes stay identical.
+	writeName := func(name string) {
+		binary.LittleEndian.PutUint64(fixed[:8], uint64(len(name)))
+		_, _ = h.Write(fixed[:8])
+		for len(name) > 0 {
+			n := copy(fixed[:], name)
+			_, _ = h.Write(fixed[:n])
+			name = name[n:]
+		}
+	}
 	binary.LittleEndian.PutUint64(fixed[0:8], identity.RelationSchemaGeneration)
 	binary.LittleEndian.PutUint64(fixed[8:16], uint64(identity.RelationCount))
 	_, _ = h.Write(fixed[:16])
 	for ordinal := 0; ordinal < int(identity.RelationCount); ordinal++ {
-		relation := identity.Relations[ordinal]
+		relation := &identity.Relations[ordinal]
 		binary.LittleEndian.PutUint16(fixed[0:2], relation.Relation)
 		fixed[2] = byte(relation.Kind)
 		fixed[3] = relation.LocatorCount
@@ -1638,9 +1649,9 @@ func writeReplicatedRelationDescriptors(
 		binary.LittleEndian.PutUint32(fixed[48:52], uint32(relation.TupleVersion))
 		binary.LittleEndian.PutUint32(fixed[52:56], uint32(relation.MapperVersion))
 		_, _ = h.Write(fixed[:])
-		writeReplicatedRelationFrame(h, []byte(relation.Table))
+		writeName(relation.Table)
 		if includeStorage {
-			writeReplicatedRelationFrame(h, []byte(relation.Storage))
+			writeName(relation.Storage)
 		}
 		_, _ = h.Write(relation.LocalIndexDigest[:])
 	}
@@ -1649,13 +1660,15 @@ func writeReplicatedRelationDescriptors(
 	for ordinal := range identity.Relations {
 		relation := &identity.Relations[ordinal]
 		if relation.SchemaDigest != ([sha256.Size]byte{}) {
-			_, _ = h.Write([]byte("vibedb/sql/declared-schema/v1\x00"))
+			n := copy(fixed[:], "vibedb/sql/declared-schema/v1\x00")
+			_, _ = h.Write(fixed[:n])
 			binary.LittleEndian.PutUint16(fixed[:2], relation.Relation)
 			_, _ = h.Write(fixed[:2])
 			_, _ = h.Write(relation.SchemaDigest[:])
 		}
 		if relation.Columnar {
-			_, _ = h.Write([]byte("vibedb/sql/columnar-storage/v1\x00"))
+			n := copy(fixed[:], "vibedb/sql/columnar-storage/v1\x00")
+			_, _ = h.Write(fixed[:n])
 			binary.LittleEndian.PutUint16(fixed[:2], relation.Relation)
 			_, _ = h.Write(fixed[:2])
 		}

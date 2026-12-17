@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -54,4 +56,27 @@ func lockClusterRoot(path string) (func(), error) {
 		return nil, errors.Join(fmt.Errorf("%w: another supervisor owns this cluster", errDevCluster), err, file.Close())
 	}
 	return func() { _ = storeio.UnlockWriter(file); _ = file.Close() }, nil
+}
+
+// A standby must observe release of the kernel lock. A lost heartbeat
+// or network timeout never grants permission to replace a writer.
+func superviseRoot(ctx context.Context, root string, wait bool, run func() error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		unlock, err := lockClusterRoot(root)
+		if err == nil {
+			defer unlock()
+			return run()
+		}
+		if !wait || !errors.Is(err, storeio.ErrWriterLocked) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -164,4 +166,65 @@ func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.
 		return nil, nil, zero, errors.Join(err, db.Close())
 	}
 	return db, apply, identity, nil
+}
+
+// InspectFreshBootstrap verifies a WAL-backed, never-served member just
+// returned by the preparer. Recovery of existing members must use Open.
+func InspectFreshBootstrap(dir string, raw []byte) (ReplicatedSchemaCatalogImage, ReplicatedShardStoreIdentity, ReplicatedApplyIdentity, error) {
+	c, image, err := openReplicatedSchemaCatalogImage(raw)
+	var store ReplicatedShardStoreIdentity
+	var apply ReplicatedApplyIdentity
+	if err != nil {
+		return image, store, apply, err
+	}
+	if err = validateReplicatedCatalog(c); err != nil {
+		return image, store, apply, err
+	}
+	store = *c.ReplicatedShardStore
+	apply = c.ReplicatedApply.identity()
+	if err = validateReplicatedApplyIdentity(apply, store); err != nil {
+		return image, store, apply, err
+	}
+	vector, err := durable.ReadExactRootVector(filepath.Join(dir, durable.ExactRootVectorFilename))
+	if err != nil || vector.Cut.Applied != 1 {
+		return image, store, apply, errors.Join(err, ErrReplicatedApplyMismatch)
+	}
+	var scratch []byte
+	check := func(name, storage string) error {
+		if !storageIdentityValid(storage) {
+			return ErrReplicatedApplyMismatch
+		}
+		hash := sha256.Sum256([]byte(name))
+		for _, m := range vector.Members {
+			if m.NameDigest != hash {
+				continue
+			}
+			if m.Root.State.MaxPageSize > storeio.MaxPhysicalPageSize {
+				return ErrReplicatedApplyMismatch
+			}
+			scratch = slices.Grow(scratch[:0], int(m.Root.State.MaxPageSize))
+			f, e := os.Open(filepath.Join(dir, storage+".vjc"))
+			if e != nil {
+				return e
+			}
+			return errors.Join(storeio.ValidateInlineSuperblockForRecovery(f, m.Root, scratch[:cap(scratch)]), f.Close())
+		}
+		return ErrReplicatedApplyMismatch
+	}
+	if err = check(replicatedstate.SystemTableName, c.ReplicatedApply.Storage); err == nil {
+		for _, r := range store.Relations {
+			if err = check(r.Table, r.Storage); err != nil {
+				break
+			}
+		}
+	}
+	count := 1 + len(store.Relations)
+	if err == nil && len(vector.Members) > count {
+		count++
+		err = check(replicatedstate.TransitionCaptureTableName, c.ReplicatedApply.CaptureStorage)
+	}
+	if count != len(vector.Members) {
+		err = ErrReplicatedApplyMismatch
+	}
+	return image, store, apply, err
 }

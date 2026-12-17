@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -123,4 +124,10 @@ func TestSnapshotRefusesBusyOrForeignDirectory(t *testing.T) {
 	if _, err = saveSnapshot(src, dir); err == nil {
 		t.Fatal("used non-repository")
 	}
+}
+
+func saveSnapshot(src, root string) (string, error) {
+	var result string
+	err := watchSnapshots(context.Background(), root, src, snapshotPeer{}, 0, func(id string) { result = id })
+	return result, err
 }

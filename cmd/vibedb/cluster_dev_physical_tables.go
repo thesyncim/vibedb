@@ -353,6 +353,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 	if err != nil {
 		return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member plan: %v", errDevCluster, table.Table, err)
 	}
+	var fresh [3]bool
 	for index, member := range members {
 		base, err := devPhysicalNodeMember(cluster, member.Node)
 		if err != nil {
@@ -415,6 +416,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 				return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d prepare-node-group-rf3: %v", errDevCluster, table.Table, index+1, err)
 			}
 			if cluster.promotionMember != nil {
+				fresh[index] = true
 				if err := cluster.promotionMember(); err != nil {
 					return nil, raftmember.GroupKey{}, err
 				}
@@ -426,6 +428,11 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 	members, group, err := devPhysicalTableMembersAt(cluster, table, !completed)
 	if err != nil {
 		return nil, group, fmt.Errorf("%w: physical table %q prepared member validation: %v", errDevCluster, table.Table, err)
+	}
+	for i := range members {
+		if fresh[i] {
+			members[i].fresh = &devFreshProof{}
+		}
 	}
 	// Every SQL root is durable before any live manifest advertises the new
 	// group. A retry can find any prefix of these manifest publications.
