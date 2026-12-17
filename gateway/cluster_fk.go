@@ -987,6 +987,9 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		}
 		switch ref.fk.OnDelete {
 		case sqlast.ReferentialCascade:
+			if snap.declaredTableConstraints(ref.childTable).HasDeleteTriggers() {
+				return errTriggerNeedsInteractive
+			}
 			var gidxWS GlobalIndexWorkspace
 			childDeletedDocs := make([][]byte, 0, len(matched))
 			for _, row := range matched {

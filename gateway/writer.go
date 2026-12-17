@@ -241,7 +241,11 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 	}
 
 	plan.table = stmt.Table()
-	plan.writeNeedsTriggers = stmt.Kind != sqlast.KindDelete && s.declaredTableConstraints(plan.table).HasRowActions()
+	if constraints := s.declaredTableConstraints(plan.table); stmt.Kind == sqlast.KindDelete {
+		plan.writeNeedsTriggers = constraints.HasDeleteTriggers()
+	} else {
+		plan.writeNeedsTriggers = constraints.HasRowActions()
+	}
 	placement, spec, manifest, ok := s.plannerTableFor(plan.table)
 	if !ok {
 		return &PlanError{

@@ -6,6 +6,7 @@ type TriggerEvent uint8
 const (
 	TriggerInsert TriggerEvent = 1 << iota
 	TriggerUpdate
+	TriggerDelete
 )
 
 // CreateTriggerStmt describes a BEFORE or AFTER row trigger.
@@ -40,8 +41,10 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 			event = TriggerInsert
 		case p.atKeyword(kwUpdate):
 			event = TriggerUpdate
-		case p.atKeyword(kwDelete), p.atKeyword(kwTruncate):
-			return p.featureNotSupportedHere("triggers support only INSERT OR UPDATE")
+		case p.atKeyword(kwDelete):
+			event = TriggerDelete
+		case p.atKeyword(kwTruncate):
+			return p.featureNotSupportedHere("TRUNCATE triggers are unsupported")
 		default:
 			return p.errHere("expected trigger event")
 		}

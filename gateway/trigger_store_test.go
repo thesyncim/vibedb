@@ -87,7 +87,7 @@ func TestDistributedTriggerFunctionDDL(t *testing.T) {
 	for _, tc := range []struct{ text, state string }{
 		{distributedGuard, "42723"},
 		{"DROP FUNCTION guard_n(integer)", "42883"},
-		{strings.Replace(strings.Replace(distributedGuard, "CREATE", "CREATE OR REPLACE", 1), "NEW.", "OLD.", 1), "0A000"},
+		{strings.Replace(strings.Replace(distributedGuard, "CREATE", "CREATE OR REPLACE", 1), "NEW.", "OTHER.", 1), "0A000"},
 		{"CREATE FUNCTION scalar() RETURNS INTEGER LANGUAGE SQL AS $$ SELECT 1 $$", "0A000"},
 		{"DROP FUNCTION guard_n() CASCADE", "0A000"},
 	} {

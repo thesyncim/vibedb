@@ -44,7 +44,7 @@ func TestTriggerGrammar(t *testing.T) {
 func TestTriggerUnsupportedForms(t *testing.T) {
 	for _, src := range []string{
 		"CREATE TRIGGER t INSTEAD OF UPDATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
-		"CREATE TRIGGER t BEFORE DELETE ON items FOR EACH ROW EXECUTE FUNCTION f()",
+		"CREATE TRIGGER t BEFORE TRUNCATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE OF id ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR EACH STATEMENT EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR ROW WHEN (true) EXECUTE FUNCTION f()",
@@ -87,6 +87,9 @@ func TestTriggerTimingEvents(t *testing.T) {
 	}{
 		{"AFTER INSERT", true, TriggerInsert},
 		{"BEFORE UPDATE", false, TriggerUpdate},
+		{"BEFORE DELETE", false, TriggerDelete},
+		{"AFTER UPDATE OR DELETE", true, TriggerDelete | TriggerUpdate},
+		{"AFTER DELETE OR INSERT OR UPDATE", true, TriggerInsert | TriggerUpdate | TriggerDelete},
 		{"AFTER UPDATE OR INSERT", true, TriggerInsert | TriggerUpdate},
 		{"BEFORE INSERT", false, TriggerInsert},
 	} {

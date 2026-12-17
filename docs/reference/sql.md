@@ -219,7 +219,9 @@ Keep that file with the database when moving files.
 
 Define triggers in autocommit mode on an in-memory or file-backed
 connection, or through an RF3 SQL gateway with coordinated DDL enabled.
-Choose `INSERT`, `UPDATE` or both. Each trigger runs once per matching row.
+Choose `INSERT`, `UPDATE`, `DELETE` or an event list joined by `OR`.
+Each trigger runs once per matching row. Use `NEW` for the proposed insert,
+`OLD` and `NEW` for an update, and `OLD` for the row being deleted.
 Existing rows stay unchanged. A raised exception rejects the statement
 with SQLSTATE `P0001`.
 
@@ -244,7 +246,7 @@ The validator raises a literal error message when its condition on `NEW`
 is true. A comparison with NULL does not raise an exception. Use `IS NULL`
 to reject a missing value.
 
-A `BEFORE` trigger can also rewrite one field. An `AFTER` trigger sees the
+A `BEFORE` trigger can also rewrite fields in order. An `AFTER` trigger sees the
 resulting row and can insert into another table in the same transaction.
 For example, the following insert stores 101 in both tables. A duplicate
 key in `payment_log` would roll back the payment insert too.
@@ -273,12 +275,45 @@ INSERT INTO payment (id, amount) VALUES (2, 100);
 SELECT amount FROM payment_log WHERE id = 2;
 ```
 
-Use one action per function. A rewrite accepts literals, `NEW` fields,
+An `AFTER` insert can fire another table's triggers. A failure at any
+level rolls back all writes from the statement. In this example a payment
+and its log have the same ID. Removing a payment archives its last amount.
+The `IF` block checks the previous value before allowing the delete.
+
+```sql
+CREATE TABLE removed_payment (id INTEGER PRIMARY KEY, amount INTEGER);
+CREATE FUNCTION guard_remove() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.amount < 0 THEN
+    RAISE EXCEPTION 'resolve negative balance first';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+CREATE TRIGGER check_remove BEFORE DELETE ON payment
+  FOR EACH ROW EXECUTE FUNCTION guard_remove();
+
+CREATE FUNCTION archive_payment() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO removed_payment (id, amount) VALUES (OLD.id, OLD.amount);
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER archive AFTER DELETE ON payment
+  FOR EACH ROW EXECUTE FUNCTION archive_payment();
+DELETE FROM payment WHERE id = 2 RETURNING amount;
+```
+
+Use a separate `BEFORE DELETE` binding with `RETURN OLD`. Functions can
+branch with nested `IF`, `ELSIF` and `ELSE`, raise literal exceptions,
+and execute several assignments or several static inserts. Each assignment
+sees earlier changes to `NEW`. `OLD` keeps the original values throughout.
+A rewrite accepts literals, field references,
 arithmetic, concatenation, `ABS`, `LOWER`, `UPPER`, `TRIM` and `COALESCE`.
 Return `NEW` after the assignment. The target must be a non-key column
 on a table without generated columns. An audit insert requires an explicit
 column list and one `VALUES` tuple of literals or `NEW` fields. Its function
-can return `NEW` or `NULL`.
+can return `NEW`, `OLD` or `NULL`. An audit insert must target another table.
 
 Use a declared row table with up to 128 triggers. Drop its triggers before
 changing the table definition. Drop dependent triggers before replacing
@@ -294,9 +329,10 @@ statement. Triggers for the same event and timing run in name order.
 To change an RF3 trigger's binding, drop the trigger and create it again.
 Writes between those two statements run without that trigger.
 
-Use plain SQL `INSERT` and `UPDATE` for row actions. RF3 requires the
-interactive transaction engine. Local execution rejects nested `AFTER` actions. Avoid writes through
-foreign key cascades. `OLD`, `DELETE` events, statement triggers, dynamic SQL
+Use plain `INSERT`, `UPDATE` and `DELETE` statements for trigger actions.
+RF3 uses interactive transactions. Nested triggers have a depth limit of
+32. Exceeding it aborts the statement. Trigger actions on foreign key
+cascades, statement triggers, dynamic SQL, loops inside trigger functions
 and arbitrary PL/pgSQL bodies are unsupported.
 
 ## UPDATE, DELETE, and MERGE

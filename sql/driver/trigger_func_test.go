@@ -63,7 +63,7 @@ func TestTriggerFunctionCatalog(t *testing.T) {
 			replace := strings.Replace(defineQuantityCheck, "CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 			exec("CREATE TABLE items (id INT PRIMARY KEY, qty INT)")
 			state(bind, "42883")
-			state(strings.Replace(defineQuantityCheck, "RETURN NEW", "RETURN OLD", 1), "0A000")
+			state(strings.Replace(defineQuantityCheck, "RETURN NEW", "RETURN OLD.x", 1), "0A000")
 			exec(defineQuantityCheck)
 			state(defineQuantityCheck, "42723")
 			state("DROP FUNCTION validate_quantity(INTEGER)", "42883")

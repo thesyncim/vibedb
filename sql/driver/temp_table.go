@@ -2467,8 +2467,8 @@ func (c *conn) execInsertTemp(
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
 		}
-		if after {
-			tx, err := c.beginMemoryTrigger(tbl)
+		if after && c.triggerDepth == 0 {
+			tx, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
 				return nil, err
 			}
@@ -2506,7 +2506,7 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
-	if c.memory != nil && !c.triggerActive && returning == nil && s.insertSource == nil {
+	if c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
 		if ok, err := s.insertColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -2672,7 +2672,7 @@ func (c *conn) execInsertTemp(
 			return nil, err
 		}
 		if actions {
-			doc, err = c.rewriteMemoryRow(staged.meta, doc, false, limits.MaxDocumentBytes)
+			doc, err = c.rewriteMemoryRow(staged.meta, doc, nil, sqlast.TriggerInsert, limits.MaxDocumentBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -2824,11 +2824,13 @@ func (c *conn) execInsertTemp(
 	}
 	published = true
 	if after {
-		if err := s.fireMemoryTriggers(ctx, staged.meta, returningDocs, false); err != nil {
-			return nil, err
+		for _, doc := range returningDocs {
+			if err := s.fireLocalTrigger(ctx, staged.meta, doc, nil, sqlast.TriggerInsert); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if !c.inActiveTx() && !c.triggerActive {
+	if !c.inActiveTx() && c.triggerDepth == 0 {
 		c.temps.applyOnCommit()
 	}
 	return result{affected: affected}, nil
@@ -2855,8 +2857,8 @@ func (c *conn) execUpdateTemp(
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
 		}
-		if after {
-			tx, err := c.beginMemoryTrigger(tbl)
+		if after && c.triggerDepth == 0 {
+			tx, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
 				return nil, err
 			}
@@ -3021,7 +3023,7 @@ func (c *conn) execUpdateTemp(
 		doc := cand.newDoc
 		var gErr error
 		if actions {
-			doc, gErr = c.rewriteMemoryRow(staged.meta, doc, true, limits.MaxDocumentBytes)
+			doc, gErr = c.rewriteMemoryRow(staged.meta, doc, tbl.rows.get(cand.oldKey), sqlast.TriggerUpdate, limits.MaxDocumentBytes)
 			if gErr != nil {
 				return nil, gErr
 			}
@@ -3054,6 +3056,11 @@ func (c *conn) execUpdateTemp(
 			}
 		}
 		changedKey, docCopy := staged.rows.put(changedKey, doc)
+		if after {
+			// The replacement is owned by staged now. Reuse the candidate slot
+			// to pin OLD even when the foreign-key planner replaces the live rows.
+			cand.newDoc = tbl.rows.get(cand.oldKey)
+		}
 		if plan != nil {
 			old := tbl.rows.get(cand.oldKey)
 			if changedKey != cand.oldKey {
@@ -3096,8 +3103,10 @@ func (c *conn) execUpdateTemp(
 		c.temps.tables[tbl.name] = staged
 	}
 	if after {
-		if err := s.fireMemoryTriggers(ctx, staged.meta, returningDocs, true); err != nil {
-			return nil, err
+		for i, doc := range returningDocs {
+			if err := s.fireLocalTrigger(ctx, staged.meta, doc, candidates[i].newDoc, sqlast.TriggerUpdate); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if !c.inActiveTx() {
@@ -3112,7 +3121,7 @@ func (c *conn) execDeleteTemp(
 	args []any,
 	returning *query.Statement,
 	returned *query.Cursor,
-) (sqldriver.Result, error) {
+) (res sqldriver.Result, resultErr error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -3168,15 +3177,27 @@ func (c *conn) execDeleteTemp(
 		}
 	}
 
-	var returningDocs [][]byte
+	actions := hasDeleteTriggers(tbl.meta)
+	after := actions && hasAfterTriggers(tbl.meta)
+	var firstDoc [1][]byte
+	returningDocs := firstDoc[:0]
+	if actions || returning != nil {
+		for _, k := range keys {
+			if old := tbl.rows.get(k); old != nil {
+				if actions {
+					if _, err := rewriteTriggerImagesInto(nil, tbl.meta, nil, old, sqlast.TriggerDelete, limits.MaxDocumentBytes); err != nil {
+						return nil, err
+					}
+				}
+				if after || returning != nil {
+					returningDocs = append(returningDocs, old)
+				}
+			}
+		}
+	}
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
-		}
-		for _, k := range keys {
-			if doc := tbl.rows.get(k); doc != nil {
-				returningDocs = append(returningDocs, doc)
-			}
 		}
 		c.pointDocs.Reset()
 		for _, doc := range returningDocs {
@@ -3191,7 +3212,26 @@ func (c *conn) execDeleteTemp(
 		*returned = cursor
 	}
 
+	if after && len(returningDocs) > 0 {
+		mark, err := s.beginMemoryTrigger(tbl)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { resultErr = c.finishMemoryTrigger(mark, resultErr) }()
+		if len(mark.tables) > 0 {
+			// These static actions cannot read or write the source table.
+			// Stage the deletion as keys until all effects have succeeded.
+			// The final physical removal cannot fail and needs no directory copy.
+			for _, old := range returningDocs {
+				if err := s.fireLocalTrigger(ctx, tbl.meta, nil, old, sqlast.TriggerDelete); err != nil {
+					return nil, err
+				}
+			}
+			after = false
+		}
+	}
 	before := tbl.rows.count
+	var deleted int64
 	if tbl.incoming != 0 && len(keys) > 0 {
 		plan := c.memoryFKPlan()
 		for _, k := range keys {
@@ -3205,18 +3245,23 @@ func (c *conn) execDeleteTemp(
 		if err := plan.commitMemory(ctx); err != nil {
 			return nil, err
 		}
-		if !c.inActiveTx() {
-			c.temps.applyOnCommit()
+		deleted = int64(len(keys))
+	} else {
+		for _, k := range keys {
+			for i := range tbl.fks {
+				tbl.fks[i].unlink(k)
+			}
+			tbl.rows.remove(k)
 		}
-		return result{affected: int64(len(keys))}, nil
+		deleted = int64(before - tbl.rows.count)
 	}
-	for _, k := range keys {
-		for i := range tbl.fks {
-			tbl.fks[i].unlink(k)
+	if after {
+		for _, old := range returningDocs {
+			if err := s.fireLocalTrigger(ctx, tbl.meta, nil, old, sqlast.TriggerDelete); err != nil {
+				return nil, err
+			}
 		}
-		tbl.rows.remove(k)
 	}
-	deleted := int64(before - tbl.rows.count)
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}

@@ -234,3 +234,15 @@ func decodeTriggers(c *vibejson.DecodeCursor, dst *[]triggerMeta) error {
 		*dst = append(*dst, t)
 	}
 }
+
+// Legacy zero masks denote INSERT OR UPDATE only.
+func hasDeleteTriggers(m *tableMeta) bool {
+	if m != nil {
+		for i := range m.Triggers {
+			if m.Triggers[i].Events&uint8(ast.TriggerDelete) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}

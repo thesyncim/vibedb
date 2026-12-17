@@ -577,17 +577,23 @@ func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now tim
 		now = c.now()
 	}
 
-	var candidates []*InteractiveTxn
+	// A caller-owned transaction may complete and restart after the
+	// shard lock is released. Retain the identity of this specific cut.
+	type candidate struct {
+		tx *InteractiveTxn
+		id uint64
+	}
+	var candidates []candidate
 	for i := range c.activeShards {
 		shard := &c.activeShards[i]
 		shard.mu.Lock()
-		for _, entry := range shard.txns {
+		for id, entry := range shard.txns {
 			tx := entry.txn
 			if tx == nil || txnLifecycleState(tx.state.Load()) != txnActive {
 				continue
 			}
 			if c.isExpiredAt(tx, now) {
-				candidates = append(candidates, tx)
+				candidates = append(candidates, candidate{tx, id})
 			}
 		}
 		shard.mu.Unlock()
@@ -598,14 +604,15 @@ func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now tim
 	}
 
 	reaped := 0
-	for _, tx := range candidates {
+	for _, cand := range candidates {
+		tx := cand.tx
 		if ctx.Err() != nil {
 			break
 		}
 		if !tx.tryLockForReap() {
 			continue
 		}
-		if txnLifecycleState(tx.state.Load()) != txnActive || !c.isExpiredAt(tx, now) {
+		if tx.coord != c || tx.id != cand.id || txnLifecycleState(tx.state.Load()) != txnActive || !c.isExpiredAt(tx, now) {
 			tx.mu.Unlock()
 			continue
 		}
@@ -623,16 +630,16 @@ func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now tim
 		lockedGroups := tx.collectLockedGroupsLocked(nil)
 		tx.clearLocalStateLocked()
 		tx.state.Store(uint32(txnExpired))
-		c.unregisterActive(tx.id)
+		c.unregisterActive(cand.id)
 		tx.mu.Unlock()
 
 		if len(dirtyGroups) > 0 {
-			_ = c.resolveAllParticipants(ctx, dirtyGroups, tx.id, hlc.Timestamp{}, false)
+			_ = c.resolveAllParticipants(ctx, dirtyGroups, cand.id, hlc.Timestamp{}, false)
 		}
 		if len(lockedGroups) > 0 {
-			c.releaseAllRowLocks(ctx, lockedGroups, tx.id)
+			c.releaseAllRowLocks(ctx, lockedGroups, cand.id)
 		}
-		c.cleanupParticipantTxn(tx.id)
+		c.cleanupParticipantTxn(cand.id)
 		c.reapedCount.Add(1)
 		reaped++
 	}
@@ -697,8 +704,32 @@ func (c *InteractiveCoordinator) Begin(ctx context.Context) (*InteractiveTxn, er
 // BeginWithOptions starts a new interactive distributed transaction with optional
 // isolation level or explicit ReadCut (e.g., closed-timestamp follower read cut).
 func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts BeginOptions) (*InteractiveTxn, error) {
-	if err := ctx.Err(); err != nil {
+	tx := new(InteractiveTxn)
+	if err := c.BeginInto(ctx, opts, tx); err != nil {
 		return nil, err
+	}
+	return tx, nil
+}
+
+// BeginInto starts a transaction in caller-owned storage. Pass a zero value
+// or a completed transaction with no outstanding user references. Never copy
+// or clear dst after first use. A reaper may still reference its mutex.
+// Reuse via BeginInto only after all user operations, including commit or
+// rollback, have returned.
+func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOptions, dst *InteractiveTxn) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dst == nil {
+		return ErrInvalidConfig
+	}
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	if dst.coord != nil {
+		switch txnLifecycleState(dst.state.Load()) {
+		case txnActive, txnCommitting:
+			return ErrInvalidConfig
+		}
 	}
 	cut := c.cfg.Clock.NewReadCut()
 	if opts.ReadCut != nil {
@@ -708,18 +739,16 @@ func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts Begi
 	if opts.Isolation != nil {
 		iso = *opts.Isolation
 	}
-	startedAt := c.now()
-	id := c.nextTxnID.Add(1)
-	tx := &InteractiveTxn{
-		coord:     c,
-		id:        id,
-		isolation: iso,
-		readCut:   cut,
-		startedAt: startedAt,
-	}
-	tx.state.Store(uint32(txnActive))
-	c.registerActive(id, tx, cut.ReadTS)
-	return tx, nil
+	dst.startedAt = c.now()
+	dst.coord = c
+	dst.id = c.nextTxnID.Add(1)
+	dst.isolation = iso
+	dst.readCut = cut
+	dst.maxConflictTS = hlc.Timestamp{}
+	dst.lastActivityOffsetNS.Store(0)
+	dst.state.Store(uint32(txnActive))
+	c.registerActive(dst.id, dst, cut.ReadTS)
+	return nil
 }
 
 // Recover scans all unresolved durable coordinator decisions left behind by a

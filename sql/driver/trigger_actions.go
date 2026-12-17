@@ -18,15 +18,30 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 	if s.Events == ast.TriggerInsert|ast.TriggerUpdate {
 		t.Events = 0
 	}
-	if fn.InsertSQL != "" && (!s.After || fn.InsertTable == s.Table) {
+	if !s.After && (fn.ReturnOld && s.Events != ast.TriggerDelete || !fn.ReturnOld && s.Events&ast.TriggerDelete != 0) {
+		return TriggerInfo{}, &wasmFuncError{"0A000", "BEFORE DELETE requires RETURN OLD and a separate binding"}
+	}
+	if !s.After && fn.ReturnNull {
+		return TriggerInfo{}, &wasmFuncError{"0A000", "RETURN NULL requires AFTER"}
+	}
+	for _, step := range fn.Steps {
+		if a := step.Action; a != nil {
+			if a.InsertTable != "" && a.InsertTable == s.Table {
+				return TriggerInfo{}, &wasmFuncError{"0A000", "trigger INSERT requires a different target table"}
+			}
+			if a.RewriteColumn != "" && triggerRewritesKey(a.RewriteColumn, pk, keys) {
+				return TriggerInfo{}, &wasmFuncError{"0A000", "trigger cannot rewrite primary key"}
+			}
+		}
+	}
+	if fn.InsertTable != "" && (!s.After || fn.InsertTable == s.Table) {
 		return TriggerInfo{}, &wasmFuncError{"0A000", "trigger INSERT requires AFTER and a different target table"}
 	}
 	if fn.RewriteColumn != "" {
-		if s.After || generated {
+		if s.After || generated || s.Events&ast.TriggerDelete != 0 {
 			return TriggerInfo{}, &wasmFuncError{"0A000", "rewrite requires BEFORE on a table without generated columns"}
 		}
-		path := "/" + strings.ReplaceAll(strings.ReplaceAll(fn.RewriteColumn, "~", "~0"), "/", "~1")
-		if pk == path || slices.Contains(keys, path) {
+		if triggerRewritesKey(fn.RewriteColumn, pk, keys) {
 			return TriggerInfo{}, &wasmFuncError{"0A000", "trigger cannot rewrite primary key"}
 		}
 	}
@@ -38,30 +53,35 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 func (t TriggerInfo) special() bool { return t.After || t.Events != 0 || t.Body != "" }
 
 // An optional fifth catalog field encodes the event mask in bits 0–1,
-// AFTER in bit 2 and the original action body after the flag digit.
+// AFTER in bit 2 and DELETE in bit 3. The action follows the hex digit.
 // Legacy four-field entries keep their original wire bytes and digest.
 func (t TriggerInfo) options() string {
 	if !t.special() {
 		return ""
 	}
-	flags := t.Events
+	flags := t.Events&3 | (t.Events&4)<<1
 	if t.After {
 		flags |= 4
 	}
-	return string('0'+flags) + t.Body
+	return "0123456789abcdef"[flags:flags+1] + t.Body
 }
 func (t *TriggerInfo) readOptions(s string) bool {
-	if len(s) == 0 || s[0] < '0' || s[0] > '6' || s[0] == '3' {
+	if len(s) == 0 {
 		return false
 	}
-	flags := s[0] - '0'
-	t.Events, t.After, t.Body = flags&3, flags&4 != 0, s[1:]
+	bit := strings.IndexByte("0123456789abcdef", s[0])
+	if bit < 0 || bit == 3 || bit == 7 {
+		return false
+	}
+	flags := uint8(bit)
+	t.Events, t.After, t.Body = flags&3|(flags&8)>>1, flags&4 != 0, s[1:]
 	return t.special()
 }
 
 // Each runner is borrowed by exactly one invocation. Keep buffers out of
 // the common CHECK and DEFAULT runners and release references after emit.
 type triggerScratch struct {
+	images  []byte
 	encoded [64]byte
 	integer [32]byte
 	args    []any
@@ -77,6 +97,7 @@ type triggerSlot struct {
 }
 
 type triggerProgram struct {
+	block  *compiledTriggerBlock
 	fn     *sqlfunc.Trigger
 	insert *ast.Statement
 }
@@ -93,6 +114,14 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 	}
 	a := &triggerProgram{fn: fn}
 	check.action = a
+	if len(fn.Steps) != 0 {
+		a.block, check.runner.compileErr = compileTriggerBlock(fn)
+		return
+	}
+	if fn.Predicate != "" {
+		initCompiledStmtPool(&check.runner, triggerQuery(fn.Predicate))
+		return
+	}
 	if fn.RewriteColumn != "" {
 		initCompiledStmtPool(&check.runner, "SELECT "+fn.RewriteExpr+" FROM _check")
 		return
@@ -115,6 +144,13 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 	for i, col := range fn.Columns {
 		if i > 0 {
 			b.WriteByte(',')
+		}
+		if fn.UsesOld {
+			if fn.OldColumns[i] {
+				b.WriteString("__old.")
+			} else {
+				b.WriteString("__new.")
+			}
 		}
 		b.WriteByte('"')
 		b.WriteString(strings.ReplaceAll(col, `"`, `""`))
@@ -146,18 +182,21 @@ func hasAfterTriggers(m *tableMeta) bool {
 
 type triggerEmitter = func(*ast.Statement, string, []any) error
 
-func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc []byte, maxBytes int, emit triggerEmitter) ([]byte, error) {
+func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, old []byte, maxBytes int, emit triggerEmitter) ([]byte, error) {
+	if c.action != nil && c.action.block != nil {
+		return c.action.block.run(dst, doc, old, maxBytes, emit)
+	}
 	r, err := c.runner.acquire()
 	if err != nil {
 		return nil, err
 	}
 	defer c.runner.release(r)
-	r.rawSrc.Bind(doc)
+	bindTriggerImages(r, doc, old, c.action != nil && c.action.fn.UsesOld)
 	cur, err := r.stmt.RunInto(&r.exec, query.FromValidatedRaw(&r.rawSrc), nil)
 	if err != nil {
 		return nil, err
 	}
-	if c.action == nil {
+	if c.action == nil || c.action.fn.Predicate != "" {
 		if cur.Next() {
 			return nil, &wasmFuncError{"P0001", t.Message}
 		}
@@ -223,21 +262,18 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc []
 	}
 	return doc, emit(c.action.insert, fn.InsertSQL, args)
 }
-func rowTriggers(dst []byte, m *tableMeta, doc []byte, update, after bool, maxBytes int, emit triggerEmitter) ([]byte, error) {
+func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, after bool, maxBytes int, emit triggerEmitter) ([]byte, error) {
 	if !hasTriggerActions(m) {
 		return doc, nil
 	}
-	event := ast.TriggerInsert
-	if update {
-		event = ast.TriggerUpdate
-	}
+
 	cc := m.compiledConstraintsFor()
 	for i, t := range m.Triggers {
-		if t.After != after || t.Events != 0 && t.Events&uint8(event) == 0 {
+		if t.After != after || t.Events == 0 && event == ast.TriggerDelete || t.Events != 0 && t.Events&uint8(event) == 0 {
 			continue
 		}
 		var err error
-		doc, err = runRowTrigger(dst, &cc.checks[i], t, doc, maxBytes, emit)
+		doc, err = runRowTrigger(dst, &cc.checks[i], t, doc, old, maxBytes, emit)
 		if err != nil {
 			return nil, err
 		}
@@ -250,14 +286,21 @@ func rowTriggers(dst []byte, m *tableMeta, doc []byte, update, after bool, maxBy
 }
 
 func rewriteTriggerRowInto(dst []byte, m *tableMeta, doc []byte, update bool, maxBytes int) ([]byte, error) {
-	return rowTriggers(dst, m, doc, update, false, maxBytes, nil)
+	event := ast.TriggerInsert
+	if update {
+		event = ast.TriggerUpdate
+	}
+	return rewriteTriggerImagesInto(dst, m, doc, nil, event, maxBytes)
 }
 func rewriteTriggerRow(m *tableMeta, doc []byte, update bool, maxBytes int) ([]byte, error) {
 	return rewriteTriggerRowInto(nil, m, doc, update, maxBytes)
 }
 func fireAfterTriggers(m *tableMeta, doc []byte, update bool, emit triggerEmitter) error {
-	_, err := rowTriggers(nil, m, doc, update, true, 0, emit)
-	return err
+	event := ast.TriggerInsert
+	if update {
+		event = ast.TriggerUpdate
+	}
+	return fireAfterImages(m, doc, nil, event, emit)
 }
 
 // HasRowActions reports whether the statement needs the transactional row
@@ -270,7 +313,7 @@ func (c *ClusterTableConstraints) BeforeRow(doc []byte, event ast.TriggerEvent, 
 	if c == nil {
 		return doc, nil
 	}
-	return rewriteTriggerRow(c.meta, doc, event == ast.TriggerUpdate, maxBytes)
+	return c.BeforeImages(doc, nil, event, maxBytes)
 }
 
 // AfterRow runs after staging. Emit must execute synchronously in the
@@ -279,5 +322,64 @@ func (c *ClusterTableConstraints) AfterRow(doc []byte, event ast.TriggerEvent, e
 	if c == nil {
 		return nil
 	}
-	return fireAfterTriggers(c.meta, doc, event == ast.TriggerUpdate, emit)
+	return c.AfterImages(doc, nil, event, emit)
+}
+
+func rewriteTriggerImagesInto(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
+	return rowTriggers(dst, m, doc, old, event, false, maxBytes, nil)
+}
+func fireAfterImages(m *tableMeta, doc, old []byte, event ast.TriggerEvent, emit triggerEmitter) error {
+	_, err := rowTriggers(nil, m, doc, old, event, true, 0, emit)
+	return err
+}
+func (c *ClusterTableConstraints) BeforeImages(doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
+	if c == nil {
+		return doc, nil
+	}
+	return rewriteTriggerImagesInto(nil, c.meta, doc, old, event, maxBytes)
+}
+func (c *ClusterTableConstraints) AfterImages(doc, old []byte, event ast.TriggerEvent, emit triggerEmitter) error {
+	if c == nil {
+		return nil
+	}
+	return fireAfterImages(c.meta, doc, old, event, emit)
+}
+
+var missingTriggerImage = []byte("{}")
+
+// Pair validated images only for programs that reference OLD. Keep the
+// envelope private to its borrowed runner and bound its retained capacity.
+func bindTriggerImages(r *compiledStmtRunner, doc, old []byte, paired bool) {
+	if len(doc) == 0 {
+		doc = missingTriggerImage
+	}
+	if !paired {
+		r.rawSrc.Bind(doc)
+		return
+	}
+	if len(old) == 0 {
+		old = missingTriggerImage
+	}
+	if r.trigger == nil {
+		r.trigger = &triggerScratch{}
+	}
+	n := len(doc) + len(old) + 32
+	b := r.trigger.images[:0]
+	if cap(b) < n {
+		b = make([]byte, 0, n)
+	}
+	b = append(b, `{"__new":`...)
+	b = append(b, doc...)
+	b = append(b, `,"__old":`...)
+	b = append(b, old...)
+	b = append(b, '}')
+	if cap(b) <= 64<<10 {
+		r.trigger.images = b[:0]
+	}
+	r.rawSrc.Bind(b)
+}
+
+func triggerRewritesKey(column, pk string, keys []string) bool {
+	path := "/" + strings.ReplaceAll(strings.ReplaceAll(column, "~", "~0"), "/", "~1")
+	return pk == path || slices.Contains(keys, path)
 }

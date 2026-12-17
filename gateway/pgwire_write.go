@@ -279,8 +279,8 @@ func (s *postgresSession) prepareWrite(
 			}
 			// Evaluate BEFORE validators against the complete proposed row here
 			// so callers receive the trigger SQLSTATE before durable admission.
-			if (parsed.Kind == sqlast.KindInsert || parsed.Kind == sqlast.KindUpdate) &&
-				(constraints.HasJSONColumns() || constraints.HasTriggers()) {
+			if parsed.Kind == sqlast.KindDelete && constraints.HasDeleteTriggers() ||
+				parsed.Kind != sqlast.KindDelete && (constraints.HasJSONColumns() || constraints.HasTriggers()) {
 				requireDistributedTx = true
 			}
 		}
@@ -672,9 +672,6 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 // A prepared statement can predate CREATE TRIGGER. Check a new
 // generation before dispatching it through the direct write path.
 func (p *postgresWriteStatement) newTriggerBinding() bool {
-	if p.kind == sqlast.KindDelete {
-		return false
-	}
 	snap := p.session.backend.Executor.catalog.Current()
 	return snap != nil && snap.Generation() != p.catalogGeneration && snap.declaredTableConstraints(p.table).HasTriggers()
 }
@@ -976,7 +973,10 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 	if s.state != driver.SessionIdle {
 		return nil, driver.ErrNoTransaction
 	}
-	dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
+	if s.autocommitTx == nil {
+		s.autocommitTx = new(DistributedTxWorkspace)
+	}
+	dtx, err := s.backend.Executor.BeginDistributedTxInto(ctx, s.backend.DistributedTxn, driver.TxOptions{}, s.autocommitTx)
 	if err != nil {
 		return nil, err
 	}
@@ -986,6 +986,8 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 		return nil, err
 	}
 	if _, err := dtx.Commit(ctx); err != nil {
+		// A cancellation before commit admission can leave the transaction active.
+		_ = dtx.Rollback(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	return &Result{

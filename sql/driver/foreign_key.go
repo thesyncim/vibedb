@@ -1425,6 +1425,15 @@ func (p *fkMutationPlan) propagateDelete(
 		case fkActionNoAction, fkActionRestrict:
 			return fkReferencingError(parentName, ref.fk.Name, ref.childTable)
 		case fkActionCascade:
+			// Cascade plans do not own a trigger execution context. Never
+			// bypass a child DELETE validator or audit action.
+			target, err := p.getTable(ref.childTable)
+			if err != nil {
+				return err
+			}
+			if hasDeleteTriggers(target.meta) {
+				return errTriggerShape
+			}
 			for _, child := range children {
 				// Skip if already deleted in an earlier branch of this cascade.
 				if _, stillPresent, err := p.effectiveDoc(ref.childTable, child.key); err != nil {

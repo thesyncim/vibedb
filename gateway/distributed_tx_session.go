@@ -406,10 +406,22 @@ func (e *Executor) BeginDistributedTx(
 	coord *distributedtxn.InteractiveCoordinator,
 	opts driver.TxOptions,
 ) (*DistributedTxSession, error) {
+	return e.BeginDistributedTxInto(ctx, coord, opts, new(DistributedTxWorkspace))
+}
+
+// DistributedTxWorkspace stores one transaction. Never copy it after first use.
+type DistributedTxWorkspace struct {
+	session DistributedTxSession
+	txn     distributedtxn.InteractiveTxn
+}
+
+// BeginDistributedTxInto borrows dst until Commit or Rollback completes.
+// All session and Txn references must be discarded before reusing dst.
+func (e *Executor) BeginDistributedTxInto(ctx context.Context, coord *distributedtxn.InteractiveCoordinator, opts driver.TxOptions, dst *DistributedTxWorkspace) (*DistributedTxSession, error) {
 	if e == nil || e.catalog == nil || e.catalog.Current() == nil {
 		return nil, ErrNoCatalog
 	}
-	if coord == nil {
+	if coord == nil || dst == nil {
 		return nil, distributedtxn.ErrInvalidConfig
 	}
 	var beginOpts distributedtxn.BeginOptions
@@ -425,17 +437,15 @@ func (e *Executor) BeginDistributedTx(
 	default:
 		return nil, fmt.Errorf("%w: unsupported isolation level %v", driver.ErrUnsupportedIsolation, opts.Isolation)
 	}
-	txn, err := coord.BeginWithOptions(ctx, beginOpts)
-	if err != nil {
+	if err := coord.BeginInto(ctx, beginOpts, &dst.txn); err != nil {
 		return nil, err
 	}
-	return &DistributedTxSession{
-		executor:  e,
-		coord:     coord,
-		txn:       txn,
-		readOnly:  opts.ReadOnly,
-		isolation: opts.Isolation,
-	}, nil
+	session := &dst.session
+	session.executor, session.coord, session.txn = e, coord, &dst.txn
+	session.readOnly, session.isolation = opts.ReadOnly, opts.Isolation
+	session.lockTimeout, session.triggerDepth, session.triggerInvoker = 0, 0, nil
+	session.savepointNames = nil
+	return session, nil
 }
 
 // Txn returns the underlying interactive distributed transaction.
@@ -668,20 +678,26 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	return res, returningDocs, nil
 }
 
-func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
-	pkPointers = []string{"/id"}
-	maxDocBytes = defaultDistributedMaxDocBytes
-	for _, profile := range snap.replicatedTableProfiles() {
-		if profile.Table == table {
-			if len(profile.PrimaryKeys) > 0 {
-				pkPointers = profile.PrimaryKeys
+var fallbackPrimaryPointers = []string{"/id"}
+
+// Borrow immutable profile fields from the pinned snapshot.
+func distributedInsertMeta(snap *Snapshot, table string) ([]string, int) {
+	pointers, limit := fallbackPrimaryPointers, defaultDistributedMaxDocBytes
+	if entry, ok := snap.replicatedTableAtBytes(byteview.Bytes(table)); ok {
+		if p, ok := snap.replicatedTableProfileAt(entry); ok {
+			if len(p.PrimaryKeys) > 0 {
+				pointers = p.PrimaryKeys
 			}
-			if profile.MaxDocumentBytes > 0 {
-				maxDocBytes = int(profile.MaxDocumentBytes)
+			if p.MaxDocumentBytes > 0 {
+				limit = int(p.MaxDocumentBytes)
 			}
-			break
 		}
 	}
+	return pointers, limit
+}
+
+func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
+	pkPointers, maxDocBytes = distributedInsertMeta(snap, table)
 	pkColumns = make([]string, len(pkPointers))
 	for i, ptr := range pkPointers {
 		col := strings.TrimPrefix(ptr, "/")
@@ -810,7 +826,7 @@ func (s *DistributedTxSession) execInsert(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointers, _, maxDocBytes := s.tableMeta(snap, table)
+	pkPointers, maxDocBytes := distributedInsertMeta(snap, table)
 	constraints := snap.declaredTableConstraints(table)
 
 	globalIndexes, err := compileTableGlobalIndexes(snap, table)
@@ -840,6 +856,8 @@ func (s *DistributedTxSession) execInsert(
 	}
 
 	var docs [][]byte
+	var single [1][]byte
+	var scratch *distributedInsertBuffer
 	switch {
 	case insert.Source != nil:
 		docs, err = s.materializeInteractiveInsertSelectDocs(ctx, dml, insert, args, maxDocBytes, constraints)
@@ -847,11 +865,17 @@ func (s *DistributedTxSession) execInsert(
 			return driver.Result{}, nil, err
 		}
 	case len(insert.Columns) != 0:
-		docs = make([][]byte, 0, len(insert.Rows))
-		encoder, encErr := constraints.PrepareFlatInsertEncoder(insert)
-		if encErr != nil {
-			return driver.Result{}, nil, encErr
+		var layout query.InsertFlatLayout
+		fields := &layout
+		if len(insert.Rows) == 1 && len(insert.Columns) <= 128 && !parsed.ReturnsRows() && !insert.HasConflictAction() && len(pkPointers) == 1 {
+			scratch = insertBuffers.Get().(*distributedInsertBuffer)
+			defer scratch.release()
+			fields = &scratch.layout
+			docs = single[:0]
+		} else {
+			docs = make([][]byte, 0, len(insert.Rows))
 		}
+		encoder := driver.NewFlatInsertEncoder(fields, insert, constraints)
 		hasDefaults := constraints.HasDefaults()
 		var docArena []byte
 		if len(insert.Rows) > 1 {
@@ -870,7 +894,12 @@ func (s *DistributedTxSession) execInsert(
 				}
 				doc = docArena[start:len(docArena):len(docArena)]
 			} else {
-				doc, rowErr = encoder.Encode(&insert.Rows[i], args, maxDocBytes)
+				if scratch != nil {
+					doc, rowErr = encoder.EncodeInto(scratch.doc[:0], &insert.Rows[i], args, maxDocBytes)
+					scratch.doc = doc[:0]
+				} else {
+					doc, rowErr = encoder.Encode(&insert.Rows[i], args, maxDocBytes)
+				}
 				if rowErr != nil {
 					return driver.Result{}, nil, rowErr
 				}
@@ -972,8 +1001,31 @@ func (s *DistributedTxSession) execInsert(
 		pk      string
 		doc     []byte
 	}
-	preparedRows := make([]preparedInsertRow, 0, len(docs))
+	var one [1]preparedInsertRow
+	preparedRows := one[:0]
+	if len(docs) > 1 {
+		preparedRows = make([]preparedInsertRow, 0, len(docs))
+	}
 	for _, doc := range docs {
+		if scratch != nil {
+			if err := scratch.bind(pkPointers[0]); err != nil {
+				return driver.Result{}, nil, err
+			}
+			scalar, pk, err := extractScalarKey(doc, scratch.path, scratch.pointer, scratch.entries[:])
+			if err != nil {
+				return driver.Result{}, nil, err
+			}
+			group, _, err := s.routeTableScalar(snap, table, scalar)
+			if err != nil {
+				return driver.Result{}, nil, err
+			}
+			key := append(scratch.key[:0], table...)
+			key = append(key, 0)
+			key = append(key, pk...)
+			scratch.key = key[:0]
+			preparedRows = append(preparedRows, preparedInsertRow{groupID: group, key: key, pk: pk, doc: doc})
+			continue
+		}
 		scalars, orderedKey, _, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
 		if pkErr != nil {
 			return driver.Result{}, nil, pkErr
@@ -999,27 +1051,35 @@ func (s *DistributedTxSession) execInsert(
 		returningDocs     [][]byte
 		fkCheckDocs       [][]byte
 		parentUpdates     []parentUpdateDocs
-		gidxWS            GlobalIndexWorkspace
+		gidxWS            *GlobalIndexWorkspace
 		wantReturning     = parsed.ReturnsRows()
 		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
 		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
 	)
 
+	if len(globalIndexes) > 0 {
+		gidxWS = new(GlobalIndexWorkspace)
+	}
+
 	// Queue only successful writes, in row order. Both input arrays are
 	// consumed by value. Compacting their document slots at or behind
 	// the current row needs no per-row allocation, even for mixed upserts.
-	// An update owns the prepared slot, an insert owns the input slot.
+	// The prepared slot retains OLD for an update. Inserts leave it nil.
 	actions := constraints.HasRowActions()
-	queueAfter := func(inserted, updated []byte) {
+	queueAfter := func(current, old []byte) {
 		if actions {
-			docs[affected] = inserted
-			preparedRows[affected].doc = updated
+			docs[affected] = current
+			preparedRows[affected].doc = old
 		}
 	}
 	if !insert.HasConflictAction() {
 		// Pre-check existing keys in batched per-group RPCs when inserting
 		// multiple rows instead of issuing N sequential ReadPoint RPCs.
-		existsBefore := make([]bool, len(preparedRows))
+		var point [1]bool
+		existsBefore := point[:]
+		if len(preparedRows) > 1 {
+			existsBefore = make([]bool, len(preparedRows))
+		}
 		if len(preparedRows) == 1 {
 			_, found, readErr := s.txn.Read(ctx, preparedRows[0].groupID, preparedRows[0].key)
 			if readErr != nil {
@@ -1051,22 +1111,26 @@ func (s *DistributedTxSession) execInsert(
 			}
 		}
 
-		insertedKeys := make(map[string]struct{}, len(preparedRows))
+		var insertedKeys map[string]struct{}
+		if len(preparedRows) > 1 {
+			insertedKeys = make(map[string]struct{}, len(preparedRows))
+		}
 		for i, r := range preparedRows {
-			kstr := string(r.key)
-			_, dupInBatch := insertedKeys[kstr]
+			_, dupInBatch := insertedKeys[string(r.key)]
 			if existsBefore[i] || dupInBatch {
 				return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
 			}
 			if len(globalIndexes) > 0 {
-				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, &gidxWS); gErr != nil {
+				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, gidxWS); gErr != nil {
 					return driver.Result{}, nil, gErr
 				}
 			}
 			if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
 				return driver.Result{}, nil, wrapDistributedTxError(putErr)
 			}
-			insertedKeys[kstr] = struct{}{}
+			if insertedKeys != nil {
+				insertedKeys[string(r.key)] = struct{}{}
+			}
 			if hasOutgoingFKs {
 				fkCheckDocs = append(fkCheckDocs, r.doc)
 			}
@@ -1088,7 +1152,7 @@ func (s *DistributedTxSession) execInsert(
 					continue
 				}
 				if len(globalIndexes) > 0 {
-					uqConflict, uqErr := s.anyUniqueGlobalIndexConflict(ctx, table, globalIndexes, r.doc, &gidxWS)
+					uqConflict, uqErr := s.anyUniqueGlobalIndexConflict(ctx, table, globalIndexes, r.doc, gidxWS)
 					if uqErr != nil {
 						return driver.Result{}, nil, uqErr
 					}
@@ -1105,7 +1169,7 @@ func (s *DistributedTxSession) execInsert(
 					continue
 				}
 			case distributedConflictTargetUniqueIndex:
-				_, _, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
+				_, _, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
 				if uqErr != nil {
 					return driver.Result{}, nil, uqErr
 				}
@@ -1121,7 +1185,7 @@ func (s *DistributedTxSession) execInsert(
 				}
 			}
 			if len(globalIndexes) > 0 {
-				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, &gidxWS); gErr != nil {
+				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, gidxWS); gErr != nil {
 					return driver.Result{}, nil, gErr
 				}
 			}
@@ -1153,7 +1217,7 @@ func (s *DistributedTxSession) execInsert(
 				existingDoc   []byte
 			)
 			if conflictTarget.kind == distributedConflictTargetUniqueIndex {
-				existScalars, existOrderedKey, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
+				existScalars, existOrderedKey, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, gidxWS)
 				if uqErr != nil {
 					return driver.Result{}, nil, uqErr
 				}
@@ -1250,14 +1314,14 @@ func (s *DistributedTxSession) execInsert(
 				if wantReturning {
 					returningDocs = append(returningDocs, updatedDoc)
 				}
-				queueAfter(nil, updatedDoc)
+				queueAfter(updatedDoc, existingDoc)
 				affected++
 			} else {
 				if _, dup := touchedPKs[r.pk]; dup {
 					return driver.Result{}, nil, driver.ErrUpsertCardinality
 				}
 				if len(globalIndexes) > 0 {
-					if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, &gidxWS); gErr != nil {
+					if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, gidxWS); gErr != nil {
 						return driver.Result{}, nil, gErr
 					}
 				}
@@ -1290,11 +1354,11 @@ func (s *DistributedTxSession) execInsert(
 	if actions {
 		for i, doc := range docs[:affected] {
 			event := sqlast.TriggerInsert
-			if doc == nil {
+			old := preparedRows[i].doc
+			if old != nil {
 				event = sqlast.TriggerUpdate
-				doc = preparedRows[i].doc
 			}
-			if err := s.afterTriggerRow(ctx, snap, constraints, doc, event); err != nil {
+			if err := s.afterTriggerImages(ctx, snap, constraints, doc, old, event); err != nil {
 				return driver.Result{}, nil, err
 			}
 		}
@@ -1427,7 +1491,7 @@ func (s *DistributedTxSession) execUpdate(
 				}
 			}
 			if constraints.HasRowActions() {
-				rewritten, err := constraints.BeforeRow(newDoc, sqlast.TriggerUpdate, maxDocBytes)
+				rewritten, err := constraints.BeforeImages(newDoc, row.doc, sqlast.TriggerUpdate, maxDocBytes)
 				if err != nil {
 					return driver.Result{}, nil, err
 				}
@@ -1499,7 +1563,7 @@ func (s *DistributedTxSession) execUpdate(
 	}
 	if constraints.HasRowActions() {
 		for _, u := range stagedUpdates {
-			if err := s.afterTriggerRow(ctx, snap, constraints, u.newDoc, sqlast.TriggerUpdate); err != nil {
+			if err := s.afterTriggerImages(ctx, snap, constraints, u.newDoc, u.row.doc, sqlast.TriggerUpdate); err != nil {
 				return driver.Result{}, nil, err
 			}
 		}
@@ -1519,7 +1583,8 @@ func (s *DistributedTxSession) execDelete(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointers, pkCols, _ := s.tableMeta(snap, table)
+	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
+	constraints := snap.declaredTableConstraints(table)
 	globalIndexes, err := compileTableGlobalIndexes(snap, table)
 	if err != nil {
 		return driver.Result{}, nil, err
@@ -1559,6 +1624,14 @@ func (s *DistributedTxSession) execDelete(
 		gidxWS        GlobalIndexWorkspace
 	)
 	wantReturning := parsed.ReturnsRows()
+	actions := constraints.HasDeleteTriggers()
+	if actions {
+		for _, row := range matched {
+			if _, err := constraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
+				return driver.Result{}, nil, err
+			}
+		}
+	}
 	deletedDocs := make([][]byte, 0, len(matched))
 	for _, row := range matched {
 		if len(globalIndexes) > 0 {
@@ -1578,6 +1651,13 @@ func (s *DistributedTxSession) execDelete(
 	if len(deletedDocs) > 0 {
 		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedDocs, 0); err != nil {
 			return driver.Result{}, nil, err
+		}
+	}
+	if actions {
+		for _, doc := range deletedDocs {
+			if err := s.afterTriggerImages(ctx, snap, constraints, nil, doc, sqlast.TriggerDelete); err != nil {
+				return driver.Result{}, nil, err
+			}
 		}
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
@@ -2251,7 +2331,16 @@ func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Sc
 	if err != nil {
 		return distribution.Scalar{}, "", err
 	}
-	entries := make([]vibejson.IndexEntry, 64)
+	scalar, key, err := extractScalarKey(doc, pkPointer, ptr, make([]vibejson.IndexEntry, 64))
+	if err == nil && scalar.Kind() == distribution.KindString {
+		key = strings.Clone(key)
+		scalar = distribution.NewString(key)
+	}
+	return scalar, key, err
+}
+
+// String results borrow doc and must be copied before escaping its lifetime.
+func extractScalarKey(doc []byte, pkPointer string, ptr vibejson.CompiledPointer, entries []vibejson.IndexEntry) (distribution.Scalar, string, error) {
 	idx, err := vibejson.BuildIndex(doc, entries)
 	if errors.Is(err, jsondoc.ErrIndexFull) {
 		needed, reqErr := vibejson.RequiredIndexEntries(doc)
@@ -2272,7 +2361,7 @@ func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Sc
 	switch val.Kind() {
 	case jsondoc.String:
 		if text, ok := val.StringBytes(); ok {
-			s := string(text)
+			s := byteview.String(text)
 			return distribution.NewString(s), s, nil
 		}
 		decoded, ok, decErr := val.AppendText(nil)
@@ -2296,12 +2385,16 @@ func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Sc
 	}
 }
 
-var errTriggerNeedsInteractive = sqlStateError{"0A000", "row trigger actions require an interactive INSERT or UPDATE"}
+var errTriggerNeedsInteractive = sqlStateError{"0A000", "row trigger actions require interactive DML"}
 
 // The outer statement owns the savepoint. Re-entering through ExecParsed
 // would create another savepoint with the same name and reread the catalog.
 func (s *DistributedTxSession) afterTriggerRow(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, doc []byte, event sqlast.TriggerEvent) error {
-	return c.AfterRow(doc, event, func(stmt *sqlast.Statement, text string, args []any) error {
+	return s.afterTriggerImages(ctx, snap, c, doc, nil, event)
+}
+
+func (s *DistributedTxSession) afterTriggerImages(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, doc, old []byte, event sqlast.TriggerEvent) error {
+	return c.AfterImages(doc, old, event, func(stmt *sqlast.Statement, text string, args []any) error {
 		if s.triggerDepth >= 32 {
 			return sqlStateError{"54001", "trigger nesting depth exceeded"}
 		}

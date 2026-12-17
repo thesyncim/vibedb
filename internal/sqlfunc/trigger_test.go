@@ -38,7 +38,7 @@ func TestCompileTrigger(t *testing.T) {
 
 func TestCompileTriggerRejectsIncompletePrograms(t *testing.T) {
 	for _, tc := range []struct{ from, to string }{
-		{"NEW.balance", "OLD.balance"},
+		{"NEW.balance", "OLD."},
 		{"NEW.balance", "balance"},
 		{"NEW.balance", "NEW.x;DELETE FROM t"},
 		{"NEW.balance", "NEW.x::int"},
@@ -52,7 +52,7 @@ func TestCompileTriggerRejectsIncompletePrograms(t *testing.T) {
 		{"NEW.balance < 0", strings.Repeat("(", 66) + "NEW.balance < 0" + strings.Repeat(")", 66)},
 		{"RAISE EXCEPTION", "RAISE NOTICE"},
 		{"'invalid row'", "'invalid %'"},
-		{"RETURN NEW", "RETURN OLD"},
+		{"RETURN NEW", "RETURN OLD.x"},
 		{"RETURN NEW;", ""},
 		{"END IF;", ""},
 		{"END;", "END; SELECT 1"},
@@ -100,8 +100,8 @@ func TestTriggerAction(t *testing.T) {
 }
 func TestTriggerActionReject(t *testing.T) {
 	for _, stmt := range []string{
-		"NEW.x := OLD.x", "NEW.x := 1 +", "NEW.x := arbitrary()", "NEW.x := abs()", "NEW.x := lower(NEW.a, NEW.b)", "NEW.y = (SELECT 1)", "NEW.x = NEW.x; DELETE FROM audit",
-		"INSERT INTO private.a(k) VALUES (NEW.x)", "INSERT INTO a(k) VALUES ($1)", "INSERT INTO a(k) VALUES (OLD.x)", "INSERT INTO a(k) VALUES (1,2)", "INSERT INTO a(k,b) VALUES (NEW.x)", "INSERT INTO a(k) VALUES (1),(2)",
+		"OLD.x := NEW.x", "NEW.x := 1 +", "NEW.x := arbitrary()", "NEW.x := abs()", "NEW.x := lower(NEW.a, NEW.b)", "NEW.y = (SELECT 1)", "NEW.x = NEW.x; DELETE FROM audit",
+		"INSERT INTO private.a(k) VALUES (NEW.x)", "INSERT INTO a(k) VALUES ($1)", "INSERT INTO a(k) VALUES (OLD.)", "INSERT INTO a(k) VALUES (1,2)", "INSERT INTO a(k,b) VALUES (NEW.x)", "INSERT INTO a(k) VALUES (1),(2)",
 	} {
 		if _, err := CompileTrigger("BEGIN " + stmt + "; RETURN NEW; END;"); !errors.Is(err, ErrCompile) {
 			t.Fatalf("%s: %v", stmt, err)

@@ -10,8 +10,8 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-var errTriggerShape = &wasmFuncError{"0A000", "trigger actions require a plain INSERT or UPDATE"}
-var errTriggerCycle = &wasmFuncError{"54001", "recursive trigger execution"}
+var errTriggerShape = &wasmFuncError{"0A000", "trigger actions require a plain INSERT, UPDATE or DELETE"}
+var errTriggerCycle = &wasmFuncError{"54001", "trigger nesting depth exceeded"}
 
 const triggerMark = "\x00vibedb_trigger"
 
@@ -54,10 +54,10 @@ func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStateme
 }
 
 func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
-	if m.Kind() != query.DMLInsert && m.Kind() != query.DMLUpdate {
-		return false
-	}
 	t := c.db.tables[m.Table()]
+	if m.Kind() == query.DMLDelete {
+		return t != nil && hasDeleteTriggers(t.meta)
+	}
 	return t != nil && hasTriggerActions(t.meta)
 }
 
@@ -75,6 +75,7 @@ type localTriggerPlan struct {
 	ctx      context.Context
 	owner    *stmt
 	callback triggerEmitter
+	marks    []memoryTriggerTable
 }
 
 func (p *localTriggerPlan) emit(_ *ast.Statement, text string, args []any) error {
@@ -104,56 +105,100 @@ func (p *localTriggerPlan) emit(_ *ast.Statement, text string, args []any) error
 	return err
 }
 
-func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc []byte, update bool) error {
+func (s *stmt) localTriggers() *localTriggerPlan {
 	if s.triggerPlan == nil {
 		s.triggerPlan = &localTriggerPlan{owner: s, steps: make(map[string]*stmt)}
+		s.triggerPlan.callback = s.triggerPlan.emit
 	}
-	p := s.triggerPlan
-	if p.callback == nil {
-		p.callback = p.emit
+	return s.triggerPlan
+}
+
+func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old []byte, event ast.TriggerEvent) error {
+	if s.conn.triggerDepth >= 32 {
+		return errTriggerCycle
 	}
+	p := s.localTriggers()
 	p.ctx = ctx
-	err := fireAfterTriggers(meta, doc, update, p.callback)
+	s.conn.triggerDepth++
+	err := fireAfterImages(meta, doc, old, event, p.callback)
+	s.conn.triggerDepth--
 	p.ctx = nil
 	return err
 }
 
-// Plain memory INSERT appends to the table and UPDATE installs a staged
-// replacement. Either can be undone by restoring the old table and its
-// append boundary. Avoid snapshotting the database for an audit INSERT.
-// FK cascades or multiple effect targets need the full transaction mark.
+// All nested actions use the root statement's undo boundary. INSERT appends
+// rows and UPDATE publishes a staged replacement. Capture the old table and
+// append position once for each reachable target, including shared leaves.
+// Tables with foreign keys or synthetic IDs need a catalog transaction instead.
+type memoryTriggerTable struct {
+	table *tempTable
+	rows  int
+}
+
 type memoryTriggerMark struct {
-	parent, child *tempTable
-	rows, audits  int
-	tx            driver.Tx
+	tables []memoryTriggerTable
+	tx     driver.Tx
 }
 
 func appendOnlyTarget(t *tempTable) bool {
 	return t != nil && !t.syntheticPK && t.incoming == 0 && len(t.fks) == 0 && t.rows.columns == nil
 }
-func (c *conn) beginMemoryTrigger(parent *tempTable) (memoryTriggerMark, error) {
-	var m memoryTriggerMark
-	if c.triggerActive {
-		return m, errTriggerCycle
+
+func (p *localTriggerPlan) addMemoryTarget(t *tempTable) bool {
+	if !appendOnlyTarget(t) {
+		return false
 	}
-	if appendOnlyTarget(parent) {
-		m.parent, m.rows = parent, parent.rows.count
-		checks := parent.meta.compiledConstraintsFor().checks
-		for i, t := range parent.meta.Triggers {
-			if !t.After || checks[i].action == nil {
+	for i, m := range p.marks {
+		if m.table == t {
+			// A DELETE whose effects can observe the original table needs
+			// immediate physical removal under a full transaction mark.
+			return i != 0 || p.owner.tree.Kind != ast.KindDelete
+		}
+	}
+	p.marks = append(p.marks, memoryTriggerTable{t, t.rows.count})
+	return true
+}
+
+func (p *localTriggerPlan) collectMemoryTargets(root *tempTable) bool {
+	if !p.addMemoryTarget(root) {
+		return false
+	}
+	tables := p.owner.conn.temps.tables
+	for j := 0; j < len(p.marks); j++ {
+		t := p.marks[j].table
+		if !hasAfterTriggers(t.meta) {
+			continue
+		}
+		checks := t.meta.compiledConstraintsFor().checks
+		for i, tr := range t.meta.Triggers {
+			if !tr.After || checks[i].action == nil {
 				continue
 			}
-			other := c.temps.tables[checks[i].action.fn.InsertTable]
-			if !appendOnlyTarget(other) || other == parent || m.child != nil && m.child != other {
-				m = memoryTriggerMark{}
-				break
+			fn := checks[i].action.fn
+			if fn.InsertTable != "" && !p.addMemoryTarget(tables[fn.InsertTable]) {
+				return false
 			}
-			m.child, m.audits = other, other.rows.count
-		}
-		if m.parent != nil {
-			return m, nil
+			for _, step := range fn.Steps {
+				if a := step.Action; a != nil && a.InsertTable != "" && !p.addMemoryTarget(tables[a.InsertTable]) {
+					return false
+				}
+			}
 		}
 	}
+	return true
+}
+
+func (s *stmt) beginMemoryTrigger(parent *tempTable) (memoryTriggerMark, error) {
+	var m memoryTriggerMark
+	c := s.conn
+	p := s.localTriggers()
+	if p.collectMemoryTargets(parent) {
+		m.tables = p.marks
+		p.marks = p.marks[:0]
+		return m, nil
+	}
+	clear(p.marks)
+	p.marks = p.marks[:0]
 	if c.temps.inTx {
 		return m, c.temps.savepoint(triggerMark)
 	}
@@ -161,17 +206,17 @@ func (c *conn) beginMemoryTrigger(parent *tempTable) (memoryTriggerMark, error) 
 	m.tx = &memoryTx{catalog: c.temps}
 	return m, nil
 }
+
 func (c *conn) finishMemoryTrigger(mark memoryTriggerMark, err error) error {
-	if mark.parent != nil {
+	if len(mark.tables) > 0 {
 		if err != nil {
-			mark.parent.rows.rewind(mark.rows)
-			c.temps.tables[mark.parent.name] = mark.parent
-			if mark.child != nil {
-				mark.child.rows.rewind(mark.audits)
-				c.temps.tables[mark.child.name] = mark.child
+			for _, m := range mark.tables {
+				m.table.rows.rewind(m.rows)
+				c.temps.tables[m.table.name] = m.table
 			}
 			c.temps.readSnapshot = store.DatabaseSnapshot{}
 		}
+		clear(mark.tables)
 		return err
 	}
 	tx := mark.tx
@@ -189,21 +234,10 @@ func (c *conn) finishMemoryTrigger(mark memoryTriggerMark, err error) error {
 
 // Memory rows copy the staged bytes. Only retain a separately owned rewrite
 // buffer, never a borrowed source row or an unusually large document.
-func (c *conn) rewriteMemoryRow(meta *tableMeta, doc []byte, update bool, maxBytes int) ([]byte, error) {
-	out, err := rewriteTriggerRowInto(c.triggerScratch[:0], meta, doc, update, maxBytes)
+func (c *conn) rewriteMemoryRow(meta *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
+	out, err := rewriteTriggerImagesInto(c.triggerScratch[:0], meta, doc, old, event, maxBytes)
 	if err == nil && len(out) > 0 && cap(out) <= 64<<10 && (len(doc) == 0 || &out[0] != &doc[0]) {
 		c.triggerScratch = out[:0]
 	}
 	return out, err
-}
-
-func (s *stmt) fireMemoryTriggers(ctx context.Context, meta *tableMeta, docs [][]byte, update bool) error {
-	s.conn.triggerActive = true
-	defer func() { s.conn.triggerActive = false }()
-	for _, doc := range docs {
-		if err := s.fireLocalTrigger(ctx, meta, doc, update); err != nil {
-			return err
-		}
-	}
-	return nil
 }

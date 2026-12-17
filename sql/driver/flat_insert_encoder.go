@@ -2,7 +2,6 @@ package driver
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -32,16 +31,20 @@ func PrepareFlatInsertEncoder(insert *sqlast.InsertStmt) (*FlatInsertEncoder, er
 	if insert == nil || len(insert.Columns) == 0 || insert.Source != nil {
 		return nil, errors.New("vibedb: expected flat INSERT VALUES")
 	}
-	// Field layout does not execute the conflict action. Its planner owns
-	// expression validation, so avoid compiling that projection a second time.
-	layout := *insert
-	layout.OnConflictUpdate = nil
-	dml, err := query.PrepareParsedDML("", &sqlast.Statement{Kind: sqlast.KindInsert, Insert: &layout})
-	if err != nil {
-		return nil, err
+	var layout query.InsertFlatLayout
+	encoder := NewFlatInsertEncoder(&layout, insert, nil)
+	return &encoder, nil
+}
+
+// NewFlatInsertEncoder borrows the parsed fields and the layout until the
+// caller resets either. Call only for a parsed INSERT with explicit columns.
+func NewFlatInsertEncoder(layout *query.InsertFlatLayout, insert *sqlast.InsertStmt, c *ClusterTableConstraints) FlatInsertEncoder {
+	ordinals, keyBytes := layout.Compile(insert)
+	e := FlatInsertEncoder{insert: insert, ordinals: ordinals, keyBytes: keyBytes}
+	if c.HasJSONColumns() {
+		e.meta = c.meta
 	}
-	defer dml.Release()
-	return &FlatInsertEncoder{insert: insert, ordinals: slices.Clone(dml.InsertFlatFieldOrdinals()), keyBytes: dml.InsertFlatKeyJSONBytes()}, nil
+	return e
 }
 
 func (e *FlatInsertEncoder) Encode(row *sqlast.InsertRow, args []any, maxBytes int) ([]byte, error) {
