@@ -204,7 +204,9 @@ func BenchmarkDistributedProcedureRollback(b *testing.B) {
 	}
 	defer s.Close()
 	for _, ddl := range []string{postOneSQL, `CREATE PROCEDURE post_pl(k TEXT,v INTEGER) LANGUAGE plpgsql AS $$
-	BEGIN INSERT INTO messages(id,n) VALUES(k,v); END; $$`} {
+	BEGIN INSERT INTO messages(id,n) VALUES(k,v); END; $$`, `CREATE PROCEDURE post_dynamic(k TEXT,v INTEGER) LANGUAGE plpgsql AS $$
+ DECLARE q TEXT := 'INSERT INTO messages(id,n) VALUES($1,$2)';
+ BEGIN EXECUTE q USING k,v; END; $$`} {
 		create, err := s.Prepare(ctx, ddl)
 		if err != nil {
 			b.Fatal(err)
@@ -216,7 +218,7 @@ func BenchmarkDistributedProcedureRollback(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	for _, tc := range []struct{ name, sql string }{{"insert", "INSERT INTO messages(id,n) VALUES(?,?)"}, {"call", "CALL post_one(?,?)"}, {"plpgsql", "CALL post_pl(?,?)"}} {
+	for _, tc := range []struct{ name, sql string }{{"insert", "INSERT INTO messages(id,n) VALUES(?,?)"}, {"call", "CALL post_one(?,?)"}, {"plpgsql", "CALL post_pl(?,?)"}, {"dynamic", "CALL post_dynamic(?,?)"}} {
 		b.Run(tc.name, func(b *testing.B) {
 			st, err := s.Prepare(ctx, tc.sql)
 			if err != nil {

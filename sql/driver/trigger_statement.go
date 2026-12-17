@@ -32,17 +32,27 @@ func hasStatementTriggers(m *tableMeta, event ast.TriggerEvent) bool {
 
 // A statement has no OLD or NEW row. The same compiled action runs once
 // even when the mutation matches no rows. The caller owns rollback.
-func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emit triggerEmitter) error {
+func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emit triggerEmitter, agg *TransitionAggregates, tx ...TriggerTransaction) error {
 	if m == nil {
 		return nil
 	}
+	start := 0
 	for i := range m.Triggers {
 		t := &m.Triggers[i]
-		if !t.Statement || t.Transition || t.After != after || !t.matchesEvent(event) {
+		if !t.Statement || t.After != after || !t.matchesEvent(event) {
+			continue
+		}
+		if t.Transition {
+			if p := aggregateProgram(m, i); p != nil {
+				if err := agg.emitAggregate(p, start, emit); err != nil {
+					return err
+				}
+				start += len(p.fn.Aggregates)
+			}
 			continue
 		}
 		check := &m.compiledConstraintsFor().checks[i]
-		if _, err := runRowTrigger(nil, triggerForEvent(check, event), *t, nil, nil, 0, emit); err != nil {
+		if _, err := runRowTrigger(nil, triggerForEvent(check, event), *t, nil, nil, 0, emit, tx...); err != nil {
 			return err
 		}
 	}
@@ -56,9 +66,9 @@ func (c *ClusterTableConstraints) HasStatementTriggers(event ast.TriggerEvent) b
 
 // FireStatementTriggers executes the matching bindings in name order. Emit
 // borrows the compiled statement and arguments for the duration of the call.
-func (c *ClusterTableConstraints) FireStatementTriggers(event ast.TriggerEvent, after bool, emit triggerEmitter) error {
+func (c *ClusterTableConstraints) FireStatementTriggers(event ast.TriggerEvent, after bool, emit triggerEmitter, agg *TransitionAggregates, tx ...TriggerTransaction) error {
 	if c == nil {
 		return nil
 	}
-	return fireStatementTriggers(c.meta, event, after, emit)
+	return fireStatementTriggers(c.meta, event, after, emit, agg, tx...)
 }

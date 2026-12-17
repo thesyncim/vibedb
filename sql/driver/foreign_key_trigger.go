@@ -87,14 +87,39 @@ func (p *fkMutationPlan) queueCascade(m *tableMeta, event ast.TriggerEvent, old,
 }
 
 func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
+	// The plan is shared with the initiating statement. Borrow a separate
+	// frame for each table/event that needs aggregation. Ordinary cascades
+	// allocate no group map and do not materialize a trigger plan here.
+	var grouped map[cascadeEvent]*TransitionAggregates
+	var plan *localTriggerPlan
+	if len(a.statements) != 0 {
+		plan = s.localTriggers()
+		parent := plan.aggregates
+		plan.aggregates = nil
+		defer func() { plan.aggregates = parent }()
+	}
 	if after {
+		for _, e := range a.statements {
+			if hasTransitionAggregates(e.meta, e.event) {
+				if grouped == nil {
+					grouped = make(map[cascadeEvent]*TransitionAggregates)
+				}
+				grouped[e] = new(TransitionAggregates)
+			}
+		}
 		for _, r := range a.rows {
+			if grouped != nil {
+				plan.aggregates = grouped[r.cascadeEvent]
+			}
 			if err := s.fireLocalTrigger(ctx, r.meta, r.doc, r.old, r.event); err != nil {
 				return err
 			}
 		}
 	}
 	for _, e := range a.statements {
+		if grouped != nil {
+			plan.aggregates = grouped[e]
+		}
 		if err := s.fireLocalStatementTrigger(ctx, e.meta, e.event, after); err != nil {
 			return err
 		}

@@ -30,6 +30,12 @@ var errDriverMixedPlaceholders = errors.New(
 // corresponding to the i-th rewritten '?' placeholder, and highest is the
 // maximum $n referenced.
 func rewriteDriverNumberedParameters(src string) (string, []int, int, error) {
+	return rewriteNumberedSlots(src, true)
+}
+
+// EXECUTE USING has a known argument count and may reference a subset.
+// Standalone prepared SQL still requires a dense list of inputs.
+func rewriteNumberedSlots(src string, dense bool) (string, []int, int, error) {
 	if !strings.ContainsRune(src, '$') {
 		return src, nil, 0, nil
 	}
@@ -134,22 +140,24 @@ func rewriteDriverNumberedParameters(src string) (string, []int, int, error) {
 	if sawQuestion {
 		return "", nil, 0, errDriverMixedPlaceholders
 	}
-	var seenBuf [64]bool
-	var seen []bool
-	if highest <= len(seenBuf) {
-		seen = seenBuf[:highest]
-	} else {
-		seen = make([]bool, highest)
-	}
-	for _, n := range order {
-		seen[n-1] = true
-	}
-	for i, present := range seen {
-		if !present {
-			return "", nil, 0, fmt.Errorf(
-				"vibedb: numbered parameter $%d is missing (gaps in $1..$%d are not allowed)",
-				i+1, highest,
-			)
+	if dense {
+		var seenBuf [64]bool
+		var seen []bool
+		if highest <= len(seenBuf) {
+			seen = seenBuf[:highest]
+		} else {
+			seen = make([]bool, highest)
+		}
+		for _, n := range order {
+			seen[n-1] = true
+		}
+		for i, present := range seen {
+			if !present {
+				return "", nil, 0, fmt.Errorf(
+					"vibedb: numbered parameter $%d is missing (gaps in $1..$%d are not allowed)",
+					i+1, highest,
+				)
+			}
 		}
 	}
 	out = append(out, src[copied:]...)

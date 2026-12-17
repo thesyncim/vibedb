@@ -6,8 +6,9 @@ import (
 	"strings"
 )
 
-// CompileProcedure enables static DML only in a void procedure. The owner
-// validates and prepares each statement once. Its binding order contains
+// CompileProcedure enables DML only in a void procedure. The owner
+// validates and prepares static statements once. An empty command marks
+// dynamic SQL with the command slot followed by USING slots. The order contains
 // one-based local slot numbers, including slots for loop variables.
 func CompileProcedure(spec FuncSpec, add func(string, []int) error) (*CompiledFunc, error) {
 	norm, err := spec.Normalized()

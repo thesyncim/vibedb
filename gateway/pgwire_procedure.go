@@ -15,6 +15,7 @@ import (
 // A portal owns its statement programs and parameter scratch. The authoritative
 // definition is rechecked on every invocation, even after a prepared parse.
 type postgresCall struct {
+	dynamic    *driver.DynamicProcedure[pgwire.BackendStatement]
 	session    *postgresSession
 	call       *sqlast.CallStmt
 	def        *driver.Procedure
@@ -81,6 +82,10 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 	candidate := postgresCall{session: s, call: p.call, def: def, record: record, generation: generation, steps: make([]pgwire.BackendStatement, 0, def.Steps())}
 	maxArgs := 0
 	for i := 0; i < def.Steps(); i++ {
+		if def.StepSQL(i) == "" {
+			candidate.steps = append(candidate.steps, nil)
+			continue
+		}
 		step, err := s.Prepare(ctx, def.StepSQL(i))
 		if err != nil {
 			_ = candidate.Close()
@@ -118,7 +123,13 @@ func (*postgresCall) QueryInto(context.Context, []any, *pgwire.BackendRows) erro
 }
 func (p *postgresCall) Close() error {
 	var result error
+	if p.dynamic != nil {
+		result = p.dynamic.Close()
+	}
 	for _, step := range p.steps {
+		if step == nil {
+			continue
+		}
 		if err := step.Close(); err != nil {
 			result = errors.Join(result, err)
 		}
@@ -128,6 +139,17 @@ func (p *postgresCall) Close() error {
 }
 
 func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sqlfunc.Value) error {
+	if p.steps[index] == nil {
+		if p.dynamic == nil {
+			p.dynamic = new(driver.DynamicProcedure[pgwire.BackendStatement])
+		}
+		d := p.dynamic
+		if err := d.Bind(ctx, p.def, index, locals, p.session.prepareDynamic); err != nil {
+			return err
+		}
+		_, err := d.Step.Exec(ctx, d.Args)
+		return d.Finish(err, !p.session.backend.rbacEnabled())
+	}
 	bound, err := p.def.BindLocals(index, locals, p.bound)
 	if err != nil {
 		return err
@@ -208,4 +230,16 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 		s.MarkFailed()
 	}
 	return driver.Result{}, err
+}
+
+func (s *postgresSession) prepareDynamic(ctx context.Context, text string, n int) (pgwire.BackendStatement, error) {
+	step, err := s.Prepare(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	if step.NumParams() != n || step.ReturnsRows() {
+		_ = step.Close()
+		return nil, sqlStateError{"0A000", "EXECUTE requires a mutation without RETURNING"}
+	}
+	return step, nil
 }

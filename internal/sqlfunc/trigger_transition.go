@@ -2,11 +2,43 @@ package sqlfunc
 
 import "strings"
 
-// Only projections preserve cardinality and can be evaluated directly on the
-// transition stream. Reject joins, filters and expressions at definition time.
+// TransitionJoin describes a one-to-one pairing. Binding requires the
+// equality column to be the entire primary key of the source table.
+type TransitionJoin struct {
+	Right, Key   string
+	rightColumns []bool
+}
+
+func (p *triggerParser) transitionField() (qualifier, name string) {
+	name = p.identifier()
+	if p.err == nil && p.tok.kind == tokDot {
+		p.advance()
+		qualifier, name = name, p.identifier()
+	}
+	return qualifier, name
+}
+
+func (p *triggerParser) transitionRelation() (name, alias string) {
+	name = p.identifier()
+	alias = name
+	if p.tok.isKeyword("AS") {
+		p.advance()
+		alias = p.identifier()
+	} else if p.tok.kind == tokIdent && !p.tok.isKeyword("INNER") && !p.tok.isKeyword("JOIN") && !p.tok.isKeyword("ON") && !p.tok.isKeyword("USING") {
+		alias = p.identifier()
+	}
+	return name, alias
+}
+
 func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 	p.advance()
-	var qualifier string
+	if p.tok.isKeyword("COUNT") || p.tok.isKeyword("MIN") || p.tok.isKeyword("MAX") || p.tok.isKeyword("SUM") || p.tok.isKeyword("AVG") {
+		if next, err := p.lexer.peek(); err == nil && next.kind == tokLParen {
+			p.transitionAggregate(tr, n)
+			return
+		}
+	}
+	qualifiers := make([]string, 0, n)
 	for i := 0; i < n && p.err == nil; i++ {
 		if i > 0 {
 			if p.tok.kind != tokComma {
@@ -15,30 +47,119 @@ func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 			}
 			p.advance()
 		}
-		name := p.identifier()
-		if p.tok.kind == tokDot {
-			if qualifier != "" && qualifier != name {
-				p.err = p.expected("one transition relation")
-				return
-			}
-			qualifier = name
-			p.advance()
-			name = p.identifier()
-		}
+		q, name := p.transitionField()
+		qualifiers = append(qualifiers, q)
 		p.columns = append(p.columns, name)
 	}
 	p.require("FROM")
-	tr.Transition = p.identifier()
-	if p.err == nil && qualifier != "" && qualifier != tr.Transition {
-		p.err = p.expected("matching transition qualifier")
+	var left string
+	tr.Transition, left = p.transitionRelation()
+	if p.err != nil {
+		return
+	}
+	if p.tok.isKeyword("JOIN") || p.tok.isKeyword("INNER") {
+		if p.tok.isKeyword("INNER") {
+			p.advance()
+		}
+		p.require("JOIN")
+		rightTable, right := p.transitionRelation()
+		if p.err != nil {
+			return
+		}
+		if right == left || tr.Transition == rightTable {
+			p.err = p.expected("distinct transition tables")
+			return
+		}
+		join := &TransitionJoin{Right: rightTable, rightColumns: make([]bool, n)}
+		tr.Join = join
+		var using bool
+		if p.tok.isKeyword("USING") {
+			using = true
+			p.advance()
+			if p.tok.kind != tokLParen {
+				p.err = p.expected("(")
+				return
+			}
+			p.advance()
+			join.Key = p.identifier()
+			if p.tok.kind != tokRParen {
+				p.err = p.expected(")")
+				return
+			}
+			p.advance()
+		} else {
+			p.require("ON")
+			l, k := p.transitionField()
+			if p.tok.kind != tokEq {
+				p.err = p.expected("equality of transition keys")
+				return
+			}
+			p.advance()
+			r, k2 := p.transitionField()
+			if k != k2 || !(l == left && r == right || r == left && l == right) {
+				p.err = p.expected("matching key columns from both transition tables")
+				return
+			}
+			join.Key = k
+		}
+		for i, q := range qualifiers {
+			if q == right {
+				join.rightColumns[i] = true
+			} else if q != left && !(q == "" && using && p.columns[i] == join.Key) {
+				p.err = p.expected("qualified transition column")
+				return
+			}
+		}
+	} else {
+		for _, q := range qualifiers {
+			if q != "" && q != left {
+				p.err = p.expected("matching transition qualifier")
+				return
+			}
+		}
 	}
 	p.semi()
 	tr.InsertSQL = p.sql.String()
 }
 
-// BindTransition lowers a projection to the ordinary immutable image program.
-// All user identifiers go through the same quoting rules as static inserts.
+func quoteTransition(b *strings.Builder, col string) {
+	b.WriteByte('"')
+	b.WriteString(strings.ReplaceAll(col, "\"", "\"\""))
+	b.WriteByte('"')
+}
+
+// Preserve the join key in the immutable binding and map aliases to
+// canonical names. The driver validates the key again at schema recovery.
 func (t *Trigger) BindTransition(old bool) string {
+	if len(t.Aggregates) > 0 {
+		return t.bindAggregate(old)
+	}
+	if t.Join == nil {
+		return t.TransitionValues(old)
+	}
+	var b strings.Builder
+	b.WriteString("BEGIN ")
+	b.WriteString(t.InsertSQL)
+	b.WriteString(" SELECT ")
+	for i, col := range t.Columns {
+		if i != 0 {
+			b.WriteByte(',')
+		}
+		if old != t.Join.rightColumns[i] {
+			b.WriteString("old.")
+		} else {
+			b.WriteString("new.")
+		}
+		quoteTransition(&b, col)
+	}
+	b.WriteString(" FROM old JOIN new USING (")
+	quoteTransition(&b, t.Join.Key)
+	b.WriteString("); RETURN NULL; END;")
+	return b.String()
+}
+
+// TransitionValues lowers a projection to the ordinary immutable image program.
+func (t *Trigger) TransitionValues(old bool) string {
 	var b strings.Builder
 	b.WriteString("BEGIN ")
 	b.WriteString(t.InsertSQL)
@@ -47,14 +168,12 @@ func (t *Trigger) BindTransition(old bool) string {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		if old {
+		if old != (t.Join != nil && t.Join.rightColumns[i]) {
 			b.WriteString("OLD.")
 		} else {
 			b.WriteString("NEW.")
 		}
-		b.WriteByte('"')
-		b.WriteString(strings.ReplaceAll(col, "\"", "\"\""))
-		b.WriteByte('"')
+		quoteTransition(&b, col)
 	}
 	b.WriteString("); RETURN NULL; END;")
 	return b.String()

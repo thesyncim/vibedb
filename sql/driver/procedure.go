@@ -125,6 +125,10 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 }
 
 func (p *Procedure) addMutation(src string, order []int) error {
+	if src == "" && len(order) > 0 {
+		p.sql = append(p.sql, procedureStep{src, order})
+		return nil
+	}
 	st, err := ast.ParseStatement(src)
 	if err != nil {
 		return err
@@ -245,6 +249,8 @@ func missingProcedure(name string) error {
 }
 
 type procedureCall struct {
+	conn       *conn
+	dynamic    *DynamicProcedure[*stmt]
 	catalog    *procedureCatalog
 	generation uint64
 	def        *Procedure
@@ -253,7 +259,13 @@ type procedureCall struct {
 }
 
 func (call *procedureCall) close() {
+	if call.dynamic != nil {
+		_ = call.dynamic.Close()
+	}
 	for _, step := range call.steps {
+		if step == nil {
+			continue
+		}
 		_ = step.Close()
 	}
 }
@@ -284,8 +296,12 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 		old.generation = generation
 		return nil
 	}
-	plan := &procedureCall{def: def, catalog: r, generation: generation}
+	plan := &procedureCall{conn: s.conn, def: def, catalog: r, generation: generation}
 	for _, q := range def.sql {
+		if q.sql == "" {
+			plan.steps = append(plan.steps, nil)
+			continue
+		}
 		step, err := s.conn.prepareContext(ctx, q.sql)
 		if err != nil {
 			plan.close()
@@ -497,6 +513,17 @@ func (call *procedureCall) execStep(ctx context.Context, index int, values *[8]a
 }
 
 func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals []sqlfunc.Value) error {
+	if call.steps[index] == nil {
+		if call.dynamic == nil {
+			call.dynamic = new(DynamicProcedure[*stmt])
+		}
+		d := call.dynamic
+		if err := d.Bind(ctx, call.def, index, locals, call.conn.prepareDynamic); err != nil {
+			return err
+		}
+		_, err := d.Step.exec(ctx, d.Args)
+		return d.Finish(err, true)
+	}
 	bound, err := call.def.BindLocals(index, locals, call.bound)
 	if err != nil {
 		return err
@@ -622,13 +649,17 @@ func (p *Procedure) RunBlock(ctx context.Context, values *[8]any, executor sqlfu
 	}
 	sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
 	defer sqlFuncScratchPool.Put(sc)
+	defer sc.eval.ReleaseFrame()
 	return p.block.EvalProcedure(ctx, inputs[:len(p.spec.Params)], sc.eval, executor)
 }
 
 // BindLocals binds the current VM frame. Materialize text because the VM
 // reuses its scratch arena after the call and a transaction may retain data.
 func (p *Procedure) BindLocals(index int, locals []sqlfunc.Value, bound []any) ([]any, error) {
-	order := p.sql[index].order
+	return bindProcedureSlots(p.sql[index].order, locals, bound)
+}
+
+func bindProcedureSlots(order []int, locals []sqlfunc.Value, bound []any) ([]any, error) {
 	bound = bound[:len(order)]
 	for i, slot := range order {
 		v := locals[slot-1]

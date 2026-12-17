@@ -111,7 +111,7 @@ type txTable struct {
 type tx struct {
 	mutationCtx       cooperativeContext
 	native            bool
-	markSpare         *txMarkScratch
+	markSpare         [2]*txMarkScratch
 	borrowedSnapshots bool
 	conn              *conn
 	// shellsKept reports that this transaction's table shells were already
@@ -261,7 +261,7 @@ func (transaction *tx) materializeTable(
 	if layout.limitsErr != nil {
 		return layout.limitsErr
 	}
-	state := transaction.conn.borrowTable()
+	state := transaction.conn.borrowTable(name)
 	if state == nil {
 		state = &txTable{}
 	}
@@ -573,7 +573,7 @@ func (t *tx) refreshStatementCut(
 			if layout.limitsErr != nil {
 				return layout.limitsErr
 			}
-			state = t.conn.borrowTable()
+			state = t.conn.borrowTable(name)
 			if state == nil {
 				state = new(txTable)
 			}
@@ -1406,6 +1406,9 @@ func (t *tx) execMutationCore(
 			}
 			switch {
 			case tr.Transition:
+				if aggregateProgram(actionMeta, i) != nil {
+					afterStatement = true
+				}
 				after = true
 				beforeStatement = true
 			case tr.Statement && tr.After:
@@ -3299,9 +3302,11 @@ func (t *tx) finish() {
 	// and table graph so retaining the driver.Tx value cannot pin the database,
 	// staged documents, validation tapes, or overlay high-water storage.
 	if t.native && t.isolation == IsolationReadCommitted && t.ddl == nil && len(t.tables) <= maxConnTableSpare && cap(t.refreshStates) <= 16 && cap(t.savepoints) <= 8 {
-		if t.markSpare != nil {
-			clear(t.markSpare.tables)
-			clear(t.markSpare.marks[:])
+		for _, spare := range t.markSpare {
+			if spare != nil {
+				clear(spare.tables)
+				clear(spare.marks[:])
+			}
 		}
 		clear(t.tables)
 		clear(t.savepoints)
@@ -3325,12 +3330,28 @@ const maxConnTableSpare = 8
 
 // borrowTable pops a reusable table shell, or nil when the connection
 // holds no spare.
-func (c *conn) borrowTable() *txTable {
+func (c *conn) borrowTable(name string) *txTable {
 	if c == nil || len(c.tableSpare) == 0 {
 		return nil
 	}
-	spare := c.tableSpare[len(c.tableSpare)-1]
-	c.tableSpare = c.tableSpare[:len(c.tableSpare)-1]
+	// Prefer the matching shell so that an empty table does not repeatedly
+	// discard a sibling table's reusable snapshot buffers. At most eight
+	// shells are retained and a single-table call needs no name comparison.
+	last := len(c.tableSpare) - 1
+	pos := last
+	for i := last; i > 0; i-- {
+		if c.tableSpare[i].name == name {
+			pos = i
+			break
+		}
+		if i == 1 && c.tableSpare[0].name == name {
+			pos = 0
+		}
+	}
+	spare := c.tableSpare[pos]
+	c.tableSpare[pos] = c.tableSpare[last]
+	c.tableSpare[last] = nil
+	c.tableSpare = c.tableSpare[:last]
 	return spare
 }
 

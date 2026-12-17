@@ -804,7 +804,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 	useStandaloneWrite := s.backend.DistributedTxn == nil ||
 		(s.backend.Write != nil && snap.tableHasGlobalIndex(p.plan.merge.TargetTable))
 	if !useStandaloneWrite {
-		dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
+		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 		if err != nil {
 			return mergeExecStats{}, s.statementError(err)
 		}
@@ -814,6 +814,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 			return mergeExecStats{}, s.statementError(err)
 		}
 		if _, err := dtx.Commit(ctx); err != nil {
+			_ = dtx.Rollback(context.WithoutCancel(ctx))
 			return mergeExecStats{}, s.statementError(err)
 		}
 		return res, nil

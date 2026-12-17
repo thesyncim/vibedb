@@ -139,9 +139,11 @@ rolls back the call. A [row trigger](docs/reference/sql.md#row-validation-trigge
 can compare `OLD` and `NEW`, rewrite fields before storage or archive
 a deleted row. Foreign-key cascades fire child triggers. Use
 `FOR EACH STATEMENT` for one action even when a write matches no rows.
-[Transition tables](docs/reference/sql.md#transition-tables) can archive
-a batch of old or new rows. Audit inserts can fire further triggers. All writes from
-the statement commit or roll back together across RF3 groups.
+[Transition tables](docs/reference/sql.md#transition-tables) can join old
+and new rows on their primary key or summarize a batch. Trigger functions
+can handle audit errors in a protected block. Procedures support
+[dynamic writes](docs/reference/sql.md#dynamic-sql-in-procedures) with bound parameters.
+RF3 commits the statement and its trigger effects atomically across groups.
 
 ## Add and change graph edges
 

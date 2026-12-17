@@ -236,7 +236,9 @@ type postgresSavepoint struct {
 const maxPostgresSavepoints = 64
 
 type postgresSession struct {
-	autocommitTx *DistributedTxWorkspace
+	// An explicit transaction may overlap internal reads or DDL replay.
+	// Allocate each workspace only when the connection first needs it.
+	explicitTx, autocommitTx *DistributedTxWorkspace
 	// Native clients enforce one open cursor, so a scalar execution can
 	// borrow this session's buffers. Wire portals retain separate lifetimes.
 	exclusive           bool
@@ -512,12 +514,25 @@ func (s *postgresSession) Cancel() {
 		s.cancel()
 	}
 }
+
+// A statement borrows this workspace through its synchronous commit or
+// rollback. Materialized query cursors have their own execution buffers.
+func (s *postgresSession) beginStandaloneTx(ctx context.Context, opts driver.TxOptions) (*DistributedTxSession, error) {
+	if s.autocommitTx == nil {
+		s.autocommitTx = new(DistributedTxWorkspace)
+	}
+	return s.backend.Executor.BeginDistributedTxInto(ctx, s.backend.DistributedTxn, opts, s.autocommitTx)
+}
+
 func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) error {
 	if s.state != driver.SessionIdle {
 		return fmt.Errorf("%w: gateway transaction already active", driver.ErrTransactionActive)
 	}
 	if s.backend != nil && s.backend.DistributedTxn != nil {
-		dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, options)
+		if s.explicitTx == nil {
+			s.explicitTx = new(DistributedTxWorkspace)
+		}
+		dtx, err := s.backend.Executor.BeginDistributedTxInto(ctx, s.backend.DistributedTxn, options, s.explicitTx)
 		if err != nil {
 			return err
 		}
@@ -678,8 +693,12 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 		s.txWrites = nil
 		s.savepoints = nil
 		s.state = driver.SessionIdle
-		if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
-			ctx = authCtx
+		// Rollback is local unless the transaction must release remote row
+		// locks. The session owns this transaction until rollback completes.
+		if dtx.txn.HasRowLocks() {
+			if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
+				ctx = authCtx
+			}
 		}
 		s.rollbackTempTx(ctx)
 		return dtx.Rollback(ctx)
@@ -1617,7 +1636,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		ephemeral := false
 		if dtx == nil {
 			var beginErr error
-			dtx, beginErr = s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: !isLocking})
+			dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: !isLocking})
 			if beginErr != nil {
 				return beginErr
 			}

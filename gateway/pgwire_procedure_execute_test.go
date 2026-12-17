@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestDistributedProcedureExecute(t *testing.T) {
@@ -26,5 +27,55 @@ func TestDistributedProcedureExecute(t *testing.T) {
 	procedureTestExec(t, caller, fmt.Sprintf("CALL post_using('%s','%s')", h.leftKey, h.rightKey), "CALL", 'I')
 	if got := wireRows(t, owner.query(t, query)); len(got) != 2 {
 		t.Fatalf("commit: %v", got)
+	}
+}
+
+func TestDistributedProcedureDynamic(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	var store procedureTestStore
+	owner := procedureTestClient(t, h, &store)
+	caller := procedureTestClient(t, h, &store)
+	procedureTestExec(t, owner, `CREATE PROCEDURE execute_using(a TEXT,b TEXT,cmd TEXT) LANGUAGE plpgsql AS $$
+ BEGIN
+ EXECUTE cmd USING a,1;
+ EXECUTE cmd || ';' USING b,2;
+ END; $$`, "CREATE PROCEDURE", 'I')
+	const command = "INSERT INTO messages(id,n) VALUES($1,$2)"
+	failed := caller.query(t, fmt.Sprintf("CALL execute_using('%s','%s','%s')", h.leftKey, h.leftKey, command))
+	if state := wireErrorSQLState(t, failed); state != "23505" {
+		t.Fatalf("expected duplicate key, got %s %q", state, failed['E'])
+	}
+	query := "SELECT id,n FROM messages ORDER BY id"
+	if got := wireRows(t, owner.query(t, query)); len(got) != 0 || h.coord.ActiveTxnCount() != 0 {
+		t.Fatalf("rollback: %v", got)
+	}
+	procedureTestExec(t, caller, fmt.Sprintf("CALL execute_using('%s','%s','%s')", h.leftKey, h.rightKey, command), "CALL", 'I')
+	if got := wireRows(t, owner.query(t, query)); len(got) != 2 {
+		t.Fatalf("commit: %v", got)
+	}
+}
+
+func TestLiveRF3ProcedureDynamic(t *testing.T) {
+	c := newLiveRF3AlterCluster(t, "CREATE TABLE items(id TEXT PRIMARY KEY,qty INTEGER)", "CREATE TABLE orders(id TEXT PRIMARY KEY,qty INTEGER)")
+	sess := openSQLDiagnosticWireSession(t, c.server)
+	q := func(text string) map[byte][][]byte {
+		t.Helper()
+		return wireQueryWithTimeout(t, sess, text, 30*time.Second)
+	}
+	ok := func(text string) { t.Helper(); wireRequireOK(t, q(text), 'I') }
+	ok(`CREATE PROCEDURE post_item(cmd TEXT) LANGUAGE plpgsql AS $$
+ BEGIN
+ EXECUTE cmd USING 'a', 1;
+ END; $$`)
+	ok("CREATE ROLE item_writer")
+	ok("GRANT INSERT ON items TO item_writer")
+	ok("SET ROLE item_writer")
+	ok("CALL post_item('INSERT INTO items(id,qty) VALUES($1,$2)')")
+	if fields := sqlDiagnosticErrorFields(t, q("CALL post_item('INSERT INTO orders(id,qty) VALUES($1,$2)')")); fields['C'] != "42501" {
+		t.Fatalf("expected permission denied, got %v", fields)
+	}
+	ok("RESET ROLE")
+	if rows := wireRows(t, q("SELECT id FROM orders")); len(rows) != 0 {
+		t.Fatalf("unprivileged write committed: %v", rows)
 	}
 }

@@ -74,11 +74,13 @@ func checkTriggerShape(s *stmt) error {
 // Cache the compiled insert on the owning prepared statement. Do not retain
 // row values or cancellation contexts between calls.
 type localTriggerPlan struct {
-	steps    map[string]*stmt
-	ctx      context.Context
-	owner    *stmt
-	callback triggerEmitter
-	marks    []memoryTriggerTable
+	aggregates *TransitionAggregates
+	steps      map[string]*stmt
+	ctx        context.Context
+	owner      *stmt
+	callback   triggerEmitter
+	marks      []memoryTriggerTable
+	exception  *triggerExceptionMarks
 }
 
 func (p *localTriggerPlan) emit(_ *ast.Statement, text string, args []any) error {
@@ -121,9 +123,15 @@ func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old [
 		return errTriggerCycle
 	}
 	p := s.localTriggers()
+	if p.aggregates != nil {
+		if err := p.aggregates.observe(meta, event, doc, old); err != nil {
+			p.aggregates.Reset()
+			return err
+		}
+	}
 	p.ctx = ctx
 	s.conn.triggerDepth++
-	err := fireAfterImages(meta, doc, old, event, p.callback)
+	err := fireAfterImages(meta, doc, old, event, p.callback, p)
 	s.conn.triggerDepth--
 	p.ctx = nil
 	return err
@@ -139,9 +147,22 @@ func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, e
 		return errTriggerCycle
 	}
 	p := s.localTriggers()
+	if !after {
+		if hasTransitionAggregates(meta, event) {
+			if p.aggregates == nil {
+				p.aggregates = new(TransitionAggregates)
+			} else {
+				p.aggregates.Reset()
+			}
+		} else {
+			p.aggregates = nil
+		}
+	} else if p.aggregates != nil {
+		defer p.aggregates.Reset()
+	}
 	p.ctx = ctx
 	s.conn.triggerDepth++
-	err := fireStatementTriggers(meta, event, after, p.callback)
+	err := fireStatementTriggers(meta, event, after, p.callback, p.aggregates, p)
 	s.conn.triggerDepth--
 	p.ctx = nil
 	return err
@@ -239,16 +260,20 @@ func (s *stmt) beginMemoryTrigger(parent *tempTable) (memoryTriggerMark, error) 
 	return m, nil
 }
 
+func (c *conn) finishTriggerTables(tables []memoryTriggerTable, failed bool) {
+	if failed {
+		for _, m := range tables {
+			m.table.rows.rewind(m.rows)
+			c.temps.tables[m.table.name] = m.table
+		}
+		c.temps.readSnapshot = store.DatabaseSnapshot{}
+	}
+	clear(tables)
+}
+
 func (c *conn) finishMemoryTrigger(mark memoryTriggerMark, err error) error {
 	if len(mark.tables) > 0 {
-		if err != nil {
-			for _, m := range mark.tables {
-				m.table.rows.rewind(m.rows)
-				c.temps.tables[m.table.name] = m.table
-			}
-			c.temps.readSnapshot = store.DatabaseSnapshot{}
-		}
-		clear(mark.tables)
+		c.finishTriggerTables(mark.tables, err != nil)
 		return err
 	}
 	tx := mark.tx

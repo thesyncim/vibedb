@@ -20,6 +20,15 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 	}
 	if fn.Transition != "" {
 		old := fn.Transition == s.OldTable
+		if join := fn.Join; join != nil {
+			other := s.OldTable
+			if old {
+				other = s.NewTable
+			}
+			if s.Events != ast.TriggerUpdate || join.Right != other || !transitionPrimaryKey(join.Key, pk, keys) {
+				return TriggerInfo{}, &wasmFuncError{"0A000", "transition join requires OLD and NEW joined on the complete single-column primary key"}
+			}
+		}
 		if (!old && fn.Transition != s.NewTable) || !s.Statement || !s.After || !fn.ReturnNull || !transitionEvent(uint8(s.Events), old) {
 			return TriggerInfo{}, &wasmFuncError{"0A000", "transition projection requires a matching AFTER statement binding and RETURN NULL"}
 		}
@@ -126,6 +135,7 @@ type triggerSlot struct {
 }
 
 type triggerProgram struct {
+	pair     *transitionPair
 	variants *[3]*compiledCheckConstraint
 	inserts  []*ast.Statement
 	block    *compiledTriggerBlock
@@ -143,8 +153,20 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 		check.runner.compileErr = err
 		return
 	}
-	a := &triggerProgram{fn: fn}
+	var pair *transitionPair
+	if fn.Join != nil {
+		pair, fn, err = compileTransitionPair(fn, t)
+		if err != nil {
+			check.runner.compileErr = err
+			return
+		}
+	}
+	a := &triggerProgram{fn: fn, pair: pair}
 	check.action = a
+	if len(fn.Aggregates) != 0 {
+		compileAggregate(check, a)
+		return
+	}
 	if fn.InsertTable != "" && fn.VM == nil {
 		// Specialize only programs that use TG_OP. A normal trigger keeps a
 		// single compiled plan, regardless of the number of registered events.
@@ -273,7 +295,7 @@ func triggerForEvent(c *compiledCheckConstraint, event ast.TriggerEvent) *compil
 	return c
 }
 
-func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, old []byte, maxBytes int, emit triggerEmitter) ([]byte, error) {
+func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, old []byte, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
 	if c == nil {
 		return nil, errTriggerShape
 	}
@@ -310,7 +332,7 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 	}
 	fn := c.action.fn
 	if fn.VM != nil {
-		return runTriggerVM(c.action, r.trigger, cur, dst, doc, maxBytes, emit)
+		return runTriggerVM(c.action, r.trigger, cur, dst, doc, maxBytes, emit, tx...)
 	}
 	if fn.RewriteColumn != "" {
 		cell := cur.Cell(0)
@@ -365,18 +387,24 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 	}
 	return doc, emit(c.action.insert, fn.InsertSQL, args)
 }
-func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, after bool, maxBytes int, emit triggerEmitter) ([]byte, error) {
+func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, after bool, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
 	if !hasTriggerActions(m) {
 		return doc, nil
 	}
 
 	cc := m.compiledConstraintsFor()
 	for i, t := range m.Triggers {
-		if t.Statement && !t.Transition || t.After != after || !t.matchesEvent(event) {
+		if t.Statement && (!t.Transition || aggregateProgram(m, i) != nil) || t.After != after || !t.matchesEvent(event) {
 			continue
 		}
 		var err error
-		doc, err = runRowTrigger(dst, triggerForEvent(&cc.checks[i], event), t, doc, old, maxBytes, emit)
+		check := triggerForEvent(&cc.checks[i], event)
+		if check != nil && check.action != nil && check.action.pair != nil {
+			if err := check.action.pair.check(m, old, doc); err != nil {
+				return nil, err
+			}
+		}
+		doc, err = runRowTrigger(dst, check, t, doc, old, maxBytes, emit, tx...)
 		if err != nil {
 			return nil, err
 		}
@@ -431,8 +459,8 @@ func (c *ClusterTableConstraints) AfterRow(doc []byte, event ast.TriggerEvent, e
 func rewriteTriggerImagesInto(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
 	return rowTriggers(dst, m, doc, old, event, false, maxBytes, nil)
 }
-func fireAfterImages(m *tableMeta, doc, old []byte, event ast.TriggerEvent, emit triggerEmitter) error {
-	_, err := rowTriggers(nil, m, doc, old, event, true, 0, emit)
+func fireAfterImages(m *tableMeta, doc, old []byte, event ast.TriggerEvent, emit triggerEmitter, tx ...TriggerTransaction) error {
+	_, err := rowTriggers(nil, m, doc, old, event, true, 0, emit, tx...)
 	return err
 }
 func (c *ClusterTableConstraints) BeforeImages(doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
@@ -441,11 +469,11 @@ func (c *ClusterTableConstraints) BeforeImages(doc, old []byte, event ast.Trigge
 	}
 	return rewriteTriggerImagesInto(nil, c.meta, doc, old, event, maxBytes)
 }
-func (c *ClusterTableConstraints) AfterImages(doc, old []byte, event ast.TriggerEvent, emit triggerEmitter) error {
+func (c *ClusterTableConstraints) AfterImages(doc, old []byte, event ast.TriggerEvent, emit triggerEmitter, tx ...TriggerTransaction) error {
 	if c == nil {
 		return nil
 	}
-	return fireAfterImages(c.meta, doc, old, event, emit)
+	return fireAfterImages(c.meta, doc, old, event, emit, tx...)
 }
 
 var missingTriggerImage = []byte("{}")

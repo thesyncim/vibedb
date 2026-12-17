@@ -799,7 +799,7 @@ func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName
 		ephemeral := false
 		if dtx == nil {
 			var beginErr error
-			dtx, beginErr = s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: true})
+			dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
 			if beginErr != nil {
 				return nil, beginErr
 			}

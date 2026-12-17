@@ -1014,13 +1014,10 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				return err
 			}
 			if actions {
-				for _, doc := range childDeletedDocs {
-					if err := s.afterTriggerImages(ctx, snap, childConstraints, nil, doc, sqlast.TriggerDelete); err != nil {
-						return err
-					}
+				if err := s.afterCascadeDelete(ctx, snap, childConstraints, childDeletedDocs); err != nil {
+					return err
 				}
-			}
-			if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerDelete, true); err != nil {
+			} else if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerDelete, true); err != nil {
 				return err
 			}
 		case sqlast.ReferentialSetNull:
@@ -1629,12 +1626,20 @@ func (s *DistributedTxSession) finishCascadedUpdates(ctx context.Context, snap *
 			return err
 		}
 	}
+	var aggregate *sqldriver.TransitionAggregates
+	if c.HasTransitionAggregates(sqlast.TriggerUpdate) {
+		aggregate = borrowTransitionAggregates()
+		defer releaseTransitionAggregates(aggregate)
+	}
 	if actions {
 		for _, u := range rows {
-			if err := s.afterTriggerImages(ctx, snap, c, u.newDoc, u.row.doc, sqlast.TriggerUpdate); err != nil {
+			if err := s.observeAfterTriggerImages(ctx, snap, c, u.newDoc, u.row.doc, sqlast.TriggerUpdate, aggregate); err != nil {
 				return err
 			}
 		}
 	}
-	return s.fireStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true)
+	if !c.HasStatementTriggers(sqlast.TriggerUpdate) {
+		return nil
+	}
+	return s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true, aggregate)
 }

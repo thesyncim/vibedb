@@ -28,7 +28,30 @@ func compileTriggerVM(body string) (*Trigger, error) {
 	last := 0
 	result := ""
 	p.advance()
-	for p.err == nil && p.tok.kind != tokEOF && !p.tok.isKeyword("RETURN") {
+	for p.err == nil && p.tok.kind != tokEOF {
+		if p.tok.isKeyword("RETURN") {
+			// In an outer EXCEPTION block the successful path returns
+			// before the handler clauses. Preserve that early return.
+			look := p
+			look.advance()
+			if !look.tok.isKeyword("NULL") {
+				break
+			}
+			look.advance()
+			if look.tok.kind != tokSemi {
+				break
+			}
+			look.advance()
+			if !look.tok.isKeyword("EXCEPTION") && !look.tok.isKeyword("WHEN") {
+				break
+			}
+			src.WriteString(body[last:p.tok.start])
+			src.WriteString("RETURN; ")
+			last = look.tok.start
+			p = look
+			tr.ReturnNull = true
+			continue
+		}
 		if p.tok.kind == tokParam || p.tok.kind == tokIdent && strings.HasPrefix(strings.ToLower(p.tok.lit), triggerSlotPrefix) {
 			return nil, p.expected("local variable or image field")
 		}
@@ -77,6 +100,8 @@ func compileTriggerVM(body string) (*Trigger, error) {
 	case p.tok.isKeyword("NULL"):
 		tr.ReturnNull = true
 		p.advance()
+	case tr.ReturnNull:
+		return nil, p.expected("consistent RETURN NULL in exception handler")
 	case p.tok.isKeyword("OLD"):
 		tr.ReturnOld = true
 		p.advance()
@@ -121,9 +146,6 @@ func compileTriggerVM(body string) (*Trigger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCompile, err)
 	}
-	if len(code.regions) > 0 && len(tr.VM.Inserts) > 0 {
-		return nil, p.expected("trigger inserts outside exception blocks")
-	}
 	if len(code.userCalls) != 0 {
 		return nil, p.expected("built-in expression")
 	}
@@ -136,12 +158,27 @@ func compileTriggerVM(body string) (*Trigger, error) {
 	return tr, nil
 }
 
-// ReleaseTriggerRows drops borrowed row values before a runner returns
-// to the schema cache. Do not retain a large temporary result.
-func (s *EvalScratch) ReleaseTriggerRows() {
+// ReleaseFrame drops borrowed procedure and trigger values before a runner
+// returns to its pool. Do not retain a large temporary result.
+func (s *EvalScratch) ReleaseFrame() {
 	clear(s.locals[:cap(s.locals)])
 	clear(s.stack[:cap(s.stack)])
 	if cap(s.arena) > 64<<10 {
 		s.arena = nil
+	}
+}
+
+func hasTriggerHandler(body string) bool {
+	l := lexer{src: body}
+	prev := false
+	for {
+		t, err := l.next()
+		if err != nil || t.kind == tokEOF {
+			return false
+		}
+		if prev && t.isKeyword("WHEN") {
+			return true
+		}
+		prev = t.isKeyword("EXCEPTION")
 	}
 }

@@ -1381,6 +1381,30 @@ type InteractiveTxn struct {
 	writeBytes int64
 }
 
+// Completed reports whether no further transaction activity is possible.
+func (t *InteractiveTxn) Completed() bool {
+	switch txnLifecycleState(t.state.Load()) {
+	case txnCommitted, txnAborted, txnExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+// DetachCompleted drops the coordinator reference before an exclusively
+// owned transaction goes into a reuse pool. A canceled Commit may leave the
+// transaction active. Never publish that storage back to another caller.
+// As with BeginInto, the mutex must survive outstanding reaper candidates.
+func (t *InteractiveTxn) DetachCompleted() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.Completed() {
+		return false
+	}
+	t.coord = nil
+	return true
+}
+
 // Expired reports whether the transaction was aborted by the coordinator
 // reaper after exceeding IdleTimeout or MaxLifetime.
 func (t *InteractiveTxn) Expired() bool {

@@ -170,7 +170,7 @@ CALL add_range(8, 10, 'green');
 In `INSERT ... VALUES`, unquoted names can refer to inputs, local variables
 and loop counters. Use positional inputs in row expressions, for example
 `UPDATE items SET label = $3 WHERE id = $1`. Qualify columns whose names
-overlap local variables. Each mutation is prepared once per call plan.
+overlap local variables. Each static mutation is prepared once per call plan.
 
 On an RF3 cluster, gateways share procedure definitions through the
 replicated catalog. Each prepared `CALL` checks for replacement or removal
@@ -226,11 +226,28 @@ END;
 $$;
 ```
 
-In procedures, `EXECUTE` accepts a single literal mutation or a `CASE`
-with literal commands and an `ELSE`. Every possible command is prepared
-in advance. Pass data through `USING` to keep values out of the SQL text.
-Runtime-generated command strings, `EXECUTE ... INTO`, bare rethrow and
-loop jumps out of a protected block remain unsupported.
+### Dynamic SQL in procedures
+
+`EXECUTE` accepts a text variable or an expression that constructs one
+`INSERT`, `UPDATE` or `DELETE`. Use trusted SQL fragments and pass data
+through `USING`. Parameter numbers inside the command refer to the
+`USING` list. Never concatenate untrusted input into a command.
+
+```sql
+CREATE PROCEDURE relabel(k INTEGER, v TEXT) LANGUAGE plpgsql AS $$
+DECLARE command TEXT := 'UPDATE items SET label=$1';
+BEGIN
+  EXECUTE command || ' WHERE id=$2' USING v,k;
+END;
+$$;
+```
+
+Literal commands and `CASE` expressions with literal alternatives can
+be prepared ahead of time. A prepared call caches at most one runtime
+command. Gateways with role checks prepare runtime commands under the
+current caller on each execution. Multi-statement strings, DDL, result
+sets, `EXECUTE ... INTO`, bare rethrow and loop jumps out of protected
+blocks remain unsupported.
 
 Use the public schema and at most eight input arguments. The procedure
 catalog supports one signature per name. Output parameters, transaction
@@ -406,11 +423,48 @@ CREATE TRIGGER payment_history AFTER UPDATE ON payment
 ```
 
 Use `OLD TABLE` for updates or deletes and `NEW TABLE` for inserts or
-updates. Each projection streams column values from one alias. A zero-row
-write emits no rows. A failed insert rolls back the source write.
-The supported shape is one `INSERT` with explicit columns and a simple
-`SELECT` from the transition alias. Joins, aggregates and targets with
-their own `INSERT` statement triggers are unsupported.
+updates. Each function writes to one explicit list of destination
+columns. An insert failure rolls back the source write.
+
+To compare old and new values, join both aliases on the complete
+single-column primary key. The executor can pair the two images as
+each row changes. It rejects a key change that could invalidate the pairing.
+
+```sql
+CREATE TABLE payment_delta (id INTEGER, prior INTEGER, current_amount INTEGER);
+CREATE FUNCTION capture_delta() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO payment_delta(id, prior, current_amount)
+    SELECT o.id, o.amount, n.amount FROM prior_rows o JOIN updated_rows n ON o.id=n.id;
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER payment_delta_log AFTER UPDATE ON payment
+  REFERENCING OLD TABLE AS prior_rows NEW TABLE AS updated_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION capture_delta();
+```
+
+`JOIN ... USING (id)` also works. A projection or join emits no rows
+for an empty input. Its destination cannot have an `INSERT` statement
+trigger. Outer joins, non-key joins and joins with other tables are
+unsupported.
+
+For a batch summary, use an aggregate projection from one transition
+alias. The executor keeps one accumulator per expression. For example,
+the following statement can run in a trigger function bound with
+`REFERENCING NEW TABLE AS updated_rows`.
+
+```sql
+INSERT INTO payment_summary(n, total, smallest, largest)
+  SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM updated_rows;
+```
+
+`COUNT(column)` skips nulls. `SUM`, `MIN`, `MAX` and `AVG` accept numeric
+columns. Integer sums check for 64-bit overflow. Fractional sums use
+compensated floating-point arithmetic and averages use double precision.
+A summary emits one row even for an empty batch, with counts
+of zero and nulls for the other aggregates. Grouping and combining
+a join with aggregates are unsupported.
 
 ### Trigger function loops
 
@@ -431,8 +485,27 @@ END;
 
 This path supports one distinct rewrite target or static audit inserts.
 Keep rewrites and inserts in separate functions. The interpreter limits
-loops to 100,000 iterations. Trigger context constants in loops, dynamic
-SQL and exception handlers around trigger writes remain unsupported.
+loops to 100,000 iterations. Trigger context constants in loops and
+dynamic SQL inside triggers remain unsupported.
+
+### Recovering from a trigger error
+
+A nested `BEGIN ... EXCEPTION` block in a trigger can recover from a
+failed audit write. For example, this body tolerates an existing audit key.
+
+```sql
+BEGIN
+  BEGIN
+    INSERT INTO payment_log(id, amount) VALUES (NEW.id, NEW.amount);
+  EXCEPTION WHEN unique_violation THEN
+    NULL;
+  END;
+  RETURN NULL;
+END;
+```
+
+The handler runs after the protected writes have rolled back. An error
+that escapes the handler aborts the triggering statement.
 
 ## UPDATE, DELETE, and MERGE
 

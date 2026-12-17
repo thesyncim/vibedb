@@ -259,7 +259,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 
 	_, _, exec, coord, server := openLiveRF3BundleGateway(t, tlsAuth, domain, gatewayNode, userAuth, snapshot)
 	var leftIDs, rightIDs []int
-	dtx, err := exec.BeginDistributedTx(context.Background(), coord, sqldriver.TxOptions{ReadOnly: true})
+	dtx, err := exec.BeginDistributedTxInto(context.Background(), coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +527,7 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 		holder, replicatedExec, exec, coord, server := openLiveRF3BundleGateway(t, tlsAuth, domain, gatewayNode, userAuth, preSnap)
 
 		var leftIDs, rightIDs []int
-		dtx, err := exec.BeginDistributedTx(context.Background(), coord, sqldriver.TxOptions{ReadOnly: true})
+		dtx, err := exec.BeginDistributedTxInto(context.Background(), coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 		if err != nil {
 			t.Fatal(err)
 		}

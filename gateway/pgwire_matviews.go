@@ -437,7 +437,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 				len(compiled.Columns()), expectedCols,
 			)
 		}
-		dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: true})
+		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
 		if err != nil {
 			return nil, err
 		}
@@ -601,7 +601,7 @@ func (s *postgresSession) insertMatViewRows(
 				return err
 			}
 		} else {
-			dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
+			dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 			if err != nil {
 				return err
 			}
@@ -610,6 +610,7 @@ func (s *postgresSession) insertMatViewRows(
 				return err
 			}
 			if _, err := dtx.Commit(ctx); err != nil {
+				_ = dtx.Rollback(context.WithoutCancel(ctx))
 				return err
 			}
 		}

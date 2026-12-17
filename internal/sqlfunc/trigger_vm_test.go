@@ -26,3 +26,14 @@ func TestTriggerVMCompiler(t *testing.T) {
 		}
 	}
 }
+
+func TestTriggerVMOuterException(t *testing.T) {
+	tr, err := CompileTrigger(`BEGIN INSERT INTO audit(id) VALUES(NEW.id); RETURN NULL;
+ EXCEPTION WHEN unique_violation THEN INSERT INTO alt(id) VALUES(NEW.id); RETURN NULL; END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tr.ReturnNull || tr.VM == nil || len(tr.VM.Inserts) != 2 {
+		t.Fatalf("compiled %+v", tr)
+	}
+}

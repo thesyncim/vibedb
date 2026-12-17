@@ -660,7 +660,7 @@ func newLiveRF3MultiShardHarness(t *testing.T) *liveRF3MultiShardHarness {
 	h.participants, h.coord, h.server = h.openGatewayStack(t)
 
 	// Discover keys that deterministically route to "left" and "right" shards.
-	dtx, err := exec.BeginDistributedTx(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true})
+	dtx, err := exec.BeginDistributedTxInto(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
 		t.Fatalf("BeginDistributedTx: %v", err)
 	}

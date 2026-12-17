@@ -97,7 +97,7 @@ func newDistributedPGWireTimeoutHarness(
 	t.Cleanup(func() { _ = server.Close() })
 	h.server = server
 
-	dtx, err := executor.BeginDistributedTx(context.Background(), coord, driver.TxOptions{ReadOnly: true})
+	dtx, err := executor.BeginDistributedTxInto(context.Background(), coord, driver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
 		t.Fatalf("BeginDistributedTx: %v", err)
 	}

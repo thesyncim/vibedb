@@ -744,7 +744,7 @@ func newLiveRF3ParityHarness(t *testing.T) *liveRF3ParityHarness {
 
 	// Precompute deterministic integer IDs and email strings hashing to left vs right
 	// so tests can deliberately exercise BOTH 1PC (same shard) and 2PC (cross-shard).
-	dtx, err := h.executor.BeginDistributedTx(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true})
+	dtx, err := h.executor.BeginDistributedTxInto(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
 		t.Fatalf("BeginDistributedTx: %v", err)
 	}

@@ -65,12 +65,12 @@ func (t *tx) savepoint(name string) error {
 		name:       name,
 		rowLockLen: len(t.rowLocks),
 	}
-	if len(t.savepoints) == 0 && len(t.tables) <= 4 && t.ddl == nil {
-		if t.markSpare == nil {
-			t.markSpare = &txMarkScratch{tables: make(map[string]*savepointTableMark)}
+	if depth := len(t.savepoints); depth < len(t.markSpare) && len(t.tables) <= 4 && t.ddl == nil {
+		if t.markSpare[depth] == nil {
+			t.markSpare[depth] = &txMarkScratch{tables: make(map[string]*savepointTableMark)}
 		}
-		frame.scratch = t.markSpare
-		frame.tables = t.markSpare.tables
+		frame.scratch = t.markSpare[depth]
+		frame.tables = frame.scratch.tables
 		clear(frame.tables)
 		clear(frame.scratch.marks[:])
 	} else {
@@ -175,9 +175,6 @@ func (t *tx) rollbackToSavepoint(name string) error {
 	// captured against the restored mark.
 	for tableName, mark := range frame.tables {
 		clear(mark.undo)
-		if mark.undo == nil {
-			mark.undo = make(map[string]*txMutation)
-		}
 		if state := t.tables[tableName]; state != nil {
 			mark.orderLen = len(state.order)
 			mark.stagedBytes = state.stagedBytes
@@ -227,6 +224,9 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) {
 		return
 	}
 	for i := mark.orderLen; i < len(state.order); i++ {
+		if m := state.pending[state.order[i]]; m != nil && cap(m.document) <= 2048 && len(state.reusable) < 32 {
+			state.reusable = append(state.reusable, m)
+		}
 		delete(state.pending, state.order[i])
 		state.order[i] = ""
 	}

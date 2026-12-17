@@ -21,7 +21,7 @@ import (
 func discoverShardKeys(t *testing.T, h *liveRF3MultiShardHarness, targetShard distribution.ShardID, count int) []string {
 	t.Helper()
 	snap := h.holder.Current()
-	dtx, err := h.executor.BeginDistributedTx(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true})
+	dtx, err := h.executor.BeginDistributedTxInto(context.Background(), h.coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
 		t.Fatalf("BeginDistributedTx: %v", err)
 	}

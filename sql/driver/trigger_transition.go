@@ -27,7 +27,7 @@ func validateTransitionTargets(m *tableMeta, event ast.TriggerEvent, lookup func
 		if err != nil {
 			return err
 		}
-		if hasStatementTriggers(target, ast.TriggerInsert) {
+		if len(a.fn.Aggregates) == 0 && hasStatementTriggers(target, ast.TriggerInsert) {
 			return &wasmFuncError{"0A000", "transition projection target has an INSERT statement trigger"}
 		}
 	}
