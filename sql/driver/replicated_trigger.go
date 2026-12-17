@@ -2,6 +2,7 @@ package driver
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"slices"
@@ -70,6 +71,23 @@ func ParseReplicatedTriggerCheck(name, checkSQL string) (TriggerInfo, bool, erro
 	return tr, true, nil
 }
 
+// Only canonical bindings may be restored from durable or replicated
+// metadata. In particular a second relation must be the opposite image
+// of the same UPDATE, never an arbitrary catalog table.
+func validTransitionQuery(fn *sqlfunc.Trigger, t TriggerInfo) bool {
+	old := fn.Transition == "old"
+	if !t.Transition || !t.Statement || !t.After || !fn.ReturnNull ||
+		(!old && fn.Transition != "new") || !transitionEvent(t.Events, old) {
+		return false
+	}
+	if right := fn.Query.Right; right != "" {
+		if t.Events != uint8(ast.TriggerUpdate) || (old && right != "new") || (!old && right != "old") {
+			return false
+		}
+	}
+	return t.Body == fn.BindTransition(old)
+}
+
 func validateTriggerFields(tr TriggerInfo) ([]string, error) {
 	if tr.Name == "" || tr.Function == "" {
 		return nil, ErrReplicatedShardStoreProfile
@@ -89,6 +107,12 @@ func validateTriggerFields(tr TriggerInfo) ([]string, error) {
 		fn, err := sqlfunc.CompileTrigger(tr.Body)
 		if err != nil || fn.Body == "" || tr.Predicate != fn.Predicate || tr.Message != fn.Message {
 			return nil, ErrReplicatedShardStoreProfile
+		}
+		if fn.Query != nil {
+			if !validTransitionQuery(fn, tr) {
+				return nil, ErrReplicatedShardStoreProfile
+			}
+			return fn.Columns, nil
 		}
 		if fn.Join != nil {
 			if _, _, err := compileTransitionPair(fn, tr); err != nil {
@@ -237,14 +261,22 @@ func replicatedTableDigest(m *tableMeta) [sha256.Size]byte {
 	}
 	h := relationDigestPool.Get().(*relationDigestScratch)
 	h.writeName("vibedb/sql/trigger-schema/v1")
-	_, _ = h.Write(base[:])
+	// Do not pass a stack array to hash.Hash.Write. That would move
+	// base to the heap even on the no-trigger read path.
+	copy(h.fields[:], base[:])
+	_, _ = h.Write(h.fields[:sha256.Size])
 	for _, tr := range m.Triggers {
 		h.writeName(tr.Name)
 		h.writeName(tr.Function)
 		h.writeName(tr.Predicate)
 		h.writeName(tr.Message)
 		if tr.special() {
-			h.writeName(tr.options())
+			// Same length-prefixed option bytes as tr.options(), without
+			// allocating a concatenated copy of the trigger body.
+			binary.LittleEndian.PutUint64(h.fields[:8], uint64(len(tr.Body))+1)
+			h.fields[8] = tr.optionFlag()
+			_, _ = h.Write(h.fields[:9])
+			h.writeText(tr.Body)
 		}
 	}
 	return h.finish()

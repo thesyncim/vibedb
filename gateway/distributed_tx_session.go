@@ -597,7 +597,7 @@ func (s *DistributedTxSession) ExecSQLWithReturning(ctx context.Context, text st
 	if err := parser.ParseStatement(&parsed, text); err != nil {
 		return driver.Result{}, nil, err
 	}
-	return s.execParsedWithReturning(ctx, &parsed, text, args)
+	return s.execParsedWithReturning(ctx, &parsed, text, args, nil)
 }
 
 // ExecParsed executes a parsed INSERT, UPDATE, or DELETE statement inside the
@@ -608,8 +608,15 @@ func (s *DistributedTxSession) ExecParsed(
 	text string,
 	args []any,
 ) (driver.Result, error) {
-	res, _, err := s.execParsedWithReturning(ctx, parsed, text, args)
+	res, _, err := s.execParsedWithReturning(ctx, parsed, text, args, nil)
 	return res, err
+}
+
+// returningImage belongs to a single result cursor. Public transaction
+// methods pass nil so returned documents remain owned by the caller.
+type returningImage struct {
+	buf []byte
+	row [1][]byte
 }
 
 func (s *DistributedTxSession) execParsedWithReturning(
@@ -617,6 +624,7 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	parsed *sqlast.Statement,
 	text string,
 	args []any,
+	image *returningImage,
 ) (driver.Result, [][]byte, error) {
 	if s == nil || s.txn == nil {
 		return driver.Result{}, nil, driver.ErrNoTransaction
@@ -644,7 +652,7 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	)
 	switch parsed.Kind {
 	case sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete:
-		res, returningDocs, execErr = s.execTriggeredDML(ctx, snap, parsed, text, args)
+		res, returningDocs, execErr = s.execTriggeredDMLInto(ctx, snap, parsed, text, args, image)
 	case sqlast.KindMerge:
 		res, returningDocs, execErr = s.execMergeSQL(ctx, snap, parsed, text, args)
 	default:
@@ -802,10 +810,14 @@ func distributedRowHasRawJSON(row *sqlast.InsertRow, args []any) bool {
 	return false
 }
 
+func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement, text string, args []any) (driver.Result, [][]byte, error) {
+	return s.execTriggeredDMLInto(ctx, snap, parsed, text, args, nil)
+}
+
 // A statement can affect zero rows. Run these hooks outside the row loops
 // and below the outer savepoint so a failed nested write rolls back its caller.
 // ON CONFLICT DO UPDATE runs both statement events even without a conflict.
-func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement, text string, args []any) (driver.Result, [][]byte, error) {
+func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement, text string, args []any, image *returningImage) (driver.Result, [][]byte, error) {
 	var event sqlast.TriggerEvent
 	switch parsed.Kind {
 	case sqlast.KindInsert:
@@ -852,7 +864,7 @@ func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snaps
 	var err error
 	switch event {
 	case sqlast.TriggerInsert:
-		res, docs, err = s.execInsertRows(ctx, snap, parsed, text, args, c, aggregate, onConflict)
+		res, docs, err = s.execInsertRows(ctx, snap, parsed, text, args, c, aggregate, onConflict, image)
 	case sqlast.TriggerUpdate:
 		res, docs, err = s.execUpdateRows(ctx, snap, parsed, text, args, c, aggregate)
 	case sqlast.TriggerDelete:
@@ -915,6 +927,7 @@ func (s *DistributedTxSession) execInsertRows(
 	args []any,
 	constraints *driver.ClusterTableConstraints,
 	aggregate, onConflict *driver.TransitionAggregates,
+	image *returningImage,
 ) (driver.Result, [][]byte, error) {
 	insert := parsed.Insert
 	if insert == nil {
@@ -989,7 +1002,10 @@ func (s *DistributedTxSession) execInsertRows(
 				doc = docArena[start:len(docArena):len(docArena)]
 			} else {
 				// RETURNING exposes the image after the key scratch is recycled.
-				if scratch != nil && !parsed.ReturnsRows() {
+				if image != nil && parsed.ReturnsRows() {
+					doc, rowErr = encoder.EncodeInto(image.buf[:0], &insert.Rows[i], args, maxDocBytes)
+					image.buf = doc[:0]
+				} else if scratch != nil && !parsed.ReturnsRows() {
 					doc, rowErr = encoder.EncodeInto(scratch.doc[:0], &insert.Rows[i], args, maxDocBytes)
 					scratch.doc = doc[:0]
 				} else {
@@ -1154,6 +1170,10 @@ func (s *DistributedTxSession) execInsertRows(
 
 	if len(globalIndexes) > 0 {
 		gidxWS = new(GlobalIndexWorkspace)
+	}
+
+	if image != nil && wantReturning && len(preparedRows) == 1 {
+		returningDocs = image.row[:0]
 	}
 
 	// Queue only successful writes, in row order. Both input arrays are
@@ -2306,12 +2326,21 @@ func extractExactPKTupleFromExpr(expr *sqlast.Expr, pkCols []string, args []any)
 	return scalars, orderedKey, "\x00" + string(orderedKey), true
 }
 
+func matchesDistributedPKPath(path *sqlast.PathExpr, col string) bool {
+	if path == nil {
+		return false
+	}
+	var scratch [96]byte
+	spec := path.AppendSpec(scratch[:0])
+	return string(spec) == col || len(spec) > 0 && spec[0] == '/' && string(spec[1:]) == col
+}
+
 func extractExactPKFromExpr(expr *sqlast.Expr, pkCol string, args []any) (distribution.Scalar, string, bool) {
 	if expr == nil || pkCol == "" {
 		return distribution.Scalar{}, "", false
 	}
 	if path, value, ok := sqlast.NullSafeEqualityPathOperand(expr); ok {
-		if path == nil || (path.Spec() != pkCol && path.Spec() != "/"+pkCol) {
+		if !matchesDistributedPKPath(path, pkCol) {
 			return distribution.Scalar{}, "", false
 		}
 		return operandToDistributedScalar(value, args)
@@ -2328,7 +2357,7 @@ func extractExactPKFromExpr(expr *sqlast.Expr, pkCol string, args []any) (distri
 		if expr.Op != sqlast.OpEq || expr.Negated || expr.Path == nil || expr.RightPath != nil {
 			return distribution.Scalar{}, "", false
 		}
-		if expr.Path.Spec() != pkCol && expr.Path.Spec() != "/"+pkCol {
+		if !matchesDistributedPKPath(expr.Path, pkCol) {
 			return distribution.Scalar{}, "", false
 		}
 		return operandToDistributedScalar(expr.Value, args)
@@ -2593,7 +2622,7 @@ func (s *DistributedTxSession) emitTriggerInsert(ctx context.Context, snap *Snap
 			s.triggerDepth++
 			err := b.start(ctx, snap, s)
 			if err == nil {
-				_, _, err = s.execInsertRows(ctx, snap, stmt, text, args, b.target, b.aggregate, nil)
+				_, _, err = s.execInsertRows(ctx, snap, stmt, text, args, b.target, b.aggregate, nil, nil)
 			}
 			s.triggerDepth--
 			return err

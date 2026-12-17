@@ -24,6 +24,7 @@ import (
 // Definitions are immutable. Each prepared CALL owns its connection-bound
 // plans, so a replacement never mutates a running invocation.
 type procedureStep struct {
+	into  bool
 	sql   string
 	order []int
 }
@@ -87,6 +88,11 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 		if err != nil {
 			return nil, err
 		}
+		for i, q := range p.sql {
+			if q.sql != "" && q.into != (p.block.IntoTargets(i).Count > 0) {
+				return nil, &wasmFuncError{"0A000", "procedure query requires INTO"}
+			}
+		}
 	case "sql":
 		rewritten, order, maxArg, err := rewriteDriverNumberedParameters(spec.Body)
 		if err != nil {
@@ -107,7 +113,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 			if maxArg > len(spec.Params) || st.Params() > len(order) {
 				return nil, &wasmFuncError{"42P02", "SQL procedure bodies require declared $n parameters"}
 			}
-			p.sql = append(p.sql, procedureStep{src, order[:st.Params()]})
+			p.sql = append(p.sql, procedureStep{sql: src, order: order[:st.Params()]})
 			order = order[st.Params():]
 			switch st.Kind {
 			case ast.KindInsert, ast.KindUpdate, ast.KindDelete:
@@ -126,20 +132,20 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 
 func (p *Procedure) addMutation(src string, order []int) error {
 	if src == "" && len(order) > 0 {
-		p.sql = append(p.sql, procedureStep{src, order})
+		p.sql = append(p.sql, procedureStep{sql: src, order: order})
 		return nil
 	}
 	st, err := ast.ParseStatement(src)
 	if err != nil {
 		return err
 	}
-	if st.Kind != ast.KindInsert && st.Kind != ast.KindUpdate && st.Kind != ast.KindDelete || st.ReturnsRows() {
-		return &wasmFuncError{"0A000", "procedure mutations cannot return rows"}
+	if st.Explain || st.Kind != ast.KindInsert && st.Kind != ast.KindUpdate && st.Kind != ast.KindDelete && st.Kind != ast.KindSelect {
+		return &wasmFuncError{"0A000", "unsupported procedure statement"}
 	}
 	if st.Params() != len(order) {
 		return &wasmFuncError{"42P02", "invalid procedure parameter mapping"}
 	}
-	p.sql = append(p.sql, procedureStep{src, order})
+	p.sql = append(p.sql, procedureStep{sql: src, order: order, into: st.ReturnsRows()})
 	return nil
 }
 
@@ -309,7 +315,10 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 			return err
 		}
 		plan.steps = append(plan.steps, step)
-		if err = step.preflightExec(step.NumInput()); err != nil {
+		if !q.into {
+			err = step.preflightExec(step.NumInput())
+		}
+		if err != nil {
 			plan.close()
 			return err
 		}
@@ -554,6 +563,14 @@ func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals [
 	if err != nil {
 		return err
 	}
+	if call.def.StepInto(index) {
+		defer clear(bound)
+		r, err := call.steps[index].queryRows(ctx, bound)
+		if err != nil {
+			return err
+		}
+		return call.def.FetchInto(index, locals, len(r.Columns()), (*procedureCursor)(r))
+	}
 	_, err = call.steps[index].exec(ctx, bound)
 	clear(bound)
 	return err
@@ -761,3 +778,6 @@ func procedureInputBox(inputs []any, v sqlfunc.Value) (any, bool) {
 	}
 	return nil, false
 }
+
+// StepInto reports whether a static statement assigns result columns.
+func (p *Procedure) StepInto(index int) bool { return p.sql[index].into }

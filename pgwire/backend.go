@@ -322,11 +322,21 @@ type BackendStatementParamTypeTargetDefaulter interface {
 	ParamTypeTargetDefault(int) bool
 }
 
+// BatchStream delivers borrowed result pages synchronously. NextBatch
+// invalidates the previous page. The caller must Close even on early exit.
+type BatchStream interface {
+	NextBatch() (query.Cursor, bool, error)
+	Close() error
+}
+
 // BackendRows owns one live result. Embedded sessions retain their inline
 // runtime cursor; distributed sessions install a materialized query cursor and
 // a release callback. Neither path adds interface dispatch or allocation per
 // row. A value must not be copied while open.
 type BackendRows struct {
+	allowStream  bool
+	stream       BatchStream
+	streamErr    error
 	local        sqldriver.Cursor
 	materialized query.Cursor
 	release      func() error
@@ -349,12 +359,38 @@ func (rows *BackendRows) SetMaterialized(cursor query.Cursor, release func() err
 	return nil
 }
 
+// AllowStreaming opts into a forward-only result. A streaming Snapshot
+// covers only the current page. Close reports deferred scan errors.
+func (rows *BackendRows) AllowStreaming(allow bool) { rows.allowStream = allow }
+func (rows *BackendRows) StreamingAllowed() bool {
+	return rows != nil && rows.allowStream && !rows.open
+}
+
+func (rows *BackendRows) SetStream(stream BatchStream) error {
+	if !rows.StreamingAllowed() || stream == nil {
+		return errors.New("pgwire: streaming destination unavailable")
+	}
+	rows.stream = stream
+	rows.open, rows.remote = true, true
+	return nil
+}
+
 func (rows *BackendRows) Next() bool {
 	if rows == nil || !rows.open {
 		return false
 	}
 	if rows.remote {
-		return rows.materialized.Next()
+		for !rows.materialized.Next() {
+			if rows.stream == nil || rows.streamErr != nil {
+				return false
+			}
+			var ok bool
+			rows.materialized, ok, rows.streamErr = rows.stream.NextBatch()
+			if !ok || rows.streamErr != nil {
+				return false
+			}
+		}
+		return true
 	}
 	return rows.local.Next()
 }
@@ -386,6 +422,14 @@ func (rows *BackendRows) Close() error {
 	rows.open = false
 	if !rows.remote {
 		return rows.local.Close()
+	}
+	if rows.stream != nil {
+		st, err := rows.stream, rows.streamErr
+		rows.stream, rows.streamErr, rows.materialized = nil, nil, query.Cursor{}
+		if closeErr := st.Close(); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
+		return err
 	}
 	release := rows.release
 	rows.release, rows.materialized = nil, query.Cursor{}

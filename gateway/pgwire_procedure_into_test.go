@@ -57,13 +57,18 @@ func TestLiveRF3ProcedureInto(t *testing.T) {
  EXECUTE cmd INTO STRICT k,v USING 'a';
  INSERT INTO orders(id,qty) VALUES (k,v);
  END; $$`)
+	ok(`CREATE PROCEDURE copy_static_item(k TEXT) LANGUAGE plpgsql AS $$
+ DECLARE v INTEGER;
+ BEGIN
+ INSERT INTO items(id,qty) VALUES(k,9) RETURNING qty INTO STRICT v;
+ END; $$`)
 	ok("CREATE ROLE item_writer")
 	ok("GRANT INSERT ON items TO item_writer")
 	ok("GRANT INSERT ON orders TO item_writer")
 	ok("SET ROLE item_writer")
 	const insert = "CALL copy_item('INSERT INTO items(id,qty) VALUES($1,9) RETURNING id,qty')"
 	const read = "CALL copy_item('SELECT id,qty FROM items WHERE id=$1')"
-	for _, text := range []string{insert, read} {
+	for _, text := range []string{insert, read, "CALL copy_static_item('denied')"} {
 		if fields := sqlDiagnosticErrorFields(t, q(text)); fields['C'] != "42501" {
 			t.Fatalf("%s expected permission denied, got %v", text, fields)
 		}

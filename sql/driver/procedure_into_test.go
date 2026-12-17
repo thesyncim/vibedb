@@ -84,7 +84,12 @@ func BenchmarkProcedureExecuteInto(b *testing.B) {
 	for _, ddl := range []string{
 		"CREATE TABLE messages(id INTEGER PRIMARY KEY,label TEXT)",
 		"INSERT INTO messages(id,label) VALUES(1,'first')",
-		`CREATE PROCEDURE lookup(k INTEGER) LANGUAGE plpgsql AS $$
+		`CREATE PROCEDURE lookup_static(k INTEGER) LANGUAGE plpgsql AS $$
+ DECLARE n INTEGER;
+ BEGIN SELECT id INTO STRICT n FROM messages WHERE id=$1;
+ IF n <> k THEN RAISE EXCEPTION 'bad'; END IF;
+ END; $$`,
+		`CREATE PROCEDURE lookup_dynamic(k INTEGER) LANGUAGE plpgsql AS $$
  DECLARE n INTEGER;
  BEGIN EXECUTE 'SELECT id FROM messages WHERE id=$1' INTO STRICT n USING k;
  IF n <> k THEN RAISE EXCEPTION 'bad'; END IF;
@@ -94,18 +99,22 @@ func BenchmarkProcedureExecuteInto(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	st, err := db.Prepare("CALL lookup(?)")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer st.Close()
-	if _, err := st.Exec(1); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		if _, err := st.Exec(1); err != nil {
-			b.Fatal(err)
-		}
+	for _, name := range []string{"static", "dynamic"} {
+		b.Run(name, func(b *testing.B) {
+			st, err := db.Prepare("CALL lookup_" + name + "(?)")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.Close()
+			if _, err := st.Exec(1); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := st.Exec(1); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

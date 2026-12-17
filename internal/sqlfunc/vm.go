@@ -58,6 +58,8 @@ const (
 	opCheckPositiveStep
 	opReturn
 	opRaise
+	opRaiseCode
+	opRethrow
 	opAssertFailed
 	opCaseNotFound
 	opMutation
@@ -685,7 +687,12 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				return NullValue(), fmt.Errorf("%w: FOR loop BY step must be greater than zero", ErrRuntime)
 			}
 
-		case opRaise, opAssertFailed, opCaseNotFound:
+		case opRethrow:
+			s.stack = s.stack[:stackBase]
+			s.locals = s.locals[:localBase]
+			s.depth--
+			return NullValue(), x.rethrow(in.arg)
+		case opRaise, opRaiseCode, opAssertFailed, opCaseNotFound:
 			err := fn.raiseError(in, s.stack[len(s.stack)-int(in.aux):])
 			s.stack = s.stack[:stackBase]
 			s.locals = s.locals[:localBase]

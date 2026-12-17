@@ -1510,7 +1510,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	if err != nil {
 		return err
 	}
+	streaming := false
 	defer func() {
+		if streaming {
+			return
+		}
+
 		err = s.statementError(err)
 		s.endStatement()
 	}()
@@ -1709,6 +1714,26 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 				return planErr
 			}
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+		}
+		if handled, err := dtx.tryPointRows(ctx, p.compiled, p.tree, args, execOpts, rows); handled {
+			if ephemeral {
+				_ = dtx.Rollback(context.WithoutCancel(ctx))
+			}
+			return err
+		}
+		if rows.StreamingAllowed() && streamSelectEligible(p.tree, p.compiled) {
+			stream, openErr := p.newRowStream(ctx, dtx, ephemeral, args, execOpts)
+			if openErr == nil {
+				openErr = rows.SetStream(stream)
+			}
+			if openErr != nil {
+				if ephemeral {
+					_ = dtx.Rollback(context.WithoutCancel(ctx))
+				}
+				return openErr
+			}
+			streaming = true
+			return nil
 		}
 		cursor, release, queryErr := dtx.QueryPrepared(ctx, p.compiled, p.tree, args, execOpts)
 		if ephemeral {

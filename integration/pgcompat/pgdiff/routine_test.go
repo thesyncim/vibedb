@@ -273,4 +273,42 @@ END; $$`, false)
 	check("CREATE TRIGGER order_rows AFTER UPDATE ON pgdiff_rollup_src REFERENCING OLD TABLE AS prior NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_order_fn()", false)
 	check("UPDATE pgdiff_rollup_src SET qty=1", false)
 	check("SELECT a,b FROM pgdiff_pairs ORDER BY a,b", false)
+
+	check("DROP TRIGGER order_rows ON pgdiff_rollup_src", false)
+	check("CREATE TABLE pgdiff_joined(id INTEGER PRIMARY KEY, matches INTEGER, total INTEGER)", false)
+	check(`CREATE FUNCTION public.pgdiff_joined_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_joined(id,matches,total)
+     SELECT o.id,COUNT(n.id),SUM(n.qty) FROM prior o LEFT JOIN changed n
+       ON o.bucket=n.bucket AND o.id<>n.id
+       GROUP BY o.id HAVING COUNT(n.id)=0;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER join_rows AFTER UPDATE ON pgdiff_rollup_src REFERENCING OLD TABLE AS prior NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_joined_fn()", false)
+	check("UPDATE pgdiff_rollup_src SET qty=3", false)
+	check("SELECT id,matches,total FROM pgdiff_joined ORDER BY id", false)
+	check("UPDATE pgdiff_rollup_src SET qty=4", true)
+	check("SELECT id,qty FROM pgdiff_rollup_src ORDER BY id", false)
+	check("DROP TRIGGER join_rows ON pgdiff_rollup_src", false)
+	check("CREATE TABLE pgdiff_diagnostics(id INTEGER PRIMARY KEY, state_text TEXT, detail_text TEXT)", false)
+	check(`CREATE PROCEDURE public.pgdiff_query_proc(k INTEGER) LANGUAGE plpgsql AS $$
+ DECLARE event_id INTEGER; amount INTEGER; st TEXT; msg TEXT;
+ BEGIN
+   SELECT id,qty INTO STRICT event_id,amount FROM pgdiff_rollup_src WHERE id=$1;
+   UPDATE pgdiff_rollup_src SET qty=5 WHERE id=$1 RETURNING qty INTO amount;
+   BEGIN
+     BEGIN
+       RAISE EXCEPTION 'amount %', amount USING ERRCODE='Z9001';
+     EXCEPTION WHEN SQLSTATE 'Z9001' THEN
+       RAISE;
+     END;
+   EXCEPTION WHEN SQLSTATE 'Z9001' THEN
+     GET STACKED DIAGNOSTICS st=RETURNED_SQLSTATE, msg=MESSAGE_TEXT;
+     INSERT INTO pgdiff_diagnostics(id,state_text,detail_text) VALUES(event_id,st,msg);
+   END;
+ END; $$`, false)
+	check("CALL public.pgdiff_query_proc(2)", false)
+	check("CALL public.pgdiff_query_proc(99)", true)
+	check("SELECT id,state_text,detail_text FROM pgdiff_diagnostics ORDER BY id", false)
+	check("SELECT id,qty FROM pgdiff_rollup_src ORDER BY id", false)
 }

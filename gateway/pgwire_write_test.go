@@ -577,7 +577,8 @@ func BenchmarkPostgreSQLWritePreparedExec(b *testing.B) {
 	})
 }
 
-func TestPreparedDistributedWriteReusesSessionStorage(t *testing.T) {
+func newPreparedWriteSession(t *testing.T) *postgresSession {
+	t.Helper()
 	executor, _ := newSQLRF3TestExecutor(t)
 	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
@@ -591,7 +592,12 @@ func TestPreparedDistributedWriteReusesSessionStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	t.Cleanup(func() { _ = s.Close() })
+	return s.(*postgresSession)
+}
+
+func TestPreparedDistributedWriteReusesSessionStorage(t *testing.T) {
+	ctx, s := t.Context(), newPreparedWriteSession(t)
 	prepare := func(text string) pgwire.BackendStatement {
 		st, err := s.Prepare(ctx, text)
 		if err != nil {
@@ -607,14 +613,13 @@ func TestPreparedDistributedWriteReusesSessionStorage(t *testing.T) {
 		if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		ps := s.(*postgresSession)
-		if err := ps.Savepoint(ctx, "nested"); err != nil {
+		if err := s.Savepoint(ctx, "nested"); err != nil {
 			t.Fatal(err)
 		}
 		if result, err := st.Exec(ctx, args); err != nil || result.RowsAffected != want {
 			t.Fatalf("got %+v, %v, want %d rows", result, err, want)
 		}
-		if err := ps.ReleaseSavepoint(ctx, "nested"); err != nil {
+		if err := s.ReleaseSavepoint(ctx, "nested"); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Rollback(ctx); err != nil {
@@ -632,6 +637,112 @@ func TestPreparedDistributedWriteReusesSessionStorage(t *testing.T) {
 		}
 		if got := testing.AllocsPerRun(100, func() { run(one, args, 1) }); got != 0 {
 			t.Fatalf("prepared INSERT with savepoint and rollback: %v allocs/run", got)
+		}
+	}
+}
+
+func TestPreparedDistributedReturningImageLifetime(t *testing.T) {
+	ctx, s := t.Context(), newPreparedWriteSession(t)
+	const sql = "INSERT INTO messages(id,n) VALUES(?,?) RETURNING id,n"
+	st, err := s.Prepare(ctx, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, owned, err := s.distTx.ExecSQLWithReturning(ctx, sql, []any{"own", int64(11)})
+	if err != nil || len(owned) != 1 {
+		t.Fatalf("public RETURNING: %q, %v", owned, err)
+	}
+	before := string(owned[0])
+	var first, second pgwire.BackendRows
+	defer first.Close()
+	defer second.Close()
+	if err := st.QueryInto(ctx, []any{"one", int64(22)}, &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.QueryInto(ctx, []any{"two", int64(33)}, &second); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(rows *pgwire.BackendRows, key string, want int64) {
+		t.Helper()
+		if !rows.Next() {
+			t.Fatal("missing RETURNING row")
+		}
+		id, _ := rows.Cell(0).TextBytes()
+		n, _ := rows.Cell(1).Int64()
+		if string(id) != key || n != want || rows.Next() {
+			t.Fatalf("expected (%s,%d), got (%s,%d)", key, want, id, n)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(&second, "two", 33)
+	// Reuse the closed cursor's storage while the first portal is still open.
+	other, err := s.Prepare(ctx, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.QueryInto(ctx, []any{"new", int64(44)}, &second); err != nil {
+		t.Fatal(err)
+	}
+	check(&second, "new", 44)
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(&first, "one", 22)
+	if string(owned[0]) != before {
+		t.Fatalf("caller-owned image changed from %s to %s", before, owned[0])
+	}
+}
+
+func TestPreparedDistributedReturningImageReuse(t *testing.T) {
+	ctx, s := t.Context(), newPreparedWriteSession(t)
+	st, err := s.Prepare(ctx, "INSERT INTO messages(id,n) VALUES(?,?) RETURNING n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	args := []any{"key", int64(42)}
+	var rows pgwire.BackendRows
+	run := func() {
+		if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.QueryInto(ctx, args, &rows); err != nil {
+			t.Fatal(err)
+		}
+		if !rows.Next() {
+			t.Fatal("missing RETURNING row")
+		}
+		if n, _ := rows.Cell(0).Int64(); n != 42 || rows.Next() {
+			t.Fatalf("unexpected RETURNING value %d", n)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 128 {
+		run()
+	}
+	if !raceDetectorEnabled {
+		if got := testing.AllocsPerRun(100, run); got != 0 {
+			t.Fatalf("prepared INSERT RETURNING and rollback: %v allocs/run", got)
 		}
 	}
 }

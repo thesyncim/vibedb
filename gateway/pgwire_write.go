@@ -666,16 +666,17 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 		p.detachReturning()
 		p.returning = next
 	}
-	_, docs, err := p.execWrite(ctx, args)
-	if err != nil {
-		return err
-	}
 	// RETURNING only reads the written images, in mutation order. A segment
 	// avoids creating a database, primary index and synthetic keys per write.
 	w, _ := returningWorkspaces.Get().(*returningWorkspace)
 	if w == nil {
 		w = new(returningWorkspace)
 		w.closeRows = w.release
+	}
+	_, docs, err := p.execWrite(ctx, args, &w.image)
+	if err != nil {
+		w.recycle()
+		return err
 	}
 	var src query.Source
 	if len(docs) == 1 {
@@ -715,6 +716,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 var returningWorkspaces sync.Pool
 
 type returningWorkspace struct {
+	image     returningImage
 	raw       query.ValidatedRawSource
 	owner     *postgresWriteStatement
 	detached  *query.Statement
@@ -737,16 +739,21 @@ func (w *returningWorkspace) release() error {
 		w.detached.Release()
 		w.detached = nil
 	}
-	if w.docs.Len() > 64 || w.size > 16<<10 || w.exec.Result.RetainedBytes() > 64<<10 {
+	w.recycle()
+	return nil
+}
+
+func (w *returningWorkspace) recycle() {
+	w.image.row[0] = nil
+	if cap(w.image.buf) > 16<<10 || w.docs.Len() > 64 || w.size > 16<<10 || w.exec.Result.RetainedBytes() > 64<<10 {
 		w.discard()
-		return nil
+		return
 	}
 	w.raw.Bind(nil)
 	w.docs.Reset()
 	w.size = 0
 	w.exec.ResetReadForReuse(64 << 10)
 	returningWorkspaces.Put(w)
-	return nil
 }
 
 // A prepared statement can predate CREATE TRIGGER. Check a new
@@ -757,7 +764,7 @@ func (p *postgresWriteStatement) newTriggerBinding() bool {
 }
 
 func (p *postgresWriteStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
-	result, _, err := p.execWrite(ctx, args)
+	result, _, err := p.execWrite(ctx, args, nil)
 	return result, err
 }
 
@@ -768,7 +775,7 @@ func writeCompletion(result *Result, err error) (driver.Result, [][]byte, error)
 	return driver.Result{RowsAffected: result.RowsAffected}, result.ReturningDocs, nil
 }
 
-func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (driver.Result, [][]byte, error) {
+func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, image *returningImage) (driver.Result, [][]byte, error) {
 	s := p.session
 	if p.closed || s.state == driver.SessionClosed {
 		return driver.Result{}, nil, driver.ErrSessionClosed
@@ -793,12 +800,12 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (dri
 	// transaction or refused there. Nothing falls back to the autocommit path:
 	// a statement committed by itself would survive the block's ROLLBACK.
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
-		return p.execDistributedWrite(ctx, args)
+		return p.execDistributedWrite(ctx, args, image)
 	}
 	if s.state == driver.SessionIdle && s.backend != nil &&
 		s.backend.DistributedTxn != nil && (p.requireDistributedTx || argsHaveRawJSONContainer(args) ||
 		p.newTriggerBinding()) {
-		return p.execDistributedWrite(ctx, args)
+		return p.execDistributedWrite(ctx, args, image)
 	}
 	// The durable autocommit path commits INSERT ... VALUES and exact
 	// primary-key UPDATE through a direct recipe that carries no RETURNING
@@ -808,14 +815,14 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (dri
 	// returns its rows through the durable path.
 	if p.returning != nil && s.state == driver.SessionIdle && s.backend != nil &&
 		s.backend.DistributedTxn != nil && p.directReturningLosesRows() {
-		return p.execDistributedWrite(ctx, args)
+		return p.execDistributedWrite(ctx, args, image)
 	}
 	// Autocommit parent DELETE or UPDATE with ON DELETE/ON UPDATE CASCADE or
 	// SET NULL transparently executes inside an ephemeral DistributedTxSession
 	// so cross-table referential actions commit atomically without manual BEGIN.
 	if s.state == driver.SessionIdle && s.backend != nil &&
 		s.backend.DistributedTxn != nil && p.needsInteractiveReferentialAction() {
-		return p.execDistributedWrite(ctx, args)
+		return p.execDistributedWrite(ctx, args, image)
 	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
@@ -1027,7 +1034,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	return result, nil
 }
 
-func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (out driver.Result, docs [][]byte, err error) {
+func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any, image *returningImage) (out driver.Result, docs [][]byte, err error) {
 	s := p.session
 	if len(args) != p.params {
 		return driver.Result{}, nil, ErrPlanParameters
@@ -1044,7 +1051,7 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 		s.endStatement()
 	}()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		return s.execTriggerAwareWrite(ctx, s.distTx, p.text, args)
+		return s.execTriggerAwareWrite(ctx, s.distTx, p.text, args, image)
 	}
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, driver.ErrNoTransaction
@@ -1053,7 +1060,7 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	res, returningDocs, err := s.execTriggerAwareWrite(ctx, dtx, p.text, args)
+	res, returningDocs, err := s.execTriggerAwareWrite(ctx, dtx, p.text, args, image)
 	if err != nil {
 		_ = dtx.Rollback(ctx)
 		return driver.Result{}, nil, err
@@ -1356,22 +1363,23 @@ type postgresWriteScratch struct {
 
 // Keep the invoker scoped to one statement. CALL and direct writes use the
 // same path, including any nested audit inserts and SET ROLE changes.
-func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *DistributedTxSession, text string, args []any) (driver.Result, [][]byte, error) {
+func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *DistributedTxSession, text string, args []any, image *returningImage) (driver.Result, [][]byte, error) {
 	tx.triggerInvoker = s
 	defer func() { tx.triggerInvoker = nil }()
-	if len(text) == 0 || len(text) > maxPostgresReadCacheSQLBytes {
-		return tx.ExecSQLWithReturning(ctx, text, args)
-	}
-	if s.writeScratch == nil {
-		s.writeScratch = new(postgresWriteScratch)
-	}
 	w := s.writeScratch
-	if w.text != text {
+	if len(text) > maxPostgresReadCacheSQLBytes {
+		// Still use cursor-owned output without retaining a large parse arena.
+		w = new(postgresWriteScratch)
+	} else if w == nil {
+		w = new(postgresWriteScratch)
+		s.writeScratch = w
+	}
+	if w.text == "" || w.text != text {
 		w.text = ""
 		if err := w.parser.ParseStatement(&w.stmt, text); err != nil {
 			return driver.Result{}, nil, err
 		}
 		w.text = text
 	}
-	return tx.execParsedWithReturning(ctx, &w.stmt, text, args)
+	return tx.execParsedWithReturning(ctx, &w.stmt, text, args, image)
 }

@@ -83,3 +83,13 @@ func readReuseColumnBytes[T any](columns [][]T) int64 {
 	}
 	return total
 }
+
+// ClearBorrowedViews invalidates the last result and detaches borrowed scan
+// and join data before the source is reused. Call only after consuming the
+// cursor. Unlike Release this retains the workspace for the same query.
+func (e *Exec) ClearBorrowedViews() {
+	if e != nil {
+		clearExecBorrowedViews(e)
+		e.Workspace.resetMarkBindings()
+	}
+}

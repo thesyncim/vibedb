@@ -48,14 +48,18 @@ func (s *EvalScratch) execMutation(index uint32, locals []Value) error {
 }
 
 type mutationStmt struct {
-	src    string
-	tokens []token
+	src     string
+	tokens  []token
+	targets []string
+	strict  bool
 }
 
 func (*mutationStmt) stmtTag() {}
 
 func (p *parser) parseMutation() (stmtNode, error) {
 	stmt := &mutationStmt{}
+	depth := 0
+	var intoAllowed bool
 	for {
 		t, err := p.l.next()
 		if err != nil {
@@ -66,8 +70,30 @@ func (p *parser) parseMutation() (stmtNode, error) {
 			return nil, fmt.Errorf("%w: expected ; after SQL mutation", ErrCompile)
 		case tokSemi:
 			stmt.src = p.l.src[stmt.tokens[0].start:t.start]
+			if intoAllowed && len(stmt.targets) == 0 {
+				return nil, fmt.Errorf("%w: query requires INTO", ErrCompile)
+			}
 			return stmt, nil
 		default:
+			if depth == 0 {
+				if t.isKeyword("RETURNING") || len(stmt.tokens) == 0 && t.isKeyword("SELECT") {
+					intoAllowed = true
+				}
+				if intoAllowed && t.isKeyword("INTO") {
+					if len(stmt.targets) > 0 {
+						return nil, fmt.Errorf("%w: duplicate INTO", ErrCompile)
+					}
+					if err := p.parseStaticTargets(stmt, &t); err != nil {
+						return nil, err
+					}
+				}
+			}
+			switch t.kind {
+			case tokLParen:
+				depth++
+			case tokRParen:
+				depth--
+			}
 			stmt.tokens = append(stmt.tokens, t)
 		}
 	}
@@ -86,9 +112,15 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 	last := 0
 	values := false
 	rowExpr := false
-	for i, t := range tokens {
+	for i := 0; i < len(tokens); i++ {
+		t := tokens[i]
 		slot := 0
 		switch {
+		case t.kind == tokStaticInto:
+			b.WriteString(s.src[last : t.start-base])
+			b.WriteByte(' ')
+			last = t.end - base
+			continue
 		case t.kind == tokParam:
 			if t.paramIdx > c.numParam {
 				return &blockError{"42P02", fmt.Errorf("%w: no parameter %s", ErrCompile, t.raw)}
@@ -104,6 +136,14 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 			values = false
 			continue
 		default:
+			if len(s.targets) > 0 && (rowExpr || values) && strings.EqualFold(t.lit, c.fn.spec.Name) && i+2 < len(tokens) && tokens[i+1].kind == tokDot && tokens[i+2].kind == tokIdent {
+				if local, ok := c.lookupLocal(strings.ToLower(tokens[i+2].lit)); ok {
+					slot = int(local.slot) + 1
+					t.end = tokens[i+2].end
+					i += 2
+					break
+				}
+			}
 			if !rowExpr && !values || i > 0 && (tokens[i-1].kind == tokDot || tokens[i-1].kind == tokColonCast) ||
 				i+1 < len(tokens) && (tokens[i+1].kind == tokDot || tokens[i+1].kind == tokLParen) {
 				continue
@@ -130,7 +170,60 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 	if err := c.addMutation(sql, order); err != nil {
 		return err
 	}
-	c.emit(opMutation, c.mutations, 0)
-	c.mutations++
-	return nil
+	return c.emitInto(s.targets, s.strict, !tokens[0].isKeyword("SELECT"))
+}
+
+// tableSelect leaves scalar SELECT INTO in the expression VM. Only
+// top-level FROM introduces a relation. Nested functions and literals may
+// contain FROM or commas without changing the execution path.
+func (p *parser) tableSelect() bool {
+	l := *p.l
+	depth := 0
+	for {
+		t, err := l.next()
+		if err != nil || t.kind == tokEOF || t.kind == tokSemi {
+			return false
+		}
+		if depth == 0 && (t.isKeyword("FROM") || t.kind == tokComma) {
+			return true
+		}
+		switch t.kind {
+		case tokLParen, tokLBracket:
+			depth++
+		case tokRParen, tokRBracket:
+			depth--
+		}
+	}
+}
+
+// Collapse the assignment clause to one span. The emitter removes that
+// span without rewriting strings, comments or the INSERT INTO table name.
+func (p *parser) parseStaticTargets(s *mutationStmt, span *token) error {
+	for {
+		t, err := p.l.next()
+		if err != nil {
+			return err
+		}
+		if len(s.targets) == 0 && t.isKeyword("STRICT") {
+			s.strict = true
+			t, err = p.l.next()
+			if err != nil {
+				return err
+			}
+		}
+		if t.kind != tokIdent {
+			return fmt.Errorf("%w: expected INTO variable", ErrCompile)
+		}
+		s.targets = append(s.targets, strings.ToLower(t.lit))
+		span.kind = tokStaticInto
+		span.end = t.end
+		next, err := p.l.peek()
+		if err != nil {
+			return err
+		}
+		if next.kind != tokComma {
+			return nil
+		}
+		_, _ = p.l.next()
+	}
 }

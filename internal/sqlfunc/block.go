@@ -71,6 +71,8 @@ func (fn *CompiledFunc) EvalBlockArgs(ctx context.Context, args []Value, scratch
 }
 
 type raiseStmt struct {
+	code      string
+	rethrow   bool
 	assertion exprNode
 	format    string
 	args      []exprNode
@@ -81,6 +83,9 @@ func (*raiseStmt) stmtTag() {}
 func (p *parser) parseRaise() (stmtNode, error) {
 	_, _ = p.l.next() // RAISE
 	message, err := p.l.next()
+	if err == nil && message.kind == tokSemi {
+		return &raiseStmt{rethrow: true}, nil
+	}
 	if err == nil && message.isKeyword("EXCEPTION") {
 		message, err = p.l.next()
 	}
@@ -119,6 +124,12 @@ func (p *parser) parseRaise() (stmtNode, error) {
 	if params != len(st.args) {
 		return nil, fmt.Errorf("%w: RAISE expects %d arguments, got %d", ErrCompile, params, len(st.args))
 	}
+	if t, err := p.l.peek(); err == nil && t.isKeyword("USING") {
+		st.code, err = p.parseRaiseCode()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return st, p.expectSemi("RAISE")
 }
 
@@ -145,6 +156,13 @@ func (p *parser) parseAssert() (stmtNode, error) {
 }
 
 func (c *compiler) emitRaise(st *raiseStmt) error {
+	if st.rethrow {
+		if c.handler != 0 {
+			c.fn.regions[c.handler-1].catchDepth = c.handlerDepth
+		}
+		c.emit(opRethrow, uint32(c.handlerDepth), 0)
+		return nil
+	}
 	var skip int
 	if st.assertion != nil {
 		if err := c.emitExpr(st.assertion); err != nil {
@@ -160,7 +178,10 @@ func (c *compiler) emitRaise(st *raiseStmt) error {
 			return err
 		}
 	}
-	if st.assertion == nil {
+	if st.code != "" {
+		// Store the five-byte code with its format, keeping the instruction compact.
+		c.emit(opRaiseCode, c.addBytesConst(st.code+st.format), uint32(len(st.args)))
+	} else if st.assertion == nil {
 		c.emit(opRaise, c.addBytesConst(st.format), uint32(len(st.args)))
 	} else {
 		c.emit(opAssertFailed, 0, uint32(len(st.args)))
@@ -184,6 +205,11 @@ func (fn *CompiledFunc) raiseError(in inst, args []Value) error {
 		return &blockError{"P0004", errors.New(string(msg))}
 	}
 	format := fn.constBytes[in.arg]
+	state := "P0001"
+	if in.op == opRaiseCode {
+		state = string(format[:5])
+		format = format[5:]
+	}
 	var msg []byte
 	for i := 0; i < len(format); i++ {
 		if len(msg) >= MaxOutputBytes {
@@ -204,7 +230,7 @@ func (fn *CompiledFunc) raiseError(in inst, args []Value) error {
 			args = args[1:]
 		}
 	}
-	return &blockError{"P0001", errors.New(string(msg))}
+	return &blockError{state, errors.New(string(msg))}
 }
 
 func appendRaiseValue(dst []byte, v Value) ([]byte, error) {

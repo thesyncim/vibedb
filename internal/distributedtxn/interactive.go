@@ -1561,6 +1561,20 @@ func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
 // encounters ReadUncertainRestart, ReadTS is bumped in-place if no prior reads
 // or writes have occurred; otherwise ErrTxnRestartRequired is returned.
 func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) ([]byte, bool, error) {
+	return t.ReadInto(ctx, groupID, key, nil)
+}
+
+func detachReadImage(dst, value []byte) []byte {
+	// Preserve Read's distinction between nil and empty payloads.
+	if dst == nil || value == nil {
+		return bytes.Clone(value)
+	}
+	return append(dst[:0], value...)
+}
+
+// ReadInto returns the same detached image as Read, reusing dst for the
+// returned bytes. The buffer must not overlap key or other active reads.
+func (t *InteractiveTxn) ReadInto(ctx context.Context, groupID uint64, key, dst []byte) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -1582,7 +1596,7 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 				if staged.op == WriteOpDelete {
 					return nil, false, nil
 				}
-				return bytes.Clone(t.ws.slice(staged.value)), true, nil
+				return detachReadImage(dst, t.ws.slice(staged.value)), true, nil
 			}
 		}
 	}
@@ -1647,7 +1661,7 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 		if !res.Found {
 			return nil, false, nil
 		}
-		return bytes.Clone(res.Value), true, nil
+		return detachReadImage(dst, res.Value), true, nil
 	}
 }
 
@@ -1733,21 +1747,80 @@ type KeyValue struct {
 // ReadCut, using ParticipantBatchReader when supported to avoid N+1 point RPCs.
 // Any key hitting an intent conflict or uncertainty restart falls back to Read.
 func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][]byte) ([][]byte, []bool, error) {
+	return t.ReadBatchInto(ctx, groupID, keys, nil)
+}
+
+// ScanScratch belongs to one scan. Pages borrow detached values until the
+// next ReadBatchInto call. Key storage lasts until the next ScanPrefixKeysInto.
+// No pointers into the transaction or remote responses are retained.
+type ScanScratch struct {
+	keys, values         [][]byte
+	found                []bool
+	keyArena, valueArena []byte
+}
+
+// Reset drops oversized backing stores and all borrowed key references.
+func (s *ScanScratch) Reset() {
+	if cap(s.keys) > 1024 || cap(s.values) > 256 || cap(s.keyArena)+cap(s.valueArena) > 64<<10 {
+		*s = ScanScratch{}
+		return
+	}
+	clear(s.keys)
+	clear(s.values)
+	s.keys = s.keys[:0]
+	s.values = s.values[:0]
+	s.keyArena = s.keyArena[:0]
+	s.valueArena = s.valueArena[:0]
+}
+
+func (s *ScanScratch) copyValue(value []byte) []byte {
+	if s == nil || len(value) == 0 {
+		return bytes.Clone(value)
+	}
+	start := len(s.valueArena)
+	s.valueArena = append(s.valueArena, value...)
+	end := len(s.valueArena)
+	return s.valueArena[start:end:end]
+}
+
+// ReadBatchInto shares the snapshot, conflict and intent checks of ReadBatch.
+// A nil scratch returns independent, caller-owned results.
+func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys [][]byte, scratch *ScanScratch) ([][]byte, []bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	if len(keys) == 0 {
 		return nil, nil, nil
 	}
-	if len(keys) == 1 {
+	if len(keys) == 1 && scratch == nil {
 		val, found, err := t.Read(ctx, groupID, keys[0])
 		if err != nil {
 			return nil, nil, err
 		}
 		return [][]byte{val}, []bool{found}, nil
 	}
-	vals := make([][]byte, len(keys))
-	founds := make([]bool, len(keys))
+	var vals [][]byte
+	var founds []bool
+	if scratch == nil {
+		vals = make([][]byte, len(keys))
+		founds = make([]bool, len(keys))
+	} else {
+		clear(scratch.values)
+		scratch.valueArena = scratch.valueArena[:0]
+		scratch.values = slices.Grow(scratch.values[:0], len(keys))[:len(keys)]
+		scratch.found = slices.Grow(scratch.found[:0], len(keys))[:len(keys)]
+		vals, founds = scratch.values, scratch.found
+		clear(founds)
+		if len(keys) == 1 {
+			var err error
+			vals[0], founds[0], err = t.ReadInto(ctx, groupID, keys[0], scratch.valueArena)
+			if err != nil {
+				return nil, nil, err
+			}
+			scratch.valueArena = vals[0]
+			return vals, founds, nil
+		}
+	}
 
 	t.mu.Lock()
 	if err := t.checkActiveLocked(); err != nil {
@@ -1764,7 +1837,7 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 				if widx := t.ws.findWrite(g, key); widx >= 0 {
 					staged := g.writes[widx]
 					if staged.op != WriteOpDelete {
-						vals[i] = bytes.Clone(t.ws.slice(staged.value))
+						vals[i] = scratch.copyValue(t.ws.slice(staged.value))
 						founds[i] = true
 					}
 					continue
@@ -1858,7 +1931,7 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 				return nil, nil, err
 			}
 			if res.Found {
-				vals[idx] = bytes.Clone(res.Value)
+				vals[idx] = scratch.copyValue(res.Value)
 				founds[idx] = true
 			}
 		}
@@ -1883,6 +1956,32 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 // visibility, intent resolution, uncertainty restarts, and Serializable
 // read-set tracking are enforced uniformly.
 func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix []byte) ([]KeyValue, error) {
+	dedup, err := t.ScanPrefixKeys(ctx, groupID, prefix)
+	if err != nil || len(dedup) == 0 {
+		return nil, err
+	}
+	vals, founds, err := t.ReadBatch(ctx, groupID, dedup)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]KeyValue, 0, len(dedup))
+	for i, key := range dedup {
+		if founds[i] {
+			results = append(results, KeyValue{Key: bytes.Clone(key), Value: vals[i]})
+		}
+	}
+	return results, nil
+}
+
+// ScanPrefixKeys returns sorted candidate keys including the transaction's
+// staged keys. Callers must still use ReadBatch for MVCC visibility and read
+// tracking, and must not interleave writes while iterating the result.
+func (t *InteractiveTxn) ScanPrefixKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error) {
+	return t.ScanPrefixKeysInto(ctx, groupID, prefix, nil)
+}
+
+// ScanPrefixKeysInto reuses storage for one shard's sorted candidate keys.
+func (t *InteractiveTxn) ScanPrefixKeysInto(ctx context.Context, groupID uint64, prefix []byte, scratch *ScanScratch) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1894,6 +1993,11 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 	}
 	t.touchActivityLocked()
 	var stagedKeys [][]byte
+	if scratch != nil {
+		clear(scratch.keys)
+		stagedKeys = scratch.keys[:0]
+		scratch.keyArena = scratch.keyArena[:0]
+	}
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			g := &t.ws.groups[gidx]
@@ -1903,7 +2007,14 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 				}
 				k := t.ws.slice(g.writes[i].key)
 				if len(prefix) == 0 || bytes.HasPrefix(k, prefix) {
-					stagedKeys = append(stagedKeys, bytes.Clone(k))
+					if scratch == nil {
+						stagedKeys = append(stagedKeys, bytes.Clone(k))
+					} else {
+						start := len(scratch.keyArena)
+						scratch.keyArena = append(scratch.keyArena, k...)
+						end := len(scratch.keyArena)
+						stagedKeys = append(stagedKeys, scratch.keyArena[start:end:end])
+					}
 				}
 			}
 		}
@@ -1920,15 +2031,16 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 		}
 	}
 
-	allKeys := make([][]byte, 0, len(remoteKeys)+len(stagedKeys))
-	allKeys = append(allKeys, remoteKeys...)
-	allKeys = append(allKeys, stagedKeys...)
+	allKeys := append(stagedKeys, remoteKeys...)
+	if scratch != nil {
+		scratch.keys = allKeys
+	}
 	if len(allKeys) == 0 {
 		return nil, nil
 	}
 	slices.SortFunc(allKeys, bytes.Compare)
 
-	dedup := make([][]byte, 0, len(allKeys))
+	dedup := allKeys[:0]
 	var prev []byte
 	for i, key := range allKeys {
 		if i > 0 && bytes.Equal(prev, key) {
@@ -1937,17 +2049,8 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 		prev = key
 		dedup = append(dedup, key)
 	}
-	vals, founds, err := t.ReadBatch(ctx, groupID, dedup)
-	if err != nil {
-		return nil, err
-	}
-	results := make([]KeyValue, 0, len(dedup))
-	for i, key := range dedup {
-		if founds[i] {
-			results = append(results, KeyValue{Key: bytes.Clone(key), Value: vals[i]})
-		}
-	}
-	return results, nil
+	clear(allKeys[len(dedup):])
+	return dedup, nil
 }
 
 // Put stages a key-value write on groupID within the active transaction.

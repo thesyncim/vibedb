@@ -170,7 +170,25 @@ CALL add_range(8, 10, 'green');
 In `INSERT ... VALUES`, unquoted names can refer to inputs, local variables
 and loop counters. Use positional inputs in row expressions, for example
 `UPDATE items SET label = $3 WHERE id = $1`. Qualify columns whose names
-overlap local variables. Each static mutation is prepared once per call plan.
+overlap local variables. Each static statement is prepared once per call plan.
+
+Use `SELECT ... INTO` to read table columns into scalar variables.
+A write can assign its result with `RETURNING ... INTO`. Use `STRICT`
+when exactly one row must match. A static write with multiple returned
+rows raises `P0003` even without `STRICT`.
+
+```sql
+CREATE PROCEDURE rename_if_changed(k INTEGER, v TEXT)
+LANGUAGE plpgsql AS $$
+DECLARE prior TEXT; updated_id INTEGER;
+BEGIN
+  SELECT label INTO STRICT prior FROM items WHERE id = $1;
+  IF prior IS DISTINCT FROM v THEN
+    UPDATE items SET label = $2 WHERE id = $1 RETURNING id INTO updated_id;
+  END IF;
+END;
+$$;
+```
 
 On an RF3 cluster, gateways share procedure definitions through the
 replicated catalog. Each prepared `CALL` checks for replacement or removal
@@ -212,7 +230,18 @@ A protected block can recover from a database error. Its writes roll back
 before the handler runs. Local variables keep their values and earlier
 writes outside the block survive. Match a common named condition such as
 `unique_violation`, a five-character `SQLSTATE`, or `OTHERS`. Combine
-conditions with `OR`. Handlers can read `SQLSTATE` and `SQLERRM`.
+conditions with `OR`. Handlers can read `SQLSTATE` and `SQLERRM`. A bare `RAISE;` rethrows
+the original error. An `EXIT` or `CONTINUE` that leaves a protected
+block releases its savepoint without discarding successful writes.
+
+Use `RAISE EXCEPTION 'message' USING ERRCODE = 'Z9001'` to assign a
+literal error code. Inside a handler, `GET STACKED DIAGNOSTICS`
+copies the caught error into local variables, even when a nested
+declaration shadows `SQLSTATE` or `SQLERRM`.
+
+```sql
+GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE, msg = MESSAGE_TEXT;
+```
 
 ```sql
 CREATE PROCEDURE put_item(k INTEGER, v TEXT) LANGUAGE plpgsql AS $$
@@ -265,15 +294,27 @@ Literal commands and `CASE` expressions with literal alternatives can
 be prepared ahead of time. A prepared call caches at most one runtime
 command. Gateways with role checks prepare runtime commands under the
 current caller on each execution. Multi-statement strings, DDL, returning
-result sets to the caller, bare rethrow and loop jumps out of protected
-blocks remain unsupported.
+result sets to the caller and record-valued targets remain unsupported.
 
 Use the public schema and at most eight input arguments. The procedure
 catalog supports one signature per name. Output parameters, transaction
-control inside a routine, table reads with `SELECT ... INTO`
-and table writes in anonymous blocks are unsupported. File-backed
+control inside a routine and table writes in anonymous blocks are
+unsupported. File-backed
 definitions live in `procedures.json` in the database data directory.
 Keep that file with the database when moving files.
+
+### Distributed result streaming
+
+For eligible interactive transaction reads, the gateway pulls up to
+32 documents at a time. This covers simple unordered column projections
+with row filters, including procedure reads. Closing a result early stops
+the next page request. The transaction keeps its original read timestamp
+and tracks reads for conflict detection. The scan still holds candidate
+keys for one shard at a time.
+
+Ordered, grouped, locking and joined queries, explicit SQL limits and
+suspended PostgreSQL portals use the materialized path. A result budget
+applies across all pages.
 
 ## Row validation triggers
 
@@ -470,8 +511,22 @@ names, as in `ON o.amount=n.previous_amount`. A non-key equality join
 uses a hash index over the changed rows. Duplicate keys produce every
 matching pair. Inequalities (`<`, `<=`, `>`, `>=`, `<>`, `!=`) use a sorted
 index of new rows. Null keys never match. A projection or join emits no
-rows for an empty input. Outer joins, compound predicates and joins
-with other tables are unsupported.
+rows for an empty input. Use `LEFT`, `RIGHT` or `FULL JOIN` to keep
+unmatched rows. The missing side contributes nulls. A `CROSS JOIN`
+emits every pair. A trigger can join the two transition relations
+of its own update. It cannot read unrelated tables.
+
+For example, find old rows with no matching new row in the same group.
+Put the match conditions in `ON` so unmatched rows survive until `HAVING`.
+
+```sql
+INSERT INTO missing_matches(id, matches)
+  SELECT o.id, COUNT(n.id)
+  FROM prior_rows o LEFT JOIN updated_rows n
+    ON o.bucket = n.bucket AND o.id <> n.id
+  GROUP BY o.id
+  HAVING COUNT(n.id) = 0;
+```
 
 For a batch summary, use an aggregate projection from one transition
 alias. The executor keeps one accumulator per expression. For example,
@@ -501,8 +556,10 @@ INSERT INTO payment_counts(amount, n)
 Buffered joins and grouped summaries each have a 64 MiB limit on
 logical intermediate data. Exceeding the limit raises `54000` and
 aborts the statement. A join can still produce many more rows than
-it buffers. Group expressions, `HAVING` and combining a join with
-aggregates are unsupported.
+it buffers. Outer joins, complex predicates and joined aggregates
+share a pair of buffered transition relations per statement. Group
+by column names. Use `WHERE` to filter rows before grouping and
+`HAVING` to filter groups.
 
 ### Trigger function loops
 
