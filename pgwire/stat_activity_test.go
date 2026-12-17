@@ -182,3 +182,25 @@ func TestSchemaJobsAcrossConnections(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedSchemaJobsRefreshOnBind(t *testing.T) {
+	server := newTestServer(t, Options{})
+	worker, inspector := dial(t, server), dial(t, server)
+	for _, c := range []*testClient{worker, inspector} {
+		c.startup(map[string]string{"user": "alice", "database": "appdb"})
+	}
+	inspector.send(msgParse, parseMsg("poll", "SELECT state FROM vibedb_jobs WHERE table_name = 'scores'"))
+	poll := func() []decodedRow {
+		inspector.send(msgBind, bindMsg("", "poll", nil, nil, nil))
+		inspector.send(msgExecute, executeMsg("", 0))
+		inspector.send(msgSync, nil)
+		return rowsOf(t, inspector.until(msgReadyForQuery))
+	}
+	if got := poll(); len(got) != 0 {
+		t.Fatal(got)
+	}
+	commandTagOf(t, worker.query("CREATE TABLE scores (id INTEGER PRIMARY KEY)"))
+	if got := poll(); len(got) != 1 || string(got[0][0]) != "succeeded" {
+		t.Fatal(got)
+	}
+}

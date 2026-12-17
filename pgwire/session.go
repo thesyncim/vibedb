@@ -4452,9 +4452,21 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 		}
 		fixed = p.discoveryRows
 	}
-	if fixed.discovery != nil {
+	if fixed.discovery != nil || fixed.liveJobs != nil {
 		if p.discoveryRows == nil {
-			result, err := s.executeDiscovery(fixed.discovery, p.args)
+			var result *fixedResult
+			var err error
+			if fixed.liveJobs != nil {
+				// Each bound portal sees current job state. Suspended portals
+				// continue reading their own snapshot on subsequent Execute calls.
+				var ok bool
+				result, ok, err = s.virtualCatalogRows(*fixed.liveJobs, false)
+				if err == nil && !ok {
+					return newError(sqlstateInternalError, "job directory unavailable")
+				}
+			} else {
+				result, err = s.executeDiscovery(fixed.discovery, p.args)
+			}
 			if err != nil {
 				return err
 			}
