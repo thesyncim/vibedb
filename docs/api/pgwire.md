@@ -135,25 +135,39 @@ catalog publication and checks that the target schema is still current.
 Ordinary reads and writes bypass the queue. Replica coordination, catalog
 publication and recovery can still cause waits.
 
-Use another idle connection with the same login on the same gateway or
-embedded database to inspect active jobs and recent outcomes.
+Use an idle connection with the same login on any gateway in the cluster
+or on the same embedded database. Backup jobs require backup privileges.
 
 ```sql
-SELECT id, table_name, operation, state FROM vibedb_jobs;
+SELECT id, kind, operation, table_name, state, progress FROM vibedb_jobs;
 SELECT vibedb_cancel_job(12345);
 ```
 
-Replace 12345 with an ID from the first query. A true result means cancellation
-won the race with the first irreversible step. Wait for `cancelled` before
-retrying. False can mean the job is unknown, belongs to another login, has
-finished or already entered `committing`. Distributed builds enter that state
-before reserving a replica shadow. Forwarded commands enter it before sending
-the command. Embedded statements enter it before invoking the storage engine.
+Replace 12345 with an ID from the first query. A true result accepts the
+request. The executor checks it at work boundaries. Wait for `cancelled`
+before retrying. False can mean the job is unknown, belongs to another
+login, has finished or has entered `committing`.
 
-This is a live view with the last 32 outcomes per backend. Restarting clears
-the view. Durable rollout records still drive recovery. A failed statement
-with an uncertain commit outcome requires checking the catalog. Transactional
-DDL batches have separate commit and rollback semantics.
+| Work | Last opportunity to cancel |
+| --- | --- |
+| Distributed index or table rebuild | During shadow construction. The executor discards private replica state before reporting cancellation. |
+| Materialized view refresh with data | Before publishing replacement rows. Readers keep the previous generation on cancellation. |
+| PostgreSQL `COPY FROM STDIN` | Before the first commit. A client can stream CSV from a file or remote source. Chunked imports can retain earlier commits if a later chunk fails. |
+| Gateway backup | Before certification. Staged artifacts may exist. |
+| Immediate embedded DDL or gateway DDL batch | Before execution of the change or batch. |
+
+Progress counts processed rows for imports and populated refreshes, and
+groups for backups. It can lag by a batch. Success inside a transaction
+still depends on the caller committing that transaction.
+
+The directory keeps active jobs and the last 32 outcomes across users,
+filtered by visibility. Memory history lasts for the database lifetime.
+Disk databases persist a companion `.jobs` file. Gateways share a replicated
+directory. When a coordinator restarts, it cleans up tracked private builds
+and records abandoned work as `interrupted` or `cancelled`. If publication
+had begun, `unknown` means to check the catalog or backup status before
+retrying. Recovery does not replay SQL or resume a disconnected input stream.
+
 
 | Operation | What to check |
 | --- | --- |

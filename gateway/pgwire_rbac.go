@@ -438,7 +438,7 @@ func (p *postgresRBACControlStatement) Close() error {
 	return nil
 }
 
-func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
+func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (result driver.Result, resultErr error) {
 	s := p.session
 	if p.closed || s.state == driver.SessionClosed {
 		return driver.Result{}, driver.ErrSessionClosed
@@ -456,6 +456,17 @@ func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (dr
 	var tree sqlast.Statement
 	if err := parser.ParseStatement(&tree, p.text); err != nil {
 		return driver.Result{}, err
+	}
+	if tree.Kind != sqlast.KindSetRole && tree.Kind != sqlast.KindResetRole {
+		jobCtx, j, startErr := s.backend.jobs.Begin(ctx, s.sessionUser, "", tree.Kind.String())
+		if startErr != nil {
+			return driver.Result{}, startErr
+		}
+		ctx = jobCtx
+		defer func() { resultErr = j.Complete(ctx, resultErr) }()
+		if e := SealSchemaJob(ctx); e != nil {
+			return driver.Result{}, e
+		}
 	}
 	mgr := s.backend.rbacManager()
 

@@ -49,9 +49,9 @@ func (s *session) virtualCatalogShim(
 		if err != nil {
 			return nil, true, err
 		}
-		allCols = textCols("id", "table_name", "operation", "state")
+		allCols = textCols("id", "table_name", "operation", "state", "kind", "progress")
 		for _, job := range jobs {
-			allRows = append(allRows, []*string{strPtr(strconv.FormatUint(job.ID, 10)), strPtr(job.Table), strPtr(job.Operation), strPtr(job.State)})
+			allRows = append(allRows, []*string{strPtr(strconv.FormatUint(job.ID, 10)), strPtr(job.Table), strPtr(job.Operation), strPtr(job.State), strPtr(job.Kind), strPtr(strconv.FormatUint(job.Progress, 10))})
 		}
 	case "pg_catalog.pg_stat_activity", "pg_stat_activity":
 		allCols, allRows = buildStatActivityRows(s.server)

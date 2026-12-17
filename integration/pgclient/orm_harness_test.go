@@ -317,6 +317,8 @@ func isPGErrorCode(err error, codes ...string) bool {
 // live 3-node RF3 `vibedb cluster dev` instance running across all TestORM*
 // suites in a single `go test` invocation.
 type sharedORMClusterManager struct {
+	multi   bool
+	peers   []string
 	mu      sync.Mutex
 	started bool
 	initErr error
@@ -373,10 +375,31 @@ func (m *sharedORMClusterManager) startLocked() error {
 		return err
 	}
 	address := listener.Addr().String()
+	pgArgs := []string{"--pg-listen", address}
+	if m.multi {
+		addresses := []string{address}
+		var listeners []net.Listener
+		for range 2 {
+			peer, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				listener.Close()
+				for _, p := range listeners {
+					p.Close()
+				}
+				return err
+			}
+			addresses = append(addresses, peer.Addr().String())
+			m.peers = append(m.peers, fmt.Sprintf("postgres://local@%s/vibedb?sslmode=disable", peer.Addr().String()))
+			listeners = append(listeners, peer)
+		}
+		for _, p := range listeners {
+			p.Close()
+		}
+		pgArgs = []string{"--pg-listens", strings.Join(addresses, ",")}
+	}
 	_ = listener.Close()
 
-	cluster := exec.Command(filepath.Join(bin, "vibedb"), "cluster", "dev",
-		"--root", filepath.Join(root, "state"), "--pg-listen", address)
+	cluster := exec.Command(filepath.Join(bin, "vibedb"), append([]string{"cluster", "dev", "--root", filepath.Join(root, "state")}, pgArgs...)...)
 	output, err := cluster.StdoutPipe()
 	if err != nil {
 		return err
@@ -442,4 +465,38 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	sharedORMCluster.stop()
 	os.Exit(code)
+}
+
+func TestSchemaJobsAcrossGateways(t *testing.T) {
+	if os.Getenv("VIBEDB_TEST_CLUSTER_PGX") != "1" {
+		t.Skip("requires live RF3")
+	}
+	m := sharedORMClusterManager{multi: true}
+	t.Cleanup(m.stop)
+	if err := m.startLocked(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	open := func(dsn string) *pgx.Conn {
+		return (&ormEndpoint{kind: ormEndpointClusterRF3, dsn: dsn}).connectPGXTyped(t, ctx)
+	}
+	owner, writer, observer := open(m.dsn), open(m.peers[0]), open(m.peers[1])
+	if _, err := owner.Exec(ctx, "CREATE TABLE job_shared (id BIGINT PRIMARY KEY, score BIGINT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Exec(ctx, "CREATE INDEX by_shared_score ON job_shared (score)"); err != nil {
+		t.Fatal(err)
+	}
+	var first string
+	for _, conn := range []*pgx.Conn{observer, owner, writer} {
+		var id, state string
+		if err := conn.QueryRow(ctx, "SELECT id, state FROM vibedb_jobs WHERE operation = 'CREATE INDEX'").Scan(&id, &state); err != nil {
+			t.Fatal(err)
+		}
+		if state != "succeeded" || id == "" || first != "" && id != first {
+			t.Fatalf("id=%s state=%s first=%s", id, state, first)
+		}
+		first = id
+	}
 }

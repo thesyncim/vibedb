@@ -2,17 +2,19 @@ package pgwire
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 
-	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -712,7 +714,7 @@ func copyColumnRetainsBytes(col sqldriver.ColumnInfo) bool {
 	}
 }
 
-func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
+func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 	cols, colMap, err := s.resolveCopyColumns(cmd)
 	if err != nil {
 		return err
@@ -753,6 +755,17 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			return asPGError(err)
 		}
 	}
+	var job *dbjob.Job
+	var sealed bool
+	if source, ok := s.sql.(interface {
+		BeginImport(context.Context, string) (context.Context, *dbjob.Job, error)
+	}); ok {
+		ctx, job, err = source.BeginImport(ctx, cmd.table)
+		if err != nil {
+			return asPGError(err)
+		}
+		defer func() { resultErr = job.Complete(ctx, resultErr) }()
+	}
 	rowLimit := copyRowLimit(s.sql)
 	if isSessionLocalStatement(stmt1) {
 		rowLimit = 0
@@ -774,14 +787,14 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	s.w.copyInResponse(formatText, numCols)
 	if err := s.w.flush(); err != nil {
 		if startedTx {
-			_ = s.sql.Rollback(ctx)
+			_ = s.sql.Rollback(context.WithoutCancel(ctx))
 		}
 		return err
 	}
 
 	rollbackIfNeeded := func() {
 		if startedTx {
-			_ = s.sql.Rollback(ctx)
+			_ = s.sql.Rollback(context.WithoutCancel(ctx))
 			startedTx = false
 		}
 	}
@@ -973,6 +986,12 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
 				return asPGError(diskErr)
 			}
+			if job != nil && !sealed {
+				if err := dbjob.Publish(ctx, uint64(rowCount)); err != nil {
+					return asPGError(err)
+				}
+				sealed = true
+			}
 			if commitErr := s.sql.Commit(ctx); commitErr != nil {
 				startedTx = false
 				return asPGError(commitErr)
@@ -984,6 +1003,11 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			startedTx = true
 			chunkRows = 0
 		} else if total := rowCount + int64(batchCount); total > 0 && total%64 == 0 {
+			if job != nil && total%4096 == 0 {
+				if e := job.Report(ctx, uint64(rowCount)); e != nil {
+					return asPGError(e)
+				}
+			}
 			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
 				return asPGError(diskErr)
 			}
@@ -1090,6 +1114,11 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			}
 			if copyErr == nil {
 				copyErr = flushBatch()
+			}
+			if copyErr == nil && job != nil {
+				if e := dbjob.Publish(ctx, uint64(rowCount)); e != nil {
+					copyErr = asPGError(e)
+				}
 			}
 			if copyErr != nil {
 				rollbackIfNeeded()

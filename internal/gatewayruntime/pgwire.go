@@ -49,6 +49,7 @@ type PGUserCredential struct {
 //     RequireTLS unconditionally enforced) AND len(Users) > 0; plaintext or
 //     Trust auth on a non-loopback address fails closed.
 type PGEndpointOptions struct {
+	JobAuthority                    *gateway.ReplicatedCatalogAuthority
 	Address                         string
 	TLSConfig                       *tls.Config
 	Users                           []PGUserCredential
@@ -137,6 +138,7 @@ func startGatewayPostgreSQLWithOptions(
 		NotificationBus: opts.NotificationBus,
 		RBACStore:       opts.RBACStore,
 	}
+	backend.UseSchemaJobs(opts.JobAuthority)
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]
 	}

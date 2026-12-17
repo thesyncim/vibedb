@@ -1,6 +1,6 @@
-// Package schemajob tracks synchronous schema statements. The caller runs the
+// Package dbjob tracks database work. The caller runs the
 // work. No worker, timer or retained SQL text is needed.
-package schemajob
+package dbjob
 
 import (
 	"context"
@@ -9,22 +9,21 @@ import (
 	"slices"
 	"strings"
 	"sync"
-
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 type Info struct {
-	ID                      uint64
-	Table, Operation, State string
+	ID                            uint64
+	Kind, Table, Operation, State string
+	Progress                      uint64
 }
 
-const historyLimit = 32
-
 type Registry struct {
-	mu      sync.Mutex
-	active  []*Job
-	history []entry
-	next    int
+	Store       Store
+	Coordinator string
+	mu          sync.Mutex
+	active      []*Job
+	history     []entry
+	next        int
 }
 type entry struct {
 	Info
@@ -37,42 +36,6 @@ type Job struct {
 	ready    chan struct{}
 }
 type key struct{}
-
-func Target(s *sqlast.Statement) (string, string) {
-	if s != nil {
-		switch s.Kind {
-		case sqlast.KindCreateTable:
-			if s.CreateTable != nil {
-				return s.CreateTable.Table, "CREATE TABLE"
-			}
-		case sqlast.KindDropTable:
-			if s.DropTable != nil {
-				return s.DropTable.Table, "DROP TABLE"
-			}
-		case sqlast.KindAlterTable:
-			if s.AlterTable != nil {
-				return s.AlterTable.Table, "ALTER TABLE"
-			}
-		case sqlast.KindTruncate:
-			if s.Truncate != nil && len(s.Truncate.Tables) <= 1 {
-				table := s.Truncate.Table
-				if len(s.Truncate.Tables) == 1 {
-					table = s.Truncate.Tables[0]
-				}
-				return table, "TRUNCATE"
-			}
-		case sqlast.KindCreateIndex:
-			if s.CreateIndex != nil {
-				return s.CreateIndex.Table, "CREATE INDEX"
-			}
-		case sqlast.KindDropIndex:
-			if s.DropIndex != nil {
-				return s.DropIndex.Table, "DROP INDEX"
-			}
-		}
-	}
-	return "", ""
-}
 
 // Committing reports whether this statement is part of an already sealed
 // operation on this table, such as the CREATE inside CREATE TABLE AS SELECT.
@@ -97,7 +60,7 @@ func newID() uint64 {
 func (r *Registry) TryStartSealed(ctx context.Context, j *Job, owner, table, op string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.active) != 0 || ctx.Err() != nil {
+	if r.Store != nil || len(r.active) != 0 || ctx.Err() != nil {
 		return false
 	}
 	if j.Table != table {
@@ -113,6 +76,7 @@ func (r *Registry) TryStartSealed(ctx context.Context, j *Job, owner, table, op 
 		copy(h, r.history)
 		r.history = h
 	}
+	j.Kind = Schema
 	j.ID, j.Operation, j.State, j.registry = newID(), op, "committing", r
 	r.active = append(r.active, j)
 	return true
@@ -120,8 +84,11 @@ func (r *Registry) TryStartSealed(ctx context.Context, j *Job, owner, table, op 
 
 // Start queues same-table requests in admission order. Only waiters need a channel.
 func (r *Registry) Start(ctx context.Context, owner, table, op string) (context.Context, *Job) {
+	return r.start(ctx, owner, Schema, table, op)
+}
+func (r *Registry) start(ctx context.Context, owner, kind, table, op string) (context.Context, *Job) {
 	ctx, cancel := context.WithCancel(ctx)
-	j := &Job{registry: r, cancel: cancel, entry: entry{Info{newID(), strings.Clone(table), op, "queued"}, strings.Clone(owner)}}
+	j := &Job{registry: r, cancel: cancel, entry: entry{Info{ID: newID(), Kind: kind, Table: strings.Clone(table), Operation: op, State: "queued"}, strings.Clone(owner)}}
 	r.mu.Lock()
 	for _, other := range r.active {
 		if other.Table == table {
@@ -148,6 +115,13 @@ func (r *Registry) Start(ctx context.Context, owner, table, op string) (context.
 // Seal orders the last cancellation check with the first irreversible action.
 func Seal(ctx context.Context) error {
 	if j, _ := ctx.Value(key{}).(*Job); j != nil {
+		if j.registry.Store != nil {
+			err := transition(ctx, j, "", true)
+			if err == nil {
+				j.State = "committing"
+			}
+			return err
+		}
 		r := j.registry
 		r.mu.Lock()
 		defer r.mu.Unlock()

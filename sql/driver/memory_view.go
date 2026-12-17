@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -242,6 +243,11 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
+	}
+	if old != nil {
+		if err := dbjob.Publish(ctx, uint64(count)); err != nil {
+			return nil, err
+		}
 	}
 	if _, ok := c.temps.readSnapshot.Table(name); ok {
 		c.temps.readSnapshot = store.DatabaseSnapshot{}

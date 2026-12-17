@@ -272,7 +272,7 @@ type liveRF3MatViewHarness struct {
 	userNode    rafttransport.NodeID
 	userAuth    serviceauthz.Authority
 
-	mu          sync.Mutex
+	mu           sync.Mutex
 	nextAlloc    uint64
 	nextPort     int
 	nextSalt     byte
@@ -363,12 +363,12 @@ func newLiveRF3MatViewHarness(t *testing.T) *liveRF3MatViewHarness {
 	}
 
 	h := &liveRF3MatViewHarness{
-		t:           t,
-		tlsAuth:     tlsAuth,
-		domain:      domain,
-		gatewayNode: gatewayNode,
-		userNode:    userNode,
-		userAuth:    userAuth,
+		t:            t,
+		tlsAuth:      tlsAuth,
+		domain:       domain,
+		gatewayNode:  gatewayNode,
+		userNode:     userNode,
+		userAuth:     userAuth,
 		nextAlloc:    10,
 		nextPort:     31000,
 		nextSalt:     0x40,
@@ -1166,4 +1166,79 @@ func TestLiveRF3MaterializedViewBatchChunkingAndDistributedTxnOnlyBackend(t *tes
 	if len(constRows) != 1 || constRows[0][0] != "42" || constRows[0][1] != `"hello"` {
 		t.Fatalf("mv_const = %v, want [[42 \"hello\"]]", constRows)
 	}
+}
+
+func TestRefreshJobCancelBeforePublish(t *testing.T) {
+	h := newLiveRF3MatViewHarness(t)
+	server, b := h.openServer(t, nil, true)
+	defer server.Close()
+	ctx := t.Context()
+	s, err := b.OpenSession(ctx, pgwire.SessionIdentity{User: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	inspector, err := b.OpenSession(ctx, pgwire.SessionIdentity{User: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inspector.Close()
+	exec := func(text string) {
+		if _, err := s.Exec(ctx, text); err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+	}
+	exec("INSERT INTO customers (id, name, tier) VALUES (1, 'Alice', 'gold')")
+	exec("CREATE MATERIALIZED VIEW frozen AS SELECT id FROM customers")
+	old, ok := b.viewRegistry().lookupRelation("frozen")
+	if !ok {
+		t.Fatal("missing materialized view")
+	}
+	exec("INSERT INTO customers (id, name, tier) VALUES (2, 'Bob', 'silver')")
+	write := b.Write
+	cancelled := false
+	b.Write = func(c context.Context, a serviceauthz.Authority, q Query) (*Result, error) {
+		result, err := write(c, a, q)
+		if err != nil {
+			return result, err
+		}
+		jobs, e := inspector.Jobs(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, j := range jobs {
+			if j.Operation == "REFRESH MATERIALIZED VIEW" && j.State == "running" && j.Table == "frozen" {
+				cancelled, e = inspector.CancelJob(ctx, j.ID)
+				if e != nil {
+					t.Fatal(e)
+				}
+				break
+			}
+		}
+		return result, nil
+	}
+	if _, err := s.Exec(ctx, "REFRESH MATERIALIZED VIEW frozen"); !cancelled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled=%v err=%v", cancelled, err)
+	}
+	b.Write = write
+	cur, _ := b.viewRegistry().lookupRelation("frozen")
+	if cur.BackingTable != old.BackingTable {
+		t.Fatal("published cancelled generation")
+	}
+	check := func(want int64) {
+		rows, err := inspector.Query(ctx, "SELECT COUNT(*) FROM frozen")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatal("no count")
+		}
+		if n, ok := rows.Cell(0).Int64(); !ok || n != want {
+			t.Fatalf("rows=%d want %d", n, want)
+		}
+	}
+	check(1)
+	exec("REFRESH MATERIALIZED VIEW frozen")
+	check(2)
 }

@@ -537,3 +537,75 @@ func TestReplicatedSchemaDDLShadowBundleRestartBetweenRelationCommits(t *testing
 		t.Fatalf("new global locator missing: %q %v", got, err)
 	}
 }
+
+func TestSchemaJobDiscardShadow(t *testing.T) {
+	_, db, base, identity, claim := schemaDDLJournalFixture(t)
+	ctx := t.Context()
+	op := [32]byte{91}
+	_, err := claim.BuildReplicatedSchemaDDLShadow(ctx, op, "CREATE INDEX old_index ON docs (city)", 100, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaShadowApply(t, claim, db, base, 4, `{"id":"one","city":"Porto"}`)
+	if err := claim.DiscardReplicatedSchemaDDLShadow(ctx, [32]byte{92}); !errors.Is(err, ErrReplicatedSchemaDDLConflict) {
+		t.Fatalf("foreign discard: %v", err)
+	}
+	for range 2 {
+		if err := claim.DiscardReplicatedSchemaDDLShadow(ctx, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if claim.Applied() != 4 || !reflect.DeepEqual(identity, claim.identity) || claim.schemaCapture != nil || claim.database.replicatedCaptureTable.Len() != 0 {
+		t.Fatal("source changed or capture retained")
+	}
+	schemaShadowApply(t, claim, db, base, 5, `{"id":"two","city":"Porto"}`)
+	next, err := claim.BuildReplicatedSchemaDDLShadow(ctx, [32]byte{93}, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSchemaShadowRows(t, claim, next, 2, "Porto", 2)
+}
+
+func TestSchemaJobRecoverInterruptedDiscard(t *testing.T) {
+	path, db, base, identity, claim := schemaDDLJournalFixture(t)
+	ctx := t.Context()
+	op := [32]byte{111}
+	_, err := claim.BuildReplicatedSchemaDDLShadow(ctx, op, "CREATE INDEX old_index ON docs (city)", 100, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaShadowApply(t, claim, db, base, 4, `{"id":"one","city":"Porto"}`)
+	interrupted := errors.New("stop after capture batch")
+	schemaDDLShadowFaultHook = func(stage string) error {
+		if stage == "discard-batch" {
+			return interrupted
+		}
+		return nil
+	}
+	err = claim.DiscardReplicatedSchemaDDLShadow(ctx, op)
+	schemaDDLShadowFaultHook = nil
+	if !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	if err := errors.Join(claim.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenReplicatedShardStoreWithApply(path, base, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	claim, _, err = reopened.OpenReplicatedApply(base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Close()
+	if claim.Applied() != 4 || claim.schemaCapture != nil || claim.database.replicatedCaptureTable.Len() != 0 {
+		t.Fatal("capture survived restart")
+	}
+	next, err := claim.BuildReplicatedSchemaDDLShadow(ctx, [32]byte{112}, "CREATE INDEX by_city ON docs (city)", 100, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSchemaShadowRows(t, claim, next, 1, "Porto", 1)
+}

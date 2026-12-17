@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -612,6 +614,11 @@ func (s *postgresSession) insertMatViewRows(
 			}
 		}
 		start = end
+		if dbjob.Tracking(ctx) && start < len(rows) {
+			if err := dbjob.Report(ctx, uint64(start)); err != nil {
+				return err
+			}
+		}
 	}
 
 	if s.backend.DistributedTxn != nil && s.backend.DistributedTxn.ActiveTxnCount() == 0 {
@@ -831,6 +838,9 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 	}
 
 	if stmt.WithNoData {
+		if err := dbjob.Seal(ctx); err != nil {
+			return driver.Result{}, err
+		}
 		updated := cloneViewInfo(prev)
 		updated.Populated = false
 
@@ -873,18 +883,34 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 
 	// 2. Provision a fresh generation backing table, recreate any indexes, and populate it.
 	newBacking := allocateBackingTableName(name, prev.BackingTable, s.hasPhysicalClusterTable)
-	if err := s.backend.DDL(ctx, s.authority, buildMatViewCreateTableSQL(newBacking, prev.Outputs)); err != nil {
+	// The private generation can be dropped until the view pointer changes.
+	child := dbjob.Child(ctx)
+	if err := dbjob.Report(ctx, 0); err != nil {
 		return driver.Result{}, err
 	}
-	if err := s.recreateMatViewIndexes(ctx, prev.BackingTable, newBacking); err != nil {
-		s.dropMatViewBackingBestEffort(ctx, newBacking)
+	if err := s.backend.DDL(child, s.authority, buildMatViewCreateTableSQL(newBacking, prev.Outputs)); err != nil {
 		return driver.Result{}, err
 	}
-	if len(rows) > 0 {
-		if err := s.insertMatViewRows(ctx, newBacking, prev.Outputs, rows); err != nil {
-			s.dropMatViewBackingBestEffort(ctx, newBacking)
-			return driver.Result{}, err
+	abort := func(cause error) (driver.Result, error) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterMatViewCleanupWait)
+		defer cancel()
+		err := s.backend.DDL(dbjob.Child(cleanup), s.authority, "DROP TABLE IF EXISTS "+quoteSQLIdentifier(newBacking))
+		if err == nil {
+			err = dbjob.Cleared(cleanup)
 		}
+		return driver.Result{}, errors.Join(cause, err)
+	}
+	if err := dbjob.TrackCheckpoint(ctx, "view:"+newBacking); err != nil {
+		return abort(err)
+	}
+	if err := s.recreateMatViewIndexes(child, prev.BackingTable, newBacking); err != nil {
+		return abort(err)
+	}
+	if err := s.insertMatViewRows(ctx, newBacking, prev.Outputs, rows); err != nil {
+		return abort(err)
+	}
+	if err := dbjob.Publish(ctx, uint64(len(rows))); err != nil {
+		return abort(err)
 	}
 
 	// 3. Atomically switch the live backing table pointer and persist durably.
@@ -898,7 +924,7 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
 			reg.views[name] = prev
 			reg.mu.Unlock()
-			s.dropMatViewBackingBestEffort(ctx, newBacking)
+			s.dropMatViewBackingBestEffort(child, newBacking)
 			return driver.Result{}, err
 		}
 	}
@@ -907,7 +933,7 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 
 	// 4. Retire the old backing table after the new snapshot is live and durable.
 	if prev.BackingTable != "" && prev.BackingTable != newBacking {
-		s.dropMatViewBackingBestEffort(ctx, prev.BackingTable)
+		s.dropMatViewBackingBestEffort(child, prev.BackingTable)
 	}
 	return driver.Result{}, nil
 }
@@ -1155,4 +1181,11 @@ func expandVirtualPGMatviewsStar(text string, tree *sqlast.SelectStmt) (string, 
 		return text, false
 	}
 	return expanded, true
+}
+
+// IsRefreshBacking checks that a recovery record names a generated backing
+// table for this specific view.
+func IsRefreshBacking(view, table string) bool {
+	gen := parseBackingTableGeneration(table)
+	return gen != 0 && clusterMatViewBackingTableName(view, gen) == table
 }

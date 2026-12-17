@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -80,6 +81,7 @@ type sequentialSchemaReplica struct {
 }
 
 type sequentialSchemaFixture struct {
+	afterShadow        func()
 	t                  *testing.T
 	mu                 sync.Mutex
 	authorityIdentity  serviceauthz.Authority
@@ -539,7 +541,7 @@ func (f *sequentialSchemaFixture) OpenShardControl(ctx context.Context, node raf
 			_ = target.controlSvc.Serve(ctx, serverConn)
 		case schemainstall.BuildRequestDiscriminator(),
 			schemainstall.BuildResumeRequestDiscriminator(),
-			schemainstall.BuildShadowRequestDiscriminator():
+			schemainstall.DiscardShadowRequestDiscriminator(), schemainstall.BuildShadowRequestDiscriminator():
 			_ = target.buildSvc.Serve(ctx, serverConn)
 		default:
 			_ = serverRaw.Close()
@@ -826,6 +828,15 @@ func (f *sequentialSchemaFixture) settlePriorLocked(ctx context.Context, rep *se
 	}
 }
 
+func (rep *sequentialSchemaReplica) DiscardSchemaShadow(ctx context.Context, r schemainstall.BuildRequest) error {
+	rep.mu.Lock()
+	defer rep.mu.Unlock()
+	if rep.fenced || rep.apply == nil {
+		return schemainstall.ErrConflict
+	}
+	return rep.apply.DiscardReplicatedSchemaDDLShadow(ctx, r.Operation)
+}
+
 func (rep *sequentialSchemaReplica) BuildSchemaShadow(ctx context.Context, request schemainstall.BuildRequest, sql string) (bool, error) {
 	if _, err := schemainstall.BuildRequestDigest(request); err != nil || !request.Shadow ||
 		uint64(len(sql)) != request.SQLBytes || sha256.Sum256([]byte(sql)) != request.SQLDigest {
@@ -852,6 +863,9 @@ func (rep *sequentialSchemaReplica) BuildSchemaShadow(ctx context.Context, reque
 		return false, errors.Join(err, schemainstall.ErrConflict)
 	}
 	shadow, err := rep.apply.BuildReplicatedSchemaDDLShadow(ctx, request.Operation, sql, 1<<16, 16<<20)
+	if err == nil && rep.fixture.afterShadow != nil {
+		rep.fixture.afterShadow()
+	}
 	return shadow.NoOp, err
 }
 
@@ -1402,4 +1416,58 @@ func TestGatewaySchemaDDLIndependentQueues(t *testing.T) {
 		t.Fatal("leaked jobs")
 	}
 	q.endRecovery()
+}
+
+func TestSchemaJobCancelAfterShadowRF3(t *testing.T) {
+	f := newSequentialSchemaFixture(t)
+	owner := dbjob.Registry{Store: f.authority, Coordinator: "owner"}
+	peer := dbjob.Registry{Store: f.authority, Coordinator: "peer"}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	jobCtx, j, err := owner.Begin(ctx, "alice", "prisma_mig_target", "CREATE INDEX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	f.afterShadow = func() {
+		once.Do(func() {
+			close(started)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		})
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := f.runtime.Execute(jobCtx, "CREATE INDEX old_score ON prisma_mig_target (score)")
+		done <- j.Complete(jobCtx, err)
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("before shadow: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	jobs, err := peer.Inspect(ctx, "alice")
+	if err != nil || len(jobs) != 1 || jobs[0].ID != j.ID {
+		t.Fatalf("jobs=%+v err=%v", jobs, err)
+	}
+	if ok, err := peer.RequestCancel(ctx, "alice", j.ID); !ok || err != nil {
+		t.Fatalf("cancel=%v err=%v", ok, err)
+	}
+	close(resume)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("result=%v", err)
+	}
+	jobs, err = peer.Inspect(ctx, "alice")
+	if err != nil || len(jobs) != 1 || jobs[0].State != "cancelled" {
+		t.Fatalf("jobs=%+v err=%v", jobs, err)
+	}
+	if err := f.runtime.Execute(ctx, "CREATE INDEX new_score ON prisma_mig_target (score)"); err != nil {
+		t.Fatal(err)
+	}
 }

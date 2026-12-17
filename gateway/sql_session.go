@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -288,14 +290,20 @@ func (s *SQLSession) Tables(ctx context.Context) ([]driver.TableInfo, error) {
 }
 
 func (s *SQLSession) Jobs(ctx context.Context) ([]driver.JobInfo, error) {
-	if err := s.ready(ctx); err != nil {
-		return nil, err
+	if s == nil || s.session == nil {
+		return nil, driver.ErrSessionClosed
+	}
+	if ctx == nil {
+		return nil, errors.New("vibedb: nil context")
 	}
 	return s.session.Jobs(ctx)
 }
 func (s *SQLSession) CancelJob(ctx context.Context, id uint64) (bool, error) {
-	if err := s.ready(ctx); err != nil {
-		return false, err
+	if s == nil || s.session == nil {
+		return false, driver.ErrSessionClosed
+	}
+	if ctx == nil {
+		return false, errors.New("vibedb: nil context")
 	}
 	return s.session.CancelJob(ctx, id)
 }
@@ -303,11 +311,15 @@ func (s *postgresSession) Jobs(ctx context.Context) ([]driver.JobInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return s.backend.jobs.List(s.sessionUser), nil
+	return s.backend.jobs.InspectWithBackups(ctx, s.sessionUser, s.capabilities&serviceauthz.CapabilityBackup != 0)
 }
 func (s *postgresSession) CancelJob(ctx context.Context, id uint64) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return s.backend.jobs.Cancel(s.sessionUser, id), nil
+	return s.backend.jobs.CancelWithBackups(ctx, s.sessionUser, id, s.capabilities&serviceauthz.CapabilityBackup != 0)
+}
+
+func (s *postgresSession) BeginImport(ctx context.Context, table string) (context.Context, *dbjob.Job, error) {
+	return s.backend.jobs.Admit(ctx, s.sessionUser, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})
 }

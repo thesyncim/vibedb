@@ -170,3 +170,25 @@ func (m *Machine) reclaimRetiredCaptureLocked(header [32]byte, limit int) (bool,
 	}
 	return done, nil
 }
+
+// DiscardUnpublishedCapture removes a single batch of a cancelled schema
+// copy. The caller must durably record the exact header before detaching.
+// Unlike retired cutovers, the source generation must still be serving.
+func (m *Machine) DiscardUnpublishedCapture(expected TransitionCapture, header [32]byte, source uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkUsable(); err != nil {
+		return false, err
+	}
+	table := m.reservedCaptureTarget.Table
+	if !m.initialized || table == nil || source != m.binding.SchemaGeneration || source == 0 || m.retiredCaptureBacklog || m.capture != nil && m.capture != expected {
+		return false, ErrTransitionCapture
+	}
+	var key [8]byte
+	raw, found, err := table.AppendRaw(nil, key[:])
+	if err != nil || !found || sha256.Sum256(raw) != header {
+		return false, errors.Join(err, ErrTransitionCapture)
+	}
+	m.capture, m.captureBuffer, m.captureChanges = nil, nil, nil
+	return m.reclaimRetiredCaptureLocked(header, 256)
+}

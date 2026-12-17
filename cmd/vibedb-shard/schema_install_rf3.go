@@ -229,6 +229,26 @@ const (
 	rf3SchemaCaptureMaxBytes   = 256 << 20
 )
 
+func (a *rf3SchemaActivator) DiscardSchemaShadow(ctx context.Context, r schemainstall.BuildRequest) error {
+	if _, err := schemainstall.BuildRequestDigest(r); err != nil || !r.Discard {
+		return schemainstall.ErrInvalid
+	}
+	state, err := a.generation(schemainstall.Request{Group: r.Group})
+	if err != nil {
+		return err
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.quiesced || state.apply == nil || state.base.Binding.AllocationGeneration != uint64(r.AllocationGeneration) || state.base.Binding.Authority.SchemaGeneration != r.FromSchemaGeneration {
+		return schemainstall.ErrConflict
+	}
+	digest, err := state.apply.RangeSplitRelationManifestDigest()
+	if err != nil || digest != r.FromRelationManifestDigest {
+		return errors.Join(err, schemainstall.ErrConflict)
+	}
+	return state.apply.DiscardReplicatedSchemaDDLShadow(ctx, r.Operation)
+}
+
 func (a *rf3SchemaActivator) BuildSchemaShadow(ctx context.Context, request schemainstall.BuildRequest, sql string) (bool, error) {
 	_, err := schemainstall.BuildRequestDigest(request)
 	if err != nil || !request.Shadow || uint64(len(sql)) != request.SQLBytes || sha256.Sum256([]byte(sql)) != request.SQLDigest {

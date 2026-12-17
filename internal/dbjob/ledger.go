@@ -1,0 +1,435 @@
+package dbjob
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// Store swaps the whole bounded directory at one linearization point. Load
+// must see committed writes, including those from other coordinators.
+type Store interface {
+	LoadJobs(context.Context) ([]byte, error)
+	SwapJobs(ctx context.Context, old, next []byte) (bool, error)
+}
+
+const MaxBytes = 256 << 10
+const historyLimit = 32
+
+type Record struct {
+	Info
+	Owner       string
+	Coordinator string
+	Checkpoint  string
+}
+type directory struct {
+	Revision uint64
+	Active   []Record
+	History  []Record
+}
+
+var ErrJobLost = errors.New("database job no longer active")
+var ErrJobDirectory = errors.New("invalid or full database job directory")
+
+func load(ctx context.Context, s Store) (directory, []byte, error) {
+	raw, err := s.LoadJobs(ctx)
+	var d directory
+	if err != nil {
+		return d, nil, err
+	}
+	if len(raw) > MaxBytes || len(raw) > 0 && (decode(raw, &d) != nil || d.Revision == 0 || len(d.History) > historyLimit) {
+		return d, nil, ErrJobDirectory
+	}
+	return d, raw, nil
+}
+func (d *directory) index(id uint64) int {
+	return slices.IndexFunc(d.Active, func(a Record) bool { return a.ID == id })
+}
+func (d *directory) finish(i int, state string) {
+	rec := d.Active[i]
+	rec.State = state
+	rec.Checkpoint = ""
+	d.Active = slices.Delete(d.Active, i, i+1)
+	if len(d.History) == historyLimit {
+		d.History = slices.Delete(d.History, 0, 1)
+	}
+	d.History = append(d.History, rec)
+}
+func update(ctx context.Context, s Store, change func(*directory) (bool, error)) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		d, raw, err := load(ctx, s)
+		if err != nil {
+			return err
+		}
+		changed, err := change(&d)
+		if err != nil || !changed {
+			return err
+		}
+		d.Revision++
+		next, err := encode(&d)
+		if err != nil || len(next) > MaxBytes {
+			return errors.Join(ErrJobDirectory, err)
+		}
+		swapped, err := s.SwapJobs(ctx, raw, next)
+		if err != nil || swapped {
+			return err
+		}
+	}
+}
+
+func (r *Registry) Inspect(ctx context.Context, user string) ([]Info, error) {
+	return r.InspectWithBackups(ctx, user, false)
+}
+func (r *Registry) InspectWithBackups(ctx context.Context, user string, backups bool) ([]Info, error) {
+	if r.Store == nil {
+		return r.List(user), nil
+	}
+	d, _, err := load(ctx, r.Store)
+	if err != nil {
+		return nil, err
+	}
+	var out []Info
+	for _, records := range [][]Record{d.Active, d.History} {
+		for _, rec := range records {
+			if (rec.Kind == Backup && backups) || (rec.Kind != Backup && rec.Owner == user) {
+				out = append(out, rec.Info)
+			}
+		}
+	}
+	return out, nil
+}
+func (r *Registry) RequestCancel(ctx context.Context, user string, id uint64) (bool, error) {
+	return r.CancelWithBackups(ctx, user, id, false)
+}
+func (r *Registry) CancelWithBackups(ctx context.Context, user string, id uint64, backups bool) (bool, error) {
+	if r.Store == nil {
+		return r.Cancel(user, id), nil
+	}
+	accepted := false
+	err := update(ctx, r.Store, func(d *directory) (bool, error) {
+		accepted = false
+		i := d.index(id)
+		if i < 0 || (d.Active[i].Kind == Backup && !backups) || (d.Active[i].Kind != Backup && d.Active[i].Owner != user) {
+			return false, nil
+		}
+		a := &d.Active[i]
+		switch a.State {
+		case "queued":
+			d.finish(i, "cancelled")
+		case "running":
+			a.State = "cancelling"
+		default:
+			return false, nil
+		}
+		accepted = true
+		return true, nil
+	})
+	return accepted && err == nil, err
+}
+
+const (
+	Schema = "schema"
+	Import = "import"
+	Backup = "backup"
+)
+
+type Spec struct{ Kind, Table, Operation string }
+
+func (r *Registry) Begin(ctx context.Context, user, table, op string) (context.Context, *Job, error) {
+	return r.Admit(ctx, user, Spec{Schema, table, op})
+}
+func (r *Registry) Admit(ctx context.Context, user string, spec Spec) (context.Context, *Job, error) {
+	table, op := spec.Table, spec.Operation
+	if spec.Kind == "" || op == "" {
+		return ctx, nil, ErrJobDirectory
+	}
+	if r.Store == nil {
+		c, j := r.start(ctx, user, spec.Kind, table, op)
+		if err := c.Err(); err != nil {
+			j.Finish(err)
+			return ctx, nil, err
+		}
+		return c, j, nil
+	}
+	var b [8]byte
+	rand.Read(b[:])
+	id := binary.BigEndian.Uint64(b[:])>>1 | 1
+	a := Record{Info: Info{ID: id, Kind: spec.Kind, Table: table, Operation: op}, Owner: user, Coordinator: r.Coordinator}
+	first := true
+	for {
+		err := update(ctx, r.Store, func(d *directory) (bool, error) {
+			i := d.index(id)
+			if first {
+				if i >= 0 {
+					return false, ErrJobDirectory
+				}
+				i = len(d.Active)
+			} else if i < 0 {
+				return false, context.Canceled
+			}
+			a.State = "running"
+			for _, prev := range d.Active[:i] {
+				if prev.Table == table {
+					a.State = "queued"
+					break
+				}
+			}
+			if first {
+				// Leave enough space for every admitted job to persist a checkpoint ID
+				// and a terminal outcome even when the directory is under pressure.
+				if len(d.Active) >= maxActive {
+					return false, ErrJobDirectory
+				}
+				d.Active = append(d.Active, a)
+			} else if a.State == "queued" {
+				return false, nil
+			} else {
+				d.Active[i] = a
+			}
+			return true, nil
+		})
+		if err != nil {
+			if !first {
+				err = errors.Join(err, (&Job{entry: entry{Info: a.Info}, registry: r}).Complete(ctx, err))
+			}
+			return ctx, nil, err
+		}
+		if a.State == "running" {
+			j := &Job{entry: entry{Info: a.Info, owner: user}, registry: r}
+			return context.WithValue(ctx, key{}, j), j, nil
+		}
+		first = false
+		select {
+		case <-ctx.Done():
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (j *Job) Complete(ctx context.Context, result error) error {
+	if j.registry.Store == nil {
+		j.Finish(result)
+		return result
+	}
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	err := update(finish, j.registry.Store, func(d *directory) (bool, error) {
+		i := d.index(j.ID)
+		if i < 0 {
+			return false, nil
+		}
+		d.Active[i].Progress = max(j.Progress, d.Active[i].Progress)
+		rec := d.Active[i]
+		if rec.Checkpoint != "" && rec.State != "committing" {
+			if rec.State != "cancelling" {
+				d.Active[i].State = "cleaning"
+			}
+			return true, nil
+		}
+		state := "succeeded"
+		if rec.State == "cancelling" || errors.Is(result, context.Canceled) && rec.State != "committing" {
+			state = "cancelled"
+		} else if result != nil {
+			state = "failed"
+		}
+		d.finish(i, state)
+		return true, nil
+	})
+	if err != nil {
+		return errors.Join(result, fmt.Errorf("record database job outcome: %w", err))
+	}
+	return result
+}
+
+func ID(ctx context.Context) uint64 {
+	if j, _ := ctx.Value(key{}).(*Job); j != nil && j.registry.Store != nil && j.State != "committing" {
+		return j.ID
+	}
+	return 0
+}
+func (r *Registry) Attach(ctx context.Context, id uint64, sender string) (context.Context, error) {
+	if id == 0 {
+		return ctx, nil
+	}
+	if r.Store == nil {
+		return ctx, ErrJobLost
+	}
+	var info Info
+	err := update(ctx, r.Store, func(d *directory) (bool, error) {
+		i := d.index(id)
+		if i < 0 || d.Active[i].State != "running" {
+			return false, context.Canceled
+		}
+		info = d.Active[i].Info
+		if d.Active[i].Coordinator != sender || sender == r.Coordinator {
+			return false, ErrJobLost
+		}
+		d.Active[i].Coordinator = r.Coordinator
+		return true, nil
+	})
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, key{}, &Job{entry: entry{Info: info}, registry: r}), nil
+}
+
+func transition(ctx context.Context, j *Job, checkpoint string, seal bool) error {
+	return update(ctx, j.registry.Store, func(d *directory) (bool, error) {
+		i := d.index(j.ID)
+		if i < 0 {
+			return false, ErrJobLost
+		}
+		rec := &d.Active[i]
+		if rec.State == "committing" {
+			return false, nil
+		}
+		if rec.State != "running" {
+			return false, context.Canceled
+		}
+		if seal {
+			rec.Progress = max(j.Progress, rec.Progress)
+			rec.State = "committing"
+		} else if rec.Checkpoint == checkpoint {
+			return false, nil
+		} else {
+			rec.Checkpoint = checkpoint
+		}
+		return true, nil
+	})
+}
+
+func Tracking(ctx context.Context) bool {
+	j, _ := ctx.Value(key{}).(*Job)
+	return j != nil && j.registry.Store != nil && j.State != "committing"
+}
+func TrackCheckpoint(ctx context.Context, operation string) error {
+	j, _ := ctx.Value(key{}).(*Job)
+	if j == nil || j.registry.Store == nil {
+		return ctx.Err()
+	}
+	return transition(ctx, j, operation, false)
+}
+
+func Cleared(ctx context.Context) error {
+	j, _ := ctx.Value(key{}).(*Job)
+	if j == nil || j.registry.Store == nil {
+		return nil
+	}
+	id, r := j.ID, j.registry
+	return update(ctx, r.Store, func(d *directory) (bool, error) {
+		i := d.index(id)
+		if i < 0 {
+			return false, nil
+		}
+		if d.Active[i].State == "committing" {
+			return false, ErrJobLost
+		}
+		d.Active[i].Checkpoint = ""
+		return true, nil
+	})
+}
+
+// Recover settles abandoned statements without replaying SQL. The engine
+// resolves uncertain commits through its own catalog recovery protocol.
+func (r *Registry) Recover(ctx context.Context, discard func(context.Context, Record) error) error {
+	if r.Store == nil {
+		return nil
+	}
+	d, _, err := load(ctx, r.Store)
+	if err != nil {
+		return err
+	}
+	for _, a := range d.Active {
+		if a.Coordinator != r.Coordinator {
+			continue
+		}
+		if a.Checkpoint != "" && a.State != "committing" {
+			if discard == nil {
+				return ErrJobLost
+			}
+			if err := discard(ctx, a); err != nil {
+				return err
+			}
+		}
+		if err := update(ctx, r.Store, func(d *directory) (bool, error) {
+			i := d.index(a.ID)
+			if i < 0 {
+				return false, nil
+			}
+			state := "interrupted"
+			if d.Active[i].State == "cancelling" {
+				state = "cancelled"
+			}
+			if d.Active[i].State == "committing" {
+				state = "unknown"
+			}
+			d.finish(i, state)
+			return true, nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Report records monotonic progress at an operation-selected batch boundary.
+// The final value is always included in the terminal record.
+func (j *Job) Report(ctx context.Context, n uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if j.registry.Store == nil {
+		j.registry.mu.Lock()
+		defer j.registry.mu.Unlock()
+		j.Progress = max(n, j.Progress)
+		return ctx.Err()
+	}
+	j.Progress = max(j.Progress, n)
+	return update(ctx, j.registry.Store, func(d *directory) (bool, error) {
+		i := d.index(j.ID)
+		if i < 0 {
+			return false, ErrJobLost
+		}
+		a := &d.Active[i]
+		if a.State == "cancelling" {
+			return false, context.Canceled
+		}
+		if n <= a.Progress {
+			return false, nil
+		}
+		a.Progress = n
+		return true, nil
+	})
+}
+
+func Report(ctx context.Context, n uint64) error {
+	if j, _ := ctx.Value(key{}).(*Job); j != nil {
+		return j.Report(ctx, n)
+	}
+	return ctx.Err()
+}
+
+// Child keeps cancellation and authority but isolates the commit boundary
+// of a private physical change from its parent job.
+func Child(ctx context.Context) context.Context {
+	return context.WithValue(ctx, key{}, (*Job)(nil))
+}
+
+// Publish closes cancellation and records the final count in one write.
+func Publish(ctx context.Context, n uint64) error {
+	if j, _ := ctx.Value(key{}).(*Job); j != nil {
+		if j.registry.Store != nil {
+			j.Progress = max(j.Progress, n)
+		} else if err := j.Report(ctx, n); err != nil {
+			return err
+		}
+	}
+	return Seal(ctx)
+}

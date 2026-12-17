@@ -25,7 +25,7 @@ type DB interface {
 	RollbackTo(context.Context, string) error
 	State() SessionState
 	Tables(context.Context) ([]TableInfo, error)
-	// Jobs lists active and recently completed schema statements.
+	// Jobs lists active and recently completed database jobs.
 	Jobs(context.Context) ([]JobInfo, error)
 	// CancelJob requests cancellation before a job can publish changes.
 	CancelJob(context.Context, uint64) (bool, error)

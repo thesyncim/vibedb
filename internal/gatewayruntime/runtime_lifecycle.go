@@ -125,6 +125,7 @@ func (runtime *Runtime) runServe() {
 		}
 		notifyBus := runtime.openClusterNotificationBus(logf)
 		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, PGEndpointOptions{
+			JobAuthority:                    runtime.authority,
 			Address:                         runtime.config.PGListenAddress,
 			TLSConfig:                       runtime.config.PGTLSConfig,
 			Users:                           runtime.config.PGUsers,

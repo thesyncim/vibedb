@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -91,7 +91,7 @@ func replicatedUnavailable(err error) bool {
 // PostgreSQLBackend exposes distributed reads and optional durable autocommit
 // writes, never an embedded database or a replica-local mutation path.
 type PostgreSQLBackend struct {
-	jobs schemajob.Registry
+	jobs dbjob.Registry
 	// GraphForSession may grant the authenticated identity read access to a
 	// pinned graph. Nil denies access. The caller owns the reader lifetime.
 	GraphForSession func(pgwire.SessionIdentity) query.GraphReader

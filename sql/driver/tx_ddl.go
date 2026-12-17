@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -2727,6 +2728,9 @@ func (t *tx) stageRefreshMaterializedView(
 		return nil, err
 	}
 	defer d.mu.RUnlock()
+	if err := dbjob.Publish(ctx, uint64(len(docs))); err != nil {
+		return nil, err
+	}
 	t.prepareSavepointsForDDL()
 	state, err := t.ensureShadowTableMaterializedLocked(ctx, name)
 	if err != nil {

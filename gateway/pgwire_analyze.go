@@ -451,16 +451,16 @@ func (e *Executor) snapshotForTableWithRefresh(ctx context.Context, table string
 	return nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 }
 
-func (p *postgresAnalyzeStatement) Kind() sqlast.Kind                  { return sqlast.KindAnalyze }
-func (p *postgresAnalyzeStatement) ReturnsRows() bool                  { return false }
-func (p *postgresAnalyzeStatement) NumParams() int                     { return 0 }
-func (p *postgresAnalyzeStatement) ParamKind(int) driver.ParamKind     { return driver.ParamInvalid }
-func (p *postgresAnalyzeStatement) ParamPosition(int) int              { return 0 }
-func (p *postgresAnalyzeStatement) ParamType(int) driver.ParamType     { return driver.ParamTypeInvalid }
-func (p *postgresAnalyzeStatement) ParamTypePosition(int) int          { return -1 }
-func (p *postgresAnalyzeStatement) ParamTypeTargetDefault(int) bool    { return false }
-func (p *postgresAnalyzeStatement) ReusableForParse() bool             { return false }
-func (p *postgresAnalyzeStatement) Columns() []string                  { return nil }
+func (p *postgresAnalyzeStatement) Kind() sqlast.Kind               { return sqlast.KindAnalyze }
+func (p *postgresAnalyzeStatement) ReturnsRows() bool               { return false }
+func (p *postgresAnalyzeStatement) NumParams() int                  { return 0 }
+func (p *postgresAnalyzeStatement) ParamKind(int) driver.ParamKind  { return driver.ParamInvalid }
+func (p *postgresAnalyzeStatement) ParamPosition(int) int           { return 0 }
+func (p *postgresAnalyzeStatement) ParamType(int) driver.ParamType  { return driver.ParamTypeInvalid }
+func (p *postgresAnalyzeStatement) ParamTypePosition(int) int       { return -1 }
+func (p *postgresAnalyzeStatement) ParamTypeTargetDefault(int) bool { return false }
+func (p *postgresAnalyzeStatement) ReusableForParse() bool          { return false }
+func (p *postgresAnalyzeStatement) Columns() []string               { return nil }
 func (p *postgresAnalyzeStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	return dst
 }
@@ -476,7 +476,7 @@ func (p *postgresAnalyzeStatement) Close() error {
 	return nil
 }
 
-func (p *postgresAnalyzeStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
+func (p *postgresAnalyzeStatement) Exec(ctx context.Context, args []any) (result driver.Result, resultErr error) {
 	s := p.session
 	if p.closed || s == nil || s.state == driver.SessionClosed {
 		return driver.Result{}, driver.ErrSessionClosed
@@ -498,6 +498,15 @@ func (p *postgresAnalyzeStatement) Exec(ctx context.Context, args []any) (driver
 	}
 	if s.flag.Canceled() {
 		return driver.Result{}, query.ErrCanceled
+	}
+	jobCtx, j, startErr := s.backend.jobs.Begin(ctx, s.sessionUser, p.table, "ANALYZE")
+	if startErr != nil {
+		return driver.Result{}, startErr
+	}
+	ctx = jobCtx
+	defer func() { resultErr = j.Complete(ctx, resultErr) }()
+	if e := SealSchemaJob(ctx); e != nil {
+		return driver.Result{}, e
 	}
 	analyzeTarget := p.table
 	if p.table != "" && s.backend != nil {

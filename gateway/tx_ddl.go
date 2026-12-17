@@ -2733,11 +2733,25 @@ func (s *postgresSession) commitTxDDL(
 	st *sessionDDLState,
 	dtx *DistributedTxSession,
 	pendingWrites []Query,
-) error {
+) (resultErr error) {
 	if st == nil {
 		return nil
 	}
 
+	ctx, j, err := s.backend.jobs.Begin(ctx, s.sessionUser, "", "DDL BATCH")
+	if err != nil {
+		if dtx != nil {
+			_ = dtx.Rollback(context.WithoutCancel(ctx))
+		}
+		return err
+	}
+	defer func() { resultErr = j.Complete(ctx, resultErr) }()
+	if err := SealSchemaJob(ctx); err != nil {
+		if dtx != nil {
+			_ = dtx.Rollback(context.WithoutCancel(ctx))
+		}
+		return err
+	}
 	// Collect catalog DDL SQL statements in execution order and coalesce trivial
 	// CREATE TABLE t; ...; DROP TABLE t; pairs into net no-ops.
 	var rawCatalogSQLs []string
