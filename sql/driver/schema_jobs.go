@@ -71,9 +71,9 @@ func SchemaJobTarget(s *sqlast.Statement) (string, string) {
 }
 
 // BeginImport tracks a streaming COPY under the authenticated session.
-func (s *Session) BeginImport(ctx context.Context, table string) (context.Context, *dbjob.Job, error) {
+func (s *Session) BeginImport(ctx context.Context, table string) (context.Context, dbjob.Handle, error) {
 	if err := s.live(); err != nil {
-		return ctx, nil, err
+		return ctx, dbjob.Handle{}, err
 	}
-	return s.conn.jobRegistry().Admit(ctx, s.conn.jobOwner, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})
+	return s.conn.jobRegistry().BeginDirect(ctx, s.conn.jobOwner, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})
 }

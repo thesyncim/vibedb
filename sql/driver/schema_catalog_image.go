@@ -102,7 +102,7 @@ func openReplicatedSchemaCatalogImage(
 	if len(raw) == 0 || len(raw) > maxCatalogBytes {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
-	if bytes.HasPrefix(raw, catalogEnvelopeMagic[:]) {
+	if bytes.HasPrefix(raw, catalogEnvelopeMagic[:]) || bytes.HasPrefix(raw, catalogCommitMagic[:]) {
 		unwrapped, err := unwrapCatalogEnvelope(raw)
 		if err != nil {
 			return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)

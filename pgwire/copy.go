@@ -755,12 +755,14 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 			return asPGError(err)
 		}
 	}
+	var handle dbjob.Handle
 	var job *dbjob.Job
 	var sealed bool
 	if source, ok := s.sql.(interface {
-		BeginImport(context.Context, string) (context.Context, *dbjob.Job, error)
+		BeginImport(context.Context, string) (context.Context, dbjob.Handle, error)
 	}); ok {
-		ctx, job, err = source.BeginImport(ctx, cmd.table)
+		ctx, handle, err = source.BeginImport(ctx, cmd.table)
+		job = handle.Job()
 		if err != nil {
 			return asPGError(err)
 		}
@@ -987,7 +989,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 				return asPGError(diskErr)
 			}
 			if job != nil && !sealed {
-				if err := dbjob.Publish(ctx, uint64(rowCount)); err != nil {
+				if err := job.Publish(ctx, uint64(rowCount)); err != nil {
 					return asPGError(err)
 				}
 				sealed = true
@@ -1116,7 +1118,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 				copyErr = flushBatch()
 			}
 			if copyErr == nil && job != nil {
-				if e := dbjob.Publish(ctx, uint64(rowCount)); e != nil {
+				if e := job.Publish(ctx, uint64(rowCount)); e != nil {
 					copyErr = asPGError(e)
 				}
 			}

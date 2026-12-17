@@ -198,8 +198,9 @@ Schema changes, materialized view refreshes, PostgreSQL `COPY FROM` imports
 and gateway backups run in the calling request. Use `db.Jobs(ctx)` and
 `db.CancelJob(ctx, id)` in memory, on disk, through a gateway or over
 native TCP. An isolated memory database keeps its own history. On disk
-the history survives reopening. Cluster gateways share it through the catalog. If the coordinator stops
-renewing a job, a peer can [take over recovery](docs/api/pgwire.md#coordinator-failure).
+the history survives reopening. Cluster gateways share it through the catalog.
+If the coordinator stops renewing a job, a peer can [resume an unpublished
+schema build](docs/api/pgwire.md#coordinator-failure) under the same job ID.
 
 From another PostgreSQL connection with the same login, inspect progress
 and cancel a job before it publishes changes.

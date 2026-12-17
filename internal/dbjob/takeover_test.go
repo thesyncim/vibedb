@@ -243,3 +243,89 @@ func TestQueuedImmediateJobStillCancellable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTakeoverRestartBuild(t *testing.T) {
+	ctx := t.Context()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f, Coordinator: "same"}
+	old, j, err := r.Begin(ctx, "alice", "accounts", "CREATE INDEX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = TrackBuild(old, "checkpoint", "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Recover(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = BeforeDiscard(old); !errors.Is(err, ErrJobLost) {
+		t.Fatal(err)
+	}
+	m := Monitor{Registry: &r}
+	var candidate Record
+	if err = m.Tick(ctx, time.Now(), func(a Record) bool { candidate = a; return true }); err != nil || candidate.ID != j.ID {
+		t.Fatal(candidate, err)
+	}
+	if err = r.ResumeBuild(ctx, candidate, func(c context.Context, a Record) error {
+		if err := TrackBuild(c, "checkpoint", "plan"); err != nil {
+			return err
+		}
+		return Seal(c)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.Inspect(ctx, "alice")
+	if err != nil || len(rows) != 1 || rows[0].State != "succeeded" {
+		t.Fatal(rows, err)
+	}
+}
+
+func TestCatalogJobJournalOrder(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/jobs"
+	f := &FileStore{Path: path}
+	r := Registry{Store: f}
+	stage := func() []byte {
+		j, err := r.BeginCatalog(ctx, "alice", Spec{Schema, "accounts", "CREATE TABLE"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := f.PrepareCatalog(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := append([]byte(nil), frame...)
+		f.FinishCatalog(j.ID, true)
+		return snapshot
+	}
+	first := stage()
+	j, err := r.BeginDurable(ctx, "alice", Spec{Import, "accounts", "COPY"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Complete(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopen := func(snapshot []byte, count int) {
+		f = &FileStore{Path: path}
+		r.Store = f
+		if err := f.RestoreCatalog(snapshot); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := r.Inspect(ctx, "alice")
+		if err != nil || len(rows) != count {
+			t.Fatal(rows, err)
+		}
+	}
+	reopen(first, 2)
+	last := stage()
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopen(last, 3)
+	defer f.Close()
+}

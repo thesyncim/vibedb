@@ -1736,6 +1736,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	if s.tree != nil && s.tree.Kind == sqlast.KindSetConfig {
 		return s.conn.execSetConfig(s.tree.SetConfig)
 	}
+	var catalogJobID uint64
 	if table, op := SchemaJobTarget(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {
 		r, owner := s.conn.jobRegistry(), s.conn.jobOwner
 		if m := s.conn.memory; m != nil && s.tree.Kind == sqlast.KindTruncate && r.TryStartSealed(ctx, &m.truncate, owner, table, op) {
@@ -1745,7 +1746,16 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 			// cancellable until publication. Other disk DDL seals at admission.
 			ctas := s.tree.Kind == sqlast.KindCreateTable && s.tree.CreateTable != nil && s.tree.CreateTable.AsQuery != nil
 			if s.conn.db != nil && r.Store != nil && !ctas && s.tree.Kind != sqlast.KindRefreshMaterializedView {
-				j, err := r.BeginDurable(withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel), owner, dbjob.Spec{Kind: dbjob.Schema, Table: table, Operation: op}, true)
+				var j dbjob.Job
+				var err error
+				spec := dbjob.Spec{Kind: dbjob.Schema, Table: table, Operation: op}
+				admission := withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)
+				if s.conn.tx == nil && s.mutation != nil && !s.tempOp && !s.hasTempDep && (s.tree.Kind == sqlast.KindCreateTable || s.tree.Kind == sqlast.KindDropTable || s.tree.Kind == sqlast.KindCreateIndex) {
+					j, err = r.BeginCatalog(admission, owner, spec)
+					catalogJobID = j.ID
+				} else {
+					j, err = r.BeginDurable(admission, owner, spec, true)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -1850,7 +1860,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		}
 		return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 	}
-	return s.conn.execPreparedMutationContext(ctx, s, args)
+	return s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
 }
 
 func isSavepointKind(kind sqlast.Kind) bool {

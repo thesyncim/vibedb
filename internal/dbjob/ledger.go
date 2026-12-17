@@ -27,6 +27,8 @@ type Record struct {
 	Coordinator string
 	Checkpoint  string
 	Pulse       uint64
+	Attempt     uint64
+	Plan        string
 }
 type directory struct {
 	Revision uint64
@@ -55,6 +57,7 @@ func (d *directory) finish(i int, state string) {
 	rec := d.Active[i]
 	rec.State = state
 	rec.Checkpoint = ""
+	rec.Plan = ""
 	d.Active = slices.Delete(d.Active, i, i+1)
 	if len(d.History) == historyLimit {
 		d.History = slices.Delete(d.History, 0, 1)
@@ -62,8 +65,11 @@ func (d *directory) finish(i int, state string) {
 	d.History = append(d.History, rec)
 }
 func update(ctx context.Context, s Store, change func(*directory) (bool, error)) error {
+	return apply(ctx, s, false, change)
+}
+func apply(ctx context.Context, s Store, stage bool, change func(*directory) (bool, error)) error {
 	if f, ok := s.(*FileStore); ok {
-		return f.update(ctx, change)
+		return f.apply(ctx, stage, change)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -128,6 +134,8 @@ func (r *Registry) CancelWithBackups(ctx context.Context, user string, id uint64
 		switch a.State {
 		case "queued":
 			d.finish(i, "cancelled")
+		case "resume_pending":
+			a.State = "recovering_cancel"
 		case "running":
 			a.State = "cancelling"
 		default:
@@ -175,6 +183,15 @@ func (r *Registry) Admit(ctx context.Context, user string, spec Spec) (context.C
 // propagate jobs through context. Immediate DDL can seal on admission.
 // Contended jobs stay cancellable until they reach the head of the queue.
 func (r *Registry) BeginDurable(ctx context.Context, user string, spec Spec, sealed bool) (Job, error) {
+	return r.beginDurable(ctx, user, spec, sealed, false)
+}
+
+// BeginCatalog stages immediate DDL in the live queue. Its first durable
+// effect must be the catalog commit, or an explicit Flush before external IO.
+func (r *Registry) BeginCatalog(ctx context.Context, user string, spec Spec) (Job, error) {
+	return r.beginDurable(ctx, user, spec, true, true)
+}
+func (r *Registry) beginDurable(ctx context.Context, user string, spec Spec, sealed, stage bool) (Job, error) {
 	if r.Store == nil || spec.Kind == "" || spec.Operation == "" {
 		return Job{}, ErrJobDirectory
 	}
@@ -185,7 +202,7 @@ func (r *Registry) BeginDurable(ctx context.Context, user string, spec Spec, sea
 	a := Record{Info: Info{ID: id, Kind: spec.Kind, Table: table, Operation: op}, Owner: user, Coordinator: r.Coordinator}
 	first := true
 	for {
-		err := update(ctx, r.Store, func(d *directory) (bool, error) {
+		err := apply(ctx, r.Store, stage, func(d *directory) (bool, error) {
 			i := d.index(id)
 			if first {
 				if i >= 0 {
@@ -253,7 +270,7 @@ func (j *Job) Complete(ctx context.Context, result error) error {
 		if i < 0 {
 			return false, nil
 		}
-		if reclaiming(d.Active[i].State) {
+		if d.Active[i].Attempt != j.attempt || reclaiming(d.Active[i].State) {
 			return false, ErrJobLost
 		}
 		d.Active[i].Progress = max(j.Progress, d.Active[i].Progress)
@@ -301,7 +318,7 @@ func (r *Registry) Attach(ctx context.Context, id uint64, sender string) (contex
 			return false, context.Canceled
 		}
 		info = d.Active[i].Info
-		if d.Active[i].Coordinator != sender || sender == r.Coordinator {
+		if d.Active[i].Attempt != 0 || d.Active[i].Coordinator != sender || sender == r.Coordinator {
 			return false, ErrJobLost
 		}
 		d.Active[i].Coordinator = r.Coordinator
@@ -320,7 +337,7 @@ func transition(ctx context.Context, j *Job, checkpoint string, seal bool) error
 			return false, ErrJobLost
 		}
 		rec := &d.Active[i]
-		if rec.Coordinator != j.registry.Coordinator {
+		if rec.Attempt != j.attempt || rec.Coordinator != j.registry.Coordinator {
 			return false, ErrJobLost
 		}
 		if rec.State == "committing" {
@@ -364,7 +381,7 @@ func Cleared(ctx context.Context) error {
 		if i < 0 {
 			return false, nil
 		}
-		if d.Active[i].Coordinator != r.Coordinator || reclaiming(d.Active[i].State) || d.Active[i].State == "committing" {
+		if d.Active[i].Attempt != j.attempt || d.Active[i].Coordinator != r.Coordinator || reclaiming(d.Active[i].State) || d.Active[i].State == "committing" {
 			return false, ErrJobLost
 		}
 		d.Active[i].Checkpoint = ""
@@ -384,6 +401,24 @@ func (r *Registry) Recover(ctx context.Context, discard func(context.Context, Re
 	}
 	for _, a := range d.Active {
 		if a.Coordinator != r.Coordinator {
+			continue
+		}
+		if a.Resumable() {
+			// Fence the old attempt before this node starts renewing jobs again.
+			if a.State == "resume_pending" {
+				continue
+			}
+			if err := update(ctx, r.Store, func(cur *directory) (bool, error) {
+				i := cur.index(a.ID)
+				if i < 0 || cur.Active[i] != a {
+					return false, nil
+				}
+				cur.Active[i].State = "resume_pending"
+				cur.Active[i].Attempt = cur.Revision + 1
+				return true, nil
+			}); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := r.RecoverOne(ctx, a, discard); err != nil {
@@ -412,7 +447,7 @@ func (j *Job) Report(ctx context.Context, n uint64) error {
 			return false, ErrJobLost
 		}
 		a := &d.Active[i]
-		if a.Coordinator != j.registry.Coordinator || reclaiming(a.State) {
+		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator || reclaiming(a.State) {
 			return false, ErrJobLost
 		}
 		if a.State == "cancelling" {
@@ -442,11 +477,15 @@ func Child(ctx context.Context) context.Context {
 // Publish closes cancellation and records the final count in one write.
 func Publish(ctx context.Context, n uint64) error {
 	if j, _ := ctx.Value(key{}).(*Job); j != nil {
-		if j.registry.Store != nil {
-			j.Progress = max(j.Progress, n)
-		} else if err := j.Report(ctx, n); err != nil {
-			return err
-		}
+		return j.Publish(ctx, n)
 	}
-	return Seal(ctx)
+	return ctx.Err()
+}
+func (j *Job) Publish(ctx context.Context, n uint64) error {
+	if j.registry.Store != nil {
+		j.Progress = max(j.Progress, n)
+	} else if err := j.Report(ctx, n); err != nil {
+		return err
+	}
+	return j.Seal(ctx)
 }

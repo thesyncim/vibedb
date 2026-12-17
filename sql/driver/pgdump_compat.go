@@ -677,7 +677,7 @@ func (d *database) addUniqueConstraintLockedContext(
 		return err
 	}
 	if t.collection != nil && !t.isColumnar() {
-		_, err := d.createUniqueIndexMaterializedLockedContext(ctx, def, t)
+		_, err := d.createUniqueIndexMaterializedLockedContext(ctx, def, t, 0)
 		return err
 	}
 	proposed := append([]indexMeta(nil), t.meta.Indexes...)

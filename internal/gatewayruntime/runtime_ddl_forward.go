@@ -535,7 +535,7 @@ func validGatewayDDLSQLState(state string) bool {
 	return true
 }
 
-func (runtime *Runtime) discardJob(ctx context.Context, rec dbjob.Record) error {
+func (runtime *Runtime) jobDDL() (*gatewaySchemaDDLRuntime, error) {
 	ddl := runtime.schemaDDL
 	if ddl == nil && runtime.controlOpener != nil && runtime.config.CatalogSessionJournal != "" {
 		// A participant can clean up an abandoned private generation without
@@ -544,11 +544,19 @@ func (runtime *Runtime) discardJob(ctx context.Context, rec dbjob.Record) error 
 		var err error
 		ddl, err = newGatewaySchemaDDLRuntime(runtime.authority, runtime.replicated, runtime.controlOpener, deadline, deadline, runtime.config.CatalogSessionJournal+".job-cleanup", runtime.config.InternalAuthority, runtime.refreshLiveControlDirectory)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if ddl == nil {
-		return gateway.ErrSchemaRollout
+		return nil, gateway.ErrSchemaRollout
+	}
+	return ddl, nil
+}
+
+func (runtime *Runtime) discardJob(ctx context.Context, rec dbjob.Record) error {
+	ddl, err := runtime.jobDDL()
+	if err != nil {
+		return err
 	}
 	if backing, ok := strings.CutPrefix(rec.Checkpoint, "view:"); ok {
 		if rec.Operation != "REFRESH MATERIALIZED VIEW" || !gateway.IsRefreshBacking(rec.Table, backing) {
@@ -582,7 +590,16 @@ func (runtime *Runtime) monitorJobs(ctx context.Context) {
 		go func() {
 			c, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
-			done <- r.RecoverOne(c, rec, runtime.discardJob)
+			if rec.Resumable() {
+				ddl, err := runtime.jobDDL()
+				if err != nil {
+					done <- err
+					return
+				}
+				done <- r.ResumeBuild(c, rec, ddl.resumeSchemaJob)
+			} else {
+				done <- r.RecoverOne(c, rec, runtime.discardJob)
+			}
 		}()
 		return true
 	}
