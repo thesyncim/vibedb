@@ -1,0 +1,436 @@
+package snapshot
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/sql/driver"
+)
+
+// Cursor follows the existing synchronous journal. It owns one repository
+// writer lock until Close. Only the publisher needs a live SQL session.
+type Cursor struct {
+	step     sync.Mutex
+	mu       sync.Mutex // published position and waiting readers only
+	pos      Position
+	stopped  bool
+	cancel   context.CancelFunc
+	watchers map[chan struct{}]struct{}
+	onError  func(error)
+	root     string
+	unlock   func()
+	local    *driver.Session
+	tail     driver.JournalCursor
+	peer     snapshotPeer
+	response io.ReadCloser
+	log      walLog
+	fault    error
+}
+
+// OpenCursor establishes a verified base or resumes an HTTPS follower.
+// Use a dedicated root, a stable Name on the publisher, and one idle local
+// session. Run Next on both ends. No goroutine is started.
+func (s Source) OpenCursor(ctx context.Context, root string) (*Cursor, error) {
+	if ctx == nil || root == "" || s.Path != "" || s.Ledger != nil {
+		return nil, errors.New("expected a local session or a journal publisher")
+	}
+	abs, e := filepath.Abs(root)
+	if e != nil {
+		return nil, e
+	}
+	c := &Cursor{root: abs, onError: s.OnError}
+	var binding string
+	if s.DB != nil {
+		var ok bool
+		c.local, ok = s.DB.(*driver.Session)
+		if !ok || s.Name == "" || s.URL != "" {
+			return nil, errors.New("local cursor requires one named session")
+		}
+		binding = "session:" + s.Name
+	} else {
+		c.peer, e = s.peer()
+		if e != nil {
+			return nil, e
+		}
+	}
+	c.unlock, e = dbimage.LockRoot(abs)
+	if e != nil {
+		return nil, e
+	}
+	if e = initSnapshotRoot(abs); e == nil {
+		e = bindSnapshotSource(abs, binding, c.peer.url, time.Second)
+	}
+	if e == nil {
+		e = c.rebase(ctx)
+	}
+	if e != nil {
+		c.Close()
+		return nil, e
+	}
+	return c, nil
+}
+
+func (c *Cursor) rebase(ctx context.Context) error {
+	var id string
+	var err error
+	var tail driver.JournalCursor
+	if c.local != nil {
+		id, err = stageSnapshot(ctx, c.local, c.root, &tail)
+	} else {
+		id, err = c.peer.pull(ctx, c.root)
+	}
+	if err != nil {
+		return err
+	}
+	var log walLog
+	if err = log.open(c.root, id); err != nil {
+		if log.f != nil {
+			log.f.Close()
+		}
+		return err
+	}
+	if c.local != nil && log.pos.End != 0 {
+		log.f.Close()
+		return errors.New("base already has a different journal history")
+	}
+	if c.log.f != nil {
+		c.log.f.Close()
+	}
+	c.log, c.tail = log, tail
+	c.publish(false)
+	return nil
+}
+
+// Position returns the last successfully synced cut. An idle Next leaves it unchanged.
+func (c *Cursor) Position() Position {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pos
+}
+
+// Next persists a single commit, or a fresh atomic cut when the journal has
+// rolled over or cannot express the change independently. False means idle.
+func (c *Cursor) Next(ctx context.Context) (bool, error) {
+	return c.next(ctx, false)
+}
+func (c *Cursor) next(ctx context.Context, follow bool) (bool, error) {
+	c.step.Lock()
+	defer c.step.Unlock()
+	if c.unlock == nil {
+		return false, os.ErrClosed
+	}
+	if c.fault != nil {
+		return false, c.fault
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c.local != nil {
+		name, off, b, e := c.tail.Read(ctx)
+		if errors.Is(e, storeio.ErrJournalGap) {
+			if e = c.rebase(ctx); e != nil {
+				return false, e
+			}
+			return true, nil
+		}
+		if e != nil || len(b) == 0 {
+			return false, e
+		}
+		if e = c.log.encode(name, off, b); e != nil {
+			c.fault = e
+			c.publish(true)
+			return false, e
+		}
+	} else {
+		ok, e := c.receive(ctx, follow)
+		if e != nil || !ok {
+			return false, e
+		}
+		if c.response == nil {
+			return true, nil
+		} // new base
+	}
+	if e := c.log.append(); e != nil {
+		c.fault = e
+		c.publish(true)
+		return false, e
+	}
+	if c.local != nil {
+		c.tail.Advance()
+	}
+	c.publish(false)
+	return true, nil
+}
+
+func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
+	for {
+		fresh := c.response == nil
+		if fresh {
+			pos := c.log.pos
+			u := c.peer.url + "/wal?base=" + pos.Base + "&start=" + strconv.FormatInt(pos.End, 10)
+			if follow {
+				u += "&follow=1"
+			}
+			req, e := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if e != nil {
+				return false, e
+			}
+			req.Header.Set("Authorization", "Bearer "+c.peer.token)
+			resp, e := c.peer.client.Do(req)
+			if e != nil {
+				return false, e
+			}
+			switch resp.StatusCode {
+			case http.StatusNoContent:
+				resp.Body.Close()
+				return false, nil
+			case http.StatusConflict:
+				resp.Body.Close()
+				if e = c.rebase(ctx); e != nil {
+					return false, e
+				}
+				if c.log.pos == pos {
+					return false, errWAL
+				}
+				return true, nil
+			case http.StatusOK:
+				c.response = resp.Body
+			default:
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusServiceUnavailable {
+					return false, errUnavailable
+				}
+				return false, fmt.Errorf("journal publisher returned %d", resp.StatusCode)
+			}
+		}
+		err := c.log.read(c.response)
+		if err == nil {
+			return true, nil
+		}
+		c.response.Close()
+		c.response = nil
+		if fresh && err == io.EOF {
+			if follow {
+				return false, nil
+			}
+			return false, errWAL
+		}
+		if err != io.EOF {
+			return false, err
+		}
+	}
+}
+
+// Handler serves immutable base objects and only the synced WAL prefix.
+// Mount behind TLS just like Handler. HTTP clients can resume at a frame boundary.
+func (c *Cursor) Handler(token string) http.Handler {
+	objects := Handler(c.root, token)
+	auth := "Bearer " + token
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/wal" {
+			objects.ServeHTTP(w, r)
+			return
+		}
+		if token == "" || subtle.ConstantTimeCompare([]byte(auth), []byte(r.Header.Get("Authorization"))) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		q := r.URL.Query()
+		start, err := strconv.ParseInt(q.Get("start"), 10, 64)
+		if err != nil || start < 0 || r.Method != "GET" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		c.mu.Lock()
+		pos := c.pos
+		closed := c.stopped
+		var wake chan struct{}
+		if q.Get("follow") == "1" {
+			wake = make(chan struct{}, 1)
+			if c.watchers == nil {
+				c.watchers = make(map[chan struct{}]struct{})
+			}
+			c.watchers[wake] = struct{}{}
+			defer func() { c.mu.Lock(); delete(c.watchers, wake); c.mu.Unlock() }()
+		}
+		c.mu.Unlock()
+		if closed {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if pos.Base != q.Get("base") || start > pos.End {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if wake == nil && start == pos.End {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		f, e := openSnapshotObject(filepath.Join(c.root, pos.Base+".wal"))
+		if e != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if wake != nil {
+			// Frames already carry length and digest. On HTTP/1 let the
+			// connection delimit this indefinite stream, avoiding a second
+			// chunk header and allocation on each commit.
+			if r.ProtoMajor == 1 {
+				w.Header().Set("Transfer-Encoding", "identity")
+			}
+			ctl := http.NewResponseController(w)
+			buf := make([]byte, 32<<10)
+			for {
+				for start < pos.End {
+					part := buf[:min(int64(len(buf)), pos.End-start)]
+					if _, e = f.ReadAt(part, start); e != nil {
+						panic(http.ErrAbortHandler)
+					}
+					if _, e = w.Write(part); e != nil {
+						return
+					}
+					start += int64(len(part))
+				}
+				if ctl.Flush() != nil {
+					return
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-wake:
+				}
+				c.mu.Lock()
+				next, done := c.pos, c.stopped
+				c.mu.Unlock()
+				if done || next.Base != pos.Base {
+					return
+				}
+				pos = next
+			}
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(pos.End-start, 10))
+		if _, e = io.CopyN(w, io.NewSectionReader(f, start, pos.End-start), pos.End-start); e != nil {
+			panic(http.ErrAbortHandler)
+		}
+	})
+}
+
+func (c *Cursor) publish(stop bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pos = c.log.pos
+	c.stopped = c.stopped || stop
+	for wake := range c.watchers {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+var errUnavailable = errors.New("journal publisher unavailable")
+
+// Follow drains commits in order until cancellation or failure. Local
+// publishers wait idle between empty polls. HTTPS mirrors keep one response
+// open. Transient network errors retry after idle and are reported to Source.OnError.
+// Use one consumer per cursor. The callback may inspect Position.
+func (c *Cursor) Follow(ctx context.Context, idle time.Duration, published func(Position)) error {
+	if idle <= 0 {
+		return errors.New("expected a positive idle interval")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	c.mu.Lock()
+	if c.cancel != nil || c.stopped {
+		c.mu.Unlock()
+		cancel()
+		return errors.New("cursor closed or following")
+	}
+	c.cancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		cancel()
+		c.step.Lock()
+		if c.response != nil {
+			c.response.Close()
+			c.response = nil
+		}
+		c.step.Unlock()
+		c.mu.Lock()
+		c.cancel = nil
+		c.mu.Unlock()
+	}()
+	var timer *time.Timer
+	for {
+		ok, e := c.next(ctx, true)
+		if e != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var transport net.Error
+			if c.local != nil || (!errors.As(e, &transport) && !errors.Is(e, io.ErrUnexpectedEOF) && !errors.Is(e, errUnavailable)) {
+				return e
+			}
+			if c.onError != nil {
+				c.onError(e)
+			}
+		}
+		if ok {
+			if published != nil {
+				published(c.Position())
+			}
+			continue
+		}
+		if timer == nil {
+			timer = time.NewTimer(idle)
+			defer timer.Stop()
+		} else {
+			timer.Reset(idle)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Cursor) Close() error {
+	c.mu.Lock()
+	c.stopped = true
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.mu.Unlock()
+	c.step.Lock()
+	defer c.step.Unlock()
+	if c.unlock == nil {
+		return nil
+	}
+	if c.response != nil {
+		c.response.Close()
+		c.response = nil
+	}
+	c.publish(true)
+	var err error
+	if c.log.f != nil {
+		err = c.log.f.Close()
+	}
+	c.unlock()
+	c.unlock = nil
+	return err
+}

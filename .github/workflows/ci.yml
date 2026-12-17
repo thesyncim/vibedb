@@ -289,7 +289,7 @@ jobs:
           done
           command -v psql
           VIBEDB_PHYSICAL_TEST_SHARD_BINARY="${shard_binary}" \
-            go test -count=1 -timeout=5m -run '^(TestPromotion|TestSnapshot.*)$' ./cmd/vibedb ./snapshot
+            go test -count=1 -timeout=5m -run '^(TestPromotion|TestSnapshot.*|TestJournal.*)$' ./cmd/vibedb ./snapshot
       - name: Live snapshot recovery and independent mirror takeover
         shell: bash
         run: |
@@ -297,6 +297,7 @@ jobs:
           go test ./gateway -run '^TestLiveRF3Snapshot$' -count=1 -timeout=3m
           CGO_ENABLED=0 go test -c ./snapshot -o "${RUNNER_TEMP}/snapshot.test"
           bash scripts/ci/snapshot-partition.sh "${RUNNER_TEMP}/snapshot.test"
+          bash scripts/ci/snapshot-partition.sh "${RUNNER_TEMP}/snapshot.test" wal
       - name: Protocol and reconciliation checks
         run: |
           set -euo pipefail

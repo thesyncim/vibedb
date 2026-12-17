@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"errors"
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -22,18 +24,34 @@ func TestSnapshotNetworkNode(t *testing.T) {
 	}
 	const root = "/tmp/repo"
 	ctx := t.Context()
+	stream := os.Getenv("VIBEDB_WAL_TEST") == "wal"
+	record := func(pos Position) {
+		if e := dbimage.Replace("/tmp/progress", []byte(pos.String())); e != nil {
+			t.Error(e)
+		}
+	}
 	switch role {
 	case "publisher":
 		s := openSource(t, "local")
 		seed(t, s)
 		server := http.Server{Addr: ":8443", Handler: Handler(root, "test"), ReadHeaderTimeout: 5 * time.Second}
 		defer server.Close()
-		failed := make(chan error, 1)
-		go func() { failed <- server.ListenAndServeTLS("/test.crt", "/test.key") }()
-		src := Source{DB: s, Name: "test", OnError: func(e error) { t.Log(e) }}
-		if _, err := src.Save(ctx, root); err != nil {
+		src := Source{DB: s, Name: "test"}
+		var pub *Cursor
+		if stream {
+			var e error
+			pub, e = src.OpenCursor(ctx, root)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer pub.Close()
+			server.Handler = pub.Handler("test")
+			record(pub.Position())
+		} else if _, err := src.Save(ctx, root); err != nil {
 			t.Fatal(err)
 		}
+		failed := make(chan error, 1)
+		go func() { failed <- server.ListenAndServeTLS("/test.crt", "/test.key") }()
 		for _, q := range []string{"INSERT INTO items (id,kind) VALUES (2,'a')", "INSERT INTO items (id,kind) VALUES (3,'a')"} {
 			for {
 				if err := os.Remove("/tmp/advance"); err == nil {
@@ -46,8 +64,37 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				}
 			}
 			execSQL(t, s, q)
-			if _, err := src.Save(ctx, root); err != nil {
+			if stream {
+				record(step(t, pub))
+			} else if _, err := src.Save(ctx, root); err != nil {
 				t.Fatal(err)
+			}
+		}
+		if stream {
+			for {
+				if _, e := os.Stat("/tmp/release"); e == nil {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			ctl, e := controlSession(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer ctl.Close()
+			h := Handoff{"transfer", ctl}
+			for {
+				e = h.Release(ctx, pub)
+				if !errors.Is(e, ErrNotReady) {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = os.WriteFile("/tmp/released", nil, 0600); e != nil {
+				t.Fatal(e)
 			}
 		}
 		t.Fatal(<-failed)
@@ -82,6 +129,42 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			go func() { _ = vibedb.ServeRemote(ctx, conn, session) }()
 		}
 	case "mirror":
+		if stream {
+			src := Source{URL: "https://publisher:8443", Token: "test"}
+			for {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				m, e := src.OpenCursor(ctx, root)
+				if e == nil {
+					record(m.Position())
+					e = m.Follow(ctx, time.Millisecond, record)
+					m.Close()
+				}
+				cancel()
+				if _, err := os.Stat("/tmp/claim"); err == nil {
+					b, err := os.ReadFile("/tmp/progress")
+					if err != nil {
+						t.Fatal(err)
+					}
+					pos, err := ParsePosition(string(b))
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctl, err := controlSession(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ctl.Close()
+					if err = (Handoff{"transfer", ctl}).Promote(t.Context(), root, pos, "/tmp/active"); err != nil {
+						t.Fatal(err)
+					}
+					select {}
+				}
+				if e != nil {
+					t.Log(e)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
 		for {
 			if e := mirrorOnce(ctx, root); e != nil {
 				t.Log(e)
@@ -90,6 +173,25 @@ func TestSnapshotNetworkNode(t *testing.T) {
 		}
 	case "verify":
 		checkRows(t, root, "", 3)
+		if stream {
+			db, e := vibedb.Open("/tmp/active/data.vdb")
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer db.Close()
+			rows, e := db.Query(ctx, "SELECT id FROM items")
+			if e != nil {
+				t.Fatal(e)
+			}
+			n := 0
+			for rows.Next() {
+				n++
+			}
+			if e = rows.Close(); e != nil || n != 3 {
+				t.Fatal(n, e)
+			}
+			execSQL(t, db, "INSERT INTO items (id,kind) VALUES (4,'a')")
+		}
 	default:
 		t.Fatal("unknown test node")
 	}
@@ -98,17 +200,25 @@ func TestSnapshotNetworkNode(t *testing.T) {
 func mirrorOnce(parent context.Context, root string) error {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
-	var d net.Dialer
-	conn, e := d.DialContext(ctx, "tcp", "ledger:8444")
-	if e != nil {
-		return e
-	}
-	defer conn.Close()
-	ctl, e := vibedb.OpenRemote(ctx, conn)
+	ctl, e := controlSession(ctx)
 	if e != nil {
 		return e
 	}
 	defer ctl.Close()
 	_, e = (Source{URL: "https://publisher:8443", Name: "replica", Token: "test", Ledger: ctl}).Save(ctx, root)
 	return e
+}
+
+func controlSession(ctx context.Context) (vibedb.DB, error) {
+	var d net.Dialer
+	conn, e := d.DialContext(ctx, "tcp", "ledger:8444")
+	if e != nil {
+		return nil, e
+	}
+	ctl, e := vibedb.OpenRemote(ctx, conn)
+	if e != nil {
+		conn.Close()
+		return nil, e
+	}
+	return ctl, nil
 }

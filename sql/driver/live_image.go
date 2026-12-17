@@ -15,6 +15,9 @@ import (
 // StageImage stages an isolated image for the snapshot repository. The
 // destination must be a new private catalog. The caller owns its cleanup.
 func (s *Session) StageImage(ctx context.Context, dst string) error {
+	return s.stageImage(ctx, dst, nil)
+}
+func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCursor) error {
 	if err := s.ready(ctx); err != nil {
 		return err
 	}
@@ -80,6 +83,11 @@ func (s *Session) StageImage(ctx context.Context, dst string) error {
 		return f.Close()
 	}
 	return d.txnLog.WithImageCut(ctx, tables, func(marker string) error {
+		if tail != nil {
+			if err := tail.reset(d, jobs); err != nil {
+				return err
+			}
+		}
 		if err := copyFile(d.path, dst, false); err != nil {
 			return err
 		}

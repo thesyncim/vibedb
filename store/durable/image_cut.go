@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // WithImageCut holds the transaction decision log, table writers and
@@ -39,4 +41,32 @@ func (l *TxnLog) WithImageCut(ctx context.Context, tables []*Table, stage func(m
 	}
 	defer hold.release()
 	return stage(filepath.Join(l.dir, txnMarkerFilename))
+}
+
+// ImagePosition requires the enclosing WithImageCut.
+func (t *Table) ImagePosition() storeio.RecoveryPosition { return t.journal.Position() }
+
+// ReadImageCommit observes redo under the same lock order as a database
+// snapshot. Only the journal is needed, so leave all deferred index and
+// primary work to its usual owner. Avoid taking unrelated table locks.
+func (l *TxnLog) ReadImageCommit(t *Table, pos storeio.RecoveryPosition, reader *storeio.RecoveryReader) (storeio.RecoveryPosition, []byte, error) {
+	l.commitMu.Lock()
+	defer l.commitMu.Unlock()
+	if l.poison != nil {
+		return pos, nil, errors.Join(ErrTxnLogPoisoned, l.poison)
+	}
+	if l.root == nil || l.checkpointGroup != nil || l.checkpointGroupRetired {
+		return pos, nil, ErrTxnTable
+	}
+	t.writer.Lock()
+	defer t.writer.Unlock()
+	t.snapshotGate.RLock()
+	defer t.snapshotGate.RUnlock()
+	if t.closed {
+		return pos, nil, ErrClosed
+	}
+	if t.journal == nil || t.journal.LiveEndGeneration() != t.Generation() {
+		return pos, nil, storeio.ErrJournalGap
+	}
+	return t.journal.ReadCommit(pos, reader)
 }

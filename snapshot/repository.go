@@ -153,16 +153,19 @@ func Restore(root, id, dst string) error {
 	if _, e := os.Lstat(dst); !errors.Is(e, os.ErrNotExist) {
 		return errors.Join(os.ErrExist, e)
 	}
-	if id == "" {
+	latest := id == ""
+	if latest {
 		b, e := dbimage.ReadFile(filepath.Join(root, "CURRENT"), 64)
 		if e != nil {
 			return e
 		}
 		id = string(b)
 	}
-	if !validSnapshotID(id) {
-		return errors.New("invalid snapshot ID")
+	pos, e := ParsePosition(id)
+	if e != nil {
+		return e
 	}
+	id = pos.Base
 	data, err := dbimage.ReadFile(filepath.Join(root, id+".manifest"), 4<<20)
 	if err != nil {
 		return err
@@ -196,6 +199,11 @@ func Restore(root, id, dst string) error {
 			err = f.Install(path, buf)
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if latest || pos.End > 0 {
+		if err = replayWAL(root, dir, m, pos, latest); err != nil {
 			return err
 		}
 	}
