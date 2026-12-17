@@ -22,6 +22,8 @@ cluster write, first identify the groups that own the row and its indexes.
 
 ## Distributed RF3 design
 
+See [local database promotion](local-promotion.md) for the proposed migration workflow.
+
 Read in order for the replicated runtime (or see
 [distributed internals](../operations/distributed.md) for the condensed
 operator view):
