@@ -242,3 +242,70 @@ func TestCreateTableRejectsProspectiveTableCount(t *testing.T) {
 		t.Fatal("rejected CREATE TABLE mutated persisted catalog metadata")
 	}
 }
+
+func TestCatalogTableBudget(t *testing.T) {
+	for _, tc := range []struct {
+		soft  uint64
+		known bool
+		want  int
+	}{
+		{0, false, 128},
+		{256, true, 128},
+		{4096, true, 2048},
+		{^uint64(0), true, maxCatalogBytes / catalogTableOverhead},
+	} {
+		if got := catalogTableBudget(tc.soft, tc.known); got != tc.want {
+			t.Fatalf("budget(%d,%t) = %d, want %d", tc.soft, tc.known, got, tc.want)
+		}
+	}
+}
+
+func TestSQLCatalogBeyond128Tables(t *testing.T) {
+	for _, mode := range []string{"memory", "durable"} {
+		t.Run(mode, func(t *testing.T) {
+			path := ":memory:"
+			if mode == "durable" {
+				if maxCatalogTables < 150 {
+					t.Skip("insufficient descriptor budget")
+				}
+				path = filepath.Join(t.TempDir(), "many.vdb")
+			}
+			db, err := OpenPool(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for i := 0; i < 150; i++ {
+				if _, err := db.Exec(fmt.Sprintf("CREATE TABLE many%d (id INTEGER PRIMARY KEY)", i)); err != nil {
+					t.Fatalf("table %d: %v", i, err)
+				}
+			}
+			if _, err := db.Exec("INSERT INTO many149 (id) VALUES (73)"); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "durable" {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err = OpenPool(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+			}
+			var id int
+			if err := db.QueryRow("SELECT id FROM many149").Scan(&id); err != nil || id != 73 {
+				t.Fatalf("id = %d, err = %v", id, err)
+			}
+		})
+	}
+}
+
+func BenchmarkCatalogTableAdmission(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := checkCatalogTableCount(128); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

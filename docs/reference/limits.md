@@ -93,6 +93,8 @@ killer and `EMFILE` remain the hard ceilings.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
+| In-memory and temporary SQL tables | No fixed table count. Each table consumes memory for its schema and data. | memory |
+| Durable SQL tables per database | Half the process soft file descriptor limit at startup, or 128 if unavailable or unlimited. The 16 MiB catalog budget also applies. | derived |
 | Table name / key / document | 120 B / 256 B / 4 MiB | hard / default / default |
 | Heap chunk size | 64 docs | hard |
 | Exact scalar / composite index width | 8 paths (`store.MaxIndexColumns`, `PageCatalogMaxIndexColumns`) | hard |
