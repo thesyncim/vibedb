@@ -409,8 +409,11 @@ type referencingFK struct {
 }
 
 func (d *database) referencingForeignKeysLocked(targetTable string) []referencingFK {
-	var out []referencingFK
-	var names []string
+	return d.appendReferencingFKs(nil, targetTable)
+}
+func (d *database) appendReferencingFKs(out []referencingFK, targetTable string) []referencingFK {
+	var firstNames [4]string
+	names := firstNames[:0]
 	for name, t := range d.tables {
 		if t == nil || t.meta == nil || len(t.meta.ForeignKeys) == 0 {
 			continue
@@ -873,6 +876,9 @@ type fkMatchedRow struct {
 // tables in memory, validates all constraints, and then commits atomically
 // (via single-table Update, multi-table durable.UpdateTables, or tx staging).
 type fkMutationPlan struct {
+	// Only the single-parent autocommit path can publish in place. All
+	// snapshots, trigger OLD consumers and multi-row stages retain COW.
+	privatePoint bool
 	triggerOwner *stmt
 	memoryConn   *conn
 	actions      *cascadeActions
@@ -884,23 +890,17 @@ type fkMutationPlan struct {
 	edits        map[string]map[string]*fkPlannedEdit
 	editOrder    map[string][]string
 	dirtyTables  []string
-	dirtySet     map[string]struct{}
+	scratch      fkPlanScratch
 	insertTape   []vibejson.IndexEntry
 }
 
 func newFKMutationPlan(db *database, transaction *tx, seqProvider query.SequenceProvider) *fkMutationPlan {
-	return &fkMutationPlan{
-		db:          db,
-		tx:          transaction,
-		seqProvider: seqProvider,
-		snapshots:   make(map[string]*durable.Snapshot),
-		edits:       make(map[string]map[string]*fkPlannedEdit),
-		editOrder:   make(map[string][]string),
-		dirtySet:    make(map[string]struct{}),
-	}
+	p := fkPlans.Get().(*fkMutationPlan)
+	p.db, p.tx, p.seqProvider = db, transaction, seqProvider
+	return p
 }
 
-func (p *fkMutationPlan) close() {
+func (p *fkMutationPlan) closeSnapshots() {
 	if p.tx == nil {
 		for _, s := range p.snapshots {
 			if s != nil {
@@ -950,6 +950,9 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 			return nil, nil
 		}
 		return st.snapshot, nil
+	}
+	if p.memory != nil {
+		return nil, nil
 	}
 	if s, ok := p.snapshots[name]; ok {
 		return s, nil
@@ -1019,11 +1022,7 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 func (p *fkMutationPlan) recordEdit(tableName, key string, oldDoc, newDoc []byte, remove, existed bool) {
 	tableEdits := p.edits[tableName]
 	if tableEdits == nil {
-		tableEdits = make(map[string]*fkPlannedEdit)
-		p.edits[tableName] = tableEdits
-	}
-	if _, dirty := p.dirtySet[tableName]; !dirty {
-		p.dirtySet[tableName] = struct{}{}
+		tableEdits = p.initEdits(tableName)
 		p.dirtyTables = append(p.dirtyTables, tableName)
 	}
 	if existing, ok := tableEdits[key]; ok {
@@ -1031,7 +1030,9 @@ func (p *fkMutationPlan) recordEdit(tableName, key string, oldDoc, newDoc []byte
 		existing.remove = remove
 		return
 	}
-	tableEdits[key] = &fkPlannedEdit{
+	ed := p.nextEdit()
+	tableEdits[key] = ed
+	*ed = fkPlannedEdit{
 		oldDoc:  oldDoc,
 		newDoc:  newDoc,
 		remove:  remove,
@@ -1107,7 +1108,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if !ok {
 		return false, nil
 	}
-	refPtrs, err := compileFKPointers(refCols)
+	refPtrs, err := p.pointers(refCols)
 	if err != nil {
 		return false, err
 	}
@@ -1228,7 +1229,7 @@ func (p *fkMutationPlan) findReferencingChildren(
 	if err != nil {
 		return nil, err
 	}
-	childPtrs, err := compileFKPointers(fk.Columns)
+	childPtrs, err := p.pointers(fk.Columns)
 	if err != nil {
 		return nil, err
 	}
@@ -1399,14 +1400,15 @@ func (p *fkMutationPlan) propagateDelete(
 	if p.tx != nil && p.tx.ddl != nil {
 		refs = p.tx.referencingShadowForeignKeysLocked(parentName)
 	} else {
-		refs = p.db.referencingForeignKeysLocked(parentName)
+		var first [1]referencingFK
+		refs = p.db.appendReferencingFKs(first[:0], parentName)
 	}
 	if len(refs) == 0 {
 		return nil
 	}
 	var rawBuf [store.MaxIndexColumns][]byte
 	for _, ref := range refs {
-		refPtrs, err := compileFKPointers(ref.fk.RefColumns)
+		refPtrs, err := p.pointers(ref.fk.RefColumns)
 		if err != nil {
 			return err
 		}
@@ -1466,7 +1468,7 @@ func (p *fkMutationPlan) propagateDelete(
 			if err != nil {
 				return err
 			}
-			limits, err := tableMutationLimits(childTable)
+			limits, err := p.childLimits(childTable)
 			if err != nil {
 				return err
 			}
@@ -1512,7 +1514,8 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 	if p.tx != nil && p.tx.ddl != nil {
 		refs = p.tx.referencingShadowForeignKeysLocked(parentName)
 	} else {
-		refs = p.db.referencingForeignKeysLocked(parentName)
+		var first [1]referencingFK
+		refs = p.db.appendReferencingFKs(first[:0], parentName)
 	}
 	if len(refs) == 0 {
 		return nil
@@ -1523,11 +1526,12 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 	var newTupleBuf [128]byte
 
 	for _, ref := range refs {
-		refPtrs, err := compileFKPointers(ref.fk.RefColumns)
+		refPtrs, err := p.pointers(ref.fk.RefColumns)
 		if err != nil {
 			return err
 		}
-		var groups []fkChildUpdateGroup
+		var firstGroup [1]fkChildUpdateGroup
+		groups := firstGroup[:0]
 		for i := range updates {
 			oldVals, oldNull, err := extractFKRawValues(updates[i].oldDoc, refPtrs, oldBuf[:0])
 			if err != nil {
@@ -1579,9 +1583,11 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 						targetVals[j] = []byte("null")
 					}
 				} else {
-					targetVals = make([][]byte, len(newVals))
-					for j := range newVals {
-						targetVals[j] = bytes.Clone(newVals[j])
+					if depth == 0 && len(updates) == 1 && len(newVals) <= len(p.scratch.single) {
+						// Child planning consumes the values before the next top-level reference.
+						targetVals = append(p.scratch.single[:0], newVals...)
+					} else {
+						targetVals = slices.Clone(newVals)
 					}
 				}
 				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: targetVals})
@@ -1596,7 +1602,7 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 				if err != nil {
 					return err
 				}
-				limits, err := tableMutationLimits(childTable)
+				limits, err := p.childLimits(childTable)
 				if err != nil {
 					return err
 				}
@@ -1627,7 +1633,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 	if err != nil {
 		return err
 	}
-	limits, err := tableMutationLimits(childTable)
+	limits, err := p.childLimits(childTable)
 	if err != nil {
 		return err
 	}
@@ -1637,7 +1643,8 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 		curDoc  []byte
 		patched []byte
 	}
-	var planned []plannedChildWrite
+	var firstWrites [4]plannedChildWrite
+	planned := firstWrites[:0]
 	seenOld := make(map[string]struct{})
 	for _, g := range groups {
 		for _, child := range g.children {
@@ -1652,13 +1659,29 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 				continue
 			}
 			seenOld[child.key] = struct{}{}
-			curDocClone := bytes.Clone(curDoc)
-			patched, err := patchJSONDocumentFields(curDocClone, cols, g.newRawVals, limits.MaxDocumentBytes)
+			slot := -1
+			var oldBuf, patchBuf, rewriteBuf []byte
+			if p.memory != nil && p.scratch.ndocs < len(p.scratch.docs) {
+				slot = p.scratch.ndocs
+				p.scratch.ndocs++
+				d := &p.scratch.docs[slot]
+				oldBuf, patchBuf, rewriteBuf = d.old[:0], d.patch[:0], d.rewrite[:0]
+			}
+			curDocClone := append(oldBuf, curDoc...)
+			patched, err := patchJSONDocumentFieldsInto(patchBuf, curDocClone, cols, g.newRawVals, limits.MaxDocumentBytes)
 			if err != nil {
 				return err
 			}
+			if slot >= 0 {
+				d := &p.scratch.docs[slot]
+				d.old, d.patch = curDocClone, patched
+			}
 			if hasTriggerActions(childTable.meta) {
-				patched, err = rewriteTriggerImagesInto(nil, childTable.meta, patched, curDocClone, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
+				before := patched
+				patched, err = rewriteTriggerImagesInto(rewriteBuf, childTable.meta, patched, curDocClone, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
+				if slot >= 0 && len(patched) > 0 && &patched[0] != &before[0] {
+					p.scratch.docs[slot].rewrite = patched
+				}
 				if err != nil {
 					return err
 				}
@@ -1675,7 +1698,18 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			}
 			newKey := child.key
 			if p.memory == nil || !p.memory.tables[childName].syntheticPK {
-				newKey, err = tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+				if len(childTable.primaries) <= 1 {
+					var keyBuf [128]byte
+					keyBytes, _, keyErr := appendDocumentKey(keyBuf[:0], patched, childTable.meta.PrimaryKey, childTable.primary, limits.MaxKeyBytes)
+					if keyErr != nil {
+						return keyErr
+					}
+					if string(keyBytes) != child.key {
+						newKey = string(keyBytes)
+					}
+				} else {
+					newKey, err = tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+				}
 			}
 			if err != nil {
 				return err
@@ -1699,7 +1733,8 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 		}
 	}
 	// Phase 2: write all updated rows, verifying no PK collision with surviving rows.
-	nextUpdates := make([]fkRowUpdate, 0, len(planned))
+	var firstUpdates [4]fkRowUpdate
+	nextUpdates := firstUpdates[:0]
 	for i := range planned {
 		w := &planned[i]
 		if w.newKey != w.oldKey {
@@ -1736,7 +1771,7 @@ func (p *fkMutationPlan) validateAllFinalOutgoingFKs(ctx context.Context) error 
 		}
 		tableEdits := p.edits[tableName]
 		for _, fk := range t.meta.ForeignKeys {
-			childPtrs, err := compileFKPointers(fk.Columns)
+			childPtrs, err := p.pointers(fk.Columns)
 			if err != nil {
 				return err
 			}
@@ -1829,7 +1864,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		return err
 	}
 	// Close read snapshots before committing writes.
-	p.close()
+	p.closeSnapshots()
 
 	// Ensure all dirty tables with non-empty edits are materialized.
 	dirty := make([]string, 0, len(p.dirtyTables))
@@ -2085,9 +2120,9 @@ func evaluateForeignKeyColumnDefaults(
 	return out, nil
 }
 
-// patchJSONDocumentFields rewrites top-level fields in doc named by JSON pointers
+// patchJSONDocumentFieldsInto rewrites top-level fields in doc named by JSON pointers
 // paths ("/col") to rawJSONValues (valid JSON scalars or "null").
-func patchJSONDocumentFields(
+func patchJSONDocumentFieldsInto(dst []byte,
 	doc []byte,
 	paths []string,
 	rawJSONValues [][]byte,
@@ -2096,82 +2131,16 @@ func patchJSONDocumentFields(
 	if len(paths) == 0 {
 		return doc, nil
 	}
-	targets := make(map[string][]byte, len(paths))
-	targetOrder := make([]string, 0, len(paths))
-	for i, p := range paths {
-		key := strings.TrimPrefix(p, "/")
+	var first [4]jsonObjectPatch
+	patches := first[:0]
+	for i, path := range paths {
+		key := strings.TrimPrefix(path, "/")
 		if key == "" || strings.Contains(key, "/") {
-			return nil, fmt.Errorf("vibedb: foreign key action on nested path %q is unsupported", p)
+			return nil, fmt.Errorf("vibedb: foreign key action on nested path %q is unsupported", path)
 		}
-		if _, exists := targets[key]; !exists {
-			targetOrder = append(targetOrder, key)
-		}
-		targets[key] = rawJSONValues[i]
+		patches = append(patches, jsonObjectPatch{column: key, value: rawJSONValues[i]})
 	}
-
-	idx, poolBuf, err := buildPooledJSONIndex(doc)
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: parse JSON document for foreign key update: %w", err)
-	}
-	defer releasePooledJSONIndex(poolBuf)
-
-	root := idx.Root()
-	iter, isObj := root.ObjectIter()
-	if !isObj {
-		return nil, errors.New("vibedb: foreign key target document is not a JSON object")
-	}
-
-	out := make([]byte, 0, len(doc)+32)
-	out = append(out, '{')
-	wrote := 0
-	replaced := make(map[string]struct{}, len(targets))
-	var keyScratch [64]byte
-
-	for {
-		kNode, vNode, hasNext := iter.NextRaw()
-		if !hasNext {
-			break
-		}
-		var keyStr string
-		if raw, clean := kNode.StringBytes(); clean {
-			keyStr = string(raw)
-		} else {
-			keyText, _, textErr := kNode.AppendText(keyScratch[:0])
-			if textErr != nil {
-				return nil, textErr
-			}
-			keyStr = string(keyText)
-		}
-		if wrote > 0 {
-			out = append(out, ',')
-		}
-		out = appendJSONString(out, keyStr)
-		out = append(out, ':')
-		if newVal, ok := targets[keyStr]; ok {
-			out = append(out, newVal...)
-			replaced[keyStr] = struct{}{}
-		} else {
-			out = append(out, vNode.Bytes()...)
-		}
-		wrote++
-	}
-	for _, k := range targetOrder {
-		if _, done := replaced[k]; done {
-			continue
-		}
-		if wrote > 0 {
-			out = append(out, ',')
-		}
-		out = appendJSONString(out, k)
-		out = append(out, ':')
-		out = append(out, targets[k]...)
-		wrote++
-	}
-	out = append(out, '}')
-	if maxDocumentBytes > 0 && len(out) > maxDocumentBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
+	return patchJSONObjectInto(dst, doc, patches, maxDocumentBytes)
 }
 
 // --- Autocommit DML Integration Helpers --------------------------------------

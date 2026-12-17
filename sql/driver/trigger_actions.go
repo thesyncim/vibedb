@@ -18,7 +18,14 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 	if s.Events == ast.TriggerInsert|ast.TriggerUpdate {
 		t.Events = 0
 	}
-	if s.Statement && !validStatementProgram(fn) {
+	if fn.Transition != "" {
+		old := fn.Transition == s.OldTable
+		if (!old && fn.Transition != s.NewTable) || !s.Statement || !s.After || !fn.ReturnNull || !transitionEvent(uint8(s.Events), old) {
+			return TriggerInfo{}, &wasmFuncError{"0A000", "transition projection requires a matching AFTER statement binding and RETURN NULL"}
+		}
+		t.Transition = true
+		t.Body = fn.BindTransition(old)
+	} else if s.Statement && !validStatementProgram(fn) {
 		return TriggerInfo{}, &wasmFuncError{"0A000", "statement triggers require RETURN NULL and cannot reference OLD or NEW"}
 	}
 	if !s.Statement && !s.After && (fn.ReturnOld && s.Events != ast.TriggerDelete || !fn.ReturnOld && s.Events&ast.TriggerDelete != 0) {
@@ -74,13 +81,15 @@ func (t TriggerInfo) options() string {
 	if t.After {
 		flags |= 4
 	}
-	if t.Statement {
+	if t.Transition {
+		flags |= 32
+	} else if t.Statement {
 		flags |= 16
 	}
 	return triggerOptionDigits[flags:flags+1] + t.Body
 }
 
-const triggerOptionDigits = "0123456789abcdefghijklmnopqrstuv"
+const triggerOptionDigits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL"
 
 func (t *TriggerInfo) readOptions(s string) bool {
 	if len(s) == 0 {
@@ -91,7 +100,8 @@ func (t *TriggerInfo) readOptions(s string) bool {
 		return false
 	}
 	flags := uint8(bit)
-	t.Statement = flags&16 != 0
+	t.Transition = flags&32 != 0
+	t.Statement = flags&16 != 0 || t.Transition
 	t.Events, t.After, t.Body = flags&3|(flags&8)>>1, flags&4 != 0, s[1:]
 	return t.special()
 }
@@ -238,7 +248,7 @@ func hasTriggerActions(m *tableMeta) bool {
 func hasAfterTriggers(m *tableMeta) bool {
 	if m != nil {
 		for _, t := range m.Triggers {
-			if t.After && !t.Statement {
+			if t.After && (!t.Statement || t.Transition) {
 				return true
 			}
 		}
@@ -362,7 +372,7 @@ func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEve
 
 	cc := m.compiledConstraintsFor()
 	for i, t := range m.Triggers {
-		if t.Statement || t.After != after || !t.matchesEvent(event) {
+		if t.Statement && !t.Transition || t.After != after || !t.matchesEvent(event) {
 			continue
 		}
 		var err error

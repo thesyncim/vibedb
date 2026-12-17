@@ -82,10 +82,27 @@ func validateTriggerFields(tr TriggerInfo) ([]string, error) {
 	if tr.Events == 3 || tr.Events > 7 {
 		return nil, ErrReplicatedShardStoreProfile
 	}
+	if tr.Transition && (!tr.Statement || !tr.After) {
+		return nil, ErrReplicatedShardStoreProfile
+	}
 	if tr.Body != "" {
 		fn, err := sqlfunc.CompileTrigger(tr.Body)
 		if err != nil || fn.Body == "" || tr.Predicate != fn.Predicate || tr.Message != fn.Message {
 			return nil, ErrReplicatedShardStoreProfile
+		}
+		if fn.Transition != "" {
+			return nil, ErrReplicatedShardStoreProfile
+		}
+		if tr.Transition {
+			if fn.InsertTable == "" || len(fn.Steps) != 0 || !fn.ReturnNull || len(fn.Columns) == 0 || !transitionEvent(tr.Events, fn.UsesOld) {
+				return nil, ErrReplicatedShardStoreProfile
+			}
+			for _, old := range fn.OldColumns {
+				if !old {
+					return nil, ErrReplicatedShardStoreProfile
+				}
+			}
+			return fn.Columns, nil
 		}
 		if tr.Statement {
 			if !validStatementProgram(fn) {

@@ -41,6 +41,7 @@ type TableInfo struct {
 
 // TriggerInfo identifies a row or statement trigger and its function.
 type TriggerInfo struct {
+	Transition                         bool `json:",omitempty"`
 	Name, Function, Predicate, Message string
 	Body                               string `json:",omitempty"`
 	Events                             uint8  `json:",omitempty"`

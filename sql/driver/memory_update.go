@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson"
@@ -134,7 +135,25 @@ func (c *conn) updateMemoryPoint(
 	if w.matched {
 		// The row owns its key. A variable-width edit that still fits needs
 		// no index update, and the borrowed predicate never escapes.
-		if nextKey == keys[0] {
+		if tbl.incoming != 0 {
+			// Hand the one row directly to the FK planner. Its final view also
+			// checks unique indexes. Avoid a second copy of the table and
+			// borrow the stored key rather than the connection predicate buffer.
+			plan := c.memoryFKPlan()
+			defer plan.close()
+			plan.triggerOwner = s
+			plan.privatePoint = !c.inActiveTx() && c.triggerDepth == 0
+			key := tbl.rows.key(tbl.rows.order[row])
+			if nextKey != key {
+				plan.recordEdit(tbl.name, key, old, nil, true, true)
+				plan.recordEdit(tbl.name, strings.Clone(nextKey), nil, doc, false, false)
+			} else {
+				plan.recordEdit(tbl.name, key, old, doc, false, true)
+			}
+			if err := plan.stageMemoryRows(ctx, tbl, []fkRowUpdate{{oldDoc: old, newDoc: doc}}); err != nil {
+				return nil, err
+			}
+		} else if nextKey == keys[0] {
 			kept := tbl.rows.columns != nil && len(tbl.fks) == 0 && len(tree.Assignments) == 1 &&
 				tbl.rows.replaceInteger(row, tree.Assignments[0].Column, old, doc)
 			if !kept {

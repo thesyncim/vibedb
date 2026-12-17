@@ -208,9 +208,33 @@ END;
 $$;
 ```
 
+A protected block can recover from a database error. Its writes roll back
+before the handler runs. Local variables keep their values and earlier
+writes outside the block survive. Match a common named condition such as
+`unique_violation`, a five-character `SQLSTATE`, or `OTHERS`. Combine
+conditions with `OR`. Handlers can read `SQLSTATE` and `SQLERRM`.
+
+```sql
+CREATE PROCEDURE put_item(k INTEGER, v TEXT) LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'INSERT INTO items(id,label) VALUES ($1,$2)' USING k,v;
+  EXCEPTION WHEN unique_violation THEN
+    UPDATE items SET label = $2 WHERE id = $1;
+  END;
+END;
+$$;
+```
+
+In procedures, `EXECUTE` accepts a single literal mutation or a `CASE`
+with literal commands and an `ELSE`. Every possible command is prepared
+in advance. Pass data through `USING` to keep values out of the SQL text.
+Runtime-generated command strings, `EXECUTE ... INTO`, bare rethrow and
+loop jumps out of a protected block remain unsupported.
+
 Use the public schema and at most eight input arguments. The procedure
 catalog supports one signature per name. Output parameters, transaction
-control inside a routine, dynamic SQL, table reads with `SELECT ... INTO`
+control inside a routine, table reads with `SELECT ... INTO`
 and table writes in anonymous blocks are unsupported. File-backed
 definitions live in `procedures.json` in the database data directory.
 Keep that file with the database when moving files.
@@ -362,6 +386,32 @@ run child row triggers and dispatch statement triggers once per affected
 child table and event in a nonempty cascade batch. An audit failure rolls
 back the parent write and child changes together.
 
+### Transition tables
+
+An `AFTER` statement trigger can project the rows affected by a single
+event into a second table. For example, archive the previous amounts
+before a batch update replaces them.
+
+```sql
+CREATE TABLE previous_payment (id INTEGER, amount INTEGER);
+CREATE FUNCTION record_previous() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO previous_payment(id, amount) SELECT id, amount FROM prior_rows;
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER payment_history AFTER UPDATE ON payment
+  REFERENCING OLD TABLE AS prior_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION record_previous();
+```
+
+Use `OLD TABLE` for updates or deletes and `NEW TABLE` for inserts or
+updates. Each projection streams column values from one alias. A zero-row
+write emits no rows. A failed insert rolls back the source write.
+The supported shape is one `INSERT` with explicit columns and a simple
+`SELECT` from the transition alias. Joins, aggregates and targets with
+their own `INSERT` statement triggers are unsupported.
+
 ### Trigger function loops
 
 A function that starts with scalar declarations or a leading integer
@@ -382,7 +432,7 @@ END;
 This path supports one distinct rewrite target or static audit inserts.
 Keep rewrites and inserts in separate functions. The interpreter limits
 loops to 100,000 iterations. Trigger context constants in loops, dynamic
-SQL, transition tables and exception handlers remain unsupported.
+SQL and exception handlers around trigger writes remain unsupported.
 
 ## UPDATE, DELETE, and MERGE
 

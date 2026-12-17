@@ -869,6 +869,24 @@ func (s *DistributedTxSession) fireStatementTriggers(ctx context.Context, snap *
 }
 
 func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool) error {
+	// A transition INSERT SELECT requires permission and a valid target
+	// even when the source statement changes no rows.
+	if !after {
+		err := c.ValidateTransitionTargets(event, func(table string) (*driver.ClusterTableConstraints, error) {
+			if invoker := s.triggerInvoker; invoker != nil {
+				if err := invoker.CheckTablePrivilege(ctx, table, sqlast.PrivInsert); err != nil {
+					return nil, err
+				}
+			}
+			if _, ok := snap.lookupDeclaration(table); !ok {
+				return nil, driver.ErrTableNotFound
+			}
+			return snap.declaredTableConstraints(table), nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 	e := s.borrowTriggerEmitter(ctx, snap)
 	defer e.release()
 	return c.FireStatementTriggers(event, after, e.emit)

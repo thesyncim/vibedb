@@ -1238,6 +1238,10 @@ func (c *conn) Begin() (sqldriver.Tx, error) {
 }
 
 func (c *conn) BeginTx(ctx context.Context, options sqldriver.TxOptions) (sqldriver.Tx, error) {
+	return c.beginDriverTx(ctx, options, nil)
+}
+
+func (c *conn) beginDriverTx(ctx context.Context, options sqldriver.TxOptions, spare *tx) (sqldriver.Tx, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -1259,7 +1263,7 @@ func (c *conn) BeginTx(ctx context.Context, options sqldriver.TxOptions) (sqldri
 		c.temps.beginTx(options.ReadOnly)
 		return &memoryTx{catalog: c.temps}, nil
 	}
-	transaction, err := c.beginTx(ctx, options, nil)
+	transaction, err := c.beginTxInto(ctx, options, nil, spare)
 	if err != nil {
 		return nil, err
 	}

@@ -227,7 +227,8 @@ func (t *tempTable) publishFKs(key string) {
 }
 
 func (c *conn) memoryFKPlan() *fkMutationPlan {
-	p := newFKMutationPlan(c.temps.fkSchema(), nil, c.activeSeqProvider())
+	p := newFKMutationPlan(nil, nil, c.activeSeqProvider())
+	p.bindMemorySchema(c.temps)
 	p.memoryConn = c
 	p.memory = c.temps
 	return p
@@ -243,6 +244,13 @@ func (p *fkMutationPlan) commitMemory(ctx context.Context) error {
 	return p.applyMemoryRows(ctx)
 }
 func (p *fkMutationPlan) applyMemoryRows(ctx context.Context) error {
+	if err := p.validateMemoryRows(ctx); err != nil {
+		return err
+	}
+	p.publishMemoryRows()
+	return nil
+}
+func (p *fkMutationPlan) validateMemoryRows(ctx context.Context) error {
 	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
 		return err
 	}
@@ -251,22 +259,16 @@ func (p *fkMutationPlan) applyMemoryRows(ctx context.Context) error {
 		if !tableHasUniqueIndexes(p.db.tables[name]) {
 			continue
 		}
-		rows := t.rows.clone()
-		for _, key := range p.editOrder[name] {
-			ed := p.edits[name][key]
-			if ed.remove {
-				rows.remove(key)
-			} else {
-				rows.put(key, ed.newDoc)
-			}
-		}
-		if err := validateTempUniqueIndexOverDocs(t, t.meta.Indexes, &rows); err != nil {
+		if err := p.validateUniqueOverlay(t); err != nil {
 			return err
 		}
 	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return err
-	}
+	return contextCheckpoint(ctx)
+}
+func (p *fkMutationPlan) publishMemoryRows() {
+	// The fallback for dependent effects starts a transaction between
+	// planning and publication. Recheck here before touching page bytes.
+	private := p.privatePoint && !p.memory.inTx
 	for _, name := range p.dirtyTables {
 		t := p.memory.tables[name]
 		for _, key := range p.editOrder[name] {
@@ -278,7 +280,7 @@ func (p *fkMutationPlan) applyMemoryRows(ctx context.Context) error {
 				t.rows.remove(key)
 				continue
 			}
-			owned, _ := t.rows.put(key, ed.newDoc)
+			owned, _ := t.rows.putRow(key, ed.newDoc, private)
 			for i := range t.fks {
 				// validateAllFinalOutgoingFKs already checked these exact bytes.
 				_ = t.fks[i].encode(ed.newDoc)
@@ -286,7 +288,6 @@ func (p *fkMutationPlan) applyMemoryRows(ctx context.Context) error {
 			t.publishFKs(owned)
 		}
 	}
-	return nil
 }
 
 func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk foreignKeyMeta, tuple []byte) ([]fkMatchedRow, error) {
@@ -296,21 +297,21 @@ func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk for
 			continue
 		}
 		f := &t.fks[i]
-		var rows []fkMatchedRow
+		start := len(p.scratch.children)
 		for slot := f.heads[string(tuple)]; slot != 0; slot = f.slot(slot).next {
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
 			key := f.slot(slot).child
 			if !p.isKeyShadowed(name, key) {
-				rows = append(rows, fkMatchedRow{key: key, doc: t.rows.get(key)})
+				p.scratch.children = append(p.scratch.children, fkMatchedRow{key: key, doc: t.rows.get(key)})
 				if (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) &&
 					(fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
 					break
 				}
 			}
 		}
-		return rows, nil
+		return p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)], nil
 	}
 	return nil, ErrInvalidForeignKey
 }

@@ -139,7 +139,8 @@ rolls back the call. A [row trigger](docs/reference/sql.md#row-validation-trigge
 can compare `OLD` and `NEW`, rewrite fields before storage or archive
 a deleted row. Foreign-key cascades fire child triggers. Use
 `FOR EACH STATEMENT` for one action even when a write matches no rows.
-Audit inserts can fire further triggers. All writes from
+[Transition tables](docs/reference/sql.md#transition-tables) can archive
+a batch of old or new rows. Audit inserts can fire further triggers. All writes from
 the statement commit or roll back together across RF3 groups.
 
 ## Add and change graph edges

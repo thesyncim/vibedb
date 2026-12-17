@@ -92,6 +92,18 @@ END; $$`, false)
 	check("CALL public.pgdiff_range(3,5,false)", true)
 	check(rows, false)
 	check("DROP PROCEDURE public.pgdiff_range(INTEGER,INTEGER,BOOLEAN)", false)
+	check(`CREATE PROCEDURE public.pgdiff_exec(k INTEGER,remove_row BOOLEAN)
+LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE CASE WHEN remove_row THEN 'DELETE FROM pgdiff_log WHERE id=$1'
+               ELSE 'INSERT INTO pgdiff_log(id) VALUES($1)' END USING k+1;
+END; $$`, false)
+	check("CALL public.pgdiff_exec(40,false)", false)
+	check("CALL public.pgdiff_exec(40,false)", true)
+	check(rows, false)
+	check("CALL public.pgdiff_exec(40,true)", false)
+	check(rows, false)
+	check("DROP PROCEDURE public.pgdiff_exec(INTEGER,BOOLEAN)", false)
 
 	// One entry per event, including zero affected rows. A repeated event
 	// conflicts on the audit key and must undo every row of the statement.
@@ -138,4 +150,34 @@ END; $$`, false)
 	check("DELETE FROM pgdiff_removed WHERE id=11", false)
 	check("DELETE FROM pgdiff_parent WHERE id=1", false)
 	check("SELECT id,n FROM pgdiff_removed ORDER BY id", false)
+
+	// Protected writes must unwind before the handler runs. The handler
+	// can reuse the rolled-back key and still see the local variable.
+	check("CREATE TABLE pgdiff_batch(id INTEGER PRIMARY KEY,n INTEGER)", false)
+	check("CREATE TABLE pgdiff_prior(id INTEGER PRIMARY KEY,n INTEGER)", false)
+	check(`CREATE PROCEDURE public.pgdiff_recover() LANGUAGE plpgsql AS $$
+ DECLARE v INTEGER := 10;
+ BEGIN
+   INSERT INTO pgdiff_batch(id,n) VALUES (1,5);
+   BEGIN
+     INSERT INTO pgdiff_batch(id,n) VALUES (2,6);
+     v := v + 1;
+     INSERT INTO pgdiff_batch(id,n) VALUES (1,7);
+   EXCEPTION WHEN unique_violation THEN
+     INSERT INTO pgdiff_batch(id,n) VALUES (2,v);
+   END;
+ END; $$`, false)
+	check("CALL public.pgdiff_recover()", false)
+	check("SELECT id,n FROM pgdiff_batch ORDER BY id", false)
+	check(`CREATE FUNCTION public.pgdiff_prior_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_prior(id,n) SELECT id,n FROM prior_rows;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER copy_prior AFTER UPDATE ON pgdiff_batch REFERENCING OLD TABLE AS prior_rows FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_prior_rows()", false)
+	check("UPDATE pgdiff_batch SET n=100 WHERE id=99", false)
+	check("UPDATE pgdiff_batch SET n=100", false)
+	check("UPDATE pgdiff_batch SET n=200", true)
+	check("SELECT id,n FROM pgdiff_prior ORDER BY id", false)
+	check("SELECT id,n FROM pgdiff_batch ORDER BY id", false)
 }

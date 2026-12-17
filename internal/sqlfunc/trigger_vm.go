@@ -121,6 +121,9 @@ func compileTriggerVM(body string) (*Trigger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCompile, err)
 	}
+	if len(code.regions) > 0 && len(tr.VM.Inserts) > 0 {
+		return nil, p.expected("trigger inserts outside exception blocks")
+	}
 	if len(code.userCalls) != 0 {
 		return nil, p.expected("built-in expression")
 	}

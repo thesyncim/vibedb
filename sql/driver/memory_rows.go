@@ -291,8 +291,12 @@ func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
 }
 
 func (m *memoryRows) put(key string, doc []byte) (string, []byte) {
+	return m.putRow(key, doc, false)
+}
+
+func (m *memoryRows) putRow(key string, doc []byte, private bool) (string, []byte) {
 	if _, i := m.probe(key); i >= 0 {
-		m.replace(i, doc, false)
+		m.replace(i, doc, private)
 		r := m.order[i]
 		return m.key(r), m.value(r)
 	}
@@ -366,4 +370,23 @@ func (m *memoryRows) rewind(count int) {
 	for m.count > count {
 		m.remove(m.key(m.order[len(m.order)-1]))
 	}
+}
+
+// clearPrivate is for autocommit DELETE without observers. A snapshot can
+// share page bytes during a transaction, so those deletes use normal removal.
+func (m *memoryRows) clearPrivate() {
+	var empty memoryRows
+	if len(m.slots) == 8 {
+		clear(m.slots)
+		empty.slots, empty.seed = m.slots, m.seed
+	}
+	if cap(m.order) <= 512 {
+		empty.order = m.order[:0]
+	}
+	if len(m.pages) == 1 && cap(m.pages) == 1 && m.tail == 1 && cap(m.pages[0].data) == memoryPageBytes {
+		empty.pages = m.pages
+		empty.pages[0] = memoryPage{data: m.pages[0].data[:0]}
+		empty.tail = 1
+	}
+	*m = empty
 }

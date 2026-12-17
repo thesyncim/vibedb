@@ -20,7 +20,26 @@ type savepointTableMark struct {
 	undo map[string]*txMutation
 }
 
+// Cache marks only for a shallow, narrow transaction. Nested savepoints
+// own their own marks so releasing a child cannot change parent undo data.
+type txMarkScratch struct {
+	tables map[string]*savepointTableMark
+	marks  [4]savepointTableMark
+}
+
+func (f *savepointFrame) markTable(name string, orderLen, stagedBytes int) {
+	var mark *savepointTableMark
+	if f.scratch != nil && len(f.tables) < len(f.scratch.marks) {
+		mark = &f.scratch.marks[len(f.tables)]
+	} else {
+		mark = new(savepointTableMark)
+	}
+	*mark = savepointTableMark{orderLen: orderLen, stagedBytes: stagedBytes}
+	f.tables[name] = mark
+}
+
 type savepointFrame struct {
+	scratch    *txMarkScratch
 	name       string
 	tables     map[string]*savepointTableMark
 	rowLockLen int
@@ -44,15 +63,21 @@ func (t *tx) savepoint(name string) error {
 	}
 	frame := savepointFrame{
 		name:       name,
-		tables:     make(map[string]*savepointTableMark, len(t.tables)),
 		rowLockLen: len(t.rowLocks),
 	}
-	for tableName, state := range t.tables {
-		frame.tables[tableName] = &savepointTableMark{
-			orderLen:    len(state.order),
-			stagedBytes: state.stagedBytes,
-			undo:        make(map[string]*txMutation),
+	if len(t.savepoints) == 0 && len(t.tables) <= 4 && t.ddl == nil {
+		if t.markSpare == nil {
+			t.markSpare = &txMarkScratch{tables: make(map[string]*savepointTableMark)}
 		}
+		frame.scratch = t.markSpare
+		frame.tables = t.markSpare.tables
+		clear(frame.tables)
+		clear(frame.scratch.marks[:])
+	} else {
+		frame.tables = make(map[string]*savepointTableMark, len(t.tables))
+	}
+	for tableName, state := range t.tables {
+		frame.markTable(tableName, len(state.order), state.stagedBytes)
 	}
 	if t.ddl != nil {
 		frame.ddlBackup = t.captureDDLSavepoint()
@@ -81,9 +106,7 @@ func (t *tx) attachTableToSavepoints(state *txTable) {
 		if frame.tables[state.name] != nil {
 			continue
 		}
-		frame.tables[state.name] = &savepointTableMark{
-			undo: make(map[string]*txMutation),
-		}
+		frame.markTable(state.name, 0, 0)
 	}
 }
 
@@ -123,6 +146,7 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		// Rebuild table marks and refresh the DDL backup so repeated ROLLBACK TO
 		// to the same savepoint starts from a fresh copy of the restored state.
 		restored := &t.savepoints[index]
+		restored.scratch = nil
 		restored.tables = make(map[string]*savepointTableMark, len(t.tables))
 		for tableName, state := range t.tables {
 			restored.tables[tableName] = &savepointTableMark{
@@ -193,7 +217,8 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, entry *txMutat
 		if _, seen := mark.undo[key]; seen {
 			continue
 		}
-		mark.undo[key] = cloneTxMutation(entry)
+		// INSERT keys can point into reusable statement scratch.
+		mark.undo[state.ownMutationKey(key)] = cloneTxMutation(entry)
 	}
 }
 
