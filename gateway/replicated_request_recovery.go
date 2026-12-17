@@ -843,6 +843,12 @@ func (recovery *DurableRequestRecovery) attempt(
 					}
 					recovery.mu.Unlock()
 					class = DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+				case abortErr != nil:
+					// A temporary partition during cleanup must not park a
+					// request until the next catalog generation.
+					if retry := classifyDurableRequestRecoveryError(abortErr); retry.Class == DurableRequestRecoveryWaiting || retry.Class == DurableRequestRecoveryLive {
+						class = retry
+					}
 				}
 			}
 		}

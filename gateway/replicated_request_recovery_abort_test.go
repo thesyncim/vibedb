@@ -54,6 +54,7 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 			topology := durableFaultTopology(t, targets)
 			entries := recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)
 			var mu sync.Mutex
+			partitioned := true
 			requests := &abortableRecoveryRequests{
 				staticRecoveryRequests: staticRecoveryRequests{
 					replay: func(DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
@@ -64,6 +65,10 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 					},
 				},
 				abortFn: func(_ context.Context, _ DurableRequestLedgerKey, gotReason DurableRequestStallReason) (DurableRequestOutcome, bool, error) {
+					if partitioned {
+						partitioned = false
+						return DurableRequestOutcome{}, true, ErrDurableRequestUnavailable
+					}
 					if gotReason != reason {
 						t.Errorf("abort reason = %s, want %s", gotReason, reason)
 					}
@@ -85,14 +90,14 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			for pass := 0; pass < 4; pass++ {
+			for pass := 0; pass < 8; pass++ {
 				if err := recovery.Pass(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			}
 			snap := recovery.Snapshot()
-			if requests.abortCalls != 1 {
-				t.Fatalf("abortCalls = %d, want 1", requests.abortCalls)
+			if requests.abortCalls != 2 {
+				t.Fatalf("abortCalls = %d, want 2 after partition", requests.abortCalls)
 			}
 			if snap.Resolved[DurableRequestRecoveryAborted] != 1 {
 				t.Fatalf("Resolved[Aborted] = %d, want 1", snap.Resolved[DurableRequestRecoveryAborted])
@@ -238,6 +243,7 @@ func (reader fakeStuckAbortRecoveryReader) ReadTransactionRecovery(
 }
 
 type fakeStuckAbortProposer struct {
+	fail    distributedtxn.ReplicatedOperation
 	mu      sync.Mutex
 	aborted atomic.Int64
 }
@@ -247,9 +253,14 @@ func (proposer *fakeStuckAbortProposer) Propose(_ context.Context, _ ReplicatedR
 	defer proposer.mu.Unlock()
 	if outer, err := replication.OpenCommand(cmd); err == nil && outer.Kind() == replication.CommandTransaction {
 		if ctrl, ctrlErr := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes()); ctrlErr == nil {
+			if ctrl.Operation == proposer.fail {
+				return ReplicatedResult{}, ErrDurableRequestUnavailable
+			}
 			if ctrl.Operation == distributedtxn.ReplicatedAbortReleaseTarget || ctrl.Operation == distributedtxn.ReplicatedAbortCoordinator {
 				proposer.aborted.Add(1)
 			}
+			value := transactionOrchestratorResult(ctrl.Role, ctrl.Operation, ctrl.ExpectedRevision+1, -1)
+			return ReplicatedResult{Completion: appendTransactionOrchestratorCompletion(outer, replicatedstate.ResultApplied, value[:], 11)}, nil
 		}
 	}
 	return ReplicatedResult{}, nil
@@ -528,6 +539,18 @@ func TestDurableRequestServiceAbortStuckEndToEnd(t *testing.T) {
 		t.Fatalf("committed coordinator must not be aborted: terminal=%d proposer=%d", terminal.calls, proposer.aborted.Load())
 	}
 
+	runner.recovery = nil
+	if _, _, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch); !errors.Is(err, ErrDurableRequestUnavailable) {
+		t.Fatalf("missing reader: %v", err)
+	}
+	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorStaging}
+	for _, op := range []distributedtxn.ReplicatedOperation{distributedtxn.ReplicatedAbortCoordinator, distributedtxn.ReplicatedAbortReleaseTarget, distributedtxn.ReplicatedRetireCoordinator} {
+		proposer.fail = op
+		if _, _, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch); !errors.Is(err, ErrDurableRequestUnavailable) || terminal.calls != 0 || pins.retired.Load() != 0 || ledger.head.NextStepOrdinal != 0 {
+			t.Fatalf("lost response for %v: %v", op, err)
+		}
+	}
+	proposer.fail = 0
 	// 2. When coordinator is pre-commit (Staging), AbortStuckRequest drives abort-release and settles OutcomeAborted!
 	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorStaging}
 	outcome, found, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch)
@@ -545,5 +568,31 @@ func TestDurableRequestServiceAbortStuckEndToEnd(t *testing.T) {
 	}
 	if pins.retired.Load() != 1 {
 		t.Fatalf("expected execution pin terminal retirement, got %d", pins.retired.Load())
+	}
+}
+
+func TestPrepareNeverAdmitted(t *testing.T) {
+	var recipe DurableRequestRecipe
+	recipe.Identity.CoordinatorOrdinal = 1
+	recipe.TargetCount = 3
+	recipe.Contract.AbortFinalWaveCount = 12
+	recipe.KeyDigest[0] = 1
+	recipe.RequestDigest[0] = 2
+	cut := durableRequestWaveReadCut{Applied: 3, Head: requestledger.HeadRecord{Phase: requestledger.PhaseSealed, KeyDigest: requestledger.Digest{1}, RequestDigest: requestledger.Digest{2}, FinalWaveCount: 9, AbortFinalWaveCount: 12, NextStepOrdinal: 2}}
+	if !prepareNeverAdmitted(recipe, cut, 0) || prepareNeverAdmitted(recipe, cut, 1) || !prepareNeverAdmitted(recipe, cut, 2) {
+		t.Fatal("incorrect prepare order")
+	}
+	cut.Pending.Revision = 1
+	if prepareNeverAdmitted(recipe, cut, 0) || !prepareNeverAdmitted(recipe, cut, 2) {
+		t.Fatal("lost in-flight fence")
+	}
+	cut.Head.NextStepOrdinal++
+	if prepareNeverAdmitted(recipe, cut, 0) || prepareNeverAdmitted(recipe, cut, 2) {
+		t.Fatal("prepared target omitted")
+	}
+	cut.Pending.Revision = 0
+	cut.Head.RequestDigest[0]++
+	if prepareNeverAdmitted(recipe, cut, 2) {
+		t.Fatal("accepted wrong request")
 	}
 }

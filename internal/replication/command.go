@@ -2047,3 +2047,25 @@ func allZero(src []byte) bool {
 	}
 	return aggregate == 0
 }
+
+// RestoreTransactionFences reconstructs a staged command in caller-owned
+// scratch. Only monotonic serving fences may differ from the retained prefix.
+// The caller must verify the complete rebuilt payload against its ledger root.
+func RestoreTransactionFences(frame, prefix []byte) bool {
+	if len(prefix) < commandHeaderBytes || len(prefix) > len(frame) {
+		return false
+	}
+	view, e := OpenCommand(frame)
+	if e != nil || view.Kind() != CommandTransaction {
+		return false
+	}
+	for _, off := range [...]int{112, 120, 128, 136, 152, 160} {
+		old := binary.LittleEndian.Uint64(prefix[off:])
+		if old == 0 || old > binary.LittleEndian.Uint64(frame[off:]) {
+			return false
+		}
+		appendU64(frame, off, old)
+	}
+	sealEnvelope(frame)
+	return bytes.Equal(frame[:len(prefix)], prefix)
+}

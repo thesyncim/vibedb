@@ -9,7 +9,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
 // RecoveryHead reads the request's head, or its tombstone, at a leader cut.
@@ -173,7 +172,7 @@ func (service *DurableRequestService) SettleUnplanned(
 
 // AbortStuckRequest reclaims a deterministically stalled PhaseSealed request
 // when its coordinator has not committed. It verifies coordinator commit
-// safety, drives best-effort coordinator abort and target abort-release to
+// safety, drives confirmed coordinator abort and target abort-release to
 // drop held intents, advances any remaining pre-terminal ledger waves to the
 // abort branch, and settles the ledger record as OutcomeAborted (releasing the
 // execution pin and removing the open-request index entry).
@@ -236,7 +235,7 @@ func (service *DurableRequestService) AbortStuckRequest(
 		return DurableRequestOutcome{}, true, fmt.Errorf("gateway: abort stuck execution pin binding: %w", err)
 	}
 
-	// Verify coordinator has not committed, and drive best-effort coordinator
+	// Verify coordinator has not committed, and drive confirmed coordinator
 	// abort + target abort-release so held intents do not block topology changes.
 	if err := service.abortStuckParticipants(ctx, runner, execution); err != nil {
 		return DurableRequestOutcome{}, true, err
@@ -314,10 +313,8 @@ func (service *DurableRequestService) abortStuckParticipants(
 		return err
 	}
 	var (
-		coordLogical       DurableRequestLogicalTarget
-		coordFound         bool
-		coordRoute         ReplicatedRoute
-		coordRouteResolved bool
+		coordLogical DurableRequestLogicalTarget
+		coordFound   bool
 	)
 	var ordinal uint32
 	for execution.Targets.Next() {
@@ -333,127 +330,165 @@ func (service *DurableRequestService) abortStuckParticipants(
 		return err
 	}
 
-	var coordRecord replicatedstate.TransactionRecoveryRecord
-	var coordRecordFound bool
-	if coordFound && runner.resolver != nil {
-		if route, err := runner.resolver.ResolveDurableRequestTarget(ctx, coordLogical); err == nil {
-			coordRoute = route
-			coordRouteResolved = true
-			if runner.recovery != nil {
-				recRes, recErr := runner.recovery.ReadTransactionRecovery(ctx, coordRoute,
-					replicatedstate.TransactionRecoveryReadRequest{
-						Kind:           replicatedstate.TransactionRecoveryLookupCoordinator,
-						ID:             execution.Recipe.Identity.ID,
-						MinimumApplied: 1,
-						MaxRows:        1,
-						MaxBytes:       uint32(replicatedstate.TransactionRecoverySummaryBytes + distributedtxn.MaxCoordinatorRecordBytes),
-					})
-				if recErr == nil && len(recRes.Records) == 1 {
-					coordRecord = recRes.Records[0]
-					coordRecordFound = true
-					state := distributedtxn.CoordinatorState(coordRecord.State)
-					if state == distributedtxn.CoordinatorCommitted {
-						return ErrDurableRequestConflict
-					}
-					if state == distributedtxn.CoordinatorRetired {
-						if summary, openErr := distributedtxn.OpenReplicatedRetirementSummary(coordRecord.Payload); openErr == nil && summary.AffectedRowsValid {
-							return ErrDurableRequestConflict
-						}
-					}
-				}
-			}
-		}
+	// An unavailable lookup is ambiguous. Never manufacture an abort decision
+	// or release prepared targets on the strength of a failed read.
+	if !coordFound || runner.resolver == nil || runner.recovery == nil {
+		return ErrDurableRequestUnavailable
 	}
-
-	waves, hasProposer := runner.waves.(*DurableRequestLifecycleRunner)
-	if !hasProposer || waves == nil || waves.proposer == nil || runner.resolver == nil {
+	coordRoute, err := runner.resolver.ResolveDurableRequestTarget(ctx, coordLogical)
+	if err != nil {
+		return err
+	}
+	if !durableRequestRouteMatchesTarget(coordRoute, coordLogical) {
+		return ErrDurableRequestRouteMismatch
+	}
+	id := execution.Recipe.Identity.ID
+	read, err := runner.recovery.ReadTransactionRecovery(ctx, coordRoute, replicatedstate.TransactionRecoveryReadRequest{
+		Kind: replicatedstate.TransactionRecoveryLookupCoordinator, ID: id, MinimumApplied: 1, MaxRows: 1,
+		MaxBytes: uint32(replicatedstate.TransactionRecoverySummaryBytes + distributedtxn.MaxCoordinatorRecordBytes)})
+	if err != nil {
+		return err
+	}
+	if len(read.Records) != 1 {
+		return ErrDurableRequestUnresolved
+	}
+	record := read.Records[0]
+	if record.ID != id || record.Role != distributedtxn.ReplicatedRoleCoordinator || record.Revision == 0 {
+		return ErrDurableRequestConflict
+	}
+	state := distributedtxn.CoordinatorState(record.State)
+	switch state {
+	case distributedtxn.CoordinatorRetired:
+		if record.CoordinatorDecision != distributedtxn.CoordinatorAborted || record.AffectedRowsValid || record.AffectedRows != 0 || record.PayloadCount != execution.Recipe.TargetCount || len(record.Payload) != 0 {
+			return ErrDurableRequestConflict
+		}
+		// A confirmed abort retirement follows all participant releases.
 		return nil
+	case distributedtxn.CoordinatorStaging, distributedtxn.CoordinatorAborted:
+	default:
+		return ErrDurableRequestConflict
 	}
-	proposeCtx := ctx
-	if waves.pinAuthority.Valid() {
-		if authCtx, err := serviceauthz.WithAuthority(ctx, waves.pinAuthority); err == nil {
-			proposeCtx = authCtx
-		}
+	waves, hasProposer := runner.waves.(*DurableRequestLifecycleRunner)
+	if !hasProposer || waves == nil || waves.proposer == nil {
+		return ErrDurableRequestUnavailable
 	}
 	encoder := replicatedTransactionCommandEncoder{tenant: execution.Recipe.Tenant}
-	proposeControl := func(route ReplicatedRoute, control distributedtxn.ReplicatedCommand) {
+	proposeControl := func(route ReplicatedRoute, control distributedtxn.ReplicatedCommand) error {
 		control.ControllerEpoch = execution.ExecutionPinLease.ControllerEpoch
 		control.ExecutionPinDigest = distributedtxn.Digest(execution.Recipe.Contract.PinDigest)
-		raw, encErr := encoder.appendExact(nil, execution.Recipe.Identity.RetryHome, route, control, nil)
-		if encErr != nil {
-			return
+		raw, e := encoder.appendExact(nil, execution.Recipe.Identity.RetryHome, route, control, nil)
+		if e != nil {
+			return e
 		}
-		_, _ = waves.proposer.Propose(proposeCtx, route, raw)
-	}
-
-	// Best-effort abort of pre-commit coordinator record so it cannot commit later.
-	var coordDecisionRevision uint64
-	if coordRouteResolved && coordRecordFound {
-		state := distributedtxn.CoordinatorState(coordRecord.State)
-		if state == distributedtxn.CoordinatorStaging {
-			proposeControl(coordRoute, distributedtxn.ReplicatedCommand{
-				Role:             distributedtxn.ReplicatedRoleCoordinator,
-				Operation:        distributedtxn.ReplicatedAbortCoordinator,
-				ID:               execution.Recipe.Identity.ID,
-				ExpectedRevision: coordRecord.Revision,
-				PayloadKind:      distributedtxn.ReplicatedPayloadNone,
-			})
-			coordDecisionRevision = coordRecord.Revision + 1
-		} else if state == distributedtxn.CoordinatorAborted {
-			coordDecisionRevision = coordRecord.Revision
+		result, e := waves.proposer.Propose(ctx, route, raw)
+		if e != nil {
+			return e
 		}
+		code, value, e := durableDistributedCompletion(raw, control, result.Completion)
+		if e != nil {
+			return errors.Join(e, ErrDurableRequestUnresolved)
+		}
+		if code != replicatedstate.ResultApplied {
+			if control.Operation == distributedtxn.ReplicatedAbortReleaseTarget && code == replicatedstate.ResultTransactionConflict {
+				return nil
+			}
+			return durableRequestParticipantRefusal(code)
+		}
+		if control.Role == distributedtxn.ReplicatedRoleCoordinator && (!value.RevisionValid || value.Revision != control.ExpectedRevision+1 || value.AffectedRowsValid) {
+			return ErrDurableRequestConflict
+		}
+		return nil
 	}
-
-	// Best-effort target abort-release (fence + release) across all reachable targets.
+	decision := record.Revision
+	if state == distributedtxn.CoordinatorStaging {
+		if err := proposeControl(coordRoute, distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedAbortCoordinator,
+			ID: id, ExpectedRevision: decision, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		}); err != nil {
+			return err
+		}
+		decision++
+	}
 	if err := execution.Targets.Reset(); err != nil {
 		return err
 	}
 	ordinal = 0
 	for execution.Targets.Next() {
 		logical := execution.Targets.Current()
-		if targetRoute, resolveErr := runner.resolver.ResolveDurableRequestTarget(ctx, logical); resolveErr == nil {
-			if coordRouteResolved {
-				proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
-					Role:             distributedtxn.ReplicatedRoleTarget,
-					Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
-					ID:               execution.Recipe.Identity.ID,
-					ExpectedRevision: 0,
-					PayloadKind:      distributedtxn.ReplicatedPayloadTargetStage,
-					Target: distributedtxn.TransactionTargetStage{
-						CoordinatorGroup:            distributedtxn.ID(coordRoute.Group.GroupID),
-						CoordinatorShardIncarnation: distributedtxn.ID(coordRoute.Group.ShardIncarnation),
-						CoordinatorAllocation:       coordRoute.AllocationGeneration,
-						MutationDigest:              logical.MutationDigest,
-						TargetOrdinal:               ordinal,
-					},
-				})
+		targetRoute, resolveErr := runner.resolver.ResolveDurableRequestTarget(ctx, logical)
+		if resolveErr != nil || !durableRequestRouteMatchesTarget(targetRoute, logical) {
+			// After the coordinator has durably aborted, an unreachable participant
+			// can only be omitted if the ledger proves its prepare was never admitted.
+			reader, ok := service.ledger.(durableRequestWaveCutReader)
+			if ok && ordinal != execution.Recipe.Identity.CoordinatorOrdinal {
+				var scratch [requestledger.MaxPendingWaveSteps]requestledger.StepRef
+				cut, e := reader.ReadWaveCut(ctx, execution.Home, execution.Key.RequestKey, scratch[:])
+				if e != nil {
+					return e
+				}
+				if prepareNeverAdmitted(execution.Recipe, cut, ordinal) {
+					ordinal++
+					continue
+				}
 			}
-			proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
-				Role:             distributedtxn.ReplicatedRoleTarget,
-				Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
-				ID:               execution.Recipe.Identity.ID,
-				ExpectedRevision: 2,
-				PayloadKind:      distributedtxn.ReplicatedPayloadNone,
-			})
+			return errors.Join(resolveErr, ErrDurableRequestRouteMismatch)
+		}
+		if e := proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
+			Role:             distributedtxn.ReplicatedRoleTarget,
+			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
+			ID:               execution.Recipe.Identity.ID,
+			ExpectedRevision: 0,
+			PayloadKind:      distributedtxn.ReplicatedPayloadTargetStage,
+			Target: distributedtxn.TransactionTargetStage{
+				CoordinatorGroup:            distributedtxn.ID(coordRoute.Group.GroupID),
+				CoordinatorShardIncarnation: distributedtxn.ID(coordRoute.Group.ShardIncarnation),
+				CoordinatorAllocation:       coordRoute.AllocationGeneration,
+				MutationDigest:              logical.MutationDigest,
+				TargetOrdinal:               ordinal,
+			},
+		}); e != nil {
+			return e
+		}
+		if e := proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
+			Role:             distributedtxn.ReplicatedRoleTarget,
+			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
+			ID:               execution.Recipe.Identity.ID,
+			ExpectedRevision: 2,
+			PayloadKind:      distributedtxn.ReplicatedPayloadNone,
+		}); e != nil {
+			return e
 		}
 		ordinal++
 	}
 
-	// Best-effort coordinator retirement if we aborted it.
-	if coordRouteResolved && coordDecisionRevision != 0 {
-		var storage [distributedtxn.ReplicatedRetirementSummaryBytes]byte
-		if payload, encErr := distributedtxn.AppendReplicatedRetirementSummary(storage[:0], distributedtxn.ReplicatedRetirementSummary{}); encErr == nil {
-			proposeControl(coordRoute, distributedtxn.ReplicatedCommand{
-				Role:             distributedtxn.ReplicatedRoleCoordinator,
-				Operation:        distributedtxn.ReplicatedRetireCoordinator,
-				ID:               execution.Recipe.Identity.ID,
-				ExpectedRevision: coordDecisionRevision,
-				PayloadKind:      distributedtxn.ReplicatedPayloadRetirement,
-				Payload:          payload,
-			})
-		}
+	if err := execution.Targets.Err(); err != nil {
+		return err
 	}
-	return execution.Targets.Err()
+	var storage [distributedtxn.ReplicatedRetirementSummaryBytes]byte
+	payload, err := distributedtxn.AppendReplicatedRetirementSummary(storage[:0], distributedtxn.ReplicatedRetirementSummary{})
+	if err != nil {
+		return err
+	}
+	return proposeControl(coordRoute, distributedtxn.ReplicatedCommand{Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
+		ID: id, ExpectedRevision: decision, PayloadKind: distributedtxn.ReplicatedPayloadRetirement, Payload: payload})
+}
+
+// The coordinator prepares with the manifest. Each other participant
+// has one ordered prepare wave. A pending wave may already be in flight.
+func prepareNeverAdmitted(recipe DurableRequestRecipe, cut durableRequestWaveReadCut, ordinal uint32) bool {
+	h := cut.Head
+	n := recipe.TargetCount
+	coord := recipe.Identity.CoordinatorOrdinal
+	if cut.Applied == 0 || h.Phase != requestledger.PhaseSealed || h.RequestDigest != requestledger.Digest(recipe.RequestDigest) || h.KeyDigest != requestledger.Digest(recipe.KeyDigest) ||
+		n == 0 || n > 1<<32 || uint64(ordinal) >= n || uint64(coord) >= n || ordinal == coord ||
+		h.AbortFinalWaveCount != recipe.Contract.AbortFinalWaveCount || h.AbortFinalWaveCount <= 3*n+1 || h.FinalWaveCount+n != h.AbortFinalWaveCount {
+		return false
+	}
+	wave := h.AbortFinalWaveCount - 3*n - 1 + uint64(ordinal)
+	if ordinal > coord {
+		wave--
+	}
+	return h.NextStepOrdinal < wave || h.NextStepOrdinal == wave && cut.Pending.Revision == 0
 }
 
 func (service *DurableRequestService) advanceStuckToAbortTerminal(

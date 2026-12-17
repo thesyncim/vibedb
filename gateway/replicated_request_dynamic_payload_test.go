@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -367,5 +368,26 @@ func TestDurableRequestDynamicPayloadCleanupResumesUnknownOutcome(t *testing.T) 
 	if revision != ledger.head.Revision || ledger.head.CleanupBuildDigest != (requestledger.Digest{}) ||
 		ledger.build != (requestledger.PayloadBuildRecord{}) || len(ledger.chunks) != 0 {
 		t.Fatal("payload cleanup did not converge after unknown outcome")
+	}
+}
+
+func TestDurableRequestDynamicPayloadResumesPartialAfterOwnershipStep(t *testing.T) {
+	store, ledger, home, key, target, _ := newDynamicPayloadFixture(t)
+	route, _, _ := testReplicatedRouteCommand(t)
+	wave := refenceWave{id: distributedtxn.ID{0x91}, operation: distributedtxn.ReplicatedStagePrepareTarget, home: 3, key: "row", value: string(bytes.Repeat([]byte("x"), requestledger.MaxPlanPageBytes))}
+	original := wave.encode(t, route)
+	ledger.fault = requestledger.OperationStagePayloadChunk
+	if _, e := store.Stage(t.Context(), home, key, 0, target, original, 7); !errors.Is(e, errDynamicPayloadFault) || len(ledger.chunks) != 1 {
+		t.Fatal(e)
+	}
+	next := wave.encode(t, steppedRoute(route))
+	changed := bytes.Clone(next)
+	changed[len(changed)-12] ^= 1
+	if _, e := store.Stage(t.Context(), home, key, 0, target, changed, 7); !errors.Is(e, ErrDurableRequestPayloadMismatch) || len(ledger.chunks) != 1 {
+		t.Fatal(e)
+	}
+	got, e := store.Stage(t.Context(), home, key, 0, target, next, 7)
+	if e != nil || !bytes.Equal(got.Command, original) || got.Build.Phase != requestledger.PayloadBuildSealed {
+		t.Fatal(e)
 	}
 }
