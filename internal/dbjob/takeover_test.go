@@ -1,0 +1,245 @@
+package dbjob
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestFileJournalReopenAndTornWrite(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/jobs"
+	f := &FileStore{Path: path}
+	r := Registry{Store: f}
+	job, err := r.BeginDurable(ctx, "alice", Spec{Schema, "accounts", "ALTER TABLE"}, true)
+	id := job.ID
+	if err != nil || id == 0 {
+		t.Fatal(err)
+	}
+	before, err := r.Inspect(ctx, "alice")
+	if err != nil || len(before) != 1 {
+		t.Fatal(before, err)
+	}
+	if err = job.Complete(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = &FileStore{Path: path}
+	r.Store = f
+	after, err := r.Inspect(ctx, "alice")
+	if err != nil || len(after) != 1 || after[0].State != "succeeded" {
+		t.Fatal(after, err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Truncate(path, slotSize+header+10); err != nil {
+		t.Fatal(err)
+	}
+	f = &FileStore{Path: path}
+	defer f.Close()
+	r.Store = f
+	if err = r.Recover(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Inspect(ctx, "alice")
+	if err != nil || len(got) != 1 || got[0].State != "unknown" || before[0].State != "committing" {
+		t.Fatal(got, before, err)
+	}
+}
+
+func TestTakeoverLeaseAndFence(t *testing.T) {
+	ctx := t.Context()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	a := Registry{Store: f, Coordinator: "a"}
+	b := Registry{Store: f, Coordinator: "b"}
+	c := Registry{Store: f, Coordinator: "c"}
+	live := Monitor{Registry: &a}
+	peer := Monitor{Registry: &b}
+	job, j, err := a.Begin(ctx, "alice", "t", "CREATE INDEX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = TrackCheckpoint(job, "private"); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	var candidate Record
+	offer := func(rec Record) bool { candidate = rec; return true }
+	for _, step := range []struct {
+		m     *Monitor
+		delta time.Duration
+	}{{&peer, 0}, {&live, JobInterval}, {&peer, jobSilence}} {
+		if err = step.m.Tick(ctx, start.Add(step.delta), offer); err != nil || candidate.ID != 0 {
+			t.Fatal(candidate, err)
+		}
+	}
+	if err = peer.Tick(ctx, start.Add(2*jobSilence), offer); err != nil || candidate.ID == 0 {
+		t.Fatal(candidate, err)
+	}
+	// A renewal racing with a delayed observer must win.
+	if err = live.Tick(ctx, start.Add(2*jobSilence), offer); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.RecoverOne(ctx, candidate, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := c.RequestCancel(ctx, "alice", j.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	candidate = Record{}
+	for _, n := range []int{3, 4} {
+		if err = peer.Tick(ctx, start.Add(time.Duration(n)*jobSilence), offer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls atomic.Int32
+	discard := func(_ context.Context, rec Record) error {
+		calls.Add(1)
+		if rec.Checkpoint != "private" || !errors.Is(Seal(job), ErrJobLost) {
+			t.Error("old coordinator could publish")
+		}
+		if !errors.Is(j.Complete(job, nil), ErrJobLost) {
+			t.Error("old job finished during recovery")
+		}
+		return nil
+	}
+	var wg sync.WaitGroup
+	for _, r := range []*Registry{&b, &c} {
+		wg.Go(func() {
+			if err := r.RecoverOne(ctx, candidate, discard); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	jobs, err := b.Inspect(ctx, "alice")
+	if err != nil || calls.Load() != 1 || len(jobs) != 1 || jobs[0].State != "cancelled" {
+		t.Fatal(calls.Load(), jobs, err)
+	}
+}
+
+// No transport or disk in this benchmark. The store returns immutable
+// catalog bytes exactly as they are supplied to the lease observer.
+type benchDirectory struct{ raw []byte }
+
+func (s *benchDirectory) LoadJobs(context.Context) ([]byte, error) { return s.raw, nil }
+func (s *benchDirectory) SwapJobs(_ context.Context, _, next []byte) (bool, error) {
+	s.raw = append(s.raw[:0], next...)
+	return true, nil
+}
+func BenchmarkJobMonitor(b *testing.B) {
+	for _, mode := range []string{"idle", "observe", "renew"} {
+		b.Run(mode, func(b *testing.B) {
+			ctx := b.Context()
+			s := &benchDirectory{}
+			r := Registry{Store: s, Coordinator: "owner"}
+			if mode != "idle" {
+				if _, _, err := r.Begin(ctx, "alice", "accounts", "CREATE INDEX"); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if mode == "observe" {
+				r.Coordinator = "peer"
+			}
+			m := Monitor{Registry: &r}
+			now := time.Now()
+			offer := func(Record) bool { return false }
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := m.Tick(ctx, now, offer); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestTakeoverCleanupRetry(t *testing.T) {
+	ctx := t.Context()
+	s := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer s.Close()
+	a := Registry{Store: s, Coordinator: "a"}
+	b := Registry{Store: s, Coordinator: "b"}
+	c := Registry{Store: s, Coordinator: "c"}
+	job, j, err := a.Begin(ctx, "alice", "accounts", "CREATE INDEX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = TrackCheckpoint(job, "private"); err != nil {
+		t.Fatal(err)
+	}
+	read := func() Record {
+		d, _, e := load(ctx, s)
+		if e != nil || len(d.Active) != 1 {
+			t.Fatal(d, e)
+		}
+		return d.Active[0]
+	}
+	failure := errors.New("replica offline")
+	discard := func(context.Context, Record) error { return failure }
+	if err = b.RecoverOne(ctx, read(), discard); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	stalled := read()
+	if err = b.RecoverOne(ctx, stalled, discard); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if err = c.RecoverOne(ctx, stalled, func(ctx context.Context, a Record) error {
+		m := Monitor{Registry: &c, Recovering: a.ID}
+		return m.Tick(ctx, time.Now(), func(Record) bool { return false })
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Inspect(ctx, "alice")
+	if err != nil || len(got) != 1 || got[0].ID != j.ID || got[0].State != "interrupted" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestQueuedImmediateJobStillCancellable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f}
+	spec := Spec{Schema, "accounts", "ALTER TABLE"}
+	first, err := r.BeginDurable(ctx, "alice", spec, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.RequestCancel(ctx, "alice", first.ID); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := r.BeginDurable(ctx, "alice", spec, true); done <- err }()
+	for {
+		jobs, e := r.Inspect(ctx, "alice")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(jobs) == 2 {
+			if jobs[1].State != "queued" {
+				t.Fatal(jobs)
+			}
+			if ok, e := r.RequestCancel(ctx, "alice", jobs[1].ID); e != nil || !ok {
+				t.Fatal(ok, e)
+			}
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if e := <-done; !errors.Is(e, context.Canceled) {
+		t.Fatal(e)
+	}
+	if err = first.Complete(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+}

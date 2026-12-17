@@ -1741,16 +1741,27 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		if m := s.conn.memory; m != nil && s.tree.Kind == sqlast.KindTruncate && r.TryStartSealed(ctx, &m.truncate, owner, table, op) {
 			defer func() { m.truncate.Finish(resultErr) }()
 		} else if !r.Committing(ctx, owner, table) {
-			var j *dbjob.Job
-			var startErr error
-			ctx, j, startErr = r.Begin(ctx, owner, table, op)
-			if startErr != nil {
-				return nil, startErr
-			}
-			defer func() { resultErr = j.Complete(ctx, resultErr) }()
-			if s.tree.Kind != sqlast.KindRefreshMaterializedView {
-				if err := dbjob.Seal(ctx); err != nil {
+			// CTAS propagates its job into a nested CREATE. Refresh stays
+			// cancellable until publication. Other disk DDL seals at admission.
+			ctas := s.tree.Kind == sqlast.KindCreateTable && s.tree.CreateTable != nil && s.tree.CreateTable.AsQuery != nil
+			if s.conn.db != nil && r.Store != nil && !ctas && s.tree.Kind != sqlast.KindRefreshMaterializedView {
+				j, err := r.BeginDurable(withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel), owner, dbjob.Spec{Kind: dbjob.Schema, Table: table, Operation: op}, true)
+				if err != nil {
 					return nil, err
+				}
+				defer func() { resultErr = j.Complete(ctx, resultErr) }()
+			} else {
+				var j *dbjob.Job
+				var startErr error
+				ctx, j, startErr = r.Begin(withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel), owner, table, op)
+				if startErr != nil {
+					return nil, startErr
+				}
+				defer func() { resultErr = j.Complete(ctx, resultErr) }()
+				if s.tree.Kind != sqlast.KindRefreshMaterializedView {
+					if err := dbjob.Seal(ctx); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}

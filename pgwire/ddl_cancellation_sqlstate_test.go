@@ -276,10 +276,22 @@ func TestDDLInstalledCancelFlagStopsPrePublicationBuilds(t *testing.T) {
 func TestDDLCancelRequestStopsPrePublicationCatalogWork(t *testing.T) {
 	tests := []struct {
 		name      string
+		queued    bool
 		statement string
 		setup     []string
 		verify    func(*testing.T, *testClient)
 	}{
+		{
+			name:      "same-table job queue",
+			queued:    true,
+			statement: `TRUNCATE TABLE lock_holder`,
+			verify: func(t *testing.T, c *testClient) {
+				rows := rowsOf(t, c.query(`SELECT COUNT(*) FROM lock_holder`))
+				if len(rows) != 1 || string(rows[0][0]) != "1" {
+					t.Fatalf("queued truncate published %v", rows)
+				}
+			},
+		},
 		{
 			name:      "create index",
 			statement: `CREATE INDEX canceled_idx ON docs(extra)`,
@@ -339,7 +351,11 @@ func TestDDLCancelRequestStopsPrePublicationCatalogWork(t *testing.T) {
 
 			c.send(msgExecute, executeMsg(portalName, 0))
 			c.drainWrites()
-			ddlWaitForCatalogLock(t)
+			frame := "sql/driver.lockContext"
+			if test.queued {
+				frame = "dbjob.(*Registry).BeginDurable"
+			}
+			ddlWaitForFrame(t, frame)
 
 			wireSession.cancelMu.Lock()
 			cancelActive := wireSession.cancelActive
@@ -423,7 +439,11 @@ func ddlSetUpCancellationTable(
 			`id STRING PRIMARY KEY, kind STRING, extra STRING)`,
 		`INSERT INTO docs VALUES (` +
 			`'{"id":"one","kind":"hold","extra":"target"}')`,
-		`CREATE INDEX hold_idx ON docs(kind)`,
+		// Keep the lock holder on another table. Same-table jobs now
+		// queue before reaching the catalog mutex.
+		`CREATE TABLE lock_holder (id STRING PRIMARY KEY, kind STRING)`,
+		`INSERT INTO lock_holder VALUES ('{"id":"one","kind":"hold"}')`,
+		`CREATE INDEX hold_idx ON lock_holder(kind)`,
 	}
 	statements = append(statements, extra...)
 	for _, statement := range statements {
@@ -463,7 +483,7 @@ func ddlStartReplacementBlocker(
 		t.Fatalf("open DDL blocker session: %v", err)
 	}
 	prepared, err := session.Prepare(
-		context.Background(), `DROP INDEX hold_idx ON docs`,
+		context.Background(), `DROP INDEX hold_idx ON lock_holder`,
 	)
 	if err != nil {
 		_ = session.Close()
@@ -513,19 +533,19 @@ func ddlStartReplacementBlocker(
 	return finish
 }
 
-func ddlWaitForCatalogLock(t *testing.T) {
+func ddlWaitForFrame(t *testing.T, frame string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		stacks := ddlAllGoroutineStacks()
 		for _, stack := range strings.Split(stacks, "\n\n") {
-			if strings.Contains(stack, "sql/driver.lockContext") &&
+			if strings.Contains(stack, frame) &&
 				strings.Contains(stack, "pgwire.(*session).executeRuntimeExec") {
 				return
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("pgwire DDL did not block on the catalog lock; relevant stacks:\n%s",
+			t.Fatalf("pgwire DDL did not block in %s, relevant stacks:\n%s", frame,
 				ddlStacksContaining(stacks, "executeRuntimeExec"))
 		}
 		runtime.Gosched()

@@ -1705,6 +1705,7 @@ func unquoteCancelable(v string, check func() error) (string, error) {
 // asks for.
 type fixedResult struct {
 	discovery *discoveryQuery
+	liveJobs  *virtualCatalogQuery
 	// eval, when non-nil, computes the result rows at Execute time rather than
 	// Parse time. Side-effecting shim functions (pg_stat_statements_reset,
 	// pg_cancel_backend, pg_terminate_backend) MUST use eval so Parse/Describe

@@ -84,18 +84,7 @@ func (runtime *Runtime) openDDL() error {
 	config := runtime.config
 	if runtime.authority != nil && config.PGListenAddress != "" {
 		jobs := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(config.InternalAuthority.Node[:])}
-		if err := jobs.Recover(runtime.ctx, func(ctx context.Context, rec dbjob.Record) error {
-			if runtime.schemaDDL == nil {
-				return gateway.ErrSchemaRollout
-			}
-			if backing, ok := strings.CutPrefix(rec.Checkpoint, "view:"); ok {
-				if rec.Operation != "REFRESH MATERIALIZED VIEW" || !gateway.IsRefreshBacking(rec.Table, backing) {
-					return gateway.ErrSchemaRollout
-				}
-				return runtime.schemaDDL.DropTable(ctx, backing, true)
-			}
-			return runtime.schemaDDL.discardShadows(ctx, rec.Checkpoint)
-		}); err != nil {
+		if err := jobs.Recover(runtime.ctx, runtime.discardJob); err != nil {
 			return fmt.Errorf("recover schema jobs: %w", err)
 		}
 	}
@@ -544,4 +533,75 @@ func validGatewayDDLSQLState(state string) bool {
 		}
 	}
 	return true
+}
+
+func (runtime *Runtime) discardJob(ctx context.Context, rec dbjob.Record) error {
+	ddl := runtime.schemaDDL
+	if ddl == nil && runtime.controlOpener != nil && runtime.config.CatalogSessionJournal != "" {
+		// A participant can clean up an abandoned private generation without
+		// starting the schema rollout controller or accepting user DDL locally.
+		deadline := servicetls.FixedDeadline(2 * time.Minute)
+		var err error
+		ddl, err = newGatewaySchemaDDLRuntime(runtime.authority, runtime.replicated, runtime.controlOpener, deadline, deadline, runtime.config.CatalogSessionJournal+".job-cleanup", runtime.config.InternalAuthority, runtime.refreshLiveControlDirectory)
+		if err != nil {
+			return err
+		}
+	}
+	if ddl == nil {
+		return gateway.ErrSchemaRollout
+	}
+	if backing, ok := strings.CutPrefix(rec.Checkpoint, "view:"); ok {
+		if rec.Operation != "REFRESH MATERIALIZED VIEW" || !gateway.IsRefreshBacking(rec.Table, backing) {
+			return gateway.ErrSchemaRollout
+		}
+		return ddl.DropTable(ctx, backing, true)
+	}
+	return ddl.discardShadows(ctx, rec.Checkpoint)
+}
+
+// One catalog heartbeat per gateway with active work. Keep slow RF3
+// cleanup off the renewal path and bound concurrent cleanup to one job.
+func (runtime *Runtime) monitorJobs(ctx context.Context) {
+	r := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.config.InternalAuthority.Node[:])}
+	m := dbjob.Monitor{Registry: &r}
+	tick := time.NewTicker(dbjob.JobInterval)
+	defer tick.Stop()
+	var work chan error
+	defer func() {
+		if work != nil {
+			<-work
+		}
+	}()
+	offer := func(rec dbjob.Record) bool {
+		if work != nil {
+			return false
+		}
+		done := make(chan error, 1)
+		work = done
+		m.Recovering = rec.ID
+		go func() {
+			c, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			done <- r.RecoverOne(c, rec, runtime.discardJob)
+		}()
+		return true
+	}
+	for {
+		var err error
+		select {
+		case <-ctx.Done():
+			return
+		case err = <-work:
+			work = nil
+			m.Recovering = 0
+		case <-tick.C:
+			now := time.Now()
+			c, cancel := context.WithTimeout(ctx, dbjob.JobInterval)
+			err = m.Tick(c, now, offer)
+			cancel()
+		}
+		if err != nil && ctx.Err() == nil && runtime.config.Logf != nil {
+			runtime.config.Logf("gateway job recovery: %v", err)
+		}
+	}
 }

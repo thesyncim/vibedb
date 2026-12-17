@@ -1,5 +1,5 @@
 // Package dbjob tracks database work. The caller runs the
-// work. No worker, timer or retained SQL text is needed.
+// work. Gateways monitor durable records without retaining SQL text.
 package dbjob
 
 import (
@@ -36,6 +36,20 @@ type Job struct {
 	ready    chan struct{}
 }
 type key struct{}
+
+// Keep the durable handle and its context in one allocation. The context
+// can outlive statement execution and must never be recycled.
+type jobContext struct {
+	context.Context
+	job Job
+}
+
+func (c *jobContext) Value(k any) any {
+	if _, ok := k.(key); ok {
+		return &c.job
+	}
+	return c.Context.Value(k)
+}
 
 // Committing reports whether this statement is part of an already sealed
 // operation on this table, such as the CREATE inside CREATE TABLE AS SELECT.
@@ -115,21 +129,25 @@ func (r *Registry) start(ctx context.Context, owner, kind, table, op string) (co
 // Seal orders the last cancellation check with the first irreversible action.
 func Seal(ctx context.Context) error {
 	if j, _ := ctx.Value(key{}).(*Job); j != nil {
-		if j.registry.Store != nil {
-			err := transition(ctx, j, "", true)
-			if err == nil {
-				j.State = "committing"
-			}
-			return err
-		}
-		r := j.registry
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		j.State = "committing"
+		return j.Seal(ctx)
 	}
+	return ctx.Err()
+}
+func (j *Job) Seal(ctx context.Context) error {
+	if j.registry.Store != nil {
+		err := transition(ctx, j, "", true)
+		if err == nil {
+			j.State = "committing"
+		}
+		return err
+	}
+	r := j.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	j.State = "committing"
 	return ctx.Err()
 }
 

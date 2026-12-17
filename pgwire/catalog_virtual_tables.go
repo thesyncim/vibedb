@@ -35,6 +35,14 @@ func (s *session) virtualCatalogShim(
 			return nil, false, err
 		}
 	}
+	result, ok, err := s.virtualCatalogRows(q, true)
+	if ok && err == nil && q.table == "vibedb_jobs" {
+		result.liveJobs = &q
+	}
+	return result, ok, err
+}
+
+func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fixedResult, bool, error) {
 	var allCols []column
 	var allRows [][]*string
 	switch q.table {
@@ -45,11 +53,15 @@ func (s *session) virtualCatalogShim(
 		if !ok {
 			return nil, false, nil
 		}
+		allCols = textCols("id", "table_name", "operation", "state", "kind", "progress")
+		if describe {
+			break
+		}
 		jobs, err := source.Jobs(s.operationContext())
 		if err != nil {
 			return nil, true, err
 		}
-		allCols = textCols("id", "table_name", "operation", "state", "kind", "progress")
+
 		for _, job := range jobs {
 			allRows = append(allRows, []*string{strPtr(strconv.FormatUint(job.ID, 10)), strPtr(job.Table), strPtr(job.Operation), strPtr(job.State), strPtr(job.Kind), strPtr(strconv.FormatUint(job.Progress, 10))})
 		}

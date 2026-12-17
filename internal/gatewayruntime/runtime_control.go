@@ -452,6 +452,11 @@ func (runtime *Runtime) startOptionalServices() error {
 				runtime.config.ControllerLease, runtime.config.Logf)
 		}()
 	}
+	if runtime.authority != nil && runtime.replicaControlManifest != nil {
+		done := make(chan struct{})
+		runtime.jobMonitorDone = done
+		go func() { defer close(done); runtime.monitorJobs(controllerCtx) }()
+	}
 	runtime.servingContext = servingContext
 	return nil
 }
