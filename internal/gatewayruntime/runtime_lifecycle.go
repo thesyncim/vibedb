@@ -73,73 +73,11 @@ func (runtime *Runtime) runServe() {
 	// composition. The command configuration uses the same lifecycle and keeps
 	// this optional endpoint under the frontend's cancellation context.
 	if runtime.config.PGListenAddress != "" {
-		writeService, ok := runtime.durable.(postgresDurableService)
-		if !ok {
-			runtime.setServeError(fmt.Errorf("gatewayruntime: PostgreSQL requires durable write service"))
-			return
-		}
-		writer, err := openPostgresTableWriters(
-			runtime.config.CatalogSessionJournal+".pg-writes",
-			runtime.config.InternalAuthority, writeService,
-		)
-		if err != nil {
+		if err := runtime.preparePostgreSQL(); err != nil {
 			runtime.setServeError(err)
 			return
 		}
-		runtime.pgWriter = writer
-		writerDone := make(chan struct{})
-		runtime.pgWriterDone = writerDone
-		go func() {
-			defer close(writerDone)
-			writer.Run(runtime.ctx)
-		}()
-		var distCoord *distributedtxn.InteractiveCoordinator
-		if runtime.replicated != nil && runtime.holder != nil {
-			distCoord, err = runtime.openDistributedTxnCoordinator()
-			if err != nil {
-				runtime.setServeError(err)
-				return
-			}
-		}
-		var viewStore gateway.DistributedViewStore
-		var statsStore gateway.DistributedStatisticsStore
-		rbacStore := runtime.config.RBACStore
-		if runtime.config.CatalogSessionJournal != "" {
-			viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
-			if err != nil {
-				runtime.setServeError(err)
-				return
-			}
-			statsStore, err = gateway.NewFileStatisticsStore(runtime.config.CatalogSessionJournal + ".stats")
-			if err != nil {
-				runtime.setServeError(err)
-				return
-			}
-			if rbacStore == nil {
-				rbacStore, err = NewFileRBACStore(runtime.config.CatalogSessionJournal + ".rbac")
-				if err != nil {
-					runtime.setServeError(err)
-					return
-				}
-			}
-		}
-		notifyBus := runtime.openClusterNotificationBus(logf)
-		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, PGEndpointOptions{
-			JobAuthority:                    runtime.authority,
-			Address:                         runtime.config.PGListenAddress,
-			TLSConfig:                       runtime.config.PGTLSConfig,
-			Users:                           runtime.config.PGUsers,
-			Database:                        runtime.config.PGDatabase,
-			MaxConnections:                  runtime.config.PGMaxConnections,
-			IdleInTransactionSessionTimeout: runtime.config.PGIdleInTransactionSessionTimeout,
-			StatementTimeout:                runtime.config.PGStatementTimeout,
-			DistributedTxn:                  distCoord,
-			ViewStore:                       viewStore,
-			StatsStore:                      statsStore,
-			NotificationBus:                 notifyBus,
-			RBACStore:                       rbacStore,
-			DDLBatch:                        runtime.pgDDLBatch,
-		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
+		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, runtime.pgWriter.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			if owned := runtime.notifyBus.Swap(nil); owned != nil {
 				_ = owned.Close()
@@ -567,4 +505,74 @@ func (runtime *Runtime) closeResources() error {
 		err = errors.Join(err, storeio.UnlockWriter(runtime.journalLock), runtime.journalLock.Close())
 	}
 	return err
+}
+
+// preparePostgreSQL recovers SQL state without binding the public endpoint.
+// Promotion calls it during private preflight. Regular starts do it in Serve.
+func (runtime *Runtime) preparePostgreSQL() error {
+	if runtime.pgOptions != nil {
+		return nil
+	}
+	writeService, ok := runtime.durable.(postgresDurableService)
+	if !ok {
+		return fmt.Errorf("gatewayruntime: PostgreSQL requires durable write service")
+	}
+	writer, err := openPostgresTableWriters(
+		runtime.config.CatalogSessionJournal+".pg-writes",
+		runtime.config.InternalAuthority, writeService,
+	)
+	if err != nil {
+		return err
+	}
+	runtime.pgWriter = writer
+	writerDone := make(chan struct{})
+	runtime.pgWriterDone = writerDone
+	go func() {
+		defer close(writerDone)
+		writer.Run(runtime.ctx)
+	}()
+	var distCoord *distributedtxn.InteractiveCoordinator
+	if runtime.replicated != nil && runtime.holder != nil {
+		distCoord, err = runtime.openDistributedTxnCoordinator()
+		if err != nil {
+			return err
+		}
+	}
+	var viewStore gateway.DistributedViewStore
+	var statsStore gateway.DistributedStatisticsStore
+	rbacStore := runtime.config.RBACStore
+	if runtime.config.CatalogSessionJournal != "" {
+		viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
+		if err != nil {
+			return err
+		}
+		statsStore, err = gateway.NewFileStatisticsStore(runtime.config.CatalogSessionJournal + ".stats")
+		if err != nil {
+			return err
+		}
+		if rbacStore == nil {
+			rbacStore, err = NewFileRBACStore(runtime.config.CatalogSessionJournal + ".rbac")
+			if err != nil {
+				return err
+			}
+		}
+	}
+	notifyBus := runtime.openClusterNotificationBus(runtime.config.Logf)
+	runtime.pgOptions = &PGEndpointOptions{
+		JobAuthority:                    runtime.authority,
+		Address:                         runtime.config.PGListenAddress,
+		TLSConfig:                       runtime.config.PGTLSConfig,
+		Users:                           runtime.config.PGUsers,
+		Database:                        runtime.config.PGDatabase,
+		MaxConnections:                  runtime.config.PGMaxConnections,
+		IdleInTransactionSessionTimeout: runtime.config.PGIdleInTransactionSessionTimeout,
+		StatementTimeout:                runtime.config.PGStatementTimeout,
+		DistributedTxn:                  distCoord,
+		ViewStore:                       viewStore,
+		StatsStore:                      statsStore,
+		NotificationBus:                 notifyBus,
+		RBACStore:                       rbacStore,
+		DDLBatch:                        runtime.pgDDLBatch,
+	}
+	return nil
 }

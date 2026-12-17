@@ -19,10 +19,47 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestPromotionContinuous(t *testing.T)           { testPromotionContinuous(t, false) }
-func TestPromotionContinuousMultiTable(t *testing.T) { testPromotionContinuous(t, true) }
+type promotionWorkload struct {
+	multi, atomic, restart bool
+}
 
-func testPromotionContinuous(t *testing.T, multi bool) {
+func TestPromotionContinuous(t *testing.T) { testPromotionContinuous(t, promotionWorkload{}) }
+func TestPromotionContinuousMultiTable(t *testing.T) {
+	testPromotionContinuous(t, promotionWorkload{multi: true})
+}
+func TestPromotionContinuousAtomic(t *testing.T) {
+	testPromotionContinuous(t, promotionWorkload{multi: true, atomic: true})
+}
+func TestPromotionContinuousResume(t *testing.T) {
+	testPromotionContinuous(t, promotionWorkload{multi: true, atomic: true, restart: true})
+}
+
+type promotionTimings struct {
+	active, firstWrite time.Duration
+}
+
+// Include the public client connection and an acknowledged write. The
+// non-serving BenchmarkPromotionOnline stops before either one is possible.
+func BenchmarkPromotionContinuous(b *testing.B) {
+	for _, tc := range []struct {
+		name          string
+		multi, atomic bool
+	}{{"single", false, false}, {"two_tables", true, false}, {"atomic", true, true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var total promotionTimings
+			for b.Loop() {
+				r := testPromotionContinuous(b, promotionWorkload{multi: tc.multi, atomic: tc.atomic})
+				total.active += r.active
+				total.firstWrite += r.firstWrite
+			}
+			b.ReportMetric(float64(total.active.Microseconds())/float64(b.N), "active-us")
+			b.ReportMetric(float64(total.firstWrite.Microseconds())/float64(b.N), "first-write-us")
+		})
+	}
+}
+
+func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimings {
+	multi, atomic := work.multi, work.atomic
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		t.Skip("requires vibedb-shard")
@@ -85,13 +122,33 @@ func testPromotionContinuous(t *testing.T, multi bool) {
 		t.Fatal(e)
 	}
 	nodes := &promotionNodes{}
-	defer nodes.close()
+	defer func() { nodes.close() }()
 	p := onlinePromotion{nodes: nodes, root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, listen: ports[0], schemas: schemas, shard: shard, handoff: snapshot.Handoff{Name: "live", Ledger: remote}}
 	stmt, e := writer.Prepare(ctx, "UPDATE dev_local SET kind = ? WHERE id = 'a'")
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer stmt.Close()
+	commit := func(value string) error {
+		if atomic {
+			if err := writer.Begin(ctx, sqldriver.TxOptions{}); err != nil {
+				return err
+			}
+			if _, err := writer.Exec(ctx, "UPDATE dev_second SET kind = ? WHERE id = 'second'", value); err != nil {
+				_ = writer.Rollback(ctx)
+				return err
+			}
+		}
+		_, err := stmt.Exec(ctx, []any{value})
+		if atomic {
+			if err != nil {
+				_ = writer.Rollback(ctx)
+				return err
+			}
+			return writer.Commit(ctx)
+		}
+		return err
+	}
 	type result struct {
 		count int
 		last  time.Time
@@ -108,7 +165,7 @@ func testPromotionContinuous(t *testing.T, multi bool) {
 			return
 		}
 		for {
-			_, err := stmt.Exec(ctx, []any{fmt.Sprintf("v%d", r.count+1)})
+			err := commit(fmt.Sprintf("v%d", r.count+1))
 			if err != nil {
 				r.err = err
 				writes <- r
@@ -128,6 +185,7 @@ func testPromotionContinuous(t *testing.T, multi bool) {
 		done <- e
 	}()
 	seeds, advances := 0, 0
+	lostCheckpoint := errors.New("stop before saving replicated cut")
 	checked := false
 	p.hook = func(phase string) error {
 		switch phase {
@@ -149,11 +207,23 @@ func testPromotionContinuous(t *testing.T, multi bool) {
 			}
 		case "advanced":
 			advances++
+			if work.restart && advances == 1 {
+				return lostCheckpoint
+			}
 		}
 		return nil
 	}
 	var active string
-	e = superviseRoot(ctx, p.root, false, func() error { var err error; active, err = p.run(ctx); return err })
+	run := func() error { var err error; active, err = p.run(ctx); return err }
+	e = superviseRoot(ctx, p.root, false, run)
+	if work.restart && errors.Is(e, lostCheckpoint) {
+		// Stop all three processes after the quorum write, before the
+		// supervisor durably advances CaughtUp. Reopen with empty caches.
+		nodes.close()
+		nodes = &promotionNodes{}
+		p.nodes = nodes
+		e = superviseRoot(ctx, p.root, true, run)
+	}
 	if e != nil {
 		cancel()
 	}
@@ -163,11 +233,11 @@ func testPromotionContinuous(t *testing.T, multi bool) {
 		t.Fatalf("promotion=%v cut=%v writes=%d writer=%v", e, cutErr, r.count, r.err)
 	}
 	activeDelay := time.Since(r.last)
-	if !checked || seeds != 3*len(schemas) || advances < 3 {
+	if !checked || seeds != 3*len(schemas) || advances < 1 || (work.restart && advances < 2) {
 		t.Fatalf("seed calls=%d member updates=%d", seeds, advances)
 	}
 	j, e := dbimage.ReadJob(active)
-	if e != nil || j.CaughtUp != pub.Position().String() {
+	if e != nil || j.Pending != "" || !j.RaftTail || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, e)
 	}
 	if e = nodes.activate(); e != nil {
@@ -199,9 +269,14 @@ func testPromotionContinuous(t *testing.T, multi bool) {
 		t.Fatalf("last acknowledged update %d missing: %v %s", r.count, e, out)
 	}
 	if multi {
-		if out, e := sql("SELECT id FROM dev_second WHERE kind = 'seed'"); e != nil || out != "second" {
+		second := "seed"
+		if atomic {
+			second = fmt.Sprintf("v%d", r.count)
+		}
+		if out, e := sql(fmt.Sprintf("SELECT id FROM dev_second WHERE kind = '%s'", second)); e != nil || out != "second" {
 			t.Fatalf("missing second table: %v %s", e, out)
 		}
 	}
-	t.Logf("source_commits=%d member_updates=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v", r.count, advances, activeDelay, downtime)
+	t.Logf("source_commits=%d advance_events=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v", r.count, advances, activeDelay, downtime)
+	return promotionTimings{activeDelay, downtime}
 }

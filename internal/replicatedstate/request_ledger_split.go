@@ -17,6 +17,7 @@ type RequestLedgerSplitImage struct {
 	Fence                                                 SnapshotFence
 	Parent, Child                                         RequestLedgerRange
 	Rows, ResidentBytes, ReservedBytes, AckRows, AckBytes uint64
+	OpenRequests                                          uint64
 	Digest                                                [32]byte
 }
 
@@ -25,9 +26,16 @@ func (r RequestLedgerSplitImage) validSplit() bool {
 		r.Child.valid() && r.Child.End == r.Parent.End && r.Child.Identity != r.Parent.Identity
 }
 
+func (r RequestLedgerSplitImage) validHalf() bool {
+	return r.validSplit() || (r.Child.valid() && r.Parent.contains(r.Child.End) &&
+		r.Child.Start == r.Parent.Start && r.Child.End != r.Parent.End &&
+		r.Child.End != (requestledger.LedgerHome{}) && r.Child.Identity != r.Parent.Identity)
+}
+
 // RequestLedgerSplitScratch belongs to one transfer worker. Its zero value
 // is ready to use. It retains bounded read buffers, never a generation lease.
 type RequestLedgerSplitScratch struct {
+	journal                   splitJournalScratch
 	snapshot, stage           durable.Snapshot
 	compared                  []byte
 	lower, upper              [33]byte
@@ -48,7 +56,7 @@ func (m *Machine) StreamRequestLedgerSplit(ctx context.Context, parent, child Re
 		return zero, err
 	}
 	snap := &scratch.snapshot
-	if err := m.pinLedgerSplit(&image, minimumApplied, snap, nil); err != nil {
+	if err := m.pinLedgerSplit(&image, minimumApplied, snap); err != nil {
 		return zero, err
 	}
 	err := image.stream(ctx, snap, scratch, sink)
@@ -58,7 +66,7 @@ func (m *Machine) StreamRequestLedgerSplit(ctx context.Context, parent, child Re
 	return image, nil
 }
 
-func (m *Machine) pinLedgerSplit(image *RequestLedgerSplitImage, floor uint64, snap *durable.Snapshot, stage *durable.Table) error {
+func (m *Machine) pinLedgerSplit(image *RequestLedgerSplitImage, floor uint64, snap *durable.Snapshot, stages ...*durable.Table) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.checkUsable(); err != nil {
@@ -67,7 +75,7 @@ func (m *Machine) pinLedgerSplit(image *RequestLedgerSplitImage, floor uint64, s
 	if !m.initialized || m.options.RequestLedgerRange != image.Parent {
 		return ErrWrongBinding
 	}
-	if stage != nil {
+	for _, stage := range stages {
 		for _, member := range m.members {
 			if member.Table == stage {
 				return ErrWrongBinding
@@ -85,14 +93,14 @@ func (m *Machine) pinLedgerSplit(image *RequestLedgerSplitImage, floor uint64, s
 // sender's image, including tombstones, issuer state and auxiliary indexes.
 // Extra keys, even outside the requested interval, invalidate the copy.
 func (r RequestLedgerSplitImage) Verify(ctx context.Context, stage *durable.Snapshot, scratch *RequestLedgerSplitScratch) error {
-	if ctx == nil || stage == nil || scratch == nil || !r.validSplit() || r.Fence.Applied == 0 || stage.Len() != r.Rows {
+	if ctx == nil || stage == nil || scratch == nil || !r.validHalf() || r.Fence.Applied == 0 || stage.Len() != r.Rows {
 		return ErrInconsistentSnapshot
 	}
 	copy := RequestLedgerSplitImage{Parent: r.Parent, Child: r.Child, Fence: r.Fence}
 	if err := copy.stream(ctx, stage, scratch, nil); err != nil {
 		return err
 	}
-	if r.Rows != copy.Rows || r.ResidentBytes != copy.ResidentBytes || r.ReservedBytes != copy.ReservedBytes || r.AckRows != copy.AckRows || r.AckBytes != copy.AckBytes || r.Digest != copy.Digest {
+	if r.OpenRequests != copy.OpenRequests || r.Rows != copy.Rows || r.ResidentBytes != copy.ResidentBytes || r.ReservedBytes != copy.ReservedBytes || r.AckRows != copy.AckRows || r.AckBytes != copy.AckBytes || r.Digest != copy.Digest {
 		return ErrInconsistentSnapshot
 	}
 	return nil
@@ -102,7 +110,11 @@ func (r *RequestLedgerSplitImage) stream(ctx context.Context, snap *durable.Snap
 	scan := requestLedgerImageScanner{snapshot: snap, authority: r.Child, inlinePlan: scratch.plan[:0], highwaterRaw: scratch.highwater[:0]}
 	defer func() { scratch.plan = scan.inlinePlan[:0]; scratch.highwater = scan.highwaterRaw[:0] }()
 	h := sha256.New()
-	h.Write([]byte("vibedb/request-ledger/split/v1\x00"))
+	if r.Child.Start == r.Parent.Start {
+		h.Write([]byte("vibedb/request-ledger/split-left/v1\x00"))
+	} else {
+		h.Write([]byte("vibedb/request-ledger/split/v1\x00"))
+	}
 	binding := SplitCaptureBindingDigest(r.Fence.Binding)
 	h.Write(binding[:])
 	h.Write(r.Fence.RelationManifestDigest[:])
@@ -117,6 +129,10 @@ func (r *RequestLedgerSplitImage) stream(ctx context.Context, snap *durable.Snap
 	h.Write(frame[:8])
 	h.Write(r.Parent.Identity[:])
 	h.Write(r.Parent.Start[:])
+	if r.Child.Start == r.Parent.Start {
+		// The right child already binds the upper parent bound via Child.End.
+		h.Write(r.Parent.End[:])
+	}
 	h.Write(r.Child.Identity[:])
 	h.Write(r.Child.Start[:])
 	h.Write(r.Child.End[:])
@@ -184,6 +200,7 @@ func (r *RequestLedgerSplitImage) stream(ctx context.Context, snap *durable.Snap
 		return err
 	}
 	r.Rows, r.ResidentBytes, r.ReservedBytes, r.AckRows, r.AckBytes = scan.rows, scan.resident, scan.reserved, scan.ackRows, scan.ackBytes
+	r.OpenRequests = scan.actualOpenRequests
 	h.Sum(r.Digest[:0])
 	return ctx.Err()
 }

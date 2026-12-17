@@ -10,10 +10,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
-// Resolve each attempt through the live schema directory. A promoted node
-// starts with just the system groups. Its user replicas arrive later, and
-// retirement must remove them from this path without leaving pinned handles.
-func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry, restored map[raftmember.GroupKey][32]byte) gateway.DirectCommitLookup {
+// Resolve each attempt through the live schema directory. Retired replicas
+// leave this path without pinned handles. A local archive can still supply
+// positive evidence for the sealed parent.
+func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry, restored map[raftmember.GroupKey][32]byte, inventory *rf3AdoptedGroupInventory) gateway.DirectCommitLookup {
 	return func(ctx context.Context, command replication.CommandView, manifest [32]byte) (int64, bool) {
 		authority, ok := serviceauthz.FromContext(ctx)
 		if !ok || gate == nil || schemas == nil || registry == nil || gate.CheckAuthority(authority, serviceauthz.CapabilityDataWrite) != serviceauthz.DecisionAllow {
@@ -27,20 +27,27 @@ func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator,
 		g := schemas.groups[group]
 		schemas.mu.RUnlock()
 		if g == nil || !g.mu.TryLock() {
-			return 0, false
+			return inventory.splitCommitReceipt(group, command, manifest)
 		}
-		defer g.mu.Unlock()
+
 		schemas.mu.RLock()
 		live := schemas.groups[group] == g
 		schemas.mu.RUnlock()
 		if !live || g.quiesced || g.identity.Group != group || g.identity.AllocationGeneration != command.AllocationGeneration {
-			return 0, false
+			g.mu.Unlock()
+			return inventory.splitCommitReceipt(group, command, manifest)
 		}
 		version, _, found := registry.ReplicaSetVoterCount(group)
 		role, err := registry.Role(group, g.identity.MemberID)
 		if !found || version != command.ReplicaSetVersion || err != nil || role != rafttransport.MemberVoter {
-			return 0, false
+			g.mu.Unlock()
+			return inventory.splitCommitReceipt(group, command, manifest)
 		}
-		return g.apply.DirectCommitReceipt(command, manifest)
+		rows, ok := g.apply.DirectCommitReceipt(command, manifest)
+		g.mu.Unlock()
+		if ok {
+			return rows, true
+		}
+		return inventory.splitCommitReceipt(group, command, manifest)
 	}
 }

@@ -344,6 +344,23 @@ func plannedDevPhysicalMembers(cluster devClusterManifest, table devTableProvisi
 	return members, nil
 }
 
+type devFreshPreparation struct {
+	digest   [sha256.Size]byte
+	manifest devPrepareManifest
+}
+
+func (m devClusterMember) verifiedPreparation(raw []byte) (devPrepareManifest, error) {
+	if m.fresh != nil && m.fresh.prepare != nil {
+		if m.fresh.prepare.digest != sha256.Sum256(raw) {
+			return devPrepareManifest{}, errDevCluster
+		}
+		return m.fresh.prepare.manifest, nil
+	}
+	var manifest devPrepareManifest
+	err := vibejson.Unmarshal(raw, &manifest)
+	return manifest, err
+}
+
 func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, table devTableProvision, completed bool) ([]devClusterMember, raftmember.GroupKey, error) {
 	schema, err := devTableSchemaOf(table)
 	if err != nil {
@@ -353,7 +370,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 	if err != nil {
 		return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member plan: %v", errDevCluster, table.Table, err)
 	}
-	var fresh [3]bool
+	var fresh [devClusterRF3]*devFreshPreparation
 	for index, member := range members {
 		base, err := devPhysicalNodeMember(cluster, member.Node)
 		if err != nil {
@@ -412,7 +429,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 				return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d prepare-node-group-rf3: %v", errDevCluster, table.Table, index+1, err)
 			}
 			if cluster.promotionMember != nil {
-				fresh[index] = true
+				fresh[index] = &devFreshPreparation{digest: sha256.Sum256(raw), manifest: prepare}
 				if err := cluster.promotionMember(); err != nil {
 					return nil, raftmember.GroupKey{}, err
 				}
@@ -426,8 +443,8 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 		return nil, group, fmt.Errorf("%w: physical table %q prepared member validation: %v", errDevCluster, table.Table, err)
 	}
 	for i := range members {
-		if fresh[i] {
-			members[i].fresh = &devFreshProof{}
+		if fresh[i] != nil {
+			members[i].fresh = &devFreshProof{prepare: fresh[i]}
 		}
 	}
 	// Every SQL root is durable before any live manifest advertises the new
@@ -584,8 +601,8 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 		if readErr != nil {
 			return nil, readErr
 		}
-		var prepare devPrepareManifest
-		if err := vibejson.Unmarshal(raw, &prepare); err != nil ||
+		prepare, err := member.verifiedPreparation(raw)
+		if err != nil ||
 			prepare.Root != devMemberRoot(member) || prepare.MemberID != member.Member || prepare.StoreID != member.Store ||
 			prepare.Table != table.Table || prepare.CreateTable != table.CreateTable ||
 			!slices.Equal(prepare.SchemaStatements, schema.statements) || !slices.Equal(prepare.GlobalIndexes, globals) ||
@@ -622,7 +639,12 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 			return nil, err
 		}
 		var identity sqldriver.ReplicatedShardStoreIdentity
-		if err := identity.UnmarshalJSON(identityRaw); err != nil || identity.Binding != (sqldriver.ReplicatedShardStoreBinding{
+		if proof := member.fresh; proof != nil && proof.sql == sha256.Sum256(identityRaw) {
+			identity = proof.store
+		} else if err := identity.UnmarshalJSON(identityRaw); err != nil {
+			return nil, errors.Join(errDevCluster, err)
+		}
+		if identity.Binding != (sqldriver.ReplicatedShardStoreBinding{
 			ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: group.TopologyRecoveryEpoch,
 			Distribution: table.distribution(), Shard: "all", AllocationGeneration: 1,
 			ShardIncarnation: shardIncarnation, GroupID: groupID, MemberID: member.Member, StoreID: storeID,

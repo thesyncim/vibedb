@@ -298,7 +298,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 	if j.Phase != "prepared" {
 		return errors.New("missing prepared promotion")
 	}
-	if !verified && j.Pending == "" {
+	if !verified && j.Pending == "" && !j.RaftTail {
 		if err := verifyPromotion(&j, nil); err != nil {
 			return err
 		}

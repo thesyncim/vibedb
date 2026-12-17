@@ -33,6 +33,7 @@ type rf3AdoptedGroupEntry struct {
 }
 
 type rf3AdoptedGroupInventory struct {
+	receiptMu      sync.Mutex
 	mu             sync.Mutex
 	manifest       rf3Manifest
 	root           *os.Root

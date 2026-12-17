@@ -22,6 +22,7 @@ import (
 // dynamic payload, so a crash never makes an outcome-unknown proposal depend
 // on process memory.
 type DurableRequestWave struct {
+	first             *DurableRequestWave
 	Home              DurableRequestLedgerHome
 	Key               requestledger.RequestKey
 	LogicalTarget     DurableRequestLogicalTarget
@@ -227,7 +228,13 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		if wave.Ordinal == ^uint64(0) || headRow.Head.NextStepOrdinal != wave.Ordinal+1 {
 			return DurableRequestWaveResult{}, ErrDurableRequestConflict
 		}
+		if wave.first != nil {
+			return DurableRequestWaveResult{}, ErrDurableRequestConflict
+		}
 		return runner.runPinlessWave(ctx, wave, keyDigest)
+	}
+	if wave.first != nil {
+		return runner.runParticipantPair(ctx, wave, keyDigest)
 	}
 	stage = "payload"
 	var payload DurableRequestDynamicPayload
@@ -267,7 +274,7 @@ func (runner *DurableRequestLifecycleRunner) openWaveRows(
 	cut, err := reader.ReadWaveCut(ctx, wave.Home, wave.Key, scratch[:])
 	if err != nil || cut.Head.KeyDigest != keyDigest ||
 		(cut.Pending.Revision != 0 && (cut.Pending.KeyDigest != keyDigest ||
-			len(cut.Pending.Steps) != 1 || cut.Pending.Steps[0] != wave.Step)) {
+			!slices.Equal(cut.Pending.Steps, wave.steps()))) {
 		return requestledger.HeadRecord{}, requestledger.PendingWaveRecord{}, 0,
 			errors.Join(err, ErrDurableRequestConflict)
 	}

@@ -494,20 +494,21 @@ func (service *DurableRequestService) abortStuckParticipants(
 }
 
 // The coordinator prepares with the manifest. Each other participant
-// has one ordered prepare wave. A pending wave may already be in flight.
+// belongs to one ordered prepare wave. A pending wave may already be in flight.
 func prepareNeverAdmitted(recipe DurableRequestRecipe, cut durableRequestWaveReadCut, ordinal uint32) bool {
 	h := cut.Head
 	n := recipe.TargetCount
 	coord := recipe.Identity.CoordinatorOrdinal
+	commit, abort := participantWaveCounts(0, n, recipe.Contract)
 	if cut.Applied == 0 || h.Phase != requestledger.PhaseSealed || h.RequestDigest != requestledger.Digest(recipe.RequestDigest) || h.KeyDigest != requestledger.Digest(recipe.KeyDigest) ||
 		n == 0 || n > 1<<32 || uint64(ordinal) >= n || uint64(coord) >= n || ordinal == coord ||
-		h.AbortFinalWaveCount != recipe.Contract.AbortFinalWaveCount || h.AbortFinalWaveCount <= 3*n+1 || h.FinalWaveCount+n != h.AbortFinalWaveCount {
+		h.AbortFinalWaveCount != recipe.Contract.AbortFinalWaveCount || h.AbortFinalWaveCount <= abort || h.FinalWaveCount+abort-commit != h.AbortFinalWaveCount {
 		return false
 	}
-	wave := h.AbortFinalWaveCount - 3*n - 1 + uint64(ordinal)
 	if ordinal > coord {
-		wave--
+		ordinal--
 	}
+	wave := h.AbortFinalWaveCount - abort + uint64(ordinal)/participantWidth(recipe.Contract)
 	return h.NextStepOrdinal < wave || h.NextStepOrdinal == wave && cut.Pending.Revision == 0
 }
 

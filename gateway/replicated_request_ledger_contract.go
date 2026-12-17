@@ -86,7 +86,7 @@ func SealDurableRequestLogicalProgram(
 	if err != nil {
 		return DurableRequestLogicalProgram{}, err
 	}
-	contract.MaxActivePayloadBytes, contract.MaxActivePayloadChunks = activeBytes, activeChunks
+	contract.MaxActivePayloadBytes, contract.MaxActivePayloadChunks = activeBytes*participantWidth(*contract), activeChunks
 	contract.TransactionManifestDigest = durableRequestTransactionManifestDigest(program)
 	contract.RetryHomeDerivationDigest = durableRequestRetryHomeContractDigest(program)
 	contract.ClockContractDigest = durableRequestClockContractDigest(program)
@@ -168,7 +168,7 @@ func validDurableRequestLogicalProgram(program DurableRequestLogicalProgram) boo
 	activeBytes, activeChunks, err := durableRequestProgramActivePayload(
 		program.Tenant, program.Identity.CoordinatorOrdinal, program.Targets,
 	)
-	return err == nil && activeBytes == contract.MaxActivePayloadBytes && activeChunks == contract.MaxActivePayloadChunks
+	return err == nil && validParticipantBound(activeBytes, contract) && activeChunks == contract.MaxActivePayloadChunks
 }
 
 func durableRequestLogicalProgramBaseValid(program DurableRequestLogicalProgram) bool {

@@ -213,7 +213,19 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 	root := filepath.Join(p.root, fmt.Sprintf("rf3-%.8x", sha256.Sum256([]byte(pos.String()))))
 	cut := onlineCut{position: pos, mirror: mirror}
 	cut.claim = func(job *dbimage.Job) (result error) {
+		if job.RaftTail && p.nodes == nil {
+			return errors.New("resume live Raft promotion with --serve")
+		}
 		if p.nodes != nil {
+			if !job.RaftTail {
+				if job.Pending != "" {
+					return errors.New("finish static pending promotion without --serve")
+				}
+				job.RaftTail = true
+				if err := savePromotion(*job); err != nil {
+					return err
+				}
+			}
 			if err := p.nodes.start(ctx, root, p.shard); err != nil {
 				return err
 			}
@@ -225,6 +237,9 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 		}
 		owner := job.ID
 		tail := promotionTail{afterFirst: p.afterFirst, job: job, mirror: mirror, hook: p.hook}
+		if p.nodes != nil {
+			tail.replicate = func() error { return p.nodes.advance(ctx) }
+		}
 		defer func() { result = errors.Join(result, tail.close()) }()
 		if job.CaughtUp != "" {
 			var err error

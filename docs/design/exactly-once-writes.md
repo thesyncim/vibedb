@@ -42,7 +42,7 @@ through across each other:
   (no ledger, route gate, or intents); target transaction control retains the
   terminal result. Eligible exact-PK `UPDATE`s compute the canonical postimage
   once from a leader read and guard apply with the old row's length + SHA-256
-  CAS. Split recovery depends on retaining the original group.
+  CAS. A [split receipt](#limitations) can settle a retry after parent retirement.
 - **Coordinated lane (`DurableRequestService`):** Used for multi-group writes,
   global-index maintenance, and `exec_batch`. Stateless across frontends—any
   authorized frontend can recover a request from the RF3 request ledger.
@@ -104,8 +104,9 @@ The ledger keeps part of its capacity available for cleanup. Before
 creating a request it reserves space for three things.
 
 1. The request head and its open-request index entry.
-2. The plan and the largest command that can be in flight, including
-   abort and conflict branches. Only one wave is active at a time.
+2. The plan and one active wave, including abort and conflict branches.
+   A paired plan reserves twice the largest individual target and command
+   size, up to 512 KiB. A serial plan reserves that size once.
 3. The records needed to finish, acknowledge and retire the request.
 
 Every gateway can derive the same bound from the plan. A command over
@@ -275,24 +276,30 @@ also retains recipes recovered from disk.
 
 ## Limitations
 
-- After a split, the PostgreSQL gateway can settle a possibly admitted
-  direct write against the retained parent when the certified route proves
-  continuity. An embedded gateway can confirm success without a parent
-  quorum if a local voter holds the exact applied receipt. It checks the
-  current authorization, tenant, replica and schema fences, issuer lane,
-  sequence and logical command digest. A missing receipt proves nothing.
-  The gateway never resubmits the old identity to the child. Removing
-  every original replica can still prevent settlement.
+- After a split, a gateway needs certified route continuity to settle
+  an uncertain direct write. An embedded gateway can confirm success
+  from an exact applied receipt on a local voter. When a child adopts a
+  sealed source on the same host, it also saves a checksummed receipt
+  file. That file can answer after the parent voter stops. The gateway
+  still checks authorization, tenant, replica and schema fences, issuer
+  lane, sequence and command digest. A missing receipt proves nothing.
+  The gateway never resubmits the old identity to the child. The file
+  stays local. Losing every copy or removing the parent route can still
+  prevent settlement.
 - Interactive SQL transactions can prepare, validate and resolve up to
-  four groups concurrently. Sealed durable requests still advance one
-  command at a time. After a confirmed abort, recovery can fence and
+  four groups concurrently. Eligible sealed SQL requests submit two
+  [prepare or commit proposals](distributed-transactions.md#fused-commit-protocol)
+  at once. Larger commands keep single-step waves. After a confirmed abort, recovery can fence and
   release up to four independent targets at once.
 - Recovery refreshes certified ledger ranges each pass and restarts scans
-  when boundaries change. A private copy can stream a ledger range from
-  a pinned snapshot while writes continue. Catch-up scans the range,
-  applies changed rows and deletions, then verifies the copy. The catalog
-  still rejects live ownership changes until outstanding execution pins
-  can be forwarded and the old owner fenced.
+  when boundaries change. A transfer worker can checkpoint both
+  private successor tables from one pinned Raft cut while writes continue.
+  It reconciles changed rows and deletions, verifies both images and
+  flushes them before recording their digests and successor identities in
+  an authenticated journal. Recovery verifies the images against that
+  record. A stale cut, open request or active execution pin prevents
+  handoff. Live ownership still requires a replicated source fence and
+  catalog publication. A checkpoint alone never grants serving authority.
 - Recovery retains prepared state when it cannot prove the outcome.
   Check `vibedb_txn_recovery_stuck{reason}` and preserve the request digest,
   phase and wave from the logs.

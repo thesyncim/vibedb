@@ -58,11 +58,14 @@ type SemanticTransport = gateway.ReplicatedRoundTripper
 type Config struct {
 	LocalCommit gateway.DirectCommitLookup
 	// When promoting, Open closes Prepared after replicated catalog and
-	// bundle preflight. It waits for Activation before probing user tables,
-	// binding the public listener or returning to Serve. Use fresh channels
+	// SQL recovery. It waits for Activation before binding the public
+	// listener or returning to Serve. Use fresh channels
 	// for each Open.
-	Prepared   chan<- struct{}
-	Activation <-chan struct{}
+	PromotionRoot, PromotionJob string
+	PromotionAdvance            <-chan struct{}
+	PromotionAck                *os.File
+	Prepared                    chan<- struct{}
+	Activation                  <-chan struct{}
 
 	CatalogPath               string
 	CatalogRouteSeedPath      string
@@ -281,7 +284,8 @@ type Runtime struct {
 	routeSeedControl      *gateway.ReplicatedCatalogRouteSeedControl
 	pg                    interface{ Close() error }
 	notifyBus             atomic.Pointer[gateway.ClusterNotificationBus]
-	pgWriter              interface{ Close() error }
+	pgWriter              *postgresTableWriters
+	pgOptions             *PGEndpointOptions
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
 	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error

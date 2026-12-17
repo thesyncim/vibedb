@@ -114,6 +114,9 @@ type devClusterManifest struct {
 
 // Scoped to a single supervisor pass over newly created, offline stores.
 type devFreshProof struct {
+	// Only fresh user-table voters retain the preparation until their split
+	// source is built. A restart always decodes the persisted manifest.
+	prepare             *devFreshPreparation
 	catalog, sql, apply [32]byte
 	image               sqldriver.ReplicatedSchemaCatalogImage
 	store               sqldriver.ReplicatedShardStoreIdentity
@@ -1944,7 +1947,7 @@ func waitDevReadyOrExit(ctx context.Context, child *devChild, exits <-chan devCh
 func startDevChild(binary string, args []string, marker string) (*devChild, error) {
 	return startDevChildInput(binary, args, marker, nil)
 }
-func startDevChildInput(binary string, args []string, marker string, input io.Reader) (*devChild, error) {
+func startDevChildInput(binary string, args []string, marker string, input io.Reader, extra ...*os.File) (*devChild, error) {
 	if len(marker) == 0 || len(marker) > devChildReadyMarkerBytes {
 		return nil, errors.New("invalid development child readiness marker")
 	}
@@ -1955,6 +1958,7 @@ func startDevChildInput(binary string, args []string, marker string, input io.Re
 	}
 	command := exec.Command(binary, args...)
 	command.Stdin = input
+	command.ExtraFiles = extra
 	// Own both streams so exec.Wait cannot hang on an inherited stdout pipe
 	// held by a descendant after the supervised process has exited.
 	command.Stdout = writer
