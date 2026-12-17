@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,8 @@ type procedureStep struct {
 	order []int
 }
 
-type procedure struct {
+// Procedure is the immutable compiled definition shared by SQL sessions and gateways.
+type Procedure struct {
 	spec  sqlfunc.FuncSpec
 	sql   []procedureStep
 	block *sqlfunc.CompiledFunc
@@ -36,7 +38,7 @@ type procedure struct {
 type procedureCatalog struct {
 	generation atomic.Uint64
 	mu         sync.Mutex
-	entries    map[string]*procedure
+	entries    map[string]*Procedure
 }
 
 type procedureFile struct {
@@ -51,14 +53,16 @@ func (c *conn) procedureRegistry() (*procedureCatalog, string) {
 	return &c.db.procedures, filepath.Join(c.db.dataDir, "procedures.json")
 }
 
-func procedureName(schema, name string) (string, error) {
+// ProcedureName returns the canonical catalog key.
+func ProcedureName(schema, name string) (string, error) {
 	if schema != "" && !strings.EqualFold(schema, "public") {
 		return "", &wasmFuncError{"3F000", "only public procedures are supported"}
 	}
 	return strings.ToLower(name), nil
 }
 
-func compileProcedure(spec sqlfunc.FuncSpec) (*procedure, error) {
+// CompileProcedure validates the body and resolves parameter ordinals.
+func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 	if spec.Name == "" || len(spec.Params) > 8 || spec.ReturnType != "void" {
 		return nil, errors.New("invalid procedure definition")
 	}
@@ -74,7 +78,8 @@ func compileProcedure(spec sqlfunc.FuncSpec) (*procedure, error) {
 			}
 		}
 	}
-	p := &procedure{spec: spec}
+	spec.Params = slices.Clone(spec.Params)
+	p := &Procedure{spec: spec}
 	switch spec.Language {
 	case "plpgsql":
 		var err error
@@ -123,7 +128,7 @@ func (r *procedureCatalog) load(path string) error {
 	if r.entries != nil {
 		return nil
 	}
-	entries := make(map[string]*procedure)
+	entries := make(map[string]*Procedure)
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -141,7 +146,7 @@ func (r *procedureCatalog) load(path string) error {
 				if name != spec.Name {
 					return errors.New("invalid procedure catalog key")
 				}
-				p, e := compileProcedure(spec)
+				p, e := CompileProcedure(spec)
 				if e != nil {
 					return e
 				}
@@ -153,12 +158,31 @@ func (r *procedureCatalog) load(path string) error {
 	return nil
 }
 
-func (c *conn) changeProcedure(tree *ast.Statement) (driver.Result, error) {
+func marshalProcedures(entries map[string]*Procedure) ([]byte, error) {
+	doc := procedureFile{1, make(map[string]sqlfunc.FuncSpec, len(entries))}
+	for name, proc := range entries {
+		doc.Procedures[name] = proc.spec
+	}
+	return json.Marshal(doc)
+}
+
+func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver.Result, error) {
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
 	if c.tx != nil || c.temps != nil && c.temps.inTx {
 		return nil, ErrTransactionActive
+	}
+	// Serialize sidecar replacement with the journal fence and snapshot
+	// copies. Prepared execution only takes the registry lock on a miss.
+	if c.memory == nil {
+		if err := lockContext(ctx, &c.db.mu); err != nil {
+			return nil, err
+		}
+		defer c.db.mu.Unlock()
+		if c.db.closed {
+			return nil, ErrDatabaseClosed
+		}
 	}
 	r, path := c.procedureRegistry()
 	r.mu.Lock()
@@ -166,70 +190,30 @@ func (c *conn) changeProcedure(tree *ast.Statement) (driver.Result, error) {
 	if err := r.load(path); err != nil {
 		return nil, err
 	}
+	name, err := procedureDDLName(tree)
+	if err != nil {
+		return nil, err
+	}
+	var old *sqlfunc.FuncSpec
+	if entry := r.entries[name]; entry != nil {
+		old = &entry.spec
+	}
+	compiled, changed, err := applyProcedureDDL(tree, name, old)
+	if err != nil || !changed {
+		return driver.RowsAffected(0), err
+	}
 	next := maps.Clone(r.entries)
-	if create := tree.CreateFunction; create != nil {
-		name, err := procedureName(create.Schema, create.Name)
-		if err != nil {
-			return nil, err
-		}
-		spec := sqlfunc.FuncSpec{Name: strings.Clone(name), Body: strings.Clone(create.Source), ReturnType: "void", Language: create.Language}
-		for _, param := range create.Params {
-			spec.Params = append(spec.Params, sqlfunc.ParamSpec{Name: strings.Clone(param.Name), Type: param.Type})
-		}
-		if prev := next[name]; prev != nil {
-			if !create.OrReplace {
-				return nil, &wasmFuncError{"42723", "procedure already exists"}
-			}
-			if len(prev.spec.Params) != len(spec.Params) {
-				return nil, &wasmFuncError{"42P13", "cannot change procedure signature"}
-			}
-			for i, a := range spec.Params {
-				if a != prev.spec.Params[i] {
-					return nil, &wasmFuncError{"42P13", "cannot change procedure signature"}
-				}
-			}
-		}
-		p, err := compileProcedure(spec)
-		if err != nil {
-			return nil, err
-		}
-		next[spec.Name] = p
+	if compiled != nil {
+		next[compiled.spec.Name] = compiled
 	} else {
-		drop := tree.DropFunction
-		name, err := procedureName(drop.Schema, drop.Name)
-		if err != nil {
-			return nil, err
-		}
-		p := next[name]
-		matches := p != nil
-		if matches && drop.HasArity {
-			matches = len(p.spec.Params) == len(drop.Types)
-			if matches {
-				for i, typ := range drop.Types {
-					if typ != p.spec.Params[i].Type {
-						matches = false
-						break
-					}
-				}
-			}
-		}
-		if !matches {
-			if drop.IfExists {
-				return driver.RowsAffected(0), nil
-			}
-			return nil, missingProcedure(name)
-		}
 		delete(next, name)
 	}
 	if path != "" {
-		doc := procedureFile{1, make(map[string]sqlfunc.FuncSpec, len(next))}
-		for n, p := range next {
-			doc.Procedures[n] = p.spec
-		}
-		data, err := json.Marshal(doc)
+		data, err := marshalProcedures(next)
 		if err != nil {
 			return nil, err
 		}
+		c.db.advanceLayoutEpochLocked()
 		if err = atomicWriteFile(path, data, c.db.directorySync); err != nil {
 			r.entries = nil
 			r.generation.Add(1)
@@ -248,7 +232,7 @@ func missingProcedure(name string) error {
 type procedureCall struct {
 	catalog    *procedureCatalog
 	generation uint64
-	def        *procedure
+	def        *Procedure
 	steps      []*stmt
 	bound      []any
 }
@@ -265,7 +249,7 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 		return nil
 	}
 	call := s.tree.Call
-	name, err := procedureName(call.Schema, call.Name)
+	name, err := ProcedureName(call.Schema, call.Name)
 	if err != nil {
 		return err
 	}
@@ -316,6 +300,9 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 	var v any
 	switch op.Kind {
 	case ast.OperandParam:
+		if uint(op.Ordinal) >= uint(len(args)) {
+			return nil, errors.New("invalid CALL argument index")
+		}
 		v = args[op.Ordinal]
 	case ast.OperandNumber, ast.OperandString:
 		v = op.Text
@@ -417,33 +404,11 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 	}
 	call := s.funcDDL.call
 	var values [8]any
-	for i, op := range s.tree.Call.Args {
-		v, err := procedureInput(op, call.def.spec.Params[i].Type, args)
-		if err != nil {
-			return nil, err
-		}
-		values[i] = v
+	if err := call.def.BindCall(ctx, s.tree.Call, args, &values); err != nil {
+		return nil, err
 	}
-	if block := call.def.block; block != nil {
-		var inputs [8]sqlfunc.Value
-		for i, v := range values[:len(s.tree.Call.Args)] {
-			switch x := v.(type) {
-			case int64:
-				inputs[i] = sqlfunc.Int64Value(x)
-			case float64:
-				inputs[i] = sqlfunc.Float64Value(x)
-			case bool:
-				inputs[i] = sqlfunc.BoolValue(x)
-			case string:
-				inputs[i] = sqlfunc.TextStringValue(x)
-			default:
-				inputs[i] = sqlfunc.NullValue()
-			}
-		}
-		sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
-		defer sqlFuncScratchPool.Put(sc)
-		err := block.EvalBlockArgs(ctx, inputs[:len(s.tree.Call.Args)], sc.eval)
-		return driver.RowsAffected(0), err
+	if call.def.block != nil {
+		return driver.RowsAffected(0), nil
 	}
 	c := s.conn
 	if err := c.requireDirectWriteAllowed(); err != nil {
@@ -506,11 +471,140 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 
 func (call *procedureCall) execStep(ctx context.Context, index int, values *[8]any) error {
 	step := call.steps[index]
-	bound := call.bound[:step.params]
-	for i, n := range call.def.sql[index].order {
-		bound[i] = values[n-1]
-	}
+	bound := call.def.BindStep(index, values, call.bound)
 	_, err := step.exec(ctx, bound)
 	clear(bound)
 	return err
+}
+
+func procedureDDLName(tree *ast.Statement) (string, error) {
+	if tree != nil {
+		if f := tree.CreateFunction; tree.Kind == ast.KindCreateProcedure && f != nil {
+			return ProcedureName(f.Schema, f.Name)
+		}
+		if f := tree.DropFunction; tree.Kind == ast.KindDropProcedure && f != nil {
+			return ProcedureName(f.Schema, f.Name)
+		}
+	}
+	return "", errors.New("invalid procedure DDL")
+}
+
+// ChangeProcedureDefinition validates one catalog transition. An unchanged
+// pointer means DROP IF EXISTS did not match. A nil replacement removes old.
+func ChangeProcedureDefinition(tree *ast.Statement, old *sqlfunc.FuncSpec) (*sqlfunc.FuncSpec, error) {
+	name, err := procedureDDLName(tree)
+	if err != nil {
+		return nil, err
+	}
+	result, changed, err := applyProcedureDDL(tree, name, old)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return old, nil
+	}
+	if result == nil {
+		return nil, nil
+	}
+	return &result.spec, nil
+}
+
+func applyProcedureDDL(tree *ast.Statement, name string, old *sqlfunc.FuncSpec) (*Procedure, bool, error) {
+	if old != nil && old.Name != name {
+		return nil, false, errors.New("procedure catalog key mismatch")
+	}
+	if tree.Kind == ast.KindCreateProcedure {
+		create := tree.CreateFunction
+		spec := sqlfunc.FuncSpec{Name: strings.Clone(name), Body: strings.Clone(create.Source), ReturnType: "void", Language: create.Language}
+		for _, param := range create.Params {
+			spec.Params = append(spec.Params, sqlfunc.ParamSpec{Name: strings.Clone(param.Name), Type: param.Type})
+		}
+		if old != nil {
+			if !create.OrReplace {
+				return nil, false, &wasmFuncError{"42723", "procedure already exists"}
+			}
+			if !slices.Equal(old.Params, spec.Params) {
+				return nil, false, &wasmFuncError{"42P13", "cannot change procedure signature"}
+			}
+		}
+		def, err := CompileProcedure(spec)
+		return def, err == nil, err
+	}
+	drop := tree.DropFunction
+	matches := old != nil
+	if matches && drop.HasArity {
+		matches = len(old.Params) == len(drop.Types)
+		if matches {
+			for i, typ := range drop.Types {
+				if typ != old.Params[i].Type {
+					matches = false
+					break
+				}
+			}
+		}
+	}
+	if !matches && !drop.IfExists {
+		return nil, false, missingProcedure(name)
+	}
+	return nil, matches, nil
+}
+
+// BindCall converts arguments once and executes a scalar block, if present.
+// SQL routines leave values for BindStep on the caller's transaction.
+func (p *Procedure) BindCall(ctx context.Context, call *ast.CallStmt, args []any, values *[8]any) error {
+	if call == nil || len(call.Args) != len(p.spec.Params) {
+		return missingProcedure(p.spec.Name)
+	}
+	if len(args) != call.Params {
+		return errors.New("invalid CALL parameters")
+	}
+	for i, op := range call.Args {
+		v, err := procedureInput(op, p.spec.Params[i].Type, args)
+		if err != nil {
+			return err
+		}
+		values[i] = v
+	}
+	if block := p.block; block != nil {
+		var inputs [8]sqlfunc.Value
+		for i, v := range values[:len(call.Args)] {
+			switch x := v.(type) {
+			case int64:
+				inputs[i] = sqlfunc.Int64Value(x)
+			case float64:
+				inputs[i] = sqlfunc.Float64Value(x)
+			case bool:
+				inputs[i] = sqlfunc.BoolValue(x)
+			case string:
+				inputs[i] = sqlfunc.TextStringValue(x)
+			default:
+				inputs[i] = sqlfunc.NullValue()
+			}
+		}
+		sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
+		defer sqlFuncScratchPool.Put(sc)
+		err := block.EvalBlockArgs(ctx, inputs[:len(call.Args)], sc.eval)
+		return err
+	}
+
+	return nil
+}
+
+// Steps returns the number of ordered SQL mutations, zero for scalar blocks.
+func (p *Procedure) Steps() int { return len(p.sql) }
+
+// StepSQL returns the placeholder-normalized statement at index.
+func (p *Procedure) StepSQL(index int) string { return p.sql[index].sql }
+
+// StepParams returns the number of slots BindStep needs at index.
+func (p *Procedure) StepParams(index int) int { return len(p.sql[index].order) }
+
+// BindStep populates caller storage using the compiled placeholder order.
+func (p *Procedure) BindStep(index int, values *[8]any, bound []any) []any {
+	order := p.sql[index].order
+	bound = bound[:len(order)]
+	for i, n := range order {
+		bound[i] = values[n-1]
+	}
+	return bound
 }

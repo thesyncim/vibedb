@@ -44,9 +44,10 @@ Use PostgreSQL as the reference for SQL behavior. The SQLite comparison
 covers the subset shared by both engines.
 
 From `integration/pgcompat`, point `VIBEDB_PGDIFF_PG_DSN` at a disposable
-PostgreSQL 18.6 database and run the live tests. The procedure test uses PostgreSQL's session-private
-`pg_temp` schema. It checks transaction rollback, command tags, errors and
-result rows. A local server can use a Unix socket with a libpq connection
+PostgreSQL 18.6 database and run the live tests. The [routine test](pgdiff/routine_test.go) uses
+PostgreSQL's session-private `pg_temp` schema. It checks procedure rollback,
+trigger rejection of multi-row inserts and updates, command tags, errors
+and result rows. A local server can use a Unix socket with a libpq connection
 string such as `host=/path/to/socket port=5432 dbname=postgres user=postgres`.
 
 ```sh

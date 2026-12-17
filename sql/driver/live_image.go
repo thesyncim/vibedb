@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -95,6 +96,11 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 			return err
 		}
 		dir := dst + ".tables"
+		for _, name := range []string{"trigger_functions.json", "procedures.json"} {
+			if err := copyFile(filepath.Join(d.dataDir, name), filepath.Join(dir, name), true); err != nil {
+				return err
+			}
+		}
 		if err := copyFile(marker, filepath.Join(dir, filepath.Base(marker)), true); err != nil {
 			return err
 		}
@@ -142,6 +148,32 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 			return err
 		}
 		d.catalog.Tables[name] = m
+	}
+	if mem := s.conn.memory; mem != nil {
+		r := &mem.procedures
+		r.mu.Lock()
+		var raw []byte
+		if len(r.entries) > 0 {
+			raw, err = marshalProcedures(r.entries)
+		}
+		r.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if len(raw) > 0 {
+			if err := atomicWriteFile(filepath.Join(d.dataDir, "procedures.json"), raw, d.directorySync); err != nil {
+				return err
+			}
+		}
+	}
+	if mem := s.conn.memory; mem != nil && len(mem.triggerFunctions) != 0 {
+		data, err := json.Marshal(triggerFunctionFile{Version: 1, Functions: mem.triggerFunctions})
+		if err != nil {
+			return err
+		}
+		if err := atomicWriteFile(filepath.Join(d.dataDir, "trigger_functions.json"), data, d.directorySync); err != nil {
+			return err
+		}
 	}
 	if _, err = d.persistCatalogLocked(); err != nil {
 		return err

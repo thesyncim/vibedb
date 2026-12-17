@@ -153,6 +153,17 @@ func CompileSchema(
 		)
 	}
 	root = canonicalSchemaTypes(root)
+	// Own the paths in one allocation. Each pointer borrows its path
+	// for exactly the lifetime of this schema.
+	var paths strings.Builder
+	var size int
+	for _, field := range definition.Fields {
+		if len(field.Path) > int(^uint(0)>>1)-size {
+			return nil, ErrSchemaDefinition
+		}
+		size += len(field.Path)
+	}
+	paths.Grow(size)
 	fields := make([]compiledStoreSchemaField, len(definition.Fields))
 	for i, field := range definition.Fields {
 		if field.Path == "" {
@@ -175,7 +186,9 @@ func CompileSchema(
 			)
 		}
 		field.Types = canonicalSchemaTypes(field.Types)
-		path := strings.Clone(field.Path)
+		start := paths.Len()
+		paths.WriteString(field.Path)
+		path := paths.String()[start:]
 		pointer, err := vibejson.CompilePointer(path)
 		if err != nil {
 			return nil, fmt.Errorf(

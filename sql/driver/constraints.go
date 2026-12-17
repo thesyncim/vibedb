@@ -186,15 +186,20 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			initCompiledStmtPool(&df.runner, "SELECT "+df.defaultSQL)
 		}
 	}
-	if len(meta.Checks) > 0 {
-		cc.checks = make([]compiledCheckConstraint, 0, len(meta.Checks))
+	if count := len(meta.Checks) + len(meta.Triggers); count > 0 {
+		cc.checks = make([]compiledCheckConstraint, len(meta.Triggers), count)
+		// PostgreSQL fires BEFORE triggers in name order before CHECK.
+		// Preserve NULL semantics: only a true IF condition raises.
+		for i, tr := range meta.Triggers {
+			initCompiledStmtPool(&cc.checks[i].runner, triggerQuery(tr.Predicate))
+		}
 		for _, checkSQL := range meta.Checks {
 			if strings.TrimSpace(checkSQL) == "" {
 				continue
 			}
 			cc.checks = append(cc.checks, compiledCheckConstraint{sql: checkSQL})
 		}
-		for i := range cc.checks {
+		for i := len(meta.Triggers); i < len(cc.checks); i++ {
 			initCompiledStmtPool(&cc.checks[i].runner, "SELECT 1 FROM _check WHERE NOT ("+cc.checks[i].sql+")")
 		}
 	}
@@ -716,7 +721,7 @@ func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, m
 // document using the native compiled predicate engine. Per SQL 3-valued logic,
 // TRUE and NULL pass; only FALSE violates the CHECK constraint.
 func validateCheckConstraints(meta *tableMeta, document []byte) error {
-	if meta == nil || len(meta.Checks) == 0 {
+	if meta == nil || len(meta.Checks)+len(meta.Triggers) == 0 {
 		return nil
 	}
 	cc := meta.compiledConstraintsFor()
@@ -741,6 +746,9 @@ func validateCheckConstraints(meta *tableMeta, document []byte) error {
 			return fmt.Errorf("vibedb: evaluate CHECK (%s): %w", check.sql, runErr)
 		}
 		if violated {
+			if i < len(meta.Triggers) {
+				return &wasmFuncError{"P0001", meta.Triggers[i].Message}
+			}
 			return fmt.Errorf("%w: (%s)", ErrCheckViolation, check.sql)
 		}
 	}

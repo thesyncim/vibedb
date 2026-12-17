@@ -443,6 +443,9 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 	tree := statement.Tree()
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
+		if len(meta.Triggers) > 0 {
+			return transform, false, errTriggerDependency
+		}
 		definition, err := statement.LowerAlterTable()
 		if err != nil {
 			return transform, false, err

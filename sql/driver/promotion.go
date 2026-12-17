@@ -109,6 +109,20 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 	if len(c.Tables) == 0 || len(c.Views)+len(c.Sequences)+len(c.Roles)+len(c.Grants) != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
 		return nil, errors.New("promotion requires a standalone tables-only catalog")
 	}
+	funcs, _, err := (&conn{db: d}).triggerFunctionCatalog()
+	if err != nil {
+		return nil, err
+	}
+	if len(*funcs) != 0 {
+		return nil, errors.New("promotion cannot replicate trigger functions")
+	}
+	r, path := (&conn{db: d}).procedureRegistry()
+	if err := r.load(path); err != nil {
+		return nil, err
+	}
+	if len(r.entries) != 0 {
+		return nil, errors.New("promotion cannot import local procedure definitions")
+	}
 	jobs, err := d.jobs.Inspect(context.Background(), "")
 	if err != nil {
 		return nil, err
@@ -121,7 +135,7 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 	out := make(map[string]ImageTable, len(c.Tables))
 	for name, t := range d.tables {
 		m := t.meta
-		if len(m.ForeignKeys)+len(m.Checks) > 0 || m.MaterializedView != nil || m.Columnar {
+		if len(m.ForeignKeys)+len(m.Checks)+len(m.Triggers) > 0 || m.MaterializedView != nil || m.Columnar {
 			return nil, fmt.Errorf("unsupported promotion layout for %q", name)
 		}
 		for _, idx := range m.Indexes {

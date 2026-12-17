@@ -100,6 +100,7 @@ func cloneTableInfo(in driver.TableInfo) driver.TableInfo {
 		PrimaryKeys: slices.Clone(in.PrimaryKeys),
 		Columns:     slices.Clone(in.Columns),
 		Checks:      slices.Clone(in.Checks),
+		Triggers:    slices.Clone(in.Triggers),
 		CheckNames:  slices.Clone(in.CheckNames),
 	}
 	if len(in.Indexes) > 0 {

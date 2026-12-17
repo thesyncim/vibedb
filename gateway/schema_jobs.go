@@ -31,6 +31,7 @@ func jobDocument(raw []byte) []byte {
 func (b *PostgreSQLBackend) UseSchemaJobs(a *ReplicatedCatalogAuthority) {
 	if a != nil {
 		b.jobs.Store = a
+		b.ProcedureStore = a
 		b.jobs.Coordinator = hex.EncodeToString(a.authority.Node[:])
 	}
 }
@@ -49,14 +50,21 @@ func (a *ReplicatedCatalogAuthority) LoadJobs(ctx context.Context) ([]byte, erro
 	return base64.StdEncoding.AppendDecode(nil, data[1:len(data)-1])
 }
 func (a *ReplicatedCatalogAuthority) SwapJobs(ctx context.Context, old, next []byte) (bool, error) {
+	if len(next) > dbjob.MaxBytes || len(next) == 0 {
+		return false, ErrReplicatedCatalog
+	}
+	var prior []byte
+	if len(old) != 0 {
+		prior = jobDocument(old)
+	}
+	return a.swapCatalogDocument(ctx, jobsKey, prior, jobDocument(next))
+}
+
+func (a *ReplicatedCatalogAuthority) swapCatalogDocument(ctx context.Context, key, prior, doc []byte) (bool, error) {
 	ctx, err := a.authorizedContext(ctx)
 	if err != nil {
 		return false, err
 	}
-	if len(next) > dbjob.MaxBytes || len(next) == 0 {
-		return false, ErrReplicatedCatalog
-	}
-	doc := jobDocument(next)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err = a.requireRouteSeedServingLocked(); err != nil {
@@ -69,11 +77,10 @@ func (a *ReplicatedCatalogAuthority) SwapJobs(ctx context.Context, old, next []b
 		return false, ErrReplicatedCatalogPending
 	}
 	var result NativeResult
-	if len(old) == 0 {
-		result, err = a.session.PutIfAbsentOrEqual(ctx, jobsKey, doc)
+	if len(prior) == 0 {
+		result, err = a.session.PutIfAbsentOrEqual(ctx, key, doc)
 	} else {
-		prior := jobDocument(old)
-		result, err = a.session.ComparePut(ctx, jobsKey, doc, uint64(len(prior)), replication.Digest(sha256.Sum256(prior)))
+		result, err = a.session.ComparePut(ctx, key, doc, uint64(len(prior)), replication.Digest(sha256.Sum256(prior)))
 	}
 	if err != nil {
 		if a.session.Status().Pending {

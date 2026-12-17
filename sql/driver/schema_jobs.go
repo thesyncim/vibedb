@@ -45,6 +45,10 @@ func SchemaJobTarget(s *sqlast.Statement) (string, string) {
 		return "", ""
 	}
 	switch s.Kind {
+	case sqlast.KindCreateTrigger:
+		return s.CreateTrigger.Table, s.Kind.String()
+	case sqlast.KindDropTrigger:
+		return s.DropTrigger.Table, s.Kind.String()
 	case sqlast.KindCreateSequence:
 		return s.CreateSequence.Name, s.Kind.String()
 	case sqlast.KindAlterSequence:

@@ -1047,6 +1047,11 @@ func validateReplicatedTableCatalogProfile(name string, t *table) error {
 			ErrReplicatedShardStoreProfile, name,
 		)
 	}
+	// Replicated identities cannot bind a trigger function or its predicate.
+	// Refuse conversion before provisioning any files or publishing a fence.
+	if len(t.meta.Triggers) != 0 {
+		return fmt.Errorf("%w: table %q has row triggers", ErrReplicatedShardStoreProfile, name)
+	}
 	if err := validateReplicatedPrimaryKeyPointers(tableMetaPrimaryKeys(t.meta)); err != nil {
 		return fmt.Errorf(
 			"%w: table %q has an invalid primary key", ErrReplicatedShardStoreProfile, name,
@@ -1292,7 +1297,7 @@ func validateReplicatedCatalog(catalog catalogFile) error {
 	}
 	validateRelation := func(relation ReplicatedShardRelationIdentity) error {
 		meta := catalog.Tables[relation.Table]
-		if meta == nil || !meta.Materialized ||
+		if meta == nil || !meta.Materialized || len(meta.Triggers) != 0 ||
 			replicatedSchemaDigest(meta.Schema) != relation.SchemaDigest ||
 			meta.Storage == "" || meta.Storage != relation.Storage ||
 			meta.SealedRecoveryJournalBytes != r.Sidecars.UserRecoveryJournalBytes ||
@@ -1612,6 +1617,26 @@ var relationDigestPool = sync.Pool{New: func() any {
 	return &relationDigestScratch{Hash: sha256.New()}
 }}
 
+// writeName hashes the length-prefixed name in bounded pieces.
+func (h *relationDigestScratch) writeName(name string) {
+	fixed := &h.fields
+	binary.LittleEndian.PutUint64(fixed[:8], uint64(len(name)))
+	_, _ = h.Write(fixed[:8])
+	for len(name) > 0 {
+		n := copy(fixed[:], name)
+		_, _ = h.Write(fixed[:n])
+		name = name[n:]
+	}
+}
+
+func (h *relationDigestScratch) finish() [sha256.Size]byte {
+	var result [sha256.Size]byte
+	copy(result[:], h.Sum(h.fields[:0]))
+	h.Reset()
+	relationDigestPool.Put(h)
+	return result
+}
+
 // relationDescriptorDigest preserves the frozen field order shared by the
 // local exact manifest and the portable replicated apply manifest. Physical
 // image names are present only for the local identity.
@@ -1619,17 +1644,6 @@ func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdenti
 	h := relationDigestPool.Get().(*relationDigestScratch)
 	_, _ = h.Write(domain)
 	fixed := &h.fields
-	// Hash strings in bounded pieces using the same scratch as the fixed
-	// fields. The byte stream and its uint64 length prefixes stay identical.
-	writeName := func(name string) {
-		binary.LittleEndian.PutUint64(fixed[:8], uint64(len(name)))
-		_, _ = h.Write(fixed[:8])
-		for len(name) > 0 {
-			n := copy(fixed[:], name)
-			_, _ = h.Write(fixed[:n])
-			name = name[n:]
-		}
-	}
 	binary.LittleEndian.PutUint64(fixed[0:8], identity.RelationSchemaGeneration)
 	binary.LittleEndian.PutUint64(fixed[8:16], uint64(identity.RelationCount))
 	_, _ = h.Write(fixed[:16])
@@ -1655,9 +1669,9 @@ func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdenti
 		binary.LittleEndian.PutUint32(fixed[48:52], uint32(relation.TupleVersion))
 		binary.LittleEndian.PutUint32(fixed[52:56], uint32(relation.MapperVersion))
 		_, _ = h.Write(fixed[:])
-		writeName(relation.Table)
+		h.writeName(relation.Table)
 		if includeStorage {
-			writeName(relation.Storage)
+			h.writeName(relation.Storage)
 		}
 		_, _ = h.Write(relation.LocalIndexDigest[:])
 	}
@@ -1679,11 +1693,7 @@ func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdenti
 			_, _ = h.Write(fixed[:2])
 		}
 	}
-	var result [sha256.Size]byte
-	copy(result[:], h.Sum(fixed[:0]))
-	h.Reset()
-	relationDigestPool.Put(h)
-	return result
+	return h.finish()
 }
 
 // Cold identity validation only: never called from a query or mutation loop.
@@ -1696,17 +1706,22 @@ func replicatedSchemaDigest(meta *schemaMeta) [sha256.Size]byte {
 	if meta == nil {
 		return [sha256.Size]byte{}
 	}
-	fields := slices.Clone(meta.Fields)
-	slices.SortFunc(fields, func(a, b schemaFieldMeta) int { return strings.Compare(a.Path, b.Path) })
-	h := sha256.New()
-	_, _ = h.Write([]byte("vibedb/sql/declared-schema-definition/v1\x00"))
-	var fixed [8]byte
+	fields := meta.Fields
+	byPath := func(a, b schemaFieldMeta) int { return strings.Compare(a.Path, b.Path) }
+	if !slices.IsSortedFunc(fields, byPath) {
+		fields = slices.Clone(fields)
+		slices.SortFunc(fields, byPath)
+	}
+	h := relationDigestPool.Get().(*relationDigestScratch)
+	fixed := h.fields[:8]
+	n := copy(h.fields[:], "vibedb/sql/declared-schema-definition/v1\x00")
+	_, _ = h.Write(h.fields[:n])
 	binary.LittleEndian.PutUint16(fixed[:2], meta.Root)
 	_, _ = h.Write(fixed[:2])
 	binary.LittleEndian.PutUint64(fixed[:], uint64(len(fields)))
 	_, _ = h.Write(fixed[:])
 	for _, field := range fields {
-		writeReplicatedRelationFrame(h, []byte(field.Path))
+		h.writeName(field.Path)
 		binary.LittleEndian.PutUint16(fixed[:2], field.Types)
 		fixed[2] = 0
 		if field.Required {
@@ -1714,34 +1729,34 @@ func replicatedSchemaDigest(meta *schemaMeta) [sha256.Size]byte {
 		}
 		_, _ = h.Write(fixed[:3])
 	}
-	var digest [sha256.Size]byte
-	h.Sum(digest[:0])
-	return digest
+	return h.finish()
 }
 
 func replicatedLocalIndexDigest(indexes []indexMeta) [sha256.Size]byte {
 	if len(indexes) == 0 {
 		return [sha256.Size]byte{}
 	}
-	canonical := cloneIndexMeta(indexes)
-	slices.SortFunc(canonical, func(left, right indexMeta) int {
-		return strings.Compare(left.Name, right.Name)
-	})
-	h := sha256.New()
+	canonical := indexes
+	byName := func(left, right indexMeta) int { return strings.Compare(left.Name, right.Name) }
+	if !slices.IsSortedFunc(indexes, byName) {
+		canonical = slices.Clone(indexes)
+		slices.SortFunc(canonical, byName)
+	}
+	h := relationDigestPool.Get().(*relationDigestScratch)
 	_, _ = h.Write(replicatedLocalIndexManifestDomain)
-	var count [8]byte
+	count := h.fields[:8]
 	binary.LittleEndian.PutUint64(count[:], uint64(len(canonical)))
 	_, _ = h.Write(count[:])
 	hasUnique := false
 	hasMethod := false
 	for i := range canonical {
-		writeReplicatedRelationFrame(h, []byte(canonical[i].Name))
+		h.writeName(canonical[i].Name)
 		hasUnique = hasUnique || canonical[i].Unique
 		hasMethod = hasMethod || canonical[i].Method != ""
 		binary.LittleEndian.PutUint64(count[:], uint64(len(canonical[i].Paths)))
 		_, _ = h.Write(count[:])
 		for _, path := range canonical[i].Paths {
-			writeReplicatedRelationFrame(h, []byte(path))
+			h.writeName(path)
 		}
 	}
 	if hasMethod {
@@ -1752,7 +1767,7 @@ func replicatedLocalIndexDigest(indexes []indexMeta) [sha256.Size]byte {
 		// differently, or replication would treat them as the same image.
 		_, _ = h.Write(replicatedLocalIndexMethodDomain)
 		for i := range canonical {
-			writeReplicatedRelationFrame(h, []byte(canonical[i].Method))
+			h.writeName(canonical[i].Method)
 		}
 	}
 	if hasUnique {
@@ -1761,25 +1776,15 @@ func replicatedLocalIndexDigest(indexes []indexMeta) [sha256.Size]byte {
 		// the base stream already binds the canonical index count and order.
 		_, _ = h.Write(replicatedLocalIndexUniquenessDomain)
 		for i := range canonical {
-			var unique [1]byte
+			unique := h.fields[:1]
+			unique[0] = 0
 			if canonical[i].Unique {
 				unique[0] = 1
 			}
 			_, _ = h.Write(unique[:])
 		}
 	}
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
-}
-
-func writeReplicatedRelationFrame(
-	h interface{ Write([]byte) (int, error) }, value []byte,
-) {
-	var length [8]byte
-	binary.LittleEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = h.Write(length[:])
-	_, _ = h.Write(value)
+	return h.finish()
 }
 
 func validateReplicatedShardStoreLimits(l ReplicatedShardStoreLimits) error {

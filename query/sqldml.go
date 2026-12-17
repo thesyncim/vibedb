@@ -1644,7 +1644,12 @@ func (d *DMLStatement) LowerTable() (TableDefinition, error) {
 	if d.kind != DDLCreateTable {
 		return TableDefinition{}, fmt.Errorf("query: %s is not a CREATE TABLE", d.kind)
 	}
-	stmt := d.tree.CreateTable
+	return LowerCreateTable(d.tree.CreateTable)
+}
+
+// LowerCreateTable compiles a parsed table directly for callers that only
+// need the schema and key paths, without preparing an executable statement.
+func LowerCreateTable(stmt *sqlast.CreateTableStmt) (TableDefinition, error) {
 	def := TableDefinition{Name: stmt.Table, IfNotExists: stmt.IfNotExists}
 	if len(stmt.Columns) == 0 {
 		for _, key := range stmt.PrimaryKey {
@@ -1652,14 +1657,17 @@ func (d *DMLStatement) LowerTable() (TableDefinition, error) {
 		}
 		return def, nil
 	}
-	var spec []byte
+	// These views borrow append-only scratch until CompileSchema copies
+	// the paths. No bytes in a published prefix are overwritten.
+	var scratch [128]byte
+	spec := scratch[:0]
 	fields := make([]store.SchemaField, 0, len(stmt.Columns))
 	for i := range stmt.Columns {
 		column := &stmt.Columns[i]
 		start := len(spec)
 		spec = column.Path.AppendPointer(spec)
 		fields = append(fields, store.SchemaField{
-			Path:     string(spec[start:]),
+			Path:     byteview.String(spec[start:]),
 			Types:    schemaTypeOf(column.Type),
 			Required: column.Required,
 		})
@@ -1669,7 +1677,7 @@ func (d *DMLStatement) LowerTable() (TableDefinition, error) {
 	for _, key := range stmt.PrimaryKey {
 		start := len(spec)
 		spec = key.AppendPointer(spec)
-		pointer := string(spec[start:])
+		pointer := byteview.String(spec[start:])
 		def.PrimaryKey = append(def.PrimaryKey, key.Spec())
 		found := false
 		for i := range fields {

@@ -97,6 +97,9 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "EXTENSION") {
 				return KindCreateExtension
 			}
+			if tokenTextEqual(next, "TRIGGER") {
+				return KindCreateTrigger
+			}
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindCreateFunction
 			} else if tokenTextEqual(next, "PROCEDURE") {
@@ -117,6 +120,8 @@ func KindOf(src string) Kind {
 						return KindCreateFunction
 					} else if tokenTextEqual(obj, "PROCEDURE") {
 						return KindCreateProcedure
+					} else if tokenTextEqual(obj, "TRIGGER") {
+						return KindCreateTrigger
 					}
 				}
 			}
@@ -148,6 +153,9 @@ func KindOf(src string) Kind {
 			}
 			if tokenTextEqual(next, "EXTENSION") {
 				return KindDropExtension
+			}
+			if tokenTextEqual(next, "TRIGGER") {
+				return KindDropTrigger
 			}
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindDropFunction

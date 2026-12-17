@@ -130,8 +130,8 @@ row. The target must identify a suitable key. See the
 
 ## Procedures and anonymous blocks
 
-Use `CALL` to execute a stored batch on an in-memory or file-backed SQL
-connection, including through its PostgreSQL endpoint.
+Use `CALL` to run a stored procedure in memory, on a file-backed database,
+or through the distributed PostgreSQL gateway.
 
 ```sql
 CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
@@ -150,8 +150,23 @@ savepoint in the caller's transaction. On failure, earlier changes from
 the same call roll back. Prepare a repeated `CALL` on the same connection
 to reuse its plans. `CREATE OR REPLACE` replaces a matching definition.
 
-`DO` runs an anonymous block without registering a routine. It accepts a
-single-quoted or dollar-quoted body and defaults to `LANGUAGE plpgsql`, the
+On an RF3 cluster, gateways share procedure definitions through the
+replicated catalog. Each prepared `CALL` checks for replacement or removal
+before it runs. The following restrictions apply to distributed procedures.
+
+- Run `CREATE [OR REPLACE] PROCEDURE` and `DROP PROCEDURE` outside a
+  transaction. They require schema permissions and, with RBAC enabled, a
+  superuser role.
+- `CALL` requires write permission and runs statements as the caller.
+  Use a session without temporary tables or uncommitted schema changes.
+  SQL procedures cannot return rows.
+- A custom gateway needs a shared procedure store. For SQL bodies it also
+  needs a distributed transaction coordinator or an atomic write batch
+  backend.
+
+On an in-memory or file-backed connection, `DO` runs an anonymous block
+without registering a routine. It accepts a single-quoted or dollar-quoted
+body and defaults to `LANGUAGE plpgsql`, the
 only supported language for `DO`. Place the language clause before or after
 the body. A block takes no arguments and returns no rows.
 
@@ -173,10 +188,43 @@ $$;
 
 Use the public schema and at most eight input arguments. The procedure
 catalog supports one signature per name. Output parameters, transaction
-control inside a routine, dynamic SQL, procedural table access, triggers
-and distributed procedure execution are unsupported. File-backed definitions
-live in `procedures.json` in the database data directory. Keep it with the
-database when moving files.
+control inside a routine, dynamic SQL and table access from PL/pgSQL
+are unsupported. File-backed definitions live in `procedures.json` in the
+database data directory. Keep it with the database when moving files.
+
+## Row validation triggers
+
+In memory and on a file-backed SQL connection, define a validator outside
+a transaction. The validator checks the proposed row on both insert and
+update. A raised exception rejects the statement with SQLSTATE `P0001`.
+
+```sql
+CREATE TABLE payment (id INTEGER PRIMARY KEY, amount INTEGER);
+CREATE FUNCTION check_amount() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.amount < 0 THEN
+    RAISE EXCEPTION 'negative amount';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER amount_guard BEFORE INSERT OR UPDATE ON payment
+  FOR EACH ROW EXECUTE FUNCTION check_amount();
+INSERT INTO payment (id, amount) VALUES (1, 50);
+DROP TRIGGER amount_guard ON payment;
+DROP FUNCTION check_amount();
+```
+
+Use a declared row table with up to 128 validators. Drop its triggers before
+changing the table definition. The supported body checks a condition on `NEW`, raises a literal error
+message when true and otherwise returns the row unchanged. A comparison
+with NULL does not raise an exception. Use `IS NULL` to reject a missing
+value. Drop dependent triggers before replacing or dropping their function.
+File-backed definitions live in `trigger_functions.json`. The table catalog
+stores the resolved condition for each binding.
+
+RF3 trigger execution, `OLD`, side effects, row rewrites, separate event
+handlers, statement triggers and `AFTER` triggers are unsupported.
 
 ## UPDATE, DELETE, and MERGE
 
@@ -383,7 +431,7 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   tables / 256 docs / ~64 MiB; default result 100,000 rows / 64 MiB.
 - **Unsupported:** `REPLACE`, file-path `COPY`, `VACUUM`, `REINDEX`, `CLUSTER`,
   `LOCK`, `COMMENT`, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`,
-  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers, and
+  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers beyond [row validation](#row-validation-triggers), and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
 - [Graph queries](../api/sql.md#graph-queries) support directed distance, reachability and node counts over a bound local or distributed graph.

@@ -2024,6 +2024,9 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, def.Table)
 	}
+	if len(tbl.meta.Triggers) > 0 {
+		return nil, errTriggerDependency
+	}
 	alt := s.tree.AlterTable
 	if c.memory != nil && alt != nil && (alt.ForeignKey != nil || alt.Column.ForeignKey != nil || alt.Column.References != "") {
 		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "adding a foreign key with ALTER TABLE requires a file catalog")

@@ -94,7 +94,7 @@ func keyNames(paths []string) (string, error) {
 func ident(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
 func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t vibedb.TableInfo) (err error) {
-	if t.PrimaryKey == "" || len(t.PrimaryKeys) > 1 || len(t.Columns) == 0 || t.MaterializedView != nil || len(t.Checks) > 0 || t.Columnar {
+	if t.PrimaryKey == "" || len(t.PrimaryKeys) > 1 || len(t.Columns) == 0 || t.MaterializedView != nil || len(t.Checks)+len(t.Triggers) > 0 || t.Columnar {
 		return errors.New("unsupported portable schema")
 	}
 	var columns, names, defs []string
