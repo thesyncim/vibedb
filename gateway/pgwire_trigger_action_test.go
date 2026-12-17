@@ -118,7 +118,7 @@ func BenchmarkGatewayTriggerAuditRollback(b *testing.B) {
 				if strings.HasPrefix(test, "trigger") {
 					err = session.afterTriggerRow(ctx, snap, c, doc, sqlast.TriggerInsert)
 				} else {
-					_, _, err = session.execInsert(ctx, snap, stmt, sql, args)
+					_, _, err = session.execTriggeredDML(ctx, snap, stmt, sql, args)
 				}
 				if err != nil {
 					b.Fatal(err)

@@ -14,14 +14,17 @@ import (
 // BindRowTrigger produces the same immutable binding on a local database
 // and at the gateway. Zero Events preserves legacy dual-event validators.
 func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, keys []string, generated bool) (TriggerInfo, error) {
-	t := TriggerInfo{Name: strings.Clone(s.Name), Function: strings.Clone(s.Function), Predicate: fn.Predicate, Message: fn.Message, Body: fn.Body, After: s.After, Events: uint8(s.Events)}
+	t := TriggerInfo{Name: strings.Clone(s.Name), Function: strings.Clone(s.Function), Predicate: fn.Predicate, Message: fn.Message, Body: fn.Body, After: s.After, Statement: s.Statement, Events: uint8(s.Events)}
 	if s.Events == ast.TriggerInsert|ast.TriggerUpdate {
 		t.Events = 0
 	}
-	if !s.After && (fn.ReturnOld && s.Events != ast.TriggerDelete || !fn.ReturnOld && s.Events&ast.TriggerDelete != 0) {
+	if s.Statement && !validStatementProgram(fn) {
+		return TriggerInfo{}, &wasmFuncError{"0A000", "statement triggers require RETURN NULL and cannot reference OLD or NEW"}
+	}
+	if !s.Statement && !s.After && (fn.ReturnOld && s.Events != ast.TriggerDelete || !fn.ReturnOld && s.Events&ast.TriggerDelete != 0) {
 		return TriggerInfo{}, &wasmFuncError{"0A000", "BEFORE DELETE requires RETURN OLD and a separate binding"}
 	}
-	if !s.After && fn.ReturnNull {
+	if !s.Statement && !s.After && fn.ReturnNull {
 		return TriggerInfo{}, &wasmFuncError{"0A000", "RETURN NULL requires AFTER"}
 	}
 	for _, step := range fn.Steps {
@@ -34,7 +37,7 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 			}
 		}
 	}
-	if fn.InsertTable != "" && (!s.After || fn.InsertTable == s.Table) {
+	if fn.InsertTable != "" && (!s.Statement && !s.After || fn.InsertTable == s.Table) {
 		return TriggerInfo{}, &wasmFuncError{"0A000", "trigger INSERT requires AFTER and a different target table"}
 	}
 	if fn.RewriteColumn != "" {
@@ -45,15 +48,23 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 			return TriggerInfo{}, &wasmFuncError{"0A000", "trigger cannot rewrite primary key"}
 		}
 	}
+	if t.Body != "" && fn.InsertTable != "" && fn.VM == nil {
+		context := sqlfunc.TriggerContext{Name: s.Name, Table: s.Table, Statement: s.Statement, After: s.After}
+		var err error
+		t.Body, err = context.Bind(t.Body)
+		if err != nil {
+			return TriggerInfo{}, err
+		}
+	}
 	var check compiledCheckConstraint
 	compileRowTrigger(&check, t)
 	return t, check.runner.compileErr
 }
 
-func (t TriggerInfo) special() bool { return t.After || t.Events != 0 || t.Body != "" }
+func (t TriggerInfo) special() bool { return t.Statement || t.After || t.Events != 0 || t.Body != "" }
 
 // An optional fifth catalog field encodes the event mask in bits 0–1,
-// AFTER in bit 2 and DELETE in bit 3. The action follows the hex digit.
+// AFTER in bit 2, DELETE in bit 3 and statement scope in bit 4.
 // Legacy four-field entries keep their original wire bytes and digest.
 func (t TriggerInfo) options() string {
 	if !t.special() {
@@ -63,17 +74,24 @@ func (t TriggerInfo) options() string {
 	if t.After {
 		flags |= 4
 	}
-	return "0123456789abcdef"[flags:flags+1] + t.Body
+	if t.Statement {
+		flags |= 16
+	}
+	return triggerOptionDigits[flags:flags+1] + t.Body
 }
+
+const triggerOptionDigits = "0123456789abcdefghijklmnopqrstuv"
+
 func (t *TriggerInfo) readOptions(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	bit := strings.IndexByte("0123456789abcdef", s[0])
-	if bit < 0 || bit == 3 || bit == 7 {
+	bit := strings.IndexByte(triggerOptionDigits, s[0])
+	if bit < 0 || bit&15 == 3 || bit&15 == 7 {
 		return false
 	}
 	flags := uint8(bit)
+	t.Statement = flags&16 != 0
 	t.Events, t.After, t.Body = flags&3|(flags&8)>>1, flags&4 != 0, s[1:]
 	return t.special()
 }
@@ -81,6 +99,7 @@ func (t *TriggerInfo) readOptions(s string) bool {
 // Each runner is borrowed by exactly one invocation. Keep buffers out of
 // the common CHECK and DEFAULT runners and release references after emit.
 type triggerScratch struct {
+	vm      *triggerVMFrame
 	images  []byte
 	encoded [64]byte
 	integer [32]byte
@@ -97,9 +116,11 @@ type triggerSlot struct {
 }
 
 type triggerProgram struct {
-	block  *compiledTriggerBlock
-	fn     *sqlfunc.Trigger
-	insert *ast.Statement
+	variants *[3]*compiledCheckConstraint
+	inserts  []*ast.Statement
+	block    *compiledTriggerBlock
+	fn       *sqlfunc.Trigger
+	insert   *ast.Statement
 }
 
 func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
@@ -114,6 +135,46 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 	}
 	a := &triggerProgram{fn: fn}
 	check.action = a
+	if fn.InsertTable != "" && fn.VM == nil {
+		// Specialize only programs that use TG_OP. A normal trigger keeps a
+		// single compiled plan, regardless of the number of registered events.
+		for i, name := range [...]string{"INSERT", "UPDATE", "DELETE"} {
+			if !t.matchesEvent(ast.TriggerEvent(1 << i)) {
+				continue
+			}
+			body, e := (sqlfunc.TriggerContext{Operation: name}).Bind(t.Body)
+			if e != nil {
+				check.runner.compileErr = e
+				return
+			}
+			if body == t.Body {
+				break
+			}
+			if a.variants == nil {
+				a.variants = new([3]*compiledCheckConstraint)
+			}
+			v := new(compiledCheckConstraint)
+			variant := t
+			variant.Body = body
+			compileRowTrigger(v, variant)
+			if v.runner.compileErr != nil {
+				check.runner.compileErr = v.runner.compileErr
+				return
+			}
+			a.variants[i] = v
+		}
+		if a.variants != nil {
+			return
+		}
+	}
+	if fn.VM != nil {
+		if err := a.compileTriggerInserts(); err != nil {
+			check.runner.compileErr = err
+			return
+		}
+		initImageProjection(check, fn)
+		return
+	}
 	if len(fn.Steps) != 0 {
 		a.block, check.runner.compileErr = compileTriggerBlock(fn)
 		return
@@ -136,6 +197,11 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 		check.runner.compileErr = err
 		return
 	}
+	if len(fn.Columns) != 0 {
+		initImageProjection(check, fn)
+	}
+}
+func initImageProjection(check *compiledCheckConstraint, fn *sqlfunc.Trigger) {
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	if len(fn.Columns) == 0 {
@@ -172,7 +238,7 @@ func hasTriggerActions(m *tableMeta) bool {
 func hasAfterTriggers(m *tableMeta) bool {
 	if m != nil {
 		for _, t := range m.Triggers {
-			if t.After {
+			if t.After && !t.Statement {
 				return true
 			}
 		}
@@ -182,7 +248,31 @@ func hasAfterTriggers(m *tableMeta) bool {
 
 type triggerEmitter = func(*ast.Statement, string, []any) error
 
+func triggerForEvent(c *compiledCheckConstraint, event ast.TriggerEvent) *compiledCheckConstraint {
+	if c.action == nil || c.action.variants == nil {
+		return c
+	}
+	switch event {
+	case ast.TriggerInsert:
+		return c.action.variants[0]
+	case ast.TriggerUpdate:
+		return c.action.variants[1]
+	case ast.TriggerDelete:
+		return c.action.variants[2]
+	}
+	return c
+}
+
 func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, old []byte, maxBytes int, emit triggerEmitter) ([]byte, error) {
+	if c == nil {
+		return nil, errTriggerShape
+	}
+	if a := c.action; a != nil && a.insert != nil && len(a.fn.Columns) == 0 {
+		if emit == nil {
+			return nil, errTriggerShape
+		}
+		return doc, emit(a.insert, a.fn.InsertSQL, nil)
+	}
 	if c.action != nil && c.action.block != nil {
 		return c.action.block.run(dst, doc, old, maxBytes, emit)
 	}
@@ -209,6 +299,9 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 		r.trigger = &triggerScratch{}
 	}
 	fn := c.action.fn
+	if fn.VM != nil {
+		return runTriggerVM(c.action, r.trigger, cur, dst, doc, maxBytes, emit)
+	}
 	if fn.RewriteColumn != "" {
 		cell := cur.Cell(0)
 
@@ -269,11 +362,11 @@ func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEve
 
 	cc := m.compiledConstraintsFor()
 	for i, t := range m.Triggers {
-		if t.After != after || t.Events == 0 && event == ast.TriggerDelete || t.Events != 0 && t.Events&uint8(event) == 0 {
+		if t.Statement || t.After != after || !t.matchesEvent(event) {
 			continue
 		}
 		var err error
-		doc, err = runRowTrigger(dst, &cc.checks[i], t, doc, old, maxBytes, emit)
+		doc, err = runRowTrigger(dst, triggerForEvent(&cc.checks[i], event), t, doc, old, maxBytes, emit)
 		if err != nil {
 			return nil, err
 		}

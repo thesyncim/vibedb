@@ -1,0 +1,157 @@
+package driver
+
+import (
+	"bytes"
+	"context"
+
+	ast "github.com/thesyncim/vibedb/sql"
+)
+
+// Trace potential cascading writes at catalog publication. Only schemas
+// with triggered FK children need a directory. Mark each ancestor once,
+// including cycles, so ordinary DML never walks the schema.
+func (e *catalogLayoutEpoch) addCascadeParents(tables map[string]*table, child *table) {
+	for _, fk := range child.meta.ForeignKeys {
+		if e.fkTriggerTargets[fk.RefTable] || (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) && (fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
+			continue
+		}
+		if e.fkTriggerTargets == nil {
+			e.fkTriggerTargets = make(map[string]bool)
+		}
+		e.fkTriggerTargets[fk.RefTable] = true
+		if parent := tables[fk.RefTable]; parent != nil {
+			e.addCascadeParents(tables, parent)
+		}
+	}
+}
+
+func (d *database) fkTriggerTargetLocked(parent string) bool {
+	e := d.layoutEpoch.Load()
+	return e != nil && e.fkTriggerTargets[parent]
+}
+
+type cascadeEvent struct {
+	meta  *tableMeta
+	event ast.TriggerEvent
+}
+type cascadeRow struct {
+	cascadeEvent
+	old, doc []byte
+}
+type cascadeActions struct {
+	statements []cascadeEvent
+	rows       []cascadeRow
+}
+
+// Keep transition images in the owning plan. DELETE may retire the page
+// containing OLD. Patched UPDATE rows and their originals are plan-owned.
+func (p *fkMutationPlan) queueCascade(m *tableMeta, event ast.TriggerEvent, old, doc []byte) error {
+	statement := hasStatementTriggers(m, event)
+	row := false
+	for i := range m.Triggers {
+		tr := &m.Triggers[i]
+		if tr.After && !tr.Statement && tr.matchesEvent(event) {
+			row = true
+			break
+		}
+	}
+	if !statement && !row {
+		return nil
+	}
+	if p.tx == nil && p.memory == nil {
+		return errTriggerShape
+	}
+	if p.actions == nil {
+		p.actions = new(cascadeActions)
+	}
+	e := cascadeEvent{m, event}
+	if statement {
+		seen := false
+		for _, prior := range p.actions.statements {
+			if prior == e {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			p.actions.statements = append(p.actions.statements, e)
+		}
+	}
+	if row {
+		if event == ast.TriggerDelete {
+			old = bytes.Clone(old)
+		}
+		p.actions.rows = append(p.actions.rows, cascadeRow{e, old, doc})
+	}
+	return nil
+}
+
+func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
+	if after {
+		for _, r := range a.rows {
+			if err := s.fireLocalTrigger(ctx, r.meta, r.doc, r.old, r.event); err != nil {
+				return err
+			}
+		}
+	}
+	for _, e := range a.statements {
+		if err := s.fireLocalStatementTrigger(ctx, e.meta, e.event, after); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The planner holds the catalog read lock. Drop it around nested SQL, whose
+// normal statement admission may need a write lock. Restore it for the caller.
+func (p *fkMutationPlan) applyTriggeredTx(ctx context.Context) (err error) {
+	t := p.tx
+	if err = t.savepoint(triggerMark); err != nil {
+		return err
+	}
+	p.db.mu.RUnlock()
+	defer p.db.mu.RLock()
+	defer func() { err = finishTriggerMark(t, err) }()
+	t.staged = nil
+	s := p.triggerOwner
+	if s == nil {
+		s = &stmt{conn: t.conn}
+		defer s.Close()
+	}
+	if err = p.actions.fire(ctx, s, false); err != nil {
+		return err
+	}
+	p.db.mu.RLock()
+	err = p.applyToTx(ctx)
+	p.db.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	return p.actions.fire(ctx, s, true)
+}
+
+func (p *fkMutationPlan) applyTriggeredMemory(ctx context.Context) (err error) {
+	c := p.memoryConn
+	var mark memoryTriggerMark
+	if c.temps.inTx {
+		if err = c.temps.savepoint(triggerMark); err != nil {
+			return err
+		}
+	} else {
+		c.temps.beginTx(false)
+		mark.tx = &memoryTx{catalog: c.temps}
+	}
+	defer func() { err = c.finishMemoryTrigger(mark, err) }()
+	s := p.triggerOwner
+	if s == nil {
+		s = &stmt{conn: c}
+		defer s.Close()
+	}
+	if err = p.actions.fire(ctx, s, false); err != nil {
+		return err
+	}
+	if err = p.applyMemoryRows(ctx); err != nil {
+		return err
+	}
+	return p.actions.fire(ctx, s, true)
+}

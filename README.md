@@ -137,7 +137,9 @@ CALL seed_scores(2, 4);
 In memory, on disk and through RF3's PostgreSQL gateway, a failed insert
 rolls back the call. A [row trigger](docs/reference/sql.md#row-validation-triggers)
 can compare `OLD` and `NEW`, rewrite fields before storage or archive
-a deleted row. Audit inserts can fire further triggers. All writes from
+a deleted row. Foreign-key cascades fire child triggers. Use
+`FOR EACH STATEMENT` for one action even when a write matches no rows.
+Audit inserts can fire further triggers. All writes from
 the statement commit or roll back together across RF3 groups.
 
 ## Add and change graph edges

@@ -46,7 +46,6 @@ func TestTriggerUnsupportedForms(t *testing.T) {
 		"CREATE TRIGGER t INSTEAD OF UPDATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE TRUNCATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE OF id ON items FOR EACH ROW EXECUTE FUNCTION f()",
-		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR EACH STATEMENT EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR ROW WHEN (true) EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR ROW EXECUTE FUNCTION private.f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR ROW EXECUTE FUNCTION f('arg')",
@@ -98,6 +97,19 @@ func TestTriggerTimingEvents(t *testing.T) {
 		}
 		if tr := stmt.CreateTrigger; tr.After != tc.after || tr.Events != tc.events {
 			t.Fatalf("%s: %+v", tc.clause, tr)
+		}
+	}
+}
+
+func TestTriggerStatementScope(t *testing.T) {
+	var parser Parser
+	var stmt Statement
+	for _, scope := range []string{"", "FOR EACH STATEMENT", "FOR STATEMENT", "FOR ROW", "FOR EACH ROW", ""} {
+		if err := parser.ParseStatement(&stmt, "CREATE TRIGGER t AFTER INSERT ON items "+scope+" EXECUTE FUNCTION effect()"); err != nil {
+			t.Fatal(scope, err)
+		}
+		if stmt.CreateTrigger.Statement != (scope != "FOR ROW" && scope != "FOR EACH ROW") {
+			t.Fatal(scope, stmt.CreateTrigger)
 		}
 	}
 }

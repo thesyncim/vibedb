@@ -137,7 +137,12 @@ func (p *triggerParser) insert(tr *Trigger) {
 				return
 			}
 		}
-		p.value(true)
+		if _, ok := (TriggerContext{}).value(p.tok); ok {
+			p.sql.WriteString(p.tok.raw)
+			p.advance()
+		} else {
+			p.value(true)
+		}
 	}
 	p.punct(tokRParen, ")")
 	p.semi()

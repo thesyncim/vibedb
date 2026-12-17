@@ -987,12 +987,19 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		}
 		switch ref.fk.OnDelete {
 		case sqlast.ReferentialCascade:
-			if snap.declaredTableConstraints(ref.childTable).HasDeleteTriggers() {
-				return errTriggerNeedsInteractive
+			childConstraints := snap.declaredTableConstraints(ref.childTable)
+			if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerDelete, false); err != nil {
+				return err
 			}
+			actions := childConstraints.HasDeleteTriggers()
 			var gidxWS GlobalIndexWorkspace
 			childDeletedDocs := make([][]byte, 0, len(matched))
 			for _, row := range matched {
+				if actions {
+					if _, err := childConstraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, childMaxDoc); err != nil {
+						return err
+					}
+				}
 				if len(childGlobalIndexes) > 0 {
 					if err := s.stageGlobalIndexDelete(ctx, ref.childTable, childGlobalIndexes, row.doc, &gidxWS); err != nil {
 						return err
@@ -1004,6 +1011,16 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				childDeletedDocs = append(childDeletedDocs, row.doc)
 			}
 			if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, ref.childTable, childDeletedDocs, depth+1); err != nil {
+				return err
+			}
+			if actions {
+				for _, doc := range childDeletedDocs {
+					if err := s.afterTriggerImages(ctx, snap, childConstraints, nil, doc, sqlast.TriggerDelete); err != nil {
+						return err
+					}
+				}
+			}
+			if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerDelete, true); err != nil {
 				return err
 			}
 		case sqlast.ReferentialSetNull:
@@ -1019,57 +1036,18 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				}
 			}
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
-			if childConstraints.HasRowActions() {
-				return errTriggerNeedsInteractive
+			if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerUpdate, false); err != nil {
+				return err
 			}
-			childUpdates := make([]parentUpdateDocs, 0, len(matched))
 			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			for _, row := range matched {
 				patched, err := sqldriver.ApplyColumnAssignments(row.doc, nullAssign, nil, childMaxDoc)
 				if err != nil {
 					return err
 				}
-				if childConstraints.HasGenerated() {
-					patched, err = childConstraints.ApplyGenerated(patched, childMaxDoc)
-					if err != nil {
-						return err
-					}
-				}
-				patched, err = vibejson.AppendCanonicalize(nil, patched)
-				if err != nil {
-					return err
-				}
-				_, _, newPK, pkErr := extractDistributedPrimaryTuple(patched, childPKPtrs)
-				if pkErr != nil {
-					return pkErr
-				}
-				if newPK != row.pk {
-					return sqldriver.ErrUpdatePrimaryKey
-				}
-				if childConstraints.HasSchema() {
-					if err := childConstraints.ValidateSchema(patched, childMaxDoc); err != nil {
-						return err
-					}
-				}
-				if childConstraints.HasChecks() {
-					if err := childConstraints.ValidateCheck(patched); err != nil {
-						return err
-					}
-				}
 				stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: row, newDoc: patched})
-				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: row.doc, newDoc: patched})
 			}
-			if len(childGlobalIndexes) > 0 {
-				if err := s.stageGlobalIndexUpdates(ctx, ref.childTable, childGlobalIndexes, stagedUpdates); err != nil {
-					return err
-				}
-			}
-			for _, u := range stagedUpdates {
-				if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
-					return wrapDistributedTxError(err)
-				}
-			}
-			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, ref.childTable, childUpdates, depth+1); err != nil {
+			if err := s.finishCascadedUpdates(ctx, snap, ref.childTable, childConstraints, childPKPtrs, childMaxDoc, childGlobalIndexes, stagedUpdates, depth); err != nil {
 				return err
 			}
 		default:
@@ -1197,12 +1175,10 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		switch ref.fk.OnUpdate {
 		case sqlast.ReferentialCascade:
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
-			if childConstraints.HasRowActions() {
-				return errTriggerNeedsInteractive
+			if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerUpdate, false); err != nil {
+				return err
 			}
-			childUpdates := make([]parentUpdateDocs, 0, len(matched))
 			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
-			var childNewDocs [][]byte
 			for _, m := range matched {
 				assign := make([]sqlast.UpdateAssignment, len(ref.fk.Columns))
 				for j, col := range ref.fk.Columns {
@@ -1227,55 +1203,9 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 				if err != nil {
 					return err
 				}
-				if childConstraints.HasGenerated() {
-					patched, err = childConstraints.ApplyGenerated(patched, childMaxDoc)
-					if err != nil {
-						return err
-					}
-				}
-				patched, err = vibejson.AppendCanonicalize(nil, patched)
-				if err != nil {
-					return err
-				}
-				_, _, newPK, pkErr := extractDistributedPrimaryTuple(patched, childPKPtrs)
-				if pkErr != nil {
-					return pkErr
-				}
-				if newPK != m.row.pk {
-					return sqldriver.ErrUpdatePrimaryKey
-				}
-				if childConstraints.HasSchema() {
-					if err := childConstraints.ValidateSchema(patched, childMaxDoc); err != nil {
-						return err
-					}
-				}
-				if childConstraints.HasChecks() {
-					if err := childConstraints.ValidateCheck(patched); err != nil {
-						return err
-					}
-				}
 				stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: m.row, newDoc: patched})
-				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: m.row.doc, newDoc: patched})
-				if len(childConstraints.ForeignKeys()) > 1 {
-					childNewDocs = append(childNewDocs, patched)
-				}
 			}
-			if len(childGlobalIndexes) > 0 {
-				if err := s.stageGlobalIndexUpdates(ctx, ref.childTable, childGlobalIndexes, stagedUpdates); err != nil {
-					return err
-				}
-			}
-			for _, u := range stagedUpdates {
-				if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
-					return wrapDistributedTxError(err)
-				}
-			}
-			if len(childNewDocs) > 0 {
-				if err := s.validateClusterForeignKeysInteractive(ctx, snap, ref.childTable, childNewDocs); err != nil {
-					return err
-				}
-			}
-			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, ref.childTable, childUpdates, depth+1); err != nil {
+			if err := s.finishCascadedUpdates(ctx, snap, ref.childTable, childConstraints, childPKPtrs, childMaxDoc, childGlobalIndexes, stagedUpdates, depth); err != nil {
 				return err
 			}
 		case sqlast.ReferentialSetNull:
@@ -1291,57 +1221,18 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 				}
 			}
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
-			if childConstraints.HasRowActions() {
-				return errTriggerNeedsInteractive
+			if err := s.fireStatementTriggers(ctx, snap, childConstraints, sqlast.TriggerUpdate, false); err != nil {
+				return err
 			}
-			childUpdates := make([]parentUpdateDocs, 0, len(matched))
 			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			for _, m := range matched {
 				patched, err := sqldriver.ApplyColumnAssignments(m.row.doc, nullAssign, nil, childMaxDoc)
 				if err != nil {
 					return err
 				}
-				if childConstraints.HasGenerated() {
-					patched, err = childConstraints.ApplyGenerated(patched, childMaxDoc)
-					if err != nil {
-						return err
-					}
-				}
-				patched, err = vibejson.AppendCanonicalize(nil, patched)
-				if err != nil {
-					return err
-				}
-				_, _, newPK, pkErr := extractDistributedPrimaryTuple(patched, childPKPtrs)
-				if pkErr != nil {
-					return pkErr
-				}
-				if newPK != m.row.pk {
-					return sqldriver.ErrUpdatePrimaryKey
-				}
-				if childConstraints.HasSchema() {
-					if err := childConstraints.ValidateSchema(patched, childMaxDoc); err != nil {
-						return err
-					}
-				}
-				if childConstraints.HasChecks() {
-					if err := childConstraints.ValidateCheck(patched); err != nil {
-						return err
-					}
-				}
 				stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: m.row, newDoc: patched})
-				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: m.row.doc, newDoc: patched})
 			}
-			if len(childGlobalIndexes) > 0 {
-				if err := s.stageGlobalIndexUpdates(ctx, ref.childTable, childGlobalIndexes, stagedUpdates); err != nil {
-					return err
-				}
-			}
-			for _, u := range stagedUpdates {
-				if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
-					return wrapDistributedTxError(err)
-				}
-			}
-			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, ref.childTable, childUpdates, depth+1); err != nil {
+			if err := s.finishCascadedUpdates(ctx, snap, ref.childTable, childConstraints, childPKPtrs, childMaxDoc, childGlobalIndexes, stagedUpdates, depth); err != nil {
 				return err
 			}
 		default:
@@ -1659,4 +1550,91 @@ func isCatalogTableNotFound(err error) bool {
 		return false
 	}
 	return strings.Contains(err.Error(), "no placement") || strings.Contains(err.Error(), "table not found")
+}
+
+// Cascade and SET NULL are updates of the child table. Recheck all foreign
+// keys after a trigger rewrite, even when the sole key is the cascaded one.
+func (s *DistributedTxSession) finishCascadedUpdates(ctx context.Context, snap *Snapshot, table string, c *sqldriver.ClusterTableConstraints, pk []string, maxBytes int, indexes []GlobalIndexProgram, rows []stagedRowUpdate, depth int) error {
+	actions := c.HasRowActions()
+	checkFK := actions || len(c.ForeignKeys()) > 1
+	var docs [][]byte
+	if checkFK {
+		docs = make([][]byte, len(rows))
+	}
+	var updates []parentUpdateDocs
+	if len(snap.referencingForeignKeys(table)) > 0 {
+		updates = make([]parentUpdateDocs, len(rows))
+	}
+	for i, u := range rows {
+		doc := u.newDoc
+		var err error
+		if c.HasGenerated() {
+			doc, err = c.ApplyGenerated(doc, maxBytes)
+			if err != nil {
+				return err
+			}
+		}
+		doc, err = vibejson.AppendCanonicalize(nil, doc)
+		if err != nil {
+			return err
+		}
+		if actions {
+			doc, err = c.BeforeImages(doc, u.row.doc, sqlast.TriggerUpdate, maxBytes)
+			if err != nil {
+				return err
+			}
+		}
+		_, _, newPK, err := extractDistributedPrimaryTuple(doc, pk)
+		if err != nil {
+			return err
+		}
+		if newPK != u.row.pk {
+			return sqldriver.ErrUpdatePrimaryKey
+		}
+		if c.HasSchema() {
+			if err := c.ValidateSchema(doc, maxBytes); err != nil {
+				return err
+			}
+		}
+		if c.HasChecks() {
+			if err := c.ValidateCheck(doc); err != nil {
+				return err
+			}
+		}
+		rows[i].newDoc = doc
+		if checkFK {
+			docs[i] = doc
+		}
+		if updates != nil {
+			updates[i] = parentUpdateDocs{oldDoc: u.row.doc, newDoc: doc}
+		}
+	}
+	if len(indexes) > 0 {
+		if err := s.stageGlobalIndexUpdates(ctx, table, indexes, rows); err != nil {
+			return err
+		}
+	}
+	for _, u := range rows {
+		if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
+			return wrapDistributedTxError(err)
+		}
+	}
+	if checkFK {
+		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, docs); err != nil {
+			return err
+		}
+	}
+	if updates != nil {
+		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, updates, depth+1); err != nil {
+			return err
+		}
+	}
+	if actions {
+		for _, u := range rows {
+			if err := s.afterTriggerImages(ctx, snap, c, u.newDoc, u.row.doc, sqlast.TriggerUpdate); err != nil {
+				return err
+			}
+		}
+	}
+	return s.fireStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true)
 }

@@ -49,7 +49,7 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if statement.Kind == vibesql.KindCreateTrigger {
 			t := statement.CreateTrigger
 			if t == nil || t.Events == 0 || t.Events&^(vibesql.TriggerInsert|vibesql.TriggerUpdate|vibesql.TriggerDelete) != 0 {
-				return refuse(0, "row triggers require INSERT, UPDATE or DELETE")
+				return refuse(0, "triggers require INSERT, UPDATE or DELETE")
 			}
 		}
 	case vibesql.KindCreateFunction:

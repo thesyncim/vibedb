@@ -830,7 +830,7 @@ func (t *tx) commitTxExtendedStagedTail(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
+	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, nil); err != nil {
 		return nil, err
 	} else if !handled {
 		t.applyResolvedMutations(state, staged)

@@ -9,11 +9,11 @@ const (
 	TriggerDelete
 )
 
-// CreateTriggerStmt describes a BEFORE or AFTER row trigger.
+// CreateTriggerStmt describes a BEFORE or AFTER row or statement trigger.
 type CreateTriggerStmt struct {
-	Name, Table, Function string
-	Events                TriggerEvent
-	Replace, After        bool
+	Name, Table, Function     string
+	Events                    TriggerEvent
+	Replace, After, Statement bool
 }
 
 // DropTriggerStmt removes one trigger from its owning table.
@@ -67,17 +67,22 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 	if err != nil {
 		return err
 	}
-	if !tokenTextEqual(p.tok, "FOR") {
-		return p.featureNotSupportedHere("a trigger must specify FOR EACH ROW")
-	}
-	p.advance()
-	if tokenTextEqual(p.tok, "EACH") {
+	// PostgreSQL defaults to FOR EACH STATEMENT when FOR is omitted.
+	statement := true
+	if tokenTextEqual(p.tok, "FOR") {
+		p.advance()
+		if tokenTextEqual(p.tok, "EACH") {
+			p.advance()
+		}
+		switch {
+		case tokenTextEqual(p.tok, "ROW"):
+			statement = false
+		case tokenTextEqual(p.tok, "STATEMENT"):
+		default:
+			return p.errHere("expected ROW or STATEMENT")
+		}
 		p.advance()
 	}
-	if !tokenTextEqual(p.tok, "ROW") {
-		return p.featureNotSupportedHere("statement triggers are unsupported")
-	}
-	p.advance()
 	if tokenTextEqual(p.tok, "WHEN") {
 		return p.featureNotSupportedHere("trigger WHEN conditions are unsupported")
 	}
@@ -110,7 +115,7 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 		return p.featureNotSupportedHere("trigger arguments are unsupported")
 	}
 	p.advance()
-	p.createTrigger = CreateTriggerStmt{Name: name, Table: table, Function: function, Events: events, After: after, Replace: replace}
+	p.createTrigger = CreateTriggerStmt{Name: name, Table: table, Function: function, Events: events, After: after, Statement: statement, Replace: replace}
 	dst.Kind, dst.CreateTrigger = KindCreateTrigger, &p.createTrigger
 	return p.expectEnd()
 }

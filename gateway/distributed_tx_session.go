@@ -651,12 +651,8 @@ func (s *DistributedTxSession) execParsedWithReturning(
 		execErr       error
 	)
 	switch parsed.Kind {
-	case sqlast.KindInsert:
-		res, returningDocs, execErr = s.execInsert(ctx, snap, parsed, text, args)
-	case sqlast.KindUpdate:
-		res, returningDocs, execErr = s.execUpdate(ctx, snap, parsed, text, args)
-	case sqlast.KindDelete:
-		res, returningDocs, execErr = s.execDelete(ctx, snap, parsed, text, args)
+	case sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete:
+		res, returningDocs, execErr = s.execTriggeredDML(ctx, snap, parsed, text, args)
 	case sqlast.KindMerge:
 		res, returningDocs, execErr = s.execMergeSQL(ctx, snap, parsed, text, args)
 	default:
@@ -814,12 +810,77 @@ func distributedRowHasRawJSON(row *sqlast.InsertRow, args []any) bool {
 	return false
 }
 
-func (s *DistributedTxSession) execInsert(
+// A statement can affect zero rows. Run these hooks outside the row loops
+// and below the outer savepoint so a failed nested write rolls back its caller.
+// ON CONFLICT DO UPDATE runs both statement events even without a conflict.
+func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement, text string, args []any) (driver.Result, [][]byte, error) {
+	var event sqlast.TriggerEvent
+	switch parsed.Kind {
+	case sqlast.KindInsert:
+		event = sqlast.TriggerInsert
+	case sqlast.KindUpdate:
+		event = sqlast.TriggerUpdate
+	case sqlast.KindDelete:
+		event = sqlast.TriggerDelete
+	default:
+		return driver.Result{}, nil, ErrPlanParameters
+	}
+	c := snap.declaredTableConstraints(parsed.Table())
+	primary := c.HasStatementTriggers(event)
+	conflict := parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil && c.HasStatementTriggers(sqlast.TriggerUpdate)
+	if primary {
+		if err := s.runStatementTriggers(ctx, snap, c, event, false); err != nil {
+			return driver.Result{}, nil, err
+		}
+	}
+	if conflict {
+		if err := s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, false); err != nil {
+			return driver.Result{}, nil, err
+		}
+	}
+	var res driver.Result
+	var docs [][]byte
+	var err error
+	switch event {
+	case sqlast.TriggerInsert:
+		res, docs, err = s.execInsertRows(ctx, snap, parsed, text, args, c)
+	case sqlast.TriggerUpdate:
+		res, docs, err = s.execUpdateRows(ctx, snap, parsed, text, args, c)
+	case sqlast.TriggerDelete:
+		res, docs, err = s.execDeleteRows(ctx, snap, parsed, text, args, c)
+	}
+	if err == nil && conflict {
+		err = s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true)
+	}
+	if err == nil && primary {
+		err = s.runStatementTriggers(ctx, snap, c, event, true)
+	}
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	return res, docs, nil
+}
+
+func (s *DistributedTxSession) fireStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool) error {
+	if !c.HasStatementTriggers(event) {
+		return nil
+	}
+	return s.runStatementTriggers(ctx, snap, c, event, after)
+}
+
+func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool) error {
+	e := s.borrowTriggerEmitter(ctx, snap)
+	defer e.release()
+	return c.FireStatementTriggers(event, after, e.emit)
+}
+
+func (s *DistributedTxSession) execInsertRows(
 	ctx context.Context,
 	snap *Snapshot,
 	parsed *sqlast.Statement,
 	text string,
 	args []any,
+	constraints *driver.ClusterTableConstraints,
 ) (driver.Result, [][]byte, error) {
 	insert := parsed.Insert
 	if insert == nil {
@@ -827,7 +888,6 @@ func (s *DistributedTxSession) execInsert(
 	}
 	table := parsed.Table()
 	pkPointers, maxDocBytes := distributedInsertMeta(snap, table)
-	constraints := snap.declaredTableConstraints(table)
 
 	globalIndexes, err := compileTableGlobalIndexes(snap, table)
 	if err != nil {
@@ -1366,12 +1426,13 @@ func (s *DistributedTxSession) execInsert(
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
 }
 
-func (s *DistributedTxSession) execUpdate(
+func (s *DistributedTxSession) execUpdateRows(
 	ctx context.Context,
 	snap *Snapshot,
 	parsed *sqlast.Statement,
 	text string,
 	args []any,
+	constraints *driver.ClusterTableConstraints,
 ) (driver.Result, [][]byte, error) {
 	update := parsed.Update
 	if update == nil {
@@ -1379,7 +1440,7 @@ func (s *DistributedTxSession) execUpdate(
 	}
 	table := parsed.Table()
 	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
-	constraints := snap.declaredTableConstraints(table)
+
 	if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -1571,12 +1632,13 @@ func (s *DistributedTxSession) execUpdate(
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
 }
 
-func (s *DistributedTxSession) execDelete(
+func (s *DistributedTxSession) execDeleteRows(
 	ctx context.Context,
 	snap *Snapshot,
 	parsed *sqlast.Statement,
 	text string,
 	args []any,
+	constraints *driver.ClusterTableConstraints,
 ) (driver.Result, [][]byte, error) {
 	del := parsed.Delete
 	if del == nil {
@@ -1584,7 +1646,7 @@ func (s *DistributedTxSession) execDelete(
 	}
 	table := parsed.Table()
 	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
-	constraints := snap.declaredTableConstraints(table)
+
 	globalIndexes, err := compileTableGlobalIndexes(snap, table)
 	if err != nil {
 		return driver.Result{}, nil, err
@@ -2394,24 +2456,61 @@ func (s *DistributedTxSession) afterTriggerRow(ctx context.Context, snap *Snapsh
 }
 
 func (s *DistributedTxSession) afterTriggerImages(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, doc, old []byte, event sqlast.TriggerEvent) error {
-	return c.AfterImages(doc, old, event, func(stmt *sqlast.Statement, text string, args []any) error {
-		if s.triggerDepth >= 32 {
-			return sqlStateError{"54001", "trigger nesting depth exceeded"}
-		}
-		if err := ctx.Err(); err != nil {
+	e := s.borrowTriggerEmitter(ctx, snap)
+	defer e.release()
+	return c.AfterImages(doc, old, event, e.emit)
+}
+
+// The procedural VM holds its emitter until the current program returns.
+// Reuse the callback across rows, borrowing a separate frame for recursion.
+type distributedTriggerEmitter struct {
+	session *DistributedTxSession
+	ctx     context.Context
+	snap    *Snapshot
+	emit    func(*sqlast.Statement, string, []any) error
+}
+
+var distributedTriggerEmitters sync.Pool
+
+func newDistributedTriggerEmitter() *distributedTriggerEmitter {
+	e := new(distributedTriggerEmitter)
+	e.emit = func(stmt *sqlast.Statement, text string, args []any) error {
+		return e.session.emitTriggerInsert(e.ctx, e.snap, stmt, text, args)
+	}
+	return e
+}
+
+func (s *DistributedTxSession) borrowTriggerEmitter(ctx context.Context, snap *Snapshot) *distributedTriggerEmitter {
+	e, _ := distributedTriggerEmitters.Get().(*distributedTriggerEmitter)
+	if e == nil {
+		e = newDistributedTriggerEmitter()
+	}
+	e.session, e.ctx, e.snap = s, ctx, snap
+	return e
+}
+
+func (e *distributedTriggerEmitter) release() {
+	e.session, e.ctx, e.snap = nil, nil, nil
+	distributedTriggerEmitters.Put(e)
+}
+
+func (s *DistributedTxSession) emitTriggerInsert(ctx context.Context, snap *Snapshot, stmt *sqlast.Statement, text string, args []any) error {
+	if s.triggerDepth >= 32 {
+		return sqlStateError{"54001", "trigger nesting depth exceeded"}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if stmt == nil || stmt.Kind != sqlast.KindInsert || stmt.Insert == nil || stmt.Insert.Source != nil || stmt.Insert.HasConflictAction() || stmt.ReturnsRows() {
+		return errTriggerNeedsInteractive
+	}
+	if invoker := s.triggerInvoker; invoker != nil {
+		if err := invoker.CheckTablePrivilege(ctx, stmt.Table(), sqlast.PrivInsert); err != nil {
 			return err
 		}
-		if stmt == nil || stmt.Kind != sqlast.KindInsert || stmt.Insert == nil || stmt.Insert.Source != nil || stmt.Insert.HasConflictAction() || stmt.ReturnsRows() {
-			return errTriggerNeedsInteractive
-		}
-		if invoker := s.triggerInvoker; invoker != nil {
-			if err := invoker.CheckTablePrivilege(ctx, stmt.Table(), sqlast.PrivInsert); err != nil {
-				return err
-			}
-		}
-		s.triggerDepth++
-		_, _, err := s.execInsert(ctx, snap, stmt, text, args)
-		s.triggerDepth--
-		return err
-	})
+	}
+	s.triggerDepth++
+	_, _, err := s.execTriggeredDML(ctx, snap, stmt, text, args)
+	s.triggerDepth--
+	return err
 }

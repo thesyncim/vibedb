@@ -39,12 +39,13 @@ type TableInfo struct {
 	Columnar         bool
 }
 
-// TriggerInfo identifies a row trigger and its function.
+// TriggerInfo identifies a row or statement trigger and its function.
 type TriggerInfo struct {
 	Name, Function, Predicate, Message string
 	Body                               string `json:",omitempty"`
 	Events                             uint8  `json:",omitempty"`
 	After                              bool   `json:",omitempty"`
+	Statement                          bool   `json:",omitempty"`
 }
 
 // ForeignKeyInfo describes one declared FOREIGN KEY constraint.
