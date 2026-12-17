@@ -92,10 +92,9 @@ func TestTriggerTransitionJoinGuard(t *testing.T) {
 	for _, projection := range []string{
 		"id FROM gone JOIN added ON gone.id=added.id",
 		"gone.id FROM gone JOIN added ON gone.id=gone.id",
-
-		"gone.id FROM gone JOIN added ON gone.id=added.id WHERE gone.id=1",
-		"gone.id FROM gone JOIN added USING(id,n)",
-		"gone.id FROM gone LEFT JOIN added USING(id)",
+		"gone.id FROM gone JOIN added ON gone.id=added.id WHERE wrong.id=1",
+		"gone.id FROM gone JOIN added USING(id,)",
+		"gone.id FROM gone LEFT JOIN added ON gone.id=unknown.id",
 	} {
 		if _, err := sqlfunc.CompileTrigger("BEGIN INSERT INTO delta(id) SELECT " + projection + "; RETURN NULL; END;"); err == nil {
 			t.Fatal(projection)

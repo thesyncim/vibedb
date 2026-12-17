@@ -142,30 +142,7 @@ func (c *compiler) emitExecute(s *executeStmt) error {
 		if err := c.addMutation("", append([]int{int(cmdSlot) + 1}, slots...)); err != nil {
 			return err
 		}
-		index := c.mutations
-		c.emit(opMutation, index, 0)
-		c.mutations++
-		if len(s.targets) > 0 {
-			// Stage result fields separately, then assign through the ordinary
-			// PL/pgSQL casts and NOT NULL checks after cardinality validation.
-			if c.fn.into == nil {
-				c.fn.into = make(map[uint32]IntoTargets)
-			}
-			first := c.fn.numLocals
-			for range s.targets {
-				c.allocLocal()
-			}
-			c.fn.into[index] = IntoTargets{First: first, Count: len(s.targets), Strict: s.strict}
-			for i, name := range s.targets {
-				b, ok := c.lookupLocal(name)
-				if !ok || b.isConst {
-					return fmt.Errorf("%w: EXECUTE INTO requires a writable variable, got %q", ErrCompile, name)
-				}
-				c.emit(opLoadLocal, uint32(first+i), 0)
-				c.storeBinding(b)
-			}
-		}
-		return nil
+		return c.emitInto(s.targets, s.strict, false)
 	}
 	lex := lexer{src: s.command}
 	var b strings.Builder
@@ -214,11 +191,40 @@ func (c *compiler) emitExecute(s *executeStmt) error {
 	return nil
 }
 
+// emitInto shares one result-assignment program across static and dynamic SQL.
+func (c *compiler) emitInto(targets []string, strict, single bool) error {
+	index := c.mutations
+	c.emit(opMutation, index, 0)
+	c.mutations++
+	if len(targets) > 0 {
+		// Stage result fields separately, then assign through the ordinary
+		// PL/pgSQL casts and NOT NULL checks after cardinality validation.
+		if c.fn.into == nil {
+			c.fn.into = make(map[uint32]IntoTargets)
+		}
+		first := c.fn.numLocals
+		for range targets {
+			c.allocLocal()
+		}
+		c.fn.into[index] = IntoTargets{First: first, Count: len(targets), Strict: strict, Single: single}
+		for i, name := range targets {
+			b, ok := c.lookupLocal(name)
+			if !ok || b.isConst {
+				return fmt.Errorf("%w: INTO requires a writable variable, got %q", ErrCompile, name)
+			}
+			c.emit(opLoadLocal, uint32(first+i), 0)
+			c.storeBinding(b)
+		}
+	}
+	return nil
+}
+
 // IntoTargets identifies the temporary VM slots populated by an EXECUTE
 // callback. First is zero-based, unlike SQL positional parameters.
 type IntoTargets struct {
 	First, Count int
 	Strict       bool
+	Single       bool // Static DML RETURNING rejects multiple rows even without STRICT.
 }
 
 func (fn *CompiledFunc) IntoTargets(index int) IntoTargets {

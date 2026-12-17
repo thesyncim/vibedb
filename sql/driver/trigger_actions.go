@@ -20,12 +20,18 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 	}
 	if fn.Transition != "" {
 		old := fn.Transition == s.OldTable
-		if join := fn.Join; join != nil {
+		var right string
+		if fn.Join != nil {
+			right = fn.Join.Right
+		} else if fn.Query != nil {
+			right = fn.Query.Right
+		}
+		if right != "" {
 			other := s.OldTable
 			if old {
 				other = s.NewTable
 			}
-			if s.Events != ast.TriggerUpdate || join.Right != other {
+			if s.Events != ast.TriggerUpdate || right != other {
 				return TriggerInfo{}, &wasmFuncError{"0A000", "transition join requires both OLD TABLE and NEW TABLE for UPDATE"}
 			}
 		}
@@ -86,6 +92,10 @@ func (t TriggerInfo) options() string {
 	if !t.special() {
 		return ""
 	}
+	return string(t.optionFlag()) + t.Body
+}
+
+func (t TriggerInfo) optionFlag() byte {
 	flags := t.Events&3 | (t.Events&4)<<1
 	if t.After {
 		flags |= 4
@@ -95,7 +105,7 @@ func (t TriggerInfo) options() string {
 	} else if t.Statement {
 		flags |= 16
 	}
-	return triggerOptionDigits[flags:flags+1] + t.Body
+	return triggerOptionDigits[flags]
 }
 
 const triggerOptionDigits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL"
@@ -135,12 +145,13 @@ type triggerSlot struct {
 }
 
 type triggerProgram struct {
-	pair     *transitionPair
-	variants *[3]*compiledCheckConstraint
-	inserts  []*ast.Statement
-	block    *compiledTriggerBlock
-	fn       *sqlfunc.Trigger
-	insert   *ast.Statement
+	pair       *transitionPair
+	transition *transitionQueryPlan
+	variants   *[3]*compiledCheckConstraint
+	inserts    []*ast.Statement
+	block      *compiledTriggerBlock
+	fn         *sqlfunc.Trigger
+	insert     *ast.Statement
 }
 
 func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
@@ -163,6 +174,14 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 	}
 	a := &triggerProgram{fn: fn, pair: pair}
 	check.action = a
+	if fn.Query != nil {
+		if !validTransitionQuery(fn, t) {
+			check.runner.compileErr = ErrReplicatedShardStoreProfile
+			return
+		}
+		check.runner.compileErr = compileTransitionQuery(check, a)
+		return
+	}
 	if len(fn.Aggregates) != 0 {
 		compileAggregate(check, a)
 		return
@@ -394,7 +413,7 @@ func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEve
 
 	cc := m.compiledConstraintsFor()
 	for i, t := range m.Triggers {
-		if t.Statement && (!t.Transition || aggregateProgram(m, i) != nil) || t.After != after || !t.matchesEvent(event) {
+		if t.Statement && (!t.Transition || aggregateProgram(m, i) != nil || queryTransition(m, i)) || t.After != after || !t.matchesEvent(event) {
 			continue
 		}
 		var err error

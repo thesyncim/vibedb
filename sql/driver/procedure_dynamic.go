@@ -143,13 +143,21 @@ type procedureRows interface {
 
 // Fetch copies only the first row before releasing the borrowed result.
 // STRICT probes one more row without materializing a second set of values.
-func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns int, rows procedureRows) (err error) {
+func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns int, rows procedureRows) error {
+	return fetchProcedureRow(d.into, locals, columns, rows)
+}
+
+// FetchInto consumes a prepared statement's result in the current VM frame.
+func (p *Procedure) FetchInto(index int, locals []sqlfunc.Value, columns int, rows procedureRows) error {
+	return fetchProcedureRow(p.block.IntoTargets(index), locals, columns, rows)
+}
+
+func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns int, rows procedureRows) (err error) {
 	defer func() {
 		if e := rows.Close(); e != nil {
-			err = errors.Join(err, e)
+			err = errors.Join(e, err)
 		}
 	}()
-	target := d.into
 	values := locals[target.First : target.First+target.Count]
 	if !rows.Next() {
 		if target.Strict {
@@ -187,7 +195,7 @@ func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns int, rows pr
 			return &wasmFuncError{"42804", "EXECUTE INTO requires scalar fields"}
 		}
 	}
-	if target.Strict && rows.Next() {
+	if (target.Strict || target.Single) && rows.Next() {
 		return &wasmFuncError{"P0003", "query returned more than one row"}
 	}
 	return nil

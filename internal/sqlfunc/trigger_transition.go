@@ -23,7 +23,7 @@ func (p *triggerParser) transitionRelation() (name, alias string) {
 	if p.tok.isKeyword("AS") {
 		p.advance()
 		alias = p.identifier()
-	} else if p.tok.kind == tokIdent && !p.tok.isKeyword("INNER") && !p.tok.isKeyword("JOIN") && !p.tok.isKeyword("ON") && !p.tok.isKeyword("USING") && !p.tok.isKeyword("GROUP") {
+	} else if p.tok.kind == tokIdent && !p.tok.isKeyword("INNER") && !p.tok.isKeyword("JOIN") && !p.tok.isKeyword("ON") && !p.tok.isKeyword("USING") && !p.tok.isKeyword("GROUP") && !p.tok.isKeyword("LEFT") && !p.tok.isKeyword("RIGHT") && !p.tok.isKeyword("FULL") && !p.tok.isKeyword("CROSS") && !p.tok.isKeyword("WHERE") && !p.tok.isKeyword("HAVING") {
 		alias = p.identifier()
 	}
 	return name, alias
@@ -31,6 +31,10 @@ func (p *triggerParser) transitionRelation() (name, alias string) {
 
 func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 	p.advance()
+	if p.needsTransitionQuery() {
+		p.transitionQuery(tr, n)
+		return
+	}
 	if p.hasTransitionAggregate() {
 		p.transitionAggregate(tr, n)
 		return
@@ -140,6 +144,9 @@ func quoteTransition(b *strings.Builder, col string) {
 // Preserve the join key in the immutable binding and map aliases to
 // canonical names. The driver validates the key again at schema recovery.
 func (t *Trigger) BindTransition(old bool) string {
+	if t.Query != nil {
+		return t.Query.bind(old)
+	}
 	if len(t.Aggregates) > 0 {
 		return t.bindAggregate(old)
 	}

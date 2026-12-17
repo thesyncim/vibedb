@@ -54,6 +54,7 @@ const (
 
 	tokLabelStart // <<
 	tokLabelEnd   // >>
+	tokStaticInto // synthetic target span in a SQL statement
 )
 
 type token struct {
@@ -990,6 +991,8 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		return p.parseExecute()
 	case p.allowDML && (pk.isKeyword("INSERT") || pk.isKeyword("UPDATE") || pk.isKeyword("DELETE")):
 		return p.parseMutation()
+	case pk.isKeyword("GET") && p.isStackedDiagnostics():
+		return p.parseDiagnostics()
 	case pk.isKeyword("RAISE"):
 		return p.parseRaise()
 	case pk.isKeyword("ASSERT"):
@@ -1030,6 +1033,8 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		}
 		return &performStmt{expr: e}, nil
 
+	case p.allowDML && pk.isKeyword("SELECT") && p.tableSelect():
+		return p.parseMutation()
 	case pk.isKeyword("SELECT"):
 		// SELECT expr INTO [STRICT] var;
 		_, _ = p.l.next()
@@ -2268,18 +2273,21 @@ type localBinding struct {
 }
 
 type loopCtx struct {
+	protected     int
 	continueJumps []int
 	exitJumps     []int
 }
 
 type compiler struct {
-	protected   int
-	fn          *CompiledFunc
-	addMutation func(string, []int) error
-	mutations   uint32
-	scopes      []map[string]localBinding
-	loops       []loopCtx
-	numParam    int
+	handler      int
+	handlerDepth int
+	protected    int
+	fn           *CompiledFunc
+	addMutation  func(string, []int) error
+	mutations    uint32
+	scopes       []map[string]localBinding
+	loops        []loopCtx
+	numParam     int
 }
 
 // Compile parses and compiles a FuncSpec into an immutable, concurrency-safe
@@ -2519,6 +2527,8 @@ func (c *compiler) emitStmt(st stmtNode) error {
 
 	case *nullStmt:
 		return nil
+	case *stackedDiagnostics:
+		return c.emitDiagnostics(*s)
 	case *raiseStmt:
 		return c.emitRaise(s)
 
@@ -2581,7 +2591,7 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		return nil
 
 	case *whileStmt:
-		c.loops = append(c.loops, loopCtx{})
+		c.loops = append(c.loops, loopCtx{protected: c.protected})
 		loopStart := len(c.fn.code)
 		if err := c.emitExpr(s.cond); err != nil {
 			return err
@@ -2608,7 +2618,7 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		return nil
 
 	case *loopStmt:
-		c.loops = append(c.loops, loopCtx{})
+		c.loops = append(c.loops, loopCtx{protected: c.protected})
 		loopStart := len(c.fn.code)
 		c.emit(opLoopTick, 0, 0)
 		for _, sub := range s.stmts {
@@ -2665,7 +2675,7 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		c.pushScope()
 		loopVarSlot := c.allocLocal()
 		c.scopes[len(c.scopes)-1][s.varName] = localBinding{slot: loopVarSlot}
-		c.loops = append(c.loops, loopCtx{})
+		c.loops = append(c.loops, loopCtx{protected: c.protected})
 
 		// Initialize loopVar = startSlot (in PostgreSQL, FOR REVERSE 10..1 starts at 10 and counts down to 1).
 		c.emit(opLoadLocal, startSlot, 0)
@@ -2777,28 +2787,29 @@ func (c *compiler) emitStmt(st stmtNode) error {
 			return fmt.Errorf("%w: EXIT/CONTINUE used outside of a loop", ErrCompile)
 		}
 		lc := &c.loops[len(c.loops)-1]
+		skip := -1
 		if s.whenExpr != nil {
 			if err := c.emitExpr(s.whenExpr); err != nil {
 				return err
 			}
-			skip := c.emit(opJumpIfFalseOrNull, 0, 0)
-			j := c.emit(opJump, 0, 0)
-			if s.isContinue {
-				lc.continueJumps = append(lc.continueJumps, j)
-			} else {
-				lc.exitJumps = append(lc.exitJumps, j)
-			}
-			c.patchJump(skip, len(c.fn.code))
+			skip = c.emit(opJumpIfFalseOrNull, 0, 0)
+		}
+		// The jump crosses exactly the protected regions entered after
+		// the loop. Never release a savepoint surrounding the loop.
+		jump := opJump
+		if c.protected != lc.protected {
+			jump = opLeaveBlock
+		}
+		j := c.emit(jump, 0, uint32(lc.protected))
+		if s.isContinue {
+			lc.continueJumps = append(lc.continueJumps, j)
 		} else {
-			j := c.emit(opJump, 0, 0)
-			if s.isContinue {
-				lc.continueJumps = append(lc.continueJumps, j)
-			} else {
-				lc.exitJumps = append(lc.exitJumps, j)
-			}
+			lc.exitJumps = append(lc.exitJumps, j)
+		}
+		if skip >= 0 {
+			c.patchJump(skip, len(c.fn.code))
 		}
 		return nil
-
 	default:
 		return fmt.Errorf("%w: unsupported statement node %T", ErrCompile, st)
 	}

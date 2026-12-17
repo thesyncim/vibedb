@@ -12,6 +12,7 @@ import (
 // entry in Columns. For rewrites Columns starts with the assignment target.
 // Body retains the action source for immutable catalog bindings.
 type Trigger struct {
+	Query                          *TransitionQuery
 	Join                           *TransitionJoin
 	Aggregates                     []TriggerAggregate
 	GroupBy                        []int

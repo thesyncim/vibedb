@@ -18,7 +18,7 @@ func TestTriggerTransitionAggregateShape(t *testing.T) {
 			}
 		}
 	}
-	for _, text := range []string{"COUNT(*),x FROM items", "SUM(*),COUNT(*) FROM items", "COUNT(*),avg(x) FROM items WHERE x>1", "COUNT(*),sum(other.x) FROM items", "sum(x),sum(y) FROM items JOIN extra ON items.x=extra.y", "count(*),count(DISTINCT x) FROM items"} {
+	for _, text := range []string{"COUNT(*),x FROM items", "SUM(*),COUNT(*) FROM items", "COUNT(*),avg(x) FROM items WHERE missing.x>1", "COUNT(*),sum(other.x) FROM items", "sum(x),sum(y) FROM items JOIN extra ON items.x=extra.y", "count(*),count(DISTINCT x) FROM items"} {
 		if _, err := CompileTrigger(prefix + text + suffix); err == nil {
 			t.Fatalf("accepted %s", text)
 		}
@@ -39,7 +39,7 @@ func TestTriggerTransitionGroupedShape(t *testing.T) {
 			t.Fatalf("%s: %v", bound, err)
 		}
 	}
-	for _, text := range []string{"region,count(*) FROM listed GROUP BY other", "region,sum(qty) FROM listed GROUP BY other.region", "COUNT(*),region FROM listed GROUP BY region HAVING COUNT(*) > 1"} {
+	for _, text := range []string{"region,count(*) FROM listed GROUP BY other", "region,sum(qty) FROM listed GROUP BY other.region", "COUNT(*),region FROM listed GROUP BY region HAVING unknown(region) > 1"} {
 		if _, err := CompileTrigger(prefix + text + suffix); err == nil {
 			t.Fatalf("accepted %s", text)
 		}

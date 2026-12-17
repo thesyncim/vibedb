@@ -605,7 +605,7 @@ func (s *postgresSession) insertMatViewRows(
 			if err != nil {
 				return err
 			}
-			if _, _, err := s.execTriggerAwareWrite(ctx, dtx, insSQL.String(), docArgs); err != nil {
+			if _, _, err := s.execTriggerAwareWrite(ctx, dtx, insSQL.String(), docArgs, nil); err != nil {
 				_ = dtx.Rollback(ctx)
 				return err
 			}

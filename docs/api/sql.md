@@ -342,6 +342,39 @@ Close rows promptly and use the supplied `*sql.Tx` inside `driver.WithTx`.
 With `sql.Open("vibedb", ":memory:")`, set `db.SetMaxOpenConns(1)` before
 concurrent use. The standard library allocates row and argument storage.
 
+### Reuse a native statement on a pooled connection
+
+For a hot loop in an existing `database/sql` application, check out an idle
+VibeDB connection and call `driver.WithPrepared` once per batch. This example
+deletes selected keys from a table with an integer primary key.
+
+```go
+func purge(ctx context.Context, db *sql.DB, ids []int64) error {
+    c, err := db.Conn(ctx)
+    if err != nil {
+        return err
+    }
+    defer c.Close()
+    return driver.WithPrepared(ctx, c, "DELETE FROM items WHERE id=?", func(p *driver.Prepared) error {
+        var id int64
+        args := []any{&id}
+        for _, id = range ids {
+            if _, err := p.Exec(ctx, args); err != nil {
+                return err
+            }
+        }
+        return nil
+    })
+}
+```
+
+Preparation and cleanup have a one-time cost per batch. The loop uses the
+native argument and result types. Keep all calls on the supplied statement
+inside the callback. Calling the locked connection from there can deadlock.
+The driver closes the statement and any open cursor on return. Copy borrowed
+values that must survive the callback. Each write commits independently.
+Use `driver.WithTx` for atomic batches.
+
 ## `database/sql` quick start
 
 Run this program in a [Go module with VibeDB installed](../getting-started.md).

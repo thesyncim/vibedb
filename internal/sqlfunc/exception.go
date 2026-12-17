@@ -26,6 +26,7 @@ type exceptionTarget struct {
 }
 
 type exceptionRegion struct {
+	catchDepth             int
 	stateSlot, messageSlot uint32
 	parent                 int
 	targets                []exceptionTarget
@@ -133,17 +134,18 @@ func (c *compiler) emitProtectedBlock(b *blockStmt) error {
 	c.fn.regions = append(c.fn.regions, exceptionRegion{parent: parent})
 	c.protected = i + 1
 	c.emit(opEnterBlock, uint32(i+1), 0)
-	// A jump may not bypass the savepoint release. Inner loops still work.
-	loops := c.loops
-	c.loops = nil
 	for _, st := range b.stmts {
 		if err := c.emitStmt(st); err != nil {
 			return err
 		}
 	}
-	c.loops = loops
 	c.protected = parent
-	exits := []int{c.emit(opLeaveBlock, 0, 0)}
+	exits := []int{c.emit(opLeaveBlock, 0, uint32(parent))}
+	// The handler runs outside this savepoint. Rethrow still refers to
+	// its original error, including from inside a nested protected body.
+	outerHandler := c.handler
+	c.handler = i + 1
+	c.handlerDepth++
 	c.pushScope()
 	defer c.popScope()
 	scope := c.scopes[len(c.scopes)-1]
@@ -160,6 +162,8 @@ func (c *compiler) emitProtectedBlock(b *blockStmt) error {
 		}
 		exits = append(exits, c.emit(opJump, 0, 0))
 	}
+	c.handlerDepth--
+	c.handler = outerHandler
 	for _, pc := range exits {
 		c.patchJump(pc, len(c.fn.code))
 	}
@@ -167,6 +171,10 @@ func (c *compiler) emitProtectedBlock(b *blockStmt) error {
 }
 
 type exceptionFrame struct {
+	// Keep the original error, including SQLSTATE, cause and detail. Lexical
+	// slots let nested handlers complete without hiding the outer error.
+	first  error
+	nested []error
 	active int
 	tx     ExceptionTransaction
 	fatal  bool
@@ -183,14 +191,38 @@ func (x *exceptionFrame) mark(s *EvalScratch, fn *CompiledFunc, in inst) error {
 		x.active = int(in.arg)
 		return nil
 	}
-	if x.tx != nil {
-		if err := x.tx.EndException(s.blockCtx, false); err != nil {
-			x.fatal = true
-			return err
+	for x.active != int(in.aux) {
+		if x.tx != nil {
+			if err := x.tx.EndException(s.blockCtx, false); err != nil {
+				x.fatal = true
+				return err
+			}
 		}
+		x.active = fn.regions[x.active-1].parent
 	}
-	x.active = fn.regions[x.active-1].parent
 	return nil
+}
+
+func (x *exceptionFrame) remember(depth int, err error) {
+	if depth == 1 {
+		x.first = err
+		return
+	}
+	for len(x.nested) < depth-1 {
+		x.nested = append(x.nested, nil)
+	}
+	x.nested[depth-2] = err
+}
+
+func (x *exceptionFrame) rethrow(depth uint32) error {
+	switch depth {
+	case 0:
+		return &blockError{"0Z002", errors.New("RAISE without parameters cannot be used outside an exception handler")}
+	case 1:
+		return x.first
+	default:
+		return x.nested[depth-2]
+	}
 }
 
 func (x *exceptionFrame) state(err error) string {
@@ -268,6 +300,9 @@ func (fn *CompiledFunc) runProtected(s *EvalScratch, base int) (Value, error) {
 				}
 			}
 			if pc = r.match(state); pc != 0 {
+				if r.catchDepth != 0 {
+					x.remember(r.catchDepth, err)
+				}
 				var message []byte
 				if diagnostic, ok := err.(interface{ SQLMessageBytes() []byte }); ok {
 					message = diagnostic.SQLMessageBytes()

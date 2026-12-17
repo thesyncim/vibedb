@@ -13,6 +13,7 @@ import (
 // accumulator per expression per distinct group. Joins can buffer row pairs.
 type TransitionAggregates struct {
 	joins      transitionJoinRows
+	queries    transitionQueryRows
 	groups     []*transitionGroups
 	groupBytes int64
 	slots      []transitionValue
@@ -30,6 +31,7 @@ type transitionValue struct {
 // Group and join buffers have separate retention budgets.
 func (a *TransitionAggregates) Reset() {
 	a.joins.reset()
+	a.queries.reset()
 	a.resetGroups()
 	if cap(a.slots) > 64 || cap(a.args) > 64 {
 		*a = TransitionAggregates{}
@@ -57,11 +59,19 @@ func hasTransitionAggregates(m *tableMeta, event ast.TriggerEvent) bool {
 		return false
 	}
 	for i := range m.Triggers {
-		if m.Triggers[i].matchesEvent(event) && (aggregateProgram(m, i) != nil || bufferedJoin(m, i)) {
+		if m.Triggers[i].matchesEvent(event) && (aggregateProgram(m, i) != nil || bufferedJoin(m, i) || queryTransition(m, i)) {
 			return true
 		}
 	}
 	return false
+}
+
+func queryTransition(m *tableMeta, i int) bool {
+	if !m.Triggers[i].Transition {
+		return false
+	}
+	a := m.compiledConstraintsFor().checks[i].action
+	return a != nil && a.transition != nil
 }
 
 func aggregateProgram(m *tableMeta, i int) *triggerProgram {
@@ -85,8 +95,20 @@ func (a *TransitionAggregates) Observe(c *ClusterTableConstraints, event ast.Tri
 
 func (a *TransitionAggregates) observe(m *tableMeta, event ast.TriggerEvent, doc, old []byte) error {
 	start := 0
+	// All query plans see the same two transition relations. Capture each
+	// source row once, even when several statement triggers consume it.
+	captured := false
 	for i := range m.Triggers {
 		if !m.Triggers[i].matchesEvent(event) {
+			continue
+		}
+		if queryTransition(m, i) {
+			if !captured {
+				if err := a.queries.observe(doc, old); err != nil {
+					return err
+				}
+				captured = true
+			}
 			continue
 		}
 		if bufferedJoin(m, i) {

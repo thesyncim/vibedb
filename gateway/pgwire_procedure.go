@@ -104,20 +104,12 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 			candidate.steps = append(candidate.steps, nil)
 			continue
 		}
-		step, err := s.Prepare(ctx, def.StepSQL(i))
+		step, err := s.prepareProcedureStep(ctx, def.StepSQL(i), def.StepParams(i), def.StepInto(i))
 		if err != nil {
 			_ = candidate.Close()
 			return err
 		}
 		candidate.steps = append(candidate.steps, step)
-		if step.NumParams() != def.StepParams(i) {
-			_ = candidate.Close()
-			return errors.New("gateway: invalid procedure parameter mapping")
-		}
-		if step.ReturnsRows() {
-			_ = candidate.Close()
-			return sqlast.NewFeatureNotSupportedError("CALL", 0, "procedure statements cannot return rows")
-		}
 		maxArgs = max(maxArgs, step.NumParams())
 	}
 	candidate.bound = make([]any, maxArgs)
@@ -162,13 +154,14 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 			p.dynamic = new(postgresDynamicCall)
 		}
 		d := p.dynamic
-		if err := d.Bind(ctx, p.def, index, locals, p.inputs[:], p.session.prepareDynamic); err != nil {
+		if err := d.Bind(ctx, p.def, index, locals, p.inputs[:], p.session.prepareProcedureStep); err != nil {
 			return err
 		}
 		var err error
 		if d.Into() {
 			if d.rows == nil {
 				d.rows = new(pgwire.BackendRows)
+				d.rows.AllowStreaming(true)
 			}
 			if err = d.Step.QueryInto(ctx, d.Args, d.rows); err == nil {
 				err = d.Fetch(locals, len(d.Step.Columns()), d.rows)
@@ -183,6 +176,27 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 	bound, err := p.def.BindLocals(index, locals, p.inputs[:], p.bound)
 	if err != nil {
 		return err
+	}
+	if p.def.StepInto(index) {
+		defer clear(bound)
+		if err := p.session.checkProcedureResult(ctx, p.steps[index]); err != nil {
+			return err
+		}
+		if p.dynamic == nil {
+			p.dynamic = new(postgresDynamicCall)
+		}
+		if p.dynamic.rows == nil {
+			p.dynamic.rows = new(pgwire.BackendRows)
+			p.dynamic.rows.AllowStreaming(true)
+		}
+		rows := p.dynamic.rows
+		if err = p.steps[index].QueryInto(ctx, bound, rows); err != nil {
+			if cleanup := rows.Close(); cleanup != nil {
+				return errors.Join(err, cleanup)
+			}
+			return err
+		}
+		return p.def.FetchInto(index, locals, len(p.steps[index].Columns()), rows)
 	}
 	_, err = p.steps[index].Exec(ctx, bound)
 	clear(bound)
@@ -262,7 +276,7 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 	return driver.Result{}, err
 }
 
-func (s *postgresSession) prepareDynamic(ctx context.Context, text string, n int, into bool) (pgwire.BackendStatement, error) {
+func (s *postgresSession) prepareProcedureStep(ctx context.Context, text string, n int, into bool) (pgwire.BackendStatement, error) {
 	step, err := s.Prepare(ctx, text)
 	if err != nil {
 		return nil, err
@@ -271,29 +285,33 @@ func (s *postgresSession) prepareDynamic(ctx context.Context, text string, n int
 		_ = step.Close()
 		return nil, sqlStateError{"0A000", "EXECUTE parameter count or INTO target does not match statement"}
 	}
-	// SELECT already carries all relation checks. For RETURNING, require
-	// read access in addition to the statement's ordinary write privileges
-	// before any mutation can run on behalf of the invoker.
-	if into && step.Kind() != sqlast.KindSelect {
-		if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+	if into {
+		if err := s.checkProcedureResult(ctx, step); err != nil {
 			_ = step.Close()
 			return nil, err
 		}
-		if s.backend.rbacEnabled() {
-			write := step
-			if wrapped, ok := step.(*postgresRBACStatement); ok {
-				write = wrapped.inner
-			}
-			target, ok := write.(*postgresWriteStatement)
-			if !ok {
-				_ = step.Close()
-				return nil, sqlStateError{"0A000", "unsupported EXECUTE RETURNING target"}
-			}
-			if err := s.CheckTablePrivilege(ctx, target.table, sqlast.PrivSelect); err != nil {
-				_ = step.Close()
-				return nil, err
-			}
-		}
 	}
 	return step, nil
+}
+
+// Recheck privileges at execution because a prepared CALL can outlive
+// a SET ROLE or REVOKE. SELECT already carries its own relation checks.
+func (s *postgresSession) checkProcedureResult(ctx context.Context, step pgwire.BackendStatement) error {
+	if step.Kind() == sqlast.KindSelect {
+		return nil
+	}
+	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+		return err
+	}
+	if !s.backend.rbacEnabled() {
+		return nil
+	}
+	if wrapped, ok := step.(*postgresRBACStatement); ok {
+		step = wrapped.inner
+	}
+	target, ok := step.(*postgresWriteStatement)
+	if !ok {
+		return sqlStateError{"0A000", "unsupported procedure RETURNING target"}
+	}
+	return s.CheckTablePrivilege(ctx, target.table, sqlast.PrivSelect)
 }

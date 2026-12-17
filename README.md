@@ -140,7 +140,8 @@ can compare `OLD` and `NEW`, rewrite fields before storage or archive
 a deleted row. Foreign-key cascades fire child triggers. Use
 `FOR EACH STATEMENT` for one action even when a write matches no rows.
 [Transition tables](docs/reference/sql.md#transition-tables) can join old
-and new rows on matching columns or summarize a batch by group. Trigger functions
+and new rows, keep unmatched rows with outer joins and filter grouped
+summaries with `HAVING`. Trigger functions
 can handle audit errors in a protected block. Procedures support
 [dynamic SQL](docs/reference/sql.md#dynamic-sql-in-procedures) with bound parameters
 and can capture results from queries and writes in local variables.

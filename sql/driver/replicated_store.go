@@ -1636,6 +1636,11 @@ func (h *relationDigestScratch) writeName(name string) {
 	fixed := &h.fields
 	binary.LittleEndian.PutUint64(fixed[:8], uint64(len(name)))
 	_, _ = h.Write(fixed[:8])
+	h.writeText(name)
+}
+
+func (h *relationDigestScratch) writeText(name string) {
+	fixed := &h.fields
 	for len(name) > 0 {
 		n := copy(fixed[:], name)
 		_, _ = h.Write(fixed[:n])

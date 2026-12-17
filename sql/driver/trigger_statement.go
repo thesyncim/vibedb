@@ -43,7 +43,14 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 			continue
 		}
 		if t.Transition {
-			if bufferedJoin(m, i) {
+			if queryTransition(m, i) {
+				if agg == nil {
+					return errTriggerShape
+				}
+				if err := agg.queries.emit(&m.compiledConstraintsFor().checks[i], emit); err != nil {
+					return err
+				}
+			} else if bufferedJoin(m, i) {
 				if agg == nil {
 					return errTriggerShape
 				}

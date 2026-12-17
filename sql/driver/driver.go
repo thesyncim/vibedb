@@ -1275,16 +1275,16 @@ func (c *conn) beginDriverTx(ctx context.Context, options sqldriver.TxOptions, s
 // beginPinnedReadTx opens the read-only Repeatable Read transaction behind
 // Session.BeginPinnedRead: snapshot leases cover only the prepared
 // statement's executable closure instead of every table in the database.
-func (c *conn) beginPinnedReadTx(ctx context.Context, scope *stmt) error {
+func (c *conn) beginPinnedReadTx(ctx context.Context, scope *stmt, reuse *tx) error {
 	if err := c.usable(ctx); err != nil {
 		return err
 	}
 	if c.tx != nil {
 		return errors.New("vibedb: this connection already has an open transaction")
 	}
-	transaction, err := c.beginTx(ctx, sqldriver.TxOptions{
+	transaction, err := c.beginTxInto(ctx, sqldriver.TxOptions{
 		ReadOnly: true, Isolation: sqldriver.IsolationLevel(stdsql.LevelRepeatableRead),
-	}, scope)
+	}, scope, reuse)
 	if err != nil {
 		return err
 	}

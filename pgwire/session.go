@@ -3991,6 +3991,7 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 			return s.queryCanceledError()
 		}
 		p.execStart = time.Now()
+		p.runtime.AllowStreaming(limit == 0)
 		if err := s.startRuntime(p); err != nil {
 			_ = s.takeCancel()
 			return s.backendError(err, p.stmt.sql)
