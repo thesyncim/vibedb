@@ -67,9 +67,13 @@ receive() {
     exit 1
   fi
 }
+# Exactly one byte per request, followed by a full response before sending
+# the next command. Never retry a potentially accepted state transition.
+declare -A commands=([progress]=p [release]=r [claim]=c [advance]=a
+                     [released]=R [promoted]=P [probe]=b [verify]=v)
 ask() {
   kill -0 "${pid[$1]}"
-  printf '%s\n' "$2" >&"${input[$1]}"
+  printf '%s' "${commands[$2]}" >&"${input[$1]}"
   receive "$1"
 }
 expect() {
