@@ -973,10 +973,7 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 	if s.state != driver.SessionIdle {
 		return nil, driver.ErrNoTransaction
 	}
-	if s.autocommitTx == nil {
-		s.autocommitTx = new(DistributedTxWorkspace)
-	}
-	dtx, err := s.backend.Executor.BeginDistributedTxInto(ctx, s.backend.DistributedTxn, driver.TxOptions{}, s.autocommitTx)
+	dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 	if err != nil {
 		return nil, err
 	}

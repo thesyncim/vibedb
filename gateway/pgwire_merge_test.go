@@ -108,7 +108,7 @@ func newClusterMergeTestServer(
 
 func discoverTwoShardIntKeys(t *testing.T, exec *Executor, coord *distributedtxn.InteractiveCoordinator, snap *Snapshot, table string, perShard int) (leftIDs, rightIDs []int) {
 	t.Helper()
-	dtx, err := exec.BeginDistributedTx(context.Background(), coord, sqldriver.TxOptions{ReadOnly: true})
+	dtx, err := exec.BeginDistributedTxInto(context.Background(), coord, sqldriver.TxOptions{ReadOnly: true}, new(DistributedTxWorkspace))
 	if err != nil {
 		t.Fatalf("BeginDistributedTx: %v", err)
 	}

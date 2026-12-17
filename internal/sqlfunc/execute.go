@@ -5,11 +5,12 @@ import (
 	"strings"
 )
 
-// EXECUTE admits a finite set of command templates so the owner can
-// authorize and prepare every possible mutation before starting the call.
+// Literal commands can be prepared ahead of time. Other expressions produce
+// a command slot that the owner validates and prepares during the call.
 // USING expressions run once, in source order, only on the chosen branch.
 type executeStmt struct {
 	command string
+	dynamic exprNode
 	using   []exprNode
 }
 
@@ -54,9 +55,12 @@ func executeCommand(expr exprNode, using []exprNode) (stmtNode, error) {
 	switch e := expr.(type) {
 	case *litExpr:
 		if e.kind == KindText {
-			return &executeStmt{e.s, using}, nil
+			return &executeStmt{command: e.s, using: using}, nil
 		}
 	case *caseExpr:
+		if e.elseExpr == nil {
+			break
+		}
 		fallback, err := executeCommand(e.elseExpr, using)
 		if err != nil {
 			return nil, err
@@ -71,12 +75,20 @@ func executeCommand(expr exprNode, using []exprNode) (stmtNode, error) {
 		}
 		return choice, nil
 	}
-	return nil, &blockError{"0A000", fmt.Errorf("%w: EXECUTE requires a literal command or CASE with literal results and ELSE", ErrCompile)}
+	return &executeStmt{dynamic: expr, using: using}, nil
 }
 
 func (c *compiler) emitExecute(s *executeStmt) error {
 	// SQL $n refers to USING, never directly to the procedure parameters.
 	// Repeated placeholders share a slot even for volatile expressions.
+	var cmdSlot uint32
+	if s.dynamic != nil {
+		if err := c.emitExpr(s.dynamic); err != nil {
+			return err
+		}
+		cmdSlot = c.allocLocal()
+		c.emit(opStoreLocal, cmdSlot, 0)
+	}
 	slots := make([]int, len(s.using))
 	for i, arg := range s.using {
 		if err := c.emitExpr(arg); err != nil {
@@ -85,6 +97,16 @@ func (c *compiler) emitExecute(s *executeStmt) error {
 		slot := c.allocLocal()
 		c.emit(opStoreLocal, slot, 0)
 		slots[i] = int(slot) + 1
+	}
+	if s.dynamic != nil {
+		// Empty SQL identifies a runtime command. A valid static mutation is
+		// never empty. A trigger compiler accepting only INSERT will reject it.
+		if err := c.addMutation("", append([]int{int(cmdSlot) + 1}, slots...)); err != nil {
+			return err
+		}
+		c.emit(opMutation, c.mutations, 0)
+		c.mutations++
+		return nil
 	}
 	lex := lexer{src: s.command}
 	var b strings.Builder

@@ -8,7 +8,7 @@ import (
 const exceptionMark = "\x00vibedb_exception"
 
 func (p *procedureCall) exceptionTx() triggerSavepoint {
-	c := p.steps[0].conn
+	c := p.conn
 	if c.tx != nil {
 		return c.tx
 	}

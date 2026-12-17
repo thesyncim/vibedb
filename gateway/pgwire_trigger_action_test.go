@@ -106,11 +106,15 @@ func BenchmarkGatewayTriggerAuditRollback(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var session *DistributedTxSession
+				var tx DistributedTx
 				var err error
 				if strings.HasSuffix(test, "_reused") {
 					session, err = executor.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, &workspace)
 				} else {
-					session, err = executor.BeginDistributedTx(ctx, coord, driver.TxOptions{})
+					tx, err = executor.BeginDistributedTx(ctx, coord, driver.TxOptions{})
+					if err == nil {
+						session = tx.lock()
+					}
 				}
 				if err != nil {
 					b.Fatal(err)
@@ -126,7 +130,13 @@ func BenchmarkGatewayTriggerAuditRollback(b *testing.B) {
 				if session.IsClean() {
 					b.Fatal("no write staged")
 				}
-				if err = session.Rollback(ctx); err != nil {
+				if tx.slot != nil {
+					tx.slot.mu.Unlock()
+					err = tx.Rollback(ctx)
+				} else {
+					err = session.Rollback(ctx)
+				}
+				if err != nil {
 					b.Fatal(err)
 				}
 			}

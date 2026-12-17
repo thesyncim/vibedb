@@ -90,6 +90,18 @@ func validateTriggerFields(tr TriggerInfo) ([]string, error) {
 		if err != nil || fn.Body == "" || tr.Predicate != fn.Predicate || tr.Message != fn.Message {
 			return nil, ErrReplicatedShardStoreProfile
 		}
+		if fn.Join != nil {
+			if _, _, err := compileTransitionPair(fn, tr); err != nil {
+				return nil, ErrReplicatedShardStoreProfile
+			}
+			return fn.Columns, nil
+		}
+		if len(fn.Aggregates) != 0 {
+			if !tr.Transition || !fn.ReturnNull || (fn.Transition != "old" && fn.Transition != "new") || !transitionEvent(tr.Events, fn.Transition == "old") || tr.Body != fn.BindTransition(fn.Transition == "old") {
+				return nil, ErrReplicatedShardStoreProfile
+			}
+			return fn.Columns, nil
+		}
 		if fn.Transition != "" {
 			return nil, ErrReplicatedShardStoreProfile
 		}

@@ -29,15 +29,16 @@ the [joined update](reference/sql.md#update-delete-and-merge) supports
 accept a scalar projection without a `FROM` clause. [Procedures and anonymous
 blocks](reference/sql.md#procedures-and-anonymous-blocks) cover SQL write
 batches and a subset of PL/pgSQL. Stored procedures can run static
-mutations in branches and loops, select prepared commands with
+mutations in branches and loops, bind dynamic commands with
 `EXECUTE ... USING` and recover using `EXCEPTION` blocks. RF3 shares procedure definitions across
 gateways. [Row triggers](reference/sql.md#row-validation-triggers)
 support `OLD` and `NEW`, delete guards, conditional rewrites and nested
 audit inserts in memory, on disk and in RF3. [Statement triggers and
 cascades](reference/sql.md#statement-triggers-and-cascades) support
 command audits and child row actions. [Transition tables](reference/sql.md#transition-tables)
-stream simple projections of changed rows. Trigger functions support bounded
-integer loops and scalar locals. Test migrations that rely on
+stream projections, primary-key joins and ungrouped summaries. Trigger
+functions support bounded integer loops, scalar locals and protected
+blocks that can recover from write errors. Test migrations that rely on
 PostgreSQL type coercion, length limits, triggers or partitioned tables
 before adopting a build.
 

@@ -180,4 +180,50 @@ END; $$`, false)
 	check("UPDATE pgdiff_batch SET n=200", true)
 	check("SELECT id,n FROM pgdiff_prior ORDER BY id", false)
 	check("SELECT id,n FROM pgdiff_batch ORDER BY id", false)
+
+	check("DROP TRIGGER copy_prior ON pgdiff_batch", false)
+	check("CREATE TABLE pgdiff_changes(id INTEGER PRIMARY KEY, prior INTEGER, current_n INTEGER)", false)
+	check(`CREATE FUNCTION public.pgdiff_changeset() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_changes(id,prior,current_n)
+     SELECT o.id,o.n,a.n FROM before_rows o JOIN after_rows a ON o.id=a.id;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER changeset AFTER UPDATE ON pgdiff_batch REFERENCING OLD TABLE AS before_rows NEW TABLE AS after_rows FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_changeset()", false)
+	check("CREATE TABLE pgdiff_summary(nrows INTEGER PRIMARY KEY,total INTEGER,lo INTEGER,hi INTEGER)", false)
+	check(`CREATE FUNCTION public.pgdiff_summarize() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_summary(nrows,total,lo,hi)
+     SELECT COUNT(*),SUM(n),MIN(n),MAX(n) FROM changed;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER summarize AFTER UPDATE ON pgdiff_batch REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_summarize()", false)
+	check(`CREATE PROCEDURE public.pgdiff_dynamic(suffix TEXT, v INTEGER) LANGUAGE plpgsql AS $$
+ DECLARE q TEXT := 'UPDATE pgdiff_batch SET n=$1 ' || suffix;
+ BEGIN
+   EXECUTE q USING v;
+ END; $$`, false)
+	check("CALL public.pgdiff_dynamic('WHERE id=99',40)", false)
+	check("CALL public.pgdiff_dynamic('WHERE id>0',42)", false)
+	check("CALL public.pgdiff_dynamic('WHERE id>0',43)", true)
+	check("SELECT id,prior,current_n FROM pgdiff_changes ORDER BY id", false)
+	check("SELECT nrows,total,lo,hi FROM pgdiff_summary ORDER BY nrows", false)
+	check("SELECT id,n FROM pgdiff_batch ORDER BY id", false)
+
+	check("CREATE TABLE pgdiff_retry(id INTEGER PRIMARY KEY)", false)
+	check("INSERT INTO pgdiff_retry(id) VALUES(3)", false)
+	check(`CREATE FUNCTION public.pgdiff_retry_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+ DECLARE k INTEGER := NEW.id;
+ BEGIN
+   BEGIN
+     INSERT INTO pgdiff_retry(id) VALUES (10);
+     INSERT INTO pgdiff_retry(id) VALUES (k);
+   EXCEPTION WHEN unique_violation THEN
+     INSERT INTO pgdiff_retry(id) VALUES (20);
+   END;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER retry_audit AFTER INSERT ON pgdiff_batch FOR EACH ROW EXECUTE FUNCTION public.pgdiff_retry_audit()", false)
+	check("INSERT INTO pgdiff_batch(id,n) VALUES (3,1)", false)
+	check("SELECT id FROM pgdiff_retry ORDER BY id", false)
 }

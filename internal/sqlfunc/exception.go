@@ -259,7 +259,11 @@ func (fn *CompiledFunc) runProtected(s *EvalScratch, base int) (Value, error) {
 			r := &fn.regions[x.active-1]
 			x.active = r.parent
 			if x.tx != nil {
-				if end := x.tx.EndException(context.WithoutCancel(s.blockCtx), err != nil); end != nil {
+				cleanup := s.blockCtx
+				if cleanup.Done() != nil {
+					cleanup = context.WithoutCancel(cleanup)
+				}
+				if end := x.tx.EndException(cleanup, err != nil); end != nil {
 					return NullValue(), errors.Join(err, end)
 				}
 			}

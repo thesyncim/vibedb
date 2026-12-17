@@ -399,16 +399,6 @@ func (s *DistributedTxSession) Expired() bool {
 	return s != nil && s.txn != nil && s.txn.Expired()
 }
 
-// BeginDistributedTx starts an interactive multi-shard SQL transaction backed
-// by coord and routed through e's current catalog snapshot.
-func (e *Executor) BeginDistributedTx(
-	ctx context.Context,
-	coord *distributedtxn.InteractiveCoordinator,
-	opts driver.TxOptions,
-) (*DistributedTxSession, error) {
-	return e.BeginDistributedTxInto(ctx, coord, opts, new(DistributedTxWorkspace))
-}
-
 // DistributedTxWorkspace stores one transaction. Never copy it after first use.
 type DistributedTxWorkspace struct {
 	session DistributedTxSession
@@ -829,31 +819,40 @@ func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snaps
 	primary := c.HasStatementTriggers(event)
 	conflict := parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil && c.HasStatementTriggers(sqlast.TriggerUpdate)
 	if primary {
-		if err := s.runStatementTriggers(ctx, snap, c, event, false); err != nil {
+		if err := s.runStatementTriggers(ctx, snap, c, event, false, nil); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}
 	if conflict {
-		if err := s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, false); err != nil {
+		if err := s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, false, nil); err != nil {
 			return driver.Result{}, nil, err
 		}
+	}
+	var aggregate, onConflict *driver.TransitionAggregates
+	if primary && c.HasTransitionAggregates(event) {
+		aggregate = borrowTransitionAggregates()
+		defer releaseTransitionAggregates(aggregate)
+	}
+	if conflict && c.HasTransitionAggregates(sqlast.TriggerUpdate) {
+		onConflict = borrowTransitionAggregates()
+		defer releaseTransitionAggregates(onConflict)
 	}
 	var res driver.Result
 	var docs [][]byte
 	var err error
 	switch event {
 	case sqlast.TriggerInsert:
-		res, docs, err = s.execInsertRows(ctx, snap, parsed, text, args, c)
+		res, docs, err = s.execInsertRows(ctx, snap, parsed, text, args, c, aggregate, onConflict)
 	case sqlast.TriggerUpdate:
-		res, docs, err = s.execUpdateRows(ctx, snap, parsed, text, args, c)
+		res, docs, err = s.execUpdateRows(ctx, snap, parsed, text, args, c, aggregate)
 	case sqlast.TriggerDelete:
-		res, docs, err = s.execDeleteRows(ctx, snap, parsed, text, args, c)
+		res, docs, err = s.execDeleteRows(ctx, snap, parsed, text, args, c, aggregate)
 	}
 	if err == nil && conflict {
-		err = s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true)
+		err = s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true, onConflict)
 	}
 	if err == nil && primary {
-		err = s.runStatementTriggers(ctx, snap, c, event, true)
+		err = s.runStatementTriggers(ctx, snap, c, event, true, aggregate)
 	}
 	if err != nil {
 		return driver.Result{}, nil, err
@@ -865,10 +864,10 @@ func (s *DistributedTxSession) fireStatementTriggers(ctx context.Context, snap *
 	if !c.HasStatementTriggers(event) {
 		return nil
 	}
-	return s.runStatementTriggers(ctx, snap, c, event, after)
+	return s.runStatementTriggers(ctx, snap, c, event, after, nil)
 }
 
-func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool) error {
+func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool, aggregate *driver.TransitionAggregates) error {
 	// A transition INSERT SELECT requires permission and a valid target
 	// even when the source statement changes no rows.
 	if !after {
@@ -889,7 +888,7 @@ func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *S
 	}
 	e := s.borrowTriggerEmitter(ctx, snap)
 	defer e.release()
-	return c.FireStatementTriggers(event, after, e.emit)
+	return c.FireStatementTriggers(event, after, e.emit, aggregate, e)
 }
 
 func (s *DistributedTxSession) execInsertRows(
@@ -899,6 +898,7 @@ func (s *DistributedTxSession) execInsertRows(
 	text string,
 	args []any,
 	constraints *driver.ClusterTableConstraints,
+	aggregate, onConflict *driver.TransitionAggregates,
 ) (driver.Result, [][]byte, error) {
 	insert := parsed.Insert
 	if insert == nil {
@@ -1433,10 +1433,12 @@ func (s *DistributedTxSession) execInsertRows(
 		for i, doc := range docs[:affected] {
 			event := sqlast.TriggerInsert
 			old := preparedRows[i].doc
+			state := aggregate
 			if old != nil {
+				state = onConflict
 				event = sqlast.TriggerUpdate
 			}
-			if err := s.afterTriggerImages(ctx, snap, constraints, doc, old, event); err != nil {
+			if err := s.observeAfterTriggerImages(ctx, snap, constraints, doc, old, event, state); err != nil {
 				return driver.Result{}, nil, err
 			}
 		}
@@ -1451,6 +1453,7 @@ func (s *DistributedTxSession) execUpdateRows(
 	text string,
 	args []any,
 	constraints *driver.ClusterTableConstraints,
+	aggregate *driver.TransitionAggregates,
 ) (driver.Result, [][]byte, error) {
 	update := parsed.Update
 	if update == nil {
@@ -1642,7 +1645,7 @@ func (s *DistributedTxSession) execUpdateRows(
 	}
 	if constraints.HasRowActions() {
 		for _, u := range stagedUpdates {
-			if err := s.afterTriggerImages(ctx, snap, constraints, u.newDoc, u.row.doc, sqlast.TriggerUpdate); err != nil {
+			if err := s.observeAfterTriggerImages(ctx, snap, constraints, u.newDoc, u.row.doc, sqlast.TriggerUpdate, aggregate); err != nil {
 				return driver.Result{}, nil, err
 			}
 		}
@@ -1657,6 +1660,7 @@ func (s *DistributedTxSession) execDeleteRows(
 	text string,
 	args []any,
 	constraints *driver.ClusterTableConstraints,
+	aggregate *driver.TransitionAggregates,
 ) (driver.Result, [][]byte, error) {
 	del := parsed.Delete
 	if del == nil {
@@ -1735,7 +1739,7 @@ func (s *DistributedTxSession) execDeleteRows(
 	}
 	if actions {
 		for _, doc := range deletedDocs {
-			if err := s.afterTriggerImages(ctx, snap, constraints, nil, doc, sqlast.TriggerDelete); err != nil {
+			if err := s.observeAfterTriggerImages(ctx, snap, constraints, nil, doc, sqlast.TriggerDelete, aggregate); err != nil {
 				return driver.Result{}, nil, err
 			}
 		}
@@ -2476,7 +2480,7 @@ func (s *DistributedTxSession) afterTriggerRow(ctx context.Context, snap *Snapsh
 func (s *DistributedTxSession) afterTriggerImages(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, doc, old []byte, event sqlast.TriggerEvent) error {
 	e := s.borrowTriggerEmitter(ctx, snap)
 	defer e.release()
-	return c.AfterImages(doc, old, event, e.emit)
+	return c.AfterImages(doc, old, event, e.emit, e)
 }
 
 // The procedural VM holds its emitter until the current program returns.

@@ -47,10 +47,10 @@ func TestTriggerStatementScopeBinding(t *testing.T) {
 			return nil
 		}
 		for _, phase := range []bool{false, true} {
-			if err := c.FireStatementTriggers(ast.TriggerInsert, phase, emit); err != nil {
+			if err := c.FireStatementTriggers(ast.TriggerInsert, phase, emit, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.FireStatementTriggers(ast.TriggerDelete, phase, emit); err != nil {
+			if err := c.FireStatementTriggers(ast.TriggerDelete, phase, emit, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -75,7 +75,7 @@ func BenchmarkTriggerStatementDispatch(b *testing.B) {
 	emit := func(_ *ast.Statement, _ string, _ []any) error { count++; return nil }
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := c.FireStatementTriggers(ast.TriggerUpdate, true, emit); err != nil {
+		if err := c.FireStatementTriggers(ast.TriggerUpdate, true, emit, nil); err != nil {
 			b.Fatal(err)
 		}
 	}

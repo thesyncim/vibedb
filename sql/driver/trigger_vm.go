@@ -40,6 +40,7 @@ type triggerVMFrame struct {
 	strings []string
 	owner   *triggerProgram
 	emit    triggerEmitter
+	tx      TriggerTransaction
 }
 
 func (f *triggerVMFrame) ExecMutation(_ context.Context, i int, locals []sqlfunc.Value) error {
@@ -71,7 +72,7 @@ func (f *triggerVMFrame) ExecMutation(_ context.Context, i int, locals []sqlfunc
 	return f.emit(f.owner.inserts[i], op.Text, args)
 }
 
-func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, doc []byte, maxBytes int, emit triggerEmitter) ([]byte, error) {
+func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, doc []byte, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
 	fn := a.fn
 	if s.vm == nil {
 		n := 0
@@ -82,7 +83,7 @@ func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, d
 	}
 	f := s.vm
 	defer clear(f.values)
-	defer f.scratch.ReleaseTriggerRows()
+	defer f.scratch.ReleaseFrame()
 	for i := range f.values {
 		c := cur.Cell(i)
 		switch c.Kind() {
@@ -112,8 +113,12 @@ func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, d
 	}
 	if fn.RewriteColumn == "" {
 		f.emit = emit
+		if len(tx) > 0 {
+			f.tx = tx[0]
+		}
 		err := fn.VM.Program.EvalProcedure(context.Background(), f.values, &f.scratch, f)
 		f.emit = nil
+		f.tx = nil
 		return doc, err
 	}
 	v, err := fn.VM.Program.EvalInto(f.values, &f.scratch)

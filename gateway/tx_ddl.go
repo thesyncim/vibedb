@@ -2937,7 +2937,7 @@ func (s *postgresSession) replayTxDDLWrites(ctx context.Context, queries []Query
 	}
 	// Prefer an atomic DistributedTxSession when DistributedTxn is configured.
 	if s.backend.DistributedTxn != nil {
-		replayDtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
+		replayDtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 		if err != nil {
 			return err
 		}

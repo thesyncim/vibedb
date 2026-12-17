@@ -219,6 +219,11 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		return nil, nil
 	}
 	meta := &tableMeta{Checks: checks, Triggers: triggers}
+	// The catalog describes user keys. Physical shard descriptors instead
+	// use an encoded storage key, which cannot validate a transition join.
+	if len(triggers) > 0 && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
+		meta.PrimaryKey = string(ct.PrimaryKey[0].AppendPointer(nil))
+	}
 	if len(fields) != 0 {
 		meta.Schema = &schemaMeta{Fields: fields}
 	}
@@ -230,6 +235,9 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	for i := range cc.checks {
+		if a := cc.checks[i].action; a != nil && a.pair != nil && a.pair.path != meta.PrimaryKey {
+			return nil, ErrReplicatedShardStoreProfile
+		}
 		if cc.checks[i].runner.compileErr != nil {
 			return nil, fmt.Errorf("vibedb: compile CHECK (%s): %w", cc.checks[i].sql, cc.checks[i].runner.compileErr)
 		}
