@@ -17,13 +17,14 @@ func TestPromotionGatewayAdmission(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			// Reserve the endpoint through preparation. Even a premature bind
-			// (without accepting requests) makes Open fail this test.
+			// Pick a free endpoint. A bound private socket must not admit TCP.
 			reserved, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer reserved.Close()
+			if err = reserved.Close(); err != nil {
+				t.Fatal(err)
+			}
 			prepared, activation := make(chan struct{}), make(chan struct{})
 			cfg := Config{DevStaticCatalog: true, DevPlaintext: true, CatalogPath: runtimeLifecycleCatalog(t), ListenAddress: reserved.Addr().String(), Prepared: prepared, Activation: activation}
 			result := make(chan error, 1)
@@ -41,10 +42,11 @@ func TestPromotionGatewayAdmission(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
+			if c, e := net.DialTimeout("tcp", cfg.ListenAddress, time.Second); e == nil {
+				c.Close()
+				t.Fatal("private port accepted a connection")
+			}
 			if activate {
-				if err = reserved.Close(); err != nil {
-					t.Fatal(err)
-				}
 				close(activation)
 			} else {
 				cancel()
@@ -66,6 +68,20 @@ func TestPromotionRequiresBothChannels(t *testing.T) {
 		cfg.DevStaticCatalog, cfg.DevPlaintext, cfg.CatalogPath = true, true, runtimeLifecycleCatalog(t)
 		if _, err := Open(t.Context(), cfg); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("incomplete gate: %v", err)
+		}
+	}
+}
+
+func TestPromotionFirstIssuerKeepsOrderAndSequence(t *testing.T) {
+	p := testDirectPool(t, &directPoolService{})
+	if err := p.prepareFirstIssuer(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range postgresDirectLanes {
+		slot := <-p.slots
+		p.slots <- slot
+		if slot.index != i || slot.next != 1 || (slot.reference.Installation == slot.installation) != (i == 0) {
+			t.Fatalf("position %d, lane %d, next %d", i, slot.index, slot.next)
 		}
 	}
 }

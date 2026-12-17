@@ -248,7 +248,7 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 	}
 	// A surviving replica can prove the exact applied mutation even when
 	// there is no leader to accept another proposal.
-	executor.localCommit = func(_ context.Context, view replication.CommandView, manifest [32]byte) (int64, bool) {
+	executor.localCommit = func(_ context.Context, view replication.CommandView, manifest [32]byte, peer ReplicatedEndpoint) (int64, bool) {
 		return client.machine.DirectCommitReceipt(view, manifest)
 	}
 	delayedClient.rejectNextProposal = true
@@ -288,7 +288,7 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 	if err = errors.Join(cut.WriteSplitReceipts(&archive), cut.Close()); err != nil {
 		t.Fatal(err)
 	}
-	executor.localCommit = func(_ context.Context, v replication.CommandView, m [32]byte) (int64, bool) {
+	executor.localCommit = func(_ context.Context, v replication.CommandView, m [32]byte, peer ReplicatedEndpoint) (int64, bool) {
 		return replicatedstate.SplitCommitReceipt(bytes.NewReader(archive.Bytes()), int64(archive.Len()), v, m)
 	}
 	planner.catalog = NewCatalogHolder(retired)
@@ -299,7 +299,24 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 	if err != nil || result.Result == nil || result.Result.RowsAffected != 1 || !delayedClient.rejectNextProposal || client.state.Applied != before {
 		t.Fatalf("retired lookup: %+v %v", result, err)
 	}
-	executor.localCommit = func(context.Context, replication.CommandView, [32]byte) (int64, bool) { return 0, false }
+	attempts := 0
+	executor.localCommit = func(_ context.Context, v replication.CommandView, m [32]byte, peer ReplicatedEndpoint) (int64, bool) {
+		if peer == (ReplicatedEndpoint{}) {
+			return 0, false
+		}
+		attempts++
+		if attempts == 1 {
+			return 0, false
+		}
+		return replicatedstate.SplitCommitReceipt(bytes.NewReader(archive.Bytes()), int64(archive.Len()), v, m)
+	}
+	result, err = executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, true)
+	if err != nil || attempts != 2 || result.Result == nil || result.Result.RowsAffected != 1 || !delayedClient.rejectNextProposal || client.state.Applied != before {
+		t.Fatalf("remote archive after first voter failure: %d attempts, %v", attempts, err)
+	}
+	executor.localCommit = func(context.Context, replication.CommandView, [32]byte, ReplicatedEndpoint) (int64, bool) {
+		return 0, false
+	}
 	_, err = executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, true)
 	if !errors.Is(err, raftservice.ErrOutcomeUnknown) || !delayedClient.rejectNextProposal || client.state.Applied != before {
 		t.Fatalf("missing receipt: %v", err)

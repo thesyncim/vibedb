@@ -997,11 +997,23 @@ func TestRetainedPruneAuthorityRequiresDurableCASAndOlderLeaseDrain(t *testing.T
 	); !errors.Is(err, ErrStaleGeneration) {
 		t.Fatalf("missing durable receipt err=%v", err)
 	}
+	catalogPath := filepath.Join(t.TempDir(), "catalog.json")
 	receipt, err := SaveSnapshotAfterWithReceipt(
-		filepath.Join(t.TempDir(), "catalog.json"), 0, next,
+		catalogPath, 0, next,
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if image, ok := receipt.MatchImage(raw); !ok || image.Generation() != next.Generation() {
+		t.Fatal("missing publication witness")
+	}
+	raw[0] ^= 1
+	if _, ok := receipt.MatchImage(raw); ok {
+		t.Fatal("altered publication accepted")
 	}
 	old := holder.pinCurrent()
 	if err := holder.PublishAfter(1, next); err != nil {

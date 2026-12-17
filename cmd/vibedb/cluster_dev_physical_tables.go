@@ -27,7 +27,7 @@ import (
 
 const devPhysicalMaxGroups = 64
 
-func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, schemaPath string, globals []string, inventoryPath string, inventory devTableInventory) error {
+func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, declarations []devTableProvision, inventoryPath string, inventory devTableInventory) error {
 	if cluster == nil || !validDevManifest(*cluster, root) || cluster.PhysicalNodes == 0 ||
 		len(inventory.Tables) > int(cluster.PhysicalNodes)*devPhysicalMaxGroups/devClusterRF3 {
 		return errDevCluster
@@ -41,11 +41,10 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, s
 	if err := reserveDevPhysicalTablePlans(cluster, inventory); err != nil {
 		return fmt.Errorf("%w: physical table plan reconciliation: %v", errDevCluster, err)
 	}
-	if schemaPath != "" {
-		declared, err := readDevTableSchema(schemaPath, globals)
-		if err != nil {
-			return err
-		}
+	// Plan the entire image before creating any member. A crash can leave
+	// a prefix of prepared groups but never an ambiguous choice of roots.
+	originalCount := len(inventory.Tables)
+	for _, declared := range declarations {
 		name := declared.Table
 		found := false
 		for _, table := range inventory.Tables {
@@ -57,8 +56,10 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, s
 			}
 		}
 		if !found {
-			if err := checkDevTableRelationNames(inventory, declared); err != nil {
-				return err
+			if len(declarations) == 1 {
+				if err := checkDevTableRelationNames(inventory, declared); err != nil {
+					return err
+				}
 			}
 			table, err := planDevPhysicalTable(*cluster, declared, inventory.NextPlacement)
 			if err != nil {
@@ -66,18 +67,25 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, s
 			}
 			inventory.Tables = append(inventory.Tables, table)
 			inventory.NextPlacement++
-			raw, err := vibejson.Marshal(&inventory)
-			if err != nil {
-				return err
+			// Reserve these ordinals for the next declaration in the batch.
+			for i, node := range devPhysicalPlacement(int(cluster.PhysicalNodes), int(table.PlacementOrdinal)+3) {
+				n := &cluster.NodeManifests[node]
+				n.Groups = append(n.Groups, table.GroupRoots[i])
 			}
-			// Persist group/store IDs, exact voters and roots before invoking
-			// even the first preparer. Every failure resumes this same plan.
-			if err := replaceDevFile(inventoryPath, raw); err != nil {
-				return err
-			}
-			if err := reserveDevPhysicalTablePlans(cluster, inventory); err != nil {
-				return err
-			}
+		}
+	}
+	if len(inventory.Tables) != originalCount {
+		// Check relation ownership, roots, identity collisions and bounds
+		// before publishing the durable plan, including across declarations.
+		if err := reserveDevPhysicalTablePlans(cluster, inventory); err != nil {
+			return err
+		}
+		raw, err := vibejson.Marshal(&inventory)
+		if err != nil {
+			return err
+		}
+		if err := replaceDevFile(inventoryPath, raw); err != nil {
+			return err
 		}
 	}
 	if err := persistDevPhysicalClusterManifest(root, *cluster); err != nil {

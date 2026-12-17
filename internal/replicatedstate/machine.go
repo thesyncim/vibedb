@@ -109,6 +109,7 @@ type Machine struct {
 	captureChanges        []capturedMutation
 	captureKey            [8]byte
 	requestLedgerSteps    [requestledger.MaxPendingWaveSteps]requestledger.StepRef
+	lastLedgerWrite       uint64 // process-local pre-stage invalidation, never a durable fence
 
 	state                 State
 	publication           raftmodel.Publication
@@ -124,6 +125,7 @@ type Machine struct {
 	// been validated during source recovery.
 	legacySchemaSourceCommand [sha256.Size]byte
 	poison                    atomic.Pointer[machinePoison]
+	ledgerImporting           atomic.Bool
 
 	// logicalEpochSeq is a seqlock for the applied command epochs. It lets the
 	// serving owner reject a data proposal whose catalog fence is behind the
@@ -338,7 +340,7 @@ func OpenBundle(
 	if !ok || systemSnapshot == nil {
 		return nil, fmt.Errorf("%w: missing system snapshot", ErrInconsistentSnapshot)
 	}
-	var openedTransactions scannedTransactions
+	openedTransactions := scannedTransactions{resumeLedgerBootstrap: options.ResumeLedgerBootstrap}
 	state, present, sessionCount, slotCount, authorityCount, openedRouteGate, err := scanSessionSystemSnapshot(
 		systemSnapshot, options.MaxSessions, options.RetryWindow,
 		options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes,
@@ -502,6 +504,7 @@ func OpenBundle(
 	m.publishLogicalEpochs(state.Binding)
 	m.distribution = []byte(state.Binding.Distribution)
 	m.shard = []byte(state.Binding.Shard)
+	m.ledgerImporting.Store(ledgerImportActive(openedRouteGate.Status()))
 	m.initialized = true
 	m.preparedHolds.reset(openedTransactions.prepared)
 	m.retiredTransactions.reset(openedTransactions.retired)
@@ -954,9 +957,10 @@ type scannedManifestCreation struct {
 }
 
 type scannedTransactions struct {
-	intents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
-	intentKeys []byte
-	activation *SplitCaptureActivation
+	resumeLedgerBootstrap bool
+	intents               map[transactionIntentIdentity]reopenedTransactionIntentOwner
+	intentKeys            []byte
+	activation            *SplitCaptureActivation
 	// prepared lists the prepare timestamp of every prepared target.
 	prepared []hlc.Timestamp
 	// retired lists every terminal/retired TransactionControl for reclamation.
@@ -1038,7 +1042,7 @@ func scanSessionSystemSnapshot(
 	var authorities map[[sha256.Size]byte]replication.CommandAuthorityClass
 	var knownSessionDigests map[[sha256.Size]byte]struct{}
 	var routeGateStatus routegate.Status
-	var routeGateHeadPresent bool
+	var routeGateHeadPresent, importingLedger bool
 	var routeGateRecords []routegate.PinRecord
 	var routeGateResultCount uint64
 	// Lapse rows sort before the session headers they index; each is checked
@@ -1324,6 +1328,13 @@ func scanSessionSystemSnapshot(
 				return errors.Join(headErr, fmt.Errorf("%w: route-gate head", ErrStateCorrupt))
 			}
 			routeGateRecords = make([]routegate.PinRecord, 0, int(routeGateStatus.RetainedRecords))
+			// A private import gate sorts before every ledger key. The owner
+			// cannot serve this root. Its authenticated prefix is verified on
+			// resume before any additional rows are installed.
+			importingLedger = ledgerImportActive(routeGateStatus)
+			if importingLedger && (len(transactionResult) == 0 || transactionResult[0] == nil || !transactionResult[0].resumeLedgerBootstrap || !requestLedgerRange.enabled() || state.Applied != 1 || state.LastKind != RecordStaticSnapshot || stateHasRequestLedger(state)) {
+				return ErrLedgerImportPending
+			}
 			routeGateHeadPresent = true
 			return nil
 
@@ -1622,6 +1633,8 @@ func scanSessionSystemSnapshot(
 			transactionIntentRows++
 			return addTransactionResidentBytes(&transactionResidentBytes, len(key), len(value))
 
+		case importingLedger && requestLedgerRange.ownsLedgerKey(key):
+			return nil
 		case len(key) >= requestledger.FixedStorageKeyBytes && key[0] == requestledger.StoragePrefix:
 			if !statePresent {
 				return fmt.Errorf("%w: request ledger row before state", ErrStateCorrupt)
@@ -2287,6 +2300,9 @@ func (m *Machine) checkUsable() error {
 	}
 	if m.schemaTransitioned {
 		return ErrSchemaTransitionPending
+	}
+	if m.ledgerImporting.Load() {
+		return ErrLedgerImportPending
 	}
 	return nil
 }

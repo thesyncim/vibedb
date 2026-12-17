@@ -91,6 +91,7 @@ type DurableRequestLedgerTopologyHolder struct {
 	current         atomic.Pointer[DurableRequestLedgerTopology]
 	catalog         *CatalogHolder
 	catalogSnapshot atomic.Pointer[Snapshot]
+	readCertified   func(context.Context) (*Snapshot, error)
 }
 
 func NewDurableRequestLedgerTopologyHolder(

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"hash"
 
+	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -36,18 +37,45 @@ func (j *RequestLedgerSplitJournal) accepts(source Binding) bool {
 
 var splitJournalKey = []byte("vibedb/request-ledger/checkpoint/v1")
 
-type splitJournalScratch struct {
-	keyID [32]byte
-	mac   hash.Hash
-	frame [splitJournalRecordBytes]byte
+type splitSeal struct {
+	applied uint64
+	id      routegate.Identity
 }
 
-const splitJournalBodyBytes = 8 + 2*32 + 3*96 + 2*(32+6*8)
+// This cache belongs to one worker. It is never serialized. A restart,
+// changed generation, new handle or different authenticated image forces
+// full revalidation before the private tables may be used.
+type splitVerified struct {
+	source      *Machine
+	tables      [2]*durable.Table
+	generations [2]uint64
+	pair        RequestLedgerSplitPair
+}
+
+func (s *splitJournalScratch) remember(m *Machine, p *RequestLedgerSplitPair, a, b *durable.Table) {
+	s.verified = splitVerified{source: m, tables: [2]*durable.Table{a, b}, generations: [2]uint64{a.Generation(), b.Generation()}, pair: *p}
+}
+
+func (s *splitJournalScratch) matches(m *Machine, p *RequestLedgerSplitPair, a, b *durable.Table) bool {
+	v := &s.verified
+	return v.source == m && v.tables == [2]*durable.Table{a, b} && v.pair == *p && v.generations == [2]uint64{a.Generation(), b.Generation()}
+}
+
+type splitJournalScratch struct {
+	verified      splitVerified
+	recoveredSeal splitSeal
+	keyID         [32]byte
+	mac           hash.Hash
+	frame         [splitJournalRecordBytes]byte
+}
+
+const splitJournalImageBytes = 8 + 2*32 + 3*96 + 2*(32+6*8)
+const splitJournalBodyBytes = splitJournalImageBytes + 8 + 32 + 32 + 2*8 + 4*32
 const splitJournalRecordBytes = splitJournalBodyBytes + sha256.Size
 
 // A fixed-size record in one atomic Put. The two image digests bind the
 // complete source fence. No hidden process state is needed after a restart.
-func (j *RequestLedgerSplitJournal) seal(pair *RequestLedgerSplitPair, scratch *splitJournalScratch) {
+func (j *RequestLedgerSplitJournal) seal(pair *RequestLedgerSplitPair, seal splitSeal, scratch *splitJournalScratch) {
 	frame := &scratch.frame
 	buf := binary.LittleEndian.AppendUint64(frame[:0], pair.Left.Fence.Applied)
 	for _, b := range [...]*Binding{&j.Left, &j.Right} {
@@ -65,6 +93,17 @@ func (j *RequestLedgerSplitJournal) seal(pair *RequestLedgerSplitPair, scratch *
 			buf = binary.LittleEndian.AppendUint64(buf, v)
 		}
 	}
+	buf = binary.LittleEndian.AppendUint64(buf, seal.applied)
+	buf = append(buf, seal.id[:]...)
+	f := &pair.Left.Fence
+	binding := SplitCaptureBindingDigest(f.Binding)
+	buf = append(buf, binding[:]...)
+	buf = binary.LittleEndian.AppendUint64(buf, f.LastTerm)
+	buf = binary.LittleEndian.AppendUint64(buf, f.ReplicaSetVersion)
+	buf = append(buf, f.RelationManifestDigest[:]...)
+	buf = append(buf, f.LastEntryDigest[:]...)
+	buf = append(buf, f.DataChainDigest[:]...)
+	buf = append(buf, f.SnapshotBaseDigest[:]...)
 	keyID := sha256.Sum256(j.Key[:])
 	if scratch.mac == nil || scratch.keyID != keyID {
 		scratch.mac = hmac.New(sha256.New, j.Key[:])
@@ -77,9 +116,9 @@ func (j *RequestLedgerSplitJournal) seal(pair *RequestLedgerSplitPair, scratch *
 	mac.Sum(buf)
 }
 
-func (j *RequestLedgerSplitJournal) publish(pair *RequestLedgerSplitPair, scratch *splitJournalScratch) error {
+func (j *RequestLedgerSplitJournal) publish(pair *RequestLedgerSplitPair, seal splitSeal, scratch *splitJournalScratch) error {
 	var prev [splitJournalRecordBytes]byte
-	j.seal(pair, scratch)
+	j.seal(pair, seal, scratch)
 	frame := &scratch.frame
 	raw, found, err := j.Table.AppendRaw(prev[:0], splitJournalKey)
 	if err != nil {
@@ -94,12 +133,24 @@ func (j *RequestLedgerSplitJournal) publish(pair *RequestLedgerSplitPair, scratc
 }
 
 // RecoverRequestLedgerSplit reopens the last complete checkpoint under the
-// expected successor identities. A source advance or a crash between either
-// stage flush and journal publication requires a new checkpoint. The stages
-// remain reusable. This check is not a replicated source freeze.
+// expected successor identities. An unsealed image requires the exact source
+// cut. A sealed image survives later control entries while the original
+// permanent drain remains active. A restart always verifies both tables.
 func (m *Machine) RecoverRequestLedgerSplit(ctx context.Context, j *RequestLedgerSplitJournal, lhs, rhs *durable.Table, scratch *RequestLedgerSplitScratch) (RequestLedgerSplitPair, error) {
+	return m.recoverLedgerSplit(ctx, j, lhs, rhs, scratch, splitExact)
+}
+
+type splitCheck uint8
+
+const (
+	splitExact splitCheck = iota
+	splitPrivateCopy
+	splitFreeze
+)
+
+func (m *Machine) recoverLedgerSplit(ctx context.Context, j *RequestLedgerSplitJournal, lhs, rhs *durable.Table, scratch *RequestLedgerSplitScratch, check splitCheck) (RequestLedgerSplitPair, error) {
 	var zero, p RequestLedgerSplitPair
-	if m == nil || ctx == nil || lhs == nil || rhs == nil || lhs == rhs || scratch == nil || !j.valid(lhs, rhs) {
+	if m == nil || ctx == nil || lhs == nil || rhs == nil || lhs == rhs || scratch == nil || !j.valid(lhs, rhs) || lhs.SyncsDeferred() || rhs.SyncsDeferred() {
 		return zero, ErrRequestLedgerRead
 	}
 	if err := ctx.Err(); err != nil {
@@ -126,6 +177,16 @@ func (m *Machine) RecoverRequestLedgerSplit(ctx context.Context, j *RequestLedge
 	m.mu.RLock()
 	fence := m.transactionRecoveryFenceLocked()
 	m.mu.RUnlock()
+	tail := raw[splitJournalImageBytes:]
+	seal := splitSeal{applied: binary.LittleEndian.Uint64(tail)}
+	copy(seal.id[:], tail[8:40])
+	fence.Applied = binary.LittleEndian.Uint64(raw[:8])
+	fence.LastTerm = binary.LittleEndian.Uint64(tail[72:])
+	fence.ReplicaSetVersion = binary.LittleEndian.Uint64(tail[80:])
+	copy(fence.RelationManifestDigest[:], tail[88:120])
+	copy(fence.LastEntryDigest[:], tail[120:152])
+	copy(fence.DataChainDigest[:], tail[152:184])
+	copy(fence.SnapshotBaseDigest[:], tail[184:216])
 	for _, im := range [...]*RequestLedgerSplitImage{&p.Left, &p.Right} {
 		im.Fence = fence
 		copy(im.Digest[:], buf[:32])
@@ -135,13 +196,28 @@ func (m *Machine) RecoverRequestLedgerSplit(ctx context.Context, j *RequestLedge
 			buf = buf[8:]
 		}
 	}
-	j.seal(&p, &scratch.journal)
+	j.seal(&p, seal, &scratch.journal)
 	expected := &scratch.journal.frame
-	if !hmac.Equal(expected[:], raw) || !j.accepts(fence.Binding) {
+	if !hmac.Equal(expected[:], raw) || !j.accepts(fence.Binding) || !p.valid() {
 		return zero, ErrInconsistentSnapshot
 	}
-	if err := m.CheckRequestLedgerSplit(ctx, &p, lhs, rhs, scratch); err != nil {
+	cached := scratch.journal.matches(m, &p, lhs, rhs)
+	if !cached {
+		if err := p.verifyTables(ctx, lhs, rhs, scratch); err != nil {
+			return zero, err
+		}
+	}
+	// Source writes during the six private copies must not force a restart.
+	// Only the worker that verified this checkpoint may use the older cut,
+	// and only to build non-serving roots. Final release still authenticates
+	// the frozen source and reconciles every changed image.
+	if check == splitPrivateCopy && cached {
+		return p, nil
+	}
+	if err := m.checkSplitState(ctx, &p, seal, check == splitFreeze && cached); err != nil {
 		return zero, err
 	}
+	scratch.journal.remember(m, &p, lhs, rhs)
+	scratch.journal.recoveredSeal = seal
 	return p, nil
 }

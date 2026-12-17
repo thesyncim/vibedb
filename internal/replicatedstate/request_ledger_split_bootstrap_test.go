@@ -161,12 +161,45 @@ func TestRequestLedgerSplitBootstrap(t *testing.T) {
 		}
 	}
 	small := newLedgerBootstrapFixture(t, j.Left, pair.Left.Child)
-	small.machine.options.TxnLimits.MaxDocuments = int(pair.Left.Rows)
-	if p, err := small.machine.BootstrapRequestLedgerSplit(t.Context(), source, j, a, b, &scratch); p.Valid() || !errors.Is(err, ErrInvalidOptions) {
-		t.Fatal("oversized import", err)
+	// Force a durable cut after two issuer rows, then stop before the
+	// next transaction. No ordinary open or live read may observe the prefix.
+	small.machine.options.TxnLimits.MaxDocuments = 4
+	ctx := cancelAfterLedgerChunk{Context: t.Context(), child: small.machine}
+	if p, e := small.machine.BootstrapRequestLedgerSplit(ctx, source, j, a, b, &scratch); p.Valid() || !errors.Is(e, context.Canceled) {
+		t.Fatal("cancel", e)
 	}
-	if usage, err := small.machine.RequestLedgerUsage(); err != nil || usage.Rows != 0 {
-		t.Fatal("partial import", err)
+	if small.system.Table.Len() != 4 {
+		t.Fatalf("prefix rows: %d", small.system.Table.Len())
+	}
+	if _, e := small.machine.ApplyNormal(normalMeta(2), nil); !errors.Is(e, ErrLedgerImportPending) {
+		t.Fatal("partial apply", e)
+	}
+	if _, e := small.machine.RequestLedgerUsage(); !errors.Is(e, ErrLedgerImportPending) {
+		t.Fatal("partial usage", e)
+	}
+	if _, e := Open(small.binding, small.bootstrap, small.system, UserTable{Name: "docs", Target: small.user}, small.log, small.machineOptions); !errors.Is(e, ErrLedgerImportPending) {
+		t.Fatal("serving partial", e)
+	}
+	small.machineOptions.ResumeLedgerBootstrap = true
+	recovered, _ := crashReopenWALBackedFixture(t, small, 4096)
+	if _, e := recovered.machine.RouteGateStatus(); !errors.Is(e, ErrLedgerImportPending) {
+		t.Fatal("partial status", e)
+	}
+	recovered.machine.options.TxnLimits.MaxDocuments = 4
+	resumed, e := recovered.machine.BootstrapRequestLedgerSplit(t.Context(), source, j, a, b, &scratch)
+	if e != nil || !resumed.Valid() || resumed.Image() != pair.Left {
+		t.Fatal("resume", e)
+	}
+	recovered.machineOptions.ResumeLedgerBootstrap = false
+	finished, _ := crashReopenWALBackedFixture(t, recovered, 4096)
+	if usage, e := finished.machine.RequestLedgerUsage(); e != nil || usage.Rows != pair.Left.Rows {
+		t.Fatal("final usage", usage, e)
+	}
+	if _, e := finished.machine.ApplyNormal(normalMeta(2), nil); e != nil {
+		t.Fatal(e)
+	}
+	if ack, e := finished.machine.BootstrapRequestLedgerSplit(t.Context(), source, j, a, b, &scratch); e != nil || ack != resumed {
+		t.Fatal("lost reply after startup", e)
 	}
 	wrong := newLedgerBootstrapFixture(t, j.Left, pair.Right.Child)
 	if p, err := wrong.machine.BootstrapRequestLedgerSplit(t.Context(), source, j, a, b, &scratch); p.Valid() || !errors.Is(err, ErrWrongBinding) {
@@ -186,4 +219,16 @@ func BenchmarkRequestLedgerSplitBootstrapVerify(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+type cancelAfterLedgerChunk struct {
+	context.Context
+	child *Machine
+}
+
+func (c cancelAfterLedgerChunk) Err() error {
+	if c.child.ledgerImporting.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
 }

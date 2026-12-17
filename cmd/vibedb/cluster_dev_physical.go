@@ -483,6 +483,7 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 	// group identities. This prevents a partial physical inventory from becoming
 	// a routable fresh cluster.
 	if _, err := os.Stat(manifest.CatalogPath); errors.Is(err, os.ErrNotExist) {
+		manifest.genesisProof = &devGenesisProof{}
 		if err := writeDevPhysicalCatalog(manifest); err != nil {
 			return err
 		}

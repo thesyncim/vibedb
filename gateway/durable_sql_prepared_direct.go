@@ -393,20 +393,26 @@ func (executor *DurableSQLRequestExecutor) retryDirectOutcome(
 			// An archived success can settle a removed parent. Never
 			// re-propose the parent's command on a successor.
 			if errors.Is(err, ErrReplicatedRoute) && executor.localCommit != nil {
-				lease := executor.planner.catalog.pinCurrent()
-				if lease.generation > originalGeneration && lease.snapshot.certifiesDirectSplit(request.Target.Route) {
-					receipt, ok := executor.localDirectCommit(recoveryCtx, request)
-					if ok {
-						lease.release()
-						return lease.generation, request, receipt, nil
+				// Inspect immutable metadata without holding up generation
+				// drains during an archive read. Recheck before accepting it.
+				snap := executor.planner.catalog.Current()
+				if snap != nil && snap.Generation() > originalGeneration && snap.certifiesDirectSplit(request.Target.Route) {
+					if receipt, ok := executor.directCommitReceipt(recoveryCtx, request, snap); ok && executor.planner.catalog.Current() == snap {
+						return snap.Generation(), request, receipt, nil
 					}
 				}
-				lease.release()
 			}
 			return catalogGeneration, request, direct, errors.Join(raftservice.ErrOutcomeUnknown, err)
 		}
+		var split *Snapshot
+		if target.Route.Command.OwnershipEpoch > request.Target.Route.Command.OwnershipEpoch {
+			current := executor.planner.catalog.Current()
+			if current != nil && current.Generation() == catalogGeneration {
+				split = current
+			}
+		}
 		request.Target = target
-		if receipt, ok := executor.localDirectCommit(recoveryCtx, request); ok {
+		if receipt, ok := executor.directCommitReceipt(recoveryCtx, request, split); ok && (split == nil || executor.planner.catalog.Current() == split) {
 			return catalogGeneration, request, receipt, nil
 		}
 		direct, err = executor.data.DirectMutateRecovering(recoveryCtx, request)
@@ -525,6 +531,12 @@ func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
 	if _, present := s.replicatedShardAt(old.Distribution, old.Shard); present {
 		return false
 	}
+	return s.visitDirectChildren(old, nil)
+}
+
+// Only certified immediate children hold archives for this parent. Looking
+// for a positive receipt does not give a child authority to apply a retry.
+func (s *Snapshot) visitDirectChildren(old ReplicatedRoute, visit func(ReplicatedEndpoint) bool) bool {
 	for i := range s.replicatedShards {
 		child := &s.replicatedShards[i]
 		o := child.splitOrigin
@@ -536,7 +548,14 @@ func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
 		}
 		r, l, f := o.ChildAuthority(old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest)
 		if r == child.rangeIdentity && l == child.lineageDigest && f == child.forwardingDigest {
-			return true
+			if visit == nil {
+				return true
+			}
+			for _, endpoint := range s.replicatedReplicas[child.replicaBase : int(child.replicaBase)+int(child.replicaCount)] {
+				if visit(endpoint) {
+					return true
+				}
+			}
 		}
 	}
 	return false

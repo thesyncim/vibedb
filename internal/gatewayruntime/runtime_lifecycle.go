@@ -77,7 +77,11 @@ func (runtime *Runtime) runServe() {
 			runtime.setServeError(err)
 			return
 		}
-		pg, err := servePGServer(runtime.ctx, runtime.pgPrepared, *runtime.pgOptions, logf, runtime.frontend)
+		pg, err := servePGServer(runtime.ctx, runtime.pgPrepared, *runtime.pgOptions, logf, runtime.frontend, runtime.pgPort)
+		if runtime.pgPort != nil {
+			runtime.setDrainError(runtime.pgPort.close())
+			runtime.pgPort = nil
+		}
 		if err != nil {
 			if owned := runtime.notifyBus.Swap(nil); owned != nil {
 				_ = owned.Close()
@@ -388,6 +392,10 @@ func (runtime *Runtime) waitOptionalServices() {
 	if runtime == nil {
 		return
 	}
+	if runtime.pgPort != nil {
+		runtime.setDrainError(runtime.pgPort.close())
+		runtime.pgPort = nil
+	}
 	// PostgreSQL sessions can retain reply leases and native write outboxes.
 	// Join sessions before closing writers, then stop every controller/observer
 	// before a live catalog session rollover or terminal seed handoff is retired.
@@ -582,6 +590,11 @@ func (runtime *Runtime) preparePostgreSQL() error {
 	runtime.pg = server
 	runtime.pgPrepared = server
 	if runtime.config.Prepared != nil {
+		if writer.direct != nil {
+			if err := writer.direct.prepareFirstIssuer(runtime.ctx); err != nil {
+				return fmt.Errorf("private SQL issuer readiness: %w", err)
+			}
+		}
 		if err := checkPrivatePG(runtime.ctx, server, *runtime.pgOptions); err != nil {
 			return fmt.Errorf("private SQL readiness: %w", err)
 		}

@@ -29,6 +29,33 @@ type devCatalogGenesisPlan struct {
 	CombinedDigest             string `json:"combined_digest"`
 }
 
+// A proof lives only during one fresh bootstrap. Resume always decodes
+// persisted records. Re-read and authenticate the files at each boundary.
+type devGenesisProof struct {
+	catalog         gateway.DurableCatalogPublication
+	directoryDigest [sha256.Size]byte
+	records         []gateway.NodeRecord
+}
+
+func (proof *devGenesisProof) loadCatalog(path string) (*gateway.Snapshot, error) {
+	if proof == nil {
+		return gateway.LoadSnapshot(path)
+	}
+	raw, err := readDevFile(path, gateway.RestoreCatalogReadAdmissionBytes)
+	if err != nil {
+		return nil, err
+	}
+	return proof.verifyCatalog(raw)
+}
+
+func (proof *devGenesisProof) verifyCatalog(raw []byte) (*gateway.Snapshot, error) {
+	snapshot, ok := proof.catalog.MatchImage(raw)
+	if !ok {
+		return nil, errDevCluster
+	}
+	return snapshot, nil
+}
+
 func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 	if cluster.CatalogPath == "" || len(cluster.NodeManifests) == 0 {
 		return errDevCluster
@@ -37,7 +64,12 @@ func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 	if err != nil {
 		return err
 	}
-	snapshot, err := gateway.LoadSnapshot(cluster.CatalogPath)
+	var snapshot *gateway.Snapshot
+	if cluster.genesisProof != nil {
+		snapshot, err = cluster.genesisProof.verifyCatalog(catalogRaw)
+	} else {
+		snapshot, err = gateway.LoadSnapshot(cluster.CatalogPath)
+	}
 	if err != nil || snapshot.Generation() != 1 {
 		return errors.Join(errDevCluster, err)
 	}
@@ -47,12 +79,19 @@ func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 		return err
 	}
 	var records []gateway.NodeRecord
-	if err := vibejson.Unmarshal(directoryRaw, &records); err != nil || len(records) == 0 {
-		return errors.Join(errDevCluster, err)
-	}
-	canonicalDirectory, err := vibejson.Marshal(&records)
-	if err != nil || !bytes.Equal(canonicalDirectory, directoryRaw) {
-		return errors.Join(errDevCluster, err)
+	if proof := cluster.genesisProof; proof != nil && len(proof.records) != 0 {
+		if sha256.Sum256(directoryRaw) != proof.directoryDigest {
+			return errDevCluster
+		}
+		records = proof.records
+	} else {
+		if err := vibejson.Unmarshal(directoryRaw, &records); err != nil || len(records) == 0 {
+			return errors.Join(errDevCluster, err)
+		}
+		canonicalDirectory, err := vibejson.Marshal(&records)
+		if err != nil || !bytes.Equal(canonicalDirectory, directoryRaw) {
+			return errors.Join(errDevCluster, err)
+		}
 	}
 	if _, err := gateway.BuildReplicatedCatalogGenesisMutations(snapshot, records); err != nil {
 		return errors.Join(errDevCluster, err)

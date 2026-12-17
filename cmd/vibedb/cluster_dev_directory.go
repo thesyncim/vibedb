@@ -27,7 +27,7 @@ func writeDevInitialNodeDirectory(cluster devClusterManifest, issued map[string]
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	snapshot, err := gateway.LoadSnapshot(cluster.CatalogPath)
+	snapshot, err := cluster.genesisProof.loadCatalog(cluster.CatalogPath)
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,14 @@ func writeDevInitialNodeDirectory(cluster devClusterManifest, issued map[string]
 	if err != nil {
 		return err
 	}
-	return writeDevExclusive(path, raw, 0600)
+	if err := writeDevExclusive(path, raw, 0600); err != nil {
+		return err
+	}
+	if proof := cluster.genesisProof; proof != nil {
+		proof.directoryDigest = sha256.Sum256(raw)
+		proof.records = records
+	}
+	return nil
 }
 
 func (id devIssuedIdentity) matches(cert, key, roots string) bool {

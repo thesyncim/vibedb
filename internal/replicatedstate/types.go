@@ -425,6 +425,10 @@ func (t TableTarget) validate() error {
 // Options fixes the cross-table and bounded-session admission profile.
 // Zero values fail closed.
 type Options struct {
+	// ResumeLedgerBootstrap permits opening a private, partially imported
+	// successor for BootstrapRequestLedgerSplit only. Normal serving must
+	// omit it. No ledger reads or applies are allowed while importing.
+	ResumeLedgerBootstrap bool
 	// BootstrapRows permits only a verified single-table image at genesis.
 	BootstrapRows uint64
 	TxnLimits     durable.TxnLimits

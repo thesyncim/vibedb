@@ -81,23 +81,37 @@ func (m *Machine) refuseLedgerFreeze(c routegate.Command, class replication.Comm
 }
 
 // FrozenRequestLedgerSplit verifies the durable transfer and the irreversible
-// topology gate at the same applied cut. A caller must still authenticate the
+// topology gate. A verified live checkpoint may precede the gate only when
+// no intervening entry changed ledger rows. A caller must authenticate the
 // source quorum and publish through the catalog CAS.
 func (m *Machine) FrozenRequestLedgerSplit(ctx context.Context, journal *RequestLedgerSplitJournal, lhs, rhs *durable.Table, scratch *RequestLedgerSplitScratch) (RequestLedgerSplitPair, routegate.DrainRecord, error) {
 	var zero RequestLedgerSplitPair
-	p, err := m.RecoverRequestLedgerSplit(ctx, journal, lhs, rhs, scratch)
+	p, err := m.recoverLedgerSplit(ctx, journal, lhs, rhs, scratch, splitFreeze)
 	if err != nil {
 		return zero, routegate.DrainRecord{}, err
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if err = m.checkUsable(); err != nil {
+		m.mu.RUnlock()
 		return zero, routegate.DrainRecord{}, err
 	}
 	d := m.routeGate.Status().Drain
+	now := m.transactionRecoveryFenceLocked()
+	m.mu.RUnlock()
 	expected, err := RequestLedgerSplitFreeze(p.Left.Parent, p.Left.Child, p.Right.Child, SplitCaptureBindingDigest(journal.Left), SplitCaptureBindingDigest(journal.Right), d.Epoch)
-	if err != nil || d.State != routegate.DrainActive || d.Identity != expected.Identity || d.Binding != expected.Binding || m.transactionRecoveryFenceLocked() != p.Left.Fence {
+	if err != nil || d.State != routegate.DrainActive || d.Identity != expected.Identity || d.Binding != expected.Binding {
 		return zero, routegate.DrainRecord{}, ErrWrongBinding
+	}
+	// Check again after observing the gate. If it was acquired concurrently
+	// with recovery, a last admitted ledger command invalidates the live copy.
+	if err = m.checkSplitState(ctx, &p, scratch.journal.recoveredSeal, true); err != nil {
+		return zero, routegate.DrainRecord{}, err
+	}
+	if scratch.journal.recoveredSeal.applied == 0 {
+		seal := splitSeal{applied: now.Applied, id: d.Identity}
+		if err = journal.publish(&p, seal, &scratch.journal); err != nil {
+			return zero, routegate.DrainRecord{}, err
+		}
 	}
 	return p, d, nil
 }

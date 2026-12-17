@@ -112,17 +112,23 @@ type receiptScratch struct {
 
 var receiptScratchPool = sync.Pool{New: func() any { return new(receiptScratch) }}
 
-// SplitCommitReceipt returns only exact positive evidence. An absent, torn
-// or stale archive never authorizes re-execution.
-func SplitCommitReceipt(r io.ReaderAt, size int64, cmd replication.CommandView, manifest [32]byte) (int64, bool) {
-	if size <= 0 || size%splitReceiptBytes != 0 || cmd.Kind() != replication.CommandTransaction || manifest == ([32]byte{}) {
-		return 0, false
+// SplitReceiptChallenge binds one issuer lane to one exact logical operation.
+// It contains no SQL text, keys, values or credentials.
+type SplitReceiptChallenge struct {
+	Lane                       distributedtxn.ID
+	Binding, Manifest, Command [32]byte
+}
+type SplitReceiptProof = [splitReceiptBytes]byte
+
+func NewSplitReceiptChallenge(cmd replication.CommandView, manifest [32]byte) (SplitReceiptChallenge, bool) {
+	if cmd.Kind() != replication.CommandTransaction || manifest == ([32]byte{}) {
+		return SplitReceiptChallenge{}, false
 	}
 	ws := receiptScratchPool.Get().(*receiptScratch)
 	defer receiptScratchPool.Put(ws)
 	nested, err := cmd.OpenTransactionInto(ws.scopes[:])
 	if err != nil {
-		return 0, false
+		return SplitReceiptChallenge{}, false
 	}
 	c := nested.Command()
 	if c.Operation != distributedtxn.ReplicatedApplySingleTarget || c.Role != distributedtxn.ReplicatedRoleTarget ||
@@ -130,40 +136,68 @@ func SplitCommitReceipt(r io.ReaderAt, size int64, cmd replication.CommandView, 
 		replication.ID128(c.Target.CoordinatorGroup) != cmd.GroupID ||
 		replication.ID128(c.Target.CoordinatorShardIncarnation) != cmd.ShardIncarnation ||
 		c.Target.CoordinatorAllocation != cmd.AllocationGeneration {
+		return SplitReceiptChallenge{}, false
+	}
+	binding := splitReceiptBinding(Binding{
+		ClusterID:              cmd.ClusterID,
+		ClusterIncarnation:     cmd.ClusterIncarnation,
+		TopologyRecoveryEpoch:  cmd.TopologyRecoveryEpoch,
+		Distribution:           string(cmd.Distribution),
+		Shard:                  string(cmd.Shard),
+		AllocationGeneration:   cmd.AllocationGeneration,
+		ShardIncarnation:       cmd.ShardIncarnation,
+		GroupID:                cmd.GroupID,
+		ActivePolicyGeneration: cmd.ActivePolicyGeneration,
+		ProtectionEpoch:        cmd.ProtectionEpoch,
+		SchemaGeneration:       cmd.SchemaGeneration,
+	})
+
+	return SplitReceiptChallenge{Lane: c.ID, Binding: binding, Manifest: manifest, Command: LogicalCommandDigest(cmd)}, true
+}
+
+func (q SplitReceiptChallenge) Verify(record *SplitReceiptProof) (int64, bool) {
+	if record == nil || q.Lane == (distributedtxn.ID{}) || q.Binding == ([32]byte{}) || q.Manifest == ([32]byte{}) || q.Command == ([32]byte{}) || !bytes.Equal(q.Lane[:], record[:16]) {
 		return 0, false
 	}
-	record := &ws.record
+	seal := splitReceiptSeal(record, q.Binding, q.Manifest, q.Command)
+	rows := int64(binary.LittleEndian.Uint64(record[16:24]))
+	if rows < 0 || !bytes.Equal(seal[:], record[24:]) {
+		return 0, false
+	}
+	return rows, true
+}
+
+// Lookup reads into caller-owned scratch. Only a verified record may be
+// returned to the caller. Never return bytes from a failed search.
+func (q SplitReceiptChallenge) Lookup(r io.ReaderAt, size int64, record *SplitReceiptProof) (int64, bool) {
+	if size <= 0 || size%splitReceiptBytes != 0 || record == nil || r == nil {
+		return 0, false
+	}
 	for lo, hi := int64(0), size/splitReceiptBytes; lo < hi; {
 		mid := lo + (hi-lo)/2
 		if n, err := r.ReadAt(record[:], mid*splitReceiptBytes); err != nil || n != len(record) {
 			return 0, false
 		}
-		switch bytes.Compare(record[:16], c.ID[:]) {
+		switch bytes.Compare(record[:16], q.Lane[:]) {
 		case -1:
 			lo = mid + 1
 		case 1:
 			hi = mid
 		default:
-			binding := splitReceiptBinding(Binding{
-				ClusterID:              cmd.ClusterID,
-				ClusterIncarnation:     cmd.ClusterIncarnation,
-				TopologyRecoveryEpoch:  cmd.TopologyRecoveryEpoch,
-				Distribution:           string(cmd.Distribution),
-				Shard:                  string(cmd.Shard),
-				AllocationGeneration:   cmd.AllocationGeneration,
-				ShardIncarnation:       cmd.ShardIncarnation,
-				GroupID:                cmd.GroupID,
-				ActivePolicyGeneration: cmd.ActivePolicyGeneration,
-				ProtectionEpoch:        cmd.ProtectionEpoch,
-				SchemaGeneration:       cmd.SchemaGeneration,
-			})
-			seal := splitReceiptSeal(record, binding, manifest, LogicalCommandDigest(cmd))
-			rows := int64(binary.LittleEndian.Uint64(record[16:24]))
-			if rows < 0 || !bytes.Equal(seal[:], record[24:]) {
-				return 0, false
-			}
-			return rows, true
+			return q.Verify(record)
 		}
 	}
 	return 0, false
+}
+
+// SplitCommitReceipt returns only exact positive evidence. An absent, torn
+// or stale archive never authorizes re-execution.
+func SplitCommitReceipt(r io.ReaderAt, size int64, cmd replication.CommandView, manifest [32]byte) (int64, bool) {
+	q, ok := NewSplitReceiptChallenge(cmd, manifest)
+	if !ok {
+		return 0, false
+	}
+	ws := receiptScratchPool.Get().(*receiptScratch)
+	defer receiptScratchPool.Put(ws)
+	return q.Lookup(r, size, &ws.record)
 }

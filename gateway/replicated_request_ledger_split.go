@@ -214,5 +214,5 @@ func (a *ReplicatedCatalogAuthority) PublishRequestLedgerSplit(ctx context.Conte
 			return ErrReplicatedCatalogConflict
 		}
 	}
-	return a.publishCatalogHead(ctx, base.Generation(), t.next, base)
+	return a.publishCatalogHead(ctx, base.Generation(), t.next, base, &p)
 }

@@ -247,6 +247,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			return err
 		}
 
+		declarations := make([]devTableProvision, 0, len(j.Schemas))
 		images := make(map[string]dbimage.File)
 		for _, ddl := range j.Schemas {
 			decl, e := declareDevTableSchema(ddl, nil)
@@ -261,6 +262,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			if j.Images != nil && j.Images[decl.Table] != image {
 				return errors.New("source changed after interruption, use a fresh root")
 			}
+			declarations = append(declarations, decl)
 			images[decl.Table] = image
 		}
 		if len(images) != len(tables) {
@@ -276,14 +278,16 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			}
 			return nil
 		}
-		for i, s := range j.Schemas {
-			file := filepath.Join(dir, fmt.Sprintf("%d.sql", i))
-			if err = replaceDevFile(file, []byte(s)); err != nil {
-				return err
-			}
-			if err = ensureDevTables(root, shard, &cluster, file, nil); err != nil {
-				return err
-			}
+		// The job already persists the original SQL. Pass the declarations
+		// directly and prepare the inventory once, including on resume.
+		inventoryPath := filepath.Join(root, "tables.vibejson")
+		inventory, err := readDevTableInventory(inventoryPath)
+		if err != nil {
+			return err
+		}
+		cluster.additionalCatalogs = nil
+		if err := ensureDevPhysicalTables(root, shard, &cluster, declarations, inventoryPath, inventory); err != nil {
+			return err
 		}
 		if err := verifyPromotion(&j, tables); err != nil {
 			return err

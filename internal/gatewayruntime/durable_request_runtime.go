@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -17,6 +18,9 @@ var durableRequestServiceTenant = [...]byte{
 	'v', 'i', 'b', 'e', 'd', 'b', '/', 's', 'y', 's', 't', 'e', 'm', '/',
 	'r', 'e', 'q', 'u', 'e', 's', 't', '-', 'l', 'e', 'd', 'g', 'e', 'r', 0,
 }
+
+// ReceiptOpener borrows an authenticated stream from the gateway control pool.
+type ReceiptOpener func(context.Context, gateway.ReplicatedEndpoint) (rafttransport.PeerConnection, error)
 
 type replicatedDurableRuntimeOptions struct {
 	LocalCommit    gateway.DirectCommitLookup
@@ -42,7 +46,7 @@ func newReplicatedDurableRuntime(
 		options.AckKey == (gateway.DurableRequestAckDerivationKey{}) || options.JournalBase == "" {
 		return nil, errInvalidDurableRequestAdapter
 	}
-	topologyHolder, err := gateway.NewCatalogDurableRequestLedgerTopologyHolder(options.Catalog)
+	topologyHolder, err := options.CatalogControl.RequestLedgerDirectory()
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}
@@ -146,7 +150,7 @@ func bindDirectCommitTenant(lookup gateway.DirectCommitLookup) gateway.DirectCom
 	if lookup == nil {
 		return nil
 	}
-	return func(ctx context.Context, view replication.CommandView, manifest [32]byte) (int64, bool) {
+	return func(ctx context.Context, view replication.CommandView, manifest [32]byte, peer gateway.ReplicatedEndpoint) (int64, bool) {
 		auth, ok := serviceauthz.FromContext(ctx)
 		if !ok {
 			return 0, false
@@ -155,6 +159,6 @@ func bindDirectCommitTenant(lookup gateway.DirectCommitLookup) gateway.DirectCom
 		if err != nil || !bytes.Equal(tenant[:], view.Tenant) {
 			return 0, false
 		}
-		return lookup(ctx, view, manifest)
+		return lookup(ctx, view, manifest, peer)
 	}
 }
