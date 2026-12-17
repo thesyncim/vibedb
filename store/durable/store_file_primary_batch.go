@@ -510,6 +510,14 @@ func (c *Table) primaryBatchShouldSkipInsertOverlay(
 	return newInserts > majority, nil
 }
 
+// Indexed batches can keep a single bucket in the overlay across a split
+// when the structural commit owns both the root and the journal cut.
+func (c *Table) canSplitIndexedOverlay() bool {
+	return c.primaryExactActive() && c.syncJournalLane() &&
+		c.checkpointGroup.Load() == nil && !c.journalReplaying &&
+		!c.journalBypass && c.journalEnabled() && !c.isColumnar()
+}
+
 func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 	conditional bool,
@@ -526,7 +534,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 	c.batchOverlayFilledEmpty = c.batchOverlayFilledEmpty[:0]
 	c.batchOverlayPlanned = false
-	if len(batch.entries) > 32 {
+	if len(batch.entries) > 32 && (conditional || !c.canSplitIndexedOverlay()) {
 		skip, skipErr := c.primaryBatchShouldSkipInsertOverlay(state, batch)
 		if skipErr != nil {
 			return stagedPrimaryBatch{}, true, false, skipErr
@@ -1542,6 +1550,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 					continue
 				}
 				return stagedPrimaryBatch{}, errors.Join(buildErr, splitErr)
+			}
+			// Re-plan directly into the new range. Starting it with a
+			// deferred parent would force a checkpoint at the next split.
+			if !conditional && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
+				c.absorbOverlayOnCOW = false
+				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
+					return staged, err
+				}
 			}
 			continue
 		}

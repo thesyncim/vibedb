@@ -990,3 +990,34 @@ func BenchmarkPrimaryBatchTopologyPlan(b *testing.B) {
 		}
 	}
 }
+
+func TestPrimaryBatchTopologyIndexedSplitSyncs(t *testing.T) {
+	const batchSize = 64
+	options := primaryLargeTopologyOptions(batchSize)
+	options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+	table, _ := openBatchTable(t, options)
+	before := table.Stats()
+	const batches = 16
+	for batchID := range batches {
+		if err := table.Update(func(batch *WriteBatch) error {
+			for i := range batchSize {
+				id := batchID*batchSize + i
+				if err := batch.Put(fmt.Appendf(nil, "%06d", id), fmt.Appendf(nil, `{"tag":"%04x"}`, id)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := table.Stats()
+	roots := after.DeviceRootSyncs - before.DeviceRootSyncs
+	records := after.JournalRecordSyncs - before.JournalRecordSyncs
+	t.Logf("data=%d roots=%d records=%d headers=%d", after.DeviceDataBarrierSyncs-before.DeviceDataBarrierSyncs, roots, records, after.JournalHeaderSyncs-before.JournalHeaderSyncs)
+	// Each split publishes one root covering all prior acknowledged rows.
+	// Every logical batch still has its own recovery journal fence.
+	if roots != 3 || records != batches {
+		t.Fatalf("got %d roots, %d record syncs", roots, records)
+	}
+}

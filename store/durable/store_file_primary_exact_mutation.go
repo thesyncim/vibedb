@@ -109,6 +109,19 @@ func (c *Table) deriveBucketExactContribution(
 	byIndex []exactBucketIndexContribution,
 	err error,
 ) {
+	return c.derivePublishedContribution(leafPage, bucket, bounds, nil)
+}
+
+// rows, when supplied, includes published overlay changes at their original
+// posting slots. The sealed page alone would miss those postings.
+func (c *Table) derivePublishedContribution(
+	leafPage []byte, bucket storeio.BucketID,
+	bounds storeio.CommonPrimaryLeafBounds, rows []storeio.CommonPrimaryLeafRecord,
+) (
+	bucketLive [4]uint64,
+	byIndex []exactBucketIndexContribution,
+	err error,
+) {
 	indexes := c.options.indexes
 	byIndex = make([]exactBucketIndexContribution, len(indexes))
 	for i := range byIndex {
@@ -120,57 +133,71 @@ func (c *Table) deriveBucketExactContribution(
 	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
-	_, err = storeio.VisitPrimaryLeafPostingRows(
-		leafPage, c.storeID, bucket, bounds, nil,
-		func(slot uint8, _, raw []byte, overflow bool) error {
-			if overflow {
-				// The row stores its value out of line, so raw is the chain head
-				// descriptor, not the document. Resolve the value through the shared
-				// overflow reader and index the reassembled document exactly as an
-				// inline row: term derivation is a pure function of the value bytes,
-				// so an out-of-line value contributes the identical postings a fitting
-				// one would. The chain is cache-resident here (volatile on the buffered
-				// lane, durable after checkpoint), so resolution reads no device.
-				resolved, resolveErr := c.appendPrimaryOverflowValue(
-					c.overflowValueScratch[:0],
-					storeio.DecodePrimaryOverflowRef(raw), bounds,
-				)
-				if resolveErr != nil {
-					return resolveErr
-				}
-				c.overflowValueScratch = resolved
-				raw = resolved
+	visit := func(slot uint8, _, raw []byte, overflow bool) error {
+		if overflow {
+			// The row stores its value out of line, so raw is the chain head
+			// descriptor, not the document. Resolve the value through the shared
+			// overflow reader and index the reassembled document exactly as an
+			// inline row: term derivation is a pure function of the value bytes,
+			// so an out-of-line value contributes the identical postings a fitting
+			// one would. The chain is cache-resident here (volatile on the buffered
+			// lane, durable after checkpoint), so resolution reads no device.
+			resolved, resolveErr := c.appendPrimaryOverflowValue(
+				c.overflowValueScratch[:0],
+				storeio.DecodePrimaryOverflowRef(raw), bounds,
+			)
+			if resolveErr != nil {
+				return resolveErr
 			}
-			quadrant := slot >> 6
-			bit := uint64(1) << uint(slot&63)
-			bucketLive[quadrant] |= bit
-			for indexID, exact := range indexes {
-				key, present, termErr := appendPrimaryExactDocumentTerm(
-					canonical[:0], components[:], exact, raw,
-				)
-				if termErr != nil {
-					return termErr
-				}
-				if !present {
-					continue
-				}
-				contrib := &byIndex[indexID]
-				termID, exists := contrib.index[string(key)]
-				if !exists {
-					termID = uint16(len(contrib.masks))
-					start := len(contrib.keyArena)
-					contrib.keyArena = append(contrib.keyArena, key...)
-					stored := byteview.String(
-						contrib.keyArena[start:len(contrib.keyArena):len(contrib.keyArena)],
-					)
-					contrib.index[stored] = termID
-					contrib.masks = append(contrib.masks, [4]uint64{})
-				}
-				contrib.masks[termID][quadrant] |= bit
+			c.overflowValueScratch = resolved
+			raw = resolved
+		}
+		quadrant := slot >> 6
+		bit := uint64(1) << uint(slot&63)
+		bucketLive[quadrant] |= bit
+		for indexID, exact := range indexes {
+			key, present, termErr := appendPrimaryExactDocumentTerm(
+				canonical[:0], components[:], exact, raw,
+			)
+			if termErr != nil {
+				return termErr
 			}
-			return nil
-		},
-	)
+			if !present {
+				continue
+			}
+			contrib := &byIndex[indexID]
+			termID, exists := contrib.index[string(key)]
+			if !exists {
+				termID = uint16(len(contrib.masks))
+				start := len(contrib.keyArena)
+				contrib.keyArena = append(contrib.keyArena, key...)
+				stored := byteview.String(
+					contrib.keyArena[start:len(contrib.keyArena):len(contrib.keyArena)],
+				)
+				contrib.index[stored] = termID
+				contrib.masks = append(contrib.masks, [4]uint64{})
+			}
+			contrib.masks[termID][quadrant] |= bit
+		}
+		return nil
+	}
+	if rows == nil {
+		_, err = storeio.VisitPrimaryLeafPostingRows(leafPage, c.storeID, bucket, bounds, nil, visit)
+	} else {
+		for _, row := range rows {
+			raw := row.Value.Inline
+			if row.Value.IsOverflow() {
+				raw, err = c.appendPrimaryOverflowValue(c.overflowValueScratch[:0], row.Value.Overflow, bounds)
+				if err != nil {
+					break
+				}
+				c.overflowValueScratch = raw
+			}
+			if err = visit(row.Slot, row.Key, raw, false); err != nil {
+				break
+			}
+		}
+	}
 	if err != nil {
 		return [4]uint64{}, nil, err
 	}

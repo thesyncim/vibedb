@@ -11,7 +11,7 @@ import (
 // equality table. Keep the first key intact for catalog routing and store
 // only the varying middle of each subsequent key in lexical order.
 // Single-chunk postings use a base position with implicit, byte,
-// uint16 or block-coded offsets.
+// uint16, packed (9–15 bits) or block-coded offsets.
 const denseLeafMagic = "VJDS"
 
 func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int) ([]byte, bool) {
@@ -68,6 +68,14 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int)
 	if stride == 2 && denseStepBytes(len(terms)) < postingBytes && denseSteps(terms, &steps) {
 		stride = denseStepStride
 		postingBytes = denseStepBytes(len(terms))
+	} else if stride == 2 {
+		// Irregular singleton postings need only the bit width of this
+		// leaf's position span. Preserve O(1) lookup without a delta scan.
+		width := bits.Len64(high - low)
+		if width < 16 && (len(terms)*width+7)/8 < postingBytes {
+			stride = width
+			postingBytes = (len(terms)*width + 7) / 8
+		}
 	}
 	total := at + postingBytes
 	// A sparse outlier can widen the middle beyond the front-coded budget.
@@ -102,6 +110,8 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int)
 	}
 	if stride == denseStepStride {
 		putDenseSteps(out[at:], terms, low, steps)
+	} else if stride >= 9 {
+		clear(out[at:])
 	}
 	for i := range terms {
 		t := &terms[i]
@@ -109,6 +119,16 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int)
 			pos += copy(out[pos:], t.key[prefix:prefix+width])
 		}
 		switch stride {
+		case 9, 10, 11, 12, 13, 14, 15:
+			bit := i * stride
+			p := out[at+bit/8:]
+			x := uint32(densePosition(t)-low) << uint(bit&7)
+			p[0] |= byte(x)
+			p[1] = byte(x >> 8)
+			if (bit&7)+stride > 16 {
+				p[2] = byte(x >> 16)
+			}
+			continue
 		case 1:
 			out[at] = byte(densePosition(t) - low)
 		case 2:
@@ -135,8 +155,12 @@ func openDenseLeaf(raw []byte, storeID [16]byte, live IndexTermLeafLiveLookup) (
 	postingBytes := n * stride
 	if stride == denseStepStride {
 		postingBytes = denseStepBytes(n)
+	} else if stride >= 9 && stride <= 15 {
+		postingBytes = (n*stride + 7) / 8
+	} else if stride > denseStepStride {
+		return IndexTermLeafView{}, indexTermLeafCorrupt("dense posting width")
 	}
-	if n < 4 || size > IndexTermMaxKeyBytes || prefix+width > size || width < 1 || stride > denseStepStride || binary.LittleEndian.Uint64(raw[14:])>>38 != 0 || live == nil ||
+	if n < 4 || size > IndexTermMaxKeyBytes || prefix+width > size || width < 1 || binary.LittleEndian.Uint64(raw[14:])>>38 != 0 || live == nil ||
 		raw[4] != indexTermLeafVersion || binary.LittleEndian.Uint32(raw[28:]) != indexTermLeafChecksum(raw) ||
 		keys+uint64(postingBytes) != uint64(len(raw)) {
 		return IndexTermLeafView{}, indexTermLeafCorrupt("dense layout")
@@ -255,6 +279,15 @@ func densePosition(t *indexTermLeafDerivedTerm) uint64 {
 func (v *IndexTermLeafView) densePosition(i int) uint64 {
 	base := binary.LittleEndian.Uint64(v.encoded[14:])
 	switch v.globalStride {
+	case 9, 10, 11, 12, 13, 14, 15:
+		width := int(v.globalStride)
+		bit := i * width
+		p := v.encoded[int(v.postingAt)+bit/8:]
+		x := uint32(binary.LittleEndian.Uint16(p))
+		if (bit&7)+width > 16 {
+			x |= uint32(p[2]) << 16
+		}
+		return base + uint64((x>>uint(bit&7))&((1<<width)-1))
 	case denseStepStride:
 		return base + uint64(readDenseStep(v.encoded[v.postingAt:], i))
 	case 1:

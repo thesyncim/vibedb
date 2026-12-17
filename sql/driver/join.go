@@ -1525,3 +1525,83 @@ func maxTransactionDependencyRows(
 	}
 	return maxRows
 }
+
+// primarySelfScan retains the original statement for metadata, transactions
+// and schema changes. An inner join of two aliases on the same unique,
+// non-null primary key has exactly one match per input row.
+type primarySelfScan struct {
+	query  *query.Statement
+	bounds *primaryRangeProgram
+}
+
+func compilePrimarySelfScan(src string, sel *sqlast.SelectStmt, types []query.ParameterType) *primarySelfScan {
+	if sel == nil || len(sel.From) != 2 || sel.With != nil || sel.Set != nil || sel.Extensions != nil ||
+		sel.Correlation != nil || sel.Where == nil || len(sel.GroupBy) != 0 || sel.Having != nil || len(sel.Windows) != 0 ||
+		sel.Distinct || sel.LockMode != sqlast.RowLockNone || len(sel.OrderBy) != 0 || sel.Limit != nil || sel.Offset != nil {
+		return nil
+	}
+	a, b := sel.From[0], sel.From[1]
+	if a.Name == "" || a.Name != b.Name || a.Kind != sqlast.RelationTable || b.Kind != sqlast.RelationTable ||
+		b.Join != sqlast.JoinInner || b.On == nil || len(b.On.Keys) != 1 {
+		return nil
+	}
+	on := b.On.Expr
+	if on == nil || on.Kind != sqlast.ExprCompare || on.Op != sqlast.OpEq || on.Negated || on.Path == nil || on.RightPath == nil ||
+		on.Path.Source == on.RightPath.Source || on.Path.MergedUsing != 0 || on.RightPath.MergedUsing != 0 {
+		return nil
+	}
+	path := string(on.Path.AppendPointer(nil))
+	if path != string(on.RightPath.AppendPointer(nil)) {
+		return nil
+	}
+	bounds := compilePrimaryRangeProgram(sel.Where, path)
+	if bounds == nil || !bounds.coversPredicate {
+		return nil
+	}
+	flat := *sel
+	flat.From = sel.From[:1:1]
+	flat.Columns = append([]sqlast.ResultColumn(nil), sel.Columns...)
+	for i := range flat.Columns {
+		c := &flat.Columns[i]
+		if c.Path == nil || c.Path.MergedUsing != 0 || c.Agg != sqlast.AggNone || c.Scalar != nil || c.Window != nil {
+			return nil
+		}
+		p := *c.Path
+		p.Source = 0
+		c.Path = &p
+	}
+	flat.Where = singleSourceRange(sel.Where)
+	if flat.Where == nil {
+		return nil
+	}
+	plan, err := query.PrepareParsedStatementWithParameterTypes(src, &flat, types)
+	if err != nil {
+		return nil
+	}
+	if plan.RequiresCatalog() || plan.Table() != a.Name {
+		plan.Release()
+		return nil
+	}
+	return &primarySelfScan{query: plan, bounds: bounds}
+}
+
+func singleSourceRange(expr *sqlast.Expr) *sqlast.Expr {
+	e := *expr
+	if expr.Kind == sqlast.ExprAnd {
+		e.Kids = make([]*sqlast.Expr, len(expr.Kids))
+		for i, kid := range expr.Kids {
+			e.Kids[i] = singleSourceRange(kid)
+			if e.Kids[i] == nil {
+				return nil
+			}
+		}
+	} else {
+		if e.Path == nil || e.Path.MergedUsing != 0 || e.ScalarLeft != nil || e.ScalarRight != nil || e.Subquery != nil || e.Negated {
+			return nil
+		}
+		path := *e.Path
+		path.Source = 0
+		e.Path = &path
+	}
+	return &e
+}

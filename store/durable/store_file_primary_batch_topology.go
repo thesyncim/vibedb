@@ -30,14 +30,7 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}
-	if c.primaryExactActive() {
-		// A pending overlay row on an exact-indexed table already has
-		// published exact records at its overlay slot. The structural commit
-		// diffs each bucket's posting contribution against its published leaf
-		// image, which holds none of those rows, so absorbing them would leave
-		// their records neither retracted nor rebased. Fold the overlay first,
-		// as the single-key split does, so the image is the whole published
-		// state.
+	if c.primaryExactActive() && !c.canSplitIndexedOverlay() {
 		return false
 	}
 	overlay := c.primaryUnifiedOverlay
@@ -165,6 +158,7 @@ func (c *Table) preparePrimaryBatchTopology(
 			return err
 		}
 	}
+	var old *structuralBucketContribution
 	if absorb {
 		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
 		appliedRows, applyErr := c.primaryUnifiedOverlay.applyBucket(
@@ -174,6 +168,18 @@ func (c *Table) preparePrimaryBatchTopology(
 			return applyErr
 		}
 		baseRows = appliedRows
+		if c.primaryExactActive() {
+			// Capture before the split planner assigns new slots.
+			bounds := storeio.CommonPrimaryLeafBounds{
+				FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
+				AllocationQuantum: state.root.PageSize,
+			}
+			live, byIndex, err := c.derivePublishedContribution(nil, route.Bucket, bounds, baseRows)
+			if err != nil {
+				return err
+			}
+			old = &structuralBucketContribution{live: live, byIndex: byIndex}
+		}
 	}
 	prospective, applied, err := c.mergePrimaryBatchLeafRows(
 		baseRows, &c.batchPrimaryLeaves[leafIndex], c.structuralRows[:0],
@@ -351,7 +357,10 @@ func (c *Table) preparePrimaryBatchTopology(
 			// load-bearing for deletes: a row removed by the logical batch still
 			// exists in this content-equivalent generation and must land in the
 			// range its key routes to.
-			if c.primaryExactActive() {
+			if old != nil {
+				c.structuralExactOld = map[storeio.BucketID]*structuralBucketContribution{route.Bucket: old}
+				c.structuralExactOldReady = true
+			} else if c.primaryExactActive() {
 				// Capture the source bucket's pre-split contribution from
 				// the held routing lease, so the commit diffs old against
 				// new instead of re-resolving the index. Floor zero reuses

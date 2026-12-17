@@ -164,7 +164,17 @@ Sum logical lengths after close for the database and VibeDB table files
 including recovery journals. Record any remaining SQLite WAL and shared
 memory files separately. Subtract the unindexed total from the indexed
 total for each order. This includes reusable space and layout changes.
-Report medians over at least three fresh runs.
+Report medians over at least three fresh runs. For sparse files, also
+sum allocated blocks across the same files (on macOS, multiply the
+`stat -f %b` count by 512 bytes). Sample after closing the read processes.
+A smaller encoded posting list can leave the file length unchanged when
+the allocator retains reusable extents.
+
+To separate device latency from the amount of sync work, run
+`go test -count=1 -v -run '^TestPrimaryBatchTopologyIndexedSplitSyncs$' ./store/durable`.
+The test records data barriers, durable root writes, journal record syncs
+and journal header syncs for 16 indexed batches of 64 rows. Each batch
+must retain its own journal record sync.
 
 ### Interpreting Go memory counters
 

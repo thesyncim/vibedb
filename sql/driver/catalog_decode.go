@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -31,8 +32,20 @@ const (
 	maxCatalogEncodedKeyBytes = 6 * maxCatalogTableNameBytes
 )
 
-var catalogVibeDecoder = func() vibejson.Decoder[catalogFileVibe] {
-	decoder, err := vibejson.CompileDecoder[catalogFileVibe](vibejson.DecoderOptions{
+// The hooks below implement the entire catalog grammar. Keep the payload
+// private so the generic compiler does not also build an unused structural
+// codec for every SQL, graph and replication metadata type.
+type catalogWire struct{ value catalogFileVibe }
+
+func (w *catalogWire) MarshalVibeJSON(dst vibejson.TrustedAppender) vibejson.TrustedAppender {
+	return w.value.MarshalVibeJSON(dst)
+}
+func (w *catalogWire) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	return w.value.UnmarshalVibeJSON(c)
+}
+
+var catalogVibeDecoder = sync.OnceValue(func() vibejson.Decoder[catalogWire] {
+	decoder, err := vibejson.CompileDecoder[catalogWire](vibejson.DecoderOptions{
 		MaxDepth:      maxCatalogJSONDepth,
 		CaseSensitive: true,
 		Replace:       true,
@@ -41,31 +54,31 @@ var catalogVibeDecoder = func() vibejson.Decoder[catalogFileVibe] {
 		panic("driver: compile SQL catalog decoder: " + err.Error())
 	}
 	return decoder
-}()
+})
 
-var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
-	encoder, err := vibejson.CompileEncoder[catalogFileVibe](vibejson.EncoderOptions{})
+var catalogVibeEncoder = sync.OnceValue(func() vibejson.Encoder[catalogWire] {
+	encoder, err := vibejson.CompileEncoder[catalogWire](vibejson.EncoderOptions{})
 	if err != nil {
 		panic("driver: compile SQL catalog encoder: " + err.Error())
 	}
 	return encoder
-}()
+})
 
 var (
-	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version")
-	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles", "createrole", "no_inherit", "bypassrls", "replication", "connlimit", "password_hash", "valid_until")
+	catalogRootFields          = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version")
+	roleMetaFields             = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles", "createrole", "no_inherit", "bypassrls", "replication", "connlimit", "password_hash", "valid_until")
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
 	columnStatsFields          = vibejson.MakeFieldSet("name", "null_count", "non_null_count", "distinct_estimate", "min_json", "max_json")
-	foreignKeyMetaFields     = vibejson.MakeFieldSet("name", "columns", "ref_table", "ref_columns", "on_delete", "on_update")
-	viewMetaFields           = vibejson.MakeFieldSet("query", "columns", "outputs", "view_dependencies", "table_dependencies")
-	sequenceMetaFields       = vibejson.MakeFieldSet("increment", "min_value", "max_value", "start", "cache", "cycle", "is_called", "persisted_value", "generation", "owner_table", "owner_column", "data_type")
-	schemaMetaFields         = vibejson.MakeFieldSet("root", "fields")
-	schemaFieldFields        = vibejson.MakeFieldSet("path", "types", "required", "default_sql", "identity", "identity_sequence", "generated_expr", "exact_numeric", "sql_type")
-	indexMetaFields          = vibejson.MakeFieldSet("name", "paths", "unique")
-	shardStoreIdentityFields = vibejson.MakeFieldSet("distribution", "shard", "allocation_generation", "log_id")
-	shardStoreFenceFields    = vibejson.MakeFieldSet("ownership_epoch", "routing_version")
+	foreignKeyMetaFields       = vibejson.MakeFieldSet("name", "columns", "ref_table", "ref_columns", "on_delete", "on_update")
+	viewMetaFields             = vibejson.MakeFieldSet("query", "columns", "outputs", "view_dependencies", "table_dependencies")
+	sequenceMetaFields         = vibejson.MakeFieldSet("increment", "min_value", "max_value", "start", "cache", "cycle", "is_called", "persisted_value", "generation", "owner_table", "owner_column", "data_type")
+	schemaMetaFields           = vibejson.MakeFieldSet("root", "fields")
+	schemaFieldFields          = vibejson.MakeFieldSet("path", "types", "required", "default_sql", "identity", "identity_sequence", "generated_expr", "exact_numeric", "sql_type")
+	indexMetaFields            = vibejson.MakeFieldSet("name", "paths", "unique")
+	shardStoreIdentityFields   = vibejson.MakeFieldSet("distribution", "shard", "allocation_generation", "log_id")
+	shardStoreFenceFields      = vibejson.MakeFieldSet("ownership_epoch", "routing_version")
 )
 
 func (i *shardStoreIdentityVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
@@ -204,8 +217,8 @@ func (c catalogFile) MarshalJSON() ([]byte, error) {
 }
 
 func appendCatalogJSON(dst []byte, catalog catalogFile) ([]byte, error) {
-	encoded := catalogFileVibe(catalog)
-	return catalogVibeEncoder.AppendJSON(dst, &encoded)
+	encoded := catalogWire{value: catalogFileVibe(catalog)}
+	return catalogVibeEncoder().AppendJSON(dst, &encoded)
 }
 
 func (c *catalogFile) UnmarshalJSON(data []byte) error {
@@ -224,7 +237,12 @@ func decodeCatalogJSON(data []byte, dst *catalogFileVibe) error {
 	if err := preflightCatalogJSON(data); err != nil {
 		return err
 	}
-	return catalogVibeDecoder.Decode(data, dst)
+	var wire catalogWire
+	if err := catalogVibeDecoder().Decode(data, &wire); err != nil {
+		return err
+	}
+	*dst = wire.value
+	return nil
 }
 
 // preflightCatalogJSON is an allocation-free structural admission pass. The
