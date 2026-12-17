@@ -335,3 +335,37 @@ func (f *FileStore) Flush(ctx context.Context) error {
 	f.scratch = saved
 	return err
 }
+
+// StageImage excludes job slot updates while copying the ledger of an
+// already locked catalog. The caller must not re-enter the registry.
+func (f *FileStore) StageImage(stage func(string) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return os.ErrClosed
+	}
+	if f.fault != nil {
+		return f.fault
+	}
+	return stage(f.Path)
+}
+
+// ImageRevision returns the current durable directory revision without
+// copying the job history. Called only by the live snapshot reader.
+func (f *FileStore) ImageRevision() (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0, os.ErrClosed
+	}
+	if f.fault != nil {
+		return 0, f.fault
+	}
+	if len(f.current) == 0 {
+		return 0, nil
+	}
+	if len(f.current) < 9 {
+		return 0, ErrJobDirectory
+	}
+	return binary.LittleEndian.Uint64(f.current[1:]), nil
+}

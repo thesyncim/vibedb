@@ -169,8 +169,19 @@ and transaction code stay the same.
 | Remote Go client | `db, err := vibedb.OpenRemote(ctx, conn)` |
 | Inside an authorized cluster coordinator | `db, err := backend.OpenSession(ctx, identity)` |
 
-To move an existing local database, [take a snapshot, continuously mirror it
-over HTTPS, restore a clone or promote the original](docs/design/local-promotion.md).
+Use [live snapshots](docs/design/local-promotion.md) to back up an open
+session, mirror changes over HTTPS or restore a local clone. Import
+`github.com/thesyncim/vibedb/snapshot` and use an idle session.
+
+```go
+version, err := (snapshot.Source{DB: db}).Save(ctx, "/backups/app")
+if err != nil {
+    return err
+}
+return snapshot.Restore("/backups/app", version, "./clone")
+```
+
+You can also [promote a local database](docs/design/local-promotion.md#promote-a-database).
 Promotion runs offline and targets a fresh three-process cluster on one
 host. It permanently disables local writes to the original at cutover.
 

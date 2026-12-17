@@ -22,7 +22,7 @@ cluster write, first identify the groups that own the row and its indexes.
 
 ## Distributed RF3 design
 
-See [local database promotion](local-promotion.md) for offline snapshots, cloning and managed RF3 cutover.
+See [live snapshots and promotion](local-promotion.md) for session backups, HTTPS mirroring, cloning and managed RF3 cutover.
 
 Read in order for the replicated runtime (or see
 [distributed internals](../operations/distributed.md) for the condensed

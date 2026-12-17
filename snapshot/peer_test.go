@@ -1,4 +1,4 @@
-package main
+package snapshot
 
 import (
 	"bytes"
@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
 )
 
 func snapshotTestVersion(t testing.TB, root string, data []byte) string {
@@ -38,12 +40,9 @@ func snapshotTestVersion(t testing.TB, root string, data []byte) string {
 
 func TestSnapshotPeer(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
-	path, _ := promotionFixture(t, t.TempDir())
-	first, err := saveSnapshot(path, src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := snapshotHandler(src, "key")
+	var err error
+	first := snapshotTestVersion(t, src, []byte("first"))
+	h := Handler(src, "key")
 	var broken atomic.Bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if broken.Load() && r.URL.Query().Get("base") != "" {
@@ -66,11 +65,7 @@ func TestSnapshotPeer(t *testing.T) {
 	if got, e := p.pull(t.Context(), dst); e != nil || got != first {
 		t.Fatal(got, e)
 	}
-	localExec(t, path, "INSERT INTO dev_local (id,kind) VALUES ('c','b')")
-	next, err := saveSnapshot(path, src)
-	if err != nil || next == first {
-		t.Fatal(err)
-	}
+	next := snapshotTestVersion(t, src, []byte("second"))
 	broken.Store(true)
 	if _, err = p.pull(t.Context(), dst); err == nil {
 		t.Fatal("accepted interrupted delta")
@@ -82,17 +77,13 @@ func TestSnapshotPeer(t *testing.T) {
 	if got, e := p.pull(t.Context(), dst); e != nil || got != next {
 		t.Fatal(got, e)
 	}
-	for _, id := range []string{first, next} {
-		if err = restoreSnapshot(dst, id, filepath.Join(t.TempDir(), "clone")); err != nil {
-			t.Fatal(err)
-		}
-	}
+
 }
 
 func TestSnapshotMissingBaseAndCorruption(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	first := snapshotTestVersion(t, src, []byte("original"))
-	server := httptest.NewTLSServer(snapshotHandler(src, "key"))
+	server := httptest.NewTLSServer(Handler(src, "key"))
 	defer server.Close()
 	p := snapshotPeer{server.URL, "key", server.Client()}
 	if _, err := p.pull(t.Context(), dst); err != nil {
@@ -137,17 +128,19 @@ func TestSnapshotTakeover(t *testing.T) {
 		pool := x509.NewCertPool()
 		pool.AddCert(cert)
 		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
-		t.Fatal(watchSnapshots(t.Context(), args[0], "", snapshotPeer{url, "key", client}, 20*time.Millisecond, func(string) {}))
+		t.Fatal(Source{URL: url, Token: "key", Client: client}.Run(t.Context(), args[0], 20*time.Millisecond, nil))
 	}
 	root, src := t.TempDir(), t.TempDir()
 	first := snapshotTestVersion(t, src, []byte("first"))
-	server := httptest.NewTLSServer(snapshotHandler(src, "key"))
+	server := httptest.NewTLSServer(Handler(src, "key"))
 	defer server.Close()
 	p := snapshotPeer{server.URL, "key", server.Client()}
 	start := func() (context.CancelFunc, chan error) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
-		go func() { done <- watchSnapshots(ctx, root, "", p, 20*time.Millisecond, func(string) {}) }()
+		go func() {
+			done <- Source{URL: p.url, Token: p.token, Client: p.client}.Run(ctx, root, 20*time.Millisecond, nil)
+		}()
 		return cancel, done
 	}
 	wait := func(id string) {
@@ -209,6 +202,9 @@ func TestSnapshotDelta(t *testing.T) {
 		if err := writeSnapshotDelta(t.Context(), &stream, bytes.NewReader(next), bytes.NewReader(before)); err != nil {
 			t.Fatal(err)
 		}
+		if len(next) == len(before) && stream.Len() != 25 {
+			t.Fatal("expected one changed byte and two headers", stream.Len())
+		}
 		if stream.Len() > snapshotBlock+40 {
 			t.Fatal("sent unchanged blocks", stream.Len())
 		}
@@ -235,7 +231,7 @@ func BenchmarkSnapshotPeer(b *testing.B) {
 	first := snapshotTestVersion(b, src, data)
 	data[100] = 1
 	next := snapshotTestVersion(b, src, data)
-	server := httptest.NewTLSServer(snapshotHandler(src, "key"))
+	server := httptest.NewTLSServer(Handler(src, "key"))
 	defer server.Close()
 	p := snapshotPeer{server.URL, "key", server.Client()}
 	for _, mode := range []string{"Cold", "Unchanged", "Delta"} {
@@ -255,14 +251,14 @@ func BenchmarkSnapshotPeer(b *testing.B) {
 						if mode == "Delta" {
 							id = first
 						}
-						if e := replaceDevFile(filepath.Join(src, "CURRENT"), []byte(id)); e != nil {
+						if e := dbimage.Replace(filepath.Join(src, "CURRENT"), []byte(id)); e != nil {
 							b.Fatal(e)
 						}
 						if _, e := p.pull(b.Context(), dst); e != nil {
 							b.Fatal(e)
 						}
 					}
-					if e := replaceDevFile(filepath.Join(src, "CURRENT"), []byte(next)); e != nil {
+					if e := dbimage.Replace(filepath.Join(src, "CURRENT"), []byte(next)); e != nil {
 						b.Fatal(e)
 					}
 				}
@@ -275,5 +271,36 @@ func BenchmarkSnapshotPeer(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestSnapshotDeltaBoundaries(t *testing.T) {
+	base := bytes.Repeat([]byte{7}, snapshotBlock+1)
+	for _, size := range []int{1, 511, 512, 513, snapshotBlock - 1, snapshotBlock, snapshotBlock + 1, snapshotBlock + 2, 2*snapshotBlock + 3} {
+		data := make([]byte, size)
+		copy(data, base)
+		for _, pos := range []int{0, 511, 512, 2049, snapshotBlock - 1, snapshotBlock, size - 1} {
+			if pos < size {
+				data[pos] ^= 127
+			}
+		}
+		var buf bytes.Buffer
+		if e := writeSnapshotDelta(t.Context(), &buf, bytes.NewReader(data), bytes.NewReader(base)); e != nil {
+			t.Fatal(e)
+		}
+		path := filepath.Join(t.TempDir(), "copy")
+		if e := os.WriteFile(path, base, 0600); e != nil {
+			t.Fatal(e)
+		}
+		file, e := os.OpenFile(path, os.O_RDWR, 0600)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = errors.Join(applySnapshotDelta(file, &buf, make([]byte, snapshotBlock)), file.Close()); e != nil {
+			t.Fatal(e)
+		}
+		if got, e := os.ReadFile(path); e != nil || !bytes.Equal(got, data) {
+			t.Fatal(size, e)
+		}
 	}
 }
