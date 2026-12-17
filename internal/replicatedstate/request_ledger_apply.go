@@ -99,7 +99,7 @@ func (m *Machine) planRequestLedgerCommand(
 		KeyDigest: command.KeyDigest, RequestDigest: command.RequestDigest,
 		PlanRoot: command.PlanRoot, RangeIdentity: command.ExpectedRangeIdentity,
 	}
-	if command.ExpectedRangeIdentity != m.options.RequestLedgerRange.Identity ||
+	if m.ledgerFrozen() || command.ExpectedRangeIdentity != m.options.RequestLedgerRange.Identity ||
 		!m.options.RequestLedgerRange.contains(command.Home) {
 		plan.completion.ResultCode = ResultRequestLedgerWrongRange
 		return plan, nil

@@ -258,6 +258,53 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 		t.Fatalf("local commit lookup failed or proposed a write: %+v %v", result, err)
 	}
 
+	// After retirement the certified child's lineage suffices only for a
+	// positive receipt. No proposal may be sent on either outcome.
+	nextConfig := cloneConfig(currentConfig)
+	shard.ID = "child"
+	shard.AllocationGeneration++
+	nextConfig.Manifests[0], err = distribution.NewManifest(currentManifest.Distribution(), currentManifest.Version(), []distribution.Shard{shard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor := currentDescriptor
+	successor.Shard = shard.ID
+	successor.Group.GroupID[0] ^= 1
+	successor.Group.ShardIncarnation[0] ^= 1
+	successor.AllocationGeneration = shard.AllocationGeneration
+	old := plan.Target.Route
+	o := &ReplicatedSplitOrigin{RootGroup: old.Group, ParentGroup: old.Group, Operation: [32]byte{1}, PlanDigest: [32]byte{2}, CutoverDigest: [32]byte{3}, SchemaGeneration: old.Command.SchemaGeneration, RelationManifestDigest: old.Command.RelationManifestDigest, Creation: ReplicatedSplitCreation{Range: shard.Range, Fence: successor.Command, Member: successor.Replicas[0].Member}}
+	successor.SplitOrigin = o
+	successor.RangeIdentity, successor.LineageDigest, successor.ForwardingRuleDigest = o.ChildAuthority(old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest)
+	retired, err := NewSnapshotWithReplicatedTableMetadata(nextConfig, currentEndpoints, 4, nil, nil, []ReplicatedShardDescriptor{successor}, []ReplicatedTableProfile{profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut, err := client.machine.SplitReceiptCut()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	if err = errors.Join(cut.WriteSplitReceipts(&archive), cut.Close()); err != nil {
+		t.Fatal(err)
+	}
+	executor.localCommit = func(_ context.Context, v replication.CommandView, m [32]byte) (int64, bool) {
+		return replicatedstate.SplitCommitReceipt(bytes.NewReader(archive.Bytes()), int64(archive.Len()), v, m)
+	}
+	planner.catalog = NewCatalogHolder(retired)
+	if !executor.RetainsDirectPlan(plan) || executor.RetainsDirectPlan(&child) {
+		t.Fatal("incorrect parent identity")
+	}
+	result, err = executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, true)
+	if err != nil || result.Result == nil || result.Result.RowsAffected != 1 || !delayedClient.rejectNextProposal || client.state.Applied != before {
+		t.Fatalf("retired lookup: %+v %v", result, err)
+	}
+	executor.localCommit = func(context.Context, replication.CommandView, [32]byte) (int64, bool) { return 0, false }
+	_, err = executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, true)
+	if !errors.Is(err, raftservice.ErrOutcomeUnknown) || !delayedClient.rejectNextProposal || client.state.Applied != before {
+		t.Fatalf("missing receipt: %v", err)
+	}
+
 }
 
 type staleFenceOnceDirectRecoveryClient struct {

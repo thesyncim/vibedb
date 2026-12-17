@@ -539,7 +539,10 @@ func validateStateRecord(state State) error {
 			state.SessionSlotCount != 0 || state.SessionEpochHighWater != 0 ||
 			state.AuthorityBindingCount != 0 || state.ExecutionSessionLapseCount != 0 ||
 			stateHasTransactions(state) ||
-			stateHasRequestLedger(state) ||
+			// A privately bootstrapped split may carry issuer history and
+			// tombstones, never an outstanding request reservation. Open
+			// audits the exact ledger range and counters against its rows.
+			state.RequestLedgerReservedBytes != 0 ||
 			stateHasExecutionPins(state) ||
 			state.LastEntryDigest != state.BootstrapDigest {
 			return fmt.Errorf("%w: invalid static snapshot state", ErrStateCorrupt)

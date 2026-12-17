@@ -8,7 +8,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
-	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func (p *Plan) buildCertifiedReplicatedCatalogTransition(current *gateway.Snapshot, certificate rangesplit.CutoverCertificate) (*gateway.Snapshot, error) {
@@ -85,9 +84,7 @@ func (p *Plan) projectReplicatedSplitDescriptors(current *gateway.Snapshot, cuto
 				SchemaGeneration: source.Command.SchemaGeneration, RelationManifestDigest: source.Command.RelationManifestDigest, Child: child,
 				Creation: creation},
 			Replicas: make([]gateway.ReplicatedReplicaDescriptor, len(target.Replicas))}
-		descriptor.RangeIdentity = splitChildLogicalDigest("range", source.RangeIdentity, p.operation, cutoverDigest, child)
-		descriptor.LineageDigest = splitChildLogicalDigest("lineage", source.LineageDigest, p.operation, cutoverDigest, child)
-		descriptor.ForwardingRuleDigest = splitChildLogicalDigest("forwarding", source.ForwardingRuleDigest, p.operation, cutoverDigest, child)
+		descriptor.RangeIdentity, descriptor.LineageDigest, descriptor.ForwardingRuleDigest = descriptor.SplitOrigin.ChildAuthority(source.RangeIdentity, source.LineageDigest, source.ForwardingRuleDigest)
 		for i, replica := range target.Replicas {
 			descriptor.Replicas[i] = gateway.ReplicatedReplicaDescriptor{Member: replica.Member, Node: replica.Node,
 				StoreID: replica.StoreID, NodeIncarnation: replica.NodeIncarnation, Endpoint: replica.Endpoint,
@@ -117,16 +114,4 @@ func (p *Plan) ReplicatedChildCreation(child uint8) (gateway.ReplicatedSplitCrea
 			OwnershipEpoch: target.Authority.OwnershipEpoch, SchemaGeneration: target.Authority.SchemaGeneration,
 			RelationManifestDigest: target.RelationManifestDigest, RoutingVersion: target.Authority.RoutingVersion,
 			RouteGeneration: target.Authority.RouteGeneration}}, nil
-}
-
-func splitChildLogicalDigest(domain string, parent replication.Digest, operation OperationID, certificate [32]byte, child uint8) replication.Digest {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/certified-split-child/" + domain + "\x00"))
-	_, _ = hash.Write(parent[:])
-	_, _ = hash.Write(operation[:])
-	_, _ = hash.Write(certificate[:])
-	_, _ = hash.Write([]byte{child})
-	var result replication.Digest
-	_ = hash.Sum(result[:0])
-	return result
 }

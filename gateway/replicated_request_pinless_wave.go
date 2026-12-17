@@ -44,8 +44,8 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 		stage = "settled observation"
 		// A concurrent controller can advance after payload staging. The
 		// single continuation observation only proves the last command.
-		// Reopen progress to recover both votes and their aggregate cursor.
-		if wave.first != nil {
+		// Reopen progress to recover all votes and their aggregate cursor.
+		if len(wave.prior) > 0 {
 			return DurableRequestWaveResult{}, ErrDurableRequestConflict
 		}
 		return runner.settledPinlessWave(ctx, wave, head, readApplied)
@@ -61,13 +61,19 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
-	var firstRoute ReplicatedRoute
-	var firstProposal []byte
-	if wave.first != nil {
-		firstRoute, firstProposal, err = runner.resolvePersistedRoute(ctx, *wave.first, wave.first.Command)
-		if err != nil {
-			return DurableRequestWaveResult{}, err
+	var batch *proposalBatch
+	last := len(wave.prior)
+	if last > 0 {
+		batch = proposalBatches.Get().(*proposalBatch)
+		defer batch.release()
+		for i := range wave.prior {
+			item := &wave.prior[i]
+			batch.routes[i], batch.commands[i], err = runner.resolvePersistedRoute(ctx, *item, item.Command)
+			if err != nil {
+				return DurableRequestWaveResult{}, err
+			}
 		}
+		batch.routes[last], batch.commands[last] = route, proposal
 	}
 	if pending.Revision == 0 {
 		stage = "pending work"
@@ -95,17 +101,21 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 
 	stage = "participant work"
 	var settled ReplicatedResult
-	if wave.first == nil {
+	if batch == nil {
 		settled, err = runner.proposer.Propose(ctx, route, proposal)
 	} else {
-		var left ReplicatedResult
-		left, settled, err = proposeParticipantPair(ctx, runner.proposer, firstRoute, route, firstProposal, proposal)
-		if err == nil {
-			if !validDurableRequestSettlement(firstProposal, left) {
+		if err = batch.run(ctx, runner.proposer, last+1); err != nil {
+			return DurableRequestWaveResult{}, err
+		}
+		for i := 0; i < last; i++ {
+			if !validDurableRequestSettlement(batch.commands[i], batch.results[i]) {
 				return DurableRequestWaveResult{}, ErrDurableRequestConflict
 			}
-			_, _, err = wave.Settle(firstProposal, left.Completion)
+			if _, _, err = wave.Settle(batch.commands[i], batch.results[i].Completion); err != nil {
+				return DurableRequestWaveResult{}, err
+			}
 		}
+		settled = batch.results[last]
 	}
 	if err != nil {
 		return DurableRequestWaveResult{}, err

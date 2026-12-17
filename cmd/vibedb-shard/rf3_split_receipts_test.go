@@ -1,12 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/splitartifact"
 )
 
 func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
@@ -56,4 +64,113 @@ func TestRF3SplitReceiptArchiveAtomicReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify("next")
+}
+
+type splitReceiptTestConn struct {
+	net.Conn
+	node rafttransport.NodeID
+}
+
+func (c splitReceiptTestConn) PeerIdentity() rafttransport.PeerIdentity {
+	return rafttransport.PeerIdentity{Node: c.node}
+}
+func (splitReceiptTestConn) PeerKeyDigest() [32]byte { return [32]byte{} }
+func (splitReceiptTestConn) TrafficClass() rafttransport.TrafficClass {
+	return rafttransport.TrafficSnapshot
+}
+
+type splitReceiptTestOpener string
+
+func (o splitReceiptTestOpener) OpenSnapshot(ctx context.Context, node rafttransport.NodeID) (rafttransport.PeerConnection, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", string(o))
+	if err != nil {
+		return nil, err
+	}
+	return splitReceiptTestConn{conn, node}, nil
+}
+
+type splitReceiptTestService struct {
+	payload     []byte
+	interrupted bool
+}
+
+func (s splitReceiptTestService) OpenSplitArtifact(context.Context, splitartifact.Identity) (splitartifact.Artifact, error) {
+	return nil, splitartifact.ErrUnauthorized
+}
+func (s splitReceiptTestService) WriteSplitReceipts(_ context.Context, _ splitartifact.Identity, w io.Writer) error {
+	if _, err := w.Write(s.payload); err != nil {
+		return err
+	}
+	if s.interrupted {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func TestRF3SplitReceiptTransferRetriesSource(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	id := splitartifact.Identity{Operation: [32]byte{1}, PlanDigest: [32]byte{2}, Child: 1, ArtifactDigest: [32]byte{3}, ArtifactBytes: splitartifact.MaxReceiptBytes}
+	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
+	child := rafttransport.NodeID{3}
+	payload := bytes.Repeat([]byte{27}, 56*2048)
+	done := make(chan error, 2)
+	ctx := t.Context()
+	for i := range 2 {
+		src := splitReceiptTestService{payload: payload}
+		if i == 0 {
+			src.payload = bytes.Repeat([]byte{7}, len(payload))
+			src.interrupted = true
+		}
+		service, err := splitartifact.NewService(splitartifact.ServiceOptions{Source: src, Authorize: func(peer rafttransport.PeerIdentity, got splitartifact.Identity) bool {
+			return peer.Node == child && got == id
+		}, ReadDeadline: deadline, WriteDeadline: deadline, MaxConnections: 1, MaxChunkBytes: splitartifact.ReceiptChunkBytes, MaxInflightBytes: splitartifact.ReceiptChunkBytes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			go func() {
+				conn, err := listener.Accept()
+				if err == nil {
+					err = service.Serve(ctx, splitReceiptTestConn{conn, child})
+				}
+				done <- err
+			}()
+			// Accept in order so the first connection never sees the second service.
+			continue
+		}
+		go func() {
+			if err := <-done; !errors.Is(err, io.ErrUnexpectedEOF) {
+				done <- fmt.Errorf("first source: %v", err)
+				return
+			}
+			conn, err := listener.Accept()
+			if err == nil {
+				err = service.Serve(ctx, splitReceiptTestConn{conn, child})
+			}
+			done <- err
+		}()
+	}
+	checkpoint := rf3SplitReceiptCheckpoint{inventory: &rf3AdoptedGroupInventory{root: root}, group: raftmember.GroupKey{GroupID: [16]byte{11}},
+		sources: []rafttransport.NodeID{{1}, {2}},
+		stream:  splitartifact.StreamOptions{Receipts: true, Opener: splitReceiptTestOpener(listener.Addr().String()), Identity: id, ReadDeadline: deadline, WriteDeadline: deadline, ChunkBytes: splitartifact.ReceiptChunkBytes, Workspace: make([]byte, splitartifact.ReceiptChunkBytes)}}
+	if err := checkpoint.pullReceipts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, splitReceiptName(checkpoint.group)))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("reopened %d bytes, err=%v", len(got), err)
+	}
 }

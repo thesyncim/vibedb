@@ -1588,6 +1588,12 @@ func (m *Machine) planBundleCommandUnaccounted(
 		if openErr != nil || m.routeGate == nil {
 			return commandPlan{}, errors.Join(openErr, ErrStateCorrupt)
 		}
+		if m.refuseLedgerFreeze(gateCommand, command.AuthorityClass, state) {
+			plan.resultCode = ResultRouteGate
+			plan.routeGateCommand = gateCommand
+			plan.routeGateOutcome = routegate.Outcome{Reason: routegate.ReasonDrainBusy, Status: m.routeGate.Status()}
+			break
+		}
 		outcome := m.routeGate.Preview(gateCommand)
 		if outcome.Reason == routegate.ReasonInvalid {
 			return commandPlan{}, ErrStateCorrupt

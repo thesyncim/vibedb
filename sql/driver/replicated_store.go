@@ -6,11 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -1595,24 +1597,28 @@ func validateReplicatedRelationManifest(identity ReplicatedShardStoreIdentity) e
 }
 
 func replicatedRelationManifestDigest(identity ReplicatedShardStoreIdentity) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(replicatedRelationManifestDomain)
-	writeReplicatedRelationDescriptors(h, identity, true)
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	return relationDescriptorDigest(replicatedRelationManifestDomain, identity, true)
 }
 
-// writeReplicatedRelationDescriptors is the one frozen descriptor field order
-// shared by the local exact manifest and the portable replicated apply
-// manifest. includeStorage is true only for local catalog/reopen identity;
-// physical image names are deliberately absent from replicated semantics.
-func writeReplicatedRelationDescriptors(
-	h interface{ Write([]byte) (int, error) },
-	identity ReplicatedShardStoreIdentity,
-	includeStorage bool,
-) {
-	var fixed [56]byte
+// A descriptor digest is computed repeatedly for every bootstrap replica.
+// Keep hashing streaming and bounded even with large multi-index catalogs.
+// No identity or variable-length field survives the call.
+type relationDigestScratch struct {
+	hash.Hash
+	fields [56]byte
+}
+
+var relationDigestPool = sync.Pool{New: func() any {
+	return &relationDigestScratch{Hash: sha256.New()}
+}}
+
+// relationDescriptorDigest preserves the frozen field order shared by the
+// local exact manifest and the portable replicated apply manifest. Physical
+// image names are present only for the local identity.
+func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdentity, includeStorage bool) [sha256.Size]byte {
+	h := relationDigestPool.Get().(*relationDigestScratch)
+	_, _ = h.Write(domain)
+	fixed := &h.fields
 	// Hash strings in bounded pieces using the same scratch as the fixed
 	// fields. The byte stream and its uint64 length prefixes stay identical.
 	writeName := func(name string) {
@@ -1673,6 +1679,11 @@ func writeReplicatedRelationDescriptors(
 			_, _ = h.Write(fixed[:2])
 		}
 	}
+	var result [sha256.Size]byte
+	copy(result[:], h.Sum(fixed[:0]))
+	h.Reset()
+	relationDigestPool.Put(h)
+	return result
 }
 
 // Cold identity validation only: never called from a query or mutation loop.

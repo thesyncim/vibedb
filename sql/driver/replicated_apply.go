@@ -999,12 +999,7 @@ var replicatedRelationApplyManifestDomain = []byte(
 func replicatedRelationApplyManifestDigest(
 	identity ReplicatedShardStoreIdentity,
 ) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(replicatedRelationApplyManifestDomain)
-	writeReplicatedRelationDescriptors(h, identity, false)
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	return relationDescriptorDigest(replicatedRelationApplyManifestDomain, identity, false)
 }
 
 func replicatedGlobalIndexValidationDigest(

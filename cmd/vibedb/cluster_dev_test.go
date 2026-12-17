@@ -437,6 +437,17 @@ func TestInitializeDevRF3BindsHotSplitSourceToDataGroup(t *testing.T) {
 			t.Fatal("catalog or ledger node acquired split authority")
 		}
 	}
+	for _, sources := range [][]devReplicaSplitSource{nil, {}, {source}} {
+		plan := devReplicaControlManifest{Generation: 1, SplitSources: sources}
+		want, err := vibejson.Marshal(&plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := encodeDevReplicaControl(&plan)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("nested control plan changed canonical bytes: %v", err)
+		}
+	}
 	// Re-reading immutable preparation authority, as on restart, is byte exact.
 	rebuilt, err := devReplicaSplitSourceForCluster(manifest)
 	if err != nil {

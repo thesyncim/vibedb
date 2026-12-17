@@ -119,6 +119,20 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 	} else {
 		workspace = workspace[:request.ChunkBytes]
 	}
+	if request.Receipts {
+		src, ok := service.source.(ReceiptSource)
+		if !ok {
+			return ErrSource
+		}
+		out := receiptWriter{connection: connection, deadline: service.writeDeadline, buf: workspace[:0]}
+		if err := src.WriteSplitReceipts(ctx, request.Identity, &out); err != nil {
+			return err
+		}
+		if err := out.flush(); err != nil {
+			return err
+		}
+		return writeResponse(connection, service.writeDeadline, responseReceipts, out.offset, MaxReceiptBytes, nil)
+	}
 	artifact, err := service.source.OpenSplitArtifact(ctx, request.Identity)
 	if err != nil {
 		return err
@@ -198,5 +212,48 @@ func writeFull(writer io.Writer, raw []byte) error {
 		}
 		raw = raw[n:]
 	}
+	return nil
+}
+
+// ReceiptSource serves only sealed plans to authorized child replicas.
+type ReceiptSource interface {
+	WriteSplitReceipts(context.Context, Identity, io.Writer) error
+}
+
+type receiptWriter struct {
+	connection rafttransport.PeerConnection
+	deadline   rafttransport.DeadlineFunc
+	buf        []byte
+	offset     uint64
+}
+
+func (w *receiptWriter) Write(p []byte) (int, error) {
+	if uint64(len(p)) > MaxReceiptBytes-w.offset-uint64(len(w.buf)) {
+		return 0, ErrBound
+	}
+	n := 0
+	for len(p) > 0 {
+		take := min(len(p), cap(w.buf)-len(w.buf))
+		w.buf = append(w.buf, p[:take]...)
+		n += take
+		p = p[take:]
+		if len(w.buf) == cap(w.buf) {
+			if err := w.flush(); err != nil {
+				return n, err
+			}
+		}
+	}
+	return n, nil
+}
+
+func (w *receiptWriter) flush() error {
+	if len(w.buf) == 0 {
+		return nil
+	}
+	if err := writeResponse(w.connection, w.deadline, responseChunk, w.offset, MaxReceiptBytes, w.buf); err != nil {
+		return err
+	}
+	w.offset += uint64(len(w.buf))
+	w.buf = w.buf[:0]
 	return nil
 }

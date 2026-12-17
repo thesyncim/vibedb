@@ -62,7 +62,7 @@ func RequireActive(root string) error {
 		return err
 	}
 	j, err := ReadJob(root)
-	if err != nil || j.Phase != "active" || j.Completed != 3*len(j.Schemas) {
+	if err != nil || j.Phase != "active" || j.Pending != "" || (j.RaftTail && j.Online == "") || j.Completed != 3*len(j.Schemas) {
 		return errors.Join(errors.New("cluster promotion incomplete"), err)
 	}
 	return nil

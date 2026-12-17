@@ -77,7 +77,7 @@ func (runtime *Runtime) runServe() {
 			runtime.setServeError(err)
 			return
 		}
-		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, runtime.pgWrite, logf, runtime.frontend, runtime.pgDDL)
+		pg, err := servePGServer(runtime.ctx, runtime.pgPrepared, *runtime.pgOptions, logf, runtime.frontend)
 		if err != nil {
 			if owned := runtime.notifyBus.Swap(nil); owned != nil {
 				_ = owned.Close()
@@ -85,7 +85,7 @@ func (runtime *Runtime) runServe() {
 			runtime.setServeError(err)
 			return
 		}
-		runtime.pg = pg
+		runtime.pgPrepared = nil
 		if runtime.frontend != nil {
 			runtime.frontend.bindPG(pg)
 		}
@@ -510,7 +510,7 @@ func (runtime *Runtime) closeResources() error {
 // preparePostgreSQL recovers SQL state without binding the public endpoint.
 // Promotion calls it during private preflight. Regular starts do it in Serve.
 func (runtime *Runtime) preparePostgreSQL() error {
-	if runtime.pgOptions != nil {
+	if runtime.pgPrepared != nil {
 		return nil
 	}
 	writeService, ok := runtime.durable.(postgresDurableService)
@@ -525,7 +525,7 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		return err
 	}
 	runtime.pgWriter = writer
-	runtime.pgWrite = writer.Write
+
 	writerDone := make(chan struct{})
 	runtime.pgWriterDone = writerDone
 	go func() {
@@ -574,6 +574,17 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		NotificationBus:                 notifyBus,
 		RBACStore:                       rbacStore,
 		DDLBatch:                        runtime.pgDDLBatch,
+	}
+	server, err := preparePGServer(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, writer.Write, runtime.pgDDL)
+	if err != nil {
+		return err
+	}
+	runtime.pg = server
+	runtime.pgPrepared = server
+	if runtime.config.Prepared != nil {
+		if err := checkPrivatePG(runtime.ctx, server, *runtime.pgOptions); err != nil {
+			return fmt.Errorf("private SQL readiness: %w", err)
+		}
 	}
 	return nil
 }

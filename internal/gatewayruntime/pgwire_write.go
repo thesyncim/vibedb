@@ -614,8 +614,8 @@ func (w *postgresDurableWriter) retainedIdentityRecoverable(ctx context.Context,
 	if !ok || w.record.Query == nil {
 		return false
 	}
-	// A fresh plan may now name a split child. Only the original group
-	// can answer whether the previous attempt committed.
+	// A fresh plan may now name a split child. A certified child may
+	// retain positive proof of the original group’s commit.
 	if w.recipeMayBeAdmitted {
 		if retained, ok := service.(interface {
 			retainsDirectPlan(*gateway.DurableSQLDirectPlan) bool

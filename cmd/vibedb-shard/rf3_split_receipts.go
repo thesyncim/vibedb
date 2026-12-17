@@ -9,16 +9,20 @@ import (
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/splitartifact"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 )
 
-// Co-located child voters retain an independent witness after parent
+// Child voters retain an independent witness after parent
 // retirement. This is local recovery metadata, never child Raft state.
 type rf3SplitReceiptCheckpoint struct {
 	inventory *rf3AdoptedGroupInventory
 	plan      *splitcontroller.Plan
+	stream    splitartifact.StreamOptions
+	sources   []rafttransport.NodeID
 	group     raftmember.GroupKey
 	schemas   *rf3SchemaActivator
 }
@@ -31,15 +35,48 @@ func (c rf3SplitReceiptCheckpoint) CheckpointChildAdoption(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	archived := false
 	if cut != nil {
 		if c.plan.SourceAdmissionIsSealed(cut.State()) {
+			archived = true
 			err = c.inventory.archiveSplitReceipts(c.group, cut.WriteSplitReceipts)
 		}
 		if err = errors.Join(err, cut.Close()); err != nil {
 			return err
 		}
 	}
+	if !archived {
+		if err := c.pullReceipts(ctx); err != nil {
+			return err
+		}
+	}
 	return c.inventory.CheckpointChildAdoption(ctx, proof, prepared)
+}
+
+// A failed source may have sent a partial prefix. Each attempt starts
+// with a new temporary file and requires a complete response before rename.
+func (c rf3SplitReceiptCheckpoint) pullReceipts(ctx context.Context) error {
+	var failures error
+	for _, node := range c.sources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.stream.SourceNode = node
+		err := c.inventory.archiveSplitReceipts(c.group, func(w io.Writer) error {
+			stream, err := splitartifact.OpenStream(ctx, c.stream)
+			if err != nil {
+				return err
+			}
+			defer stream.Close()
+			_, err = io.Copy(w, stream)
+			return err
+		})
+		if err == nil {
+			return nil
+		}
+		failures = errors.Join(failures, err)
+	}
+	return errors.Join(splitartifact.ErrSource, failures)
 }
 
 // A schema swap or removal can invalidate the original admission handle.

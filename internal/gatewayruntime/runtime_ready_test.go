@@ -77,3 +77,46 @@ func TestRuntimeReadyWaitsForPostgreSQLStartup(t *testing.T) {
 		})
 	}
 }
+
+// A private SQL probe uses the final pgwire server without opening its TCP
+// listener. Reusing the server on activation keeps its loaded catalog state.
+func TestPromotionPrivateSQLReady(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	rt, err := Open(t.Context(), Config{CatalogPath: runtimeLifecycleCatalog(t), DevStaticCatalog: true, DevPlaintext: true, Listener: newBlockingRuntimeListener()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	rt.durable = &postgresTableServiceStub{}
+	rt.config.CatalogSessionJournal = filepath.Join(t.TempDir(), "session")
+	rt.config.PGListenAddress = occupied.Addr().String()
+	rt.config.InternalAuthority.Node[0] = 1
+	rt.config.InternalAuthority.Generation = 1
+	rt.config.Prepared = make(chan struct{})
+	if err := rt.preparePostgreSQL(); err != nil {
+		t.Fatal(err)
+	}
+	pg := rt.pgPrepared
+	if pg == nil || pg.AdmissionState().ActiveConnections != 0 {
+		t.Fatal("private session not released")
+	}
+	if err := occupied.Close(); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- rt.Serve(t.Context()) }()
+	awaitRuntimeSignal(t, rt.Ready(), "public PostgreSQL")
+	if rt.pg != pg {
+		t.Fatal("activation replaced private SQL server")
+	}
+	if err := rt.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitRuntimeError(t, served, "Serve after drain"); err != nil {
+		t.Fatal(err)
+	}
+}

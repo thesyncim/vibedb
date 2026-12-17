@@ -192,11 +192,13 @@ func BuildDurableRequestLogicalProgram(
 		manifestCommands += uint64(segments-distributedtxn.MaxManifestSegmentsPerCommand+
 			distributedtxn.MaxManifestSegmentsPerCommand-1) / uint64(distributedtxn.MaxManifestSegmentsPerCommand)
 	}
-	// Keep both commands in one atomic payload chunk. A larger program
-	// retains the original single-command bound and replay protocol.
-	if build.MembershipStable && contract.TargetCount > 1 && contract.MaxActivePayloadBytes <= requestledger.MaxPlanPageBytes/2 {
-		contract.MaxPendingWaveBytes = requestledger.TwoStepPendingWaveRecordBytes
-		contract.MaxActivePayloadBytes *= 2
+	// Keep each multi-command wave in one atomic payload chunk.
+	if build.MembershipStable && contract.MaxActivePayloadBytes > 0 {
+		width := min(contract.TargetCount, maxParticipantWidth, requestledger.MaxPlanPageBytes/contract.MaxActivePayloadBytes)
+		if width > 1 {
+			contract.MaxPendingWaveBytes = participantReservations[width]
+			contract.MaxActivePayloadBytes *= width
+		}
 	}
 	contract.CommitFinalWaveCount, contract.AbortFinalWaveCount = participantWaveCounts(manifestCommands, contract.TargetCount, *contract)
 	contract.ProtocolProgramDigest = durableRequestProtocolProgramDigest(*contract)
