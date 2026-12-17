@@ -385,10 +385,24 @@ func (executor *DurableSQLRequestExecutor) retryDirectOutcome(
 	var err error
 	for attempt := 0; attempt < directMutationOutcomeRecoveryAttempts; attempt++ {
 		var target ReplicatedTransactionTarget
+		originalGeneration := catalogGeneration
 		catalogGeneration, target, err = executor.currentDirectRecoveryTarget(
 			recoveryCtx, catalogGeneration, request.Target,
 		)
 		if err != nil {
+			// An archived success can settle a removed parent. Never
+			// re-propose the parent's command on a successor.
+			if errors.Is(err, ErrReplicatedRoute) && executor.localCommit != nil {
+				lease := executor.planner.catalog.pinCurrent()
+				if lease.generation > originalGeneration && lease.snapshot.certifiesDirectSplit(request.Target.Route) {
+					receipt, ok := executor.localDirectCommit(recoveryCtx, request)
+					if ok {
+						lease.release()
+						return lease.generation, request, receipt, nil
+					}
+				}
+				lease.release()
+			}
 			return catalogGeneration, request, direct, errors.Join(raftservice.ErrOutcomeUnknown, err)
 		}
 		request.Target = target
@@ -496,5 +510,34 @@ func (executor *DurableSQLRequestExecutor) RetainsDirectPlan(plan *DurableSQLDir
 	old := plan.Target.Route
 	var replicas [ServingReplicaCount]ReplicatedEndpoint
 	current, ok := lease.snapshot.ResolveReplicatedRoute(old.Distribution, old.Shard, replicas[:0])
-	return ok && current.Command.OwnershipEpoch > old.Command.OwnershipEpoch && directMutationRouteAdvanceAllowed(old, current)
+	if !ok {
+		return executor.localCommit != nil && lease.snapshot.certifiesDirectSplit(old)
+	}
+	return current.Command.OwnershipEpoch > old.Command.OwnershipEpoch && directMutationRouteAdvanceAllowed(old, current)
+}
+
+// Only a direct descendant with the original logical and security fences
+// authorizes a receipt lookup after the source has left the directory.
+func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
+	if s == nil || !validReplicatedRoute(old) {
+		return false
+	}
+	if _, present := s.replicatedShardAt(old.Distribution, old.Shard); present {
+		return false
+	}
+	for i := range s.replicatedShards {
+		child := &s.replicatedShards[i]
+		o := child.splitOrigin
+		if o == nil || o.ParentGroup != old.Group || s.config.Manifests[child.manifest].Distribution() != old.Distribution ||
+			o.SchemaGeneration != old.Command.SchemaGeneration || o.RelationManifestDigest != old.Command.RelationManifestDigest ||
+			child.logicalSchema != old.LogicalSchemaDigest || child.command.SchemaGeneration != old.Command.SchemaGeneration ||
+			child.command.ActivePolicyGeneration != old.Command.ActivePolicyGeneration || child.command.ProtectionEpoch != old.Command.ProtectionEpoch {
+			continue
+		}
+		r, l, f := o.ChildAuthority(old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest)
+		if r == child.rangeIdentity && l == child.lineageDigest && f == child.forwardingDigest {
+			return true
+		}
+	}
+	return false
 }

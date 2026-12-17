@@ -105,8 +105,9 @@ creating a request it reserves space for three things.
 
 1. The request head and its open-request index entry.
 2. The plan and one active wave, including abort and conflict branches.
-   A paired plan reserves twice the largest individual target and command
-   size, up to 512 KiB. A serial plan reserves that size once.
+   A multi-step plan reserves the largest individual target and command
+   size times the wave width (two to four), up to 512 KiB. A serial plan
+   reserves that size once.
 3. The records needed to finish, acknowledge and retire the request.
 
 Every gateway can derive the same bound from the plan. A command over
@@ -274,20 +275,62 @@ A refusal on the last invocation cannot rule out an earlier commit. The
 [statement error handler](../../internal/gatewayruntime/pgwire_write.go)
 also retains recipes recovered from disk.
 
+## Moving a request-ledger range
+
+Upgrade every voter before using the split protocol. A controller needs
+two private RF3 groups already in the certified shard directory. Persist
+the plan, successor bindings and staging files before retiring the parent.
+
+1. Use `CheckpointRequestLedgerSplit` while the source serves writes.
+   The worker reconciles both halves from a pinned cut, flushes the
+   images and journals their digests. Recheck destination capacity before
+   proceeding. Each half plus two metadata rows must fit a single system
+   table batch and WAL transaction.
+2. Call `FreezeRequestLedgerSplit` on a topology session. The source
+   refuses while any request holds a reservation, including one awaiting
+   garbage collection, or while pins or transactions are active. A
+   successful freeze permanently blocks new ledger writes on that range.
+   Repeat the checkpoint at the frozen cut. After a crash resume the same
+   transfer. Never release the parent gate.
+3. Before member startup, call `BootstrapRequestLedgerSplit` for each
+   child voter. The WAL transaction installs the verified rows, accounting
+   and a released gate record identifying the exact transfer. An interrupted
+   caller can reopen and verify the installed root. Keep the mapping from
+   each private system file to its voter fixed.
+4. Start both groups privately. `PublishRequestLedgerSplit` checks distinct
+   file identities, matching roots and linearizable reads of the frozen
+   parent and both child gate records. It replaces only this range in a
+   witnessed catalog compare-and-swap. For an ambiguous response retry the
+   pending catalog command or read the certified head before proceeding.
+
+This is a controller API. Provisioning the groups, moving private files
+and retaining the plan across controller failures remain operator work.
+The affected range pauses from freeze through publication. No automatic
+split scheduler or uninterrupted handoff is available.
+
 ## Limitations
 
 - After a split, a gateway needs certified route continuity to settle
   an uncertain direct write. An embedded gateway can confirm success
-  from an exact applied receipt on a local voter. When a child adopts a
-  sealed source on the same host, it also saves a checksummed receipt
-  file. That file can answer after the parent voter stops. The gateway
-  still checks authorization, tenant, replica and schema fences, issuer
-  lane, sequence and command digest. A missing receipt proves nothing.
-  The gateway never resubmits the old identity to the child. The file
-  stays local. Losing every copy or removing the parent route can still
-  prevent settlement.
+  from an exact applied receipt on a local voter. Before recording child
+  adoption, a voter streams successful direct lanes from a sealed local
+  parent or requests them from a source voter over the authenticated split
+  snapshot channel. Each remote request binds the operation, partition
+  plan, admitted plan digest and child. On interruption, the receiver
+  discards the temporary file and starts from zero with another source.
+  It syncs the completed archive before publishing it. Each successful
+  lane occupies 56 bytes. The local archive survives parent voter
+  retirement and restart. The gateway still checks authorization, tenant,
+  source identity, schema, issuer lane, sequence and command digest.
+  A missing receipt proves nothing. The gateway never resubmits the old
+  identity to the child. If the parent route is gone, a direct child
+  can establish continuity through its certified origin, all three
+  derived range identities and unchanged schema and security fences.
+  Settlement still requires a matching local archive or applied receipt.
+  Losing all copies or the last matching lineage leaves the outcome
+  unknown.
 - Interactive SQL transactions can prepare, validate and resolve up to
-  four groups concurrently. Eligible sealed SQL requests submit two
+  four groups concurrently. Eligible sealed SQL requests submit up to four
   [prepare or commit proposals](distributed-transactions.md#fused-commit-protocol)
   at once. Larger commands keep single-step waves. After a confirmed abort, recovery can fence and
   release up to four independent targets at once.
@@ -298,8 +341,8 @@ also retains recipes recovered from disk.
   flushes them before recording their digests and successor identities in
   an authenticated journal. Recovery verifies the images against that
   record. A stale cut, open request or active execution pin prevents
-  handoff. Live ownership still requires a replicated source fence and
-  catalog publication. A checkpoint alone never grants serving authority.
+  handoff. Only a [certified ownership change](#moving-a-request-ledger-range)
+  enables traffic on the children.
 - Recovery retains prepared state when it cannot prove the outcome.
   Check `vibedb_txn_recovery_stuck{reason}` and preserve the request digest,
   phase and wave from the logs.

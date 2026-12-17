@@ -1,0 +1,103 @@
+package replicatedstate
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/routegate"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+// RequestLedgerSplitFreeze constructs the permanent retirement of a dedicated
+// ledger group. Only the topology authority can submit a route gate command.
+// Use SplitCaptureBindingDigest on both successor bindings, in range order.
+// Admission requires a drained ledger. All replicas must understand the fence
+// before a controller can enable this transition.
+func RequestLedgerSplitFreeze(parent, left, right RequestLedgerRange, leftBinding, rightBinding [32]byte, epoch uint64) (routegate.Command, error) {
+	p := RequestLedgerSplitPair{Left: RequestLedgerSplitImage{Parent: parent, Child: left}, Right: RequestLedgerSplitImage{Parent: parent, Child: right}}
+	if !p.valid() || leftBinding == ([32]byte{}) || rightBinding == ([32]byte{}) || leftBinding == rightBinding || epoch == 0 {
+		return routegate.Command{}, ErrWrongBinding
+	}
+	h := sha256.New()
+	h.Write([]byte("vibedb/request-ledger/successors/v1\x00"))
+	for _, r := range [...]*RequestLedgerRange{&parent, &left, &right} {
+		h.Write(r.Identity[:])
+		h.Write(r.Start[:])
+		h.Write(r.End[:])
+	}
+	h.Write(leftBinding[:])
+	h.Write(rightBinding[:])
+	c := routegate.Command{Operation: routegate.OperationBeginExclusive, Epoch: epoch}
+	h.Sum(c.Binding[:0])
+	c.Identity = ledgerFreezeIdentity(parent, c.Binding, epoch)
+	return c, nil
+}
+
+const ledgerFreezeDomain = "VDBLFRZ1"
+
+func ledgerFreezeIdentity(parent RequestLedgerRange, binding routegate.Binding, epoch uint64) routegate.Identity {
+	h := sha256.New()
+	h.Write([]byte("vibedb/request-ledger/permanent-freeze/v1\x00"))
+	h.Write(parent.Identity[:])
+	h.Write(parent.Start[:])
+	h.Write(parent.End[:])
+	h.Write(binding[:])
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], epoch)
+	h.Write(buf[:])
+	var id routegate.Identity
+	h.Sum(id[:0])
+	copy(id[:], ledgerFreezeDomain)
+	return id
+}
+
+func (m *Machine) ledgerFrozen() bool {
+	if !m.routeGate.Draining() {
+		return false
+	}
+	d := m.routeGate.Status().Drain
+	return string(d.Identity[:8]) == ledgerFreezeDomain && m.options.RequestLedgerRange.enabled() &&
+		d.Identity == ledgerFreezeIdentity(m.options.RequestLedgerRange, d.Binding, d.Epoch)
+}
+
+// Block new freezes with any outstanding head. Each head, including a
+// terminal awaiting GC, retains a reservation for its eventual ACK.
+// A permanent drain can never release, even if a stale controller retries
+// cleanup after ownership has moved. Other route-gate identities are unchanged.
+func (m *Machine) refuseLedgerFreeze(c routegate.Command, class replication.CommandAuthorityClass, s State) bool {
+	if string(c.Identity[:8]) == ledgerRootDomain {
+		return true
+	}
+	if string(c.Identity[:8]) != ledgerFreezeDomain {
+		return false
+	}
+	r := m.options.RequestLedgerRange
+	return class != replication.CommandAuthorityTopology || !r.enabled() ||
+		c.Operation != routegate.OperationBeginExclusive || s.RequestLedgerReservedBytes != 0 ||
+		s.ActiveExecutionPinCount != 0 || s.ActiveTransactionCount != 0 ||
+		c.Identity != ledgerFreezeIdentity(r, c.Binding, c.Epoch)
+}
+
+// FrozenRequestLedgerSplit verifies the durable transfer and the irreversible
+// topology gate at the same applied cut. A caller must still authenticate the
+// source quorum and publish through the catalog CAS.
+func (m *Machine) FrozenRequestLedgerSplit(ctx context.Context, journal *RequestLedgerSplitJournal, lhs, rhs *durable.Table, scratch *RequestLedgerSplitScratch) (RequestLedgerSplitPair, routegate.DrainRecord, error) {
+	var zero RequestLedgerSplitPair
+	p, err := m.RecoverRequestLedgerSplit(ctx, journal, lhs, rhs, scratch)
+	if err != nil {
+		return zero, routegate.DrainRecord{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err = m.checkUsable(); err != nil {
+		return zero, routegate.DrainRecord{}, err
+	}
+	d := m.routeGate.Status().Drain
+	expected, err := RequestLedgerSplitFreeze(p.Left.Parent, p.Left.Child, p.Right.Child, SplitCaptureBindingDigest(journal.Left), SplitCaptureBindingDigest(journal.Right), d.Epoch)
+	if err != nil || d.State != routegate.DrainActive || d.Identity != expected.Identity || d.Binding != expected.Binding || m.transactionRecoveryFenceLocked() != p.Left.Fence {
+		return zero, routegate.DrainRecord{}, ErrWrongBinding
+	}
+	return p, d, nil
+}

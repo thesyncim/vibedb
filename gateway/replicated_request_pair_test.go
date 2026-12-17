@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,14 +18,15 @@ type pairBarrier struct {
 	ledger *lifecycleRunnerLedger
 	ready  chan struct{}
 	calls  atomic.Int32
+	width  int32
 }
 
 func (p *pairBarrier) Propose(ctx context.Context, _ ReplicatedRoute, cmd []byte) (ReplicatedResult, error) {
-	if len(p.ledger.pending.Steps) != 2 {
+	if len(p.ledger.pending.Steps) != int(p.width) {
 		return ReplicatedResult{}, ErrDurableRequestConflict
 	}
 	n := p.calls.Add(1)
-	if n%2 == 0 {
+	if n%p.width == 0 {
 		close(p.ready)
 	}
 	select {
@@ -54,40 +56,46 @@ func (p pairPayloads) Stage(ctx context.Context, h DurableRequestLedgerHome, k r
 }
 
 func TestDurableRequestPairAdmissionAndReplay(t *testing.T) {
-	w, h, route := lifecycleRunnerFixture(t)
-	events := &lifecycleRunnerEvents{}
-	ledger := &lifecycleRunnerLedger{head: h, events: events}
-	proposer := &pairBarrier{lifecycleRunnerProposer: &lifecycleRunnerProposer{t: t, events: events}, ledger: ledger, ready: make(chan struct{})}
-	r, err := newDurableRequestLifecycleRunner(ledger, &lifecycleRunnerResolver{route: route, events: events}, proposer)
-	if err != nil {
-		t.Fatal(err)
+	for width := int32(2); width <= 4; width++ {
+		w, h, route := lifecycleRunnerFixture(t)
+		events := &lifecycleRunnerEvents{}
+		ledger := &lifecycleRunnerLedger{head: h, events: events}
+		proposer := &pairBarrier{lifecycleRunnerProposer: &lifecycleRunnerProposer{t: t, events: events}, ledger: ledger, width: width, ready: make(chan struct{})}
+		r, err := newDurableRequestLifecycleRunner(ledger, &lifecycleRunnerResolver{route: route, events: events}, proposer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewDurableRequestDynamicPayloadStore(&dynamicPayloadLedger{head: h, chunks: make(map[uint64]requestledger.PayloadChunkRecord)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.payloads = pairPayloads{store, ledger}
+		w.Step = requestledger.StepRef{}
+		w.Cursor = nil
+		w.Transition = 0
+		settled := 0
+		w.Settle = func([]byte, []byte) (uint32, []byte, error) { settled++; return 9, []byte("next"), nil }
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		w.prior = make([]DurableRequestWave, width-1)
+		for i := range w.prior {
+			w.prior[i] = w
+			w.prior[i].prior = nil
+		}
+		if _, err = r.RunStagedWave(ctx, w); !errors.Is(err, errLifecycleRunnerFault) || ledger.head.NextStepOrdinal != 0 || settled != 0 || proposer.calls.Load() != width {
+			t.Fatalf("fault=%v calls=%d settled=%d", err, proposer.calls.Load(), settled)
+		}
+		proposer.ready = make(chan struct{})
+		if _, err = r.RunStagedWave(ctx, w); err != nil || ledger.head.NextStepOrdinal != 1 || settled != int(width) || proposer.calls.Load() != 2*width {
+			t.Fatalf("replay=%v calls=%d settled=%d", err, proposer.calls.Load(), settled)
+		}
+		// Another controller already advanced between our initial head read
+		// and proposal admission. Do not treat the last receipt as all votes.
+		if _, err := r.runPinlessWave(ctx, w, h.KeyDigest); !errors.Is(err, ErrDurableRequestConflict) || settled != int(width) || proposer.calls.Load() != 2*width {
+			t.Fatalf("advanced pair=%v calls=%d settled=%d", err, proposer.calls.Load(), settled)
+		}
 	}
-	store, err := NewDurableRequestDynamicPayloadStore(&dynamicPayloadLedger{head: h, chunks: make(map[uint64]requestledger.PayloadChunkRecord)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.payloads = pairPayloads{store, ledger}
-	w.Step = requestledger.StepRef{}
-	w.Cursor = nil
-	w.Transition = 0
-	settled := 0
-	w.Settle = func([]byte, []byte) (uint32, []byte, error) { settled++; return 9, []byte("next"), nil }
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	first := w
-	w.first = &first
-	if _, err = r.RunStagedWave(ctx, w); !errors.Is(err, errLifecycleRunnerFault) || ledger.head.NextStepOrdinal != 0 || settled != 0 || proposer.calls.Load() != 2 {
-		t.Fatalf("fault=%v calls=%d settled=%d", err, proposer.calls.Load(), settled)
-	}
-	proposer.ready = make(chan struct{})
-	if _, err = r.RunStagedWave(ctx, w); err != nil || ledger.head.NextStepOrdinal != 1 || settled != 2 || proposer.calls.Load() != 4 {
-		t.Fatalf("replay=%v calls=%d settled=%d", err, proposer.calls.Load(), settled)
-	}
-	// Another controller already advanced between our initial head read
-	// and proposal admission. Do not treat the second receipt as both.
-	if _, err := r.runPinlessWave(ctx, w, h.KeyDigest); !errors.Is(err, ErrDurableRequestConflict) || settled != 2 || proposer.calls.Load() != 4 {
-		t.Fatalf("advanced pair=%v calls=%d settled=%d", err, proposer.calls.Load(), settled)
-	}
+
 }
 
 type delayedProposer struct{}
@@ -100,19 +108,24 @@ func BenchmarkParticipantProposalPair(b *testing.B) {
 	ctx := b.Context()
 	var route ReplicatedRoute
 	var p delayedProposer
-	b.Run("serial", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			p.Propose(ctx, route, nil)
-			p.Propose(ctx, route, nil)
-		}
-	})
-	b.Run("paired", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			proposeParticipantPair(ctx, p, route, route, nil, nil)
-		}
-	})
+	for _, width := range []int{1, 2, 4} {
+		b.Run(fmt.Sprintf("width%d", width), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := 0; i < 4; i += width {
+					if width == 1 {
+						p.Propose(ctx, route, nil)
+						continue
+					}
+					batch := proposalBatches.Get().(*proposalBatch)
+					if err := batch.run(ctx, p, width); err != nil {
+						b.Fatal(err)
+					}
+					batch.release()
+				}
+			}
+		})
+	}
 }
 
 type pairedRunnerWaves struct {
@@ -121,9 +134,10 @@ type pairedRunnerWaves struct {
 }
 
 func (p *pairedRunnerWaves) RunStagedWave(ctx context.Context, w DurableRequestWave) (DurableRequestWaveResult, error) {
-	if w.first != nil {
+	if len(w.prior) > 0 {
 		p.pairs++
-		first := *w.first
+	}
+	for _, first := range w.prior {
 		first.Settle = w.Settle
 		if first.LogicalTarget.Group == w.LogicalTarget.Group {
 			return DurableRequestWaveResult{}, ErrDurableRequestConflict
@@ -136,37 +150,47 @@ func (p *pairedRunnerWaves) RunStagedWave(ctx context.Context, w DurableRequestW
 }
 
 func TestDurableRequestPairCommitAndAbort(t *testing.T) {
-	for _, abort := range []bool{false, true} {
-		execution := typedExecutionFixture(t)
-		c := &execution.Recipe.Contract
-		c.MaxPendingWaveBytes = requestledger.TwoStepPendingWaveRecordBytes
-		c.CommitFinalWaveCount, c.AbortFinalWaveCount = 6, 10
-		commitCursor, abortCursor := []byte("terminal-commit"), []byte("terminal-abort")
-		c.CommitTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(c.CommitTransitionTag, commitCursor))
-		c.AbortTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(c.AbortTransitionTag, abortCursor))
-		_, head, route := lifecycleRunnerFixture(t)
-		execution, release := bindTypedExecutionPin(t, execution, route)
-		ledger := &distributedRunnerLedger{head: head}
-		waves := &pairedRunnerWaves{distributedRunnerWaves: &distributedRunnerWaves{ledger: ledger, prepareConflict: abort}}
-		terminal := &distributedRunnerTerminal{}
-		authority := DurableRequestTerminalAuthority{CommitCursor: commitCursor, AbortCursor: abortCursor, AckToken: requestledger.AckToken{1}, Release: release}
-		runner, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves, distributedRunnerPayloads{}, terminal, distributedRunnerAuthority{value: authority})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = runner.RunTyped(t.Context(), execution); err != nil {
-			t.Fatal(err)
-		}
-		if abort {
-			if terminal.plan.Outcome != requestledger.OutcomeAborted || ledger.head.NextStepOrdinal != 10 || waves.pairs != 1 {
-				t.Fatal("failed paired rejection")
+	for _, n := range []int{3, 4, 5, 6, 7, 8, 9} {
+		for _, abort := range []bool{false, true} {
+			execution := typedExecutionFixtureCount(t, n)
+			c := &execution.Recipe.Contract
+			c.MaxPendingWaveBytes = requestledger.TwoStepPendingWaveRecordBytes
+			width := 2
+			if n > 3 {
+				width = 4
+				c.MaxPendingWaveBytes = requestledger.FourStepPendingWaveRecordBytes
 			}
-		} else if terminal.plan.AffectedRows != 3 || ledger.head.NextStepOrdinal != 6 || waves.pairs != 2 {
-			t.Fatalf("rows=%d ordinal=%d pairs=%d", terminal.plan.AffectedRows, ledger.head.NextStepOrdinal, waves.pairs)
+			prep := (n + width - 2) / width
+			releaseCount := (n + width - 1) / width
+			c.CommitFinalWaveCount, c.AbortFinalWaveCount = uint64(3+prep+releaseCount), uint64(3+prep+2*n)
+			multi := func(total int) int { return total/width + min(1, (total%width)/2) }
+			commitCursor, abortCursor := []byte("terminal-commit"), []byte("terminal-abort")
+			c.CommitTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(c.CommitTransitionTag, commitCursor))
+			c.AbortTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(c.AbortTransitionTag, abortCursor))
+			_, head, route := lifecycleRunnerFixture(t)
+			execution, release := bindTypedExecutionPin(t, execution, route)
+			ledger := &distributedRunnerLedger{head: head}
+			waves := &pairedRunnerWaves{distributedRunnerWaves: &distributedRunnerWaves{ledger: ledger, prepareConflict: abort}}
+			terminal := &distributedRunnerTerminal{}
+			authority := DurableRequestTerminalAuthority{CommitCursor: commitCursor, AbortCursor: abortCursor, AckToken: requestledger.AckToken{1}, Release: release}
+			runner, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves, distributedRunnerPayloads{}, terminal, distributedRunnerAuthority{value: authority})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = runner.RunTyped(t.Context(), execution); err != nil {
+				t.Fatal(err)
+			}
+			if abort {
+				if terminal.plan.Outcome != requestledger.OutcomeAborted || ledger.head.NextStepOrdinal != c.AbortFinalWaveCount || waves.pairs != multi(n-1) {
+					t.Fatal("failed paired rejection")
+				}
+			} else if terminal.plan.AffectedRows != int64(n) || ledger.head.NextStepOrdinal != c.CommitFinalWaveCount || waves.pairs != multi(n-1)+multi(n) {
+				t.Fatalf("rows=%d ordinal=%d pairs=%d", terminal.plan.AffectedRows, ledger.head.NextStepOrdinal, waves.pairs)
+			}
 		}
 	}
-}
 
+}
 func TestDurableRequestPairPendingCoversBothVotes(t *testing.T) {
 	var recipe DurableRequestRecipe
 	recipe.Identity.CoordinatorOrdinal = 1

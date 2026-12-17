@@ -593,3 +593,21 @@ func parsePGError(body []byte) *PGError {
 	}
 	return e
 }
+
+// PingLocal checks the pgwire startup exchange and a read-only query on an
+// already connected, trusted local endpoint. The caller owns the connection.
+func PingLocal(conn net.Conn, user, database string) error {
+	client := pgWireConn{r: bufio.NewReader(conn), w: bufio.NewWriter(conn)}
+	if err := client.startup(user, database, ""); err != nil {
+		return err
+	}
+	defer client.terminate()
+	tag, err := client.simpleQuery("SELECT 1")
+	if err != nil {
+		return err
+	}
+	if tag != "SELECT 1" {
+		return fmt.Errorf("pgwire: unexpected readiness response %q", tag)
+	}
+	return nil
+}

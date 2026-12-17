@@ -12,6 +12,9 @@ import (
 )
 
 type StreamOptions struct {
+	// Receipt streams use the bounded archive size as an upper limit. Restart
+	// from byte zero after a failure, since each request opens a fresh cut.
+	Receipts      bool
 	Opener        rafttransport.SnapshotStreamOpener
 	SourceNode    rafttransport.NodeID
 	Identity      Identity
@@ -26,6 +29,7 @@ type StreamOptions struct {
 // and checksummed before any of its bytes become visible to the artifact
 // verifier. Reconnect therefore resumes at the first byte not yet validated.
 type Stream struct {
+	header     [ResponseBytes]byte
 	ctx        context.Context
 	options    StreamOptions
 	connection rafttransport.PeerConnection
@@ -38,7 +42,7 @@ type Stream struct {
 }
 
 func OpenStream(ctx context.Context, options StreamOptions) (*Stream, error) {
-	if ctx == nil || options.Opener == nil || options.SourceNode == (rafttransport.NodeID{}) ||
+	if options.Receipts && (options.MaxReconnects != 0 || options.Identity.ArtifactBytes != MaxReceiptBytes) || ctx == nil || options.Opener == nil || options.SourceNode == (rafttransport.NodeID{}) ||
 		!options.Identity.Valid() || options.ReadDeadline == nil || options.WriteDeadline == nil ||
 		options.ChunkBytes < MinChunkBytes || options.ChunkBytes > AbsoluteMaxChunkBytes ||
 		options.MaxReconnects < 0 || options.MaxReconnects > AbsoluteMaxReconnects ||
@@ -62,12 +66,52 @@ func (stream *Stream) Read(dst []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if err := stream.nextChunk(); err != nil {
+			if stream.options.Receipts && errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 	}
 	n := copy(dst, stream.buffer[stream.cursor:])
 	stream.cursor += n
 	return n, nil
+}
+
+// WriteTo drains verified chunks straight into a durable sink. Do not copy
+// through another buffer or interpret a dropped connection as a complete cut.
+func (stream *Stream) WriteTo(dst io.Writer) (int64, error) {
+	if stream == nil || stream.closed {
+		return 0, ErrProtocol
+	}
+	var copied int64
+	for {
+		if stream.cursor < len(stream.buffer) {
+			p := stream.buffer[stream.cursor:]
+			n, err := dst.Write(p)
+			if n < 0 || n > len(p) {
+				return copied, io.ErrShortWrite
+			}
+			copied += int64(n)
+			stream.cursor += n
+			if err != nil {
+				return copied, err
+			}
+			if n != len(p) {
+				return copied, io.ErrShortWrite
+			}
+		}
+		if stream.complete {
+			return copied, nil
+		}
+		stream.cursor = 0
+		stream.buffer = nil
+		if err := stream.nextChunk(); err != nil {
+			if errors.Is(err, io.EOF) {
+				return copied, io.ErrUnexpectedEOF
+			}
+			return copied, err
+		}
+	}
 }
 
 func (stream *Stream) Close() error {
@@ -118,13 +162,13 @@ func (stream *Stream) connect() error {
 	if err != nil {
 		return err
 	}
-	if connection == nil || connection.TrafficClass() != rafttransport.TrafficSnapshot {
+	if connection == nil || connection.TrafficClass() != rafttransport.TrafficSnapshot || stream.options.Receipts && connection.PeerIdentity().Node != stream.options.SourceNode {
 		if connection != nil {
 			_ = connection.Close()
 		}
 		return ErrUnauthorized
 	}
-	request := request{Identity: stream.options.Identity, Offset: stream.offset,
+	request := request{Receipts: stream.options.Receipts, Identity: stream.options.Identity, Offset: stream.offset,
 		ChunkBytes: stream.options.ChunkBytes}
 	var raw [RequestBytes]byte
 	encoded, err := appendRequest(raw[:0], request)
@@ -152,7 +196,7 @@ func (stream *Stream) readChunk() ([]byte, bool, error) {
 	if err := stream.connection.SetReadDeadline(when); err != nil {
 		return nil, false, err
 	}
-	var raw [ResponseBytes]byte
+	raw := &stream.header
 	if _, err := io.ReadFull(stream.connection, raw[:]); err != nil {
 		return nil, false, err
 	}
@@ -162,9 +206,9 @@ func (stream *Stream) readChunk() ([]byte, bool, error) {
 		return nil, false, ErrChunk
 	}
 	length := binary.BigEndian.Uint32(raw[32:36])
-	if raw[8] == responseComplete {
+	if raw[8] == responseComplete && !stream.options.Receipts || raw[8] == responseReceipts && stream.options.Receipts {
 		empty := sha256.Sum256(nil)
-		if length != 0 || stream.offset != stream.options.Identity.ArtifactBytes ||
+		if length != 0 || !stream.options.Receipts && stream.offset != stream.options.Identity.ArtifactBytes ||
 			!bytes.Equal(raw[40:72], empty[:]) {
 			return nil, false, ErrChunk
 		}

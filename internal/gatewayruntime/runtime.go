@@ -285,8 +285,8 @@ type Runtime struct {
 	pg                    interface{ Close() error }
 	notifyBus             atomic.Pointer[gateway.ClusterNotificationBus]
 	pgWriter              interface{ Close() error }
-	pgWrite               func(context.Context, serviceauthz.Authority, gateway.Query) (*gateway.Result, error)
 	pgOptions             *PGEndpointOptions
+	pgPrepared            *pgwire.Server
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
 	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error

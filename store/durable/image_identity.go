@@ -43,3 +43,10 @@ func (c *Table) MatchesDurableImage(identity ImageIdentity) bool {
 	current, ok := c.DurableImageIdentity()
 	return ok && current == identity
 }
+
+// StoreLineage identifies a table across reopens and byte-identical copies.
+// It does not certify durability or a particular generation.
+type StoreLineage struct{ id [16]byte }
+
+// StoreLineage returns the immutable identity embedded in this table's pages.
+func (c *Table) StoreLineage() StoreLineage { return StoreLineage{id: c.storeID} }

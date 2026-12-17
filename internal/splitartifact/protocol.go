@@ -18,6 +18,7 @@ const (
 	ResponseBytes = 72
 
 	MinChunkBytes         = 4 << 10
+	ReceiptChunkBytes     = 64 << 10
 	AbsoluteMaxChunkBytes = 8 << 20
 	AbsoluteMaxReconnects = 64
 )
@@ -42,6 +43,9 @@ var (
 const (
 	responseChunk    byte = 1
 	responseComplete byte = 2
+	responseReceipts byte = 3
+	receiptRequest   byte = 0x52
+	MaxReceiptBytes       = 128 << 20
 )
 
 // Identity binds every byte request to one durable split operation, exact
@@ -72,6 +76,7 @@ func (identity Identity) Valid() bool {
 }
 
 type request struct {
+	Receipts   bool
 	Identity   Identity
 	Offset     uint64
 	ChunkBytes uint32
@@ -109,7 +114,7 @@ func openIdentity(raw []byte) (Identity, error) {
 }
 
 func appendRequest(dst []byte, value request) ([]byte, error) {
-	if !value.Identity.Valid() || value.Offset > value.Identity.ArtifactBytes ||
+	if value.Receipts && (value.Offset != 0 || value.Identity.ArtifactBytes != MaxReceiptBytes) || !value.Identity.Valid() || value.Offset > value.Identity.ArtifactBytes ||
 		value.ChunkBytes < MinChunkBytes || value.ChunkBytes > AbsoluteMaxChunkBytes ||
 		len(dst) > math.MaxInt-RequestBytes {
 		return dst, ErrProtocol
@@ -123,18 +128,21 @@ func appendRequest(dst []byte, value request) ([]byte, error) {
 	}
 	binary.BigEndian.PutUint64(raw[120:128], value.Offset)
 	binary.BigEndian.PutUint32(raw[128:132], value.ChunkBytes)
+	if value.Receipts {
+		raw[132] = receiptRequest
+	}
 	return dst, nil
 }
 
 func openRequest(raw []byte) (request, error) {
 	if len(raw) != RequestBytes || !bytes.Equal(raw[:8], requestMagic[:]) ||
-		!allZero(raw[132:136]) {
+		(raw[132] != 0 && raw[132] != receiptRequest) || !allZero(raw[133:136]) {
 		return request{}, ErrProtocol
 	}
 	identity, err := openIdentity(raw[8:120])
-	value := request{Identity: identity, Offset: binary.BigEndian.Uint64(raw[120:128]),
+	value := request{Receipts: raw[132] == receiptRequest, Identity: identity, Offset: binary.BigEndian.Uint64(raw[120:128]),
 		ChunkBytes: binary.BigEndian.Uint32(raw[128:132])}
-	if err != nil || value.Offset > identity.ArtifactBytes ||
+	if err != nil || value.Receipts && (value.Offset != 0 || identity.ArtifactBytes != MaxReceiptBytes) || value.Offset > identity.ArtifactBytes ||
 		value.ChunkBytes < MinChunkBytes || value.ChunkBytes > AbsoluteMaxChunkBytes {
 		return request{}, errors.Join(ErrProtocol, err)
 	}

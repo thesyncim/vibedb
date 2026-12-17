@@ -36,18 +36,22 @@ In the fused write-program lane:
 
 ## Fused commit protocol
 
-For membership-stable SQL programs whose largest individual target and
-command fit in 256 KiB together, the ledger admits two participants per
-wave. Both exact commands fit in one 512 KiB payload page. The gateway
-submits the two Raft proposals concurrently, waits for both and folds
-the votes in plan order. If either call fails, recovery can replay the
-pending pair. An odd last target runs alone. Larger programs and older
-single-step plans retain their original ordering.
+For membership-stable SQL programs the ledger packs up to four participants
+into one wave. The gateway chooses the largest width that fits one 512 KiB
+payload page even if each target needs the largest command in the plan.
+If one target and its command exceed 256 KiB together, the plan uses
+single-step waves. Older plans keep their recorded width on replay.
 
-For example, with three groups and one manifest command, commit takes
-six ledger waves. The coordinator prepares in the first wave, both other
-groups prepare in the second, and the decision occupies the third.
-Two waves release all three groups. The sixth retires the coordinator.
+The gateway seals all commands before submission. It can submit four Raft
+proposals concurrently using the same bounded helpers as interactive SQL.
+It waits for all replies and folds votes in plan order. If a call fails,
+recovery replays the pending wave. A short last wave submits only the
+remaining targets.
+
+For example, with three small groups and one manifest command, commit
+takes five ledger waves. The coordinator prepares in the first wave,
+both other groups prepare in the second, and the decision occupies the
+third. One wave releases all three groups. The fifth retires the coordinator.
 
 ```mermaid
 sequenceDiagram
@@ -68,8 +72,9 @@ sequenceDiagram
         R->>C: ApplyReleaseTarget
     and Release A
         R->>A: ApplyReleaseTarget
+    and Release B
+        R->>B: ApplyReleaseTarget
     end
-    R->>B: ApplyReleaseTarget
     R->>C: RetireCoordinator
     R->>R: publish terminal result in ledger
 ```
@@ -167,7 +172,7 @@ lane).
   committed on its own ([PostgreSQL wire](../api/pgwire.md)). One block
   commits at most 256 written rows per table per shard group
   (`replicatedstate.MaxDistinctMutations`).
-- Fused prepare and commit waves cover at most two targets. Normal aborts
+- Fused prepare and commit waves cover at most four targets. Normal aborts
   still fence and release each target in order.
 - Group-granular SQL read refusal while any intent is active on a group.
 - Abandoned-request recovery covers ledger-bound requests only. A wave a

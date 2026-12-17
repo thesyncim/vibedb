@@ -22,7 +22,7 @@ type BootstrapTail struct {
 
 func OpenBootstrapTail(root, member, table string) (*BootstrapTail, error) {
 	j, e := dbimage.ReadJob(root)
-	if e != nil || j.Phase != "prepared" || j.Online == "" || !strings.HasPrefix(filepath.Clean(member), root+string(filepath.Separator)) {
+	if e != nil || j.Phase != "prepared" || j.RaftTail || j.Online == "" || !strings.HasPrefix(filepath.Clean(member), root+string(filepath.Separator)) {
 		return nil, errors.Join(e, ErrReplicatedApplyMismatch)
 	}
 	read := func(name string) ([]byte, error) { return dbimage.ReadFile(filepath.Join(member, name), 1<<20) }

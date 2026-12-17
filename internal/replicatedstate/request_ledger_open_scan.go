@@ -58,7 +58,7 @@ func (m *Machine) ScanOpenRequestHeads(
 	if err := m.checkUsable(); err != nil {
 		return OpenRequestScanResult{}, err
 	}
-	if !m.initialized || !m.options.RequestLedgerRange.enabled() {
+	if !m.initialized || !m.options.RequestLedgerRange.enabled() || m.ledgerFrozen() {
 		return OpenRequestScanResult{}, ErrWrongBinding
 	}
 	if rangeIdentity != m.options.RequestLedgerRange.Identity {

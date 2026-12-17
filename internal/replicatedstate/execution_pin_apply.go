@@ -70,6 +70,10 @@ func (m *Machine) planExecutionPinCommand(
 		!replication.IsExecutionPinAuthority(command.AuthorityClass) {
 		return commandPlan{}, ErrExecutionPinStateCorrupt
 	}
+	if m.ledgerFrozen() {
+		plan.resultCode = ResultIndexConflict
+		return plan, nil
+	}
 	nested, err := command.OpenExecutionPin()
 	if err != nil {
 		return commandPlan{}, err

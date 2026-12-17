@@ -1,9 +1,12 @@
 package gateway
 
 import (
+	"crypto/sha256"
+
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 // ReplicatedSplitOrigin is a compact live-allocation checkpoint, not an
@@ -148,4 +151,22 @@ func sameReplicatedSplitOrigin(left, right *ReplicatedSplitOrigin) bool {
 	// Creation is a comparable value, so the allocation-immutability checks
 	// that compare origins also forbid rewriting it.
 	return *left == *right
+}
+
+// ChildAuthority derives all three immutable child identities from the
+// certified parent, using the same domain separation for creation and replay.
+func (o *ReplicatedSplitOrigin) ChildAuthority(parentRange, lineage, forwarding replication.Digest) (replication.Digest, replication.Digest, replication.Digest) {
+	return o.childDigest("range", parentRange), o.childDigest("lineage", lineage), o.childDigest("forwarding", forwarding)
+}
+
+func (o *ReplicatedSplitOrigin) childDigest(domain string, parent replication.Digest) replication.Digest {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte("vibedb/certified-split-child/" + domain + "\x00"))
+	_, _ = hash.Write(parent[:])
+	_, _ = hash.Write(o.Operation[:])
+	_, _ = hash.Write(o.CutoverDigest[:])
+	_, _ = hash.Write([]byte{o.Child})
+	var result replication.Digest
+	_ = hash.Sum(result[:0])
+	return result
 }

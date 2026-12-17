@@ -310,7 +310,19 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 			distribution, shard, allocation := plan.SourceAllocation()
 			var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 			if route, ok := catalog.ResolveReplicatedRoute(distribution, shard, replicas[:0]); ok && route.AllocationGeneration == uint64(allocation) {
-				adoptionCheckpoint = rf3SplitReceiptCheckpoint{inventory: options.inventory, plan: plan, group: route.Group, schemas: options.schemas}
+				checkpoint := rf3SplitReceiptCheckpoint{inventory: options.inventory, plan: plan, group: route.Group, schemas: options.schemas,
+					stream: splitartifact.StreamOptions{
+						Receipts: true, Opener: opener, Identity: plan.ReceiptIdentity(child, admission.PlanDigest),
+						ReadDeadline: options.deadline, WriteDeadline: options.deadline,
+						ChunkBytes: splitartifact.ReceiptChunkBytes, Workspace: workspace,
+					},
+				}
+				for _, endpoint := range route.Replicas {
+					if endpoint.Node != replica.Node {
+						checkpoint.sources = append(checkpoint.sources, endpoint.Node)
+					}
+				}
+				adoptionCheckpoint = checkpoint
 			}
 		}
 		executor, openErr := splitcontroller.NewLazyReplicatedChildExecutor(

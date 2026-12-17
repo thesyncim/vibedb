@@ -215,18 +215,41 @@ workspace or reuse its identity.
 For automatic startup, add `--serve` to the primary and standby commands.
 While the publisher accepts writes, the three nodes start both system
 and user groups. The embedded gateway registers the tables in the private
-catalog and checks their leaders before signaling readiness. Public SQL
-stays closed. The supervisor sends the private gateway each journal cut
-and waits for the destination Raft groups to commit it.
+catalog and checks their leaders. Each PostgreSQL endpoint recovers its
+writers and transaction journal, constructs the server and runs a private
+startup exchange and `SELECT 1` over an in-process connection. This checks
+session startup before the source is fenced. The supervisor sends each
+journal cut to the private gateway and waits for Raft to commit it.
 
 After the ledger confirms ownership and the job is durably active, the
-nodes recheck the manifest digest before opening public listeners. Keep the supervisor running.
-The `active` message confirms ownership. Check SQL readiness before
+nodes recheck the manifest and open public listeners on the prepared servers.
+Private preflight does not reserve the public TCP port. Keep that port free
+and the supervisor running. The `active` message confirms ownership. Check SQL readiness before
 redirecting clients. Existing connections must reconnect. To measure
 the interruption, use `BenchmarkPromotionContinuous` with `psql` installed
 and `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` pointing to the matching shard
 binary. Its `first-write-us` includes the client connection and an
 acknowledged insert. The `active-us` measurement ends at ownership transfer.
+
+One local run of `BenchmarkPromotionContinuous` on an Apple M4 Max
+(macOS, three processes, `GOMAXPROCS=6`, one iteration per workload)
+measured both intervals from the last acknowledged source write.
+
+| Workload | Source commits | Ownership active | First RF3 write acknowledged |
+| --- | ---: | ---: | ---: |
+| One table | 132 | 80 ms | 173 ms |
+| Two tables, one receiving updates | 244 | 80 ms | 186 ms |
+| Atomic updates to both tables | 138 | 104 ms | 209 ms |
+
+A separate `BenchmarkPromotionOnline` run on 10,000 rows measured cold
+provisioning. Across three alternating fresh processes per build, median
+allocations fell from 26,349 to 24,501 and allocated bytes from 20,623,920
+to 20,533,696. Median elapsed time was 3.23 s before and 3.22 s after.
+These are cumulative Go allocations in the benchmark process. They exclude
+shard processes and do not measure peak resident memory or SQL readiness.
+
+The continuous samples include local disk syncs and a new `psql` process. They
+exclude cross-host latency and cannot establish a downtime bound.
 
 Without `--serve`, the command prints `active` and the selected root. Start the
 cluster with `vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:7432`.
@@ -243,9 +266,12 @@ them into proposals of at most 256 mutations.
 
 With `--serve`, resume a stopped candidate with `--serve` again. Once the job
 records that Raft owns the tables, the supervisor refuses direct edits to
-the files. If the gateway commits a batch but the supervisor dies before
-saving the position, the replacement repeats the pending cut on the
-private groups. An incomplete cut cannot be served.
+the files. Before sending a cut, the supervisor saves its pending position
+and the previous committed position in one durable record. After the last
+cut, it records completion together with activation. If the supervisor dies
+after a Raft acknowledgment but before that next record, the replacement
+replays the pending cut on the private groups. Direct node startup also
+rejects a job with a pending cut.
 
 Without `--serve`, two workers and the supervisor checkpoint the three
 replicas concurrently. They advance the saved position after row counts

@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/pgdump"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -116,6 +117,21 @@ func startGatewayPostgreSQLWithOptions(
 	frontend *frontendAdmission,
 	ddl ...func(context.Context, serviceauthz.Authority, string) error,
 ) (*pgwire.Server, error) {
+	server, err := preparePGServer(ctx, opts, executor, authority, write, ddl...)
+	if err != nil {
+		return nil, err
+	}
+	return servePGServer(ctx, server, opts, logf, frontend)
+}
+
+func preparePGServer(
+	ctx context.Context,
+	opts PGEndpointOptions,
+	executor *gateway.Executor,
+	authority serviceauthz.Authority,
+	write func(context.Context, serviceauthz.Authority, gateway.Query) (*gateway.Result, error),
+	ddl ...func(context.Context, serviceauthz.Authority, string) error,
+) (*pgwire.Server, error) {
 	if err := validatePGEndpointOptions(opts); err != nil {
 		return nil, err
 	}
@@ -191,9 +207,43 @@ func startGatewayPostgreSQLWithOptions(
 		}
 	}
 
-	server, err := pgwire.NewServerWithBackend(backend, pgOpts)
-	if err != nil {
-		return nil, err
+	return pgwire.NewServerWithBackend(backend, pgOpts)
+}
+
+// Exercise the same session startup and SQL path clients will use, keeping
+// the promotion candidate unreachable over TCP until the ownership decision.
+func checkPrivatePG(ctx context.Context, server *pgwire.Server, opts PGEndpointOptions) error {
+	if opts.TLSConfig != nil || len(opts.Users) != 0 {
+		return errors.New("private promotion requires a local PostgreSQL endpoint")
+	}
+	client, peer := net.Pipe()
+	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { client.Close() })
+	defer stop()
+	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		peer.Close()
+		return err
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); server.ServeConn(peer) }()
+	database := opts.Database
+	if database == "" {
+		database = defaultPGDatabase
+	}
+	err := pgdump.PingLocal(client, "local", database)
+	client.Close()
+	select {
+	case <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func servePGServer(ctx context.Context, server *pgwire.Server, opts PGEndpointOptions, logf func(string, ...any), frontend *frontendAdmission) (*pgwire.Server, error) {
+	database := opts.Database
+	if database == "" {
+		database = defaultPGDatabase
 	}
 	listener, err := net.Listen("tcp", opts.Address)
 	if err != nil {

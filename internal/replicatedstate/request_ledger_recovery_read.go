@@ -168,7 +168,7 @@ func (m *Machine) RequestLedgerReadInto(
 		return RequestLedgerReadResult{}, err
 	}
 	// Authority and range admission precede every snapshot read.
-	if !m.initialized || !m.options.RequestLedgerRange.enabled() {
+	if !m.initialized || !m.options.RequestLedgerRange.enabled() || m.ledgerFrozen() {
 		return RequestLedgerReadResult{}, ErrWrongBinding
 	}
 	if request.ExpectedRangeIdentity != m.options.RequestLedgerRange.Identity ||

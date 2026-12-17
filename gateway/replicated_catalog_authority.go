@@ -716,6 +716,12 @@ func (authority *ReplicatedCatalogAuthority) AuthorizeRetainedPrune(
 func (authority *ReplicatedCatalogAuthority) Publish(
 	ctx context.Context, expectedGeneration uint64, next *Snapshot,
 ) error {
+	return authority.publishCatalogHead(ctx, expectedGeneration, next, nil)
+}
+
+// splitBase is supplied only by PublishRequestLedgerSplit, which constructs
+// the entire next snapshot from that exact certified predecessor.
+func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Context, expectedGeneration uint64, next, splitBase *Snapshot) error {
 	if authority == nil || authority.session == nil || ctx == nil || next == nil {
 		return ErrReplicatedCatalog
 	}
@@ -836,7 +842,11 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 		if stateErr != nil {
 			return stateErr
 		}
-		if _, stateErr = advanceCatalogState(state, next); stateErr != nil {
+		if splitBase != nil {
+			if equal, err := equalCatalogSnapshots(current, splitBase); err != nil || !equal {
+				return errors.Join(err, ErrReplicatedCatalogConflict)
+			}
+		} else if _, stateErr = advanceCatalogState(state, next); stateErr != nil {
 			return stateErr
 		}
 		if !currentWitness.Found || validateReplicatedCatalogHeadWitness(
@@ -874,6 +884,7 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 	native, err = authority.session.MutateBatch(ctx, mutations)
 	if err != nil {
 		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
+			authority.pendingOwned = splitBase != nil
 			authority.pendingCatalog, authority.pendingExpected = next, expectedGeneration
 			authority.pendingGrant = membershipgrant.Grant{}
 			authority.pendingPostRemoveReplicaSetVersion = 0
@@ -892,6 +903,10 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 	// consumer. A binding-changing route closes ShutdownRequired and leaves the
 	// holder on the old cut until the process is fully quiesced.
 	if err = authority.observePublishedCatalog(ctx, next); err != nil {
+		return err
+	}
+	if splitBase != nil {
+		_, err = authority.publishReadCatalogCut(ctx, next, authority.scratch)
 		return err
 	}
 	return authority.publishCommittedCatalogAfter(expectedGeneration, next)

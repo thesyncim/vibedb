@@ -135,6 +135,9 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		}
 	}
 	if t.replicate != nil {
+		if !j.RaftTail || j.Pending != to.String() {
+			return errors.New("promotion tail does not match pending cut")
+		}
 		if e := t.replicate(); e != nil {
 			return e
 		}
@@ -143,8 +146,11 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 				return err
 			}
 		}
+		// The durable pending record and the mirror are sufficient for
+		// replay after a crash. Fold this checkpoint into either the next
+		// pending cut or the activation record, saving a sync at the fence.
 		j.CaughtUp, j.Pending = j.Pending, ""
-		return savePromotion(*j)
+		return nil
 	}
 	if e := t.changes.Visit(t.mirror, from, to, t.collect); e != nil {
 		return e

@@ -47,8 +47,12 @@ func TestPromotionGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := Job{Root: root, ID: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Schemas: []string{"items"}, Completed: 3}
-	for _, phase := range []string{"seeding", "prepared", "cancelled", "active", "damaged"} {
+	for _, phase := range []string{"seeding", "prepared", "cancelled", "active", "pending", "damaged"} {
 		j.Phase = phase
+		if phase == "pending" {
+			j.Phase = "active"
+			j.Pending = "unfinished"
+		}
 		b, err := j.Encode()
 		if err != nil {
 			t.Fatal(err)

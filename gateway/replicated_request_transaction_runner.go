@@ -470,7 +470,7 @@ func (progress *durableDistributedProgress) prepare(
 			ordinal++
 			continue
 		}
-		first := progress.pairFirst(index, progress.execution.Recipe.TargetCount-1)
+		first := progress.holdForBatch(index, progress.execution.Recipe.TargetCount-1)
 		index++
 		if progress.ordinal < progress.next {
 			if !first {
@@ -491,7 +491,7 @@ func (progress *durableDistributedProgress) prepare(
 			Target:      progress.targetStage(logical, coordinatorRoute, uint32(ordinal)),
 		}
 		if first {
-			progress.holdFirst(logical, control)
+			progress.holdParticipant(logical, control)
 			ordinal++
 			continue
 		}
@@ -731,7 +731,7 @@ func (progress *durableDistributedProgress) finish(
 	var ordinal uint32
 	for progress.execution.Targets.Next() {
 		logical := progress.execution.Targets.Current()
-		first := progress.state.branch == durableDistributedCommitted && progress.pairFirst(uint64(ordinal), progress.execution.Recipe.TargetCount)
+		first := progress.state.branch == durableDistributedCommitted && progress.holdForBatch(uint64(ordinal), progress.execution.Recipe.TargetCount)
 		if progress.ordinal+wavesPerTarget <= progress.next {
 			if !first {
 				progress.ordinal += wavesPerTarget
@@ -785,7 +785,7 @@ func (progress *durableDistributedProgress) finish(
 		}
 		if first {
 			logical.Batches = nil
-			progress.holdFirst(logical, release)
+			progress.holdParticipant(logical, release)
 			ordinal++
 			continue
 		}
@@ -877,7 +877,7 @@ func (progress *durableDistributedProgress) result() ([]byte, error) {
 }
 
 type durableDistributedProgress struct {
-	first     *firstParticipant
+	held      []heldParticipant
 	runner    *DurableRequestDistributedRunner
 	execution DurableRequestTypedExecutionContext
 	authority DurableRequestTerminalAuthority
@@ -1144,22 +1144,25 @@ func (progress *durableDistributedProgress) command(
 	if progress.pinHold != nil {
 		wave.Renewed = progress.pinHold.Renewed
 	}
-	if progress.first != nil {
-		first := progress.first
-		progress.first = nil
-		firstRoute, _, routeErr := progress.resolve(ctx, first.logical)
-		if routeErr != nil {
-			return false, routeErr
+	if len(progress.held) > 0 {
+		prior := make([]DurableRequestWave, len(progress.held))
+		for i := range progress.held {
+			item := &progress.held[i]
+			itemRoute, _, routeErr := progress.resolve(ctx, item.logical)
+			if routeErr != nil {
+				return false, routeErr
+			}
+			item.control.ControllerEpoch, item.control.ExecutionPinDigest = commandEpoch, control.ExecutionPinDigest
+			raw, encodeErr := progress.encoder.appendExact(nil, progress.execution.Recipe.Identity.RetryHome, itemRoute, item.control, item.logical.Batches)
+			if encodeErr != nil {
+				return false, encodeErr
+			}
+			prior[i] = wave
+			prior[i].Command, prior[i].Target, prior[i].LogicalTarget = raw, bytes.Clone(itemRoute.Group.GroupID[:]), item.logical
 		}
-		first.control.ControllerEpoch, first.control.ExecutionPinDigest = commandEpoch, control.ExecutionPinDigest
-		raw, encodeErr := progress.encoder.appendExact(nil, progress.execution.Recipe.Identity.RetryHome, firstRoute, first.control, first.logical.Batches)
-		if encodeErr != nil {
-			return false, encodeErr
-		}
-		wave.first = &DurableRequestWave{}
-		*wave.first = wave
-		wave.first.first = nil
-		wave.first.Command, wave.first.Target, wave.first.LogicalTarget = raw, bytes.Clone(firstRoute.Group.GroupID[:]), first.logical
+		clear(progress.held)
+		progress.held = progress.held[:0]
+		wave.prior = prior
 	}
 	wave.Settle = func(proposal, observation []byte) (uint32, []byte, error) {
 		// The group answered proposal, which is the staged wave (perhaps

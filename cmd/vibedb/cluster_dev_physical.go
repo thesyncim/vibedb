@@ -387,7 +387,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			}
 			break
 		}
-		raw, err := vibejson.Marshal(&nodeInput)
+		raw, err := encodeDevNodePlan(&nodeInput)
 		if err != nil {
 			return devClusterManifest{}, err
 		}
@@ -601,7 +601,7 @@ func writeDevPhysicalControls(cluster devClusterManifest) error {
 		if index != 0 {
 			manifest.SplitSources = nil
 		}
-		raw, err := vibejson.Marshal(&manifest)
+		raw, err := encodeDevReplicaControl(&manifest)
 		if err != nil {
 			return err
 		}

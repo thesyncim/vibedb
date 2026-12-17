@@ -12,6 +12,8 @@ const (
 	MaxPendingWaveRecordBytes = pendingWaveHeaderBytes + MaxPendingWaveSteps*stepRefBytes + checksumBytes
 	// SingleStepPendingWaveRecordBytes permits serial runners to reserve only
 	// their one live step, without imposing a transaction target limit.
+	FourStepPendingWaveRecordBytes   = pendingWaveHeaderBytes + 4*stepRefBytes + checksumBytes
+	ThreeStepPendingWaveRecordBytes  = pendingWaveHeaderBytes + 3*stepRefBytes + checksumBytes
 	TwoStepPendingWaveRecordBytes    = pendingWaveHeaderBytes + 2*stepRefBytes + checksumBytes
 	SingleStepPendingWaveRecordBytes = pendingWaveHeaderBytes + stepRefBytes + checksumBytes
 )
