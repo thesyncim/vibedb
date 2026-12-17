@@ -202,8 +202,9 @@ To [bootstrap a new RF3 cluster from a live publisher](docs/design/local-promoti
 use `cluster promote --from` and a standby supervisor. The source can
 serve writes while the three voters catch up from its journal. Cutover
 permanently fences the source without waiting for sessions to close.
-Pass `--serve` to prestart the three processes and serve the winning
-cluster automatically. Reconnect clients once quorum and SQL are ready. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
+Pass `--serve` to form system quorum and prepare the SQL gateways
+during catch-up. Reconnect clients after the user groups elect leaders
+and SQL is ready. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
 remains available with `--db`.
 
 For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an

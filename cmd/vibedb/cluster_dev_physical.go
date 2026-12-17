@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -245,13 +246,18 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 		{name: "data", distribution: string(devDataDistribution), shard: string(devDataShard), table: devDataTable, createTable: "CREATE TABLE documents (PRIMARY KEY (id))", shardKey: devDataPrimaryKey, shardIncarnation: shardIncarnations[2], groupID: groupIDs[2]},
 	}
 	roleMembers := [3][]devClusterMember{make([]devClusterMember, 3), make([]devClusterMember, 3), make([]devClusterMember, 3)}
-	groupRoots := [3][]string{make([]string, physical), make([]string, physical), make([]string, physical)}
+	// The control grants are identical on every initial group and node.
+	sharedMembers := make([]devPrepareMember, physical)
+	for i, id := range storageNodes {
+		sharedMembers[i] = devPrepareMember{MemberID: uint64(i + 1), NodeID: devIDString(id[:]), PeerAddress: ports[1+i*6]}
+	}
+	splitControl := devPrepareSplitControlProfile(sharedMembers, devIDString(gatewayNodes[0][:]))
 	for roleIndex := range roles {
 		placement := devPhysicalPlacement(physical, roleIndex)
 		for memberIndex, nodeIndex := range placement {
 			roleMembers[roleIndex][memberIndex] = devClusterMember{
-				Member: uint64(memberIndex + 1), Node: devIDString(storageNodes[nodeIndex][:]),
-				PhysicalNode: devIDString(storageNodes[nodeIndex][:]), Store: devIDString(stores[roleIndex][memberIndex][:]),
+				Member: uint64(memberIndex + 1), Node: sharedMembers[nodeIndex].NodeID,
+				PhysicalNode: sharedMembers[nodeIndex].NodeID, Store: devIDString(stores[roleIndex][memberIndex][:]),
 				Peer: ports[1+nodeIndex*6], Native: ports[1+nodeIndex*6+1], Snapshot: ports[1+nodeIndex*6+2], Control: ports[1+nodeIndex*6+3],
 			}
 		}
@@ -293,7 +299,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			}
 		}
 		for peerIndex := range gatewayConfig.ShardPeers {
-			gatewayConfig.ShardPeers[peerIndex] = devGatewayShardPeer{Address: ports[1+peerIndex*6+1], NodeID: devIDString(storageNodes[peerIndex][:])}
+			gatewayConfig.ShardPeers[peerIndex] = devGatewayShardPeer{Address: ports[1+peerIndex*6+1], NodeID: sharedMembers[peerIndex].NodeID}
 		}
 		if nodeIndex == 0 {
 			gatewayConfig.TableCatalogsPath = filepath.Join(options.root, "table-catalogs.vibejson")
@@ -306,19 +312,22 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			gatewayConfig.ControllerIntervalMillis = 1000
 		}
 		node := devPhysicalNode{
-			Node: devIDString(storageNodes[nodeIndex][:]), Certificate: credentials[nodeIndex][0], Key: credentials[nodeIndex][1],
+			Node: sharedMembers[nodeIndex].NodeID, Certificate: credentials[nodeIndex][0], Key: credentials[nodeIndex][1],
 			GatewayNode: devIDString(gatewayNodes[nodeIndex][:]), GatewayCertificate: credentials[physical+nodeIndex][0], GatewayKey: credentials[physical+nodeIndex][1],
 			GatewayControl: ports[1+nodeIndex*6+4], FrontendListen: frontend[nodeIndex], ServeManifest: nodeManifestPath,
 			CatalogSessionJournal: gatewayConfig.CatalogSessionJournal, DirectIssuerJournal: gatewayConfig.CatalogSessionJournal + ".pg-writes.direct",
 			FallbackJournal: gatewayConfig.CatalogSessionJournal + ".pg-writes", ExecutionPinJournal: gatewayConfig.CatalogSessionJournal + ".durable-pins",
 		}
+		groups := make([]devPrepareManifest, 0, len(roles))
 		for roleIndex, role := range roles {
-			if !containsDevPhysical(devPhysicalPlacement(physical, roleIndex), nodeIndex) {
+			memberIndex := indexOfDevPhysical(devPhysicalPlacement(physical, roleIndex), nodeIndex)
+			if memberIndex < 0 {
 				continue
 			}
 			ordinal := len(node.Groups)
 			groupRoot := filepath.Join(nodeRoot, fmt.Sprintf("group-%d", ordinal))
-			groupRoots[roleIndex][nodeIndex] = groupRoot
+			local := &roleMembers[roleIndex][memberIndex]
+			local.GroupRoot, local.ServeManifest = groupRoot, nodeManifestPath
 			node.Groups = append(node.Groups, groupRoot)
 			members := make([]devPrepareMember, 3)
 			for memberIndex, member := range roleMembers[roleIndex] {
@@ -328,14 +337,6 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 					members[memberIndex].NativeAddress = member.Native
 				}
 			}
-			// Split authorization is node-wide. Every group on one physical
-			// node must carry the same grant set so prepare-node-rf3 can prove
-			// that the shared sequencer/control owner was not changed by a
-			// group-local manifest.
-			sharedMembers := make([]devPrepareMember, physical)
-			for memberIndex := range storageNodes {
-				sharedMembers[memberIndex] = devPrepareMember{MemberID: uint64(memberIndex + 1), NodeID: devIDString(storageNodes[memberIndex][:]), PeerAddress: ports[1+memberIndex*6]}
-			}
 			apply := devPrepareApplyProfile([]string{role.shardKey}, replication.Digest{})
 			if role.requestLedger {
 				ledgerGroup := raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: 1, ShardIncarnation: role.shardIncarnation, GroupID: role.groupID}
@@ -344,44 +345,16 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			prep := devPrepareManifest{
 				Root: groupRoot, Distribution: role.distribution, Shard: role.shard, ClusterID: devIDString(clusterID[:]), ClusterIncarnation: devIDString(clusterIncarnation[:]),
 				TopologyRecoveryEpoch: 1, AllocationGeneration: 1, ShardIncarnation: devIDString(role.shardIncarnation[:]), GroupID: devIDString(role.groupID[:]),
-				MemberID: uint64(indexOfDevPhysical(devPhysicalPlacement(physical, roleIndex), nodeIndex) + 1), StoreID: roleMembers[roleIndex][indexOfDevPhysical(devPhysicalPlacement(physical, roleIndex), nodeIndex)].Store,
+				MemberID: local.Member, StoreID: local.Store,
 				Table: role.table, CreateTable: role.createTable, Authority: devPrepareAuthority{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1},
 				WAL:   devPrepareWAL{KeyID: "dev-cluster-key", KeyMaterialPath: keySource, WrappedKey: "local-development-only", MaxFileBytes: raftstore.DefaultMaxFileBytes, MaxRecordBytes: raftstore.DefaultMaxRecordBytes, MaxRecords: raftstore.DefaultMaxRecords, MaxEntries: raftstore.DefaultMaxEntries, MaxLiveBytes: raftstore.DefaultMaxLiveBytes},
 				Apply: apply, Listeners: devPrepareListeners{Peer: ports[1+nodeIndex*6], Native: ports[1+nodeIndex*6+1], Snapshot: ports[1+nodeIndex*6+2], Control: ports[1+nodeIndex*6+3]},
 				TLS: devPrepareTLS{Certificate: credentials[nodeIndex][0], Key: credentials[nodeIndex][1], Roots: roots, IdentityOID: devClusterOID}, AuthorizationPolicy: policyPath,
-				SplitControl: devPrepareSplitControlProfile(sharedMembers, devIDString(gatewayNodes[0][:])), ReadAuthority: newDevReadAuthority(options.readAuthority), Members: members,
+				SplitControl: splitControl, ReadAuthority: newDevReadAuthority(options.readAuthority), Members: members,
 			}
-			_ = prep // The input is emitted below after all role groups are collected.
-			// Keep the group preparation in a sidecar inventory. The node input
-			// below is assembled from the exact same values.
-			if err := appendDevPhysicalGroupPreparation(nodeRoot, prep); err != nil {
-				return devClusterManifest{}, err
-			}
-		}
-		// Re-read the sidecar preparations in the deterministic group order.
-		groups := make([]devPrepareManifest, 0, len(node.Groups))
-		for ordinal := range node.Groups {
-			raw, err := readDevFile(nodeRoot+"."+fmt.Sprintf("group-%d.prepare.vibejson", ordinal), 1<<20)
-			if err != nil {
-				return devClusterManifest{}, err
-			}
-			var group devPrepareManifest
-			if err := vibejson.Unmarshal(raw, &group); err != nil {
-				return devClusterManifest{}, err
-			}
-			groups = append(groups, group)
-		}
-		for roleIndex := range roles {
-			for memberIndex := range roleMembers[roleIndex] {
-				member := &roleMembers[roleIndex][memberIndex]
-				placement := devPhysicalPlacement(physical, roleIndex)
-				if memberIndex >= len(placement) || placement[memberIndex] < 0 || placement[memberIndex] >= physical {
-					return devClusterManifest{}, errDevCluster
-				}
-				member.GroupRoot = groupRoots[roleIndex][placement[memberIndex]]
-				member.ServeManifest = filepath.Join(options.root,
-					fmt.Sprintf("node-%d", placement[memberIndex]+1), "serve-rf3.vibejson")
-			}
+			// Keep one canonical plan per node. The same ordered groups drive
+			// initial preparation and any restart after an interrupted prepare.
+			groups = append(groups, prep)
 		}
 		gatewayPtr := gatewayConfig
 		nodeInput := devPrepareNodeManifest{Root: nodeRoot, NodeLog: devNodeLogManifest{Format: 1, Path: filepath.Join(nodeRoot, "node-log"), KeyID: "dev-cluster-key", KeyMaterialPath: keySource, Options: raftstore.NodeStoreOptions{MaxGroups: 64}}, Gateway: &gatewayPtr,
@@ -396,7 +369,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 				CatalogPath:              filepath.Join(options.root, "catalog.vibejson"),
 				InitialNodeDirectoryPath: filepath.Join(options.root, "initial-node-directory.vibejson"),
 				SessionJournal:           filepath.Join(gatewayBase, "catalog-genesis-session"),
-				ClientID:                 devIDString(storageNodes[nodeIndex][:]),
+				ClientID:                 sharedMembers[nodeIndex].NodeID,
 				RetryHome:                devRetryHomeString(gatewayRetryHome(clusterID, storageNodes[nodeIndex])),
 				Distribution:             string(gateway.ReplicatedCatalogDistribution),
 				Shard:                    string(gateway.ReplicatedCatalogShard),
@@ -414,12 +387,15 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			}
 			break
 		}
-		if err := persistDevPhysicalNodeInput(nodeRoot, nodeInput); err != nil {
+		raw, err := vibejson.Marshal(&nodeInput)
+		if err != nil {
 			return devClusterManifest{}, err
 		}
-		node.Groups = node.Groups[:0]
-		for _, group := range groups {
-			node.Groups = append(node.Groups, group.Root)
+		if err := writeDevFileOnce(nodeRoot+".prepare-node.vibejson", raw); err != nil {
+			return devClusterManifest{}, err
+		}
+		if options.promotion {
+			node.freshPlan = &devPhysicalPlan{digest: sha256.Sum256(raw), input: nodeInput}
 		}
 		cluster.NodeManifests[nodeIndex] = node
 	}
@@ -438,27 +414,6 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 		return devClusterManifest{}, err
 	}
 	return cluster, completeDevPhysicalCluster(options, cluster)
-}
-
-func appendDevPhysicalGroupPreparation(nodeRoot string, prep devPrepareManifest) error {
-	if !filepath.IsAbs(prep.Root) || filepath.Dir(prep.Root) != nodeRoot {
-		return errDevCluster
-	}
-	path := nodeRoot + "." + filepath.Base(prep.Root) + ".prepare.vibejson"
-	raw, err := vibejson.Marshal(&prep)
-	if err != nil {
-		return err
-	}
-	return writeDevFileOnce(path, raw)
-}
-
-func persistDevPhysicalNodeInput(nodeRoot string, input devPrepareNodeManifest) error {
-	raw, err := vibejson.Marshal(&input)
-	if err != nil {
-		return err
-	}
-	path := nodeRoot + ".prepare-node.vibejson"
-	return writeDevFileOnce(path, raw)
 }
 
 func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterManifest) error {
@@ -482,15 +437,11 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 		}
 		root := filepath.Dir(node.ServeManifest)
 		inputPath := root + ".prepare-node.vibejson"
-		raw, err := readDevFile(inputPath, 4<<20)
+		input, err := node.readPlan()
 		if err != nil {
-			return err
-		}
-		var input devPrepareNodeManifest
-		if err := vibejson.Unmarshal(raw, &input); err != nil {
 			return errors.Join(errDevCluster, err)
 		}
-		if len(input.Groups) == 0 {
+		if input.Root != root || !filepath.IsAbs(root) || len(input.Groups) == 0 {
 			return fmt.Errorf("%w: physical node has no prepared groups", errDevCluster)
 		}
 		for _, group := range input.Groups {
@@ -499,7 +450,8 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 				return fmt.Errorf("%w: physical node read authority differs from cluster policy", errDevCluster)
 			}
 		}
-		if err := prepareDevPhysicalNode(options.shardBinary, input); err != nil {
+		// The shard validates canonical bytes before opening any member.
+		if err := runDevCommand(options.shardBinary, "prepare-node-rf3", "-manifest", inputPath); err != nil {
 			return err
 		}
 		if options.promotion {
@@ -599,10 +551,6 @@ func devPhysicalPlacement(physical, groupOrdinal int) []int {
 	}
 	start := (groupOrdinal * 2) % physical
 	return []int{start, (start + 1) % physical, (start + 2) % physical}
-}
-
-func containsDevPhysical(values []int, target int) bool {
-	return indexOfDevPhysical(values, target) >= 0
 }
 
 func indexOfDevPhysical(values []int, target int) int {
@@ -774,12 +722,8 @@ func validateDevPhysicalPGOptions(cluster devClusterManifest, options devCluster
 	for index, node := range cluster.NodeManifests {
 		// Inputs survive incomplete preparation and have the same immutable
 		// gateway fields as the serving manifest.
-		raw, err := readDevFile(filepath.Dir(node.ServeManifest)+".prepare-node.vibejson", 4<<20)
-		if err != nil {
-			return err
-		}
-		var input devPrepareNodeManifest
-		if err := vibejson.Unmarshal(raw, &input); err != nil || input.Gateway == nil || input.Gateway.PGListen != requested[index] {
+		input, err := node.readPlan()
+		if err != nil || input.Gateway == nil || input.Gateway.PGListen != requested[index] {
 			return fmt.Errorf("%w: PostgreSQL endpoints differ from retained node configuration", errDevCluster)
 		}
 	}
@@ -819,28 +763,19 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	var gatewayConfig devGatewayConfig
-	if err := vibejson.Unmarshal(fields["gateway"], &gatewayConfig); err != nil {
-		return err
-	}
-	canonical, err := vibejson.Marshal(&gatewayConfig)
-	if err != nil || !bytes.Equal(canonical, fields["gateway"]) || gatewayConfig.CatalogClientID != node.GatewayNode ||
-		gatewayConfig.CatalogSessionJournal != node.CatalogSessionJournal || gatewayConfig.Listen != node.FrontendListen ||
-		gatewayConfig.TLS.Certificate != node.GatewayCertificate || gatewayConfig.TLS.Key != node.GatewayKey ||
-		gatewayConfig.ReplicaControlManifest != devPhysicalControlPath(cluster, index) || gatewayConfig.ControlParticipantOnly != (index != 0) {
-		return errors.Join(errDevCluster, err)
-	}
-	inputRaw, err := readDevFile(filepath.Dir(node.ServeManifest)+".prepare-node.vibejson", 4<<20)
-	if err != nil {
-		return err
-	}
-	var input devPrepareNodeManifest
-	if err := vibejson.Unmarshal(inputRaw, &input); err != nil || input.Gateway == nil ||
+	input, err := node.readPlan()
+	if err != nil || input.Gateway == nil ||
 		input.Root != filepath.Dir(node.ServeManifest) || len(input.Groups) == 0 {
 		return errors.Join(errDevCluster, err)
 	}
-	expected, err := vibejson.Marshal(input.Gateway)
-	if err != nil || !bytes.Equal(canonical, expected) {
+	// Exact canonical equality checks every emitted field, including
+	// unknown and duplicate keys, without decoding the gateway a second time.
+	gatewayConfig := input.Gateway
+	expected, err := vibejson.Marshal(gatewayConfig)
+	if err != nil || !bytes.Equal(fields["gateway"], expected) || gatewayConfig.CatalogClientID != node.GatewayNode ||
+		gatewayConfig.CatalogSessionJournal != node.CatalogSessionJournal || gatewayConfig.Listen != node.FrontendListen ||
+		gatewayConfig.TLS.Certificate != node.GatewayCertificate || gatewayConfig.TLS.Key != node.GatewayKey ||
+		gatewayConfig.ReplicaControlManifest != devPhysicalControlPath(cluster, index) || gatewayConfig.ControlParticipantOnly != (index != 0) {
 		return errors.Join(errDevCluster, err)
 	}
 	nodeLog := input.NodeLog

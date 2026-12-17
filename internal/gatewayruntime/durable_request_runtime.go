@@ -1,11 +1,14 @@
 package gatewayruntime
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -16,6 +19,7 @@ var durableRequestServiceTenant = [...]byte{
 }
 
 type replicatedDurableRuntimeOptions struct {
+	LocalCommit    gateway.DirectCommitLookup
 	Planner        *gateway.Executor
 	Catalog        *gateway.CatalogHolder
 	CatalogControl *gateway.ReplicatedCatalogAuthority
@@ -104,7 +108,8 @@ func newReplicatedDurableRuntime(
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}
 	sql, err := gateway.NewDurableSQLRequestExecutor(gateway.DurableSQLRequestExecutorOptions{
-		Planner: options.Planner, ReplicatedData: options.Replicated, Requests: requests,
+		LocalCommit: bindDirectCommitTenant(options.LocalCommit),
+		Planner:     options.Planner, ReplicatedData: options.Replicated, Requests: requests,
 		RecoveryPulseLimit:   distributedtxn.MaxRecoveryPulses,
 		PlanningLeaseSpan:    requestledger.MaxPlanningLeaseSpan,
 		SingleTargetFastPath: true,
@@ -133,4 +138,23 @@ func newReplicatedDurableRuntime(
 	service.requests = requests
 	service.recovery = recovery
 	return service, nil
+}
+
+// Bind the retained command to the same authenticated tenant used for the
+// issuer check. The shard separately enforces the active DataWrite policy.
+func bindDirectCommitTenant(lookup gateway.DirectCommitLookup) gateway.DirectCommitLookup {
+	if lookup == nil {
+		return nil
+	}
+	return func(ctx context.Context, view replication.CommandView, manifest [32]byte) (int64, bool) {
+		auth, ok := serviceauthz.FromContext(ctx)
+		if !ok {
+			return 0, false
+		}
+		tenant, err := authenticatedIssuerTenantFor(auth)
+		if err != nil || !bytes.Equal(tenant[:], view.Tenant) {
+			return 0, false
+		}
+		return lookup(ctx, view, manifest)
+	}
 }

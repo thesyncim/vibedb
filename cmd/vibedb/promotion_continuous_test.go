@@ -19,7 +19,10 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestPromotionContinuous(t *testing.T) {
+func TestPromotionContinuous(t *testing.T)           { testPromotionContinuous(t, false) }
+func TestPromotionContinuousMultiTable(t *testing.T) { testPromotionContinuous(t, true) }
+
+func testPromotionContinuous(t *testing.T, multi bool) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		t.Skip("requires vibedb-shard")
@@ -33,6 +36,16 @@ func TestPromotionContinuous(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path, schema := promotionFixture(t, dir)
+	schemas := []string{schema}
+	if multi {
+		const ddl = "CREATE TABLE dev_second (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"
+		extra := filepath.Join(dir, "second.sql")
+		localExec(t, path, ddl, "INSERT INTO dev_second (id,kind) VALUES ('second','seed')")
+		if e := os.WriteFile(extra, []byte(ddl), 0600); e != nil {
+			t.Fatal(e)
+		}
+		schemas = append(schemas, extra)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	open := func(path string) (*sqldriver.Session, *sqldriver.Session) {
@@ -73,7 +86,7 @@ func TestPromotionContinuous(t *testing.T) {
 	}
 	nodes := &promotionNodes{}
 	defer nodes.close()
-	p := onlinePromotion{nodes: nodes, root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, listen: ports[0], schemas: []string{schema}, shard: shard, handoff: snapshot.Handoff{Name: "live", Ledger: remote}}
+	p := onlinePromotion{nodes: nodes, root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, listen: ports[0], schemas: schemas, shard: shard, handoff: snapshot.Handoff{Name: "live", Ledger: remote}}
 	stmt, e := writer.Prepare(ctx, "UPDATE dev_local SET kind = ? WHERE id = 'a'")
 	if e != nil {
 		t.Fatal(e)
@@ -150,7 +163,7 @@ func TestPromotionContinuous(t *testing.T) {
 		t.Fatalf("promotion=%v cut=%v writes=%d writer=%v", e, cutErr, r.count, r.err)
 	}
 	activeDelay := time.Since(r.last)
-	if !checked || seeds != 3 || advances < 3 {
+	if !checked || seeds != 3*len(schemas) || advances < 3 {
 		t.Fatalf("seed calls=%d member updates=%d", seeds, advances)
 	}
 	j, e := dbimage.ReadJob(active)
@@ -184,6 +197,11 @@ func TestPromotionContinuous(t *testing.T) {
 	out, e := sql(fmt.Sprintf("SELECT id FROM dev_local WHERE kind = 'v%d'", r.count))
 	if e != nil || out != "a" {
 		t.Fatalf("last acknowledged update %d missing: %v %s", r.count, e, out)
+	}
+	if multi {
+		if out, e := sql("SELECT id FROM dev_second WHERE kind = 'seed'"); e != nil || out != "second" {
+			t.Fatalf("missing second table: %v %s", e, out)
+		}
 	}
 	t.Logf("source_commits=%d member_updates=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v", r.count, advances, activeDelay, downtime)
 }

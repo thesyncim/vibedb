@@ -113,6 +113,7 @@ const (
 var ErrDurableSQLDirectIneligible = errors.New("gateway: SQL request requires coordinated execution")
 
 type DurableSQLRequestExecutorOptions struct {
+	LocalCommit        DirectCommitLookup
 	Planner            *Executor
 	ReplicatedData     *ReplicatedExecutor
 	Requests           *DurableRequestService
@@ -127,6 +128,7 @@ type DurableSQLRequestExecutorOptions struct {
 // authenticated structured request to the fused request-ledger Create and the
 // typed distributed runner. It has no legacy orchestrator or local registry.
 type DurableSQLRequestExecutor struct {
+	localCommit       DirectCommitLookup
 	planner           *Executor
 	data              *ReplicatedExecutor
 	requests          *DurableRequestService
@@ -169,7 +171,8 @@ func NewDurableSQLRequestExecutor(
 		return nil, ErrDurableSQLRequest
 	}
 	return &DurableSQLRequestExecutor{
-		planner: options.Planner, data: options.ReplicatedData, requests: options.Requests,
+		localCommit: options.LocalCommit,
+		planner:     options.Planner, data: options.ReplicatedData, requests: options.Requests,
 		recoveryPulses: options.RecoveryPulseLimit, planningLeaseSpan: options.PlanningLeaseSpan,
 		singleFast: options.SingleTargetFastPath,
 	}, nil

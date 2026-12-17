@@ -36,6 +36,7 @@ var errInvalidRF3Manifest = errors.New("vibedb-shard: invalid RF3 manifest")
 
 type rf3Manifest struct {
 	promotedStart     bool
+	promotionBase     string
 	promotionGate     <-chan struct{}
 	promotionManifest string
 	promotionJobID    string

@@ -102,7 +102,7 @@ func TestWriteDevPhysicalCatalogGenesisPlansIsImmutableAndVoterScoped(t *testing
 	}
 	serveManifest := filepath.Join(root, "node-1", "serve-rf3.vibejson")
 	preparePath := filepath.Dir(serveManifest) + ".prepare-node.vibejson"
-	prepareRaw, err := vibejson.Marshal(&devPrepareNodeManifest{CatalogGenesis: &config})
+	prepareRaw, err := vibejson.Marshal(&devPrepareNodeManifest{Root: filepath.Dir(serveManifest), CatalogGenesis: &config})
 	if err != nil {
 		t.Fatal(err)
 	}

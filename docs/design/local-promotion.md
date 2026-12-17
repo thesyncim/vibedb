@@ -213,12 +213,15 @@ After a claim, use the winner's disk for recovery. Never clone a prepared
 workspace or reuse its identity.
 
 For automatic startup, add `--serve` to the primary and standby commands.
-While the publisher still accepts writes, the supervisor starts three
-processes, verifies configuration and TLS, and opens the private node logs
-and system replicas. It releases the user tables for journal catch-up.
-After durable activation, the nodes reopen the final user tables, elect
-leaders and expose SQL. Keep the supervisor running. The `active` message
-confirms ownership.
+While the publisher accepts writes, the three nodes form quorum for the
+system groups. The embedded gateways recover the replicated catalog and
+validate the table definitions. Public SQL stays closed. The supervisor
+keeps exclusive access to user tables to apply the final journal changes.
+
+After the ledger confirms ownership and the job is durably active, the
+nodes open the user groups and elect their leaders. The primary gateway
+checks each table with a linearizable read before publishing the additions.
+Keep the supervisor running. The `active` message confirms ownership.
 Check SQL readiness before redirecting clients. Existing connections
 must reconnect.
 

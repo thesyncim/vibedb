@@ -246,6 +246,18 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 		t.Fatalf("recovered row relation=%d key=%q applied=%d value=%q found=%v err=%v",
 			batch.Relation, batch.Mutations[0].Key, client.state.Applied, stored.Value, stored.Found, err)
 	}
+	// A surviving replica can prove the exact applied mutation even when
+	// there is no leader to accept another proposal.
+	executor.localCommit = func(_ context.Context, view replication.CommandView, manifest [32]byte) (int64, bool) {
+		return client.machine.DirectCommitReceipt(view, manifest)
+	}
+	delayedClient.rejectNextProposal = true
+	before := client.state.Applied
+	result, err = executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, true)
+	if err != nil || !result.Direct || result.Result == nil || result.Result.RowsAffected != 1 || !delayedClient.rejectNextProposal || client.state.Applied != before {
+		t.Fatalf("local commit lookup failed or proposed a write: %+v %v", result, err)
+	}
+
 }
 
 type staleFenceOnceDirectRecoveryClient struct {

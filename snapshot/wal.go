@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,7 +29,19 @@ func (p Position) String() string {
 	if p.End == 0 {
 		return p.Base
 	}
-	return fmt.Sprintf("%s.%x.%x", p.Base, p.End, p.Digest)
+	var buf [positionSize]byte
+	return string(p.appendTo(buf[:0]))
+}
+
+const positionSize = 64 + 1 + 16 + 1 + 64
+
+func (p Position) appendTo(dst []byte) []byte {
+	dst = append(dst, p.Base...)
+	if p.End == 0 {
+		return dst
+	}
+	dst = strconv.AppendInt(append(dst, '.'), p.End, 16)
+	return hex.AppendEncode(append(dst, '.'), p.Digest[:])
 }
 
 // ParsePosition decodes a saved Position.String value or a base snapshot ID.

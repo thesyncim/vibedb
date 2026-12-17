@@ -517,6 +517,38 @@ func (progress *durableDistributedProgress) prepare(
 
 const recoverPreparedPrefixWindow = 32
 
+// A recovery window retains only scratch capacity between scans. No
+// routes, authorization context or target records survive a handoff.
+type preparedPrefixProbe struct {
+	route    ReplicatedRoute
+	replicas [ServingReplicaCount]ReplicatedEndpoint
+	result   ReplicatedTransactionRecoveryResult
+	err      error
+}
+type preparedPrefixScan struct {
+	ctx     context.Context
+	reader  durableDistributedRecoveryReader
+	request replicatedstate.TransactionRecoveryReadRequest
+	probes  []preparedPrefixProbe
+	wg      sync.WaitGroup
+}
+
+var preparedPrefixScans = sync.Pool{New: func() any { return new(preparedPrefixScan) }}
+
+func (s *preparedPrefixScan) release() {
+	clear(s.probes[:cap(s.probes)])
+	s.probes = s.probes[:0]
+	s.ctx, s.reader = nil, nil
+	s.request = replicatedstate.TransactionRecoveryReadRequest{}
+	preparedPrefixScans.Put(s)
+}
+
+func (s *preparedPrefixScan) probe(i int) {
+	p := &s.probes[i]
+	p.result, p.err = s.reader.ReadTransactionRecovery(s.ctx, p.route, s.request)
+	s.wg.Done()
+}
+
 func (progress *durableDistributedProgress) recoverPreparedPrefix(
 	ctx context.Context,
 	manifestCommands uint64,
@@ -531,14 +563,14 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 	if err := progress.execution.Targets.Reset(); err != nil {
 		return err
 	}
-	type recoveryOutcome struct {
-		result ReplicatedTransactionRecoveryResult
-		err    error
-	}
 	windowCap := int(min(completed, recoverPreparedPrefixWindow))
-	routes := make([]ReplicatedRoute, 0, windowCap)
-	outcomes := make([]recoveryOutcome, windowCap)
-	request := replicatedstate.TransactionRecoveryReadRequest{
+	scan := preparedPrefixScans.Get().(*preparedPrefixScan)
+	defer scan.release()
+	scan.ctx, scan.reader = ctx, progress.runner.recovery
+	if cap(scan.probes) < windowCap {
+		scan.probes = make([]preparedPrefixProbe, 0, windowCap)
+	}
+	scan.request = replicatedstate.TransactionRecoveryReadRequest{
 		Kind:           replicatedstate.TransactionRecoveryLookupTarget,
 		ID:             progress.execution.Recipe.Identity.ID,
 		MinimumApplied: 1,
@@ -546,25 +578,23 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 		MaxBytes:       replicatedstate.TransactionRecoverySummaryBytes,
 	}
 	flushWindow := func() error {
-		n := len(routes)
+		n := len(scan.probes)
 		if n == 0 {
 			return nil
 		}
+		scan.wg.Add(n)
 		if n == 1 {
-			outcomes[0].result, outcomes[0].err = progress.runner.recovery.ReadTransactionRecovery(ctx, routes[0], request)
+			scan.probe(0)
 		} else {
 			leaveShared := enterSharedContext(ctx)
-			var wg sync.WaitGroup
-			wg.Add(n)
-			for i := range n {
-				go func(idx int, route ReplicatedRoute) {
-					defer wg.Done()
-					outcomes[idx].result, outcomes[idx].err = progress.runner.recovery.ReadTransactionRecovery(ctx, route, request)
-				}(i, routes[i])
+			for i := 1; i < n; i++ {
+				go scan.probe(i)
 			}
-			wg.Wait()
+			scan.probe(0)
+			scan.wg.Wait()
 			leaveShared()
 		}
+		outcomes := scan.probes
 		for i := range n {
 			if outcomes[i].err != nil {
 				return outcomes[i].err
@@ -593,7 +623,7 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 				}
 			}
 		}
-		routes = routes[:0]
+		scan.probes = scan.probes[:0]
 		return nil
 	}
 	var ordinal, checked uint64
@@ -610,10 +640,16 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 			}
 			return err
 		}
-		routes = append(routes, cloneDurableRequestRoute(route))
+		i := len(scan.probes)
+		scan.probes = scan.probes[:i+1]
+		probe := &scan.probes[i]
+		route.Distribution = distribution.DistributionName(strings.Clone(string(route.Distribution)))
+		route.Shard = distribution.ShardID(strings.Clone(string(route.Shard)))
+		route.Replicas = append(probe.replicas[:0], route.Replicas...)
+		probe.route = route
 		checked++
 		ordinal++
-		if len(routes) == windowCap {
+		if len(scan.probes) == windowCap {
 			if err = flushWindow(); err != nil {
 				return err
 			}

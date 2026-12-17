@@ -62,13 +62,8 @@ func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 	directoryDigest := sha256.Sum256(directoryRaw)
 	combinedDigest := devCatalogGenesisCombinedDigest(catalogRaw, directoryRaw)
 	for index, node := range cluster.NodeManifests {
-		inputPath := filepath.Dir(node.ServeManifest) + ".prepare-node.vibejson"
-		inputRaw, err := readDevFile(inputPath, 4<<20)
+		input, err := node.readPlan()
 		if err != nil {
-			return err
-		}
-		var input devPrepareNodeManifest
-		if err := vibejson.Unmarshal(inputRaw, &input); err != nil {
 			return errors.Join(errDevCluster, err)
 		}
 		config := input.CatalogGenesis

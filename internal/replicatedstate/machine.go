@@ -1077,6 +1077,7 @@ func scanSessionSystemSnapshot(
 	ledgerScan := newRequestLedgerImageScanner(
 		requestLedgerCapacity, requestLedgerCleanup, requestLedgerRange,
 	)
+	ledgerScan.snapshot = snapshot
 	var executionPinRecordCount, activeExecutionPinCount, executionPinResidentBytes uint64
 	var activeExecutionPins map[executionpin.PinID]*scannedExecutionPin
 	finishMutationScan := func() error {

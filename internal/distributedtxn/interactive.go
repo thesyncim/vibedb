@@ -1058,26 +1058,14 @@ func (c *InteractiveCoordinator) resolveAllParticipants(ctx context.Context, gro
 	if len(groups) == 1 {
 		return c.cfg.Participants.ResolveIntent(ctx, groups[0], txnID, commitTS, commit)
 	}
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	wg.Add(len(groups))
-	for _, gid := range groups {
-		go func(groupID uint64) {
-			defer wg.Done()
-			if err := c.cfg.Participants.ResolveIntent(ctx, groupID, txnID, commitTS, commit); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-			}
-		}(gid)
+	var w participantWindow
+	var first error
+	// Once a decision is durable, try every participant, even after errors.
+	for i, group := range groups {
+		err := w.enqueue(participantTask{ctx: ctx, participants: c.cfg.Participants, group: group, id: txnID, ts: commitTS, commit: commit}, i+1 == len(groups))
+		first = participantError(first, err)
 	}
-	wg.Wait()
-	return firstErr
+	return first
 }
 
 type txnLifecycleState uint8
@@ -2600,57 +2588,18 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			return err
 		}
 	} else {
-		// Pack all groups' intents into a single flat slice to avoid per-group allocations.
-		allIntents := ws.intentsBuf[:0]
-		type intentRange struct {
-			gid        uint64
-			start, end int
-		}
-		var rangesBuf [8]intentRange
-		ranges := rangesBuf[:0]
-		for _, gid := range dirtyGroups {
-			start := len(allIntents)
-			allIntents = t.collectGroupIntentsLocked(gid, allIntents)
-			ranges = append(ranges, intentRange{gid: gid, start: start, end: len(allIntents)})
-		}
-		ws.intentsBuf = allIntents
-
-		var (
-			wg        sync.WaitGroup
-			errMu     sync.Mutex
-			firstErr  error
-			fanoutCtx = sharedFanoutContext{Context: ctx}
-		)
-		phaseCtx, cancelPhase := context.WithCancel(fanoutCtx)
-		defer cancelPhase()
-
-		recordErr := func(err error) {
-			errMu.Lock()
-			if firstErr == nil {
-				firstErr = err
-				cancelPhase()
+		phaseCtx, cancel := context.WithCancel(sharedFanoutContext{Context: ctx})
+		defer cancel()
+		var w participantWindow
+		ws.intentsBuf = slices.Grow(ws.intentsBuf[:0], t.writeKeys)
+		for i, gid := range dirtyGroups {
+			start := len(ws.intentsBuf)
+			ws.intentsBuf = t.collectGroupIntentsLocked(gid, ws.intentsBuf)
+			end := len(ws.intentsBuf)
+			task := participantTask{ctx: phaseCtx, txn: t, ts: commitTS, group: gid, intents: ws.intentsBuf[start:end:end], cancel: cancel}
+			if err := w.enqueue(task, i+1 == len(dirtyGroups)); err != nil {
+				return err
 			}
-			errMu.Unlock()
-		}
-
-		wg.Add(len(ranges) - 1)
-		for i := 1; i < len(ranges); i++ {
-			r := ranges[i]
-			batch := allIntents[r.start:r.end:r.end]
-			go func(groupID uint64, b []WriteIntent) {
-				defer wg.Done()
-				if err := t.stageGroupWithRetry(phaseCtx, groupID, b, commitTS); err != nil {
-					recordErr(err)
-				}
-			}(r.gid, batch)
-		}
-		// Run group 0 inline on caller goroutine.
-		if err := t.stageGroupWithRetry(phaseCtx, ranges[0].gid, allIntents[ranges[0].start:ranges[0].end:ranges[0].end], commitTS); err != nil {
-			recordErr(err)
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return firstErr
 		}
 	}
 
@@ -2659,66 +2608,40 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	if t.isolation != IsolationSerializable || t.readKeys == 0 {
 		return nil
 	}
-	type readRange struct {
-		gid        uint64
-		start, end int
-	}
-	var readRangesBuf [8]readRange
-	readRanges := readRangesBuf[:0]
-	allReadKeys := ws.readKeysBuf[:0]
+	count := 0
 	for i := range ws.groups {
-		if len(ws.groups[i].reads) == 0 {
+		if len(ws.groups[i].reads) != 0 {
+			count++
+		}
+	}
+	var w participantWindow
+	var cancel context.CancelFunc
+	if count > 1 {
+		ctx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
+		defer cancel()
+	}
+	ws.readKeysBuf = slices.Grow(ws.readKeysBuf[:0], t.readKeys)
+	for i := range ws.groups {
+		g := &ws.groups[i]
+		if len(g.reads) == 0 {
 			continue
 		}
-		start := len(allReadKeys)
-		for _, sp := range ws.groups[i].reads {
-			allReadKeys = append(allReadKeys, ws.slice(sp))
+		start := len(ws.readKeysBuf)
+		for _, sp := range g.reads {
+			ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(sp))
 		}
-		readRanges = append(readRanges, readRange{gid: ws.groups[i].groupID, start: start, end: len(allReadKeys)})
-	}
-	ws.readKeysBuf = allReadKeys
-	if len(readRanges) == 0 {
-		return nil
-	}
-	if len(readRanges) == 1 {
-		r := readRanges[0]
-		return t.validateReadsGroupWithRetry(ctx, r.gid, allReadKeys[r.start:r.end:r.end], commitTS)
-	}
-
-	var (
-		wg        sync.WaitGroup
-		errMu     sync.Mutex
-		firstErr  error
-		fanoutCtx = sharedFanoutContext{Context: ctx}
-	)
-	phaseCtx, cancelPhase := context.WithCancel(fanoutCtx)
-	defer cancelPhase()
-
-	recordErr := func(err error) {
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancelPhase()
+		end := len(ws.readKeysBuf)
+		keys := ws.readKeysBuf[start:end:end]
+		if cancel == nil {
+			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, commitTS)
 		}
-		errMu.Unlock()
+		count--
+		task := participantTask{ctx: ctx, txn: t, ts: commitTS, group: g.groupID, reads: keys, cancel: cancel}
+		if err := w.enqueue(task, count == 0); err != nil {
+			return err
+		}
 	}
-
-	wg.Add(len(readRanges) - 1)
-	for i := 1; i < len(readRanges); i++ {
-		r := readRanges[i]
-		keys := allReadKeys[r.start:r.end:r.end]
-		go func(groupID uint64, readKeys [][]byte) {
-			defer wg.Done()
-			if err := t.validateReadsGroupWithRetry(phaseCtx, groupID, readKeys, commitTS); err != nil {
-				recordErr(err)
-			}
-		}(r.gid, keys)
-	}
-	if err := t.validateReadsGroupWithRetry(phaseCtx, readRanges[0].gid, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end], commitTS); err != nil {
-		recordErr(err)
-	}
-	wg.Wait()
-	return firstErr
+	return nil
 }
 
 // sharedFanoutContext hides caller-owned single-goroutine reusable context

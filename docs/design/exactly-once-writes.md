@@ -277,13 +277,22 @@ also retains recipes recovered from disk.
 
 - After a split, the PostgreSQL gateway can settle a possibly admitted
   direct write against the retained parent when the certified route proves
-  continuity. It never submits that request to the child. Removing the
-  original group can still prevent settlement.
-- Prepare and commit waves remain sequential. After a confirmed abort,
-  recovery can fence and release up to four independent targets at once.
+  continuity. An embedded gateway can confirm success without a parent
+  quorum if a local voter holds the exact applied receipt. It checks the
+  current authorization, tenant, replica and schema fences, issuer lane,
+  sequence and logical command digest. A missing receipt proves nothing.
+  The gateway never resubmits the old identity to the child. Removing
+  every original replica can still prevent settlement.
+- Interactive SQL transactions can prepare, validate and resolve up to
+  four groups concurrently. Sealed durable requests still advance one
+  command at a time. After a confirmed abort, recovery can fence and
+  release up to four independent targets at once.
 - Recovery refreshes certified ledger ranges each pass and restarts scans
-  when boundaries change. The catalog still rejects online ledger splits.
-  Moving live records requires fencing and transferring ownership.
+  when boundaries change. A private copy can stream a ledger range from
+  a pinned snapshot while writes continue. Catch-up scans the range,
+  applies changed rows and deletions, then verifies the copy. The catalog
+  still rejects live ownership changes until outstanding execution pins
+  can be forwarded and the old owner fenced.
 - Recovery retains prepared state when it cannot prove the outcome.
   Check `vibedb_txn_recovery_stuck{reason}` and preserve the request digest,
   phase and wave from the logs.
