@@ -284,7 +284,8 @@ type Runtime struct {
 	routeSeedControl      *gateway.ReplicatedCatalogRouteSeedControl
 	pg                    interface{ Close() error }
 	notifyBus             atomic.Pointer[gateway.ClusterNotificationBus]
-	pgWriter              *postgresTableWriters
+	pgWriter              interface{ Close() error }
+	pgWrite               func(context.Context, serviceauthz.Authority, gateway.Query) (*gateway.Result, error)
 	pgOptions             *PGEndpointOptions
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error

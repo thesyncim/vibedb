@@ -77,7 +77,7 @@ func (runtime *Runtime) runServe() {
 			runtime.setServeError(err)
 			return
 		}
-		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, runtime.pgWriter.Write, logf, runtime.frontend, runtime.pgDDL)
+		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, *runtime.pgOptions, runtime.exec, runtime.config.InternalAuthority, runtime.pgWrite, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			if owned := runtime.notifyBus.Swap(nil); owned != nil {
 				_ = owned.Close()
@@ -525,6 +525,7 @@ func (runtime *Runtime) preparePostgreSQL() error {
 		return err
 	}
 	runtime.pgWriter = writer
+	runtime.pgWrite = writer.Write
 	writerDone := make(chan struct{})
 	runtime.pgWriterDone = writerDone
 	go func() {
