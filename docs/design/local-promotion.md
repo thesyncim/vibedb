@@ -217,7 +217,8 @@ While the publisher still accepts writes, the supervisor starts three
 processes, verifies configuration and TLS, and opens the private node logs
 and system replicas. It releases the user tables for journal catch-up.
 After durable activation, the nodes reopen the final user tables, elect
-leaders and expose SQL. Keep the supervisor running. The `active` message confirms ownership.
+leaders and expose SQL. Keep the supervisor running. The `active` message
+confirms ownership.
 Check SQL readiness before redirecting clients. Existing connections
 must reconnect.
 
@@ -229,8 +230,16 @@ listeners or migrate existing connections.
 Each candidate builds its private voters once. It replays committed puts
 and deletes from the journal, including multi-table decisions. A durable
 pending position lets a replacement worker repeat an interrupted cut.
-Only changed keys enter the write batches. While a group stays open,
-each batch updates the image digest using the old and new values of
+The supervisor groups writes by table and keeps the last change per key
+within a window of up to 512 rows and 64 KiB of key and value data.
+Larger journal batches pass directly to the voters. Two workers and the
+supervisor checkpoint all three replicas concurrently. The supervisor
+advances the saved position only when row counts and digests agree and
+the changed roots verify. Recovery checks the full inventory when replaying
+an interrupted cut.
+
+The supervisor holds one table's three SQL handles at a time. While that
+group stays open, each batch updates the image digest using the old and new values of
 changed keys. Opening a group still audits its rows, including after a
 restart or a switch back to a previously closed group. Allow time for
 checkpointing, startup audits, quorum election and reconnection after fencing.

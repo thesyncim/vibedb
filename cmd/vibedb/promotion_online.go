@@ -33,6 +33,7 @@ func (c *onlineCut) restore(job dbimage.Job) error {
 
 type onlinePromotion struct {
 	nodes                           *promotionNodes
+	afterFirst                      func() error
 	root, listen, shard, ledgerAddr string
 	schemas                         []string
 	source                          snapshot.Source
@@ -223,7 +224,7 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			}
 		}
 		owner := job.ID
-		tail := promotionTail{job: job, mirror: mirror, hook: p.hook}
+		tail := promotionTail{afterFirst: p.afterFirst, job: job, mirror: mirror, hook: p.hook}
 		defer func() { result = errors.Join(result, tail.close()) }()
 		if job.CaughtUp != "" {
 			var err error

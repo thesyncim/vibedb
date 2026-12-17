@@ -131,9 +131,12 @@ func TestPromotion(t *testing.T) {
 }
 
 func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
-	checkPromotionRead(t, root, listen, shard, "b", "a")
+	checkPromotionRead(t, root, listen, shard, promotionRead{"SELECT id FROM dev_local WHERE kind = 'b'", "a"})
 }
-func checkPromotionRead(t *testing.T, root, listen, shard, kind, want string) {
+
+type promotionRead struct{ query, want string }
+
+func checkPromotionRead(t *testing.T, root, listen, shard string, checks ...promotionRead) {
 	t.Helper()
 	var cluster devClusterManifest
 	b, err := os.ReadFile(filepath.Join(root, "cluster.vibejson"))
@@ -163,19 +166,22 @@ func checkPromotionRead(t *testing.T, root, listen, shard, kind, want string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	var out []byte
-	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", "SELECT id FROM dev_local WHERE kind = '"+kind+"'")
-		out, err = cmd.CombinedOutput()
-		if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == want {
-			return
-		}
-		select {
-		case <-children[0].done:
-			t.Fatalf("node exited: %s", out)
-		case <-time.After(150 * time.Millisecond):
+	for _, check := range checks {
+		for {
+			cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", check.query)
+			out, err = cmd.CombinedOutput()
+			if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == check.want {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("no quorum read %s: %v: %s", check.query, err, out)
+			case <-children[0].done:
+				t.Fatalf("node exited: %s", out)
+			case <-time.After(150 * time.Millisecond):
+			}
 		}
 	}
-	t.Fatalf("no quorum read %v: %s", err, out)
 }
 
 func BenchmarkPromotion(b *testing.B) {
