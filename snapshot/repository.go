@@ -62,7 +62,7 @@ func captureSnapshot(src, root string) (string, error) {
 		return "", err
 	}
 	var id string
-	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable, procedures sqldriver.ImageProcedures) error {
+	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable, procedures sqldriver.ImageProcedures, triggers map[string]string) error {
 		buf := make([]byte, 256<<10)
 		m := snapshotManifest{Version: 1, Files: make(map[string][32]byte)}
 		add := func(name, path string) error {
@@ -75,6 +75,11 @@ func captureSnapshot(src, root string) (string, error) {
 		}
 		if e := add("data.vdb", src); e != nil {
 			return e
+		}
+		if len(triggers) != 0 {
+			if err := add("trigger_functions.json", filepath.Join(src+".tables", "trigger_functions.json")); err != nil {
+				return err
+			}
 		}
 		if len(procedures) != 0 {
 			if err := add("procedures.json", filepath.Join(src+".tables", "procedures.json")); err != nil {
@@ -213,7 +218,7 @@ func restore(root, id, dst string, private bool) error {
 			path = filepath.Join(dir, name)
 		}
 		f := dbimage.File{Path: filepath.Join(root, fmt.Sprintf("%x.blob", hash)), Digest: hash}
-		if table && m.Version == 1 && name != "procedures.json" {
+		if table && m.Version == 1 && name != "procedures.json" && name != "trigger_functions.json" {
 			err = durable.InstallImage(path, f, buf, durable.Options{Durability: durable.DurabilitySync})
 		} else {
 			err = f.Install(path, buf)

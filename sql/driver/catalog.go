@@ -2203,7 +2203,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 		}
 		for _, tr := range meta.Triggers {
-			if !add(encodedJSONStringBytes(tr.Name) + encodedJSONStringBytes(tr.Function) + encodedJSONStringBytes(tr.Predicate) + encodedJSONStringBytes(tr.Message) + 64) {
+			if !add(encodedJSONStringBytes(tr.Name) + encodedJSONStringBytes(tr.Function) + encodedJSONStringBytes(tr.Predicate) + encodedJSONStringBytes(tr.Message) + encodedJSONStringBytes(tr.Body) + 64) {
 				return size, catalogSizeError(size)
 			}
 		}

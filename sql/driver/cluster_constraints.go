@@ -523,7 +523,7 @@ func (c *ClusterTableConstraints) ValidateCheck(document []byte) error {
 	if c == nil || !c.hasCheck {
 		return nil
 	}
-	return validateCheckConstraints(c.meta, document)
+	return validateAfterBeforeRow(c.meta, document)
 }
 
 type dryRunSequenceProvider struct{}

@@ -1016,6 +1016,9 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				}
 			}
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
+			if childConstraints.HasRowActions() {
+				return errTriggerNeedsInteractive
+			}
 			childUpdates := make([]parentUpdateDocs, 0, len(matched))
 			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			for _, row := range matched {
@@ -1191,6 +1194,9 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		switch ref.fk.OnUpdate {
 		case sqlast.ReferentialCascade:
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
+			if childConstraints.HasRowActions() {
+				return errTriggerNeedsInteractive
+			}
 			childUpdates := make([]parentUpdateDocs, 0, len(matched))
 			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			var childNewDocs [][]byte
@@ -1282,6 +1288,9 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 				}
 			}
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
+			if childConstraints.HasRowActions() {
+				return errTriggerNeedsInteractive
+			}
 			childUpdates := make([]parentUpdateDocs, 0, len(matched))
 			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			for _, m := range matched {

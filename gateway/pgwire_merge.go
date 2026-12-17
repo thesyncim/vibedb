@@ -1563,6 +1563,9 @@ func evaluateClusterMerge(
 	table := m.TargetTable
 	pkPointers, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
 	constraints := snap.declaredTableConstraints(table)
+	if constraints.HasRowActions() {
+		return nil, errTriggerNeedsInteractive
+	}
 	schema := snap.declaredTableSchema(table)
 	hasOutgoingFKs := len(constraints.ForeignKeys()) != 0
 	hasReferencingFKs := len(snap.referencingForeignKeys(table)) != 0

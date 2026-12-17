@@ -54,9 +54,6 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	create := s.CreateTrigger
 	if create != nil {
 		tableName, name = create.Table, create.Name
-		if create.Events != ast.TriggerInsert|ast.TriggerUpdate {
-			return nil, &wasmFuncError{"0A000", "expected INSERT OR UPDATE"}
-		}
 	} else {
 		tableName, name = s.DropTrigger.Table, s.DropTrigger.Name
 	}
@@ -128,11 +125,9 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 				return nil, &wasmFuncError{"42703", "NEW has no column " + col}
 			}
 		}
-		tr := triggerMeta{Name: strings.Clone(name), Function: strings.Clone(create.Function), Predicate: fn.Predicate, Message: fn.Message}
-		var runner compiledStmtPool
-		initCompiledStmtPool(&runner, triggerQuery(tr.Predicate))
-		if runner.compileErr != nil {
-			return nil, runner.compileErr
+		tr, err := BindRowTrigger(create, fn, meta.PrimaryKey, meta.PrimaryKeys, hasGeneratedColumns(meta))
+		if err != nil {
+			return nil, err
 		}
 		if found {
 			next = slices.Clone(prev)
@@ -184,7 +179,11 @@ func appendTriggers(w vibejson.TrustedAppender, triggers []triggerMeta) vibejson
 		if i > 0 {
 			w = w.RawByteUnchecked(',')
 		}
-		w = w.RawByteUnchecked('[').String(t.Name).RawByteUnchecked(',').String(t.Function).RawByteUnchecked(',').String(t.Predicate).RawByteUnchecked(',').String(t.Message).RawByteUnchecked(']')
+		w = w.RawByteUnchecked('[').String(t.Name).RawByteUnchecked(',').String(t.Function).RawByteUnchecked(',').String(t.Predicate).RawByteUnchecked(',').String(t.Message)
+		if t.special() {
+			w = w.RawByteUnchecked(',').String(t.options())
+		}
+		w = w.RawByteUnchecked(']')
 	}
 	return w.RawByteUnchecked(']')
 }
@@ -215,10 +214,21 @@ func decodeTriggers(c *vibejson.DecodeCursor, dst *[]triggerMeta) error {
 				return err
 			}
 		}
-		if extra, err := c.NextElement(false); err != nil || extra {
+		if extra, err := c.NextElement(false); err != nil {
+			return invalid
+		} else if extra {
+			var opts string
+			if decodeBoundedCatalogString(c, &opts, maxCatalogBytes, "trigger options") != nil || !t.readOptions(opts) {
+				return invalid
+			}
+			if extra, err = c.NextElement(false); err != nil || extra {
+				return invalid
+			}
+		}
+		if _, err := validateTriggerFields(t); err != nil {
 			return invalid
 		}
-		if t.Name == "" || t.Function == "" || t.Predicate == "" || len(*dst) > 0 && (*dst)[len(*dst)-1].Name >= t.Name {
+		if t.Name == "" || t.Function == "" || len(*dst) > 0 && (*dst)[len(*dst)-1].Name >= t.Name {
 			return invalid
 		}
 		*dst = append(*dst, t)

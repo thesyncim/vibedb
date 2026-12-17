@@ -400,6 +400,10 @@ func (c *conn) execMutationCoreContext(
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
+	if !d.closed && c.triggerTargetLocked(statement) {
+		d.mu.Unlock()
+		return c.triggerAutocommit(ctx, statement, args, prepared, nil, nil)
+	}
 	defer d.mu.Unlock()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
@@ -2391,6 +2395,11 @@ func (c *conn) mutationReturningCoreContext(
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return cursor, err
 	}
+	if !d.closed && c.triggerTargetLocked(statement) {
+		d.mu.Unlock()
+		_, err := c.triggerAutocommit(ctx, statement, args, prepared, returning, &cursor)
+		return cursor, err
+	}
 	defer d.mu.Unlock()
 	if d.closed {
 		return cursor, sqldriver.ErrBadConn
@@ -2719,7 +2728,7 @@ func (d *flatInsertDocument) MarshalVibeJSON(
 			w = w.Null()
 			continue
 		}
-		value, err := operandValueWithValidation(d.row.Values[ordinal], d.args, false, false, d.meta, column.Segments[0].Key)
+		value, err := flatInsertOperand(&d.row.Values[ordinal], d.args, d.meta, column.Segments[0].Key)
 		if err == nil {
 			w, err = appendFlatInsertScalar(w, value)
 		}
@@ -2827,6 +2836,15 @@ func encodeFlatInsertDocument(
 	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false, nil)
 }
 
+// A prepared numeric literal already has a stable string header in the AST.
+// Borrow it during both the capacity pass and encoding instead of boxing it.
+func flatInsertOperand(op *sqlast.Operand, args []any, meta *tableMeta, column string) (any, error) {
+	if op.Kind == sqlast.OperandNumber {
+		return (*query.Number)(&op.Text), nil
+	}
+	return operandValueWithValidation(*op, args, false, false, meta, column)
+}
+
 func encodeFlatInsertDocumentInto(
 	dst []byte,
 	ordinals []uint32,
@@ -2854,7 +2872,7 @@ func encodeFlatInsertDocumentInto(
 		if row.Values[index].Kind == sqlast.OperandDefault {
 			continue
 		}
-		value, err := operandValueWithValidation(row.Values[index], args, false, false, meta, insert.Columns[index].Segments[0].Key)
+		value, err := flatInsertOperand(&row.Values[index], args, meta, insert.Columns[index].Segments[0].Key)
 		if err != nil {
 			return dst, err
 		}

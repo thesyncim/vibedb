@@ -669,6 +669,16 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 	return nil
 }
 
+// A prepared statement can predate CREATE TRIGGER. Check a new
+// generation before dispatching it through the direct write path.
+func (p *postgresWriteStatement) newTriggerBinding() bool {
+	if p.kind == sqlast.KindDelete {
+		return false
+	}
+	snap := p.session.backend.Executor.catalog.Current()
+	return snap != nil && snap.Generation() != p.catalogGeneration && snap.declaredTableConstraints(p.table).HasTriggers()
+}
+
 func (p *postgresWriteStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
 	result, err := p.execWrite(ctx, args)
 	if err != nil {
@@ -693,6 +703,9 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.state == driver.SessionInTransaction && s.txDDL != nil &&
 		(p.txDDLTarget || s.txDDL.createdTables[p.table] || s.txDDL.alteredTables[p.table] ||
 			s.txDDL.truncatedTables[p.table] || s.txDDL.droppedTables[p.table]) {
+		if s.backend.Executor.catalog.Current().declaredTableConstraints(p.table).HasRowActions() {
+			return nil, errTriggerNeedsInteractive
+		}
 		return s.execTxDDLWrite(ctx, p, args)
 	}
 	// Inside an explicit transaction every write is staged in the interactive
@@ -702,7 +715,8 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		return p.execDistributedWrite(ctx, args)
 	}
 	if s.state == driver.SessionIdle && s.backend != nil &&
-		s.backend.DistributedTxn != nil && (p.requireDistributedTx || argsHaveRawJSONContainer(args)) {
+		s.backend.DistributedTxn != nil && (p.requireDistributedTx || argsHaveRawJSONContainer(args) ||
+		p.newTriggerBinding()) {
 		return p.execDistributedWrite(ctx, args)
 	}
 	// The durable autocommit path commits INSERT ... VALUES and exact
@@ -949,7 +963,7 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 		s.endStatement()
 	}()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
+		res, returningDocs, err := s.execTriggerAwareWrite(ctx, s.distTx, p.text, args)
 		if err != nil {
 			return nil, err
 		}
@@ -966,7 +980,7 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 	if err != nil {
 		return nil, err
 	}
-	res, returningDocs, err := dtx.ExecSQLWithReturning(ctx, p.text, args)
+	res, returningDocs, err := s.execTriggerAwareWrite(ctx, dtx, p.text, args)
 	if err != nil {
 		_ = dtx.Rollback(ctx)
 		return nil, err
@@ -1258,4 +1272,12 @@ func collectDistributedWritePhysicalTables(parsed *sqlast.Statement) []string {
 		}
 	}
 	return tables
+}
+
+// Keep the invoker scoped to one statement. CALL and direct writes use the
+// same path, including any nested audit inserts and SET ROLE changes.
+func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *DistributedTxSession, text string, args []any) (driver.Result, [][]byte, error) {
+	tx.triggerInvoker = s
+	defer func() { tx.triggerInvoker = nil }()
+	return tx.ExecSQLWithReturning(ctx, text, args)
 }

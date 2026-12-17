@@ -90,7 +90,10 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		schemas = append(schemas, extra)
 	}
 	if work.procedure || work.restart {
-		localExec(t, path, `CREATE PROCEDURE from_local(k TEXT) LANGUAGE SQL AS $$
+		localExec(t, path, `CREATE FUNCTION inherited_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN IF NEW.id = 'forbidden' THEN RAISE EXCEPTION 'inherited validation'; END IF; RETURN NEW; END; $$`,
+			"CREATE TRIGGER inherited_key BEFORE INSERT OR UPDATE ON dev_second FOR EACH ROW EXECUTE FUNCTION inherited_guard()",
+			`CREATE PROCEDURE from_local(k TEXT) LANGUAGE SQL AS $$
 		 INSERT INTO dev_local (id,kind) VALUES ($1,'migrated');
 		 INSERT INTO dev_second (id,kind) VALUES ($1,'migrated');
 		 $$`)
@@ -293,6 +296,12 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 	}
 	t.Logf("source_commits=%d advance_events=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v client_attempts=%d", r.count, advances, activeDelay, downtime, attempts)
 	if work.procedure || work.restart {
+		if out, err := sql("CALL from_local('forbidden')"); err == nil || !strings.Contains(out, "inherited validation") {
+			t.Fatalf("migrated trigger: %v %s", err, out)
+		}
+		if out, err := sql("SELECT kind FROM dev_local WHERE id = 'forbidden'"); err != nil || out != "" {
+			t.Fatalf("partial migrated write: %v %s", err, out)
+		}
 		if out, err := sql("CALL from_local('inherited')"); err != nil {
 			t.Fatalf("migrated procedure: %v %s", err, out)
 		}

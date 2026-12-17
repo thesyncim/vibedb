@@ -266,7 +266,13 @@ func releasePooledJSONIndex(bufPtr *[]vibejson.IndexEntry) {
 	}
 }
 
-func patchJSONObject(
+func patchJSONObject(document []byte, patches []jsonObjectPatch, maxDocumentBytes int) ([]byte, error) {
+	return patchJSONObjectInto(nil, document, patches, maxDocumentBytes)
+}
+
+// dst must be independent of document and every patch value.
+func patchJSONObjectInto(
+	dst []byte,
 	document []byte,
 	patches []jsonObjectPatch,
 	maxDocumentBytes int,
@@ -407,7 +413,10 @@ func patchJSONObject(
 		return nil, durable.ErrDocumentTooLarge
 	}
 
-	out := make([]byte, 0, updatedBytes)
+	out := dst[:0]
+	if cap(out) < updatedBytes {
+		out = make([]byte, 0, updatedBytes)
+	}
 	out = append(out, '{')
 	wrote := 0
 	iter, _ = root.ObjectIter()

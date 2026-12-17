@@ -313,7 +313,7 @@ func (runtime *Runtime) open() error {
 			}
 			registerCtx, cancel := context.WithTimeout(runtime.ctx, time.Minute)
 			err = registerGatewayTableWithDelay(registerCtx, func(ctx context.Context) error {
-				return runtime.authority.RegisterPromotionProcedures(ctx, job.Procedures)
+				return runtime.authority.RegisterPromotionRoutines(ctx, job.Procedures)
 			}, 5*time.Millisecond, runtime.config.Logf)
 			cancel()
 			if err != nil {

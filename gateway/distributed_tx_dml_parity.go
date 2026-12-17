@@ -192,6 +192,13 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 		if len(doc) > maxDocBytes {
 			return nil, durable.ErrDocumentTooLarge
 		}
+		if constraints.HasRowActions() {
+			rewritten, err := constraints.BeforeRow(doc, sqlast.TriggerInsert, maxDocBytes)
+			if err != nil {
+				return nil, err
+			}
+			doc = rewritten
+		}
 		if constraints.HasSchema() {
 			if err := constraints.ValidateSchema(doc, maxDocBytes); err != nil {
 				return nil, err
@@ -311,6 +318,13 @@ func materializeInteractiveConflictUpdate(
 	}
 	if len(doc) > maxDocBytes {
 		return nil, false, durable.ErrDocumentTooLarge
+	}
+	if constraints.HasRowActions() {
+		rewritten, err := constraints.BeforeRow(doc, sqlast.TriggerUpdate, maxDocBytes)
+		if err != nil {
+			return nil, false, err
+		}
+		doc = rewritten
 	}
 	if constraints.HasSchema() {
 		if err := constraints.ValidateSchema(doc, maxDocBytes); err != nil {
@@ -552,6 +566,13 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		}
 		if len(newDoc) > maxDocBytes {
 			return nil, durable.ErrDocumentTooLarge
+		}
+		if constraints.HasRowActions() {
+			rewritten, err := constraints.BeforeRow(newDoc, sqlast.TriggerUpdate, maxDocBytes)
+			if err != nil {
+				return nil, err
+			}
+			newDoc = rewritten
 		}
 		_, _, newPK, newPKErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 		if newPKErr != nil {

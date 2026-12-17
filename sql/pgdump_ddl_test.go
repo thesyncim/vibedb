@@ -139,7 +139,7 @@ func TestCommentOnParsing(t *testing.T) {
 
 func TestTriggerDDLFailsClosed(t *testing.T) {
 	for _, src := range []string{
-		`CREATE TRIGGER audit BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION audit_event()`,
+		`CREATE TRIGGER audit BEFORE TRUNCATE ON events FOR EACH ROW EXECUTE FUNCTION audit_event()`,
 		`CREATE CONSTRAINT TRIGGER audit AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION audit_event()`,
 		`CREATE EVENT TRIGGER audit ON ddl_command_end EXECUTE FUNCTION audit_event()`,
 		`DROP EVENT TRIGGER audit`,

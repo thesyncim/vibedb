@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -239,16 +240,16 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		return err
 	}
 	verified := false
-	err = sqldriver.WithLocalImage(j.Source, j.ID, func(tables map[string]sqldriver.ImageTable, definitions sqldriver.ImageProcedures) error {
+	err = sqldriver.WithLocalImage(j.Source, j.ID, func(tables map[string]sqldriver.ImageTable, definitions sqldriver.ImageProcedures, triggers map[string]string) error {
 		if len(tables) != len(j.Schemas) {
 			return errors.New("provide one declaration per local table")
 		}
-		procedures, err := gateway.EncodePromotionProcedures(j.ID, definitions)
+		procedures, err := gateway.EncodePromotionRoutines(j.ID, definitions, triggers)
 		if err != nil {
 			return err
 		}
 		if j.Images != nil && !bytes.Equal(j.Procedures, procedures) {
-			return errors.New("procedure definitions changed after interruption, use a fresh root")
+			return errors.New("routine definitions changed after interruption, use a fresh root")
 		}
 		j.Procedures = procedures
 		j.Phase = "seeding"
@@ -267,6 +268,24 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 			src, ok := tables[decl.Table]
 			if !ok {
 				return fmt.Errorf("missing local table %q", decl.Table)
+			}
+			if bindings := src.Triggers(); len(bindings) != 0 {
+				stmt, err := sqlast.ParseStatement(decl.CreateTable)
+				if err != nil {
+					return err
+				}
+				for _, tr := range bindings {
+					name, check, err := sqldriver.ReplicatedTriggerCheck(tr)
+					if err != nil {
+						return err
+					}
+					stmt.CreateTable.CheckNames = append(stmt.CreateTable.CheckNames, name)
+					stmt.CreateTable.CheckSQLs = append(stmt.CreateTable.CheckSQLs, check)
+				}
+				decl, err = declareDevTable(gateway.RenderReplicatedCreateTable(stmt.CreateTable), decl.Indexes, nil)
+				if err != nil {
+					return err
+				}
 			}
 			image := src.File
 			if j.Images != nil && j.Images[decl.Table] != image {

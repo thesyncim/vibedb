@@ -10,21 +10,22 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
-// EncodePromotionProcedures freezes the exact RF3 payloads before fencing the
+// EncodePromotionRoutines freezes the exact RF3 payloads before fencing the
 // source. All participants and crash retries must propose identical bytes.
-func EncodePromotionProcedures(jobID string, definitions driver.ImageProcedures) ([]byte, error) {
-	if len(definitions) == 0 {
+func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, triggers map[string]string) ([]byte, error) {
+	if len(definitions)+len(triggers) == 0 {
 		return nil, nil
 	}
 	if len(jobID) != 64 {
 		return nil, ErrReplicatedCatalog
 	}
-	rows := make(map[string]json.RawMessage, len(definitions))
+	rows := make(map[string]json.RawMessage, len(definitions)+len(triggers))
 	for name, spec := range definitions {
-		if name == "" || spec.Name != name || spec.Schema != "" || spec.ReturnType != "void" || strings.ToLower(name) != name {
+		if name == "" || strings.ContainsRune(name, 0) || spec.Name != name || spec.Schema != "" || spec.ReturnType != "void" || strings.ToLower(name) != name {
 			return nil, ErrReplicatedCatalog
 		}
 		digest := sha256.Sum256([]byte(jobID + name))
@@ -37,13 +38,31 @@ func EncodePromotionProcedures(jobID string, definitions driver.ImageProcedures)
 		}
 		rows[name] = raw
 	}
+	for name, body := range triggers {
+		if name == "" || strings.ContainsRune(name, 0) || strings.ToLower(name) != name {
+			return nil, ErrReplicatedCatalog
+		}
+		if _, err := sqlfunc.CompileTrigger(body); err != nil {
+			return nil, err
+		}
+		key := triggerStorePrefix + name
+		digest := sha256.Sum256([]byte(jobID + key))
+		raw, err := json.Marshal(triggerFunctionRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Body: body})
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > maxReplicatedCatalogBytes-len(procedureID(key))-controlPlaneEnvelopeBaseBytes {
+			return nil, sqlStateError{"54000", "trigger function exceeds replicated catalog row limit"}
+		}
+		rows[key] = raw
+	}
 	return json.Marshal(rows)
 }
 
-// RegisterPromotionProcedures runs before admitting any SQL session. The
+// RegisterPromotionRoutines runs before admitting any SQL session. The
 // completion witness is written last. Once published, even a gateway that
 // missed preflight must preserve every subsequent DROP and replacement.
-func (a *ReplicatedCatalogAuthority) RegisterPromotionProcedures(ctx context.Context, raw []byte) error {
+func (a *ReplicatedCatalogAuthority) RegisterPromotionRoutines(ctx context.Context, raw []byte) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -72,6 +91,16 @@ func (a *ReplicatedCatalogAuthority) RegisterPromotionProcedures(ctx context.Con
 	}
 	names := slices.Sorted(maps.Keys(rows))
 	for _, name := range names {
+		if fn, ok := strings.CutPrefix(name, triggerStorePrefix); ok {
+			var rec triggerFunctionRecord
+			if fn == "" || json.Unmarshal(rows[name], &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != fn {
+				return ErrReplicatedCatalog
+			}
+			if _, err := sqlfunc.CompileTrigger(rec.Body); err != nil {
+				return err
+			}
+			continue
+		}
 		spec, err := decodeProcedure(name, rows[name])
 		if err != nil || spec == nil {
 			return ErrReplicatedCatalog

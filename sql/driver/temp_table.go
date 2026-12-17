@@ -2452,7 +2452,7 @@ func (c *conn) execInsertTemp(
 	args []any,
 	returning *query.Statement,
 	returned *query.Cursor,
-) (sqldriver.Result, error) {
+) (res sqldriver.Result, resultErr error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -2460,6 +2460,20 @@ func (c *conn) execInsertTemp(
 	tbl, _, _ := c.temps.lookup(tree.Table)
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	actions := hasTriggerActions(tbl.meta)
+	after := actions && hasAfterTriggers(tbl.meta)
+	if actions {
+		if err := checkTriggerShape(s); err != nil {
+			return nil, err
+		}
+		if after {
+			tx, err := c.beginMemoryTrigger(tbl)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { resultErr = c.finishMemoryTrigger(tx, resultErr) }()
+		}
 	}
 	limits := tempMutationLimits()
 	seqProv := c.activeSeqProvider()
@@ -2492,7 +2506,7 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
-	if c.memory != nil && returning == nil && s.insertSource == nil {
+	if c.memory != nil && !c.triggerActive && returning == nil && s.insertSource == nil {
 		if ok, err := s.insertColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -2637,7 +2651,8 @@ func (c *conn) execInsertTemp(
 			}
 		}()
 	}
-	var returningDocs [][]byte
+	var firstDoc [1][]byte
+	returningDocs := firstDoc[:0]
 	var batchSeen map[string]struct{}
 	if batch && conflictUpdate != nil {
 		batchSeen = make(map[string]struct{}, len(candidateDocs))
@@ -2656,10 +2671,16 @@ func (c *conn) execInsertTemp(
 		if err != nil {
 			return nil, err
 		}
+		if actions {
+			doc, err = c.rewriteMemoryRow(staged.meta, doc, false, limits.MaxDocumentBytes)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, err
 		}
-		if err := validateCheckConstraints(staged.meta, doc); err != nil {
+		if err := validateAfterBeforeRow(staged.meta, doc); err != nil {
 			return nil, err
 		}
 		var key string
@@ -2761,7 +2782,7 @@ func (c *conn) execInsertTemp(
 			batchSeen[key] = struct{}{}
 		}
 		affected++
-		if returning != nil {
+		if returning != nil || after {
 			returningDocs = append(returningDocs, docCopy)
 		}
 	}
@@ -2802,7 +2823,12 @@ func (c *conn) execInsertTemp(
 		c.temps.tables[tbl.name] = staged
 	}
 	published = true
-	if !c.inActiveTx() {
+	if after {
+		if err := s.fireMemoryTriggers(ctx, staged.meta, returningDocs, false); err != nil {
+			return nil, err
+		}
+	}
+	if !c.inActiveTx() && !c.triggerActive {
 		c.temps.applyOnCommit()
 	}
 	return result{affected: affected}, nil
@@ -2814,7 +2840,7 @@ func (c *conn) execUpdateTemp(
 	args []any,
 	returning *query.Statement,
 	returned *query.Cursor,
-) (sqldriver.Result, error) {
+) (res sqldriver.Result, resultErr error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -2822,6 +2848,20 @@ func (c *conn) execUpdateTemp(
 	tbl, _, _ := c.temps.lookup(tree.Table)
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	actions := hasTriggerActions(tbl.meta)
+	after := actions && hasAfterTriggers(tbl.meta)
+	if actions {
+		if err := checkTriggerShape(s); err != nil {
+			return nil, err
+		}
+		if after {
+			tx, err := c.beginMemoryTrigger(tbl)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { resultErr = c.finishMemoryTrigger(tx, resultErr) }()
+		}
 	}
 	if tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
 		if n, ok, err := s.updateColumns(ctx, tbl, args); err != nil {
@@ -2848,7 +2888,7 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 
-	if c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath && tbl.incoming == 0 && tbl.directFKs() &&
+	if !actions && c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath && tbl.incoming == 0 && tbl.directFKs() &&
 		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper())) {
 		return c.updateMemoryPoint(ctx, s, tbl, args, returning, returned)
 	}
@@ -2974,11 +3014,18 @@ func (c *conn) execUpdateTemp(
 		plan = c.memoryFKPlan()
 	}
 	staged := tbl.cloneRows()
-	var returningDocs [][]byte
+	var firstDoc [1][]byte
+	returningDocs := firstDoc[:0]
 	for i := range candidates {
 		cand := &candidates[i]
 		doc := cand.newDoc
 		var gErr error
+		if actions {
+			doc, gErr = c.rewriteMemoryRow(staged.meta, doc, true, limits.MaxDocumentBytes)
+			if gErr != nil {
+				return nil, gErr
+			}
+		}
 		doc, gErr = applyGeneratedColumns(doc, staged.meta, limits.MaxDocumentBytes, false)
 		if gErr != nil {
 			return nil, gErr
@@ -2986,7 +3033,7 @@ func (c *conn) execUpdateTemp(
 		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
 			return nil, err
 		}
-		if err := validateCheckConstraints(staged.meta, doc); err != nil {
+		if err := validateAfterBeforeRow(staged.meta, doc); err != nil {
 			return nil, err
 		}
 		changedKey := cand.oldKey
@@ -3015,7 +3062,7 @@ func (c *conn) execUpdateTemp(
 			plan.recordEdit(tbl.name, changedKey, tbl.rows.get(changedKey), docCopy, false, tbl.rows.get(changedKey) != nil)
 			updates = append(updates, fkRowUpdate{oldDoc: old, newDoc: docCopy})
 		}
-		if returning != nil {
+		if returning != nil || after {
 			returningDocs = append(returningDocs, docCopy)
 		}
 	}
@@ -3047,6 +3094,11 @@ func (c *conn) execUpdateTemp(
 		}
 	} else {
 		c.temps.tables[tbl.name] = staged
+	}
+	if after {
+		if err := s.fireMemoryTriggers(ctx, staged.meta, returningDocs, true); err != nil {
+			return nil, err
+		}
 	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()

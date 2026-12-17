@@ -75,7 +75,11 @@ func TestPromotion(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path, schema := promotionFixture(t, dir)
-	localExec(t, path, "CREATE PROCEDURE imported(k TEXT) LANGUAGE SQL AS $$ INSERT INTO dev_local (id,kind) VALUES ($1,'retained') $$")
+	localExec(t, path, "CREATE FUNCTION check_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id = 'denied' THEN RAISE EXCEPTION 'blocked id'; END IF; RETURN NEW; END; $$",
+		"CREATE TRIGGER check_key BEFORE INSERT OR UPDATE ON dev_local FOR EACH ROW EXECUTE FUNCTION check_id()",
+		"CREATE FUNCTION uppercase_kind() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.kind := UPPER(NEW.kind); RETURN NEW; END; $$",
+		"CREATE TRIGGER normalize_kind BEFORE INSERT ON dev_local FOR EACH ROW EXECUTE FUNCTION uppercase_kind()",
+		"CREATE PROCEDURE imported(k TEXT) LANGUAGE SQL AS $$ INSERT INTO dev_local (id,kind) VALUES ($1,'retained') $$")
 	root := filepath.Join(dir, "rf3")
 	ports, err := reserveDevPorts(1)
 	if err != nil {
@@ -134,8 +138,9 @@ func TestPromotion(t *testing.T) {
 func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
 	checkPromotionRead(t, root, listen, shard,
 		promotionRead{"SELECT id FROM dev_local WHERE kind = 'b'", "a"},
+		promotionRead{"CALL imported('denied')", "ERROR:  blocked id"},
 		promotionRead{"CALL imported('replayed')", "CALL"},
-		promotionRead{"SELECT kind FROM dev_local WHERE id = 'replayed'", "retained"},
+		promotionRead{"SELECT kind FROM dev_local WHERE id = 'replayed'", "RETAINED"},
 		promotionRead{"DROP PROCEDURE imported(TEXT)", "DROP PROCEDURE"},
 	)
 	// Restart the quorum from the original job. A repeated import would
@@ -143,7 +148,7 @@ func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
 	checkPromotionRead(t, root, listen, shard,
 		promotionRead{"CREATE PROCEDURE imported(k TEXT) LANGUAGE SQL AS $$ INSERT INTO dev_local (id,kind) VALUES ($1,'fresh') $$", "CREATE PROCEDURE"},
 		promotionRead{"CALL imported('new')", "CALL"},
-		promotionRead{"SELECT kind FROM dev_local WHERE id = 'new'", "fresh"},
+		promotionRead{"SELECT kind FROM dev_local WHERE id = 'new'", "FRESH"},
 	)
 }
 
@@ -183,6 +188,9 @@ func checkPromotionRead(t *testing.T, root, listen, shard string, checks ...prom
 		for {
 			cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", check.query)
 			out, err = cmd.CombinedOutput()
+			if err != nil && strings.HasPrefix(check.want, "ERROR:") && strings.Contains(string(out), check.want) {
+				break
+			}
 			if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == check.want {
 				break
 			}

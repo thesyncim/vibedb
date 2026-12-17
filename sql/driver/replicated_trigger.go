@@ -24,10 +24,17 @@ func ReplicatedTriggerCheck(tr TriggerInfo) (name, checkSQL string, err error) {
 		return "", "", err
 	}
 	payload := tr.Name + "\x00" + tr.Function + "\x00" + tr.Predicate + "\x00" + tr.Message
+	if tr.special() {
+		payload += "\x00" + tr.options()
+	}
 	if len(payload) > ReplicatedChildSchemaMaxBytes/2 {
 		return "", "", ErrReplicatedShardStoreProfile
 	}
-	return ReplicatedTriggerPrefix + hex.EncodeToString([]byte(payload)), "NOT (" + tr.Predicate + ")", nil
+	checkSQL = "NOT (" + tr.Predicate + ")"
+	if tr.special() {
+		checkSQL = "1 = 1"
+	}
+	return ReplicatedTriggerPrefix + hex.EncodeToString([]byte(payload)), checkSQL, nil
 }
 
 // ParseReplicatedTriggerCheck distinguishes an ordinary CHECK from a
@@ -45,11 +52,17 @@ func ParseReplicatedTriggerCheck(name, checkSQL string) (TriggerInfo, bool, erro
 	if err != nil {
 		return tr, true, ErrReplicatedShardStoreProfile
 	}
-	parts := strings.SplitN(string(raw), "\x00", 4)
+	parts := strings.SplitN(string(raw), "\x00", 5)
+	if len(parts) == 5 {
+		if !tr.readOptions(parts[4]) {
+			return tr, true, ErrReplicatedShardStoreProfile
+		}
+		parts = parts[:4]
+	}
 	if len(parts) != 4 {
 		return tr, true, ErrReplicatedShardStoreProfile
 	}
-	tr = TriggerInfo{Name: parts[0], Function: parts[1], Predicate: parts[2], Message: parts[3]}
+	tr.Name, tr.Function, tr.Predicate, tr.Message = parts[0], parts[1], parts[2], parts[3]
 	canonical, sql, err := ReplicatedTriggerCheck(tr)
 	if err != nil || canonical != name || checkSQL != "" && strings.TrimSpace(checkSQL) != sql {
 		return TriggerInfo{}, true, ErrReplicatedShardStoreProfile
@@ -61,10 +74,20 @@ func validateTriggerFields(tr TriggerInfo) ([]string, error) {
 	if tr.Name == "" || tr.Function == "" {
 		return nil, ErrReplicatedShardStoreProfile
 	}
-	for _, v := range [...]string{tr.Name, tr.Function, tr.Predicate, tr.Message} {
+	for _, v := range [...]string{tr.Name, tr.Function, tr.Predicate, tr.Message, tr.Body} {
 		if !utf8.ValidString(v) || strings.IndexByte(v, 0) >= 0 {
 			return nil, ErrReplicatedShardStoreProfile
 		}
+	}
+	if tr.Events > 2 {
+		return nil, ErrReplicatedShardStoreProfile
+	}
+	if tr.Body != "" {
+		fn, err := sqlfunc.CompileTrigger(tr.Body)
+		if err != nil || fn.Body == "" || tr.Predicate != "" || tr.Message != "" || tr.After != (fn.InsertSQL != "") {
+			return nil, ErrReplicatedShardStoreProfile
+		}
+		return fn.Columns, nil
 	}
 	cols, err := sqlfunc.ValidateTriggerPredicate(tr.Predicate)
 	if err != nil {
@@ -177,6 +200,9 @@ func replicatedTableDigest(m *tableMeta) [sha256.Size]byte {
 		h.writeName(tr.Function)
 		h.writeName(tr.Predicate)
 		h.writeName(tr.Message)
+		if tr.special() {
+			h.writeName(tr.options())
+		}
 	}
 	return h.finish()
 }

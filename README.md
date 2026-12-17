@@ -135,8 +135,10 @@ CALL seed_scores(2, 4);
 ```
 
 In memory, on disk and through RF3's PostgreSQL gateway, a failed insert
-rolls back the call. Use a [row validation trigger](docs/reference/sql.md#row-validation-triggers)
-to reject invalid values even when a client writes directly to the table.
+rolls back the call. A [row trigger](docs/reference/sql.md#row-validation-triggers)
+can reject a write, rewrite a field before storage or insert an audit row
+after the write. The audit insert runs in the same transaction, including
+when the two tables live on different RF3 groups.
 
 ## Add and change graph edges
 
@@ -225,8 +227,8 @@ permanently fences the source without waiting for sessions to close.
 Pass `--serve` to form system quorum and prepare the SQL gateways
 during catch-up. Reconnect clients after the user groups elect leaders
 and SQL is ready. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
-remains available with `--db`. Both paths import local procedures. Local
-trigger definitions still prevent promotion.
+remains available with `--db`. Both paths import local procedures, trigger functions
+and their table bindings. Existing rows do not fire triggers during import.
 
 For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
 authenticated connection to `OpenRemote`. The server runs `ServeRemote`
