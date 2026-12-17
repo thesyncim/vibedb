@@ -358,6 +358,7 @@ type conn struct {
 	seqSession     connSeqSession
 	temps          *tempCatalog
 	activeRole     string
+	jobOwner       string
 	columnarSnap   durable.Snapshot
 	querySnap      durable.Snapshot
 	querySnapInUse bool

@@ -38,6 +38,21 @@ func (s *session) virtualCatalogShim(
 	var allCols []column
 	var allRows [][]*string
 	switch q.table {
+	case "vibedb_jobs":
+		source, ok := s.sql.(interface {
+			Jobs(context.Context) ([]sqldriver.JobInfo, error)
+		})
+		if !ok {
+			return nil, false, nil
+		}
+		jobs, err := source.Jobs(s.operationContext())
+		if err != nil {
+			return nil, true, err
+		}
+		allCols = textCols("id", "table_name", "operation", "state")
+		for _, job := range jobs {
+			allRows = append(allRows, []*string{strPtr(strconv.FormatUint(job.ID, 10)), strPtr(job.Table), strPtr(job.Operation), strPtr(job.State)})
+		}
 	case "pg_catalog.pg_stat_activity", "pg_stat_activity":
 		allCols, allRows = buildStatActivityRows(s.server)
 	case "pg_catalog.pg_stat_statements", "pg_stat_statements":
@@ -294,7 +309,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 		"pg_catalog.pg_matviews", "pg_matviews",
 		"pg_catalog.pg_indexes", "pg_indexes",
 		"pg_catalog.pg_sequences", "pg_sequences",
-		"pg_catalog.pg_stat_activity", "pg_stat_activity",
+		"vibedb_jobs", "pg_catalog.pg_stat_activity", "pg_stat_activity",
 		"pg_catalog.pg_stat_statements", "pg_stat_statements":
 	default:
 		return virtualCatalogQuery{}, false

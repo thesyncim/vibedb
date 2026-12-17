@@ -157,3 +157,28 @@ func extendedRunSync(c *testClient, sql string) []backendMessage {
 	c.send(msgSync, nil)
 	return c.until(msgReadyForQuery)
 }
+
+func TestSchemaJobsAcrossConnections(t *testing.T) {
+	server := newTestServer(t, Options{})
+	worker := dial(t, server)
+	worker.startup(map[string]string{"user": "alice", "database": "appdb"})
+	commandTagOf(t, worker.query("CREATE TABLE scores (id INTEGER PRIMARY KEY)"))
+	for _, user := range []string{"alice", "bob"} {
+		inspector := dial(t, server)
+		inspector.startup(map[string]string{"user": user, "database": "appdb"})
+		rows := rowsOf(t, inspector.query("SELECT id, table_name, state FROM vibedb_jobs"))
+		if user == "bob" {
+			if len(rows) != 0 {
+				t.Fatal("cross-user job visibility")
+			}
+			continue
+		}
+		if len(rows) != 1 || string(rows[0][1]) != "scores" || string(rows[0][2]) != "succeeded" {
+			t.Fatalf("jobs=%s", rows)
+		}
+		got := rowsOf(t, inspector.query("SELECT vibedb_cancel_job("+string(rows[0][0])+")"))
+		if len(got) != 1 || string(got[0][0]) != "f" {
+			t.Fatalf("cancel completed=%s", got)
+		}
+	}
+}

@@ -75,7 +75,7 @@ func stageRecoveryTransaction(
 ) []transactionTarget {
 	t.Helper()
 	profile := executor.profileFor(ClassInteractive)
-	targets, err := executor.planTransaction(t.Context(), snapshot, queries, profile)
+	targets, err := executor.planTransaction(t.Context(), snapshot, queries, profile, nil)
 	if err != nil {
 		t.Fatalf("planTransaction: %v", err)
 	}

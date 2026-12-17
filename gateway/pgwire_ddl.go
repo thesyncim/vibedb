@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -27,6 +28,11 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 	}
 	return false
 }
+
+// SealSchemaJob must succeed before a DDL callback starts irreversible work.
+// It excludes subsequent job cancellation even when the caller can still
+// cancel its context or lose the connection.
+func SealSchemaJob(ctx context.Context) error { return schemajob.Seal(ctx) }
 
 // ValidateClusterDDL refuses, by name, every schema statement the cluster
 // cannot carry out and then enforce when issued through a gateway's
@@ -318,6 +324,15 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 				}
 			}
 		}
+	}
+	if table, op := schemajob.Target(&ddlParsed); op != "" {
+		jobCtx, j := s.backend.jobs.Start(ctx, s.sessionUser, table, op)
+		err := jobCtx.Err()
+		if err == nil {
+			err = s.backend.DDL(jobCtx, s.authority, ddlText)
+		}
+		j.Finish(err)
+		return driver.Result{}, err
 	}
 	return driver.Result{}, s.backend.DDL(ctx, s.authority, ddlText)
 }

@@ -2347,6 +2347,7 @@ func (s *session) prepare(
 			return p, nil
 		}
 		shim := shimFunctions{
+			session:     s,
 			database:    s.database,
 			user:        s.user,
 			currentUser: s.currentUser,

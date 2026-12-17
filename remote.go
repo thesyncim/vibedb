@@ -441,3 +441,25 @@ func (p *remotePlan) ReleaseRows() error {
 	}
 	return nil
 }
+
+func (r *Remote) Jobs(ctx context.Context) ([]JobInfo, error) {
+	b, err := r.call(ctx, r.send.start(jobsOp))
+	if err != nil {
+		return nil, err
+	}
+	var jobs []JobInfo
+	if json.Unmarshal(b, &jobs) != nil {
+		return nil, r.abort(ErrRemoteProtocol)
+	}
+	return jobs, nil
+}
+func (r *Remote) CancelJob(ctx context.Context, id uint64) (bool, error) {
+	b, err := r.call(ctx, binary.BigEndian.AppendUint64(r.send.start(cancelJobOp), id))
+	if err != nil {
+		return false, err
+	}
+	if len(b) != 1 || b[0] > 1 {
+		return false, r.abort(ErrRemoteProtocol)
+	}
+	return b[0] == 1, nil
+}

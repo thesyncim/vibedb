@@ -304,6 +304,9 @@ func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial 
 	if err := connection.SetDeadline(deadline); err != nil {
 		return err
 	}
+	if err := gateway.SealSchemaJob(ctx); err != nil {
+		return err
+	}
 	// Any short/failed write may have delivered a complete command. Never
 	// replace unknown completion with a cancellation or retryable network error.
 	raw = append(raw, '\n')

@@ -192,6 +192,18 @@ return nil
 Storage grows as rows are added. [Benchmark the write paths](docs/benchmarks/README.md#sql-graph-distance-and-typed-inserts)
 with both value and pointer arguments.
 
+## Inspect schema jobs
+
+Use the same `vibedb.DB` methods in memory, on disk, through the gateway
+and over native TCP. Schema statements run synchronously. An inspector
+session sharing the same database or gateway can call `db.Jobs(ctx)` and
+`db.CancelJob(ctx, id)`. An isolated memory session has its own history.
+
+The registry tracks table creation, alteration and removal, single-table
+truncation and index creation and removal. Cancellation is available while
+queued and during reversible work. See the [SQL controls and cancellation
+boundaries](docs/api/pgwire.md#cluster-schema-changes).
+
 ## Choose a Go API
 
 | Use case | Entry point |

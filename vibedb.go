@@ -25,6 +25,10 @@ type DB interface {
 	RollbackTo(context.Context, string) error
 	State() SessionState
 	Tables(context.Context) ([]TableInfo, error)
+	// Jobs lists active and recently completed schema statements.
+	Jobs(context.Context) ([]JobInfo, error)
+	// CancelJob requests cancellation before a job can publish changes.
+	CancelJob(context.Context, uint64) (bool, error)
 	Close() error
 }
 
@@ -39,6 +43,7 @@ type Prepared = driver.Prepared
 
 type SessionState = driver.SessionState
 type TableInfo = driver.TableInfo
+type JobInfo = driver.JobInfo
 type Result = driver.Result
 type IsolationLevel = driver.IsolationLevel
 

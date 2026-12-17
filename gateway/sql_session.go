@@ -286,3 +286,28 @@ func (s *SQLSession) Tables(ctx context.Context) ([]driver.TableInfo, error) {
 	}
 	return s.session.Tables(ctx)
 }
+
+func (s *SQLSession) Jobs(ctx context.Context) ([]driver.JobInfo, error) {
+	if err := s.ready(ctx); err != nil {
+		return nil, err
+	}
+	return s.session.Jobs(ctx)
+}
+func (s *SQLSession) CancelJob(ctx context.Context, id uint64) (bool, error) {
+	if err := s.ready(ctx); err != nil {
+		return false, err
+	}
+	return s.session.CancelJob(ctx, id)
+}
+func (s *postgresSession) Jobs(ctx context.Context) ([]driver.JobInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.backend.jobs.List(s.sessionUser), nil
+}
+func (s *postgresSession) CancelJob(ctx context.Context, id uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return s.backend.jobs.Cancel(s.sessionUser, id), nil
+}

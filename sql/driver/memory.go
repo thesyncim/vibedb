@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -23,6 +24,7 @@ func OpenMemory() *sql.DB {
 // One physical connection may borrow the catalog at a time. Raising the
 // pool limit must never create a second database or share mutable maps.
 type memoryConnector struct {
+	jobs    schemajob.Registry
 	mu      sync.Mutex
 	catalog *tempCatalog
 	active  bool

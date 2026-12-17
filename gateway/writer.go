@@ -604,14 +604,31 @@ func (b *BoundWritePlan) requiresIndexTransaction() bool {
 	return b != nil && (len(b.primaryPath) != 0 || len(b.globalIndexes) != 0)
 }
 
+var writePlans = sync.Pool{New: func() any { return new(BoundWritePlan) }}
+
+// Release returns a BindWrite result for reuse. Call it at most once, after
+// all consumers of the plan and its borrowed slices have finished. Caller-owned
+// destinations passed to BindWriteInto must never be released.
+func (b *BoundWritePlan) Release() {
+	// An unreleased plan pays only for its own binding. Allocate the reusable
+	// workspace on first return, after the caller has opted into recycling.
+	insert := b.kind == sqlast.KindInsert
+	b.resetWrite()
+	if insert && b.reuse == nil {
+		b.reuse = new(insertBindBuffers)
+	}
+	writePlans.Put(b)
+}
+
 // BindWrite applies params to a prepared write plan without reparsing SQL.
 // args use the gateway's closed runtime scalar vocabulary. An INSERT extracts
 // each row's shard key from its bound values. An UPDATE or DELETE binds its WHERE
 // predicate and, for a whole-document UPDATE, proves the replacement document
 // cannot move the row to another shard.
 func (p *PreparedPlan) BindWrite(args []any) (*BoundWritePlan, error) {
-	bound := &BoundWritePlan{}
+	bound := writePlans.Get().(*BoundWritePlan)
 	if err := p.bindWriteIntoWithScratch(args, bound, nil); err != nil {
+		bound.Release()
 		return nil, err
 	}
 	return bound, nil

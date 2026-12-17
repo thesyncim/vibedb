@@ -12,12 +12,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatalogAuthority,
@@ -148,9 +148,19 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		if err := gateway.ValidateClusterCreateTableForeignKeys(current, tree.CreateTable); err != nil {
 			return err
 		}
+		if err := gateway.SealSchemaJob(ctx); err != nil {
+			return err
+		}
 		addition, err := provisionCreateTable(ctx, text, tree.CreateTable)
 		if err != nil {
 			return err
+		}
+		if schema != nil {
+			lane, err := schema.jobs.enter(ctx, "")
+			if err != nil {
+				return err
+			}
+			defer lane.leave()
 		}
 		if err := registerGatewayDevTable(ctx, func(ctx context.Context) error {
 			return authority.RegisterProvisionedTable(ctx, addition)
@@ -259,6 +269,13 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 						stepExpectedGen = expectedCatalogGen
 					}
 					if regErr := registerGatewayDevTable(ctx, func(ctx context.Context) error {
+						if schema != nil {
+							lane, err := schema.jobs.enter(ctx, "")
+							if err != nil {
+								return err
+							}
+							defer lane.leave()
+						}
 						return authority.RegisterProvisionedTableBatch(ctx, stepExpectedGen, additions)
 					}, loggers...); regErr != nil {
 						compensate()

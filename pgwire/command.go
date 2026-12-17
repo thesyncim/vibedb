@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -1726,6 +1727,7 @@ type fixedResult struct {
 //
 // The values are computed per session because two of them depend on it.
 type shimFunctions struct {
+	session     *session
 	database    string
 	user        string
 	currentUser func() string
@@ -1891,6 +1893,24 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	case strings.EqualFold(word, "current_catalog"):
 		v := fn.database
 		return shimColumn{name: "current_catalog", value: &v, typ: typeText}, true
+	}
+	if strings.EqualFold(word, "vibedb_cancel_job") && fn.session != nil && s.symbol('(') {
+		lit, ok := s.number()
+		id, err := strconv.ParseUint(lit, 10, 63)
+		if !ok || err != nil || !s.symbol(')') {
+			return shimColumn{}, false
+		}
+		return shimColumn{name: "vibedb_cancel_job", typ: typeBool, eval: func() *string {
+			v := "f"
+			if c, ok := fn.session.sql.(interface {
+				CancelJob(context.Context, uint64) (bool, error)
+			}); ok {
+				if cancelled, _ := c.CancelJob(fn.session.operationContext(), id); cancelled {
+					v = "t"
+				}
+			}
+			return &v
+		}}, true
 	}
 	// Single-argument backend control functions: pg_cancel_backend(pid) and
 	// pg_terminate_backend(pid).

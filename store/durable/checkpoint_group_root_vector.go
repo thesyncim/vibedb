@@ -545,19 +545,19 @@ func (c *ExactRootVectorCheckpoint) readSelectedLocked() (RootVector, []RootVect
 	if c.closed || c.file == nil {
 		return RootVector{}, nil, -1, false, ErrExactRootVectorClosed
 	}
-	info, err := c.proveEntryLocked()
+	fileSize, err := c.proveEntryLocked()
 	if err != nil {
 		return RootVector{}, nil, -1, false, err
 	}
-	if info.Size() == 0 {
+	if fileSize == 0 {
 		return RootVector{}, nil, -1, false, storeio.ErrRootVectorMissing
 	}
 	if c.bankBytes == 0 {
-		if err := c.setBankGeometryLocked(info.Size()); err != nil {
+		if err := c.setBankGeometryLocked(fileSize); err != nil {
 			return RootVector{}, nil, -1, false, err
 		}
 	}
-	if info.Size() != int64(c.bankBytes*2) {
+	if fileSize != int64(c.bankBytes*2) {
 		return RootVector{}, nil, -1, false, fmt.Errorf("%w: file changed size", storeio.ErrRootVectorCorrupt)
 	}
 	first := make([]byte, c.bankBytes)
@@ -590,11 +590,11 @@ func (c *ExactRootVectorCheckpoint) writeBankLocked(encoded []byte, slot int) er
 	if slot < 0 || slot > 1 || c.bankBytes == 0 || len(encoded) != c.bankBytes {
 		return storeio.ErrRootVectorCorrupt
 	}
-	info, err := c.proveEntryLocked()
+	fileSize, err := c.proveEntryLocked()
 	if err != nil {
 		return err
 	}
-	if info.Size() != int64(c.bankBytes*2) {
+	if fileSize != int64(c.bankBytes*2) {
 		return fmt.Errorf("%w: file changed size", storeio.ErrRootVectorCorrupt)
 	}
 	if err := writeFullAt(c.file, encoded, int64(slot*c.bankBytes)); err != nil {
@@ -631,11 +631,11 @@ func (c *ExactRootVectorCheckpoint) stageReplacementLocked(vector RootVector, bu
 	if err := c.file.Sync(); err != nil {
 		return err
 	}
-	info, err := c.proveEntryLocked()
+	fileSize, err := c.proveEntryLocked()
 	if err != nil {
 		return err
 	}
-	if info.Size() != int64(2*len(buf)) {
+	if fileSize != int64(2*len(buf)) {
 		return storeio.ErrRootVectorCorrupt
 	}
 	c.bankBytes = len(buf)
@@ -645,21 +645,21 @@ func (c *ExactRootVectorCheckpoint) stageReplacementLocked(vector RootVector, bu
 
 func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector, buf []byte) error {
 	bankBytes := len(buf)
-	info, err := c.proveEntryLocked()
+	fileSize, err := c.proveEntryLocked()
 	if err != nil {
 		return err
 	}
 	c.memberCount = len(vector.Members)
 	c.bankBytes = bankBytes
 	wantSize := int64(bankBytes * 2)
-	if info.Size() == 0 {
+	if fileSize == 0 {
 		if err := c.file.Truncate(wantSize); err != nil {
 			return err
 		}
 		if err := c.file.Sync(); err != nil {
 			return err
 		}
-	} else if info.Size() != wantSize {
+	} else if fileSize != wantSize {
 		return fmt.Errorf("%w: initial file size", storeio.ErrRootVectorCorrupt)
 	}
 	if c.parentDirty {
@@ -681,23 +681,11 @@ func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector, b
 	return c.writeBankLocked(buf, firstSlot^1)
 }
 
-func (c *ExactRootVectorCheckpoint) proveEntryLocked() (os.FileInfo, error) {
+func (c *ExactRootVectorCheckpoint) proveEntryLocked() (int64, error) {
 	if c == nil || c.file == nil || c.fileInfo == nil {
-		return nil, ErrExactRootVectorClosed
+		return 0, ErrExactRootVectorClosed
 	}
-	descriptor, err := c.file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	entry, err := os.Lstat(c.path)
-	if err != nil {
-		return nil, err
-	}
-	if !descriptor.Mode().IsRegular() || !entry.Mode().IsRegular() ||
-		!os.SameFile(descriptor, entry) || !os.SameFile(descriptor, c.fileInfo) {
-		return nil, fmt.Errorf("%w: sidecar entry changed", storeio.ErrRootVectorCorrupt)
-	}
-	return descriptor, nil
+	return c.verifySidecar()
 }
 
 func (c *ExactRootVectorCheckpoint) setBankGeometryLocked(fileBytes int64) error {
@@ -716,17 +704,17 @@ func (c *ExactRootVectorCheckpoint) setBankGeometryLocked(fileBytes int64) error
 }
 
 func (c *ExactRootVectorCheckpoint) zeroFilledLocked() (bool, error) {
-	info, err := c.proveEntryLocked()
+	fileSize, err := c.proveEntryLocked()
 	if err != nil {
 		return false, err
 	}
-	if c.bankBytes == 0 || info.Size() != int64(c.bankBytes*2) {
+	if c.bankBytes == 0 || fileSize != int64(c.bankBytes*2) {
 		return false, fmt.Errorf("%w: zero-bank geometry", storeio.ErrRootVectorCorrupt)
 	}
 	var scratch [storeio.InlineSuperblockSize]byte
-	for offset := int64(0); offset < info.Size(); {
+	for offset := int64(0); offset < fileSize; {
 		chunk := scratch[:]
-		if remaining := info.Size() - offset; remaining < int64(len(chunk)) {
+		if remaining := fileSize - offset; remaining < int64(len(chunk)) {
 			chunk = chunk[:int(remaining)]
 		}
 		if err := readFullAt(c.file, chunk, offset); err != nil {

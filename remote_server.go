@@ -106,7 +106,16 @@ func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 }
 func (s *remoteServer) dispatch(ctx context.Context, op byte, in, out packet) (packet, error) {
 	switch op {
-	case helloOp, commitOp, rollbackOp, tablesOp:
+	case cancelJobOp:
+		if len(in) != 8 {
+			return out, ErrRemoteProtocol
+		}
+		ok, err := s.db.CancelJob(ctx, binary.BigEndian.Uint64(in))
+		if ok {
+			return append(out, 1), err
+		}
+		return append(out, 0), err
+	case helloOp, commitOp, rollbackOp, tablesOp, jobsOp:
 		if !in.done() {
 			return out, ErrRemoteProtocol
 		}
@@ -115,6 +124,13 @@ func (s *remoteServer) dispatch(ctx context.Context, op byte, in, out packet) (p
 			return out, s.db.Commit(ctx)
 		case rollbackOp:
 			return out, s.db.Rollback(ctx)
+		case jobsOp:
+			jobs, err := s.db.Jobs(ctx)
+			if err != nil {
+				return out, err
+			}
+			data, err := json.Marshal(jobs)
+			return append(out, data...), err
 		case tablesOp:
 			t, err := s.db.Tables(ctx)
 			if err != nil {

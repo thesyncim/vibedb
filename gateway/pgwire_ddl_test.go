@@ -3,7 +3,10 @@ package gateway
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -301,5 +304,76 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 	}
 	if len(dispatched) != len(accepted) {
 		t.Fatalf("dispatched %d statements, want only the %d accepted: %q", len(dispatched), len(accepted), dispatched)
+	}
+}
+
+func TestSchemaJobsParallelAndCancel(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	auth := serviceauthz.Authority{Generation: 1}
+	auth.Node[0] = 1
+	started := make(chan struct{}, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	backend := &PostgreSQLBackend{Executor: executor, Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return auth, nil },
+		DDL: func(ctx context.Context, _ serviceauthz.Authority, text string) error {
+			if strings.Contains(text, "employees") {
+				started <- struct{}{}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}}
+	open := func() *SQLSession {
+		s, err := backend.OpenSession(ctx, pgwire.SessionIdentity{User: "alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	first, second, inspector := open(), open(), open()
+	done := make(chan error, 2)
+	run := func(s *SQLSession) {
+		_, err := s.Exec(ctx, "CREATE INDEX employees_city ON employees (city)")
+		done <- err
+	}
+	go run(first)
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("first: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go run(second)
+	var queued, running uint64
+	for queued == 0 {
+		jobs, err := inspector.Jobs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, job := range jobs {
+			if job.State == "queued" {
+				queued = job.ID
+			}
+			if job.State == "running" {
+				running = job.ID
+			}
+		}
+		runtime.Gosched()
+	}
+	if _, err := inspector.Exec(ctx, "CREATE TABLE other (id TEXT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint64{queued, running} {
+		if ok, err := inspector.CancelJob(ctx, id); err != nil || !ok {
+			t.Fatalf("cancel %d: %v %v", id, ok, err)
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation: %v", err)
+		}
+	}
+	if len(started) != 0 {
+		t.Fatal("cancelled waiter executed")
 	}
 }
