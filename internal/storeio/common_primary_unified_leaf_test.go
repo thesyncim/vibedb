@@ -1932,3 +1932,24 @@ func BenchmarkUnifiedAdmitForMutation(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkUnifiedSplitPrefix(b *testing.B) {
+	for _, n := range []int{32, 128, 256} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			records, _ := unifiedTestCorpus(n)
+			seed := unifiedTestStoreID()
+			builder := NewUnifiedPrimaryLeafBuilder()
+			count, extent, err := planUnifiedLeaf(builder, seed, records)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, size, err := planUnifiedLeaf(builder, seed, records)
+				if err != nil || got != count || size != extent {
+					b.Fatalf("got %d/%d/%v want %d/%d", got, size, err, count, extent)
+				}
+			}
+		})
+	}
+}
