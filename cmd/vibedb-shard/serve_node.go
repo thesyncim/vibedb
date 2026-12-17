@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -283,6 +284,7 @@ func waitRF3ServiceAdmission(ctx context.Context, listeners ...*rf3AcceptReadyLi
 
 func runServeNode(args []string) int {
 	fs := flag.NewFlagSet("serve-node", flag.ContinueOnError)
+	prepared := fs.Bool("await-promotion", false, "preflight manifest then await supervisor activation on stdin")
 	manifestPath := fs.String("manifest", "", "canonical prepared physical-node manifest")
 	reload := fs.Bool("reload-prepared-groups", false, "allow SIGHUP to append durably prepared groups from the same manifest")
 	executionLanes := fs.Int("execution-lanes", rf3DefaultExecutionLanes, "power-of-two Raft execution lanes shared by node groups")
@@ -319,9 +321,19 @@ func runServeNode(args []string) int {
 		fmt.Fprintf(os.Stderr, "error PITR configuration: %v\n", err)
 		return 2
 	}
-	if err := dbimage.CheckManifest(*manifestPath); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	var promotionJobID string
+	if *prepared {
+		job, e := dbimage.ReadJob(filepath.Dir(filepath.Dir(*manifestPath)))
+		if e != nil || job.Online == "" || (job.Phase != "prepared" && job.Phase != "active") {
+			fmt.Fprintln(os.Stderr, "expected a prepared or active online promotion", e)
+			return 1
+		}
+		promotionJobID = job.ID
+	} else {
+		if e := dbimage.CheckManifest(*manifestPath); e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			return 1
+		}
 	}
 	manifest, err := loadRF3Manifest(*manifestPath)
 	if err != nil {
@@ -384,6 +396,22 @@ func runServeNode(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if *prepared {
+		gate := make(chan struct{})
+		manifest.promotedStart = true
+		manifest.promotionGate = gate
+		manifest.promotionJobID = promotionJobID
+		manifest.promotionManifest = *manifestPath
+		go func() {
+			defer stop()
+			var b [1]byte
+			if n, e := os.Stdin.Read(b[:]); e != nil || n != 1 || b[0] != 1 {
+				return
+			}
+			close(gate)
+			_, _ = os.Stdin.Read(b[:])
+		}()
+	}
 	err = servePreparedRF3WithEmbeddedGatewayAndDiagnostics(ctx, manifest, *executionLanes, net.Listen, diagnostics)
 	if err = componentShutdownError(err, context.Cause(ctx)); err != nil {
 		fmt.Fprintf(os.Stderr, "error serve RF3 node: %v\n", err)
@@ -569,7 +597,7 @@ func prepareRF3EmbeddedGateway(
 		CatalogSessionJournal:     encoded.CatalogSessionJournal, CatalogClientID: clientID,
 		CatalogRetryHome: retryHome, DurableAckKeyPath: encoded.DurableAckKeyPath,
 		Transport: client, RequireServiceDirectoryBinding: true,
-		ListenAddress:            encoded.ListenAddress,
+		ListenAddress:                     encoded.ListenAddress,
 		MetricsHTTPListenAddress:          encoded.RuntimeOps.MetricsHTTPListenAddress,
 		Observability:                     encoded.RuntimeOps.Observability,
 		FrontendDrainGracePeriod:          encoded.RuntimeOps.FrontendDrainGracePeriod,
@@ -580,9 +608,9 @@ func prepareRF3EmbeddedGateway(
 		DistributedTxnMaxLifetime:         encoded.RuntimeOps.DistributedTxnMaxLifetime,
 		PGIdleInTransactionSessionTimeout: encoded.RuntimeOps.PGIdleInTransactionSessionTimeout,
 		PGStatementTimeout:                encoded.RuntimeOps.PGStatementTimeout,
-		Clock:                    server.HLCClock(),
-		ControllerLease:          leaseElector,
-		TLSCertificate: encoded.TLS.Certificate, TLSKey: encoded.TLS.Key,
+		Clock:                             server.HLCClock(),
+		ControllerLease:                   leaseElector,
+		TLSCertificate:                    encoded.TLS.Certificate, TLSKey: encoded.TLS.Key,
 		TLSRoots: encoded.TLS.Roots, TLSIdentityOID: encoded.TLS.IdentityOID,
 		TLSHandshakeTimeout: handshakeTimeout, TLSProfile: frontendProfile,
 		AuthorizationPolicy: encoded.AuthorizationPolicy, InternalAuthority: serviceauthz.Authority{

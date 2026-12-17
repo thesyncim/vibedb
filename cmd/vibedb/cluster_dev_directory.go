@@ -13,7 +13,6 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibejson"
 )
@@ -21,7 +20,7 @@ import (
 // Provision the original directory from the prepared inventory and its exact
 // authenticated certificates. The immutable file is shared by all frontends;
 // runtime startup cannot manufacture membership or capacity records.
-func writeDevInitialNodeDirectory(cluster devClusterManifest) error {
+func writeDevInitialNodeDirectory(cluster devClusterManifest, issued map[string]devIssuedIdentity) error {
 	path := filepath.Join(filepath.Dir(cluster.CatalogPath), "initial-node-directory.vibejson")
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -34,23 +33,33 @@ func writeDevInitialNodeDirectory(cluster devClusterManifest) error {
 	}
 	records := make([]gateway.NodeRecord, 0, len(cluster.NodeManifests))
 	for index, node := range cluster.NodeManifests {
-		physical, err := servicetls.LoadProfile(node.Certificate, node.Key, cluster.Roots, devClusterOID, time.Now)
-		if err != nil {
-			return err
+		physical, frontend := issued[node.Certificate], issued[node.GatewayCertificate]
+		if issued != nil {
+			if physical.node == frontend.node || !physical.matches(node.Certificate, node.Key, cluster.Roots) || !frontend.matches(node.GatewayCertificate, node.GatewayKey, cluster.Roots) {
+				return errDevCluster
+			}
+		} else {
+			// Restart or externally supplied trust root requires full verification.
+			p, e := servicetls.LoadProfile(node.Certificate, node.Key, cluster.Roots, devClusterOID, time.Now)
+			if e != nil {
+				return e
+			}
+			g, e := servicetls.LoadProfile(node.GatewayCertificate, node.GatewayKey, cluster.Roots, devClusterOID, time.Now)
+			if e != nil {
+				return e
+			}
+			if p.LocalIdentity().TrustDomain != g.LocalIdentity().TrustDomain {
+				return errDevCluster
+			}
+			physical.node, physical.pin = p.LocalIdentity().Node, p.LocalServiceKeyDigest()
+			frontend.node, frontend.pin = g.LocalIdentity().Node, g.LocalServiceKeyDigest()
 		}
-		frontend, err := servicetls.LoadProfile(node.GatewayCertificate, node.GatewayKey, cluster.Roots, devClusterOID, time.Now)
-		if err != nil {
-			return err
-		}
-		if physical.LocalIdentity().TrustDomain != frontend.LocalIdentity().TrustDomain {
-			return errDevCluster
-		}
-		record := gateway.NodeRecord{NodeID: physical.LocalIdentity().Node, Incarnation: 1,
-			ServiceKeyDigest: replication.Digest(physical.LocalServiceKeyDigest()),
+		record := gateway.NodeRecord{NodeID: physical.node, Incarnation: 1,
+			ServiceKeyDigest: physical.pin,
 			Roles:            gateway.NodeRoleStorage | gateway.NodeRoleControl | gateway.NodeRoleGateway,
 			FailureDomain:    fmt.Sprintf("dev-node-%d", index+1), Lifecycle: gateway.NodeActive, Revision: 1, CatalogGeneration: snapshot.Generation(),
 			GatewayEndpoint: distribution.EndpointID(fmt.Sprintf("gateway-%d-control", index+1)), GatewayAddress: node.GatewayControl,
-			Gateway: gateway.GatewayIdentity{NodeID: frontend.LocalIdentity().Node, Incarnation: 1, ServiceKeyDigest: replication.Digest(frontend.LocalServiceKeyDigest()), SessionRevision: 1}}
+			Gateway: gateway.GatewayIdentity{NodeID: frontend.node, Incarnation: 1, ServiceKeyDigest: frontend.pin, SessionRevision: 1}}
 		// Provision durable service/session IDs once, independently of physical IDs.
 		var service, session [16]byte
 		if _, err := rand.Read(service[:]); err != nil {
@@ -96,4 +105,18 @@ func writeDevInitialNodeDirectory(cluster devClusterManifest) error {
 		return err
 	}
 	return writeDevExclusive(path, raw, 0600)
+}
+
+func (id devIssuedIdentity) matches(cert, key, roots string) bool {
+	for i, path := range [...]string{cert, key, roots} {
+		data, e := readDevFile(path, 1<<20)
+		sum := sha256.Sum256(data)
+		if i == 1 {
+			clear(data)
+		}
+		if e != nil || sum != ([3][32]byte{id.certHash, id.keyHash, id.rootHash})[i] {
+			return false
+		}
+	}
+	return true
 }

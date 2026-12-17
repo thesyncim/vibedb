@@ -416,7 +416,7 @@ var certifiedIncrementalEmptyDomain = []byte("vibedb/range-split/child-stage-emp
 
 // openedRelationImageDigests validates each row once while deriving both the
 // ordinary ordered digest and the constant-space split-import root. The latter
-// is used only to authenticate an untouched imported split child at reopen.
+// authenticates imported split children and private promotion checkpoints.
 func openedRelationImageDigests(
 	relation *relationTable,
 	snapshot *durable.Snapshot,
@@ -446,8 +446,7 @@ func openedRelationImageDigests(
 		}
 	}
 	placement = newRelationPlacementAccumulator(placementRange, placementEnabled)
-	rowHasher := sha256.New()
-	var size [8]byte
+	var rowHasher incrementalRowHasher
 	err = snapshot.RangeRaw(func(key, value []byte) error {
 		if relation.kind == RelationGlobalIndex &&
 			!validGlobalIndexLocator(value, relation.globalIndex.LocatorCount) {
@@ -463,7 +462,7 @@ func openedRelationImageDigests(
 		if err := canonical.add(key, value); err != nil {
 			return err
 		}
-		row := certifiedIncrementalRowDigest(rowHasher, &size, key, value)
+		row := rowHasher.digest(key, value)
 		addCertifiedIncrementalDigest(&incremental, row)
 		return nil
 	})
@@ -476,19 +475,31 @@ func openedRelationImageDigests(
 	return canonical.sum(), incremental, placement, nil
 }
 
-func certifiedIncrementalRowDigest(
-	h hash.Hash, size *[8]byte, key, value []byte,
-) [sha256.Size]byte {
-	h.Reset()
+// Keep frame lengths and SHA output with the reusable hasher so no
+// per-row arrays escape across the hash.Hash interface.
+type incrementalRowHasher struct {
+	h                   hash.Hash
+	size                [8]byte
+	valueDigest, result [32]byte
+}
+
+func (r *incrementalRowHasher) digest(key, value []byte) [32]byte {
+	if r.h == nil {
+		r.h = sha256.New()
+	} else {
+		r.h.Reset()
+	}
+	h := r.h
 	_, _ = h.Write(certifiedIncrementalRowDomain)
-	writeHashFrame(h, key)
-	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-	_, _ = h.Write(size[:])
-	valueDigest := sha256.Sum256(value)
-	_, _ = h.Write(valueDigest[:])
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	binary.LittleEndian.PutUint64(r.size[:], uint64(len(key)))
+	_, _ = h.Write(r.size[:])
+	_, _ = h.Write(key)
+	binary.LittleEndian.PutUint64(r.size[:], uint64(len(value)))
+	_, _ = h.Write(r.size[:])
+	r.valueDigest = sha256.Sum256(value)
+	_, _ = h.Write(r.valueDigest[:])
+	_ = h.Sum(r.result[:0])
+	return r.result
 }
 
 func addCertifiedIncrementalDigest(target *[sha256.Size]byte, value [sha256.Size]byte) {

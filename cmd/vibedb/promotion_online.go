@@ -32,6 +32,7 @@ func (c *onlineCut) restore(job dbimage.Job) error {
 }
 
 type onlinePromotion struct {
+	nodes                           *promotionNodes
 	root, listen, shard, ledgerAddr string
 	schemas                         []string
 	source                          snapshot.Source
@@ -39,13 +40,16 @@ type onlinePromotion struct {
 	hook                            func(string) error
 }
 
-func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []string, standby bool) int {
+func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []string, standby, serve bool) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	p := onlinePromotion{
 		listen: listen, schemas: schemas, ledgerAddr: addr,
 		source:  snapshot.Source{URL: url, Token: os.Getenv("VIBEDB_SNAPSHOT_TOKEN"), Client: &http.Client{Timeout: 30 * time.Second}},
 		handoff: snapshot.Handoff{Name: name},
+	}
+	if serve {
+		p.nodes = &promotionNodes{}
 	}
 	var err error
 	if p.root, err = filepath.Abs(root); err == nil {
@@ -57,6 +61,9 @@ func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []
 	var active string
 	if err == nil {
 		err = superviseRoot(ctx, p.root, standby, func() error {
+			if serve {
+				defer p.nodes.close()
+			}
 			cfg := &tls.Config{MinVersion: tls.VersionTLS13}
 			cert, key := os.Getenv("VIBEDB_LEDGER_CERT"), os.Getenv("VIBEDB_LEDGER_KEY")
 			if cert == "" || key == "" {
@@ -77,9 +84,24 @@ func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []
 			if e != nil {
 				return e
 			}
-			defer ctl.Close()
 			p.handoff.Ledger = ctl
 			active, e = p.run(ctx)
+			ctl.Close()
+			if e == nil && serve {
+				if e = p.nodes.start(ctx, active, p.shard); e != nil {
+					return e
+				}
+				if e = p.nodes.activate(); e != nil {
+					return e
+				}
+				fmt.Println("active", active)
+				select {
+				case <-ctx.Done():
+					return nil
+				case exit := <-p.nodes.exits:
+					return errors.Join(fmt.Errorf("%s stopped", exit.name), exit.err)
+				}
+			}
 			return e
 		})
 	}
@@ -87,7 +109,9 @@ func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []
 		fmt.Fprintln(os.Stderr, "online promotion", err)
 		return 1
 	}
-	fmt.Println("active", active)
+	if !serve {
+		fmt.Println("active", active)
+	}
 	return 0
 }
 
@@ -188,6 +212,16 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 	root := filepath.Join(p.root, fmt.Sprintf("rf3-%.8x", sha256.Sum256([]byte(pos.String()))))
 	cut := onlineCut{position: pos, mirror: mirror}
 	cut.claim = func(job *dbimage.Job) (result error) {
+		if p.nodes != nil {
+			if err := p.nodes.start(ctx, root, p.shard); err != nil {
+				return err
+			}
+			if p.hook != nil {
+				if e := p.hook("preflight"); e != nil {
+					return e
+				}
+			}
+		}
 		owner := job.ID
 		tail := promotionTail{job: job, mirror: mirror, hook: p.hook}
 		defer func() { result = errors.Join(result, tail.close()) }()
@@ -209,8 +243,16 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 			pos = next
 		}
 
+		claim := func() error {
+			if p.nodes != nil {
+				if e := p.nodes.check(); e != nil {
+					return e
+				}
+			}
+			return p.handoff.TryClaim(ctx, pos, owner)
+		}
 		for {
-			e := p.handoff.TryClaim(ctx, pos, owner)
+			e := claim()
 			if e != snapshot.ErrNotReady {
 				return e
 			}
@@ -229,8 +271,8 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 					}
 					continue
 				}
-				if claim := p.handoff.TryClaim(ctx, pos, owner); claim != snapshot.ErrNotReady {
-					return claim
+				if result := claim(); result != snapshot.ErrNotReady {
+					return result
 				}
 				if ctx.Err() != nil {
 					return ctx.Err()

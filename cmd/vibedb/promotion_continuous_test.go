@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -16,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/snapshot"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson"
 )
 
 func TestPromotionContinuous(t *testing.T) {
@@ -71,7 +71,9 @@ func TestPromotionContinuous(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, listen: ports[0], schemas: []string{schema}, shard: shard, handoff: snapshot.Handoff{Name: "live", Ledger: remote}}
+	nodes := &promotionNodes{}
+	defer nodes.close()
+	p := onlinePromotion{nodes: nodes, root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, listen: ports[0], schemas: []string{schema}, shard: shard, handoff: snapshot.Handoff{Name: "live", Ledger: remote}}
 	stmt, e := writer.Prepare(ctx, "UPDATE dev_local SET kind = ? WHERE id = 'a'")
 	if e != nil {
 		t.Fatal(e)
@@ -113,12 +115,24 @@ func TestPromotionContinuous(t *testing.T) {
 		done <- e
 	}()
 	seeds, advances := 0, 0
+	checked := false
 	p.hook = func(phase string) error {
 		switch phase {
 		case "seed":
 			seeds++
 			if seeds == 1 {
 				close(begin)
+			}
+		case "ready":
+			if !checked {
+				if len(nodes.gates) != 3 {
+					return errors.New("source handoff started before preflight")
+				}
+				if c, err := net.DialTimeout("tcp", p.listen, 100*time.Millisecond); err == nil {
+					c.Close()
+					return errors.New("SQL listener opened before activation")
+				}
+				checked = true
 			}
 		case "advanced":
 			advances++
@@ -136,29 +150,15 @@ func TestPromotionContinuous(t *testing.T) {
 		t.Fatalf("promotion=%v cut=%v writes=%d writer=%v", e, cutErr, r.count, r.err)
 	}
 	activeDelay := time.Since(r.last)
-	if seeds != 3 || advances < 3 {
+	if !checked || seeds != 3 || advances < 3 {
 		t.Fatalf("seed calls=%d member updates=%d", seeds, advances)
 	}
 	j, e := dbimage.ReadJob(active)
 	if e != nil || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, e)
 	}
-	var cluster devClusterManifest
-	raw, e := os.ReadFile(filepath.Join(active, "cluster.vibejson"))
-	if e != nil {
+	if e = nodes.activate(); e != nil {
 		t.Fatal(e)
-	}
-	if e = vibejson.Unmarshal(raw, &cluster); e != nil {
-		t.Fatal(e)
-	}
-	var children []*devChild
-	defer func() { stopDevChildren(children) }()
-	for _, node := range cluster.NodeManifests {
-		child, e := startDevChild(shard, []string{"serve-node", "-manifest", node.ServeManifest}, "vibedb-shard RF3 ready")
-		if e != nil {
-			t.Fatal(e)
-		}
-		children = append(children, child)
 	}
 	uri := "postgresql://local@" + p.listen + "/vibedb?sslmode=disable"
 	sql := func(q string) (string, error) {
@@ -169,6 +169,11 @@ func TestPromotionContinuous(t *testing.T) {
 		out, e := sql(fmt.Sprintf("INSERT INTO dev_local (id,kind) VALUES ('target%d','new')", i))
 		if e == nil {
 			break
+		}
+		select {
+		case exit := <-nodes.exits:
+			t.Fatal(exit.name, exit.err)
+		default:
 		}
 		if i >= 100 || ctx.Err() != nil {
 			t.Fatalf("target write %v %s", e, out)

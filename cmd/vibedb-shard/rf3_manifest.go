@@ -35,7 +35,11 @@ const (
 var errInvalidRF3Manifest = errors.New("vibedb-shard: invalid RF3 manifest")
 
 type rf3Manifest struct {
-	NodeLog *rf3NodeLogManifest
+	promotedStart     bool
+	promotionGate     <-chan struct{}
+	promotionManifest string
+	promotionJobID    string
+	NodeLog           *rf3NodeLogManifest
 	// NodeIncarnation is explicit for grouped physical-node manifests. It is
 	// mandatory for the empty-capacity form and never inferred from a group
 	// roster.

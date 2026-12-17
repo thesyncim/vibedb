@@ -605,8 +605,7 @@ func (w *postgresDurableWriter) attempt(ctx context.Context, authority serviceau
 // retainedIdentityRecoverable reports whether the retained recipe can be
 // re-driven under its own identity. Coordinated and legacy statements are
 // re-planned from SQL on every attempt, so they always can. A prepared direct
-// plan can only be rebound to the same logical group; after a split its
-// identity cannot be recovered on the new route.
+// plan stays on the original group even if a split moved its key to a child.
 func (w *postgresDurableWriter) retainedIdentityRecoverable(ctx context.Context, authority serviceauthz.Authority) bool {
 	if w.record.DirectPlan == nil {
 		return true
@@ -614,6 +613,15 @@ func (w *postgresDurableWriter) retainedIdentityRecoverable(ctx context.Context,
 	service, ok := w.service.(postgresPreparedDirectService)
 	if !ok || w.record.Query == nil {
 		return false
+	}
+	// A fresh plan may now name a split child. Only the original group
+	// can answer whether the previous attempt committed.
+	if w.recipeMayBeAdmitted {
+		if retained, ok := service.(interface {
+			retainsDirectPlan(*gateway.DurableSQLDirectPlan) bool
+		}); ok && retained.retainsDirectPlan(w.record.DirectPlan) {
+			return true
+		}
 	}
 	current, err := service.PrepareDirectBatch(ctx, authority, w.record.Identity, []gateway.Query{*w.record.Query})
 	return err == nil && current != nil &&

@@ -158,9 +158,9 @@ func TestPromotionOnlineExit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	if dir := os.Getenv("VDB_ONLINE_CHILD"); dir != "" {
-		p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: os.Getenv("VDB_ONLINE_URL"), Token: "key"}, schemas: []string{filepath.Join(dir, "schema")}, shard: shard, handoff: snapshot.Handoff{Name: "exit"}}
+		p := onlinePromotion{nodes: &promotionNodes{}, root: filepath.Join(dir, "work"), source: snapshot.Source{URL: os.Getenv("VDB_ONLINE_URL"), Token: "key"}, schemas: []string{filepath.Join(dir, "schema")}, shard: shard, handoff: snapshot.Handoff{Name: "exit"}}
 		p.hook = func(phase string) error {
-			if phase == "fenced" {
+			if phase == "preflight" {
 				if e := os.WriteFile(filepath.Join(dir, "waiting"), nil, 0600); e != nil {
 					return e
 				}
@@ -217,6 +217,8 @@ func TestPromotionOnlineExit(t *testing.T) {
 		t.Fatal(e)
 	}
 	p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, schemas: []string{schema}, shard: shard, handoff: snapshot.Handoff{Name: "exit", Ledger: second}}
+	p.nodes = &promotionNodes{}
+	defer p.nodes.close()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPromotionOnlineExit$")
 	cmd.Env = append(os.Environ(), "VDB_ONLINE_CHILD="+dir, "VDB_ONLINE_URL="+server.URL, "SSL_CERT_FILE="+cert)
 	child := make(chan error, 1)

@@ -39,6 +39,7 @@ func runPromotion(args []string) int {
 	binary := fs.String("shard-binary", "", "vibedb-shard executable")
 	cancel := fs.Bool("cancel", false, "cancel an interrupted promotion before cutover")
 	standby := fs.Bool("standby", false, "wait for ownership and resume a retained job")
+	serve := fs.Bool("serve", false, "preflight and serve RF3 under the online supervisor")
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
 	fs.Func("table-schema", "one table declaration and local indexes per file", func(s string) error { schemas = append(schemas, s); return nil })
@@ -49,9 +50,9 @@ func runPromotion(args []string) int {
 		if *path != "" || *status || *cancel || *from == "" || *handoff == "" || *ledger == "" || len(schemas) == 0 {
 			return 2
 		}
-		return runOnlinePromotion(*root, *from, *ledger, *handoff, *listen, *binary, schemas, *standby)
+		return runOnlinePromotion(*root, *from, *ledger, *handoff, *listen, *binary, schemas, *standby, *serve)
 	}
-	if *status && *cancel || *standby && (*status || *cancel) || (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0) {
+	if *serve || *status && *cancel || *standby && (*status || *cancel) || (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0) {
 		return 2
 	}
 	abs, err := filepath.Abs(*root)

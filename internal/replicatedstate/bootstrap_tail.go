@@ -2,7 +2,10 @@ package replicatedstate
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -11,11 +14,11 @@ import (
 // AdvanceBootstrap is restricted to the private, never-served single-table
 // bootstrap. The user pages and the system envelope share one exact-root
 // publication. Reapplying a prefix after a crash is idempotent.
-func (m *Machine) AdvanceBootstrap(rows []storeio.RecoveryBatchEntry) (uint64, [32]byte, error) {
+func (m *Machine) AdvanceBootstrap(rows []storeio.RecoveryBatchEntry, scratch *BootstrapScratch) (uint64, [32]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var zero [32]byte
-	if len(m.relations) != 1 || m.state.Applied != 1 || m.state.LastKind != RecordStaticSnapshot || m.checkpointGroup == nil || !m.checkpointGroup.IsWALBacked() || len(rows) == 0 {
+	if scratch == nil || len(m.relations) != 1 || m.state.Applied != 1 || m.state.LastKind != RecordStaticSnapshot || m.checkpointGroup == nil || !m.checkpointGroup.IsWALBacked() || len(rows) == 0 {
 		return 0, zero, ErrStateCorrupt
 	}
 	r := &m.relations[0]
@@ -53,7 +56,7 @@ func (m *Machine) AdvanceBootstrap(rows []storeio.RecoveryBatchEntry) (uint64, [
 		if n <= 0 {
 			return 0, zero, ErrSchemaProfile
 		}
-		count, digest, err = m.advanceBootstrapBatch(rows[:n])
+		count, digest, err = m.advanceBootstrapBatch(rows[:n], scratch)
 		if err != nil {
 			return 0, zero, err
 		}
@@ -62,52 +65,18 @@ func (m *Machine) AdvanceBootstrap(rows []storeio.RecoveryBatchEntry) (uint64, [
 	return count, digest, nil
 }
 
-func (m *Machine) advanceBootstrapBatch(rows []storeio.RecoveryBatchEntry) (uint64, [32]byte, error) {
+func (m *Machine) advanceBootstrapBatch(rows []storeio.RecoveryBatchEntry, scratch *BootstrapScratch) (uint64, [32]byte, error) {
 	var zero [32]byte
 	r := &m.relations[0]
-	// Preserve the existing canonical genesis hash exactly. Only changed
-	// keys enter the write batch. The sorted scan retains no table image.
-	h, err := newCanonicalImageHasher(r.name, r.target.Validation, r.target.ValidationDigest, r.target.Validator)
-	if err != nil {
-		return 0, zero, err
-	}
 	snap, err := r.target.Table.Snapshot()
 	if err != nil {
 		return 0, zero, err
 	}
-	at := 0
-	emit := func() error {
-		row := rows[at]
-		at++
-		if row.Kind == storeio.RecoveryRecordKindDelete {
-			return nil
-		}
-		return h.add(row.Key, row.Value)
-	}
-	err = snap.RangeRaw(func(k, v []byte) error {
-		for at < len(rows) {
-			switch bytes.Compare(rows[at].Key, k) {
-			case -1:
-				if e := emit(); e != nil {
-					return e
-				}
-			case 0:
-				return emit()
-			default:
-				return h.add(k, v)
-			}
-		}
-		return h.add(k, v)
-	})
+	sum, count, err := scratch.delta(snap, m.bootstrapSum, r.target.Validator, rows)
 	if err = errors.Join(err, snap.Close()); err != nil {
 		return 0, zero, err
 	}
-	for at < len(rows) {
-		if err = emit(); err != nil {
-			return 0, zero, err
-		}
-	}
-	digest := h.sum()
+	digest := bootstrapImageDigest(sum, count)
 	next := m.state
 	next.DataChainDigest, err = dataChainSeedDigest(next.ApplyContractDigest, digest)
 	if err != nil {
@@ -151,10 +120,72 @@ func (m *Machine) advanceBootstrapBatch(rows []storeio.RecoveryBatchEntry) (uint
 	if err = m.checkpointGroup.Checkpoint(); err != nil {
 		return 0, zero, err
 	}
+	if r.target.Table.Len() != count {
+		return 0, zero, ErrStateCorrupt
+	}
+	m.bootstrapSum = sum
 	m.state = next
 	m.publication.DataChainDigest = next.DataChainDigest
 	m.openedImageDigest = digest
 	r.openedImage = digest
 	r.openedGen = r.target.Table.Generation()
 	return r.target.Table.Len(), digest, nil
+}
+
+// Give promoted seeds a distinct domain and bind the cardinality. A reopen
+// reconstructs this independently from all rows during the standard audit.
+func bootstrapImageDigest(sum [32]byte, count uint64) [32]byte {
+	const domain = "vibedb/bootstrap/rows/v1\x00"
+	var block [len(domain) + 8 + 32]byte
+	copy(block[:], domain)
+	binary.LittleEndian.PutUint64(block[len(domain):], count)
+	copy(block[len(domain)+8:], sum[:])
+	return sha256.Sum256(block[:])
+}
+
+func subtractBootstrapRow(sum *[32]byte, row [32]byte) {
+	var borrow uint64
+	for i := 0; i < 32; i += 8 {
+		v, b := bits.Sub64(binary.LittleEndian.Uint64(sum[i:]), binary.LittleEndian.Uint64(row[i:]), borrow)
+		binary.LittleEndian.PutUint64(sum[i:], v)
+		borrow = b
+	}
+}
+
+// BootstrapScratch is owned by a private member, never by ordinary sessions.
+type BootstrapScratch struct {
+	row incrementalRowHasher
+	old []byte
+}
+
+// Rows have unique keys within a batch. Removing the old contribution before
+// adding the new one makes replay of an interrupted checkpoint idempotent.
+func (scratch *BootstrapScratch) delta(snap *durable.Snapshot, sum [32]byte, validator MutationValidator, rows []storeio.RecoveryBatchEntry) ([32]byte, uint64, error) {
+	count := snap.Len()
+	if count == 0 {
+		sum = [32]byte{}
+	}
+
+	for _, row := range rows {
+		old, found, e := snap.AppendRaw(scratch.old[:0], row.Key)
+		if e != nil {
+			return sum, 0, e
+		}
+		scratch.old = old
+		if found {
+			subtractBootstrapRow(&sum, scratch.row.digest(row.Key, old))
+			count--
+		}
+		if row.Kind == storeio.RecoveryRecordKindPut {
+			if e := validateImageRow(validator, row.Key, row.Value); e != nil {
+				return sum, 0, e
+			}
+			addCertifiedIncrementalDigest(&sum, scratch.row.digest(row.Key, row.Value))
+			count++
+		}
+	}
+	if count == 0 {
+		sum = sha256.Sum256(certifiedIncrementalEmptyDomain)
+	}
+	return sum, count, nil
 }

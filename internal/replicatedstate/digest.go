@@ -101,6 +101,7 @@ type mutationValueDescriptor struct {
 }
 
 type canonicalImageHasher struct {
+	frame     [9]byte
 	h         hash.Hash
 	validator MutationValidator
 }
@@ -167,23 +168,16 @@ func (h *canonicalImageHasher) add(key, value []byte) error {
 	if h == nil || h.h == nil || h.validator == nil {
 		return ErrInvalidTable
 	}
-	if err := vibejson.Validate(value); err != nil {
-		return fmt.Errorf("%w: malformed JSON in logical image", ErrSchemaProfile)
+	if err := validateImageRow(h.validator, key, value); err != nil {
+		return err
 	}
-	switch result := h.validator.ValidatePut(key, value); result {
-	case MutationValidationAccept:
-	case MutationValidationInvalid, MutationValidationNotNull, MutationValidationType:
-		return fmt.Errorf("%w: logical image contains an invalid row", ErrSchemaProfile)
-	case MutationValidationTargetBound:
-		return fmt.Errorf("%w: logical image row exceeds the validator target", ErrSchemaProfile)
-	case MutationValidationWrongShard:
-		return fmt.Errorf("%w: logical image row belongs to another shard", ErrSchemaProfile)
-	default:
-		return fmt.Errorf("%w: mutation validator returned %d", ErrInvalidTable, result)
-	}
-	_, _ = h.h.Write([]byte{1})
-	writeHashFrame(h.h, key)
-	writeHashFrame(h.h, value)
+	h.frame[0] = 1
+	binary.LittleEndian.PutUint64(h.frame[1:], uint64(len(key)))
+	_, _ = h.h.Write(h.frame[:])
+	_, _ = h.h.Write(key)
+	binary.LittleEndian.PutUint64(h.frame[1:], uint64(len(value)))
+	_, _ = h.h.Write(h.frame[1:])
+	_, _ = h.h.Write(value)
 	return nil
 }
 
@@ -471,4 +465,22 @@ func bundleApplyContractDigest(
 	var result [sha256.Size]byte
 	_ = h.Sum(result[:0])
 	return result, nil
+}
+
+func validateImageRow(validator MutationValidator, key, value []byte) error {
+	if err := vibejson.Validate(value); err != nil {
+		return fmt.Errorf("%w: malformed JSON in logical image", ErrSchemaProfile)
+	}
+	switch result := validator.ValidatePut(key, value); result {
+	case MutationValidationAccept:
+	case MutationValidationInvalid, MutationValidationNotNull, MutationValidationType:
+		return fmt.Errorf("%w: logical image contains an invalid row", ErrSchemaProfile)
+	case MutationValidationTargetBound:
+		return fmt.Errorf("%w: logical image row exceeds the validator target", ErrSchemaProfile)
+	case MutationValidationWrongShard:
+		return fmt.Errorf("%w: logical image row belongs to another shard", ErrSchemaProfile)
+	default:
+		return fmt.Errorf("%w: mutation validator returned %d", ErrInvalidTable, result)
+	}
+	return nil
 }

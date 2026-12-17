@@ -74,9 +74,32 @@ func TestCatalogRequestLedgerTopologyAcceptsCertifiedRangeSplitWhileGenericPubli
 	// This installs the result of the catalog authority's certified cut. The
 	// topology holder is not itself responsible for validating split evidence;
 	// it accepts only the immutable Snapshot exposed by CatalogHolder.Current.
-	installCatalogRefreshTestSnapshot(t, catalog, certified)
-	if err := holder.RefreshFromCatalog(); err != nil {
+	scanner := &recoveryListScanner{list: func(requestledger.Digest) []requestledger.OpenRequest { return nil }}
+	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{Topology: holder, Scanner: scanner, Requests: &staticRecoveryRequests{}})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err = recovery.Pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	prior := recovery.ranges[split.Ranges[0].Identity]
+	old := holder.current.Load()
+	prior.cursor.IssuerSequence = 9
+	installCatalogRefreshTestSnapshot(t, catalog, certified)
+	if err = recovery.Pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(scanner.afters) != 3 || scanner.afters[1] != (requestledger.RequestKey{}) || scanner.afters[2] != (requestledger.RequestKey{}) {
+		t.Fatal("split reused parent cursor", scanner.afters)
+	}
+	if got := holder.Current(); got == nil || got.Generation != 6 || len(got.Ranges) != 2 {
+		t.Fatal("recovery missed split without client traffic")
+	}
+	if err := recovery.passRange(t.Context(), DurableRequestRecoveryBackground, old, &old.Ranges[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := recovery.ranges[split.Ranges[0].Identity]; got.end != middle {
+		t.Fatal("old pass restored pre-split bounds")
 	}
 	left, leftGeneration, leftOK := holder.Lookup(requestledger.LedgerHome{0x20})
 	right, rightGeneration, rightOK := holder.Lookup(requestledger.LedgerHome{0xc0})

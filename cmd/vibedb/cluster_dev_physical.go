@@ -163,9 +163,10 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 		}
 	}
 	identities := append(append(append([]rafttransport.NodeID{}, storageNodes...), gatewayNodes...), clientNode)
-	credentials, roots, err := writeDevCredentialsWithCA(options.root,
+	options.issued = make(map[string]devIssuedIdentity, len(identities))
+	credentials, roots, err := issueDevCredentials(options.root,
 		rafttransport.TrustDomain{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation}, identities,
-		options.tlsCACertificate, options.tlsCAKey)
+		options.tlsCACertificate, options.tlsCAKey, options.issued)
 	if err != nil {
 		return devClusterManifest{}, err
 	}
@@ -177,10 +178,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	canonicalSourceSeeds := make([]nodecontrol.BootstrapGatewaySeed, len(catalogPlacement))
 	for seedIndex, nodeIndex := range catalogPlacement {
 		node := storageNodes[nodeIndex]
-		pin, pinErr := devCertificateSPKIPin(credentials[nodeIndex][0])
-		if pinErr != nil {
-			return devClusterManifest{}, pinErr
-		}
+		pin := options.issued[credentials[nodeIndex][0]].pin
 		canonicalSourceSeeds[seedIndex] = nodecontrol.BootstrapGatewaySeed{
 			NodeID: node, Incarnation: 1,
 			ControlAddress: ports[1+nodeIndex*6+3], SPKIPinDigest: pin,
@@ -188,10 +186,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	}
 	gatewaySeeds := make([]nodecontrol.BootstrapGatewaySeed, physical)
 	for index, node := range gatewayNodes {
-		pin, pinErr := devCertificateSPKIPin(credentials[physical+index][0])
-		if pinErr != nil {
-			return devClusterManifest{}, pinErr
-		}
+		pin := options.issued[credentials[physical+index][0]].pin
 		gatewaySeeds[index] = nodecontrol.BootstrapGatewaySeed{
 			NodeID: node, Incarnation: 1,
 			ControlAddress: ports[1+index*6+4], SPKIPinDigest: pin,
@@ -545,7 +540,10 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 	if err := validateDevPhysicalCatalog(manifest); err != nil {
 		return err
 	}
-	if err := writeDevInitialNodeDirectory(manifest); err != nil {
+	if options.tlsCACertificate != "" {
+		options.issued = nil
+	}
+	if err := writeDevInitialNodeDirectory(manifest, options.issued); err != nil {
 		return err
 	}
 	return writeDevPhysicalCatalogGenesisPlans(manifest)
