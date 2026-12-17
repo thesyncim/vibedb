@@ -1,4 +1,5 @@
 // SQLite counterpart to BenchmarkNativeSQLRows, 65536 integer-key rows.
+#include <errno.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,7 +84,15 @@ static void run(int file, int indexed) {
            (now_ns() - start) / n, (double)delta / rows, st.st_size / 1024.);
     check(sqlite3_finalize(p));
     check(sqlite3_close(db));
-    if (file && (unlink(path) || rmdir(dir))) abort();
+    if (file) {
+        // Some SQLite builds retain WAL and SHM files after the last close.
+        const char *suffix[] = {"-wal", "-shm", ""};
+        for (int i = 0; i < 3; i++) {
+            snprintf(path, sizeof(path), "%s/scores.db%s", dir, suffix[i]);
+            if (unlink(path) && errno != ENOENT) abort();
+        }
+        if (rmdir(dir)) abort();
+    }
 }
 
 int main(void) {
