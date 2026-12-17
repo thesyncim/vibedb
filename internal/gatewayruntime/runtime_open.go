@@ -277,17 +277,9 @@ func (runtime *Runtime) open() error {
 			}
 		}
 		if len(additions) > 0 {
-			if _, e := gateway.BuildReplicatedTableAdditionBatch(runtime.holder.Current(), additions); e != nil {
-				return fmt.Errorf("validate promoted tables: %w", e)
-			}
-		}
-		if err := runtime.awaitPromotion(); err != nil {
-			return err
-		}
-		if len(additions) > 0 {
 			registerCtx, cancel := context.WithTimeout(runtime.ctx, time.Minute)
 			err = registerGatewayTableWithDelay(registerCtx, func(ctx context.Context) error {
-				return runtime.authority.RegisterProvisionedTableBatch(ctx, 0, additions)
+				return runtime.authority.RegisterPromotionTableBatch(ctx, 0, additions)
 			}, 5*time.Millisecond, runtime.config.Logf)
 			cancel()
 			if err != nil {
@@ -354,7 +346,7 @@ func (runtime *Runtime) open() error {
 	if err = runtime.openDDL(); err != nil {
 		return err
 	}
-	if !promotingTables && config.Prepared != nil {
+	if config.Prepared != nil {
 		if err := runtime.awaitPromotion(); err != nil {
 			return err
 		}
@@ -399,6 +391,14 @@ func (runtime *Runtime) awaitPromotion() error {
 	// unwind the journal owner and control listener without serving.
 	if err := runtime.ctx.Err(); err != nil {
 		return err
+	}
+	if runtime.config.PGListenAddress != "" {
+		if err := runtime.preparePostgreSQL(); err != nil {
+			return err
+		}
+	}
+	if runtime.config.PromotionAdvance != nil {
+		return runtime.runPrivateTail()
 	}
 	close(runtime.config.Prepared)
 	select {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,14 @@ func TestRF3PromotionRequiresMatchingActiveJob(t *testing.T) {
 	}
 	job := dbimage.Job{Root: root, ID: strings.Repeat("a", 64), Phase: "active", Online: "base", Schemas: []string{"orders"}, Completed: 3}
 	manifest := rf3Manifest{promotionManifest: filepath.Join(root, "node-1", "serve-rf3.vibejson"), promotionJobID: job.ID, promotionBase: job.Online}
+	if err := os.Mkdir(filepath.Dir(manifest.promotionManifest), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("preflight manifest")
+	manifest.Digest = sha256.Sum256(raw)
+	if err := os.WriteFile(manifest.promotionManifest, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
 	check := func(j dbimage.Job, want bool) {
 		t.Helper()
 		raw, err := j.Encode()
@@ -45,4 +54,8 @@ func TestRF3PromotionRequiresMatchingActiveJob(t *testing.T) {
 	changed = job
 	changed.Pending = "tail"
 	check(changed, false)
+	if err := os.WriteFile(manifest.promotionManifest, []byte("replaced manifest"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(job, false)
 }

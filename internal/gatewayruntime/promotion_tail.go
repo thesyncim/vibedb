@@ -1,0 +1,175 @@
+package gatewayruntime
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"path/filepath"
+
+	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/promotionbatch"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/snapshot"
+)
+
+// runPrivateTail runs before opening any public listener. Only the supervisor
+// can request a cut, and only the retained journal defines what to write.
+func (r *Runtime) runPrivateTail() error {
+	cfg := r.config
+	ctx, err := serviceauthz.WithAuthority(r.ctx, cfg.InternalAuthority)
+	if err != nil {
+		return err
+	}
+	var changes snapshot.JournalChanges
+	defer changes.Close()
+	ack := cfg.PromotionAck
+	if ack == nil {
+		return errors.New("missing promotion pipe")
+	}
+	defer ack.Close()
+	var seq uint64
+	// A replacement may replay part of a cut. Absolute puts/deletes converge
+	// even across a lost ACK. Use a fresh lane to avoid reusing earlier sequences.
+	var lane requestledger.IssuerLane
+	rand.Read(lane[:])
+	tenant := []byte(cfg.PromotionJob)
+	digest := sha256.Sum256(tenant)
+	key := requestledger.RequestKey{Scope: requestledger.ScopeAuthenticated, TenantDigest: digest, Principal: requestledger.PrincipalID(digest[:16]), IssuerEpoch: 1, IssuerLane: lane}
+	var window promotionbatch.Window
+	var targets []gateway.ReplicatedTransactionTarget
+	index := make(map[string]uint32)
+	job, err := dbimage.ReadJob(cfg.PromotionRoot)
+	if err != nil || !job.RaftTail || job.ID != cfg.PromotionJob || job.Phase != "prepared" || len(job.Images) == 0 {
+		return errors.Join(err, errors.New("invalid promotion job"))
+	}
+	snap := r.holder.Current()
+	for _, profile := range snap.ReplicatedTableProfiles() {
+		image, yes := job.Images[profile.Table]
+		if !yes {
+			continue
+		}
+		placement, ok := snap.Placement(profile.Table)
+		if !ok {
+			return errors.New("missing promotion placement")
+		}
+		spec, ok := snap.Spec(placement.Distribution)
+		if !ok {
+			return errors.New("missing promotion distribution")
+		}
+		manifest, ok := snap.Manifest(placement.Distribution)
+		if !ok || manifest.ShardCount() != 1 {
+			return errors.New("invalid promotion shard count")
+		}
+		shard, ok := manifest.ShardMetadataAt(0)
+		if !ok {
+			return errors.New("missing promotion shard")
+		}
+		route, ok := snap.ResolveReplicatedRoute(placement.Distribution, shard.ID, nil)
+		if !ok {
+			return errors.New("missing promotion route")
+		}
+		file := filepath.Base(image.Path) + ".rjournal"
+		if _, exists := index[file]; exists {
+			return errors.New("duplicate promotion route")
+		}
+		index[file] = uint32(len(targets))
+		bits := spec.EffectiveBucketBits()
+		targets = append(targets, gateway.ReplicatedTransactionTarget{
+			Route: route, BucketBits: bits,
+			IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 1 << bits}},
+			Batches:      []replication.RelationMutationBatch{{Relation: profile.Relation}},
+		})
+	}
+	if len(targets) != len(job.Images) {
+		return errors.New("incomplete promotion routes")
+	}
+	var mutations []replication.Mutation
+	apply := func(id uint32, rows []storeio.RecoveryBatchEntry) error {
+		target := targets[id]
+		for len(rows) > 0 {
+			n := min(len(rows), replicatedstate.MaxDistinctMutations)
+			size := 0
+			mutations = mutations[:0]
+			for i, row := range rows[:n] {
+				size += len(row.Key) + len(row.Value)
+				if i > 0 && size > 64<<10 {
+					n = i
+					break
+				}
+				m := replication.Mutation{Key: row.Key, Value: row.Value, Kind: replication.MutationPut}
+				if row.Kind == storeio.RecoveryRecordKindDelete {
+					m.Kind = replication.MutationDelete
+				} else if row.Kind != storeio.RecoveryRecordKindPut {
+					return storeio.ErrJournalGap
+				}
+				mutations = append(mutations, m)
+			}
+			target.Batches[0].Mutations = mutations
+			sum, err := replication.TransactionMutationDigest(target.Batches)
+			if err != nil {
+				return err
+			}
+			seq++
+			key.IssuerSequence = seq
+			copy(key.Request[:], lane[:])
+			binary.LittleEndian.PutUint64(key.Request[8:], seq)
+			result, err := r.replicated.DirectMutate(ctx, gateway.ReplicatedDirectMutation{Key: key, Tenant: tenant, RequestDigest: replication.Digest(sum), Target: target})
+			clear(mutations)
+			if err != nil || !result.Committed || result.ResultCode != replicatedstate.ResultApplied {
+				return errors.Join(fmt.Errorf("promotion group %v result %d", target.Route.Group.GroupID, result.ResultCode), err)
+			}
+			rows = rows[n:]
+		}
+		return nil
+	}
+	visit := func(name string, rows []storeio.RecoveryBatchEntry) error {
+		id, ok := index[name]
+		if !ok {
+			return fmt.Errorf("unknown promotion table %s", name)
+		}
+		return window.Add(id, rows, apply)
+	}
+	close(cfg.Prepared)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-cfg.Activation:
+			return ctx.Err()
+		case <-cfg.PromotionAdvance:
+			job, err := dbimage.ReadJob(cfg.PromotionRoot)
+			if err != nil || !job.RaftTail || job.ID != cfg.PromotionJob || job.Phase != "prepared" || job.Pending == "" {
+				return errors.Join(err, errors.New("invalid promotion cut"))
+			}
+			base := job.CaughtUp
+			if base == "" {
+				base = job.Online
+			}
+			from, err := snapshot.ParsePosition(base)
+			if err != nil {
+				return err
+			}
+			to, err := snapshot.ParsePosition(job.Pending)
+			if err != nil {
+				return err
+			}
+			if err = changes.Visit(filepath.Join(filepath.Dir(job.Root), "mirror"), from, to, visit); err != nil {
+				return err
+			}
+			if err = window.Flush(apply); err != nil {
+				return err
+			}
+			if _, err = ack.Write([]byte{2}); err != nil {
+				return err
+			}
+		}
+	}
+}

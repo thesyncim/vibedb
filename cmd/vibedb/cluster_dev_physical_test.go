@@ -787,3 +787,21 @@ func TestDevPhysicalPlanChecksRetainedBytesAndExactGroup(t *testing.T) {
 		t.Fatalf("duplicate group: %v", err)
 	}
 }
+
+func TestDevPhysicalFreshPreparationChecksBytes(t *testing.T) {
+	plan := devPrepareManifest{Root: "private", MemberID: 2, Table: "orders"}
+	raw, err := vibejson.Marshal(&plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := devClusterMember{fresh: &devFreshProof{prepare: &devFreshPreparation{manifest: plan, digest: sha256.Sum256(raw)}}}
+	for _, member := range []devClusterMember{m, {}} {
+		got, err := member.verifiedPreparation(raw)
+		if err != nil || got.MemberID != 2 || got.Table != "orders" || got.Root != "private" {
+			t.Fatalf("invalid preparation %+v: %v", got, err)
+		}
+	}
+	if _, err := m.verifiedPreparation(append(raw, ' ')); !errors.Is(err, errDevCluster) {
+		t.Fatalf("accepted modified manifest: %v", err)
+	}
+}

@@ -36,23 +36,40 @@ In the fused write-program lane:
 
 ## Fused commit protocol
 
-Adjacent steps fuse into single Raft proposals (`2 × targets + 2` sealed waves
-on commit; `3 × targets + 2` on abort):
+For membership-stable SQL programs whose largest individual target and
+command fit in 256 KiB together, the ledger admits two participants per
+wave. Both exact commands fit in one 512 KiB payload page. The gateway
+submits the two Raft proposals concurrently, waits for both and folds
+the votes in plan order. If either call fails, recovery can replay the
+pending pair. An odd last target runs alone. Larger programs and older
+single-step plans retain their original ordering.
+
+For example, with three groups and one manifest command, commit takes
+six ledger waves. The coordinator prepares in the first wave, both other
+groups prepare in the second, and the decision occupies the third.
+Two waves release all three groups. The sixth retires the coordinator.
 
 ```mermaid
 sequenceDiagram
     participant R as Frontend (ledger runner)
     participant C as Coordinator group
-    participant T as Target groups (sequential)
+    participant A as Target A
+    participant B as Target B
     R->>C: BeginPrepareManifestCoordinator
-    loop each other target
-        R->>T: StagePrepareTarget (mutations + intents)
-        T-->>R: prepared / rejected
+    par Prepare A
+        R->>A: StagePrepareTarget
+        A-->>R: vote
+    and Prepare B
+        R->>B: StagePrepareTarget
+        B-->>R: vote
     end
-    R->>C: CommitCoordinator or AbortCoordinator
-    loop each target
-        R->>T: ApplyReleaseTarget or AbortReleaseTarget
+    R->>C: CommitCoordinator
+    par Release C
+        R->>C: ApplyReleaseTarget
+    and Release A
+        R->>A: ApplyReleaseTarget
     end
+    R->>B: ApplyReleaseTarget
     R->>C: RetireCoordinator
     R->>R: publish terminal result in ledger
 ```
@@ -150,8 +167,8 @@ lane).
   committed on its own ([PostgreSQL wire](../api/pgwire.md)). One block
   commits at most 256 written rows per table per shard group
   (`replicatedstate.MaxDistinctMutations`).
-- Targets prepare sequentially in the fused write-program lane (latency scales
-  linearly with participant count).
+- Fused prepare and commit waves cover at most two targets. Normal aborts
+  still fence and release each target in order.
 - Group-granular SQL read refusal while any intent is active on a group.
 - Abandoned-request recovery covers ledger-bound requests only. A wave a
   split or replica move overtook is sent again under the group's new fences

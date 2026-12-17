@@ -400,13 +400,28 @@ func runServeNode(args []string) int {
 		gate := make(chan struct{})
 		manifest.promotedStart = true
 		manifest.promotionGate = gate
+		advance := make(chan struct{})
+		manifest.promotionAdvance = advance
 		manifest.promotionJobID = promotionJobID
 		manifest.promotionManifest = *manifestPath
 		go func() {
 			defer stop()
 			var b [1]byte
-			if n, e := os.Stdin.Read(b[:]); e != nil || n != 1 || b[0] != 1 {
-				return
+			for {
+				if n, e := os.Stdin.Read(b[:]); e != nil || n != 1 {
+					return
+				}
+				if b[0] == 1 {
+					break
+				}
+				if b[0] != 2 {
+					return
+				}
+				select {
+				case advance <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
 			}
 			close(gate)
 			_, _ = os.Stdin.Read(b[:])

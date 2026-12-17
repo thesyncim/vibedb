@@ -1,4 +1,4 @@
-package main
+package promotionbatch
 
 import (
 	"bytes"
@@ -8,12 +8,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// A cut stays private until all three voters agree. Absolute puts and
+// A cut stays private until the supervisor activates it. Absolute puts and
 // deletes can therefore be grouped by table and reduced to the last write
 // per key. A window is independent of journal length and table count.
 const (
-	tailWindowBytes = 64 << 10
-	tailWindowRows  = 512
+	WindowBytes = 64 << 10
+	WindowRows  = 512
 )
 
 type tailWrite struct {
@@ -22,7 +22,7 @@ type tailWrite struct {
 	kind              uint16
 }
 
-type tailWindow struct {
+type Window struct {
 	data   []byte
 	writes []tailWrite
 	rows   []storeio.RecoveryBatchEntry
@@ -30,22 +30,22 @@ type tailWindow struct {
 
 type tailFlush func(uint32, []storeio.RecoveryBatchEntry) error
 
-func (w *tailWindow) add(table uint32, rows []storeio.RecoveryBatchEntry, flush tailFlush) error {
+func (w *Window) Add(table uint32, rows []storeio.RecoveryBatchEntry, flush tailFlush) error {
 	total := 0
 	for _, r := range rows {
-		if len(r.Key) > tailWindowBytes-total || len(r.Value) > tailWindowBytes-total-len(r.Key) {
-			total = tailWindowBytes + 1
+		if len(r.Key) > WindowBytes-total || len(r.Value) > WindowBytes-total-len(r.Key) {
+			total = WindowBytes + 1
 			break
 		}
 		total += len(r.Key) + len(r.Value)
 	}
-	if total > tailWindowBytes-len(w.data) || len(rows) > tailWindowRows-len(w.writes) {
-		if err := w.flush(flush); err != nil {
+	if total > WindowBytes-len(w.data) || len(rows) > WindowRows-len(w.writes) {
+		if err := w.Flush(flush); err != nil {
 			return err
 		}
 	}
 	// JournalChanges already orders and deduplicates each individual batch.
-	if total >= tailWindowBytes || len(rows) >= tailWindowRows {
+	if total >= WindowBytes || len(rows) >= WindowRows {
 		return flush(table, rows)
 	}
 	for _, r := range rows {
@@ -58,7 +58,7 @@ func (w *tailWindow) add(table uint32, rows []storeio.RecoveryBatchEntry, flush 
 	return nil
 }
 
-func (w *tailWindow) flush(visit tailFlush) error {
+func (w *Window) Flush(visit tailFlush) error {
 	if len(w.writes) == 0 {
 		return nil
 	}

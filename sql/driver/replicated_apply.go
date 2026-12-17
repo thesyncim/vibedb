@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"math"
 	"os"
 	"path/filepath"
@@ -2835,67 +2834,51 @@ func replicatedApplyProfileDigest(
 	identity ReplicatedShardStoreIdentity,
 	placement ReplicatedPlacementProfile,
 ) [32]byte {
-	h := sha256.New()
-	_, _ = h.Write(replicatedApplyProfileDomain)
-	var keyProfile [2]byte
-	binary.LittleEndian.PutUint16(keyProfile[:], replicatedApplyKeyProfile)
-	_, _ = h.Write(keyProfile[:])
-	writeReplicatedApplyHashFrame(h, []byte(identity.UserTable))
-	writeReplicatedApplyHashStringSlice(h, identity.UserPrimaryKeys)
-	var limits [32]byte
-	binary.LittleEndian.PutUint64(limits[0:8], uint64(identity.UserLimits.MaxKeyBytes))
-	binary.LittleEndian.PutUint64(limits[8:16], uint64(identity.UserLimits.MaxDocumentBytes))
-	binary.LittleEndian.PutUint64(limits[16:24], uint64(identity.UserLimits.MaxBatchDocuments))
-	binary.LittleEndian.PutUint64(limits[24:32], uint64(identity.UserLimits.MaxBatchBytes))
-	_, _ = h.Write(limits[:])
-	writeReplicatedApplyHashFrame(h, []byte(identity.Binding.Distribution))
-	writeReplicatedApplyHashFrame(h, []byte(identity.Binding.Shard))
+	// The profile consists only of names, key paths and fixed-width fields.
+	// Encode the usual case on the stack, growing only for long key lists.
+	var scratch [512]byte
+	buf := append(scratch[:0], replicatedApplyProfileDomain...)
+	buf = binary.LittleEndian.AppendUint16(buf, replicatedApplyKeyProfile)
+	buf = appendApplyProfileString(buf, identity.UserTable)
+	buf = appendApplyProfileStrings(buf, identity.UserPrimaryKeys)
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(identity.UserLimits.MaxKeyBytes))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(identity.UserLimits.MaxDocumentBytes))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(identity.UserLimits.MaxBatchDocuments))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(identity.UserLimits.MaxBatchBytes))
+	buf = appendApplyProfileString(buf, identity.Binding.Distribution)
+	buf = appendApplyProfileString(buf, identity.Binding.Shard)
 	// Routing and ownership are authenticated by the current command/state
 	// fence. They do not change row validation and must not change the schema
 	// contract when a replacement replica is prepared after an ownership move.
-	var allocation [8]byte
-	binary.LittleEndian.PutUint64(allocation[:], identity.Binding.AllocationGeneration)
-	_, _ = h.Write(allocation[:])
-	var placementVersions [10]byte
-	binary.LittleEndian.PutUint16(placementVersions[0:2], placement.Format)
-	binary.LittleEndian.PutUint32(placementVersions[2:6], uint32(placement.TupleVersion))
-	binary.LittleEndian.PutUint32(placementVersions[6:10], uint32(placement.MapperVersion))
-	_, _ = h.Write(placementVersions[:])
-	writeReplicatedApplyHashStringSlice(h, placement.ShardKeys)
-	_, _ = h.Write(placement.Range.Start[:])
-	_, _ = h.Write(placement.Range.End.Point[:])
+	buf = binary.LittleEndian.AppendUint64(buf, identity.Binding.AllocationGeneration)
+	buf = binary.LittleEndian.AppendUint16(buf, placement.Format)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(placement.TupleVersion))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(placement.MapperVersion))
+	buf = appendApplyProfileStrings(buf, placement.ShardKeys)
+	buf = append(buf, placement.Range.Start[:]...)
+	buf = append(buf, placement.Range.End.Point[:]...)
 	if placement.Range.End.Max {
-		_, _ = h.Write([]byte{1})
+		buf = append(buf, 1)
 	} else {
-		_, _ = h.Write([]byte{0})
+		buf = append(buf, 0)
 	}
-	var relationHeader [10]byte
-	binary.LittleEndian.PutUint16(relationHeader[0:2], identity.RelationCount)
-	binary.LittleEndian.PutUint64(
-		relationHeader[2:10], identity.RelationSchemaGeneration,
-	)
-	_, _ = h.Write(relationHeader[:])
+	buf = binary.LittleEndian.AppendUint16(buf, identity.RelationCount)
+	buf = binary.LittleEndian.AppendUint64(buf, identity.RelationSchemaGeneration)
 	logicalManifest := replicatedRelationApplyManifestDigest(identity)
-	_, _ = h.Write(logicalManifest[:])
-	var digest [32]byte
-	_ = h.Sum(digest[:0])
-	return digest
+	return sha256.Sum256(append(buf, logicalManifest[:]...))
 }
 
-func writeReplicatedApplyHashFrame(h hash.Hash, value []byte) {
-	var length [8]byte
-	binary.LittleEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = h.Write(length[:])
-	_, _ = h.Write(value)
+func appendApplyProfileString(buf []byte, value string) []byte {
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(value)))
+	return append(buf, value...)
 }
 
-func writeReplicatedApplyHashStringSlice(h hash.Hash, values []string) {
-	var count [8]byte
-	binary.LittleEndian.PutUint64(count[:], uint64(len(values)))
-	_, _ = h.Write(count[:])
+func appendApplyProfileStrings(buf []byte, values []string) []byte {
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(values)))
 	for _, value := range values {
-		writeReplicatedApplyHashFrame(h, []byte(value))
+		buf = appendApplyProfileString(buf, value)
 	}
+	return buf
 }
 
 func newReplicatedApplyMeta(

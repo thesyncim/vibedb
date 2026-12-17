@@ -234,10 +234,6 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 	for index, identity := range options.identities {
 		liveSources.live[identity.Group] = rf3RetainedSource{runtime: rf3AdoptedRuntime{identity: identity, apply: options.prepared[index].apply}, registry: observation.registries[index]}
 	}
-	var adoptionCheckpoint splitcontroller.ChildAdoptionCheckpoint
-	if options.inventory != nil {
-		adoptionCheckpoint = options.inventory
-	}
 	childFactory := func(
 		ctx context.Context, catalog *gateway.Snapshot, plan *splitcontroller.Plan,
 		admission splitcontroller.PlanAdmission, child uint8, replica splitcontroller.ChildReplicaTarget,
@@ -306,6 +302,15 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 			nodeCheckpointOptions = raftmember.NodeCheckpointOptions{
 				IntervalTicks: rf3WALGenerationIntervalTicks,
 				OnError:       func(err error) { fmt.Fprintf(os.Stderr, "RF3 node checkpoint deferred: %v\n", err) },
+			}
+		}
+		var adoptionCheckpoint splitcontroller.ChildAdoptionCheckpoint
+		if options.inventory != nil {
+			adoptionCheckpoint = options.inventory
+			distribution, shard, allocation := plan.SourceAllocation()
+			var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+			if route, ok := catalog.ResolveReplicatedRoute(distribution, shard, replicas[:0]); ok && route.AllocationGeneration == uint64(allocation) {
+				adoptionCheckpoint = rf3SplitReceiptCheckpoint{inventory: options.inventory, plan: plan, group: route.Group, schemas: options.schemas}
 			}
 		}
 		executor, openErr := splitcontroller.NewLazyReplicatedChildExecutor(

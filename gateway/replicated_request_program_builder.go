@@ -137,7 +137,7 @@ func BuildDurableRequestLogicalProgram(
 	contract.TargetCount = uint64(len(program.Targets))
 	contract.CommitTransitionTag = durableRequestCommitTransitionTag
 	contract.AbortTransitionTag = durableRequestAbortTransitionTag
-	// The typed runner persists one group ID and one command, settles it, then
+	// The serial format persists one group ID and one command, settles it, then
 	// collects that payload before staging another wave (including on resume).
 	// Reserving the generic 256-step maximum would require over 4 GiB even for
 	// a tiny transaction. This bound still admits a maximum-width command and
@@ -192,8 +192,13 @@ func BuildDurableRequestLogicalProgram(
 		manifestCommands += uint64(segments-distributedtxn.MaxManifestSegmentsPerCommand+
 			distributedtxn.MaxManifestSegmentsPerCommand-1) / uint64(distributedtxn.MaxManifestSegmentsPerCommand)
 	}
-	contract.CommitFinalWaveCount = manifestCommands + 2*contract.TargetCount + 1
-	contract.AbortFinalWaveCount = manifestCommands + 3*contract.TargetCount + 1
+	// Keep both commands in one atomic payload chunk. A larger program
+	// retains the original single-command bound and replay protocol.
+	if build.MembershipStable && contract.TargetCount > 1 && contract.MaxActivePayloadBytes <= requestledger.MaxPlanPageBytes/2 {
+		contract.MaxPendingWaveBytes = requestledger.TwoStepPendingWaveRecordBytes
+		contract.MaxActivePayloadBytes *= 2
+	}
+	contract.CommitFinalWaveCount, contract.AbortFinalWaveCount = participantWaveCounts(manifestCommands, contract.TargetCount, *contract)
 	contract.ProtocolProgramDigest = durableRequestProtocolProgramDigest(*contract)
 	if build.MembershipStable {
 		contract.ProtocolProgramDigest = durableRequestMembershipStableProgramDigest(*contract)

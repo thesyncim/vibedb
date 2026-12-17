@@ -8,9 +8,11 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibejson"
 )
 
 type tableRegistrationClient struct {
+	readErr           error
 	catalog           *catalogAuthorityClient
 	authority         *ReplicatedCatalogAuthority
 	route             ReplicatedRoute
@@ -56,6 +58,9 @@ func (client *tableRegistrationClient) DoReplicated(
 	}
 	if request.Operation == shardservice.ReplicatedProbe {
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: state}, nil
+	}
+	if client.readErr != nil {
+		return nil, client.readErr
 	}
 	if request.Operation != shardservice.ReplicatedReadLeader {
 		return nil, ErrReplicatedRoute
@@ -245,5 +250,52 @@ func TestReplicatedTableAdditionResumeAcceptsEvolvedDeclaration(t *testing.T) {
 	}
 	if replicatedProvisionDeclarationsMatch(1, 1, evolved, origin) {
 		t.Fatal("same-generation declaration conflict accepted")
+	}
+}
+
+func TestTableProvisionCanonicalEnvelope(t *testing.T) {
+	_, _, fragment := newTableRegistrationFixture(t)
+	legacy := struct {
+		TableProvision persistedCatalog `json:"table_provision"`
+	}{toPersisted(fragment)}
+	want, err := vibejson.Marshal(&legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := AppendReplicatedTableProvision([]byte("abc"), fragment)
+	if err != nil || !bytes.Equal(got, append([]byte("abc"), want...)) {
+		t.Fatalf("provision bytes changed: %v", err)
+	}
+	if _, err := OpenReplicatedTableProvision(want); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]byte{want[1:], want[:len(want)-1], append([]byte(" "), want...), append(bytes.Clone(want[:len(want)-1]), ',', '"', 'x', '"', ':', '1', '}')} {
+		if _, err := OpenReplicatedTableProvision(bad); err == nil {
+			t.Fatal("accepted noncanonical envelope")
+		}
+	}
+}
+
+func TestTableRegistrationResumedPromotionNeedsQuorum(t *testing.T) {
+	authority, client, addition := newTableRegistrationFixture(t)
+	ctx := context.Background()
+	batch := []*Snapshot{addition}
+	if err := authority.RegisterPromotionTableBatch(ctx, 0, batch); err != nil {
+		t.Fatal(err)
+	}
+	client.commands = nil
+	client.readErr = errors.New("quorum lost")
+	if err := authority.RegisterProvisionedTableBatch(ctx, 0, batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.RegisterPromotionTableBatch(ctx, 0, batch); err == nil {
+		t.Fatal("resumed without live proof")
+	}
+	client.readErr = nil
+	if err := authority.RegisterPromotionTableBatch(ctx, 0, batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commands) != 0 {
+		t.Fatal("resumed promotion republished catalog")
 	}
 }

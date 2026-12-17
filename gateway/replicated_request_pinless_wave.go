@@ -42,6 +42,12 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	}
 	if pending.Revision == 0 && wave.Ordinal != ^uint64(0) && head.NextStepOrdinal == wave.Ordinal+1 {
 		stage = "settled observation"
+		// A concurrent controller can advance after payload staging. The
+		// single continuation observation only proves the last command.
+		// Reopen progress to recover both votes and their aggregate cursor.
+		if wave.first != nil {
+			return DurableRequestWaveResult{}, ErrDurableRequestConflict
+		}
 		return runner.settledPinlessWave(ctx, wave, head, readApplied)
 	}
 	if head.NextStepOrdinal != wave.Ordinal {
@@ -55,10 +61,18 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
+	var firstRoute ReplicatedRoute
+	var firstProposal []byte
+	if wave.first != nil {
+		firstRoute, firstProposal, err = runner.resolvePersistedRoute(ctx, *wave.first, wave.first.Command)
+		if err != nil {
+			return DurableRequestWaveResult{}, err
+		}
+	}
 	if pending.Revision == 0 {
 		stage = "pending work"
 		pending, err = requestledger.NewPendingWave(
-			head, wave.Build, head.Revision+1, []requestledger.StepRef{wave.Step},
+			head, wave.Build, head.Revision+1, wave.steps(),
 		)
 		if err != nil {
 			return DurableRequestWaveResult{}, errors.Join(err, ErrDurableRequestConflict)
@@ -80,7 +94,19 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	}
 
 	stage = "participant work"
-	settled, err := runner.proposer.Propose(ctx, route, proposal)
+	var settled ReplicatedResult
+	if wave.first == nil {
+		settled, err = runner.proposer.Propose(ctx, route, proposal)
+	} else {
+		var left ReplicatedResult
+		left, settled, err = proposeParticipantPair(ctx, runner.proposer, firstRoute, route, firstProposal, proposal)
+		if err == nil {
+			if !validDurableRequestSettlement(firstProposal, left) {
+				return DurableRequestWaveResult{}, ErrDurableRequestConflict
+			}
+			_, _, err = wave.Settle(firstProposal, left.Completion)
+		}
+	}
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}

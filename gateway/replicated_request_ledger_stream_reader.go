@@ -760,7 +760,7 @@ func (validator *durableRequestStreamContractValidator) finish(
 		return ErrDurableRequestConflict
 	}
 	activeBytes, activeChunks, err := validator.activePayload.finish()
-	if err != nil || activeBytes != contract.MaxActivePayloadBytes || activeChunks != contract.MaxActivePayloadChunks {
+	if err != nil || !validParticipantBound(activeBytes, contract) || activeChunks != contract.MaxActivePayloadChunks {
 		return errors.Join(err, ErrDurableRequestConflict)
 	}
 	return nil

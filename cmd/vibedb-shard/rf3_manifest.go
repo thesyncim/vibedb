@@ -38,6 +38,7 @@ type rf3Manifest struct {
 	promotedStart     bool
 	promotionBase     string
 	promotionGate     <-chan struct{}
+	promotionAdvance  <-chan struct{}
 	promotionManifest string
 	promotionJobID    string
 	NodeLog           *rf3NodeLogManifest

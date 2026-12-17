@@ -17,6 +17,7 @@ const MaxJob = 4 << 20
 // Job is held outside both SQL catalogs. The source is intentionally
 // inaccessible after cutover and the target cannot serve until publication.
 type Job struct {
+	RaftTail                        bool   `json:",omitempty"`
 	CaughtUp                        string `json:",omitempty"`
 	Pending                         string `json:",omitempty"`
 	Online                          string `json:",omitempty"`

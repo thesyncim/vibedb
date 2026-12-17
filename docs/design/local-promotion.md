@@ -213,17 +213,20 @@ After a claim, use the winner's disk for recovery. Never clone a prepared
 workspace or reuse its identity.
 
 For automatic startup, add `--serve` to the primary and standby commands.
-While the publisher accepts writes, the three nodes form quorum for the
-system groups. The embedded gateways recover the replicated catalog and
-validate the table definitions. Public SQL stays closed. The supervisor
-keeps exclusive access to user tables to apply the final journal changes.
+While the publisher accepts writes, the three nodes start both system
+and user groups. The embedded gateway registers the tables in the private
+catalog and checks their leaders before signaling readiness. Public SQL
+stays closed. The supervisor sends the private gateway each journal cut
+and waits for the destination Raft groups to commit it.
 
 After the ledger confirms ownership and the job is durably active, the
-nodes open the user groups and elect their leaders. The primary gateway
-checks each table with a linearizable read before publishing the additions.
-Keep the supervisor running. The `active` message confirms ownership.
-Check SQL readiness before redirecting clients. Existing connections
-must reconnect.
+nodes recheck the manifest digest before opening public listeners. Keep the supervisor running.
+The `active` message confirms ownership. Check SQL readiness before
+redirecting clients. Existing connections must reconnect. To measure
+the interruption, use `BenchmarkPromotionContinuous` with `psql` installed
+and `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` pointing to the matching shard
+binary. Its `first-write-us` includes the client connection and an
+acknowledged insert. The `active-us` measurement ends at ownership transfer.
 
 Without `--serve`, the command prints `active` and the selected root. Start the
 cluster with `vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:7432`.
@@ -233,19 +236,24 @@ listeners or migrate existing connections.
 Each candidate builds its private voters once. It replays committed puts
 and deletes from the journal, including multi-table decisions. A durable
 pending position lets a replacement worker repeat an interrupted cut.
-The supervisor groups writes by table and keeps the last change per key
+Replay groups writes by table and keeps the last change per key
 within a window of up to 512 rows and 64 KiB of key and value data.
-Larger journal batches pass directly to the voters. Two workers and the
-supervisor checkpoint all three replicas concurrently. The supervisor
-advances the saved position only when row counts and digests agree and
-the changed roots verify. Recovery checks the full inventory when replaying
-an interrupted cut.
+Larger journal batches bypass that window. The private gateway splits
+them into proposals of at most 256 mutations.
 
-The supervisor holds one table's three SQL handles at a time. While that
-group stays open, each batch updates the image digest using the old and new values of
-changed keys. Opening a group still audits its rows, including after a
-restart or a switch back to a previously closed group. Allow time for
-checkpointing, startup audits, quorum election and reconnection after fencing.
+With `--serve`, resume a stopped candidate with `--serve` again. Once the job
+records that Raft owns the tables, the supervisor refuses direct edits to
+the files. If the gateway commits a batch but the supervisor dies before
+saving the position, the replacement repeats the pending cut on the
+private groups. An incomplete cut cannot be served.
+
+Without `--serve`, two workers and the supervisor checkpoint the three
+replicas concurrently. They advance the saved position after row counts
+and digests agree and the changed roots verify. Recovery checks the full
+inventory when replaying an interrupted cut. The supervisor holds one
+table's three SQL handles at a time. Opening a group audits its rows.
+Allow time for startup audits and quorum election when starting the
+cluster after fencing.
 
 Keep the catalog and journal history stable throughout promotion. A schema
 change or a recycled journal can invalidate the seed. A gap stops this

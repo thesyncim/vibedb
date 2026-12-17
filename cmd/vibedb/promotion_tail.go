@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/promotionbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/snapshot"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -13,6 +14,7 @@ import (
 )
 
 type promotionTail struct {
+	replicate  func() error
 	job        *dbimage.Job
 	mirror     string
 	hook       func(string) error
@@ -20,7 +22,7 @@ type promotionTail struct {
 	inventory  devTableInventory
 	journals   map[string]uint32
 	tables     []tailTable
-	window     tailWindow
+	window     promotionbatch.Window
 	dirty      []*tailTable
 	current    *tailTable
 	voters     [3]tailVoter
@@ -111,7 +113,7 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		return storeio.ErrJournalGap
 	}
 	j := t.job
-	if t.journals == nil {
+	if t.replicate == nil && t.journals == nil {
 		raw, e := readDevFile(filepath.Join(j.Root, "tables.vibejson"), 4<<20)
 		if e != nil {
 			return e
@@ -132,10 +134,22 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 			return e
 		}
 	}
+	if t.replicate != nil {
+		if e := t.replicate(); e != nil {
+			return e
+		}
+		if t.hook != nil {
+			if err := t.hook("advanced"); err != nil {
+				return err
+			}
+		}
+		j.CaughtUp, j.Pending = j.Pending, ""
+		return savePromotion(*j)
+	}
 	if e := t.changes.Visit(t.mirror, from, to, t.collect); e != nil {
 		return e
 	}
-	if e := t.window.flush(t.apply); e != nil {
+	if e := t.window.Flush(t.apply); e != nil {
 		return e
 	}
 	// A resumed cut may follow a crash between checkpoints, so audit
@@ -167,7 +181,7 @@ func (t *promotionTail) collect(file string, rows []storeio.RecoveryBatchEntry) 
 	if !ok {
 		return fmt.Errorf("missing journal target %q", file)
 	}
-	return t.window.add(id, rows, t.apply)
+	return t.window.Add(id, rows, t.apply)
 }
 
 func (t *promotionTail) apply(id uint32, rows []storeio.RecoveryBatchEntry) error {

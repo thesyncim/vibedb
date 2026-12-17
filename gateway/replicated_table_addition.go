@@ -16,38 +16,44 @@ import (
 
 // A provisioning fragment is deliberately not a complete serving catalog: it
 // cannot stand in for the authenticated ledger/control-plane topology.
-type replicatedTableProvisionDocument struct {
-	TableProvision persistedCatalog `json:"table_provision"`
-}
+// Keep its canonical envelope literal so provisioning reuses the already
+// compiled persistedCatalog codec instead of compiling the entire tree again.
+const tableProvisionPrefix = `{"table_provision":`
 
 func AppendReplicatedTableProvision(dst []byte, fragment *Snapshot) ([]byte, error) {
 	if fragment == nil {
 		return nil, ErrInvalidCatalog
 	}
-	document := replicatedTableProvisionDocument{TableProvision: toPersisted(fragment)}
-	raw, err := vibejson.Marshal(&document)
+	pc := toPersisted(fragment)
+	raw, err := vibejson.Marshal(&pc)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > 4<<20 {
+	if len(raw)+len(tableProvisionPrefix)+1 > 4<<20 {
 		return nil, ErrCatalogTooLarge
 	}
-	return append(dst, raw...), nil
+	dst = slices.Grow(dst, len(tableProvisionPrefix)+len(raw)+1)
+	dst = append(dst, tableProvisionPrefix...)
+	dst = append(dst, raw...)
+	return append(dst, '}'), nil
 }
 
 func OpenReplicatedTableProvision(raw []byte) (*Snapshot, error) {
 	if len(raw) == 0 || len(raw) > 4<<20 {
 		return nil, ErrCatalogTooLarge
 	}
-	var document replicatedTableProvisionDocument
-	if err := vibejson.Unmarshal(raw, &document); err != nil {
+	if !bytes.HasPrefix(raw, []byte(tableProvisionPrefix)) || raw[len(raw)-1] != '}' {
+		return nil, ErrInvalidCatalog
+	}
+	raw = raw[len(tableProvisionPrefix) : len(raw)-1]
+	var pc persistedCatalog
+	if err := vibejson.Unmarshal(raw, &pc); err != nil {
 		return nil, err
 	}
-	canonical, err := vibejson.Marshal(&document)
+	canonical, err := vibejson.Marshal(&pc)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return nil, ErrInvalidCatalog
 	}
-	pc := document.TableProvision
 	if pc.Version != catalogVersion || pc.Generation != 1 || pc.RequestLedger != nil {
 		return nil, ErrInvalidCatalog
 	}
@@ -444,6 +450,21 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
 	expectedCatalogGen uint64,
 	additions []*Snapshot,
 ) error {
+	return authority.registerProvisionedTableBatch(ctx, expectedCatalogGen, additions, false)
+}
+
+// RegisterPromotionTableBatch requires live quorum proof even when a previous
+// coordinator already published the batch. Ordinary restarts must not probe
+// immutable registration routes that may have since been fenced by DDL.
+func (authority *ReplicatedCatalogAuthority) RegisterPromotionTableBatch(
+	ctx context.Context, expectedCatalogGen uint64, additions []*Snapshot,
+) error {
+	return authority.registerProvisionedTableBatch(ctx, expectedCatalogGen, additions, true)
+}
+
+func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
+	ctx context.Context, expectedCatalogGen uint64, additions []*Snapshot, promotion bool,
+) error {
 	if len(additions) == 0 {
 		return nil
 	}
@@ -456,9 +477,25 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
 	}
 	next, err := BuildReplicatedTableAdditionBatch(current, additions)
 	if err != nil {
-		return err
+		// Normal multi-table registration rejects existing distributions.
+		// A promotion may resume only a fully published batch.
+		if !promotion || len(additions) < 2 {
+			return err
+		}
+		seen := make(map[distribution.DistributionName]struct{}, len(additions))
+		for _, addition := range additions {
+			if retained, checkErr := BuildReplicatedTableAddition(current, addition); checkErr != nil || retained != current {
+				return err
+			}
+			dist := addition.config.Placements[0].Distribution
+			if _, duplicate := seen[dist]; duplicate {
+				return err
+			}
+			seen[dist] = struct{}{}
+		}
+		next = current
 	}
-	if next == current {
+	if next == current && !promotion {
 		return nil
 	}
 	authorized, err := authority.authorizedContext(ctx)
@@ -475,6 +512,11 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
 		if err != nil {
 			return err
 		}
+		if next == current {
+			if _, live := current.Placement(base.Table); !live {
+				return ErrReplicatedCatalogConflict
+			}
+		}
 		key, ok := appendProvisioningReadinessProbeKey(len(base.PrimaryKeys))
 		if !ok {
 			return ErrReplicatedRoute
@@ -485,6 +527,9 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
 		}); err != nil {
 			return err
 		}
+	}
+	if next == current {
+		return nil
 	}
 	err = authority.Publish(ctx, current.generation, next)
 	retried := false
