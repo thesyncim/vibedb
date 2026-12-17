@@ -544,6 +544,9 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 			}
 		}
 		meta := cloneTableMeta(pending[i].original.meta)
+		if err := bindReplicatedTriggers(meta); err != nil {
+			return ReplicatedShardStoreIdentity{}, rollback(err)
+		}
 		meta.Storage = storage
 		meta.Materialized = false
 		meta.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
@@ -594,7 +597,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		if pending[i].global == nil {
 			relation.Kind = ReplicatedShardRelationJSON
 			relation.LocalIndexDigest = replicatedLocalIndexDigest(candidate.meta.Indexes)
-			relation.SchemaDigest = replicatedSchemaDigest(candidate.meta.Schema)
+			relation.SchemaDigest = replicatedTableDigest(candidate.meta)
 			relation.Columnar = candidate.meta.Columnar
 		} else {
 			relation.Kind = ReplicatedShardRelationGlobalIndex
@@ -702,7 +705,17 @@ func (d *database) validateReservedReplicatedBundleLocked(
 			MaxKeyBytes: normalized.MaxKeyBytes, MaxDocumentBytes: normalized.MaxDocumentBytes,
 			MaxBatchDocuments: normalized.MaxBatchDocuments, MaxBatchBytes: normalized.MaxBatchBytes,
 		}
-		if relation.Limits != limits || relation.SchemaDigest != replicatedSchemaDigest(t.meta.Schema) ||
+		profile := t.meta
+		for _, n := range profile.CheckNames {
+			if strings.HasPrefix(n, ReplicatedTriggerPrefix) {
+				profile = cloneTableMeta(profile)
+				if err := bindReplicatedTriggers(profile); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if relation.Limits != limits || relation.SchemaDigest != replicatedTableDigest(profile) ||
 			relation.Columnar != t.meta.Columnar ||
 			i == 0 && relation.LocalIndexDigest != replicatedLocalIndexDigest(t.meta.Indexes) {
 			return ErrReplicatedShardStoreIdentityMismatch
@@ -920,6 +933,9 @@ func (d *Database) bindReplicatedShardStoreExact(
 	rollbackProfile := func(cause error) error {
 		return errors.Join(cause, core.txnLog.ReconfigureUnminted(previousTxnOptions))
 	}
+	if err := bindReplicatedTriggers(meta); err != nil {
+		return ReplicatedShardStoreIdentity{}, rollbackProfile(err)
+	}
 	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
 		return ReplicatedShardStoreIdentity{}, rollbackProfile(fmt.Errorf(
 			"%w: sealed user storage options: %v",
@@ -1047,10 +1063,8 @@ func validateReplicatedTableCatalogProfile(name string, t *table) error {
 			ErrReplicatedShardStoreProfile, name,
 		)
 	}
-	// Replicated identities cannot bind a trigger function or its predicate.
-	// Refuse conversion before provisioning any files or publishing a fence.
-	if len(t.meta.Triggers) != 0 {
-		return fmt.Errorf("%w: table %q has row triggers", ErrReplicatedShardStoreProfile, name)
+	if err := validateReplicatedTriggers(t.meta); err != nil {
+		return err
 	}
 	if err := validateReplicatedPrimaryKeyPointers(tableMetaPrimaryKeys(t.meta)); err != nil {
 		return fmt.Errorf(
@@ -1247,7 +1261,7 @@ func replicatedIdentityForTable(
 		Relation: 1, Kind: ReplicatedShardRelationJSON,
 		Table: identity.UserTable, Storage: identity.UserStorage, Limits: identity.UserLimits,
 		LocalIndexDigest: replicatedLocalIndexDigest(t.meta.Indexes),
-		SchemaDigest:     replicatedSchemaDigest(t.meta.Schema),
+		SchemaDigest:     replicatedTableDigest(t.meta),
 		Columnar:         t.meta.Columnar,
 	}
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(identity)
@@ -1297,8 +1311,8 @@ func validateReplicatedCatalog(catalog catalogFile) error {
 	}
 	validateRelation := func(relation ReplicatedShardRelationIdentity) error {
 		meta := catalog.Tables[relation.Table]
-		if meta == nil || !meta.Materialized || len(meta.Triggers) != 0 ||
-			replicatedSchemaDigest(meta.Schema) != relation.SchemaDigest ||
+		if meta == nil || !meta.Materialized || validateReplicatedTriggers(meta) != nil ||
+			replicatedTableDigest(meta) != relation.SchemaDigest ||
 			meta.Storage == "" || meta.Storage != relation.Storage ||
 			meta.SealedRecoveryJournalBytes != r.Sidecars.UserRecoveryJournalBytes ||
 			relation.Kind == ReplicatedShardRelationGlobalIndex && len(meta.Indexes) != 0 {
@@ -1422,7 +1436,7 @@ func openedReplicatedRelationMatches(
 ) bool {
 	if t == nil || t.meta == nil || t.collection == nil || !replicatedTableSchemaMatches(t) ||
 		t.collection.HasSchema() != (t.schema != nil) ||
-		replicatedSchemaDigest(t.meta.Schema) != relation.SchemaDigest ||
+		replicatedTableDigest(t.meta) != relation.SchemaDigest ||
 		t.meta.Columnar != relation.Columnar ||
 		t.collection.IsColumnar() != t.meta.Columnar ||
 		!t.collection.HasSynchronousDurability() || !t.collection.SupportsUpdate() ||

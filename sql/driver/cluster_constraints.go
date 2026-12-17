@@ -189,7 +189,14 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			}
 		}
 	}
-	for _, chkSQL := range ct.CheckSQLs {
+	triggers, err := ReplicatedDeclaredTriggers(ct)
+	if err != nil {
+		return nil, err
+	}
+	for i, chkSQL := range ct.CheckSQLs {
+		if i < len(ct.CheckNames) && strings.HasPrefix(ct.CheckNames[i], ReplicatedTriggerPrefix) {
+			continue
+		}
 		if strings.TrimSpace(chkSQL) != "" {
 			checks = append(checks, chkSQL)
 		}
@@ -203,10 +210,15 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			prepared.Release()
 		}
 	}
+	if len(triggers) > 0 {
+		if err := validateReplicatedTriggers(&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: strings.EqualFold(ct.AccessMethod, "columnar")}); err != nil {
+			return nil, err
+		}
+	}
 	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
-	meta := &tableMeta{Checks: checks}
+	meta := &tableMeta{Checks: checks, Triggers: triggers}
 	if len(fields) != 0 {
 		meta.Schema = &schemaMeta{Fields: fields}
 	}
@@ -336,7 +348,12 @@ func (c *ClusterTableConstraints) CoerceTimestampColumns(document []byte, maxDoc
 	return coerceTimestampColumns(document, c.meta, maxDocumentBytes)
 }
 
-// HasChecks reports whether the table declares at least one CHECK constraint.
+// HasTriggers reports whether a proposed row must run BEFORE validators.
+func (c *ClusterTableConstraints) HasTriggers() bool {
+	return c != nil && c.meta != nil && len(c.meta.Triggers) != 0
+}
+
+// HasChecks includes both BEFORE validators and CHECK constraints.
 func (c *ClusterTableConstraints) HasChecks() bool {
 	return c != nil && c.hasCheck
 }

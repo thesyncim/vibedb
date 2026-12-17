@@ -9,6 +9,9 @@ import (
 
 func TestRequestLedgerSplitFreeze(t *testing.T) {
 	l, parent, left, right := splitPairSource(t)
+	if u, err := l.machine.RequestLedgerUsage(); err != nil || u.Frozen || u.Range != parent {
+		t.Fatal("incorrect initial scheduler hint", err)
+	}
 	j := splitTestJournal(t, l)
 	gate, err := RequestLedgerSplitFreeze(parent, left, right, SplitCaptureBindingDigest(j.Left), SplitCaptureBindingDigest(j.Right), 1)
 	if err != nil {
@@ -45,6 +48,9 @@ func TestRequestLedgerSplitFreeze(t *testing.T) {
 	m, err := Open(f.binding, f.bootstrap, f.system, UserTable{Name: "docs", Target: f.user}, f.log, l.machine.options)
 	if err != nil || !m.ledgerFrozen() {
 		t.Fatal("reopen", err)
+	}
+	if u, err := m.RequestLedgerUsage(); err != nil || !u.Frozen || u.Range != parent {
+		t.Fatal("missing durable scheduler hint", err)
 	}
 	create, _ := requestLedgerCreateCommand(t, f, openScanKey(1))
 	l.applied++
@@ -83,6 +89,16 @@ func TestRequestLedgerSplitFreeze(t *testing.T) {
 	recovered, drain, err := m.FrozenRequestLedgerSplit(t.Context(), j, a, b, &scratch)
 	if err != nil || p != recovered || drain.Identity != gate.Identity {
 		t.Fatal("recovery", err)
+	}
+}
+
+func BenchmarkRequestLedgerSplitScheduleRead(b *testing.B) {
+	l, parent, _, _ := splitPairSource(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if u, err := l.machine.RequestLedgerUsage(); err != nil || u.Frozen || u.Range != parent {
+			b.Fatal(err)
+		}
 	}
 }
 

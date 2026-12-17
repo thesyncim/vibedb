@@ -83,7 +83,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 	switch spec.Language {
 	case "plpgsql":
 		var err error
-		p.block, err = sqlfunc.Compile(spec)
+		p.block, err = sqlfunc.CompileProcedure(spec, p.addMutation)
 		if err != nil {
 			return nil, err
 		}
@@ -122,6 +122,21 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 		return nil, &wasmFuncError{"0A000", "unsupported procedure language"}
 	}
 	return p, nil
+}
+
+func (p *Procedure) addMutation(src string, order []int) error {
+	st, err := ast.ParseStatement(src)
+	if err != nil {
+		return err
+	}
+	if st.Kind != ast.KindInsert && st.Kind != ast.KindUpdate && st.Kind != ast.KindDelete || st.ReturnsRows() {
+		return &wasmFuncError{"0A000", "procedure mutations cannot return rows"}
+	}
+	if st.Params() != len(order) {
+		return &wasmFuncError{"42P02", "invalid procedure parameter mapping"}
+	}
+	p.sql = append(p.sql, procedureStep{src, order})
+	return nil
 }
 
 func (r *procedureCatalog) load(path string) error {
@@ -407,7 +422,7 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 	if err := call.def.BindCall(ctx, s.tree.Call, args, &values); err != nil {
 		return nil, err
 	}
-	if call.def.block != nil {
+	if len(call.steps) == 0 {
 		return driver.RowsAffected(0), nil
 	}
 	c := s.conn
@@ -431,7 +446,7 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 	if mark == nil {
 		// A single statement already has atomic auto-commit. An outer
 		// transaction would copy the memory catalog just to execute one DML.
-		if len(call.steps) == 1 {
+		if len(call.steps) == 1 && !call.def.IsBlock() {
 			return driver.RowsAffected(0), call.execStep(ctx, 0, &values)
 		}
 		tx, err := c.BeginTx(ctx, driver.TxOptions{})
@@ -443,10 +458,14 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 		return nil, err
 	}
 	var err error
-	for j := range call.steps {
-		err = call.execStep(ctx, j, &values)
-		if err != nil {
-			break
+	if call.def.IsBlock() {
+		err = call.def.RunBlock(ctx, &values, call)
+	} else {
+		for j := range call.steps {
+			err = call.execStep(ctx, j, &values)
+			if err != nil {
+				break
+			}
 		}
 	}
 	if err == nil {
@@ -473,6 +492,16 @@ func (call *procedureCall) execStep(ctx context.Context, index int, values *[8]a
 	step := call.steps[index]
 	bound := call.def.BindStep(index, values, call.bound)
 	_, err := step.exec(ctx, bound)
+	clear(bound)
+	return err
+}
+
+func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals []sqlfunc.Value) error {
+	bound, err := call.def.BindLocals(index, locals, call.bound)
+	if err != nil {
+		return err
+	}
+	_, err = call.steps[index].exec(ctx, bound)
 	clear(bound)
 	return err
 }
@@ -565,29 +594,61 @@ func (p *Procedure) BindCall(ctx context.Context, call *ast.CallStmt, args []any
 		}
 		values[i] = v
 	}
-	if block := p.block; block != nil {
-		var inputs [8]sqlfunc.Value
-		for i, v := range values[:len(call.Args)] {
-			switch x := v.(type) {
-			case int64:
-				inputs[i] = sqlfunc.Int64Value(x)
-			case float64:
-				inputs[i] = sqlfunc.Float64Value(x)
-			case bool:
-				inputs[i] = sqlfunc.BoolValue(x)
-			case string:
-				inputs[i] = sqlfunc.TextStringValue(x)
-			default:
-				inputs[i] = sqlfunc.NullValue()
-			}
-		}
-		sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
-		defer sqlFuncScratchPool.Put(sc)
-		err := block.EvalBlockArgs(ctx, inputs[:len(call.Args)], sc.eval)
-		return err
+	if p.IsBlock() && len(p.sql) == 0 {
+		return p.RunBlock(ctx, values, nil)
 	}
-
 	return nil
+}
+
+// IsBlock reports whether control flow is determined by the PL/pgSQL VM.
+func (p *Procedure) IsBlock() bool { return p.block != nil }
+
+// RunBlock evaluates the procedure after entering the caller's transaction.
+func (p *Procedure) RunBlock(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor) error {
+	var inputs [8]sqlfunc.Value
+	for i, v := range values[:len(p.spec.Params)] {
+		switch x := v.(type) {
+		case int64:
+			inputs[i] = sqlfunc.Int64Value(x)
+		case float64:
+			inputs[i] = sqlfunc.Float64Value(x)
+		case bool:
+			inputs[i] = sqlfunc.BoolValue(x)
+		case string:
+			inputs[i] = sqlfunc.TextStringValue(x)
+		default:
+			inputs[i] = sqlfunc.NullValue()
+		}
+	}
+	sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
+	defer sqlFuncScratchPool.Put(sc)
+	return p.block.EvalProcedure(ctx, inputs[:len(p.spec.Params)], sc.eval, executor)
+}
+
+// BindLocals binds the current VM frame. Materialize text because the VM
+// reuses its scratch arena after the call and a transaction may retain data.
+func (p *Procedure) BindLocals(index int, locals []sqlfunc.Value, bound []any) ([]any, error) {
+	order := p.sql[index].order
+	bound = bound[:len(order)]
+	for i, slot := range order {
+		v := locals[slot-1]
+		switch v.Kind {
+		case sqlfunc.KindNull:
+			bound[i] = nil
+		case sqlfunc.KindInt64:
+			bound[i] = v.Int64
+		case sqlfunc.KindFloat64:
+			bound[i] = v.Float
+		case sqlfunc.KindBool:
+			bound[i] = v.Bool
+		case sqlfunc.KindText:
+			bound[i] = string(v.Bytes)
+		default:
+			clear(bound)
+			return nil, &wasmFuncError{"42804", "unsupported procedure binding type"}
+		}
+	}
+	return bound, nil
 }
 
 // Steps returns the number of ordered SQL mutations, zero for scalar blocks.

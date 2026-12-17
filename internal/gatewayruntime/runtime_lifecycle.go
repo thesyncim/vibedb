@@ -439,6 +439,9 @@ func (runtime *Runtime) waitOptionalServices() {
 	if runtime.splitControllerDone != nil {
 		<-runtime.splitControllerDone
 	}
+	if runtime.ledgerControllerDone != nil {
+		<-runtime.ledgerControllerDone
+	}
 	if runtime.txnRecoveryDone != nil {
 		<-runtime.txnRecoveryDone
 	}

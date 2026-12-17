@@ -16,19 +16,17 @@ cleanup() {
     docker rm -f "$network-$node" >/dev/null 2>&1 || true
   done
   docker network rm "$network" >/dev/null || true
-  rm -f "$work/test.key" "$work/test.crt"
-  rmdir "$work"
+  rm -rf -- "$work"
 }
 docker network create --internal "$network" >/dev/null
 trap cleanup EXIT
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=publisher \
-  -addext subjectAltName=DNS:publisher -out "$work/test.crt" -keyout "$work/test.key" 2>/dev/null
+bash "$(dirname "$0")/snapshot-certs.sh" "$work"
 start() {
   local name=$1 role=$2
   shift 2
   docker run -d --user "$(id -u):$(id -g)" --name "$network-$name" --network "$network" --network-alias "$name" \
     --cap-drop=ALL --security-opt=no-new-privileges -v "$binary:/snapshot.test:ro" \
-    -v "$work/test.crt:/test.crt:ro" -e SSL_CERT_FILE=/test.crt \
+    -v "$work/$role:/auth:ro" -e SSL_CERT_FILE=/auth/publisher.crt \
     -e VIBEDB_WAL_TEST="$mode" -e VIBEDB_SNAPSHOT_TEST_NODE="$role" "$@" "$image" \
     /snapshot.test -test.run '^TestSnapshotNetworkNode$' -test.v -test.timeout=3m >/dev/null
 }
@@ -53,7 +51,7 @@ advance() {
   return 1
 }
 start ledger ledger
-start publisher publisher -v "$work/test.key:/test.key:ro"
+start publisher publisher
 first=$(advance "")
 echo "first published version $first"
 start one mirror

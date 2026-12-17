@@ -51,6 +51,11 @@ func ValidateReplicatedSchemaDDLData(
 	case sqlast.AlterSetNotNull:
 		return validateReplicatedSetNotNullData(ctx, snapshot, replicatedExec, table, alt)
 	case sqlast.AlterAddConstraint:
+		// BEFORE triggers apply only to proposed writes. Their physical CHECK
+		// representation must never cause a scan of historical rows.
+		if _, trigger, err := sqldriver.ParseReplicatedTriggerCheck(alt.NewName, alt.Column.CheckSQL); trigger {
+			return err
+		}
 		return validateReplicatedAddCheckData(ctx, snapshot, replicatedExec, table, alt)
 	case sqlast.AlterSetType:
 		return validateReplicatedAlterTypeData(ctx, snapshot, replicatedExec, table, sql, alt)

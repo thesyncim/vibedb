@@ -224,7 +224,7 @@ type PeerTLSOptions struct {
 
 // PeerTLS constructs mutually authenticated TLS configurations and derives the
 // complete peer identity after a completed handshake. Identity OID, identity,
-// leaf key digest, clock, and build are immutable. The presented chain and
+// leaf key digest, clock, and build are immutable. The configured chain and
 // trust roots are one renewable credential shared with every With* copy:
 // Renew replaces it for new handshakes without touching established streams.
 type PeerTLS struct {
@@ -243,6 +243,7 @@ type PeerTLS struct {
 // pair a certificate from one publication with roots from another.
 type peerCredential struct {
 	certificate tls.Certificate
+	omitRoot    bool
 	roots       *x509.CertPool
 	// leafNotAfter and chainNotAfter are derived once at construction so
 	// observability reads never parse DER.
@@ -261,8 +262,8 @@ func (peerTLS *PeerTLS) credential() *peerCredential {
 }
 
 // CertificateNotAfter reports the currently published leaf NotAfter and the
-// earliest NotAfter across the presented chain. It is lock-free and
-// allocation-free; zero values mean no credential is published.
+// earliest NotAfter across the configured chain, including any omitted root.
+// The read is lock-free and allocation-free. Zero values mean no credential is published.
 func (peerTLS *PeerTLS) CertificateNotAfter() (leaf, chain time.Time) {
 	credential := peerTLS.credential()
 	if credential == nil {
@@ -496,9 +497,19 @@ func NewPeerTLS(options PeerTLSOptions) (*PeerTLS, error) {
 	if err := validatePeerTLS13Signer(certificate, chain[0]); err != nil {
 		return nil, err
 	}
+	// The internal TLS config can share this parsed leaf and its owned DER.
+	// Detached public configs continue to clear Leaf when copying the chain.
+	certificate.Leaf = chain[0]
 	credential := &peerCredential{
 		certificate: certificate, roots: options.Roots.Clone(),
 		leafNotAfter: chain[0].NotAfter, chainNotAfter: chain[0].NotAfter,
+	}
+	// A self-signed CA at the end of the chain is redundant on the
+	// wire (RFC 8446 section 4.4.2). Keep cross-signed intermediates,
+	// including rollover certificates with identical subject/issuer names.
+	if last := chain[len(chain)-1]; len(chain) > 1 && last.IsCA &&
+		bytes.Equal(last.RawSubject, last.RawIssuer) && last.CheckSignatureFrom(last) == nil {
+		credential.omitRoot = true
 	}
 	for _, issuer := range chain[1:] {
 		if issuer.NotAfter.Before(credential.chainNotAfter) {
@@ -559,6 +570,7 @@ func validatePeerTLS13Signer(certificate tls.Certificate, leaf *x509.Certificate
 
 func cloneTLSCertificate(source tls.Certificate) tls.Certificate {
 	result := source
+	result.SupportedSignatureAlgorithms = slices.Clone(source.SupportedSignatureAlgorithms)
 	result.Certificate = make([][]byte, len(source.Certificate))
 	for index := range source.Certificate {
 		result.Certificate[index] = slices.Clone(source.Certificate[index])
@@ -663,9 +675,12 @@ func (peerTLS *PeerTLS) verifyCertificateChainValidity(
 	if !validPeerLeaf(chain[0]) {
 		return PeerIdentity{}, fmt.Errorf("%w: peer leaf profile", ErrPeerAuthentication)
 	}
-	intermediates := x509.NewCertPool()
-	for _, certificate := range chain[1:] {
-		intermediates.AddCert(certificate)
+	var intermediates *x509.CertPool
+	if len(chain) > 1 {
+		intermediates = x509.NewCertPool()
+		for _, certificate := range chain[1:] {
+			intermediates.AddCert(certificate)
+		}
 	}
 	verifyOptions := x509.VerifyOptions{
 		Roots: credential.roots, Intermediates: intermediates,
@@ -731,23 +746,7 @@ func (peerTLS *PeerTLS) verifyConnection(
 // exact trust domain, NodeID, private extension, and traffic class. The
 // configuration captures the credential published when it is built.
 func (peerTLS *PeerTLS) ClientConfig(expected NodeID, class TrafficClass) (*tls.Config, error) {
-	protocol, err := class.alpn()
-	credential := peerTLS.credential()
-	if credential == nil || expected == (NodeID{}) || err != nil {
-		return nil, errors.Join(ErrInvalidPeerIdentity, err)
-	}
-	config := &tls.Config{
-		Certificates:           []tls.Certificate{cloneTLSCertificate(credential.certificate)},
-		MinVersion:             tls.VersionTLS13,
-		NextProtos:             []string{protocol},
-		InsecureSkipVerify:     true,
-		SessionTicketsDisabled: true,
-		Time:                   peerTLS.now,
-	}
-	config.VerifyConnection = func(state tls.ConnectionState) error {
-		return peerTLS.verifyConnection(credential, state, x509.ExtKeyUsageServerAuth, expected, class)
-	}
-	return config, nil
+	return peerTLS.connectionConfig(expected, class, x509.ExtKeyUsageServerAuth, true)
 }
 
 // ServerConfig returns a detached TLS 1.3 configuration that requires and
@@ -756,21 +755,38 @@ func (peerTLS *PeerTLS) ClientConfig(expected NodeID, class TrafficClass) (*tls.
 // each source member and frame group. The configuration captures the
 // credential published when it is built.
 func (peerTLS *PeerTLS) ServerConfig(class TrafficClass) (*tls.Config, error) {
+	return peerTLS.connectionConfig(NodeID{}, class, x509.ExtKeyUsageClientAuth, true)
+}
+
+// Only the private, one-handshake path may reference the immutable credential.
+// A returned config is mutable and must never expose the shared certificate.
+func (peerTLS *PeerTLS) connectionConfig(expected NodeID, class TrafficClass, usage x509.ExtKeyUsage, detached bool) (*tls.Config, error) {
 	protocol, err := class.alpn()
 	credential := peerTLS.credential()
-	if credential == nil || err != nil {
+	if credential == nil || err != nil || usage == x509.ExtKeyUsageServerAuth && expected == (NodeID{}) {
 		return nil, errors.Join(ErrInvalidPeerIdentity, err)
 	}
+	cert := credential.certificate
+	if detached {
+		cert = cloneTLSCertificate(cert)
+	} else if credential.omitRoot {
+		cert.Certificate = cert.Certificate[:len(cert.Certificate)-1]
+	}
 	config := &tls.Config{
-		Certificates:           []tls.Certificate{cloneTLSCertificate(credential.certificate)},
+		Certificates:           []tls.Certificate{cert},
 		MinVersion:             tls.VersionTLS13,
 		NextProtos:             []string{protocol},
-		ClientAuth:             tls.RequireAnyClientCert,
 		SessionTicketsDisabled: true,
 		Time:                   peerTLS.now,
 	}
+	if usage == x509.ExtKeyUsageServerAuth {
+		// verifyConnection checks the binary peer identity instead of DNS.
+		config.InsecureSkipVerify = true
+	} else {
+		config.ClientAuth = tls.RequireAnyClientCert
+	}
 	config.VerifyConnection = func(state tls.ConnectionState) error {
-		return peerTLS.verifyConnection(credential, state, x509.ExtKeyUsageClientAuth, NodeID{}, class)
+		return peerTLS.verifyConnection(credential, state, usage, expected, class)
 	}
 	return config, nil
 }
@@ -867,7 +883,7 @@ func (peerTLS *PeerTLS) Client(
 		}
 		return nil, ErrPeerAuthentication
 	}
-	config, err := peerTLS.ClientConfig(expected, class)
+	config, err := peerTLS.connectionConfig(expected, class, x509.ExtKeyUsageServerAuth, false)
 	if err != nil {
 		if raw != nil {
 			_ = raw.Close()
@@ -894,7 +910,7 @@ func (peerTLS *PeerTLS) Server(
 		}
 		return nil, ErrPeerAuthentication
 	}
-	config, err := peerTLS.ServerConfig(class)
+	config, err := peerTLS.connectionConfig(NodeID{}, class, x509.ExtKeyUsageClientAuth, false)
 	if err != nil {
 		if raw != nil {
 			_ = raw.Close()

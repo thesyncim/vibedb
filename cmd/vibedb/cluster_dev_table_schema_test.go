@@ -539,7 +539,11 @@ func TestDevIndexedTableWritersEmitExactDeterministicProofs(t *testing.T) {
 	table, members, group := fixture.table, fixture.members, fixture.group
 	// The live-store route and the sealed-identity restart route must yield
 	// the same bytes: restart validates the retained proof byte for byte.
-	live, err := buildDevPhysicalTableProvision(table, members, group, false)
+	proof, err := inspectDevPhysicalTableProof(table, members, group, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := proof.provision(table, group)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +555,7 @@ func TestDevIndexedTableWritersEmitExactDeterministicProofs(t *testing.T) {
 	if err != nil || !bytes.Equal(sealed, again) {
 		t.Fatalf("provision is not deterministic: %v", err)
 	}
-	liveSource, err := buildDevPhysicalTableSplitSource(fixture.root, table, members, group, false, true)
+	liveSource, err := proof.splitSource(fixture.root, table, members, group, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,6 +640,13 @@ func TestDevIndexedTableWritersEmitExactDeterministicProofs(t *testing.T) {
 	unselected.GlobalIndexes = nil
 	if _, err := buildDevPhysicalTableProvision(unselected, members, group, true); err == nil {
 		t.Fatal("provision built from a declaration the stores were not prepared with")
+	}
+	// A shared route inspection must never substitute for the durable member proof.
+	if err := os.WriteFile(filepath.Join(devMemberRoot(members[1]), "sql-identity.vibejson"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proof.splitSource(fixture.root, table, members, group, true); err == nil {
+		t.Fatal("shared route accepted a changed member identity")
 	}
 }
 

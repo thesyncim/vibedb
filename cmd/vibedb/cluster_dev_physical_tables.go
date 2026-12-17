@@ -151,7 +151,11 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 				}
 			}
 		} else {
-			provision, err := buildDevPhysicalTableProvision(table, members, group, completed)
+			proof, err := inspectDevPhysicalTableProof(table, members, group, completed)
+			if err != nil {
+				return fmt.Errorf("%w: physical table %q proof: %v", errDevCluster, table.Table, err)
+			}
+			provision, err := proof.provision(table, group)
 			if err != nil {
 				return fmt.Errorf("%w: physical table %q provision build: %v", errDevCluster, table.Table, err)
 			}
@@ -166,7 +170,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 			// only when the exact prepared identities produce a valid proof.
 			candidate := table
 			candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-			sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, completed, cluster.NodeLog)
+			sourceRaw, sourceErr := proof.splitSource(root, candidate, members, group, cluster.NodeLog)
 			if sourceErr == nil {
 				bundle, sourceErr = gateway.AppendReplicatedTableProvisionBundle(nil, fragment, sourceRaw)
 				if sourceErr != nil {
@@ -524,22 +528,53 @@ func devPhysicalTableMembersAt(cluster devClusterManifest, table devTableProvisi
 	return members, group, nil
 }
 
-func buildDevPhysicalTableProvision(table devTableProvision, members []devClusterMember, group raftmember.GroupKey, completed bool) ([]byte, error) {
+// A fresh table's catalog and split-source proofs describe the same inspected
+// route. Share that inspection for this call only. The split proof still reads
+// and verifies each member's durable preparation and SQL identity.
+type devPhysicalTableProof struct {
+	schema    devTableSchema
+	route     devPreparedRoute
+	endpoints map[distribution.EndpointID]string
+}
+
+func inspectDevPhysicalTableProof(table devTableProvision, members []devClusterMember, group raftmember.GroupKey, completed bool) (devPhysicalTableProof, error) {
+	if len(members) != devClusterRF3 || group == (raftmember.GroupKey{}) {
+		return devPhysicalTableProof{}, errDevCluster
+	}
 	schema, err := devTableSchemaOf(table)
 	if err != nil {
-		return nil, err
+		return devPhysicalTableProof{}, err
 	}
 	endpoints := make(map[distribution.EndpointID]string)
-	name := distribution.DistributionName(table.Distribution)
 	var route devPreparedRoute
-	if completed {
+	physical := members[0].GroupRoot != ""
+	if completed && physical {
 		route, err = plannedDevPhysicalTableRoute(endpoints, table, schema, members, group)
 	} else {
-		route, err = inspectDevPreparedBundleRoute(endpoints, table.artifactStem(), name, "all", table.Table, table.PrimaryKeys, group, replication.Digest{}, true, schema.globals, members)
+		role := "data"
+		if physical {
+			role = table.artifactStem()
+		}
+		route, err = inspectDevPreparedBundleRoute(endpoints, role, distribution.DistributionName(table.distribution()), "all", table.Table, table.PrimaryKeys, group, replication.Digest{}, true, schema.globals, members)
 	}
+	if err != nil {
+		return devPhysicalTableProof{}, err
+	}
+
+	return devPhysicalTableProof{schema: schema, route: route, endpoints: endpoints}, nil
+}
+
+func buildDevPhysicalTableProvision(table devTableProvision, members []devClusterMember, group raftmember.GroupKey, completed bool) ([]byte, error) {
+	proof, err := inspectDevPhysicalTableProof(table, members, group, completed)
 	if err != nil {
 		return nil, err
 	}
+	return proof.provision(table, group)
+}
+
+func (proof *devPhysicalTableProof) provision(table devTableProvision, group raftmember.GroupKey) ([]byte, error) {
+	schema, route, endpoints := proof.schema, proof.route, proof.endpoints
+	name := distribution.DistributionName(table.Distribution)
 	manifest, err := distribution.NewManifest(name, 1, []distribution.Shard{{ID: "all", AllocationGeneration: 1, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, Leaders: route.leaders, Epoch: 1}})
 	if err != nil {
 		return nil, err
@@ -574,25 +609,16 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 	if len(members) != devClusterRF3 || group == (raftmember.GroupKey{}) || table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
 		return nil, errDevCluster
 	}
-	schema, err := devTableSchemaOf(table)
+
+	proof, err := inspectDevPhysicalTableProof(table, members, group, completed)
 	if err != nil {
 		return nil, err
 	}
-	endpoints := make(map[distribution.EndpointID]string)
-	var route devPreparedRoute
-	physical := members[0].GroupRoot != ""
-	if completed && physical {
-		route, err = plannedDevPhysicalTableRoute(endpoints, table, schema, members, group)
-	} else {
-		role := "data"
-		if physical {
-			role = table.artifactStem()
-		}
-		route, err = inspectDevPreparedBundleRoute(endpoints, role, distribution.DistributionName(table.distribution()), "all", table.Table, table.PrimaryKeys, group, replication.Digest{}, true, schema.globals, members)
-	}
-	if err != nil {
-		return nil, err
-	}
+	return proof.splitSource(root, table, members, group, nested)
+}
+
+func (proof *devPhysicalTableProof) splitSource(root string, table devTableProvision, members []devClusterMember, group raftmember.GroupKey, nested bool) ([]byte, error) {
+	schema, route := proof.schema, proof.route
 	globals := schema.globalRelations(len(table.PrimaryKeys))
 	placement := sqldriver.ReplicatedPlacementProfile{
 		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
@@ -890,7 +916,11 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
-	schema := sqldriver.InitialReplicatedRelationSchema{Table: table.Table, PrimaryKeys: slices.Clone(table.PrimaryKeys),
+	triggers, err := sqldriver.ReplicatedDeclaredTriggers(statement.Tree().CreateTable)
+	if err != nil {
+		return devPreparedRoute{}, err
+	}
+	schema := sqldriver.InitialReplicatedRelationSchema{Table: table.Table, PrimaryKeys: slices.Clone(table.PrimaryKeys), Triggers: triggers,
 		LocalIndexes: tableSchema.locals, Schema: definition.Schema}
 	for index, member := range members {
 		node, nodeErr := decodeDev16(member.Node)

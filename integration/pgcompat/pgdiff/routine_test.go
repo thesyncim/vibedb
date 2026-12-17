@@ -78,4 +78,18 @@ func TestLivePostgresRoutines(t *testing.T) {
 	check("DROP FUNCTION public.check_id()", false)
 	check("INSERT INTO pgdiff_log (id) VALUES (-1)", false)
 	check(rows, false)
+	check(`CREATE PROCEDURE public.pgdiff_range(lo INTEGER, hi INTEGER, undo BOOLEAN)
+LANGUAGE plpgsql AS $$
+BEGIN
+  FOR k IN lo..hi LOOP
+    INSERT INTO pgdiff_log (id) VALUES (k);
+  END LOOP;
+  IF undo THEN RAISE EXCEPTION 'undo'; END IF;
+END; $$`, false)
+	check("CALL public.pgdiff_range(5,7,true)", true)
+	check(rows, false)
+	check("CALL public.pgdiff_range(5,7,false)", false)
+	check("CALL public.pgdiff_range(3,5,false)", true)
+	check(rows, false)
+	check("DROP PROCEDURE public.pgdiff_range(INTEGER,INTEGER,BOOLEAN)", false)
 }

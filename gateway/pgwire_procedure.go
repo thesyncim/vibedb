@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -126,6 +127,16 @@ func (p *postgresCall) Close() error {
 	return result
 }
 
+func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sqlfunc.Value) error {
+	bound, err := p.def.BindLocals(index, locals, p.bound)
+	if err != nil {
+		return err
+	}
+	_, err = p.steps[index].Exec(ctx, bound)
+	clear(bound)
+	return err
+}
+
 func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, error) {
 	if err := p.refresh(ctx); err != nil {
 		return driver.Result{}, err
@@ -160,12 +171,16 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 		return driver.Result{}, err
 	}
 	var err error
-	for i, step := range p.steps {
-		bound := p.def.BindStep(i, &values, p.bound)
-		_, err = step.Exec(ctx, bound)
-		clear(bound)
-		if err != nil {
-			break
+	if p.def.IsBlock() {
+		err = p.def.RunBlock(ctx, &values, p)
+	} else {
+		for i, step := range p.steps {
+			bound := p.def.BindStep(i, &values, p.bound)
+			_, err = step.Exec(ctx, bound)
+			clear(bound)
+			if err != nil {
+				break
+			}
 		}
 	}
 	if err == nil {

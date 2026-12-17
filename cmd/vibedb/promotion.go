@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -237,10 +239,18 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		return err
 	}
 	verified := false
-	err = sqldriver.WithLocalImage(j.Source, j.ID, func(tables map[string]sqldriver.ImageTable) error {
+	err = sqldriver.WithLocalImage(j.Source, j.ID, func(tables map[string]sqldriver.ImageTable, definitions sqldriver.ImageProcedures) error {
 		if len(tables) != len(j.Schemas) {
 			return errors.New("provide one declaration per local table")
 		}
+		procedures, err := gateway.EncodePromotionProcedures(j.ID, definitions)
+		if err != nil {
+			return err
+		}
+		if j.Images != nil && !bytes.Equal(j.Procedures, procedures) {
+			return errors.New("procedure definitions changed after interruption, use a fresh root")
+		}
+		j.Procedures = procedures
 		j.Phase = "seeding"
 		j.Completed = 0
 		if err := savePromotion(j); err != nil {

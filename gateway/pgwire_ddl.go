@@ -23,7 +23,8 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 		sqlast.KindRefreshMaterializedView,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
 		sqlast.KindCreateExtension, sqlast.KindDropExtension,
-		sqlast.KindCreateProcedure, sqlast.KindDropProcedure,
+		sqlast.KindCreateProcedure, sqlast.KindDropProcedure, sqlast.KindCreateFunction, sqlast.KindDropFunction,
+		sqlast.KindCreateTrigger, sqlast.KindDropTrigger,
 		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
 		return true
 	}
@@ -93,7 +94,7 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if err := s.requireCapability(serviceauthz.CapabilitySchema); err != nil {
 		return nil, err
 	}
-	if driver.HasInternalReplicatedDDLDirective(text) {
+	if driver.HasInternalReplicatedDDLDirective(text) || referencesPhysicalTrigger(parsed) {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "internal schema DDL directives are reserved")
 	}
 	if err := rejectReplicatedUniqueIndex(text, parsed); err != nil {
@@ -130,25 +131,23 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 		parsed.Kind == sqlast.KindDropSequence
 	isExtensionDDL := parsed.Kind == sqlast.KindCreateExtension ||
 		parsed.Kind == sqlast.KindDropExtension
-	isProcedure := parsed.Kind == sqlast.KindCreateProcedure || parsed.Kind == sqlast.KindDropProcedure
-	if isProcedure && s.backend.ProcedureStore == nil {
-		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "distributed procedure catalog is not configured")
+	isRoutine := routineDDL(parsed.Kind)
+	if isRoutine && s.backend.ProcedureStore == nil {
+		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "distributed routine catalog is not configured")
 	}
-	if !isProcedure && !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil && s.backend.DDLBatch == nil {
+	if !isRoutine && !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil && s.backend.DDLBatch == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
 	table, _ := driver.SchemaJobTarget(parsed)
-	if isProcedure {
+	if triggerDDL(parsed.Kind) && (s.backend.ProcedureStore == nil || strings.HasPrefix(table, triggerJobPrefix)) {
+		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "trigger requires a distributed routine catalog and a user table")
+	}
+	if isRoutine {
 		var err error
-		if parsed.Kind == sqlast.KindCreateProcedure {
-			table, err = driver.ProcedureName(parsed.CreateFunction.Schema, parsed.CreateFunction.Name)
-		} else {
-			table, err = driver.ProcedureName(parsed.DropFunction.Schema, parsed.DropFunction.Name)
-		}
+		table, err = routineJobTarget(parsed)
 		if err != nil {
 			return nil, err
 		}
-		table = "procedure/" + table
 	}
 	p := &postgresDDLStatement{jobTable: strings.Clone(table), postgresWriteStatement: postgresWriteStatement{
 		session: s, text: strings.Clone(text), kind: parsed.Kind,
@@ -180,7 +179,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 		if s.flag.Canceled() {
 			return driver.Result{}, query.ErrCanceled
 		}
-		if p.kind == sqlast.KindCreateExtension || p.kind == sqlast.KindDropExtension || p.kind == sqlast.KindCreateProcedure || p.kind == sqlast.KindDropProcedure {
+		if p.kind == sqlast.KindCreateExtension || p.kind == sqlast.KindDropExtension || routineDDL(p.kind) || triggerDDL(p.kind) {
 			if s.txReadOnly || (s.distTx != nil && s.distTx.ReadOnly()) {
 				return driver.Result{}, fmt.Errorf("%w: cannot execute %s in a read-only transaction", driver.ErrReadOnlyTransaction, p.kind.String())
 			}
@@ -212,7 +211,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 	if err != nil {
 		return driver.Result{}, err
 	}
-	if p.kind == sqlast.KindCreateProcedure || p.kind == sqlast.KindDropProcedure {
+	if routineDDL(p.kind) || triggerDDL(p.kind) {
 		if err := s.checkPlanRBAC(ctx, driver.StatementRBACPlan{Superuser: true, Action: p.kind.String()}); err != nil {
 			return driver.Result{}, err
 		}
@@ -223,11 +222,16 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 	}
 	defer func() { resultErr = j.Complete(ctx, resultErr) }()
 	switch p.kind {
-	case sqlast.KindCreateProcedure, sqlast.KindDropProcedure:
+	case sqlast.KindCreateTrigger, sqlast.KindDropTrigger:
+		return driver.Result{}, p.execTrigger(ctx)
+	case sqlast.KindCreateProcedure, sqlast.KindDropProcedure, sqlast.KindCreateFunction, sqlast.KindDropFunction:
 		var parser sqlast.Parser
 		var parsed sqlast.Statement
 		if err := parser.ParseStatement(&parsed, p.text); err != nil {
 			return driver.Result{}, err
+		}
+		if p.kind == sqlast.KindCreateFunction || p.kind == sqlast.KindDropFunction {
+			return driver.Result{}, s.backend.changeTriggerFunction(ctx, &parsed)
 		}
 		return driver.Result{}, s.backend.changeProcedure(ctx, strings.TrimPrefix(p.jobTable, "procedure/"), &parsed)
 	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindCreateIndex, sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindRefreshMaterializedView:

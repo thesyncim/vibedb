@@ -125,6 +125,67 @@ func (c *Cursor) Position() Position {
 func (c *Cursor) Next(ctx context.Context) (bool, error) {
 	return c.next(ctx, false)
 }
+
+// CatchUp downloads one finite publisher response and syncs its verified
+// frames together. The publisher fixes the end before sending the first
+// frame. Writes arriving later belong to a subsequent call. Memory use is
+// bounded by the largest individual frame. As with Next, use one consumer.
+func (c *Cursor) CatchUp(ctx context.Context) (bool, error) {
+	c.step.Lock()
+	defer c.step.Unlock()
+	if c.unlock == nil {
+		return false, os.ErrClosed
+	}
+	if c.fault != nil {
+		return false, c.fault
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c.local != nil {
+		return false, errors.New("catch-up requires a remote journal")
+	}
+	// A previous Next or Follow may have an open, possibly unbounded,
+	// response. Resume exactly at the last durable position.
+	if c.response != nil {
+		c.response.Close()
+		c.response = nil
+	}
+	ok, err := c.receive(ctx, false)
+	if err != nil || !ok || c.response == nil {
+		return ok, err // idle, failed, or a new base
+	}
+	defer func() {
+		c.response.Close()
+		c.response = nil
+	}()
+	for {
+		if _, e := c.log.f.WriteAt(c.log.buf, c.log.pos.End); e != nil {
+			c.fault = e
+			return false, e
+		}
+		c.log.advance()
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if err = c.log.read(c.response); err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			break
+		}
+	}
+	// Even a failed network read can follow a complete verified prefix.
+	// Publish only after its barrier. A failed disk write or sync requires
+	// reopening the log and validating the chain before any further read.
+	if e := c.log.f.Sync(); e != nil {
+		c.fault = e
+		return false, errors.Join(err, e)
+	}
+	c.publish(false)
+	return true, err
+}
+
 func (c *Cursor) next(ctx context.Context, follow bool) (bool, error) {
 	return c.advance(ctx, follow, false)
 }

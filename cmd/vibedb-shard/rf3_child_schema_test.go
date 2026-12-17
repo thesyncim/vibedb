@@ -120,3 +120,24 @@ func TestRF3RenderRetainedCreateTablePreservesFKSerialIdentityAndNamedChecks(t *
 		t.Fatalf("rf3RetainedCreateTableMatches accepted stale CREATE TABLE missing SERIAL/IDENTITY/FK/named CHECK")
 	}
 }
+
+func TestRF3RenderRetainedTrigger(t *testing.T) {
+	info := sqldriver.TableInfo{Name: "orders", PrimaryKey: "/id", Columns: []sqldriver.ColumnInfo{
+		{Path: "/id", Types: sqlast.TypeInteger, Required: true},
+		{Path: "/amount", Types: sqlast.TypeInteger, Required: true},
+	}, Triggers: []sqldriver.TriggerInfo{{Name: "guard", Function: "check_amount", Predicate: `"amount" < 0`, Message: "negative amount"}}}
+	rendered, err := rf3RenderRetainedCreateTable(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rf3RetainedCreateTableMatches(rendered, info) {
+		t.Fatalf("mismatched child %s", rendered)
+	}
+	if err = sqldriver.ValidateReplicatedChildSchemaDefinition("orders", []string{"/id"}, rendered, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	info.Triggers[0].Message = "modified"
+	if rf3RetainedCreateTableMatches(rendered, info) {
+		t.Fatal("child retained stale trigger")
+	}
+}

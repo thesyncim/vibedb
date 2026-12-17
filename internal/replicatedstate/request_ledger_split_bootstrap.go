@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -67,10 +68,10 @@ func (m *Machine) BootstrapRequestLedgerSplit(ctx context.Context, source *Machi
 	if err != nil {
 		return zero, err
 	}
-	return m.importLedgerSplit(ctx, pair, drain, j, lhs, rhs, scratch, false)
+	return m.importLedgerSplit(ctx, pair, drain, j, lhs, rhs, &ledgerReleaseWorkspace{scratch: scratch}, false)
 }
 
-func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplitPair, drain routegate.DrainRecord, j *RequestLedgerSplitJournal, lhs, rhs *durable.Table, scratch *RequestLedgerSplitScratch, private bool) (RequestLedgerBootstrapProof, error) {
+func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplitPair, drain routegate.DrainRecord, j *RequestLedgerSplitJournal, lhs, rhs *durable.Table, work *ledgerReleaseWorkspace, private bool) (RequestLedgerBootstrapProof, error) {
 	var zero RequestLedgerBootstrapProof
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -112,14 +113,8 @@ func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplit
 		pending := proof
 		pending.drain = routegate.DrainRecord{}
 		marker := ledgerImportStatus(pending.GateStatus())
-		if !scratch.witnessed(m, image, marker) {
-			if err = m.stageLedgerRows(ctx, image, stage, scratch, marker); err != nil {
-				return zero, err
-			}
-			if err = m.verifyChildRows(ctx, image, scratch); err != nil {
-				return zero, err
-			}
-			scratch.rememberChild(m, image, marker)
+		if err = work.verify(ctx, m, image, marker, stage); err != nil {
+			return zero, err
 		}
 		if private {
 			return zero, nil
@@ -127,46 +122,94 @@ func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplit
 		if err = m.releaseLedgerChild(ctx, image, status); err != nil {
 			return zero, err
 		}
-		scratch.rememberChild(m, image, status)
+		if work.mu != nil {
+			work.mu.Lock()
+		}
+		work.scratch.rememberChild(m, status, nil)
+		if work.mu != nil {
+			work.mu.Unlock()
+		}
 	} else if private || m.routeGate.Status() != status {
 		return zero, ErrInconsistentSnapshot
 	}
 	if m.state.RequestLedgerRows != image.Rows || m.state.RequestLedgerResidentBytes != image.ResidentBytes || m.state.RequestLedgerReservedBytes != image.ReservedBytes || m.state.RequestLedgerAckRows != image.AckRows || m.state.RequestLedgerAckBytes != image.AckBytes {
 		return zero, ErrInconsistentSnapshot
 	}
-	if !scratch.witnessed(m, image, status) {
-		if err = m.verifyChildRows(ctx, image, scratch); err != nil {
-			return zero, err
-		}
-		scratch.rememberChild(m, image, status)
+	if err = work.verify(ctx, m, image, status, nil); err != nil {
+		return zero, err
 	}
 	return proof, nil
 }
 
-type ledgerChildWitness struct {
-	table      *durable.Table
-	generation uint64
-	identity   routegate.Identity
+// Share the large scan buffers across all six stores. The lock protects only
+// witnesses and reconciliation. Each member releases its own durable root
+// without holding the lock, so independent metadata commits can overlap.
+type ledgerReleaseWorkspace struct {
+	mu      *sync.Mutex
+	scratch *RequestLedgerSplitScratch
 }
 
-func (s *RequestLedgerSplitScratch) witnessed(m *Machine, image RequestLedgerSplitImage, status routegate.Status) bool {
-	if m.routeGate.Status() != status || m.system.Table.Len() != image.Rows+2 {
+func (work *ledgerReleaseWorkspace) verify(ctx context.Context, m *Machine, image RequestLedgerSplitImage, status routegate.Status, stage *durable.Table) error {
+	if work.mu != nil {
+		work.mu.Lock()
+		defer work.mu.Unlock()
+	}
+	scratch := work.scratch
+	if scratch.witnessed(m, image, status, stage) {
+		return nil
+	}
+	if stage != nil {
+		if err := m.stageLedgerRows(ctx, image, stage, scratch, status); err != nil {
+			return err
+		}
+	}
+	if err := m.verifyChildRows(ctx, image, scratch); err != nil {
+		return err
+	}
+	scratch.rememberChild(m, status, stage)
+	return nil
+}
+
+type ledgerChildWitness struct {
+	table, stage                *durable.Table
+	generation, stageGeneration uint64
+	identity                    routegate.Identity
+}
+
+func (s *RequestLedgerSplitScratch) witnessed(m *Machine, image RequestLedgerSplitImage, status routegate.Status, stage *durable.Table) bool {
+	actual := m.routeGate.Status()
+	if m.system.Table.Len() != image.Rows+2 {
 		return false
 	}
 	for i := range s.children {
 		w := &s.children[i]
-		if w.table == m.system.Table && w.generation == w.table.Generation() && w.identity == status.Drain.Identity {
+		if w.table != m.system.Table || w.generation != w.table.Generation() || w.identity != actual.Drain.Identity {
+			continue
+		}
+		if actual == status {
 			return true
+		}
+		// The digest includes the source fence. A write to the other half
+		// changes both pending identities, even when this half is byte-for-
+		// byte unchanged. Only bridge an active private gate when both
+		// the verified stage and this replica still have the exact same
+		// handles and generations. Never substitute a final release receipt.
+		if stage != nil && stage == w.stage && w.stageGeneration == stage.Generation() && ledgerImportActive(actual) {
+			actual.Drain.Identity = status.Drain.Identity
+			return actual == status
 		}
 	}
 	return false
 }
 
-func (s *RequestLedgerSplitScratch) rememberChild(m *Machine, image RequestLedgerSplitImage, status routegate.Status) {
+func (s *RequestLedgerSplitScratch) rememberChild(m *Machine, status routegate.Status, stage *durable.Table) {
 	for i := range s.children {
 		w := &s.children[i]
 		if w.table == nil || w.table == m.system.Table {
-			*w = ledgerChildWitness{m.system.Table, m.system.Table.Generation(), status.Drain.Identity}
+			*w = ledgerChildWitness{table: m.system.Table, generation: m.system.Table.Generation(), identity: status.Drain.Identity, stage: stage}
+			if stage != nil {
+				w.stageGeneration = stage.Generation()
+			}
 			return
 		}
 	}

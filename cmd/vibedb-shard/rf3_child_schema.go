@@ -64,7 +64,7 @@ func rf3TablePrimaryKeys(table sqldriver.TableInfo) []string {
 
 func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 	pkPtrs := rf3TablePrimaryKeys(table)
-	if len(table.Triggers) != 0 || table.Name == "" || len(pkPtrs) == 0 || len(table.Columns) == 0 {
+	if table.Name == "" || len(pkPtrs) == 0 || len(table.Columns) == 0 {
 		return "", errRF3Serving
 	}
 	var b strings.Builder
@@ -140,6 +140,17 @@ func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 			b.WriteString(trimmed)
 			b.WriteByte(')')
 		}
+	}
+	for _, tr := range table.Triggers {
+		name, chk, err := sqldriver.ReplicatedTriggerCheck(tr)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(", CONSTRAINT ")
+		b.WriteString(rf3QuoteIdentifier(name))
+		b.WriteString(" CHECK (")
+		b.WriteString(chk)
+		b.WriteByte(')')
 	}
 	for _, fk := range table.ForeignKeys {
 		if len(fk.Columns) == 0 || fk.RefTable == "" {
@@ -225,7 +236,7 @@ func rf3DefaultFKName(table string, cols []string, existing []string) string {
 
 func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool {
 	statement, err := sqlast.ParseStatement(text)
-	if err != nil || len(table.Triggers) != 0 || statement.CreateTable == nil || statement.CreateTable.Table != table.Name {
+	if err != nil || statement.CreateTable == nil || statement.CreateTable.Table != table.Name {
 		return false
 	}
 	gotPKs := make([]string, 0, len(statement.CreateTable.PrimaryKey))
@@ -289,6 +300,13 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 			}
 			wantChecks = append(wantChecks, rf3NormalizedCheck{name: cname, sql: trimmed})
 		}
+	}
+	for _, tr := range table.Triggers {
+		name, chk, err := sqldriver.ReplicatedTriggerCheck(tr)
+		if err != nil {
+			return false
+		}
+		wantChecks = append(wantChecks, rf3NormalizedCheck{name: name, sql: chk})
 	}
 	cmpCheck := func(a, b rf3NormalizedCheck) int {
 		if c := strings.Compare(a.name, b.name); c != 0 {

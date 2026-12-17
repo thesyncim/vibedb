@@ -279,10 +279,9 @@ also retains recipes recovered from disk.
 
 Upgrade all voters before starting a split. Every voter must understand
 the permanent freeze, terminal ACK reservations and split receipts.
-The provisioning owner supplies
-two pre-enrolled private RF3 groups, a durable topology session, a source
-machine and an idempotent startup callback. Keep the mapping from system
-files to voter slots stable across restarts.
+Enroll two private RF3 groups in the catalog. Supply a durable topology
+session and the source machine. Keep the mapping from system files to
+voter slots stable across restarts.
 
 On Unix, give [`RequestLedgerSplitController.Run`](../../gateway/replicated_request_ledger_split_controller.go)
 a [`Workspace`](../../gateway/replicated_request_ledger_split_workspace.go)
@@ -293,7 +292,39 @@ an authenticated plan before freezing the source. It checks group bindings,
 range identities and voter order against the current catalog on reopen.
 The same workspace cannot run two transfers concurrently.
 
-After a restart, call `Run` with the same workspace and reopened machines.
+To schedule splits automatically, register the prepared controllers in
+`gatewayruntime.Config.LedgerSplits`. The [scheduler](../../gateway/replicated_request_ledger_split_schedule.go)
+checks each enrolled source at startup and on the controller interval.
+It starts a transfer when resident and reserved bytes reach 80% of
+capacity after subtracting the cleanup reserve. A saved plan or permanent
+freeze triggers recovery even below that threshold. Each pass runs at
+most one transfer and rotates through the enrolled ranges.
+
+With a controller lease, the current holder rechecks its epoch before
+freezing the source, starting successors and publishing ownership. A
+replacement needs access to the matching plan, stores and keys. The lease
+does not move the files to another host. The source remains fenced during
+final verification and any retries after freeze.
+
+For local provisioning, enroll fresh members at incarnation 1. Configure
+[`Voters`](../../gateway/replicated_request_ledger_split_voters.go) with a
+capacity budget, six persistent WAL keys in catalog order and an
+`Attach` callback. Leave `Successors` and `StartSuccessors` empty. The
+controller creates a WAL and SQL store per voter inside the workspace,
+authenticates their identities on reopen and checks the pairs before
+freeze. A missing voter directory after freeze requires repair. Recreating
+a member could lose a durable vote. Keep these directories while the
+groups serve traffic. The authenticated host must accept all six runtimes
+together, own them after success and restore serving groups on normal
+startup. Retain the same `Voters` instance across live publication retries.
+A restart can reclaim an incarnation only while its WAL is pristine.
+After a voter persists Raft activity, a process failure before publication
+requires host recovery with a new certified incarnation.
+For externally managed storage, supply the six `Successors` and an
+idempotent `StartSuccessors` callback instead.
+
+To resume private staging, call `Run` with the same workspace and voter
+keys or reopened machines.
 Leave `Plan` empty to recover the saved plan. A verified permanent freeze
 allows a replacement controller to resume without the original topology
 session. If using the original session, the controller settles any matching
@@ -312,8 +343,9 @@ pending freeze command. Without a workspace, retain the plan and supply
    transactions and execution pins block this step. Terminal requests
    awaiting acknowledgment move with their reserved space. Their ACK
    tokens remain valid after the successor restarts. After a
-   successful freeze the parent cannot accept new ledger writes. Never release its gate. An intervening
-   ledger write invalidates reuse of the earlier source cut.
+   successful freeze the parent cannot accept new ledger writes. Never
+   release its gate. An intervening ledger write invalidates reuse of
+   the earlier source cut.
 4. The controller verifies all six child roots, starts the private voters
    and checks linearizable reads of the frozen parent and both child gate
    records. A witnessed catalog compare-and-swap transfers ownership.
@@ -325,8 +357,8 @@ it observes the new certified range. It preserves the request identity and
 rebuilds the pin for the successor. A lost response still requires outcome
 resolution. An unrelated catalog change cannot authorize a second Create.
 
-The controller runs on demand. The caller still provisions voter storage and
-starts the voters. The affected range can wait between freeze and publication.
+Local provisioning does not place files on remote hosts. The affected
+range can wait between freeze and publication.
 Cancellation after the permanent fence requires resuming the transfer.
 
 ## Direct write retries after a split
@@ -362,15 +394,19 @@ Later splits carry the proof path without copying all earlier archives.
 If no reachable voter has the receipt, or an older catalog lacks a needed
 link, the outcome remains unknown.
 
-On an Apple M4 Max, verifying one, four or eight split links allocated
-zero bytes in the warmed benchmark. This excludes catalog traversal and
-receipt I/O. A separate loopback test of a single proof read over a
-reused mutual TLS stream, including the archive read, measured zero
-allocations after warmup. It excludes challenge construction and pool
-checkout. The bounded pool falls back to allocating cancellation hooks
-under contention. A fresh TLS connection still allocates. The full cold
-56 KiB archive benchmark includes synchronization of both file and
-directory and used about 1,300 allocations per transfer.
+The [loopback receipt benchmark](../../cmd/vibedb-shard/rf3_receipt_lookup_test.go)
+measures a single proof read including the archive read. It excludes
+challenge construction and pool checkout. On an Apple M4 Max, a reused
+mutual TLS stream allocated zero bytes after warmup. Pool contention can
+still allocate cancellation hooks.
+
+Fresh connections reuse the parsed local leaf and omit a trailing
+self-signed CA from the wire. Each handshake still verifies the peer chain
+against the current roots. With a leaf and self-signed CA on both sides,
+a fresh dial and proof read dropped from about 1,273 to 1,139 allocations
+(165 kB to 150 kB). The [56 KiB archive benchmark](../../cmd/vibedb-shard/rf3_split_receipts_test.go)
+dropped from about 1,300 to 1,164 allocations. It includes a new mutual TLS
+connection and syncs both the file and directory. It excludes source export.
 
 ## Limitations
 

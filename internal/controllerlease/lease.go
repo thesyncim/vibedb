@@ -263,6 +263,7 @@ type Elector struct {
 	record        LeaseRecord
 	localDeadline time.Time
 	leaderCancel  context.CancelFunc
+	leaderContext context.Context
 	leaderDone    chan struct{}
 }
 
@@ -304,6 +305,25 @@ func (e *Elector) Lease() (uint64, bool) {
 		return 0, false
 	}
 	return e.record.Epoch, true
+}
+
+// BindEpoch interrupts a long control operation on step-down, preserving
+// caller cancellation and credentials. VerifyEpoch is still required at
+// irreversible boundaries because a local deadline can expire before Step.
+func (e *Elector) BindEpoch(ctx context.Context, epoch uint64) (context.Context, context.CancelFunc, error) {
+	if ctx == nil || e == nil || epoch == 0 {
+		return nil, nil, ErrStaleEpoch
+	}
+	e.mu.Lock()
+	leader := e.leaderContext
+	active := leader != nil && !e.localExpiredLocked(e.cfg.Clock()) && e.record.Epoch == epoch
+	e.mu.Unlock()
+	if !active || leader.Err() != nil {
+		return nil, nil, ErrStaleEpoch
+	}
+	child, cancel := context.WithCancel(WithEpoch(ctx, epoch))
+	stop := context.AfterFunc(leader, cancel)
+	return child, func() { stop(); cancel() }, nil
 }
 
 // VerifyEpoch reports whether this Elector still holds a valid, unexpired
@@ -482,6 +502,7 @@ func (e *Elector) becomeLeader(parent context.Context, rec LeaseRecord, localDea
 	e.record = rec
 	e.localDeadline = localDeadline
 	e.leaderCancel = cancel
+	e.leaderContext = leaderCtx
 	e.leaderDone = done
 	onAcquire := e.cfg.OnAcquire
 	e.mu.Unlock()
@@ -508,6 +529,7 @@ func (e *Elector) stepDown() {
 	e.holding = false
 	e.localDeadline = time.Time{}
 	e.leaderCancel = nil
+	e.leaderContext = nil
 	e.leaderDone = nil
 	onLose := e.cfg.OnLose
 	e.mu.Unlock()

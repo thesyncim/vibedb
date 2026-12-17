@@ -107,7 +107,7 @@ func (c *PageCache) moveDirtyGenerationLocked(index int, previous, next uint64) 
 
 func (c *PageCache) countUnfencedLocked(index int, span uint8, delta int) {
 	c.unfencedExtents += delta
-	if span == 1 && c.frames[index].key.kind == PageOverflow {
+	if span == 1 && c.frames[index].kind() == PageOverflow {
 		c.unfencedValuePages += delta
 	}
 }

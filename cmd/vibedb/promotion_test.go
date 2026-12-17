@@ -75,6 +75,7 @@ func TestPromotion(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path, schema := promotionFixture(t, dir)
+	localExec(t, path, "CREATE PROCEDURE imported(k TEXT) LANGUAGE SQL AS $$ INSERT INTO dev_local (id,kind) VALUES ($1,'retained') $$")
 	root := filepath.Join(dir, "rf3")
 	ports, err := reserveDevPorts(1)
 	if err != nil {
@@ -131,7 +132,19 @@ func TestPromotion(t *testing.T) {
 }
 
 func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
-	checkPromotionRead(t, root, listen, shard, promotionRead{"SELECT id FROM dev_local WHERE kind = 'b'", "a"})
+	checkPromotionRead(t, root, listen, shard,
+		promotionRead{"SELECT id FROM dev_local WHERE kind = 'b'", "a"},
+		promotionRead{"CALL imported('replayed')", "CALL"},
+		promotionRead{"SELECT kind FROM dev_local WHERE id = 'replayed'", "retained"},
+		promotionRead{"DROP PROCEDURE imported(TEXT)", "DROP PROCEDURE"},
+	)
+	// Restart the quorum from the original job. A repeated import would
+	// resurrect the dropped definition and make CREATE fail.
+	checkPromotionRead(t, root, listen, shard,
+		promotionRead{"CREATE PROCEDURE imported(k TEXT) LANGUAGE SQL AS $$ INSERT INTO dev_local (id,kind) VALUES ($1,'fresh') $$", "CREATE PROCEDURE"},
+		promotionRead{"CALL imported('new')", "CALL"},
+		promotionRead{"SELECT kind FROM dev_local WHERE id = 'new'", "fresh"},
+	)
 }
 
 type promotionRead struct{ query, want string }

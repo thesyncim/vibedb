@@ -330,15 +330,27 @@ func runServeNode(args []string) int {
 		}
 		promotionJobID = job.ID
 	} else {
-		if e := dbimage.CheckManifest(*manifestPath); e != nil {
+		job, e := dbimage.CheckNodeManifest(*manifestPath)
+		if e != nil {
 			fmt.Fprintln(os.Stderr, e)
 			return 1
+		}
+		if len(job.Procedures) != 0 {
+			promotionJobID = job.ID
 		}
 	}
 	manifest, err := loadRF3Manifest(*manifestPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error RF3 node manifest: %v\n", err)
 		return 2
+	}
+	if promotionJobID != "" {
+		manifest.promotionJobID = promotionJobID
+		manifest.promotionManifest, err = filepath.Abs(*manifestPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
 	manifest.PITR = pitrCfg
 	if manifest.NodeLog == nil || len(manifest.Groups) == 0 && manifest.NodeIncarnation == 0 {
@@ -402,8 +414,6 @@ func runServeNode(args []string) int {
 		manifest.promotionGate = gate
 		advance := make(chan struct{})
 		manifest.promotionAdvance = advance
-		manifest.promotionJobID = promotionJobID
-		manifest.promotionManifest = *manifestPath
 		go func() {
 			defer stop()
 			var b [1]byte
@@ -655,6 +665,10 @@ func prepareRF3EmbeddedGateway(
 	}
 	if config.MaxHandshakes == 0 {
 		config.MaxHandshakes = 64
+	}
+	if manifest.promotionManifest != "" && !config.ControlParticipantOnly {
+		config.PromotionRoot = filepath.Dir(filepath.Dir(manifest.promotionManifest))
+		config.PromotionJob = manifest.promotionJobID
 	}
 	return &rf3EmbeddedGateway{config: config, remote: remote, client: client}, nil
 }

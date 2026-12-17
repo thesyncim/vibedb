@@ -14,9 +14,7 @@ import (
 
 // Each immutable binding carries the resolved predicate so recovery and
 // validation never depend on an external function registry or its lifetime.
-type triggerMeta struct {
-	Name, Function, Predicate, Message string
-}
+type triggerMeta = TriggerInfo
 
 var errTriggerDependency = &wasmFuncError{"2BP01", "drop dependent triggers before altering the table"}
 

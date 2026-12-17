@@ -215,6 +215,26 @@ func (w *ledgerWorkspace) openTable(i int, name string, create bool) error {
 	return err
 }
 
+func loadLedgerSplitPlan(root *os.Root, name string, base *Snapshot, key [32]byte) (RequestLedgerSplit, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return RequestLedgerSplit{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != splitPlanBytes {
+		return RequestLedgerSplit{}, ErrReplicatedCatalog
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return RequestLedgerSplit{}, err
+	}
+	var raw [splitPlanBytes]byte
+	_, err = io.ReadFull(f, raw[:])
+	if err = errors.Join(err, f.Close()); err != nil {
+		return RequestLedgerSplit{}, err
+	}
+	return decodeSplitPlan(base, &raw, key)
+}
+
 func (w *ledgerWorkspace) open(ctx context.Context, ws *RequestLedgerSplitWorkspace, base *Snapshot, plan RequestLedgerSplit) (RequestLedgerSplit, error) {
 	var zero RequestLedgerSplit
 	if ws.Directory == "" || ws.Key == ([32]byte{}) || !catalogDurabilitySupported() {
@@ -248,30 +268,14 @@ func (w *ledgerWorkspace) open(ctx context.Context, ws *RequestLedgerSplitWorksp
 	if err != nil {
 		return zero, err
 	}
-	var raw [splitPlanBytes]byte
 	file := "plan"
-	info, err = w.root.Lstat(file)
+	saved, err := loadLedgerSplitPlan(w.root, file, base, ws.Key)
 	if errors.Is(err, os.ErrNotExist) {
 		file = "plan.pending"
-		info, err = w.root.Lstat(file)
+		saved, err = loadLedgerSplitPlan(w.root, file, base, ws.Key)
 	}
 	create := errors.Is(err, os.ErrNotExist) && first
 	if !create {
-		if err != nil {
-			return zero, err
-		}
-		if !info.Mode().IsRegular() || info.Size() != splitPlanBytes {
-			return zero, ErrReplicatedCatalog
-		}
-		f, err := w.root.Open(file)
-		if err != nil {
-			return zero, err
-		}
-		_, err = io.ReadFull(f, raw[:])
-		if err = errors.Join(err, f.Close()); err != nil {
-			return zero, err
-		}
-		saved, err := decodeSplitPlan(base, &raw, ws.Key)
 		if err != nil {
 			return zero, err
 		}
@@ -295,7 +299,7 @@ func (w *ledgerWorkspace) open(ctx context.Context, ws *RequestLedgerSplitWorksp
 				return zero, ErrReplicatedCatalogConflict
 			}
 		}
-		raw = encodeSplitPlan(plan, &t, ws.Key)
+		raw := encodeSplitPlan(plan, &t, ws.Key)
 		if err = w.root.Remove("plan.creating"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return zero, err
 		}

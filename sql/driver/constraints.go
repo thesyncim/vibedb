@@ -721,6 +721,12 @@ func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, m
 // document using the native compiled predicate engine. Per SQL 3-valued logic,
 // TRUE and NULL pass; only FALSE violates the CHECK constraint.
 func validateCheckConstraints(meta *tableMeta, document []byte) error {
+	return validateRowChecks(meta, document, true)
+}
+
+// A schema shadow contains old rows and writes committed before publication.
+// BEFORE triggers apply only to mutations under the published schema.
+func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool) error {
 	if meta == nil || len(meta.Checks)+len(meta.Triggers) == 0 {
 		return nil
 	}
@@ -728,7 +734,11 @@ func validateCheckConstraints(meta *tableMeta, document []byte) error {
 	if cc == nil || len(cc.checks) == 0 {
 		return nil
 	}
-	for i := range cc.checks {
+	first := 0
+	if !fireTriggers {
+		first = len(meta.Triggers)
+	}
+	for i := first; i < len(cc.checks); i++ {
 		check := &cc.checks[i]
 		if check.runner.compileErr != nil {
 			return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, check.runner.compileErr)

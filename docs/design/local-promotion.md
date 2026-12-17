@@ -166,6 +166,28 @@ destination. A cancelled wait can leave a private staged copy and a
 readiness record. Keep it until the transfer is resolved. This hands off
 one writable database.
 
+### Verify handoff under a network partition
+
+The [snapshot promotion workflow](../../.github/workflows/snapshot-promotion.yml)
+boots a publisher, two mirrors and a control ledger as four Linux guests on
+one GitHub Actions runner. Each guest has its own kernel and ext4 disk.
+The guests share a private bridge without an uplink. Snapshot transfers
+use HTTPS and a fresh bearer token. Ledger connections use mutual TLS.
+The workflow generates credentials per run and uploads only test logs.
+
+The test drops packets in both directions for one mirror. It checks that
+the isolated mirror stays at its last complete position while the other
+receives a transaction. After healing the link, the test waits for both
+mirrors to agree, stops one mirror and commits another transaction. It then
+requests a fenced handoff, stops the publisher after release and verifies
+replay and a new write on the promoted database.
+
+Run the workflow manually to repeat the test. The evidence includes four
+distinct kernel boot IDs, packet-drop counters and journal positions.
+This checks a planned handoff on independent virtual hosts. It does not
+simulate independent physical machine failures or qualify RF3 election
+latency.
+
 ## Bootstrap RF3 from a live publisher
 
 Use this path to prepare a new three-process cluster on a separate host
@@ -224,6 +246,17 @@ For a final window that spans multiple tables, two workers can propose
 independent groups concurrently. They share the same 64 KiB window.
 The supervisor advances only after both workers acknowledge their writes.
 
+The supervisor uses `Cursor.CatchUp(ctx)` to read one fixed HTTPS response.
+The mirror validates each WAL frame, reuses its buffer and syncs once
+before publishing the new position. If the connection breaks, the mirror
+retains the verified prefix. Retry from `Position()`. Use `Next` for one
+commit at a time and `Follow` for a continuous feed.
+
+For eight pending commits, five iterations of `BenchmarkJournalCatchUp`
+on an Apple M4 Max took 41.3 ms and 171 allocations per batch using
+`Next`, versus 6.35 ms and 99 allocations using `CatchUp`. These numbers
+cover downloading and syncing the mirror. They exclude Raft apply.
+
 If a final suffix arrives during fencing, the publisher can record the
 durable source fence in the ledger while the candidates copy that suffix.
 The new `fenced` ticket permits a candidate to claim only the exact verified
@@ -246,23 +279,19 @@ acknowledged insert. The `active-us` measurement ends at ownership transfer.
 
 The table reports median milliseconds from the last acknowledged source
 write in three paired runs of `BenchmarkPromotionContinuous` against
-`e444f98b0` on an Apple M4 Max (macOS, three processes, `GOMAXPROCS=6`).
-The order was reversed in the second pair. Builds and disk tests overlapped
-these runs. The first RF3 write took 114–328 ms on the updated build.
-Use these results as local samples. They do not establish a latency bound.
+`e70eb23e9` on an Apple M4 Max (macOS, three processes, `GOMAXPROCS=6`).
+The order was reversed in the second pair. Each sample starts a new cluster.
+These local measurements do not establish a latency bound.
 
 | Workload | Ownership active before | Active after | First RF3 write before | First RF3 write after |
 | --- | ---: | ---: | ---: | ---: |
-| One table | 152 | 65 | 232 | 117 |
-| Two tables, one receiving updates | 162 | 135 | 247 | 211 |
-| Atomic updates to both tables | 189 | 111 | 291 | 180 |
+| One table | 62.1 | 62.0 | 105.5 | 106.5 |
+| Two tables, one receiving updates | 65.2 | 62.0 | 117.6 | 123.7 |
+| Atomic updates to both tables | 64.1 | 70.0 | 115.3 | 108.7 |
 
-In one quieter repeat, ownership took 74, 73 and 85 ms before the change
-and 70, 65 and 70 ms afterward, in the same workload order. The first
-RF3 acknowledgement went from 123 to 130 ms, 142 to 148 ms and 143 to
-122 ms. The two single-table write workloads still showed a small
-end-to-end regression in that repeat. All three succeeded on the first
-client attempt.
+All 18 runs acknowledged the first client attempt. The median time to the
+first write fell for atomic updates and rose for the other two workloads.
+Faster mirror sync alone did not consistently reduce client downtime.
 
 Cold provisioning reuses verified catalog and directory data, writes
 manifests with generated encoders and reads bounded metadata directly on
@@ -271,14 +300,16 @@ build with `/usr/bin/time -l` measured the following costs.
 
 | Metric | Before | After |
 | --- | ---: | ---: |
-| Go allocations | 23,538 | 19,308 |
-| Cumulative allocated bytes | 20,187,608 | 19,684,776 |
-| Maximum resident set size | 61.75 MiB | 62.03 MiB |
-| macOS peak memory footprint | 35.53 MiB | 33.97 MiB |
+| Total time | 5.52 s | 4.55 s |
+| Cutover without serving | 27.96 ms | 30.01 ms |
+| Go allocations | 19,306 | 17,173 |
+| Cumulative allocated bytes | 19,555,472 | 17,377,312 |
+| Maximum resident set size | 61.45 MiB | 62.47 MiB |
+| macOS peak memory footprint | 34.41 MiB | 34.83 MiB |
 
 Allocation counts cover the timed benchmark only. Memory peaks include
 fixture setup and the test runner. These are process measurements, not
-cluster totals. Peak RSS was essentially flat. Remaining costs include
+cluster totals. Peak RSS rose by 1.02 MiB. Remaining costs include
 certificate creation, schema and manifest decoding, and page cache
 metadata. The cold benchmark ends before the cluster serves traffic.
 The continuous samples include local disk syncs and a new `psql` process.
@@ -330,12 +361,16 @@ retry after catch-up. Close the cursor after release.
 ## Save, sync and restore offline
 
 The offline CLI and promotion accept ordinary durable SQL tables with
-primary keys and local exact secondary indexes. Local procedure and trigger
-function definitions cannot move into the RF3 catalog during promotion.
-The command rejects such catalogs before activation. Live local snapshots
-preserve both kinds of definitions for restore to a local database.
-Resolve unfinished jobs
-first. Views, sequences, roles, foreign keys, checks, columnar tables and
+primary keys and local exact secondary indexes. Both online and offline
+promotion capture local procedure definitions with the table image.
+The checksummed job carries these definitions to the RF3 catalog. Before
+serving clients, the gateway imports the definitions and records a digest.
+Retrying an interrupted import uses the same identities. Once the digest is
+present, restarting a node preserves subsequent replacements and drops.
+The entire job including schemas and procedure records must fit in 4 MiB.
+
+Promotion rejects local trigger functions and bindings. Live local snapshots
+preserve them for restore to a local database. Resolve unfinished jobs first. Views, sequences, roles, foreign keys, checks, columnar tables and
 unique secondary indexes are unsupported on this path.
 
 ```sh

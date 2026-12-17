@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -503,7 +504,7 @@ func TestPageCacheSpanAwareReservationEvictsOneColdWindow(t *testing.T) {
 		frame := &cache.frames[index]
 		frame.referenced.Store(true)
 		frame.hits.Store(100)
-		hotKeys = append(hotKeys, frame.key)
+		hotKeys = append(hotKeys, frame.loadKey())
 	}
 	// The next two windows each expose one cold frame to the old frame-at-a-
 	// time clock before two referenced frames. The fourth window is uniformly
@@ -1031,11 +1032,11 @@ func TestPageCacheNonPowerOfTwoDocumentExtentDemandAndEviction(t *testing.T) {
 				if frame.state.Load() == pageCacheReady {
 					ready++
 					if int(frame.reservationSpan) != test.logicalPages ||
-						frame.key.length != length {
+						frame.length() != length {
 						cache.mu.Unlock()
 						t.Fatalf(
 							"head reservation = %d pages for %d-byte extent",
-							frame.reservationSpan, frame.key.length,
+							frame.reservationSpan, frame.length(),
 						)
 					}
 				}
@@ -1361,14 +1362,11 @@ func assertPointerFree(t *testing.T, typ reflect.Type) {
 func TestPageCacheFrameControlIsPointerFree(t *testing.T) {
 	frameType := reflect.TypeFor[pageCacheFrame]()
 	assertPointerFree(t, frameType)
-	// Two lines: the lock-free pin discipline needs epoch plus a full-key
-	// shadow (40 bytes) that no single-line layout can absorb beside the
-	// 32-byte key. The first line carries the entire fast path
-	// (epoch/pins/state/shadow/flags/hits/referenced); the key and
-	// lock-held fields live on the second line.
-	if frameType.Size() > 128 {
-		t.Fatalf("pageCacheFrame is %d bytes, want at most two cache lines", frameType.Size())
+	// One full atomic key serves the pin path and the locked readers.
+	if frameType.Size() > 88 {
+		t.Fatalf("pageCacheFrame is %d bytes, want at most 88", frameType.Size())
 	}
+	assertPointerFree(t, reflect.TypeFor[atomic.Uint32]())
 	assertPointerFree(t, reflect.TypeFor[pageCacheRingLoad]())
 	linkType := reflect.TypeFor[pageCacheBlockLink]()
 	assertPointerFree(t, linkType)
@@ -1762,7 +1760,7 @@ func TestPageCacheSeparatesReusedOffsetGenerations(t *testing.T) {
 		t.Fatalf("generation dirty queue = %d, want 2", len(cache.dirtyFrames))
 	}
 	cache.MarkDurable(2)
-	if len(cache.dirtyFrames) != 1 || cache.dirtyFrames[0].generation != 3 {
+	if len(cache.dirtyFrames) != 1 || cache.frames[cache.dirtyFrames[0]].dirty != 3 {
 		t.Fatalf("partial durability queue = %+v", cache.dirtyFrames)
 	}
 	oldLease, err := cache.Acquire(refs[0])
@@ -2200,4 +2198,15 @@ func newPageCacheTestPage(
 		t.Fatal(err)
 	}
 	return page
+}
+
+func newPageCacheBlocks(slots, maxSpan int) pageCacheBlocks {
+	blocks := pageCacheBlocks{
+		heads:       make([]uint32, int(pageCacheBlockClassCount)*maxSpan),
+		links:       make([]pageCacheBlockLink, slots),
+		zoneClasses: make([]pageCacheBlockClass, (slots+maxSpan-1)/maxSpan),
+		zoneSlots:   uint32(maxSpan),
+	}
+	blocks.init(maxSpan)
+	return blocks
 }

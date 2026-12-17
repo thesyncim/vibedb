@@ -328,17 +328,17 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 	}
 	if catalog.ReplicatedShardStore != nil {
 		w = w.RawUnchecked(`,"replicated_shard_store":`)
-		encoded := replicatedStoreIdentityVibe(*catalog.ReplicatedShardStore)
+		encoded := replicatedStoreIdentityVibe{identity: *catalog.ReplicatedShardStore}
 		w = encoded.MarshalVibeJSON(w)
 	}
 	if catalog.ReplicatedApply != nil {
 		w = w.RawUnchecked(`,"replicated_apply":`)
-		encoded := replicatedApplyMetaVibe(*catalog.ReplicatedApply)
+		encoded := replicatedApplyMetaVibe{meta: *catalog.ReplicatedApply}
 		w = encoded.MarshalVibeJSON(w)
 	}
 	if catalog.ReplicatedChildApply != nil {
 		w = w.RawUnchecked(`,"replicated_child_apply":`)
-		encoded := replicatedApplyMetaVibe(*catalog.ReplicatedChildApply)
+		encoded := replicatedApplyMetaVibe{meta: *catalog.ReplicatedChildApply}
 		w = encoded.MarshalVibeJSON(w)
 	}
 	if catalog.FormatVersion != "" {

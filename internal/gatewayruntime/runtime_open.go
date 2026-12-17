@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -301,6 +302,25 @@ func (runtime *Runtime) open() error {
 			return fmt.Errorf("register table catalog %q: %w", tableCatalogs[index], registerErr)
 		}
 	}
+	if config.PromotionRoot != "" {
+		job, readErr := dbimage.ReadJob(config.PromotionRoot)
+		if readErr != nil || job.ID != config.PromotionJob || (job.Phase != "active" && (config.Prepared == nil || job.Phase != "prepared")) {
+			return errors.Join(readErr, errors.New("invalid promotion catalog job"))
+		}
+		if len(job.Procedures) > 0 {
+			if runtime.authority == nil {
+				return fmt.Errorf("%w: procedure registration requires replicated catalog authority", ErrInvalidConfig)
+			}
+			registerCtx, cancel := context.WithTimeout(runtime.ctx, time.Minute)
+			err = registerGatewayTableWithDelay(registerCtx, func(ctx context.Context) error {
+				return runtime.authority.RegisterPromotionProcedures(ctx, job.Procedures)
+			}, 5*time.Millisecond, runtime.config.Logf)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("register promoted procedures: %w", err)
+			}
+		}
+	}
 	if runtime.replicated != nil {
 		runtime.data, err = gateway.NewReplicatedDataReaderWithOptions(gateway.ReplicatedDataReaderOptions{
 			Catalog: runtime.holder, Executor: runtime.replicated, Refresh: runtime.authority.Refresh,
@@ -349,6 +369,19 @@ func (runtime *Runtime) open() error {
 		if err != nil || !runtime.exec.InstallPressureObserver(runtime.hotShardRuntime) ||
 			runtime.data != nil && !runtime.data.InstallPressureObserver(runtime.hotShardRuntime) {
 			return fmt.Errorf("initialize hot-shard pressure: %w", errors.Join(err, hotshard.ErrInvalidPressureCut))
+		}
+	}
+	if len(config.LedgerSplits) != 0 {
+		if config.ControlParticipantOnly || runtime.durable == nil {
+			return fmt.Errorf("%w: ledger splits require an active replicated controller", ErrInvalidConfig)
+		}
+		var lease gateway.RequestLedgerSplitLease
+		if config.ControllerLease != nil {
+			lease = config.ControllerLease
+		}
+		runtime.ledgerScheduler, err = gateway.NewRequestLedgerSplitScheduler(runtime.authority, lease, config.LedgerSplits)
+		if err != nil {
+			return fmt.Errorf("enroll request ledger splits: %w", err)
 		}
 	}
 	if err = runtime.openReplicaControl(); err != nil {

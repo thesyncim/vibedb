@@ -295,7 +295,7 @@ func refreshSchemaDDLTargetIdentity(target *catalogFile) {
 	identity.UserStorage = identity.Relations[0].Storage
 	meta := target.Tables[identity.UserTable]
 	identity.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(meta.Indexes)
-	identity.Relations[0].SchemaDigest = replicatedSchemaDigest(meta.Schema)
+	identity.Relations[0].SchemaDigest = replicatedTableDigest(meta)
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(*identity)
 	target.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(*identity, target.ReplicatedApply.Placement)
 }
@@ -443,9 +443,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 	tree := statement.Tree()
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
-		if len(meta.Triggers) > 0 {
-			return transform, false, errTriggerDependency
-		}
+
 		definition, err := statement.LowerAlterTable()
 		if err != nil {
 			return transform, false, err
@@ -459,6 +457,9 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 		}
 		if err := ValidateClusterSchemaStatement(statement.SQL(), tree, ClusterSchemaOnline); err != nil {
 			return transform, false, err
+		}
+		if len(meta.Triggers) > 0 && !((alt.Action == sqlast.AlterAddConstraint || alt.Action == sqlast.AlterDropConstraint) && strings.HasPrefix(alt.NewName, ReplicatedTriggerPrefix)) {
+			return transform, false, errTriggerDependency
 		}
 		prevSchema := meta.Schema
 		switch alt.Action {
@@ -841,10 +842,34 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			if chkSQL == "" {
 				return transform, false, ErrReplicatedSchemaCatalogImage
 			}
-			meta.addCheckConstraint(alt.NewName, chkSQL)
+			if tr, isTrigger, err := ParseReplicatedTriggerCheck(alt.NewName, chkSQL); isTrigger {
+				if err != nil {
+					return transform, false, err
+				}
+				if err = addReplicatedTrigger(meta, tr); err != nil {
+					return transform, false, err
+				}
+				if err = validateReplicatedTriggers(meta); err != nil {
+					return transform, false, err
+				}
+			} else {
+				meta.addCheckConstraint(alt.NewName, chkSQL)
+			}
 			meta.invalidateCompiledConstraints()
 		case sqlast.AlterDropConstraint:
 			cname := alt.NewName
+			if tr, isTrigger, err := ParseReplicatedTriggerCheck(cname, ""); isTrigger {
+				if err != nil {
+					return transform, false, err
+				}
+				i := slices.Index(meta.Triggers, tr)
+				if i < 0 {
+					return transform, false, ErrConstraintNotFound
+				}
+				meta.Triggers = slices.Delete(slices.Clone(meta.Triggers), i, i+1)
+				meta.invalidateCompiledConstraints()
+				break
+			}
 			idx := -1
 			for i := range meta.ForeignKeys {
 				if meta.ForeignKeys[i].Name == cname {
@@ -1083,7 +1108,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 			return rewriteErr
 		}
 		if checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := validateCheckConstraints(checkMeta, doc); err != nil {
+			if err := validateRowChecks(checkMeta, doc, false); err != nil {
 				return err
 			}
 		}

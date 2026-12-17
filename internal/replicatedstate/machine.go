@@ -2262,6 +2262,7 @@ func (m *Machine) RequestLedgerUsage() (RequestLedgerUsage, error) {
 	}
 	return RequestLedgerUsage{
 		Enabled:             m.options.RequestLedgerRange.enabled(),
+		Frozen:              m.routeGate != nil && m.ledgerFrozen(),
 		Rows:                m.state.RequestLedgerRows,
 		ResidentBytes:       m.state.RequestLedgerResidentBytes,
 		ReservedBytes:       m.state.RequestLedgerReservedBytes,

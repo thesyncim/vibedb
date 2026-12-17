@@ -439,6 +439,14 @@ func (runtime *Runtime) startOptionalServices() error {
 				runtime.config.ControllerLease, runtime.config.Logf)
 		}()
 	}
+	if runtime.ledgerScheduler != nil {
+		done := make(chan struct{})
+		runtime.ledgerControllerDone = done
+		go func() {
+			defer close(done)
+			runLedgerSplitScheduler(controllerCtx, runtime.ledgerScheduler, runtime.config.ControllerInterval, runtime.config.Logf)
+		}()
+	}
 	if service, ok := runtime.durable.(*replicatedDurableRequestService); ok && service.recovery != nil &&
 		service.requests != nil {
 		done := make(chan struct{})

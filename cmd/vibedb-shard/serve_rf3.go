@@ -1698,8 +1698,6 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			}
 			defer ack.Close()
 			preparedGateway.config.PromotionAck = ack
-			preparedGateway.config.PromotionRoot = filepath.Dir(filepath.Dir(manifest.promotionManifest))
-			preparedGateway.config.PromotionJob = manifest.promotionJobID
 			preparedGateway.config.PromotionAdvance = manifest.promotionAdvance
 		}
 		initialCut := serviceCutReady

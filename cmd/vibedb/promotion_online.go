@@ -181,14 +181,8 @@ func (p *onlinePromotion) run(ctx context.Context) (string, error) {
 				return e
 			}
 		}
-		for {
-			ok, err := cursor.Next(ctx)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
+		if _, err := cursor.CatchUp(ctx); err != nil {
+			return err
 		}
 		next := cursor.Position()
 		if next == pos {
