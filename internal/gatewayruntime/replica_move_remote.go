@@ -560,6 +560,7 @@ func newGatewayReplicaRemoteClients(
 // construction and the semaphore is held until the authenticated stream is
 // closed, so stalled peers cannot evade the configured connection bound.
 type gatewayShardControlOpener struct {
+	emptyBucket        []gatewayIdleShardControlConn // one cleared bucket reused across single-stream checks
 	mu                 sync.RWMutex
 	tls                *rafttransport.PeerTLS
 	tlsGeneration      uint64
@@ -749,6 +750,10 @@ func (opener *gatewayShardControlOpener) OpenShardControl(
 func (opener *gatewayShardControlOpener) OpenShardControlEndpoint(
 	ctx context.Context, endpoint gateway.ReplicatedEndpoint,
 ) (rafttransport.PeerConnection, error) {
+	return opener.openControlEndpointUntil(ctx, endpoint, time.Time{})
+}
+
+func (opener *gatewayShardControlOpener) openControlEndpointUntil(ctx context.Context, endpoint gateway.ReplicatedEndpoint, until time.Time) (rafttransport.PeerConnection, error) {
 	if opener == nil || endpoint.Node == (rafttransport.NodeID{}) || endpoint.NodeIncarnation == 0 || ctx == nil {
 		return nil, errGatewayReplicaControl
 	}
@@ -763,6 +768,33 @@ func (opener *gatewayShardControlOpener) OpenShardControlEndpoint(
 	}
 	if !found || address != endpoint.ControlAddress {
 		return nil, errGatewayReplicaControl
+	}
+	// The common receipt lookup borrows an already-authenticated stream
+	// without a timer. Only waiting for a slot or dialing needs a timed context.
+	if !until.IsZero() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !time.Now().Before(until) {
+			return nil, context.DeadlineExceeded
+		}
+		select {
+		case opener.slots <- struct{}{}:
+			key := gatewayShardControlPoolKey{node: endpoint.Node, address: address}
+			if idle, ok, closed := opener.popIdle(key); ok {
+				return borrowReceiptConnection(opener, key, idle), nil
+			} else if closed {
+				<-opener.slots
+				return nil, net.ErrClosed
+			}
+			<-opener.slots
+		default:
+		}
+		if deadline, ok := ctx.Deadline(); !ok || until.Before(deadline) {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, until)
+			defer cancel()
+		}
 	}
 	return opener.openShardControlAt(ctx, endpoint.Node, address)
 }

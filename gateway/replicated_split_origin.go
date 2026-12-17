@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -19,6 +20,7 @@ type ReplicatedSplitOrigin struct {
 	RelationManifestDigest               [32]byte
 	Child                                uint8
 	Creation                             ReplicatedSplitCreation
+	receipts                             *splitReceiptPath
 }
 
 // ReplicatedSplitCreation is the child's state as published by the same
@@ -89,6 +91,7 @@ type persistedReplicatedSplitOrigin struct {
 	RelationManifestDigest [32]byte                         `json:"relation_manifest_digest"`
 	Child                  uint8                            `json:"child"`
 	Creation               persistedReplicatedSplitCreation `json:"creation"`
+	Receipts               []byte                           `json:"receipt_path,omitempty"`
 }
 
 func persistReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *persistedReplicatedSplitOrigin {
@@ -98,17 +101,21 @@ func persistReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *persistedRepli
 	return &persistedReplicatedSplitOrigin{RootGroup: persistedReplicatedSplitGroup(origin.RootGroup), ParentGroup: persistedReplicatedSplitGroup(origin.ParentGroup),
 		Operation: origin.Operation, PlanDigest: origin.PlanDigest, CutoverDigest: origin.CutoverDigest, SchemaGeneration: origin.SchemaGeneration,
 		RelationManifestDigest: origin.RelationManifestDigest, Child: origin.Child,
-		Creation: persistReplicatedSplitCreation(origin.Creation)}
+		Creation: persistReplicatedSplitCreation(origin.Creation), Receipts: origin.receipts.bytes()}
 }
 
 func openReplicatedSplitOrigin(origin *persistedReplicatedSplitOrigin) *ReplicatedSplitOrigin {
 	if origin == nil {
 		return nil
 	}
+	var receipts *splitReceiptPath
+	if len(origin.Receipts) != 0 {
+		receipts = &splitReceiptPath{raw: origin.Receipts}
+	}
 	return &ReplicatedSplitOrigin{RootGroup: raftmember.GroupKey(origin.RootGroup), ParentGroup: raftmember.GroupKey(origin.ParentGroup),
 		Operation: origin.Operation, PlanDigest: origin.PlanDigest, CutoverDigest: origin.CutoverDigest, SchemaGeneration: origin.SchemaGeneration,
 		RelationManifestDigest: origin.RelationManifestDigest, Child: origin.Child,
-		Creation: openReplicatedSplitCreation(origin.Creation)}
+		Creation: openReplicatedSplitCreation(origin.Creation), receipts: receipts}
 }
 
 func cloneReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *ReplicatedSplitOrigin {
@@ -132,7 +139,7 @@ func validReplicatedSplitOrigin(origin *ReplicatedSplitOrigin, descriptor Replic
 		origin.Operation != ([32]byte{}) && origin.PlanDigest != ([32]byte{}) && origin.CutoverDigest != ([32]byte{}) &&
 		origin.SchemaGeneration != 0 && origin.SchemaGeneration <= descriptor.Command.SchemaGeneration &&
 		origin.RelationManifestDigest != ([32]byte{}) && origin.Child < 3 &&
-		validReplicatedSplitCreation(origin, descriptor)
+		validReplicatedSplitCreation(origin, descriptor) && origin.receipts.valid()
 }
 
 // A creation checkpoint is the child's own first Command, so it carries the
@@ -150,7 +157,12 @@ func sameReplicatedSplitOrigin(left, right *ReplicatedSplitOrigin) bool {
 	}
 	// Creation is a comparable value, so the allocation-immutability checks
 	// that compare origins also forbid rewriting it.
-	return *left == *right
+	if left.receipts == right.receipts {
+		return *left == *right
+	}
+	a, b := *left, *right
+	a.receipts, b.receipts = nil, nil
+	return a == b && bytes.Equal(left.receipts.bytes(), right.receipts.bytes())
 }
 
 // ChildAuthority derives all three immutable child identities from the
@@ -161,7 +173,9 @@ func (o *ReplicatedSplitOrigin) ChildAuthority(parentRange, lineage, forwarding 
 
 func (o *ReplicatedSplitOrigin) childDigest(domain string, parent replication.Digest) replication.Digest {
 	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/certified-split-child/" + domain + "\x00"))
+	_, _ = hash.Write([]byte("vibedb/certified-split-child/"))
+	_, _ = hash.Write([]byte(domain))
+	_, _ = hash.Write([]byte{0})
 	_, _ = hash.Write(parent[:])
 	_, _ = hash.Write(o.Operation[:])
 	_, _ = hash.Write(o.CutoverDigest[:])

@@ -13,10 +13,11 @@ import (
 )
 
 // RequestLedgerSplitController drives one split on an enrolled set of stores.
-// The provisioning owner must retain Plan, reopen the same private tables and
-// supply a durable topology session after restart. Each successor is indexed
+// Workspace provisions and reopens the private tables and restores Plan.
+// Without Workspace, the caller provides these inputs. Each successor is indexed
 // by side and catalog voter ordinal. Run has a single owner per transfer.
 type RequestLedgerSplitController struct {
+	Workspace  *RequestLedgerSplitWorkspace
 	Authority  *ReplicatedCatalogAuthority
 	Plan       RequestLedgerSplit
 	Session    *NativeSession
@@ -46,6 +47,26 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if c.Workspace == nil {
+		return c.run(ctx, base)
+	}
+	if c.Journal != nil || c.Stages != ([2]*durable.Table{}) {
+		return ErrReplicatedCatalog
+	}
+	var w ledgerWorkspace
+	plan, err := w.open(ctx, c.Workspace, base, c.Plan)
+	if err == nil {
+		worker := *c
+		worker.Plan = plan
+		worker.Journal = &w.journal
+		worker.Stages = [2]*durable.Table{w.tables[1], w.tables[2]}
+		err = worker.run(ctx, base)
+	}
+	return errors.Join(err, w.close())
+}
+
+func (c *RequestLedgerSplitController) run(ctx context.Context, base *Snapshot) error {
+	a := c.Authority
 	if c.Plan.published(base) {
 		// A successful ReadIndex after a lost reply proves ownership, but
 		// does not resolve the sender's pending durable session sequence.
@@ -61,9 +82,6 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err = c.validateTransfer(&t); err != nil {
-		return err
-	}
 	obs, err := a.executor.ReadRouteGate(ctx, t.parent.Route, 1)
 	if err != nil {
 		return err
@@ -72,7 +90,10 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if frozen && c.Session.pending {
+	if err = c.validateTransferAt(&t, frozen); err != nil {
+		return err
+	}
+	if frozen && c.Session != nil && c.Session.pending {
 		// validateTransfer matched every byte of this freeze. Complete
 		// its original session sequence before bootstrapping successors.
 		if _, err = c.Session.RetryPending(ctx); err != nil {
@@ -163,14 +184,14 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 // Only the matching irrevocable freeze permits resumption past retirement.
 // Never infer source ownership from an applied index or epoch alone.
 func (t *ledgerTransfer) frozenSource(status routegate.Status) (bool, error) {
-	if status.Epoch != t.freeze.Epoch || status.ActivePins != 0 || status.HeldTransactions != 0 {
+	if status.Epoch != t.freeze.Epoch {
 		return false, ErrReplicatedCatalogConflict
 	}
 	switch status.Drain.State {
 	case routegate.DrainNone, routegate.DrainReleased:
 		return false, nil
 	case routegate.DrainActive:
-		if status.Drain == t.drain() {
+		if status.Drain == t.drain() && status.ActivePins == 0 && status.HeldTransactions == 0 {
 			return true, nil
 		}
 	}
@@ -193,13 +214,20 @@ func (c *RequestLedgerSplitController) checkpoint(ctx context.Context, t *ledger
 }
 
 func (c *RequestLedgerSplitController) validateTransfer(t *ledgerTransfer) error {
+	return c.validateTransferAt(t, false)
+}
+
+func (c *RequestLedgerSplitController) validateTransferAt(t *ledgerTransfer, frozen bool) error {
 	j, s := c.Journal, c.Session
 	if c.Source == nil || c.StartSuccessors == nil || j == nil || j.Table == nil || j.Left != t.bindings[1] || j.Right != t.bindings[2] ||
 		c.Stages[0] == nil || c.Stages[1] == nil || c.Stages[0] == c.Stages[1] || j.Table == c.Stages[0] || j.Table == c.Stages[1] ||
-		s == nil || s.journal == nil || s.phase != nativeSessionActive || s.nextSequence == 0 || s.nextSequence == ^uint64(0) || s.proposalCapability != serviceauthz.CapabilityTopology || !sameReplicatedCatalogRoute(s.route, t.parent.Route) {
+		(!frozen && s == nil) {
 		return ErrReplicatedCatalog
 	}
-	if s.pending {
+	if s != nil && (s.journal == nil || s.phase != nativeSessionActive || s.nextSequence == 0 || s.nextSequence == ^uint64(0) || s.proposalCapability != serviceauthz.CapabilityTopology || !sameReplicatedCatalogRoute(s.route, t.parent.Route)) {
+		return ErrReplicatedCatalog
+	}
+	if s != nil && s.pending {
 		// Compare the entire retained command including route, issuer and
 		// sequence. RetryPending always submits the original journal bytes.
 		var buf [routegate.CommandBytes]byte

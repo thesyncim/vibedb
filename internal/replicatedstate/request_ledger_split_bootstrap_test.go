@@ -152,7 +152,7 @@ func TestRequestLedgerSplitBootstrap(t *testing.T) {
 		if e != nil || status != proof.GateStatus() || status.Drain.State != routegate.DrainReleased {
 			t.Fatal("unverified live bootstrap status", status, e)
 		}
-		if !reopened.machine.refuseLedgerFreeze(routegate.Command{Identity: status.Drain.Identity}, 0, State{}) {
+		if busy, err := reopened.machine.refuseLedgerFreeze(routegate.Command{Identity: status.Drain.Identity}, 0, State{}, pointSnapshot{}); err != nil || !busy {
 			t.Fatal("bootstrap receipt may be forged")
 		}
 		usage, err := reopened.machine.RequestLedgerUsage()

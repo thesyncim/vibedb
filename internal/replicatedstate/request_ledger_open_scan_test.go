@@ -351,6 +351,13 @@ func TestOpenRequestIndexTracksCreateExpiryAndRestart(t *testing.T) {
 // through the schema-pin release and Complete: Complete is the sole
 // transition into PhaseTerminal (committed and aborted outcomes alike).
 func TestOpenRequestIndexDropsTheHeadThatCompletes(t *testing.T) {
+	l, _, _ := seedTerminalLedger(t)
+	reopened := reopenOpenScanMachine(t, l.f, l.machine.options)
+	assertOpenRequestScan(t, reopened, nil)
+}
+
+func seedTerminalLedger(t *testing.T) (*openScanLedger, requestledger.HeadRecord, requestledger.TerminalRecord) {
+	t.Helper()
 	f := newRequestLedgerMachineFixture(t, openScanCapacity)
 	head, prepared, pin := seedPreparedPinLedger(t, f)
 	l := newOpenScanLedger(t, f)
@@ -429,8 +436,7 @@ func TestOpenRequestIndexDropsTheHeadThatCompletes(t *testing.T) {
 			int64(after.ResidentBytes)-int64(before.ResidentBytes), wantResident)
 	}
 	assertOpenRequestScan(t, f.machine, nil)
-	reopened := reopenOpenScanMachine(t, f, f.machine.options)
-	assertOpenRequestScan(t, reopened, nil)
+	return l, l.head(head.Key), terminal
 }
 
 func TestOpenRequestScanRejectsOutOfBoundRequests(t *testing.T) {

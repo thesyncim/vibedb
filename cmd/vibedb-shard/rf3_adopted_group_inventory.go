@@ -34,6 +34,7 @@ type rf3AdoptedGroupEntry struct {
 }
 
 type rf3AdoptedGroupInventory struct {
+	readers         [4]receiptReader
 	receiptMu       sync.Mutex
 	receiptTransfer splitartifact.ReceiptTransfer // guarded by receiptMu
 	mu              sync.Mutex
@@ -233,6 +234,15 @@ func (inventory *rf3AdoptedGroupInventory) Close() error {
 	if inventory == nil {
 		return nil
 	}
+	// Close cached archive descriptors after releasing inventory.mu.
+	defer func() {
+		for i := range inventory.readers {
+			r := &inventory.readers[i]
+			r.mu.Lock()
+			r.reset()
+			r.mu.Unlock()
+		}
+	}()
 	inventory.mu.Lock()
 	defer inventory.mu.Unlock()
 	inventory.nativeChildren.Store(nil)

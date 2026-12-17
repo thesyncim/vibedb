@@ -84,6 +84,7 @@ func (p *Plan) projectReplicatedSplitDescriptors(current *gateway.Snapshot, cuto
 				SchemaGeneration: source.Command.SchemaGeneration, RelationManifestDigest: source.Command.RelationManifestDigest, Child: child,
 				Creation: creation},
 			Replicas: make([]gateway.ReplicatedReplicaDescriptor, len(target.Replicas))}
+		descriptor.SplitOrigin.InheritReceipts(source)
 		descriptor.RangeIdentity, descriptor.LineageDigest, descriptor.ForwardingRuleDigest = descriptor.SplitOrigin.ChildAuthority(source.RangeIdentity, source.LineageDigest, source.ForwardingRuleDigest)
 		for i, replica := range target.Replicas {
 			descriptor.Replicas[i] = gateway.ReplicatedReplicaDescriptor{Member: replica.Member, Node: replica.Node,

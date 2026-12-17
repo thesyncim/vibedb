@@ -1,0 +1,94 @@
+package gateway
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func splitReceiptPathFixture(t testing.TB, depth byte) (ReplicatedRoute, replicatedCatalogShard) {
+	cfg, endpoints, d := testReplicatedCatalogInput(t)
+	old := ReplicatedRoute{Group: d.Group, Command: d.Command, RangeIdentity: d.RangeIdentity, LineageDigest: d.LineageDigest, ForwardingRuleDigest: d.ForwardingRuleDigest}
+	for i := byte(1); i <= depth; i++ {
+		link := testReplicatedSplitOrigin(cfg, d)
+		link.RootGroup, link.ParentGroup = old.Group, d.Group
+		link.CutoverDigest[0], link.Operation[0] = i, i+1
+		link.InheritReceipts(d)
+		d.Group.GroupID[0]++
+		d.SplitOrigin = &link
+		d.RangeIdentity, d.LineageDigest, d.ForwardingRuleDigest = link.ChildAuthority(d.RangeIdentity, d.LineageDigest, d.ForwardingRuleDigest)
+		if !validReplicatedSplitOrigin(&link, d) {
+			t.Fatalf("invalid link %d", i)
+		}
+	}
+	snapshot, err := NewSnapshotWithReplicatedMetadata(cfg, endpoints, 12, nil, nil, []ReplicatedShardDescriptor{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "nested.json")
+	if err = SaveSnapshot(path, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := LoadSnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameReplicatedSplitOrigin(d.SplitOrigin, reopened.replicatedShards[0].splitOrigin) {
+		t.Fatal("lost proof after reopening")
+	}
+	return old, reopened.replicatedShards[0]
+}
+
+func TestSplitReceiptPath(t *testing.T) {
+	old, leaf := splitReceiptPathFixture(t, 8)
+	o := leaf.splitOrigin
+	hints, ok := o.receiptAuthority(old, &leaf)
+	if !ok || len(hints) != receiptVoterBytes*ServingReplicaCount {
+		t.Fatal("missing route proof")
+	}
+	for _, idx := range []int{0, 32, 64, 96, receiptHopBytes + 32, 6*receiptHopBytes + 64} {
+		o.receipts.raw[idx] ^= 1
+		if _, ok := o.receiptAuthority(old, &leaf); ok {
+			t.Fatalf("tamper at %d", idx)
+		}
+		o.receipts.raw[idx] ^= 1
+	}
+	for _, change := range []func(*ReplicatedRoute){
+		func(r *ReplicatedRoute) { r.Group.TopologyRecoveryEpoch++ },
+		func(r *ReplicatedRoute) { r.Group.ShardIncarnation[0]++ },
+		func(r *ReplicatedRoute) { r.Command.RelationManifestDigest[0]++ },
+		func(r *ReplicatedRoute) { r.RangeIdentity[0]++ },
+		func(r *ReplicatedRoute) { r.LineageDigest[0]++ },
+		func(r *ReplicatedRoute) { r.ForwardingRuleDigest[0]++ },
+	} {
+		r := old
+		change(&r)
+		if _, ok := o.receiptAuthority(r, &leaf); ok {
+			t.Fatal("foreign authority")
+		}
+	}
+	p := persistReplicatedSplitOrigin(o)
+	p.Receipts = p.Receipts[:len(p.Receipts)-1]
+	if openReplicatedSplitOrigin(p).receipts.valid() {
+		t.Fatal("truncated path")
+	}
+	var s Snapshot
+	s.replicatedReplicas = []ReplicatedEndpoint{{Node: [16]byte(hints[:16]), NodeIncarnation: 0}}
+	if s.visitReceiptHolders(hints, func(ReplicatedEndpoint) bool { return true }) {
+		t.Fatal("replaced voter incarnation")
+	}
+}
+
+func BenchmarkSplitReceiptPath(b *testing.B) {
+	for _, depth := range []byte{1, 4, 8} {
+		b.Run(string('0'+depth), func(b *testing.B) {
+			old, leaf := splitReceiptPathFixture(b, depth)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, ok := leaf.splitOrigin.receiptAuthority(old, &leaf); !ok {
+					b.Fatal("no receipt path")
+				}
+			}
+			b.ReportMetric(float64(len(leaf.splitOrigin.receipts.bytes())), "path-B")
+		})
+	}
+}

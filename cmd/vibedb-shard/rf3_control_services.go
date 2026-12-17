@@ -139,6 +139,9 @@ func serveRF3ControlStream(
 
 	var closeAfter atomic.Bool
 	streamCtx := context.WithValue(ctx, rf3ControlCloseAfterKey{}, &closeAfter)
+	var first [1]byte
+	reqConn := &rf3PrefixKeepAliveControlConn{PeerConnection: connection}
+	dispatch := shardcontrol.NewStreamDispatch(reqConn)
 	for requestIndex := 0; ; requestIndex++ {
 		if ctx.Err() != nil {
 			return nil
@@ -163,7 +166,6 @@ func serveRF3ControlStream(
 			}
 			return errors.Join(shardcontrol.ErrMux, err)
 		}
-		var first [1]byte
 		if _, err := io.ReadFull(connection, first[:]); err != nil {
 			var netErr net.Error
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
@@ -176,11 +178,8 @@ func serveRF3ControlStream(
 			}
 			return err
 		}
-		reqConn := &rf3PrefixKeepAliveControlConn{
-			PeerConnection: connection,
-			first:          first[0],
-		}
-		if err := mux.Serve(streamCtx, reqConn); err != nil {
+		reqConn.first, reqConn.used = first[0], false
+		if err := dispatch.Serve(streamCtx, mux); err != nil {
 			return err
 		}
 		if closeAfter.Load() {

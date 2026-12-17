@@ -165,6 +165,7 @@ func (opener *gatewayShardControlOpener) popIdle(
 			continue
 		}
 		if len(entries) == 0 {
+			opener.emptyBucket = entries
 			delete(opener.pool, key)
 		} else {
 			opener.pool[key] = entries
@@ -262,6 +263,10 @@ func (opener *gatewayShardControlOpener) putIdle(
 			_ = conn.Close()
 			return
 		}
+	}
+	if cap(kept) == 0 && opener.emptyBucket != nil {
+		kept = opener.emptyBucket
+		opener.emptyBucket = nil
 	}
 	kept = append(kept, gatewayIdleShardControlConn{
 		conn:      conn,
@@ -403,7 +408,13 @@ func newGatewayPooledPeerConnection(
 	reused bool,
 	release func(),
 ) *gatewayPooledPeerConnection {
-	return &gatewayPooledPeerConnection{
+	c := new(gatewayPooledPeerConnection)
+	c.init(opener, key, conn, tlsGen, reused, release)
+	return c
+}
+
+func (c *gatewayPooledPeerConnection) init(opener *gatewayShardControlOpener, key gatewayShardControlPoolKey, conn rafttransport.PeerConnection, tlsGen uint64, reused bool, release func()) {
+	*c = gatewayPooledPeerConnection{
 		opener:        opener,
 		key:           key,
 		release:       release,
@@ -417,6 +428,31 @@ func newGatewayPooledPeerConnection(
 		reused:        reused,
 		canRetry:      reused,
 	}
+}
+
+// A receipt query owns the stream exclusively until it joins all I/O and
+// calls Close exactly once. Keep the replay bytes inline for stale-idle
+// redial, without pooling connection objects handed to arbitrary callers.
+type receiptConnection struct {
+	gatewayPooledPeerConnection
+	frame [160]byte
+}
+
+var receiptConnections = sync.Pool{New: func() any { return new(receiptConnection) }}
+
+func borrowReceiptConnection(opener *gatewayShardControlOpener, key gatewayShardControlPoolKey, idle gatewayIdleShardControlConn) *receiptConnection {
+	c := receiptConnections.Get().(*receiptConnection)
+	c.init(opener, key, idle.conn, idle.tlsGen, true, nil)
+	c.reqBuf = c.frame[:0]
+	return c
+}
+
+func (c *receiptConnection) Close() error {
+	err := c.gatewayPooledPeerConnection.Close()
+	<-c.opener.slots
+	*c = receiptConnection{}
+	receiptConnections.Put(c)
+	return err
 }
 
 func (c *gatewayPooledPeerConnection) PeerIdentity() rafttransport.PeerIdentity {
