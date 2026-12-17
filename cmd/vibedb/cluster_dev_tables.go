@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -667,22 +668,4 @@ func writeDevFileOnce(path string, raw []byte) error {
 	return writeDevExclusive(path, raw, 0o600)
 }
 
-func replaceDevFile(path string, raw []byte) error {
-	if previous, err := readDevFile(path, 4<<20); err == nil && bytes.Equal(previous, raw) {
-		return nil
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".table-provision-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(raw)
-	err = errors.Join(writeErr, file.Sync(), file.Close())
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), path); err != nil {
-		return err
-	}
-	return syncDevDir(filepath.Dir(path))
-}
+func replaceDevFile(path string, data []byte) error { return dbimage.Replace(path, data) }

@@ -1,0 +1,213 @@
+// Package snapshot captures, mirrors and restores VibeDB repositories.
+package snapshot
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+type snapshotManifest struct {
+	Version int
+	Files   map[string][32]byte
+}
+
+// Pin a continuous repository to one source across supervisor changes.
+// Secrets are provided separately by each supervisor.
+func bindSnapshotSource(root, src, origin string, every time.Duration) error {
+	path := filepath.Join(root, ".source")
+	digest := sha256.Sum256([]byte(src + "\x00" + origin))
+	raw, err := dbimage.ReadFile(path, 32)
+	if errors.Is(err, os.ErrNotExist) {
+		if every == 0 {
+			return nil
+		}
+		return dbimage.Replace(path, digest[:])
+	}
+	if err != nil || string(raw) != string(digest[:]) {
+		return errors.Join(err, errors.New("snapshot source mismatch"))
+	}
+	return nil
+}
+
+func initSnapshotRoot(root string) error {
+	marker := filepath.Join(root, ".vibedb-snapshots")
+	const format = "vibedb-snapshots-1"
+	if raw, e := dbimage.ReadFile(marker, 64); errors.Is(e, os.ErrNotExist) {
+		entries, e := os.ReadDir(root)
+		if e != nil || len(entries) != 1 || entries[0].Name() != dbimage.LockName {
+			return errors.Join(e, errors.New("use a dedicated empty snapshot directory"))
+		}
+		if e = dbimage.Replace(marker, []byte(format)); e != nil {
+			return e
+		}
+	} else if e != nil || string(raw) != format {
+		return errors.Join(e, errors.New("invalid snapshot repository"))
+	}
+	return nil
+}
+
+func captureSnapshot(src, root string) (string, error) {
+	src, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable) error {
+		buf := make([]byte, 256<<10)
+		m := snapshotManifest{Version: 1, Files: make(map[string][32]byte)}
+		add := func(name, path string) error {
+			hash, e := dbimage.Digest(path, buf)
+			if e != nil {
+				return e
+			}
+			m.Files[name] = hash
+			return (dbimage.File{Path: path, Digest: hash}).Install(filepath.Join(root, fmt.Sprintf("%x.blob", hash)), buf)
+		}
+		if e := add("data.vdb", src); e != nil {
+			return e
+		}
+		if _, e := os.Stat(src + ".jobs"); e == nil {
+			if e = add("data.vdb.jobs", src+".jobs"); e != nil {
+				return e
+			}
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+		for _, t := range tables {
+			if t.Path == "" {
+				continue
+			}
+			m.Files[filepath.Base(t.Path)] = t.Digest
+			if e := t.Install(filepath.Join(root, fmt.Sprintf("%x.blob", t.Digest)), buf); e != nil {
+				return e
+			}
+		}
+		data, e := json.Marshal(m)
+		if e != nil {
+			return e
+		}
+		if len(data) > 4<<20 {
+			return errors.New("snapshot manifest too large")
+		}
+		id = fmt.Sprintf("%x", sha256.Sum256(data))
+		return publishSnapshot(root, id, data)
+	})
+	return id, err
+}
+
+func publishSnapshot(root, id string, data []byte) error {
+	return publishFenced(root, id, data, nil)
+}
+
+func publishFenced(root, id string, data []byte, fence func(string) error) error {
+	if e := dbimage.SyncDir(root); e != nil {
+		return e
+	}
+	if e := dbimage.Replace(filepath.Join(root, id+".manifest"), data); e != nil {
+		return e
+	}
+	if fence != nil {
+		if err := fence(id); err != nil {
+			return err
+		}
+	}
+	if e := dbimage.Replace(filepath.Join(root, "CURRENT"), []byte(id)); e != nil {
+		return e
+	}
+	return dbimage.SyncDir(filepath.Dir(root))
+}
+
+func validSnapshotID(id string) bool {
+	return len(id) == 64 && strings.Trim(id, "0123456789abcdef") == ""
+}
+
+func parseSnapshot(id string, data []byte) (snapshotManifest, error) {
+	var m snapshotManifest
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != id {
+		return m, errors.New("snapshot manifest checksum mismatch")
+	}
+	if json.Unmarshal(data, &m) != nil || (m.Version != 1 && m.Version != 2) || m.Files["data.vdb"] == ([32]byte{}) {
+		return m, errors.New("invalid snapshot manifest")
+	}
+	for name := range m.Files {
+		if name != "data.vdb" && name != "data.vdb.jobs" && !imageMember(name, m.Version) {
+			return m, errors.New("invalid snapshot table")
+		}
+	}
+	return m, nil
+}
+
+// Restore verifies an immutable version and publishes a new database directory.
+// An empty id selects the latest completed version.
+func Restore(root, id, dst string) error {
+	if _, e := os.Lstat(dst); !errors.Is(e, os.ErrNotExist) {
+		return errors.Join(os.ErrExist, e)
+	}
+	if id == "" {
+		b, e := dbimage.ReadFile(filepath.Join(root, "CURRENT"), 64)
+		if e != nil {
+			return e
+		}
+		id = string(b)
+	}
+	if !validSnapshotID(id) {
+		return errors.New("invalid snapshot ID")
+	}
+	data, err := dbimage.ReadFile(filepath.Join(root, id+".manifest"), 4<<20)
+	if err != nil {
+		return err
+	}
+	m, err := parseSnapshot(id, data)
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(dst)
+	stage, err := os.MkdirTemp(parent, ".restore-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	db := filepath.Join(stage, "data.vdb")
+	dir := db + ".tables"
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	buf := make([]byte, 256<<10)
+	for name, hash := range m.Files {
+		table := name != "data.vdb" && name != "data.vdb.jobs"
+		path := filepath.Join(stage, name)
+		if table {
+			path = filepath.Join(dir, name)
+		}
+		f := dbimage.File{Path: filepath.Join(root, fmt.Sprintf("%x.blob", hash)), Digest: hash}
+		if table && m.Version == 1 {
+			err = durable.InstallImage(path, f, buf, durable.Options{Durability: durable.DurabilitySync})
+		} else {
+			err = f.Install(path, buf)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	check, err := sqldriver.Open(db)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(check.Close(), dbimage.SyncDir(dir), dbimage.SyncDir(stage)); err != nil {
+		return err
+	}
+	if err = os.Rename(stage, dst); err != nil {
+		return err
+	}
+	return dbimage.SyncDir(parent)
+}

@@ -1,9 +1,10 @@
-# Back up, clone or promote a local SQL database
+# Back up a live session, mirror snapshots or promote a local database
 
 [Documentation](../README.md) / [Design](README.md) / Local images
 
-Close the local database for capture or promotion. Mirrors and restores
-read only published snapshots. Use the same VibeDB revision for
+Use a session to capture a running database. Close the local database
+for offline capture or promotion. Mirrors and restores read published
+snapshots. Use the same VibeDB revision for
 all commands. The examples assume the two [cluster binaries](../operations/local-cluster.md)
 are on your PATH. Keep the staging and backup directories private.
 
@@ -11,18 +12,77 @@ are on your PATH. Keep the staging and backup directories private.
 
 | Goal | Operation | What happens to the source |
 | --- | --- | --- |
-| Save or refresh a backup | Run `snapshot --db` | Reopens locally after the command |
+| Capture a live database | Call `snapshot.Source{DB: db}.Save` | Other sessions stay open |
+| Save an offline backup | Run `snapshot --db` | Reopens locally after the command |
 | Mirror a backup across hosts | Run `snapshot --from` | Reads published versions over HTTPS |
 | Restore a backup or create independent clones | Run `snapshot --restore` for each new directory | The backup stays immutable |
 | Transfer ownership to a new managed cluster | Run `cluster promote` | Permanently fenced at cutover |
 
-This first version accepts ordinary durable SQL tables with primary keys and
-local exact secondary indexes. It rejects unsupported objects such as views,
-sequences, roles, foreign keys, checks, columnar tables and unique secondary
-indexes. Resolve unfinished jobs first. In-memory sessions have no durable
-image. Existing clusters have their own [operations guide](../operations/local-cluster.md).
+## Capture a live session
 
-## Save, sync and restore
+Import `github.com/thesyncim/vibedb/snapshot`. Use the same call for
+in-memory, local, native remote and distributed SQL sessions. The session
+belongs to the caller. Close open cursors and finish transactions first.
+
+```go
+source := snapshot.Source{DB: db, Name: "orders"}
+id, err := source.Save(ctx, "/backups/orders")
+if err != nil {
+    return err
+}
+return snapshot.Restore("/backups/orders", id, "./clone")
+```
+
+Open `./clone/data.vdb` with `vibedb.Open`. Restore always creates a new
+local database. It never writes into an existing database or deploys a
+cluster. Keep a separate copy of the repository on another host.
+
+For continuous capture, give the loop its own session. For a live local
+database, use `driver.Open` from `github.com/thesyncim/vibedb/sql/driver`
+once and call `NewSession(ctx)` on the same handle for each worker.
+Opening the file a second time would contend for the writer lease.
+
+```go
+source := snapshot.Source{
+    DB: backupSession, Name: "orders",
+    OnError: func(err error) { log.Printf("snapshot attempt failed %v", err) },
+}
+return source.Run(ctx, "/backups/orders", 5*time.Second, func(id string) {
+    log.Printf("published %s", id)
+})
+```
+
+The calling goroutine runs each attempt and callback. Cancel the context
+to stop. A single-consumer session cannot run application queries during
+`Run`. Use `Save` between writes on an isolated memory session.
+
+| Source | Capture and recovery |
+| --- | --- |
+| Local session | Stages a consistent copy of the catalog, jobs, table files, recovery journals and transaction decisions. The catalog and table locks cover staging. Hashing, replay and verification run on the private copy after release. Without filesystem cloning, staging can pause writers for a full copy. The repeating loop skips unchanged generations. |
+| In-memory session | Writes primary-key tables into private durable files in bounded batches. Synthetic keys, views, sequences and columnar tables are unsupported. |
+| Native remote or distributed session | Copies visible declared tables in one repeatable-read transaction using ordered pages. Supports one declared primary key, simple scalar columns, exact indexes and foreign keys. Requires a transactional gateway. A backend offering only per-statement reads cannot provide this cut. |
+
+Use the physical [cluster backup workflow](../operations/backup-restore.md)
+for full cluster recovery. The portable export covers SQL table data and
+the constraints above. It omits users, grants, job history, views, sequences
+and cluster placement. It rejects unsupported table metadata such as
+generated columns, defaults and checks. Local live capture refuses roles,
+sequences and unfinished jobs. Verify the restored schema and data before
+depending on a backup.
+
+Live capture stores a version 2 manifest. A local version includes the
+recovery journals needed for that cut. A mirror follows **completed cuts**.
+Updates between polls can be combined and a failure can lose changes since
+the last completed cut. There is no per-commit WAL subscription or arbitrary
+point-in-time replay in this snapshot format. Live in-memory and portable
+captures rebuild physical files and can transfer whole tables again.
+
+## Save, sync and restore offline
+
+The offline CLI and promotion accept ordinary durable SQL tables with
+primary keys and local exact secondary indexes. Resolve unfinished jobs
+first. Views, sequences, roles, foreign keys, checks, columnar tables and
+unique secondary indexes are unsupported on this path.
 
 ```sh
 version=$(vibedb snapshot --db app.vdb --root /backups/app)
@@ -79,7 +139,8 @@ vibedb snapshot --root /mirror/app --restore ./clone
 
 The first pull copies whole files. An unchanged poll reads only `CURRENT`.
 For a changed file, the publisher scans both versions and sends differing
-64 KiB blocks in one ordered response. If the publisher lacks the base,
+byte ranges in one ordered response. It compares 64 KiB blocks and trims
+unchanged bytes within each block. If the publisher lacks the base,
 it sends the whole file. The receiver patches a private copy, verifies
 SHA-256 and syncs before replacing `CURRENT`. A failed transfer leaves the
 previous version readable. Retries reuse complete files and restart the
@@ -92,6 +153,37 @@ The standby polls for ownership every 250 ms and reads the last published
 version after the owner exits. A network partition alone never transfers
 ownership. Separate destination disks hold independent mirrors. Provision
 publisher availability separately.
+
+## Coordinate mirrors on independent disks
+
+Run one worker per destination. Use the same HTTPS publisher and mirror
+name. Each worker needs its own session to a **separate quorum-backed SQL
+database** with atomic conditional updates. Call
+`snapshot.InitLedger(ctx, control)` once as the administrator to create `vibedb_snapshot_heads`.
+Restrict worker grants to reading, inserting and updating that table.
+Never delete or reset the row while a worker may still be running.
+
+```go
+mirror := snapshot.Source{
+    URL: "https://backup.example.org:8443", Token: token,
+    Name: "orders", Ledger: control,
+    OnError: func(err error) { log.Printf("mirror attempt failed %v", err) },
+}
+return mirror.Run(ctx, "/mirror/orders", 10*time.Second, nil)
+```
+
+Every worker can download the next version. Each observes the shared
+revision before asking the publisher for `CURRENT`. After verifying and
+syncing the files and manifest, the worker conditionally advances the
+revision. A delayed worker must observe the winning version or retry.
+There is no leader timeout. If a worker exits, another can publish on its
+next poll. This costs one transfer per mirror and requires the publisher
+and control database to remain available. A disconnected mirror retains
+its last local version. Each local `CURRENT` may lag the shared decision.
+If the process loses its control session, restart it with a fresh session.
+
+These workers coordinate backup publication. They never elect a SQL
+writer or change ownership of a promoted database.
 
 ## Promote a database
 

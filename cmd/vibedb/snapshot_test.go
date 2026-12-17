@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/snapshot"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -28,10 +29,10 @@ func TestSnapshotVersions(t *testing.T) {
 	}
 	for version, n := range map[string]int{first: 1, "": 2} {
 		dst := filepath.Join(dir, "restore"+version)
-		if err = restoreSnapshot(root, version, dst); err != nil {
+		if err = snapshot.Restore(root, version, dst); err != nil {
 			t.Fatal(err)
 		}
-		if err = restoreSnapshot(root, version, dst); err == nil {
+		if err = snapshot.Restore(root, version, dst); err == nil {
 			t.Fatal("overwrite")
 		}
 		clone := filepath.Join(dst, "data.vdb")
@@ -66,7 +67,7 @@ func TestSnapshotVersions(t *testing.T) {
 		}
 	}
 	dst := filepath.Join(dir, "bad")
-	if err = restoreSnapshot(root, "", dst); err == nil {
+	if err = snapshot.Restore(root, "", dst); err == nil {
 		t.Fatal("accepted damaged backup")
 	}
 	if _, err = os.Stat(dst); !os.IsNotExist(err) {
@@ -97,7 +98,7 @@ func BenchmarkSnapshot(b *testing.B) {
 	})
 	b.Run("restore", func(b *testing.B) {
 		for b.Loop() {
-			if err := restoreSnapshot(root, "", filepath.Join(b.TempDir(), "copy")); err != nil {
+			if err := snapshot.Restore(root, "", filepath.Join(b.TempDir(), "copy")); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -128,6 +129,6 @@ func TestSnapshotRefusesBusyOrForeignDirectory(t *testing.T) {
 
 func saveSnapshot(src, root string) (string, error) {
 	var result string
-	err := watchSnapshots(context.Background(), root, src, snapshotPeer{}, 0, func(id string) { result = id })
+	err := snapshot.Source{Path: src}.Run(context.Background(), root, 0, func(id string) { result = id })
 	return result, err
 }

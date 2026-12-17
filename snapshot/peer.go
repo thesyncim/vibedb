@@ -1,4 +1,4 @@
-package main
+package snapshot
 
 import (
 	"bytes"
@@ -21,9 +21,9 @@ const snapshotBlock = 64 << 10
 
 var snapshotBuffers = sync.Pool{New: func() any { return new([snapshotBlock]byte) }}
 
-// Serve only content-addressed repository objects. Never expose the
+// Handler serves only published repository metadata and immutable objects. It never exposes the
 // supervisor's state, private keys or temporary files via a file server.
-func snapshotHandler(root, token string) http.Handler {
+func Handler(root, token string) http.Handler {
 	auth := "Bearer " + token
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(auth)) != 1 {
@@ -91,17 +91,46 @@ func writeSnapshotDelta(ctx context.Context, w io.Writer, next, base io.Reader) 
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			return err
 		}
-		if n == 0 || !bytes.Equal(buf[:n], prev[:m]) {
+		if n == 0 {
 			binary.LittleEndian.PutUint64(frame[:], off)
-			binary.LittleEndian.PutUint32(frame[8:], uint32(n))
-			if _, err = w.Write(frame[:]); err != nil {
-				return err
+			binary.LittleEndian.PutUint32(frame[8:], 0)
+			_, err = w.Write(frame[:])
+			return err
+		}
+		if !bytes.Equal(buf[:n], prev[:m]) {
+			// Skip long equal spans using vectorized byte comparisons.
+			// Coalesce dense changes, then trim the two boundary sectors.
+			// Always transmit new bytes beyond EOF, including zeroes.
+			const sector = 512
+			equal := func(i int) bool {
+				end := min(i+sector, n)
+				return end <= m && bytes.Equal(buf[i:end], prev[i:end])
 			}
-			if n == 0 {
-				return nil
-			}
-			if _, err = w.Write(buf[:n]); err != nil {
-				return err
+			for i := 0; i < n; {
+				if equal(i) {
+					i += sector
+					continue
+				}
+				start := i
+				i += sector
+				for i < n && !equal(i) {
+					i += sector
+				}
+				end := min(i, n)
+				for start < min(end, m) && buf[start] == prev[start] {
+					start++
+				}
+				for end <= m && end > start && buf[end-1] == prev[end-1] {
+					end--
+				}
+				binary.LittleEndian.PutUint64(frame[:], off+uint64(start))
+				binary.LittleEndian.PutUint32(frame[8:], uint32(end-start))
+				if _, err = w.Write(frame[:]); err != nil {
+					return err
+				}
+				if _, err = w.Write(buf[start:end]); err != nil {
+					return err
+				}
 			}
 		}
 		off += uint64(n)
@@ -180,6 +209,9 @@ func (p snapshotPeer) metadata(ctx context.Context, name string, limit int64) ([
 // pull runs under the repository writer lock. After a crash, fully
 // verified objects survive and an incomplete version remains invisible.
 func (p snapshotPeer) pull(ctx context.Context, root string) (string, error) {
+	return p.pullFenced(ctx, root, nil)
+}
+func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(string) error) (string, error) {
 	current, err := p.metadata(ctx, "CURRENT", 64)
 	if err != nil {
 		return "", err
@@ -188,16 +220,19 @@ func (p snapshotPeer) pull(ctx context.Context, root string) (string, error) {
 	if !validSnapshotID(id) {
 		return "", errors.New("invalid remote snapshot ID")
 	}
-	old, err := readDevFile(filepath.Join(root, "CURRENT"), 64)
+	old, err := dbimage.ReadFile(filepath.Join(root, "CURRENT"), 64)
 	var base snapshotManifest
 	if err == nil {
 		if !validSnapshotID(string(old)) {
 			return "", errors.New("invalid local snapshot ID")
 		}
 		if bytes.Equal(old, current) {
+			if fence != nil {
+				return id, fence(id)
+			}
 			return id, nil
 		}
-		data, e := readDevFile(filepath.Join(root, string(old)+".manifest"), 4<<20)
+		data, e := dbimage.ReadFile(filepath.Join(root, string(old)+".manifest"), 4<<20)
 		if e != nil {
 			return "", e
 		}
@@ -239,7 +274,7 @@ func (p snapshotPeer) pull(ctx context.Context, root string) (string, error) {
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
-	return id, publishSnapshot(root, id, data)
+	return id, publishFenced(root, id, data, fence)
 }
 
 func (p snapshotPeer) fetch(ctx context.Context, root, stage string, hash, base [32]byte, buf []byte) error {

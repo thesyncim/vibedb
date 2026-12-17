@@ -291,6 +291,21 @@ vibedb cluster pitr export --archive <path|s3://...> (--to-timestamp <RFC3339> |
 vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json]
 ```
 
+### Session snapshots and promotion
+
+```sh
+vibedb snapshot --root <repo> --db <offline-catalog> [--every <duration>]
+vibedb snapshot --root <repo> --listen <address> --cert <pem> --key <pem>
+vibedb snapshot --root <repo> --from <https-url> [--every <duration>]
+vibedb snapshot --root <repo> --restore <new-directory> [--version <sha256>]
+vibedb cluster promote --root <dir> --db <offline-catalog> --table-schema <sql> --pg-listen <address>
+vibedb cluster promote --root <dir> [--status | --cancel | --standby]
+```
+
+Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
+[live snapshots and promotion](../design/local-promotion.md) to capture
+an open session, provision standbys or plan a permanent ownership transfer.
+
 ### Backup and archive replay
 
 ```sh

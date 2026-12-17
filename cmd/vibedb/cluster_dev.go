@@ -35,6 +35,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/loopbackport"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
@@ -2787,24 +2788,11 @@ func writeDevExclusive(path string, data []byte, mode os.FileMode) error {
 	cerr := file.Close()
 	return errors.Join(werr, serr, cerr)
 }
-func readDevFile(path string, max int) ([]byte, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(max) {
+func readDevFile(path string, limit int) ([]byte, error) {
+	data, err := dbimage.ReadFile(path, limit)
+	if errors.Is(err, dbimage.ErrInvalidFile) {
 		return nil, errors.Join(errDevCluster, err)
 	}
-	raw := make([]byte, info.Size())
-	_, err = io.ReadFull(file, raw)
-	return raw, err
+	return data, err
 }
-func syncDevDir(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
-}
+func syncDevDir(path string) error { return dbimage.SyncDir(path) }
