@@ -66,8 +66,8 @@ vibedb import (--db <path> | --dsn <postgres://...>) \
   [--progress] [--json] [dump.sql | -]
 ```
 
-The embedded driver supports `BEFORE INSERT OR UPDATE` row validators that
-raise an exception on a condition over `NEW` and otherwise return `NEW`.
+The embedded driver supports [row triggers](sql.md#row-validation-triggers)
+for validation, field rewrites and audit inserts.
 Unsupported trigger definitions and `ALTER TABLE ... ENABLE/DISABLE TRIGGER`
 stop the import by default. Outside an explicit transaction,
 `--skip-unsupported` reports and counts each skipped directive. Review these

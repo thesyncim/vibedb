@@ -2,49 +2,54 @@ package sqlfunc
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-// Trigger describes a BEFORE row validator. Predicate is the condition for
-// raising Message. Bind Columns to the
-// target schema and compile Predicate once with the row predicate executor.
-// SQL UNKNOWN then takes the same path as FALSE, as in PL/pgSQL IF.
+// Trigger is a validated row program. Bind Columns to the source schema
+// before compiling any SQL. InsertSQL has one positional argument for each
+// entry in Columns. For rewrites Columns starts with the assignment target.
+// Body retains the action source for immutable catalog bindings.
 type Trigger struct {
-	Predicate string
-	Message   string
-	Columns   []string
+	Predicate, Message         string
+	RewriteColumn, RewriteExpr string
+	InsertTable, InsertSQL     string
+	Body                       string
+	Columns                    []string
+	ReturnNull                 bool
 }
 
-// CompileTrigger consumes a decoded PL/pgSQL body. The accepted program
-// has one IF ... THEN RAISE EXCEPTION ... END IF followed by RETURN NEW.
-// Only NEW field references and literal comparisons reach the row executor.
-// In particular an OLD reference cannot accidentally bind to the new row.
+// CompileTrigger consumes a decoded PL/pgSQL body. Only NEW field references
+// can bind to the proposed row. Each action is a single static statement.
 func CompileTrigger(body string) (*Trigger, error) {
 	p := triggerParser{lexer: lexer{src: body}, columns: make([]string, 0, 2)}
 	p.sql.Grow(min(48, len(body)))
 	p.advance()
-	p.require("BEGIN", "IF")
-	p.condition(0)
-	p.require("THEN", "RAISE", "EXCEPTION")
+	p.require("BEGIN")
 	if p.err != nil {
 		return nil, p.err
 	}
-	if p.tok.kind != tokString || !triggerText(p.tok.lit) {
-		return nil, p.expected("a literal exception message")
-	}
-	msg := p.tok.lit
-	if strings.Contains(msg, "%") {
-		if strings.Contains(strings.ReplaceAll(msg, "%%", ""), "%") {
-			return nil, p.expected("a RAISE message without format arguments")
+	var tr Trigger
+	switch {
+	case p.tok.isKeyword("NEW"):
+		tr.Body = body
+		p.rewrite(&tr)
+	case p.tok.isKeyword("INSERT"):
+		tr.Body = body
+		p.insert(&tr)
+	default:
+		if err := p.validator(&tr); err != nil {
+			return nil, err
 		}
-		msg = strings.ReplaceAll(msg, "%%", "%")
 	}
-	p.advance()
-	p.semi()
-	p.require("END", "IF")
-	p.semi()
-	p.require("RETURN", "NEW")
+	p.require("RETURN")
+	if tr.InsertSQL != "" && p.tok.isKeyword("NULL") {
+		tr.ReturnNull = true
+		p.advance()
+	} else {
+		p.require("NEW")
+	}
 	p.semi()
 	p.require("END")
 	if p.tok.kind == tokSemi {
@@ -56,7 +61,33 @@ func CompileTrigger(body string) (*Trigger, error) {
 	if p.tok.kind != tokEOF {
 		return nil, p.expected("end of trigger body")
 	}
-	return &Trigger{Predicate: p.sql.String(), Message: msg, Columns: p.columns}, nil
+	tr.Columns = p.columns
+	return &tr, nil
+}
+
+func (p *triggerParser) validator(tr *Trigger) error {
+	p.require("IF")
+	p.condition(0)
+	p.require("THEN", "RAISE", "EXCEPTION")
+	if p.err != nil {
+		return p.err
+	}
+	if p.tok.kind != tokString || !triggerText(p.tok.lit) {
+		return p.expected("a literal exception message")
+	}
+	msg := p.tok.lit
+	if strings.Contains(msg, "%") {
+		if strings.Contains(strings.ReplaceAll(msg, "%%", ""), "%") {
+			return p.expected("a RAISE message without format arguments")
+		}
+		msg = strings.ReplaceAll(msg, "%%", "%")
+	}
+	p.advance()
+	p.semi()
+	p.require("END", "IF")
+	p.semi()
+	tr.Message, tr.Predicate = msg, p.sql.String()
+	return p.err
 }
 
 // ValidateTriggerPredicate checks the canonical, already-bound expression
@@ -120,6 +151,10 @@ func triggerText(s string) bool { return utf8.ValidString(s) && strings.IndexByt
 // Re-emit tokens instead of slicing the body. Comments, quoted identifiers
 // and strings may all contain syntactically significant text.
 func (p *triggerParser) field() {
+	p.readField(false)
+}
+
+func (p *triggerParser) readField(parameter bool) {
 	if !p.bound {
 		p.require("NEW")
 		if p.err != nil {
@@ -146,9 +181,12 @@ func (p *triggerParser) field() {
 		name = strings.ToLower(name)
 	}
 	p.columns = append(p.columns, name)
-	p.sql.WriteByte('"')
-	p.sql.WriteString(strings.ReplaceAll(name, `"`, `""`))
-	p.sql.WriteByte('"')
+	if parameter {
+		p.sql.WriteByte('$')
+		p.sql.WriteString(strconv.Itoa(len(p.columns)))
+	} else {
+		p.quotedName(name)
+	}
 	p.advance()
 }
 
@@ -226,6 +264,10 @@ func (p *triggerParser) comparison() {
 		p.field()
 		return
 	}
+	p.literal()
+}
+
+func (p *triggerParser) literal() {
 	if p.tok.kind == tokMinus || p.tok.kind == tokPlus {
 		if p.tok.kind == tokMinus {
 			p.sql.WriteByte('-')

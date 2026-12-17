@@ -303,6 +303,8 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
+	triggerScratch   []byte
+	triggerActive    bool
 	requestCancel    contextCancelScope
 	memory           *memoryConnector
 	db               *database
@@ -1326,6 +1328,7 @@ func (c *conn) Close() error {
 	c.matchKeys = nil
 	c.insertSeeds = nil
 	c.insertKeyRaw = nil
+	c.triggerScratch = nil
 	c.insertSeen = nil
 	c.insertTape = nil
 	c.joinCatalog = nil

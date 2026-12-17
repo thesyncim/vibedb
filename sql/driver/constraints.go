@@ -26,9 +26,10 @@ var ErrCheckViolation = errors.New("vibedb: CHECK constraint violated")
 // query.Exec so steady-state DEFAULT and CHECK evaluations reuse both the
 // compiled program and its execution buffers with zero allocations per row.
 type compiledStmtRunner struct {
-	stmt   *query.Statement
-	exec   query.Exec
-	rawSrc query.ValidatedRawSource
+	stmt    *query.Statement
+	exec    query.Exec
+	rawSrc  query.ValidatedRawSource
+	trigger *triggerScratch
 }
 
 // compiledStmtPool caches compiledStmtRunner instances for one SQL expression.
@@ -93,6 +94,7 @@ type compiledDefaultField struct {
 }
 
 type compiledCheckConstraint struct {
+	action *triggerProgram
 	sql    string
 	runner compiledStmtPool
 }
@@ -191,7 +193,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 		// PostgreSQL fires BEFORE triggers in name order before CHECK.
 		// Preserve NULL semantics: only a true IF condition raises.
 		for i, tr := range meta.Triggers {
-			initCompiledStmtPool(&cc.checks[i].runner, triggerQuery(tr.Predicate))
+			compileRowTrigger(&cc.checks[i], tr)
 		}
 		for _, checkSQL := range meta.Checks {
 			if strings.TrimSpace(checkSQL) == "" {
@@ -721,7 +723,18 @@ func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, m
 // document using the native compiled predicate engine. Per SQL 3-valued logic,
 // TRUE and NULL pass; only FALSE violates the CHECK constraint.
 func validateCheckConstraints(meta *tableMeta, document []byte) error {
+	// Generic mutation paths have no transaction context for row programs.
+	// Never silently skip a rewrite or an audit write.
+	if hasTriggerActions(meta) {
+		return errTriggerShape
+	}
 	return validateRowChecks(meta, document, true)
+}
+
+// A statement with row actions has already run every BEFORE trigger in name
+// order. Rechecking an earlier predicate against a later rewrite is incorrect.
+func validateAfterBeforeRow(meta *tableMeta, document []byte) error {
+	return validateRowChecks(meta, document, !hasTriggerActions(meta))
 }
 
 // A schema shadow contains old rows and writes committed before publication.
@@ -739,6 +752,9 @@ func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool) erro
 		first = len(meta.Triggers)
 	}
 	for i := first; i < len(cc.checks); i++ {
+		if i < len(meta.Triggers) && meta.Triggers[i].special() {
+			continue
+		}
 		check := &cc.checks[i]
 		if check.runner.compileErr != nil {
 			return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, check.runner.compileErr)

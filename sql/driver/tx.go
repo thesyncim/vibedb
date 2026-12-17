@@ -1283,7 +1283,7 @@ func (t *tx) execMutationCore(
 	returning *query.Statement,
 	returned *query.Cursor,
 	prepared *stmt,
-) (sqldriver.Result, error) {
+) (res sqldriver.Result, resultErr error) {
 	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
@@ -1330,6 +1330,13 @@ func (t *tx) execMutationCore(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
 	limits := state.limits
+	var actionMeta *tableMeta
+	if statement.Kind() != query.DMLDelete && state.incarnation != nil && hasTriggerActions(state.incarnation.meta) {
+		if err := checkTriggerShape(prepared); err != nil {
+			return nil, err
+		}
+		actionMeta = state.incarnation.meta
+	}
 
 	clear(t.staged)
 	staged := t.staged[:0]
@@ -1424,7 +1431,13 @@ func (t *tx) execMutationCore(
 			if err != nil {
 				return nil, err
 			}
-			if err := validateCheckConstraints(txTableMeta, document); err != nil {
+			if actionMeta != nil {
+				document, err = rewriteTriggerRow(actionMeta, document, false, limits.MaxDocumentBytes)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := validateAfterBeforeRow(txTableMeta, document); err != nil {
 				return nil, err
 			}
 			if err := validateDocument(
@@ -1597,6 +1610,12 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
+				if actionMeta != nil {
+					document, err = rewriteTriggerRow(actionMeta, document, true, limits.MaxDocumentBytes)
+					if err != nil {
+						return nil, err
+					}
+				}
 				if updateMeta != nil {
 					if t.conn.db != nil {
 						document, err = applyGeneratedColumnsWithRuntime(document, updateMeta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
@@ -1616,7 +1635,7 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 				if state.incarnation != nil && state.incarnation.meta != nil {
-					if err := validateCheckConstraints(state.incarnation.meta, document); err != nil {
+					if err := validateAfterBeforeRow(state.incarnation.meta, document); err != nil {
 						t.conn.pointRaw = scratch
 						return nil, err
 					}
@@ -1681,6 +1700,12 @@ func (t *tx) execMutationCore(
 		if err != nil {
 			return nil, err
 		}
+		if actionMeta != nil {
+			document, err = rewriteTriggerRow(actionMeta, document, true, limits.MaxDocumentBytes)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if state.incarnation != nil && state.incarnation.meta != nil {
 			if t.conn.db != nil {
 				document, err = applyGeneratedColumnsWithRuntime(document, state.incarnation.meta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
@@ -1714,7 +1739,7 @@ func (t *tx) execMutationCore(
 			}
 		}
 		if len(keys) > 0 && state.incarnation != nil {
-			if err := validateCheckConstraints(state.incarnation.meta, document); err != nil {
+			if err := validateAfterBeforeRow(state.incarnation.meta, document); err != nil {
 				return nil, err
 			}
 		}
@@ -1803,6 +1828,30 @@ func (t *tx) execMutationCore(
 	if err := t.conn.db.validateTxExcludeLocked(tableName, state, staged); err != nil {
 		return nil, err
 	}
+	after := actionMeta != nil && hasAfterTriggers(actionMeta) && len(staged) > 0
+	if after {
+		if t.conn.triggerActive {
+			return nil, errTriggerCycle
+		}
+		if err := t.savepoint(triggerMark); err != nil {
+			return nil, err
+		}
+		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
+			return nil, err
+		} else if !handled {
+			t.applyResolvedMutations(state, staged)
+		}
+		// Nested statements must not reuse the outer batch backing slice.
+		t.staged = nil
+		t.conn.triggerActive = true
+		defer func() { t.conn.triggerActive = false }()
+		for _, row := range staged {
+			if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, statement.Kind() == query.DMLUpdate); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New(
@@ -1862,10 +1911,12 @@ func (t *tx) execMutationCore(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
-		return nil, err
-	} else if !handled {
-		t.applyResolvedMutations(state, staged)
+	if !after {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
+			return nil, err
+		} else if !handled {
+			t.applyResolvedMutations(state, staged)
+		}
 	}
 	return result{affected: int64(len(staged))}, nil
 }

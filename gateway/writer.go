@@ -241,6 +241,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 	}
 
 	plan.table = stmt.Table()
+	plan.writeNeedsTriggers = stmt.Kind != sqlast.KindDelete && s.declaredTableConstraints(plan.table).HasRowActions()
 	placement, spec, manifest, ok := s.plannerTableFor(plan.table)
 	if !ok {
 		return &PlanError{
@@ -658,6 +659,9 @@ func (p *PreparedPlan) bindWriteIntoWithScratchMode(
 ) error {
 	if p == nil || p.manifest == nil || bound == nil {
 		return &PlanError{Reason: "incomplete prepared write plan", cause: ErrDistributedWriteUnsupported}
+	}
+	if p.writeNeedsTriggers {
+		return errTriggerNeedsInteractive
 	}
 	if len(args) != p.params {
 		return &PlanError{

@@ -30,9 +30,9 @@ accept a scalar projection without a `FROM` clause. [Procedures and anonymous
 blocks](reference/sql.md#procedures-and-anonymous-blocks) cover SQL write
 batches and a subset of PL/pgSQL. Stored procedures can run static
 mutations in branches and loops. RF3 shares procedure definitions across
-gateways. [Row validation triggers](reference/sql.md#row-validation-triggers)
-support `BEFORE INSERT OR UPDATE` on declared row tables in memory, on disk
-and in RF3. Test migrations that rely on
+gateways. [Row triggers](reference/sql.md#row-validation-triggers)
+support validation, `BEFORE` field rewrites and `AFTER` audit inserts on
+declared row tables in memory, on disk and in RF3. Test migrations that rely on
 PostgreSQL type coercion, length limits, triggers or partitioned tables
 before adopting a build.
 

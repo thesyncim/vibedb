@@ -43,8 +43,7 @@ func TestTriggerGrammar(t *testing.T) {
 
 func TestTriggerUnsupportedForms(t *testing.T) {
 	for _, src := range []string{
-		"CREATE TRIGGER t AFTER INSERT OR UPDATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
-		"CREATE TRIGGER t BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
+		"CREATE TRIGGER t INSTEAD OF UPDATE ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE DELETE ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE OF id ON items FOR EACH ROW EXECUTE FUNCTION f()",
 		"CREATE TRIGGER t BEFORE INSERT OR UPDATE ON items FOR EACH STATEMENT EXECUTE FUNCTION f()",
@@ -74,6 +73,28 @@ func BenchmarkTriggerParse(b *testing.B) {
 	for b.Loop() {
 		if err := parser.ParseStatement(&stmt, rowTriggerDDL); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestTriggerTimingEvents(t *testing.T) {
+	var parser Parser
+	var stmt Statement
+	for _, tc := range []struct {
+		clause string
+		after  bool
+		events TriggerEvent
+	}{
+		{"AFTER INSERT", true, TriggerInsert},
+		{"BEFORE UPDATE", false, TriggerUpdate},
+		{"AFTER UPDATE OR INSERT", true, TriggerInsert | TriggerUpdate},
+		{"BEFORE INSERT", false, TriggerInsert},
+	} {
+		if err := parser.ParseStatement(&stmt, "CREATE TRIGGER t "+tc.clause+" ON items FOR EACH ROW EXECUTE FUNCTION f()"); err != nil {
+			t.Fatal(err)
+		}
+		if tr := stmt.CreateTrigger; tr.After != tc.after || tr.Events != tc.events {
+			t.Fatalf("%s: %+v", tc.clause, tr)
 		}
 	}
 }

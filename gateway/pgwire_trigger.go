@@ -105,8 +105,8 @@ func (b *PostgreSQLBackend) triggerAlterSQL(ctx context.Context, stmt *sqlast.St
 		return "ALTER TABLE " + quoteSQLIdentifier(info.Name) + " DROP CONSTRAINT " + quoteSQLIdentifier(name), nil
 	}
 	create := stmt.CreateTrigger
-	if create == nil || create.Events != sqlast.TriggerInsert|sqlast.TriggerUpdate || info.Columnar || len(info.Columns) == 0 {
-		return "", sqlStateError{"0A000", "trigger requires BEFORE INSERT OR UPDATE on a declared row table"}
+	if create == nil || info.Columnar || len(info.Columns) == 0 {
+		return "", sqlStateError{"0A000", "trigger requires a declared row table"}
 	}
 	old, found := find(create.Name)
 	if found && !create.Replace {
@@ -129,7 +129,11 @@ func (b *PostgreSQLBackend) triggerAlterSQL(ctx context.Context, stmt *sqlast.St
 			return "", sqlStateError{"0A000", "BEFORE trigger cannot read a generated column"}
 		}
 	}
-	tr := driver.TriggerInfo{Name: create.Name, Function: create.Function, Predicate: fn.Predicate, Message: fn.Message}
+	generated := slices.ContainsFunc(info.Columns, func(c driver.ColumnInfo) bool { return c.GeneratedExpr != "" })
+	tr, err := driver.BindRowTrigger(create, fn, info.PrimaryKey, info.PrimaryKeys, generated)
+	if err != nil {
+		return "", err
+	}
 	if found {
 		if tr == old {
 			return "", nil

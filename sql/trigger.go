@@ -8,11 +8,11 @@ const (
 	TriggerUpdate
 )
 
-// CreateTriggerStmt describes a BEFORE INSERT OR UPDATE row trigger.
+// CreateTriggerStmt describes a BEFORE or AFTER row trigger.
 type CreateTriggerStmt struct {
 	Name, Table, Function string
 	Events                TriggerEvent
-	Replace               bool
+	Replace, After        bool
 }
 
 // DropTriggerStmt removes one trigger from its owning table.
@@ -27,8 +27,9 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 	if err != nil {
 		return err
 	}
-	if !tokenTextEqual(p.tok, "BEFORE") {
-		return p.featureNotSupportedHere("only BEFORE row triggers are supported")
+	after := tokenTextEqual(p.tok, "AFTER")
+	if !after && !tokenTextEqual(p.tok, "BEFORE") {
+		return p.featureNotSupportedHere("expected BEFORE or AFTER")
 	}
 	p.advance()
 	var events TriggerEvent
@@ -55,9 +56,6 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 		if !p.acceptKeyword(kwOr) {
 			break
 		}
-	}
-	if events != TriggerInsert|TriggerUpdate {
-		return p.featureNotSupportedHere("row validation requires both INSERT and UPDATE")
 	}
 	if err := p.expectKeyword(kwOn, "ON after trigger events"); err != nil {
 		return err
@@ -109,7 +107,7 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 		return p.featureNotSupportedHere("trigger arguments are unsupported")
 	}
 	p.advance()
-	p.createTrigger = CreateTriggerStmt{Name: name, Table: table, Function: function, Events: events, Replace: replace}
+	p.createTrigger = CreateTriggerStmt{Name: name, Table: table, Function: function, Events: events, After: after, Replace: replace}
 	dst.Kind, dst.CreateTrigger = KindCreateTrigger, &p.createTrigger
 	return p.expectEnd()
 }

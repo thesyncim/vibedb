@@ -46,8 +46,11 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if path == ClusterSchemaProvisioning {
 			return refuse(0, "trigger bindings require the online schema coordinator")
 		}
-		if statement.Kind == vibesql.KindCreateTrigger && (statement.CreateTrigger == nil || statement.CreateTrigger.Events != vibesql.TriggerInsert|vibesql.TriggerUpdate) {
-			return refuse(0, "trigger requires BEFORE INSERT OR UPDATE")
+		if statement.Kind == vibesql.KindCreateTrigger {
+			t := statement.CreateTrigger
+			if t == nil || t.Events == 0 || t.Events&^(vibesql.TriggerInsert|vibesql.TriggerUpdate) != 0 {
+				return refuse(0, "row triggers require INSERT or UPDATE")
+			}
 		}
 	case vibesql.KindCreateFunction:
 		f := statement.CreateFunction

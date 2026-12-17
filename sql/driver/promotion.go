@@ -28,22 +28,25 @@ type ImageTable struct {
 func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 	m := t.meta
 	return m != nil && len(id.Relations) == 1 && slices.Equal(tableMetaPrimaryKeys(m), id.UserPrimaryKeys) &&
-		replicatedSchemaDigest(m.Schema) == id.Relations[0].SchemaDigest &&
+		replicatedTableDigest(m) == id.Relations[0].SchemaDigest &&
 		replicatedLocalIndexDigest(m.Indexes) == id.Relations[0].LocalIndexDigest &&
 		m.Columnar == id.Relations[0].Columnar
 }
+
+// Triggers returns the frozen bindings for RF3 schema provisioning.
+func (t ImageTable) Triggers() []TriggerInfo { return slices.Clone(t.meta.Triggers) }
 
 // ImageProcedures holds validated definitions at the checkpoint boundary.
 type ImageProcedures map[string]sqlfunc.FuncSpec
 
 // WithLocalImage holds the ordinary writer lock through recovery, checkpoint,
 // staging and optional cutover. Pass an empty job for a read-only copy.
-// The callback receives the procedure catalog from the same locked cut,
-// or nil if no procedures are defined.
+// The callback receives the procedure and trigger function catalogs from the same locked cut,
+// or nil for absent catalogs.
 // The catalog rename is the irrevocable decision. Its
 // non-JSON prefix also fences binaries that predate promotion. A retry of
 // the same job finishes the directory barrier after an ambiguous rename.
-func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImageProcedures) error) error {
+func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImageProcedures, map[string]string) error) error {
 	if job != "" && len(job) != 64 || stage == nil {
 		return errors.New("invalid promotion job")
 	}
@@ -73,6 +76,21 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	d.lockFile = nil
 	defer func() { _ = storeio.UnlockWriter(lock); _ = lock.Close() }()
 	tables, err := d.promotionTables()
+	var triggers map[string]string
+	if err == nil {
+		var functions *map[string]string
+		functions, _, err = (&conn{db: d}).triggerFunctionCatalog()
+		if err == nil {
+			triggers = *functions
+			for _, t := range tables {
+				for _, tr := range t.meta.Triggers {
+					if triggers[tr.Function] == "" {
+						err = fmt.Errorf("missing trigger function %q", tr.Function)
+					}
+				}
+			}
+		}
+	}
 	var procedures ImageProcedures
 	if err == nil {
 		r, path := (&conn{db: d}).procedureRegistry()
@@ -114,7 +132,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 			return err
 		}
 	}
-	if err = stage(tables, procedures); err != nil || job == "" {
+	if err = stage(tables, procedures, triggers); err != nil || job == "" {
 		return err
 	}
 	return atomicWriteFile(path, append([]byte(prefix), raw...), syncDirectory)
@@ -124,13 +142,6 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 	c := &d.catalog
 	if len(c.Tables) == 0 || len(c.Views)+len(c.Sequences)+len(c.Roles)+len(c.Grants) != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
 		return nil, errors.New("promotion requires a standalone tables-only catalog")
-	}
-	funcs, _, err := (&conn{db: d}).triggerFunctionCatalog()
-	if err != nil {
-		return nil, err
-	}
-	if len(*funcs) != 0 {
-		return nil, errors.New("promotion cannot replicate trigger functions")
 	}
 	jobs, err := d.jobs.Inspect(context.Background(), "")
 	if err != nil {
@@ -144,7 +155,7 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 	out := make(map[string]ImageTable, len(c.Tables))
 	for name, t := range d.tables {
 		m := t.meta
-		if len(m.ForeignKeys)+len(m.Checks)+len(m.Triggers) > 0 || m.MaterializedView != nil || m.Columnar {
+		if len(m.ForeignKeys)+len(m.Checks) > 0 || m.MaterializedView != nil || m.Columnar {
 			return nil, fmt.Errorf("unsupported promotion layout for %q", name)
 		}
 		for _, idx := range m.Indexes {

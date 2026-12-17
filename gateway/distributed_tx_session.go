@@ -367,6 +367,8 @@ type DistributedTxSession struct {
 	coord          *distributedtxn.InteractiveCoordinator
 	txn            *distributedtxn.InteractiveTxn
 	readOnly       bool
+	triggerDepth   uint8
+	triggerInvoker *postgresSession
 	isolation      driver.IsolationLevel
 	lockTimeout    time.Duration
 	savepointNames []string
@@ -650,12 +652,19 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	default:
 		execErr = sqlast.NewFeatureNotSupportedError(text, 0, "distributed interactive transactions support SELECT, INSERT, UPDATE, DELETE, and MERGE")
 	}
+	// A trigger failure can follow writes to several groups. If the
+	// statement savepoint is lost, never leave those writes committable.
 	if execErr != nil {
-		_ = s.txn.RollbackTo(distributedStmtSavepointName)
-		_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
+		if err := s.txn.RollbackTo(distributedStmtSavepointName); err != nil {
+			return driver.Result{}, nil, errors.Join(execErr, wrapDistributedTxError(err), s.Rollback(context.WithoutCancel(ctx)))
+		}
+	}
+	if err := s.txn.ReleaseSavepoint(distributedStmtSavepointName); err != nil {
+		return driver.Result{}, nil, errors.Join(execErr, wrapDistributedTxError(err), s.Rollback(context.WithoutCancel(ctx)))
+	}
+	if execErr != nil {
 		return driver.Result{}, nil, execErr
 	}
-	_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
 	return res, returningDocs, nil
 }
 
@@ -891,6 +900,12 @@ func (s *DistributedTxSession) execInsert(
 					return driver.Result{}, nil, rowErr
 				}
 			}
+			if constraints.HasRowActions() {
+				doc, rowErr = constraints.BeforeRow(doc, sqlast.TriggerInsert, maxDocBytes)
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
+			}
 			if constraints.HasSchema() {
 				if schemaErr := constraints.ValidateSchema(doc, maxDocBytes); schemaErr != nil {
 					return driver.Result{}, nil, schemaErr
@@ -927,6 +942,12 @@ func (s *DistributedTxSession) execInsert(
 			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
 			if rowErr != nil {
 				return driver.Result{}, nil, rowErr
+			}
+			if constraints.HasRowActions() {
+				doc, rowErr = constraints.BeforeRow(doc, sqlast.TriggerInsert, maxDocBytes)
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
 			}
 			if constraints.HasSchema() {
 				if schemaErr := constraints.ValidateSchema(doc, maxDocBytes); schemaErr != nil {
@@ -984,6 +1005,17 @@ func (s *DistributedTxSession) execInsert(
 		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
 	)
 
+	// Queue only successful writes, in row order. Both input arrays are
+	// consumed by value. Compacting their document slots at or behind
+	// the current row needs no per-row allocation, even for mixed upserts.
+	// An update owns the prepared slot, an insert owns the input slot.
+	actions := constraints.HasRowActions()
+	queueAfter := func(inserted, updated []byte) {
+		if actions {
+			docs[affected] = inserted
+			preparedRows[affected].doc = updated
+		}
+	}
 	if !insert.HasConflictAction() {
 		// Pre-check existing keys in batched per-group RPCs when inserting
 		// multiple rows instead of issuing N sequential ReadPoint RPCs.
@@ -1041,6 +1073,7 @@ func (s *DistributedTxSession) execInsert(
 			if wantReturning {
 				returningDocs = append(returningDocs, r.doc)
 			}
+			queueAfter(r.doc, nil)
 			affected++
 		}
 	} else if insert.OnConflictDoNothing {
@@ -1101,6 +1134,7 @@ func (s *DistributedTxSession) execInsert(
 			if wantReturning {
 				returningDocs = append(returningDocs, r.doc)
 			}
+			queueAfter(r.doc, nil)
 			affected++
 		}
 	} else if insert.OnConflictUpdate != nil {
@@ -1216,6 +1250,7 @@ func (s *DistributedTxSession) execInsert(
 				if wantReturning {
 					returningDocs = append(returningDocs, updatedDoc)
 				}
+				queueAfter(nil, updatedDoc)
 				affected++
 			} else {
 				if _, dup := touchedPKs[r.pk]; dup {
@@ -1236,6 +1271,7 @@ func (s *DistributedTxSession) execInsert(
 				if wantReturning {
 					returningDocs = append(returningDocs, r.doc)
 				}
+				queueAfter(r.doc, nil)
 				affected++
 			}
 		}
@@ -1249,6 +1285,18 @@ func (s *DistributedTxSession) execInsert(
 	if len(parentUpdates) > 0 {
 		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, parentUpdates, 0); err != nil {
 			return driver.Result{}, nil, err
+		}
+	}
+	if actions {
+		for i, doc := range docs[:affected] {
+			event := sqlast.TriggerInsert
+			if doc == nil {
+				event = sqlast.TriggerUpdate
+				doc = preparedRows[i].doc
+			}
+			if err := s.afterTriggerRow(ctx, snap, constraints, doc, event); err != nil {
+				return driver.Result{}, nil, err
+			}
 		}
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
@@ -1378,6 +1426,13 @@ func (s *DistributedTxSession) execUpdate(
 					return driver.Result{}, nil, docErr
 				}
 			}
+			if constraints.HasRowActions() {
+				rewritten, err := constraints.BeforeRow(newDoc, sqlast.TriggerUpdate, maxDocBytes)
+				if err != nil {
+					return driver.Result{}, nil, err
+				}
+				newDoc = rewritten
+			}
 			_, _, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 			if pkErr != nil {
 				return driver.Result{}, nil, pkErr
@@ -1440,6 +1495,13 @@ func (s *DistributedTxSession) execUpdate(
 	if len(parentUpdates) > 0 {
 		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, parentUpdates, 0); err != nil {
 			return driver.Result{}, nil, err
+		}
+	}
+	if constraints.HasRowActions() {
+		for _, u := range stagedUpdates {
+			if err := s.afterTriggerRow(ctx, snap, constraints, u.newDoc, sqlast.TriggerUpdate); err != nil {
+				return driver.Result{}, nil, err
+			}
 		}
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
@@ -2232,4 +2294,31 @@ func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Sc
 	default:
 		return distribution.Scalar{}, "", fmt.Errorf("gateway: unsupported primary key type %v", val.Kind())
 	}
+}
+
+var errTriggerNeedsInteractive = sqlStateError{"0A000", "row trigger actions require an interactive INSERT or UPDATE"}
+
+// The outer statement owns the savepoint. Re-entering through ExecParsed
+// would create another savepoint with the same name and reread the catalog.
+func (s *DistributedTxSession) afterTriggerRow(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, doc []byte, event sqlast.TriggerEvent) error {
+	return c.AfterRow(doc, event, func(stmt *sqlast.Statement, text string, args []any) error {
+		if s.triggerDepth >= 32 {
+			return sqlStateError{"54001", "trigger nesting depth exceeded"}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if stmt == nil || stmt.Kind != sqlast.KindInsert || stmt.Insert == nil || stmt.Insert.Source != nil || stmt.Insert.HasConflictAction() || stmt.ReturnsRows() {
+			return errTriggerNeedsInteractive
+		}
+		if invoker := s.triggerInvoker; invoker != nil {
+			if err := invoker.CheckTablePrivilege(ctx, stmt.Table(), sqlast.PrivInsert); err != nil {
+				return err
+			}
+		}
+		s.triggerDepth++
+		_, _, err := s.execInsert(ctx, snap, stmt, text, args)
+		s.triggerDepth--
+		return err
+	})
 }

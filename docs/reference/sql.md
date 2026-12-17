@@ -217,10 +217,11 @@ Keep that file with the database when moving files.
 
 ## Row validation triggers
 
-Define a validator in autocommit mode on an in-memory or file-backed
+Define triggers in autocommit mode on an in-memory or file-backed
 connection, or through an RF3 SQL gateway with coordinated DDL enabled.
-The trigger checks each proposed insert or update. Existing rows stay
-unchanged. A raised exception rejects the statement with SQLSTATE `P0001`.
+Choose `INSERT`, `UPDATE` or both. Each trigger runs once per matching row.
+Existing rows stay unchanged. A raised exception rejects the statement
+with SQLSTATE `P0001`.
 
 ```sql
 CREATE TABLE payment (id INTEGER PRIMARY KEY, amount INTEGER);
@@ -239,22 +240,64 @@ DROP TRIGGER amount_guard ON payment;
 DROP FUNCTION check_amount();
 ```
 
-Use a declared row table with up to 128 validators. Drop its triggers before
-changing the table definition. The function checks a condition on `NEW`,
-raises a literal error message when true and otherwise returns the row
-unchanged. A comparison with NULL does not raise an exception. Use `IS NULL`
-to reject a missing value. Drop dependent triggers before replacing or
-dropping their function.
+The validator raises a literal error message when its condition on `NEW`
+is true. A comparison with NULL does not raise an exception. Use `IS NULL`
+to reject a missing value.
+
+A `BEFORE` trigger can also rewrite one field. An `AFTER` trigger sees the
+resulting row and can insert into another table in the same transaction.
+For example, the following insert stores 101 in both tables. A duplicate
+key in `payment_log` would roll back the payment insert too.
+
+```sql
+CREATE TABLE payment_log (id INTEGER PRIMARY KEY, amount INTEGER);
+CREATE FUNCTION add_fee() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.amount := NEW.amount + 1;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER charge_fee BEFORE INSERT ON payment
+  FOR EACH ROW EXECUTE FUNCTION add_fee();
+
+CREATE FUNCTION log_payment() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO payment_log (id, amount) VALUES (NEW.id, NEW.amount);
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER record_payment AFTER INSERT ON payment
+  FOR EACH ROW EXECUTE FUNCTION log_payment();
+
+INSERT INTO payment (id, amount) VALUES (2, 100);
+SELECT amount FROM payment_log WHERE id = 2;
+```
+
+Use one action per function. A rewrite accepts literals, `NEW` fields,
+arithmetic, concatenation, `ABS`, `LOWER`, `UPPER`, `TRIM` and `COALESCE`.
+Return `NEW` after the assignment. The target must be a non-key column
+on a table without generated columns. An audit insert requires an explicit
+column list and one `VALUES` tuple of literals or `NEW` fields. Its function
+can return `NEW` or `NULL`.
+
+Use a declared row table with up to 128 triggers. Drop its triggers before
+changing the table definition. Drop dependent triggers before replacing
+or dropping their function.
 
 File-backed definitions live in `trigger_functions.json`. RF3 stores functions
-in the replicated catalog. Each shard receives the resolved condition and
-error message with its table schema, so writes need no function lookup.
+in the replicated catalog. Each shard receives the resolved trigger binding
+with its table schema, so writes need no function lookup.
 With gateway role checks enabled, trigger and function DDL require a superuser.
+The caller needs `INSERT` permission on the audit table, including when a
+procedure performs the original write. A permission failure rolls back the
+statement. Triggers for the same event and timing run in name order.
 To change an RF3 trigger's binding, drop the trigger and create it again.
 Writes between those two statements run without that trigger.
 
-`OLD`, side effects, row rewrites, separate event handlers, statement
-triggers and `AFTER` triggers are unsupported.
+Use plain SQL `INSERT` and `UPDATE` for row actions. RF3 requires the
+interactive transaction engine. Local execution rejects nested `AFTER` actions. Avoid writes through
+foreign key cascades. `OLD`, `DELETE` events, statement triggers, dynamic SQL
+and arbitrary PL/pgSQL bodies are unsupported.
 
 ## UPDATE, DELETE, and MERGE
 
@@ -461,7 +504,7 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   tables / 256 docs / ~64 MiB; default result 100,000 rows / 64 MiB.
 - **Unsupported:** `REPLACE`, file-path `COPY`, `VACUUM`, `REINDEX`, `CLUSTER`,
   `LOCK`, `COMMENT`, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`,
-  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers beyond [row validation](#row-validation-triggers), and
+  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers beyond [supported row actions](#row-validation-triggers), and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
 - [Graph queries](../api/sql.md#graph-queries) support directed distance, reachability and node counts over a bound local or distributed graph.

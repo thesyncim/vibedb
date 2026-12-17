@@ -81,3 +81,30 @@ func TestInvalidTriggerPredicate(t *testing.T) {
 		}
 	}
 }
+
+func TestTriggerAction(t *testing.T) {
+	const rewrite = `BEGIN NEW.Total := (NEW.qty + 1) * NEW."Price"; RETURN NEW; END;`
+	tr, err := CompileTrigger(rewrite)
+	if err != nil || tr.Body != rewrite || tr.RewriteColumn != "total" || tr.RewriteExpr != `("qty" + 1) * "Price"` || !slices.Equal(tr.Columns, []string{"total", "qty", "Price"}) {
+		t.Fatalf("%+v %v", tr, err)
+	}
+	tr, err = CompileTrigger(`BEGIN NEW.name := lower(trim(coalesce(NEW.name, 'unknown'))); RETURN NEW; END;`)
+	if err != nil || tr.RewriteExpr != `LOWER(TRIM(COALESCE("name", 'unknown')))` {
+		t.Fatalf("%+v %v", tr, err)
+	}
+	const insert = `BEGIN INSERT INTO public.Audit (k, "a""b", n, amount, paid) VALUES (NEW.ID, 'x'';--', NULL, NEW.amount, true); RETURN NULL; END;`
+	tr, err = CompileTrigger(insert)
+	if err != nil || tr.Body != insert || !tr.ReturnNull || tr.InsertTable != "audit" || tr.InsertSQL != `INSERT INTO "audit" ("k", "a""b", "n", "amount", "paid") VALUES ($1, 'x'';--', NULL, $2, true)` || !slices.Equal(tr.Columns, []string{"id", "amount"}) {
+		t.Fatalf("%+v %v", tr, err)
+	}
+}
+func TestTriggerActionReject(t *testing.T) {
+	for _, stmt := range []string{
+		"NEW.x := OLD.x", "NEW.x := 1 +", "NEW.x := arbitrary()", "NEW.x := abs()", "NEW.x := lower(NEW.a, NEW.b)", "NEW.y = (SELECT 1)", "NEW.x = NEW.x; DELETE FROM audit",
+		"INSERT INTO private.a(k) VALUES (NEW.x)", "INSERT INTO a(k) VALUES ($1)", "INSERT INTO a(k) VALUES (OLD.x)", "INSERT INTO a(k) VALUES (1,2)", "INSERT INTO a(k,b) VALUES (NEW.x)", "INSERT INTO a(k) VALUES (1),(2)",
+	} {
+		if _, err := CompileTrigger("BEGIN " + stmt + "; RETURN NEW; END;"); !errors.Is(err, ErrCompile) {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+}

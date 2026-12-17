@@ -362,15 +362,19 @@ retry after catch-up. Close the cursor after release.
 
 The offline CLI and promotion accept ordinary durable SQL tables with
 primary keys and local exact secondary indexes. Both online and offline
-promotion capture local procedure definitions with the table image.
+promotion capture local procedures and trigger functions with the table
+image. Supply only the table and index declarations. Promotion derives
+trigger bindings from the locked source catalog and includes them in the
+initial replicated schema digest. Existing rows are copied without firing
+triggers again.
 The checksummed job carries these definitions to the RF3 catalog. Before
 serving clients, the gateway imports the definitions and records a digest.
 Retrying an interrupted import uses the same identities. Once the digest is
 present, restarting a node preserves subsequent replacements and drops.
-The entire job including schemas and procedure records must fit in 4 MiB.
+The entire job including schemas and routine records must fit in 4 MiB.
 
-Promotion rejects local trigger functions and bindings. Live local snapshots
-preserve them for restore to a local database. Resolve unfinished jobs first. Views, sequences, roles, foreign keys, checks, columnar tables and
+Both offline and live local snapshots preserve trigger functions and bindings.
+Resolve unfinished jobs first. Views, sequences, roles, foreign keys, checks, columnar tables and
 unique secondary indexes are unsupported on this path.
 
 ```sh

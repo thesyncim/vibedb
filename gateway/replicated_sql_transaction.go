@@ -609,6 +609,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
 		}
+		if prepared.writeNeedsTriggers {
+			return nil, true, errTriggerNeedsInteractive
+		}
 		var bound *BoundWritePlan
 		if replicated && (isInsertSelect || (prepared.alwaysReason != "" &&
 			(prepared.statement.Kind == sqlast.KindUpdate || prepared.statement.Kind == sqlast.KindDelete))) {
