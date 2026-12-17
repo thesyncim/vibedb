@@ -322,11 +322,15 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 	}
 	root := residentTreeRoot(replaceResidentTreeRange(r.tree, rank, remove, repl))
 	buckets := r.buckets
-	for _, entry := range old {
-		buckets, _ = buckets.delete(mustResidentCellBucket(entry.cell))
-	}
-	for _, entry := range repl {
-		buckets, _ = buckets.set(mustResidentCellBucket(entry.cell), entry)
+	if remove == 1 {
+		buckets = buckets.replaceBucket(mustResidentCellBucket(old[0].cell), repl)
+	} else {
+		for _, entry := range old {
+			buckets, _ = buckets.delete(mustResidentCellBucket(entry.cell))
+		}
+		for _, entry := range repl {
+			buckets, _ = buckets.set(mustResidentCellBucket(entry.cell), entry)
+		}
 	}
 	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, buckets: buckets}
 	if root != nil {
@@ -389,10 +393,7 @@ func newResidentRouteEntry(fence []byte, ref PageRef, bucket BucketID) residentR
 func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRouteEntry, generation uint64) *ResidentPrimaryRouter {
 	old, _ := r.tree.at(rank)
 	root := residentTreeRoot(replaceResidentTree(r.tree, rank, repl))
-	buckets, _ := r.buckets.delete(mustResidentCellBucket(old.cell))
-	for _, entry := range repl {
-		buckets, _ = buckets.set(mustResidentCellBucket(entry.cell), entry)
-	}
+	buckets := r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
 	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, treeBytes: root.bytes, buckets: buckets}
 	next.generation.Store(generation)
 	next.refreshTreeFloor()

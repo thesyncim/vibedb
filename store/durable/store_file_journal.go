@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -1311,6 +1312,13 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	if baseGeneration < c.journal.BaseGeneration() {
 		// The durable generation never regressed; nothing to recycle past.
 		return nil
+	}
+	if runtime.GOOS == "darwin" && c.orderSplitHeader && c.pendingSplitFence == 0 && !c.closed {
+		ordered, err := c.journal.OrderRecycleBeforeBatch(baseGeneration)
+		if ordered {
+			c.pendingSplitFence = baseGeneration
+		}
+		return c.finishRecoveryJournalRecycleLocked(baseGeneration, err)
 	}
 	if c.closed && c.syncJournalLane() {
 		return c.finishRecoveryJournalRecycleLocked(baseGeneration, c.journal.RecycleForClose(baseGeneration, c.journalPowerSafe))

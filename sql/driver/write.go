@@ -2500,13 +2500,8 @@ func putSeedsAtomic(collection *durable.Table, seeds []seedDocument) error {
 		_, err := collection.Put(byteview.Bytes(seeds[0].key), seeds[0].document)
 		return mapDurableUniqueConstraintError(err)
 	}
-	return mapDurableUniqueConstraintError(collection.Update(func(batch *durable.WriteBatch) error {
-		for _, seed := range seeds {
-			if err := batch.Put(byteview.Bytes(seed.key), seed.document); err != nil {
-				return err
-			}
-		}
-		return nil
+	return mapDurableUniqueConstraintError(durable.PutBatch(collection, seeds, func(seed seedDocument) ([]byte, []byte) {
+		return byteview.Bytes(seed.key), seed.document
 	}))
 }
 

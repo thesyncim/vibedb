@@ -1382,6 +1382,7 @@ type RecoveryJournal struct {
 	// real barriers; production wires the platform sync helpers.
 	journalSync     func(*os.File) error
 	journalDataSync func(*os.File) error
+	journalBarrier  func(*os.File) error
 	// syncs, when set, counts record and header fences; see SyncCounters.
 	syncs *SyncCounters
 	// deferral, when set and deferred, suspends record and header fences; see
@@ -1872,6 +1873,7 @@ func newRecoveryJournalManager(file *os.File, h RecoveryJournalHeader) *Recovery
 		scratch:           make([]byte, RecoveryJournalHeaderSize),
 		journalSync:       filesystemSync,
 		journalDataSync:   dataSync,
+		journalBarrier:    dataBarrier,
 		adaptivePowerSafe: true,
 	}
 	rj.writeAt = file.WriteAt
@@ -2685,7 +2687,7 @@ func (rj *RecoveryJournal) recycle(baseGeneration uint64, powerSafe, closing boo
 			ErrGenerationOrder, baseGeneration, rj.LiveEndGeneration(),
 		)
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe, closing)
+	return rj.recycleHeader(baseGeneration, powerSafe, closing, false)
 }
 
 // RecoveryConditionalResolver supplies the durable outcome of one
@@ -2763,7 +2765,7 @@ func (rj *RecoveryJournal) RecycleResolved(
 			return err
 		}
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe, false)
+	return rj.recycleHeader(baseGeneration, powerSafe, false, false)
 }
 
 // RecycleCertifiedPrefix advances the journal head under a stronger prefix
@@ -2829,11 +2831,27 @@ func (rj *RecoveryJournal) RecycleCertifiedPrefix(
 			return err
 		}
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe, false)
+	return rj.recycleHeader(baseGeneration, powerSafe, false, false)
+}
+
+// OrderRecycleBeforeBatch is only for a power-safe, writer-exclusive
+// split whose root has already completed its full device sync. Order the
+// alternate header before any record overwrite. The caller must complete
+// Sync(true) before acknowledgement or physical reclamation, even on abort.
+// Never defer a resize: truncation requires a stable new capacity.
+func (rj *RecoveryJournal) OrderRecycleBeforeBatch(base uint64) (bool, error) {
+	if base < rj.header.BaseGeneration || base < rj.LiveEndGeneration() {
+		return false, ErrGenerationOrder
+	}
+	if rj.cursor == 0 || rj.journalBarrier == nil || (rj.header.AdaptiveCapacity && rj.header.InitialCapacity != 0 && rj.header.Capacity > rj.header.InitialCapacity) {
+		return false, rj.Recycle(base, true)
+	}
+	err := rj.recycleHeader(base, true, false, true)
+	return err == nil, err
 }
 
 func (rj *RecoveryJournal) recycleHeader(
-	baseGeneration uint64, powerSafe, closing bool,
+	baseGeneration uint64, powerSafe, closing, ordered bool,
 ) error {
 	var shrinkTarget uint64
 	if rj.header.AdaptiveCapacity &&
@@ -2878,6 +2896,9 @@ func (rj *RecoveryJournal) recycleHeader(
 	sync := rj.journalSync
 	if powerSafe {
 		sync = rj.journalDataSync
+	}
+	if ordered {
+		sync = rj.journalBarrier
 	}
 	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
 		return err

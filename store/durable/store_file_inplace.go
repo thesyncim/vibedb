@@ -76,6 +76,9 @@ func (c *Table) completePhysicalDurabilityLocked(generation uint64) error {
 	); err != nil {
 		return err
 	}
+	if c.pendingSplitFence != 0 {
+		return nil
+	}
 	// Only now are both authorities stable: the physical root makes the current
 	// free set durable, and the recycled redo header proves recovery cannot need
 	// an older logical suffix. Filesystem deallocation is optional and never

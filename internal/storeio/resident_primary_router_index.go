@@ -134,6 +134,37 @@ func (index *residentBucketIndex) tabletLocals(tabletID uint32) (*residentTablet
 	return node.locals, node.locals != nil
 }
 
+// replaceBucket path-copies once for a split within the same radix leaf.
+// set creates a private branch at every level, including the terminal leaf.
+// Only replace an existing entry with the same fence size so subtree byte
+// accounting and the tablet-local membership bitmap stay unchanged.
+func (index *residentBucketIndex) replaceBucket(old BucketID, repl []residentRouteEntry) *residentBucketIndex {
+	if len(repl) > 0 && mustResidentCellBucket(repl[0].cell) == old {
+		if len(repl) == 2 {
+			right := mustResidentCellBucket(repl[1].cell)
+			if right != old && right>>4 == old>>4 {
+				if prev, ok := index.lookup(old); ok && len(prev.fence) == len(repl[0].fence) {
+					next, err := index.set(right, repl[1])
+					if err == nil {
+						branch := next.root
+						for depth := uint8(0); depth < 7; depth++ {
+							branch = branch.child[residentBucketNibble(old, depth)]
+						}
+						branch.leaf.entry[residentBucketNibble(old, 7)] = repl[0]
+						return next
+					}
+				}
+			}
+		}
+	} else {
+		index, _ = index.delete(old)
+	}
+	for _, entry := range repl {
+		index, _ = index.set(mustResidentCellBucket(entry.cell), entry)
+	}
+	return index
+}
+
 func (index *residentBucketIndex) set(bucket BucketID, entry residentRouteEntry) (*residentBucketIndex, error) {
 	entryBucket, ok := residentBucketEntryID(entry)
 	if !ok || entryBucket != bucket {

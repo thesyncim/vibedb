@@ -94,6 +94,9 @@ func NewFaultJournal(rj *RecoveryJournal) *FaultJournal {
 	rj.writeAt = fj.writeAt
 	realSync := rj.journalSync
 	realDataSync := rj.journalDataSync
+	if barrier := rj.journalBarrier; barrier != nil {
+		rj.journalBarrier = func(file *os.File) error { return fj.sync(file, barrier, false) }
+	}
 	rj.journalSync = func(file *os.File) error {
 		return fj.sync(file, realSync, false)
 	}

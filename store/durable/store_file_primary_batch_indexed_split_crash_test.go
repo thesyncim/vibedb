@@ -239,12 +239,12 @@ func verifyIndexedSplitCrashImage(
 
 // TestPrimaryBatchIndexedSplitCrashSweep crashes the batch that splits a full
 // exact-indexed leaf at every write point of every device commit it issues:
-// the checkpoint that folds the pending row overlay, then the structural
-// publication of the split and its exact-index pages. Each induced image must
+// synchronous splits absorb the overlay into one structural publication.
+// Buffered splits checkpoint the overlay separately. Each induced image must
 // reopen to the state before or after that batch with an index consistent with
 // its rows.
 //
-// The sampled form runs every lane, both commits and every phase, and crashes
+// The sampled form runs every lane, every commit and every phase, and crashes
 // after the first and the last data page of each commit instead of after each.
 func TestPrimaryBatchIndexedSplitCrashSweep(t *testing.T) {
 	phases := []storeio.FaultPhase{
@@ -279,8 +279,12 @@ func TestPrimaryBatchIndexedSplitCrashSweep(t *testing.T) {
 				t.Fatalf("small batch %d split with no pending row overlay", splitOp)
 			}
 			lo, hi := probe.boundaries[splitOp], probe.boundaries[splitOp+1]
-			if hi-lo < 2 {
-				t.Fatalf("splitting batch issued %d device commits, want the overlay fold and the split", hi-lo)
+			if options.Durability == DurabilitySync {
+				if hi-lo != 1 {
+					t.Fatalf("synchronous split issued %d device commits, want one", hi-lo)
+				}
+			} else if hi-lo < 2 {
+				t.Fatalf("buffered split issued %d device commits, want separate fold and split", hi-lo)
 			}
 			legal := []indexedSplitCrashState{
 				{name: "pre-batch", content: probe.contents[splitOp]},

@@ -69,6 +69,9 @@ func main() {
 		must(err)
 		defer p.Close()
 		args := make([]any, 3*batch)
+		measure := os.Getenv("DENSE_ALLOCS") == "1"
+		var before, after runtime.MemStats
+		var mallocs, allocated, zero uint64
 		start := time.Now()
 		for i := 1; i <= n; i += batch {
 			if grouped && (i-1)%64 == 0 {
@@ -78,7 +81,18 @@ func main() {
 				id := i + k
 				args[k*3], args[k*3+1], args[k*3+2] = id, id%997, labels[id]
 			}
+			if measure {
+				runtime.ReadMemStats(&before)
+			}
 			res, err := p.Exec(ctx, args)
+			if measure {
+				runtime.ReadMemStats(&after)
+				mallocs += after.Mallocs - before.Mallocs
+				allocated += after.TotalAlloc - before.TotalAlloc
+				if after.Mallocs == before.Mallocs {
+					zero++
+				}
+			}
 			must(err)
 			if grouped && (i+batch-1)%64 == 0 {
 				must(db.Commit(ctx))
@@ -87,7 +101,11 @@ func main() {
 				panic(i)
 			}
 		}
-		fmt.Println("load", time.Since(start))
+		if measure {
+			fmt.Printf("exec %d calls %d mallocs %d bytes %d zero-alloc calls\n", n/batch, mallocs, allocated, zero)
+		} else {
+			fmt.Println("load", time.Since(start))
+		}
 	case "queries":
 		for _, q := range []struct {
 			name, sql string

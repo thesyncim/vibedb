@@ -158,7 +158,7 @@ func (c *Table) preparePrimaryBatchTopology(
 			return err
 		}
 	}
-	var old *structuralBucketContribution
+	var slots [storeio.CommonPrimaryLeafWideSlots]uint8
 	if absorb {
 		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
 		appliedRows, applyErr := c.primaryUnifiedOverlay.applyBucket(
@@ -169,17 +169,14 @@ func (c *Table) preparePrimaryBatchTopology(
 		}
 		baseRows = appliedRows
 		if c.primaryExactActive() {
-			// Capture before the split planner assigns new slots.
-			bounds := storeio.CommonPrimaryLeafBounds{
-				FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-				AllocationQuantum: state.root.PageSize,
+			if len(baseRows) > len(slots) {
+				return storeio.ErrCommonPrimaryLeafCorrupt
 			}
-			live, byIndex, err := c.derivePublishedContribution(nil, route.Bucket, bounds, baseRows)
-			if err != nil {
-				return err
+			for i := range baseRows {
+				slots[i] = baseRows[i].Slot
 			}
-			old = &structuralBucketContribution{live: live, byIndex: byIndex}
 		}
+
 	}
 	prospective, applied, err := c.mergePrimaryBatchLeafRows(
 		baseRows, &c.batchPrimaryLeaves[leafIndex], c.structuralRows[:0],
@@ -347,6 +344,8 @@ func (c *Table) preparePrimaryBatchTopology(
 	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
 	c.absorbOverlayOnStructural = absorb
+	c.orderSplitHeader = absorb && c.canSplitIndexedOverlay() && c.journalPowerSafe
+	defer func() { c.orderSplitHeader = false }()
 	err = c.commitPrimaryStructural(
 		state, &path, structuralSplit,
 		func(tx *storeio.WriteTransaction) (
@@ -357,8 +356,30 @@ func (c *Table) preparePrimaryBatchTopology(
 			// load-bearing for deletes: a row removed by the logical batch still
 			// exists in this content-equivalent generation and must land in the
 			// range its key routes to.
-			if old != nil {
-				c.structuralExactOld = map[storeio.BucketID]*structuralBucketContribution{route.Bucket: old}
+			// A tail split can retain the complete source bucket and put
+			// only future inserts in the new ranges. The encoder assigns
+			// slots in key order. Prove identity against the published slots
+			// saved before planning, including pending inserts.
+			unchanged := false
+			if absorb && c.primaryExactActive() {
+				unchanged = localIDs[0] == currentLeaves[sourceIndex].localID && (len(baseRows) == 0 || bytes.Compare(baseRows[len(baseRows)-1].Key, floors[1]) < 0)
+				for i := range baseRows {
+					baseRows[i].Slot = slots[i]
+					if int(slots[i]) != i {
+						unchanged = false
+					}
+				}
+				if !unchanged {
+					bounds := storeio.CommonPrimaryLeafBounds{
+						FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
+						AllocationQuantum: state.root.PageSize,
+					}
+					live, byIndex, err := c.derivePublishedContribution(nil, route.Bucket, bounds, baseRows)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+					c.structuralExactOld = map[storeio.BucketID]*structuralBucketContribution{route.Bucket: {live: live, byIndex: byIndex}}
+				}
 				c.structuralExactOldReady = true
 			} else if c.primaryExactActive() {
 				// Capture the source bucket's pre-split contribution from
@@ -392,9 +413,9 @@ func (c *Table) preparePrimaryBatchTopology(
 				if !bucketOK {
 					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 				}
-				ref, encodeErr := c.encodeStructuralLeaf(
+				ref, encodeErr := c.encodeStructuralLeafExact(
 					tx, generation, storeio.BucketID(bucketU),
-					baseRows[baseAt:baseEnd],
+					baseRows[baseAt:baseEnd], !unchanged,
 				)
 				if encodeErr != nil {
 					return nil, nil, nil, encodeErr

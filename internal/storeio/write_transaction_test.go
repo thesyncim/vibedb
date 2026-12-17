@@ -723,3 +723,33 @@ func TestWriteTransactionTrimTailFreeExtentAndAbort(t *testing.T) {
 		t.Fatalf("abort did not restore trimmed tail extent: %+v", reusable)
 	}
 }
+
+func TestWriteTransactionPreferExactReuse(t *testing.T) {
+	c, _, _ := newPortableCommitter(t, 4, 2)
+	defer c.Close()
+	const page = uint64(testSuperblockPageSize)
+	free := []FreeExtent{{Offset: 4 * page, Length: 3 * page, RetiredGeneration: 1}, {Offset: 8 * page, Length: page, RetiredGeneration: 1}}
+	original := slices.Clone(free)
+	for _, prefer := range []bool{false, true} {
+		tx, err := BeginWriteTransaction(c, nil, 2, WriteTransactionOptions{
+			StoreID: testStoreID, Generation: 3, PageSize: testSuperblockPageSize, FileEnd: 9 * page, NextLogicalID: 2,
+			Reusable: free, ReuseJournal: make([]ReuseEdit, 0, 2), PreferExactReuse: prefer})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := tx.Allocate(PageOverflow, testSuperblockPageSize, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 6 * page
+		if prefer {
+			want = 8 * page
+		}
+		if p.Ref().Offset != want {
+			t.Fatalf("prefer=%t got %d want %d", prefer, p.Ref().Offset, want)
+		}
+		if err := tx.Abort(); err != nil || !slices.Equal(free, original) {
+			t.Fatalf("rollback %v: %v", err, free)
+		}
+	}
+}

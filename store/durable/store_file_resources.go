@@ -398,6 +398,9 @@ func (c *Table) beginWriteTransaction(
 		// have already certified.
 		options.PhysicalHighWaterBytes = c.physicalHighWater
 	}
+	// Preserve runs for growing exact packs across ordinary folds and
+	// structural commits. Sealed stores retain their placement policy.
+	options.PreferExactReuse = len(c.options.indexes) > 0 && c.options.PhysicalCapacityBytes == 0
 	if err := c.writeTransaction.Reset(
 		c.committer, c.cache, maxPages, options,
 	); err != nil {

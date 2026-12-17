@@ -285,7 +285,38 @@ func (c *Table) updatePrimaryBatchWithHandle(
 // ticket the caller must wait on for the shared sync after releasing the writer
 // (zero when there is nothing to wait on). The sync lane fences before publish
 // inside this call and returns a zero ticket.
-func (c *Table) applyPrimaryBatch(batch *WriteBatch) (bool, uint64, error) {
+func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uint64, resultErr error) {
+	// When the split header used an ordering barrier, the following batch
+	// sync covers it. On a rejected batch finish the header independently.
+	// Keep deallocation behind both fences and outside staged page ownership.
+	defer func() {
+		generation := c.pendingSplitFence
+		if generation == 0 {
+			return
+		}
+		c.pendingSplitFence = 0
+		if c.PersistenceError() != nil {
+			return
+		}
+		if !published {
+			if err := c.journal.Sync(true); err != nil {
+				resultErr = errors.Join(resultErr, c.poisonJournal(err))
+				return
+			}
+		}
+		err := c.punchNewPhysicalGenerationLocked(generation)
+		if err == nil {
+			err = c.truncateTailIfSafeLocked()
+		}
+		if err != nil {
+			// The caller must never treat an already published batch as
+			// rejected and safe to retry after a reclamation error.
+			if published {
+				err = c.poisonJournalCommitOutcomeUnknown(err)
+			}
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 	staged, err := c.stagePrimaryBatchLocked(batch)
 	if err != nil {
 		return false, 0, err
@@ -609,6 +640,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		}
 		occupied := overlay.pendingInsertSlots(leaf.resident.Bucket)
 		leafWasEmpty := stripe.Len()+pendingRows == 0
+		denseSlots := !conditional && c.canSplitIndexedOverlay()
 		filledEmpty := false
 		leafInserts := 0
 		leafRowDelta := 0
@@ -736,9 +768,14 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 						return stagedPrimaryBatch{}, false, false, nil
 					}
 					var slotOK bool
-					stableSlot, slotOK = stripe.ChooseInsertSlotHashed(
-						mutation.resident.Hash, occupied,
-					)
+					// Prefer the next compact slot on indexed batches. The
+					// stripe still checks sealed and pending occupancy, so
+					// out-of-order insertion and gaps remain safe.
+					start := mutation.resident.Hash
+					if denseSlots {
+						start = uint64(stripe.Len() + pendingRows + leafInserts - 1)
+					}
+					stableSlot, slotOK = stripe.ChooseInsertSlotHashed(start, occupied)
 					if !slotOK {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
@@ -2855,10 +2892,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 				nextRoot.DocumentCount = nextCount
 			}
 		}
-		nextState := &fileStoreState{
-			root: nextRoot, fileEnd: state.fileEnd,
-			freeHead: state.freeHead,
-		}
+		nextState := c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 		c.beginReaderFence()
 		c.primaryUnifiedOverlay.publishBatch(&staged.preparedOverlay)
 		c.installPrimaryExactResidentLocked(staged.preparedExact)
@@ -2887,10 +2921,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	nextRoot.Generation = generation
 	nextRoot.NextLogicalID = c.batchPrimaryNextLogicalID
 	nextRoot.DocumentCount = uint64(int64(state.root.DocumentCount) + int64(totalDelta))
-	nextState := &fileStoreState{
-		root: nextRoot, fileEnd: c.batchPrimaryFileEnd,
-		freeHead: state.freeHead,
-	}
+	nextState := c.nextFileState(nextRoot, c.batchPrimaryFileEnd, state.freeHead)
 
 	c.batchPrimaryPrevVolatile = c.batchPrimaryPrevVolatile[:0]
 	for i := range c.batchPrimaryLeaves {

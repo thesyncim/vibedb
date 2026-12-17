@@ -348,7 +348,7 @@ type primaryExactEpoch struct {
 	initialTerms []byte
 	// A displaced image is writable only after this epoch has passed the
 	// reader and recovery floors and returned to the writer's pool.
-	spareLeaf []byte
+	spareLeaves [][]byte
 
 	// Fold base — immutable between folds. exact holds each physical index's
 	// spanned leaf set (the resident leaf router); views close over
@@ -2062,8 +2062,12 @@ func (c *Table) foldEmitCutLeaves(
 		var encoded []byte
 		var err error
 		if writer {
-			dst := fresh.spareLeaf
-			fresh.spareLeaf = nil
+			var dst []byte
+			if n := len(fresh.spareLeaves); n > 0 {
+				dst = fresh.spareLeaves[n-1]
+				fresh.spareLeaves[n-1] = nil
+				fresh.spareLeaves = fresh.spareLeaves[:n-1]
+			}
 			encoded, err = c.foldLeafBuilder.Append(dst[:0], c.storeID, leafTerms)
 		} else {
 			encoded, err = storeio.AppendIndexTermLeaf(nil, c.storeID, leafTerms)
@@ -2077,6 +2081,7 @@ func (c *Table) foldEmitCutLeaves(
 		}
 		view = view.WithLive(lookup)
 		leaf, err := c.newPrimaryExactResidentLeaf(encoded, view, piece)
+		leaf.writerOwned = writer
 		if err != nil {
 			return err
 		}

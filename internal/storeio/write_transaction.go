@@ -37,6 +37,9 @@ type WriteTransactionOptions struct {
 	// before an allocation chooses its exact first fit. The returned slice must
 	// remain offset ordered and retain every extent named by edits.
 	ReusablePromoter ReusableExtentPromoter
+	// PreferExactReuse preserves larger free runs for variable-size index
+	// packs during indexed writes. Default placement is unchanged.
+	PreferExactReuse bool
 }
 
 // ReusableExtentPromoter lazily admits durable free extents that were left on
@@ -478,7 +481,7 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 	} else if logicalID >= t.nextID {
 		return TransactionPage{}, fmt.Errorf("%w: replacement logical id", ErrInvalidWrite)
 	}
-	offset, reused, err := t.allocatePhysicalNear(length, hint, lowEnd)
+	offset, reused, err := t.allocatePageExtent(length, hint, lowEnd)
 	if err != nil {
 		return TransactionPage{}, err
 	}
@@ -575,6 +578,20 @@ func variableTransactionExtent(kind PageKind) bool {
 	default:
 		return false
 	}
+}
+
+func (t *WriteTransaction) allocatePageExtent(length uint32, hint uint64, lowEnd bool) (uint64, bool, error) {
+	if t.options.PreferExactReuse && !lowEnd && t.reuseEnabled {
+		// Bound the search regardless of fragmentation. Never load a free
+		// segment just for this hint. The normal allocator owns every miss.
+		runs := t.options.Reusable
+		for i, e := range runs[:min(64, len(runs))] {
+			if e.Length == uint64(length) {
+				return t.allocateFromReusable(i, e, uint64(length))
+			}
+		}
+	}
+	return t.allocatePhysicalNear(length, hint, lowEnd)
 }
 
 // allocatePhysicalNear prefers the resident reusable extent nearest hint before

@@ -1021,3 +1021,72 @@ func TestPrimaryBatchTopologyIndexedSplitSyncs(t *testing.T) {
 		t.Fatalf("got %d roots, %d record syncs", roots, records)
 	}
 }
+
+func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		phase       storeio.JournalFaultPhase
+		afterHeader bool
+	}{
+		{"torn-header", storeio.JournalFaultTornRecycle, false},
+		{"header-error", storeio.JournalFaultSyncError, false},
+		{"record-error", storeio.JournalFaultSyncError, true},
+		{"rejected-record", storeio.JournalFaultENOSPCAppend, false},
+		{"success", storeio.JournalFaultNone, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			get, restore := installJournalFaultSeam(t)
+			defer restore()
+			options := primaryLargeTopologyOptions(64)
+			options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+			table, file := openBatchTable(t, options)
+			prefix, full := map[string]string{}, map[string]string{}
+			write := func(start int) error {
+				return table.Update(func(b *WriteBatch) error {
+					for i := start; i < start+64; i++ {
+						k, v := fmt.Sprintf("%06d", i), fmt.Sprintf(`{"tag":"%04x"}`, i)
+						full[k] = v
+						if start < 256 {
+							prefix[k] = v
+						}
+						if err := b.Put([]byte(k), []byte(v)); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			for start := 0; start < 256; start += 64 {
+				if err := write(start); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fj := get()
+			target := fj.Syncs()
+			if tc.afterHeader {
+				target++
+			}
+			fj.Program(storeio.JournalFaultPlan{Phase: tc.phase, SyncIndex: target, AppendIndex: fj.Appends()})
+			err := write(256)
+			legal := []map[string]string{prefix}
+			if tc.phase == storeio.JournalFaultNone {
+				if err != nil {
+					t.Fatal(err)
+				}
+				legal = []map[string]string{full}
+			} else if err == nil || !fj.Faulted() {
+				t.Fatalf("fault missed: %v", err)
+			} else if tc.afterHeader {
+				legal = append(legal, full)
+			}
+			if table.pendingSplitFence != 0 {
+				t.Fatal("split left pending header")
+			}
+			image := captureJournalImage(t, file.Name())
+			restore()
+			if got := verifyJournalCrashImage(t, options, image, legal, tc.name); got != "recovered" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
