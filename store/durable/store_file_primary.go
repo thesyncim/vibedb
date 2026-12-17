@@ -255,9 +255,7 @@ func (c *Table) appendPrimaryLeafValue(
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
 		return c.appendColumnarLeafValue(dst, lease, storeID, bucket, keyBytes, admission)
 	}
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), storeID, bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(storeID, bucket)
 	if !ok {
 		return dst, false, fmt.Errorf(
 			"%w: compact primary leaf",

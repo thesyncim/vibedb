@@ -60,7 +60,7 @@ func (f *FileStore) open(ctx context.Context, create bool) error {
 	if f.fault != nil {
 		return f.fault
 	}
-	if f.file != nil {
+	if f.file != nil || (!create && len(f.current) > 0) {
 		return nil
 	}
 	file, err := os.OpenFile(f.Path, os.O_RDWR, 0)
@@ -180,33 +180,48 @@ func (f *FileStore) SwapJobs(ctx context.Context, old, next []byte) (bool, error
 	return true, f.write(buf)
 }
 
-func (f *FileStore) update(ctx context.Context, change func(*directory) (bool, error)) error {
+func (f *FileStore) apply(ctx context.Context, stage bool, change func(*directory) (bool, error)) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.open(ctx, true); err != nil {
+	if err := f.open(ctx, false); err != nil {
 		return err
 	}
+	buf, err := f.prepare(change)
+	if err != nil || buf == nil {
+		return err
+	}
+	if stage {
+		f.install(buf)
+		return nil
+	}
+	if err = f.open(ctx, true); err != nil {
+		return err
+	}
+	return f.write(buf)
+}
+
+func (f *FileStore) prepare(change func(*directory) (bool, error)) ([]byte, error) {
 	d := &f.dir
 	*d = directory{}
 	if len(f.current) > 0 {
 		if len(f.current) < 13 {
-			return ErrJobDirectory
+			return nil, ErrJobDirectory
 		}
 		n := int(binary.LittleEndian.Uint16(f.current[9:])) + int(binary.LittleEndian.Uint16(f.current[11:])) + 2
 		if n > maxActive+historyLimit+2 {
-			return ErrJobDirectory
+			return nil, ErrJobDirectory
 		}
 		if cap(f.rows) < n {
 			f.rows = make([]Record, max(n, historyLimit+4))
 		}
 		if err := decodeInto(f.current, d, f.rows); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	defer func() { clear(f.rows); *d = directory{} }()
 	changed, err := change(d)
 	if !changed || err != nil {
-		return err
+		return nil, err
 	}
 	d.Revision++
 	if cap(f.scratch) < header {
@@ -214,13 +229,13 @@ func (f *FileStore) update(ctx context.Context, change func(*directory) (bool, e
 	}
 	raw, err := encodeInto(f.scratch[header:header], d)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if cap(f.scratch) < header+len(raw) {
 		f.scratch = make([]byte, header+len(raw), min(header+MaxBytes, header+len(raw)*2))
 		copy(f.scratch[header:], raw)
 	}
-	return f.write(f.scratch[:header+len(raw)])
+	return f.scratch[:header+len(raw)], nil
 }
 func (f *FileStore) write(buf []byte) error {
 	raw := buf[header:]
@@ -240,8 +255,83 @@ func (f *FileStore) write(buf []byte) error {
 		return err
 	}
 	f.slot = target
-	f.scratch = f.image
-	f.current = raw
-	f.image = buf
+	f.install(buf)
 	return nil
+}
+
+func (f *FileStore) install(buf []byte) {
+	f.scratch = f.image
+	f.current = buf[header:]
+	f.image = buf
+}
+
+// RestoreCatalog selects the most recent durable revision across the
+// catalog commit and the standalone journal. Called under the writer lease.
+func (f *FileStore) RestoreCatalog(raw []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.open(context.Background(), false); err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var d directory
+	if decode(raw, &d) != nil {
+		return ErrJobDirectory
+	}
+	if len(f.current) == 0 || binary.LittleEndian.Uint64(f.current[1:]) < d.Revision {
+		f.current = bytes.Clone(raw)
+	}
+	return nil
+}
+
+// PrepareCatalog holds the directory revision stable through the catalog
+// rename. FinishCatalog must follow every successful call, including aborts.
+func (f *FileStore) PrepareCatalog(id uint64) ([]byte, error) {
+	f.mu.Lock()
+	if f.closed || f.fault != nil {
+		f.mu.Unlock()
+		return nil, ErrJobDirectory
+	}
+	if id == 0 {
+		return f.current, nil
+	}
+	buf, err := f.prepare(func(d *directory) (bool, error) {
+		i := d.index(id)
+		if i < 0 || d.Active[i].State != "committing" {
+			return false, ErrJobLost
+		}
+		d.finish(i, "succeeded")
+		return true, nil
+	})
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	f.scratch = buf
+	return buf[header:], nil
+}
+func (f *FileStore) FinishCatalog(id uint64, published bool) {
+	if published && id != 0 {
+		f.install(f.scratch)
+	}
+	f.mu.Unlock()
+}
+
+// Flush persists admission before an index can publish a physical root
+// independently of the SQL catalog.
+func (f *FileStore) Flush(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.open(ctx, true); err != nil {
+		return err
+	}
+	if len(f.image) < header {
+		return ErrJobLost
+	}
+	saved := f.scratch
+	err := f.write(f.image)
+	f.scratch = saved
+	return err
 }

@@ -162,6 +162,7 @@ const (
 	pageCacheFrameWritePinned
 	pageCacheFrameNeedsReseal
 	pageCacheFrameBufferedOwned
+	pageCacheFrameCompactKeyChecked
 )
 
 type pageCacheFrame struct {

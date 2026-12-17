@@ -2141,15 +2141,15 @@ func TestCompactPrimaryStripeFindKeyFrontMalformedDoesNotPanic(t *testing.T) {
 		{},
 		{1, 2},
 		{0xff, 0xff, 0xff, 0xff},
-		{4, 0, 0, 0, 0xff},                               // truncated uvarint length
-		{4, 0, 0, 0, 50, 'a'},                            // length exceeds remaining
-		{4, 0, 0, 0, 2, 'a', 'b'},                        // truncated delta row 1
-		{4, 0, 0, 0, 2, 'a', 'b', 0xf1, 'c'},             // prefix (15) > len(candidate) (2)
-		{4, 0, 0, 0, 2, 'a', 'b', 0x0f, 'c'},             // suffix (15) > remaining
-		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 0xff},            // truncated escape prefix uvarint
-		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 1, 0xff},         // truncated escape suffix uvarint
-		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 10, 1, 'c'},      // escape prefix > len(candidate)
-		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 1, 10, 'c'},      // escape suffix > remaining
+		{4, 0, 0, 0, 0xff},                          // truncated uvarint length
+		{4, 0, 0, 0, 50, 'a'},                       // length exceeds remaining
+		{4, 0, 0, 0, 2, 'a', 'b'},                   // truncated delta row 1
+		{4, 0, 0, 0, 2, 'a', 'b', 0xf1, 'c'},        // prefix (15) > len(candidate) (2)
+		{4, 0, 0, 0, 2, 'a', 'b', 0x0f, 'c'},        // suffix (15) > remaining
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 0xff},       // truncated escape prefix uvarint
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 1, 0xff},    // truncated escape suffix uvarint
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 10, 1, 'c'}, // escape prefix > len(candidate)
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 1, 10, 'c'}, // escape suffix > remaining
 	}
 	for i, data := range malformed {
 		view := CompactPrimaryStripeView{
@@ -2210,5 +2210,50 @@ func TestCompactPrimaryStripeValidateManyShapes(t *testing.T) {
 	}
 	if view.shapeCount <= 64 {
 		t.Fatalf("shapeCount=%d, want > 64 to cover heap fallback", view.shapeCount)
+	}
+}
+
+func TestCompactPrimaryStripeLeaseAdmission(t *testing.T) {
+	page, v, _ := compactPrimaryTestPage(t, 64, false)
+	header, _, err := OpenPage(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frames: make([]pageCacheFrame, 1)}
+	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
+	for range 2 {
+		got, ok := l.CompactPrimaryStripe(header.StoreID, 0)
+		if !ok || got.rows != v.rows {
+			t.Fatal("valid stripe rejected")
+		}
+		if _, ok = l.CompactPrimaryStripe(header.StoreID, 1); ok {
+			t.Fatal("wrong bucket admitted")
+		}
+	}
+	if cache.frames[0].flags.Load()&pageCacheFrameCompactKeyChecked == 0 {
+		t.Fatal("missing admission")
+	}
+	// Model assignment of a fresh extent with a malformed key stream.
+	cache.frames[0].flags.Store(0)
+	l.Payload()[compactPrimaryHeaderBytes+4*v.shapeCount] = 0xff
+	if _, ok := l.CompactPrimaryStripe(header.StoreID, 0); ok || cache.frames[0].flags.Load() != 0 {
+		t.Fatal("malformed key stream admitted")
+	}
+}
+
+func TestCompactPrimaryStripeScratchGrowth(t *testing.T) {
+	_, v, want := compactPrimaryTestPage(t, 1000, false)
+	s := &PrimaryLeafMutationScratch{}
+	got, err := v.RenderRecordsWithScratch(s)
+	if err != nil || len(got) != len(want) {
+		t.Fatal(len(got), err)
+	}
+	pos := 0
+	for i, r := range got {
+		canonical, err := vibejson.AppendCanonicalize(nil, want[i].Value.Inline)
+		if err != nil || !bytes.Equal(r.Key, want[i].Key) || !bytes.Equal(canonical, r.Value.Inline) || &r.Key[0] != &s.heap[pos] || &r.Value.Inline[0] != &s.heap[pos+len(r.Key)] {
+			t.Fatalf("row %d does not borrow the final buffer", i)
+		}
+		pos += len(r.Key) + len(r.Value.Inline)
 	}
 }

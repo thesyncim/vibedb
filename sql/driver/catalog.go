@@ -405,23 +405,24 @@ type retiredTable struct {
 }
 
 type database struct {
-	jobs         dbjob.Registry
-	mu           sync.RWMutex
-	path         string
-	dataDir      string
-	lockFile     *os.File
-	syncDir      func(string) error
-	closeTable   func(*durable.Table) error
-	adoptTable   func(*durable.Table) error
-	detachTable  func(*durable.Table) error
-	catalog      catalogFile
-	tables       map[string]*table
-	seqMu        sync.RWMutex
-	seqPersistMu sync.Mutex
-	sequences    map[string]*runtimeSequence
-	seqPersisted map[string]seqStateEntry
-	seqGen       uint64
-	retired      []retiredTable
+	jobs             dbjob.Registry
+	catalogCommitBuf []byte
+	mu               sync.RWMutex
+	path             string
+	dataDir          string
+	lockFile         *os.File
+	syncDir          func(string) error
+	closeTable       func(*durable.Table) error
+	adoptTable       func(*durable.Table) error
+	detachTable      func(*durable.Table) error
+	catalog          catalogFile
+	tables           map[string]*table
+	seqMu            sync.RWMutex
+	seqPersistMu     sync.Mutex
+	sequences        map[string]*runtimeSequence
+	seqPersisted     map[string]seqStateEntry
+	seqGen           uint64
+	retired          []retiredTable
 	// txnReattach contains authoritative catalog tables that were
 	// successfully detached for a tentative DDL cut but could not be re-adopted
 	// after that cut definitely failed. The table remains owned by tables;
@@ -612,7 +613,9 @@ func openDatabaseWithShardStorePolicy(
 			}
 		}
 	}()
-	raw, exists, err := readCatalogFile(absolute)
+	journal := &dbjob.FileStore{Path: absolute + ".jobs"}
+	d.jobs.Store = journal
+	raw, exists, err := readCatalogWithJobs(absolute, journal)
 	if err != nil {
 		return nil, err
 	}
@@ -1017,7 +1020,7 @@ func openDatabaseWithShardStorePolicy(
 	}
 	// Publish the first immutable in-process layout only after catalog recovery,
 	// durable opens, and any index-mirror repair have all completed.
-	d.jobs.Store = &dbjob.FileStore{Path: absolute + ".jobs"}
+
 	if err := d.jobs.Recover(context.Background(), nil); err != nil {
 		return nil, fmt.Errorf("recover schema jobs: %w", err)
 	}
@@ -1353,6 +1356,9 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 }
 
 func readCatalogFile(path string) ([]byte, bool, error) {
+	return readCatalogWithJobs(path, nil)
+}
+func readCatalogWithJobs(path string, journal *dbjob.FileStore) ([]byte, bool, error) {
 	file, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil, false, nil
@@ -1386,7 +1392,10 @@ func readCatalogFile(path string) ([]byte, bool, error) {
 			ErrCatalogTooLarge, path, maxCatalogBytes,
 		)
 	}
-	payload, err := unwrapCatalogEnvelope(raw)
+	payload, frame, err := splitCatalogCommit(raw)
+	if err == nil && journal != nil {
+		err = journal.RestoreCatalog(frame)
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("vibedb: read SQL catalog %s: %w", path, err)
 	}
@@ -1951,6 +1960,9 @@ func (d *database) settleCatalogLocked() error {
 // catalog visible. A later directory-fence failure has an unknown crash
 // outcome, so callers must retain the matching in-memory definition.
 func (d *database) persistCatalogLocked() (published bool, err error) {
+	return d.persistCatalogJobLocked(0)
+}
+func (d *database) persistCatalogJobLocked(id uint64) (published bool, err error) {
 	if err := d.retryNamespaceFencesLocked(); err != nil {
 		return false, err
 	}
@@ -1962,7 +1974,22 @@ func (d *database) persistCatalogLocked() (published bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	raw := wrapCatalogEnvelope(payload)
+	var frame []byte
+	if f, ok := d.jobs.Store.(*dbjob.FileStore); ok && d.catalog.ShardStore == nil && d.catalog.ReplicatedShardStore == nil {
+		frame, err = f.PrepareCatalog(id)
+		if err != nil {
+			return false, err
+		}
+		defer func() { f.FinishCatalog(id, published) }()
+	}
+	raw, err := wrapCatalogCommit(d.catalogCommitBuf, payload, frame)
+	if err != nil {
+		return false, err
+	}
+	// Do not retain oversized schema or job snapshots after a large DDL.
+	if len(frame) > 0 && cap(raw) <= 32<<10 {
+		d.catalogCommitBuf = raw[:0]
+	}
 	if len(raw) > maxCatalogBytes {
 		// checkCatalogSize is deliberately conservative, so reaching this
 		// branch means its structural allowance needs to be strengthened.

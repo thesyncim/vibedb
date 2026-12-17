@@ -1,0 +1,104 @@
+// SQLite counterpart to BenchmarkNativeSQLRows, 65536 integer-key rows.
+#include <errno.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { rows = 65536, batch = 64 };
+
+static void check(int rc) {
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "SQLite error %d: %s\n", rc, sqlite3_errstr(rc));
+        exit(1);
+    }
+}
+
+static double now_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
+    return t.tv_sec * 1e9 + t.tv_nsec;
+}
+
+static int cache_used(sqlite3 *db) {
+    int used, ignored;
+    check(sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED, &used, &ignored, 0));
+    return used;
+}
+
+static void run(int file, int indexed) {
+    char dir[] = "/tmp/vibedb-sqlite-XXXXXX";
+    char path[128] = ":memory:";
+    if (file) {
+        if (!mkdtemp(dir)) abort();
+        snprintf(path, sizeof(path), "%s/scores.db", dir);
+    }
+    sqlite3 *db;
+    check(sqlite3_open(path, &db));
+    if (file)
+        check(sqlite3_exec(db, "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL", NULL, NULL, NULL));
+    check(sqlite3_exec(db, "CREATE TABLE scores(id INTEGER PRIMARY KEY,score INTEGER NOT NULL,"
+                           "team TEXT NOT NULL)", NULL, NULL, NULL));
+    if (indexed)
+        check(sqlite3_exec(db, "CREATE INDEX scores_by_team ON scores(team)", NULL, NULL, NULL));
+
+    int base = cache_used(db);
+    char insert[64 + batch * 8] = "INSERT INTO scores(id,score,team) VALUES (?,?,?)";
+    for (int i = 1; i < batch; i++) strcat(insert, ",(?,?,?)");
+    sqlite3_stmt *p;
+    check(sqlite3_prepare_v2(db, insert, -1, &p, NULL));
+    const char *teams[] = {"blue", "gold", "teal", "pink"};
+    for (int start = 1; start <= rows; start += batch) {
+        for (int i = 0; i < batch; i++) {
+            int id = start + i;
+            check(sqlite3_bind_int64(p, i * 3 + 1, id));
+            check(sqlite3_bind_int64(p, i * 3 + 2, id % 997));
+            check(sqlite3_bind_text(p, i * 3 + 3, teams[id % 4], 4, SQLITE_STATIC));
+        }
+        if (sqlite3_step(p) != SQLITE_DONE || sqlite3_changes(db) != batch) abort();
+        check(sqlite3_reset(p));
+    }
+    check(sqlite3_finalize(p));
+    int delta = cache_used(db) - base;
+    struct stat st = {0};
+    if (file) {
+        check(sqlite3_close(db));
+        if (stat(path, &st)) abort();
+        check(sqlite3_open(path, &db));
+    }
+    check(sqlite3_prepare_v2(db, "SELECT score FROM scores WHERE id=?", -1, &p, NULL));
+    int id = 0, n = file ? 4 * rows : 16 * rows;
+    double start = 0;
+    for (int k = -rows; k < n; k++) {
+        if (k == 0) start = now_ns();
+        id = (id + 8190) % rows + 1;
+        check(sqlite3_bind_int64(p, 1, id));
+        if (sqlite3_step(p) != SQLITE_ROW || sqlite3_column_int64(p, 0) != id % 997) abort();
+        check(sqlite3_reset(p));
+    }
+    printf("%s/%s %.2f ns/read %.2f cache-B/row %.2f KiB\n",
+           file ? "file" : "memory", indexed ? "team" : "primary",
+           (now_ns() - start) / n, (double)delta / rows, st.st_size / 1024.);
+    check(sqlite3_finalize(p));
+    check(sqlite3_close(db));
+    if (file) {
+        // Some SQLite builds retain WAL and SHM files after the last close.
+        const char *suffix[] = {"-wal", "-shm", ""};
+        for (int i = 0; i < 3; i++) {
+            snprintf(path, sizeof(path), "%s/scores.db%s", dir, suffix[i]);
+            if (unlink(path) && errno != ENOENT) abort();
+        }
+        if (rmdir(dir)) abort();
+    }
+}
+
+int main(void) {
+    printf("SQLite %s\n", sqlite3_libversion());
+    for (int file = 0; file < 2; file++)
+        for (int indexed = 0; indexed < 2; indexed++)
+            for (int i = 0; i < 3; i++) run(file, indexed);
+    return 0;
+}

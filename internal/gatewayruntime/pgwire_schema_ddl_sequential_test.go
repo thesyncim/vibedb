@@ -1436,15 +1436,15 @@ func testShadowInterruption(t *testing.T, takeover bool) {
 	}
 	started := make(chan struct{})
 	resume := make(chan struct{})
-	var once sync.Once
+	var stopped atomic.Bool
 	f.afterShadow = func() {
-		once.Do(func() {
+		if stopped.CompareAndSwap(false, true) {
 			close(started)
 			select {
 			case <-resume:
 			case <-ctx.Done():
 			}
-		})
+		}
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -1464,7 +1464,7 @@ func testShadowInterruption(t *testing.T, takeover bool) {
 	}
 	expected := "cancelled"
 	if takeover {
-		expected = "interrupted"
+		expected = "succeeded"
 		m := dbjob.Monitor{Registry: &peer}
 		var abandoned dbjob.Record
 		start := time.Now()
@@ -1476,7 +1476,9 @@ func testShadowInterruption(t *testing.T, takeover bool) {
 		if abandoned.ID != j.ID {
 			t.Fatal("missing takeover")
 		}
-		if err := peer.RecoverOne(ctx, abandoned, func(c context.Context, rec dbjob.Record) error { return f.runtime.discardShadows(c, rec.Checkpoint) }); err != nil {
+		old := f.runtime
+		replacement := &gatewaySchemaDDLRuntime{authority: old.authority, executor: old.executor, client: old.client, builder: old.builder, resumer: old.resumer, principal: old.principal, refresh: old.refresh, journal: t.TempDir()}
+		if err := peer.ResumeBuild(ctx, abandoned, replacement.resumeSchemaJob); err != nil {
 			t.Fatal(err)
 		}
 	} else if ok, err := peer.RequestCancel(ctx, "alice", j.ID); !ok || err != nil {

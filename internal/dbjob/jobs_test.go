@@ -265,3 +265,54 @@ func BenchmarkFileCommit(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkCatalogJobStage excludes the shared catalog I/O measured by BenchmarkCatalogJobDDL.
+func BenchmarkCatalogJobStage(b *testing.B) {
+	ctx := b.Context()
+	f := &FileStore{Path: b.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f}
+	run := func() {
+		j, err := r.BeginCatalog(ctx, "alice", Spec{Schema, "accounts", "CREATE TABLE"})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err = f.PrepareCatalog(j.ID); err != nil {
+			b.Fatal(err)
+		}
+		f.FinishCatalog(j.ID, true)
+		if err = j.Complete(ctx, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for range historyLimit + 2 {
+		run()
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}
+
+func BenchmarkDirectImport(b *testing.B) {
+	f := &FileStore{Path: b.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f}
+	run := func() {
+		c, h, err := r.BeginDirect(b.Context(), "alice", Spec{Import, "accounts", "COPY"})
+		if err != nil {
+			b.Fatal(err)
+		}
+		j := h.Job()
+		if err = j.Complete(c, j.Publish(c, 10)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for range historyLimit + 2 {
+		run()
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}

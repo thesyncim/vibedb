@@ -320,6 +320,6 @@ func (s *postgresSession) CancelJob(ctx context.Context, id uint64) (bool, error
 	return s.backend.jobs.CancelWithBackups(ctx, s.sessionUser, id, s.capabilities&serviceauthz.CapabilityBackup != 0)
 }
 
-func (s *postgresSession) BeginImport(ctx context.Context, table string) (context.Context, *dbjob.Job, error) {
-	return s.backend.jobs.Admit(ctx, s.sessionUser, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})
+func (s *postgresSession) BeginImport(ctx context.Context, table string) (context.Context, dbjob.Handle, error) {
+	return s.backend.jobs.BeginDirect(ctx, s.sessionUser, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})
 }

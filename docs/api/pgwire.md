@@ -162,10 +162,12 @@ still depends on the caller committing that transaction.
 
 The directory keeps active jobs and the last 32 outcomes across users,
 filtered by visibility. Memory history lasts for the database lifetime.
-Disk databases alternate between two checksummed slots in a sparse
-`.jobs` file. Reopening selects the newest intact revision. Immediate local
-DDL syncs admission and commit intent together, then syncs the outcome.
-Cancellable work records the publication boundary separately.
+On disk, standalone jobs alternate between two checksummed slots in a
+sparse `.jobs` file. Local autocommit `CREATE TABLE`, `DROP TABLE` and
+`CREATE INDEX` can put the job outcome in the catalog commit itself.
+A build that can publish a physical index separately persists its intent
+first. Cancellable work such as `CREATE TABLE AS SELECT` keeps a separate
+publication boundary. Reopening selects the newest valid job revision.
 
 ### Coordinator failure
 
@@ -176,13 +178,18 @@ claim recovery through a conditional catalog write. A concurrent renewal
 or publication invalidates that claim. Recovery requires catalog quorum
 and the appropriate authority to clean up private replica state.
 
-The recovering gateway releases abandoned queue entries and discards
-tracked private builds. A failed cleanup stays visible for retry. Once
-cleanup finishes, the result is `interrupted` or `cancelled`. If publication
+For an online schema build with a saved plan, the peer checks the source
+schema and operation digest, then resumes the private build under the
+original job ID. A restarted owner can show `resume_pending` until the
+monitor claims the build. The prior attempt cannot publish or discard it.
+If a stopped machine also hosts a required storage replica, the build may
+have to wait for that replica to return.
+
+For cancellations and jobs without a resumable plan, recovery releases
+queue entries and discards tracked private builds. A failed cleanup stays
+visible for retry. Recovery cannot reconnect an input stream. If publication
 had already begun, `unknown` means to check the catalog or backup status
-before retrying. Takeover recovers the job record and private state.
-It does not replay SQL, resume a disconnected input stream or change
-the configured DDL routing endpoint.
+before retrying. Takeover leaves the configured DDL routing endpoint unchanged.
 
 | Operation | What to check |
 | --- | --- |

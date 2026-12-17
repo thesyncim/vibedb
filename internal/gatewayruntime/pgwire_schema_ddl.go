@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -373,9 +374,18 @@ func (r *gatewaySchemaDDLRuntime) buildShadow(ctx context.Context, node rafttran
 	defer ticker.Stop()
 	for {
 		noOp, err := r.client.BuildShadow(ctx, node, request, sql)
-		if !errors.Is(err, schemainstall.ErrOutcomeUnknown) &&
+		// A stopped fused node stalls its TLS handshake as well as storage.
+		// Retry only transport timeouts, never certificate or policy failures.
+		var transport net.Error
+		timedOut := errors.As(err, &transport) && transport.Timeout()
+		if !timedOut && !errors.Is(err, schemainstall.ErrOutcomeUnknown) &&
 			!errors.Is(err, schemainstall.ErrTransientControlOpen) {
 			return noOp, err
+		}
+		if dbjob.Tracking(ctx) {
+			if checkErr := dbjob.Report(ctx, 0); checkErr != nil {
+				return false, checkErr
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1497,7 +1507,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		tracked := !exclusive && dbjob.Tracking(ctx)
 		token := hex.EncodeToString(operation[:]) + table
 		if tracked {
-			if err := dbjob.TrackCheckpoint(ctx, token); err != nil {
+			if err := dbjob.TrackBuild(ctx, token, sql); err != nil {
 				return false, err
 			}
 			defer func() {
@@ -1506,6 +1516,10 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 				}
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 				defer cancel()
+				if err := dbjob.BeforeDiscard(cleanup); err != nil {
+					resultErr = errors.Join(resultErr, err)
+					return
+				}
 				if discardErr := r.discardShadows(cleanup, token); discardErr != nil {
 					resultErr = errors.Join(resultErr, fmt.Errorf("discard unpublished shadows: %w", discardErr))
 					return
@@ -1896,4 +1910,22 @@ func (r *gatewaySchemaDDLRuntime) discardShadows(ctx context.Context, token stri
 		return gateway.ErrSchemaRollout
 	}
 	return result
+}
+
+// resumeSchemaJob checks the exact source generation and canonical plan before
+// re-entering the idempotent shadow builder on another gateway.
+func (r *gatewaySchemaDDLRuntime) resumeSchemaJob(ctx context.Context, rec dbjob.Record) error {
+	snap, err := r.authority.Read(ctx)
+	if err != nil {
+		return err
+	}
+	table, err := gateway.ResolveReplicatedSchemaDDLTable(snap, rec.Plan)
+	if err != nil || table == "" {
+		return gateway.ErrSchemaRolloutConflict
+	}
+	operation, err := gatewaySchemaDDLOperation(snap, table, rec.Plan)
+	if err != nil || rec.Checkpoint != hex.EncodeToString(operation[:])+table {
+		return gateway.ErrSchemaRolloutConflict
+	}
+	return r.Execute(ctx, rec.Plan)
 }

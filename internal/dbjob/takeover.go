@@ -67,11 +67,11 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 	for index := range d.Active {
 		a := d.Active[(m.cursor+index)%len(d.Active)]
 		if a.Coordinator == r.Coordinator {
-			if !reclaiming(a.State) && a.State != "cleaning" || a.ID == m.Recovering {
+			if !reclaiming(a.State) && a.State != "cleaning" && a.State != "resume_pending" || a.ID == m.Recovering {
 				local = true
 				d.Active[(m.cursor+index)%len(d.Active)].Pulse = d.Revision + 1
 			}
-			if (reclaiming(a.State) || a.State == "cleaning") && candidate.ID == 0 {
+			if (reclaiming(a.State) || a.State == "cleaning" || a.State == "resume_pending") && candidate.ID == 0 {
 				candidate = a
 			}
 			continue
@@ -107,7 +107,7 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 				changed := false
 				for i := range cur.Active {
 					a := &cur.Active[i]
-					if a.Coordinator == r.Coordinator && (!reclaiming(a.State) && a.State != "cleaning" || a.ID == m.Recovering) {
+					if a.Coordinator == r.Coordinator && (!reclaiming(a.State) && a.State != "cleaning" && a.State != "resume_pending" || a.ID == m.Recovering) {
 						a.Pulse = cur.Revision + 1
 						changed = true
 					}

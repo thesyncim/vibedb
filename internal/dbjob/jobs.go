@@ -1,5 +1,5 @@
 // Package dbjob tracks database work. The caller runs the
-// work. Gateways monitor durable records without retaining SQL text.
+// work. Only active resumable builds retain their canonical schema plan.
 package dbjob
 
 import (
@@ -34,6 +34,7 @@ type Job struct {
 	registry *Registry
 	cancel   context.CancelFunc
 	ready    chan struct{}
+	attempt  uint64
 }
 type key struct{}
 
@@ -221,4 +222,27 @@ func (r *Registry) Cancel(owner string, id uint64) bool {
 		}
 	}
 	return false
+}
+
+// Handle is caller-owned. Memory jobs use the pointer already registered
+// for immediate cancellation. Durable jobs only need a numeric ID and
+// their local progress, and need no context wrapper on direct calls.
+type Handle struct {
+	durable Job
+	memory  *Job
+}
+
+func (h *Handle) Job() *Job {
+	if h.memory != nil {
+		return h.memory
+	}
+	return &h.durable
+}
+func (r *Registry) BeginDirect(ctx context.Context, user string, spec Spec) (context.Context, Handle, error) {
+	if r.Store != nil {
+		j, err := r.BeginDurable(ctx, user, spec, false)
+		return ctx, Handle{durable: j}, err
+	}
+	c, j, err := r.Admit(ctx, user, spec)
+	return c, Handle{memory: j}, err
 }

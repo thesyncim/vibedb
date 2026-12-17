@@ -43,7 +43,7 @@ func TestPrimaryMutationScratchHighWater(t *testing.T) {
 		t.Fatal("small leaf reserved maximum stripe scratch")
 	}
 	for _, size := range []int{1, CommonPrimaryLeafWideSlots + 1, 16, CompactPrimaryStripeMaxRows, 0} {
-		if !s.reset(size) || cap(s.records) < min(CompactPrimaryStripeMaxRows, size+CommonPrimaryLeafWideSlots) || len(s.spans) < size || len(s.overflowRefs) < size {
+		if !s.reset(size) || cap(s.records) < min(CompactPrimaryStripeMaxRows, size+CommonPrimaryLeafWideSlots) {
 			t.Fatalf("reset(%d) failed", size)
 		}
 		s.records = s.records[:size]

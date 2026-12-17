@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -364,7 +365,7 @@ func (c *conn) execMutationContext(
 	statement *query.DMLStatement,
 	args []any,
 ) (sqldriver.Result, error) {
-	return c.execMutationCoreContext(ctx, statement, args, nil)
+	return c.execMutationCoreContext(ctx, statement, args, nil, 0)
 }
 
 func (c *conn) execPreparedMutationContext(
@@ -375,14 +376,14 @@ func (c *conn) execPreparedMutationContext(
 	if prepared == nil {
 		return nil, errors.New("vibedb: internal prepared mutation is nil")
 	}
-	return c.execMutationCoreContext(ctx, prepared.mutation, args, prepared)
+	return c.execMutationCoreContext(ctx, prepared.mutation, args, prepared, 0)
 }
 
 func (c *conn) execMutationCoreContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
 	args []any,
-	prepared *stmt,
+	prepared *stmt, jobID uint64,
 ) (sqldriver.Result, error) {
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return nil, err
@@ -394,7 +395,7 @@ func (c *conn) execMutationCoreContext(
 	}
 	d := c.db
 	if statement.Kind() == query.DDLCreateIndex {
-		return d.createIndexContext(ctx, statement)
+		return d.createIndexContextJob(ctx, statement, jobID)
 	}
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
@@ -422,7 +423,7 @@ func (c *conn) execMutationCoreContext(
 	}
 	switch statement.Kind() {
 	case query.DDLCreateTable:
-		return d.createTableLockedContext(ctx, statement)
+		return d.createTableLockedContextJob(ctx, statement, jobID)
 	case query.DDLAlterTable:
 		if alt := statement.Tree().AlterTable; alt != nil && alt.Action == sqlast.AlterOwnerTo {
 			if err := c.checkOwnerChangeAllowed(alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
@@ -434,7 +435,7 @@ func (c *conn) execMutationCoreContext(
 		}
 		return result{}, nil
 	case query.DDLDropTable:
-		return d.dropTableLockedContext(ctx, statement)
+		return d.dropTableLockedContextJob(ctx, statement, jobID)
 	case query.DDLTruncate:
 		if err := d.truncateTablesLockedContext(
 			ctx, c, statement.Tree().Truncate,
@@ -501,6 +502,13 @@ func (d *database) createTableLocked(statement *query.DMLStatement) (sqldriver.R
 func (d *database) dropTableLockedContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
+) (sqldriver.Result, error) {
+	return d.dropTableLockedContextJob(ctx, statement, 0)
+}
+func (d *database) dropTableLockedContextJob(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	jobID uint64,
 ) (sqldriver.Result, error) {
 	drop := statement.Tree().DropTable
 	name := drop.Table
@@ -600,7 +608,7 @@ func (d *database) dropTableLockedContext(
 			file:    t.file, collection: t.collection,
 		})
 	}
-	published, err := d.persistCatalogLocked()
+	published, err := d.persistCatalogJobLocked(jobID)
 	if err != nil {
 		if !published {
 			if grantsChanged {
@@ -661,6 +669,13 @@ func (d *database) dropTableLockedContext(
 func (d *database) createTableLockedContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
+) (sqldriver.Result, error) {
+	return d.createTableLockedContextJob(ctx, statement, 0)
+}
+func (d *database) createTableLockedContextJob(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	jobID uint64,
 ) (sqldriver.Result, error) {
 	definition, err := statement.LowerTable()
 	if err != nil {
@@ -1015,7 +1030,7 @@ func (d *database) createTableLockedContext(
 	}
 	d.catalog.Tables[definition.Name] = meta
 	d.tables[definition.Name] = candidate
-	if published, err := d.persistCatalogLocked(); err != nil {
+	if published, err := d.persistCatalogJobLocked(jobID); err != nil {
 		if !published {
 			for seqName := range createdSequences {
 				delete(d.catalog.Sequences, seqName)
@@ -1056,7 +1071,7 @@ func (d *database) createTableLockedContext(
 }
 
 func (d *database) createIndexLocked(statement *query.DMLStatement) (sqldriver.Result, error) {
-	return d.createIndexLockedContext(backgroundContext, statement)
+	return d.createIndexLockedContext(backgroundContext, statement, 0)
 }
 
 // validateIndexDefinition checks a lowered CREATE INDEX against the index
@@ -1120,6 +1135,13 @@ func (d *database) createIndexContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
 ) (sqldriver.Result, error) {
+	return d.createIndexContextJob(ctx, statement, 0)
+}
+func (d *database) createIndexContextJob(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	jobID uint64,
+) (sqldriver.Result, error) {
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
@@ -1173,17 +1195,25 @@ func (d *database) createIndexContext(
 	}
 	if t.isColumnar() {
 		defer d.mu.Unlock()
-		return d.createIndexLockedContext(ctx, statement)
+		return d.createIndexLockedContext(ctx, statement, jobID)
+	}
+	if jobID != 0 && t.collection != nil {
+		if f, ok := d.jobs.Store.(*dbjob.FileStore); ok {
+			if err := f.Flush(ctx); err != nil {
+				d.mu.Unlock()
+				return nil, err
+			}
+		}
 	}
 	if definition.Unique && t.collection != nil {
 		defer d.mu.Unlock()
 		return d.createUniqueIndexMaterializedLockedContext(
-			ctx, definition, t,
+			ctx, definition, t, jobID,
 		)
 	}
 	if t.collection == nil {
 		defer d.mu.Unlock()
-		return d.createIndexLockedContext(ctx, statement)
+		return d.createIndexLockedContext(ctx, statement, jobID)
 	}
 	collection := t.collection
 	if err := contextCheckpoint(ctx); err != nil {
@@ -1298,7 +1328,7 @@ func (d *database) createIndexContext(
 			durable.ErrCommitOutcomeUnknown, syncErr,
 		)
 	}
-	published, persistErr := d.persistCatalogLocked()
+	published, persistErr := d.persistCatalogJobLocked(jobID)
 	if persistErr != nil {
 		d.catalogWritePending = !published
 		if published {
@@ -1322,6 +1352,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 	ctx context.Context,
 	definition query.IndexDefinition,
 	t *table,
+	jobID uint64,
 ) (sqldriver.Result, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
@@ -1376,7 +1407,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 	}
 	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
-	published, persistErr := d.persistCatalogLocked()
+	published, persistErr := d.persistCatalogJobLocked(jobID)
 	if persistErr != nil {
 		d.catalogWritePending = !published
 		if published {
@@ -1393,6 +1424,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 func (d *database) createIndexLockedContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
+	jobID uint64,
 ) (sqldriver.Result, error) {
 	if d.catalog.ReplicatedShardStore != nil {
 		return nil, ErrDirectWriteFenced
@@ -1453,7 +1485,7 @@ func (d *database) createIndexLockedContext(
 	}
 	previous := t.meta.Indexes
 	t.meta.Indexes = proposed
-	if published, err := d.persistCatalogLocked(); err != nil {
+	if published, err := d.persistCatalogJobLocked(jobID); err != nil {
 		if !published {
 			t.meta.Indexes = previous
 		} else {

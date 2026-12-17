@@ -36,7 +36,7 @@ func TestCatalogEnvelopeBitRotFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(original, catalogEnvelopeMagic[:]) {
+	if !bytes.HasPrefix(original, catalogCommitMagic[:]) {
 		t.Fatalf("catalog file missing envelope magic prefix")
 	}
 	payload, err := unwrapCatalogEnvelope(original)
