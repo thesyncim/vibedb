@@ -83,6 +83,8 @@ func (r *handoffRead) read(ctx context.Context, ledger vibedb.DB) (string, error
 	switch value {
 	case "ready":
 		return "ready", r.rows.Close()
+	case "fenced":
+		return "fenced", r.rows.Close()
 	case "released":
 		return "released", r.rows.Close()
 	default:
@@ -261,13 +263,13 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 	if state == "ready" {
 		return ErrNotReady
 	}
-	if state == "released" {
-		result, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = 'released'", owner, ticket)
+	if state == "released" || state == "fenced" {
+		result, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = ?", owner, ticket, state)
 		if claimErr == nil && result.RowsAffected == 1 {
 			return nil
 		}
 		state, err = h.state(ctx, ticket)
-		if err != nil || state == "released" {
+		if err != nil || state == "released" || state == "fenced" {
 			return errors.Join(err, claimErr, ErrNotReady)
 		}
 	}
@@ -334,6 +336,7 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 		return os.ErrClosed
 	}
 	var ticket string
+	previous := pub.log.pos
 	err := pub.tail.Seal(ctx, pub.local, func(delta []byte) (string, error) {
 		if len(delta) != 0 {
 			if e := pub.log.encode("", 0, delta); e != nil {
@@ -353,14 +356,48 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 	} else {
 		pub.fault = err
 	}
+	changed := previous != pub.log.pos
 	pub.step.Unlock()
 	if err != nil {
 		return err
 	}
-	if err = wait(ticket); err != nil {
-		return err
+	if !changed {
+		// The last live pass already observed a ready candidate.
+		return h.release(ctx, ticket)
 	}
-	return h.release(ctx, ticket)
+	return h.releaseSuffix(ctx, ticket, idle)
+}
+
+// The source fence is already durable. Overlap recording it with the
+// candidate's final journal download and quorum commit. Only TryClaim with
+// this exact verified position can consume the fence. Unlike "released",
+// "fenced" alone is not evidence that the publisher may stop serving.
+// Resume therefore returns ErrNotReady until a candidate has won the CAS.
+func (h Handoff) releaseSuffix(ctx context.Context, ticket string, idle time.Duration) error {
+	_, insertErr := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'fenced')", ticket)
+	r := handoffRead{args: [1]any{ticket}}
+	timer := time.NewTicker(idle)
+	defer timer.Stop()
+	for {
+		state, err := r.read(ctx, h.Ledger)
+		if err != nil {
+			return errors.Join(insertErr, err)
+		}
+		switch {
+		case state == "ready":
+			// A fast candidate registered before the insert.
+			return h.release(ctx, ticket)
+		case state == "released" || validSnapshotID(state):
+			return nil
+		case state != "fenced":
+			return errors.Join(insertErr, ErrNotReady)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // OpenFencedCursor serves the last synced journal after a publisher exit.

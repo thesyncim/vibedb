@@ -220,6 +220,17 @@ writers and transaction journal, constructs the server and runs a private
 startup exchange and `SELECT 1` over an in-process connection. This checks
 session startup before the source is fenced. The supervisor sends each
 journal cut to the private gateway and waits for Raft to commit it.
+For a final window that spans multiple tables, two workers can propose
+independent groups concurrently. They share the same 64 KiB window.
+The supervisor advances only after both workers acknowledge their writes.
+
+If a final suffix arrives during fencing, the publisher can record the
+durable source fence in the ledger while the candidates copy that suffix.
+The new `fenced` ticket permits a candidate to claim only the exact verified
+cut. It does not let the publisher stop serving until a candidate acknowledges
+the cut. Upgrade candidates before the publisher so they recognize this
+state. If a candidate registers first, the publisher uses the existing
+`ready` to `released` transition.
 
 After the ledger confirms ownership and the job is durably active, the
 nodes recheck the manifest and open public listeners on the prepared servers.
@@ -233,32 +244,45 @@ and `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` pointing to the matching shard
 binary. Its `first-write-us` includes the client connection and an
 acknowledged insert. The `active-us` measurement ends at ownership transfer.
 
-One local run of `BenchmarkPromotionContinuous` on an Apple M4 Max
-(macOS, three processes, `GOMAXPROCS=6`, one iteration per workload)
-measured both intervals from the last acknowledged source write.
+The table reports median milliseconds from the last acknowledged source
+write in three paired runs of `BenchmarkPromotionContinuous` against
+`e444f98b0` on an Apple M4 Max (macOS, three processes, `GOMAXPROCS=6`).
+The order was reversed in the second pair. Builds and disk tests overlapped
+these runs. The first RF3 write took 114–328 ms on the updated build.
+Use these results as local samples. They do not establish a latency bound.
 
-| Workload | Source commits | Ownership active | First RF3 write acknowledged |
-| --- | ---: | ---: | ---: |
-| One table | 179 | 87 ms | 254 ms |
-| Two tables, one receiving updates | 236 | 131 ms | 232 ms |
-| Atomic updates to both tables | 167 | 87 ms | 244 ms |
+| Workload | Ownership active before | Active after | First RF3 write before | First RF3 write after |
+| --- | ---: | ---: | ---: | ---: |
+| One table | 152 | 65 | 232 | 117 |
+| Two tables, one receiving updates | 162 | 135 | 247 | 211 |
+| Atomic updates to both tables | 189 | 111 | 291 | 180 |
 
-With concurrent builds and disk tests, the first RF3 acknowledgements
-took 308, 249 and 265 ms respectively. Both runs were slower than the
-previous samples of 173, 186 and 209 ms. These measurements do not
-isolate the effect of binding ports or opening the issuer early.
+In one quieter repeat, ownership took 74, 73 and 85 ms before the change
+and 70, 65 and 70 ms afterward, in the same workload order. The first
+RF3 acknowledgement went from 123 to 130 ms, 142 to 148 ms and 143 to
+122 ms. The two single-table write workloads still showed a small
+end-to-end regression in that repeat. All three succeeded on the first
+client attempt.
 
-Cold provisioning reuses verified catalog and directory bytes across
-tables. In a separate local comparison, the 10,000-row online benchmark
-went from 24,542 to 23,492 allocations and from 20,528,784 to 20,143,968
-allocated bytes. Four-table provisioning went from 44,880 to 29,318
-allocations and from 37,244,896 to 30,002,120 bytes. These single runs
-under concurrent build load measure cumulative Go allocations in the
-benchmark process. They exclude shard processes and cannot establish
-a speedup, peak resident memory or SQL readiness.
+Cold provisioning reuses verified catalog and directory data, writes
+manifests with generated encoders and reads bounded metadata directly on
+Linux and macOS. One 10,000-row `BenchmarkPromotionOnline` iteration per
+build with `/usr/bin/time -l` measured the following costs.
 
-The continuous samples include local disk syncs and a new `psql` process. They
-exclude cross-host latency and cannot establish a downtime bound.
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Go allocations | 23,538 | 19,308 |
+| Cumulative allocated bytes | 20,187,608 | 19,684,776 |
+| Maximum resident set size | 61.75 MiB | 62.03 MiB |
+| macOS peak memory footprint | 35.53 MiB | 33.97 MiB |
+
+Allocation counts cover the timed benchmark only. Memory peaks include
+fixture setup and the test runner. These are process measurements, not
+cluster totals. Peak RSS was essentially flat. Remaining costs include
+certificate creation, schema and manifest decoding, and page cache
+metadata. The cold benchmark ends before the cluster serves traffic.
+The continuous samples include local disk syncs and a new `psql` process.
+Neither benchmark includes cross-host latency.
 
 Without `--serve`, the command prints `active` and the selected root. Start the
 cluster with `vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:7432`.
@@ -306,7 +330,11 @@ retry after catch-up. Close the cursor after release.
 ## Save, sync and restore offline
 
 The offline CLI and promotion accept ordinary durable SQL tables with
-primary keys and local exact secondary indexes. Resolve unfinished jobs
+primary keys and local exact secondary indexes. Local procedure and trigger
+function definitions cannot move into the RF3 catalog during promotion.
+The command rejects such catalogs before activation. Live local snapshots
+preserve both kinds of definitions for restore to a local database.
+Resolve unfinished jobs
 first. Views, sequences, roles, foreign keys, checks, columnar tables and
 unique secondary indexes are unsupported on this path.
 

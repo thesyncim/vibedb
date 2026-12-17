@@ -88,7 +88,7 @@ func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 		if err := vibejson.Unmarshal(directoryRaw, &records); err != nil || len(records) == 0 {
 			return errors.Join(errDevCluster, err)
 		}
-		canonicalDirectory, err := vibejson.Marshal(&records)
+		canonicalDirectory, err := marshalDevManifest(&records)
 		if err != nil || !bytes.Equal(canonicalDirectory, directoryRaw) {
 			return errors.Join(errDevCluster, err)
 		}
@@ -112,7 +112,7 @@ func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 		if err := validateDevCatalogGenesisConfig(cluster, index, node, config, directoryPath); err != nil {
 			return err
 		}
-		configRaw, err := vibejson.Marshal(config)
+		configRaw, err := marshalDevManifest(config)
 		if err != nil {
 			return err
 		}
@@ -126,7 +126,7 @@ func writeDevPhysicalCatalogGenesisPlans(cluster devClusterManifest) error {
 			ConfigDigest:               hex.EncodeToString(configDigest[:]),
 			CombinedDigest:             hex.EncodeToString(combinedDigest[:]),
 		}
-		planRaw, err := vibejson.Marshal(&plan)
+		planRaw, err := marshalDevManifest(&plan)
 		if err != nil {
 			return err
 		}

@@ -3,6 +3,7 @@ package promotionbatch
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -112,6 +113,76 @@ func TestTailWindowBoundaries(t *testing.T) {
 		}
 		if err := w.Flush(check); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestPeerFlush(t *testing.T) {
+	var p Peer
+	defer p.Close()
+	var w Window
+	add := func(table uint32, key, value string) {
+		t.Helper()
+		if err := w.Add(table, []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte(key), Value: []byte(value)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ok := func(uint32, []storeio.RecoveryBatchEntry) error { return nil }
+	add(0, "a", "single")
+	if err := p.Flush(&w, ok, nil); err != nil || p.start != nil {
+		t.Fatal("worker on single table", err)
+	}
+	for range 3 {
+		add(0, "a", "old")
+		add(1, "a", "other")
+		add(0, "a", "new")
+		add(0, "b", "z")
+		left, right := errors.New("left"), errors.New("right")
+		entered, release := make(chan struct{}), make(chan struct{})
+		local := func(id uint32, rows []storeio.RecoveryBatchEntry) error {
+			defer close(release)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				return errors.New("no overlap")
+			}
+			if id != 0 || len(rows) != 2 || string(rows[0].Value) != "new" {
+				return errors.New("wrong local batch")
+			}
+			return left
+		}
+		remote := func(id uint32, rows []storeio.RecoveryBatchEntry) error {
+			close(entered)
+			<-release
+			if id != 1 || len(rows) != 1 || string(rows[0].Value) != "other" {
+				return errors.New("wrong peer batch")
+			}
+			return right
+		}
+		if err := p.Flush(&w, local, remote); !errors.Is(err, left) || !errors.Is(err, right) {
+			t.Fatal(err)
+		}
+		if len(w.writes) != 0 || len(w.data) != 0 || p.window.data != nil || p.window.writes != nil {
+			t.Fatal("retained failed cut")
+		}
+	}
+}
+
+func BenchmarkPeerFlush(b *testing.B) {
+	var p Peer
+	defer p.Close()
+	var w Window
+	visit := func(uint32, []storeio.RecoveryBatchEntry) error { return nil }
+	rows := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("key"), Value: []byte("value")}}
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range uint32(2) {
+			if err := w.Add(i, rows, visit); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := p.Flush(&w, visit, visit); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

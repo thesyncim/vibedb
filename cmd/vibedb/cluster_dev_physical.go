@@ -82,7 +82,7 @@ func writeDevPhysicalPolicy(path string, storage, gateways []rafttransport.NodeI
 	principals = append(principals, devPrincipal{Node: devIDString(client[:]), Capabilities: []string{"data_read", "data_write"}})
 	sort.Slice(principals, func(i, j int) bool { return principals[i].Node < principals[j].Node })
 	policy := devPolicy{Generation: 1, Principals: principals}
-	raw, err := vibejson.Marshal(&policy)
+	raw, err := marshalDevManifest(&policy)
 	if err != nil {
 		return err
 	}
@@ -403,7 +403,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	if err := writeDevPhysicalCapacity(cluster); err != nil {
 		return devClusterManifest{}, err
 	}
-	raw, err := vibejson.Marshal(&cluster)
+	raw, err := marshalDevManifest(&cluster)
 	if err != nil {
 		return devClusterManifest{}, err
 	}
@@ -772,7 +772,7 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	// Exact canonical equality checks every emitted field, including
 	// unknown and duplicate keys, without decoding the gateway a second time.
 	gatewayConfig := input.Gateway
-	expected, err := vibejson.Marshal(gatewayConfig)
+	expected, err := marshalDevManifest(gatewayConfig)
 	if err != nil || !bytes.Equal(fields["gateway"], expected) || gatewayConfig.CatalogClientID != node.GatewayNode ||
 		gatewayConfig.CatalogSessionJournal != node.CatalogSessionJournal || gatewayConfig.Listen != node.FrontendListen ||
 		gatewayConfig.TLS.Certificate != node.GatewayCertificate || gatewayConfig.TLS.Key != node.GatewayKey ||
@@ -821,7 +821,7 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 }
 
 func validateDevPhysicalField[T any](fields map[string]json.RawMessage, name string, value *T) error {
-	expected, err := vibejson.Marshal(value)
+	expected, err := marshalDevManifest(value)
 	if err != nil || !bytes.Equal(expected, fields[name]) {
 		return fmt.Errorf("%w: changed shared %s", errDevCluster, name)
 	}
