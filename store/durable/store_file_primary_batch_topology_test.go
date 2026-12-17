@@ -1101,3 +1101,33 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 		})
 	}
 }
+
+func TestPrimaryBatchIndexedOverlayJournalRollover(t *testing.T) {
+	options := primaryLargeTopologyOptions(64)
+	options.MaxDocumentBytes = 1024
+	options.MaxBatchBytes = 10 << 10
+	options.PortableSealedCapacity = true
+	options.SealedRecoveryJournalBytes = 16 << 10
+	options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+	table, file := openBatchTable(t, options)
+	ref := map[string]string{}
+	var ids [64]int
+	before := table.Stats()
+	for start := 0; start < 1024; start += len(ids) {
+		for i := range ids {
+			ids[i] = start + i
+		}
+		if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+			t.Fatalf("batch %d: %v", start, err)
+		}
+	}
+	after := table.Stats()
+	if after.JournalHeaderSyncs-before.JournalHeaderSyncs < 2 || after.JournalRecordSyncs-before.JournalRecordSyncs != 16 {
+		t.Fatal("expected journal rollover and one fence per batch")
+	}
+	image := captureJournalImage(t, file.Name())
+	if got := verifyJournalCrashImage(t, options, image, []map[string]string{ref}, "rollover"); got != "recovered" {
+		t.Fatal(got)
+	}
+	assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "journal rollover")
+}

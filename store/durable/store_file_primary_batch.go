@@ -934,6 +934,13 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		); err != nil {
 			return stagedPrimaryBatch{}, true, false, err
 		}
+	} else if c.syncJournalLane() {
+		// An append window can now outlive the allocated journal. Reserve
+		// the record before overlay admission, while a checkpoint and replan
+		// are still safe. A later append failure poisons the writer.
+		if err := c.ensurePrimaryBatchJournalRoom(c.batchJournalEntries); err != nil {
+			return stagedPrimaryBatch{}, true, false, err
+		}
 	}
 	if c.state.Load() != state {
 		return stagedPrimaryBatch{}, false, false, nil
