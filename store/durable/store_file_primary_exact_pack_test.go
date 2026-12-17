@@ -164,3 +164,30 @@ func TestStagePackedExactLeavesCrossesPackBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryExactSparsePackBudget(t *testing.T) {
+	a := storeio.PageRef{Kind: storeio.PagePrimaryExactPack, Length: 4096, LogicalID: 1}
+	b := a
+	b.LogicalID++
+	leaves := []primaryExactLeaf{
+		{ref: a, member: 1, encoded: make([]byte, 40)},
+		{ref: b, member: 2, encoded: make([]byte, 40)},
+		{ref: a, member: 3, encoded: make([]byte, 40)},
+		{encoded: make([]byte, 88)},
+	}
+	live := make(map[storeio.PageRef]int)
+	retainExactPacks(leaves, live)
+	if len(live) != 1 || live[b] != 48 || leaves[1].ref != b || leaves[1].member != 2 {
+		t.Fatal(live)
+	}
+	for _, i := range []int{0, 2} {
+		if leaves[i].ref != (storeio.PageRef{}) || leaves[i].member != 0 {
+			t.Fatal(i)
+		}
+	}
+	clear(live)
+	retainExactPacks(leaves[1:2], live)
+	if leaves[1].ref != b || len(live) != 1 {
+		t.Fatal("quiet pack rewritten")
+	}
+}

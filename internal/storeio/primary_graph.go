@@ -1045,7 +1045,7 @@ func buildPrimaryCatalog(
 		return PageRef{}, fmt.Errorf("%w: primary catalog root capacity", ErrInvalidWrite)
 	}
 	rootPage, err := sink.AllocatePage(
-		PagePrimaryCatalog, GlobalTabletCatalogRootBytes,
+		PagePrimaryCatalog, primaryCatalogRootExtent(len(rootChildren)),
 		GlobalTabletCatalogRootLogicalID,
 	)
 	if err != nil {

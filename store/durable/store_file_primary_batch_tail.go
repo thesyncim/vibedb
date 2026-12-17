@@ -913,15 +913,7 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		// borrowed from the private merge and source rows.
 		rows := prospective[finalAt:finalEnd]
 		if len(rows) <= storeio.CommonPrimaryLeafWideSlots {
-			if err := storeio.PlaceCommonPrimaryLeafRecords(
-				storeio.CommonPrimaryLeafWide, c.storeID, rows,
-			); err != nil {
-				if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) ||
-					errors.Is(err, storeio.ErrCommonPrimaryLeafNeedsWide) {
-					return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-				}
-				return stagedPrimaryBatch{}, err
-			}
+			placeCompactSlots(rows)
 		}
 		image, encodeErr := storeio.EncodeBestCompactPrimaryStripe(
 			c.primaryLeafScratch,

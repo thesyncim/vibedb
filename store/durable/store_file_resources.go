@@ -127,9 +127,21 @@ func newTableResources(
 	reusableExtentBytes := reusableCapacity * extentSize
 	reusableIndexBytes := freeExtentMaximaCapacity * 8
 	reusableMetadataBytes := reusableExtentBytes + reusableIndexBytes
-	if retiredExtentArenaBytes > math.MaxInt-reusableMetadataBytes ||
-		retiredIntervalIndexBytes >
-			math.MaxInt-reusableMetadataBytes-retiredExtentArenaBytes {
+	retireScratchCapacity := options.maxTransactionPages +
+		fileStorePointPrimaryRetirePages + 1 +
+		storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages +
+		options.freeFoldLimit
+	// Keep pointer-free writer scratch in the existing demand-paged
+	// extent arena. Large transactions still have their full admission
+	// budget, while small transactions touch only the used prefix.
+	metaBytes, ok := checkedFileFreeScratchSum(reusableMetadataBytes, retiredExtentArenaBytes, retiredIntervalIndexBytes)
+	layout := fileFreeScratchLayout{bytes: uintptr(metaBytes)}
+	deltaCount, deltaOK := checkedFileFreeScratchSum(freePendingCapacity, options.maxTransactionPages, retireScratchCapacity)
+	retireAt, _, aOK := layout.appendRegion(retireScratchCapacity, unsafe.Sizeof(storeio.FreeExtent{}), unsafe.Alignof(storeio.FreeExtent{}))
+	refsAt, _, bOK := layout.appendRegion(retireScratchCapacity, unsafe.Sizeof(storeio.PageRef{}), unsafe.Alignof(storeio.PageRef{}))
+	editsAt, _, cOK := layout.appendRegion(options.maxTransactionPages, unsafe.Sizeof(storeio.ReuseEdit{}), unsafe.Alignof(storeio.ReuseEdit{}))
+	deltasAt, _, dOK := layout.appendRegion(deltaCount, unsafe.Sizeof(storeio.FreeDelta{}), unsafe.Alignof(storeio.FreeDelta{}))
+	if !ok || !deltaOK || !aOK || !bOK || !cOK || !dOK || layout.bytes > math.MaxInt {
 		_ = leases.Close()
 		_ = cache.Close()
 		if readFile != file {
@@ -141,10 +153,7 @@ func newTableResources(
 		}
 		return nil, store.ErrCheckpointTooLarge
 	}
-	reusableBlock, err := storemem.Allocate(
-		reusableMetadataBytes + retiredExtentArenaBytes +
-			retiredIntervalIndexBytes,
-	)
+	reusableBlock, err := storemem.Allocate(int(layout.bytes))
 	if err != nil {
 		_ = leases.Close()
 		_ = cache.Close()
@@ -170,7 +179,7 @@ func newTableResources(
 		freeExtentMaximaCapacity,
 	)
 	retiredExtentStorage := reusableBlock.Bytes()[reusableMetadataBytes : reusableMetadataBytes+retiredExtentArenaBytes]
-	retiredIntervalIndexStorage := reusableBlock.Bytes()[reusableMetadataBytes+retiredExtentArenaBytes:]
+	retiredIntervalIndexStorage := reusableBlock.Bytes()[reusableMetadataBytes+retiredExtentArenaBytes : metaBytes : metaBytes]
 	readEpochs := storeio.NewReadEpochs()
 	reclaimer, err := storeio.NewExtentReclaimer(
 		leases,
@@ -275,10 +284,6 @@ func newTableResources(
 			[primaryConcurrentStripeCount]primaryConcurrentStripe,
 		)
 	}
-	retireScratchCapacity := options.maxTransactionPages +
-		fileStorePointPrimaryRetirePages + 1 +
-		storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages +
-		options.freeFoldLimit
 	collection := &Table{
 		syncReplacementCuts: options.Durability == DurabilitySync && options.Table.Schema != nil &&
 			!options.OpaqueValues && len(options.uniqueIndexIDs) == 0 && len(options.ColumnarCols) == 0 &&
@@ -299,10 +304,10 @@ func newTableResources(
 		leases: leases, readEpochs: readEpochs, reclaimer: reclaimer,
 		// A fold retires the whole superseded chain on top of the commit's own
 		// retirements, so the scratch reserves both.
-		retireScratch:    make([]storeio.FreeExtent, 0, retireScratchCapacity),
-		retireRefScratch: make([]storeio.PageRef, 0, retireScratchCapacity),
+		retireScratch:    fileFreeScratchSlice[storeio.FreeExtent](reusableBlock.Bytes(), retireAt, uintptr(retireScratchCapacity))[:0],
+		retireRefScratch: fileFreeScratchSlice[storeio.PageRef](reusableBlock.Bytes(), refsAt, uintptr(retireScratchCapacity))[:0],
 		reusable:         reusableArena[:0],
-		reuseJournal:     make([]storeio.ReuseEdit, 0, options.maxTransactionPages),
+		reuseJournal:     fileFreeScratchSlice[storeio.ReuseEdit](reusableBlock.Bytes(), editsAt, uintptr(options.maxTransactionPages))[:0],
 		reusableBlock:    reusableBlock,
 		freeExtentMaxima: freeExtentMaxima,
 		pageValidator:    pageValidator,
@@ -326,8 +331,7 @@ func newTableResources(
 		// scratch also holds the transaction's reuse journal and complete
 		// retirement set, so this decision allocates nothing on the Go heap.
 		freePending: make([]storeio.FreeDelta, 0, freePendingCapacity),
-		freeDeltas: make([]storeio.FreeDelta, 0,
-			freePendingCapacity+options.maxTransactionPages+retireScratchCapacity),
+		freeDeltas:  fileFreeScratchSlice[storeio.FreeDelta](reusableBlock.Bytes(), deltasAt, uintptr(deltaCount))[:0],
 		freeSpill: make([]storeio.FreeDelta, 0,
 			storeio.InlineFreeDeltaCapacity),
 		// A fold allocates at most its reserve of segment, index, and delta

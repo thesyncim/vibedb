@@ -11,11 +11,9 @@ import (
 	"unsafe"
 )
 
-// The exact-term leaf is an isolated format candidate. It proves compact,
-// canonical term/posting storage and direct equality routes, but it is not yet
-// part of the durable index tree. Its benchmarks intentionally retain the
-// current packed-record lower bound: promotion requires closing the ordered
-// traversal gap without giving back the measured space reduction.
+// Exact-index leaves share an ordered iterator and direct equality API.
+// General leaves use restart keys and adaptive postings. Fixed-width keys
+// with one matching row can use the dense layout in index_term_dense.go.
 
 const (
 	// IndexTermLeafMaxBytes keeps every internal offset bounded to sixteen
@@ -193,6 +191,7 @@ type IndexTermLeafPostingView struct {
 	kind        byte
 	direct      []byte
 	directChunk uint8
+	directRow   uint16
 	adaptive    TermPosting
 	component   []byte
 	live        *[TermPostingTileChunks]uint64
@@ -394,6 +393,11 @@ func (scratch *IndexTermLeafBuilder) Append(
 		)
 	}
 	globalDirect := selectIndexTermLeafGlobalDirect(derived)
+	if globalDirect == indexTermLeafNoDirectBlock {
+		if out, ok := appendDenseLeaf(dst, derived, keyBytes); ok {
+			return out, nil
+		}
+	}
 
 	dictionaries := scratch.dictionaries[:0]
 	postingBytes := 0
@@ -692,6 +696,9 @@ func OpenIndexTermLeaf(
 	storeID [16]byte,
 	live IndexTermLeafLiveLookup,
 ) (IndexTermLeafView, error) {
+	if len(encoded) >= indexTermLeafHeaderBytes && len(encoded) <= IndexTermLeafMaxBytes && string(encoded[:4]) == denseLeafMagic {
+		return openDenseLeaf(encoded, storeID, live)
+	}
 	if len(encoded) < indexTermLeafHeaderBytes ||
 		len(encoded) > IndexTermLeafMaxBytes ||
 		!bytes.Equal(encoded[0:4], indexTermLeafMagic[:]) ||
@@ -835,6 +842,9 @@ func (v IndexTermLeafView) EncodedBytes() int  { return len(v.encoded) }
 func (v IndexTermLeafView) FirstCanonical() []byte {
 	if v.termCount == 0 {
 		return nil
+	}
+	if v.descriptorAt == 0 {
+		return v.encoded[indexTermLeafHeaderBytes : indexTermLeafHeaderBytes+int(binary.LittleEndian.Uint16(v.encoded[8:]))]
 	}
 	record := v.descriptor(0)
 	start := int(v.keyAt) + int(binary.LittleEndian.Uint16(record[0:2]))
@@ -991,6 +1001,9 @@ func (v *IndexTermLeafView) lookupRecordIndexAfter(
 func (v IndexTermLeafView) lookupRecordIndex(
 	key IndexTermKeyRecord,
 ) (int, bool) {
+	if v.descriptorAt == 0 && v.termCount != 0 {
+		return v.denseLookup(key.Canonical)
+	}
 	if v.equalitySlots == 0 {
 		return 0, false
 	}
@@ -1047,7 +1060,7 @@ func (it *IndexTermLeafIterator) Next() (
 func (m IndexTermLeafMatch) Len() int { return int(m.count) }
 
 func (m IndexTermLeafMatch) Iterator() IndexTermLeafPostingIterator {
-	if m.leaf.flags != 0 {
+	if m.leaf.flags != 0 || m.leaf.descriptorAt == 0 {
 		block, position, ok := m.leaf.globalDirectElementAt(int(m.first))
 		if ok {
 			return IndexTermLeafPostingIterator{
@@ -1067,7 +1080,7 @@ func (m IndexTermLeafMatch) Iterator() IndexTermLeafPostingIterator {
 // MaskIterator is the preferred equality hot path when the consumer needs
 // masks rather than posting metadata.
 func (m IndexTermLeafMatch) MaskIterator() IndexTermLeafAggregateIterator {
-	if m.leaf.flags != 0 {
+	if m.leaf.flags != 0 || m.leaf.descriptorAt == 0 {
 		block, position, ok := m.leaf.globalDirectElementAt(int(m.first))
 		if ok {
 			return IndexTermLeafAggregateIterator{
@@ -1088,7 +1101,7 @@ func (m IndexTermLeafMatch) DirectBlock() (
 	IndexTermLeafDirectBlockView,
 	bool,
 ) {
-	if m.leaf.flags != 0 {
+	if m.leaf.flags != 0 || m.leaf.descriptorAt == 0 {
 		return m.leaf.directBlockAt(int(m.first))
 	}
 	position := int(m.leaf.postingAt) + int(m.first)
@@ -1462,7 +1475,7 @@ func (it *IndexTermLeafPostingIterator) Next() (
 			it.position += 2
 		case indexTermLeafDirect1SameRow:
 			result.rows = 1
-			result.direct = it.leaf.encoded[it.position : it.position+2]
+			result.directRow = it.sequenceRow
 		case indexTermLeafDirectN1Contiguous:
 			result.direct = it.leaf.encoded[it.position : it.position+9]
 			result.rows = uint16(bits.OnesCount64(
@@ -1521,7 +1534,10 @@ func (p IndexTermLeafPostingView) Iterator() IndexTermLeafMaskIterator {
 	switch p.kind {
 	case indexTermLeafDirect1, indexTermLeafDirect1Contiguous,
 		indexTermLeafDirect1SameRow:
-		row := int(binary.LittleEndian.Uint16(p.direct))
+		row := int(p.directRow)
+		if p.kind != indexTermLeafDirect1SameRow {
+			row = int(binary.LittleEndian.Uint16(p.direct))
+		}
 		return IndexTermLeafMaskIterator{
 			kind: p.kind, haveOne: true,
 			one: TermPostingMask{
@@ -2751,6 +2767,26 @@ func (v IndexTermLeafView) reconstructKey(index int, dst []byte) ([]byte, bool) 
 	if index < 0 || index >= int(v.termCount) {
 		return dst, false
 	}
+	if v.descriptorAt == 0 {
+		first := v.FirstCanonical()
+		if cap(dst) < len(first) {
+			return dst, false
+		}
+		dst = dst[:len(first)]
+		copy(dst, first)
+		prefix := int(binary.LittleEndian.Uint16(v.encoded[10:]))
+		if radix := int(v.encoded[22]); radix != 0 {
+			x := binary.LittleEndian.Uint32(v.encoded[24:]) + uint32(index)
+			start := indexTermLeafHeaderBytes + len(first)
+			for i := prefix + int(binary.LittleEndian.Uint16(v.encoded[12:])) - 1; i >= prefix; i-- {
+				dst[i] = v.encoded[start+int(x%uint32(radix))]
+				x /= uint32(radix)
+			}
+		} else {
+			copy(dst[prefix:], v.denseMiddle(index))
+		}
+		return dst, true
+	}
 	restart := index - index%IndexTermLeafRestartInterval
 	restartRecord := v.descriptor(restart)
 	restartAt := int(binary.LittleEndian.Uint16(restartRecord[0:2]))
@@ -2779,6 +2815,9 @@ func (v IndexTermLeafView) reconstructKey(index int, dst []byte) ([]byte, bool) 
 }
 
 func (v IndexTermLeafView) matchAt(index int) IndexTermLeafMatch {
+	if v.descriptorAt == 0 {
+		return IndexTermLeafMatch{leaf: v, first: uint16(index), count: 1}
+	}
 	record := v.descriptor(index)
 	return IndexTermLeafMatch{
 		leaf:  v,
@@ -2793,7 +2832,7 @@ func (v IndexTermLeafView) directBlockAt(
 	if index < 0 || index >= int(v.termCount) {
 		return IndexTermLeafDirectBlockView{}, false
 	}
-	if v.flags != 0 {
+	if v.flags != 0 || v.descriptorAt == 0 {
 		block, _, ok := v.globalDirectElementAt(index)
 		return block, ok
 	}
@@ -2856,6 +2895,10 @@ func (v IndexTermLeafView) globalDirectElementAt(
 ) (IndexTermLeafDirectBlockView, int, bool) {
 	if index < 0 || index >= int(v.termCount) {
 		return IndexTermLeafDirectBlockView{}, 0, false
+	}
+	if v.descriptorAt == 0 {
+		pos := v.densePosition(index)
+		return IndexTermLeafDirectBlockView{base: uint32(pos >> 6), count: 1, kind: indexTermLeafDirect1SameRow, row: uint16(pos & 63)}, 0, true
 	}
 	kind, base, position, bytesPerPosting, ok := v.globalDirectLayout()
 	if !ok {
@@ -2963,6 +3006,9 @@ func (v IndexTermLeafView) lowerBound(key []byte) int {
 }
 
 func (v IndexTermLeafView) compareKeyAt(index int, key []byte) int {
+	if v.descriptorAt == 0 {
+		return v.compareLongKeyAt(index, key)
+	}
 	const commonKeyScratch = 256
 	restart := index - index%IndexTermLeafRestartInterval
 	for i := restart; i <= index; i++ {

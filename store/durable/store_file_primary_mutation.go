@@ -2019,7 +2019,7 @@ func (c *Table) cowPrimaryMutation(
 
 		rootPage, err := tx.AllocateNear(
 			storeio.PagePrimaryCatalog,
-			storeio.GlobalTabletCatalogRootBytes,
+			state.root.PrimaryRoot.Length,
 			state.root.PrimaryRoot.LogicalID, state.root.PrimaryRoot.Offset,
 		)
 		if err != nil {
@@ -3117,7 +3117,7 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 		}
 		rootPage, err := tx.AllocateNear(
 			storeio.PagePrimaryCatalog,
-			storeio.GlobalTabletCatalogRootBytes,
+			base.root.PrimaryRoot.Length,
 			base.root.PrimaryRoot.LogicalID, base.root.PrimaryRoot.Offset,
 		)
 		if err == nil {
@@ -3519,17 +3519,7 @@ rebuild:
 	}
 	c.structuralRows = rows
 	if len(rows) <= storeio.CommonPrimaryLeafWideSlots {
-		if err := storeio.PlaceCommonPrimaryLeafRecords(
-			storeio.CommonPrimaryLeafWide, c.storeID, rows,
-		); err != nil {
-			if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-				c.primaryLeafSplitRequired.Add(1)
-				return nil, 0, 0, errors.Join(
-					ErrPrimaryLeafSplitRequired, err,
-				)
-			}
-			return nil, 0, 0, err
-		}
+		placeCompactSlots(rows)
 	}
 	if !deleting {
 		newSlot = rows[at].Slot

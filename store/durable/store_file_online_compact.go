@@ -1492,7 +1492,7 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 
 			rootPage, allocErr := sink.AllocatePage(
 				storeio.PagePrimaryCatalog,
-				storeio.GlobalTabletCatalogRootBytes,
+				build.primary.Length,
 				build.primary.LogicalID,
 			)
 			if allocErr != nil {

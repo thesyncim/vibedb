@@ -276,3 +276,92 @@ func primaryExactPackExtent(packPayload int, pageSize, maxPageSize uint32) (uint
 		extent <= uint64(maxPageSize) &&
 		extent <= uint64(storeio.PrimaryExactPackMaxDecodedBytes)
 }
+
+// extendExactTail joins an appended dirty suffix to at most one preceding
+// pack. Bound the total decoded size so this never adds another staging
+// page beyond the existing single-pack size ceiling. Only operate on the
+// private staging copy, before deciding which input packs are still live.
+func extendExactTail(leaves []primaryExactLeaf, maxPage uint32) {
+	end := len(leaves)
+	if end < 2 || leaves[end-1].ref != (storeio.PageRef{}) {
+		return
+	}
+	budget := min(16<<10, storeio.IndexTermLeafPackCutBudget(maxPage))
+	start := end
+	for start > 0 && leaves[start-1].ref == (storeio.PageRef{}) {
+		start--
+		budget -= len(leaves[start].encoded) + storeio.PrimaryExactPackMemberBytes
+		if budget <= 0 {
+			return
+		}
+	}
+	if start == 0 {
+		return
+	}
+	ref := leaves[start-1].ref
+	if ref.Kind != storeio.PagePrimaryExactPack {
+		return
+	}
+	i := start
+	for i > 0 && leaves[i-1].ref == ref {
+		i--
+		if len(leaves[i].encoded) == 0 {
+			return
+		}
+		budget -= len(leaves[i].encoded) + storeio.PrimaryExactPackMemberBytes
+		if budget < 0 {
+			return
+		}
+	}
+	if leaves[i].member != 0 {
+		return
+	}
+	for ; i < start; i++ {
+		leaves[i].ref = storeio.PageRef{}
+		leaves[i].member = 0
+	}
+}
+
+// retainExactPacks moves survivors of sparse packs into the pending write.
+// Visit in key order and spend at most one pack or the dirty byte count,
+// whichever is smaller. A negative count marks an entire pack for rewrite.
+func retainExactPacks(leaves []primaryExactLeaf, live map[storeio.PageRef]int) {
+	budget := 0
+	for i := range leaves {
+		l := &leaves[i]
+		n := len(l.encoded) + storeio.PrimaryExactPackMemberBytes
+		if l.ref == (storeio.PageRef{}) {
+			budget = min(64<<10, budget+n)
+			continue
+		}
+		if len(l.encoded) == 0 {
+			// A reference without resident bytes must be carried unchanged.
+			live[l.ref] = int(l.ref.Length)
+		} else {
+			live[l.ref] += n
+		}
+	}
+	if budget == 0 {
+		return
+	}
+	for i := range leaves {
+		ref := leaves[i].ref
+		if ref.Kind != storeio.PagePrimaryExactPack {
+			continue
+		}
+		n := live[ref]
+		if n > 0 && n <= budget && n*2 < int(ref.Length) {
+			live[ref] = -1
+			budget -= n
+		}
+		if live[ref] < 0 {
+			leaves[i].ref = storeio.PageRef{}
+			leaves[i].member = 0
+		}
+	}
+	for ref, n := range live {
+		if n < 0 {
+			delete(live, ref)
+		}
+	}
+}

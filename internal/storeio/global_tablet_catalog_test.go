@@ -2206,3 +2206,30 @@ func ExampleGlobalTabletCatalogRoutingSpace() {
 	// Output:
 	// 0.1847 bytes/document
 }
+
+func TestGlobalTabletCatalogGrowSingleRoot(t *testing.T) {
+	id, _ := GlobalTabletCatalogCatalogLeafLogicalID(5)
+	child := globalTabletCatalogTestRef(8192, id, 20, GlobalTabletCatalogNodeBytes, PagePrimaryCatalog)
+	root := globalTabletCatalogTestRef(256<<10, GlobalTabletCatalogRootLogicalID, 20, primaryCatalogRootExtent(1), PagePrimaryCatalog)
+	header := GlobalTabletCatalogNodeHeader{StoreID: globalTabletCatalogTestStoreID, Bounds: globalTabletCatalogTestBounds, Generation: 20, LogicalID: root.LogicalID, Level: GlobalTabletCatalogRoot, RootChildLevel: GlobalTabletCatalogLeaf, Kind: PagePrimaryCatalog, ChildKind: PagePrimaryCatalog, ChildLength: GlobalTabletCatalogNodeBytes}
+	image, err := EncodeGlobalTabletCatalogNode(make([]byte, root.Length), header, []GlobalTabletCatalogNodeEntry{{ID: 5, Ref: child}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := OpenGlobalTabletCatalogNode(image, root, header.Bounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ = GlobalTabletCatalogCatalogLeafLogicalID(6)
+	next := globalTabletCatalogTestRef(16384, id, 21, GlobalTabletCatalogNodeBytes, PagePrimaryCatalog)
+	root.Length = primaryCatalogRootExtent(2)
+	root.Generation++
+	image, err = view.InsertChild(make([]byte, root.Length), 21, header.Bounds, []byte("m"), 6, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grown, err := OpenGlobalTabletCatalogNode(image, root, header.Bounds)
+	if err != nil || grown.Route(nil).Ref != child || grown.Route([]byte("m")).Ref != next {
+		t.Fatal("root growth", err)
+	}
+}

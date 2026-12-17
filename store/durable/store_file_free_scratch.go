@@ -104,23 +104,8 @@ func planFileFreeScratch(
 	fencedCount, imageCount, rangesCount, orderCount int,
 ) (fileFreeScratchLayout, bool) {
 	var layout fileFreeScratchLayout
-	appendRegion := func(count int, size, alignment uintptr) (uintptr, uintptr, bool) {
-		if count < 0 || size == 0 || alignment == 0 {
-			return 0, 0, false
-		}
-		mask := alignment - 1
-		if layout.bytes > ^uintptr(0)-mask {
-			return 0, 0, false
-		}
-		at := (layout.bytes + mask) &^ mask
-		if uintptr(count) > (^uintptr(0)-at)/size {
-			return 0, 0, false
-		}
-		layout.bytes = at + uintptr(count)*size
-		return at, uintptr(count), true
-	}
 	var ok bool
-	layout.fencedAt, layout.fencedCount, ok = appendRegion(
+	layout.fencedAt, layout.fencedCount, ok = layout.appendRegion(
 		fencedCount,
 		unsafe.Sizeof(storeio.FreeExtent{}),
 		unsafe.Alignof(storeio.FreeExtent{}),
@@ -128,7 +113,7 @@ func planFileFreeScratch(
 	if !ok {
 		return fileFreeScratchLayout{}, false
 	}
-	layout.imageAt, layout.imageCount, ok = appendRegion(
+	layout.imageAt, layout.imageCount, ok = layout.appendRegion(
 		imageCount,
 		unsafe.Sizeof(storeio.FreeExtent{}),
 		unsafe.Alignof(storeio.FreeExtent{}),
@@ -136,7 +121,7 @@ func planFileFreeScratch(
 	if !ok {
 		return fileFreeScratchLayout{}, false
 	}
-	layout.rangesAt, layout.rangesCount, ok = appendRegion(
+	layout.rangesAt, layout.rangesCount, ok = layout.appendRegion(
 		rangesCount,
 		unsafe.Sizeof([2]int{}),
 		unsafe.Alignof([2]int{}),
@@ -144,7 +129,7 @@ func planFileFreeScratch(
 	if !ok {
 		return fileFreeScratchLayout{}, false
 	}
-	layout.orderAt, layout.orderCount, ok = appendRegion(
+	layout.orderAt, layout.orderCount, ok = layout.appendRegion(
 		orderCount,
 		unsafe.Sizeof(freeFoldSlot{}),
 		unsafe.Alignof(freeFoldSlot{}),
@@ -230,4 +215,20 @@ func (c *Table) ensureFreeScratchCapacityLocked(
 	c.freeFoldRanges = scratch.ranges[:0]
 	c.freeFoldOrder = scratch.order[:0]
 	return nil
+}
+
+func (layout *fileFreeScratchLayout) appendRegion(count int, size, alignment uintptr) (uintptr, uintptr, bool) {
+	if count < 0 || size == 0 || alignment == 0 {
+		return 0, 0, false
+	}
+	mask := alignment - 1
+	if layout.bytes > ^uintptr(0)-mask {
+		return 0, 0, false
+	}
+	at := (layout.bytes + mask) &^ mask
+	if uintptr(count) > (^uintptr(0)-at)/size {
+		return 0, 0, false
+	}
+	layout.bytes = at + uintptr(count)*size
+	return at, uintptr(count), true
 }

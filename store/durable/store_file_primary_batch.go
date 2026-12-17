@@ -2514,18 +2514,7 @@ func (c *Table) buildPrimaryBatchLeaf(
 	}
 	if !leaf.stableSlots &&
 		(len(final) <= storeio.CommonPrimaryLeafWideSlots || maintainSlots) {
-		if err := storeio.PlaceCommonPrimaryLeafRecords(
-			storeio.CommonPrimaryLeafWide, c.storeID, final,
-		); err != nil {
-			if errors.Is(err, storeio.ErrCommonPrimaryLeafNeedsWide) ||
-				errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-				c.primaryLeafSplitRequired.Add(1)
-				return c.primaryBatchProspectiveSplitKey(final), errors.Join(
-					ErrPrimaryLeafSplitRequired, err,
-				)
-			}
-			return nil, err
-		}
+		placeCompactSlots(final)
 	}
 	leaf.frameGen = baseGen + 1
 	var image []byte
@@ -2953,5 +2942,15 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		if filledEmpty && router.ClearEmpty(leaf.resident) {
 			c.removePrimaryEmptyLeaf()
 		}
+	}
+}
+
+// placeCompactSlots assigns lexical ranks when the whole leaf is being
+// rebased. A compact stripe searches keys directly and omits the slot
+// column for this identity mapping. Updates retaining live postings must
+// preserve their existing slots instead.
+func placeCompactSlots(rows []storeio.CommonPrimaryLeafRecord) {
+	for i := range rows {
+		rows[i].Slot = uint8(i)
 	}
 }

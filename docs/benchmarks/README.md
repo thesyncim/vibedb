@@ -113,6 +113,45 @@ It does not time a lookup by team. SQLite reports the change in page-cache
 usage during the load. Compare file sizes directly, and interpret the memory
 counters separately because they cover different parts of each process.
 
+### High-cardinality secondary index and process memory
+
+For the durable comparison, use a fresh directory per sample. On macOS,
+`/usr/bin/time -l` reports peak resident bytes for each process. On Linux,
+use GNU time with `-v` and convert maximum RSS from KiB.
+
+```sh
+tmp=$(mktemp -d)
+export GOMAXPROCS=6
+GOEXPERIMENT=simd go build -o "$tmp/vdb" ./scripts/bench/dense
+cc -O3 scripts/bench/sqlite-point.c -lsqlite3 -o "$tmp/sqlite"
+for order in 0 1; do
+  export DENSE_SHUFFLE=$order
+  for engine in vdb sqlite; do
+    path="$tmp/$engine-$order"
+    /usr/bin/time -l "$tmp/$engine" "$path-base.db" base
+    /usr/bin/time -l "$tmp/$engine" "$path-indexed.db" indexed
+    /usr/bin/time -l "$tmp/$engine" "$path-indexed.db" read
+  done
+done
+```
+
+Both programs load 16,384 rows in 64-row autocommit statements. Team keys
+are distinct four-digit hex strings in ID order or a fixed permutation.
+The permutation changes insertion order while preserving the set of keys.
+SQLite uses WAL, synchronous FULL and requests fullfsync on macOS.
+Load timing excludes schema setup, prepare and close. A separate process
+reopens the indexed database, warms each query for one traversal and checks
+every score in a second timed traversal. Go allocation counts cover only
+the timed traversals. Peak RSS includes runtime, buffers and key generation.
+
+Sum logical lengths after close for the database and VibeDB table files
+including recovery journals. Record any remaining SQLite WAL and shared
+memory files separately. Subtract the unindexed total from the indexed
+total for each order. This includes reusable space and layout changes.
+Report medians over at least three fresh runs.
+
+### Interpreting Go memory counters
+
 Run in isolation. `heap-B/row` and `scan-B/row` measure changes in live Go heap
 and scannable heap after GC between the empty schema and the loaded table.
 They exclude the empty session's fixed cost and memory outside the Go heap.
