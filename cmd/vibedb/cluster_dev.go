@@ -111,7 +111,16 @@ type devClusterManifest struct {
 	NodeManifests       []devPhysicalNode  `json:"node_manifests,omitempty"`
 }
 
+// Scoped to a single supervisor pass over newly created, offline stores.
+type devFreshProof struct {
+	catalog, sql, apply [32]byte
+	image               sqldriver.ReplicatedSchemaCatalogImage
+	store               sqldriver.ReplicatedShardStoreIdentity
+	state               sqldriver.ReplicatedApplyIdentity
+}
+
 type devClusterMember struct {
+	fresh         *devFreshProof
 	Member        uint64 `json:"member"`
 	Node          string `json:"node"`
 	Store         string `json:"store"`
@@ -1343,7 +1352,21 @@ func inspectDevPreparedBundleRoute(
 		if readErr != nil {
 			return devPreparedRoute{}, errors.Join(errDevCluster, readErr)
 		}
-		image, imageErr := sqldriver.ValidateReplicatedSchemaCatalogImage(imageRaw)
+		var image sqldriver.ReplicatedSchemaCatalogImage
+		var imageErr error
+		if proof := member.fresh; proof != nil {
+			digest := sha256.Sum256(imageRaw)
+			if proof.catalog != digest {
+				proof.image, proof.store, proof.state, imageErr = sqldriver.InspectFreshBootstrap(filepath.Join(devMemberRoot(member), "member.vdb.tables"), imageRaw)
+				if imageErr == nil {
+					proof.catalog = digest
+					proof.sql, proof.apply = [32]byte{}, [32]byte{}
+				}
+			}
+			image = proof.image
+		} else {
+			image, imageErr = sqldriver.ValidateReplicatedSchemaCatalogImage(imageRaw)
+		}
 		if imageErr != nil {
 			return devPreparedRoute{}, errors.Join(errDevCluster, imageErr)
 		}
@@ -1505,17 +1528,28 @@ func readDevReplicatedBundleProfile(
 	if err != nil {
 		return fail(errors.Join(errDevCluster, err))
 	}
-	var identity sqldriver.ReplicatedShardStoreIdentity
-	if err := identity.UnmarshalJSON(identityRaw); err != nil {
-		return fail(errors.Join(errDevCluster, err))
-	}
 	applyRaw, err := readDevFile(filepath.Join(root, "apply-identity.vibejson"), 1<<20)
 	if err != nil {
 		return fail(errors.Join(errDevCluster, err))
 	}
+	var identity sqldriver.ReplicatedShardStoreIdentity
 	var apply sqldriver.ReplicatedApplyIdentity
-	if err := apply.UnmarshalJSON(applyRaw); err != nil {
-		return fail(errors.Join(errDevCluster, err))
+	proof := member.fresh
+	if proof != nil && proof.sql == sha256.Sum256(identityRaw) && proof.apply == sha256.Sum256(applyRaw) {
+		identity, apply = proof.store, proof.state
+	} else {
+		if err := identity.UnmarshalJSON(identityRaw); err != nil {
+			return fail(errors.Join(errDevCluster, err))
+		}
+		if err := apply.UnmarshalJSON(applyRaw); err != nil {
+			return fail(errors.Join(errDevCluster, err))
+		}
+		if proof != nil {
+			if !identity.Equal(proof.store) || !apply.Equal(proof.state) {
+				return fail(errDevCluster)
+			}
+			proof.sql, proof.apply = sha256.Sum256(identityRaw), sha256.Sum256(applyRaw)
+		}
 	}
 	storeID, err := decodeDev16(member.Store)
 	if err != nil {
@@ -1570,15 +1604,19 @@ func readDevReplicatedBundleProfile(
 		identity.UserLimits.MaxDocumentBytes > replication.MaxMutationValueBytes {
 		return fail(errDevCluster)
 	}
-	database, err := sqldriver.OpenReplicatedShardStoreWithApply(
-		filepath.Join(root, "member.vdb"), identity, apply, opening...,
-	)
-	if err != nil {
-		return fail(errors.Join(errDevCluster, err))
-	}
-	manifestDigest, manifestErr := database.ReplicatedRelationManifestForBinding(identity, apply.Placement, identity.Binding)
-	if err := errors.Join(manifestErr, database.Close()); err != nil {
-		return fail(errors.Join(errDevCluster, err))
+	manifestDigest := image.RelationManifestDigest
+	if proof == nil {
+		var manifestErr error
+		database, err := sqldriver.OpenReplicatedShardStoreWithApply(
+			filepath.Join(root, "member.vdb"), identity, apply, opening...,
+		)
+		if err != nil {
+			return fail(errors.Join(errDevCluster, err))
+		}
+		manifestDigest, manifestErr = database.ReplicatedRelationManifestForBinding(identity, apply.Placement, identity.Binding)
+		if err := errors.Join(manifestErr, database.Close()); err != nil {
+			return fail(errors.Join(errDevCluster, err))
+		}
 	}
 	logicalDigest, err := devLogicalSchemaForPreparedImage(identity, manifestDigest, image)
 	if err != nil {

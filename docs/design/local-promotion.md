@@ -2,7 +2,8 @@
 
 [Documentation](../README.md) / [Design](README.md) / Local images
 
-Close the local database before starting. Use the same VibeDB revision for
+Close the local database for capture or promotion. Mirrors and restores
+read only published snapshots. Use the same VibeDB revision for
 all commands. The examples assume the two [cluster binaries](../operations/local-cluster.md)
 are on your PATH. Keep the staging and backup directories private.
 
@@ -11,6 +12,7 @@ are on your PATH. Keep the staging and backup directories private.
 | Goal | Operation | What happens to the source |
 | --- | --- | --- |
 | Save or refresh a backup | Run `snapshot --db` | Reopens locally after the command |
+| Mirror a backup across hosts | Run `snapshot --from` | Reads published versions over HTTPS |
 | Restore a backup or create independent clones | Run `snapshot --restore` for each new directory | The backup stays immutable |
 | Transfer ownership to a new managed cluster | Run `cluster promote` | Permanently fenced at cutover |
 
@@ -34,14 +36,62 @@ completed snapshot. Use a new destination each time.
 Each sync reads the full source and verifies its indexes. SHA-256 identifies
 each file. Unchanged files are reused across versions. A changed table
 produces a new file, even for one changed row. The repository retains old
-versions. Copy the whole repository to independent storage for disaster
-recovery. There is no live change feed or automatic retention policy.
+versions. Mirrors follow the latest published version and can skip intermediate
+versions. There is no automatic retention policy.
 
 The writer lock covers recovery, checkpoint and copy. A copy-on-write clone
 is preferred when supported. Other filesystems use a reusable 256 KiB buffer.
 The tool verifies the copy and syncs files before publishing the manifest
 and latest version. Restore creates new journals in a private directory,
 opens the restored database and publishes the directory by rename.
+
+## Mirror across hosts
+
+Use a private repository and a trusted publisher. Supply the same high-entropy
+`VIBEDB_SNAPSHOT_TOKEN` through the service environment on each host. Anyone
+with this token can read the entire backup history. Use a TLS certificate
+valid for the publisher hostname and trusted by the receiver. Keep the key
+outside the repository.
+
+On the source host, run the publisher alongside the capture process.
+
+```sh
+vibedb snapshot --root /backups/app --listen :8443 --cert server.pem --key server.key
+```
+
+In another process, run the following for periodic capture. A busy database
+causes a retry. Each successful capture holds the exclusive catalog lock
+through verification and publication. A database kept open for writes
+will need a maintenance window. This command does not stream the WAL.
+
+```sh
+vibedb snapshot --db /data/app.vdb --root /backups/app --every 5m
+```
+
+On the receiving host, run the following to mirror the latest snapshot.
+Omit `--every` for one pull. Restore from the mirror with the same command
+used for a local backup.
+
+```sh
+vibedb snapshot --root /mirror/app --from https://backup.example.org:8443 --every 10s
+vibedb snapshot --root /mirror/app --restore ./clone
+```
+
+The first pull copies whole files. An unchanged poll reads only `CURRENT`.
+For a changed file, the publisher scans both versions and sends differing
+64 KiB blocks in one ordered response. If the publisher lacks the base,
+it sends the whole file. The receiver patches a private copy, verifies
+SHA-256 and syncs before replacing `CURRENT`. A failed transfer leaves the
+previous version readable. Retries reuse complete files and restart the
+interrupted file. The interval starts after each attempt.
+
+Run the identical repeating command twice to provision a standby. Both
+processes must see the **same destination directory and reliable exclusive
+file lock**. The first owner pins the source path or URL in the repository.
+The standby polls for ownership every 250 ms and reads the last published
+version after the owner exits. A network partition alone never transfers
+ownership. Separate destination disks hold independent mirrors. Provision
+publisher availability separately.
 
 ## Promote a database
 
@@ -94,6 +144,15 @@ Only one supervisor can own the root.
   and activation, neither side serves until the job resumes. A repeated
   command after activation leaves the cluster alone.
 
+For automatic recovery, start a second supervisor on the same host with
+access to the source, root and shard binary. It waits for the durable job
+and exclusive lock, then resumes from the recorded phase. It exits when
+the job is already active. A cancelled job stays cancelled.
+
+```sh
+vibedb cluster promote --root /data/rf3 --standby
+```
+
 The job prepares three local processes offline. It cannot enroll an existing
-remote cluster or automatically fail over the promotion coordinator. Keep
-the original files and backup until the new cluster is verified.
+remote cluster or recover from loss of the host disk. Keep the original
+files and backup until the new cluster is verified.

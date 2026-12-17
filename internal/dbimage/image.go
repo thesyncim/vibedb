@@ -45,15 +45,6 @@ func (f File) Install(dst string, buf []byte) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	info, err := os.Lstat(f.Path)
-	if err != nil || !info.Mode().IsRegular() {
-		return errors.Join(errors.New("invalid image source"), err)
-	}
-	in, err := os.Open(f.Path)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
 	dir := filepath.Dir(dst)
 	tmp, err := os.MkdirTemp(dir, ".image-")
 	if err != nil {
@@ -61,19 +52,9 @@ func (f File) Install(dst string, buf []byte) error {
 	}
 	defer os.RemoveAll(tmp)
 	path := filepath.Join(tmp, "data")
-	copied := clone(in, path)
-	flags := os.O_RDWR
-	if !copied {
-		flags |= os.O_CREATE | os.O_TRUNC
-	}
-	out, err := os.OpenFile(path, flags, 0600)
+	out, err := StageCopy(f.Path, path, buf)
 	if err != nil {
 		return err
-	}
-	if copied {
-		err = out.Chmod(0600)
-	} else {
-		_, err = io.CopyBuffer(struct{ io.Writer }{out}, struct{ io.Reader }{in}, buf)
 	}
 	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
 		return err
@@ -83,4 +64,37 @@ func (f File) Install(dst string, buf []byte) error {
 		return errors.Join(err, errors.New("image checksum mismatch"))
 	}
 	return os.Rename(out.Name(), dst)
+}
+
+// StageCopy opens a private mutable copy for patching. The caller must
+// supply an absent path in an exclusively owned staging directory, verify
+// the final digest, sync and close before publishing, and clean up on error.
+func StageCopy(src, path string, buf []byte) (*os.File, error) {
+	info, err := os.Lstat(src)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(errors.New("invalid image source"), err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	copied := clone(in, path)
+	flags := os.O_RDWR
+	if !copied {
+		flags |= os.O_CREATE | os.O_TRUNC
+	}
+	out, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if copied {
+		err = out.Chmod(0600)
+	} else {
+		_, err = io.CopyBuffer(struct{ io.Writer }{out}, struct{ io.Reader }{in}, buf)
+	}
+	if err != nil {
+		return nil, errors.Join(err, out.Close())
+	}
+	return out, nil
 }

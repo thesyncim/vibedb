@@ -470,6 +470,12 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 	if manifest.PhysicalNodes == 0 || len(manifest.NodeManifests) != int(manifest.PhysicalNodes) {
 		return errDevCluster
 	}
+	if options.promotion {
+		// Fresh proofs must never escape into subsequent recovery passes.
+		for _, group := range []*[]devClusterMember{&manifest.Members, &manifest.LedgerMembers, &manifest.DataMembers} {
+			*group = append([]devClusterMember(nil), (*group)...)
+		}
+	}
 	for _, node := range manifest.NodeManifests {
 		if _, err := os.Stat(node.ServeManifest); err == nil {
 			if err := validateDevReadAuthorityFile(node.ServeManifest, manifest.ReadAuthority); err != nil {
@@ -500,6 +506,15 @@ func completeDevPhysicalCluster(options devClusterOptions, manifest devClusterMa
 		}
 		if err := prepareDevPhysicalNode(options.shardBinary, input); err != nil {
 			return err
+		}
+		if options.promotion {
+			for _, members := range [][]devClusterMember{manifest.Members, manifest.LedgerMembers, manifest.DataMembers} {
+				for i := range members {
+					if filepath.Dir(devMemberRoot(members[i])) == root {
+						members[i].fresh = &devFreshProof{}
+					}
+				}
+			}
 		}
 	}
 	for index := range manifest.NodeManifests {

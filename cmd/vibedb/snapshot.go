@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -21,20 +26,61 @@ func runSnapshot(args []string) int {
 	root := fs.String("root", "", "snapshot repository")
 	restore := fs.String("restore", "", "new output directory")
 	version := fs.String("version", "", "snapshot ID (defaults to latest)")
-	if fs.Parse(args) != nil || fs.NArg() != 0 || *root == "" || (*src == "") == (*restore == "") || *src != "" && *version != "" {
+	from := fs.String("from", "", "trusted HTTPS snapshot publisher")
+	every := fs.Duration("every", 0, "repeat capture or pull and take over after coordinator exit")
+	listen := fs.String("listen", "", "serve published snapshots over HTTPS")
+	cert := fs.String("cert", "", "TLS certificate")
+	key := fs.String("key", "", "TLS private key")
+	if fs.Parse(args) != nil || fs.NArg() != 0 || *root == "" || *every < 0 {
 		return 2
 	}
-	var err error
-	if *src != "" {
-		var id string
-		id, err = saveSnapshot(*src, *root)
-		if err == nil {
-			fmt.Println(id)
+	modes := 0
+	for _, v := range []string{*src, *restore, *from, *listen} {
+		if v != "" {
+			modes++
 		}
-	} else {
-		err = restoreSnapshot(*root, *version, *restore)
+	}
+	if modes != 1 || *version != "" && *restore == "" || *every > 0 && (*restore != "" || *listen != "") || *listen == "" && (*cert != "" || *key != "") {
+		return 2
+	}
+	token := os.Getenv("VIBEDB_SNAPSHOT_TOKEN")
+	abs, err := filepath.Abs(*root)
+	if err != nil {
+		return 2
+	}
+	switch {
+	case *restore != "":
+		err = restoreSnapshot(abs, *version, *restore)
 		if err == nil {
 			fmt.Println(filepath.Join(*restore, "data.vdb"))
+		}
+	case *listen != "":
+		if token == "" || *cert == "" || *key == "" {
+			fmt.Fprintln(os.Stderr, "require --cert, --key and VIBEDB_SNAPSHOT_TOKEN")
+			return 2
+		}
+		server := http.Server{Addr: *listen, Handler: snapshotHandler(abs, token), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+		err = server.ListenAndServeTLS(*cert, *key)
+	default:
+		if *from != "" {
+			u, e := url.Parse(*from)
+			if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || token == "" {
+				fmt.Fprintln(os.Stderr, "require HTTPS origin and VIBEDB_SNAPSHOT_TOKEN")
+				return 2
+			}
+			*from = strings.TrimRight(*from, "/")
+		} else {
+			*src, err = filepath.Abs(*src)
+			if err != nil {
+				return 2
+			}
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		peer := snapshotPeer{url: *from, token: token, client: &http.Client{Timeout: time.Hour, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+		err = watchSnapshots(ctx, abs, *src, peer, *every, func(id string) { fmt.Println(id) })
+		if errors.Is(err, context.Canceled) {
+			return 0
 		}
 	}
 	if err != nil {
@@ -49,32 +95,83 @@ type snapshotManifest struct {
 	Files   map[string][32]byte
 }
 
-func saveSnapshot(src, root string) (string, error) {
-	root, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
+func watchSnapshots(ctx context.Context, root, src string, peer snapshotPeer, every time.Duration, published func(string)) error {
+	return superviseRoot(ctx, root, every > 0, func() error {
+		if err := initSnapshotRoot(root); err != nil {
+			return err
+		}
+		if err := bindSnapshotSource(root, src, peer.url, every); err != nil {
+			return err
+		}
+		var last string
+		for {
+			var id string
+			var err error
+			if src != "" {
+				id, err = captureSnapshot(src, root)
+			} else {
+				id, err = peer.pull(ctx, root)
+			}
+			if err == nil && id != last {
+				published(id)
+				last = id
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if every == 0 {
+				return err
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "snapshot retry", err)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(every):
+			}
+		}
+	})
+}
+
+// Pin a continuous repository to one source across supervisor changes.
+// Secrets are provided separately by each supervisor.
+func bindSnapshotSource(root, src, origin string, every time.Duration) error {
+	path := filepath.Join(root, ".source")
+	digest := sha256.Sum256([]byte(src + "\x00" + origin))
+	raw, err := readDevFile(path, 32)
+	if errors.Is(err, os.ErrNotExist) {
+		if every == 0 {
+			return nil
+		}
+		return replaceDevFile(path, digest[:])
 	}
-	src, err = filepath.EvalSymlinks(src)
-	if err != nil {
-		return "", err
+	if err != nil || string(raw) != string(digest[:]) {
+		return errors.Join(err, errors.New("snapshot source mismatch"))
 	}
-	unlock, err := lockClusterRoot(root)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
+	return nil
+}
+
+func initSnapshotRoot(root string) error {
 	marker := filepath.Join(root, ".vibedb-snapshots")
 	const format = "vibedb-snapshots-1"
 	if raw, e := readDevFile(marker, 64); errors.Is(e, os.ErrNotExist) {
 		entries, e := os.ReadDir(root)
 		if e != nil || len(entries) != 1 || entries[0].Name() != devClusterLockName {
-			return "", errors.Join(e, errors.New("use a dedicated empty snapshot directory"))
+			return errors.Join(e, errors.New("use a dedicated empty snapshot directory"))
 		}
 		if e = replaceDevFile(marker, []byte(format)); e != nil {
-			return "", e
+			return e
 		}
 	} else if e != nil || string(raw) != format {
-		return "", errors.Join(e, errors.New("invalid snapshot repository"))
+		return errors.Join(e, errors.New("invalid snapshot repository"))
+	}
+	return nil
+}
+func captureSnapshot(src, root string) (string, error) {
+	src, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return "", err
 	}
 	var id string
 	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable) error {
@@ -115,18 +212,42 @@ func saveSnapshot(src, root string) (string, error) {
 			return errors.New("snapshot manifest too large")
 		}
 		id = fmt.Sprintf("%x", sha256.Sum256(data))
-		if e = syncDevDir(root); e != nil {
-			return e
-		}
-		if e = replaceDevFile(filepath.Join(root, id+".manifest"), data); e != nil {
-			return e
-		}
-		if e = replaceDevFile(filepath.Join(root, "CURRENT"), []byte(id)); e != nil {
-			return e
-		}
-		return syncDevDir(filepath.Dir(root))
+		return publishSnapshot(root, id, data)
 	})
 	return id, err
+}
+
+func publishSnapshot(root, id string, data []byte) error {
+	if e := syncDevDir(root); e != nil {
+		return e
+	}
+	if e := replaceDevFile(filepath.Join(root, id+".manifest"), data); e != nil {
+		return e
+	}
+	if e := replaceDevFile(filepath.Join(root, "CURRENT"), []byte(id)); e != nil {
+		return e
+	}
+	return syncDevDir(filepath.Dir(root))
+}
+
+func validSnapshotID(id string) bool {
+	return len(id) == 64 && strings.Trim(id, "0123456789abcdef") == ""
+}
+
+func parseSnapshot(id string, data []byte) (snapshotManifest, error) {
+	var m snapshotManifest
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != id {
+		return m, errors.New("snapshot manifest checksum mismatch")
+	}
+	if json.Unmarshal(data, &m) != nil || m.Version != 1 || m.Files["data.vdb"] == ([32]byte{}) {
+		return m, errors.New("invalid snapshot manifest")
+	}
+	for name := range m.Files {
+		if name != "data.vdb" && name != "data.vdb.jobs" && (filepath.Base(name) != name || !strings.HasSuffix(name, ".vjc")) {
+			return m, errors.New("invalid snapshot table")
+		}
+	}
+	return m, nil
 }
 
 func restoreSnapshot(root, id, dst string) error {
@@ -140,16 +261,16 @@ func restoreSnapshot(root, id, dst string) error {
 		}
 		id = string(b)
 	}
-	if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
+	if !validSnapshotID(id) {
 		return errors.New("invalid snapshot ID")
 	}
 	data, err := readDevFile(filepath.Join(root, id+".manifest"), 4<<20)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != id {
-		return errors.Join(err, errors.New("snapshot manifest checksum mismatch"))
+	if err != nil {
+		return err
 	}
-	var m snapshotManifest
-	if json.Unmarshal(data, &m) != nil || m.Version != 1 || m.Files["data.vdb"] == ([32]byte{}) {
-		return errors.New("invalid snapshot manifest")
+	m, err := parseSnapshot(id, data)
+	if err != nil {
+		return err
 	}
 	parent := filepath.Dir(dst)
 	stage, err := os.MkdirTemp(parent, ".restore-")
@@ -167,9 +288,6 @@ func restoreSnapshot(root, id, dst string) error {
 		table := name != "data.vdb" && name != "data.vdb.jobs"
 		path := filepath.Join(stage, name)
 		if table {
-			if filepath.Base(name) != name || !strings.HasSuffix(name, ".vjc") {
-				return errors.New("invalid snapshot table")
-			}
 			path = filepath.Join(dir, name)
 		}
 		f := dbimage.File{Path: filepath.Join(root, fmt.Sprintf("%x.blob", hash)), Digest: hash}

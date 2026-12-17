@@ -289,7 +289,7 @@ jobs:
           done
           command -v psql
           VIBEDB_PHYSICAL_TEST_SHARD_BINARY="${shard_binary}" \
-            go test -count=1 -timeout=5m -run '^(TestPromotion|TestSnapshotVersions)$' ./cmd/vibedb
+            go test -count=1 -timeout=5m -run '^(TestPromotion|TestSnapshot.*)$' ./cmd/vibedb
       - name: Protocol and reconciliation checks
         run: |
           set -euo pipefail
