@@ -2855,6 +2855,7 @@ func (c *conn) execUpdateTemp(
 		newDoc []byte
 	}
 	var candidates []updateCandidate
+	var joined joinedReturning
 	var tape []vibejson.IndexEntry
 
 	if jf := s.mutation.JoinFilter(); jf != nil {
@@ -2928,6 +2929,7 @@ func (c *conn) execUpdateTemp(
 					return nil, pErr
 				}
 			}
+			joined.capture(&cur, tree)
 			candidates = append(candidates, updateCandidate{oldKey: key, newDoc: newDoc})
 		}
 	} else {
@@ -3024,8 +3026,8 @@ func (c *conn) execUpdateTemp(
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
 		}
 		c.pointDocs.Reset()
-		for _, doc := range returningDocs {
-			if _, err := c.pointDocs.Append(doc); err != nil {
+		for i, doc := range returningDocs {
+			if _, err := c.pointDocs.Append(joined.document(i, doc)); err != nil {
 				return nil, err
 			}
 		}
@@ -3394,6 +3396,7 @@ func (c *conn) execPermUpdateWithTempDep(
 		return nil, err
 	}
 	var rowsToUpdate []matchedRow
+	var joined joinedReturning
 	seen := make(map[string]struct{})
 	for cur.Next() {
 		oldDoc := cur.Cell(0).Payload()
@@ -3429,6 +3432,7 @@ func (c *conn) execPermUpdateWithTempDep(
 		if patchErr != nil {
 			return nil, patchErr
 		}
+		joined.capture(&cur, tree)
 		rowsToUpdate = append(rowsToUpdate, matchedRow{pkVal: pkScalar, newDoc: append([]byte(nil), newDoc...)})
 	}
 	if len(rowsToUpdate) == 0 {
@@ -3449,7 +3453,7 @@ func (c *conn) execPermUpdateWithTempDep(
 	}
 	defer updStmt.Close()
 	c.pointDocs.Reset()
-	for _, r := range rowsToUpdate {
+	for i, r := range rowsToUpdate {
 		uArgs := []any{r.newDoc, r.pkVal}
 		if c.tx != nil {
 			_, err = c.tx.execPreparedMutationContext(ctx, updStmt, uArgs)
@@ -3460,7 +3464,7 @@ func (c *conn) execPermUpdateWithTempDep(
 			return nil, err
 		}
 		if returning != nil {
-			if _, err := c.pointDocs.Append(r.newDoc); err != nil {
+			if _, err := c.pointDocs.Append(joined.document(i, r.newDoc)); err != nil {
 				return nil, err
 			}
 		}

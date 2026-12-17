@@ -61,6 +61,9 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "EXTENSION"):
 		dst.Kind, dst.CreateExtension = KindCreateExtension, &p.createExt
 		return p.parseCreateExtension()
+	case tokenTextEqual(p.tok, "PROCEDURE"):
+		dst.Kind, dst.CreateFunction = KindCreateProcedure, &p.createFunc
+		return p.parseCreateFunction(false)
 	case tokenTextEqual(p.tok, "FUNCTION"):
 		dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
 		return p.parseCreateFunction(false)
@@ -86,6 +89,10 @@ func (p *Parser) parseCreate(dst *Statement) error {
 			dst.Kind, dst.CreateView = KindCreateView, &p.view
 			return p.parseCreateView(-1, true)
 		}
+		if tokenTextEqual(p.tok, "PROCEDURE") {
+			dst.Kind, dst.CreateFunction = KindCreateProcedure, &p.createFunc
+			return p.parseCreateFunction(true)
+		}
 		if tokenTextEqual(p.tok, "FUNCTION") {
 			dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
 			return p.parseCreateFunction(true)
@@ -93,6 +100,12 @@ func (p *Parser) parseCreate(dst *Statement) error {
 		return p.featureNotSupportedHere(
 			"CREATE OR REPLACE is only supported for VIEW and FUNCTION",
 		)
+	case tokenTextEqual(p.tok, "CONSTRAINT"), tokenTextEqual(p.tok, "EVENT"):
+		p.advance()
+		if !tokenTextEqual(p.tok, "TRIGGER") {
+			return p.errHere("expected TRIGGER")
+		}
+		return p.featureNotSupportedHere("triggers are not supported")
 	case p.tok.kind == tokIdent && isUnsupportedCreateObject(p.tok.text):
 		return p.featureNotSupportedHere(
 			"CREATE " + asciiUpper(p.tok.text) + " is not supported",
@@ -520,7 +533,7 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 			p.advance()
 		}
 		if !tokenTextEqual(p.tok, "TRIGGER") {
-			return op, p.featureNotSupportedHere("ALTER TABLE ENABLE/DISABLE supports TRIGGER")
+			return op, p.featureNotSupportedHere("ALTER TABLE ENABLE/DISABLE is not supported")
 		}
 		p.advance() // TRIGGER
 		if p.atKeyword(kwAll) || tokenTextEqual(p.tok, "USER") {
@@ -530,8 +543,9 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 				return op, err
 			}
 		}
-		op.Action = AlterTriggerNoOp
-		return op, nil
+		// An accepted directive would claim enforcement that no mutation
+		// path implements. Reject the entire ALTER before catalog execution.
+		return op, p.featureNotSupportedHere("ALTER TABLE ENABLE/DISABLE TRIGGER is not supported")
 
 	default:
 		return op, p.featureNotSupportedHere("ALTER TABLE supports ADD, DROP, ALTER COLUMN, RENAME, and OWNER TO")

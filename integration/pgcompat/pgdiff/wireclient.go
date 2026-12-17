@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -259,8 +260,14 @@ func Dial(ctx context.Context, dsn string) (*Client, error) {
 		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	addr := net.JoinHostPort(cfg.Host, cfg.Port)
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	network, addr := "tcp", net.JoinHostPort(cfg.Host, cfg.Port)
+	if filepath.IsAbs(cfg.Host) {
+		if _, err := strconv.ParseUint(cfg.Port, 10, 16); err != nil {
+			return nil, fmt.Errorf("invalid unix socket port %q", cfg.Port)
+		}
+		network, addr = "unix", filepath.Join(cfg.Host, ".s.PGSQL."+cfg.Port)
+	}
+	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", addr, err)
 	}

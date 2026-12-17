@@ -100,6 +100,11 @@ const (
 	// KindDropPropertyGraph is DROP PROPERTY GRAPH, carried in
 	// [Statement.DropPropertyGraph].
 	KindDropPropertyGraph
+	KindCreateProcedure
+	KindDropProcedure
+	KindCall
+	// KindDo runs an anonymous PL/pgSQL block.
+	KindDo
 )
 
 // String answers the statement's leading keyword.
@@ -163,6 +168,14 @@ func (k Kind) String() string {
 		return "CREATE EXTENSION"
 	case KindDropExtension:
 		return "DROP EXTENSION"
+	case KindCreateProcedure:
+		return "CREATE PROCEDURE"
+	case KindDropProcedure:
+		return "DROP PROCEDURE"
+	case KindCall:
+		return "CALL"
+	case KindDo:
+		return "DO"
 	case KindCreateFunction:
 		return "CREATE FUNCTION"
 	case KindDropFunction:
@@ -235,8 +248,10 @@ type Statement struct {
 	ResetRole               *ResetRoleStmt
 	CreateExtension         *CreateExtensionStmt
 	DropExtension           *DropExtensionStmt
+	Call                    *CallStmt
 	CreateFunction          *CreateFunctionStmt
 	DropFunction            *DropFunctionStmt
+	Do                      *DoStmt
 	SetConfig               *SetConfigStmt
 	Comment                 *CommentStmt
 	AlterOwner              *AlterOwnerStmt
@@ -307,6 +322,8 @@ func (s *Statement) Params() int {
 		return s.Delete.Params
 	case KindMerge:
 		return s.Merge.Params
+	case KindCall:
+		return s.Call.Params
 	case KindCreateTable, KindCreateIndex, KindAlterTable, KindDropTable, KindTruncate, KindDropIndex,
 		KindCreateView, KindDropView, KindRefreshMaterializedView, KindAnalyze,
 		KindCreateSequence, KindAlterSequence, KindDropSequence,
@@ -315,7 +332,7 @@ func (s *Statement) Params() int {
 		KindSetRole, KindResetRole,
 		KindCreateExtension, KindDropExtension,
 		KindCreateFunction, KindDropFunction, KindSetConfig,
-		KindComment, KindAlterOwner,
+		KindComment, KindAlterOwner, KindDo,
 		KindCreatePropertyGraph, KindDropPropertyGraph:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
@@ -501,6 +518,9 @@ type UpdateStmt struct {
 	// Returning projects the replacement documents after UPDATE, in selected
 	// key order. It is nil when the statement reports only RowsAffected.
 	Returning *SelectStmt
+	// ReturningSources lists the distinct FROM paths carried by the winning
+	// join row. When present, Returning reads [postimage, source1, ...].
+	ReturningSources []PathExpr
 	// Params is the number of '?' placeholders.
 	Params int
 	// Pos is the byte offset of the table name.

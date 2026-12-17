@@ -339,6 +339,21 @@ func TestImportPGWireTCP(t *testing.T) {
 		t.Fatalf("pgwire stats = %+v, want CopyTables=1 RowsImported=2", stats)
 	}
 
+	for _, tc := range []struct {
+		sql         string
+		skip        bool
+		wantSkipped int64
+	}{
+		{"ALTER TABLE ONLY public.items ENABLE TRIGGER ALL;", false, 0},
+		{"ALTER TABLE ONLY public.items DISABLE TRIGGER ALL;", true, 1},
+		{"BEGIN; ALTER TABLE public.items ENABLE TRIGGER audit; COMMIT;", true, 0},
+	} {
+		got, e := pgdump.ImportPGWire(ctx, dsn, strings.NewReader(tc.sql), pgdump.WithSkipUnsupported(tc.skip))
+		var pgErr *pgdump.PGError
+		if got.SkippedStatements != tc.wantSkipped || (tc.wantSkipped == 0 && (!errors.As(e, &pgErr) || pgErr.Code != "0A000")) || tc.wantSkipped != 0 && e != nil {
+			t.Fatalf("%s: %+v %v", tc.sql, got, e)
+		}
+	}
 	// Close server + database and reopen via database/sql to prove full durability
 	// of pgwire-imported tables, sequences, indexes, and functions.
 	_ = ln.Close()
@@ -368,5 +383,28 @@ func TestImportPGWireTCP(t *testing.T) {
 	}
 	if id != 3 {
 		t.Fatalf("post-pgwire-import id = %d, want 3", id)
+	}
+}
+
+func TestImportTriggerDirectives(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		for _, skip := range []bool{false, true} {
+			db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "triggers.vdb"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			const dump = "CREATE TABLE events (id INTEGER PRIMARY KEY); ALTER TABLE ONLY public.events DISABLE TRIGGER ALL; ALTER TABLE public.events ENABLE ALWAYS TRIGGER audit;"
+			n := 0
+			stats, err := pgdump.Import(t.Context(), db, strings.NewReader(dump), pgdump.WithBulk(bulk), pgdump.WithSkipUnsupported(skip), pgdump.WithOnSkipped(func(sql string, e error) {
+				if !strings.Contains(sql, "TRIGGER") || e == nil {
+					t.Fatalf("skip: %s %v", sql, e)
+				}
+				n++
+			}))
+			if skip && (err != nil || n != 2 || stats.SkippedStatements != 2) || !skip && (err == nil || n != 0 || stats.SkippedStatements != 0) {
+				t.Fatalf("bulk=%v skip=%v stats=%+v err=%v", bulk, skip, stats, err)
+			}
+		}
 	}
 }

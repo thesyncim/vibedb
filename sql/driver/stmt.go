@@ -284,6 +284,9 @@ func (s *stmt) Close() error {
 	}
 	s.seqDDL = nil
 	s.extDDL = nil
+	if s.funcDDL != nil && s.funcDDL.call != nil {
+		s.funcDDL.call.close()
+	}
 	s.funcDDL = nil
 	s.hnswDDL = nil
 	s.hnswPlan = nil
@@ -1807,6 +1810,16 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	}
 	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
 		return s.conn.execRBACStatement(ctx, s.tree)
+	}
+	if s.funcDDL != nil {
+		switch s.tree.Kind {
+		case sqlast.KindCreateProcedure, sqlast.KindDropProcedure:
+			return s.conn.changeProcedure(s.tree)
+		case sqlast.KindCall:
+			return s.execCall(ctx, args)
+		case sqlast.KindDo:
+			return s.funcDDL.doBlock.exec(ctx, s.conn)
+		}
 	}
 	if s.tempOp || s.hasTempDep {
 		return s.execTemp(ctx, args)

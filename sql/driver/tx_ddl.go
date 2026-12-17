@@ -1788,9 +1788,6 @@ func (t *tx) stageAlterTable(
 		}
 		return result{}, nil
 
-	case sqlast.AlterTriggerNoOp:
-		return result{}, nil
-
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)
 	}

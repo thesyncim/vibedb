@@ -74,12 +74,16 @@ func KindOf(src string) Kind {
 	switch tok := lx.next(); {
 	case tok.kind != tokIdent:
 		return KindSelect
+	case tokenTextEqual(tok, "CALL"):
+		return KindCall
 	case tok.kw == kwInsert:
 		return KindInsert
 	case tok.kw == kwUpdate:
 		return KindUpdate
 	case tok.kw == kwDelete:
 		return KindDelete
+	case tok.kw == kwDo:
+		return KindDo
 	case tokenTextEqual(tok, "MERGE"):
 		return KindMerge
 	case tok.kw == kwCreate:
@@ -95,6 +99,8 @@ func KindOf(src string) Kind {
 			}
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindCreateFunction
+			} else if tokenTextEqual(next, "PROCEDURE") {
+				return KindCreateProcedure
 			}
 			if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "GLOBAL") {
 				next = lx.next()
@@ -109,6 +115,8 @@ func KindOf(src string) Kind {
 				if rep := lx.next(); tokenTextEqual(rep, "REPLACE") {
 					if obj := lx.next(); tokenTextEqual(obj, "FUNCTION") {
 						return KindCreateFunction
+					} else if tokenTextEqual(obj, "PROCEDURE") {
+						return KindCreateProcedure
 					}
 				}
 			}
@@ -143,6 +151,8 @@ func KindOf(src string) Kind {
 			}
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindDropFunction
+			} else if tokenTextEqual(next, "PROCEDURE") {
+				return KindDropProcedure
 			}
 			if tokenTextEqual(next, "PROPERTY") {
 				return KindDropPropertyGraph
@@ -214,6 +224,8 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		p.out = &p.sel
 		*p.out = SelectStmt{}
 		return p.parseStatement()
+	case tokenTextEqual(p.tok, "CALL"):
+		return p.parseCall(dst)
 	case p.atKeyword(kwInsert):
 		dst.Kind, dst.Insert = KindInsert, &p.ins
 		return p.parseInsert()
@@ -243,6 +255,9 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		p.initCommand()
 		dst.Kind, dst.Savepoint = KindSavepoint, &p.savepoint
 		return p.parseSavepoint()
+	case p.atKeyword(kwDo):
+		p.initCommand()
+		return p.parseDo(dst)
 	case p.atKeyword(kwRelease):
 		p.initCommand()
 		dst.Kind, dst.ReleaseSavepoint = KindReleaseSavepoint, &p.releaseSavepoint
@@ -1457,7 +1472,7 @@ func (p *Parser) parseUpdate() error {
 	p.upd.Filter = p.out
 	if p.acceptKeyword(kwReturning) {
 		p.saveFilter()
-		if err := p.parseMutationReturning(name, alias, pos); err != nil {
+		if err := p.parseMutationReturning(name, alias, pos, &p.upd); err != nil {
 			return err
 		}
 		p.upd.Returning = &p.returning
@@ -1503,8 +1518,11 @@ func (p *Parser) parseUpdateSetItem() error {
 		if err := p.expect(tokLParen, "'(' before UPDATE row values"); err != nil {
 			return err
 		}
+		if !explicit && p.atKeyword(kwSelect) {
+			return p.parseUpdateRowSelect(start)
+		}
 		if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
-			return newFeatureNotSupportedError(p.lx.src, p.tok.pos, "a subquery cannot yet supply a multi-column UPDATE assignment")
+			return newFeatureNotSupportedError(p.lx.src, p.tok.pos, "expected a parenthesized SELECT without WITH or FROM for UPDATE row assignment")
 		}
 		if !explicit && len(p.updateAssignments)-start == 1 {
 			return p.errHere("use ROW(value) for a single-column row assignment")
@@ -1576,6 +1594,11 @@ func (p *Parser) parseUpdateValue(assignment *UpdateAssignment) error {
 	if err := p.validateUpdateScalarExpression(expr); err != nil {
 		return err
 	}
+	setUpdateValue(assignment, expr)
+	return nil
+}
+
+func setUpdateValue(assignment *UpdateAssignment, expr *ScalarExpr) {
 	switch expr.Kind {
 	case ScalarLiteral:
 		assignment.Value = expr.Value
@@ -1589,7 +1612,6 @@ func (p *Parser) parseUpdateValue(assignment *UpdateAssignment) error {
 			assignment.Expr = expr
 		}
 	}
-	return nil
 }
 
 // --- DELETE ------------------------------------------------------------------
@@ -1636,7 +1658,7 @@ func (p *Parser) parseDelete() error {
 	p.del.Limit = p.mutationLimit
 	if p.acceptKeyword(kwReturning) {
 		p.saveFilter()
-		if err := p.parseMutationReturning(name, alias, pos); err != nil {
+		if err := p.parseMutationReturning(name, alias, pos, nil); err != nil {
 			return err
 		}
 		p.del.Returning = &p.returning
@@ -1699,7 +1721,7 @@ func (p *Parser) parseDMLJoinTables() error {
 // UPDATE or DELETE. It is deliberately a projection-only SELECT: mutation
 // RETURNING has no row source visible to SQL and therefore cannot group or
 // aggregate.
-func (p *Parser) parseMutationReturning(name, alias string, pos int) error {
+func (p *Parser) parseMutationReturning(name, alias string, pos int, update *UpdateStmt) error {
 	p.out = &p.returning
 	*p.out = SelectStmt{}
 	p.pending = p.pending[:0]
@@ -1729,8 +1751,9 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int) error {
 		return err
 	}
 	// PostgreSQL includes FROM/USING columns in an unqualified star.
-	// This projection runs only on target images. Refuse an incomplete
-	// result before the mutation executes, including for empty joins.
+	// Preserve target-only star expansion. A joined star needs the full
+	// relation schema, including when there are no matches.
+	joined := false
 	if len(p.filterFrom) > 1 {
 		for _, path := range p.pending {
 			if path.star && !path.eligible && !path.document {
@@ -1740,8 +1763,11 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int) error {
 			if path.eligible {
 				for _, source := range p.filterFrom[1:] {
 					if path.path.Segments[0].Key == source.Alias {
-						return newFeatureNotSupportedError(p.lx.src, path.path.Pos,
-							"RETURNING cannot project joined source columns yet")
+						if update == nil || len(update.Assignments) == 0 || path.star {
+							return newFeatureNotSupportedError(p.lx.src, path.path.Pos,
+								"RETURNING cannot project these joined source columns")
+						}
+						joined = true
 					}
 				}
 			}
@@ -1750,8 +1776,63 @@ func (p *Parser) parseMutationReturning(name, alias string, pos int) error {
 	if err := p.resolvePaths(); err != nil {
 		return err
 	}
+	if joined {
+		p.bindUpdateReturning(update)
+	}
 	p.out.Params = 0
 	return p.validate()
+}
+
+// Preserve target-only binding for bare columns. Explicit FROM paths still
+// include the qualifier after resolvePaths, since the projection's only
+// physical input is the target. Rewrite them to slots after the postimage.
+func (p *Parser) bindUpdateReturning(update *UpdateStmt) {
+	for i := range p.out.Columns {
+		col := &p.out.Columns[i]
+		if col.Path == nil || col.Alias != "" {
+			continue
+		}
+		path := *col.Path
+		for _, ref := range p.filterFrom[1:] {
+			if len(path.Segments) > 1 && path.Segments[0].Key == ref.Alias {
+				path.Segments = path.Segments[1:]
+				break
+			}
+		}
+		if len(path.Segments) == 1 && !path.Segments[0].IsIndex {
+			col.Alias = path.Segments[0].Key
+		} else {
+			col.Alias = path.Spec()
+		}
+	}
+	for _, entry := range p.pending {
+		path := entry.path
+		slot := 0
+		if entry.eligible {
+			for i, ref := range p.filterFrom[1:] {
+				if ref.Alias != entry.qualifier {
+					continue
+				}
+				src := PathExpr{Source: i + 1, Segments: path.Segments[1:], Pos: path.Pos}
+				for j := range update.ReturningSources {
+					if sameSpec(&src, &update.ReturningSources[j]) {
+						slot = j + 1
+						break
+					}
+				}
+				if slot == 0 {
+					update.ReturningSources = append(update.ReturningSources, src)
+					slot = len(update.ReturningSources)
+				}
+				path.Segments = nil
+				break
+			}
+		}
+		segs := p.segs.allocDirty(1 + len(path.Segments))
+		segs[0] = Segment{IsIndex: true, Index: slot}
+		copy(segs[1:], path.Segments)
+		path.Segments = segs
+	}
 }
 
 // --- shared ------------------------------------------------------------------

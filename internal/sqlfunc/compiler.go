@@ -685,6 +685,7 @@ type caseStmt struct {
 	switchExpr exprNode
 	branches   []caseStmtBranch
 	elseStmts  []stmtNode
+	hasElse    bool
 }
 
 func (*caseStmt) stmtTag() {}
@@ -785,6 +786,7 @@ func (p *parser) parsePLpgSQLBody() (*blockStmt, error) {
 
 func (p *parser) parseBlock() (*blockStmt, error) {
 	// Optional <<label>>
+	var label string
 	pk, err := p.l.peek()
 	if err != nil {
 		return nil, err
@@ -795,6 +797,7 @@ func (p *parser) parseBlock() (*blockStmt, error) {
 		if err != nil || lbl.kind != tokIdent {
 			return nil, fmt.Errorf("%w: expected label identifier after <<", ErrCompile)
 		}
+		label = lbl.lit
 		endLbl, err := p.l.next()
 		if err != nil || endLbl.kind != tokLabelEnd {
 			return nil, fmt.Errorf("%w: expected >> after block label", ErrCompile)
@@ -850,6 +853,9 @@ func (p *parser) parseBlock() (*blockStmt, error) {
 		return nil, err
 	}
 	if afterEnd.kind == tokIdent && !afterEnd.isKeyword("IF") && !afterEnd.isKeyword("LOOP") && !afterEnd.isKeyword("CASE") {
+		if label == "" || !strings.EqualFold(label, afterEnd.lit) {
+			return nil, fmt.Errorf("%w: unmatched END label %q", ErrCompile, afterEnd.raw)
+		}
 		_, _ = p.l.next()
 	}
 	return &blockStmt{decls: decls, stmts: stmts}, nil
@@ -882,8 +888,8 @@ func (p *parser) parseDeclVar() (declVar, error) {
 		if err != nil {
 			return declVar{}, err
 		}
-		if depth == 0 && (tp.kind == tokSemi || tp.kind == tokAssign || tp.kind == tokEq ||
-			tp.isKeyword("DEFAULT") || tp.isKeyword("NOT") || tp.kind == tokEOF) {
+		if tp.kind == tokEOF || depth == 0 && (tp.kind == tokSemi || tp.kind == tokAssign || tp.kind == tokEq ||
+			tp.isKeyword("DEFAULT") || tp.isKeyword("NOT")) {
 			break
 		}
 		t, err := p.l.next()
@@ -974,6 +980,10 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		return nil, err
 	}
 	switch {
+	case pk.isKeyword("RAISE"):
+		return p.parseRaise()
+	case pk.isKeyword("ASSERT"):
+		return p.parseAssert()
 	case pk.isKeyword("RETURN"):
 		_, _ = p.l.next()
 		nextPk, err := p.l.peek()
@@ -1100,7 +1110,7 @@ func (p *parser) parseStmt() (stmtNode, error) {
 			}
 			return &assignStmt{varName: strings.ToLower(varTok.lit), expr: e}, nil
 		}
-		return nil, fmt.Errorf("%w: unexpected statement starting with %q", ErrCompile, pk.raw)
+		return nil, fmt.Errorf("%w starting with %q", ErrUnsupportedBlock, pk.raw)
 
 	default:
 		return nil, fmt.Errorf("%w: unexpected token %q in PL/pgSQL statement", ErrCompile, pk.raw)
@@ -1339,6 +1349,7 @@ func (p *parser) parseCaseStmt() (*caseStmt, error) {
 		}
 		if pk.isKeyword("ELSE") {
 			_, _ = p.l.next()
+			cs.hasElse = true
 			cs.elseStmts, err = p.parseStmtList("END")
 			if err != nil {
 				return nil, err
@@ -1356,6 +1367,9 @@ func (p *parser) parseCaseStmt() (*caseStmt, error) {
 	}
 	if err := p.expectSemi("END CASE"); err != nil {
 		return nil, err
+	}
+	if len(cs.branches) == 0 {
+		return nil, fmt.Errorf("%w: CASE requires a WHEN branch", ErrCompile)
 	}
 	return cs, nil
 }
@@ -2239,6 +2253,8 @@ type localBinding struct {
 	slot    uint32
 	isConst bool
 	notNull bool
+	typed   bool
+	target  castTarget
 }
 
 type loopCtx struct {
@@ -2260,7 +2276,10 @@ func Compile(spec FuncSpec) (*CompiledFunc, error) {
 	if err != nil {
 		return nil, err
 	}
+	return compileNormalized(norm)
+}
 
+func compileNormalized(norm FuncSpec) (*CompiledFunc, error) {
 	minArgs := norm.MinArgs()
 	maxArgs := len(norm.Params)
 	strictUnaryArgc := -1
@@ -2426,21 +2445,26 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 		if _, exists := curScope[d.name]; exists {
 			return fmt.Errorf("%w: duplicate variable %q in DECLARE block", ErrCompile, d.name)
 		}
-		slot := c.allocLocal()
+		b := localBinding{slot: c.allocLocal(), isConst: d.isConst, notNull: d.notNull}
+		if strings.EqualFold(c.fn.spec.ReturnType, "void") {
+			if d.notNull && d.initExpr == nil {
+				return &blockError{"22004", fmt.Errorf("%w: variable %q declared NOT NULL needs a default", ErrCompile, d.name)}
+			}
+			target, err := parseCastTarget(d.typeName)
+			if err != nil {
+				return fmt.Errorf("%w: declaration type %q", ErrUnsupportedBlock, d.typeName)
+			}
+			b.typed, b.target = true, target
+		}
 		if d.initExpr != nil {
 			if err := c.emitExpr(d.initExpr); err != nil {
 				return err
 			}
-			c.emit(opStoreLocal, slot, 0)
 		} else {
 			c.emit(opPushNull, 0, 0)
-			c.emit(opStoreLocal, slot, 0)
 		}
-		curScope[d.name] = localBinding{
-			slot:    slot,
-			isConst: d.isConst,
-			notNull: d.notNull,
-		}
+		c.storeBinding(b)
+		curScope[d.name] = b
 	}
 
 	for _, st := range blk.stmts {
@@ -2451,6 +2475,17 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 	return nil
 }
 
+func (c *compiler) storeBinding(b localBinding) {
+	if b.typed {
+		c.emit(opCast, uint32(b.target), 0)
+	}
+	var notNull uint32
+	if b.notNull {
+		notNull = 1
+	}
+	c.emit(opStoreLocal, b.slot, notNull)
+}
+
 func (c *compiler) emitStmt(st stmtNode) error {
 	switch s := st.(type) {
 	case *blockStmt:
@@ -2458,6 +2493,8 @@ func (c *compiler) emitStmt(st stmtNode) error {
 
 	case *nullStmt:
 		return nil
+	case *raiseStmt:
+		return c.emitRaise(s)
 
 	case *performStmt:
 		if err := c.emitExpr(s.expr); err != nil {
@@ -2469,6 +2506,8 @@ func (c *compiler) emitStmt(st stmtNode) error {
 	case *returnStmt:
 		if s.expr == nil {
 			c.emit(opPushNull, 0, 0)
+		} else if strings.EqualFold(c.fn.spec.ReturnType, "void") {
+			return &blockError{"42804", fmt.Errorf("%w: RETURN cannot have a parameter in a void block", ErrCompile)}
 		} else if err := c.emitExpr(s.expr); err != nil {
 			return err
 		}
@@ -2486,11 +2525,7 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		if err := c.emitExpr(s.expr); err != nil {
 			return err
 		}
-		notNullFlag := uint32(0)
-		if b.notNull {
-			notNullFlag = 1
-		}
-		c.emit(opStoreLocal, b.slot, notNullFlag)
+		c.storeBinding(b)
 		return nil
 
 	case *ifStmt:
@@ -2697,6 +2732,9 @@ func (c *compiler) emitStmt(st stmtNode) error {
 			endJumps = append(endJumps, c.emit(opJump, 0, 0))
 			c.patchJump(skipBranch, len(c.fn.code))
 		}
+		if !s.hasElse {
+			c.emit(opCaseNotFound, 0, 0)
+		}
 		for _, sub := range s.elseStmts {
 			if err := c.emitStmt(sub); err != nil {
 				return err
@@ -2763,7 +2801,7 @@ func (c *compiler) emitExpr(node exprNode) error {
 
 	case *paramExpr:
 		if e.index < 1 || e.index > c.numParam {
-			return fmt.Errorf("%w: parameter $%d out of range (function has %d parameters)", ErrCompile, e.index, c.numParam)
+			return &blockError{"42P02", fmt.Errorf("%w: parameter $%d out of range (function has %d parameters)", ErrCompile, e.index, c.numParam)}
 		}
 		c.emit(opLoadLocal, uint32(e.index-1), 0)
 		return nil

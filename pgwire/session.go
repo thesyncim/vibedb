@@ -114,6 +114,11 @@ type session struct {
 
 	statements map[string]*prepared
 	portals    map[string]*portal
+	// Simple queries execute synchronously and never suspend a portal.
+	// Allocate scratch only on first use and release all references after
+	// each statement, including failures.
+	simplePortal *portal
+
 	// simpleCache reuses lowered preparations across identical simple-query
 	// texts; see simple_cache.go. It shares the prepared-input byte budget
 	// with the named tables and dies with the session.
@@ -2149,8 +2154,13 @@ func (s *session) runSimple(text string) error {
 		s.w.emptyQueryResponse()
 		return nil
 	}
-	p := &portal{session: s, stmt: stmt}
-	defer p.release()
+	p := s.simplePortal
+	if p == nil {
+		p = new(portal)
+		s.simplePortal = p
+	}
+	p.session, p.stmt = s, stmt
+	defer func() { p.release(); *p = portal{} }()
 	if (stmt.runtime != nil && stmt.runtime.NumParams() != 0) ||
 		(stmt.kind == kindPGNotify && stmt.wireParams != 0) {
 		return newError(sqlstateSyntaxError,
@@ -3003,7 +3013,8 @@ func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
 		return false
 	}
 	kind := stmt.runtime.Kind()
-	if runtimeKindIsDDL(kind) || kind == sqlast.KindMerge || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
+	// A routine can depend on session state and touch more than one key.
+	if runtimeKindIsDDL(kind) || kind == sqlast.KindCall || kind == sqlast.KindDo || kind == sqlast.KindMerge || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
 		return false
 	}
 	return true
@@ -3828,6 +3839,14 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "CREATE EXTENSION"...)
 	case sqlast.KindDropExtension:
 		return append(dst, "DROP EXTENSION"...)
+	case sqlast.KindCreateProcedure:
+		return append(dst, "CREATE PROCEDURE"...)
+	case sqlast.KindDropProcedure:
+		return append(dst, "DROP PROCEDURE"...)
+	case sqlast.KindDo:
+		return append(dst, "DO"...)
+	case sqlast.KindCall:
+		return append(dst, "CALL"...)
 	case sqlast.KindCreateFunction:
 		return append(dst, "CREATE FUNCTION"...)
 	case sqlast.KindDropFunction:
@@ -3941,7 +3960,7 @@ func runtimeKindIsDDL(kind sqlast.Kind) bool {
 		sqlast.KindGrant, sqlast.KindRevoke,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
 		sqlast.KindCreateExtension, sqlast.KindDropExtension,
-		sqlast.KindCreateFunction, sqlast.KindDropFunction,
+		sqlast.KindCreateFunction, sqlast.KindDropFunction, sqlast.KindCreateProcedure, sqlast.KindDropProcedure,
 		sqlast.KindComment, sqlast.KindAlterOwner,
 		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
 		return true

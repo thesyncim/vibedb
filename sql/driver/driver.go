@@ -815,6 +815,27 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		s.rbacAction = tree.Kind.String()
 		return s, nil
 	}
+	if tree.Kind == sqlast.KindDo {
+		block, err := c.prepareDo(src, tree.Do)
+		if err != nil {
+			return nil, err
+		}
+		s.funcDDL = &preparedWASMFuncDDL{doBlock: block}
+		return s, nil
+	}
+	if tree.Kind == sqlast.KindCreateProcedure || tree.Kind == sqlast.KindDropProcedure || tree.Kind == sqlast.KindCall {
+		s.funcDDL = &preparedWASMFuncDDL{}
+		if tree.Kind == sqlast.KindCall {
+			if err := s.prepareCall(ctx); err != nil {
+				_ = s.Close()
+				return nil, err
+			}
+		} else {
+			s.rbacSuperuser = true
+			s.rbacAction = tree.Kind.String()
+		}
+		return s, nil
+	}
 	if tree.Kind == sqlast.KindCreateFunction || tree.Kind == sqlast.KindDropFunction {
 		var ddl *preparedWASMFuncDDL
 		ddl, err = c.prepareWASMFuncDDL(src, tree)

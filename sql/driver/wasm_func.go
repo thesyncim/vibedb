@@ -34,9 +34,11 @@ func (e *wasmFuncError) Error() string    { return e.msg }
 func (e *wasmFuncError) SQLState() string { return e.code }
 
 type preparedWASMFuncDDL struct {
-	source string
-	create *sqlast.CreateFunctionStmt
-	drop   *sqlast.DropFunctionStmt
+	call    *procedureCall
+	doBlock *preparedDo
+	source  string
+	create  *sqlast.CreateFunctionStmt
+	drop    *sqlast.DropFunctionStmt
 }
 
 type persistedWASMFuncCatalog struct {

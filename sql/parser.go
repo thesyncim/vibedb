@@ -268,6 +268,7 @@ type commandParserState struct {
 	dropExt           DropExtensionStmt
 	createFunc        CreateFunctionStmt
 	dropFunc          DropFunctionStmt
+	doStmt            DoStmt
 	setConfig         SetConfigStmt
 	comment           CommentStmt
 	alterOwner        AlterOwnerStmt

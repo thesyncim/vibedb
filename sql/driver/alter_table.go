@@ -548,9 +548,8 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		t.schemaRev = d.nextTableSchemaRevLocked()
 		d.advanceLayoutEpochLocked()
 		return nil
-	case sqlast.AlterOwnerTo, sqlast.AlterTriggerNoOp:
-		// Ownership transfer (validated at the connection RBAC boundary) and
-		// ENABLE/DISABLE TRIGGER (pg_dump --disable-triggers) are safe no-ops.
+	case sqlast.AlterOwnerTo:
+		// Ownership transfer is validated at the connection RBAC boundary.
 		return nil
 	default:
 		return fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)

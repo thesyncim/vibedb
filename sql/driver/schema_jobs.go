@@ -61,7 +61,7 @@ func SchemaJobTarget(s *sqlast.Statement) (string, string) {
 		}
 	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindCreateIndex,
 		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView, sqlast.KindAnalyze,
-		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph, sqlast.KindCreateFunction, sqlast.KindDropFunction,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph, sqlast.KindCreateFunction, sqlast.KindDropFunction, sqlast.KindCreateProcedure, sqlast.KindDropProcedure,
 		sqlast.KindCreateExtension, sqlast.KindDropExtension, sqlast.KindComment, sqlast.KindAlterOwner,
 		sqlast.KindCreateRole, sqlast.KindDropRole, sqlast.KindAlterRole, sqlast.KindGrant, sqlast.KindRevoke:
 	default:

@@ -23,6 +23,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 	assignments []sqlast.UpdateAssignment,
 	limits durable.Options,
 	canonicalize bool,
+	joined *joinedReturning,
 ) ([]string, []seedDocument, error) {
 	cursor, err := c.runJoinFilterLocked(ctx, statement.Tree().Update.Filter, jf, args, t)
 	if err != nil {
@@ -118,6 +119,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			)
 		}
 		stagedBytes += len(key) + len(patched)
+		joined.capture(&cursor, statement.Tree().Update)
 		keys = append(keys, key)
 		seeds = append(seeds, seedDocument{key: key, document: patched})
 	}
@@ -155,4 +157,39 @@ func runMutationJoin(jf *query.Statement, exec *query.Exec, src query.Source, ar
 		return jf.RunWithTargetKeysInto(exec, src, args)
 	}
 	return jf.RunInto(exec, src, args)
+}
+
+// joinedReturning owns only the projected source cells of each winning row.
+// A join cursor borrows the executor, which validation and later writes can
+// reuse. Keep these values separate from the postimages sent to storage.
+type joinedReturning struct {
+	values  []byte
+	ends    []int
+	scratch []byte
+}
+
+func (r *joinedReturning) capture(cur *query.Cursor, upd *sqlast.UpdateStmt) {
+	if r == nil || len(upd.ReturningSources) == 0 {
+		return
+	}
+	for i := range upd.ReturningSources {
+		r.values = append(r.values, ',')
+		r.values = cur.Cell(1 + len(upd.Assignments) + i).AppendJSON(r.values)
+	}
+	r.ends = append(r.ends, len(r.values))
+}
+
+func (r *joinedReturning) document(i int, postimage []byte) []byte {
+	if r == nil || len(r.ends) == 0 {
+		return postimage
+	}
+	start := 0
+	if i > 0 {
+		start = r.ends[i-1]
+	}
+	buf := append(r.scratch[:0], '[')
+	buf = append(buf, postimage...)
+	buf = append(buf, r.values[start:r.ends[i]]...)
+	r.scratch = append(buf, ']')
+	return r.scratch
 }

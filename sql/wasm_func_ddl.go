@@ -34,6 +34,7 @@ type DropFunctionStmt struct {
 	Name     string
 	HasArity bool
 	Arity    int
+	Types    []string
 	IfExists bool
 	Cascade  bool
 	Restrict bool
@@ -350,6 +351,7 @@ func (p *Parser) parseFunctionTypeName() (string, error) {
 }
 
 func (p *Parser) parseCreateFunction(orReplace bool) error {
+	procedure := tokenTextEqual(p.tok, "PROCEDURE")
 	p.createFunc = CreateFunctionStmt{
 		OrReplace: orReplace,
 		Strict:    true,
@@ -382,6 +384,9 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			}
 			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 				return p.errHere("expected a parameter name or type")
+			}
+			if procedure && (tokenTextEqual(p.tok, "OUT") || tokenTextEqual(p.tok, "INOUT") || tokenTextEqual(p.tok, "VARIADIC")) {
+				return p.featureNotSupportedHere("procedures accept only IN arguments")
 			}
 			// Optional parameter mode (IN / VARIADIC) before name or type.
 			if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "VARIADIC")) {
@@ -418,6 +423,9 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			}
 			// Skip optional DEFAULT <expr> / = <expr> (parsed verbatim by internal/sqlfunc).
 			if p.tok.kind == tokEq || tokenTextEqual(p.tok, "DEFAULT") {
+				if procedure {
+					return p.featureNotSupportedHere("procedure argument defaults")
+				}
 				p.advance()
 				if _, err := p.parseScalarExpression(scalarSelect); err != nil {
 					return err
@@ -435,18 +443,23 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	}
 	p.createFunc.Params = params
 
-	if !tokenTextEqual(p.tok, "RETURNS") {
-		return p.errHere("expected RETURNS after function parameter list")
+	if !procedure {
+		if !tokenTextEqual(p.tok, "RETURNS") {
+			return p.errHere("expected RETURNS after function parameter list")
+		}
+		p.advance() // RETURNS
+		retType, err := p.parseFunctionTypeName()
+		if err != nil {
+			return err
+		}
+		p.createFunc.ReturnType = retType
 	}
-	p.advance() // RETURNS
-	retType, err := p.parseFunctionTypeName()
-	if err != nil {
-		return err
-	}
-	p.createFunc.ReturnType = retType
 
 	var hasLang, hasAs, hasSymbol, explicitStrict bool
 	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
+		if procedure && !tokenTextEqual(p.tok, "LANGUAGE") && !p.atKeyword(kwAs) {
+			return p.featureNotSupportedHere("unsupported procedure attribute")
+		}
 		switch {
 		case tokenTextEqual(p.tok, "LANGUAGE"):
 			if hasLang {
@@ -607,6 +620,7 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 }
 
 func (p *Parser) parseDropFunction() error {
+	procedure := tokenTextEqual(p.tok, "PROCEDURE")
 	p.dropFunc = DropFunctionStmt{}
 	p.advance() // FUNCTION
 
@@ -652,8 +666,12 @@ func (p *Parser) parseDropFunction() error {
 					!tokenTextEqual(firstTok, "CHARACTER") {
 					p.advance()
 				}
-				if _, err := p.parseFunctionTypeName(); err != nil {
+				typ, err := p.parseFunctionTypeName()
+				if err != nil {
 					return err
+				}
+				if procedure {
+					p.dropFunc.Types = append(p.dropFunc.Types, typ)
 				}
 				arity++
 				if p.tok.kind != tokComma {

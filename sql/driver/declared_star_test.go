@@ -333,12 +333,18 @@ func TestDeclaredReturningRowAssignments(t *testing.T) {
 			check(del, rows, err, 2, 10, 8)
 			for _, q := range []string{
 				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *",
-				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING v.i",
+				"UPDATE tally AS t SET z=42 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING v.*",
 				"DELETE FROM tally AS t USING (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING *",
 			} {
 				if _, err := db.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "joined source columns") {
 					t.Fatalf("unsafe joined projection %s: %v", q, err)
 				}
+			}
+			const joined = "UPDATE tally AS t SET z=v.i+1 FROM (VALUES(9)) AS v(i) WHERE t.a=v.i RETURNING t.z, v.i, t.z+v.i"
+			var z, source int
+			var sum float64
+			if err := db.QueryRowContext(ctx, joined).Scan(&z, &source, &sum); err != nil || z != 10 || source != 9 || sum != 19 {
+				t.Fatal(z, source, sum, err)
 			}
 			const fromValues = "UPDATE tally AS t SET z=v.i FROM (VALUES(100,9),(105,7)) AS v(i,j) WHERE t.a=v.j RETURNING t.*"
 			rows, err = db.QueryContext(ctx, fromValues)

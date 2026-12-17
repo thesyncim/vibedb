@@ -1,6 +1,7 @@
 package sqlfunc
 
 import (
+	"context"
 	"fmt"
 	"math"
 )
@@ -56,6 +57,9 @@ const (
 	opLoopTick
 	opCheckPositiveStep
 	opReturn
+	opRaise
+	opAssertFailed
+	opCaseNotFound
 
 	opCallBuiltin
 	opCallUser
@@ -92,6 +96,7 @@ type EvalScratch struct {
 	locals    []Value
 	regex     pikeScratch
 	extLookup ExtLookupFunc
+	blockCtx  context.Context
 	loopIters int
 	depth     int
 }
@@ -319,7 +324,7 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 				s.stack = s.stack[:stackBase]
 				s.locals = s.locals[:localBase]
 				s.depth--
-				return NullValue(), fmt.Errorf("%w: null value violates NOT NULL constraint", ErrRuntime)
+				return NullValue(), &blockError{"22004", fmt.Errorf("%w: null value violates NOT NULL constraint", ErrRuntime)}
 			}
 			locals[in.arg] = val
 
@@ -638,6 +643,18 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 
 		case opLoopTick:
 			s.loopIters++
+			if s.blockCtx != nil {
+				err := s.blockCtx.Err()
+				if len(s.arena) > MaxOutputBytes {
+					err = ErrOutputLimit
+				}
+				if err != nil {
+					s.stack = s.stack[:stackBase]
+					s.locals = s.locals[:localBase]
+					s.depth--
+					return NullValue(), err
+				}
+			}
 			if s.loopIters > MaxLoopIterations {
 				s.stack = s.stack[:stackBase]
 				s.locals = s.locals[:localBase]
@@ -653,6 +670,13 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 				s.depth--
 				return NullValue(), fmt.Errorf("%w: FOR loop BY step must be greater than zero", ErrRuntime)
 			}
+
+		case opRaise, opAssertFailed, opCaseNotFound:
+			err := fn.raiseError(in, s.stack[len(s.stack)-int(in.aux):])
+			s.stack = s.stack[:stackBase]
+			s.locals = s.locals[:localBase]
+			s.depth--
+			return NullValue(), err
 
 		case opReturn:
 			ret := s.stack[len(s.stack)-1]
