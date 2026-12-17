@@ -753,8 +753,35 @@ func TestLiveRF3PGWireMultiShardAtomicCommitAndReopenDurability(t *testing.T) {
 		t.Fatalf("reader1 before commit = %v, want [[%q 100]]", beforeRows, h.rightKey)
 	}
 
-	// Commit atomically via real RF3 2PC over multiplexed mTLS shardservice RPCs.
+	// Inspect the exact release bytes sent to each Raft group.
+	var releaseMu sync.Mutex
+	releases := make(map[uint64]hlc.Timestamp)
+	h.participants.setBeforeProposeHook(func(op distributedtxn.ReplicatedOperation, group uint64, raw []byte) {
+		if op != distributedtxn.ReplicatedApplyReleaseTarget {
+			return
+		}
+		view, err := replication.OpenCommand(raw)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		control, err := distributedtxn.OpenReplicatedCommand(view.TransactionBytes())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		releaseMu.Lock()
+		releases[group] = control.CommitTimestamp
+		releaseMu.Unlock()
+	})
 	wireRequireOK(t, writer.query(t, `COMMIT`), 'I')
+	h.participants.setBeforeProposeHook(nil)
+	releaseMu.Lock()
+	leftTS, rightTS := releases[h.leftGroup], releases[h.rightGroup]
+	releaseMu.Unlock()
+	if leftTS.IsEmpty() || leftTS != rightTS {
+		t.Fatalf("release timestamps left=%v right=%v", leftTS, rightTS)
+	}
 	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
 		t.Fatalf("leaked local intents after commit: left=%d right=%d",
 			h.participants.PendingIntentCount(h.leftGroup), h.participants.PendingIntentCount(h.rightGroup))
@@ -1098,6 +1125,18 @@ func TestLiveRF3PGWireLeaderFailoverMid2PC(t *testing.T) {
 		Value: []byte(fmt.Sprintf(`{"id":%q,"n":402}`, h.rightKey)),
 	}}); err != nil {
 		t.Fatalf("StageIntents(right): %v", err)
+	}
+
+	// This test drives the participant API directly. Choose the decision
+	// clock from both durable votes as the coordinator would.
+	for _, group := range []uint64{h.leftGroup, h.rightGroup} {
+		ts, err := h.participants.PreparedTimestamp(group, 8101)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commitTS.Less(ts) {
+			commitTS = clk.Absorb(ts)
+		}
 	}
 
 	// Identify and kill the current RF3 leader of shard "left" mid-2PC!

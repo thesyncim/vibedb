@@ -824,8 +824,11 @@ func (c *InteractiveCoordinator) RecoverTransaction(ctx context.Context, txnID u
 		}
 	}
 
+	if rec.Status != TxnDecisionCommitted && rec.Status != TxnDecisionAborted {
+		return rec.Status, ErrCommitOutcomeUnknown
+	}
 	commit := rec.Status == TxnDecisionCommitted
-	if err := c.resolveAllParticipants(ctx, rec.Participants, rec.TxnID, rec.CommitTS, commit); err != nil {
+	if err := c.resolveAllParticipants(ctx, rec.Participants, rec.TxnID, c.releaseTimestamp(rec), commit); err != nil {
 		return rec.Status, err
 	}
 	if commit && !rec.CommitTS.IsEmpty() {
@@ -833,6 +836,17 @@ func (c *InteractiveCoordinator) RecoverTransaction(ctx context.Context, txnID u
 	}
 	c.markDecisionResolvedBestEffort(ctx, rec.TxnID)
 	return rec.Status, nil
+}
+
+// A pre-upgrade RF3 commit used an unstamped release. Replay the exact
+// command even when the journal's provisional clock predates the vote.
+func (c *InteractiveCoordinator) releaseTimestamp(rec DecisionRecord) hlc.Timestamp {
+	if !rec.SharedClock && rec.Status == TxnDecisionCommitted {
+		if _, replicated := c.cfg.Participants.(preparedClock); replicated {
+			return hlc.Timestamp{}
+		}
+	}
+	return rec.CommitTS
 }
 
 func (c *InteractiveCoordinator) isPendingDecisionExpired(rec DecisionRecord) bool {
@@ -1611,8 +1625,8 @@ func (c *InteractiveCoordinator) resolveConflictingIntent(
 	}
 	if rec.Status == TxnDecisionCommitted || rec.Status == TxnDecisionAborted {
 		commit := rec.Status == TxnDecisionCommitted
-		ts := rec.CommitTS
-		if ts.IsEmpty() {
+		ts := c.releaseTimestamp(rec)
+		if rec.CommitTS.IsEmpty() {
 			ts = intentTS
 		}
 		if err := c.cfg.Participants.ResolveIntent(ctx, groupID, conflictTxnID, ts, commit); err != nil {
@@ -2308,7 +2322,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	// safely bump commitTS and re-stage up to DefaultMaxCommitTSBumps times.
 	var phase1Err error
 	for tsBumps := 0; ; tsBumps++ {
-		phase1Err = t.executePhase1Locked(ctx, dirtyGroups, commitTS)
+		phase1Err = t.executePhase1Locked(ctx, dirtyGroups, &commitTS)
 		if phase1Err == nil {
 			break
 		}
@@ -2323,98 +2337,58 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		}
 		break
 	}
-	if phase1Err != nil {
+	// Phase 2: resolve only from a confirmed terminal decision. Either
+	// write can lose its acknowledgment, including abort after a failed vote.
+	decision := pendingRec
+	decision.CommitTS = commitTS
+	decisionErr := phase1Err
+	if phase1Err == nil {
+		decision.Status = TxnDecisionCommitted
+		_, decision.SharedClock = t.coord.cfg.Participants.(preparedClock)
+		decisionErr = t.coord.cfg.Decisions.PutDecision(ctx, decision)
+	} else {
 		t.observeConflictError(phase1Err)
-		cleanupCtx := context.WithoutCancel(ctx)
-		abortRec := DecisionRecord{
-			TxnID:        t.id,
-			Status:       TxnDecisionAborted,
-			CommitTS:     commitTS,
-			Participants: participantsCopy,
-		}
-		_ = t.coord.cfg.Decisions.PutDecision(cleanupCtx, abortRec)
-		if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-			t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-		}
-		t.clearLocalStateLocked()
-		t.state.Store(uint32(txnAborted))
-		t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
-		return hlc.Timestamp{}, phase1Err
 	}
-
-	// Phase 2: Atomic durable commit point (PENDING -> COMMITTED).
-	commitRec := DecisionRecord{
-		TxnID:        t.id,
-		Status:       TxnDecisionCommitted,
-		CommitTS:     commitTS,
-		Participants: participantsCopy,
-	}
-	if err := t.coord.cfg.Decisions.PutDecision(ctx, commitRec); err != nil {
+	if decisionErr != nil {
 		cleanupCtx := context.WithoutCancel(ctx)
-		if !errors.Is(err, ErrDecisionConflict) {
-			// The commit write failed with a non-conflict error (e.g. timeout/I/O).
-			// The DecisionStore may or may not have durably persisted COMMITTED.
-			// Attempt to seal ABORTED; only resolve intents backward if ABORTED is
-			// durably confirmed.
-			abortRec := DecisionRecord{
-				TxnID:        t.id,
-				Status:       TxnDecisionAborted,
-				CommitTS:     commitTS,
-				Participants: participantsCopy,
+		confirmedAbort := false
+		if phase1Err != nil || !errors.Is(decisionErr, ErrDecisionConflict) {
+			decision.Status = TxnDecisionAborted
+			decision.SharedClock = false
+			if abortErr := t.coord.cfg.Decisions.PutDecision(cleanupCtx, decision); abortErr == nil {
+				confirmedAbort = true
+			} else {
+				decisionErr = errors.Join(decisionErr, abortErr)
 			}
-			abortErr := t.coord.cfg.Decisions.PutDecision(cleanupCtx, abortRec)
-			if abortErr == nil {
-				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-				}
+		}
+		if !confirmedAbort {
+			existing, found, readErr := t.coord.cfg.Decisions.GetDecision(cleanupCtx, t.id)
+			if readErr != nil || !found || (existing.Status != TxnDecisionCommitted && existing.Status != TxnDecisionAborted) {
+				// Leave intents intact for RecoverTransaction.
 				t.clearLocalStateLocked()
 				t.state.Store(uint32(txnAborted))
 				t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
-				return hlc.Timestamp{}, err
+				return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, decisionErr, readErr)
 			}
-			if !errors.Is(abortErr, ErrDecisionConflict) {
-				// Durable outcome is unknown (DecisionStore unreachable).
-				// Leave intents intact for RecoverTransaction to resolve deterministically.
-				t.clearLocalStateLocked()
-				t.state.Store(uint32(txnAborted))
-				t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
-				return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
+			confirmedAbort = existing.Status == TxnDecisionAborted
+			decision = existing
+			commitTS = existing.CommitTS
+		}
+		if confirmedAbort {
+			if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
+				t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
 			}
+			t.clearLocalStateLocked()
+			t.state.Store(uint32(txnAborted))
+			t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
+			return hlc.Timestamp{}, decisionErr
 		}
-
-		// A conflicting terminal decision already exists; consult the authoritative state.
-		confirmedAborted := false
-		if existing, found, getErr := t.coord.cfg.Decisions.GetDecision(cleanupCtx, t.id); getErr == nil && found {
-			switch existing.Status {
-			case TxnDecisionCommitted:
-				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, existing.CommitTS, true); resolveErr == nil {
-					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-				}
-				t.clearLocalStateLocked()
-				t.state.Store(uint32(txnCommitted))
-				t.coord.releaseRowLocksNotIn(cleanupCtx, lockedGroups, dirtyGroups, t.id)
-				return existing.CommitTS, nil
-			case TxnDecisionAborted:
-				confirmedAborted = true
-				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-				}
-			}
-		}
-		// If GetDecision failed or status was not terminal, leave intents intact for RecoverTransaction.
-		t.clearLocalStateLocked()
-		t.state.Store(uint32(txnAborted))
-		t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
-		if !confirmedAborted {
-			return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
-		}
-		return hlc.Timestamp{}, err
 	}
 
 	// Phase 3: Transaction is durably COMMITTED; resolve intents forward across all participants.
 	// Use WithoutCancel so a late caller timeout cannot leave intents unresolved after commit.
 	resolveCtx := context.WithoutCancel(ctx)
-	if resolveErr := t.coord.resolveAllParticipants(resolveCtx, dirtyGroups, t.id, commitTS, true); resolveErr == nil {
+	if resolveErr := t.coord.resolveAllParticipants(resolveCtx, dirtyGroups, t.id, t.coord.releaseTimestamp(decision), true); resolveErr == nil {
 		t.coord.markDecisionResolvedBestEffort(resolveCtx, t.id)
 	}
 	t.clearLocalStateLocked()
@@ -2576,7 +2550,14 @@ func (t *InteractiveTxn) validateReadsGroupWithRetry(
 	}
 }
 
-func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []uint64, commitTS hlc.Timestamp) error {
+// preparedClock is implemented by stores whose durable prepare votes carry
+// independent clock floors. Local participants use the proposed timestamp.
+type preparedClock interface {
+	PreparedTimestamp(groupID, txnID uint64) (hlc.Timestamp, error)
+}
+
+func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []uint64, decisionTS *hlc.Timestamp) error {
+	commitTS := *decisionTS
 	ws := t.ws
 	// Phase 1a: Stage write intents across all dirty groups in parallel.
 	// Staging MUST complete before read-set validation so concurrent write-skew
@@ -2600,6 +2581,25 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			if err := w.enqueue(task, i+1 == len(dirtyGroups)); err != nil {
 				return err
 			}
+		}
+	}
+
+	// Raft may have advanced past the provisional timestamp while staging.
+	// Join all votes before validating reads, including on a restage.
+	if votes, ok := t.coord.cfg.Participants.(preparedClock); ok {
+		floor := commitTS
+		for _, gid := range dirtyGroups {
+			ts, err := votes.PreparedTimestamp(gid, t.id)
+			if err != nil {
+				return err
+			}
+			if floor.Less(ts) {
+				floor = ts
+			}
+		}
+		if commitTS.Less(floor) {
+			commitTS = t.coord.cfg.Clock.Absorb(floor)
+			*decisionTS = commitTS
 		}
 	}
 
