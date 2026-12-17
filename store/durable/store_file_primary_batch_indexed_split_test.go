@@ -437,3 +437,89 @@ func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryBatchIndexedTailRecovery(t *testing.T) {
+	options := primaryLargeTopologyOptions(64)
+	options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+	table, file := openBatchTable(t, options)
+	ref := map[string]string{}
+	var ids [64]int
+	for start := 0; start < 5120; start += len(ids) {
+		for i := range ids {
+			ids[i] = start + len(ids) - 1 - i
+		}
+		if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+			t.Fatalf("batch %d: %v", start, err)
+		}
+		if start == 512 || start == 640 || start == 1024 || start == 2944 || start == 4992 {
+			if table.primaryTailSplit == nil {
+				t.Fatalf("missing tail at %d", start)
+			}
+			assertIndexedSplitExact(t, table, ref, true, "live tail")
+			image := captureJournalImage(t, file.Name())
+			if got := verifyJournalCrashImage(t, options, image, []map[string]string{ref}, "unfolded tail"); got != "recovered" {
+				t.Fatal(got)
+			}
+		}
+	}
+	if err := putIndexedSplitBatch(table, []int{1, 1000, 2800}, ref); err != nil {
+		t.Fatal(err)
+	}
+	assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "after non-tail batch")
+}
+
+func TestPrimaryBatchIndexedTailPointBarrier(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		options := primaryLargeTopologyOptions(64)
+		options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+		table, _ := openBatchTable(t, options)
+		ref := map[string]string{}
+		var ids [64]int
+		appendBatch := func(start int) {
+			for i := range ids {
+				ids[i] = start + i
+			}
+			if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for start := 0; start < 576; start += 64 {
+			appendBatch(start)
+		}
+		// Full scans require the public Snapshot barrier to bind the rooted
+		// graph. The private pin used for index masks does not seal a tail.
+		held, err := table.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Close()
+		for start := 576; start < 1088; start += 64 {
+			appendBatch(start)
+		}
+		if table.primaryTailSplit == nil {
+			t.Fatal("missing tail")
+		}
+		key := indexedSplitKey(553)
+		if remove {
+			if deleted, err := table.Delete(key); err != nil || !deleted {
+				t.Fatalf("delete %v %v", deleted, err)
+			}
+			delete(ref, string(key))
+		} else {
+			if _, err := table.Put(key, indexedSplitDoc(553)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if table.primaryTailSplit != nil {
+			t.Fatal("point mutation did not fold tail")
+		}
+		var count int
+		if err := held.RangeRaw(func(k, v []byte) error { count++; return nil }); err != nil || count != 576 {
+			t.Fatalf("held count=%d err=%v", count, err)
+		}
+		if err := held.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "point barrier")
+	}
+}

@@ -808,6 +808,12 @@ func (c *Table) putPrimary(
 		len(src) > c.options.MaxDocumentBytes {
 		return false, ErrDocumentTooLarge
 	}
+	// Single-row planning expects one physical parent per bucket.
+	if c.primaryTailSplit != nil {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return false, err
+		}
+	}
 	// A schemaless primary Put needs the structural index for canonical VCS1
 	// bytes anyway. Build it once here: BuildIndex validates the document, and
 	// the canonical result then flows unchanged through overlay/COW, exact-index
@@ -1195,6 +1201,12 @@ func (c *Table) deletePrimary(
 	}
 	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
 		return false, err
+	}
+	// Single-row planning expects one physical parent per bucket.
+	if c.primaryTailSplit != nil {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return false, err
+		}
 	}
 retryAfterUnifiedDeleteFold:
 	if c.packedLogicalCutPending() {

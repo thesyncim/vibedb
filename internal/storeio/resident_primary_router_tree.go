@@ -42,10 +42,13 @@ func newResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
 }
 
 func ownedResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
-	owned := entries
-	n := &residentRouteNode{leaves: owned, total: len(owned)}
-	if len(entries) > 0 {
-		n.first = entries[0].fence
+	return initOwnedResidentRouteLeaf(new(residentRouteNode), entries)
+}
+
+func initOwnedResidentRouteLeaf(n *residentRouteNode, owned []residentRouteEntry) *residentRouteNode {
+	n.leaves, n.total = owned, len(owned)
+	if len(owned) > 0 {
+		n.first = owned[0].fence
 		n.firstPacked = packLexicalWindow(n.first)
 	}
 	n.initSearch(len(owned), func(i int) []byte { return owned[i].fence })
@@ -77,7 +80,9 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 }
 
 func (n *residentRouteNode) initSearch(count int, fence func(int) []byte) {
-	n.searchKeys = make([]uint64, count)
+	if n.searchKeys == nil {
+		n.searchKeys = make([]uint64, count)
+	}
 	first := 0
 	for first < count && len(fence(first)) == 0 {
 		first++
@@ -400,18 +405,39 @@ func newResidentRouteEntry(fence []byte, ref PageRef, bucket BucketID) residentR
 func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRouteEntry, generation uint64) *ResidentPrimaryRouter {
 	old, _ := r.tree.at(rank)
 	var root *residentRouteNode
+	var next *ResidentPrimaryRouter
 	if n := len(r.tree.leaves) + len(repl) - 1; len(r.tree.children) == 0 && n > 0 && n <= residentRouteBlockSize {
 		// A single leaf needs no temporary level or second copy.
 		entries := make([]residentRouteEntry, n)
 		copy(entries, r.tree.leaves[:rank])
 		copy(entries[rank:], repl)
 		copy(entries[rank+len(repl):], r.tree.leaves[rank+1:])
-		root = ownedResidentRouteLeaf(entries)
+		// Single-block edits replace the entire root. Its header and packed
+		// search keys are private to the resulting router and die with it.
+		if n <= 32 {
+			image := new(struct {
+				router ResidentPrimaryRouter
+				node   residentRouteNode
+				keys   [32]uint64
+			})
+			root, next = &image.node, &image.router
+			root.searchKeys = image.keys[:n]
+		} else {
+			image := new(struct {
+				router ResidentPrimaryRouter
+				node   residentRouteNode
+				keys   [residentRouteBlockSize]uint64
+			})
+			root, next = &image.node, &image.router
+			root.searchKeys = image.keys[:n]
+		}
+		initOwnedResidentRouteLeaf(root, entries)
 	} else {
+		next = new(ResidentPrimaryRouter)
 		root = residentTreeRoot(replaceResidentTree(r.tree, rank, repl))
 	}
-	buckets := r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
-	next := &ResidentPrimaryRouter{storeID: r.storeID, tree: root, treeBytes: root.bytes, buckets: buckets}
+	next.buckets = r.buckets.replaceBucket(mustResidentCellBucket(old.cell), repl)
+	next.storeID, next.tree, next.treeBytes = r.storeID, root, root.bytes
 	next.generation.Store(generation)
 	next.refreshTreeFloor()
 	return next
