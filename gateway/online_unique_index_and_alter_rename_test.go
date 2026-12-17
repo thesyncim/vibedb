@@ -653,6 +653,19 @@ func TestClusterAlterTableRenameConstraintAndRenameColumnPlan(t *testing.T) {
 		return ""
 	}
 
+	t.Run("global-index-numeric-widening", func(t *testing.T) {
+		snap := makeSnap(t, `CREATE TABLE messages (id TEXT PRIMARY KEY, email INTEGER, tag TEXT, note TEXT)`)
+		const alter = "ALTER TABLE messages ALTER COLUMN email TYPE "
+		if noOp, err := ValidateReplicatedSchemaDDL(snap, "messages", alter+"DOUBLE PRECISION"); err != nil || noOp {
+			t.Fatalf("widen global index key: noOp=%t err=%v", noOp, err)
+		}
+		for _, change := range []string{"TEXT", "DOUBLE PRECISION USING email + 1", "JSONB"} {
+			if _, err := ValidateReplicatedSchemaDDL(snap, "messages", alter+change); !errors.Is(err, sqldriver.ErrDependentObjects) {
+				t.Fatalf("unsafe change %s: %v", change, err)
+			}
+		}
+	})
+
 	t.Run("rename-constraint-check-and-fk-then-drop", func(t *testing.T) {
 		snap := makeSnap(t, initialCreate)
 		// Missing -> 42704; duplicate -> 42710.

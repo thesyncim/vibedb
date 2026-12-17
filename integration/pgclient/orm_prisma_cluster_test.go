@@ -607,9 +607,7 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		defer tcancel()
 		const addSQL = `ALTER TABLE prisma_mig_target ADD COLUMN subtitle TEXT`
 		if _, err := c.Exec(tctx, addSQL); err != nil {
-			globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "ALTER TABLE ADD COLUMN", ep.kind,
-				addSQL, "adds nullable column subtitle", formatPGError(err))
-			return
+			t.Fatalf("%s: %v", addSQL, err)
 		}
 		if _, err := c.Exec(tctx, `UPDATE prisma_mig_target SET subtitle = $1 WHERE id = $2`, "sub-1", int64(1)); err != nil {
 			t.Fatalf("UPDATE added column: %v", err)
@@ -623,9 +621,7 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		defer tcancel()
 		const createIdxSQL = `CREATE INDEX idx_prisma_mig_score ON prisma_mig_target (score)`
 		if _, err := c.Exec(tctx, createIdxSQL); err != nil {
-			globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "CREATE INDEX on existing table", ep.kind,
-				createIdxSQL, "creates secondary index", formatPGError(err))
-			return
+			t.Fatalf("%s: %v", createIdxSQL, err)
 		}
 		globalORMScorecard.pass(orm, "ALTER Migrations", "CREATE INDEX on existing table", ep.kind, createIdxSQL)
 	})
@@ -636,9 +632,7 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		defer tcancel()
 		const createUniqueSQL = `CREATE UNIQUE INDEX uq_prisma_mig_score ON prisma_mig_target (score)`
 		if _, err := c.Exec(tctx, createUniqueSQL); err != nil {
-			globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "CREATE UNIQUE INDEX on existing table", ep.kind,
-				createUniqueSQL, "creates unique index on existing table", formatPGError(err))
-			return
+			t.Fatalf("%s: %v", createUniqueSQL, err)
 		}
 		_, dupErr := c.Exec(tctx, `INSERT INTO prisma_mig_target (id, title, score) VALUES (2, 'dup', 10)`)
 		if !isPGErrorCode(dupErr, "23505") {
@@ -653,9 +647,7 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		defer tcancel()
 		const renameSQL = `ALTER TABLE prisma_mig_target RENAME COLUMN title TO heading`
 		if _, err := c.Exec(tctx, renameSQL); err != nil {
-			globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "ALTER TABLE RENAME COLUMN", ep.kind,
-				renameSQL, "renames column title to heading", formatPGError(err))
-			return
+			t.Fatalf("%s: %v", renameSQL, err)
 		}
 		var heading string
 		if err := c.QueryRow(tctx, `SELECT heading FROM prisma_mig_target WHERE id = 1`).Scan(&heading); err != nil || unquoteWireText(heading) != "initial" {
@@ -670,9 +662,11 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		defer tcancel()
 		const alterTypeSQL = `ALTER TABLE prisma_mig_target ALTER COLUMN score TYPE DOUBLE PRECISION`
 		if _, err := c.Exec(tctx, alterTypeSQL); err != nil {
-			globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "ALTER TABLE ALTER COLUMN TYPE", ep.kind,
-				alterTypeSQL, "widens score column from INTEGER to DOUBLE PRECISION", formatPGError(err))
-			return
+			t.Fatalf("%s: %v", alterTypeSQL, err)
+		}
+		_, dupErr := c.Exec(tctx, `INSERT INTO prisma_mig_target (id, heading, score) VALUES (3, 'dup', 10.0)`)
+		if !isPGErrorCode(dupErr, "23505") {
+			t.Fatalf("duplicate after ALTER TYPE = %v, want SQLSTATE 23505", dupErr)
 		}
 		globalORMScorecard.pass(orm, "ALTER Migrations", "ALTER TABLE ALTER COLUMN TYPE", ep.kind, alterTypeSQL)
 	})
@@ -689,9 +683,7 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 			`ALTER TABLE prisma_mig_target ALTER COLUMN score DROP DEFAULT`,
 		} {
 			if _, err := c.Exec(tctx, stmt); err != nil {
-				globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "ALTER COLUMN SET/DROP DEFAULT & NOT NULL", ep.kind,
-					stmt, "modifies column default and nullability constraint", formatPGError(err))
-				return
+				t.Fatalf("%s: %v", stmt, err)
 			}
 		}
 		globalORMScorecard.pass(orm, "ALTER Migrations", "ALTER COLUMN SET/DROP DEFAULT & NOT NULL", ep.kind, seqSQL)
@@ -709,9 +701,7 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		defer tcancel()
 		const dropSQL = `ALTER TABLE prisma_mig_drop DROP COLUMN drop_me`
 		if _, err := c.Exec(tctx, dropSQL); err != nil {
-			globalORMScorecard.knownGap(t, orm, "ALTER Migrations", "ALTER TABLE DROP COLUMN", ep.kind,
-				dropSQL, "drops column drop_me on populated table", formatPGError(err))
-			return
+			t.Fatalf("%s: %v", dropSQL, err)
 		}
 		globalORMScorecard.pass(orm, "ALTER Migrations", "ALTER TABLE DROP COLUMN", ep.kind, dropSQL)
 	})

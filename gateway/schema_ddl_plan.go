@@ -1332,9 +1332,13 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 				return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, colName, table, genCol)
 			}
 			if oldKind != newKind || usingSQL != "" {
-				for _, index := range current.indexDescriptors() {
-					if index.Table == table && index.Flags&IndexGlobal != 0 && slices.Contains(index.Paths, ptr) {
-						return nil, false, fmt.Errorf("%w: cannot alter type of globally indexed column %q of table %q", sqldriver.ErrDependentObjects, colName, table)
+				// Integers and numbers share the same canonical ordered key.
+				// Widening without USING leaves existing entries and routes intact.
+				if oldKind != sqlast.TypeInteger || newKind != sqlast.TypeNumber || usingSQL != "" {
+					for _, index := range current.indexDescriptors() {
+						if index.Table == table && index.Flags&IndexGlobal != 0 && slices.Contains(index.Paths, ptr) {
+							return nil, false, fmt.Errorf("%w: cannot alter type of globally indexed column %q of table %q", sqldriver.ErrDependentObjects, colName, table)
+						}
 					}
 				}
 				for _, fk := range ct.ForeignKeys {
