@@ -50,3 +50,42 @@ func BenchmarkSchemaJob(b *testing.B) {
 		j.Finish(Seal(c))
 	}
 }
+
+func TestSchemaJobNestedAdmission(t *testing.T) {
+	var r, other Registry
+	ctx, j := r.Start(t.Context(), "owner", "a", "CREATE TABLE")
+	if r.Committing(ctx, "owner", "a") || Seal(ctx) != nil {
+		t.Fatal("job must be sealed before accepting nested statements")
+	}
+	if !r.Committing(ctx, "owner", "a") || r.Committing(ctx, "other", "a") || r.Committing(ctx, "owner", "b") || other.Committing(ctx, "owner", "a") {
+		t.Fatal("nested statement must match registry, owner and target")
+	}
+	j.Finish(nil)
+	if r.Committing(ctx, "owner", "a") {
+		t.Fatal("finished job still admitted nested work")
+	}
+}
+
+func TestSchemaJobReuse(t *testing.T) {
+	var r Registry
+	var j Job
+	ctx := t.Context()
+	if !r.TryStartSealed(ctx, &j, "u", "a", "TRUNCATE") || r.Cancel("u", j.ID) || r.TryStartSealed(ctx, &j, "u", "a", "TRUNCATE") {
+		t.Fatal("sealed job must preserve exclusive admission")
+	}
+	id := j.ID
+	j.Finish(nil)
+	if !r.TryStartSealed(ctx, &j, "v", "b", "TRUNCATE") {
+		t.Fatal("reuse failed")
+	}
+	j.Finish(context.Canceled)
+	a, b := r.List("u"), r.List("v")
+	if len(a) != 1 || a[0].ID != id || a[0].Table != "a" || a[0].State != "succeeded" || len(b) != 1 || b[0].Table != "b" || b[0].State != "failed" || b[0].ID == id {
+		t.Fatal(a, b)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if r.TryStartSealed(cancelled, &j, "u", "a", "TRUNCATE") {
+		t.Fatal("admitted cancelled job")
+	}
+}
