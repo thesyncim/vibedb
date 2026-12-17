@@ -864,6 +864,10 @@ func (rep *sequentialSchemaReplica) BuildSchemaShadow(ctx context.Context, reque
 	}
 	shadow, err := rep.apply.BuildReplicatedSchemaDDLShadow(ctx, request.Operation, sql, 1<<16, 16<<20)
 	if err == nil && rep.fixture.afterShadow != nil {
+		// Pause the coordinator after replica work. A separate control
+		// connection must still be able to discard the completed shadow.
+		rep.mu.Unlock()
+		defer rep.mu.Lock()
 		rep.fixture.afterShadow()
 	}
 	return shadow.NoOp, err
@@ -1418,7 +1422,9 @@ func TestGatewaySchemaDDLIndependentQueues(t *testing.T) {
 	q.endRecovery()
 }
 
-func TestSchemaJobCancelAfterShadowRF3(t *testing.T) {
+func TestSchemaJobCancelAfterShadowRF3(t *testing.T)   { testShadowInterruption(t, false) }
+func TestSchemaJobTakeoverAfterShadowRF3(t *testing.T) { testShadowInterruption(t, true) }
+func testShadowInterruption(t *testing.T, takeover bool) {
 	f := newSequentialSchemaFixture(t)
 	owner := dbjob.Registry{Store: f.authority, Coordinator: "owner"}
 	peer := dbjob.Registry{Store: f.authority, Coordinator: "peer"}
@@ -1456,15 +1462,32 @@ func TestSchemaJobCancelAfterShadowRF3(t *testing.T) {
 	if err != nil || len(jobs) != 1 || jobs[0].ID != j.ID {
 		t.Fatalf("jobs=%+v err=%v", jobs, err)
 	}
-	if ok, err := peer.RequestCancel(ctx, "alice", j.ID); !ok || err != nil {
+	expected := "cancelled"
+	if takeover {
+		expected = "interrupted"
+		m := dbjob.Monitor{Registry: &peer}
+		var abandoned dbjob.Record
+		start := time.Now()
+		for _, now := range []time.Time{start, start.Add(time.Minute)} {
+			if err := m.Tick(ctx, now, func(rec dbjob.Record) bool { abandoned = rec; return true }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if abandoned.ID != j.ID {
+			t.Fatal("missing takeover")
+		}
+		if err := peer.RecoverOne(ctx, abandoned, func(c context.Context, rec dbjob.Record) error { return f.runtime.discardShadows(c, rec.Checkpoint) }); err != nil {
+			t.Fatal(err)
+		}
+	} else if ok, err := peer.RequestCancel(ctx, "alice", j.ID); !ok || err != nil {
 		t.Fatalf("cancel=%v err=%v", ok, err)
 	}
 	close(resume)
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	if err := <-done; !errors.Is(err, context.Canceled) && !errors.Is(err, dbjob.ErrJobLost) {
 		t.Fatalf("result=%v", err)
 	}
 	jobs, err = peer.Inspect(ctx, "alice")
-	if err != nil || len(jobs) != 1 || jobs[0].State != "cancelled" {
+	if err != nil || len(jobs) != 1 || jobs[0].State != expected {
 		t.Fatalf("jobs=%+v err=%v", jobs, err)
 	}
 	if err := f.runtime.Execute(ctx, "CREATE INDEX new_score ON prisma_mig_target (score)"); err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -11,83 +12,236 @@ import (
 	"sync"
 )
 
-// FileStore is owned by the catalog writer lease. The digest covers the
-// complete directory. A short write never replaces the published file.
+// The catalog writer lease protects the file. Alternate page-aligned slots
+// so a torn write cannot destroy the previous synced revision. Only the
+// encoded prefix of each slot is written. The gap stays sparse.
+const header = sha256.Size + 4
+const slotSize = MaxBytes + 4096
+
 type FileStore struct {
-	Path    string
-	mu      sync.Mutex
-	current []byte
+	Path                    string
+	mu                      sync.Mutex
+	file                    *os.File
+	slot                    int
+	current, scratch, image []byte
+	rows                    []Record
+	dir                     directory
+	closed                  bool
+	fault                   error
 }
 
-func (f *FileStore) LoadJobs(ctx context.Context) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (f *FileStore) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.readLocked()
+	f.closed = true
+	if f.file == nil {
+		return nil
+	}
+	err := f.file.Close()
+	f.file = nil
+	return err
 }
-func (f *FileStore) readLocked() ([]byte, error) {
-	if f.current != nil {
-		return f.current, nil
+func (f *FileStore) LoadJobs(ctx context.Context) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.open(ctx, false); err != nil {
+		return nil, err
 	}
-	file, err := os.Open(f.Path)
+	// Inspectors can retain strings beyond the next two commits.
+	return bytes.Clone(f.current), nil
+}
+func (f *FileStore) open(ctx context.Context, create bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.closed {
+		return os.ErrClosed
+	}
+	if f.fault != nil {
+		return f.fault
+	}
+	if f.file != nil {
+		return nil
+	}
+	file, err := os.OpenFile(f.Path, os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		if !create {
+			return nil
+		}
+		file, err = os.OpenFile(f.Path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		f.file = file
+		// Persist the directory entry once, before acknowledging any commits.
+		parent, err := os.Open(filepath.Dir(f.Path))
+		if err == nil {
+			err = errors.Join(parent.Sync(), parent.Close())
+		}
+		f.fault = err
+		return err
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, MaxBytes+sha256.Size+1))
+	f.file = file
+	f.fault = f.restore()
+	return f.fault
+}
+func (f *FileStore) restore() error {
+	st, err := f.file.Stat()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(raw) <= sha256.Size || len(raw) > MaxBytes+sha256.Size {
-		return nil, ErrJobDirectory
+	if st.Size() == 0 {
+		return nil
 	}
-	sum := sha256.Sum256(raw[sha256.Size:])
-	if !bytes.Equal(raw[:sha256.Size], sum[:]) {
-		return nil, ErrJobDirectory
+	if st.Size() > slotSize+header+MaxBytes {
+		return ErrJobDirectory
 	}
-	f.current = raw[sha256.Size:]
-	return f.current, nil
+	var best uint64
+	for i := range 2 {
+		off := int64(i * slotSize)
+		if st.Size() <= off {
+			break
+		}
+		var h [header]byte
+		if _, err := f.file.ReadAt(h[:], off); err != nil {
+			if err == io.EOF {
+				continue
+			}
+			return err
+		}
+		size := int64(binary.LittleEndian.Uint32(h[32:]))
+		if size < 13 || size > MaxBytes || off+header+size > st.Size() {
+			continue
+		}
+		raw := make([]byte, size)
+		if _, err := f.file.ReadAt(raw, off+header); err != nil {
+			return err
+		}
+		sum := sha256.Sum256(raw)
+		if !bytes.Equal(h[:32], sum[:]) {
+			continue
+		}
+		var d directory
+		if decode(raw, &d) != nil {
+			return ErrJobDirectory
+		}
+		if d.Revision > best {
+			best = d.Revision
+			f.slot = i
+			f.current = raw
+		}
+	}
+	if best > 0 {
+		return nil
+	}
+	// Pre-slot files consist of one checksum followed by the directory.
+	// Write the first upgrade into slot one, preserving that image.
+	legacy := make([]byte, min(st.Size(), slotSize))
+	if _, err := f.file.ReadAt(legacy, 0); err != nil {
+		return err
+	}
+	if len(legacy) <= 32 {
+		return ErrJobDirectory
+	}
+	raw := legacy[32:]
+	if st.Size() > slotSize {
+		// A torn first upgrade may have extended the old image with a sparse gap.
+		raw = raw[:min(len(raw), MaxBytes)]
+		var trailing int
+		if err := parseImage(raw, &directory{}, nil, &trailing); err != nil {
+			return err
+		}
+		raw = raw[:len(raw)-trailing]
+	}
+	sum := sha256.Sum256(raw)
+	if !bytes.Equal(legacy[:32], sum[:]) || decode(raw, &directory{}) != nil {
+		return ErrJobDirectory
+	}
+	f.current = raw
+	return nil
 }
 func (f *FileStore) SwapJobs(ctx context.Context, old, next []byte) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := f.open(ctx, true); err != nil {
 		return false, err
 	}
-	prior, err := f.readLocked()
-	if err != nil || !bytes.Equal(old, prior) {
-		return false, err
+	if !bytes.Equal(old, f.current) {
+		return false, nil
 	}
-	dir := filepath.Dir(f.Path)
-	file, err := os.CreateTemp(dir, ".schema-jobs-*")
+	if len(next) > MaxBytes || len(next) == 0 {
+		return false, ErrJobDirectory
+	}
+	buf := make([]byte, header+len(next))
+	copy(buf[header:], next)
+	return true, f.write(buf)
+}
+
+func (f *FileStore) update(ctx context.Context, change func(*directory) (bool, error)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.open(ctx, true); err != nil {
+		return err
+	}
+	d := &f.dir
+	*d = directory{}
+	if len(f.current) > 0 {
+		if len(f.current) < 13 {
+			return ErrJobDirectory
+		}
+		n := int(binary.LittleEndian.Uint16(f.current[9:])) + int(binary.LittleEndian.Uint16(f.current[11:])) + 2
+		if n > maxActive+historyLimit+2 {
+			return ErrJobDirectory
+		}
+		if cap(f.rows) < n {
+			f.rows = make([]Record, max(n, historyLimit+4))
+		}
+		if err := decodeInto(f.current, d, f.rows); err != nil {
+			return err
+		}
+	}
+	defer func() { clear(f.rows); *d = directory{} }()
+	changed, err := change(d)
+	if !changed || err != nil {
+		return err
+	}
+	d.Revision++
+	if cap(f.scratch) < header {
+		f.scratch = make([]byte, header, 4096)
+	}
+	raw, err := encodeInto(f.scratch[header:header], d)
 	if err != nil {
-		return false, err
+		return err
 	}
-	name := file.Name()
-	defer os.Remove(name)
-	sum := sha256.Sum256(next)
-	_, err = file.Write(sum[:])
+	if cap(f.scratch) < header+len(raw) {
+		f.scratch = make([]byte, header+len(raw), min(header+MaxBytes, header+len(raw)*2))
+		copy(f.scratch[header:], raw)
+	}
+	return f.write(f.scratch[:header+len(raw)])
+}
+func (f *FileStore) write(buf []byte) error {
+	raw := buf[header:]
+	sum := sha256.Sum256(raw)
+	copy(buf, sum[:])
+	binary.LittleEndian.PutUint32(buf[32:], uint32(len(raw)))
+	target := 1 - f.slot
+	if f.current == nil {
+		target = 0
+	}
+	_, err := f.file.WriteAt(buf, int64(target*slotSize))
 	if err == nil {
-		_, err = file.Write(next)
+		err = f.file.Sync()
 	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if err = errors.Join(err, file.Close()); err != nil {
-		return false, err
-	}
-	if err = os.Rename(name, f.Path); err != nil {
-		return false, err
-	}
-	f.current = next
-	parent, err := os.Open(dir)
 	if err != nil {
-		return false, err
+		f.fault = err
+		return err
 	}
-	return true, errors.Join(parent.Sync(), parent.Close())
+	f.slot = target
+	f.scratch = f.image
+	f.current = raw
+	f.image = buf
+	return nil
 }

@@ -12,6 +12,7 @@ import (
 
 // Store swaps the whole bounded directory at one linearization point. Load
 // must see committed writes, including those from other coordinators.
+// SwapJobs must consume next synchronously or copy it before returning.
 type Store interface {
 	LoadJobs(context.Context) ([]byte, error)
 	SwapJobs(ctx context.Context, old, next []byte) (bool, error)
@@ -25,6 +26,7 @@ type Record struct {
 	Owner       string
 	Coordinator string
 	Checkpoint  string
+	Pulse       uint64
 }
 type directory struct {
 	Revision uint64
@@ -60,6 +62,9 @@ func (d *directory) finish(i int, state string) {
 	d.History = append(d.History, rec)
 }
 func update(ctx context.Context, s Store, change func(*directory) (bool, error)) error {
+	if f, ok := s.(*FileStore); ok {
+		return f.update(ctx, change)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -158,6 +163,22 @@ func (r *Registry) Admit(ctx context.Context, user string, spec Spec) (context.C
 		}
 		return c, j, nil
 	}
+	job, err := r.BeginDurable(ctx, user, spec, false)
+	if err != nil {
+		return ctx, nil, err
+	}
+	jc := &jobContext{Context: ctx, job: job}
+	return jc, &jc.job, nil
+}
+
+// BeginDurable returns a caller-owned handle for operations that do not
+// propagate jobs through context. Immediate DDL can seal on admission.
+// Contended jobs stay cancellable until they reach the head of the queue.
+func (r *Registry) BeginDurable(ctx context.Context, user string, spec Spec, sealed bool) (Job, error) {
+	if r.Store == nil || spec.Kind == "" || spec.Operation == "" {
+		return Job{}, ErrJobDirectory
+	}
+	table, op := spec.Table, spec.Operation
 	var b [8]byte
 	rand.Read(b[:])
 	id := binary.BigEndian.Uint64(b[:])>>1 | 1
@@ -171,10 +192,13 @@ func (r *Registry) Admit(ctx context.Context, user string, spec Spec) (context.C
 					return false, ErrJobDirectory
 				}
 				i = len(d.Active)
-			} else if i < 0 {
+			} else if i < 0 || d.Active[i].Coordinator != r.Coordinator || d.Active[i].State != "queued" {
 				return false, context.Canceled
 			}
 			a.State = "running"
+			if sealed {
+				a.State = "committing"
+			}
 			for _, prev := range d.Active[:i] {
 				if prev.Table == table {
 					a.State = "queued"
@@ -191,6 +215,7 @@ func (r *Registry) Admit(ctx context.Context, user string, spec Spec) (context.C
 			} else if a.State == "queued" {
 				return false, nil
 			} else {
+				a.Pulse = d.Active[i].Pulse
 				d.Active[i] = a
 			}
 			return true, nil
@@ -199,11 +224,10 @@ func (r *Registry) Admit(ctx context.Context, user string, spec Spec) (context.C
 			if !first {
 				err = errors.Join(err, (&Job{entry: entry{Info: a.Info}, registry: r}).Complete(ctx, err))
 			}
-			return ctx, nil, err
+			return Job{}, err
 		}
-		if a.State == "running" {
-			j := &Job{entry: entry{Info: a.Info, owner: user}, registry: r}
-			return context.WithValue(ctx, key{}, j), j, nil
+		if a.State != "queued" {
+			return Job{entry: entry{Info: a.Info, owner: user}, registry: r}, nil
 		}
 		first = false
 		select {
@@ -218,17 +242,26 @@ func (j *Job) Complete(ctx context.Context, result error) error {
 		j.Finish(result)
 		return result
 	}
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
+	var finish context.Context = context.Background()
+	if _, local := j.registry.Store.(*FileStore); !local {
+		var cancel context.CancelFunc
+		finish, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+	}
 	err := update(finish, j.registry.Store, func(d *directory) (bool, error) {
 		i := d.index(j.ID)
 		if i < 0 {
 			return false, nil
 		}
+		if reclaiming(d.Active[i].State) {
+			return false, ErrJobLost
+		}
 		d.Active[i].Progress = max(j.Progress, d.Active[i].Progress)
 		rec := d.Active[i]
 		if rec.Checkpoint != "" && rec.State != "committing" {
-			if rec.State != "cancelling" {
+			if rec.State == "cancelling" {
+				d.Active[i].State = "recovering_cancel"
+			} else {
 				d.Active[i].State = "cleaning"
 			}
 			return true, nil
@@ -277,7 +310,7 @@ func (r *Registry) Attach(ctx context.Context, id uint64, sender string) (contex
 	if err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, key{}, &Job{entry: entry{Info: info}, registry: r}), nil
+	return &jobContext{Context: ctx, job: Job{entry: entry{Info: info}, registry: r}}, nil
 }
 
 func transition(ctx context.Context, j *Job, checkpoint string, seal bool) error {
@@ -287,6 +320,9 @@ func transition(ctx context.Context, j *Job, checkpoint string, seal bool) error
 			return false, ErrJobLost
 		}
 		rec := &d.Active[i]
+		if rec.Coordinator != j.registry.Coordinator {
+			return false, ErrJobLost
+		}
 		if rec.State == "committing" {
 			return false, nil
 		}
@@ -328,7 +364,7 @@ func Cleared(ctx context.Context) error {
 		if i < 0 {
 			return false, nil
 		}
-		if d.Active[i].State == "committing" {
+		if d.Active[i].Coordinator != r.Coordinator || reclaiming(d.Active[i].State) || d.Active[i].State == "committing" {
 			return false, ErrJobLost
 		}
 		d.Active[i].Checkpoint = ""
@@ -350,29 +386,7 @@ func (r *Registry) Recover(ctx context.Context, discard func(context.Context, Re
 		if a.Coordinator != r.Coordinator {
 			continue
 		}
-		if a.Checkpoint != "" && a.State != "committing" {
-			if discard == nil {
-				return ErrJobLost
-			}
-			if err := discard(ctx, a); err != nil {
-				return err
-			}
-		}
-		if err := update(ctx, r.Store, func(d *directory) (bool, error) {
-			i := d.index(a.ID)
-			if i < 0 {
-				return false, nil
-			}
-			state := "interrupted"
-			if d.Active[i].State == "cancelling" {
-				state = "cancelled"
-			}
-			if d.Active[i].State == "committing" {
-				state = "unknown"
-			}
-			d.finish(i, state)
-			return true, nil
-		}); err != nil {
+		if err := r.RecoverOne(ctx, a, discard); err != nil {
 			return err
 		}
 	}
@@ -398,6 +412,9 @@ func (j *Job) Report(ctx context.Context, n uint64) error {
 			return false, ErrJobLost
 		}
 		a := &d.Active[i]
+		if a.Coordinator != j.registry.Coordinator || reclaiming(a.State) {
+			return false, ErrJobLost
+		}
 		if a.State == "cancelling" {
 			return false, context.Canceled
 		}

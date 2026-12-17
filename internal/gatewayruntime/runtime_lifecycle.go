@@ -496,6 +496,9 @@ func (runtime *Runtime) waitOptionalServices() {
 	if runtime.txnRecoveryDone != nil {
 		<-runtime.txnRecoveryDone
 	}
+	if runtime.jobMonitorDone != nil {
+		<-runtime.jobMonitorDone
+	}
 	if runtime.controllerLeaseDone != nil {
 		<-runtime.controllerLeaseDone
 	}

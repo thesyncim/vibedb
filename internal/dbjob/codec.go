@@ -9,18 +9,24 @@ import (
 // Records are length delimited and borrow immutable snapshot bytes. No SQL,
 // session state or pointers are persisted. A version byte precedes counts.
 func encode(d *directory) ([]byte, error) {
+	return encodeInto(nil, d)
+}
+func encodeInto(buf []byte, d *directory) ([]byte, error) {
 	size := 13
 	for _, records := range [][]Record{d.Active, d.History} {
 		for i := range records {
 			a := &records[i]
-			size += 16 + 7*4 + len(a.Kind) + len(a.Table) + len(a.Operation) + len(a.State) + len(a.Owner) + len(a.Coordinator) + len(a.Checkpoint)
+			size += 24 + 7*4 + len(a.Kind) + len(a.Table) + len(a.Operation) + len(a.State) + len(a.Owner) + len(a.Coordinator) + len(a.Checkpoint)
 		}
 	}
 	if size > MaxBytes || len(d.Active) > maxActive || len(d.History) > historyLimit {
 		return nil, ErrJobDirectory
 	}
-	raw := make([]byte, 1, size)
-	raw[0] = 1
+	if cap(buf) < size {
+		buf = make([]byte, size)
+	}
+	raw := buf[:1]
+	raw[0] = 2
 	raw = binary.LittleEndian.AppendUint64(raw, d.Revision)
 	raw = binary.LittleEndian.AppendUint16(raw, uint16(len(d.Active)))
 	raw = binary.LittleEndian.AppendUint16(raw, uint16(len(d.History)))
@@ -29,6 +35,7 @@ func encode(d *directory) ([]byte, error) {
 			a := &records[i]
 			raw = binary.LittleEndian.AppendUint64(raw, a.ID)
 			raw = binary.LittleEndian.AppendUint64(raw, a.Progress)
+			raw = binary.LittleEndian.AppendUint64(raw, a.Pulse)
 			for _, s := range [...]string{a.Kind, a.Table, a.Operation, a.State, a.Owner, a.Coordinator, a.Checkpoint} {
 				raw = binary.LittleEndian.AppendUint32(raw, uint32(len(s)))
 				raw = append(raw, s...)
@@ -41,9 +48,16 @@ func encode(d *directory) ([]byte, error) {
 const maxActive = 256
 
 func decode(raw []byte, d *directory) error {
-	if len(raw) < 13 || len(raw) > MaxBytes || raw[0] != 1 {
+	return decodeInto(raw, d, nil)
+}
+func decodeInto(raw []byte, d *directory, records []Record) error {
+	return parseImage(raw, d, records, nil)
+}
+func parseImage(raw []byte, d *directory, records []Record, remaining *int) error {
+	if len(raw) < 13 || len(raw) > MaxBytes || (raw[0] != 1 && raw[0] != 2) {
 		return ErrJobDirectory
 	}
+	version := raw[0]
 	d.Revision = binary.LittleEndian.Uint64(raw[1:])
 	active := int(binary.LittleEndian.Uint16(raw[9:]))
 	history := int(binary.LittleEndian.Uint16(raw[11:]))
@@ -51,7 +65,12 @@ func decode(raw []byte, d *directory) error {
 		return ErrJobDirectory
 	}
 	raw = raw[13:]
-	records := make([]Record, active+history+2)
+	n := active + history + 2
+	if cap(records) < n {
+		records = make([]Record, n)
+	} else {
+		records = records[:n]
+	}
 	d.Active = records[: active : active+1]
 	d.History = records[active+1 : active+1+history]
 	for _, rows := range [][]Record{d.Active, d.History} {
@@ -63,6 +82,14 @@ func decode(raw []byte, d *directory) error {
 			a.ID = binary.LittleEndian.Uint64(raw)
 			a.Progress = binary.LittleEndian.Uint64(raw[8:])
 			raw = raw[16:]
+			a.Pulse = 0
+			if version == 2 {
+				if len(raw) < 8 {
+					return ErrJobDirectory
+				}
+				a.Pulse = binary.LittleEndian.Uint64(raw)
+				raw = raw[8:]
+			}
 			for _, s := range [...]*string{&a.Kind, &a.Table, &a.Operation, &a.State, &a.Owner, &a.Coordinator, &a.Checkpoint} {
 				if len(raw) < 4 {
 					return ErrJobDirectory
@@ -79,6 +106,10 @@ func decode(raw []byte, d *directory) error {
 				return ErrJobDirectory
 			}
 		}
+	}
+	if remaining != nil {
+		*remaining = len(raw)
+		return nil
 	}
 	if len(raw) != 0 {
 		return ErrJobDirectory

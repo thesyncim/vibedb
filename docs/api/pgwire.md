@@ -162,12 +162,27 @@ still depends on the caller committing that transaction.
 
 The directory keeps active jobs and the last 32 outcomes across users,
 filtered by visibility. Memory history lasts for the database lifetime.
-Disk databases persist a companion `.jobs` file. Gateways share a replicated
-directory. When a coordinator restarts, it cleans up tracked private builds
-and records abandoned work as `interrupted` or `cancelled`. If publication
-had begun, `unknown` means to check the catalog or backup status before
-retrying. Recovery does not replay SQL or resume a disconnected input stream.
+Disk databases alternate between two checksummed slots in a sparse
+`.jobs` file. Reopening selects the newest intact revision. Immediate local
+DDL syncs admission and commit intent together, then syncs the outcome.
+Cancellable work records the publication boundary separately.
 
+### Coordinator failure
+
+Cluster gateways inspect the replicated directory every five seconds.
+A gateway with active jobs renews them together in one catalog write.
+A peer that observes the same owner and renewal value for 30 seconds can
+claim recovery through a conditional catalog write. A concurrent renewal
+or publication invalidates that claim. Recovery requires catalog quorum
+and the appropriate authority to clean up private replica state.
+
+The recovering gateway releases abandoned queue entries and discards
+tracked private builds. A failed cleanup stays visible for retry. Once
+cleanup finishes, the result is `interrupted` or `cancelled`. If publication
+had already begun, `unknown` means to check the catalog or backup status
+before retrying. Takeover recovers the job record and private state.
+It does not replay SQL, resume a disconnected input stream or change
+the configured DDL routing endpoint.
 
 | Operation | What to check |
 | --- | --- |

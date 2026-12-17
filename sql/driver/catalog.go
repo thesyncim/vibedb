@@ -2622,6 +2622,9 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	d.closed = true
 	d.closedAtomic.Store(true)
+	if f, ok := d.jobs.Store.(*dbjob.FileStore); ok {
+		result = errors.Join(result, f.Close())
+	}
 	if err := d.flushHNSWIndexesLocked(); err != nil {
 		result = errors.Join(result, err)
 	}

@@ -326,6 +326,7 @@ type Runtime struct {
 	splitControllerDone             <-chan struct{}
 	txnRecoveryDone                 <-chan struct{}
 	controllerLeaseDone             <-chan struct{}
+	jobMonitorDone                  <-chan struct{}
 	hotShardDone                    <-chan struct{}
 	metricsDone                     <-chan struct{}
 	routeSeedDone                   <-chan struct{}

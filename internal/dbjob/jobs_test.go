@@ -66,7 +66,11 @@ func TestDurableRecovery(t *testing.T) {
 	if err = Seal(c); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Store.(*FileStore).Close(); err != nil {
+		t.Fatal(err)
+	}
 	reopened := Registry{Store: &FileStore{Path: path}}
+	defer reopened.Store.(*FileStore).Close()
 	if err := reopened.Recover(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +86,7 @@ func BenchmarkJobLifecycle(b *testing.B) {
 			var r Registry
 			if mode == "file" {
 				r.Store = &FileStore{Path: b.TempDir() + "/history"}
+				defer r.Store.(*FileStore).Close()
 			}
 			ctx := b.Context()
 			run := func() {
@@ -107,6 +112,7 @@ func BenchmarkJobLifecycle(b *testing.B) {
 func TestBackupAndImportShareDirectory(t *testing.T) {
 	ctx := t.Context()
 	s := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer s.Close()
 	a := Registry{Store: s, Coordinator: "node-a"}
 	b := Registry{Store: s, Coordinator: "node-b"}
 	c, j, err := a.Admit(ctx, "", Spec{Kind: Backup, Operation: "BACKUP"})
@@ -192,6 +198,7 @@ func TestSchemaJobReuse(t *testing.T) {
 func TestForwardJobSender(t *testing.T) {
 	ctx := t.Context()
 	store := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer store.Close()
 	sender := Registry{Store: store, Coordinator: "origin"}
 	worker := Registry{Store: store, Coordinator: "executor"}
 	c, j, err := sender.Begin(ctx, "alice", "t", "CREATE INDEX")
@@ -226,5 +233,35 @@ func BenchmarkJobSealedReuse(b *testing.B) {
 			b.Fatal("unexpected contention")
 		}
 		j.Finish(nil)
+	}
+}
+
+func BenchmarkFileCommit(b *testing.B) {
+	for _, mode := range []string{"immediate", "cancellable"} {
+		b.Run(mode, func(b *testing.B) {
+			f := &FileStore{Path: b.TempDir() + "/jobs"}
+			defer f.Close()
+			r := Registry{Store: f}
+			ctx := b.Context()
+			run := func() {
+				j, err := r.BeginDurable(ctx, "alice", Spec{Schema, "scores", "CREATE INDEX"}, mode == "immediate")
+				if err != nil {
+					b.Fatal(err)
+				}
+				if mode == "cancellable" {
+					err = j.Seal(ctx)
+				}
+				if err := j.Complete(ctx, err); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for range historyLimit {
+				run()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				run()
+			}
+		})
 	}
 }
