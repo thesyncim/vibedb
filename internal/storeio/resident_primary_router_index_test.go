@@ -178,3 +178,28 @@ func BenchmarkResidentBucketIndexPersistentEditScaling(b *testing.B) {
 		})
 	}
 }
+
+func TestResidentBucketIndexPinnedTabletZero(t *testing.T) {
+	var index *residentBucketIndex
+	for _, pair := range [][2]uint32{{0, 0}, {0, 1}, {0, 15}, {0, 16}, {0, 4095}, {1, 0}, {0, 17}} {
+		id, entry := residentBucketTestEntry(t, pair[0], pair[1])
+		prev := index
+		var err error
+		index, err = index.set(id, entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := prev.lookup(id); ok {
+			t.Fatal("old index changed")
+		}
+		if set, ok := prev.tabletLocals(pair[0]); ok && set.contains(pair[1]) {
+			t.Fatal("old membership changed")
+		}
+		if got, ok := index.lookup(id); !ok || got.cell != entry.cell {
+			t.Fatal("missing new route")
+		}
+		if got, ok := index.lookup(0); !ok || got.cell == nil {
+			t.Fatal("lost first route")
+		}
+	}
+}

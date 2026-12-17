@@ -59,6 +59,19 @@ func (c *Table) canAbsorbOverlayIntoBatchCOW(
 	}
 }
 
+// Only the writer uses these buffers. The persistent router owns its
+// fences before commitPrimaryStructural returns. Larger partitions use
+// transient storage instead of enlarging the retained workspace.
+type primaryBatchSplitScratch struct {
+	floors  [2][]byte
+	fence   [128]byte
+	refs    [2]storeio.PageRef
+	retired [1]storeio.PageRef
+	split   primaryLocalizedLeafSplit
+	leaves  []structuralLeaf
+	arena   []byte
+}
+
 func (c *Table) preparePrimaryBatchTopology(
 	_ *fileStoreState,
 	batch *WriteBatch,
@@ -129,7 +142,24 @@ func (c *Table) preparePrimaryBatchTopology(
 		return err
 	}
 	defer path.Release()
-	currentLeaves, err := c.enumeratePathTabletLeaves(&path)
+	if c.batchSplitScratch == nil {
+		c.batchSplitScratch = new(primaryBatchSplitScratch)
+	}
+	scratch := c.batchSplitScratch
+	defer func() { clear(scratch.floors[:]); scratch.split = primaryLocalizedLeafSplit{}; clear(scratch.leaves) }()
+	var currentLeaves []structuralLeaf
+	if !path.directLeaf && path.tablet.AnchorCount() == 1 {
+		count := path.anchor.Count()
+		if cap(scratch.leaves) < count {
+			scratch.leaves = make([]structuralLeaf, min(storeio.SegmentedTabletRouterRowsPerPage, max(16, count*2)))
+		}
+		if scratch.arena == nil {
+			scratch.arena = make([]byte, 0, storeio.SegmentedTabletRouterAnchorPageBytes)
+		}
+		currentLeaves, err = c.enumerateTabletLeavesInto(&path.tablet, scratch)
+	} else {
+		currentLeaves, err = c.enumeratePathTabletLeaves(&path)
+	}
 	if err != nil {
 		return err
 	}
@@ -212,7 +242,10 @@ func (c *Table) preparePrimaryBatchTopology(
 		)
 	}
 
-	floors := make([][]byte, len(cuts)+1)
+	floors := scratch.floors[:]
+	if len(cuts) != 1 {
+		floors = make([][]byte, len(cuts)+1)
+	}
 	floors[0] = currentLeaves[sourceIndex].fence
 	for at, cut := range cuts {
 		position := sort.Search(len(unionKeys), func(i int) bool {
@@ -222,7 +255,10 @@ func (c *Table) preparePrimaryBatchTopology(
 			!bytes.Equal(unionKeys[position], cut) {
 			return storeio.ErrInvalidWrite
 		}
-		floor := make([]byte, len(cut))
+		floor := scratch.fence[:]
+		if len(cuts) != 1 || len(cut) > len(floor) {
+			floor = make([]byte, len(cut))
+		}
 		floor, err = storeio.ShortestPrimaryFence(
 			floor, unionKeys[position-1], cut,
 		)
@@ -232,7 +268,8 @@ func (c *Table) preparePrimaryBatchTopology(
 		floors[at+1] = floor
 	}
 
-	localIDs, ok := primaryBatchTopologyLocalIDs(
+	var pair [2]uint16
+	localIDs, ok := primaryBatchTopologyLocalIDs(pair[:0],
 		currentLeaves, currentLeaves[sourceIndex].localID, len(floors),
 	)
 	if !ok {
@@ -398,7 +435,10 @@ func (c *Table) preparePrimaryBatchTopology(
 				}
 				c.structuralExactOldReady = true
 			}
-			encoded := make([]storeio.PageRef, len(floors))
+			encoded := scratch.refs[:]
+			if len(floors) != 2 {
+				encoded = make([]storeio.PageRef, len(floors))
+			}
 			baseAt := 0
 			for rank := range floors {
 				baseEnd := len(baseRows)
@@ -455,13 +495,14 @@ func (c *Table) preparePrimaryBatchTopology(
 				if !bucketOK {
 					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 				}
-				return nil, []storeio.PageRef{currentLeaves[sourceIndex].ref},
-					&primaryLocalizedLeafSplit{
-						plan: localizedPlan, resident: route, route: path.leafRoute,
-						leftRef: encoded[0], rightRef: encoded[1],
-						rightBucket:  storeio.BucketID(rightBucketU),
-						rightLocalID: localIDs[1], rightFence: floors[1],
-					}, nil
+				scratch.retired[0] = currentLeaves[sourceIndex].ref
+				scratch.split = primaryLocalizedLeafSplit{
+					plan: localizedPlan, resident: route, route: path.leafRoute,
+					leftRef: encoded[0], rightRef: encoded[1],
+					rightBucket:  storeio.BucketID(rightBucketU),
+					rightLocalID: localIDs[1], rightFence: floors[1],
+				}
+				return nil, scratch.retired[:], &scratch.split, nil
 			}
 
 			final := make(
@@ -915,7 +956,7 @@ func primaryBatchTopologyLowerBound(
 	})
 }
 
-func primaryBatchTopologyLocalIDs(
+func primaryBatchTopologyLocalIDs(result []uint16,
 	current []structuralLeaf, source uint16, count int,
 ) ([]uint16, bool) {
 	if count < 1 || count > storeio.TabletLocalIdentityLocalCount {
@@ -926,7 +967,7 @@ func primaryBatchTopologyLocalIDs(
 		id := current[at].localID
 		used[id>>6] |= uint64(1) << (id & 63)
 	}
-	result := make([]uint16, count)
+	result = slices.Grow(result[:0], count)[:count]
 	result[0] = source
 	at := 1
 	for id := 0; id < storeio.TabletLocalIdentityLocalCount && at < count; id++ {

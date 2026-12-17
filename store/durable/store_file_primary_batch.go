@@ -2404,6 +2404,8 @@ func (c *Table) buildPrimaryBatchLeaves(
 	return nil, generation, nil
 }
 
+var errBatchLeafFull = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
+
 // buildPrimaryBatchLeaf renders the base leaf once, linearly merges its sorted
 // rows with the leaf's sorted, deduplicated mutations, places the complete final
 // set once, and encodes one final image. Work is O(base rows + mutations): no
@@ -2554,16 +2556,12 @@ func (c *Table) buildPrimaryBatchLeaf(
 	leaf.finalLen = len(final)
 	if len(final) > storeio.CompactPrimaryStripeMaxRows {
 		c.primaryLeafSplitRequired.Add(1)
-		return c.primaryBatchProspectiveSplitKey(final), errors.Join(
-			ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull,
-		)
+		return c.primaryBatchProspectiveSplitKey(final), errBatchLeafFull
 	}
 	maintainSlots := c.primaryBatchMaintainOverlaySlots(state.root)
 	if len(final) > storeio.CommonPrimaryLeafWideSlots && maintainSlots {
 		c.primaryLeafSplitRequired.Add(1)
-		return c.primaryBatchProspectiveSplitKey(final), errors.Join(
-			ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull,
-		)
+		return c.primaryBatchProspectiveSplitKey(final), errBatchLeafFull
 	}
 	if !leaf.stableSlots &&
 		(len(final) <= storeio.CommonPrimaryLeafWideSlots || maintainSlots) {

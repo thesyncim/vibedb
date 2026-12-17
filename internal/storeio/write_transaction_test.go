@@ -753,3 +753,33 @@ func TestWriteTransactionPreferExactReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteTransactionBestFitRollback(t *testing.T) {
+	c, _, _ := newPortableCommitter(t, 4, 2)
+	defer c.Close()
+	const page = uint64(testSuperblockPageSize)
+	free := []FreeExtent{
+		{Offset: 4 * page, Length: 4 * page, RetiredGeneration: 1},
+		{Offset: 9 * page, Length: 2 * page, RetiredGeneration: 1},
+		{Offset: 12 * page, Length: 2 * page, RetiredGeneration: 1},
+	}
+	original := slices.Clone(free)
+	tx, err := BeginWriteTransaction(c, nil, 2, WriteTransactionOptions{
+		StoreID: testStoreID, Generation: 3, PageSize: testSuperblockPageSize, FileEnd: 14 * page, NextLogicalID: 2,
+		Reusable: free, ReuseJournal: make([]ReuseEdit, 0, 2), PreferExactReuse: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []uint64{13 * page, 12 * page} {
+		p, err := tx.Allocate(PageOverflow, testSuperblockPageSize, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Ref().Offset != want {
+			t.Fatalf("offset %d, want %d", p.Ref().Offset, want)
+		}
+	}
+	if err := tx.Abort(); err != nil || !slices.Equal(free, original) {
+		t.Fatalf("rollback %v: %v", err, free)
+	}
+}

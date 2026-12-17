@@ -1612,7 +1612,7 @@ func stagePrimaryExactCatalog(
 	staged []primaryExactStagedLeaf,
 	pages []storeio.PageRef,
 ) (storeio.PageRef, []storeio.PageRef, error) {
-	var local [8]storeio.PrimaryExactCatalogEntry
+	var local [96]storeio.PrimaryExactCatalogEntry
 	entries := local[:0]
 	if len(staged) > cap(entries) {
 		entries = make([]storeio.PrimaryExactCatalogEntry, len(staged))

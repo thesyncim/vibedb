@@ -296,6 +296,17 @@ func AppendIndexTermLeaf(
 func (scratch *IndexTermLeafBuilder) Append(
 	dst []byte, storeID [16]byte, terms []IndexTermLeafTerm,
 ) ([]byte, error) {
+	return scratch.appendTermLeaf(dst, storeID, terms, nil)
+}
+
+// AppendReusing selects one retired, exclusively owned buffer after the
+// dense encoding size is known. Unused buffers remain available for the
+// rest of this fold. The caller supplies only disjoint writable images.
+func (scratch *IndexTermLeafBuilder) AppendReusing(spares *[][]byte, storeID [16]byte, terms []IndexTermLeafTerm) ([]byte, error) {
+	return scratch.appendTermLeaf(nil, storeID, terms, spares)
+}
+
+func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte, terms []IndexTermLeafTerm, spares *[][]byte) ([]byte, error) {
 	original := dst
 	if len(terms) == 0 || len(terms) > int(^uint16(0)) {
 		return original, fmt.Errorf("%w: exact-term leaf term count", ErrInvalidWrite)
@@ -394,11 +405,14 @@ func (scratch *IndexTermLeafBuilder) Append(
 	}
 	globalDirect := selectIndexTermLeafGlobalDirect(derived)
 	if globalDirect == indexTermLeafNoDirectBlock {
-		if out, ok := appendDenseLeaf(dst, derived, keyBytes); ok {
+		if out, ok := appendDenseLeaf(dst, derived, keyBytes, spares); ok {
 			return out, nil
 		}
 	}
 
+	if spares != nil && len(*spares) > 0 {
+		dst = takeRetiredLeaf(spares, len(*spares)-1)
+	}
 	dictionaries := scratch.dictionaries[:0]
 	postingBytes := 0
 	for i := range derived {

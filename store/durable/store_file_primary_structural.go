@@ -164,6 +164,10 @@ func (c *Table) enumeratePathTabletLeaves(
 func (c *Table) enumerateTabletLeaves(
 	tablet *storeio.GlobalTabletCatalogTabletRootView,
 ) ([]structuralLeaf, error) {
+	return c.enumerateTabletLeavesInto(tablet, nil)
+}
+
+func (c *Table) enumerateTabletLeavesInto(tablet *storeio.GlobalTabletCatalogTabletRootView, scratch *primaryBatchSplitScratch) ([]structuralLeaf, error) {
 	anchorCount := tablet.AnchorCount()
 	// One allocation owns the leaf descriptors and one normally owns every
 	// flattened fence. Anchor images are prefix-compressed, so adversarial long
@@ -171,14 +175,15 @@ func (c *Table) enumerateTabletLeaves(
 	// geometrically rather than allocating one object per leaf. Each fence slice
 	// remains owned even if a later growth moves the current arena, which is
 	// load-bearing because this structural transaction retires the source pages.
-	leaves := make(
-		[]structuralLeaf, 0,
-		anchorCount*storeio.SegmentedTabletRouterRowsPerPage,
-	)
-	fenceArena := make(
-		[]byte, 0,
-		anchorCount*storeio.SegmentedTabletRouterAnchorPageBytes,
-	)
+	var leaves []structuralLeaf
+	var fenceArena []byte
+	if scratch != nil && anchorCount == 1 {
+		leaves = scratch.leaves[:0]
+		fenceArena = scratch.arena[:0]
+	} else {
+		leaves = make([]structuralLeaf, 0, anchorCount*storeio.SegmentedTabletRouterRowsPerPage)
+		fenceArena = make([]byte, 0, anchorCount*storeio.SegmentedTabletRouterAnchorPageBytes)
+	}
 	for anchorRank := 0; anchorRank < anchorCount; anchorRank++ {
 		route, ok := tablet.AnchorAt(anchorRank)
 		if !ok {

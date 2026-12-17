@@ -645,7 +645,8 @@ type Table struct {
 	// structuralRows is reused row scratch for leaf re-encoding. Its
 	// records borrow the source leaf page and are valid only while that page is
 	// leased inside the structural transaction.
-	structuralRows []storeio.CommonPrimaryLeafRecord
+	structuralRows    []storeio.CommonPrimaryLeafRecord
+	batchSplitScratch *primaryBatchSplitScratch
 	// topologyUnionKeys, topologyCuts, topologyAdditions, and topologyStarts are
 	// writer-lock-owned scratch reused by planPrimaryBatchTopologyCuts to avoid
 	// per-split heap allocations.

@@ -1588,7 +1588,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 		rootEntries = make([]storeio.PrimaryExactRootEntry, len(exact))
 	}
 	rootEntries = rootEntries[:len(exact)]
-	stagedScratch := make([]primaryExactStagedLeaf, 0, 16)
+	stagedScratch := make([]primaryExactStagedLeaf, 0, 96)
 	for indexID := range exact {
 		resident := &exact[indexID]
 		if !resident.present() {

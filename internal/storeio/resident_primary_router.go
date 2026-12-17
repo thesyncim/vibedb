@@ -490,7 +490,9 @@ func (r *ResidentPrimaryRouter) SplitLeaf(
 		r.Len() == maxIntValue/residentPrimaryRouterWords {
 		return nil, fmt.Errorf("%w: resident split capacity", ErrInvalidWrite)
 	}
-	left := newResidentRouteEntry(r.fence(int(route.rank)), leftRef, route.Bucket)
+	// The old fence is immutable and already owned by the router.
+	left := newResidentRouteEntry(nil, leftRef, route.Bucket)
+	left.fence = r.fence(int(route.rank))
 	right := newResidentRouteEntry(rightFence, rightRef, rightBucket)
 	next := r.replacePersistent(int(route.rank), []residentRouteEntry{left, right}, generation)
 	next.buildNS = time.Since(started).Nanoseconds()
