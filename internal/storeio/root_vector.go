@@ -11,7 +11,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 )
 
 const (
@@ -134,8 +133,6 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 
 	identity := rootVectorIdentityCommitment(vector.Members)
 	copy(dst[rootVectorIdentityOffset:rootVectorIdentityOffset+sha256.Size], identity[:])
-	rootCommitment := rootVectorRootsCommitment(vector)
-	copy(dst[rootVectorRootCommitmentOffset:rootVectorRootCommitmentOffset+sha256.Size], rootCommitment[:])
 
 	for index, member := range vector.Members {
 		descriptorOffset := rootVectorDescriptorOffset + index*RootVectorMemberBytes
@@ -147,6 +144,8 @@ func EncodeRootVectorBank(dst []byte, vector RootVector) ([]byte, error) {
 			return nil, fmt.Errorf("%w: member %d root: %v", ErrRootVectorCorrupt, index, err)
 		}
 	}
+	rootCommitment := rootVectorRootsCommitment(vector, dst)
+	copy(dst[rootVectorRootCommitmentOffset:rootVectorRootCommitmentOffset+sha256.Size], rootCommitment[:])
 	checksum := rootVectorChecksum(dst)
 	copy(dst[rootVectorChecksumOffset:rootVectorReservedOffset], checksum[:])
 	return dst, nil
@@ -218,7 +217,7 @@ func DecodeRootVectorBank(src []byte) (RootVector, error) {
 	if !bytes.Equal(src[rootVectorIdentityOffset:rootVectorIdentityOffset+sha256.Size], identity[:]) {
 		return RootVector{}, fmt.Errorf("%w: member identity commitment", ErrRootVectorIdentity)
 	}
-	rootCommitment := rootVectorRootsCommitment(vector)
+	rootCommitment := rootVectorRootsCommitment(vector, nil)
 	if !bytes.Equal(src[rootVectorRootCommitmentOffset:rootVectorRootCommitmentOffset+sha256.Size], rootCommitment[:]) {
 		return RootVector{}, fmt.Errorf("%w: root commitment", ErrRootVectorCorrupt)
 	}
@@ -367,8 +366,6 @@ func validateRootVector(vector RootVector) error {
 	if len(vector.Members) == 0 || len(vector.Members) > RootVectorMaxMembers {
 		return fmt.Errorf("%w: member count %d", ErrRootVectorMember, len(vector.Members))
 	}
-	ordered := slices.Clone(vector.Members)
-	slices.SortFunc(ordered, compareRootVectorMembers)
 	for index, member := range vector.Members {
 		if member.NameDigest == ([sha256.Size]byte{}) || member.StoreID == ([16]byte{}) ||
 			member.Root.StoreID != member.StoreID || member.Root.State.StoreID != member.StoreID ||
@@ -386,14 +383,9 @@ func validateRootVector(vector RootVector) error {
 			}
 		}
 	}
-	for index := range vector.Members {
-		if ordered[index].NameDigest != vector.Members[index].NameDigest ||
-			ordered[index].StoreID != vector.Members[index].StoreID ||
-			ordered[index].JournalID != vector.Members[index].JournalID {
+	for i := 1; i < len(vector.Members); i++ {
+		if compareRootVectorMembers(vector.Members[i-1], vector.Members[i]) >= 0 {
 			return fmt.Errorf("%w: noncanonical member order", ErrRootVectorMember)
-		}
-		if index != 0 && compareRootVectorMembers(vector.Members[index-1], vector.Members[index]) == 0 {
-			return fmt.Errorf("%w: duplicate member", ErrRootVectorMember)
 		}
 	}
 	return nil
@@ -421,7 +413,7 @@ func rootVectorIdentityCommitment(members []RootVectorMember) [sha256.Size]byte 
 		_, _ = h.Write(member.JournalID[:])
 	}
 	var result [sha256.Size]byte
-	copy(result[:], h.Sum(nil))
+	h.Sum(result[:0])
 	return result
 }
 
@@ -431,7 +423,7 @@ var (
 	rootVectorChecksumZero [RootVectorBankChecksum]byte
 )
 
-func rootVectorRootsCommitment(vector RootVector) [sha256.Size]byte {
+func rootVectorRootsCommitment(vector RootVector, encoded []byte) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = h.Write(rootVectorRootsDomain)
 	var scalar [8]byte
@@ -444,11 +436,21 @@ func rootVectorRootsCommitment(vector RootVector) [sha256.Size]byte {
 	_, _ = h.Write(vector.Cut.EntryDigest[:])
 	_, _ = h.Write(vector.Cut.Lineage[:])
 	_, _ = h.Write(vector.Cut.GroupID[:])
-	var image [RootVectorRootBytes]byte
-	for _, member := range vector.Members {
+	var image []byte
+	for i, member := range vector.Members {
 		_, _ = h.Write(member.NameDigest[:])
 		_, _ = h.Write(member.StoreID[:])
 		_, _ = h.Write(member.JournalID[:])
+		if encoded != nil {
+			// The encoder just wrote the canonical image. The decoder still
+			// reconstructs it independently to verify the commitment.
+			start := rootVectorDescriptorOffset + len(vector.Members)*RootVectorMemberBytes + i*RootVectorRootBytes
+			_, _ = h.Write(encoded[start : start+RootVectorRootBytes])
+			continue
+		}
+		if image == nil {
+			image = make([]byte, RootVectorRootBytes)
+		}
 		if _, err := EncodeInlineSuperblock(image[:], member.Root); err != nil {
 			// validateRootVector has already checked the root. A zero image here
 			// makes the commitment deterministic even if a future caller bypasses

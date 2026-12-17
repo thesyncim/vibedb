@@ -58,6 +58,10 @@ type ExactRootVectorCheckpoint struct {
 // zero member count is allowed only for a new empty file; existing files always
 // prove their member count from a complete bank before returning.
 func OpenExactRootVectorCheckpoint(path string, memberCount int) (*ExactRootVectorCheckpoint, error) {
+	return openExactRootVectorCheckpoint(path, memberCount, false)
+}
+
+func openExactRootVectorCheckpoint(path string, memberCount int, exclusive bool) (*ExactRootVectorCheckpoint, error) {
 	if path == "" || filepath.Base(path) == "." || filepath.Base(path) == ".." {
 		return nil, ErrExactRootVectorPath
 	}
@@ -71,7 +75,7 @@ func OpenExactRootVectorCheckpoint(path string, memberCount int) (*ExactRootVect
 	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	created := err == nil
-	if errors.Is(err, os.ErrExist) {
+	if !exclusive && errors.Is(err, os.ErrExist) {
 		file, err = os.OpenFile(path, os.O_RDWR, 0)
 	}
 	if err != nil {
@@ -225,17 +229,20 @@ func (c *ExactRootVectorCheckpoint) Read() (RootVector, []RootVectorMemberFloor,
 	return c.readLocked()
 }
 
+// Bound retained scratch to small checkpoints. Larger banks are transient.
+var rootBankPool = sync.Pool{New: func() any { return new([4 * storeio.InlineSuperblockSize]byte) }}
+
 // Publish captures a complete vector in both banks. The first write leaves the
 // previous complete bank untouched; the second write is the same vector at the
 // next sequence. If power fails after either write, SelectRootVectorBanks still
 // returns one complete coherent vector and floors remain conservative.
 func (c *ExactRootVectorCheckpoint) Publish(vector RootVector) error {
-	return c.publish(vector, 1)
+	return c.publish(vector, 1, false)
 }
 
 // A replacement file continues the sequence of the checkpoint it supersedes.
 // Only a new checkpoint lineage starts at one.
-func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence uint64) error {
+func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence uint64, staging bool) error {
 	if c == nil {
 		return ErrExactRootVectorClosed
 	}
@@ -254,7 +261,15 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	// Validate before touching the file. Reuse this buffer for both synchronous
 	// writes, including the first bank of a new or replacement checkpoint.
 	vector.Sequence = initialSequence
-	buf, err := storeio.EncodeRootVectorBank(make([]byte, bankBytes), vector)
+	var buf []byte
+	if bankBytes <= 4*storeio.InlineSuperblockSize {
+		block := rootBankPool.Get().(*[4 * storeio.InlineSuperblockSize]byte)
+		defer rootBankPool.Put(block)
+		buf = block[:bankBytes]
+	} else {
+		buf = make([]byte, bankBytes)
+	}
+	buf, err = storeio.EncodeRootVectorBank(buf, vector)
 	if err != nil {
 		return err
 	}
@@ -263,6 +278,9 @@ func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence u
 	}
 	if c.bankBytes != 0 && c.bankBytes != bankBytes {
 		return fmt.Errorf("%w: bank geometry", storeio.ErrRootVectorMember)
+	}
+	if staging {
+		return c.stageReplacementLocked(vector, buf)
 	}
 	if c.bankBytes == 0 {
 		return c.writeInitialBanksLocked(vector, buf)
@@ -591,6 +609,40 @@ func (c *ExactRootVectorCheckpoint) writeBankLocked(encoded []byte, slot int) er
 	return nil
 }
 
+// stageReplacementLocked writes an exclusively created, unpublished inode.
+// Recovery ignores this temporary name. Both banks must be durable before
+// rename, so one file sync suffices. The caller syncs the directory after
+// rename. In-place updates still fence each bank separately.
+func (c *ExactRootVectorCheckpoint) stageReplacementLocked(vector RootVector, buf []byte) error {
+	if c.bankBytes != 0 || !c.parentDirty {
+		return storeio.ErrRootVectorCorrupt
+	}
+	slot := int((vector.Sequence - 1) & 1)
+	if err := writeFullAt(c.file, buf, int64(slot*len(buf))); err != nil {
+		return err
+	}
+	vector.Sequence++
+	if _, err := storeio.EncodeRootVectorBank(buf, vector); err != nil {
+		return err
+	}
+	if err := writeFullAt(c.file, buf, int64((slot^1)*len(buf))); err != nil {
+		return err
+	}
+	if err := c.file.Sync(); err != nil {
+		return err
+	}
+	info, err := c.proveEntryLocked()
+	if err != nil {
+		return err
+	}
+	if info.Size() != int64(2*len(buf)) {
+		return storeio.ErrRootVectorCorrupt
+	}
+	c.bankBytes = len(buf)
+	c.parentDirty = false
+	return nil
+}
+
 func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector, buf []byte) error {
 	bankBytes := len(buf)
 	info, err := c.proveEntryLocked()
@@ -616,14 +668,17 @@ func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector, b
 		}
 		c.parentDirty = false
 	}
-	if err := c.writeBankLocked(buf, 0); err != nil {
+	// Recovery can select the odd sequence when the second bank tore.
+	// Keep sequence parity even when the replacement starts on slot one.
+	firstSlot := int((vector.Sequence - 1) & 1)
+	if err := c.writeBankLocked(buf, firstSlot); err != nil {
 		return err
 	}
 	vector.Sequence++
 	if _, err := storeio.EncodeRootVectorBank(buf, vector); err != nil {
 		return err
 	}
-	return c.writeBankLocked(buf, 1)
+	return c.writeBankLocked(buf, firstSlot^1)
 }
 
 func (c *ExactRootVectorCheckpoint) proveEntryLocked() (os.FileInfo, error) {

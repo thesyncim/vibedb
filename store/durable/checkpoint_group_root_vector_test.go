@@ -200,3 +200,56 @@ func BenchmarkRootVectorMembershipReplacement(b *testing.B) {
 		v.Sequence += 2
 	}
 }
+
+func TestRootVectorReplacementAfterTornSecondBank(t *testing.T) {
+	dir := t.TempDir()
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	path := filepath.Join(dir, ExactRootVectorFilename)
+	rv, err := OpenExactRootVectorCheckpoint(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rv != nil {
+			rv.Close()
+		}
+	}()
+	v := exactRootVectorTestVector(t, 4)
+	if err := rv.Publish(v); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rv.file.WriteAt([]byte{0}, int64(rv.bankBytes)); err != nil {
+		t.Fatal(err)
+	}
+	old, _, err := rv.Read()
+	if err != nil || old.Sequence != 1 {
+		t.Fatalf("fallback: %d %v", old.Sequence, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, walBackedMembershipTempFilename), []byte("abandoned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v.Sequence = old.Sequence + 1
+	rv, err = replaceExactRootVectorAtomic(log, rv, path, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := OpenExactRootVectorCheckpoint(path, 0); err == nil {
+		other.Close()
+		t.Fatal("replacement lost writer lease")
+	}
+	if err := rv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rv, err = OpenExactRootVectorCheckpoint(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := rv.Read()
+	if err != nil || got.Sequence != 3 {
+		t.Fatalf("selected sequence %d: %v", got.Sequence, err)
+	}
+}

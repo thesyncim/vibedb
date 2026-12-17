@@ -226,3 +226,28 @@ func TestRootVectorMaximumMemberBankKeepsFinalRoot(t *testing.T) {
 		t.Fatal("maximum-member checksum damaged final complete root")
 	}
 }
+
+func TestRootVectorEncodeReusesBank(t *testing.T) {
+	v := rootVectorTestFixture(t, 4, 5)
+	size, err := RootVectorBankBytes(len(v.Members))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, size)
+	if got := testing.AllocsPerRun(100, func() {
+		v.Sequence++
+		if _, err := EncodeRootVectorBank(buf, v); err != nil {
+			t.Fatal(err)
+		}
+	}); got != 0 {
+		t.Fatalf("root vector encode: %g allocations", got)
+	}
+	out, err := DecodeRootVectorBank(buf)
+	if err != nil || out.Sequence != v.Sequence {
+		t.Fatalf("decode sequence %d: %v", out.Sequence, err)
+	}
+	v.Members[0], v.Members[1] = v.Members[1], v.Members[0]
+	if _, err := EncodeRootVectorBank(buf, v); err == nil {
+		t.Fatal("accepted out-of-order roots")
+	}
+}
