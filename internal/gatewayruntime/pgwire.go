@@ -121,7 +121,7 @@ func startGatewayPostgreSQLWithOptions(
 	if err != nil {
 		return nil, err
 	}
-	return servePGServer(ctx, server, opts, logf, frontend)
+	return servePGServer(ctx, server, opts, logf, frontend, nil)
 }
 
 func preparePGServer(
@@ -240,12 +240,18 @@ func checkPrivatePG(ctx context.Context, server *pgwire.Server, opts PGEndpointO
 	}
 }
 
-func servePGServer(ctx context.Context, server *pgwire.Server, opts PGEndpointOptions, logf func(string, ...any), frontend *frontendAdmission) (*pgwire.Server, error) {
+func servePGServer(ctx context.Context, server *pgwire.Server, opts PGEndpointOptions, logf func(string, ...any), frontend *frontendAdmission, reserved *promotionPort) (*pgwire.Server, error) {
 	database := opts.Database
 	if database == "" {
 		database = defaultPGDatabase
 	}
-	listener, err := net.Listen("tcp", opts.Address)
+	var listener net.Listener
+	var err error
+	if reserved != nil {
+		listener, err = reserved.listen()
+	} else {
+		listener, err = net.Listen("tcp", opts.Address)
+	}
 	if err != nil {
 		_ = server.Close()
 		return nil, err

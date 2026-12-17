@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"errors"
 	"testing"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -31,8 +32,6 @@ func TestPGDumpPreambleGUCsAndDirectives(t *testing.T) {
 		`CREATE EXTENSION IF NOT EXISTS fuzzystrmatch WITH SCHEMA public`,
 		`CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog`,
 		`CREATE INDEX CONCURRENTLY idx_diplomas_ref ON public.diplomas USING btree (canonical_ref)`,
-		`ALTER TABLE ONLY public.diplomas DISABLE TRIGGER ALL`,
-		`ALTER TABLE ONLY public.diplomas ENABLE TRIGGER ALL`,
 	}
 	for _, src := range stmts {
 		stmt, err := sqlast.ParseStatement(src)
@@ -134,6 +133,26 @@ func TestCommentOnParsing(t *testing.T) {
 		}
 		if stmt.Kind != sqlast.KindComment || stmt.Comment == nil {
 			t.Fatalf("Kind(%q) = %v, want Comment", src, stmt.Kind)
+		}
+	}
+}
+
+func TestTriggerDDLFailsClosed(t *testing.T) {
+	for _, src := range []string{
+		`CREATE TRIGGER audit BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION audit_event()`,
+		`CREATE CONSTRAINT TRIGGER audit AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION audit_event()`,
+		`CREATE EVENT TRIGGER audit ON ddl_command_end EXECUTE FUNCTION audit_event()`,
+		`DROP EVENT TRIGGER audit`,
+		`ALTER TABLE ONLY public.events DISABLE TRIGGER ALL`,
+		`ALTER TABLE ONLY public.events ENABLE TRIGGER ALL`,
+		`ALTER TABLE public.events ENABLE ALWAYS TRIGGER audit`,
+		`ALTER TABLE public.events ENABLE REPLICA TRIGGER audit`,
+		`ALTER TABLE public.events ADD COLUMN x int, DISABLE TRIGGER USER`,
+	} {
+		_, err := sqlast.ParseStatement(src)
+		var unsupported *sqlast.FeatureNotSupportedError
+		if !errors.As(err, &unsupported) {
+			t.Fatalf("%s: %v", src, err)
 		}
 	}
 }

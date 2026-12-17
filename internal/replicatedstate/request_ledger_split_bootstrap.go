@@ -1,6 +1,7 @@
 package replicatedstate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -66,12 +67,18 @@ func (m *Machine) BootstrapRequestLedgerSplit(ctx context.Context, source *Machi
 	if err != nil {
 		return zero, err
 	}
+	return m.importLedgerSplit(ctx, pair, drain, j, lhs, rhs, scratch, false)
+}
+
+func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplitPair, drain routegate.DrainRecord, j *RequestLedgerSplitJournal, lhs, rhs *durable.Table, scratch *RequestLedgerSplitScratch, private bool) (RequestLedgerBootstrapProof, error) {
+	var zero RequestLedgerBootstrapProof
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err = m.checkUsable(); err != nil {
+	var err error
+	if err = m.checkUsable(); err != nil && err != ErrLedgerImportPending {
 		return zero, err
 	}
-	if !m.initialized || m.state.Applied != 1 || m.state.LastKind != RecordStaticSnapshot || m.checkpointGroup == nil || !m.checkpointGroup.IsWALBacked() || m.system.Table == lhs || m.system.Table == rhs || m.system.Table == j.Table {
+	if !m.initialized || m.checkpointGroup == nil || !m.checkpointGroup.IsWALBacked() || m.system.Table == lhs || m.system.Table == rhs || m.system.Table == j.Table {
 		return zero, ErrWrongBinding
 	}
 	var image RequestLedgerSplitImage
@@ -92,93 +99,281 @@ func (m *Machine) BootstrapRequestLedgerSplit(ctx context.Context, source *Machi
 	}
 	proof := RequestLedgerBootstrapProof{store: m.system.Table.StoreLineage(), image: image, drain: drain, binding: SplitCaptureBindingDigest(m.state.Binding)}
 	status := proof.GateStatus()
-	if m.state.RequestLedgerRows == 0 && m.routeGate.Status() == (routegate.Status{Epoch: 1}) {
-		if err = m.installLedgerHalf(ctx, image, stage, scratch, status); err != nil {
+	if !private && m.state.Applied > 1 && m.routeGate.Status() == status {
+		return proof, nil
+	}
+	if m.state.Applied != 1 || m.state.LastKind != RecordStaticSnapshot {
+		return zero, ErrWrongBinding
+	}
+	if m.ledgerStageEligible(m.state.Binding) && m.state.RequestLedgerRows == 0 {
+		// The pending identity deliberately omits the future drain. The
+		// envelope remains empty and the private gate remains active until
+		// the frozen source has authenticated the final image.
+		pending := proof
+		pending.drain = routegate.DrainRecord{}
+		marker := ledgerImportStatus(pending.GateStatus())
+		if !scratch.witnessed(m, image, marker) {
+			if err = m.stageLedgerRows(ctx, image, stage, scratch, marker); err != nil {
+				return zero, err
+			}
+			if err = m.verifyChildRows(ctx, image, scratch); err != nil {
+				return zero, err
+			}
+			scratch.rememberChild(m, image, marker)
+		}
+		if private {
+			return zero, nil
+		}
+		if err = m.releaseLedgerChild(ctx, image, status); err != nil {
 			return zero, err
 		}
-	}
-	if m.routeGate.Status() != status {
+		scratch.rememberChild(m, image, status)
+	} else if private || m.routeGate.Status() != status {
 		return zero, ErrInconsistentSnapshot
 	}
-	if err = m.checkpointGroup.Checkpoint(); err != nil {
-		return zero, m.fail(err)
-	}
-	// Read the committed root, excluding the bootstrap envelope itself.
-	// Matching counts alone cannot prove matching contents.
 	if m.state.RequestLedgerRows != image.Rows || m.state.RequestLedgerResidentBytes != image.ResidentBytes || m.state.RequestLedgerReservedBytes != 0 || m.state.RequestLedgerAckRows != image.AckRows || m.state.RequestLedgerAckBytes != image.AckBytes {
 		return zero, ErrInconsistentSnapshot
 	}
-	snap := &scratch.snapshot
-	if err = m.system.Table.SnapshotInto(snap); err != nil {
-		return zero, err
-	}
-	got := RequestLedgerSplitImage{Fence: image.Fence, Parent: image.Parent, Child: image.Child}
-	err = errors.Join(got.stream(ctx, snap, scratch, nil), snap.Close())
-	if err != nil {
-		return zero, err
-	}
-	if got != image {
-		return zero, ErrInconsistentSnapshot
+	if !scratch.witnessed(m, image, status) {
+		if err = m.verifyChildRows(ctx, image, scratch); err != nil {
+			return zero, err
+		}
+		scratch.rememberChild(m, image, status)
 	}
 	return proof, nil
 }
 
-func (m *Machine) installLedgerHalf(ctx context.Context, image RequestLedgerSplitImage, stage *durable.Table, scratch *RequestLedgerSplitScratch, status routegate.Status) error {
-	// Keep one exact-root publication. If the destination cannot hold the
-	// whole half in a transaction, refuse before changing its bootstrap.
-	if image.Rows+1 >= uint64(m.system.Limits.MaxDistinctMutations) || image.Rows+1 >= uint64(m.options.TxnLimits.MaxDocuments) {
-		return ErrInvalidOptions
+type ledgerChildWitness struct {
+	table      *durable.Table
+	generation uint64
+	identity   routegate.Identity
+}
+
+func (s *RequestLedgerSplitScratch) witnessed(m *Machine, image RequestLedgerSplitImage, status routegate.Status) bool {
+	if m.routeGate.Status() != status || m.system.Table.Len() != image.Rows+2 {
+		return false
 	}
-	gate, err := routegate.RestoreMachine(status, m.routeGateMaxRecords, nil)
-	if err != nil {
+	for i := range s.children {
+		w := &s.children[i]
+		if w.table == m.system.Table && w.generation == w.table.Generation() && w.identity == status.Drain.Identity {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *RequestLedgerSplitScratch) rememberChild(m *Machine, image RequestLedgerSplitImage, status routegate.Status) {
+	for i := range s.children {
+		w := &s.children[i]
+		if w.table == nil || w.table == m.system.Table {
+			*w = ledgerChildWitness{m.system.Table, m.system.Table.Generation(), status.Drain.Identity}
+			return
+		}
+	}
+}
+
+func (m *Machine) verifyChildRows(ctx context.Context, image RequestLedgerSplitImage, scratch *RequestLedgerSplitScratch) error {
+	snap := &scratch.snapshot
+	if err := m.system.Table.SnapshotInto(snap); err != nil {
 		return err
 	}
-	head, err := routegate.AppendHead(nil, status)
-	if err != nil {
+	got := RequestLedgerSplitImage{Fence: image.Fence, Parent: image.Parent, Child: image.Child}
+	if err := errors.Join(got.stream(ctx, snap, scratch, nil), snap.Close()); err != nil {
 		return err
 	}
-	next := m.state
-	next.RequestLedgerRows = image.Rows
-	next.RequestLedgerResidentBytes = image.ResidentBytes
-	next.RequestLedgerReservedBytes = image.ReservedBytes
-	next.RequestLedgerAckRows = image.AckRows
-	next.RequestLedgerAckBytes = image.AckBytes
-	envelope, err := AppendState(m.stateEncodeBuf[:0], next)
+	if got != image || m.system.Table.Len() != image.Rows+2 {
+		return ErrInconsistentSnapshot
+	}
+	return nil
+}
+
+// ErrLedgerImportPending blocks ordinary opens and serving during a private import.
+var ErrLedgerImportPending = errors.New("replicatedstate: private ledger bootstrap incomplete")
+
+func ledgerImportStatus(released routegate.Status) routegate.Status {
+	released.Drain.State = routegate.DrainActive
+	released.Epoch = 1
+	released.Revision = 1
+	return released
+}
+func ledgerImportActive(status routegate.Status) bool {
+	return status.Drain.State == routegate.DrainActive && string(status.Drain.Identity[:8]) == ledgerRootDomain
+}
+
+var errLedgerChunkFull = errors.New("ledger import batch full")
+
+// Release is a single metadata transaction. The exact rows have already
+// been verified under m.mu, and the gate prevents concurrent application.
+func (m *Machine) releaseLedgerChild(ctx context.Context, image RequestLedgerSplitImage, status routegate.Status) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	final := m.state
+	final.RequestLedgerRows = image.Rows
+	final.RequestLedgerResidentBytes = image.ResidentBytes
+	final.RequestLedgerReservedBytes = image.ReservedBytes
+	final.RequestLedgerAckRows = image.AckRows
+	final.RequestLedgerAckBytes = image.AckBytes
+	envelope, err := AppendState(m.stateEncodeBuf[:0], final)
 	if err != nil {
 		return err
 	}
 	m.stateEncodeBuf = envelope
-	snap := &scratch.stage
-	if err = stage.SnapshotInto(snap); err != nil {
+	head, err := routegate.AppendHead(nil, status)
+	if err != nil {
 		return err
 	}
-	defer snap.Close()
-	if snap.Len() != image.Rows {
-		return ErrInconsistentSnapshot
+	gate, err := routegate.RestoreMachine(status, m.routeGateMaxRecords, nil)
+	if err != nil {
+		return err
 	}
 	err = m.checkpointGroup.Update(1, m.members, m.options.TxnLimits, func(batch *durable.DatabaseBatch) error {
 		system, e := batch.TableHandle(m.system.Table)
 		if e != nil {
 			return e
 		}
-		// Reauthenticate the pinned bytes used for this write. A stage may
-		// have changed since validation of the frozen pair.
-		got := RequestLedgerSplitImage{Fence: image.Fence, Parent: image.Parent, Child: image.Child}
-		if e = got.stream(ctx, snap, scratch, system.Put); e != nil {
+		if e = system.Put(routeGateHeadKey, head); e != nil {
 			return e
-		}
-		if got != image {
-			return ErrInconsistentSnapshot
-		}
-		if err := system.Put(routeGateHeadKey, head); err != nil {
-			return err
 		}
 		return system.Put(stateKey, envelope)
 	})
 	if err != nil {
 		return err
 	}
+	if err = m.checkpointGroup.Checkpoint(); err != nil {
+		return m.fail(err)
+	}
+	m.state = final
 	m.routeGate = gate
-	m.state = next
+	m.ledgerImporting.Store(false)
 	return nil
 }
+
+// Reconcile the private ledger in bounded transactions. After interruption
+// the gate blocks service. An exact prefix, a partial delta or an obsolete
+// cut may be resumed by comparing against the new authenticated image.
+func (m *Machine) stageLedgerRows(ctx context.Context, image RequestLedgerSplitImage, stage *durable.Table, scratch *RequestLedgerSplitScratch, marker routegate.Status) error {
+	snap := &scratch.stage
+	if err := stage.SnapshotInto(snap); err != nil {
+		return err
+	}
+	defer snap.Close()
+	if err := image.Verify(ctx, snap, scratch); err != nil {
+		return err
+	}
+	head, err := routegate.AppendHead(nil, marker)
+	if err != nil {
+		return err
+	}
+	gate, err := routegate.RestoreMachine(marker, m.routeGateMaxRecords, nil)
+	if err != nil {
+		return err
+	}
+	maxRows := min(m.system.Limits.MaxDistinctMutations, m.options.TxnLimits.MaxDocuments) - 2
+	maxBytes := min(int64(m.system.Limits.MaxBatchBytes), m.options.TxnLimits.MaxBytes) - int64(len(routeGateHeadKey)+len(head))
+	if maxRows <= 0 || maxBytes <= 0 {
+		return ErrInvalidOptions
+	}
+	// Remove rows absent from the desired stage, then upsert differences.
+	for _, remove := range []bool{true, false} {
+		if remove && !m.ledgerImporting.Load() {
+			continue
+		}
+		var after, next []byte
+		for {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			old := &scratch.snapshot
+			if err = m.system.Table.SnapshotInto(old); err != nil {
+				return err
+			}
+			scan := snap
+			if remove {
+				scan = old
+			}
+			more := false
+			err = m.checkpointGroup.Update(1, m.members, m.options.TxnLimits, func(batch *durable.DatabaseBatch) error {
+				system, e := batch.TableHandle(m.system.Table)
+				if e != nil {
+					return e
+				}
+				rows, left := 0, maxBytes
+				scratch.overflow, e = scan.RangeAfterRawBuffer(after, scratch.overflow[:0], func(k, v []byte) error {
+					if cause := ctx.Err(); cause != nil {
+						return cause
+					}
+					if remove {
+						if bytes.Equal(k, stateKey) || bytes.Equal(k, routeGateHeadKey) {
+							return nil
+						}
+						if !image.Child.ownsLedgerKey(k) {
+							return ErrWrongBinding
+						}
+						exists, readErr := snap.ContainsKey(k)
+						if readErr != nil || exists {
+							return readErr
+						}
+						v = nil
+					} else if old.Len() > 2 {
+						raw, found, readErr := old.AppendRaw(scratch.compared[:0], k)
+						if readErr != nil {
+							return readErr
+						}
+						scratch.compared = raw
+						if found && bytes.Equal(raw, v) {
+							return nil
+						}
+					}
+					size := int64(len(k) + len(v))
+					if size > maxBytes {
+						return ErrInvalidOptions
+					}
+					if rows == maxRows || size > left {
+						return errLedgerChunkFull
+					}
+					var writeErr error
+					if remove {
+						writeErr = system.Delete(k)
+					} else {
+						writeErr = system.Put(k, v)
+					}
+					if writeErr != nil {
+						return writeErr
+					}
+					next = append(next[:0], k...)
+					rows++
+					left -= size
+					return nil
+				})
+				if e != nil && e != errLedgerChunkFull {
+					return e
+				}
+				more = e == errLedgerChunkFull
+				if rows == 0 && (remove || m.routeGate.Status() == marker) {
+					return errLedgerNoChanges
+				}
+				return system.Put(routeGateHeadKey, head)
+			})
+			old.Close()
+			if err == errLedgerNoChanges {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if err = m.checkpointGroup.Checkpoint(); err != nil {
+				return m.fail(err)
+			}
+			m.routeGate = gate
+			m.ledgerImporting.Store(true)
+			if !more {
+				break
+			}
+			after, next = next, after[:0]
+		}
+	}
+	return nil
+}
+
+var errLedgerNoChanges = errors.New("ledger import unchanged")

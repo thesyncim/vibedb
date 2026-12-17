@@ -229,10 +229,11 @@ func (t *tx) execTxJoinMutationContext(
 		if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
 			return nil, err
 		}
-		return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned)
+		return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned, nil)
 	}
 
 	// DMLUpdate (UPDATE ... FROM)
+	var joined joinedReturning
 	assignments := statement.Tree().Update.Assignments
 	var patchBuf [8]jsonObjectPatch
 	patches := patchBuf[:0]
@@ -309,12 +310,13 @@ func (t *tx) execTxJoinMutationContext(
 			}
 		}
 		keys = append(keys, key)
+		joined.capture(&cursor, statement.Tree().Update)
 		staged = append(staged, stagedTxMutation{key: key, document: patched})
 	}
 	if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
 		return nil, err
 	}
-	return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned)
+	return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned, &joined)
 }
 
 func (t *tx) execTxInsertUniqueConflictContext(
@@ -619,7 +621,7 @@ func (t *tx) execTxInsertUniqueConflictContext(
 		staged = append(staged, stagedTxMutation{key: cand.key, document: cand.document})
 	}
 
-	return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned)
+	return t.commitTxExtendedStagedTail(ctx, statement, tableName, state, staged, returning, returned, nil)
 }
 
 func findUniqueConflictRowInTxLocked(
@@ -745,6 +747,7 @@ func (t *tx) commitTxExtendedStagedTail(
 	staged []stagedTxMutation,
 	returning *query.Statement,
 	returned *query.Cursor,
+	joined *joinedReturning,
 ) (sqldriver.Result, error) {
 	limits := state.limits
 	limit := limits.MaxBatchDocuments
@@ -807,7 +810,7 @@ func (t *tx) commitTxExtendedStagedTail(
 				}
 				document = raw
 			} else {
-				document = staged[i].document
+				document = joined.document(i, staged[i].document)
 			}
 			if _, err := t.conn.pointDocs.Append(document); err != nil {
 				return nil, err

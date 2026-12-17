@@ -7,11 +7,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
-// DirectCommitLookup is an optional trusted local applied-state lookup. The
+// DirectCommitLookup is an optional trusted receipt lookup. A zero endpoint
+// requests a local lookup. A nonzero endpoint selects a certified child. The
 // command is borrowed. Only an exact positive witness can settle a retry.
-type DirectCommitLookup func(context.Context, replication.CommandView, [32]byte) (int64, bool)
+type DirectCommitLookup func(context.Context, replication.CommandView, [32]byte, ReplicatedEndpoint) (int64, bool)
 
-func (e *DurableSQLRequestExecutor) localDirectCommit(ctx context.Context, request ReplicatedDirectMutation) (ReplicatedDirectMutationResult, bool) {
+func (e *DurableSQLRequestExecutor) directCommitReceipt(ctx context.Context, request ReplicatedDirectMutation, split *Snapshot) (ReplicatedDirectMutationResult, bool) {
 	if e.localCommit == nil || ctx.Err() != nil {
 		return ReplicatedDirectMutationResult{}, false
 	}
@@ -28,7 +29,30 @@ func (e *DurableSQLRequestExecutor) localDirectCommit(ctx context.Context, reque
 	if err != nil {
 		return ReplicatedDirectMutationResult{}, false
 	}
-	rows, ok := e.localCommit(ctx, view, request.Target.Route.Command.RelationManifestDigest)
+	manifest := request.Target.Route.Command.RelationManifestDigest
+	rows, ok := e.localCommit(ctx, view, manifest, ReplicatedEndpoint{})
+	if !ok && split != nil {
+		// Consecutive splits may share voters. Keep a small fixed duplicate
+		// filter, then rely on the request deadline for a large topology.
+		var seen [12][16]byte
+		n := 0
+		split.visitDirectChildren(request.Target.Route, func(peer ReplicatedEndpoint) bool {
+			if ctx.Err() != nil {
+				return true
+			}
+			for _, id := range seen[:n] {
+				if id == peer.Node {
+					return false
+				}
+			}
+			if n < len(seen) {
+				seen[n] = peer.Node
+				n++
+			}
+			rows, ok = e.localCommit(ctx, view, manifest, peer)
+			return ok
+		})
+	}
 	if !ok || rows < 0 {
 		return ReplicatedDirectMutationResult{}, false
 	}

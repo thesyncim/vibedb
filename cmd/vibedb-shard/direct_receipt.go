@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -13,8 +14,8 @@ import (
 // Resolve each attempt through the live schema directory. Retired replicas
 // leave this path without pinned handles. A local archive can still supply
 // positive evidence for the sealed parent.
-func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry, restored map[raftmember.GroupKey][32]byte, inventory *rf3AdoptedGroupInventory) gateway.DirectCommitLookup {
-	return func(ctx context.Context, command replication.CommandView, manifest [32]byte) (int64, bool) {
+func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry, restored map[raftmember.GroupKey][32]byte, inventory *rf3AdoptedGroupInventory, tls *rafttransport.PeerTLS, open gatewayruntime.ReceiptOpener) gateway.DirectCommitLookup {
+	return func(ctx context.Context, command replication.CommandView, manifest [32]byte, peer gateway.ReplicatedEndpoint) (int64, bool) {
 		authority, ok := serviceauthz.FromContext(ctx)
 		if !ok || gate == nil || schemas == nil || registry == nil || gate.CheckAuthority(authority, serviceauthz.CapabilityDataWrite) != serviceauthz.DecisionAllow {
 			return 0, false
@@ -22,6 +23,9 @@ func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator,
 		group := raftmember.GroupKey{ClusterID: command.ClusterID, ClusterIncarnation: command.ClusterIncarnation, TopologyRecoveryEpoch: command.TopologyRecoveryEpoch, ShardIncarnation: command.ShardIncarnation, GroupID: command.GroupID}
 		if _, found := restored[group]; found {
 			return 0, false
+		}
+		if peer != (gateway.ReplicatedEndpoint{}) {
+			return remoteReceiptLookup(ctx, tls, open, peer, group, command, manifest)
 		}
 		schemas.mu.RLock()
 		g := schemas.groups[group]

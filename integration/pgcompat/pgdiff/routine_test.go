@@ -1,0 +1,70 @@
+package pgdiff_test
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/integration/pgcompat/pgdiff"
+)
+
+// PostgreSQL objects live only in this connection's temporary namespace.
+// Explicit schema qualification is required for pg_temp routines.
+func TestLivePostgresRoutines(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("VIBEDB_PGDIFF_PG_DSN"))
+	if dsn == "" {
+		t.Skip("VIBEDB_PGDIFF_PG_DSN not set")
+	}
+	vibeDSN, stop := startInProcessVibeDB(t)
+	defer stop()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	pg, err := pgdiff.Dial(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	vb, err := pgdiff.Dial(ctx, vibeDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vb.Close()
+	check := func(sql string, reject bool) {
+		t.Helper()
+		refSQL := strings.ReplaceAll(sql, "public.", "pg_temp.")
+		refSQL = strings.Replace(refSQL, "CREATE TABLE", "CREATE TEMP TABLE", 1)
+		ref, err := pg.Exec(ctx, refSQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (ref.Err != nil) != reject {
+			t.Fatalf("reference %s failed expectation: %v", refSQL, ref.Err)
+		}
+		got, err := vb.Exec(ctx, sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := pgdiff.CompareResults(ref, got, true); !diff.Match {
+			t.Fatalf("%s: %s", sql, diff.Reason)
+		}
+	}
+	const rows = "SELECT id FROM pgdiff_log ORDER BY id"
+	check("CREATE TABLE pgdiff_log (id INTEGER PRIMARY KEY)", false)
+	check("CREATE PROCEDURE public.pgdiff_append(n integer) LANGUAGE SQL AS $$ INSERT INTO pgdiff_log (id) VALUES ($1) $$", false)
+	check("CALL public.pgdiff_append(1)", false)
+	check("BEGIN", false)
+	check("CALL public.pgdiff_append(2)", false)
+	check(rows, false)
+	check("ROLLBACK", false)
+	check(rows, false)
+	check("CREATE OR REPLACE PROCEDURE public.pgdiff_append(n integer) LANGUAGE SQL AS $$ INSERT INTO pgdiff_log (id) VALUES ($1); INSERT INTO pgdiff_log (id) VALUES (1) $$", false)
+	check("CALL public.pgdiff_append(3)", true)
+	check(rows, false)
+	check("DROP PROCEDURE public.pgdiff_append(integer)", false)
+	check("DROP PROCEDURE IF EXISTS public.pgdiff_append(integer)", false)
+	check("CALL public.pgdiff_append(4)", true)
+	check("DO $$ BEGIN RETURN; END $$", false)
+	check("DO LANGUAGE plpgsql $$ BEGIN RAISE EXCEPTION 'boom'; END $$", true)
+}

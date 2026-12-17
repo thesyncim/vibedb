@@ -67,9 +67,10 @@ func (m *Machine) CheckpointRequestLedgerSplit(ctx context.Context, parent, left
 	if err = ctx.Err(); err != nil {
 		return zero, err
 	}
-	if err := journal.publish(&p, &scratch.journal); err != nil {
+	if err := journal.publish(&p, splitSeal{}, &scratch.journal); err != nil {
 		return zero, err
 	}
+	scratch.journal.remember(m, &p, lhs, rhs)
 	return p, nil
 }
 
@@ -104,13 +105,30 @@ func (m *Machine) CheckRequestLedgerSplit(ctx context.Context, pair *RequestLedg
 	if err := pair.verifyTables(ctx, lhs, rhs, scratch); err != nil {
 		return err
 	}
+	return m.checkSplitState(ctx, pair, splitSeal{}, false)
+}
+
+// A volatile copy proof can bridge a gate entry only on the exact machine
+// that captured it. A sealed checkpoint can bridge later entries on any
+// recovered replica of the same permanently frozen group.
+func (m *Machine) checkSplitState(ctx context.Context, pair *RequestLedgerSplitPair, seal splitSeal, live bool) error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if err := m.checkUsable(); err != nil {
 		return err
 	}
 	l, r := &pair.Left, &pair.Right
-	if !m.initialized || m.options.RequestLedgerRange != l.Parent || m.transactionRecoveryFenceLocked() != l.Fence {
+	now := m.transactionRecoveryFenceLocked()
+	if !m.initialized || m.options.RequestLedgerRange != l.Parent || now.Binding != l.Fence.Binding ||
+		now.ReplicaSetVersion != l.Fence.ReplicaSetVersion || now.RelationManifestDigest != l.Fence.RelationManifestDigest || now.Applied < l.Fence.Applied {
+		return ErrWrongBinding
+	}
+	if seal.applied != 0 {
+		if !m.ledgerFrozen() || m.routeGate.Status().Drain.Identity != seal.id || seal.applied < l.Fence.Applied || now.Applied < seal.applied {
+			return ErrWrongBinding
+		}
+	} else if now != l.Fence && (!live || !m.ledgerFrozen() || m.lastLedgerWrite > l.Fence.Applied ||
+		now.SnapshotBaseDigest != l.Fence.SnapshotBaseDigest || now.Applied == l.Fence.Applied) {
 		return ErrWrongBinding
 	}
 	if l.OpenRequests != 0 || r.OpenRequests != 0 || m.state.ActiveExecutionPinCount != 0 {

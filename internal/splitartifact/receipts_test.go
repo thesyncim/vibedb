@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/shardcontrol"
 )
 
 type receiptSource struct {
@@ -100,25 +101,168 @@ func (o receiptBenchOpener) OpenSnapshot(ctx context.Context, node rafttransport
 	return &testConnection{Conn: client, identity: o.source}, nil
 }
 
-func BenchmarkReceiptTransfer(b *testing.B) {
+// Cold includes a fresh pipe, peer wrappers, cancellation registration and
+// server goroutine per transfer. Only the server and chunk buffers persist.
+func BenchmarkReceiptTransferColdPipe(b *testing.B) {
 	data := bytes.Repeat([]byte{27}, 56*1024)
 	options := receiptOptions(b, data, false)
 	opener := receiptBenchOpener{options.Opener.(*retryOpener), make(chan error, 1)}
 	options.Opener = opener
 	b.SetBytes(int64(len(data)))
+	var transfer ReceiptTransfer
 	b.ReportAllocs()
 	for b.Loop() {
-		s, err := OpenStream(b.Context(), options)
-		if err != nil {
-			b.Fatal(err)
-		}
-		n, err := io.Copy(io.Discard, s)
-		s.Close()
+		err := transfer.Copy(b.Context(), options, io.Discard)
 		if serviceErr := <-opener.done; serviceErr != nil {
 			b.Fatal(serviceErr)
 		}
-		if err != nil || n != int64(len(data)) {
-			b.Fatalf("bytes=%d err=%v", n, err)
+		if err != nil {
+			b.Fatal(err)
 		}
+	}
+}
+
+type reusedPeer struct{ *testConnection }
+
+func (reusedPeer) Close() error { return nil }
+func (c *reusedPeer) OpenSnapshot(context.Context, rafttransport.NodeID) (rafttransport.PeerConnection, error) {
+	return c, nil
+}
+
+// ReusedTCP isolates the protocol on an established loopback socket. It
+// excludes authentication, dialing, connection teardown, context cancellation
+// hooks and file publication. Both ends still set deadlines and verify frames.
+func BenchmarkReceiptTransferReusedTCP(b *testing.B) {
+	data := bytes.Repeat([]byte{27}, 56*1024)
+	options := receiptOptions(b, data, false)
+	opener := options.Opener.(*retryOpener)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+	server, err := listener.Accept()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer server.Close()
+	options.Opener = &reusedPeer{&testConnection{Conn: client, identity: opener.source}}
+	peer := &reusedPeer{&testConnection{Conn: server, identity: opener.target}}
+	done := make(chan error)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			err := opener.service.Serve(context.Background(), peer)
+			select {
+			case done <- err:
+			case <-stop:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	var transfer ReceiptTransfer
+	// Prime both service slots, including their lazily allocated chunks.
+	for range 2 {
+		if err := transfer.Copy(context.Background(), options, io.Discard); err != nil {
+			b.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.SetBytes(int64(len(data)))
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := transfer.Copy(context.Background(), options, io.Discard); err != nil {
+			b.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// ColdTCP includes dial, accept, both socket lifetimes and a fresh server
+// goroutine. Peer credentials are supplied by the test wrapper without TLS.
+func BenchmarkReceiptTransferColdTCP(b *testing.B) {
+	data := bytes.Repeat([]byte{27}, 56*1024)
+	options := receiptOptions(b, data, false)
+	opener := options.Opener.(*retryOpener)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer listener.Close()
+	mux, err := shardcontrol.NewForTraffic(rafttransport.TrafficSnapshot, shardcontrol.Route{Discriminator: RequestDiscriminator(), Handler: opener.service})
+	if err != nil {
+		b.Fatal(err)
+	}
+	address := listener.Addr().String()
+	done := make(chan error, 1)
+	ctx := b.Context()
+	b.SetBytes(int64(len(data)))
+	var transfer ReceiptTransfer
+	b.ReportAllocs()
+	for b.Loop() {
+		client, err := net.Dial("tcp", address)
+		if err != nil {
+			b.Fatal(err)
+		}
+		server, err := listener.Accept()
+		if err != nil {
+			client.Close()
+			b.Fatal(err)
+		}
+		go func() { done <- mux.Serve(ctx, &testConnection{Conn: server, identity: opener.target}) }()
+		options.Opener = &reusedPeer{&testConnection{Conn: client, identity: opener.source}}
+		err = transfer.Copy(ctx, options, io.Discard)
+		client.Close()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestReceiptTransferDispatchedCancellation(t *testing.T) {
+	options := receiptOptions(t, nil, false)
+	opener := options.Opener.(*retryOpener)
+	mux, err := shardcontrol.NewForTraffic(rafttransport.TrafficSnapshot, shardcontrol.Route{Discriminator: RequestDiscriminator(), Handler: opener.service})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- mux.Serve(ctx, &testConnection{Conn: server, identity: opener.target}) }()
+	// Reading one byte beyond the discriminator proves the handler reached
+	// its request read. No more bytes arrive until cancellation closes it.
+	var partial [9]byte
+	copy(partial[:], requestMagic[:])
+	if _, err := client.Write(partial[:]); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("incomplete request admitted")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not interrupt the blocked request")
 	}
 }

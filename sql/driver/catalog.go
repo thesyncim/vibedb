@@ -405,6 +405,7 @@ type retiredTable struct {
 }
 
 type database struct {
+	procedures       procedureCatalog
 	jobs             dbjob.Registry
 	catalogCommitBuf []byte
 	mu               sync.RWMutex

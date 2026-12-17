@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -63,13 +65,7 @@ func (c rf3SplitReceiptCheckpoint) pullReceipts(ctx context.Context) error {
 		}
 		c.stream.SourceNode = node
 		err := c.inventory.archiveSplitReceipts(c.group, func(w io.Writer) error {
-			stream, err := splitartifact.OpenStream(ctx, c.stream)
-			if err != nil {
-				return err
-			}
-			defer stream.Close()
-			_, err = io.Copy(w, stream)
-			return err
+			return c.inventory.receiptTransfer.Copy(ctx, c.stream, w)
 		})
 		if err == nil {
 			return nil
@@ -103,8 +99,14 @@ func (c rf3SplitReceiptCheckpoint) sourceCut() (*replicatedstate.SplitReceiptCut
 }
 
 func splitReceiptName(group raftmember.GroupKey) string {
-	return fmt.Sprintf("split-receipts-%x-%x-%d", group.GroupID, group.ShardIncarnation, group.TopologyRecoveryEpoch)
+	var name [128]byte
+	b := append(name[:0], "split-receipts-"...)
+	b = hex.AppendEncode(b, group.GroupID[:])
+	b = hex.AppendEncode(append(b, '-'), group.ShardIncarnation[:])
+	return string(strconv.AppendUint(append(b, '-'), group.TopologyRecoveryEpoch, 10))
 }
+
+var receiptArchiveWriters = sync.Pool{New: func() any { return bufio.NewWriterSize(io.Discard, 16<<10) }}
 
 // Keep a single generation per parent. A later sealed cut supersedes the
 // previous one because direct lanes retain only their last sequence.
@@ -127,7 +129,9 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 		return err
 	}
 	defer root.Remove(tmp)
-	out := bufio.NewWriterSize(f, 16<<10)
+	out := receiptArchiveWriters.Get().(*bufio.Writer)
+	out.Reset(f)
+	defer func() { out.Reset(io.Discard); receiptArchiveWriters.Put(out) }()
 	err = write(out)
 	if err == nil {
 		err = out.Flush()
@@ -149,23 +153,32 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 }
 
 func (inv *rf3AdoptedGroupInventory) splitCommitReceipt(group raftmember.GroupKey, cmd replication.CommandView, manifest [32]byte) (int64, bool) {
-	if inv == nil {
+	f, size := inv.openSplitReceipts(group)
+	if f == nil {
 		return 0, false
+	}
+	defer f.Close()
+	return replicatedstate.SplitCommitReceipt(f, size, cmd, manifest)
+}
+
+func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey) (*os.File, int64) {
+	if inv == nil {
+		return nil, 0
 	}
 	inv.mu.Lock()
 	root := inv.root
 	inv.mu.Unlock()
 	if root == nil {
-		return 0, false
+		return nil, 0
 	}
 	f, err := root.Open(splitReceiptName(group))
 	if err != nil {
-		return 0, false
+		return nil, 0
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return 0, false
+		f.Close()
+		return nil, 0
 	}
-	return replicatedstate.SplitCommitReceipt(f, info.Size(), cmd, manifest)
+	return f, info.Size()
 }

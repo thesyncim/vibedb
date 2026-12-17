@@ -36,6 +36,7 @@ func (r RequestLedgerSplitImage) validHalf() bool {
 // is ready to use. It retains bounded read buffers, never a generation lease.
 type RequestLedgerSplitScratch struct {
 	journal                   splitJournalScratch
+	children                  [6]ledgerChildWitness
 	snapshot, stage           durable.Snapshot
 	compared                  []byte
 	lower, upper              [33]byte

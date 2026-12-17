@@ -87,12 +87,7 @@ func devRandomIdentity() (string, error) {
 // ensureDevTables reconciles the retained inventory and, when schemaPath is
 // set, declares one more table. globals selects that schema's non-unique
 // global indexes; it is meaningless without a schema path.
-func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, schemaPath string, globals []string) error {
-	if schemaPath == "" && len(globals) != 0 {
-		return fmt.Errorf("%w: --global-index requires the --table-schema that declares it", errDevCluster)
-	}
-	cluster.additionalCatalogs = nil
-	inventoryPath := filepath.Join(root, "tables.vibejson")
+func readDevTableInventory(inventoryPath string) (devTableInventory, error) {
 	var inventory devTableInventory
 	raw, err := readDevFile(inventoryPath, 4<<20)
 	if err == nil {
@@ -105,6 +100,19 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		}
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return devTableInventory{}, err
+	}
+	return inventory, nil
+}
+
+func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, schemaPath string, globals []string) error {
+	if schemaPath == "" && len(globals) != 0 {
+		return fmt.Errorf("%w: --global-index requires the --table-schema that declares it", errDevCluster)
+	}
+	cluster.additionalCatalogs = nil
+	inventoryPath := filepath.Join(root, "tables.vibejson")
+	inventory, err := readDevTableInventory(inventoryPath)
+	if err != nil {
 		return err
 	}
 	if cluster.Nodes != devClusterRF3 {
@@ -114,7 +122,15 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		return nil
 	}
 	if cluster.PhysicalNodes != 0 {
-		return ensureDevPhysicalTables(root, shardBinary, cluster, schemaPath, globals, inventoryPath, inventory)
+		var declarations []devTableProvision
+		if schemaPath != "" {
+			declaration, err := readDevTableSchema(schemaPath, globals)
+			if err != nil {
+				return err
+			}
+			declarations = []devTableProvision{declaration}
+		}
+		return ensureDevPhysicalTables(root, shardBinary, cluster, declarations, inventoryPath, inventory)
 	}
 	if schemaPath != "" {
 		declared, err := readDevTableSchema(schemaPath, globals)
@@ -161,7 +177,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 				}
 			}
 			inventory.Tables = append(inventory.Tables, table)
-			raw, err = vibejson.Marshal(&inventory)
+			raw, err := vibejson.Marshal(&inventory)
 			if err != nil {
 				return err
 			}

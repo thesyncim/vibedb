@@ -63,9 +63,17 @@ func (authority *ReplicatedIssuerAuthority) OpenIssuerLane(
 	if err != nil {
 		return ReplicatedIssuerLaneGrant{}, err
 	}
-	result, applyErr := authority.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
+	cas := DurableRequestLifecycleCAS{
 		Operation: requestledger.OperationOpenIssuerLane, Revision: 1, IssuerOpen: highwater,
-	})
+	}
+	result, applyErr := authority.ledger.ApplyCAS(ctx, home, key, cas)
+	for applyErr == nil && result.Applied != 0 && result.Ledger.ResultCode == replicatedstate.ResultRequestLedgerWrongRange {
+		home, err = authority.topology.successor(ctx, home)
+		if err != nil {
+			return ReplicatedIssuerLaneGrant{}, err
+		}
+		result, applyErr = authority.ledger.ApplyCAS(ctx, home, key, cas)
+	}
 	minimum := uint64(1)
 	if applyErr == nil {
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied && result.Ledger.ResultCode != replicatedstate.ResultRequestLedgerConflict {

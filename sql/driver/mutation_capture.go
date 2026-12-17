@@ -306,7 +306,7 @@ func (s *stmt) captureMutationInto(
 	if jf := s.mutation.JoinFilter(); jf != nil {
 		if s.mutation.Kind() == query.DMLUpdate {
 			keys, _, err = s.conn.materializeUpdateFromJoinLocked(
-				ctx, s.mutation, jf, args, t, assignments, limits, false,
+				ctx, s.mutation, jf, args, t, assignments, limits, false, nil,
 			)
 			joinUpdatePreflighted = true
 		} else {
@@ -508,7 +508,7 @@ func (s *stmt) captureMutationImagesInto(
 			}
 			if jf := s.mutation.JoinFilter(); jf != nil {
 				keys, joinUpdateSeeds, err = s.conn.materializeUpdateFromJoinLocked(
-					ctx, s.mutation, jf, args, t, assignments, limits, true,
+					ctx, s.mutation, jf, args, t, assignments, limits, true, nil,
 				)
 				hasJoinUpdateSeeds = true
 			} else {

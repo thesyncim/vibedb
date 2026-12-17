@@ -213,7 +213,9 @@ func ImportPGWireConn(
 		case ChunkSQL:
 			sqlText := string(sqlBytes)
 			if _, err := c.simpleQuery(sqlText); err != nil {
-				if cfg.SkipUnsupported && isSkippableDumpError(sqlText, err) {
+				// Skip only a statement rejected outside a transaction. An
+				// aborted transaction can otherwise turn COMMIT into ROLLBACK.
+				if cfg.SkipUnsupported && c.readyStatus == 'I' && isSkippableDumpError(sqlText, err) {
 					stats.SkippedStatements++
 					if cfg.OnSkipped != nil {
 						cfg.OnSkipped(sqlText, err)
@@ -251,9 +253,10 @@ func ImportPGWireConn(
 }
 
 type pgWireConn struct {
-	r    *bufio.Reader
-	w    *bufio.Writer
-	body []byte
+	readyStatus byte
+	r           *bufio.Reader
+	w           *bufio.Writer
+	body        []byte
 }
 
 func (c *pgWireConn) writeFrame(typ byte, payload []byte) error {
@@ -378,6 +381,7 @@ func (c *pgWireConn) terminate() {
 }
 
 func (c *pgWireConn) simpleQuery(sqlText string) (string, error) {
+	c.readyStatus = 0
 	var hdr [5]byte
 	hdr[0] = 'Q'
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(sqlText)+1))
@@ -406,6 +410,9 @@ func (c *pgWireConn) simpleQuery(sqlText string) (string, error) {
 		case 'E':
 			queryErr = parsePGError(body)
 		case 'Z':
+			if len(body) == 1 {
+				c.readyStatus = body[0]
+			}
 			return tag, queryErr
 		}
 	}

@@ -4203,20 +4203,21 @@ func (c *conn) updateFromJoinLockedReturning(
 	returning *query.Statement,
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
-	keys, seeds, err := c.materializeUpdateFromJoinLocked(
-		ctx, statement, jf, args, t, assignments, limits, false,
+	var joined joinedReturning
+	_, seeds, err := c.materializeUpdateFromJoinLocked(
+		ctx, statement, jf, args, t, assignments, limits, false, &joined,
 	)
 	if err != nil {
 		return nil, err
 	}
-	_ = keys
+
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
 		}
 		c.pointDocs.Reset()
-		for _, sd := range seeds {
-			if _, err := c.pointDocs.Append(sd.document); err != nil {
+		for i, sd := range seeds {
+			if _, err := c.pointDocs.Append(joined.document(i, sd.document)); err != nil {
 				return nil, err
 			}
 		}

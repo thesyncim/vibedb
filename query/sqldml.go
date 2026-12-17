@@ -480,7 +480,7 @@ func (d *DMLStatement) prepareUpdateFromJoin(
 	parameterTypes []ParameterType,
 ) error {
 	proj := *upd.Filter
-	cols := make([]sqlast.ResultColumn, 0, 1+len(upd.Assignments))
+	cols := make([]sqlast.ResultColumn, 0, 1+len(upd.Assignments)+len(upd.ReturningSources))
 	cols = append(cols, sqlast.ResultColumn{
 		Path: &sqlast.PathExpr{Source: 0, Pos: upd.Pos},
 		Pos:  upd.Pos,
@@ -500,6 +500,10 @@ func (d *DMLStatement) prepareUpdateFromJoin(
 				Pos:    a.Pos,
 			})
 		}
+	}
+	for i := range upd.ReturningSources {
+		path := &upd.ReturningSources[i]
+		cols = append(cols, sqlast.ResultColumn{Path: path, Pos: path.Pos})
 	}
 	proj.Columns = cols
 	stmt, err := prepareTreeWithParameterTypes(src, &proj, parameterTypes)

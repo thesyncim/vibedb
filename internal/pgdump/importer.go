@@ -149,9 +149,9 @@ func WithInsertBatchRows(rows int) Option {
 	}
 }
 
-// WithSkipUnsupported instructs the importer to skip unsupported DDL/DCL
-// statements (e.g. CREATE POLICY, CREATE TRIGGER, schema GRANT/REVOKE) instead
-// of aborting a real-world multi-GB dump pipe.
+// WithSkipUnsupported skips unsupported DDL/DCL such as CREATE TRIGGER
+// outside explicit transactions. Inside a transaction the server may have
+// aborted the entire unit of work, so the importer returns the error.
 func WithSkipUnsupported(skip bool) Option {
 	return func(o *Options) {
 		o.SkipUnsupported = skip
@@ -489,7 +489,7 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 			run()
 			stats.DeferredStatements++
 			if execErr != nil {
-				if cfg.SkipUnsupported && isSkippableDumpError(sqlText, execErr) {
+				if !inUserTx && cfg.SkipUnsupported && isSkippableDumpError(sqlText, execErr) {
 					stats.SkippedStatements++
 					if cfg.OnSkipped != nil {
 						cfg.OnSkipped(sqlText, execErr)
@@ -600,7 +600,7 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 
 			affected, execErr := execDumpSQL(ctx, conn, sqlText)
 			if execErr != nil {
-				if cfg.SkipUnsupported && isSkippableDumpError(sqlText, execErr) {
+				if !inUserTx && cfg.SkipUnsupported && isSkippableDumpError(sqlText, execErr) {
 					stats.SkippedStatements++
 					if cfg.OnSkipped != nil {
 						cfg.OnSkipped(sqlText, execErr)
@@ -785,8 +785,6 @@ func isSkippableDumpError(sqlText string, err error) bool {
 	if strings.HasPrefix(upper, "CREATE POLICY") ||
 		strings.HasPrefix(upper, "ALTER POLICY") ||
 		strings.HasPrefix(upper, "DROP POLICY") ||
-		strings.HasPrefix(upper, "CREATE TRIGGER") ||
-		strings.HasPrefix(upper, "DROP TRIGGER") ||
 		strings.HasPrefix(upper, "CREATE RULE") ||
 		strings.HasPrefix(upper, "GRANT ") ||
 		strings.HasPrefix(upper, "REVOKE ") ||

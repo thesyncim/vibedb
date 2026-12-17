@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/splitartifact"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -33,16 +34,17 @@ type rf3AdoptedGroupEntry struct {
 }
 
 type rf3AdoptedGroupInventory struct {
-	receiptMu      sync.Mutex
-	mu             sync.Mutex
-	manifest       rf3Manifest
-	root           *os.Root
-	lock           *os.File
-	templates      *rf3DynamicChildTemplateCatalog
-	entries        [maxRF3ManifestGroups]rf3AdoptedGroupEntry
-	failed         bool
-	runtimes       map[raftmember.GroupKey]rf3AdoptedRuntime
-	nativeChildren atomic.Pointer[rf3NativeChildren]
+	receiptMu       sync.Mutex
+	receiptTransfer splitartifact.ReceiptTransfer // guarded by receiptMu
+	mu              sync.Mutex
+	manifest        rf3Manifest
+	root            *os.Root
+	lock            *os.File
+	templates       *rf3DynamicChildTemplateCatalog
+	entries         [maxRF3ManifestGroups]rf3AdoptedGroupEntry
+	failed          bool
+	runtimes        map[raftmember.GroupKey]rf3AdoptedRuntime
+	nativeChildren  atomic.Pointer[rf3NativeChildren]
 }
 
 type rf3AdoptedRuntime struct {

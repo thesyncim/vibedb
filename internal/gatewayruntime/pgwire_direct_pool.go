@@ -229,8 +229,36 @@ func (p *postgresDirectPool) Close() error {
 	return err
 }
 
-func (p *postgresDirectPool) identity(ctx context.Context, slot *postgresDirectSlot) (durableExecBatchIdentity, error) {
+// Promotion owns every slot until public Serve. Warm only the first issuer,
+// preserving FIFO order without consuming a request sequence or opening
+// unused issuer records on the ledger.
+func (p *postgresDirectPool) prepareFirstIssuer(ctx context.Context) error {
+	slot := <-p.slots
+	err := p.openIssuer(ctx, slot)
+	p.slots <- slot
+	for i := 1; i < cap(p.slots); i++ {
+		p.slots <- <-p.slots
+	}
+	return err
+}
+
+func (p *postgresDirectPool) openIssuer(ctx context.Context, slot *postgresDirectSlot) error {
 	installation := slot.installation
+	if slot.reference.GrantDigest == (replication.Digest{}) {
+		grant, err := p.service.OpenIssuer(ctx, p.record.Authority, gateway.ReplicatedIssuerOpen{Installation: installation, Epoch: 1})
+		if err != nil {
+			return err
+		}
+		slot.reference = gateway.ReplicatedIssuerReference{Installation: grant.Installation, Epoch: grant.Epoch, LaneOrdinal: grant.LaneOrdinal, GrantDigest: grant.GrantDigest}
+		if slot.reference.Installation != installation || slot.reference.Epoch != 1 || slot.reference.LaneOrdinal != 0 {
+			slot.reference = gateway.ReplicatedIssuerReference{}
+			return errInvalidDurableRequestAdapter
+		}
+	}
+	return nil
+}
+
+func (p *postgresDirectPool) identity(ctx context.Context, slot *postgresDirectSlot) (durableExecBatchIdentity, error) {
 	if p.poisoned.Load() || slot.next > slot.limit {
 		p.mu.Lock()
 		if p.poison == nil && slot.next > slot.limit {
@@ -252,14 +280,8 @@ func (p *postgresDirectPool) identity(ctx context.Context, slot *postgresDirectS
 		}
 	}
 	if slot.reference.GrantDigest == (replication.Digest{}) {
-		grant, err := p.service.OpenIssuer(ctx, p.record.Authority, gateway.ReplicatedIssuerOpen{Installation: installation, Epoch: 1})
-		if err != nil {
+		if err := p.openIssuer(ctx, slot); err != nil {
 			return durableExecBatchIdentity{}, err
-		}
-		slot.reference = gateway.ReplicatedIssuerReference{Installation: grant.Installation, Epoch: grant.Epoch, LaneOrdinal: grant.LaneOrdinal, GrantDigest: grant.GrantDigest}
-		if slot.reference.Installation != installation || slot.reference.Epoch != 1 || slot.reference.LaneOrdinal != 0 {
-			slot.reference = gateway.ReplicatedIssuerReference{}
-			return durableExecBatchIdentity{}, errInvalidDurableRequestAdapter
 		}
 	}
 	id := durableExecBatchIdentity{Reference: slot.reference, IssuerSequence: slot.next}

@@ -1,0 +1,145 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/asn1"
+	"encoding/binary"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/gatewayruntime"
+	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/rf3testfixture"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/servicetls"
+)
+
+func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, bool) {
+	t.Helper()
+	domain := rafttransport.TrustDomain{ClusterID: [16]byte{5}, ClusterIncarnation: [16]byte{6}}
+	clientNode := rafttransport.NodeID{1}
+	serverNode := rafttransport.NodeID{2}
+	oid := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 32473, 1, 1}
+	credentials, roots, err := rf3testfixture.WriteCredentials(
+		t.TempDir(), oid, domain, []rafttransport.NodeID{clientNode, serverNode},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientProfile, err := servicetls.LoadProfile(credentials[0].Certificate, credentials[0].Key, roots, oid.String(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverProfile, err := servicetls.LoadProfile(credentials[1].Certificate, credentials[1].Key, roots, oid.String(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability := serviceauthz.CapabilityTopology
+	if allowed {
+		capability = serviceauthz.CapabilityTransactionRecovery
+	}
+	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{{Node: clientNode, Capabilities: capability}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsServer, err := newRF3ServiceTLS(rf3Manifest{}, serverProfile, rafttransport.TrafficShardControl,
+		rf3ControlNodes(policy), func() *rafttransport.StaticRegistry { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := raftmember.GroupKey{ClusterID: domain.ClusterID, ClusterIncarnation: domain.ClusterIncarnation, TopologyRecoveryEpoch: 1, GroupID: [16]byte{3}, ShardIncarnation: [16]byte{4}}
+	var q replicatedstate.SplitReceiptChallenge
+	q.Lane[0], q.Binding[0], q.Manifest[0], q.Command[0] = 1, 2, 3, 4
+	var record replicatedstate.SplitReceiptProof
+	copy(record[:16], q.Lane[:])
+	binary.LittleEndian.PutUint64(record[16:24], 17)
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte("vibedb/split-direct/1"), q.Binding[:], q.Manifest[:], q.Command[:], record[:24]} {
+		h.Write(part)
+	}
+	h.Sum(record[24:24])
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	if err := root.WriteFile(splitReceiptName(g), record[:], 0600); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := serviceauthz.NewGate(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probe rf3ControlRouteProbe
+	mux, err := (rf3ControlServices{membership: &probe, observation: &probe, metrics: &probe, receiptLookup: receiptLookupService{inventory: &rf3AdoptedGroupInventory{root: root}, gate: gate, domain: domain}}).mux()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- tlsServer.Serve(ctx, l, servicetls.Limits{MaxConnections: 8, MaxHandshakes: 4, HandshakeDeadline: func() time.Time { return time.Now().Add(2 * time.Second) }}, func(c context.Context, conn rafttransport.PeerConnection) {
+			_ = serveRF3ControlStream(c, mux, conn, time.Second)
+		})
+	}()
+	t.Cleanup(func() { cancel(); l.Close(); <-done })
+	peer := gateway.ReplicatedEndpoint{Node: serverNode, ControlAddress: l.Addr().String()}
+	var open gatewayruntime.ReceiptOpener
+	if reuse {
+		raw, err := net.Dial("tcp", peer.ControlAddress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := clientProfile.Client(ctx, raw, peer.Node, rafttransport.TrafficShardControl, servicetls.FixedDeadline(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		stream := &rf3KeepAliveControlConn{PeerConnection: conn}
+		open = func(context.Context, gateway.ReplicatedEndpoint) (rafttransport.PeerConnection, error) {
+			return stream, nil
+		}
+	}
+	return func(tamper bool) (int64, bool) {
+		test := q
+		if tamper {
+			test.Command[1]++
+		}
+		return remoteReceiptQuery(ctx, clientProfile, open, peer, g, test)
+	}
+}
+func TestRF3RemoteSplitReceipt(t *testing.T) {
+	lookup := receiptLookupFixture(t, true, true)
+	if rows, ok := lookup(false); !ok || rows != 17 {
+		t.Fatal(rows, ok)
+	}
+	if _, ok := lookup(true); ok {
+		t.Fatal("mismatched logical digest")
+	}
+	if _, ok := receiptLookupFixture(t, false, false)(false); ok {
+		t.Fatal("missing recovery permission")
+	}
+}
+func BenchmarkRemoteSplitReceipt(b *testing.B) {
+	for _, name := range []string{"dial", "stream"} {
+		b.Run(name, func(b *testing.B) {
+			lookup := receiptLookupFixture(b, true, name == "stream")
+			b.ReportAllocs()
+			for b.Loop() {
+				if rows, ok := lookup(false); !ok || rows != 17 {
+					b.Fatal(rows, ok)
+				}
+			}
+		})
+	}
+}

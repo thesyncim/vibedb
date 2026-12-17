@@ -25,6 +25,7 @@ func OpenMemory() *sql.DB {
 // One physical connection may borrow the catalog at a time. Raising the
 // pool limit must never create a second database or share mutable maps.
 type memoryConnector struct {
+	procedures  procedureCatalog
 	jobs        dbjob.Registry
 	schemaJob   dbjob.Job
 	refreshing  bool
@@ -69,7 +70,8 @@ func prepareMemoryStatement(tree *sqlast.Statement) error {
 	switch tree.Kind {
 	case sqlast.KindCreateTable:
 		tree.CreateTable.Temporary = true
-	case sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
+	case sqlast.KindCreateProcedure, sqlast.KindDropProcedure, sqlast.KindCall:
+	case sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph, sqlast.KindDo:
 	case sqlast.KindCreateExtension, sqlast.KindDropExtension, sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:
 	case sqlast.KindCreateIndex:
 		if tree.CreateIndex.Method != "" && tree.CreateIndex.Method != "btree" && tree.CreateIndex.Method != "tin" {

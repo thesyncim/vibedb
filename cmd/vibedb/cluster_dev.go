@@ -81,6 +81,7 @@ const (
 var errDevCluster = errors.New("vibedb: invalid local development cluster")
 
 type devClusterManifest struct {
+	genesisProof       *devGenesisProof
 	promotionMember    func() error
 	additionalCatalogs []string
 	Format             uint16 `json:"format"`
@@ -1191,7 +1192,7 @@ func validateExistingDevCatalog(
 	if err != nil {
 		return err
 	}
-	snapshot, err := gateway.LoadSnapshot(path)
+	snapshot, err := manifest.genesisProof.loadCatalog(path)
 	if err != nil {
 		return errors.Join(errDevCluster, err)
 	}
@@ -1444,6 +1445,10 @@ func writeDevCatalog(
 		catalogRoute, ledgerRoute, dataRoute,
 	)
 	if err != nil {
+		return err
+	}
+	if m.genesisProof != nil {
+		m.genesisProof.catalog, err = gateway.SaveSnapshotAfterWithReceipt(m.CatalogPath, 0, snapshot)
 		return err
 	}
 	return gateway.SaveSnapshot(m.CatalogPath, snapshot)

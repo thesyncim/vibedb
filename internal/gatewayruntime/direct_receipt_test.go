@@ -2,6 +2,7 @@ package gatewayruntime
 
 import (
 	"context"
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"testing"
@@ -9,7 +10,7 @@ import (
 
 func TestDirectCommitTenant(t *testing.T) {
 	calls := 0
-	check := bindDirectCommitTenant(func(ctx context.Context, view replication.CommandView, manifest [32]byte) (int64, bool) {
+	check := bindDirectCommitTenant(func(ctx context.Context, view replication.CommandView, manifest [32]byte, peer gateway.ReplicatedEndpoint) (int64, bool) {
 		calls++
 		return 1, true
 	})
@@ -24,14 +25,14 @@ func TestDirectCommitTenant(t *testing.T) {
 	}
 	var view replication.CommandView
 	view.Tenant = tenant[:]
-	if _, ok := check(t.Context(), view, [32]byte{}); ok {
+	if _, ok := check(t.Context(), view, [32]byte{}, gateway.ReplicatedEndpoint{}); ok {
 		t.Fatal("missing principal")
 	}
-	if rows, ok := check(ctx, view, [32]byte{}); !ok || rows != 1 {
+	if rows, ok := check(ctx, view, [32]byte{}, gateway.ReplicatedEndpoint{}); !ok || rows != 1 {
 		t.Fatal("same principal")
 	}
 	tenant[len(tenant)-1]++
-	if _, ok := check(ctx, view, [32]byte{}); ok || calls != 1 {
+	if _, ok := check(ctx, view, [32]byte{}, gateway.ReplicatedEndpoint{}); ok || calls != 1 {
 		t.Fatal("foreign principal")
 	}
 }

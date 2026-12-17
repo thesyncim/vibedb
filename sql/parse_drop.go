@@ -19,6 +19,12 @@ func (p *Parser) parseDrop(dst *Statement) error {
 		p.advance()
 		dst.Kind, dst.DropView = KindDropView, &p.dropView
 		return p.parseDropView(false)
+	case tokenTextEqual(p.tok, "EVENT"):
+		p.advance()
+		if !tokenTextEqual(p.tok, "TRIGGER") {
+			return p.errHere("expected TRIGGER")
+		}
+		return p.featureNotSupportedHere("event triggers are not supported")
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.DropSequence = KindDropSequence, &p.dropSeq
 		return p.parseDropSequence()
@@ -28,6 +34,9 @@ func (p *Parser) parseDrop(dst *Statement) error {
 	case tokenTextEqual(p.tok, "EXTENSION"):
 		dst.Kind, dst.DropExtension = KindDropExtension, &p.dropExt
 		return p.parseDropExtension()
+	case tokenTextEqual(p.tok, "PROCEDURE"):
+		dst.Kind, dst.DropFunction = KindDropProcedure, &p.dropFunc
+		return p.parseDropFunction()
 	case tokenTextEqual(p.tok, "FUNCTION"):
 		dst.Kind, dst.DropFunction = KindDropFunction, &p.dropFunc
 		return p.parseDropFunction()

@@ -28,6 +28,7 @@ import (
 // groups themselves, so starting without a group never removes a service needed
 // after adoption. Optional deployment services remain explicit named fields.
 type rf3ControlServices struct {
+	receiptLookup                                                            shardcontrol.Handler
 	membership, observation, metrics, capacity, preparation, enrollment      shardcontrol.Handler
 	backup, source, action, split, schema, schemaBuild                       shardcontrol.Handler
 	planObservation, admission, tail, terminal, childPrepare, restoreServing shardcontrol.Handler
@@ -45,6 +46,7 @@ func (services rf3ControlServices) mux() (*shardcontrol.Mux, error) {
 			routes = append(routes, shardcontrol.Route{Discriminator: discriminator, Handler: handler})
 		}
 	}
+	add(receiptLookupMagic, services.receiptLookup)
 	add(shardservice.MembershipGrantRequestDiscriminator(), services.membership)
 	add(replicacontrol.RequestDiscriminator(), rf3SingleRequestObservationHandler{inner: services.observation})
 	add(servicemetrics.RequestDiscriminator(), services.metrics)

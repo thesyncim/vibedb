@@ -236,6 +236,15 @@ func (service *DurableRequestService) Begin(
 		return DurableRequestBeginResult{}, err
 	}
 	head, applied, created, err := service.create(ctx, home, request.Key, measurement)
+	// Only an authenticated wrong-range completion can enter this loop.
+	// Rebuild any fused execution pin for the newly certified route.
+	for err == errLedgerAdmissionMoved {
+		home, err = service.topology.successor(ctx, home)
+		if err != nil {
+			return DurableRequestBeginResult{}, err
+		}
+		head, applied, created, err = service.create(ctx, home, request.Key, measurement)
+	}
 	if err != nil {
 		return DurableRequestBeginResult{}, err
 	}
@@ -520,6 +529,8 @@ func durableRequestHeadForMeasurement(
 	)
 }
 
+var errLedgerAdmissionMoved = errors.New("gateway: ledger admission moved")
+
 func (service *DurableRequestService) create(
 	ctx context.Context,
 	home DurableRequestLedgerHome,
@@ -538,7 +549,7 @@ func (service *DurableRequestService) create(
 		fused := cas
 		fused.Operation, fused.ExecutionPin = requestledger.OperationCreateAcquireExecutionPin, pin
 		result, applyErr := service.ledger.ApplyCAS(ctx, home, key.RequestKey, fused)
-		if durableRequestFusedCreateSettles(result, applyErr) {
+		if durableRequestFusedCreateSettles(result, applyErr) || result.Ledger.ResultCode == replicatedstate.ResultRequestLedgerWrongRange {
 			return service.settleCreate(ctx, home, key, want, result, applyErr)
 		}
 	}
@@ -596,6 +607,9 @@ func (service *DurableRequestService) settleCreate(
 	result DurableRequestLifecycleCASResult,
 	applyErr error,
 ) (requestledger.HeadRecord, uint64, bool, error) {
+	if applyErr == nil && result.Applied != 0 && result.Ledger.ResultCode == replicatedstate.ResultRequestLedgerWrongRange && service.topology.catalog != nil {
+		return requestledger.HeadRecord{}, 0, false, errLedgerAdmissionMoved
+	}
 	minimum := uint64(1)
 	if applyErr == nil {
 		if result.Ledger.ResultCode == replicatedstate.ResultApplied {

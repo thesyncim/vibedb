@@ -110,6 +110,8 @@ type ReplicatedCatalogAuthority struct {
 	pendingCatalog                     *Snapshot
 	pendingExpected                    uint64
 	pendingOwned                       bool
+	pendingSplitParent                 replication.Digest
+	pendingSplitEpoch                  uint64
 	pendingGrant                       membershipgrant.Grant
 	pendingReplacementSet              []membershipgrant.Grant
 	pendingReplacementSetPostRemove    bool
@@ -716,12 +718,15 @@ func (authority *ReplicatedCatalogAuthority) AuthorizeRetainedPrune(
 func (authority *ReplicatedCatalogAuthority) Publish(
 	ctx context.Context, expectedGeneration uint64, next *Snapshot,
 ) error {
-	return authority.publishCatalogHead(ctx, expectedGeneration, next, nil)
+	return authority.publishCatalogHead(ctx, expectedGeneration, next, nil, nil)
 }
 
 // splitBase is supplied only by PublishRequestLedgerSplit, which constructs
 // the entire next snapshot from that exact certified predecessor.
-func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Context, expectedGeneration uint64, next, splitBase *Snapshot) error {
+func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Context, expectedGeneration uint64, next, splitBase *Snapshot, split *RequestLedgerSplit) error {
+	if (splitBase == nil) != (split == nil) {
+		return ErrReplicatedCatalog
+	}
 	if authority == nil || authority.session == nil || ctx == nil || next == nil {
 		return ErrReplicatedCatalog
 	}
@@ -885,6 +890,9 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Cont
 	if err != nil {
 		if errors.Is(err, ErrNativeCommandPending) || authority.session.Status().Pending {
 			authority.pendingOwned = splitBase != nil
+			if split != nil {
+				authority.pendingSplitParent, authority.pendingSplitEpoch = split.Parent, split.Epoch
+			}
 			authority.pendingCatalog, authority.pendingExpected = next, expectedGeneration
 			authority.pendingGrant = membershipgrant.Grant{}
 			authority.pendingPostRemoveReplicaSetVersion = 0
@@ -936,6 +944,10 @@ func (authority *ReplicatedCatalogAuthority) publishCommittedCatalogAfter(
 // RetryPending resends only the session-owned byte-identical command after an
 // outcome-unknown publication or operation update.
 func (authority *ReplicatedCatalogAuthority) RetryPending(ctx context.Context) error {
+	return authority.retryCatalogPending(ctx, nil)
+}
+
+func (authority *ReplicatedCatalogAuthority) retryCatalogPending(ctx context.Context, split *RequestLedgerSplit) error {
 	if authority == nil || authority.session == nil || ctx == nil {
 		return ErrReplicatedCatalog
 	}
@@ -951,10 +963,16 @@ func (authority *ReplicatedCatalogAuthority) RetryPending(ctx context.Context) e
 	if !authority.session.Status().Pending {
 		return ErrReplicatedCatalogPending
 	}
+	// Match and replay under the same lock. Another operation can acquire the
+	// shared session between observing a lost reply and asking to retry it.
+	if split != nil && !authority.pendingSplitMatches(split) {
+		return ErrReplicatedCatalogPending
+	}
 	result, err := authority.session.RetryPending(ctx)
 	if err != nil {
 		return errors.Join(ErrReplicatedCatalogPending, err)
 	}
+	authority.pendingSplitParent, authority.pendingSplitEpoch = replication.Digest{}, 0
 	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
 		authority.pendingCatalog = nil
 		authority.pendingReplacementSet = nil

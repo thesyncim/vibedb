@@ -1026,17 +1026,30 @@ type CatalogDrainStatus struct {
 // DurableCatalogPublication is an opaque receipt returned only after the
 // exact-generation catalog CAS has reached durable storage.
 type DurableCatalogPublication struct {
-	snapshot   *Snapshot
-	generation uint64
+	published   *Snapshot
+	imageDigest [sha256.Size]byte
+	snapshot    *Snapshot
+	generation  uint64
+}
+
+// MatchImage returns the immutable catalog state actually serialized by
+// this publication, including inherited lineage, only for its exact bytes.
+// A match does not establish that this generation is still current.
+func (r DurableCatalogPublication) MatchImage(raw []byte) (*Snapshot, bool) {
+	if r.published == nil || sha256.Sum256(raw) != r.imageDigest {
+		return nil, false
+	}
+	return r.published, true
 }
 
 // SaveSnapshotAfterWithReceipt durably publishes s and returns the receipt
 // required to authorize destructive post-publication cleanup.
 func SaveSnapshotAfterWithReceipt(path string, expectedGeneration uint64, s *Snapshot) (DurableCatalogPublication, error) {
-	if err := SaveSnapshotAfter(path, expectedGeneration, s); err != nil {
+	var receipt DurableCatalogPublication
+	if err := saveSnapshot(path, s, &expectedGeneration, &receipt); err != nil {
 		return DurableCatalogPublication{}, err
 	}
-	return DurableCatalogPublication{snapshot: s, generation: s.Generation()}, nil
+	return receipt, nil
 }
 
 // AuthorizeRetainedPrune succeeds only while the exact durably published
@@ -1356,7 +1369,7 @@ func toPersisted(s *Snapshot) persistedCatalog {
 // administrator must not unlink or replace the persistent .lock entry while
 // catalog publication is live.
 func SaveSnapshot(path string, s *Snapshot) error {
-	return saveSnapshot(path, s, nil)
+	return saveSnapshot(path, s, nil, nil)
 }
 
 // SaveSnapshotAfter durably publishes s only when the catalog currently on
@@ -1365,10 +1378,10 @@ func SaveSnapshot(path string, s *Snapshot) error {
 // successful return proves the transition was applied to the topology it was
 // planned from. An absent durable catalog is generation zero.
 func SaveSnapshotAfter(path string, expectedGeneration uint64, s *Snapshot) error {
-	return saveSnapshot(path, s, &expectedGeneration)
+	return saveSnapshot(path, s, &expectedGeneration, nil)
 }
 
-func saveSnapshot(path string, s *Snapshot, expectedGeneration *uint64) (err error) {
+func saveSnapshot(path string, s *Snapshot, expectedGeneration *uint64, receipt *DurableCatalogPublication) (err error) {
 	if err := validateDurableRequestLedgerCatalogPresence(s); err != nil {
 		return err
 	}
@@ -1382,7 +1395,7 @@ func saveSnapshot(path string, s *Snapshot, expectedGeneration *uint64) (err err
 	if err != nil {
 		return err
 	}
-	publishErr := saveSnapshotAtRootAfter(root, base, s, expectedGeneration)
+	publishErr := saveSnapshotAtRootAfter(root, base, s, expectedGeneration, receipt)
 	closeErr := root.Close()
 	if closeErr == nil {
 		return publishErr
@@ -1394,7 +1407,7 @@ func saveSnapshot(path string, s *Snapshot, expectedGeneration *uint64) (err err
 }
 
 func saveSnapshotAtRoot(root *os.Root, base string, s *Snapshot) (err error) {
-	return saveSnapshotAtRootAfter(root, base, s, nil)
+	return saveSnapshotAtRootAfter(root, base, s, nil, nil)
 }
 
 func saveSnapshotAtRootAfter(
@@ -1402,6 +1415,7 @@ func saveSnapshotAtRootAfter(
 	base string,
 	s *Snapshot,
 	expectedGeneration *uint64,
+	receipt *DurableCatalogPublication,
 ) (err error) {
 	if root == nil || base == "" || s == nil {
 		return errors.New("gateway: invalid pinned catalog publication")
@@ -1556,6 +1570,9 @@ func saveSnapshotAtRootAfter(
 	postPublishErr := errors.Join(tmpCloseErr, currentCloseErr, syncErr)
 	if postPublishErr != nil {
 		return errors.Join(ErrCatalogPublishOutcomeUnknown, postPublishErr)
+	}
+	if receipt != nil {
+		*receipt = DurableCatalogPublication{snapshot: s, generation: s.Generation(), published: nextState, imageDigest: sha256.Sum256(raw)}
 	}
 	return nil
 }

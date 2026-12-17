@@ -29,7 +29,7 @@ type StreamOptions struct {
 // and checksummed before any of its bytes become visible to the artifact
 // verifier. Reconnect therefore resumes at the first byte not yet validated.
 type Stream struct {
-	header     [ResponseBytes]byte
+	header     [RequestBytes]byte
 	ctx        context.Context
 	options    StreamOptions
 	connection rafttransport.PeerConnection
@@ -42,6 +42,29 @@ type Stream struct {
 }
 
 func OpenStream(ctx context.Context, options StreamOptions) (*Stream, error) {
+	return openStreamInto(new(Stream), ctx, options)
+}
+
+// ReceiptTransfer is caller-owned scratch for one concurrent transfer.
+// Copy clears borrowed handles on return, including error paths.
+type ReceiptTransfer struct{ stream Stream }
+
+func (transfer *ReceiptTransfer) Copy(ctx context.Context, options StreamOptions, dst io.Writer) error {
+	if transfer == nil || !options.Receipts || dst == nil {
+		return ErrProtocol
+	}
+	ws := &transfer.stream
+	defer func() { *ws = Stream{} }()
+	s, err := openStreamInto(ws, ctx, options)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	_, err = s.WriteTo(dst)
+	return err
+}
+
+func openStreamInto(stream *Stream, ctx context.Context, options StreamOptions) (*Stream, error) {
 	if options.Receipts && (options.MaxReconnects != 0 || options.Identity.ArtifactBytes != MaxReceiptBytes) || ctx == nil || options.Opener == nil || options.SourceNode == (rafttransport.NodeID{}) ||
 		!options.Identity.Valid() || options.ReadDeadline == nil || options.WriteDeadline == nil ||
 		options.ChunkBytes < MinChunkBytes || options.ChunkBytes > AbsoluteMaxChunkBytes ||
@@ -50,7 +73,8 @@ func OpenStream(ctx context.Context, options StreamOptions) (*Stream, error) {
 		return nil, ErrBound
 	}
 	options.Workspace = options.Workspace[:options.ChunkBytes]
-	return &Stream{ctx: ctx, options: options}, nil
+	stream.ctx, stream.options = ctx, options
+	return stream, nil
 }
 
 func (stream *Stream) Read(dst []byte) (int, error) {
@@ -170,8 +194,7 @@ func (stream *Stream) connect() error {
 	}
 	request := request{Receipts: stream.options.Receipts, Identity: stream.options.Identity, Offset: stream.offset,
 		ChunkBytes: stream.options.ChunkBytes}
-	var raw [RequestBytes]byte
-	encoded, err := appendRequest(raw[:0], request)
+	encoded, err := appendRequest(stream.header[:0], request)
 	if err == nil {
 		when := stream.options.WriteDeadline()
 		if when.IsZero() {
@@ -196,7 +219,7 @@ func (stream *Stream) readChunk() ([]byte, bool, error) {
 	if err := stream.connection.SetReadDeadline(when); err != nil {
 		return nil, false, err
 	}
-	raw := &stream.header
+	raw := stream.header[:ResponseBytes]
 	if _, err := io.ReadFull(stream.connection, raw[:]); err != nil {
 		return nil, false, err
 	}

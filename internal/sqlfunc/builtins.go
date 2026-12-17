@@ -874,7 +874,7 @@ func evalCast(v Value, target castTarget, s *EvalScratch) (Value, error) {
 			return NullValue(), err
 		}
 		if n < math.MinInt32 || n > math.MaxInt32 {
-			return NullValue(), fmt.Errorf("%w: integer out of range: %d", ErrRuntime, n)
+			return NullValue(), &blockError{"22003", fmt.Errorf("%w: integer out of range: %d", ErrRuntime, n)}
 		}
 		return Int64Value(n), nil
 	case castBigInt:

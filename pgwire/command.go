@@ -100,8 +100,6 @@ var unsupportedStatements = map[string]string{
 	"MOVE":    "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
 
 	"LOCK": "there is no lock manager: readers never block and there is nothing to lock against",
-	"CALL": "there are no stored procedures",
-	"DO":   "there is no procedural language",
 }
 
 // classify reports what kind of statement src is, from its leading keyword.
@@ -141,7 +139,7 @@ func classifyCancelable(
 		return kindSelect, "", nil
 	case strings.EqualFold(word, "INSERT"), strings.EqualFold(word, "UPDATE"),
 		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "MERGE"),
-		strings.EqualFold(word, "CREATE"),
+		strings.EqualFold(word, "CREATE"), strings.EqualFold(word, "CALL"), strings.EqualFold(word, "DO"),
 		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"),
 		strings.EqualFold(word, "GRANT"), strings.EqualFold(word, "REVOKE"),
 		strings.EqualFold(word, "COMMENT"),
@@ -2218,9 +2216,8 @@ func rewriteNumberedParameters(
 			}
 			digits := src[start+1 : i]
 			if digits == "" {
-				// Not a parameter: a lone '$', or the start of PostgreSQL's
-				// dollar quoting, which this dialect has no use for and the
-				// parser refuses on its own.
+				// The scanner has already skipped any dollar-quoted body.
+				// Leave a lone '$' for the SQL parser.
 				out = append(out, '$')
 				continue
 			}

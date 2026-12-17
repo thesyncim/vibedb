@@ -223,8 +223,10 @@ journal cut to the private gateway and waits for Raft to commit it.
 
 After the ledger confirms ownership and the job is durably active, the
 nodes recheck the manifest and open public listeners on the prepared servers.
-Private preflight does not reserve the public TCP port. Keep that port free
-and the supervisor running. The `active` message confirms ownership. Check SQL readiness before
+On Unix, private preflight binds the native and PostgreSQL ports but
+does not listen on them until activation. This detects address conflicts
+early without accepting client traffic. Other platforms bind after
+activation. Keep the supervisor running. The `active` message confirms ownership. Check SQL readiness before
 redirecting clients. Existing connections must reconnect. To measure
 the interruption, use `BenchmarkPromotionContinuous` with `psql` installed
 and `VIBEDB_PHYSICAL_TEST_SHARD_BINARY` pointing to the matching shard
@@ -237,16 +239,23 @@ measured both intervals from the last acknowledged source write.
 
 | Workload | Source commits | Ownership active | First RF3 write acknowledged |
 | --- | ---: | ---: | ---: |
-| One table | 132 | 80 ms | 173 ms |
-| Two tables, one receiving updates | 244 | 80 ms | 186 ms |
-| Atomic updates to both tables | 138 | 104 ms | 209 ms |
+| One table | 179 | 87 ms | 254 ms |
+| Two tables, one receiving updates | 236 | 131 ms | 232 ms |
+| Atomic updates to both tables | 167 | 87 ms | 244 ms |
 
-A separate `BenchmarkPromotionOnline` run on 10,000 rows measured cold
-provisioning. Across three alternating fresh processes per build, median
-allocations fell from 26,349 to 24,501 and allocated bytes from 20,623,920
-to 20,533,696. Median elapsed time was 3.23 s before and 3.22 s after.
-These are cumulative Go allocations in the benchmark process. They exclude
-shard processes and do not measure peak resident memory or SQL readiness.
+With concurrent builds and disk tests, the first RF3 acknowledgements
+took 308, 249 and 265 ms respectively. Both runs were slower than the
+previous samples of 173, 186 and 209 ms. These measurements do not
+isolate the effect of binding ports or opening the issuer early.
+
+Cold provisioning reuses verified catalog and directory bytes across
+tables. In a separate local comparison, the 10,000-row online benchmark
+went from 24,542 to 23,492 allocations and from 20,528,784 to 20,143,968
+allocated bytes. Four-table provisioning went from 44,880 to 29,318
+allocations and from 37,244,896 to 30,002,120 bytes. These single runs
+under concurrent build load measure cumulative Go allocations in the
+benchmark process. They exclude shard processes and cannot establish
+a speedup, peak resident memory or SQL readiness.
 
 The continuous samples include local disk syncs and a new `psql` process. They
 exclude cross-host latency and cannot establish a downtime bound.

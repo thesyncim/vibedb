@@ -19,7 +19,7 @@ running embedded migrations on RF3.
 | --- | --- |
 | Query | `SELECT`, `VALUES`, `TABLE`, `UNION`, `INTERSECT`, `EXCEPT`, `EXPLAIN [ANALYZE]` |
 | DML | `INSERT` (`OVERRIDING {SYSTEM\|USER} VALUE`, `ON CONFLICT`), `UPDATE` (`UPDATE ... FROM`), `DELETE` (`DELETE ... USING`), `MERGE INTO`, `RETURNING`, modifying CTEs |
-| DDL & Maintenance | `CREATE [TEMP] TABLE [AS SELECT]`, `ALTER TABLE`, `DROP TABLE [CASCADE\|RESTRICT]`, `TRUNCATE`, `CREATE [UNIQUE] INDEX [... USING tin\|hnsw\|gin\|gist]`, `DROP INDEX`, `CREATE [OR REPLACE] VIEW`, `DROP VIEW`, `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `CREATE`/`DROP EXTENSION`, `CREATE [OR REPLACE]`/`DROP FUNCTION` (`LANGUAGE sql`/`plpgsql`/`wasm`), `ANALYZE` |
+| DDL & Maintenance | `CREATE [TEMP] TABLE [AS SELECT]`, `ALTER TABLE`, `DROP TABLE [CASCADE\|RESTRICT]`, `TRUNCATE`, `CREATE [UNIQUE] INDEX [... USING tin\|hnsw\|gin\|gist]`, `DROP INDEX`, `CREATE [OR REPLACE] VIEW`, `DROP VIEW`, `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `CREATE`/`DROP EXTENSION`, `CREATE [OR REPLACE]`/`DROP FUNCTION` (`LANGUAGE sql`/`plpgsql`/`wasm`), [procedures and anonymous blocks](#procedures-and-anonymous-blocks), `ANALYZE` |
 | Roles & RBAC | `CREATE`/`ALTER`/`DROP ROLE` (`USER`), `GRANT`, `REVOKE`, `SET ROLE`, `RESET ROLE` |
 | Wire & Tx | `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, transactional DDL, `pgwire` `COPY ... FROM STDIN / TO STDOUT`, `pgwire` `LISTEN`/`UNLISTEN`/`NOTIFY` & `pg_notify()` |
 
@@ -128,6 +128,56 @@ row. The target must identify a suitable key. See the
   `OVERRIDING {SYSTEM | USER} VALUE` (for identity columns) are supported in
   embedded SQL.
 
+## Procedures and anonymous blocks
+
+Use `CALL` to execute a stored batch on an in-memory or file-backed SQL
+connection, including through its PostgreSQL endpoint.
+
+```sql
+CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
+CREATE PROCEDURE add_item(IN k INTEGER, label TEXT)
+LANGUAGE SQL AS $$
+  INSERT INTO items (id, label) VALUES ($1, $2);
+$$;
+CALL add_item(7, 'blue');
+SELECT label FROM items WHERE id = 7;
+DROP PROCEDURE add_item(INTEGER, TEXT);
+```
+
+SQL bodies accept `INSERT`, `UPDATE` and `DELETE`. Use positional parameters
+inside the body. Statements run in one implicit transaction or under a
+savepoint in the caller's transaction. On failure, earlier changes from
+the same call roll back. Prepare a repeated `CALL` on the same connection
+to reuse its plans. `CREATE OR REPLACE` replaces a matching definition.
+
+`DO` runs an anonymous block without registering a routine. It accepts a
+single-quoted or dollar-quoted body and defaults to `LANGUAGE plpgsql`, the
+only supported language for `DO`. Place the language clause before or after
+the body. A block takes no arguments and returns no rows.
+
+PL/pgSQL procedures and blocks support local variables, scalar expressions,
+`PERFORM`, scalar `SELECT ... INTO`, conditions, loops, `ASSERT`,
+`RAISE EXCEPTION` and bare `RETURN`. Prepare a repeated `DO` to compile the
+body once. Each execution starts with fresh local values.
+
+```sql
+DO $$
+BEGIN
+  IF 2 + 2 <> 4 THEN
+    RAISE EXCEPTION 'unexpected sum';
+  END IF;
+  RETURN;
+END;
+$$;
+```
+
+Use the public schema and at most eight input arguments. The procedure
+catalog supports one signature per name. Output parameters, transaction
+control inside a routine, dynamic SQL, procedural table access, triggers
+and distributed procedure execution are unsupported. File-backed definitions
+live in `procedures.json` in the database data directory. Keep it with the
+database when moving files.
+
 ## UPDATE, DELETE, and MERGE
 
 ```sql
@@ -151,8 +201,18 @@ RETURNING *;
 ```
 
 `ROW(available, reserved)` also works. Each target must occur once, and
-the number of expressions must match the target list. A subquery cannot
-supply a row assignment yet.
+the number of expressions must match the target list. A row assignment
+can also read the current row through a `SELECT` without `FROM`.
+
+```sql
+UPDATE inventory SET (reserved, available) =
+    (SELECT available, reserved WHERE available IS NOT NULL)
+WHERE id = 7;
+```
+
+All expressions see the original row. If the inner predicate filters
+it out, both assignments receive SQL NULL. Use a simple comparison in
+the inner predicate. Reading another table in this subquery is unsupported.
 
 To apply different changes by key in one statement, join a small set of values.
 
@@ -170,9 +230,18 @@ On one flat declared table in an embedded session, `INSERT`, `UPDATE` and
 to get one document. For `MERGE`, name the columns you need. Its
 `RETURNING *` still yields only the target document.
 
-For joined updates and deletes, use `RETURNING t.*` or name target columns.
-PostgreSQL also includes the joined sources in a bare `RETURNING *`.
-VibeDB rejects that form and source projections before writing. Row-store
+In an embedded joined update, qualify source columns by alias to return
+the values used by the update.
+
+```sql
+UPDATE inventory AS t SET available = t.available + d.delta
+FROM deliveries AS d WHERE t.id = d.item_id
+RETURNING t.id, t.available, d.delta AS received;
+```
+
+Use `RETURNING t.*` for the target. Joined source stars and a bare
+`RETURNING *` on joins are unsupported. For joined deletes, name target
+columns or use the target alias with `.*`. Row-store
 tables without a declared primary key keep separate identities for duplicate
 rows. Each target changes at most once per statement. Ensure at most one
 source matches each target if the source values differ.
@@ -313,8 +382,8 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   (subqueries 32); ≤1,024 items/list; savepoints ≤64; Tx ≤64 docs/table, ≤16
   tables / 256 docs / ~64 MiB; default result 100,000 rows / 64 MiB.
 - **Unsupported:** `REPLACE`, file-path `COPY`, `VACUUM`, `REINDEX`, `CLUSTER`,
-  `LOCK`, `CALL`, `DO`, `COMMENT`, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`,
-  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), stored procedures, triggers, and
+  `LOCK`, `COMMENT`, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`,
+  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers, and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
 - [Graph queries](../api/sql.md#graph-queries) support directed distance, reachability and node counts over a bound local or distributed graph.

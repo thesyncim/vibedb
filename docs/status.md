@@ -25,8 +25,10 @@ behavior against PostgreSQL 18.6.
 Use the [live PostgreSQL tests](../integration/pgcompat/README.md) to check
 affected rows, returned values, errors and transaction state. For example,
 the [joined update](reference/sql.md#update-delete-and-merge) supports
-`RETURNING t.*`. Returning columns from joined sources and assigning a row
-from a subquery are still unsupported. Test migrations that rely on
+`RETURNING t.*` and explicit source columns in embedded SQL. Row assignments
+accept a scalar projection without a `FROM` clause. [Procedures and anonymous
+blocks](reference/sql.md#procedures-and-anonymous-blocks) cover SQL write
+batches and a subset of PL/pgSQL on local SQL connections. Test migrations that rely on
 PostgreSQL type coercion, length limits, triggers or partitioned tables
 before adopting a build.
 

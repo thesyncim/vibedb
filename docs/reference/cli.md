@@ -66,6 +66,13 @@ vibedb import (--db <path> | --dsn <postgres://...>) \
   [--progress] [--json] [dump.sql | -]
 ```
 
+VibeDB does not execute PostgreSQL triggers. By default, trigger definitions
+and `ALTER TABLE ... ENABLE/DISABLE TRIGGER` stop the import when executed.
+Outside a transaction, `--skip-unsupported` reports and counts each skipped
+directive. The resulting database has no trigger behavior. In a dump with
+explicit transactions the importer stops on a rejected statement because
+the transaction may have aborted.
+
 An ordinary import commits every COPY batch (at most 64 rows into the
 embedded store) with a power-safe journal sync (`F_FULLFSYNC` on macOS).
 `--bulk` (embedded `--db` only) defers those barriers for the whole import:

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/shardcontrol"
 )
 
 type Artifact interface {
@@ -44,7 +45,11 @@ type Service struct {
 	resident                    atomic.Int64
 }
 
-type serviceSlot struct{ chunk []byte }
+type serviceSlot struct {
+	chunk   []byte
+	request [RequestBytes]byte
+	writer  receiptWriter
+}
 
 func NewService(options ServiceOptions) (*Service, error) {
 	if options.Source == nil || options.Authorize == nil || options.ReadDeadline == nil ||
@@ -81,12 +86,14 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		return ErrBound
 	}
 	defer connection.Close()
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
+	if ctx.Done() != nil && !shardcontrol.ClosesOnCancel(ctx, connection) {
+		stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+		defer stop()
+	}
 	if err := setReadDeadline(connection, service.readDeadline); err != nil {
 		return err
 	}
-	var raw [RequestBytes]byte
+	raw := &slot.request
 	if _, err := io.ReadFull(connection, raw[:]); err != nil {
 		return err
 	}
@@ -124,14 +131,16 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		if !ok {
 			return ErrSource
 		}
-		out := receiptWriter{connection: connection, deadline: service.writeDeadline, buf: workspace[:0]}
-		if err := src.WriteSplitReceipts(ctx, request.Identity, &out); err != nil {
+		out := &slot.writer
+		out.connection, out.deadline, out.buf = connection, service.writeDeadline, workspace[:0:len(workspace)]
+		defer func() { *out = receiptWriter{} }()
+		if err := src.WriteSplitReceipts(ctx, request.Identity, out); err != nil {
 			return err
 		}
 		if err := out.flush(); err != nil {
 			return err
 		}
-		return writeResponse(connection, service.writeDeadline, responseReceipts, out.offset, MaxReceiptBytes, nil)
+		return writeResponse(&slot.writer.header, connection, service.writeDeadline, responseReceipts, out.offset, MaxReceiptBytes, nil)
 	}
 	artifact, err := service.source.OpenSplitArtifact(ctx, request.Identity)
 	if err != nil {
@@ -148,13 +157,13 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		if _, err = io.ReadFull(artifact, chunk); err != nil {
 			return err
 		}
-		if err = writeResponse(connection, service.writeDeadline, responseChunk, offset,
+		if err = writeResponse(&slot.writer.header, connection, service.writeDeadline, responseChunk, offset,
 			request.Identity.ArtifactBytes, chunk); err != nil {
 			return err
 		}
 		offset += length
 	}
-	return writeResponse(connection, service.writeDeadline, responseComplete, offset,
+	return writeResponse(&slot.writer.header, connection, service.writeDeadline, responseComplete, offset,
 		request.Identity.ArtifactBytes, nil)
 }
 
@@ -170,7 +179,7 @@ func (service *Service) reserveResident(bytes int64) bool {
 	}
 }
 
-func writeResponse(connection rafttransport.PeerConnection, deadline rafttransport.DeadlineFunc, status byte,
+func writeResponse(raw *[ResponseBytes]byte, connection rafttransport.PeerConnection, deadline rafttransport.DeadlineFunc, status byte,
 	offset, total uint64, chunk []byte) error {
 	when := deadline()
 	if when.IsZero() {
@@ -179,7 +188,7 @@ func writeResponse(connection rafttransport.PeerConnection, deadline rafttranspo
 	if err := connection.SetWriteDeadline(when); err != nil {
 		return err
 	}
-	var raw [ResponseBytes]byte
+	clear(raw[:])
 	copy(raw[:8], responseMagic[:])
 	raw[8] = status
 	binary.BigEndian.PutUint64(raw[16:24], offset)
@@ -221,6 +230,7 @@ type ReceiptSource interface {
 }
 
 type receiptWriter struct {
+	header     [ResponseBytes]byte
 	connection rafttransport.PeerConnection
 	deadline   rafttransport.DeadlineFunc
 	buf        []byte
@@ -250,7 +260,7 @@ func (w *receiptWriter) flush() error {
 	if len(w.buf) == 0 {
 		return nil
 	}
-	if err := writeResponse(w.connection, w.deadline, responseChunk, w.offset, MaxReceiptBytes, w.buf); err != nil {
+	if err := writeResponse(&w.header, w.connection, w.deadline, responseChunk, w.offset, MaxReceiptBytes, w.buf); err != nil {
 		return err
 	}
 	w.offset += uint64(len(w.buf))

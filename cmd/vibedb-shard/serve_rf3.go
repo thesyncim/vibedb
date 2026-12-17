@@ -94,6 +94,7 @@ func rf3ControlNodes(policy *serviceauthz.Policy) []rafttransport.NodeID {
 	nodes := append(policy.NodesWith(serviceauthz.CapabilityMembership),
 		policy.NodesWith(serviceauthz.CapabilitySchema)...)
 	nodes = append(nodes, policy.NodesWith(serviceauthz.CapabilityTopology)...)
+	nodes = append(nodes, policy.NodesWith(serviceauthz.CapabilityTransactionRecovery)...)
 	nodes = append(nodes, policy.NodesWith(serviceauthz.CapabilityBackup)...)
 	nodes = append(nodes, policy.NodesWith(serviceauthz.CapabilityRestoreActivate)...)
 	slices.SortFunc(nodes, func(a, b rafttransport.NodeID) int { return bytes.Compare(a[:], b[:]) })
@@ -1421,7 +1422,8 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		defer func() { resultErr = errors.Join(resultErr, nodeEnrollment.Close()) }()
 	}
 	services := rf3ControlServices{
-		membership: membershipControl, observation: observationControl, metrics: metricsControl,
+		receiptLookup: receiptLookupService{inventory: adoptedInventory, gate: gate, domain: profile.LocalIdentity().TrustDomain},
+		membership:    membershipControl, observation: observationControl, metrics: metricsControl,
 		backup: backupControl, source: donors.Control, action: actionControl,
 		split: splitRuntime.action, schema: schemaControl, planObservation: splitRuntime.observation.service,
 		admission: splitRuntime.admission, tail: splitRuntime.tail, terminal: splitRuntime.terminal, childPrepare: childPrepareControl,
@@ -1553,7 +1555,9 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if err := bindRF3EmbeddedGatewayCanonicalRows(preparedGateway, peer, identities); err != nil {
 			return err
 		}
-		preparedGateway.config.LocalCommit = rf3DirectCommitLookup(gate, schemaActivator, transportRegistry, restoreOperations, adoptedInventory)
+		preparedGateway.config.LocalCommit = func(open gatewayruntime.ReceiptOpener) gateway.DirectCommitLookup {
+			return rf3DirectCommitLookup(gate, schemaActivator, transportRegistry, restoreOperations, adoptedInventory, frontendProfile, open)
+		}
 		if canonicalRows == nil {
 			canonicalRows = preparedGateway.config.CanonicalFrontendDrainRuntimeRows
 		}

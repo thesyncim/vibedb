@@ -38,16 +38,19 @@ Each run writes `report.md`, `results.tsv`, `results/*.out`, `diffs/*.diff`,
 Add a script name to `approved-tests.txt` only after reviewing an exact match
 to lock it in as a non-regression contract.
 
-## Compare UPDATE statements with PostgreSQL
+## Compare UPDATE statements and routines with PostgreSQL
 
 Use PostgreSQL as the reference for SQL behavior. The SQLite comparison
 covers the subset shared by both engines.
 
 From `integration/pgcompat`, point `VIBEDB_PGDIFF_PG_DSN` at a disposable
-PostgreSQL 18.6 database and run the live update tests.
+PostgreSQL 18.6 database and run the live tests. The procedure test uses PostgreSQL's session-private
+`pg_temp` schema. It checks transaction rollback, command tags, errors and
+result rows. A local server can use a Unix socket with a libpq connection
+string such as `host=/path/to/socket port=5432 dbname=postgres user=postgres`.
 
 ```sh
-GOEXPERIMENT=simd go test -count=1 -v -run '^TestLivePostgresUpdates$' ./pgdiff
+GOEXPERIMENT=simd go test -count=1 -v -run '^TestLivePostgres(Updates|Routines)$' ./pgdiff
 ```
 
 The [update tests](pgdiff/update_test.go) use private temporary tables in

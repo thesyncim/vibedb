@@ -605,10 +605,16 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 		})
 	}
 
+	for protocol, messages := range map[string][]backendMessage{
+		"simple":   c.query(`DROP PROCEDURE public.p(integer, text)`),
+		"extended": extendedSQL(c, `DROP PROCEDURE public.p(integer, text)`, nil),
+	} {
+		t.Run("supported/drop_procedure_missing/"+protocol, func(t *testing.T) { expectError(t, messages, sqlstateUndefinedFunction) })
+	}
+
 	for _, statement := range []string{
 		`DROP VIEW docs CASCADE`,
 		`DROP MATERIALIZED VIEW docs CASCADE`,
-		`DROP PROCEDURE public.p(integer, text)`,
 		`DROP TRIGGER trg ON docs`,
 		`DROP DATABASE old_db WITH (FORCE)`,
 		`DROP TABLE docs, other`,

@@ -100,10 +100,12 @@ func (mux *Mux) Serve(ctx context.Context, connection rafttransport.PeerConnecti
 		_ = connection.Close()
 		return errors.Join(ErrMux, err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	var discriminator [DiscriminatorBytes]byte
-	if _, err := io.ReadFull(connection, discriminator[:]); err != nil {
+	wrapped := &replayConnection{PeerConnection: connection, done: ctx.Done()}
+	if wrapped.done != nil {
+		stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+		defer stop()
+	}
+	if _, err := io.ReadFull(connection, wrapped.prefix[:]); err != nil {
 		_ = connection.Close()
 		return errors.Join(ErrMux, err)
 	}
@@ -115,8 +117,7 @@ func (mux *Mux) Serve(ctx context.Context, connection rafttransport.PeerConnecti
 		return errors.Join(ErrMux, err)
 	}
 	for _, route := range mux.routes {
-		if route.Discriminator == discriminator {
-			wrapped := &replayConnection{PeerConnection: connection, prefix: discriminator}
+		if route.Discriminator == wrapped.prefix {
 			return route.Handler.Serve(ctx, wrapped)
 		}
 	}
@@ -128,8 +129,16 @@ func (mux *Mux) Serve(ctx context.Context, connection rafttransport.PeerConnecti
 // reading the remaining bytes directly from the authenticated connection.
 type replayConnection struct {
 	rafttransport.PeerConnection
+	done   <-chan struct{}
 	prefix [DiscriminatorBytes]byte
 	offset uint8
+}
+
+// ClosesOnCancel reports whether this exact dispatch already owns a close
+// hook for ctx. Handlers that derive a tighter context still need their own.
+func ClosesOnCancel(ctx context.Context, conn rafttransport.PeerConnection) bool {
+	replay, ok := conn.(*replayConnection)
+	return ok && replay.done != nil && replay.done == ctx.Done()
 }
 
 func (connection *replayConnection) Read(dst []byte) (int, error) {

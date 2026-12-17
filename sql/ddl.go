@@ -371,7 +371,6 @@ const (
 	AlterDropConstraint
 	AlterRenameConstraint
 	AlterOwnerTo
-	AlterTriggerNoOp
 )
 
 // AlterTableOp describes one sub-action in a single- or multi-action

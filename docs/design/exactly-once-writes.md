@@ -277,36 +277,40 @@ also retains recipes recovered from disk.
 
 ## Moving a request-ledger range
 
-Upgrade every voter before using the split protocol. A controller needs
-two private RF3 groups already in the certified shard directory. Persist
-the plan, successor bindings and staging files before retiring the parent.
+Upgrade all voters before starting a split. The provisioning owner supplies
+two pre-enrolled private RF3 groups, a durable topology session, a source
+machine, journal, stage tables and an idempotent startup callback.
+Persist the plan and the mapping from system files to voter slots. Call
+[`RequestLedgerSplitController.Run`](../../gateway/replicated_request_ledger_split_controller.go)
+with the reopened handles after a restart.
 
-1. Use `CheckpointRequestLedgerSplit` while the source serves writes.
-   The worker reconciles both halves from a pinned cut, flushes the
-   images and journals their digests. Recheck destination capacity before
-   proceeding. Each half plus two metadata rows must fit a single system
-   table batch and WAL transaction.
-2. Call `FreezeRequestLedgerSplit` on a topology session. The source
-   refuses while any request holds a reservation, including one awaiting
-   garbage collection, or while pins or transactions are active. A
-   successful freeze permanently blocks new ledger writes on that range.
-   Repeat the checkpoint at the frozen cut. After a crash resume the same
-   transfer. Never release the parent gate.
-3. Before member startup, call `BootstrapRequestLedgerSplit` for each
-   child voter. The WAL transaction installs the verified rows, accounting
-   and a released gate record identifying the exact transfer. An interrupted
-   caller can reopen and verify the installed root. Keep the mapping from
-   each private system file to its voter fixed.
-4. Start both groups privately. `PublishRequestLedgerSplit` checks distinct
-   file identities, matching roots and linearizable reads of the frozen
-   parent and both child gate records. It replaces only this range in a
-   witnessed catalog compare-and-swap. For an ambiguous response retry the
-   pending catalog command or read the certified head before proceeding.
+1. The controller checks identities and capacity before fencing the source.
+   It copies both halves from a pinned cut while the parent serves traffic.
+   The authenticated journal records the source fence and image digests.
+2. Private imports use bounded WAL transactions. One half may span many
+   batches. Each individual row and the control metadata must fit the
+   destination limits. A partially installed root refuses normal open.
+   Use `Options.ResumeLedgerBootstrap` only for private recovery. The worker
+   verifies the stored prefix before resuming.
+3. The topology authority freezes the parent. Outstanding reservations,
+   including requests awaiting garbage collection, active transactions or
+   execution pins block this step. After a successful freeze the parent
+   cannot accept new ledger writes. Never release its gate. An intervening
+   ledger write invalidates reuse of the earlier source cut.
+4. The controller verifies all six child roots, starts the private voters
+   and checks linearizable reads of the frozen parent and both child gate
+   records. A witnessed catalog compare-and-swap transfers ownership.
+   If a reply is lost, resume the same plan. A pending command from
+   another operation cannot be used to authorize the transfer.
 
-This is a controller API. Provisioning the groups, moving private files
-and retaining the plan across controller failures remain operator work.
-The affected range pauses from freeze through publication. No automatic
-split scheduler or uninterrupted handoff is available.
+An RF3 gateway can retry an explicitly refused Create or issuer open after
+it observes the new certified range. It preserves the request identity and
+rebuilds the pin for the successor. A lost response still requires outcome
+resolution. An unrelated catalog change cannot authorize a second Create.
+
+The controller runs on demand. The caller still provisions the files and
+starts the voters. The affected range can wait between freeze and publication.
+Cancellation after the permanent fence requires resuming the transfer.
 
 ## Limitations
 
@@ -326,9 +330,14 @@ split scheduler or uninterrupted handoff is available.
   identity to the child. If the parent route is gone, a direct child
   can establish continuity through its certified origin, all three
   derived range identities and unchanged schema and security fences.
-  Settlement still requires a matching local archive or applied receipt.
-  Losing all copies or the last matching lineage leaves the outcome
-  unknown.
+  If a local receipt is unavailable, an embedded RF3 gateway can ask
+  another certified child voter for a matching proof over the authenticated
+  control channel. Losing all copies or the last matching lineage leaves
+  the outcome unknown. The 56 KiB bulk transfer benchmark measured zero
+  heap allocations on a reused TCP socket, excluding TLS and publication
+  to disk. A separate single-receipt lookup over a reused mutual TLS
+  connection measured 20 allocations across both endpoints, excluding
+  pool checkout, catalog lookup and challenge generation.
 - Interactive SQL transactions can prepare, validate and resolve up to
   four groups concurrently. Eligible sealed SQL requests submit up to four
   [prepare or commit proposals](distributed-transactions.md#fused-commit-protocol)

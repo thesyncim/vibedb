@@ -56,11 +56,10 @@ type SemanticTransport = gateway.ReplicatedRoundTripper
 // durable authority explicitly. DevStaticCatalog and DevPlaintext are the only
 // exceptions and are restricted to loopback development serving.
 type Config struct {
-	LocalCommit gateway.DirectCommitLookup
+	LocalCommit func(ReceiptOpener) gateway.DirectCommitLookup
 	// When promoting, Open closes Prepared after replicated catalog and
-	// SQL recovery. It waits for Activation before binding the public
-	// listener or returning to Serve. Use fresh channels
-	// for each Open.
+	// SQL recovery. On Unix it reserves the public ports before readiness,
+	// but does not listen until Activation. Use fresh channels for each Open.
 	PromotionRoot, PromotionJob string
 	PromotionAdvance            <-chan struct{}
 	PromotionAck                *os.File
@@ -287,6 +286,7 @@ type Runtime struct {
 	pgWriter              interface{ Close() error }
 	pgOptions             *PGEndpointOptions
 	pgPrepared            *pgwire.Server
+	pgPort                *promotionPort
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
 	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error

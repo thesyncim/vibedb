@@ -264,3 +264,37 @@ func BenchmarkImagePreparedPoint(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkPromotionMultiTable keeps data tiny to expose the cost of
+// repeated plan and identity checks as additional groups are provisioned.
+func BenchmarkPromotionMultiTable(b *testing.B) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		b.Skip("requires vibedb-shard")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		dir, err := os.MkdirTemp("/tmp", "vdbmulti-")
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { os.RemoveAll(dir) })
+		path, schema := promotionFixture(b, dir)
+		schemas := []string{schema}
+		for i := 1; i < 4; i++ {
+			ddl := fmt.Sprintf("CREATE TABLE dev_items%d (id TEXT PRIMARY KEY, kind TEXT NOT NULL)", i)
+			localExec(b, path, ddl, fmt.Sprintf("INSERT INTO dev_items%d (id,kind) VALUES ('a','b')", i))
+			file := filepath.Join(dir, fmt.Sprintf("items%d.sql", i))
+			if err := os.WriteFile(file, []byte(ddl), 0600); err != nil {
+				b.Fatal(err)
+			}
+			schemas = append(schemas, file)
+		}
+		root := filepath.Join(dir, "rf3")
+		b.StartTimer()
+		if err := promote(root, path, "", shard, schemas, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -317,8 +317,19 @@ func (runtime *Runtime) open() error {
 				return fmt.Errorf("load durable ACK key: %w", err)
 			}
 		}
+		var lookup gateway.DirectCommitLookup
+		if config.LocalCommit != nil {
+			var open ReceiptOpener
+			if config.ReplicaControlManifestPath != "" {
+				// openReplicaControl installs the shared pool before serving.
+				open = func(ctx context.Context, endpoint gateway.ReplicatedEndpoint) (rafttransport.PeerConnection, error) {
+					return runtime.controlOpener.OpenShardControlEndpoint(ctx, endpoint)
+				}
+			}
+			lookup = config.LocalCommit(open)
+		}
 		runtime.durable, err = newReplicatedDurableRuntime(replicatedDurableRuntimeOptions{
-			LocalCommit: config.LocalCommit,
+			LocalCommit: lookup,
 			Planner:     runtime.exec, Catalog: runtime.holder, CatalogControl: runtime.authority,
 			Replicated: runtime.replicated, Authority: runtime.config.InternalAuthority,
 			AckKey: ackKey, JournalBase: config.CatalogSessionJournal, Logf: config.Logf,
@@ -346,13 +357,26 @@ func (runtime *Runtime) open() error {
 	if err = runtime.openDDL(); err != nil {
 		return err
 	}
+	var reserved *promotionPort
 	if config.Prepared != nil {
+		if config.Listener == nil {
+			reserved, err = reservePromotionPort(config.ListenAddress)
+			if err != nil {
+				return err
+			}
+			defer reserved.close()
+		}
 		if err := runtime.awaitPromotion(); err != nil {
 			return err
 		}
 	}
 	if config.Listener != nil {
 		runtime.listener = config.Listener
+	} else if reserved != nil {
+		runtime.listener, err = reserved.listen()
+		if err != nil {
+			return err
+		}
 	} else {
 		runtime.listener, err = net.Listen("tcp", config.ListenAddress)
 		if err != nil {
@@ -393,6 +417,11 @@ func (runtime *Runtime) awaitPromotion() error {
 		return err
 	}
 	if runtime.config.PGListenAddress != "" {
+		port, err := reservePromotionPort(runtime.config.PGListenAddress)
+		if err != nil {
+			return err
+		}
+		runtime.pgPort = port
 		if err := runtime.preparePostgreSQL(); err != nil {
 			return err
 		}

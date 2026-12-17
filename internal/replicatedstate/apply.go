@@ -492,6 +492,12 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		// Every ledger mutation (including fused commands, lane maintenance
+		// and GC) commits through this branch. Control-only entries leave
+		// a pre-staged ledger reusable even though the Raft index changes.
+		if len(ledgerPlan.rows) != 0 {
+			m.lastLedgerWrite = next.Applied
+		}
 		if completion != nil {
 			var result [RequestLedgerCompletionResultBytes]byte
 			resultBytes, err := AppendRequestLedgerCompletionResult(result[:0], ledgerPlan.completion)
