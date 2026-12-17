@@ -411,6 +411,7 @@ func (backend embeddedBackend) NewSession(ctx context.Context, identity SessionI
 			return nil, err
 		}
 	}
+	session.BindJobOwner(identity.User)
 	return &embeddedSession{session}, nil
 }
 

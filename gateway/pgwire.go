@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -90,6 +91,7 @@ func replicatedUnavailable(err error) bool {
 // PostgreSQLBackend exposes distributed reads and optional durable autocommit
 // writes, never an embedded database or a replica-local mutation path.
 type PostgreSQLBackend struct {
+	jobs schemajob.Registry
 	// GraphForSession may grant the authenticated identity read access to a
 	// pinned graph. Nil denies access. The caller owns the reader lifetime.
 	GraphForSession func(pgwire.SessionIdentity) query.GraphReader
@@ -106,8 +108,9 @@ type PostgreSQLBackend struct {
 	// transactions (BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT /
 	// ROLLBACK) with HLC global MVCC ReadCut, 1PC fast path, and atomic 2PC.
 	DistributedTxn *distributedtxn.InteractiveCoordinator
-	// DDL is a cold, coordinated schema operation. It must return success only
-	// after the serving catalog is durable; it is never a replica-local Exec.
+	// DDL must call SealSchemaJob(ctx) and check its result before its
+	// first persistent side effect. Return success only after the serving
+	// catalog is durable.
 	DDL func(context.Context, serviceauthz.Authority, string) error
 	// DDLBatch executes an ordered transactional DDL batch serialized under the
 	// DDL owner lock with catalog-generation CAS conflict detection (40001).

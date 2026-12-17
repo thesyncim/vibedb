@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -1714,7 +1715,7 @@ func (s *stmt) ExecContext(
 	return s.exec(ctx, args)
 }
 
-func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
+func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resultErr error) {
 	defer clear(args)
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
@@ -1749,6 +1750,14 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
 		return s.conn.execRBACStatement(ctx, s.tree)
+	}
+	if table, op := schemajob.Target(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {
+		var j *schemajob.Job
+		ctx, j = s.conn.jobRegistry().Start(ctx, s.conn.jobOwner, table, op)
+		defer func() { j.Finish(resultErr) }()
+		if err := schemajob.Seal(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if s.tempOp || s.hasTempDep {
 		return s.execTemp(ctx, args)

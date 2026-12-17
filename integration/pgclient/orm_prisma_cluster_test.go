@@ -718,3 +718,40 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 		globalORMScorecard.pass(orm, "ALTER Migrations", "ALTER TABLE DROP COLUMN", ep.kind, dropSQL)
 	})
 }
+
+func TestConcurrentSchemaJobs(t *testing.T) {
+	runORMAgainstEndpoints(t, "jobs", func(t *testing.T, ep *ormEndpoint) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		a, b := ep.connectPGXTyped(t, ctx), ep.connectPGXTyped(t, ctx)
+		for _, table := range []string{"job_left", "job_right"} {
+			if _, err := a.Exec(ctx, "CREATE TABLE "+table+" (id BIGINT PRIMARY KEY)"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := make(chan struct{})
+		done := make(chan error, 2)
+		for i := range 2 {
+			go func() {
+				<-start
+				conn, table := a, "job_left"
+				if i == 1 {
+					conn, table = b, "job_right"
+				}
+				_, err := conn.Exec(ctx, "ALTER TABLE "+table+" ADD COLUMN score BIGINT")
+				done <- err
+			}()
+		}
+		close(start)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		for _, table := range []string{"job_left", "job_right"} {
+			if _, err := a.Exec(ctx, "SELECT score FROM "+table); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}

@@ -128,11 +128,32 @@ replicated catalog rejects multi-statement write transactions and `COPY FROM`.
 Use the SQL connection to test migrations. The startup schema file has
 [separate rules](../reference/cli.md#cluster-dev).
 
-A gateway admits one distributed schema publication at a time. A competing
-rollout or table drop returns SQLSTATE `40001` immediately, even for an
-unrelated table. It does not queue behind the publisher. Ordinary queries
-do not take this admission slot. The admitted migration still needs replica
-coordination and durable writes. Check the catalog before retrying.
+Single-statement schema jobs queue in arrival order for the same table.
+Tables sharing a physical distribution also share a build queue. Independent
+distributions can validate and build shadows concurrently. The gateway orders
+catalog publication and checks that the target schema is still current.
+Ordinary reads and writes bypass the queue. Replica coordination, catalog
+publication and recovery can still cause waits.
+
+Use another idle connection with the same login on the same gateway or
+embedded database to inspect active jobs and recent outcomes.
+
+```sql
+SELECT id, table_name, operation, state FROM vibedb_jobs;
+SELECT vibedb_cancel_job(12345);
+```
+
+Replace 12345 with an ID from the first query. A true result means cancellation
+won the race with the first irreversible step. Wait for `cancelled` before
+retrying. False can mean the job is unknown, belongs to another login, has
+finished or already entered `committing`. Distributed builds enter that state
+before reserving a replica shadow. Forwarded commands enter it before sending
+the command. Embedded statements enter it before invoking the storage engine.
+
+This is a live view with the last 32 outcomes per backend. Restarting clears
+the view. Durable rollout records still drive recovery. A failed statement
+with an uncertain commit outcome requires checking the catalog. Transactional
+DDL batches have separate commit and rollback semantics.
 
 | Operation | What to check |
 | --- | --- |

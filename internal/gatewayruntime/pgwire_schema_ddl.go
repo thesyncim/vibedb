@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -39,9 +38,7 @@ type gatewaySchemaDDLRuntime struct {
 	journal   string
 	principal serviceauthz.Authority
 	refresh   func(context.Context) error
-	// One publication at a time per catalog. Competing DDL returns 40001
-	// immediately. Reads and writes never acquire this admission flag.
-	publishing atomic.Bool
+	jobs      schemaJobs
 }
 
 type gatewaySchemaDDLBuilder interface {
@@ -862,15 +859,14 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !r.publishing.CompareAndSwap(false, true) {
+	if !r.jobs.startRecovery() {
 		return gateway.ErrSchemaRolloutConflict
 	}
+	defer r.jobs.endRecovery()
 	if err := r.releaseOrphanedDrains(ctx); err != nil {
-		r.publishing.Store(false)
 		return fmt.Errorf("release orphaned schema drains: %w", err)
 	}
-	_, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, [32]byte{})
-	r.publishing.Store(false)
+	_, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, [32]byte{}, true)
 	if recoverErr != nil {
 		return recoverErr
 	}
@@ -878,7 +874,7 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 }
 
 func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
-	ctx context.Context, skipOperation [32]byte,
+	ctx context.Context, skipOperation [32]byte, exclusive bool,
 ) (bool, error) {
 	if r == nil || r.authority == nil {
 		return false, gateway.ErrSchemaRollout
@@ -901,6 +897,15 @@ func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
 				record.State != gateway.ReplicatedOperationRunning) {
 			continue
 		}
+		// A live publisher may own this record. Wait for it, then rescan.
+		if !exclusive {
+			lane, err := r.jobs.enter(ctx, "")
+			if err != nil {
+				return false, err
+			}
+			defer lane.leave()
+			return r.recoverPendingSchemaOperationsLocked(ctx, skipOperation, true)
+		}
 		current, readErr := r.authority.Read(ctx)
 		if readErr != nil {
 			return settled, fmt.Errorf("read schema recovery catalog: %w", readErr)
@@ -921,12 +926,12 @@ func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
 		if formatErr != nil {
 			return settled, fmt.Errorf("format recovered schema operation %x: %w", operation, formatErr)
 		}
-		noOp, executeErr := r.executeSchemaRolloutLocked(ctx, formattedSQL)
+		noOp, executeErr := r.executeSchemaRolloutLocked(ctx, formattedSQL, true)
 		if executeErr != nil {
 			return settled, fmt.Errorf("resume schema operation %x: %w", operation, executeErr)
 		}
 		if !noOp && uniqueIndexName != "" {
-			if completeErr := r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName); completeErr != nil {
+			if completeErr := r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName, true); completeErr != nil {
 				return settled, fmt.Errorf("complete recovered unique index operation %x: %w", operation, completeErr)
 			}
 		}
@@ -1002,7 +1007,7 @@ func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) 
 		if !fenced {
 			continue
 		}
-		if dropErr := r.DropTable(ctx, profile.Table, false); dropErr != nil {
+		if dropErr := r.dropTable(ctx, profile.Table, false); dropErr != nil {
 			return fmt.Errorf("resume table retirement %q: %w", profile.Table, dropErr)
 		}
 		return nil
@@ -1064,13 +1069,29 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	if err != nil {
 		return err
 	}
-	if !r.publishing.CompareAndSwap(false, true) {
-		return gateway.ErrSchemaRolloutConflict
-	}
-	defer r.publishing.Store(false)
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return fmt.Errorf("read schema catalog head: %w", err)
+	}
+	admitted, err := gateway.ResolveReplicatedSchemaDDLTable(current, sql)
+	if err != nil {
+		return err
+	}
+	if admitted == "" {
+		return nil
+	}
+	source, ok := current.Placement(admitted)
+	if !ok {
+		return gateway.ErrSchemaRollout
+	}
+	job, err := r.jobs.enter(ctx, source.Distribution)
+	if err != nil {
+		return err
+	}
+	defer job.leave()
+	current, err = r.authority.Read(ctx)
+	if err != nil {
+		return err
 	}
 	var skipOperation [32]byte
 	if probeTable, resolveErr := gateway.ResolveReplicatedSchemaDDLTable(current, sql); resolveErr == nil && probeTable != "" {
@@ -1087,7 +1108,7 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	// different operation before launching a new one. Without this barrier, a
 	// previous rollout that timed out after partial replica activation leaves
 	// members ahead of the catalog head and wedges subsequent DDL with 40001.
-	if settled, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, skipOperation); recoverErr != nil {
+	if settled, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, skipOperation, false); recoverErr != nil {
 		return fmt.Errorf("settle pending schema rollout: %w", recoverErr)
 	} else if settled {
 		current, err = r.authority.Read(ctx)
@@ -1102,23 +1123,26 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	if table == "" {
 		return nil
 	}
+	if placement, ok := current.Placement(table); !ok || table != admitted || placement.Distribution != source.Distribution {
+		return gateway.ErrSchemaRolloutConflict
+	}
 	formattedSQL, uniqueIndexName, err := gateway.FormatReplicatedSchemaDDLSQL(current, table, sql)
 	if err != nil {
 		return err
 	}
-	noOp, err := r.executeSchemaRolloutLocked(ctx, formattedSQL)
+	noOp, err := r.executeSchemaRolloutLocked(ctx, formattedSQL, false)
 	if err != nil {
 		return err
 	}
 	if noOp || uniqueIndexName == "" {
 		return nil
 	}
-	return r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName)
+	return r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName, false)
 }
 
 func (r *gatewaySchemaDDLRuntime) completeOnlineUniqueIndexLocked(
 	ctx context.Context,
-	table, indexName string,
+	table, indexName string, exclusive bool,
 ) error {
 	// Stage 2: Distributed backfill with uniqueness enforcement over all base
 	// shards while concurrent foreground writes maintain the IndexBuilding index.
@@ -1143,10 +1167,17 @@ func (r *gatewaySchemaDDLRuntime) completeOnlineUniqueIndexLocked(
 		if formatErr != nil {
 			return errors.Join(backfillErr, fmt.Errorf("format abort drop for unique index %q: %w", indexName, formatErr))
 		}
-		if _, abortErr := r.executeSchemaRolloutLocked(abortCtx, formattedDrop); abortErr != nil {
+		if _, abortErr := r.executeSchemaRolloutLocked(abortCtx, formattedDrop, exclusive); abortErr != nil {
 			return errors.Join(backfillErr, fmt.Errorf("abort unique index %q after backfill failure: %w", indexName, abortErr))
 		}
 		return backfillErr
+	}
+	if !exclusive {
+		lane, err := r.jobs.enter(ctx, "")
+		if err != nil {
+			return err
+		}
+		defer lane.leave()
 	}
 	// Stage 3b: Promote the backfilled unique global index from IndexBuilding
 	// to IndexReady via pure catalog CAS, then refresh the live control view.
@@ -1194,7 +1225,7 @@ func quoteGatewayDDLIdent(ident string) string {
 	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 }
 
-func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context, sql string) (noOp bool, resultErr error) {
+func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context, sql string, exclusive bool) (noOp bool, resultErr error) {
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return false, fmt.Errorf("read schema catalog head: %w", err)
@@ -1215,10 +1246,17 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 	if err != nil {
 		return false, fmt.Errorf("derive schema operation: %w", err)
 	}
+	derived := operation
 	operation, err = r.retainedOperation(ctx, descriptors, sql, operation)
 	if err != nil {
 		return false, fmt.Errorf("resolve retained schema operation: %w", err)
 	}
+	var lane *schemaJob
+	defer func() {
+		if lane != nil {
+			lane.leave()
+		}
+	}()
 	var gates []gatewaySchemaDDLGate
 	defer func() {
 		record, operationErr := r.authority.ReadOperation(context.WithoutCancel(ctx), operation)
@@ -1263,6 +1301,16 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		if statErr != nil && !os.IsNotExist(statErr) {
 			return false, fmt.Errorf("inspect local schema operation journal: %w", statErr)
 		}
+	}
+	if recovering && !exclusive {
+		lane, err = r.jobs.enter(ctx, "")
+		if err != nil {
+			return false, err
+		}
+		if err = gateway.SealSchemaJob(ctx); err != nil {
+			return false, err
+		}
+		return r.executeSchemaRolloutLocked(ctx, sql, true)
 	}
 	// A crash or timeout after Running may leave all or some replicas committed/
 	// fenced or already on the authenticated target while the gateway catalog
@@ -1442,6 +1490,11 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		if dataErr := gateway.ValidateReplicatedSchemaDDLData(ctx, current, r.executor, table, sql); dataErr != nil {
 			return false, dataErr
 		}
+		// A shadow reserves persistent storage and starts change capture.
+		// Until replicas support coordinated discard, cancellation must win here.
+		if err := gateway.SealSchemaJob(ctx); err != nil {
+			return false, err
+		}
 		shadowCount, noOpCount := 0, 0
 		for _, descriptor := range descriptors {
 			if descriptor.Distribution != placement.Distribution {
@@ -1472,6 +1525,28 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 				return false, fmt.Errorf("refresh live control directory after schema no-op: %w", err)
 			}
 			return true, nil
+		}
+	}
+	// Shadows are independent. Rebase the certified plan on the latest
+	// catalog head only if the physical source still has the same identity.
+	if !exclusive {
+		lane, err = r.jobs.enter(ctx, "")
+		if err != nil {
+			return false, err
+		}
+		current, err = r.authority.Read(ctx)
+		if err != nil {
+			return false, err
+		}
+		if now, e := gatewaySchemaDDLOperation(current, table, sql); e != nil || now != derived {
+			return false, gateway.ErrSchemaRolloutConflict
+		}
+		if _, err = gateway.ValidateReplicatedSchemaDDL(current, table, sql); err != nil {
+			return false, err
+		}
+		descriptors = current.ReplicatedShardDescriptors()
+		if err = gateway.SealSchemaJob(ctx); err != nil {
+			return false, err
 		}
 	}
 	for _, descriptor := range descriptors {
@@ -1629,10 +1704,28 @@ func (r *gatewaySchemaDDLRuntime) DropTable(ctx context.Context, table string, i
 	if err != nil {
 		return err
 	}
-	if !r.publishing.CompareAndSwap(false, true) {
-		return gateway.ErrSchemaRolloutConflict
+	snap, err := r.authority.Read(ctx)
+	if err != nil {
+		return err
 	}
-	defer r.publishing.Store(false)
+	if placement, ok := snap.Placement(table); ok {
+		job, err := r.jobs.enter(ctx, placement.Distribution)
+		if err != nil {
+			return err
+		}
+		defer job.leave()
+	}
+	lane, err := r.jobs.enter(ctx, "")
+	if err != nil {
+		return err
+	}
+	defer lane.leave()
+	if err = gateway.SealSchemaJob(ctx); err != nil {
+		return err
+	}
+	return r.dropTable(ctx, table, ifExists)
+}
+func (r *gatewaySchemaDDLRuntime) dropTable(ctx context.Context, table string, ifExists bool) (resultErr error) {
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return err

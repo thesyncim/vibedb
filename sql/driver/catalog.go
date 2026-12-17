@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -403,6 +404,7 @@ type retiredTable struct {
 }
 
 type database struct {
+	jobs         schemajob.Registry
 	mu           sync.RWMutex
 	path         string
 	dataDir      string

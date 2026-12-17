@@ -249,3 +249,34 @@ func BenchmarkRemoteTCP(b *testing.B) {
 		})
 	}
 }
+
+func TestSchemaJobs(t *testing.T) {
+	for _, mode := range []string{"memory", "file", "remote"} {
+		t.Run(mode, func(t *testing.T) {
+			path := ":memory:"
+			if mode == "file" {
+				path = t.TempDir() + "/jobs"
+			}
+			local, err := vibedb.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { local.Close() })
+			var db vibedb.DB = local
+			if mode == "remote" {
+				db = nativeTCP(t, db)
+			}
+			ctx := t.Context()
+			if _, err = db.Exec(ctx, "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER NOT NULL)"); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := db.Jobs(ctx)
+			if err != nil || len(jobs) != 1 || jobs[0].State != "succeeded" || jobs[0].Table != "scores" {
+				t.Fatalf("jobs=%+v err=%v", jobs, err)
+			}
+			if ok, err := db.CancelJob(ctx, jobs[0].ID); ok || err != nil {
+				t.Fatalf("cancel completed: %v %v", ok, err)
+			}
+		})
+	}
+}

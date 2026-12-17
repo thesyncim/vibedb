@@ -38,6 +38,8 @@ const (
 	rollbackToOp
 	releaseSaveOp
 	tablesOp
+	jobsOp
+	cancelJobOp
 )
 
 var (
