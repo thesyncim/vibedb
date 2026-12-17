@@ -261,6 +261,25 @@ func (tc *tempCatalog) beginTx(readOnly bool) {
 	tc.savepoints = tc.savepoints[:0]
 }
 
+// An implicit CALL owns its connection until the VM returns. With no
+// sequences, reads and DELETE misses cannot mutate the catalog. Leave the
+// rollback image absent until the first write or nested savepoint. Even an
+// empty snapshot owns a non-nil tables map, so no additional flag is needed.
+func (tc *tempCatalog) beginProcedure() {
+	tc.inTx = true
+	tc.txReadOnly = false
+	tc.savepoints = tc.savepoints[:0]
+	if len(tc.sequences) != 0 {
+		tc.procedureWrite()
+	}
+}
+
+func (tc *tempCatalog) procedureWrite() {
+	if tc.inTx && tc.txBase.tables == nil {
+		tc.txBase = tc.snapshot()
+	}
+}
+
 func (tc *tempCatalog) savepoint(name string) error {
 	if tc == nil || !tc.inTx {
 		return ErrNoTransaction
@@ -271,6 +290,7 @@ func (tc *tempCatalog) savepoint(name string) error {
 	if len(tc.savepoints) >= maxSavepointFrames {
 		return fmt.Errorf("%w: at most %d SAVEPOINT marks per transaction", ErrTooManySavepoints, maxSavepointFrames)
 	}
+	tc.procedureWrite()
 	tc.savepoints = append(tc.savepoints, tempSavepointFrame{
 		name: name,
 		snap: tc.snapshot(),
@@ -324,7 +344,7 @@ func (tc *tempCatalog) rollbackTx() {
 	if tc == nil {
 		return
 	}
-	if tc.inTx {
+	if tc.inTx && tc.txBase.tables != nil {
 		tc.restore(tc.txBase)
 	}
 	tc.inTx = false
@@ -2461,9 +2481,10 @@ func (c *conn) execInsertTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
+	c.temps.procedureWrite()
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
-	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerInsert)
+	statement := actions && s.transitionChild == nil && hasStatementTriggers(tbl.meta, sqlast.TriggerInsert)
 	if actions {
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
@@ -2832,14 +2853,18 @@ func (c *conn) execInsertTemp(
 	}
 	published = true
 	if after {
+		meta := tbl.meta
+		if s.transitionChild != nil {
+			meta = s.transitionChild
+		}
 		for _, doc := range returningDocs {
-			if err := s.fireLocalTrigger(ctx, staged.meta, doc, nil, sqlast.TriggerInsert); err != nil {
+			if err := s.fireLocalTrigger(ctx, meta, doc, nil, sqlast.TriggerInsert); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if statement {
-		if err := s.fireLocalStatementTrigger(ctx, staged.meta, sqlast.TriggerInsert, true); err != nil {
+		if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerInsert, true); err != nil {
 			return nil, err
 		}
 	}
@@ -2864,6 +2889,7 @@ func (c *conn) execUpdateTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
+	c.temps.procedureWrite()
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
 	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
@@ -3134,13 +3160,13 @@ func (c *conn) execUpdateTemp(
 	}
 	if after {
 		for i, doc := range returningDocs {
-			if err := s.fireLocalTrigger(ctx, staged.meta, doc, candidates[i].newDoc, sqlast.TriggerUpdate); err != nil {
+			if err := s.fireLocalTrigger(ctx, tbl.meta, doc, candidates[i].newDoc, sqlast.TriggerUpdate); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if statement {
-		if err := s.fireLocalStatementTrigger(ctx, staged.meta, sqlast.TriggerUpdate, true); err != nil {
+		if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerUpdate, true); err != nil {
 			return nil, err
 		}
 	}
@@ -3178,6 +3204,8 @@ func (c *conn) execDeleteTemp(
 	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerDelete)
 	var deferredDelete bool
 	if actions {
+		// Statement effects can write even when the filter matches no rows.
+		c.temps.procedureWrite()
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
 		}
@@ -3235,6 +3263,13 @@ func (c *conn) execDeleteTemp(
 			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
+	} else if !actions && returning == nil && tbl.incoming == 0 && c.memory != nil &&
+		s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath &&
+		tree.Filter.Where.Kind == sqlast.ExprCompare {
+		keys, _, _, err = c.matchMemoryPoint(s, tbl, tree.Filter.Where, args)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl)
 		if err != nil {
@@ -3242,6 +3277,9 @@ func (c *conn) execDeleteTemp(
 		}
 	}
 
+	if len(keys) > 0 {
+		c.temps.procedureWrite()
+	}
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
 	if actions || returning != nil {

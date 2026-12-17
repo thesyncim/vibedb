@@ -1,17 +1,22 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // DynamicProcedure holds a single prepared command per CALL, never per
 // catalog entry. It owns the text because VM strings borrow scratch space.
 type DynamicProcedure[T interface{ Close() error }] struct {
+	into   sqlfunc.IntoTargets
 	Step   T
 	Args   []any
 	source string
@@ -40,9 +45,9 @@ func (d *DynamicProcedure[T]) Finish(err error, reuse bool) error {
 	return err
 }
 
-// Bind verifies a single write before allowing the caller's ordinary
+// Bind verifies a single statement before allowing the caller's ordinary
 // prepare path to perform catalog lookup, authorization and routing.
-func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int, locals []sqlfunc.Value, prepare func(context.Context, string, int) (T, error)) error {
+func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int, locals []sqlfunc.Value, inputs []any, prepare func(context.Context, string, int, bool) (T, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -72,7 +77,7 @@ func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int,
 			return err
 		}
 		if len(parts) != 1 {
-			return &wasmFuncError{"0A000", "EXECUTE requires a single mutation"}
+			return &wasmFuncError{"0A000", "EXECUTE requires a single statement"}
 		}
 		text := parts[0]
 		if maxArg >= len(slots) {
@@ -82,33 +87,108 @@ func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int,
 		if err != nil {
 			return err
 		}
-		if tree.Kind != ast.KindInsert && tree.Kind != ast.KindUpdate && tree.Kind != ast.KindDelete || tree.ReturnsRows() || tree.Params() != len(order) {
-			return &wasmFuncError{"0A000", "EXECUTE requires a mutation with numbered parameters and no RETURNING"}
+		into := p.block.IntoTargets(index)
+		write := tree.Kind == ast.KindInsert || tree.Kind == ast.KindUpdate || tree.Kind == ast.KindDelete
+		if tree.Explain || !write && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0) || tree.Params() != len(order) {
+			return &wasmFuncError{"0A000", "EXECUTE requires a single mutation or a result-producing statement with INTO and numbered parameters"}
 		}
 		for i, n := range order {
 			order[i] = slots[n]
 		}
-		step, err := prepare(ctx, text, len(order))
+		step, err := prepare(ctx, text, len(order), into.Count > 0)
 		if err != nil {
 			return err
 		}
-		*d = DynamicProcedure[T]{source: source, index: index, Step: step, order: order, Args: make([]any, len(order))}
+		*d = DynamicProcedure[T]{into: into, source: source, index: index, Step: step, order: order, Args: make([]any, len(order))}
 	}
-	_, err := bindProcedureSlots(d.order, locals, d.Args)
+	_, err := bindProcedureSlots(d.order, locals, inputs, d.Args)
 	if err != nil {
 		return d.Finish(err, false)
 	}
 	return nil
 }
 
-func (c *conn) prepareDynamic(ctx context.Context, text string, n int) (*stmt, error) {
+func (c *conn) prepareDynamic(ctx context.Context, text string, n int, into bool) (*stmt, error) {
 	step, err := c.prepareContext(ctx, text)
 	if err != nil {
 		return nil, err
 	}
-	if err = step.preflightExec(n); err != nil {
+	if into {
+		err = step.checkPositionalArgumentCount(n)
+	} else {
+		err = step.preflightExec(n)
+	}
+	if err != nil {
 		_ = step.Close()
 		return nil, err
 	}
 	return step, nil
+}
+
+// Into reports whether this execution expects a row.
+func (d *DynamicProcedure[T]) Into() bool { return d.into.Count > 0 }
+
+// Adapt the connection-owned row buffer without allocating a cursor handle.
+type procedureCursor rows
+
+func (r *procedureCursor) Next() bool            { return r.cursor.Next() }
+func (r *procedureCursor) Cell(i int) query.Cell { return r.cursor.Cell(i) }
+func (r *procedureCursor) Close() error          { return (*rows)(r).Close() }
+
+type procedureRows interface {
+	Next() bool
+	Cell(int) query.Cell
+	Close() error
+}
+
+// Fetch copies only the first row before releasing the borrowed result.
+// STRICT probes one more row without materializing a second set of values.
+func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns int, rows procedureRows) (err error) {
+	defer func() {
+		if e := rows.Close(); e != nil {
+			err = errors.Join(err, e)
+		}
+	}()
+	target := d.into
+	values := locals[target.First : target.First+target.Count]
+	if !rows.Next() {
+		if target.Strict {
+			return &wasmFuncError{"P0002", "query returned no rows"}
+		}
+		clear(values)
+		return nil
+	}
+	for i := range values {
+		if i >= columns {
+			values[i] = sqlfunc.NullValue()
+			continue
+		}
+		cell := rows.Cell(i)
+		switch cell.Kind() {
+		case query.TypeNull:
+			values[i] = sqlfunc.NullValue()
+		case query.TypeBool:
+			v, _ := cell.Bool()
+			values[i] = sqlfunc.BoolValue(v)
+		case query.TypeString:
+			v, _ := cell.TextBytes()
+			values[i] = sqlfunc.TextValue(bytes.Clone(v))
+		case query.TypeNumber:
+			if v, ok := cell.Int64(); ok {
+				values[i] = sqlfunc.Int64Value(v)
+			} else if v, e := strconv.ParseInt(byteview.String(cell.Payload()), 10, 64); e == nil {
+				values[i] = sqlfunc.Int64Value(v)
+			} else if v, ok := cell.Float64(); ok {
+				values[i] = sqlfunc.Float64Value(v)
+			} else {
+				return &wasmFuncError{"22003", "EXECUTE INTO numeric value out of range"}
+			}
+		default:
+			return &wasmFuncError{"42804", "EXECUTE INTO requires scalar fields"}
+		}
+	}
+	if target.Strict && rows.Next() {
+		return &wasmFuncError{"P0003", "query returned more than one row"}
+	}
+	return nil
 }

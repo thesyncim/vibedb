@@ -43,11 +43,26 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 			continue
 		}
 		if t.Transition {
-			if p := aggregateProgram(m, i); p != nil {
+			if bufferedJoin(m, i) {
+				if agg == nil {
+					return errTriggerShape
+				}
+				if err := agg.joins.emit(m, i, emit, tx...); err != nil {
+					return err
+				}
+			} else if p := aggregateProgram(m, i); p != nil {
 				if err := agg.emitAggregate(p, start, emit); err != nil {
 					return err
 				}
 				start += len(p.fn.Aggregates)
+			}
+			if len(tx) > 0 {
+				if sink, ok := tx[0].(interface{ EndTransitionInsert(*ast.Statement) error }); ok {
+					a := triggerForEvent(&m.compiledConstraintsFor().checks[i], event).action
+					if err := sink.EndTransitionInsert(a.insert); err != nil {
+						return err
+					}
+				}
 			}
 			continue
 		}

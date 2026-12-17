@@ -235,9 +235,6 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	for i := range cc.checks {
-		if a := cc.checks[i].action; a != nil && a.pair != nil && a.pair.path != meta.PrimaryKey {
-			return nil, ErrReplicatedShardStoreProfile
-		}
 		if cc.checks[i].runner.compileErr != nil {
 			return nil, fmt.Errorf("vibedb: compile CHECK (%s): %w", cc.checks[i].sql, cc.checks[i].runner.compileErr)
 		}

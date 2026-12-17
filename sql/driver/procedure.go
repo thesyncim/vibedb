@@ -249,6 +249,7 @@ func missingProcedure(name string) error {
 }
 
 type procedureCall struct {
+	inputs     [8]any
 	conn       *conn
 	dynamic    *DynamicProcedure[*stmt]
 	catalog    *procedureCatalog
@@ -386,8 +387,8 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 	}
 	switch typ {
 	case "TEXT":
-		if text, ok := v.(string); ok {
-			return text, nil
+		if _, ok := v.(string); ok {
+			return v, nil
 		}
 	case "BOOLEAN":
 		switch x := v.(type) {
@@ -402,6 +403,9 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 		case int:
 			n = int64(x)
 		case int64:
+			if typ != "INTEGER" || x >= math.MinInt32 && x <= math.MaxInt32 {
+				return v, nil
+			}
 			n = x
 		case string:
 			i, err := strconv.ParseInt(x, 10, 64)
@@ -419,7 +423,7 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 	case "DOUBLE", "REAL":
 		switch x := v.(type) {
 		case float64:
-			return x, nil
+			return v, nil
 		case int64:
 			return float64(x), nil
 		case string:
@@ -434,8 +438,8 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 		return nil, err
 	}
 	call := s.funcDDL.call
-	var values [8]any
-	if err := call.def.BindCall(ctx, s.tree.Call, args, &values); err != nil {
+	defer clear(call.inputs[:])
+	if err := call.def.BindCall(ctx, s.tree.Call, args, &call.inputs); err != nil {
 		return nil, err
 	}
 	if len(call.steps) == 0 {
@@ -446,6 +450,7 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 		return nil, err
 	}
 	var implicit driver.Tx
+	var memory *tempCatalog
 	var mark interface {
 		savepoint(string) error
 		rollbackToSavepoint(string) error
@@ -463,22 +468,30 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 		// A single statement already has atomic auto-commit. An outer
 		// transaction would copy the memory catalog just to execute one DML.
 		if len(call.steps) == 1 && !call.def.IsBlock() {
-			return driver.RowsAffected(0), call.execStep(ctx, 0, &values)
+			return driver.RowsAffected(0), call.execStep(ctx, 0, &call.inputs)
 		}
-		tx, err := c.BeginTx(ctx, driver.TxOptions{})
-		if err != nil {
-			return nil, err
+		if c.memory != nil {
+			if err := c.usable(ctx); err != nil {
+				return nil, err
+			}
+			memory = c.temps
+			memory.beginProcedure()
+		} else {
+			tx, err := c.BeginTx(ctx, driver.TxOptions{})
+			if err != nil {
+				return nil, err
+			}
+			implicit = tx
 		}
-		implicit = tx
 	} else if err := mark.savepoint(name); err != nil {
 		return nil, err
 	}
 	var err error
 	if call.def.IsBlock() {
-		err = call.def.RunBlock(ctx, &values, call)
+		err = call.def.RunBlock(ctx, &call.inputs, call)
 	} else {
 		for j := range call.steps {
-			err = call.execStep(ctx, j, &values)
+			err = call.execStep(ctx, j, &call.inputs)
 			if err != nil {
 				break
 			}
@@ -487,7 +500,13 @@ func (s *stmt) execCall(ctx context.Context, args []any) (driver.Result, error) 
 	if err == nil {
 		err = ctx.Err()
 	}
-	if implicit != nil {
+	if memory != nil {
+		if err != nil {
+			memory.rollbackTx()
+		} else {
+			memory.commitTx()
+		}
+	} else if implicit != nil {
 		if err != nil {
 			return nil, errors.Join(err, implicit.Rollback())
 		}
@@ -518,13 +537,20 @@ func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals [
 			call.dynamic = new(DynamicProcedure[*stmt])
 		}
 		d := call.dynamic
-		if err := d.Bind(ctx, call.def, index, locals, call.conn.prepareDynamic); err != nil {
+		if err := d.Bind(ctx, call.def, index, locals, call.inputs[:], call.conn.prepareDynamic); err != nil {
 			return err
+		}
+		if d.Into() {
+			r, err := d.Step.queryRows(ctx, d.Args)
+			if err == nil {
+				err = d.Fetch(locals, len(r.Columns()), (*procedureCursor)(r))
+			}
+			return d.Finish(err, true)
 		}
 		_, err := d.Step.exec(ctx, d.Args)
 		return d.Finish(err, true)
 	}
-	bound, err := call.def.BindLocals(index, locals, call.bound)
+	bound, err := call.def.BindLocals(index, locals, call.inputs[:], call.bound)
 	if err != nil {
 		return err
 	}
@@ -632,6 +658,10 @@ func (p *Procedure) IsBlock() bool { return p.block != nil }
 
 // RunBlock evaluates the procedure after entering the caller's transaction.
 func (p *Procedure) RunBlock(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor) error {
+	sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
+	defer sqlFuncScratchPool.Put(sc)
+	defer sc.eval.ReleaseFrame()
+	buf := sc.extBuf[:0]
 	var inputs [8]sqlfunc.Value
 	for i, v := range values[:len(p.spec.Params)] {
 		switch x := v.(type) {
@@ -642,27 +672,35 @@ func (p *Procedure) RunBlock(ctx context.Context, values *[8]any, executor sqlfu
 		case bool:
 			inputs[i] = sqlfunc.BoolValue(x)
 		case string:
-			inputs[i] = sqlfunc.TextStringValue(x)
+			start := len(buf)
+			buf = append(buf, x...)
+			inputs[i] = sqlfunc.TextValue(buf[start:len(buf):len(buf)])
 		default:
 			inputs[i] = sqlfunc.NullValue()
 		}
 	}
-	sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
-	defer sqlFuncScratchPool.Put(sc)
-	defer sc.eval.ReleaseFrame()
+	if cap(buf) <= 64<<10 {
+		sc.extBuf = buf[:0]
+	}
 	return p.block.EvalProcedure(ctx, inputs[:len(p.spec.Params)], sc.eval, executor)
 }
 
 // BindLocals binds the current VM frame. Materialize text because the VM
 // reuses its scratch arena after the call and a transaction may retain data.
-func (p *Procedure) BindLocals(index int, locals []sqlfunc.Value, bound []any) ([]any, error) {
-	return bindProcedureSlots(p.sql[index].order, locals, bound)
+func (p *Procedure) BindLocals(index int, locals []sqlfunc.Value, inputs, bound []any) ([]any, error) {
+	return bindProcedureSlots(p.sql[index].order, locals, inputs, bound)
 }
 
-func bindProcedureSlots(order []int, locals []sqlfunc.Value, bound []any) ([]any, error) {
+func bindProcedureSlots(order []int, locals []sqlfunc.Value, inputs, bound []any) ([]any, error) {
 	bound = bound[:len(order)]
 	for i, slot := range order {
 		v := locals[slot-1]
+		// VM slots may be reassigned, and USING expressions can occupy
+		// synthetic slots. Only borrow a box if its scalar value still matches.
+		if box, ok := procedureInputBox(inputs, v); ok {
+			bound[i] = box
+			continue
+		}
 		switch v.Kind {
 		case sqlfunc.KindNull:
 			bound[i] = nil
@@ -699,4 +737,27 @@ func (p *Procedure) BindStep(index int, values *[8]any, bound []any) []any {
 		bound[i] = values[n-1]
 	}
 	return bound
+}
+
+func procedureInputBox(inputs []any, v sqlfunc.Value) (any, bool) {
+	if v.Kind != sqlfunc.KindInt64 && v.Kind != sqlfunc.KindText && v.Kind != sqlfunc.KindFloat64 {
+		return nil, false
+	}
+	for _, box := range inputs {
+		switch x := box.(type) {
+		case int64:
+			if v.Kind == sqlfunc.KindInt64 && x == v.Int64 {
+				return box, true
+			}
+		case string:
+			if v.Kind == sqlfunc.KindText && x == string(v.Bytes) {
+				return box, true
+			}
+		case float64:
+			if v.Kind == sqlfunc.KindFloat64 && math.Float64bits(x) == math.Float64bits(v.Float) {
+				return box, true
+			}
+		}
+	}
+	return nil, false
 }

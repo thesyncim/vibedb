@@ -25,8 +25,8 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 			if old {
 				other = s.NewTable
 			}
-			if s.Events != ast.TriggerUpdate || join.Right != other || !transitionPrimaryKey(join.Key, pk, keys) {
-				return TriggerInfo{}, &wasmFuncError{"0A000", "transition join requires OLD and NEW joined on the complete single-column primary key"}
+			if s.Events != ast.TriggerUpdate || join.Right != other {
+				return TriggerInfo{}, &wasmFuncError{"0A000", "transition join requires both OLD TABLE and NEW TABLE for UPDATE"}
 			}
 		}
 		if (!old && fn.Transition != s.NewTable) || !s.Statement || !s.After || !fn.ReturnNull || !transitionEvent(uint8(s.Events), old) {
@@ -400,8 +400,8 @@ func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEve
 		var err error
 		check := triggerForEvent(&cc.checks[i], event)
 		if check != nil && check.action != nil && check.action.pair != nil {
-			if err := check.action.pair.check(m, old, doc); err != nil {
-				return nil, err
+			if !check.action.pair.direct(m, old, doc) {
+				continue
 			}
 		}
 		doc, err = runRowTrigger(dst, check, t, doc, old, maxBytes, emit, tx...)

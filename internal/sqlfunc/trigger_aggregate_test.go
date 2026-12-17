@@ -24,3 +24,24 @@ func TestTriggerTransitionAggregateShape(t *testing.T) {
 		}
 	}
 }
+
+func TestTriggerTransitionGroupedShape(t *testing.T) {
+	const prefix = "BEGIN INSERT INTO totals(a,b) SELECT "
+	const suffix = "; RETURN NULL; END;"
+	for _, text := range []string{"c.region,COUNT(*) FROM listed c GROUP BY c.region, c.team", "SUM(qty),region FROM listed GROUP BY region", "MAX(qty),MIN(qty) FROM listed GROUP BY region"} {
+		f, err := CompileTrigger(prefix + text + suffix)
+		if err != nil || len(f.GroupBy) == 0 {
+			t.Fatalf("%s: %v", text, err)
+		}
+		bound := f.BindTransition(true)
+		again, err := CompileTrigger(bound)
+		if err != nil || again.BindTransition(true) != bound {
+			t.Fatalf("%s: %v", bound, err)
+		}
+	}
+	for _, text := range []string{"region,count(*) FROM listed GROUP BY other", "region,sum(qty) FROM listed GROUP BY other.region", "COUNT(*),region FROM listed GROUP BY region HAVING COUNT(*) > 1"} {
+		if _, err := CompileTrigger(prefix + text + suffix); err == nil {
+			t.Fatalf("accepted %s", text)
+		}
+	}
+}

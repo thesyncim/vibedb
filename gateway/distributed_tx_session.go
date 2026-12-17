@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -368,6 +369,7 @@ type DistributedTxSession struct {
 	txn            *distributedtxn.InteractiveTxn
 	readOnly       bool
 	triggerDepth   uint8
+	batch          *transitionBatch
 	triggerInvoker *postgresSession
 	isolation      driver.IsolationLevel
 	lockTimeout    time.Duration
@@ -434,7 +436,7 @@ func (e *Executor) BeginDistributedTxInto(ctx context.Context, coord *distribute
 	session.executor, session.coord, session.txn = e, coord, &dst.txn
 	session.readOnly, session.isolation = opts.ReadOnly, opts.Isolation
 	session.lockTimeout, session.triggerDepth, session.triggerInvoker = 0, 0, nil
-	session.savepointNames = nil
+	session.savepointNames = resetSavepointStack(session.savepointNames)
 	return session, nil
 }
 
@@ -523,7 +525,7 @@ func (s *DistributedTxSession) Commit(ctx context.Context) (hlc.Timestamp, error
 	}
 	s.stopLeaseRenewer()
 	ts, err := s.txn.Commit(ctx)
-	s.savepointNames = nil
+	s.savepointNames = resetSavepointStack(s.savepointNames)
 	if err != nil {
 		return hlc.Timestamp{}, wrapDistributedTxError(err)
 	}
@@ -539,7 +541,7 @@ func (s *DistributedTxSession) Rollback(ctx context.Context) error {
 		return nil
 	}
 	s.stopLeaseRenewer()
-	s.savepointNames = nil
+	s.savepointNames = resetSavepointStack(s.savepointNames)
 	return wrapDistributedTxError(s.txn.Rollback(ctx))
 }
 
@@ -816,6 +818,14 @@ func (s *DistributedTxSession) execTriggeredDML(ctx context.Context, snap *Snaps
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	c := snap.declaredTableConstraints(parsed.Table())
+	// Failed nested writes, including FK actions, must unwind only their
+	// own transition frames before a PL/pgSQL handler can continue.
+	base := s.batch
+	defer func() {
+		for s.batch != base {
+			popTransitionBatch(&s.batch)
+		}
+	}()
 	primary := c.HasStatementTriggers(event)
 	conflict := parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil && c.HasStatementTriggers(sqlast.TriggerUpdate)
 	if primary {
@@ -888,7 +898,13 @@ func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *S
 	}
 	e := s.borrowTriggerEmitter(ctx, snap)
 	defer e.release()
-	return c.FireStatementTriggers(event, after, e.emit, aggregate, e)
+	if err := c.FireStatementTriggers(event, after, e.emit, aggregate, e); err != nil {
+		return err
+	}
+	if after {
+		return nil
+	}
+	return s.openTransitionBatches(snap, c, event)
 }
 
 func (s *DistributedTxSession) execInsertRows(
@@ -945,7 +961,7 @@ func (s *DistributedTxSession) execInsertRows(
 	case len(insert.Columns) != 0:
 		var layout query.InsertFlatLayout
 		fields := &layout
-		if len(insert.Rows) == 1 && len(insert.Columns) <= 128 && !parsed.ReturnsRows() && !insert.HasConflictAction() && len(pkPointers) == 1 {
+		if len(insert.Rows) == 1 && len(insert.Columns) <= 128 && !insert.HasConflictAction() && len(pkPointers) == 1 {
 			scratch = insertBuffers.Get().(*distributedInsertBuffer)
 			defer scratch.release()
 			fields = &scratch.layout
@@ -972,7 +988,8 @@ func (s *DistributedTxSession) execInsertRows(
 				}
 				doc = docArena[start:len(docArena):len(docArena)]
 			} else {
-				if scratch != nil {
+				// RETURNING exposes the image after the key scratch is recycled.
+				if scratch != nil && !parsed.ReturnsRows() {
 					doc, rowErr = encoder.EncodeInto(scratch.doc[:0], &insert.Rows[i], args, maxDocBytes)
 					scratch.doc = doc[:0]
 				} else {
@@ -1841,11 +1858,22 @@ func (s *DistributedTxSession) QueryPrepared(
 	args []any,
 	execOpts query.ExecOptions,
 ) (query.Cursor, func() error, error) {
-	cursor, exec, _, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
+	cursor, exec, stats, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
 	if err != nil {
 		return query.Cursor{}, nil, err
 	}
-	return cursor, func() error { exec.Release(); return nil }, nil
+	// An old release callback must never recycle a later borrow.
+	if !stats.pointLookup {
+		return cursor, func() error { exec.Release(); return nil }, nil
+	}
+	var held atomic.Pointer[query.Exec]
+	held.Store(exec)
+	return cursor, func() error {
+		if e := held.Swap(nil); e != nil {
+			releaseDistributedRead(e, true)
+		}
+		return nil
+	}, nil
 }
 
 // ExplainAnalyzePrepared executes a prepared SELECT inside the active
@@ -1886,6 +1914,35 @@ func (s *DistributedTxSession) ExplainAnalyzePrepared(
 	}, execStats, qStats.pointLookup, nil
 }
 
+// A point read owns its MVCC image. Run the full predicate and projection
+// directly on that image, without rebuilding a one-row indexed table.
+var pointReadExecs sync.Pool
+
+func releaseDistributedRead(exec *query.Exec, point bool) {
+	if point {
+		exec.ResetReadForReuse(64 << 10)
+		pointReadExecs.Put(exec)
+	} else {
+		exec.Release()
+	}
+}
+
+func runPointRead(compiled *query.Statement, doc []byte, args []any, opts query.ExecOptions) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
+	e, _ := pointReadExecs.Get().(*query.Exec)
+	if e == nil {
+		e = new(query.Exec)
+	}
+	e.Options = opts
+	var raw query.ValidatedRawSource
+	raw.Bind(doc)
+	cur, err := compiled.RunInto(e, query.FromValidatedRaw(&raw), args)
+	if err != nil {
+		e.Release()
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
+	}
+	return cur, e, distributedTxQueryStats{shardsFanned: 1, pointLookup: true}, nil
+}
+
 func (s *DistributedTxSession) queryPreparedIntoExec(
 	ctx context.Context,
 	compiled *query.Statement,
@@ -1915,10 +1972,6 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		if i == 0 {
 			primaryTable = table
 		}
-		col, err := db.CreateTable(table, store.Options{})
-		if err != nil {
-			return query.Cursor{}, nil, distributedTxQueryStats{}, err
-		}
 		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		var rows []distributedCandidateRow
 		if len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
@@ -1940,24 +1993,28 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 					return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(readErr)
 				}
 				if found {
+					if !compiled.RequiresCatalog() && compiled.NumJoins() == 0 {
+						return runPointRead(compiled, doc, args, execOpts)
+					}
 					rows = append(rows, distributedCandidateRow{pk: pkKey, doc: doc})
 				}
-				for _, r := range rows {
-					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
-						return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
-					}
-				}
-				continue
 			}
 		}
-		shards, shardErr := s.tableShards(snap, table)
-		if shardErr != nil {
-			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
+		if !pointLookup {
+			var err error
+			shards, shardErr := s.tableShards(snap, table)
+			if shardErr != nil {
+				return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
+			}
+			for _, sh := range shards {
+				touchedGroups[sh.groupID] = struct{}{}
+			}
+			rows, err = s.scanTable(ctx, snap, table)
+			if err != nil {
+				return query.Cursor{}, nil, distributedTxQueryStats{}, err
+			}
 		}
-		for _, sh := range shards {
-			touchedGroups[sh.groupID] = struct{}{}
-		}
-		rows, err = s.scanTable(ctx, snap, table)
+		col, err := db.CreateTable(table, store.Options{})
 		if err != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
@@ -2528,6 +2585,17 @@ func (s *DistributedTxSession) emitTriggerInsert(ctx context.Context, snap *Snap
 	}
 	if invoker := s.triggerInvoker; invoker != nil {
 		if err := invoker.CheckTablePrivilege(ctx, stmt.Table(), sqlast.PrivInsert); err != nil {
+			return err
+		}
+	}
+	for b := s.batch; b != nil; b = b.previous {
+		if b.stmt == stmt && b.depth == s.triggerDepth {
+			s.triggerDepth++
+			err := b.start(ctx, snap, s)
+			if err == nil {
+				_, _, err = s.execInsertRows(ctx, snap, stmt, text, args, b.target, b.aggregate, nil)
+			}
+			s.triggerDepth--
 			return err
 		}
 	}

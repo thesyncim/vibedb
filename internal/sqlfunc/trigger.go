@@ -14,6 +14,7 @@ import (
 type Trigger struct {
 	Join                           *TransitionJoin
 	Aggregates                     []TriggerAggregate
+	GroupBy                        []int
 	Transition                     string
 	VM                             *TriggerVM
 	Steps                          []TriggerStep

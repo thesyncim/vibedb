@@ -17,9 +17,10 @@ import (
 )
 
 type stmt struct {
-	triggerPlan *localTriggerPlan
-	conn        *conn
-	text        string
+	transitionChild *tableMeta
+	triggerPlan     *localTriggerPlan
+	conn            *conn
+	text            string
 	// origText retains the caller's pre-rewrite SQL whenever $n numbered
 	// parameters were translated into positional '?' placeholders so original
 	// SQL identity is never collapsed to rewritten '?' text.
@@ -248,6 +249,9 @@ func (s *stmt) Close() error {
 	}
 	s.closed = true
 	if s.triggerPlan != nil {
+		for _, child := range s.triggerPlan.children {
+			child.step.Close()
+		}
 		for _, step := range s.triggerPlan.steps {
 			step.Close()
 		}

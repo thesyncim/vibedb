@@ -229,7 +229,7 @@ $$;
 ### Dynamic SQL in procedures
 
 `EXECUTE` accepts a text variable or an expression that constructs one
-`INSERT`, `UPDATE` or `DELETE`. Use trusted SQL fragments and pass data
+`SELECT`, `INSERT`, `UPDATE` or `DELETE`. Use trusted SQL fragments and pass data
 through `USING`. Parameter numbers inside the command refer to the
 `USING` list. Never concatenate untrusted input into a command.
 
@@ -242,11 +242,30 @@ END;
 $$;
 ```
 
+Use `INTO` with a query or a write that has a `RETURNING` clause.
+Put the target variables outside the command string.
+
+```sql
+CREATE PROCEDURE rename_item(k INTEGER, v TEXT) LANGUAGE plpgsql AS $$
+DECLARE updated_id INTEGER;
+BEGIN
+  EXECUTE 'UPDATE items SET label=$1 WHERE id=$2 RETURNING id'
+    INTO STRICT updated_id USING v,k;
+END;
+$$;
+```
+
+Without `STRICT`, the first row supplies the values. An empty result sets
+the targets to null. Use `ORDER BY` when the choice of row matters.
+`STRICT` requires exactly one row. Zero rows raise `P0002` and multiple
+rows raise `P0003`. An unhandled failure rolls back the call, including
+the write that produced the rows.
+
 Literal commands and `CASE` expressions with literal alternatives can
 be prepared ahead of time. A prepared call caches at most one runtime
 command. Gateways with role checks prepare runtime commands under the
-current caller on each execution. Multi-statement strings, DDL, result
-sets, `EXECUTE ... INTO`, bare rethrow and loop jumps out of protected
+current caller on each execution. Multi-statement strings, DDL, returning
+result sets to the caller, bare rethrow and loop jumps out of protected
 blocks remain unsupported.
 
 Use the public schema and at most eight input arguments. The procedure
@@ -424,11 +443,13 @@ CREATE TRIGGER payment_history AFTER UPDATE ON payment
 
 Use `OLD TABLE` for updates or deletes and `NEW TABLE` for inserts or
 updates. Each function writes to one explicit list of destination
-columns. An insert failure rolls back the source write.
+columns. If the destination has an `INSERT` statement trigger, it fires
+once per action, including when the action produces no rows. An insert
+failure rolls back the source write.
 
-To compare old and new values, join both aliases on the complete
-single-column primary key. The executor can pair the two images as
-each row changes. It rejects a key change that could invalidate the pairing.
+Join the old and new aliases to compare values across an update. When
+the join uses an unchanged single-column primary key, the executor
+can pair images as each row changes.
 
 ```sql
 CREATE TABLE payment_delta (id INTEGER, prior INTEGER, current_amount INTEGER);
@@ -444,10 +465,13 @@ CREATE TRIGGER payment_delta_log AFTER UPDATE ON payment
   FOR EACH STATEMENT EXECUTE FUNCTION capture_delta();
 ```
 
-`JOIN ... USING (id)` also works. A projection or join emits no rows
-for an empty input. Its destination cannot have an `INSERT` statement
-trigger. Outer joins, non-key joins and joins with other tables are
-unsupported.
+`JOIN ... USING (id)` also works. The join columns can have different
+names, as in `ON o.amount=n.previous_amount`. A non-key equality join
+uses a hash index over the changed rows. Duplicate keys produce every
+matching pair. Inequalities (`<`, `<=`, `>`, `>=`, `<>`, `!=`) use a sorted
+index of new rows. Null keys never match. A projection or join emits no
+rows for an empty input. Outer joins, compound predicates and joins
+with other tables are unsupported.
 
 For a batch summary, use an aggregate projection from one transition
 alias. The executor keeps one accumulator per expression. For example,
@@ -463,8 +487,22 @@ INSERT INTO payment_summary(n, total, smallest, largest)
 columns. Integer sums check for 64-bit overflow. Fractional sums use
 compensated floating-point arithmetic and averages use double precision.
 A summary emits one row even for an empty batch, with counts
-of zero and nulls for the other aggregates. Grouping and combining
-a join with aggregates are unsupported.
+of zero and nulls for the other aggregates.
+
+Use `GROUP BY` on one or more columns to emit one row per distinct
+group. Nulls in a grouping column belong to the same group. An empty
+batch produces no groups. Memory grows with the number of groups.
+
+```sql
+INSERT INTO payment_counts(amount, n)
+  SELECT amount, COUNT(*) FROM updated_rows GROUP BY amount;
+```
+
+Buffered joins and grouped summaries each have a 64 MiB limit on
+logical intermediate data. Exceeding the limit raises `54000` and
+aborts the statement. A join can still produce many more rows than
+it buffers. Group expressions, `HAVING` and combining a join with
+aggregates are unsupported.
 
 ### Trigger function loops
 

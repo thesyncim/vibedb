@@ -12,10 +12,18 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
+// Keep the borrowed row cursor off the static CALL path. One reusable
+// cursor serves every dynamic query in this invocation, including loops.
+type postgresDynamicCall struct {
+	driver.DynamicProcedure[pgwire.BackendStatement]
+	rows *pgwire.BackendRows
+}
+
 // A portal owns its statement programs and parameter scratch. The authoritative
 // definition is rechecked on every invocation, even after a prepared parse.
 type postgresCall struct {
-	dynamic    *driver.DynamicProcedure[pgwire.BackendStatement]
+	inputs     [8]any
+	dynamic    *postgresDynamicCall
 	session    *postgresSession
 	call       *sqlast.CallStmt
 	def        *driver.Procedure
@@ -33,6 +41,20 @@ func (s *postgresSession) prepareProcedureCall(ctx context.Context, call *sqlast
 	return p, nil
 }
 
+// readCallDefinition uses the session's current authority, cancellation
+// flag and reusable RPC workspace. Release it before preparing nested DML.
+func (s *postgresSession) readCallDefinition(ctx context.Context, call *sqlast.CallStmt, cached []byte) ([]byte, *sqlfunc.FuncSpec, error) {
+	auth, err := s.beginStatement(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer s.endStatement()
+	if err := auth.Err(); err != nil {
+		return nil, nil, err
+	}
+	return s.backend.resolveProcedure(auth, call.Schema, call.Name, cached)
+}
+
 func (p *postgresCall) refresh(ctx context.Context) error {
 	s := p.session
 	if s == nil || s.state == driver.SessionClosed {
@@ -42,10 +64,6 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 		return driver.ErrTransactionFailed
 	}
 	if err := s.requireCapability(serviceauthz.CapabilityDataWrite); err != nil {
-		return err
-	}
-	auth, err := serviceauthz.WithAuthority(ctx, s.authority)
-	if err != nil {
 		return err
 	}
 	snapshot := s.backend.Executor.catalog.Current()
@@ -60,7 +78,7 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 	if p.generation == generation {
 		cached = p.record
 	}
-	record, spec, err := s.backend.resolveProcedure(auth, p.call.Schema, p.call.Name, cached)
+	record, spec, err := s.readCallDefinition(ctx, p.call, cached)
 	if err != nil {
 		return err
 	}
@@ -141,16 +159,28 @@ func (p *postgresCall) Close() error {
 func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sqlfunc.Value) error {
 	if p.steps[index] == nil {
 		if p.dynamic == nil {
-			p.dynamic = new(driver.DynamicProcedure[pgwire.BackendStatement])
+			p.dynamic = new(postgresDynamicCall)
 		}
 		d := p.dynamic
-		if err := d.Bind(ctx, p.def, index, locals, p.session.prepareDynamic); err != nil {
+		if err := d.Bind(ctx, p.def, index, locals, p.inputs[:], p.session.prepareDynamic); err != nil {
 			return err
 		}
-		_, err := d.Step.Exec(ctx, d.Args)
+		var err error
+		if d.Into() {
+			if d.rows == nil {
+				d.rows = new(pgwire.BackendRows)
+			}
+			if err = d.Step.QueryInto(ctx, d.Args, d.rows); err == nil {
+				err = d.Fetch(locals, len(d.Step.Columns()), d.rows)
+			} else if cleanup := d.rows.Close(); cleanup != nil {
+				err = errors.Join(err, cleanup)
+			}
+		} else {
+			_, err = d.Step.Exec(ctx, d.Args)
+		}
 		return d.Finish(err, !p.session.backend.rbacEnabled())
 	}
-	bound, err := p.def.BindLocals(index, locals, p.bound)
+	bound, err := p.def.BindLocals(index, locals, p.inputs[:], p.bound)
 	if err != nil {
 		return err
 	}
@@ -163,7 +193,7 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 	if err := p.refresh(ctx); err != nil {
 		return driver.Result{}, err
 	}
-	var values [8]any
+	defer clear(p.inputs[:])
 	s := p.session
 	if len(p.steps) == 0 {
 		// Mutation steps enter their own statement contexts. A scalar block
@@ -173,9 +203,9 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 			return driver.Result{}, err
 		}
 		defer s.endStatement()
-		return driver.Result{}, s.statementError(p.def.BindCall(stmt, p.call, args, &values))
+		return driver.Result{}, s.statementError(p.def.BindCall(stmt, p.call, args, &p.inputs))
 	}
-	if err := p.def.BindCall(ctx, p.call, args, &values); err != nil {
+	if err := p.def.BindCall(ctx, p.call, args, &p.inputs); err != nil {
 		return driver.Result{}, err
 	}
 	if s.txReadOnly {
@@ -194,10 +224,10 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 	}
 	var err error
 	if p.def.IsBlock() {
-		err = p.def.RunBlock(ctx, &values, p)
+		err = p.def.RunBlock(ctx, &p.inputs, p)
 	} else {
 		for i, step := range p.steps {
-			bound := p.def.BindStep(i, &values, p.bound)
+			bound := p.def.BindStep(i, &p.inputs, p.bound)
 			_, err = step.Exec(ctx, bound)
 			clear(bound)
 			if err != nil {
@@ -232,14 +262,38 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 	return driver.Result{}, err
 }
 
-func (s *postgresSession) prepareDynamic(ctx context.Context, text string, n int) (pgwire.BackendStatement, error) {
+func (s *postgresSession) prepareDynamic(ctx context.Context, text string, n int, into bool) (pgwire.BackendStatement, error) {
 	step, err := s.Prepare(ctx, text)
 	if err != nil {
 		return nil, err
 	}
-	if step.NumParams() != n || step.ReturnsRows() {
+	if step.NumParams() != n || step.ReturnsRows() != into {
 		_ = step.Close()
-		return nil, sqlStateError{"0A000", "EXECUTE requires a mutation without RETURNING"}
+		return nil, sqlStateError{"0A000", "EXECUTE parameter count or INTO target does not match statement"}
+	}
+	// SELECT already carries all relation checks. For RETURNING, require
+	// read access in addition to the statement's ordinary write privileges
+	// before any mutation can run on behalf of the invoker.
+	if into && step.Kind() != sqlast.KindSelect {
+		if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+			_ = step.Close()
+			return nil, err
+		}
+		if s.backend.rbacEnabled() {
+			write := step
+			if wrapped, ok := step.(*postgresRBACStatement); ok {
+				write = wrapped.inner
+			}
+			target, ok := write.(*postgresWriteStatement)
+			if !ok {
+				_ = step.Close()
+				return nil, sqlStateError{"0A000", "unsupported EXECUTE RETURNING target"}
+			}
+			if err := s.CheckTablePrivilege(ctx, target.table, sqlast.PrivSelect); err != nil {
+				_ = step.Close()
+				return nil, err
+			}
+		}
 	}
 	return step, nil
 }

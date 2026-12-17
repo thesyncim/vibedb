@@ -24,7 +24,9 @@ type procedureTestStore struct {
 func (s *procedureTestStore) LoadProcedure(ctx context.Context, name string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return bytes.Clone(s.entries[name]), ctx.Err()
+	// SwapProcedure clones on publication and never mutates prior versions.
+	// Readers can retain the immutable slice across replacement and drop.
+	return s.entries[name], ctx.Err()
 }
 func (s *procedureTestStore) SwapProcedure(ctx context.Context, name string, old, next []byte) (bool, error) {
 	s.mu.Lock()

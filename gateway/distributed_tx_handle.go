@@ -86,7 +86,7 @@ func (slot *distributedTxSlot) recycleLocked() {
 	}
 	s := &slot.workspace.session
 	s.executor, s.coord, s.txn, s.triggerInvoker = nil, nil, nil, nil
-	s.savepointNames = nil
+	s.savepointNames = resetSavepointStack(s.savepointNames)
 	// Never wrap a generation counter and revive an ancient handle.
 	if slot.generation != ^uint64(0) {
 		distributedTxSlots.Put(slot)
@@ -220,11 +220,11 @@ func (t DistributedTx) QueryPrepared(ctx context.Context, compiled *query.Statem
 		return query.Cursor{}, nil, distributedtxn.ErrTxnClosed
 	}
 	defer t.slot.mu.Unlock()
-	cursor, exec, _, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, opts)
+	cursor, exec, stats, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, opts)
 	if err != nil {
 		return query.Cursor{}, nil, err
 	}
-	return cursor, t.slot.pinCursor(exec), nil
+	return cursor, t.slot.pinCursor(exec, stats.pointLookup), nil
 }
 
 func (t DistributedTx) QueryPreparedLocked(ctx context.Context, compiled *query.Statement, tree *sqlast.SelectStmt, args []any, opts query.ExecOptions) (query.Cursor, func() error, error) {
@@ -237,7 +237,7 @@ func (t DistributedTx) QueryPreparedLocked(ctx context.Context, compiled *query.
 	if err != nil {
 		return query.Cursor{}, nil, err
 	}
-	return cursor, t.slot.pinCursor(exec), nil
+	return cursor, t.slot.pinCursor(exec, false), nil
 }
 
 func (t DistributedTx) ExplainAnalyzePrepared(ctx context.Context, compiled *query.Statement, tree *sqlast.SelectStmt, args []any, opts query.ExecOptions) (explainAnalyzeStats, query.ExecStats, bool, error) {
@@ -252,7 +252,7 @@ func (t DistributedTx) ExplainAnalyzePrepared(ctx context.Context, compiled *que
 // The cursor owns its executor until release. Clear the captured pointer
 // exactly once, including if release races terminal cleanup or is repeated
 // after the slot is checked out by a different transaction.
-func (slot *distributedTxSlot) pinCursor(exec *query.Exec) func() error {
+func (slot *distributedTxSlot) pinCursor(exec *query.Exec, point bool) func() error {
 	slot.cursors++
 	return func() error {
 		slot.mu.Lock()
@@ -260,7 +260,7 @@ func (slot *distributedTxSlot) pinCursor(exec *query.Exec) func() error {
 		if exec == nil {
 			return nil
 		}
-		exec.Release()
+		releaseDistributedRead(exec, point)
 		exec = nil
 		slot.cursors--
 		if !slot.active {

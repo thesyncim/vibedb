@@ -9,11 +9,14 @@ import (
 	ast "github.com/thesyncim/vibedb/sql"
 )
 
-// TransitionAggregates holds one constant-sized accumulator per aggregate
-// expression, owned by a single statement invocation, never by its catalog.
+// TransitionAggregates owns state for one invocation. Aggregates use one
+// accumulator per expression per distinct group. Joins can buffer row pairs.
 type TransitionAggregates struct {
-	slots []transitionValue
-	args  []any
+	joins      transitionJoinRows
+	groups     []*transitionGroups
+	groupBytes int64
+	slots      []transitionValue
+	args       []any
 }
 
 type transitionValue struct {
@@ -24,8 +27,10 @@ type transitionValue struct {
 }
 
 // Reset releases unusually wide aggregate frames before caching or pooling.
-// At most 64 slots and 64 borrowed argument headers survive the call.
+// Group and join buffers have separate retention budgets.
 func (a *TransitionAggregates) Reset() {
+	a.joins.reset()
+	a.resetGroups()
 	if cap(a.slots) > 64 || cap(a.args) > 64 {
 		*a = TransitionAggregates{}
 		return
@@ -52,7 +57,7 @@ func hasTransitionAggregates(m *tableMeta, event ast.TriggerEvent) bool {
 		return false
 	}
 	for i := range m.Triggers {
-		if m.Triggers[i].matchesEvent(event) && aggregateProgram(m, i) != nil {
+		if m.Triggers[i].matchesEvent(event) && (aggregateProgram(m, i) != nil || bufferedJoin(m, i)) {
 			return true
 		}
 	}
@@ -84,13 +89,20 @@ func (a *TransitionAggregates) observe(m *tableMeta, event ast.TriggerEvent, doc
 		if !m.Triggers[i].matchesEvent(event) {
 			continue
 		}
+		if bufferedJoin(m, i) {
+			if err := a.joins.observe(m, i, doc, old); err != nil {
+				return err
+			}
+			continue
+		}
 		prog := aggregateProgram(m, i)
 		if prog == nil {
 			continue
 		}
-		values := a.values(start, len(prog.fn.Aggregates))
-		start += len(values)
+		offset := start
+		start += len(prog.fn.Aggregates)
 		if len(prog.fn.Columns) == 0 {
+			values := a.values(offset, len(prog.fn.Aggregates))
 			for j := range values {
 				values[j].count++
 			}
@@ -103,14 +115,14 @@ func (a *TransitionAggregates) observe(m *tableMeta, event ast.TriggerEvent, doc
 		if len(src) == 0 {
 			return errTriggerShape
 		}
-		if err := observeProjection(values, &m.compiledConstraintsFor().checks[i], src); err != nil {
+		if err := a.observeProjection(offset, &m.compiledConstraintsFor().checks[i], src); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func observeProjection(values []transitionValue, c *compiledCheckConstraint, src []byte) error {
+func (a *TransitionAggregates) observeProjection(start int, c *compiledCheckConstraint, src []byte) error {
 	r, err := c.runner.acquire()
 	if err != nil {
 		return err
@@ -124,16 +136,30 @@ func observeProjection(values []transitionValue, c *compiledCheckConstraint, src
 	if !cur.Next() {
 		return errTriggerShape
 	}
-	for i, spec := range c.action.fn.Aggregates {
+	fn := c.action.fn
+	var values []transitionValue
+	if len(fn.GroupBy) > 0 {
+		if values, err = a.groupSet(start).observe(&cur, fn, &a.groupBytes); err != nil {
+			return err
+		}
+	} else {
+		values = a.values(start, len(fn.Aggregates))
+	}
+	for _, spec := range fn.Aggregates {
+		if spec.Name == "" {
+			continue
+		}
+		v := &values[0]
+		values = values[1:]
 		if spec.Input < 0 {
-			values[i].count++
+			v.count++
 			continue
 		}
 		cell := cur.Cell(spec.Input)
 		if cell.IsNull() {
 			continue
 		}
-		if err := values[i].add(spec.Name, cell); err != nil {
+		if err := v.add(spec.Name, cell); err != nil {
 			return err
 		}
 	}
@@ -211,14 +237,41 @@ func (a *TransitionAggregates) emitAggregate(p *triggerProgram, start int, emit 
 		return errTriggerShape
 	}
 	n := len(p.fn.Aggregates)
-	values := a.values(start, n)
+
 	if cap(a.args) < n {
 		a.args = make([]any, n)
 	}
 	args := a.args[:n]
 	defer clear(args)
+	if len(p.fn.GroupBy) == 0 {
+		return emitAggregateRow(p, emit, args, a.values(start, n))
+	}
+	if start >= len(a.groups) || a.groups[start] == nil {
+		return nil
+	}
+	g := a.groups[start]
+	keys := g.keys
+	for off := 0; off < len(g.values); off += g.width {
+		for i, spec := range p.fn.Aggregates {
+			if spec.Name == "" {
+				args[i] = keys[0].argument(&g.slots[i], g.arena)
+				keys = keys[1:]
+			}
+		}
+		if err := emitAggregateRow(p, emit, args, g.values[off:off+g.width]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func emitAggregateRow(p *triggerProgram, emit triggerEmitter, args []any, values []transitionValue) error {
 	for i, spec := range p.fn.Aggregates {
-		v := &values[i]
+		if spec.Name == "" {
+			continue
+		}
+		v := &values[0]
+		values = values[1:]
 		switch {
 		case spec.Name == "COUNT":
 			args[i] = &v.count

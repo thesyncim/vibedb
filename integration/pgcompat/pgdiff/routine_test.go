@@ -226,4 +226,51 @@ END; $$`, false)
 	check("CREATE TRIGGER retry_audit AFTER INSERT ON pgdiff_batch FOR EACH ROW EXECUTE FUNCTION public.pgdiff_retry_audit()", false)
 	check("INSERT INTO pgdiff_batch(id,n) VALUES (3,1)", false)
 	check("SELECT id FROM pgdiff_retry ORDER BY id", false)
+
+	check("CREATE TABLE pgdiff_rollup_src(id INTEGER PRIMARY KEY, bucket INTEGER, qty INTEGER)", false)
+	check("INSERT INTO pgdiff_rollup_src(id,bucket,qty) VALUES(1,7,5),(2,7,10),(3,8,2),(4,NULL,9)", false)
+	check("CREATE TABLE pgdiff_seen(id INTEGER PRIMARY KEY, qty INTEGER)", false)
+	check(`CREATE PROCEDURE public.pgdiff_read(cmd TEXT,k INTEGER) LANGUAGE plpgsql AS $$
+ DECLARE event_id INTEGER; amount INTEGER;
+ BEGIN
+   EXECUTE cmd INTO STRICT event_id,amount USING k;
+   INSERT INTO pgdiff_seen(id,qty) VALUES(event_id,amount);
+ END; $$`, false)
+	check("CALL public.pgdiff_read('SELECT id,qty FROM pgdiff_rollup_src WHERE id=$1',1)", false)
+	check("CALL public.pgdiff_read('UPDATE pgdiff_rollup_src SET qty=12 WHERE id=$1 RETURNING id,qty',2)", false)
+	check("CALL public.pgdiff_read('SELECT id,qty FROM pgdiff_rollup_src WHERE id=$1',99)", true)
+	check("CALL public.pgdiff_read('UPDATE pgdiff_rollup_src SET qty=99 WHERE id>$1 RETURNING id,qty',2)", true)
+	check("SELECT id,qty FROM pgdiff_seen ORDER BY id", false)
+	check("SELECT id,qty FROM pgdiff_rollup_src ORDER BY id", false)
+	check("CREATE TABLE pgdiff_groups(first_id INTEGER PRIMARY KEY, bucket INTEGER, n INTEGER, total INTEGER)", false)
+	check(`CREATE FUNCTION public.pgdiff_rollup() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_groups(first_id,bucket,n,total)
+     SELECT MIN(id),bucket,COUNT(*),SUM(qty) FROM changed GROUP BY bucket;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER rollup AFTER UPDATE ON pgdiff_rollup_src REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_rollup()", false)
+	check("CREATE TABLE pgdiff_pairs(a INTEGER,b INTEGER,PRIMARY KEY(a,b))", false)
+	check(`CREATE FUNCTION public.pgdiff_pairs_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_pairs(a,b) SELECT o.id,n.id FROM prior o JOIN changed n ON o.bucket=n.bucket;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER pair_rows AFTER UPDATE ON pgdiff_rollup_src REFERENCING OLD TABLE AS prior NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_pairs_fn()", false)
+	check("UPDATE pgdiff_rollup_src SET qty=1 WHERE id=99", false)
+	check("UPDATE pgdiff_rollup_src SET qty=qty+1", false)
+	check("SELECT first_id,bucket,n,total FROM pgdiff_groups ORDER BY first_id", false)
+	check("SELECT a,b FROM pgdiff_pairs ORDER BY a,b", false)
+
+	check("DROP TRIGGER pair_rows ON pgdiff_rollup_src", false)
+	check("DROP TRIGGER rollup ON pgdiff_rollup_src", false)
+	check("DELETE FROM pgdiff_pairs", false)
+	check(`CREATE FUNCTION public.pgdiff_order_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   INSERT INTO pgdiff_pairs(a,b) SELECT o.id,n.id FROM changed n JOIN prior o ON n.bucket>o.bucket;
+   RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER order_rows AFTER UPDATE ON pgdiff_rollup_src REFERENCING OLD TABLE AS prior NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_order_fn()", false)
+	check("UPDATE pgdiff_rollup_src SET qty=1", false)
+	check("SELECT a,b FROM pgdiff_pairs ORDER BY a,b", false)
 }

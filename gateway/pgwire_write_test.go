@@ -7,6 +7,8 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -573,4 +575,63 @@ func BenchmarkPostgreSQLWritePreparedExec(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestPreparedDistributedWriteReusesSessionStorage(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
+		Participants: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore()), Isolation: distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	s, err := procedureTestBackend(executor, coord, &procedureTestStore{}).NewSession(ctx, pgwire.SessionIdentity{User: "alice", Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	prepare := func(text string) pgwire.BackendStatement {
+		st, err := s.Prepare(ctx, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	one := prepare("INSERT INTO messages(id,n) VALUES(?,?)")
+	defer one.Close()
+	two := prepare("INSERT INTO messages(id,n) VALUES(?,?),(?,?)")
+	defer two.Close()
+	run := func(st pgwire.BackendStatement, args []any, want int64) {
+		if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		ps := s.(*postgresSession)
+		if err := ps.Savepoint(ctx, "nested"); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := st.Exec(ctx, args); err != nil || result.RowsAffected != want {
+			t.Fatalf("got %+v, %v, want %d rows", result, err, want)
+		}
+		if err := ps.ReleaseSavepoint(ctx, "nested"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []any{"key", int64(42)}
+	run(one, args, 1)
+	run(two, []any{"first", int64(1), "second", int64(2)}, 2)
+	run(one, args, 1)
+	if !raceDetectorEnabled {
+		// First use initializes each of the coordinator's transaction shards.
+		for range 128 {
+			run(one, args, 1)
+		}
+		if got := testing.AllocsPerRun(100, func() { run(one, args, 1) }); got != 0 {
+			t.Fatalf("prepared INSERT with savepoint and rollback: %v allocs/run", got)
+		}
+	}
 }
