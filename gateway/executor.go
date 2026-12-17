@@ -117,15 +117,15 @@ const defaultMaxRetries = 2
 // Executor routes and dispatches bounded distributed reads over a pinned catalog
 // generation. It is safe for concurrent use.
 type Executor struct {
-	client            ShardTransport
-	catalog           *CatalogHolder
-	profiles          map[OperationClass]Profile
-	refresh           RefreshFunc
-	maxRetry          int
-	routers           *routerPool
-	metrics           Metrics
-	internalAuthority serviceauthz.Authority
-	pressure          PressureObserver
+	client             ShardTransport
+	catalog            *CatalogHolder
+	profiles           map[OperationClass]Profile
+	refresh            RefreshFunc
+	maxRetry           int
+	routers            *routerPool
+	metrics            Metrics
+	internalAuthority  serviceauthz.Authority
+	pressure           PressureObserver
 	resourceGuard      ResourceAdmissionGuard
 	slowQueryThreshold time.Duration
 	slowQueryObserver  SlowQueryObserver
@@ -264,12 +264,12 @@ type Result struct {
 	ReadCut hlc.Timestamp
 	// ObservedTimestamp is the highest HLC timestamp observed from target shards.
 	ObservedTimestamp hlc.Timestamp
-	Kind          shardservice.ResponseKind
-	Columns       []shardservice.Column
-	Rows          [][]shardservice.Cell
-	TypedCells    []query.Cell
-	ReturningDocs [][]byte
-	RowsAffected  int64
+	Kind              shardservice.ResponseKind
+	Columns           []shardservice.Column
+	Rows              [][]shardservice.Cell
+	TypedCells        []query.Cell
+	ReturningDocs     [][]byte
+	RowsAffected      int64
 	// TransactionID is nonzero for an RF3 multi-group write. It lets the shipped
 	// boundary report a typed durable identity rather than reducing recovery
 	// state to an error string.
@@ -731,6 +731,11 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if bindScratch.indexedWrite != nil {
+			bindScratch.indexedWrite.resetWrite()
+		}
+	}()
 	var leases catalogLeaseSet
 	defer leases.release()
 
@@ -763,11 +768,21 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 			// must not be routed as a mutation.
 			return nil, ErrExecRequiresMutation
 		}
-		var boundWrite BoundWritePlan
-		if err := prepared.bindWriteIntoWithScratch(args, &boundWrite, &bindScratch.constraints); err != nil {
-			return nil, err
+		var bound *BoundWritePlan
+		if prepared.statement.Kind == sqlast.KindInsert && len(prepared.writeGlobalIndexes) != 0 && !prepared.writeInsertConflict {
+			if bindScratch.indexedWrite == nil {
+				bindScratch.indexedWrite = new(BoundWritePlan)
+			}
+			bound = bindScratch.indexedWrite
+			if err := prepared.BindWriteInto(args, bound); err != nil {
+				return nil, err
+			}
+		} else {
+			bound = new(BoundWritePlan)
+			if err := prepared.bindWriteIntoWithScratch(args, bound, &bindScratch.constraints); err != nil {
+				return nil, err
+			}
 		}
-		bound := &boundWrite
 		call, kind, scatter, err := e.routeWrite(snap, &q, bound, profile)
 		if err != nil {
 			return nil, err

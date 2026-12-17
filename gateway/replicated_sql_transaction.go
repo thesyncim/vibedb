@@ -359,7 +359,15 @@ type replicatedSQLPlanWorkspace struct {
 }
 
 func (ws *replicatedSQLPlanWorkspace) reset() {
-	clear(ws.boundWrites)
+	for i := range ws.boundWrites {
+		b := &ws.boundWrites[i]
+		if b.reuse != nil {
+			// Returned mutation keys and values borrow this byte arena.
+			// Only recycle the routing metadata after planning returns.
+			b.reuse.arena = nil
+		}
+		b.resetWrite()
+	}
 	if cap(ws.boundWrites) > 512 {
 		ws.boundWrites = nil
 	} else {
@@ -613,6 +621,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			}
 		} else {
 			bound = &ws.boundWrites[index]
+			if index == 0 && prepared.statement.Kind == sqlast.KindInsert && len(prepared.writeGlobalIndexes) > 0 && bound.reuse == nil {
+				bound.reuse = new(insertBindBuffers)
+			}
 			if err = prepared.bindWriteAppendWithScratch(args, bound, &ws.bindScratch); err != nil {
 				return nil, false, err
 			}

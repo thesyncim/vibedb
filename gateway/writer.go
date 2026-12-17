@@ -552,6 +552,52 @@ type BoundWritePlan struct {
 	// the already-returned bound plan so a flat indexed write does not allocate
 	// a separate custom-hook receiver on its first row.
 	globalIndexLocatorJSON globalIndexLocatorDocument
+	reuse                  *insertBindBuffers
+}
+
+type insertBindBuffers struct {
+	keys      [][]distribution.Scalar
+	scalars   []distribution.Scalar
+	docs      [][]byte
+	mutations []boundGlobalIndexMutation
+	arena     []byte
+	route     GlobalIndexWorkspace
+}
+
+// BindWriteInto borrows args and reuses dst across executions. Finish using
+// the previous result before rebinding. A destination must have one owner.
+// Assign a zero BoundWritePlan to release all cached storage.
+func (p *PreparedPlan) BindWriteInto(args []any, dst *BoundWritePlan) error {
+	if dst != nil {
+		dst.resetWrite()
+		if p != nil && p.statement.Kind == sqlast.KindInsert && dst.reuse == nil {
+			dst.reuse = new(insertBindBuffers)
+		}
+	}
+	return p.bindWriteIntoWithScratch(args, dst, nil)
+}
+
+// Drop borrowed arguments and catalog references before returning a workspace
+// to the pool. Do not retain unusually large requests.
+func (b *BoundWritePlan) resetWrite() {
+	r := b.reuse
+	*b = BoundWritePlan{}
+	if r == nil {
+		return
+	}
+	w := &r.route
+	if cap(r.keys) > 1024 || cap(r.scalars) > 4096 || cap(r.mutations) > 1024 || cap(r.arena) > 256<<10 ||
+		cap(w.entries) > 4096 || cap(w.decoded)+cap(w.keyTuple)+cap(w.locatorTuple)+cap(w.primaryKey)+cap(w.entryKey)+cap(w.locatorValue) > 64<<10 {
+		return
+	}
+	clear(r.keys)
+	clear(r.scalars)
+	clear(r.docs)
+	clear(r.mutations)
+	clear(w.scalars[:])
+	clear(w.baseScalars[:])
+	w.locatorJSON = nil
+	b.reuse = r
 }
 
 func (b *BoundWritePlan) requiresIndexTransaction() bool {
@@ -615,6 +661,7 @@ func (p *PreparedPlan) bindWriteIntoWithScratchMode(
 		}
 	}
 	*bound = BoundWritePlan{
+		reuse:        bound.reuse,
 		generation:   p.generation,
 		table:        p.table,
 		distribution: p.distribution,
@@ -625,7 +672,7 @@ func (p *PreparedPlan) bindWriteIntoWithScratchMode(
 	}
 	switch p.statement.Kind {
 	case sqlast.KindInsert:
-		keys, document, documents, err := p.bindInsertRowKeys(args)
+		keys, document, documents, err := p.bindInsertRowKeys(args, bound.reuse)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 		}
@@ -684,10 +731,19 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 		return nil
 	}
 	rows := p.statement.Insert.Rows
-	bound.globalIndexes = make([]boundGlobalIndexMutation, 0, len(rows)*len(p.writeGlobalIndexes))
-	workspace := GlobalIndexWorkspace{locatorJSON: &bound.globalIndexLocatorJSON}
-	var keyStorage [4]distribution.Scalar
-	var locatorStorage [distribution.KeyspaceWidth]distribution.Scalar
+	count := len(rows) * len(p.writeGlobalIndexes)
+	var workspace *GlobalIndexWorkspace
+	if r := bound.reuse; r != nil {
+		r.mutations = slices.Grow(r.mutations[:0], count)[:count]
+		bound.globalIndexes = r.mutations[:0]
+		bound.globalIndexArena = r.arena[:0]
+		workspace = &r.route
+		defer func() { r.arena = bound.globalIndexArena }()
+	} else {
+		bound.globalIndexes = make([]boundGlobalIndexMutation, 0, count)
+		workspace = &GlobalIndexWorkspace{}
+	}
+	workspace.locatorJSON = &bound.globalIndexLocatorJSON
 	baseMapper := distribution.NewNativeMapperWithBucketBits(
 		bound.spec.Arity, bound.spec.EffectiveBucketBits(),
 	)
@@ -718,14 +774,14 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 				if docErr != nil {
 					return fmt.Errorf("global index row %d: %w", rowOrdinal, docErr)
 				}
-				route, present, err = prepared.program.RouteDocumentOptional(document, &workspace)
+				route, present, err = prepared.program.RouteDocumentOptional(document, workspace)
 				if err == nil && !present {
 					continue
 				}
 			} else {
 				metadata := prepared.program.metadata
-				key := keyStorage[:metadata.PathCount]
-				locator := locatorStorage[:metadata.LocatorCount]
+				key := workspace.scalars[:metadata.PathCount]
+				locator := workspace.scalars[4 : 4+metadata.LocatorCount]
 				keyNull := false
 				for i := range key {
 					colIdx := prepared.keyColumns[i]
@@ -775,7 +831,7 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 					}
 				}
 				if err == nil {
-					route, err = prepared.program.RouteScalars(key, locator, &workspace)
+					route, err = prepared.program.RouteScalars(key, locator, workspace)
 				}
 			}
 			if err != nil {
@@ -1088,18 +1144,27 @@ var writeIndexEntriesPool = sync.Pool{
 }
 
 func (p *PreparedPlan) bindInsertRowKeys(
-	args []any,
+	args []any, reuse *insertBindBuffers,
 ) ([][]distribution.Scalar, []byte, [][]byte, error) {
 	ins := p.statement.Insert
 	if ins == nil {
 		return nil, nil, nil, errors.New("insert has no statement body")
 	}
-	keys := make([][]distribution.Scalar, len(ins.Rows))
+	var keys [][]distribution.Scalar
 	arity := len(p.writeKeyPointers)
 	if len(ins.Columns) != 0 {
 		arity = len(p.writeKeyColumns)
 	}
-	scalarArena := make([]distribution.Scalar, 0, len(ins.Rows)*arity)
+	var scalarArena []distribution.Scalar
+	n := len(ins.Rows)
+	if reuse != nil {
+		reuse.keys = slices.Grow(reuse.keys[:0], n)[:n]
+		reuse.scalars = slices.Grow(reuse.scalars[:0], n*arity)[:n*arity]
+		keys, scalarArena = reuse.keys, reuse.scalars[:0]
+	} else {
+		keys = make([][]distribution.Scalar, n)
+		scalarArena = make([]distribution.Scalar, 0, n*arity)
+	}
 	var doc, singleDocument []byte
 	var documents [][]byte
 	var indexEntries []vibejson.IndexEntry
@@ -1114,7 +1179,12 @@ func (p *PreparedPlan) bindInsertRowKeys(
 			}
 		}()
 		if len(ins.Rows) > 1 {
-			documents = make([][]byte, len(ins.Rows))
+			if reuse != nil {
+				reuse.docs = slices.Grow(reuse.docs[:0], n)[:n]
+				documents = reuse.docs
+			} else {
+				documents = make([][]byte, n)
+			}
 		}
 	}
 	for i, row := range ins.Rows {
