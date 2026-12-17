@@ -701,7 +701,7 @@ func (d *Database) openReplicatedApply(
 	options ReplicatedApplyOptions,
 	persist func(*database) (bool, error),
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
-	return d.openReplicatedApplyWithSchemaAudit(expected, bootstrap, options, persist, nil)
+	return d.openReplicatedApplyWithSchemaAudit(expected, bootstrap, options, persist, nil, 0)
 }
 
 func (d *Database) openReplicatedApplyWithSchemaAudit(
@@ -709,7 +709,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	bootstrap *pb.Snapshot,
 	options ReplicatedApplyOptions,
 	persist func(*database) (bool, error),
-	audit *replicatedstate.SchemaImageAudit,
+	audit *replicatedstate.SchemaImageAudit, bootstrapRows uint64,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
@@ -779,11 +779,14 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
 		)
 	}
+	if bootstrapRows != 0 && (core.catalog.ReplicatedApply != nil || expected.RelationCount != 1) {
+		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
+	}
 	if core.catalog.ReplicatedApply == nil {
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
 			relation := expected.Relations[ordinal]
 			table := core.tables[relation.Table]
-			if table == nil || table.collection == nil || table.collection.Len() != 0 {
+			if table == nil || table.collection == nil || table.collection.Len() != bootstrapRows {
 				return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
 					"%w: first activation requires empty relation %q",
 					ErrReplicatedApplyMismatch, relation.Table,
@@ -817,6 +820,9 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 				OverlaySlotGeometry:    true,
 			}
 		}
+		if bootstrapRows != 0 {
+			cgOpts.BootstrapTable = t.collection
+		}
 		core.checkpointGroup, err = durable.NewCheckpointGroup(
 			core.txnLog, groupMembers, cgOpts,
 		)
@@ -845,6 +851,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	machineOptions.SchemaCatalogCASDigest = core.schemaCatalogCAS
 	machineOptions.SchemaSourceRecovery = core.schemaSourceRecovery
 	machineOptions.SchemaImageAudit = audit
+	machineOptions.BootstrapRows = bootstrapRows
 	machine, err := replicatedstate.OpenBundle(
 		initialBinding, bootstrap,
 		replicatedstate.TableTarget{

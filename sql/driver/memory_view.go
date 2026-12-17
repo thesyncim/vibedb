@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -245,7 +246,14 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 		return nil, err
 	}
 	if old != nil {
-		if err := dbjob.Publish(ctx, uint64(count)); err != nil {
+		if m := c.memory; m != nil && m.refreshing {
+			if c.exec.Options.Cancel.Canceled() {
+				return nil, query.ErrCanceled
+			}
+			if err := m.schemaJob.Publish(ctx, uint64(count)); err != nil {
+				return nil, err
+			}
+		} else if err := dbjob.Publish(ctx, uint64(count)); err != nil {
 			return nil, err
 		}
 	}
@@ -292,6 +300,9 @@ func (w *memoryRefresh) fill(ctx context.Context, c *conn, rs *rows, t *tempTabl
 		return 0, fmt.Errorf("vibedb: materialized view column count changed")
 	}
 	for i := 0; ; i++ {
+		if m := c.memory; m != nil && m.refreshing && m.stopRefresh.Load() {
+			return 0, context.Canceled
+		}
 		ok, err := rs.cursor.NextWithCancel(c.exec.Options.Cancel)
 		if err != nil || !ok {
 			return i, err

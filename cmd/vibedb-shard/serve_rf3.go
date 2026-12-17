@@ -21,6 +21,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterbackupservice"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/kubeoperator"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -139,6 +140,10 @@ func runServeRF3(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error PITR configuration: %v\n", err)
 		return 2
+	}
+	if err := dbimage.CheckManifest(*manifestPath); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	manifest, err := loadRF3Manifest(*manifestPath)
 	if err != nil {

@@ -292,7 +292,7 @@ func newWALBackedCheckpointGroup(
 				ErrDatabaseTransactionUnsupportedLane, member.name,
 			)
 		}
-		if member.collection.Len() != 0 {
+		if member.collection.Len() != 0 && (!adoptExisting || member.collection != options.BootstrapTable) {
 			return nil, fmt.Errorf(
 				"%w: missing root vector beside non-empty member %q",
 				ErrCheckpointGroupCorrupt, member.name,

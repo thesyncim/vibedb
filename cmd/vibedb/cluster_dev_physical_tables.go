@@ -407,8 +407,17 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 			if completed {
 				return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d missing retained serving manifest", errDevCluster, table.Table, index+1)
 			}
-			if err := runDevCommand(binary, "prepare-node-group-rf3", "-manifest", path); err != nil {
+			args := []string{"prepare-node-group-rf3", "-manifest", path}
+			if cluster.promotionMember != nil {
+				args = append(args, "-image", root)
+			}
+			if err := runDevCommand(binary, args...); err != nil {
 				return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d prepare-node-group-rf3: %v", errDevCluster, table.Table, index+1, err)
+			}
+			if cluster.promotionMember != nil {
+				if err := cluster.promotionMember(); err != nil {
+					return nil, raftmember.GroupKey{}, err
+				}
 			}
 		} else if err != nil {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d serving manifest stat: %v", errDevCluster, table.Table, index+1, err)

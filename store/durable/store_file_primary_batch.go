@@ -1028,8 +1028,19 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 	}
 
 	generation := state.root.Generation + 1
-	mutations := make([]primaryUnifiedOverlayBatchMutation, 0,
-		len(c.batchPrimaryMutations))
+	// Both plans borrow batch data only until prepareBatch copies it into
+	// the overlay. Use the same writer-owned scratch as the other batch lanes.
+	n := len(c.batchPrimaryMutations)
+	c.batchOverlayMutations = slices.Grow(c.batchOverlayMutations[:0], n)
+	mutations := c.batchOverlayMutations[:0]
+	defer clear(c.batchOverlayMutations[:n])
+	var maxReplacements int
+	for i := range c.batchPrimaryLeaves {
+		leaf := &c.batchPrimaryLeaves[i]
+		maxReplacements = max(maxReplacements, leaf.mutationEnd-leaf.mutationAt)
+	}
+	c.batchPrimaryReplacements = slices.Grow(c.batchPrimaryReplacements[:0], maxReplacements)
+	defer clear(c.batchPrimaryReplacements[:maxReplacements])
 	overlay := c.primaryUnifiedOverlay
 	maxPayload := storeio.CommonPrimaryLeafMaxExtentBytes -
 		storeio.PageHeaderSize - storeio.PageTrailerSize
@@ -1080,8 +1091,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 			return stagedPrimaryBatch{}, false, nil
 		}
 		var privateSlots [4]uint64
-		leafReplacements := make([]storeio.CommonPrimaryUnifiedReplacement, 0,
-			leaf.mutationEnd-leaf.mutationAt)
+		leafReplacements := c.batchPrimaryReplacements[:0]
 		batchColumnSet := false
 		batchShape, batchHole := 0, 0
 		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {

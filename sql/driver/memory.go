@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
@@ -24,11 +25,13 @@ func OpenMemory() *sql.DB {
 // One physical connection may borrow the catalog at a time. Raising the
 // pool limit must never create a second database or share mutable maps.
 type memoryConnector struct {
-	jobs     dbjob.Registry
-	truncate dbjob.Job
-	mu       sync.Mutex
-	catalog  *tempCatalog
-	active   bool
+	jobs        dbjob.Registry
+	schemaJob   dbjob.Job
+	refreshing  bool
+	stopRefresh atomic.Bool
+	mu          sync.Mutex
+	catalog     *tempCatalog
+	active      bool
 }
 
 func (m *memoryConnector) Driver() driver.Driver { return Driver{} }

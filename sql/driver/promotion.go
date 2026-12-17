@@ -1,0 +1,167 @@
+package driver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/store/durable"
+	pb "go.etcd.io/raft/v3/raftpb"
+)
+
+// ImageTable identifies a closed, checkpointed SQL file. Path is valid
+// only during the staging callback. An empty path denotes a lazy empty table.
+type ImageTable struct {
+	dbimage.File
+	meta *tableMeta
+}
+
+// Matches rejects any change in the physical interpretation of existing pages.
+func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
+	m := t.meta
+	return m != nil && len(id.Relations) == 1 && slices.Equal(tableMetaPrimaryKeys(m), id.UserPrimaryKeys) &&
+		replicatedSchemaDigest(m.Schema) == id.Relations[0].SchemaDigest &&
+		replicatedLocalIndexDigest(m.Indexes) == id.Relations[0].LocalIndexDigest &&
+		m.Columnar == id.Relations[0].Columnar
+}
+
+// WithLocalImage holds the ordinary writer lock through recovery, checkpoint,
+// staging and optional cutover. Pass an empty job for a read-only copy.
+// The catalog rename is the irrevocable decision. Its
+// non-JSON prefix also fences binaries that predate promotion. A retry of
+// the same job finishes the directory barrier after an ambiguous rename.
+func WithLocalImage(path, job string, stage func(map[string]ImageTable) error) error {
+	if job != "" && len(job) != 64 || stage == nil {
+		return errors.New("invalid promotion job")
+	}
+	path, err := canonicalCatalogPath(path)
+	if err != nil {
+		return err
+	}
+	prefix := "VIBEDB-PROMOTED-1 " + job + "\n"
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCatalogBytes+int64(len(prefix)) {
+		return errors.Join(errors.New("promotion requires an existing regular catalog"), err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(raw) >= len(prefix) && string(raw[:len(prefix)]) == prefix {
+		return syncDirectory(filepath.Dir(path))
+	}
+	d, err := openDatabase(path)
+	if err != nil {
+		return err
+	}
+	// This database was never published to sessions. Transfer ownership so
+	// close can drain journals without releasing the exclusive catalog lock.
+	lock := d.lockFile
+	d.lockFile = nil
+	defer func() { _ = storeio.UnlockWriter(lock); _ = lock.Close() }()
+	tables, err := d.promotionTables()
+	if err = errors.Join(err, d.closeTerminal()); err != nil {
+		return err
+	}
+	buf := make([]byte, 256<<10)
+	for name, t := range tables {
+		if t.Path == "" {
+			continue
+		}
+		f, e := os.Open(t.Path)
+		if e != nil {
+			return e
+		}
+		report, e := durable.Verify(f)
+		if e = errors.Join(e, f.Close()); e != nil {
+			return e
+		}
+		if !report.OK() {
+			return fmt.Errorf("invalid table %q: %v", name, report.Findings[0])
+		}
+		t.Digest, e = dbimage.Digest(t.Path, buf)
+		if e != nil {
+			return e
+		}
+		tables[name] = t
+	}
+	if job != "" {
+		raw, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+	}
+	if err = stage(tables); err != nil || job == "" {
+		return err
+	}
+	return atomicWriteFile(path, append([]byte(prefix), raw...), syncDirectory)
+}
+
+func (d *database) promotionTables() (map[string]ImageTable, error) {
+	c := &d.catalog
+	if len(c.Tables) == 0 || len(c.Views)+len(c.Sequences)+len(c.Roles)+len(c.Grants) != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
+		return nil, errors.New("promotion requires a standalone tables-only catalog")
+	}
+	jobs, err := d.jobs.Inspect(context.Background(), "")
+	if err != nil {
+		return nil, err
+	}
+	for _, j := range jobs {
+		if j.State != "cancelled" && j.State != "succeeded" && j.State != "failed" {
+			return nil, errors.New("unfinished local jobs")
+		}
+	}
+	out := make(map[string]ImageTable, len(c.Tables))
+	for name, t := range d.tables {
+		m := t.meta
+		if len(m.ForeignKeys)+len(m.Checks) > 0 || m.MaterializedView != nil || m.Columnar {
+			return nil, fmt.Errorf("unsupported promotion layout for %q", name)
+		}
+		for _, idx := range m.Indexes {
+			if idx.Unique || idx.Method != "" {
+				return nil, fmt.Errorf("unsupported promotion index %q", idx.Name)
+			}
+		}
+		entry := ImageTable{meta: m}
+		if t.collection != nil {
+			entry.Path = d.tablePath(name)
+			entry.Rows = t.collection.Len()
+		}
+		out[name] = entry
+	}
+	return out, nil
+}
+
+// BootstrapImage opens a fresh, private RF3 member with the imported pages
+// before the first snapshot computes its data-chain commitment.
+func BootstrapImage(path string, id ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot, options ReplicatedApplyOptions, image dbimage.File) (*Database, *ReplicatedApply, ReplicatedApplyIdentity, error) {
+	var zero ReplicatedApplyIdentity
+	if id.RelationCount != 1 || !options.WALBacked || !storageIdentityValid(id.UserStorage) {
+		return nil, nil, zero, ErrReplicatedApplyMismatch
+	}
+	dst := filepath.Join(path+".tables", id.UserStorage+".vjc")
+	opts := durable.Options{
+		Durability:                 durable.DurabilitySync,
+		SealedRecoveryJournalBytes: id.Sidecars.UserRecoveryJournalBytes,
+		PortableSealedCapacity:     true,
+		MaxBatchDocuments:          replicatedMaxDistinctMutations,
+		MaxBatchBytes:              replicatedMaxBatchBytes,
+	}
+	if err := durable.InstallImage(dst, image, make([]byte, 256<<10), opts); err != nil {
+		return nil, nil, zero, err
+	}
+	db, err := OpenReplicatedShardStore(path, id)
+	if err != nil {
+		return nil, nil, zero, err
+	}
+	apply, identity, err := db.openReplicatedApplyWithSchemaAudit(id, bootstrap, options, nil, nil, image.Rows)
+	if err != nil {
+		return nil, nil, zero, errors.Join(err, db.Close())
+	}
+	return db, apply, identity, nil
+}

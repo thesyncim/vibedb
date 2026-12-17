@@ -255,7 +255,10 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 	//    must not allocate more than a 1-entry batch!
 	t.Run("end-to-end-zero-per-entry-allocs", func(t *testing.T) {
 		measureBatch := func(batchSize int) float64 {
-			const totalRuns = 25
+			// Exercise a full retry window and retire its slots before measuring.
+			// The first few commands only fill the ring. They do not warm reuse.
+			const warmup, measure = 24, 32
+			const totalRuns = warmup + measure + 1
 			fixture := newNormalBatchFixtureWithSystemDocuments(t, MaxDistinctMutations, 8, 3*batchSize+1)
 			if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 				t.Fatal(err)
@@ -299,13 +302,13 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 				firstApplied += uint64(batchSize)
 			}
 			witnesses := make([][32]byte, batchSize)
-			for run := range 3 {
+			for run := range warmup {
 				if applied, _, err := fixture.machine.ApplyNormalBatch(waves[run], witnesses); err != nil || applied != batchSize {
 					t.Fatalf("warmup run %d = %d, %v", run, applied, err)
 				}
 			}
-			nextRun := 3
-			return testing.AllocsPerRun(15, func() {
+			nextRun := warmup
+			return testing.AllocsPerRun(measure, func() {
 				applied, _, err := fixture.machine.ApplyNormalBatch(waves[nextRun], witnesses)
 				if err != nil || applied != batchSize {
 					t.Fatalf("run %d = %d, %v", nextRun, applied, err)
@@ -315,8 +318,8 @@ func TestApplyNormalBatchZeroAllocs(t *testing.T) {
 		}
 		allocs1 := measureBatch(1)
 		allocs8 := measureBatch(8)
-		if allocs8 != allocs1 {
-			t.Fatalf("per-entry allocs detected in ApplyNormalBatch: 1-entry=%.2f 8-entry=%.2f (want equal)", allocs1, allocs8)
+		if allocs8 != allocs1 || allocs1 > 1 {
+			t.Fatalf("per-entry allocs detected in ApplyNormalBatch: 1-entry=%.2f 8-entry=%.2f (want equal and at most one callback handle)", allocs1, allocs8)
 		}
 	})
 }

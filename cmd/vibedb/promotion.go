@@ -1,0 +1,321 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
+)
+
+const promotionName = dbimage.Directory
+
+func savePromotion(j dbimage.Job) error {
+	b, err := j.Encode()
+	if err != nil {
+		return err
+	}
+	return replaceDevFile(filepath.Join(j.Root, promotionName, "job"), b)
+}
+
+func runPromotion(args []string) int {
+	fs := flag.NewFlagSet("cluster promote", flag.ContinueOnError)
+	root := fs.String("root", "", "new managed cluster directory, or existing job to resume")
+	path := fs.String("db", "", "offline local SQL catalog")
+	listen := fs.String("pg-listen", "", "loopback endpoint")
+	binary := fs.String("shard-binary", "", "vibedb-shard executable")
+	cancel := fs.Bool("cancel", false, "cancel an interrupted promotion before cutover")
+	status := fs.Bool("status", false, "print retained job")
+	var schemas []string
+	fs.Func("table-schema", "one table declaration and local indexes per file", func(s string) error { schemas = append(schemas, s); return nil })
+	if fs.Parse(args) != nil || *root == "" || fs.NArg() != 0 || *status && *cancel || (*status || *cancel) && (*path != "" || *listen != "" || len(schemas) != 0) {
+		return 2
+	}
+	abs, err := filepath.Abs(*root)
+	if err == nil && *cancel {
+		err = cancelPromotion(abs)
+	} else if err == nil && !*status {
+		var shard string
+		shard, err = resolveDevBinary(*binary, "vibedb-shard")
+		if err == nil {
+			err = promote(abs, *path, *listen, shard, schemas, nil)
+		}
+	}
+	if err == nil {
+		var j dbimage.Job
+		j, err = dbimage.ReadJob(abs)
+		if err == nil {
+			fmt.Printf("%s %s %d/%d replicas %s -> %s\n", j.ID, j.Phase, j.Completed, 3*len(j.Schemas), j.Source, j.Root)
+			return 0
+		}
+	}
+	fmt.Fprintln(os.Stderr, "cluster promote", err)
+	return 1
+}
+
+func cancelPromotion(root string) error {
+	unlock, err := lockClusterRoot(root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := dbimage.ReadJob(root)
+	if err != nil {
+		return err
+	}
+	switch j.Phase {
+	case "cancelled":
+		return nil
+	case "preparing", "seeding":
+	case "prepared":
+		// Prove the source is still locally writable. Never undo a fence.
+		if _, e := os.Stat(j.Source); e != nil {
+			return e
+		}
+		db, e := sqldriver.Open(j.Source)
+		if e != nil {
+			return errors.Join(errors.New("cannot establish local ownership"), e)
+		}
+		if e = db.Close(); e != nil {
+			return e
+		}
+	default:
+		return errors.New("promotion already active or invalid")
+	}
+	j.Phase = "cancelled"
+	return savePromotion(j)
+}
+
+func promote(root, path, listen, shard string, schemas []string, hook func(string) error) error {
+	unlock, err := lockClusterRoot(root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	dir := filepath.Join(root, promotionName)
+	j, err := dbimage.ReadJob(root)
+	if errors.Is(err, os.ErrNotExist) {
+		if path == "" || len(schemas) == 0 {
+			return errors.New("new promotion requires --db and --table-schema")
+		}
+		entries, e := os.ReadDir(root)
+		if e != nil || len(entries) != 1 || entries[0].Name() != devClusterLockName {
+			return errors.Join(e, errors.New("promotion requires an empty root"))
+		}
+		path, e = filepath.EvalSymlinks(path)
+		if e != nil {
+			return e
+		}
+		path, e = filepath.Abs(path)
+		if e != nil {
+			return e
+		}
+		var id [32]byte
+		rand.Read(id[:])
+		j = dbimage.Job{ID: fmt.Sprintf("%x", id), Root: root, Source: path, Listen: listen, Phase: "preparing"}
+		for _, file := range schemas {
+			b, e := readDevFile(file, sqldriver.ReplicatedChildSchemaMaxBytes)
+			if e != nil {
+				return e
+			}
+			decl, e := declareDevTableSchema(string(b), nil)
+			if e != nil || len(decl.GlobalIndexes) != 0 {
+				return errors.Join(e, errors.New("expected local indexes only"))
+			}
+			j.Schemas = append(j.Schemas, string(b))
+		}
+		if _, e = j.Encode(); e != nil {
+			return e
+		}
+		if _, e = devPhysicalPGListens(j.Listen, "", 3, 3); e != nil {
+			return e
+		}
+		if e = os.Mkdir(dir, 0700); e != nil {
+			return e
+		}
+		if e = savePromotion(j); e != nil {
+			return e
+		}
+		if e = syncDevDir(root); e != nil {
+			return e
+		}
+		if e = syncDevDir(filepath.Dir(root)); e != nil {
+			return e
+		}
+	} else if err != nil {
+		return err
+	} else if path != "" || listen != "" || len(schemas) != 0 {
+		return errors.New("resume using --root alone")
+	}
+	if j.Phase == "cancelled" {
+		return errors.New("promotion cancelled")
+	}
+	if j.Phase == "active" {
+		return nil
+	}
+	listeners, err := devPhysicalPGListens(j.Listen, "", 3, 3)
+	if err != nil {
+		return err
+	}
+	cluster, err := ensureDevCluster(devClusterOptions{root: root, shardBinary: shard, replicas: 3, physicalNodes: 3, pgListen: j.Listen, pgListens: listeners, promotion: true})
+	if err != nil {
+		return err
+	}
+	verified := false
+	err = sqldriver.WithLocalImage(j.Source, j.ID, func(tables map[string]sqldriver.ImageTable) error {
+		if len(tables) != len(j.Schemas) {
+			return errors.New("provide one declaration per local table")
+		}
+		j.Phase = "seeding"
+		j.Completed = 0
+		if err := savePromotion(j); err != nil {
+			return err
+		}
+
+		images := make(map[string]dbimage.File)
+		for _, ddl := range j.Schemas {
+			decl, e := declareDevTableSchema(ddl, nil)
+			if e != nil {
+				return e
+			}
+			src, ok := tables[decl.Table]
+			if !ok {
+				return fmt.Errorf("missing local table %q", decl.Table)
+			}
+			image := src.File
+			if j.Images != nil && j.Images[decl.Table] != image {
+				return errors.New("source changed after interruption, use a fresh root")
+			}
+			images[decl.Table] = image
+		}
+		if len(images) != len(tables) {
+			return errors.New("duplicate promotion declaration")
+		}
+		j.Images = images
+		if err := savePromotion(j); err != nil {
+			return err
+		}
+		cluster.promotionMember = func() error {
+			if hook != nil {
+				return hook("seed")
+			}
+			return nil
+		}
+		for i, s := range j.Schemas {
+			file := filepath.Join(dir, fmt.Sprintf("%d.sql", i))
+			if err = replaceDevFile(file, []byte(s)); err != nil {
+				return err
+			}
+			if err = ensureDevTables(root, shard, &cluster, file, nil); err != nil {
+				return err
+			}
+		}
+		if err := verifyPromotion(&j, tables); err != nil {
+			return err
+		}
+		verified = true
+		j.Phase = "prepared"
+		return savePromotion(j)
+	})
+	if err != nil {
+		return err
+	}
+	if j.Phase != "prepared" {
+		return errors.New("missing prepared promotion")
+	}
+	if !verified {
+		if err := verifyPromotion(&j, nil); err != nil {
+			return err
+		}
+	}
+	if hook != nil {
+		if err = hook("fenced"); err != nil {
+			return err
+		}
+	}
+	j.Phase = "active"
+	return savePromotion(j)
+}
+
+func verifyPromotion(j *dbimage.Job, tables map[string]sqldriver.ImageTable) error {
+	raw, err := readDevFile(filepath.Join(j.Root, "tables.vibejson"), 4<<20)
+	if err != nil {
+		return err
+	}
+	var inv devTableInventory
+	if err = vibejson.Unmarshal(raw, &inv); err != nil {
+		return err
+	}
+	if len(inv.Tables) != len(j.Schemas) {
+		return errors.New("duplicate promotion table")
+	}
+	for _, table := range inv.Tables {
+		src, ok := j.Images[table.Table]
+		if !ok {
+			return fmt.Errorf("missing local table %q", table.Table)
+		}
+		for _, member := range table.GroupRoots {
+			if e := verifyMember(tables[table.Table], table.Table, member, src, tables != nil); e != nil {
+				return fmt.Errorf("seed %s: %w", member, e)
+			}
+			if tables == nil {
+				continue
+			}
+			j.Completed++
+			if e := savePromotion(*j); e != nil {
+				return e
+			}
+
+		}
+	}
+	return nil
+}
+
+func verifyMember(src sqldriver.ImageTable, name, member string, image dbimage.File, checkSchema bool) error {
+	raw, err := readDevFile(filepath.Join(member, "sql-identity.vibejson"), 1<<20)
+	if err != nil {
+		return err
+	}
+	var id sqldriver.ReplicatedShardStoreIdentity
+	if err = id.UnmarshalJSON(raw); err != nil {
+		return err
+	}
+	if id.UserTable != name || checkSchema && !src.Matches(id) {
+		return fmt.Errorf("incompatible schema or indexes for %q", name)
+	}
+	if image.Path != "" {
+		marker, e := readDevFile(filepath.Join(member, "image.sha256"), 32)
+		if e != nil || string(marker) != string(image.Digest[:]) {
+			return errors.Join(e, errors.New("unverified member image"))
+		}
+	}
+	// Provisioning has already opened and checked the complete SQL/apply
+	// identity. Check the exact cut without allocating another set of caches.
+	dir := filepath.Join(member, "member.vdb.tables")
+	vector, err := durable.ReadExactRootVector(filepath.Join(dir, durable.ExactRootVectorFilename))
+	if err != nil {
+		return err
+	}
+	for _, m := range vector.Members {
+		if m.NameDigest != sha256.Sum256([]byte(name)) {
+			continue
+		}
+		if m.Root.State.DocumentCount != image.Rows || vector.Cut.Applied != 1 {
+			return errors.New("unexpected bootstrap cut or row count")
+		}
+		f, e := os.Open(filepath.Join(dir, id.UserStorage+".vjc"))
+		if e != nil {
+			return e
+		}
+		return errors.Join(storeio.ValidateInlineSuperblockForRecovery(f, m.Root, make([]byte, m.Root.State.MaxPageSize)), f.Close())
+	}
+	return errors.New("missing promoted table root")
+}
