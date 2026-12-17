@@ -1,0 +1,122 @@
+package distributedtxn
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
+)
+
+// A transaction borrows up to three helpers. The caller always does work
+// itself. Borrowing never waits, including during recursive intent recovery.
+// Only multi-group transactions start helpers. They share no transaction
+// state between calls and do no background maintenance.
+const participantWidth = 4
+
+type participantTask struct {
+	visit        func(int)
+	index        int
+	ctx          context.Context
+	ts           hlc.Timestamp
+	group        uint64
+	txn          *InteractiveTxn
+	intents      []WriteIntent
+	reads        [][]byte
+	participants ParticipantStore
+	id           uint64
+	commit       bool
+	cancel       context.CancelFunc
+}
+
+func (job participantTask) run() error {
+	if job.visit != nil {
+		job.visit(job.index)
+		return nil
+	}
+	if job.txn == nil {
+		return job.participants.ResolveIntent(job.ctx, job.group, job.id, job.ts, job.commit)
+	}
+	var err error
+	if job.reads != nil {
+		err = job.txn.validateReadsGroupWithRetry(job.ctx, job.group, job.reads, job.ts)
+	} else {
+		err = job.txn.stageGroupWithRetry(job.ctx, job.group, job.intents, job.ts)
+	}
+	if err != nil {
+		job.cancel()
+	}
+	return err
+}
+
+type participantHelper struct {
+	work   chan participantTask
+	result chan error
+}
+
+var availableParticipants chan *participantHelper
+var startParticipants sync.Once
+
+func startParticipantHelpers() {
+	availableParticipants = make(chan *participantHelper, participantWidth-1)
+	for range participantWidth - 1 {
+		h := &participantHelper{make(chan participantTask, 1), make(chan error, 1)}
+		go func() {
+			for {
+				job := <-h.work
+				err := job.run()
+				job = participantTask{}
+				h.result <- err
+			}
+		}()
+		availableParticipants <- h
+	}
+}
+
+type participantWindow struct {
+	workers [participantWidth - 1]*participantHelper
+	used    int
+}
+
+// enqueue borrows slices until the window joins. The last job in each
+// window runs on the caller, even if a helper is available.
+func (w *participantWindow) enqueue(job participantTask, last bool) error {
+	if !last && w.used < len(w.workers) {
+		startParticipants.Do(startParticipantHelpers)
+		select {
+		case h := <-availableParticipants:
+			h.work <- job
+			w.workers[w.used] = h
+			w.used++
+			return nil
+		default:
+		}
+	}
+	inline := job.run()
+	var first error
+	for _, h := range w.workers[:w.used] {
+		err := <-h.result
+		availableParticipants <- h
+		first = participantError(first, err)
+	}
+	w.used = 0
+	return participantError(first, inline)
+}
+
+// Preserve participant order and never mask a refusal with sibling cancellation.
+func participantError(first, next error) error {
+	if first == nil || (next != nil && errors.Is(first, context.Canceled)) {
+		return next
+	}
+	return first
+}
+
+// VisitParticipants dispatches independent work on the same bounded helpers
+// as interactive decisions. It returns after every callback has completed.
+// Callers own the indexed results and must tolerate serial execution.
+func VisitParticipants(count int, visit func(int)) {
+	var w participantWindow
+	for i := range count {
+		_ = w.enqueue(participantTask{visit: visit, index: i}, i == count-1)
+	}
+}

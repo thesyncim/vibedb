@@ -3168,3 +3168,17 @@ func validateReplicatedApplyMeta(
 	}
 	return nil
 }
+
+// DirectCommitReceipt only exposes a positive, exact applied witness while
+// this SQL incarnation is still live.
+func (a *ReplicatedApply) DirectCommitReceipt(command replication.CommandView, manifest [32]byte) (int64, bool) {
+	if a == nil || a.database == nil {
+		return 0, false
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if a.checkLocked() != nil || a.checkActivationBaseLocked() != nil {
+		return 0, false
+	}
+	return a.machine.DirectCommitReceipt(command, manifest)
+}

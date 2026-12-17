@@ -296,67 +296,48 @@ func (group *preparedRF3Group) close(cause error) error {
 	return errors.Join(cause, group.apply.Close(), group.database.Close(), group.wal.Close())
 }
 
-// Keep node logs and the system replicas open while the supervisor owns
-// the SQL tail. No peer listener, runtime or campaign exists at this point.
-func awaitRF3Activation(ctx context.Context, manifest rf3Manifest, groups []preparedRF3Group, opening sqldriver.ReplicatedOpenOptions) error {
-	root := filepath.Dir(filepath.Dir(manifest.promotionManifest))
-	job, err := dbimage.ReadJob(root)
+// A newly prepared promotion starts only its system groups. The supervisor
+// holds the user tables until its final checkpoint, so they cannot vote,
+// campaign or serve reads against the private catch-up cut. User groups
+// are the append-only suffix produced by ensureDevPhysicalTables.
+func rf3PromotionPrefix(manifest rf3Manifest) (rf3Manifest, error) {
+	job, err := dbimage.ReadJob(filepath.Dir(filepath.Dir(manifest.promotionManifest)))
 	if err != nil || job.ID != manifest.promotionJobID || job.Online == "" {
-		return errors.Join(errRF3Serving, err)
+		return manifest, errors.Join(errRF3Serving, err)
 	}
-	if job.Phase == "prepared" {
-		released := 0
-		for i := range groups {
-			g := &groups[i]
-			if _, user := job.Images[g.base.UserTable]; !user {
-				continue
-			}
-			if g.nodeLog == nil || g.apply.Applied() != 1 {
-				return errRF3Serving
-			}
-			err := errors.Join(g.apply.Close(), g.database.Close())
-			g.apply, g.database = nil, nil
-			if err != nil {
-				return err
-			}
-			released++
+	if job.Phase == "active" {
+		return manifest, nil
+	}
+	groups := manifest.Groups
+	n := len(groups) - len(job.Schemas)
+	if job.Phase != "prepared" || n <= 0 || len(job.Images) != len(job.Schemas) {
+		return manifest, errRF3Serving
+	}
+	for i, b := range groups {
+		base, _, err := loadRF3RetainedIdentities(manifest.withGroup(b))
+		if err != nil {
+			return manifest, err
 		}
-		if released != len(job.Schemas) {
-			return fmt.Errorf("%w: released %d of %d promotion groups", errRF3Serving, released, len(job.Schemas))
+		_, user := job.Images[base.UserTable]
+		if user != (i >= n) {
+			return manifest, fmt.Errorf("%w: unexpected promotion group %d %q", errRF3Serving, i, base.UserTable)
 		}
-	} else if job.Phase != "active" {
-		return errRF3Serving
+		if user {
+			delete(job.Images, base.UserTable)
+		}
 	}
-	fmt.Fprintln(os.Stderr, "vibedb-shard promotion preflight complete")
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-manifest.promotionGate:
-	}
-	active, err := dbimage.ReadJob(root)
-	if err != nil || active.ID != job.ID || active.Online != job.Online || active.Phase != "active" {
+	manifest.Groups = groups[:n:n]
+	manifest.promotionBase = job.Online
+	manifest.reloadPath = manifest.promotionManifest
+	return manifest, nil
+}
+
+func checkRF3Activation(manifest rf3Manifest) error {
+	active, err := dbimage.ReadJob(filepath.Dir(filepath.Dir(manifest.promotionManifest)))
+	if err != nil || active.ID != manifest.promotionJobID || active.Online == "" || (manifest.promotionBase != "" && active.Online != manifest.promotionBase) || active.Pending != "" || active.Phase != "active" {
 		return errors.Join(errors.New("online promotion is not active"), err)
 	}
-	if err := dbimage.CheckManifest(manifest.promotionManifest); err != nil {
-		return err
-	}
-	opening.WriterLockDeadline = time.Now().Add(rf3StartupWriterLockWait)
-	for i := range groups {
-		g := &groups[i]
-		if g.apply != nil {
-			continue
-		}
-		base, id, db, apply, err := openRF3RetainedApply(g.manifest.SQL.Path, g.nodeLog, g.base, g.applyIdentity, opening)
-		if err != nil {
-			return err
-		}
-		g.database, g.apply = db, apply
-		if !base.Equal(g.base) || !id.Equal(g.applyIdentity) || apply.Applied() != 1 {
-			return errRF3Serving
-		}
-		g.publication = apply.Published()
-	}
-	return nil
+	return dbimage.CheckManifest(manifest.promotionManifest)
 }
 
 func closePreparedRF3Groups(groups []preparedRF3Group, cause error) error {
@@ -775,7 +756,32 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	if err != nil {
 		return err
 	}
-	adoptedInventory, err := openRF3AdoptedGroupInventory(manifest)
+	initial := manifest
+	var promotionReady, promotionActivate chan struct{}
+	var promotionGate <-chan struct{}
+	if manifest.promotedStart {
+		initial, err = rf3PromotionPrefix(manifest)
+		if err != nil {
+			return err
+		}
+		if len(initial.Groups) == len(manifest.Groups) {
+			// Previously active jobs may already have served writes. Never
+			// open their replicas until the durable gate has been verified.
+			fmt.Fprintln(os.Stderr, "vibedb-shard promotion preflight complete")
+			select {
+			case <-parent.Done():
+				return context.Cause(parent)
+			case <-manifest.promotionGate:
+			}
+			if err = checkRF3Activation(manifest); err != nil {
+				return err
+			}
+		} else {
+			promotionReady = make(chan struct{})
+			promotionActivate = make(chan struct{})
+		}
+	}
+	adoptedInventory, err := openRF3AdoptedGroupInventory(initial)
 	if err != nil {
 		return err
 	}
@@ -795,6 +801,34 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, nodeOwner.Close()) }()
+	var promotionMetrics []raftmember.RuntimeIdentity
+	if initial.promotionBase != "" {
+		// Finish the durable node-log registration before the publisher
+		// fences. No user Runtime or serving authority is installed here.
+		for _, bundle := range manifest.Groups[len(initial.Groups):] {
+			selected := manifest.withGroup(bundle)
+			base, id, err := loadRF3RetainedIdentities(selected)
+			if err != nil {
+				return err
+			}
+			view, err := nodeOwner.ensurePreparedGroup(selected, base, id, opening)
+			if err != nil {
+				return err
+			}
+			incarnation, err := view.NodeIncarnation()
+			if err != nil {
+				return err
+			}
+			// Progress counters are provisioned once. Reserve them for
+			// the registered but not yet voting groups as well.
+			b := base.Binding
+			promotionMetrics = append(promotionMetrics, raftmember.RuntimeIdentity{
+				Group: groupFromBinding(b), MemberID: b.MemberID, StoreID: b.StoreID,
+				Distribution: b.Distribution, Shard: b.Shard, AllocationGeneration: b.AllocationGeneration,
+				NodeIncarnation: incarnation, RelationManifestDigest: base.RelationManifestDigest,
+			})
+		}
+	}
 	// The checkpoint hold must be installed before any group Runtime ticks.
 	preparePITRRuntime(manifest.PITR, profile, nodeOwner)
 	if embeddedGateway == nil && (manifest.MetricsHTTPListenAddress != "" || manifest.Observability.OTLPEndpoint != "") {
@@ -828,18 +862,13 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	if enrollmentPeerStore != nil {
 		enrollmentPeers = enrollmentPeerStore.snapshot()
 	}
-	preparedSet, err := prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest, profile, opening, nodeOwner, retirements, enrollmentPeers, adoptedInventory)
+	preparedSet, err := prepareRF3GroupSetOnNodeWithRetirementsAndPeers(initial, profile, opening, nodeOwner, retirements, enrollmentPeers, adoptedInventory)
 	if err != nil {
 		return err
 	}
 	closePrepared := func(cause error) error { return closePreparedRF3Groups(preparedSet.groups, cause) }
 	if len(preparedSet.groups) == 0 && nodeOwner == nil {
 		return errRF3Serving
-	}
-	if manifest.promotedStart {
-		if err := awaitRF3Activation(parent, manifest, preparedSet.groups, opening); err != nil {
-			return closePrepared(err)
-		}
 	}
 	nativeTLS, err = shardservice.NewReplicatedServerTLS(
 		profile, rf3NativePeerNodes(policy),
@@ -1064,7 +1093,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			report.Admission, report.Settlement)
 	}
 	if len(identities) != 0 {
-		if err := progressMetrics.ConfigureGroups(identities); err != nil {
+		if err := progressMetrics.ConfigureGroups(append(identities, promotionMetrics...)); err != nil {
 			return errors.Join(err, lanes.Close(), servingRegistry.Close())
 		}
 	}
@@ -1549,6 +1578,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if err := bindRF3EmbeddedGatewayCanonicalRows(preparedGateway, peer, identities); err != nil {
 			return err
 		}
+		preparedGateway.config.LocalCommit = rf3DirectCommitLookup(gate, schemaActivator, transportRegistry, restoreOperations)
 		if canonicalRows == nil {
 			canonicalRows = preparedGateway.config.CanonicalFrontendDrainRuntimeRows
 		}
@@ -1679,6 +1709,9 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		stopEmbeddedGateway = stopGateway
 		embeddedGatewayOpened = make(chan *rf3EmbeddedGateway, 1)
 		embeddedGatewayDone = make(chan error, 1)
+		preparedGateway.config.Activation = promotionActivate
+		preparedGateway.config.Prepared = promotionReady
+		initialCut := serviceCutReady
 		go func() {
 			state := preparedGateway
 			var result error
@@ -1687,8 +1720,8 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 				result = err
 				return
 			}
-			if serviceCutReady != nil {
-				if err := waitRF3FrontendDrainServiceCutReady(gatewayCtx, serviceCutReady); err != nil {
+			if initialCut != nil {
+				if err := waitRF3FrontendDrainServiceCutReady(gatewayCtx, initialCut); err != nil {
 					result = fmt.Errorf("%w: wait for canonical frontend drain cut: %v", errRF3Serving, err)
 					return
 				}
@@ -1732,6 +1765,20 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			break
 		}
 		select {
+		case <-promotionReady:
+			promotionReady = nil
+			promotionGate = manifest.promotionGate
+			fmt.Fprintln(os.Stderr, "vibedb-shard promotion preflight complete")
+		case <-promotionGate:
+			promotionGate = nil
+			if err := checkRF3Activation(initial); err != nil {
+				primary = err
+			} else if err := reloadPreparedRF3Groups(parent, &initial, profile, peer, adoptedInventory, schemaActivator, readAuthorityCache, nodeOwner); err != nil {
+				primary = fmt.Errorf("open promoted user groups: %w", err)
+			} else {
+				servingGroups.Add(int64(len(initial.Groups) - len(preparedSet.groups)))
+				close(promotionActivate)
+			}
 		case embeddedGatewayState = <-embeddedGatewayOpened:
 			embeddedGatewayOpened = nil
 		case <-serviceCutReady:

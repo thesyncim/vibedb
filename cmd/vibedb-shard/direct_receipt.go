@@ -1,0 +1,46 @@
+package main
+
+import (
+	"context"
+
+	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+)
+
+// Resolve each attempt through the live schema directory. A promoted node
+// starts with just the system groups. Its user replicas arrive later, and
+// retirement must remove them from this path without leaving pinned handles.
+func rf3DirectCommitLookup(gate *serviceauthz.Gate, schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry, restored map[raftmember.GroupKey][32]byte) gateway.DirectCommitLookup {
+	return func(ctx context.Context, command replication.CommandView, manifest [32]byte) (int64, bool) {
+		authority, ok := serviceauthz.FromContext(ctx)
+		if !ok || gate == nil || schemas == nil || registry == nil || gate.CheckAuthority(authority, serviceauthz.CapabilityDataWrite) != serviceauthz.DecisionAllow {
+			return 0, false
+		}
+		group := raftmember.GroupKey{ClusterID: command.ClusterID, ClusterIncarnation: command.ClusterIncarnation, TopologyRecoveryEpoch: command.TopologyRecoveryEpoch, ShardIncarnation: command.ShardIncarnation, GroupID: command.GroupID}
+		if _, found := restored[group]; found {
+			return 0, false
+		}
+		schemas.mu.RLock()
+		g := schemas.groups[group]
+		schemas.mu.RUnlock()
+		if g == nil || !g.mu.TryLock() {
+			return 0, false
+		}
+		defer g.mu.Unlock()
+		schemas.mu.RLock()
+		live := schemas.groups[group] == g
+		schemas.mu.RUnlock()
+		if !live || g.quiesced || g.identity.Group != group || g.identity.AllocationGeneration != command.AllocationGeneration {
+			return 0, false
+		}
+		version, _, found := registry.ReplicaSetVoterCount(group)
+		role, err := registry.Role(group, g.identity.MemberID)
+		if !found || version != command.ReplicaSetVersion || err != nil || role != rafttransport.MemberVoter {
+			return 0, false
+		}
+		return g.apply.DirectCommitReceipt(command, manifest)
+	}
+}

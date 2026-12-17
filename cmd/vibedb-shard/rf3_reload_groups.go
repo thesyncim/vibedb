@@ -234,6 +234,11 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 	if err != nil {
 		return err
 	}
+	// An online promotion must install exactly the suffix that was
+	// validated before the supervisor was allowed to fence the publisher.
+	if current.promotionBase != "" && current.Digest != next.Digest {
+		return fmt.Errorf("%w: promotion manifest changed during catch-up", errInvalidRF3Manifest)
+	}
 	if current.Gateway != nil && next.Gateway != nil {
 		// Preserve CLI-supplied process ops across manifest reloads.
 		next.Gateway.RuntimeOps = current.Gateway.RuntimeOps
@@ -413,7 +418,15 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 				}
 			}
 		}
-		if current.Gateway != nil && current.Gateway.PGListenAddress != "" && identity.MemberID == 1 {
+		if current.promotionBase != "" && identity.MemberID == 1 {
+			// The durable bootstrap is known to have no leader. Campaign
+			// once through the serialized owner, without reading a live
+			// Runtime concurrently with the peer lane.
+			state, e := peer.Owners().Probe(ctx, identity.Group)
+			if e == nil && state.Identity == identity && state.Status.LeaderID == 0 && state.Status.Applied == 1 {
+				_ = peer.Owners().Campaign(ctx, identity.Group)
+			}
+		} else if current.Gateway != nil && current.Gateway.PGListenAddress != "" && identity.MemberID == 1 {
 			// Prefer electing the replica co-located with the primary PG frontend
 			// on initial table load once startup read-authority quarantine clears,
 			// so local fused reads/writes avoid a remote hop. Normal Raft elections

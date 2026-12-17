@@ -56,6 +56,14 @@ type SemanticTransport = gateway.ReplicatedRoundTripper
 // durable authority explicitly. DevStaticCatalog and DevPlaintext are the only
 // exceptions and are restricted to loopback development serving.
 type Config struct {
+	LocalCommit gateway.DirectCommitLookup
+	// When promoting, Open closes Prepared after replicated catalog and
+	// bundle preflight. It waits for Activation before probing user tables,
+	// binding the public listener or returning to Serve. Use fresh channels
+	// for each Open.
+	Prepared   chan<- struct{}
+	Activation <-chan struct{}
+
 	CatalogPath               string
 	CatalogRouteSeedPath      string
 	DevStaticCatalog          bool
@@ -462,6 +470,9 @@ func (config *Config) withDefaults() {
 }
 
 func (config Config) validate() error {
+	if (config.Prepared == nil) != (config.Activation == nil) {
+		return fmt.Errorf("%w: promotion requires both preparation and activation channels", ErrInvalidConfig)
+	}
 	if config.ControlParticipantOnly {
 		if config.ReplicaControlManifestPath == "" || config.DevStaticCatalog || config.DevPlaintext {
 			return fmt.Errorf("%w: control participation requires an authenticated replicated catalog and control manifest", ErrInvalidConfig)

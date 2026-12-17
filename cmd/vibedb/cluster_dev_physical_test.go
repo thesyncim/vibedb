@@ -747,3 +747,43 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 		})
 	}
 }
+
+func TestDevPhysicalPlanChecksRetainedBytesAndExactGroup(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "node-1")
+	group := filepath.Join(root, "group-0")
+	node := devPhysicalNode{ServeManifest: filepath.Join(root, "serve-rf3.vibejson")}
+	input := devPrepareNodeManifest{Root: root, Groups: []devPrepareManifest{{Root: group, MemberID: 1}}}
+	write := func() [32]byte {
+		t.Helper()
+		raw, err := vibejson.Marshal(&input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(root+".prepare-node.vibejson", raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(raw)
+	}
+	node.freshPlan = &devPhysicalPlan{digest: write(), input: input}
+	cluster := devClusterManifest{NodeManifests: []devPhysicalNode{node}}
+	if got, err := cluster.readDevPhysicalGroup(group); err != nil || got.MemberID != 1 {
+		t.Fatal(got, err)
+	}
+	input.Groups = []devPrepareManifest{{Root: group, MemberID: 2}}
+	write()
+	if _, err := cluster.readDevPhysicalGroup(group); !errors.Is(err, errDevCluster) {
+		t.Fatalf("changed plan accepted: %v", err)
+	}
+	cluster.NodeManifests[0].freshPlan = nil
+	if got, err := cluster.readDevPhysicalGroup(group); err != nil || got.MemberID != 2 {
+		t.Fatal(got, err)
+	}
+	if _, err := cluster.readDevPhysicalGroup(filepath.Join(root, "group-1")); !errors.Is(err, errDevCluster) {
+		t.Fatalf("unassigned group: %v", err)
+	}
+	input.Groups = append(input.Groups, input.Groups[0])
+	write()
+	if _, err := cluster.readDevPhysicalGroup(group); !errors.Is(err, errDevCluster) {
+		t.Fatalf("duplicate group: %v", err)
+	}
+}

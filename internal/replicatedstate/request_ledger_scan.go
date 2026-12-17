@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // requestLedgerImageScanner authenticates the hidden ledger image in one
@@ -51,18 +52,15 @@ type requestLedgerImageScanner struct {
 	payloadChunkDataBytes                                     uint64
 	payloadChunkContent, payloadChunkBuild, payloadChunkChain requestledger.Digest
 
-	issuerHighwaters                                         map[requestLedgerIssuerScanKey]requestledger.IssuerHighwaterRecord
+	snapshot                                                 *durable.Snapshot
+	issuer                                                   requestledger.IssuerHighwaterRecord
+	highwaterRaw                                             []byte
 	expectedIssuerSequences, actualIssuerSequences           uint64
 	expectedIssuerSequenceDigest, actualIssuerSequenceDigest requestledger.Digest
 	expectedPlanningExpiry, actualPlanningExpiry             uint64
 	expectedPlanningExpiryDigest, actualPlanningExpiryDigest requestledger.Digest
 	expectedOpenRequests, actualOpenRequests                 uint64
 	expectedOpenRequestDigest, actualOpenRequestDigest       requestledger.Digest
-}
-
-type requestLedgerIssuerScanKey struct {
-	home   requestledger.LedgerHome
-	issuer requestledger.Digest
 }
 
 func newRequestLedgerImageScanner(capacity, cleanup uint64, authority RequestLedgerRange) requestLedgerImageScanner {
@@ -484,14 +482,12 @@ func (scan *requestLedgerImageScanner) observeIssuerHighwater(key, value []byte)
 		record.Home != home || record.IssuerDigest != issuer {
 		return errors.Join(err, openErr, ErrStateCorrupt)
 	}
-	identity := requestLedgerIssuerScanKey{home: home, issuer: issuer}
-	if scan.issuerHighwaters == nil {
-		scan.issuerHighwaters = make(map[requestLedgerIssuerScanKey]requestledger.IssuerHighwaterRecord)
-	}
-	if _, duplicate := scan.issuerHighwaters[identity]; duplicate {
+	// A snapshot stores only one value per key. Sequences are ordered by
+	// issuer, so retain just the last high-water instead of the full directory.
+	if scan.issuer.Home == home && scan.issuer.IssuerDigest == issuer {
 		return ErrStateCorrupt
 	}
-	scan.issuerHighwaters[identity] = record
+	scan.issuer = record
 	return scan.addIssuerRowBytes(key, value)
 }
 
@@ -553,9 +549,26 @@ func (scan *requestLedgerImageScanner) observeIssuerSequence(key, value []byte) 
 	}
 	home, issuer, ordinal, err := requestledger.OpenIssuerSequenceKey(key)
 	record, openErr := requestledger.OpenIssuerSequence(value)
-	highwater, highwaterFound := scan.issuerHighwaters[requestLedgerIssuerScanKey{home: home, issuer: issuer}]
-	if err != nil || openErr != nil || !scan.authority.contains(home) || !highwaterFound ||
-		record.Home != home || record.IssuerDigest != issuer || record.Sequence != ordinal ||
+	if err != nil || openErr != nil || !scan.authority.contains(home) {
+		return errors.Join(err, openErr, ErrStateCorrupt)
+	}
+	if scan.issuer.Home != home || scan.issuer.IssuerDigest != issuer {
+		if scan.snapshot == nil {
+			return ErrStateCorrupt
+		}
+		var buf [requestledger.IssuerHighwaterKeyBytes]byte
+		raw, found, readErr := scan.snapshot.AppendRaw(scan.highwaterRaw[:0], requestledger.AppendIssuerHighwaterKey(buf[:0], home, issuer))
+		if readErr != nil || !found {
+			return errors.Join(readErr, ErrStateCorrupt)
+		}
+		scan.highwaterRaw = raw
+		scan.issuer, err = requestledger.OpenIssuerHighwater(raw)
+		if err != nil || scan.issuer.Home != home || scan.issuer.IssuerDigest != issuer {
+			return errors.Join(err, ErrStateCorrupt)
+		}
+	}
+	highwater := scan.issuer
+	if record.Home != home || record.IssuerDigest != issuer || record.Sequence != ordinal ||
 		record.Identity != highwater.Identity || record.Sequence <= highwater.HighwaterSequence {
 		return errors.Join(err, openErr, ErrStateCorrupt)
 	}
@@ -587,7 +600,7 @@ func (scan *requestLedgerImageScanner) resetRequest() {
 	capacity, cleanup, authority := scan.capacity, scan.cleanup, scan.authority
 	rows, resident, reserved := scan.rows, scan.resident, scan.reserved
 	ackRows, ackBytes := scan.ackRows, scan.ackBytes
-	issuerHighwaters := scan.issuerHighwaters
+	snapshot, highwaterRaw := scan.snapshot, scan.highwaterRaw
 	inlinePlan := scan.inlinePlan[:0]
 	expectedIssuerSequences, actualIssuerSequences := scan.expectedIssuerSequences, scan.actualIssuerSequences
 	expectedIssuerSequenceDigest, actualIssuerSequenceDigest := scan.expectedIssuerSequenceDigest, scan.actualIssuerSequenceDigest
@@ -598,7 +611,7 @@ func (scan *requestLedgerImageScanner) resetRequest() {
 	*scan = requestLedgerImageScanner{capacity: capacity, cleanup: cleanup, authority: authority,
 		inlinePlan: inlinePlan,
 		rows:       rows, resident: resident, reserved: reserved, ackRows: ackRows, ackBytes: ackBytes,
-		issuerHighwaters:        issuerHighwaters,
+		snapshot: snapshot, highwaterRaw: highwaterRaw,
 		expectedIssuerSequences: expectedIssuerSequences, actualIssuerSequences: actualIssuerSequences,
 		expectedIssuerSequenceDigest: expectedIssuerSequenceDigest,
 		actualIssuerSequenceDigest:   actualIssuerSequenceDigest,
@@ -610,7 +623,7 @@ func (scan *requestLedgerImageScanner) resetRequest() {
 		actualOpenRequestDigest:   actualOpenRequestDigest}
 }
 
-func (scan *requestLedgerImageScanner) finish(state State) error {
+func (scan *requestLedgerImageScanner) finishRows() error {
 	if scan == nil {
 		return ErrStateCorrupt
 	}
@@ -628,6 +641,13 @@ func (scan *requestLedgerImageScanner) finish(state State) error {
 	if scan.expectedOpenRequests != scan.actualOpenRequests ||
 		scan.expectedOpenRequestDigest != scan.actualOpenRequestDigest {
 		return fmt.Errorf("%w: request ledger open-request index image", ErrStateCorrupt)
+	}
+	return nil
+}
+
+func (scan *requestLedgerImageScanner) finish(state State) error {
+	if err := scan.finishRows(); err != nil {
+		return err
 	}
 	if scan.rows != state.RequestLedgerRows || scan.resident != state.RequestLedgerResidentBytes ||
 		scan.reserved != state.RequestLedgerReservedBytes || scan.ackRows != state.RequestLedgerAckRows ||

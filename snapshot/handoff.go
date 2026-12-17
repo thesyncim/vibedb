@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -35,25 +36,58 @@ func (h Handoff) ticket(p Position) (string, error) {
 	if h.Ledger == nil || h.Name == "" {
 		return "", errors.New("expected a named handoff and ledger")
 	}
-	if v, err := ParsePosition(p.String()); err != nil || v != p {
+	if !validSnapshotID(p.Base) || p.End < 0 {
 		return "", errWAL
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(h.Name+"\x00"+p.String()))), nil
+	var buf [positionSize]byte
+	if p.End == 0 {
+		hex.Encode(buf[:64], p.Digest[:])
+		if string(buf[:64]) != p.Base {
+			return "", errWAL
+		}
+	}
+	// Preserve the on-disk ticket exactly, without formatting the same
+	// position three times or constructing an unbounded name+position.
+	hash := sha256.New()
+	hash.Write([]byte(h.Name))
+	hash.Write([]byte{0})
+	hash.Write(p.appendTo(buf[:0]))
+	var sum [sha256.Size]byte
+	hex.Encode(buf[:64], hash.Sum(sum[:0]))
+	return string(buf[:64]), nil
+}
+
+// Keep the argument and destination alive across repeated reads of the
+// same ticket. Cursor cells are borrowed until Close.
+type handoffRead struct {
+	args [1]any
+	rows vibedb.Cursor
 }
 
 func (h Handoff) state(ctx context.Context, ticket string) (string, error) {
-	rows, err := h.Ledger.Query(ctx, "SELECT holder FROM vibedb_handoffs WHERE ticket = ?", ticket)
-	if err != nil {
+	r := handoffRead{args: [1]any{ticket}}
+	return r.read(ctx, h.Ledger)
+}
+
+func (r *handoffRead) read(ctx context.Context, ledger vibedb.DB) (string, error) {
+	if err := ledger.QueryInto(ctx, "SELECT holder FROM vibedb_handoffs WHERE ticket = ?", r.args[:], &r.rows); err != nil {
 		return "", err
 	}
-	if !rows.Next() {
-		return "", rows.Close()
+	if !r.rows.Next() {
+		return "", r.rows.Close()
 	}
-	value, ok := rows.Cell(0).Text()
+	value, ok := r.rows.Cell(0).Text()
 	if !ok || value == "" {
-		return "", errors.Join(rows.Close(), errors.New("invalid handoff state"))
+		return "", errors.Join(r.rows.Close(), errors.New("invalid handoff state"))
 	}
-	return strings.Clone(value), rows.Close()
+	switch value {
+	case "ready":
+		return "ready", r.rows.Close()
+	case "released":
+		return "released", r.rows.Close()
+	default:
+		return strings.Clone(value), r.rows.Close()
+	}
 }
 
 // Release checks for a verified candidate, fences and closes the source
@@ -101,7 +135,11 @@ func (h Handoff) Resume(ctx context.Context, path string, p Position) error {
 }
 
 func (h Handoff) release(ctx context.Context, ticket string) error {
-	_, err := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = 'released' WHERE ticket = ? AND holder = 'ready'", ticket)
+	result, err := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = 'released' WHERE ticket = ? AND holder = 'ready'", ticket)
+	if err == nil && result.RowsAffected == 1 {
+		return nil
+	}
+	// An ambiguous reply or a concurrent release needs a linearizable read.
 	state, e := h.state(ctx, ticket)
 	if e == nil && (state == "released" || validSnapshotID(state)) {
 		return nil
@@ -211,7 +249,10 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 		return err
 	}
 	if state == "" {
-		_, insertErr := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'ready')", ticket)
+		result, insertErr := h.Ledger.Exec(ctx, "INSERT INTO vibedb_handoffs (ticket,holder) VALUES (?, 'ready')", ticket)
+		if insertErr == nil && result.RowsAffected == 1 {
+			return ErrNotReady
+		}
 		state, err = h.state(ctx, ticket)
 		if err != nil || state == "" {
 			return errors.Join(err, insertErr, ErrNotReady)
@@ -221,7 +262,10 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 		return ErrNotReady
 	}
 	if state == "released" {
-		_, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = 'released'", owner, ticket)
+		result, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = 'released'", owner, ticket)
+		if claimErr == nil && result.RowsAffected == 1 {
+			return nil
+		}
 		state, err = h.state(ctx, ticket)
 		if err != nil || state == "released" {
 			return errors.Join(err, claimErr, ErrNotReady)
@@ -247,8 +291,9 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 	wait := func(ticket string) error {
 		timer := time.NewTicker(idle)
 		defer timer.Stop()
+		r := handoffRead{args: [1]any{ticket}}
 		for {
-			state, e := h.state(ctx, ticket)
+			state, e := r.read(ctx, h.Ledger)
 			if e != nil {
 				return e
 			}

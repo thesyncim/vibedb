@@ -392,6 +392,9 @@ func (executor *DurableSQLRequestExecutor) retryDirectOutcome(
 			return catalogGeneration, request, direct, errors.Join(raftservice.ErrOutcomeUnknown, err)
 		}
 		request.Target = target
+		if receipt, ok := executor.localDirectCommit(recoveryCtx, request); ok {
+			return catalogGeneration, request, receipt, nil
+		}
 		direct, err = executor.data.DirectMutateRecovering(recoveryCtx, request)
 		if err == nil || !retryableDirectOutcomeRecovery(err) {
 			return catalogGeneration, request, direct, err

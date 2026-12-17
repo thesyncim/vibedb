@@ -359,13 +359,9 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 		if err != nil {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d base node lookup: %v", errDevCluster, table.Table, index+1, err)
 		}
-		raw, err := readDevFile(filepath.Dir(base.GroupRoot)+"."+filepath.Base(base.GroupRoot)+".prepare.vibejson", 1<<20)
+		prepare, err := cluster.readDevPhysicalGroup(base.GroupRoot)
 		if err != nil {
-			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d base preparation read: %v", errDevCluster, table.Table, index+1, err)
-		}
-		var prepare devPrepareManifest
-		if err := vibejson.Unmarshal(raw, &prepare); err != nil {
-			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d base preparation decode: %v", errDevCluster, table.Table, index+1, err)
+			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d base preparation: %v", errDevCluster, table.Table, index+1, err)
 		}
 		if prepare.Root != base.GroupRoot || prepare.StoreID != base.Store || prepare.MemberID != base.Member {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d base preparation identity", errDevCluster, table.Table, index+1)
@@ -391,7 +387,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 				prepare.Members[peerIndex].NativeAddress = peer.Native
 			}
 		}
-		raw, err = vibejson.Marshal(&prepare)
+		raw, err := vibejson.Marshal(&prepare)
 		if err != nil {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d preparation encode: %v", errDevCluster, table.Table, index+1, err)
 		}

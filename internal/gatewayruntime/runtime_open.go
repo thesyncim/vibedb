@@ -266,6 +266,36 @@ func (runtime *Runtime) open() error {
 		}
 		runtime.hotSplitFactory = factory
 	}
+	// Validate the complete private catalog before advertising preflight.
+	// Publication still needs linearizable reads of the final user groups.
+	promotingTables := len(registrations) != 0 && config.Prepared != nil
+	if promotingTables {
+		additions := make([]*gateway.Snapshot, 0, len(registrations))
+		for _, r := range registrations {
+			if r.Addition != nil {
+				additions = append(additions, r.Addition)
+			}
+		}
+		if len(additions) > 0 {
+			if _, e := gateway.BuildReplicatedTableAdditionBatch(runtime.holder.Current(), additions); e != nil {
+				return fmt.Errorf("validate promoted tables: %w", e)
+			}
+		}
+		if err := runtime.awaitPromotion(); err != nil {
+			return err
+		}
+		if len(additions) > 0 {
+			registerCtx, cancel := context.WithTimeout(runtime.ctx, time.Minute)
+			err = registerGatewayTableWithDelay(registerCtx, func(ctx context.Context) error {
+				return runtime.authority.RegisterProvisionedTableBatch(ctx, 0, additions)
+			}, 5*time.Millisecond, runtime.config.Logf)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("register promoted tables: %w", err)
+			}
+		}
+		registrations = nil
+	}
 	for index, registration := range registrations {
 		registerErr := error(nil)
 		if registration.Addition != nil {
@@ -296,7 +326,8 @@ func (runtime *Runtime) open() error {
 			}
 		}
 		runtime.durable, err = newReplicatedDurableRuntime(replicatedDurableRuntimeOptions{
-			Planner: runtime.exec, Catalog: runtime.holder, CatalogControl: runtime.authority,
+			LocalCommit: config.LocalCommit,
+			Planner:     runtime.exec, Catalog: runtime.holder, CatalogControl: runtime.authority,
 			Replicated: runtime.replicated, Authority: runtime.config.InternalAuthority,
 			AckKey: ackKey, JournalBase: config.CatalogSessionJournal, Logf: config.Logf,
 		})
@@ -322,6 +353,11 @@ func (runtime *Runtime) open() error {
 	}
 	if err = runtime.openDDL(); err != nil {
 		return err
+	}
+	if !promotingTables && config.Prepared != nil {
+		if err := runtime.awaitPromotion(); err != nil {
+			return err
+		}
 	}
 	if config.Listener != nil {
 		runtime.listener = config.Listener
@@ -356,4 +392,22 @@ func (runtime *Runtime) TLSReloader() *servicetls.CredentialReloader {
 		return nil
 	}
 	return runtime.tlsReloader
+}
+
+func (runtime *Runtime) awaitPromotion() error {
+	// The supervisor may disappear while Open waits. Cancellation must
+	// unwind the journal owner and control listener without serving.
+	if err := runtime.ctx.Err(); err != nil {
+		return err
+	}
+	close(runtime.config.Prepared)
+	select {
+	case <-runtime.ctx.Done():
+		return runtime.ctx.Err()
+	case <-runtime.config.Activation:
+	}
+	if err := runtime.ctx.Err(); err != nil {
+		return err
+	}
+	return nil
 }

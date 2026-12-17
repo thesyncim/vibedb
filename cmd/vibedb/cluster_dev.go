@@ -249,6 +249,7 @@ func validateDevReadAuthorityFile(path string, expected *devReadAuthority) error
 // only supplies the stable process-level paths and listener endpoints needed
 // by the development supervisor and diagnostics.
 type devPhysicalNode struct {
+	freshPlan             *devPhysicalPlan
 	Node                  string   `json:"node"`
 	Certificate           string   `json:"certificate"`
 	Key                   string   `json:"key"`
@@ -2281,7 +2282,7 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 		}
 		certPath := filepath.Join(root, fmt.Sprintf("node-%d-cert.pem", i+1))
 		keyPath := filepath.Join(root, fmt.Sprintf("node-%d-key.pem", i+1))
-		certPEM := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...)
+		certPEM := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), rootsPEM...)
 		keyDER, e := x509.MarshalECPrivateKey(key)
 		if e != nil {
 			return nil, "", e
@@ -2432,20 +2433,18 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 	if cluster.Nodes != devClusterRF3 || len(cluster.DataMembers) != devClusterRF3 {
 		return devReplicaSplitSource{}, errDevCluster
 	}
-	preparePath := filepath.Join(filepath.Dir(cluster.CatalogPath), "prepare-data-member-1.vibejson")
-	if cluster.PhysicalNodes != 0 && len(cluster.DataMembers) != 0 {
-		member := cluster.DataMembers[0]
-		if member.GroupRoot == "" {
-			return devReplicaSplitSource{}, errDevCluster
-		}
-		preparePath = filepath.Dir(member.GroupRoot) + "." + filepath.Base(member.GroupRoot) + ".prepare.vibejson"
-	}
-	raw, err := readDevFile(preparePath, 1<<20)
-	if err != nil {
-		return devReplicaSplitSource{}, err
-	}
 	var prepare devPrepareManifest
-	if err = vibejson.Unmarshal(raw, &prepare); err != nil {
+	var err error
+	if cluster.PhysicalNodes != 0 {
+		prepare, err = cluster.readDevPhysicalGroup(cluster.DataMembers[0].GroupRoot)
+	} else {
+		raw, e := readDevFile(filepath.Join(filepath.Dir(cluster.CatalogPath), "prepare-data-member-1.vibejson"), 1<<20)
+		if e != nil {
+			return devReplicaSplitSource{}, e
+		}
+		err = vibejson.Unmarshal(raw, &prepare)
+	}
+	if err != nil {
 		return devReplicaSplitSource{}, err
 	}
 	member := cluster.DataMembers[0]

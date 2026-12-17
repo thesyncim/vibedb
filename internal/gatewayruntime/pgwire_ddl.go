@@ -359,6 +359,18 @@ func openGatewayDDLProvision(raw []byte) (*gateway.Snapshot, *gatewaySplitSource
 // Retry only election/read-index transients, within the caller's deadline;
 // malformed schemas and deterministic refusals must never become busy loops.
 func registerGatewayDevTable(ctx context.Context, register func(context.Context) error, loggers ...func(string, ...any)) error {
+	return registerGatewayTableWithDelay(ctx, register, 100*time.Millisecond, loggers...)
+}
+
+// A newly attached voter usually elects its leader within a few local
+// round trips. Retry promptly at first, then back off for partitions.
+func registerGatewayTableWithDelay(ctx context.Context, register func(context.Context) error, delay time.Duration, loggers ...func(string, ...any)) error {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	reported := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -387,7 +399,12 @@ func registerGatewayDevTable(ctx context.Context, register func(context.Context)
 		if !retryable {
 			return err
 		}
-		timer := time.NewTimer(100 * time.Millisecond)
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
+		}
+		delay = min(2*delay, 100*time.Millisecond)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():

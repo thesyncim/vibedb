@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -443,6 +442,8 @@ func (service *DurableRequestService) abortStuckParticipants(
 		}
 		return nil
 	}
+	// Prevent concurrent proposals from sharing a single statement scratch.
+	defer enterSharedContext(ctx)()
 	var window [4]abortWork
 	used := 0
 	ordinal = 0
@@ -656,12 +657,9 @@ func releaseAbortWindow(window []abortWork, release func(abortWork) error) error
 	if len(window) == 1 {
 		return release(window[0])
 	}
-	var wg sync.WaitGroup
-	for i := 1; i < len(window); i++ {
-		wg.Go(func() { window[i].err = release(window[i]) })
-	}
-	window[0].err = release(window[0])
-	wg.Wait()
+	distributedtxn.VisitParticipants(len(window), func(i int) {
+		window[i].err = release(window[i])
+	})
 	for i := range window {
 		if window[i].err != nil {
 			return window[i].err

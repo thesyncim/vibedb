@@ -22,14 +22,14 @@ const openScanCapacity = 1 << 30
 
 // openScanLedger drives real request-ledger commands through ApplyNormal.
 type openScanLedger struct {
-	t        *testing.T
+	t        testing.TB
 	f        machineFixture
 	machine  *Machine
 	applied  uint64
 	sequence uint64
 }
 
-func newOpenScanLedger(t *testing.T, f machineFixture) *openScanLedger {
+func newOpenScanLedger(t testing.TB, f machineFixture) *openScanLedger {
 	return &openScanLedger{t: t, f: f, machine: f.machine, applied: f.machine.state.Applied, sequence: 100}
 }
 
@@ -95,7 +95,7 @@ func openScanKey(request byte) requestledger.RequestKey {
 	}
 }
 
-func openScanSealedHead(t *testing.T, key requestledger.RequestKey) requestledger.HeadRecord {
+func openScanSealedHead(t testing.TB, key requestledger.RequestKey) requestledger.HeadRecord {
 	t.Helper()
 	plan, err := requestledger.AppendPlan(nil, []byte("open-request scan recipe"))
 	if err != nil {
