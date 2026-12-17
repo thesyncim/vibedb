@@ -17,6 +17,8 @@ const MaxJob = 4 << 20
 // Job is held outside both SQL catalogs. The source is intentionally
 // inaccessible after cutover and the target cannot serve until publication.
 type Job struct {
+	CaughtUp                        string `json:",omitempty"`
+	Pending                         string `json:",omitempty"`
 	Online                          string `json:",omitempty"`
 	ID, Root, Source, Listen, Phase string
 	Schemas                         []string

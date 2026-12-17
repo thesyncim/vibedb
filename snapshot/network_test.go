@@ -89,7 +89,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			}
 			defer ctl.Close()
 			h := Handoff{"transfer", ctl}
-			e = h.Cutover(ctx, pub, 50*time.Millisecond, nil)
+			e = h.Cutover(ctx, pub, 50*time.Millisecond)
 			if e != nil {
 				t.Fatal(e)
 			}

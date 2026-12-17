@@ -1,0 +1,184 @@
+package main
+
+import (
+	"context"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/snapshot"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
+)
+
+func TestPromotionContinuous(t *testing.T) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		t.Skip("requires vibedb-shard")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("requires psql")
+	}
+	dir, e := os.MkdirTemp("/tmp", "vpc-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.RemoveAll(dir)
+	path, schema := promotionFixture(t, dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	open := func(path string) (*sqldriver.Session, *sqldriver.Session) {
+		d, e := sqldriver.Open(path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer d.Close()
+		a, e := d.NewSession(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		b, e := d.NewSession(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return a, b
+	}
+	src, writer := open(path)
+	defer src.Close()
+	defer writer.Close()
+	ctl, remote := open(filepath.Join(dir, "control"))
+	defer ctl.Close()
+	defer remote.Close()
+	if e = snapshot.InitLedger(ctx, ctl); e != nil {
+		t.Fatal(e)
+	}
+	pub, e := (snapshot.Source{DB: src, Name: "test"}).OpenCursor(ctx, filepath.Join(dir, "source"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer pub.Close()
+	server := httptest.NewTLSServer(pub.Handler("key"))
+	defer server.Close()
+	ports, e := reserveDevPorts(1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, listen: ports[0], schemas: []string{schema}, shard: shard, handoff: snapshot.Handoff{Name: "live", Ledger: remote}}
+	stmt, e := writer.Prepare(ctx, "UPDATE dev_local SET kind = ? WHERE id = 'a'")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer stmt.Close()
+	type result struct {
+		count int
+		last  time.Time
+		err   error
+	}
+	writes := make(chan result, 1)
+	begin := make(chan struct{})
+	go func() {
+		r := result{}
+		select {
+		case <-begin:
+		case <-ctx.Done():
+			writes <- r
+			return
+		}
+		for {
+			_, err := stmt.Exec(ctx, []any{fmt.Sprintf("v%d", r.count+1)})
+			if err != nil {
+				r.err = err
+				writes <- r
+				return
+			}
+			r.count++
+			r.last = time.Now()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() {
+		e := (snapshot.Handoff{Name: "live", Ledger: ctl}).Cutover(ctx, pub, 5*time.Millisecond)
+		if e != nil {
+			cancel()
+		}
+		done <- e
+	}()
+	seeds, advances := 0, 0
+	p.hook = func(phase string) error {
+		switch phase {
+		case "seed":
+			seeds++
+			if seeds == 1 {
+				close(begin)
+			}
+		case "advanced":
+			advances++
+		}
+		return nil
+	}
+	var active string
+	e = superviseRoot(ctx, p.root, false, func() error { var err error; active, err = p.run(ctx); return err })
+	if e != nil {
+		cancel()
+	}
+	cutErr := <-done
+	r := <-writes
+	if e != nil || cutErr != nil || r.count < 2 || (!errors.Is(r.err, sqldriver.ErrDatabaseClosed) && !errors.Is(r.err, driver.ErrBadConn)) {
+		t.Fatalf("promotion=%v cut=%v writes=%d writer=%v", e, cutErr, r.count, r.err)
+	}
+	activeDelay := time.Since(r.last)
+	if seeds != 3 || advances < 3 {
+		t.Fatalf("seed calls=%d member updates=%d", seeds, advances)
+	}
+	j, e := dbimage.ReadJob(active)
+	if e != nil || j.CaughtUp != pub.Position().String() {
+		t.Fatal(j, e)
+	}
+	var cluster devClusterManifest
+	raw, e := os.ReadFile(filepath.Join(active, "cluster.vibejson"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = vibejson.Unmarshal(raw, &cluster); e != nil {
+		t.Fatal(e)
+	}
+	var children []*devChild
+	defer func() { stopDevChildren(children) }()
+	for _, node := range cluster.NodeManifests {
+		child, e := startDevChild(shard, []string{"serve-node", "-manifest", node.ServeManifest}, "vibedb-shard RF3 ready")
+		if e != nil {
+			t.Fatal(e)
+		}
+		children = append(children, child)
+	}
+	uri := "postgresql://local@" + p.listen + "/vibedb?sslmode=disable"
+	sql := func(q string) (string, error) {
+		out, err := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", uri, "-c", q).CombinedOutput()
+		return strings.Trim(strings.TrimSpace(string(out)), "\""), err
+	}
+	for i := 0; ; i++ {
+		out, e := sql(fmt.Sprintf("INSERT INTO dev_local (id,kind) VALUES ('target%d','new')", i))
+		if e == nil {
+			break
+		}
+		if i >= 100 || ctx.Err() != nil {
+			t.Fatalf("target write %v %s", e, out)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	downtime := time.Since(r.last)
+	out, e := sql(fmt.Sprintf("SELECT id FROM dev_local WHERE kind = 'v%d'", r.count))
+	if e != nil || out != "a" {
+		t.Fatalf("last acknowledged update %d missing: %v %s", r.count, e, out)
+	}
+	t.Logf("source_commits=%d member_updates=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v", r.count, advances, activeDelay, downtime)
+}

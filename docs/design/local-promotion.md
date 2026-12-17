@@ -16,7 +16,7 @@ are on your PATH. Keep the staging and backup directories private.
 | Save an offline backup | Run `snapshot --db` | Reopens locally after the command |
 | Mirror a backup across hosts | Run `snapshot --from` | Reads published versions over HTTPS |
 | Restore a backup or create independent clones | Run `snapshot --restore` for each new directory | The backup stays immutable |
-| Prepare RF3 while serving writes | Run `cluster promote --from` | Drains and fences at cutover |
+| Prepare RF3 while serving writes | Run `cluster promote --from` | Fences writes at the final journal cut |
 | Promote a closed database | Run `cluster promote --db` | Permanently fenced at cutover |
 
 ## Capture a live session
@@ -149,7 +149,7 @@ candidate directories and publisher under trusted administrative control.
    `h.Promote(ctx, root, mirror.Position(), dst)`. This restores a private
    copy, records readiness and waits for release. Give each host its own
    disk and a new destination. Never copy a staged owner marker.
-2. Drain other source sessions and stop the publisher loop. Call
+2. Stop the publisher loop. Call
    `h.Release(ctx, pub)` on the publisher with the same transfer name.
    The final check rejects a stale cut or missing readiness. If writes
    advanced, catch up and stage the new position before retrying.
@@ -181,13 +181,14 @@ example. Use a dedicated local session. Run this call instead of
 
 ```go
 handoff := snapshot.Handoff{Name: "orders-move-1", Ledger: control}
-return handoff.Cutover(ctx, pub, 100*time.Millisecond, drain)
+return handoff.Cutover(ctx, pub, 100*time.Millisecond)
 ```
 
-Supply `drain func(context.Context) error` to stop accepting new requests,
-finish transactions and close all source sessions except the publisher.
-Use nil if the publisher is the only session. The source catalog is
-permanently fenced on success. A stale position cannot authorize release.
+Leave application sessions open. The publisher captures writes made during
+seeding, waits for a verified candidate, then takes the final journal cut
+under the source writer locks. It syncs the last changes before permanently
+fencing the source. Keep HTTPS available until the candidate confirms that
+exact position. Existing sessions can no longer write and must reconnect.
 
 On each candidate, provide `VIBEDB_SNAPSHOT_TOKEN` and paths to the
 client certificate and private key in `VIBEDB_LEDGER_CERT` and
@@ -216,14 +217,25 @@ cluster with `vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:743
 Wait for quorum before redirecting clients. Activation does not start
 listeners or migrate existing connections.
 
-The publisher holds each advertised position steady while candidates
-prepare. If writes arrive during preparation, it advances the cursor
-and candidates replace their private seeds from the updated mirror.
-This can require another full round of RF3 preparation. With sustained
-writes, the drain callback runs after one catch-up attempt so the final
-round can finish. Budget for that round, election and client reconnection
-in the maintenance window. A source crash between fencing and ledger
-release still requires `Handoff.Resume` on the source disk.
+Each candidate builds its private voters once. It replays committed puts
+and deletes from the journal, including multi-table decisions. A durable
+pending position lets a replacement worker repeat an interrupted cut.
+Only changed keys enter the write batches. Verification still scans each
+changed table to compute the canonical bootstrap digest. Allow time for
+that scan, checkpointing, quorum election and reconnection after fencing.
+
+Keep the catalog and journal history stable throughout promotion. A schema
+change or a recycled journal can invalidate the seed. A gap stops this
+handoff. Before fencing, use a fresh transfer name and workspace to restart
+from a new snapshot.
+
+If the publisher exits after fencing, call
+`handoff.OpenFencedCursor(originalCatalogPath, repositoryRoot)` on its disk.
+Serve the returned cursor's handler at the original address. The cursor
+validates the journal end against the source fence and cannot accept writes.
+Call `handoff.Resume(ctx, originalCatalogPath, cursor.Position())` when a
+candidate is ready. Keep serving if it returns `snapshot.ErrNotReady` and
+retry after catch-up. Close the cursor after release.
 
 ## Save, sync and restore offline
 

@@ -583,6 +583,9 @@ func (s *Session) ready(ctx context.Context) error {
 	if err := s.live(); err != nil {
 		return err
 	}
+	if s.conn.db != nil && s.conn.db.closedAtomic.Load() {
+		return ErrDatabaseClosed
+	}
 	if s.state == SessionFailedTransaction {
 		return ErrTransactionFailed
 	}

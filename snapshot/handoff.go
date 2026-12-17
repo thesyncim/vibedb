@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/internal/dbimage"
-	"github.com/thesyncim/vibedb/internal/storeio"
+
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -235,35 +236,24 @@ func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
 	return nil
 }
 
-// Cutover runs on the publisher instead of Follow. It keeps capturing writes
-// until an independent candidate reports readiness. drain is called once to
-// stop admission and close other source sessions. Any writes that raced the
-// drain must reach a verified candidate before the source can retire.
-func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration, drain func(context.Context) error) error {
+// Cutover keeps the original connections open during catch-up. Once a
+// candidate has verified the seed and caught up, fence the remaining writes
+// and publish their exact final position. The handler must remain available
+// until the candidate acknowledges that position. No session drain is needed.
+func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) error {
 	if pub.local == nil || idle <= 0 {
 		return errors.New("expected local publisher and positive poll interval")
 	}
-	// Keep each advertised cut stable until a candidate proves it has
-	// finished seeding. If writes raced the seed, catch up while the
-	// source is still serving, before asking the application to drain.
-	retried := false
-	tick := time.NewTicker(idle)
-	defer tick.Stop()
-	if _, e := pub.advance(ctx, false, true); e != nil {
-		return e
-	}
-	for {
-		ticket, err := h.ticket(pub.Position())
-		if err != nil {
-			return err
-		}
+	wait := func(ticket string) error {
+		timer := time.NewTicker(idle)
+		defer timer.Stop()
 		for {
 			state, e := h.state(ctx, ticket)
 			if e != nil {
 				return e
 			}
 			if state == "ready" {
-				break
+				return nil
 			}
 			if state != "" {
 				return ErrSuperseded
@@ -271,35 +261,119 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration, d
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-tick.C:
+			case <-timer.C:
 			}
 		}
+	}
+	// Bound catch-up under sustained traffic. The second pass covers
+	// changes made while the three voters were provisioned.
+	for i := 0; i < 2; i++ {
 		changed, e := pub.advance(ctx, false, true)
 		if e != nil {
 			return e
 		}
-		// Under continuous load, give the candidate one catch-up pass
-		// before requesting a drain. Otherwise an uninterrupted stream
-		// could prevent a planned transfer from ever making progress.
-		if changed && (!retried || drain == nil) {
-			retried = true
-			continue
+		if i != 0 && !changed {
+			break
 		}
-		if drain != nil {
-			if err = drain(ctx); err != nil {
-				return err
-			}
-			drain = nil
-		}
-		if changed {
-			continue
-		}
-		e = h.Release(ctx, pub)
-		if !errors.Is(e, storeio.ErrJournalGap) {
+		ticket, e := h.ticket(pub.Position())
+		if e != nil {
 			return e
 		}
-		if _, e = pub.advance(ctx, false, true); e != nil {
+		if e = wait(ticket); e != nil {
 			return e
 		}
 	}
+	pub.step.Lock()
+	if pub.unlock == nil || pub.fault != nil {
+		pub.step.Unlock()
+		return os.ErrClosed
+	}
+	var ticket string
+	err := pub.tail.Seal(ctx, pub.local, func(delta []byte) (string, error) {
+		if len(delta) != 0 {
+			if e := pub.log.encode("", 0, delta); e != nil {
+				return "", e
+			}
+			if e := pub.log.append(); e != nil {
+				return "", e
+			}
+		}
+		var e error
+		ticket, e = h.ticket(pub.log.pos)
+		return ticket, e
+	})
+	if err == nil {
+		pub.fault = os.ErrClosed
+		pub.publish(false)
+	} else {
+		pub.fault = err
+	}
+	pub.step.Unlock()
+	if err != nil {
+		return err
+	}
+	if err = wait(ticket); err != nil {
+		return err
+	}
+	return h.release(ctx, ticket)
+}
+
+// OpenFencedCursor serves the last synced journal after a publisher exit.
+// It cannot capture new writes. The original source catalog must authenticate
+// the exact end of this repository, including any final cutover suffix.
+func (h Handoff) OpenFencedCursor(path, root string) (*Cursor, error) {
+	proof, err := driver.HandoffTicket(path)
+	if err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := dbimage.LockRoot(abs)
+	if err != nil {
+		return nil, err
+	}
+	c := &Cursor{root: abs, unlock: unlock, fault: os.ErrClosed}
+	defer func() {
+		if err != nil {
+			c.Close()
+		}
+	}()
+	raw, err := dbimage.ReadFile(filepath.Join(abs, "CURRENT"), 64)
+	if err != nil {
+		return nil, err
+	}
+	id := string(raw)
+	if !validSnapshotID(id) {
+		err = errWAL
+		return nil, err
+	}
+	c.log.pos, err = ParsePosition(id)
+	if err != nil {
+		return nil, err
+	}
+	f, err := openSnapshotObject(filepath.Join(abs, id+".wal"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	for {
+		err = c.log.read(f)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		c.log.advance()
+	}
+	ticket, err := h.ticket(c.log.pos)
+	if err != nil || ticket != proof {
+		err = errors.Join(err, errors.New("handoff fence mismatch"))
+		return nil, err
+	}
+	c.log.buf = nil
+	c.publish(false)
+	return c, nil
 }

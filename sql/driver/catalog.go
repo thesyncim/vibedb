@@ -1963,6 +1963,9 @@ func (d *database) persistCatalogLocked() (published bool, err error) {
 	return d.persistCatalogJobLocked(0)
 }
 func (d *database) persistCatalogJobLocked(id uint64) (published bool, err error) {
+	if d.closed {
+		return false, ErrDatabaseClosed
+	}
 	if err := d.retryNamespaceFencesLocked(); err != nil {
 		return false, err
 	}

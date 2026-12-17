@@ -71,11 +71,11 @@ func TestPromotionOnline(t *testing.T) {
 	}
 	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema}, shard: shard}
 	interrupted := errors.New("coordinator stopped")
-	wrote := false
+	wrote, partial := false, false
 	finished := make(chan error, 1)
 	go func() {
 		source := snapshot.Handoff{Name: h.Name, Ledger: sourceCtl}
-		e := source.Cutover(ctx, pub, 20*time.Millisecond, func(context.Context) error { return writer.Close() })
+		e := source.Cutover(ctx, pub, 20*time.Millisecond)
 		if e != nil {
 			cancel()
 		}
@@ -90,12 +90,22 @@ func TestPromotionOnline(t *testing.T) {
 				}
 				wrote = true
 			}
+		case "advanced":
+			if !partial {
+				partial = true
+				return interrupted
+			}
 		case "claimed":
 			return interrupted
 		}
 		return nil
 	}
 	err = superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
+	if !partial || !errors.Is(err, interrupted) {
+		cancel()
+		t.Fatalf("partial checkpoint: %v", err)
+	}
+	err = superviseRoot(ctx, p.root, true, func() error { _, e := p.run(ctx); return e })
 	if !errors.Is(err, interrupted) {
 		cancel()
 	}
@@ -103,6 +113,10 @@ func TestPromotionOnline(t *testing.T) {
 		t.Fatal(err, wrote, e)
 	}
 	server.Close()
+	if _, e := writer.Exec(ctx, "INSERT INTO dev_local (id,kind) VALUES ('old','c')"); e == nil {
+		t.Fatal("old session can write")
+	}
+	writer.Close()
 	if s, e := vibedb.Open(path); e == nil {
 		s.Close()
 		t.Fatal("unfenced source")
@@ -126,7 +140,7 @@ func TestPromotionOnline(t *testing.T) {
 		t.Fatal(err)
 	}
 	j, err := dbimage.ReadJob(active)
-	if err != nil || j.Phase != "active" || j.Completed != 3 || j.Images["dev_local"].Rows != 2 || j.Online != pub.Position().String() {
+	if err != nil || j.Phase != "active" || j.Completed != 3 || j.Images["dev_local"].Rows != 2 || j.CaughtUp != pub.Position().String() {
 		t.Fatal(j, err)
 	}
 	if _, err = exec.LookPath("psql"); err == nil {
@@ -254,7 +268,7 @@ func TestPromotionOnlineExit(t *testing.T) {
 		child <- e
 	}()
 	h := snapshot.Handoff{Name: "exit", Ledger: first}
-	err := h.Cutover(ctx, pub, 20*time.Millisecond, nil)
+	err := h.Cutover(ctx, pub, 20*time.Millisecond)
 	if e = <-child; e != nil || err != nil {
 		t.Fatal(e, err)
 	}

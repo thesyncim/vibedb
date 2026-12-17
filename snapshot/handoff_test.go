@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -187,6 +188,30 @@ func TestJournalInterruptedRelease(t *testing.T) {
 		t.Fatal(e)
 	}
 	p.Close()
+	wrong := h
+	wrong.Name += "-other"
+	if c, e := wrong.OpenFencedCursor(path, p.root); e == nil {
+		c.Close()
+		t.Fatal("wrong transfer accepted")
+	}
+	recovered, e := h.OpenFencedCursor(path, p.root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer recovered.Close()
+	if _, e := recovered.Next(ctx); !errors.Is(e, os.ErrClosed) {
+		t.Fatal(e)
+	}
+	srv := httptest.NewTLSServer(recovered.Handler("token"))
+	defer srv.Close()
+	late, e := (Source{URL: srv.URL, Token: "token", Client: srv.Client()}).OpenCursor(ctx, t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer late.Close()
+	if got := step(t, late); got != pos {
+		t.Fatal(got, pos)
+	}
 	if e = h.Resume(ctx, path, old); e == nil {
 		t.Fatal("released a different cut")
 	}

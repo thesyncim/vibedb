@@ -220,7 +220,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 	}
 	if online != nil && j.Phase == "preparing" {
 		if _, e := os.Lstat(j.Source); errors.Is(e, os.ErrNotExist) {
-			if e = online.restore(filepath.Dir(j.Source)); e != nil {
+			if e = online.restore(j); e != nil {
 				return e
 			}
 		} else if e != nil {
@@ -297,7 +297,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 	if j.Phase != "prepared" {
 		return errors.New("missing prepared promotion")
 	}
-	if !verified {
+	if !verified && j.Pending == "" {
 		if err := verifyPromotion(&j, nil); err != nil {
 			return err
 		}
@@ -308,7 +308,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		}
 	}
 	if online != nil {
-		if err = online.claim(j.ID); err != nil {
+		if err = online.claim(&j); err != nil {
 			return err
 		}
 		if hook != nil {

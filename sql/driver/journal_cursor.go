@@ -168,12 +168,24 @@ func (c *JournalCursor) Advance() {
 }
 
 // Fence retires the standalone writer only if the journal still matches the
-// staged position. The caller must drain other sessions before this last step.
+// staged position. Existing sessions retain their resource leases until Close.
 // Once publication starts even ambiguous I/O errors retire the connector.
 func (c *JournalCursor) Fence(ctx context.Context, s *Session, ticket string) error {
 	if len(ticket) != 64 || strings.Trim(ticket, "0123456789abcdef") != "" {
 		return errors.New("invalid handoff ticket")
 	}
+	return c.seal(ctx, s, ticket, nil)
+}
+
+// Seal captures the last journal suffix while holding the same writer
+// gates that retire the catalog. persist must do local durable I/O only.
+func (c *JournalCursor) Seal(ctx context.Context, s *Session, persist func([]byte) (string, error)) error {
+	if persist == nil {
+		return errors.New("missing cutover publication")
+	}
+	return c.seal(ctx, s, "", persist)
+}
+func (c *JournalCursor) seal(ctx context.Context, s *Session, ticket string, persist func([]byte) (string, error)) error {
 	if err := s.ready(ctx); err != nil {
 		return err
 	}
@@ -191,8 +203,8 @@ func (c *JournalCursor) Fence(ctx context.Context, s *Session, ticket string) er
 			_ = s.Close()
 		}
 	}()
-	if owner.refs != 1 || owner.db != c.db || owner.exclusive {
-		return errors.New("drain other sessions before handoff")
+	if owner.db != c.db || owner.exclusive {
+		return errors.New("source owner unavailable")
 	}
 	d := c.db
 	if err := lockContext(ctx, &d.mu); err != nil {
@@ -205,20 +217,39 @@ func (c *JournalCursor) Fence(ctx context.Context, s *Session, ticket string) er
 	if err := c.checkLocked(); err != nil {
 		return err
 	}
-	for _, m := range c.members {
-		if m.table.Generation() != m.generation {
-			return storeio.ErrJournalGap
-		}
-	}
 	raw, err := os.ReadFile(d.path)
 	if err != nil {
 		return err
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	owner.closed, retire = true, true
-	return atomicWriteFile(d.path, append([]byte(handoffPrefix+ticket+"\n"), raw...), syncDirectory)
+	return d.txnLog.WithJournalCut(ctx, c.order, func(marker *storeio.TxnMarker) error {
+		if persist != nil {
+			if err := c.captureGroup(marker); err != nil {
+				return err
+			}
+			ticket, err = persist(c.delta)
+			if err != nil {
+				return err
+			}
+			if len(ticket) != 64 || strings.Trim(ticket, "0123456789abcdef") != "" {
+				return errors.New("invalid handoff ticket")
+			}
+		} else {
+			for _, m := range c.members {
+				if m.table.Generation() != m.generation {
+					return storeio.ErrJournalGap
+				}
+			}
+		}
+		// Block queued prepared writers under their table locks before the
+		// durable fence. Never release the ledger after an ambiguous error.
+		owner.closed, retire = true, true
+		d.closed = true
+		d.closedAtomic.Store(true)
+		for _, m := range c.members {
+			m.table.RetireImageWriter()
+		}
+		return atomicWriteFile(d.path, append([]byte(handoffPrefix+ticket+"\n"), raw...), syncDirectory)
+	})
 }
 
 const handoffPrefix = "VIBEDB-HANDOFF-1 "
@@ -242,31 +273,30 @@ func HandoffTicket(path string) (string, error) {
 }
 
 func (c *JournalCursor) readGroup(ctx context.Context) (string, uint64, []byte, error) {
-	if c.delta == nil {
-		c.delta = make(storeio.ImageDelta, 0, 8192)
-	}
-	c.delta = c.delta[:0]
-	err := c.db.txnLog.WithJournalCut(ctx, c.order, func(marker *storeio.TxnMarker) error {
-		for i := range c.members {
-			m := &c.members[i]
-			m.after = m.table.ImagePosition()
-			m.tableGenerationAtCut = m.table.Generation()
-			if m.after == m.pos && m.tableGenerationAtCut == m.generation {
-				continue
-			}
-			if m.pos.Generation != m.generation || m.after.Generation != m.tableGenerationAtCut {
-				return storeio.ErrJournalGap
-			}
-			if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
-				return e
-			}
-		}
-		c.nextMarker = marker.ImagePosition()
-		return marker.AppendImage(&c.delta, c.marker)
-	})
+	err := c.db.txnLog.WithJournalCut(ctx, c.order, c.captureGroup)
 	if err != nil {
 		return "", 0, nil, err
 	}
 	c.pending = len(c.members)
 	return "", 0, c.delta, nil
+}
+
+func (c *JournalCursor) captureGroup(marker *storeio.TxnMarker) error {
+	c.delta = c.delta[:0]
+	for i := range c.members {
+		m := &c.members[i]
+		m.after = m.table.ImagePosition()
+		m.tableGenerationAtCut = m.table.Generation()
+		if m.after == m.pos && m.tableGenerationAtCut == m.generation {
+			continue
+		}
+		if m.pos.Generation != m.generation || m.after.Generation != m.tableGenerationAtCut {
+			return storeio.ErrJournalGap
+		}
+		if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
+			return e
+		}
+	}
+	c.nextMarker = marker.ImagePosition()
+	return marker.AppendImage(&c.delta, c.marker)
 }
