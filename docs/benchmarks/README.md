@@ -124,25 +124,41 @@ tmp=$(mktemp -d)
 export GOMAXPROCS=6
 GOEXPERIMENT=simd go build -o "$tmp/vdb" ./scripts/bench/dense
 cc -O3 scripts/bench/sqlite-point.c -lsqlite3 -o "$tmp/sqlite"
-for order in 0 1; do
+for order in 0 1 random; do
   export DENSE_SHUFFLE=$order
   for engine in vdb sqlite; do
     path="$tmp/$engine-$order"
+    /usr/bin/time -l "$tmp/$engine" "$path" idle
     /usr/bin/time -l "$tmp/$engine" "$path-base.db" base
     /usr/bin/time -l "$tmp/$engine" "$path-indexed.db" indexed
     /usr/bin/time -l "$tmp/$engine" "$path-indexed.db" read
+    /usr/bin/time -l "$tmp/$engine" "$path-indexed.db" queries
+    /usr/bin/time -l "$tmp/$engine" "$path-grouped.db" grouped
   done
 done
 ```
 
 Both programs load 16,384 rows in 64-row autocommit statements. Team keys
-are distinct four-digit hex strings in ID order or a fixed permutation.
-The permutation changes insertion order while preserving the set of keys.
+are distinct four-digit hex strings. Order `0` uses increasing keys,
+`1` uses a fixed modular permutation with repeating gaps, and `random`
+uses a deterministic Fisher–Yates shuffle with xorshift32 seeded at 42.
+The same key set appears in each run. Report all three separately.
+The optional `grouped` stage uses four 16-row statements per explicit
+transaction on an indexed table. Both load styles commit 256 times.
 SQLite uses WAL, synchronous FULL and requests fullfsync on macOS.
 Load timing excludes schema setup, prepare and close. A separate process
 reopens the indexed database, warms each query for one traversal and checks
 every score in a second timed traversal. Go allocation counts cover only
 the timed traversals. Peak RSS includes runtime, buffers and key generation.
+The `idle` stage exits before opening a database and provides a separate
+process baseline. Report absolute RSS for each stage.
+
+The `queries` stage checks the result count and sum of returned scores for
+a 128-row primary range, an inner self-join on that key over the same range,
+and SUM over all scores. Each prepared statement runs twice to warm up
+and 32 times for timing. The printed Go allocation totals cover all 32
+iterations. Compare these numbers only with the corresponding SQL shape.
+A primary-key self-join does not measure join fan-out or arbitrary joins.
 
 Sum logical lengths after close for the database and VibeDB table files
 including recovery journals. Record any remaining SQLite WAL and shared

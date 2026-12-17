@@ -22,6 +22,9 @@ func TestDenseLeafSingletons(t *testing.T) {
 		if err != nil || string(raw[:4]) != denseLeafMagic || len(raw) > 64*6 {
 			t.Fatalf("step %d: size %d err %v", step, len(raw), err)
 		}
+		if step == 101 && raw[5] != denseStepStride {
+			t.Fatal("step compression missing")
+		}
 		if raw[22] == 0 {
 			t.Fatal("expected implicit key sequence")
 		}
@@ -74,5 +77,51 @@ func TestDenseLeafSingletons(t *testing.T) {
 				t.Fatalf("accepted corruption at %d", off)
 			}
 		}
+	}
+}
+
+func TestDenseGappedKeys(t *testing.T) {
+	f := makeIndexTermLeafFixture(t, 128, 1)
+	var live [TermPostingTileChunks]uint64
+	live[0] = ^uint64(0)
+	for i := range f.terms {
+		pos := uint32((i * 97) % 1021)
+		mask := [TermPostingTileChunks]uint64{1 << (pos % 64)}
+		f.terms[i].Postings[0] = buildIndexTermLeafPosting(t, pos/64, &mask, &live)
+		f.live[pos/64] = &live
+	}
+	terms := f.terms[:0:0]
+	for i := range f.terms {
+		if i%3 != 2 {
+			terms = append(terms, f.terms[i])
+		}
+	}
+	id := indexTermLeafTestStoreID()
+	raw, err := AppendIndexTermLeaf(nil, id, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[23] == 0 || raw[5] != denseStepStride {
+		t.Fatalf("expected gapped ordinal and delta encoding, words %d stride %d", raw[23], raw[5])
+	}
+	v, err := OpenIndexTermLeaf(raw, id, f.lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, term := range f.terms {
+		match, ok := v.LookupRecord(term.Key)
+		if ok != (i%3 != 2) {
+			t.Fatal(i)
+		}
+		if !ok {
+			continue
+		}
+		pos := uint32((i * 97) % 1021)
+		assertIndexTermLeafMatch(t, term.Key.Canonical, match, map[uint32][TermPostingTileChunks]uint64{pos / 64: {1 << (pos % 64)}})
+	}
+	raw[int(v.postingAt)-8] ^= 1
+	binary.LittleEndian.PutUint32(raw[28:], indexTermLeafChecksum(raw))
+	if _, err := OpenIndexTermLeaf(raw, id, f.lookup); err == nil {
+		t.Fatal("accepted invalid bitmap")
 	}
 }

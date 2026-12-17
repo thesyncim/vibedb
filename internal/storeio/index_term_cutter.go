@@ -45,10 +45,10 @@ import "fmt"
 const (
 	// IndexTermLeafCutThreshold is the rule-1 probability numerator over a
 	// 2^16 window: a term starts a new run iff routeHash & 0xFFFF falls under
-	// it. 1365/65536 ≈ 1/48 targets a mean 48 terms per run; a run larger than
+	// it. 256/65536 = 1/256 targets a mean 256 terms per run; a run larger than
 	// the byte budget is subdivided by rule 3. Encoding-size provenance lives
 	// in docs/performance.md.
-	IndexTermLeafCutThreshold = 1365
+	IndexTermLeafCutThreshold = 256
 
 	// IndexTermLeafStripeTiles is the fixed absolute tile width of one giant
 	// term stripe. 2048 tiles of chunk-0 postings estimate to ≤ ~32 KiB, under
@@ -90,6 +90,16 @@ func IndexTermLeafPackCutBudget(maxPageSize uint32) int {
 // so run boundaries differ per store but are stable per (store, term).
 func IndexTermLeafRunCut(routeHash uint64) bool {
 	return routeHash&0xFFFF < IndexTermLeafCutThreshold
+}
+
+// CatalogRunCut checks the persisted boundary under the policy used when
+// the catalog was written. Older catalogs have additional boundaries.
+// Their leaves are valid subdivisions of the wider runs on the next fold.
+func CatalogRunCut(hash uint64, legacy bool) bool {
+	if legacy {
+		return hash&0xffff < 1365
+	}
+	return IndexTermLeafRunCut(hash)
 }
 
 // IndexTermLeafStripe is the rule-2 stripe ordinal owning a posting tile.

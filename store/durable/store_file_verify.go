@@ -513,8 +513,8 @@ func (w *verifyWalker) walkExactCatalogPage(
 					entry.Leaf.LogicalID, "piece leaf has %d terms", view.Len())
 			}
 		}
-		if storeio.IndexTermLeafRunCut(
-			storeio.IndexTermRouteHash(w.storeID, key),
+		if storeio.CatalogRunCut(
+			storeio.IndexTermRouteHash(w.storeID, key), entry.LegacyCuts,
 		) {
 			flags |= storeio.PrimaryExactCatalogRunCut
 		}

@@ -840,7 +840,7 @@ func (s *stmt) queryRowsCandidates(
 				hasColumnarDep = true
 			}
 			if collectJoinMeta {
-				km := joinTableKeyMeta{columnar: dt.isColumnar()}
+				km := joinTableKeyMeta{columnar: dt.isColumnar(), composite: len(dt.primaries) > 1}
 				if dt.meta != nil {
 					km.primaryKey = dt.meta.PrimaryKey
 				}
@@ -914,7 +914,7 @@ func (s *stmt) queryRowsCandidates(
 		catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
 		pointKeys := s.extractJoinPrimaryPointKeys(depKeyMeta, args)
 		source, materializeErr := s.conn.materializeDurableJoinSourceFiltered(
-			ctx, catalog, s.query.Table(), s.dependencies, pointKeys)
+			ctx, catalog, s.query.Table(), s.dependencies, pointKeys, s.joinedPrimaryRange(depKeyMeta, args))
 		closeErr := catalog.Close()
 		if err := errors.Join(materializeErr, closeErr); err != nil {
 			return nil, err

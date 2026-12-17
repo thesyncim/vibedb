@@ -298,11 +298,12 @@ func (v PrimaryExactRootView) Entry(index uint32) (PrimaryExactRootEntry, bool) 
 // the content-derived piece/run-cut flags, and a routing prefix of the first
 // term's canonical bytes (truncated to PrimaryExactCatalogPrefixBytes).
 type PrimaryExactCatalogEntry struct {
-	Leaf      PageRef
-	Member    uint16
-	FirstTile uint32
-	Flags     uint8
-	Prefix    []byte
+	LegacyCuts bool // decoded from the level-zero catalog header
+	Leaf       PageRef
+	Member     uint16
+	FirstTile  uint32
+	Flags      uint8
+	Prefix     []byte
 }
 
 // PrimaryExactCatalogEntryBytes is the encoded size of one level-0 entry.
@@ -361,6 +362,7 @@ func EncodePrimaryExactCatalogLeafPage(
 	}
 	binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
 	payload[4] = 0 // level 0
+	payload[6] = 1 // wide term runs
 	if shared {
 		payload[5] = 1
 	}
@@ -479,7 +481,7 @@ func openPrimaryExactCatalogPagePayload(
 		header.Kind != PagePrimaryExactCatalog ||
 		len(payload) < primaryExactCatalogHeaderBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != primaryExactVersion ||
-		payload[4] > 1 || payload[5] > 1 || payload[4] != 0 && payload[5] != 0 || !allZero(payload[6:8]) ||
+		payload[4] > 1 || payload[5] > 1 || payload[6] > 1 || payload[4] != 0 && (payload[5] != 0 || payload[6] != 0) || payload[7] != 0 ||
 		!allZero(payload[12:primaryExactCatalogHeaderBytes]) {
 		return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog envelope")
 	}
@@ -735,6 +737,7 @@ func (v PrimaryExactCatalogView) readCatalogEntry(at int, prev PageRef) (Primary
 	var entry PrimaryExactCatalogEntry
 	raw := v.payload
 	shared := raw[5] == 1
+	entry.LegacyCuts = raw[6] == 0
 	if !shared {
 		if len(raw)-at < PageRefSize || !pageRefReservedZero(raw[at:at+PageRefSize]) {
 			return entry, at, false

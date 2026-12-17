@@ -32,16 +32,16 @@ func AppendCommonPrimaryUnifiedLeafStarts(
 	for first := 0; first < len(records); {
 		dst = append(dst, first)
 		last := min(first+CommonPrimaryLeafWideSlots, len(records))
-		// The class-5 size estimate includes a hash directory that VCS1
-		// does not store. Try the actual wire format first, including its
-		// posting-slot map. A placement failure must still split the leaf.
+		// Full rebases assign lexical slots. Planning with cuckoo slots
+		// would charge a permutation column that the writer never emits.
 		window := records[first:last]
-		if PlaceCommonPrimaryLeafRecords(CommonPrimaryLeafWide, seed, window) == nil {
-			payload, err := BuildCompactPrimaryStripePayload(window, builder)
-			if err == nil && PageHeaderSize+len(payload)+PageTrailerSize <= CommonPrimaryLeafNarrowBytes {
-				first = last
-				continue
-			}
+		for i := range window {
+			window[i].Slot = uint8(i)
+		}
+		payload, err := BuildCompactPrimaryStripePayload(window, builder)
+		if err == nil && PageHeaderSize+len(payload)+PageTrailerSize <= CommonPrimaryLeafNarrowBytes {
+			first = last
+			continue
 		}
 		count, extent, err := planUnifiedLeaf(
 			builder, seed, records[first:last],

@@ -10,8 +10,8 @@ import (
 // Fixed-width, single-row keys need neither a per-term descriptor nor an
 // equality table. Keep the first key intact for catalog routing and store
 // only the varying middle of each subsequent key in lexical order.
-// Single-chunk postings use a base position and zero, one or two
-// delta bytes. An ordered run needs only its starting position.
+// Single-chunk postings use a base position with implicit, byte,
+// uint16 or block-coded offsets.
 const denseLeafMagic = "VJDS"
 
 func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int) ([]byte, bool) {
@@ -59,11 +59,17 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int)
 	width := len(first) - prefix - tail
 	at := indexTermLeafHeaderBytes + len(first) + (len(terms)-1)*width
 	var symbols [16]byte
-	alphabet, base := denseAlphabet(terms, prefix, width, &symbols)
+	alphabet, base, words := denseAlphabet(terms, prefix, width, &symbols)
 	if len(alphabet) > 0 {
-		at = indexTermLeafHeaderBytes + len(first) + len(alphabet)
+		at = indexTermLeafHeaderBytes + len(first) + len(alphabet) + 8*words
 	}
-	total := at + len(terms)*stride
+	postingBytes := len(terms) * stride
+	var steps [4]uint16
+	if stride == 2 && denseStepBytes(len(terms)) < postingBytes && denseSteps(terms, &steps) {
+		stride = denseStepStride
+		postingBytes = denseStepBytes(len(terms))
+	}
+	total := at + postingBytes
 	// A sparse outlier can widen the middle beyond the front-coded budget.
 	if at > indexTermLeafHeaderBytes+keyBytes+len(terms)*indexTermLeafDescriptorBytes || total > IndexTermLeafMaxBytes {
 		return dst, false
@@ -81,9 +87,22 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int)
 	binary.LittleEndian.PutUint16(out[12:], uint16(width))
 	binary.LittleEndian.PutUint64(out[14:], low)
 	out[22] = byte(len(alphabet))
+	out[23] = byte(words)
 	binary.LittleEndian.PutUint32(out[24:], base)
 	pos := indexTermLeafHeaderBytes + copy(out[indexTermLeafHeaderBytes:], first)
-	copy(out[pos:], alphabet)
+	pos += copy(out[pos:], alphabet)
+	if words > 0 {
+		bitmap := out[pos:at]
+		clear(bitmap)
+		for i := range terms {
+			ordinal, _ := denseOrdinal(alphabet, terms[i].key[prefix:prefix+width])
+			offset := ordinal - base
+			bitmap[offset/8] |= 1 << (offset % 8)
+		}
+	}
+	if stride == denseStepStride {
+		putDenseSteps(out[at:], terms, low, steps)
+	}
 	for i := range terms {
 		t := &terms[i]
 		if i != 0 && len(alphabet) == 0 {
@@ -108,17 +127,22 @@ func openDenseLeaf(raw []byte, storeID [16]byte, live IndexTermLeafLiveLookup) (
 	width := int(binary.LittleEndian.Uint16(raw[12:]))
 	stride := int(raw[5])
 	radix := int(raw[22])
+	words := int(raw[23])
 	keys := uint64(indexTermLeafHeaderBytes+size) + uint64(n-1)*uint64(width)
 	if radix != 0 {
-		keys = uint64(indexTermLeafHeaderBytes + size + radix)
+		keys = uint64(indexTermLeafHeaderBytes + size + radix + 8*words)
 	}
-	if n < 4 || size > IndexTermMaxKeyBytes || prefix+width > size || width < 1 || stride > 2 || binary.LittleEndian.Uint64(raw[14:])>>38 != 0 || live == nil ||
+	postingBytes := n * stride
+	if stride == denseStepStride {
+		postingBytes = denseStepBytes(n)
+	}
+	if n < 4 || size > IndexTermMaxKeyBytes || prefix+width > size || width < 1 || stride > denseStepStride || binary.LittleEndian.Uint64(raw[14:])>>38 != 0 || live == nil ||
 		raw[4] != indexTermLeafVersion || binary.LittleEndian.Uint32(raw[28:]) != indexTermLeafChecksum(raw) ||
-		keys+uint64(n*stride) != uint64(len(raw)) {
+		keys+uint64(postingBytes) != uint64(len(raw)) {
 		return IndexTermLeafView{}, indexTermLeafCorrupt("dense layout")
 	}
 	base := binary.LittleEndian.Uint32(raw[24:])
-	if raw[23] != 0 || radix == 0 && base != 0 {
+	if words > denseMaxWords || radix == 0 && (base != 0 || words != 0) {
 		return IndexTermLeafView{}, indexTermLeafCorrupt("dense reserved")
 	}
 	if radix != 0 {
@@ -137,11 +161,24 @@ func openDenseLeaf(raw []byte, storeID [16]byte, live IndexTermLeafLiveLookup) (
 		for range width {
 			limit *= uint64(radix)
 		}
-		if !ok || first != base || uint64(base)+uint64(n) > limit {
+		span := n
+		if words > 0 {
+			bitmap := raw[start+radix : int(keys)]
+			count := 0
+			for i := 0; i < len(bitmap); i += 8 {
+				count += bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i:]))
+			}
+			last := binary.LittleEndian.Uint64(bitmap[len(bitmap)-8:])
+			if last == 0 || bitmap[0]&1 == 0 || count != n {
+				return IndexTermLeafView{}, indexTermLeafCorrupt("dense bitmap")
+			}
+			span = (words-1)*64 + bits.Len64(last)
+		}
+		if !ok || first != base || uint64(base)+uint64(span) > limit {
 			return IndexTermLeafView{}, indexTermLeafCorrupt("dense ordinal")
 		}
 	}
-	at := len(raw) - n*stride
+	at := len(raw) - postingBytes
 	v := IndexTermLeafView{encoded: raw, storeID: storeID, live: live, termCount: uint16(n), postingCount: uint16(n), keyAt: indexTermLeafHeaderBytes, postingAt: uint16(at), dictionaryAt: uint16(len(raw)), dictionaryDataAt: uint16(len(raw)), globalStride: byte(stride)}
 	var buf [IndexTermMaxKeyBytes]byte
 	for i := 0; i < n; i++ {
@@ -174,7 +211,23 @@ func (v *IndexTermLeafView) denseLookup(key []byte) (int, bool) {
 		start := indexTermLeafHeaderBytes + len(first)
 		x, ok := denseOrdinal(v.encoded[start:start+radix], mid)
 		rank := x - binary.LittleEndian.Uint32(v.encoded[24:])
-		if !ok || rank >= uint32(v.termCount) {
+		if !ok {
+			return 0, false
+		}
+		if v.encoded[23] != 0 {
+			bitmap := v.encoded[start+radix : v.postingAt]
+			if rank >= uint32(len(bitmap)*8) || bitmap[rank/8]&(1<<(rank%8)) == 0 {
+				return 0, false
+			}
+			count := 0
+			for rank >= 64 {
+				count += bits.OnesCount64(binary.LittleEndian.Uint64(bitmap))
+				bitmap = bitmap[8:]
+				rank -= 64
+			}
+			return count + bits.OnesCount64(binary.LittleEndian.Uint64(bitmap)&((uint64(1)<<rank)-1)), true
+		}
+		if rank >= uint32(v.termCount) {
 			return 0, false
 		}
 		return int(rank), true
@@ -202,6 +255,8 @@ func densePosition(t *indexTermLeafDerivedTerm) uint64 {
 func (v *IndexTermLeafView) densePosition(i int) uint64 {
 	base := binary.LittleEndian.Uint64(v.encoded[14:])
 	switch v.globalStride {
+	case denseStepStride:
+		return base + uint64(readDenseStep(v.encoded[v.postingAt:], i))
 	case 1:
 		return base + uint64(v.encoded[int(v.postingAt)+i])
 	case 2:
@@ -219,12 +274,14 @@ func (v *IndexTermLeafView) denseLive(i int) bool {
 	return live != nil && live[0]&(uint64(1)<<(pos&63)) != 0
 }
 
+const denseMaxWords = 32
+
 // Dense lexical runs can use an implicit sequence over a sorted alphabet.
-// Verify every ordinal before eliding bytes. Arbitrary or gapped keys keep
-// the explicit sorted middle column. At most 16^8 ordinals fit in uint32.
-func denseAlphabet(terms []indexTermLeafDerivedTerm, prefix, width int, storage *[16]byte) ([]byte, uint32) {
+// Fixed-width sorted keys map monotonically into this radix. A short
+// bitmap captures gaps. At most 16^8 ordinals fit in uint32.
+func denseAlphabet(terms []indexTermLeafDerivedTerm, prefix, width int, storage *[16]byte) ([]byte, uint32, int) {
 	if width > 8 || (len(terms)-1)*width <= 16 {
-		return nil, 0
+		return nil, 0, 0
 	}
 	var used [4]uint64
 	for i := range terms {
@@ -236,20 +293,40 @@ func denseAlphabet(terms []indexTermLeafDerivedTerm, prefix, width int, storage 
 	for i, w := range used {
 		for w != 0 {
 			if len(digits) == cap(digits) {
-				return nil, 0
+				return nil, 0, 0
 			}
 			digits = append(digits, byte(i*64+bits.TrailingZeros64(w)))
 			w &= w - 1
 		}
 	}
 	base, _ := denseOrdinal(digits, terms[0].key[prefix:prefix+width])
-	for i := 1; i < len(terms); i++ {
-		x, _ := denseOrdinal(digits, terms[i].key[prefix:prefix+width])
-		if uint64(x) != uint64(base)+uint64(i) {
-			return nil, 0
-		}
+	last, _ := denseOrdinal(digits, terms[len(terms)-1].key[prefix:prefix+width])
+	if uint64(last)-uint64(base) == uint64(len(terms)-1) {
+		return digits, base, 0
 	}
-	return digits, base
+	words := int((last-base)/64) + 1
+	if words > denseMaxWords || len(digits)+8*words >= (len(terms)-1)*width {
+		return nil, 0, 0
+	}
+	return digits, base, words
+}
+
+func denseSelect(bitmap []byte, index int) uint32 {
+	offset := uint32(0)
+	for len(bitmap) > 0 {
+		word := binary.LittleEndian.Uint64(bitmap)
+		count := bits.OnesCount64(word)
+		if index < count {
+			for range index {
+				word &= word - 1
+			}
+			return offset + uint32(bits.TrailingZeros64(word))
+		}
+		index -= count
+		offset += 64
+		bitmap = bitmap[8:]
+	}
+	return offset
 }
 
 func denseOrdinal(digits, key []byte) (uint32, bool) {
@@ -262,4 +339,61 @@ func denseOrdinal(digits, key []byte) (uint32, bool) {
 		x = x*uint32(len(digits)) + uint32(d)
 	}
 	return x, true
+}
+
+// Dense postings with recurring gaps can store four uint16 deltas and
+// restart every eight rows. Arithmetic wraps within the 16-bit offset
+// column so descending gaps and forward gaps use the same representation.
+// Each block has a uint16 base and seven two-bit delta selectors.
+const denseStepStride = 3
+
+func denseStepBytes(n int) int { return 8 + 4*((n+7)/8) }
+
+func denseSteps(terms []indexTermLeafDerivedTerm, steps *[4]uint16) bool {
+	count := 0
+	prev := uint64(0)
+	for i := range terms {
+		x := densePosition(&terms[i])
+		if i%8 != 0 {
+			step := uint16(x - prev)
+			if !slices.Contains(steps[:count], step) {
+				if count == len(steps) {
+					return false
+				}
+				steps[count] = step
+				count++
+			}
+		}
+		prev = x
+	}
+	return true
+}
+
+func putDenseSteps(dst []byte, terms []indexTermLeafDerivedTerm, base uint64, steps [4]uint16) {
+	for i, d := range steps {
+		binary.LittleEndian.PutUint16(dst[2*i:], d)
+	}
+	for at := 0; at < len(terms); at += 8 {
+		x := densePosition(&terms[at])
+		block := dst[8+at/2:]
+		binary.LittleEndian.PutUint16(block, uint16(x-base))
+		var selectors uint16
+		for j := 1; j < 8 && at+j < len(terms); j++ {
+			y := densePosition(&terms[at+j])
+			selectors |= uint16(slices.Index(steps[:], uint16(y-x))) << (2 * (j - 1))
+			x = y
+		}
+		binary.LittleEndian.PutUint16(block[2:], selectors)
+	}
+}
+
+func readDenseStep(src []byte, i int) uint16 {
+	block := src[8+4*(i/8):]
+	x := binary.LittleEndian.Uint16(block)
+	selectors := binary.LittleEndian.Uint16(block[2:])
+	for range i % 8 {
+		x += binary.LittleEndian.Uint16(src[2*(selectors&3):])
+		selectors >>= 2
+	}
+	return x
 }

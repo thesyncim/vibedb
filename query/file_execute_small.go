@@ -247,7 +247,7 @@ func (s *fileSmallScan) appendRow(_, value []byte) error {
 	s.stats.RowsScanned++
 	s.stats.PeakBatchRows = max(s.stats.PeakBatchRows, len(s.batch.ends))
 	s.stats.PeakBatchBytes = max(s.stats.PeakBatchBytes, s.batch.bytes)
-	if s.ordered && (len(s.batch.ends) >= min(s.opts.batchRows, s.p.limit-s.e.Result.RowCount) || s.batch.bytes >= s.opts.batchBytes) {
+	if s.ordered && (len(s.batch.ends) >= min(s.opts.batchRows, s.p.fileStreamLimit()-s.e.Result.RowCount) || s.batch.bytes >= s.opts.batchBytes) {
 		return s.flush()
 	}
 	return nil
@@ -684,4 +684,11 @@ func (p *plan) makeFileRowsPartial(
 	clearTail(prev, len(rows))
 	slot.rows, part.rows = rows, rows
 	return part
+}
+
+func (p *plan) fileStreamLimit() int {
+	if p.hasLimit {
+		return p.limit
+	}
+	return int(^uint(0) >> 1)
 }

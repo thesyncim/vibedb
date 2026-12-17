@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <sqlite3.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -97,6 +98,7 @@ static void run(int file, int indexed) {
 
 // Match scripts/bench/dense. Each stage runs in a fresh process.
 static void dense(const char *path, const char *stage) {
+    if (!strcmp(stage, "idle")) return;
     enum { count = 16384 };
     static char labels[count + 1][5];
     const char *order = getenv("DENSE_SHUFFLE");
@@ -105,10 +107,48 @@ static void dense(const char *path, const char *stage) {
         int x = shuffle ? 1 + ((i - 1) * 10007) % count : i;
         snprintf(labels[i], 5, "%04x", x);
     }
+    if (order && !strcmp(order, "random")) {
+        uint32_t x = 42;
+        for (int i = count; i > 1; i--) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            int j = 1 + x % i;
+            char tmp[5];
+            memcpy(tmp, labels[i], sizeof(tmp));
+            memcpy(labels[i], labels[j], sizeof(tmp));
+            memcpy(labels[j], tmp, sizeof(tmp));
+        }
+    }
     sqlite3 *db;
     sqlite3_stmt *p;
     check(sqlite3_open(path, &db));
-    if (!strcmp(stage, "read")) {
+    if (!strcmp(stage, "queries")) {
+        const char *names[] = {"range", "join", "sum"};
+        const char *queries[] = {
+            "SELECT score FROM scores WHERE id >= 4001 AND id < 4129",
+            "SELECT b.score FROM scores AS a JOIN scores AS b ON a.id=b.id WHERE a.id >= 4001 AND a.id < 4129",
+            "SELECT SUM(score) FROM scores"};
+        for (int q = 0; q < 3; q++) {
+            check(sqlite3_prepare_v2(db, queries[q], -1, &p, NULL));
+            int want = 0;
+            for (int i = q == 2 ? 1 : 4001; i <= (q == 2 ? count : 4128); i++) want += i % 997;
+            double start = 0;
+            for (int i = -2; i < 32; i++) {
+                if (!i) start = now_ns();
+                int rc, rows = 0;
+                sqlite3_int64 total = 0;
+                while ((rc = sqlite3_step(p)) == SQLITE_ROW) {
+                    total += sqlite3_column_int64(p, 0);
+                    rows++;
+                }
+                if (rc != SQLITE_DONE || rows != (q == 2 ? 1 : 128) || total != want) abort();
+                check(sqlite3_reset(p));
+            }
+            printf("%s %.2f ns/query\n", names[q], (now_ns() - start) / 32);
+            check(sqlite3_finalize(p));
+        }
+    } else if (!strcmp(stage, "read")) {
         const char *queries[] = {"SELECT score FROM scores WHERE id=?",
                                  "SELECT score FROM scores WHERE team=?"};
         for (int key = 0; key < 2; key++) {
@@ -130,21 +170,25 @@ static void dense(const char *path, const char *stage) {
         check(sqlite3_exec(db, "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA fullfsync=ON;PRAGMA checkpoint_fullfsync=ON;"
                               "CREATE TABLE scores(id INTEGER PRIMARY KEY,score INTEGER NOT NULL,"
                               "team TEXT NOT NULL)", NULL, NULL, NULL));
-        if (!strcmp(stage, "indexed"))
+        int grouped = !strcmp(stage, "grouped");
+        if (grouped || !strcmp(stage, "indexed"))
             check(sqlite3_exec(db, "CREATE INDEX scores_by_team ON scores(team)", NULL, NULL, NULL));
         else if (strcmp(stage, "base")) abort();
+        int rows = grouped ? 16 : batch;
         char insert[64 + batch * 8] = "INSERT INTO scores(id,score,team) VALUES (?,?,?)";
-        for (int i = 1; i < batch; i++) strcat(insert, ",(?,?,?)");
+        for (int i = 1; i < rows; i++) strcat(insert, ",(?,?,?)");
         check(sqlite3_prepare_v2(db, insert, -1, &p, NULL));
         double start = now_ns();
-        for (int i = 1; i <= count; i += batch) {
-            for (int k = 0; k < batch; k++) {
+        for (int i = 1; i <= count; i += rows) {
+            if (grouped && (i - 1) % batch == 0) check(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL));
+            for (int k = 0; k < rows; k++) {
                 int id = i + k;
                 check(sqlite3_bind_int64(p, k * 3 + 1, id));
                 check(sqlite3_bind_int64(p, k * 3 + 2, id % 997));
                 check(sqlite3_bind_text(p, k * 3 + 3, labels[id], 4, SQLITE_STATIC));
             }
-            if (sqlite3_step(p) != SQLITE_DONE || sqlite3_changes(db) != batch) abort();
+            if (sqlite3_step(p) != SQLITE_DONE || sqlite3_changes(db) != rows) abort();
+            if (grouped && (i + rows - 1) % batch == 0) check(sqlite3_exec(db, "COMMIT", NULL, NULL, NULL));
             check(sqlite3_reset(p));
         }
         printf("load %.4f s\n", (now_ns() - start) / 1e9);

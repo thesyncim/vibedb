@@ -2014,7 +2014,27 @@ func (c *Table) foldRebuildRange(
 		return out, nil
 	}
 	defer clear(terms) // Release borrowed keys and live posting slices after encoding.
-	return c.foldEmitCutLeaves(fresh, terms, budget, out, false)
+	// A byte-capped run may span many leaves. Retain the durable
+	// identity of unchanged subdivisions, including after a cut shifts.
+	// Keep the new view because it is bound to the new live-slot table.
+	first := len(out)
+	out, err := c.foldEmitCutLeaves(fresh, terms, budget, out, false)
+	if err != nil {
+		return nil, err
+	}
+	old := runStart
+	for i := first; i < len(out) && old < runEnd; i++ {
+		next := &out[i]
+		for old < runEnd && (bytes.Compare(leaves[old].firstKey, next.firstKey) < 0 ||
+			bytes.Equal(leaves[old].firstKey, next.firstKey) && leaves[old].firstTile < next.firstTile) {
+			old++
+		}
+		if old < runEnd && leaves[old].piece == next.piece && bytes.Equal(leaves[old].encoded, next.encoded) {
+			next.ref, next.member = leaves[old].ref, leaves[old].member
+			old++
+		}
+	}
+	return out, nil
 }
 
 // foldEmitCutLeaves runs the shared cutter over a merged term sequence and

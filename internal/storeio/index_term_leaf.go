@@ -2776,8 +2776,12 @@ func (v IndexTermLeafView) reconstructKey(index int, dst []byte) ([]byte, bool) 
 		copy(dst, first)
 		prefix := int(binary.LittleEndian.Uint16(v.encoded[10:]))
 		if radix := int(v.encoded[22]); radix != 0 {
-			x := binary.LittleEndian.Uint32(v.encoded[24:]) + uint32(index)
 			start := indexTermLeafHeaderBytes + len(first)
+			ordinal := uint32(index)
+			if v.encoded[23] != 0 {
+				ordinal = denseSelect(v.encoded[start+radix:v.postingAt], index)
+			}
+			x := binary.LittleEndian.Uint32(v.encoded[24:]) + ordinal
 			for i := prefix + int(binary.LittleEndian.Uint16(v.encoded[12:])) - 1; i >= prefix; i-- {
 				dst[i] = v.encoded[start+int(x%uint32(radix))]
 				x /= uint32(radix)
