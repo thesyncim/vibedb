@@ -74,6 +74,7 @@ func checkTriggerShape(s *stmt) error {
 // Cache the compiled insert on the owning prepared statement. Do not retain
 // row values or cancellation contexts between calls.
 type localTriggerPlan struct {
+	children   map[*ast.Statement]*transitionChild
 	aggregates *TransitionAggregates
 	steps      map[string]*stmt
 	ctx        context.Context
@@ -83,7 +84,14 @@ type localTriggerPlan struct {
 	exception  *triggerExceptionMarks
 }
 
-func (p *localTriggerPlan) emit(_ *ast.Statement, text string, args []any) error {
+func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) error {
+	if scoped := p.children[insert]; scoped != nil {
+		if err := scoped.start(p.ctx); err != nil {
+			return err
+		}
+		_, err := scoped.step.exec(p.ctx, args)
+		return err
+	}
 	c := p.owner.conn
 	child := p.steps[text]
 	if child == nil {
@@ -139,7 +147,7 @@ func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old [
 
 func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, event ast.TriggerEvent, after bool) error {
 	if !after {
-		if err := validateTransitionTargets(meta, event, s.conn.transitionTarget); err != nil {
+		if err := s.localTriggers().prepareTransitions(ctx, meta, event); err != nil {
 			return err
 		}
 	}

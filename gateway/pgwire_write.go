@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -40,6 +41,7 @@ type postgresWriteStatement struct {
 	documents                 map[int]int
 	compiled                  *query.DMLStatement
 	returning                 *query.Statement
+	activeReturning           *returningWorkspace
 	directReturningLoses      bool
 	distributedTxCompatible   bool
 	requireDistributedTx      bool
@@ -628,44 +630,122 @@ func (p *postgresWriteStatement) Close() error {
 		p.compiled.Release()
 		p.compiled = nil
 	}
-	if p.returning != nil {
+	if p.activeReturning != nil {
+		p.detachReturning()
+	} else if p.returning != nil {
 		p.returning.Release()
 		p.returning = nil
 	}
 	delete(p.session.statements, p)
 	return nil
 }
+
+// Computed cells may borrow the projection's expression buffers. Transfer
+// the plan to its open cursor on Close or when a second portal needs it.
+func (p *postgresWriteStatement) detachReturning() {
+	w := p.activeReturning
+	w.owner = nil
+	w.detached = p.returning
+	p.activeReturning = nil
+	p.returning = nil
+}
+
 func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
 	if p.returning == nil {
 		return fmt.Errorf("gateway: mutation returns no rows")
 	}
-	result, err := p.execWrite(ctx, args)
-	if err != nil {
-		return err
-	}
-	var db store.Database
-	col, err := db.CreateTable(p.table, store.Options{})
-	if err != nil {
-		return err
-	}
-	for i, doc := range result.ReturningDocs {
-		if _, err := col.Put(formatReturningDocID(i), doc); err != nil {
+	if p.activeReturning != nil {
+		tree, err := sqlast.ParseStatement(p.text)
+		if err != nil {
 			return err
 		}
+		next, err := query.PrepareParsedStatement(p.text, statementReturningSelect(tree))
+		if err != nil {
+			return err
+		}
+		p.detachReturning()
+		p.returning = next
+	}
+	_, docs, err := p.execWrite(ctx, args)
+	if err != nil {
+		return err
+	}
+	// RETURNING only reads the written images, in mutation order. A segment
+	// avoids creating a database, primary index and synthetic keys per write.
+	w, _ := returningWorkspaces.Get().(*returningWorkspace)
+	if w == nil {
+		w = new(returningWorkspace)
+		w.closeRows = w.release
+	}
+	var src query.Source
+	if len(docs) == 1 {
+		w.size = len(docs[0])
+		w.raw.Bind(docs[0])
+		src = query.FromValidatedRaw(&w.raw)
+	} else {
+		for _, doc := range docs {
+			w.size += len(doc)
+			if _, err := w.docs.Append(doc); err != nil {
+				w.discard()
+				return err
+			}
+		}
+		src = query.FromSegment(&w.docs)
 	}
 	s := p.session
-	exec := &query.Exec{Options: query.ExecOptions{
+	w.exec.Options = query.ExecOptions{
 		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(),
-	}}
-	cursor, err := p.returning.RunInto(exec, query.FromDatabase(db.Snapshot(), p.table), nil)
+	}
+	cursor, err := p.returning.RunInto(&w.exec, src, nil)
 	if err != nil {
-		exec.Release()
+		w.discard()
 		return err
 	}
-	if err := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); err != nil {
-		exec.Release()
+	if err := rows.SetMaterialized(cursor, w.closeRows); err != nil {
+		w.discard()
 		return err
 	}
+	w.owner = p
+	p.activeReturning = w
+	return nil
+}
+
+// The cursor exclusively owns the workspace until Close, even if the
+// statement is closed or executed again before the rows are consumed.
+var returningWorkspaces sync.Pool
+
+type returningWorkspace struct {
+	raw       query.ValidatedRawSource
+	owner     *postgresWriteStatement
+	detached  *query.Statement
+	docs      store.Segment
+	exec      query.Exec
+	size      int
+	closeRows func() error
+}
+
+func (w *returningWorkspace) discard() {
+	w.exec.Release()
+	w.exec.Options = query.ExecOptions{}
+}
+
+func (w *returningWorkspace) release() error {
+	if w.owner != nil {
+		w.owner.activeReturning = nil
+		w.owner = nil
+	} else {
+		w.detached.Release()
+		w.detached = nil
+	}
+	if w.docs.Len() > 64 || w.size > 16<<10 || w.exec.Result.RetainedBytes() > 64<<10 {
+		w.discard()
+		return nil
+	}
+	w.raw.Bind(nil)
+	w.docs.Reset()
+	w.size = 0
+	w.exec.ResetReadForReuse(64 << 10)
+	returningWorkspaces.Put(w)
 	return nil
 }
 
@@ -677,23 +757,27 @@ func (p *postgresWriteStatement) newTriggerBinding() bool {
 }
 
 func (p *postgresWriteStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
-	result, err := p.execWrite(ctx, args)
-	if err != nil {
-		return driver.Result{}, err
-	}
-	return driver.Result{RowsAffected: result.RowsAffected}, nil
+	result, _, err := p.execWrite(ctx, args)
+	return result, err
 }
 
-func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Result, error) {
+func writeCompletion(result *Result, err error) (driver.Result, [][]byte, error) {
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	return driver.Result{RowsAffected: result.RowsAffected}, result.ReturningDocs, nil
+}
+
+func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (driver.Result, [][]byte, error) {
 	s := p.session
 	if p.closed || s.state == driver.SessionClosed {
-		return nil, driver.ErrSessionClosed
+		return driver.Result{}, nil, driver.ErrSessionClosed
 	}
 	if s.state == driver.SessionFailedTransaction {
-		return nil, driver.ErrTransactionFailed
+		return driver.Result{}, nil, driver.ErrTransactionFailed
 	}
 	if s.distTx != nil && s.distTx.Expired() {
-		return nil, distributedtxn.ErrTransactionExpired
+		return driver.Result{}, nil, distributedtxn.ErrTransactionExpired
 	}
 	// Writes targeting a table created, altered, truncated, or dropped inside
 	// the current DDL transaction execute against the session's shadow state.
@@ -701,9 +785,9 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		(p.txDDLTarget || s.txDDL.createdTables[p.table] || s.txDDL.alteredTables[p.table] ||
 			s.txDDL.truncatedTables[p.table] || s.txDDL.droppedTables[p.table]) {
 		if s.backend.Executor.catalog.Current().declaredTableConstraints(p.table).HasRowActions() {
-			return nil, errTriggerNeedsInteractive
+			return driver.Result{}, nil, errTriggerNeedsInteractive
 		}
-		return s.execTxDDLWrite(ctx, p, args)
+		return writeCompletion(s.execTxDDLWrite(ctx, p, args))
 	}
 	// Inside an explicit transaction every write is staged in the interactive
 	// transaction or refused there. Nothing falls back to the autocommit path:
@@ -735,10 +819,10 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
-			return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
+			return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 		}
 		if len(args) != p.params {
-			return nil, ErrPlanParameters
+			return driver.Result{}, nil, ErrPlanParameters
 		}
 		var txParamBuf []byte
 		params := make([]shardservice.Param, len(args))
@@ -746,7 +830,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 			var err error
 			params[i], err = postgresWriteParamInto(value, p.ParamKind(i) == driver.ParamDocument, &txParamBuf)
 			if err != nil {
-				return nil, err
+				return driver.Result{}, nil, err
 			}
 			// Own borrowed string/document slices so buffered writes stay valid
 			// across subsequent statements (such as batched COPY FROM STDIN).
@@ -759,12 +843,12 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		s.txWrites = append(s.txWrites, Query{
 			SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 		})
-		return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}, nil
+		return driver.Result{RowsAffected: 1}, nil, nil
 	}
 	if s.state != driver.SessionIdle {
-		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
+		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
-	return p.execAutoCommitWrite(ctx, args)
+	return writeCompletion(p.execAutoCommitWrite(ctx, args))
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct
@@ -943,55 +1027,43 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	return result, nil
 }
 
-func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (out *Result, err error) {
+func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (out driver.Result, docs [][]byte, err error) {
 	s := p.session
 	if len(args) != p.params {
-		return nil, ErrPlanParameters
+		return driver.Result{}, nil, ErrPlanParameters
 	}
 	if s.flag.Canceled() {
-		return nil, query.ErrCanceled
+		return driver.Result{}, nil, query.ErrCanceled
 	}
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
-		return nil, err
+		return driver.Result{}, nil, err
 	}
 	defer func() {
 		err = s.statementError(err)
 		s.endStatement()
 	}()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		res, returningDocs, err := s.execTriggerAwareWrite(ctx, s.distTx, p.text, args)
-		if err != nil {
-			return nil, err
-		}
-		return &Result{
-			Kind:          shardservice.ResponseCompletion,
-			RowsAffected:  res.RowsAffected,
-			ReturningDocs: returningDocs,
-		}, nil
+		return s.execTriggerAwareWrite(ctx, s.distTx, p.text, args)
 	}
 	if s.state != driver.SessionIdle {
-		return nil, driver.ErrNoTransaction
+		return driver.Result{}, nil, driver.ErrNoTransaction
 	}
 	dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
 	if err != nil {
-		return nil, err
+		return driver.Result{}, nil, err
 	}
 	res, returningDocs, err := s.execTriggerAwareWrite(ctx, dtx, p.text, args)
 	if err != nil {
 		_ = dtx.Rollback(ctx)
-		return nil, err
+		return driver.Result{}, nil, err
 	}
 	if _, err := dtx.Commit(ctx); err != nil {
 		// A cancellation before commit admission can leave the transaction active.
 		_ = dtx.Rollback(context.WithoutCancel(ctx))
-		return nil, err
+		return driver.Result{}, nil, err
 	}
-	return &Result{
-		Kind:          shardservice.ResponseCompletion,
-		RowsAffected:  res.RowsAffected,
-		ReturningDocs: returningDocs,
-	}, nil
+	return res, returningDocs, nil
 }
 
 func postgresDMLParameterTypes(
@@ -1273,10 +1345,33 @@ func collectDistributedWritePhysicalTables(parsed *sqlast.Statement) []string {
 	return tables
 }
 
+// One session-local parse arena serves all short distributed writes. The
+// syntax tree borrows owned statement text and is independent of the catalog.
+// Execution still resolves the current schema, routes and triggers each time.
+type postgresWriteScratch struct {
+	text   string
+	parser sqlast.Parser
+	stmt   sqlast.Statement
+}
+
 // Keep the invoker scoped to one statement. CALL and direct writes use the
 // same path, including any nested audit inserts and SET ROLE changes.
 func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *DistributedTxSession, text string, args []any) (driver.Result, [][]byte, error) {
 	tx.triggerInvoker = s
 	defer func() { tx.triggerInvoker = nil }()
-	return tx.ExecSQLWithReturning(ctx, text, args)
+	if len(text) == 0 || len(text) > maxPostgresReadCacheSQLBytes {
+		return tx.ExecSQLWithReturning(ctx, text, args)
+	}
+	if s.writeScratch == nil {
+		s.writeScratch = new(postgresWriteScratch)
+	}
+	w := s.writeScratch
+	if w.text != text {
+		w.text = ""
+		if err := w.parser.ParseStatement(&w.stmt, text); err != nil {
+			return driver.Result{}, nil, err
+		}
+		w.text = text
+	}
+	return tx.execParsedWithReturning(ctx, &w.stmt, text, args)
 }

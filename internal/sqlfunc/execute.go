@@ -12,6 +12,8 @@ type executeStmt struct {
 	command string
 	dynamic exprNode
 	using   []exprNode
+	targets []string
+	strict  bool
 }
 
 func (*executeStmt) stmtTag() {}
@@ -23,32 +25,68 @@ func (p *parser) parseExecute() (stmtNode, error) {
 		return nil, err
 	}
 	var using []exprNode
-	t, err := p.l.peek()
-	if err != nil {
-		return nil, err
-	}
-	if t.isKeyword("USING") {
-		_, _ = p.l.next()
-		for {
-			arg, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			using = append(using, arg)
-			sep, err := p.l.peek()
-			if err != nil {
-				return nil, err
-			}
-			if sep.kind != tokComma {
-				break
-			}
+	var targets []string
+	var strict bool
+	for {
+		t, err := p.l.peek()
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case t.isKeyword("INTO") && targets == nil:
 			_, _ = p.l.next()
+			for {
+				name, err := p.l.next()
+				if err != nil {
+					return nil, err
+				}
+				if targets == nil && name.isKeyword("STRICT") {
+					strict = true
+					name, err = p.l.next()
+					if err != nil {
+						return nil, err
+					}
+				}
+				if name.kind != tokIdent {
+					return nil, fmt.Errorf("%w: expected EXECUTE INTO target", ErrCompile)
+				}
+				targets = append(targets, strings.ToLower(name.lit))
+				sep, err := p.l.peek()
+				if err != nil {
+					return nil, err
+				}
+				if sep.kind != tokComma {
+					break
+				}
+				_, _ = p.l.next()
+			}
+		case t.isKeyword("USING") && using == nil:
+			_, _ = p.l.next()
+			for {
+				arg, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				using = append(using, arg)
+				sep, err := p.l.peek()
+				if err != nil {
+					return nil, err
+				}
+				if sep.kind != tokComma {
+					break
+				}
+				_, _ = p.l.next()
+			}
+		default:
+			if err := p.expectSemi("EXECUTE"); err != nil {
+				return nil, err
+			}
+			if len(targets) > 0 {
+				return &executeStmt{dynamic: expr, targets: targets, strict: strict, using: using}, nil
+			}
+			return executeCommand(expr, using)
 		}
 	}
-	if err := p.expectSemi("EXECUTE"); err != nil {
-		return nil, err
-	}
-	return executeCommand(expr, using)
 }
 
 func executeCommand(expr exprNode, using []exprNode) (stmtNode, error) {
@@ -104,8 +142,29 @@ func (c *compiler) emitExecute(s *executeStmt) error {
 		if err := c.addMutation("", append([]int{int(cmdSlot) + 1}, slots...)); err != nil {
 			return err
 		}
-		c.emit(opMutation, c.mutations, 0)
+		index := c.mutations
+		c.emit(opMutation, index, 0)
 		c.mutations++
+		if len(s.targets) > 0 {
+			// Stage result fields separately, then assign through the ordinary
+			// PL/pgSQL casts and NOT NULL checks after cardinality validation.
+			if c.fn.into == nil {
+				c.fn.into = make(map[uint32]IntoTargets)
+			}
+			first := c.fn.numLocals
+			for range s.targets {
+				c.allocLocal()
+			}
+			c.fn.into[index] = IntoTargets{First: first, Count: len(s.targets), Strict: s.strict}
+			for i, name := range s.targets {
+				b, ok := c.lookupLocal(name)
+				if !ok || b.isConst {
+					return fmt.Errorf("%w: EXECUTE INTO requires a writable variable, got %q", ErrCompile, name)
+				}
+				c.emit(opLoadLocal, uint32(first+i), 0)
+				c.storeBinding(b)
+			}
+		}
 		return nil
 	}
 	lex := lexer{src: s.command}
@@ -153,4 +212,15 @@ func (c *compiler) emitExecute(s *executeStmt) error {
 	c.emit(opMutation, c.mutations, 0)
 	c.mutations++
 	return nil
+}
+
+// IntoTargets identifies the temporary VM slots populated by an EXECUTE
+// callback. First is zero-based, unlike SQL positional parameters.
+type IntoTargets struct {
+	First, Count int
+	Strict       bool
+}
+
+func (fn *CompiledFunc) IntoTargets(index int) IntoTargets {
+	return fn.into[uint32(index)]
 }

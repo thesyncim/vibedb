@@ -66,9 +66,19 @@ func TestTriggerTransition(t *testing.T) {
 			exec("CREATE TABLE counts(id INTEGER PRIMARY KEY)")
 			exec("CREATE FUNCTION nested_stmt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO counts(id) VALUES(1); RETURN NULL; END; $$")
 			exec("CREATE TRIGGER nested AFTER INSERT ON latest FOR EACH STATEMENT EXECUTE FUNCTION nested_stmt()")
-			if _, err := db.Exec("UPDATE source_rows SET n=1 WHERE id=42"); err == nil {
-				t.Fatal("nested statement target should be rejected even on zero rows")
+			exec("UPDATE source_rows SET n=1 WHERE id=42")
+			check("SELECT count(*) FROM counts", 1)
+			exec("DELETE FROM latest")
+			exec("DELETE FROM archive")
+			if _, err := db.Exec("UPDATE source_rows SET n=2"); err == nil {
+				t.Fatal("missing nested trigger conflict")
 			}
+			check("SELECT count(*) FROM latest", 0)
+			check("SELECT n FROM source_rows WHERE id=1", 100)
+			exec("DELETE FROM counts")
+			exec("UPDATE source_rows SET n=2")
+			check("SELECT count(*) FROM latest", 2)
+			check("SELECT count(*) FROM counts", 1)
 		})
 	}
 }
@@ -126,5 +136,49 @@ func BenchmarkTriggerTransitionProjection(b *testing.B) {
 	}
 	if count != b.N {
 		b.Fatal(count)
+	}
+}
+
+func TestTriggerTransitionNestedCounts(t *testing.T) {
+	for _, mode := range []string{"memory", "durable"} {
+		for _, shape := range []struct {
+			name, selectSQL string
+			want            int
+		}{
+			{"join", "SELECT a.id FROM added a JOIN gone o ON o.id=a.id", 3},
+			{"hash_join", "SELECT a.id FROM added a JOIN gone o ON o.id=a.n", 3},
+			{"group", "SELECT MIN(id) FROM added GROUP BY n", 2},
+		} {
+			t.Run(mode+"/"+shape.name, func(t *testing.T) {
+				var db *sql.DB
+				if mode == "memory" {
+					db = OpenMemory()
+					defer db.Close()
+				} else {
+					db, _ = openFKTestDB(t)
+				}
+				exec := func(q string) { t.Helper(); mustExecFK(t, db, q) }
+				exec("CREATE TABLE source_rows(id INTEGER PRIMARY KEY,n INTEGER)")
+				exec("CREATE TABLE delta(id INTEGER PRIMARY KEY)")
+				exec("CREATE TABLE counts(id INTEGER PRIMARY KEY)")
+				exec("CREATE FUNCTION summarize() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO delta(id) " + shape.selectSQL + "; RETURN NULL; END; $$")
+				exec(transitionJoinDDL)
+				exec("CREATE FUNCTION count_delta() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO counts(id) SELECT COUNT(*) FROM batch; RETURN NULL; END; $$")
+				exec("CREATE TRIGGER count_batch AFTER INSERT ON delta REFERENCING NEW TABLE AS batch FOR EACH STATEMENT EXECUTE FUNCTION count_delta()")
+				exec("INSERT INTO source_rows(id,n) VALUES (1,1),(2,2),(3,2)")
+				exec("UPDATE source_rows SET n=1 WHERE id=99")
+				exec("UPDATE source_rows SET n=n")
+				if got := mustCountFK(t, db, "delta"); got != shape.want {
+					t.Fatalf("delta %d", got)
+				}
+				if got := mustCountFK(t, db, "counts"); got != 2 {
+					t.Fatalf("batches %d", got)
+				}
+				var sum int
+				if err := db.QueryRow("SELECT SUM(id) FROM counts").Scan(&sum); err != nil || sum != shape.want {
+					t.Fatalf("count sum %d, err=%v", sum, err)
+				}
+			})
+		}
 	}
 }

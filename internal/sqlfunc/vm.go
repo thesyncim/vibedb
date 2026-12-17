@@ -154,6 +154,7 @@ func (s *EvalScratch) SetArena(arena []byte) {
 // CompiledFunc is an immutable, concurrency-safe compiled representation of a
 // PostgreSQL LANGUAGE sql or LANGUAGE plpgsql stored function.
 type CompiledFunc struct {
+	into            map[uint32]IntoTargets
 	regions         []exceptionRegion
 	spec            FuncSpec
 	code            []inst

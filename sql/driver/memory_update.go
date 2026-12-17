@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -29,44 +30,18 @@ func (c *conn) updateMemoryPoint(
 	returning *query.Statement, returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	limits := tempMutationLimits()
-	win, err := newMutationWindow(s.mutation, args, tbl.meta.PrimaryKey, limits.MaxBatchDocuments)
-	if err != nil {
-		return nil, err
-	}
 	tree := s.tree.Update
-	keys, err := c.bindPointPredicateKeys(tree.Filter.Where, args, limits.MaxKeyBytes)
+	keys, row, old, err := c.matchMemoryPoint(s, tbl, tree.Filter.Where, args)
 	if err != nil {
 		return nil, err
 	}
 	w := c.temps.updateScratch
-	if w == nil {
-		w = new(columnUpdateScratch)
-		w.visit = w.match
-		c.temps.updateScratch = w
-	}
 	// Do not retain a large row’s index after the call.
 	defer func() {
 		if cap(w.tape) > 16<<10 {
 			w.tape = nil
 		}
 	}()
-	w.matched = false
-	filter, err := s.mutation.Filter(&c.exec, args, w.visit)
-	if err != nil {
-		return nil, err
-	}
-	var old []byte
-	var row int
-	if len(keys) == 1 && (!win.limited || win.limit > 0) {
-		if row, old = tbl.rows.readKey(keys[0], &c.pointRaw); row >= 0 {
-			if err := filter.Add(nil, old); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := filter.Done(); err != nil {
-		return nil, err
-	}
 	var doc []byte
 	var nextKey string
 	if w.matched {
@@ -179,4 +154,46 @@ func (c *conn) updateMemoryPoint(
 		c.temps.applyOnCommit()
 	}
 	return result{affected: affected}, nil
+}
+
+// matchMemoryPoint uses the primary index to bound the candidate set, then
+// evaluates the full SQL predicate. The keys borrow connection storage.
+func (c *conn) matchMemoryPoint(s *stmt, tbl *tempTable, where *sqlast.Expr, args []any) ([]string, int, []byte, error) {
+	limits := tempMutationLimits()
+	win, err := newMutationWindow(s.mutation, args, tbl.meta.PrimaryKey, limits.MaxBatchDocuments)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	keys, err := c.bindPointPredicateKeys(where, args, limits.MaxKeyBytes)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	w := c.temps.updateScratch
+	if w == nil {
+		w = new(columnUpdateScratch)
+		w.visit = w.match
+		c.temps.updateScratch = w
+	}
+	w.matched = false
+	filter, err := s.mutation.Filter(&c.exec, args, w.visit)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var old []byte
+	var row int
+	if len(keys) == 1 && (!win.limited || win.limit > 0) {
+		if row, old = tbl.rows.readKey(keys[0], &c.pointRaw); row >= 0 {
+			if err := filter.Add(nil, old); err != nil {
+				return nil, 0, nil, err
+			}
+		}
+	}
+	if err := filter.Done(); err != nil {
+		return nil, 0, nil, err
+	}
+
+	if !w.matched {
+		return nil, 0, nil, nil
+	}
+	return keys, row, old, nil
 }

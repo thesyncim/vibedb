@@ -235,6 +235,16 @@ type postgresSavepoint struct {
 
 const maxPostgresSavepoints = 64
 
+// A release or rollback can truncate a stack without shrinking its backing
+// array. Drop all names and cloned DDL states before reusing a small stack.
+func resetSavepointStack[T any](stack []T) []T {
+	if cap(stack) > 8 {
+		return nil
+	}
+	clear(stack[:cap(stack)])
+	return stack[:0]
+}
+
 type postgresSession struct {
 	// An explicit transaction may overlap internal reads or DDL replay.
 	// Allocate each workspace only when the connection first needs it.
@@ -261,6 +271,7 @@ type postgresSession struct {
 	statements          map[pgwire.BackendStatement]struct{}
 	readCache           postgresReadCache
 	readCacheExtra      [15]postgresReadCache
+	writeScratch        *postgresWriteScratch
 	writeCache          postgresWriteCache
 	writeCacheExtra     [15]postgresWriteCache
 	params              []shardservice.Param
@@ -571,14 +582,14 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	}
 	txDDL := s.txDDL
 	s.txDDL = nil
-	s.ddlSavepoints = nil
+	s.ddlSavepoints = resetSavepointStack(s.ddlSavepoints)
 	if s.distTx != nil {
 		dtx := s.distTx
 		s.distTx = nil
 		failed := s.state == driver.SessionFailedTransaction
 		s.txReadOnly = false
 		s.txWrites = nil
-		s.savepoints = nil
+		s.savepoints = resetSavepointStack(s.savepoints)
 		s.state = driver.SessionIdle
 		if failed {
 			if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
@@ -622,7 +633,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	pending := s.txWrites
 	s.txReadOnly = false
 	s.txWrites = nil
-	s.savepoints = nil
+	s.savepoints = resetSavepointStack(s.savepoints)
 	s.state = driver.SessionIdle
 	if failed {
 		s.rollbackTempTx(ctx)
@@ -685,13 +696,13 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 		return driver.ErrSessionClosed
 	}
 	s.txDDL = nil
-	s.ddlSavepoints = nil
+	s.ddlSavepoints = resetSavepointStack(s.ddlSavepoints)
 	if s.distTx != nil {
 		dtx := s.distTx
 		s.distTx = nil
 		s.txReadOnly = false
 		s.txWrites = nil
-		s.savepoints = nil
+		s.savepoints = resetSavepointStack(s.savepoints)
 		s.state = driver.SessionIdle
 		// Rollback is local unless the transaction must release remote row
 		// locks. The session owns this transaction until rollback completes.
@@ -705,7 +716,7 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 	}
 	s.txReadOnly = false
 	s.txWrites = nil
-	s.savepoints = nil
+	s.savepoints = resetSavepointStack(s.savepoints)
 	s.state = driver.SessionIdle
 	s.rollbackTempTx(ctx)
 	return nil
@@ -856,6 +867,7 @@ func (s *postgresSession) Close() error {
 	}
 	s.closeTempSession()
 	s.releaseReadCache()
+	s.writeScratch = nil
 	s.writeCache = postgresWriteCache{}
 	s.writeCacheExtra = [15]postgresWriteCache{}
 	s.params = nil

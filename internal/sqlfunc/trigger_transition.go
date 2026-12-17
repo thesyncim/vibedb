@@ -2,11 +2,10 @@ package sqlfunc
 
 import "strings"
 
-// TransitionJoin describes a one-to-one pairing. Binding requires the
-// equality column to be the entire primary key of the source table.
+// TransitionJoin records both equality operands separately from the projection.
 type TransitionJoin struct {
-	Right, Key   string
-	rightColumns []bool
+	Right, Key, RightKey, Operator string
+	rightColumns                   []bool
 }
 
 func (p *triggerParser) transitionField() (qualifier, name string) {
@@ -24,7 +23,7 @@ func (p *triggerParser) transitionRelation() (name, alias string) {
 	if p.tok.isKeyword("AS") {
 		p.advance()
 		alias = p.identifier()
-	} else if p.tok.kind == tokIdent && !p.tok.isKeyword("INNER") && !p.tok.isKeyword("JOIN") && !p.tok.isKeyword("ON") && !p.tok.isKeyword("USING") {
+	} else if p.tok.kind == tokIdent && !p.tok.isKeyword("INNER") && !p.tok.isKeyword("JOIN") && !p.tok.isKeyword("ON") && !p.tok.isKeyword("USING") && !p.tok.isKeyword("GROUP") {
 		alias = p.identifier()
 	}
 	return name, alias
@@ -32,11 +31,9 @@ func (p *triggerParser) transitionRelation() (name, alias string) {
 
 func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 	p.advance()
-	if p.tok.isKeyword("COUNT") || p.tok.isKeyword("MIN") || p.tok.isKeyword("MAX") || p.tok.isKeyword("SUM") || p.tok.isKeyword("AVG") {
-		if next, err := p.lexer.peek(); err == nil && next.kind == tokLParen {
-			p.transitionAggregate(tr, n)
-			return
-		}
+	if p.hasTransitionAggregate() {
+		p.transitionAggregate(tr, n)
+		return
 	}
 	qualifiers := make([]string, 0, n)
 	for i := 0; i < n && p.err == nil; i++ {
@@ -70,7 +67,7 @@ func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 			p.err = p.expected("distinct transition tables")
 			return
 		}
-		join := &TransitionJoin{Right: rightTable, rightColumns: make([]bool, n)}
+		join := &TransitionJoin{Operator: "=", Right: rightTable, rightColumns: make([]bool, n)}
 		tr.Join = join
 		var using bool
 		if p.tok.isKeyword("USING") {
@@ -82,6 +79,7 @@ func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 			}
 			p.advance()
 			join.Key = p.identifier()
+			join.RightKey = join.Key
 			if p.tok.kind != tokRParen {
 				p.err = p.expected(")")
 				return
@@ -90,17 +88,26 @@ func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 		} else {
 			p.require("ON")
 			l, k := p.transitionField()
-			if p.tok.kind != tokEq {
-				p.err = p.expected("equality of transition keys")
+			switch p.tok.kind {
+			case tokEq, tokLt, tokLte, tokGt, tokGte:
+				join.Operator = p.tok.lit
+			case tokNeq:
+				join.Operator = "<>"
+			default:
+				p.err = p.expected("comparison of transition keys")
 				return
 			}
 			p.advance()
 			r, k2 := p.transitionField()
-			if k != k2 || !(l == left && r == right || r == left && l == right) {
+			if !(l == left && r == right || r == left && l == right) {
 				p.err = p.expected("matching key columns from both transition tables")
 				return
 			}
-			join.Key = k
+			if l == right {
+				k, k2 = k2, k
+				join.Operator = reverseTransitionOp(join.Operator)
+			}
+			join.Key, join.RightKey = k, k2
 		}
 		for i, q := range qualifiers {
 			if q == right {
@@ -110,6 +117,8 @@ func (p *triggerParser) transitionProjection(tr *Trigger, n int) {
 				return
 			}
 		}
+		// Include both join operands in schema validation even if not selected.
+		p.columns = append(p.columns, join.Key, join.RightKey)
 	} else {
 		for _, q := range qualifiers {
 			if q != "" && q != left {
@@ -141,7 +150,7 @@ func (t *Trigger) BindTransition(old bool) string {
 	b.WriteString("BEGIN ")
 	b.WriteString(t.InsertSQL)
 	b.WriteString(" SELECT ")
-	for i, col := range t.Columns {
+	for i, col := range t.Columns[:len(t.Join.rightColumns)] {
 		if i != 0 {
 			b.WriteByte(',')
 		}
@@ -152,9 +161,23 @@ func (t *Trigger) BindTransition(old bool) string {
 		}
 		quoteTransition(&b, col)
 	}
-	b.WriteString(" FROM old JOIN new USING (")
-	quoteTransition(&b, t.Join.Key)
-	b.WriteString("); RETURN NULL; END;")
+	key, other, op := t.Join.Key, t.Join.RightKey, t.Join.Operator
+	if !old {
+		key, other = other, key
+		op = reverseTransitionOp(op)
+	}
+	if key == other && op == "=" {
+		b.WriteString(" FROM old JOIN new USING (")
+		quoteTransition(&b, key)
+		b.WriteByte(')')
+	} else {
+		b.WriteString(" FROM old JOIN new ON old.")
+		quoteTransition(&b, key)
+		b.WriteString(op)
+		b.WriteString("new.")
+		quoteTransition(&b, other)
+	}
+	b.WriteString("; RETURN NULL; END;")
 	return b.String()
 }
 
@@ -164,7 +187,11 @@ func (t *Trigger) TransitionValues(old bool) string {
 	b.WriteString("BEGIN ")
 	b.WriteString(t.InsertSQL)
 	b.WriteString(" VALUES (")
-	for i, col := range t.Columns {
+	cols := t.Columns
+	if t.Join != nil {
+		cols = cols[:len(t.Join.rightColumns)]
+	}
+	for i, col := range cols {
 		if i > 0 {
 			b.WriteByte(',')
 		}
@@ -177,4 +204,18 @@ func (t *Trigger) TransitionValues(old bool) string {
 	}
 	b.WriteString("); RETURN NULL; END;")
 	return b.String()
+}
+
+func reverseTransitionOp(op string) string {
+	switch op {
+	case "<":
+		return ">"
+	case ">":
+		return "<"
+	case "<=":
+		return ">="
+	case ">=":
+		return "<="
+	}
+	return op
 }

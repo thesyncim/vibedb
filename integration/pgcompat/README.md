@@ -48,7 +48,8 @@ PostgreSQL 18.6 database and run the live tests. The [routine test](pgdiff/routi
 PostgreSQL's session-private `pg_temp` schema. It checks SQL and PL/pgSQL procedure rollback, loop writes,
 trigger rejection of multi-row inserts and updates, statement trigger metadata,
 zero-row events, loop rewrites, foreign-key cascade rollback, protected blocks,
-runtime `EXECUTE ... USING`, transition joins and summaries, trigger handlers, command tags, errors
+dynamic queries and writes with `INTO STRICT`, transition joins with duplicate and null keys,
+grouped summaries, trigger handlers, command tags, errors
 and result rows. A local server can use a Unix socket with a libpq connection
 string such as `host=/path/to/socket port=5432 dbname=postgres user=postgres`.
 

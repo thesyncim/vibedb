@@ -1,0 +1,178 @@
+package driver
+
+import (
+	"bytes"
+	"hash/maphash"
+
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// transitionGroups holds only distinct identities and projected key columns.
+// All buffers growing with the number of groups are pointer free. The hash
+// index is for lookup only. Flat accumulator runs preserve first-seen order.
+type transitionGroups struct {
+	width               int
+	seed                maphash.Seed
+	index               map[uint64]uint32
+	entries             []transitionGroupEntry
+	arena, scratch, raw []byte
+	encoder             query.JSONGroupKeyEncoder
+	values              []transitionValue
+	keys                []transitionKey
+	slots               []triggerSlot
+}
+
+type transitionGroupEntry struct {
+	start, end, next uint32
+}
+
+type transitionKey struct {
+	integer    int64
+	start, end uint32
+	kind       query.ValueType
+	flag       bool
+}
+
+func (a *TransitionAggregates) resetGroups() {
+	a.groupBytes = 0
+	if cap(a.groups) > 64 {
+		a.groups = nil
+		return
+	}
+	bytes, slots, entries := 0, 0, 0
+	for _, g := range a.groups {
+		if g == nil {
+			continue
+		}
+		bytes += cap(g.arena) + cap(g.scratch) + cap(g.raw)
+		slots += cap(g.values) + cap(g.keys) + cap(g.slots)
+		entries += cap(g.entries)
+		if bytes > 65536 || slots > 1024 || entries > 256 {
+			a.groups = nil
+			return
+		}
+		clear(g.index)
+		clear(g.slots)
+		g.encoder = query.JSONGroupKeyEncoder{}
+		g.width = 0
+		g.entries = g.entries[:0]
+		g.keys = g.keys[:0]
+		g.values = g.values[:0]
+		g.arena = g.arena[:0]
+	}
+}
+
+func (a *TransitionAggregates) groupSet(start int) *transitionGroups {
+	if start >= len(a.groups) {
+		a.groups = append(a.groups, make([]*transitionGroups, start+1-len(a.groups))...)
+	}
+	if a.groups[start] == nil {
+		a.groups[start] = &transitionGroups{seed: maphash.MakeSeed(), index: make(map[uint64]uint32)}
+	}
+	return a.groups[start]
+}
+
+func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used *int64) ([]transitionValue, error) {
+	g.scratch = g.scratch[:0]
+	for _, col := range fn.GroupBy {
+		cell := cur.Cell(col)
+		raw := cell.Payload()
+		if len(raw) == 0 {
+			g.raw = cell.AppendJSON(g.raw[:0])
+			raw = g.raw
+		}
+		var ok bool
+		if g.scratch, ok = g.encoder.Append(g.scratch, raw); !ok {
+			return nil, errTriggerShape
+		}
+	}
+	hash := maphash.Bytes(g.seed, g.scratch)
+	head := g.index[hash]
+	for i := head; i != 0; {
+		entry := g.entries[i-1]
+		if bytes.Equal(g.scratch, g.arena[entry.start:entry.end]) {
+			off := int(i-1) * g.width
+			return g.values[off : off+g.width], nil
+		}
+		i = entry.next
+	}
+	if g.width == 0 {
+		for _, spec := range fn.Aggregates {
+			if spec.Name != "" {
+				g.width++
+			}
+		}
+		if g.width == 0 {
+			return nil, errTriggerShape
+		}
+		if cap(g.slots) < len(fn.Aggregates) {
+			g.slots = make([]triggerSlot, len(fn.Aggregates))
+		}
+		g.slots = g.slots[:len(fn.Aggregates)]
+	}
+	// Account for key bytes, index and offsets, accumulators and projected
+	// fields across all grouped bindings belonging to this statement.
+	*used += int64(len(g.scratch)) + 40 + 40*int64(g.width) + 24*int64(len(fn.Aggregates)-g.width)
+	if *used > query.DefaultIntermediateBytes {
+		return nil, errGroupBudget
+	}
+	entry := transitionGroupEntry{start: uint32(len(g.arena)), next: head}
+	g.arena = append(g.arena, g.scratch...)
+	entry.end = uint32(len(g.arena))
+	for _, spec := range fn.Aggregates {
+		if spec.Name != "" {
+			continue
+		}
+		cell := cur.Cell(spec.Input)
+		key := transitionKey{kind: cell.Kind(), start: uint32(len(g.arena))}
+		switch cell.Kind() {
+		case query.TypeNumber:
+			if integer, ok := cell.Int64(); ok {
+				key.integer = integer
+			} else {
+				g.arena = cell.AppendJSON(g.arena)
+			}
+		case query.TypeBool:
+			key.flag, _ = cell.Bool()
+		case query.TypeString:
+			text, _ := cell.TextBytes()
+			g.arena = append(g.arena, text...)
+		case query.TypeNull:
+		default:
+			return nil, &wasmFuncError{"0A000", "transition GROUP BY projection requires scalar fields"}
+		}
+		*used += int64(len(g.arena)) - int64(key.start)
+		if *used > query.DefaultIntermediateBytes {
+			return nil, errGroupBudget
+		}
+		key.end = uint32(len(g.arena))
+		g.keys = append(g.keys, key)
+	}
+	g.entries = append(g.entries, entry)
+	g.index[hash] = uint32(len(g.entries))
+	g.values = append(g.values, make([]transitionValue, g.width)...)
+	return g.values[len(g.values)-g.width:], nil
+}
+
+var errGroupBudget = &wasmFuncError{"54000", "transition GROUP BY exceeds intermediate memory limit"}
+
+func (k *transitionKey) argument(slot *triggerSlot, arena []byte) any {
+	switch k.kind {
+	case query.TypeNumber:
+		if k.start != k.end {
+			slot.number = query.Number(byteview.String(arena[k.start:k.end]))
+			return &slot.number
+		}
+		slot.integer = k.integer
+		return &slot.integer
+	case query.TypeBool:
+		return k.flag
+	case query.TypeString:
+		slot.text = byteview.String(arena[k.start:k.end])
+		return &slot.text
+	default:
+		return nil
+	}
+}

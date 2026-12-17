@@ -22,7 +22,8 @@ func CompileProcedure(spec FuncSpec, add func(string, []int) error) (*CompiledFu
 }
 
 // MutationExecutor runs one prepared statement in the caller's transaction.
-// The frame is borrowed, scoped to this callback and read-only.
+// The frame is borrowed and scoped to this callback. Only INTO result
+// slots may be written by the executor.
 type MutationExecutor interface {
 	ExecMutation(context.Context, int, []Value) error
 }

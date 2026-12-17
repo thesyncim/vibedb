@@ -21,6 +21,7 @@ import (
 
 func TestPostgresWriteStatementReturningProjection(t *testing.T) {
 	executor, _ := newSQLRF3TestExecutor(t)
+	image := []byte(`{"id":"k1","n":42}`)
 	backend := &PostgreSQLBackend{
 		Executor: executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
@@ -30,7 +31,7 @@ func TestPostgresWriteStatementReturningProjection(t *testing.T) {
 			return &Result{
 				Kind:          shardservice.ResponseCompletion,
 				RowsAffected:  1,
-				ReturningDocs: [][]byte{[]byte(`{"id":"k1","n":42}`)},
+				ReturningDocs: [][]byte{image},
 			}, nil
 		},
 	}
@@ -57,6 +58,20 @@ func TestPostgresWriteStatementReturningProjection(t *testing.T) {
 		t.Fatalf("QueryInto RETURNING: %v", err)
 	}
 	defer rows.Close()
+	// A second result must not recycle a workspace borrowed by the first.
+	for _, key := range []string{"k2", "k3"} {
+		image = []byte(fmt.Sprintf(`{"id":"%s","n":11}`, key))
+		var other pgwire.BackendRows
+		if err := stmt.QueryInto(t.Context(), nil, &other); err != nil {
+			t.Fatal(err)
+		}
+		if !other.Next() || string(other.Cell(0).AppendJSON(nil)) != fmt.Sprintf("%q", key) || other.Next() {
+			t.Fatalf("unexpected second result for %q", key)
+		}
+		if err := other.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if !rows.Next() {
 		t.Fatal("expected 1 returning row")
 	}

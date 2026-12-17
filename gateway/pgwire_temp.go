@@ -81,7 +81,7 @@ func (s *postgresSession) beginTempTx(ctx context.Context, options driver.TxOpti
 }
 
 func (s *postgresSession) commitTempTx(ctx context.Context) {
-	s.tempSavepointNames = nil
+	s.tempSavepointNames = resetSavepointStack(s.tempSavepointNames)
 	if s.tempSession == nil {
 		return
 	}
@@ -95,7 +95,7 @@ func (s *postgresSession) commitTempTx(ctx context.Context) {
 }
 
 func (s *postgresSession) rollbackTempTx(ctx context.Context) {
-	s.tempSavepointNames = nil
+	s.tempSavepointNames = resetSavepointStack(s.tempSavepointNames)
 	if s.tempSession == nil {
 		return
 	}

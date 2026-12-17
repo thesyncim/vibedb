@@ -67,3 +67,18 @@ func BenchmarkProcedureExecute(b *testing.B) {
 		})
 	}
 }
+
+func TestProcedureExecuteIntoInvalid(t *testing.T) {
+	for _, body := range []string{
+		"BEGIN EXECUTE 'SELECT 1' INTO missing; END;",
+		"DECLARE v CONSTANT INTEGER := 1; BEGIN EXECUTE 'SELECT 1' INTO v; END;",
+		"DECLARE v INTEGER; BEGIN EXECUTE 'SELECT 1' INTO STRICT; END;",
+		"DECLARE v INTEGER; BEGIN EXECUTE 'SELECT 1' INTO v INTO v; END;",
+		"DECLARE v INTEGER; BEGIN EXECUTE 'SELECT $1' USING 1 USING 2 INTO v; END;",
+	} {
+		spec := FuncSpec{Name: "lookup", Language: "plpgsql", ReturnType: "void", Body: body}
+		if _, err := CompileProcedure(spec, func(string, []int) error { return nil }); err == nil {
+			t.Fatalf("accepted %s", body)
+		}
+	}
+}

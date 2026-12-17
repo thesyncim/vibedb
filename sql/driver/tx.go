@@ -1406,11 +1406,11 @@ func (t *tx) execMutationCore(
 			}
 			switch {
 			case tr.Transition:
-				if aggregateProgram(actionMeta, i) != nil {
-					afterStatement = true
-				}
+				afterStatement = prepared.transitionChild == nil
 				after = true
-				beforeStatement = true
+				beforeStatement = prepared.transitionChild == nil
+			case tr.Statement && prepared.transitionChild != nil:
+				continue
 			case tr.Statement && tr.After:
 				afterStatement = true
 			case tr.Statement:
@@ -1526,6 +1526,7 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 			}
+			keyStart := len(work.keys)
 			document, key, err := resolveInsertRowIntoWithKeyBuf(
 				&work.batch, &work.keys,
 				statement, tree, &tree.Rows[i], args,
@@ -1534,6 +1535,18 @@ func (t *tx) execMutationCore(
 			)
 			if err != nil {
 				return nil, err
+			}
+			// The flat encoder appends the first primary-key component. Keep
+			// every component in the transaction's key arena so fan-out inserts
+			// sharing a prefix do not collide in pending or durable storage.
+			if tab := state.incarnation; tab != nil && len(tab.primaries) > 1 {
+				for j := 1; j < len(tab.primaries); j++ {
+					work.keys, _, err = appendDocumentKey(work.keys, document, tab.meta.PrimaryKeys[j], tab.primaries[j], limits.MaxKeyBytes-(len(work.keys)-keyStart))
+					if err != nil {
+						return nil, err
+					}
+				}
+				key = byteview.String(work.keys[keyStart:])
 			}
 			if actionMeta != nil {
 				document, err = rewriteTriggerRow(actionMeta, document, false, limits.MaxDocumentBytes)
