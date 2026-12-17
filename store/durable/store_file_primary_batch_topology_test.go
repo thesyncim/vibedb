@@ -1015,9 +1015,9 @@ func TestPrimaryBatchTopologyIndexedSplitSyncs(t *testing.T) {
 	roots := after.DeviceRootSyncs - before.DeviceRootSyncs
 	records := after.JournalRecordSyncs - before.JournalRecordSyncs
 	t.Logf("data=%d roots=%d records=%d headers=%d", after.DeviceDataBarrierSyncs-before.DeviceDataBarrierSyncs, roots, records, after.JournalHeaderSyncs-before.JournalHeaderSyncs)
-	// Each split publishes one root covering all prior acknowledged rows.
-	// Every logical batch still has its own recovery journal fence.
-	if roots != 3 || records != batches {
+	// The direct leaf needs one physical split. Subsequent tail splits
+	// share the journal window but every batch still fences its record.
+	if roots != 1 || records != batches || table.primaryTailSplit == nil {
 		t.Fatalf("got %d roots, %d record syncs", roots, records)
 	}
 }
@@ -1027,12 +1027,16 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 		name        string
 		phase       storeio.JournalFaultPhase
 		afterHeader bool
+		deferred    bool
 	}{
-		{"torn-header", storeio.JournalFaultTornRecycle, false},
-		{"header-error", storeio.JournalFaultSyncError, false},
-		{"record-error", storeio.JournalFaultSyncError, true},
-		{"rejected-record", storeio.JournalFaultENOSPCAppend, false},
-		{"success", storeio.JournalFaultNone, false},
+		{"torn-header", storeio.JournalFaultTornRecycle, false, false},
+		{"header-error", storeio.JournalFaultSyncError, false, false},
+		{"record-error", storeio.JournalFaultSyncError, true, false},
+		{"rejected-record", storeio.JournalFaultENOSPCAppend, false, false},
+		{"success", storeio.JournalFaultNone, false, false},
+		{"tail-record-error", storeio.JournalFaultSyncError, false, true},
+		{"tail-record-rejected", storeio.JournalFaultENOSPCAppend, false, true},
+		{"tail-record-durable", storeio.JournalFaultNone, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			get, restore := installJournalFaultSeam(t)
@@ -1040,13 +1044,17 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 			options := primaryLargeTopologyOptions(64)
 			options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
 			table, file := openBatchTable(t, options)
+			splitAt := 256
+			if tc.deferred {
+				splitAt = 768
+			}
 			prefix, full := map[string]string{}, map[string]string{}
 			write := func(start int) error {
 				return table.Update(func(b *WriteBatch) error {
 					for i := start; i < start+64; i++ {
 						k, v := fmt.Sprintf("%06d", i), fmt.Sprintf(`{"tag":"%04x"}`, i)
 						full[k] = v
-						if start < 256 {
+						if start < splitAt {
 							prefix[k] = v
 						}
 						if err := b.Put([]byte(k), []byte(v)); err != nil {
@@ -1056,10 +1064,13 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 					return nil
 				})
 			}
-			for start := 0; start < 256; start += 64 {
+			for start := 0; start < splitAt; start += 64 {
 				if err := write(start); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.deferred && table.primaryTailSplit == nil {
+				t.Fatal("missing deferred tail")
 			}
 			fj := get()
 			target := fj.Syncs()
@@ -1067,7 +1078,7 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 				target++
 			}
 			fj.Program(storeio.JournalFaultPlan{Phase: tc.phase, SyncIndex: target, AppendIndex: fj.Appends()})
-			err := write(256)
+			err := write(splitAt)
 			legal := []map[string]string{prefix}
 			if tc.phase == storeio.JournalFaultNone {
 				if err != nil {
@@ -1076,7 +1087,7 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 				legal = []map[string]string{full}
 			} else if err == nil || !fj.Faulted() {
 				t.Fatalf("fault missed: %v", err)
-			} else if tc.afterHeader {
+			} else if tc.afterHeader || tc.deferred && tc.phase == storeio.JournalFaultSyncError {
 				legal = append(legal, full)
 			}
 			if table.pendingSplitFence != 0 {
@@ -1089,4 +1100,34 @@ func TestPrimaryBatchTopologyIndexedRecycleCrash(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrimaryBatchIndexedOverlayJournalRollover(t *testing.T) {
+	options := primaryLargeTopologyOptions(64)
+	options.MaxDocumentBytes = 1024
+	options.MaxBatchBytes = 10 << 10
+	options.PortableSealedCapacity = true
+	options.SealedRecoveryJournalBytes = 16 << 10
+	options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+	table, file := openBatchTable(t, options)
+	ref := map[string]string{}
+	var ids [64]int
+	before := table.Stats()
+	for start := 0; start < 1024; start += len(ids) {
+		for i := range ids {
+			ids[i] = start + i
+		}
+		if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+			t.Fatalf("batch %d: %v", start, err)
+		}
+	}
+	after := table.Stats()
+	if after.JournalHeaderSyncs-before.JournalHeaderSyncs < 2 || after.JournalRecordSyncs-before.JournalRecordSyncs != 16 {
+		t.Fatal("expected journal rollover and one fence per batch")
+	}
+	image := captureJournalImage(t, file.Name())
+	if got := verifyJournalCrashImage(t, options, image, []map[string]string{ref}, "rollover"); got != "recovered" {
+		t.Fatal(got)
+	}
+	assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "journal rollover")
 }

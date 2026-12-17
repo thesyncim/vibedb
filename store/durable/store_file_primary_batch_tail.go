@@ -14,7 +14,7 @@ import (
 )
 
 // primaryTailSplitStage is the private, unpublished next state for an eligible
-// append-only checkpoint-group batch. admitted aliases the newly admitted tail
+// append-only journal or checkpoint-group batch. admitted aliases the newly admitted tail
 // frames in batchPrimaryAdmitted; that shared owner is responsible for abort
 // cleanup until marker decision.
 type primaryTailSplitStage struct {
@@ -318,7 +318,7 @@ func (c *Table) primaryTailFoldResourceCharge(leaves int) (uint64, bool) {
 	metadataPages := primaryMetadataPages + freeMetadataPages +
 		c.options.freeFoldLimit
 	if leaves > math.MaxInt-metadataPages ||
-		leaves+metadataPages > c.options.maxTransactionPages {
+		leaves+metadataPages > c.options.maxTransactionPages-c.options.exactIndexPages {
 		return 0, false
 	}
 	leafCount := uint64(leaves)
@@ -374,6 +374,7 @@ func (c *Table) primaryTailFoldResidentResourceCharge(leaves int) (uint64, bool)
 		return ok
 	}
 	if !addPageClass(leaves, uint32(storeio.CommonPrimaryLeafMaxExtentBytes)) ||
+		c.primaryExactActive() && !addPageClass(c.options.exactIndexPages, uint32(c.options.MaxPageSize)) ||
 		!addPageClass(1, storeio.GlobalTabletCatalogLocatorBytes) ||
 		!addPageClass(1, storeio.SegmentedTabletRouterAnchorPageBytes) ||
 		!addPageClass(1, storeio.GlobalTabletCatalogTabletBytes) ||
@@ -476,7 +477,7 @@ func (c *Table) validatePrimaryTailAppendOnly(
 func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	state *fileStoreState, generation uint64,
 ) (stagedPrimaryBatch, error) {
-	if !c.primaryTailBatchCandidate(state, true) ||
+	if !c.primaryTailBatchCandidate(state, !c.primaryExactActive()) ||
 		c.primaryTailSplit == nil || len(c.batchPrimaryLeaves) != 1 {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
@@ -488,11 +489,19 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 		leaf.frameGen != generation || leaf.nextLeaf.Generation != generation {
 		return stagedPrimaryBatch{}, storeio.ErrGenerationOrder
 	}
-	lineage := *c.primaryTailSplit
+	var lineage *primaryTailSplitLineage
+	if c.primaryExactActive() {
+		lineage = c.nextIndexedTail()
+	} else {
+		lineage = new(primaryTailSplitLineage)
+	}
+	leaves := append(lineage.leaves[:0], c.primaryTailSplit.leaves...)
+	*lineage = *c.primaryTailSplit
+	lineage.leaves = leaves
 	if len(lineage.leaves) < 2 {
 		return stagedPrimaryBatch{}, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	lineage.leaves = slices.Clone(c.primaryTailSplit.leaves)
+
 	last := len(lineage.leaves) - 1
 	previous := lineage.leaves[last].volatile
 	if previous == (storeio.PageRef{}) || leaf.resident.Ref != previous ||
@@ -501,7 +510,7 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	}
 	lineage.leaves[last].volatile = leaf.nextLeaf
 	lineage.source.volatileRef = storeio.PageRef{}
-	metadata, ok := primaryTailLineageMetadataCharge(&lineage)
+	metadata, ok := primaryTailLineageMetadataCharge(lineage)
 	if !ok {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
@@ -515,18 +524,14 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	if !ok {
 		return stagedPrimaryBatch{}, storeio.ErrInvalidWrite
 	}
-	stage := &primaryTailSplitStage{
-		nextLineage:        lineagePointer(lineage),
-		nextFileEnd:        c.batchPrimaryFileEnd,
-		nextLogicalID:      c.batchPrimaryNextLogicalID,
-		nextDocumentCount:  nextDocumentCount,
-		documentCountDelta: leaf.docDelta,
-		updatedRoute:       leaf.resident,
-		updatedRef:         leaf.nextLeaf,
-	}
-	if previous != (storeio.PageRef{}) {
-		stage.retireAtPublish = []storeio.PageRef{previous}
-	}
+	stage := c.tailStage(previous)
+	stage.nextLineage = lineage
+	stage.nextFileEnd = c.batchPrimaryFileEnd
+	stage.nextLogicalID = c.batchPrimaryNextLogicalID
+	stage.nextDocumentCount = nextDocumentCount
+	stage.documentCountDelta = leaf.docDelta
+	stage.updatedRoute = leaf.resident
+	stage.updatedRef = leaf.nextLeaf
 	leaf.pending = lineage.source
 	leaf.pending.volatileRef = previous
 	leaf.pendingIndex = 0 // the original source parent represents the lineage
@@ -539,7 +544,7 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
 	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(
-		true, extra, false,
+		!c.primaryExactActive(), extra, false,
 	); err != nil {
 		return stagedPrimaryBatch{}, err
 	}
@@ -561,23 +566,29 @@ func (c *Table) preparePrimaryTailBatchUpdateLocked(
 	}, nil
 }
 
-func lineagePointer(lineage primaryTailSplitLineage) *primaryTailSplitLineage {
-	return &lineage
-}
-
 func (c *Table) preparePrimaryTailBatchSplitLocked(
 	state *fileStoreState, generation uint64,
 ) (stagedPrimaryBatch, error) {
-	if !c.primaryTailBatchCandidate(state, true) ||
+	if !c.primaryTailBatchCandidate(state, !c.primaryExactActive()) ||
 		len(c.batchPrimaryLeaves) != 1 || generation != state.root.Generation+1 {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
 	leaf := &c.batchPrimaryLeaves[0]
-	baseRows, rowLease, err := c.primaryTailBatchBaseRows(state, leaf)
-	if err != nil {
-		return stagedPrimaryBatch{}, err
+	var baseRows []storeio.CommonPrimaryLeafRecord
+	var err error
+	if c.primaryExactActive() {
+		if !leaf.tailAppendOnly || leaf.initialLen != storeio.CommonPrimaryLeafWideSlots || leaf.initialLen >= len(c.structuralRows) {
+			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+		}
+		baseRows = c.structuralRows[:leaf.initialLen]
+	} else {
+		var rowLease storeio.PageLease
+		baseRows, rowLease, err = c.primaryTailBatchBaseRows(state, leaf)
+		if err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+		defer rowLease.Release()
 	}
-	defer rowLease.Release()
 	if err := c.validatePrimaryTailAppendOnly(leaf, baseRows); err != nil {
 		return stagedPrimaryBatch{}, err
 	}
@@ -747,9 +758,12 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	c.recordPrimaryTailSplitPeak(preplannerPeak)
 
 	cuts, unionKeys, err := c.planPrimaryBatchTopologyCuts(
-		baseRows, prospective, false,
+		baseRows, prospective, c.primaryExactActive(),
 	)
 	if err != nil {
+		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+	}
+	if c.primaryExactActive() && (len(cuts) != 1 || !bytes.Equal(cuts[0], prospective[len(baseRows)].Key)) {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
 	newFloorCount := len(cuts) + 1
@@ -759,11 +773,10 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	}
 
 	if c.primaryTailSplit != nil {
-		prefix = slices.Clone(
-			c.primaryTailSplit.leaves[:len(c.primaryTailSplit.leaves)-1],
-		)
+		prefix = c.primaryTailSplit.leaves[:len(c.primaryTailSplit.leaves)-1]
 	}
-	newFloors := make([][]byte, len(cuts)+1)
+	var floors [2][]byte
+	newFloors := slices.Grow(floors[:0], newFloorCount)[:newFloorCount]
 	if c.primaryTailSplit == nil {
 		floor, floorOK := path.anchor.AppendFenceAt(
 			make([]byte, 0, storeio.CommonPrimaryLeafMaxKeyBytes), anchorCount-1,
@@ -773,9 +786,8 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		}
 		newFloors[0] = floor
 	} else {
-		newFloors[0] = slices.Clone(
-			c.primaryTailSplit.leaves[len(c.primaryTailSplit.leaves)-1].localFloor,
-		)
+		// Published local floors are immutable and independent of page leases.
+		newFloors[0] = c.primaryTailSplit.leaves[len(c.primaryTailSplit.leaves)-1].localFloor
 	}
 	for at, cut := range cuts {
 		position := sort.Search(len(unionKeys), func(i int) bool {
@@ -795,7 +807,8 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	}
 
 	allUsed[tailSourceLocal>>6] &^= uint64(1) << uint(tailSourceLocal&63)
-	outputIDs := make([]uint16, len(newFloors))
+	var ids [2]uint16
+	outputIDs := slices.Grow(ids[:0], newFloorCount)[:newFloorCount]
 	outputIDs[0] = tailSourceLocal
 	allUsed[tailSourceLocal>>6] |= uint64(1) << uint(tailSourceLocal&63)
 	nextOutputID := 1
@@ -812,7 +825,13 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
 
-	newLeaves := make([]primaryTailSplitLeaf, 0, len(prefix)+len(newFloors))
+	var lineage *primaryTailSplitLineage
+	if c.primaryExactActive() {
+		lineage = c.nextIndexedTail()
+	} else {
+		lineage = new(primaryTailSplitLineage)
+	}
+	newLeaves := slices.Grow(lineage.leaves[:0], len(prefix)+len(newFloors))
 	newLeaves = append(newLeaves, prefix...)
 	zone := source.leafRoute.Zone
 	for rank := range newFloors {
@@ -830,7 +849,8 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 		}
 	}
-	rightFences := make([][]byte, len(newLeaves)-1)
+	var right [indexedTailLimit][]byte
+	rightFences := slices.Grow(right[:0], len(newLeaves)-1)[:len(newLeaves)-1]
 	for index := 1; index < len(newLeaves); index++ {
 		rightFences[index-1] = newLeaves[index].localFloor
 	}
@@ -848,7 +868,8 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	if _, ok := c.primaryTailFoldResourceCharge(len(newLeaves)); !ok {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
-	replacementFences := make([][]byte, len(newFloors))
+	var repl [2][]byte
+	replacementFences := slices.Grow(repl[:0], newFloorCount)[:newFloorCount]
 	replacementFences[0] = residentFloor
 	var addedFenceBytes uint64
 	for rank := 1; rank < len(newFloors); rank++ {
@@ -978,7 +999,7 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		newLeaves[len(prefix)+rank].volatile = c.batchPrimaryLeaves[rank].nextLeaf
 	}
 
-	lineage := &primaryTailSplitLineage{
+	*lineage = primaryTailSplitLineage{
 		source: source, tabletID: tabletID, leaves: newLeaves,
 		routerWorstCaseBytes: routerWorstCase,
 		peakRouterBytes:      routerWorstCase,
@@ -995,7 +1016,8 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	if !ok {
 		return stagedPrimaryBatch{}, storeio.ErrInvalidWrite
 	}
-	addedRouterFences := make([]storeio.SegmentedTabletRouterLeaf, len(newFloors))
+	var added [2]storeio.SegmentedTabletRouterLeaf
+	addedRouterFences := slices.Grow(added[:0], newFloorCount)[:newFloorCount]
 	for rank := range newFloors {
 		addedRouterFences[rank] = storeio.SegmentedTabletRouterLeaf{
 			LocalID: outputIDs[rank], Fence: replacementFences[rank],
@@ -1011,24 +1033,20 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	if !ok {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
-	stage := &primaryTailSplitStage{
-		nextLineage:          lineage,
-		nextFileEnd:          c.batchPrimaryFileEnd,
-		nextLogicalID:        c.batchPrimaryNextLogicalID,
-		nextDocumentCount:    nextDocumentCount,
-		documentCountDelta:   originalDocDelta,
-		routerWorstCaseBytes: routerWorstCase,
-		routerRetireBytes:    uint64(router.ResidentBytes()),
-	}
-	if oldTailRef != (storeio.PageRef{}) {
-		stage.retireAtPublish = []storeio.PageRef{oldTailRef}
-	}
+	stage := c.tailStage(oldTailRef)
+	stage.nextLineage = lineage
+	stage.nextFileEnd = c.batchPrimaryFileEnd
+	stage.nextLogicalID = c.batchPrimaryNextLogicalID
+	stage.nextDocumentCount = nextDocumentCount
+	stage.documentCountDelta = originalDocDelta
+	stage.routerWorstCaseBytes = routerWorstCase
+	stage.routerRetireBytes = uint64(router.ResidentBytes())
 	stage.reservationBytes, ok = c.primaryTailBatchReservationBytes(extra)
 	if !ok {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
 	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(
-		true, extra, false,
+		!c.primaryExactActive(), extra, false,
 	); err != nil {
 		return stagedPrimaryBatch{}, err
 	}
@@ -1046,9 +1064,11 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		c.unadmitPrimaryBatchLeaves()
 		return stagedPrimaryBatch{}, err
 	}
-	stage.nextRouter, err = router.SplitLeafPartition(
-		selected, addedRouterFences, generation,
-	)
+	if c.primaryExactActive() {
+		stage.nextRouter, err = router.SplitLeaf(selected, addedRouterFences[0].Ref, c.batchPrimaryLeaves[1].resident.Bucket, addedRouterFences[1].Fence, addedRouterFences[1].Ref, generation)
+	} else {
+		stage.nextRouter, err = router.SplitLeafPartition(selected, addedRouterFences, generation)
+	}
 	if err != nil {
 		c.unadmitPrimaryBatchLeaves()
 		return stagedPrimaryBatch{}, err
@@ -1097,10 +1117,7 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 	nextRoot.Generation = staged.generation
 	nextRoot.NextLogicalID = stage.nextLogicalID
 	nextRoot.DocumentCount = stage.nextDocumentCount
-	nextState := &fileStoreState{
-		root: nextRoot, fileEnd: stage.nextFileEnd,
-		freeHead: state.freeHead,
-	}
+	nextState := c.nextFileState(nextRoot, stage.nextFileEnd, state.freeHead)
 	lineage := stage.nextLineage
 	lineage.source.volatileRef = storeio.PageRef{}
 
@@ -1136,6 +1153,10 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 		clear(c.primaryPendingParents[1:])
 		c.primaryPendingParents = c.primaryPendingParents[:1]
 	}
+	if c.primaryExactActive() && c.absorbOverlayOnCOW {
+		c.primaryUnifiedOverlay.markFolded(staged.generation-1, false)
+		c.absorbOverlayOnCOW = false
+	}
 	c.primaryTailSplit = lineage
 	c.installPrimaryExactResidentLocked(staged.preparedExact)
 	c.pageValidator.update(nextState)
@@ -1145,6 +1166,9 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 	}
 	c.refreshPrimaryTailSplitChargeLocked()
 	c.primaryTailFallbackOnce = false
+	if c.indexedTailScratch != nil && stage == &c.indexedTailScratch.stage {
+		*stage = primaryTailSplitStage{}
+	}
 	c.endReaderFence()
 }
 
@@ -1171,12 +1195,13 @@ func (c *Table) primaryTailSplitLeafIndex(bucket storeio.BucketID) int {
 func (c *Table) primaryTailBatchCandidate(
 	state *fileStoreState, conditional bool,
 ) bool {
-	if c == nil || state == nil || !conditional || c.journalReplaying ||
+	indexed := !conditional && c != nil && state != nil && c.canSplitIndexedOverlay()
+	if c == nil || state == nil || (!conditional && !indexed) || c.journalReplaying ||
 		state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf ||
-		c.checkpointGroup.Load() == nil || state.root.IndexCount != 0 ||
+		!indexed && (c.checkpointGroup.Load() == nil || state.root.IndexCount != 0) ||
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
-		c.options.OpaqueValues || c.primaryUnifiedOverlay == nil ||
-		c.primaryUnifiedOverlay.hasPending() ||
+		!indexed && c.options.OpaqueValues || c.primaryUnifiedOverlay == nil ||
+		c.primaryUnifiedOverlay.hasPending() && (!indexed || !c.absorbOverlayOnCOW || c.primaryUnifiedOverlay.bucketCount.Load() != 1) ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		len(c.primaryMutationAdmitted) != 0 ||
 		len(c.batchPrimaryAdmitted) != 0 ||
@@ -1227,4 +1252,97 @@ func (c *Table) primaryTailBatchCandidate(
 		return false
 	}
 	return true
+}
+
+// Keep the published lineage untouched until the record is durable.
+// Readers own router snapshots and page leases, never these writer buffers.
+const indexedTailLimit = 16
+
+type indexedTailScratch struct {
+	lineage [2]primaryTailSplitLineage
+	leaves  [2][indexedTailLimit]primaryTailSplitLeaf
+	stage   primaryTailSplitStage
+	retired [1]storeio.PageRef
+}
+
+func (c *Table) nextIndexedTail() *primaryTailSplitLineage {
+	if c.indexedTailScratch == nil {
+		c.indexedTailScratch = new(indexedTailScratch)
+	}
+	s := c.indexedTailScratch
+	i := 0
+	if c.primaryTailSplit == &s.lineage[0] {
+		i = 1
+	}
+	clear(s.leaves[i][:])
+	s.lineage[i] = primaryTailSplitLineage{leaves: s.leaves[i][:0]}
+	return &s.lineage[i]
+}
+
+func (c *Table) tailStage(retire storeio.PageRef) *primaryTailSplitStage {
+	var stage *primaryTailSplitStage
+	if c.primaryExactActive() {
+		s := c.indexedTailScratch
+		stage = &s.stage
+		*stage = primaryTailSplitStage{}
+		s.retired[0] = retire
+		if retire != (storeio.PageRef{}) {
+			stage.retireAtPublish = s.retired[:]
+		}
+	} else {
+		stage = new(primaryTailSplitStage)
+		if retire != (storeio.PageRef{}) {
+			stage.retireAtPublish = []storeio.PageRef{retire}
+		}
+	}
+	return stage
+}
+
+var errIndexedTailRetry = errors.New("retry indexed append with physical split")
+
+// stageIndexedTail only accepts strictly increasing inserts after a
+// densely slotted prefix. A split must leave every old slot in place.
+// Thus only the incoming rows need posting deltas. The normal kind-3 WAL
+// fence precedes publication, and checkpoint writes the descendants and
+// their matching exact root together before journal recycling.
+func (c *Table) stageIndexedTail(state *fileStoreState, split bool) (stagedPrimaryBatch, error) {
+	leaf := &c.batchPrimaryLeaves[0]
+	if !leaf.tailAppendOnly || leaf.applied != len(c.batchPrimaryMutations) ||
+		leaf.docDelta != leaf.applied || leaf.applied > storeio.CommonPrimaryLeafWideSlots ||
+		(split && c.primaryTailSplit != nil && len(c.primaryTailSplit.leaves) >= indexedTailLimit) {
+		return stagedPrimaryBatch{}, errIndexedTailRetry
+	}
+	var err error
+	generation := state.root.Generation + 1
+	var stage stagedPrimaryBatch
+	if split {
+		stage, err = c.preparePrimaryTailBatchSplitLocked(state, generation)
+	} else {
+		stage, err = c.preparePrimaryTailBatchUpdateLocked(state, generation)
+	}
+	if errors.Is(err, ErrCheckpointGroupPressure) {
+		return stagedPrimaryBatch{}, errIndexedTailRetry
+	}
+	if err != nil {
+		return stagedPrimaryBatch{}, err
+	}
+	// planPrimaryBatch sorted the mutations by key, and the splitter
+	// proved that the new range starts at exactly the first new key.
+	tail := &c.batchPrimaryLeaves[len(c.batchPrimaryLeaves)-1]
+	for i := range c.batchPrimaryMutations {
+		m := &c.batchPrimaryMutations[i]
+		m.resident = tail.resident
+		m.oldSlot = uint8(tail.finalLen - len(c.batchPrimaryMutations) + i)
+		m.capturedOldRaw = false
+	}
+	var pressure bool
+	stage.preparedExact, pressure, err = c.preparePrimaryBatchExactOverlayDeltas(generation)
+	if pressure || err != nil {
+		c.unwindStagedPrimaryBatch(&stage)
+		if err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+		return stagedPrimaryBatch{}, errIndexedTailRetry
+	}
+	return stage, nil
 }

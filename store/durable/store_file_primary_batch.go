@@ -365,6 +365,33 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 func (c *Table) stagePrimaryBatchLocked(
 	batch *WriteBatch,
 ) (stagedPrimaryBatch, error) {
+	// Repeated snapshots can seal every batch without advancing the
+	// durable recovery floor. If those folds have exhausted the epoch
+	// reuse pool, let the next split advance the physical root. A single
+	// continuous append window can still extend its existing lineage.
+	if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained &&
+		c.primaryTailSplit == nil && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
+		c.primaryTailFallbackOnce = true
+	}
+	// A tail can run out of journal, posting or page capacity. Fold
+	// the published window once, then retry from its new physical root.
+	// A second miss uses the general splitter without another tail attempt.
+	staged, err := c.stagePrimaryBatchForJournalLocked(batch, false)
+	if err != errIndexedTailRetry {
+		return staged, err
+	}
+	c.absorbOverlayOnCOW = false
+	if c.primaryTailSplit != nil {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+		staged, err = c.stagePrimaryBatchForJournalLocked(batch, false)
+		if err != errIndexedTailRetry {
+			return staged, err
+		}
+		c.absorbOverlayOnCOW = false
+	}
+	c.primaryTailFallbackOnce = true
 	return c.stagePrimaryBatchForJournalLocked(batch, false)
 }
 
@@ -907,6 +934,13 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		); err != nil {
 			return stagedPrimaryBatch{}, true, false, err
 		}
+	} else if c.syncJournalLane() {
+		// An append window can now outlive the allocated journal. Reserve
+		// the record before overlay admission, while a checkpoint and replan
+		// are still safe. A later append failure poisons the writer.
+		if err := c.ensurePrimaryBatchJournalRoom(c.batchJournalEntries); err != nil {
+			return stagedPrimaryBatch{}, true, false, err
+		}
 	}
 	if c.state.Load() != state {
 		return stagedPrimaryBatch{}, false, false, nil
@@ -1415,7 +1449,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 		return stagedPrimaryBatch{}, err
 	}
-	if c.primaryTailSplit != nil && !conditional {
+	if c.primaryTailSplit != nil && !conditional && !c.canSplitIndexedOverlay() {
 		// A lineaged source has one representative physical parent and several
 		// current resident descendants. Ordinary writes cannot extend that
 		// conditional-only state, so fold it before entering the established lane.
@@ -1488,9 +1522,13 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 				return stagedPrimaryBatch{}, err
 			}
 		}
-		tailCandidate := !c.isColumnar() && !c.absorbOverlayOnCOW && !suppressTailOnce &&
+		tailCandidate := conditional && !c.isColumnar() && !c.absorbOverlayOnCOW && !suppressTailOnce &&
 			c.primaryTailBatchCandidate(state, conditional)
-		if c.primaryTailSplit != nil && !tailCandidate {
+		indexedTail := !conditional && !suppressTailOnce && c.primaryTailBatchCandidate(state, false)
+		if c.primaryTailSplit != nil && !conditional && !indexedTail {
+			return stagedPrimaryBatch{}, errIndexedTailRetry
+		}
+		if c.primaryTailSplit != nil && !tailCandidate && !indexedTail {
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 		}
 		// Validate the complete final image before leaf rendering or structural
@@ -1518,6 +1556,9 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, ErrBatchTooLarge
 		}
 		splitKey, generation, buildErr := c.buildPrimaryBatchLeaves(state)
+		if indexedTail && (errors.Is(buildErr, ErrPrimaryLeafSplitRequired) || buildErr == nil && c.primaryTailSplit != nil) {
+			return c.stageIndexedTail(state, buildErr != nil)
+		}
 		if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
 			lastErr = buildErr
 			wasAbsorb := c.absorbOverlayOnCOW
@@ -2216,7 +2257,17 @@ func (c *Table) ensurePrimaryBatchCapacityWithPolicy(
 		return checkpointed, err
 	}
 	var journalErr error
-	if conditional {
+	if !conditional && !checkpointOnPressure {
+		// The indexed append lane may neither checkpoint nor grow the
+		// journal between proving the source and admitting its replacement.
+		plan, err := c.journal.PrepareBatch(c.batchJournalEntries)
+		if err != nil {
+			return false, err
+		}
+		if !c.journal.PreparedBatchFitsAllocated(plan) {
+			return false, ErrCheckpointGroupPressure
+		}
+	} else if conditional {
 		if checkpointOnPressure {
 			journalErr = c.ensurePrimaryBatchConditionalJournalRoom(c.batchJournalEntries)
 		} else {
@@ -2532,6 +2583,16 @@ func (c *Table) buildPrimaryBatchLeaf(
 		leaf.tailLineageIndex == len(lineage.leaves)-1 {
 		tailAppendOnly = c.validatePrimaryTailAppendOnly(leaf, baseRows) == nil
 	}
+	if c.canSplitIndexedOverlay() {
+		tailAppendOnly = c.validatePrimaryTailAppendOnly(leaf, baseRows) == nil
+		for i := range baseRows {
+			if int(baseRows[i].Slot) != i {
+				tailAppendOnly = false
+				break
+			}
+		}
+		leaf.tailAppendOnly = tailAppendOnly
+	}
 	if replayStableSlots {
 		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
 			if !c.batchPrimaryMutations[mutationAt].found {
@@ -2633,7 +2694,7 @@ func (c *Table) buildPrimaryBatchLeaf(
 	leaf.imageOffset = len(c.batchPrimaryLeafArena)
 	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
 	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
-	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW {
+	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW && c.primaryTailSplit == nil {
 		// Slot-rewriting batch on an indexed table: retain the base
 		// page so exact preparation can diff contributions. Overlay-absorbed
 		// leaves keep the whole-bucket rebase (the base image alone no

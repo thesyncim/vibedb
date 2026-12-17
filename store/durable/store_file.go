@@ -554,6 +554,7 @@ type Table struct {
 	primaryPendingParents      []filePrimaryPendingParent
 	primaryParentBudget        int
 	primaryTailSplit           *primaryTailSplitLineage
+	indexedTailScratch         *indexedTailScratch
 	// primaryTailRetiredRouterBytes tracks immutable resident-router roots that
 	// an already admitted reader may still hold. The existing reader fence clears
 	// this charge when the last such reader is gone, even if no page ref needed

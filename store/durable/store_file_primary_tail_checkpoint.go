@@ -61,7 +61,7 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 		return nil, fmt.Errorf("%w: primary tail split checkpoint state", storeio.ErrInvalidWrite)
 	}
 	lineage := c.primaryTailSplit
-	if lineage == nil || c.journalReplaying || c.primaryExactActive() ||
+	if lineage == nil || c.journalReplaying ||
 		len(c.primaryPendingParents) != 1 || len(lineage.leaves) < 2 {
 		return nil, fmt.Errorf("%w: primary tail split checkpoint state", storeio.ErrInvalidWrite)
 	}
