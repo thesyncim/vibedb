@@ -228,6 +228,7 @@ func (t *tempTable) publishFKs(key string) {
 
 func (c *conn) memoryFKPlan() *fkMutationPlan {
 	p := newFKMutationPlan(c.temps.fkSchema(), nil, c.activeSeqProvider())
+	p.memoryConn = c
 	p.memory = c.temps
 	return p
 }
@@ -236,6 +237,12 @@ func (c *conn) memoryFKPlan() *fkMutationPlan {
 // statement-local changes, so forward self references and multi-row deletes
 // are checked against the final statement state.
 func (p *fkMutationPlan) commitMemory(ctx context.Context) error {
+	if p.actions != nil {
+		return p.applyTriggeredMemory(ctx)
+	}
+	return p.applyMemoryRows(ctx)
+}
+func (p *fkMutationPlan) applyMemoryRows(ctx context.Context) error {
 	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
 		return err
 	}

@@ -32,7 +32,10 @@ batches and a subset of PL/pgSQL. Stored procedures can run static
 mutations in branches and loops. RF3 shares procedure definitions across
 gateways. [Row triggers](reference/sql.md#row-validation-triggers)
 support `OLD` and `NEW`, delete guards, conditional rewrites and nested
-audit inserts in memory, on disk and in RF3. Test migrations that rely on
+audit inserts in memory, on disk and in RF3. [Statement triggers and
+cascades](reference/sql.md#statement-triggers-and-cascades) support
+command audits and child row actions. Trigger functions support bounded
+integer loops and scalar locals. Test migrations that rely on
 PostgreSQL type coercion, length limits, triggers or partitioned tables
 before adopting a build.
 

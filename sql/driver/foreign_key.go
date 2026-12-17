@@ -873,16 +873,19 @@ type fkMatchedRow struct {
 // tables in memory, validates all constraints, and then commits atomically
 // (via single-table Update, multi-table durable.UpdateTables, or tx staging).
 type fkMutationPlan struct {
-	memory      *tempCatalog
-	db          *database
-	tx          *tx // nil in autocommit
-	seqProvider query.SequenceProvider
-	snapshots   map[string]*durable.Snapshot
-	edits       map[string]map[string]*fkPlannedEdit
-	editOrder   map[string][]string
-	dirtyTables []string
-	dirtySet    map[string]struct{}
-	insertTape  []vibejson.IndexEntry
+	triggerOwner *stmt
+	memoryConn   *conn
+	actions      *cascadeActions
+	memory       *tempCatalog
+	db           *database
+	tx           *tx // nil in autocommit
+	seqProvider  query.SequenceProvider
+	snapshots    map[string]*durable.Snapshot
+	edits        map[string]map[string]*fkPlannedEdit
+	editOrder    map[string][]string
+	dirtyTables  []string
+	dirtySet     map[string]struct{}
+	insertTape   []vibejson.IndexEntry
 }
 
 func newFKMutationPlan(db *database, transaction *tx, seqProvider query.SequenceProvider) *fkMutationPlan {
@@ -1425,24 +1428,28 @@ func (p *fkMutationPlan) propagateDelete(
 		case fkActionNoAction, fkActionRestrict:
 			return fkReferencingError(parentName, ref.fk.Name, ref.childTable)
 		case fkActionCascade:
-			// Cascade plans do not own a trigger execution context. Never
-			// bypass a child DELETE validator or audit action.
 			target, err := p.getTable(ref.childTable)
 			if err != nil {
 				return err
 			}
-			if hasDeleteTriggers(target.meta) {
-				return errTriggerShape
-			}
 			for _, child := range children {
 				// Skip if already deleted in an earlier branch of this cascade.
-				if _, stillPresent, err := p.effectiveDoc(ref.childTable, child.key); err != nil {
+				old, stillPresent, err := p.effectiveDoc(ref.childTable, child.key)
+				if err != nil {
 					return err
 				} else if !stillPresent {
 					continue
 				}
-				p.recordEdit(ref.childTable, child.key, child.doc, nil, true, true)
-				if err := p.propagateDelete(ctx, ref.childTable, child.doc, depth+1); err != nil {
+				if hasDeleteTriggers(target.meta) {
+					if _, err := rewriteTriggerImagesInto(nil, target.meta, nil, old, sqlast.TriggerDelete, 0); err != nil {
+						return err
+					}
+					if err := p.queueCascade(target.meta, sqlast.TriggerDelete, old, nil); err != nil {
+						return err
+					}
+				}
+				p.recordEdit(ref.childTable, child.key, old, nil, true, true)
+				if err := p.propagateDelete(ctx, ref.childTable, old, depth+1); err != nil {
 					return err
 				}
 			}
@@ -1650,6 +1657,12 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err != nil {
 				return err
 			}
+			if hasTriggerActions(childTable.meta) {
+				patched, err = rewriteTriggerImagesInto(nil, childTable.meta, patched, curDocClone, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
+				if err != nil {
+					return err
+				}
+			}
 			patched, err = applyGeneratedColumns(patched, childTable.meta, limits.MaxDocumentBytes, false)
 			if err != nil {
 				return err
@@ -1657,7 +1670,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err := validateDocument(childTable.schema, patched, limits.MaxDocumentBytes, &p.insertTape); err != nil {
 				return err
 			}
-			if err := validateCheckConstraints(childTable.meta, patched); err != nil {
+			if err := validateAfterBeforeRow(childTable.meta, patched); err != nil {
 				return err
 			}
 			newKey := child.key
@@ -1698,6 +1711,11 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			p.recordEdit(childName, w.newKey, nil, w.patched, false, false)
 		} else {
 			p.recordEdit(childName, w.oldKey, w.curDoc, w.patched, false, true)
+		}
+		if hasTriggerActions(childTable.meta) {
+			if err := p.queueCascade(childTable.meta, sqlast.TriggerUpdate, w.curDoc, w.patched); err != nil {
+				return err
+			}
 		}
 		nextUpdates = append(nextUpdates, fkRowUpdate{oldDoc: w.curDoc, newDoc: w.patched})
 	}
@@ -2258,7 +2276,7 @@ func (t *tx) commitTxStagedWithFK(
 	ctx context.Context,
 	tableName string,
 	state *txTable,
-	staged []stagedTxMutation,
+	staged []stagedTxMutation, owner *stmt,
 ) (bool, error) {
 	if len(staged) == 0 {
 		return false, nil
@@ -2280,6 +2298,7 @@ func (t *tx) commitTxStagedWithFK(
 	defer t.conn.db.mu.RUnlock()
 
 	plan := newFKMutationPlan(t.conn.db, t, &t.conn.seqSession)
+	plan.triggerOwner = owner
 	defer plan.close()
 
 	var deletedDocs [][]byte
@@ -2313,6 +2332,9 @@ func (t *tx) commitTxStagedWithFK(
 				return true, err
 			}
 		}
+	}
+	if plan.actions != nil {
+		return true, plan.applyTriggeredTx(ctx)
 	}
 	return true, plan.applyToTx(ctx)
 }

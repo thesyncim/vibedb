@@ -92,4 +92,50 @@ END; $$`, false)
 	check("CALL public.pgdiff_range(3,5,false)", true)
 	check(rows, false)
 	check("DROP PROCEDURE public.pgdiff_range(INTEGER,INTEGER,BOOLEAN)", false)
+
+	// One entry per event, including zero affected rows. A repeated event
+	// conflicts on the audit key and must undo every row of the statement.
+	check("CREATE TABLE pgdiff_events (op TEXT PRIMARY KEY, source TEXT, scope TEXT, timing TEXT, binding TEXT)", false)
+	check(`CREATE FUNCTION public.pgdiff_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+ INSERT INTO pgdiff_events(op,source,scope,timing,binding) VALUES (TG_OP,TG_TABLE_NAME,TG_LEVEL,TG_WHEN,TG_NAME);
+ RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER record_op AFTER INSERT OR UPDATE OR DELETE ON pgdiff_log FOR EACH STATEMENT EXECUTE FUNCTION public.pgdiff_audit()", false)
+	check("UPDATE pgdiff_log SET id=77 WHERE id=12345", false)
+	check("DELETE FROM pgdiff_log WHERE id=12345", false)
+	check("INSERT INTO pgdiff_log(id) VALUES(81),(82)", false)
+	check("INSERT INTO pgdiff_log(id) VALUES(83),(84)", true)
+	check(rows, false)
+	check("SELECT op,source,scope,timing,binding FROM pgdiff_events ORDER BY op", false)
+	check("DROP TRIGGER record_op ON pgdiff_log", false)
+	check("DROP FUNCTION public.pgdiff_audit()", false)
+
+	check("CREATE TABLE pgdiff_parent (id INTEGER PRIMARY KEY)", false)
+	check("CREATE TABLE pgdiff_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pgdiff_parent(id) ON DELETE CASCADE, n INTEGER)", false)
+	check("CREATE TABLE pgdiff_removed (id INTEGER PRIMARY KEY, n INTEGER)", false)
+	check(`CREATE FUNCTION public.pgdiff_adjust() RETURNS trigger LANGUAGE plpgsql AS $$
+ DECLARE total INTEGER := NEW.n;
+ BEGIN
+ FOR i IN 1..3 LOOP total := total+i; END LOOP;
+ NEW.n := total;
+ RETURN NEW;
+ END; $$`, false)
+	check("CREATE TRIGGER adjust BEFORE INSERT ON pgdiff_child FOR EACH ROW EXECUTE FUNCTION public.pgdiff_adjust()", false)
+	check(`CREATE FUNCTION public.pgdiff_archive() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+ INSERT INTO pgdiff_removed(id,n) VALUES (OLD.id,OLD.n);
+ RETURN NULL;
+ END; $$`, false)
+	check("CREATE TRIGGER archive AFTER DELETE ON pgdiff_child FOR EACH ROW EXECUTE FUNCTION public.pgdiff_archive()", false)
+	check("INSERT INTO pgdiff_parent(id) VALUES(1)", false)
+	check("INSERT INTO pgdiff_child(id,pid,n) VALUES(10,1,1),(11,1,2)", false)
+	check("INSERT INTO pgdiff_removed(id,n) VALUES(11,99)", false)
+	check("DELETE FROM pgdiff_parent WHERE id=1", true)
+	check("SELECT id FROM pgdiff_parent", false)
+	check("SELECT id,n FROM pgdiff_child ORDER BY id", false)
+	check("SELECT id,n FROM pgdiff_removed ORDER BY id", false)
+	check("DELETE FROM pgdiff_removed WHERE id=11", false)
+	check("DELETE FROM pgdiff_parent WHERE id=1", false)
+	check("SELECT id,n FROM pgdiff_removed ORDER BY id", false)
 }

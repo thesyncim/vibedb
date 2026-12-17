@@ -336,10 +336,11 @@ var nextCatalogLayoutEpochVersion atomic.Uint64
 // generation map are rebuilt once and then never mutated. Its separate identity
 // has no counter to wrap and no wall-clock dependency.
 type catalogLayoutEpoch struct {
-	identity *catalogLayoutIdentity
-	version  uint64
-	tables   map[string]transactionTableLayout
-	views    map[string]*viewMeta
+	fkTriggerTargets map[string]bool
+	identity         *catalogLayoutIdentity
+	version          uint64
+	tables           map[string]transactionTableLayout
+	views            map[string]*viewMeta
 }
 
 func newCatalogLayoutEpoch(
@@ -354,6 +355,9 @@ func newCatalogLayoutEpoch(
 		epoch.tables = make(map[string]transactionTableLayout, len(tables))
 		for name, table := range tables {
 			limits, err := tableMutationLimits(table)
+			if len(table.meta.Triggers) > 0 && len(table.meta.ForeignKeys) > 0 {
+				epoch.addCascadeParents(tables, table)
+			}
 			epoch.tables[name] = transactionTableLayout{
 				incarnation:   table,
 				primaryKey:    table.meta.PrimaryKey,

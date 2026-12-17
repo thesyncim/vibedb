@@ -651,3 +651,22 @@ func BenchmarkFlatInsertRawValueScratch(b *testing.B) {
 }
 
 var flatInsertBenchmarkSink []byte
+
+func TestFlatInsertLiteralScratch(t *testing.T) {
+	stmt, err := query.PrepareDML("INSERT INTO audit(id, n) VALUES ('audit''s key', 42)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	insert := stmt.Tree().Insert
+	dst := make([]byte, 0, 64)
+	allocs := testing.AllocsPerRun(1000, func() {
+		dst, err = encodeFlatInsertDocumentInto(dst[:0], stmt.InsertFlatFieldOrdinals(), stmt.InsertFlatKeyJSONBytes(), insert, &insert.Rows[0], nil, 1024, false, nil)
+		if err != nil {
+			panic(err)
+		}
+	})
+	if allocs != 0 || string(dst) != `{"id":"audit's key","n":42}` {
+		t.Fatalf("literal insert got %s, %.2f allocations", dst, allocs)
+	}
+}

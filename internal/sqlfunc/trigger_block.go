@@ -18,7 +18,13 @@ func compileTriggerBlock(body string) (*Trigger, error) {
 	p := triggerParser{lexer: lexer{src: body}}
 	tr := &Trigger{Body: body}
 	p.advance()
+	if p.tok.isKeyword("DECLARE") {
+		return compileTriggerVM(body)
+	}
 	p.require("BEGIN")
+	if p.tok.isKeyword("FOR") {
+		return compileTriggerVM(body)
+	}
 	p.triggerBlock(tr, 0)
 	if p.err != nil {
 		return nil, p.err

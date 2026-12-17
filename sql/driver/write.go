@@ -2836,11 +2836,17 @@ func encodeFlatInsertDocument(
 	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false, nil)
 }
 
-// A prepared numeric literal already has a stable string header in the AST.
+// Prepared numeric and string literals have stable string headers in the AST.
 // Borrow it during both the capacity pass and encoding instead of boxing it.
 func flatInsertOperand(op *sqlast.Operand, args []any, meta *tableMeta, column string) (any, error) {
-	if op.Kind == sqlast.OperandNumber {
+	switch op.Kind {
+	case sqlast.OperandNumber:
 		return (*query.Number)(&op.Text), nil
+	case sqlast.OperandString:
+		// Keep JSON null coercion in operandValueWithValidation.
+		if op.Text != "null" {
+			return &op.Text, nil
+		}
 	}
 	return operandValueWithValidation(*op, args, false, false, meta, column)
 }

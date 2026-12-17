@@ -2463,16 +2463,22 @@ func (c *conn) execInsertTemp(
 	}
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
+	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerInsert)
 	if actions {
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
 		}
-		if after && c.triggerDepth == 0 {
+		if (after || statement) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
 				return nil, err
 			}
 			defer func() { resultErr = c.finishMemoryTrigger(tx, resultErr) }()
+		}
+		if statement {
+			if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerInsert, false); err != nil {
+				return nil, err
+			}
 		}
 	}
 	limits := tempMutationLimits()
@@ -2506,7 +2512,7 @@ func (c *conn) execInsertTemp(
 		}
 	}
 
-	if c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
+	if !actions && c.memory != nil && c.triggerDepth == 0 && returning == nil && s.insertSource == nil {
 		if ok, err := s.insertColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -2806,6 +2812,7 @@ func (c *conn) execInsertTemp(
 
 	if plannedFK {
 		plan := c.memoryFKPlan()
+		plan.triggerOwner = s
 		var updates []fkRowUpdate
 		for _, k := range fkKeys {
 			old := tbl.rows.get(k)
@@ -2828,6 +2835,11 @@ func (c *conn) execInsertTemp(
 			if err := s.fireLocalTrigger(ctx, staged.meta, doc, nil, sqlast.TriggerInsert); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if statement {
+		if err := s.fireLocalStatementTrigger(ctx, staged.meta, sqlast.TriggerInsert, true); err != nil {
+			return nil, err
 		}
 	}
 	if !c.inActiveTx() && c.triggerDepth == 0 {
@@ -2853,19 +2865,25 @@ func (c *conn) execUpdateTemp(
 	}
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
+	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
 	if actions {
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
 		}
-		if after && c.triggerDepth == 0 {
+		if (after || statement) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
 				return nil, err
 			}
 			defer func() { resultErr = c.finishMemoryTrigger(tx, resultErr) }()
 		}
+		if statement {
+			if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerUpdate, false); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
+	if !actions && tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
 		if n, ok, err := s.updateColumns(ctx, tbl, args); err != nil {
 			return nil, err
 		} else if ok {
@@ -3012,10 +3030,16 @@ func (c *conn) execUpdateTemp(
 
 	var plan *fkMutationPlan
 	var updates []fkRowUpdate
-	if tbl.incoming > 0 || len(tbl.fks) != 0 {
-		plan = c.memoryFKPlan()
+	// A zero-row UPDATE still fires statement effects. Reuse the current
+	// table and skip cloning the directory when there is nothing to stage.
+	staged := tbl
+	if len(candidates) != 0 {
+		if tbl.incoming > 0 || len(tbl.fks) != 0 {
+			plan = c.memoryFKPlan()
+			plan.triggerOwner = s
+		}
+		staged = tbl.cloneRows()
 	}
-	staged := tbl.cloneRows()
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
 	for i := range candidates {
@@ -3109,6 +3133,11 @@ func (c *conn) execUpdateTemp(
 			}
 		}
 	}
+	if statement {
+		if err := s.fireLocalStatementTrigger(ctx, staged.meta, sqlast.TriggerUpdate, true); err != nil {
+			return nil, err
+		}
+	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}
@@ -3129,6 +3158,28 @@ func (c *conn) execDeleteTemp(
 	tbl, _, _ := c.temps.lookup(tree.Table)
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	actions := hasDeleteTriggers(tbl.meta)
+	after := actions && hasAfterTriggers(tbl.meta)
+	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerDelete)
+	var deferredDelete bool
+	if actions {
+		if err := checkTriggerShape(s); err != nil {
+			return nil, err
+		}
+		if (after || statement) && c.triggerDepth == 0 {
+			mark, err := s.beginMemoryTrigger(tbl)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { resultErr = c.finishMemoryTrigger(mark, resultErr) }()
+			deferredDelete = len(mark.tables) > 0
+		}
+		if statement {
+			if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerDelete, false); err != nil {
+				return nil, err
+			}
+		}
 	}
 	limits := tempMutationLimits()
 
@@ -3177,8 +3228,6 @@ func (c *conn) execDeleteTemp(
 		}
 	}
 
-	actions := hasDeleteTriggers(tbl.meta)
-	after := actions && hasAfterTriggers(tbl.meta)
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
 	if actions || returning != nil {
@@ -3212,28 +3261,18 @@ func (c *conn) execDeleteTemp(
 		*returned = cursor
 	}
 
-	if after && len(returningDocs) > 0 {
-		mark, err := s.beginMemoryTrigger(tbl)
-		if err != nil {
+	if deferredDelete {
+		// No static effect can observe this table. Keep the keys staged until
+		// all effects succeed, avoiding a copy of the source row directory.
+		if err := s.fireMemoryDeleteEffects(ctx, tbl.meta, returningDocs, after, statement); err != nil {
 			return nil, err
-		}
-		defer func() { resultErr = c.finishMemoryTrigger(mark, resultErr) }()
-		if len(mark.tables) > 0 {
-			// These static actions cannot read or write the source table.
-			// Stage the deletion as keys until all effects have succeeded.
-			// The final physical removal cannot fail and needs no directory copy.
-			for _, old := range returningDocs {
-				if err := s.fireLocalTrigger(ctx, tbl.meta, nil, old, sqlast.TriggerDelete); err != nil {
-					return nil, err
-				}
-			}
-			after = false
 		}
 	}
 	before := tbl.rows.count
 	var deleted int64
 	if tbl.incoming != 0 && len(keys) > 0 {
 		plan := c.memoryFKPlan()
+		plan.triggerOwner = s
 		for _, k := range keys {
 			plan.recordEdit(tbl.name, k, tbl.rows.get(k), nil, true, true)
 		}
@@ -3255,17 +3294,29 @@ func (c *conn) execDeleteTemp(
 		}
 		deleted = int64(before - tbl.rows.count)
 	}
-	if after {
-		for _, old := range returningDocs {
-			if err := s.fireLocalTrigger(ctx, tbl.meta, nil, old, sqlast.TriggerDelete); err != nil {
-				return nil, err
-			}
+	if !deferredDelete && (after || statement) {
+		if err := s.fireMemoryDeleteEffects(ctx, tbl.meta, returningDocs, after, statement); err != nil {
+			return nil, err
 		}
 	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}
 	return result{affected: deleted}, nil
+}
+
+func (s *stmt) fireMemoryDeleteEffects(ctx context.Context, meta *tableMeta, docs [][]byte, after, statement bool) error {
+	if after {
+		for _, old := range docs {
+			if err := s.fireLocalTrigger(ctx, meta, nil, old, sqlast.TriggerDelete); err != nil {
+				return err
+			}
+		}
+	}
+	if statement {
+		return s.fireLocalStatementTrigger(ctx, meta, sqlast.TriggerDelete, true)
+	}
+	return nil
 }
 
 func (c *conn) matchTempFilterKeys(

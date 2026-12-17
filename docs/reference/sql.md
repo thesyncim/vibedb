@@ -220,7 +220,7 @@ Keep that file with the database when moving files.
 Define triggers in autocommit mode on an in-memory or file-backed
 connection, or through an RF3 SQL gateway with coordinated DDL enabled.
 Choose `INSERT`, `UPDATE`, `DELETE` or an event list joined by `OR`.
-Each trigger runs once per matching row. Use `NEW` for the proposed insert,
+Use `FOR EACH ROW` to run once per matching row. Use `NEW` for the proposed insert,
 `OLD` and `NEW` for an update, and `OLD` for the row being deleted.
 Existing rows stay unchanged. A raised exception rejects the statement
 with SQLSTATE `P0001`.
@@ -331,9 +331,58 @@ Writes between those two statements run without that trigger.
 
 Use plain `INSERT`, `UPDATE` and `DELETE` statements for trigger actions.
 RF3 uses interactive transactions. Nested triggers have a depth limit of
-32. Exceeding it aborts the statement. Trigger actions on foreign key
-cascades, statement triggers, dynamic SQL, loops inside trigger functions
-and arbitrary PL/pgSQL bodies are unsupported.
+32. Exceeding it aborts the statement.
+
+### Statement triggers and cascades
+
+Use `FOR EACH STATEMENT` (the default when you omit `FOR EACH`) to run
+once even when a write matches zero rows. A statement trigger has no
+`OLD` or `NEW` row. End its function with `RETURN NULL`. This example
+records one entry per command, including a multi-row insert.
+
+```sql
+CREATE TABLE payment_events (operation TEXT, source TEXT, scope TEXT);
+CREATE FUNCTION record_command() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO payment_events(operation, source, scope)
+    VALUES (TG_OP, TG_TABLE_NAME, TG_LEVEL);
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER payment_commands AFTER INSERT OR UPDATE OR DELETE ON payment
+  FOR EACH STATEMENT EXECUTE FUNCTION record_command();
+```
+
+Static audit inserts accept `TG_OP`, `TG_TABLE_NAME`, `TG_LEVEL`, `TG_NAME`
+and `TG_WHEN` as standalone values. The binding supplies the trigger name,
+table, scope and timing. The event selects the operation at execution.
+
+Foreign-key actions such as `ON UPDATE CASCADE` and `ON DELETE CASCADE`
+run child row triggers and dispatch statement triggers once per affected
+child table and event in a nonempty cascade batch. An audit failure rolls
+back the parent write and child changes together.
+
+### Trigger function loops
+
+A function that starts with scalar declarations or a leading integer
+`FOR` loop can use the procedure interpreter. For example, this body adds
+six to the proposed amount in a `BEFORE` row trigger.
+
+```sql
+DECLARE total INTEGER := NEW.amount;
+BEGIN
+  FOR i IN 1..3 LOOP
+    total := total + i;
+  END LOOP;
+  NEW.amount := total;
+  RETURN NEW;
+END;
+```
+
+This path supports one distinct rewrite target or static audit inserts.
+Keep rewrites and inserts in separate functions. The interpreter limits
+loops to 100,000 iterations. Trigger context constants in loops, dynamic
+SQL, transition tables and exception handlers remain unsupported.
 
 ## UPDATE, DELETE, and MERGE
 
@@ -540,7 +589,7 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   tables / 256 docs / ~64 MiB; default result 100,000 rows / 64 MiB.
 - **Unsupported:** `REPLACE`, file-path `COPY`, `VACUUM`, `REINDEX`, `CLUSTER`,
   `LOCK`, `COMMENT`, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`,
-  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers beyond [supported row actions](#row-validation-triggers), and
+  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), triggers beyond [supported trigger actions](#row-validation-triggers), and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
 - [Graph queries](../api/sql.md#graph-queries) support directed distance, reachability and node counts over a bound local or distributed graph.

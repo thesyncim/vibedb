@@ -1345,18 +1345,40 @@ func (t *tx) execMutationCore(
 		actionMeta = state.incarnation.meta
 	}
 
-	// Do not grow stagedTxMutation for tables without triggers. OLD is
-	// needed beyond the BEFORE pass only by AFTER UPDATE or DELETE.
-	var prior txTriggerImages
-	after := false
+	// A BEFORE statement program may have already written to other tables
+	// when row selection, constraint checking or a later action fails. The
+	// outermost statement owns the undo boundary for its whole trigger tree.
+	var beforeStatement, afterStatement, after bool
 	if actionMeta != nil {
-		for _, tr := range actionMeta.Triggers {
-			if tr.After && (tr.Events&uint8(event) != 0 || tr.Events == 0 && event != sqlast.TriggerDelete) {
+		for i := range actionMeta.Triggers {
+			tr := &actionMeta.Triggers[i]
+			if !tr.matchesEvent(event) {
+				continue
+			}
+			switch {
+			case tr.Statement && tr.After:
+				afterStatement = true
+			case tr.Statement:
+				beforeStatement = true
+			case tr.After:
 				after = true
-				break
 			}
 		}
 	}
+	if beforeStatement {
+		if t.conn.triggerDepth == 0 {
+			if err := t.savepoint(triggerMark); err != nil {
+				return nil, err
+			}
+			defer func() { resultErr = finishTriggerMark(t, resultErr) }()
+		}
+		if err := prepared.fireLocalStatementTrigger(ctx, actionMeta, event, false); err != nil {
+			return nil, err
+		}
+	}
+	// Do not grow stagedTxMutation for tables without triggers. OLD is
+	// needed beyond the BEFORE pass only by AFTER UPDATE or DELETE.
+	var prior txTriggerImages
 	clear(t.staged)
 	staged := t.staged[:0]
 	var insertSourceAccount insertSelectStageAccount
@@ -1840,7 +1862,7 @@ func (t *tx) execMutationCore(
 				if _, err := rewriteTriggerImagesInto(nil, actionMeta, nil, old, event, limits.MaxDocumentBytes); err != nil {
 					return nil, err
 				}
-				if after {
+				if after || (afterStatement && returning != nil) {
 					if err := prior.add(old, limits.MaxBatchBytes); err != nil {
 						return nil, err
 					}
@@ -1898,22 +1920,32 @@ func (t *tx) execMutationCore(
 		return nil, err
 	}
 	after = after && len(staged) > 0
-	if after && t.conn.triggerDepth == 0 {
+	applyBeforeReturning := after || afterStatement
+	if applyBeforeReturning && !beforeStatement && t.conn.triggerDepth == 0 {
 		if err := t.savepoint(triggerMark); err != nil {
 			return nil, err
 		}
 		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
 	}
-	if after {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
+	if applyBeforeReturning {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, prepared); err != nil {
 			return nil, err
 		} else if !handled {
 			t.applyResolvedMutations(state, staged)
 		}
 		// Nested statements must not reuse the outer batch backing slice.
 		t.staged = nil
-		for i, row := range staged {
-			if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, prior.get(i), event); err != nil {
+		if after {
+			for i, row := range staged {
+				if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, prior.get(i), event); err != nil {
+					return nil, err
+				}
+			}
+		}
+		// AFTER STATEMENT follows all AFTER ROW actions and runs once even
+		// when the predicate selected no rows.
+		if afterStatement {
+			if err := prepared.fireLocalStatementTrigger(ctx, actionMeta, event, true); err != nil {
 				return nil, err
 			}
 		}
@@ -1934,7 +1966,7 @@ func (t *tx) execMutationCore(
 				break
 			}
 			var document []byte
-			if statement.Kind() == query.DMLDelete && after {
+			if statement.Kind() == query.DMLDelete && applyBeforeReturning {
 				document = prior.get(i)
 			} else if statement.Kind() == query.DMLDelete {
 				raw, found, err := state.appendRaw(t.conn.pointRaw[:0], staged[i].key)
@@ -1979,8 +2011,8 @@ func (t *tx) execMutationCore(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if !after {
-		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
+	if !applyBeforeReturning {
+		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged, prepared); err != nil {
 			return nil, err
 		} else if !handled {
 			t.applyResolvedMutations(state, staged)

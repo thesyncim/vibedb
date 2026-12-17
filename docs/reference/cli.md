@@ -66,7 +66,7 @@ vibedb import (--db <path> | --dsn <postgres://...>) \
   [--progress] [--json] [dump.sql | -]
 ```
 
-The embedded driver supports [row triggers](sql.md#row-validation-triggers)
+The embedded driver supports [row and statement triggers](sql.md#row-validation-triggers)
 for validation, field rewrites and audit inserts.
 Unsupported trigger definitions and `ALTER TABLE ... ENABLE/DISABLE TRIGGER`
 stop the import by default. Outside an explicit transaction,

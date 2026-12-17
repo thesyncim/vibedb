@@ -54,6 +54,9 @@ func (c *conn) triggerAutocommit(ctx context.Context, mutation *query.DMLStateme
 }
 
 func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
+	if (m.Kind() == query.DMLUpdate || m.Kind() == query.DMLDelete) && c.db.fkTriggerTargetLocked(m.Table()) {
+		return true
+	}
 	t := c.db.tables[m.Table()]
 	if m.Kind() == query.DMLDelete {
 		return t != nil && hasDeleteTriggers(t.meta)
@@ -126,6 +129,19 @@ func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old [
 	return err
 }
 
+func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, event ast.TriggerEvent, after bool) error {
+	if s.conn.triggerDepth >= 32 {
+		return errTriggerCycle
+	}
+	p := s.localTriggers()
+	p.ctx = ctx
+	s.conn.triggerDepth++
+	err := fireStatementTriggers(meta, event, after, p.callback)
+	s.conn.triggerDepth--
+	p.ctx = nil
+	return err
+}
+
 // All nested actions use the root statement's undo boundary. INSERT appends
 // rows and UPDATE publishes a staged replacement. Capture the old table and
 // append position once for each reachable target, including shared leaves.
@@ -166,12 +182,12 @@ func (p *localTriggerPlan) collectMemoryTargets(root *tempTable) bool {
 	tables := p.owner.conn.temps.tables
 	for j := 0; j < len(p.marks); j++ {
 		t := p.marks[j].table
-		if !hasAfterTriggers(t.meta) {
+		if len(t.meta.Triggers) == 0 {
 			continue
 		}
 		checks := t.meta.compiledConstraintsFor().checks
 		for i, tr := range t.meta.Triggers {
-			if !tr.After || checks[i].action == nil {
+			if (!tr.After && !tr.Statement) || checks[i].action == nil {
 				continue
 			}
 			fn := checks[i].action.fn
