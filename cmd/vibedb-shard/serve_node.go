@@ -16,6 +16,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -317,6 +318,10 @@ func runServeNode(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error PITR configuration: %v\n", err)
 		return 2
+	}
+	if err := dbimage.CheckManifest(*manifestPath); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	manifest, err := loadRF3Manifest(*manifestPath)
 	if err != nil {

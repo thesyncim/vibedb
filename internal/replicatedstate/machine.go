@@ -368,6 +368,13 @@ func OpenBundle(
 			snapshot, _ := cut.Table(m.relations[i].name)
 			relationRowsPresent = relationRowsPresent || snapshot.Len() != 0
 		}
+		if options.BootstrapRows != 0 && len(m.relations) == 1 {
+			snapshot, _ := cut.Table(m.relations[0].name)
+			if snapshot.Len() != options.BootstrapRows {
+				return nil, ErrStateCorrupt
+			}
+			relationRowsPresent = false
+		}
 		if sessionCount != 0 || slotCount != 0 || relationRowsPresent {
 			return nil, fmt.Errorf("%w: uninitialized system with durable rows", ErrStateCorrupt)
 		}

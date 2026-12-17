@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -41,6 +42,7 @@ const rf3SplitChildBootstrapData = "vibedb-rf3-split-child-bootstrap"
 // replicas. Artifact names and placement are fixed by the command so an unsafe
 // cross-directory publication cannot be requested.
 type prepareRF3Manifest struct {
+	image                 *dbimage.File
 	Root                  string                                    `json:"root"`
 	Distribution          string                                    `json:"distribution"`
 	Shard                 string                                    `json:"shard"`
@@ -442,7 +444,23 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 	}
 	var applyHandle *sqldriver.ReplicatedApply
 	var applyIdentity sqldriver.ReplicatedApplyIdentity
-	if nodeGroup != nil {
+	if input.image != nil {
+		if !pendingNode || nodeGroup != nil {
+			return closeBase(errPrepareRF3)
+		}
+		if err = database.Close(); err != nil {
+			return errors.Join(err, wal.Close())
+		}
+		// Only discard the empty placeholder just created in this private stage.
+		dst := filepath.Join(sqlPath+".tables", baseIdentity.UserStorage+".vjc")
+		if err = errors.Join(os.Remove(dst), os.Remove(dst+".rjournal")); err != nil {
+			return errors.Join(err, wal.Close())
+		}
+		database, applyHandle, applyIdentity, err = sqldriver.BootstrapImage(sqlPath, baseIdentity, bootstrap, apply, *input.image)
+		if err != nil {
+			return errors.Join(err, wal.Close())
+		}
+	} else if nodeGroup != nil {
 		applyHandle, applyIdentity, err = raftmember.OpenPreparedNodeApply(nodeGroup, database, authority, baseIdentity, apply)
 	} else if pendingNode {
 		applyHandle, applyIdentity, err = database.OpenReplicatedApply(baseIdentity, bootstrap, apply)
@@ -464,6 +482,11 @@ func provisionRF3MemberInto(input prepareRF3Manifest, destination string, nodeGr
 	}
 	if err := errors.Join(applyHandle.Close(), database.Close(), wal.Close()); err != nil {
 		return err
+	}
+	if input.image != nil {
+		if err := writePrepareRF3File(filepath.Join(stage, "image.sha256"), input.image.Digest[:], 0600); err != nil {
+			return err
+		}
 	}
 	baseRaw, err := baseIdentity.MarshalJSON()
 	if err != nil {

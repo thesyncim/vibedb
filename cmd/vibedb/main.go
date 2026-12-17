@@ -10,6 +10,9 @@ import (
 func main() { os.Exit(run(os.Args)) }
 
 func run(args []string) int {
+	if len(args) >= 2 && args[1] == "snapshot" {
+		return runSnapshot(args[2:])
+	}
 	if len(args) >= 2 && args[1] == "import" {
 		return runImport(args[2:])
 	}
@@ -18,6 +21,8 @@ func run(args []string) int {
 		return 2
 	}
 	switch args[2] {
+	case "promote":
+		return runPromotion(args[3:])
 	case "dev":
 		return runClusterDev(args[3:])
 	case "init-operator":
@@ -48,6 +53,8 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
+	fmt.Fprintln(os.Stderr, "  vibedb snapshot --root DIR (--db FILE | --restore NEW_DIR [--version ID])")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster promote --root DIR [--db FILE --table-schema FILE ... | --status | --cancel]")
 	fmt.Fprintln(os.Stderr, "  vibedb import (--db <path> | --dsn <postgres://...>) [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] [--skip-unsupported] [--progress] [--json] [dump.sql | -]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster dev --replicas 1|3 [--physical-nodes 3|6] [--pg-listen address | --pg-listens address,...] [--metrics-http-listens address,...] [--node-max-memory-bytes N] [--table-schema file ...] --root <absolute-path>")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster init-operator --ca-cert <pem> --ca-key <pem> (--trust-domain-from <cert.pem> | --cluster-id <hex> --cluster-incarnation <hex>) --address <host:port> --server-node <hex> --out-dir <abs-path> [--roots <pem>] [--policy <path> --update-policy]")

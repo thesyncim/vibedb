@@ -1,76 +1,99 @@
-# Promote a local database to a cluster
+# Back up, clone or promote a local SQL database
 
-[Documentation](../README.md) / [Design](README.md) / Proposed local promotion
+[Documentation](../README.md) / [Design](README.md) / Local images
 
-**Proposal.** Keep the application on the same SQL API and move an existing
-database into a cluster with one explicit, resumable administrative job.
-Today, [switching sessions](../../README.md#switch-between-memory-disk-and-a-cluster)
-changes the connection. It does not move data. The current
-[replicated store binder](../../sql/driver/replicated_store.go) provisions
-fresh storage and rejects materialized local tables.
+Close the local database before starting. Use the same VibeDB revision for
+all commands. The examples assume the two [cluster binaries](../operations/local-cluster.md)
+are on your PATH. Keep the staging and backup directories private.
 
-## Keep the normal write path unchanged
+## Choose a destination
 
-Choose the execution mode once when opening a session. An ordinary local
-database needs no Raft log, migration journal, dual writes or extra fields
-per row. A cluster still needs durable quorum agreement. Promotion pays
-the cost of creating that agreement once for the initial database image.
+| Goal | Operation | What happens to the source |
+| --- | --- | --- |
+| Save or refresh a backup | Run `snapshot --db` | Reopens locally after the command |
+| Restore a backup or create independent clones | Run `snapshot --restore` for each new directory | The backup stays immutable |
+| Transfer ownership to a new managed cluster | Run `cluster promote` | Permanently fenced at cutover |
 
-The first version should be offline. Hold the exclusive catalog writer lock,
-drain sessions and resolve outstanding transactions. Persist a source fence
-that survives process death before taking the snapshot. All local writer
-opens, including recovery and administrative tools, must honor it. Reject
-older binaries through a format gate before relying on that fence.
+This first version accepts ordinary durable SQL tables with primary keys and
+local exact secondary indexes. It rejects unsupported objects such as views,
+sequences, roles, foreign keys, checks, columnar tables and unique secondary
+indexes. Resolve unfinished jobs first. In-memory sessions have no durable
+image. Existing clusters have their own [operations guide](../operations/local-cluster.md).
 
-## Start with one range per table
+## Save, sync and restore
 
-Keep primary-key order and existing physical boundaries. Give each table
-one initial range when placement permits. Further splits can use the normal
-cluster machinery. Do not select new boundaries just to balance the initial
-copy.
+```sh
+version=$(vibedb snapshot --db app.vdb --root /backups/app)
+vibedb snapshot --root /backups/app --restore ./clone --version "$version"
+```
 
-| Source | Proposed work |
-| --- | --- |
-| Compatible durable table | Checkpoint once. Clone the immutable file on copy-on-write storage or stream verified extents into private staging. |
-| In-memory table | Write one durable base image before acknowledging that a job can resume without the source process. |
-| Different encoding, placement or index layout | Report the affected tables during preflight. Rebuild only those objects with a bounded streaming reader. |
-| Unsupported catalog object | Fail preflight before fencing. Never silently omit constraints, graph data, sequences, jobs or views. |
+Open `./clone/data.vdb` normally. Repeat the first command to sync the
+repository after more writes. Omit `--version` to restore the latest
+completed snapshot. Use a new destination each time.
 
-Bind a manifest to the source catalog revision, schema, table identities,
-root generations, extent checksums, sequence values and target placement.
-Preserve embedded storage identifiers or explicitly translate them. Create
-fresh cluster, range and log identities and sealed sidecars. Do not copy
-an active journal into a voting replica or share a writable inode between
-independent writers.
+Each sync reads the full source and verifies its indexes. SHA-256 identifies
+each file. Unchanged files are reused across versions. A changed table
+produces a new file, even for one changed row. The repository retains old
+versions. Copy the whole repository to independent storage for disaster
+recovery. There is no live change feed or automatic retention policy.
 
-## Make ownership unambiguous
+The writer lock covers recovery, checkpoint and copy. A copy-on-write clone
+is preferred when supported. Other filesystems use a reusable 256 KiB buffer.
+The tool verifies the copy and syncs files before publishing the manifest
+and latest version. Restore creates new journals in a private directory,
+opens the restored database and publishes the directory by rename.
 
-1. **Prepare.** Reserve a unique job and destination in the target catalog.
-   Persist the source fence with the job identity. Keep all staged ranges
-   inaccessible to clients.
-2. **Seed.** Send bounded, checksummed chunks to each replica. Resume by
-   manifest digest and chunk number. Verify the complete snapshot, index
-   references and schema on each replica. Record the initial Raft snapshot
-   index, term and membership consistently with the applied state.
-3. **Decide.** Once every required group has a durable quorum for the same
-   manifest, commit one catalog decision that activates the ranges. Lagging
-   replicas must install the verified snapshot before serving.
-4. **Settle.** Record the target identity at the source. Keep the old image
-   read-only until verification and explicit cleanup. Existing clients
-   reconnect through the cluster session and prepare statements again.
+## Promote a database
 
-Cancellation before activation must first commit an abort in the same
-catalog that can activate the job. Only a confirmed abort permits removing
-the source fence. A lost reply or unreachable catalog leaves the source
-fenced. A replacement coordinator reads the durable decision and resumes
-cleanup or activation. After activation, rollback requires a new migration
-that includes subsequent writes.
+Take and verify a backup first. Supply one file per table, with the original
+CREATE TABLE followed by its CREATE INDEX statements. For example, a database
+with one table could use this declaration.
 
-## Acceptance tests
+```sql
+CREATE TABLE items (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
+CREATE INDEX by_kind ON items (kind);
+```
 
-Crash before and after each durable transition, partition the coordinator
-during activation, race cancellation against activation, and retry with a
-changed manifest. Prove that at most one side accepts writes and compare
-rows, indexes, constraints and sequence values after recovery. Benchmark
-ordinary local and replicated writes with no active job, then measure
-promotion downtime, bytes transferred, peak memory and disk space separately.
+Choose a fresh root on a single host. Keep it at the same absolute path.
+Repeat `--table-schema` for additional tables.
+
+```sh
+vibedb cluster promote --db app.vdb --root /data/rf3 \
+  --table-schema items.sql --pg-listen 127.0.0.1:7432
+vibedb cluster promote --root /data/rf3 --status
+vibedb cluster dev --root /data/rf3 --pg-listen 127.0.0.1:7432
+```
+
+Each table starts as one range with three voters. Preparation copies the
+verified pages and indexes before Raft computes its initial snapshot. Each
+member has its own files and logs. Existing managed system tables are
+provisioned alongside the imported tables. Connect through the new cluster
+endpoint and prepare statements again.
+
+## Recover an interrupted promotion
+
+```sh
+vibedb cluster promote --root /data/rf3
+```
+
+The job is stored in the destination under `.promotion`. Running the command
+again resumes the retained plan and rechecks prepared members. The job
+runs outside SQL because neither catalog is available throughout cutover.
+Only one supervisor can own the root.
+
+* Before cutover, the local writer lock prevents changes. If the process
+  exits, the source can reopen. If a table changed, use a fresh destination.
+  The old staged cluster cannot serve. To abandon an interrupted job before
+  cutover, run `vibedb cluster promote --root /data/rf3 --cancel`. The
+  cancelled root remains on disk and cannot be activated.
+* Once all three images per table verify, an atomic replacement of the
+  source catalog fences local opens, including older readers of the JSON
+  catalog. After this decision, always resume the same root. Never remove
+  the fence or put an old catalog back over the source.
+* Only the active job permits startup. If a process dies between fencing
+  and activation, neither side serves until the job resumes. A repeated
+  command after activation leaves the cluster alone.
+
+The job prepares three local processes offline. It cannot enroll an existing
+remote cluster or automatically fail over the promotion coordinator. Keep
+the original files and backup until the new cluster is verified.

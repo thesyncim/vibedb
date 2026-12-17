@@ -1,0 +1,243 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
+)
+
+func promotionFixture(t testing.TB, dir string) (string, string) {
+	t.Helper()
+	path := filepath.Join(dir, "local")
+	schema := filepath.Join(dir, "schema")
+	ddl := "CREATE TABLE dev_local (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"
+	idx := "CREATE INDEX by_kind ON dev_local (kind)"
+	localExec(t, path, ddl, idx, "INSERT INTO dev_local (id,kind) VALUES ('a','b')")
+	if err := os.WriteFile(schema, []byte(ddl+"; "+idx), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path, schema
+}
+
+func localExec(t testing.TB, path string, sql ...string) {
+	t.Helper()
+	db, err := sqldriver.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	s, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range sql {
+		if _, err = s.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = errors.Join(s.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPromotion(t *testing.T) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		t.Skip("requires vibedb-shard")
+	}
+	if phase := os.Getenv("VDB_PROMOTION_CRASH"); phase != "" {
+		args := os.Args[len(os.Args)-4:]
+		var schemas []string
+		if args[3] != "" {
+			schemas = []string{args[3]}
+		}
+		err := promote(args[0], args[1], args[2], shard, schemas, func(point string) error {
+			if point == phase {
+				os.Exit(76)
+			}
+			return nil
+		})
+		t.Fatalf("did not crash at %s: %v", phase, err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "vdbp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path, schema := promotionFixture(t, dir)
+	root := filepath.Join(dir, "rf3")
+	ports, err := reserveDevPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crash := func(phase, source, listen, ddl string) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPromotion$", "--", root, source, listen, ddl)
+		cmd.Env = append(os.Environ(), "VDB_PROMOTION_CRASH="+phase)
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 76 {
+			t.Fatalf("%v %s", err, out)
+		}
+		if unlock, e := lockDevCluster(root); e == nil {
+			unlock()
+			t.Fatal("unpublished cluster available")
+		}
+	}
+	crash("seed", path, ports[0], schema)
+	localExec(t, path)
+	crash("fenced", "", "", "")
+	if err = cancelPromotion(root); err == nil {
+		t.Fatal("cancelled after fence")
+	}
+	if db, e := sqldriver.Open(path); e == nil {
+		db.Close()
+		t.Fatal("promoted source writable")
+	}
+	for range 2 {
+		if err = promote(root, "", "", shard, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j, err := dbimage.ReadJob(root)
+	if err != nil || j.Phase != "active" || j.Completed != 3 {
+		t.Fatal(j, err)
+	}
+	if _, err = exec.LookPath("psql"); err == nil {
+		checkPromotionQuorum(t, root, ports[0], shard)
+	}
+}
+
+func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
+	t.Helper()
+	var cluster devClusterManifest
+	b, err := os.ReadFile(filepath.Join(root, "cluster.vibejson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = vibejson.Unmarshal(b, &cluster); err != nil {
+		t.Fatal(err)
+	}
+	var children []*devChild
+	defer func() {
+		stopDevChildren(children)
+		if t.Failed() {
+			for _, child := range children {
+				t.Log(child.diagnostics.String())
+			}
+		}
+	}()
+	// Keep one voter unreachable throughout election and the first read.
+	for _, node := range cluster.NodeManifests[:2] {
+		child, err := startDevChild(shard, []string{"serve-node", "-manifest", node.ServeManifest}, "vibedb-shard RF3 ready")
+		if err != nil {
+			t.Fatal(err)
+		}
+		children = append(children, child)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var out []byte
+	for ctx.Err() == nil {
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", "SELECT id FROM dev_local WHERE kind = 'b'")
+		out, err = cmd.CombinedOutput()
+		if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == "a" {
+			return
+		}
+		select {
+		case <-children[0].done:
+			t.Fatalf("node exited: %s", out)
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	t.Fatalf("no quorum read %v: %s", err, out)
+}
+
+func BenchmarkPromotion(b *testing.B) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		b.Skip("requires vibedb-shard")
+	}
+	dir := b.TempDir()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		src := filepath.Join(dir, fmt.Sprint(i))
+		if err := os.Mkdir(src, 0700); err != nil {
+			b.Fatal(err)
+		}
+		path, schema := benchmarkSource(b, src)
+		b.StartTimer()
+		if err := promote(filepath.Join(src, "rf3"), path, "", shard, []string{schema}, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func benchmarkSource(b *testing.B, dir string) (string, string) {
+	b.Helper()
+	src, schema := promotionFixture(b, dir)
+	var inserts []string
+	for i := 0; i < 10000; i += 50 {
+		var values []string
+		for k := i; k < i+50; k++ {
+			values = append(values, fmt.Sprintf("('key%d','kind%d')", k, k%100))
+		}
+		inserts = append(inserts, "INSERT INTO dev_local (id,kind) VALUES "+strings.Join(values, ","))
+	}
+	localExec(b, src, inserts...)
+	return src, schema
+}
+
+func BenchmarkImagePreparedPoint(b *testing.B) {
+	ctx := b.Context()
+	for _, mode := range []string{"memory", "local"} {
+		b.Run(mode, func(b *testing.B) {
+			var s *sqldriver.Session
+			var err error
+			if mode == "local" {
+				db, e := sqldriver.Open(filepath.Join(b.TempDir(), "local"))
+				if e != nil {
+					b.Fatal(e)
+				}
+				defer db.Close()
+				s, err = db.NewSession(ctx)
+				if err != nil {
+					b.Fatal(err)
+				}
+			} else {
+				s = sqldriver.NewMemorySession()
+			}
+			defer s.Close()
+			for _, q := range []string{"CREATE TABLE points (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", "INSERT INTO points (id,n) VALUES (1,42)"} {
+				if _, err = s.Exec(ctx, q); err != nil {
+					b.Fatal(err)
+				}
+			}
+			p, err := s.Prepare(ctx, "SELECT n FROM points WHERE id = ?")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer p.Close()
+			args := []any{int64(1)}
+			var rows sqldriver.Cursor
+			b.ReportAllocs()
+			for b.Loop() {
+				if err = p.QueryInto(ctx, args, &rows); err != nil || !rows.Next() {
+					b.Fatal(err)
+				}
+				if err = rows.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

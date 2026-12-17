@@ -287,6 +287,9 @@ jobs:
               'select(.Action == "pass" and .Test == ($test_name + "/" + $physical)) | .Test' \
               "${evidence}/go-test.jsonl" | wc -l)" -eq 1
           done
+          command -v psql
+          VIBEDB_PHYSICAL_TEST_SHARD_BINARY="${shard_binary}" \
+            go test -count=1 -timeout=5m -run '^(TestPromotion|TestSnapshotVersions)$' ./cmd/vibedb
       - name: Protocol and reconciliation checks
         run: |
           set -euo pipefail

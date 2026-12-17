@@ -80,6 +80,7 @@ const (
 var errDevCluster = errors.New("vibedb: invalid local development cluster")
 
 type devClusterManifest struct {
+	promotionMember    func() error
 	additionalCatalogs []string
 	Format             uint16 `json:"format"`
 	// Nodes retains the historical replication-factor spelling used by the
@@ -572,6 +573,7 @@ type devPrincipal struct {
 }
 
 type devClusterOptions struct {
+	promotion          bool
 	root, shardBinary  string
 	replicas           int
 	nodeLog            bool
@@ -796,6 +798,9 @@ func ensureDevCluster(options devClusterOptions) (devClusterManifest, error) {
 	}
 	if entries, err := os.ReadDir(options.root); err == nil {
 		for _, entry := range entries {
+			if options.promotion && entry.Name() == promotionName && entry.IsDir() {
+				continue
+			}
 			if entry.Name() != devClusterLockName || !entry.Type().IsRegular() {
 				return devClusterManifest{}, errDevCluster
 			}

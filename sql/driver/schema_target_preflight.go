@@ -268,5 +268,5 @@ func (v *VerifiedReplicatedSchemaTarget) OpenActivatedApply(d *Database, expecte
 	if !v.closed || v.audit == nil || v.proof.Membership.Sequence == 0 || !v.target.Equal(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedSchemaCatalogImage
 	}
-	return d.openReplicatedApplyWithSchemaAudit(expected, bootstrap, options, nil, v.audit)
+	return d.openReplicatedApplyWithSchemaAudit(expected, bootstrap, options, nil, v.audit, 0)
 }

@@ -147,6 +147,9 @@ func isExactCheckpointGroupCertificationRequired(err error) bool {
 // logical indices. Pressure may checkpoint earlier. It never checkpoints after
 // publishing the mutation that encountered pressure.
 type CheckpointGroupOptions struct {
+	// BootstrapTable is the sole verified image allowed at WAL cut zero.
+	// Leave nil for all ordinary creates and recovery.
+	BootstrapTable        *Table
 	CheckpointEvery       uint64
 	BufferedJournalWrites bool
 	OverlaySlotGeometry   bool

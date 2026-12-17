@@ -425,9 +425,11 @@ func (t TableTarget) validate() error {
 // Options fixes the cross-table and bounded-session admission profile.
 // Zero values fail closed.
 type Options struct {
-	TxnLimits   durable.TxnLimits
-	MaxSessions uint64
-	RetryWindow uint16
+	// BootstrapRows permits only a verified single-table image at genesis.
+	BootstrapRows uint64
+	TxnLimits     durable.TxnLimits
+	MaxSessions   uint64
+	RetryWindow   uint16
 	// RequestLedgerCapacityBytes is the exact replicated resident+future-byte
 	// budget for this dedicated ledger group. Zero, together with a zero cleanup
 	// reserve, disables request-ledger commands on ordinary data groups.
