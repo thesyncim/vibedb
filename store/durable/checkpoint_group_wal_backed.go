@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1460,30 +1461,44 @@ func replaceExactRootVectorAtomic(
 	rvPath string,
 	vector RootVector,
 ) (*ExactRootVectorCheckpoint, error) {
-	if err := log.root.Remove(walBackedMembershipTempFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.Join(err, current.Close())
-	}
 	tmpPath := filepath.Join(log.dir, walBackedMembershipTempFilename)
-	tmpRV, err := OpenExactRootVectorCheckpoint(tmpPath, len(vector.Members))
+	tmpRV, err := openExactRootVectorCheckpoint(tmpPath, len(vector.Members), true)
+	if errors.Is(err, os.ErrExist) {
+		if removeErr := log.root.Remove(walBackedMembershipTempFilename); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return nil, errors.Join(removeErr, current.Close())
+		}
+		tmpRV, err = openExactRootVectorCheckpoint(tmpPath, len(vector.Members), true)
+	}
 	if err != nil {
 		return nil, errors.Join(err, current.Close())
 	}
-	if err := tmpRV.publish(vector, vector.Sequence); err != nil {
+	if err := tmpRV.publish(vector, vector.Sequence, true); err != nil {
 		return nil, errors.Join(err, tmpRV.Close(), log.root.Remove(walBackedMembershipTempFilename), current.Close())
 	}
-	if err := tmpRV.Close(); err != nil {
-		return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename), current.Close())
+	// On Unix the open descriptor and its writer lease follow the rename.
+	// Keep both until publication so another opener cannot claim the new file.
+	if runtime.GOOS == "windows" {
+		if err := tmpRV.Close(); err != nil {
+			return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename), current.Close())
+		}
 	}
 	if err := current.Close(); err != nil {
-		return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename))
+		return nil, errors.Join(err, tmpRV.Close(), log.root.Remove(walBackedMembershipTempFilename))
 	}
 	if err := log.root.Rename(walBackedMembershipTempFilename, ExactRootVectorFilename); err != nil {
-		return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename))
+		return nil, errors.Join(err, tmpRV.Close(), log.root.Remove(walBackedMembershipTempFilename))
 	}
 	if err := syncTxnLogDirectory(log.root); err != nil {
-		return nil, err
+		return nil, errors.Join(err, tmpRV.Close())
 	}
-	return OpenExactRootVectorCheckpoint(rvPath, len(vector.Members))
+	if runtime.GOOS == "windows" {
+		return OpenExactRootVectorCheckpoint(rvPath, len(vector.Members))
+	}
+	tmpRV.path = rvPath
+	if _, err := tmpRV.proveEntryLocked(); err != nil {
+		return nil, errors.Join(err, tmpRV.Close())
+	}
+	return tmpRV, nil
 }
 
 func checkpointGroupMembersForMode(

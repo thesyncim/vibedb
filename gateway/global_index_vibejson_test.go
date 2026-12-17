@@ -490,7 +490,7 @@ func benchmarkGlobalIndexSet(
 			Table: "messages", Name: "by_email_" + suffix, Relation: relation,
 			Paths: []string{"/email"}, LocatorPaths: []string{"/tenant_id", "/id"},
 			PrimaryPaths: []string{"/id"},
-			Flags:       IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
+			Flags:        IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		}
 	}
 	return config, endpoints, descriptors
@@ -527,6 +527,21 @@ func BenchmarkGlobalIndexPreparedWriteBind(b *testing.B) {
 				b.Fatal(err)
 			}
 			name := fmt.Sprintf("rows=%d/indexes=%d", rows, indexCount)
+			b.Run(name+"/reuse", func(b *testing.B) {
+				var dst BoundWritePlan
+				if err := prepared.BindWriteInto(args, &dst); err != nil {
+					b.Fatal(err)
+				}
+				if len(dst.globalIndexes) != rows*indexCount {
+					b.Fatal("missing mutations")
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := prepared.BindWriteInto(args, &dst); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 			b.Run(name, func(b *testing.B) {
 				bound, err := prepared.BindWrite(args)
 				if err != nil {
@@ -607,5 +622,42 @@ func BenchmarkFlatInsertColumnOrdinalPreparation(b *testing.B) {
 				benchmarkFlatInsertColumnMap = buildLegacyFlatInsertColumnMap(columns)
 			}
 		})
+	}
+}
+
+func TestPreparedIndexedInsertReuse(t *testing.T) {
+	config, endpoints, descriptors := benchmarkGlobalIndexSet(t, 4)
+	snapshot, err := NewSnapshotWithIndexes(config, endpoints, 1, descriptors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst BoundWritePlan
+	for _, count := range []int{1, 32, 256, 1} {
+		sql, args := benchmarkFlatInsert(count)
+		p, err := snapshot.Prepare(t.Context(), sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = p.BindWriteInto(args, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if got := testing.AllocsPerRun(30, func() {
+			if err := p.BindWriteInto(args, &dst); err != nil {
+				t.Fatal(err)
+			}
+		}); got != 0 {
+			t.Fatalf("%d rows: %g allocations", count, got)
+		}
+		args[2] = []byte("different@example.org")
+		want, err := p.BindWrite(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.BindWriteInto(args, &dst); err != nil || !bytes.Equal(dst.globalIndexArena, want.globalIndexArena) || len(dst.globalIndexes) != count*4 {
+			t.Fatalf("rebind %d rows: %v", count, err)
+		}
+		if err := p.BindWriteInto(args[:1], &dst); err == nil || len(dst.globalIndexes) != 0 {
+			t.Fatal("failed bind kept previous mutations")
+		}
 	}
 }

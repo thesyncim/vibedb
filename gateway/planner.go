@@ -409,6 +409,7 @@ func (p *PreparedPlan) Bind(args []any) (*BoundPlan, error) {
 }
 
 type planBindScratch struct {
+	indexedWrite    *BoundWritePlan
 	constraints     sqldriver.ConstraintBindScratch
 	statConstraints sqldriver.ConstraintBindScratch
 	globalIndex     sqldriver.ConstraintBindScratch

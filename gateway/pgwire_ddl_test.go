@@ -98,6 +98,7 @@ func TestPostgreSQLDDLUsesCoordinatorOnlyAtExecution(t *testing.T) {
 		`CREATE TABLE employees (id TEXT PRIMARY KEY, name TEXT NOT NULL, team TEXT NOT NULL, city TEXT, score INTEGER NOT NULL, active BOOLEAN NOT NULL)`,
 		`CREATE INDEX employees_city ON employees (city)`,
 		`DROP INDEX employees_city ON employees`,
+		`DROP INDEX IF EXISTS public.employees_city`,
 		`TRUNCATE TABLE employees`,
 		`DROP TABLE employees`,
 	} {

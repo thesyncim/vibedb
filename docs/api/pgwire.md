@@ -128,6 +128,12 @@ replicated catalog rejects multi-statement write transactions and `COPY FROM`.
 Use the SQL connection to test migrations. The startup schema file has
 [separate rules](../reference/cli.md#cluster-dev).
 
+A gateway admits one distributed schema publication at a time. A competing
+rollout or table drop returns SQLSTATE `40001` immediately, even for an
+unrelated table. It does not queue behind the publisher. Ordinary queries
+do not take this admission slot. The admitted migration still needs replica
+coordination and durable writes. Check the catalog before retrying.
+
 | Operation | What to check |
 | --- | --- |
 | Create a table | Start with a single primary key. Test defaults, checks, identity columns and generated expressions with representative inserts. |

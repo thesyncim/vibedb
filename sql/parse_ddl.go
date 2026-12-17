@@ -1649,6 +1649,19 @@ func (p *Parser) validateTable() error {
 
 // --- CREATE INDEX ------------------------------------------------------------
 
+func (p *Parser) parseIndexName(expected string) (string, error) {
+	head := p.tok
+	name, err := p.parseAliasName(expected)
+	if err != nil || p.tok.kind != tokDot {
+		return name, err
+	}
+	if !isPublicSchemaToken(head) {
+		return "", p.errHere("qualified index names outside public are not supported")
+	}
+	p.advance()
+	return p.parseAliasName("an index name after public.")
+}
+
 func (p *Parser) parseCreateIndex(unique bool) error {
 	p.idx = CreateIndexStmt{Unique: unique}
 	p.out = &p.sel
@@ -1662,20 +1675,9 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 	}
 	p.idx.IfNotExists = exists
 	if !p.atKeyword(kwOn) {
-		headTok := p.tok
-		name, err := p.parseAliasName("an index name or ON")
+		name, err := p.parseIndexName("an index name or ON")
 		if err != nil {
 			return err
-		}
-		if p.tok.kind == tokDot {
-			if !isPublicSchemaToken(headTok) {
-				return p.errHere("qualified index names outside public are not supported")
-			}
-			p.advance() // '.'
-			name, err = p.parseAliasName("an index name after public.")
-			if err != nil {
-				return err
-			}
 		}
 		p.idx.Name, p.idx.HasName = name, true
 	}

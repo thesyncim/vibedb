@@ -1382,3 +1382,23 @@ func TestGatewaySchemaDDLDrainAndRouteGateTransientRetries(t *testing.T) {
 		t.Fatalf("deterministic Drain conflict retried: attempts=%d, want 1", conflictAttempts.Load())
 	}
 }
+
+func TestGatewaySchemaDDLBusyPublisherNeverQueues(t *testing.T) {
+	f := newSequentialSchemaFixture(t)
+	r := f.runtime
+	r.publishing.Store(true)
+	ctx := t.Context()
+	for _, fn := range []func() error{
+		func() error { return r.Execute(ctx, "CREATE INDEX busy ON prisma_mig_target (score)") },
+		func() error { return r.DropTable(ctx, "prisma_mig_target", false) },
+		func() error { return r.Recover(ctx) },
+	} {
+		if err := fn(); !errors.Is(err, gateway.ErrSchemaRolloutConflict) || !r.publishing.Load() {
+			t.Fatalf("competing DDL: %v", err)
+		}
+	}
+	r.publishing.Store(false)
+	if err := r.Execute(ctx, "CREATE INDEX busy ON prisma_mig_target (score)"); err != nil {
+		t.Fatal(err)
+	}
+}
