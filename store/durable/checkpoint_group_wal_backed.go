@@ -1468,7 +1468,7 @@ func replaceExactRootVectorAtomic(
 	if err != nil {
 		return nil, errors.Join(err, current.Close())
 	}
-	if err := tmpRV.Publish(vector); err != nil {
+	if err := tmpRV.publish(vector, vector.Sequence); err != nil {
 		return nil, errors.Join(err, tmpRV.Close(), log.root.Remove(walBackedMembershipTempFilename), current.Close())
 	}
 	if err := tmpRV.Close(); err != nil {
