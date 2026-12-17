@@ -64,17 +64,11 @@ func (s Source) Run(ctx context.Context, root string, every time.Duration, publi
 		s.Path = "session:" + s.Name
 		capture = liveCapture(ctx, s.DB, abs, every > 0)
 	case s.DB == nil && s.URL != "" && s.Path == "":
-		u, e := url.Parse(s.URL)
-		if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || s.Token == "" {
-			return errors.New("require trusted HTTPS origin and snapshot token")
+		peer, e := s.peer()
+		if e != nil {
+			return e
 		}
-		s.URL = strings.TrimRight(s.URL, "/")
-		client := http.Client{Timeout: time.Hour}
-		if s.Client != nil {
-			client = *s.Client
-		}
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		peer := snapshotPeer{s.URL, s.Token, &client}
+		s.URL = peer.url
 		capture = func() (string, error) {
 			if s.Ledger == nil {
 				return peer.pull(ctx, abs)
@@ -161,6 +155,9 @@ func liveCapture(ctx context.Context, db vibedb.DB, root string, watch bool) fun
 }
 
 func liveSnapshot(ctx context.Context, db vibedb.DB, root string) (string, error) {
+	return stageSnapshot(ctx, db, root, nil)
+}
+func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.JournalCursor) (string, error) {
 	stage, err := os.MkdirTemp(root, ".capture-")
 	if err != nil {
 		return "", err
@@ -168,7 +165,11 @@ func liveSnapshot(ctx context.Context, db vibedb.DB, root string) (string, error
 	defer os.RemoveAll(stage)
 	path := filepath.Join(stage, "data.vdb")
 	if local, ok := db.(*driver.Session); ok {
-		err = local.StageImage(ctx, path)
+		if tail != nil {
+			err = tail.Stage(ctx, local, path)
+		} else {
+			err = local.StageImage(ctx, path)
+		}
 	} else {
 		err = stagePortable(ctx, db, path)
 	}
@@ -254,4 +255,18 @@ func imageMember(name string, version int) bool {
 		return false
 	}
 	return strings.HasSuffix(name, ".vjc") || version == 2 && (name == "txn.vtm" || strings.HasSuffix(name, durable.RecoveryJournalPath(".vjc")))
+}
+
+func (s Source) peer() (snapshotPeer, error) {
+	u, e := url.Parse(s.URL)
+	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || s.Token == "" {
+		return snapshotPeer{}, errors.New("require trusted HTTPS origin and snapshot token")
+	}
+	s.URL = strings.TrimRight(s.URL, "/")
+	client := http.Client{Timeout: time.Hour}
+	if s.Client != nil {
+		client = *s.Client
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return snapshotPeer{s.URL, s.Token, &client}, nil
 }

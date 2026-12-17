@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Design](README.md) / Local images
 
 Use a session to capture a running database. Close the local database
-for offline capture or promotion. Mirrors and restores read published
+for offline capture or RF3 promotion. Mirrors and restores read published
 snapshots. Use the same VibeDB revision for
 all commands. The examples assume the two [cluster binaries](../operations/local-cluster.md)
 are on your PATH. Keep the staging and backup directories private.
@@ -73,9 +73,95 @@ depending on a backup.
 Live capture stores a version 2 manifest. A local version includes the
 recovery journals needed for that cut. A mirror follows **completed cuts**.
 Updates between polls can be combined and a failure can lose changes since
-the last completed cut. There is no per-commit WAL subscription or arbitrary
-point-in-time replay in this snapshot format. Live in-memory and portable
+the last completed cut. Use a cursor for finer restore points. Live in-memory and portable
 captures rebuild physical files and can transfer whole tables again.
+
+## Follow a durable database
+
+Use an idle local session and a dedicated repository. The first call
+takes a consistent snapshot. Serve the handler on a trusted HTTPS server
+with a bearer token. Start the server before entering the blocking loop.
+
+```go
+src := snapshot.Source{DB: backupSession, Name: "orders"}
+pub, err := src.OpenCursor(ctx, "/backup/orders")
+if err != nil {
+    return err
+}
+defer pub.Close()
+mux.Handle("/", pub.Handler(token))
+return pub.Follow(ctx, time.Millisecond, nil)
+```
+
+On each mirror, use an independent local directory. Restart the same code
+to verify the saved journal and resume from its last complete frame.
+
+```go
+src := snapshot.Source{URL: "https://backup.example", Token: token}
+mirror, err := src.OpenCursor(ctx, "/mirror/orders")
+if err != nil {
+    return err
+}
+defer mirror.Close()
+return mirror.Follow(ctx, time.Second, func(pos snapshot.Position) {
+    // pos is durable here. Keep this value to restore that exact cut.
+})
+```
+
+Decode saved positions with `snapshot.ParsePosition`. Use one consumer per cursor. For manual progress call `Next(ctx)` on
+each side until it returns false. `Position()` returns the last synced
+position, including the initial snapshot. Pass `pos.String()` to
+`snapshot.Restore` for that exact point, the base ID for the snapshot
+alone, or an empty string for the latest complete local copy. After a
+torn write reopen the mirror cursor to repair its tail before restoring.
+A checksum failure stops recovery. Retain the manifest, blobs and
+`<base>.wal` together for every position you need.
+
+`Follow` drains available records before waiting. The interval controls
+idle publisher polling and mirror retry delay. A mirror streams over one
+HTTPS response and reports transient failures through `Source.OnError`.
+Use a finite HTTP client timeout to detect a silent network partition.
+Keep callbacks short. No background worker runs after the call returns.
+
+Each ordinary synchronous single-table journal append produces one
+hash-linked frame. Only synced frames are served. Replication is
+asynchronous, so a successful application write can still be ahead of
+the mirror. No consumer pins the database WAL. Recycling, schema or job
+changes, dependent transaction records and changes across multiple
+journals can require a new snapshot. Those cuts can combine commits.
+Reopening a publisher also takes a new cut. The cursor holds per-table
+positions and reusable record buffers. Disk usage grows with retained
+history. The snapshot CLI and ordinary `Source.Run` mirror base versions
+only. Use cursors end to end to include the tail.
+
+## Transfer a live database between hosts
+
+Use a separate quorum-backed SQL ledger with atomic conditional updates.
+Call `snapshot.InitLedger(ctx, control)` once. Each worker needs its own
+control session and the same unique transfer name. Keep the ledger,
+candidate directories and publisher under trusted administrative control.
+
+1. Bring each mirror to the intended position. On each candidate call
+   `h := snapshot.Handoff{Name: "orders-move-1", Ledger: control}` and
+   `h.Promote(ctx, root, mirror.Position(), dst)`. This restores a private
+   copy, records readiness and waits for release. Give each host its own
+   disk and a new destination. Never copy a staged owner marker.
+2. Drain other source sessions and stop the publisher loop. Call
+   `h.Release(ctx, pub)` on the publisher with the same transfer name.
+   The final check rejects a stale cut or missing readiness. If writes
+   advanced, catch up and stage the new position before retrying.
+3. Release permanently fences the original catalog and closes its session.
+   After the ledger records release, one candidate automatically claims
+   ownership and publishes `dst/data.vdb`. Others return `ErrSuperseded`.
+   Redirect clients only after promotion succeeds.
+
+A network timeout cannot fence a standalone writer. If the publisher
+dies between the disk fence and ledger release, use
+`h.Resume(ctx, originalCatalogPath, pos)` on the source disk. If the
+winner dies after its claim, retry `Promote` with that same disk and
+destination. A cancelled wait can leave a private staged copy and a
+readiness record. Keep it until the transfer is resolved. This hands off
+one writable database. The separate RF3 bootstrap below remains offline.
 
 ## Save, sync and restore offline
 
@@ -159,7 +245,7 @@ publisher availability separately.
 Run one worker per destination. Use the same HTTPS publisher and mirror
 name. Each worker needs its own session to a **separate quorum-backed SQL
 database** with atomic conditional updates. Call
-`snapshot.InitLedger(ctx, control)` once as the administrator to create `vibedb_snapshot_heads`.
+`snapshot.InitLedger(ctx, control)` once as the administrator. Mirror workers use `vibedb_snapshot_heads`.
 Restrict worker grants to reading, inserting and updating that table.
 Never delete or reset the row while a worker may still be running.
 

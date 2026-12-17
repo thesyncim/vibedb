@@ -1,0 +1,190 @@
+package snapshot
+
+import (
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/thesyncim/vibedb"
+)
+
+func streamPair(t testing.TB, s vibedb.DB) (*Cursor, *Cursor, Source) {
+	t.Helper()
+	producer, e := (Source{DB: s, Name: "test"}).OpenCursor(t.Context(), t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { producer.Close() })
+	server := httptest.NewTLSServer(producer.Handler("key"))
+	t.Cleanup(server.Close)
+	source := Source{URL: server.URL, Token: "key", Client: server.Client()}
+	mirror, e := source.OpenCursor(t.Context(), t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { mirror.Close() })
+	if mirror.Position() != producer.Position() {
+		t.Fatal("different bases")
+	}
+	return producer, mirror, source
+}
+
+func step(t testing.TB, c *Cursor) Position {
+	t.Helper()
+	ok, e := c.Next(t.Context())
+	if !ok || e != nil {
+		t.Fatal("advance", ok, e)
+	}
+	return c.Position()
+}
+
+func TestJournalCursor(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, m, source := streamPair(t, db)
+	base := p.Position()
+	if ok, e := p.Next(t.Context()); ok || e != nil {
+		t.Fatal(ok, e)
+	}
+	for i := 2; i <= 4; i++ {
+		execSQL(t, db, fmt.Sprintf("INSERT INTO items (id,kind) VALUES (%d,'a')", i))
+	}
+	for i := 2; i <= 4; i++ {
+		pos := step(t, p)
+		if pos.Base != base.Base || pos.End <= 0 {
+			t.Fatal("unexpected reset", pos)
+		}
+		if got := step(t, m); got != pos {
+			t.Fatal(got, pos)
+		}
+		checkRows(t, m.root, pos.String(), i)
+	}
+	checkRows(t, m.root, base.String(), 1)
+	checkRows(t, m.root, "", 4)
+	last := m.Position()
+	if e := m.Close(); e != nil {
+		t.Fatal(e)
+	}
+	path := filepath.Join(m.root, last.Base+".wal")
+	file, e := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = file.Write([]byte{1, 2}); e != nil {
+		t.Fatal(e)
+	}
+	file.Close()
+	recovered, e := source.OpenCursor(t.Context(), m.root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer recovered.Close()
+	if recovered.Position() != last {
+		t.Fatal("lost synced position")
+	}
+	execSQL(t, db, "CREATE TABLE additional (id BIGINT PRIMARY KEY)")
+	if next := step(t, p); next.Base == last.Base || step(t, recovered) != next {
+		t.Fatal("DDL rebase")
+	}
+}
+
+func BenchmarkJournalCursor(b *testing.B) {
+	db := openSource(b, "local")
+	seed(b, db)
+	seedLarge(b, db)
+	p, _, _ := streamPair(b, db)
+	b.Run("idle", func(b *testing.B) {
+		for b.Loop() {
+			if ok, e := p.Next(b.Context()); ok || e != nil {
+				b.Fatal(e)
+			}
+		}
+	})
+	for _, test := range []string{"local", "https", "stream"} {
+		b.Run(test, func(b *testing.B) {
+			db := openSource(b, "local")
+			seed(b, db)
+			seedLarge(b, db)
+			p, m, _ := streamPair(b, db)
+			execSQL(b, db, "UPDATE items SET kind = 'warm' WHERE id = 1")
+			step(b, p)
+			if test != "local" {
+				if ok, e := m.next(b.Context(), test == "stream"); !ok || e != nil {
+					b.Fatal(e)
+				}
+			}
+			var bytes, rebases, seq int64
+			for b.Loop() {
+				b.StopTimer()
+				seq++
+				execSQL(b, db, fmt.Sprintf("UPDATE items SET kind = 'change-%d' WHERE id = 1", seq))
+				prev := p.Position()
+				b.StartTimer()
+				if ok, e := p.Next(b.Context()); !ok || e != nil {
+					b.Fatal(e)
+				}
+				pos := p.Position()
+				if test != "local" {
+					if ok, e := m.next(b.Context(), test == "stream"); !ok || e != nil || m.Position() != pos {
+						b.Fatal(e)
+					}
+				}
+				if prev.Base == pos.Base {
+					bytes += pos.End - prev.End
+				} else {
+					rebases++
+				}
+			}
+			b.ReportMetric(float64(bytes)/float64(b.N), "WAL-B/op")
+			b.ReportMetric(float64(rebases), "rebases")
+		})
+	}
+}
+
+func TestJournalCorruption(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	p, m, src := streamPair(t, db)
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
+	step(t, p)
+	pos := step(t, m)
+	if e := m.Close(); e != nil {
+		t.Fatal(e)
+	}
+	path := filepath.Join(m.root, pos.Base+".wal")
+	raw, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, off := range []int{1, 8, walHeader + 1, len(raw) - 1} {
+		raw[off] ^= 1
+		if e = os.WriteFile(path, raw, 0600); e != nil {
+			t.Fatal(e)
+		}
+		if c, e := src.OpenCursor(t.Context(), m.root); e == nil {
+			c.Close()
+			t.Fatal("accepted corrupt frame", off)
+		}
+		if e = Restore(m.root, pos.String(), filepath.Join(t.TempDir(), "bad")); e == nil {
+			t.Fatal("restored corrupt frame", off)
+		}
+		raw[off] ^= 1
+	}
+}
+
+func TestJournalMultipleTables(t *testing.T) {
+	db := openSource(t, "local")
+	seed(t, db)
+	execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+	execSQL(t, db, "INSERT INTO other (id) VALUES (1)")
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	execSQL(t, db, "INSERT INTO other (id) VALUES (2)")
+	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
+	if pos := step(t, p); pos.Base == base.Base || pos.End != 0 || step(t, m) != pos {
+		t.Fatal("expected coherent replacement")
+	}
+	checkRows(t, m.root, "", 2)
+}

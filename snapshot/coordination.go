@@ -15,6 +15,10 @@ import (
 // delete a row while an old worker could still be running.
 func InitLedger(ctx context.Context, db vibedb.DB) error {
 	_, err := db.Exec(ctx, "CREATE TABLE IF NOT EXISTS vibedb_snapshot_heads (mirror TEXT PRIMARY KEY, origin TEXT NOT NULL, revision BIGINT NOT NULL, version_id TEXT NOT NULL)")
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(ctx, "CREATE TABLE IF NOT EXISTS vibedb_handoffs (ticket TEXT PRIMARY KEY, holder TEXT NOT NULL)")
 	return err
 }
 

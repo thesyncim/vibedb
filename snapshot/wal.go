@@ -1,0 +1,261 @@
+package snapshot
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+// Position identifies a durable commit in a particular immutable snapshot.
+// Pass String() to Restore to select exactly this version.
+type Position struct {
+	Base   string
+	End    int64
+	Digest [32]byte
+}
+
+func (p Position) String() string {
+	if p.End == 0 {
+		return p.Base
+	}
+	return fmt.Sprintf("%s.%x.%x", p.Base, p.End, p.Digest)
+}
+
+// ParsePosition decodes a saved Position.String value or a base snapshot ID.
+func ParsePosition(s string) (Position, error) {
+	base, rest, tail := strings.Cut(s, ".")
+	var p Position
+	if !validSnapshotID(base) {
+		return p, errWAL
+	}
+	p.Base = base
+	if !tail {
+		_, e := hex.Decode(p.Digest[:], []byte(base))
+		return p, e
+	}
+	end, sum, ok := strings.Cut(rest, ".")
+	if !ok || len(sum) != 64 {
+		return p, errWAL
+	}
+	var err error
+	p.End, err = strconv.ParseInt(end, 16, 64)
+	if err != nil || p.End <= 0 {
+		return p, errWAL
+	}
+	if _, err = hex.Decode(p.Digest[:], []byte(sum)); err != nil || p.String() != s {
+		return p, errWAL
+	}
+	return p, nil
+}
+
+var errWAL = errors.New("invalid or discontinuous snapshot WAL")
+
+// One self-delimiting frame per native record. The digest covers the
+// predecessor, length, target journal, offset and original record bytes.
+const walHeader = 8 + 32 + 8 + 2
+const walMax = walHeader + 255 + int(storeio.RecoveryJournalMaxCapacityBytes) + 32
+
+type walLog struct {
+	f   *os.File
+	pos Position
+	buf []byte
+}
+
+func (l *walLog) encode(name string, off uint64, data []byte) error {
+	size := walHeader + len(name) + len(data) + 32
+	if size > walMax || len(name) > 255 || !validJournal(name) || len(data) == 0 {
+		return errWAL
+	}
+	l.buf = slices.Grow(l.buf[:0], size)[:size]
+	b := l.buf
+	binary.LittleEndian.PutUint32(b, uint32(size))
+	binary.LittleEndian.PutUint32(b[4:], ^uint32(size))
+	copy(b[8:40], l.pos.Digest[:])
+	binary.LittleEndian.PutUint64(b[40:48], off)
+	binary.LittleEndian.PutUint16(b[48:], uint16(len(name)))
+	copy(b[walHeader:], name)
+	copy(b[walHeader+len(name):], data)
+	sum := sha256.Sum256(b[:size-32])
+	copy(b[size-32:], sum[:])
+	return nil
+}
+
+func validJournal(name string) bool {
+	return imageMember(name, 2) && strings.HasSuffix(name, ".vjc.rjournal")
+}
+
+func validJournalBytes(name []byte) bool {
+	return bytes.HasSuffix(name, []byte(".vjc.rjournal")) && !bytes.ContainsAny(name, "/\\:\x00")
+}
+
+func (l *walLog) read(r io.Reader) error {
+	l.buf = slices.Grow(l.buf[:0], 8)[:8]
+	if _, e := io.ReadFull(r, l.buf); e != nil {
+		return e
+	}
+	size := int(binary.LittleEndian.Uint32(l.buf))
+	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+32 || size > walMax {
+		return errWAL
+	}
+	l.buf = slices.Grow(l.buf, size-8)[:size]
+	if _, e := io.ReadFull(r, l.buf[8:]); e != nil {
+		if e == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return e
+	}
+	b := l.buf
+	n := int(binary.LittleEndian.Uint16(b[48:]))
+	if n > 255 || walHeader+n >= size-32 || !validJournalBytes(b[walHeader:walHeader+n]) || [32]byte(b[8:40]) != l.pos.Digest || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
+		return errWAL
+	}
+	return nil
+}
+
+func (l *walLog) advance() {
+	l.pos.End += int64(len(l.buf))
+	l.pos.Digest = [32]byte(l.buf[len(l.buf)-32:])
+}
+
+func (l *walLog) append() error {
+	if _, err := l.f.WriteAt(l.buf, l.pos.End); err != nil {
+		return err
+	}
+	if err := l.f.Sync(); err != nil {
+		return err
+	}
+	l.advance()
+	return nil
+}
+
+// Only the repository owner repairs a torn final write. An intact frame
+// with an invalid chain is corruption, never a truncatable tail.
+func (l *walLog) open(root, id string) error {
+	pos, err := ParsePosition(id)
+	if err != nil || pos.End != 0 {
+		return errWAL
+	}
+	path := filepath.Join(root, id+".wal")
+	if info, e := os.Lstat(path); e == nil && !info.Mode().IsRegular() {
+		return errWAL
+	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return e
+	}
+	l.f, l.pos = f, pos
+	for {
+		e = l.read(f)
+		if e == io.EOF {
+			break
+		}
+		if e == io.ErrUnexpectedEOF {
+			if e = f.Truncate(l.pos.End); e != nil {
+				return e
+			}
+			break
+		}
+		if e != nil {
+			return e
+		}
+		l.advance()
+	}
+	return errors.Join(f.Sync(), dbimage.SyncDir(root))
+}
+
+// Replay patches only the private restore copy. The normal database
+// opener then validates and replays its own native recovery journals.
+func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool) error {
+	if latest && m.Version != 2 {
+		return nil
+	}
+	if m.Version != 2 {
+		return errWAL
+	}
+	f, e := openSnapshotObject(filepath.Join(root, want.Base+".wal"))
+	if latest && errors.Is(e, os.ErrNotExist) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	if latest {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		want.End = info.Size()
+		if want.End == 0 {
+			return nil
+		}
+		if err = f.Sync(); err != nil {
+			return err
+		}
+	}
+	var l walLog
+	l.pos, e = ParsePosition(want.Base)
+	if e != nil {
+		return e
+	}
+	var out *os.File
+	defer func() {
+		if out != nil {
+			out.Close()
+		}
+	}()
+	var target string
+	for l.pos.End < want.End {
+		if e = l.read(f); e != nil {
+			return e
+		}
+		b := l.buf
+		name := string(b[walHeader : walHeader+int(binary.LittleEndian.Uint16(b[48:]))])
+		if _, ok := m.Files[name]; !ok {
+			return errWAL
+		}
+		if target != name {
+			if out != nil {
+				if e = errors.Join(out.Sync(), out.Close()); e != nil {
+					return e
+				}
+			}
+			out, e = os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)
+			if e != nil {
+				return e
+			}
+			target = name
+		}
+		payload := b[walHeader+len(name) : len(b)-32]
+		off := int64(binary.LittleEndian.Uint64(b[40:]))
+		info, e := out.Stat()
+		if e != nil {
+			return e
+		}
+		if off < 0 || off > info.Size()-int64(len(payload)) {
+			return errWAL
+		}
+		if _, e = out.WriteAt(payload, off); e != nil {
+			return e
+		}
+		l.advance()
+	}
+	if l.pos.End != want.End || (!latest && l.pos != want) || out == nil {
+		return errWAL
+	}
+	return out.Sync()
+}

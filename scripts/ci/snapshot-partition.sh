@@ -3,6 +3,9 @@
 set -euo pipefail
 binary=${1:?snapshot.test path required}
 test -x "$binary"
+mode=${2:-snapshot}
+progress=/tmp/repo/CURRENT
+if [[ $mode == wal ]]; then progress=/tmp/progress; fi
 work=$(mktemp -d)
 network="vdb-snap-$$-${RANDOM}"
 image=debian:bookworm-slim
@@ -26,10 +29,10 @@ start() {
   docker run -d --user "$(id -u):$(id -g)" --name "$network-$name" --network "$network" --network-alias "$name" \
     --cap-drop=ALL --security-opt=no-new-privileges -v "$binary:/snapshot.test:ro" \
     -v "$work/test.crt:/test.crt:ro" -e SSL_CERT_FILE=/test.crt \
-    -e VIBEDB_SNAPSHOT_TEST_NODE="$role" "$@" "$image" \
+    -e VIBEDB_WAL_TEST="$mode" -e VIBEDB_SNAPSHOT_TEST_NODE="$role" "$@" "$image" \
     /snapshot.test -test.run '^TestSnapshotNetworkNode$' -test.v -test.timeout=3m >/dev/null
 }
-current() { docker exec "$network-$1" cat /tmp/repo/CURRENT 2>/dev/null || true; }
+current() { docker exec "$network-$1" cat "$progress" 2>/dev/null || true; }
 wait_for() {
   local node=$1 expected=$2
   for ((i=0;i<100;i++)); do
@@ -44,7 +47,7 @@ advance() {
   if [[ -n $prev ]]; then docker exec "$network-publisher" touch /tmp/advance; fi
   for ((i=0;i<100;i++)); do
     id=$(current publisher)
-    if [[ $id =~ ^[0-9a-f]{64}$ && $id != "$prev" ]]; then echo "$id";return 0;fi
+    if [[ $id =~ ^[0-9a-f]{64}(\.[0-9a-f]+\.[0-9a-f]{64})?$ && $id != "$prev" ]]; then echo "$id";return 0;fi
     sleep .2
   done
   return 1
@@ -68,4 +71,19 @@ docker kill "$network-two" >/dev/null
 third=$(advance "$second")
 wait_for one "$third"
 echo "first worker published $third after second exited"
+if [[ $mode == wal ]]; then
+  [[ $third == "$first".* && $second == "$first".* ]]
+  docker exec "$network-one" touch /tmp/claim
+  docker exec "$network-publisher" touch /tmp/release
+  for ((i=0;i<100;i++)); do
+    if docker exec "$network-publisher" test -f /tmp/released; then break; fi
+    sleep .2
+  done
+  docker exec "$network-publisher" test -f /tmp/released
+  docker kill "$network-publisher" >/dev/null
+  for ((i=0;i<100;i++)); do
+    if docker exec "$network-one" test -f /tmp/active/data.vdb; then break; fi
+    sleep .2
+  done
+fi
 docker exec -e VIBEDB_SNAPSHOT_TEST_NODE=verify "$network-one" /snapshot.test -test.run '^TestSnapshotNetworkNode$' -test.v

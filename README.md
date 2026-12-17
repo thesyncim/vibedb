@@ -181,6 +181,23 @@ if err != nil {
 return snapshot.Restore("/backups/app", version, "./clone")
 ```
 
+To [keep a mirror in sync](docs/design/local-promotion.md#follow-a-durable-database),
+open a cursor on a durable session or HTTPS publisher. Use the same
+directory after a mirror restart. Save `cursor.Position().String()` to
+restore a specific commit.
+
+```go
+source := snapshot.Source{URL: "https://backup.example", Token: token}
+cursor, err := source.OpenCursor(ctx, "/mirror/app")
+if err != nil {
+    return err
+}
+defer cursor.Close()
+return cursor.Follow(ctx, time.Second, nil)
+```
+
+A [planned handoff](docs/design/local-promotion.md#transfer-a-live-database-between-hosts)
+moves write ownership to one prepared mirror after fencing the source.
 You can also [promote a local database](docs/design/local-promotion.md#promote-a-database).
 Promotion runs offline and targets a fresh three-process cluster on one
 host. It permanently disables local writes to the original at cutover.

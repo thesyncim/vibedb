@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/thesyncim/vibedb"
 )
 
 type measuredResponse struct {
@@ -25,17 +27,7 @@ func (m measuredResponse) Write(data []byte) (int, error) {
 func BenchmarkSnapshotLiveJournalMirror(b *testing.B) {
 	s := openSource(b, "local")
 	seed(b, s)
-	for base := 2; base < 10002; base += 50 {
-		var q strings.Builder
-		q.WriteString("INSERT INTO items (id,kind) VALUES ")
-		for i := 0; i < 50; i++ {
-			if i != 0 {
-				q.WriteByte(',')
-			}
-			fmt.Fprintf(&q, "(%d,'kind-%d')", base+i, i)
-		}
-		execSQL(b, s, q.String())
-	}
+	seedLarge(b, s)
 	root, dst := b.TempDir(), b.TempDir()
 	var sent atomic.Int64
 	h := Handler(root, "token")
@@ -69,4 +61,18 @@ func BenchmarkSnapshotLiveJournalMirror(b *testing.B) {
 	}
 	b.ReportMetric(float64(initial), "initial-B")
 	b.ReportMetric(float64(sent.Load())/float64(b.N), "response-B/op")
+}
+
+func seedLarge(b testing.TB, s vibedb.DB) {
+	for base := 2; base < 10002; base += 50 {
+		var q strings.Builder
+		q.WriteString("INSERT INTO items (id,kind) VALUES ")
+		for i := 0; i < 50; i++ {
+			if i != 0 {
+				q.WriteByte(',')
+			}
+			fmt.Fprintf(&q, "(%d,'kind-%d')", base+i, i)
+		}
+		execSQL(b, s, q.String())
+	}
 }
