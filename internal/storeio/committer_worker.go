@@ -345,9 +345,9 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 		if frame.state.Load() != uint32(pageCacheReady) ||
 			frame.dirty == 0 ||
 			frame.flags.Load()&pageCacheFrameWritePinned == 0 ||
-			frame.key.offset != uint64(write.Offset) ||
-			frame.key.length != write.Length ||
-			frame.key.kind != write.kind {
+			frame.offset.Load() != uint64(write.Offset) ||
+			frame.length() != write.Length ||
+			frame.kind() != write.kind {
 			frame.lock.Unlock()
 			c.unlockFrameWrites(writes, index)
 			return 0, fmt.Errorf(
@@ -466,8 +466,8 @@ func (c *Committer) prewriteStillCurrent(write Write) bool {
 	current := frame.state.Load() == uint32(pageCacheReady) && frame.dirty != 0 &&
 		frame.flags.Load()&pageCacheFrameWritePinned != 0 &&
 		frame.flags.Load()&pageCacheFrameNeedsReseal == 0 &&
-		frame.key.offset == uint64(write.Offset) &&
-		frame.key.length == write.Length && frame.key.kind == write.kind
+		frame.offset.Load() == uint64(write.Offset) &&
+		frame.length() == write.Length && frame.kind() == write.kind
 	frame.lock.Unlock()
 	return current
 }
@@ -508,8 +508,8 @@ func (c *Committer) prewriteOldestSealed() (bool, error) {
 			if frame.state.Load() != uint32(pageCacheReady) || frame.dirty == 0 ||
 				frame.flags.Load()&pageCacheFrameWritePinned == 0 ||
 				frame.flags.Load()&pageCacheFrameNeedsReseal != 0 ||
-				frame.key.offset != uint64(write.Offset) ||
-				frame.key.length != write.Length || frame.key.kind != write.kind {
+				frame.offset.Load() != uint64(write.Offset) ||
+				frame.length() != write.Length || frame.kind() != write.kind {
 				frame.lock.Unlock()
 				continue
 			}

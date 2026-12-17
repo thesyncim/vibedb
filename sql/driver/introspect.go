@@ -41,7 +41,7 @@ type TableInfo struct {
 
 // TriggerInfo identifies a BEFORE INSERT OR UPDATE row trigger and its function.
 type TriggerInfo struct {
-	Name, Function string
+	Name, Function, Predicate, Message string
 }
 
 // ForeignKeyInfo describes one declared FOREIGN KEY constraint.
@@ -245,7 +245,7 @@ func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 		Columnar:    meta.Columnar,
 	}
 	for _, tr := range meta.Triggers {
-		info.Triggers = append(info.Triggers, TriggerInfo{Name: tr.Name, Function: tr.Function})
+		info.Triggers = append(info.Triggers, tr)
 	}
 	if meta.Schema != nil {
 		info.Columns = make([]ColumnInfo, 0, len(meta.Schema.Fields))

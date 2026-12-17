@@ -597,7 +597,10 @@ type CompletionLookup struct {
 // their checked sum is the exact capacity consumption. ACK tombstones are a
 // permanent subset of Rows/ResidentBytes and are never hidden by compaction.
 type RequestLedgerUsage struct {
-	Enabled             bool
+	Enabled bool
+	// Frozen is a local scheduling hint. A quorum read must verify the
+	// complete drain identity before a controller resumes a transfer.
+	Frozen              bool
 	Rows                uint64
 	ResidentBytes       uint64
 	ReservedBytes       uint64

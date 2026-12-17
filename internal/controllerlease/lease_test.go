@@ -74,6 +74,40 @@ func TestLeaseRecordBinaryCodecRoundTripAndValidation(t *testing.T) {
 	}
 }
 
+func TestRequestLedgerSplitLeaseCancellation(t *testing.T) {
+	e, err := NewElector(NewMemoryStore(), Config{Key: "ledger", Holder: "a", LeaseTTL: 10 * time.Second, RenewInterval: 3 * time.Second, RetryInterval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	ok, epoch, err := e.Step(ctx)
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = e.BindEpoch(ctx, epoch+1); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatal(err)
+	}
+	worker, cancel, err := e.BindEpoch(ctx, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if got, ok := EpochFromContext(worker); !ok || got != epoch {
+		t.Fatal("missing epoch")
+	}
+	if err = e.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-worker.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale worker survived step-down")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("cancelled caller")
+	}
+}
+
 func TestElectorAcquireRenewFailoverAndFencing(t *testing.T) {
 	store := NewMemoryStore()
 	clock := newFakeClock(time.Date(2026, 11, 27, 18, 0, 0, 0, time.UTC))

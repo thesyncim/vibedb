@@ -471,7 +471,17 @@ func validateImageRow(validator MutationValidator, key, value []byte) error {
 	if err := vibejson.Validate(value); err != nil {
 		return fmt.Errorf("%w: malformed JSON in logical image", ErrSchemaProfile)
 	}
-	switch result := validator.ValidatePut(key, value); result {
+	// An image may contain rows committed before a write-time trigger
+	// was installed. Continue to verify schema, checks, key and placement.
+	var result MutationValidation
+	if historical, ok := validator.(interface {
+		ValidateImageRow(key, value []byte) MutationValidation
+	}); ok {
+		result = historical.ValidateImageRow(key, value)
+	} else {
+		result = validator.ValidatePut(key, value)
+	}
+	switch result {
 	case MutationValidationAccept:
 	case MutationValidationInvalid, MutationValidationNotNull, MutationValidationType:
 		return fmt.Errorf("%w: logical image contains an invalid row", ErrSchemaProfile)

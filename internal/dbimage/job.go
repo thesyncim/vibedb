@@ -3,10 +3,9 @@ package dbimage
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 )
@@ -25,30 +24,46 @@ type Job struct {
 	Schemas                         []string
 	Completed                       int
 	Images                          map[string]File
+	Procedures                      json.RawMessage `json:",omitempty"`
+}
+
+const jobHeader = sha256.Size*2 + 1
+
+func jobDigest(dst, data []byte) {
+	sum := sha256.Sum256(data)
+	hex.Encode(dst, sum[:])
+	dst[jobHeader-1] = '\n'
 }
 
 func (j Job) Encode() ([]byte, error) {
-	b, err := json.Marshal(j)
-	if err != nil {
+	// Reserve the digest prefix in the destination so even a large
+	// procedure catalog needs only one copy out of the JSON encoder.
+	var buf bytes.Buffer
+	var header [jobHeader]byte
+	buf.Write(header[:])
+	if err := json.NewEncoder(&buf).Encode(&j); err != nil {
 		return nil, err
 	}
-	if len(b) > MaxJob-65 {
+	b := buf.Bytes()[:buf.Len()-1] // drop Encode's trailing newline
+	if len(b) > MaxJob {
 		return nil, errors.New("promotion manifest too large")
 	}
-	return append(fmt.Appendf(nil, "%x\n", sha256.Sum256(b)), b...), nil
+	jobDigest(b, b[jobHeader:])
+	return b, nil
 }
+
 func ReadJob(root string) (Job, error) {
 	var j Job
-	f, err := os.Open(filepath.Join(root, Directory, "job"))
+	b, err := ReadFile(filepath.Join(root, Directory, "job"), MaxJob)
 	if err != nil {
 		return j, err
 	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, MaxJob+1))
-	if err != nil {
-		return j, err
+	if len(b) <= jobHeader {
+		return j, errors.New("invalid promotion job")
 	}
-	if len(b) <= 65 || len(b) > MaxJob || !bytes.Equal(b[:65], fmt.Appendf(nil, "%x\n", sha256.Sum256(b[65:]))) || json.Unmarshal(b[65:], &j) != nil || j.Root != root || len(j.ID) != 64 || len(j.Schemas) == 0 {
+	var header [jobHeader]byte
+	jobDigest(header[:], b[jobHeader:])
+	if !bytes.Equal(b[:jobHeader], header[:]) || json.Unmarshal(b[jobHeader:], &j) != nil || j.Root != root || len(j.ID) != 64 || len(j.Schemas) == 0 {
 		return j, errors.New("invalid promotion job")
 	}
 	return j, nil
@@ -56,27 +71,40 @@ func ReadJob(root string) (Job, error) {
 
 // RequireActive also gates direct shard startup without the supervisor.
 func RequireActive(root string) error {
+	_, err := activeJob(root)
+	return err
+}
+
+func activeJob(root string) (Job, error) {
 	if _, err := os.Lstat(filepath.Join(root, Directory)); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return Job{}, nil
 	} else if err != nil {
-		return err
+		return Job{}, err
 	}
 	j, err := ReadJob(root)
 	if err != nil || j.Phase != "active" || j.Pending != "" || (j.RaftTail && j.Online == "") || j.Completed != 3*len(j.Schemas) {
-		return errors.Join(errors.New("cluster promotion incomplete"), err)
+		return Job{}, errors.Join(errors.New("cluster promotion incomplete"), err)
 	}
-	return nil
+	return j, nil
 }
 
 // CheckManifest covers both node and nested group manifests.
 func CheckManifest(path string) error {
+	_, err := CheckNodeManifest(path)
+	return err
+}
+
+// CheckNodeManifest also returns the promotion attached to a physical node,
+// so all restarts use the exact job which admitted this serving manifest.
+func CheckNodeManifest(path string) (Job, error) {
 	dir, err := filepath.Abs(filepath.Dir(path))
 	if err != nil {
-		return err
+		return Job{}, err
 	}
 	root := filepath.Dir(dir)
-	if err = RequireActive(root); err != nil {
-		return err
+	job, err := activeJob(root)
+	if err != nil {
+		return Job{}, err
 	}
-	return RequireActive(filepath.Dir(root))
+	return job, RequireActive(filepath.Dir(root))
 }

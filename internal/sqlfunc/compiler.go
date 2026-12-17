@@ -702,7 +702,8 @@ func (*exitContinueStmt) stmtTag() {}
 // ---------------------------------------------------------------------------
 
 type parser struct {
-	l *lexer
+	l        *lexer
+	allowDML bool
 }
 
 func newParser(src string) *parser {
@@ -980,6 +981,8 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		return nil, err
 	}
 	switch {
+	case p.allowDML && (pk.isKeyword("INSERT") || pk.isKeyword("UPDATE") || pk.isKeyword("DELETE")):
+		return p.parseMutation()
 	case pk.isKeyword("RAISE"):
 		return p.parseRaise()
 	case pk.isKeyword("ASSERT"):
@@ -2263,10 +2266,12 @@ type loopCtx struct {
 }
 
 type compiler struct {
-	fn       *CompiledFunc
-	scopes   []map[string]localBinding
-	loops    []loopCtx
-	numParam int
+	fn          *CompiledFunc
+	addMutation func(string, []int) error
+	mutations   uint32
+	scopes      []map[string]localBinding
+	loops       []loopCtx
+	numParam    int
 }
 
 // Compile parses and compiles a FuncSpec into an immutable, concurrency-safe
@@ -2280,6 +2285,10 @@ func Compile(spec FuncSpec) (*CompiledFunc, error) {
 }
 
 func compileNormalized(norm FuncSpec) (*CompiledFunc, error) {
+	return compileProgram(norm, nil)
+}
+
+func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*CompiledFunc, error) {
 	minArgs := norm.MinArgs()
 	maxArgs := len(norm.Params)
 	strictUnaryArgc := -1
@@ -2296,9 +2305,10 @@ func compileNormalized(norm FuncSpec) (*CompiledFunc, error) {
 	}
 
 	c := &compiler{
-		fn:       fn,
-		numParam: len(norm.Params),
-		scopes:   []map[string]localBinding{make(map[string]localBinding, len(norm.Params))},
+		fn:          fn,
+		addMutation: addMutation,
+		numParam:    len(norm.Params),
+		scopes:      []map[string]localBinding{make(map[string]localBinding, len(norm.Params))},
 	}
 
 	for i, param := range norm.Params {
@@ -2330,6 +2340,7 @@ func compileNormalized(norm FuncSpec) (*CompiledFunc, error) {
 	}
 
 	p := newParser(norm.Body)
+	p.allowDML = addMutation != nil
 	switch norm.Language {
 	case "sql":
 		exprs, err := p.parseSQLBody()
@@ -2488,6 +2499,8 @@ func (c *compiler) storeBinding(b localBinding) {
 
 func (c *compiler) emitStmt(st stmtNode) error {
 	switch s := st.(type) {
+	case *mutationStmt:
+		return c.emitMutation(s)
 	case *blockStmt:
 		return c.emitBlock(s)
 

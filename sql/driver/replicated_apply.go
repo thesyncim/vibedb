@@ -710,6 +710,35 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	persist func(*database) (bool, error),
 	audit *replicatedstate.SchemaImageAudit, bootstrapRows uint64,
 ) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
+	return d.openReplicatedApplyMachine(expected, bootstrap, options, persist, audit, bootstrapRows, false)
+}
+
+// OpenPrivateLedgerSplitApply opens an exclusively owned, non-serving voter.
+// The machine is borrowed from the claim only until adoption into its Raft
+// runtime. A partially imported machine refuses every normal operation.
+func (d *Database) OpenPrivateLedgerSplitApply(
+	expected ReplicatedShardStoreIdentity, bootstrap *pb.Snapshot,
+	options ReplicatedApplyOptions, child replicatedstate.RequestLedgerRange,
+) (*ReplicatedApply, ReplicatedApplyIdentity, *replicatedstate.Machine, error) {
+	if !options.WALBacked || child.Identity == ([32]byte{}) || expected.UserTable != "request_ledger" ||
+		options.RequestLedgerRangeIdentity != child.Identity || options.RequestLedgerRangeStart != child.Start ||
+		options.RequestLedgerRangeEnd != child.End {
+		return nil, ReplicatedApplyIdentity{}, nil, ErrReplicatedApplyMismatch
+	}
+	claim, id, err := d.openReplicatedApplyMachine(expected, bootstrap, options, nil, nil, 0, true)
+	if err != nil {
+		return nil, ReplicatedApplyIdentity{}, nil, err
+	}
+	return claim, id, claim.machine, nil
+}
+
+func (d *Database) openReplicatedApplyMachine(
+	expected ReplicatedShardStoreIdentity,
+	bootstrap *pb.Snapshot,
+	options ReplicatedApplyOptions,
+	persist func(*database) (bool, error),
+	audit *replicatedstate.SchemaImageAudit, bootstrapRows uint64, resumeLedger bool,
+) (*ReplicatedApply, ReplicatedApplyIdentity, error) {
 	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
 		return nil, ReplicatedApplyIdentity{}, err
 	}
@@ -851,6 +880,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 	machineOptions.SchemaSourceRecovery = core.schemaSourceRecovery
 	machineOptions.SchemaImageAudit = audit
 	machineOptions.BootstrapRows = bootstrapRows
+	machineOptions.ResumeLedgerBootstrap = resumeLedger
 	machine, err := replicatedstate.OpenBundle(
 		initialBinding, bootstrap,
 		replicatedstate.TableTarget{
@@ -1519,6 +1549,16 @@ func replicatedSchemaValidation(err error) replicatedstate.MutationValidation {
 func (v *replicatedSQLMutationValidator) ValidatePut(
 	key, value []byte,
 ) replicatedstate.MutationValidation {
+	return v.validatePut(key, value, v.placement.target, true)
+}
+
+// ValidateImageRow checks already committed data when auditing snapshots.
+// Trigger installation does not retroactively constrain existing rows.
+func (v *replicatedSQLMutationValidator) ValidateImageRow(key, value []byte) replicatedstate.MutationValidation {
+	return v.validatePut(key, value, v.placement.target, false)
+}
+
+func (v *replicatedSQLMutationValidator) validatePut(key, value []byte, owned distribution.KeyRange, fireTriggers bool) replicatedstate.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
@@ -1528,64 +1568,7 @@ func (v *replicatedSQLMutationValidator) ValidatePut(
 		}
 	}
 	if v.meta != nil && len(v.meta.Checks)+len(v.meta.Triggers) != 0 {
-		if err := validateCheckConstraints(v.meta, value); err != nil {
-			if errors.Is(err, ErrCheckViolation) {
-				return replicatedstate.MutationValidationType
-			}
-			return replicatedstate.MutationValidationInvalid
-		}
-	}
-	encoded, err := v.appendEncodedKeyLocked(value)
-	if errors.Is(err, durable.ErrKeyTooLarge) {
-		return replicatedstate.MutationValidationTargetBound
-	}
-	if err != nil || !bytes.Equal(encoded, key) {
-		return replicatedstate.MutationValidationInvalid
-	}
-	point, ok := v.pointForEncodedKeyLocked(encoded)
-	if !ok {
-		return replicatedstate.MutationValidationInvalid
-	}
-	if !v.placement.target.Contains(point) {
-		return replicatedstate.MutationValidationWrongShard
-	}
-	return replicatedstate.MutationValidationAccept
-}
-
-func (v *replicatedSQLMutationValidator) ValidateDelete(
-	key, current []byte,
-	found bool,
-) replicatedstate.MutationValidation {
-	if found {
-		return v.ValidatePut(key, current)
-	}
-
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	point, ok := v.pointForEncodedKeyLocked(key)
-	if !ok {
-		return replicatedstate.MutationValidationInvalid
-	}
-	if !v.placement.target.Contains(point) {
-		return replicatedstate.MutationValidationWrongShard
-	}
-	return replicatedstate.MutationValidationAccept
-}
-
-func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
-	key, value []byte,
-	owned distribution.KeyRange,
-) replicatedstate.MutationValidation {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.schema != nil {
-		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
-			return replicatedSchemaValidation(err)
-		}
-	}
-	if v.meta != nil && len(v.meta.Checks)+len(v.meta.Triggers) != 0 {
-		if err := validateCheckConstraints(v.meta, value); err != nil {
+		if err := validateRowChecks(v.meta, value, fireTriggers); err != nil {
 			if errors.Is(err, ErrCheckViolation) {
 				return replicatedstate.MutationValidationType
 			}
@@ -1602,13 +1585,27 @@ func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
 	return v.validateOwnedKeyLocked(key, owned)
 }
 
+func (v *replicatedSQLMutationValidator) ValidateDelete(
+	key, current []byte,
+	found bool,
+) replicatedstate.MutationValidation {
+	return v.ValidateDeleteOwnership(key, current, found, v.placement.target)
+}
+
+func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
+	key, value []byte,
+	owned distribution.KeyRange,
+) replicatedstate.MutationValidation {
+	return v.validatePut(key, value, owned, true)
+}
+
 func (v *replicatedSQLMutationValidator) ValidateDeleteOwnership(
 	key, current []byte,
 	found bool,
 	owned distribution.KeyRange,
 ) replicatedstate.MutationValidation {
 	if found {
-		return v.ValidatePutOwnership(key, current, owned)
+		return v.validatePut(key, current, owned, false)
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()

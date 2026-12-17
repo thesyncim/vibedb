@@ -202,7 +202,7 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 					if targetRelID == 1 {
 						relation := catalog.ReplicatedShardStore.Relations[0]
 						maxDocBytes = relation.Limits.MaxDocumentBytes
-						if m := catalog.Tables[relation.Table]; m != nil && len(m.Checks)+len(m.Triggers) != 0 {
+						if m := catalog.Tables[relation.Table]; m != nil && len(m.Checks) != 0 {
 							checkMeta = m
 						}
 						relTransform = &rowTransform
@@ -389,8 +389,8 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, m
 				return ErrReplicatedSchemaDDLConflict
 			}
 		}
-		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks)+len(checkMeta.Triggers) != 0 {
-			if err := validateCheckConstraints(checkMeta, after); err != nil {
+		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks) != 0 {
+			if err := validateRowChecks(checkMeta, after, false); err != nil {
 				return err
 			}
 		}

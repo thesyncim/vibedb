@@ -27,6 +27,9 @@ func TestCompileTrigger(t *testing.T) {
 		if err != nil {
 			t.Fatal(tc.body, err)
 		}
+		if cols, err := ValidateTriggerPredicate(tr.Predicate); err != nil || !slices.Equal(cols, tc.cols) {
+			t.Fatalf("validate %q: %v, %v", tr.Predicate, cols, err)
+		}
 		if tr.Predicate != tc.predicate || tr.Message != tc.message || !slices.Equal(tr.Columns, tc.cols) {
 			t.Fatalf("compiled %+v", tr)
 		}
@@ -67,6 +70,14 @@ func BenchmarkCompileTrigger(b *testing.B) {
 	for b.Loop() {
 		if _, err := CompileTrigger(sampleTrigger); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestInvalidTriggerPredicate(t *testing.T) {
+	for _, text := range []string{"", "true", "NEW.x > 0", "x = 0", `"x" = y`, `"x" > 0; DROP TABLE users`, `"x" = (SELECT 1)`, `"x" < 1--`, `"x"/**/ < 1`, `"x"=1`} {
+		if _, err := ValidateTriggerPredicate(text); !errors.Is(err, ErrCompile) {
+			t.Fatalf("accepted %q: %v", text, err)
 		}
 	}
 }

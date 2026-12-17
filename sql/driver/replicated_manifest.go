@@ -30,6 +30,7 @@ type InitialReplicatedRelationSchema struct {
 	Limits       ReplicatedShardStoreLimits
 	LocalIndexes []store.IndexDefinition
 	Schema       *store.Schema
+	Triggers     []TriggerInfo
 }
 
 // InitialReplicatedRelationManifest computes the exact machine-schema digest
@@ -96,6 +97,10 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 		}
 		indexes[i] = meta
 	}
+	description := &tableMeta{Schema: schemaMetaFrom(schema.Schema), Triggers: schema.Triggers, Columnar: schema.Columnar}
+	if err := validateReplicatedTriggers(description); err != nil {
+		return ReplicatedShardStoreIdentity{}, err
+	}
 	// This value is only a hashing input. It deliberately has no fabricated
 	// log/storage IDs and is never passed off as a bound durable identity.
 	identity := ReplicatedShardStoreIdentity{
@@ -104,7 +109,7 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 		Relations: []ReplicatedShardRelationIdentity{{
 			Relation: 1, Kind: ReplicatedShardRelationJSON, Table: schema.Table, Limits: limits,
 			LocalIndexDigest: replicatedLocalIndexDigest(indexes),
-			SchemaDigest:     replicatedSchemaDigest(schemaMetaFrom(schema.Schema)),
+			SchemaDigest:     replicatedTableDigest(description),
 			Columnar:         schema.Columnar,
 		}},
 	}

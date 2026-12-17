@@ -167,6 +167,9 @@ type Config struct {
 	// leadership status and monotonic epoch are exposed on /metrics and the
 	// lease is gracefully released during BeginFrontendDrain.
 	ControllerLease *controllerlease.Elector
+	// LedgerSplits enrolls dedicated parent and successor sets. The gateway
+	// binds the catalog authority and owns these controllers until shutdown.
+	LedgerSplits []*gateway.RequestLedgerSplitController
 	// Optional hard process memory and filesystem free-space admission guard.
 	// When set, Executor enforces watermarks on reads/writes and /metrics
 	// exports live resource gauges and rejection counters.
@@ -337,6 +340,8 @@ type Runtime struct {
 	controlDone                     <-chan error
 	replicaControllersDone          <-chan struct{}
 	splitControllerDone             <-chan struct{}
+	ledgerControllerDone            <-chan struct{}
+	ledgerScheduler                 *gateway.RequestLedgerSplitScheduler
 	txnRecoveryDone                 <-chan struct{}
 	controllerLeaseDone             <-chan struct{}
 	jobMonitorDone                  <-chan struct{}

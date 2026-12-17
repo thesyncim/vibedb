@@ -174,3 +174,20 @@ func writePrometheusTxnRecoveryMetrics(buf *bytes.Buffer, snapshot gateway.Durab
 	buf.WriteString("# TYPE vibedb_txn_recovery_open_requests gauge\n")
 	fmt.Fprintf(buf, "vibedb_txn_recovery_open_requests %d\n", snapshot.OpenRequests)
 }
+
+// Keep split I/O off both the user request and abandoned transaction
+// recovery paths. Probe immediately on open, including after a crash.
+func runLedgerSplitScheduler(ctx context.Context, s *gateway.RequestLedgerSplitScheduler, interval time.Duration, logf func(string, ...any)) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		if _, err := s.Pass(ctx); err != nil && ctx.Err() == nil {
+			logf("gateway: request ledger split: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}

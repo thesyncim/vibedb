@@ -150,6 +150,28 @@ savepoint in the caller's transaction. On failure, earlier changes from
 the same call roll back. Prepare a repeated `CALL` on the same connection
 to reuse its plans. `CREATE OR REPLACE` replaces a matching definition.
 
+PL/pgSQL procedures can branch or loop over static `INSERT`, `UPDATE` and
+`DELETE` statements. The entire call shares the same transaction. An
+exception after a write rolls it back, even when the procedure contains
+only one write statement. This example adds three rows to `items`.
+
+```sql
+CREATE PROCEDURE add_range(first_id INTEGER, last_id INTEGER, color TEXT)
+LANGUAGE plpgsql AS $$
+BEGIN
+  FOR k IN first_id..last_id LOOP
+    INSERT INTO items (id, label) VALUES (k, color);
+  END LOOP;
+END;
+$$;
+CALL add_range(8, 10, 'green');
+```
+
+In `INSERT ... VALUES`, unquoted names can refer to inputs, local variables
+and loop counters. Use positional inputs in row expressions, for example
+`UPDATE items SET label = $3 WHERE id = $1`. Qualify columns whose names
+overlap local variables. Each mutation is prepared once per call plan.
+
 On an RF3 cluster, gateways share procedure definitions through the
 replicated catalog. Each prepared `CALL` checks for replacement or removal
 before it runs. The following restrictions apply to distributed procedures.
@@ -160,14 +182,14 @@ before it runs. The following restrictions apply to distributed procedures.
 - `CALL` requires write permission and runs statements as the caller.
   Use a session without temporary tables or uncommitted schema changes.
   SQL procedures cannot return rows.
-- A custom gateway needs a shared procedure store. For SQL bodies it also
+- A custom gateway needs a shared procedure store. For table writes it also
   needs a distributed transaction coordinator or an atomic write batch
   backend.
 
 On an in-memory or file-backed connection, `DO` runs an anonymous block
 without registering a routine. It accepts a single-quoted or dollar-quoted
-body and defaults to `LANGUAGE plpgsql`, the
-only supported language for `DO`. Place the language clause before or after
+body and defaults to `LANGUAGE plpgsql`, the only supported language for
+`DO`. Place the language clause before or after
 the body. A block takes no arguments and returns no rows.
 
 PL/pgSQL procedures and blocks support local variables, scalar expressions,
@@ -188,15 +210,17 @@ $$;
 
 Use the public schema and at most eight input arguments. The procedure
 catalog supports one signature per name. Output parameters, transaction
-control inside a routine, dynamic SQL and table access from PL/pgSQL
-are unsupported. File-backed definitions live in `procedures.json` in the
-database data directory. Keep it with the database when moving files.
+control inside a routine, dynamic SQL, table reads with `SELECT ... INTO`
+and table writes in anonymous blocks are unsupported. File-backed
+definitions live in `procedures.json` in the database data directory.
+Keep that file with the database when moving files.
 
 ## Row validation triggers
 
-In memory and on a file-backed SQL connection, define a validator outside
-a transaction. The validator checks the proposed row on both insert and
-update. A raised exception rejects the statement with SQLSTATE `P0001`.
+Define a validator in autocommit mode on an in-memory or file-backed
+connection, or through an RF3 SQL gateway with coordinated DDL enabled.
+The trigger checks each proposed insert or update. Existing rows stay
+unchanged. A raised exception rejects the statement with SQLSTATE `P0001`.
 
 ```sql
 CREATE TABLE payment (id INTEGER PRIMARY KEY, amount INTEGER);
@@ -216,15 +240,21 @@ DROP FUNCTION check_amount();
 ```
 
 Use a declared row table with up to 128 validators. Drop its triggers before
-changing the table definition. The supported body checks a condition on `NEW`, raises a literal error
-message when true and otherwise returns the row unchanged. A comparison
-with NULL does not raise an exception. Use `IS NULL` to reject a missing
-value. Drop dependent triggers before replacing or dropping their function.
-File-backed definitions live in `trigger_functions.json`. The table catalog
-stores the resolved condition for each binding.
+changing the table definition. The function checks a condition on `NEW`,
+raises a literal error message when true and otherwise returns the row
+unchanged. A comparison with NULL does not raise an exception. Use `IS NULL`
+to reject a missing value. Drop dependent triggers before replacing or
+dropping their function.
 
-RF3 trigger execution, `OLD`, side effects, row rewrites, separate event
-handlers, statement triggers and `AFTER` triggers are unsupported.
+File-backed definitions live in `trigger_functions.json`. RF3 stores functions
+in the replicated catalog. Each shard receives the resolved condition and
+error message with its table schema, so writes need no function lookup.
+With gateway role checks enabled, trigger and function DDL require a superuser.
+To change an RF3 trigger's binding, drop the trigger and create it again.
+Writes between those two statements run without that trigger.
+
+`OLD`, side effects, row rewrites, separate event handlers, statement
+triggers and `AFTER` triggers are unsupported.
 
 ## UPDATE, DELETE, and MERGE
 

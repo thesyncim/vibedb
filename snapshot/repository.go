@@ -62,7 +62,7 @@ func captureSnapshot(src, root string) (string, error) {
 		return "", err
 	}
 	var id string
-	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable) error {
+	err = sqldriver.WithLocalImage(src, "", func(tables map[string]sqldriver.ImageTable, procedures sqldriver.ImageProcedures) error {
 		buf := make([]byte, 256<<10)
 		m := snapshotManifest{Version: 1, Files: make(map[string][32]byte)}
 		add := func(name, path string) error {
@@ -75,6 +75,11 @@ func captureSnapshot(src, root string) (string, error) {
 		}
 		if e := add("data.vdb", src); e != nil {
 			return e
+		}
+		if len(procedures) != 0 {
+			if err := add("procedures.json", filepath.Join(src+".tables", "procedures.json")); err != nil {
+				return err
+			}
 		}
 		if _, e := os.Stat(src + ".jobs"); e == nil {
 			if e = add("data.vdb.jobs", src+".jobs"); e != nil {
@@ -208,7 +213,7 @@ func restore(root, id, dst string, private bool) error {
 			path = filepath.Join(dir, name)
 		}
 		f := dbimage.File{Path: filepath.Join(root, fmt.Sprintf("%x.blob", hash)), Digest: hash}
-		if table && m.Version == 1 {
+		if table && m.Version == 1 && name != "procedures.json" {
 			err = durable.InstallImage(path, f, buf, durable.Options{Durability: durable.DurabilitySync})
 		} else {
 			err = f.Install(path, buf)

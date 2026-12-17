@@ -89,6 +89,12 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		}
 		schemas = append(schemas, extra)
 	}
+	if work.procedure || work.restart {
+		localExec(t, path, `CREATE PROCEDURE from_local(k TEXT) LANGUAGE SQL AS $$
+		 INSERT INTO dev_local (id,kind) VALUES ($1,'migrated');
+		 INSERT INTO dev_second (id,kind) VALUES ($1,'migrated');
+		 $$`)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	open := func(path string) (*sqldriver.Session, *sqldriver.Session) {
@@ -286,6 +292,16 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		}
 	}
 	t.Logf("source_commits=%d advance_events=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v client_attempts=%d", r.count, advances, activeDelay, downtime, attempts)
+	if work.procedure || work.restart {
+		if out, err := sql("CALL from_local('inherited')"); err != nil {
+			t.Fatalf("migrated procedure: %v %s", err, out)
+		}
+		for _, table := range []string{"dev_local", "dev_second"} {
+			if out, err := sql("SELECT kind FROM " + table + " WHERE id = 'inherited'"); err != nil || out != "migrated" {
+				t.Fatalf("migrated procedure on %s: %v %s", table, err, out)
+			}
+		}
+	}
 	if work.procedure {
 		for _, q := range []string{
 			`CREATE PROCEDURE post_pair(k TEXT) LANGUAGE SQL AS $$
@@ -316,6 +332,32 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		}
 		if out, err := sql("CALL post_pair('dropped')"); err == nil || !strings.Contains(out, "procedure") {
 			t.Fatalf("dropped CALL: %v %s", err, out)
+		}
+		// Target the second mutation of the migrated procedure. The first
+		// mutation must not survive a failed validation on another group.
+		for _, q := range []string{
+			`CREATE FUNCTION guard_key() RETURNS trigger LANGUAGE plpgsql AS $$
+			 BEGIN IF NEW.id = 'denied' THEN RAISE EXCEPTION 'blocked key'; END IF; RETURN NEW; END; $$`,
+			"CREATE TRIGGER reject_key BEFORE INSERT OR UPDATE ON dev_second FOR EACH ROW EXECUTE FUNCTION guard_key()",
+		} {
+			if out, err := sql(q); err != nil {
+				t.Fatalf("%s: %v %s", q, err, out)
+			}
+		}
+		for _, q := range []string{"INSERT INTO dev_second (id,kind) VALUES ('denied','direct')", "CALL from_local('denied')"} {
+			if out, err := sql(q); err == nil || !strings.Contains(out, "blocked key") {
+				t.Fatalf("expected trigger error for %s: %v %s", q, err, out)
+			}
+		}
+		for _, table := range []string{"dev_local", "dev_second"} {
+			if out, err := sql("SELECT kind FROM " + table + " WHERE id = 'denied'"); err != nil || out != "" {
+				t.Fatalf("trigger leaked row on %s: %v %s", table, err, out)
+			}
+		}
+		for _, q := range []string{"DROP TRIGGER reject_key ON dev_second", "DROP FUNCTION guard_key()", "CALL from_local('denied')"} {
+			if out, err := sql(q); err != nil {
+				t.Fatalf("%s: %v %s", q, err, out)
+			}
 		}
 	}
 	return promotionTimings{activeDelay, downtime}

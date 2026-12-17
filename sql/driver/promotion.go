@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -32,12 +33,17 @@ func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 		m.Columnar == id.Relations[0].Columnar
 }
 
+// ImageProcedures holds validated definitions at the checkpoint boundary.
+type ImageProcedures map[string]sqlfunc.FuncSpec
+
 // WithLocalImage holds the ordinary writer lock through recovery, checkpoint,
 // staging and optional cutover. Pass an empty job for a read-only copy.
+// The callback receives the procedure catalog from the same locked cut,
+// or nil if no procedures are defined.
 // The catalog rename is the irrevocable decision. Its
 // non-JSON prefix also fences binaries that predate promotion. A retry of
 // the same job finishes the directory barrier after an ambiguous rename.
-func WithLocalImage(path, job string, stage func(map[string]ImageTable) error) error {
+func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImageProcedures) error) error {
 	if job != "" && len(job) != 64 || stage == nil {
 		return errors.New("invalid promotion job")
 	}
@@ -67,6 +73,16 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable) error) e
 	d.lockFile = nil
 	defer func() { _ = storeio.UnlockWriter(lock); _ = lock.Close() }()
 	tables, err := d.promotionTables()
+	var procedures ImageProcedures
+	if err == nil {
+		r, path := (&conn{db: d}).procedureRegistry()
+		if err = r.load(path); err == nil && len(r.entries) > 0 {
+			procedures = make(ImageProcedures, len(r.entries))
+			for name, p := range r.entries {
+				procedures[name] = p.spec
+			}
+		}
+	}
 	if err = errors.Join(err, d.closeTerminal()); err != nil {
 		return err
 	}
@@ -98,7 +114,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable) error) e
 			return err
 		}
 	}
-	if err = stage(tables); err != nil || job == "" {
+	if err = stage(tables, procedures); err != nil || job == "" {
 		return err
 	}
 	return atomicWriteFile(path, append([]byte(prefix), raw...), syncDirectory)
@@ -115,13 +131,6 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 	}
 	if len(*funcs) != 0 {
 		return nil, errors.New("promotion cannot replicate trigger functions")
-	}
-	r, path := (&conn{db: d}).procedureRegistry()
-	if err := r.load(path); err != nil {
-		return nil, err
-	}
-	if len(r.entries) != 0 {
-		return nil, errors.New("promotion cannot import local procedure definitions")
 	}
 	jobs, err := d.jobs.Inspect(context.Background(), "")
 	if err != nil {

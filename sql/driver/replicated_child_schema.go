@@ -102,7 +102,15 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			return fail()
 		}
 	}
-	if expected != nil && (replicatedSchemaDigest(schemaMetaFrom(definition.Schema)) != expected.SchemaDigest ||
+	triggers, err := ReplicatedDeclaredTriggers(base.CreateTable)
+	if err != nil {
+		return err
+	}
+	target := &tableMeta{Schema: schemaMetaFrom(definition.Schema), Triggers: triggers, Columnar: strings.EqualFold(base.CreateTable.AccessMethod, "columnar")}
+	if err = validateReplicatedTriggers(target); err != nil {
+		return err
+	}
+	if expected != nil && (replicatedTableDigest(target) != expected.SchemaDigest ||
 		(strings.EqualFold(base.CreateTable.AccessMethod, "columnar") != expected.Columnar)) {
 		return fail()
 	}

@@ -71,6 +71,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		}
 		info := driver.TableInfo{
 			Name:        strings.Clone(input.Table),
+			Columnar:    strings.EqualFold(tree.CreateTable.AccessMethod, "columnar"),
 			PrimaryKey:  profile.PrimaryKeys[0],
 			PrimaryKeys: slices.Clone(profile.PrimaryKeys),
 		}
@@ -142,12 +143,8 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 				uniqueConstraints = append(uniqueConstraints, ptrs)
 			}
 		}
-		for i, chkSQL := range tree.CreateTable.CheckSQLs {
-			chkName := ""
-			if i < len(tree.CreateTable.CheckNames) {
-				chkName = tree.CreateTable.CheckNames[i]
-			}
-			addCheck(chkName, chkSQL)
+		if err := collectTableValidators(&info, tree.CreateTable, addCheck); err != nil {
+			return err
 		}
 		for _, cn := range checkNames {
 			if cn != "" {
@@ -202,6 +199,26 @@ func (s *Snapshot) ReplicatedTableDeclarations() []ReplicatedTableDeclaration {
 		result[i] = s.replicatedTableDeclarations[i].declaration
 	}
 	return result
+}
+
+// Keep CHECK names aligned with the visible checks and compare triggers in
+// the same name order in the catalog, shadow schema and shard descriptor.
+func collectTableValidators(info *driver.TableInfo, ct *sqlast.CreateTableStmt, addCheck func(string, string)) error {
+	for i, check := range ct.CheckSQLs {
+		name := ""
+		if i < len(ct.CheckNames) {
+			name = ct.CheckNames[i]
+		}
+		if tr, ok, err := driver.ParseReplicatedTriggerCheck(name, check); err != nil {
+			return err
+		} else if ok {
+			info.Triggers = append(info.Triggers, tr)
+			continue
+		}
+		addCheck(name, check)
+	}
+	slices.SortFunc(info.Triggers, func(a, b driver.TriggerInfo) int { return strings.Compare(a.Name, b.Name) })
+	return nil
 }
 
 // lookupDeclaration borrows immutable metadata for the lifetime of s.

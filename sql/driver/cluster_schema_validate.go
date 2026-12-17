@@ -42,6 +42,22 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
 	}
 	switch statement.Kind {
+	case vibesql.KindCreateTrigger, vibesql.KindDropTrigger:
+		if path == ClusterSchemaProvisioning {
+			return refuse(0, "trigger bindings require the online schema coordinator")
+		}
+		if statement.Kind == vibesql.KindCreateTrigger && (statement.CreateTrigger == nil || statement.CreateTrigger.Events != vibesql.TriggerInsert|vibesql.TriggerUpdate) {
+			return refuse(0, "trigger requires BEFORE INSERT OR UPDATE")
+		}
+	case vibesql.KindCreateFunction:
+		f := statement.CreateFunction
+		if path != ClusterSchemaOnline || f == nil || f.ReturnType != "TRIGGER" || f.Language != "plpgsql" || len(f.Params) != 0 {
+			return refuse(0, "distributed functions require a zero-argument PL/pgSQL trigger")
+		}
+	case vibesql.KindDropFunction:
+		if path != ClusterSchemaOnline || statement.DropFunction == nil || statement.DropFunction.Cascade {
+			return refuse(0, "distributed DROP FUNCTION requires RESTRICT")
+		}
 	case vibesql.KindCreateTable:
 		create := statement.CreateTable
 		if create == nil {

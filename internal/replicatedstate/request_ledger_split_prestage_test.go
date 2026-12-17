@@ -44,6 +44,11 @@ func TestRequestLedgerSplitPreStageChangedCut(t *testing.T) {
 	if err := f.machine.PreStageRequestLedgerSplit(t.Context(), c.source.machine, c.journal, c.a, c.b, &c.scratch); err != nil {
 		t.Fatal(err)
 	}
+	other := newLedgerBootstrapFixture(t, c.journal.Right, c.pair.Right.Child)
+	if err := other.machine.PreStageRequestLedgerSplit(t.Context(), c.source.machine, c.journal, c.a, c.b, &c.scratch); err != nil {
+		t.Fatal(err)
+	}
+	before := other.system.Table.Generation()
 	f.machineOptions.ResumeLedgerBootstrap = true
 	recovered, _ := crashReopenWALBackedFixture(t, f, 4096)
 	recovered.machine.options.TxnLimits.MaxDocuments = 4
@@ -82,6 +87,13 @@ func TestRequestLedgerSplitPreStageChangedCut(t *testing.T) {
 	p, err := recovered.machine.BootstrapRequestLedgerSplit(t.Context(), c.source.machine, c.journal, c.a, c.b, &c.scratch)
 	if err != nil || p.Image() != newer.Left || recovered.system.Table.Generation() != gen+2 {
 		t.Fatalf("delta + release generation=%d->%d err=%v", gen, recovered.system.Table.Generation(), err)
+	}
+	if newer.Right.Digest == c.pair.Right.Digest {
+		t.Fatal("fence digest did not advance")
+	}
+	p, err = other.machine.BootstrapRequestLedgerSplit(t.Context(), c.source.machine, c.journal, c.a, c.b, &c.scratch)
+	if err != nil || p.Image() != newer.Right || other.system.Table.Generation() != before+1 {
+		t.Fatalf("untouched half must only commit its final metadata generation=%d->%d err=%v", before, other.system.Table.Generation(), err)
 	}
 }
 

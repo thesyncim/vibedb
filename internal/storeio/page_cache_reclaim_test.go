@@ -260,13 +260,13 @@ func TestPageCacheReclaimCleanConcurrentRacesUnderRaceDetector(t *testing.T) {
 		}
 
 		// Simulate committer_worker.lockFrameWrites holding ONLY frame.lock
-		// (without c.mu) while reading frame.dirty, frame.key, and page bytes.
+		// (without c.mu) while reading frame.dirty, frame.loadKey(), and page bytes.
 		frame := &cache.frames[idx]
 		frame.lock.Lock()
 		if frame.state.Load() != uint32(pageCacheReady) ||
 			frame.dirty != gen ||
 			frame.flags.Load()&pageCacheFrameWritePinned == 0 ||
-			frame.key.generation != gen {
+			frame.generation.Load() != gen {
 			frame.lock.Unlock()
 			close(stop)
 			wg.Wait()
@@ -290,7 +290,7 @@ func TestPageCacheReclaimCleanConcurrentRacesUnderRaceDetector(t *testing.T) {
 		frame.lock.Lock()
 		if frame.state.Load() != uint32(pageCacheReady) ||
 			frame.flags.Load()&pageCacheFrameWritePinned == 0 ||
-			frame.key.generation != gen {
+			frame.generation.Load() != gen {
 			frame.lock.Unlock()
 			close(stop)
 			wg.Wait()

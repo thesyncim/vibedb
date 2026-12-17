@@ -28,7 +28,11 @@ type replicatedAuthorityVibe ReplicatedAuthorityProfile
 type replicatedBindingVibe ReplicatedShardStoreBinding
 type replicatedLimitsVibe ReplicatedShardStoreLimits
 type replicatedRelationVibe ReplicatedShardRelationIdentity
-type replicatedStoreIdentityVibe ReplicatedShardStoreIdentity
+
+// Only the explicit cursor and appender hooks define this grammar. Keep the
+// payload private so vibejson need not build unused structural field plans
+// for the entire nested identity on a cold open.
+type replicatedStoreIdentityVibe struct{ identity ReplicatedShardStoreIdentity }
 
 var (
 	replicatedAuthorityFields = vibejson.MakeFieldSet(
@@ -148,7 +152,7 @@ func (i ReplicatedShardStoreIdentity) MarshalJSON() ([]byte, error) {
 	if err := validateReplicatedShardStoreIdentity(i); err != nil {
 		return nil, err
 	}
-	encoded := replicatedStoreIdentityVibe(i)
+	encoded := replicatedStoreIdentityVibe{identity: i}
 	return vibejson.Marshal(&encoded)
 }
 
@@ -200,7 +204,7 @@ func (i *ReplicatedShardStoreIdentity) UnmarshalJSON(data []byte) error {
 	if err := vibejson.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	*i = ReplicatedShardStoreIdentity(decoded)
+	*i = decoded.identity
 	return nil
 }
 
@@ -231,7 +235,7 @@ func (r *replicatedRelationVibe) MarshalVibeJSON(
 func (i *replicatedStoreIdentityVibe) MarshalVibeJSON(
 	w vibejson.TrustedAppender,
 ) vibejson.TrustedAppender {
-	identity := ReplicatedShardStoreIdentity(*i)
+	identity := &i.identity
 	w = w.RawUnchecked(`{"format":`).Uint(uint64(identity.Format))
 	w = w.RawUnchecked(`,"binding":`)
 	w = appendReplicatedBinding(w, identity.Binding)
@@ -390,7 +394,7 @@ func (i *replicatedStoreIdentityVibe) UnmarshalVibeJSON(
 	if err := decodeReplicatedStoreIdentityVibe(&c, &decoded); err != nil {
 		return c, err
 	}
-	*i = replicatedStoreIdentityVibe(decoded)
+	i.identity = decoded
 	return c, nil
 }
 

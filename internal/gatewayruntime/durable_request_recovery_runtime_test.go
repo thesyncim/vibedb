@@ -2,11 +2,36 @@ package gatewayruntime
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 )
+
+func TestRequestLedgerSplitDriverStartupAndStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	reported := make(chan struct{}, 1)
+	go func() {
+		defer close(done)
+		// A missing scheduler fails fast and reports the startup attempt.
+		runLedgerSplitScheduler(ctx, nil, time.Hour, func(string, ...any) { reported <- struct{}{} })
+	}()
+	select {
+	case <-reported:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no immediate startup pass")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
+	}
+}
 
 // TestTxnRecoveryMetricsUseFixedLabelSets exports every series of the
 // recovery driver with its closed label set, zero or not.

@@ -59,7 +59,25 @@ func CompileTrigger(body string) (*Trigger, error) {
 	return &Trigger{Predicate: p.sql.String(), Message: msg, Columns: p.columns}, nil
 }
 
+// ValidateTriggerPredicate checks the canonical, already-bound expression
+// carried in a replicated table declaration. Only quoted column references
+// replace NEW fields. Require the exact output of the trigger compiler.
+func ValidateTriggerPredicate(predicate string) ([]string, error) {
+	p := triggerParser{lexer: lexer{src: predicate}, bound: true}
+	p.sql.Grow(len(predicate))
+	p.advance()
+	p.condition(0)
+	if p.err != nil {
+		return nil, p.err
+	}
+	if p.tok.kind != tokEOF || p.sql.String() != predicate {
+		return nil, p.expected("canonical trigger predicate")
+	}
+	return p.columns, nil
+}
+
 type triggerParser struct {
+	bound   bool
 	lexer   lexer
 	tok     token
 	err     error
@@ -102,16 +120,21 @@ func triggerText(s string) bool { return utf8.ValidString(s) && strings.IndexByt
 // Re-emit tokens instead of slicing the body. Comments, quoted identifiers
 // and strings may all contain syntactically significant text.
 func (p *triggerParser) field() {
-	p.require("NEW")
-	if p.err != nil {
-		return
-	}
-	if p.tok.kind != tokDot {
-		p.err = p.expected("'.' after NEW")
-		return
-	}
-	p.advance()
-	if p.err != nil {
+	if !p.bound {
+		p.require("NEW")
+		if p.err != nil {
+			return
+		}
+		if p.tok.kind != tokDot {
+			p.err = p.expected("'.' after NEW")
+			return
+		}
+		p.advance()
+		if p.err != nil {
+			return
+		}
+	} else if !p.tok.quoted {
+		p.err = p.expected("quoted column")
 		return
 	}
 	if p.tok.kind != tokIdent || p.tok.lit == "" || !triggerText(p.tok.lit) {
@@ -199,7 +222,7 @@ func (p *triggerParser) comparison() {
 	if p.err != nil {
 		return
 	}
-	if p.tok.isKeyword("NEW") {
+	if p.bound && p.tok.quoted || !p.bound && p.tok.isKeyword("NEW") {
 		p.field()
 		return
 	}

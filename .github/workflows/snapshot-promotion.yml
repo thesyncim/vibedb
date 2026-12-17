@@ -1,0 +1,47 @@
+name: Snapshot promotion across Linux guests
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/snapshot-promotion.yml'
+      - 'scripts/ci/rf3-vm.sh'
+      - 'scripts/ci/snapshot-*.sh'
+      - 'snapshot/**'
+      - 'internal/dbimage/**'
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: snapshot-promotion-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  wal-handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+      - name: Build the static snapshot probe
+        env:
+          CGO_ENABLED: '0'
+          GOEXPERIMENT: simd
+        run: go test -c ./snapshot -o "$RUNNER_TEMP/snapshot.test"
+      - name: Partition a mirror, heal its link and verify writes after publisher exit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          bash scripts/ci/snapshot-vm.sh "$RUNNER_TEMP/snapshot.test" "$RUNNER_TEMP/evidence" \
+            | tee "$RUNNER_TEMP/evidence/handoff.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: snapshot-promotion-${{ github.sha }}
+          path: ${{ runner.temp }}/evidence/*.log
+          if-no-files-found: warn
+          retention-days: 7

@@ -129,13 +129,13 @@ func TestPageCacheEvictionWindowDefersFastPin(t *testing.T) {
 	}
 	pinnedFrame := &cache.frames[pinnedIndex]
 	if pinnedFrame.state.Load() != uint32(pageCacheReady) ||
-		pinnedFrame.key != pinnedKey || pinnedFrame.pins.Load() != 1 ||
+		pinnedFrame.loadKey() != pinnedKey || pinnedFrame.pins.Load() != 1 ||
 		pinnedFrame.flags.Load()&pageCacheFrameDoomed == 0 ||
 		pinnedFrame.referenced.Load() {
 		unlockHeld()
 		result.lease.Release()
 		t.Fatalf("deferred pinned frame = state %d key %+v pins %d flags %#x referenced %v",
-			pinnedFrame.state.Load(), pinnedFrame.key, pinnedFrame.pins.Load(),
+			pinnedFrame.state.Load(), pinnedFrame.loadKey(), pinnedFrame.pins.Load(),
 			pinnedFrame.flags.Load(), pinnedFrame.referenced.Load())
 	}
 	page := cache.extentBytes(pinnedIndex, pinnedKey.length)

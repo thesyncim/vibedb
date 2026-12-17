@@ -118,6 +118,26 @@ return err
 [JSON columns](docs/data-model.md) are optional. Use them for nested fields
 that vary between rows.
 
+Use a [stored procedure](docs/reference/sql.md#procedures-and-anonymous-blocks)
+to run several writes in one transaction. For example, with the two-column
+`scores` table from the first example, the following call inserts three rows.
+
+```sql
+CREATE PROCEDURE seed_scores(lo INTEGER, hi INTEGER)
+LANGUAGE plpgsql AS $$
+BEGIN
+  FOR k IN lo..hi LOOP
+    INSERT INTO scores (id, score) VALUES (k, 0);
+  END LOOP;
+END;
+$$;
+CALL seed_scores(2, 4);
+```
+
+In memory, on disk and through RF3's PostgreSQL gateway, a failed insert
+rolls back the call. Use a [row validation trigger](docs/reference/sql.md#row-validation-triggers)
+to reject invalid values even when a client writes directly to the table.
+
 ## Add and change graph edges
 
 A city is a row. A service connects two cities. Run the
@@ -205,7 +225,8 @@ permanently fences the source without waiting for sessions to close.
 Pass `--serve` to form system quorum and prepare the SQL gateways
 during catch-up. Reconnect clients after the user groups elect leaders
 and SQL is ready. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
-remains available with `--db`.
+remains available with `--db`. Both paths import local procedures. Local
+trigger definitions still prevent promotion.
 
 For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
 authenticated connection to `OpenRemote`. The server runs `ServeRemote`

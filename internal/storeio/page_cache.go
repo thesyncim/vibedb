@@ -147,7 +147,7 @@ const (
 	pageCacheLoading
 	pageCacheReady
 	pageCacheTail
-	// pageCacheExclusive is a writer-held READY -> exclusive -> READY window.
+	// pageCacheExclusive gates validators during in-place writes or retirement.
 	// It is never published without the frame lock; its distinct value makes
 	// every state-machine check fail closed if that locking discipline changes.
 	pageCacheExclusive
@@ -173,22 +173,18 @@ type pageCacheFrame struct {
 	// path has already refused (non-ready) or drained (reset paths bump
 	// epoch, then spin until pins reach zero before mutating).
 	//
-	// Layout packs the whole fast path into the first cache line
-	// (epoch+pins+state+shadow+flags+hits+referenced = 60 bytes); key and
-	// the lock-held fields live on the second line.
+	// The first 60 bytes contain all the atomic fields of the hit path.
 	epoch atomic.Uint64
 	pins  atomic.Uint32
 	state atomic.Uint32
-	// keyShadow mirrors key in four atomic words so the lock-free pin path
-	// can compare the full identity without racing mutators. Same epoch
-	// proves the key did not change, but only the word compare proves the
-	// frame holds the wanted key (stale hints collide). Words: offset,
-	// logicalID, generation, length<<8|kind.
-	keyShadow     [4]atomic.Uint64
-	flags         atomic.Uint32
-	hits          atomic.Uint32
-	referenced    atomic.Bool
-	key           pageCacheKey
+	// One identity for both locked readers and lock-free validators.
+	// Words: offset, logical ID, generation, length<<8|kind.
+	offset, logicalID, generation, lengthKind atomic.Uint64
+	flags                                     atomic.Uint32
+	hits                                      atomic.Uint32
+	referenced                                atomic.Bool
+	// One-based position in dirtyFrames, or zero when clean. Owned by c.mu.
+	dirtyPosition uint32
 	dirty         uint64
 	lock          sync.Mutex
 	payloadLength uint32
@@ -197,11 +193,6 @@ type pageCacheFrame struct {
 	// used for I/O/accounting. The byte fits in the frame's existing cache-line
 	// tail; MaxPageSize bounds it far below 255.
 	reservationSpan uint8
-}
-
-type pageCacheDirtyFrame struct {
-	generation uint64
-	frame      uint32
 }
 
 // pageCacheRingLoad is one pointer-free in-flight read descriptor owned by the
@@ -310,7 +301,7 @@ type PageCache struct {
 	// dirtyFrames contains only frames that transitioned from clean to dirty.
 	// It lets durability and abort fences visit outstanding writes rather than
 	// scan the complete resident arena on every small mutation.
-	dirtyFrames []pageCacheDirtyFrame
+	dirtyFrames []uint32
 	// reservedSlots tracks occupied allocation-quantum slots under c.mu.
 	// maxActiveSlots bounds active residency when SharePageCache shrinks this
 	// cache's grant below its fixed mmap arena capacity; budgetGrower, when set,
@@ -320,7 +311,7 @@ type PageCache struct {
 	budgetGrower   func(minBytes, maxBytes int64, force bool) int64
 
 	mu                sync.Mutex
-	cond              *sync.Cond
+	cond              sync.Cond
 	closing           atomic.Bool
 	closed            bool
 	activeLoads       int
@@ -370,25 +361,13 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 		options:        normalized,
 		dataStart:      layout.DataStart,
 		arena:          arena,
-		frames:         make([]pageCacheFrame, slotCount),
-		dirtyFrames:    make([]pageCacheDirtyFrame, 0, slotCount),
-		dirtyZoneSlots: make([]uint16, (slotCount+zoneSlots-1)/zoneSlots),
 		dirtyFreeZones: fullZones,
 		fullZones:      fullZones,
-		dirtyOpenZones: make([]uint64, ((slotCount+zoneSlots-1)/zoneSlots+63)/64),
 		maxActiveSlots: slotCount,
-		blocks:         newPageCacheBlocks(slotCount, normalized.MaxPageSize/normalized.PageSize),
-		evictionScratch: make(
-			[]uint32, normalized.MaxPageSize/normalized.PageSize,
-		),
 	}
-	tableSize := 2
-	for tableSize < slotCount*2 {
-		tableSize <<= 1
-	}
-	c.table = make([]atomic.Uint32, tableSize)
+	c.initDirectory(slotCount, zoneSlots)
 	c.resetOpenZonesLocked()
-	c.cond = sync.NewCond(&c.mu)
+	c.cond.L = &c.mu
 	if err := c.initReadBackend(); err != nil {
 		_ = releaseArena(arena)
 		return nil, err
@@ -489,8 +468,8 @@ func (c *PageCache) Acquire(ref PageRef) (PageLease, error) {
 }
 
 // acquireFrameHinted is the narrow resident-router entry point. The hint never
-// grants access by itself: tryPinFrameReady validates the complete cache key
-// under the frame lock before incrementing pins. A miss follows ordinary
+// grants access by itself: tryPinFrameReady announces a pin and validates
+// the epoch, ready state and complete key. A miss follows ordinary
 // Acquire semantics and publishes the resulting stable frame for later reads.
 func (c *PageCache) acquireFrameHinted(
 	ref PageRef,
@@ -634,9 +613,9 @@ func (c *PageCache) reserveDirtyFrame(
 	c.beginExtentLocked(index, reservedSpan, key, hash)
 	frame.dirty = dirtyGeneration
 	frame.flags.Or(pageCacheFrameWritePinned)
-	c.dirtyBytes += uint64(frame.key.length)
+	c.dirtyBytes += uint64(frame.length())
 	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	c.recordDirtyFrameLocked(index, dirtyGeneration)
+	c.recordDirtyFrameLocked(index)
 	page := c.extentBytes(index, ref.Length)
 	frame.lock.Unlock()
 	return index, page, nil
@@ -720,7 +699,7 @@ func (c *PageCache) sealDirtyFrame(
 	defer frame.lock.Unlock()
 	exact := c.extentBytes(index, ref.Length)
 	if frame.state.Load() != uint32(pageCacheLoading) ||
-		frame.key != key || frame.dirty != dirtyGeneration ||
+		frame.loadKey() != key || frame.dirty != dirtyGeneration ||
 		&page[0] != &exact[0] {
 		return fmt.Errorf(
 			"%w: dirty page reservation changed",
@@ -747,25 +726,21 @@ func (c *PageCache) releaseFrameWrite(write Write, generation uint64) {
 	frame := &c.frames[index]
 	frame.lock.Lock()
 	available := false
-	reset := false
 	if frame.state.Load() == uint32(pageCacheReady) &&
 		frame.flags.Load()&pageCacheFrameWritePinned != 0 &&
-		frame.key.offset == uint64(write.Offset) &&
-		frame.key.length == write.Length && frame.key.kind == write.kind &&
-		frame.key.generation == generation {
+		frame.offset.Load() == uint64(write.Offset) &&
+		frame.length() == write.Length && frame.kind() == write.kind &&
+		frame.generation.Load() == generation {
 		frame.flags.And(^uint32(pageCacheFrameWritePinned))
 		available = true
 		// Drain transients first: skipping the reset on an aborting
 		// announcement strands the doomed frame with no retry source.
 		drainFramePins(frame)
 		if frame.pins.Load() == 0 && frame.flags.Load()&pageCacheFrameDoomed != 0 {
-			reset = c.resetExtentLocked(index)
+			c.resetExtentLocked(index)
 		}
 	}
 	frame.lock.Unlock()
-	if reset {
-		c.compactDirtyFramesLocked()
-	}
 	if available {
 		c.cond.Broadcast()
 	}
@@ -910,13 +885,13 @@ func (c *PageCache) admitDirtyValidated(
 	page := c.extentBytes(index, ref.Length)
 	copy(page, src)
 	frame.payloadLength = header.PayloadLength
-	c.dirtyBytes += uint64(frame.key.length)
+	c.dirtyBytes += uint64(frame.length())
 	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
 	frame.dirty = dirtyGeneration
 	if bufferedOwned {
 		frame.flags.Or(pageCacheFrameBufferedOwned)
 	}
-	c.recordDirtyFrameLocked(index, dirtyGeneration)
+	c.recordDirtyFrameLocked(index)
 	frame.state.Store(pageCacheReady)
 	frame.referenced.Store(true)
 	return nil
@@ -929,28 +904,21 @@ func (c *PageCache) MarkDurable(generation uint64) {
 		return
 	}
 	c.mu.Lock()
-	kept := c.dirtyFrames[:0]
-	for _, dirty := range c.dirtyFrames {
-		if int(dirty.frame) >= len(c.frames) {
+	// Removing a slot moves the last entry into its place. Walk backwards
+	// so the moved entry has already been checked against this fence.
+	for i := len(c.dirtyFrames) - 1; i >= 0; i-- {
+		index := int(c.dirtyFrames[i])
+		frame := &c.frames[index]
+		if frame.dirty > generation {
 			continue
 		}
-		frame := &c.frames[dirty.frame]
 		frame.lock.Lock()
-		if frame.dirty != dirty.generation {
-			frame.lock.Unlock()
-			continue
-		}
-		if dirty.generation <= generation {
-			c.dirtyBytes -= uint64(frame.key.length)
-			c.dischargeDirtyLocked(int(dirty.frame), frame.reservationSpan, frame.dirty)
-			frame.dirty = 0
-		} else {
-			kept = append(kept, dirty)
-		}
+		c.dirtyBytes -= uint64(frame.length())
+		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
+		c.removeDirtyFrameLocked(index)
+		frame.dirty = 0
 		frame.lock.Unlock()
 	}
-	clear(c.dirtyFrames[len(kept):])
-	c.dirtyFrames = kept
 	c.mu.Unlock()
 }
 
@@ -994,8 +962,9 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 			released = true
 		} else {
 			if frame.dirty != 0 {
-				c.dirtyBytes -= uint64(frame.key.length)
+				c.dirtyBytes -= uint64(frame.length())
 				c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
+				c.removeDirtyFrameLocked(index)
 				frame.dirty = 0
 			}
 			frame.flags.Or(pageCacheFrameDoomed)
@@ -1012,7 +981,6 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 		}
 		frame.lock.Unlock()
 	}
-	c.compactDirtyFramesLocked()
 	if released {
 		c.cond.Broadcast()
 	}
@@ -1028,85 +996,58 @@ func (c *PageCache) DiscardDirty(generation uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	released := false
-	for _, dirty := range c.dirtyFrames {
-		if dirty.generation != generation || int(dirty.frame) >= len(c.frames) {
+	for i := len(c.dirtyFrames) - 1; i >= 0; i-- {
+		index := int(c.dirtyFrames[i])
+		if c.frames[index].dirty != generation {
 			continue
 		}
-		frame := &c.frames[dirty.frame]
+		frame := &c.frames[index]
 		frame.lock.Lock()
 		// Absorb transient lock-free validations before reporting pinned:
 		// they always abort and balance within nanoseconds.
 		drainFramePins(frame)
-		pinned := frame.dirty == dirty.generation && frame.pins.Load() != 0
+		pinned := frame.pins.Load() != 0
 		frame.lock.Unlock()
 		if pinned {
 			return ErrPageCachePinned
 		}
 	}
-	for _, dirty := range c.dirtyFrames {
-		if dirty.generation != generation || int(dirty.frame) >= len(c.frames) {
+	for i := len(c.dirtyFrames) - 1; i >= 0; i-- {
+		index := int(c.dirtyFrames[i])
+		if c.frames[index].dirty != generation {
 			continue
 		}
-		frame := &c.frames[dirty.frame]
+		frame := &c.frames[index]
 		frame.lock.Lock()
-		if frame.dirty == dirty.generation {
-			// A racing reader validated against this key just before the
-			// drain above; its abort is in flight. Skip the release the same
-			// way the historical code skipped busy frames: the next discard
-			// or eviction pass reclaims it.
-			if c.resetExtentLocked(int(dirty.frame)) {
-				released = true
-			}
+		// If a reader raced the preflight, leave this entry in the dirty
+		// set so a subsequent discard can retry it.
+		if c.resetExtentLocked(index) {
+			released = true
 		}
 		frame.lock.Unlock()
 	}
-	c.compactDirtyFramesLocked()
 	if released {
 		c.cond.Broadcast()
 	}
 	return nil
 }
 
-func (c *PageCache) recordDirtyFrameLocked(index int, generation uint64) {
-	if index < 0 || index >= len(c.frames) || generation == 0 {
-		return
-	}
-	if len(c.dirtyFrames) == cap(c.dirtyFrames) {
-		c.compactDirtyFramesLocked()
-	}
-	// Every live dirty frame consumes at least one cache slot, so compaction
-	// must leave room for a clean-to-dirty transition.
-	c.dirtyFrames = append(c.dirtyFrames, pageCacheDirtyFrame{
-		generation: generation, frame: uint32(index),
-	})
+// The dirty set holds each current head slot exactly once. Generation is
+// authoritative on the frame. All dirty transitions hold c.mu, including
+// retirement before a slot can be reused by an unrelated extent.
+func (c *PageCache) recordDirtyFrameLocked(index int) {
+	c.dirtyFrames = append(c.dirtyFrames, uint32(index))
+	c.frames[index].dirtyPosition = uint32(len(c.dirtyFrames))
 }
 
-func (c *PageCache) removeDirtyFrameLocked(index int, generation uint64) {
-	out := c.dirtyFrames[:0]
-	for _, dirty := range c.dirtyFrames {
-		if int(dirty.frame) == index && dirty.generation == generation {
-			continue
-		}
-		out = append(out, dirty)
-	}
-	clear(c.dirtyFrames[len(out):])
-	c.dirtyFrames = out
-}
-
-func (c *PageCache) compactDirtyFramesLocked() {
-	out := c.dirtyFrames[:0]
-	for _, dirty := range c.dirtyFrames {
-		if int(dirty.frame) >= len(c.frames) {
-			continue
-		}
-		// Every dirty transition is serialized by c.mu; frame.lock protects
-		// concurrent pins and page bytes, neither of which this compaction reads.
-		if c.frames[dirty.frame].dirty == dirty.generation {
-			out = append(out, dirty)
-		}
-	}
-	clear(c.dirtyFrames[len(out):])
-	c.dirtyFrames = out
+func (c *PageCache) removeDirtyFrameLocked(index int) {
+	pos := c.frames[index].dirtyPosition
+	last := len(c.dirtyFrames) - 1
+	moved := c.dirtyFrames[last]
+	c.dirtyFrames[pos-1] = moved
+	c.frames[moved].dirtyPosition = pos
+	c.dirtyFrames = c.dirtyFrames[:last]
+	c.frames[index].dirtyPosition = 0
 }
 
 func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
@@ -1651,8 +1592,9 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// dirty frames, so this cannot be dropping unfenced bytes. Discount it
 	// anyway: the counter must never survive a frame it no longer describes.
 	if frame.dirty != 0 {
-		c.dirtyBytes -= uint64(frame.key.length)
+		c.dirtyBytes -= uint64(frame.length())
 		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
+		c.removeDirtyFrameLocked(index)
 	}
 	// Drain transient fast pins from stale hints. Only validations that
 	// already aborted can be here: slow pins refuse non-ready frames without
@@ -1660,7 +1602,6 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// spin absorbs nanoseconds and always terminates (aborts take no locks).
 	for !drainFramePins(frame) {
 	}
-	frame.key = key
 	storeFrameKey(frame, key)
 	frame.dirty = 0
 	frame.hits.Store(0)
@@ -1675,7 +1616,6 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	frame.flags.Store(0)
 	for slot := 1; slot < reservedSpan; slot++ {
 		tail := &c.frames[index+slot]
-		tail.key = pageCacheKey{}
 		tail.dirty = 0
 		tail.hits.Store(0)
 		tail.payloadLength = 0
@@ -1690,30 +1630,28 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 // resetExtentLocked removes one complete extent. The caller holds c.mu and
 // the head frame lock; tail slots are never published in the lookup table.
 //
-// The epoch bump retires the frame's identity first, then the shadow is
-// zeroed so validators that announce after this point abort on the key
-// mismatch instead of validating against bytes about to be recycled. The
-// bounded drain then absorbs only aborting announcements (they always
-// complete without locks); a timeout means genuinely held pins and the
-// caller defers exactly as it does today when it finds pins != 0. On
-// deferral the shadow is restored, so a failed reset leaves no trace.
-// Callers must treat false like the historical busy path (doom/defer),
-// never reset.
+// Exclude new lock-free validators before draining pins. A failed reset
+// restores the original ready/loading state without changing the identity.
+// As with in-place writes, the exclusive state is only visible to validators
+// because the caller holds both c.mu and the frame lock.
 func (c *PageCache) resetExtentLocked(index int) bool {
 	frame := &c.frames[index]
+	previous := frame.state.Load()
+	frame.state.Store(pageCacheExclusive)
 	frame.epoch.Add(1)
-	storeFrameKey(frame, pageCacheKey{})
 	if !drainFramePins(frame) || frame.pins.Load() != 0 {
-		storeFrameKey(frame, frame.key)
+		frame.state.Store(previous)
 		return false
 	}
-	c.removeLocked(cacheKeyHash(frame.key), frame.key)
+	key := frame.loadKey()
+	c.removeLocked(cacheKeyHash(key), key)
 	reservedSpan := int(frame.reservationSpan)
 	if frame.dirty != 0 {
-		c.dirtyBytes -= uint64(frame.key.length)
+		c.dirtyBytes -= uint64(frame.length())
 		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
+		c.removeDirtyFrameLocked(index)
 	}
-	frame.key = pageCacheKey{}
+	storeFrameKey(frame, pageCacheKey{})
 	frame.dirty = 0
 	c.cacheHitsBase.Add(uint64(frame.hits.Load()))
 	frame.hits.Store(0)
@@ -1726,7 +1664,6 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 	frame.flags.Store(0)
 	for slot := 1; slot < reservedSpan; slot++ {
 		tail := &c.frames[index+slot]
-		tail.key = pageCacheKey{}
 		tail.dirty = 0
 		tail.hits.Store(0)
 		tail.payloadLength = 0
@@ -1750,9 +1687,9 @@ func (c *PageCache) extentBytes(index int, length uint32) []byte {
 }
 
 // tryPinReady is the allocation-free resident path. The table can briefly
-// name a frame being replaced, so the per-frame lock always rechecks the full
-// immutable key and state. Replacement takes the same lock; after pins rises,
-// the complete extent remains stable until Release.
+// name a frame being replaced. The pin protocol checks the full immutable
+// key and ready state before admitting the lease. A successfully pinned
+// extent remains stable until Release.
 func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease) bool {
 	if c.closing.Load() {
 		return false
@@ -1805,25 +1742,35 @@ func drainFramePinsTo(frame *pageCacheFrame, target uint32) bool {
 	return frame.pins.Load() <= target
 }
 
-// storeFrameKey publishes key into the frame's atomic shadow. Mutators call
-// it under lock with every key install and clear, before the frame becomes
-// (or after it stops being) validatable: the shadow and epoch together let
-// the lock-free path prove both stability and identity.
-func storeFrameKey(frame *pageCacheFrame, key pageCacheKey) {
-	frame.keyShadow[0].Store(key.offset)
-	frame.keyShadow[1].Store(key.logicalID)
-	frame.keyShadow[2].Store(key.generation)
-	frame.keyShadow[3].Store(uint64(key.length)<<8 | uint64(key.kind))
+// loadKey requires the cache or frame lock while the identity is stable.
+// Lock-free readers must use matchFrameKey inside the pin protocol.
+func (f *pageCacheFrame) loadKey() pageCacheKey {
+	packed := f.lengthKind.Load()
+	return pageCacheKey{
+		offset: f.offset.Load(), logicalID: f.logicalID.Load(),
+		generation: f.generation.Load(), length: uint32(packed >> 8), kind: PageKind(packed),
+	}
 }
 
-// matchFrameKey reports whether the frame's shadow names key. All loads are
+func (f *pageCacheFrame) length() uint32 { return uint32(f.lengthKind.Load() >> 8) }
+func (f *pageCacheFrame) kind() PageKind { return PageKind(f.lengthKind.Load()) }
+
+// Mutators install or clear a key only while not ready and drained.
+func storeFrameKey(frame *pageCacheFrame, key pageCacheKey) {
+	frame.offset.Store(key.offset)
+	frame.logicalID.Store(key.logicalID)
+	frame.generation.Store(key.generation)
+	frame.lengthKind.Store(uint64(key.length)<<8 | uint64(key.kind))
+}
+
+// matchFrameKey reports whether the frame names key. All loads are
 // atomic; callers validate the epoch around the compare so a torn read can
 // only fail closed (mismatch) or be discarded by the epoch check.
 func matchFrameKey(frame *pageCacheFrame, key *pageCacheKey) bool {
-	return frame.keyShadow[0].Load() == key.offset &&
-		frame.keyShadow[1].Load() == key.logicalID &&
-		frame.keyShadow[2].Load() == key.generation &&
-		frame.keyShadow[3].Load() == uint64(key.length)<<8|uint64(key.kind)
+	return frame.offset.Load() == key.offset &&
+		frame.logicalID.Load() == key.logicalID &&
+		frame.generation.Load() == key.generation &&
+		frame.lengthKind.Load() == uint64(key.length)<<8|uint64(key.kind)
 }
 
 func (c *PageCache) tryPinFrameReady(
@@ -1909,7 +1856,7 @@ func (c *PageCache) lookupLocked(hash uint64, key pageCacheKey) (int, bool) {
 		}
 		if entry != cacheTableTombstone {
 			index := int(entry - 1)
-			if c.frames[index].key == key {
+			if c.frames[index].loadKey() == key {
 				return index, true
 			}
 		}
@@ -1955,7 +1902,7 @@ func (c *PageCache) removeLocked(hash uint64, key pageCacheKey) {
 		if entry == cacheTableEmpty {
 			return
 		}
-		if entry != cacheTableTombstone && c.frames[entry-1].key == key {
+		if entry != cacheTableTombstone && c.frames[entry-1].loadKey() == key {
 			c.table[slot].Store(cacheTableTombstone)
 			c.tombs++
 			return
@@ -1971,7 +1918,7 @@ func (c *PageCache) rebuildTableLocked() {
 	for index := range c.frameHigh {
 		state := c.frames[index].state.Load()
 		if state == pageCacheLoading || state == pageCacheReady {
-			c.insertLocked(cacheKeyHash(c.frames[index].key), index)
+			c.insertLocked(cacheKeyHash(c.frames[index].loadKey()), index)
 		}
 	}
 }
@@ -2049,7 +1996,7 @@ func (c *PageCache) release(index int, key pageCacheKey, epoch uint64) {
 	frame.lock.Lock()
 	// Offset plus generation uniquely names a physical immutable extent. The
 	// stale-copy check remains cheap and cannot decrement a reused frame.
-	if frame.key.offset == key.offset && frame.key.generation == key.generation && frame.pins.Load() != 0 {
+	if frame.offset.Load() == key.offset && frame.generation.Load() == key.generation && frame.pins.Load() != 0 {
 		frame.pins.Add(^uint32(0))
 		// Drain racing transients before the doom decision: deciding on an
 		// un-drained count strands a doomed frame when the transient aborts
@@ -2078,7 +2025,7 @@ func (c *PageCache) releaseDoomed(index int, key pageCacheKey) {
 	// genuine holder's release retries. Transients abort without retrying,
 	// so deciding on an un-drained count strands doomed frames.
 	drainFramePins(frame)
-	if frame.state.Load() == uint32(pageCacheReady) && frame.key == key &&
+	if frame.state.Load() == uint32(pageCacheReady) && frame.loadKey() == key &&
 		frame.pins.Load() == 0 &&
 		frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 		frame.flags.Load()&pageCacheFrameDoomed != 0 {
@@ -2362,7 +2309,7 @@ func (c *PageCache) completePrefetch(load pageCacheRingLoad, n int, readErr erro
 	c.activeLoads--
 	frame := &c.frames[load.frame]
 	frame.lock.Lock()
-	if frame.state.Load() != uint32(pageCacheLoading) || frame.key != load.key {
+	if frame.state.Load() != uint32(pageCacheLoading) || frame.loadKey() != load.key {
 		c.readErrors++
 		frame.lock.Unlock()
 		c.cond.Broadcast()
@@ -2445,7 +2392,7 @@ func (c *PageCache) Stats() PageCacheStats {
 			stats.ReadyFrames++
 		}
 		if state != pageCacheEmpty {
-			stats.ResidentBytes += uint64(frame.key.length)
+			stats.ResidentBytes += uint64(frame.length())
 			stats.ReservedBytes += uint64(frame.reservationSpan) * uint64(c.options.PageSize)
 		}
 		if frame.pins.Load() != 0 {
@@ -2711,13 +2658,14 @@ func (c *PageCache) Close() error {
 		}
 		frame.lock.Lock()
 		c.cacheHitsBase.Add(uint64(frame.hits.Load()))
-		frame.key = pageCacheKey{}
+		storeFrameKey(frame, pageCacheKey{})
 		frame.dirty = 0
 		frame.hits.Store(0)
 		frame.payloadLength = 0
 		frame.reservationSpan = 0
 		frame.pins.Store(0)
 		frame.state.Store(pageCacheEmpty)
+		frame.dirtyPosition = 0
 		frame.referenced.Store(false)
 		frame.flags.Store(0)
 		frame.lock.Unlock()

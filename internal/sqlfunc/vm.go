@@ -60,6 +60,7 @@ const (
 	opRaise
 	opAssertFailed
 	opCaseNotFound
+	opMutation
 
 	opCallBuiltin
 	opCallUser
@@ -97,6 +98,7 @@ type EvalScratch struct {
 	regex     pikeScratch
 	extLookup ExtLookupFunc
 	blockCtx  context.Context
+	mutation  MutationExecutor
 	loopIters int
 	depth     int
 }
@@ -677,6 +679,14 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 			s.locals = s.locals[:localBase]
 			s.depth--
 			return NullValue(), err
+
+		case opMutation:
+			if err := s.execMutation(in.arg, locals); err != nil {
+				s.stack = s.stack[:stackBase]
+				s.locals = s.locals[:localBase]
+				s.depth--
+				return NullValue(), err
+			}
 
 		case opReturn:
 			ret := s.stack[len(s.stack)-1]

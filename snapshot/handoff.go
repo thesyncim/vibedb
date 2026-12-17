@@ -345,6 +345,11 @@ func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration) e
 			if e := pub.log.append(); e != nil {
 				return "", e
 			}
+			// The journal suffix is durable and immutable under the source
+			// writer gates. Let mirrors fetch it while the catalog fence
+			// syncs. Publication conveys no ownership. Only a successful
+			// Seal below may release this ticket on the independent ledger.
+			pub.publish(false)
 		}
 		var e error
 		ticket, e = h.ticket(pub.log.pos)

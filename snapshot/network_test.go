@@ -2,10 +2,13 @@ package snapshot
 
 import (
 	"context"
-	"net"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
-// Run only inside scripts/ci/snapshot-partition.sh. Every node has its
+// Run only inside the isolated Docker and Linux VM fixtures. Every node has its
 // own filesystem, including the mirror destination and source journals.
 func TestSnapshotNetworkNode(t *testing.T) {
 	role := os.Getenv("VIBEDB_SNAPSHOT_TEST_NODE")
@@ -29,6 +32,14 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			t.Error(e)
 		}
 	}
+	var token string
+	if role == "publisher" || role == "mirror" {
+		b, err := os.ReadFile("/auth/token")
+		token = strings.TrimSpace(string(b))
+		if err != nil || len(token) != 64 {
+			t.Fatal("missing snapshot test token", err)
+		}
+	}
 	switch role {
 	case "publisher":
 		s := openSource(t, "local")
@@ -37,7 +48,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			execSQL(t, s, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
 			execSQL(t, s, "INSERT INTO other (id) VALUES (1)")
 		}
-		server := http.Server{Addr: ":8443", Handler: Handler(root, "test"), ReadHeaderTimeout: 5 * time.Second}
+		server := http.Server{Addr: ":8443", Handler: Handler(root, token), ReadHeaderTimeout: 5 * time.Second}
 		defer server.Close()
 		src := Source{DB: s, Name: "test"}
 		var pub *Cursor
@@ -48,13 +59,13 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer pub.Close()
-			server.Handler = pub.Handler("test")
+			server.Handler = pub.Handler(token)
 			record(pub.Position())
 		} else if _, err := src.Save(ctx, root); err != nil {
 			t.Fatal(err)
 		}
 		failed := make(chan error, 1)
-		go func() { failed <- server.ListenAndServeTLS("/test.crt", "/test.key") }()
+		go func() { failed <- server.ListenAndServeTLS("/auth/publisher.crt", "/auth/publisher.key") }()
 		for i, q := range []string{"INSERT INTO items (id,kind) VALUES (2,'a')", "INSERT INTO items (id,kind) VALUES (3,'a')"} {
 			for {
 				if err := os.Remove("/tmp/advance"); err == nil {
@@ -112,7 +123,11 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			t.Fatal(e)
 		}
 		ctl.Close()
-		ln, e := net.Listen("tcp", ":8444")
+		cfg, e := ledgerTLS(true)
+		if e != nil {
+			t.Fatal(e)
+		}
+		ln, e := tls.Listen("tcp", ":8444", cfg)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -130,7 +145,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 		}
 	case "mirror":
 		if stream {
-			src := Source{URL: "https://publisher:8443", Token: "test"}
+			src := Source{URL: "https://publisher:8443", Token: token}
 			for {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				m, e := src.OpenCursor(ctx, root)
@@ -157,6 +172,9 @@ func TestSnapshotNetworkNode(t *testing.T) {
 					if err = (Handoff{"transfer", ctl}).Promote(t.Context(), root, pos, "/tmp/active"); err != nil {
 						t.Fatal(err)
 					}
+					if err = os.WriteFile("/tmp/promoted", nil, 0600); err != nil {
+						t.Fatal(err)
+					}
 					select {}
 				}
 				if e != nil {
@@ -166,7 +184,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			}
 		}
 		for {
-			if e := mirrorOnce(ctx, root); e != nil {
+			if e := mirrorOnce(ctx, root, token); e != nil {
 				t.Log(e)
 			}
 			time.Sleep(250 * time.Millisecond)
@@ -197,7 +215,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 	}
 }
 
-func mirrorOnce(parent context.Context, root string) error {
+func mirrorOnce(parent context.Context, root, token string) error {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	ctl, e := controlSession(ctx)
@@ -205,12 +223,44 @@ func mirrorOnce(parent context.Context, root string) error {
 		return e
 	}
 	defer ctl.Close()
-	_, e = (Source{URL: "https://publisher:8443", Name: "replica", Token: "test", Ledger: ctl}).Save(ctx, root)
+	_, e = (Source{URL: "https://publisher:8443", Name: "replica", Token: token, Ledger: ctl}).Save(ctx, root)
 	return e
 }
 
+// Pin the ledger and its test clients to the certificates created for this run.
+func ledgerTLS(server bool) (*tls.Config, error) {
+	self, peer := "client", "ledger"
+	if server {
+		self, peer = peer, self
+	}
+	cert, err := tls.LoadX509KeyPair("/auth/"+self+".crt", "/auth/"+self+".key")
+	if err != nil {
+		return nil, err
+	}
+	pem, err := os.ReadFile("/auth/" + peer + ".crt")
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("invalid %s certificate", peer)
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
+	if server {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = roots
+	} else {
+		cfg.RootCAs = roots
+	}
+	return cfg, nil
+}
+
 func controlSession(ctx context.Context) (vibedb.DB, error) {
-	var d net.Dialer
+	cfg, e := ledgerTLS(false)
+	if e != nil {
+		return nil, e
+	}
+	d := tls.Dialer{Config: cfg}
 	conn, e := d.DialContext(ctx, "tcp", "ledger:8444")
 	if e != nil {
 		return nil, e

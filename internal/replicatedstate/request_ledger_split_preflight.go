@@ -56,7 +56,7 @@ func (m *Machine) PreStageRequestLedgerSplit(ctx context.Context, source *Machin
 	if err != nil {
 		return err
 	}
-	_, err = m.importLedgerSplit(ctx, pair, routegate.DrainRecord{}, j, lhs, rhs, scratch, true)
+	_, err = m.importLedgerSplit(ctx, pair, routegate.DrainRecord{}, j, lhs, rhs, &ledgerReleaseWorkspace{scratch: scratch}, true)
 	return err
 }
 

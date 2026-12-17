@@ -636,12 +636,8 @@ func buildShadowTableInfoAndConstraints(
 			uniqueConstraints = append(uniqueConstraints, ptrs)
 		}
 	}
-	for i, chkSQL := range ct.CheckSQLs {
-		chkName := ""
-		if i < len(ct.CheckNames) {
-			chkName = ct.CheckNames[i]
-		}
-		addCheck(chkName, chkSQL)
+	if err := collectTableValidators(&info, ct, addCheck); err != nil {
+		return driver.TableInfo{}, nil, nil, err
 	}
 	for _, cn := range checkNames {
 		if cn != "" {
@@ -1049,6 +1045,9 @@ func (s *postgresSession) stageClusterAlterTable(
 		return driver.Result{}, fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, table)
 	}
 	tblInfo, exists := work.shadowTables[table]
+	if len(tblInfo.Triggers) != 0 {
+		return driver.Result{}, errClusterTriggerDependency
+	}
 	if !exists {
 		if alt.IfExists {
 			return driver.Result{}, nil

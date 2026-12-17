@@ -88,6 +88,16 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if len(want) == 0 || len(builds) != len(want) {
 		return nil, nil, ErrSchemaRollout
 	}
+	// All replica descriptions are compared against the same immutable
+	// table declaration. Decode its predicates only once per rollout.
+	var expected sqldriver.TableInfo
+	if !noOp {
+		var ok bool
+		expected, ok = declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKeys)
+		if !ok {
+			return nil, nil, ErrSchemaRollout
+		}
+	}
 	seen := make(map[replicaKey]bool, len(builds))
 	groupCuts := make(map[raftmember.GroupKey]sqldriver.ReplicatedSchemaTargetProof)
 	var logical replication.Digest
@@ -130,10 +140,6 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 		if finalRelations == nil {
 			finalRelations = slices.Clone(description.Store.Relations)
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
-			return nil, nil, ErrSchemaRollout
-		}
-		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKeys)
-		if !ok {
 			return nil, nil, ErrSchemaRollout
 		}
 		if err := validateSchemaDDLDescription(state, before, expectedProfile, build.Member, description, indexes, expected); err != nil {
@@ -272,6 +278,10 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	targetTable := schemaDDLTargetTable(table, sql)
 	expectedProfile := sourceProfile
 	expectedProfile.Table = targetTable
+	expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKeys)
+	if !ok {
+		return nil, true, ErrSchemaRollout
+	}
 	seen := make(map[replicaKey]bool, len(builds))
 	sqlDigest := sha256.Sum256([]byte(sql))
 	var logical replication.Digest
@@ -310,10 +320,6 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 			finalRelations = slices.Clone(description.Store.Relations)
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
 			return nil, true, ErrSchemaRolloutConflict
-		}
-		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKeys)
-		if !ok {
-			return nil, true, ErrSchemaRollout
 		}
 		sourceDescriptor := currentDescriptor
 		sourceDescriptor.Command.SchemaGeneration = r.FromSchemaGeneration
@@ -839,7 +845,7 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 	if !replicatedSchemaColumnsMatch(declared.Columns, d.Table.Columns) {
 		return ErrSchemaRollout
 	}
-	if len(d.Table.Triggers)+len(declared.Triggers) != 0 || !replicatedSchemaChecksMatch(declared.Checks, d.Table.Checks) {
+	if !slices.Equal(d.Table.Triggers, declared.Triggers) || !replicatedSchemaChecksMatch(declared.Checks, d.Table.Checks) {
 		return ErrSchemaRollout
 	}
 	count := 0
@@ -965,10 +971,12 @@ func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration
 				info.Checks = append(info.Checks, chk)
 			}
 		}
-		for _, chk := range tree.CreateTable.CheckSQLs {
+		if err := collectTableValidators(&info, tree.CreateTable, func(_, chk string) {
 			if trimmed := strings.TrimSpace(chk); trimmed != "" {
 				info.Checks = append(info.Checks, trimmed)
 			}
+		}); err != nil {
+			return sqldriver.TableInfo{}, false
 		}
 		return info, true
 	}
@@ -1000,6 +1008,12 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			return nil, false, errors.Join(err, ErrSchemaRollout)
 		}
 		ct := created.CreateTable
+		if info, ok := current.lookupDeclaration(table); ok && len(info.Triggers) > 0 {
+			if (alt.Action != sqlast.AlterAddConstraint && alt.Action != sqlast.AlterDropConstraint) ||
+				!strings.HasPrefix(alt.NewName, sqldriver.ReplicatedTriggerPrefix) {
+				return nil, false, errClusterTriggerDependency
+			}
+		}
 		var pkPaths []string
 		for _, p := range ct.PrimaryKey {
 			if p != nil {

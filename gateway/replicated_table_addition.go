@@ -16,8 +16,8 @@ import (
 
 // A provisioning fragment is deliberately not a complete serving catalog: it
 // cannot stand in for the authenticated ledger/control-plane topology.
-// Keep its canonical envelope literal so provisioning reuses the already
-// compiled persistedCatalog codec instead of compiling the entire tree again.
+// Keep its canonical envelope literal so provisioning reuses the
+// generated persistedCatalog encoder.
 const tableProvisionPrefix = `{"table_provision":`
 
 func AppendReplicatedTableProvision(dst []byte, fragment *Snapshot) ([]byte, error) {
@@ -25,7 +25,7 @@ func AppendReplicatedTableProvision(dst []byte, fragment *Snapshot) ([]byte, err
 		return nil, ErrInvalidCatalog
 	}
 	pc := toPersisted(fragment)
-	raw, err := vibejson.Marshal(&pc)
+	raw, err := marshalPersistedCatalog(&pc)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +50,7 @@ func OpenReplicatedTableProvision(raw []byte) (*Snapshot, error) {
 	if err := vibejson.Unmarshal(raw, &pc); err != nil {
 		return nil, err
 	}
-	canonical, err := vibejson.Marshal(&pc)
+	canonical, err := marshalPersistedCatalog(&pc)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return nil, ErrInvalidCatalog
 	}

@@ -277,7 +277,10 @@ func (s *postgresSession) prepareWrite(
 					requireDistributedTx = true
 				}
 			}
-			if (parsed.Kind == sqlast.KindInsert || parsed.Kind == sqlast.KindUpdate) && constraints.HasJSONColumns() {
+			// Evaluate BEFORE validators against the complete proposed row here
+			// so callers receive the trigger SQLSTATE before durable admission.
+			if (parsed.Kind == sqlast.KindInsert || parsed.Kind == sqlast.KindUpdate) &&
+				(constraints.HasJSONColumns() || constraints.HasTriggers()) {
 				requireDistributedTx = true
 			}
 		}

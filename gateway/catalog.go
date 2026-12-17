@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/manifestwire"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -1208,6 +1209,25 @@ type persistedCatalog struct {
 	Lineage          *persistedCatalogLineage               `json:"lineage,omitempty"`
 }
 
+//go:generate go run ../internal/manifestwire/manifestgen catalog
+
+func marshalPersistedCatalog(pc *persistedCatalog) ([]byte, error) {
+	// Provisioning produces generation one once per cluster or table. Later
+	// catalog changes reuse the normal compiled plan, including statistics.
+	if pc.Generation != 1 || len(pc.Statistics) != 0 {
+		return vibejson.Marshal(pc)
+	}
+	return marshalBootstrapCatalog(pc)
+}
+
+func marshalBootstrapCatalog(pc *persistedCatalog) ([]byte, error) {
+	// Reserve for the common RF3 case without sizing unbounded allocations
+	// from catalog metadata. Larger catalogs grow normally.
+	w := manifestwire.NewWriter(1024 + min(len(pc.ReplicatedShards), 8)*3072)
+	appendWirePersistedCatalog(&w, pc)
+	return w.Bytes()
+}
+
 type persistedDistribution struct {
 	Name          string `json:"name"`
 	Arity         int    `json:"arity"`
@@ -1500,7 +1520,7 @@ func saveSnapshotAtRootAfter(
 	}
 
 	persisted := toPersisted(nextState)
-	compact, err := vibejson.Marshal(&persisted)
+	compact, err := marshalPersistedCatalog(&persisted)
 	if err != nil {
 		return err
 	}
@@ -1622,7 +1642,7 @@ func appendSnapshotDocumentBounded(
 		return dst, err
 	}
 	persisted := toPersisted(state)
-	compact, err := vibejson.Marshal(&persisted)
+	compact, err := marshalPersistedCatalog(&persisted)
 	if err != nil {
 		return dst, err
 	}

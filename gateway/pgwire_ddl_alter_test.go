@@ -1075,6 +1075,7 @@ type liveRF3AlterCluster struct {
 	holder      *CatalogHolder
 	executor    *Executor
 	server      *pgwire.Server
+	routines    procedureTestStore
 	ddlSeq      uint64
 }
 
@@ -1234,6 +1235,7 @@ func (c *liveRF3AlterCluster) attachGateway(snap *Snapshot) {
 			},
 			DistributedTxn: coord,
 			DDL:            c.executeDDL,
+			ProcedureStore: &c.routines,
 		},
 		pgwire.Options{Auth: pgwire.Trust(), Database: "app"},
 	)
@@ -1552,13 +1554,20 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 				if probeErr != nil || st.Status.LeaderID != rep.memberID {
 					continue
 				}
+				// A restarted member advances its process incarnation. Mirror the
+				// authenticated probe before proposing another schema change.
+				endpoint := desc.Replicas[m]
+				if st.Identity.MemberID != endpoint.Member || st.Identity.StoreID != endpoint.StoreID ||
+					st.Identity.NodeIncarnation < endpoint.NodeIncarnation {
+					return raftservice.ErrServingFence
+				}
 				fence := raftservice.ServingFence{
 					Group:                g.group,
 					AllocationGeneration: g.allocGen,
 					Command:              desc.Command,
 					MemberID:             rep.memberID,
 					StoreID:              rep.identity.StoreID,
-					NodeIncarnation:      desc.Replicas[m].NodeIncarnation,
+					NodeIncarnation:      st.Identity.NodeIncarnation,
 					Term:                 st.Status.Term,
 				}
 				if pErr := rep.owner.ProposeSchemaTransition(ctx, fence, committedCmd); pErr == nil {

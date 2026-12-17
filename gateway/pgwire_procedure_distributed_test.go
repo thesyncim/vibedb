@@ -156,6 +156,38 @@ func TestDistributedProcedureAtomicity(t *testing.T) {
 	}
 }
 
+func TestDistributedProcedureBlockMutations(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	var store procedureTestStore
+	owner := procedureTestClient(t, h, &store)
+	caller := procedureTestClient(t, h, &store)
+	procedureTestExec(t, owner, `CREATE PROCEDURE post_checked(a TEXT,b TEXT,fail BOOLEAN) LANGUAGE plpgsql AS $$
+	BEGIN
+	  FOR i IN 1..2 LOOP
+	    IF i = 1 THEN
+	      INSERT INTO messages(id,n) VALUES(a,i);
+	    ELSE
+	      INSERT INTO messages(id,n) VALUES(b,i);
+	    END IF;
+	  END LOOP;
+	  IF fail THEN RAISE EXCEPTION 'undo both'; END IF;
+	END; $$`, "CREATE PROCEDURE", 'I')
+	prefix := fmt.Sprintf("CALL post_checked('%s','%s',", h.leftKey, h.rightKey)
+	failed := caller.query(t, prefix+"true)")
+	if state := wireErrorSQLState(t, failed); state != "P0001" {
+		t.Fatalf("expected exception after both writes, got %s %q", state, failed['E'])
+	}
+	query := "SELECT id,n FROM messages ORDER BY id"
+	if got := wireRows(t, owner.query(t, query)); len(got) != 0 || h.coord.ActiveTxnCount() != 0 {
+		t.Fatalf("exception leaked writes or active transaction: %v", got)
+	}
+	h.resetCounters()
+	procedureTestExec(t, caller, prefix+"false)", "CALL", 'I')
+	if got := wireRows(t, owner.query(t, query)); len(got) != 2 || h.resolveHits.Load() < 2 || h.singleHits.Load() != 0 {
+		t.Fatalf("expected two-shard commit: %v", got)
+	}
+}
+
 func BenchmarkDistributedProcedureRollback(b *testing.B) {
 	executor, _ := newSQLRF3TestExecutor(b)
 	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
@@ -171,17 +203,20 @@ func BenchmarkDistributedProcedureRollback(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer s.Close()
-	create, err := s.Prepare(ctx, postOneSQL)
-	if err != nil {
-		b.Fatal(err)
+	for _, ddl := range []string{postOneSQL, `CREATE PROCEDURE post_pl(k TEXT,v INTEGER) LANGUAGE plpgsql AS $$
+	BEGIN INSERT INTO messages(id,n) VALUES(k,v); END; $$`} {
+		create, err := s.Prepare(ctx, ddl)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err = create.Exec(ctx, nil); err != nil {
+			b.Fatal(err)
+		}
+		if err = create.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
-	if _, err = create.Exec(ctx, nil); err != nil {
-		b.Fatal(err)
-	}
-	if err = create.Close(); err != nil {
-		b.Fatal(err)
-	}
-	for _, tc := range []struct{ name, sql string }{{"insert", "INSERT INTO messages(id,n) VALUES(?,?)"}, {"call", "CALL post_one(?,?)"}} {
+	for _, tc := range []struct{ name, sql string }{{"insert", "INSERT INTO messages(id,n) VALUES(?,?)"}, {"call", "CALL post_one(?,?)"}, {"plpgsql", "CALL post_pl(?,?)"}} {
 		b.Run(tc.name, func(b *testing.B) {
 			st, err := s.Prepare(ctx, tc.sql)
 			if err != nil {

@@ -1457,3 +1457,84 @@ func TestPeerProfileAuthorizationExpiresWithoutRevalidationOrAllocation(t *testi
 		t.Fatal("credential accepted before validity interval")
 	}
 }
+
+func TestPeerTLSWireChainKeepsRolloverIssuerAndDetachesPublicConfig(t *testing.T) {
+	root := newPeerTLSTestAuthority(t, 11)
+	issuer := newPeerTLSTestAuthority(t, 12)
+	// Same subject and issuer, but signed by the previous key. A name
+	// comparison alone would drop this required intermediate.
+	raw, err := x509.CreateCertificate(rand.Reader, issuer.certificate, root.certificate, issuer.key.Public(), root.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer.certificate, err = x509.ParseCertificate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer.roots = root.roots
+	client := newPeerTLSTestProfile(t, root, peerTLSTestIdentity(13, 14))
+	server := newPeerTLSTestProfile(t, issuer, peerTLSTestIdentity(13, 15))
+	for _, tc := range []struct {
+		profile *PeerTLS
+		length  int
+	}{{client, 1}, {server, 2}} {
+		exported, err := tc.profile.ServerConfig(TrafficOrdinary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := exported.Certificates[0].Certificate
+		if len(chain) != 2 || exported.Certificates[0].Leaf != nil {
+			t.Fatal("detached config lost original chain or exposed parsed leaf")
+		}
+		chain[0][0] ^= 0xff
+		chain[1][0] ^= 0xff
+		internal, err := tc.profile.connectionConfig(NodeID{}, TrafficOrdinary, x509.ExtKeyUsageClientAuth, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cert := internal.Certificates[0]; len(cert.Certificate) != tc.length || cert.Leaf == nil {
+			t.Fatalf("wire chain length=%d want %d, parsed leaf=%t", len(cert.Certificate), tc.length, cert.Leaf != nil)
+		}
+	}
+	c, s, clientErr, serverErr := peerTLSTestHandshake(t, client, server, server.identity.Node, TrafficOrdinary, TrafficOrdinary)
+	if c != nil {
+		defer c.Close()
+	}
+	if s != nil {
+		defer s.Close()
+	}
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("rollover handshake: client=%v server=%v", clientErr, serverErr)
+	}
+}
+
+func TestPeerTLSRechecksRootConstraintsOnEachHandshake(t *testing.T) {
+	root := newPeerTLSTestAuthority(t, 17)
+	server := newPeerTLSTestProfile(t, root, peerTLSTestIdentity(18, 19))
+	blocked := false
+	root.roots = x509.NewCertPool()
+	root.roots.AddCertWithConstraint(root.certificate, func([]*x509.Certificate) error {
+		if blocked {
+			return errors.New("revoked")
+		}
+		return nil
+	})
+	client := newPeerTLSTestProfile(t, root, peerTLSTestIdentity(18, 20))
+	for _, reject := range []bool{false, true} {
+		blocked = reject
+		c, s, clientErr, serverErr := peerTLSTestHandshake(t, client, server, server.identity.Node, TrafficOrdinary, TrafficOrdinary)
+		if c != nil {
+			c.Close()
+		}
+		if s != nil {
+			s.Close()
+		}
+		if reject {
+			if !errors.Is(clientErr, ErrPeerAuthentication) || c != nil {
+				t.Fatalf("revoked peer admitted: %v", clientErr)
+			}
+		} else if clientErr != nil || serverErr != nil {
+			t.Fatalf("initial handshake: client=%v server=%v", clientErr, serverErr)
+		}
+	}
+}

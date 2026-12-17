@@ -166,6 +166,28 @@ destination. A cancelled wait can leave a private staged copy and a
 readiness record. Keep it until the transfer is resolved. This hands off
 one writable database.
 
+### Verify handoff under a network partition
+
+The [snapshot promotion workflow](../../.github/workflows/snapshot-promotion.yml)
+boots a publisher, two mirrors and a control ledger as four Linux guests on
+one GitHub Actions runner. Each guest has its own kernel and ext4 disk.
+The guests share a private bridge without an uplink. Snapshot transfers
+use HTTPS and a fresh bearer token. Ledger connections use mutual TLS.
+The workflow generates credentials per run and uploads only test logs.
+
+The test drops packets in both directions for one mirror. It checks that
+the isolated mirror stays at its last complete position while the other
+receives a transaction. After healing the link, the test waits for both
+mirrors to agree, stops one mirror and commits another transaction. It then
+requests a fenced handoff, stops the publisher after release and verifies
+replay and a new write on the promoted database.
+
+Run the workflow manually to repeat the test. The evidence includes four
+distinct kernel boot IDs, packet-drop counters and journal positions.
+This checks a planned handoff on independent virtual hosts. It does not
+simulate independent physical machine failures or qualify RF3 election
+latency.
+
 ## Bootstrap RF3 from a live publisher
 
 Use this path to prepare a new three-process cluster on a separate host
@@ -223,6 +245,12 @@ journal cut to the private gateway and waits for Raft to commit it.
 For a final window that spans multiple tables, two workers can propose
 independent groups concurrently. They share the same 64 KiB window.
 The supervisor advances only after both workers acknowledge their writes.
+
+The supervisor uses `Cursor.CatchUp(ctx)` to read one fixed HTTPS response.
+The mirror validates each WAL frame, reuses its buffer and syncs once
+before publishing the new position. If the connection breaks, the mirror
+retains the verified prefix. Retry from `Position()`. Use `Next` for one
+commit at a time and `Follow` for a continuous feed.
 
 If a final suffix arrives during fencing, the publisher can record the
 durable source fence in the ledger while the candidates copy that suffix.
@@ -330,12 +358,16 @@ retry after catch-up. Close the cursor after release.
 ## Save, sync and restore offline
 
 The offline CLI and promotion accept ordinary durable SQL tables with
-primary keys and local exact secondary indexes. Local procedure and trigger
-function definitions cannot move into the RF3 catalog during promotion.
-The command rejects such catalogs before activation. Live local snapshots
-preserve both kinds of definitions for restore to a local database.
-Resolve unfinished jobs
-first. Views, sequences, roles, foreign keys, checks, columnar tables and
+primary keys and local exact secondary indexes. Both online and offline
+promotion capture local procedure definitions with the table image.
+The checksummed job carries these definitions to the RF3 catalog. Before
+serving clients, the gateway imports the definitions and records a digest.
+Retrying an interrupted import uses the same identities. Once the digest is
+present, restarting a node preserves subsequent replacements and drops.
+The entire job including schemas and procedure records must fit in 4 MiB.
+
+Promotion rejects local trigger functions and bindings. Live local snapshots
+preserve them for restore to a local database. Resolve unfinished jobs first. Views, sequences, roles, foreign keys, checks, columnar tables and
 unique secondary indexes are unsupported on this path.
 
 ```sh

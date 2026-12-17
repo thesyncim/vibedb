@@ -109,6 +109,10 @@ func (p RequestLedgerSplit) prepare(base *Snapshot) (ledgerTransfer, error) {
 // request drains. Retain the plan before calling. Retry pending session commands
 // with their original bytes and re-read the gate after an ambiguous reply.
 func (a *ReplicatedCatalogAuthority) FreezeRequestLedgerSplit(ctx context.Context, session *NativeSession, p RequestLedgerSplit) error {
+	return a.freezeRequestLedgerSplit(ctx, session, p, splitLeaseGuard{})
+}
+
+func (a *ReplicatedCatalogAuthority) freezeRequestLedgerSplit(ctx context.Context, session *NativeSession, p RequestLedgerSplit, guard splitLeaseGuard) error {
 	ctx, err := a.authorizedContext(ctx)
 	if err != nil {
 		return err
@@ -123,6 +127,9 @@ func (a *ReplicatedCatalogAuthority) FreezeRequestLedgerSplit(ctx context.Contex
 	}
 	if session == nil || !sameReplicatedCatalogRoute(session.route, t.parent.Route) {
 		return ErrReplicatedCatalog
+	}
+	if err = guard.check(ctx); err != nil {
+		return err
 	}
 	if _, err = session.RouteGate(ctx, t.freeze); err != nil {
 		return err
@@ -187,6 +194,13 @@ func (t *ledgerTransfer) verifyRoots(p RequestLedgerSplit, roots *RequestLedgerS
 // PublishRequestLedgerSplit requires six durable roots and linearizable reads
 // of all three groups. Only the witnessed catalog CAS changes request routing.
 func (a *ReplicatedCatalogAuthority) PublishRequestLedgerSplit(ctx context.Context, p RequestLedgerSplit, roots *RequestLedgerSplitRoots) error {
+	return a.publishRequestLedgerSplit(ctx, p, roots, splitLeaseGuard{})
+}
+
+func (a *ReplicatedCatalogAuthority) publishRequestLedgerSplit(ctx context.Context, p RequestLedgerSplit, roots *RequestLedgerSplitRoots, guard splitLeaseGuard) error {
+	if err := guard.check(ctx); err != nil {
+		return err
+	}
 	ctx, err := a.authorizedContext(ctx)
 	if err != nil {
 		return err
@@ -213,6 +227,9 @@ func (a *ReplicatedCatalogAuthority) PublishRequestLedgerSplit(ctx context.Conte
 		if read.Status != roots[side][0].GateStatus() {
 			return ErrReplicatedCatalogConflict
 		}
+	}
+	if err = guard.check(ctx); err != nil {
+		return err
 	}
 	return a.publishCatalogHead(ctx, base.Generation(), t.next, base, &p)
 }

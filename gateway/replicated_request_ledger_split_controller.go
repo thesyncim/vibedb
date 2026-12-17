@@ -17,6 +17,9 @@ import (
 // Without Workspace, the caller provides these inputs. Each successor is indexed
 // by side and catalog voter ordinal. Run has a single owner per transfer.
 type RequestLedgerSplitController struct {
+	// Voters manages private member roots and Raft startup. Use with
+	// Workspace and leave Successors and StartSuccessors unset.
+	Voters     *RequestLedgerSplitVoters
 	Workspace  *RequestLedgerSplitWorkspace
 	Authority  *ReplicatedCatalogAuthority
 	Plan       RequestLedgerSplit
@@ -29,6 +32,7 @@ type RequestLedgerSplitController struct {
 	// Publication independently verifies both live quorums against their roots.
 	StartSuccessors func(context.Context, *RequestLedgerSplitRoots) error
 	scratch         replicatedstate.RequestLedgerSplitScratch
+	guard           splitLeaseGuard
 }
 
 // Run can be repeated after any lost reply. The frozen parent, authenticated
@@ -38,6 +42,9 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 	if c == nil || ctx == nil || c.Authority == nil {
 		return ErrReplicatedCatalog
 	}
+	if err := c.guard.check(ctx); err != nil {
+		return err
+	}
 	a := c.Authority
 	ctx, err := a.authorizedContext(ctx)
 	if err != nil {
@@ -46,6 +53,9 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 	base, err := a.Read(ctx)
 	if err != nil {
 		return err
+	}
+	if c.Voters != nil && (c.Workspace == nil || c.StartSuccessors != nil || c.Successors != ([2][ServingReplicaCount]*replicatedstate.Machine{})) {
+		return ErrReplicatedCatalog
 	}
 	if c.Workspace == nil {
 		return c.run(ctx, base)
@@ -66,17 +76,12 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 }
 
 func (c *RequestLedgerSplitController) run(ctx context.Context, base *Snapshot) error {
+	if err := c.guard.check(ctx); err != nil {
+		return err
+	}
 	a := c.Authority
 	if c.Plan.published(base) {
-		// A successful ReadIndex after a lost reply proves ownership, but
-		// does not resolve the sender's pending durable session sequence.
-		a.mu.Lock()
-		settle := a.session != nil && a.session.pending && a.pendingSplitMatches(&c.Plan)
-		a.mu.Unlock()
-		if settle {
-			return a.retryCatalogPending(ctx, &c.Plan)
-		}
-		return nil
+		return c.settlePublishedSplit(ctx)
 	}
 	t, err := c.Plan.prepare(base)
 	if err != nil {
@@ -90,12 +95,24 @@ func (c *RequestLedgerSplitController) run(ctx context.Context, base *Snapshot) 
 	if err != nil {
 		return err
 	}
+	if c.Voters != nil {
+		return c.Voters.run(ctx, c, t, obs, frozen)
+	}
+	return c.transfer(ctx, t, obs, frozen)
+}
+
+func (c *RequestLedgerSplitController) transfer(ctx context.Context, t ledgerTransfer, obs ReplicatedRouteGateReadResult, frozen bool) error {
+	a := c.Authority
+	var err error
 	if err = c.validateTransferAt(&t, frozen); err != nil {
 		return err
 	}
 	if frozen && c.Session != nil && c.Session.pending {
 		// validateTransfer matched every byte of this freeze. Complete
 		// its original session sequence before bootstrapping successors.
+		if err = c.guard.check(ctx); err != nil {
+			return err
+		}
 		if _, err = c.Session.RetryPending(ctx); err != nil {
 			return err
 		}
@@ -127,11 +144,14 @@ func (c *RequestLedgerSplitController) run(ctx context.Context, base *Snapshot) 
 				}
 			}
 		}
+		if err = c.guard.check(ctx); err != nil {
+			return err
+		}
 		if c.Session.pending {
 			if _, err = c.Session.RetryPending(ctx); err != nil {
 				return err
 			}
-		} else if err = a.FreezeRequestLedgerSplit(ctx, c.Session, c.Plan); err != nil {
+		} else if err = a.freezeRequestLedgerSplit(ctx, c.Session, c.Plan, c.guard); err != nil {
 			return err
 		}
 		obs, err = a.executor.ReadRouteGate(ctx, t.parent.Route, obs.Applied)
@@ -147,26 +167,30 @@ func (c *RequestLedgerSplitController) run(ctx context.Context, base *Snapshot) 
 			return err
 		}
 	}
-	var roots RequestLedgerSplitRoots
-	for side := range c.Successors {
-		for i, m := range c.Successors[side] {
-			if err = ctx.Err(); err != nil {
-				return err
-			}
-			roots[side][i], err = m.BootstrapRequestLedgerSplit(ctx, c.Source, c.Journal, c.Stages[0], c.Stages[1], &c.scratch)
-			if err != nil {
-				return err
-			}
-		}
+	receipts, err := c.Source.BootstrapRequestLedgerSplitReplicas(ctx, c.Successors, c.Journal, c.Stages[0], c.Stages[1], &c.scratch)
+	if err != nil {
+		return err
 	}
+	roots := RequestLedgerSplitRoots(receipts)
 	if err = t.verifyRoots(c.Plan, &roots); err != nil {
+		return err
+	}
+	if err = c.guard.check(ctx); err != nil {
 		return err
 	}
 	if err = c.StartSuccessors(ctx, &roots); err != nil {
 		return err
 	}
-	err = a.PublishRequestLedgerSplit(ctx, c.Plan, &roots)
+	return c.publishSplitRoots(ctx, &roots)
+}
+
+func (c *RequestLedgerSplitController) publishSplitRoots(ctx context.Context, roots *RequestLedgerSplitRoots) error {
+	a := c.Authority
+	err := a.publishRequestLedgerSplit(ctx, c.Plan, roots, c.guard)
 	if errors.Is(err, ErrReplicatedCatalogPending) {
+		if check := c.guard.check(ctx); check != nil {
+			return check
+		}
 		if retry := a.retryCatalogPending(ctx, &c.Plan); retry != nil {
 			return errors.Join(err, retry)
 		}
@@ -175,10 +199,27 @@ func (c *RequestLedgerSplitController) run(ctx context.Context, base *Snapshot) 
 		// Resolve a lost catalog reply by checking both exact routes, including
 		// their group incarnations. Never infer success from generation alone.
 		if next, readErr := a.Read(ctx); readErr == nil && c.Plan.published(next) {
-			return nil
+			return c.settlePublishedSplit(ctx)
 		}
 	}
 	return err
+}
+
+// ReadIndex after a lost reply proves ownership but does not resolve a
+// pending sequence in the sender's durable catalog session. Finish it
+// before removing this split from the scheduling queue.
+func (c *RequestLedgerSplitController) settlePublishedSplit(ctx context.Context) error {
+	a := c.Authority
+	a.mu.Lock()
+	settle := a.session != nil && a.session.pending && a.pendingSplitMatches(&c.Plan)
+	a.mu.Unlock()
+	if !settle {
+		return nil
+	}
+	if err := c.guard.check(ctx); err != nil {
+		return err
+	}
+	return a.retryCatalogPending(ctx, &c.Plan)
 }
 
 // Only the matching irrevocable freeze permits resumption past retirement.

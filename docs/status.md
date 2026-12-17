@@ -28,9 +28,11 @@ the [joined update](reference/sql.md#update-delete-and-merge) supports
 `RETURNING t.*` and explicit source columns in embedded SQL. Row assignments
 accept a scalar projection without a `FROM` clause. [Procedures and anonymous
 blocks](reference/sql.md#procedures-and-anonymous-blocks) cover SQL write
-batches and a subset of PL/pgSQL. RF3 shares procedure definitions across
+batches and a subset of PL/pgSQL. Stored procedures can run static
+mutations in branches and loops. RF3 shares procedure definitions across
 gateways. [Row validation triggers](reference/sql.md#row-validation-triggers)
-are limited to in-memory and file-backed SQL. Test migrations that rely on
+support `BEFORE INSERT OR UPDATE` on declared row tables in memory, on disk
+and in RF3. Test migrations that rely on
 PostgreSQL type coercion, length limits, triggers or partitioned tables
 before adopting a build.
 

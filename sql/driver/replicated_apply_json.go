@@ -16,7 +16,10 @@ import (
 // canonical field order stable, append fixed-width hexadecimal fields directly
 // from bytes, and reject unknown, duplicate, or missing members in one pass.
 
-type replicatedApplyMetaVibe replicatedApplyMeta
+// Only the explicit cursor and appender hooks define this grammar. Keep the
+// payload private so vibejson need not build unused structural field plans
+// for the entire nested identity on a cold open.
+type replicatedApplyMetaVibe struct{ meta replicatedApplyMeta }
 type replicatedPlacementProfileVibe ReplicatedPlacementProfile
 
 var (
@@ -69,7 +72,7 @@ func (m replicatedApplyMeta) MarshalJSON() ([]byte, error) {
 	if err := validateReplicatedRequestLedgerOptions(m.options()); err != nil {
 		return nil, err
 	}
-	encoded := replicatedApplyMetaVibe(m)
+	encoded := replicatedApplyMetaVibe{meta: m}
 	return vibejson.Marshal(&encoded)
 }
 
@@ -88,7 +91,7 @@ func (identity ReplicatedApplyIdentity) MarshalJSON() ([]byte, error) {
 }
 
 func (m *replicatedApplyMetaVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	meta := (*replicatedApplyMeta)(m)
+	meta := &m.meta
 	w = w.RawUnchecked(`{"format":`).Uint(uint64(meta.Format))
 	w = w.RawUnchecked(`,"storage":`).String(meta.Storage)
 	w = w.RawUnchecked(`,"capture_storage":`).String(meta.CaptureStorage)
@@ -182,7 +185,7 @@ func (identity *ReplicatedApplyIdentity) UnmarshalJSON(data []byte) error {
 	if err := vibejson.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	*identity = replicatedApplyMeta(decoded).identity()
+	*identity = decoded.meta.identity()
 	return nil
 }
 
@@ -200,7 +203,7 @@ func (m *replicatedApplyMeta) UnmarshalJSON(data []byte) error {
 	if err := vibejson.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	*m = replicatedApplyMeta(decoded)
+	*m = decoded.meta
 	return nil
 }
 
@@ -211,7 +214,7 @@ func (m *replicatedApplyMetaVibe) UnmarshalVibeJSON(
 	if err := decodeReplicatedApplyMetaVibe(&c, &decoded); err != nil {
 		return c, err
 	}
-	*m = replicatedApplyMetaVibe(decoded)
+	m.meta = decoded
 	return c, nil
 }
 

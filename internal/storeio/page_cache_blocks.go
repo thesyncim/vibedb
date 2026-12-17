@@ -36,27 +36,19 @@ type pageCacheBlocks struct {
 	crossClassTakes uint64
 }
 
-func newPageCacheBlocks(slots, maxSpan int) pageCacheBlocks {
-	blocks := pageCacheBlocks{
-		heads:       make([]uint32, int(pageCacheBlockClassCount)*maxSpan),
-		links:       make([]pageCacheBlockLink, slots),
-		zoneClasses: make([]pageCacheBlockClass, (slots+maxSpan-1)/maxSpan),
-		zoneSlots:   uint32(maxSpan),
-	}
+func (blocks *pageCacheBlocks) init(maxSpan int) {
+	slots := len(blocks.links)
+	blocks.zoneSlots = uint32(maxSpan)
 	for index := range blocks.heads {
 		blocks.heads[index] = pageCacheNoBlock
 	}
-	for index := range blocks.links {
-		blocks.links[index] = pageCacheBlockLink{
-			next: pageCacheNoBlock, prev: pageCacheNoBlock,
-		}
-	}
+	// Only free-run heads use next/prev. A zero span already marks
+	// non-head slots, so avoid touching the full links array on open.
 	// add prepends. Seed in reverse so a cold cache touches a compact
 	// prefix of both the frame directory and the backing arena.
 	for start := (slots - 1) / maxSpan * maxSpan; slots > 0 && start >= 0; start -= maxSpan {
 		blocks.add(uint32(start), uint8(min(maxSpan, slots-start)))
 	}
-	return blocks
 }
 
 // take removes the lowest-address part of the first available exact-size run.

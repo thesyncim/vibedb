@@ -96,9 +96,9 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	frame.payloadLength = afterHeader.PayloadLength
 	frame.dirty = dirtyGeneration
 	frame.referenced.Store(true)
-	c.dirtyBytes += uint64(frame.key.length)
+	c.dirtyBytes += uint64(frame.length())
 	c.chargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	c.recordDirtyFrameLocked(index, dirtyGeneration)
+	c.recordDirtyFrameLocked(index)
 	frame.state.Store(pageCacheReady)
 	return nil
 }
@@ -171,9 +171,9 @@ func (c *PageCache) RestoreCanonicalDirty(
 	frame.payloadLength = header.PayloadLength
 	frame.dirty = 0
 	frame.referenced.Store(true)
-	c.dirtyBytes -= uint64(frame.key.length)
+	c.dirtyBytes -= uint64(frame.length())
 	c.dischargeDirtyLocked(index, frame.reservationSpan, dirtyGeneration)
-	c.removeDirtyFrameLocked(index, dirtyGeneration)
+	c.removeDirtyFrameLocked(index)
 	frame.state.Store(pageCacheReady)
 	return nil
 }

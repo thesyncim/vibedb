@@ -53,11 +53,20 @@ func recountDirtyZones(t *testing.T, c *PageCache) PageCacheDirtyPlacement {
 	defer c.mu.Unlock()
 	zoneSlots := int(c.blocks.zoneSlots)
 	var walk PageCacheDirtyPlacement
+	for pos, index := range c.dirtyFrames {
+		frame := &c.frames[index]
+		if frame.dirty == 0 || frame.dirtyPosition != uint32(pos+1) {
+			t.Fatalf("dirty position %d points to frame %d with generation %d and position %d", pos+1, index, frame.dirty, frame.dirtyPosition)
+		}
+	}
 	for index := range c.frames {
 		frame := &c.frames[index]
+		if (frame.dirty == 0) != (frame.dirtyPosition == 0) || frame.dirtyPosition != 0 && c.dirtyFrames[frame.dirtyPosition-1] != uint32(index) {
+			t.Fatalf("frame %d generation %d has inconsistent dirty position %d", index, frame.dirty, frame.dirtyPosition)
+		}
 		if frame.dirty == UnfencedDirtyGeneration {
 			walk.UnfencedExtents++
-			if frame.reservationSpan == 1 && frame.key.kind == PageOverflow {
+			if frame.reservationSpan == 1 && frame.kind() == PageOverflow {
 				walk.UnfencedValuePages++
 			}
 		}
@@ -329,5 +338,35 @@ func TestDirtyPlacementBoundsMixedLengths(t *testing.T) {
 	}
 	if exhausted == 0 {
 		t.Fatal("no round spent the whole bound")
+	}
+}
+
+func TestDirtyPlacementFenceDiscardAndSlotReuse(t *testing.T) {
+	cache, storeID := newDirtyZonesTestCache(t, dirtyZonesTestMaxPage+pageCacheTestPageSize)
+	for round := range 5 {
+		// Interleave generations so each fence has to move surviving entries,
+		// then immediately fill and reuse the partial zone on the next pass.
+		for i := range 17 {
+			ref := dirtyZonesTestRef(17*round+i, pageCacheTestPageSize)
+			gen := uint64(3*round + 2 + i%3)
+			if err := cache.AdmitDirty(ref, newPageCacheTestPage(t, storeID, ref, byte(i)), gen); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recountDirtyZones(t, cache)
+		cache.MarkDurable(uint64(3*round + 2))
+		recountDirtyZones(t, cache)
+		if err := cache.DiscardDirty(uint64(3*round + 3)); err != nil {
+			t.Fatal(err)
+		}
+		recountDirtyZones(t, cache)
+		if len(cache.dirtyFrames) != 5 || cache.DirtyReservedBytes() != 5*pageCacheTestPageSize {
+			t.Fatal("incorrect partial dirty fence")
+		}
+		cache.MarkDurable(uint64(3*round + 4))
+		recountDirtyZones(t, cache)
+		if len(cache.dirtyFrames) != 0 || cache.DirtyReservedBytes() != 0 {
+			t.Fatal("outstanding dirty frame")
+		}
 	}
 }
