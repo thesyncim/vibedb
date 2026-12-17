@@ -1752,11 +1752,16 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		return s.conn.execRBACStatement(ctx, s.tree)
 	}
 	if table, op := schemajob.Target(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {
-		var j *schemajob.Job
-		ctx, j = s.conn.jobRegistry().Start(ctx, s.conn.jobOwner, table, op)
-		defer func() { j.Finish(resultErr) }()
-		if err := schemajob.Seal(ctx); err != nil {
-			return nil, err
+		r, owner := s.conn.jobRegistry(), s.conn.jobOwner
+		if m := s.conn.memory; m != nil && s.tree.Kind == sqlast.KindTruncate && r.TryStartSealed(ctx, &m.truncate, owner, table, op) {
+			defer func() { m.truncate.Finish(resultErr) }()
+		} else if !r.Committing(ctx, owner, table) {
+			var j *schemajob.Job
+			ctx, j = r.Start(ctx, owner, table, op)
+			defer func() { j.Finish(resultErr) }()
+			if err := schemajob.Seal(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if s.tempOp || s.hasTempDep {
