@@ -59,53 +59,65 @@ func TestTriggerException(t *testing.T) {
 func BenchmarkTriggerExceptionRollback(b *testing.B) {
 	for _, name := range []string{"protected", "caught"} {
 		b.Run(name, func(b *testing.B) {
-			ctx := b.Context()
-			db, err := Open(filepath.Join(b.TempDir(), "exception.vdb"))
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer db.Close()
-			s, err := db.NewSession(ctx)
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer s.Close()
-			for _, q := range []string{
-				"CREATE TABLE source(id INTEGER PRIMARY KEY,n INTEGER)",
-				"CREATE TABLE audit(id INTEGER PRIMARY KEY,n INTEGER)",
-				"CREATE FUNCTION recover_write() RETURNS trigger LANGUAGE plpgsql AS $$" + triggerExceptionBody + "$$",
-				"CREATE TRIGGER record_change AFTER INSERT ON source FOR EACH ROW EXECUTE FUNCTION recover_write()",
-			} {
-				if _, err := s.Exec(ctx, q); err != nil {
-					b.Fatal(q, err)
-				}
-			}
-			if name == "caught" {
-				if _, err := s.Exec(ctx, "INSERT INTO audit(id,n) VALUES(0,0)"); err != nil {
-					b.Fatal(err)
-				}
-			}
-			p, err := s.Prepare(ctx, "INSERT INTO source(id,n) VALUES(1,1)")
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer p.Close()
-			exec := func() {
-				if err := s.Begin(ctx, TxOptions{}); err != nil {
-					b.Fatal(err)
-				}
-				if _, err := p.Exec(ctx, nil); err != nil {
-					b.Fatal(err)
-				}
-				if err := s.Rollback(ctx); err != nil {
-					b.Fatal(err)
-				}
-			}
-			exec()
+			exec := prepareExceptionRollback(b, name)
 			b.ReportAllocs()
 			for b.Loop() {
 				exec()
 			}
 		})
 	}
+}
+
+func prepareExceptionRollback(b testing.TB, name string) func() {
+	b.Helper()
+	ctx := b.Context()
+	db, err := Open(filepath.Join(b.TempDir(), "exception.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+	s, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { s.Close() })
+	for _, q := range []string{
+		"CREATE TABLE source(id INTEGER PRIMARY KEY,n INTEGER)",
+		"CREATE TABLE audit(id INTEGER PRIMARY KEY,n INTEGER)",
+		"CREATE FUNCTION recover_write() RETURNS trigger LANGUAGE plpgsql AS $$" + triggerExceptionBody + "$$",
+		"CREATE TRIGGER record_change AFTER INSERT ON source FOR EACH ROW EXECUTE FUNCTION recover_write()",
+	} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(q, err)
+		}
+	}
+	if name == "caught" {
+		if _, err := s.Exec(ctx, "INSERT INTO audit(id,n) VALUES(0,0)"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	p, err := s.Prepare(ctx, "INSERT INTO source(id,n) VALUES(1,1)")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { p.Close() })
+	exec := func() {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := p.Exec(ctx, nil); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.Rollback(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	exec()
+
+	return exec
+}
+
+func TestTriggerExceptionRollbackZeroAlloc(t *testing.T) {
+	exec := prepareExceptionRollback(t, "caught")
+	assertZeroAllocs(t, "caught duplicate with trigger audit and rollback", 1000, exec)
 }

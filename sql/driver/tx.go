@@ -1616,7 +1616,7 @@ func (t *tx) execMutationCore(
 				}
 			} else if found {
 				t.conn.pointRaw = scratch
-				return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+				return nil, t.conn.duplicateKey(key)
 			}
 			previous := state.pending[key]
 			if previous != nil {

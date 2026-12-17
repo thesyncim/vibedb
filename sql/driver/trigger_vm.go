@@ -34,13 +34,14 @@ func (a *triggerProgram) compileTriggerInserts() error {
 }
 
 type triggerVMFrame struct {
-	scratch sqlfunc.EvalScratch
-	values  []sqlfunc.Value
-	args    []any
-	strings []string
-	owner   *triggerProgram
-	emit    triggerEmitter
-	tx      TriggerTransaction
+	duplicate *triggerDiagnostic
+	scratch   sqlfunc.EvalScratch
+	values    []sqlfunc.Value
+	args      []any
+	strings   []string
+	owner     *triggerProgram
+	emit      triggerEmitter
+	tx        TriggerTransaction
 }
 
 func (f *triggerVMFrame) ExecMutation(_ context.Context, i int, locals []sqlfunc.Value) error {
@@ -116,7 +117,19 @@ func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, d
 		if len(tx) > 0 {
 			f.tx = tx[0]
 		}
+		var conn *conn
+		var outer *triggerVMFrame
+		if plan, ok := f.tx.(*localTriggerPlan); ok {
+			conn = plan.owner.conn
+			outer, conn.triggerFrame = conn.triggerFrame, f
+		}
 		err := fn.VM.Program.EvalProcedure(context.Background(), f.values, &f.scratch, f)
+		if conn != nil {
+			conn.triggerFrame = outer
+		}
+		if err != nil || f.duplicate != nil && cap(f.duplicate.message) > 4096 {
+			f.duplicate = nil
+		}
 		f.emit = nil
 		f.tx = nil
 		return doc, err
