@@ -527,6 +527,16 @@ func BenchmarkGlobalIndexPreparedWriteBind(b *testing.B) {
 				b.Fatal(err)
 			}
 			name := fmt.Sprintf("rows=%d/indexes=%d", rows, indexCount)
+			b.Run(name+"/release", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					bound, err := prepared.BindWrite(args)
+					if err != nil {
+						b.Fatal(err)
+					}
+					bound.Release()
+				}
+			})
 			b.Run(name+"/reuse", func(b *testing.B) {
 				var dst BoundWritePlan
 				if err := prepared.BindWriteInto(args, &dst); err != nil {

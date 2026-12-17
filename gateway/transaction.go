@@ -143,7 +143,17 @@ func (e *Executor) execBatch(
 		return e.Exec(opctx, queries[0])
 	}
 	defer lease.release()
-	targets, err := e.planTransaction(opctx, snapshot, queries, profile)
+	// Transaction statements borrow index bytes through mutation encoding.
+	// Bound the number of workspaces retained by large batches.
+	var plans [8]*BoundWritePlan
+	defer func() {
+		for _, p := range plans {
+			if p != nil {
+				p.Release()
+			}
+		}
+	}()
+	targets, err := e.planTransaction(opctx, snapshot, queries, profile, plans[:])
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +171,7 @@ func (e *Executor) planTransaction(
 	snapshot *Snapshot,
 	queries []Query,
 	profile Profile,
+	plans []*BoundWritePlan,
 ) ([]transactionTarget, error) {
 	capacity := transactionTargetCapacity(snapshot, len(queries), profile)
 	targets := make([]transactionTarget, 0, capacity)
@@ -182,7 +193,14 @@ func (e *Executor) planTransaction(
 		if prepared.statement.Kind == sqlast.KindSelect {
 			return nil, ErrExecRequiresMutation
 		}
-		bound, err := prepared.BindWrite(args)
+		var bound *BoundWritePlan
+		if i < len(plans) {
+			bound, err = prepared.BindWrite(args)
+			plans[i] = bound
+		} else {
+			bound = new(BoundWritePlan)
+			err = prepared.bindWriteIntoWithScratch(args, bound, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
