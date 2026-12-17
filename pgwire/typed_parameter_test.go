@@ -486,3 +486,58 @@ func TestInferredBooleanBinaryLengthSQLStateMatchesPostgreSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONTextComparisonParameter(t *testing.T) {
+	c := connectSQLCatalog(t)
+	requireWireOK(t, c.query(`CREATE TABLE attrs (id INTEGER PRIMARY KEY, meta JSONB)`))
+	for i, value := range []string{`true`, `"true"`, `false`, `42`, `"42"`, `"null"`, `null`, `"001"`} {
+		requireWireOK(t, c.query(fmt.Sprintf(`INSERT INTO attrs VALUES ('{"id":%d,"meta":{"field":%s}}')`, i+1, value)))
+	}
+	for _, tc := range []struct {
+		predicate string
+		declared  []int32
+		want      int32
+	}{
+		{`meta->>'field' = $1`, nil, oidText},
+		{`$1 = meta->>'field'`, []int32{oidUnknown}, oidText},
+		{`meta->>'field' = $1`, []int32{oidVarchar}, oidVarchar},
+	} {
+		c.send(msgParse, parseMsg("", "SELECT id FROM attrs WHERE "+tc.predicate, tc.declared...))
+		c.send(msgDescribe, describeMsg(targetStatement, ""))
+		c.send(msgSync, nil)
+		msgs := c.until(msgReadyForQuery)
+		requireWireOK(t, msgs)
+		if got := decodeParameterDescription(t, find(t, msgs, msgParameterDesc).body); !slices.Equal(got, []int32{tc.want}) {
+			t.Fatalf("%s parameter types %v, want %d", tc.predicate, got, tc.want)
+		}
+		for _, test := range []struct {
+			value string
+			count int
+		}{
+			{"true", 2}, {"false", 1}, {"42", 2}, {"null", 1}, {"001", 1}, {"missing", 0},
+		} {
+			c.send(msgBind, bindMsg("", "", nil, [][]byte{[]byte(test.value)}, nil))
+			c.send(msgExecute, executeMsg("", 0))
+			c.send(msgSync, nil)
+			msgs := c.until(msgReadyForQuery)
+			requireWireOK(t, msgs)
+			if got := countTag(msgs, msgDataRow); got != test.count {
+				t.Fatalf("%s bound to %q returned %d rows, want %d", tc.predicate, test.value, got, test.count)
+			}
+		}
+	}
+}
+
+func BenchmarkInferredJSONTextBind(b *testing.B) {
+	stmt := prepared{wireParams: 1, colParamOIDs: []int32{oidText}}
+	var slot boundValueSlot
+	var store []byte
+	raw := []byte("true")
+	b.ReportAllocs()
+	for b.Loop() {
+		v, err := bindParameter(raw, formatText, stmt.parameterOID(0), stmt.paramKind(0), stmt.paramType(0), &slot, &store)
+		if err != nil || v != &slot.text || slot.text != "true" {
+			b.Fatal("JSON text parameter lost its type")
+		}
+	}
+}

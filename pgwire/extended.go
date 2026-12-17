@@ -1161,10 +1161,10 @@ func (p *prepared) parameterOID(i int) int32 {
 		}
 		return declared
 	}
-	if declared != 0 {
+	if declared != 0 && declared != oidUnknown {
 		return declared
 	}
-	if p.paramKind(i) == sqldriver.ParamDocument {
+	if declared == 0 && p.paramKind(i) == sqldriver.ParamDocument {
 		// Advertising json removes an otherwise unavoidable ambiguity for
 		// clients such as pgx: they can choose the correct text/binary encoder
 		// without guessing from a Go []byte or string.
@@ -1173,7 +1173,7 @@ func (p *prepared) parameterOID(i int) int32 {
 	if colOID := oidAt(p.colParamOIDs, i); colOID != 0 {
 		return colOID
 	}
-	return 0
+	return declared
 }
 
 func inferredParameterOID(paramType sqldriver.ParamType) int32 {

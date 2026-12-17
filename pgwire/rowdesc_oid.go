@@ -1955,6 +1955,10 @@ func (c *rowDescCatalog) scalarIsText(sel *sqlast.SelectStmt, sources []sourceRe
 		return false
 	}
 	switch expr.Kind {
+	case sqlast.ScalarCast:
+		// JSON ->> lowers to a text cast. Resolve the other
+		// operand before Bind can interpret "true" or "42" as JSON.
+		return expr.Cast == sqlast.ScalarCastText
 	case sqlast.ScalarFunc:
 		return builtinReturnsText(expr.Value.Text)
 	case sqlast.ScalarPath:

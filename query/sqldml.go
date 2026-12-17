@@ -1284,10 +1284,9 @@ func (d *DMLStatement) Release() {
 
 // Document resolves a document operand to the JSON bytes to store.
 //
-// A bound placeholder is handed through by reference: the storage layer copies
-// it when it records the write, so returning the caller's own slice is one copy
-// rather than two. A document written literally into the statement is converted
-// with a copy, which costs one allocation per literal row per execution.
+// Bound byte slices pass through by reference because storage copies them
+// when recording the write. String parameters, reusable text slots and SQL
+// literals require a copy to produce owned bytes.
 //
 // The copy is deliberate, and the alternative was available: this package
 // already holds an unsafe read-only view helper, and the parsed statement owns
@@ -1305,7 +1304,15 @@ func (d *DMLStatement) Document(o sqlast.Operand, args []any) ([]byte, error) {
 		if o.Ordinal >= len(args) {
 			return nil, fmt.Errorf("query: placeholder %d was not bound", o.Ordinal+1)
 		}
-		switch v := args[o.Ordinal].(type) {
+		arg := args[o.Ordinal]
+		// The gateway binds text through reusable string slots.
+		if slot, ok := arg.(*string); ok {
+			if slot != nil {
+				return []byte(*slot), nil
+			}
+			arg = nil
+		}
+		switch v := arg.(type) {
 		case []byte:
 			return v, nil
 		case string:
