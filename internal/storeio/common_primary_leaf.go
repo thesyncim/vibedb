@@ -291,12 +291,10 @@ func CommonPrimaryLeafLogicalID(bucket BucketID) (uint64, bool) {
 }
 
 type commonPrimaryLeafPlacer struct {
-	records  []CommonPrimaryLeafRecord
-	seed     [16]byte
+	homes    [CommonPrimaryLeafWideSlots][2]uint8
 	owner    [CommonPrimaryLeafNormalSlots]int16
 	assigned [CommonPrimaryLeafWideSlots]uint8
-	visited  [CommonPrimaryLeafNormalSlots]uint16
-	epoch    uint16
+	visited  [commonPrimaryLeafGroupCount]uint16
 }
 
 // PlaceCommonPrimaryLeafRecords assigns each record its stable slot for the
@@ -308,56 +306,75 @@ func PlaceCommonPrimaryLeafRecords(
 	seed [16]byte,
 	records []CommonPrimaryLeafRecord,
 ) error {
-	if class.slots() == 0 || seed == ([16]byte{}) ||
-		len(records) > class.slots() {
-		return fmt.Errorf("%w: placement class/count", ErrInvalidWrite)
+	_, err := placeCommonPrimaryPrefix(class, seed, records, false)
+	return err
+}
+
+// Placement processes the records in order. A failed augmenting search
+// changes no assignments, so a full stash also proves the maximum prefix.
+// Only the planner can publish that prefix. Whole-leaf callers leave all
+// input slots intact on failure.
+func placeCommonPrimaryPrefix(class CommonPrimaryLeafClass, seed [16]byte, records []CommonPrimaryLeafRecord, allowPrefix bool) (int, error) {
+	limit := class.slots()
+	if limit == 0 || seed == ([16]byte{}) || len(records) > limit {
+		return 0, fmt.Errorf("%w: placement class/count", ErrInvalidWrite)
 	}
-	p := commonPrimaryLeafPlacer{records: records, seed: seed}
-	for index := range p.owner {
-		p.owner[index] = -1
+	var p commonPrimaryLeafPlacer
+	for i := range p.owner {
+		p.owner[i] = -1
 	}
 	nextStash := CommonPrimaryLeafNormalSlots
+	count := len(records)
 	for index := range records {
-		if len(records[index].Key) == 0 ||
-			len(records[index].Key) > CommonPrimaryLeafMaxKeyBytes {
-			return fmt.Errorf("%w: placement key", ErrInvalidWrite)
+		key := records[index].Key
+		if len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
+			return 0, fmt.Errorf("%w: placement key", ErrInvalidWrite)
 		}
-		p.epoch++
-		if p.epoch == 0 {
+		// Once all normal slots are occupied, no displacement can succeed.
+		if index < nextStash {
+			hash := commonPrimaryLeafHash(seed, key)
+			p.homes[index] = [2]uint8{commonPrimaryLeafCandidate(hash, 0), commonPrimaryLeafCandidate(hash, commonPrimaryLeafGroupSize)}
 			clear(p.visited[:])
-			p.epoch = 1
-		}
-		if p.place(index) {
-			continue
-		}
-		if nextStash >= class.slots() {
-			if class == CommonPrimaryLeafNarrow {
-				return ErrCommonPrimaryLeafNeedsWide
+			if p.place(index) {
+				continue
 			}
-			return ErrCommonPrimaryLeafFull
+		}
+		if nextStash >= limit {
+			if allowPrefix {
+				count = index
+				break
+			}
+			if class == CommonPrimaryLeafNarrow {
+				return 0, ErrCommonPrimaryLeafNeedsWide
+			}
+			return 0, ErrCommonPrimaryLeafFull
 		}
 		p.assigned[index] = uint8(nextStash)
 		nextStash++
 	}
-	for index := range records {
-		records[index].Slot = p.assigned[index]
+	for i := range count {
+		records[i].Slot = p.assigned[i]
 	}
-	return nil
+	return count, nil
 }
 
 func (p *commonPrimaryLeafPlacer) place(index int) bool {
-	hash := commonPrimaryLeafHash(p.seed, p.records[index].Key)
-	for ordinal := range commonPrimaryLeafGroupSize * 2 {
-		slot := commonPrimaryLeafCandidate(hash, ordinal)
-		if p.visited[slot] == p.epoch {
-			continue
-		}
-		p.visited[slot] = p.epoch
-		previous := p.owner[slot]
-		if previous < 0 || p.place(int(previous)) {
-			p.owner[slot] = int16(index)
-			p.assigned[index] = slot
-			return true
+	// Each group has 16 slots. Rotate the unvisited bits into candidate
+	// order, then skip already explored slots in one trailing-zero count.
+	// Recursive searches share the mask, so reload it after every miss.
+	for _, home := range p.homes[index] {
+		group := home / commonPrimaryLeafGroupSize
+		for p.visited[group] != 0xffff {
+			available := bits.RotateLeft16(^p.visited[group], -int(home))
+			pos := (home + uint8(bits.TrailingZeros16(available))) & (commonPrimaryLeafGroupSize - 1)
+			slot := group*commonPrimaryLeafGroupSize + pos
+			p.visited[group] |= 1 << pos
+			previous := p.owner[slot]
+			if previous < 0 || p.place(int(previous)) {
+				p.owner[slot] = int16(index)
+				p.assigned[index] = slot
+				return true
+			}
 		}
 	}
 	return false

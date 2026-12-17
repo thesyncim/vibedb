@@ -928,39 +928,18 @@ func planUnifiedLeaf(
 			ErrInvalidWrite,
 		)
 	}
-	place := func(n int) (bool, error) {
-		err := PlaceCommonPrimaryLeafRecords(CommonPrimaryLeafWide, seed, window[:n])
-		if err == nil {
-			return true, nil
-		}
-		if errors.Is(err, ErrCommonPrimaryLeafFull) ||
-			errors.Is(err, ErrCommonPrimaryLeafNeedsWide) {
-			return false, nil
-		}
-		return false, err
-	}
-	// A cuckoo placement valid for n rows restricts to a valid placement for
-	// n−1, so the largest placeable prefix binary-searches.
-	maxPlace := 0
-	for lo, high := 1, hi; lo <= high; {
-		mid := (lo + high) / 2
-		ok, err := place(mid)
-		if err != nil {
-			return 0, 0, err
-		}
-		if ok {
-			maxPlace = mid
-			lo = mid + 1
-		} else {
-			high = mid - 1
-		}
+	maxPlace, err := placeCommonPrimaryPrefix(CommonPrimaryLeafWide, seed, window[:hi], true)
+	if err != nil {
+		return 0, 0, err
 	}
 	if maxPlace < 1 {
 		return 0, 0, fmt.Errorf("%w: unified record does not place", ErrInvalidWrite)
 	}
-	memo := make(map[int]int, maxPlace)
+	// rawRenderCapacity caps every probe at CommonPrimaryLeafWideSlots.
+	// A prefix always contains the header, so zero denotes an unseen size.
+	var memo [CommonPrimaryLeafWideSlots + 1]int
 	content := func(n int) (int, error) {
-		if cached, ok := memo[n]; ok {
+		if cached := memo[n]; cached != 0 {
 			return cached, nil
 		}
 		plan, err := b.planPrefix(n)
@@ -973,6 +952,11 @@ func planUnifiedLeaf(
 	bestCount, bestExtent := 0, 0
 	bestRatio := math.MaxFloat64
 	for _, extent := range unifiedLeafExtents {
+		// Larger extents cannot win if even placing every remaining row
+		// would only tie the smaller extent. Extents are strictly increasing.
+		if bestCount != 0 && extent*bestCount >= bestExtent*maxPlace {
+			break
+		}
 		hiExtent := maxPlace
 		if extent == CommonPrimaryLeafNarrowBytes && hiExtent > unifiedNarrowExtentMaxRows {
 			hiExtent = unifiedNarrowExtentMaxRows
