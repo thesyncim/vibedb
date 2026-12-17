@@ -143,7 +143,7 @@ func exerciseBunRelations(t *testing.T, db *bun.DB, book bunBook) {
 	}
 	created := time.Date(2026, 1, 19, 14, 30, 17, 456000000, time.UTC)
 	pages := []bunPage{
-		{BookID: book.ID, Content: "first", Meta: map[string]string{"label": "one"}, CreatedAt: created, Published: true},
+		{BookID: book.ID, Content: "first", Meta: map[string]string{"label": "true"}, CreatedAt: created, Published: true},
 		{BookID: book.ID, Content: "null", CreatedAt: created.Add(time.Minute)},
 	}
 	if _, err := db.NewInsert().Model(&pages).Exec(ctx); err != nil {
@@ -151,6 +151,15 @@ func exerciseBunRelations(t *testing.T, db *bun.DB, book bunBook) {
 	}
 	if pages[0].ID <= 0 || pages[1].ID <= pages[0].ID {
 		t.Fatalf("batch insert returned IDs %d, %d", pages[0].ID, pages[1].ID)
+	}
+	filter, err := db.DB.PrepareContext(ctx, "SELECT id FROM bun_pages WHERE meta->>'label' = $1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer filter.Close()
+	var matched int64
+	if err := filter.QueryRowContext(ctx, "true").Scan(&matched); err != nil || matched != pages[0].ID {
+		t.Fatalf("prepared JSONB filter got %d, want %d, err %v", matched, pages[0].ID, err)
 	}
 	var got []bunPage
 	if err := db.NewSelect().Model(&got).Relation("Book").Order("p.id ASC").Scan(ctx); err != nil {

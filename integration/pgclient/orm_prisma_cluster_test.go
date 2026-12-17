@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -517,14 +518,10 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 	})
 
 	t.Run("JSONB/PathExtractionWithBoolTextParam", func(t *testing.T) {
-		// Passing Go string "true" as $1 against ->> (which returns TEXT):
-		// pgwire infers untyped "true" as JSON bool instead of string unless ParamOID=25 is inferred!
 		const paramPathSQL = `SELECT id FROM prisma_items WHERE meta->'flags'->>'beta' = $1 ORDER BY id`
 		rows, err := conn.Query(ctx, paramPathSQL, "true")
 		if err != nil {
-			globalORMScorecard.knownGap(t, orm, "JSONB Filtering", "JSONB ->> comparison with string 'true' param", ep.kind,
-				paramPathSQL, "returns ids [3, 6, 9, 12, 15]", formatPGError(err))
-			return
+			t.Fatal(err)
 		}
 		defer rows.Close()
 		var ids []int64
@@ -535,12 +532,11 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 			}
 			ids = append(ids, id)
 		}
-		if len(ids) != 5 {
-			globalORMScorecard.knownGap(t, orm, "JSONB Filtering", "JSONB ->> comparison with string 'true' param", ep.kind,
-				paramPathSQL,
-				"returns 5 ids [3 6 9 12 15] matching ->> TEXT 'true'",
-				fmt.Sprintf("returned %d ids (%v): untyped param 'true' inferred as JSON bool instead of TEXT", len(ids), ids))
-			return
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if want := []int64{3, 6, 9, 12, 15}; !slices.Equal(ids, want) {
+			t.Fatalf("JSONB text filter returned %v, want %v", ids, want)
 		}
 		globalORMScorecard.pass(orm, "JSONB Filtering", "JSONB ->> comparison with string 'true' param", ep.kind, paramPathSQL)
 	})
