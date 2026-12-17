@@ -1,0 +1,46 @@
+package driver
+
+import (
+	"context"
+	"errors"
+)
+
+const exceptionMark = "\x00vibedb_exception"
+
+func (p *procedureCall) exceptionTx() triggerSavepoint {
+	c := p.steps[0].conn
+	if c.tx != nil {
+		return c.tx
+	}
+	return c.temps
+}
+
+func (p *procedureCall) BeginException(context.Context) error {
+	return p.exceptionTx().savepoint(exceptionMark)
+}
+
+func (p *procedureCall) EndException(_ context.Context, failed bool) error {
+	tx := p.exceptionTx()
+	if failed {
+		if err := tx.rollbackToSavepoint(exceptionMark); err != nil {
+			return err
+		}
+	}
+	return tx.releaseSavepoint(exceptionMark)
+}
+
+func (p *procedureCall) ExceptionState(e error) string { return ProcedureExceptionState(e) }
+
+// ProcedureExceptionState recognizes write errors without SQLState methods.
+// Transport failures and internal errors must abort the containing CALL.
+func ProcedureExceptionState(e error) string {
+	switch {
+	case errors.Is(e, ErrDuplicatePrimaryKey), errors.Is(e, ErrUniqueConstraint):
+		return "23505"
+	case errors.Is(e, ErrForeignKeyViolation):
+		return "23503"
+	case errors.Is(e, ErrCheckViolation):
+		return "23514"
+	}
+	return ""
+}

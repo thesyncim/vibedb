@@ -48,7 +48,13 @@ type primaryMutationGuard struct {
 	keys     []string
 }
 
+type txDMLWork struct {
+	staged      []stagedTxMutation
+	batch, keys []byte
+}
 type txTable struct {
+	reusable        []*txMutation
+	work            *txDMLWork
 	readCut         *replicatedstate.DataReadCut
 	readRelation    replication.RelationID
 	filterSource    query.FileFilterSource
@@ -103,6 +109,9 @@ type txTable struct {
 // dirty set is every table with a non-empty overlay; COMMIT validates each
 // target and publishes through Table.Update or UpdateTables.
 type tx struct {
+	mutationCtx       cooperativeContext
+	native            bool
+	markSpare         *txMarkScratch
 	borrowedSnapshots bool
 	conn              *conn
 	// shellsKept reports that this transaction's table shells were already
@@ -144,13 +153,22 @@ func (c *conn) beginTx(
 	options sqldriver.TxOptions,
 	scope *stmt,
 ) (*tx, error) {
+	return c.beginTxInto(ctx, options, scope, nil)
+}
+
+func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, scope *stmt, transaction *tx) (*tx, error) {
 	isolation, err := runtimeIsolationLevel(options.Isolation)
 	if err != nil {
 		return nil, err
 	}
-	transaction := &tx{
-		conn: c, readOnly: options.ReadOnly, isolation: isolation,
+	native := transaction != nil
+	if transaction == nil {
+		transaction = new(tx)
+	} else if isolation != IsolationReadCommitted {
+		*transaction = tx{}
 	}
+	transaction.native = native
+	transaction.conn, transaction.readOnly, transaction.isolation, transaction.done = c, options.ReadOnly, isolation, false
 	if isolation == IsolationReadCommitted {
 		// Read Committed owns no table leases, overlays, or conflict-clock
 		// registrations until a statement names a physical dependency. The
@@ -348,6 +366,14 @@ func resetTableState(
 	snapshot := state.snapshot
 	refreshSnapshot := state.refreshSnapshot
 	pending := state.pending
+	reusable := state.reusable
+	if len(pending) <= 32 {
+		for _, m := range pending {
+			if m != nil && cap(m.document) <= 2048 && len(reusable) < 32 {
+				reusable = append(reusable, m)
+			}
+		}
+	}
 	order := state.order[:0]
 	serialReadOrder := state.serialReadOrder[:0]
 	serialReadChunks := state.serialReadChunks[:0]
@@ -357,6 +383,8 @@ func resetTableState(
 	keyChunk := state.keyChunk[:0]
 	validationTape := state.validationTape[:0]
 	*state = txTable{
+		reusable:         reusable,
+		work:             state.work,
 		name:             name,
 		incarnation:      layout.incarnation,
 		primaryKey:       layout.primaryKey,
@@ -542,10 +570,22 @@ func (t *tx) refreshStatementCut(
 			if !exists {
 				return missingTableDependency(name, pos, true)
 			}
-			var err error
-			state, err = newTransactionTableState(name, layout, !t.readOnly)
-			if err != nil {
-				return err
+			if layout.limitsErr != nil {
+				return layout.limitsErr
+			}
+			state = t.conn.borrowTable()
+			if state == nil {
+				state = new(txTable)
+			}
+			resetTableState(state, name, layout, !t.readOnly)
+			// Closed snapshot shells carry no logical read cut. Install only
+			// the lease obtained for this statement.
+			if state.refreshSnapshot == nil {
+				state.refreshSnapshot, state.snapshot = state.snapshot, nil
+			}
+			if layout.incarnation.collection == nil {
+				state.snapshot = nil
+				state.refreshSnapshot = nil
 			}
 			if !t.readOnly {
 				state.conflicts = &layout.incarnation.conflicts
@@ -1284,7 +1324,16 @@ func (t *tx) execMutationCore(
 	returned *query.Cursor,
 	prepared *stmt,
 ) (res sqldriver.Result, resultErr error) {
-	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
+	// Nested trigger writes already borrow the outer cancellation context.
+	if flag := t.conn.exec.Options.Cancel; flag != nil && ctx != &t.mutationCtx {
+		if t.mutationCtx.Context == nil {
+			t.mutationCtx = cooperativeContext{ctx, flag}
+			defer func() { t.mutationCtx = cooperativeContext{} }()
+			ctx = &t.mutationCtx
+		} else {
+			ctx = withCooperativeCancellation(ctx, flag)
+		}
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -1356,6 +1405,9 @@ func (t *tx) execMutationCore(
 				continue
 			}
 			switch {
+			case tr.Transition:
+				after = true
+				beforeStatement = true
 			case tr.Statement && tr.After:
 				afterStatement = true
 			case tr.Statement:
@@ -1379,12 +1431,23 @@ func (t *tx) execMutationCore(
 	// Do not grow stagedTxMutation for tables without triggers. OLD is
 	// needed beyond the BEFORE pass only by AFTER UPDATE or DELETE.
 	var prior txTriggerImages
-	clear(t.staged)
-	staged := t.staged[:0]
+	// Park this table's scratch during nested trigger execution. A
+	// recursive write to the same table must get a separate backing slice.
+	work := state.work
+	state.work = nil
+	if work == nil {
+		work = new(txDMLWork)
+	}
+	staged := work.staged[:0]
 	var insertSourceAccount insertSelectStageAccount
 	defer func() {
 		clear(staged)
-		t.staged = staged[:0]
+		if cap(staged) <= 128 && cap(work.batch) <= 32<<10 && cap(work.keys) <= 8<<10 {
+			work.staged = staged[:0]
+			work.batch = work.batch[:0]
+			work.keys = work.keys[:0]
+			state.work = work
+		}
 	}()
 	switch statement.Kind() {
 	case query.DMLInsert:
@@ -1450,11 +1513,8 @@ func (t *tx) execMutationCore(
 		} else if tbl := t.conn.db.tables[tree.Table]; tbl != nil {
 			txTableMeta = tbl.meta
 		}
-		var batchBuf []byte
-		var batchBufPtr *[]byte
-		if len(tree.Rows) > 1 && len(tree.Columns) > 0 {
-			batchBuf = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
-			batchBufPtr = &batchBuf
+		if len(tree.Rows) > 1 && len(tree.Columns) > 0 && cap(work.batch) == 0 {
+			work.batch = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
 		}
 		for i := range tree.Rows {
 			if cancellable {
@@ -1463,8 +1523,8 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 			}
-			document, key, err := resolveInsertRowInto(
-				batchBufPtr,
+			document, key, err := resolveInsertRowIntoWithKeyBuf(
+				&work.batch, &work.keys,
 				statement, tree, &tree.Rows[i], args,
 				txTableMeta, state.primary, limits, &t.conn.seqSession,
 				t.conn.argsRawValidated,
@@ -1933,8 +1993,7 @@ func (t *tx) execMutationCore(
 		} else if !handled {
 			t.applyResolvedMutations(state, staged)
 		}
-		// Nested statements must not reuse the outer batch backing slice.
-		t.staged = nil
+
 		if after {
 			for i, row := range staged {
 				if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, prior.get(i), event); err != nil {
@@ -2719,9 +2778,14 @@ func (t *tx) stageKnown(
 	entry, present := state.pending[key]
 	if !present {
 		key = state.ownMutationKey(key)
-		entry = &txMutation{
-			existed: existed, conflictRevision: state.statementRevision,
+		if n := len(state.reusable); n > 0 {
+			entry = state.reusable[n-1]
+			state.reusable[n-1] = nil
+			state.reusable = state.reusable[:n-1]
+		} else {
+			entry = new(txMutation)
 		}
+		entry.existed, entry.conflictRevision = existed, state.statementRevision
 		state.pending[key] = entry
 		state.order = append(state.order, key)
 	} else {
@@ -3234,14 +3298,24 @@ func (t *tx) finish() {
 	// A completed transaction is never executable again. Drop the connection
 	// and table graph so retaining the driver.Tx value cannot pin the database,
 	// staged documents, validation tapes, or overlay high-water storage.
-	t.conn = nil
-	t.tables = nil
-	t.views = nil
-	t.layoutEpoch = nil
-	t.refreshStates = nil
-	t.refreshStaged = nil
-	t.savepoints = nil
-	t.ddl = nil
+	if t.native && t.isolation == IsolationReadCommitted && t.ddl == nil && len(t.tables) <= maxConnTableSpare && cap(t.refreshStates) <= 16 && cap(t.savepoints) <= 8 {
+		if t.markSpare != nil {
+			clear(t.markSpare.tables)
+			clear(t.markSpare.marks[:])
+		}
+		clear(t.tables)
+		clear(t.savepoints)
+		*t = tx{
+			done:          true,
+			tables:        t.tables,
+			refreshStates: t.refreshStates[:0],
+			refreshStaged: t.refreshStaged,
+			savepoints:    t.savepoints[:0],
+			markSpare:     t.markSpare,
+		}
+	} else {
+		*t = tx{done: true}
+	}
 }
 
 // maxConnTableSpare bounds the transaction table shells one connection
@@ -3265,6 +3339,10 @@ func (c *conn) borrowTable() *txTable {
 // snapshots belong to another cut and rebinding them would corrupt it.
 func (c *conn) keepTable(spare *txTable) {
 	if c == nil || spare == nil || len(c.tableSpare) >= maxConnTableSpare {
+		return
+	}
+	// One large batch must not pin its overlay on an idle connection.
+	if spare.highWaterBytes > 64<<10 || spare.highWaterKeys > 256 || cap(spare.keyChunk) > 64<<10 || cap(spare.existenceScratch) > 64<<10 || cap(spare.validationTape) > 4096 {
 		return
 	}
 	c.tableSpare = append(c.tableSpare, spare)

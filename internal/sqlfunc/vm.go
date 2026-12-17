@@ -61,6 +61,8 @@ const (
 	opAssertFailed
 	opCaseNotFound
 	opMutation
+	opEnterBlock
+	opLeaveBlock
 
 	opCallBuiltin
 	opCallUser
@@ -152,6 +154,7 @@ func (s *EvalScratch) SetArena(arena []byte) {
 // CompiledFunc is an immutable, concurrency-safe compiled representation of a
 // PostgreSQL LANGUAGE sql or LANGUAGE plpgsql stored function.
 type CompiledFunc struct {
+	regions         []exceptionRegion
 	spec            FuncSpec
 	code            []inst
 	constInts       []int64
@@ -289,9 +292,17 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 		}
 	}
 
+	if len(fn.regions) > 0 {
+		return fn.runProtected(s, localBase)
+	}
+	return fn.runCode(s, localBase, 0, nil)
+}
+
+func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionFrame) (Value, error) {
+	needed := len(s.locals)
+	locals := s.locals[localBase:needed]
 	stackBase := len(s.stack)
 	code := fn.code
-	pc := 0
 
 	for pc < len(code) {
 		in := code[pc]
@@ -680,6 +691,16 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 			s.depth--
 			return NullValue(), err
 
+		case opEnterBlock, opLeaveBlock:
+			if err := x.mark(s, fn, in); err != nil {
+				s.stack = s.stack[:stackBase]
+				s.locals = s.locals[:localBase]
+				s.depth--
+				return NullValue(), err
+			}
+			if in.op == opLeaveBlock {
+				pc = int(in.arg)
+			}
 		case opMutation:
 			if err := s.execMutation(in.arg, locals); err != nil {
 				s.stack = s.stack[:stackBase]

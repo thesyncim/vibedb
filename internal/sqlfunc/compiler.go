@@ -611,8 +611,9 @@ type declVar struct {
 }
 
 type blockStmt struct {
-	decls []declVar
-	stmts []stmtNode
+	handlers []exceptionClause
+	decls    []declVar
+	stmts    []stmtNode
 }
 
 func (*blockStmt) stmtTag() {}
@@ -840,7 +841,11 @@ func (p *parser) parseBlock() (*blockStmt, error) {
 		return nil, fmt.Errorf("%w: expected BEGIN in PL/pgSQL block, got %q", ErrCompile, beginTok.raw)
 	}
 
-	stmts, err := p.parseStmtList("END")
+	stmts, err := p.parseStmtList("END", "EXCEPTION")
+	if err != nil {
+		return nil, err
+	}
+	handlers, err := p.parseExceptionClauses()
 	if err != nil {
 		return nil, err
 	}
@@ -859,7 +864,7 @@ func (p *parser) parseBlock() (*blockStmt, error) {
 		}
 		_, _ = p.l.next()
 	}
-	return &blockStmt{decls: decls, stmts: stmts}, nil
+	return &blockStmt{decls: decls, stmts: stmts, handlers: handlers}, nil
 }
 
 func (p *parser) parseDeclVar() (declVar, error) {
@@ -981,6 +986,8 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		return nil, err
 	}
 	switch {
+	case p.allowDML && pk.isKeyword("EXECUTE"):
+		return p.parseExecute()
 	case p.allowDML && (pk.isKeyword("INSERT") || pk.isKeyword("UPDATE") || pk.isKeyword("DELETE")):
 		return p.parseMutation()
 	case pk.isKeyword("RAISE"):
@@ -2266,6 +2273,7 @@ type loopCtx struct {
 }
 
 type compiler struct {
+	protected   int
 	fn          *CompiledFunc
 	addMutation func(string, []int) error
 	mutations   uint32
@@ -2478,6 +2486,9 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 		curScope[d.name] = b
 	}
 
+	if len(blk.handlers) > 0 {
+		return c.emitProtectedBlock(blk)
+	}
 	for _, st := range blk.stmts {
 		if err := c.emitStmt(st); err != nil {
 			return err
@@ -2499,6 +2510,8 @@ func (c *compiler) storeBinding(b localBinding) {
 
 func (c *compiler) emitStmt(st stmtNode) error {
 	switch s := st.(type) {
+	case *executeStmt:
+		return c.emitExecute(s)
 	case *mutationStmt:
 		return c.emitMutation(s)
 	case *blockStmt:

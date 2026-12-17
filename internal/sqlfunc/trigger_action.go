@@ -127,6 +127,10 @@ func (p *triggerParser) insert(tr *Trigger) {
 		p.punct(tokComma, ", ")
 	}
 	p.punct(tokRParen, ")")
+	if p.err == nil && p.tok.isKeyword("SELECT") {
+		p.transitionProjection(tr, n)
+		return
+	}
 	p.require("VALUES")
 	p.sql.WriteString(" VALUES ")
 	p.punct(tokLParen, "(")

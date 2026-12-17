@@ -99,57 +99,67 @@ func TestTriggerDurableStatement(t *testing.T) {
 
 // Keep storage and row counts fixed. Manual and triggered variants stage
 // identical writes, then discard the transaction without a disk commit.
+func prepareDurableRollback(b testing.TB, name string) func() {
+	ctx := b.Context()
+	db, err := Open(filepath.Join(b.TempDir(), "stmt.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { db.Close() })
+	s, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { s.Close() })
+	ddl := []string{"CREATE TABLE items(id INTEGER PRIMARY KEY,qty INTEGER)", "CREATE TABLE marks(id INTEGER PRIMARY KEY)"}
+	if name == "before_after" {
+		ddl = append(ddl, beforeAuditDDL, afterAuditDDL, beforeAuditBinding, afterAuditBinding)
+	}
+	for _, q := range ddl {
+		if _, err := s.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	const batch = "INSERT INTO items(id,qty) VALUES(1,10),(2,20)"
+	texts := []string{batch}
+	if name == "manual" {
+		texts = []string{"INSERT INTO marks(id) VALUES(1)", batch, "INSERT INTO marks(id) VALUES(2)"}
+	}
+	var steps []*Prepared
+	for _, text := range texts {
+		p, err := s.Prepare(ctx, text)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { p.Close() })
+		steps = append(steps, p)
+	}
+	exec := func() {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		for _, p := range steps {
+			if _, err := p.Exec(ctx, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := s.Rollback(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	exec()
+	return exec
+}
+
+func TestTriggerDurableStatementRollbackZeroAlloc(t *testing.T) {
+	exec := prepareDurableRollback(t, "before_after")
+	assertZeroAllocs(t, "durable rollback with statement audits", 1000, exec)
+}
+
 func BenchmarkTriggerDurableStatementRollback(b *testing.B) {
 	for _, name := range []string{"plain", "manual", "before_after"} {
 		b.Run(name, func(b *testing.B) {
-			ctx := b.Context()
-			db, err := Open(filepath.Join(b.TempDir(), "stmt.vdb"))
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer db.Close()
-			s, err := db.NewSession(ctx)
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer s.Close()
-			ddl := []string{"CREATE TABLE items(id INTEGER PRIMARY KEY,qty INTEGER)", "CREATE TABLE marks(id INTEGER PRIMARY KEY)"}
-			if name == "before_after" {
-				ddl = append(ddl, beforeAuditDDL, afterAuditDDL, beforeAuditBinding, afterAuditBinding)
-			}
-			for _, q := range ddl {
-				if _, err := s.Exec(ctx, q); err != nil {
-					b.Fatal(err)
-				}
-			}
-			const batch = "INSERT INTO items(id,qty) VALUES(1,10),(2,20)"
-			texts := []string{batch}
-			if name == "manual" {
-				texts = []string{"INSERT INTO marks(id) VALUES(1)", batch, "INSERT INTO marks(id) VALUES(2)"}
-			}
-			var steps []*Prepared
-			for _, text := range texts {
-				p, err := s.Prepare(ctx, text)
-				if err != nil {
-					b.Fatal(err)
-				}
-				defer p.Close()
-				steps = append(steps, p)
-			}
-			exec := func() {
-				if err := s.Begin(ctx, TxOptions{}); err != nil {
-					b.Fatal(err)
-				}
-				for _, p := range steps {
-					if _, err := p.Exec(ctx, nil); err != nil {
-						b.Fatal(err)
-					}
-				}
-				if err := s.Rollback(ctx); err != nil {
-					b.Fatal(err)
-				}
-			}
-			exec()
+			exec := prepareDurableRollback(b, name)
 			b.ReportAllocs()
 			for b.Loop() {
 				exec()

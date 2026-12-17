@@ -26,10 +26,14 @@ const (
 // mirror the inner clock's history maps so in-package white-box tests keep
 // their existing field shape without touching other driver files.
 type txConflictClock struct {
-	clock       txnclock.Clock
-	driverArmed bool
-	writes      map[uint64]uint64
-	active      map[uint64]uint32
+	// Retain only the empty registration map for a single revision.
+	// Concurrent revisions can grow it arbitrarily, so drop it once wide.
+	singleRevision map[uint64]uint32
+	wide           bool
+	clock          txnclock.Clock
+	driverArmed    bool
+	writes         map[uint64]uint64
+	active         map[uint64]uint32
 }
 
 func (c *txConflictClock) syncView() {
@@ -46,7 +50,13 @@ func (c *txConflictClock) armDriver() {
 }
 
 func (c *txConflictClock) begin() uint64 {
+	if c.clock.Active == nil && c.singleRevision != nil {
+		c.clock.Active, c.singleRevision = c.singleRevision, nil
+	}
 	revision := c.clock.Begin()
+	if len(c.clock.Active) > 1 {
+		c.wide = true
+	}
 	c.syncView()
 	return revision
 }
@@ -67,7 +77,14 @@ func (c *txConflictClock) observe() uint64 {
 }
 
 func (c *txConflictClock) finish(begin uint64) {
+	active := c.clock.Active
 	c.clock.Finish(begin)
+	if c.clock.Active == nil {
+		if !c.wide {
+			c.singleRevision = active
+		}
+		c.wide = false
+	}
 	c.syncView()
 }
 

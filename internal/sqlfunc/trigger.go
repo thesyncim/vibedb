@@ -12,6 +12,7 @@ import (
 // entry in Columns. For rewrites Columns starts with the assignment target.
 // Body retains the action source for immutable catalog bindings.
 type Trigger struct {
+	Transition                     string
 	VM                             *TriggerVM
 	Steps                          []TriggerStep
 	Predicate, Message             string
@@ -56,7 +57,7 @@ func parseTriggerImages(body string, paired bool) (*Trigger, error) {
 		tr.ReturnOld = true
 		tr.Body = body
 		p.advance()
-	} else if tr.InsertSQL != "" && p.tok.isKeyword("NULL") {
+	} else if (tr.InsertSQL != "" || tr.Transition != "") && p.tok.isKeyword("NULL") {
 		tr.ReturnNull = true
 		p.advance()
 	} else {

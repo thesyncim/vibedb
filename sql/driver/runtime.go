@@ -130,6 +130,10 @@ type TxOptions struct {
 
 // Session is one typed SQL execution session.
 type Session struct {
+	// Native sessions never expose a driver.Tx handle, so one transaction
+	// shell can serve successive BEGINs without reviving a stale handle.
+	nativeTx   *tx
+	beginCtx   cooperativeContext
 	conn       *conn
 	state      SessionState
 	prepared   map[*Prepared]struct{}
@@ -341,7 +345,11 @@ func pinnedLayoutToken(conn *conn) *catalogLayoutIdentity {
 // transactions are rejected.
 func (s *Session) Begin(ctx context.Context, options TxOptions) error {
 	if s != nil && s.conn != nil {
-		ctx = withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)
+		if flag := s.conn.exec.Options.Cancel; flag != nil {
+			s.beginCtx = cooperativeContext{ctx, flag}
+			defer func() { s.beginCtx = cooperativeContext{} }()
+			ctx = &s.beginCtx
+		}
 	}
 	if err := s.ready(ctx); err != nil {
 		return s.fail(err)
@@ -356,9 +364,13 @@ func (s *Session) Begin(ctx context.Context, options TxOptions) error {
 	if s.conn.db == nil {
 		return s.beginTempOnly(options)
 	}
-	if _, err := s.conn.BeginTx(ctx, sqldriver.TxOptions{
+	if s.nativeTx == nil {
+		s.nativeTx = new(tx)
+	}
+	if _, err := s.conn.beginDriverTx(ctx, sqldriver.TxOptions{
 		ReadOnly: options.ReadOnly, Isolation: isolation,
-	}); err != nil {
+	}, s.nativeTx); err != nil {
+		s.nativeTx = nil
 		return err
 	}
 	s.state = SessionInTransaction

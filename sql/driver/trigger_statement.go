@@ -38,7 +38,7 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 	}
 	for i := range m.Triggers {
 		t := &m.Triggers[i]
-		if !t.Statement || t.After != after || !t.matchesEvent(event) {
+		if !t.Statement || t.Transition || t.After != after || !t.matchesEvent(event) {
 			continue
 		}
 		check := &m.compiledConstraintsFor().checks[i]

@@ -90,6 +90,10 @@ func (p *triggerParser) triggerBlock(tr *Trigger, depth int) {
 				p.err = err
 				return
 			}
+			if action.Transition != "" {
+				p.err = p.expected("standalone transition projection")
+				return
+			}
 			tr.includeAction(action)
 			tr.Steps = append(tr.Steps, TriggerStep{Action: action})
 		default:

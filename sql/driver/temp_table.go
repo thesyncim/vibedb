@@ -2812,6 +2812,7 @@ func (c *conn) execInsertTemp(
 
 	if plannedFK {
 		plan := c.memoryFKPlan()
+		defer plan.close()
 		plan.triggerOwner = s
 		var updates []fkRowUpdate
 		for _, k := range fkKeys {
@@ -2908,9 +2909,13 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 
-	if !actions && c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath && tbl.incoming == 0 && tbl.directFKs() &&
-		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper())) {
-		return c.updateMemoryPoint(ctx, s, tbl, args, returning, returned)
+	if !actions && c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath &&
+		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil {
+		direct := tbl.incoming == 0 && tbl.directFKs() && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper()))
+		parent := tbl.incoming > 0 && len(tbl.fks) == 0 && tbl.rows.columns == nil
+		if direct || parent {
+			return c.updateMemoryPoint(ctx, s, tbl, args, returning, returned)
+		}
 	}
 
 	type updateCandidate struct {
@@ -3036,6 +3041,7 @@ func (c *conn) execUpdateTemp(
 	if len(candidates) != 0 {
 		if tbl.incoming > 0 || len(tbl.fks) != 0 {
 			plan = c.memoryFKPlan()
+			defer plan.close()
 			plan.triggerOwner = s
 		}
 		staged = tbl.cloneRows()
@@ -3160,6 +3166,14 @@ func (c *conn) execDeleteTemp(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
 	actions := hasDeleteTriggers(tbl.meta)
+	// Unconditional deletes have no key selection, predicates or row effects.
+	// Keep at most one private page for the next small batch.
+	if tree.All && !actions && returning == nil && tree.Limit == nil && len(tree.OrderBy) == 0 && s.mutation.JoinFilter() == nil && tbl.incoming == 0 && len(tbl.fks) == 0 && c.memory != nil && tbl.rows.columns == nil && !c.inActiveTx() && !c.exec.Options.Cancel.Canceled() {
+		n := tbl.rows.count
+		tbl.rows.clearPrivate()
+		c.temps.applyOnCommit()
+		return result{affected: int64(n)}, nil
+	}
 	after := actions && hasAfterTriggers(tbl.meta)
 	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerDelete)
 	var deferredDelete bool
@@ -3272,6 +3286,7 @@ func (c *conn) execDeleteTemp(
 	var deleted int64
 	if tbl.incoming != 0 && len(keys) > 0 {
 		plan := c.memoryFKPlan()
+		defer plan.close()
 		plan.triggerOwner = s
 		for _, k := range keys {
 			plan.recordEdit(tbl.name, k, tbl.rows.get(k), nil, true, true)

@@ -130,6 +130,11 @@ func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old [
 }
 
 func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, event ast.TriggerEvent, after bool) error {
+	if !after {
+		if err := validateTransitionTargets(meta, event, s.conn.transitionTarget); err != nil {
+			return err
+		}
+	}
 	if s.conn.triggerDepth >= 32 {
 		return errTriggerCycle
 	}
@@ -179,28 +184,39 @@ func (p *localTriggerPlan) collectMemoryTargets(root *tempTable) bool {
 	if !p.addMemoryTarget(root) {
 		return false
 	}
-	tables := p.owner.conn.temps.tables
+	return p.collectNestedTargets()
+}
+
+func (p *localTriggerPlan) collectNestedTargets() bool {
 	for j := 0; j < len(p.marks); j++ {
-		t := p.marks[j].table
-		if len(t.meta.Triggers) == 0 {
+		if !p.addTriggerTargets(p.marks[j].table.meta) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *localTriggerPlan) addTriggerTargets(meta *tableMeta) bool {
+	tables := p.owner.conn.temps.tables
+	if len(meta.Triggers) == 0 {
+		return true
+	}
+	checks := meta.compiledConstraintsFor().checks
+	for i, tr := range meta.Triggers {
+		if (!tr.After && !tr.Statement) || checks[i].action == nil {
 			continue
 		}
-		checks := t.meta.compiledConstraintsFor().checks
-		for i, tr := range t.meta.Triggers {
-			if (!tr.After && !tr.Statement) || checks[i].action == nil {
-				continue
-			}
-			fn := checks[i].action.fn
-			if fn.InsertTable != "" && !p.addMemoryTarget(tables[fn.InsertTable]) {
+		fn := checks[i].action.fn
+		if fn.InsertTable != "" && !p.addMemoryTarget(tables[fn.InsertTable]) {
+			return false
+		}
+		for _, step := range fn.Steps {
+			if a := step.Action; a != nil && a.InsertTable != "" && !p.addMemoryTarget(tables[a.InsertTable]) {
 				return false
-			}
-			for _, step := range fn.Steps {
-				if a := step.Action; a != nil && a.InsertTable != "" && !p.addMemoryTarget(tables[a.InsertTable]) {
-					return false
-				}
 			}
 		}
 	}
+
 	return true
 }
 

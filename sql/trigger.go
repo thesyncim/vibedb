@@ -12,6 +12,7 @@ const (
 // CreateTriggerStmt describes a BEFORE or AFTER row or statement trigger.
 type CreateTriggerStmt struct {
 	Name, Table, Function     string
+	OldTable, NewTable        string
 	Events                    TriggerEvent
 	Replace, After, Statement bool
 }
@@ -67,6 +68,42 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 	if err != nil {
 		return err
 	}
+	var oldTable, newTable string
+	if tokenTextEqual(p.tok, "REFERENCING") {
+		if !after || events&(events-1) != 0 {
+			return p.featureNotSupportedHere("transition tables require a single AFTER event")
+		}
+		p.advance()
+		for {
+			old := tokenTextEqual(p.tok, "OLD")
+			if !old && !tokenTextEqual(p.tok, "NEW") {
+				break
+			}
+			p.advance()
+			if err := p.expectKeyword(kwTable, "TABLE after OLD or NEW"); err != nil {
+				return err
+			}
+			p.acceptKeyword(kwAs)
+			alias, _, err := p.parseExtensionName("a transition table name")
+			if err != nil {
+				return err
+			}
+			if old {
+				if oldTable != "" || events == TriggerInsert || alias == newTable {
+					return p.errHere("invalid OLD TABLE binding")
+				}
+				oldTable = alias
+			} else {
+				if newTable != "" || events == TriggerDelete || alias == oldTable {
+					return p.errHere("invalid NEW TABLE binding")
+				}
+				newTable = alias
+			}
+		}
+		if oldTable == "" && newTable == "" {
+			return p.errHere("expected OLD TABLE or NEW TABLE")
+		}
+	}
 	// PostgreSQL defaults to FOR EACH STATEMENT when FOR is omitted.
 	statement := true
 	if tokenTextEqual(p.tok, "FOR") {
@@ -82,6 +119,9 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 			return p.errHere("expected ROW or STATEMENT")
 		}
 		p.advance()
+	}
+	if !statement && (oldTable != "" || newTable != "") {
+		return p.featureNotSupportedHere("transition tables require statement scope")
 	}
 	if tokenTextEqual(p.tok, "WHEN") {
 		return p.featureNotSupportedHere("trigger WHEN conditions are unsupported")
@@ -115,7 +155,7 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 		return p.featureNotSupportedHere("trigger arguments are unsupported")
 	}
 	p.advance()
-	p.createTrigger = CreateTriggerStmt{Name: name, Table: table, Function: function, Events: events, After: after, Statement: statement, Replace: replace}
+	p.createTrigger = CreateTriggerStmt{OldTable: oldTable, NewTable: newTable, Name: name, Table: table, Function: function, Events: events, After: after, Statement: statement, Replace: replace}
 	dst.Kind, dst.CreateTrigger = KindCreateTrigger, &p.createTrigger
 	return p.expectEnd()
 }

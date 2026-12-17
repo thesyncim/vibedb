@@ -50,7 +50,7 @@ func (p *fkMutationPlan) queueCascade(m *tableMeta, event ast.TriggerEvent, old,
 	row := false
 	for i := range m.Triggers {
 		tr := &m.Triggers[i]
-		if tr.After && !tr.Statement && tr.matchesEvent(event) {
+		if tr.After && (!tr.Statement || tr.Transition) && tr.matchesEvent(event) {
 			row = true
 			break
 		}
@@ -62,7 +62,7 @@ func (p *fkMutationPlan) queueCascade(m *tableMeta, event ast.TriggerEvent, old,
 		return errTriggerShape
 	}
 	if p.actions == nil {
-		p.actions = new(cascadeActions)
+		p.actions = &p.scratch.actions
 	}
 	e := cascadeEvent{m, event}
 	if statement {
@@ -132,6 +132,33 @@ func (p *fkMutationPlan) applyTriggeredTx(ctx context.Context) (err error) {
 
 func (p *fkMutationPlan) applyTriggeredMemory(ctx context.Context) (err error) {
 	c := p.memoryConn
+	// Independent append-only audit tables cannot observe the pending FK
+	// edits. Validate the final view, run effects under append marks, then
+	// publish the edits once. A failed effect rewinds only its own targets.
+	if s := p.triggerOwner; s != nil && c.memory != nil {
+		lp := s.localTriggers()
+		if p.independentEffects(lp) {
+			mark := memoryTriggerMark{tables: lp.marks}
+			lp.marks = lp.marks[:0]
+			defer func() { err = c.finishMemoryTrigger(mark, err) }()
+			if err = p.actions.fire(ctx, s, false); err != nil {
+				return err
+			}
+			if err = p.validateMemoryRows(ctx); err != nil {
+				return err
+			}
+			if err = p.actions.fire(ctx, s, true); err != nil {
+				return err
+			}
+			if err = contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			p.publishMemoryRows()
+			return nil
+		}
+		clear(lp.marks)
+		lp.marks = lp.marks[:0]
+	}
 	var mark memoryTriggerMark
 	if c.temps.inTx {
 		if err = c.temps.savepoint(triggerMark); err != nil {
@@ -154,4 +181,21 @@ func (p *fkMutationPlan) applyTriggeredMemory(ctx context.Context) (err error) {
 		return err
 	}
 	return p.actions.fire(ctx, s, true)
+}
+
+func (p *fkMutationPlan) independentEffects(lp *localTriggerPlan) bool {
+	for _, name := range p.dirtyTables {
+		if !lp.addTriggerTargets(p.memory.tables[name].meta) {
+			return false
+		}
+	}
+	if len(lp.marks) == 0 || !lp.collectNestedTargets() {
+		return false
+	}
+	for _, m := range lp.marks {
+		if len(p.edits[m.table.name]) != 0 {
+			return false
+		}
+	}
+	return true
 }
