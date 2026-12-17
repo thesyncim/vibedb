@@ -51,7 +51,9 @@ func newPageCacheBlocks(slots, maxSpan int) pageCacheBlocks {
 			next: pageCacheNoBlock, prev: pageCacheNoBlock,
 		}
 	}
-	for start := 0; start < slots; start += maxSpan {
+	// add prepends. Seed in reverse so a cold cache touches a compact
+	// prefix of both the frame directory and the backing arena.
+	for start := (slots - 1) / maxSpan * maxSpan; slots > 0 && start >= 0; start -= maxSpan {
 		blocks.add(uint32(start), uint8(min(maxSpan, slots-start)))
 	}
 	return blocks

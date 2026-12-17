@@ -273,6 +273,9 @@ type PageCache struct {
 	dataStart uint64
 	arena     []byte
 	frames    []pageCacheFrame
+	// Exclusive upper bound of all slots ever assigned under mu. Stats,
+	// hash rebuild and close must not touch the unused metadata suffix.
+	frameHigh int
 	table     []atomic.Uint32
 	blocks    pageCacheBlocks
 	tombs     int
@@ -1642,6 +1645,7 @@ func pageCacheReservedSpan(logicalSpan int) int {
 }
 
 func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey, hash uint64) {
+	c.frameHigh = max(c.frameHigh, index+reservedSpan)
 	frame := &c.frames[index]
 	// A reserved frame is either free or was evicted, and eviction refuses
 	// dirty frames, so this cannot be dropping unfenced bytes. Discount it
@@ -1964,7 +1968,7 @@ func (c *PageCache) rebuildTableLocked() {
 		c.table[index].Store(cacheTableEmpty)
 	}
 	c.tombs = 0
-	for index := range c.frames {
+	for index := range c.frameHigh {
 		state := c.frames[index].state.Load()
 		if state == pageCacheLoading || state == pageCacheReady {
 			c.insertLocked(cacheKeyHash(c.frames[index].key), index)
@@ -2422,7 +2426,7 @@ func (c *PageCache) Stats() PageCacheStats {
 		AsyncReadBatches: c.asyncReadBatches,
 		LargestReadBatch: c.largestReadBatch,
 	}
-	for i := range c.frames {
+	for i := range c.frameHigh {
 		frame := &c.frames[i]
 		state := frame.state.Load()
 		if state == pageCacheTail {
@@ -2682,9 +2686,9 @@ func (c *PageCache) Close() error {
 	for c.activeLoads != 0 {
 		c.cond.Wait()
 	}
-	for i := range c.frames {
+	for i := range c.frameHigh {
 		frame := &c.frames[i]
-		if frame.state.Load() == uint32(pageCacheTail) {
+		if state := frame.state.Load(); state == pageCacheTail || state == pageCacheEmpty {
 			continue
 		}
 		frame.lock.Lock()
@@ -2700,8 +2704,11 @@ func (c *PageCache) Close() error {
 	}
 	arena := c.arena
 	c.arena = nil
-	for i := range c.frames {
+	for i := range c.frameHigh {
 		frame := &c.frames[i]
+		if frame.state.Load() == pageCacheEmpty {
+			continue
+		}
 		frame.lock.Lock()
 		c.cacheHitsBase.Add(uint64(frame.hits.Load()))
 		frame.key = pageCacheKey{}

@@ -52,7 +52,7 @@ func (c *conn) materializeDurableJoinSource(
 	driving string,
 	dependencies []physicalDependency,
 ) (query.Source, error) {
-	return c.materializeDurableJoinSourceFiltered(ctx, catalog, driving, dependencies, nil)
+	return c.materializeDurableJoinSourceFiltered(ctx, catalog, driving, dependencies, nil, nil)
 }
 
 // materializeDurableJoinSourceFiltered narrows durable join materialization
@@ -64,6 +64,7 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 	driving string,
 	dependencies []physicalDependency,
 	pointKeys map[string][]string,
+	bounds *primaryRangeBinding,
 ) (query.Source, error) {
 	rows := func(visit joinRowVisitor) error {
 		var pointBuf []byte
@@ -98,6 +99,19 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 					if err := visit(dependency.name, keyBytes, pointBuf); err != nil {
 						return err
 					}
+				}
+				continue
+			}
+			if bounds != nil {
+				var err error
+				pointBuf, err = snapshot.RangeBoundsRawBuffer(bounds.lower, bounds.upper, pointBuf[:0], bounds.lowerExclusive, func(key, value []byte) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return visit(dependency.name, key, value)
+				})
+				if err != nil {
+					return err
 				}
 				continue
 			}
@@ -138,7 +152,52 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 	return c.materializeJoinRows(dependencies, driving, rows)
 }
 
+// joinedPrimaryRange proves both inputs of an inner equijoin share a
+// single ordered key. Either side can supply a bound. Keep the original
+// predicates for SQL evaluation and decline expressions with extra sources.
+func (s *stmt) joinedPrimaryRange(meta map[string]joinTableKeyMeta, args []any) *primaryRangeBinding {
+	if len(meta) == 0 || s.tree == nil || s.tree.Select == nil {
+		return nil
+	}
+	sel := s.tree.Select
+	if sel.With != nil || sel.Set != nil || len(sel.From) != 2 || sel.Where == nil || sel.Having != nil || len(sel.Windows) > 0 || len(sel.OrderBy) > 0 || len(sel.GroupBy) > 0 {
+		return nil
+	}
+	for i := range sel.Columns {
+		col := &sel.Columns[i]
+		if col.Path == nil || col.Agg != sqlast.AggNone || col.Scalar != nil || col.Window != nil {
+			return nil
+		}
+	}
+	a, b := sel.From[0], sel.From[1]
+	if a.Kind != sqlast.RelationTable || b.Kind != sqlast.RelationTable || b.Join != sqlast.JoinInner || b.On == nil || len(b.On.Keys) != 1 || b.On.Expr == nil || b.On.Expr.Kind != sqlast.ExprCompare || b.On.Expr.Op != sqlast.OpEq {
+		return nil
+	}
+	left, right := b.On.Left, b.On.Right
+	if left == nil || right == nil || left.Source == right.Source || left.MergedUsing != 0 || right.MergedUsing != 0 {
+		return nil
+	}
+	x, y := meta[a.Name], meta[b.Name]
+	if x.columnar || y.columnar || x.composite || y.composite || x.primaryKey == "" || x.primaryKey != y.primaryKey || x.maxKeyBytes <= 0 || y.maxKeyBytes <= 0 {
+		return nil
+	}
+	var buf [128]byte
+	if string(left.AppendPointer(buf[:0])) != x.primaryKey || string(right.AppendPointer(buf[:0])) != x.primaryKey {
+		return nil
+	}
+	program := compilePrimaryRangeProgram(sel.Where, x.primaryKey)
+	if program == nil || !program.coversPredicate {
+		return nil
+	}
+	bounds, ok, empty, err := s.conn.bindPrimaryRangeProgram(program, args, min(x.maxKeyBytes, y.maxKeyBytes))
+	if !ok || empty || err != nil {
+		return nil
+	}
+	return &bounds
+}
+
 type joinTableKeyMeta struct {
+	composite   bool
 	primaryKey  string
 	maxKeyBytes int
 	columnar    bool

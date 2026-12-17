@@ -1370,6 +1370,12 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 			oldLive, newLive, oldByIndex, newByIndex,
 		))
 	}
+	// A tail partition can leave the entire old key set in the source
+	// bucket with identical slots. The existing root and immutable epoch
+	// already describe that cut. A pending overlay still needs folding.
+	if cost == (exactDiffCost{}) && epoch.overlayEmpty() && c.state.Load().root.ExactIndexRoot != (storeio.PageRef{}) {
+		return primaryExactPrepared{}, true, nil
+	}
 	prepared = primaryExactPrepared{
 		active:         true,
 		gen:            generation,

@@ -65,12 +65,17 @@ func (p *plan) fileProjectionBase(
 	ordered bool,
 ) (covered bool, ok bool) {
 	if p == nil || span == nil || !ordered || span.orderedPath == "" ||
-		!p.hasLimit || p.limit <= 0 ||
 		p.grouped || p.hasAggregate || len(p.joins) != 0 ||
-		len(p.marks) != 0 || p.requiresSQLDomainScan() ||
-		len(p.order) != 1 || p.order[0].dir != Asc ||
-		p.order[0].value < 0 || p.order[0].value >= len(p.valuePaths) ||
-		p.valuePaths[p.order[0].value].indexPath() != span.orderedPath {
+		len(p.marks) != 0 || p.requiresSQLDomainScan() {
+		return false, false
+	}
+	if p.hasLimit {
+		if p.limit <= 0 || len(p.order) != 1 || p.order[0].dir != Asc ||
+			p.order[0].value < 0 || p.order[0].value >= len(p.valuePaths) ||
+			p.valuePaths[p.order[0].value].indexPath() != span.orderedPath {
+			return false, false
+		}
+	} else if len(p.order) != 0 || span.predicatePath == "" || len(span.lower) == 0 || len(span.upper) == 0 {
 		return false, false
 	}
 	covered = span.predicatePath != ""
@@ -1104,7 +1109,7 @@ func (s *fileSmallScan) tryFileProjected(
 			s.projectionFallback = make([]byte, 0, int(required))
 			return s.projectionFallback, nil
 		},
-		s.p.limit,
+		s.p.fileStreamLimit(),
 		match, visit, fallback,
 	)
 	s.projectionValues = scratch

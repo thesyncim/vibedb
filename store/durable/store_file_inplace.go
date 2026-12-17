@@ -60,6 +60,13 @@ func (c *Table) completePhysicalDurabilityLocked(generation uint64) error {
 	// A pending tin build this root now covers may be written; the kick only
 	// starts the off-path saver and never waits on it.
 	c.kickTinSidecarSaver()
+	// A batch split immediately publishes a second, content-equivalent
+	// root. Keep the old redo intact across that interval. Both root
+	// fences still run. The split owns the recycle and all deallocation,
+	// including the abort path before the writer lock can be released.
+	if c.deferTopologyRecycle {
+		return nil
+	}
 	// The store root is now durable through this generation. Recycling the
 	// journal head past it is the journal half of the same publication: a crash
 	// between the root fence and this recycle leaves the old header, whose records

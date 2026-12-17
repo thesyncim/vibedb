@@ -796,6 +796,16 @@ func (p *plan) runFileInto(
 		}
 		return directErr
 	}
+	if size, done, sumErr := p.runFileIntegerSum(snapshot, e, n.memoryBytes); done {
+		stats.Workers = 1
+		stats.BufferedBytes = size
+		if sumErr == nil {
+			stats.RowsScanned = snapshot.Len()
+			sumErr = e.Workspace.checkCanceled()
+		}
+		e.Stats = stats
+		return sumErr
+	}
 	integerGroups, handled, directErr :=
 		p.runDirectFileIntegerGroups(snapshot, e, n.memoryBytes)
 	if handled {
@@ -1016,9 +1026,14 @@ func (p *plan) runFileSnapshotBatched(
 			stats.CandidateChunks++
 		}
 	}
+	// Stream a fully covered bounded range in physical order when SQL
+	// requires no sort. The projected reader enforces result budgets.
+	streamRange := rangeSource != nil && len(rangeSource.lower) > 0 && len(rangeSource.upper) > 0 &&
+		rangeSource.predicatePath != "" && rangeSource.predicatePath == rangeSource.orderedPath &&
+		!p.hasLimit && len(p.order) == 0 && candidateMasks == nil
 	if overlay == nil && !p.grouped && !p.hasAggregate && len(p.joins) == 0 && len(p.marks) == 0 && !p.requiresSQLDomainScan() &&
-		(orderedLimit && p.limit <= fileSmallMaxRows || rangeSource == nil && candidateMasks != nil && stats.CandidateRows <= fileSmallMaxRows) {
-		if handled, runErr := p.runFileSmall(e, snapshot, rangeSource, candidateMasks, n, &stats, orderedLimit); handled {
+		(streamRange || orderedLimit && p.limit <= fileSmallMaxRows || rangeSource == nil && candidateMasks != nil && stats.CandidateRows <= fileSmallMaxRows) {
+		if handled, runErr := p.runFileSmall(e, snapshot, rangeSource, candidateMasks, n, &stats, orderedLimit || streamRange); handled {
 			return e.Result, stats, runErr
 		}
 	}

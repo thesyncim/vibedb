@@ -582,3 +582,68 @@ func (p *plan) runDirectFileIntegerGroups(
 		scanned: uint64(filtered.Scanned), bytes: bytes,
 	}, true, nil
 }
+
+// runFileIntegerSum reuses the strict integer stream decoder without
+// building groups. Discard partial progress on a mixed stream or overflow
+// and let the decimal executor handle the entire snapshot.
+func (p *plan) runFileIntegerSum(snapshot *durable.Snapshot, e *Exec, memory int64) (int64, bool, error) {
+	if !p.singleRow || p.grouped || p.where != nil || len(p.columns) != 1 || p.columns[0].agg != aggSum ||
+		p.runtimeSQLPaths || p.requiresSQLDomainScan() || snapshot.Len() == 0 || snapshot.Len() > uint64(integerGroupMaxInt()) || p.hasLimit && p.limit == 0 {
+		return 0, false, nil
+	}
+	at := p.columns[0].num
+	if at < 0 || at >= len(p.numPaths) {
+		return 0, false, nil
+	}
+	path := p.numPaths[at]
+	key := path.indexPath()
+	if path.join != joinPathOuter || key == "" || key == "/" {
+		return 0, false, nil
+	}
+	f, err := e.file.integerGroupFilterFor(key, "")
+	if err != nil {
+		return 0, false, nil
+	}
+	w := &e.file.integerGroups
+	if !w.prepare(1, memory) {
+		w.release()
+		return 0, false, nil
+	}
+	var sum int64
+	result, err := snapshot.FilterIntegerGroupsBatchWithScratch(f, w.shapeSeen, w.shapeWork, func(_ uint64, values, _ []int64) error {
+		if err := e.Workspace.checkCanceled(); err != nil {
+			return err
+		}
+		for _, v := range values {
+			var ok bool
+			sum, ok = checkedAddInt64(sum, v)
+			if !ok {
+				return errIntegerGroupsOverflow
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errIntegerGroupsOverflow) {
+		return 0, true, err
+	}
+	if err != nil || !result.Supported || result.Scanned != int(snapshot.Len()) {
+		w.release()
+		return 0, false, nil
+	}
+	e.file.accs = resize(e.file.accs, 1)
+	resetAggs(e.file.accs)
+	a := &e.file.accs[0]
+	if err := a.lease.reserve(&e.Workspace.aggregateBudget, aggregateAccBaseBytes); err != nil {
+		return 0, true, err
+	}
+	a.flags = aggFlagInlineSum
+	a.numN = result.Scanned
+	a.smallCoeff = sum
+	a.smallScale = 0
+	a.digits = int32(intDigits64(sum))
+	if err := prepareResult(&e.Result, p, 1); err != nil {
+		return 0, true, err
+	}
+	size, _ := integerGroupResidentBytes(cap(w.slots), cap(w.groups), cap(w.file), cap(w.scalars), cap(w.accs), storeio.IntegerGroupScratchBytes(storeio.CompactPrimaryStripeMaxRows))
+	return size, true, p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace)
+}

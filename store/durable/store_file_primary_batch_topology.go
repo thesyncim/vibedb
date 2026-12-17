@@ -70,7 +70,7 @@ func (c *Table) preparePrimaryBatchTopology(
 	_ *fileStoreState,
 	batch *WriteBatch,
 	offendingKey []byte,
-) error {
+) (resultErr error) {
 	if batch == nil || len(offendingKey) == 0 {
 		return storeio.ErrInvalidWrite
 	}
@@ -86,8 +86,25 @@ func (c *Table) preparePrimaryBatchTopology(
 	if !absorb {
 		// A structural transaction rebuilds sealed parent pages. Materialize every
 		// deferred leaf first, then derive the topology from that exact published cut.
-		if err := c.flushPendingForStructural(); err != nil {
-			return err
+		deferRecycle := c.syncJournalLane() && c.checkpointGroup.Load() == nil &&
+			!c.journalReplaying && !c.journalBypass && c.journalEnabled()
+		c.deferTopologyRecycle = deferRecycle
+		flushErr := c.flushPendingForStructural()
+		c.deferTopologyRecycle = false
+		if flushErr != nil {
+			return flushErr
+		}
+		if deferRecycle {
+			// On success commitPrimaryStructural advances both authorities.
+			// If planning aborts, finish the pre-split checkpoint instead.
+			defer func() {
+				generation := c.committer.DurableGeneration()
+				if c.PersistenceError() == nil && generation > c.journal.BaseGeneration() {
+					if err := c.completePhysicalDurabilityLocked(generation); err != nil {
+						resultErr = errors.Join(resultErr, err)
+					}
+				}
+			}()
 		}
 		state = c.state.Load()
 		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -849,11 +866,7 @@ func (c *Table) fitsSinglePrimaryLeaf(
 	if len(rows) > storeio.CommonPrimaryLeafWideSlots {
 		return false
 	}
-	if err := storeio.PlaceCommonPrimaryLeafRecords(
-		storeio.CommonPrimaryLeafWide, c.storeID, rows,
-	); err != nil {
-		return false
-	}
+	placeCompactSlots(rows)
 	_, err := storeio.EncodeBestCompactPrimaryStripe(
 		c.primaryLeafScratch,
 		storeio.CommonPrimaryLeafHeader{

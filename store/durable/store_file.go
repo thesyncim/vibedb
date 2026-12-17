@@ -472,6 +472,7 @@ type Table struct {
 	observedFileSize                uint64
 	lastFlushReclaimGen             uint64
 	primaryStructuralActive         bool
+	deferTopologyRecycle            bool
 	primaryMacroSplits              atomic.Uint64
 	primaryTabletRoutingRebuilds    atomic.Uint64
 	primaryCatalogLeafSplits        atomic.Uint64

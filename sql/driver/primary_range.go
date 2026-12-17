@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // primaryRangeProgram is the prepared, allocation-free description of the
@@ -452,6 +453,10 @@ func appendPrimaryRangeOperand(
 	args []any,
 	maxKeyBytes int,
 ) (out []byte, matchable, null bool, err error) {
+	if operand.Kind == sqlast.OperandNumber {
+		out, matchable, err = appendBoundedPrimaryNumber(dst, byteview.Bytes(operand.Text), maxKeyBytes)
+		return out, matchable, false, err
+	}
 	if operand.Kind == sqlast.OperandParam && operand.Ordinal < len(args) {
 		if value, ok := args[operand.Ordinal].([]byte); ok {
 			out, matchable, err = appendBoundedPrimaryString(dst, value, maxKeyBytes)

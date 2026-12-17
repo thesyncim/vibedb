@@ -276,7 +276,7 @@ func (c *Table) admitPrimaryExactEncodedLeaf(
 	if leaf.piece {
 		wantFlags |= storeio.PrimaryExactCatalogPiece
 	}
-	if leaf.runCut {
+	if storeio.CatalogRunCut(storeio.IndexTermRouteHash(c.storeID, leaf.firstKey), entry.LegacyCuts) {
 		wantFlags |= storeio.PrimaryExactCatalogRunCut
 	}
 	if !bytes.Equal(entry.Prefix, prefix) ||
