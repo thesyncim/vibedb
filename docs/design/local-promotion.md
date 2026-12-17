@@ -212,7 +212,16 @@ release so it has a local copy. Only one candidate can claim ownership.
 After a claim, use the winner's disk for recovery. Never clone a prepared
 workspace or reuse its identity.
 
-The command prints `active` and the selected cluster root. Start the
+For automatic startup, add `--serve` to the primary and standby commands.
+While the publisher still accepts writes, the supervisor starts three
+processes, verifies configuration and TLS, and opens the private node logs
+and system replicas. It releases the user tables for journal catch-up.
+After durable activation, the nodes reopen the final user tables, elect
+leaders and expose SQL. Keep the supervisor running. The `active` message confirms ownership.
+Check SQL readiness before redirecting clients. Existing connections
+must reconnect.
+
+Without `--serve`, the command prints `active` and the selected root. Start the
 cluster with `vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:7432`.
 Wait for quorum before redirecting clients. Activation does not start
 listeners or migrate existing connections.
@@ -220,9 +229,11 @@ listeners or migrate existing connections.
 Each candidate builds its private voters once. It replays committed puts
 and deletes from the journal, including multi-table decisions. A durable
 pending position lets a replacement worker repeat an interrupted cut.
-Only changed keys enter the write batches. Verification still scans each
-changed table to compute the canonical bootstrap digest. Allow time for
-that scan, checkpointing, quorum election and reconnection after fencing.
+Only changed keys enter the write batches. While a group stays open,
+each batch updates the image digest using the old and new values of
+changed keys. Opening a group still audits its rows, including after a
+restart or a switch back to a previously closed group. Allow time for
+checkpointing, startup audits, quorum election and reconnection after fencing.
 
 Keep the catalog and journal history stable throughout promotion. A schema
 change or a recycled journal can invalidate the seed. A gap stops this

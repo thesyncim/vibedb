@@ -112,6 +112,7 @@ type Machine struct {
 
 	state                 State
 	publication           raftmodel.Publication
+	bootstrapSum          [32]byte
 	openedImageDigest     [32]byte
 	openedImageApplied    uint64
 	openedImageGeneration uint64
@@ -457,8 +458,22 @@ func OpenBundle(
 			return nil, err
 		}
 	}
-	if state.LastKind == RecordStaticSnapshot && state.DataChainDigest != seedDigest {
-		return nil, fmt.Errorf("%w: persisted base data-chain seed", ErrStateCorrupt)
+	if state.LastKind == RecordStaticSnapshot {
+		if len(m.relations) == 1 && options.SchemaImageAudit == nil && state.Applied == 1 && !m.relations[0].placement.enabled && m.relations[0].kind != RelationGlobalIndex {
+			m.bootstrapSum = importedIncrementalImage
+			if state.DataChainDigest != seedDigest {
+				// A promoted seed is independently checked against the row accumulator
+				// computed during the normal open audit. Keep the canonical snapshot
+				// image digest for subsequent snapshot exports.
+				seedDigest, err = dataChainSeedDigest(prepared.applyContract, bootstrapImageDigest(importedIncrementalImage, userSnapshot.Len()))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if state.DataChainDigest != seedDigest {
+			return nil, fmt.Errorf("%w: persisted base data-chain seed", ErrStateCorrupt)
+		}
 	}
 	if state.LastKind == RecordImportedSnapshot && state.DataChainDigest != seedDigest {
 		incrementalSeed, incrementalErr := dataChainSeedDigest(

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -372,8 +373,8 @@ func (service *DurableRequestService) abortStuckParticipants(
 	if !hasProposer || waves == nil || waves.proposer == nil {
 		return ErrDurableRequestUnavailable
 	}
-	encoder := replicatedTransactionCommandEncoder{tenant: execution.Recipe.Tenant}
 	proposeControl := func(route ReplicatedRoute, control distributedtxn.ReplicatedCommand) error {
+		encoder := replicatedTransactionCommandEncoder{tenant: execution.Recipe.Tenant}
 		control.ControllerEpoch = execution.ExecutionPinLease.ControllerEpoch
 		control.ExecutionPinDigest = distributedtxn.Digest(execution.Recipe.Contract.PinDigest)
 		raw, e := encoder.appendExact(nil, execution.Recipe.Identity.RetryHome, route, control, nil)
@@ -412,6 +413,38 @@ func (service *DurableRequestService) abortStuckParticipants(
 	if err := execution.Targets.Reset(); err != nil {
 		return err
 	}
+	// The abort decision is durable. Target fences and releases are now
+	// independent across groups, but strictly ordered inside each target.
+	release := func(work abortWork) error {
+		if e := proposeControl(work.route, distributedtxn.ReplicatedCommand{
+			Role:             distributedtxn.ReplicatedRoleTarget,
+			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
+			ID:               execution.Recipe.Identity.ID,
+			ExpectedRevision: 0,
+			PayloadKind:      distributedtxn.ReplicatedPayloadTargetStage,
+			Target: distributedtxn.TransactionTargetStage{
+				CoordinatorGroup:            distributedtxn.ID(coordRoute.Group.GroupID),
+				CoordinatorShardIncarnation: distributedtxn.ID(coordRoute.Group.ShardIncarnation),
+				CoordinatorAllocation:       coordRoute.AllocationGeneration,
+				MutationDigest:              work.digest,
+				TargetOrdinal:               work.ordinal,
+			},
+		}); e != nil {
+			return e
+		}
+		if e := proposeControl(work.route, distributedtxn.ReplicatedCommand{
+			Role:             distributedtxn.ReplicatedRoleTarget,
+			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
+			ID:               execution.Recipe.Identity.ID,
+			ExpectedRevision: 2,
+			PayloadKind:      distributedtxn.ReplicatedPayloadNone,
+		}); e != nil {
+			return e
+		}
+		return nil
+	}
+	var window [4]abortWork
+	used := 0
 	ordinal = 0
 	for execution.Targets.Next() {
 		logical := execution.Targets.Current()
@@ -433,36 +466,22 @@ func (service *DurableRequestService) abortStuckParticipants(
 			}
 			return errors.Join(resolveErr, ErrDurableRequestRouteMismatch)
 		}
-		if e := proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
-			Role:             distributedtxn.ReplicatedRoleTarget,
-			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
-			ID:               execution.Recipe.Identity.ID,
-			ExpectedRevision: 0,
-			PayloadKind:      distributedtxn.ReplicatedPayloadTargetStage,
-			Target: distributedtxn.TransactionTargetStage{
-				CoordinatorGroup:            distributedtxn.ID(coordRoute.Group.GroupID),
-				CoordinatorShardIncarnation: distributedtxn.ID(coordRoute.Group.ShardIncarnation),
-				CoordinatorAllocation:       coordRoute.AllocationGeneration,
-				MutationDigest:              logical.MutationDigest,
-				TargetOrdinal:               ordinal,
-			},
-		}); e != nil {
-			return e
-		}
-		if e := proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
-			Role:             distributedtxn.ReplicatedRoleTarget,
-			Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
-			ID:               execution.Recipe.Identity.ID,
-			ExpectedRevision: 2,
-			PayloadKind:      distributedtxn.ReplicatedPayloadNone,
-		}); e != nil {
-			return e
+		window[used] = abortWork{route: cloneDurableRequestRoute(targetRoute), ordinal: ordinal, digest: logical.MutationDigest}
+		used++
+		if used == len(window) {
+			if e := releaseAbortWindow(window[:], release); e != nil {
+				return e
+			}
+			used = 0
 		}
 		ordinal++
 	}
 
 	if err := execution.Targets.Err(); err != nil {
 		return err
+	}
+	if e := releaseAbortWindow(window[:used], release); e != nil {
+		return e
 	}
 	var storage [distributedtxn.ReplicatedRetirementSummaryBytes]byte
 	payload, err := distributedtxn.AppendReplicatedRetirementSummary(storage[:0], distributedtxn.ReplicatedRetirementSummary{})
@@ -619,4 +638,34 @@ func (service *DurableRequestService) advanceStuckToAbortTerminal(
 		}
 	}
 	return head, applied, nil
+}
+
+type abortWork struct {
+	route   ReplicatedRoute
+	digest  distributedtxn.Digest
+	ordinal uint32
+	err     error
+}
+
+// All calls finish before a borrowed window is reused or the coordinator
+// retires. Report errors in manifest order regardless of completion order.
+func releaseAbortWindow(window []abortWork, release func(abortWork) error) error {
+	if len(window) == 0 {
+		return nil
+	}
+	if len(window) == 1 {
+		return release(window[0])
+	}
+	var wg sync.WaitGroup
+	for i := 1; i < len(window); i++ {
+		wg.Go(func() { window[i].err = release(window[i]) })
+	}
+	window[0].err = release(window[0])
+	wg.Wait()
+	for i := range window {
+		if window[i].err != nil {
+			return window[i].err
+		}
+	}
+	return nil
 }

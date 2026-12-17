@@ -210,6 +210,14 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 		return nil
 	}
 	result, err := executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, false)
+	if !executor.RetainsDirectPlan(plan) {
+		t.Fatal("retained parent rejected")
+	}
+	child := *plan
+	child.Target.Route.Group.GroupID[0] ^= 1
+	if executor.RetainsDirectPlan(&child) {
+		t.Fatal("accepted unrelated split group")
+	}
 	firstCompletion, firstCompletionErr := replication.OpenCompletion(client.firstDirect)
 	retryCompletion, retryCompletionErr := replication.OpenCompletion(client.retryDirect)
 	sameOutcome := firstCompletionErr == nil && retryCompletionErr == nil &&

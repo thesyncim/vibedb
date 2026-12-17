@@ -313,3 +313,20 @@ func TestPostgreSQLReopenedRecipeRefusalIsUnknownAndRetained(t *testing.T) {
 		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
 	}
 }
+
+type retainedParentStub struct{ *admissionScriptStub }
+
+func (*retainedParentStub) retainsDirectPlan(*gateway.DurableSQLDirectPlan) bool { return true }
+
+func TestPostgreSQLDirectRetryUsesRetainedParent(t *testing.T) {
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 7
+	stub := &retainedParentStub{&admissionScriptStub{directPlans: true, script: []error{gateway.ErrReplicatedLeader, barrierDeadlineRefusal()}}}
+	writer := openAdmissionWriter(t, filepath.Join(t.TempDir(), "writes"), authority, stub)
+	defer writer.Close()
+	_, succeeds := admissionTestEndpoint(t, authority, &writer)
+	succeeds(admissionTestInsert)
+	if stub.prepares != 1 || len(stub.executed) != 3 || len(stub.applied) != 1 || stub.executed[0] != stub.applied[0] || stub.executed[1] != stub.applied[0] {
+		t.Fatalf("prepared %d, executed %x, applied %x", stub.prepares, stub.executed, stub.applied)
+	}
+}

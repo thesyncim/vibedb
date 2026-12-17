@@ -42,7 +42,7 @@ through across each other:
   (no ledger, route gate, or intents); target transaction control retains the
   terminal result. Eligible exact-PK `UPDATE`s compute the canonical postimage
   once from a leader read and guard apply with the old row's length + SHA-256
-  CAS. Cannot recover across a shard split of the key's group.
+  CAS. Split recovery depends on retaining the original group.
 - **Coordinated lane (`DurableRequestService`):** Used for multi-group writes,
   global-index maintenance, and `exec_batch`. Stateless across frontends—any
   authorized frontend can recover a request from the RF3 request ledger.
@@ -275,8 +275,15 @@ also retains recipes recovered from disk.
 
 ## Limitations
 
-- Direct retries cannot recover across a split of their target group.
-- Coordinated work runs sequentially per target. Ledger ranges do not split online.
+- After a split, the PostgreSQL gateway can settle a possibly admitted
+  direct write against the retained parent when the certified route proves
+  continuity. It never submits that request to the child. Removing the
+  original group can still prevent settlement.
+- Prepare and commit waves remain sequential. After a confirmed abort,
+  recovery can fence and release up to four independent targets at once.
+- Recovery refreshes certified ledger ranges each pass and restarts scans
+  when boundaries change. The catalog still rejects online ledger splits.
+  Moving live records requires fencing and transferring ownership.
 - Recovery retains prepared state when it cannot prove the outcome.
   Check `vibedb_txn_recovery_stuck{reason}` and preserve the request digest,
   phase and wave from the logs.

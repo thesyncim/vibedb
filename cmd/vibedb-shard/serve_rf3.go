@@ -296,6 +296,69 @@ func (group *preparedRF3Group) close(cause error) error {
 	return errors.Join(cause, group.apply.Close(), group.database.Close(), group.wal.Close())
 }
 
+// Keep node logs and the system replicas open while the supervisor owns
+// the SQL tail. No peer listener, runtime or campaign exists at this point.
+func awaitRF3Activation(ctx context.Context, manifest rf3Manifest, groups []preparedRF3Group, opening sqldriver.ReplicatedOpenOptions) error {
+	root := filepath.Dir(filepath.Dir(manifest.promotionManifest))
+	job, err := dbimage.ReadJob(root)
+	if err != nil || job.ID != manifest.promotionJobID || job.Online == "" {
+		return errors.Join(errRF3Serving, err)
+	}
+	if job.Phase == "prepared" {
+		released := 0
+		for i := range groups {
+			g := &groups[i]
+			if _, user := job.Images[g.base.UserTable]; !user {
+				continue
+			}
+			if g.nodeLog == nil || g.apply.Applied() != 1 {
+				return errRF3Serving
+			}
+			err := errors.Join(g.apply.Close(), g.database.Close())
+			g.apply, g.database = nil, nil
+			if err != nil {
+				return err
+			}
+			released++
+		}
+		if released != len(job.Schemas) {
+			return fmt.Errorf("%w: released %d of %d promotion groups", errRF3Serving, released, len(job.Schemas))
+		}
+	} else if job.Phase != "active" {
+		return errRF3Serving
+	}
+	fmt.Fprintln(os.Stderr, "vibedb-shard promotion preflight complete")
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-manifest.promotionGate:
+	}
+	active, err := dbimage.ReadJob(root)
+	if err != nil || active.ID != job.ID || active.Online != job.Online || active.Phase != "active" {
+		return errors.Join(errors.New("online promotion is not active"), err)
+	}
+	if err := dbimage.CheckManifest(manifest.promotionManifest); err != nil {
+		return err
+	}
+	opening.WriterLockDeadline = time.Now().Add(rf3StartupWriterLockWait)
+	for i := range groups {
+		g := &groups[i]
+		if g.apply != nil {
+			continue
+		}
+		base, id, db, apply, err := openRF3RetainedApply(g.manifest.SQL.Path, g.nodeLog, g.base, g.applyIdentity, opening)
+		if err != nil {
+			return err
+		}
+		g.database, g.apply = db, apply
+		if !base.Equal(g.base) || !id.Equal(g.applyIdentity) || apply.Applied() != 1 {
+			return errRF3Serving
+		}
+		g.publication = apply.Published()
+	}
+	return nil
+}
+
 func closePreparedRF3Groups(groups []preparedRF3Group, cause error) error {
 	for index := range groups {
 		cause = groups[index].close(cause)
@@ -648,11 +711,6 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	if err := validateRF3Addresses(manifest); err != nil {
 		return err
 	}
-	migrationBudget, err := openRF3MigrationBudget(manifest)
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, migrationBudget.Close()) }()
 	profile, err := servicetls.LoadProfile(
 		manifest.TLS.Certificate, manifest.TLS.Key, manifest.TLS.Roots,
 		manifest.TLS.IdentityOID, time.Now,
@@ -700,6 +758,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		return fmt.Errorf("%w: control TLS server: %v", errRF3Serving, err)
 	}
 
+	migrationBudget, err := openRF3MigrationBudget(manifest)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, migrationBudget.Close()) }()
 	actionJournal, err := replicaaction.OpenFileJournal(
 		manifest.ReplicaControl.ActionJournalPath,
 		manifest.ReplicaControl.MaxActionRecords,
@@ -720,6 +783,9 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	allRetired, err := rf3RetiredControlEligible(manifest, retirements, adoptedInventory, profile.LocalIdentity().Node)
 	if err != nil {
 		return err
+	}
+	if manifest.promotedStart && (allRetired || manifest.NodeLog == nil || embeddedGateway == nil) {
+		return errRF3Serving
 	}
 	if allRetired && manifest.NodeLog == nil {
 		return serveRF3RetiredControl(parent, manifest, listen, profile, policy, controlTLS, actionJournal)
@@ -769,6 +835,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	closePrepared := func(cause error) error { return closePreparedRF3Groups(preparedSet.groups, cause) }
 	if len(preparedSet.groups) == 0 && nodeOwner == nil {
 		return errRF3Serving
+	}
+	if manifest.promotedStart {
+		if err := awaitRF3Activation(parent, manifest, preparedSet.groups, opening); err != nil {
+			return closePrepared(err)
+		}
 	}
 	nativeTLS, err = shardservice.NewReplicatedServerTLS(
 		profile, rf3NativePeerNodes(policy),
@@ -1425,6 +1496,36 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 	pulseDone := make(chan struct{})
 	go runRF3Pulse(peerCtx, pulse, pulseDone)
+	if manifest.promotedStart {
+		// Use the ordinary campaign path only on the preferred voter. One
+		// bounded loop per node respects read-authority quarantine and never
+		// changes Raft timeouts or the quorum needed for election.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// Allow peer transports to connect, then try at most once per
+			// group. Owners serialize observations and enforce election gates.
+			timer := time.NewTimer(120 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-peerCtx.Done():
+				return
+			case <-timer.C:
+			}
+			ctx, cancel := context.WithTimeout(peerCtx, time.Second)
+			defer cancel()
+			for _, id := range identities {
+				if id.MemberID != 1 {
+					continue
+				}
+				obs, e := peer.Owners().Probe(ctx, id.Group)
+				if e == nil && obs.Identity == id && obs.Status.LeaderID == 0 && obs.Status.Applied == 1 {
+					_ = peer.Owners().Campaign(ctx, id.Group)
+				}
+			}
+		}()
+		defer func() { stopPeer(context.Canceled); <-done }()
+	}
 	defer func() { stopPeer(context.Canceled); <-pulseDone }()
 	var catalogGenesisDone <-chan error
 	if manifest.CatalogGenesis != nil {
@@ -1551,10 +1652,14 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 				remote: preparedAckReader,
 			}
 		}
+		initialPoll := time.Second
+		if manifest.promotedStart {
+			initialPoll = 40 * time.Millisecond
+		}
 		go func() {
 			_ = runRF3FrontendDrainServiceCutRefresh(
 				refreshCtx, refreshReader, profile, manifest.NodeIncarnation, server,
-				time.Second, ready,
+				initialPoll, ready,
 			)
 		}()
 		defer cancelRefresh()

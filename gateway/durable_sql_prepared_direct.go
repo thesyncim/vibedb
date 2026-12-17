@@ -476,3 +476,22 @@ func directMutationFenceAdvanceAllowed(old, current ReplicatedRoute) bool {
 		current.Command.RoutingVersion >= old.Command.RoutingVersion &&
 		current.Command.RouteGeneration >= old.Command.RouteGeneration
 }
+
+// RetainsDirectPlan checks the original shard, not the current owner of the
+// mutation key. A split can move the key but leave the original lane and its
+// outcome on the retained voter group. Execution rechecks the route before
+// proposing and never sends the old identity to the new child.
+func (executor *DurableSQLRequestExecutor) RetainsDirectPlan(plan *DurableSQLDirectPlan) bool {
+	if executor == nil || executor.planner == nil || executor.planner.catalog == nil || plan == nil {
+		return false
+	}
+	lease := executor.planner.catalog.pinCurrent()
+	defer lease.release()
+	if lease.snapshot == nil || lease.generation <= plan.CatalogGeneration {
+		return false
+	}
+	old := plan.Target.Route
+	var replicas [ServingReplicaCount]ReplicatedEndpoint
+	current, ok := lease.snapshot.ResolveReplicatedRoute(old.Distribution, old.Shard, replicas[:0])
+	return ok && current.Command.OwnershipEpoch > old.Command.OwnershipEpoch && directMutationRouteAdvanceAllowed(old, current)
+}

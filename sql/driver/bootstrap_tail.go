@@ -15,8 +15,9 @@ import (
 // BootstrapTail owns a never-served member under the promotion supervisor's
 // exclusive lock. Close every handle before changing the job to active.
 type BootstrapTail struct {
-	db    *Database
-	apply *ReplicatedApply
+	scratch replicatedstate.BootstrapScratch
+	db      *Database
+	apply   *ReplicatedApply
 }
 
 func OpenBootstrapTail(root, member, table string) (*BootstrapTail, error) {
@@ -72,7 +73,7 @@ func (t *BootstrapTail) Apply(rows []storeio.RecoveryBatchEntry) (uint64, [32]by
 	if t.apply.closed {
 		return 0, [32]byte{}, ErrDatabaseClosed
 	}
-	return t.apply.machine.AdvanceBootstrap(rows)
+	return t.apply.machine.AdvanceBootstrap(rows, &t.scratch)
 }
 
 func (t *BootstrapTail) Close() error { return errors.Join(t.apply.Close(), t.db.Close()) }

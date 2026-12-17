@@ -583,6 +583,7 @@ type devPrincipal struct {
 }
 
 type devClusterOptions struct {
+	issued             map[string]devIssuedIdentity
 	promotion          bool
 	root, shardBinary  string
 	replicas           int
@@ -1940,6 +1941,9 @@ func waitDevReadyOrExit(ctx context.Context, child *devChild, exits <-chan devCh
 	}
 }
 func startDevChild(binary string, args []string, marker string) (*devChild, error) {
+	return startDevChildInput(binary, args, marker, nil)
+}
+func startDevChildInput(binary string, args []string, marker string, input io.Reader) (*devChild, error) {
 	if len(marker) == 0 || len(marker) > devChildReadyMarkerBytes {
 		return nil, errors.New("invalid development child readiness marker")
 	}
@@ -1949,6 +1953,7 @@ func startDevChild(binary string, args []string, marker string) (*devChild, erro
 		return nil, err
 	}
 	command := exec.Command(binary, args...)
+	command.Stdin = input
 	// Own both streams so exec.Wait cannot hang on an inherited stdout pipe
 	// held by a descendant after the supervised process has exited.
 	command.Stdout = writer
@@ -2174,29 +2179,12 @@ func writeDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 	return writeDevCredentialsWithCA(root, domain, nodes, "", "")
 }
 
-// devCertificateSPKIPin derives the certificate-bound public-key pin emitted
-// for a physical shard-control source. The source seed carries no certificate
-// bytes; every dial still authenticates the complete trust domain and then
-// checks this exact digest against the pinned endpoint identity.
-func devCertificateSPKIPin(path string) (replication.Digest, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
-		return replication.Digest{}, errors.Join(errDevCluster, err)
-	}
-	block, _ := pem.Decode(raw)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return replication.Digest{}, errDevCluster
-	}
-	certificate, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return replication.Digest{}, errors.Join(errDevCluster, err)
-	}
-	publicKey, err := x509.MarshalPKIXPublicKey(certificate.PublicKey)
-	if err != nil {
-		return replication.Digest{}, errors.Join(errDevCluster, err)
-	}
-	digest := sha256.Sum256(publicKey)
-	return replication.Digest(digest), nil
+// A fresh local cluster knows the public keys it just signed. Capture
+// only public identity and file digests, never private key material.
+type devIssuedIdentity struct {
+	node                        rafttransport.NodeID
+	pin                         replication.Digest
+	certHash, keyHash, rootHash [32]byte
 }
 
 // writeDevCredentialsWithCA is the explicit local-development PKI seam used
@@ -2206,6 +2194,9 @@ func devCertificateSPKIPin(path string) (replication.Digest, error) {
 // leaves; neither the certificate nor private key enters a manifest or wire
 // request. The CA key is never copied into the cluster root.
 func writeDevCredentialsWithCA(root string, domain rafttransport.TrustDomain, nodes []rafttransport.NodeID, caCertificatePath, caKeyPath string) ([][2]string, string, error) {
+	return issueDevCredentials(root, domain, nodes, caCertificatePath, caKeyPath, nil)
+}
+func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []rafttransport.NodeID, caCertificatePath, caKeyPath string, issued map[string]devIssuedIdentity) ([][2]string, string, error) {
 	if (caCertificatePath == "") != (caKeyPath == "") {
 		return nil, "", errDevCluster
 	}
@@ -2269,7 +2260,8 @@ func writeDevCredentialsWithCA(root string, domain rafttransport.TrustDomain, no
 		}
 	}
 	roots := filepath.Join(root, "roots.pem")
-	if err = writeDevExclusive(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+	rootsPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	if err = writeDevExclusive(roots, rootsPEM, 0o600); err != nil {
 		return nil, "", err
 	}
 	result := make([][2]string, len(nodes))
@@ -2297,8 +2289,16 @@ func writeDevCredentialsWithCA(root string, domain rafttransport.TrustDomain, no
 		if e = writeDevExclusive(certPath, certPEM, 0o600); e != nil {
 			return nil, "", e
 		}
-		if e = writeDevExclusive(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); e != nil {
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		if e = writeDevExclusive(keyPath, keyPEM, 0o600); e != nil {
 			return nil, "", e
+		}
+		if issued != nil {
+			spki, e := x509.MarshalPKIXPublicKey(&key.PublicKey)
+			if e != nil {
+				return nil, "", e
+			}
+			issued[certPath] = devIssuedIdentity{node: node, pin: sha256.Sum256(spki), certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: sha256.Sum256(rootsPEM)}
 		}
 		result[i] = [2]string{certPath, keyPath}
 	}

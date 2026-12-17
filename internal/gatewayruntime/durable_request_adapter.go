@@ -280,3 +280,10 @@ func (service *replicatedDurableRequestService) ExecutePreparedDirectBatch(
 	}
 	return durableAdapterResult(identity, key, result, err)
 }
+
+func (service *replicatedDurableRequestService) retainsDirectPlan(plan *gateway.DurableSQLDirectPlan) bool {
+	sql, ok := service.sql.(interface {
+		RetainsDirectPlan(*gateway.DurableSQLDirectPlan) bool
+	})
+	return ok && sql.RetainsDirectPlan(plan)
+}

@@ -164,6 +164,15 @@ func (holder *DurableRequestLedgerTopologyHolder) Publish(
 	return nil
 }
 
+// snapshot borrows one immutable directory. Recovery must refresh even
+// when no client lookup has happened since a catalog change.
+func (holder *DurableRequestLedgerTopologyHolder) snapshot() *DurableRequestLedgerTopology {
+	if holder == nil || holder.catalog != nil && holder.RefreshFromCatalog() != nil {
+		return nil
+	}
+	return holder.current.Load()
+}
+
 func (holder *DurableRequestLedgerTopologyHolder) Current() *DurableRequestLedgerTopology {
 	if holder == nil {
 		return nil
@@ -190,13 +199,7 @@ func (holder *DurableRequestLedgerTopologyHolder) Current() *DurableRequestLedge
 func (holder *DurableRequestLedgerTopologyHolder) Lookup(
 	point requestledger.LedgerHome,
 ) (DurableRequestLedgerHome, uint64, bool) {
-	if holder == nil {
-		return DurableRequestLedgerHome{}, 0, false
-	}
-	if holder.catalog != nil && holder.RefreshFromCatalog() != nil {
-		return DurableRequestLedgerHome{}, 0, false
-	}
-	current := holder.current.Load()
+	current := holder.snapshot()
 	if current == nil {
 		return DurableRequestLedgerHome{}, 0, false
 	}

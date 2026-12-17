@@ -317,7 +317,8 @@ type durableRequestRecoveryStuck struct {
 // that finds it busy leaves one pending demand, which the owning pass runs as
 // soon as it releases the range.
 type durableRequestRecoveryRange struct {
-	busy bool
+	start, end requestledger.LedgerHome
+	busy       bool
 	// pendingDemand is the trigger of a demand that found the range busy;
 	// DurableRequestRecoveryBackground when none is pending.
 	pendingDemand DurableRequestRecoveryTrigger
@@ -464,7 +465,7 @@ func (recovery *DurableRequestRecovery) run(
 	if recovery == nil || ctx == nil {
 		return ErrDurableRequest
 	}
-	topology := recovery.options.Topology.Current()
+	topology := recovery.options.Topology.snapshot()
 	if topology == nil {
 		return ErrDurableRequestUnavailable
 	}
@@ -478,7 +479,7 @@ func (recovery *DurableRequestRecovery) run(
 		if only != nil && ledgerRange.Identity != *only {
 			continue
 		}
-		if err := recovery.passRange(ctx, trigger, ledgerRange); err != nil {
+		if err := recovery.passRange(ctx, trigger, topology, ledgerRange); err != nil {
 			joined = errors.Join(joined, err)
 		}
 		if ctx.Err() != nil {
@@ -491,6 +492,9 @@ func (recovery *DurableRequestRecovery) run(
 func (recovery *DurableRequestRecovery) forgetRemovedRanges(topology *DurableRequestLedgerTopology) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
+	if topology != recovery.options.Topology.current.Load() {
+		return
+	}
 	for identity, state := range recovery.ranges {
 		present := false
 		for index := range topology.Ranges {
@@ -512,14 +516,25 @@ func (recovery *DurableRequestRecovery) forgetRemovedRanges(topology *DurableReq
 // claimRange marks the range busy, or reports false when another pass is on
 // it; a demanded pass then leaves its demand pending for that pass.
 func (recovery *DurableRequestRecovery) claimRange(
-	identity replication.Digest,
+	topology *DurableRequestLedgerTopology,
+	ledgerRange *DurableRequestLedgerRange,
 	trigger DurableRequestRecoveryTrigger,
 ) (*durableRequestRecoveryRange, bool) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
+	if topology != recovery.options.Topology.current.Load() {
+		return nil, false
+	}
+	identity := ledgerRange.Identity
 	state := recovery.ranges[identity]
+	if state != nil && !state.busy && (state.start != ledgerRange.Start || state.end != ledgerRange.End) {
+		for key, stuck := range state.stuck {
+			recovery.unstick(state, key, stuck)
+		}
+		state = nil
+	}
 	if state == nil {
-		state = &durableRequestRecoveryRange{
+		state = &durableRequestRecoveryRange{start: ledgerRange.Start, end: ledgerRange.End,
 			stuck:   make(map[requestledger.RequestKey]durableRequestRecoveryStuck),
 			waiting: make(map[requestledger.RequestKey]uint64),
 		}
@@ -556,13 +571,35 @@ type durableRequestRecoveryCandidate struct {
 func (recovery *DurableRequestRecovery) passRange(
 	ctx context.Context,
 	trigger DurableRequestRecoveryTrigger,
+	topology *DurableRequestLedgerTopology,
 	ledgerRange *DurableRequestLedgerRange,
 ) error {
 	var joined error
 	for {
-		state, ok := recovery.claimRange(ledgerRange.Identity, trigger)
+		state, ok := recovery.claimRange(topology, ledgerRange, trigger)
 		if !ok {
-			return joined
+			// A pending demand can outlive a split. Rebind the retained
+			// identity before touching its cursor, even for an old pass.
+			current := recovery.options.Topology.current.Load()
+			if current == nil {
+				return errors.Join(joined, ErrDurableRequestUnavailable)
+			}
+			if current == topology || ctx.Err() != nil {
+				return joined
+			}
+			topology = current
+			id := ledgerRange.Identity
+			ledgerRange = nil
+			for i := range topology.Ranges {
+				if topology.Ranges[i].Identity == id {
+					ledgerRange = &topology.Ranges[i]
+					break
+				}
+			}
+			if ledgerRange == nil {
+				return joined
+			}
+			continue
 		}
 		joined = errors.Join(joined, recovery.passClaimedRange(ctx, trigger, ledgerRange, state))
 		demanded, pending := recovery.releaseRange(state)
@@ -589,6 +626,17 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 	})
 	if err != nil {
 		return err
+	}
+	// Empty ranges are the common case. No observation map, deadline or
+	// participant work is needed to finish an idle sweep.
+	if len(page.Requests) == 0 {
+		recovery.mu.Lock()
+		state.looked, state.observed, state.cursor = false, nil, page.Next
+		if page.Next == (requestledger.RequestKey{}) {
+			recovery.finishSweepLocked(state)
+		}
+		recovery.mu.Unlock()
+		return nil
 	}
 	recovery.scanned.Add(uint64(len(page.Requests)))
 	routing := recovery.options.RoutingVersion()
@@ -623,13 +671,13 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 		}
 		candidates = append(candidates, durableRequestRecoveryCandidate{entry: entry, observation: observation})
 	}
-	if !state.looked && len(page.Requests) != 0 {
+	if !state.looked {
 		recovery.mu.Lock()
 		state.looked, state.observed = true, next
 		recovery.mu.Unlock()
 		return nil
 	}
-	// Second read of this page (or an empty page): act, then move on. Requests
+	// Second read of this page: act, then move on. Requests
 	// whose last attempt was left waiting go last, so a request that keeps
 	// meeting its deadline cannot spend the budget ahead of one never tried.
 	recovery.mu.Lock()
