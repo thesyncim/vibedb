@@ -435,9 +435,14 @@ func TestLiveRF3MVCCGCWithActiveSnapshotReaders(t *testing.T) {
 		if err := tx.Put(ctx, h.rightGroup, keyRight, vr); err != nil {
 			t.Fatalf("Put right: %v", err)
 		}
-		if _, err := tx.Commit(ctx); err != nil {
+		ts, err := tx.Commit(ctx)
+		if err != nil {
 			t.Fatalf("Commit: %v", err)
 		}
+		// RF3 votes can advance the coordinator beyond the synthetic
+		// physical clock. Advance subsequent test intervals from the
+		// observed commit so they actually clear the uncertainty window.
+		wall.Store(max(wall.Load(), ts.WallTime))
 	}
 
 	// Commit v1 across both RF3 shards.
