@@ -523,19 +523,18 @@ func BenchmarkResidentPrimaryRouterSplitLeaf4096(b *testing.B) {
 	var fences []byte
 	rows := make([]uint64, count*residentPrimaryRouterWords)
 	for rank := range count {
-		fence := fmt.Appendf(nil, "f%04d", rank)
+		var fence []byte
+		if rank != 0 {
+			fence = fmt.Appendf(nil, "f%04d", rank)
+		}
 		start := uint32(len(fences))
 		fences = append(fences, fence...)
 		end := uint32(len(fences))
 		bucket := BucketID(rank)
-		logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
-		if !ok {
-			b.Fatalf("leaf logical ID for bucket %d", bucket)
-		}
 		at := rank * residentPrimaryRouterWords
 		rows[at] = uint64(start) | uint64(end)<<32
 		rows[at+1] = uint64(4096 * (rank + 1))
-		rows[at+2] = logicalID
+		rows[at+2] = 100
 		rows[at+3] = uint64(4096) | uint64(uint32(bucket))<<32
 	}
 	router := &ResidentPrimaryRouter{
@@ -544,7 +543,7 @@ func BenchmarkResidentPrimaryRouterSplitLeaf4096(b *testing.B) {
 		hints:  make([]pageCacheFrameHint, count),
 		empty:  make([]atomic.Uint32, count),
 	}
-	router.buildSearchKeys()
+	residentPrimaryRouterScalingFinalize(router)
 	router.generation.Store(100)
 	route, ok := router.Route([]byte("f2048"))
 	if !ok {
@@ -554,7 +553,7 @@ func BenchmarkResidentPrimaryRouterSplitLeaf4096(b *testing.B) {
 	left.Offset += 64 << 20
 	left.Generation = 101
 	rightBucket := BucketID(count)
-	rightLogical, ok := CommonPrimaryLeafLogicalID(rightBucket)
+	rightLogical, ok := SegmentedTabletRouterLeafLogicalID(rightBucket)
 	if !ok {
 		b.Fatal("right logical ID")
 	}
