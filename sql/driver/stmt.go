@@ -1745,7 +1745,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 			// cancellable until publication. Other disk DDL seals at admission.
 			ctas := s.tree.Kind == sqlast.KindCreateTable && s.tree.CreateTable != nil && s.tree.CreateTable.AsQuery != nil
 			if s.conn.db != nil && r.Store != nil && !ctas && s.tree.Kind != sqlast.KindRefreshMaterializedView {
-				j, err := r.BeginDurable(ctx, owner, dbjob.Spec{Kind: dbjob.Schema, Table: table, Operation: op}, true)
+				j, err := r.BeginDurable(withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel), owner, dbjob.Spec{Kind: dbjob.Schema, Table: table, Operation: op}, true)
 				if err != nil {
 					return nil, err
 				}
@@ -1753,7 +1753,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 			} else {
 				var j *dbjob.Job
 				var startErr error
-				ctx, j, startErr = r.Begin(ctx, owner, table, op)
+				ctx, j, startErr = r.Begin(withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel), owner, table, op)
 				if startErr != nil {
 					return nil, startErr
 				}
