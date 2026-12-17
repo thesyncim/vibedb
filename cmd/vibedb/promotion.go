@@ -31,6 +31,9 @@ func savePromotion(j dbimage.Job) error {
 func runPromotion(args []string) int {
 	fs := flag.NewFlagSet("cluster promote", flag.ContinueOnError)
 	root := fs.String("root", "", "new managed cluster directory, or existing job to resume")
+	from := fs.String("from", "", "live HTTPS journal publisher")
+	handoff := fs.String("handoff", "", "unique handoff name")
+	ledger := fs.String("ledger", "", "native SQL control endpoint over TLS")
 	path := fs.String("db", "", "offline local SQL catalog")
 	listen := fs.String("pg-listen", "", "loopback endpoint")
 	binary := fs.String("shard-binary", "", "vibedb-shard executable")
@@ -39,7 +42,16 @@ func runPromotion(args []string) int {
 	status := fs.Bool("status", false, "print retained job")
 	var schemas []string
 	fs.Func("table-schema", "one table declaration and local indexes per file", func(s string) error { schemas = append(schemas, s); return nil })
-	if fs.Parse(args) != nil || *root == "" || fs.NArg() != 0 || *status && *cancel || *standby && (*status || *cancel) || (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0) {
+	if fs.Parse(args) != nil || *root == "" || fs.NArg() != 0 {
+		return 2
+	}
+	if *from != "" || *handoff != "" || *ledger != "" {
+		if *path != "" || *status || *cancel || *from == "" || *handoff == "" || *ledger == "" || len(schemas) == 0 {
+			return 2
+		}
+		return runOnlinePromotion(*root, *from, *ledger, *handoff, *listen, *binary, schemas, *standby)
+	}
+	if *status && *cancel || *standby && (*status || *cancel) || (*status || *cancel || *standby) && (*path != "" || *listen != "" || len(schemas) != 0) {
 		return 2
 	}
 	abs, err := filepath.Abs(*root)
@@ -123,27 +135,46 @@ func promote(root, path, listen, shard string, schemas []string, hook func(strin
 }
 
 func promoteLocked(root, path, listen, shard string, schemas []string, hook func(string) error) error {
+	return seedPromotion(root, path, listen, shard, schemas, hook, nil)
+}
+func seedPromotion(root, path, listen, shard string, schemas []string, hook func(string) error, online *onlineCut) error {
 	dir := filepath.Join(root, promotionName)
 	j, err := dbimage.ReadJob(root)
 	if errors.Is(err, os.ErrNotExist) {
-		if path == "" || len(schemas) == 0 {
+		if (path == "" && online == nil) || len(schemas) == 0 {
 			return errors.New("new promotion requires --db and --table-schema")
 		}
 		entries, e := os.ReadDir(root)
+		if online != nil && e == nil && len(entries) == 2 {
+			// A coordinator may exit after mkdir but before the first job
+			// rename. Recover only the still-empty private job directory.
+			if files, readErr := os.ReadDir(dir); readErr == nil && len(files) == 0 {
+				if e = os.Remove(dir); e == nil {
+					entries, e = os.ReadDir(root)
+				}
+			}
+		}
 		if e != nil || len(entries) != 1 || entries[0].Name() != devClusterLockName {
 			return errors.Join(e, errors.New("promotion requires an empty root"))
 		}
-		path, e = filepath.EvalSymlinks(path)
-		if e != nil {
-			return e
-		}
-		path, e = filepath.Abs(path)
-		if e != nil {
-			return e
+		if online != nil {
+			path = filepath.Join(dir, "image", "data.vdb")
+		} else {
+			path, e = filepath.EvalSymlinks(path)
+			if e != nil {
+				return e
+			}
+			path, e = filepath.Abs(path)
+			if e != nil {
+				return e
+			}
 		}
 		var id [32]byte
 		rand.Read(id[:])
 		j = dbimage.Job{ID: fmt.Sprintf("%x", id), Root: root, Source: path, Listen: listen, Phase: "preparing"}
+		if online != nil {
+			j.Online = online.position.String()
+		}
 		for _, file := range schemas {
 			b, e := readDevFile(file, sqldriver.ReplicatedChildSchemaMaxBytes)
 			if e != nil {
@@ -175,14 +206,26 @@ func promoteLocked(root, path, listen, shard string, schemas []string, hook func
 		}
 	} else if err != nil {
 		return err
-	} else if path != "" || listen != "" || len(schemas) != 0 {
+	} else if online == nil && (path != "" || listen != "" || len(schemas) != 0) {
 		return errors.New("resume using --root alone")
+	}
+	if (online == nil) != (j.Online == "") || online != nil && j.Online != online.position.String() {
+		return errors.New("resume online promotion with its original supervisor")
 	}
 	if j.Phase == "cancelled" {
 		return errors.New("promotion cancelled")
 	}
 	if j.Phase == "active" {
 		return nil
+	}
+	if online != nil && j.Phase == "preparing" {
+		if _, e := os.Lstat(j.Source); errors.Is(e, os.ErrNotExist) {
+			if e = online.restore(filepath.Dir(j.Source)); e != nil {
+				return e
+			}
+		} else if e != nil {
+			return e
+		}
 	}
 	listeners, err := devPhysicalPGListens(j.Listen, "", 3, 3)
 	if err != nil {
@@ -262,6 +305,16 @@ func promoteLocked(root, path, listen, shard string, schemas []string, hook func
 	if hook != nil {
 		if err = hook("fenced"); err != nil {
 			return err
+		}
+	}
+	if online != nil {
+		if err = online.claim(j.ID); err != nil {
+			return err
+		}
+		if hook != nil {
+			if err = hook("claimed"); err != nil {
+				return err
+			}
 		}
 	}
 	j.Phase = "active"

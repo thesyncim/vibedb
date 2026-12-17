@@ -899,6 +899,11 @@ func encodeRecoveryBatchRecordPrepared(
 func DecodeRecoveryRecord(
 	src []byte, sectorSize uint32, expectedSequence uint64,
 ) (RecoveryRecord, int, error) {
+	return decodeRecoveryInto(src, sectorSize, expectedSequence, nil)
+}
+
+// decodeRecoveryInto may borrow entries from scratch for the returned record.
+func decodeRecoveryInto(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry) (RecoveryRecord, int, error) {
 	if expectedSequence == 0 {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
 			"record sequence space exhausted",
@@ -920,12 +925,12 @@ func DecodeRecoveryRecord(
 	if kind == recoveryRecordKindBatch ||
 		kind == recoveryRecordKindDeltaBatch {
 		return decodeRecoveryBatchRecord(
-			src, sectorSize, expectedSequence, kind,
+			src, sectorSize, expectedSequence, kind, scratch,
 		)
 	}
 	if kind == recoveryRecordKindConditionalBatch {
 		return decodeRecoveryConditionalBatchRecord(
-			src, sectorSize, expectedSequence,
+			src, sectorSize, expectedSequence, scratch,
 		)
 	}
 	sequence := binary.LittleEndian.Uint64(src[8:16])
@@ -1037,7 +1042,7 @@ func recoveryBatchLayoutAuthenticated(src []byte) bool {
 // and replay truncates before any entry from that record is admitted.
 func decodeRecoveryBatchRecord(
 	src []byte, sectorSize uint32, expectedSequence uint64,
-	recordKind uint16,
+	recordKind uint16, scratch []RecoveryBatchEntry,
 ) (RecoveryRecord, int, error) {
 	if recordKind != recoveryRecordKindBatch &&
 		recordKind != recoveryRecordKindDeltaBatch {
@@ -1088,7 +1093,10 @@ func decodeRecoveryBatchRecord(
 			"checksum-valid batch entry arena overflows address space",
 		)
 	}
-	entries := make([]RecoveryBatchEntry, 0, entryCount)
+	entries := scratch[:0]
+	if uint32(cap(entries)) < entryCount {
+		entries = make([]RecoveryBatchEntry, 0, entryCount)
+	}
 	cursor := uint64(RecoveryJournalRecordPrefixSize)
 	for i := uint32(0); i < entryCount; i++ {
 		if cursor+RecoveryBatchEntryHeaderSize > bodyEnd {

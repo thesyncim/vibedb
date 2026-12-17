@@ -180,7 +180,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 // checksum-authenticated semantic failure (zero conditional identity, illegal
 // entry kind, body mismatch) is hard.
 func decodeRecoveryConditionalBatchRecord(
-	src []byte, sectorSize uint32, expectedSequence uint64,
+	src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry,
 ) (RecoveryRecord, int, error) {
 	sequence := binary.LittleEndian.Uint64(src[8:16])
 	generation := binary.LittleEndian.Uint64(src[16:24])
@@ -238,7 +238,10 @@ func decodeRecoveryConditionalBatchRecord(
 			"checksum-valid conditional batch entry arena overflows address space",
 		)
 	}
-	entries := make([]RecoveryBatchEntry, 0, entryCount)
+	entries := scratch[:0]
+	if uint32(cap(entries)) < entryCount {
+		entries = make([]RecoveryBatchEntry, 0, entryCount)
+	}
 	cursor := uint64(RecoveryJournalRecordPrefixSize) + RecoveryConditionalHeaderSize
 	for i := uint32(0); i < entryCount; i++ {
 		if cursor+RecoveryBatchEntryHeaderSize > bodyEnd {

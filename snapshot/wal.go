@@ -75,8 +75,11 @@ type walLog struct {
 
 func (l *walLog) encode(name string, off uint64, data []byte) error {
 	size := walHeader + len(name) + len(data) + 32
-	if size > walMax || len(name) > 255 || !validJournal(name) || len(data) == 0 {
+	if size > walMax || len(name) > 255 || (name != "" && !validJournal(name)) || len(data) == 0 {
 		return errWAL
+	}
+	if name == "" && cap(l.buf) < 8192 {
+		l.buf = make([]byte, 0, 8192)
 	}
 	l.buf = slices.Grow(l.buf[:0], size)[:size]
 	b := l.buf
@@ -109,6 +112,9 @@ func (l *walLog) read(r io.Reader) error {
 	if binary.LittleEndian.Uint32(l.buf[4:]) != ^uint32(size) || size <= walHeader+32 || size > walMax {
 		return errWAL
 	}
+	if size > 1024 && cap(l.buf) < size && size <= 8192 {
+		l.buf = slices.Grow(l.buf, 8192-8)
+	}
 	l.buf = slices.Grow(l.buf, size-8)[:size]
 	if _, e := io.ReadFull(r, l.buf[8:]); e != nil {
 		if e == io.EOF {
@@ -118,7 +124,7 @@ func (l *walLog) read(r io.Reader) error {
 	}
 	b := l.buf
 	n := int(binary.LittleEndian.Uint16(b[48:]))
-	if n > 255 || walHeader+n >= size-32 || !validJournalBytes(b[walHeader:walHeader+n]) || [32]byte(b[8:40]) != l.pos.Digest || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
+	if n > 255 || walHeader+n >= size-32 || (n != 0 && !validJournalBytes(b[walHeader:walHeader+n])) || [32]byte(b[8:40]) != l.pos.Digest || sha256.Sum256(b[:size-32]) != [32]byte(b[size-32:]) {
 		return errWAL
 	}
 	return nil
@@ -219,13 +225,16 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 	}()
 	var target string
-	for l.pos.End < want.End {
-		if e = l.read(f); e != nil {
-			return e
-		}
-		b := l.buf
-		name := string(b[walHeader : walHeader+int(binary.LittleEndian.Uint16(b[48:]))])
-		if _, ok := m.Files[name]; !ok {
+	patch := func(name string, off int64, size uint64, payload []byte) error {
+		flags := os.O_RDWR
+		if name == "txn.vtm" {
+			if size != 0 {
+				if off != 0 || size > storeio.TxnMarkerMaxCapacityBytes+2*storeio.TxnMarkerHeaderSize || size < uint64(len(payload)) || target == name {
+					return errWAL
+				}
+				flags |= os.O_CREATE | os.O_EXCL
+			}
+		} else if _, ok := m.Files[name]; !ok || !validJournal(name) {
 			return errWAL
 		}
 		if target != name {
@@ -234,14 +243,26 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 					return e
 				}
 			}
-			out, e = os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)
+			out, e = os.OpenFile(filepath.Join(dir, name), flags, 0600)
 			if e != nil {
 				return e
 			}
 			target = name
 		}
-		payload := b[walHeader+len(name) : len(b)-32]
-		off := int64(binary.LittleEndian.Uint64(b[40:]))
+		if size != 0 && name != "txn.vtm" {
+			info, err := out.Stat()
+			if err != nil {
+				return err
+			}
+			if off != 0 || len(payload) != 2*storeio.RecoveryJournalHeaderSize || size <= uint64(info.Size()) || size > storeio.RecoveryJournalMaxCapacityBytes+uint64(len(payload)) {
+				return errWAL
+			}
+		}
+		if size != 0 {
+			if e = out.Truncate(int64(size)); e != nil {
+				return e
+			}
+		}
 		info, e := out.Stat()
 		if e != nil {
 			return e
@@ -251,6 +272,36 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 		}
 		if _, e = out.WriteAt(payload, off); e != nil {
 			return e
+		}
+		return nil
+	}
+	for l.pos.End < want.End {
+		if e = l.read(f); e != nil {
+			return e
+		}
+		b := l.buf
+		name := string(b[walHeader : walHeader+int(binary.LittleEndian.Uint16(b[48:]))])
+		payload := b[walHeader+len(name) : len(b)-32]
+		off := int64(binary.LittleEndian.Uint64(b[40:]))
+
+		if name != "" {
+			if e = patch(name, off, 0, payload); e != nil {
+				return e
+			}
+		} else {
+			d := storeio.ImageDelta(payload)
+			if off != 0 {
+				return errWAL
+			}
+			for len(d) > 0 {
+				n, o, size, data, err := d.Take()
+				if err != nil {
+					return errWAL
+				}
+				if err = patch(string(n), int64(o), size, data); err != nil {
+					return err
+				}
+			}
 		}
 		l.advance()
 	}

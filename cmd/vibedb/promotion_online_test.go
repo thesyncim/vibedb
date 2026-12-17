@@ -1,0 +1,319 @@
+package main
+
+import (
+	"context"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/snapshot"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+)
+
+func TestPromotionOnline(t *testing.T) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		t.Skip("requires vibedb-shard")
+	}
+	dir, err := os.MkdirTemp("/tmp", "vpo-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path, schema := promotionFixture(t, dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	sessions := func(path string) (*sqldriver.Session, *sqldriver.Session) {
+		owner, e := sqldriver.Open(path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer owner.Close()
+		a, e := owner.NewSession(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		b, e := owner.NewSession(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return a, b
+	}
+	db, writer := sessions(path)
+	defer writer.Close()
+	defer db.Close()
+	ctl, sourceCtl := sessions(filepath.Join(dir, "control"))
+	defer sourceCtl.Close()
+	defer ctl.Close()
+
+	if err = snapshot.InitLedger(ctx, ctl); err != nil {
+		t.Fatal(err)
+	}
+	h := snapshot.Handoff{Name: "online", Ledger: ctl}
+	pub, err := (snapshot.Source{DB: db, Name: "test"}).OpenCursor(ctx, filepath.Join(dir, "pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	server := httptest.NewTLSServer(pub.Handler("key"))
+	defer server.Close()
+	ports, err := reserveDevPorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := onlinePromotion{root: filepath.Join(dir, "work"), listen: ports[0], source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, handoff: h, schemas: []string{schema}, shard: shard}
+	interrupted := errors.New("coordinator stopped")
+	wrote := false
+	finished := make(chan error, 1)
+	go func() {
+		source := snapshot.Handoff{Name: h.Name, Ledger: sourceCtl}
+		e := source.Cutover(ctx, pub, 20*time.Millisecond, func(context.Context) error { return writer.Close() })
+		if e != nil {
+			cancel()
+		}
+		finished <- e
+	}()
+	p.hook = func(phase string) error {
+		switch phase {
+		case "seed":
+			if !wrote {
+				if _, e := writer.Exec(ctx, "INSERT INTO dev_local (id,kind) VALUES ('late','c')"); e != nil {
+					return e
+				}
+				wrote = true
+			}
+		case "claimed":
+			return interrupted
+		}
+		return nil
+	}
+	err = superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
+	if !errors.Is(err, interrupted) {
+		cancel()
+	}
+	if e := <-finished; !errors.Is(err, interrupted) || !wrote || e != nil {
+		t.Fatal(err, wrote, e)
+	}
+	server.Close()
+	if s, e := vibedb.Open(path); e == nil {
+		s.Close()
+		t.Fatal("unfenced source")
+	}
+	candidates, _ := filepath.Glob(filepath.Join(p.root, "rf3-*"))
+	if len(candidates) != 1 {
+		t.Fatal("obsolete seed retained", candidates)
+	}
+	for _, candidate := range candidates {
+		if dbimage.RequireActive(candidate) == nil {
+			t.Fatal("unpublished cluster available")
+		}
+		if e := promote(candidate, "", "", shard, nil, nil); e == nil {
+			t.Fatal("offline resume bypassed claim")
+		}
+	}
+	p.hook = nil
+	var active string
+	err = superviseRoot(ctx, p.root, true, func() error { var e error; active, e = p.run(ctx); return e })
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := dbimage.ReadJob(active)
+	if err != nil || j.Phase != "active" || j.Completed != 3 || j.Images["dev_local"].Rows != 2 || j.Online != pub.Position().String() {
+		t.Fatal(j, err)
+	}
+	if _, err = exec.LookPath("psql"); err == nil {
+		checkPromotionRead(t, active, p.listen, shard, "c", "late")
+	}
+}
+
+// Kill the coordinator after all members have been verified but before
+// activation. A waiting supervisor must observe actual kernel lock release.
+func TestPromotionOnlineExit(t *testing.T) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		t.Skip("requires vibedb-shard")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	if dir := os.Getenv("VDB_ONLINE_CHILD"); dir != "" {
+		p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: os.Getenv("VDB_ONLINE_URL"), Token: "key"}, schemas: []string{filepath.Join(dir, "schema")}, shard: shard, handoff: snapshot.Handoff{Name: "exit"}}
+		p.hook = func(phase string) error {
+			if phase == "fenced" {
+				if e := os.WriteFile(filepath.Join(dir, "waiting"), nil, 0600); e != nil {
+					return e
+				}
+				for ctx.Err() == nil {
+					if _, e := os.Stat(filepath.Join(dir, "exit")); e == nil {
+						os.Exit(75)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			return ctx.Err()
+		}
+		e := superviseRoot(ctx, p.root, false, func() error { _, e := p.run(ctx); return e })
+		t.Fatal("failed to interrupt", e)
+	}
+	dir, e := os.MkdirTemp("/tmp", "vpx-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.RemoveAll(dir)
+	path, schema := promotionFixture(t, dir)
+	db, e := vibedb.Open(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	pub, e := (snapshot.Source{DB: db, Name: "test"}).OpenCursor(ctx, filepath.Join(dir, "pub"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer pub.Close()
+	server := httptest.NewTLSServer(pub.Handler("key"))
+	defer server.Close()
+	cert := filepath.Join(dir, "ca.pem")
+	if e = os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); e != nil {
+		t.Fatal(e)
+	}
+	ctl, e := sqldriver.Open(filepath.Join(dir, "control"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ctl.Close()
+	first, e := ctl.NewSession(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer first.Close()
+	second, e := ctl.NewSession(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer second.Close()
+	if e = snapshot.InitLedger(ctx, first); e != nil {
+		t.Fatal(e)
+	}
+	p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, schemas: []string{schema}, shard: shard, handoff: snapshot.Handoff{Name: "exit", Ledger: second}}
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPromotionOnlineExit$")
+	cmd.Env = append(os.Environ(), "VDB_ONLINE_CHILD="+dir, "VDB_ONLINE_URL="+server.URL, "SSL_CERT_FILE="+cert)
+	child := make(chan error, 1)
+	go func() {
+		out, e := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 75 {
+			child <- fmt.Errorf("%v: %s", e, out)
+			return
+		}
+		child <- nil
+	}()
+	for {
+		if _, e = os.Stat(filepath.Join(dir, "waiting")); e == nil {
+			break
+		}
+		select {
+		case e := <-child:
+			t.Fatal(e)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	standby := make(chan error, 1)
+	go func() {
+		standby <- superviseRoot(ctx, p.root, true, func() error {
+			active, e := p.run(ctx)
+			if e != nil {
+				return e
+			}
+			return dbimage.RequireActive(active)
+		})
+	}()
+	select {
+	case e := <-standby:
+		t.Fatal("standby bypassed coordinator", e)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if e = os.WriteFile(filepath.Join(dir, "exit"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = <-child; e != nil {
+		t.Fatal(e)
+	}
+	go func() {
+		if e := <-standby; e != nil {
+			cancel()
+		}
+		child <- e
+	}()
+	h := snapshot.Handoff{Name: "exit", Ledger: first}
+	err := h.Cutover(ctx, pub, 20*time.Millisecond, nil)
+	if e = <-child; e != nil || err != nil {
+		t.Fatal(e, err)
+	}
+}
+
+func BenchmarkPromotionOnline(b *testing.B) {
+	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
+	if shard == "" {
+		b.Skip("requires vibedb-shard")
+	}
+	ctx := b.Context()
+	var cutover time.Duration
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		dir, e := os.MkdirTemp("/tmp", "vpb-")
+		if e != nil {
+			b.Fatal(e)
+		}
+		b.Cleanup(func() { os.RemoveAll(dir) })
+		path, schema := benchmarkSource(b, dir)
+		db, e := vibedb.Open(path)
+		if e != nil {
+			b.Fatal(e)
+		}
+		ctl, e := vibedb.Open(filepath.Join(dir, "control"))
+		if e != nil {
+			b.Fatal(e)
+		}
+		if e = snapshot.InitLedger(ctx, ctl); e != nil {
+			b.Fatal(e)
+		}
+		pub, e := (snapshot.Source{DB: db, Name: "test"}).OpenCursor(ctx, filepath.Join(dir, "pub"))
+		if e != nil {
+			b.Fatal(e)
+		}
+		server := httptest.NewTLSServer(pub.Handler("key"))
+		h := snapshot.Handoff{Name: "bench", Ledger: ctl}
+		p := onlinePromotion{root: filepath.Join(dir, "work"), source: snapshot.Source{URL: server.URL, Token: "key", Client: server.Client()}, schemas: []string{schema}, shard: shard, handoff: h}
+		var start time.Time
+		p.hook = func(phase string) error {
+			if phase == "ready" {
+				start = time.Now()
+				return h.Release(ctx, pub)
+			}
+			return nil
+		}
+		b.StartTimer()
+		e = superviseRoot(ctx, p.root, false, func() error { _, err := p.run(ctx); return err })
+		cutover += time.Since(start)
+		b.StopTimer()
+		server.Close()
+		pub.Close()
+		db.Close()
+		ctl.Close()
+		if e != nil || start.IsZero() {
+			b.Fatal(e)
+		}
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(cutover.Microseconds())/float64(b.N), "cutover-us")
+}

@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Design](README.md) / Local images
 
 Use a session to capture a running database. Close the local database
-for offline capture or RF3 promotion. Mirrors and restores read published
+only for offline capture or promotion with `--db`. Mirrors and restores read published
 snapshots. Use the same VibeDB revision for
 all commands. The examples assume the two [cluster binaries](../operations/local-cluster.md)
 are on your PATH. Keep the staging and backup directories private.
@@ -16,7 +16,8 @@ are on your PATH. Keep the staging and backup directories private.
 | Save an offline backup | Run `snapshot --db` | Reopens locally after the command |
 | Mirror a backup across hosts | Run `snapshot --from` | Reads published versions over HTTPS |
 | Restore a backup or create independent clones | Run `snapshot --restore` for each new directory | The backup stays immutable |
-| Transfer ownership to a new managed cluster | Run `cluster promote` | Permanently fenced at cutover |
+| Prepare RF3 while serving writes | Run `cluster promote --from` | Drains and fences at cutover |
+| Promote a closed database | Run `cluster promote --db` | Permanently fenced at cutover |
 
 ## Capture a live session
 
@@ -126,9 +127,11 @@ Keep callbacks short. No background worker runs after the call returns.
 Each ordinary synchronous single-table journal append produces one
 hash-linked frame. Only synced frames are served. Replication is
 asynchronous, so a successful application write can still be ahead of
-the mirror. No consumer pins the database WAL. Recycling, schema or job
-changes, dependent transaction records and changes across multiple
-journals can require a new snapshot. Those cuts can combine commits.
+the mirror. No consumer pins the database WAL. For a multi-table transaction, one frame carries the participating
+journal appends and the decision log together. Several commits between
+observations can share a frame. Adaptive journal growth includes the
+updated headers. Recycling, schema changes, job changes and groups above
+the recovery journal size bound can still require a new snapshot.
 Reopening a publisher also takes a new cut. The cursor holds per-table
 positions and reusable record buffers. Disk usage grows with retained
 history. The snapshot CLI and ordinary `Source.Run` mirror base versions
@@ -161,7 +164,66 @@ dies between the disk fence and ledger release, use
 winner dies after its claim, retry `Promote` with that same disk and
 destination. A cancelled wait can leave a private staged copy and a
 readiness record. Keep it until the transfer is resolved. This hands off
-one writable database. The separate RF3 bootstrap below remains offline.
+one writable database.
+
+## Bootstrap RF3 from a live publisher
+
+Use this path to prepare a new three-process cluster on a separate host
+while the standalone database serves writes. Each candidate uses its own
+disk. The same schema restrictions as offline promotion apply. The
+publisher, candidates and control ledger must use compatible builds.
+Use a fresh handoff name and an independent linearizable ledger. Provision
+it with `snapshot.InitLedger` as described above.
+
+On the source, serve `pub.Handler(token)` over HTTPS as in the cursor
+example. Use a dedicated local session. Run this call instead of
+`pub.Follow` when you intend to transfer ownership.
+
+```go
+handoff := snapshot.Handoff{Name: "orders-move-1", Ledger: control}
+return handoff.Cutover(ctx, pub, 100*time.Millisecond, drain)
+```
+
+Supply `drain func(context.Context) error` to stop accepting new requests,
+finish transactions and close all source sessions except the publisher.
+Use nil if the publisher is the only session. The source catalog is
+permanently fenced on success. A stale position cannot authorize release.
+
+On each candidate, provide `VIBEDB_SNAPSHOT_TOKEN` and paths to the
+client certificate and private key in `VIBEDB_LEDGER_CERT` and
+`VIBEDB_LEDGER_KEY`. The control endpoint must serve native SQL over
+TLS 1.3, verify client certificates and authorize the handoff worker.
+The worker uses system trust roots. Use a short, dedicated workspace path
+so the cluster's Unix socket fits.
+
+```sh
+vibedb cluster promote --root /data/move \
+  --from https://backup.example --handoff orders-move-1 \
+  --ledger control.example:8444 --pg-listen 127.0.0.1:7432 \
+  --table-schema orders.sql
+```
+
+Repeat the same command with `--standby` on that host. It waits for the
+workspace lock. If the coordinator exits, the standby resumes the retained
+cut and verifies the members before activation. A candidate on a second
+host can run the command with its own empty workspace. Start it before
+release so it has a local copy. Only one candidate can claim ownership.
+After a claim, use the winner's disk for recovery. Never clone a prepared
+workspace or reuse its identity.
+
+The command prints `active` and the selected cluster root. Start the
+cluster with `vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:7432`.
+Wait for quorum before redirecting clients. Activation does not start
+listeners or migrate existing connections.
+
+The publisher holds each advertised position steady while candidates
+prepare. If writes arrive during preparation, it advances the cursor
+and candidates replace their private seeds from the updated mirror.
+This can require another full round of RF3 preparation. With sustained
+writes, the drain callback runs after one catch-up attempt so the final
+round can finish. Budget for that round, election and client reconnection
+in the maintenance window. A source crash between fencing and ledger
+release still requires `Handoff.Resume` on the source disk.
 
 ## Save, sync and restore offline
 
@@ -331,6 +393,6 @@ the job is already active. A cancelled job stays cancelled.
 vibedb cluster promote --root /data/rf3 --standby
 ```
 
-The job prepares three local processes offline. It cannot enroll an existing
+The `--db` job prepares three local processes offline. It cannot enroll an existing
 remote cluster or recover from loss of the host disk. Keep the original
 files and backup until the new cluster is verified.

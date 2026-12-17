@@ -126,6 +126,10 @@ func (c *Cursor) Next(ctx context.Context) (bool, error) {
 	return c.next(ctx, false)
 }
 func (c *Cursor) next(ctx context.Context, follow bool) (bool, error) {
+	return c.advance(ctx, follow, false)
+}
+
+func (c *Cursor) advance(ctx context.Context, follow, cut bool) (bool, error) {
 	c.step.Lock()
 	defer c.step.Unlock()
 	if c.unlock == nil {
@@ -138,7 +142,15 @@ func (c *Cursor) next(ctx context.Context, follow bool) (bool, error) {
 		return false, err
 	}
 	if c.local != nil {
-		name, off, b, e := c.tail.Read(ctx)
+		var name string
+		var off uint64
+		var b []byte
+		var e error
+		if cut {
+			name, off, b, e = c.tail.ReadCut(ctx)
+		} else {
+			name, off, b, e = c.tail.Read(ctx)
+		}
 		if errors.Is(e, storeio.ErrJournalGap) {
 			if e = c.rebase(ctx); e != nil {
 				return false, e
@@ -210,7 +222,7 @@ func (c *Cursor) receive(ctx context.Context, follow bool) (bool, error) {
 			default:
 				resp.Body.Close()
 				if resp.StatusCode == http.StatusServiceUnavailable {
-					return false, errUnavailable
+					return false, ErrPublisherUnavailable
 				}
 				return false, fmt.Errorf("journal publisher returned %d", resp.StatusCode)
 			}
@@ -343,7 +355,7 @@ func (c *Cursor) publish(stop bool) {
 	}
 }
 
-var errUnavailable = errors.New("journal publisher unavailable")
+var ErrPublisherUnavailable = errors.New("journal publisher unavailable")
 
 // Follow drains commits in order until cancellation or failure. Local
 // publishers wait idle between empty polls. HTTPS mirrors keep one response
@@ -382,7 +394,7 @@ func (c *Cursor) Follow(ctx context.Context, idle time.Duration, published func(
 				return ctx.Err()
 			}
 			var transport net.Error
-			if c.local != nil || (!errors.As(e, &transport) && !errors.Is(e, io.ErrUnexpectedEOF) && !errors.Is(e, errUnavailable)) {
+			if c.local != nil || (!errors.As(e, &transport) && !errors.Is(e, io.ErrUnexpectedEOF) && !errors.Is(e, ErrPublisherUnavailable)) {
 				return e
 			}
 			if c.onError != nil {

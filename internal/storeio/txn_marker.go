@@ -722,6 +722,10 @@ type txnMarkerRecord struct {
 func decodeTxnMarkerRecord(
 	src []byte, expectedSequence uint64,
 ) (txnMarkerRecord, int, error) {
+	return decodeTxnMarkerInto(src, expectedSequence, nil)
+}
+
+func decodeTxnMarkerInto(src []byte, expectedSequence uint64, scratch []TxnTableRef) (txnMarkerRecord, int, error) {
 	if expectedSequence == 0 {
 		return txnMarkerRecord{}, 0, txnMarkerSemanticError(
 			"record sequence space exhausted",
@@ -746,7 +750,7 @@ func decodeTxnMarkerRecord(
 	}
 	switch kind {
 	case TxnMarkerRecordKindDecision:
-		rec, padded, err := decodeTxnDecisionRecord(src, sequence)
+		rec, padded, err := decodeTxnDecisionRecord(src, sequence, scratch)
 		if err == nil {
 			return rec, padded, nil
 		}
@@ -827,7 +831,7 @@ func txnMarkerRecordHasAuthenticatedDecisionLayout(src []byte) bool {
 }
 
 func decodeTxnDecisionRecord(
-	src []byte, sequence uint64,
+	src []byte, sequence uint64, scratch []TxnTableRef,
 ) (txnMarkerRecord, int, error) {
 	txnID := binary.LittleEndian.Uint64(src[16:24])
 	targetCount := binary.LittleEndian.Uint32(src[24:28])
@@ -863,7 +867,10 @@ func decodeTxnDecisionRecord(
 	if !ok || len(src) < padded {
 		return txnMarkerRecord{}, 0, txnMarkerTailError("padded length")
 	}
-	targets := make([]TxnTableRef, targetCount)
+	if uint32(cap(scratch)) < targetCount {
+		scratch = make([]TxnTableRef, targetCount)
+	}
+	targets := scratch[:targetCount]
 	cursor := TxnMarkerRecordPrefixSize
 	for i := range targets {
 		copy(targets[i].StoreID[:], src[cursor:cursor+16])
