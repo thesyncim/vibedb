@@ -183,8 +183,101 @@ func TestJournalMultipleTables(t *testing.T) {
 	base := p.Position()
 	execSQL(t, db, "INSERT INTO other (id) VALUES (2)")
 	execSQL(t, db, "INSERT INTO items (id,kind) VALUES (2,'a')")
-	if pos := step(t, p); pos.Base == base.Base || pos.End != 0 || step(t, m) != pos {
-		t.Fatal("expected coherent replacement")
+	if pos := step(t, p); pos.Base != base.Base || pos.End == 0 || step(t, m) != pos {
+		t.Fatal("expected atomic delta")
 	}
 	checkRows(t, m.root, "", 2)
+}
+
+func twoTableDB(t testing.TB) vibedb.DB {
+	db := openSource(t, "local")
+	seed(t, db)
+	execSQL(t, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+	execSQL(t, db, "INSERT INTO other (id) VALUES (1)")
+	return db
+}
+func txPair(t testing.TB, db vibedb.DB, i int) {
+	if e := db.Begin(t.Context(), vibedb.TxOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	execSQL(t, db, fmt.Sprintf("INSERT INTO items (id,kind) VALUES (%d,'a')", i))
+	execSQL(t, db, fmt.Sprintf("INSERT INTO other (id) VALUES (%d)", i))
+	if e := db.Commit(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+}
+func TestJournalTransaction(t *testing.T) {
+	db := twoTableDB(t)
+	p, m, _ := streamPair(t, db)
+	base := p.Position()
+	for i := 2; i <= 12; i++ {
+		txPair(t, db, i)
+		pos := step(t, p)
+		if pos.Base != base.Base || pos.End == 0 || step(t, m) != pos {
+			t.Fatalf("unexpected rebase %d %v", i, pos)
+		}
+		dst := filepath.Join(t.TempDir(), "copy")
+		if e := Restore(m.root, pos.String(), dst); e != nil {
+			t.Fatal(e)
+		}
+		s, e := vibedb.Open(filepath.Join(dst, "data.vdb"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, name := range []string{"items", "other"} {
+			rows, e := s.Query(t.Context(), "SELECT id FROM "+name)
+			if e != nil {
+				t.Fatal(e)
+			}
+			n := 0
+			for rows.Next() {
+				n++
+			}
+			if e = rows.Close(); e != nil || n != i {
+				t.Fatal(name, n, i, e)
+			}
+		}
+		s.Close()
+	}
+}
+func BenchmarkJournalTransaction(b *testing.B) {
+	b.Run("local", func(b *testing.B) { benchmarkJournalPair(b, 12, false) })
+	b.Run("growth", func(b *testing.B) { benchmarkJournalPair(b, 2, true) })
+	b.Run("steady", func(b *testing.B) { benchmarkJournalPair(b, 12, true) })
+}
+
+func benchmarkJournalPair(b *testing.B, warm int, stream bool) {
+	db := twoTableDB(b)
+	p, m, _ := streamPair(b, db)
+	for i := 2; i <= warm; i++ {
+		txPair(b, db, i)
+		step(b, p)
+		if stream {
+			if ok, e := m.next(b.Context(), true); !ok || e != nil {
+				b.Fatal(e)
+			}
+		}
+	}
+	start := p.Position()
+	i := warm
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		i++
+		txPair(b, db, i)
+		b.StartTimer()
+		if ok, e := p.Next(b.Context()); !ok || e != nil {
+			b.Fatal(e)
+		}
+		if stream {
+			if ok, e := m.next(b.Context(), true); !ok || e != nil || m.Position() != p.Position() {
+				b.Fatal(e)
+			}
+		}
+	}
+	if end := p.Position(); end.Base == start.Base {
+		b.ReportMetric(float64(end.End-start.End)/float64(b.N), "WAL-B/op")
+	} else {
+		b.ReportMetric(1, "rebased")
+	}
 }

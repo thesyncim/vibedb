@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"errors"
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -34,6 +33,10 @@ func TestSnapshotNetworkNode(t *testing.T) {
 	case "publisher":
 		s := openSource(t, "local")
 		seed(t, s)
+		if stream {
+			execSQL(t, s, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+			execSQL(t, s, "INSERT INTO other (id) VALUES (1)")
+		}
 		server := http.Server{Addr: ":8443", Handler: Handler(root, "test"), ReadHeaderTimeout: 5 * time.Second}
 		defer server.Close()
 		src := Source{DB: s, Name: "test"}
@@ -52,7 +55,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 		}
 		failed := make(chan error, 1)
 		go func() { failed <- server.ListenAndServeTLS("/test.crt", "/test.key") }()
-		for _, q := range []string{"INSERT INTO items (id,kind) VALUES (2,'a')", "INSERT INTO items (id,kind) VALUES (3,'a')"} {
+		for i, q := range []string{"INSERT INTO items (id,kind) VALUES (2,'a')", "INSERT INTO items (id,kind) VALUES (3,'a')"} {
 			for {
 				if err := os.Remove("/tmp/advance"); err == nil {
 					break
@@ -63,11 +66,14 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				case <-time.After(50 * time.Millisecond):
 				}
 			}
-			execSQL(t, s, q)
 			if stream {
+				txPair(t, s, i+2)
 				record(step(t, pub))
-			} else if _, err := src.Save(ctx, root); err != nil {
-				t.Fatal(err)
+			} else {
+				execSQL(t, s, q)
+				if _, err := src.Save(ctx, root); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		if stream {
@@ -83,13 +89,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 			}
 			defer ctl.Close()
 			h := Handoff{"transfer", ctl}
-			for {
-				e = h.Release(ctx, pub)
-				if !errors.Is(e, ErrNotReady) {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
+			e = h.Cutover(ctx, pub, 50*time.Millisecond, nil)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -179,7 +179,7 @@ func TestSnapshotNetworkNode(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer db.Close()
-			rows, e := db.Query(ctx, "SELECT id FROM items")
+			rows, e := db.Query(ctx, "SELECT id FROM other")
 			if e != nil {
 				t.Fatal(e)
 			}

@@ -289,7 +289,7 @@ jobs:
           done
           command -v psql
           VIBEDB_PHYSICAL_TEST_SHARD_BINARY="${shard_binary}" \
-            go test -count=1 -timeout=5m -run '^(TestPromotion|TestSnapshot.*|TestJournal.*)$' ./cmd/vibedb ./snapshot
+            go test -count=1 -timeout=5m -run '^(TestPromotion.*|TestSnapshot.*|TestJournal.*)$' ./cmd/vibedb ./snapshot
       - name: Live snapshot recovery and independent mirror takeover
         shell: bash
         run: |

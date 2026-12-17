@@ -70,3 +70,49 @@ func (l *TxnLog) ReadImageCommit(t *Table, pos storeio.RecoveryPosition, reader 
 	}
 	return t.journal.ReadCommit(pos, reader)
 }
+
+// ImageMarkerPosition requires the enclosing WithImageCut.
+func (l *TxnLog) ImageMarkerPosition() storeio.MarkerPosition { return l.marker.ImagePosition() }
+
+// WithJournalCut observes all writers in snapshot order. Journal bytes
+// require no parent materialization. The visitor must not call SQL.
+func (l *TxnLog) WithJournalCut(ctx context.Context, order []*Table, visit func(*storeio.TxnMarker) error) error {
+	l.commitMu.Lock()
+	defer l.commitMu.Unlock()
+	if l.poison != nil {
+		return errors.Join(ErrTxnLogPoisoned, l.poison)
+	}
+	if l.root == nil || l.checkpointGroup != nil || l.checkpointGroupRetired {
+		return ErrTxnTable
+	}
+	if visit == nil {
+		return ErrTxnTable
+	}
+	for _, t := range order {
+		if t == nil {
+			return ErrTxnTable
+		}
+	}
+	sortTableSnapshotOrder(order)
+	hold := snapshotCutHold{order: order}
+	defer func() { hold.release() }()
+	for i, t := range order {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if i > 0 && order[i-1] == t {
+			return ErrTxnTable
+		}
+		t.writer.Lock()
+		hold.writers++
+		if t.closed {
+			return ErrClosed
+		}
+	}
+	return visit(l.marker)
+}
+
+// AppendImage requires the enclosing WithJournalCut.
+func (t *Table) AppendImage(dst *storeio.ImageDelta, name string, p storeio.RecoveryPosition) error {
+	return t.journal.AppendImage(dst, name, p)
+}

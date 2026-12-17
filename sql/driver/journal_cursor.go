@@ -20,17 +20,22 @@ type JournalCursor struct {
 	epoch    *catalogLayoutEpoch
 	revision uint64
 
-	members []journalMember
-	pending int
-	next    storeio.RecoveryPosition
-	reader  storeio.RecoveryReader
+	members            []journalMember
+	pending            int
+	next               storeio.RecoveryPosition
+	reader             storeio.RecoveryReader
+	order              []*durable.Table
+	marker, nextMarker storeio.MarkerPosition
+	delta              storeio.ImageDelta
 }
 
 type journalMember struct {
-	table      *durable.Table
-	file       string
-	pos        storeio.RecoveryPosition
-	generation uint64
+	table                *durable.Table
+	file                 string
+	pos                  storeio.RecoveryPosition
+	after                storeio.RecoveryPosition
+	generation           uint64
+	tableGenerationAtCut uint64
 }
 
 func (c *JournalCursor) Stage(ctx context.Context, s *Session, dst string) error {
@@ -45,21 +50,31 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore) error {
 	if e != nil {
 		return e
 	}
-	*c = JournalCursor{db: d, epoch: d.layoutEpoch.Load(), revision: rev, pending: -1}
+	*c = JournalCursor{db: d, epoch: d.layoutEpoch.Load(), revision: rev, pending: -1, marker: d.txnLog.ImageMarkerPosition()}
 	for name, t := range d.tables {
 		if t.collection == nil {
 			continue
 		}
+		c.order = append(c.order, t.collection)
 		file := filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))
-		c.members = append(c.members, journalMember{t.collection, file, t.collection.ImagePosition(), t.collection.Generation()})
+		c.members = append(c.members, journalMember{table: t.collection, file: file, pos: t.collection.ImagePosition(), generation: t.collection.Generation()})
 	}
 	return nil
 }
 
 // Read returns one borrowed physical record. A gap requires staging a new
-// base. Multiple changed journals have no common sequence, so never guess
-// their serialization order. A fresh cut includes all decisions together.
-func (c *JournalCursor) Read(ctx context.Context) (file string, offset uint64, data []byte, err error) {
+// base. Multiple journals share one atomic frame with the decision tail.
+func (c *JournalCursor) Read(ctx context.Context) (string, uint64, []byte, error) {
+	return c.read(ctx, false)
+}
+
+// ReadCut coalesces the current backlog when preparing a cutover. The
+// caller need not chase a writer faster than the mirror's sync rate.
+func (c *JournalCursor) ReadCut(ctx context.Context) (string, uint64, []byte, error) {
+	return c.read(ctx, true)
+}
+
+func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset uint64, data []byte, err error) {
 	d := c.db
 	if d == nil {
 		return "", 0, nil, ErrDatabaseClosed
@@ -81,8 +96,8 @@ func (c *JournalCursor) Read(ctx context.Context) (file string, offset uint64, d
 	for i := range c.members {
 		m := &c.members[i]
 		if m.table.Generation() != m.generation {
-			if changed >= 0 {
-				return "", 0, nil, storeio.ErrJournalGap
+			if cut || changed >= 0 {
+				return c.readGroup(ctx)
 			}
 			changed = i
 		}
@@ -95,13 +110,16 @@ func (c *JournalCursor) Read(ctx context.Context) (file string, offset uint64, d
 		return "", 0, nil, storeio.ErrJournalGap
 	}
 	next, raw, e := d.txnLog.ReadImageCommit(m.table, m.pos, &c.reader)
+	if e == storeio.ErrJournalGap {
+		return c.readGroup(ctx)
+	}
 	if e != nil {
 		return "", 0, nil, e
 	}
 	// Check the other tables after the selected commit was observed.
 	for i := range c.members {
 		if i != changed && c.members[i].table.Generation() != c.members[i].generation {
-			return "", 0, nil, storeio.ErrJournalGap
+			return c.readGroup(ctx)
 		}
 	}
 	c.pending, c.next = changed, next
@@ -134,6 +152,16 @@ func (c *JournalCursor) checkLocked() error {
 
 // Advance is called only after the copied record has been synced.
 func (c *JournalCursor) Advance() {
+	if c.pending == len(c.members) {
+		for i := range c.members {
+			m := &c.members[i]
+			m.pos = m.after
+			m.generation = m.tableGenerationAtCut
+		}
+		c.marker = c.nextMarker
+		c.pending = -1
+		return
+	}
 	m := &c.members[c.pending]
 	m.pos, m.generation = c.next, c.next.Generation
 	c.pending = -1
@@ -211,4 +239,34 @@ func HandoffTicket(path string) (string, error) {
 		return "", errors.New("source has no handoff fence")
 	}
 	return ticket, syncDirectory(filepath.Dir(path))
+}
+
+func (c *JournalCursor) readGroup(ctx context.Context) (string, uint64, []byte, error) {
+	if c.delta == nil {
+		c.delta = make(storeio.ImageDelta, 0, 8192)
+	}
+	c.delta = c.delta[:0]
+	err := c.db.txnLog.WithJournalCut(ctx, c.order, func(marker *storeio.TxnMarker) error {
+		for i := range c.members {
+			m := &c.members[i]
+			m.after = m.table.ImagePosition()
+			m.tableGenerationAtCut = m.table.Generation()
+			if m.after == m.pos && m.tableGenerationAtCut == m.generation {
+				continue
+			}
+			if m.pos.Generation != m.generation || m.after.Generation != m.tableGenerationAtCut {
+				return storeio.ErrJournalGap
+			}
+			if e := m.table.AppendImage(&c.delta, m.file, m.pos); e != nil {
+				return e
+			}
+		}
+		c.nextMarker = marker.ImagePosition()
+		return marker.AppendImage(&c.delta, c.marker)
+	})
+	if err != nil {
+		return "", 0, nil, err
+	}
+	c.pending = len(c.members)
+	return "", 0, c.delta, nil
 }

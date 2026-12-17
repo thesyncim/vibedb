@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/internal/dbimage"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -167,6 +168,43 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 		return errors.Join(err, errWAL)
 	}
 	owner := string(b)
+	delay := time.Millisecond
+	for {
+		err = h.TryClaim(ctx, p, owner)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, ErrSuperseded) {
+			return errors.Join(err, os.RemoveAll(stage))
+		}
+		if err != ErrNotReady {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 100*time.Millisecond)
+	}
+	if err = os.Rename(stage, dst); err != nil {
+		return err
+	}
+	return errors.Join(dbimage.SyncDir(filepath.Dir(dst)), dbimage.SyncDir(work))
+}
+
+// TryClaim registers a fully verified, non-serving candidate. Its owner
+// must be a random, durable 32-byte hex ID unique to that candidate.
+// Retry ErrNotReady with the same ID. Only a successful claim permits
+// serving writes. A partition or an ambiguous write never grants ownership.
+func (h Handoff) TryClaim(ctx context.Context, p Position, owner string) error {
+	if !validSnapshotID(owner) {
+		return errors.New("invalid candidate ID")
+	}
+	ticket, err := h.ticket(p)
+	if err != nil {
+		return err
+	}
 	state, err := h.state(ctx, ticket)
 	if err != nil {
 		return err
@@ -179,22 +217,7 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 		}
 	}
 	if state == "ready" {
-		delay := time.Millisecond
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		for state == "ready" {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-			}
-			delay = min(delay*2, 100*time.Millisecond)
-			timer.Reset(delay)
-			state, err = h.state(ctx, ticket)
-			if err != nil {
-				return err
-			}
-		}
+		return ErrNotReady
 	}
 	if state == "released" {
 		_, claimErr := h.Ledger.Exec(ctx, "UPDATE vibedb_handoffs SET holder = ? WHERE ticket = ? AND holder = 'released'", owner, ticket)
@@ -207,10 +230,76 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 		if !validSnapshotID(state) {
 			return ErrNotReady
 		}
-		return errors.Join(ErrSuperseded, os.RemoveAll(stage))
+		return ErrSuperseded
 	}
-	if err = os.Rename(stage, dst); err != nil {
-		return err
+	return nil
+}
+
+// Cutover runs on the publisher instead of Follow. It keeps capturing writes
+// until an independent candidate reports readiness. drain is called once to
+// stop admission and close other source sessions. Any writes that raced the
+// drain must reach a verified candidate before the source can retire.
+func (h Handoff) Cutover(ctx context.Context, pub *Cursor, idle time.Duration, drain func(context.Context) error) error {
+	if pub.local == nil || idle <= 0 {
+		return errors.New("expected local publisher and positive poll interval")
 	}
-	return errors.Join(dbimage.SyncDir(filepath.Dir(dst)), dbimage.SyncDir(work))
+	// Keep each advertised cut stable until a candidate proves it has
+	// finished seeding. If writes raced the seed, catch up while the
+	// source is still serving, before asking the application to drain.
+	retried := false
+	tick := time.NewTicker(idle)
+	defer tick.Stop()
+	if _, e := pub.advance(ctx, false, true); e != nil {
+		return e
+	}
+	for {
+		ticket, err := h.ticket(pub.Position())
+		if err != nil {
+			return err
+		}
+		for {
+			state, e := h.state(ctx, ticket)
+			if e != nil {
+				return e
+			}
+			if state == "ready" {
+				break
+			}
+			if state != "" {
+				return ErrSuperseded
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-tick.C:
+			}
+		}
+		changed, e := pub.advance(ctx, false, true)
+		if e != nil {
+			return e
+		}
+		// Under continuous load, give the candidate one catch-up pass
+		// before requesting a drain. Otherwise an uninterrupted stream
+		// could prevent a planned transfer from ever making progress.
+		if changed && (!retried || drain == nil) {
+			retried = true
+			continue
+		}
+		if drain != nil {
+			if err = drain(ctx); err != nil {
+				return err
+			}
+			drain = nil
+		}
+		if changed {
+			continue
+		}
+		e = h.Release(ctx, pub)
+		if !errors.Is(e, storeio.ErrJournalGap) {
+			return e
+		}
+		if _, e = pub.advance(ctx, false, true); e != nil {
+			return e
+		}
+	}
 }

@@ -198,9 +198,11 @@ return cursor.Follow(ctx, time.Second, nil)
 
 A [planned handoff](docs/design/local-promotion.md#transfer-a-live-database-between-hosts)
 moves write ownership to one prepared mirror after fencing the source.
-You can also [promote a local database](docs/design/local-promotion.md#promote-a-database).
-Promotion runs offline and targets a fresh three-process cluster on one
-host. It permanently disables local writes to the original at cutover.
+To [bootstrap a new RF3 cluster from a live publisher](docs/design/local-promotion.md#bootstrap-rf3-from-a-live-publisher),
+use `cluster promote --from` and a standby supervisor. The source can
+serve writes during preparation. Cutover drains sessions and permanently
+fences the source. [Offline promotion](docs/design/local-promotion.md#promote-a-database)
+remains available with `--db`.
 
 For [native remote SQL](docs/api/sql.md#native-remote-sessions), pass an
 authenticated connection to `OpenRemote`. The server runs `ServeRemote`

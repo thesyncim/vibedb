@@ -131,6 +131,9 @@ func TestPromotion(t *testing.T) {
 }
 
 func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
+	checkPromotionRead(t, root, listen, shard, "b", "a")
+}
+func checkPromotionRead(t *testing.T, root, listen, shard, kind, want string) {
 	t.Helper()
 	var cluster devClusterManifest
 	b, err := os.ReadFile(filepath.Join(root, "cluster.vibejson"))
@@ -161,9 +164,9 @@ func checkPromotionQuorum(t *testing.T, root, listen, shard string) {
 	defer cancel()
 	var out []byte
 	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", "SELECT id FROM dev_local WHERE kind = 'b'")
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", "SELECT id FROM dev_local WHERE kind = '"+kind+"'")
 		out, err = cmd.CombinedOutput()
-		if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == "a" {
+		if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == want {
 			return
 		}
 		select {
