@@ -400,7 +400,11 @@ func (s *Session) BeginPinnedRead(ctx context.Context, p *Prepared) error {
 	if p != nil {
 		scope = p.statement
 	}
-	if err := s.conn.beginPinnedReadTx(ctx, scope); err != nil {
+	if s.nativeTx == nil {
+		s.nativeTx = new(tx)
+	}
+	if err := s.conn.beginPinnedReadTx(ctx, scope, s.nativeTx); err != nil {
+		s.nativeTx = nil
 		return err
 	}
 	s.state = SessionInTransaction

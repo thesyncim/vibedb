@@ -75,6 +75,18 @@ func TestDoPreparedSession(t *testing.T) {
 	}
 }
 
+func TestDoExceptionHandler(t *testing.T) {
+	s := NewMemorySession()
+	defer s.Close()
+	if _, err := s.Exec(t.Context(), `DO $$ BEGIN
+		RAISE EXCEPTION 'caught';
+	EXCEPTION WHEN OTHERS THEN
+		ASSERT SQLSTATE = 'P0001';
+	END $$`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDoUnsupportedStatements(t *testing.T) {
 	s := NewMemorySession()
 	defer s.Close()
@@ -83,7 +95,6 @@ func TestDoUnsupportedStatements(t *testing.T) {
 		"DO $$ BEGIN IF false THEN EXECUTE 'SELECT 1'; END IF; END $$",
 		"DO $$ BEGIN COMMIT; END $$",
 		"DO $$ BEGIN RAISE NOTICE 'hello'; END $$",
-		"DO $$ BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; END $$",
 	} {
 		_, err := s.Prepare(t.Context(), q)
 		var unsupported *sqlast.FeatureNotSupportedError
