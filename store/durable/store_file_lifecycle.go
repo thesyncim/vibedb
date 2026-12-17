@@ -454,6 +454,7 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 		reusableBlock := c.reusableBlock
 		c.reclaimer = nil
 		c.reusableBlock = nil
+		c.retireScratch, c.retireRefScratch, c.reuseJournal, c.freeDeltas = nil, nil, nil, nil
 		c.reusable = nil
 		c.freeExtentIndex = storeio.FreeExtentIndex{}
 		c.freeExtentMaxima = nil

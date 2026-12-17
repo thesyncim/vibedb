@@ -686,7 +686,7 @@ func (f *PrimaryGraphCatalogFolder) Finish() (PageRef, error) {
 		)
 	}
 	page, err := f.sink.AllocatePage(
-		PagePrimaryCatalog, GlobalTabletCatalogRootBytes,
+		PagePrimaryCatalog, primaryCatalogRootExtent(len(rootChildren)),
 		GlobalTabletCatalogRootLogicalID,
 	)
 	if err != nil {

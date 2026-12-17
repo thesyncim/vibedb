@@ -995,7 +995,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 
 		rootPage, err := tx.AllocateLow(
 			storeio.PagePrimaryCatalog,
-			storeio.GlobalTabletCatalogRootBytes,
+			state.root.PrimaryRoot.Length,
 			state.root.PrimaryRoot.LogicalID,
 		)
 		if err != nil {

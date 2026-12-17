@@ -1402,7 +1402,8 @@ type RecoveryJournal struct {
 	// adaptivePowerSafe selects the header-sync barrier strength used when an
 	// AdaptiveCapacity journal grows automatically on append. Defaults to true
 	// (power-safe barrier) so tier transitions preserve full durability.
-	adaptivePowerSafe bool
+	adaptivePowerSafe       bool
+	adaptiveWorkingCapacity uint64
 }
 
 const recoveryJournalWriteBufSize = 64 * 1024
@@ -2206,6 +2207,14 @@ func (rj *RecoveryJournal) Fits(keyLen, valueLen int) bool {
 	return ok && end <= rj.capacityLimit()
 }
 
+// UseAdaptiveWorkingCapacity restores the ordinary working window on the
+// first growth after a compact close. Read-only opens never preallocate.
+func (rj *RecoveryJournal) UseAdaptiveWorkingCapacity() {
+	if rj.header.AdaptiveCapacity {
+		rj.adaptiveWorkingCapacity = min(RecoveryJournalAdaptiveInitialCapacityBytes, rj.header.MaxCapacity)
+	}
+}
+
 // GrowCapacity raises the preallocated record-region capacity to at least
 // minimum. It never shrinks the journal and never changes the live record
 // cursor, sequence, base generation, or record grammar.
@@ -2257,6 +2266,7 @@ func (rj *RecoveryJournal) GrowCapacity(
 	if rj.header.RecycleCount == ^uint64(0) {
 		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
 	}
+	minimum = max(minimum, rj.adaptiveWorkingCapacity)
 	if err := rj.Flush(); err != nil {
 		return err
 	}
@@ -2266,6 +2276,9 @@ func (rj *RecoveryJournal) GrowCapacity(
 	}
 	next := rj.header
 	next.Capacity = minimum
+	if next.AdaptiveCapacity {
+		next.InitialCapacity = max(next.InitialCapacity, rj.adaptiveWorkingCapacity)
+	}
 	next.RecycleCount++
 	slot := rj.headerSlot ^ 1
 	if err := rj.writeHeader(slot, next); err != nil {
@@ -2653,6 +2666,16 @@ func (rj *RecoveryJournal) Recycle(
 	baseGeneration uint64,
 	powerSafe bool,
 ) error {
+	return rj.recycle(baseGeneration, powerSafe, false)
+}
+
+// RecycleForClose publishes a smaller empty adaptive window in the same
+// durable header as the checkpoint. Sealed journal geometry never changes.
+func (rj *RecoveryJournal) RecycleForClose(baseGeneration uint64, powerSafe bool) error {
+	return rj.recycle(baseGeneration, powerSafe, true)
+}
+
+func (rj *RecoveryJournal) recycle(baseGeneration uint64, powerSafe, closing bool) error {
 	if baseGeneration < rj.header.BaseGeneration {
 		return fmt.Errorf("%w: recycle base generation regressed", ErrGenerationOrder)
 	}
@@ -2662,7 +2685,7 @@ func (rj *RecoveryJournal) Recycle(
 			ErrGenerationOrder, baseGeneration, rj.LiveEndGeneration(),
 		)
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe)
+	return rj.recycleHeader(baseGeneration, powerSafe, closing)
 }
 
 // RecoveryConditionalResolver supplies the durable outcome of one
@@ -2740,7 +2763,7 @@ func (rj *RecoveryJournal) RecycleResolved(
 			return err
 		}
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe)
+	return rj.recycleHeader(baseGeneration, powerSafe, false)
 }
 
 // RecycleCertifiedPrefix advances the journal head under a stronger prefix
@@ -2806,17 +2829,23 @@ func (rj *RecoveryJournal) RecycleCertifiedPrefix(
 			return err
 		}
 	}
-	return rj.recycleHeader(baseGeneration, powerSafe)
+	return rj.recycleHeader(baseGeneration, powerSafe, false)
 }
 
 func (rj *RecoveryJournal) recycleHeader(
-	baseGeneration uint64, powerSafe bool,
+	baseGeneration uint64, powerSafe, closing bool,
 ) error {
 	var shrinkTarget uint64
 	if rj.header.AdaptiveCapacity &&
 		rj.header.InitialCapacity != 0 &&
 		rj.header.Capacity > rj.header.InitialCapacity {
 		shrinkTarget = rj.header.InitialCapacity
+	}
+	if closing && rj.header.AdaptiveCapacity && !rj.header.SealedCapacity {
+		target := max(uint64(rj.header.SectorSize), uint64(4096))
+		if rj.header.Capacity > target {
+			shrinkTarget = target
+		}
 	}
 	// An empty journal already anchored at the requested durable generation and
 	// compact target capacity is the exact target header: cursor zero also proves
@@ -2839,6 +2868,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	next.BaseSequence = rj.nextSequence - 1
 	if shrinkTarget != 0 {
 		next.Capacity = shrinkTarget
+		next.InitialCapacity = min(next.InitialCapacity, shrinkTarget)
 	}
 	next.RecycleCount++
 	slot := rj.headerSlot ^ 1

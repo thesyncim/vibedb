@@ -597,3 +597,38 @@ func BenchmarkRecoveryJournalAdaptiveSmallTableFootprintAndAppend(b *testing.B) 
 		}
 	})
 }
+
+func TestRecoveryJournalIdleWindow(t *testing.T) {
+	rj, path := createTestAdaptiveJournal(t, 64<<10, 2<<20)
+	appendPut(t, rj, 2, "first", "original")
+	if err := rj.RecycleForClose(1, true); !errors.Is(err, ErrGenerationOrder) {
+		t.Fatalf("uncovered window: %v", err)
+	}
+	if err := rj.RecycleForClose(2, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != recoveryJournalRegionStart+4096 {
+		t.Fatal(info, err)
+	}
+	rj = reopenTestJournal(t, path)
+	rj.UseAdaptiveWorkingCapacity()
+	if rj.Capacity() != 4096 || rj.Cursor() != 0 || rj.BaseGeneration() != 2 {
+		t.Fatal(rj.Header())
+	}
+	appendPut(t, rj, 3, "large", string(bytes.Repeat([]byte("x"), 8192)))
+	if rj.Capacity() != 64<<10 || rj.Header().InitialCapacity != 64<<10 {
+		t.Fatal(rj.Header())
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rj = reopenTestJournal(t, path)
+	defer rj.Close()
+	if n := len(replayAll(t, rj, 2)); n != 1 {
+		t.Fatalf("replayed %d records after regrowth", n)
+	}
+}

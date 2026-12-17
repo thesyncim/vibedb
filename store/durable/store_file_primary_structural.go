@@ -324,18 +324,7 @@ func (c *Table) fitStructuralLeaf(
 		return c.fitColumnarStructuralLeaf(generation, bucket, rows)
 	}
 	if len(rows) <= storeio.CommonPrimaryLeafWideSlots {
-		if err := storeio.PlaceCommonPrimaryLeafRecords(
-			storeio.CommonPrimaryLeafWide, c.storeID, rows,
-		); err != nil {
-			if errors.Is(err, storeio.ErrCommonPrimaryLeafNeedsWide) ||
-				errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-				return 0, errors.Join(
-					ErrPrimaryLeafSplitRequired,
-					storeio.ErrCommonPrimaryLeafFull,
-				)
-			}
-			return 0, err
-		}
+		placeCompactSlots(rows)
 	}
 	image, err := storeio.EncodeBestCompactPrimaryStripe(
 		c.primaryLeafScratch,
@@ -735,8 +724,12 @@ func (c *Table) stagePrimaryStructuralCatalog(
 		}
 	}
 
+	rootLength := state.root.PrimaryRoot.Length
+	if len(parentFloor) > 0 {
+		rootLength = storeio.GlobalTabletCatalogRootBytes
+	}
 	rootPage, err := tx.AllocateNear(
-		storeio.PagePrimaryCatalog, storeio.GlobalTabletCatalogRootBytes,
+		storeio.PagePrimaryCatalog, rootLength,
 		state.root.PrimaryRoot.LogicalID, state.root.PrimaryRoot.Offset,
 	)
 	if err != nil {

@@ -654,6 +654,7 @@ func (c *Table) openRecoveryJournalLocked(
 	c.journalID = journalID
 	c.journalPowerSafe = c.options.CheckpointStrength != CheckpointFilesystem
 	journal.SetAdaptiveGrowthPowerSafe(c.journalPowerSafe)
+	journal.UseAdaptiveWorkingCapacity()
 	journal.SetSyncCounters(c.syncCounters)
 	journal.SetSyncDeferral(c.syncDeferral)
 	c.journal = journal
@@ -1310,6 +1311,9 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	if baseGeneration < c.journal.BaseGeneration() {
 		// The durable generation never regressed; nothing to recycle past.
 		return nil
+	}
+	if c.closed && c.syncJournalLane() {
+		return c.finishRecoveryJournalRecycleLocked(baseGeneration, c.journal.RecycleForClose(baseGeneration, c.journalPowerSafe))
 	}
 	return c.finishRecoveryJournalRecycleLocked(
 		baseGeneration,

@@ -329,6 +329,7 @@ func EncodePrimaryExactCatalogLeafPage(
 	entries []PrimaryExactCatalogEntry,
 ) ([]byte, error) {
 	payloadBytes := primaryExactCatalogHeaderBytes
+	shared := false
 	for i := range entries {
 		if len(entries[i].Prefix) > PrimaryExactCatalogPrefixBytes ||
 			entries[i].Flags&^primaryExactCatalogFlags != 0 ||
@@ -340,6 +341,10 @@ func EncodePrimaryExactCatalogLeafPage(
 			return nil, fmt.Errorf("%w: exact catalog entry", ErrInvalidWrite)
 		}
 		payloadBytes += PrimaryExactCatalogEntryBytes(len(entries[i].Prefix))
+		if i > 0 && entries[i].Leaf == entries[i-1].Leaf && entries[i].Leaf.Kind == PagePrimaryExactPack {
+			shared = true
+			payloadBytes -= PageRefSize
+		}
 	}
 	if len(entries) == 0 ||
 		payloadBytes > len(dst)-PageHeaderSize-PageTrailerSize {
@@ -356,18 +361,31 @@ func EncodePrimaryExactCatalogLeafPage(
 	}
 	binary.LittleEndian.PutUint32(payload[0:4], primaryExactVersion)
 	payload[4] = 0 // level 0
+	if shared {
+		payload[5] = 1
+	}
 	binary.LittleEndian.PutUint32(payload[8:12], uint32(len(entries)))
 	at := primaryExactCatalogHeaderBytes
 	for i := range entries {
 		entry := &entries[i]
-		encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
-		at += PageRefSize
+		same := shared && i > 0 && entry.Leaf.Kind == PagePrimaryExactPack && entries[i-1].Leaf == entry.Leaf
+		if !shared {
+			encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
+			at += PageRefSize
+		}
 		binary.LittleEndian.PutUint32(payload[at:at+4], entry.FirstTile)
 		payload[at+4] = entry.Flags
 		payload[at+5] = uint8(len(entry.Prefix))
 		binary.LittleEndian.PutUint16(payload[at+6:at+8], entry.Member)
 		copy(payload[at+8:], entry.Prefix)
+		if same {
+			payload[at+4] |= catalogRepeatPack
+		}
 		at += 8 + len(entry.Prefix)
+		if shared && !same {
+			encodePageRef(payload[at:at+PageRefSize], entry.Leaf)
+			at += PageRefSize
+		}
 	}
 	page := dst
 	if _, err := sealInitializedPage(page); err != nil {
@@ -461,7 +479,7 @@ func openPrimaryExactCatalogPagePayload(
 		header.Kind != PagePrimaryExactCatalog ||
 		len(payload) < primaryExactCatalogHeaderBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != primaryExactVersion ||
-		payload[4] > 1 || !allZero(payload[5:8]) ||
+		payload[4] > 1 || payload[5] > 1 || payload[4] != 0 && payload[5] != 0 || !allZero(payload[6:8]) ||
 		!allZero(payload[12:primaryExactCatalogHeaderBytes]) {
 		return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog envelope")
 	}
@@ -499,26 +517,15 @@ func openPrimaryExactCatalogPagePayload(
 	var previousPrefix []byte
 	previousTile := uint32(0)
 	previousFull := false
+	var prev PageRef
 	for i := uint32(0); i < view.count; i++ {
-		if at+primaryExactCatalogEntryFixedBytes > len(payload) {
+		entry, next, ok := view.readCatalogEntry(at, prev)
+		if !ok || !validPrimaryExactCatalogLeaf(entry.Leaf, entry.Member, bounds) {
 			return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog entry")
 		}
-		record := payload[at:]
-		if !pageRefReservedZero(record[:PageRefSize]) {
-			return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog entry")
-		}
-		leaf := decodePageRef(record[:PageRefSize])
-		tile := binary.LittleEndian.Uint32(record[PageRefSize : PageRefSize+4])
-		flags := record[PageRefSize+4]
-		prefixLen := int(record[PageRefSize+5])
-		member := binary.LittleEndian.Uint16(record[PageRefSize+6 : PageRefSize+8])
-		if flags&^primaryExactCatalogFlags != 0 ||
-			prefixLen > PrimaryExactCatalogPrefixBytes ||
-			at+primaryExactCatalogEntryFixedBytes+prefixLen > len(payload) ||
-			!validPrimaryExactCatalogLeaf(leaf, member, bounds) {
-			return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog entry")
-		}
-		prefix := record[PageRefSize+8 : PageRefSize+8+prefixLen]
+		prev, at = entry.Leaf, next
+		prefix, tile := entry.Prefix, entry.FirstTile
+		prefixLen := len(prefix)
 		full := prefixLen < PrimaryExactCatalogPrefixBytes
 		if i != 0 {
 			switch bytes.Compare(previousPrefix, prefix) {
@@ -531,7 +538,6 @@ func openPrimaryExactCatalogPagePayload(
 			}
 		}
 		previousPrefix, previousTile, previousFull = prefix, tile, full
-		at += primaryExactCatalogEntryFixedBytes + prefixLen
 	}
 	if at != len(payload) {
 		return PrimaryExactCatalogView{}, primaryExactCorrupt("catalog length")
@@ -563,24 +569,16 @@ func (v PrimaryExactCatalogView) ForEachEntry(
 		return primaryExactCorrupt("catalog level")
 	}
 	at := primaryExactCatalogHeaderBytes
+	var prev PageRef
 	for i := uint32(0); i < v.count; i++ {
-		record := v.payload[at:]
-		prefixLen := int(record[PageRefSize+5])
-		entry := PrimaryExactCatalogEntry{
-			Leaf: decodePageRef(record[:PageRefSize]),
-			Member: binary.LittleEndian.Uint16(
-				record[PageRefSize+6 : PageRefSize+8],
-			),
-			FirstTile: binary.LittleEndian.Uint32(
-				record[PageRefSize : PageRefSize+4],
-			),
-			Flags:  record[PageRefSize+4],
-			Prefix: record[PageRefSize+8 : PageRefSize+8+prefixLen],
+		entry, next, ok := v.readCatalogEntry(at, prev)
+		if !ok {
+			return primaryExactCorrupt("catalog entry")
 		}
 		if err := fn(entry); err != nil {
 			return err
 		}
-		at += primaryExactCatalogEntryFixedBytes + prefixLen
+		prev, at = entry.Leaf, next
 	}
 	return nil
 }
@@ -669,61 +667,108 @@ func VisitPrimaryLeafSelectedPostingRows(
 		return scratch, primaryExactCorrupt("non-compact leaf")
 	}
 	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, storeID, bucket)
-	if !ok || stripe.Len() > CommonPrimaryLeafWideSlots {
+	if !ok {
 		return scratch, primaryExactCorrupt("compact indexed leaf")
 	}
-	requested := 0
-	for _, word := range selected {
-		requested += bits.OnesCount64(word)
+	return stripe.VisitSelectedPostingRows(selected, scratch, fn)
+}
+
+// VisitSelectedPostingRows visits a selection in lexical order. A singleton
+// needs one rank lookup and no mask inversion or per-row selection checks.
+func (stripe *CompactPrimaryStripeView) VisitSelectedPostingRows(selected [4]uint64, scratch []byte, fn func(uint8, []byte, []byte, bool) error) ([]byte, error) {
+	if stripe == nil || stripe.Len() > CommonPrimaryLeafWideSlots {
+		return scratch, primaryExactCorrupt("compact indexed leaf")
 	}
-	if requested == 0 {
-		return scratch, nil
-	}
-	// Above three-quarters density, a sequential leaf walk is cheaper than
-	// slot-to-rank inversion plus random row-directory probes. This branch also
-	// handles masks containing many dead bits efficiently; only occupied slots
-	// are delivered.
-	if requested*4 >= stripe.Len()*3 {
-		for rank := 0; rank < stripe.Len(); rank++ {
-			slot, slotOK := stripe.PostingSlot(rank)
-			if !slotOK {
-				return scratch, primaryExactCorrupt("compact selected slot")
-			}
-			if selected[slot>>6]&(uint64(1)<<uint(slot&63)) == 0 {
-				continue
-			}
-			var keyOK bool
-			scratch, keyOK = stripe.AppendKey(scratch[:0], rank)
-			keyEnd := len(scratch)
-			var valueOK, overflow bool
-			scratch, overflow, valueOK = stripe.AppendRawValue(scratch, rank)
-			if !keyOK || !valueOK {
-				return scratch, primaryExactCorrupt("compact selected row")
-			}
-			if err := fn(slot, scratch[:keyEnd], scratch[keyEnd:], overflow); err != nil {
-				return scratch, err
-			}
+	first, last := 0, stripe.Len()
+	slot := -1
+	for i, word := range selected {
+		if word == 0 {
+			continue
 		}
+		if slot >= 0 || word&(word-1) != 0 {
+			slot = -2
+			break
+		}
+		slot = i*64 + bits.TrailingZeros64(word)
+	}
+	if slot == -1 {
 		return scratch, nil
 	}
-	for rank := 0; rank < stripe.Len(); rank++ {
-		slot, slotOK := stripe.PostingSlot(rank)
-		if !slotOK {
+	if slot >= 0 {
+		rank, ok := stripe.RankAtSlot(uint8(slot))
+		if !ok {
+			return scratch, nil
+		}
+		first, last = rank, rank+1
+	}
+	for rank := first; rank < last; rank++ {
+		id, ok := stripe.PostingSlot(rank)
+		if !ok {
 			return scratch, primaryExactCorrupt("compact selected slot")
 		}
-		if selected[slot>>6]&(uint64(1)<<uint(slot&63)) != 0 {
-			var keyOK bool
-			scratch, keyOK = stripe.AppendKey(scratch[:0], rank)
-			keyEnd := len(scratch)
-			var valueOK, overflow bool
-			scratch, overflow, valueOK = stripe.AppendRawValue(scratch, rank)
-			if !keyOK || !valueOK {
-				return scratch, primaryExactCorrupt("compact selected row")
-			}
-			if err := fn(slot, scratch[:keyEnd], scratch[keyEnd:], overflow); err != nil {
-				return scratch, err
-			}
+		if selected[id>>6]&(uint64(1)<<(id&63)) == 0 {
+			continue
+		}
+		scratch, ok = stripe.AppendKey(scratch[:0], rank)
+		if !ok {
+			return scratch, primaryExactCorrupt("compact selected key")
+		}
+		end := len(scratch)
+		var overflow bool
+		scratch, overflow, ok = stripe.AppendRawValue(scratch, rank)
+		if !ok {
+			return scratch, primaryExactCorrupt("compact selected row")
+		}
+		if err := fn(id, scratch[:end], scratch[end:], overflow); err != nil {
+			return scratch, err
 		}
 	}
 	return scratch, nil
+}
+
+// Level-zero layout 1 puts the reference after the prefix and elides it
+// for successive members of the same pack. Layout 0 keeps the original
+// reference-first records. Each page starts with its own full identity.
+const catalogRepeatPack = byte(0x80)
+
+func (v PrimaryExactCatalogView) readCatalogEntry(at int, prev PageRef) (PrimaryExactCatalogEntry, int, bool) {
+	var entry PrimaryExactCatalogEntry
+	raw := v.payload
+	shared := raw[5] == 1
+	if !shared {
+		if len(raw)-at < PageRefSize || !pageRefReservedZero(raw[at:at+PageRefSize]) {
+			return entry, at, false
+		}
+		entry.Leaf = decodePageRef(raw[at : at+PageRefSize])
+		at += PageRefSize
+	}
+	if len(raw)-at < 8 {
+		return entry, at, false
+	}
+	entry.FirstTile = binary.LittleEndian.Uint32(raw[at:])
+	entry.Flags = raw[at+4]
+	n := int(raw[at+5])
+	entry.Member = binary.LittleEndian.Uint16(raw[at+6:])
+	at += 8
+	if n > PrimaryExactCatalogPrefixBytes || n > len(raw)-at {
+		return entry, at, false
+	}
+	entry.Prefix = raw[at : at+n : at+n]
+	at += n
+	if shared {
+		if entry.Flags&catalogRepeatPack != 0 {
+			if prev.Kind != PagePrimaryExactPack {
+				return entry, at, false
+			}
+			entry.Leaf = prev
+			entry.Flags &^= catalogRepeatPack
+		} else {
+			if len(raw)-at < PageRefSize || !pageRefReservedZero(raw[at:at+PageRefSize]) {
+				return entry, at, false
+			}
+			entry.Leaf = decodePageRef(raw[at : at+PageRefSize])
+			at += PageRefSize
+		}
+	}
+	return entry, at, entry.Flags&^primaryExactCatalogFlags == 0
 }

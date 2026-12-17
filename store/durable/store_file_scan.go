@@ -1020,7 +1020,7 @@ func (s *Snapshot) rangePrimaryMasks(
 			continue
 		}
 		var (
-			page    []byte
+			stripe  storeio.CompactPrimaryStripeView
 			header  storeio.PageHeader
 			payload []byte
 			lease   storeio.PageLease
@@ -1031,7 +1031,6 @@ func (s *Snapshot) rangePrimaryMasks(
 			if err != nil {
 				return scratch, err
 			}
-			page = lease.Page()
 			header = lease.Header()
 			payload = lease.Payload()
 		} else {
@@ -1047,12 +1046,12 @@ func (s *Snapshot) rangePrimaryMasks(
 				return scratch, err
 			}
 			for {
-				bucket, rootedPage, pageOK := cursor.CurrentUnifiedLeafPage()
+				bucket, rooted, pageOK := cursor.CurrentUnifiedLeaf()
 				if !pageOK {
 					return scratch, store.ErrMaskChunk
 				}
 				if bucket == group.bucket {
-					page = rootedPage
+					stripe = rooted
 					_, header, payload, _ = cursor.CurrentUnifiedLeafHeaderPayload()
 					break
 				}
@@ -1068,8 +1067,15 @@ func (s *Snapshot) rangePrimaryMasks(
 				lower, upper, lowerExclusive, scratch, fn,
 			)
 		} else {
-			scratch, err = storeio.VisitPrimaryLeafSelectedPostingRows(
-				page, state.root.StoreID, group.bucket, bounds,
+			if lease.Page() != nil {
+				var ok bool
+				stripe, ok = lease.CompactPrimaryStripe(state.root.StoreID, group.bucket)
+				if !ok {
+					lease.Release()
+					return scratch, storeio.ErrPrimaryExactIndexCorrupt
+				}
+			}
+			scratch, err = stripe.VisitSelectedPostingRows(
 				group.selected, scratch,
 				func(slot uint8, key, raw []byte, overflow bool) error {
 					if !rawKeyWithinBounds(key, lower, upper, lowerExclusive) {

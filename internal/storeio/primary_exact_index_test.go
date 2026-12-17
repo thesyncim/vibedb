@@ -363,3 +363,43 @@ func TestPrimaryExactRootAcceptsPersistentLeafReuseOrder(t *testing.T) {
 			err, ErrPrimaryExactIndexCorrupt)
 	}
 }
+
+func TestPrimaryExactCatalogRepeatedPack(t *testing.T) {
+	layout, err := MutableStoreLayout(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack := PageRef{Kind: PagePrimaryExactPack, Offset: layout.DataStart, Length: 4096, Generation: 1, LogicalID: 2}
+	cat := PageRef{Kind: PagePrimaryExactCatalog, Offset: layout.DataStart + 4096, Length: 4096, Generation: 1, LogicalID: 3}
+	bounds := PrimaryExactIndexBounds{StoreID: testStoreID, Generation: 1, FileEnd: layout.DataStart + 8192, NextLogicalID: 4, AllocationQuantum: 4096, MaxPageSize: 4096, IndexCount: 1}
+	var entries [128]PrimaryExactCatalogEntry
+	for i := range entries {
+		entries[i] = PrimaryExactCatalogEntry{Leaf: pack, Member: uint16(i), Prefix: []byte{byte(i)}}
+	}
+	page, err := EncodePrimaryExactCatalogLeafPage(make([]byte, 4096), testStoreID, 1, 3, entries[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := OpenPrimaryExactCatalogPage(page, cat, bounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	err = view.ForEachEntry(func(e PrimaryExactCatalogEntry) error {
+		if e.Leaf != pack || int(e.Member) != count || len(e.Prefix) != 1 || int(e.Prefix[0]) != count {
+			t.Fatal(e)
+		}
+		count++
+		return nil
+	})
+	if err != nil || count != len(entries) {
+		t.Fatal(count, err)
+	}
+	page[PageHeaderSize+primaryExactCatalogHeaderBytes+4] |= catalogRepeatPack
+	if _, err := SealPage(page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenPrimaryExactCatalogPage(page, cat, bounds); err == nil {
+		t.Fatal("accepted missing initial reference")
+	}
+}

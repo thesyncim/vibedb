@@ -1636,6 +1636,9 @@ func stagePrimaryExactCatalog(
 			Flags: flags, Prefix: prefix,
 		}
 		entryBytes += storeio.PrimaryExactCatalogEntryBytes(len(prefix))
+		if i > 0 && entries[i].Leaf.Kind == storeio.PagePrimaryExactPack && entries[i].Leaf == entries[i-1].Leaf {
+			entryBytes -= storeio.PageRefSize
+		}
 	}
 	stagePage := func(
 		fill func(dst []byte, logicalID uint64) ([]byte, error),

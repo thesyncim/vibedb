@@ -26,6 +26,7 @@ import (
 // tablet roots, locators, and anchor pages are ordinary cache frames.
 const (
 	GlobalTabletCatalogRootBytes              = 64 << 10
+	GlobalTabletCatalogSingleRootBytes        = 4096
 	GlobalTabletCatalogNodeBytes              = 8 << 10
 	GlobalTabletCatalogTabletBytes            = 8 << 10
 	GlobalTabletCatalogLocatorBytes           = 8 << 10
@@ -503,12 +504,24 @@ func GlobalTabletCatalogCatalogGeometry(
 	return bounds, true
 }
 
+// A single child has an empty fence, so its root fits one allocation
+// quantum. Grow to the full root on the first child insertion.
+func primaryCatalogRootExtent(children int) uint32 {
+	if children == 1 {
+		return GlobalTabletCatalogSingleRootBytes
+	}
+	return GlobalTabletCatalogRootBytes
+}
+
 func EncodeGlobalTabletCatalogNode(
 	dst []byte,
 	header GlobalTabletCatalogNodeHeader,
 	entries []GlobalTabletCatalogNodeEntry,
 ) ([]byte, error) {
 	pageBytes, err := globalTabletCatalogNodePageBytes(header.Level)
+	if header.Level == GlobalTabletCatalogRoot && len(entries) == 1 && len(dst) == GlobalTabletCatalogSingleRootBytes {
+		pageBytes = len(dst)
+	}
 	if err != nil || len(dst) < pageBytes || len(entries) == 0 ||
 		len(entries[0].Floor) != 0 ||
 		header.StoreID == ([16]byte{}) ||
@@ -677,6 +690,7 @@ func openGlobalTabletCatalogNodePayload(
 	headBytes := int(payload[24])
 	mapBytes := int(binary.LittleEndian.Uint32(payload[12:16]))
 	if !ok || !childLevelOK || header.Kind != PagePrimaryCatalog ||
+		level == GlobalTabletCatalogRoot && header.PageSize != GlobalTabletCatalogRootBytes && (header.PageSize != GlobalTabletCatalogSingleRootBytes || count != 1) ||
 		PageKind(payload[5]) != childKind ||
 		header.LogicalID != wantLogicalID || count == 0 ||
 		childLength != binary.LittleEndian.Uint32(payload[16:20]) ||

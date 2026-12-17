@@ -1482,20 +1482,19 @@ func (c *Table) stagePrimaryExactPagesLocked(
 	pageSize := uint32(c.options.PageSize)
 	maxPageSize := uint32(c.options.MaxPageSize)
 
+	for i := range exact {
+		extendExactTail(exact[i].leaves, maxPageSize)
+	}
+
 	// Retire superseded packs against the currently installed epoch (the
 	// fold's input). A pack survives while any staged leaf still names it;
 	// dirty leaves still carry a zero ref, so they do not keep a pack alive.
 	if state.root.ExactIndexRoot != (storeio.PageRef{}) {
 		old := c.primaryEpoch.exact
 		for indexID := range old {
-			live := make(map[storeio.PageRef]struct{})
+			live := make(map[storeio.PageRef]int)
 			if indexID < len(exact) {
-				for at := range exact[indexID].leaves {
-					ref := exact[indexID].leaves[at].ref
-					if ref != (storeio.PageRef{}) {
-						live[ref] = struct{}{}
-					}
-				}
+				retainExactPacks(exact[indexID].leaves, live)
 			}
 			seen := make(map[storeio.PageRef]struct{})
 			for at := range old[indexID].leaves {

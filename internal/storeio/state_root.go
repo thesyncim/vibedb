@@ -516,7 +516,7 @@ func validateStatePrimaryRoot(root StateRoot, fileEnd uint64) error {
 	validKindAndShape := false
 	switch ref.Kind {
 	case PagePrimaryCatalog:
-		validKindAndShape = ref.Length == GlobalTabletCatalogRootBytes &&
+		validKindAndShape = (ref.Length == GlobalTabletCatalogRootBytes || ref.Length == GlobalTabletCatalogSingleRootBytes) &&
 			ref.LogicalID == PrimaryCatalogRootLogicalID
 	case PagePrimaryLeaf:
 		validKindAndShape = ref.LogicalID == PrimaryLeafLogicalIDBase &&
