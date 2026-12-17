@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
@@ -36,7 +38,9 @@ const (
 type gatewayDDLForwardContextKey struct{}
 
 type gatewayDDLForwardRequest struct {
+	// Op must be first for exactOperationCandidate.
 	Op                 string   `json:"op"`
+	JobID              uint64   `json:"job_id,omitempty"`
 	Actor              string   `json:"actor"`
 	Generation         uint64   `json:"generation"`
 	Deadline           int64    `json:"deadline_unix_nano"`
@@ -68,6 +72,7 @@ func (e *gatewayDDLForwardError) Is(target error) bool {
 }
 
 type gatewayDDLForwardOwner struct {
+	jobs       dbjob.Registry
 	capability *gateway.ClientTLS
 	roster     map[rafttransport.NodeID]struct{}
 	run        func(context.Context, serviceauthz.Authority, string) error
@@ -77,6 +82,23 @@ type gatewayDDLForwardOwner struct {
 
 func (runtime *Runtime) openDDL() error {
 	config := runtime.config
+	if runtime.authority != nil && config.PGListenAddress != "" {
+		jobs := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(config.InternalAuthority.Node[:])}
+		if err := jobs.Recover(runtime.ctx, func(ctx context.Context, rec dbjob.Record) error {
+			if runtime.schemaDDL == nil {
+				return gateway.ErrSchemaRollout
+			}
+			if backing, ok := strings.CutPrefix(rec.Checkpoint, "view:"); ok {
+				if rec.Operation != "REFRESH MATERIALIZED VIEW" || !gateway.IsRefreshBacking(rec.Table, backing) {
+					return gateway.ErrSchemaRollout
+				}
+				return runtime.schemaDDL.DropTable(ctx, backing, true)
+			}
+			return runtime.schemaDDL.discardShadows(ctx, rec.Checkpoint)
+		}); err != nil {
+			return fmt.Errorf("recover schema jobs: %w", err)
+		}
+	}
 	if config.ControlParticipantOnly {
 		if config.PGListenAddress == "" {
 			return nil
@@ -149,7 +171,7 @@ func (runtime *Runtime) openDDL() error {
 		for _, endpoint := range runtime.replicaControlManifest.Gateways {
 			roster[endpoint.Member.Node] = struct{}{}
 		}
-		runtime.ddlForwardOwner = &gatewayDDLForwardOwner{capability: runtime.clientTLS,
+		runtime.ddlForwardOwner = &gatewayDDLForwardOwner{jobs: dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.config.InternalAuthority.Node[:])}, capability: runtime.clientTLS,
 			roster: roster, run: runtime.pgDDL, runBatch: runtime.pgDDLBatch, admission: make(chan struct{}, 16)}
 	}
 	return nil
@@ -250,6 +272,12 @@ func (owner *gatewayDDLForwardOwner) execute(ctx context.Context, raw []byte) ga
 	if owner.run == nil {
 		return gatewayDDLForwardFailure("error", "0A000", "coordinated DDL is unavailable on this gateway")
 	}
+	if request.JobID != 0 {
+		actorCtx, err = owner.jobs.Attach(actorCtx, request.JobID, hex.EncodeToString(peer.Node[:]))
+		if err != nil {
+			return gatewayDDLForwardResult(err)
+		}
+	}
 	return gatewayDDLForwardResult(owner.run(actorCtx, actor, request.SQL))
 }
 
@@ -288,7 +316,7 @@ func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial 
 		return err
 	}
 	deadline, _ := ctx.Deadline()
-	request := gatewayDDLForwardRequest{Op: "ddl_forward", Actor: hex.EncodeToString(actor.Node[:]),
+	request := gatewayDDLForwardRequest{JobID: dbjob.ID(ctx), Op: "ddl_forward", Actor: hex.EncodeToString(actor.Node[:]),
 		Generation: actor.Generation, Deadline: deadline.UnixNano(), SQL: text}
 	raw, err := vibejson.Marshal(&request)
 	if err != nil || len(raw) > maxGatewayDDLForwardRequest {
@@ -304,8 +332,10 @@ func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial 
 	if err := connection.SetDeadline(deadline); err != nil {
 		return err
 	}
-	if err := gateway.SealSchemaJob(ctx); err != nil {
-		return err
+	if request.JobID == 0 {
+		if err := gateway.SealSchemaJob(ctx); err != nil {
+			return err
+		}
 	}
 	// Any short/failed write may have delivered a complete command. Never
 	// replace unknown completion with a cancellation or retryable network error.

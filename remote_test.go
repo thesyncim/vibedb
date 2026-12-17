@@ -280,3 +280,39 @@ func TestSchemaJobs(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemaJobDurableHistory(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/db"
+	db, err := vibedb.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"CREATE TABLE employees (id INTEGER PRIMARY KEY, score INTEGER)", "CREATE INDEX by_score ON employees (score)", "ALTER TABLE employees ADD COLUMN city TEXT", "CREATE VIEW scores AS SELECT score FROM employees", "DROP VIEW scores", "DROP INDEX by_score ON employees"} {
+		stmt, err := db.Prepare(ctx, text)
+		if err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+		if _, err := stmt.Exec(ctx, nil); err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+		stmt.Close()
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := vibedb.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	jobs, err := reopened.Jobs(ctx)
+	if err != nil || len(jobs) != 6 {
+		t.Fatalf("jobs=%+v err=%v", jobs, err)
+	}
+	for i, op := range []string{"CREATE TABLE", "CREATE INDEX", "ALTER TABLE", "CREATE VIEW", "DROP VIEW", "DROP INDEX"} {
+		if jobs[i].Operation != op || jobs[i].State != "succeeded" {
+			t.Fatalf("job %d=%+v", i, jobs[i])
+		}
+	}
+}

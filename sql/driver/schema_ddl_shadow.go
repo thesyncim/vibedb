@@ -63,6 +63,9 @@ func (a *ReplicatedApply) BuildReplicatedSchemaDDLShadow(ctx context.Context, op
 		return ReplicatedSchemaDDLShadow{}, err
 	}
 	sourceDigest := sha256.Sum256(source)
+	if _, pending, err := readDiscard(root); err != nil || pending {
+		return ReplicatedSchemaDDLShadow{}, errors.Join(err, ErrReplicatedSchemaDDLConflict)
+	}
 	previous, found, err := readSchemaDDLShadowRecord(root)
 	if err != nil {
 		return ReplicatedSchemaDDLShadow{}, err

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -1490,10 +1491,31 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		if dataErr := gateway.ValidateReplicatedSchemaDDLData(ctx, current, r.executor, table, sql); dataErr != nil {
 			return false, dataErr
 		}
-		// A shadow reserves persistent storage and starts change capture.
-		// Until replicas support coordinated discard, cancellation must win here.
-		if err := gateway.SealSchemaJob(ctx); err != nil {
-			return false, err
+		// Persist the cleanup identity before contacting the first replica.
+		// While the catalog is unchanged any shadow can be discarded. A racing
+		// cancellation and the transition to commit compete on the same CAS.
+		tracked := !exclusive && dbjob.Tracking(ctx)
+		token := hex.EncodeToString(operation[:]) + table
+		if tracked {
+			if err := dbjob.TrackCheckpoint(ctx, token); err != nil {
+				return false, err
+			}
+			defer func() {
+				if !dbjob.Tracking(ctx) {
+					return
+				}
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+				defer cancel()
+				if discardErr := r.discardShadows(cleanup, token); discardErr != nil {
+					resultErr = errors.Join(resultErr, fmt.Errorf("discard unpublished shadows: %w", discardErr))
+					return
+				}
+				resultErr = errors.Join(resultErr, dbjob.Cleared(cleanup))
+			}()
+		} else if !exclusive {
+			if err := gateway.SealSchemaJob(ctx); err != nil {
+				return false, err
+			}
 		}
 		shadowCount, noOpCount := 0, 0
 		for _, descriptor := range descriptors {
@@ -1509,6 +1531,11 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 				noOp, shadowErr := r.buildShadow(ctx, replica.Node, request, sql)
 				if shadowErr != nil {
 					return false, fmt.Errorf("build online schema shadow member %d: %w", replica.Member, shadowErr)
+				}
+				if tracked {
+					if err := dbjob.TrackCheckpoint(ctx, token); err != nil {
+						return false, err
+					}
 				}
 				shadowCount++
 				if noOp {
@@ -1827,4 +1854,46 @@ func (r *gatewaySchemaDDLRuntime) dropTable(ctx context.Context, table string, i
 		return err
 	}
 	return nil
+}
+
+func (r *gatewaySchemaDDLRuntime) discardShadows(ctx context.Context, token string) error {
+	if len(token) <= 64 {
+		return gateway.ErrSchemaRollout
+	}
+	var operation [32]byte
+	if _, err := hex.Decode(operation[:], []byte(token[:64])); err != nil {
+		return err
+	}
+	ctx, err := serviceauthz.WithAuthority(ctx, r.principal)
+	if err != nil {
+		return err
+	}
+	head, err := r.authority.Read(ctx)
+	if err != nil {
+		return err
+	}
+	p, ok := head.Placement(token[64:])
+	if !ok {
+		return gateway.ErrSchemaRolloutConflict
+	}
+	count := 0
+	var result error
+	for _, descriptor := range head.ReplicatedShardDescriptors() {
+		if descriptor.Distribution != p.Distribution {
+			continue
+		}
+		req := schemainstall.BuildRequest{Operation: operation, Group: descriptor.Group,
+			AllocationGeneration: descriptor.AllocationGeneration, FromSchemaGeneration: descriptor.Command.SchemaGeneration,
+			FromRelationManifestDigest: descriptor.Command.RelationManifestDigest}
+		for _, replica := range descriptor.Replicas {
+			count++
+			if err := r.client.DiscardShadow(ctx, replica.Node, req); err != nil {
+				result = errors.Join(result, fmt.Errorf("member %d: %w", replica.Member, err))
+			}
+		}
+	}
+	if count == 0 {
+		return gateway.ErrSchemaRollout
+	}
+	return result
 }

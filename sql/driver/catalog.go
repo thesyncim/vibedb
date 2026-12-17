@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,9 +16,9 @@ import (
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
-	"github.com/thesyncim/vibedb/internal/schemajob"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -404,7 +405,7 @@ type retiredTable struct {
 }
 
 type database struct {
-	jobs         schemajob.Registry
+	jobs         dbjob.Registry
 	mu           sync.RWMutex
 	path         string
 	dataDir      string
@@ -1016,6 +1017,10 @@ func openDatabaseWithShardStorePolicy(
 	}
 	// Publish the first immutable in-process layout only after catalog recovery,
 	// durable opens, and any index-mirror repair have all completed.
+	d.jobs.Store = &dbjob.FileStore{Path: absolute + ".jobs"}
+	if err := d.jobs.Recover(context.Background(), nil); err != nil {
+		return nil, fmt.Errorf("recover schema jobs: %w", err)
+	}
 	d.advanceLayoutEpochLocked()
 	opened = true
 	return d, nil

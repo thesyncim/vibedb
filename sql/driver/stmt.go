@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/schemajob"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -1736,6 +1736,25 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	if s.tree != nil && s.tree.Kind == sqlast.KindSetConfig {
 		return s.conn.execSetConfig(s.tree.SetConfig)
 	}
+	if table, op := SchemaJobTarget(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {
+		r, owner := s.conn.jobRegistry(), s.conn.jobOwner
+		if m := s.conn.memory; m != nil && s.tree.Kind == sqlast.KindTruncate && r.TryStartSealed(ctx, &m.truncate, owner, table, op) {
+			defer func() { m.truncate.Finish(resultErr) }()
+		} else if !r.Committing(ctx, owner, table) {
+			var j *dbjob.Job
+			var startErr error
+			ctx, j, startErr = r.Begin(ctx, owner, table, op)
+			if startErr != nil {
+				return nil, startErr
+			}
+			defer func() { resultErr = j.Complete(ctx, resultErr) }()
+			if s.tree.Kind != sqlast.KindRefreshMaterializedView {
+				if err := dbjob.Seal(ctx); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindComment {
 		return s.conn.execComment(ctx, s.tree.Comment)
 	}
@@ -1750,14 +1769,6 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	}
 	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
 		return s.conn.execRBACStatement(ctx, s.tree)
-	}
-	if table, op := schemajob.Target(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {
-		var j *schemajob.Job
-		ctx, j = s.conn.jobRegistry().Start(ctx, s.conn.jobOwner, table, op)
-		defer func() { j.Finish(resultErr) }()
-		if err := schemajob.Seal(ctx); err != nil {
-			return nil, err
-		}
 	}
 	if s.tempOp || s.hasTempDep {
 		return s.execTemp(ctx, args)

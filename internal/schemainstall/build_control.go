@@ -114,7 +114,19 @@ func (s *BuildControlService) Serve(ctx context.Context, connection rafttranspor
 		if !ok {
 			return s.writeResponse(ctx, connection, r, ResponseInvalid, nil)
 		}
-		noOp, shadowErr := builder.BuildSchemaShadow(buildCtx, r, string(sql))
+		var noOp bool
+		var shadowErr error
+		if r.Discard {
+			discard, ok := s.options.Builder.(interface {
+				DiscardSchemaShadow(context.Context, BuildRequest) error
+			})
+			if !ok {
+				return s.writeResponse(ctx, connection, r, ResponseInvalid, nil)
+			}
+			shadowErr = discard.DiscardSchemaShadow(buildCtx, r)
+		} else {
+			noOp, shadowErr = builder.BuildSchemaShadow(buildCtx, r, string(sql))
+		}
 		var body []byte
 		if shadowErr == nil {
 			body = []byte{0}
@@ -252,6 +264,17 @@ func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request B
 		return target, errors.Join(ErrOutcomeUnknown, err)
 	}
 	return target, nil
+}
+
+const discardPayload = "discard-shadow-v1"
+
+func (c *Client) DiscardShadow(ctx context.Context, node rafttransport.NodeID, r BuildRequest) error {
+	r.Discard = true
+	r.Shadow = true
+	r.SQLBytes = uint64(len(discardPayload))
+	r.SQLDigest = sha256.Sum256([]byte(discardPayload))
+	_, err := c.BuildShadow(ctx, node, r, discardPayload)
+	return err
 }
 
 // BuildShadow starts or resumes an online snapshot copy and change capture on

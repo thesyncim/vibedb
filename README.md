@@ -192,17 +192,25 @@ return nil
 Storage grows as rows are added. [Benchmark the write paths](docs/benchmarks/README.md#sql-graph-distance-and-typed-inserts)
 with both value and pointer arguments.
 
-## Inspect schema jobs
+## Inspect and cancel jobs
 
-Use the same `vibedb.DB` methods in memory, on disk, through the gateway
-and over native TCP. Schema statements run synchronously. An inspector
-session sharing the same database or gateway can call `db.Jobs(ctx)` and
-`db.CancelJob(ctx, id)`. An isolated memory session has its own history.
+Schema changes, materialized view refreshes, PostgreSQL `COPY FROM` imports
+and gateway backups run in the calling request. Use `db.Jobs(ctx)` and
+`db.CancelJob(ctx, id)` in memory, on disk, through a gateway or over
+native TCP. An isolated memory database keeps its own history. On disk
+the history survives reopening. Cluster gateways share it through the catalog.
 
-The registry tracks table creation, alteration and removal, single-table
-truncation and index creation and removal. Cancellation is available while
-queued and during reversible work. See the [SQL controls and cancellation
-boundaries](docs/api/pgwire.md#cluster-schema-changes).
+From another PostgreSQL connection with the same login, inspect progress
+and cancel a job before it publishes changes.
+
+```sql
+SELECT id, kind, operation, table_name, state, progress FROM vibedb_jobs;
+SELECT vibedb_cancel_job(12345);
+```
+
+Replace `12345` with the job ID. Wait for `cancelled` before retrying.
+See [cancellation and recovery](docs/api/pgwire.md#cluster-schema-changes)
+for the boundary each operation uses.
 
 ## Choose a Go API
 

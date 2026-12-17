@@ -3,12 +3,13 @@ package driver
 import (
 	"context"
 
-	"github.com/thesyncim/vibedb/internal/schemajob"
+	"github.com/thesyncim/vibedb/internal/dbjob"
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-type JobInfo = schemajob.Info
+type JobInfo = dbjob.Info
 
-func (c *conn) jobRegistry() *schemajob.Registry {
+func (c *conn) jobRegistry() *dbjob.Registry {
 	if c.db != nil {
 		return &c.db.jobs
 	}
@@ -16,24 +17,63 @@ func (c *conn) jobRegistry() *schemajob.Registry {
 }
 
 func (s *Session) Jobs(ctx context.Context) ([]JobInfo, error) {
-	if err := s.live(); err != nil {
-		return nil, err
+	if s == nil || s.conn == nil {
+		return nil, ErrSessionClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return s.conn.jobRegistry().List(s.conn.jobOwner), nil
+	return s.conn.jobRegistry().Inspect(ctx, s.conn.jobOwner)
 }
 func (s *Session) CancelJob(ctx context.Context, id uint64) (bool, error) {
-	if err := s.live(); err != nil {
-		return false, err
+	if s == nil || s.conn == nil {
+		return false, ErrSessionClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return s.conn.jobRegistry().Cancel(s.conn.jobOwner, id), nil
+	return s.conn.jobRegistry().RequestCancel(ctx, s.conn.jobOwner, id)
 }
 
 // BindJobOwner scopes job visibility to the authenticated wire principal.
 // Call once during session initialization, before handing it to the client.
 func (s *Session) BindJobOwner(user string) { s.conn.jobOwner = user }
+
+// SchemaJobTarget returns the object name and statement kind for DDL.
+func SchemaJobTarget(s *sqlast.Statement) (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	switch s.Kind {
+	case sqlast.KindCreateSequence:
+		return s.CreateSequence.Name, s.Kind.String()
+	case sqlast.KindAlterSequence:
+		return s.AlterSequence.Name, s.Kind.String()
+	case sqlast.KindDropSequence:
+		return s.DropSequence.Name, s.Kind.String()
+	case sqlast.KindDropIndex:
+		if !s.DropIndex.HasTable {
+			return s.DropIndex.Name, s.Kind.String()
+		}
+	case sqlast.KindTruncate:
+		if len(s.Truncate.Tables) > 1 {
+			return "", s.Kind.String()
+		}
+	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindCreateIndex,
+		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView, sqlast.KindAnalyze,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph, sqlast.KindCreateFunction, sqlast.KindDropFunction,
+		sqlast.KindCreateExtension, sqlast.KindDropExtension, sqlast.KindComment, sqlast.KindAlterOwner,
+		sqlast.KindCreateRole, sqlast.KindDropRole, sqlast.KindAlterRole, sqlast.KindGrant, sqlast.KindRevoke:
+	default:
+		return "", ""
+	}
+	return s.Table(), s.Kind.String()
+}
+
+// BeginImport tracks a streaming COPY under the authenticated session.
+func (s *Session) BeginImport(ctx context.Context, table string) (context.Context, *dbjob.Job, error) {
+	if err := s.live(); err != nil {
+		return ctx, nil, err
+	}
+	return s.conn.jobRegistry().Admit(ctx, s.conn.jobOwner, dbjob.Spec{Kind: dbjob.Import, Table: table, Operation: "COPY FROM"})
+}

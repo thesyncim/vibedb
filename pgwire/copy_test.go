@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 func TestPGWireCopyFromStdinAndToStdout(t *testing.T) {
@@ -863,12 +863,12 @@ type largeCopyOutStmt struct {
 	result *query.Result
 }
 
-func (s *largeCopyOutStmt) Kind() sqlast.Kind                                       { return sqlast.KindSelect }
-func (s *largeCopyOutStmt) ReturnsRows() bool                                       { return true }
-func (s *largeCopyOutStmt) NumParams() int                                          { return 0 }
-func (s *largeCopyOutStmt) ParamKind(int) sqldriver.ParamKind                       { return sqldriver.ParamInvalid }
-func (s *largeCopyOutStmt) ParamPosition(int) int                                   { return -1 }
-func (s *largeCopyOutStmt) Columns() []string                                       { return []string{"id", "payload"} }
+func (s *largeCopyOutStmt) Kind() sqlast.Kind                                        { return sqlast.KindSelect }
+func (s *largeCopyOutStmt) ReturnsRows() bool                                        { return true }
+func (s *largeCopyOutStmt) NumParams() int                                           { return 0 }
+func (s *largeCopyOutStmt) ParamKind(int) sqldriver.ParamKind                        { return sqldriver.ParamInvalid }
+func (s *largeCopyOutStmt) ParamPosition(int) int                                    { return -1 }
+func (s *largeCopyOutStmt) Columns() []string                                        { return []string{"id", "payload"} }
 func (s *largeCopyOutStmt) AppendSchema(d []query.OutputColumn) []query.OutputColumn { return d }
 func (s *largeCopyOutStmt) Exec(context.Context, []any) (sqldriver.Result, error) {
 	return sqldriver.Result{}, errors.New("not supported")
@@ -1243,5 +1243,44 @@ func BenchmarkCopyToCSV(b *testing.B) {
 			lineBuf, cellScratch = appendCopyCell(lineBuf, cellScratch, cell, cmd)
 		}
 		lineBuf = append(lineBuf, '\n')
+	}
+}
+
+func TestCopyFromJobCancelAndProgress(t *testing.T) {
+	server := newTestServer(t, Options{})
+	c := dial(t, server)
+	c.startup(map[string]string{"user": "alice", "database": "appdb"})
+	inspector := dial(t, server)
+	inspector.startup(map[string]string{"user": "alice", "database": "appdb"})
+	commandTagOf(t, c.query("CREATE TABLE import_rows (id TEXT PRIMARY KEY, score INTEGER)"))
+	begin := func() {
+		c.send(msgQuery, append([]byte("COPY import_rows (id,score) FROM STDIN WITH (FORMAT csv)"), 0))
+		if m := c.recv(); m.tag != msgCopyInResponse {
+			t.Fatalf("copy start: %s", m.body)
+		}
+		c.send(msgCopyData, []byte("a,1\nb,2\n"))
+	}
+	begin()
+	rows := rowsOf(t, inspector.query("SELECT id, state FROM vibedb_jobs WHERE kind = 'import'"))
+	if len(rows) != 1 || string(rows[0][1]) != "running" {
+		t.Fatalf("active jobs=%s", rows)
+	}
+	cancel := rowsOf(t, inspector.query("SELECT vibedb_cancel_job("+string(rows[0][0])+")"))
+	if len(cancel) != 1 || string(cancel[0][0]) != "t" {
+		t.Fatalf("cancel=%s", cancel)
+	}
+	c.send(msgCopyDone, nil)
+	c.until(msgReadyForQuery)
+	if rows := rowsOf(t, inspector.query("SELECT id FROM import_rows")); len(rows) != 0 {
+		t.Fatalf("cancel leaked rows %s", rows)
+	}
+	begin()
+	c.send(msgCopyDone, nil)
+	if tag := copyCommandTag(t, c.until(msgReadyForQuery)); tag != "COPY 2" {
+		t.Fatalf("retry=%s", tag)
+	}
+	rows = rowsOf(t, inspector.query("SELECT state, progress FROM vibedb_jobs WHERE kind = 'import' ORDER BY state"))
+	if len(rows) != 2 || string(rows[0][0]) != "cancelled" || string(rows[1][0]) != "succeeded" || string(rows[1][1]) != "2" {
+		t.Fatalf("history=%s", rows)
 	}
 }

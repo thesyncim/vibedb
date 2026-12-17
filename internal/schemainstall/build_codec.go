@@ -23,6 +23,10 @@ const (
 
 var buildRequestMagic = [8]byte{'V', 'B', 'S', 'B', 'R', 'E', 'Q', 1}
 var buildResumeRequestMagic = [8]byte{'V', 'B', 'S', 'B', 'R', 'S', 'M', 1}
+var discardShadowRequestMagic = [8]byte{'V', 'B', 'S', 'B', 'D', 'R', 'P', 1}
+
+func DiscardShadowRequestDiscriminator() [8]byte { return discardShadowRequestMagic }
+
 var buildShadowRequestMagic = [8]byte{'V', 'B', 'S', 'B', 'S', 'H', 'D', 1}
 var buildResponseMagic = [8]byte{'V', 'B', 'S', 'B', 'R', 'E', 'S', 1}
 
@@ -35,6 +39,7 @@ func BuildShadowRequestDiscriminator() [8]byte { return buildShadowRequestMagic 
 // This is not an activation request; callers must hold the exclusive route
 // gate and retain the exact receipt before preparing a schema rollout.
 type BuildRequest struct {
+	Discard                    bool
 	Resume                     bool
 	Shadow                     bool
 	Operation                  [32]byte
@@ -48,6 +53,9 @@ type BuildRequest struct {
 }
 
 func validBuildRequest(r BuildRequest) bool {
+	if r.Discard && (!r.Shadow || r.SourceApplied != 0 || r.SQLBytes != uint64(len(discardPayload)) || r.SQLDigest != sha256.Sum256([]byte(discardPayload))) {
+		return false
+	}
 	if r.Resume {
 		if r.Shadow {
 			return false
@@ -78,6 +86,8 @@ func AppendBuildRequest(dst []byte, r BuildRequest) ([]byte, error) {
 	magic := buildRequestMagic
 	if r.Resume {
 		magic = buildResumeRequestMagic
+	} else if r.Discard {
+		magic = discardShadowRequestMagic
 	} else if r.Shadow {
 		magic = buildShadowRequestMagic
 	}
@@ -115,11 +125,12 @@ func ReadBuildRequest(reader io.Reader) (BuildRequest, error) {
 		return r, err
 	}
 	if !bytes.Equal(raw[:8], buildRequestMagic[:]) && !bytes.Equal(raw[:8], buildResumeRequestMagic[:]) &&
-		!bytes.Equal(raw[:8], buildShadowRequestMagic[:]) {
+		!bytes.Equal(raw[:8], buildShadowRequestMagic[:]) && !bytes.Equal(raw[:8], discardShadowRequestMagic[:]) {
 		return r, ErrInvalid
 	}
 	r.Resume = bytes.Equal(raw[:8], buildResumeRequestMagic[:])
-	r.Shadow = bytes.Equal(raw[:8], buildShadowRequestMagic[:])
+	r.Discard = bytes.Equal(raw[:8], discardShadowRequestMagic[:])
+	r.Shadow = r.Discard || bytes.Equal(raw[:8], buildShadowRequestMagic[:])
 	copy(r.Operation[:], raw[8:40])
 	copy(r.Group.ClusterID[:], raw[40:56])
 	copy(r.Group.ClusterIncarnation[:], raw[56:72])

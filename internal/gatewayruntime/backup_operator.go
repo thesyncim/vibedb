@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -45,12 +47,21 @@ func (adapter gatewayBackupCatalogAuthority) AdvanceOperation(ctx context.Contex
 }
 
 func (runtime *gatewayBackupOperatorRuntime) Run(ctx context.Context, operation [sha256.Size]byte) (
-	gateway.ReplicatedOperationRecord, clusterbackup.Certificate, error,
+	record gateway.ReplicatedOperationRecord, certificate clusterbackup.Certificate, resultErr error,
 ) {
 	if runtime == nil || ctx == nil || operation == ([sha256.Size]byte{}) || runtime.authority == nil ||
 		runtime.gate == nil || runtime.repository == nil || runtime.opener == nil || runtime.observer == nil {
 		return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, errGatewayBackupOperator
 	}
+	if !runtime.authorized() {
+		return record, certificate, gateway.ErrBackupOperation
+	}
+	registry := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.principal.Node[:])}
+	ctx, j, err := registry.Admit(ctx, "", dbjob.Spec{Kind: dbjob.Backup, Operation: "BACKUP"})
+	if err != nil {
+		return record, certificate, err
+	}
+	defer func() { resultErr = j.Complete(ctx, resultErr) }()
 	adapter := gatewayBackupCatalogAuthority{authority: runtime.authority}
 	lifecycle, err := gateway.NewBackupOperationController(adapter, runtime.gate, runtime.principal)
 	if err != nil {
@@ -74,11 +85,20 @@ func (runtime *gatewayBackupOperatorRuntime) RunConsistent(
 	ctx context.Context,
 	operation [sha256.Size]byte,
 	snapshotTimestamp hlc.Timestamp,
-) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+) (record gateway.ReplicatedOperationRecord, certificate clusterbackup.ConsistentCertificate, resultErr error) {
 	if runtime == nil || ctx == nil || operation == ([sha256.Size]byte{}) || runtime.authority == nil ||
 		runtime.gate == nil || runtime.repository == nil || runtime.opener == nil || runtime.observer == nil {
 		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, errGatewayBackupOperator
 	}
+	if !runtime.authorized() {
+		return record, certificate, gateway.ErrBackupOperation
+	}
+	registry := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.principal.Node[:])}
+	ctx, j, err := registry.Admit(ctx, "", dbjob.Spec{Kind: dbjob.Backup, Operation: "CONSISTENT BACKUP"})
+	if err != nil {
+		return record, certificate, err
+	}
+	defer func() { resultErr = j.Complete(ctx, resultErr) }()
 	adapter := gatewayBackupCatalogAuthority{authority: runtime.authority}
 	lifecycle, err := gateway.NewBackupOperationController(adapter, runtime.gate, runtime.principal)
 	if err != nil {
@@ -181,6 +201,10 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 		stored, readErr := catalog.ReadOperation(ctx, operation)
 		switch {
 		case readErr == nil:
+			// Existing operations may already have published a certificate.
+			if err := dbjob.Seal(ctx); err != nil {
+				return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
+			}
 			if stored.ID != record.ID || stored.Kind != record.Kind {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, gateway.ErrBackupOperation
 			}
@@ -226,6 +250,12 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 			if submitted {
 				return nil
 			}
+			if err := dbjob.Report(ctx, uint64(len(cuts))); err != nil {
+				return err
+			}
+			if err := dbjob.Seal(ctx); err != nil {
+				return err
+			}
 			return lifecycle.Submit(ctx, record)
 		}
 		result, certificate, err := coordinator.CollectFromLeaders(ctx, record, cut, resolver, certify)
@@ -270,6 +300,10 @@ func runGatewayConsistentBackupAttempts(
 		stored, readErr := catalog.ReadOperation(ctx, operation)
 		switch {
 		case readErr == nil:
+			// Existing operations may already have published a certificate.
+			if err := dbjob.Seal(ctx); err != nil {
+				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+			}
 			if stored.ID != record.ID || stored.Kind != record.Kind {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, gateway.ErrBackupOperation
 			}
@@ -312,6 +346,12 @@ func runGatewayConsistentBackupAttempts(
 			}
 			if submitted {
 				return nil
+			}
+			if err := dbjob.Report(ctx, uint64(len(cuts))); err != nil {
+				return err
+			}
+			if err := dbjob.Seal(ctx); err != nil {
+				return err
 			}
 			return lifecycle.Submit(ctx, record)
 		}

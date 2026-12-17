@@ -63,6 +63,7 @@ func (services rf3ControlServices) mux() (*shardcontrol.Mux, error) {
 	add(schemainstall.BuildRequestDiscriminator(), services.schemaBuild)
 	add(schemainstall.BuildResumeRequestDiscriminator(), services.schemaBuild)
 	add(schemainstall.BuildShadowRequestDiscriminator(), services.schemaBuild)
+	add(schemainstall.DiscardShadowRequestDiscriminator(), services.schemaBuild)
 	add(splitcontroller.PlanObservationRequestDiscriminator(), services.planObservation)
 	add(splitcontroller.PlanAdmissionRequestDiscriminator(), services.admission)
 	add(splitcontroller.TailStreamRequestDiscriminator(), services.tail)

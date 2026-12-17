@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"os"
 
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -12,6 +13,16 @@ import (
 // restoreSchemaCaptureLocked runs only during apply-claim construction, before
 // serving or Raft replay can advance beyond an unfinished local build stream.
 func (a *ReplicatedApply) restoreSchemaCaptureLocked() error {
+	root, err := os.OpenRoot(a.database.dataDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if d, pending, err := readDiscard(root); err != nil {
+		return err
+	} else if pending {
+		return a.finishDiscardLocked(root, d)
+	}
 	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureTable == nil || a.database.replicatedCaptureTable.Len() == 0 {
 		return nil
 	}

@@ -100,6 +100,7 @@ func TestRF3ControlServicesShareCompleteNodeGrammar(t *testing.T) {
 		{"schema-build", schemainstall.BuildRequestDiscriminator(), 11},
 		{"schema-resume", schemainstall.BuildResumeRequestDiscriminator(), 11},
 		{"schema-shadow", schemainstall.BuildShadowRequestDiscriminator(), 11},
+		{"discard-shadow", schemainstall.DiscardShadowRequestDiscriminator(), 11},
 		{"split-observation", splitcontroller.PlanObservationRequestDiscriminator(), 12},
 		{"split-admission", splitcontroller.PlanAdmissionRequestDiscriminator(), 13},
 		{"split-tail", splitcontroller.TailStreamRequestDiscriminator(), 14},

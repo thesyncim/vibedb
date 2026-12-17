@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -345,6 +346,9 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 	}
 
+	if err := dbjob.Publish(ctx, uint64(len(docs))); err != nil {
+		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
+	}
 	detachedOld := false
 	adoptedCandidate := false
 	if old.collection != nil {

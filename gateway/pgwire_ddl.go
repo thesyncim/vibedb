@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/schemajob"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -32,7 +32,7 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 // SealSchemaJob must succeed before a DDL callback starts irreversible work.
 // It excludes subsequent job cancellation even when the caller can still
 // cancel its context or lose the connection.
-func SealSchemaJob(ctx context.Context) error { return schemajob.Seal(ctx) }
+func SealSchemaJob(ctx context.Context) error { return dbjob.Seal(ctx) }
 
 // ValidateClusterDDL refuses, by name, every schema statement the cluster
 // cannot carry out and then enforce when issued through a gateway's
@@ -83,7 +83,10 @@ func (s *postgresSession) rejectExistingColumn(statement *sqlast.Statement) erro
 	return nil
 }
 
-type postgresDDLStatement struct{ postgresWriteStatement }
+type postgresDDLStatement struct {
+	postgresWriteStatement
+	jobTable string
+}
 
 func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgwire.BackendStatement, error) {
 	if err := s.requireCapability(serviceauthz.CapabilitySchema); err != nil {
@@ -129,7 +132,8 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil && s.backend.DDLBatch == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
-	p := &postgresDDLStatement{postgresWriteStatement: postgresWriteStatement{
+	table, _ := driver.SchemaJobTarget(parsed)
+	p := &postgresDDLStatement{jobTable: strings.Clone(table), postgresWriteStatement: postgresWriteStatement{
 		session: s, text: strings.Clone(text), kind: parsed.Kind,
 	}}
 	s.statements[p] = struct{}{}
@@ -141,7 +145,7 @@ func (p *postgresDDLStatement) Close() error {
 	return p.postgresWriteStatement.Close()
 }
 
-func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
+func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver.Result, resultErr error) {
 	s := p.session
 	if p.closed || s.state == driver.SessionClosed {
 		return driver.Result{}, driver.ErrSessionClosed
@@ -190,6 +194,18 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 	ctx, err := serviceauthz.WithAuthority(ctx, s.authority)
 	if err != nil {
 		return driver.Result{}, err
+	}
+	ctx, j, err := s.backend.jobs.Begin(ctx, s.sessionUser, p.jobTable, p.kind.String())
+	if err != nil {
+		return driver.Result{}, err
+	}
+	defer func() { resultErr = j.Complete(ctx, resultErr) }()
+	switch p.kind {
+	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindCreateIndex, sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindRefreshMaterializedView:
+	default:
+		if err := SealSchemaJob(ctx); err != nil {
+			return driver.Result{}, err
+		}
 	}
 	if p.kind == sqlast.KindCreateView || p.kind == sqlast.KindDropView || p.kind == sqlast.KindRefreshMaterializedView {
 		var parser sqlast.Parser
@@ -324,15 +340,6 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 				}
 			}
 		}
-	}
-	if table, op := schemajob.Target(&ddlParsed); op != "" {
-		jobCtx, j := s.backend.jobs.Start(ctx, s.sessionUser, table, op)
-		err := jobCtx.Err()
-		if err == nil {
-			err = s.backend.DDL(jobCtx, s.authority, ddlText)
-		}
-		j.Finish(err)
-		return driver.Result{}, err
 	}
 	return driver.Result{}, s.backend.DDL(ctx, s.authority, ddlText)
 }
