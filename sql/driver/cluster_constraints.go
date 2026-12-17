@@ -348,7 +348,12 @@ func (c *ClusterTableConstraints) CoerceTimestampColumns(document []byte, maxDoc
 	return coerceTimestampColumns(document, c.meta, maxDocumentBytes)
 }
 
-// HasTriggers reports whether a proposed row must run BEFORE validators.
+// HasDeleteTriggers distinguishes DELETE from writes that supply NEW.
+func (c *ClusterTableConstraints) HasDeleteTriggers() bool {
+	return c != nil && hasDeleteTriggers(c.meta)
+}
+
+// HasTriggers reports whether the table declares a row trigger.
 func (c *ClusterTableConstraints) HasTriggers() bool {
 	return c != nil && c.meta != nil && len(c.meta.Triggers) != 0
 }

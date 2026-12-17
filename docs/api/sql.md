@@ -530,6 +530,16 @@ Check [statement restrictions](../reference/sql.md#update-delete-and-merge)
 and [write recovery](../design/exactly-once-writes.md) before porting a
 transaction. Test your migrations with the [workload checks](../compatibility/sql-workload.md).
 
+RF3 runs [row triggers](../reference/sql.md#row-validation-triggers)
+inside the interactive transaction. The gateway reuses transaction
+storage for sequential autocommit writes on the same connection. Go
+embedders that drive the [gateway executor](../../gateway/distributed_tx_session.go)
+directly can pass a zero-value `gateway.DistributedTxWorkspace` to
+`BeginDistributedTxInto`. Keep one workspace per active transaction.
+Reuse it only after commit or rollback finishes and all references to the
+session and its transaction have been discarded. Use `BeginDistributedTx`
+for an independently owned handle.
+
 ## Source map
 
 - Adapter & runtime: [sql/driver/driver.go](../../sql/driver/driver.go), [sql/driver/runtime.go](../../sql/driver/runtime.go), [sql/driver/catalog.go](../../sql/driver/catalog.go)

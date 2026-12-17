@@ -1331,13 +1331,32 @@ func (t *tx) execMutationCore(
 	}
 	limits := state.limits
 	var actionMeta *tableMeta
-	if statement.Kind() != query.DMLDelete && state.incarnation != nil && hasTriggerActions(state.incarnation.meta) {
+	event := sqlast.TriggerInsert
+	switch statement.Kind() {
+	case query.DMLUpdate:
+		event = sqlast.TriggerUpdate
+	case query.DMLDelete:
+		event = sqlast.TriggerDelete
+	}
+	if state.incarnation != nil && hasTriggerActions(state.incarnation.meta) && (event != sqlast.TriggerDelete || hasDeleteTriggers(state.incarnation.meta)) {
 		if err := checkTriggerShape(prepared); err != nil {
 			return nil, err
 		}
 		actionMeta = state.incarnation.meta
 	}
 
+	// Do not grow stagedTxMutation for tables without triggers. OLD is
+	// needed beyond the BEFORE pass only by AFTER UPDATE or DELETE.
+	var prior txTriggerImages
+	after := false
+	if actionMeta != nil {
+		for _, tr := range actionMeta.Triggers {
+			if tr.After && (tr.Events&uint8(event) != 0 || tr.Events == 0 && event != sqlast.TriggerDelete) {
+				after = true
+				break
+			}
+		}
+	}
 	clear(t.staged)
 	staged := t.staged[:0]
 	var insertSourceAccount insertSelectStageAccount
@@ -1611,7 +1630,12 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 				if actionMeta != nil {
-					document, err = rewriteTriggerRow(actionMeta, document, true, limits.MaxDocumentBytes)
+					if after {
+						if err := prior.add(scratch, limits.MaxBatchBytes); err != nil {
+							return nil, err
+						}
+					}
+					document, err = rewriteTriggerImagesInto(nil, actionMeta, document, scratch, event, limits.MaxDocumentBytes)
 					if err != nil {
 						return nil, err
 					}
@@ -1700,12 +1724,6 @@ func (t *tx) execMutationCore(
 		if err != nil {
 			return nil, err
 		}
-		if actionMeta != nil {
-			document, err = rewriteTriggerRow(actionMeta, document, true, limits.MaxDocumentBytes)
-			if err != nil {
-				return nil, err
-			}
-		}
 		if state.incarnation != nil && state.incarnation.meta != nil {
 			if t.conn.db != nil {
 				document, err = applyGeneratedColumnsWithRuntime(document, state.incarnation.meta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
@@ -1729,6 +1747,43 @@ func (t *tx) execMutationCore(
 		}
 		if err := t.consumePrimaryMutationGuard(tableName, keys); err != nil {
 			return nil, err
+		}
+		if actionMeta != nil {
+			for _, key := range keys {
+				old, err := t.conn.triggerOld(state, key)
+				if err != nil {
+					return nil, err
+				}
+				if after {
+					if err := prior.add(old, limits.MaxBatchBytes); err != nil {
+						return nil, err
+					}
+				}
+				rewritten, err := rewriteTriggerImagesInto(nil, actionMeta, document, old, event, limits.MaxDocumentBytes)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateDocument(state.schema, rewritten, limits.MaxDocumentBytes, &state.validationTape); err != nil {
+					return nil, err
+				}
+				if err := validateAfterBeforeRow(actionMeta, rewritten); err != nil {
+					return nil, err
+				}
+				if err := t.conn.routeUpdate(statement, args, rewritten); err != nil {
+					return nil, err
+				}
+				if !isSyntheticRowID(state.primaryKey) {
+					newKey, err := tableDocumentKey(state.incarnation, rewritten, limits.MaxKeyBytes)
+					if err != nil {
+						return nil, err
+					}
+					if key != newKey {
+						return nil, ErrUpdatePrimaryKey
+					}
+				}
+				staged = append(staged, stagedTxMutation{key: key, document: rewritten})
+			}
+			break
 		}
 		if len(keys) != 0 {
 			if err := validateDocument(
@@ -1777,6 +1832,20 @@ func (t *tx) execMutationCore(
 			return nil, err
 		}
 		for _, key := range keys {
+			if actionMeta != nil {
+				old, err := t.conn.triggerOld(state, key)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := rewriteTriggerImagesInto(nil, actionMeta, nil, old, event, limits.MaxDocumentBytes); err != nil {
+					return nil, err
+				}
+				if after {
+					if err := prior.add(old, limits.MaxBatchBytes); err != nil {
+						return nil, err
+					}
+				}
+			}
 			staged = append(staged, stagedTxMutation{key: key, remove: true})
 		}
 	default:
@@ -1828,15 +1897,14 @@ func (t *tx) execMutationCore(
 	if err := t.conn.db.validateTxExcludeLocked(tableName, state, staged); err != nil {
 		return nil, err
 	}
-	after := actionMeta != nil && hasAfterTriggers(actionMeta) && len(staged) > 0
-	if after {
-		if t.conn.triggerActive {
-			return nil, errTriggerCycle
-		}
+	after = after && len(staged) > 0
+	if after && t.conn.triggerDepth == 0 {
 		if err := t.savepoint(triggerMark); err != nil {
 			return nil, err
 		}
 		defer func() { resultErr = finishTriggerMark(t, resultErr) }()
+	}
+	if after {
 		if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
 			return nil, err
 		} else if !handled {
@@ -1844,10 +1912,8 @@ func (t *tx) execMutationCore(
 		}
 		// Nested statements must not reuse the outer batch backing slice.
 		t.staged = nil
-		t.conn.triggerActive = true
-		defer func() { t.conn.triggerActive = false }()
-		for _, row := range staged {
-			if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, statement.Kind() == query.DMLUpdate); err != nil {
+		for i, row := range staged {
+			if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, prior.get(i), event); err != nil {
 				return nil, err
 			}
 		}
@@ -1868,7 +1934,9 @@ func (t *tx) execMutationCore(
 				break
 			}
 			var document []byte
-			if statement.Kind() == query.DMLDelete {
+			if statement.Kind() == query.DMLDelete && after {
+				document = prior.get(i)
+			} else if statement.Kind() == query.DMLDelete {
 				raw, found, err := state.appendRaw(t.conn.pointRaw[:0], staged[i].key)
 				if err != nil {
 					return nil, err
@@ -3246,4 +3314,44 @@ func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
 		_, err := seg.Append(doc)
 		return err
 	})
+}
+
+// triggerOld resolves the transaction's current row, including earlier
+// uncommitted statements. The caller must consume it before reusing pointRaw.
+func (c *conn) triggerOld(state *txTable, key string) ([]byte, error) {
+	raw, ok, err := state.appendRaw(c.pointRaw[:0], key)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrTransactionConflict
+	}
+	c.pointRaw = raw
+	return raw, nil
+}
+
+// AFTER fires after publication to the transaction overlay. A single
+// statement-local arena retains OLD and DELETE RETURNING across that change.
+type txTriggerImages struct {
+	data []byte
+	ends []int
+}
+
+func (p *txTriggerImages) add(row []byte, limit int) error {
+	if len(row) > limit-len(p.data) {
+		return fmt.Errorf("%w: trigger OLD rows exceed %d bytes: %w", ErrTransactionTooLarge, limit, durable.ErrBatchTooLarge)
+	}
+	p.data = append(p.data, row...)
+	p.ends = append(p.ends, len(p.data))
+	return nil
+}
+func (p *txTriggerImages) get(i int) []byte {
+	if len(p.ends) == 0 {
+		return nil
+	}
+	start := 0
+	if i > 0 {
+		start = p.ends[i-1]
+	}
+	return p.data[start:p.ends[i]:p.ends[i]]
 }

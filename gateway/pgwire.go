@@ -236,6 +236,7 @@ type postgresSavepoint struct {
 const maxPostgresSavepoints = 64
 
 type postgresSession struct {
+	autocommitTx *DistributedTxWorkspace
 	// Native clients enforce one open cursor, so a scalar execution can
 	// borrow this session's buffers. Wire portals retain separate lifetimes.
 	exclusive           bool

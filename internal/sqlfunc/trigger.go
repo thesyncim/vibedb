@@ -12,18 +12,25 @@ import (
 // entry in Columns. For rewrites Columns starts with the assignment target.
 // Body retains the action source for immutable catalog bindings.
 type Trigger struct {
-	Predicate, Message         string
-	RewriteColumn, RewriteExpr string
-	InsertTable, InsertSQL     string
-	Body                       string
-	Columns                    []string
-	ReturnNull                 bool
+	Steps                          []TriggerStep
+	Predicate, Message             string
+	RewriteColumn, RewriteExpr     string
+	InsertTable, InsertSQL         string
+	Body                           string
+	Columns                        []string
+	ReturnNull, ReturnOld, UsesOld bool
+	// OldColumns parallels Columns on a single action with OLD references.
+	OldColumns []bool
 }
 
-// CompileTrigger consumes a decoded PL/pgSQL body. Only NEW field references
-// can bind to the proposed row. Each action is a single static statement.
+// CompileTrigger consumes a decoded PL/pgSQL body. OLD references bind to
+// the original image, NEW references to the latest proposed image.
 func CompileTrigger(body string) (*Trigger, error) {
-	p := triggerParser{lexer: lexer{src: body}, columns: make([]string, 0, 2)}
+	return compileTriggerBlock(body)
+}
+
+func parseTriggerImages(body string, paired bool) (*Trigger, error) {
+	p := triggerParser{lexer: lexer{src: body}, columns: make([]string, 0, 2), paired: paired}
 	p.sql.Grow(min(48, len(body)))
 	p.advance()
 	p.require("BEGIN")
@@ -44,7 +51,11 @@ func CompileTrigger(body string) (*Trigger, error) {
 		}
 	}
 	p.require("RETURN")
-	if tr.InsertSQL != "" && p.tok.isKeyword("NULL") {
+	if p.tok.isKeyword("OLD") {
+		tr.ReturnOld = true
+		tr.Body = body
+		p.advance()
+	} else if tr.InsertSQL != "" && p.tok.isKeyword("NULL") {
 		tr.ReturnNull = true
 		p.advance()
 	} else {
@@ -61,7 +72,17 @@ func CompileTrigger(body string) (*Trigger, error) {
 	if p.tok.kind != tokEOF {
 		return nil, p.expected("end of trigger body")
 	}
+	if p.usesOld && !paired {
+		// Recompile NEW references with explicit image prefixes. Legacy programs
+		// that never touch OLD keep their exact expression and wire format.
+		return parseTriggerImages(body, true)
+	}
 	tr.Columns = p.columns
+	tr.OldColumns = p.oldColumns
+	tr.UsesOld = p.usesOld
+	if tr.UsesOld {
+		tr.Body = body
+	}
 	return &tr, nil
 }
 
@@ -108,12 +129,14 @@ func ValidateTriggerPredicate(predicate string) ([]string, error) {
 }
 
 type triggerParser struct {
-	bound   bool
-	lexer   lexer
-	tok     token
-	err     error
-	sql     strings.Builder
-	columns []string
+	bound           bool
+	paired, usesOld bool
+	oldColumns      []bool
+	lexer           lexer
+	tok             token
+	err             error
+	sql             strings.Builder
+	columns         []string
 }
 
 func (p *triggerParser) advance() {
@@ -155,8 +178,14 @@ func (p *triggerParser) field() {
 }
 
 func (p *triggerParser) readField(parameter bool) {
+	old := !p.bound && p.tok.isKeyword("OLD")
 	if !p.bound {
-		p.require("NEW")
+		if old {
+			p.usesOld = true
+			p.advance()
+		} else {
+			p.require("NEW")
+		}
 		if p.err != nil {
 			return
 		}
@@ -181,10 +210,20 @@ func (p *triggerParser) readField(parameter bool) {
 		name = strings.ToLower(name)
 	}
 	p.columns = append(p.columns, name)
+	if p.paired {
+		p.oldColumns = append(p.oldColumns, old)
+	}
 	if parameter {
 		p.sql.WriteByte('$')
 		p.sql.WriteString(strconv.Itoa(len(p.columns)))
 	} else {
+		if p.paired {
+			if old {
+				p.sql.WriteString("__old.")
+			} else {
+				p.sql.WriteString("__new.")
+			}
+		}
 		p.quotedName(name)
 	}
 	p.advance()
@@ -260,7 +299,7 @@ func (p *triggerParser) comparison() {
 	if p.err != nil {
 		return
 	}
-	if p.bound && p.tok.quoted || !p.bound && p.tok.isKeyword("NEW") {
+	if p.bound && p.tok.quoted || !p.bound && (p.tok.isKeyword("NEW") || p.tok.isKeyword("OLD")) {
 		p.field()
 		return
 	}

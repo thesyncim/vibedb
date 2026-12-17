@@ -99,16 +99,23 @@ func BenchmarkGatewayTriggerAuditRollback(b *testing.B) {
 	snap := executor.catalog.Current()
 	doc := []byte(`{"id":"key","qty":42}`)
 	args := []any{"key", int64(42)}
-	for _, test := range []string{"direct", "trigger"} {
+	for _, test := range []string{"direct", "trigger", "direct_reused", "trigger_reused"} {
 		b.Run(test, func(b *testing.B) {
 			ctx := b.Context()
+			var workspace DistributedTxWorkspace
 			b.ReportAllocs()
 			for b.Loop() {
-				session, err := executor.BeginDistributedTx(ctx, coord, driver.TxOptions{})
+				var session *DistributedTxSession
+				var err error
+				if strings.HasSuffix(test, "_reused") {
+					session, err = executor.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, &workspace)
+				} else {
+					session, err = executor.BeginDistributedTx(ctx, coord, driver.TxOptions{})
+				}
 				if err != nil {
 					b.Fatal(err)
 				}
-				if test == "trigger" {
+				if strings.HasPrefix(test, "trigger") {
 					err = session.afterTriggerRow(ctx, snap, c, doc, sqlast.TriggerInsert)
 				} else {
 					_, _, err = session.execInsert(ctx, snap, stmt, sql, args)
@@ -148,5 +155,53 @@ func TestGatewayTriggerAuditInvokerPrivilege(t *testing.T) {
 	var denied *driver.PermissionDeniedError
 	if !errors.As(err, &denied) || !strings.Contains(denied.Detail, "messages") {
 		t.Fatalf("expected destination INSERT permission check, got %v", err)
+	}
+}
+
+func TestTriggerWorkspaceReuse(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
+		Participants: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore()), Isolation: distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst DistributedTxWorkspace
+	ctx := t.Context()
+	snap := executor.catalog.Current()
+	c := auditTriggerConstraints(t)
+	begin := func() *DistributedTxSession {
+		s, err := executor.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, &dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := begin()
+	if _, err := executor.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, &dst); err == nil {
+		t.Fatal("overwrote live transaction")
+	}
+	for _, doc := range []string{`{"id":"one","qty":42}`, `{"id":"two","qty":43}`} {
+		if err := s.afterTriggerRow(ctx, snap, c, []byte(doc), sqlast.TriggerInsert); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.afterTriggerRow(ctx, snap, c, []byte(`{"id":"one","qty":44}`), sqlast.TriggerInsert); !errors.Is(err, driver.ErrDuplicatePrimaryKey) {
+		t.Fatal("staged key lost", err)
+	}
+	id := s.Txn().ID()
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s = begin()
+	if !s.IsClean() || s.Txn().ID() == id {
+		t.Fatal("stale transaction")
+	}
+	if err := s.afterTriggerRow(ctx, snap, c, []byte(`{"id":"one","qty":44}`), sqlast.TriggerInsert); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

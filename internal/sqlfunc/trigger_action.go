@@ -95,7 +95,7 @@ func (p *triggerParser) expression(depth int) {
 
 func (p *triggerParser) value(parameter bool) {
 	switch {
-	case p.tok.isKeyword("NEW"):
+	case p.tok.isKeyword("NEW"), p.tok.isKeyword("OLD"):
 		p.readField(parameter)
 	case p.tok.isKeyword("NULL"):
 		p.sql.WriteString("NULL")

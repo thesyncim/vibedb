@@ -141,7 +141,7 @@ func (t *tx) prepareTxExtendedMutation(
 	if !t.shadowTableExists(tableName) {
 		return "", nil, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
-	if statement.Kind() != query.DMLDelete && state.incarnation != nil && hasTriggerActions(state.incarnation.meta) {
+	if state.incarnation != nil && ((statement.Kind() == query.DMLDelete && hasDeleteTriggers(state.incarnation.meta)) || (statement.Kind() != query.DMLDelete && hasTriggerActions(state.incarnation.meta))) {
 		return "", nil, errTriggerShape
 	}
 	return tableName, state, nil

@@ -320,7 +320,7 @@ func materializeInteractiveConflictUpdate(
 		return nil, false, durable.ErrDocumentTooLarge
 	}
 	if constraints.HasRowActions() {
-		rewritten, err := constraints.BeforeRow(doc, sqlast.TriggerUpdate, maxDocBytes)
+		rewritten, err := constraints.BeforeImages(doc, existingDoc, sqlast.TriggerUpdate, maxDocBytes)
 		if err != nil {
 			return nil, false, err
 		}
@@ -568,7 +568,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			return nil, durable.ErrDocumentTooLarge
 		}
 		if constraints.HasRowActions() {
-			rewritten, err := constraints.BeforeRow(newDoc, sqlast.TriggerUpdate, maxDocBytes)
+			rewritten, err := constraints.BeforeImages(newDoc, oldDoc, sqlast.TriggerUpdate, maxDocBytes)
 			if err != nil {
 				return nil, err
 			}

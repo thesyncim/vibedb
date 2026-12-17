@@ -304,7 +304,7 @@ func (c *dbConnector) releaseLocked() error {
 
 type conn struct {
 	triggerScratch   []byte
-	triggerActive    bool
+	triggerDepth     uint8
 	requestCancel    contextCancelScope
 	memory           *memoryConnector
 	db               *database

@@ -966,14 +966,32 @@ var insertFlatKeyEncoder = func() vibejson.Encoder[string] {
 }()
 
 func compileInsertFlatFields(insert *sqlast.InsertStmt) ([]uint32, uint64) {
-	ordinals := make([]uint32, len(insert.Columns))
+	var scratch InsertFlatLayout
+	return scratch.Compile(insert)
+}
+
+// InsertFlatLayout holds reusable sort and escaping scratch for flat row
+// encoders. It never keeps a pointer to the source statement.
+type InsertFlatLayout struct {
+	ordinals  []uint32
+	workspace []byte
+}
+
+// Compile returns the field order (borrowed until the next call) and the
+// encoded byte count for all keys of an already validated flat INSERT.
+func (l *InsertFlatLayout) Compile(insert *sqlast.InsertStmt) ([]uint32, uint64) {
+	n := len(insert.Columns)
+	if cap(l.ordinals) < n {
+		l.ordinals = make([]uint32, n)
+	}
+	ordinals := l.ordinals[:n]
 	var keyJSONBytes uint64
-	var workspace []byte
+	workspace := l.workspace
 	for index := range ordinals {
 		ordinals[index] = uint32(index)
-		key := insert.Columns[index].Segments[0].Key
+		key := &insert.Columns[index].Segments[0].Key
 		var err error
-		workspace, err = insertFlatKeyEncoder.AppendJSON(workspace[:0], &key)
+		workspace, err = insertFlatKeyEncoder.AppendJSON(workspace[:0], key)
 		if err != nil {
 			panic(fmt.Sprintf("query: encode validated flat INSERT key: %v", err))
 		}
@@ -987,6 +1005,9 @@ func compileInsertFlatFields(insert *sqlast.InsertStmt) ([]uint32, uint64) {
 		}
 		return cmp.Compare(left, right)
 	})
+	if cap(workspace) <= 4096 {
+		l.workspace = workspace[:0]
+	}
 	return ordinals, keyJSONBytes
 }
 
