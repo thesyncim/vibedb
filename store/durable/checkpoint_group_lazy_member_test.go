@@ -101,11 +101,15 @@ func TestCheckpointGroupCreateAndAddMemberWALBackedAndLegacy(t *testing.T) {
 			if walBacked {
 				captureOpts.Durability = DurabilityBufferedVisible
 			}
+			before := group.rootVectorSequence
 			capF, capCol, err := group.CreateAndAddMember("capture", capturePath, captureOpts)
 			if err != nil {
 				t.Fatalf("CreateAndAddMember: %v", err)
 			}
 			if walBacked {
+				if group.rootVectorSequence < before+2 {
+					t.Fatalf("replacement checkpoint sequence %d, want at least %d", group.rootVectorSequence, before+2)
+				}
 				if _, statErr := os.Stat(RecoveryJournalPath(capturePath)); !os.IsNotExist(statErr) {
 					t.Fatalf("WAL-backed lazy capture created unexpected .rjournal: %v", statErr)
 				}

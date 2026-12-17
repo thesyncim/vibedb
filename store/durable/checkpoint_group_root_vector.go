@@ -230,6 +230,12 @@ func (c *ExactRootVectorCheckpoint) Read() (RootVector, []RootVectorMemberFloor,
 // next sequence. If power fails after either write, SelectRootVectorBanks still
 // returns one complete coherent vector and floors remain conservative.
 func (c *ExactRootVectorCheckpoint) Publish(vector RootVector) error {
+	return c.publish(vector, 1)
+}
+
+// A replacement file continues the sequence of the checkpoint it supersedes.
+// Only a new checkpoint lineage starts at one.
+func (c *ExactRootVectorCheckpoint) publish(vector RootVector, initialSequence uint64) error {
 	if c == nil {
 		return ErrExactRootVectorClosed
 	}
@@ -238,23 +244,28 @@ func (c *ExactRootVectorCheckpoint) Publish(vector RootVector) error {
 	if c.closed || c.file == nil {
 		return ErrExactRootVectorClosed
 	}
-	if err := validateRootVectorForPublish(vector); err != nil {
+	if initialSequence == 0 || initialSequence == ^uint64(0) {
+		return storeio.ErrRootVectorSequence
+	}
+	bankBytes, err := storeio.RootVectorBankBytes(len(vector.Members))
+	if err != nil {
+		return err
+	}
+	// Validate before touching the file. Reuse this buffer for both synchronous
+	// writes, including the first bank of a new or replacement checkpoint.
+	vector.Sequence = initialSequence
+	buf, err := storeio.EncodeRootVectorBank(make([]byte, bankBytes), vector)
+	if err != nil {
 		return err
 	}
 	if c.memberCount != 0 && c.memberCount != len(vector.Members) {
 		return fmt.Errorf("%w: expected=%d got=%d", storeio.ErrRootVectorMember, c.memberCount, len(vector.Members))
 	}
-	if c.bankBytes != 0 {
-		want, err := storeio.RootVectorBankBytes(len(vector.Members))
-		if err != nil {
-			return err
-		}
-		if want != c.bankBytes {
-			return fmt.Errorf("%w: bank geometry", storeio.ErrRootVectorMember)
-		}
+	if c.bankBytes != 0 && c.bankBytes != bankBytes {
+		return fmt.Errorf("%w: bank geometry", storeio.ErrRootVectorMember)
 	}
 	if c.bankBytes == 0 {
-		return c.writeInitialBanksLocked(vector)
+		return c.writeInitialBanksLocked(vector, buf)
 	}
 	current, _, currentSlot, converged, err := c.readSelectedLocked()
 	if err != nil {
@@ -269,7 +280,7 @@ func (c *ExactRootVectorCheckpoint) Publish(vector RootVector) error {
 			return err
 		}
 		c.parentDirty = true
-		return c.writeInitialBanksLocked(vector)
+		return c.writeInitialBanksLocked(vector, buf)
 	}
 	if current.Cut.GroupID != vector.Cut.GroupID || current.Cut.Lineage != vector.Cut.Lineage ||
 		!rootVectorMembersSameIdentity(current, vector) {
@@ -290,12 +301,18 @@ func (c *ExactRootVectorCheckpoint) Publish(vector RootVector) error {
 	// complete bank untouched until the successor is durable, so a crash after
 	// either write still leaves two consecutive selectable sequences.
 	firstSlot := currentSlot ^ 1
-	if err := c.writeBankLocked(first, firstSlot); err != nil {
+	if _, err := storeio.EncodeRootVectorBank(buf, first); err != nil {
+		return err
+	}
+	if err := c.writeBankLocked(buf, firstSlot); err != nil {
 		return err
 	}
 	second := vector
 	second.Sequence = first.Sequence + 1
-	return c.writeBankLocked(second, currentSlot)
+	if _, err := storeio.EncodeRootVectorBank(buf, second); err != nil {
+		return err
+	}
+	return c.writeBankLocked(buf, currentSlot)
 }
 
 // CaptureExactRootVector folds all fixed members through the existing
@@ -551,8 +568,8 @@ func (c *ExactRootVectorCheckpoint) readSelectedLocked() (RootVector, []RootVect
 	return vector, floors, slot, converged, nil
 }
 
-func (c *ExactRootVectorCheckpoint) writeBankLocked(vector RootVector, slot int) error {
-	if slot < 0 || slot > 1 || c.bankBytes == 0 {
+func (c *ExactRootVectorCheckpoint) writeBankLocked(encoded []byte, slot int) error {
+	if slot < 0 || slot > 1 || c.bankBytes == 0 || len(encoded) != c.bankBytes {
 		return storeio.ErrRootVectorCorrupt
 	}
 	info, err := c.proveEntryLocked()
@@ -561,10 +578,6 @@ func (c *ExactRootVectorCheckpoint) writeBankLocked(vector RootVector, slot int)
 	}
 	if info.Size() != int64(c.bankBytes*2) {
 		return fmt.Errorf("%w: file changed size", storeio.ErrRootVectorCorrupt)
-	}
-	encoded := make([]byte, c.bankBytes)
-	if _, err := storeio.EncodeRootVectorBank(encoded, vector); err != nil {
-		return err
 	}
 	if err := writeFullAt(c.file, encoded, int64(slot*c.bankBytes)); err != nil {
 		return journalCommitOutcomeUnknown(fmt.Errorf("write exact-root bank: %w", err))
@@ -578,14 +591,8 @@ func (c *ExactRootVectorCheckpoint) writeBankLocked(vector RootVector, slot int)
 	return nil
 }
 
-func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector) error {
-	bankBytes, err := storeio.RootVectorBankBytes(len(vector.Members))
-	if err != nil {
-		return err
-	}
-	if c.bankBytes != 0 && c.bankBytes != bankBytes {
-		return fmt.Errorf("%w: initial bank geometry", storeio.ErrRootVectorMember)
-	}
+func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector, buf []byte) error {
+	bankBytes := len(buf)
 	info, err := c.proveEntryLocked()
 	if err != nil {
 		return err
@@ -609,14 +616,14 @@ func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector) e
 		}
 		c.parentDirty = false
 	}
-	first := vector
-	first.Sequence = 1
-	if err := c.writeBankLocked(first, 0); err != nil {
+	if err := c.writeBankLocked(buf, 0); err != nil {
 		return err
 	}
-	second := vector
-	second.Sequence = 2
-	return c.writeBankLocked(second, 1)
+	vector.Sequence++
+	if _, err := storeio.EncodeRootVectorBank(buf, vector); err != nil {
+		return err
+	}
+	return c.writeBankLocked(buf, 1)
 }
 
 func (c *ExactRootVectorCheckpoint) proveEntryLocked() (os.FileInfo, error) {
@@ -678,20 +685,6 @@ func (c *ExactRootVectorCheckpoint) zeroFilledLocked() (bool, error) {
 		offset += int64(len(chunk))
 	}
 	return true, nil
-}
-
-func validateRootVectorForPublish(vector RootVector) error {
-	// Encoding through the canonical codec performs all structural validation;
-	// the sequence is assigned by this owner and therefore may be zero here.
-	if vector.Sequence == 0 {
-		vector.Sequence = 1
-	}
-	bankBytes, err := storeio.RootVectorBankBytes(len(vector.Members))
-	if err != nil {
-		return err
-	}
-	_, err = storeio.EncodeRootVectorBank(make([]byte, bankBytes), vector)
-	return err
 }
 
 func rootVectorContentEqual(left, right RootVector) bool {

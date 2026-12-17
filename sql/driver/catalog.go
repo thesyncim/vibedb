@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -37,16 +38,20 @@ const (
 	maxCatalogRoles            = 256
 )
 
-// maxCatalogTables bounds both the in-memory catalog and the descriptors an
-// eagerly opened database can own. Every materialized SQL table has one live
-// durable file handle for the database lifetime; a byte-only catalog limit
-// would otherwise permit a valid catalog with tens of thousands of tables that
-// cannot be reopened under ordinary process descriptor limits.
-//
-// 128 leaves substantial headroom under the common conservative soft limit of
-// 256 descriptors for the catalog lock, temporary publication files, spill
-// runs, sockets, and the embedding process's own files.
-const maxCatalogTables = 128
+// Durable databases eagerly open materialized tables. Reserve half the
+// descriptor budget for journals, sockets and other users of the process.
+// Snapshot the budget once so catalog validation never makes a syscall.
+var maxCatalogTables = catalogTableBudget(resourceguard.FDSoftLimit())
+
+const catalogTableOverhead = 512
+
+func catalogTableBudget(soft uint64, known bool) int {
+	if !known {
+		return 128
+	}
+	// The catalog size check already charges at least this much per table.
+	return int(min(soft/2, uint64(maxCatalogBytes/catalogTableOverhead)))
+}
 
 // maxPrimaryKeyColumns bounds a composite PRIMARY KEY on an embedded database.
 // The primary key is an ordered list of compiled pointers with no fixed-width
@@ -2113,7 +2118,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 		}
 	}
 	for name, meta := range catalog.Tables {
-		if !add(encodedJSONStringBytes(name) + 512) {
+		if !add(encodedJSONStringBytes(name) + catalogTableOverhead) {
 			return size, catalogSizeError(size)
 		}
 		if meta == nil {

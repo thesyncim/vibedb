@@ -1436,9 +1436,6 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableExists, name)
 	}
-	if len(tc.tables)+1 > maxCatalogTables {
-		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE %q: catalog table limit (%d) exceeded", name, maxCatalogTables)
-	}
 	if len(ct.PrimaryKey) > maxPrimaryKeyColumns {
 		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE supports at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-func exactRootVectorTestMember(t *testing.T, rank byte, generation uint64) RootVectorMember {
+func exactRootVectorTestMember(t testing.TB, rank byte, generation uint64) RootVectorMember {
 	t.Helper()
 	storeID := [16]byte{rank, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70}
 	journalID := [16]byte{rank, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01}
@@ -42,7 +42,7 @@ func exactRootVectorTestMember(t *testing.T, rank byte, generation uint64) RootV
 	}
 }
 
-func exactRootVectorTestVector(t *testing.T, generation uint64) RootVector {
+func exactRootVectorTestVector(t testing.TB, generation uint64) RootVector {
 	t.Helper()
 	return RootVector{
 		Cut: RootVectorCut{
@@ -166,5 +166,37 @@ func TestReadExactRootVectorDoesNotClaimWriterLock(t *testing.T) {
 	if second, err := OpenExactRootVectorCheckpoint(path, 0); err == nil {
 		second.Close()
 		t.Fatal("second writer open succeeded beside the owner")
+	}
+}
+
+func BenchmarkRootVectorMembershipReplacement(b *testing.B) {
+	dir := b.TempDir()
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer log.Close()
+	path := filepath.Join(dir, ExactRootVectorFilename)
+	rv, err := OpenExactRootVectorCheckpoint(path, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() {
+		if rv != nil {
+			rv.Close()
+		}
+	}()
+	v := exactRootVectorTestVector(b, 4)
+	if err := rv.Publish(v); err != nil {
+		b.Fatal(err)
+	}
+	v.Sequence = 3
+	b.ReportAllocs()
+	for b.Loop() {
+		rv, err = replaceExactRootVectorAtomic(log, rv, path, v)
+		if err != nil {
+			b.Fatal(err)
+		}
+		v.Sequence += 2
 	}
 }

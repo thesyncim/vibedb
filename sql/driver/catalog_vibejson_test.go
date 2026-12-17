@@ -117,8 +117,8 @@ func TestCatalogVibeJSONRejectsNullVersionDirectly(t *testing.T) {
 }
 
 func representativeLargeCatalog() catalogFile {
-	catalog := catalogFile{Version: catalogVersion, Tables: make(map[string]*tableMeta, maxCatalogTables)}
-	for i := 0; i < maxCatalogTables; i++ {
+	catalog := catalogFile{Version: catalogVersion, Tables: make(map[string]*tableMeta, 128)}
+	for i := 0; i < 128; i++ {
 		name := fmt.Sprintf("table_%03d", i)
 		catalog.Tables[name] = &tableMeta{PrimaryKey: "/id", Indexes: []indexMeta{{Name: "by_payload", Paths: []string{"/payload", "/kind"}}}, Storage: name + "-0000000000000001", Materialized: true}
 	}
