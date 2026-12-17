@@ -268,13 +268,18 @@ func (fn *CompiledFunc) runProtected(s *EvalScratch, base int) (Value, error) {
 				}
 			}
 			if pc = r.match(state); pc != 0 {
-				message := err.Error()
+				var message []byte
+				if diagnostic, ok := err.(interface{ SQLMessageBytes() []byte }); ok {
+					message = diagnostic.SQLMessageBytes()
+				} else {
+					message = []byte(err.Error())
+				}
 				if len(message)+len(state) > MaxOutputBytes-len(s.arena) {
 					return NullValue(), ErrOutputLimit
 				}
 				s.locals = s.locals[:base+fn.numLocals]
 				s.locals[base+int(r.stateSlot)] = TextValue(s.AppendBytes([]byte(state)))
-				s.locals[base+int(r.messageSlot)] = TextValue(s.AppendBytes([]byte(message)))
+				s.locals[base+int(r.messageSlot)] = TextValue(s.AppendBytes(message))
 				break
 			}
 		}

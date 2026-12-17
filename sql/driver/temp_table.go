@@ -2760,7 +2760,7 @@ func (c *conn) execInsertTemp(
 				}
 				continue
 			}
-			return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+			return nil, c.duplicateKey(key)
 		}
 
 		// Secondary UNIQUE index check on ON CONFLICT DO NOTHING vs error.

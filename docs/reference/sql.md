@@ -504,8 +504,9 @@ BEGIN
 END;
 ```
 
-The handler runs after the protected writes have rolled back. An error
-that escapes the handler aborts the triggering statement.
+The handler runs after the protected writes have rolled back. Use
+`SQLSTATE` to identify the error and `SQLERRM` to record its message.
+An error that escapes the handler aborts the triggering statement.
 
 ## UPDATE, DELETE, and MERGE
 
