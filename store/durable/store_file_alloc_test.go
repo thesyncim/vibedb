@@ -5,12 +5,12 @@ import (
 	"testing"
 )
 
-// TestFileStoreWarmedPointMutationAllocations pins the writer-side cost of the
-// mature same-size replacement and delete paths. Schemaless buffered-visible
-// exercises the packed logical-cut lane and must allocate nothing. Async-visible
-// still physically publishes one immutable fileStoreState per mutation; removing
-// that separate allocation requires a bounded retired-state slot/seqlock design
-// because visible, durable, and snapshot pointers can retain older states.
+// Measure a whole block in one run. AllocsPerRun rounds fractional counts
+// down, which hides the immutable root allocation every 16 publications.
+// A 64-operation block crosses several slab boundaries regardless of the
+// initial cursor. The packed logical-cut lane needs no physical roots.
+const pointAllocationBlock = 64
+
 func TestFileStoreWarmedPointMutationAllocations(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -20,7 +20,7 @@ func TestFileStoreWarmedPointMutationAllocations(t *testing.T) {
 	}{
 		{name: "buffered-packed", durability: DurabilityBufferedVisible},
 		{name: "async-physical", durability: DurabilityAsyncVisible,
-			putAllocs: 1, pairAllocs: 2},
+			putAllocs: pointAllocationBlock / 16, pairAllocs: 2 * pointAllocationBlock / 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFileStoreWarmedPointMutationAllocations(
@@ -101,32 +101,36 @@ func testFileStoreWarmedPointMutationAllocations(
 	if _, err := collection.Put(key, value); err != nil {
 		t.Fatal(err)
 	}
-	replaceAllocs := testing.AllocsPerRun(100, func() {
-		if created, putErr := collection.Put(key, value); putErr != nil || created {
-			panic("same-size buffered replacement failed")
+	replaceAllocs := testing.AllocsPerRun(1, func() {
+		for range pointAllocationBlock {
+			if created, putErr := collection.Put(key, value); putErr != nil || created {
+				panic("same-size replacement failed")
+			}
 		}
 	})
 	if replaceAllocs != wantPutAllocs {
 		t.Fatalf(
-			"same-size Put store allocations = %.2f, want %.0f",
-			replaceAllocs, wantPutAllocs,
+			"%d same-size Puts allocated %.0f times, want %.0f",
+			pointAllocationBlock, replaceAllocs, wantPutAllocs,
 		)
 	}
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	deleteRestoreAllocs := testing.AllocsPerRun(100, func() {
-		if deleted, deleteErr := collection.Delete(key); deleteErr != nil || !deleted {
-			panic("delete failed")
-		}
-		if created, putErr := collection.Put(key, value); putErr != nil || !created {
-			panic("restore failed")
+	deleteRestoreAllocs := testing.AllocsPerRun(1, func() {
+		for range pointAllocationBlock {
+			if deleted, deleteErr := collection.Delete(key); deleteErr != nil || !deleted {
+				panic("delete failed")
+			}
+			if created, putErr := collection.Put(key, value); putErr != nil || !created {
+				panic("restore failed")
+			}
 		}
 	})
 	if deleteRestoreAllocs != wantPairAllocs {
 		t.Fatalf(
-			"delete+restore store allocations = %.2f, want %.0f",
-			deleteRestoreAllocs, wantPairAllocs,
+			"%d delete+restore pairs allocated %.0f times, want %.0f",
+			pointAllocationBlock, deleteRestoreAllocs, wantPairAllocs,
 		)
 	}
 }

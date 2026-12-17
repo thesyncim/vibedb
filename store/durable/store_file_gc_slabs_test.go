@@ -522,16 +522,19 @@ func BenchmarkPrimaryLiveTableWordAndPatch(b *testing.B) {
 
 func TestExactTermArenaGrowth(t *testing.T) {
 	epoch := newPrimaryExactEpoch(1)
+	if epoch.overlayAllocated() || epoch.termBytes.Load() != nil || epoch.initialTerms != nil {
+		t.Fatal("allocated overlay storage before the first write")
+	}
 	epoch.ensureOverlayLocked()
-	if epoch.termBytes.Load() != nil {
-		t.Fatal("allocated term arena before first term")
+	if epoch.termBytes.Load() != &epoch.initialTerms || len(epoch.initialTerms) != primaryExactInitialTermBytes {
+		t.Fatal("overlay did not publish its inline term arena")
 	}
 	const width = 1024
 	var term [width]byte
 	term[0] = 1
 	id, ok := epoch.reserveTermEntry(1, 1, term[:])
-	if !ok || len(*epoch.termBytes.Load()) != primaryExactInitialTermBytes {
-		t.Fatal("first term did not use the small slab")
+	if !ok || epoch.termBytes.Load() != &epoch.initialTerms {
+		t.Fatal("first term replaced the inline term arena")
 	}
 	pinned := epoch.termBytesFor(&epoch.termEntries[id-1])
 	var stop atomic.Bool
@@ -579,7 +582,7 @@ func TestExactTermArenaGrowth(t *testing.T) {
 		t.Fatal("reset discarded warm storage")
 	}
 	epoch.dropOverlaySlabs()
-	if epoch.termBytes.Load() != nil {
+	if epoch.termBytes.Load() != nil || epoch.initialTerms != nil {
 		t.Fatal("retained dropped term storage")
 	}
 }
