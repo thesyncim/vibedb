@@ -254,7 +254,7 @@ func imageMember(name string, version int) bool {
 	if filepath.Base(name) != name || strings.ContainsAny(name, "/\\:\x00") {
 		return false
 	}
-	return strings.HasSuffix(name, ".vjc") || version == 2 && (name == "txn.vtm" || strings.HasSuffix(name, durable.RecoveryJournalPath(".vjc")))
+	return strings.HasSuffix(name, ".vjc") || version == 2 && (name == "txn.vtm" || name == "procedures.json" || name == "trigger_functions.json" || strings.HasSuffix(name, durable.RecoveryJournalPath(".vjc")))
 }
 
 func (s Source) peer() (snapshotPeer, error) {

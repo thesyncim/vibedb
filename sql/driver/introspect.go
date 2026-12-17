@@ -32,10 +32,16 @@ type TableInfo struct {
 	Columns          []ColumnInfo
 	Indexes          []IndexInfo
 	Checks           []string
+	Triggers         []TriggerInfo `json:",omitempty"`
 	CheckNames       []string
 	ForeignKeys      []ForeignKeyInfo
 	MaterializedView *MaterializedViewInfo
 	Columnar         bool
+}
+
+// TriggerInfo identifies a BEFORE INSERT OR UPDATE row trigger and its function.
+type TriggerInfo struct {
+	Name, Function string
 }
 
 // ForeignKeyInfo describes one declared FOREIGN KEY constraint.
@@ -237,6 +243,9 @@ func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 		Checks:      slices.Clone(meta.Checks),
 		CheckNames:  slices.Clone(meta.CheckNames),
 		Columnar:    meta.Columnar,
+	}
+	for _, tr := range meta.Triggers {
+		info.Triggers = append(info.Triggers, TriggerInfo{Name: tr.Name, Function: tr.Function})
 	}
 	if meta.Schema != nil {
 		info.Columns = make([]ColumnInfo, 0, len(meta.Schema.Fields))

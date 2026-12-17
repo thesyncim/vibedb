@@ -295,7 +295,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	if !t.isColumnar() || tree == nil || tree.Source != nil || tree.HasConflictAction() ||
 		len(tree.Columns) == 0 || len(tree.Rows) == 0 ||
 		len(t.primaries) > 1 || len(t.meta.Indexes) > 0 ||
-		len(t.meta.Checks) > 0 || len(t.meta.ForeignKeys) > 0 ||
+		len(t.meta.Checks)+len(t.meta.Triggers) > 0 || len(t.meta.ForeignKeys) > 0 ||
 		c.db.replicatedApplyTable != nil || c.db.replicatedChildStageClaim != nil ||
 		c.clusterBinding(tree.Table) != nil ||
 		c.tx != nil {

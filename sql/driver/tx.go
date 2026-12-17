@@ -1713,6 +1713,11 @@ func (t *tx) execMutationCore(
 				return nil, err
 			}
 		}
+		if len(keys) > 0 && state.incarnation != nil {
+			if err := validateCheckConstraints(state.incarnation.meta, document); err != nil {
+				return nil, err
+			}
+		}
 		if !isSyntheticRowID(state.primaryKey) {
 			var newKey string
 			if state.incarnation != nil {

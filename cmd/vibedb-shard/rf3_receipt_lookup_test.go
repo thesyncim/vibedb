@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/asn1"
 	"encoding/binary"
+	"io"
 	"net"
 	"os"
 	"testing"
@@ -68,7 +69,8 @@ func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { root.Close() })
+	inv := &rf3AdoptedGroupInventory{root: root}
+	t.Cleanup(func() { inv.Close() })
 	if err := root.WriteFile(splitReceiptName(g), record[:], 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +79,7 @@ func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, 
 		t.Fatal(err)
 	}
 	var probe rf3ControlRouteProbe
-	mux, err := (rf3ControlServices{membership: &probe, observation: &probe, metrics: &probe, receiptLookup: receiptLookupService{inventory: &rf3AdoptedGroupInventory{root: root}, gate: gate, domain: domain}}).mux()
+	mux, err := (rf3ControlServices{membership: &probe, observation: &probe, metrics: &probe, receiptLookup: receiptLookupService{inventory: inv, gate: gate, domain: domain}}).mux()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func receiptLookupFixture(t testing.TB, allowed, reuse bool) func(bool) (int64, 
 		}
 		t.Cleanup(func() { conn.Close() })
 		stream := &rf3KeepAliveControlConn{PeerConnection: conn}
-		open = func(context.Context, gateway.ReplicatedEndpoint) (rafttransport.PeerConnection, error) {
+		open = func(context.Context, gateway.ReplicatedEndpoint, time.Time) (rafttransport.PeerConnection, error) {
 			return stream, nil
 		}
 	}
@@ -141,5 +143,73 @@ func BenchmarkRemoteSplitReceipt(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestReceiptExchangeCancelJoinsIO(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	b := receiptBuffers.Get().(*receiptLookupBuffers)
+	defer receiptBuffers.Put(b)
+	b.conn = &splitReceiptTestConn{Conn: client}
+	defer func() { b.conn = nil }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan bool, 1)
+	go func() { result <- b.exchange(ctx) }()
+	var req receiptLookupFrame
+	if _, err := io.ReadFull(server, req[:]); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case ok := <-result:
+		if ok {
+			t.Fatal("cancelled query returned proof")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not join blocked exchange")
+	}
+	if err := client.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		if _, err := io.ReadFull(server, req[:]); err == nil {
+			_, _ = server.Write(make([]byte, 56))
+		}
+	}()
+	if !b.exchange(t.Context()) {
+		t.Fatal("late cancellation interrupted next borrower")
+	}
+}
+
+func TestReceiptReaderInvalidatesAtArchiveRename(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := &rf3AdoptedGroupInventory{root: root}
+	defer inv.Close()
+	group := raftmember.GroupKey{GroupID: [16]byte{91}, TopologyRecoveryEpoch: 1}
+	var q replicatedstate.SplitReceiptChallenge
+	var proof replicatedstate.SplitReceiptProof
+	if err := root.WriteFile(splitReceiptName(group), proof[:], 0600); err != nil {
+		t.Fatal(err)
+	}
+	inv.lookupReceipt(group, q, &proof)
+	prior := inv.reader(group).f
+	if prior == nil {
+		t.Fatal("archive handle missing")
+	}
+	if err := inv.archiveSplitReceipts(group, func(w io.Writer) error { _, err := w.Write(proof[:]); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prior.Stat(); err == nil {
+		t.Fatal("replaced archive still pinned")
+	}
+	inv.lookupReceipt(group, q, &proof)
+	if current := inv.reader(group).f; current == nil || current == prior {
+		t.Fatal("stale handle after replacement")
 	}
 }

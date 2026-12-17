@@ -26,11 +26,18 @@ type receiptLookupFrame [160]byte
 // Each side has one outstanding request. Both buffers are fully overwritten
 // before use, including a zero response on an archive miss.
 type receiptLookupBuffers struct {
-	frame receiptLookupFrame
-	proof replicatedstate.SplitReceiptProof
+	frame       receiptLookupFrame
+	proof       replicatedstate.SplitReceiptProof
+	conn        rafttransport.PeerConnection
+	interrupted sync.WaitGroup
+	interrupt   func()
 }
 
-var receiptBuffers = sync.Pool{New: func() any { return new(receiptLookupBuffers) }}
+var receiptBuffers = sync.Pool{New: func() any {
+	b := new(receiptLookupBuffers)
+	b.interrupt = func() { _ = b.conn.SetDeadline(time.Now()); b.interrupted.Done() }
+	return b
+}}
 
 func (f *receiptLookupFrame) encode(group raftmember.GroupKey, q replicatedstate.SplitReceiptChallenge) {
 	copy(f[:8], receiptLookupMagic[:])
@@ -89,12 +96,7 @@ func (s receiptLookupService) Serve(ctx context.Context, conn rafttransport.Peer
 	return err
 }
 func (s receiptLookupService) lookup(g raftmember.GroupKey, q replicatedstate.SplitReceiptChallenge, dst *replicatedstate.SplitReceiptProof) bool {
-	f, size := s.inventory.openSplitReceipts(g)
-	if f == nil {
-		return false
-	}
-	defer f.Close()
-	_, ok := q.Lookup(f, size, dst)
+	_, ok := s.inventory.lookupReceipt(g, q, dst)
 	return ok
 }
 
@@ -113,10 +115,12 @@ func remoteReceiptQuery(ctx context.Context, tls *rafttransport.PeerTLS, open ga
 		return 0, false
 	}
 	until := time.Now().Add(time.Second)
-	caller := ctx
+	if ctx.Err() != nil {
+		return 0, false
+	}
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(until) {
 		until = deadline
-	} else {
+	} else if open == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, until)
 		defer cancel()
@@ -124,7 +128,7 @@ func remoteReceiptQuery(ctx context.Context, tls *rafttransport.PeerTLS, open ga
 	var conn rafttransport.PeerConnection
 	var e error
 	if open != nil {
-		conn, e = open(ctx, peer)
+		conn, e = open(ctx, peer, until)
 	} else {
 		// Deployments without a control manifest have no shared pool.
 		raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", peer.ControlAddress)
@@ -141,18 +145,79 @@ func remoteReceiptQuery(ctx context.Context, tls *rafttransport.PeerTLS, open ga
 		conn.TrafficClass() != rafttransport.TrafficShardControl || conn.SetDeadline(until) != nil {
 		return 0, false
 	}
-	// The stream deadline already bounds I/O. Only caller cancellation
-	// needs to interrupt it earlier.
-	stop := context.AfterFunc(caller, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
 	buf := receiptBuffers.Get().(*receiptLookupBuffers)
 	defer receiptBuffers.Put(buf)
 	buf.frame.encode(group, q)
-	if n, e := conn.Write(buf.frame[:]); e != nil || n != len(buf.frame) {
-		return 0, false
-	}
-	if _, e := io.ReadFull(conn, buf.proof[:]); e != nil || ctx.Err() != nil {
+	buf.conn = conn
+	defer func() { buf.conn = nil }()
+	if !buf.exchange(ctx) || ctx.Err() != nil {
 		return 0, false
 	}
 	return q.Verify(&buf.proof)
+}
+
+// The caller owns cancellation and joins its helper before returning the
+// connection. No late callback can affect the next borrower. The two
+// helpers are started lazily and block on work between lookups. A burst
+// beyond that concurrency uses the ordinary context hook without queueing.
+type receiptExchange struct {
+	work chan *receiptLookupBuffers
+	done chan bool
+}
+
+var receiptExchanges chan *receiptExchange
+var startReceiptExchanges sync.Once
+
+func initReceiptExchanges() {
+	receiptExchanges = make(chan *receiptExchange, 2)
+	for range cap(receiptExchanges) {
+		x := &receiptExchange{work: make(chan *receiptLookupBuffers, 1), done: make(chan bool, 1)}
+		go func() {
+			for {
+				b := <-x.work
+				ok := b.roundTrip()
+				b = nil
+				x.done <- ok
+			}
+		}()
+		receiptExchanges <- x
+	}
+}
+
+func (b *receiptLookupBuffers) roundTrip() bool {
+	if n, e := b.conn.Write(b.frame[:]); e != nil || n != len(b.frame) {
+		return false
+	}
+	_, e := io.ReadFull(b.conn, b.proof[:])
+	return e == nil
+}
+
+func (b *receiptLookupBuffers) exchange(ctx context.Context) bool {
+	if ctx.Done() == nil {
+		return b.roundTrip()
+	}
+	startReceiptExchanges.Do(initReceiptExchanges)
+	select {
+	case x := <-receiptExchanges:
+		x.work <- b
+		var ok bool
+		select {
+		case ok = <-x.done:
+		case <-ctx.Done():
+			_ = b.conn.SetDeadline(time.Now())
+			<-x.done
+		}
+		receiptExchanges <- x
+		return ok
+	default:
+		b.interrupted.Add(1)
+		stop := context.AfterFunc(ctx, b.interrupt)
+		ok := b.roundTrip()
+		if stop() {
+			b.interrupted.Done()
+		} else {
+			b.interrupted.Wait()
+		}
+		return ok
+	}
 }

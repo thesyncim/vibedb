@@ -37,6 +37,8 @@ func (p *Parser) parseDrop(dst *Statement) error {
 	case tokenTextEqual(p.tok, "PROCEDURE"):
 		dst.Kind, dst.DropFunction = KindDropProcedure, &p.dropFunc
 		return p.parseDropFunction()
+	case tokenTextEqual(p.tok, "TRIGGER"):
+		return p.parseDropTrigger(dst)
 	case tokenTextEqual(p.tok, "FUNCTION"):
 		dst.Kind, dst.DropFunction = KindDropFunction, &p.dropFunc
 		return p.parseDropFunction()
@@ -251,7 +253,7 @@ func (p *Parser) parseUnsupportedDrop() error {
 	}
 
 	switch kind {
-	case "TRIGGER", "POLICY":
+	case "POLICY":
 		if err := p.consumeUnsupportedQualifiedName("an object name"); err != nil {
 			return err
 		}
@@ -388,7 +390,7 @@ func tokenTextEqual(tok token, value string) bool {
 func recognizedDropObjectKind(value string) bool {
 	switch strings.ToUpper(value) {
 	case "VIEW", "MATERIALIZED", "SCHEMA", "DATABASE",
-		"TYPE", "DOMAIN", "PROCEDURE", "TRIGGER", "POLICY",
+		"TYPE", "DOMAIN", "PROCEDURE", "POLICY",
 		"COLLATION":
 		return true
 	default:

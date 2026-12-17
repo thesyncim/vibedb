@@ -42,7 +42,7 @@ through across each other:
   (no ledger, route gate, or intents); target transaction control retains the
   terminal result. Eligible exact-PK `UPDATE`s compute the canonical postimage
   once from a leader read and guard apply with the old row's length + SHA-256
-  CAS. A [split receipt](#limitations) can settle a retry after parent retirement.
+  CAS. A [split receipt](#direct-write-retries-after-a-split) can settle a retry after parent retirement.
 - **Coordinated lane (`DurableRequestService`):** Used for multi-group writes,
   global-index maintenance, and `exec_batch`. Stateless across frontends—any
   authorized frontend can recover a request from the RF3 request ledger.
@@ -277,12 +277,28 @@ also retains recipes recovered from disk.
 
 ## Moving a request-ledger range
 
-Upgrade all voters before starting a split. The provisioning owner supplies
+Upgrade all voters before starting a split. Every voter must understand
+the permanent freeze, terminal ACK reservations and split receipts.
+The provisioning owner supplies
 two pre-enrolled private RF3 groups, a durable topology session, a source
-machine, journal, stage tables and an idempotent startup callback.
-Persist the plan and the mapping from system files to voter slots. Call
-[`RequestLedgerSplitController.Run`](../../gateway/replicated_request_ledger_split_controller.go)
-with the reopened handles after a restart.
+machine and an idempotent startup callback. Keep the mapping from system
+files to voter slots stable across restarts.
+
+On Unix, give [`RequestLedgerSplitController.Run`](../../gateway/replicated_request_ledger_split_controller.go)
+a [`Workspace`](../../gateway/replicated_request_ledger_split_workspace.go)
+with a private directory per split and a secret 32-byte key stored outside
+that directory. Provide `Plan` on the first run. The controller locks the
+directory, creates both staging tables and the transfer journal, and saves
+an authenticated plan before freezing the source. It checks group bindings,
+range identities and voter order against the current catalog on reopen.
+The same workspace cannot run two transfers concurrently.
+
+After a restart, call `Run` with the same workspace and reopened machines.
+Leave `Plan` empty to recover the saved plan. A verified permanent freeze
+allows a replacement controller to resume without the original topology
+session. If using the original session, the controller settles any matching
+pending freeze command. Without a workspace, retain the plan and supply
+`Stages` and `Journal` directly.
 
 1. The controller checks identities and capacity before fencing the source.
    It copies both halves from a pinned cut while the parent serves traffic.
@@ -292,10 +308,11 @@ with the reopened handles after a restart.
    destination limits. A partially installed root refuses normal open.
    Use `Options.ResumeLedgerBootstrap` only for private recovery. The worker
    verifies the stored prefix before resuming.
-3. The topology authority freezes the parent. Outstanding reservations,
-   including requests awaiting garbage collection, active transactions or
-   execution pins block this step. After a successful freeze the parent
-   cannot accept new ledger writes. Never release its gate. An intervening
+3. The topology authority freezes the parent. Open requests, active
+   transactions and execution pins block this step. Terminal requests
+   awaiting acknowledgment move with their reserved space. Their ACK
+   tokens remain valid after the successor restarts. After a
+   successful freeze the parent cannot accept new ledger writes. Never release its gate. An intervening
    ledger write invalidates reuse of the earlier source cut.
 4. The controller verifies all six child roots, starts the private voters
    and checks linearizable reads of the frozen parent and both child gate
@@ -308,36 +325,55 @@ it observes the new certified range. It preserves the request identity and
 rebuilds the pin for the successor. A lost response still requires outcome
 resolution. An unrelated catalog change cannot authorize a second Create.
 
-The controller runs on demand. The caller still provisions the files and
+The controller runs on demand. The caller still provisions voter storage and
 starts the voters. The affected range can wait between freeze and publication.
 Cancellation after the permanent fence requires resuming the transfer.
 
+## Direct write retries after a split
+
+If a direct write loses its reply, retry with the same request identity.
+An embedded RF3 gateway can return the committed result from a local voter
+or a matching archived receipt. It never submits the original write to a
+child. The gateway checks authorization, tenant, source identity, schema,
+issuer lane, sequence and command digest.
+
+Before adopting a child, each voter archives the latest successful direct
+result per lane from the sealed parent. Each record costs 56 bytes. A
+remote transfer uses the authenticated split snapshot channel and binds
+the operation, partition plan, admitted plan digest and child. After an
+interruption the voter discards the partial file and restarts from another
+source. It syncs the completed archive before publishing it.
+
+Suppose A splits into B, then B splits into C. Even after A and B leave
+the catalog, C can establish continuity back to A. For each earlier split,
+the catalog stores a 169-byte binary link with a parent identity digest, the
+split operation, cutover digest, child ordinal and three voter identities.
+The gateway recomputes the range, lineage and forwarding digests through
+every link and checks that schema and security fences still match.
+The [verification benchmark](../../gateway/split_receipt_path_test.go)
+measured 0.98 µs for one split, 3.52 µs for four and 6.49 µs for eight on
+an Apple M4 Max. All three ran without heap allocations. These times cover
+the proof calculation alone, excluding catalog traversal, disk and network.
+
+If the local archive is missing, the gateway can ask surviving archive
+holders and current descendant voters over mutual TLS. It resolves saved
+voter identities against the active catalog, including node incarnation.
+Later splits carry the proof path without copying all earlier archives.
+If no reachable voter has the receipt, or an older catalog lacks a needed
+link, the outcome remains unknown.
+
+On an Apple M4 Max, verifying one, four or eight split links allocated
+zero bytes in the warmed benchmark. This excludes catalog traversal and
+receipt I/O. A separate loopback test of a single proof read over a
+reused mutual TLS stream, including the archive read, measured zero
+allocations after warmup. It excludes challenge construction and pool
+checkout. The bounded pool falls back to allocating cancellation hooks
+under contention. A fresh TLS connection still allocates. The full cold
+56 KiB archive benchmark includes synchronization of both file and
+directory and used about 1,300 allocations per transfer.
+
 ## Limitations
 
-- After a split, a gateway needs certified route continuity to settle
-  an uncertain direct write. An embedded gateway can confirm success
-  from an exact applied receipt on a local voter. Before recording child
-  adoption, a voter streams successful direct lanes from a sealed local
-  parent or requests them from a source voter over the authenticated split
-  snapshot channel. Each remote request binds the operation, partition
-  plan, admitted plan digest and child. On interruption, the receiver
-  discards the temporary file and starts from zero with another source.
-  It syncs the completed archive before publishing it. Each successful
-  lane occupies 56 bytes. The local archive survives parent voter
-  retirement and restart. The gateway still checks authorization, tenant,
-  source identity, schema, issuer lane, sequence and command digest.
-  A missing receipt proves nothing. The gateway never resubmits the old
-  identity to the child. If the parent route is gone, a direct child
-  can establish continuity through its certified origin, all three
-  derived range identities and unchanged schema and security fences.
-  If a local receipt is unavailable, an embedded RF3 gateway can ask
-  another certified child voter for a matching proof over the authenticated
-  control channel. Losing all copies or the last matching lineage leaves
-  the outcome unknown. The 56 KiB bulk transfer benchmark measured zero
-  heap allocations on a reused TCP socket, excluding TLS and publication
-  to disk. A separate single-receipt lookup over a reused mutual TLS
-  connection measured 20 allocations across both endpoints, excluding
-  pool checkout, catalog lookup and challenge generation.
 - Interactive SQL transactions can prepare, validate and resolve up to
   four groups concurrently. Eligible sealed SQL requests submit up to four
   [prepare or commit proposals](distributed-transactions.md#fused-commit-protocol)

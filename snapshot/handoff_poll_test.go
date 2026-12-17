@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb"
 )
@@ -78,5 +79,86 @@ func BenchmarkHandoffReadyRead(b *testing.B) {
 		if state, err := r.read(ctx, db); err != nil || state != "ready" {
 			b.Fatal(state, err)
 		}
+	}
+}
+
+// Simulate a source crash after the final ticket becomes claimable but
+// before the candidate verifies its final frame. Resume must keep serving.
+type interruptFence struct {
+	vibedb.DB
+	cancel context.CancelFunc
+}
+
+func (l *interruptFence) Exec(ctx context.Context, q string, args ...any) (vibedb.Result, error) {
+	result, err := l.DB.Exec(ctx, q, args...)
+	if err == nil && result.RowsAffected == 1 {
+		l.cancel()
+		return vibedb.Result{}, errors.New("lost fence reply")
+	}
+	return result, err
+}
+
+func TestHandoffSuffixSurvivesInterruptedRelease(t *testing.T) {
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	ctx := t.Context()
+	if err := InitLedger(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	p := Position{Base: strings.Repeat("a", 64), End: 3, Digest: sha256.Sum256([]byte("final"))}
+	cut, cancel := context.WithCancel(ctx)
+	defer cancel()
+	h := Handoff{"live", &interruptFence{db, cancel}}
+	ticket, err := h.ticket(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.releaseSuffix(cut, ticket, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	h.Ledger = db
+	if err := h.release(ctx, ticket); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("unacknowledged fence: %v", err)
+	}
+	owner := strings.Repeat("b", 64)
+	stale := p
+	stale.End--
+	if err := h.TryClaim(ctx, stale, owner); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	h.Ledger = &lostHandoffReply{DB: db}
+	if err := h.TryClaim(ctx, p, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.TryClaim(ctx, p, strings.Repeat("c", 64)); err != ErrSuperseded {
+		t.Fatal(err)
+	}
+	if err := h.release(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHandoffSuffixCandidateRegisteredFirst(t *testing.T) {
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	ctx := t.Context()
+	if err := InitLedger(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	p := Position{Base: strings.Repeat("d", 64), End: 10, Digest: sha256.Sum256([]byte("x"))}
+	h := Handoff{"fast", db}
+	ticket, err := h.ticket(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := strings.Repeat("e", 64)
+	if err := h.TryClaim(ctx, p, owner); err != ErrNotReady {
+		t.Fatal(err)
+	}
+	if err := h.releaseSuffix(ctx, ticket, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.TryClaim(ctx, p, owner); err != nil {
+		t.Fatal(err)
 	}
 }

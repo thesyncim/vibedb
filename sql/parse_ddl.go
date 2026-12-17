@@ -64,6 +64,8 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "PROCEDURE"):
 		dst.Kind, dst.CreateFunction = KindCreateProcedure, &p.createFunc
 		return p.parseCreateFunction(false)
+	case tokenTextEqual(p.tok, "TRIGGER"):
+		return p.parseCreateTrigger(dst, false)
 	case tokenTextEqual(p.tok, "FUNCTION"):
 		dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
 		return p.parseCreateFunction(false)
@@ -93,19 +95,22 @@ func (p *Parser) parseCreate(dst *Statement) error {
 			dst.Kind, dst.CreateFunction = KindCreateProcedure, &p.createFunc
 			return p.parseCreateFunction(true)
 		}
+		if tokenTextEqual(p.tok, "TRIGGER") {
+			return p.parseCreateTrigger(dst, true)
+		}
 		if tokenTextEqual(p.tok, "FUNCTION") {
 			dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
 			return p.parseCreateFunction(true)
 		}
 		return p.featureNotSupportedHere(
-			"CREATE OR REPLACE is only supported for VIEW and FUNCTION",
+			"CREATE OR REPLACE supports VIEW, FUNCTION, PROCEDURE and TRIGGER",
 		)
 	case tokenTextEqual(p.tok, "CONSTRAINT"), tokenTextEqual(p.tok, "EVENT"):
 		p.advance()
 		if !tokenTextEqual(p.tok, "TRIGGER") {
 			return p.errHere("expected TRIGGER")
 		}
-		return p.featureNotSupportedHere("triggers are not supported")
+		return p.featureNotSupportedHere("constraint and event triggers are unsupported")
 	case p.tok.kind == tokIdent && isUnsupportedCreateObject(p.tok.text):
 		return p.featureNotSupportedHere(
 			"CREATE " + asciiUpper(p.tok.text) + " is not supported",
@@ -117,7 +122,7 @@ func (p *Parser) parseCreate(dst *Statement) error {
 func isUnsupportedCreateObject(name string) bool {
 	switch asciiUpper(name) {
 	case "SCHEMA", "TYPE", "DOMAIN", "PROCEDURE",
-		"TRIGGER", "POLICY", "DATABASE",
+		"POLICY", "DATABASE",
 		"PUBLICATION", "SUBSCRIPTION", "TABLESPACE", "COLLATION",
 		"AGGREGATE", "OPERATOR", "RULE", "SERVER", "FOREIGN", "UNLOGGED":
 		return true

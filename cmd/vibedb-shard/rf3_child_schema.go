@@ -64,7 +64,7 @@ func rf3TablePrimaryKeys(table sqldriver.TableInfo) []string {
 
 func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 	pkPtrs := rf3TablePrimaryKeys(table)
-	if table.Name == "" || len(pkPtrs) == 0 || len(table.Columns) == 0 {
+	if len(table.Triggers) != 0 || table.Name == "" || len(pkPtrs) == 0 || len(table.Columns) == 0 {
 		return "", errRF3Serving
 	}
 	var b strings.Builder
@@ -225,7 +225,7 @@ func rf3DefaultFKName(table string, cols []string, existing []string) string {
 
 func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool {
 	statement, err := sqlast.ParseStatement(text)
-	if err != nil || statement.CreateTable == nil || statement.CreateTable.Table != table.Name {
+	if err != nil || len(table.Triggers) != 0 || statement.CreateTable == nil || statement.CreateTable.Table != table.Name {
 		return false
 	}
 	gotPKs := make([]string, 0, len(statement.CreateTable.PrimaryKey))

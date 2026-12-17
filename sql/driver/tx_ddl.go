@@ -1319,6 +1319,9 @@ func (t *tx) stageAlterTable(
 		return nil, wrongMaterializedViewTableTarget(statement.Tree(), effTables)
 	}
 
+	if len(tbl.meta.Triggers) > 0 {
+		return nil, errTriggerDependency
+	}
 	// Ensure table is materialized into t.tables before mutating.
 	t.prepareSavepointsForDDL()
 	state, err := t.ensureShadowTableMaterializedLocked(ctx, definition.Table)

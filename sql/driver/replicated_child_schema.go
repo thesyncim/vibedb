@@ -3,6 +3,7 @@ package driver
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -35,6 +36,10 @@ func ValidateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 ) error {
 	return validateReplicatedChildSchemaDefinition(table, primaryKeys, createTable, statements, globals, nil)
 }
+
+// Only retain parsers for small DDL batches. Unusually large schemas
+// should not keep their parsing arenas alive across provisioning calls.
+var childSchemaParsers = sync.Pool{New: func() any { return new(vibesql.Parser) }}
 
 func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string, createTable string,
 	statements []string, globals []ReplicatedGlobalIndexRelation, expected *ReplicatedShardRelationIdentity,
@@ -69,11 +74,15 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			}
 		}
 	}
-	base, err := vibesql.ParseStatement(createTable)
-	if err != nil || !replicatedChildTableMatches(base, table, primaryKeys) {
+	parser := childSchemaParsers.Get().(*vibesql.Parser)
+	if total <= 4096 {
+		defer childSchemaParsers.Put(parser)
+	}
+	var base vibesql.Statement
+	if parser.ParseStatement(&base, createTable) != nil || !replicatedChildTableMatches(&base, table, primaryKeys) {
 		return fail()
 	}
-	if err := ValidateClusterSchemaStatement(createTable, base, ClusterSchemaProvisioning); err != nil {
+	if err := ValidateClusterSchemaStatement(createTable, &base, ClusterSchemaProvisioning); err != nil {
 		return fmt.Errorf("%w: %w", ErrReplicatedShardStoreProfile, err)
 	}
 	if len(base.CreateTable.UniqueConstraints) != 0 {
@@ -84,12 +93,7 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			return fmt.Errorf("%w: shard base CREATE TABLE must lower column UNIQUE constraint into a global index relation", ErrReplicatedShardStoreProfile)
 		}
 	}
-	prepared, err := query.PrepareParsedDML(createTable, base)
-	if err != nil {
-		return fail()
-	}
-	definition, err := prepared.LowerTable()
-	prepared.Release()
+	definition, err := query.LowerCreateTable(base.CreateTable)
 	if err != nil {
 		return fail()
 	}
@@ -106,8 +110,8 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 	indexes := make([]indexMeta, 0, len(statements))
 	names := make(map[string]struct{}, len(statements))
 	for _, source := range statements {
-		statement, err := vibesql.ParseStatement(source)
-		if err != nil {
+		var statement vibesql.Statement
+		if parser.ParseStatement(&statement, source) != nil {
 			return fail()
 		}
 		switch {
@@ -117,7 +121,7 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 				if statement.CreateTable.Table != global.Table {
 					continue
 				}
-				if created[i] || len(statement.CreateTable.Columns) != 0 || !replicatedChildTableMatches(statement, global.Table, []string{"/key"}) {
+				if created[i] || len(statement.CreateTable.Columns) != 0 || !replicatedChildTableMatches(&statement, global.Table, []string{"/key"}) {
 					return fail()
 				}
 				created[i], found = true, true
@@ -138,7 +142,9 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			for i, path := range index.Paths {
 				paths[i] = string(path.AppendPointer(nil))
 			}
-			definition := store.IndexDefinition{Name: index.Name, Paths: paths}
+			// The next parse can overwrite even a quoted identifier.
+			name := strings.Clone(index.Name)
+			definition := store.IndexDefinition{Name: name, Paths: paths}
 			if index.Method == indexMethodTin {
 				definition.Kind = store.IndexTin
 			}
@@ -146,7 +152,7 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			if err != nil {
 				return fail()
 			}
-			names[index.Name] = struct{}{}
+			names[name] = struct{}{}
 			indexes = append(indexes, meta)
 		default:
 			return fail()
@@ -171,8 +177,9 @@ func replicatedChildTableMatches(statement *vibesql.Statement, table string, pri
 	if definition.Table != table || definition.IfNotExists || len(definition.PrimaryKey) != len(primaryKeys) || len(primaryKeys) == 0 {
 		return false
 	}
+	var scratch [64]byte
 	for i, pk := range primaryKeys {
-		if definition.PrimaryKey[i] == nil || string(definition.PrimaryKey[i].AppendPointer(nil)) != pk {
+		if definition.PrimaryKey[i] == nil || string(definition.PrimaryKey[i].AppendPointer(scratch[:0])) != pk {
 			return false
 		}
 	}

@@ -145,6 +145,7 @@ type tableMeta struct {
 	PrimaryKeys                []string              `json:"primary_keys,omitempty"`
 	Schema                     *schemaMeta           `json:"schema,omitempty"`
 	Indexes                    []indexMeta           `json:"indexes,omitempty"`
+	Triggers                   []triggerMeta         `json:"triggers,omitempty"`
 	Checks                     []string              `json:"checks,omitempty"`
 	CheckNames                 []string              `json:"check_names,omitempty"`
 	ForeignKeys                []foreignKeyMeta      `json:"foreign_keys,omitempty"`
@@ -405,6 +406,7 @@ type retiredTable struct {
 }
 
 type database struct {
+	triggerFunctions map[string]string
 	procedures       procedureCatalog
 	jobs             dbjob.Registry
 	catalogCommitBuf []byte
@@ -2198,6 +2200,11 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 				if !add(encodedJSONStringBytes(path) + 64) {
 					return size, catalogSizeError(size)
 				}
+			}
+		}
+		for _, tr := range meta.Triggers {
+			if !add(encodedJSONStringBytes(tr.Name) + encodedJSONStringBytes(tr.Function) + encodedJSONStringBytes(tr.Predicate) + encodedJSONStringBytes(tr.Message) + 64) {
+				return size, catalogSizeError(size)
 			}
 		}
 		for _, chk := range meta.Checks {

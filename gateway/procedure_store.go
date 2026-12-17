@@ -1,0 +1,135 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
+)
+
+// DistributedProcedureStore reads a single canonical name at a linearizable
+// cut. LoadProcedure returns immutable bytes, or nil if absent.
+// SwapProcedure compares the entire previous value (nil means absent).
+// Dropping a procedure writes a tombstone so a stale writer can't recreate it.
+type DistributedProcedureStore interface {
+	LoadProcedure(ctx context.Context, name string) ([]byte, error)
+	SwapProcedure(ctx context.Context, name string, old, next []byte) (bool, error)
+}
+
+func procedureID(name string) []byte {
+	digest := sha256.Sum256([]byte(name))
+	return hex.AppendEncode([]byte("schema/procedure/"), digest[:])
+}
+
+func (a *ReplicatedCatalogAuthority) LoadProcedure(ctx context.Context, name string) ([]byte, error) {
+	id := procedureID(name)
+	result, err := a.readRaw(ctx, fixedControlPlaneKey(id), maxReplicatedCatalogBytes)
+	if err != nil || !result.Found {
+		return nil, err
+	}
+	return openTypedControlPlaneDocument(result.Value, id, maxReplicatedCatalogBytes)
+}
+
+func (a *ReplicatedCatalogAuthority) SwapProcedure(ctx context.Context, name string, old, next []byte) (bool, error) {
+	id := procedureID(name)
+	wrap := func(raw []byte) []byte {
+		if len(raw) == 0 {
+			return nil
+		}
+		doc := appendControlPlaneDocumentPrefix(make([]byte, 0, len(raw)+len(id)+controlPlaneEnvelopeBaseBytes), id)
+		return append(append(doc, raw...), '}')
+	}
+	if len(next) == 0 || len(next) > maxReplicatedCatalogBytes-len(id)-controlPlaneEnvelopeBaseBytes || !json.Valid(next) {
+		return false, ErrReplicatedCatalog
+	}
+	return a.swapCatalogDocument(ctx, fixedControlPlaneKey(id), wrap(old), wrap(next))
+}
+
+type procedureRecord struct {
+	Version uint8
+	Name    string
+	// Unique per mutation, even when two CREATEs race with identical text.
+	// PutIfAbsentOrEqual would otherwise treat the loser as a successful retry.
+	Mutation [16]byte
+	Spec     *sqlfunc.FuncSpec
+}
+
+func decodeProcedure(name string, raw []byte) (*sqlfunc.FuncSpec, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var rec procedureRecord
+	if json.Unmarshal(raw, &rec) != nil || rec.Version != 1 || rec.Name != name || rec.Mutation == [16]byte{} ||
+		rec.Spec != nil && (rec.Spec.Name != name || rec.Spec.ReturnType != "void" || rec.Spec.Schema != "") {
+		return nil, ErrReplicatedCatalog
+	}
+	return rec.Spec, nil
+}
+
+// resolveProcedure avoids decoding an unchanged definition on prepared CALL.
+// The cache must be scoped to this name and populated only on successful lookup.
+func (b *PostgreSQLBackend) resolveProcedure(ctx context.Context, schema, name string, cached []byte) ([]byte, *sqlfunc.FuncSpec, error) {
+	name, err := driver.ProcedureName(schema, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if b.ProcedureStore == nil {
+		return nil, nil, sqlStateError{"0A000", "distributed procedure catalog is not configured"}
+	}
+	raw, err := b.ProcedureStore.LoadProcedure(ctx, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(cached) > 0 && bytes.Equal(raw, cached) {
+		return raw, nil, nil
+	}
+	spec, err := decodeProcedure(name, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if spec == nil {
+		return nil, nil, sqlStateError{"42883", "procedure " + name + " does not exist"}
+	}
+	return raw, spec, nil
+}
+
+func (b *PostgreSQLBackend) changeProcedure(ctx context.Context, name string, tree *sqlast.Statement) error {
+	for i := 0; i < 8; i++ {
+		raw, err := b.ProcedureStore.LoadProcedure(ctx, name)
+		if err != nil {
+			return err
+		}
+		old, err := decodeProcedure(name, raw)
+		if err != nil {
+			return err
+		}
+		spec, err := driver.ChangeProcedureDefinition(tree, old)
+		if err != nil || spec == old {
+			return err
+		}
+		rec := procedureRecord{Version: 1, Name: name, Spec: spec}
+		if _, err = rand.Read(rec.Mutation[:]); err != nil {
+			return err
+		}
+		next, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if i == 0 {
+			if err = SealSchemaJob(ctx); err != nil {
+				return err
+			}
+		}
+		ok, err := b.ProcedureStore.SwapProcedure(ctx, name, raw, next)
+		if err != nil || ok {
+			return err
+		}
+	}
+	return sqlStateError{"40001", "concurrent procedure definition changes"}
+}

@@ -227,6 +227,7 @@ func cloneTableMeta(source *tableMeta) *tableMeta {
 			Method: source.Indexes[i].Method,
 		}
 	}
+	clone.Triggers = source.Triggers // Trigger sets are immutable after publication.
 	if len(source.Checks) != 0 {
 		clone.Checks = append([]string(nil), source.Checks...)
 	}

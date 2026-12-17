@@ -815,6 +815,12 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		s.rbacAction = tree.Kind.String()
 		return s, nil
 	}
+	if tree.Kind == sqlast.KindCreateTrigger || tree.Kind == sqlast.KindDropTrigger {
+		s.funcDDL = &preparedWASMFuncDDL{}
+		s.rbacSuperuser = true
+		s.rbacAction = tree.Kind.String()
+		return s, nil
+	}
 	if tree.Kind == sqlast.KindDo {
 		block, err := c.prepareDo(src, tree.Do)
 		if err != nil {

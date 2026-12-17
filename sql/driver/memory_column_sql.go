@@ -145,7 +145,7 @@ func (f *memoryField) encode(op *sqlast.Operand, args []any) (uint64, bool) {
 
 func (t *tempTable) allowsColumnWrite() bool {
 	return !t.syntheticPK && len(t.primaries) <= 1 && t.materialization == nil &&
-		len(t.meta.Checks) == 0 && (len(t.meta.Indexes) == 0 || !tableHasUniqueIndexes(t.asTableWrapper())) &&
+		len(t.meta.Checks)+len(t.meta.Triggers) == 0 && (len(t.meta.Indexes) == 0 || !tableHasUniqueIndexes(t.asTableWrapper())) &&
 		len(t.meta.ForeignKeys) == 0 && len(t.fks) == 0 && t.incoming == 0
 }
 

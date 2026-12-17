@@ -112,6 +112,8 @@ type PostgreSQLBackend struct {
 	// first persistent side effect. Return success only after the serving
 	// catalog is durable.
 	DDL func(context.Context, serviceauthz.Authority, string) error
+	// ProcedureStore is the shared catalog used by distributed CREATE, DROP and CALL.
+	ProcedureStore DistributedProcedureStore
 	// DDLBatch executes an ordered transactional DDL batch serialized under the
 	// DDL owner lock with catalog-generation CAS conflict detection (40001).
 	DDLBatch func(ctx context.Context, actor serviceauthz.Authority, expectedCatalogGen uint64, statements []string) error
@@ -1067,6 +1069,9 @@ func (s *postgresSession) prepare(
 	queryParameterTypes, err := postgresQueryParameterTypes(parameterTypes, parsed.Params())
 	if err != nil {
 		return nil, err
+	}
+	if parsed.Kind == sqlast.KindCall {
+		return s.prepareProcedureCall(ctx, parsed.Call)
 	}
 	if isClusterRBACStatementKind(parsed.Kind) {
 		return s.prepareRBAC(ctx, text, &parsed)

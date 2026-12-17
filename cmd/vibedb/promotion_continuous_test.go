@@ -20,7 +20,7 @@ import (
 )
 
 type promotionWorkload struct {
-	multi, atomic, restart bool
+	multi, atomic, restart, procedure bool
 }
 
 func TestPromotionContinuous(t *testing.T) { testPromotionContinuous(t, promotionWorkload{}) }
@@ -29,6 +29,12 @@ func TestPromotionContinuousMultiTable(t *testing.T) {
 }
 func TestPromotionContinuousAtomic(t *testing.T) {
 	testPromotionContinuous(t, promotionWorkload{multi: true, atomic: true})
+}
+
+// Exercise the deployed catalog and transaction backend through separate
+// client connections, after both groups have replayed the source journal.
+func TestPromotionContinuousProcedure(t *testing.T) {
+	testPromotionContinuous(t, promotionWorkload{multi: true, atomic: true, procedure: true})
 }
 func TestPromotionContinuousResume(t *testing.T) {
 	testPromotionContinuous(t, promotionWorkload{multi: true, atomic: true, restart: true})
@@ -248,7 +254,9 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 		out, err := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", uri, "-c", q).CombinedOutput()
 		return strings.Trim(strings.TrimSpace(string(out)), "\""), err
 	}
+	attempts := 0
 	for i := 0; ; i++ {
+		attempts++
 		out, e := sql(fmt.Sprintf("INSERT INTO dev_local (id,kind) VALUES ('target%d','new')", i))
 		if e == nil {
 			break
@@ -277,6 +285,38 @@ func testPromotionContinuous(t testing.TB, work promotionWorkload) promotionTimi
 			t.Fatalf("missing second table: %v %s", e, out)
 		}
 	}
-	t.Logf("source_commits=%d advance_events=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v", r.count, advances, activeDelay, downtime)
+	t.Logf("source_commits=%d advance_events=%d last_source_ack_to_active=%v last_source_ack_to_first_rf3_ack=%v client_attempts=%d", r.count, advances, activeDelay, downtime, attempts)
+	if work.procedure {
+		for _, q := range []string{
+			`CREATE PROCEDURE post_pair(k TEXT) LANGUAGE SQL AS $$
+			 INSERT INTO dev_local (id,kind) VALUES ($1,'pair');
+			 INSERT INTO dev_second (id,kind) VALUES ($1,'pair');
+			 $$`,
+			"CALL post_pair('posted')",
+		} {
+			if out, err := sql(q); err != nil {
+				t.Fatalf("%s: %v %s", q, err, out)
+			}
+		}
+		for _, table := range []string{"dev_local", "dev_second"} {
+			if out, err := sql("SELECT kind FROM " + table + " WHERE id = 'posted'"); err != nil || out != "pair" {
+				t.Fatalf("%s: %v %s", table, err, out)
+			}
+		}
+		// The second table already has 'second'. A conflict there must
+		// undo the first insert, including across independent connections.
+		if out, err := sql("CALL post_pair('second')"); err == nil {
+			t.Fatalf("duplicate accepted: %s", out)
+		}
+		if out, err := sql("SELECT kind FROM dev_local WHERE id = 'second'"); err != nil || out != "" {
+			t.Fatalf("partial procedure write: %v %s", err, out)
+		}
+		if out, err := sql("DROP PROCEDURE post_pair(TEXT)"); err != nil {
+			t.Fatalf("drop: %v %s", err, out)
+		}
+		if out, err := sql("CALL post_pair('dropped')"); err == nil || !strings.Contains(out, "procedure") {
+			t.Fatalf("dropped CALL: %v %s", err, out)
+		}
+	}
 	return promotionTimings{activeDelay, downtime}
 }

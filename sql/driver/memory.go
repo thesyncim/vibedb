@@ -25,14 +25,15 @@ func OpenMemory() *sql.DB {
 // One physical connection may borrow the catalog at a time. Raising the
 // pool limit must never create a second database or share mutable maps.
 type memoryConnector struct {
-	procedures  procedureCatalog
-	jobs        dbjob.Registry
-	schemaJob   dbjob.Job
-	refreshing  bool
-	stopRefresh atomic.Bool
-	mu          sync.Mutex
-	catalog     *tempCatalog
-	active      bool
+	triggerFunctions map[string]string
+	procedures       procedureCatalog
+	jobs             dbjob.Registry
+	schemaJob        dbjob.Job
+	refreshing       bool
+	stopRefresh      atomic.Bool
+	mu               sync.Mutex
+	catalog          *tempCatalog
+	active           bool
 }
 
 func (m *memoryConnector) Driver() driver.Driver { return Driver{} }
@@ -70,6 +71,12 @@ func prepareMemoryStatement(tree *sqlast.Statement) error {
 	switch tree.Kind {
 	case sqlast.KindCreateTable:
 		tree.CreateTable.Temporary = true
+	case sqlast.KindCreateFunction:
+		if tree.CreateFunction.ReturnType != "TRIGGER" {
+			return fmt.Errorf("vibedb: %s requires a file catalog", tree.Kind)
+		}
+	case sqlast.KindDropFunction:
+	case sqlast.KindCreateTrigger, sqlast.KindDropTrigger:
 	case sqlast.KindCreateProcedure, sqlast.KindDropProcedure, sqlast.KindCall:
 	case sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph, sqlast.KindDo:
 	case sqlast.KindCreateExtension, sqlast.KindDropExtension, sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView:

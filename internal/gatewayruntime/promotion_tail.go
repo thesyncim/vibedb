@@ -35,14 +35,12 @@ func (r *Runtime) runPrivateTail() error {
 		return errors.New("missing promotion pipe")
 	}
 	defer ack.Close()
-	var seq uint64
+	var peer promotionbatch.Peer
+	defer peer.Close()
 	// A replacement may replay part of a cut. Absolute puts/deletes converge
 	// even across a lost ACK. Use a fresh lane to avoid reusing earlier sequences.
-	var lane requestledger.IssuerLane
-	rand.Read(lane[:])
 	tenant := []byte(cfg.PromotionJob)
 	digest := sha256.Sum256(tenant)
-	key := requestledger.RequestKey{Scope: requestledger.ScopeAuthenticated, TenantDigest: digest, Principal: requestledger.PrincipalID(digest[:16]), IssuerEpoch: 1, IssuerLane: lane}
 	var window promotionbatch.Window
 	var targets []gateway.ReplicatedTransactionTarget
 	index := make(map[string]uint32)
@@ -91,44 +89,55 @@ func (r *Runtime) runPrivateTail() error {
 	if len(targets) != len(job.Images) {
 		return errors.New("incomplete promotion routes")
 	}
-	var mutations []replication.Mutation
-	apply := func(id uint32, rows []storeio.RecoveryBatchEntry) error {
-		target := targets[id]
-		for len(rows) > 0 {
-			n := min(len(rows), replicatedstate.MaxDistinctMutations)
-			size := 0
-			mutations = mutations[:0]
-			for i, row := range rows[:n] {
-				size += len(row.Key) + len(row.Value)
-				if i > 0 && size > 64<<10 {
-					n = i
-					break
+	makeWorker := func() func(uint32, []storeio.RecoveryBatchEntry) error {
+		var seq uint64
+		var lane requestledger.IssuerLane
+		rand.Read(lane[:])
+		key := requestledger.RequestKey{Scope: requestledger.ScopeAuthenticated, TenantDigest: digest, Principal: requestledger.PrincipalID(digest[:16]), IssuerEpoch: 1, IssuerLane: lane}
+		var mutations []replication.Mutation
+		return func(id uint32, rows []storeio.RecoveryBatchEntry) error {
+			target := targets[id]
+			for len(rows) > 0 {
+				n := min(len(rows), replicatedstate.MaxDistinctMutations)
+				size := 0
+				mutations = mutations[:0]
+				for i, row := range rows[:n] {
+					size += len(row.Key) + len(row.Value)
+					if i > 0 && size > 64<<10 {
+						n = i
+						break
+					}
+					m := replication.Mutation{Key: row.Key, Value: row.Value, Kind: replication.MutationPut}
+					if row.Kind == storeio.RecoveryRecordKindDelete {
+						m.Kind = replication.MutationDelete
+					} else if row.Kind != storeio.RecoveryRecordKindPut {
+						return storeio.ErrJournalGap
+					}
+					mutations = append(mutations, m)
 				}
-				m := replication.Mutation{Key: row.Key, Value: row.Value, Kind: replication.MutationPut}
-				if row.Kind == storeio.RecoveryRecordKindDelete {
-					m.Kind = replication.MutationDelete
-				} else if row.Kind != storeio.RecoveryRecordKindPut {
-					return storeio.ErrJournalGap
+				target.Batches[0].Mutations = mutations
+				sum, err := replication.TransactionMutationDigest(target.Batches)
+				if err != nil {
+					return err
 				}
-				mutations = append(mutations, m)
+				seq++
+				key.IssuerSequence = seq
+				copy(key.Request[:], lane[:])
+				binary.LittleEndian.PutUint64(key.Request[8:], seq)
+				result, err := r.replicated.DirectMutate(ctx, gateway.ReplicatedDirectMutation{Key: key, Tenant: tenant, RequestDigest: replication.Digest(sum), Target: target})
+				clear(mutations)
+				if err != nil || !result.Committed || result.ResultCode != replicatedstate.ResultApplied {
+					return errors.Join(fmt.Errorf("promotion group %v result %d", target.Route.Group.GroupID, result.ResultCode), err)
+				}
+				rows = rows[n:]
 			}
-			target.Batches[0].Mutations = mutations
-			sum, err := replication.TransactionMutationDigest(target.Batches)
-			if err != nil {
-				return err
-			}
-			seq++
-			key.IssuerSequence = seq
-			copy(key.Request[:], lane[:])
-			binary.LittleEndian.PutUint64(key.Request[8:], seq)
-			result, err := r.replicated.DirectMutate(ctx, gateway.ReplicatedDirectMutation{Key: key, Tenant: tenant, RequestDigest: replication.Digest(sum), Target: target})
-			clear(mutations)
-			if err != nil || !result.Committed || result.ResultCode != replicatedstate.ResultApplied {
-				return errors.Join(fmt.Errorf("promotion group %v result %d", target.Route.Group.GroupID, result.ResultCode), err)
-			}
-			rows = rows[n:]
+			return nil
 		}
-		return nil
+	}
+	apply := makeWorker()
+	var second func(uint32, []storeio.RecoveryBatchEntry) error
+	if len(targets) > 1 {
+		second = makeWorker()
 	}
 	visit := func(name string, rows []storeio.RecoveryBatchEntry) error {
 		id, ok := index[name]
@@ -164,7 +173,7 @@ func (r *Runtime) runPrivateTail() error {
 			if err = changes.Visit(filepath.Join(filepath.Dir(job.Root), "mirror"), from, to, visit); err != nil {
 				return err
 			}
-			if err = window.Flush(apply); err != nil {
+			if err = peer.Flush(&window, apply, second); err != nil {
 				return err
 			}
 			if _, err = ack.Write([]byte{2}); err != nil {

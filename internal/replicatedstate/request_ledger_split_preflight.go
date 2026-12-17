@@ -30,7 +30,7 @@ func (m *Machine) ValidateLedgerSplitTarget(binding Binding, image RequestLedger
 			return zero, ErrWrongBinding
 		}
 	}
-	if image.ResidentBytes > m.options.RequestLedgerCapacityBytes-m.options.RequestLedgerCleanupReserveBytes {
+	if !m.ledgerImageFits(image) {
 		return zero, ErrInvalidOptions
 	}
 	id := m.system.Table.StoreLineage()
@@ -58,4 +58,10 @@ func (m *Machine) PreStageRequestLedgerSplit(ctx context.Context, source *Machin
 	}
 	_, err = m.importLedgerSplit(ctx, pair, routegate.DrainRecord{}, j, lhs, rhs, scratch, true)
 	return err
+}
+
+// Account for the imported clients' prepaid ACKs as well as materialized rows.
+func (m *Machine) ledgerImageFits(image RequestLedgerSplitImage) bool {
+	capacity, cleanup := m.options.RequestLedgerCapacityBytes, m.options.RequestLedgerCleanupReserveBytes
+	return capacity > cleanup && image.ResidentBytes <= capacity-cleanup && image.ReservedBytes <= capacity-cleanup-image.ResidentBytes
 }

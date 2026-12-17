@@ -448,15 +448,26 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			return p.errHere("expected RETURNS after function parameter list")
 		}
 		p.advance() // RETURNS
-		retType, err := p.parseFunctionTypeName()
-		if err != nil {
-			return err
+		if tokenTextEqual(p.tok, "TRIGGER") {
+			if len(params) != 0 {
+				return p.featureNotSupportedHere("trigger functions take no declared arguments")
+			}
+			p.createFunc.ReturnType = "TRIGGER"
+			p.advance()
+		} else {
+			retType, err := p.parseFunctionTypeName()
+			if err != nil {
+				return err
+			}
+			p.createFunc.ReturnType = retType
 		}
-		p.createFunc.ReturnType = retType
 	}
 
 	var hasLang, hasAs, hasSymbol, explicitStrict bool
 	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
+		if p.createFunc.ReturnType == "TRIGGER" && !tokenTextEqual(p.tok, "LANGUAGE") && !p.atKeyword(kwAs) {
+			return p.featureNotSupportedHere("unsupported trigger function attribute")
+		}
 		if procedure && !tokenTextEqual(p.tok, "LANGUAGE") && !p.atKeyword(kwAs) {
 			return p.featureNotSupportedHere("unsupported procedure attribute")
 		}
@@ -472,6 +483,9 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			lang := strings.ToLower(p.internToken(p.tok))
 			langPos := p.tok.pos
 			p.advance()
+			if p.createFunc.ReturnType == "TRIGGER" && lang != "plpgsql" {
+				return newFeatureNotSupportedError(p.lx.src, langPos, "trigger functions require LANGUAGE plpgsql")
+			}
 			if lang != "wasm" && lang != "sql" && lang != "plpgsql" {
 				return newFeatureNotSupportedError(p.lx.src, langPos, "CREATE FUNCTION only supports LANGUAGE wasm, sql, or plpgsql")
 			}

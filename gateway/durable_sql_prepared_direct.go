@@ -522,7 +522,7 @@ func (executor *DurableSQLRequestExecutor) RetainsDirectPlan(plan *DurableSQLDir
 	return current.Command.OwnershipEpoch > old.Command.OwnershipEpoch && directMutationRouteAdvanceAllowed(old, current)
 }
 
-// Only a direct descendant with the original logical and security fences
+// Only a certified descendant with the original logical and security fences
 // authorizes a receipt lookup after the source has left the directory.
 func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
 	if s == nil || !validReplicatedRoute(old) {
@@ -534,21 +534,23 @@ func (s *Snapshot) certifiesDirectSplit(old ReplicatedRoute) bool {
 	return s.visitDirectChildren(old, nil)
 }
 
-// Only certified immediate children hold archives for this parent. Looking
-// for a positive receipt does not give a child authority to apply a retry.
+// Check each split certificate before trying a surviving receipt holder.
+// Looking for a positive receipt never grants authority to apply a retry.
 func (s *Snapshot) visitDirectChildren(old ReplicatedRoute, visit func(ReplicatedEndpoint) bool) bool {
 	for i := range s.replicatedShards {
 		child := &s.replicatedShards[i]
 		o := child.splitOrigin
-		if o == nil || o.ParentGroup != old.Group || s.config.Manifests[child.manifest].Distribution() != old.Distribution ||
-			o.SchemaGeneration != old.Command.SchemaGeneration || o.RelationManifestDigest != old.Command.RelationManifestDigest ||
+		if o == nil || s.config.Manifests[child.manifest].Distribution() != old.Distribution ||
+			o.SchemaGeneration != old.Command.SchemaGeneration ||
 			child.logicalSchema != old.LogicalSchemaDigest || child.command.SchemaGeneration != old.Command.SchemaGeneration ||
 			child.command.ActivePolicyGeneration != old.Command.ActivePolicyGeneration || child.command.ProtectionEpoch != old.Command.ProtectionEpoch {
 			continue
 		}
-		r, l, f := o.ChildAuthority(old.RangeIdentity, old.LineageDigest, old.ForwardingRuleDigest)
-		if r == child.rangeIdentity && l == child.lineageDigest && f == child.forwardingDigest {
+		if hints, ok := o.receiptAuthority(old, child); ok {
 			if visit == nil {
+				return true
+			}
+			if s.visitReceiptHolders(hints, visit) {
 				return true
 			}
 			for _, endpoint := range s.replicatedReplicas[child.replicaBase : int(child.replicaBase)+int(child.replicaCount)] {

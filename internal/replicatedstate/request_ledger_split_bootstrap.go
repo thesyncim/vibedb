@@ -91,10 +91,10 @@ func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplit
 	default:
 		return zero, ErrWrongBinding
 	}
-	if m.options.RequestLedgerRange != image.Child || image.OpenRequests != 0 || image.ReservedBytes != 0 {
+	if m.options.RequestLedgerRange != image.Child || (!private && image.OpenRequests != 0) {
 		return zero, ErrWrongBinding
 	}
-	if image.ResidentBytes > m.options.RequestLedgerCapacityBytes-m.options.RequestLedgerCleanupReserveBytes {
+	if !m.ledgerImageFits(image) {
 		return zero, ErrInvalidOptions
 	}
 	proof := RequestLedgerBootstrapProof{store: m.system.Table.StoreLineage(), image: image, drain: drain, binding: SplitCaptureBindingDigest(m.state.Binding)}
@@ -131,7 +131,7 @@ func (m *Machine) importLedgerSplit(ctx context.Context, pair RequestLedgerSplit
 	} else if private || m.routeGate.Status() != status {
 		return zero, ErrInconsistentSnapshot
 	}
-	if m.state.RequestLedgerRows != image.Rows || m.state.RequestLedgerResidentBytes != image.ResidentBytes || m.state.RequestLedgerReservedBytes != 0 || m.state.RequestLedgerAckRows != image.AckRows || m.state.RequestLedgerAckBytes != image.AckBytes {
+	if m.state.RequestLedgerRows != image.Rows || m.state.RequestLedgerResidentBytes != image.ResidentBytes || m.state.RequestLedgerReservedBytes != image.ReservedBytes || m.state.RequestLedgerAckRows != image.AckRows || m.state.RequestLedgerAckBytes != image.AckBytes {
 		return zero, ErrInconsistentSnapshot
 	}
 	if !scratch.witnessed(m, image, status) {

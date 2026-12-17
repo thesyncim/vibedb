@@ -380,6 +380,9 @@ func retainedReplicatedMetadataBytes(
 	for _, shard := range shards {
 		if shard.splitOrigin != nil {
 			retained += uint64(unsafe.Sizeof(ReplicatedSplitOrigin{}))
+			if path := shard.splitOrigin.receipts; path != nil {
+				retained += uint64(unsafe.Sizeof(*path)) + uint64(cap(path.raw))
+			}
 		}
 	}
 	return retained

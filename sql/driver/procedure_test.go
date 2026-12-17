@@ -4,7 +4,53 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+
+	ast "github.com/thesyncim/vibedb/sql"
 )
+
+func TestProcedureSharedPlan(t *testing.T) {
+	parse := func(src string) *ast.Statement {
+		t.Helper()
+		tree, err := ast.ParseStatement(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tree
+	}
+	create := parse(`CREATE PROCEDURE log_change(k INTEGER, v TEXT) LANGUAGE SQL AS $$
+		INSERT INTO log_entries(before_text, after_text, id) VALUES ($2, '$1', $1);
+		UPDATE notes SET body = $2, title = $2 WHERE id = $1;
+	$$`)
+	def, err := ChangeProcedureDefinition(create, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unchanged, err := ChangeProcedureDefinition(parse("DROP PROCEDURE IF EXISTS log_change(TEXT)"), def)
+	if err != nil || unchanged != def {
+		t.Fatalf("mismatched IF EXISTS changed definition: %v, %v", unchanged, err)
+	}
+	p, err := CompileProcedure(*def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Steps() != 2 || p.StepParams(0) != 2 || p.StepParams(1) != 3 {
+		t.Fatal("unexpected procedure plan")
+	}
+	var values [8]any
+	if err := p.BindCall(t.Context(), parse("CALL log_change(?, ?)").Call, []any{int64(42), "edited"}, &values); err != nil {
+		t.Fatal(err)
+	}
+	var scratch [3]any
+	if got := p.BindStep(0, &values, scratch[:]); len(got) != 2 || got[0] != "edited" || got[1] != int64(42) {
+		t.Fatalf("insert bindings: %v", got)
+	}
+	if got := p.BindStep(1, &values, scratch[:]); len(got) != 3 || got[0] != "edited" || got[1] != "edited" || got[2] != int64(42) {
+		t.Fatalf("update bindings: %v", got)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { p.BindStep(1, &values, scratch[:]) }); allocs != 0 {
+		t.Fatalf("binding allocated %g objects", allocs)
+	}
+}
 
 func TestProcedure(t *testing.T) {
 	for _, mode := range []string{"memory", "file"} {

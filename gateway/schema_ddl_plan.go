@@ -839,7 +839,7 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 	if !replicatedSchemaColumnsMatch(declared.Columns, d.Table.Columns) {
 		return ErrSchemaRollout
 	}
-	if !replicatedSchemaChecksMatch(declared.Checks, d.Table.Checks) {
+	if len(d.Table.Triggers)+len(declared.Triggers) != 0 || !replicatedSchemaChecksMatch(declared.Checks, d.Table.Checks) {
 		return ErrSchemaRollout
 	}
 	count := 0

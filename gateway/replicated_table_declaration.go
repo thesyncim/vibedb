@@ -221,6 +221,7 @@ func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
 	info.PrimaryKeys = slices.Clone(info.PrimaryKeys)
 	info.Columns = slices.Clone(info.Columns)
 	info.Checks = slices.Clone(info.Checks)
+	info.Triggers = slices.Clone(info.Triggers)
 	info.CheckNames = slices.Clone(info.CheckNames)
 	info.ForeignKeys = slices.Clone(info.ForeignKeys)
 	return info, true

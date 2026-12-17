@@ -811,8 +811,12 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 	if prepared == nil {
 		return nil, fmt.Errorf("vibedb: missing prepared function DDL")
 	}
-	if c.tx != nil {
+	if c.inActiveTx() {
 		return nil, ErrDDLInTransaction
+	}
+	if c.memory != nil {
+		_, err := c.changeTriggerFunctionLocked(prepared)
+		return result{}, err
 	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
 		return nil, err
@@ -827,6 +831,9 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 	reg, err := c.db.wasmFuncRegistryLocked()
 	if err != nil {
 		return nil, err
+	}
+	if handled, err := c.changeTriggerFunctionLocked(prepared); handled || err != nil {
+		return result{}, err
 	}
 
 	reg.mu.Lock()

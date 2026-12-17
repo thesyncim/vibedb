@@ -322,8 +322,8 @@ func (runtime *Runtime) open() error {
 			var open ReceiptOpener
 			if config.ReplicaControlManifestPath != "" {
 				// openReplicaControl installs the shared pool before serving.
-				open = func(ctx context.Context, endpoint gateway.ReplicatedEndpoint) (rafttransport.PeerConnection, error) {
-					return runtime.controlOpener.OpenShardControlEndpoint(ctx, endpoint)
+				open = func(ctx context.Context, endpoint gateway.ReplicatedEndpoint, until time.Time) (rafttransport.PeerConnection, error) {
+					return runtime.controlOpener.openControlEndpointUntil(ctx, endpoint, until)
 				}
 			}
 			lookup = config.LocalCommit(open)

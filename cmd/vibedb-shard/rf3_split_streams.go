@@ -118,13 +118,13 @@ func (opener *rf3SplitStreamOpener) open(
 		<-opener.slots
 		return nil, err
 	}
-	return &rf3BoundedSplitConnection{PeerConnection: connection, release: func() { <-opener.slots }}, nil
+	return &rf3BoundedSplitConnection{PeerConnection: connection, slots: opener.slots}, nil
 }
 
 type rf3BoundedSplitConnection struct {
 	rafttransport.PeerConnection
-	once    sync.Once
-	release func()
+	once  sync.Once
+	slots <-chan struct{}
 }
 
 func (connection *rf3BoundedSplitConnection) Close() error {
@@ -132,7 +132,7 @@ func (connection *rf3BoundedSplitConnection) Close() error {
 		return nil
 	}
 	err := connection.PeerConnection.Close()
-	connection.once.Do(connection.release)
+	connection.once.Do(func() { <-connection.slots })
 	return err
 }
 

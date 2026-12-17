@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -62,22 +64,60 @@ func (m *Machine) ledgerFrozen() bool {
 		d.Identity == ledgerFreezeIdentity(m.options.RequestLedgerRange, d.Binding, d.Epoch)
 }
 
-// Block new freezes with any outstanding head. Each head, including a
-// terminal awaiting GC, retains a reservation for its eventual ACK.
 // A permanent drain can never release, even if a stale controller retries
 // cleanup after ownership has moved. Other route-gate identities are unchanged.
-func (m *Machine) refuseLedgerFreeze(c routegate.Command, class replication.CommandAuthorityClass, s State) bool {
+func (m *Machine) refuseLedgerFreeze(c routegate.Command, class replication.CommandAuthorityClass, s State, system pointSnapshot) (bool, error) {
 	if string(c.Identity[:8]) == ledgerRootDomain {
-		return true
+		return true, nil
 	}
 	if string(c.Identity[:8]) != ledgerFreezeDomain {
-		return false
+		return false, nil
 	}
 	r := m.options.RequestLedgerRange
-	return class != replication.CommandAuthorityTopology || !r.enabled() ||
-		c.Operation != routegate.OperationBeginExclusive || s.RequestLedgerReservedBytes != 0 ||
-		s.ActiveExecutionPinCount != 0 || s.ActiveTransactionCount != 0 ||
-		c.Identity != ledgerFreezeIdentity(r, c.Binding, c.Epoch)
+	if class != replication.CommandAuthorityTopology || !r.enabled() ||
+		c.Operation != routegate.OperationBeginExclusive || s.ActiveExecutionPinCount != 0 || s.ActiveTransactionCount != 0 ||
+		c.Identity != ledgerFreezeIdentity(r, c.Binding, c.Epoch) {
+		return true, nil
+	}
+	// Every head prepays an ACK. A terminal head can carry that reservation
+	// to its successor without carrying execution authority. Seek the first
+	// open-request key instead of waiting for disconnected clients to ACK.
+	if s.RequestLedgerReservedBytes == 0 {
+		return false, nil
+	}
+	return m.hasOpenLedgerRequest(system)
+}
+
+var ledgerOpenPrefix = [...]byte{requestledger.OpenRequestStoragePrefix}
+
+// Route gates are planned outside logical batches. A live apply owns the
+// machine lock, so the system lease sees precisely the command's input cut.
+func (m *Machine) hasOpenLedgerRequest(system pointSnapshot) (bool, error) {
+	if system.overlay != nil {
+		return false, ErrInconsistentSnapshot
+	}
+	snap := system.value
+	if system.live != nil {
+		if system.live != m.system.Table {
+			return false, ErrInconsistentSnapshot
+		}
+		var err error
+		snap, err = m.executionPinReadCutLocked()
+		if err != nil {
+			return false, err
+		}
+	}
+	err := snap.RangePrefixRaw(ledgerOpenPrefix[:], func(_, _ []byte) error {
+		return errStopOpenRequestScan
+	})
+	found := errors.Is(err, errStopOpenRequestScan)
+	if found {
+		err = nil
+	}
+	if system.live != nil {
+		err = errors.Join(err, m.applyCut.Close())
+	}
+	return found, err
 }
 
 // FrozenRequestLedgerSplit verifies the durable transfer and the irreversible

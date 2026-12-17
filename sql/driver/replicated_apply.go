@@ -1527,7 +1527,7 @@ func (v *replicatedSQLMutationValidator) ValidatePut(
 			return replicatedSchemaValidation(err)
 		}
 	}
-	if v.meta != nil && len(v.meta.Checks) != 0 {
+	if v.meta != nil && len(v.meta.Checks)+len(v.meta.Triggers) != 0 {
 		if err := validateCheckConstraints(v.meta, value); err != nil {
 			if errors.Is(err, ErrCheckViolation) {
 				return replicatedstate.MutationValidationType
@@ -1584,7 +1584,7 @@ func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
 			return replicatedSchemaValidation(err)
 		}
 	}
-	if v.meta != nil && len(v.meta.Checks) != 0 {
+	if v.meta != nil && len(v.meta.Checks)+len(v.meta.Triggers) != 0 {
 		if err := validateCheckConstraints(v.meta, value); err != nil {
 			if errors.Is(err, ErrCheckViolation) {
 				return replicatedstate.MutationValidationType

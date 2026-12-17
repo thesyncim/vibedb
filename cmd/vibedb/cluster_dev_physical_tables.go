@@ -80,7 +80,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 		if err := reserveDevPhysicalTablePlans(cluster, inventory); err != nil {
 			return err
 		}
-		raw, err := vibejson.Marshal(&inventory)
+		raw, err := marshalDevManifest(&inventory)
 		if err != nil {
 			return err
 		}
@@ -142,7 +142,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 			if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
 				table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
 				inventory.Tables[tableIndex] = table
-				raw, marshalErr := vibejson.Marshal(&inventory)
+				raw, marshalErr := marshalDevManifest(&inventory)
 				if marshalErr != nil {
 					return fmt.Errorf("%w: physical table %q inventory upgrade: %v", errDevCluster, table.Table, marshalErr)
 				}
@@ -178,7 +178,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 				if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
 					table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
 					inventory.Tables[tableIndex] = table
-					raw, marshalErr := vibejson.Marshal(&inventory)
+					raw, marshalErr := marshalDevManifest(&inventory)
 					if marshalErr != nil {
 						return fmt.Errorf("%w: physical table %q inventory upgrade: %v", errDevCluster, table.Table, marshalErr)
 					}
@@ -412,7 +412,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 				prepare.Members[peerIndex].NativeAddress = peer.Native
 			}
 		}
-		raw, err := vibejson.Marshal(&prepare)
+		raw, err := marshalDevManifest(&prepare)
 		if err != nil {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d preparation encode: %v", errDevCluster, table.Table, index+1, err)
 		}
@@ -705,7 +705,7 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 			ChildRoot: filepath.Join(devMemberRoot(member), "split-children")})
 	}
 	sort.Slice(source.Replicas, func(left, right int) bool { return source.Replicas[left].Node < source.Replicas[right].Node })
-	return vibejson.Marshal(&source)
+	return marshalDevManifest(&source)
 }
 
 func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table devTableProvision, members []devClusterMember, group raftmember.GroupKey, nested bool) error {
@@ -730,7 +730,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 	if err := vibejson.Unmarshal(sourceRaw, &source); err != nil {
 		return errors.Join(errDevCluster, err)
 	}
-	canonical, err := vibejson.Marshal(&source)
+	canonical, err := marshalDevManifest(&source)
 	if err != nil || !bytes.Equal(canonical, sourceRaw) || len(source.Replicas) != devClusterRF3 ||
 		source.ClusterID != group.ClusterID || source.ClusterIncarnation != group.ClusterIncarnation ||
 		source.TopologyRecoveryEpoch != group.TopologyRecoveryEpoch || source.ShardIncarnation != group.ShardIncarnation ||
@@ -769,7 +769,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		if err := vibejson.Unmarshal(prepareRaw, &prepare); err != nil {
 			return errors.Join(errDevCluster, err)
 		}
-		canonicalPrepare, marshalErr := vibejson.Marshal(&prepare)
+		canonicalPrepare, marshalErr := marshalDevManifest(&prepare)
 		if marshalErr != nil || !bytes.Equal(canonicalPrepare, prepareRaw) ||
 			prepare.Root != devMemberRoot(member) || prepare.MemberID != member.Member || prepare.StoreID != member.Store ||
 			prepare.Table != table.Table || prepare.CreateTable != table.CreateTable || prepare.Distribution != table.distribution() ||
@@ -1095,7 +1095,7 @@ func updateDevPhysicalGatewayCatalogs(cluster devClusterManifest, catalogs []str
 	if catalogs == nil {
 		catalogs = []string{}
 	}
-	raw, err := vibejson.Marshal(&catalogs)
+	raw, err := marshalDevManifest(&catalogs)
 	if err != nil {
 		return err
 	}
@@ -1103,7 +1103,7 @@ func updateDevPhysicalGatewayCatalogs(cluster devClusterManifest, catalogs []str
 }
 
 func persistDevPhysicalClusterManifest(root string, cluster devClusterManifest) error {
-	raw, err := vibejson.Marshal(&cluster)
+	raw, err := marshalDevManifest(&cluster)
 	if err != nil {
 		return err
 	}

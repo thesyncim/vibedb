@@ -78,6 +78,22 @@ func NewForTraffic(traffic rafttransport.TrafficClass, routes ...Route) (*Mux, e
 }
 
 func (mux *Mux) Serve(ctx context.Context, connection rafttransport.PeerConnection) error {
+	return mux.serve(ctx, connection, new(replayConnection), false)
+}
+
+// StreamDispatch reuses discriminator state for a serial control stream.
+// The owner must close the connection on cancellation throughout dispatch.
+type StreamDispatch struct{ replay replayConnection }
+
+func NewStreamDispatch(connection rafttransport.PeerConnection) *StreamDispatch {
+	return &StreamDispatch{replay: replayConnection{PeerConnection: connection}}
+}
+
+func (d *StreamDispatch) Serve(ctx context.Context, mux *Mux) error {
+	return mux.serve(ctx, d.replay.PeerConnection, &d.replay, true)
+}
+
+func (mux *Mux) serve(ctx context.Context, connection rafttransport.PeerConnection, wrapped *replayConnection, outerCancellation bool) error {
 	if mux == nil || ctx == nil || connection == nil ||
 		connection.TrafficClass() != mux.traffic {
 		if connection != nil {
@@ -100,8 +116,11 @@ func (mux *Mux) Serve(ctx context.Context, connection rafttransport.PeerConnecti
 		_ = connection.Close()
 		return errors.Join(ErrMux, err)
 	}
-	wrapped := &replayConnection{PeerConnection: connection, done: ctx.Done()}
-	if wrapped.done != nil {
+	if !outerCancellation {
+		wrapped.PeerConnection = connection
+	}
+	wrapped.done, wrapped.offset = ctx.Done(), 0
+	if wrapped.done != nil && !outerCancellation {
 		stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 		defer stop()
 	}

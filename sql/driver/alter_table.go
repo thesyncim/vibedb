@@ -79,6 +79,9 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		return fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
+	if len(t.meta.Triggers) > 0 {
+		return errTriggerDependency
+	}
 	switch definition.Action {
 	case sqlast.AlterAddColumn:
 		schema, noOp, err := compileAddedColumnSchema(

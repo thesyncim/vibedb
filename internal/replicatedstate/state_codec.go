@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -539,10 +540,11 @@ func validateStateRecord(state State) error {
 			state.SessionSlotCount != 0 || state.SessionEpochHighWater != 0 ||
 			state.AuthorityBindingCount != 0 || state.ExecutionSessionLapseCount != 0 ||
 			stateHasTransactions(state) ||
-			// A privately bootstrapped split may carry issuer history and
-			// tombstones, never an outstanding request reservation. Open
-			// audits the exact ledger range and counters against its rows.
-			state.RequestLedgerReservedBytes != 0 ||
+			// A successor can inherit prepaid ACKs for terminal heads. Each
+			// needs at least a head, continuation and terminal. Open checks
+			// the release gate, exact bytes and absence of open requests.
+			state.RequestLedgerReservedBytes%(requestledger.FixedStorageKeyBytes+requestledger.AckRecordBytes) != 0 ||
+			state.RequestLedgerReservedBytes/(requestledger.FixedStorageKeyBytes+requestledger.AckRecordBytes) > state.RequestLedgerRows/3 ||
 			stateHasExecutionPins(state) ||
 			state.LastEntryDigest != state.BootstrapDigest {
 			return fmt.Errorf("%w: invalid static snapshot state", ErrStateCorrupt)

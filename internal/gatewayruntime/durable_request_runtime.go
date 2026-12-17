@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -20,7 +21,7 @@ var durableRequestServiceTenant = [...]byte{
 }
 
 // ReceiptOpener borrows an authenticated stream from the gateway control pool.
-type ReceiptOpener func(context.Context, gateway.ReplicatedEndpoint) (rafttransport.PeerConnection, error)
+type ReceiptOpener func(context.Context, gateway.ReplicatedEndpoint, time.Time) (rafttransport.PeerConnection, error)
 
 type replicatedDurableRuntimeOptions struct {
 	LocalCommit    gateway.DirectCommitLookup

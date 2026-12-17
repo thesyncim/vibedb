@@ -314,6 +314,31 @@ func TestDurableSQLPreparedDirectRecoversLostReplyOnAdvancedFence(t *testing.T) 
 	if err != nil || attempts != 2 || result.Result == nil || result.Result.RowsAffected != 1 || !delayedClient.rejectNextProposal || client.state.Applied != before {
 		t.Fatalf("remote archive after first voter failure: %d attempts, %v", attempts, err)
 	}
+	// Neither ancestor is left in the catalog. Recover from the surviving
+	// voter's original archive using only the leaf descriptor.
+	leaf := successor
+	for i := byte(2); i <= 4; i++ {
+		parent := leaf
+		leaf.Group.GroupID[0] = old.Group.GroupID[0] ^ i
+		leaf.Group.ShardIncarnation[0] = old.Group.ShardIncarnation[0] ^ i
+		link := *o
+		link.ParentGroup = parent.Group
+		link.Operation[0], link.CutoverDigest[0] = i, i+1
+		link.RelationManifestDigest = parent.Command.RelationManifestDigest
+		link.InheritReceipts(parent)
+		leaf.SplitOrigin = &link
+		leaf.RangeIdentity, leaf.LineageDigest, leaf.ForwardingRuleDigest = link.ChildAuthority(parent.RangeIdentity, parent.LineageDigest, parent.ForwardingRuleDigest)
+	}
+	nested, err := NewSnapshotWithReplicatedTableMetadata(nextConfig, currentEndpoints, 7, nil, nil, []ReplicatedShardDescriptor{leaf}, []ReplicatedTableProfile{profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner.catalog = NewCatalogHolder(nested)
+	attempts = 0
+	result, err = executor.ExecutePreparedDirect(ctx, key, tenant, queries, plan, true)
+	if err != nil || attempts != 2 || result.Result == nil || result.Result.RowsAffected != 1 || !delayedClient.rejectNextProposal || client.state.Applied != before {
+		t.Fatalf("nested archive: %d attempts, %v", attempts, err)
+	}
 	executor.localCommit = func(context.Context, replication.CommandView, [32]byte, ReplicatedEndpoint) (int64, bool) {
 		return 0, false
 	}

@@ -1734,6 +1734,13 @@ func scanSessionSystemSnapshot(
 	if err := ledgerScan.finish(state); err != nil {
 		return State{}, false, 0, 0, 0, nil, err
 	}
+	if state.LastKind == RecordStaticSnapshot && state.RequestLedgerReservedBytes != 0 {
+		d := routeGateStatus.Drain
+		if ledgerScan.actualOpenRequests != 0 || !routeGateHeadPresent || d.State != routegate.DrainReleased ||
+			string(d.Identity[:8]) != ledgerRootDomain || d.Binding != routegate.Binding(SplitCaptureBindingDigest(state.Binding)) {
+			return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: unauthenticated ledger reservation", ErrStateCorrupt)
+		}
+	}
 	if !statePresent {
 		if sessionCount != 0 || slotCount != 0 || authorityCount != 0 || routeGateHeadPresent ||
 			len(routeGateRecords) != 0 || routeGateResultCount != 0 {

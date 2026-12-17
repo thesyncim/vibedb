@@ -3653,6 +3653,11 @@ func (c *conn) updateLockedReturning(
 	if err != nil {
 		return nil, err
 	}
+	if len(keys) > 0 {
+		if err := validateCheckConstraints(t.meta, document); err != nil {
+			return nil, err
+		}
+	}
 	if !isSyntheticRowID(t.meta.PrimaryKey) {
 		var newKey string
 		if len(t.primaries) <= 1 {

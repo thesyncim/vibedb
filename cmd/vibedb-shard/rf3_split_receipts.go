@@ -142,9 +142,13 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
+	r := inv.reader(group)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err = root.Rename(tmp, name); err != nil {
 		return err
 	}
+	r.reset()
 	dir, err := root.Open(".")
 	if err != nil {
 		return err
@@ -152,13 +156,53 @@ func (inv *rf3AdoptedGroupInventory) archiveSplitReceipts(group raftmember.Group
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+// A small direct-mapped cache bounds open descriptors. Archive files are
+// immutable until replacement by archiveSplitReceipts, which takes the same
+// slot lock before publishing and invalidates the old handle.
+type receiptReader struct {
+	mu    sync.Mutex
+	group raftmember.GroupKey
+	f     *os.File
+	size  int64
+}
+
+func (inv *rf3AdoptedGroupInventory) reader(g raftmember.GroupKey) *receiptReader {
+	return &inv.readers[int(g.GroupID[0]^g.GroupID[15])%len(inv.readers)]
+}
+
+func (r *receiptReader) reset() {
+	if r.f != nil {
+		_ = r.f.Close()
+		r.f = nil
+	}
+}
+
 func (inv *rf3AdoptedGroupInventory) splitCommitReceipt(group raftmember.GroupKey, cmd replication.CommandView, manifest [32]byte) (int64, bool) {
-	f, size := inv.openSplitReceipts(group)
-	if f == nil {
+	q, ok := replicatedstate.NewSplitReceiptChallenge(cmd, manifest)
+	if !ok {
 		return 0, false
 	}
-	defer f.Close()
-	return replicatedstate.SplitCommitReceipt(f, size, cmd, manifest)
+	buf := receiptBuffers.Get().(*receiptLookupBuffers)
+	defer receiptBuffers.Put(buf)
+	return inv.lookupReceipt(group, q, &buf.proof)
+}
+
+func (inv *rf3AdoptedGroupInventory) lookupReceipt(group raftmember.GroupKey, q replicatedstate.SplitReceiptChallenge, dst *replicatedstate.SplitReceiptProof) (int64, bool) {
+	if inv == nil {
+		return 0, false
+	}
+	r := inv.reader(group)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f == nil || r.group != group {
+		r.reset()
+		r.f, r.size = inv.openSplitReceipts(group)
+		if r.f == nil {
+			return 0, false
+		}
+		r.group = group
+	}
+	return q.Lookup(r.f, r.size, dst)
 }
 
 func (inv *rf3AdoptedGroupInventory) openSplitReceipts(group raftmember.GroupKey) (*os.File, int64) {

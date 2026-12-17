@@ -1813,8 +1813,10 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	}
 	if s.funcDDL != nil {
 		switch s.tree.Kind {
+		case sqlast.KindCreateTrigger, sqlast.KindDropTrigger:
+			return s.conn.changeTrigger(ctx, s.tree)
 		case sqlast.KindCreateProcedure, sqlast.KindDropProcedure:
-			return s.conn.changeProcedure(s.tree)
+			return s.conn.changeProcedure(ctx, s.tree)
 		case sqlast.KindCall:
 			return s.execCall(ctx, args)
 		case sqlast.KindDo:

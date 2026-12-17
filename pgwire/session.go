@@ -3851,6 +3851,10 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "CREATE FUNCTION"...)
 	case sqlast.KindDropFunction:
 		return append(dst, "DROP FUNCTION"...)
+	case sqlast.KindCreateTrigger:
+		return append(dst, "CREATE TRIGGER"...)
+	case sqlast.KindDropTrigger:
+		return append(dst, "DROP TRIGGER"...)
 	case sqlast.KindComment:
 		return append(dst, "COMMENT"...)
 	case sqlast.KindAlterOwner:
@@ -3961,6 +3965,7 @@ func runtimeKindIsDDL(kind sqlast.Kind) bool {
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
 		sqlast.KindCreateExtension, sqlast.KindDropExtension,
 		sqlast.KindCreateFunction, sqlast.KindDropFunction, sqlast.KindCreateProcedure, sqlast.KindDropProcedure,
+		sqlast.KindCreateTrigger, sqlast.KindDropTrigger,
 		sqlast.KindComment, sqlast.KindAlterOwner,
 		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
 		return true

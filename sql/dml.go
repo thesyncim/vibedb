@@ -105,6 +105,8 @@ const (
 	KindCall
 	// KindDo runs an anonymous PL/pgSQL block.
 	KindDo
+	KindCreateTrigger
+	KindDropTrigger
 )
 
 // String answers the statement's leading keyword.
@@ -176,6 +178,10 @@ func (k Kind) String() string {
 		return "CALL"
 	case KindDo:
 		return "DO"
+	case KindCreateTrigger:
+		return "CREATE TRIGGER"
+	case KindDropTrigger:
+		return "DROP TRIGGER"
 	case KindCreateFunction:
 		return "CREATE FUNCTION"
 	case KindDropFunction:
@@ -252,6 +258,8 @@ type Statement struct {
 	CreateFunction          *CreateFunctionStmt
 	DropFunction            *DropFunctionStmt
 	Do                      *DoStmt
+	CreateTrigger           *CreateTriggerStmt
+	DropTrigger             *DropTriggerStmt
 	SetConfig               *SetConfigStmt
 	Comment                 *CommentStmt
 	AlterOwner              *AlterOwnerStmt
@@ -304,6 +312,10 @@ func (s *Statement) Table() string {
 		return s.CreatePropertyGraph.Name
 	case KindDropPropertyGraph:
 		return s.DropPropertyGraph.Name
+	case KindCreateTrigger:
+		return s.CreateTrigger.Table
+	case KindDropTrigger:
+		return s.DropTrigger.Table
 	}
 	if s.Select == nil || len(s.Select.From) == 0 {
 		return ""
@@ -332,7 +344,7 @@ func (s *Statement) Params() int {
 		KindSetRole, KindResetRole,
 		KindCreateExtension, KindDropExtension,
 		KindCreateFunction, KindDropFunction, KindSetConfig,
-		KindComment, KindAlterOwner, KindDo,
+		KindComment, KindAlterOwner, KindDo, KindCreateTrigger, KindDropTrigger,
 		KindCreatePropertyGraph, KindDropPropertyGraph:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
