@@ -8,11 +8,9 @@ import (
 // PrimaryLeafMutationScratch owns the bounded temporary storage used to render
 // a compact stripe into the existing in-memory mutation envelope.
 type PrimaryLeafMutationScratch struct {
-	records      []CommonPrimaryLeafRecord
-	heap         []byte
-	spans        [][2]int
-	overflowRefs []PageRef
-	page         []byte
+	records []CommonPrimaryLeafRecord
+	heap    []byte
+	page    []byte
 }
 
 func NewPrimaryLeafMutationScratch(maxExtent int) *PrimaryLeafMutationScratch {
@@ -34,23 +32,20 @@ func (s *PrimaryLeafMutationScratch) grow(size int) {
 	// into the rendered base in place, even on an unindexed 256-row stripe.
 	rows := min(CompactPrimaryStripeMaxRows, size+CommonPrimaryLeafWideSlots)
 	s.records = make([]CommonPrimaryLeafRecord, 0, rows)
-	s.spans = make([][2]int, size)
-	s.overflowRefs = make([]PageRef, size)
+
 }
 
 func (s *PrimaryLeafMutationScratch) reset(count int) bool {
 	if s == nil || count < 0 || count > CompactPrimaryStripeMaxRows {
 		return false
 	}
-	if count > len(s.spans) {
-		s.grow(min(CompactPrimaryStripeMaxRows, max(count, 2*len(s.spans))))
+	if min(CompactPrimaryStripeMaxRows, count+CommonPrimaryLeafWideSlots) > cap(s.records) {
+		s.grow(min(CompactPrimaryStripeMaxRows, max(count, 2*(cap(s.records)-CommonPrimaryLeafWideSlots))))
 	} else if count < len(s.records) {
 		clear(s.records[count:])
 	}
 	s.records = s.records[:0]
 	s.heap = s.heap[:0]
-	clear(s.spans[:count])
-	clear(s.overflowRefs[:count])
 	return true
 }
 

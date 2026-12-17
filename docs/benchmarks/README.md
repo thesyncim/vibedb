@@ -94,6 +94,25 @@ Each update commits separately. Compare the total file sizes of `team` and
 `primary` to estimate the cost of adding that index, including any change in
 the primary leaf layout. Free space retained for reuse also counts.
 
+To compare prepared integer primary-key reads with the native SQLite C API,
+run the following commands on the same idle host. The SQLite program needs
+a POSIX system with SQLite headers and a C compiler.
+
+```sh
+GOEXPERIMENT=simd go test . -run '^$' -bench '^BenchmarkNativeSQLRows$/(memory|file)/(primary|team)/^65536$/^read$' -benchmem -cpu=1 -count=3 -benchtime=300ms
+tmp=$(mktemp -d)
+cc -O3 scripts/bench/sqlite-point.c -lsqlite3 -o "$tmp/point"
+"$tmp/point"
+```
+
+Both programs load 64 rows per insert, reopen file databases and verify
+the score on every read. SQLite uses WAL with full synchronization and
+warms up for one traversal. Go calibrates its timed loop after one lookup.
+The `team` case measures the effect of an extra index on the same ID query.
+It does not time a lookup by team. SQLite reports the change in page-cache
+usage during the load. Compare file sizes directly, and interpret the memory
+counters separately because they cover different parts of each process.
+
 Run in isolation. `heap-B/row` and `scan-B/row` measure changes in live Go heap
 and scannable heap after GC between the empty schema and the loaded table.
 They exclude the empty session's fixed cost and memory outside the Go heap.

@@ -94,6 +94,7 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 
 	previousDirty = frame.dirty
 	copy(target, after)
+	frame.flags.And(^uint32(pageCacheFrameCompactKeyChecked))
 	frame.flags.Or(pageCacheFrameNeedsReseal)
 
 	if previousDirty == 0 {

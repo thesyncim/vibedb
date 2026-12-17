@@ -2628,10 +2628,8 @@ func (v *CommonPrimaryUnifiedLeafView) RenderRecords(
 	return records, heap, nil
 }
 
-// renderRecordsInto is RenderRecords over the writer's fixed mutation
-// workspace. It is deliberately separate from the public slice-returning
-// helper: the scratch owns span/reference arrays as well as the output slices,
-// removing every temporary allocation from a warmed cold-leaf conversion.
+// renderRecordsInto borrows the key from the leaf and decodes each
+// body once. The fixed workspace must fit every inline body together.
 func (v *CommonPrimaryUnifiedLeafView) renderRecordsInto(
 	s *PrimaryLeafMutationScratch,
 ) error {
@@ -2643,40 +2641,24 @@ func (v *CommonPrimaryUnifiedLeafView) renderRecordsInto(
 	if !slotsOK {
 		return ErrCommonPrimaryLeafCorrupt
 	}
-	spans := s.spans[:n]
-	overflowRefs := s.overflowRefs[:n]
 	for rank := 0; rank < n; rank++ {
-		_, body, overflow, ok := v.RowRawAt(rank)
+		key, body, overflow, ok := v.RowRawAt(rank)
 		if !ok {
 			return ErrCommonPrimaryLeafCorrupt
 		}
+		var value CommonPrimaryLeafValue
 		if overflow {
-			overflowRefs[rank] = decodePageRef(body)
-			spans[rank] = [2]int{-1, -1}
-			continue
-		}
-		start := len(s.heap)
-		out, rendered := v.AppendAdmittedRowBody(s.heap, body), true
-		if !rendered || len(out) > cap(s.heap) {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		s.heap = out
-		spans[rank] = [2]int{start, len(s.heap)}
-	}
-	for rank := 0; rank < n; rank++ {
-		key, ok := v.RowAt(rank)
-		if !ok {
-			return ErrCommonPrimaryLeafCorrupt
-		}
-		value := CommonPrimaryLeafValue{}
-		if spans[rank][0] < 0 {
-			value.Overflow = overflowRefs[rank]
+			value.Overflow = decodePageRef(body)
 		} else {
-			value.Inline = s.heap[spans[rank][0]:spans[rank][1]:spans[rank][1]]
+			start := len(s.heap)
+			out := v.AppendAdmittedRowBody(s.heap, body)
+			if len(out) > cap(s.heap) {
+				return ErrCommonPrimaryLeafCorrupt
+			}
+			s.heap = out
+			value.Inline = out[start:len(out):len(out)]
 		}
-		s.records = append(s.records, CommonPrimaryLeafRecord{
-			Slot: slots[rank], Key: key, Value: value,
-		})
+		s.records = append(s.records, CommonPrimaryLeafRecord{Slot: slots[rank], Key: key, Value: value})
 	}
 	return nil
 }

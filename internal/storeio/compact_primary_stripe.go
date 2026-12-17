@@ -1285,6 +1285,26 @@ func AdmittedCachedCompactPrimaryStripe(
 	storeID [16]byte,
 	bucket BucketID,
 ) (CompactPrimaryStripeView, bool) {
+	return cachedCompactStripe(pageHeader, payload, storeID, bucket, false)
+}
+
+// CompactPrimaryStripe validates the key stream once per immutable frame.
+// A lease pins its bytes, and assigning an extent clears all frame flags.
+// Identity and section bounds are checked even on a hit.
+func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (CompactPrimaryStripeView, bool) {
+	if l == nil || l.cache == nil {
+		return CompactPrimaryStripeView{}, false
+	}
+	flags := &l.cache.frames[l.frame].flags
+	checked := flags.Load()&pageCacheFrameCompactKeyChecked != 0
+	v, ok := cachedCompactStripe(l.Header(), l.Payload(), storeID, bucket, checked)
+	if ok && !checked {
+		flags.Or(pageCacheFrameCompactKeyChecked)
+	}
+	return v, ok
+}
+
+func cachedCompactStripe(pageHeader PageHeader, payload []byte, storeID [16]byte, bucket BucketID, checked bool) (CompactPrimaryStripeView, bool) {
 	logicalID, logicalOK := CommonPrimaryLeafLogicalID(bucket)
 	if !logicalOK || pageHeader.StoreID != storeID ||
 		pageHeader.LogicalID != logicalID || pageHeader.Kind != PagePrimaryLeaf ||
@@ -1294,9 +1314,7 @@ func AdmittedCachedCompactPrimaryStripe(
 		string(payload[:4]) != compactPrimaryMagic {
 		return CompactPrimaryStripeView{}, false
 	}
-	view, err := openCompactPrimaryStripePayload(
-		payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false,
-	)
+	view, err := decodeCompactStripe(payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false, checked)
 	return view, err == nil
 }
 
@@ -1332,6 +1350,9 @@ func openCompactPrimaryStripePayload(
 	validate bool,
 	validateOverflowBounds bool,
 ) (CompactPrimaryStripeView, error) {
+	return decodeCompactStripe(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, false)
+}
+func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool) (CompactPrimaryStripeView, error) {
 	corrupt := func(what string) (CompactPrimaryStripeView, error) {
 		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
@@ -1394,8 +1415,22 @@ func openCompactPrimaryStripePayload(
 	}
 	shapeDir := payload[compactPrimaryHeaderBytes : compactPrimaryHeaderBytes+4*shapeCount]
 	cursor := compactPrimaryHeaderBytes + 4*shapeCount
-	key, err := openCompactStream(payload[cursor : cursor+keyBytes])
-	if err != nil || key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine {
+	var key compactStreamView
+	rawKey := payload[cursor : cursor+keyBytes]
+	if checked {
+		var ok bool
+		key, ok = admittedCompactStream(rawKey)
+		if !ok {
+			return corrupt("key stream")
+		}
+	} else {
+		var err error
+		key, err = openCompactStream(rawKey)
+		if err != nil {
+			return corrupt("key stream")
+		}
+	}
+	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine {
 		return corrupt("key stream")
 	}
 	cursor += keyBytes
@@ -1993,6 +2028,7 @@ func (v *CompactPrimaryStripeView) RenderRecordsWithScratch(
 	if v == nil || !scratch.reset(v.rows) {
 		return nil, ErrCommonPrimaryLeafFull
 	}
+	initialCap := cap(scratch.heap)
 	for row := 0; row < v.rows; row++ {
 		start := len(scratch.heap)
 		var decoded bool
@@ -2007,19 +2043,12 @@ func (v *CompactPrimaryStripeView) RenderRecordsWithScratch(
 				return nil, ErrCommonPrimaryLeafCorrupt
 			}
 		}
-		scratch.spans[row] = [2]int{start, keyEnd}
-	}
-	for row := 0; row < v.rows; row++ {
-		span := scratch.spans[row]
 		end := len(scratch.heap)
-		if row+1 < v.rows {
-			end = scratch.spans[row+1][0]
-		}
 		slot, ok := v.PostingSlot(row)
 		if !ok && v.rows <= CommonPrimaryLeafWideSlots {
 			return nil, ErrCommonPrimaryLeafCorrupt
 		}
-		value := CommonPrimaryLeafValue{Inline: scratch.heap[span[1]:end]}
+		value := CommonPrimaryLeafValue{Inline: scratch.heap[keyEnd:end:end]}
 		if v.IsOverflow(row) {
 			ref, found := v.OverflowRef(row)
 			if !found {
@@ -2028,8 +2057,24 @@ func (v *CompactPrimaryStripeView) RenderRecordsWithScratch(
 			value = CommonPrimaryLeafValue{Overflow: ref}
 		}
 		scratch.records = append(scratch.records, CommonPrimaryLeafRecord{
-			Key: scratch.heap[span[0]:span[1]], Value: value, Slot: slot,
+			Key: scratch.heap[start:keyEnd:keyEnd], Value: value, Slot: slot,
 		})
+	}
+	// Growing the byte slice leaves earlier rows borrowing superseded
+	// buffers. Rebase only on growth, using the output lengths as offsets.
+	if cap(scratch.heap) != initialCap {
+		pos := 0
+		for i := range scratch.records {
+			rec := &scratch.records[i]
+			end := pos + len(rec.Key)
+			rec.Key = scratch.heap[pos:end:end]
+			pos = end
+			if rec.Value.Inline != nil {
+				end = pos + len(rec.Value.Inline)
+				rec.Value.Inline = scratch.heap[pos:end:end]
+				pos = end
+			}
+		}
 	}
 	return scratch.records, nil
 }
