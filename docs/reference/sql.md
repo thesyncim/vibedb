@@ -347,25 +347,29 @@ not defer the query until `FETCH`.
 
 - Eligible local projections, aggregates and windows read pages of up to
   64 rows. A page also flushes when its input reaches 64 KiB. Ordering
-  can spill sorted runs. Grouped aggregates retain state per distinct
-  group and the final result. Both static and dynamic queries can use
-  these paths.
+  can spill sorted runs. For simple `GROUP BY` queries, VibeDB combines
+  partial counts, sums, averages and extrema by key, applies `HAVING`
+  and writes the result in pages. The [group spill threshold](limits.md#query-sql-and-pgwire)
+  limits the estimated size of each batch. Merging needs extra space for
+  input buffers, keys and numeric state. Both static and dynamic queries
+  can use these paths.
 - Narrow projections over in-memory integer-key columns can read values
   directly in primary-key order. Durable columnar scans decode one leaf
   at a time. On a partially owned table, the scan checks keys against
   the transaction's ownership range before applying filters and limits.
-- Two-table inner, cross, left, right and full joins can process pairs
-  of pages when projecting plain columns without global ordering,
+- Local joins can mix inner, cross, left, right and full joins across
+  multiple tables when projecting plain columns without global ordering,
   grouping, limits or offsets. A durable input is read once and saved for
-  replay, spilling above a 256 KiB estimate per input. The number of page
-  pairs can grow quadratically. More complex plans, including multiway
-  local joins, use the ordinary executor.
+  replay, spilling above a 256 KiB estimate per input. Right and full joins
+  track matches before `WHERE` and spill large match sets. The number of
+  page combinations can grow rapidly with each input. Queries that need
+  a final sort or grouped join use the ordinary executor.
 
 Tiny snapshots store cells directly. Longer snapshots use blocks of
-encoded rows with an index for scrolling. If a projection pushes shared
-cursor storage past 1 MiB, VibeDB moves that projection to temporary
-files. One file stores rows
-and the other stores offsets and checksums for scrolling. The threshold
+encoded rows. If a projection pushes shared cursor storage past 1 MiB,
+VibeDB moves that projection to temporary storage. A fixed-width prefix
+of up to six integer columns needs just the values and one checksum per
+row. Other rows use an offset index for scrolling. The threshold
 counts logical bytes across the call and earlier exports in the transaction.
 It does not cap total RAM. Allow space for metadata, file buffers, the
 widest row and the source query. Even in-memory sessions need a writable
@@ -430,8 +434,11 @@ Conflict tracking still grows with the transaction's read set.
 
 - Simple projections apply filters, `OFFSET` and `LIMIT` across pages.
 - Ungrouped `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` keep running totals.
-- Simple `GROUP BY` and `HAVING` statements retain one accumulator per
-  distinct group. They build the final group rows under the result budget.
+- Simple `GROUP BY` and `HAVING` queries read all input before returning
+  pages. When a batch fills, the gateway spills partial groups and merges
+  them by key. A second merge restores first-seen order. The result
+  budget covers all pages, including when a caller reads only a few
+  groups at a time.
 - Ordered column projections read all input before returning rows. Small
   ordered windows keep the best candidates. Larger sorts can spill runs
   to disk and merge them as the caller requests rows.

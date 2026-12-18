@@ -2,13 +2,14 @@ package driver
 
 import (
 	"errors"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 
-// Only independent page pairs may be projected separately. Outer joins
+// Only independent pages may be projected separately. Outer joins
 // additionally need a complete probe of the opposite side before emitting
 // a missing row. Keep global operators on their ordinary plans.
 func (s *stmt) pageJoinEligible(memory bool) bool {
@@ -16,13 +17,15 @@ func (s *stmt) pageJoinEligible(memory bool) bool {
 		return false
 	}
 	t := s.tree.Select
-	if t == nil || len(t.From) != 2 || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone || t.Correlation != nil || len(t.Windows)+len(t.GroupBy)+len(t.OrderBy) != 0 || t.Having != nil || t.Limit != nil || t.Offset != nil || !pageCursorPredicate(t.Where) {
+	if t == nil || len(t.From) < 2 || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone || t.Correlation != nil || len(t.Windows)+len(t.GroupBy)+len(t.OrderBy) != 0 || t.Having != nil || t.Limit != nil || t.Offset != nil || !pageCursorPredicate(t.Where) {
 		return false
 	}
-	switch t.From[1].Join {
-	case ast.JoinInner, ast.JoinCross, ast.JoinLeft, ast.JoinRight, ast.JoinFull:
-	default:
-		return false
+	for _, f := range t.From[1:] {
+		switch f.Join {
+		case ast.JoinInner, ast.JoinCross, ast.JoinLeft, ast.JoinRight, ast.JoinFull:
+		default:
+			return false
+		}
 	}
 	for _, c := range t.Columns {
 		if c.Path == nil || c.Agg != ast.AggNone || c.Scalar != nil || c.Window != nil {
@@ -50,8 +53,10 @@ func (s *stmt) pageJoinEligible(memory bool) bool {
 }
 
 type localCursorJoin struct {
-	inputs  [2]cursorJoinInput
-	names   [2]query.NamedSnapshot
+	inputs  []cursorJoinInput
+	names   []query.NamedSnapshot
+	stages  []cursorJoinStage
+	pages   []query.MultiOuterPage
 	capture *cursorJoinInput
 	page    query.OuterPage
 }
@@ -97,8 +102,7 @@ func (in *cursorJoinInput) close() error {
 	return err
 }
 
-// Charge structural tape as
-// well as document bytes so wide inputs stop earlier.
+// Charge structural tape as well as document bytes so wide inputs stop earlier.
 func (in *cursorJoinInput) load(q *localCursorPages, start, width int) (int, error) {
 	if err := q.ctx.Err(); err != nil {
 		return 0, err
@@ -145,17 +149,44 @@ func (q *localCursorPages) drainJoin() (err error) {
 	s := q.step
 	t := s.tree.Select
 	kind := t.From[1].Join
-	outer := kind == ast.JoinLeft || kind == ast.JoinRight || kind == ast.JoinFull
-	self := t.From[0].Name == t.From[1].Name
+	n := len(t.From)
+	outer := n == 2 && (kind == ast.JoinLeft || kind == ast.JoinRight || kind == ast.JoinFull)
+	if cap(j.inputs) < n {
+		j.inputs = make([]cursorJoinInput, n)
+		j.names = make([]query.NamedSnapshot, n)
+	}
+	j.inputs = j.inputs[:n]
+	j.names = j.names[:n]
 	defer func() {
 		j.capture = nil
-		clear(j.names[:])
-		err = errors.Join(err, j.inputs[0].close(), j.inputs[1].close())
+		clear(j.names)
+		for i := range j.inputs {
+			if e := j.inputs[i].close(); e != nil {
+				err = errors.Join(err, e)
+			}
+		}
+		if n > 8 {
+			q.join = nil
+		}
 	}()
+	self := false
 	for i := range j.inputs {
 		name := t.From[i].Name
 		j.names[i].Name = name
 		in := &j.inputs[i]
+		for k := 0; k < i; k++ {
+			if t.From[k].Name == name {
+				self = true
+				j.names[i].Name = joinBinding(i)
+				in.replay = j.inputs[k].replay
+				in.count = j.inputs[k].count
+				in.mem = j.inputs[k].mem
+				break
+			}
+		}
+		if in.replay != nil || in.mem != nil {
+			continue
+		}
 		if tbl, _, _ := s.conn.temps.lookup(name); tbl != nil {
 			in.mem = &tbl.rows
 			in.count = tbl.rows.count
@@ -166,11 +197,6 @@ func (q *localCursorPages) drainJoin() (err error) {
 		}
 		// Durable input can include an uncommitted overlay. Take a single
 		// sequential pass per table and replay the detached snapshot.
-		if self && i == 1 {
-			in.replay = j.inputs[0].replay
-			in.count = j.inputs[0].count
-			continue
-		}
 		in.replay = &in.spool
 		if err = in.spool.Init(1); err != nil {
 			return err
@@ -187,13 +213,12 @@ func (q *localCursorPages) drainJoin() (err error) {
 	}
 	plan := s.query
 	if self || outer {
-		if self {
-			j.names[1].Name = "\x00inner"
-		}
 		if s.pageJoin == nil {
 			tree := *t
 			tree.From = append([]ast.TableRef(nil), t.From...)
-			tree.From[1].Name = j.names[1].Name
+			for i := range tree.From {
+				tree.From[i].Name = j.names[i].Name
+			}
 			if outer {
 				tree.From[1].Join = ast.JoinFull
 			}
@@ -207,6 +232,9 @@ func (q *localCursorPages) drainJoin() (err error) {
 			}
 		}
 		plan = s.pageJoin
+	}
+	if n > 2 {
+		return j.multi(q, plan)
 	}
 	fixed := 0
 	if kind == ast.JoinRight {
@@ -269,4 +297,12 @@ func (j *localCursorJoin) pass(q *localCursorPages, plan *query.Statement, fixed
 		}
 		i = next
 	}
+}
+
+func joinBinding(i int) string {
+	const names = "\x00a\x00b\x00c\x00d\x00e\x00f\x00g\x00h"
+	if i < 8 {
+		return names[i*2 : i*2+2]
+	}
+	return "\x00join" + strconv.Itoa(i)
 }

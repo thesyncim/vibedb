@@ -383,18 +383,7 @@ func (s *stmt) prepareColumnProjection(t *tempTable) *columnProjection {
 	if (p == nil || cap(p.slots) < n) && n <= 2 {
 		// A point lookup needs one cell per projected column. Keep narrow
 		// projections together, including enough room for both int64 spellings.
-		small := new(struct {
-			columnProjection
-			indexes [2]int
-			values  [2]query.Cell
-			columns [2]query.ResultColumn
-			raw     [40]byte
-		})
-		p = &small.columnProjection
-		p.slots = small.indexes[:]
-		p.cells = small.values[:]
-		p.result.Columns = small.columns[:]
-		p.scratch = small.raw[:0]
+		p = new(smallColumnProjection).bind()
 	} else if p == nil || cap(p.slots) < n {
 		p = &columnProjection{slots: make([]int, n), cells: make([]query.Cell, n), scratch: make([]byte, 0, 20*n)}
 		p.result.Columns = make([]query.ResultColumn, n)
@@ -464,4 +453,21 @@ func (s *stmt) queryColumns(t *tempTable, args []any) (query.Cursor, bool, error
 	p.scratch = scratch[:0]
 	cursor, err := query.NewResultCursor(&p.result)
 	return cursor, true, err
+}
+
+type smallColumnProjection struct {
+	columnProjection
+	indexes [2]int
+	values  [2]query.Cell
+	columns [2]query.ResultColumn
+	raw     [40]byte
+}
+
+func (small *smallColumnProjection) bind() *columnProjection {
+	p := &small.columnProjection
+	p.slots = small.indexes[:]
+	p.cells = small.values[:]
+	p.result.Columns = small.columns[:]
+	p.scratch = small.raw[:0]
+	return p
 }

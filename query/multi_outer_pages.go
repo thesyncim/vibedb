@@ -9,12 +9,13 @@ import "errors"
 type MultiOuterPage struct {
 	Final, Anti  bool
 	RightMatches uint64
+	SkipRight    uint64 // already matched right rows on the final anti pass
 	matched      [16]uint64
 }
 
 func (p *MultiOuterPage) accept(l, r int) bool {
 	if l < 0 {
-		return p.Anti
+		return p.Anti && p.SkipRight&(uint64(1)<<uint(r)) == 0
 	}
 	bit := uint64(1) << uint(l&63)
 	if r < 0 {

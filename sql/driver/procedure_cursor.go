@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
-	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
@@ -13,10 +13,11 @@ import (
 // detaches the projection before releasing its statement, so later DML and
 // other OPENs on the same connection cannot change its snapshot.
 type ProcedureCursors struct {
-	Registry *PortalRegistry
-	slots    []procedurePortal
-	depth    int
-	bytes    int64
+	Registry  *PortalRegistry
+	slots     []procedurePortal
+	ownsFirst bool
+	depth     int
+	bytes     int64
 }
 
 type portalPrefix struct {
@@ -24,11 +25,29 @@ type portalPrefix struct {
 	data  [4096]byte
 }
 
-var portalPrefixes = sync.Pool{New: func() any { return new(portalPrefix) }}
+// A detached procedure-local snapshot can borrow one process-wide
+// slot. Transaction-scoped exports always use independently owned slots.
+var firstPortalBusy atomic.Bool
+var firstPortal firstPortalScratch
+
+type firstPortalScratch struct {
+	slot    [1]procedurePortal
+	columns [2]string
+	schema  [2]query.OutputColumn
+	cells   [4]query.Cell
+	data    [64]byte
+	spool   query.PortalSpool
+}
+
+var firstPrefix portalPrefix
+
+func init() { portalPrefixes.Store(&firstPrefix) }
+
+var portalPrefixes atomic.Pointer[portalPrefix]
 
 // Fresh calls can reuse a single closed cursor and its bounded buffers.
 // Multi-cursor calls keep their own slot array to avoid pool contention.
-var singlePortalSlots = sync.Pool{New: func() any { return new([1]procedurePortal) }}
+var singlePortalSlots atomic.Pointer[[1]procedurePortal]
 
 type procedurePortal struct {
 	prefix              *portalPrefix
@@ -64,7 +83,8 @@ func (p *procedurePortal) Next() bool { p.position++; return p.position <= p.row
 func (p *procedurePortal) releasePrefix() {
 	if p.prefix != nil {
 		clear(p.prefix.cells[:])
-		portalPrefixes.Put(p.prefix)
+		clear(p.prefix.data[:])
+		portalPrefixes.CompareAndSwap(nil, p.prefix)
 		p.prefix = nil
 		p.cells = nil
 		p.data = nil
@@ -132,8 +152,17 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 				slots = new([4]procedurePortal)
 			}
 			s.slots = slots[:1]
+		} else if cap(s.slots) == 0 && s.Registry == nil && firstPortalBusy.CompareAndSwap(false, true) {
+			f := &firstPortal
+			s.ownsFirst = true
+			f.slot[0] = procedurePortal{columns: f.columns[:0], schema: f.schema[:0], cells: f.cells[:0], data: f.data[:0], spareSpool: &f.spool}
+			s.slots = f.slot[:]
 		} else if cap(s.slots) == 0 {
-			s.slots = singlePortalSlots.Get().(*[1]procedurePortal)[:]
+			slots := singlePortalSlots.Swap(nil)
+			if slots == nil {
+				slots = new([1]procedurePortal)
+			}
+			s.slots = slots[:]
 		} else {
 			s.slots = append(s.slots, procedurePortal{})
 		}
@@ -204,7 +233,10 @@ func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) e
 	columns := p.columns
 	start := len(p.cells)
 	if p.spill == nil && start+len(columns) > cap(p.cells) && p.prefix == nil && start+len(columns) <= 256 {
-		p.prefix = portalPrefixes.Get().(*portalPrefix)
+		p.prefix = portalPrefixes.Swap(nil)
+		if p.prefix == nil {
+			p.prefix = new(portalPrefix)
+		}
 		// Narrow portal metadata can still own the old cell array.
 		old := p.cells
 		p.cells = append(p.prefix.cells[:0], old...)
@@ -274,10 +306,16 @@ func (s *ProcedureCursors) ResetCursors() {
 	for i := range s.slots {
 		s.closePortal(&s.slots[i])
 	}
-	if cap(s.slots) == 1 {
+	if s.ownsFirst {
+		// A generated name is separately allocated and can outlive CALL.
+		s.slots = nil
+		s.ownsFirst = false
+		firstPortal = firstPortalScratch{}
+		firstPortalBusy.Store(false)
+	} else if cap(s.slots) == 1 {
 		// Generated names can still be borrowed by output parameters.
 		s.slots[0].namebuf = nil
-		singlePortalSlots.Put((*[1]procedurePortal)(s.slots))
+		singlePortalSlots.CompareAndSwap(nil, (*[1]procedurePortal)(s.slots))
 		s.slots = nil
 	} else if cap(s.slots) == 4 && s.Registry != nil && s.Registry.buffers != nil {
 		slots := (*[4]procedurePortal)(s.slots[:4])
