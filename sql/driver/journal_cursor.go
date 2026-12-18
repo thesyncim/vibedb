@@ -86,9 +86,6 @@ func (c *JournalCursor) read(ctx context.Context, cut bool) (file string, offset
 	if d.closed {
 		return "", 0, nil, ErrDatabaseClosed
 	}
-	if err = d.stagedFailureError(); err != nil {
-		return "", 0, nil, err
-	}
 	if c.pending >= 0 {
 		return "", 0, nil, errors.New("unacknowledged journal commit")
 	}

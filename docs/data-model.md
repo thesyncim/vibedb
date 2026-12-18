@@ -2,13 +2,12 @@
 
 [Documentation](README.md) / [Design](design/README.md)
 
-Which parts of a row deserve a typed column, and which can live in JSON?
-A leaderboard needs a stable player ID and a score you can sort, so make
-those required columns. The rest of a profile varies from player to
-player, so keep it together in one JSON column.
+A leaderboard needs a stable player ID and a score you can sort. Some
+players also belong to a team. Store the ID and score in required columns.
+If the rest of the profile varies from player to player, a JSON column lets
+you keep those details together.
 
-Run these statements in order on one [SQL session](api/sql.md). They work
-in memory and in a file.
+Run these statements in order on one [SQL session](api/sql.md).
 
 ```sql
 CREATE TABLE scores (
@@ -25,14 +24,11 @@ UPDATE scores SET score = score + 1 WHERE id = 1;
 SELECT score, profile.team FROM scores WHERE id = 1;
 ```
 
-You get one row, `43` and `blue`. The update changed only the score, and
-`profile.team` reached into the JSON value with a dotted path.
-
-| When… | Use |
-| --- | --- |
-| Every row has the value and you filter or sort by it | A typed column, as in the [embedded example](../examples/embedded/main.go) |
-| The fields vary from row to row | A JSON column and dotted paths |
-| The thing has properties of its own, such as a team's name and city | Another table, referenced by its primary key |
+You should get one row with `43` and `blue`. The update changes only the
+score. If team membership becomes a required part of every row, use a
+typed column like the [embedded Go example](../examples/embedded/main.go).
+If teams have their own properties, give them a table and reference its
+primary key from each player.
 
 ## Missing fields and nulls
 
@@ -44,20 +40,17 @@ SELECT id FROM scores WHERE profile.team IS MISSING;
 ```
 
 The example player has answered, so this query returns no rows.
-A null test would also return players who explicitly opted out.
+A null test would include players who explicitly opted out.
 
 | Stored profile | `profile.team IS MISSING` | `profile.team IS NULL` |
 | --- | --- | --- |
 | `{}` | true | true |
 | `{"team":null}` | false | true |
 | `{"team":"blue"}` | false | false |
-| No profile at all (SQL NULL) | true | true |
 
-Use `IS NOT NULL` for players with a team value.
-
-Numbers in JSON compare by decimal value. With profiles `{"level":1}`,
-`{"level":1.0}` and `{"level":1e0}`, the filter `profile.level = 1`
-returns all three rows. See [storage keys and JSON encoding](document-model.md)
+Use `IS NOT NULL` for players with a team value. For numeric JSON fields,
+comparisons use the decimal value. The spellings `1`, `1.0` and `1e0`
+compare equal. See [storage keys and JSON encoding](document-model.md)
 for how this affects indexes.
 
 ## Pick an access path

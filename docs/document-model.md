@@ -2,15 +2,10 @@
 
 [Documentation](README.md) / [Design](design/README.md)
 
-What exactly is stored after you write a row? At the storage layer, a
-table that uses the JSON codec is a sorted map from a byte key to one
-JSON value. This page gives the rules for names, keys and values, shows
-the bytes a durable table stores and explains how that affects indexes
-and hashing.
-
-Most applications never see this layer. Use [typed SQL tables](data-model.md)
-unless you work with the [storage packages](store.md) directly. That
-guide also covers opaque byte values, which skip the JSON rules below.
+When you insert a [typed SQL row](data-model.md), its primary key tells
+the engine where to find it. The storage layer handles the key separately
+from the value. This guide describes tables using the JSON codec. The
+[storage guide](store.md) also covers opaque byte values.
 
 ## Logical shape and bounds
 
@@ -30,34 +25,26 @@ name. Spaces and different Unicode normalization forms also stay distinct.
 With a 120-byte name, the prefix, hex digits and `.vjc.rjournal` suffix
 fill a 255-byte filename.
 
-A write outside these bounds fails and changes nothing.
-
-| Attempt | Error |
-| --- | --- |
-| An empty key, or a 257-byte key with the default bound | `vibedb: table key exceeds configured bound` |
-| An empty table name, or a 121-byte name | `vibedb: invalid durable table name` |
-
 At the store layer, a valid first write or index creation can materialize
 a table lazily. `Put` replaces a whole value atomically. Deleting a
 missing key has no effect. SQL adds its own schema and constraint checks.
 
 ## Canonical JSON
 
-A durable JSON table stores a canonical form of what you write. Reading
-the key back returns these bytes.
+Consider this input and the bytes stored after canonicalization.
 
-| You write | The table stores |
-| --- | --- |
-| `{ "z": [3, 1], "a": { "y": 1.0e0, "x": true } }` | `{"a":{"x":true,"y":1.0e0},"z":[3,1]}` |
-| `{"b":1,"a":2,"a":3}` | `{"a":2,"a":3,"b":1}` |
-| `"caf\u00e9"` | `"café"` |
-| `[1, 2.50, 1e0]` | `[1,2.50,1e0]` |
+```json
+{ "z": [3, 1], "a": { "y": 1.0e0, "x": true } }
+```
+
+```json
+{"a":{"x":true,"y":1.0e0},"z":[3,1]}
+```
 
 The writer strips insignificant whitespace, normalizes string escapes and
 sorts object members recursively by the UTF-8 bytes of their keys. The
 array stays in its original order. So do members with duplicate names.
-A path lookup returns the last occurrence. The in-memory `store.Table`
-keeps the bytes you wrote and returns them unchanged.
+A path lookup returns the last occurrence.
 
 Numbers retain their spelling. A lookup for the number `1` still matches
 `1.0e0` because queries and indexes compare exact decimal values. This

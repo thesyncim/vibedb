@@ -44,15 +44,8 @@ Reproduce the command in `command.txt` on Linux. On macOS, use the
 
 ## 2. Collect RF3 diagnostics and profiles
 
-On a test node running `vibedb-shard serve-node`, send `SIGUSR1` to the
-shard PID. Other subcommands do not install the handler, and Windows has
-no such signal.
-
-```sh
-kill -USR1 "$shard_pid"
-```
-
-Look for a `VIBEDB_RF3_DIAGNOSTIC` JSON line on stderr and an updated
+On a test node running `vibedb-shard`, send `SIGUSR1` to the shard PID.
+Look for a `VIBEDB_RF3_DIAGNOSTIC` JSON log entry and an updated
 `<node-dir>/rf3-diagnostics.json`. See [diagnostic fields](../operations/observability.md#native-metrics-and-sigusr1).
 
 Set these variables before starting the process you want to inspect.
@@ -60,7 +53,7 @@ Set these variables before starting the process you want to inspect.
 | Goal | Setting |
 | --- | --- |
 | Find a blocked goroutine | `VIBEDB_RF3_DIAGNOSTIC_STACKS=1` includes up to 2 MiB of stacks. |
-| Understand an aborted write | Set `VIBEDB_RF3_DIAGNOSTIC_ABORT_REASON=1` and `VIBEDB_RF3_DIAGNOSTIC_ABORT_TABLE=sub`. The gateway logs outcomes only for routes whose distribution name contains `sub`, so an empty value logs none of them. |
+| Understand an aborted write | `VIBEDB_RF3_DIAGNOSTIC_ABORT_REASON=1` logs direct SQL outcomes and abort attempts. Filter by table substring with `VIBEDB_RF3_DIAGNOSTIC_ABORT_TABLE=sub`. |
 | Capture CPU and execution traces | Set `VIBEDB_PROFILE_DIRECTORY` to a writable directory. `VIBEDB_PROFILE_DURATION` defaults to `60s`. |
 | Preserve a failed scaling run | Set `VIBEDB_SEAMLESS_SCALE_FAILURE` to an absolute path for the temporary root. |
 

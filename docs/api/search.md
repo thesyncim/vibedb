@@ -7,10 +7,6 @@ rank the matches. This guide searches two product descriptions. It
 runs in memory or in a file catalog. For spelling similarity, vectors
 or PostgreSQL text operators, [choose a different index](#vector-hybrid-postgresql-fts-trigram-and-range-engines).
 
-For a complete program, run `go run ./examples/search` from the
-repository root. [It](../../examples/search/main.go) ranks four station
-guides, then shows a new match right after an `UPDATE`.
-
 ## Search from SQL
 
 Run each statement separately. The index covers the `body` column.
