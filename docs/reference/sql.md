@@ -341,9 +341,19 @@ clears its targets on exhaustion. Fetch directions include `NEXT`,
 A bound cursor can declare typed arguments and accept positional values
 at `OPEN`.
 
-Opening a cursor copies its projected rows so subsequent writes cannot
-change them. If a projection pushes shared cursor storage past 1 MiB,
-VibeDB moves that projection to temporary files. One file stores rows
+`OPEN` finishes the snapshot before returning, so subsequent writes cannot
+change its rows. In memory and on disk, eligible single-table projections
+feed the cursor in pages of up to 64 rows. A page also flushes when its
+input reaches 64 KiB. Supported filters, ordering, limits and offsets work
+with both static and dynamic queries. A sort can spill its runs to disk.
+Memory tables with at most 64 rows, point queries, joins, aggregates,
+durable columnar tables and partial ownership scans use the ordinary
+query executor.
+
+Tiny snapshots store cells directly. Longer snapshots use blocks of
+encoded rows with an index for scrolling. If a projection pushes shared
+cursor storage past 1 MiB, VibeDB moves that projection to temporary
+files. One file stores rows
 and the other stores offsets and checksums for scrolling. The threshold
 counts logical bytes across the call and earlier exports in the transaction.
 It does not cap total RAM. Allow space for metadata, file buffers, the
@@ -380,8 +390,9 @@ Fetch on the same connection. Use double quotes around generated names.
 A fetch starts at the cursor's current position. Closing one result leaves
 other cursors available. `CLOSE ALL`, commit and rollback release all open
 cursors. Rolling back to a savepoint removes cursors opened since the mark
-and preserves the position of older cursors. The cursor store has no fixed projection
-size limit. Source queries and individual fetches still have their own
+and preserves the position of older cursors. The cursor store has no fixed
+projection size limit. Paged local scans honor explicit query limits.
+Materialized source queries and individual fetches still have their own
 result budgets. Use repeated `FETCH FORWARD 100 FROM invoice_ids`
 to keep each response within the result and transport limits.
 
@@ -416,19 +427,26 @@ Conflict tracking still grows with the transaction's read set.
   a join needs a page again, it reads a local copy. Each replay buffer
   spills to a temporary file after 32 KiB and needs scratch space for
   its largest page. The gateway still compares page combinations.
-  Multiway joins bound the product of input page sizes to 1,024 tuples.
+  When a join needs only one pass over its input, it can skip the replay
+  log. A mixed self-join can share one complete page across aliases
+  while each stage stays within 1,024 candidate pairs. Denser stages
+  use smaller pages with at most 1,024 input combinations.
   Each outer join records matches before applying `WHERE`, so filtering
   a matched row cannot produce an extra null-extended row.
 - Windows that share one compatible ordering can stream `ROW_NUMBER`,
   `RANK`, `DENSE_RANK` and single-row `LAG`. For `COUNT`, `SUM`, `AVG`,
   `FIRST_VALUE` and `LAST_VALUE`, start the `ROWS` frame at
   `UNBOUNDED PRECEDING`. With a partition or ordering key, the executor
-  can look ahead up to 64 rows for `LEAD` or a frame ending at
-  `n FOLLOWING`. Use a literal offset. Sorting can spill to disk and
-  must read the input before emitting rows.
+  handles `LEAD`, `n FOLLOWING` and `UNBOUNDED FOLLOWING`. Use a
+  nonnegative integer literal for a finite offset. Offsets through 64
+  use overlapping pages. Larger offsets use a separate forward position
+  per distinct distance in the shared sorted input. Memory use depends
+  on the number of distances and row widths, independently of how far
+  ahead each reads. Sorting can spill to disk and reads the input before
+  emitting rows.
 
 A result budget applies across pages. Ordered groups, multiway joins
-with a final sort, larger lookahead offsets, incompatible window orders,
+with a final sort, incompatible window orders,
 locking reads and suspended PostgreSQL portals still use the materialized
 executor.
 

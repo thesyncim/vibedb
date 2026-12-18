@@ -1040,7 +1040,7 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	}
 }
 
-func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
+func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCall) (*rows, error) {
 	if s == nil || s.tree == nil {
 		return nil, errors.New("vibedb: internal temp query is nil")
 	}
@@ -1159,6 +1159,11 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
 		return s.conn.resetRows(s, query.NewTextCursor("QUERY PLAN", plan), nil), nil
 	}
 
+	if open != nil && s.pageCursorEligible() {
+		if tbl, _, _ := s.conn.temps.lookup(driving); tbl != nil && !tbl.meta.isUnpopulatedMatView() && tbl.rows.count > cursorPageRows {
+			return nil, open.openPaged(ctx, s, args, &tbl.rows, nil)
+		}
+	}
 	started := time.Now()
 	snapshot, err := s.conn.tempReadSnapshot(ctx, deps)
 	if err != nil {

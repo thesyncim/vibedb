@@ -4,8 +4,8 @@ import "errors"
 
 // MultiOuterPage tracks pre-WHERE matches for one left-deep join stage.
 // The caller fixes the prefix page and walks the right relation. Final
-// releases unmatched prefix rows. Anti emits unmatched right rows from
-// a filtered replay with an empty prefix after all prefix pages finish.
+// releases unmatched prefix rows. Anti emits unmatched right rows when
+// the prefix is complete, either directly or via filtered replay.
 type MultiOuterPage struct {
 	Final, Anti  bool
 	RightMatches uint64
@@ -35,4 +35,24 @@ func (s *Statement) RunMultiOuterInto(e *Exec, src Source, args []any, pages []M
 	j.multiPages = pages
 	defer func() { j.multiPages = nil }()
 	return s.RunInto(e, src, args)
+}
+
+var errSplitJoinPage = errors.New("query: join stage needs smaller input pages")
+
+// TryCompleteJoinPage evaluates complete input pages in one pass if each
+// join stage fits the pair budget. A selective prefix can avoid splitting
+// later inputs even when the Cartesian product of all inputs is large.
+// A false result with no error means the caller must subdivide the pages.
+func (s *Statement) TryCompleteJoinPage(e *Exec, src Source, args []any, pairs int) (Cursor, bool, error) {
+	j := s.relationJoin()
+	if j == nil || pairs < 1 {
+		return Cursor{}, false, errors.New("query: invalid join page")
+	}
+	j.pagePairs = pairs
+	defer func() { j.pagePairs = 0 }()
+	cur, err := s.RunInto(e, src, args)
+	if errors.Is(err, errSplitJoinPage) || errors.Is(err, ErrIntermediateBudget) || errors.Is(err, ErrJoinPairBudget) {
+		return Cursor{}, false, nil
+	}
+	return cur, err == nil, err
 }

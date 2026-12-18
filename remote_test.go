@@ -14,6 +14,13 @@ import (
 
 func nativeTCP(t testing.TB, db vibedb.DB) *vibedb.Remote {
 	t.Helper()
+	r, closeRemote := openNativeTCP(t, db)
+	t.Cleanup(closeRemote)
+	return r
+}
+
+func openNativeTCP(t testing.TB, db vibedb.DB) (*vibedb.Remote, func()) {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -35,7 +42,7 @@ func nativeTCP(t testing.TB, db vibedb.DB) *vibedb.Remote {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	return r, func() {
 		r.Close()
 		select {
 		case err := <-done:
@@ -45,8 +52,7 @@ func nativeTCP(t testing.TB, db vibedb.DB) *vibedb.Remote {
 		case <-time.After(5 * time.Second):
 			t.Error("remote server leaked")
 		}
-	})
-	return r
+	}
 }
 
 func TestRemoteSQL(t *testing.T) {
@@ -320,6 +326,13 @@ func TestSchemaJobDurableHistory(t *testing.T) {
 func remoteReport(t testing.TB) (*vibedb.Remote, *vibedb.Prepared, string) {
 	t.Helper()
 	db := nativeTCP(t, vibedb.OpenMemory())
+	p, sql := prepareRemoteReport(t, db)
+	t.Cleanup(func() { p.Close() })
+	return db, p, sql
+}
+
+func prepareRemoteReport(t testing.TB, db *vibedb.Remote) (*vibedb.Prepared, string) {
+	t.Helper()
 	ctx := t.Context()
 	for _, text := range []string{"CREATE TABLE tickets(id INTEGER PRIMARY KEY, label TEXT)", "INSERT INTO tickets(id,label) VALUES (1,'one'),(2,'two')",
 		`CREATE PROCEDURE list_tickets(INOUT ids REFCURSOR, OUT empty_set REFCURSOR, OUT details REFCURSOR) LANGUAGE plpgsql AS $$
@@ -337,8 +350,7 @@ func remoteReport(t testing.TB) (*vibedb.Remote, *vibedb.Prepared, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.Close() })
-	return db, p, sql
+	return p, sql
 }
 
 func TestRemoteProcedureResultSets(t *testing.T) {
@@ -392,31 +404,61 @@ func TestRemoteProcedureResultSets(t *testing.T) {
 	}
 }
 
+func runRemoteReport(b *testing.B, ctx context.Context, db *vibedb.Remote, p *vibedb.Prepared, c *vibedb.Cursor) {
+	if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+		b.Fatal(err)
+	}
+	if err := p.QueryInto(ctx, nil, c); err != nil {
+		b.Fatal(err)
+	}
+	for set := 0; set < 4; set++ {
+		n := 0
+		for c.Next() {
+			n++
+		}
+		if n != [4]int{1, 2, 0, 2}[set] {
+			b.Fatalf("set %d returned %d rows", set, n)
+		}
+		if ok, err := c.NextResultSet(); err != nil || ok != (set < 3) {
+			b.Fatal(set, err)
+		}
+	}
+	if err := c.Close(); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Rollback(ctx); err != nil {
+		b.Fatal(err)
+	}
+}
+
 func BenchmarkRemoteProcedureResultSets(b *testing.B) {
 	db, p, _ := remoteReport(b)
 	ctx := b.Context()
 	var c vibedb.Cursor
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+		runRemoteReport(b, ctx, db, p, &c)
+	}
+}
+
+// Each iteration executes the first CALL on a new loopback connection.
+// Setup, DDL, preparation and connection teardown are outside the timer.
+func BenchmarkRemoteProcedureResultSetsCold(b *testing.B) {
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		db, closeRemote := openNativeTCP(b, vibedb.OpenMemory())
+		p, _ := prepareRemoteReport(b, db)
+		var c vibedb.Cursor
+		b.StartTimer()
+		runRemoteReport(b, ctx, db, p, &c)
+		b.StopTimer()
+		if err := p.Close(); err != nil {
 			b.Fatal(err)
 		}
-		if err := p.QueryInto(ctx, nil, &c); err != nil {
-			b.Fatal(err)
-		}
-		for set := 0; set < 4; set++ {
-			for c.Next() {
-			}
-			if ok, err := c.NextResultSet(); err != nil || ok != (set < 3) {
-				b.Fatal(set, err)
-			}
-		}
-		if err := c.Close(); err != nil {
-			b.Fatal(err)
-		}
-		if err := db.Rollback(ctx); err != nil {
-			b.Fatal(err)
-		}
+		closeRemote()
+		b.StartTimer()
 	}
 }
 

@@ -1073,7 +1073,7 @@ func (p *Prepared) queryInto(
 		}
 	}()
 	p.session.conn.argsRawValidated = true
-	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPaths, keys)
+	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPaths, keys, nil)
 	p.session.conn.argsRawValidated = false
 	finished = true
 	err = scope.finish(err)

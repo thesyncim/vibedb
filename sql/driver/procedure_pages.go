@@ -1,0 +1,250 @@
+package driver
+
+import (
+	"context"
+	"errors"
+
+	"github.com/thesyncim/vibedb/query"
+	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+const cursorPageRows = 64
+
+// OPEN takes the ordinary binding, authorization and transaction paths.
+// A paged source finishes the portal inside queryRowsCandidates while the
+// transaction cut and bound parameters are still live, returning no rowset.
+func (call *procedureCall) openLocal(ctx context.Context, id int, step *stmt, args []any) error {
+	call.openID = id
+	r, err := step.queryRowsCandidates(ctx, args, nil, nil, call)
+	if err != nil || r == nil {
+		return err
+	}
+	return call.OpenCursorSchema(ctx, id, r.Columns(), (*procedureCursor)(r), r.columnSchema())
+}
+
+func pageCursorPredicate(e *ast.Expr) bool {
+	if e == nil {
+		return true
+	}
+	if e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+		return false
+	}
+	for _, child := range e.Kids {
+		if !pageCursorPredicate(child) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *stmt) pageCursorEligible() bool {
+	if s.tree == nil || s.tree.Kind != ast.KindSelect || s.pointCandidate || s.views != nil || s.query == nil || s.query.RequiresCatalog() || s.explain {
+		return false
+	}
+	t := s.tree.Select
+	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone ||
+		len(t.From) != 1 || t.From[0].Kind != ast.RelationTable || t.From[0].Query != nil || t.Correlation != nil ||
+		len(t.Windows) != 0 || len(t.GroupBy) != 0 || t.Having != nil || !pageCursorPredicate(t.Where) {
+		return false
+	}
+	for _, c := range t.Columns {
+		if c.Path == nil || c.Agg != ast.AggNone || c.Scalar != nil || c.Window != nil {
+			return false
+		}
+	}
+	return len(t.OrderBy) == 0 || s.query.CanPageOrder()
+}
+
+// One synchronous page producer per prepared procedure. All source and
+// parameter references expire before the next instruction runs.
+type localCursorPages struct {
+	query.Cursor
+	ctx             context.Context
+	step            *stmt
+	args            []any
+	mem             *memoryRows
+	disk            *txTable
+	portal          *procedurePortal
+	limit, metadata int64
+	segment         store.Segment
+	pageBytes       int
+	oversized       bool
+	doc             []byte
+	schema          []query.OutputColumn
+	order           query.OrderedPages
+	sorted          bool
+	window          query.PageWindow
+	budget          query.PageBudget
+}
+
+func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m *memoryRows, d *txTable) error {
+	if call.pages == nil {
+		call.pages = new(localCursorPages)
+	}
+	q := call.pages
+	q.ctx, q.step, q.args, q.mem, q.disk = ctx, s, args, m, d
+	q.schema = s.query.AppendSchema(q.schema[:0])
+	q.sorted = len(s.tree.Select.OrderBy) > 0
+	return call.OpenCursorSchema(ctx, call.openID, s.query.Columns(), q, q.schema)
+}
+func (q *localCursorPages) Close() error {
+	var err error
+	if q.sorted {
+		err = q.order.ResetForReuse(64 << 10)
+	}
+	q.step.conn.exec.ClearBorrowedViews()
+	q.segment.Reset()
+	if q.oversized {
+		q.segment = store.Segment{}
+	}
+	if cap(q.doc) > 64<<10 {
+		q.doc = nil
+	}
+	clear(q.schema)
+	*q = localCursorPages{segment: q.segment, order: q.order, doc: q.doc, schema: q.schema[:0]}
+	return err
+}
+
+var errEndCursorPages = errors.New("end of cursor pages")
+
+func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) error {
+	q.portal, q.limit, q.metadata = p, limit, metadata
+	e := &q.step.conn.exec
+	// Defaults protect materialized results. A scrollable cursor has its
+	// own spill-backed store. Preserve explicitly configured result quotas.
+	rows, size := e.Options.ResultRows, e.Options.ResultBytes
+	defer func() { e.Options.ResultRows, e.Options.ResultBytes = rows, size }()
+	if rows == 0 {
+		e.Options.ResultRows = -1
+	}
+	if size == 0 {
+		e.Options.ResultBytes = -1
+	}
+	if !q.sorted {
+		w, err := q.step.query.BindPageWindow(q.args)
+		if err != nil {
+			return err
+		}
+		q.window = w
+	}
+	if err := q.scan(); err != nil {
+		if err == errEndCursorPages {
+			return nil
+		}
+		return err
+	}
+	if q.segment.Len() > 0 || p.rowCount == 0 {
+		if err := q.flush(); err != nil {
+			return err
+		}
+	}
+	if q.sorted {
+		for {
+			if err := q.ctx.Err(); err != nil {
+				return err
+			}
+			c, ok, err := q.order.Next(e, cursorPageRows)
+			if err != nil || !ok {
+				return err
+			}
+			if err = q.emit(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (q *localCursorPages) scan() error {
+	if m := q.mem; m != nil {
+		if m.columns != nil {
+			for i := 0; i < m.count; i++ {
+				q.doc = m.columns.appendDocument(q.doc[:0], i, m.first)
+				if err := q.add(q.doc); err != nil {
+					return err
+				}
+			}
+		} else {
+			for _, doc := range m.all {
+				if err := q.add(doc); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	d := q.disk
+	if !d.truncated {
+		err := d.snapshot.RangeRaw(func(k, v []byte) error {
+			if change := d.pending[byteview.String(k)]; change != nil {
+				if change.remove {
+					return q.ctx.Err()
+				}
+				v = change.document
+			}
+			return q.add(v)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, key := range d.order {
+		change := d.pending[key]
+		if change != nil && !change.remove && (!change.existed || d.truncated) {
+			if err := q.add(change.document); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (q *localCursorPages) add(doc []byte) error {
+	if _, err := q.segment.Append(doc); err != nil {
+		return err
+	}
+	q.pageBytes += len(doc)
+	if q.pageBytes >= 64<<10 {
+		q.oversized = true
+	}
+	if q.segment.Len() >= cursorPageRows || q.pageBytes >= 64<<10 {
+		if err := q.flush(); err != nil {
+			return err
+		}
+		if !q.sorted && q.window.PageSize(cursorPageRows) == 0 {
+			return errEndCursorPages
+		}
+	}
+	return nil
+}
+func (q *localCursorPages) flush() error {
+	if err := q.ctx.Err(); err != nil {
+		return err
+	}
+	defer q.segment.Reset()
+	q.pageBytes = 0
+	e := &q.step.conn.exec
+	if q.sorted {
+		return q.order.Add(q.step.query, e, &q.segment, q.args)
+	}
+	c, err := q.step.query.RunInto(e, query.FromSegment(&q.segment), q.args)
+	if err != nil {
+		return err
+	}
+	if err = q.budget.Admit(&e.Result); err != nil {
+		return err
+	}
+	q.window.Apply(&c)
+	return q.emit(c)
+}
+func (q *localCursorPages) emit(c query.Cursor) error {
+	q.Cursor = c
+	for q.Next() {
+		if err := q.portal.appendRow(q, q.limit, q.metadata); err != nil {
+			return err
+		}
+	}
+	return nil
+}

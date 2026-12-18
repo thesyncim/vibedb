@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"sync"
 )
 
 // PortalSpool is an append-then-read snapshot for scrollable cursors.
@@ -18,16 +19,31 @@ type PortalSpool struct {
 	count       int
 	maxRow      int
 	sealed      bool
+	inlineRow   [128]byte
+	inlineCells [2]Cell
 }
 
+// Full prefix blocks contain no pointers into source rows. Each window is
+// separately owned until close or migration to disk.
+const portalBlockSize = 16 << 10
+
+type portalBlock [portalBlockSize]byte
+
+var portalBlocks = sync.Pool{New: func() any { return new(portalBlock) }}
+
 type portalFile struct {
+	blocks []*portalBlock
+	// 20 blocks hold the entire index for 16,384 one-column rows
+	// before the shared 1 MiB logical allowance triggers migration.
+	first  [20]*portalBlock
+	window *portalBlock
 	f      *os.File
 	linked bool
 	buf    []byte
 	offset int64
 }
 
-func (f *portalFile) open(size int) error {
+func (f *portalFile) open() error {
 	file, err := os.CreateTemp("", "vibedb-portal-*")
 	if err != nil {
 		return err
@@ -35,11 +51,38 @@ func (f *portalFile) open(size int) error {
 	f.f = file
 	// Unlink on open where possible to release disk even on process exit.
 	f.linked = os.Remove(file.Name()) != nil
-	f.buf = make([]byte, 0, size)
+	for _, b := range f.blocks {
+		if _, err := file.Write(b[:]); err != nil {
+			return err
+		}
+	}
+	f.releaseBlocks()
+	if f.window == nil {
+		f.startBlock()
+	}
 	return nil
 }
 
+func (f *portalFile) startBlock() {
+	f.window = portalBlocks.Get().(*portalBlock)
+	f.buf = f.window[:0]
+}
+
+func (f *portalFile) releaseBlocks() {
+	for _, b := range f.blocks {
+		portalBlocks.Put(b)
+	}
+	clear(f.first[:])
+	f.blocks = nil
+}
+
 func (f *portalFile) close() error {
+	f.releaseBlocks()
+	if f.window != nil {
+		portalBlocks.Put(f.window)
+		f.window = nil
+	}
+	f.buf = nil
 	if f.f == nil {
 		return nil
 	}
@@ -54,7 +97,7 @@ func (f *portalFile) close() error {
 }
 
 func (f *portalFile) flush() error {
-	if len(f.buf) == 0 {
+	if len(f.buf) == 0 || f.f == nil {
 		return nil
 	}
 	if _, err := f.f.Write(f.buf); err != nil {
@@ -66,6 +109,25 @@ func (f *portalFile) flush() error {
 }
 
 func (f *portalFile) write(b []byte) error {
+	if f.f == nil {
+		for len(b) > 0 {
+			if f.window == nil {
+				f.startBlock()
+			}
+			if len(f.buf) == portalBlockSize {
+				if f.blocks == nil {
+					f.blocks = f.first[:0]
+				}
+				f.blocks = append(f.blocks, f.window)
+				f.offset += portalBlockSize
+				f.startBlock()
+			}
+			n := min(len(b), portalBlockSize-len(f.buf))
+			f.buf = append(f.buf, b[:n]...)
+			b = b[n:]
+		}
+		return nil
+	}
 	if len(b) > cap(f.buf)-len(f.buf) {
 		if err := f.flush(); err != nil {
 			return err
@@ -80,7 +142,32 @@ func (f *portalFile) write(b []byte) error {
 	return nil
 }
 
-func (f *portalFile) read(offset int64, n int) ([]byte, error) {
+func (f *portalFile) read(offset int64, n int, scratch *[]byte) ([]byte, error) {
+	if f.f == nil {
+		if offset < 0 || offset+int64(n) > f.offset+int64(len(f.buf)) {
+			return nil, ErrSpillCorrupt
+		}
+		var dst []byte
+		for n > 0 {
+			block := f.window
+			if offset < f.offset {
+				block = f.blocks[offset/portalBlockSize]
+			}
+			src := block[offset%portalBlockSize:]
+			if dst == nil && n <= len(src) {
+				return src[:n], nil
+			}
+			if dst == nil {
+				dst = (*scratch)[:0]
+			}
+			take := min(n, len(src))
+			dst = append(dst, src[:take]...)
+			n -= take
+			offset += int64(take)
+		}
+		*scratch = dst
+		return dst, nil
+	}
 	if offset < f.offset || offset-f.offset+int64(n) > int64(len(f.buf)) {
 		if n > cap(f.buf) {
 			f.buf = make([]byte, n)
@@ -107,18 +194,55 @@ func (f *portalFile) read(offset int64, n int) ([]byte, error) {
 
 // NewPortalSpool creates private temporary storage owned by the caller.
 func NewPortalSpool(width int) (*PortalSpool, error) {
-	if width <= 0 {
-		return nil, errors.New("query: invalid portal width")
-	}
-	s := &PortalSpool{cells: make([]Cell, width)}
-	if err := s.data.open(32 << 10); err != nil {
+	s, err := NewBufferedPortalSpool(width)
+	if err != nil {
 		return nil, err
 	}
-	if err := s.index.open(8 << 10); err != nil {
+	if err = s.Spill(); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+// NewBufferedPortalSpool stages rows in compact blocks. The caller must
+// invoke Spill when the aggregate memory allowance runs out.
+func NewBufferedPortalSpool(width int) (*PortalSpool, error) {
+	s := new(PortalSpool)
+	if err := s.Init(width); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Init starts a new buffered snapshot on a zero or closed spool.
+// Close releases all references to the previous snapshot's blocks.
+func (s *PortalSpool) Init(width int) error {
+	if width <= 0 || s.cells != nil {
+		return errors.New("query: invalid portal initialization")
+	}
+	s.sealed = false
+	s.row = s.inlineRow[:0]
+	if width <= len(s.inlineCells) {
+		s.cells = s.inlineCells[:width]
+	} else {
+		s.cells = make([]Cell, width)
+	}
+	return nil
+}
+
+// Spilled reports whether the snapshot is backed by temporary files.
+func (s *PortalSpool) Spilled() bool { return s.data.f != nil }
+
+// Spill drains the existing prefix and routes subsequent rows to disk.
+func (s *PortalSpool) Spill() error {
+	if s.sealed || s.Spilled() {
+		return errors.New("query: invalid portal spill")
+	}
+	if err := s.data.open(); err != nil {
+		return err
+	}
+	return s.index.open()
 }
 
 func (s *PortalSpool) Close() error {
@@ -161,7 +285,7 @@ func (s *PortalSpool) Seal() error {
 	if s.sealed {
 		return nil
 	}
-	s.row = nil
+	s.row = s.inlineRow[:0]
 	if err := s.data.flush(); err != nil {
 		return err
 	}
@@ -177,20 +301,22 @@ func (s *PortalSpool) Row(i int) ([]Cell, error) {
 	if !s.sealed || i < 0 || i >= s.count {
 		return nil, errors.New("query: invalid portal position")
 	}
-	entry, err := s.index.read(int64(i)*20, 20)
+	entry, err := s.index.read(int64(i)*20, 20, &s.row)
 	if err != nil {
 		return nil, err
 	}
 	offset := int64(binary.LittleEndian.Uint64(entry))
 	n := binary.LittleEndian.Uint64(entry[8:])
+	// Both files may assemble a block-straddling read into s.row.
+	checksum := binary.LittleEndian.Uint32(entry[16:])
 	if offset < 0 || n > uint64(s.maxRow) || offset > 1<<63-1-int64(n) {
 		return nil, ErrSpillCorrupt
 	}
-	b, err := s.data.read(offset, int(n))
+	b, err := s.data.read(offset, int(n), &s.row)
 	if err != nil {
 		return nil, err
 	}
-	if crc32.ChecksumIEEE(b) != binary.LittleEndian.Uint32(entry[16:]) {
+	if crc32.ChecksumIEEE(b) != checksum {
 		return nil, ErrSpillCorrupt
 	}
 	d := spillDecoder{b: b}

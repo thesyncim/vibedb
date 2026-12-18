@@ -378,7 +378,10 @@ func (p *remotePlan) describe(b *packet) bool {
 	for i := range p.Schema {
 		c := &p.Schema[i]
 		v := b.bytes()
-		if string(v) != c.Header {
+		// Header and name usually encode the same immutable text.
+		if i < len(p.Names) && string(v) == p.Names[i] {
+			c.Header = p.Names[i]
+		} else if string(v) != c.Header {
 			c.Header = string(v)
 		}
 		c.Ordinal = b.u32()
@@ -413,7 +416,7 @@ func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 		return query.Cursor{}, r.abort(ErrRemoteProtocol)
 	}
 	if cap(r.cells) < rows*n {
-		r.cells = make([]query.Cell, rows*n)
+		r.cells = make([]query.Cell, rows*n, max(4, rows*n))
 	}
 	r.cells = r.cells[:rows*n]
 	if cap(r.result.Columns) < n {
@@ -441,6 +444,19 @@ func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 		count := b.u32()
 		if !initial || count == 0 || count > 8 || rows != 1 || r.state != driver.SessionInTransaction {
 			return query.Cursor{}, r.abort(ErrRemoteProtocol)
+		}
+		// The suffix declares its own cardinality and occupies the rest
+		// of the frame. Reserve it once, before taking any borrowed views.
+		if cap(r.portals) < int(count) {
+			r.portals = make([]string, 0, count)
+		}
+		if len(r.results) < int(count) {
+			results := make([]remotePlan, count)
+			copy(results, r.results)
+			r.results = results
+		}
+		if cap(r.portalData) < len(b) {
+			r.portalData = make([]byte, 0, len(b))
 		}
 		for range count {
 			name := b.bytes()
@@ -470,10 +486,11 @@ func (p *remotePlan) FetchResultSet(ctx context.Context, name string) (query.Cur
 	}
 	// Keep the original CALL descriptor intact across differently shaped
 	// results. The active lease stays with the original prepared statement.
-	if r.ordinal == len(r.results) {
-		r.results = append(r.results, remotePlan{owner: r})
+	if r.ordinal >= len(r.portals) {
+		return query.Cursor{}, nil, nil, ErrRemoteProtocol
 	}
 	next := &r.results[r.ordinal]
+	next.owner = r
 	r.ordinal++
 	r.active = nil
 	clear(r.cells)

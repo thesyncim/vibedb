@@ -3,7 +3,6 @@ package gateway
 import (
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -40,6 +39,7 @@ func streamJoinEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bool
 // Both batches outlive the borrowed result cursor.
 type streamJoinState struct {
 	outerStarted bool
+	direct       bool // the first fixed page contains the whole preserved input
 	innerScan    distributedRowStream
 	outer        query.OuterPage
 	replay       joinReplay
@@ -75,10 +75,6 @@ func (j *streamJoinState) close(s *distributedRowStream) {
 		joinBatchPool.Put(j.right)
 	}
 	j.replay.close()
-	if j.inner.scratch != nil {
-		j.inner.scratch.Reset()
-		scanScratchPool.Put(j.inner.scratch)
-	}
 	// Do not retain the transaction, plan, shard names or borrowed snapshots.
 	// Self-joins share the outer prefix, which must stay with its owner.
 	token := j.inner.cursor
@@ -104,7 +100,8 @@ func (s *distributedRowStream) openJoin() error {
 	j.left, j.right = joinBatchPool.Get().(*store.ScanBatch), joinBatchPool.Get().(*store.ScanBatch)
 	j.inner = &j.innerScan
 	j.inner.ctx, j.inner.dtx, j.inner.stmt, j.inner.snap = s.ctx, s.dtx, s.stmt, s.snap
-	j.inner.scratch = scanScratchPool.Get().(*distributedtxn.ScanScratch)
+	// Both batches own their documents. Only one scan advances at a time.
+	j.inner.scratch = s.scratch
 	j.inner.batch = j.right
 	s.join = j
 	s.batch = j.left
@@ -154,6 +151,15 @@ func (s *distributedRowStream) openJoin() error {
 	return nil
 }
 
+// A single fixed page never needs to rewind the probe input. Avoid
+// creating a replay log (and possibly a spill file) in that case.
+func (j *streamJoinState) probePage(probe *distributedRowStream) (bool, error) {
+	if j.direct {
+		return probe.readPage()
+	}
+	return j.replay.read(probe, readPageRows)
+}
+
 func (s *distributedRowStream) nextJoin() (query.Cursor, bool, error) {
 	if s.join == nil {
 		if err := s.openJoin(); err != nil {
@@ -180,13 +186,14 @@ func (s *distributedRowStream) nextJoin() (query.Cursor, bool, error) {
 				j.left.Reset()
 				j.right.Reset()
 			} else {
+				j.direct = !s.evaluated && len(s.shards) == 0
 				j.replay.rewind()
 				j.probing = true
 			}
 			j.names[0].Snapshot = j.left.Snapshot()
 		}
 		if j.probing {
-			ok, err := j.replay.read(j.inner, readPageRows)
+			ok, err := j.probePage(j.inner)
 			if err != nil {
 				return query.Cursor{}, false, err
 			}
@@ -244,7 +251,7 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 				return query.Cursor{}, false, err
 			}
 			if !ok {
-				if kind == sqlast.JoinFull && !j.outer.Right {
+				if kind == sqlast.JoinFull && !j.outer.Right && !j.direct {
 					j.outer = query.OuterPage{Right: true, Anti: true}
 					j.replay.anti = true
 					j.replay.rewind()
@@ -264,13 +271,15 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 					probe.batch.Reset()
 					final = true
 				} else {
+					j.direct = !s.evaluated && len(fixed.shards) == 0
+					j.outer.EmitProbeMisses = j.direct && kind == sqlast.JoinFull
 					j.replay.rewind()
 					j.probing = true
 				}
 			}
 		}
 		if j.probing {
-			ok, err := j.replay.read(probe, readPageRows)
+			ok, err := j.probePage(probe)
 			if err != nil {
 				return query.Cursor{}, false, err
 			}
@@ -279,7 +288,7 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 			}
 			// A terminal page can still contain matches. Process these
 			// together with unmatched rows instead of running an empty join.
-			if !ok || j.replay.done() {
+			if !ok || j.replay.done() || j.direct && len(probe.shards) == 0 {
 				j.probing = false
 				final = true
 			}
@@ -290,7 +299,7 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 		if err != nil {
 			return query.Cursor{}, false, err
 		}
-		if kind == sqlast.JoinFull && !j.outer.Anti && !j.done {
+		if kind == sqlast.JoinFull && !j.outer.Anti && !j.done && !j.direct {
 			if err := j.replay.record(j.outer.ProbeMatches()); err != nil {
 				return query.Cursor{}, false, err
 			}

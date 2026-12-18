@@ -102,3 +102,78 @@ func TestWindowPages(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowPagesDistant(t *testing.T) {
+	const sql = `SELECT id, LEAD(id,65,-1) OVER (PARTITION BY k ORDER BY id),
+	LEAD(id,2000000000,99) OVER (PARTITION BY k ORDER BY id),
+	SUM(id) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 65 FOLLOWING),
+	COUNT(*) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 65 FOLLOWING),
+	LAST_VALUE(id) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 90 FOLLOWING),
+	LEAD(id,2) OVER (PARTITION BY k ORDER BY id),
+	AVG(id) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+	FROM t ORDER BY k,id`
+	s, err := PrepareStatement(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	var all store.Segment
+	for i := 299; i >= 0; i-- {
+		if _, err := all.Append([]byte(fmt.Sprintf(`{"k":%d,"id":%d}`, i/100, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, budget := range []int64{0, 4096, 0} {
+		var out Exec
+		out.Options.IntermediateBytes = budget
+		out.Options.SpillDirectory = t.TempDir()
+		p, err := s.OpenWindowPages(&out, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = p.Add(&all, nil); err != nil {
+			t.Fatal(err)
+		}
+		if (len(p.sorted.runs) > 0) != (budget > 0) {
+			t.Fatal("unexpected spill")
+		}
+		n := 0
+		for {
+			c, ok, err := p.Next(&out, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			for c.Next() {
+				base := n / 100 * 100
+				end := base + 99
+				last := min(n+65, end)
+				lead := n + 65
+				if lead > end {
+					lead = -1
+				}
+				for i, v := range []int{n, lead, 99, (base + last) * (last - base + 1) / 2, last - base + 1, min(n+90, end)} {
+					if got, ok := c.Cell(i).Float64(); !ok || got != float64(v) {
+						t.Fatalf("budget %d row %d column %d: got %s want %d", budget, n, i, c.Cell(i).JSON(), v)
+					}
+				}
+				if got, ok := c.Cell(7).Float64(); !ok || got != float64(base)+49.5 {
+					t.Fatal("unbounded AVG", n, got)
+				}
+				if got, ok := c.Cell(6).Float64(); n+2 <= end && (!ok || got != float64(n+2)) || n+2 > end && !c.Cell(6).IsNull() {
+					t.Fatal("short LEAD", n, got)
+				}
+				n++
+			}
+		}
+		if n != 300 {
+			t.Fatal(n)
+		}
+		if err = p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out.Release()
+	}
+}

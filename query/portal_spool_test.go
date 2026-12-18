@@ -59,3 +59,82 @@ func TestPortalSpoolRoundTrip(t *testing.T) {
 		t.Fatal("closed spool usable")
 	}
 }
+
+func TestBufferedPortalSpoolBlocks(t *testing.T) {
+	for _, spill := range []bool{false, true} {
+		s, err := NewBufferedPortalSpool(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		var buf [32]byte
+		const n = 9500
+		for i := range n {
+			if spill && i == n-25 {
+				if err := s.Spill(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Seven digits give a 20-byte encoding. Rows and index entries
+			// cross the same boundary, exercising shared scratch on both reads.
+			_, cell := AppendInt64Cell(buf[:0], int64(i+1000000))
+			if err := s.Append([]Cell{cell}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Seal(); err != nil {
+			t.Fatal(err)
+		}
+		if s.Spilled() != spill {
+			t.Fatal("unexpected backing")
+		}
+		for i := n - 1; i >= 0; i-- {
+			row, err := s.Row(i)
+			if err != nil {
+				t.Fatal(i, err)
+			}
+			if got, ok := row[0].Int64(); !ok || got != int64(i+1000000) {
+				t.Fatalf("row %d got %d", i, got)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPortalSpoolReuseAfterClose(t *testing.T) {
+	var s PortalSpool
+	defer s.Close()
+	for _, width := range []int{1, 3, 2} {
+		if err := s.Init(width); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Init(1); err == nil {
+			t.Fatal("reinitialized an active snapshot")
+		}
+		if width == 3 {
+			if err := s.Spill(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, last := AppendInt64Cell(nil, int64(width))
+		row := make([]Cell, width)
+		row[width-1] = last
+		if err := s.Append(row); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Seal(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Row(0); err != nil || !reflect.DeepEqual(got, row) {
+			t.Fatalf("width %d: %v, %v", width, got, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Row(0); err == nil {
+			t.Fatal("closed snapshot is readable")
+		}
+	}
+}

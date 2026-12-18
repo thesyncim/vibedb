@@ -81,7 +81,8 @@ detector to check the warm allocation guarantees independently of timing.
 
 ```sh
 GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream.*|ParticipantPageHistory.*|DistributedProcedureExportedFetch|DistributedNativeProcedureResults|JoinReplay)$' -benchmem -benchtime=1000x -count=3
-GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults|ProcedureSpillSeek)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults|ProcedureSpillSeek|ProcedurePagedOpen)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSetsCold|ProcedurePortalOpen)$' -benchmem -benchtime=100x -count=3
 ```
 
 The scan fixtures use staged writes and in-process participants. Compare
@@ -107,6 +108,13 @@ from a 100,000-row disk cursor. Both exclude file creation and initial
 writes. Run `TestProcedurePortalSpill` to exercise a projection larger
 than the former 64 MiB storage limit.
 
+`ProcedurePagedOpen` opens and closes a 1,024-row SQL cursor in an
+existing transaction. `ProcedurePortalOpen` builds a new snapshot from
+generated integer rows and includes temporary file creation, writes
+and cleanup in the spill case. Byte blocks can be reused between iterations.
+`RemoteProcedureResultSetsCold` times the first transaction on each fresh
+connection after setup, DDL and preparation.
+
 ### Cursor and join measurements
 
 Apple M4 Max, darwin/arm64, SIMD enabled, `GOMAXPROCS=5`. These are
@@ -117,23 +125,38 @@ These figures do not measure peak RSS or disk usage.
 
 | Workload | Materialized | Paged | Paged B/op | Paged allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| Two-way cross, 65 × 65 | 1,105 µs | 826 µs | 44 | 0 |
-| Full outer, 65 × 65 | 221 µs | 164 µs | 37 | 0 |
-| Three-way cross, 13³ | 922 µs | 630 µs | 27 | 0 |
-| Full then left join, 13 rows per input | 40.3 µs | 58.0 µs | 27 | 0 |
-| Lookahead window, 97 rows | 220 µs | 60.6 µs | 7 | 0 |
+| Two-way cross, 65 × 65 | 1,075 µs | 799 µs | 37 | 0 |
+| Full outer, 65 × 65 | 195 µs | 144 µs | 43 | 0 |
+| Three-way cross, 13³ | 787 µs | 592 µs | 27 | 0 |
+| Full then left self-join, 13 rows per input | 40.85 µs | 22.51 µs | 25 | 0 |
+| Short lookahead, 97 rows | 235 µs | 60.5 µs | 7 | 0 |
+| 80-row lookahead, 97 rows | 216 µs | 57.1 µs | 7 | 0 |
 
-The mixed join spends more time comparing small page combinations.
-Materializing that fixture used 54,811 B and 264 allocations per query.
-The lookahead query combines `LEAD(n,3,-1)` with a running sum ending
-two rows ahead.
+The mixed join shares a single input page across aliases. Its previous
+paged time was 58 µs. Materializing it in this run used 54,738 B and 264
+allocations per query. The short lookahead combines `LEAD(n,3,-1)` with
+a running sum ending two rows ahead. The distant case uses 80 for both.
 
 | Prepared operation | Time | B/op | allocs/op |
 | --- | ---: | ---: | ---: |
-| Three cursors in memory, including transaction | 3.23 µs | 68 | 0 |
-| Same transaction over loopback TCP | 119.5 µs | 66 | 0 |
-| Two distributed cursors in an open transaction | 3.52 µs | 128 | 0 |
-| Absolute fetch from a spilled cursor | 1.86 µs | 4 | 0 |
+| Three cursors in memory, including transaction | 2.70 µs | 67 | 0 |
+| Same transaction over loopback TCP | 143.5 µs | 64 | 0 |
+| Two distributed cursors in an open transaction | 3.82 µs | 144 | 0 |
+| Absolute fetch from a spilled cursor | 1.71 µs | 4 | 0 |
+| Open and close 1,024 rows in memory | 241 µs | 134 | 0 |
+| Open and close 1,024 durable rows | 272 µs | 364 | 0 |
+
+The following creation costs use three 100-iteration runs. The first
+TCP transaction includes work in both the client and the server. Pooled
+memory can survive between calls, so allocation traffic understates the
+memory occupied by a live snapshot.
+
+| Operation | Time | B/op | Previous allocs/op | Current allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| First TCP transaction | 184 µs | 63,686 | 133 | 115 |
+| Snapshot of 2 rows | 0.30 µs | 496 | 5 | 3 |
+| Snapshot of 1,000 rows | 52.2 µs | 1,762 | 17 | 4 |
+| Spill 20,000 rows and close | 1.70 ms | 2,298 | 54 | 18 |
 
 ## Native SQL storage and point operations
 

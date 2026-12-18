@@ -136,3 +136,13 @@ func benchmarkWindow(b *testing.B, st pgwire.BackendStatement) {
 		})
 	}
 }
+
+func BenchmarkDistributedStreamWindowDistant(b *testing.B) {
+	s, _ := prepareStreamSelect(b, 97)
+	st, err := s.Prepare(b.Context(), "SELECT n,LEAD(n,80,-1) OVER (ORDER BY n),SUM(n) OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND 80 FOLLOWING) FROM messages ORDER BY n")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	benchmarkWindow(b, st)
+}
