@@ -23,8 +23,8 @@ decides where the data lives.
 
 ## Start from a program that runs
 
-Each guide opens with one of the [examples](../../examples/README.md)
-and quotes its output. Run any of them from the repository root, for
+These guides open with one of the [examples](../../examples/README.md)
+and quote its output. Run any of them from the repository root, for
 example `go run ./examples/embedded`.
 
 | Example | Guide |

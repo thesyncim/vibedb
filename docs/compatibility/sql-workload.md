@@ -31,14 +31,25 @@ ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
 RETURNING id, name;
 ```
 
-Expect one row with ID `1` and name `Ada Lovelace`. Check the stored
-state with `SELECT id, name FROM contacts ORDER BY id`. It should return
-the same single row. Name the columns explicitly to keep the insert
+```text
+1 | "Ada Lovelace"
+```
+
+The upsert returns the first contact with its new name. Check the stored
+state with `SELECT id, name FROM contacts ORDER BY id`. It returns the
+same single row. Name the columns explicitly to keep the insert
 portable. A lone placeholder without a column list can mean a
 [whole document](../reference/sql.md#insert-and-upsert).
 
 For a negative test, try `ON CONFLICT (name)`. No key makes `name`
-unique. The [tracked case](../../internal/conformance/sql_workload.go)
+unique, and the statement is rejected before it runs.
+
+| Session | Message |
+| --- | --- |
+| File, `ON CONFLICT (name)` | `ON CONFLICT target must match the table's declared primary key or a declared UNIQUE constraint/index` |
+| Memory, `ON CONFLICT (email)` or `(name)` | `ON CONFLICT target must match the table's declared primary key; secondary unique-index conflict arbitration is not supported` |
+
+`ON CONFLICT (id)` works in both. The [tracked case](../../internal/conformance/sql_workload.go)
 called `non_primary_key_conflict_target` checks this situation with an
 ordinary integer column. The [positive tests](../../sql/driver/lexsimplex_sql_gaps_test.go)
 cover unique keys on one or several columns.
