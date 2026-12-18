@@ -373,9 +373,17 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 	probeFields := structFieldNames(reflect.TypeOf(ShardRequest{}.GraphRead))
 	assertFieldSet(t, "GraphRead", probeFields, map[string]bool{
 		"Relation": true, "SchemaHash": true, "Source": true, "Target": true,
-		"IDs": true, "Start": true,
+		"IDs": true, "Start": true, "Projection": true,
 	})
 	assertNoPlanField(t, "GraphRead", probeFields)
+	// The embedded projection carries field ordinals, a typed filter value, and
+	// the edge predicate as SQL text that the shard re-parses locally.
+	projectionFields := structFieldNames(reflect.TypeOf(ShardRequest{}.GraphRead.Projection))
+	assertFieldSet(t, "GraphRead.Projection", projectionFields, map[string]bool{
+		"Blocks": true, "Weight": true, "Filter": true, "Edge": true,
+		"Predicate": true, "Value": true,
+	})
+	assertNoPlanField(t, "GraphRead.Projection", projectionFields)
 
 	// (2) A parameter is a typed scalar/document value, never an encoded plan.
 	paramFields := structFieldNames(reflect.TypeOf(Param{}))
