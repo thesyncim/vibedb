@@ -74,8 +74,7 @@ type txTable struct {
 	snapshot        *durable.Snapshot
 	refreshSnapshot *durable.Snapshot
 	refreshCaptured bool
-	pending         map[string]*txMutation
-	order           []string
+	writes          txWriteSet
 	// pointBacked is the bounded replicated point-read source. It owns one
 	// detached document (or an explicit miss) and deliberately has no durable
 	// snapshot. appendRaw is the only physical lookup used by candidate-key
@@ -376,16 +375,8 @@ func resetTableState(
 ) {
 	snapshot := state.snapshot
 	refreshSnapshot := state.refreshSnapshot
-	pending := state.pending
-	reusable := state.reusable
-	if len(pending) <= 32 {
-		for _, m := range pending {
-			if m.reusableMutation() && len(reusable) < 32 {
-				reusable = append(reusable, m)
-			}
-		}
-	}
-	order := state.order[:0]
+	writes := state.writes
+	reusable := writes.recycle(state.reusable)
 	serialReadOrder := state.serialReadOrder[:0]
 	serialReadChunks := state.serialReadChunks[:0]
 	keyChunks := state.keyChunks[:0]
@@ -406,8 +397,7 @@ func resetTableState(
 		limits:           layout.limits,
 		snapshot:         snapshot,
 		refreshSnapshot:  refreshSnapshot,
-		pending:          pending,
-		order:            order,
+		writes:           writes,
 		serialReadOrder:  serialReadOrder,
 		serialReadChunks: serialReadChunks,
 		keyChunks:        keyChunks,
@@ -416,15 +406,7 @@ func resetTableState(
 		keyChunk:         keyChunk,
 		validationTape:   validationTape,
 	}
-	if allocatePending {
-		if state.pending == nil {
-			state.pending = make(map[string]*txMutation)
-		} else {
-			clear(state.pending)
-		}
-	} else {
-		state.pending = nil
-	}
+	state.writes.reset(allocatePending)
 	state.overlaySource = query.NewFileOverlaySource(state)
 }
 
@@ -1135,7 +1117,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	}
 	if state.snapshot != nil && !state.truncated {
 		if state.readCut != nil && !state.readCut.FullOwnership() {
-			if len(state.pending) == 0 {
+			if state.writes.count() == 0 {
 				return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
 			}
 			if err := materializeFilteredOverlayInto(&state.emptyDocs, state); err != nil {
@@ -1144,7 +1126,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			return query.FromSegment(&state.emptyDocs), nil
 		}
 		if state.incarnation.isColumnar() {
-			if len(state.pending) == 0 {
+			if state.writes.count() == 0 {
 				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
 			}
 			if err := materializeColumnarOverlayInto(&state.emptyDocs, state); err != nil {
@@ -1152,7 +1134,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			}
 			return query.FromSegment(&state.emptyDocs), nil
 		}
-		if len(state.pending) == 0 {
+		if state.writes.count() == 0 {
 			return query.FromFile(state.snapshot), nil
 		}
 		return query.FromFileOverlay(state.snapshot, &state.overlaySource), nil
@@ -1176,8 +1158,8 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	// Refill one retained Segment rather than allocate a heap Table on
 	// every read.
 	state.emptyDocs.Reset()
-	for _, key := range state.order {
-		mutation := state.pending[key]
+	for wi := range state.writes.count() {
+		_, mutation := state.writes.at(wi)
 		if mutation.remove {
 			continue
 		}
@@ -1193,7 +1175,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 // for the execution: the connection refuses another statement while rows are
 // open.
 func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
-	mutation, ok := s.pending[string(key)]
+	mutation, ok := s.writes.get(string(key))
 	if !ok {
 		return nil, false, false
 	}
@@ -1204,8 +1186,8 @@ func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
 }
 
 func (s *txTable) RangeInserts(visit func(value []byte) error) error {
-	for _, key := range s.order {
-		mutation := s.pending[key]
+	for wi := range s.writes.count() {
+		_, mutation := s.writes.at(wi)
 		if mutation.existed || mutation.remove {
 			continue
 		}
@@ -1217,8 +1199,8 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 }
 
 func (s *txTable) RangePresent(visit func(value []byte) error) error {
-	for _, key := range s.order {
-		mutation := s.pending[key]
+	for wi := range s.writes.count() {
+		_, mutation := s.writes.at(wi)
 		if mutation.remove {
 			continue
 		}
@@ -1231,8 +1213,8 @@ func (s *txTable) RangePresent(visit func(value []byte) error) error {
 
 func (s *txTable) LenDelta() int64 {
 	var delta int64
-	for _, key := range s.order {
-		mutation := s.pending[key]
+	for wi := range s.writes.count() {
+		_, mutation := s.writes.at(wi)
 		switch {
 		case mutation.existed && mutation.remove:
 			delta--
@@ -1254,7 +1236,7 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		}
 		return append(dst, s.pointDocument...), true, nil
 	}
-	if mutation, ok := s.pending[key]; ok {
+	if mutation, ok := s.writes.get(key); ok {
 		if mutation.remove {
 			return dst, false, nil
 		}
@@ -1273,7 +1255,7 @@ func (s *txTable) contains(key string) (bool, error) {
 	if s.pointBacked {
 		return s.pointFound && key == s.pointKey, nil
 	}
-	if mutation, ok := s.pending[key]; ok {
+	if mutation, ok := s.writes.get(key); ok {
 		return !mutation.remove, nil
 	}
 	if s.snapshot == nil || s.truncated {
@@ -1500,10 +1482,10 @@ func (t *tx) execMutationCore(
 		}
 		// Counting replaceable tombstones walks the whole overlay, so do it
 		// only when the statement could exceed the bound without them.
-		remainingDocuments := limits.MaxBatchDocuments - len(state.order)
+		remainingDocuments := limits.MaxBatchDocuments - state.writes.count()
 		if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
-			for _, key := range state.order {
-				if state.pending[key].remove {
+			for wi := range state.writes.count() {
+				if _, m := state.writes.at(wi); m.remove {
 					remainingDocuments++
 				}
 			}
@@ -1644,8 +1626,7 @@ func (t *tx) execMutationCore(
 				t.conn.pointRaw = scratch
 				return nil, t.conn.duplicateKey(key)
 			}
-			previous := state.pending[key]
-			if previous != nil {
+			if previous, ok := state.writes.get(key); ok {
 				prospectiveBytes -= len(key) + len(previous.document())
 			}
 			if len(key) > limits.MaxBatchBytes-prospectiveBytes ||
@@ -1801,7 +1782,7 @@ func (t *tx) execMutationCore(
 						)
 					}
 				}
-				if previous := state.pending[key]; previous != nil {
+				if previous, ok := state.writes.get(key); ok {
 					prospectiveBytes -= len(key) + len(previous.document())
 				}
 				if len(key) > limits.MaxBatchBytes-prospectiveBytes ||
@@ -1965,11 +1946,11 @@ func (t *tx) execMutationCore(
 
 	limit := limits.MaxBatchDocuments
 	distinct := state.highWaterKeys
-	if distinct < len(state.order) {
-		distinct = len(state.order)
+	if distinct < state.writes.count() {
+		distinct = state.writes.count()
 	}
 	for _, mutation := range staged {
-		if _, present := state.pending[mutation.key]; !present {
+		if _, present := state.writes.get(mutation.key); !present {
 			distinct++
 		}
 	}
@@ -1984,7 +1965,7 @@ func (t *tx) execMutationCore(
 	}
 	probeBytes := state.stagedBytes
 	for _, mutation := range staged {
-		if previous := state.pending[mutation.key]; previous != nil {
+		if previous, ok := state.writes.get(mutation.key); ok {
 			probeBytes -= len(mutation.key) + len(previous.document())
 		}
 		probeBytes += len(mutation.key) + len(mutation.document)
@@ -2169,7 +2150,7 @@ func (t *tx) stageInsertSelect(
 	}
 	defer clear(c.insertSeen)
 	scratch := c.pointRaw[:0]
-	prospectiveDistinct := len(state.order)
+	prospectiveDistinct := state.writes.count()
 	prospectiveBytes := state.stagedBytes
 	insert := statement.Tree().Insert
 	conflictUpdate := insert.OnConflictUpdate
@@ -2311,7 +2292,7 @@ func (t *tx) stageInsertSelect(
 		}
 		nextDistinct := prospectiveDistinct
 		nextBytes := prospectiveBytes
-		if previous, present := state.pending[key]; present {
+		if previous, present := state.writes.get(key); present {
 			nextBytes -= len(key) + len(previous.document())
 		} else {
 			nextDistinct++
@@ -2394,7 +2375,7 @@ func (t *tx) stageInsertSelect(
 			}
 			nextDistinct := prospectiveDistinct
 			nextBytes := prospectiveBytes
-			if previous, present := state.pending[cand.key]; present {
+			if previous, present := state.writes.get(cand.key); present {
 				nextBytes -= len(cand.key) + len(previous.document())
 			} else {
 				nextDistinct++
@@ -2519,7 +2500,7 @@ func (c *conn) matchingKeysTransaction(
 		table:      statement.Table(),
 		state:      state,
 		valueBytes: valueBytes,
-		distinct:   len(state.order),
+		distinct:   state.writes.count(),
 		bytes:      state.stagedBytes,
 	}
 	var where *sqlast.Expr
@@ -2606,7 +2587,7 @@ func (c *conn) matchingKeysTransaction(
 	}
 	if state.snapshot != nil && !state.truncated {
 		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
-			if mutation, shadowed := state.pending[string(key)]; shadowed {
+			if mutation, shadowed := state.writes.get(string(key)); shadowed {
 				if mutation.remove {
 					return nil
 				}
@@ -2617,8 +2598,8 @@ func (c *conn) matchingKeysTransaction(
 			return nil, err
 		}
 	}
-	for _, key := range state.order {
-		mutation := state.pending[key]
+	for wi := range state.writes.count() {
+		key, mutation := state.writes.at(wi)
 		if (mutation.existed && !state.truncated) || mutation.remove {
 			continue
 		}
@@ -2669,7 +2650,7 @@ func (b *transactionMatchBudget) admit(key string) error {
 	limits := b.state.limits
 	nextDistinct := b.distinct
 	nextBytes := b.bytes
-	if previous, present := b.state.pending[key]; present {
+	if previous, present := b.state.writes.get(key); present {
 		nextBytes -= len(key) + len(previous.document())
 	} else {
 		nextDistinct++
@@ -2696,7 +2677,7 @@ func (b *transactionMatchBudget) admit(key string) error {
 
 func (t *tx) stage(state *txTable, key string, document []byte, remove bool) error {
 	existed := false
-	if entry, present := state.pending[key]; present {
+	if entry, present := state.writes.get(key); present {
 		existed = entry.existed
 	} else {
 		t.trackSerializablePointRead(state, key)
@@ -2758,7 +2739,7 @@ func (t *tx) resolveStagedMutationsContext(
 			}
 		}
 		mutation := &staged[i]
-		if entry, present := state.pending[mutation.key]; present {
+		if entry, present := state.writes.get(mutation.key); present {
 			mutation.existed = entry.existed
 			continue
 		}
@@ -2804,7 +2785,7 @@ func (t *tx) stageKnown(
 	document []byte,
 	remove, existed bool,
 ) {
-	entry, present := state.pending[key]
+	entry, present := state.writes.entry(key)
 	if !present {
 		key = state.ownMutationKey(key)
 		if n := len(state.reusable); n > 0 {
@@ -2815,16 +2796,15 @@ func (t *tx) stageKnown(
 			entry = new(txMutation)
 		}
 		entry.existed, entry.conflictRevision = existed, state.statementRevision
-		state.pending[key] = entry
-		state.order = append(state.order, key)
+		state.writes.insert(key, entry)
 	} else {
 		t.recordSavepointOverwrite(state, key, entry)
 		state.stagedBytes -= len(key) + len(entry.document())
 	}
 	state.setMutationDocument(entry, document, remove)
 	state.stagedBytes += len(key) + len(entry.document())
-	if len(state.order) > state.highWaterKeys {
-		state.highWaterKeys = len(state.order)
+	if state.writes.count() > state.highWaterKeys {
+		state.highWaterKeys = state.writes.count()
 	}
 	if state.stagedBytes > state.highWaterBytes {
 		state.highWaterBytes = state.stagedBytes
@@ -3061,14 +3041,11 @@ func (t *tx) writeConflict(
 	state *txTable,
 ) (key string, historyOverflow, conflict bool) {
 	if t.isolation != IsolationReadCommitted {
-		return state.conflicts.conflict(state.conflictRevision, state.order)
+		return state.conflicts.conflict(state.conflictRevision, state.writes.keys())
 	}
 	var keys [1]string
-	for _, pendingKey := range state.order {
-		entry := state.pending[pendingKey]
-		if entry == nil {
-			continue
-		}
+	for wi := range state.writes.count() {
+		pendingKey, entry := state.writes.at(wi)
 		keys[0] = pendingKey
 		key, historyOverflow, conflict = state.conflicts.conflict(
 			entry.conflictRevision, keys[:],
@@ -3092,14 +3069,11 @@ func (t *tx) dirtyTableNames() []string {
 }
 
 func stateHasDirtyOverlay(state *txTable) bool {
-	if state == nil || len(state.order) == 0 {
+	if state == nil || state.writes.count() == 0 {
 		return false
 	}
-	for _, key := range state.order {
-		entry := state.pending[key]
-		if entry == nil {
-			continue
-		}
+	for wi := range state.writes.count() {
+		_, entry := state.writes.at(wi)
 		// INSERT+DELETE of a key absent at its first statement observation is a
 		// net no-op and must not
 		// force a durable participant.
@@ -3225,8 +3199,8 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 }
 
 func fillWriteBatchFromTxTable(batch *durable.WriteBatch, state *txTable) error {
-	for _, key := range state.order {
-		entry := state.pending[key]
+	for wi := range state.writes.count() {
+		key, entry := state.writes.at(wi)
 		// INSERT followed by DELETE in one transaction is a net no-op for a key
 		// absent at its first statement observation. Do not make another
 		// transaction conflict with an event that was never published.
@@ -3260,8 +3234,8 @@ func (t *tx) validateWriteSet(
 	defer live.Close()
 	scratch := state.existenceScratch[:0]
 	defer func() { state.existenceScratch = scratch[:0] }()
-	for _, key := range state.order {
-		entry := state.pending[key]
+	for wi := range state.writes.count() {
+		key, entry := state.writes.at(wi)
 		var found bool
 		if state.incarnation.isColumnar() {
 			found, err = hasColumnarKeyInSnapshot(live, byteview.Bytes(key))

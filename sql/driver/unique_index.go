@@ -418,12 +418,12 @@ func transactionUniqueImage(
 	state *txTable,
 	staged []stagedTxMutation,
 ) ([]seedDocument, []string) {
-	final := make(map[string][]byte, len(state.pending)+len(staged))
-	affected := make(map[string]struct{}, len(state.order)+len(staged))
-	for _, key := range state.order {
+	final := make(map[string][]byte, state.writes.count()+len(staged))
+	affected := make(map[string]struct{}, state.writes.count()+len(staged))
+	for wi := range state.writes.count() {
+		key, mutation := state.writes.at(wi)
 		affected[key] = struct{}{}
-		mutation := state.pending[key]
-		if mutation != nil && !mutation.remove {
+		if !mutation.remove {
 			final[key] = mutation.document()
 		}
 	}

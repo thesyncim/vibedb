@@ -113,8 +113,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 					existed: currentlyExists,
 				}
 			}
-			state.pending[keyStr] = mutation
-			state.order = append(state.order, keyStr)
+			state.writes.insert(keyStr, mutation)
 			return nil
 		}); err != nil {
 			return nil, err

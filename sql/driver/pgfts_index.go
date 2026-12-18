@@ -603,9 +603,9 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 			continue
 		}
 		e.mu.Lock()
-		for _, k := range state.order {
-			mut := state.pending[k]
-			if mut == nil || (!mut.existed && mut.remove) {
+		for wi := range state.writes.count() {
+			k, mut := state.writes.at(wi)
+			if !mut.existed && mut.remove {
 				continue
 			}
 			if mut.remove || len(mut.document()) == 0 {

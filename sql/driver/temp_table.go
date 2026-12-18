@@ -1393,7 +1393,7 @@ func (c *conn) buildMixedStoreDB(
 			}
 			if state.snapshot != nil && !state.truncated {
 				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-					if _, shadowed := state.pending[string(key)]; shadowed {
+					if shadowed := state.writes.has(string(key)); shadowed {
 						return nil
 					}
 					if !state.Keep(key) {
@@ -1408,9 +1408,9 @@ func (c *conn) buildMixedStoreDB(
 					return nil, err
 				}
 			}
-			for _, key := range state.order {
-				mut := state.pending[key]
-				if mut == nil || mut.remove {
+			for wi := range state.writes.count() {
+				key, mut := state.writes.at(wi)
+				if mut.remove {
 					continue
 				}
 				if err := checkRow(len(key), len(mut.document())); err != nil {

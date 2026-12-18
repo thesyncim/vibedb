@@ -15,7 +15,7 @@ func (q *localCursorPages) scanColumnar() error {
 		batch := columnbatch.GetBatch()
 		defer columnbatch.PutBatch(batch)
 		var keys *durable.ColumnarKeys
-		if partial || len(d.pending) > 0 {
+		if partial || d.writes.count() > 0 {
 			if q.columnar == nil {
 				q.columnar = new(durable.ColumnarKeys)
 			}

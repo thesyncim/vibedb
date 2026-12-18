@@ -1223,9 +1223,9 @@ func (d *database) hnswOnTxTableCommitLocked(tableName string, t *table, state *
 	}
 	for _, e := range d.hnsw.tableEntries(tableName) {
 		e.mu.Lock()
-		for _, k := range state.order {
-			m := state.pending[k]
-			if m == nil || (!m.existed && m.remove) {
+		for wi := range state.writes.count() {
+			k, m := state.writes.at(wi)
+			if !m.existed && m.remove {
 				continue
 			}
 			if m.remove {

@@ -81,7 +81,7 @@ func (t *tx) savepoint(name string) error {
 		frame.tables = make(map[string]*savepointTableMark, len(t.tables))
 	}
 	for tableName, state := range t.tables {
-		frame.markTable(tableName, len(state.order), state.stagedBytes)
+		frame.markTable(tableName, state.writes.count(), state.stagedBytes)
 	}
 	if t.ddl != nil {
 		frame.ddlBackup = t.captureDDLSavepoint()
@@ -157,7 +157,7 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		restored.tables = make(map[string]*savepointTableMark, len(t.tables))
 		for tableName, state := range t.tables {
 			restored.tables[tableName] = &savepointTableMark{
-				orderLen:    len(state.order),
+				orderLen:    state.writes.count(),
 				stagedBytes: state.stagedBytes,
 				undo:        make(map[string]*txMutation),
 			}
@@ -183,7 +183,7 @@ func (t *tx) rollbackToSavepoint(name string) error {
 	for tableName, mark := range frame.tables {
 		clear(mark.undo)
 		if state := t.tables[tableName]; state != nil {
-			mark.orderLen = len(state.order)
+			mark.orderLen = state.writes.count()
 			mark.stagedBytes = state.stagedBytes
 		}
 	}
@@ -230,21 +230,16 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) {
 	if state == nil || mark == nil {
 		return
 	}
-	for i := mark.orderLen; i < len(state.order); i++ {
-		if m := state.pending[state.order[i]]; m.reusableMutation() && len(state.reusable) < 32 {
+	state.writes.truncate(mark.orderLen, func(m *txMutation) {
+		if m.reusableMutation() && len(state.reusable) < 32 {
 			state.reusable = append(state.reusable, m)
 		}
-		delete(state.pending, state.order[i])
-		state.order[i] = ""
-	}
-	if mark.orderLen < len(state.order) {
-		state.order = state.order[:mark.orderLen]
-	}
+	})
 	for key, previous := range mark.undo {
 		if previous == nil {
 			continue
 		}
-		entry, exists := state.pending[key]
+		entry, exists := state.writes.entry(key)
 		if !exists {
 			continue
 		}

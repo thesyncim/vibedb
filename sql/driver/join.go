@@ -345,7 +345,7 @@ func (c *conn) materializeTransactionJoinSource(
 						if keyErr != nil {
 							return keyErr
 						}
-						if _, shadowed := state.pending[key]; shadowed {
+						if shadowed := state.writes.has(key); shadowed {
 							return nil
 						}
 						keyBytes := []byte(key)
@@ -360,7 +360,7 @@ func (c *conn) materializeTransactionJoinSource(
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					if _, shadowed := state.pending[string(key)]; shadowed {
+					if shadowed := state.writes.has(string(key)); shadowed {
 						return nil
 					}
 					if !state.Keep(key) {
@@ -371,11 +371,11 @@ func (c *conn) materializeTransactionJoinSource(
 					return err
 				}
 			}
-			for _, key := range state.order {
+			for wi := range state.writes.count() {
+				key, mutation := state.writes.at(wi)
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				mutation := state.pending[key]
 				if mutation.remove {
 					continue
 				}
@@ -1114,7 +1114,7 @@ func (p *driverDurableJoinProber) visitDoc(_, value []byte) error {
 }
 
 func (p *driverDurableJoinProber) visitTxDoc(key, value []byte) error {
-	if _, shadowed := p.txState.pending[byteview.String(key)]; shadowed {
+	if shadowed := p.txState.writes.has(byteview.String(key)); shadowed {
 		return nil
 	}
 	if !p.txState.Keep(key) {
@@ -1130,8 +1130,8 @@ func (p *driverDurableJoinProber) RowCount() uint64 {
 	if p.txState != nil {
 		if p.txState.truncated {
 			var live uint64
-			for _, k := range p.txState.order {
-				if !p.txState.pending[k].remove {
+			for wi := range p.txState.writes.count() {
+				if _, m := p.txState.writes.at(wi); !m.remove {
 					live++
 				}
 			}
@@ -1210,7 +1210,7 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 		if !p.txState.Keep(p.keyBuf) {
 			return false, nil
 		}
-		if mut, shadowed := p.txState.pending[byteview.String(p.keyBuf)]; shadowed {
+		if mut, shadowed := p.txState.writes.get(byteview.String(p.keyBuf)); shadowed {
 			if mut.remove {
 				return false, nil
 			}
@@ -1303,8 +1303,8 @@ func (p *driverDurableJoinProber) ProbeIndexInto(
 				return err
 			}
 		}
-		for _, k := range p.txState.order {
-			mut := p.txState.pending[k]
+		for wi := range p.txState.writes.count() {
+			_, mut := p.txState.writes.at(wi)
 			if mut.remove {
 				continue
 			}

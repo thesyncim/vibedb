@@ -67,8 +67,7 @@ type txDDLState struct {
 type txTableDDLSnapshot struct {
 	incarnation       *table
 	snapshot          *durable.Snapshot
-	pending           map[string]*txMutation
-	order             []string
+	writes            txWriteSet
 	primaryKey        string
 	primary           vibejson.CompiledPointer
 	schema            *store.Schema
@@ -386,17 +385,12 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 		snap := cloneTxTableForDDLSavepoint(state)
 		if mark := frame.tables[name]; mark != nil {
 			// Rewind cloned pending/order back to the exact state at frame.
-			for i := mark.orderLen; i < len(snap.order); i++ {
-				delete(snap.pending, snap.order[i])
-			}
-			if mark.orderLen < len(snap.order) {
-				snap.order = snap.order[:mark.orderLen]
-			}
+			snap.writes.truncate(mark.orderLen, nil)
 			for key, prev := range mark.undo {
 				if prev == nil {
 					continue
 				}
-				if entry, ok := snap.pending[key]; ok {
+				if entry, ok := snap.writes.entry(key); ok {
 					entry.existed = prev.existed
 					entry.remove = prev.remove
 					entry.conflictRevision = prev.conflictRevision
@@ -525,8 +519,7 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 			name:              name,
 			incarnation:       cloneShadowTable(snap.incarnation),
 			snapshot:          snap.snapshot,
-			pending:           make(map[string]*txMutation, len(snap.pending)),
-			order:             slices.Clone(snap.order),
+			writes:            snap.writes.clone(),
 			primaryKey:        snap.primaryKey,
 			primary:           snap.primary,
 			schema:            snap.schema,
@@ -540,9 +533,6 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 			highWaterBytes:    snap.highWaterBytes,
 			truncated:         snap.truncated,
 		}
-		for k, m := range snap.pending {
-			st.pending[k] = cloneTxMutation(m)
-		}
 		st.overlaySource = query.NewFileOverlaySource(st)
 		restoredTables[name] = st
 	}
@@ -553,8 +543,7 @@ func cloneTxTableForDDLSavepoint(state *txTable) *txTableDDLSnapshot {
 	snap := &txTableDDLSnapshot{
 		incarnation:       cloneShadowTable(state.incarnation),
 		snapshot:          state.snapshot,
-		pending:           make(map[string]*txMutation, len(state.pending)),
-		order:             slices.Clone(state.order),
+		writes:            state.writes.clone(),
 		primaryKey:        state.primaryKey,
 		primary:           state.primary,
 		schema:            state.schema,
@@ -567,9 +556,6 @@ func cloneTxTableForDDLSavepoint(state *txTable) *txTableDDLSnapshot {
 		highWaterKeys:     state.highWaterKeys,
 		highWaterBytes:    state.highWaterBytes,
 		truncated:         state.truncated,
-	}
-	for k, m := range state.pending {
-		snap.pending[k] = cloneTxMutation(m)
 	}
 	return snap
 }
@@ -938,7 +924,6 @@ func (t *tx) stageCreateTable(
 	state := &txTable{
 		name:          definition.Name,
 		incarnation:   candidate,
-		pending:       make(map[string]*txMutation),
 		primaryKey:    meta.PrimaryKey,
 		primary:       primary,
 		schema:        definition.Schema,
@@ -1264,7 +1249,7 @@ func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error
 	if state.snapshot != nil && !state.truncated {
 		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 			ks := string(key)
-			if m, shadowed := state.pending[ks]; shadowed {
+			if m, shadowed := state.writes.get(ks); shadowed {
 				if m.remove {
 					return nil
 				}
@@ -1275,9 +1260,9 @@ func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error
 			return err
 		}
 	}
-	for _, key := range state.order {
-		m := state.pending[key]
-		if m == nil || m.remove || (m.existed && !state.truncated) {
+	for wi := range state.writes.count() {
+		key, m := state.writes.at(wi)
+		if m.remove || (m.existed && !state.truncated) {
 			continue
 		}
 		if err := visit(key, m.document()); err != nil {
@@ -2250,8 +2235,7 @@ func (t *tx) stageTruncate(
 			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, state.snapshot)
 		}
 		state.truncated = true
-		clear(state.pending)
-		state.order = state.order[:0]
+		state.writes.clear()
 		state.stagedBytes = 0
 		info, hasInfo := ddl.tableInfo[name]
 		if !hasInfo {
@@ -2611,7 +2595,6 @@ func (t *tx) stageCreateMaterializedView(
 	state := &txTable{
 		name:        name,
 		incarnation: candidate,
-		pending:     make(map[string]*txMutation, len(docs)),
 		primaryKey:  matViewPrimaryKey,
 		primary:     primary,
 		limits:      limits,
@@ -2746,8 +2729,7 @@ func (t *tx) stageRefreshMaterializedView(
 	nextTable.meta.MaterializedView.Populated = !refresh.WithNoData
 	state.incarnation = nextTable
 	state.truncated = true
-	clear(state.pending)
-	state.order = state.order[:0]
+	state.writes.clear()
 	state.stagedBytes = 0
 	for _, doc := range docs {
 		t.stageKnown(state, doc.key, doc.document, false, false)
@@ -3655,8 +3637,8 @@ func txTableHasLivePendingRows(state *txTable) bool {
 	if state == nil {
 		return false
 	}
-	for _, key := range state.order {
-		if m := state.pending[key]; m != nil && !m.remove {
+	for wi := range state.writes.count() {
+		if _, m := state.writes.at(wi); !m.remove {
 			return true
 		}
 	}
@@ -3737,7 +3719,7 @@ func (d *database) buildTxDDLStorageLocked(
 						return cpErr
 					}
 					ks := string(key)
-					if m, shadowed := state.pending[ks]; shadowed {
+					if m, shadowed := state.writes.get(ks); shadowed {
 						if m.remove {
 							return nil
 						}
@@ -3759,9 +3741,9 @@ func (d *database) buildTxDDLStorageLocked(
 			}
 		}
 		if err == nil {
-			for _, key := range state.order {
-				m := state.pending[key]
-				if m == nil || m.remove {
+			for wi := range state.writes.count() {
+				key, m := state.writes.at(wi)
+				if m.remove {
 					continue
 				}
 				if copyExisting && old != nil && old.collection != nil && m.existed {

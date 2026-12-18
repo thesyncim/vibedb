@@ -765,7 +765,7 @@ func (c *conn) materializeTransactionLockedJoinSource(
 							return nil
 						}
 					}
-					if _, shadowed := state.pending[string(key)]; shadowed {
+					if shadowed := state.writes.has(string(key)); shadowed {
 						return nil
 					}
 					if !state.Keep(key) {
@@ -776,7 +776,8 @@ func (c *conn) materializeTransactionLockedJoinSource(
 					return err
 				}
 			}
-			for _, key := range state.order {
+			for wi := range state.writes.count() {
+				key, mutation := state.writes.at(wi)
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -785,7 +786,6 @@ func (c *conn) materializeTransactionLockedJoinSource(
 						continue
 					}
 				}
-				mutation := state.pending[key]
 				if mutation.remove {
 					continue
 				}

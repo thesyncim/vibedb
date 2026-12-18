@@ -907,9 +907,9 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 		// Build set of docIDs masked by tx pending/deleted/truncated state.
 		var maskedDocIDs map[uint64]struct{}
 		if state != nil && !state.truncated {
-			if len(state.pending) > 0 || len(staged) > 0 {
-				maskedDocIDs = make(map[uint64]struct{}, len(state.pending)+len(staged))
-				for k := range state.pending {
+			if state.writes.count() > 0 || len(staged) > 0 {
+				maskedDocIDs = make(map[uint64]struct{}, state.writes.count()+len(staged))
+				for _, k := range state.writes.keys() {
 					if id, ok := e.keyToDocID[k]; ok {
 						maskedDocIDs[id] = struct{}{}
 					}
@@ -929,11 +929,12 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 		}
 		var livePending []stagedExcludeCheck
 		if state != nil {
-			for k, mut := range state.pending {
+			for wi := range state.writes.count() {
+				k, mut := state.writes.at(wi)
 				if _, overridden := stagedByKey[k]; overridden {
 					continue
 				}
-				if mut == nil || mut.remove || len(mut.document()) == 0 {
+				if mut.remove || len(mut.document()) == 0 {
 					continue
 				}
 				pk, dr, inc, err := extractRangeTuple(e, mut.document())
@@ -983,12 +984,12 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 					return err
 				}
 			}
-		} else if state != nil && len(state.pending) > 0 {
+		} else if state != nil && state.writes.count() > 0 {
 			// Commit-time re-check of all live pending writes against current committed index.
 			livePending = livePending[:0]
-			for _, k := range state.order {
-				mut := state.pending[k]
-				if mut == nil || mut.remove || len(mut.document()) == 0 {
+			for wi := range state.writes.count() {
+				_, mut := state.writes.at(wi)
+				if mut.remove || len(mut.document()) == 0 {
 					continue
 				}
 				if err := checkDoc(mut.document()); err != nil {
@@ -1210,9 +1211,9 @@ func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state 
 			continue
 		}
 		e.mu.Lock()
-		for _, k := range state.order {
-			mut := state.pending[k]
-			if mut == nil || (!mut.existed && mut.remove) {
+		for wi := range state.writes.count() {
+			k, mut := state.writes.at(wi)
+			if !mut.existed && mut.remove {
 				continue
 			}
 			if mut.remove || len(mut.document()) == 0 {

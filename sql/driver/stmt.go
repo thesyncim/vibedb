@@ -834,13 +834,13 @@ func (s *stmt) queryRowsCandidates(
 			}
 		} else {
 			hnswUsed := false
-			if s.hnswPlan != nil && state.snapshot != nil && !state.truncated && len(state.pending) == 0 &&
+			if s.hnswPlan != nil && state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
 				(state.readCut == nil || state.readCut.FullOwnership()) {
 				source, hnswUsed, txNeedVectorExt, err = s.conn.hnswQuerySource(
 					ctx, s.hnswPlan, state.incarnation, state.snapshot, args,
 				)
 			}
-			if !hnswUsed && err == nil && s.sidecar != nil && state.snapshot != nil && !state.truncated && len(state.pending) == 0 &&
+			if !hnswUsed && err == nil && s.sidecar != nil && state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
 				(state.readCut == nil || state.readCut.FullOwnership()) {
 				source, hnswUsed, err = s.conn.sidecarQuerySource(
 					ctx, s.sidecar, state.incarnation, state.snapshot, args,
@@ -2009,7 +2009,7 @@ func (t *tx) execSavepointStatement(tree *sqlast.Statement) error {
 // Serializable admission remains unchanged; this is only a physical source
 // choice after the existing transaction checks.
 func (s *stmt) transactionPrimaryRangeEligible(state *txTable) bool {
-	return state != nil && state.snapshot != nil && !state.truncated && len(state.pending) == 0 &&
+	return state != nil && state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
 		(state.readCut == nil || state.readCut.FullOwnership()) &&
 		s.primaryRange != nil && s.primaryRange.path == state.primaryKey
 }
