@@ -392,8 +392,8 @@ equal-width values on a plain table.
 
 The [airport example](../../examples/graph/airport.sql) has a direct ferry
 and a three-leg metro route. These benchmarks prepare one query for the
-metro path and its cost, bind both filter values, then check the returned
-IDs and 12-minute total on every iteration.
+path and its cost, bind both filter values and check the returned IDs
+and total on every iteration.
 
 ```sh
 GOEXPERIMENT=simd go test -p 1 . ./gateway -run '^$' -bench '^Benchmark(AirportRoute|GraphEdgePredicates|LiveRF3Route.*)$' -benchmem -benchtime=5000x
@@ -407,11 +407,14 @@ isolated shard benchmark. Both exclude database creation and preparation.
 The changing case alternates ferry and metro to force a new search.
 Repeated queries validate one saved answer against fresh group barriers.
 The authority variants enable quorum grants with a single-process test
-clock. The default uses ReadIndex. Both include Raft activity.
+clock. The other variants force ReadIndex. Both include background
+Raft activity. A reported zero allocations with positive bytes means
+the allocation count rounded down. For Linux failover coverage see
+[three-VM partition tests](../operations/node-failure.md).
 `GraphEdgePredicates` uses a separate rail fixture with a range predicate
 and returns service IDs and cost.
 
-One 5,000-iteration run on an Apple M4 Max with Go 1.27.0 and
+Separate 5,000-iteration runs on an Apple M4 Max with Go 1.27.0 and
 `GOEXPERIMENT=simd` measured these warm queries. RF3 timing varies widely
 with host load. These measurements cannot predict cross-host latency.
 
@@ -423,10 +426,16 @@ with host load. These measurements cannot predict cross-host latency.
 | Native TCP to file | 37.82 µs | 0 | 0 |
 | Rail predicate and edge IDs, memory | 13.12 µs | 0 | 0 |
 | Rail predicate and edge IDs, file | 68.19 µs | 0 | 0 |
-| RF3 repeated | 619.82 µs | 15,218 | 191 |
-| RF3 changing | 1,364.57 µs | 25,382 | 319 |
-| RF3 repeated with read authority | 284.02 µs | 136 | 1 |
-| RF3 changing with read authority | 1,024.63 µs | 370 | 3 |
+| RF3 repeated | 153.65 µs | 12,887 | 171 |
+| RF3 changing | 542.42 µs | 13,014 | 172 |
+| RF3 repeated with read authority | 66.13 µs | 51 | <1 |
+| RF3 changing with read authority | 236.83 µs | 99 | <1 |
+
+To isolate ReadIndex acknowledgement decoding, run
+`go test ./internal/rafttransport -run '^$' -bench '^BenchmarkReadIndexResponse$' -benchmem`.
+On the same machine, decoding a detached reply used 352 bytes and one
+allocation. Recycling it after Raft consumed the response used zero bytes
+and zero allocations. This excludes the outbound message and Raft itself.
 
 For a CPU comparison, run the next command with `simd` and `nosimd`.
 The target is the last of 1,024 neighbors. This measures a unit-cost

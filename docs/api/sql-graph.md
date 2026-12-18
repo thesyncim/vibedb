@@ -152,8 +152,10 @@ The gateway routes the endpoint checks by city ID. It sends up to 64 source
 IDs at a time for hop counts. Routes expand one stop at a time across
 all edge shards because a service is placed by service ID. Owners apply
 the filter and return packed destination IDs and any requested weights or edge IDs.
-Later probes must match the group's first quorum-confirmed index. The gateway
-checks that the versions overlap before returning a row. A concurrent commit can cause a serialization
+When you change a filter, the gateway can [recheck the last read](../design/property-graphs.md#reuse-a-short-route-safely)
+in parallel and search again. Every page must match its group's confirmed
+index. The gateway checks that the versions overlap before returning a row.
+A concurrent commit can cause a serialization
 conflict, even if it touched an unrelated route in the same group. Retry the
 whole statement. A lost shard, a changed schema or a limit error cannot
 produce an unreachable result.

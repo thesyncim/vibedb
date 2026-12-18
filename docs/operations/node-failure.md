@@ -97,6 +97,15 @@ leader and both peers while the coordinator can still reach every guest.
 The job checks both packet counters and records the three boot IDs.
 The VMs share one physical runner.
 
+The matrix runs once with ReadIndex and once with a one-second authority
+grant on Linux's suspend-aware clock. In the authority case, look for
+`validated authority read` before isolation and after each of two failovers.
+The test requires the leader's successful authority counter to increase
+and the returned index to cover the last acknowledged write. It also
+checks that the isolated former leader refuses the read. The shorter
+test grant affects election time. Do not extrapolate these timings to
+a cluster using five-second grants.
+
 The WAL test kills a writer during a partial append, before sync, after
 sync and after acknowledgement. A complete unsynced record may survive
 a process kill. A partial record must be discarded and synced records

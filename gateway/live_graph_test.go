@@ -109,6 +109,7 @@ type graphFault struct {
 	failBarrier   bool
 	barriers      atomic.Int32
 	floored       atomic.Int32
+	vertices      atomic.Int32
 	beforeBarrier func()
 	missing       distribution.ShardID
 	continuations int
@@ -130,6 +131,9 @@ func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r 
 		inner, err := shardservice.DecodeRequest(bytes.NewReader(r.Query))
 		if err != nil {
 			return nil, err
+		}
+		if inner.GraphRead.Present() && inner.GraphRead.Source == 0 {
+			f.vertices.Add(1)
 		}
 		if inner.GraphRead.Present() && inner.ReadAppliedFloor != 0 {
 			f.floored.Add(1)
@@ -461,8 +465,8 @@ func TestLiveRF3Route(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("ferry", "[1,4]", 25)
-	if counted.barriers.Load() != 3 || counted.floored.Load() == 0 {
-		t.Fatalf("changing route: barriers=%d floored probes=%d", counted.barriers.Load(), counted.floored.Load())
+	if counted.barriers.Load() != 3 || counted.floored.Load() == 0 || counted.vertices.Load() != 0 {
+		t.Fatalf("changing route: barriers=%d floored probes=%d vertex probes=%d", counted.barriers.Load(), counted.floored.Load(), counted.vertices.Load())
 	}
 	g.data = original
 	check("bus", "null", -1)

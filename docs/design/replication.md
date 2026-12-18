@@ -184,6 +184,12 @@ The first frame is always a ping (kind 3). The stream also carries ordinary
 Raft traffic, read-authority frames and a flagged heartbeat extension
 for quiescence markers.
 
+For ReadIndex, etcd/raft v3.7 reads the eight-byte heartbeat response
+position during `Step`. The receiver can then recycle the message slot.
+A heartbeat request can lend its bytes to a queued reply, so its context
+stays detached. Neither message carries a quiescence marker when it has
+a read context. Recheck those lifetimes before upgrading Raft.
+
 ## Limitations
 
 - Torn-slot quarantine requires replica replacement (no automatic local repair).

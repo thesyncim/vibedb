@@ -79,10 +79,17 @@ A gateway session can keep one validated answer with up to 32 stops,
 192 bytes of route arguments and eight groups. These bounds only limit
 reuse. A graph with a declared predicate always walks again.
 
-For the same route, catalog and authority, the gateway obtains fresh
-read barriers in parallel for the groups it visited. If all their indexes
-are unchanged, the old answer was valid when this statement began.
-A change forces a new walk. A failed barrier fails the query.
+Under the same catalog and access rights, the gateway asks each previously
+visited group for a fresh read barrier in parallel. If every index still
+matches, the previous read was valid at the start of this statement.
+An identical request can reuse the answer. A different request walks
+the edges again at those exact indexes. If a previous path proved the
+same endpoints exist, the gateway can skip their membership lookup.
+
+An index change forces a fresh walk. A failed barrier stops the query.
+Visiting a new group requires another overlap check at the end. On the
+airport graph, changing from metro to ferry typically needs three group
+barriers instead of five. No permit survives between statements.
 
 ### Read replicated indexes today
 
@@ -105,9 +112,9 @@ source index change in the same replicated apply step.
    weights only if every edge exceeds the remaining cost bound. A direct connection can still cost more than a detour.
 5. Check the read point before returning. Every probe of a group,
    including continuations, must observe the same applied index.
-   The first read of each group establishes its index by quorum. Later
-   probes reuse it as a floor and reject a newer index. Once all reads
-   finish, recheck every group except the last group first contacted.
+   Without a revalidated cut, the first read of each group establishes
+   its index by quorum. Later probes reject any change. If the walk
+   needed a new group, recheck all groups except the last one added.
    Its initial quorum read supplies the shared point in time.
 
 That last check establishes a point in time shared by all observations.

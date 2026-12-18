@@ -388,6 +388,14 @@ func (g *liveGraphCatalog) owner(n uint32) (int, error) {
 }
 
 func (g *liveGraphCatalog) Endpoints(ctx context.Context, a, b uint32) (bool, error) {
+	// A successful route proves both endpoints existed. Only use that
+	// proof after this statement has confirmed the exact same group cuts.
+	// An empty path cannot distinguish a missing endpoint from no route.
+	prior := &g.answer
+	if prior.confirmed && prior.ready && prior.n > 0 &&
+		((prior.query.Src == a && prior.query.Dst == b) || (prior.query.Src == b && prior.query.Dst == a)) {
+		return true, ctx.Err()
+	}
 	first, err := g.owner(a)
 	if err != nil {
 		return false, err
