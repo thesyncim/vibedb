@@ -2,13 +2,17 @@
 
 [Documentation](README.md) · [Design](design/README.md) · [Stability](status.md)
 
-The Makefile enables `GOEXPERIMENT=simd` by default. On Go 1.27 a
-supported CPU can use NEON on arm64 or AVX2 on amd64. The query plan
-and data layout determine which instructions actually run.
+Is the vector code actually running, and does it return the same answer
+as the scalar code? The Makefile enables `GOEXPERIMENT=simd` by default.
+A plain `go build` or `go run` leaves it off and uses the portable code,
+which returns the same results. On Go 1.27 a supported CPU can use NEON
+on arm64 or AVX2 on amd64. The query plan and data layout decide which
+instructions run.
 
-Start with a graph expansion. Compare results for the same input,
-including the final partial vector, then compare timings on the target
-CPU. Run the following from the repository root.
+Start with a graph expansion. This loop runs the same tests and
+benchmarks in both builds, so you can compare results for the same
+input, including the final partial vector, and then compare timings on
+your CPU. Run it from the repository root.
 
 ```sh
 for mode in nosimd simd; do
@@ -26,17 +30,18 @@ the representation and the bit width matter when choosing a kernel.
 
 | Path | Eligible queries / ops | Widths / lanes | Fallback |
 | --- | --- | --- | --- |
-| Packed equality count | Durable unindexed `COUNT(*) WHERE field = val` | 7/8-bit dictionary, 10/16-bit FOR | Scalar per-leaf or generic executor |
-| Packed ordered count | Durable unindexed `COUNT(*) WHERE field < / <= / > / >= int` | 10/16-bit FOR | Generic executor if any leaf declines |
-| Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | 10/16-bit FOR (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
+| Packed equality count | Durable unindexed `COUNT(*) WHERE field = val` | Dictionary codes or FOR deltas packed at 7, 8, 10 or 16 bits | Scalar per-leaf or generic executor |
+| Packed ordered count | Durable unindexed `COUNT(*) WHERE field < / <= / > / >= int` | FOR deltas packed at 7, 8, 10 or 16 bits | Generic executor if any leaf declines |
+| Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | FOR deltas packed at 7, 8, 10 or 16 bits (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
 | Blocked Bloom insert | Join Bloom filter signature insertion (`query/join_bloom.go`) | 8 signature words in registers (probes stay scalar) | Fused scalar insert |
 | Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 | NEON `Float64x2` / AVX2 `Float64x4` | Scalar fold & BM25 |
 | Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 | Scalar extraction |
 | Packed graph membership | Distance and unit-cost routes with at least 64 bytes of validated target IDs | 16 IDs per iteration, AVX2 or NEON | Scalar search |
 
-Exact decimal `SUM` and `AVG` are never vectorized. Every packed vector loop
-only loads complete in-bounds vectors and handles tails in scalar code so
-padding bits never affect counts.
+Packed values at any other bit width use scalar loops. Exact decimal
+`SUM` and `AVG` are never vectorized. Every packed vector loop loads only
+complete in-bounds vectors and handles tails in scalar code, so padding
+bits never affect counts.
 
 ## Full-text fold and BM25 kernels
 
@@ -79,8 +84,13 @@ GOEXPERIMENT=nosimd go test ./query -run '^TestFilePacked.*$'
 GODEBUG=cpu.avx2=off GOEXPERIMENT=simd go test ./internal/storeio ./internal/tin
 ```
 
-CI qualifies SIMD and scalar parity on AMD64 and ARM64 in `ci.yml` and runs
-paired native AVX2 checks in [`.github/workflows/packed-simd.yml`](../.github/workflows/packed-simd.yml).
+The first command proves the vector code compiles. The next two run the
+scalar build. The last keeps the vector build but tells the Go runtime
+the CPU has no AVX2, which exercises the runtime fallback on amd64.
+
+CI checks SIMD and scalar parity on AMD64 and ARM64 in `ci.yml`. The
+[packed-simd workflow](../.github/workflows/packed-simd.yml) runs native
+checks on an AMD64 runner, where it requires AVX2, and on an ARM64 runner.
 
 ## Source map
 

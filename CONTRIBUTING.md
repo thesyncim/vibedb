@@ -5,7 +5,16 @@ the expected result and the result after your change. For a bug fix, turn
 that example into a regression test. Update the guide where a reader
 would first encounter the behavior.
 
+A first change usually takes five steps.
+
+1. Reproduce the behavior in the smallest program or SQL you can.
+2. Find the [owning package](docs/development/repository-map.md).
+3. Write the test that fails, then the change that makes it pass.
+4. Run the [targeted checks](#build-test-and-benchmark) for what you touched.
+5. Update the page that describes the behavior and [check the docs](docs/STYLE.md#verify-changes).
+
 - For a documentation change, run the examples and [check the links](docs/STYLE.md#verify-changes).
+- For a change to a program under [examples](examples/README.md), update its `main_test.go` and every page that quotes its output, then run `go test ./examples/... -count=1`.
 - For a code change, find the [owning package](docs/development/repository-map.md) and choose [tests](#match-evidence-to-the-change) for the risks.
 - For a suspected vulnerability, follow the [private reporting process](SECURITY.md#supported-versions-and-reporting).
 

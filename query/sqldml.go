@@ -338,10 +338,20 @@ func PrepareParsedDMLWithParameterTypes(
 		}
 	case sqlast.KindUpdate:
 		d.kind = DMLUpdate
-		if tree.Update.Filter != nil && len(tree.Update.Filter.From) > 1 {
+		if tree.Update.Filter != nil && (len(tree.Update.Filter.From) > 1 ||
+			predicateHasSubquery(tree.Update.Filter.Where)) {
 			if err := d.prepareUpdateFromJoin(src, tree.Update, parameterTypes); err != nil {
 				d.Release()
 				return nil, err
+			}
+			// A single-table UPDATE routed here only for its WHERE
+			// subqueries still has assignments over the target row alone.
+			// Writers that evaluate per row (replicated targets) need them.
+			if len(tree.Update.Filter.From) == 1 {
+				if err := d.prepareUpdateExpressions(src, parameterTypes); err != nil {
+					d.Release()
+					return nil, err
+				}
 			}
 		} else {
 			if err := d.prepareFilter(
@@ -356,7 +366,8 @@ func PrepareParsedDMLWithParameterTypes(
 		}
 	case sqlast.KindDelete:
 		d.kind = DMLDelete
-		if tree.Delete.Filter != nil && len(tree.Delete.Filter.From) > 1 {
+		if tree.Delete.Filter != nil && (len(tree.Delete.Filter.From) > 1 ||
+			predicateHasSubquery(tree.Delete.Filter.Where)) {
 			if err := d.prepareDeleteUsingJoin(src, tree.Delete, parameterTypes); err != nil {
 				d.Release()
 				return nil, err
@@ -425,6 +436,26 @@ func validateInsertSelectShape(source *Statement, insert *sqlast.InsertStmt) err
 		}
 	}
 	return nil
+}
+
+// predicateHasSubquery reports whether a mutation's WHERE reads another
+// relation through IN, EXISTS or a scalar comparison subquery. Such a
+// mutation selects its rows through the relational join filter, which runs
+// the subqueries against one coherent catalog snapshot; the single-table
+// document filter has no catalog to run them against.
+func predicateHasSubquery(e *sqlast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Subquery != nil {
+		return true
+	}
+	for _, kid := range e.Kids {
+		if predicateHasSubquery(kid) {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareFilter compiles the statement's row selection unless the statement

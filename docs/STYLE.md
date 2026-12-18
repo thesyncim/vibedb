@@ -7,6 +7,21 @@ Give the reader a question they can answer by the end of the page.
 Show the step that makes reuse safe and the failure to expect if someone
 skips it.
 
+## Write for someone in the middle of a task
+
+- **Lead with the task.** Open with the question, then a copy-and-paste
+  example that works, then its output. Options and failure modes follow.
+- **Use fewer words.** One idea per paragraph. Cut hedging and
+  repetition. Prefer a small runnable example to a paragraph of
+  description.
+- **Go deep below the quick path.** Recovery, isolation, replication and
+  formats deserve the mechanism, the invariant and a worked example. Put
+  that depth after the part a skimmer needs.
+- **Stay in one world.** The examples share trains, stations and
+  bookings. Reuse them before inventing a new scenario.
+- **Show only what you ran.** Never invent output, numbers or features
+  to make a page read better.
+
 ## Where a change belongs
 
 | Reader’s question | Update |
@@ -39,6 +54,21 @@ enough context to choose the right link.
    and stable headings. Check incoming links before renaming a heading.
    Prefer symbols over line numbers that drift.
 
+## Quote example output exactly
+
+Programs under [examples](../examples/README.md) each have a
+`main_test.go` that pins their output. When a page quotes that output,
+copy it from a run. If you change what an example prints, update its
+test and every page that quotes it.
+
+```sh
+go test ./examples/... -count=1
+```
+
+For SQL shown in a page, run the literal statements on a fresh session
+and paste the result. For a Go fragment, compile it in a scratch module
+before you publish it.
+
 ## Generated documents
 
 Edit the generator or manifest for generated content. The capability and
@@ -63,6 +93,9 @@ python3 -m venv "$venv"
 make docs-check PYTHON="$venv/bin/python"
 git diff --check
 ```
+
+Expect a line such as `Checked 106 Markdown files and 1867 local links
+(0 verified archive members); no errors.` from the checker.
 
 [The checker](../scripts/docs/check.py) reads every Markdown file. It
 checks local paths, headings, HTML and source line anchors, one H1 per

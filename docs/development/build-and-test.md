@@ -47,7 +47,7 @@ package. For a race, platform or CI script failure, run the matching check.
 The Windows command compiles tests without executing them.
 
 ```sh
-scripts/ci/storage-race.sh all                                   # storage race lane
+scripts/ci/storage-race.sh all                                   # storage race lanes: storeio, durable-heavy, durable-rest
 GOEXPERIMENT=simd go test -race -p=4 -count=1 -timeout=30m \
   ./gateway ./internal/multiraft ./internal/snapshottransfer \
   ./internal/raftservice ./internal/replicatedstate              # distributed race
@@ -61,8 +61,11 @@ python3 -m unittest discover -s scripts/ci -p '*_test.py'        # CI script sel
 ## Linux-only and process qualification gates
 
 Use Linux for tests that depend on `fallocate`, `/proc` or a Linux build
-tag. Enable only the relevant tests. Each setting below belongs to the
-package in its row. Use a memory-limited container for the node memory test.
+tag. Without its variable a gated test skips, and the package still
+reports `ok`. Enable only the tests you need. Each row names the package
+whose process tests the variables gate. A few are also read elsewhere:
+`VIBEDB_RF3_QUORUM_QUALIFICATION` gates tests in `gateway` and
+`shardservice` too. Use a memory-limited container for the node memory test.
 
 | Package | Set the relevant variable to `1` |
 | --- | --- |
