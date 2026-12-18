@@ -24,6 +24,11 @@ durable, the database records a decision in `txn.vtm`.
 | After both prepares, before any decision | Both prepares are still conditional. Neither change takes effect. |
 | After the decision becomes durable, before the reply | Recovery commits both. The client may have seen an error. |
 
+A commit too large for one batch per table goes through
+`app.vdb.txstage` instead. Once that file's commit record is durable,
+reopen finishes copying it into the tables before serving anything. See
+[large transactions](transactions.md#large-transactions).
+
 Give each transfer a stable application ID. If the reply goes missing,
 look up that ID before retrying. Repeating the debit blindly risks
 applying it twice. See the [decision format](format.md#resolve-a-cross-table-decision).
