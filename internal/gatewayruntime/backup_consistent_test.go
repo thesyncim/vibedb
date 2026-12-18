@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -391,10 +392,9 @@ func TestGatewayBackupConsistentEnvelopeValidationAndDecode(t *testing.T) {
 
 	validLines := []string{
 		`{"op":"backup","backup_id":"` + id + `"}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":false}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":true}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":true,"snapshot_timestamp":1700000000000000000}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":true,"snapshot_timestamp":1700000000000000000,"snapshot_logical":3}`,
+		`{"op":"backup","backup_id":"` + id + `","allow_partial_transactions":true}`,
+		`{"op":"backup","backup_id":"` + id + `","snapshot_timestamp":1700000000000000000}`,
+		`{"op":"backup","backup_id":"` + id + `","snapshot_timestamp":1700000000000000000,"snapshot_logical":3}`,
 	}
 	for _, line := range validLines {
 		raw := []byte(line)
@@ -412,15 +412,20 @@ func TestGatewayBackupConsistentEnvelopeValidationAndDecode(t *testing.T) {
 	}
 
 	invalidLines := []string{
-		`{"op":"backup","backup_id":"` + id + `","snapshot_timestamp":1700000000000000000}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":false,"snapshot_timestamp":1700000000000000000}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":true,"snapshot_timestamp":0}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":true,"snapshot_logical":1}`,
-		`{"op":"backup","backup_id":"` + id + `","consistent":"true"}`,
-		`{"op":"backup","backup_id":"` + id + `", "consistent":true}`,
-		`{"op":"backup_list","consistent":true}`,
-		`{"op":"backup_status","backup_id":"` + id + `","consistent":true}`,
-		`{"op":"backup_release","backup_id":"` + id + `","consistent":true}`,
+		// The removed opt-in and the non-canonical spellings of the opt-out.
+		`{"op":"backup","backup_id":"` + id + `","consistent":true}`,
+		`{"op":"backup","backup_id":"` + id + `","consistent":false}`,
+		`{"op":"backup","backup_id":"` + id + `","allow_partial_transactions":false}`,
+		`{"op":"backup","backup_id":"` + id + `","allow_partial_transactions":"true"}`,
+		`{"op":"backup","backup_id":"` + id + `", "allow_partial_transactions":true}`,
+		// A snapshot timestamp names a consistent cut.
+		`{"op":"backup","backup_id":"` + id + `","allow_partial_transactions":true,"snapshot_timestamp":1700000000000000000}`,
+		`{"op":"backup","backup_id":"` + id + `","snapshot_timestamp":1700000000000000000,"allow_partial_transactions":true}`,
+		`{"op":"backup","backup_id":"` + id + `","snapshot_timestamp":0}`,
+		`{"op":"backup","backup_id":"` + id + `","snapshot_logical":1}`,
+		`{"op":"backup_list","allow_partial_transactions":true}`,
+		`{"op":"backup_status","backup_id":"` + id + `","allow_partial_transactions":true}`,
+		`{"op":"backup_release","backup_id":"` + id + `","snapshot_timestamp":1700000000000000000}`,
 	}
 	for _, line := range invalidLines {
 		if validateGatewayBackupEnvelope([]byte(line)) == nil {
@@ -492,7 +497,7 @@ func TestGatewayMultiGroupConsistentBackupListReopenRestoreAndTamperRefusal(t *t
 	}
 
 	// 1. Trigger multi-group consistent backup via the canonical gateway JSON request.
-	createLine := `{"op":"backup","backup_id":"` + opHex + `","consistent":true}`
+	createLine := `{"op":"backup","backup_id":"` + opHex + `"}`
 	created := serveBackupLine(t, op, createLine)
 	wantTS := fmt.Sprintf(`"consistent":true,"snapshot_timestamp":%d,"snapshot_logical":%d`, t2.WallTime, t2.Logical)
 	if !strings.Contains(created, wantTS) || !strings.Contains(created, `"backup_stage":3`) {
@@ -612,4 +617,98 @@ func TestGatewayMultiGroupConsistentBackupListReopenRestoreAndTamperRefusal(t *t
 	}); err != nil || !strings.Contains(encoded.String(), wantTS) {
 		t.Fatalf("writeServeResponse=%q err=%v", encoded.String(), err)
 	}
+}
+
+// refusingConsistentResolver refuses the first refusals exports of one group
+// with a transient remote refusal, then delegates to the real shard service.
+type refusingConsistentResolver struct {
+	*twoGroupConsistentCatalog
+	group     raftmember.GroupKey
+	code      clusterbackup.ConsistentErrorCode
+	refusals  int
+	exports   int
+	requested []hlc.Timestamp
+}
+
+type refusingConsistentExporter struct {
+	resolver *refusingConsistentResolver
+	exporter clusterbackup.ConsistentArtifactExporter
+}
+
+func (e refusingConsistentExporter) ExportAt(ctx context.Context, request clusterbackup.ConsistentLiveRequest, dst io.Writer) (clusterbackup.ConsistentGroupCut, error) {
+	r := e.resolver
+	r.exports++
+	r.requested = append(r.requested, request.SnapshotTimestamp)
+	if r.exports <= r.refusals {
+		return clusterbackup.ConsistentGroupCut{}, &clusterbackup.ConsistentRemoteError{Code: r.code}
+	}
+	return e.exporter.ExportAt(ctx, request, dst)
+}
+
+func (r *refusingConsistentResolver) ResolveConsistentBackupLeader(
+	ctx context.Context, group raftmember.GroupKey,
+) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error) {
+	member, exporter, clock, err := r.twoGroupConsistentCatalog.ResolveConsistentBackupLeader(ctx, group)
+	if err != nil || group != r.group {
+		return member, exporter, clock, err
+	}
+	return member, refusingConsistentExporter{resolver: r, exporter: exporter}, clock, nil
+}
+
+// TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp checks
+// the default backup survives a group refusing the coordinator's timestamp as
+// not closed: it discards the attempt before submitting anything and probes
+// again, within a bound. An explicit timestamp is never retried.
+func TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp(t *testing.T) {
+	mid := distribution.KeyspacePoint{0x80}
+	t1 := hlc.Timestamp{WallTime: 1_700_000_000_010_000_000, Logical: 1}
+	t2 := hlc.Timestamp{WallTime: 1_700_000_000_090_000_000, Logical: 4}
+	run := func(t *testing.T, label string, refusals int, explicit hlc.Timestamp) (*refusingConsistentResolver, *twoGroupConsistentCatalog, error) {
+		s1 := newConsistentShardFixture(t, "left", 20, 1, 11, distribution.KeyRange{End: distribution.KeyspaceEnd{Point: mid}}, t1)
+		s2 := newConsistentShardFixture(t, "right", 40, 1, 12, distribution.KeyRange{Start: mid, End: distribution.KeyspaceEnd{Max: true}}, t2)
+		opID := sha256.Sum256([]byte(label))
+		catalog := newTwoGroupConsistentCatalog(t, s1, s2, opID)
+		repo, err := clusterbackup.OpenBackupRepository(filepath.Join(t.TempDir(), "repository"),
+			clusterbackup.RepositoryLimits{MaxBackups: 4, MaxArtifacts: 8, MaxArtifactBytes: 4 << 20, MaxDiskBytes: 16 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		runtime := testBackupRuntime(t, repo, serviceauthz.CapabilityBackup)
+		lifecycle, err := gateway.NewBackupOperationController(catalog, runtime.gate, runtime.principal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coordinator, err := gateway.NewBackupRepositoryCoordinator(lifecycle, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := &refusingConsistentResolver{twoGroupConsistentCatalog: catalog, group: s2.group,
+			code: clusterbackup.ConsistentErrorTimestampNotClosed, refusals: refusals}
+		_, cc, err := runGatewayConsistentBackupAttempts(t.Context(), opID, explicit, catalog, repo, lifecycle, coordinator,
+			func([]gateway.ReplicatedRoute) (gateway.ConsistentBackupLeaderResolver, error) { return resolver, nil })
+		if err == nil && cc.SnapshotTimestamp != t2 {
+			t.Fatalf("snapshot timestamp %v, want %v", cc.SnapshotTimestamp, t2)
+		}
+		return resolver, catalog, err
+	}
+	t.Run("recovers", func(t *testing.T) {
+		resolver, catalog, err := run(t, "refusal-recovers", gatewayConsistentRefusalAttempts-1, hlc.Timestamp{})
+		if err != nil || resolver.exports != gatewayConsistentRefusalAttempts || catalog.record == nil {
+			t.Fatalf("err=%v exports=%d submitted=%v", err, resolver.exports, catalog.record != nil)
+		}
+	})
+	t.Run("bounded", func(t *testing.T) {
+		resolver, catalog, err := run(t, "refusal-bounded", gatewayConsistentRefusalAttempts, hlc.Timestamp{})
+		if !errors.Is(err, clusterbackup.ErrConsistentTimestampNotClosed) ||
+			resolver.exports != gatewayConsistentRefusalAttempts || catalog.record != nil {
+			t.Fatalf("err=%v exports=%d submitted=%v", err, resolver.exports, catalog.record != nil)
+		}
+	})
+	t.Run("explicit timestamp is not moved", func(t *testing.T) {
+		resolver, catalog, err := run(t, "refusal-explicit", 1, t2)
+		if !errors.Is(err, clusterbackup.ErrConsistentTimestampNotClosed) || resolver.exports != 1 || catalog.record != nil {
+			t.Fatalf("err=%v exports=%d submitted=%v", err, resolver.exports, catalog.record != nil)
+		}
+	})
 }

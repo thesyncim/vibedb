@@ -58,7 +58,7 @@ var serveRequestFields = vibejson.MakeFieldSet(
 	"op", "request_id", "installation_id", "issuer_epoch", "lane_ordinal",
 	"grant_digest", "issuer_sequence", "issuer_lane", "issuer_authenticator",
 	"sql", "class", "max_result_bytes", "backup_id", "params", "statements",
-	"consistent", "snapshot_timestamp", "snapshot_logical",
+	"allow_partial_transactions", "snapshot_timestamp", "snapshot_logical",
 )
 
 var serveStatementFields = vibejson.MakeFieldSet("sql", "params")
@@ -201,7 +201,7 @@ func (target *serveRequestDecodeTarget) UnmarshalVibeJSON(
 			raw, err = cursor.Raw()
 			if err == nil {
 				var ok bool
-				request.Consistent, ok = raw.Bool()
+				request.AllowPartialTransactions, ok = raw.Bool()
 				if !ok {
 					err = errInvalidServeRequest
 				}

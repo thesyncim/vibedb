@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -51,7 +52,7 @@ func TestGatewayBackupRequestUsesDedicatedAuthorityAndCanonicalResponse(t *testi
 	operator := &testGatewayBackupOperator{record: gateway.ReplicatedOperationRecord{
 		Cursor: [8]uint64{3}, Proof: sha256.Sum256([]byte("export")),
 	}, certificate: clusterbackup.Certificate{Digest: certificateDigest}}
-	request := serveRequest{Op: "backup", BackupID: hex.EncodeToString(operation[:])}
+	request := serveRequest{Op: "backup", BackupID: hex.EncodeToString(operation[:]), AllowPartialTransactions: true}
 	if capability := serveRequestCapability(&request); capability != serviceauthz.CapabilityBackup {
 		t.Fatalf("capability=%v", capability)
 	}
@@ -71,6 +72,60 @@ func TestGatewayBackupRequestUsesDedicatedAuthorityAndCanonicalResponse(t *testi
 		if !strings.Contains(output.String(), expected) {
 			t.Fatalf("response %q lacks %q", output.String(), expected)
 		}
+	}
+}
+
+type testGatewayConsistentBackupOperator struct {
+	testGatewayBackupOperator
+	consistentRuns int
+	timestamp      hlc.Timestamp
+}
+
+func (operator *testGatewayConsistentBackupOperator) RunConsistent(_ context.Context, operation [sha256.Size]byte,
+	timestamp hlc.Timestamp,
+) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+	operator.consistentRuns++
+	operator.timestamp = timestamp
+	operator.record.ID = operation
+	return operator.record, clusterbackup.ConsistentCertificate{
+		Certificate: operator.certificate, SnapshotTimestamp: hlc.Timestamp{WallTime: 7},
+	}, nil
+}
+
+// TestGatewayBackupIsConsistentByDefault checks a bare backup request takes
+// the consistent cut, an operator without one refuses instead of falling back
+// to per-group cuts, and only the explicit opt-out runs per-group cuts.
+func TestGatewayBackupIsConsistentByDefault(t *testing.T) {
+	operation := sha256.Sum256([]byte("default consistent"))
+	id := hex.EncodeToString(operation[:])
+	operator := &testGatewayConsistentBackupOperator{testGatewayBackupOperator: testGatewayBackupOperator{
+		record: gateway.ReplicatedOperationRecord{Cursor: [8]uint64{3}},
+	}}
+	response := executeGatewayBackup(context.Background(), operator, serveRequest{Op: "backup", BackupID: id})
+	if response.Error != "" || !response.BackupConsistent || operator.consistentRuns != 1 || operator.runs != 0 ||
+		!operator.timestamp.IsEmpty() {
+		t.Fatalf("default response=%+v consistent=%d per-group=%d", response, operator.consistentRuns, operator.runs)
+	}
+	response = executeGatewayBackup(context.Background(), operator, serveRequest{
+		Op: "backup", BackupID: id, SnapshotTimestamp: 11, SnapshotLogical: 2,
+	})
+	if response.Error != "" || operator.consistentRuns != 2 || operator.timestamp != (hlc.Timestamp{WallTime: 11, Logical: 2}) {
+		t.Fatalf("timestamped response=%+v timestamp=%v", response, operator.timestamp)
+	}
+	response = executeGatewayBackup(context.Background(), operator, serveRequest{
+		Op: "backup", BackupID: id, AllowPartialTransactions: true,
+	})
+	if response.Error != "" || response.BackupConsistent || operator.runs != 1 || operator.consistentRuns != 2 {
+		t.Fatalf("opt-out response=%+v consistent=%d per-group=%d", response, operator.consistentRuns, operator.runs)
+	}
+	plain := &testGatewayBackupOperator{record: gateway.ReplicatedOperationRecord{Cursor: [8]uint64{3}}}
+	if response = executeGatewayBackup(context.Background(), plain, serveRequest{Op: "backup", BackupID: id}); response.Error == "" || plain.runs != 0 {
+		t.Fatalf("operator without consistent backups fell back: %+v runs=%d", response, plain.runs)
+	}
+	if response = executeGatewayBackup(context.Background(), operator, serveRequest{
+		Op: "backup", BackupID: id, AllowPartialTransactions: true, SnapshotTimestamp: 11,
+	}); response.Error == "" {
+		t.Fatalf("opt-out with a snapshot timestamp accepted: %+v", response)
 	}
 }
 

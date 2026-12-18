@@ -264,13 +264,15 @@ an open session, provision standbys or plan a permanent ownership transfer.
 ### Backup and archive replay
 
 Use [backup and restore](../operations/backup-restore.md) to choose between
-a coordinated snapshot, independent group backups and a single group replay.
-Use `--consistent` for one cluster timestamp. To select a timestamp,
-pass `--snapshot-timestamp` in Unix nanoseconds and optionally
-`--snapshot-logical` for its logical tick. Keep the backup ID.
+a cluster backup and a single group replay. `create` takes one consistent
+cluster timestamp by default. To select the timestamp, pass
+`--snapshot-timestamp` in Unix nanoseconds and optionally
+`--snapshot-logical` for its logical tick. `--allow-partial-transactions`
+exports each group independently instead, and a transaction across groups
+can then be restored in only some of them. Keep the backup ID.
 
 ```text
-vibedb cluster backup create --profile <file> [--backup-id <hex>] [--consistent] [--json]
+vibedb cluster backup create --profile <file> [--backup-id <hex>] [--snapshot-timestamp <ns> [--snapshot-logical <n>] | --allow-partial-transactions] [--json]
 vibedb cluster backup status --profile <file> --backup-id <hex> [--json]
 vibedb cluster backup list --profile <file> [--json]
 ```

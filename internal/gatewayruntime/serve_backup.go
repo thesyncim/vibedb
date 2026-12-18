@@ -19,7 +19,7 @@ const maxGatewayBackupRequestBytes = 256
 
 var (
 	errInvalidGatewayBackupRequest = errors.New("vibedb-gateway: invalid backup request")
-	gatewayBackupRequestFields     = vibejson.MakeFieldSet("op", "backup_id", "consistent", "snapshot_timestamp", "snapshot_logical")
+	gatewayBackupRequestFields     = vibejson.MakeFieldSet("op", "backup_id", "allow_partial_transactions", "snapshot_timestamp", "snapshot_logical")
 	gatewayBackupRequestDecoder    = func() vibejson.Decoder[gatewayBackupWireRequest] {
 		decoder, err := vibejson.CompileDecoder[gatewayBackupWireRequest](vibejson.DecoderOptions{
 			MaxDepth: 2, ZeroCopy: true, CaseSensitive: true, Replace: true,
@@ -33,7 +33,6 @@ var (
 
 type gatewayBackupWireRequest struct {
 	request                serveRequest
-	consistentPresent      bool
 	snapshotLogicalPresent bool
 }
 
@@ -86,11 +85,13 @@ func validGatewayBackupRequest(request serveRequest) bool {
 		return false
 	}
 	if request.Op != "backup" {
-		if request.Consistent || request.SnapshotTimestamp != 0 || request.SnapshotLogical != 0 {
+		if request.AllowPartialTransactions || request.SnapshotTimestamp != 0 || request.SnapshotLogical != 0 {
 			return false
 		}
 	} else {
-		if !request.Consistent && (request.SnapshotTimestamp != 0 || request.SnapshotLogical != 0) {
+		// A snapshot timestamp names a consistent cut; it cannot be combined
+		// with the per-group opt-out.
+		if request.AllowPartialTransactions && (request.SnapshotTimestamp != 0 || request.SnapshotLogical != 0) {
 			return false
 		}
 		if request.SnapshotTimestamp > math.MaxInt64 || request.SnapshotLogical < 0 {
@@ -139,12 +140,9 @@ func appendCanonicalGatewayBackupRequest(dst []byte, wire gatewayBackupWireReque
 		dst = append(dst, wire.request.BackupID...)
 		dst = append(dst, '"')
 	}
-	if wire.request.Op == "backup" && wire.consistentPresent {
-		dst = append(dst, `,"consistent":`...)
-		if wire.request.Consistent {
-			dst = append(dst, "true"...)
-		} else {
-			dst = append(dst, "false"...)
+	if wire.request.Op == "backup" {
+		if wire.request.AllowPartialTransactions {
+			dst = append(dst, `,"allow_partial_transactions":true`...)
 		}
 		if wire.request.SnapshotTimestamp != 0 {
 			dst = append(dst, `,"snapshot_timestamp":`...)
@@ -161,7 +159,6 @@ func appendCanonicalGatewayBackupRequest(dst []byte, wire gatewayBackupWireReque
 
 func (wire *gatewayBackupWireRequest) UnmarshalVibeJSON(cursor vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	wire.request = serveRequest{}
-	wire.consistentPresent = false
 	wire.snapshotLogicalPresent = false
 	if cursor.BeginObject("gateway backup") != nil || !cursor.Field(true, gatewayBackupRequestFields.Field(0)) {
 		return cursor, errInvalidGatewayBackupRequest
@@ -210,31 +207,25 @@ func (wire *gatewayBackupWireRequest) UnmarshalVibeJSON(cursor vibejson.DecodeCu
 	if !more {
 		return cursor, nil
 	}
-	if key != "consistent" {
+	if key == "allow_partial_transactions" {
+		// The opt-out has one canonical spelling and ends the request.
+		raw, rawErr := cursor.Raw()
+		if rawErr != nil {
+			return cursor, errInvalidGatewayBackupRequest
+		}
+		if allow, ok := raw.Bool(); !ok || !allow {
+			return cursor, errInvalidGatewayBackupRequest
+		}
+		wire.request.AllowPartialTransactions = true
+		if _, more, err = cursor.NextField(false); err != nil || more {
+			return cursor, errInvalidGatewayBackupRequest
+		}
+		return cursor, nil
+	}
+	if key != "snapshot_timestamp" {
 		return cursor, errInvalidGatewayBackupRequest
 	}
 	raw, rawErr := cursor.Raw()
-	if rawErr != nil {
-		return cursor, errInvalidGatewayBackupRequest
-	}
-	consistent, ok := raw.Bool()
-	if !ok {
-		return cursor, errInvalidGatewayBackupRequest
-	}
-	wire.request.Consistent = consistent
-	wire.consistentPresent = true
-
-	key, more, err = cursor.NextField(false)
-	if err != nil {
-		return cursor, errInvalidGatewayBackupRequest
-	}
-	if !more {
-		return cursor, nil
-	}
-	if !consistent || key != "snapshot_timestamp" {
-		return cursor, errInvalidGatewayBackupRequest
-	}
-	raw, rawErr = cursor.Raw()
 	if rawErr != nil {
 		return cursor, errInvalidGatewayBackupRequest
 	}
@@ -313,7 +304,9 @@ func executeGatewayBackup(ctx context.Context, operator gatewayBackupOperator, r
 		}
 		return response
 	}
-	if request.Consistent {
+	if !request.AllowPartialTransactions {
+		// Consistent is the default. An operator without it refuses rather
+		// than silently falling back to independent per-group cuts.
 		consistentOp, ok := operator.(gatewayConsistentBackupOperator)
 		if !ok {
 			return &serveResponse{Error: errGatewayBackupOperator.Error()}
