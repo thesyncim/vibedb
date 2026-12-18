@@ -35,12 +35,13 @@ func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
 	return openGraphWithEdges(t, liveEdges, false)
 }
 func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSession, *CatalogHolder) {
-	return openGraph(t, edgeDDL, authority, nil)
+	return openGraph(t, edgeDDL, authority, nil, false)
 }
 
 // adjacency names the locator of a non-unique global index on the edge
-// source, bundled with the edge groups and placed by origin alone.
-func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string) (*SQLSession, *CatalogHolder) {
+// source, placed by origin alone. It is bundled with the edge groups, or with
+// the vertex group when onVertices is set.
+func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string, onVertices bool) (*SQLSession, *CatalogHolder) {
 	t.Helper()
 	tls := newGatewayTLSAuthority(t)
 	guest := graphGuestConfig(t, tls)
@@ -62,21 +63,23 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string)
 		spec.guest = guest
 		if i != 0 {
 			spec.localIndexSQL = "CREATE INDEX outgoing ON services(origin)"
-			if adjacency != nil {
-				spec.globalIndexes = []driver.ReplicatedGlobalIndexRelation{{
-					Relation: 2, Table: "services__adjacency", IndexID: 302, Incarnation: 1,
-					LocatorCount: uint8(len(adjacency)), KeyEncoding: driver.ReplicatedRelationKeyCanonicalTuple,
-					KeyArity: 1, TupleVersion: distribution.CurrentTupleVersion,
-					MapperVersion: distribution.NativeMapperVersion, BucketBits: distribution.DefaultVirtualBucketBits,
-				}}
-			}
+		}
+		bundled := adjacency != nil && (i == 0) == onVertices
+		if bundled {
+			spec.globalIndexes = []driver.ReplicatedGlobalIndexRelation{{
+				Relation: 2, Table: "services__adjacency", IndexID: 302, Incarnation: 1,
+				LocatorCount: uint8(len(adjacency)), KeyEncoding: driver.ReplicatedRelationKeyCanonicalTuple,
+				KeyArity: 1, TupleVersion: distribution.CurrentTupleVersion,
+				MapperVersion: distribution.NativeMapperVersion, BucketBits: distribution.DefaultVirtualBucketBits,
+			}}
 		}
 		group := startLiveRF3BundleShardGroup(t, tls, domain, gatewayNode, user, spec)
 		descriptors = append(descriptors, group.descriptor)
 		if i < 2 {
 			profiles = append(profiles, group.profile)
 		}
-		if i == 1 && adjacency != nil {
+		// One profile describes the bundled relation for all its groups.
+		if bundled && i < 2 {
 			index := group.profile
 			index.Table, index.Relation, index.PrimaryKeys = "services__adjacency", 2, []string{"/origin"}
 			profiles = append(profiles, index)
@@ -112,7 +115,11 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string)
 	indexes := []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}
 	declarations := []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: edgeDDL}}
 	if adjacency != nil {
-		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: "services__adjacency", Distribution: specs[1].dist, Columns: []string{"/origin"}})
+		adjacencyDist := specs[1].dist
+		if onVertices {
+			adjacencyDist = specs[0].dist
+		}
+		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: "services__adjacency", Distribution: adjacencyDist, Columns: []string{"/origin"}})
 		indexes = append(indexes, IndexDescriptor{IndexID: 302, Incarnation: 1, Table: "services", Name: "adjacency", Relation: "services__adjacency",
 			Paths: []string{"/origin"}, LocatorPaths: adjacency, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady})
 		declarations = append(declarations, ReplicatedTableDeclaration{Table: "services__adjacency", CreateTable: "CREATE TABLE services__adjacency (origin INTEGER PRIMARY KEY)"})
