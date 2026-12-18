@@ -138,8 +138,36 @@ when the underlying SQL rows change.
 
 ## Query a sealed graph
 
-The [builder example](../../examples/graph/main.go) adds cities, replaces
-a route and reads both generations. Run it with `go run ./examples/graph`.
+Run the [airport trip planner](../../examples/graph/main.go) with
+`go run ./examples/graph`. A ferry takes 25 minutes. The metro takes
+four minutes per leg. Assume no waiting time.
+
+```text
+Harbor ──metro──▶ Market ──metro──▶ Central ──metro──▶ Airport
+   └───────────────────────ferry─────────────────────────▲
+```
+
+Use Go’s `ShortestPathInto` when you need the stops along the way.
+Pass `nil` for the weight to minimize hops, or supply a function that
+returns the cost of one edge. The planner uses the service type to
+look up minutes. SQL’s `graph_distance` counts hops only.
+
+```go
+var scratch graph.ShortestPathScratch
+var path []graph.NodeID
+path, cost, found := weekday.ShortestPathInto(
+    harbor, airport, graph.DirOut, graph.EdgeFilter{}, minutes, &scratch, path[:0],
+)
+```
+
+The fastest path goes through Market and Central in 12 minutes. For
+the weekend, remove Harbor → Market and add a ten-minute bus from
+Harbor to Central. The new path takes 14 minutes. Restrict the search
+to metro edges and `found` becomes false, even though the ferry still runs.
+
+The example prints each path before reusing its buffer. Copy the path
+if you need to keep it. Give concurrent searches separate scratch and
+output buffers.
 
 | Task | Current Go operation |
 | --- | --- |

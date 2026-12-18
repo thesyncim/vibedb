@@ -2,109 +2,131 @@
 package main
 
 import (
-	"context"
 	"fmt"
+	"io"
 	"log"
+	"os"
 
-	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/graph"
 )
 
 func main() {
-	if err := run(context.Background()); err != nil {
+	if err := run(os.Stdout); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context) error {
-	// Node IDs belong to this graph. Keep the IDs returned by AddNode.
-	routes := graph.NewVGraphBuilder(1)
-	porto, err := routes.AddNode(graph.NodeMeta{})
-	if err != nil {
-		return err
-	}
-	coimbra, err := routes.AddNode(graph.NodeMeta{})
-	if err != nil {
-		return err
-	}
-	lisbon, err := routes.AddNode(graph.NodeMeta{})
-	if err != nil {
-		return err
-	}
-	firstLeg := graph.Edge{Target: coimbra, Span: graph.InvalidSpanID}
-	if err = routes.AddEdge(porto, firstLeg); err != nil {
-		return err
-	}
-	toLisbon := graph.Edge{Target: lisbon, Span: graph.InvalidSpanID}
-	if err = routes.AddEdge(coimbra, toLisbon); err != nil {
-		return err
-	}
-	image, err := routes.SealBytes()
-	if err != nil {
-		return err
-	}
-	original, err := graph.OpenVGraphBytes(image)
-	if err != nil {
-		return err
-	}
-	defer original.Close()
+const (
+	metro graph.EdgeType = iota
+	ferry
+	bus
+)
 
-	db := vibedb.OpenMemory()
-	defer db.Close()
-	distance, err := db.Prepare(ctx, "SELECT graph_distance(?, ?)")
+// In this toy timetable each leg has a fixed duration by mode.
+// The cost of a path is the sum of its legs, with no waiting time.
+func minutes(e graph.Edge) uint64 {
+	return [...]uint64{metro: 4, ferry: 25, bus: 10}[e.Type]
+}
+
+func leg(to graph.NodeID, mode graph.EdgeType) graph.Edge {
+	return graph.Edge{Target: to, Type: mode, Span: graph.InvalidSpanID}
+}
+
+func run(out io.Writer) error {
+	// Each service runs in one direction. Keep the names outside the graph.
+	// Harbor --metro--> Market --metro--> Central --metro--> Airport
+	//    |                                                      ^
+	//    +------------------------ferry-------------------------+
+	builder := graph.NewVGraphBuilder(1)
+	names := [...]string{"Harbor", "Market", "Central", "Airport"}
+	var stops [len(names)]graph.NodeID
+	for i := range names {
+		id, err := builder.AddNode(graph.NodeMeta{})
+		if err != nil {
+			return err
+		}
+		stops[i] = id
+	}
+	harbor, market := stops[0], stops[1]
+	central, airport := stops[2], stops[3]
+	first := leg(market, metro)
+	for _, service := range []struct {
+		from graph.NodeID
+		edge graph.Edge
+	}{
+		{harbor, first},
+		{market, leg(central, metro)},
+		{central, leg(airport, metro)},
+		{harbor, leg(airport, ferry)},
+	} {
+		if err := builder.AddEdge(service.from, service.edge); err != nil {
+			return err
+		}
+	}
+	image, err := builder.SealBytes()
 	if err != nil {
 		return err
 	}
-	defer distance.Close()
-	args := []any{int64(porto), int64(lisbon)}
-	if err = show(ctx, db, distance, args, original); err != nil {
+	weekday, err := graph.OpenVGraphBytes(image)
+	if err != nil {
 		return err
 	}
+	defer weekday.Close()
 
-	// Replace the first leg with a direct service. Readers of the original
-	// graph still see the two-leg route.
-	edit, err := graph.NewDeltaBuilder(original, 2)
+	// Reuse both buffers. ShortestPathInto appends to the path it receives.
+	var scratch graph.ShortestPathScratch
+	var path []graph.NodeID
+	show := func(label string, network graph.Analyzer, filter graph.EdgeFilter, weight func(graph.Edge) uint64) {
+		var found bool
+		var cost uint64
+		path, cost, found = network.ShortestPathInto(harbor, airport, graph.DirOut, filter, weight, &scratch, path[:0])
+		fmt.Fprint(out, label, ": ")
+		if !found {
+			fmt.Fprintln(out, "no route")
+			return
+		}
+		for i, id := range path {
+			if i > 0 {
+				fmt.Fprint(out, " -> ")
+			}
+			fmt.Fprint(out, names[id])
+		}
+		if weight == nil {
+			fmt.Fprintln(out)
+		} else {
+			fmt.Fprintf(out, " (%d min)\n", cost)
+		}
+	}
+	all := graph.EdgeFilter{}
+	show("Fewest legs", weekday, all, nil)
+	show("Ferry only", weekday, graph.EdgeFilter{HasType: true, Type: ferry}, minutes)
+	show("Fastest", weekday, all, minutes)
+
+	// Track repairs close Harbor -> Market. A bus skips Market and
+	// connects to the last metro leg. Weekday readers keep their view.
+	edit, err := graph.NewDeltaBuilder(weekday, 2)
 	if err != nil {
 		return err
 	}
 	defer edit.Discard()
-	removed, err := edit.TombstoneBaseEdgeMatching(porto, firstLeg)
+	removed, err := edit.TombstoneBaseEdgeMatching(harbor, first)
 	if err != nil {
 		return err
 	}
 	if !removed {
-		return fmt.Errorf("expected a Porto to Coimbra service")
+		return fmt.Errorf("missing Harbor to Market metro service")
 	}
-	if err = edit.AddEdge(porto, toLisbon); err != nil {
+	if err := edit.AddEdge(harbor, leg(central, bus)); err != nil {
 		return err
 	}
-	updated, err := edit.Build()
+	weekend, err := edit.Build()
 	if err != nil {
 		return err
 	}
-	defer updated.Close()
-	return show(ctx, db, distance, args, updated)
-}
+	defer weekend.Close()
 
-func show(ctx context.Context, db *vibedb.Session, distance *vibedb.Prepared, args []any, view graph.View) error {
-	reader := graph.NewDistanceReader(view)
-	defer reader.Close()
-	if err := db.BindGraph(reader); err != nil {
-		return err
-	}
-	defer db.BindGraph(nil)
-	var rows vibedb.Cursor
-	if err := distance.QueryInto(ctx, args, &rows); err != nil {
-		return err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		return fmt.Errorf("missing distance result")
-	}
-	hops, ok := rows.Cell(0).Int64()
-	if !ok {
-		return fmt.Errorf("Lisbon is unreachable")
-	}
-	fmt.Printf("Generation %d, Porto to Lisbon, hops = %d\n", view.Generation(), hops)
+	show("Weekend", weekend, all, minutes)
+	show("Weekend, metro only", weekend, graph.EdgeFilter{HasType: true, Type: metro}, minutes)
+	show("Weekday again", weekday, all, minutes)
 	return nil
 }

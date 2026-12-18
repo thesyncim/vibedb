@@ -28,7 +28,26 @@ Ana gets the seat. Sam's update matches no row. The program prints
 `Ana true` and `Sam false`. [Save the bookings on disk](docs/getting-started.md)
 and check what survives a restart.
 
-## Add and change graph edges
+## Which route gets you to the airport first?
+
+Run the [trip planner](examples/graph/main.go) with `go run ./examples/graph`.
+The ferry is direct, but three metro stops take less than half the time.
+On weekends, a replacement bus skips Market.
+
+```text
+Fewest legs: Harbor -> Airport
+Ferry only: Harbor -> Airport (25 min)
+Fastest: Harbor -> Market -> Central -> Airport (12 min)
+Weekend: Harbor -> Central -> Airport (14 min)
+Weekend, metro only: no route
+Weekday again: Harbor -> Market -> Central -> Airport (12 min)
+```
+
+The [Go graph API](docs/api/sql-graph.md#query-a-sealed-graph) returns every
+stop on the path. The weekend edit leaves the weekday timetable available
+to other readers.
+
+## Add and change graph edges with SQL
 
 Run `go run ./examples/rail`. The [rail example](examples/rail/main.go)
 maps cities to vertices and services to edges. One prepared query follows
