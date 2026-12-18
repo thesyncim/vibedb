@@ -2,14 +2,14 @@ package driver
 
 import (
 	"bufio"
-	"io"
-	"strings"
 	"context"
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store/durable"
