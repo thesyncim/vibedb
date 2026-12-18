@@ -86,6 +86,37 @@ run as strong autocommit statements against committed routes. Readers of
 an exported shard or sealed graph retain the published generation until
 the application switches them.
 
+## Large transactions
+
+A file-backed transaction can change any number of rows in any number of
+tables. Its pending rows stay in memory until `COMMIT`, up to 1 GiB per
+table. Most commits publish in one atomic step per table. A larger
+commit writes its final rows to a staging file beside the catalog. A
+commit record ends the file and becomes durable in the same sync. The
+rows are then copied into the tables in chunks, with one sync per table
+at the end, and the staging file is removed.
+
+| Crash point | Result on reopen |
+| --- | --- |
+| Before the commit record is durable | The staging file is discarded. No table changes. |
+| After the commit record, during the copy | Open finishes the copy before serving anything. |
+| After the copy, before the file is removed | Open copies the same final rows again, which changes nothing. |
+
+`COMMIT` holds the catalog lock for the whole copy. New statements wait
+and never see part of the transaction. Open cursors keep the snapshot
+they started with. If the copy fails partway, `COMMIT` returns
+`ErrCommitOutcomeUnknown` and every later statement fails until the
+database is reopened. Reopening finishes the transaction.
+
+A table with a unique index is copied in two passes. First every
+existing row the transaction rewrites is removed, then the final rows
+are written. This way a transaction that swaps unique values never
+collides partway through. Commits with pending DDL, distributed targets,
+columnar tables or replicated tables keep their single-step bounds.
+
+See the [staging format](../sql/driver/staged_commit.go) and its
+[crash tests](../sql/driver/staged_commit_test.go).
+
 ## Storage guarantees
 
 In-memory writes disappear when their database closes. Local file commits

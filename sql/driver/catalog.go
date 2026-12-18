@@ -365,7 +365,7 @@ func newCatalogLayoutEpoch(
 				primary:       table.primary,
 				schema:        table.schema,
 				uniqueIndexes: cloneUniqueIndexMeta(table.meta.Indexes),
-				limits:        limits,
+				limits:        stagedTransactionLimits(table, limits),
 				limitsErr:     err,
 				schemaRev:     table.schemaRev,
 			}
@@ -452,6 +452,10 @@ type database struct {
 	// recovery opens the complete hidden+user table set as one private
 	// phase before this handle becomes reachable.
 	txnLog *durable.TxnLog
+	// stagedFailure fails every statement after a staged transaction whose
+	// decision is durable could not be fully applied in this process. Reopen
+	// rolls it forward.
+	stagedFailure atomic.Pointer[error]
 	// checkpointGroup exclusively owns the hidden replicated-state table,
 	// its sole user table, and txnLog after replicated apply activation.
 	// It is recovered before any table becomes reachable and gracefully
@@ -973,6 +977,9 @@ func openDatabaseWithShardStorePolicy(
 		return nil, err
 	}
 	if err := d.openCatalogTablesWithTransactionsLocked(shardPolicy.openOptions); err != nil {
+		return nil, err
+	}
+	if err := d.recoverStagedCommitLocked(); err != nil {
 		return nil, err
 	}
 	if err := addReplicatedSchemaStageProtection(d.dataDir, paths); err != nil {

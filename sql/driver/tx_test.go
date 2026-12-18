@@ -775,8 +775,8 @@ func TestTransactionIsolationLevelContract(t *testing.T) {
 	}
 }
 
-// Transaction staging refuses to exceed the captured durable batch bound.
-func TestTransactionRefusesToExceedTheBatchBound(t *testing.T) {
+// A transaction larger than one durable batch commits whole.
+func TestTransactionExceedsTheBatchBound(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(`CREATE TABLE docs (PRIMARY KEY (id))`); err != nil {
 		t.Fatal(err)
@@ -795,9 +795,15 @@ func TestTransactionRefusesToExceedTheBatchBound(t *testing.T) {
 			t.Fatalf("insert %d: %v", i, err)
 		}
 	}
-	_, err = tx.Exec(`INSERT INTO docs VALUES (?)`, `{"id":"overflow"}`)
-	if !errors.Is(err, ErrTransactionTooLarge) || !errors.Is(err, durable.ErrBatchTooLarge) {
-		t.Fatalf("overflow = %v, want typed driver and durable batch errors", err)
+	if _, err := tx.Exec(`INSERT INTO docs VALUES (?)`, `{"id":"overflow"}`); err != nil {
+		t.Fatalf("insert beyond one batch: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit beyond one batch: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM docs`).Scan(&n); err != nil || n != 66 {
+		t.Fatalf("rows = %d, %v; want 66", n, err)
 	}
 }
 
@@ -1256,6 +1262,7 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 func TestTransactionInsertPreflightsRemainingBatchRows(t *testing.T) {
 	_, transaction, _ := beginRawDocsTransaction(t)
 	state := transaction.tables["docs"]
+	state.limits.MaxBatchDocuments = 64
 	var sql strings.Builder
 	sql.WriteString(`INSERT INTO docs VALUES `)
 	for i := 0; i <= state.limits.MaxBatchDocuments; i++ {
