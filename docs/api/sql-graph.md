@@ -191,8 +191,10 @@ a weight outside the locator, keep the per-shard fan-out. Both lanes return
 the same rows.
 
 [`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go)
-compares both lanes on random graphs with parallel services and equal costs.
-With two edge shards, routes need half the edge reads and half the time.
+compares both lanes on random graphs with parallel services and equal costs,
+with the index on the edge groups and on the vertex group. With two edge
+shards, routes need half the edge reads and half the time. The warmed walk
+allocates nothing in the gateway or on the owner.
 
 The [replicated test](../../gateway/live_graph_test.go) changes a route,
 drops an edge, follows a continuation across TLS and exercises a concurrent

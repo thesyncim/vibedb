@@ -39,7 +39,13 @@ func liveQueryRow(t testing.TB, db *SQLSession, sql string) string {
 // adjacency and through the per-edge-shard fan-out, while the adjacency reads
 // only one owner per expanded vertex.
 func TestLiveRF3AdjacencyMatchesFanOut(t *testing.T) {
-	db, _ := openGraph(t, airportEdges, false, adjacencyLocator)
+	t.Run("edges", func(t *testing.T) { testAdjacencyMatchesFanOut(t, false) })
+	// Placed with the vertices, a stop and its departures share one group.
+	t.Run("vertices", func(t *testing.T) { testAdjacencyMatchesFanOut(t, true) })
+}
+
+func testAdjacencyMatchesFanOut(t *testing.T, onVertices bool) {
+	db, _ := openGraph(t, airportEdges, false, adjacencyLocator, onVertices)
 	liveExec(t, db, liveRail)
 	const cities = 24
 	var b strings.Builder
@@ -122,6 +128,9 @@ func TestLiveRF3AdjacencyMatchesFanOut(t *testing.T) {
 		}
 		t.Logf("%s: %d reachable answers, edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
 	}
+	if base := g.plan.adjacency.base; onVertices != (base == 0) || onVertices == (base == g.plan.edgeBase) {
+		t.Fatalf("adjacency groups start at %d, edges at %d", base, g.plan.edgeBase)
+	}
 	compare("insert")
 	// Moving a destination or weight rewrites the entry in the same
 	// transaction. Deleting an edge removes it.
@@ -144,7 +153,7 @@ func TestLiveRF3AdjacencyMatchesFanOut(t *testing.T) {
 // A ring with chords, walked from one end. Each settled vertex costs one
 // owner read with the adjacency and one read per edge shard without it.
 func BenchmarkLiveRF3Adjacency(b *testing.B) {
-	db, _ := openGraph(b, airportEdges, false, adjacencyLocator)
+	db, _ := openGraph(b, airportEdges, false, adjacencyLocator, false)
 	liveExec(b, db, liveRail)
 	const n = 32
 	var sb strings.Builder
@@ -175,17 +184,15 @@ func BenchmarkLiveRF3Adjacency(b *testing.B) {
 					g.plan.adjacency.ready = false
 				}
 				defer func() { g.plan.adjacency = saved }()
-				original := g.data
-				counted := &graphFault{ReplicatedRoundTripper: original.client}
-				var err error
-				if g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second); err != nil {
+				p, err := db.Prepare(b.Context(), q.sql)
+				if err != nil {
 					b.Fatal(err)
 				}
-				defer func() { g.data = original }()
+				defer p.Close()
 				var rows vibedb.Cursor
 				run := func() {
 					g.answer = graphAnswer{}
-					if err := db.QueryInto(b.Context(), q.sql, nil, &rows); err != nil {
+					if err := p.QueryInto(b.Context(), nil, &rows); err != nil {
 						b.Fatal(err)
 					}
 					if !rows.Next() || rows.Cell(0).IsNull() {
@@ -193,8 +200,17 @@ func BenchmarkLiveRF3Adjacency(b *testing.B) {
 					}
 					rows.Close()
 				}
+				// Count edge reads once through a decoding wrapper, then time
+				// the unwrapped transport.
+				original := g.data
+				counted := &graphFault{ReplicatedRoundTripper: original.client}
+				if g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second); err != nil {
+					b.Fatal(err)
+				}
 				run()
+				g.data = original
 				reads := counted.strong.Load() + counted.floored.Load()
+				run()
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
