@@ -1,0 +1,151 @@
+package driver
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	vibesql "github.com/thesyncim/vibedb/sql"
+)
+
+// VerifyDeclaration refuses a cluster declaration whose row rules differ
+// from the embedded table. The shard identity digest covers only column
+// types, NOT NULL and trigger validators, so CHECK, FOREIGN KEY, DEFAULT,
+// GENERATED and identity rules are compared here against what the gateway
+// compiles from createTable. tables supplies the referenced parents.
+func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]ImageTable) error {
+	m := t.meta
+	if m == nil {
+		return fmt.Errorf("%w: missing source table", ErrReplicatedShardStoreProfile)
+	}
+	compiled, err := CompileClusterTableConstraints(createTable)
+	if err != nil {
+		return err
+	}
+	var declared *tableMeta
+	var fks []ClusterForeignKey
+	if compiled != nil {
+		declared, fks = compiled.meta, compiled.fks
+	}
+	if declared == nil {
+		declared = &tableMeta{}
+	}
+	for _, name := range m.CheckNames {
+		if strings.HasPrefix(name, ReplicatedTriggerPrefix) {
+			return fmt.Errorf("check constraint %q uses a reserved name", name)
+		}
+	}
+	if !sameTrimmedMultiset(m.Checks, declared.Checks) {
+		return fmt.Errorf("declared CHECK constraints differ from the source: have %q, source %q", declared.Checks, m.Checks)
+	}
+	if err = compareDeclaredColumns(m.Schema, declared.Schema); err != nil {
+		return err
+	}
+	local := make([]string, 0, len(m.ForeignKeys))
+	for _, fk := range m.ForeignKeys {
+		local = append(local, foreignKeySignature(fk.Columns, fk.RefTable, fk.RefColumns, fk.OnDelete, fk.OnUpdate))
+	}
+	remote := make([]string, 0, len(fks))
+	for _, fk := range fks {
+		refs := make([]string, len(fk.RefColumns))
+		for i, c := range fk.RefColumns {
+			refs[i] = columnToPointer(c)
+		}
+		if len(refs) == 0 {
+			parent, ok := tables[fk.RefTable]
+			if !ok || parent.meta == nil {
+				return fmt.Errorf("foreign key %q references %q outside the promoted tables", fk.Name, fk.RefTable)
+			}
+			refs = tablePrimaryKeyPointers(parent.meta)
+		}
+		remote = append(remote, foreignKeySignature(fk.Pointers, fk.RefTable, refs,
+			referentialActionToMeta(fk.OnDelete), referentialActionToMeta(fk.OnUpdate)))
+	}
+	if !sameTrimmedMultiset(local, remote) {
+		return fmt.Errorf("declared FOREIGN KEY constraints differ from the source")
+	}
+	// The cluster enforces a parent delete or update through the parent's
+	// primary key. Any other referenced key needs a unique relation that
+	// promotion does not carry yet.
+	for _, fk := range m.ForeignKeys {
+		parent, ok := tables[fk.RefTable]
+		if !ok || parent.meta == nil {
+			return fmt.Errorf("foreign key %q references %q outside the promoted tables", fk.Name, fk.RefTable)
+		}
+		if !slices.Equal(fk.RefColumns, tablePrimaryKeyPointers(parent.meta)) {
+			return fmt.Errorf("foreign key %q must reference the primary key of %q", fk.Name, fk.RefTable)
+		}
+	}
+	return nil
+}
+
+func columnToPointer(c string) string {
+	if strings.HasPrefix(c, "/") {
+		return c
+	}
+	return "/" + strings.ReplaceAll(strings.ReplaceAll(c, "~", "~0"), "/", "~1")
+}
+
+func foreignKeySignature(cols []string, table string, refs []string, onDelete, onUpdate string) string {
+	return strings.Join(cols, "\x01") + "\x00" + table + "\x00" + strings.Join(refs, "\x01") + "\x00" + onDelete + "\x00" + onUpdate
+}
+
+// sameTrimmedMultiset compares SQL fragments without regard to order.
+func sameTrimmedMultiset(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := make([]string, len(a)), make([]string, len(b))
+	for i := range a {
+		x[i], y[i] = strings.TrimSpace(a[i]), strings.TrimSpace(b[i])
+	}
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
+}
+
+type declaredColumnRule struct {
+	defaultSQL, generated, identity, coercion string
+	sequence                                  bool
+}
+
+func columnRules(s *schemaMeta) map[string]declaredColumnRule {
+	out := make(map[string]declaredColumnRule)
+	if s == nil {
+		return out
+	}
+	for _, f := range s.Fields {
+		r := declaredColumnRule{defaultSQL: strings.TrimSpace(f.DefaultSQL), generated: strings.TrimSpace(f.GeneratedExpr),
+			identity: f.Identity, sequence: f.IdentitySequence != ""}
+		switch t := strings.ToUpper(strings.TrimSpace(f.SQLType)); {
+		case t == "JSON" || t == "JSONB":
+			r.coercion = t
+		default:
+			switch vibesql.ClassifyTimestampSQLType(f.SQLType) {
+			case vibesql.TimestampTypeWithTZ:
+				r.coercion = "TIMESTAMPTZ"
+			case vibesql.TimestampTypeNoTZ:
+				r.coercion = "TIMESTAMP"
+			}
+		}
+		if r != (declaredColumnRule{}) {
+			out[f.Path] = r
+		}
+	}
+	return out
+}
+
+func compareDeclaredColumns(source, declared *schemaMeta) error {
+	want, have := columnRules(source), columnRules(declared)
+	for path, r := range want {
+		if have[path] != r {
+			return fmt.Errorf("declared column %q differs from the source in DEFAULT, GENERATED, identity or type", strings.TrimPrefix(path, "/"))
+		}
+	}
+	for path := range have {
+		if _, ok := want[path]; !ok {
+			return fmt.Errorf("declared column %q adds a DEFAULT, GENERATED, identity or type rule absent from the source", strings.TrimPrefix(path, "/"))
+		}
+	}
+	return nil
+}

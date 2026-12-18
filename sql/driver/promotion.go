@@ -155,7 +155,9 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 	out := make(map[string]ImageTable, len(c.Tables))
 	for name, t := range d.tables {
 		m := t.meta
-		if len(m.ForeignKeys)+len(m.Checks) > 0 || m.MaterializedView != nil || m.Columnar {
+		// CHECK and FOREIGN KEY rules travel in the declaration and are
+		// compared with VerifyDeclaration before any member is prepared.
+		if m.MaterializedView != nil || m.Columnar {
 			return nil, fmt.Errorf("unsupported promotion layout for %q", name)
 		}
 		for _, idx := range m.Indexes {

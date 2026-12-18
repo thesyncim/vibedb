@@ -24,8 +24,11 @@ users, grants and job history.
 
 ## Check before you move
 
-- **Schema.** Promotion accepts ordinary durable tables with primary keys
-  and local exact indexes. Views, sequences, roles, foreign keys, checks,
+- **Schema.** Promotion accepts durable tables with primary keys, local
+  exact indexes, CHECK constraints, DEFAULT and generated columns, and
+  foreign keys that reference a promoted table's primary key. Each
+  declaration must state exactly the rules of the source table; promotion
+  refuses a declaration that adds or omits one. Views, sequences, roles,
   columnar tables and unique secondary indexes block this path.
   [Check how procedures and triggers move](offline-promotion.md#how-procedures-and-triggers-move).
 - **Failure domains.** Promotion starts three processes on one host. Losing

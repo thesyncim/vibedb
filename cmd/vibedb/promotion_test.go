@@ -188,7 +188,7 @@ func checkPromotionRead(t *testing.T, root, listen, shard string, checks ...prom
 		for {
 			cmd := exec.CommandContext(ctx, "psql", "-XAt", "postgresql://local@"+listen+"/vibedb?sslmode=disable", "-c", check.query)
 			out, err = cmd.CombinedOutput()
-			if err != nil && strings.HasPrefix(check.want, "ERROR:") && strings.Contains(string(out), check.want) {
+			if err != nil && strings.HasPrefix(check.want, "ERROR:") && strings.Contains(string(out), strings.TrimSpace(strings.TrimPrefix(check.want, "ERROR:"))) {
 				break
 			}
 			if err == nil && strings.Trim(strings.TrimSpace(string(out)), "\"") == check.want {
