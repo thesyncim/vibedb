@@ -183,6 +183,10 @@ existing row the transaction rewrites is removed, then the final rows
 are written. This way a transaction that swaps unique values never
 collides partway through. Commits with pending DDL, distributed targets,
 columnar tables or replicated tables keep their single-step bounds.
+An RF3 transaction can write at most 256 rows per table per shard
+group, and a `COPY` at most 256 rows. [Paged transaction
+targets](design/paged-transaction-targets.md) describes how that limit
+would be lifted and what blocks it.
 
 See the [staging format](../sql/driver/staged_commit.go) and its
 [crash tests](../sql/driver/staged_commit_test.go).
