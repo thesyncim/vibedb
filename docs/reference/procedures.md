@@ -6,15 +6,19 @@ Use `CALL` to execute a stored routine in memory, on disk or through
 the RF3 PostgreSQL gateway. If a statement fails and no handler catches
 the error, the entire call rolls back.
 
+Results on this page were read with psql from an embedded PostgreSQL
+endpoint over a file catalog, which prints a text value with JSON quotes.
+
 ## Check the limits first
 
 - Use the public schema. Each name has one signature with up to eight
-  parameters. The caller controls the transaction.
+  parameters. A ninth returns `42601`. The caller controls the
+  transaction.
 - A SQL procedure writes rows. Choose PL/pgSQL for output parameters,
   cursors and error handlers. Dynamic commands accept one query or
   write, excluding DDL.
 - Anonymous `DO` blocks run locally. They cannot write tables, take
-  arguments or return rows.
+  arguments or return rows. A write inside one returns `0A000`.
 - [RF3](#deploy-a-procedure-to-rf3) requires autocommit for procedure
   definitions. For file-backed databases, keep `procedures.json` in
   the data directory when moving the database.
@@ -49,6 +53,17 @@ SELECT label FROM items WHERE id = 7;
 DROP PROCEDURE add_item(INTEGER, TEXT);
 ```
 
+```text
+CREATE TABLE
+CREATE PROCEDURE
+CALL
+"blue"
+DROP PROCEDURE
+```
+
+A second `CALL add_item(7, ...)` fails with `23505` and writes nothing.
+After the drop, `CALL add_item` returns `42883`.
+
 SQL bodies accept `INSERT`, `UPDATE` and `DELETE`. Use positional parameters
 inside the body. Statements run in one implicit transaction or under a
 savepoint in the caller's transaction. Prepare a repeated `CALL` on the same connection
@@ -71,6 +86,14 @@ BEGIN
 END;
 $$;
 CALL add_range(8, 10, 'green');
+SELECT id, label FROM items ORDER BY id;
+```
+
+```text
+7|"blue"
+8|"green"
+9|"green"
+10|"green"
 ```
 
 In `INSERT ... VALUES`, unquoted names can refer to inputs, local variables
@@ -94,7 +117,12 @@ BEGIN
   END IF;
 END;
 $$;
+CALL rename_if_changed(7, 'navy');
+CALL rename_if_changed(99, 'none');
 ```
+
+The first call renames item 7. The second finds no row for `STRICT` and
+returns `P0002: query returned no rows`.
 
 ## Deploy a procedure to RF3
 
@@ -164,7 +192,12 @@ BEGIN
   END;
 END;
 $$;
+CALL put_item(7, 'teal');
+CALL put_item(11, 'red');
 ```
+
+Item 7 exists, so the handler updates it to `teal`. Item 11 is new and
+the insert stands.
 
 ## Dynamic SQL in procedures
 
@@ -234,8 +267,13 @@ BEGIN
 END;
 $$;
 CALL summarize(10, NULL, NULL);
--- total = 23, first_id = 1, last_id = 2
 ```
+
+```text
+23|1|2
+```
+
+The row holds `total`, `first_id` and `last_id`.
 
 ### Read a record
 
@@ -324,6 +362,21 @@ FETCH ALL FROM invoice_ids;
 CLOSE invoice_ids;
 COMMIT;
 ```
+
+```text
+BEGIN
+invoice_ids|invoice_amounts
+1
+5
+8
+2
+CLOSE CURSOR
+COMMIT
+```
+
+The `CALL` returns the two cursor names. `FETCH NEXT` reads invoice 1,
+`FETCH ALL FROM invoice_amounts` reads 5 and 8, and the last fetch
+continues `invoice_ids` from its position and reads 2.
 
 Fetch on the same connection. Use double quotes around generated names.
 A fetch starts at the cursor's current position. Closing one result leaves

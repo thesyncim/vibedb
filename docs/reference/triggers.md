@@ -6,9 +6,13 @@ A trigger runs in the transaction that changed the table. An unhandled
 error rolls back the statement, including writes made by other triggers
 and foreign-key actions.
 
+Results on this page were read with psql from an embedded PostgreSQL
+endpoint over a file catalog, which prints a text value with JSON quotes.
+
 ## Check the limits first
 
-- Create triggers in autocommit on a declared row table. RF3 requires
+- Create triggers in autocommit on a declared row table. Inside a
+  transaction, `CREATE TRIGGER` returns `25001`. RF3 requires
   coordinated DDL and, when role checks are enabled, a superuser.
 - A table accepts up to 128 triggers. Nesting beyond 32 levels aborts
   the statement. Triggers with the same event and timing run in name order.
@@ -54,13 +58,25 @@ $$;
 CREATE TRIGGER amount_guard BEFORE INSERT OR UPDATE ON payment
   FOR EACH ROW EXECUTE FUNCTION check_amount();
 INSERT INTO payment (id, amount) VALUES (1, 50);
+INSERT INTO payment (id, amount) VALUES (9, -5);
+UPDATE payment SET amount = -1 WHERE id = 1;
 DROP TRIGGER amount_guard ON payment;
 DROP FUNCTION check_amount();
 ```
 
+```text
+INSERT 0 1
+ERROR:  P0001: negative amount
+ERROR:  P0001: negative amount
+DROP TRIGGER
+DROP FUNCTION
+```
+
 The validator raises a literal error message when its condition on `NEW`
-is true. A comparison with NULL does not raise an exception. Use `IS NULL`
-to reject a missing value.
+is true. A comparison with NULL does not raise an exception, so
+`INSERT INTO payment (id) VALUES (8)` passes this guard. Use `IS NULL`
+to reject a missing value. Dropping the function while the trigger
+still uses it returns `2BP01`.
 
 ## Rewrite a row and record the result
 
@@ -93,6 +109,11 @@ INSERT INTO payment (id, amount) VALUES (2, 100);
 SELECT amount FROM payment_log WHERE id = 2;
 ```
 
+```text
+INSERT 0 1
+101
+```
+
 ## Archive a deleted row
 
 An `AFTER` insert can fire another table's triggers. A failure at any
@@ -122,6 +143,13 @@ $$;
 CREATE TRIGGER archive AFTER DELETE ON payment
   FOR EACH ROW EXECUTE FUNCTION archive_payment();
 DELETE FROM payment WHERE id = 2 RETURNING amount;
+SELECT id, amount FROM removed_payment;
+```
+
+```text
+101
+DELETE 1
+2|101
 ```
 
 Use a separate `BEFORE DELETE` binding with `RETURN OLD`. Functions can
@@ -170,7 +198,21 @@ END;
 $$;
 CREATE TRIGGER payment_commands AFTER INSERT OR UPDATE OR DELETE ON payment
   FOR EACH STATEMENT EXECUTE FUNCTION record_command();
+INSERT INTO payment (id, amount) VALUES (20, 1), (21, 2);
+UPDATE payment SET amount = 5 WHERE id = 999;
+SELECT operation, source, scope FROM payment_events;
 ```
+
+```text
+INSERT 0 2
+UPDATE 0
+"INSERT"|"payment"|"STATEMENT"
+"UPDATE"|"payment"|"STATEMENT"
+```
+
+The two-row insert records one entry. The update matches no row and
+still records one. Both payments are stored as 2 and 3 because
+`charge_fee` from the earlier section is still bound.
 
 Static audit inserts accept `TG_OP`, `TG_TABLE_NAME`, `TG_LEVEL`, `TG_NAME`
 and `TG_WHEN` as standalone values. The binding supplies the trigger name,
@@ -224,7 +266,18 @@ $$;
 CREATE TRIGGER payment_delta_log AFTER UPDATE ON payment
   REFERENCING OLD TABLE AS prior_rows NEW TABLE AS updated_rows
   FOR EACH STATEMENT EXECUTE FUNCTION capture_delta();
+UPDATE payment SET amount = amount + 10 WHERE id >= 20;
+SELECT id, prior, current_amount FROM payment_delta ORDER BY id;
 ```
+
+```text
+UPDATE 2
+20|2|12
+21|3|13
+```
+
+The same update also fills `previous_payment` with `20|2` and `21|3`
+through the trigger from the previous section.
 
 `JOIN ... USING (id)` also works. The join columns can have different
 names, as in `ON o.amount=n.previous_amount`. A non-key equality join
@@ -301,6 +354,9 @@ BEGIN
 END;
 ```
 
+Bound as a `BEFORE INSERT` row trigger in place of `charge_fee`, it
+stores 106 for an inserted amount of 100.
+
 This path supports one distinct rewrite target or static audit inserts.
 Keep rewrites and inserts in separate functions. The interpreter limits
 loops to 100,000 iterations. Trigger context constants in loops and
@@ -321,6 +377,11 @@ BEGIN
   RETURN NULL;
 END;
 ```
+
+With this body bound in place of `log_payment`, inserting a payment
+whose ID is already in `payment_log` succeeds and leaves the existing
+log row unchanged. With `log_payment` the same insert fails with `23505`
+and stores no payment.
 
 The handler runs after the protected writes have rolled back. Use
 `SQLSTATE` to identify the error and `SQLERRM` to record its message.
