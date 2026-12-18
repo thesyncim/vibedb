@@ -70,7 +70,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 	}
 	for i, x := range spec.Params {
 		switch x.Type {
-		case "INTEGER", "BIGINT", "TEXT", "BOOLEAN", "DOUBLE", "REAL":
+		case "INTEGER", "BIGINT", "TEXT", "REFCURSOR", "BOOLEAN", "DOUBLE", "REAL":
 		default:
 			return nil, &wasmFuncError{"0A000", "unsupported procedure input type " + x.Type}
 		}
@@ -414,7 +414,7 @@ func procedureInput(op ast.Operand, typ string, args []any) (any, error) {
 		v = string(data)
 	}
 	switch typ {
-	case "TEXT":
+	case "TEXT", "REFCURSOR":
 		if _, ok := v.(string); ok {
 			return v, nil
 		}
@@ -517,6 +517,12 @@ func (s *stmt) execCall(ctx context.Context, args []any, out *query.Exec) (drive
 	var err error
 	if call.def.IsBlock() {
 		defer call.ResetCursors()
+		if mark != nil {
+			call.Registry = &c.portals
+			if c.memory != nil {
+				c.temps.portals = &c.portals
+			}
+		}
 		err = call.def.RunBlockInto(ctx, &call.inputs, call, out)
 	} else {
 		for j := range call.steps {
@@ -573,7 +579,7 @@ func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals [
 			r, err := d.Step.queryRows(ctx, d.Args)
 			if err == nil {
 				if id := call.def.CursorID(index); id != 0 {
-					err = call.OpenCursor(ctx, id, r.Columns(), (*procedureCursor)(r))
+					err = call.OpenCursorSchema(ctx, id, r.Columns(), (*procedureCursor)(r), r.columnSchema())
 				} else {
 					err = d.Fetch(locals, r.Columns(), (*procedureCursor)(r))
 				}
@@ -594,7 +600,7 @@ func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals [
 			return err
 		}
 		if id := call.def.CursorID(index); id != 0 {
-			return call.OpenCursor(ctx, id, r.Columns(), (*procedureCursor)(r))
+			return call.OpenCursorSchema(ctx, id, r.Columns(), (*procedureCursor)(r), r.columnSchema())
 		}
 		return call.def.FetchInto(index, locals, r.Columns(), (*procedureCursor)(r))
 	}
@@ -777,6 +783,11 @@ func (p *Procedure) RunBlockInto(ctx context.Context, values *[8]any, executor s
 	}
 	if err := p.block.EvalProcedure(ctx, inputs[:len(p.spec.Params)], sc.eval, executor); err != nil {
 		return err
+	}
+	if len(p.outputs) > 0 {
+		if err := p.exportPortals(executor, inputs[:]); err != nil {
+			return err
+		}
 	}
 	if out != nil && len(p.outputs) > 0 {
 		return p.captureOutputs(out, inputs[:], buf, sc)

@@ -30,7 +30,9 @@ func CompileProcedure(spec FuncSpec, add func(string, []int) error) (*CompiledFu
 			return nil, fmt.Errorf("%w: output procedures require explicit arguments and non-strict execution", ErrCompile)
 		}
 		typ := p.Type
-		if strings.EqualFold(typ, "DOUBLE") {
+		if strings.EqualFold(typ, "REFCURSOR") {
+			typ = "text"
+		} else if strings.EqualFold(typ, "DOUBLE") {
 			typ = "double precision"
 		}
 		target, err := parseCastTarget(typ)

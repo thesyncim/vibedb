@@ -753,14 +753,21 @@ type distributedShardTarget struct {
 }
 
 func (s *DistributedTxSession) tableShards(snap *Snapshot, table string) ([]distributedShardTarget, error) {
+	return tableShardsInto(snap, table, nil)
+}
+
+func tableShardsInto(snap *Snapshot, table string, shards []distributedShardTarget) ([]distributedShardTarget, error) {
 	placement, _, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return nil, &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
 	}
 	count := manifest.ShardCount()
-	shards := make([]distributedShardTarget, 0, count)
+	shards = shards[:0]
+	if cap(shards) < count {
+		shards = make([]distributedShardTarget, 0, count)
+	}
 	for i := 0; i < count; i++ {
-		sh, shOK := manifest.ShardInfo(i)
+		sh, shOK := manifest.ShardMetadataAt(i)
 		if !shOK {
 			continue
 		}

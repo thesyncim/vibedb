@@ -342,10 +342,46 @@ A bound cursor can declare typed arguments and accept positional values
 at `OPEN`.
 
 Opening a cursor copies its projected rows so subsequent writes cannot
-change them. Open cursors share a 64 MiB logical limit per call. Close
-each cursor when finished. Remaining cursors close when the call ends.
-A caller cannot fetch from a procedure-local cursor or receive multiple
-result sets.
+change them. Open cursors share a 64 MiB logical limit per call.
+Procedure-local cursors close when the call ends.
+
+### Returning multiple result sets
+
+Use an explicit transaction and declare one `OUT REFCURSOR` or
+`INOUT REFCURSOR` per result. The first row contains the cursor names.
+Use `INOUT` to supply a name, or pass `NULL` to request a generated name.
+This example uses the `invoice` table above.
+
+```sql
+CREATE PROCEDURE invoice_report(INOUT ids REFCURSOR, INOUT amounts REFCURSOR)
+LANGUAGE plpgsql AS $$
+BEGIN
+  OPEN ids FOR SELECT id FROM invoice ORDER BY id;
+  OPEN amounts FOR SELECT qty FROM invoice ORDER BY id;
+END;
+$$;
+
+BEGIN;
+CALL invoice_report('invoice_ids', 'invoice_amounts');
+FETCH NEXT FROM invoice_ids;
+FETCH ALL FROM invoice_amounts;
+FETCH ALL FROM invoice_ids;
+CLOSE invoice_ids;
+COMMIT;
+```
+
+Fetch on the same connection. Use double quotes around generated names.
+A fetch starts at the cursor's current position. Closing one result leaves
+other cursors available. `CLOSE ALL`, commit and rollback release all open
+cursors. Rolling back to a savepoint removes cursors opened since the mark
+and preserves the position of older cursors. Exported snapshots share a
+64 MiB logical limit per transaction. Use smaller projections or a bounded
+`FETCH` when a complete result exceeds the transport's frame budget.
+
+Native clients and the Go SQL adapter can also use
+[`NextResultSet`](../api/sql.md#reading-multiple-result-sets) to fetch
+each result in declaration order. PostgreSQL clients use explicit
+`FETCH` commands as shown above.
 
 Use the public schema and at most eight parameters. The procedure
 catalog supports one signature per name. Transaction control inside
@@ -368,12 +404,29 @@ Conflict tracking still grows with the transaction's read set.
 - Ordered column projections read all input before returning rows. Small
   ordered windows keep the best candidates. Larger sorts can spill runs
   to disk and merge them as the caller requests rows.
-- Two-table inner and cross joins with simple projections compare pairs
-  of pages. Each outer page scans the inner relation again.
+- Two-table inner, cross, left, right and full joins with simple path
+  projections compare pairs of pages. Outer joins keep a match bitmap
+  for the preserved page until the opposite scan finishes. Full joins
+  make another pass for unmatched right rows. A cache holds up to 64
+  matched keys in 2 KiB of key storage. If it fills, the second pass
+  probes the left input again.
+- Multiway inner and cross joins bound the product of page sizes to
+  1,024 candidate tuples. Inner scans restart for each outer combination
+  of pages. This limits memory at the cost of more reads.
+- Windows that share one compatible ordering can stream `ROW_NUMBER`,
+  `RANK`, `DENSE_RANK` and single-row `LAG`. For `COUNT`, `SUM`, `AVG`,
+  `FIRST_VALUE` and `LAST_VALUE`, use `ROWS UNBOUNDED PRECEDING`.
+  Sorting can spill to disk and must read the input before emitting rows.
 
-A result budget applies across pages. Ordered groups, outer joins,
-windows, locking reads and suspended PostgreSQL portals still use the
-materialized executor.
+A result budget applies across pages. Ordered groups, mixed multiway
+outer joins, windows that need lookahead or incompatible orders, locking
+reads and suspended PostgreSQL portals still use the materialized executor.
+
+RF3 keeps an ordered index of keys with intents or retained history.
+Each page seeks past the last key and merges its candidates with live
+shard rows. Inserts and removals maintain the index synchronously.
+On 64-bit systems the extra links and shared key reference add 16 bytes
+per tracked key slot.
 
 ## Row validation triggers
 

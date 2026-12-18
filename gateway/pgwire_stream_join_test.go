@@ -108,3 +108,37 @@ func BenchmarkDistributedStreamJoin(b *testing.B) {
 		})
 	}
 }
+
+func TestDistributedStreamJoinWarm(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("race runtime can evict pooled scratch on every Put")
+	}
+	const n = 2*readPageRows + 1
+	s, _ := prepareStreamSelect(t, n)
+	ctx := t.Context()
+	st, err := s.Prepare(ctx, "SELECT a.n,b.n FROM messages a CROSS JOIN messages b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var rows pgwire.BackendRows
+	rows.AllowStreaming(true)
+	run := func() {
+		if err := st.QueryInto(ctx, nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		if err := rows.Close(); err != nil || count != n*n {
+			t.Fatalf("cross join returned %d rows: %v", count, err)
+		}
+	}
+	for range 4 {
+		run()
+	}
+	if got := testing.AllocsPerRun(30, run); got != 0 {
+		t.Fatalf("warmed cross join: %v allocations per scan", got)
+	}
+}

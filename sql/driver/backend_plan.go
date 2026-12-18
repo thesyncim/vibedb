@@ -28,8 +28,17 @@ type StatementBackend interface {
 	Close() error
 }
 
+// resultBackend lets native sessions fetch a single exported portal on demand.
+// An ordinary SELECT does not retain the caller's context.
+type resultBackend interface {
+	PendingResultSets() []string
+	FetchResultSet(context.Context, string) (query.Cursor, []string, []query.OutputColumn, error)
+}
+
 type backendPlan struct {
-	handle Prepared
+	resultCtx context.Context
+	pending   []string
+	handle    Prepared
 	StatementBackend
 	result rows
 	active *Cursor
@@ -58,8 +67,45 @@ func (p *Prepared) queryBackend(ctx context.Context, args []any, dst *Cursor) er
 	if err != nil {
 		return err
 	}
+	if sets, ok := b.StatementBackend.(resultBackend); ok {
+		b.pending = sets.PendingResultSets()
+		if len(b.pending) > 0 {
+			b.resultCtx = ctx
+		}
+	}
 	b.result.cursor = cur
 	*dst = Cursor{rows: &b.result, prepared: p}
 	b.active = dst
 	return nil
+}
+
+// AppendResultSetNames appends the remaining exported cursor names, in
+// declaration order, for native transports. Names are borrowed until Close.
+func (c *Cursor) AppendResultSetNames(dst []string) []string {
+	if c == nil || c.closed || c.rows == nil {
+		return dst
+	}
+	if b := c.prepared.backend; b != nil {
+		return append(dst, b.pending...)
+	}
+	for _, p := range c.rows.pendingPortals {
+		dst = append(dst, p.name)
+	}
+	return dst
+}
+
+func (b *backendPlan) nextResultSet() (bool, error) {
+	if len(b.pending) == 0 {
+		return false, nil
+	}
+	b.result.cursor = query.Cursor{}
+	b.result.resultColumns, b.result.schema = nil, nil
+	cur, names, schema, err := b.StatementBackend.(resultBackend).FetchResultSet(b.resultCtx, b.pending[0])
+	if err != nil {
+		b.pending = nil
+		return false, err
+	}
+	b.pending = b.pending[1:]
+	b.result.cursor, b.result.resultColumns, b.result.schema = cur, names, schema
+	return true, nil
 }

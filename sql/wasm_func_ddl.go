@@ -284,6 +284,10 @@ func (p *Parser) lookupScalarFuncName(tok token) (string, bool) {
 }
 
 func (p *Parser) parseFunctionTypeName() (string, error) {
+	return p.parseRoutineTypeName(false)
+}
+
+func (p *Parser) parseRoutineTypeName(procedure bool) (string, error) {
 	if p.tok.kind != tokIdent {
 		return "", p.errHere("expected a SQL type name")
 	}
@@ -299,6 +303,9 @@ func (p *Parser) parseFunctionTypeName() (string, error) {
 	}
 	base := p.tok.text
 	p.advance()
+	if procedure && equalFoldASCII(base, "REFCURSOR") {
+		return "REFCURSOR", nil
+	}
 	if equalFoldASCII(base, "DOUBLE") && tokenTextEqual(p.tok, "PRECISION") {
 		p.advance()
 		base = "DOUBLE PRECISION"
@@ -423,18 +430,15 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			if isNamed {
 				param.Name = p.internToken(firstTok)
 				p.advance()
-				typ, err := p.parseFunctionTypeName()
-				if err != nil {
-					return err
-				}
-				param.Type = typ
-			} else {
-				typ, err := p.parseFunctionTypeName()
-				if err != nil {
-					return err
-				}
-				param.Type = typ
 			}
+			typ, err := p.parseRoutineTypeName(procedure)
+			if err != nil {
+				return err
+			}
+			if typ == "REFCURSOR" && param.Mode == "" {
+				return p.featureNotSupportedHere("REFCURSOR requires OUT or INOUT")
+			}
+			param.Type = typ
 			// Skip optional DEFAULT <expr> / = <expr> (parsed verbatim by internal/sqlfunc).
 			if p.tok.kind == tokEq || tokenTextEqual(p.tok, "DEFAULT") {
 				if procedure {
@@ -705,7 +709,7 @@ func (p *Parser) parseDropFunction() error {
 					!tokenTextEqual(firstTok, "CHARACTER") {
 					p.advance()
 				}
-				typ, err := p.parseFunctionTypeName()
+				typ, err := p.parseRoutineTypeName(procedure)
 				if err != nil {
 					return err
 				}

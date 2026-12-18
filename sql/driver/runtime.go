@@ -791,7 +791,7 @@ func (p *Prepared) ReturnsRows() bool {
 	if p != nil && p.backend != nil {
 		return p.backend.ReturnsRows()
 	}
-	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE || p.statement.outputProcedure() != nil)
+	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE || p.statement.outputProcedure() != nil || p.statement.portal != nil && !p.statement.portal.IsClose)
 }
 
 // NumParams reports the statement's placeholder count.
@@ -919,6 +919,10 @@ func (p *Prepared) Columns() []string {
 	if p.statement.mutationCTE {
 		return p.statement.mutCTECols
 	}
+	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose {
+		cols, _ := cmd.Columns(&p.statement.conn.portals)
+		return cols
+	}
 	if proc := p.statement.outputProcedure(); proc != nil {
 		return proc.OutputColumns()
 	}
@@ -946,6 +950,9 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	}
 	if proc := p.statement.outputProcedure(); proc != nil {
 		return proc.AppendOutputSchema(dst)
+	}
+	if cmd := p.statement.portal; cmd != nil && !cmd.IsClose {
+		return append(dst, cmd.Schema(&p.statement.conn.portals)...)
 	}
 	if p.statement.query == nil {
 		return dst
@@ -1215,7 +1222,7 @@ func (c *Cursor) Row() int {
 // protocol adapter preflight every encoded row before it sends the first one.
 //
 // The copy borrows the same result and prepared statement as c and is valid only
-// until c is closed.
+// until c is closed or advances to a different result set.
 func (c *Cursor) Snapshot() query.Cursor {
 	if c == nil || c.closed || c.rows == nil {
 		return query.Cursor{}
@@ -1228,6 +1235,9 @@ func (c *Cursor) Columns() []string {
 	if c == nil || c.closed || c.prepared == nil {
 		return nil
 	}
+	if c.rows != nil && c.rows.resultColumns != nil {
+		return c.rows.resultColumns
+	}
 	return c.prepared.Columns()
 }
 
@@ -1236,6 +1246,9 @@ func (c *Cursor) Columns() []string {
 func (c *Cursor) AppendBorrowedSchema(dst []query.OutputColumn) []query.OutputColumn {
 	if c == nil || c.closed || c.prepared == nil {
 		return dst
+	}
+	if c.rows != nil && c.rows.resultColumns != nil {
+		return append(dst, c.rows.schema...)
 	}
 	return c.prepared.AppendSchema(dst)
 }
@@ -1252,6 +1265,9 @@ func (c *Cursor) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 		c.session.lastRead, c.session.lastSQL = nil, nil
 		c.ownsPrepared = true
 	}
+	if c.rows != nil && c.rows.resultColumns != nil {
+		return append(dst, c.rows.schema...)
+	}
 	return c.prepared.AppendSchema(dst)
 }
 
@@ -1266,6 +1282,8 @@ func (c *Cursor) Close() error {
 	if c.prepared != nil && c.prepared.backend != nil {
 		b := c.prepared.backend
 		b.active = nil
+		b.pending, b.resultCtx = nil, nil
+		b.result.resultColumns, b.result.schema = nil, nil
 		b.result.cursor = query.Cursor{}
 		err = b.ReleaseRows()
 	} else if c.rows != nil {

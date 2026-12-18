@@ -34,13 +34,14 @@ func TestAggregatePages(t *testing.T) {
 			var e, ref Exec
 			defer e.Release()
 			defer ref.Release()
-			for _, data := range [][]string{docs, nil} {
+			var a AggregatePages
+			for _, data := range [][]string{docs, nil, docs} {
+				a.Reset()
 				want, err := s.RunInto(&ref, FromSegment(mustSegment(t, data...)), tc.args)
 				if err != nil {
 					t.Fatal(err)
 				}
 				var page store.Segment
-				var a AggregatePages
 				for _, doc := range data {
 					page.Reset()
 					if _, err := page.Append([]byte(doc)); err != nil {
@@ -98,4 +99,73 @@ func TestAggregatePagesGroupBudget(t *testing.T) {
 		}
 	}
 	t.Fatal("group storage was not charged across pages")
+}
+
+func BenchmarkAggregatePagesReuse(b *testing.B) {
+	for _, clause := range []string{"", " GROUP BY g"} {
+		b.Run("fold"+clause, func(b *testing.B) {
+			st, err := PrepareStatement("SELECT COUNT(*), SUM(n), MIN(n), MAX(n), AVG(n) FROM docs WHERE n>=2" + clause)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.Release()
+			var seg store.Segment
+			for i := range 32 {
+				if _, err := seg.Append([]byte(fmt.Sprintf(`{"n":%d,"g":%d}`, i, i%3))); err != nil {
+					b.Fatal(err)
+				}
+			}
+			var a AggregatePages
+			var e Exec
+			defer e.Release()
+			b.ReportAllocs()
+			for b.Loop() {
+				for range 3 {
+					if err := a.Add(st, &e, &seg, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+				cur, err := a.Finish(st, &e, &seg, nil)
+				if err != nil || !cur.Next() {
+					b.Fatal(err)
+				}
+				a.Reset()
+			}
+		})
+	}
+}
+
+func TestAggregatePagesReset(t *testing.T) {
+	var a AggregatePages
+	page := mustSegment(t, `{"g":"a","n":1.5}`, `{"g":"b","n":2.5}`)
+	for _, clause := range []string{"", " GROUP BY g", ""} {
+		s, err := PrepareStatement("SELECT COUNT(*), SUM(n), MIN(n), MAX(n) FROM docs" + clause)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e Exec
+		fold := func() {
+			if err := a.Add(s, &e, page, nil); err != nil {
+				t.Fatal(err)
+			}
+			result, err := a.Finish(s, &e, page, nil)
+			if err != nil || !result.Next() {
+				t.Fatal(err)
+			}
+			want := 2.0
+			if clause != "" {
+				want = 1
+			}
+			if got, ok := result.Cell(0).Float64(); !ok || got != want {
+				t.Fatalf("count=%v", got)
+			}
+			a.Reset()
+		}
+		fold()
+		if got := testing.AllocsPerRun(30, fold); got != 0 {
+			t.Errorf("%q allocs: %v", clause, got)
+		}
+		e.Release()
+		s.Release()
+	}
 }

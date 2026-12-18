@@ -303,6 +303,7 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
+	portals          PortalRegistry
 	triggerScratch   []byte
 	triggerFrame     *triggerVMFrame
 	triggerDepth     uint8
@@ -616,6 +617,19 @@ func (c *conn) prepareContextMode(
 func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *readScratch) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
+	}
+	if parsed, ok, err := ParsePortalCommand(origSrc); ok {
+		cmd := parsed
+		if err != nil {
+			return nil, err
+		}
+		kind := sqlast.KindFetch
+		if cmd.IsClose {
+			kind = sqlast.KindCloseCursor
+		} else if _, err := cmd.Columns(&c.portals); err != nil {
+			return nil, err
+		}
+		return &stmt{conn: c, text: strings.Clone(origSrc), tree: &sqlast.Statement{Kind: kind}, portal: &cmd}, nil
 	}
 	src, paramOrder, paramInputs, rewriteErr := rewriteDriverNumberedParameters(origSrc)
 	if rewriteErr != nil {

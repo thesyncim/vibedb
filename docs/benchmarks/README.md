@@ -77,6 +77,28 @@ small, unchanged input. A write invalidates the retained scan snapshot.
 Run `go test . ./sql/driver -run 'Test(Memory|SessionQueryInto|EmbeddedJSON|EmbeddedRecompile).*ZeroAlloc'` without the race
 detector to check the warm allocation guarantees independently of timing.
 
+## Distributed scans and procedure results
+
+```sh
+GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream.*|ParticipantPageHistory.*|DistributedProcedureExportedFetch)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults)$' -benchmem -benchtime=1000x -count=3
+```
+
+The scan fixtures use staged writes and in-process participants. Compare
+the materialized and paged runs of the same prepared query. The first-row
+case closes early. The full-drain cases include all output rows. These
+fixtures exclude network latency, durable commits and RF3 replication.
+Cold buffers can contribute bytes even when average allocations round
+down to zero. Run `TestDistributedStreamWorkspaceReuse` and
+`TestDistributedStreamJoinWarm` without the race detector to check reuse.
+
+The history benchmark seeks a 32-key page near the end of 1,024 and
+65,536 tracked keys. It excludes the shard RPC. The prepared fetch test
+reads the first row of an already open cursor. The multiple-result tests
+include the transaction, opening three cursors, consuming all four results
+including the initial output row, and rollback. The remote version includes
+loopback TCP and a separate request per cursor.
+
 ## Native SQL storage and point operations
 
 ```sh

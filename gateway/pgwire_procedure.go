@@ -220,7 +220,7 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 			}
 			if err = d.Step.QueryInto(ctx, d.Args, d.rows); err == nil {
 				if id := p.def.CursorID(index); id != 0 {
-					err = p.OpenCursor(ctx, id, d.Step.Columns(), d.rows)
+					err = p.openProcedureCursor(ctx, id, d.Step, d.rows)
 				} else {
 					err = d.Fetch(locals, d.Step.Columns(), d.rows)
 				}
@@ -256,7 +256,7 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 			return err
 		}
 		if id := p.def.CursorID(index); id != 0 {
-			return p.OpenCursor(ctx, id, p.steps[index].Columns(), rows)
+			return p.openProcedureCursor(ctx, id, p.steps[index], rows)
 		}
 		return p.def.FetchInto(index, locals, p.steps[index].Columns(), rows)
 	}
@@ -305,6 +305,9 @@ func (p *postgresCall) execute(ctx context.Context, args []any, out *query.Exec)
 	var err error
 	if p.def.IsBlock() {
 		defer p.ResetCursors()
+		if !implicit && len(p.def.OutputColumns()) != 0 {
+			p.ProcedureCursors.Registry = &s.portals
+		}
 		err = p.def.RunBlockInto(ctx, &p.inputs, p, out)
 	} else {
 		for i, step := range p.steps {

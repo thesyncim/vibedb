@@ -96,7 +96,6 @@ var unsupportedStatements = map[string]string{
 	"EXECUTE": "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages",
 
 	"DECLARE": "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
-	"FETCH":   "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
 	"MOVE":    "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
 
 	"LOCK": "there is no lock manager: readers never block and there is nothing to lock against",
@@ -142,7 +141,7 @@ func classifyCancelable(
 		strings.EqualFold(word, "CREATE"), strings.EqualFold(word, "CALL"), strings.EqualFold(word, "DO"),
 		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"),
 		strings.EqualFold(word, "GRANT"), strings.EqualFold(word, "REVOKE"),
-		strings.EqualFold(word, "COMMENT"),
+		strings.EqualFold(word, "COMMENT"), strings.EqualFold(word, "FETCH"), strings.EqualFold(word, "CLOSE"),
 		strings.EqualFold(word, "REFRESH"),
 		strings.EqualFold(word, "ANALYZE"), strings.EqualFold(word, "ANALYSE"):
 		return kindCatalogSQL, "", nil

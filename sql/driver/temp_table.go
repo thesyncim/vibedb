@@ -180,13 +180,15 @@ type tempCatalogSnapshot struct {
 }
 
 type tempSavepointFrame struct {
-	name string
-	snap tempCatalogSnapshot
+	portalMark uint64
+	name       string
+	snap       tempCatalogSnapshot
 }
 
 // tempCatalog owns all session-scoped temporary tables and their owned
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
+	portals         *PortalRegistry
 	insertDocs      [][]byte
 	recycled        *memoryColumns
 	spareProjection *columnProjection
@@ -291,9 +293,14 @@ func (tc *tempCatalog) savepoint(name string) error {
 		return fmt.Errorf("%w: at most %d SAVEPOINT marks per transaction", ErrTooManySavepoints, maxSavepointFrames)
 	}
 	tc.procedureWrite()
+	var mark uint64
+	if tc.portals != nil {
+		mark = tc.portals.Mark()
+	}
 	tc.savepoints = append(tc.savepoints, tempSavepointFrame{
-		name: name,
-		snap: tc.snapshot(),
+		portalMark: mark,
+		name:       name,
+		snap:       tc.snapshot(),
 	})
 	return nil
 }
@@ -318,6 +325,9 @@ func (tc *tempCatalog) rollbackToSavepoint(name string) error {
 	}
 	for i := len(tc.savepoints) - 1; i >= 0; i-- {
 		if tc.savepoints[i].name == name {
+			if tc.portals != nil {
+				tc.portals.RollbackTo(tc.savepoints[i].portalMark)
+			}
 			tc.restore(tc.savepoints[i].snap)
 			clear(tc.savepoints[i+1:])
 			tc.savepoints = tc.savepoints[:i+1]
@@ -339,6 +349,10 @@ func (tc *tempCatalog) commitTx() {
 	if tc.txBase.tables != nil {
 		tc.readSnapshot = store.DatabaseSnapshot{}
 	}
+	if tc.portals != nil {
+		tc.portals.Reset()
+		tc.portals = nil
+	}
 	tc.inTx = false
 	tc.txReadOnly = false
 	tc.txBase = tempCatalogSnapshot{}
@@ -352,6 +366,10 @@ func (tc *tempCatalog) rollbackTx() {
 	}
 	if tc.inTx && tc.txBase.tables != nil {
 		tc.restore(tc.txBase)
+	}
+	if tc.portals != nil {
+		tc.portals.Reset()
+		tc.portals = nil
 	}
 	tc.inTx = false
 	tc.txReadOnly = false
@@ -415,6 +433,10 @@ func (tc *tempCatalog) discardAll() {
 	clear(tc.sequences)
 	tc.txBase = tempCatalogSnapshot{}
 	tc.savepoints = nil
+	if tc.portals != nil {
+		tc.portals.Reset()
+		tc.portals = nil
+	}
 	tc.inTx = false
 	tc.txReadOnly = false
 	tc.seqMu.Lock()

@@ -316,3 +316,106 @@ func TestSchemaJobDurableHistory(t *testing.T) {
 		}
 	}
 }
+
+func remoteReport(t testing.TB) (*vibedb.Remote, *vibedb.Prepared, string) {
+	t.Helper()
+	db := nativeTCP(t, vibedb.OpenMemory())
+	ctx := t.Context()
+	for _, text := range []string{"CREATE TABLE tickets(id INTEGER PRIMARY KEY, label TEXT)", "INSERT INTO tickets(id,label) VALUES (1,'one'),(2,'two')",
+		`CREATE PROCEDURE list_tickets(INOUT ids REFCURSOR, OUT empty_set REFCURSOR, OUT details REFCURSOR) LANGUAGE plpgsql AS $$
+ BEGIN
+  OPEN details FOR SELECT id,label FROM tickets ORDER BY id;
+  OPEN ids FOR SELECT id FROM tickets ORDER BY id;
+  OPEN empty_set FOR SELECT label FROM tickets WHERE id=99;
+ END; $$`} {
+		if _, err := db.Exec(ctx, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const sql = `CALL list_tickets('a"b',NULL,NULL)`
+	p, err := db.Prepare(ctx, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	return db, p, sql
+}
+
+func TestRemoteProcedureResultSets(t *testing.T) {
+	db, p, sql := remoteReport(t)
+	ctx := t.Context()
+	var err error
+	for _, prepared := range []bool{false, true, true} {
+		if err = db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		var rows vibedb.Cursor
+		if prepared {
+			err = p.QueryInto(ctx, nil, &rows)
+		} else {
+			err = db.QueryInto(ctx, sql, nil, &rows)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, n := range []int{1, 2, 0, 2} {
+			if i != 0 {
+				if ok, err := rows.NextResultSet(); !ok || err != nil {
+					t.Fatalf("set %d: %t %v", i, ok, err)
+				}
+			}
+			if got := len(rows.Columns()); got != []int{3, 1, 1, 2}[i] {
+				t.Fatalf("set %d columns: %v", i, rows.Columns())
+			}
+			seen := 0
+			for rows.Next() {
+				seen++
+				if i == 3 && seen == 2 {
+					if value, _ := rows.Cell(1).Text(); value != "two" {
+						t.Fatalf("bad row %q", value)
+					}
+				}
+			}
+			if seen != n {
+				t.Fatalf("set %d: %d rows", i, seen)
+			}
+		}
+		if ok, err := rows.NextResultSet(); ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		if err = rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRemoteProcedureResultSets(b *testing.B) {
+	db, p, _ := remoteReport(b)
+	ctx := b.Context()
+	var c vibedb.Cursor
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		if err := p.QueryInto(ctx, nil, &c); err != nil {
+			b.Fatal(err)
+		}
+		for set := 0; set < 4; set++ {
+			for c.Next() {
+			}
+			if ok, err := c.NextResultSet(); err != nil || ok != (set < 3) {
+				b.Fatal(set, err)
+			}
+		}
+		if err := c.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := db.Rollback(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

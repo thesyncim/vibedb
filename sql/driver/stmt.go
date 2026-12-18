@@ -17,6 +17,7 @@ import (
 )
 
 type stmt struct {
+	portal          *PortalCommand
 	transitionChild *tableMeta
 	triggerPlan     *localTriggerPlan
 	conn            *conn
@@ -228,6 +229,9 @@ func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
 	}
+	if s.portal != nil && s.portal.IsClose {
+		return s.checkArgumentCount(got)
+	}
 	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig || s.tree.Kind == sqlast.KindComment || s.tree.Kind == sqlast.KindAlterOwner || s.tree.Kind == sqlast.KindCreatePropertyGraph || s.tree.Kind == sqlast.KindDropPropertyGraph) {
 		return s.checkArgumentCount(got)
 	}
@@ -373,7 +377,7 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 		}
 		return s.queryMutationCTEArgs(backgroundContext, args)
 	}
-	if s.query == nil && !s.explain && s.outputProcedure() == nil {
+	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(values)); err != nil {
@@ -415,7 +419,7 @@ func (s *stmt) QueryContext(
 		}
 		return s.queryMutationCTEArgs(ctx, args)
 	}
-	if s.query == nil && !s.explain && s.outputProcedure() == nil {
+	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(values)); err != nil {
@@ -492,7 +496,7 @@ func (s *stmt) queryRowsCandidates(
 		}
 		return s.queryMutationCTEArgs(ctx, args)
 	}
-	if s.query == nil && !s.explain && s.outputProcedure() == nil {
+	if s.query == nil && !s.explain && s.outputProcedure() == nil && (s.portal == nil || s.portal.IsClose) {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
@@ -511,10 +515,19 @@ func (s *stmt) queryRowsCandidates(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
+	if s.portal != nil {
+		cur, err := s.portal.Fetch(&s.conn.portals, &s.conn.exec)
+		if err != nil {
+			return nil, err
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, cur, nil), nil
+	}
 	if s.outputProcedure() != nil {
 		if candidateRead || s.conn.pointRead != nil {
 			return nil, errors.New("CALL does not accept candidate reads")
 		}
+		firstPortal := len(s.conn.portals.entries)
 		if _, err := s.execCall(ctx, args, &s.conn.exec); err != nil {
 			return nil, err
 		}
@@ -523,7 +536,13 @@ func (s *stmt) queryRowsCandidates(
 			return nil, err
 		}
 		s.conn.open = true
-		return s.conn.resetRows(s, cur, nil), nil
+		r := s.conn.resetRows(s, cur, nil)
+		// CALL appends exports in declaration order. The connection
+		// cannot modify the registry until the result is closed.
+		if len(s.conn.portals.entries) > firstPortal {
+			r.pendingPortals = s.conn.portals.entries[firstPortal:]
+		}
+		return r, nil
 	}
 	if s.conn.pointRead != nil {
 		return s.queryPointExecution(ctx, args, primaryPaths, candidateKeys)
@@ -1771,6 +1790,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	}
 	if s.conn.open {
 		return nil, errors.New("vibedb: close the current rows before executing another statement on this connection")
+	}
+	if s.portal != nil && s.portal.IsClose {
+		return sqldriver.RowsAffected(0), s.portal.Close(&s.conn.portals)
 	}
 	if s.tree != nil && (s.tree.Kind == sqlast.KindSetRole || s.tree.Kind == sqlast.KindResetRole) {
 		return s.conn.execRBACStatement(ctx, s.tree)

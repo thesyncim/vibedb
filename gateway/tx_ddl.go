@@ -172,8 +172,9 @@ type sessionDDLState struct {
 }
 
 type sessionDDLSavepoint struct {
-	name  string
-	state *sessionDDLState // nil means no DDL had occurred at this savepoint
+	portalMark uint64
+	name       string
+	state      *sessionDDLState // nil means no DDL had occurred at this savepoint
 }
 
 func (st *sessionDDLState) clone() *sessionDDLState {

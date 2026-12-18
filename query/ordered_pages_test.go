@@ -147,3 +147,91 @@ func TestOrderedPagesFailures(t *testing.T) {
 		})
 	}
 }
+
+func newOrderReuseFixture(t testing.TB) func() {
+	t.Helper()
+	st, err := PrepareStatement("SELECT id FROM msgs ORDER BY id DESC LIMIT 10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Release)
+	var e Exec
+	t.Cleanup(e.Release)
+	var pages OrderedPages
+	var seg store.Segment
+	for i := range 32 {
+		if _, err := seg.Append([]byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func() {
+		for range 8 {
+			if err := pages.Add(st, &e, &seg, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, ok, err := pages.Next(&e, 32)
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for c.Next() {
+			x, ok := c.Cell(0).Float64()
+			if !ok || x != float64(31-n/8) {
+				t.Fatalf("invalid result %d: %v", n, x)
+			}
+			n++
+		}
+		if n != 10 {
+			t.Fatal(n)
+		}
+		if err := pages.ResetForReuse(64 << 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOrderedPagesReuse(t *testing.T) {
+	run := newOrderReuseFixture(t)
+	for range 4 {
+		run()
+	}
+	if n := testing.AllocsPerRun(100, run); n != 0 {
+		t.Fatalf("warm sort allocations %v", n)
+	}
+}
+
+func BenchmarkOrderedPagesReuse(b *testing.B) {
+	run := newOrderReuseFixture(b)
+	for range 4 {
+		run()
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}
+
+func TestOrderedPagesReuseCapacity(t *testing.T) {
+	// Even a zero-length slice may retain old page pointers beyond its end.
+	v := scalar{raw: []byte("payload")}
+	heads := []scalar{v, v}
+	rows := []fileRow{{values: heads}}
+	pages := OrderedPages{
+		buf: []scalar{v}, rows: rows[:0],
+		arena: fileArena{heads: heads[:0], bytes: make([]byte, 0, 128)},
+		spare: fileArena{heads: []scalar{v}, bytes: make([]byte, 0, 128)},
+	}
+	if err := pages.ResetForReuse(4096); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].values != nil || heads[1].raw != nil || pages.spare.heads[:1][0].raw != nil || pages.buf[:1][0].raw != nil {
+		t.Fatal("retained pointers from previous sort")
+	}
+	if err := pages.ResetForReuse(255); err != nil {
+		t.Fatal(err)
+	}
+	if pages.buf != nil || pages.rows != nil || pages.arena.bytes != nil || pages.spare.bytes != nil || pages.arena.heads != nil || pages.spare.heads != nil {
+		t.Fatal("retained oversized buffers")
+	}
+}

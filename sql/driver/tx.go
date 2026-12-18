@@ -3295,6 +3295,7 @@ func (t *tx) finish() {
 	t.releaseSnapshots()
 	if t.conn != nil {
 		connection := t.conn
+		connection.portals.Reset()
 		if len(t.rowLocks) > 0 && connection.db != nil {
 			connection.db.rowLocks.releaseOwner(t)
 		}

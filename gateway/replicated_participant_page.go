@@ -131,7 +131,7 @@ func (s *ReplicatedShardParticipantStore) ScanKeyPage(ctx context.Context, group
 	defer g.mu.Unlock()
 	for _, k := range page {
 		if k.kind != replicatedKeyKindUnknown {
-			g.getOrCreateKey(k.key).scalarKind = k.kind
+			g.setScalarKind(g.getOrCreateKey(k.key), k.kind)
 		}
 	}
 	page, err = g.mergePageHistory(ctx, page, string(prefix), after, limit, len(scan.pkCols) > 1)
@@ -157,37 +157,17 @@ func (g *replicatedParticipantGroup) mergePageHistory(ctx context.Context, page 
 			g.pageOrder = buf[:0]
 		}
 	}()
-	count := 0
-	for key, idx := range g.keyIdx {
-		count++
-		if count%256 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+	cur := g.seekHistory(prefix, after)
+	for ks := cur.next(g, prefix); ks != nil; ks = cur.next(g, prefix) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		ks := &g.keyStates[idx]
-		if (ks.chain.Len() == 0 && ks.activeIntentTxn == 0) || !strings.HasPrefix(key, prefix) {
-			continue
+		key := ks.history.key
+		buf = ks.historyOrder(buf[:0])
+		if len(page) == limit && bytes.Compare(buf, page[limit-1].order) >= 0 {
+			break
 		}
-		pk := key[len(prefix):]
-		if composite {
-			if len(pk) < 2 || pk[0] != 0 {
-				continue
-			}
-			buf = append(buf[:0], pk[1:]...)
-		} else {
-			var ok bool
-			if ks.scalarKind != replicatedKeyKindString {
-				buf, ok = orderedkey.AppendNumberString(buf[:0], pk, orderedkey.Ascending)
-			}
-			if !ok {
-				buf, ok = orderedkey.AppendStringString(buf[:0], pk, orderedkey.Ascending)
-			}
-			if !ok {
-				return nil, orderedkey.ErrMalformedKey
-			}
-		}
-		if bytes.Compare(buf, after) <= 0 || len(page) == limit && bytes.Compare(buf, page[limit-1].order) >= 0 {
+		if composite && (len(key) <= len(prefix)+1 || key[len(prefix)] != 0) {
 			continue
 		}
 		pos, found := slices.BinarySearchFunc(page, buf, func(k participantPageKey, order []byte) int { return bytes.Compare(k.order, order) })

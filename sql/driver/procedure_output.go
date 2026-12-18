@@ -21,7 +21,7 @@ func (p *Procedure) AppendOutputSchema(dst []query.OutputColumn) []query.OutputC
 		}
 		typ, rep := query.TypeNumber, query.OutputSQLInt8
 		switch param.Type {
-		case "TEXT":
+		case "TEXT", "REFCURSOR":
 			typ, rep = query.TypeString, query.OutputSQLText
 		case "BOOLEAN":
 			typ, rep = query.TypeBool, query.OutputSQLBool

@@ -202,7 +202,7 @@ func (s *Statement) buildWindow(w *statementWindow, args []any) error {
 		if ordinal < 0 || ordinal >= len(w.ordinalSpec) {
 			return fmt.Errorf("query: window ORDER BY path has no input column")
 		}
-		direction := sqlOrderDirection(term.Desc, term.Nulls)
+		direction := sqlOrderDirection(term.Desc, windowNullPlacement(term.Desc, term.Nulls))
 		s.q.orderBy = append(s.q.orderBy, orderSpec{
 			path: w.ordinalSpec[ordinal], dir: direction,
 		})

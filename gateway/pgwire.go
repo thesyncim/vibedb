@@ -246,6 +246,8 @@ func resetSavepointStack[T any](stack []T) []T {
 }
 
 type postgresSession struct {
+	idleStream *distributedRowStream
+	portals    driver.PortalRegistry
 	// An explicit transaction may overlap internal reads or DDL replay.
 	// Allocate each workspace only when the connection first needs it.
 	explicitTx, autocommitTx *DistributedTxWorkspace
@@ -577,6 +579,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	return nil
 }
 func (s *postgresSession) Commit(ctx context.Context) (err error) {
+	s.portals.Reset()
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
@@ -692,6 +695,7 @@ func commitWriteFailure(ctx context.Context, err error) error {
 	return postgresWriteFailure(ctx, err, false)
 }
 func (s *postgresSession) Rollback(ctx context.Context) error {
+	s.portals.Reset()
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
@@ -742,8 +746,9 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 			return err
 		}
 		s.ddlSavepoints = append(s.ddlSavepoints, sessionDDLSavepoint{
-			name:  name,
-			state: s.txDDL.clone(),
+			portalMark: s.portals.Mark(),
+			name:       name,
+			state:      s.txDDL.clone(),
 		})
 		return nil
 	}
@@ -759,8 +764,9 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 		return err
 	}
 	s.ddlSavepoints = append(s.ddlSavepoints, sessionDDLSavepoint{
-		name:  name,
-		state: s.txDDL.clone(),
+		portalMark: s.portals.Mark(),
+		name:       name,
+		state:      s.txDDL.clone(),
 	})
 	return nil
 }
@@ -815,6 +821,7 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 	restoreDDL := func() {
 		for j := len(s.ddlSavepoints) - 1; j >= 0; j-- {
 			if s.ddlSavepoints[j].name == name {
+				s.portals.RollbackTo(s.ddlSavepoints[j].portalMark)
 				s.txDDL = s.ddlSavepoints[j].state.clone()
 				if s.txDDL != nil {
 					s.txDDL.epoch++
@@ -846,6 +853,7 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 	return fmt.Errorf("%w: %q", driver.ErrSavepointNotFound, name)
 }
 func (s *postgresSession) Close() error {
+	s.portals.Reset()
 	s.Cancel()
 	s.liveGraphs = nil
 	s.txDDL = nil
@@ -1084,6 +1092,11 @@ func (s *postgresSession) prepare(
 	// retained routing must share an owned, immutable SQL identity. Cache hits
 	// above already own their text and need no additional copy.
 	text = strings.Clone(text)
+	if cmd, ok, err := driver.ParsePortalCommand(text); err != nil {
+		return nil, err
+	} else if ok {
+		return s.preparePortal(cmd)
+	}
 	cacheText := text
 	if rewritten, ok := rewriteInfoSchemaSequencesSQL(text); ok {
 		text = rewritten
@@ -1475,6 +1488,10 @@ func (p *postgresStatement) AppendSchema(dst []query.OutputColumn) []query.Outpu
 	return out
 }
 func (p *postgresStatement) Close() error {
+	if idle := p.session.idleStream; idle != nil && idle.stmt == p {
+		idle.exec.Release()
+		p.session.idleStream = nil
+	}
 	if p.pageJoin != nil {
 		p.pageJoin.Release()
 		p.pageJoin = nil

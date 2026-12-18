@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -274,6 +275,7 @@ func (r *Remote) Exec(ctx context.Context, text string, args ...any) (Result, er
 }
 
 type remotePlan struct {
+	sets []string
 	descriptor
 	owner  *Remote
 	handle *Prepared
@@ -419,6 +421,19 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 			r.cells[j*rows+i] = cell
 		}
 	}
+	if len(b) > 0 {
+		count := b.u32()
+		if count == 0 || count > 8 || rows != 1 || r.state != driver.SessionInTransaction {
+			return query.Cursor{}, r.abort(ErrRemoteProtocol)
+		}
+		for range count {
+			name := b.bytes()
+			if len(name) == 0 {
+				return query.Cursor{}, r.abort(ErrRemoteProtocol)
+			}
+			p.sets = append(p.sets, string(name))
+		}
+	}
 	if !b.done() {
 		return query.Cursor{}, r.abort(ErrRemoteProtocol)
 	}
@@ -428,7 +443,26 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 	}
 	return cur, err
 }
+func (p *remotePlan) PendingResultSets() []string { return p.sets }
+
+func (p *remotePlan) FetchResultSet(ctx context.Context, name string) (query.Cursor, []string, []query.OutputColumn, error) {
+	r := p.owner
+	if r.active != p {
+		return query.Cursor{}, nil, nil, driver.ErrCursorOpen
+	}
+	// Keep the original CALL descriptor intact across differently shaped
+	// results. The active lease stays with the original prepared statement.
+	next := remotePlan{owner: r, text: `FETCH ALL FROM "` + strings.ReplaceAll(name, `"`, `""`) + `"`}
+	r.active = nil
+	clear(r.cells)
+	clear(r.result.Columns)
+	cur, err := next.QuerySnapshot(ctx, nil)
+	r.active = p
+	return cur, next.Names, next.Schema, err
+}
+
 func (p *remotePlan) ReleaseRows() error {
+	p.sets = nil
 	r := p.owner
 	r.active = nil
 	clear(r.cells)
