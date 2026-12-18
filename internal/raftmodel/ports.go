@@ -286,6 +286,9 @@ type Publication struct {
 // publication so retry does not reapply it.
 // Normal entry data, configuration state, and snapshots are borrowed only for
 // the duration of the call and must not be mutated or retained.
+//
+// ApplyNormal may return ErrApplyDeferred, with no state change, for an entry
+// it cannot apply until ReplaceStateMachine installs its successor.
 type StateMachine interface {
 	Applied() uint64
 	Published() Publication

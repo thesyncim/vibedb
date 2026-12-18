@@ -212,14 +212,45 @@ func (n *Node) BeginPipelinedApply(taskID uint64, entries []*pb.Entry) error {
 	if n.settlementCount != 0 {
 		return ErrAppliedSettlementPending
 	}
+	if first := entries[0]; first == nil || n.published.Applied == math.MaxUint64 ||
+		first.GetIndex() != n.published.Applied+1 {
+		return errors.New("raftmodel: pipelined apply task is not contiguous with publication")
+	}
 	n.ready = raft.Ready{CommittedEntries: entries}
 	n.readyID = taskID
 	n.entryPos = 0
+	n.applyDeferred = false
 	if hasConfigurationEntry(entries) {
 		n.pendingConfChange = true
 	}
 	n.phase = PhaseSnapshotInstalled
 	return nil
+}
+
+// SuspendPipelinedApply ends the current task at the entry its state machine
+// deferred, returning the Node to PhaseIdle so protocol input, appends, and
+// elections continue while apply waits. consumed is the number of the task's
+// entries already applied; the caller must later begin a task starting at the
+// deferred entry, after ReplaceStateMachine installs the machine that can
+// apply it. No entry is skipped: Node's publication stays at the last applied
+// entry and the next BeginPipelinedApply must continue from exactly there.
+func (n *Node) SuspendPipelinedApply() (consumed int, err error) {
+	if n == nil || !n.async {
+		return 0, errors.New("raftmodel: pipelined apply requires an asynchronous Node")
+	}
+	if err := n.requirePhase("SuspendPipelinedApply", PhaseSnapshotInstalled); err != nil {
+		return 0, err
+	}
+	if !n.applyDeferred || n.settlementCount != 0 || n.entryPos >= len(n.ready.CommittedEntries) {
+		return 0, errors.New("raftmodel: no deferred apply to suspend")
+	}
+	consumed = n.entryPos
+	n.applyDeferred = false
+	n.ready = raft.Ready{}
+	n.readyID = 0
+	n.entryPos = 0
+	n.phase = PhaseIdle
+	return consumed, nil
 }
 
 // FinishPipelinedApply releases a completely applied and settled local task.

@@ -29,12 +29,15 @@ type Node struct {
 	// StableStore (see FreezeStorage).
 	frozen *frozenStorage
 
-	phase              Phase
-	ready              raft.Ready
-	readyID            uint64
-	readySeq           uint64
-	messagePos         int
-	entryPos           int
+	phase      Phase
+	ready      raft.Ready
+	readyID    uint64
+	readySeq   uint64
+	messagePos int
+	entryPos   int
+	// applyDeferred records that the state machine deferred the entry at
+	// entryPos without changing its publication.
+	applyDeferred      bool
 	readPos            int
 	snapshotBaseProbes []snapshotBaseProbe
 	failure            error
@@ -900,6 +903,7 @@ func (n *Node) ApplyNextBatch(workspace *NormalApplyBatchWorkspace) (ApplyBatchR
 		return ApplyBatchResult{}, nil
 	}
 
+	n.applyDeferred = false
 	start := n.entryPos
 	first := n.ready.CommittedEntries[start]
 	batchMachine, canBatch := n.machine.(NormalBatchStateMachine)
@@ -924,6 +928,9 @@ func (n *Node) ApplyNextBatch(workspace *NormalApplyBatchWorkspace) (ApplyBatchR
 				workspace.completions.Reset()
 				clear(entries)
 				clear(witnesses)
+				if errors.Is(err, ErrApplyDeferred) && applied == 0 && publication == (Publication{}) {
+					return ApplyBatchResult{}, n.deferApply(first.GetIndex(), nil)
+				}
 				return ApplyBatchResult{}, n.fail(PhaseEntriesApplied, first.GetIndex(), err)
 			}
 			if applied < 0 || applied > count {
@@ -1705,6 +1712,9 @@ func (n *Node) applyEntry(entry *pb.Entry) error {
 			pub, err = n.machine.ApplyNormal(meta, command)
 		}
 		if err != nil {
+			if errors.Is(err, ErrApplyDeferred) && pub == (Publication{}) {
+				return n.deferApply(meta.Index, completion)
+			}
 			return n.fail(PhaseEntriesApplied, meta.Index, err)
 		}
 		if len(completion) > MaxNormalApplyCompletionBytes || cap(completion) > MaxNormalApplyCompletionBytes ||
@@ -1754,6 +1764,19 @@ func (n *Node) applyEntry(entry *pb.Entry) error {
 		return n.fail(PhaseEntriesApplied, meta.Index, fmt.Errorf("unknown committed entry type %d", entry.GetType()))
 	}
 	return nil
+}
+
+// deferApply accepts a state machine's refusal to apply the normal entry at
+// index only when that refusal is provably side-effect free: no completion and
+// an unchanged applied publication. The entry stays at entryPos, so it can
+// neither be skipped nor be observed as applied.
+func (n *Node) deferApply(index uint64, completion []byte) error {
+	if len(completion) != 0 || n.machine.Applied() != n.published.Applied ||
+		!equalPublication(n.machine.Published(), n.published) {
+		return n.fail(PhaseEntriesApplied, index, errors.New("deferred apply changed publication"))
+	}
+	n.applyDeferred = true
+	return ErrApplyDeferred
 }
 
 func (n *Node) recordAppliedTerm(term uint64) {
