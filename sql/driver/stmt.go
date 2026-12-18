@@ -641,6 +641,9 @@ func (s *stmt) queryRowsCandidates(
 			cursor, err = s.conn.preparedMutationReturningContext(
 				ctx, s, args,
 			)
+			if err != nil && errors.Is(err, durable.ErrBatchTooLarge) && s.stagedAutocommitEligible(0) {
+				cursor, err = s.queryStagedAutocommit(ctx, args)
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -1960,9 +1963,8 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		}
 		return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 	}
-	before, staged := s.stagedAutocommitTarget(catalogJobID)
 	res, err := s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
-	if staged && errors.Is(err, durable.ErrBatchTooLarge) && s.stagedAutocommitUnpublished(before) {
+	if err != nil && errors.Is(err, durable.ErrBatchTooLarge) && s.stagedAutocommitEligible(catalogJobID) {
 		return s.execStagedAutocommit(ctx, args)
 	}
 	return res, err
