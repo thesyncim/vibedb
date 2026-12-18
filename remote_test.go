@@ -3,6 +3,7 @@ package vibedb_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"testing"
@@ -406,11 +407,17 @@ func TestRemoteProcedureResultSets(t *testing.T) {
 }
 
 func runRemoteReport(b *testing.B, ctx context.Context, db *vibedb.Remote, p *vibedb.Prepared, c *vibedb.Cursor) {
-	if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+	if err := executeRemoteReport(ctx, db, p, c); err != nil {
 		b.Fatal(err)
 	}
+}
+
+func executeRemoteReport(ctx context.Context, db *vibedb.Remote, p *vibedb.Prepared, c *vibedb.Cursor) error {
+	if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+		return err
+	}
 	if err := p.QueryInto(ctx, nil, c); err != nil {
-		b.Fatal(err)
+		return err
 	}
 	for set := 0; set < 4; set++ {
 		n := 0
@@ -418,18 +425,32 @@ func runRemoteReport(b *testing.B, ctx context.Context, db *vibedb.Remote, p *vi
 			n++
 		}
 		if n != [4]int{1, 2, 0, 2}[set] {
-			b.Fatalf("set %d returned %d rows", set, n)
+			return fmt.Errorf("set %d returned %d rows", set, n)
 		}
 		if ok, err := c.NextResultSet(); err != nil || ok != (set < 3) {
-			b.Fatal(set, err)
+			return fmt.Errorf("set %d next=%t: %v", set, ok, err)
 		}
 	}
 	if err := c.Close(); err != nil {
-		b.Fatal(err)
+		return err
 	}
 	if err := db.Rollback(ctx); err != nil {
-		b.Fatal(err)
+		return err
 	}
+	return nil
+}
+
+// One iteration includes eight independently prepared loopback transactions.
+// Keep workers alive across batches and include their synchronization.
+func BenchmarkRemoteReportsConcurrent(b *testing.B) {
+	ctx := b.Context()
+	var sessions [8]*vibedb.Remote
+	var plans [8]*vibedb.Prepared
+	var cursors [8]vibedb.Cursor
+	for i := range sessions {
+		sessions[i], plans[i], _ = remoteReport(b)
+	}
+	benchalloc.Concurrent(b, len(sessions), func(i int) error { return executeRemoteReport(ctx, sessions[i], plans[i], &cursors[i]) })
 }
 
 func BenchmarkRemoteProcedureResultSets(b *testing.B) { benchmarkRemoteProcedureResultSets(b, false) }
@@ -450,8 +471,11 @@ func benchmarkRemoteProcedureResultSets(b *testing.B, warm bool) {
 func BenchmarkRemoteProcedureResultSetsCold(b *testing.B) {
 	ctx := b.Context()
 	b.ReportAllocs()
-	for b.Loop() {
-		b.StopTimer()
+	// Keep the clock stopped across teardown and setup. B.Loop requires
+	// restarting it after close, counting work outside the transaction.
+	b.StopTimer()
+	b.ResetTimer()
+	for range b.N {
 		db, closeRemote := openNativeTCP(b, vibedb.OpenMemory())
 		p, _ := prepareRemoteReport(b, db)
 		var c vibedb.Cursor
@@ -462,7 +486,6 @@ func BenchmarkRemoteProcedureResultSetsCold(b *testing.B) {
 			b.Fatal(err)
 		}
 		closeRemote()
-		b.StartTimer()
 	}
 }
 

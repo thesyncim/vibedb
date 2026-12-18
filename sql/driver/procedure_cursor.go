@@ -3,8 +3,9 @@ package driver
 import (
 	"context"
 	"errors"
-	"sync/atomic"
+	"slices"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -13,11 +14,11 @@ import (
 // detaches the projection before releasing its statement, so later DML and
 // other OPENs on the same connection cannot change its snapshot.
 type ProcedureCursors struct {
-	Registry  *PortalRegistry
-	slots     []procedurePortal
-	ownsFirst bool
-	depth     int
-	bytes     int64
+	Registry *PortalRegistry
+	slots    []procedurePortal
+	local    *localPortalScratch
+	depth    int
+	bytes    int64
 }
 
 type portalPrefix struct {
@@ -25,12 +26,21 @@ type portalPrefix struct {
 	data  [4096]byte
 }
 
-// A detached procedure-local snapshot can borrow one process-wide
-// slot. Transaction-scoped exports always use independently owned slots.
-var firstPortalBusy atomic.Bool
-var firstPortal firstPortalScratch
+// A detached procedure-local snapshot can borrow a cleared scratch slot.
+// Transaction-scoped exports always use independently owned slots.
+var localPortals scratchlease.WithFirst[localPortalScratch]
 
-type firstPortalScratch struct {
+// Keep only detached column headers. A wider outlier is owned by the
+// invocation so an idle slot cannot pin an arbitrarily large projection.
+type portalMetadata struct {
+	columns []string
+	schema  []query.OutputColumn
+}
+
+var wideHeaders scratchlease.Pool[portalMetadata]
+
+type localPortalScratch struct {
+	wide    *portalMetadata
 	slot    [1]procedurePortal
 	columns [2]string
 	schema  [2]query.OutputColumn
@@ -39,15 +49,8 @@ type firstPortalScratch struct {
 	spool   query.PortalSpool
 }
 
-var firstPrefix portalPrefix
-
-func init() { portalPrefixes.Store(&firstPrefix) }
-
-var portalPrefixes atomic.Pointer[portalPrefix]
-
-// Fresh calls can reuse a single closed cursor and its bounded buffers.
-// Multi-cursor calls keep their own slot array to avoid pool contention.
-var singlePortalSlots atomic.Pointer[[1]procedurePortal]
+var portalPrefixes scratchlease.WithFirst[portalPrefix]
+var singlePortalSlots scratchlease.Pool[[1]procedurePortal]
 
 type procedurePortal struct {
 	prefix              *portalPrefix
@@ -82,9 +85,7 @@ func (p *procedurePortal) Cell(i int) query.Cell {
 func (p *procedurePortal) Next() bool { p.position++; return p.position <= p.rowCount }
 func (p *procedurePortal) releasePrefix() {
 	if p.prefix != nil {
-		clear(p.prefix.cells[:])
-		clear(p.prefix.data[:])
-		portalPrefixes.CompareAndSwap(nil, p.prefix)
+		portalPrefixes.Release(p.prefix)
 		p.prefix = nil
 		p.cells = nil
 		p.data = nil
@@ -152,13 +153,24 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 				slots = new([4]procedurePortal)
 			}
 			s.slots = slots[:1]
-		} else if cap(s.slots) == 0 && s.Registry == nil && firstPortalBusy.CompareAndSwap(false, true) {
-			f := &firstPortal
-			s.ownsFirst = true
+		} else if cap(s.slots) == 0 && s.Registry == nil {
+			f := localPortals.Acquire()
+			s.local = f
 			f.slot[0] = procedurePortal{columns: f.columns[:0], schema: f.schema[:0], cells: f.cells[:0], data: f.data[:0], spareSpool: &f.spool}
+			if n := max(len(columns), len(schema)); n > 2 && n <= 256 {
+				h := wideHeaders.Get()
+				if h == nil {
+					h = new(portalMetadata)
+				}
+				h.columns = slices.Grow(h.columns[:0], len(columns))
+				h.schema = slices.Grow(h.schema[:0], len(schema))
+				f.wide = h
+				f.slot[0].columns = h.columns
+				f.slot[0].schema = h.schema
+			}
 			s.slots = f.slot[:]
 		} else if cap(s.slots) == 0 {
-			slots := singlePortalSlots.Swap(nil)
+			slots := singlePortalSlots.Get()
 			if slots == nil {
 				slots = new([1]procedurePortal)
 			}
@@ -231,10 +243,7 @@ func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) e
 	columns := p.columns
 	start := len(p.cells)
 	if p.spill == nil && start+len(columns) > cap(p.cells) && p.prefix == nil && start+len(columns) <= 256 {
-		p.prefix = portalPrefixes.Swap(nil)
-		if p.prefix == nil {
-			p.prefix = new(portalPrefix)
-		}
+		p.prefix = portalPrefixes.Acquire()
 		// Narrow portal metadata can still own the old cell array.
 		old := p.cells
 		p.cells = append(p.prefix.cells[:0], old...)
@@ -304,16 +313,20 @@ func (s *ProcedureCursors) ResetCursors() {
 	for i := range s.slots {
 		s.closePortal(&s.slots[i])
 	}
-	if s.ownsFirst {
+	if s.local != nil {
 		// A generated name is separately allocated and can outlive CALL.
 		s.slots = nil
-		s.ownsFirst = false
-		firstPortal = firstPortalScratch{}
-		firstPortalBusy.Store(false)
+		if h := s.local.wide; h != nil {
+			clear(h.columns[:cap(h.columns)])
+			clear(h.schema[:cap(h.schema)])
+			wideHeaders.Put(h)
+		}
+		localPortals.Release(s.local)
+		s.local = nil
 	} else if cap(s.slots) == 1 {
 		// Generated names can still be borrowed by output parameters.
 		s.slots[0].namebuf = nil
-		singlePortalSlots.CompareAndSwap(nil, (*[1]procedurePortal)(s.slots))
+		singlePortalSlots.Put((*[1]procedurePortal)(s.slots))
 		s.slots = nil
 	} else if cap(s.slots) == 4 && s.Registry != nil && s.Registry.buffers != nil {
 		slots := (*[4]procedurePortal)(s.slots[:4])

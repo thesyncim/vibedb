@@ -147,7 +147,7 @@ func TestPortalSpoolReuseAfterClose(t *testing.T) {
 // Force more concurrent spills than the handle cache can hold. A later
 // snapshot must start at offset zero with no trace of the larger one.
 func TestPortalSpoolEmptyOnReuse(t *testing.T) {
-	var spools [4]PortalSpool
+	var spools [maxIdlePortalFiles/2 + 1]PortalSpool
 	for i := range spools {
 		s := &spools[i]
 		defer s.Close()

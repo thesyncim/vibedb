@@ -1,0 +1,63 @@
+// Package scratchlease holds a bounded number of idle scratch buffers.
+// A checked-out buffer always belongs to a single caller.
+package scratchlease
+
+import "sync/atomic"
+
+// Pool retains up to eight idle pointers. Its zero value is empty.
+// Like sync.Pool it must not be copied after first use.
+type Pool[T any] struct {
+	idle [8]atomic.Pointer[T]
+}
+
+// Get takes an idle buffer or returns nil without waiting.
+func (p *Pool[T]) Get() *T {
+	for i := range p.idle {
+		if v := p.idle[i].Load(); v != nil && p.idle[i].CompareAndSwap(v, nil) {
+			return v
+		}
+	}
+	return nil
+}
+
+// Put releases a buffer. The caller must detach all borrowed data first.
+// A false result means the pool declined to retain the buffer.
+func (p *Pool[T]) Put(t *T) bool {
+	if t == nil {
+		return false
+	}
+	for i := range p.idle {
+		if p.idle[i].Load() == nil && p.idle[i].CompareAndSwap(nil, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// WithFirst provides one zero-initialized buffer and bounded dynamic
+// overflow. Use it for small, fixed layouts that can be reset by zeroing.
+type WithFirst[T any] struct {
+	first T
+	busy  atomic.Bool
+	spare Pool[T]
+}
+
+func (l *WithFirst[T]) Acquire() *T {
+	if !l.busy.Load() && l.busy.CompareAndSwap(false, true) {
+		return &l.first
+	}
+	if b := l.spare.Get(); b != nil {
+		return b
+	}
+	return new(T)
+}
+
+func (l *WithFirst[T]) Release(b *T) {
+	var zero T
+	*b = zero
+	if b == &l.first {
+		l.busy.Store(false)
+	} else {
+		l.spare.Put(b)
+	}
+}

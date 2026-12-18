@@ -1318,7 +1318,6 @@ func (c *conn) Close() error {
 		_ = c.tx.Rollback()
 	}
 	c.releaseSessionGraphs()
-	c.returnPortalBuffers()
 	c.exec.Release()
 	c.releaseJoinIndexSource()
 	snapshotErr := c.joinSnapshot.Close()
