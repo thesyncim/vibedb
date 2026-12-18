@@ -2,12 +2,10 @@
 
 [Documentation](README.md) · [Transactions](transactions.md) · [File format](format.md)
 
-Do you need the storage packages at all? Usually not. Start with a
-[SQL session](api/sql.md) if you want tables, constraints and prepared
-queries. Reach for the lower-level Go packages when you need ordered
-keys, raw values or snapshots you control. The price is that you own
-every lifetime: the most important difference between the layers is who
-keeps an old version alive, and who must release it.
+Start with a [SQL session](api/sql.md) if you need tables, constraints
+and prepared queries. Use the lower-level Go packages when you need to
+work directly with ordered keys, raw values or snapshots. The most
+important difference is who keeps an old version alive.
 
 ## Ownership layers
 
@@ -46,58 +44,6 @@ tables and up to 64 keys and 16,793,600 bytes per table.
 Use `durable.OpenDatabase(dir, opts)` for a directory of tables. It
 manages hex-encoded filenames, redo journals and the transaction
 decision log. Treat that directory as one [recovery unit](format.md#recovery-unit).
-
-This function writes a train, pins a snapshot, sells a seat and reads
-both versions. Pass it a directory path that does not hold other files.
-
-```go
-func sellOneSeat(dir string) (err error) {
-	db, err := durable.OpenDatabase(dir, durable.DatabaseOptions{})
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-
-	trains, err := db.CreateTable("trains", durable.Options{})
-	if err != nil {
-		return err
-	}
-	if _, err := trains.Put([]byte("7"), []byte(`{ "to": "Lisbon", "seats": 2 }`)); err != nil {
-		return err
-	}
-
-	// A snapshot pins one version. A later write does not change it.
-	old, err := trains.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, old.Close()) }()
-	if _, err := trains.Put([]byte("7"), []byte(`{ "to": "Lisbon", "seats": 1 }`)); err != nil {
-		return err
-	}
-
-	before, _, err := old.AppendRaw(nil, []byte("7"))
-	if err != nil {
-		return err
-	}
-	now, _, err := trains.AppendRaw(nil, []byte("7"))
-	if err != nil {
-		return err
-	}
-	fmt.Printf("snapshot: %s\ncurrent:  %s\n", before, now)
-	return nil
-}
-```
-
-```text
-snapshot: {"seats":2,"to":"Lisbon"}
-current:  {"seats":1,"to":"Lisbon"}
-```
-
-The values come back in [canonical JSON](document-model.md#canonical-json).
-The directory now holds `c-747261696e73.vjc` and its `.vjc.rjournal`.
-The name is `c-` followed by the hex bytes of `trains`. The deferred
-calls run in the right order: the snapshot closes before the database.
 
 For a single file, pass an empty regular file to `durable.Create` or
 an existing primary to `durable.Open`. Both acquire an exclusive writer
@@ -139,8 +85,6 @@ version even if acquiring the new one fails.
 | `MaxBatchDocuments` | 64 | Distinct keys per update |
 | `MaxBatchBytes` | 16,793,600 | Keys and staged values |
 | `MaxRetiredExtents` | 65,536 | Old extents held for readers |
-| `MaxSnapshotLeases` | 1,024 | Snapshots open at once |
-| `ResidentBytes` | 64 MiB | Preferred page cache budget |
 
 Use `OpaqueValues: true` for arbitrary nonempty bytes. That mode skips
 JSON parsing and excludes schemas and indexes. The default commit policy

@@ -3,27 +3,9 @@
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
 Suppose a train changes destination. One SQL statement changes a row in
-`services`. What that costs depends on where the session runs, which
-indexes include the destination and who else has to agree before the
-commit counts. This page follows the [rail example](../examples/rail/main.go)
-through the engine, first embedded, then on a cluster.
-
-| Session | Who must agree on a commit | Where the change lands |
-| --- | --- | --- |
-| `vibedb.OpenMemory()` | This session | Memory tables, gone at close |
-| `vibedb.Open(path)` | This process, after a sync | A redo journal, then table pages |
-| A cluster gateway | A majority of each Raft group the write touches | Each replica's log, then its durable tables |
-
-## Words used on this page
-
-| Term | Meaning |
-| --- | --- |
-| Session | One caller's connection to the engine. It owns prepared statements and transaction state. |
-| Generation | A version number of one table. Readers pin a generation and keep reading it while writers publish the next. |
-| Raft group | A set of replicas that agree on an ordered log of commands. A group holds a table range, the catalog or the request ledger. |
-| RF3 | Replication factor three: each group has three voting replicas, and two of them make a majority |
-| Gateway | The process that accepts client SQL, plans it and routes work to the groups that own the rows |
-| Request ledger | A replicated record of write requests, so a retry can find out what an earlier attempt did |
+`services`. The cost of that change depends on where the session runs,
+which indexes include the destination and who else needs to agree on the
+commit. Follow the [rail example](../examples/rail/main.go) through the engine.
 
 ## Embedded layers
 

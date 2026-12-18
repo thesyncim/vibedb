@@ -2,16 +2,11 @@
 
 [Documentation](../README.md) · [Contributing](../../CONTRIBUTING.md)
 
-Where do you start when something is wrong? Shrink it first. If a query
-returns the wrong rows, run it three ways.
-
-| The query fails… | Start with |
-| --- | --- |
-| In memory, on disk and after reopening the file | The parser, plan and executor |
-| Only after reopening the file | Recovery |
-| Only through one client | That client's SQL, parameter types and returned column types |
-
-Then use the table below to find the page for your next step.
+If a query returns the wrong rows, first run it against an empty in-memory
+database. Repeat the same steps on disk and after reopening the file. If
+only the last run fails, start with recovery. If all three fail, start
+with the parser, plan and executor. For a failure confined to one client,
+capture its SQL, parameter types and returned column types.
 
 | What you need | Start here |
 | --- | --- |
@@ -24,17 +19,9 @@ Then use the table below to find the page for your next step.
 
 ## Ground rules
 
-Use Go 1.27 or later. Make and CI enable `GOEXPERIMENT=simd`. A direct
-`go test` leaves it off and tests the portable code, so set it yourself
-to match CI. Share the standard cache shown by `go env GOCACHE` across
-checkouts. Keep build caches out of the tree.
-
-```sh
-GOEXPERIMENT=simd go test ./examples/... -count=1
-```
-
-One `ok` line per example means your toolchain works and the documented
-outputs still match.
+Use Go 1.27 or later. Make and CI enable `GOEXPERIMENT=simd`. Set it
+when invoking Go directly. Share the standard cache shown by
+`go env GOCACHE` across checkouts. Keep build caches out of the tree.
 
 A successful command may have skipped every process test. Use
 `-v -count=1` and check for the test by name. Most process tests need

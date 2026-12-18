@@ -1,43 +1,29 @@
 # VibeDB documentation
 
-[Project overview](../README.md) · [First database](getting-started.md) · [Examples](../examples/README.md) · [Limitations](status.md) · [Troubleshooting](operations/troubleshooting.md)
+[First database](getting-started.md) · [Limitations](status.md) · [SQL reference](reference/sql.md) · [Troubleshooting](operations/troubleshooting.md)
 
-New here? Run `go run ./examples/tour` from a checkout, then follow the
-[tour in the overview](../README.md#take-the-tour). Each stop links to
-the guide that explains it.
+## Try it
 
-## Start with a task
-
-| I want to… | Start here |
+| Goal | Start here |
 | --- | --- |
-| Embed a database in a Go program | [Keep a reservation across restarts](getting-started.md), then [Go sessions](api/sql.md) |
-| Group several writes | [Transactions](transactions.md) |
-| Rank text or find similar vectors | [Full-text search](api/search.md) · [Vector search](api/vectors.md) |
-| Find a route through my rows | [Graph queries from SQL](api/sql-graph.md) |
-| Use a pool or an ORM | [database/sql and Bun](api/go-sql.md) |
-| Connect `psql` or a PostgreSQL driver | [PostgreSQL endpoint](api/pgwire.md) |
-| Run three replicas on my laptop | [Local cluster](operations/local-cluster.md) |
-| Know what is not supported | [Limitations](status.md) |
+| Embed VibeDB in Go | [Sell the last seat](../README.md#try-it-in-memory), then [restart with a file](getting-started.md). |
+| Connect with PostgreSQL tools | [Start three nodes](operations/local-cluster.md) and verify a row after restart. |
+| Query a graph | [Reroute a train](api/sql-graph.md) with an ordinary SQL update. |
+| Try search | [Rank text](api/search.md) or [find similar vectors](api/vectors.md). |
 
-## Guides and reference
+## Build and operate
 
-- **[API guides](api/README.md)** · [Sessions and cursors](api/sql.md) · [Native TCP](api/native-tcp.md) · [Jobs](api/jobs.md) · [Corpus and graph snapshots](api/corpus.md)
-- **[SQL reference](reference/sql.md)** · [Tables, JSON and indexes](data-model.md) · [Procedures](reference/procedures.md) · [Triggers](reference/triggers.md)
-- **[Operations](operations/README.md)** · [Embedded backup](operations/embedded-backup.md) · [Cluster backup and restore](operations/backup-restore.md) · [Node failure](operations/node-failure.md) · [Promotion](design/local-promotion.md)
+- **[Go API](api/README.md)** · [Prepared statements](api/sql.md#prepare-a-statement) · [TCP](api/native-tcp.md) · [database/sql and Bun](api/go-sql.md)
+- **[SQL](reference/sql.md)** · [Tables and JSON](data-model.md) · [Transactions](transactions.md) · [Procedures](reference/procedures.md) · [Triggers](reference/triggers.md)
+- **[Operations](operations/README.md)** · [Jobs](api/jobs.md) · [Backups and promotion](design/local-promotion.md) · [Node failure](operations/node-failure.md)
 - **[Reference](reference/README.md)** · [Commands](reference/cli.md) · [Limits](reference/limits.md) · [Protocols](reference/protocols.md) · [Disk format](format.md)
 
-## Understand how it works
+## Go deeper
 
 | Question | Read |
 | --- | --- |
-| Where does a write go? | [How a statement reaches storage](architecture.md) · [Design notes](design/README.md) |
-| Did my write commit? | [What survives a crash](durability.md) · [Exactly-once retries on a cluster](design/exactly-once-writes.md) |
-| Which engine holds my rows? | [Storage engines](store.md) · [Keys and JSON encoding](document-model.md) |
-| What do these bytes mean? | [Disk format](format.md) · [Native wire format](reference/native-wire.md) |
-| Why did the planner move data? | [Distributed queries](distributed-optimizer.md) · [Query execution](design/query-execution.md) |
-| How fast is it, and how do I measure? | [Measure performance](performance.md) · [Benchmarks](benchmarks/README.md) · [SIMD](simd.md) |
-| What has been tested? | [Embedded writes](capabilities.md) · [Distributed features](distributed-feature-state.md) · [Qualification](qualification/README.md) |
-
-## Work on VibeDB
-
-[Contributing](../CONTRIBUTING.md) · [Developer guide](development/README.md) · [Repository map](development/repository-map.md) · [Build and test](development/build-and-test.md) · [Documentation style](STYLE.md) · [Provenance](provenance.md) · [Security](../SECURITY.md)
+| Where does a write go? | [Follow a statement](architecture.md) · [Design notes](design/README.md) |
+| Did the write commit? | [Local recovery](durability.md) · [Distributed retries](design/exactly-once-writes.md) |
+| What do these bytes mean? | [Decode a TCP exchange](reference/native-wire.md) · [Inspect root headers](format.md#inspect-the-tutorial-database) |
+| What has been tested? | [Embedded writes](capabilities.md) · [Distributed features](distributed-feature-state.md) · [Benchmarks](benchmarks/README.md) |
+| Where can I change it? | [Repository map](development/repository-map.md) · [Build and test](development/build-and-test.md) · [Contributing](../CONTRIBUTING.md) |

@@ -420,6 +420,7 @@ type clusterSequenceManager struct {
 	persisted    map[string]ClusterSequenceRecord
 	store        DistributedSequenceStore
 	casStore     CASDistributedSequenceStore
+	keyed        KeyedSequenceStore
 	storeVersion uint64
 
 	loadErr   error
@@ -528,7 +529,9 @@ func newClusterSequenceManager(store DistributedSequenceStore) *clusterSequenceM
 		persisted: make(map[string]ClusterSequenceRecord),
 		store:     store,
 	}
-	if cas, ok := store.(CASDistributedSequenceStore); ok {
+	if keyed, ok := store.(KeyedSequenceStore); ok {
+		mgr.keyed = keyed
+	} else if cas, ok := store.(CASDistributedSequenceStore); ok {
 		mgr.casStore = cas
 	}
 	if store != nil {
@@ -785,6 +788,13 @@ func (m *clusterSequenceManager) persistUpsert(ctx context.Context, rec ClusterS
 	if err := m.durableFailure(); err != nil {
 		return err
 	}
+	if m.keyed != nil {
+		var prior *ClusterSequenceRecord
+		if known, ok := m.persisted[rec.Name]; ok {
+			prior = &known
+		}
+		return m.swapKeyedLocked(ctx, rec.Name, prior, &rec)
+	}
 	prev, hadPrev := m.persisted[rec.Name]
 	m.persisted[rec.Name] = rec
 	if err := m.savePersistedLocked(ctx); err != nil {
@@ -807,6 +817,9 @@ func (m *clusterSequenceManager) persistDelete(ctx context.Context, name string)
 	prev, hadPrev := m.persisted[name]
 	if !hadPrev {
 		return nil
+	}
+	if m.keyed != nil {
+		return m.swapKeyedLocked(ctx, name, &prev, nil)
 	}
 	delete(m.persisted, name)
 	if err := m.savePersistedLocked(ctx); err != nil {
@@ -859,6 +872,7 @@ func (m *clusterSequenceManager) CreateSequence(
 	if name == "" {
 		return fmt.Errorf("%w: empty sequence name", driver.ErrInvalidSequenceDefinition)
 	}
+	m.adopt(name)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -868,7 +882,7 @@ func (m *clusterSequenceManager) CreateSequence(
 	if err := m.durableFailure(); err != nil {
 		return err
 	}
-	if _, exists := m.sequences[name]; exists {
+	if m.liveLocked(name) {
 		if stmt.IfNotExists {
 			return nil
 		}
@@ -887,7 +901,29 @@ func (m *clusterSequenceManager) CreateSequence(
 		return err
 	}
 	if err := m.persistUpsert(ctx, rec); err != nil {
+		var stale *sequenceStaleError
+		if errors.As(err, &stale) && stale.found {
+			// Another gateway owns the name. Adopt it and keep it listed.
+			m.sequences[name] = &runtimeClusterSequence{meta: stale.fresh, curValue: stale.fresh.LastValue, curCalled: stale.fresh.IsCalled}
+			if listed, ok := m.keyed.(interface {
+				ensureListed(context.Context, string) error
+			}); ok {
+				if err := listed.ensureListed(ctx, name); err != nil {
+					return err
+				}
+			}
+			if stmt.IfNotExists {
+				return nil
+			}
+			return fmt.Errorf("%w: %q", driver.ErrSequenceExists, name)
+		}
 		return err
+	}
+	if m.keyed != nil {
+		m.persistMu.Lock()
+		rec = m.persisted[name]
+		m.persistMu.Unlock()
+		gen = max(gen, rec.Generation)
 	}
 	m.nextGen = gen
 	m.sequences[name] = &runtimeClusterSequence{
@@ -913,6 +949,7 @@ func (m *clusterSequenceManager) AlterSequence(
 	if name == "" {
 		return fmt.Errorf("%w: empty sequence name", driver.ErrInvalidSequenceDefinition)
 	}
+	m.adopt(name)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1040,6 +1077,11 @@ func (m *clusterSequenceManager) AlterSequence(
 		return err
 	}
 	if err := m.persistUpsert(ctx, updated); err != nil {
+		// The client retries ALTER against the rebased definition.
+		var stale *sequenceStaleError
+		if errors.As(err, &stale) {
+			rt.rebase(stale)
+		}
 		return err
 	}
 	m.nextGen = gen
@@ -1064,6 +1106,7 @@ func (m *clusterSequenceManager) DropSequence(
 	if name == "" {
 		return fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, stmt.Name)
 	}
+	m.adopt(name)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1082,7 +1125,28 @@ func (m *clusterSequenceManager) DropSequence(
 	}
 
 	rt.mu.Lock()
-	if err := m.persistDelete(ctx, name); err != nil {
+	err := m.persistDelete(ctx, name)
+	// DROP is absolute: retry over the rebased record.
+	for attempt := 0; err != nil && attempt < maxSequenceRebases; attempt++ {
+		var stale *sequenceStaleError
+		if !errors.As(err, &stale) || !stale.found {
+			break
+		}
+		err = m.persistDelete(ctx, name)
+	}
+	if err != nil {
+		var stale *sequenceStaleError
+		if errors.As(err, &stale) {
+			rt.rebase(stale)
+			if !stale.found {
+				rt.mu.Unlock()
+				delete(m.sequences, name)
+				if stmt.IfExists {
+					return nil
+				}
+				return fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
+			}
+		}
 		rt.mu.Unlock()
 		return err
 	}
@@ -1126,28 +1190,65 @@ func (m *clusterSequenceManager) NextVal(rawName string) (int64, error) {
 		return 0, err
 	}
 	name := normalizeClusterSequenceName(rawName)
-	m.mu.RLock()
-	if m.loadErr != nil {
-		err := m.loadErr
-		m.mu.RUnlock()
+	rt, err := m.lockRuntime(name)
+	if err != nil {
 		return 0, err
 	}
-	rt, ok := m.sequences[name]
-	if !ok {
-		m.mu.RUnlock()
-		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	rt.mu.Lock()
-	m.mu.RUnlock()
 	defer rt.mu.Unlock()
-
-	if err := m.durableFailure(); err != nil {
-		return 0, err
+	for attempt := 0; ; attempt++ {
+		next, err := m.nextValLocked(rt)
+		if err == nil {
+			return next, nil
+		}
+		stale := staleSequence(err)
+		if stale == nil || attempt == maxSequenceRebases {
+			return next, err
+		}
+		rt.rebase(stale)
+		if rt.dropped {
+			return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
+		}
 	}
-	if rt.dropped {
-		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
+}
 
+// maxSequenceRebases bounds retries when other gateways keep advancing the
+// same sequence. Each retry starts above their reservation.
+const maxSequenceRebases = 64
+
+// lockRuntime returns the live runtime sequence with rt.mu held.
+// Only a miss consults a keyed store, so the cached path takes two locks.
+func (m *clusterSequenceManager) lockRuntime(name string) (*runtimeClusterSequence, error) {
+	for adopted := false; ; adopted = true {
+		m.mu.RLock()
+		if m.loadErr != nil {
+			err := m.loadErr
+			m.mu.RUnlock()
+			return nil, err
+		}
+		rt, ok := m.sequences[name]
+		if ok {
+			rt.mu.Lock()
+			m.mu.RUnlock()
+			if err := m.durableFailure(); err != nil {
+				rt.mu.Unlock()
+				return nil, err
+			}
+			if !rt.dropped {
+				return rt, nil
+			}
+			rt.mu.Unlock()
+		} else {
+			m.mu.RUnlock()
+		}
+		if adopted || m.keyed == nil {
+			return nil, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
+		}
+		m.adopt(name)
+	}
+}
+
+// nextValLocked serves one value. Caller holds rt.mu.
+func (m *clusterSequenceManager) nextValLocked(rt *runtimeClusterSequence) (int64, error) {
 	// Fast path: serve from pre-allocated durable block with zero I/O.
 	if rt.blockRemaining > 0 {
 		next, _, err := stepClusterSequenceValue(
@@ -1226,27 +1327,30 @@ func (m *clusterSequenceManager) SetVal(rawName string, value int64, isCalled bo
 		return 0, err
 	}
 	name := normalizeClusterSequenceName(rawName)
-	m.mu.RLock()
-	if m.loadErr != nil {
-		err := m.loadErr
-		m.mu.RUnlock()
+	rt, err := m.lockRuntime(name)
+	if err != nil {
 		return 0, err
 	}
-	rt, ok := m.sequences[name]
-	if !ok {
-		m.mu.RUnlock()
-		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	rt.mu.Lock()
-	m.mu.RUnlock()
 	defer rt.mu.Unlock()
+	for attempt := 0; ; attempt++ {
+		v, err := m.setValLocked(rt, value, isCalled)
+		if err == nil {
+			return v, nil
+		}
+		stale := staleSequence(err)
+		if stale == nil || attempt == maxSequenceRebases {
+			return v, err
+		}
+		// setval is absolute: reapply it over the rebased record.
+		rt.rebase(stale)
+		if rt.dropped {
+			return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
+		}
+	}
+}
 
-	if err := m.durableFailure(); err != nil {
-		return 0, err
-	}
-	if rt.dropped {
-		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
+// setValLocked persists an absolute position. Caller holds rt.mu.
+func (m *clusterSequenceManager) setValLocked(rt *runtimeClusterSequence, value int64, isCalled bool) (int64, error) {
 	if value < rt.meta.MinValue || value > rt.meta.MaxValue {
 		return 0, fmt.Errorf(
 			"%w: setval: value %d is out of bounds for sequence %q (%d..%d)",
@@ -1283,27 +1387,20 @@ func (m *clusterSequenceManager) Exists(rawName string) bool {
 	if m == nil {
 		return false
 	}
-	name := normalizeClusterSequenceName(rawName)
-	m.mu.RLock()
-	if m.loadErr != nil {
-		m.mu.RUnlock()
+	rt, err := m.lockRuntime(normalizeClusterSequenceName(rawName))
+	if err != nil {
 		return false
 	}
-	rt, ok := m.sequences[name]
-	if !ok {
-		m.mu.RUnlock()
-		return false
-	}
-	rt.mu.Lock()
-	m.mu.RUnlock()
-	alive := !rt.dropped
 	rt.mu.Unlock()
-	return alive
+	return true
 }
 
 func (m *clusterSequenceManager) ListSequences() ([]driver.SequenceInfo, error) {
 	if m == nil {
 		return nil, nil
+	}
+	if err := m.refreshKeyed(); err != nil {
+		return nil, err
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1644,4 +1741,130 @@ func rewriteInfoSchemaSequencesSQL(sql string) (string, bool) {
 	}
 	b.WriteString(sql[lastCopied:])
 	return b.String(), true
+}
+
+// sequenceStaleError reports that a keyed record changed under this gateway.
+// It carries the fresh record so the caller can rebase its runtime state.
+type sequenceStaleError struct {
+	fresh ClusterSequenceRecord
+	found bool
+}
+
+func (e *sequenceStaleError) Error() string { return ErrSequenceStoreConflict.Error() }
+func (e *sequenceStaleError) Unwrap() []error {
+	return []error{ErrSequenceStoreConflict, driver.ErrTransactionConflict}
+}
+
+// swapKeyedLocked performs one compare-and-swap against the record this
+// gateway last observed. An ambiguous store error leaves m.persisted as it
+// was: if the write did apply, the next swap fails and rebases above it, so
+// no reserved value can be handed out twice. Caller holds persistMu.
+func (m *clusterSequenceManager) swapKeyedLocked(ctx context.Context, name string, prior, next *ClusterSequenceRecord) error {
+	stored, applied, err := m.keyed.SwapSequence(ctx, name, prior, next)
+	if err != nil {
+		return err
+	}
+	if applied {
+		if next == nil {
+			delete(m.persisted, name)
+		} else {
+			m.persisted[name] = stored
+		}
+		return nil
+	}
+	fresh, found, err := m.keyed.LoadSequence(ctx, name)
+	if err != nil {
+		return err
+	}
+	if found {
+		m.persisted[name] = fresh
+	} else {
+		delete(m.persisted, name)
+	}
+	return &sequenceStaleError{fresh: fresh, found: found}
+}
+
+// rebase adopts a fresh keyed record. Caller holds rt.mu.
+func (rt *runtimeClusterSequence) rebase(stale *sequenceStaleError) {
+	rt.blockRemaining = 0
+	if !stale.found {
+		rt.dropped = true
+		return
+	}
+	rt.meta = stale.fresh
+	rt.curValue = stale.fresh.LastValue
+	rt.curCalled = stale.fresh.IsCalled
+}
+
+// adopt loads a sequence another gateway created. Only keyed stores share
+// records between gateways; others keep the process-local map.
+func (m *clusterSequenceManager) adopt(name string) {
+	if m.keyed == nil || name == "" {
+		return
+	}
+	m.mu.RLock()
+	rt, ok := m.sequences[name]
+	if ok {
+		rt.mu.Lock()
+		ok = !rt.dropped
+		rt.mu.Unlock()
+	}
+	m.mu.RUnlock()
+	if ok {
+		return
+	}
+	rec, found, err := m.keyed.LoadSequence(context.Background(), name)
+	if err != nil || !found {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rt, ok := m.sequences[name]; ok {
+		rt.mu.Lock()
+		dropped := rt.dropped
+		rt.mu.Unlock()
+		if !dropped {
+			return
+		}
+	}
+	m.persistMu.Lock()
+	m.persisted[name] = rec
+	m.persistMu.Unlock()
+	m.sequences[name] = &runtimeClusterSequence{meta: rec, curValue: rec.LastValue, curCalled: rec.IsCalled}
+}
+
+// refreshKeyed adopts every listed sequence before a catalog listing.
+func (m *clusterSequenceManager) refreshKeyed() error {
+	if m.keyed == nil {
+		return nil
+	}
+	recs, err := m.keyed.ListSequences(context.Background())
+	if err != nil {
+		return err
+	}
+	for _, rec := range recs {
+		m.adopt(rec.Name)
+	}
+	return nil
+}
+
+// liveLocked reports a live runtime sequence. Caller holds m.mu.
+func (m *clusterSequenceManager) liveLocked(name string) bool {
+	rt, ok := m.sequences[name]
+	if !ok {
+		return false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return !rt.dropped
+}
+
+// staleSequence keeps errors.As off the cached path, where its target would
+// escape to the heap on every call.
+func staleSequence(err error) *sequenceStaleError {
+	var stale *sequenceStaleError
+	if errors.As(err, &stale) {
+		return stale
+	}
+	return nil
 }
