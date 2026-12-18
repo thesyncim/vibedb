@@ -121,6 +121,16 @@ func TestReplicatedAdjacencyProbe(t *testing.T) {
 	if got := testing.AllocsPerRun(100, run); got != 0 {
 		t.Errorf("warm adjacency probe allocated %f", got)
 	}
+	// Ten-digit sources take the longest key encoding.
+	wide := probe
+	wide.IDs = binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, 1), 4294967295)
+	if got := testing.AllocsPerRun(100, func() {
+		if page, err := a.ReadGraphPageInto(ctx, cut, wide, &work, buf[:0], len(buf), 8<<20); err != nil || len(page.IDs) != 32 {
+			t.Fatal(len(page.IDs), err)
+		}
+	}); got != 0 {
+		t.Errorf("wide adjacency probe allocated %f", got)
+	}
 	// Weights and edge IDs come from the locator, in edge-key order.
 	weighted := probe
 	weighted.IDs = binary.LittleEndian.AppendUint32(nil, 1)

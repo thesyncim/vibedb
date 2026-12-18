@@ -192,9 +192,12 @@ the same rows.
 
 [`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go)
 compares both lanes on random graphs with parallel services and equal costs,
-with the index on the edge groups and on the vertex group. With two edge
-shards, routes need half the edge reads and half the time. The warmed walk
-allocates nothing in the gateway or on the owner.
+with the index on the edge groups and on the vertex group. Its writes include
+autocommit statements, an explicit transaction, a rollback and an upsert. With
+two edge shards, [`BenchmarkLiveRF3Adjacency`](../../gateway/live_graph_adjacency_test.go)
+routes make 31 edge reads instead of 62. Over five runs on a busy host the
+median time was 3.3 ms instead of 7.3 ms. Owner selection and the owner's page
+read allocate nothing once warm.
 
 The [replicated test](../../gateway/live_graph_test.go) changes a route,
 drops an edge, follows a continuation across TLS and exercises a concurrent
