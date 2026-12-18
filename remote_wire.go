@@ -78,9 +78,6 @@ func (p packet) send(c net.Conn) error {
 	}
 	return err
 }
-func (p *packet) receive(c net.Conn) (byte, packet, error) {
-	return p.readFrame(c, false)
-}
 
 // Keep net.Conn throughout the loop. Repeated conversions to io.Reader
 // can grow the runtime interface assertion cache on a hot connection.
@@ -99,21 +96,33 @@ func readFrameBytes(c net.Conn, dst []byte, need int) (int, error) {
 	return n, nil
 }
 
-// The client has exactly one outstanding request. Read a short reply in
-// one syscall when possible. Servers must leave pipelined requests intact.
-func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
+// A client has exactly one outstanding request and passes nil for pending.
+// Servers read short requests in one syscall, keeping any pipelined bytes
+// in the same buffer until the next call. Bound the lookahead so a large
+// request never turns a pipeline of tiny frames into large repeated copies.
+func (p *packet) readFrame(c net.Conn, pending *packet) (byte, packet, error) {
+	const prefix = 128
 	if cap(*p) < remoteHeader {
-		*p = make(packet, remoteHeader, 128)
+		*p = make(packet, remoteHeader, prefix)
 	}
-	h := (*p)[:remoteHeader]
-	dst := h
-	if reply {
-		dst = (*p)[:cap(*p)]
+	dst := (*p)[:cap(*p)]
+	read := 0
+	if pending != nil {
+		dst = dst[:min(prefix, len(dst))]
+		read = copy(dst, *pending)
+		*pending = nil
 	}
-	read, err := readFrameBytes(c, dst, remoteHeader)
-	if err != nil {
-		return 0, nil, err
+	if read < remoteHeader {
+		n, err := readFrameBytes(c, dst[read:], remoteHeader-read)
+		if err != nil {
+			if read > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, nil, err
+		}
+		read += n
 	}
+	h := dst[:remoteHeader]
 	if h[0] != 'V' || h[1] != 'D' || h[2] != 1 {
 		return 0, nil, ErrRemoteProtocol
 	}
@@ -123,7 +132,11 @@ func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
 	}
 	end := int(n) + remoteHeader
 	if read > end {
-		return 0, nil, ErrRemoteProtocol
+		if pending == nil {
+			return 0, nil, ErrRemoteProtocol
+		}
+		*pending = dst[end:read]
+		return h[3], dst[remoteHeader:end:end], nil
 	}
 	if cap(*p) < end {
 		*p = make(packet, end)
@@ -133,7 +146,7 @@ func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
 		return h[3], (*p)[remoteHeader:end], nil
 	}
 	body := (*p)[remoteHeader : remoteHeader+int(n)]
-	_, err = readFrameBytes(c, body[read-remoteHeader:], end-read)
+	_, err := readFrameBytes(c, body[read-remoteHeader:], end-read)
 	if err == io.EOF {
 		err = io.ErrUnexpectedEOF
 	}

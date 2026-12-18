@@ -440,17 +440,24 @@ func executeRemoteReport(ctx context.Context, db *vibedb.Remote, p *vibedb.Prepa
 	return nil
 }
 
-// One iteration includes eight independently prepared loopback transactions.
-// Keep workers alive across batches and include their synchronization.
+// Each iteration includes one transaction per independently prepared
+// loopback session. The barrier and worker join are part of the batch.
 func BenchmarkRemoteReportsConcurrent(b *testing.B) {
-	ctx := b.Context()
-	var sessions [8]*vibedb.Remote
-	var plans [8]*vibedb.Prepared
-	var cursors [8]vibedb.Cursor
-	for i := range sessions {
-		sessions[i], plans[i], _ = remoteReport(b)
+	for _, n := range []int{8, 16, 32} {
+		b.Run(fmt.Sprintf("sessions=%d", n), func(b *testing.B) {
+			ctx := b.Context()
+			sessions := make([]*vibedb.Remote, n)
+			plans := make([]*vibedb.Prepared, n)
+			cursors := make([]vibedb.Cursor, n)
+			for i := range sessions {
+				sessions[i], plans[i], _ = remoteReport(b)
+			}
+			benchalloc.Concurrent(b, n, func(i int) error {
+				return executeRemoteReport(ctx, sessions[i], plans[i], &cursors[i])
+			})
+			b.ReportMetric(float64(b.N)*float64(n)/b.Elapsed().Seconds(), "tx/s")
+		})
 	}
-	benchalloc.Concurrent(b, len(sessions), func(i int) error { return executeRemoteReport(ctx, sessions[i], plans[i], &cursors[i]) })
 }
 
 func BenchmarkRemoteProcedureResultSets(b *testing.B) { benchmarkRemoteProcedureResultSets(b, false) }

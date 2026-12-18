@@ -161,7 +161,7 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 		if op == queryOp {
 			dst = &r.data
 		}
-		status, body, err = dst.readFrame(r.conn, true)
+		status, body, err = dst.readFrame(r.conn, nil)
 	}
 	if done != nil && !r.watch.armed.Swap(false) {
 		err = ctx.Err()

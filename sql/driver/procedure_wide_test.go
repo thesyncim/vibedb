@@ -9,10 +9,8 @@ import (
 
 // CALL, a scroll into the middle of a spilled snapshot, and CLOSE use
 // the same prepared statements in one transaction.
-func widePortalCycle(t testing.TB, durable bool) func() {
+func widePortalCycle(t testing.TB, durable bool, width, rows int) func() {
 	t.Helper()
-	const width = 32
-	const rows = 640
 	s := pagedProcedureSession(t, durable, rows)
 	ctx := t.Context()
 	sel := "SELECT id"
@@ -49,7 +47,7 @@ func widePortalCycle(t testing.TB, durable bool) func() {
 			t.Fatal("missing spill")
 		}
 		if fetch == nil {
-			fetch = prepare("FETCH ABSOLUTE 319 FROM report")
+			fetch = prepare(fmt.Sprintf("FETCH ABSOLUTE %d FROM report", rows/2))
 		}
 		if err := fetch.QueryInto(ctx, nil, &c); err != nil {
 			t.Fatal(err)
@@ -58,7 +56,7 @@ func widePortalCycle(t testing.TB, durable bool) func() {
 			t.Fatal("missing row")
 		}
 		id, ok := c.Cell(0).Int64()
-		if !ok || id < 0 || id >= rows {
+		if !ok || id < 0 || id >= int64(rows) {
 			t.Fatal(id)
 		}
 		for i := 1; i < width; i++ {
@@ -76,7 +74,7 @@ func widePortalCycle(t testing.TB, durable bool) func() {
 }
 func TestProcedureWideSpill(t *testing.T) {
 	for _, disk := range []bool{false, true} {
-		run := widePortalCycle(t, disk)
+		run := widePortalCycle(t, disk, 32, 640)
 		for range 4 {
 			run()
 		}
@@ -84,6 +82,17 @@ func TestProcedureWideSpill(t *testing.T) {
 }
 func BenchmarkProcedureWideSpillWarm(b *testing.B) {
 	for _, mode := range []string{"memory", "durable"} {
-		b.Run(mode, func(b *testing.B) { benchalloc.Run(b, true, widePortalCycle(b, mode == "durable")) })
+		b.Run(mode, func(b *testing.B) { benchalloc.Run(b, true, widePortalCycle(b, mode == "durable", 32, 640)) })
 	}
+}
+
+func TestProcedureOversizedExport(t *testing.T) {
+	run := widePortalCycle(t, false, 512, 48)
+	for range 4 {
+		run()
+	}
+}
+
+func BenchmarkProcedureOversizedExport(b *testing.B) {
+	benchalloc.Run(b, true, widePortalCycle(b, false, 512, 48))
 }

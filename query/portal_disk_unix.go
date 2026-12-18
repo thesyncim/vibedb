@@ -21,7 +21,8 @@ type portalDescriptor struct {
 	fd   int
 }
 
-var portalDescriptors [64]portalDescriptor
+// Allow a pair of open runs per warm reader without keeping extra files idle.
+var portalDescriptors [128]portalDescriptor
 
 // Supply a stack-backed NUL-terminated path to openat and unlinkat. Both
 // string-taking wrappers otherwise allocate a separate path per call.
@@ -35,7 +36,7 @@ func anonymousPortalFile(dir string) (portalDisk, error) {
 	}
 	for i := range portalDescriptors {
 		d := &portalDescriptors[i]
-		if !d.busy.CompareAndSwap(false, true) {
+		if d.busy.Load() || !d.busy.CompareAndSwap(false, true) {
 			continue
 		}
 		n := copy(buf[:], dir)

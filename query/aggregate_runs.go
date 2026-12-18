@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"unsafe"
 )
 
 // One file holds up to maxSpillFanIn sorted runs. Once full, merge
 // them into a single run at the next level and retire the whole file.
 // Each sort order needs only logarithmically many files.
 type groupBatch struct {
+	idleBytes  int64
 	file       portalFile
 	used, live int
 	sections   [maxSpillFanIn]*groupSection
@@ -72,6 +74,7 @@ func (b *groupBatch) release(phase int) error {
 		}
 	}
 	b.file = portalFile{}
+	b.idleBytes = int64(unsafe.Sizeof(*b))
 	for _, s := range b.sections {
 		if s == nil {
 			break
@@ -80,6 +83,7 @@ func (b *groupBatch) release(phase int) error {
 		g, buf := clearDecoded(c.group, c.fr.buf)
 		rd := c.fr.r
 		rd.Reset(nil)
+		b.idleBytes += decodedBytes(g, buf) + int64(rd.Size()) + int64(unsafe.Sizeof(*s)+unsafe.Sizeof(*rd))
 		*c = groupCursor{group: g, fr: spillFrameReader{r: rd, buf: buf}}
 	}
 	b.spare, b.carry = clearDecoded(b.spare, b.carry)
@@ -92,6 +96,7 @@ func (b *groupBatch) release(phase int) error {
 	}
 	b.num = nil
 	if err == nil {
+		b.idleBytes += decodedBytes(b.spare, b.carry) + int64(cap(b.frame))
 		putGroupBatch(phase, b)
 	}
 	return err
@@ -180,6 +185,7 @@ func (b *groupBatch) stopWriting() {
 	if b.file.window != nil {
 		putPortalBlock(b.file.window)
 		b.file.window = nil
+		b.file.first = nil
 		b.file.buf = nil
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -49,8 +50,8 @@ func TestRemoteInterruptedCommit(t *testing.T) {
 		seen := make(chan error, 1)
 		go func() {
 			defer a.Close()
-			var buf packet
-			op, _, err := buf.receive(a)
+			var buf, pending packet
+			op, _, err := buf.readFrame(a, &pending)
 			if err != nil || op != helloOp {
 				seen <- ErrRemoteProtocol
 				return
@@ -59,14 +60,14 @@ func TestRemoteInterruptedCommit(t *testing.T) {
 				seen <- err
 				return
 			}
-			op, _, err = buf.receive(a)
+			op, _, err = buf.readFrame(a, &pending)
 			if err != nil || op != commitOp {
 				seen <- ErrRemoteProtocol
 				return
 			}
 			if cancel {
 				stop()
-				_, _, _ = buf.receive(a)
+				_, _, _ = buf.readFrame(a, &pending)
 			}
 			seen <- nil
 		}()
@@ -134,6 +135,62 @@ func TestRemoteInvalidPreviewTags(t *testing.T) {
 	}
 }
 
+type frameSource struct {
+	net.Conn
+	input *bytes.Reader
+	reads int
+}
+
+func (s *frameSource) Read(dst []byte) (int, error) {
+	s.reads++
+	return s.input.Read(dst)
+}
+
+func TestRemotePipelinedFrames(t *testing.T) {
+	// Leave part or all of the second header in the first read, followed
+	// by a frame that forces buffer growth and two back-to-back frames.
+	for split := 0; split <= remoteHeader+1; split++ {
+		var stream packet
+		sizes := []int{128 - split - remoteHeader, 4096, 0, 7}
+		for i, size := range sizes {
+			frame := packet(nil).start(byte(i + 1))
+			binary.LittleEndian.PutUint32(frame[4:], uint32(size))
+			stream = append(stream, frame...)
+			stream = append(stream, bytes.Repeat([]byte{byte(i)}, size)...)
+		}
+		c := &frameSource{input: bytes.NewReader(stream)}
+		var buf, pending packet
+		for i, size := range sizes {
+			code, body, err := buf.readFrame(c, &pending)
+			if err != nil || code != byte(i+1) || !bytes.Equal(body, bytes.Repeat([]byte{byte(i)}, size)) {
+				t.Fatalf("split %d frame %d: code=%d len=%d err=%v", split, i, code, len(body), err)
+			}
+			if i == 0 && (c.reads != 1 || len(pending) != split) {
+				t.Fatalf("reads=%d pending=%d want %d", c.reads, len(pending), split)
+			}
+		}
+		if _, _, err := buf.readFrame(c, &pending); err != io.EOF {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRemotePartialPipelinedHeader(t *testing.T) {
+	input := append(packet(nil).start(helloOp), 'V')
+	c := &frameSource{input: bytes.NewReader(input)}
+	var buf, pending packet
+	if _, _, err := buf.readFrame(c, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := buf.readFrame(c, &pending); err != io.ErrUnexpectedEOF {
+		t.Fatal(err)
+	}
+	c.input.Reset(input)
+	if _, _, err := buf.readFrame(c, nil); !errors.Is(err, ErrRemoteProtocol) {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoteFragmentedReply(t *testing.T) {
 	for _, split := range []int{1, remoteHeader, remoteHeader + 3, 128, 4096} {
 		a, b := net.Pipe()
@@ -145,7 +202,7 @@ func TestRemoteFragmentedReply(t *testing.T) {
 			a.Write(frame[split:])
 		}()
 		var scratch packet
-		code, body, err := scratch.readFrame(b, true)
+		code, body, err := scratch.readFrame(b, nil)
 		b.Close()
 		if err != nil || code != 3 || !bytes.Equal(body, frame[remoteHeader:]) {
 			t.Fatal(split, code, len(body), err)

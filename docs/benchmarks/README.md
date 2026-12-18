@@ -297,6 +297,86 @@ consistent with three Go runtime thread starts. These process-wide
 counters include scheduler activity. They give no guarantee of zero
 allocations at arbitrary concurrency.
 
+### Cursor reuse under contention
+
+The following measurements compare the same fixtures against `f4357181`
+on an Apple M4 Max. One overlap operation holds every listed session
+open before releasing any buffers. The scratch benchmark exercises
+client memory only. TCP transactions are measured separately.
+
+| Warm operation | Previous B/op | Previous allocs/op | Updated B/op | Updated allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| 8 overlapping client leases | 0 | 0 | 0 | 0 |
+| 16 overlapping client leases | 12,096 | 14 | 0 | 0 |
+| 32 overlapping client leases | 39,744 | 46 | 0 | 0 |
+| 64 overlapping client leases | 95,040 | 110 | 0 | 0 |
+| Snapshot of eight rows with 1,025 integers each | 65,680 | 2 | 0 | 0 |
+| Snapshot with one 128 KiB value | 139,264 | 1 | 0 | 0 |
+| Eight 1,025-column rows with 96 KiB of text each | 738,432 | 37 | 0 | 0 |
+
+Both 10,000-round client runs reported zero total heap bytes at each
+size with overlapping leases and with concurrent workers. The oversized
+snapshots also reported zero bytes across two 100-operation batches,
+including forced spills. These fixtures fit the [shared idle budgets](../reference/limits.md#query-sql-and-pgwire).
+Cold growth, larger values and changes in the mix of row widths can
+still allocate. No query waits for another session to return a buffer.
+
+A 512-column procedure returning 48 rows through an exported cursor
+also ran without heap allocations across 100 prepared executions.
+The 512-column, 16-row detached header benchmark fell from 92,864 bytes
+and nine allocations per operation to zero. The 32-session procedure
+scratch benchmark fell from 697,732 bytes and 69 allocations to zero.
+
+For grouped reads, each reader holds 257 groups. A forced spill sets
+the intermediate budget to 16 KiB. Readers stay open together until
+every reader has produced a page. Each cell below reports a median
+from three fresh processes per build with `GOMAXPROCS=5`. Peak RSS
+includes the Go runtime and fixtures. Times include concurrent compiler
+load and varied substantially across runs.
+
+| Readers | Allocs/op before → after | Peak RSS before → after | Time per round before → after |
+| --- | ---: | ---: | ---: |
+| 32 in memory | 864 → 0 | 43.02 → 33.11 MiB | 25.8 → 28.7 ms |
+| 32 spilling | 6,936 → 0 | 33.25 → 27.05 MiB | 157 → 135 ms |
+| 64 spilling | 16,163 → 0 | 44.89 → 34.97 MiB | 363 → 243 ms |
+
+The 32-reader runs used eight rounds each and the 64-reader runs used
+five. All nine updated batches reported zero total heap bytes.
+
+For prepared loopback transactions, the server can now read the header
+and a short body together. It preserves any pipelined bytes for the
+next request. Run the following to measure both TCP and local reuse.
+
+```sh
+GOEXPERIMENT=simd GOMAXPROCS=5 go test . -run '^$' -bench '^BenchmarkRemoteReportsConcurrent$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd GOMAXPROCS=3 go test . -run '^$' -bench '^BenchmarkRemoteScratch' -benchmem -benchtime=10000x -count=2
+GOEXPERIMENT=simd GOMAXPROCS=3 go test ./query ./sql/driver -run '^$' -bench '^Benchmark(PortalSpoolOversizedWarm|ProcedureDetachedWideHeaders|ProcedureScratchOverlapping|ProcedureWideSpillWarm|ProcedureReportsOverlap32)$' -benchmem -benchtime=100x
+GOEXPERIMENT=simd GOMAXPROCS=5 go test ./query -run '^$' -bench '^BenchmarkGroupOverlapWarm$' -benchmem -benchtime=8x
+```
+
+Check `net-threads/batch` alongside `bytes/batch` and `allocs/batch`.
+A run of 1,000 rounds with eight TCP sessions reproduced 15,960 bytes
+and 18 allocations while the Go runtime added three threads. The
+allocation profile attributed 5,320 bytes per thread to runtime thread
+creation on this machine. A rounded zero in `allocs/op` can hide this
+cost. The process totals include it.
+
+Across three consecutive 1,000-round batches in one process, the
+updated TCP benchmark reported the following totals. Each session
+executes one transaction per round.
+
+| Sessions | Bytes in batches 1 / 2 / 3 | New threads in batches 1 / 2 / 3 |
+| --- | ---: | ---: |
+| 8 | 5,320 / 5,320 / 0 | 1 / 1 / 0 |
+| 16 | 0 / 5,320 / 0 | 0 / 1 / 0 |
+| 32 | 0 / 0 / 10,640 | 0 / 0 / 2 |
+
+In a separate comparison across three fresh processes per build,
+median times for 8, 16 and 32 transactions per round went from
+1.63, 3.42 and 4.94 ms to 1.78, 3.08 and 5.05 ms respectively.
+Concurrent builds made these results too variable to establish a
+latency improvement.
+
 ### Checking for occasional allocations
 
 ```sh

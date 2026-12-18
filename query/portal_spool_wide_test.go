@@ -158,3 +158,118 @@ func TestPortalSpoolWideOverlap(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkPortalSpoolOversizedWarm(b *testing.B) {
+	for _, tc := range []struct{ width, payload, rows int }{
+		{1025, 0, 8}, {1, 128 << 10, 1}, {1025, 96 << 10, 8}, {1, 96 << 10, 16},
+	} {
+		for _, spill := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%dx%d/rows=%d/spill=%v", tc.width, tc.payload, tc.rows, spill), func(b *testing.B) {
+				row := wideSnapshotRow(tc.width, tc.payload)
+				var s PortalSpool
+				benchalloc.Run(b, true, func() {
+					if err := s.Init(tc.width); err != nil {
+						b.Fatal(err)
+					}
+					for range tc.rows {
+						if err := s.Append(row); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if spill {
+						if err := s.Spill(); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if err := s.Seal(); err != nil {
+						b.Fatal(err)
+					}
+					for i := tc.rows - 1; i >= 0; i-- {
+						got, err := s.Row(i)
+						if err != nil || len(got) != tc.width || got[tc.width-1].text != row[tc.width-1].text {
+							b.Fatal(i, err)
+						}
+					}
+					if err := s.Close(); err != nil {
+						b.Fatal(err)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestPortalSpoolOversizedDirectory(t *testing.T) {
+	// Force the data directory past its inline capacity, then past the
+	// reusable directory. Distinct rows catch stale block aliases on reuse.
+	var s PortalSpool
+	defer s.Close()
+	for _, n := range []int{18, 68, 17} {
+		for _, spill := range []bool{false, true} {
+			if err := s.Init(1); err != nil {
+				t.Fatal(err)
+			}
+			for i := range n {
+				text := strings.Repeat(string(byte('!'+i)), 64<<10)
+				if err := s.Append([]Cell{{kind: TypeString, text: text}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if spill {
+				if err := s.Spill(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Seal(); err != nil {
+				t.Fatal(err)
+			}
+			for i := n - 1; i >= 0; i-- {
+				got, err := s.Row(i)
+				if err != nil || len(got) != 1 || len(got[0].text) != 64<<10 || got[0].text[0] != byte('!'+i) {
+					t.Fatal(n, i, spill, err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestPortalSpoolScratchRelease(t *testing.T) {
+	var s PortalSpool
+	defer s.Close()
+	row := wideSnapshotRow(1025, 96<<10)
+	for range 2 {
+		if err := s.Init(len(row)); err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range s.cells {
+			if c.raw != nil || c.text != "" {
+				t.Fatalf("borrowed cell %d retained data", i)
+			}
+		}
+		if err := s.Append(row); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Seal(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Row(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Init(3); err != nil {
+		t.Fatal(err)
+	}
+	s.row = make([]byte, 0, portalRowBudget+1)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := idlePortalBytes.Load(); got < 0 || got > portalRowBudget {
+		t.Fatalf("idle row bytes %d", got)
+	}
+}
