@@ -194,7 +194,9 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 		// ReadStrong is unaffected.
 		return executor.queryFollowerSQLDirect(ctx, route, req, directTarget)
 	}
-	route.membershipStable = true
+	if observed == nil || !req.GraphRead.Present() {
+		route.membershipStable = true
+	}
 	// The shell is plan-owned, used synchronously, and scrubbed on release,
 	// so stamping the authority in place (as the route stage already does
 	// for the other per-dispatch fields) saves a ~1KB struct copy per query.
@@ -295,6 +297,12 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 		}
 		switch response.Kind {
 		case shardservice.ReplicatedQueryResult:
+			// A strong graph page may replace a barrier. Require the same
+			// leader, fence and committed index proof as a bare barrier.
+			if observed != nil && req.GraphRead.Present() && req.ReadPolicy == shardservice.ReadStrong &&
+				(response.State.Fence != state.Fence || response.State.LeaderID != response.State.Fence.MemberID || response.ReadApplied > response.State.Commit) {
+				return nil, nil, ErrReplicatedRoute
+			}
 			if response.Refusal != shardservice.ReplicatedRefusalNone || response.RequestDigest != ([sha256.Size]byte{}) ||
 				response.Outcome != (raftserve.Outcome{}) || len(response.Completion) != 0 ||
 				response.ReadApplied == 0 || response.ReadApplied > response.State.Applied ||

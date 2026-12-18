@@ -32,6 +32,8 @@ type graphAnswer struct {
 	confirmed              bool // all nonzero floors were revalidated together this statement
 	tasks                  [8]graphBarrier
 	wg                     sync.WaitGroup
+	lanes                  [8]*graphReadLane
+	parallel, first        bool
 }
 
 type graphBarrier struct {
@@ -39,6 +41,7 @@ type graphBarrier struct {
 	worker *statementContext
 	ctx    context.Context
 	group  int
+	lane   *graphReadLane
 	index  uint64
 	err    error
 }
@@ -52,7 +55,9 @@ func (b *graphBarrier) run() {
 		}
 		ctx, b.err = b.worker.arm(ctx, g.answer.authority, nil)
 	}
-	if b.err == nil {
+	if b.err == nil && b.lane != nil {
+		b.err = b.lane.read(ctx, b)
+	} else if b.err == nil {
 		b.index, b.err = g.data.replicatedReadBarrier(ctx, g.plan.groups[b.group], g.answer.authority, false)
 	}
 	if b.worker != nil {
@@ -130,23 +135,34 @@ func (g *liveGraphCatalog) repeat(ctx context.Context, q graphwalk.Route) (bool,
 	if err := g.charge(g.frontier.Bytes()); err != nil {
 		return false, err
 	}
+	hit := a.query == q
+	if !hit {
+		for i := range a.prior {
+			if a.older[i].query == q {
+				a.routeMemo, a.older[i] = a.older[i], a.routeMemo
+				hit = true
+				break
+			}
+		}
+	}
+	// Never speculate on absent endpoints. Read each edge owner's first
+	// page under its own strong read in place of its data-free barrier.
+	parallel := !hit && a.n > 0 && q.Src == a.query.Src && q.Dst == a.query.Dst && q.Src != q.Dst && g.canFetchEdges()
 	n := 0
 	for i := range g.applied {
 		if a.applied[i] == 0 {
 			continue
 		}
 		a.tasks[n] = graphBarrier{owner: g, ctx: ctx, group: i, worker: a.tasks[n].worker}
+		if parallel && i >= g.plan.edgeBase {
+			g.setLane(n, i, q.Src, 0)
+		}
 		n++
 	}
 	if n == 0 {
 		return false, nil
 	}
-	a.wg.Add(n)
-	for i := 1; i < n; i++ {
-		globalScatterWorkerPool.submit(&a.tasks[i])
-	}
-	a.tasks[0].run()
-	a.wg.Wait()
+	a.dispatch(n)
 	changed := false
 	for i := 0; i < n; i++ {
 		b := &a.tasks[i]
@@ -169,16 +185,8 @@ func (g *liveGraphCatalog) repeat(ctx context.Context, q graphwalk.Route) (bool,
 	// own pages. Each response must match the exact floor. A newly visited
 	// group sets g.last, restoring normal end-of-statement validation.
 	a.confirmed = true
-	a.used = a.query == q
-	if !a.used {
-		for i := range a.prior {
-			if a.older[i].query == q {
-				a.routeMemo, a.older[i] = a.older[i], a.routeMemo
-				a.used = true
-				break
-			}
-		}
-	}
+	a.used = hit
+	a.parallel, a.first = parallel, parallel
 	return a.used, ctx.Err()
 }
 

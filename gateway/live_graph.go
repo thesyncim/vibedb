@@ -286,8 +286,32 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 	if err := ctx.Err(); err != nil {
 		return graphwalk.Page{}, err
 	}
+	limit := g.pageBytes
+	if probe.Source == 0 {
+		limit = 128
+	} else if g.answer.parallel {
+		limit /= 2
+	}
+	if err := g.charge(g.frontier.Bytes()); err != nil {
+		return graphwalk.Page{}, err
+	}
+	g.direct.Graph = &g.result
+	var applied uint64
+	page, err := g.readPage(ctx, i, probe, g.applied[i], limit, &g.req, &g.direct, &applied)
+	if err != nil {
+		return graphwalk.Page{}, err
+	}
+	if g.applied[i] == 0 {
+		g.applied[i], g.last = applied, i
+	}
+	return page, nil
+}
+
+// readPage writes only to the caller's lane. A zero floor always
+// requests a fresh linearizable read from the owner.
+func (g *liveGraphCatalog) readPage(ctx context.Context, i int, probe graphwalk.Probe, floor uint64, limit int64, req *shardservice.ShardRequest, direct *shardservice.DirectSQLTarget, applied *uint64) (graphwalk.Page, error) {
 	route := g.plan.groups[i]
-	req := &g.req
+
 	req.Authority = g.s.authority
 	req.GraphRead = probe
 	req.Distribution, req.Shard = route.Distribution, route.Shard
@@ -297,29 +321,18 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 	req.ExecutionMode, req.ReadPolicy = shardservice.ExecutionReadOnly, shardservice.ReadStrong
 	// Reuse a quorum result only within this statement. The floor stops a
 	// lagging member, and the equality check below rejects newer cuts.
-	req.ReadAppliedFloor = g.applied[i]
+	req.ReadAppliedFloor = floor
 	if req.ReadAppliedFloor != 0 {
 		req.ReadPolicy = shardservice.ReadFollower
 	}
-	limit := g.pageBytes
-	if probe.Source == 0 {
-		limit = 128
-	}
-	if err := g.charge(g.frontier.Bytes()); err != nil {
-		return graphwalk.Page{}, err
-	}
+
 	req.MaxRows, req.MaxResultBytes = 1, uint64(limit)
-	g.direct.Graph = &g.result
-	var applied uint64
-	resp, _, err := g.data.querySQLDirect(ctx, route, req, &g.direct, &applied)
+	resp, _, err := g.data.querySQLDirect(ctx, route, req, direct, applied)
 	if err != nil {
 		return graphwalk.Page{}, err
 	}
-	if applied == 0 || g.applied[i] != 0 && g.applied[i] != applied {
+	if *applied == 0 || floor != 0 && *applied != floor {
 		return graphwalk.Page{}, driver.ErrTransactionConflict
-	}
-	if g.applied[i] == 0 {
-		g.applied[i], g.last = applied, i
 	}
 	page, err := resp.GraphPage()
 	if err != nil {
@@ -516,16 +529,21 @@ func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint
 	if err != nil {
 		return nil, 0, false, err
 	}
+	p.Blocks = p.Weight != 0
+	p.Predicate = g.plan.edges.Predicate
+	g.projection = p
+	defer func() {
+		g.answer.parallel = false
+		g.answer.first = false
+		g.projection = graphwalk.Projection{}
+		g.req.GraphRead = graphwalk.Probe{}
+	}()
 	if hit, err := g.repeat(ctx, q); err != nil {
 		return nil, 0, false, err
 	} else if hit {
 		a := &g.answer
 		return a.path[a.start : a.start+a.n], a.cost, a.n != 0, nil
 	}
-	p.Blocks = p.Weight != 0
-	p.Predicate = g.plan.edges.Predicate
-	g.projection = p
-	defer func() { g.projection = graphwalk.Projection{}; g.req.GraphRead = graphwalk.Probe{} }()
 	path, cost, found, err := g.frontier.Search(ctx, g, q)
 	if err == nil {
 		g.remember(q, path, cost)
@@ -534,14 +552,34 @@ func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint
 }
 
 func (g *liveGraphCatalog) ExpandRoute(ctx context.Context, id uint32) error {
+	a := &g.answer
+	if a.parallel {
+		if g.s.flag.Canceled() {
+			return query.ErrCanceled
+		}
+		if !a.first {
+			if err := g.fetchEdges(ctx, id); err != nil {
+				return err
+			}
+		}
+		a.first = false
+	}
 	for i := g.plan.edgeBase; i < len(g.plan.groups); i++ {
 		probe := g.plan.edges
 		probe.Projection = g.projection
 		probe.IDs = binary.LittleEndian.AppendUint32(g.ids[:0], id)
+		prefetched := a.parallel
 		for {
-			page, err := g.read(ctx, i, probe)
-			if err != nil {
-				return err
+			var page graphwalk.Page
+			if prefetched {
+				page = a.lanes[i].page()
+				prefetched = false
+			} else {
+				var err error
+				page, err = g.read(ctx, i, probe)
+				if err != nil {
+					return err
+				}
 			}
 			done, err := g.frontier.RelaxPage(page.IDs, probe.Weight != 0)
 			if done || err != nil {

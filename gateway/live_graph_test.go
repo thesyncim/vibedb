@@ -117,10 +117,11 @@ type graphFault struct {
 	failBarrier   bool
 	barriers      atomic.Int32
 	floored       atomic.Int32
+	strong        atomic.Int32
 	vertices      atomic.Int32
 	beforeBarrier func()
 	missing       distribution.ShardID
-	continuations int
+	continuations atomic.Int32
 }
 
 func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
@@ -143,11 +144,14 @@ func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r 
 		if inner.GraphRead.Present() && inner.GraphRead.Source == 0 {
 			f.vertices.Add(1)
 		}
+		if inner.GraphRead.Source != 0 && inner.ReadPolicy == shardservice.ReadStrong && inner.ReadAppliedFloor == 0 {
+			f.strong.Add(1)
+		}
 		if inner.GraphRead.Present() && inner.ReadAppliedFloor != 0 {
 			f.floored.Add(1)
 		}
 		if len(inner.GraphRead.Start) > 0 {
-			f.continuations++
+			f.continuations.Add(1)
 		}
 		if inner.Shard == f.missing {
 			return nil, ErrReplicatedDial
@@ -372,7 +376,7 @@ func TestLiveRF3Graph(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(8, 4294967295, 1)
-	if fault.continuations == 0 {
+	if fault.continuations.Load() == 0 {
 		t.Fatal("no resume request")
 	}
 	if err := db.SetIntermediateLimit(0); err != nil {
@@ -475,8 +479,8 @@ func TestLiveRF3Route(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("ferry", "[1,4]", 25)
-	if counted.barriers.Load() != 3 || counted.floored.Load() == 0 || counted.vertices.Load() != 0 {
-		t.Fatalf("changing route: barriers=%d floored probes=%d vertex probes=%d", counted.barriers.Load(), counted.floored.Load(), counted.vertices.Load())
+	if counted.barriers.Load() != 1 || counted.strong.Load() != 2 || counted.floored.Load() != 0 || counted.vertices.Load() != 0 {
+		t.Fatalf("changing route: barriers=%d strong=%d floored probes=%d vertex probes=%d", counted.barriers.Load(), counted.strong.Load(), counted.floored.Load(), counted.vertices.Load())
 	}
 	for _, mode := range []string{"metro", "ferry"} {
 		before := counted.floored.Load()
@@ -486,9 +490,23 @@ func TestLiveRF3Route(t *testing.T) {
 		} else {
 			check(mode, "[1,4]", 25)
 		}
-		if counted.floored.Load() != before || counted.barriers.Load() != barriers+3 {
+		if counted.strong.Load() != 2 || counted.floored.Load() != before || counted.barriers.Load() != barriers+3 {
 			t.Fatalf("mode=%s barriers=%d probes=%d prior=%d", mode, counted.barriers.Load()-barriers, counted.floored.Load()-before, g.answer.prior)
 		}
+	}
+	// Force a new multi-hop walk. Each later hop must read both owners
+	// at the original floor, even if one of them has no outgoing edges.
+	g.answer.prior = 0
+	counted.missing = g.plan.groups[g.plan.edgeBase].Shard
+	if err := p.QueryInto(ctx, []any{"metro", "metro"}, &denied); err == nil {
+		denied.Close()
+		t.Fatal("served a route with an unavailable edge owner")
+	}
+	counted.missing = ""
+	before, strong := counted.barriers.Load(), counted.strong.Load()
+	check("metro", "[1,2,3,4]", 12)
+	if counted.barriers.Load() != before+1 || counted.strong.Load() != strong+2 || counted.floored.Load() != 4 || counted.vertices.Load() != 0 {
+		t.Fatalf("multi-hop: barriers=%d strong=%d floored=%d vertex=%d", counted.barriers.Load()-before, counted.strong.Load()-strong, counted.floored.Load(), counted.vertices.Load())
 	}
 	g.data = original
 	check("bus", "null", -1)

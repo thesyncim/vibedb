@@ -6,7 +6,8 @@ binary=$(realpath "${1:?static gateway.test required}")
 logs=${2:?evidence directory required}
 mode=${3:?authority flag required}
 workload=${4:-Changing}
-[[ $workload == Changing || $workload == Search ]]
+[[ $workload == Changing || $workload == Search || $workload == Repeated ]]
+if [[ $workload == Repeated ]]; then workload=; fi
 [[ $mode == 0 || $mode == 1 ]]
 mkdir -p "$logs"
 work=$(mktemp -d)
