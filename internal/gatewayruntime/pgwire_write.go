@@ -421,7 +421,14 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 		// execution of the identity proved it admitted nothing.
 		return nil, err
 	}
-	if w.record.Mode == gateway.DurableSQLCoordinated && result.Direct ||
+	// A coordinated statement whose planning matched no row proposes nothing
+	// and has no ledger entry to acknowledge. The executor reports it as a
+	// direct zero-row completion (it checks the ledger for a retained outcome
+	// of this identity first), so it completes like any direct result.
+	noWrite := w.record.Mode == gateway.DurableSQLCoordinated && result.Direct &&
+		result.Result != nil && result.Result.RowsAffected == 0 &&
+		result.Ack == (durableExecBatchAckWireRequest{})
+	if w.record.Mode == gateway.DurableSQLCoordinated && result.Direct && !noWrite ||
 		w.record.Mode == gateway.DurableSQLDirectOnly && !result.Direct ||
 		result.Result == nil || !result.Direct && !validDurableExecBatchAckRequest(&result.Ack) ||
 		result.Direct && result.Ack != (durableExecBatchAckWireRequest{}) {
