@@ -108,8 +108,8 @@ more space.
 
 If a required journal is missing or belongs to another table, `Open`
 fails. **Never create an empty replacement.** Keep the catalog, the table
-directory, the [.jobs file](format.md#sql-catalog-and-job-journal) and
-every redo journal together.
+directory, the [.jobs file](format.md#sql-catalog-and-job-journal), every
+redo journal and any `.txstage` file together.
 
 ## A transaction across tables
 
