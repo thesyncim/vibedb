@@ -6,5 +6,6 @@
 .worktrees/
 .codex/
 /vibedb-verify
+/vibedb
 __pycache__/
 *.pyc
