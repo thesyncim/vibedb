@@ -479,7 +479,7 @@ type AuthorityRound struct {
 	policy      ReadAuthorityPolicy
 	request     AuthorityRequest
 	usableUntil time.Duration
-	grants      []AuthorityGrant
+	grants      []uint64
 	complete    bool
 	invalidated bool
 }
@@ -500,6 +500,21 @@ type AuthorityRoundEvidence struct {
 // at the exact outbound-send boundary. It requires a current-term commit and a
 // stable, applied configuration; callers should continue ReadIndex otherwise.
 func NewAuthorityRound(
+	clock *CheckedClock,
+	group GroupIdentity,
+	localMember, holderIncarnation, term uint64,
+	config ConfigIdentity,
+	observation AuthorityObservation,
+	policy ReadAuthorityPolicy,
+	nonce uint64,
+) (*AuthorityRound, AuthorityRequest, error) {
+	return new(AuthorityRound).Start(clock, group, localMember, holderIncarnation, term, config, observation, policy, nonce)
+}
+
+// Start initializes a new acquisition in exclusively owned, inactive
+// storage. Previously exported tokens remain detached values. A failed
+// start leaves the destination unchanged.
+func (dst *AuthorityRound) Start(
 	clock *CheckedClock,
 	group GroupIdentity,
 	localMember, holderIncarnation, term uint64,
@@ -547,11 +562,14 @@ func NewAuthorityRound(
 	if !ok {
 		return nil, AuthorityRequest{}, ErrDeadlineOverflow
 	}
-	return &AuthorityRound{
-		clock: clock, policy: clonePolicy(policy), request: request,
-		usableUntil: usableUntil,
-		grants:      make([]AuthorityGrant, 0, len(policy.Voters)),
-	}, request, nil
+	policy.Voters = append(dst.policy.Voters[:0], policy.Voters...)
+	policy.Capabilities = append(dst.policy.Capabilities[:0], policy.Capabilities...)
+	voters := dst.grants[:0]
+	if cap(voters) < policy.Quorum() {
+		voters = make([]uint64, 0, policy.Quorum())
+	}
+	*dst = AuthorityRound{clock: clock, policy: policy, request: request, usableUntil: usableUntil, grants: voters}
+	return dst, request, nil
 }
 
 // Request returns a detached copy of the exact round request.
@@ -578,7 +596,7 @@ func (round *AuthorityRound) Evidence() AuthorityRoundEvidence {
 	if len(round.grants) != 0 {
 		result.AcceptedVoters = make([]uint64, 0, len(round.grants))
 		for _, grant := range round.grants {
-			result.AcceptedVoters = append(result.AcceptedVoters, grant.Voter)
+			result.AcceptedVoters = append(result.AcceptedVoters, grant)
 		}
 		slices.Sort(result.AcceptedVoters)
 	}
@@ -623,11 +641,11 @@ func (round *AuthorityRound) AddGrant(grant AuthorityGrant) error {
 		return ErrRoundExpired
 	}
 	for _, prior := range round.grants {
-		if prior.Voter == grant.Voter {
+		if prior == grant.Voter {
 			return fmt.Errorf("%w: voter %d", ErrInvalidGrant, grant.Voter)
 		}
 	}
-	round.grants = append(round.grants, grant)
+	round.grants = append(round.grants, grant.Voter)
 	if len(round.grants) >= round.policy.Quorum() {
 		round.complete = true
 	}
@@ -889,7 +907,7 @@ func (book *PromiseBook) Grant(request AuthorityRequest, observation AuthorityOb
 			}
 			grant := AuthorityGrant{Request: request, Voter: book.localMember,
 				GrantedAt: now, PromiseUntil: promiseUntil}
-			book.record = &promiseRecord{request: request, promiseUntil: promiseUntil, grant: grant}
+			*book.record = promiseRecord{request: request, promiseUntil: promiseUntil, grant: grant}
 			return grant, nil
 		}
 		if sameAuthorityIdentity(book.record.request, request) && request.Nonce <= book.record.request.Nonce {
@@ -915,7 +933,10 @@ func (book *PromiseBook) Grant(request AuthorityRequest, observation AuthorityOb
 		Request: request, Voter: book.localMember,
 		GrantedAt: now, PromiseUntil: promiseUntil,
 	}
-	book.record = &promiseRecord{request: request, promiseUntil: promiseUntil, grant: grant}
+	if book.record == nil {
+		book.record = new(promiseRecord)
+	}
+	*book.record = promiseRecord{request: request, promiseUntil: promiseUntil, grant: grant}
 	return grant, nil
 }
 

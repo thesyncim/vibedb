@@ -74,6 +74,7 @@ type Inbound struct {
 	Ping         uint64
 	payloadBytes int
 	heartbeat    *heartbeatSlot
+	control      *raftauthority.MessageSlot
 }
 
 // PayloadBytes returns the validated encoded payload size measured by
@@ -449,7 +450,7 @@ func (registry *StaticRegistry) decodeInbound(
 		if !hasRoster || header.roster != roster {
 			return Inbound{}, fmt.Errorf("%w: read-authority enrollment digest differs", ErrUnauthorized)
 		}
-		inbound, err := registry.decodeAuthorityInbound(header, payload, view, slab)
+		inbound, err := registry.decodeAuthorityInbound(header, payload, view, slab, pool != nil)
 		inbound.Node = authenticated.Node
 		return inbound, err
 	}
@@ -513,7 +514,7 @@ func (registry *StaticRegistry) decodeAuthorityInbound(
 	header frameHeader,
 	payload []byte,
 	view *authorityView,
-	slab *InboundDecodeSlab,
+	slab *InboundDecodeSlab, recycle bool,
 ) (Inbound, error) {
 	if len(payload) != raftauthority.CanonicalMessageBytes {
 		return Inbound{}, fmt.Errorf("%w: authority payload bytes %d", ErrUnsupportedFrame, len(payload))
@@ -549,6 +550,10 @@ func (registry *StaticRegistry) decodeAuthorityInbound(
 			Group: header.group, From: header.from, Authority: &slab.authority,
 			payloadBytes: raftauthority.CanonicalMessageBytes,
 		}, nil
+	}
+	if recycle {
+		slot := raftauthority.TakeMessage(message)
+		return Inbound{Group: header.group, From: header.from, Authority: &slot.Message, control: slot, payloadBytes: raftauthority.CanonicalMessageBytes}, nil
 	}
 	owned := new(raftauthority.Message)
 	*owned = message

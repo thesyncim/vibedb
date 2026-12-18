@@ -19,6 +19,7 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -144,6 +145,7 @@ type OutboundMessage struct {
 	Quiescence QuiescenceMarker
 	// HeartbeatSlot is set only by the host after it detaches the message.
 	HeartbeatSlot *raftmodel.HeartbeatSlot
+	AuthoritySlot *raftauthority.MessageSlot
 }
 
 // QuiescenceMarker is the exact tuple an idle group agrees to quiesce under.
@@ -2264,6 +2266,20 @@ func validateOrdinaryMessage(message *pb.Message) (int, error) {
 		payloadBytes += dataBytes
 		previousIndex = entry.GetIndex()
 		previousTerm = entry.GetTerm()
+	}
+	// These canonical heartbeats have four required one-byte tags, a
+	// one-byte enum and three varints. Preserve protobuf presence (including
+	// a present but empty context) and fall back for uncommon shapes.
+	if (message.GetType() == pb.MsgHeartbeat || message.GetType() == pb.MsgHeartbeatResp) &&
+		message.LogTerm == nil && message.Index == nil && message.Reject == nil && message.RejectHint == nil {
+		size := 5 + protowire.SizeVarint(message.GetTo()) + protowire.SizeVarint(message.GetFrom()) + protowire.SizeVarint(message.GetTerm())
+		if message.Commit != nil {
+			size += 1 + protowire.SizeVarint(message.GetCommit())
+		}
+		if message.Context != nil {
+			size += 1 + protowire.SizeBytes(contextBytes)
+		}
+		return size, nil
 	}
 	size := proto.Size(message)
 	if size < 0 || size > raftmodel.MaxInboundMessageBytes || size == math.MaxInt {

@@ -478,6 +478,18 @@ func TestLiveRF3Route(t *testing.T) {
 	if counted.barriers.Load() != 3 || counted.floored.Load() == 0 || counted.vertices.Load() != 0 {
 		t.Fatalf("changing route: barriers=%d floored probes=%d vertex probes=%d", counted.barriers.Load(), counted.floored.Load(), counted.vertices.Load())
 	}
+	for _, mode := range []string{"metro", "ferry"} {
+		before := counted.floored.Load()
+		barriers := counted.barriers.Load()
+		if mode == "metro" {
+			check(mode, "[1,2,3,4]", 12)
+		} else {
+			check(mode, "[1,4]", 25)
+		}
+		if counted.floored.Load() != before || counted.barriers.Load() != barriers+3 {
+			t.Fatalf("mode=%s barriers=%d probes=%d prior=%d", mode, counted.barriers.Load()-barriers, counted.floored.Load()-before, g.answer.prior)
+		}
+	}
 	g.data = original
 	check("bus", "null", -1)
 	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
@@ -528,7 +540,12 @@ func BenchmarkLiveRF3Route(b *testing.B) {
 func BenchmarkLiveRF3RouteAuthority(b *testing.B)         { benchmarkRF3Route(b, true, false) }
 func BenchmarkLiveRF3RouteChanging(b *testing.B)          { benchmarkRF3Route(b, false, true) }
 func BenchmarkLiveRF3RouteChangingAuthority(b *testing.B) { benchmarkRF3Route(b, true, true) }
+func BenchmarkLiveRF3RouteSearch(b *testing.B)            { benchmarkRF3RouteMode(b, false, true, true) }
+func BenchmarkLiveRF3RouteSearchAuthority(b *testing.B)   { benchmarkRF3RouteMode(b, true, true, true) }
 func benchmarkRF3Route(b *testing.B, authority, changing bool) {
+	benchmarkRF3RouteMode(b, authority, changing, false)
+}
+func benchmarkRF3RouteMode(b *testing.B, authority, changing, search bool) {
 	db := liveAirport(b, authority)
 	ctx := b.Context()
 	p, err := db.Prepare(ctx, airportSQL)
@@ -541,6 +558,11 @@ func benchmarkRF3Route(b *testing.B, authority, changing bool) {
 	run := func() {
 		want, minutes := "[1,2,3,4]", int64(12)
 		if changing {
+			// Drop older answers so each alternating filter has to search.
+			// Keep the most recent answer for endpoint and floor revalidation.
+			if search {
+				db.session.liveGraphs.answer.prior = 0
+			}
 			if args[0] == "metro" {
 				args[0], args[1] = "ferry", "ferry"
 				want, minutes = "[1,4]", 25

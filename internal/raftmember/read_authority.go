@@ -190,6 +190,7 @@ type runtimeAuthority struct {
 	// under the old token while the next quorum is collected.
 	round   *raftauthority.AuthorityRound
 	renewal *raftauthority.AuthorityRound
+	storage [2]*raftauthority.AuthorityRound
 	nonce   uint64
 	// disabled retains the promise book and election gate while a local
 	// downgrade drains. Clearing a live promise here would let an election
@@ -203,6 +204,7 @@ type runtimeAuthority struct {
 	installedVoters   []uint64
 	leaderIncarnation func(uint64) (uint64, bool, error)
 	outbound          []OutboundMessage
+	queue             []OutboundMessage
 	// confDigest caches the deterministic SHA-256 of the immutable published
 	// ConfState so high-frequency read-authority checks avoid re-marshaling and
 	// re-hashing the same membership configuration on every read.
@@ -331,7 +333,7 @@ func (runtime *Runtime) installReadAuthority(options ReadAuthorityOptions, prist
 	state := &runtimeAuthority{
 		policy: cloneAuthorityPolicy(options.Policy), clock: options.Clock, promise: book,
 		leaderIncarnation: options.LeaderIncarnation,
-		outbound:          make([]OutboundMessage, 0, len(options.Policy.Voters)),
+		queue:             make([]OutboundMessage, 0, len(options.Policy.Voters)),
 		installedVoters:   clonePublishedVoters(runtime),
 	}
 	runtime.authority = state
@@ -754,7 +756,7 @@ func (runtime *Runtime) StartReadAuthorityRound() error {
 		if expired {
 			state.round = nil
 			if state.renewal == nil {
-				state.outbound = state.outbound[:0]
+				state.clearOutbound()
 			}
 		}
 	}
@@ -765,7 +767,7 @@ func (runtime *Runtime) StartReadAuthorityRound() error {
 		}
 		if expired {
 			state.renewal = nil
-			state.outbound = state.outbound[:0]
+			state.clearOutbound()
 		}
 	}
 	if state.renewal != nil && state.renewal.HasQuorum() {
@@ -775,7 +777,7 @@ func (runtime *Runtime) StartReadAuthorityRound() error {
 		// than two rounds.
 		state.round = state.renewal
 		state.renewal = nil
-		state.outbound = state.outbound[:0]
+		state.clearOutbound()
 		return nil
 	}
 	if state.renewal != nil {
@@ -793,7 +795,16 @@ func (runtime *Runtime) StartReadAuthorityRound() error {
 		return raftauthority.ErrInvalidRequest
 	}
 	state.nonce++
-	round, request, err := raftauthority.NewAuthorityRound(
+	// There is no outstanding candidate here. Reuse only the spare
+	// round, never the active capability, even if the acquisition fails.
+	idx := 0
+	if state.round != nil && state.round == state.storage[0] {
+		idx = 1
+	}
+	if state.storage[idx] == nil {
+		state.storage[idx] = new(raftauthority.AuthorityRound)
+	}
+	round, request, err := state.storage[idx].Start(
 		state.clock, authorityGroupKey(runtime.identity.Group), runtime.identity.MemberID,
 		runtime.identity.NodeIncarnation, status.GetTerm(), observation.Config,
 		observation, state.policy, state.nonce,
@@ -814,15 +825,15 @@ func (runtime *Runtime) StartReadAuthorityRound() error {
 	} else {
 		state.renewal = round
 	}
-	state.outbound = state.outbound[:0]
+	state.clearOutbound()
 	for _, voter := range state.policy.Voters {
 		if voter == runtime.identity.MemberID {
 			continue
 		}
-		requestCopy := request
+		slot := raftauthority.TakeMessage(raftauthority.Message{Kind: raftauthority.MessageRequest, Request: request})
 		state.outbound = append(state.outbound, OutboundMessage{
 			Group: runtime.identity.Group, From: runtime.identity.MemberID, To: voter,
-			Authority: &raftauthority.Message{Kind: raftauthority.MessageRequest, Request: requestCopy},
+			Authority: &slot.Message, AuthoritySlot: slot,
 		})
 	}
 	state.roundsStarted.Add(1)
@@ -888,6 +899,16 @@ func (runtime *Runtime) EnsureReadAuthorityRound() error {
 		return err
 	}
 	return runtime.StartReadAuthorityRound()
+}
+
+func (state *runtimeAuthority) clearOutbound() {
+	for i := range state.outbound {
+		if slot := state.outbound[i].AuthoritySlot; slot != nil {
+			slot.Release()
+		}
+	}
+	clear(state.outbound)
+	state.outbound = state.queue[:0]
 }
 
 // DrainAuthorityOutbound transfers one detached request to the Host. The
@@ -1254,9 +1275,10 @@ func (runtime *Runtime) StepAuthorityMessageFrom(
 			}
 			return OutboundMessage{}, false, grantErr
 		}
+		slot := raftauthority.TakeMessage(raftauthority.Message{Kind: raftauthority.MessageGrant, Request: grant.Request, Grant: grant})
 		return OutboundMessage{
 			Group: runtime.identity.Group, From: runtime.identity.MemberID, To: grant.Request.Holder,
-			Authority: &raftauthority.Message{Kind: raftauthority.MessageGrant, Request: grant.Request, Grant: grant},
+			Authority: &slot.Message, AuthoritySlot: slot,
 		}, true, nil
 	case raftauthority.MessageGrant:
 		if message.Request.Holder != runtime.identity.MemberID {
@@ -1353,7 +1375,7 @@ func (runtime *Runtime) refreshAuthority() {
 		if state.renewal != nil {
 			state.renewal.Invalidate()
 		}
-		state.outbound = state.outbound[:0]
+		state.clearOutbound()
 	}
 }
 
@@ -1384,7 +1406,7 @@ func (runtime *Runtime) disableStaleAuthorityOnCommittedRosterChange(state *runt
 		state.renewal.Invalidate()
 		state.renewal = nil
 	}
-	state.outbound = state.outbound[:0]
+	state.clearOutbound()
 	return true
 }
 
@@ -1408,6 +1430,6 @@ func (runtime *Runtime) invalidateAuthority() {
 			runtime.authority.renewal.Invalidate()
 			runtime.authority.renewal = nil
 		}
-		runtime.authority.outbound = runtime.authority.outbound[:0]
+		runtime.authority.clearOutbound()
 	}
 }

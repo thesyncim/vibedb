@@ -520,7 +520,7 @@ func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint
 		return nil, 0, false, err
 	} else if hit {
 		a := &g.answer
-		return a.path[:a.n], a.cost, a.n != 0, nil
+		return a.path[a.start : a.start+a.n], a.cost, a.n != 0, nil
 	}
 	p.Blocks = p.Weight != 0
 	p.Predicate = g.plan.edges.Predicate

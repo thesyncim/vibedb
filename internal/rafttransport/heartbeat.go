@@ -61,3 +61,12 @@ func (in Inbound) HeartbeatRelease() func() {
 	}
 	return in.heartbeat.release
 }
+
+// ControlRelease transfers a single release for the received heartbeat or
+// authority message. Authority admission copies the message synchronously.
+func (in Inbound) ControlRelease() func() {
+	if in.control != nil {
+		return in.control.Release
+	}
+	return in.HeartbeatRelease()
+}

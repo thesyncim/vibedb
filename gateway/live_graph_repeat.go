@@ -10,21 +10,28 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// Cache one short answer, never rows, snapshots, or a read permit. Limits
+type routeMemo struct {
+	query    graphwalk.Route
+	start, n int
+	cost     int64
+}
+
+// Short answers share a fixed key and path arena and a single validated
+// cut. Never retain rows, snapshots, or a read permit. Limits
 // here only control reuse. Longer paths and larger clusters walk normally.
 type graphAnswer struct {
-	query                graphwalk.Route
-	key                  [192]byte
-	path                 [32]uint32
-	edges                [32]int64
-	n                    int
-	cost                 int64
-	applied              [8]uint64
-	authority            serviceauthz.Authority
-	ready, pending, used bool
-	confirmed            bool // all nonzero floors were revalidated together this statement
-	tasks                [8]graphBarrier
-	wg                   sync.WaitGroup
+	routeMemo
+	older                  [3]routeMemo
+	prior, keyEnd, pathEnd int
+	key                    [192]byte
+	path                   [32]uint32
+	edges                  [32]int64
+	applied                [8]uint64
+	authority              serviceauthz.Authority
+	ready, pending, used   bool
+	confirmed              bool // all nonzero floors were revalidated together this statement
+	tasks                  [8]graphBarrier
+	wg                     sync.WaitGroup
 }
 
 type graphBarrier struct {
@@ -57,22 +64,38 @@ func (b *graphBarrier) run() {
 
 func (g *liveGraphCatalog) remember(q graphwalk.Route, path []uint32, cost int64) {
 	a := &g.answer
+	// A path and its cost can use the same search in one projection.
+	if a.pending && a.query == q {
+		return
+	}
+	// Keep other answers only when this search ran on exactly the
+	// previously validated cut. A newly visited group changes the cut.
+	size := len(q.Weight) + len(q.Filter) + len(q.Value)
+	if a.ready && a.confirmed && g.last < 0 && a.authority == g.req.Authority && a.prior < len(a.older) && size <= len(a.key)-a.keyEnd && len(path) <= len(a.path)-a.pathEnd {
+		a.older[a.prior] = a.routeMemo
+		a.prior++
+	} else {
+		a.prior, a.keyEnd, a.pathEnd = 0, 0, 0
+	}
 	a.ready, a.pending, a.used = false, false, false
-	if len(path) > len(a.path) || len(g.applied) > len(a.applied) || len(q.Weight)+len(q.Filter)+len(q.Value) > len(a.key) || g.plan.definition.Predicate != "" {
+	if len(path) > len(a.path) || len(g.applied) > len(a.applied) || size > len(a.key) || g.plan.definition.Predicate != "" {
 		return
 	}
 	a.authority = g.req.Authority
-	buf := a.key[:]
+	buf := a.key[a.keyEnd:]
+	a.keyEnd += size
 	for _, field := range []*string{&q.Weight, &q.Filter, &q.Value} {
 		n := copy(buf, *field)
 		*field = byteview.String(buf[:n])
 		buf = buf[n:]
 	}
 	a.query = q
-	a.n = copy(a.path[:], path)
+	a.start = a.pathEnd
+	a.n = copy(a.path[a.start:], path)
+	a.pathEnd += a.n
 	if q.Edges {
 		for i := 1; i < a.n; i++ {
-			a.edges[i] = g.frontier.RouteEdge(i)
+			a.edges[a.start+i] = g.frontier.RouteEdge(i)
 		}
 	}
 	a.cost = cost
@@ -147,12 +170,21 @@ func (g *liveGraphCatalog) repeat(ctx context.Context, q graphwalk.Route) (bool,
 	// group sets g.last, restoring normal end-of-statement validation.
 	a.confirmed = true
 	a.used = a.query == q
+	if !a.used {
+		for i := range a.prior {
+			if a.older[i].query == q {
+				a.routeMemo, a.older[i] = a.older[i], a.routeMemo
+				a.used = true
+				break
+			}
+		}
+	}
 	return a.used, ctx.Err()
 }
 
 func (g *liveGraphCatalog) RouteEdge(i int) int64 {
 	if g.answer.used {
-		return g.answer.edges[i]
+		return g.answer.edges[g.answer.start+i]
 	}
 	return g.frontier.RouteEdge(i)
 }

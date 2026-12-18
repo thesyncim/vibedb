@@ -8,6 +8,7 @@ import (
 	"net"
 	"runtime/trace"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -162,6 +163,9 @@ type ReplicatedExecutor struct {
 	replicaHealth  replicaHealthTable
 	// Pooled hedge state with its timers; see getHedger.
 	hedgers, leaderWatches sync.Pool
+	// A small fan-out can migrate across Ps without repopulating a
+	// per-P pool. Cleared watches retain only a timer and a call shell.
+	spareWatches [4]atomic.Pointer[leaderWatch]
 }
 
 // ReplicatedExecutorOptions bounds retry resources and the in-memory leader

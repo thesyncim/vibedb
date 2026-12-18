@@ -2098,6 +2098,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				return owner.stop(errors.New("raftservice: outbound message has no transport"))
 			}
 			err := owner.outbound.Send(pending)
+			if slot := pending.AuthoritySlot; slot != nil && (err == nil || err == rafttransport.ErrBackpressure) {
+				slot.Release()
+			}
 			if slot := pending.HeartbeatSlot; slot != nil && (err == nil || err == rafttransport.ErrBackpressure) {
 				slot.Release()
 			}
@@ -2633,7 +2636,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.waiter, reply.err = handoffProposalWaiter(request.delivery, reply.waiter)
 		}
 	case requestInbound:
-		release := request.inbound.HeartbeatRelease()
+		release := request.inbound.ControlRelease()
 		if request.inbound.Group != request.group || inboundPayloadCount(request.inbound) != 1 {
 			reply.err = ErrInvalidOwner
 		} else if member, found := owner.members[request.group]; found &&
@@ -5767,7 +5770,7 @@ func (owner *Owner) TryInboundBestEffort(ctx context.Context, inbound rafttransp
 	}
 	if err := owner.publish(request); err != nil {
 		if err == ErrIngressFull {
-			if release := inbound.HeartbeatRelease(); release != nil {
+			if release := inbound.ControlRelease(); release != nil {
 				release()
 			}
 			owner.inboundDropped.Add(1)

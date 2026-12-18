@@ -1212,8 +1212,8 @@ func (host *Host) adoptAuthorityMessage(
 	if err := host.admitInput(group, int64(size)); err != nil {
 		return err
 	}
-	owned := *message
-	group.messages.push(queuedMessage{authority: &owned, authoritySource: source, size: int64(size)})
+	slot := raftauthority.TakeMessage(*message)
+	group.messages.push(queuedMessage{authority: &slot.Message, release: slot.Release, authoritySource: source, size: int64(size)})
 	host.chargeInput(group, int64(size))
 	host.recordActivity(group)
 	host.wake(group)
@@ -2558,6 +2558,9 @@ func (host *Host) runInputBounded(
 			group.nextClass = (class + 1) % inputClassCount
 			progress.Kind = ProgressMessage
 			if item.authority != nil {
+				if item.release != nil {
+					defer item.release()
+				}
 				runtime, ok := group.runtime.(authorityRuntime)
 				if !ok {
 					return progress, true, raftauthority.ErrPolicyDisabled
@@ -2875,10 +2878,13 @@ func (host *Host) enqueueOutbound(group *groupState, outbound raftmember.Outboun
 		return ErrOutboxFull
 	}
 	if outbound.Authority != nil {
-		copyOfAuthority := *outbound.Authority
+		slot := outbound.AuthoritySlot
+		if slot == nil || &slot.Message != outbound.Authority {
+			slot = raftauthority.TakeMessage(*outbound.Authority)
+		}
 		owned = raftmember.OutboundMessage{
 			Group: group.key, From: outbound.From, To: outbound.To,
-			Authority: &copyOfAuthority,
+			Authority: &slot.Message, AuthoritySlot: slot,
 		}
 	} else {
 		// MeasureOrdinaryMessage validated the graph above. Limit recycling

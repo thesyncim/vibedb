@@ -130,8 +130,9 @@ const (
 // leaderWatch is one leader request's pending hedge, pooled with its timer so
 // a request that answers within its hedge delay allocates nothing for it.
 type leaderWatch struct {
-	timer *time.Timer
-	state atomic.Int32
+	barrier *shardservice.ReplicatedCall
+	timer   *time.Timer
+	state   atomic.Int32
 	// superseded is set, before an abortable request is aborted, when a
 	// member claimed leadership in a newer term.
 	superseded atomic.Bool
@@ -167,6 +168,14 @@ type leaderWatch struct {
 }
 
 func (executor *ReplicatedExecutor) getLeaderWatch() *leaderWatch {
+	for i := range executor.spareWatches {
+		spare := &executor.spareWatches[i]
+		if spare.Load() != nil {
+			if w := spare.Swap(nil); w != nil {
+				return w
+			}
+		}
+	}
 	if watch, ok := executor.leaderWatches.Get().(*leaderWatch); ok {
 		return watch
 	}
@@ -213,7 +222,13 @@ func (watch *leaderWatch) finish(answered bool) (superseded bool) {
 		}
 		release()
 		if watch.timer.Stop() {
-			*watch = leaderWatch{timer: watch.timer}
+			*watch = leaderWatch{timer: watch.timer, barrier: watch.barrier}
+			for i := range executor.spareWatches {
+				spare := &executor.spareWatches[i]
+				if spare.Load() == nil && spare.CompareAndSwap(nil, watch) {
+					return false
+				}
+			}
 			executor.leaderWatches.Put(watch)
 		}
 		return false
