@@ -1,9 +1,13 @@
 package main
 
+import "os"
+
 func Example() {
-	main()
+	if err := run(os.Stdout); err != nil {
+		panic(err)
+	}
 	// Output:
-	// Porto to Lisbon, hops = 2
-	// Porto to Lisbon, hops = 1
-	// No route
+	// Porto to Lisbon via Coimbra: 2 hops
+	// Service 1 now runs direct: 1 hop
+	// Service 1 is withdrawn: no route
 }

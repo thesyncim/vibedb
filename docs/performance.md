@@ -2,10 +2,14 @@
 
 [Documentation](README.md) · [Benchmark recipes](benchmarks/README.md) · [Stability](status.md)
 
-Start with one operation you can verify. If your application fetches a
-single score, prepare the lookup, check the returned score, and close the
-cursor in both builds. A benchmark that drains a whole result answers a
-different question.
+How do you get a number you can trust? Start with one operation you can
+verify. If your application fetches a single score, prepare the lookup,
+check the returned score and close the cursor in both builds. A benchmark
+that drains a whole result answers a different question.
+
+For a first run, [reproduce the README numbers](benchmarks/README.md#reproduce-the-readme-numbers).
+Two commands measure a prepared lookup and the heap a loaded table
+retains. Run them on a quiet machine and take the median of five samples.
 
 ## Read the numbers
 

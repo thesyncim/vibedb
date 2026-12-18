@@ -9,6 +9,10 @@ Close rows promptly and use the supplied `*sql.Tx` inside `driver.WithTx`.
 With `sql.Open("vibedb", ":memory:")`, set `db.SetMaxOpenConns(1)` before
 concurrent use. The standard library allocates row and argument storage.
 
+For a complete program, run `go run ./examples/databasesql` from the
+repository root. [It](../../examples/databasesql/main.go) lists a
+departures board, then books seats inside `driver.WithTx`.
+
 ## `database/sql` quick start
 
 Run this program in a [Go module with VibeDB installed](../getting-started.md).
@@ -150,8 +154,7 @@ UTF-8 strings and byte slices, `query.Number` and numeric
 | SQL text and placeholders | 16 MiB and 65,536 placeholders |
 | Parameters | 4 MiB each, 16 MiB total |
 | Primary key and document | 256 bytes and 4 MiB respectively |
-| Default durable transaction per table | 64 keys, about 16 MiB |
-| Default durable transaction across tables | 16 tables, 256 keys, about 64 MiB |
+| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table |
 | Clause items | 1,024 |
 | Default result and intermediate storage | 100,000 rows, 64 MiB result, 64 MiB intermediates |
 

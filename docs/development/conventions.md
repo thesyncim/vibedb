@@ -8,10 +8,18 @@ For example, consider a write that commits just as the connection closes.
 
 ## Errors and identity
 
-Return an exported `Err...` value with a package prefix such as
-`"store: ..."`. Wrap it with `%w`. A typed error that adds metadata
-should implement `Unwrap()` so callers can use `errors.Is` and `errors.As`
-without parsing text.
+Return an exported `Err...` value whose text starts with a prefix. The
+storage and SQL packages use `"vibedb: ..."`, and service packages use
+their own name, such as `"raftservice: ..."`. Follow the package you are
+in. Wrap with `%w`. A typed error that adds metadata should implement
+`Unwrap()` so callers can use `errors.Is` and `errors.As` without parsing
+text.
+
+```go
+var ErrTooLarge = errors.New("vibedb: table chunk address space exhausted")
+
+return fmt.Errorf("%w: need=%d", ErrTooLarge, need)
+```
 
 | What happened | What to preserve |
 | --- | --- |
