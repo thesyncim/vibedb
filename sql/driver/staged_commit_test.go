@@ -6,8 +6,10 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store/durable"
@@ -437,5 +439,315 @@ func TestStagedAutocommitStatements(t *testing.T) {
 	}
 	if got := stagedCount(t, db, "SELECT count(*) FROM u WHERE id + code = 999"); got != 1000 {
 		t.Fatalf("failed statement changed %d rows", 1000-got)
+	}
+}
+
+// copyDatabaseFiles copies every file of the catalog at path into dir while the
+// database is live, as a crash with every write reaching the operating system
+// would leave them. It returns the copy's catalog path.
+func copyDatabaseFiles(t *testing.T, path, dir string) string {
+	t.Helper()
+	base := filepath.Base(path)
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copyPath func(src, dst string)
+	copyPath = func(src, dst string) {
+		info, err := os.Stat(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.IsDir() {
+			if err := os.MkdirAll(dst, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			children, err := os.ReadDir(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, child := range children {
+				copyPath(filepath.Join(src, child.Name()), filepath.Join(dst, child.Name()))
+			}
+			return
+		}
+		in, err := os.Open(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close()
+		out, err := os.Create(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, base) || strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		copyPath(filepath.Join(filepath.Dir(path), name), filepath.Join(dir, name))
+	}
+	return filepath.Join(dir, base)
+}
+
+// TestStagedCommitCrashImagesRollForward captures the live file set after
+// every applied chunk, including the first write to a table created after
+// BEGIN, and opens each image as a crash would leave it.
+func TestStagedCommitCrashImagesRollForward(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	db := openStagedTestDB(t, path)
+	defer db.Close()
+	for _, ddl := range []string{
+		"CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT)",
+		"CREATE TABLE u (id INTEGER PRIMARY KEY, code INTEGER NOT NULL)",
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 300; i++ {
+		if _, err := tx.Exec("INSERT INTO u VALUES (?, ?)", int64(i), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err = db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedInsertRows(t, tx, "a", 0, 400)
+	stagedInsertRows(t, tx, "fresh", 0, 400)
+	if _, err := tx.Exec("UPDATE u SET code = 299 - code"); err != nil {
+		t.Fatal(err)
+	}
+	// A unique index created after BEGIN still constrains the apply.
+	if _, err := db.Exec("CREATE UNIQUE INDEX u_code ON u (code)"); err != nil {
+		t.Fatal(err)
+	}
+
+	var images []string
+	stagedChunkAppliedHook = func() error {
+		images = append(images, copyDatabaseFiles(t, path, t.TempDir()))
+		return nil
+	}
+	err = tx.Commit()
+	stagedChunkAppliedHook = nil
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if len(images) < 3 {
+		t.Fatalf("captured %d crash images, want several chunks", len(images))
+	}
+	for i, image := range images {
+		crashed := openStagedTestDB(t, image)
+		for query, want := range map[string]int{
+			"SELECT count(*) FROM a":                       400,
+			"SELECT count(*) FROM fresh":                   400,
+			"SELECT count(*) FROM u WHERE id + code = 299": 300,
+		} {
+			if got := stagedCount(t, crashed, query); got != want {
+				t.Fatalf("image %d: %s = %d, want %d", i, query, got, want)
+			}
+		}
+		if _, err := crashed.Exec("INSERT INTO u VALUES (1000, 0)"); err == nil {
+			t.Fatalf("image %d: unique index lost after roll forward", i)
+		}
+		if err := crashed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(image + stagedCommitSuffix); !os.IsNotExist(err) {
+			t.Fatalf("image %d: staging file survived recovery: %v", i, err)
+		}
+	}
+}
+
+// TestStagedCommitFullTextIndexAfterRollForward checks that a derived index
+// built at open reflects a rolled-forward transaction.
+func TestStagedCommitFullTextIndexAfterRollForward(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	db := openStagedTestDB(t, path)
+	defer db.Close()
+	for _, ddl := range []string{
+		"CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT NOT NULL, fts TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)",
+		"CREATE INDEX docs_fts ON docs USING gin (fts)",
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 500; i++ {
+		body := "plain text"
+		if i%5 == 0 {
+			body = "staged needle"
+		}
+		if _, err := tx.Exec("INSERT INTO docs (id, body) VALUES (?, ?)", int64(i), body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var image string
+	chunks := 0
+	stagedChunkAppliedHook = func() error {
+		if chunks++; chunks == 2 {
+			image = copyDatabaseFiles(t, path, t.TempDir())
+		}
+		return nil
+	}
+	err = tx.Commit()
+	stagedChunkAppliedHook = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	const search = "SELECT count(*) FROM docs WHERE fts @@ to_tsquery('english', 'needle')"
+	if got := stagedCount(t, db, search); got != 100 {
+		t.Fatalf("live search = %d, want 100", got)
+	}
+	crashed := openStagedTestDB(t, image)
+	defer crashed.Close()
+	if got := stagedCount(t, crashed, search); got != 100 {
+		t.Fatalf("search after roll forward = %d, want 100", got)
+	}
+}
+
+// TestStagedAutocommitCascadesAndTriggers runs oversized autocommit
+// statements whose cascades and triggers write other tables.
+func TestStagedAutocommitCascadesAndTriggers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	db := openStagedTestDB(t, path)
+	defer db.Close()
+	for _, ddl := range []string{
+		"CREATE TABLE p (id INTEGER PRIMARY KEY, code INTEGER UNIQUE)",
+		"CREATE TABLE child (id INTEGER PRIMARY KEY, code INTEGER REFERENCES p(code) ON UPDATE CASCADE ON DELETE CASCADE, amount INTEGER)",
+		"CREATE TABLE removed (id INTEGER PRIMARY KEY, amount INTEGER)",
+		"CREATE FUNCTION log_remove() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO removed(id,amount) VALUES (OLD.id,OLD.amount); RETURN NULL; END; $$",
+		"CREATE TRIGGER log_remove AFTER DELETE ON child FOR EACH ROW EXECUTE FUNCTION log_remove()",
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := tx.Exec("INSERT INTO p VALUES (?, ?)", int64(i), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("INSERT INTO child VALUES (?, ?, 1)", int64(i), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("DELETE FROM p WHERE id >= 50"); err != nil {
+		t.Fatalf("oversized cascading DELETE: %v", err)
+	}
+	for query, want := range map[string]int{
+		"SELECT count(*) FROM p":       50,
+		"SELECT count(*) FROM child":   50,
+		"SELECT count(*) FROM removed": 150,
+	} {
+		if got := stagedCount(t, db, query); got != want {
+			t.Fatalf("%s = %d, want %d", query, got, want)
+		}
+	}
+}
+
+// TestStagedAutocommitStatementForms covers oversized statement shapes beyond
+// plain INSERT, UPDATE and DELETE.
+func TestStagedAutocommitStatementForms(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	db := openStagedTestDB(t, path)
+	defer db.Close()
+	for _, ddl := range []string{
+		"CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+		"CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER)",
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 300; i++ {
+		if _, err := tx.Exec("INSERT INTO s VALUES (?, ?)", int64(i), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	forms := []struct {
+		name, sql string
+		returned  int // rows RETURNING yields; -1 for Exec
+	}{
+		{"insert select on conflict", "INSERT INTO t SELECT id, v FROM s ON CONFLICT (id) DO UPDATE SET v = excluded.v", -1},
+		{"update range", "UPDATE t SET v = v + 1 WHERE id < 200", -1},
+		{"update returning", "UPDATE t SET v = v + 1 RETURNING id", 300},
+		{"delete returning", "DELETE FROM t WHERE id >= 200 RETURNING id", 100},
+		{"update from small", "UPDATE t SET v = s.v + 1 FROM s WHERE t.id = s.id AND s.id < 10", -1},
+	}
+	for _, form := range forms {
+		if form.returned < 0 {
+			if _, err := db.Exec(form.sql); err != nil {
+				t.Fatalf("%s: %v", form.name, err)
+			}
+			continue
+		}
+		rows, err := db.Query(form.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", form.name, err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatalf("%s: %v", form.name, err)
+		}
+		if n != form.returned {
+			t.Fatalf("%s returned %d rows, want %d", form.name, n, form.returned)
+		}
+	}
+	var count, sum int64
+	if err := db.QueryRow("SELECT count(*), sum(v) FROM t").Scan(&count, &sum); err != nil {
+		t.Fatal(err)
+	}
+	// 200 rows survive; ids < 200 got +1 (range) and +1 (RETURNING); ids < 10
+	// were then reset to s.v + 1.
+	want := int64(0)
+	for i := int64(0); i < 200; i++ {
+		if i < 10 {
+			want += i + 1
+		} else {
+			want += i + 2
+		}
+	}
+	if count != 200 || sum != want {
+		t.Fatalf("t has %d rows summing to %d, want 200 and %d", count, sum, want)
 	}
 }

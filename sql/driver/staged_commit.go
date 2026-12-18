@@ -228,7 +228,9 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 		state, meta := dirty[i].state, dirty[i].table.meta
 		w.table(dirty[i].name, meta.Storage)
 		index := uint32(i)
-		if len(state.uniqueIndexes) != 0 {
+		// Decide from the table as it is now: a unique index created after
+		// BEGIN constrains this apply too.
+		if metaHasUniqueIndex(meta) {
 			for _, key := range state.order {
 				if state.pending[key].existed {
 					w.delete(index, byteview.Bytes(key))
@@ -505,8 +507,7 @@ func (c *stagedChunk) add(key, value []byte, remove bool) {
 	c.pending += len(key) + len(value)
 }
 
-// flush publishes the accumulated mutations without a per-chunk durability
-// barrier; applyStagedCommitLocked issues one per table at the end. A batch the table's
+// flush publishes the accumulated mutations as one durable batch. A batch the table's
 // reservation refuses is split in halves; one mutation always fits because
 // its key and document passed the table's bounds at admission.
 func (c *stagedChunk) flush() error {
@@ -522,7 +523,7 @@ func (c *stagedChunk) flush() error {
 }
 
 func (c *stagedChunk) apply(from, to int) error {
-	err := c.table.collection.UpdateDeferredBarrier(func(batch *durable.WriteBatch) error {
+	err := c.table.collection.Update(func(batch *durable.WriteBatch) error {
 		for i := from; i < to; i++ {
 			key, value, remove := c.entry(i)
 			var err error
@@ -597,17 +598,7 @@ func (d *database) applyStagedCommitLocked(path string) (err error) {
 		}
 		switch kind {
 		case stagedKindCommit:
-			if err := chunk.flush(); err != nil {
-				return err
-			}
-			// Chunks publish without their own journal barrier; the staging
-			// file is the redo until every table has issued it.
-			for _, table := range tables {
-				if err := table.collection.SyncDeferredUpdates(); err != nil {
-					return err
-				}
-			}
-			return nil
+			return chunk.flush()
 		case stagedKindBarrier:
 			if err := chunk.flush(); err != nil {
 				return err
@@ -712,42 +703,24 @@ func (d *database) recoverStagedCommitLocked() error {
 // published before the conflict is detected, so a rerun is safe.
 const stagedAutocommitRetries = 8
 
-// stagedAutocommitTarget reports whether an autocommit DML statement on a
-// file-backed table may fall back to a staged implicit transaction when it
-// exceeds one durable batch, and the target's generation before it runs.
-func (s *stmt) stagedAutocommitTarget(catalogJobID uint64) (uint64, bool) {
+// stagedAutocommitEligible reports whether an autocommit DML statement that a
+// file-backed table refused as larger than one durable batch may rerun as a
+// staged implicit transaction. A batch refusal publishes nothing: admission
+// rejects before Update, and Update itself publishes no logical change when
+// it refuses a batch.
+func (s *stmt) stagedAutocommitEligible(catalogJobID uint64) bool {
 	if s.mutation == nil || s.conn.db == nil || s.conn.memory != nil || catalogJobID != 0 {
-		return 0, false
+		return false
 	}
 	switch s.mutation.Kind() {
 	case query.DMLInsert, query.DMLUpdate, query.DMLDelete:
 	default:
-		return 0, false
+		return false
 	}
 	d := s.conn.db
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	t := d.tables[s.mutation.Table()]
-	if !stagedCommitEligible(t) {
-		return 0, false
-	}
-	if t.collection == nil {
-		return 0, true
-	}
-	return t.collection.Generation(), true
-}
-
-// stagedAutocommitUnpublished reports whether the refused statement left its
-// target exactly as it found it.
-func (s *stmt) stagedAutocommitUnpublished(before uint64) bool {
-	d := s.conn.db
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	t := d.tables[s.mutation.Table()]
-	if t == nil || t.collection == nil {
-		return before == 0
-	}
-	return t.collection.Generation() == before && t.collection.PersistenceError() == nil
+	return stagedCommitEligible(d.tables[s.mutation.Table()])
 }
 
 // execStagedAutocommit reruns one autocommit statement that exceeds a durable
@@ -779,9 +752,52 @@ func (s *stmt) execImplicitTransaction(ctx context.Context, args []any) (sqldriv
 	return res, nil
 }
 
+// queryStagedAutocommit is execStagedAutocommit for a mutation with
+// RETURNING: the returned rows are produced by the implicit transaction and
+// surface only once it has committed.
+func (s *stmt) queryStagedAutocommit(ctx context.Context, args []any) (query.Cursor, error) {
+	for attempt := 0; ; attempt++ {
+		cursor, err := s.queryImplicitTransaction(ctx, args)
+		if errors.Is(err, ErrTransactionConflict) && attempt < stagedAutocommitRetries {
+			continue
+		}
+		return cursor, err
+	}
+}
+
+func (s *stmt) queryImplicitTransaction(ctx context.Context, args []any) (query.Cursor, error) {
+	transaction, err := s.conn.beginTx(ctx, sqldriver.TxOptions{}, nil)
+	if err != nil {
+		return query.Cursor{}, err
+	}
+	s.conn.tx = transaction
+	var cursor query.Cursor
+	if handled, cur, txErr := transaction.tryExecExtendedMutationReturningContext(ctx, s, args); handled {
+		cursor, err = cur, txErr
+	} else {
+		cursor, err = transaction.execPreparedMutationReturningContext(ctx, s, args)
+	}
+	if err != nil {
+		return query.Cursor{}, errors.Join(err, transaction.Rollback())
+	}
+	if err := transaction.Commit(); err != nil {
+		return query.Cursor{}, err
+	}
+	return cursor, nil
+}
+
 func (s *stmt) execInTransaction(ctx context.Context, transaction *tx, args []any) (sqldriver.Result, error) {
 	if handled, res, err := transaction.tryExecExtendedMutationNoReturningContext(ctx, s, args); handled {
 		return res, err
 	}
 	return transaction.execPreparedMutationContext(ctx, s, args)
+}
+
+func metaHasUniqueIndex(meta *tableMeta) bool {
+	for i := range meta.Indexes {
+		if meta.Indexes[i].Unique {
+			return true
+		}
+	}
+	return false
 }

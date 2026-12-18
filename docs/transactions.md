@@ -88,15 +88,19 @@ the application switches them.
 
 ## Large transactions
 
-A file-backed transaction, or a single autocommit statement, can change
-any number of rows in any number of tables. An autocommit statement that
-outgrows one batch reruns as an implicit transaction before anything is
-published, so it stays atomic. Its pending rows stay in memory until `COMMIT`, up to 1 GiB per
-table. Most commits publish in one atomic step per table. A larger
-commit writes its final rows to a staging file beside the catalog. A
-commit record ends the file and becomes durable in the same sync. The
-rows are then copied into the tables in chunks, with one sync per table
-at the end, and the staging file is removed.
+A file-backed transaction can change any number of rows in any number
+of tables. So can an autocommit `INSERT`, `UPDATE` or `DELETE`, with or
+without `RETURNING`: when it outgrows one batch it reruns as an implicit
+transaction before anything is published, so it stays atomic. `UPDATE
+... FROM` and `DELETE ... USING` still hold their join in the 64 MiB
+query workspace. Pending rows stay in memory until `COMMIT`, up to 1 GiB
+per table.
+
+Most commits publish in one atomic step per table. A larger commit
+writes its final rows to `app.vdb.txstage` beside the catalog. A commit
+record ends the file and becomes durable in the same sync. The rows are
+then copied into the tables in durable chunks, and the staging file is
+removed.
 
 | Crash point | Result on reopen |
 | --- | --- |
