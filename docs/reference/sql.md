@@ -156,6 +156,9 @@ a separate feature.
 Manage durable sequences with `CREATE SEQUENCE`, `ALTER SEQUENCE` and
 `DROP SEQUENCE`. Sequence functions include `nextval()`, `currval()`,
 `setval()` and `lastval()`.
+On an RF3 cluster each sequence is its own record in the replicated
+catalog. Gateways reserve values from it in blocks, so two gateways
+never hand out the same value. See the [sequence store](../../gateway/sequence_store.go).
 
 ### Change a table
 
