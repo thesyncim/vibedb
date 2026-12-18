@@ -2,6 +2,7 @@ package driver
 
 import (
 	stdsql "database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -139,4 +140,152 @@ func TestDMLPredicateSubquerySeesTransactionWrites(t *testing.T) {
 	if ids != 4 {
 		t.Fatalf("remaining ids sum to %d, want 4", ids)
 	}
+}
+
+// TestDMLPredicateSubqueryBeyondOneBatch runs subquery mutations that touch
+// more rows than one durable batch holds, through every target kind with its
+// own mutation branch.
+func TestDMLPredicateSubqueryBeyondOneBatch(t *testing.T) {
+	const rows, hit = 600, 450
+	setup := func(t *testing.T, target string) *stdsql.DB {
+		t.Helper()
+		db, err := stdsql.Open("vibedb", filepath.Join(t.TempDir(), "catalog.vdb"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		db.SetMaxOpenConns(1)
+		ddl := []string{"CREATE TABLE s (id INTEGER PRIMARY KEY)"}
+		switch target {
+		case "temp":
+			ddl = append(ddl, "CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+		case "trigger":
+			ddl = append(ddl,
+				"CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+				"CREATE TABLE audit (id INTEGER PRIMARY KEY)",
+				"CREATE FUNCTION log_t() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(id) VALUES (NEW.id); RETURN NULL; END; $$",
+				"CREATE TRIGGER t_log AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION log_t()")
+		case "cascade":
+			ddl = append(ddl,
+				"CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+				"CREATE TABLE child (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t (id) ON DELETE CASCADE)")
+		default:
+			ddl = append(ddl, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+		}
+		for _, q := range ddl {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := int64(0); i < rows; i++ {
+			for _, q := range []string{"INSERT INTO s (id) VALUES (?)", "INSERT INTO t VALUES (?, 0)"} {
+				if _, err := tx.Exec(q, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if target == "cascade" {
+				if _, err := tx.Exec("INSERT INTO child VALUES (?, ?)", i, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	count := func(t *testing.T, db *stdsql.DB, q string) int64 {
+		t.Helper()
+		var n int64
+		if err := db.QueryRow(q).Scan(&n); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return n
+	}
+	const update = "UPDATE t SET v = v + 1 WHERE id IN (SELECT id FROM s WHERE id < 450)"
+	for _, target := range []string{"file", "temp", "trigger"} {
+		t.Run(target+"/exec", func(t *testing.T) {
+			db := setup(t, target)
+			res, err := db.Exec(update)
+			if target == "trigger" {
+				// Trigger tables refuse join-selected mutations outright.
+				if !errors.Is(err, errTriggerShape) {
+					t.Fatalf("trigger target: %v, want errTriggerShape", err)
+				}
+				if n := count(t, db, "SELECT count(*) FROM t WHERE v <> 0"); n != 0 {
+					t.Fatalf("refused statement changed %d rows", n)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, _ := res.RowsAffected(); n != hit {
+				t.Fatalf("RowsAffected = %d, want %d", n, hit)
+			}
+			if n := count(t, db, "SELECT count(*) FROM t WHERE v = 1"); n != hit {
+				t.Fatalf("%d rows changed, want %d", n, hit)
+			}
+		})
+	}
+	t.Run("file/returning", func(t *testing.T) {
+		db := setup(t, "file")
+		result, err := db.Query(update + " RETURNING id, v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n, ids int64
+		for result.Next() {
+			var id, v int64
+			if err := result.Scan(&id, &v); err != nil {
+				t.Fatal(err)
+			}
+			if v != 1 {
+				t.Fatalf("returned v = %d, want 1", v)
+			}
+			n++
+			ids += id
+		}
+		if err := result.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if n != hit || ids != hit*(hit-1)/2 {
+			t.Fatalf("returned %d rows with id sum %d, want %d and %d", n, ids, hit, hit*(hit-1)/2)
+		}
+	})
+	t.Run("file/transaction", func(t *testing.T) {
+		db := setup(t, "file")
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(update); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("DELETE FROM t WHERE id IN (SELECT id FROM s WHERE id >= 450)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, db, "SELECT count(*) FROM t"); n != hit {
+			t.Fatalf("%d rows left, want %d", n, hit)
+		}
+		if n := count(t, db, "SELECT count(*) FROM t WHERE v = 1"); n != hit {
+			t.Fatalf("%d rows changed, want %d", n, hit)
+		}
+	})
+	t.Run("cascade/delete", func(t *testing.T) {
+		db := setup(t, "cascade")
+		if _, err := db.Exec("DELETE FROM t WHERE id IN (SELECT id FROM s WHERE id < 450)"); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, db, "SELECT count(*) FROM child"); n != rows-hit {
+			t.Fatalf("%d children left, want %d", n, rows-hit)
+		}
+	})
 }
