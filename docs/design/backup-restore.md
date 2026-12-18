@@ -6,12 +6,31 @@ A backup can be complete and still capture different points in time.
 Consider an order and its payment on separate shards. An export can see
 the order after commit and the payment while it is still prepared.
 Restore drops prepared state. A successful index audit cannot rule out
-this kind of partial transaction.
+this kind of partial transaction, so the default backup cuts every group
+at one timestamp.
 
 | Mode | What the repository verifies |
 | --- | --- |
-| Default | Each group exported a valid snapshot under the same catalog. Each group chooses its own position, called a cut. |
-| `--consistent` | The [coordinator](../../internal/gatewayruntime/backup_operator.go) requests one hybrid logical timestamp for every shard. A companion certificate binds the cuts to it. A shard can [refuse that time](as-of-reads.md#backup-at-a-timestamp). |
+| Default | The [coordinator](../../internal/gatewayruntime/backup_operator.go) requests one hybrid logical timestamp `T` for every group. A companion certificate binds the cuts to it. |
+| `--allow-partial-transactions` | Each group exported a valid snapshot under the same catalog. Each group chooses its own position, called a cut. |
+
+### Why one timestamp captures a transaction whole
+
+A distributed transaction commits at one timestamp `s` on every
+participant. A group's closed timestamp stays below the prepare timestamp
+of every transaction it still holds prepared, so a group admits `T` only
+after every transaction with `s <= T` is applied there. The
+[backup reader](as-of-reads.md#backup-at-a-timestamp) pins the latest
+snapshot and rewinds each user relation to `T` with the before-image
+window, so a transaction with `s > T` is absent even where it was
+already applied. Prepared state is not exported. Each transaction is
+therefore in every group's artifact or in none.
+
+A group refuses `T` when its closure is held below it or its history
+floor is above it. With a coordinator-chosen `T` the gateway discards
+the drafts, which were never submitted, and retries at a fresh `T` up to
+four times. It never falls back to independent cuts. An explicit `T`
+is never retried.
 
 Use the [backup runbook](../operations/backup-restore.md) for commands.
 The rest of this page explains how to distinguish a published backup from
@@ -29,9 +48,10 @@ flowchart LR
 
 1. Read the catalog's list of groups, including the catalog itself,
    the request ledger and the data shards.
-2. Ask each leader over `vibedb-shard-control` for a snapshot at a
-   `ReadIndex` cut. One pass computes the size and hash. A second streams
-   the bytes into a draft file.
+2. Probe each leader's clock and choose `T`, unless the operator gave
+   one. Ask each leader over `vibedb-shard-control` for a snapshot at
+   a `ReadIndex` cut, rewound to `T`. One pass computes the size and
+   hash. A second streams the same bytes into a draft file.
 3. Check each cut's ownership epoch, range and schema generation against
    its route. Read the catalog again and compare both generation and digest.
    A split, move or schema change can invalidate the inventory. Discard
@@ -99,9 +119,12 @@ again before taking requests.
 - Restore cannot migrate schemas or cross incompatible build identities.
 - Each export reads the logical data twice. No required CI test combines
   live export, foreground load and leader loss.
+- Changes above `T` must still be in the group's before-image window,
+  which keeps about six seconds and at most 64 MiB per process. A slow
+  export of a busy group can be refused and retried.
 
 ## Source map
 
-- Backup: [internal/clusterbackup/certificate.go](../../internal/clusterbackup/certificate.go), [repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go)
+- Backup: [internal/clusterbackup/certificate.go](../../internal/clusterbackup/certificate.go), [consistent.go](../../internal/clusterbackup/consistent.go), [repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go), [cmd/vibedb-shard/rf3_backup_consistent.go](../../cmd/vibedb-shard/rf3_backup_consistent.go), [internal/replicatedstate/as_of_artifact.go](../../internal/replicatedstate/as_of_artifact.go)
 - Restore: [gateway/restore_index_audit.go](../../gateway/restore_index_audit.go), [internal/clusterrestore/operation.go](../../internal/clusterrestore/operation.go), [serving_grant.go](../../internal/clusterrestore/serving_grant.go), [internal/restoreservice/installer.go](../../internal/restoreservice/installer.go)
 - CI gate: [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml)

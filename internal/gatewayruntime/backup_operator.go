@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
@@ -116,7 +117,7 @@ func (runtime *gatewayBackupOperatorRuntime) RunConsistent(
 		})
 }
 
-// ResolveConsistentBackupLeader resolves a group's serving leader to a v2
+// ResolveConsistentBackupLeader resolves a group's serving leader to an
 // HLC-consistent live backup client and clock probe reader.
 func (resolver *gatewayBackupLeaderResolver) ResolveConsistentBackupLeader(
 	ctx context.Context,
@@ -268,9 +269,26 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 		fmt.Errorf("%w: %d attempts exhausted: %w", gateway.ErrBackupCatalogDrift, gatewayBackupCatalogAttempts, drift)
 }
 
+// gatewayConsistentRefusalAttempts bounds how many coordinator-chosen
+// timestamps one consistent backup tries when a group refuses the cut as not
+// yet closed or below its history floor. Each refusal discards its drafts
+// before anything is submitted, and the next attempt probes a fresh timestamp.
+const gatewayConsistentRefusalAttempts = 4
+
+// gatewayConsistentRefusalBackoff is the pause before the first retry; it
+// doubles per refusal. A held closure is released by its prepared
+// transaction's decision, which a short wait usually covers.
+const gatewayConsistentRefusalBackoff = 20 * time.Millisecond
+
+func gatewayConsistentRefusalRetryable(err error) bool {
+	return errors.Is(err, clusterbackup.ErrConsistentTimestampNotClosed) ||
+		errors.Is(err, clusterbackup.ErrConsistentHistoryUnavailable)
+}
+
 // runGatewayConsistentBackupAttempts collects one HLC-consistent backup across
 // a catalog inventory with the same catalog-drift retry discipline as
-// runGatewayBackupAttempts.
+// runGatewayBackupAttempts. When the coordinator chose the timestamp, a
+// transient refusal retries at a fresh one; an explicit timestamp never moves.
 func runGatewayConsistentBackupAttempts(
 	ctx context.Context,
 	operation [sha256.Size]byte,
@@ -281,8 +299,9 @@ func runGatewayConsistentBackupAttempts(
 	coordinator *gateway.BackupRepositoryCoordinator,
 	resolve func([]gateway.ReplicatedRoute) (gateway.ConsistentBackupLeaderResolver, error),
 ) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
-	var drift error
+	var drift, refused error
 	explicitTimestamp := !snapshotTimestamp.IsEmpty()
+	refusals := 0
 	for attempt := 0; attempt < gatewayBackupCatalogAttempts; attempt++ {
 		snapshot, err := catalog.Read(ctx)
 		if err != nil {
@@ -356,6 +375,19 @@ func runGatewayConsistentBackupAttempts(
 			return lifecycle.Submit(ctx, record)
 		}
 		result, cc, err := coordinator.CollectConsistentFromLeaders(ctx, record, cut, snapshotTimestamp, resolver, certify)
+		if err != nil && !submitted && !explicitTimestamp && gatewayConsistentRefusalRetryable(err) {
+			refusals++
+			refused = errors.Join(refused, err)
+			if refusals >= gatewayConsistentRefusalAttempts {
+				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
+					fmt.Errorf("%w: %d timestamps refused: %w", clusterbackup.ErrConsistentTimestamp, refusals, refused)
+			}
+			if err := waitGatewayConsistentRetry(ctx, gatewayConsistentRefusalBackoff<<(refusals-1)); err != nil {
+				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+			}
+			attempt-- // A refusal is not catalog drift.
+			continue
+		}
 		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || submitted {
 			return result, cc, err
 		}
@@ -363,6 +395,17 @@ func runGatewayConsistentBackupAttempts(
 	}
 	return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
 		fmt.Errorf("%w: %d attempts exhausted: %w", gateway.ErrBackupCatalogDrift, gatewayBackupCatalogAttempts, drift)
+}
+
+func waitGatewayConsistentRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-timer.C:
+		return nil
+	}
 }
 
 func resumeConsistentGatewayExport(

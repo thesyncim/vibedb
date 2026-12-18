@@ -1230,7 +1230,7 @@ func checkWALAndBackup(p targetProbe, opts doctorOptions, now time.Time) DoctorF
 			Target:      p.target.URL,
 			Summary:     "WAL archive or backup freshness critical",
 			Detail:      strings.Join(append(crits, warns...), "; "),
-			Remediation: "inspect PITR archive storage with 'vibedb cluster pitr status' and take a fresh consistent backup via 'vibedb cluster backup create --consistent'",
+			Remediation: "inspect PITR archive storage with 'vibedb cluster pitr status' and take a fresh consistent backup via 'vibedb cluster backup create'",
 		}
 	}
 	if len(warns) > 0 {

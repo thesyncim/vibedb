@@ -19,7 +19,7 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		var sentLine string
 		var stdout, stderr bytes.Buffer
 		code := runClusterBackupWithWriters(
-			[]string{"--profile", "/tmp/operator.vibejson", "--backup-id", opID, "--consistent"},
+			[]string{"--profile", "/tmp/operator.vibejson", "--backup-id", opID},
 			&stdout, &stderr,
 			func(_ context.Context, profile string, req []byte) ([]byte, error) {
 				if profile != "/tmp/operator.vibejson" {
@@ -32,7 +32,8 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("code=%d stderr=%q", code, stderr.String())
 		}
-		wantReq := `{"op":"backup","backup_id":"` + opID + `","consistent":true}` + "\n"
+		// Consistent is the default: the request carries no opt-in.
+		wantReq := `{"op":"backup","backup_id":"` + opID + `"}` + "\n"
 		if sentLine != wantReq {
 			t.Fatalf("request=%q want=%q", sentLine, wantReq)
 		}
@@ -54,7 +55,7 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		resp := `{"backup_id":"` + opID + `","backup_stage":3,"backup_proof":"` + proof + `","consistent":true,"snapshot_timestamp":1700000000050000000,"snapshot_logical":2}`
 		code := runClusterBackupWithWriters(
-			[]string{"create", "--profile", "/tmp/operator.vibejson", "--backup-id", opID, "--consistent", "--snapshot-timestamp", "1700000000050000000", "--snapshot-logical", "2", "--json"},
+			[]string{"create", "--profile", "/tmp/operator.vibejson", "--backup-id", opID, "--snapshot-timestamp", "1700000000050000000", "--snapshot-logical", "2", "--json"},
 			&stdout, &stderr,
 			func(_ context.Context, _ string, req []byte) ([]byte, error) {
 				sentLine = string(req)
@@ -64,7 +65,7 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("code=%d stderr=%q", code, stderr.String())
 		}
-		wantReq := `{"op":"backup","backup_id":"` + opID + `","consistent":true,"snapshot_timestamp":1700000000050000000,"snapshot_logical":2}` + "\n"
+		wantReq := `{"op":"backup","backup_id":"` + opID + `","snapshot_timestamp":1700000000050000000,"snapshot_logical":2}` + "\n"
 		if sentLine != wantReq {
 			t.Fatalf("request=%q want=%q", sentLine, wantReq)
 		}
@@ -77,7 +78,7 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		var sentLine string
 		var stdout, stderr bytes.Buffer
 		code := runClusterBackupWithWriters(
-			[]string{"--profile", "/tmp/operator.vibejson", "--consistent"},
+			[]string{"--profile", "/tmp/operator.vibejson"},
 			&stdout, &stderr,
 			func(_ context.Context, _ string, req []byte) ([]byte, error) {
 				sentLine = string(req)
@@ -87,8 +88,30 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("code=%d stderr=%q", code, stderr.String())
 		}
-		if !strings.HasPrefix(sentLine, `{"op":"backup","backup_id":"`) || !strings.HasSuffix(sentLine, `","consistent":true}`+"\n") {
+		if !strings.HasPrefix(sentLine, `{"op":"backup","backup_id":"`) || !strings.HasSuffix(sentLine, `"}`+"\n") || strings.Count(sentLine, ",") != 1 {
 			t.Fatalf("unexpected generated request=%q", sentLine)
+		}
+	})
+
+	t.Run("create with the explicit per-group opt-out", func(t *testing.T) {
+		var sentLine string
+		var stdout, stderr bytes.Buffer
+		code := runClusterBackupWithWriters(
+			[]string{"--profile", "/tmp/operator.vibejson", "--backup-id", opID, "--allow-partial-transactions"},
+			&stdout, &stderr,
+			func(_ context.Context, _ string, req []byte) ([]byte, error) {
+				sentLine = string(req)
+				return []byte(`{"backup_id":"` + opID + `","backup_stage":3,"backup_proof":"` + proof + `"}` + "\n"), nil
+			},
+		)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, stderr.String())
+		}
+		if want := `{"op":"backup","backup_id":"` + opID + `","allow_partial_transactions":true}` + "\n"; sentLine != want {
+			t.Fatalf("request=%q want=%q", sentLine, want)
+		}
+		if !strings.Contains(stdout.String(), "consistent=false") {
+			t.Fatalf("stdout=%q does not report the inconsistent cut", stdout.String())
 		}
 	})
 
@@ -113,14 +136,15 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 
 	t.Run("invalid flag combinations return exit code 2", func(t *testing.T) {
 		invalidCases := [][]string{
-			{"--consistent"}, // missing --profile
-			{"--profile", "/tmp/op.vibejson", "--snapshot-timestamp", "1700000000000000000"},                             // snapshot-timestamp without --consistent
-			{"--profile", "/tmp/op.vibejson", "--consistent", "--snapshot-logical", "1"},                                 // snapshot-logical without --snapshot-timestamp
-			{"--profile", "/tmp/op.vibejson", "--backup-id", strings.ToUpper(opID), "--consistent"},                      // uppercase hex
-			{"list", "--profile", "/tmp/op.vibejson", "--consistent"},                                                    // --consistent on list
-			{"status", "--profile", "/tmp/op.vibejson", "--backup-id", opID, "--consistent"},                             // --consistent on status
-			{"release", "--profile", "/tmp/op.vibejson"},                                                                 // missing --backup-id on release
-			{"bogus", "--profile", "/tmp/op.vibejson"},                                                                   // unknown action
+			{"--backup-id", opID},                             // missing --profile
+			{"--profile", "/tmp/op.vibejson", "--consistent"}, // removed opt-in
+			{"--profile", "/tmp/op.vibejson", "--allow-partial-transactions", "--snapshot-timestamp", "1700000000000000000"}, // timestamp names a consistent cut
+			{"--profile", "/tmp/op.vibejson", "--snapshot-logical", "1"},                                                     // snapshot-logical without --snapshot-timestamp
+			{"--profile", "/tmp/op.vibejson", "--backup-id", strings.ToUpper(opID)},                                          // uppercase hex
+			{"list", "--profile", "/tmp/op.vibejson", "--allow-partial-transactions"},                                        // opt-out on list
+			{"status", "--profile", "/tmp/op.vibejson", "--backup-id", opID, "--snapshot-timestamp", "1"},                    // timestamp on status
+			{"release", "--profile", "/tmp/op.vibejson"},                                                                     // missing --backup-id on release
+			{"bogus", "--profile", "/tmp/op.vibejson"},                                                                       // unknown action
 		}
 		for i, args := range invalidCases {
 			var stdout, stderr bytes.Buffer

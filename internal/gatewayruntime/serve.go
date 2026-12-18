@@ -79,7 +79,10 @@ type serveRequest struct {
 	// success response, including documents and the per-group observation vector.
 	MaxResultBytes    uint32           `json:"max_result_bytes,omitempty"`
 	BackupID          string           `json:"backup_id,omitempty"`
-	Consistent        bool             `json:"consistent,omitempty"`
+	// AllowPartialTransactions opts a backup out of the default consistent
+	// cut: each group exports its own latest state, so a transaction across
+	// groups can be captured in only some of them.
+	AllowPartialTransactions bool `json:"allow_partial_transactions,omitempty"`
 	SnapshotTimestamp uint64           `json:"snapshot_timestamp,omitempty"`
 	SnapshotLogical   int32            `json:"snapshot_logical,omitempty"`
 	Params            []serveParam     `json:"params,omitempty"`

@@ -26,14 +26,15 @@ import (
 const clusterBackupDefaultTimeout = 60 * time.Second
 
 type clusterBackupOptions struct {
-	action            string
-	profile           string
-	backupID          string
-	consistent        bool
-	snapshotTimestamp uint64
-	snapshotLogical   uint64
-	asJSON            bool
-	timeout           time.Duration
+	action   string
+	profile  string
+	backupID string
+	// allowPartialTransactions opts out of the default consistent cut.
+	allowPartialTransactions bool
+	snapshotTimestamp        uint64
+	snapshotLogical          uint64
+	asJSON                   bool
+	timeout                  time.Duration
 }
 
 type clusterBackupListEntry struct {
@@ -135,9 +136,10 @@ func parseClusterBackupFlags(args []string, stderr io.Writer) (clusterBackupOpti
 	opts := clusterBackupOptions{action: action}
 	fs.StringVar(&opts.profile, "profile", "", "canonical authenticated operator client profile")
 	fs.StringVar(&opts.backupID, "backup-id", "", "64 lowercase hex digit backup operation ID")
-	fs.BoolVar(&opts.consistent, "consistent", false, "coordinate a cluster-wide HLC-consistent multi-shard backup")
-	fs.Uint64Var(&opts.snapshotTimestamp, "snapshot-timestamp", 0, "optional HLC physical wall-time (Unix nanos) for --consistent backup")
-	fs.Uint64Var(&opts.snapshotLogical, "snapshot-logical", 0, "optional HLC logical tick for --consistent --snapshot-timestamp backup")
+	fs.BoolVar(&opts.allowPartialTransactions, "allow-partial-transactions", false,
+		"export each group's latest state independently instead of one consistent cut; a transaction across groups can be captured in only some of them")
+	fs.Uint64Var(&opts.snapshotTimestamp, "snapshot-timestamp", 0, "optional HLC physical wall-time (Unix nanos) of the consistent cut")
+	fs.Uint64Var(&opts.snapshotLogical, "snapshot-logical", 0, "optional HLC logical tick of the consistent cut; requires --snapshot-timestamp")
 	fs.BoolVar(&opts.asJSON, "json", false, "emit the canonical machine-readable response")
 	fs.DurationVar(&opts.timeout, "timeout", clusterBackupDefaultTimeout, "request timeout")
 	if err := fs.Parse(flagArgs); err != nil || fs.NArg() != 0 {
@@ -151,8 +153,8 @@ func parseClusterBackupFlags(args []string, stderr io.Writer) (clusterBackupOpti
 		if opts.backupID != "" && !validClusterBackupID(opts.backupID) {
 			return clusterBackupOptions{}, errors.New("invalid backup-id")
 		}
-		if !opts.consistent && (opts.snapshotTimestamp != 0 || opts.snapshotLogical != 0) {
-			return clusterBackupOptions{}, errors.New("snapshot-timestamp requires --consistent")
+		if opts.allowPartialTransactions && (opts.snapshotTimestamp != 0 || opts.snapshotLogical != 0) {
+			return clusterBackupOptions{}, errors.New("snapshot-timestamp names a consistent cut; it cannot be combined with --allow-partial-transactions")
 		}
 		if opts.snapshotTimestamp > math.MaxInt64 || opts.snapshotLogical > math.MaxInt32 {
 			return clusterBackupOptions{}, errors.New("snapshot timestamp out of range")
@@ -161,11 +163,11 @@ func parseClusterBackupFlags(args []string, stderr io.Writer) (clusterBackupOpti
 			return clusterBackupOptions{}, errors.New("snapshot-logical requires --snapshot-timestamp")
 		}
 	case "list":
-		if opts.backupID != "" || opts.consistent || opts.snapshotTimestamp != 0 || opts.snapshotLogical != 0 {
+		if opts.backupID != "" || opts.allowPartialTransactions || opts.snapshotTimestamp != 0 || opts.snapshotLogical != 0 {
 			return clusterBackupOptions{}, errors.New("unexpected flags for list")
 		}
 	case "status", "release":
-		if !validClusterBackupID(opts.backupID) || opts.consistent || opts.snapshotTimestamp != 0 || opts.snapshotLogical != 0 {
+		if !validClusterBackupID(opts.backupID) || opts.allowPartialTransactions || opts.snapshotTimestamp != 0 || opts.snapshotLogical != 0 {
 			return clusterBackupOptions{}, errors.New("invalid flags for status/release")
 		}
 	}
@@ -217,15 +219,14 @@ func encodeClusterBackupRequest(opts clusterBackupOptions) ([]byte, error) {
 		buf = append(buf, `{"op":"backup","backup_id":"`...)
 		buf = append(buf, opts.backupID...)
 		buf = append(buf, '"')
-		if opts.consistent {
-			buf = append(buf, `,"consistent":true`...)
-			if opts.snapshotTimestamp != 0 {
-				buf = append(buf, `,"snapshot_timestamp":`...)
-				buf = strconv.AppendUint(buf, opts.snapshotTimestamp, 10)
-				if opts.snapshotLogical != 0 {
-					buf = append(buf, `,"snapshot_logical":`...)
-					buf = strconv.AppendUint(buf, opts.snapshotLogical, 10)
-				}
+		if opts.allowPartialTransactions {
+			buf = append(buf, `,"allow_partial_transactions":true`...)
+		} else if opts.snapshotTimestamp != 0 {
+			buf = append(buf, `,"snapshot_timestamp":`...)
+			buf = strconv.AppendUint(buf, opts.snapshotTimestamp, 10)
+			if opts.snapshotLogical != 0 {
+				buf = append(buf, `,"snapshot_logical":`...)
+				buf = strconv.AppendUint(buf, opts.snapshotLogical, 10)
 			}
 		}
 		buf = append(buf, '}')
@@ -338,10 +339,12 @@ func writeClusterBackupResponse(
 			return err
 		}
 	}
-	if resp.Consistent {
-		if _, err := fmt.Fprint(out, " consistent=true"); err != nil {
+	if action == "create" || resp.Consistent {
+		if _, err := fmt.Fprintf(out, " consistent=%t", resp.Consistent); err != nil {
 			return err
 		}
+	}
+	if resp.Consistent {
 		if resp.SnapshotTimestamp != 0 {
 			if _, err := fmt.Fprintf(out, " snapshot_timestamp=%d", resp.SnapshotTimestamp); err != nil {
 				return err
@@ -370,7 +373,7 @@ func writeLine(out io.Writer, raw []byte) error {
 
 func clusterBackupUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
-	fmt.Fprintln(w, "  vibedb cluster backup [create] --profile <auth-client.vibejson> [--backup-id <hex>] [--consistent] [--snapshot-timestamp <ns>] [--snapshot-logical <n>] [--json] [--timeout <duration>]")
+	fmt.Fprintln(w, "  vibedb cluster backup [create] --profile <auth-client.vibejson> [--backup-id <hex>] [--snapshot-timestamp <ns> [--snapshot-logical <n>] | --allow-partial-transactions] [--json] [--timeout <duration>]")
 	fmt.Fprintln(w, "  vibedb cluster backup list --profile <auth-client.vibejson> [--json] [--timeout <duration>]")
 	fmt.Fprintln(w, "  vibedb cluster backup status --profile <auth-client.vibejson> --backup-id <hex> [--json] [--timeout <duration>]")
 	fmt.Fprintln(w, "  vibedb cluster backup release --profile <auth-client.vibejson> --backup-id <hex> [--json] [--timeout <duration>]")

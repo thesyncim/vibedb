@@ -2,15 +2,15 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Backup and restore
 
-For a database with transactions across groups, start with a
-**consistent backup**. For example, an order and its payment can live in
-different groups. Independent snapshots can contain the payment without
-the order, even when both snapshots pass their integrity checks.
+A cluster backup is **consistent by default**: every group exports its
+state at one shared timestamp. An order and its payment can live in
+different groups, and a backup taken while their transaction commits
+restores both or neither.
 
 | Goal | Use | Check |
 | --- | --- | --- |
-| Recover the cluster at a shared time | `cluster backup create --consistent` | Certificate metadata includes the requested consistency mode and snapshot timestamp. |
-| Save each group independently | `cluster backup create` | A transaction spanning groups can appear in only some of the restored groups. |
+| Recover the cluster at a shared time | `cluster backup create` | The response and certificate metadata report `consistent=true` and the snapshot timestamp. |
+| Save each group independently | `cluster backup create --allow-partial-transactions` | Reports `consistent=false`. A transaction spanning groups can appear in only some of the restored groups. |
 | Replay archived entries for one group | [Archive restore](#raft-log-archiving-and-wal-export) | Inspect the final group index and any gaps. |
 
 Restore into fresh identities with the original build. Restore checks both
@@ -48,31 +48,49 @@ printf '%s\n' "$id"
 ```
 
 ```sh
-vibedb cluster backup create --profile "$profile" --backup-id "$id" --consistent --json
+vibedb cluster backup create --profile "$profile" --backup-id "$id" --json
 vibedb cluster backup status --profile "$profile" --backup-id "$id" --json
 vibedb cluster backup list --profile "$profile" --json
 ```
 
 Check the backup ID, proof, group count, `consistent` flag and timestamp.
-By default the coordinator selects the time for a consistent backup.
+The coordinator selects the time: the highest commit clock across groups.
 To specify it, pass `--snapshot-timestamp` in Unix nanoseconds and optionally
 `--snapshot-logical` for the hybrid logical clock (HLC) tick.
 
-If a shard has already changed rows after the requested time, the
-[backup reader](../design/as-of-reads.md#backup-at-a-timestamp) can refuse
-the snapshot. Verify the operation status before attempting a new backup.
-Do not silently switch to independent cuts.
+Groups keep accepting writes. Each one exports its latest snapshot rewound
+to the shared time by the
+[backup reader](../design/as-of-reads.md#backup-at-a-timestamp). A
+transaction still prepared at that time, or committed after it, is absent
+from every group. A group refuses only when its closed timestamp has not
+reached the time or its before-image history no longer covers it. For a
+coordinator-chosen time the gateway discards the attempt and retries at a
+fresh time, up to four times. An explicit time is never moved.
 
-### Default per-group backup over the gateway protocol
+| Refusal | Recovery |
+| --- | --- |
+| `consistent snapshot timestamp not closed` | A prepared transaction holds a group's closure. Resolve it, then retry with the same ID. |
+| `consistent snapshot history unavailable` | The time is below a group's history floor, which is about six seconds back. Choose a later time, or omit it. |
+| A retry fails with `inconsistent HLC snapshot timestamp` | The ID was first used with `--allow-partial-transactions` or another `--snapshot-timestamp`. Use a new ID. |
+
+Do not switch to `--allow-partial-transactions` to get past a refusal.
+
+### Backup over the gateway protocol
 
 Send canonical newline-delimited JSON over the gateway mTLS listener with a
 `backup`-capable principal (`backup_id` is a 64-hex idempotency key; always
-reuse the **same** ID on retry):
+reuse the **same** ID on retry). Fields must appear in this order:
 
 ```json
 {"op":"backup","backup_id":"0101010101010101010101010101010101010101010101010101010101010101"}
+{"op":"backup","backup_id":"0101010101010101010101010101010101010101010101010101010101010101","snapshot_timestamp":1700000000000000000,"snapshot_logical":3}
+{"op":"backup","backup_id":"0101010101010101010101010101010101010101010101010101010101010101","allow_partial_transactions":true}
 {"op":"backup_status","backup_id":"0101010101010101010101010101010101010101010101010101010101010101"}
 ```
+
+The first two lines take a consistent cut. The third is the explicit
+per-group opt-out, and `"allow_partial_transactions":true` is its only
+accepted spelling.
 
 Each leader uses a `ReadIndex` barrier and scans its data twice
 (`backup_scan_bytes = 2 × backup_logical_bytes`). The gateway compares
@@ -274,8 +292,9 @@ commit, especially after an outage.
 ## Rules and limitations
 
 - A learner snapshot or live filesystem copy is **not** a backup.
-- Default backups can split a multi-group transaction. The restore audit
-  detects a broken global index but cannot detect every partial transaction.
+- Backups with `--allow-partial-transactions` can split a multi-group
+  transaction. The restore audit detects a broken global index but cannot
+  detect every partial transaction. Default backups cannot split one.
 - Keep a verified copy off the source host. Rehearse restore and measure
   recovery time with your own data.
 

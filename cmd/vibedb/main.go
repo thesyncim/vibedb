@@ -70,6 +70,6 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb cluster decommission --profile <auth-client.vibejson> --node <node-id> --incarnation <n> [--json] [--request-id hex] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster status --profile <auth-client.vibejson> --operation <operation-id> [--json] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster pitr (status|prune|export) --archive <path|s3://...> [...]")
-	fmt.Fprintln(os.Stderr, "  vibedb cluster backup [create|list|status|release] --profile <auth-client.vibejson> [--backup-id <hex>] [--consistent] [--snapshot-timestamp <ns>] [--snapshot-logical <n>] [--json]")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster backup [create|list|status|release] --profile <auth-client.vibejson> [--backup-id <hex>] [--snapshot-timestamp <ns> [--snapshot-logical <n>] | --allow-partial-transactions] [--json]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] [--endpoints <url,...>] [--cluster-root <dir>] [--ca-cert <pem>] [--cert <pem> --key <pem>] [--timeout 5s] [--json]")
 }
