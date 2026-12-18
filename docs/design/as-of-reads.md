@@ -141,8 +141,10 @@ the cut, in key order. In the example above, an export at 15 contains
 Ada even though the row was later renamed and deleted.
 
 The rewind indexes the pinned records once per cut, without copying
-keys or values. Both export passes reuse that index, so they produce
-identical bytes, and rows stream without allocation. The rewind refuses
+keys or values: one sorted entry per record above the cut. Both export
+passes reuse that index, so they produce identical bytes. The merge
+allocates nothing per row; `TestAsOfArtifactAllocationsDoNotScaleWithRows`
+holds the extra allocations of a rewound export to a fixed count. The rewind refuses
 when the window floor is above the cut or the records exceed
 `MaxAsOfArtifactUndoBytes`, the window's 64 MiB budget. It never falls
 back to latest state.
