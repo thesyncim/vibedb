@@ -2,14 +2,15 @@
 
 [Documentation](README.md) / [Design](design/README.md)
 
-What exactly is on disk after you write a row? Underneath SQL, every
-table is a sorted map from a byte key to one JSON value. This page gives
-the rules for names, keys and values, shows the bytes a durable table
-stores and explains how that affects indexes and hashing.
+What exactly is stored after you write a row? At the storage layer, a
+table that uses the JSON codec is a sorted map from a byte key to one
+JSON value. This page gives the rules for names, keys and values, shows
+the bytes a durable table stores and explains how that affects indexes
+and hashing.
 
 Most applications never see this layer. Use [typed SQL tables](data-model.md)
 unless you work with the [storage packages](store.md) directly. That
-guide also covers opaque byte values, which skip everything below.
+guide also covers opaque byte values, which skip the JSON rules below.
 
 ## Logical shape and bounds
 

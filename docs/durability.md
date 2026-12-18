@@ -15,9 +15,9 @@ cannot tell whether a commit succeeded.
 
 ## Watch a commit survive
 
-This program commits one sale, then exits without calling `Close`. No
-checkpoint runs, so the new row exists only in the journal. Save it as
-`main.go` in a [module with VibeDB installed](getting-started.md).
+This program commits one sale, then exits without calling `Close`, so
+nothing is flushed on the way out. Save it as `main.go` in a
+[module with VibeDB installed](getting-started.md).
 
 ```go
 package main
@@ -53,17 +53,22 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println("committed sale", n+1, "and crashing without Close")
-	os.Exit(1) // no Close, no checkpoint
+	os.Exit(1) // no Close
 }
 ```
 
-Run it three times. Each run counts the sales the previous runs left.
+Run it three times. Each run counts the sales the previous runs left,
+then exits with status 1.
 
 ```text
 committed sale 1 and crashing without Close
 committed sale 2 and crashing without Close
 committed sale 3 and crashing without Close
 ```
+
+On the second and third run the insert leaves the table file byte for
+byte unchanged. Only the journal beside it changes, and the next `Open`
+replays it.
 
 A killed process is the easy case. A power failure also needs the disk,
 controller and hypervisor to honor the sync that `Exec` waited for.
