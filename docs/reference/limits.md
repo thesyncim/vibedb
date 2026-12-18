@@ -108,9 +108,11 @@ killer and `EMFILE` remain the hard ceilings.
 | [Local cursor join replay](sql.md#cursors-records-and-output-parameters) | 256 KiB estimated per durable input, plus page scratch | spill threshold |
 | Local multiway right/full join matches | 32 KiB of masks per stage before spilling additional masks | spill threshold |
 | Paged local and distributed grouped aggregates | Smaller of 1 MiB, one quarter of query memory and any positive intermediate budget. Exact numeric pressure can trigger an earlier spill. | estimated batch threshold |
-| Paged group runs | 1 GiB default live spill quota including concurrent merge inputs and outputs. The default directory packs the first 32 runs of each sort order into one file. Additional runs can use up to 32 more anonymous files before falling back to named files. | default / retention limit |
+| Paged group runs | 1 GiB default live spill quota including concurrent merge inputs and outputs. Up to 32 runs per file, one file per active merge level per sort order. | default / retention limit |
 | [Native TCP cursor previews](../api/sql.md#reading-multiple-result-sets) | 8 KiB per CALL reply, then ordinary FETCH | optimization threshold |
-| Shared grouped query scratch | One idle group workspace with at most 640 KiB of backing arrays per process, plus one reusable set of up to 32 run readers per sort order | retention limit |
+| Shared grouped query scratch | Up to 8 idle workspaces of at most 640 KiB each per process. Each sort order and the additional merge levels have separate pools of up to 8 reader sets each. | retention limit |
+| Cursor spill files | Up to 16 empty handles cached per process for the default temporary directory. Linux and macOS can use up to 64 raw descriptors before falling back to ordinary file handles. | retention / optimization threshold |
+| Wide snapshot scratch | Up to 8 idle rows per process. Retain up to 512 cells and 64 KiB of encoded data per row. Larger values remain supported. | retention limit |
 | Shared sort scratch | One idle buffer set of up to 512 KiB per process | retention limit |
 | [Distributed join replay](sql.md#distributed-result-streaming) | 32 KiB per replayed input before spilling, plus page scratch | spill threshold |
 | Materialized result | 100,000 rows / 64 MiB (`-1` disables) | default |

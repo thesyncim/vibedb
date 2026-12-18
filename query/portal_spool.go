@@ -7,9 +7,11 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 )
 
 // PortalSpool is an append-then-read snapshot for scrollable cursors.
@@ -22,12 +24,55 @@ type PortalSpool struct {
 	count       int
 	fixed       int // number of leading integer rows stored at a constant stride
 	wordBytes   int
-	rawMask     uint8 // columns with a canonical decimal spelling in the prefix
+	rawMask     []byte // one bit per column with a canonical decimal spelling
+	inlineMask  [8]byte
+	scratch     *portalRowScratch
 	maxRow      int
 	sealed      bool
 	entry       [20]byte
 	inlineRow   [128]byte
 	inlineCells [2]Cell
+}
+
+// A wide snapshot borrows a single working row for encoding, reads
+// crossing a block boundary and reconstruction of canonical integers.
+// No source references survive Close. Discard outlier backing arrays.
+type portalRowScratch struct {
+	cells     []Cell
+	row, mask []byte
+}
+
+var idlePortalRows scratchlease.Pool[portalRowScratch]
+
+func (s *PortalSpool) borrowScratch() {
+	b := idlePortalRows.Get()
+	if b == nil {
+		b = new(portalRowScratch)
+	}
+	s.scratch = b
+	if cap(b.row) > len(s.inlineRow) {
+		s.row = b.row[:0]
+	}
+}
+
+func (s *PortalSpool) releaseScratch() {
+	b := s.scratch
+	if b == nil {
+		return
+	}
+	clear(b.cells)
+	if cap(b.cells) > 512 {
+		b.cells = nil
+	}
+	if cap(b.mask) > 64 {
+		b.mask = nil
+	}
+	b.row = nil
+	if cap(s.row) > len(s.inlineRow) && cap(s.row) <= 64<<10 {
+		clear(s.row[:cap(s.row)])
+		b.row = s.row[:0]
+	}
+	idlePortalRows.Put(b)
 }
 
 // Full prefix blocks contain no pointers into source rows. Each window is
@@ -48,8 +93,8 @@ var firstPortalWindow portalBlock
 var firstPortalClusters [2]portalCluster
 var firstPortalWindowBusy atomic.Bool
 var firstPortalClusterBusy [2]atomic.Bool
-var portalBlocks = sync.Pool{New: func() any { return new(portalBlock) }}
-var portalClusters = sync.Pool{New: func() any { return new(portalCluster) }}
+var portalBlocks scratchlease.Pool[portalBlock]
+var portalClusters scratchlease.Pool[portalCluster]
 
 func putPortalBlock(b *portalBlock) {
 	clear(b[:])
@@ -65,7 +110,10 @@ func getPortalCluster() *portalCluster {
 			return &firstPortalClusters[i]
 		}
 	}
-	return portalClusters.Get().(*portalCluster)
+	if c := portalClusters.Get(); c != nil {
+		return c
+	}
+	return new(portalCluster)
 }
 func putPortalCluster(c *portalCluster) {
 	clear(c[:])
@@ -93,9 +141,8 @@ type portalFile struct {
 	offset int64
 }
 
-// Keep at most one snapshot's worth of anonymous, empty files per
-// process. Concurrent spills never wait for a handle. Files that cannot
-// be unlinked while open always take the close-and-remove path.
+// Files that cannot be unlinked while open always take the
+// close-and-remove path.
 type portalDisk interface {
 	io.Writer
 	io.ReaderAt
@@ -109,28 +156,40 @@ type portalHandle struct {
 	dir  string
 }
 
-var idlePortalFiles = make(chan portalHandle, 2)
+// One data and offset handle per overlapping snapshot. The cache
+// holds only truncated, unlinked files and opens nothing at startup.
+const maxIdlePortalFiles = 16
 
-func (f *portalFile) open() error {
-	f.dir = os.TempDir()
-	select {
-	case h := <-idlePortalFiles:
-		if h.dir == f.dir {
-			f.f = h.file
-		} else if err := h.file.Close(); err != nil {
-			return err
+var idlePortalFiles = make(chan portalHandle, maxIdlePortalFiles)
+
+func (f *portalFile) open() error { return f.openIn("") }
+
+// Explicit spill directories can be moved or replaced between queries.
+// Always resolve them on open and never cache their handles.
+func (f *portalFile) openIn(dir string) error {
+	f.dir, f.linked = "", false
+	if dir == "" {
+		dir = os.TempDir()
+		f.dir = dir
+		select {
+		case h := <-idlePortalFiles:
+			if h.dir == dir {
+				f.f = h.file
+			} else if err := h.file.Close(); err != nil {
+				return err
+			}
+		default:
 		}
-	default:
 	}
 	if f.f == nil {
-		file, err := anonymousPortalFile(f.dir)
+		file, err := anonymousPortalFile(dir)
 		if err != nil {
 			return err
 		}
 		f.f = file
 	}
 	if f.f == nil {
-		file, err := os.CreateTemp(f.dir, "vibedb-portal-*")
+		file, err := os.CreateTemp(dir, "vibedb-portal-*")
 		if err != nil {
 			return err
 		}
@@ -159,7 +218,10 @@ func (f *portalFile) startBlock() {
 		if firstPortalWindowBusy.CompareAndSwap(false, true) {
 			f.window = &firstPortalWindow
 		} else {
-			f.window = portalBlocks.Get().(*portalBlock)
+			f.window = portalBlocks.Get()
+			if f.window == nil {
+				f.window = new(portalBlock)
+			}
 		}
 	} else {
 		i := (len(f.blocks) - 1) % len(portalCluster{})
@@ -201,6 +263,9 @@ func (f *portalFile) close() error {
 	file := f.f
 	f.f = nil
 	if !f.linked {
+		if f.dir == "" {
+			return file.Close()
+		}
 		if err := file.Truncate(0); err != nil {
 			return errors.Join(err, file.Close())
 		}
@@ -295,7 +360,11 @@ func (f *portalFile) read(offset int64, n int, scratch *[]byte) ([]byte, error) 
 	}
 	if offset < f.offset || offset-f.offset+int64(n) > int64(len(f.buf)) {
 		if n > cap(f.buf) {
-			f.buf = make([]byte, n)
+			// Read an oversized record into the same row used for append.
+			// Preserve the smaller cached file window for adjacent rows.
+			*scratch = slices.Grow((*scratch)[:0], n)[:n]
+			_, err := f.f.ReadAt(*scratch, offset)
+			return *scratch, err
 		}
 		f.offset = offset
 		if n > cap(f.buf)/2 {
@@ -346,12 +415,28 @@ func (s *PortalSpool) Init(width int) error {
 	if width <= 0 || s.cells != nil {
 		return errors.New("query: invalid portal initialization")
 	}
+	s.rawMask = s.inlineMask[:]
 	s.sealed = false
 	s.row = s.inlineRow[:0]
 	if width <= len(s.inlineCells) {
 		s.cells = s.inlineCells[:width]
 	} else {
-		s.cells = make([]Cell, width)
+		s.borrowScratch()
+		b := s.scratch
+		if cap(b.cells) < width {
+			b.cells = make([]Cell, width)
+		}
+		b.cells = b.cells[:width]
+		s.cells = b.cells
+		if width > 8*len(s.inlineMask) {
+			n := (width + 7) / 8
+			if cap(b.mask) < n {
+				b.mask = make([]byte, n)
+			}
+			b.mask = b.mask[:n]
+			clear(b.mask)
+			s.rawMask = b.mask
+		}
 	}
 	return nil
 }
@@ -377,6 +462,7 @@ func (s *PortalSpool) Spill() error {
 
 func (s *PortalSpool) Close() error {
 	err := errors.Join(s.data.close(), s.index.close())
+	s.releaseScratch()
 	*s = PortalSpool{sealed: true}
 	return err
 }
@@ -385,9 +471,8 @@ func (s *PortalSpool) Close() error {
 // one checksum per row. Fall back permanently on a shape change or on
 // noncanonical JSON (including -0), preserving the exact original bytes.
 func (s *PortalSpool) appendFixed(cells []Cell) (bool, error) {
-	var mask uint8
 	var raw [20]byte
-	b := s.inlineRow[:0]
+	b := s.row[:0]
 	width := s.wordBytes
 	if width == 0 {
 		width = 4
@@ -406,7 +491,12 @@ func (s *PortalSpool) appendFixed(cells []Cell) (bool, error) {
 			if !bytes.Equal(c.raw, strconv.AppendInt(raw[:0], int64(c.word), 10)) {
 				return false, nil
 			}
-			mask |= 1 << i
+			if s.fixed == 0 {
+				s.rawMask[i/8] |= 1 << uint(i%8)
+			}
+		}
+		if s.fixed > 0 && (c.raw != nil) != (s.rawMask[i/8]&(1<<uint(i%8)) != 0) {
+			return false, nil
 		}
 		if width == 4 {
 			if int64(int32(c.word)) != int64(c.word) {
@@ -417,15 +507,12 @@ func (s *PortalSpool) appendFixed(cells []Cell) (bool, error) {
 			b = binary.LittleEndian.AppendUint64(b, c.word)
 		}
 	}
-	if s.fixed != 0 && mask != s.rawMask {
-		return false, nil
-	}
 	b = binary.LittleEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
 	if err := s.data.write(b); err != nil {
 		return false, err
 	}
 	s.wordBytes = width
-	s.rawMask = mask
+	s.row = b[:0]
 	s.fixed++
 	s.count++
 	return true, nil
@@ -450,14 +537,15 @@ func (s *PortalSpool) fixedRow(i int) ([]Cell, error) {
 		}
 		s.cells[k] = Cell{kind: TypeNumber, flag: cellInteger, word: value}
 	}
-	dst := s.inlineRow[:0]
+	dst := s.row[:0]
 	for k := range s.cells {
-		if s.rawMask&(1<<k) != 0 {
+		if s.rawMask[k/8]&(1<<uint(k%8)) != 0 {
 			start := len(dst)
 			dst = strconv.AppendInt(dst, int64(s.cells[k].word), 10)
 			s.cells[k].raw = dst[start:len(dst):len(dst)]
 		}
 	}
+	s.row = dst[:0]
 	return s.cells, nil
 }
 
@@ -466,7 +554,7 @@ func (s *PortalSpool) Append(cells []Cell) error {
 	if s.sealed || len(cells) != len(s.cells) {
 		return errors.New("query: invalid portal append")
 	}
-	if s.count == s.fixed && len(cells) <= len(s.inlineRow)/20 {
+	if s.count == s.fixed {
 		if ok, err := s.appendFixed(cells); ok || err != nil {
 			return err
 		}
@@ -474,6 +562,15 @@ func (s *PortalSpool) Append(cells []Cell) error {
 	if s.data.f != nil && s.index.f == nil {
 		if err := s.index.open(); err != nil {
 			return err
+		}
+	}
+	if s.scratch == nil {
+		// Up to two narrow cells. Include the maximum varint overhead.
+		for _, c := range cells {
+			if len(c.raw)+len(c.text) > len(s.inlineRow)/len(cells)-31 {
+				s.borrowScratch()
+				break
+			}
 		}
 	}
 	b := s.row[:0]
@@ -505,7 +602,7 @@ func (s *PortalSpool) Seal() error {
 	if s.sealed {
 		return nil
 	}
-	s.row = s.inlineRow[:0]
+	s.row = s.row[:0]
 	if err := s.data.flush(); err != nil {
 		return err
 	}

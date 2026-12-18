@@ -15,8 +15,6 @@ func (a *AggregatePages) EnableGroupSpill() { a.stream = true }
 
 type groupPageStream struct {
 	manager spillManager
-	runs    []spillRun
-	levels  []uint8
 	first   uint64
 	target  int64
 	heap    *groupHeap
@@ -43,12 +41,9 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 		return nil
 	}
 	if r.manager.batch[r.manager.phase] == nil {
-		if err := r.beginBatch(); err != nil {
-			return err
-		}
+		r.beginBatch()
 	}
-	run, err := r.manager.writeGroups(g.groups)
-	if err != nil {
+	if _, err := r.manager.writeGroups(g.groups); err != nil {
 		return err
 	}
 	for _, group := range g.groups {
@@ -64,52 +59,29 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 	clear(g.arena.accs)
 	g.arena.rewind()
 	g.index.reset()
-	for level := uint8(0); ; level++ {
-		r.runs = append(r.runs, run)
-		r.levels = append(r.levels, level)
-		i := len(r.runs) - maxSpillFanIn
-		if i < 0 || r.levels[i] != level {
-			return nil
-		}
-		run, err = r.manager.mergeGroupRuns(r.runs[i:])
-		if err != nil {
-			return err
-		}
-		for _, old := range r.runs[i:] {
-			if err = r.manager.remove(old); err != nil {
-				return err
-			}
-		}
-		clear(r.runs[i:])
-		r.runs = r.runs[:i]
-		r.levels = r.levels[:i]
+	batch := r.manager.batch[r.manager.phase]
+	if batch.used == maxSpillFanIn {
+		return batch.promote(&r.manager)
 	}
+	return nil
 }
 
 // A key-ordered merge resolves duplicates. Re-key the resulting groups by
 // their first input ordinal for a second bounded sort, preserving the order
 // used by the in-memory executor even when the cursor spills.
 func (r *groupPageStream) start(g *pageGroups) error {
-	if len(r.runs) == 0 {
+	if r.manager.batch[0] == nil {
 		return nil
 	}
 	if err := r.flush(g, nil); err != nil {
 		return err
 	}
-	runs, err := r.manager.reduceGroupRuns(r.runs)
+	runs, err := r.finalRuns()
 	if err != nil {
 		return err
 	}
-	// Readers use independent offsets. Return the flushed write window
-	// before the ordinal sort starts so both passes can use one block.
-	if b := r.manager.batch[0]; b != nil && b.file.window != nil {
-		putPortalBlock(b.file.window)
-		b.file.window = nil
-		b.file.buf = nil
-	}
 	r.manager.phase = 1
-	r.runs = nil
-	r.levels = r.levels[:0]
+
 	if err = r.manager.mergeGroups(runs, func(group fileGroup) error {
 		var buf [8]byte
 		binary.BigEndian.PutUint64(buf[:], group.first)
@@ -136,7 +108,7 @@ func (r *groupPageStream) start(g *pageGroups) error {
 	if err = r.flush(g, nil); err != nil {
 		return err
 	}
-	runs, err = r.manager.reduceGroupRuns(r.runs)
+	runs, err = r.finalRuns()
 	if err != nil {
 		return err
 	}
@@ -166,7 +138,7 @@ func (r *groupPageStream) page(g *pageGroups, n int) ([]fileGroup, error) {
 			c.close()
 			return nil, err
 		}
-		c.borrow = true
+
 		bytes = saturatedBytes(bytes, c.group.bytes)
 		if err := c.next(); err == nil {
 			heap.Push(r.heap, c)

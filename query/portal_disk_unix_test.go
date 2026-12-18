@@ -12,14 +12,14 @@ import (
 )
 
 func TestPortalDescriptorIsolation(t *testing.T) {
-	// Other spool tests may already have handed both handles to the cache.
+	// Other spool tests may already have returned handles to the cache.
 	for len(idlePortalFiles) > 0 {
 		if err := (<-idlePortalFiles).file.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	dir := t.TempDir()
-	var files [2]portalDisk
+	var files [len(portalDescriptors)]portalDisk
 	for i := range files {
 		f, err := anonymousPortalFile(dir)
 		if err != nil || f == nil {

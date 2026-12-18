@@ -116,7 +116,7 @@ than the former 64 MiB storage limit.
 `ProcedurePagedOpen` opens and closes a 1,024-row SQL cursor in an
 existing transaction. `ProcedurePortalOpen` builds a new snapshot from
 generated integer rows and includes writes and cleanup in the spill case.
-Byte blocks and up to two empty anonymous files can be reused between
+Byte blocks and up to 16 empty anonymous files can be reused between
 iterations. `PortalSpoolFreshFiles` forces a new pair of files every
 iteration and closes them without writing any rows.
 `RemoteProcedureResultSetsCold` times the first transaction on each fresh
@@ -183,7 +183,14 @@ Connection setup, DDL and preparation finish before timing starts.
 For process startup effects, run each of the two single-iteration commands
 above nine times in separate processes. The medians below include the first
 use of the buffers. The first TCP transaction is sensitive to scheduling.
-One updated run allocated 16 bytes once, and eight allocated nothing.
+These historical measurements used a timer that restarted after
+connection teardown. One of nine TCP samples included a 16-byte event.
+The current benchmark times only the transaction, from `BEGIN` through
+`ROLLBACK`, including `CALL` and draining all result sets. Independent
+counters around that interval reported zero bytes across 120 fresh
+processes. With the corrected timer, all 300 subsequent single-iteration
+runs reported zero bytes and zero allocations. Their median was 182 µs.
+Connection setup, preparation and teardown can allocate.
 
 | First use | Main time | Updated time | Main bytes / allocations | Updated bytes / allocations |
 | --- | ---: | ---: | ---: | ---: |
@@ -199,8 +206,10 @@ The fixed-width example writes 160,000 bytes including row checksums.
 The process reserves 144 KiB of pointer-free block storage, a small
 cursor slot and a 256-cell prefix with 4 KiB of payload. The small TCP
 result path reserves about 10 KiB across the client and server. These
-buffers have one owner at a time. Overlapping snapshots, wider values
-and platforms without the Linux or macOS descriptor path can allocate.
+buffers have one owner at a time. Additional owners can borrow
+[bounded shared scratch](../reference/limits.md#query-sql-and-pgwire).
+Growing buffers, exhausting idle capacity or using the portable file path
+can allocate.
 
 ### Multiway joins and grouped results
 
@@ -232,8 +241,61 @@ took 18.3 ms and 1,023 allocations per operation. The 1,024-group
 reducer took 1.80 ms and 168 allocations. The latter was slower in
 the repeat run. Disk load varied between these measurements. Use
 `TestDistributedStreamGroupReuse` to check warmed allocations on Linux
-and macOS. Initial growth, concurrent readers, a custom spill directory
-and extra merge levels can allocate.
+and macOS. The next section covers the separate costs of overlapping
+queries and merges that exceed a single level.
+
+### Overlapping readers and multi-pass spills
+
+```sh
+GOEXPERIMENT=simd GOMAXPROCS=5 go test ./query -run '^$' -bench '^Benchmark(GroupOverlapWarm|AggregatePagesStreamWarm|PortalSpoolWideWarm)$' -benchtime=100x -count=3 -benchmem
+GOEXPERIMENT=simd GOMAXPROCS=5 go test ./sql/driver -run '^$' -bench '^Benchmark(ProcedureWideSpillWarm|ProcedureReportsOverlapping|ProcedureDetachedWideHeaders)$' -benchtime=100x -count=3 -benchmem
+GOEXPERIMENT=simd GOMAXPROCS=5 go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteReportsConcurrent|ProcedureScratchConcurrent)$' -benchtime=1000x -count=3 -benchmem
+```
+
+`GroupOverlapWarm` holds all readers open before draining any one of
+them. Each reader groups 257 distinct keys and checks the key and sum.
+The spill cases use a 16 KiB intermediate budget. The 4,096-group
+fixture checks that more than 64 runs were written. Both sorts can
+merge through multiple levels.
+
+For the memory comparison, each binary ran the same fixture in a
+separate process. The table shows medians of three alternating runs
+against `b1e1a0fd`, using 20 iterations for overlapping readers and
+five for the larger group count. Peak RSS from `/usr/bin/time -l`
+includes the test binary, Go runtime and fixture. Each operation in
+the first two rows processes all eight readers.
+
+| Workload | Previous allocs/op | Updated allocs/op | Previous peak RSS | Updated peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 8 readers, in memory | 252 | 0 | 24.25 MiB | 21.14 MiB |
+| 8 readers, forced spill | 2,296 | 0 | 23.52 MiB | 19.91 MiB |
+| 4,096 groups, multi-pass spill | 14,138 | 0 | 24.72 MiB | 19.73 MiB |
+
+One updated in-memory RSS run recorded a single 16-byte allocation
+across 20 iterations. All six updated spill runs reported zero total
+allocated bytes. Disk load varied substantially. The three multi-pass
+runs ranged from 112 ms to 2.25 s per operation before the change and
+18.5 to 160 ms after it. A separate three-run test with 100 iterations
+and `GOMAXPROCS=3` measured 9.97 ms per operation after the change.
+
+All 42 batches of 100 warmed query operations reported zero total heap
+bytes and allocations. This includes four overlapping text snapshots,
+a 128-column integer projection and a 64-column projection containing
+20 KiB of text. A separate 32-column procedure opens 640 rows, fetches
+row 319 and closes the spilled cursor. Its median was 1.57 ms in memory
+and 1.80 ms on durable storage. All six 100-operation batches reported
+zero total bytes and allocations.
+
+The concurrent benchmarks run eight goroutines. Each completes five
+warmup operations before the timed batch begins. Across three batches
+of 1,000 iterations each, the median time per eight operations was
+6.84 µs for registry and snapshot acquisition, use and release, and
+151 µs for eight independent prepared loopback transactions. All three
+local batches and two TCP batches measured zero total heap allocations.
+The other TCP batch included 18 allocations totaling 15,960 bytes,
+consistent with three Go runtime thread starts. These process-wide
+counters include scheduler activity. They give no guarantee of zero
+allocations at arbitrary concurrency.
 
 ### Checking for occasional allocations
 

@@ -2,7 +2,6 @@ package query
 
 import (
 	"fmt"
-	"sync/atomic"
 	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -97,7 +96,7 @@ func (a *AggregatePages) Close() error {
 				clear(g.arena.heads[:cap(g.arena.heads)])
 				clear(g.arena.accs[:cap(g.arena.accs)])
 				clear(g.groups[:cap(g.groups)])
-				idlePageGroups.CompareAndSwap(nil, g)
+				putPageGroups(g)
 				g = nil
 			}
 		}
@@ -194,7 +193,7 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	w := &e.Workspace
 	if p.grouped {
 		if a.grouped == nil && a.stream {
-			a.grouped = idlePageGroups.Swap(nil)
+			a.grouped = takePageGroups()
 		}
 		if a.grouped == nil {
 			a.grouped = new(pageGroups)
@@ -211,7 +210,6 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 			a.reader = &a.grouped.stream
 			a.reader.target = target
 			a.reader.manager = newSpillManager(opts.spillDir, nil, p.columns, len(p.groupCols), &w.aggregateBudget, opts.spillBytes, e.Options.Cancel)
-			a.reader.manager.streamGroups = true
 		}
 		if err := w.activeHeapWorkBudget().admit("paged groups", a.grouped.bytes); err != nil {
 			return err
@@ -257,9 +255,6 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	detachAggregateExtremes(a.accs, p.columns)
 	return nil
 }
-
-// Retain at most one medium-sized workspace across all sessions.
-var idlePageGroups atomic.Pointer[pageGroups]
 
 func (g *pageGroups) retainedBytes() uint64 {
 	return uint64(cap(g.groups))*uint64(unsafe.Sizeof(fileGroup{})) +

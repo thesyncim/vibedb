@@ -3,8 +3,8 @@ package driver
 import (
 	"strconv"
 	"strings"
-	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -31,13 +31,12 @@ type portalBuffers struct {
 	projection *columnProjection
 	entries    [4]exportedPortal
 	spare      [4]procedurePortal
-	count      int
+	storage    portalStorage
 }
 
-// Keep one process-wide lease for a short report. It is zero-initialized
-// storage, with no startup constructors. Concurrent owners grow independently.
-type firstPortalBuffers struct {
-	b     portalBuffers
+// The storage belongs to this connection until release. Growable slices
+// can detach without changing the fixed arrays a later borrower receives.
+type portalStorage struct {
 	slots [4]procedurePortal
 	small [4]struct {
 		columns [2]string
@@ -54,14 +53,11 @@ type firstPortalBuffers struct {
 	raw        [128]byte
 }
 
-var firstPortals firstPortalBuffers
-var firstPortalsBusy atomic.Bool
-var freePortalBuffers atomic.Pointer[portalBuffers]
+var registryBuffers scratchlease.WithFirst[portalBuffers]
 
-func (f *firstPortalBuffers) bind() *portalBuffers {
-	b := &f.b
+func (b *portalBuffers) bind() {
+	f := &b.storage
 	b.slots = &f.slots
-	b.count = len(f.small)
 	for i := range f.small {
 		v := &f.small[i]
 		b.spare[i] = procedurePortal{columns: v.columns[:0], schema: v.schema[:0], cells: v.cells[:0], data: v.data[:0], namebuf: v.name[:0]}
@@ -72,22 +68,17 @@ func (f *firstPortalBuffers) bind() *portalBuffers {
 	f.frame.eval = &f.eval
 	f.frame.extBuf = f.raw[:0]
 	b.frame = &f.frame
-	return b
 }
 
 func (r *PortalRegistry) acquireBuffers() {
 	if r.buffers != nil || r.entries != nil || r.spare != nil {
 		return
 	}
-	var b *portalBuffers
-	if firstPortalsBusy.CompareAndSwap(false, true) {
-		b = firstPortals.bind()
-	} else if b = freePortalBuffers.Swap(nil); b == nil {
-		b = new(portalBuffers)
-	}
+	b := registryBuffers.Acquire()
+	b.bind()
 	r.buffers = b
 	r.entries = b.entries[:0]
-	r.spare = b.spare[:b.count]
+	r.spare = b.spare[:]
 }
 
 // Only borrow these buffers for CALLs exporting cursors. Their lifetime
@@ -112,50 +103,12 @@ func (c *conn) borrowPortalBuffers() {
 	}
 }
 
-func (c *conn) returnPortalBuffers() {
-	b := c.portals.buffers
-	if b == nil || b == &firstPortals.b {
-		return
-	}
-	clear(b.schema[:])
-	c.exec.Result.ResetForReuse(2048)
-	b.result, c.exec.Result = c.exec.Result, query.Result{}
-	if c.temps != nil {
-		if p := c.temps.spareProjection; p != nil && cap(p.slots) <= 2 && cap(p.scratch) <= 256 {
-			clear(p.scratch[:cap(p.scratch)])
-			b.projection, c.temps.spareProjection = p, nil
-		}
-	}
-}
-
 // release is called only after the connection has closed every row lease.
 func (r *PortalRegistry) release() {
 	r.Reset()
-	if r.buffers == &firstPortals.b {
-		*r = PortalRegistry{}
-		firstPortals = firstPortalBuffers{}
-		firstPortalsBusy.Store(false)
-		return
-	}
 	if b := r.buffers; b != nil {
-		clear(b.entries[:]) // entries may have moved to a larger slice
-		b.count = 0
-		for i := range r.spare {
-			if b.count == len(b.spare) {
-				break
-			}
-			p := &r.spare[i]
-			if cap(p.cells) <= 4 && cap(p.data) <= 256 && cap(p.schema) <= 4 && cap(p.columns) <= 4 && p.spareSpool == nil {
-				clear(p.namebuf[:cap(p.namebuf)])
-				clear(p.data[:cap(p.data)])
-				clear(p.cells[:cap(p.cells)])
-				b.spare[b.count] = *p
-				b.count++
-			}
-		}
-		clear(b.spare[b.count:])
 		*r = PortalRegistry{}
-		freePortalBuffers.CompareAndSwap(nil, b)
+		registryBuffers.Release(b)
 	}
 }
 

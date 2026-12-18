@@ -4,6 +4,7 @@ package benchalloc
 
 import (
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -20,12 +21,55 @@ func Run(b *testing.B, warm bool, run func()) {
 	for range 5 {
 		run()
 	}
+	measure(b, func() {
+		for range b.N {
+			run()
+		}
+	})
+}
+
+// Concurrent runs n independent streams, each with b.N operations. One
+// barrier starts the entire timed batch so the harness does not allocate
+// channel waiters between transactions. The timer includes joining workers.
+func Concurrent(b *testing.B, n int, run func(int) error) {
+	b.ReportAllocs()
+	start := make(chan struct{})
+	var ready, workers sync.WaitGroup
+	errs := make([]error, n)
+	ready.Add(n)
+	for i := range n {
+		workers.Go(func() {
+			for range 5 {
+				if errs[i] = run(i); errs[i] != nil {
+					break
+				}
+			}
+			ready.Done()
+			<-start
+			if errs[i] != nil {
+				return
+			}
+			for range b.N {
+				if errs[i] = run(i); errs[i] != nil {
+					return
+				}
+			}
+		})
+	}
+	ready.Wait()
+	measure(b, func() { close(start); workers.Wait() })
+	for _, err := range errs {
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func measure(b *testing.B, batch func()) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	b.ResetTimer()
-	for range b.N {
-		run()
-	}
+	batch()
 	b.StopTimer()
 	runtime.ReadMemStats(&after)
 	b.ReportMetric(float64(after.TotalAlloc-before.TotalAlloc), "bytes/batch")

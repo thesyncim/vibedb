@@ -351,10 +351,11 @@ not defer the query until `FETCH`.
   partial counts, sums, averages and extrema by key, applies `HAVING`
   and writes the result in pages. The [group spill threshold](limits.md#query-sql-and-pgwire)
   limits the estimated size of each batch. Merging needs extra space for
-  input buffers, keys and numeric state. With the default temporary
-  directory the first 32 sorted runs of each pass share a file.
-  A custom spill directory uses separate files. Both static and dynamic queries
-  can use these paths.
+  input buffers, keys and numeric state. Each merge level packs up to 32 sorted
+  runs into a file. When the file fills, VibeDB merges it into one run at
+  the next level and releases the input file. This applies to both sort
+  orders and to custom spill directories. Static and dynamic queries can
+  both use this path.
 - Narrow projections over in-memory integer-key columns can read values
   directly in primary-key order. Durable columnar scans decode one leaf
   at a time. On a partially owned table, the scan checks keys against
@@ -369,16 +370,18 @@ not defer the query until `FETCH`.
 
 Tiny snapshots store cells directly. Longer snapshots use blocks of
 encoded rows. If a projection pushes shared cursor storage past 1 MiB,
-VibeDB moves that projection to temporary storage. A fixed-width prefix
-of up to six integer columns needs just the values and one checksum per
-row. Other rows use an offset index for scrolling. The threshold
+VibeDB moves that projection to temporary storage. An integer-only prefix
+uses a fixed stride at any projection width, with one checksum per row.
+If a later row needs a wider integer or a different representation, that
+row and its successors use an offset index for scrolling. The threshold
 counts logical bytes across the call and earlier exports in the transaction.
 It does not cap total RAM. Allow space for metadata, file buffers, the
 widest row and the source query. Even in-memory sessions need a writable
 temporary directory for large cursors. Procedure-local cursors close when
 the call ends. On systems that support unlinking open files, the process
-can retain up to two empty, unlinked file handles after truncation for
-the next spill. It closes and removes named files on other systems.
+can reuse up to 16 truncated, unlinked handles in the default temporary
+directory across queries. Explicit spill directories always get fresh
+handles. VibeDB closes and removes named files on other systems.
 
 ### Returning multiple result sets
 

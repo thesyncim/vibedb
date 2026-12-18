@@ -120,7 +120,7 @@ func TestAggregatePagesStreamBudget(t *testing.T) {
 func BenchmarkAggregatePagesStream(b *testing.B)     { benchmarkAggregatePagesStream(b, false) }
 func BenchmarkAggregatePagesStreamWarm(b *testing.B) { benchmarkAggregatePagesStream(b, true) }
 func benchmarkAggregatePagesStream(b *testing.B, warm bool) {
-	for _, n := range []int{8, 1024} {
+	for _, n := range []int{8, 1024, 4096} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			s, err := PrepareStatement("SELECT g,COUNT(*),SUM(n) FROM docs GROUP BY g")
 			if err != nil {
@@ -130,8 +130,11 @@ func benchmarkAggregatePagesStream(b *testing.B, warm bool) {
 			var e Exec
 			defer e.Release()
 			var a AggregatePages
-			var pages [16]store.Segment
-			for i := range 1024 {
+			if n == 4096 {
+				e.Options.IntermediateBytes = 16 << 10
+			}
+			pages := make([]store.Segment, max(1024, n)/64)
+			for i := range max(1024, n) {
 				doc := []byte(fmt.Sprintf(`{"g":%d,"n":%d}`, i%n, i))
 				if _, err := pages[i/64].Append(doc); err != nil {
 					b.Fatal(err)
@@ -157,6 +160,9 @@ func benchmarkAggregatePagesStream(b *testing.B, warm bool) {
 						count++
 					}
 				}
+				if n == 4096 && e.Stats.SpillRuns <= 64 {
+					b.Fatal("expected multiple merge levels", e.Stats)
+				}
 				if count != n {
 					b.Fatal(count)
 				}
@@ -168,10 +174,10 @@ func benchmarkAggregatePagesStream(b *testing.B, warm bool) {
 	}
 }
 
-func TestAggregatePagesStreamRunOwnership(t *testing.T) {
+func TestSpillManagerNamedRunOwnership(t *testing.T) {
 	dir := t.TempDir()
 	m := newSpillManager(dir, nil, nil, 0, nil, maxSpillFanIn+1, nil)
-	m.streamGroups = true
+
 	defer m.cleanup()
 	var runs []spillRun
 	for i := 0; i <= maxSpillFanIn+1; i++ {
@@ -195,21 +201,14 @@ func TestAggregatePagesStreamRunOwnership(t *testing.T) {
 		}
 		runs = append(runs, run)
 	}
-	if len(m.anonymous) > maxSpillFanIn || len(m.files) == 0 || m.live != maxSpillFanIn+1 {
-		t.Fatal(len(m.anonymous), len(m.files), m.live)
+	if len(m.files) == 0 || m.live != maxSpillFanIn+1 {
+		t.Fatal(len(m.files), m.live)
 	}
 	if err := m.remove(runs[0]); err != nil || m.live != maxSpillFanIn {
 		t.Fatal(err, m.live)
 	}
 	if _, err := m.cleanup(); err != nil {
 		t.Fatal(err)
-	}
-	for _, run := range runs {
-		if run.open != nil {
-			if _, err := run.open.Stat(); !errors.Is(err, os.ErrClosed) {
-				t.Fatal(err)
-			}
-		}
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Fatal(err, entries)
@@ -301,5 +300,86 @@ func TestAggregatePagesStreamOverlap(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Exercise multiple complete frontiers, a partial tail and duplicate keys
+// across merge levels in both the group and ordinal sorts.
+func TestAggregatePagesStreamDeepMerge(t *testing.T) {
+	const n = 2061
+	stmt, err := PrepareStatement("SELECT g,COUNT(*),SUM(n) FROM docs GROUP BY g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	var e Exec
+	defer e.Release()
+	var a AggregatePages
+	defer a.Close()
+	e.Options.IntermediateBytes = 2048
+	var pages [33]store.Segment
+	for i := range n {
+		if _, err := pages[i/64].Append([]byte(fmt.Sprintf(`{"g":%d,"n":%d}`, i, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []string{"quota", "early", "drain"} {
+		a.EnableGroupSpill()
+		e.Options.SpillBytes = 0
+		if mode == "quota" {
+			e.Options.SpillBytes = 4000
+		}
+		for pass := 0; pass < 2 && err == nil; pass++ {
+			for i := range pages {
+				if err = a.Add(stmt, &e, &pages[i], nil); err != nil {
+					break
+				}
+			}
+		}
+		if mode == "quota" {
+			if !errors.Is(err, ErrSpillBudget) || a.reader.manager.batch[0].next == nil {
+				t.Fatal("expected quota failure after promotion", err)
+			}
+			if err = a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for {
+			c, ok, err := a.Next(stmt, &e, &pages[0], nil, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			for c.Next() {
+				g, _ := c.Cell(0).Int64()
+				total, _ := c.Cell(1).Int64()
+				sum, _ := c.Cell(2).Int64()
+				if g != int64(count) || total != 2 || sum != 2*g {
+					t.Fatal(count, g, total, sum)
+				}
+				count++
+			}
+			if mode == "early" {
+				break
+			}
+		}
+		if mode == "drain" && count != n {
+			t.Fatal(count)
+		}
+		for _, batch := range a.reader.manager.batch {
+			if batch == nil || batch.next == nil || batch.next.next == nil {
+				t.Fatal("expected at least three merge levels")
+			}
+		}
+		if err = a.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

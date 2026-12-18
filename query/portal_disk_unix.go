@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Two descriptors cover the data and offset streams of one snapshot.
+// Descriptor slots only store an integer and a reservation flag.
 // Additional concurrent opens use ordinary os.File handles. A slot stays
 // reserved while the descriptor is in the idle cache.
 type portalDescriptor struct {
@@ -21,7 +21,7 @@ type portalDescriptor struct {
 	fd   int
 }
 
-var portalDescriptors [2]portalDescriptor
+var portalDescriptors [64]portalDescriptor
 
 // Supply a stack-backed NUL-terminated path to openat and unlinkat. Both
 // string-taking wrappers otherwise allocate a separate path per call.
