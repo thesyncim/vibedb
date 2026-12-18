@@ -2,6 +2,8 @@ package query
 
 import (
 	"fmt"
+	"sync/atomic"
+	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -74,17 +76,30 @@ func (a *AggregatePages) Close() error {
 	}
 	g := a.grouped
 	if g != nil {
-		if cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128 {
+		large := cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128
+		if large && (!a.stream || g.retainedBytes() > 640<<10) {
 			g = nil
 		} else {
 			clear(g.groups)
 			g.groups = g.groups[:0]
 			clear(g.arena.heads)
-			resetPageAccs(g.arena.accs)
+			if large {
+				clear(g.arena.accs)
+			} else {
+				resetPageAccs(g.arena.accs)
+			}
 			g.arena.rewind()
 			g.index.reset()
 			g.stream = groupPageStream{}
 			g.bytes = 0
+			if large {
+				// All pointer-bearing headers must be detached before sharing.
+				clear(g.arena.heads[:cap(g.arena.heads)])
+				clear(g.arena.accs[:cap(g.arena.accs)])
+				clear(g.groups[:cap(g.groups)])
+				idlePageGroups.CompareAndSwap(nil, g)
+				g = nil
+			}
 		}
 	}
 	*a = AggregatePages{spare: spare, grouped: g}
@@ -178,6 +193,9 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	}
 	w := &e.Workspace
 	if p.grouped {
+		if a.grouped == nil && a.stream {
+			a.grouped = idlePageGroups.Swap(nil)
+		}
 		if a.grouped == nil {
 			a.grouped = new(pageGroups)
 		}
@@ -238,6 +256,17 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	// both segment reuse and a subsequent extraction into the same workspace.
 	detachAggregateExtremes(a.accs, p.columns)
 	return nil
+}
+
+// Retain at most one medium-sized workspace across all sessions.
+var idlePageGroups atomic.Pointer[pageGroups]
+
+func (g *pageGroups) retainedBytes() uint64 {
+	return uint64(cap(g.groups))*uint64(unsafe.Sizeof(fileGroup{})) +
+		uint64(cap(g.index.slots))*uint64(unsafe.Sizeof(fileGroupIndexSlot{})) +
+		uint64(cap(g.arena.bytes)) +
+		uint64(cap(g.arena.heads))*uint64(unsafe.Sizeof(scalar{})) +
+		uint64(cap(g.arena.accs))*uint64(unsafe.Sizeof(aggAcc{}))
 }
 
 // pageGroups owns the same detached keys and numeric state used by durable

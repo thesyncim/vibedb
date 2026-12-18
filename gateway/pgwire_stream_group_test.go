@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/benchalloc"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -90,7 +92,9 @@ func TestDistributedStreamGroupSpill(t *testing.T) {
 	}
 }
 
-func BenchmarkDistributedStreamGroup(b *testing.B) {
+func BenchmarkDistributedStreamGroup(b *testing.B)     { benchmarkDistributedStreamGroup(b, false) }
+func BenchmarkDistributedStreamGroupWarm(b *testing.B) { benchmarkDistributedStreamGroup(b, true) }
+func benchmarkDistributedStreamGroup(b *testing.B, warm bool) {
 	for _, mode := range []string{"memory", "spill"} {
 		b.Run(mode, func(b *testing.B) {
 			const n = 257
@@ -105,8 +109,7 @@ func BenchmarkDistributedStreamGroup(b *testing.B) {
 			defer st.Close()
 			var rows pgwire.BackendRows
 			rows.AllowStreaming(true)
-			b.ReportAllocs()
-			for b.Loop() {
+			benchalloc.Run(b, warm, func() {
 				if err := st.QueryInto(b.Context(), nil, &rows); err != nil {
 					b.Fatal(err)
 				}
@@ -117,7 +120,45 @@ func BenchmarkDistributedStreamGroup(b *testing.B) {
 				if err := rows.Close(); err != nil || count != n {
 					b.Fatal(err, count)
 				}
-			}
+			})
 		})
+	}
+}
+
+func TestDistributedStreamGroupReuse(t *testing.T) {
+	if raceDetectorEnabled || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
+		t.Skip("requires reusable unlinked files and stable pooled scratch")
+	}
+	for _, budget := range []int64{0, 16 << 10} {
+		s, _ := prepareStreamSelect(t, 257)
+		if budget != 0 {
+			s.intermediate = budget
+		}
+		ctx := t.Context()
+		st, err := s.Prepare(ctx, streamedGroupsSQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows pgwire.BackendRows
+		rows.AllowStreaming(true)
+		run := func() {
+			if err := st.QueryInto(ctx, nil, &rows); err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for rows.Next() {
+				n++
+			}
+			if err := rows.Close(); err != nil || n != 257 {
+				t.Fatal(err, n)
+			}
+		}
+		for range 5 {
+			run()
+		}
+		if n := testing.AllocsPerRun(30, run); n != 0 {
+			t.Errorf("budget %d, %g allocs per warmed query", budget, n)
+		}
+		st.Close()
 	}
 }

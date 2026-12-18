@@ -226,11 +226,14 @@ func (r *PortalRegistry) find(name string) *exportedPortal {
 
 func (s *ProcedureCursors) portalOwner() *ProcedureCursors { return s }
 func (p *Procedure) exportPortals(executor sqlfunc.MutationExecutor, inputs []sqlfunc.Value) error {
-	owner, ok := executor.(interface{ portalOwner() *ProcedureCursors })
-	if !ok {
+	var s *ProcedureCursors
+	if call, ok := executor.(*procedureCall); ok {
+		s = &call.ProcedureCursors
+	} else if owner, ok := executor.(interface{ portalOwner() *ProcedureCursors }); ok {
+		s = owner.portalOwner()
+	} else {
 		return nil
 	}
-	s := owner.portalOwner()
 	r := s.Registry
 	for i, param := range p.spec.Params {
 		if param.Type != "REFCURSOR" || param.Mode == "" {

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"maps"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/benchalloc"
 )
 
 const cursorMixed = "SELECT a.n,b.n,c.n FROM cursor_input a FULL JOIN cursor_input b ON a.n=b.n AND a.n>=5 LEFT JOIN cursor_input c ON b.n=c.n AND b.n<10"
@@ -94,7 +96,9 @@ func TestProcedurePagedMultiMasks(t *testing.T) {
 	}
 }
 
-func BenchmarkProcedurePagedMultiJoin(b *testing.B) {
+func BenchmarkProcedurePagedMultiJoin(b *testing.B)     { benchmarkProcedurePagedMultiJoin(b, false) }
+func BenchmarkProcedurePagedMultiJoinWarm(b *testing.B) { benchmarkProcedurePagedMultiJoin(b, true) }
+func benchmarkProcedurePagedMultiJoin(b *testing.B, warm bool) {
 	for _, mode := range []string{"memory", "durable"} {
 		for _, n := range []int{35, 67} {
 			b.Run(fmt.Sprintf("%s/%d", mode, n), func(b *testing.B) {
@@ -118,8 +122,7 @@ func BenchmarkProcedurePagedMultiJoin(b *testing.B) {
 				}
 				defer closeStmt.Close()
 				var c Cursor
-				b.ReportAllocs()
-				for b.Loop() {
+				benchalloc.Run(b, warm, func() {
 					if err = p.QueryInto(ctx, nil, &c); err != nil {
 						b.Fatal(err)
 					}
@@ -132,7 +135,7 @@ func BenchmarkProcedurePagedMultiJoin(b *testing.B) {
 					if _, err = closeStmt.Exec(ctx, nil); err != nil {
 						b.Fatal(err)
 					}
-				}
+				})
 			})
 		}
 	}

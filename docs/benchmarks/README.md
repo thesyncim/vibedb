@@ -222,10 +222,43 @@ growth and temporary file handling across the operation.
 
 | Workload | Time | B/op | allocs/op |
 | --- | ---: | ---: | ---: |
-| Reducer, 8 groups | 94.0 µs | 604 | 0 |
-| Reducer, 1,024 groups | 1.80 ms | 1,068,083 | 168 |
-| Gateway, 257 groups in memory | 131 µs | 187,388 | 36 |
-| Gateway, 257 groups with forced spill | 18.3 ms | 670,060 | 1,023 |
+| Reducer, 8 groups | 124 µs | 528 | 0 |
+| Reducer, 1,024 groups | 4.24 ms | 812 | 0 |
+| Gateway, 257 groups in memory | 208 µs | 791 | 0 |
+| Gateway, 257 groups with forced spill | 1.23 ms | 981 | 0 |
+
+Before packing sorted runs into shared files, the forced gateway spill
+took 18.3 ms and 1,023 allocations per operation. The 1,024-group
+reducer took 1.80 ms and 168 allocations. The latter was slower in
+the repeat run. Disk load varied between these measurements. Use
+`TestDistributedStreamGroupReuse` to check warmed allocations on Linux
+and macOS. Initial growth, concurrent readers, a custom spill directory
+and extra merge levels can allocate.
+
+### Checking for occasional allocations
+
+```sh
+GOEXPERIMENT=simd GOMAXPROCS=5 go test ./query . ./gateway ./sql/driver -run '^$' -bench '^Benchmark(AggregatePagesStream|DistributedStreamGroup|ProcedurePagedMultiJoin|RemoteProcedureResultSets)Warm$' -benchmem -benchtime=500x -count=3
+```
+
+The warm benchmarks prime each fixture five times and measure the
+change in process-wide Go heap counters across the entire batch.
+`allocs/batch` and `bytes/batch` expose occasional allocations that
+round down to zero per operation. They include runtime and concurrent
+goroutine activity. They exclude the memory already held by the fixture.
+
+After reusing the write window across the two sort orders and binding
+participant and result capabilities during setup, all 27 batches of
+500 operations reported 0 bytes and 0 allocations per batch on the M4
+Max. The table shows median operation times for these warm batches.
+
+| Workload | Warm time per operation |
+| --- | ---: |
+| Prepared TCP transaction | 67.2 µs |
+| In-memory mixed join, 35 / 67 rows | 71.1 µs / 2.29 ms |
+| Durable mixed join, 35 / 67 rows | 55.2 µs / 1.41 ms |
+| Reducer, 8 / 1,024 groups | 76.3 µs / 2.06 ms |
+| Gateway, 257 groups in memory / forced spill | 94.1 µs / 829 µs |
 
 ## Native SQL storage and point operations
 

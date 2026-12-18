@@ -42,6 +42,11 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 	if len(g.groups) == 0 {
 		return nil
 	}
+	if r.manager.batch[r.manager.phase] == nil {
+		if err := r.beginBatch(); err != nil {
+			return err
+		}
+	}
 	run, err := r.manager.writeGroups(g.groups)
 	if err != nil {
 		return err
@@ -95,6 +100,14 @@ func (r *groupPageStream) start(g *pageGroups) error {
 	if err != nil {
 		return err
 	}
+	// Readers use independent offsets. Return the flushed write window
+	// before the ordinal sort starts so both passes can use one block.
+	if b := r.manager.batch[0]; b != nil && b.file.window != nil {
+		putPortalBlock(b.file.window)
+		b.file.window = nil
+		b.file.buf = nil
+	}
+	r.manager.phase = 1
 	r.runs = nil
 	r.levels = r.levels[:0]
 	if err = r.manager.mergeGroups(runs, func(group fileGroup) error {

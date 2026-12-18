@@ -3239,12 +3239,15 @@ func decodeSpillGroupInto(frame []byte, budget *aggregateBudget, columns []planC
 }
 
 type spillRun struct {
-	open *os.File // anonymous, single-pass group input owned by the manager
-	path string
-	size int64
+	section *groupSection
+	open    *os.File // anonymous, single-pass group input owned by the manager
+	path    string
+	size    int64
 }
 
 type spillManager struct {
+	batch        [2]*groupBatch
+	phase        int
 	anonymous    map[*os.File]struct{}
 	groupWriter  *bufio.Writer
 	streamGroups bool // release decoded numeric leases when a streaming merge advances
@@ -3425,6 +3428,15 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 }
 
 func (s *spillManager) remove(run spillRun) error {
+	if run.section != nil {
+		b := run.section.batch
+		b.live--
+		if b.live == 0 {
+			s.live = max(0, s.live-b.file.offset)
+			return b.file.close()
+		}
+		return nil
+	}
 	if run.open != nil {
 		delete(s.anonymous, run.open)
 		s.live = max(s.live-run.size, 0)
@@ -3442,6 +3454,14 @@ func (s *spillManager) remove(run spillRun) error {
 // set so the next execution can reuse its buckets.
 func (s *spillManager) cleanup() (map[string]struct{}, error) {
 	var cleanupErr error
+	for phase, b := range s.batch {
+		if b != nil {
+			if err := b.release(phase); err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+			s.batch[phase] = nil
+		}
+	}
 	for f := range s.anonymous {
 		if err := f.Close(); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
@@ -3520,6 +3540,9 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	slices.SortFunc(groups, func(a, b fileGroup) int { return strings.Compare(a.key, b.key) })
 	if err := cancellationError(s.cancel); err != nil {
 		return spillRun{}, err
+	}
+	if b := s.batch[s.phase]; b != nil && b.used < maxSpillFanIn {
+		return b.write(s, groups)
 	}
 	f, err := s.create("vibejson-query-groups-*")
 	if err != nil {
@@ -3785,6 +3808,9 @@ func openGroupCursor(
 	columns []planColumn,
 	groupScalars int,
 ) (*groupCursor, error) {
+	if run.section != nil {
+		return run.section.open(budget, columns, groupScalars)
+	}
 	f := run.open
 	if f == nil {
 		var err error
@@ -3845,7 +3871,14 @@ func openGroupHeap(
 	columns []planColumn,
 	groupScalars int,
 ) (*groupHeap, error) {
-	h := &groupHeap{}
+	var h *groupHeap
+	if len(runs) > 0 && runs[0].section != nil {
+		b := runs[0].section.batch
+		h = &b.heap
+		h.items = b.heads[:0]
+	} else {
+		h = &groupHeap{}
+	}
 	for _, run := range runs {
 		c, err := openGroupCursor(run, budget, columns, groupScalars)
 		if errors.Is(err, io.EOF) {
@@ -3879,6 +3912,11 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 	defer closeGroupHeap(h)
 	var current fileGroup
 	var carry []byte
+	if len(runs) > 0 && runs[0].section != nil {
+		b := runs[0].section.batch
+		current, carry = b.spare, b.carry
+		defer func() { b.spare, b.carry = current, carry }()
+	}
 	have := false
 	at := 0
 	for h.Len() != 0 {

@@ -351,7 +351,9 @@ not defer the query until `FETCH`.
   partial counts, sums, averages and extrema by key, applies `HAVING`
   and writes the result in pages. The [group spill threshold](limits.md#query-sql-and-pgwire)
   limits the estimated size of each batch. Merging needs extra space for
-  input buffers, keys and numeric state. Both static and dynamic queries
+  input buffers, keys and numeric state. With the default temporary
+  directory the first 32 sorted runs of each pass share a file.
+  A custom spill directory uses separate files. Both static and dynamic queries
   can use these paths.
 - Narrow projections over in-memory integer-key columns can read values
   directly in primary-key order. Durable columnar scans decode one leaf

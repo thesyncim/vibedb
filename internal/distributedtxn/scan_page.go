@@ -26,11 +26,17 @@ var errNoPager = errors.New("distributedtxn: participant does not support paged 
 // SupportsKeyPages lets the gateway select the ordinary query executor
 // before emitting any rows when a custom participant only supports ScanKeys.
 func (t *InteractiveTxn) SupportsKeyPages() bool {
+	if t.coord.pager != nil {
+		return t.coord.pageSupport == nil || t.coord.pageSupport.SupportsKeyPages()
+	}
 	return CanPageKeys(t.coord.cfg.Participants)
 }
 
 // CanPageKeys checks the underlying store when an adapter forwards scans.
 func CanPageKeys(p ParticipantStore) bool {
+	if _, ok := p.(*MemoryParticipantStore); ok {
+		return true
+	}
 	if provider, ok := p.(interface{ SupportsKeyPages() bool }); ok && !provider.SupportsKeyPages() {
 		return false
 	}
@@ -44,6 +50,9 @@ func CanPageKeys(p ParticipantStore) bool {
 // ReadKeyPage forwards through adapters without silently falling back to
 // materializing an entire shard. Results are borrowed until the next scan.
 func ReadKeyPage(ctx context.Context, p ParticipantStore, groupID uint64, prefix, after []byte, limit int, scratch *ScanScratch) ([][]byte, []byte, error) {
+	if m, ok := p.(*MemoryParticipantStore); ok {
+		return m.ScanKeyPageInto(ctx, groupID, prefix, after, limit, scratch)
+	}
 	if paged, ok := p.(scratchPager); ok {
 		return paged.ScanKeyPageInto(ctx, groupID, prefix, after, limit, scratch)
 	}
@@ -98,7 +107,14 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 		if len(after) == 0 {
 			after = nil
 		}
-		keys, next, err := ReadKeyPage(ctx, p, groupID, prefix, after, limit, s)
+		var keys [][]byte
+		var next []byte
+		var err error
+		if pager := t.coord.pager; pager != nil {
+			keys, next, err = pager.ScanKeyPageInto(ctx, groupID, prefix, after, limit, s)
+		} else {
+			keys, next, err = ReadKeyPage(ctx, p, groupID, prefix, after, limit, s)
+		}
 		if err != nil {
 			return nil, false, err
 		}

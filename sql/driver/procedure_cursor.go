@@ -204,9 +204,7 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 	}
 	p.columns = append(p.columns, columns...)
 	p.schema = append(p.schema, schema...)
-	if pages, ok := rows.(interface {
-		drain(*procedurePortal, int64, int64) error
-	}); ok {
+	if pages, ok := rows.(*localCursorPages); ok {
 		if err := pages.drain(p, limit, metadata); err != nil {
 			return err
 		}
