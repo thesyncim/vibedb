@@ -396,8 +396,21 @@ func startLiveRF3BundleShardGroup(
 		}
 	}
 
+	// Only the designated guest starts election ticks before the first
+	// leader is visible. All voters run ordinary ticks throughout measurement.
+	var electedGuest chan struct{}
+	if spec.guest != nil && uint64(local+1) != spec.allocGen {
+		electedGuest = make(chan struct{})
+	}
 	stopPulses := make(chan struct{})
 	go func() {
+		if electedGuest != nil {
+			select {
+			case <-stopPulses:
+				return
+			case <-electedGuest:
+			}
+		}
 		ticker := time.NewTicker(40 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -510,6 +523,15 @@ func startLiveRF3BundleShardGroup(
 			}
 		}
 		if okCount == count && leaderID != 0 {
+			if spec.guest != nil {
+				if leaderID != spec.allocGen {
+					t.Fatalf("guest leader %d, want %d", leaderID, spec.allocGen)
+				}
+				t.Logf("group=%s leader=%d", spec.shard, leaderID)
+				if electedGuest != nil {
+					close(electedGuest)
+				}
+			}
 			elected = true
 			break
 		}
