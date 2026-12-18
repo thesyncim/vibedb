@@ -37,6 +37,14 @@ type dynamicSchemaOwner struct {
 	apply     *sqldriver.ReplicatedApply
 	identity  raftmember.RuntimeIdentity
 	committed bool
+	// neutral commits a new leader's empty entry right after the transition,
+	// as an election during rolling activation does. neutralSourceErr is the
+	// fenced source's answer; neutralTarget is the target's publication.
+	neutral          bool
+	neutralIndex     uint64
+	neutralSourceErr error
+	neutralTarget    raftmodel.Publication
+	neutralTargetErr error
 }
 
 func (o *dynamicSchemaOwner) Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error) {
@@ -61,7 +69,19 @@ func (o *dynamicSchemaOwner) ProposeSchemaTransition(_ context.Context, _ raftse
 	}
 	_, err := o.apply.ApplyNormal(raftmodel.ApplyMeta{Index: index, Term: term, Type: kind}, raw)
 	o.committed = err == nil
-	return err
+	if err != nil || !o.neutral {
+		return err
+	}
+	noop, noopTerm := index+1, term+1
+	if err := o.log.Persist(raftmodel.PersistBatch{NodeIncarnation: o.identity.NodeIncarnation,
+		ReadyID: 2, MustSync: true, HardState: &pb.HardState{Term: &noopTerm, Commit: &noop},
+		Entries: []*pb.Entry{{Index: &noop, Term: &noopTerm, Type: &kind}},
+	}); err != nil {
+		return err
+	}
+	o.neutralIndex = noop
+	_, o.neutralSourceErr = o.apply.ApplyNormal(raftmodel.ApplyMeta{Index: noop, Term: noopTerm, Type: kind}, nil)
+	return nil
 }
 
 func (o *dynamicSchemaOwner) QuiesceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error {
@@ -75,6 +95,14 @@ func (o *dynamicSchemaOwner) InstallSchemaGeneration(_ context.Context, _ raftme
 	profile, err := apply.CapacityQualificationProfile()
 	if err != nil {
 		return err
+	}
+	if o.neutralIndex != 0 {
+		if apply.Applied() != o.neutralIndex-1 {
+			return fmt.Errorf("target opened at %d, want transition cut %d", apply.Applied(), o.neutralIndex-1)
+		}
+		o.neutralTarget, o.neutralTargetErr = apply.ApplyNormal(raftmodel.ApplyMeta{
+			Index: o.neutralIndex, Term: 3, Type: pb.EntryNormal,
+		}, nil)
 	}
 	o.db, o.apply = db, apply
 	o.identity.RelationManifestDigest = profile.RelationManifestDigest
@@ -258,6 +286,66 @@ func TestRF3DynamicSchemaBuildActivateAndRecover(t *testing.T) {
 	state = activator.groups[identity.Group]
 	if !state.base.Equal(base) || !state.applyID.Equal(applyID) || state.base.Binding.Authority.SchemaGeneration != 2 {
 		t.Fatal("recovery registered the original reservation schema")
+	}
+}
+
+// An election between this member's transition and its activation commits a
+// leader's empty entry. The fenced source must defer it without failing, and
+// the activated target, opened at the transition cut, must apply it.
+func TestRF3SchemaActivationAppliesNeutralEntryDeferredBySource(t *testing.T) {
+	f := newRF3NodeRecoveryFixtureWithLearner(t, true)
+	if _, err := f.store.BeginIncarnations([]uint64{1}); err != nil {
+		t.Fatal(err)
+	}
+	log, _ := f.store.GroupByID(f.boots[0].Descriptor.GroupID)
+	db, apply, err := openRF3SelectedLog(f.paths[0], log, f.bases[0], f.applies[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := &dynamicSchemaOwner{log: log, db: db, apply: apply, identity: dynamicSchemaIdentity(t, apply, 1), neutral: true}
+	t.Cleanup(func() { _ = owner.apply.Close(); _ = owner.db.Close() })
+	activator, err := newRF3SchemaActivator(owner, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := dynamicSchemaSpec(t, f, owner)
+	identity := owner.identity
+	if err := activator.RegisterDynamic(identity, apply, spec, filepath.Dir(f.paths[0]), log); err != nil {
+		t.Fatal(err)
+	}
+	const sql = "ALTER TABLE docs ADD COLUMN marker TEXT"
+	request := schemainstall.BuildRequest{Operation: [32]byte{81}, Group: identity.Group,
+		AllocationGeneration: 1, FromSchemaGeneration: 1, FromRelationManifestDigest: identity.RelationManifestDigest,
+		SourceApplied: apply.Applied(), SQLBytes: uint64(len(sql)), SQLDigest: sha256.Sum256([]byte(sql))}
+	target, err := activator.BuildSchema(t.Context(), request, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := filepath.Join(t.TempDir(), "catalog")
+	if err := os.WriteFile(artifact, target.Catalog, 0600); err != nil {
+		t.Fatal(err)
+	}
+	activator.files = dynamicSchemaArtifact(artifact)
+	install := schemainstall.Request{Operation: request.Operation, Group: identity.Group, AllocationGeneration: 1,
+		FromSchemaGeneration: 1, FromRelationManifestDigest: request.FromRelationManifestDigest,
+		ToSchemaGeneration: target.Proof.Catalog.SchemaGeneration, ToRelationManifestDigest: target.Proof.Catalog.RelationManifestDigest,
+		ApplyContractDigest: target.Proof.ApplyContract, BundleDigest: target.Proof.Catalog.Digest, BundleBytes: uint64(len(target.Catalog))}
+	witness, err := activator.Stage(t.Context(), install, install.BundleDigest, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installation := schemainstall.InstallationDigest(install, schemainstall.MaterializedArtifactDigest(install.BundleDigest, witness))
+	authorization := schemainstall.Authorization{Operation: request.Operation, TargetCatalogGeneration: 2,
+		TargetCatalogDigest: [32]byte{82}, PreparedGroupCount: 1, PreparedGroupRoot: [32]byte{83}, ContractDigest: schemainstall.ContractDigest()}
+	if err := activator.Activate(t.Context(), install, authorization, installation, ""); err != nil {
+		t.Fatalf("activation with a committed neutral suffix: %v", err)
+	}
+	if owner.neutralIndex == 0 || !errors.Is(owner.neutralSourceErr, raftmodel.ErrApplyDeferred) {
+		t.Fatalf("fenced source answered the neutral entry with %v, want deferral", owner.neutralSourceErr)
+	}
+	if owner.neutralTargetErr != nil || owner.neutralTarget.Applied != owner.neutralIndex ||
+		owner.apply.Applied() != owner.neutralIndex {
+		t.Fatalf("target applied neutral entry: %+v, %v", owner.neutralTarget, owner.neutralTargetErr)
 	}
 }
 

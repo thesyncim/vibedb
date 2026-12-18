@@ -1009,7 +1009,7 @@ func (runtime *Runtime) QuiesceSQLGeneration() error {
 		return ErrSchemaGenerationSwap
 	}
 	if runtime.apply != nil {
-		if runtime.pipelined != nil && !runtime.pipelined.quiescent() {
+		if runtime.pipelined != nil && !runtime.pipelined.schemaSwapQuiescent() {
 			return ErrSchemaGenerationSwap
 		}
 		if err := runtime.node.ReplaceStateMachine(runtime.apply); err != nil {
@@ -1094,6 +1094,9 @@ func (runtime *Runtime) InstallSQLGeneration(
 	if err = runtime.node.ReplaceStateMachine(apply); err != nil {
 		return errors.Join(ErrSchemaGenerationSwap, err)
 	}
+	// A task the fenced source deferred resumes at its exact entry under the
+	// target, which ReplaceStateMachine proved publishes the same cut.
+	runtime.pipelined.releaseApplyHold()
 	runtime.database = database
 	runtime.apply = apply
 	runtime.identity.RelationManifestDigest = manifest

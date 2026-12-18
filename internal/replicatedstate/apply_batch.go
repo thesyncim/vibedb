@@ -287,6 +287,9 @@ func (m *Machine) applyNormalBatch(
 	defer m.releaseMutationPlan()
 	m.batchTelemetry = normalBatchTelemetry{}
 	clear(dataChainWitnesses[:min(len(entries), len(dataChainWitnesses))])
+	if m.deferrableAfterSchemaTransition(entries[0].Meta, entries[0].Data) {
+		return 0, raftmodel.Publication{}, errSchemaTransitionDeferred
+	}
 	if err := m.checkUsable(); err != nil {
 		return 0, raftmodel.Publication{}, err
 	}

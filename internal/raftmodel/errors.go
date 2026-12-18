@@ -37,6 +37,12 @@ var (
 	ErrLeaderTransferPending = errors.New("raftmodel: leader transfer pending")
 	// ErrInvalidTransferee identifies a non-voter or local transfer target.
 	ErrInvalidTransferee = errors.New("raftmodel: invalid leader transferee")
+	// ErrApplyDeferred is returned by a StateMachine that cannot yet apply the
+	// next committed normal entry and has left its state and publication
+	// untouched. The Node keeps the entry unapplied at its exact position;
+	// only a different state machine installed by ReplaceStateMachine at the
+	// same publication may apply it. Any accompanying mutation is fatal.
+	ErrApplyDeferred = errors.New("raftmodel: committed entry apply deferred")
 )
 
 // Phase is the externally visible point in the synchronous Ready lifecycle.

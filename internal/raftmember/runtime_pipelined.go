@@ -319,7 +319,14 @@ type pipelinedRuntime struct {
 	// so a message may carry more than raftmodel.MaxMessageEntries; it is
 	// applied as consecutive tasks of at most that many entries, and its
 	// responses are delivered only after the last one.
-	applyBegun         int
+	applyBegun     int
+	applyTaskStart int
+	// applyHeld latches a task its state machine deferred (a schema-fenced
+	// source facing a command-free entry after the transition). The task is
+	// suspended at that entry with the Node idle, so Raft keeps persisting,
+	// voting, and acknowledging while apply waits. Only InstallSQLGeneration
+	// clears it; the fenced source can never apply the entry itself.
+	applyHeld          bool
 	applyResponseIndex int
 	applyFinished      bool
 	applyReadyID       uint64
@@ -788,7 +795,7 @@ func (p *pipelinedRuntime) driveResponses(
 	// The existing apply machinery temporarily owns Node.phase. Local append
 	// responses mutate RawNode and therefore wait until the apply task has
 	// reached FinishPipelinedApply and restored PhaseIdle.
-	if p.applyCurrent.message != nil && !p.applyFinished {
+	if p.applyCurrent.message != nil && !p.applyFinished && !p.applyHeld {
 		return DriveResult{}, false, nil
 	}
 	for {
@@ -870,6 +877,9 @@ func (runtime *Runtime) drivePipelinedReady(
 	if p.applyCurrent.message == nil && p.directQueue.len() != 0 {
 		goto driveDirect
 	}
+	if p.applyHeld {
+		goto driveDirect
+	}
 	if p.applyCurrent.message != nil || p.applyQueue.len() != 0 {
 		if p.applyCurrent.message == nil {
 			next, _ := p.applyQueue.front()
@@ -912,6 +922,9 @@ func (runtime *Runtime) drivePipelinedReady(
 		applied, applyErr := runtime.node.ApplyNextBatch(normalWorkspace)
 		applyRegion.End()
 		if applyErr != nil {
+			if errors.Is(applyErr, raftmodel.ErrApplyDeferred) {
+				return p.holdApplyTask()
+			}
 			return DriveResult{}, runtime.fail(applyErr)
 		}
 		if applied.Normal.Len() != 0 {
@@ -1054,8 +1067,37 @@ func (p *pipelinedRuntime) beginApplyTask() error {
 	if err := runtime.node.BeginPipelinedApply(p.applyReadyID, entries[p.applyBegun:end:end]); err != nil {
 		return runtime.fail(err)
 	}
+	p.applyTaskStart = p.applyBegun
 	p.applyBegun = end
 	return nil
+}
+
+// holdApplyTask suspends the current task at the entry its state machine
+// deferred. The unapplied remainder, starting at exactly that entry, is
+// rebegun only after InstallSQLGeneration replaces the state machine at the
+// unchanged publication. The apply message's responses stay undelivered, so
+// RawNode never learns of an apply that did not happen.
+func (p *pipelinedRuntime) holdApplyTask() (DriveResult, error) {
+	runtime := p.runtime
+	readyID := p.applyReadyID
+	consumed, err := runtime.node.SuspendPipelinedApply()
+	if err != nil {
+		return DriveResult{}, runtime.fail(err)
+	}
+	if consumed < 0 || p.applyTaskStart+consumed >= p.applyBegun {
+		return DriveResult{}, runtime.fail(errors.New("raftmember: deferred apply position out of task"))
+	}
+	p.applyBegun = p.applyTaskStart + consumed
+	p.applyHeld = true
+	return DriveResult{Kind: DriveEntriesFinished, ReadyID: readyID}, nil
+}
+
+// releaseApplyHold resumes a held apply task under a newly installed state
+// machine.
+func (p *pipelinedRuntime) releaseApplyHold() {
+	if p != nil {
+		p.applyHeld = false
+	}
 }
 
 // finishApplyTask releases the Node's completed task. The message counts as
@@ -1073,7 +1115,7 @@ func (p *pipelinedRuntime) finishApplyTask() (DriveResult, error) {
 // not begun. Protocol input stays closed exactly as during one task, so no
 // caller can observe a message half applied.
 func (p *pipelinedRuntime) applyBetweenTasks() bool {
-	return p != nil && p.applyCurrent.message != nil && !p.applyFinished
+	return p != nil && p.applyCurrent.message != nil && !p.applyFinished && !p.applyHeld
 }
 
 func (p *pipelinedRuntime) quiescent() bool {
@@ -1082,6 +1124,18 @@ func (p *pipelinedRuntime) quiescent() bool {
 		!p.nodeSubmission && p.nodeWorkCount == 0 &&
 		p.applyQueue.len() == 0 && p.directQueue.len() == 0 &&
 		p.applyCurrent.message == nil && !p.appendRetry)
+}
+
+// schemaSwapQuiescent is quiescent, except that a held apply task and the
+// committed tasks queued behind it may remain: they are exactly the suffix
+// the replacement state machine must apply, in order, from the unchanged
+// publication.
+func (p *pipelinedRuntime) schemaSwapQuiescent() bool {
+	return p == nil || (p.appendOutstanding == 0 && p.appendWork.len() == 0 &&
+		p.appendDone.len() == 0 && p.appendCompleted.len() == 0 &&
+		!p.nodeSubmission && p.nodeWorkCount == 0 &&
+		p.directQueue.len() == 0 && !p.appendRetry &&
+		(p.applyHeld || (p.applyQueue.len() == 0 && p.applyCurrent.message == nil)))
 }
 
 // HasInFlightNodeSubmission reports whether this Runtime currently has an

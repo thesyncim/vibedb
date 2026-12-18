@@ -315,6 +315,24 @@ func (s *commandPlanScratch) appendSessionSlot(
 	return encoded, err
 }
 
+// errSchemaTransitionDeferred is preallocated so a held source machine can be
+// polled without allocating. It satisfies both ErrSchemaTransitionPending and
+// raftmodel.ErrApplyDeferred.
+var errSchemaTransitionDeferred = fmt.Errorf("%w: %w", ErrSchemaTransitionPending, raftmodel.ErrApplyDeferred)
+
+// deferrableAfterSchemaTransition reports whether a fenced source may defer,
+// rather than refuse, the next committed entry. Only a command-free normal
+// entry (a new leader's empty entry or a clock tick) immediately after the
+// applied transition qualifies: it carries no replicated intent the source
+// could misjudge, and the activated target applies it at the same index.
+// Every other entry still fails as ErrSchemaTransitionPending.
+func (m *Machine) deferrableAfterSchemaTransition(meta raftmodel.ApplyMeta, data []byte) bool {
+	return m.schemaTransitioned && m.poisonError() == nil && len(data) == 0 &&
+		meta.Type == pb.EntryNormal && meta.Term != 0 && meta.Term != math.MaxUint64 &&
+		meta.Term >= m.state.LastTerm && m.state.LastKind == RecordSchema &&
+		m.state.Applied != math.MaxUint64 && meta.Index == m.state.Applied+1
+}
+
 // ApplyNormal implements raftmodel.StateMachine.
 func (m *Machine) ApplyNormal(meta raftmodel.ApplyMeta, data []byte) (raftmodel.Publication, error) {
 	return m.applyNormal(meta, data, nil)
@@ -349,6 +367,9 @@ func (m *Machine) applyNormal(meta raftmodel.ApplyMeta, data []byte, completion 
 func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, completion *[]byte) (raftmodel.Publication, error) {
 	schema := IsSchemaTransition(data)
 	if m.schemaTransitioned {
+		if m.deferrableAfterSchemaTransition(meta, data) {
+			return raftmodel.Publication{}, errSchemaTransitionDeferred
+		}
 		if !schema || meta.Type != pb.EntryNormal || meta.Term == 0 || meta.Term == math.MaxUint64 {
 			return raftmodel.Publication{}, ErrSchemaTransitionPending
 		}

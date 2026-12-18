@@ -468,8 +468,10 @@ func (controller *SchemaRolloutController) Execute(
 
 // activateReplicaGroups performs a rolling replica replacement inside each
 // Raft group while preserving parallelism across independent groups. Replacing
-// multiple voters in one group concurrently can remove quorum or let a leader
-// election append a neutral entry to an old-generation state machine.
+// multiple voters in one group concurrently can remove quorum. An election
+// during the rollout still commits a neutral entry before some voters are
+// activated; their fenced source holds it, without failing, until the target
+// generation is installed and applies it at the same index.
 func (controller *SchemaRolloutController) activateReplicaGroups(
 	ctx context.Context, plans []SchemaRolloutReplicaPlan,
 	authorization schemainstall.Authorization,
