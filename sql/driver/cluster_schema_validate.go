@@ -3,6 +3,7 @@ package driver
 import (
 	"strings"
 
+	"github.com/thesyncim/vibedb/distribution"
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
@@ -194,6 +195,28 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		}
 	case vibesql.KindCreateIndex:
 		index := statement.CreateIndex
+		if ClusterCoveringIndex(index) {
+			if path == ClusterSchemaProvisioning {
+				return refuse(0, "CREATE INDEX ... INCLUDE requires the online schema coordinator")
+			}
+			if len(index.Paths) < 1 || len(index.Paths) > 4 {
+				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports between 1 and 4 key columns")
+			}
+			if index.Method != "" || index.Where != nil {
+				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint supports only exact scalar indexes over all rows: no access method or WHERE")
+			}
+			if len(index.Include) >= distribution.KeyspaceWidth {
+				return refuse(0, "CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
+			}
+			for i, include := range index.Include {
+				for _, prior := range index.Include[:i] {
+					if include.Spec() == prior.Spec() {
+						return refuse(0, "CREATE INDEX ... INCLUDE cannot repeat column "+include.Spec())
+					}
+				}
+			}
+			return nil
+		}
 		if index == nil || !index.Unique {
 			return nil
 		}

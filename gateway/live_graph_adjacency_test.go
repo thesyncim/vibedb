@@ -79,57 +79,7 @@ func testAdjacencyMatchesFanOut(t *testing.T, onVertices bool) {
 		insert(15)
 	}
 	g := db.session.liveGraphs
-	queries := func() []string {
-		var out []string
-		for i := 0; i < 40; i++ {
-			s, d := rng.IntN(cities+1), rng.IntN(cities+1)
-			out = append(out,
-				fmt.Sprintf("SELECT graph_distance('rail',%d,%d),graph_reachable('rail',%d,%d)", s, d, s, d),
-				fmt.Sprintf("SELECT graph_path('rail',%d,%d),graph_edges('rail',%d,%d)", s, d, s, d),
-				fmt.Sprintf("SELECT graph_path('rail',%d,%d,'minutes'),graph_edges('rail',%d,%d,'minutes'),graph_cost('rail',%d,%d,'minutes')", s, d, s, d, s, d),
-			)
-		}
-		// A filter is not covered by the locator and keeps the fan-out.
-		return append(out, "SELECT graph_path('rail',0,5,'minutes','mode','metro'),graph_cost('rail',0,5,'minutes','mode','metro')")
-	}
-	compare := func(stage string) {
-		t.Helper()
-		original := g.data
-		counted := &graphFault{ReplicatedRoundTripper: original.client}
-		var err error
-		if g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { g.data = original }()
-		var adjacent, fanned int32
-		reachable := 0
-		for _, q := range queries() {
-			g.answer = graphAnswer{}
-			before := counted.strong.Load() + counted.floored.Load()
-			got := liveQueryRow(t, db, q)
-			adjacent += counted.strong.Load() + counted.floored.Load() - before
-			if !g.plan.adjacency.ready {
-				t.Fatal("adjacency was not planned")
-			}
-			saved := g.plan.adjacency
-			g.plan.adjacency.ready = false
-			g.answer = graphAnswer{}
-			before = counted.strong.Load() + counted.floored.Load()
-			want := liveQueryRow(t, db, q)
-			fanned += counted.strong.Load() + counted.floored.Load() - before
-			g.plan.adjacency = saved
-			if got != want {
-				t.Fatalf("%s: %s\nadjacency %s\nfan-out   %s", stage, q, got, want)
-			}
-			if !strings.HasPrefix(got, "null") {
-				reachable++
-			}
-		}
-		if reachable < 20 || adjacent >= fanned {
-			t.Fatalf("%s: reachable=%d edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
-		}
-		t.Logf("%s: %d reachable answers, edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
-	}
+	compare := func(stage string) { t.Helper(); compareAdjacency(t, db, rng, cities, stage) }
 	if base := g.plan.adjacency.base; onVertices != (base == 0) || onVertices == (base == g.plan.edgeBase) {
 		t.Fatalf("adjacency groups start at %d, edges at %d", base, g.plan.edgeBase)
 	}
@@ -174,6 +124,62 @@ func testAdjacencyMatchesFanOut(t *testing.T, onVertices bool) {
 	// edge-7 was committed above, so this takes the conflict branch.
 	liveExec(t, db, fmt.Sprintf("INSERT INTO services (id,origin,destination,minutes,mode) VALUES (%d,%d,%d,1,'bus') ON CONFLICT (id) DO UPDATE SET destination=excluded.destination, minutes=excluded.minutes", edge-7, rng.IntN(cities), rng.IntN(cities)))
 	compare("transaction")
+}
+
+// compareAdjacency runs random walks through the adjacency and again through
+// the per-edge-shard fan-out. Both lanes must return identical rows, and the
+// adjacency must read fewer edge pages.
+func compareAdjacency(t *testing.T, db *SQLSession, rng *rand.Rand, cities int, stage string) {
+	t.Helper()
+	g := db.session.liveGraphs
+	queries := func() []string {
+		var out []string
+		for i := 0; i < 40; i++ {
+			s, d := rng.IntN(cities+1), rng.IntN(cities+1)
+			out = append(out,
+				fmt.Sprintf("SELECT graph_distance('rail',%d,%d),graph_reachable('rail',%d,%d)", s, d, s, d),
+				fmt.Sprintf("SELECT graph_path('rail',%d,%d),graph_edges('rail',%d,%d)", s, d, s, d),
+				fmt.Sprintf("SELECT graph_path('rail',%d,%d,'minutes'),graph_edges('rail',%d,%d,'minutes'),graph_cost('rail',%d,%d,'minutes')", s, d, s, d, s, d),
+			)
+		}
+		// A filter is not covered by the locator and keeps the fan-out.
+		return append(out, "SELECT graph_path('rail',0,5,'minutes','mode','metro'),graph_cost('rail',0,5,'minutes','mode','metro')")
+	}
+	original := g.data
+	counted := &graphFault{ReplicatedRoundTripper: original.client}
+	var err error
+	if g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { g.data = original }()
+	var adjacent, fanned int32
+	reachable := 0
+	for _, q := range queries() {
+		g.answer = graphAnswer{}
+		before := counted.strong.Load() + counted.floored.Load()
+		got := liveQueryRow(t, db, q)
+		adjacent += counted.strong.Load() + counted.floored.Load() - before
+		if !g.plan.adjacency.ready {
+			t.Fatal("adjacency was not planned")
+		}
+		saved := g.plan.adjacency
+		g.plan.adjacency.ready = false
+		g.answer = graphAnswer{}
+		before = counted.strong.Load() + counted.floored.Load()
+		want := liveQueryRow(t, db, q)
+		fanned += counted.strong.Load() + counted.floored.Load() - before
+		g.plan.adjacency = saved
+		if got != want {
+			t.Fatalf("%s: %s\nadjacency %s\nfan-out   %s", stage, q, got, want)
+		}
+		if !strings.HasPrefix(got, "null") {
+			reachable++
+		}
+	}
+	if reachable < 20 || adjacent >= fanned {
+		t.Fatalf("%s: reachable=%d edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
+	}
+	t.Logf("%s: %d reachable answers, edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
 }
 
 // A ring with chords, walked from one end. Each settled vertex costs one

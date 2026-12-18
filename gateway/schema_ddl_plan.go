@@ -421,7 +421,8 @@ func rejectReplicatedUniqueIndexSQL(text string) error {
 }
 
 func rejectReplicatedUniqueIndex(text string, statement *sqlast.Statement) error {
-	if statement == nil || statement.CreateIndex == nil || !statement.CreateIndex.Unique {
+	if statement == nil || statement.CreateIndex == nil ||
+		!statement.CreateIndex.Unique && !sqldriver.ClusterCoveringIndex(statement.CreateIndex) {
 		return nil
 	}
 	return sqldriver.ValidateClusterSchemaStatement(text, statement, sqldriver.ClusterSchemaOnline)
@@ -482,7 +483,7 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 	bucketBits := spec.EffectiveBucketBits()
 	switch tree.Kind {
 	case sqlast.KindCreateIndex:
-		if tree.CreateIndex == nil || !tree.CreateIndex.Unique {
+		if tree.CreateIndex == nil || !tree.CreateIndex.Unique && !sqldriver.ClusterCoveringIndex(tree.CreateIndex) {
 			return sql, "", nil
 		}
 		if _, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
@@ -882,7 +883,8 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 				actual.IndexID == index.IndexID &&
 				actual.Incarnation == index.Incarnation &&
 				actual.Unique == (index.Flags&IndexUnique != 0) &&
-				int(actual.KeyArity) == len(index.Paths) {
+				int(actual.KeyArity) == len(index.Paths) &&
+				(actual.Unique || int(actual.LocatorCount) == len(index.LocatorPaths)) {
 				found = true
 				break
 			}
@@ -1935,17 +1937,17 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 			}
 			return nil, false, sqldriver.ErrIndexExists
 		}
-		if index.Unique {
+		if index.Unique || len(index.Include) != 0 {
 			if len(index.Definition.Paths) < 1 || len(index.Definition.Paths) > 4 {
 				return nil, false, sqlast.NewFeatureNotSupportedError(
 					sql, 0,
-					"CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns",
+					"a global index on the cluster endpoint supports between 1 and 4 columns",
 				)
 			}
 			for pathIdx, path := range index.Definition.Paths {
 				for prior := range pathIdx {
 					if index.Definition.Paths[prior] == path {
-						return nil, false, fmt.Errorf("%w: duplicate column %q in unique index %q", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(path, "/"), index.Definition.Name)
+						return nil, false, fmt.Errorf("%w: duplicate column %q in index %q", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(path, "/"), index.Definition.Name)
 					}
 				}
 			}
@@ -1987,6 +1989,18 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 					break
 				}
 			}
+			locator, flags := slices.Clone(placement.Columns), IndexGlobal|IndexUnique|IndexOrdered
+			if !index.Unique {
+				if err := checkCoveringIndexColumns(current, table, index.Definition.Paths, index.Include); err != nil {
+					return nil, false, err
+				}
+				var ok bool
+				if locator, ok = sqldriver.CoveringIndexLocator(primaryPaths, index.Include); !ok {
+					return nil, false, sqlast.NewFeatureNotSupportedError(sql, 0,
+						"CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
+				}
+				flags = IndexGlobal | IndexOrdered
+			}
 			indexes = append(indexes, IndexDescriptor{
 				IndexID:      id,
 				Incarnation:  1,
@@ -1994,9 +2008,9 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 				Name:         index.Definition.Name,
 				Relation:     relName,
 				Paths:        slices.Clone(index.Definition.Paths),
-				LocatorPaths: slices.Clone(placement.Columns),
+				LocatorPaths: locator,
 				PrimaryPaths: primaryPaths,
-				Flags:        IndexGlobal | IndexUnique | IndexOrdered,
+				Flags:        flags,
 				Lifecycle:    IndexBuilding,
 			})
 			break
@@ -2051,4 +2065,28 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 		}
 	}
 	return indexes, false, nil
+}
+
+// checkCoveringIndexColumns refuses key or INCLUDE paths the table does not
+// declare. A missing column would give every entry a null locator field.
+func checkCoveringIndexColumns(current *Snapshot, table string, paths ...[]string) error {
+	var declared []sqldriver.ColumnInfo
+	for _, profile := range current.replicatedTableProfiles() {
+		if profile.Table == table {
+			info, ok := declaredTableInfoFromDeclarations(current.ReplicatedTableDeclarations(), table, profile.PrimaryKeys)
+			if !ok {
+				return ErrSchemaRollout
+			}
+			declared = info.Columns
+			break
+		}
+	}
+	for _, list := range paths {
+		for _, path := range list {
+			if !slices.ContainsFunc(declared, func(c sqldriver.ColumnInfo) bool { return c.Path == path }) {
+				return fmt.Errorf("%w: column %q of relation %q", query.ErrUndefinedColumn, strings.TrimPrefix(path, "/"), table)
+			}
+		}
+	}
+	return nil
 }

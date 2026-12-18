@@ -340,12 +340,12 @@ func TestOnlineCreateUniqueIndexPopulatedTableDuplicateAbortsCleanly(t *testing.
 	}
 }
 
-func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
-	// Build real shard DDL receipts for Stage 1 (CREATE UNIQUE INDEX), promote
-	// to IndexReady, then run DROP INDEX removing the global unique index from
-	// both shard bundle and gateway catalog cleanly.
+// schemaDDLReplicas opens the three replica stores of one shard with
+// createSQL and returns the catalog that serves them. build returns every
+// replica's receipt for one formatted DDL statement.
+func schemaDDLReplicas(t *testing.T, createSQL string) (*Snapshot, func(op [32]byte, sql string) []SchemaDDLReplicaBuild) {
+	t.Helper()
 	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
-	createSQL := `CREATE TABLE messages (id TEXT PRIMARY KEY, email TEXT)`
 	descriptor.Replicas[0].StoreID = [16]byte{1}
 	descriptor.Replicas[1].StoreID = [16]byte{2}
 	descriptor.Replicas[2].StoreID = [16]byte{3}
@@ -451,6 +451,41 @@ func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	build := func(op [32]byte, sql string) []SchemaDDLReplicaBuild {
+		t.Helper()
+		builds := make([]SchemaDDLReplicaBuild, ServingReplicaCount)
+		for j := range ServingReplicaCount {
+			r := descriptor.Replicas[j]
+			applied := replicas[j].apply.Applied()
+			target, err := replicas[j].apply.BuildReplicatedSchemaDDLTarget(t.Context(), applied, sql)
+			if err != nil {
+				t.Fatalf("replica %d BuildReplicatedSchemaDDLTarget(%s): %v", j, sql, err)
+			}
+			builds[j] = SchemaDDLReplicaBuild{
+				Node: r.Node, Member: r.Member,
+				Request: schemainstall.BuildRequest{
+					Operation: op, Group: descriptor.Group,
+					AllocationGeneration:       descriptor.AllocationGeneration,
+					FromSchemaGeneration:       descriptor.Command.SchemaGeneration,
+					FromRelationManifestDigest: descriptor.Command.RelationManifestDigest,
+					SourceApplied:              applied,
+					SQLBytes:                   uint64(len(sql)),
+					SQLDigest:                  sha256.Sum256([]byte(sql)),
+				},
+				Target: target,
+			}
+		}
+		return builds
+	}
+	return current, build
+}
+
+func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
+	// Build real shard DDL receipts for Stage 1 (CREATE UNIQUE INDEX), promote
+	// to IndexReady, then run DROP INDEX removing the global unique index from
+	// both shard bundle and gateway catalog cleanly.
+	current, build := schemaDDLReplicas(t, `CREATE TABLE messages (id TEXT PRIMARY KEY, email TEXT)`)
+
 	// Stage 1: Format + Build shard targets + BuildReplicatedSchemaDDLPlan.
 	rawCreate := `CREATE UNIQUE INDEX uq_email ON messages (email)`
 	formattedCreate, uniqueName, err := FormatReplicatedSchemaDDLSQL(current, "messages", rawCreate)
@@ -458,29 +493,7 @@ func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
 		t.Fatalf("FormatReplicatedSchemaDDLSQL = %q %q err=%v", formattedCreate, uniqueName, err)
 	}
 	op1 := [32]byte{0x11}
-	builds1 := make([]SchemaDDLReplicaBuild, ServingReplicaCount)
-	for j := range ServingReplicaCount {
-		r := descriptor.Replicas[j]
-		applied := replicas[j].apply.Applied()
-		target, err := replicas[j].apply.BuildReplicatedSchemaDDLTarget(t.Context(), applied, formattedCreate)
-		if err != nil {
-			t.Fatalf("replica %d BuildReplicatedSchemaDDLTarget(create unique): %v", j, err)
-		}
-		builds1[j] = SchemaDDLReplicaBuild{
-			Node: r.Node, Member: r.Member,
-			Request: schemainstall.BuildRequest{
-				Operation: op1, Group: descriptor.Group,
-				AllocationGeneration:       descriptor.AllocationGeneration,
-				FromSchemaGeneration:       descriptor.Command.SchemaGeneration,
-				FromRelationManifestDigest: descriptor.Command.RelationManifestDigest,
-				SourceApplied:              applied,
-				SQLBytes:                   uint64(len(formattedCreate)),
-				SQLDigest:                  sha256.Sum256([]byte(formattedCreate)),
-			},
-			Target: target,
-		}
-	}
-	stage1Snap, plans1, err := BuildReplicatedSchemaDDLPlan(current, op1, "messages", formattedCreate, builds1)
+	stage1Snap, plans1, err := BuildReplicatedSchemaDDLPlan(current, op1, "messages", formattedCreate, build(op1, formattedCreate))
 	if err != nil || len(plans1) != ServingReplicaCount {
 		t.Fatalf("Stage 1 BuildReplicatedSchemaDDLPlan: plans=%d err=%v", len(plans1), err)
 	}

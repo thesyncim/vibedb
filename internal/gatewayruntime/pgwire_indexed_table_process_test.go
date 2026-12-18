@@ -186,6 +186,18 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 	if err != nil || string(bundleAfter) != string(bundleBefore) {
 		t.Fatalf("restart rewrote the indexed table bundle: %v", err)
 	}
+	// Online CREATE INDEX ... INCLUDE builds a covering global index over the
+	// existing rows through the rollout, backfill and promotion.
+	exec(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('w-1','w1@example.com','violet','w'),('w-2','w2@example.com','violet','w')`, "INSERT 0 2")
+	exec(connection, `CREATE INDEX by_kind_cover ON dev_indexed (kind) INCLUDE (team)`, "CREATE INDEX")
+	written := []string{`"w-1"`, `"w-2"`}
+	refuse(connection, `CREATE INDEX by_kind_partial_cover ON dev_indexed (kind) INCLUDE (team) WHERE team = 'red'`, "0A000")
+	rows(connection, `SELECT id FROM dev_indexed WHERE kind='w' ORDER BY id`, written...)
+	rows(connection, `SELECT id FROM dev_indexed WHERE kind='a' ORDER BY id`, `"u-1"`, `"u-3"`)
+	exec(connection, `UPDATE dev_indexed SET kind='a' WHERE id='u-6'`, "UPDATE 1")
+	rows(connection, `SELECT id FROM dev_indexed WHERE kind='a' ORDER BY id`, `"u-1"`, `"u-3"`, `"u-6"`)
+	exec(connection, `DROP INDEX by_kind_cover`, "DROP INDEX")
+	rows(connection, `SELECT id FROM dev_indexed WHERE kind='a' ORDER BY id`, `"u-1"`, `"u-3"`, `"u-6"`)
 }
 
 // devIndexedBundlePlansSplit opens the launcher's own retained bundle bytes,

@@ -1807,6 +1807,10 @@ type IndexDefinition struct {
 	IfNotExists bool
 	// Table is the table to index.
 	Table string
+	// Include holds the INCLUDE (...) paths as RFC 6901 pointers, in
+	// declared order. A cluster endpoint stores them in a global entry's
+	// locator; local stores ignore them.
+	Include []string
 }
 
 // LowerIndex compiles a CREATE INDEX into the store's index definition.
@@ -1858,6 +1862,9 @@ func (d *DMLStatement) LowerIndex() (IndexDefinition, error) {
 		name = prefix + hex.EncodeToString(hash.Sum(nil))
 	}
 	out.Definition = store.IndexDefinition{Name: name, Paths: paths, Unique: stmt.Unique}
+	for _, path := range stmt.Include {
+		out.Include = append(out.Include, string(path.AppendPointer(nil)))
+	}
 	if stmt.Method == "tin" {
 		if stmt.Unique {
 			return IndexDefinition{}, fmt.Errorf("query: USING tin does not support UNIQUE")

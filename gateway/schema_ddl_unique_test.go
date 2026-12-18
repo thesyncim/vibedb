@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -125,5 +126,63 @@ func TestReplicatedChildSchemaRejectsLocalUniqueIndexButKeepsGlobalUniqueDescrip
 	if len(tables) != 1 || len(tables[0].Indexes) != 1 ||
 		tables[0].Indexes[0].Name != "by_email" || !tables[0].Indexes[0].Unique {
 		t.Fatalf("global unique introspection = %+v", tables)
+	}
+}
+
+// CREATE INDEX ... INCLUDE plans a non-unique global index from the same shard
+// receipts as CREATE UNIQUE INDEX. Its locator is the primary key followed by
+// the INCLUDE columns, and its relation is colocated with the table.
+func TestCoveringIndexDDLPlanAndDrop(t *testing.T) {
+	current, build := schemaDDLReplicas(t, `CREATE TABLE messages (id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, weight INTEGER)`)
+	for _, refused := range []struct{ sql, want string }{
+		{`CREATE INDEX by_sender ON messages (sender) INCLUDE (nope)`, "undefined column"},
+		{`CREATE INDEX by_sender ON messages (sender) INCLUDE (recipient) WHERE weight > 1`, "WHERE"},
+	} {
+		if _, _, err := FormatReplicatedSchemaDDLSQL(current, "messages", refused.sql); err == nil || !strings.Contains(err.Error(), refused.want) {
+			t.Fatalf("%s: %v, want %q", refused.sql, err, refused.want)
+		}
+	}
+	create := `CREATE INDEX by_sender ON messages (sender) INCLUDE (recipient, weight)`
+	formatted, name, err := FormatReplicatedSchemaDDLSQL(current, "messages", create)
+	if err != nil || name != "by_sender" || !strings.HasPrefix(formatted, "/* vibedb:global_index ") {
+		t.Fatalf("format = %q %q err=%v", formatted, name, err)
+	}
+	op := [32]byte{0x21}
+	building, plans, err := BuildReplicatedSchemaDDLPlan(current, op, "messages", formatted, build(op, formatted))
+	if err != nil || len(plans) != ServingReplicaCount {
+		t.Fatalf("plan: plans=%d err=%v", len(plans), err)
+	}
+	meta, ok := building.Indexes("messages").Lookup("by_sender")
+	if !ok || meta.Lifecycle != IndexBuilding || meta.Flags != IndexGlobal|IndexOrdered || meta.Relation != "messages__by_sender" ||
+		meta.PathCount != 1 || meta.Paths[0] != "/sender" || meta.LocatorCount != 3 ||
+		meta.LocatorPaths[0] != "/id" || meta.LocatorPaths[1] != "/recipient" || meta.LocatorPaths[2] != "/weight" {
+		t.Fatalf("index metadata = %+v ok=%t", meta, ok)
+	}
+	placement, ok := building.Placement("messages__by_sender")
+	if !ok || !placement.Colocated || len(placement.Columns) != 1 || placement.Columns[0] != "/sender" || placement.Distribution != "data" {
+		t.Fatalf("placement = %+v ok=%t", placement, ok)
+	}
+	if noOp, err := ValidateReplicatedSchemaDDL(building, "messages", `CREATE INDEX IF NOT EXISTS by_sender ON messages (sender) INCLUDE (recipient)`); err != nil || !noOp {
+		t.Fatalf("IF NOT EXISTS: noOp=%t err=%v", noOp, err)
+	}
+	ready, err := BuildGlobalIndexLifecycleTransition(building, "messages", "by_sender", IndexReady)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ready.CompileGlobalIndex("messages", "by_sender"); err != nil {
+		t.Fatalf("compile ready index: %v", err)
+	}
+	// DROP INDEX names the relation for the shards and removes its placement.
+	drop, name, err := FormatReplicatedSchemaDDLSQL(ready, "messages", `DROP INDEX by_sender`)
+	if err != nil || name != "" || !strings.Contains(drop, "relation=messages__by_sender") {
+		t.Fatalf("format drop = %q %q err=%v", drop, name, err)
+	}
+	indexes, noOp, err := schemaDDLPlanIndexes(ready, "messages", drop)
+	if err != nil || noOp || len(indexes) != 0 {
+		t.Fatalf("plan drop = %+v noOp=%t err=%v", indexes, noOp, err)
+	}
+	// A recreated index gets a new identity, so a stale walk fence fails.
+	if next, ok := ready.NextIndexID(); !ok || next <= meta.IndexID {
+		t.Fatalf("next index ID %d after %d", next, meta.IndexID)
 	}
 }
