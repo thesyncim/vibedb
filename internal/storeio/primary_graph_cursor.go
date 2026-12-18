@@ -59,6 +59,10 @@ type PrimaryGraphCursor struct {
 	// root's document count at one addition per leaf.
 	drainedRows uint64
 
+	// keysOnly skips value reconstruction, including overflow chains, and
+	// passes a nil value to the visitor.
+	keysOnly bool
+
 	done bool
 }
 
@@ -511,6 +515,26 @@ func (c *PrimaryGraphCursor) VisitInline(
 	return c.VisitInlineDecoded(nil, fn)
 }
 
+// VisitInlineKeys visits keys in the same order and bounds as VisitInline
+// but never decodes or resolves values. Every row, inline or overflow, reaches
+// fn with a nil value, so the drain completes in one call. Use it when the key
+// alone carries the answer, such as a non-unique index entry.
+func (c *PrimaryGraphCursor) VisitInlineKeys(
+	decoder *CompactPrimaryScanDecoder,
+	fn func(key, value []byte) error,
+) error {
+	if c == nil {
+		return nil
+	}
+	c.keysOnly = true
+	defer func() { c.keysOnly = false }()
+	key, _, err := c.VisitInlineDecoded(decoder, fn)
+	if err == nil && key != nil {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	return err
+}
+
 // VisitInlineDecoded is VisitInline with a bounded sequential scalar decoder.
 // It preserves the same overflow stop/re-entry contract.
 func (c *PrimaryGraphCursor) VisitInlineDecoded(
@@ -671,6 +695,24 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 		return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
 	}
 	for c.row < limit {
+		if c.keysOnly {
+			var ok bool
+			if decoder == nil {
+				c.spliceScratch, ok = c.leaf.AppendKey(c.spliceScratch[:0], c.row)
+			} else {
+				c.spliceScratch, ok = decoder.appendKey(
+					c.spliceScratch[:0], &c.leaf, c.leafBucket, c.row,
+				)
+			}
+			if !ok {
+				return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
+			}
+			c.row++
+			if err := fn(c.spliceScratch, nil); err != nil {
+				return nil, PageRef{}, err
+			}
+			continue
+		}
 		if ref, overflow := c.leaf.OverflowRef(c.row); overflow {
 			var ok bool
 			if decoder == nil {

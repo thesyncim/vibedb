@@ -675,6 +675,55 @@ func (s *Snapshot) exclusiveRangeLower(lower []byte, exclusive bool) []byte {
 	return s.rangeLowerScratch
 }
 
+// RangeBoundsKeysBuffer is [Snapshot.RangeBoundsRawBuffer] for callers that
+// need only keys: fn receives each key with a nil value, and no value is
+// decoded or read from an overflow chain. lower is inclusive and upper is
+// exclusive; both must be non-empty.
+func (s *Snapshot) RangeBoundsKeysBuffer(
+	lower, upper []byte,
+	fn func(key, value []byte) error,
+) error {
+	if s == nil || s.collection == nil || s.state == nil {
+		return ErrClosed
+	}
+	if fn == nil || len(lower) == 0 || len(upper) == 0 || bytes.Compare(lower, upper) >= 0 {
+		return nil
+	}
+	if s.collection.isColumnar() {
+		_, err := s.collection.rangeColumnarPrimaryGraphBuffer(
+			s.state, s.state.root.Generation, lower, upper, nil, nil,
+			func(key, _ []byte) error { return fn(key, nil) },
+		)
+		return err
+	}
+	state := s.state
+	var cursor storeio.PrimaryGraphCursor
+	err := storeio.InitPrimaryGraphCursor(
+		&cursor, s.collection.cache, state.root.PrimaryRoot,
+		storeio.GlobalTabletCatalogBounds{
+			StoreID:                state.root.StoreID,
+			SelectedRootGeneration: state.root.Generation,
+			FileEnd:                state.fileEnd,
+			NextLogicalID:          state.root.NextLogicalID,
+		},
+		storeio.CommonPrimaryLeafBounds{
+			FileEnd:           state.fileEnd,
+			NextLogicalID:     state.root.NextLogicalID,
+			AllocationQuantum: state.root.PageSize,
+		},
+		lower, upper,
+	)
+	if err != nil {
+		return err
+	}
+	cursor.AdoptSpliceScratch(s.scanSpliceScratch)
+	var decoder storeio.CompactPrimaryScanDecoder
+	err = cursor.VisitInlineKeys(&decoder, fn)
+	s.scanSpliceScratch = cursor.ReleaseSpliceScratch()
+	cursor.Close()
+	return err
+}
+
 // RangePrefixRaw visits only live rows whose bytewise key starts with prefix,
 // in the same lexical order as RangeRaw. The primary graph seeks directly to
 // the prefix floor and stops at its lexical successor; it never filters a full

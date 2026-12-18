@@ -111,6 +111,20 @@ func TestBoundedSequentialScanBinaryPrefixesOverflowAndReuse(t *testing.T) {
 			if err != nil || at != bounds[1] {
 				t.Fatalf("stopped at %d want %d: %v", at, bounds[1], err)
 			}
+			// The key-only scan yields the same keys, including overflow rows,
+			// without reading a value.
+			at = bounds[0]
+			err = snapshot.RangeBoundsKeysBuffer(lower, upper, func(key, value []byte) error {
+				if at >= bounds[1] || string(key) != keys[at] || value != nil {
+					return fmt.Errorf("key %d mismatch", at)
+				}
+				at++
+				clear(key)
+				return nil
+			})
+			if err != nil || at != bounds[1] {
+				t.Fatalf("keys stopped at %d want %d: %v", at, bounds[1], err)
+			}
 		})
 	}
 	callbackErr := errors.New("stop bounded scan")
