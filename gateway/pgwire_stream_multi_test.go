@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"errors"
+	"maps"
 	"strconv"
 	"testing"
 
@@ -119,6 +120,90 @@ func BenchmarkDistributedStreamMulti(b *testing.B) {
 				}
 				if count != n*n*n {
 					b.Fatalf("got %d", count)
+				}
+			}
+		})
+	}
+}
+
+const mixedJoinSQL = "SELECT a.n,b.n,c.n FROM messages a FULL JOIN messages b ON a.n=b.n AND a.n>=5 LEFT JOIN messages c ON b.n=c.n AND b.n<10"
+
+func TestDistributedStreamMixed(t *testing.T) {
+	s, _ := prepareStreamSelect(t, 17)
+	for _, sql := range []string{
+		mixedJoinSQL,
+		mixedJoinSQL + " WHERE c.n IS NULL",
+		"SELECT a.n,b.n,c.n FROM messages a LEFT JOIN messages b ON a.n=b.n AND a.n<10 RIGHT JOIN messages c ON b.n=c.n",
+		"SELECT a.n,b.n,c.n FROM messages a CROSS JOIN messages b FULL JOIN messages c ON a.n=c.n AND b.n>=10",
+		"SELECT a.n,b.n,c.n FROM messages a JOIN messages b ON a.n=b.n AND a.n<0 FULL JOIN messages c ON b.n=c.n",
+		"SELECT a.n,b.n,c.n FROM messages a FULL JOIN messages b ON a.n=b.n AND a.n>5 FULL JOIN messages c ON b.n=c.n AND c.n>8 RIGHT JOIN messages d ON c.n=d.n",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			st, err := s.Prepare(t.Context(), sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			fetch := func(stream bool) map[[3]string]int {
+				var rows pgwire.BackendRows
+				rows.AllowStreaming(stream)
+				if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
+					t.Fatal(err)
+				}
+				if stream && !s.stmtCtxActive {
+					t.Fatal("materialized mixed join")
+				}
+				result := map[[3]string]int{}
+				for rows.Next() {
+					var key [3]string
+					for i := range key {
+						key[i] = string(rows.Cell(i).JSON())
+					}
+					result[key]++
+				}
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			want := fetch(false)
+			for range 2 {
+				if got := fetch(true); !maps.Equal(got, want) {
+					t.Fatalf("paged %v, materialized %v", got, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDistributedStreamMixed(b *testing.B) {
+	s, _ := prepareStreamSelect(b, 13)
+	st, err := s.Prepare(b.Context(), mixedJoinSQL)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	for _, tc := range []struct {
+		name   string
+		stream bool
+	}{{"materialized", false}, {"paged", true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var rows pgwire.BackendRows
+			rows.AllowStreaming(tc.stream)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := st.QueryInto(b.Context(), nil, &rows); err != nil {
+					b.Fatal(err)
+				}
+				count := 0
+				for rows.Next() {
+					count++
+				}
+				if err := rows.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if count != 18 {
+					b.Fatal(count)
 				}
 			}
 		})

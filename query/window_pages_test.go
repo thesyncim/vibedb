@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
@@ -9,6 +10,9 @@ import (
 
 func TestWindowPages(t *testing.T) {
 	for _, sql := range []string{
+		"SELECT id, LEAD(id) OVER (ORDER BY id),LEAD(id,5,-1) OVER (ORDER BY id) FROM t ORDER BY id LIMIT 8 OFFSET 3",
+		"SELECT id, LEAD(id,0) OVER (ORDER BY id) FROM t ORDER BY id",
+		"SELECT id, LEAD(id,2,99) OVER (PARTITION BY k ORDER BY id),SUM(id) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING),COUNT(*) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING),LAST_VALUE(id) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) FROM t ORDER BY k,id",
 		"SELECT id,ROW_NUMBER() OVER () FROM t",
 		"SELECT k,RANK() OVER (ORDER BY k DESC) FROM t ORDER BY k DESC",
 		"SELECT k,RANK() OVER (ORDER BY k NULLS FIRST) FROM t ORDER BY k NULLS FIRST",
@@ -25,6 +29,10 @@ func TestWindowPages(t *testing.T) {
 			var all, page store.Segment
 			var out, ref Exec
 			defer out.Release()
+			if strings.Contains(sql, "LEAD") {
+				out.Options.IntermediateBytes = 128
+				out.Options.SpillDirectory = t.TempDir()
+			}
 			defer ref.Release()
 			p, err := s.OpenWindowPages(&out, nil)
 			if err != nil {
@@ -73,6 +81,9 @@ func TestWindowPages(t *testing.T) {
 				}
 			}
 			if p.Ordered() {
+				if p.lookahead > 0 && len(p.sorted.runs) == 0 {
+					t.Fatal("did not exercise spill merge")
+				}
 				drain()
 			}
 			cur, err := s.RunInto(&ref, FromSegment(&all), nil)

@@ -72,7 +72,6 @@ const readPageRows = 32
 // ReadBatch enforces visibility, intent resolution and read tracking against
 // the original transaction. No worker runs while the consumer is blocked.
 type distributedRowStream struct {
-	matches   *outerMatches
 	scratch   *distributedtxn.ScanScratch
 	ctx       context.Context
 	dtx       *DistributedTxSession
@@ -113,16 +112,37 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	if snap == nil {
 		return nil, ErrNoCatalog
 	}
-	// One idle workspace per session, valid only for this compiled plan.
-	// Re-resolve the current placement on every execution.
+	// Alternating OPEN statements in one CALL would otherwise evict each
+	// other's scan scratch. Reuse only with the identical compiled plan.
 	s := p.session.idleStream
-	if s == nil || s.stmt != p {
-		if s != nil {
-			s.exec.Release()
-		}
-		s = &distributedRowStream{stmt: p}
-	}
 	p.session.idleStream = nil
+	if s == nil || s.stmt != p {
+		spares := &p.session.otherStreams
+		var hit *distributedRowStream
+		for i, idle := range spares {
+			if idle != nil && idle.stmt == p {
+				hit = idle
+				copy(spares[i:], spares[i+1:])
+				spares[len(spares)-1] = nil
+				break
+			}
+		}
+		if s != nil {
+			if s.exec.Result.ReuseCapacityBytes() <= 64<<10 {
+				if evicted := spares[len(spares)-1]; evicted != nil {
+					evicted.exec.Release()
+				}
+				copy(spares[1:], spares[:])
+				spares[0] = s
+			} else {
+				s.exec.Release()
+			}
+		}
+		s = hit
+		if s == nil {
+			s = &distributedRowStream{stmt: p}
+		}
+	}
 	s.ctx, s.dtx, s.ephemeral, s.args, s.snap = ctx, dtx, ephemeral, args, snap
 	if err := s.resetScan(p.tree.From[0].Name); err != nil {
 		if s.streamBuffers != nil {
@@ -217,6 +237,12 @@ func (s *distributedRowStream) readPage() (bool, error) {
 	return s.readPageSize(s.window.PageSize(readPageRows))
 }
 func (s *distributedRowStream) readPageSize(size int) (bool, error) {
+	// A short final page on one shard would multiply the number of page
+	// combinations at every later join stage. Pack small join batches
+	// across shard boundaries, keeping the same candidate-key budget.
+	pack := s.batch != nil && size < readPageRows
+	started := false
+	pageBytes := 0
 	for len(s.shards) > 0 && size > 0 {
 		if err := s.ctx.Err(); err != nil {
 			return false, err
@@ -237,20 +263,16 @@ func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 		if err != nil {
 			return false, wrapDistributedTxError(err)
 		}
-		if s.batch != nil {
-			s.batch.Reset()
-		} else {
-			s.segment.Reset()
+		if !started {
+			if s.batch != nil {
+				s.batch.Reset()
+			} else {
+				s.segment.Reset()
+			}
+			started = true
 		}
-		if s.matches != nil {
-			s.matches.begin(group)
-		}
-		pageBytes := 0
 		for i, doc := range vals {
 			if !found[i] || len(keys[i]) <= len(s.prefix) || !bytes.HasPrefix(keys[i], s.prefix) {
-				continue
-			}
-			if s.matches != nil && s.matches.skip(keys[i]) {
 				continue
 			}
 			pageBytes += len(doc)
@@ -266,9 +288,12 @@ func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 				return false, err
 			}
 		}
-		return true, nil
+		if !pack || !done {
+			return true, nil
+		}
+		size -= len(keys)
 	}
-	return false, s.ctx.Err()
+	return started, s.ctx.Err()
 }
 
 func (s *distributedRowStream) project() (query.Cursor, bool, error) {

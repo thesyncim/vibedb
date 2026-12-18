@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -38,15 +37,13 @@ func streamJoinEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bool
 	return false
 }
 
-// A block nested loop trades repeated inner scans at the same MVCC cut for
-// bounded input storage. Both batches outlive the borrowed result cursor.
+// Both batches outlive the borrowed result cursor.
 type streamJoinState struct {
 	outerStarted bool
 	innerScan    distributedRowStream
 	outer        query.OuterPage
-	leftShards   []distributedShardTarget
+	replay       joinReplay
 	inner        *distributedRowStream
-	shards       []distributedShardTarget
 	left, right  *store.ScanBatch
 	names        [2]query.NamedSnapshot
 	plan         *query.Statement
@@ -77,10 +74,7 @@ func (j *streamJoinState) close(s *distributedRowStream) {
 		j.right.Reset()
 		joinBatchPool.Put(j.right)
 	}
-	if m := j.inner.matches; m != nil {
-		*m = outerMatches{}
-		outerMatchesPool.Put(m)
-	}
+	j.replay.close()
 	if j.inner.scratch != nil {
 		j.inner.scratch.Reset()
 		scanScratchPool.Put(j.inner.scratch)
@@ -151,12 +145,11 @@ func (s *distributedRowStream) openJoin() error {
 	if self {
 		j.inner.targets = nil
 		j.inner.prefix = s.prefix
-		j.shards = s.shards
+		j.inner.shards = s.shards
 	} else {
 		if err := j.inner.resetScan(from[1].Name); err != nil {
 			return err
 		}
-		j.shards = j.inner.shards
 	}
 	return nil
 }
@@ -187,14 +180,13 @@ func (s *distributedRowStream) nextJoin() (query.Cursor, bool, error) {
 				j.left.Reset()
 				j.right.Reset()
 			} else {
-				j.inner.shards = j.shards
-				j.inner.cursor.Reset()
+				j.replay.rewind()
 				j.probing = true
 			}
 			j.names[0].Snapshot = j.left.Snapshot()
 		}
 		if j.probing {
-			ok, err := j.inner.readPage()
+			ok, err := j.replay.read(j.inner, readPageRows)
 			if err != nil {
 				return query.Cursor{}, false, err
 			}
@@ -231,31 +223,31 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 	j := s.join
 	if !j.outerStarted {
 		j.outerStarted = true
-		j.leftShards = s.shards
-		j.inner.shards = j.shards
 		j.outer.Right = kind == sqlast.JoinRight
-		if kind == sqlast.JoinFull {
-			j.inner.matches = outerMatchesPool.Get().(*outerMatches)
-		}
 	}
 	for !j.done {
 		j.reusable = false
-		fixed, probe, rewind := s, j.inner, j.shards
+		fixed, probe := s, j.inner
 		if j.outer.Right {
-			fixed, probe, rewind = j.inner, s, j.leftShards
+			fixed, probe = j.inner, s
 		}
 		final := false
 		if !j.probing {
-			ok, err := fixed.readPage()
+			var ok bool
+			var err error
+			if j.outer.Anti {
+				ok, err = j.replay.read(fixed, readPageRows)
+			} else {
+				ok, err = fixed.readPage()
+			}
 			if err != nil {
 				return query.Cursor{}, false, err
 			}
 			if !ok {
 				if kind == sqlast.JoinFull && !j.outer.Right {
 					j.outer = query.OuterPage{Right: true, Anti: true}
-					j.inner.matches.anti = true
-					j.inner.shards = j.shards
-					j.inner.cursor.Reset()
+					j.replay.anti = true
+					j.replay.rewind()
 					continue
 				}
 				j.done = true
@@ -268,19 +260,17 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 				final = true
 			} else {
 				j.outer = query.OuterPage{Right: j.outer.Right, Anti: j.outer.Anti}
-				probe.shards = rewind
-				probe.cursor.Reset()
-				if m := j.inner.matches; m != nil && m.anti && !m.full {
-					// All previously matched keys were removed by readPage.
+				if j.outer.Anti {
 					probe.batch.Reset()
 					final = true
 				} else {
+					j.replay.rewind()
 					j.probing = true
 				}
 			}
 		}
 		if j.probing {
-			ok, err := probe.readPage()
+			ok, err := j.replay.read(probe, readPageRows)
 			if err != nil {
 				return query.Cursor{}, false, err
 			}
@@ -289,7 +279,7 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 			}
 			// A terminal page can still contain matches. Process these
 			// together with unmatched rows instead of running an empty join.
-			if !ok || len(probe.shards) == 0 {
+			if !ok || j.replay.done() {
 				j.probing = false
 				final = true
 			}
@@ -300,8 +290,10 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 		if err != nil {
 			return query.Cursor{}, false, err
 		}
-		if m := j.inner.matches; m != nil && !m.anti {
-			m.record(j.outer.ProbeMatches())
+		if kind == sqlast.JoinFull && !j.outer.Anti && !j.done {
+			if err := j.replay.record(j.outer.ProbeMatches()); err != nil {
+				return query.Cursor{}, false, err
+			}
 		}
 		s.evaluated = true
 		if err := s.budget.Admit(&s.exec.Result); err != nil {
@@ -312,64 +304,4 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 	}
 	j.reusable = true
 	return query.Cursor{}, false, nil
-}
-
-// Small FULL joins can skip re-probing the left input for every right
-// page. Remember exact identities, since page boundaries can move under
-// concurrent writes. On overflow, discard the optimization for the whole
-// second pass. No hash collision or scan order can turn a miss into a hit.
-type outerMatches struct {
-	page        [readPageRows][]byte
-	group       uint64
-	keys        [2048]byte
-	groups      [64]uint64
-	ends        [65]uint16
-	count, rows int
-	anti, full  bool
-}
-
-var outerMatchesPool = sync.Pool{New: func() any { return new(outerMatches) }}
-
-func (m *outerMatches) begin(group uint64) {
-	clear(m.page[:m.rows])
-	m.rows = 0
-	m.group = group
-}
-func (m *outerMatches) contains(key []byte) bool {
-	for i := 0; i < m.count; i++ {
-		if m.group == m.groups[i] && bytes.Equal(key, m.keys[m.ends[i]:m.ends[i+1]]) {
-			return true
-		}
-	}
-	return false
-}
-func (m *outerMatches) skip(key []byte) bool {
-	if m.full {
-		return false
-	}
-	if m.anti {
-		return m.contains(key)
-	}
-	m.page[m.rows] = key
-	m.rows++
-	return false
-}
-func (m *outerMatches) record(mask uint64) {
-	if m.full {
-		return
-	}
-	for i, key := range m.page[:m.rows] {
-		if mask&(1<<i) == 0 || m.contains(key) {
-			continue
-		}
-		start := int(m.ends[m.count])
-		if m.count == len(m.groups) || len(key) > len(m.keys)-start {
-			m.full = true
-			return
-		}
-		copy(m.keys[start:], key)
-		m.groups[m.count] = m.group
-		m.count++
-		m.ends[m.count] = uint16(start + len(key))
-	}
 }

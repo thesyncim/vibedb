@@ -9,8 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// Inner and cross joins distribute over disjoint page tuples. NULL extension,
-// grouping, ordering and other nonlocal operations require different plans.
+// Project page-local rows only. NULL extension is coordinated per join stage.
 func streamMultiEligible(t *sqlast.SelectStmt, p *query.Statement) bool {
 	if t == nil || p == nil || len(t.From) < 3 || t.With != nil || t.Set != nil || t.Extensions != nil ||
 		t.Distinct || t.LockMode != sqlast.RowLockNone || len(t.GroupBy) != 0 || t.Having != nil ||
@@ -21,7 +20,7 @@ func streamMultiEligible(t *sqlast.SelectStmt, p *query.Statement) bool {
 	for i := range t.From {
 		f := &t.From[i]
 		if f.Kind != sqlast.RelationTable || f.Query != nil || f.Lateral != nil ||
-			(i > 0 && f.Join != sqlast.JoinCross && f.Join != sqlast.JoinInner) ||
+			(i > 0 && f.Join != sqlast.JoinCross && f.Join != sqlast.JoinInner && f.Join != sqlast.JoinLeft && f.Join != sqlast.JoinRight && f.Join != sqlast.JoinFull) ||
 			(f.On != nil && !streamPredicate(f.On.Expr)) {
 			return false
 		}
@@ -39,10 +38,14 @@ type streamMultiInput struct {
 	scan   distributedRowStream
 	shards []distributedShardTarget
 	width  int
+	replay joinReplay
+	active bool
+	kind   sqlast.JoinKind
 }
 
 type streamMultiState struct {
 	inputs               []streamMultiInput
+	pages                []query.MultiOuterPage
 	names                []query.NamedSnapshot
 	plan                 *query.Statement
 	owns, done, reusable bool
@@ -52,12 +55,13 @@ var multiStatePool = sync.Pool{New: func() any { return new(streamMultiState) }}
 
 // Bound each output page to the same maximum product as a two-way join.
 // A uniform width of 32 on every input would allow 32^N rows per result.
-// Favor wider outer pages when rounding so the inner scans restart less.
+// Allocate whole bits of the product budget. Give the remainder to
+// earlier inputs so fewer prefixes require a full replay of later pages.
 func multiPageWidth(budget, remaining int) int {
 	if remaining == 1 {
 		return min(readPageRows, budget)
 	}
-	for n := readPageRows; n > 1; n-- {
+	for n := readPageRows; n > 1; n >>= 1 {
 		b := budget
 		for i := 0; i < remaining && b != 0; i++ {
 			b /= n
@@ -96,6 +100,13 @@ func (s *distributedRowStream) openMulti() error {
 	self := false
 	for i := range from {
 		r := &j.inputs[i]
+		r.kind = from[i].Join
+		if (r.kind == sqlast.JoinLeft || r.kind == sqlast.JoinRight || r.kind == sqlast.JoinFull) && len(j.pages) == 0 {
+			if cap(j.pages) < len(from) {
+				j.pages = make([]query.MultiOuterPage, len(from))
+			}
+			j.pages = j.pages[:len(from)]
+		}
 		r.scan.ctx, r.scan.dtx, r.scan.snap, r.scan.stmt = s.ctx, s.dtx, s.snap, s.stmt
 		r.scan.scratch = s.scratch
 		r.scan.batch = joinBatchPool.Get().(*store.ScanBatch)
@@ -159,44 +170,33 @@ func (s *distributedRowStream) nextMulti() (query.Cursor, bool, error) {
 		return query.Cursor{}, false, nil
 	}
 	j.reusable = false
-	i := 0
-	if s.evaluated {
-		i = len(j.inputs) - 1
+	ok, err := s.advanceMulti(len(j.inputs) - 1)
+	if err != nil {
+		return query.Cursor{}, false, err
 	}
-	for i < len(j.inputs) {
-		r := &j.inputs[i]
-		ok, err := r.scan.readPageSize(r.width)
-		if err != nil {
-			return query.Cursor{}, false, err
-		}
-		s.oversize = s.oversize || r.scan.oversize
-		if !ok {
-			if !s.evaluated {
-				// An empty relation makes the whole product empty. Still bind
-				// once so parameter failures are independent of cardinality.
-				j.done = true
-				for k := range j.inputs {
-					j.inputs[k].scan.batch.Reset()
-					j.names[k].Snapshot = j.inputs[k].scan.batch.Snapshot()
-				}
-				break
-			}
-			if i == 0 {
-				j.done, j.reusable = true, true
-				return query.Cursor{}, false, nil
-			}
-			r.scan.cursor.Reset()
-			r.scan.shards = r.shards
-			i--
-			continue
-		}
-		j.names[i].Snapshot = r.scan.batch.Snapshot()
-		if j.names[i].Snapshot.Len() != 0 {
-			i++
-		}
+	if !ok {
+		j.done, j.reusable = true, true
+		return query.Cursor{}, false, nil
 	}
 	s.evaluated = true
-	cur, err := j.plan.RunInto(&s.exec, query.FromNamedSnapshots(j.names, j.plan.Table()), s.args)
+	src := query.FromNamedSnapshots(j.names, j.plan.Table())
+	var cur query.Cursor
+	if len(j.pages) == 0 {
+		cur, err = j.plan.RunInto(&s.exec, src, s.args)
+	} else {
+		cur, err = j.plan.RunMultiOuterInto(&s.exec, src, s.args, j.pages)
+		if err == nil {
+			for i := 1; i < len(j.inputs); i++ {
+				r := &j.inputs[i]
+				p := &j.pages[i]
+				if (r.kind == sqlast.JoinRight || r.kind == sqlast.JoinFull) && !p.Anti && p.RightMatches&^r.replay.matched != 0 {
+					if err = r.replay.record(p.RightMatches); err != nil {
+						break
+					}
+				}
+			}
+		}
+	}
 	if err == nil {
 		err = s.budget.Admit(&s.exec.Result)
 	}
@@ -207,9 +207,83 @@ func (s *distributedRowStream) nextMulti() (query.Cursor, bool, error) {
 	return cur, true, nil
 }
 
+// advanceMulti keeps each prefix fixed until all its probes finish.
+// A missing input still produces an empty batch so later RIGHT/FULL stages
+// can preserve their rows. Replay ordinals stay stable across prefix changes.
+func (s *distributedRowStream) advanceMulti(i int) (bool, error) {
+	j := s.multi
+	r := &j.inputs[i]
+	var ok bool
+	var err error
+	if i == 0 {
+		ok, err = r.scan.readPageSize(r.width)
+		if !ok && s.evaluated {
+			return false, err
+		}
+	} else {
+		if !r.active {
+			if r.replay.anti {
+				return false, nil
+			}
+			prefix, err := s.advanceMulti(i - 1)
+			if err != nil {
+				return false, err
+			}
+			if !prefix {
+				if r.kind != sqlast.JoinRight && r.kind != sqlast.JoinFull {
+					return false, nil
+				}
+				// Every earlier input is exhausted. Empty them all, so the
+				// unmatched replay cannot manufacture any additional pairs.
+				for k := 0; k < i; k++ {
+					batch := j.inputs[k].scan.batch
+					batch.Reset()
+					j.names[k].Snapshot = batch.Snapshot()
+				}
+				r.replay.anti = true
+			}
+			r.replay.rewind()
+			if len(j.pages) != 0 {
+				j.pages[i] = query.MultiOuterPage{Anti: r.replay.anti}
+			}
+		}
+		for {
+			ok, err = r.replay.read(&r.scan, r.width)
+			if err != nil {
+				return false, err
+			}
+			if !r.replay.anti || !ok || r.scan.batch.Snapshot().Len() != 0 {
+				break
+			}
+			// A fully matched anti page contributes no prefix rows.
+			// Skip downstream probes, even for later RIGHT/FULL stages:
+			// those stages preserve their right side on their own pass.
+		}
+		if r.replay.anti && !ok {
+			r.active = false
+			return false, nil
+		}
+		r.active = ok && !r.replay.done()
+		if len(j.pages) != 0 {
+			j.pages[i].Final = !r.active
+			j.pages[i].RightMatches = 0
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	s.oversize = s.oversize || r.scan.oversize
+	if !ok {
+		r.scan.batch.Reset()
+	}
+	j.names[i].Snapshot = r.scan.batch.Snapshot()
+	return true, nil
+}
+
 func (j *streamMultiState) close(s *distributedRowStream) {
 	small := cap(j.inputs) <= 8
 	for i := range j.inputs {
+		j.inputs[i].replay.close()
 		r := &j.inputs[i].scan
 		if r.oversize || cap(r.targets) > 256 || cap(r.prefix) > 1024 {
 			small = false
@@ -239,7 +313,8 @@ func (j *streamMultiState) close(s *distributedRowStream) {
 			j.inputs[i] = streamMultiInput{scan: distributedRowStream{cursor: token, prefix: prefix, targets: r.targets[:0]}}
 		}
 		clear(j.names)
-		*j = streamMultiState{inputs: j.inputs[:0], names: j.names[:0]}
+		clear(j.pages)
+		*j = streamMultiState{inputs: j.inputs[:0], names: j.names[:0], pages: j.pages[:0]}
 		multiStatePool.Put(j)
 	}
 }

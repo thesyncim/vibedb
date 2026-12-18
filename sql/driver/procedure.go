@@ -503,7 +503,7 @@ func (s *stmt) execCall(ctx context.Context, args []any, out *query.Exec) (drive
 				return nil, err
 			}
 			memory = c.temps
-			memory.beginProcedure()
+			memory.beginMemoryTx(false)
 		} else {
 			tx, err := c.BeginTx(ctx, driver.TxOptions{})
 			if err != nil {

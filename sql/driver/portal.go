@@ -40,12 +40,10 @@ func (r *PortalRegistry) remove(i int) {
 	r.bytes -= r.entries[i].bytes
 	// Return up to four small cleared projection buffers to this
 	// connection. No active registry entry or result borrows them now.
-	if len(r.spare) < 4 {
-		p := &r.entries[i].procedurePortal
-		_ = p.Close()
-		if cap(p.columns) > 0 {
-			r.spare = append(r.spare, *p)
-		}
+	p := &r.entries[i].procedurePortal
+	_ = p.Close()
+	if len(r.spare) < 4 && cap(p.columns) > 0 {
+		r.spare = append(r.spare, *p)
 	}
 	r.entries = append(r.entries[:i], r.entries[i+1:]...)
 	clear(r.entries[len(r.entries) : len(r.entries)+1])
@@ -61,6 +59,20 @@ func (r *PortalRegistry) NamesSince(mark uint64) []string {
 	}
 	return names
 }
+
+// AppendBorrowedNamesSince appends names in declaration order. The caller
+// must exclude registry mutations until it has finished reading the names.
+func (r *PortalRegistry) AppendBorrowedNamesSince(dst []string, mark uint64) []string {
+	i := len(r.entries)
+	for i > 0 && r.entries[i-1].serial > mark {
+		i--
+	}
+	for ; i < len(r.entries); i++ {
+		dst = append(dst, r.entries[i].name)
+	}
+	return dst
+}
+
 func (r *PortalRegistry) find(name string) *exportedPortal {
 	for i := range r.entries {
 		if r.entries[i].name == name {
@@ -118,9 +130,7 @@ func (p *Procedure) exportPortals(executor sqlfunc.MutationExecutor, inputs []sq
 			if r.find(name) != nil {
 				return &wasmFuncError{"42P03", "cursor already exists"}
 			}
-			if r.bytes+slot.bytes+int64(len(name)) > cursorBudget {
-				return &wasmFuncError{"54000", "transaction cursor storage exceeded"}
-			}
+
 			s.bytes -= slot.bytes
 			slot.bytes += int64(len(name))
 			r.entries = append(r.entries, exportedPortal{name, serial, *slot})
@@ -262,7 +272,7 @@ func (c PortalCommand) Fetch(r *PortalRegistry, e *query.Exec) (query.Cursor, er
 	if p == nil {
 		return query.Cursor{}, missingPortal()
 	}
-	n := len(p.cells) / len(p.columns)
+	n := p.rowCount
 	at, step, count := p.position, 1, c.count
 	if c.backwards {
 		step = -1
@@ -303,7 +313,13 @@ func (c PortalCommand) Fetch(r *PortalRegistry, e *query.Exec) (query.Cursor, er
 		available = 0
 	}
 	size := min(count, available)
-	cur, err := e.PortalRows(p.columns, p.cells, at-1, step, size)
+	var cur query.Cursor
+	var err error
+	if p.spill != nil {
+		cur, err = p.spill.Fetch(e, p.columns, at-1, step, size)
+	} else {
+		cur, err = e.PortalRows(p.columns, p.cells, at-1, step, size)
+	}
 	if err == nil {
 		p.position = at
 		if size > 0 {

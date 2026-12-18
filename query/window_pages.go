@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -19,8 +20,19 @@ func windowNullPlacement(desc bool, n sqlast.WindowNullOrder) sqlast.WindowNullO
 	return sqlast.WindowNullsLast
 }
 
-// CanPageWindow admits one shared sort and functions whose answer at a row
-// cannot change when a later row arrives. A final incompatible order would
+// Keep at most one small block of future rows alongside each sorted page.
+const windowPageLookahead = 64
+
+func windowPageOffset(op sqlast.Operand) (int, bool) {
+	if op.Kind != sqlast.OperandNumber {
+		return 0, false
+	}
+	n, err := strconv.Atoi(op.Text)
+	return n, err == nil && n >= 0 && n <= windowPageLookahead
+}
+
+// CanPageWindow admits one shared sort and functions whose answer needs
+// bounded lookahead. A final incompatible order would
 // require a second sort over the window output.
 func (s *Statement) CanPageWindow() bool {
 	w := s.window()
@@ -67,10 +79,24 @@ func (s *Statement) CanPageWindow() bool {
 			return false
 		}
 		f := x.Spec.Frame
-		if f.Explicit && (f.Unit != sqlast.WindowFrameRows || f.Start.Kind != sqlast.WindowUnboundedPreceding || f.End.Kind != sqlast.WindowCurrentRow) {
+		if f.Explicit && (f.Unit != sqlast.WindowFrameRows || f.Start.Kind != sqlast.WindowUnboundedPreceding || f.End.Kind != sqlast.WindowCurrentRow && f.End.Kind != sqlast.WindowFollowing) {
 			return false
 		}
+		if f.Explicit && f.End.Kind == sqlast.WindowFollowing {
+			if _, ok := windowPageOffset(f.End.Offset); !ok || np+len(spec.OrderBy) == 0 {
+				return false
+			}
+		}
 		switch x.Kind {
+		case sqlast.WindowLead:
+			if np+len(spec.OrderBy) == 0 {
+				return false
+			}
+			if x.HasOffset {
+				if _, ok := windowPageOffset(x.Offset); !ok {
+					return false
+				}
+			}
 		case sqlast.WindowRowNumber, sqlast.WindowRank, sqlast.WindowDenseRank:
 		case sqlast.WindowLag:
 			if x.HasOffset || x.HasDefault {
@@ -101,12 +127,16 @@ type WindowPages struct {
 	arena, scratch   []byte
 	row, rank, dense int
 	state            []pageWindowColumn
+	lookahead        int
+	ends             []int
 }
 type pageWindowColumn struct {
-	input int
-	acc   aggAcc
-	held  Cell
-	data  []byte
+	input          int
+	ahead, through int
+	fallback       Cell
+	acc            aggAcc
+	held           Cell
+	data           []byte
 }
 
 // OpenWindowPages binds one execution. Close on all paths, including failed Add or Next.
@@ -135,6 +165,28 @@ func (a *WindowPages) bind(s *Statement, e *Exec, args []any) error {
 	a.window, err = s.BindPageWindow(args)
 	if err != nil {
 		return err
+	}
+	if err := s.bind(args); err != nil {
+		return err
+	}
+	for i, c := range s.tree.Columns {
+		x := c.Window
+		if x == nil {
+			continue
+		}
+		st := &a.state[i]
+		if x.Kind == sqlast.WindowLead {
+			_, j := s.window().windowLocation(x)
+			fn := s.window().stages[0].plan.functions[j]
+			st.ahead = fn.offset
+			st.fallback = nullCell()
+			if fn.hasDefault {
+				st.fallback = cellFromScalar(fn.defaultVal)
+			}
+		} else if x.Spec.Frame.End.Kind == sqlast.WindowFollowing {
+			st.ahead, _ = windowPageOffset(x.Spec.Frame.End.Offset)
+		}
+		a.lookahead = max(a.lookahead, st.ahead)
 	}
 	lim, err := normalizeAggregateBytes(e.Options)
 	if err != nil {
@@ -208,13 +260,31 @@ func (a *WindowPages) Next(e *Exec, n int) (Cursor, bool, error) {
 		return Cursor{}, false, nil
 	}
 	if a.Ordered() {
-		_, ok, err := a.sorted.Next(&a.work, n)
+		_, ok, err := a.sorted.next(&a.work, n, a.lookahead)
 		if err != nil || !ok {
 			return Cursor{}, false, err
 		}
 	}
 	in, r := &a.work.Result, &e.Result
 	rows := min(n, in.RowCount)
+	if a.lookahead > 0 {
+		a.ends = resize(a.ends, in.RowCount)
+		end := in.RowCount
+		np := len(a.owner.window().stages[0].spec.PartitionBy)
+		for j := in.RowCount - 1; j >= 0; j-- {
+			if j+1 < in.RowCount {
+				a.scratch = a.scratch[:0]
+				for _, k := range a.keys[:np] {
+					cells := in.Columns[k].Cells
+					if compareScalar(scalarFromResultCell(cells[j], &a.scratch), scalarFromResultCell(cells[j+1], &a.scratch)) != 0 {
+						end = j + 1
+						break
+					}
+				}
+			}
+			a.ends[j] = end
+		}
+	}
 	maxRows, maxBytes, err := normalizeResultBudget(e.Options)
 	if err != nil {
 		return Cursor{}, false, err
@@ -286,6 +356,7 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 				}
 				st.acc = aggAcc{num: st.acc.num, lease: st.acc.lease}
 				st.held = nullCell()
+				st.through = 0
 			}
 			switch x.Kind {
 			case sqlast.WindowRowNumber:
@@ -294,11 +365,15 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 				v = w.countCell(a.rank)
 			case sqlast.WindowDenseRank:
 				v = w.countCell(a.dense)
-			case sqlast.WindowCount:
-				if st.input < 0 || !v.IsNull() {
-					st.acc.count++
+			case sqlast.WindowLead:
+				v = st.fallback
+				if st.ahead == 0 || row+st.ahead < a.ends[row] {
+					v = in.Columns[st.input].Cells[row+st.ahead]
 				}
-				v = w.countCell(st.acc.count)
+			case sqlast.WindowLastValue:
+				if st.ahead > 0 {
+					v = in.Columns[st.input].Cells[min(row+st.ahead, a.ends[row]-1)]
+				}
 			case sqlast.WindowLag:
 				prev := e.Result.ownFileCell(st.held)
 				st.held, st.data = OwnCellInto(st.data[:0], v)
@@ -308,15 +383,35 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 					st.held, st.data = OwnCellInto(st.data[:0], v)
 				}
 				v = e.Result.ownFileCell(st.held)
-			case sqlast.WindowSum, sqlast.WindowAvg:
+			case sqlast.WindowCount, sqlast.WindowSum, sqlast.WindowAvg:
 				kind := aggSum
 				if x.Kind == sqlast.WindowAvg {
 					kind = aggAvg
 				}
-				if v.Kind() == TypeNumber {
-					if err := st.acc.accumulateNumber(kind, scalarFromResultCell(v, &a.scratch), &w.aggregateBudget); err != nil {
-						return err
+				// Advance each accumulator once per input row, including when
+				// the following frame crosses a page or clips at a partition end.
+				end := a.row
+				if st.ahead > 0 {
+					end += min(st.ahead, a.ends[row]-row-1)
+				}
+				for st.through < end {
+					if st.input >= 0 {
+						v = in.Columns[st.input].Cells[row+1+st.through-a.row]
 					}
+					st.through++
+					if x.Kind == sqlast.WindowCount {
+						if st.input < 0 || !v.IsNull() {
+							st.acc.count++
+						}
+					} else if v.Kind() == TypeNumber {
+						if err := st.acc.accumulateNumber(kind, scalarFromResultCell(v, &a.scratch), &w.aggregateBudget); err != nil {
+							return err
+						}
+					}
+				}
+				if x.Kind == sqlast.WindowCount {
+					v = w.countCell(st.acc.count)
+					break
 				}
 				var err error
 				if kind == aggSum {
@@ -350,7 +445,7 @@ func (a *WindowPages) Close() error {
 		return err
 	}
 	w := a.owner.window()
-	retained := cap(a.arena) + cap(a.scratch)
+	retained := cap(a.arena) + cap(a.scratch) + 8*cap(a.ends)
 	for i := range a.state {
 		st := &a.state[i]
 		retained += cap(st.data)

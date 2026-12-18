@@ -1275,7 +1275,7 @@ func (c *conn) beginDriverTx(ctx context.Context, options sqldriver.TxOptions, s
 		if c.temps.inTx {
 			return nil, ErrTransactionActive
 		}
-		c.temps.beginTx(options.ReadOnly)
+		c.temps.beginMemoryTx(options.ReadOnly)
 		return &memoryTx{catalog: c.temps}, nil
 	}
 	transaction, err := c.beginTxInto(ctx, options, nil, spare)

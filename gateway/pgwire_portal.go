@@ -116,7 +116,13 @@ func (p *postgresPortal) QueryInto(ctx context.Context, args []any, rows *pgwire
 
 func (p *postgresCall) openProcedureCursor(ctx context.Context, id int, step pgwire.BackendStatement, rows *pgwire.BackendRows) error {
 	if p.ProcedureCursors.Registry != nil {
-		return p.OpenCursorSchema(ctx, id, step.Columns(), rows, step.AppendSchema(nil))
+		schema := step.AppendSchema(p.dynamic.schema[:0])
+		err := p.OpenCursorSchema(ctx, id, step.Columns(), rows, schema)
+		clear(schema)
+		if cap(schema) <= 64 {
+			p.dynamic.schema = schema[:0]
+		}
+		return err
 	}
 	return p.OpenCursor(ctx, id, step.Columns(), rows)
 }

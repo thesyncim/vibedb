@@ -1,6 +1,7 @@
 package vibedb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -28,14 +29,15 @@ type descriptor struct {
 	Schema    []query.OutputColumn
 }
 type remoteServer struct {
-	db      DB
-	plans   map[uint32]*Prepared
-	next    uint32
-	args    []any
-	slots   []bindSlot
-	rows    Cursor
-	schema  []query.OutputColumn
-	lastSQL string
+	db       DB
+	plans    map[uint32]*Prepared
+	next     uint32
+	args     []any
+	slots    []bindSlot
+	rows     Cursor
+	schema   []query.OutputColumn
+	lastSQL  string
+	expected packet
 }
 
 // ServeRemote owns conn and a dedicated, already authorized session until
@@ -56,6 +58,7 @@ func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	s := remoteServer{db: db, plans: make(map[uint32]*Prepared)}
+	defer s.rows.Close()
 	var req, out packet
 	for first := true; ; first = false {
 		op, in, e := req.receive(conn)
@@ -105,6 +108,23 @@ func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 	}
 }
 func (s *remoteServer) dispatch(ctx context.Context, op byte, in, out packet) (packet, error) {
+	// Exported portals are already transaction-scoped. Keep the CALL lease
+	// only until the next request, so an exact FETCH can advance the existing
+	// result without compiling SQL. All other frames release it first.
+	if len(s.expected) != 0 {
+		match := op == queryOp && bytes.Equal(in, s.expected)
+		s.expected = s.expected[:0]
+		if match {
+			ok, err := s.rows.NextResultSet()
+			if !ok && err == nil {
+				err = ErrRemoteProtocol
+			}
+			return s.finishQuery(out, true, false, err)
+		}
+		if err := s.rows.Close(); err != nil {
+			return out, err
+		}
+	}
 	switch op {
 	case cancelJobOp:
 		if len(in) != 8 {
@@ -246,14 +266,24 @@ func (s *remoteServer) execute(ctx context.Context, op byte, in, out packet) (pa
 	if err != nil {
 		return out, err
 	}
-	out, err = s.encodeRows(out, p == nil)
+	return s.finishQuery(out, p == nil, true, nil)
+}
+
+func (s *remoteServer) finishQuery(out packet, describe, initial bool, err error) (packet, error) {
+	if err == nil {
+		out, err = s.encodeRows(out, describe, initial)
+		if err == nil && len(out) <= remoteHeader+remoteLimit && len(s.expected) > 0 {
+			return out, nil
+		}
+	}
+	s.expected = s.expected[:0]
 	if e := s.rows.Close(); e != nil {
 		err = errors.Join(err, e)
 	}
 	return out, err
 }
 
-func (s *remoteServer) encodeRows(out packet, describe bool) (packet, error) {
+func (s *remoteServer) encodeRows(out packet, describe, initial bool) (packet, error) {
 	names := s.rows.Columns()
 	if len(names) > 65535 {
 		return out, ErrRemoteLimit
@@ -298,9 +328,14 @@ func (s *remoteServer) encodeRows(out packet, describe bool) (packet, error) {
 	// never all their rows. Each subsequent FETCH has its own frame budget.
 	var buf [8]string
 	if names := s.rows.AppendResultSetNames(buf[:0]); len(names) > 0 {
-		out = out.uint(uint32(len(names)))
-		for _, name := range names {
-			out = out.text(name)
+		if len(names[0]) <= 2048 {
+			s.expected = s.expected[:0].fetchRequest(names[0])
+		}
+		if initial {
+			out = out.uint(uint32(len(names)))
+			for _, name := range names {
+				out = out.text(name)
+			}
 		}
 	}
 	return out, nil

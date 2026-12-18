@@ -20,13 +20,14 @@ import (
 // whenever SQL has more than one FROM item. The ordinary no-join statement
 // keeps this pointer nil and reaches none of this state or dispatch.
 type statementRelationJoin struct {
-	outerPage *OuterPage
-	owner     *Statement
-	operands  []relationJoinOperand
-	sources   []relationJoinSource
-	stages    []relationJoinStage
-	merged    []relationJoinMerged
-	paths     []relationJoinPreparedPath
+	outerPage  *OuterPage
+	multiPages []MultiOuterPage
+	owner      *Statement
+	operands   []relationJoinOperand
+	sources    []relationJoinSource
+	stages     []relationJoinStage
+	merged     []relationJoinMerged
+	paths      []relationJoinPreparedPath
 
 	ordinalSpec []string
 	specData    []byte
@@ -1608,8 +1609,15 @@ func (j *statementRelationJoin) walkStage(
 	if o := j.outerPage; o != nil && ((!o.Right && left.rows > 64) || (o.Right && right.rows > 64)) {
 		return 0, fmt.Errorf("query: outer join page exceeds 64 rows")
 	}
+	var page *MultiOuterPage
+	if j.multiPages != nil && (stage.ref.Join == sqlast.JoinLeft || stage.ref.Join == sqlast.JoinRight || stage.ref.Join == sqlast.JoinFull) {
+		page = &j.multiPages[stage.index]
+		if left.rows > len(page.matched)*64 || right.rows > 64 {
+			return 0, fmt.Errorf("query: multiway join page overflow")
+		}
+	}
 	emit := func(lrow, rrow int) error {
-		if j.outerPage != nil && !j.outerPage.accept(lrow, rrow) {
+		if (page != nil && !page.accept(lrow, rrow)) || (j.outerPage != nil && !j.outerPage.accept(lrow, rrow)) {
 			return nil
 		}
 		next, err := relationJoinNextPair(baseBytes, pairs, pairLimit)

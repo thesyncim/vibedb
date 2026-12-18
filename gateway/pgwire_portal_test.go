@@ -142,3 +142,55 @@ func TestDistributedNativeProcedureResultSets(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func BenchmarkDistributedNativeProcedureResults(b *testing.B) {
+	s := prepareOutputSession(b).(*postgresSession)
+	db := &SQLSession{session: s, plans: make(map[*sqlPlan]struct{})}
+	ctx := b.Context()
+	if _, err := db.Exec(ctx, `CREATE PROCEDURE read_sets(OUT first_set REFCURSOR,OUT last_set REFCURSOR) LANGUAGE plpgsql AS $$
+ BEGIN
+ OPEN first_set FOR SELECT n FROM messages WHERE n=123;
+ OPEN last_set FOR SELECT n FROM messages;
+ END; $$`); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Begin(ctx, driver.TxOptions{}); err != nil {
+		b.Fatal(err)
+	}
+	defer db.Rollback(ctx)
+	if _, err := db.Exec(ctx, "INSERT INTO messages(id,n) VALUES ('a',42)"); err != nil {
+		b.Fatal(err)
+	}
+	p, err := db.Prepare(ctx, "CALL read_sets(NULL,NULL)")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	closeAll, err := db.Prepare(ctx, "CLOSE ALL")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer closeAll.Close()
+	var c driver.Cursor
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := p.QueryInto(ctx, nil, &c); err != nil {
+			b.Fatal(err)
+		}
+		if !c.Next() || len(c.Columns()) != 2 {
+			b.Fatal("missing cursor names")
+		}
+		if ok, err := c.NextResultSet(); !ok || err != nil || c.Next() {
+			b.Fatal("expected empty set", ok, err)
+		}
+		if ok, err := c.NextResultSet(); !ok || err != nil || !c.Next() || string(c.Cell(0).JSON()) != "42" {
+			b.Fatal("expected 42", ok, err)
+		}
+		if err := c.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := closeAll.Exec(ctx, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

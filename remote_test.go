@@ -419,3 +419,48 @@ func BenchmarkRemoteProcedureResultSets(b *testing.B) {
 		}
 	}
 }
+
+// A caller may leave a result chain early, mix explicit FETCH commands
+// with NextResultSet, or roll back without consuming any portal.
+func TestRemoteProcedurePartialResults(t *testing.T) {
+	db, p, _ := remoteReport(t)
+	ctx := t.Context()
+	for i := 0; i < 3; i++ {
+		if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		var c vibedb.Cursor
+		if err := p.QueryInto(ctx, nil, &c); err != nil {
+			t.Fatal(err)
+		}
+		if !c.Next() {
+			t.Fatal("missing CALL result")
+		}
+		name, _ := c.Cell(0).Text()
+		if name != `a"b` {
+			t.Fatalf("escaped name %q", name)
+		}
+		if i == 1 {
+			if ok, err := c.NextResultSet(); !ok || err != nil {
+				t.Fatal(ok, err)
+			}
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if i != 2 {
+			if err := db.QueryInto(ctx, `FETCH FORWARD 1 FROM "a""b"`, nil, &c); err != nil {
+				t.Fatal(err)
+			}
+			if c.Next() != (i == 0) || c.Next() {
+				t.Fatalf("portal position after iteration %d", i)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

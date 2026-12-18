@@ -18,7 +18,8 @@ import (
 // cursor serves every dynamic query in this invocation, including loops.
 type postgresDynamicCall struct {
 	driver.DynamicProcedure[pgwire.BackendStatement]
-	rows *pgwire.BackendRows
+	rows   *pgwire.BackendRows
+	schema []query.OutputColumn
 }
 
 // A portal owns its statement programs and parameter scratch. The authoritative

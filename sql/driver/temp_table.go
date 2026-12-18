@@ -263,22 +263,27 @@ func (tc *tempCatalog) beginTx(readOnly bool) {
 	tc.savepoints = tc.savepoints[:0]
 }
 
-// An implicit CALL owns its connection until the VM returns. With no
+// Memory transactions own the connection until commit or rollback. With no
 // sequences, reads and DELETE misses cannot mutate the catalog. Leave the
-// rollback image absent until the first write or nested savepoint. Even an
-// empty snapshot owns a non-nil tables map, so no additional flag is needed.
-func (tc *tempCatalog) beginProcedure() {
+// rollback image absent until the first write. Even an empty
+// snapshot owns a non-nil tables map, so no additional flag is needed.
+func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
 	tc.inTx = true
-	tc.txReadOnly = false
+	tc.txReadOnly = readOnly
 	tc.savepoints = tc.savepoints[:0]
 	if len(tc.sequences) != 0 {
-		tc.procedureWrite()
+		tc.beforeWrite()
 	}
 }
 
-func (tc *tempCatalog) procedureWrite() {
+func (tc *tempCatalog) beforeWrite() {
 	if tc.inTx && tc.txBase.tables == nil {
 		tc.txBase = tc.snapshot()
+		// Marks taken before the first write share the immutable base.
+		// restore clones it, so rollback to one mark preserves all others.
+		for i := range tc.savepoints {
+			tc.savepoints[i].snap = tc.txBase
+		}
 	}
 }
 
@@ -292,7 +297,10 @@ func (tc *tempCatalog) savepoint(name string) error {
 	if len(tc.savepoints) >= maxSavepointFrames {
 		return fmt.Errorf("%w: at most %d SAVEPOINT marks per transaction", ErrTooManySavepoints, maxSavepointFrames)
 	}
-	tc.procedureWrite()
+	var snap tempCatalogSnapshot
+	if tc.txBase.tables != nil {
+		snap = tc.snapshot()
+	}
 	var mark uint64
 	if tc.portals != nil {
 		mark = tc.portals.Mark()
@@ -300,7 +308,7 @@ func (tc *tempCatalog) savepoint(name string) error {
 	tc.savepoints = append(tc.savepoints, tempSavepointFrame{
 		portalMark: mark,
 		name:       name,
-		snap:       tc.snapshot(),
+		snap:       snap,
 	})
 	return nil
 }
@@ -328,11 +336,11 @@ func (tc *tempCatalog) rollbackToSavepoint(name string) error {
 			if tc.portals != nil {
 				tc.portals.RollbackTo(tc.savepoints[i].portalMark)
 			}
-			tc.restore(tc.savepoints[i].snap)
+			if snap := tc.savepoints[i].snap; snap.tables != nil {
+				tc.restore(snap)
+			}
 			clear(tc.savepoints[i+1:])
 			tc.savepoints = tc.savepoints[:i+1]
-			// Re-seed the preserved mark so repeated ROLLBACK TO sees a fresh clone.
-			tc.savepoints[i].snap = tc.snapshot()
 			return nil
 		}
 	}
@@ -343,20 +351,13 @@ func (tc *tempCatalog) commitTx() {
 	if tc == nil {
 		return
 	}
-	// A lazy procedure transaction without a rollback image performed
+	// A memory transaction without a rollback image performed
 	// no writes. Its bounded read cache remains valid unless an ON
 	// COMMIT action changes a table below.
 	if tc.txBase.tables != nil {
 		tc.readSnapshot = store.DatabaseSnapshot{}
 	}
-	if tc.portals != nil {
-		tc.portals.Reset()
-		tc.portals = nil
-	}
-	tc.inTx = false
-	tc.txReadOnly = false
-	tc.txBase = tempCatalogSnapshot{}
-	tc.savepoints = nil
+	tc.endTx()
 	tc.applyOnCommitActions()
 }
 
@@ -367,6 +368,10 @@ func (tc *tempCatalog) rollbackTx() {
 	if tc.inTx && tc.txBase.tables != nil {
 		tc.restore(tc.txBase)
 	}
+	tc.endTx()
+}
+
+func (tc *tempCatalog) endTx() {
 	if tc.portals != nil {
 		tc.portals.Reset()
 		tc.portals = nil
@@ -374,7 +379,12 @@ func (tc *tempCatalog) rollbackTx() {
 	tc.inTx = false
 	tc.txReadOnly = false
 	tc.txBase = tempCatalogSnapshot{}
-	tc.savepoints = nil
+	clear(tc.savepoints)
+	if cap(tc.savepoints) > 4 {
+		tc.savepoints = nil
+	} else {
+		tc.savepoints = tc.savepoints[:0]
+	}
 }
 
 func (tc *tempCatalog) applyOnCommit() {
@@ -427,6 +437,7 @@ func (tc *tempCatalog) discardAll() {
 		return
 	}
 	clear(tc.tables)
+	tc.readSnapshot = store.DatabaseSnapshot{}
 	tc.recycled = nil
 	tc.spareProjection = nil
 	clear(tc.views)
@@ -2515,7 +2526,7 @@ func (c *conn) execInsertTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
-	c.temps.procedureWrite()
+	c.temps.beforeWrite()
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
 	statement := actions && s.transitionChild == nil && hasStatementTriggers(tbl.meta, sqlast.TriggerInsert)
@@ -2923,7 +2934,7 @@ func (c *conn) execUpdateTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
-	c.temps.procedureWrite()
+	c.temps.beforeWrite()
 	actions := hasTriggerActions(tbl.meta)
 	after := actions && hasAfterTriggers(tbl.meta)
 	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
@@ -3239,7 +3250,7 @@ func (c *conn) execDeleteTemp(
 	var deferredDelete bool
 	if actions {
 		// Statement effects can write even when the filter matches no rows.
-		c.temps.procedureWrite()
+		c.temps.beforeWrite()
 		if err := checkTriggerShape(s); err != nil {
 			return nil, err
 		}
@@ -3312,7 +3323,7 @@ func (c *conn) execDeleteTemp(
 	}
 
 	if len(keys) > 0 {
-		c.temps.procedureWrite()
+		c.temps.beforeWrite()
 	}
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
@@ -3953,7 +3964,11 @@ func (s *Session) beginTempOnly(options TxOptions) error {
 	if s.state != SessionIdle {
 		return ErrTransactionActive
 	}
-	s.conn.ensureTemps().beginTx(options.ReadOnly)
+	if s.conn.memory != nil {
+		s.conn.temps.beginMemoryTx(options.ReadOnly)
+	} else {
+		s.conn.ensureTemps().beginTx(options.ReadOnly)
+	}
 	s.state = SessionInTransaction
 	return nil
 }
@@ -4095,7 +4110,7 @@ func (p *Prepared) SessionLocal() bool {
 }
 
 // tempReadSnapshot reuses one immutable catalog cut across scans on the
-// single-consumer memory connection. Writes, rollback and ON COMMIT discard
+// single-consumer memory connection. Writes, rollback of changes and ON COMMIT actions discard
 // the cut. File-backed relations can change concurrently and always rebuild.
 func (c *conn) tempReadSnapshot(ctx context.Context, deps []physicalDependency) (store.DatabaseSnapshot, error) {
 	if c.memory != nil {

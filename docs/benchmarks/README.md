@@ -80,8 +80,8 @@ detector to check the warm allocation guarantees independently of timing.
 ## Distributed scans and procedure results
 
 ```sh
-GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream.*|ParticipantPageHistory.*|DistributedProcedureExportedFetch)$' -benchmem -benchtime=1000x -count=3
-GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream.*|ParticipantPageHistory.*|DistributedProcedureExportedFetch|DistributedNativeProcedureResults|JoinReplay)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults|ProcedureSpillSeek)$' -benchmem -benchtime=1000x -count=3
 ```
 
 The scan fixtures use staged writes and in-process participants. Compare
@@ -97,7 +97,43 @@ The history benchmark seeks a 32-key page near the end of 1,024 and
 reads the first row of an already open cursor. The multiple-result tests
 include the transaction, opening three cursors, consuming all four results
 including the initial output row, and rollback. The remote version includes
-loopback TCP and a separate request per cursor.
+loopback TCP and a separate request per cursor. The distributed native
+case uses a different fixture. It opens two cursors, drains them and
+runs `CLOSE ALL` inside one existing transaction.
+
+`JoinReplay` reads four previously saved 32-row pages from memory or a
+temporary file. `ProcedureSpillSeek` fetches one row by absolute position
+from a 100,000-row disk cursor. Both exclude file creation and initial
+writes. Run `TestProcedurePortalSpill` to exercise a projection larger
+than the former 64 MiB storage limit.
+
+### Cursor and join measurements
+
+Apple M4 Max, darwin/arm64, SIMD enabled, `GOMAXPROCS=5`. These are
+medians of three 1,000-iteration runs. Times cover the fixtures above.
+The last two columns report allocation traffic per operation, including
+amortized startup costs. The Go benchmark rounds allocation counts down.
+These figures do not measure peak RSS or disk usage.
+
+| Workload | Materialized | Paged | Paged B/op | Paged allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| Two-way cross, 65 × 65 | 1,105 µs | 826 µs | 44 | 0 |
+| Full outer, 65 × 65 | 221 µs | 164 µs | 37 | 0 |
+| Three-way cross, 13³ | 922 µs | 630 µs | 27 | 0 |
+| Full then left join, 13 rows per input | 40.3 µs | 58.0 µs | 27 | 0 |
+| Lookahead window, 97 rows | 220 µs | 60.6 µs | 7 | 0 |
+
+The mixed join spends more time comparing small page combinations.
+Materializing that fixture used 54,811 B and 264 allocations per query.
+The lookahead query combines `LEAD(n,3,-1)` with a running sum ending
+two rows ahead.
+
+| Prepared operation | Time | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| Three cursors in memory, including transaction | 3.23 µs | 68 | 0 |
+| Same transaction over loopback TCP | 119.5 µs | 66 | 0 |
+| Two distributed cursors in an open transaction | 3.52 µs | 128 | 0 |
+| Absolute fetch from a spilled cursor | 1.86 µs | 4 | 0 |
 
 ## Native SQL storage and point operations
 

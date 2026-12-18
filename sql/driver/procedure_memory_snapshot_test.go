@@ -53,3 +53,58 @@ func TestProcedureMemoryDeferredRollback(t *testing.T) {
 	// The first DELETE matches no rows but still appends a statement log.
 	check("UPDATE work_items SET n=11 WHERE id=1")
 }
+
+func TestMemoryNestedMarksBeforeFirstWrite(t *testing.T) {
+	db := OpenMemory()
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE tickets(id INTEGER PRIMARY KEY, label TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO tickets(id,label) VALUES (1,'original')"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	check := func(want string) {
+		t.Helper()
+		var value string
+		if err := tx.QueryRow("SELECT label FROM tickets WHERE id=1").Scan(&value); err != nil || value != want {
+			t.Fatalf("got %q want %q err %v", value, want, err)
+		}
+	}
+	exec("SAVEPOINT first_mark")
+	check("original")
+	exec("SAVEPOINT second_mark")
+	exec("ROLLBACK TO second_mark")
+	exec("UPDATE tickets SET label='changed' WHERE id=1")
+	check("changed")
+	exec("SAVEPOINT written")
+	exec("TRUNCATE tickets")
+	exec("ROLLBACK TO written")
+	check("changed")
+	exec("ROLLBACK TO second_mark")
+	check("original")
+	exec("DELETE FROM tickets WHERE id=1")
+	exec("ROLLBACK TO second_mark")
+	check("original")
+	exec("DROP TABLE tickets")
+	exec("ROLLBACK TO first_mark")
+	check("original")
+	exec("UPDATE tickets SET label='new' WHERE id=1")
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	var value string
+	if err := db.QueryRow("SELECT label FROM tickets WHERE id=1").Scan(&value); err != nil || value != "original" {
+		t.Fatalf("got %q err %v", value, err)
+	}
+}
