@@ -1318,6 +1318,7 @@ func (c *conn) Close() error {
 		_ = c.tx.Rollback()
 	}
 	c.releaseSessionGraphs()
+	c.returnPortalBuffers()
 	c.exec.Release()
 	c.releaseJoinIndexSource()
 	snapshotErr := c.joinSnapshot.Close()
@@ -1367,6 +1368,7 @@ func (c *conn) Close() error {
 		c.memory.release()
 		c.memory = nil
 	}
+	c.portals.release()
 	c.temps = nil
 	c.routing = nil
 	c.activeRole = ""

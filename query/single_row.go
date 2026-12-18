@@ -28,6 +28,22 @@ func (e *Exec) SetSingleRow(headers []string, cells []Cell) error {
 	} else {
 		r.Columns = r.Columns[:len(cells)]
 	}
+	if r.fileData.dataCap == 0 && len(cells) <= 4 {
+		var size int64
+		for _, c := range cells {
+			size += OwnedCellBytes(c)
+		}
+		if size > 0 && size <= 256 {
+			// Avoid a full 4 KiB slab for a handful of cursor names.
+			first := new(struct {
+				slabs [1][]byte
+				data  [256]byte
+			})
+			first.slabs[0] = first.data[:0]
+			r.fileData.slabs = first.slabs[:]
+			r.fileData.dataCap = len(first.data)
+		}
+	}
 	for i, c := range cells {
 		col := &r.Columns[i]
 		col.Header = headers[i]

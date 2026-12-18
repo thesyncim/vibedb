@@ -269,6 +269,7 @@ func missingProcedure(name string) error {
 }
 
 type procedureCall struct {
+	reader   *cursorColumns
 	pages    *localCursorPages
 	openID   int
 	literals []any
@@ -521,6 +522,14 @@ func (s *stmt) execCall(ctx context.Context, args []any, out *query.Exec) (drive
 		defer call.ResetCursors()
 		if mark != nil {
 			call.Registry = &c.portals
+			if c.portals.buffers == nil {
+				for _, param := range call.def.spec.Params {
+					if param.Type == "REFCURSOR" && param.Mode != "" {
+						c.borrowPortalBuffers()
+						break
+					}
+				}
+			}
 			if c.memory != nil {
 				c.temps.portals = &c.portals
 			}

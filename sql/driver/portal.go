@@ -3,6 +3,7 @@ package driver
 import (
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
@@ -12,11 +13,105 @@ import (
 // PortalRegistry owns detached cursor snapshots for one explicit transaction.
 // Marks record creation order only. A rollback does not rewind a prior FETCH.
 type PortalRegistry struct {
+	buffers *portalBuffers
 	entries []exportedPortal
 	spare   []procedurePortal
 	serial  uint64
 	bytes   int64
 }
+
+// Grow only on the first OPEN inside a transaction. The common narrow
+// projections can recycle their detached storage across short connections.
+type portalBuffers struct {
+	slots      *[4]procedurePortal
+	reader     cursorColumns
+	schema     [4]query.OutputColumn
+	result     query.Result
+	projection *columnProjection
+	entries    [4]exportedPortal
+	spare      [4]procedurePortal
+	count      int
+}
+
+// Retain at most one idle connection’s narrow buffers across GCs.
+var freePortalBuffers atomic.Pointer[portalBuffers]
+
+func (r *PortalRegistry) acquireBuffers() {
+	if r.buffers != nil || r.entries != nil || r.spare != nil {
+		return
+	}
+	b := freePortalBuffers.Swap(nil)
+	if b == nil {
+		b = new(portalBuffers)
+	}
+	r.buffers = b
+	r.entries = b.entries[:0]
+	r.spare = b.spare[:b.count]
+}
+
+// Only borrow these buffers for CALLs exporting cursors. Their lifetime
+// is the connection's, so the caller may leave a portal open after CALL.
+func (c *conn) borrowPortalBuffers() {
+	if c.portals.buffers != nil {
+		return
+	}
+	c.portals.acquireBuffers()
+	b := c.portals.buffers
+	if b == nil {
+		return
+	}
+	if cap(c.rowset.schema) == 0 {
+		c.rowset.schema = b.schema[:0]
+	}
+	if cap(c.exec.Result.Columns) == 0 && c.exec.Result.ReuseCapacityBytes() == 0 {
+		c.exec.Result, b.result = b.result, query.Result{}
+	}
+	if c.temps != nil && c.temps.spareProjection == nil {
+		c.temps.spareProjection, b.projection = b.projection, nil
+	}
+}
+
+func (c *conn) returnPortalBuffers() {
+	b := c.portals.buffers
+	if b == nil {
+		return
+	}
+	clear(b.schema[:])
+	c.exec.Result.ResetForReuse(2048)
+	b.result, c.exec.Result = c.exec.Result, query.Result{}
+	if c.temps != nil {
+		if p := c.temps.spareProjection; p != nil && cap(p.slots) <= 2 && cap(p.scratch) <= 256 {
+			clear(p.scratch[:cap(p.scratch)])
+			b.projection, c.temps.spareProjection = p, nil
+		}
+	}
+}
+
+// release is called only after the connection has closed every row lease.
+func (r *PortalRegistry) release() {
+	r.Reset()
+	if b := r.buffers; b != nil {
+		clear(b.entries[:]) // entries may have moved to a larger slice
+		b.count = 0
+		for i := range r.spare {
+			if b.count == len(b.spare) {
+				break
+			}
+			p := &r.spare[i]
+			if cap(p.cells) <= 4 && cap(p.data) <= 256 && cap(p.schema) <= 4 && cap(p.columns) <= 4 && p.spareSpool == nil {
+				clear(p.namebuf[:cap(p.namebuf)])
+				clear(p.data[:cap(p.data)])
+				clear(p.cells[:cap(p.cells)])
+				b.spare[b.count] = *p
+				b.count++
+			}
+		}
+		clear(b.spare[b.count:])
+		*r = PortalRegistry{}
+		freePortalBuffers.CompareAndSwap(nil, b)
+	}
+}
+
 type exportedPortal struct {
 	name   string
 	serial uint64
@@ -133,7 +228,11 @@ func (p *Procedure) exportPortals(executor sqlfunc.MutationExecutor, inputs []sq
 
 			s.bytes -= slot.bytes
 			slot.bytes += int64(len(name))
+			previous := r.entries
 			r.entries = append(r.entries, exportedPortal{name, serial, *slot})
+			if len(previous) == cap(previous) && r.buffers != nil {
+				clear(r.buffers.entries[:])
+			}
 			r.bytes += slot.bytes
 			*slot = procedurePortal{}
 			break

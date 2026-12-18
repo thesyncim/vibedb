@@ -81,8 +81,8 @@ detector to check the warm allocation guarantees independently of timing.
 
 ```sh
 GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream.*|ParticipantPageHistory.*|DistributedProcedureExportedFetch|DistributedNativeProcedureResults|JoinReplay)$' -benchmem -benchtime=1000x -count=3
-GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults|ProcedureSpillSeek|ProcedurePagedOpen)$' -benchmem -benchtime=1000x -count=3
-GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSetsCold|ProcedurePortalOpen)$' -benchmem -benchtime=100x -count=3
+GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults|ProcedureSpillSeek|ProcedurePaged.*)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test . ./sql/driver ./query -run '^$' -bench '^Benchmark(RemoteProcedureResultSetsCold|ProcedureMultipleResultsCold|ProcedurePortalOpen|PortalSpoolFreshFiles)$' -benchmem -benchtime=100x -count=3
 ```
 
 The scan fixtures use staged writes and in-process participants. Compare
@@ -98,8 +98,9 @@ The history benchmark seeks a 32-key page near the end of 1,024 and
 reads the first row of an already open cursor. The multiple-result tests
 include the transaction, opening three cursors, consuming all four results
 including the initial output row, and rollback. The remote version includes
-loopback TCP and a separate request per cursor. The distributed native
-case uses a different fixture. It opens two cursors, drains them and
+loopback TCP. Its three small cursors fit in the `CALL` reply, so the
+transaction uses three round trips including `BEGIN` and `ROLLBACK`.
+The distributed native case uses a different fixture. It opens two cursors, drains them and
 runs `CLOSE ALL` inside one existing transaction.
 
 `JoinReplay` reads four previously saved 32-row pages from memory or a
@@ -110,8 +111,10 @@ than the former 64 MiB storage limit.
 
 `ProcedurePagedOpen` opens and closes a 1,024-row SQL cursor in an
 existing transaction. `ProcedurePortalOpen` builds a new snapshot from
-generated integer rows and includes temporary file creation, writes
-and cleanup in the spill case. Byte blocks can be reused between iterations.
+generated integer rows and includes writes and cleanup in the spill case.
+Byte blocks and up to two empty anonymous files can be reused between
+iterations. `PortalSpoolFreshFiles` forces a new pair of files every
+iteration and closes them without writing any rows.
 `RemoteProcedureResultSetsCold` times the first transaction on each fresh
 connection after setup, DDL and preparation.
 
@@ -125,38 +128,83 @@ These figures do not measure peak RSS or disk usage.
 
 | Workload | Materialized | Paged | Paged B/op | Paged allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| Two-way cross, 65 × 65 | 1,075 µs | 799 µs | 37 | 0 |
-| Full outer, 65 × 65 | 195 µs | 144 µs | 43 | 0 |
-| Three-way cross, 13³ | 787 µs | 592 µs | 27 | 0 |
-| Full then left self-join, 13 rows per input | 40.85 µs | 22.51 µs | 25 | 0 |
-| Short lookahead, 97 rows | 235 µs | 60.5 µs | 7 | 0 |
-| 80-row lookahead, 97 rows | 216 µs | 57.1 µs | 7 | 0 |
+| Two-way cross, 65 × 65 | 1,064 µs | 833 µs | 37 | 0 |
+| Full outer, 65 × 65 | 230 µs | 162 µs | 37 | 0 |
+| Three-way cross, 13³ | 705 µs | 616 µs | 27 | 0 |
+| Full then left self-join, 13 rows per input | 37.84 µs | 22.18 µs | 25 | 0 |
+| Short lookahead, 97 rows | 221 µs | 59.4 µs | 7 | 0 |
+| 80-row lookahead, 97 rows | 219 µs | 60.0 µs | 7 | 0 |
+| Aggregate | 146 µs | 13.4 µs | 7 | 0 |
+| Ordered scan | 569 µs | 127 µs | 65 | 0 |
 
-The mixed join shares a single input page across aliases. Its previous
-paged time was 58 µs. Materializing it in this run used 54,738 B and 264
-allocations per query. The short lookahead combines `LEAD(n,3,-1)` with
-a running sum ending two rows ahead. The distant case uses 80 for both.
+The mixed join shares a single input page across aliases. Materializing it
+used 54,739 B and 264 allocations per query. The short lookahead combines
+`LEAD(n,3,-1)` with a running sum ending two rows ahead. The distant case
+uses 80 for both.
 
 | Prepared operation | Time | B/op | allocs/op |
 | --- | ---: | ---: | ---: |
-| Three cursors in memory, including transaction | 2.70 µs | 67 | 0 |
-| Same transaction over loopback TCP | 143.5 µs | 64 | 0 |
-| Two distributed cursors in an open transaction | 3.82 µs | 144 | 0 |
-| Absolute fetch from a spilled cursor | 1.71 µs | 4 | 0 |
-| Open and close 1,024 rows in memory | 241 µs | 134 | 0 |
-| Open and close 1,024 durable rows | 272 µs | 364 | 0 |
+| Three cursors in memory, including transaction | 1.50 µs | 3 | 0 |
+| Same transaction over loopback TCP | 66.8 µs | 28 | 0 |
+| Two distributed cursors in an open transaction | 3.39 µs | 141 | 0 |
+| Absolute fetch from a spilled cursor | 1.39 µs | 4 | 0 |
+| Open and close 1,024 rows in memory | 71.7 µs | 97 | 0 |
+| Open and close 1,024 durable rows | 272 µs | 359 | 0 |
+| Durable columnar, 1,024 rows | 234 µs | 182 | 0 |
+| Same scan with one pending update | 243 µs | 275 | 0 |
+| Partial ownership, 256 physical rows | 64.2 µs | 92 | 0 |
+| In-memory LEFT self-join, 128 rows | 142 µs | 247 | 0 |
+| Durable LEFT self-join, 128 rows | 164 µs | 466 | 0 |
+| In-memory LEAD by 80, 1,024 rows | 479 µs | 646 | 0 |
+| In-memory ROW_NUMBER, 69 rows after offset | 29.6 µs | 78 | 0 |
+| In-memory count and sum, 1,024 rows | 128 µs | 102 | 0 |
 
-The following creation costs use three 100-iteration runs. The first
-TCP transaction includes work in both the client and the server. Pooled
-memory can survive between calls, so allocation traffic understates the
-memory occupied by a live snapshot.
+The ownership benchmark pins a split read cut and opens the cursor
+directly on the prepared source. It excludes routing and replication.
+The other local OPEN benchmarks include the procedure call and CLOSE.
+Setup and transaction creation are outside those timers.
+
+Three alternating runs against `7cff70629` put the warm loopback median
+at 135.8 µs before and 66.8 µs after. The first transaction on each new
+connection includes both client and server work. Its median dropped from
+174.7 µs and 63,994 B/op to 82.2 µs and 363 B/op. All three new runs
+reported 0 allocations per operation. Startup, pool misses and concurrent
+users can still allocate.
+
+For ordinary point reads, seven paired runs of 5,000 iterations each
+gave the following loopback medians. All four cases reported 0 allocs/op.
+
+| RemoteTCP operation | Before | After |
+| --- | ---: | ---: |
+| In-memory QueryInto | 20.75 µs | 20.82 µs |
+| In-memory prepared | 21.14 µs | 20.62 µs |
+| Durable QueryInto | 23.67 µs | 23.17 µs |
+| Durable prepared | 23.20 µs | 22.75 µs |
+
+The following creation costs use three 100-iteration runs. Reusable
+buffers and empty file handles can survive between iterations. Allocation
+traffic understates memory occupied by a live snapshot.
 
 | Operation | Time | B/op | Previous allocs/op | Current allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| First TCP transaction | 184 µs | 63,686 | 133 | 115 |
-| Snapshot of 2 rows | 0.30 µs | 496 | 5 | 3 |
-| Snapshot of 1,000 rows | 52.2 µs | 1,762 | 17 | 4 |
-| Spill 20,000 rows and close | 1.70 ms | 2,298 | 54 | 18 |
+| First TCP transaction | 82.2 µs | 363 | 116 | 0 |
+| First in-memory transaction | 4.63 µs | 227 | 92 | 0 |
+| Snapshot of 2 rows | 0.39 µs | 13 | 3 | 0 |
+| Snapshot of 1,000 rows | 44.4 µs | 714 | 4 | 0 |
+| Spill 20,000 rows and close | 1.03 ms | 5,829 | 18 | 0 |
+
+In paired runs, the 1,024-row in-memory scan fell from 223 to 71.7 µs.
+The durable scan went from 275 to 272 µs. The 20,000-row spill fell from
+1.48 to 1.03 ms. Creating and closing two fresh files without writing
+rows still took 186 µs and 14 allocations.
+
+To measure first use without reuse across iterations, run each benchmark
+in its own process with `-benchtime=1x -count=1`. A single fresh-process
+TCP transaction took 21 allocations and 13,408 bytes, down from 123 and
+68,912. A first 20,000-row spill used 67 allocations and 614,504 bytes,
+up from 66 and 613,624. That includes the blocks used to stage rows before
+the spill threshold. These single observations illustrate startup costs
+and should not be used to estimate steady-state throughput.
 
 ## Native SQL storage and point operations
 

@@ -79,11 +79,22 @@ func (p packet) send(c net.Conn) error {
 	return err
 }
 func (p *packet) receive(c net.Conn) (byte, packet, error) {
+	return p.readFrame(c, false)
+}
+
+// The client has exactly one outstanding request. Read a short reply in
+// one syscall when possible. Servers must leave pipelined requests intact.
+func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
 	if cap(*p) < remoteHeader {
 		*p = make(packet, remoteHeader, 128)
 	}
 	h := (*p)[:remoteHeader]
-	if _, err := io.ReadFull(c, h); err != nil {
+	dst := h
+	if reply {
+		dst = (*p)[:cap(*p)]
+	}
+	read, err := io.ReadAtLeast(c, dst, remoteHeader)
+	if err != nil {
 		return 0, nil, err
 	}
 	if h[0] != 'V' || h[1] != 'D' || h[2] != 1 {
@@ -93,11 +104,19 @@ func (p *packet) receive(c net.Conn) (byte, packet, error) {
 	if n > remoteLimit {
 		return 0, nil, ErrRemoteLimit
 	}
-	if cap(*p) < int(n)+remoteHeader {
-		*p = make(packet, int(n)+remoteHeader)
+	end := int(n) + remoteHeader
+	if read > end {
+		return 0, nil, ErrRemoteProtocol
+	}
+	if cap(*p) < end {
+		*p = make(packet, end)
+		copy(*p, dst[:read])
+	}
+	if read == end {
+		return h[3], (*p)[remoteHeader:end], nil
 	}
 	body := (*p)[remoteHeader : remoteHeader+int(n)]
-	_, err := io.ReadFull(c, body)
+	_, err = io.ReadFull(c, body[read-remoteHeader:])
 	if err == io.EOF {
 		err = io.ErrUnexpectedEOF
 	}

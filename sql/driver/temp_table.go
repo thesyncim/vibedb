@@ -204,6 +204,8 @@ type tempCatalog struct {
 	txReadOnly      bool
 	txBase          tempCatalogSnapshot
 	savepoints      []tempSavepointFrame
+	// The ordinary CALL opens one mark. Nesting grows the slice as usual.
+	firstMark [1]tempSavepointFrame
 
 	seqMu   sync.Mutex
 	currval map[string]int64
@@ -305,11 +307,18 @@ func (tc *tempCatalog) savepoint(name string) error {
 	if tc.portals != nil {
 		mark = tc.portals.Mark()
 	}
+	if tc.savepoints == nil {
+		tc.savepoints = tc.firstMark[:0]
+	}
 	tc.savepoints = append(tc.savepoints, tempSavepointFrame{
 		portalMark: mark,
 		name:       name,
 		snap:       snap,
 	})
+	if len(tc.savepoints) == 2 {
+		// Growth moved the first frame. Do not retain its catalog snapshot.
+		tc.firstMark[0] = tempSavepointFrame{}
+	}
 	return nil
 }
 
@@ -1159,8 +1168,17 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCal
 		return s.conn.resetRows(s, query.NewTextCursor("QUERY PLAN", plan), nil), nil
 	}
 
+	if open != nil && s.pageJoinEligible(true) {
+		return nil, open.openPaged(ctx, s, args, nil, nil)
+	}
 	if open != nil && s.pageCursorEligible() {
-		if tbl, _, _ := s.conn.temps.lookup(driving); tbl != nil && !tbl.meta.isUnpopulatedMatView() && tbl.rows.count > cursorPageRows {
+		if tbl, _, _ := s.conn.temps.lookup(driving); tbl != nil && !tbl.meta.isUnpopulatedMatView() {
+			if used, err := s.openColumns(ctx, open, &tbl.rows); used {
+				return nil, err
+			}
+			if tbl.rows.count <= cursorPageRows {
+				return s.openSmallPage(ctx, args, &tbl.rows, open)
+			}
 			return nil, open.openPaged(ctx, s, args, &tbl.rows, nil)
 		}
 	}
@@ -4171,4 +4189,58 @@ func (tc *tempCatalog) smallReadSet(deps []physicalDependency) bool {
 		}
 	}
 	return true
+}
+
+// A small OPEN can execute directly against the connection's transient
+// segment. Avoid building a database snapshot or opening merge runs for
+// a single input page. The portal copies its rows before the next query.
+func (s *stmt) openSmallPage(ctx context.Context, args []any, m *memoryRows, open *procedureCall) (*rows, error) {
+	c := s.conn
+	docs := &c.pointDocs
+	docs.Reset()
+	docs.Reserve(m.count, m.count*64, m.count*12)
+	size := 0
+	appendDoc := func(doc []byte) error {
+		size += len(doc)
+		if size > 64<<10 {
+			return errEndCursorPages
+		}
+		_, err := docs.Append(doc)
+		return err
+	}
+	var err error
+	if m.columns != nil {
+		for i := 0; i < m.count; i++ {
+			c.pointRaw = m.columns.appendDocument(c.pointRaw[:0], i, m.first)
+			err = appendDoc(c.pointRaw)
+			if err != nil {
+				break
+			}
+		}
+		if cap(c.pointRaw) > 64<<10 {
+			c.pointRaw = nil
+		}
+	} else {
+		for _, doc := range m.all {
+			if err = appendDoc(doc); err != nil {
+				break
+			}
+		}
+	}
+	if err == errEndCursorPages {
+		docs.Reset()
+		return nil, open.openPaged(ctx, s, args, m, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cur, err := s.query.RunInto(&c.exec, query.FromSegment(docs), args)
+	if err != nil {
+		return nil, err
+	}
+	if err = contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	c.open = true
+	return c.resetRows(s, cur, nil), nil
 }

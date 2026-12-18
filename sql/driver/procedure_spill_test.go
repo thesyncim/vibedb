@@ -125,8 +125,9 @@ func TestProcedurePortalSpillLateError(t *testing.T) {
 	}
 }
 
-// BenchmarkProcedurePortalOpen includes source consumption, any temporary
-// file creation and writes, and cleanup. Each iteration starts a fresh call.
+// Each iteration starts a fresh call and includes consumption, writes and
+// cleanup. Anonymous file handles and buffers can be warm across calls.
+// See BenchmarkPortalSpoolFreshFiles for cold file creation and close.
 func BenchmarkProcedurePortalOpen(b *testing.B) {
 	for _, tc := range []struct {
 		name string

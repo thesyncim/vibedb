@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -46,7 +47,13 @@ func (s *stmt) pageCursorEligible() bool {
 	t := s.tree.Select
 	if t == nil || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone ||
 		len(t.From) != 1 || t.From[0].Kind != ast.RelationTable || t.From[0].Query != nil || t.Correlation != nil ||
-		len(t.Windows) != 0 || len(t.GroupBy) != 0 || t.Having != nil || !pageCursorPredicate(t.Where) {
+		!pageCursorPredicate(t.Where) {
+		return false
+	}
+	if s.query.CanPageAggregate() || s.query.CanPageWindow() {
+		return true
+	}
+	if len(t.Windows) != 0 || len(t.GroupBy) != 0 || t.Having != nil {
 		return false
 	}
 	for _, c := range t.Columns {
@@ -77,6 +84,11 @@ type localCursorPages struct {
 	sorted          bool
 	window          query.PageWindow
 	budget          query.PageBudget
+	join            *localCursorJoin
+	windows         *query.WindowPages
+	reduce          bool
+	reduction       query.AggregatePages
+	columnar        *durable.ColumnarKeys
 }
 
 func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m *memoryRows, d *txTable) error {
@@ -86,11 +98,16 @@ func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m
 	q := call.pages
 	q.ctx, q.step, q.args, q.mem, q.disk = ctx, s, args, m, d
 	q.schema = s.query.AppendSchema(q.schema[:0])
-	q.sorted = len(s.tree.Select.OrderBy) > 0
 	return call.OpenCursorSchema(ctx, call.openID, s.query.Columns(), q, q.schema)
 }
 func (q *localCursorPages) Close() error {
 	var err error
+	if q.reduce {
+		q.reduction.Reset()
+	}
+	if q.windows != nil {
+		err = q.windows.Close()
+	}
 	if q.sorted {
 		err = q.order.ResetForReuse(64 << 10)
 	}
@@ -103,7 +120,7 @@ func (q *localCursorPages) Close() error {
 		q.doc = nil
 	}
 	clear(q.schema)
-	*q = localCursorPages{segment: q.segment, order: q.order, doc: q.doc, schema: q.schema[:0]}
+	*q = localCursorPages{columnar: q.columnar, join: q.join, reduction: q.reduction, segment: q.segment, order: q.order, doc: q.doc, schema: q.schema[:0]}
 	return err
 }
 
@@ -122,7 +139,24 @@ func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) erro
 	if size == 0 {
 		e.Options.ResultBytes = -1
 	}
-	if !q.sorted {
+	t := q.step.tree.Select
+	switch {
+	case len(t.From) > 1:
+		return q.drainJoin()
+	case q.step.query.CanPageWindow():
+		w, err := q.step.query.OpenWindowPages(e, q.args)
+		if err != nil {
+			return err
+		}
+		q.windows = w
+		if w.Done() {
+			return nil
+		}
+	case q.step.query.CanPageAggregate():
+		q.reduce = true
+	case len(t.OrderBy) > 0:
+		q.sorted = true
+	default:
 		w, err := q.step.query.BindPageWindow(q.args)
 		if err != nil {
 			return err
@@ -140,12 +174,26 @@ func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) erro
 			return err
 		}
 	}
-	if q.sorted {
+	if q.reduce {
+		c, err := q.reduction.Finish(q.step.query, e, &q.segment, q.args)
+		if err != nil {
+			return err
+		}
+		return q.emit(c)
+	}
+	if q.sorted || q.windows != nil && q.windows.Ordered() {
 		for {
 			if err := q.ctx.Err(); err != nil {
 				return err
 			}
-			c, ok, err := q.order.Next(e, cursorPageRows)
+			var c query.Cursor
+			var ok bool
+			var err error
+			if q.sorted {
+				c, ok, err = q.order.Next(e, cursorPageRows)
+			} else {
+				c, ok, err = q.windows.Next(e, cursorPageRows)
+			}
 			if err != nil || !ok {
 				return err
 			}
@@ -176,8 +224,17 @@ func (q *localCursorPages) scan() error {
 		return nil
 	}
 	d := q.disk
+	if d.incarnation.isColumnar() {
+		return q.scanColumnar()
+	}
+	// A split can leave former rows in the physical snapshot. Filter
+	// at the pinned cut before applying pending changes, ordering or LIMIT.
+	partial := d.readCut != nil && !d.readCut.FullOwnership()
 	if !d.truncated {
 		err := d.snapshot.RangeRaw(func(k, v []byte) error {
+			if partial && !d.Keep(k) {
+				return q.ctx.Err()
+			}
 			if change := d.pending[byteview.String(k)]; change != nil {
 				if change.remove {
 					return q.ctx.Err()
@@ -190,9 +247,19 @@ func (q *localCursorPages) scan() error {
 			return err
 		}
 	}
+	return q.scanInserts(d, partial)
+}
+
+func (q *localCursorPages) scanInserts(d *txTable, partial bool) error {
 	for _, key := range d.order {
 		change := d.pending[key]
 		if change != nil && !change.remove && (!change.existed || d.truncated) {
+			if partial && !d.Keep(byteview.Bytes(key)) {
+				if err := q.ctx.Err(); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := q.add(change.document); err != nil {
 				return err
 			}
@@ -202,6 +269,9 @@ func (q *localCursorPages) scan() error {
 }
 
 func (q *localCursorPages) add(doc []byte) error {
+	if q.join != nil && q.join.capture != nil {
+		return q.join.capture.appendDoc(q, doc)
+	}
 	if _, err := q.segment.Append(doc); err != nil {
 		return err
 	}
@@ -213,7 +283,7 @@ func (q *localCursorPages) add(doc []byte) error {
 		if err := q.flush(); err != nil {
 			return err
 		}
-		if !q.sorted && q.window.PageSize(cursorPageRows) == 0 {
+		if q.window.PageSize(cursorPageRows) == 0 || q.windows != nil && q.windows.Done() {
 			return errEndCursorPages
 		}
 	}
@@ -226,6 +296,21 @@ func (q *localCursorPages) flush() error {
 	defer q.segment.Reset()
 	q.pageBytes = 0
 	e := &q.step.conn.exec
+	if q.reduce {
+		return q.reduction.Add(q.step.query, e, &q.segment, q.args)
+	}
+	if w := q.windows; w != nil {
+		if err := w.Add(&q.segment, q.args); err != nil || w.Ordered() {
+			return err
+		}
+		// Unordered windows consume one input page at a time. The
+		// page cannot grow because window functions preserve cardinality.
+		c, ok, err := w.Next(e, cursorPageRows)
+		if err != nil || !ok {
+			return err
+		}
+		return q.emit(c)
+	}
 	if q.sorted {
 		return q.order.Add(q.step.query, e, &q.segment, q.args)
 	}

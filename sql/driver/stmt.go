@@ -33,6 +33,7 @@ type stmt struct {
 	tree               *sqlast.Statement
 	query              *query.Statement
 	joinScan           *primarySelfScan
+	pageJoin           *query.Statement
 	mutation           *query.DMLStatement
 	insertSource       *insertSelectPlan
 	views              *preparedViewState
@@ -260,6 +261,10 @@ func (s *stmt) Close() error {
 			step.Close()
 		}
 		s.triggerPlan = nil
+	}
+	if s.pageJoin != nil {
+		s.pageJoin.Release()
+		s.pageJoin = nil
 	}
 	if s.joinScan != nil {
 		s.joinScan.query.Release()
@@ -705,6 +710,9 @@ func (s *stmt) queryRowsCandidates(
 					)
 				}
 			}
+			if open != nil && s.pageJoinEligible(false) {
+				return nil, open.openPaged(ctx, s, args, nil, nil)
+			}
 			if s.txDirectJoinEligible() {
 				txJoinSrc := s.conn.bindTransactionJoinIndexSource(s.conn.tx, s.dependencies)
 				txJoinRows := maxTransactionDependencyRows(s.conn.tx, s.dependencies)
@@ -771,8 +779,7 @@ func (s *stmt) queryRowsCandidates(
 		if candidateRead && !primaryPathsMatchTable(primaryPaths, state.primaryKey, state.primaryKeys) {
 			return nil, errors.New("vibedb: candidate primary path does not match the live table")
 		}
-		if open != nil && state.snapshot != nil && !state.incarnation.isColumnar() &&
-			(state.readCut == nil || state.readCut.FullOwnership()) && s.pageCursorEligible() {
+		if open != nil && state.snapshot != nil && s.pageCursorEligible() {
 			return nil, open.openPaged(ctx, s, args, nil, state)
 		}
 		var source query.Source

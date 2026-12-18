@@ -38,21 +38,43 @@ type portalFile struct {
 	first  [20]*portalBlock
 	window *portalBlock
 	f      *os.File
+	dir    string
 	linked bool
 	buf    []byte
 	offset int64
 }
 
+// Keep at most one snapshot's worth of anonymous, empty files per
+// process. Concurrent spills never wait for a handle. Files that cannot
+// be unlinked while open always take the close-and-remove path.
+type portalHandle struct {
+	file *os.File
+	dir  string
+}
+
+var idlePortalFiles = make(chan portalHandle, 2)
+
 func (f *portalFile) open() error {
-	file, err := os.CreateTemp("", "vibedb-portal-*")
-	if err != nil {
-		return err
+	f.dir = os.TempDir()
+	select {
+	case h := <-idlePortalFiles:
+		if h.dir == f.dir {
+			f.f = h.file
+		} else if err := h.file.Close(); err != nil {
+			return err
+		}
+	default:
 	}
-	f.f = file
-	// Unlink on open where possible to release disk even on process exit.
-	f.linked = os.Remove(file.Name()) != nil
+	if f.f == nil {
+		file, err := os.CreateTemp(f.dir, "vibedb-portal-*")
+		if err != nil {
+			return err
+		}
+		f.f = file
+		f.linked = os.Remove(file.Name()) != nil
+	}
 	for _, b := range f.blocks {
-		if _, err := file.Write(b[:]); err != nil {
+		if _, err := f.f.Write(b[:]); err != nil {
 			return err
 		}
 	}
@@ -86,13 +108,26 @@ func (f *portalFile) close() error {
 	if f.f == nil {
 		return nil
 	}
-	err := f.f.Close()
-	if f.linked {
-		if e := os.Remove(f.f.Name()); e != nil && !errors.Is(e, os.ErrNotExist) {
-			err = errors.Join(err, e)
+	file := f.f
+	f.f = nil
+	if !f.linked {
+		if err := file.Truncate(0); err != nil {
+			return errors.Join(err, file.Close())
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return errors.Join(err, file.Close())
+		}
+		select {
+		case idlePortalFiles <- portalHandle{file, f.dir}:
+			return nil
+		default:
+			return file.Close()
 		}
 	}
-	f.f = nil
+	err := file.Close()
+	if e := os.Remove(file.Name()); e != nil && !errors.Is(e, os.ErrNotExist) {
+		err = errors.Join(err, e)
+	}
 	return err
 }
 

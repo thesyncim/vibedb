@@ -342,13 +342,24 @@ A bound cursor can declare typed arguments and accept positional values
 at `OPEN`.
 
 `OPEN` finishes the snapshot before returning, so subsequent writes cannot
-change its rows. In memory and on disk, eligible single-table projections
-feed the cursor in pages of up to 64 rows. A page also flushes when its
-input reaches 64 KiB. Supported filters, ordering, limits and offsets work
-with both static and dynamic queries. A sort can spill its runs to disk.
-Memory tables with at most 64 rows, point queries, joins, aggregates,
-durable columnar tables and partial ownership scans use the ordinary
-query executor.
+change its rows. Paging limits the input held during `OPEN`. It does
+not defer the query until `FETCH`.
+
+- Eligible local projections, aggregates and windows read pages of up to
+  64 rows. A page also flushes when its input reaches 64 KiB. Ordering
+  can spill sorted runs. Grouped aggregates retain state per distinct
+  group and the final result. Both static and dynamic queries can use
+  these paths.
+- Narrow projections over in-memory integer-key columns can read values
+  directly in primary-key order. Durable columnar scans decode one leaf
+  at a time. On a partially owned table, the scan checks keys against
+  the transaction's ownership range before applying filters and limits.
+- Two-table inner, cross, left, right and full joins can process pairs
+  of pages when projecting plain columns without global ordering,
+  grouping, limits or offsets. A durable input is read once and saved for
+  replay, spilling above a 256 KiB estimate per input. The number of page
+  pairs can grow quadratically. More complex plans, including multiway
+  local joins, use the ordinary executor.
 
 Tiny snapshots store cells directly. Longer snapshots use blocks of
 encoded rows with an index for scrolling. If a projection pushes shared
@@ -359,7 +370,9 @@ counts logical bytes across the call and earlier exports in the transaction.
 It does not cap total RAM. Allow space for metadata, file buffers, the
 widest row and the source query. Even in-memory sessions need a writable
 temporary directory for large cursors. Procedure-local cursors close when
-the call ends.
+the call ends. On systems that support unlinking open files, the process
+can retain up to two empty, unlinked file handles after truncation for
+the next spill. It closes and removes named files on other systems.
 
 ### Returning multiple result sets
 

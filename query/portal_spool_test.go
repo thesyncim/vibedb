@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -136,5 +137,76 @@ func TestPortalSpoolReuseAfterClose(t *testing.T) {
 		if _, err := s.Row(0); err == nil {
 			t.Fatal("closed snapshot is readable")
 		}
+	}
+}
+
+// Force more concurrent spills than the handle cache can hold. A later
+// snapshot must start at offset zero with no trace of the larger one.
+func TestPortalSpoolEmptyOnReuse(t *testing.T) {
+	var spools [4]PortalSpool
+	for i := range spools {
+		s := &spools[i]
+		defer s.Close()
+		if err := s.Init(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Spill(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Append([]Cell{NullCell()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Seal(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range spools {
+		if err := spools[i].Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &spools[0]
+	if err := s.Init(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Spill(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []*portalFile{&s.data, &s.index} {
+		info, err := f.f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, err := f.f.Seek(0, io.SeekCurrent)
+		if err != nil || info.Size() != 0 || pos != 0 {
+			t.Fatalf("reopened spill size=%d offset=%d err=%v", info.Size(), pos, err)
+		}
+	}
+}
+
+// Include OS creation and final close on every iteration. Unlike the
+// end-to-end cursor benchmark, this measures only the file lifecycle.
+func BenchmarkPortalSpoolFreshFiles(b *testing.B) {
+	drain := func() {
+		for len(idlePortalFiles) > 0 {
+			if err := (<-idlePortalFiles).file.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	drain()
+	var s PortalSpool
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := s.Init(1); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.Spill(); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			b.Fatal(err)
+		}
+		drain()
 	}
 }
