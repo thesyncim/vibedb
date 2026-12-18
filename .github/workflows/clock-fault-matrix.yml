@@ -35,6 +35,12 @@ jobs:
           retention-days: 30
 
   guest-partition:
+    strategy:
+      fail-fast: false
+      matrix:
+        authority: ['0', '1']
+    env:
+      VIBEDB_RF3_TEST_AUTHORITY: ${{ matrix.authority }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -61,7 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guest-partition-${{ github.sha }}
+          name: guest-partition-${{ matrix.authority }}-${{ github.sha }}
           path: |
             ${{ runner.temp }}/partition.log
             ${{ runner.temp }}/voter-*/guest.log

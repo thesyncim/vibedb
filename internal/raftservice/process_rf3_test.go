@@ -38,6 +38,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -54,6 +55,7 @@ import (
 )
 
 const (
+	processAuthorityEnv        = "VIBEDB_RF3_TEST_AUTHORITY"
 	processRestartEnvironment  = "VIBEDB_RF3_RESTART"
 	processHelperEnvironment   = "VIBEDB_RF3_PROCESS_HELPER"
 	processMemberEnvironment   = "VIBEDB_RF3_PROCESS_MEMBER"
@@ -331,7 +333,8 @@ func TestRF3NativeServingProcessHelper(t *testing.T) {
 	}
 
 	links := &processPeerLinks{Listener: peerListener, live: make(map[*processPeerConn]struct{})}
-	peer, pulse, err := buildProcessPeer(runtime, base, readSource, links, member)
+	var metrics raftservice.ProgressMetrics
+	peer, pulse, err := buildProcessPeer(runtime, base, readSource, links, member, &metrics)
 	if err != nil {
 		_ = runtime.Close()
 		_ = nativeListener.Close()
@@ -384,6 +387,8 @@ func TestRF3NativeServingProcessHelper(t *testing.T) {
 		select {
 		case command := <-commands:
 			switch command {
+			case 'A':
+				sendStatus("A %d", metrics.Snapshot().AuthorityReadHits)
 			case 'P', 'H':
 				links.partition(command == 'P')
 				sendStatus("%c", command)
@@ -570,6 +575,7 @@ func startProcessRF3ClusterForRole(
 		// credentials or satisfy a missing test input from the parent process.
 		command.Env = []string{
 			processHelperEnvironment + "=1",
+			processAuthorityEnv + "=" + os.Getenv(processAuthorityEnv),
 			processRoleEnvironment + "=" + role.environmentValue(),
 			processMemberEnvironment + "=" + strconv.FormatUint(member, 10),
 			processRootEnvironment + "=" + filepath.Join(root, fmt.Sprintf("member-%d", member)),
@@ -1628,7 +1634,7 @@ func buildProcessPeer(
 	base sqldriver.ReplicatedShardStoreIdentity,
 	readSource raftservice.ReadSource,
 	listener *processPeerLinks,
-	member uint64,
+	member uint64, metrics *raftservice.ProgressMetrics,
 ) (*raftservice.AuthenticatedPeerRuntime, chan struct{}, error) {
 	addresses := strings.Split(os.Getenv(processPeersEnvironment), ",")
 	if len(addresses) != processVoters {
@@ -1681,6 +1687,36 @@ func buildProcessPeer(
 	if err != nil {
 		return nil, nil, err
 	}
+	if os.Getenv(processAuthorityEnv) == "1" {
+		// This partition fixture boots fresh WALs once. Resolve the leader's
+		// incarnation from the pinned peer directory, never from a grant request.
+		if runtime.Identity().NodeIncarnation != peers[member-1].Incarnation {
+			return nil, nil, errors.New("unexpected test voter incarnation")
+		}
+		source, err := raftauthority.NewQualifiedElapsedClock()
+		if err != nil {
+			return nil, nil, err
+		}
+		policy := raftauthority.ReadAuthorityPolicy{Enabled: true, PolicyVersion: 1, MaxGrant: time.Second, ClockRatePPM: 100000, RoundingMargin: time.Millisecond}
+		for _, v := range members {
+			policy.Voters = append(policy.Voters, v.MemberID)
+			policy.Capabilities = append(policy.Capabilities, raftauthority.VoterCapability{MemberID: v.MemberID, Enabled: true, PolicyVersion: 1})
+		}
+		err = runtime.ConfigureReadAuthority(raftmember.ReadAuthorityOptions{Policy: policy, Clock: raftauthority.NewCheckedClock(source), LeaderIncarnation: func(id uint64) (uint64, bool, error) {
+			if id == 0 || id > uint64(len(peers)) {
+				return 0, false, nil
+			}
+			return peers[id-1].Incarnation, true, nil
+		}})
+		if err != nil {
+			return nil, nil, err
+		}
+		wait, err := policy.QuarantineDuration()
+		if err != nil {
+			return nil, nil, err
+		}
+		time.Sleep(wait)
+	}
 	host, err := serving.NewHost(processHostLimits())
 	if err != nil {
 		return nil, nil, err
@@ -1708,7 +1744,7 @@ func buildProcessPeer(
 		Registry: registry, TLS: peerTLS, Dial: dial, Listener: listener,
 		HandshakeDeadline: deadline, MaxInboundStreams: 8,
 		Owner: raftservice.Options{
-			Registry: serving, Host: host,
+			Registry: serving, Host: host, ProgressMetrics: metrics,
 			Members:     []raftmember.RuntimeIdentity{runtime.Identity()},
 			ReadSources: []raftservice.ReadSource{readSource},
 			CommandFences: []raftservice.CommandFence{

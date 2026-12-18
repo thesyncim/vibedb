@@ -187,6 +187,44 @@ func runPeerPartition(t testing.TB) (time.Duration, time.Duration, time.Duration
 		}
 		return resp
 	}
+	// Fail if the test silently falls back to ReadIndex for every read.
+	requireAuthority := func(id, floor uint64) {
+		if os.Getenv(processAuthorityEnv) != "1" {
+			return
+		}
+		child := cluster.child(id)
+		hits := func() uint64 {
+			if _, err := child.control.Write([]byte{'A'}); err != nil {
+				t.Fatal(err)
+			}
+			line, err := child.readStatus(5 * time.Second)
+			if err != nil || len(line) < 3 || line[:2] != "A " {
+				t.Fatalf("authority counters: %q %v", line, err)
+			}
+			n, err := strconv.ParseUint(line[2:], 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		start := hits()
+		deadline := time.Now().Add(6 * time.Second)
+		for {
+			r := barrier(id)
+			if r.Kind != shardservice.ReplicatedReadBarrierResult || r.ReadApplied < floor {
+				t.Fatalf("authority barrier member %d: %+v", id, r)
+			}
+			if hits() > start {
+				t.Logf("validated authority read member=%d floor=%d", id, r.ReadApplied)
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("member %d never served an authority read", id)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	requireAuthority(leader, ack.Outcome.AppliedIndex)
 	if r := barrier(leader); r.Kind != shardservice.ReplicatedReadBarrierResult || r.ReadApplied < ack.Outcome.AppliedIndex {
 		t.Fatalf("pre-cut barrier: kind=%d refusal=%d applied=%d", r.Kind, r.Refusal, r.ReadApplied)
 	}
@@ -210,6 +248,7 @@ func runPeerPartition(t testing.TB) (time.Duration, time.Duration, time.Duration
 		}
 	}
 
+	requireAuthority(replacement, next.Outcome.AppliedIndex)
 	if r := barrier(replacement); r.Kind != shardservice.ReplicatedReadBarrierResult || r.ReadApplied < next.Outcome.AppliedIndex || r.State.Fence.Term <= before.Fence.Term {
 		t.Fatalf("majority read failed: %+v", r)
 	}
@@ -248,6 +287,7 @@ func runPeerPartition(t testing.TB) (time.Duration, time.Duration, time.Duration
 			t.Fatal("second failover changed command bytes")
 		}
 	}
+	requireAuthority(elected, final.Outcome.AppliedIndex)
 	if r := barrier(elected); r.Kind != shardservice.ReplicatedReadBarrierResult || r.ReadApplied < final.Outcome.AppliedIndex || r.State.Fence.Term <= prior.Fence.Term {
 		t.Fatalf("second majority read failed: %+v", r)
 	}
