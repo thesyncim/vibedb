@@ -1960,7 +1960,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		}
 		return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 	}
-	return s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
+	before, staged := s.stagedAutocommitTarget(catalogJobID)
+	res, err := s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
+	if staged && errors.Is(err, durable.ErrBatchTooLarge) && s.stagedAutocommitUnpublished(before) {
+		return s.execStagedAutocommit(ctx, args)
+	}
+	return res, err
 }
 
 func isSavepointKind(kind sqlast.Kind) bool {

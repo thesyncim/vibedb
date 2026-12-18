@@ -626,7 +626,7 @@ catch an audit error after its own changes roll back.
 | Statement text and parameters | 16 MiB and 65,536 parameters, or 32,767 parameters over PostgreSQL wire |
 | Nesting | Depth 64, subqueries 32 |
 | Clause lists and savepoints | 1,024 items per list and 64 savepoints |
-| File-backed SQL writes | No row or table count limit in a transaction, up to 1 GiB of pending rows per table. An autocommit statement changes up to 64 rows per table. |
+| File-backed SQL writes | No row or table count limit per statement or transaction, up to 1 GiB of pending rows per table |
 | Materialized result | 100,000 rows or 64 MiB by default |
 
 See the [limits reference](limits.md#query-sql-and-pgwire) for other
@@ -645,7 +645,7 @@ Omit `VACUUM`, `REINDEX`, `CLUSTER`, `LOCK` and locale collations when
 porting migrations. The embedded driver accepts [dump comments](../../sql/driver/pgdump_compat_test.go)
 such as `COMMENT ON TABLE` and `COMMENT ON COLUMN` but discards the text.
 
-The [per-statement write limit](../../store/durable/store_file_options.go)
+The [per-batch write limit](../../store/durable/store_file_options.go)
 and [staged commits](../../sql/driver/staged_commit.go) above describe
 the default local file catalog. RF3 has separate [replication limits](limits.md).
 
