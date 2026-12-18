@@ -77,16 +77,16 @@ type serveRequest struct {
 	Class               string `json:"class,omitempty"`
 	// MaxResultBytes is required by read_batch and bounds its complete JSON
 	// success response, including documents and the per-group observation vector.
-	MaxResultBytes    uint32           `json:"max_result_bytes,omitempty"`
-	BackupID          string           `json:"backup_id,omitempty"`
+	MaxResultBytes uint32 `json:"max_result_bytes,omitempty"`
+	BackupID       string `json:"backup_id,omitempty"`
 	// AllowPartialTransactions opts a backup out of the default consistent
 	// cut: each group exports its own latest state, so a transaction across
 	// groups can be captured in only some of them.
-	AllowPartialTransactions bool `json:"allow_partial_transactions,omitempty"`
-	SnapshotTimestamp uint64           `json:"snapshot_timestamp,omitempty"`
-	SnapshotLogical   int32            `json:"snapshot_logical,omitempty"`
-	Params            []serveParam     `json:"params,omitempty"`
-	Statements     []serveStatement `json:"statements,omitempty"`
+	AllowPartialTransactions bool             `json:"allow_partial_transactions,omitempty"`
+	SnapshotTimestamp        uint64           `json:"snapshot_timestamp,omitempty"`
+	SnapshotLogical          int32            `json:"snapshot_logical,omitempty"`
+	Params                   []serveParam     `json:"params,omitempty"`
+	Statements               []serveStatement `json:"statements,omitempty"`
 
 	// wireIdentity is populated directly into fixed storage by the compiled
 	// ingress decoder. It avoids materializing three hexadecimal identities as
@@ -115,30 +115,30 @@ type serveParam struct {
 // observability. Rows carries each cell as raw JSON (a null cell is the JSON
 // literal null); Error is set instead when the operation failed.
 type serveResponse struct {
-	Kind               string                          `json:"kind,omitempty"`
-	Columns            []string                        `json:"columns,omitempty"`
-	Rows               [][]serveRawValue               `json:"rows,omitempty"`
-	RowsAffected       int64                           `json:"rows_affected,omitempty"`
-	Route              string                          `json:"route,omitempty"`
-	Generation         uint64                          `json:"generation,omitempty"`
-	ShardsFanned       int                             `json:"shards_fanned,omitempty"`
-	Retries            int                             `json:"retries,omitempty"`
-	TransactionID      replication.ID128               `json:"-"`
-	Committed          bool                            `json:"committed,omitempty"`
-	OutcomeUnknown     bool                            `json:"outcome_unknown,omitempty"`
-	DurableAck         *durableExecBatchAckWireRequest `json:"-"`
-	Metrics            *gateway.MetricsSnapshot        `json:"metrics,omitempty"`
-	DistributedMetrics *gateway.DistributedMetrics     `json:"-"`
-	ControllerMetrics  *gatewayControllerMetrics       `json:"-"`
-	BackupID                [32]byte                      `json:"-"`
-	BackupStage             uint64                        `json:"backup_stage,omitempty"`
-	BackupProof             [32]byte                      `json:"-"`
-	BackupConsistent        bool                          `json:"-"`
-	BackupSnapshotTimestamp hlc.Timestamp                 `json:"-"`
-	BackupReleased          bool                          `json:"-"`
-	BackupList              []clusterbackup.BackupSummary `json:"-"`
-	BackupListed            bool                          `json:"-"`
-	Error              string                          `json:"error,omitempty"`
+	Kind                    string                          `json:"kind,omitempty"`
+	Columns                 []string                        `json:"columns,omitempty"`
+	Rows                    [][]serveRawValue               `json:"rows,omitempty"`
+	RowsAffected            int64                           `json:"rows_affected,omitempty"`
+	Route                   string                          `json:"route,omitempty"`
+	Generation              uint64                          `json:"generation,omitempty"`
+	ShardsFanned            int                             `json:"shards_fanned,omitempty"`
+	Retries                 int                             `json:"retries,omitempty"`
+	TransactionID           replication.ID128               `json:"-"`
+	Committed               bool                            `json:"committed,omitempty"`
+	OutcomeUnknown          bool                            `json:"outcome_unknown,omitempty"`
+	DurableAck              *durableExecBatchAckWireRequest `json:"-"`
+	Metrics                 *gateway.MetricsSnapshot        `json:"metrics,omitempty"`
+	DistributedMetrics      *gateway.DistributedMetrics     `json:"-"`
+	ControllerMetrics       *gatewayControllerMetrics       `json:"-"`
+	BackupID                [32]byte                        `json:"-"`
+	BackupStage             uint64                          `json:"backup_stage,omitempty"`
+	BackupProof             [32]byte                        `json:"-"`
+	BackupConsistent        bool                            `json:"-"`
+	BackupSnapshotTimestamp hlc.Timestamp                   `json:"-"`
+	BackupReleased          bool                            `json:"-"`
+	BackupList              []clusterbackup.BackupSummary   `json:"-"`
+	BackupListed            bool                            `json:"-"`
+	Error                   string                          `json:"error,omitempty"`
 }
 
 var errServeResponseTransactionState = errors.New(
