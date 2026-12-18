@@ -17,6 +17,9 @@ and foreign-key actions.
   support a subset of PL/pgSQL and exclude dynamic SQL.
 - [Transition tables](#transition-tables) belong to one event. Buffered
   joins and grouped summaries each have a 64 MiB intermediate limit.
+- On a local table with triggers, `INSERT ... SELECT`, `ON CONFLICT`,
+  `UPDATE ... FROM`, `DELETE ... USING` and a `WHERE` with a subquery
+  fail with `0A000`. Resolve the rows first and write them by key.
 
 ## Choose when to fire
 

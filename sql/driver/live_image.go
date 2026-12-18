@@ -42,6 +42,11 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	if d.closed {
 		return ErrDatabaseClosed
 	}
+	// A staged commit that failed partway leaves its tables half applied
+	// until reopen rolls it forward; an image taken now would be torn.
+	if err := d.stagedFailureError(); err != nil {
+		return err
+	}
 	if d.bulkLoad || d.cluster != nil || d.catalog.ReplicatedShardStore != nil || d.catalog.ShardStore != nil || len(d.catalog.Sequences)+len(d.catalog.Roles)+len(d.catalog.Grants) > 0 {
 		return errors.New("snapshot requires a standalone catalog without sequences or roles")
 	}
@@ -277,6 +282,9 @@ func (c *ImageCursor) Changed(ctx context.Context, s *Session) (bool, error) {
 	defer d.mu.RUnlock()
 	if d.closed {
 		return false, ErrDatabaseClosed
+	}
+	if err := d.stagedFailureError(); err != nil {
+		return false, err
 	}
 	jobs, ok := d.jobs.Store.(*dbjob.FileStore)
 	if !ok {
