@@ -63,6 +63,7 @@ func (b *graphBarrier) run() {
 	if b.worker != nil {
 		b.worker = b.worker.disarm()
 	}
+	b.lane = nil
 	b.ctx = nil
 	g.answer.wg.Done()
 }

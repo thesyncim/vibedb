@@ -508,6 +508,19 @@ func TestLiveRF3Route(t *testing.T) {
 	if counted.barriers.Load() != before+1 || counted.strong.Load() != strong+2 || counted.floored.Load() != 4 || counted.vertices.Load() != 0 {
 		t.Fatalf("multi-hop: barriers=%d strong=%d floored=%d vertex=%d", counted.barriers.Load()-before, counted.strong.Load()-strong, counted.floored.Load(), counted.vertices.Load())
 	}
+	// Shrinking the budget must release the lanes and use serial pages.
+	if err := db.SetIntermediateLimit(g.plan.routeBytes + 8192); err != nil {
+		t.Fatal(err)
+	}
+	g.answer.prior = 0
+	before = counted.barriers.Load()
+	check("ferry", "[1,4]", 25)
+	if counted.barriers.Load() != before+3 || g.answer.lanes[g.plan.edgeBase] != nil {
+		t.Fatal("parallel lanes retained under reduced statement budget")
+	}
+	if err := db.SetIntermediateLimit(0); err != nil {
+		t.Fatal(err)
+	}
 	g.data = original
 	check("bus", "null", -1)
 	// Ferry is no longer the most recent answer. Mutating a single

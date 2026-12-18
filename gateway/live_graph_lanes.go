@@ -23,9 +23,14 @@ type graphReadLane struct {
 	n, end int
 }
 
-func (g *liveGraphCatalog) canFetchEdges() bool {
+func (g *liveGraphCatalog) lanesFit() bool {
 	count := len(g.applied) - g.plan.edgeBase
-	if g.projection.Weight == 0 || count < 1 || len(g.applied) > len(g.answer.lanes) || int64(count)*(int64(unsafe.Sizeof(graphReadLane{}))+laneBytes) > g.pageBytes/2 {
+	const perOwner = int64(unsafe.Sizeof(graphReadLane{})) + laneBytes
+	return count > 0 && len(g.applied) <= len(g.answer.lanes) && int64(count)*perOwner <= g.pageBytes/2
+}
+
+func (g *liveGraphCatalog) canFetchEdges() bool {
+	if g.projection.Weight == 0 || !g.lanesFit() {
 		return false
 	}
 	for _, idx := range g.answer.applied[g.plan.edgeBase:len(g.applied)] {

@@ -1490,10 +1490,6 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 		}
 		failures = saturatingIncrement(failures)
 	}
-	// Wait on one buffered signal per peer. Cancellation and EOF also
-	// signal after publishing their state, so coalesced wakeups are safe.
-	stopWake := context.AfterFunc(peer.ctx, peer.notify)
-	defer stopWake()
 	defer closeConnection()
 
 	for {
@@ -1508,8 +1504,17 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 			}
 		}
 		if !transport.peerHasFrames(peer) {
-			<-peer.wake
-			continue
+			var connectionDone <-chan struct{}
+			if connectionReader != nil {
+				connectionDone = connectionReader.done
+			}
+			select {
+			case <-peer.ctx.Done():
+				return
+			case <-connectionDone:
+				continue
+			case <-peer.wake:
+			}
 		}
 		if context.Cause(peer.ctx) != nil {
 			return
@@ -1591,7 +1596,6 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 			reader := &peerConnectionReader{done: make(chan struct{})}
 			connectionReader = reader
 			go func() {
-				defer peer.notify()
 				defer close(reader.done)
 				// Ordinary streams are unidirectional. Read the unused return
 				// lane to observe TLS close_notify/EOF even when buffered TCP

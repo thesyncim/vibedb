@@ -204,6 +204,7 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 			return nil, err
 		}
 		g.answer.ready = false
+		clear(g.answer.lanes[:])
 		g.plan = p
 	}
 	if cap(g.applied) < len(g.plan.groups) {
@@ -221,6 +222,9 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 		}
 		g.pageBytes = min(g.pageBytes, available/2)
 		g.frontier.Limit = available - g.pageBytes
+	}
+	if !g.lanesFit() {
+		clear(g.answer.lanes[:])
 	}
 	g.frontier.Trim()
 	if g.frontier.Charge == nil {
