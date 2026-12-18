@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync/atomic"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -58,6 +59,25 @@ type OrderedPages struct {
 	sortedRun     spillRun
 	at, skip      int
 	budget        PageBudget
+	shared        bool
+	carrier       *OrderedPages
+}
+
+// A single transferable set of arrays across all plans keeps a medium sort
+// from growing its arrays on every execution without pinning them per plan.
+// Only a sort that previously overflowed its private allowance tries to
+// borrow the slot. Neither contention nor an empty slot blocks execution.
+const sharedSortBytes = 512 << 10
+
+var sharedSort atomic.Pointer[OrderedPages]
+
+func (o *OrderedPages) borrowScratch() {
+	if scratch := sharedSort.Swap(nil); scratch != nil {
+		o.rows, o.buf = scratch.rows, scratch.buf
+		o.arena, o.spare = scratch.arena, scratch.spare
+		*scratch = OrderedPages{}
+		o.carrier = scratch
+	}
 }
 
 // Add consumes a borrowed page. Bind parameters, execution options and the
@@ -75,6 +95,9 @@ func (o *OrderedPages) Add(s *Statement, e *Exec, seg *store.Segment, args []any
 		}
 		if err := s.bind(args); err != nil {
 			return err
+		}
+		if o.shared {
+			o.borrowScratch()
 		}
 		o.statement, o.exec = s, e
 		o.skip = s.offset
@@ -332,7 +355,8 @@ func (o *OrderedPages) ResetForReuse(maxBytes int64) error {
 			n = readReuseAdd(n, int64(cap(arena.bytes)))
 			n = readReuseAdd(n, readReuseStatementSliceBytes(arena.heads))
 		}
-		if n >= 0 && n <= maxBytes {
+		share := n > maxBytes && n >= 64<<10 && n <= sharedSortBytes
+		if n >= 0 && (n <= maxBytes || share) {
 			next.rows = scrubReadReuseSlice(o.rows)
 			next.buf = scrubReadReuseSlice(o.buf)
 			// A rewind alone leaves scalar pointers into superseded byte
@@ -341,6 +365,19 @@ func (o *OrderedPages) ResetForReuse(maxBytes int64) error {
 			next.arena.bytes = o.arena.bytes[:0]
 			next.spare.heads = scrubReadReuseSlice(o.spare.heads)
 			next.spare.bytes = o.spare.bytes[:0]
+			if share {
+				if sharedSort.Load() == nil {
+					clear(next.arena.bytes[:cap(next.arena.bytes)])
+					clear(next.spare.bytes[:cap(next.spare.bytes)])
+					slot := o.carrier
+					if slot == nil {
+						slot = new(OrderedPages)
+					}
+					*slot = next
+					sharedSort.CompareAndSwap(nil, slot)
+				}
+				next = OrderedPages{shared: true}
+			}
 		}
 	}
 	*o = next

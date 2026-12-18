@@ -215,6 +215,34 @@ func TestProcedureMultipleResultsZeroAlloc(t *testing.T) {
 	assertZeroAllocs(t, "prepared CALL with three exported cursors", 100, run)
 }
 
+func runProcedureReport(b *testing.B, s *Session, p *Prepared, c *Cursor) {
+	ctx := b.Context()
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		b.Fatal(err)
+	}
+	if err := p.QueryInto(ctx, nil, c); err != nil {
+		b.Fatal(err)
+	}
+	for i, n := range [...]int{1, 2, 0, 2} {
+		seen := 0
+		for c.Next() {
+			seen++
+		}
+		if seen != n {
+			b.Fatalf("set %d returned %d rows, want %d", i, seen, n)
+		}
+		if ok, err := c.NextResultSet(); err != nil || ok != (i < 3) {
+			b.Fatal(i, err)
+		}
+	}
+	if err := c.Close(); err != nil {
+		b.Fatal(err)
+	}
+	if err := s.Rollback(ctx); err != nil {
+		b.Fatal(err)
+	}
+}
+
 func BenchmarkProcedureMultipleResults(b *testing.B) {
 	s := resultsSession(b)
 	ctx := b.Context()
@@ -226,24 +254,80 @@ func BenchmarkProcedureMultipleResults(b *testing.B) {
 	var c Cursor
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := s.Begin(ctx, TxOptions{}); err != nil {
-			b.Fatal(err)
-		}
-		if err := p.QueryInto(ctx, nil, &c); err != nil {
-			b.Fatal(err)
-		}
-		for i := 0; i < 4; i++ {
-			for c.Next() {
+		runProcedureReport(b, s, p, &c)
+	}
+}
+
+// Measure the first execution on a new session, excluding DDL and preparation.
+func BenchmarkProcedureMultipleResultsCold(b *testing.B) {
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		s := NewMemorySession()
+		for _, ddl := range resultDDL {
+			if _, err := s.Exec(ctx, ddl); err != nil {
+				b.Fatal(err)
 			}
-			if ok, err := c.NextResultSet(); err != nil || ok != (i < 3) {
-				b.Fatal(i, err)
+		}
+		p, err := s.Prepare(ctx, callTickets)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		var c Cursor
+		b.StartTimer()
+		runProcedureReport(b, s, p, &c)
+		b.StopTimer()
+		if err := p.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+}
+
+// Cross the registry's inline capacity and close another connection while
+// the first still owns its snapshots. Each session reuses the same names.
+func TestProcedureMultipleResultsRegistryGrowth(t *testing.T) {
+	ctx := t.Context()
+	sessions := []*Session{resultsSession(t), resultsSession(t)}
+	var c Cursor
+	for _, s := range sessions {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{callTickets, "CALL list_tickets('other',NULL,NULL)"} {
+			if err := s.QueryInto(ctx, q, nil, &c); err != nil {
+				t.Fatal(err)
+			}
+			if !c.Next() {
+				t.Fatal("missing CALL result")
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := sessions[1].Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ids_cursor", "other"} {
+		if err := sessions[0].QueryInto(ctx, "FETCH ALL FROM "+name, nil, &c); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []int64{1, 2} {
+			if !c.Next() {
+				t.Fatal("missing row", name, want)
+			}
+			if got, ok := c.Cell(0).Int64(); !ok || got != want {
+				t.Fatal(name, got, want)
 			}
 		}
 		if err := c.Close(); err != nil {
-			b.Fatal(err)
-		}
-		if err := s.Rollback(ctx); err != nil {
-			b.Fatal(err)
+			t.Fatal(err)
 		}
 	}
 }

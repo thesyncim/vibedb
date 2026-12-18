@@ -29,15 +29,19 @@ type descriptor struct {
 	Schema    []query.OutputColumn
 }
 type remoteServer struct {
-	db       DB
-	plans    map[uint32]*Prepared
-	next     uint32
-	args     []any
-	slots    []bindSlot
-	rows     Cursor
-	schema   []query.OutputColumn
-	lastSQL  string
-	expected packet
+	db        DB
+	plans     map[uint32]*Prepared
+	next      uint32
+	args      []any
+	slots     []bindSlot
+	rows      Cursor
+	schema    []query.OutputColumn
+	lastSQL   string
+	expected  packet
+	fetchBuf  [64]byte
+	schemaBuf [4]query.OutputColumn
+	preview   bool
+	offered   byte
 }
 
 // ServeRemote owns conn and a dedicated, already authorized session until
@@ -58,6 +62,8 @@ func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	s := remoteServer{db: db, plans: make(map[uint32]*Prepared)}
+	s.expected = s.fetchBuf[:0]
+	s.schema = s.schemaBuf[:0]
 	defer s.rows.Close()
 	var req, out packet
 	for first := true; ; first = false {
@@ -111,8 +117,29 @@ func (s *remoteServer) dispatch(ctx context.Context, op byte, in, out packet) (p
 	// Exported portals are already transaction-scoped. Keep the CALL lease
 	// only until the next request, so an exact FETCH can advance the existing
 	// result without compiling SQL. All other frames release it first.
-	if len(s.expected) != 0 {
-		match := op == queryOp && bytes.Equal(in, s.expected)
+	tag := op >> 4
+	op &= 15
+	if op < helloOp || op > cancelJobOp ||
+		tag == 1 && op != queryOp && op != releaseOp ||
+		tag > 1 && (tag-1 > s.offered || op == helloOp || len(s.expected) == 0) {
+		return out, ErrRemoteProtocol
+	}
+	s.preview = tag != 0
+	// Closing another statement while the CALL cursor is open must retain
+	// its pending lease. Such a release carries no acknowledgement.
+	if len(s.expected) != 0 && !(op == releaseOp && tag == 0 && s.offered > 0) {
+		if tag > 1 {
+			if !s.rows.ConsumeResultSets(int(tag - 1)) {
+				return out, ErrRemoteProtocol
+			}
+			s.expected = s.expected[:0]
+			var buf [8]string
+			if names := s.rows.AppendResultSetNames(buf[:0]); len(names) > 0 && len(names[0]) <= 2048 {
+				s.expected = s.expected.fetchRequest(names[0])
+			}
+		}
+		s.offered = 0
+		match := len(s.expected) > 0 && op == queryOp && bytes.Equal(in, s.expected)
 		s.expected = s.expected[:0]
 		if match {
 			ok, err := s.rows.NextResultSet()
@@ -140,6 +167,8 @@ func (s *remoteServer) dispatch(ctx context.Context, op byte, in, out packet) (p
 			return out, ErrRemoteProtocol
 		}
 		switch op {
+		case helloOp:
+			return append(out, remotePreview), nil
 		case commitOp:
 			return out, s.db.Commit(ctx)
 		case rollbackOp:
@@ -291,16 +320,7 @@ func (s *remoteServer) encodeRows(out packet, describe, initial bool) (packet, e
 	if describe {
 		s.schema = s.rows.AppendBorrowedSchema(s.schema[:0])
 		defer clear(s.schema)
-		out = out.uint(uint32(len(names)))
-		for _, name := range names {
-			out = out.text(name)
-		}
-		out = out.uint(uint32(len(s.schema)))
-		for _, col := range s.schema {
-			out = out.text(col.Header).uint(col.Ordinal)
-			out = binary.LittleEndian.AppendUint16(out, uint16(col.Type))
-			out = append(out, byte(col.Reduction), byte(col.Representation), byte(col.TimestampKind), boolByte(col.IsTimestamp))
-		}
+		out = out.description(names, s.schema)
 	}
 	offset := len(out)
 	out = out.uint(0)
@@ -324,8 +344,7 @@ func (s *remoteServer) encodeRows(out packet, describe, initial bool) (packet, e
 		}
 	}
 	binary.LittleEndian.PutUint32(out[offset:], uint32(count))
-	// Ordinary query frames stay unchanged. Send only the portal names,
-	// never all their rows. Each subsequent FETCH has its own frame budget.
+	// Every portal remains fetchable independently of the preview budget.
 	var buf [8]string
 	if names := s.rows.AppendResultSetNames(buf[:0]); len(names) > 0 {
 		if len(names[0]) <= 2048 {
@@ -335,6 +354,9 @@ func (s *remoteServer) encodeRows(out packet, describe, initial bool) (packet, e
 			out = out.uint(uint32(len(names)))
 			for _, name := range names {
 				out = out.text(name)
+			}
+			if s.preview && len(s.expected) > 0 {
+				out = s.previews(out, len(names))
 			}
 		}
 	}

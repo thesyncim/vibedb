@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -1266,7 +1267,16 @@ func (c *Cursor) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 		c.ownsPrepared = true
 	}
 	if c.rows != nil && c.rows.resultColumns != nil {
-		return append(dst, c.rows.schema...)
+		start := len(dst)
+		dst = append(dst, c.rows.schema...)
+		// A remote result set may borrow its headers from the current
+		// network frame. Owned schemas outlive both NextResultSet and Close.
+		if c.prepared.backend != nil {
+			for i := start; i < len(dst); i++ {
+				dst[i].Header = strings.Clone(dst[i].Header)
+			}
+		}
+		return dst
 	}
 	return c.prepared.AppendSchema(dst)
 }

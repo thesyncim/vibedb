@@ -235,3 +235,34 @@ func TestOrderedPagesReuseCapacity(t *testing.T) {
 		t.Fatal("retained oversized buffers")
 	}
 }
+
+func TestOrderedPagesSharedScratch(t *testing.T) {
+	old := sharedSort.Swap(nil)
+	defer sharedSort.Store(old)
+	v := scalar{raw: []byte("sensitive")}
+	bytes := make([]byte, 128<<10)
+	bytes[len(bytes)-1] = 1
+	pages := OrderedPages{rows: []fileRow{{values: []scalar{v}}}, arena: fileArena{heads: []scalar{v}, bytes: bytes}, statement: &Statement{}}
+	if err := pages.ResetForReuse(64 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if pages.arena.bytes != nil || pages.rows != nil || !pages.shared {
+		t.Fatal("oversized sort retained by plan")
+	}
+	pages.borrowScratch()
+	if pages.carrier == nil || pages.arena.bytes[:cap(bytes)][len(bytes)-1] != 0 || pages.arena.heads[:1][0].raw != nil || pages.rows[:1][0].values != nil {
+		t.Fatal("scratch did not clear payload and pointers")
+	}
+	var other OrderedPages
+	other.borrowScratch()
+	if other.carrier != nil {
+		t.Fatal("scratch borrowed twice")
+	}
+	pages.arena.bytes = make([]byte, sharedSortBytes+1)
+	if err := pages.ResetForReuse(64 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if sharedSort.Load() != nil || pages.carrier != nil || pages.shared {
+		t.Fatal("scratch over global bound")
+	}
+}

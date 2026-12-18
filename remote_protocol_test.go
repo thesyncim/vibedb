@@ -1,10 +1,12 @@
 package vibedb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,4 +118,37 @@ func FuzzRemoteBind(f *testing.F) {
 			t.Fatal("invalid consumption")
 		}
 	})
+}
+
+func TestRemoteInvalidPreviewTags(t *testing.T) {
+	s := remoteServer{db: OpenMemory()}
+	defer s.db.Close()
+	request := packet(nil).uint(0).text("CREATE TABLE scores (id INTEGER PRIMARY KEY)").uint(0)
+	for _, op := range []byte{0x10 | execOp, 0x20 | execOp, 0x20 | queryOp, 0x10 | helloOp, 0x10, 0x1f} {
+		if _, err := s.dispatch(t.Context(), op, request, nil); !errors.Is(err, ErrRemoteProtocol) {
+			t.Fatalf("opcode %x: %v", op, err)
+		}
+	}
+	if tables, err := s.db.Tables(t.Context()); err != nil || len(tables) != 0 {
+		t.Fatal(tables, err)
+	}
+}
+
+func TestRemoteFragmentedReply(t *testing.T) {
+	for _, split := range []int{1, remoteHeader, remoteHeader + 3, 128, 4096} {
+		a, b := net.Pipe()
+		frame := packet(nil).start(3).text(strings.Repeat("x", 4096))
+		binary.LittleEndian.PutUint32(frame[4:], uint32(len(frame)-remoteHeader))
+		go func() {
+			defer a.Close()
+			a.Write(frame[:split])
+			a.Write(frame[split:])
+		}()
+		var scratch packet
+		code, body, err := scratch.readFrame(b, true)
+		b.Close()
+		if err != nil || code != 3 || !bytes.Equal(body, frame[remoteHeader:]) {
+			t.Fatal(split, code, len(body), err)
+		}
+	}
 }

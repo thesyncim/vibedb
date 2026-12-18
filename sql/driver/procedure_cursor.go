@@ -26,6 +26,10 @@ type portalPrefix struct {
 
 var portalPrefixes = sync.Pool{New: func() any { return new(portalPrefix) }}
 
+// Fresh calls can reuse a single closed cursor and its bounded buffers.
+// Multi-cursor calls keep their own slot array to avoid pool contention.
+var singlePortalSlots = sync.Pool{New: func() any { return new([1]procedurePortal) }}
+
 type procedurePortal struct {
 	prefix              *portalPrefix
 	spill, spareSpool   *query.PortalSpool
@@ -71,6 +75,7 @@ func (p *procedurePortal) Close() error {
 	p.releasePrefix()
 	var err error
 	if p.spill != nil {
+		clear(p.cells[:cap(p.cells)])
 		err = p.spill.Close()
 		p.spareSpool = p.spill
 		p.cells = nil
@@ -118,7 +123,20 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 		return &wasmFuncError{"42804", "cursor requires a projection"}
 	}
 	if p == nil {
-		s.slots = append(s.slots, procedurePortal{})
+		if cap(s.slots) == 0 && s.Registry != nil && s.Registry.buffers != nil {
+			// Detach while a CALL is active so nested calls cannot alias it.
+			b := s.Registry.buffers
+			slots := b.slots
+			b.slots = nil
+			if slots == nil {
+				slots = new([4]procedurePortal)
+			}
+			s.slots = slots[:1]
+		} else if cap(s.slots) == 0 {
+			s.slots = singlePortalSlots.Get().(*[1]procedurePortal)[:]
+		} else {
+			s.slots = append(s.slots, procedurePortal{})
+		}
 		p = &s.slots[len(s.slots)-1]
 	}
 	if r := s.Registry; r != nil && cap(p.columns) == 0 && len(r.spare) > 0 {
@@ -126,6 +144,23 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 		*p = r.spare[last]
 		r.spare[last] = procedurePortal{}
 		r.spare = r.spare[:last]
+	}
+	// Allocate tiny cell storage only with the first projection. A reused
+	// projection with no cells already outgrew it and goes straight to
+	// the pooled prefix on its next row.
+	if cap(p.columns) == 0 && len(columns) <= 2 && len(schema) <= 2 {
+		small := new(struct {
+			columns [2]string
+			schema  [2]query.OutputColumn
+			name    [40]byte
+			cells   [4]query.Cell
+			data    [64]byte
+		})
+		p.columns = small.columns[:0]
+		p.schema = small.schema[:0]
+		p.namebuf = small.name[:0]
+		p.cells = small.cells[:0]
+		p.data = small.data[:0]
 	}
 	// Once this projection would exceed the shared memory threshold,
 	// migrate its prefix exactly once and write the remaining rows directly.
@@ -158,6 +193,7 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 	}
 	if p.spill != nil {
 		p.releasePrefix()
+		clear(p.cells[:cap(p.cells)])
 		p.cells = nil
 		return p.spill.Seal()
 	}
@@ -167,19 +203,13 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) error {
 	columns := p.columns
 	start := len(p.cells)
-	if p.spill == nil && start+len(columns) > cap(p.cells) {
-		if cap(p.cells) == 0 && len(columns) <= 2 && p.spareSpool == nil {
-			small := new(struct {
-				cells [4]query.Cell
-				data  [64]byte
-			})
-			p.cells = small.cells[:0]
-			p.data = small.data[:0]
-		} else if p.prefix == nil && start+len(columns) <= 256 {
-			p.prefix = portalPrefixes.Get().(*portalPrefix)
-			p.cells = append(p.prefix.cells[:0], p.cells...)
-			p.data = p.prefix.data[:0]
-		}
+	if p.spill == nil && start+len(columns) > cap(p.cells) && p.prefix == nil && start+len(columns) <= 256 {
+		p.prefix = portalPrefixes.Get().(*portalPrefix)
+		// Narrow portal metadata can still own the old cell array.
+		old := p.cells
+		p.cells = append(p.prefix.cells[:0], old...)
+		clear(old)
+		p.data = p.prefix.data[:0]
 	}
 	onDisk := p.spill != nil && p.spill.Spilled()
 	for i := range columns {
@@ -244,7 +274,17 @@ func (s *ProcedureCursors) ResetCursors() {
 	for i := range s.slots {
 		s.closePortal(&s.slots[i])
 	}
-	if cap(s.slots) > 4 {
+	if cap(s.slots) == 1 {
+		// Generated names can still be borrowed by output parameters.
+		s.slots[0].namebuf = nil
+		singlePortalSlots.Put((*[1]procedurePortal)(s.slots))
+		s.slots = nil
+	} else if cap(s.slots) == 4 && s.Registry != nil && s.Registry.buffers != nil {
+		slots := (*[4]procedurePortal)(s.slots[:4])
+		clear(slots[:])
+		s.Registry.buffers.slots = slots
+		s.slots = nil
+	} else if cap(s.slots) > 4 {
 		s.slots = nil
 	}
 	s.depth = 0

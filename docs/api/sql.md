@@ -166,9 +166,15 @@ func readReport(ctx context.Context, db vibedb.DB, visit func(int, *vibedb.Curso
 
 A procedure finishes building its cursor snapshot at `OPEN`. Eligible
 [local cursor queries](../reference/sql.md#cursors-records-and-output-parameters)
-read their sources in pages. The native TCP client requests each subsequent
-set separately. The Go
-SQL adapter provides `sql.Rows.NextResultSet()` and reports errors through
+read their sources in pages. When both peers support it, the native TCP
+server includes up to 8 KiB of complete, consecutive result sets in the
+`CALL` reply. `NextResultSet` reads these locally. The next request tells
+the server how many sets the client advanced through. Closing early leaves
+the rest at their original positions. Starting with the first set that
+doesn't fit, each subsequent set uses a separate `FETCH`. Spilled results
+and explicit result quotas also use `FETCH`.
+
+The Go SQL adapter provides `sql.Rows.NextResultSet()` and reports errors through
 `rows.Err()`. Closing the result early leaves unfetched cursors available
 until the transaction ends. For incremental reads within a single large
 set, close the initial result and use `FETCH FORWARD 100 FROM invoice_ids`.

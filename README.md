@@ -149,8 +149,9 @@ Use [cursors and records](docs/reference/sql.md#cursors-records-and-output-param
 to process rows and return a summary through `OUT` or `INOUT` parameters.
 A procedure can also [return multiple result sets](docs/reference/sql.md#returning-multiple-result-sets)
 through transaction-scoped cursors. Native and Go SQL clients can advance
-with `NextResultSet`. Simple local projections build their snapshots in
-pages and spill large results to temporary files.
+with `NextResultSet`. Native TCP can return small result sets with the
+`CALL` reply. Local cursors page eligible scans, joins, aggregates and
+windows during `OPEN`. Large snapshots spill to temporary files.
 Use `FETCH FORWARD` to read a large result in batches.
 RF3 commits the statement and its trigger effects atomically across groups.
 

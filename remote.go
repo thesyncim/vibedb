@@ -29,8 +29,12 @@ type Remote struct {
 	decoded          []byte
 	portalData       []byte
 	portals          []string
-	results          []remotePlan
+	readScratch      *remoteReadScratch
+	portalScratch    *remotePortalScratch
 	ordinal          int
+	preview          bool
+	previewData      packet
+	consumed         byte
 }
 
 var _ DB = (*Remote)(nil)
@@ -45,10 +49,12 @@ func OpenRemote(ctx context.Context, conn net.Conn) (*Remote, error) {
 	r := &Remote{conn: conn, plans: make(map[*remotePlan]struct{})}
 	r.direct.owner = r
 	r.direct.handle = driver.NewBackendPrepared(&r.direct)
-	if _, err := r.call(ctx, r.send.start(helloOp)); err != nil {
+	hello, err := r.call(ctx, r.send.start(helloOp))
+	if err != nil {
 		r.abort(err)
 		return nil, err
 	}
+	r.preview = len(hello) > 0 && hello[0]&remotePreview != 0
 	return r, nil
 }
 
@@ -120,6 +126,10 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 		}
 		r.watch <- done
 	}
+	if r.preview && r.active == nil && (op == queryOp || r.consumed > 0 || op == releaseOp) {
+		p[3] |= (1 + r.consumed) << 4
+		r.consumed = 0
+	}
 	err := p.send(r.conn)
 	var status byte
 	var body packet
@@ -128,7 +138,7 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 		if op == queryOp {
 			dst = &r.data
 		}
-		status, body, err = dst.receive(r.conn)
+		status, body, err = dst.readFrame(r.conn, true)
 	}
 	if done != nil && <-r.finished {
 		err = ctx.Err()
@@ -194,7 +204,8 @@ func (r *Remote) Close() error {
 	r.recv = nil
 	r.result = query.Result{}
 	r.cells = nil
-	r.decoded, r.portalData, r.portals, r.results = nil, nil, nil, nil
+	r.decoded, r.portalData, r.portals, r.previewData = nil, nil, nil, nil
+	r.releaseScratch()
 	return err
 }
 func (r *Remote) control(ctx context.Context, p packet) error {
@@ -346,12 +357,14 @@ func (p *remotePlan) Exec(ctx context.Context, args []any) (Result, error) {
 	return Result{RowsAffected: int64(binary.LittleEndian.Uint64(b))}, nil
 }
 
-func (p *remotePlan) describe(b *packet) bool {
+func (p *remotePlan) describe(b *packet, borrow bool) bool {
 	n := int(b.u32())
 	if n < 0 || n > 65535 {
 		return false
 	}
 	if cap(p.Names) < n {
+		// The inline scratch may outlive the larger replacement.
+		clear(p.Names)
 		p.Names = make([]string, n)
 	}
 	if n < len(p.Names) {
@@ -360,7 +373,9 @@ func (p *remotePlan) describe(b *packet) bool {
 	p.Names = p.Names[:n]
 	for i := range p.Names {
 		v := b.bytes()
-		if string(v) != p.Names[i] {
+		if borrow {
+			p.Names[i] = byteview.String(v)
+		} else if string(v) != p.Names[i] {
 			p.Names[i] = string(v)
 		}
 	}
@@ -369,6 +384,7 @@ func (p *remotePlan) describe(b *packet) bool {
 		return false
 	}
 	if cap(p.Schema) < n {
+		clear(p.Schema)
 		p.Schema = make([]query.OutputColumn, n)
 	}
 	if n < len(p.Schema) {
@@ -379,7 +395,9 @@ func (p *remotePlan) describe(b *packet) bool {
 		c := &p.Schema[i]
 		v := b.bytes()
 		// Header and name usually encode the same immutable text.
-		if i < len(p.Names) && string(v) == p.Names[i] {
+		if borrow {
+			c.Header = byteview.String(v)
+		} else if i < len(p.Names) && string(v) == p.Names[i] {
 			c.Header = p.Names[i]
 		} else if string(v) != c.Header {
 			c.Header = string(v)
@@ -398,6 +416,9 @@ func (p *remotePlan) describe(b *packet) bool {
 	return *b != nil
 }
 func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Cursor, error) {
+	if p.owner.readScratch == nil && p.owner.conn != nil {
+		p.owner.initReadScratch()
+	}
 	b, err := p.execute(ctx, queryOp, args)
 	if err != nil {
 		return query.Cursor{}, err
@@ -408,7 +429,7 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 	r := p.owner
 	r.decoded = r.decoded[:0]
-	if p.ID == 0 && !p.describe(&b) {
+	if p.ID == 0 && !p.describe(&b, !initial) {
 		return query.Cursor{}, r.abort(ErrRemoteProtocol)
 	}
 	rows, n := int(b.u32()), len(p.Names)
@@ -445,23 +466,39 @@ func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 		if !initial || count == 0 || count > 8 || rows != 1 || r.state != driver.SessionInTransaction {
 			return query.Cursor{}, r.abort(ErrRemoteProtocol)
 		}
-		// The suffix declares its own cardinality and occupies the rest
-		// of the frame. Reserve it once, before taking any borrowed views.
-		if cap(r.portals) < int(count) {
-			r.portals = make([]string, 0, count)
-		}
-		if len(r.results) < int(count) {
-			results := make([]remotePlan, count)
-			copy(results, r.results)
-			r.results = results
-		}
-		if cap(r.portalData) < len(b) {
-			r.portalData = make([]byte, 0, len(b))
-		}
+		// Names outlive the frame on fallback FETCH. Copy just their bytes.
+		names := b
+		size := 0
 		for range count {
 			name := b.bytes()
 			if len(name) == 0 {
 				return query.Cursor{}, r.abort(ErrRemoteProtocol)
+			}
+			size += len(name)
+		}
+		if len(b) > 0 {
+			if !r.preview || len(b) > previewBudget {
+				return query.Cursor{}, r.abort(ErrRemoteProtocol)
+			}
+			r.previewData = b
+			for i := uint32(0); len(b) > 0; i++ {
+				if i >= count || len(b.bytes()) == 0 {
+					return query.Cursor{}, r.abort(ErrRemoteProtocol)
+				}
+			}
+		}
+		if r.portalScratch == nil {
+			r.initPortalScratch()
+		}
+		if cap(r.portalData) < size {
+			r.portalData = make([]byte, 0, size)
+		}
+		for range count {
+			name := names.bytes()
+			for _, old := range r.portals {
+				if string(name) == old {
+					return query.Cursor{}, r.abort(ErrRemoteProtocol)
+				}
 			}
 			start := len(r.portalData)
 			r.portalData = append(r.portalData, name...)
@@ -489,13 +526,21 @@ func (p *remotePlan) FetchResultSet(ctx context.Context, name string) (query.Cur
 	if r.ordinal >= len(r.portals) {
 		return query.Cursor{}, nil, nil, ErrRemoteProtocol
 	}
-	next := &r.results[r.ordinal]
-	next.owner = r
+	next := &r.portalScratch.next
 	r.ordinal++
 	r.active = nil
 	clear(r.cells)
 	clear(r.result.Columns)
-	b, err := r.call(ctx, r.send.start(queryOp).fetchRequest(name))
+	var b packet
+	var err error
+	if len(r.previewData) != 0 {
+		if err = ctx.Err(); err == nil {
+			b = r.previewData.bytes()
+			r.consumed++
+		}
+	} else {
+		b, err = r.call(ctx, r.send.start(queryOp).fetchRequest(name))
+	}
 	var cur query.Cursor
 	if err == nil {
 		cur, err = next.decodeRows(b, false)
@@ -510,33 +555,37 @@ func (p *remotePlan) ReleaseRows() error {
 	r.portals = r.portals[:0]
 	r.portalData = r.portalData[:0]
 	if cap(r.portalData) > 65536 {
-		r.portalData = nil
+		r.portalData = r.portalScratch.data[:0]
 	}
 	if cap(r.decoded) > 1<<20 {
-		r.decoded = nil
+		r.decoded = r.readScratch.decoded[:0]
 	}
-	for i := range r.ordinal {
-		d := &r.results[i]
-		n := 0
-		for _, name := range d.Names {
-			n += len(name)
+	// The descriptor borrows strings from the current wire frame. Drop
+	// all references before releasing or replacing the frame.
+	if b := r.portalScratch; b != nil {
+		d := &b.next
+		clear(d.Names)
+		clear(d.Schema)
+		if cap(d.Names) > 256 {
+			d.Names = b.names[:0]
 		}
-		for _, column := range d.Schema {
-			n += len(column.Header)
-		}
-		if n > 64<<10 || cap(d.Names) > 256 || cap(d.Schema) > 256 {
-			r.results[i] = remotePlan{owner: r}
+		if cap(d.Schema) > 256 {
+			d.Schema = b.schema[:0]
 		}
 	}
 	r.ordinal = 0
+	r.previewData = nil
 	r.active = nil
 	clear(r.cells)
 	clear(r.result.Columns)
 	if cap(r.data) > 1<<20 {
-		r.data = nil
+		r.data = r.readScratch.data[:0]
+	}
+	if cap(r.result.Columns) > 256 {
+		r.result.Columns = r.readScratch.columns[:0]
 	}
 	if cap(r.cells) > 16384 {
-		r.cells = nil
+		r.cells = r.readScratch.cells[:0]
 	}
 	return nil
 }
