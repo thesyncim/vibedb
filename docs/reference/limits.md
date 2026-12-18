@@ -41,11 +41,11 @@ library session has no node memory plan.
   explicit watermark.
 - On the gateway, set `-min-free-disk-bytes` to reserve disk headroom.
   It defaults to zero, which disables the check.
-- On `serve-node` and `serve-rf3`, the disk guard is on by default. It
-  refuses writes below 256 MiB free (`-disk-min-free-bytes`) or above
-  92% used (`-disk-hard-reserve-pct`), and reports soft pressure from
-  85% used (`-disk-soft-pressure-pct`). `-min-free-disk-bytes` is a
-  legacy alias for the byte floor.
+- On `serve-node` and `serve-rf3`, the disk guard is on by default.
+  From 85% used (`-disk-soft-pressure-pct`) it refuses bulk and backup
+  writes. Below 256 MiB free (`-disk-min-free-bytes`) or from 92% used
+  (`-disk-hard-reserve-pct`) it also refuses user writes and DDL.
+  `-min-free-disk-bytes` is a legacy alias for the byte floor.
 
 ### When the server refuses work
 
@@ -70,7 +70,7 @@ Go memory still held by the runtime plus mapped off-heap arenas.
 | ---: | --- | --- |
 | 35% | SQL reads | Enforced as query budgets grow |
 | 30% | Page cache | Table grants can exceed this share |
-| 15% | Raft | Enforced. Each hosted group reserves 512 KiB when it opens, then proposals reserve while Raft buffers them. |
+| 15% | Raft | Each hosted group reserves 512 KiB when it opens. That reservation always succeeds, so a restart can reopen every group. Proposals then reserve while Raft buffers them, and a full share refuses the proposal. |
 | 10% | Connections | Enforced. Each PostgreSQL session reserves 256 KiB at startup, then its retained statement and portal bytes. A full share refuses the session with `53200`. |
 | 10% | Headroom | Never charged |
 
@@ -161,14 +161,14 @@ can produce many runs even if the final result contains few rows.
 | Intermediate results / join pairs / heap work / exact aggregates | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
 | Recursive CTE | 1,000 iterations, 100,000 rows, 64 MiB | default |
 | Set-operation tree (`UNION`, `INTERSECT`, `EXCEPT`) | 1,000,000 rows, 64 MiB, depth 256, 4,096 nodes | default |
-| SQL text / placeholders / depth / clause list | 16 MiB / 65,536 `?` or 65,535 `$n` / 64 (subquery 32) / 1,024 | hard |
+| SQL text / placeholders / depth / clause list | 16 MiB / 65,536 `?`, or `$n` up to `$65535` through `database/sql` / 64 (subquery 32) / 1,024 | hard |
 | `database/sql` single param / all params / savepoints | 4 MiB / 16 MiB / 64 | hard |
 
 ### Transaction size
 
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
-| File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. | hard |
+| File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Columnar tables keep their own single-step bounds. | hard |
 | RF3 cluster | 256 distinct row mutations per table per shard group. A default `COPY FROM STDIN` past it returns `54000` and commits nothing. | hard |
 | Savepoints per transaction | 64 | hard |
 

@@ -14,11 +14,11 @@ as in `"a1"`.
 | Difference | What happens |
 | --- | --- |
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
-| Dates and UUIDs | `DATE`, `TIMESTAMP`, `UUID` and similar columns store text and accept any string. |
+| Dates and UUIDs | `DATE`, `TIME`, `UUID` and `INTERVAL` columns store text and accept any string. `TIMESTAMP` and `TIMESTAMPTZ` columns reject text that is not a timestamp. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
 | Aggregate arguments | `SUM(balance * 2)` returns `0A000`. Aggregate a column, or compute the expression in a subquery first. |
 | `current_date` | Write `current_date()`. The bare word is read as a column name. |
-| Memory sessions | Role DDL and `ALTER TABLE ... ADD` of a foreign key need a file catalog. |
+| Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. `DROP TABLE ... CASCADE` does not drop a referencing foreign key in memory. Drop the child table first. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
 Check the [limits](#limits-and-unsupported-families) before migrating.
@@ -108,8 +108,15 @@ CREATE INDEX accounts_bio_tin ON accounts(bio) USING tin;
 **Check text semantics before migrating.** The declarations `DATE`,
 `TIME`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`,
 `BYTEA`, `INET`, `CIDR`, `MACADDR` and `XML` all store JSON strings.
-Writes accept arbitrary strings. Comparisons and ordering use text rules.
-Use [input validation](#validate-text-before-conversion) where available.
+Comparisons and ordering use text rules.
+
+Only `TIMESTAMP` and `TIMESTAMPTZ` check what you write. They reject
+text that is not a timestamp with `invalid input syntax for type
+timestamp` and store the value in UTC with microseconds:
+`'2026-01-02 03:04:05+02'` reads back as `2026-01-02T01:04:05.000000Z`.
+`DATE`, `TIME`, `UUID`, `INTERVAL` and `BYTEA` columns accept arbitrary
+strings. Use [input validation](#validate-text-before-conversion) where
+available.
 A `JSONB` column accepts any JSON value and preserves the written JSON text.
 
 Functions such as `now()`, `current_date()`, timestamp arithmetic with
@@ -692,7 +699,7 @@ catch an audit error after its own changes roll back.
 
 | Resource | Limit |
 | --- | --- |
-| Statement text and parameters | 16 MiB and 65,536 `?` parameters, or 32,767 `$n` parameters over PostgreSQL wire |
+| Statement text and parameters | 16 MiB. 65,536 `?` placeholders, `$n` up to `$65535` through `database/sql`, and 32,767 bound parameters per PostgreSQL wire statement |
 | Nesting | Depth 64, subqueries 32 |
 | Clause lists and savepoints | 1,024 items per list and 64 savepoints |
 | File-backed SQL writes | No row or table count limit per statement or transaction, up to 1 GiB of pending rows per table |
@@ -706,7 +713,7 @@ query grammar also includes standalone `VALUES` and `TABLE`.
 | --- | --- |
 | `REPLACE` | Specify the key and action with [ON CONFLICT](#insert-and-upsert). |
 | Server file-path `COPY` (`0A000`) | Send a stream through the PostgreSQL connection with `COPY ... FROM STDIN` or `TO STDOUT`. |
-| SQL-level `PREPARE` and `EXECUTE` (`0A000`) | Prepare through the client. PL/pgSQL dynamic SQL uses its own `EXECUTE`. |
+| SQL-level `PREPARE` and `EXECUTE` (`0A000`) | Prepare through the client. PL/pgSQL dynamic SQL uses its own `EXECUTE`. A Go session also rejects `DEALLOCATE`. |
 | Standalone `DECLARE ... CURSOR` (`0A000`) | Open a [procedure cursor](#returning-multiple-result-sets) and fetch on its transaction. |
 | `SET search_path` to another schema, or a `client_encoding` other than UTF8 (`22023`) | Keep the public namespace and UTF-8. |
 | General trigger programs | Check [supported trigger actions](#row-validation-triggers). |
