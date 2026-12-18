@@ -246,8 +246,9 @@ func resetSavepointStack[T any](stack []T) []T {
 }
 
 type postgresSession struct {
-	idleStream *distributedRowStream
-	portals    driver.PortalRegistry
+	idleStream   *distributedRowStream
+	otherStreams [3]*distributedRowStream
+	portals      driver.PortalRegistry
 	// An explicit transaction may overlap internal reads or DDL replay.
 	// Allocate each workspace only when the connection first needs it.
 	explicitTx, autocommitTx *DistributedTxWorkspace
@@ -1491,6 +1492,12 @@ func (p *postgresStatement) Close() error {
 	if idle := p.session.idleStream; idle != nil && idle.stmt == p {
 		idle.exec.Release()
 		p.session.idleStream = nil
+	}
+	for i, idle := range p.session.otherStreams {
+		if idle != nil && idle.stmt == p {
+			idle.exec.Release()
+			p.session.otherStreams[i] = nil
+		}
 	}
 	if p.pageJoin != nil {
 		p.pageJoin.Release()

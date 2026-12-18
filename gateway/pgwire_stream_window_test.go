@@ -55,6 +55,61 @@ func TestDistributedStreamWindowRanks(t *testing.T) {
 }
 func BenchmarkDistributedStreamWindow(b *testing.B) {
 	_, st := prepareStreamWindow(b)
+	benchmarkWindow(b, st)
+}
+
+func prepareLookahead(tb testing.TB) (*postgresSession, pgwire.BackendStatement) {
+	tb.Helper()
+	s, _ := prepareStreamSelect(tb, 97)
+	st, err := s.Prepare(tb.Context(), "SELECT n,LEAD(n,3,-1) OVER (ORDER BY n),SUM(n) OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) FROM messages ORDER BY n")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { st.Close() })
+	return s, st
+}
+
+func TestDistributedStreamWindowLookahead(t *testing.T) {
+	s, st := prepareLookahead(t)
+	var rows pgwire.BackendRows
+	rows.AllowStreaming(true)
+	for _, limit := range []int{1, 97, 97} {
+		if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		if !s.stmtCtxActive {
+			t.Fatal("materialized")
+		}
+		n := 0
+		for rows.Next() {
+			lead := n + 3
+			if lead >= 97 {
+				lead = -1
+			}
+			last := min(n+2, 96)
+			for i, want := range []int{n, lead, last * (last + 1) / 2} {
+				if got, ok := rows.Cell(i).Float64(); !ok || got != float64(want) {
+					t.Fatalf("row %d col %d got %v want %v", n, i, got, want)
+				}
+			}
+			n++
+			if n == limit {
+				break
+			}
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if n != limit {
+			t.Fatalf("got %d rows", n)
+		}
+	}
+}
+func BenchmarkDistributedStreamWindowLookahead(b *testing.B) {
+	_, st := prepareLookahead(b)
+	benchmarkWindow(b, st)
+}
+func benchmarkWindow(b *testing.B, st pgwire.BackendStatement) {
 	for _, tc := range []struct {
 		name   string
 		stream bool

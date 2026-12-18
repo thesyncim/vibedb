@@ -293,3 +293,20 @@ func (p *packet) bind(s *bindSlot) (any, error) {
 	}
 	return nil, ErrRemoteProtocol
 }
+
+// fetchRequest encodes the ordinary v1 direct query without constructing
+// an intermediate SQL string. Quote each embedded identifier delimiter.
+func (p packet) fetchRequest(name string) packet {
+	p = p.uint(0)
+	start := len(p)
+	p = append(p.uint(0), `FETCH ALL FROM "`...)
+	for i := 0; i < len(name); i++ {
+		p = append(p, name[i])
+		if name[i] == '"' {
+			p = append(p, '"')
+		}
+	}
+	p = append(p, '"')
+	binary.LittleEndian.PutUint32(p[start:], uint32(len(p)-start-4))
+	return p.uint(0)
+}

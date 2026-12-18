@@ -245,3 +245,43 @@ func TestDistributedStreamWorkspaceReuse(t *testing.T) {
 		})
 	}
 }
+
+func TestDistributedStreamAlternatingPlans(t *testing.T) {
+	s, _ := prepareStreamSelect(t, 17)
+	ctx := t.Context()
+	var plans [5]pgwire.BackendStatement
+	for i := range plans {
+		st, err := s.Prepare(ctx, "SELECT n FROM messages WHERE n>="+strconv.Itoa(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plans[i] = st
+	}
+	var rows pgwire.BackendRows
+	rows.AllowStreaming(true)
+	for _, i := range []int{0, 1, 2, 3, 0, 4, 2, 3, 4, 1} {
+		if err := plans[i].QueryInto(ctx, nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		if err := rows.Close(); err != nil || count != 17-i {
+			t.Fatalf("plan %d returned %d rows: %v", i, count, err)
+		}
+	}
+	for _, idle := range s.otherStreams {
+		if idle == nil || idle.dtx != nil || idle.ctx != nil || idle.snap != nil || idle.args != nil {
+			t.Fatal("expected detached workspace")
+		}
+	}
+	for _, st := range plans {
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.idleStream != nil || s.otherStreams != [3]*distributedRowStream{} {
+		t.Fatal("closed plan retained scan workspace")
+	}
+}

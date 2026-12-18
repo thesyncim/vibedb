@@ -40,8 +40,18 @@ func (e *Exec) SetSingleRow(headers []string, cells []Cell) error {
 // PortalRows copies a window of row-major cursor cells into result-owned
 // storage. An error leaves the cursor position to the caller.
 func (e *Exec) PortalRows(headers []string, cells []Cell, first, step, n int) (Cursor, error) {
+	return e.portalRows(headers, cells, nil, first, step, n)
+}
+
+// Fetch copies a disk-backed window into result-owned storage using the
+// same cancellation and result budgets as Exec.PortalRows.
+func (s *PortalSpool) Fetch(e *Exec, headers []string, first, step, n int) (Cursor, error) {
+	return e.portalRows(headers, nil, s, first, step, n)
+}
+
+func (e *Exec) portalRows(headers []string, cells []Cell, spill *PortalSpool, first, step, n int) (Cursor, error) {
 	width := len(headers)
-	if width == 0 || n < 0 || len(cells)%width != 0 || step != 1 && step != -1 {
+	if width == 0 || n < 0 || len(cells)%width != 0 || spill != nil && len(spill.cells) != width || step != 1 && step != -1 {
 		return Cursor{}, errors.New("query: invalid cursor shape")
 	}
 	rows, bytes, err := normalizeResultBudget(e.Options)
@@ -69,10 +79,19 @@ func (e *Exec) PortalRows(headers []string, cells []Cell, first, step, n int) (C
 			return Cursor{}, err
 		}
 		row := first + i*step
-		if row < 0 || row >= len(cells)/width {
-			return Cursor{}, errors.New("query: invalid cursor position")
+		var values []Cell
+		if spill != nil {
+			values, err = spill.Row(row)
+			if err != nil {
+				return Cursor{}, err
+			}
+		} else {
+			if row < 0 || row >= len(cells)/width {
+				return Cursor{}, errors.New("query: invalid cursor position")
+			}
+			values = cells[row*width : (row+1)*width]
 		}
-		for j, c := range cells[row*width : (row+1)*width] {
+		for j, c := range values {
 			if err = r.admitResultCell(c); err != nil {
 				return Cursor{}, err
 			}

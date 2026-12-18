@@ -206,7 +206,14 @@ func (o *OrderedPages) flush() error {
 
 // Next returns up to n rows. Its cursor expires at the next call.
 func (o *OrderedPages) Next(e *Exec, n int) (Cursor, bool, error) {
-	if e == nil || e != o.exec || n <= 0 {
+	return o.next(e, n, 0)
+}
+
+// next exposes up to extra rows beyond the page to the window executor.
+// Only the first n rows advance the reader. A merge keeps the overlapping
+// tail so no run is ever rewound.
+func (o *OrderedPages) next(e *Exec, n, extra int) (Cursor, bool, error) {
+	if e == nil || e != o.exec || n <= 0 || n+extra < n {
 		return Cursor{}, false, errors.New("query: invalid ordered page reader")
 	}
 	if err := cancellationError(o.manager.cancel); err != nil {
@@ -244,11 +251,9 @@ func (o *OrderedPages) Next(e *Exec, n int) (Cursor, bool, error) {
 	}
 	var page []fileRow
 	if o.merge == nil {
-		page = o.rows[o.at : o.at+min(n, len(o.rows)-o.at)]
+		page = o.rows[o.at : o.at+min(n+extra, len(o.rows)-o.at)]
 	} else {
-		clear(o.rows)
-		o.rows = o.rows[:0]
-		for o.merge.Len() > 0 && len(o.rows) < n {
+		for o.merge.Len() > 0 && len(o.rows) < n+extra {
 			c := heap.Pop(o.merge).(*rowCursor)
 			o.rows = append(o.rows, c.row)
 			if err := c.next(); err == nil {
@@ -265,7 +270,8 @@ func (o *OrderedPages) Next(e *Exec, n int) (Cursor, bool, error) {
 	if len(page) == 0 {
 		return Cursor{}, false, nil
 	}
-	o.at += len(page)
+	consumed := min(n, len(page))
+	o.at += consumed
 	e.Result.beginResultBudget(e.Result.resultRowsLimit, e.Result.resultBytesLimit)
 	var err error
 	e.Result, err = o.p.fileRowResultInto(e.Result, page, e.Options.Cancel)
@@ -275,7 +281,12 @@ func (o *OrderedPages) Next(e *Exec, n int) (Cursor, bool, error) {
 	if err = o.budget.Admit(&e.Result); err != nil {
 		return Cursor{}, false, err
 	}
-	skip := min(o.skip, len(page))
+	if o.merge != nil {
+		remaining := copy(o.rows, o.rows[consumed:])
+		clear(o.rows[remaining:])
+		o.rows = o.rows[:remaining]
+	}
+	skip := min(o.skip, consumed)
 	o.skip -= skip
 	return Cursor{res: &e.Result, cur: -1, left: -1, skip: skip}, true, nil
 }

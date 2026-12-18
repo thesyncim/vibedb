@@ -193,7 +193,7 @@ func (p *sqlPlan) QuerySnapshot(ctx context.Context, args []any) (query.Cursor, 
 		return query.Cursor{}, err
 	}
 	if p.owner.session.portals.Mark() > mark {
-		p.sets = p.owner.session.portals.NamesSince(mark)
+		p.sets = p.owner.session.portals.AppendBorrowedNamesSince(p.sets[:0], mark)
 	}
 	p.owner.current = p
 	return p.rows.Snapshot(), nil
@@ -205,19 +205,25 @@ func (p *sqlPlan) FetchResultSet(ctx context.Context, name string) (query.Cursor
 	if err := p.rows.Close(); err != nil {
 		return query.Cursor{}, nil, nil, err
 	}
-	f, err := p.owner.session.preparePortal(driver.PortalCommand{Name: name, All: true})
+	// The outstanding result holds SQLSession.current until ReleaseRows.
+	// No command can close or replace these portals while the caller reads
+	// them, so no prepared FETCH plan or copies of its metadata are needed.
+	s := p.owner.session
+	cmd := driver.PortalCommand{Name: name, All: true}
+	cols, err := cmd.Columns(&s.portals)
 	if err != nil {
 		return query.Cursor{}, nil, nil, err
 	}
-	defer f.Close()
+	f := postgresPortal{session: s, cmd: cmd, columns: cols, schema: cmd.Schema(&s.portals)}
 	if err = f.QueryInto(ctx, nil, &p.rows); err != nil {
 		return query.Cursor{}, nil, nil, err
 	}
-	return p.rows.Snapshot(), f.Columns(), f.AppendSchema(nil), nil
+	return p.rows.Snapshot(), f.columns, f.schema, nil
 }
 
 func (p *sqlPlan) ReleaseRows() error {
-	p.sets = nil
+	clear(p.sets)
+	p.sets = p.sets[:0]
 	p.owner.current = nil
 	err := p.rows.Close()
 	if p.once {

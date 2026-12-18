@@ -17,23 +17,22 @@ func (r *rows) NextResultSet() error {
 	if !r.HasNextResultSet() {
 		return io.EOF
 	}
-	cmd := PortalCommand{Name: r.pendingPortals[0].name, All: true}
+	// The connection pins the registry until Close, so the pending entry
+	// already describes the projection. Only FETCH needs to resolve it.
+	p := &r.pendingPortals[0]
+	cmd := PortalCommand{Name: p.name, All: true}
 	registry := &r.conn.portals
-	columns, err := cmd.Columns(registry)
-	if err != nil {
-		return err
-	}
 	cursor, err := cmd.Fetch(registry, &r.conn.exec)
 	if err != nil {
 		return err
 	}
 	r.pendingPortals = r.pendingPortals[1:]
 	r.cursor = cursor
-	r.resultColumns = columns
+	r.resultColumns = p.columns
 	// Metadata for the initial CALL row does not describe the portal.
 	r.stmt = nil
 	clear(r.schema)
-	r.schema = append(r.schema[:0], cmd.Schema(registry)...)
+	r.schema = append(r.schema[:0], p.schema...)
 	r.schemaOK = true
 	return nil
 }

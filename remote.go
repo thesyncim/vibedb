@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Remote is a single-consumer native SQL session. Prepared statements are
@@ -26,6 +26,11 @@ type Remote struct {
 	active           *remotePlan
 	result           query.Result
 	cells            []query.Cell
+	decoded          []byte
+	portalData       []byte
+	portals          []string
+	results          []remotePlan
+	ordinal          int
 }
 
 var _ DB = (*Remote)(nil)
@@ -189,6 +194,7 @@ func (r *Remote) Close() error {
 	r.recv = nil
 	r.result = query.Result{}
 	r.cells = nil
+	r.decoded, r.portalData, r.portals, r.results = nil, nil, nil, nil
 	return err
 }
 func (r *Remote) control(ctx context.Context, p packet) error {
@@ -275,7 +281,6 @@ func (r *Remote) Exec(ctx context.Context, text string, args ...any) (Result, er
 }
 
 type remotePlan struct {
-	sets []string
 	descriptor
 	owner  *Remote
 	handle *Prepared
@@ -349,6 +354,9 @@ func (p *remotePlan) describe(b *packet) bool {
 	if cap(p.Names) < n {
 		p.Names = make([]string, n)
 	}
+	if n < len(p.Names) {
+		clear(p.Names[n:])
+	}
 	p.Names = p.Names[:n]
 	for i := range p.Names {
 		v := b.bytes()
@@ -362,6 +370,9 @@ func (p *remotePlan) describe(b *packet) bool {
 	}
 	if cap(p.Schema) < n {
 		p.Schema = make([]query.OutputColumn, n)
+	}
+	if n < len(p.Schema) {
+		clear(p.Schema[n:])
 	}
 	p.Schema = p.Schema[:n]
 	for i := range p.Schema {
@@ -388,7 +399,12 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 	if err != nil {
 		return query.Cursor{}, err
 	}
+	return p.decodeRows(b, true)
+}
+
+func (p *remotePlan) decodeRows(b packet, initial bool) (query.Cursor, error) {
 	r := p.owner
+	r.decoded = r.decoded[:0]
 	if p.ID == 0 && !p.describe(&b) {
 		return query.Cursor{}, r.abort(ErrRemoteProtocol)
 	}
@@ -414,7 +430,7 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 			if len(raw) == 0 {
 				return query.Cursor{}, r.abort(ErrRemoteProtocol)
 			}
-			cell, e := query.ParseJSONCell(raw)
+			cell, e := query.ParseJSONCellInto(raw, &r.decoded)
 			if e != nil {
 				return query.Cursor{}, r.abort(ErrRemoteProtocol)
 			}
@@ -423,7 +439,7 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 	}
 	if len(b) > 0 {
 		count := b.u32()
-		if count == 0 || count > 8 || rows != 1 || r.state != driver.SessionInTransaction {
+		if !initial || count == 0 || count > 8 || rows != 1 || r.state != driver.SessionInTransaction {
 			return query.Cursor{}, r.abort(ErrRemoteProtocol)
 		}
 		for range count {
@@ -431,7 +447,9 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 			if len(name) == 0 {
 				return query.Cursor{}, r.abort(ErrRemoteProtocol)
 			}
-			p.sets = append(p.sets, string(name))
+			start := len(r.portalData)
+			r.portalData = append(r.portalData, name...)
+			r.portals = append(r.portals, byteview.String(r.portalData[start:]))
 		}
 	}
 	if !b.done() {
@@ -443,7 +461,7 @@ func (p *remotePlan) QuerySnapshot(ctx context.Context, args []any) (query.Curso
 	}
 	return cur, err
 }
-func (p *remotePlan) PendingResultSets() []string { return p.sets }
+func (p *remotePlan) PendingResultSets() []string { return p.owner.portals }
 
 func (p *remotePlan) FetchResultSet(ctx context.Context, name string) (query.Cursor, []string, []query.OutputColumn, error) {
 	r := p.owner
@@ -452,18 +470,48 @@ func (p *remotePlan) FetchResultSet(ctx context.Context, name string) (query.Cur
 	}
 	// Keep the original CALL descriptor intact across differently shaped
 	// results. The active lease stays with the original prepared statement.
-	next := remotePlan{owner: r, text: `FETCH ALL FROM "` + strings.ReplaceAll(name, `"`, `""`) + `"`}
+	if r.ordinal == len(r.results) {
+		r.results = append(r.results, remotePlan{owner: r})
+	}
+	next := &r.results[r.ordinal]
+	r.ordinal++
 	r.active = nil
 	clear(r.cells)
 	clear(r.result.Columns)
-	cur, err := next.QuerySnapshot(ctx, nil)
+	b, err := r.call(ctx, r.send.start(queryOp).fetchRequest(name))
+	var cur query.Cursor
+	if err == nil {
+		cur, err = next.decodeRows(b, false)
+	}
 	r.active = p
 	return cur, next.Names, next.Schema, err
 }
 
 func (p *remotePlan) ReleaseRows() error {
-	p.sets = nil
 	r := p.owner
+	clear(r.portals)
+	r.portals = r.portals[:0]
+	r.portalData = r.portalData[:0]
+	if cap(r.portalData) > 65536 {
+		r.portalData = nil
+	}
+	if cap(r.decoded) > 1<<20 {
+		r.decoded = nil
+	}
+	for i := range r.ordinal {
+		d := &r.results[i]
+		n := 0
+		for _, name := range d.Names {
+			n += len(name)
+		}
+		for _, column := range d.Schema {
+			n += len(column.Header)
+		}
+		if n > 64<<10 || cap(d.Names) > 256 || cap(d.Schema) > 256 {
+			r.results[i] = remotePlan{owner: r}
+		}
+	}
+	r.ordinal = 0
 	r.active = nil
 	clear(r.cells)
 	clear(r.result.Columns)

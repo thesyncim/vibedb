@@ -475,6 +475,9 @@ func (s *stmt) queryRowsCandidates(
 			g.Context = previous
 		}()
 	}
+	if (s.mutationCTE || s.mutation != nil) && s.conn.memory != nil {
+		s.conn.temps.beforeWrite()
+	}
 	if s.mutationCTE {
 		if candidateRead {
 			return nil, errors.New("vibedb: candidate keys do not support data-modifying CTEs")
@@ -1799,6 +1802,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindSetConfig {
 		return s.conn.execSetConfig(s.tree.SetConfig)
+	}
+	// CALL delegates changes to its steps. DELETE captures the base only
+	// after finding a match, or before running any trigger.
+	if s.conn.memory != nil && s.conn.temps.inTx && s.tree != nil &&
+		s.tree.Kind != sqlast.KindCall && s.tree.Kind != sqlast.KindDelete && !isSavepointKind(s.tree.Kind) {
+		s.conn.temps.beforeWrite()
 	}
 	var catalogJobID uint64
 	if table, op := SchemaJobTarget(s.tree); op != "" && (s.conn.db != nil || s.conn.memory != nil) {

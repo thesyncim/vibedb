@@ -172,6 +172,49 @@ func TestProcedureMultipleResultsNative(t *testing.T) {
 	}
 }
 
+func TestProcedureMultipleResultsZeroAlloc(t *testing.T) {
+	s := resultsSession(t)
+	ctx := t.Context()
+	p, err := s.Prepare(ctx, callTickets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var c Cursor
+	run := func() {
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.QueryInto(ctx, nil, &c); err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range [...]int{1, 2, 0, 2} {
+			n := 0
+			for c.Next() {
+				n++
+			}
+			if n != want {
+				t.Fatalf("set %d returned %d rows, want %d", i, n, want)
+			}
+			if ok, err := c.NextResultSet(); err != nil || ok != (i < 3) {
+				t.Fatal(i, ok, err)
+			}
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// OPEN order differs from export order. Warm each recycled buffer
+	// with every projection width before measuring steady-state reuse.
+	for range 3 {
+		run()
+	}
+	assertZeroAllocs(t, "prepared CALL with three exported cursors", 100, run)
+}
+
 func BenchmarkProcedureMultipleResults(b *testing.B) {
 	s := resultsSession(b)
 	ctx := b.Context()

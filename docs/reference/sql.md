@@ -342,8 +342,14 @@ A bound cursor can declare typed arguments and accept positional values
 at `OPEN`.
 
 Opening a cursor copies its projected rows so subsequent writes cannot
-change them. Open cursors share a 64 MiB logical limit per call.
-Procedure-local cursors close when the call ends.
+change them. If a projection pushes shared cursor storage past 1 MiB,
+VibeDB moves that projection to temporary files. One file stores rows
+and the other stores offsets and checksums for scrolling. The threshold
+counts logical bytes across the call and earlier exports in the transaction.
+It does not cap total RAM. Allow space for metadata, file buffers, the
+widest row and the source query. Even in-memory sessions need a writable
+temporary directory for large cursors. Procedure-local cursors close when
+the call ends.
 
 ### Returning multiple result sets
 
@@ -374,9 +380,10 @@ Fetch on the same connection. Use double quotes around generated names.
 A fetch starts at the cursor's current position. Closing one result leaves
 other cursors available. `CLOSE ALL`, commit and rollback release all open
 cursors. Rolling back to a savepoint removes cursors opened since the mark
-and preserves the position of older cursors. Exported snapshots share a
-64 MiB logical limit per transaction. Use smaller projections or a bounded
-`FETCH` when a complete result exceeds the transport's frame budget.
+and preserves the position of older cursors. The cursor store has no fixed projection
+size limit. Source queries and individual fetches still have their own
+result budgets. Use repeated `FETCH FORWARD 100 FROM invoice_ids`
+to keep each response within the result and transport limits.
 
 Native clients and the Go SQL adapter can also use
 [`NextResultSet`](../api/sql.md#reading-multiple-result-sets) to fetch
@@ -404,23 +411,26 @@ Conflict tracking still grows with the transaction's read set.
 - Ordered column projections read all input before returning rows. Small
   ordered windows keep the best candidates. Larger sorts can spill runs
   to disk and merge them as the caller requests rows.
-- Two-table inner, cross, left, right and full joins with simple path
-  projections compare pairs of pages. Outer joins keep a match bitmap
-  for the preserved page until the opposite scan finishes. Full joins
-  make another pass for unmatched right rows. A cache holds up to 64
-  matched keys in 2 KiB of key storage. If it fills, the second pass
-  probes the left input again.
-- Multiway inner and cross joins bound the product of page sizes to
-  1,024 candidate tuples. Inner scans restart for each outer combination
-  of pages. This limits memory at the cost of more reads.
+- Joins with simple column projections can mix inner, cross, left,
+  right and full joins. Each table reference supplies pages once. When
+  a join needs a page again, it reads a local copy. Each replay buffer
+  spills to a temporary file after 32 KiB and needs scratch space for
+  its largest page. The gateway still compares page combinations.
+  Multiway joins bound the product of input page sizes to 1,024 tuples.
+  Each outer join records matches before applying `WHERE`, so filtering
+  a matched row cannot produce an extra null-extended row.
 - Windows that share one compatible ordering can stream `ROW_NUMBER`,
   `RANK`, `DENSE_RANK` and single-row `LAG`. For `COUNT`, `SUM`, `AVG`,
-  `FIRST_VALUE` and `LAST_VALUE`, use `ROWS UNBOUNDED PRECEDING`.
-  Sorting can spill to disk and must read the input before emitting rows.
+  `FIRST_VALUE` and `LAST_VALUE`, start the `ROWS` frame at
+  `UNBOUNDED PRECEDING`. With a partition or ordering key, the executor
+  can look ahead up to 64 rows for `LEAD` or a frame ending at
+  `n FOLLOWING`. Use a literal offset. Sorting can spill to disk and
+  must read the input before emitting rows.
 
-A result budget applies across pages. Ordered groups, mixed multiway
-outer joins, windows that need lookahead or incompatible orders, locking
-reads and suspended PostgreSQL portals still use the materialized executor.
+A result budget applies across pages. Ordered groups, multiway joins
+with a final sort, larger lookahead offsets, incompatible window orders,
+locking reads and suspended PostgreSQL portals still use the materialized
+executor.
 
 RF3 keeps an ordered index of keys with intents or retained history.
 Each page seeks past the last key and merges its candidates with live

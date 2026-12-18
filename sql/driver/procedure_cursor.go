@@ -19,6 +19,8 @@ type ProcedureCursors struct {
 }
 
 type procedurePortal struct {
+	spill               *query.PortalSpool
+	rowCount            int
 	namebuf             []byte
 	schema              []query.OutputColumn
 	id, depth, position int
@@ -28,7 +30,8 @@ type procedurePortal struct {
 	bytes               int64
 }
 
-const cursorBudget = 64 << 20
+// Logical payload threshold shared with prior exported portals.
+const cursorMemory = 1 << 20
 
 // CursorID identifies OPEN steps. Other statements use zero.
 func (p *Procedure) CursorID(index int) int {
@@ -38,9 +41,19 @@ func (p *Procedure) CursorID(index int) int {
 	return p.block.IntoTargets(index).Cursor
 }
 
-func (p *procedurePortal) Cell(i int) query.Cell { return p.cells[(p.position-1)*len(p.columns)+i] }
-func (p *procedurePortal) Next() bool            { p.position++; return p.position <= len(p.cells)/len(p.columns) }
+func (p *procedurePortal) Cell(i int) query.Cell {
+	if p.spill != nil {
+		return p.cells[i]
+	}
+	return p.cells[(p.position-1)*len(p.columns)+i]
+}
+func (p *procedurePortal) Next() bool { p.position++; return p.position <= p.rowCount }
 func (p *procedurePortal) Close() error {
+	var err error
+	if p.spill != nil {
+		err = p.spill.Close()
+		p.cells = nil
+	}
 	clear(p.columns)
 	clear(p.cells)
 	clear(p.schema)
@@ -48,11 +61,10 @@ func (p *procedurePortal) Close() error {
 	if cap(p.namebuf) > 256 || cap(p.schema) > 64 || cap(p.cells)*64+cap(p.data)+cap(p.columns)*16 > 64<<10 {
 		*p = procedurePortal{}
 	}
-	return nil
+	return err
 }
 
-// OpenCursor consumes rows and closes the source on every path. The limit
-// covers logical cell storage and payloads across all open portals.
+// OpenCursor consumes rows and closes the source on every path.
 func (s *ProcedureCursors) OpenCursor(ctx context.Context, id int, columns []string, rows procedureRows) (err error) {
 	return s.OpenCursorSchema(ctx, id, columns, rows, nil)
 }
@@ -94,14 +106,16 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 		r.spare[last] = procedurePortal{}
 		r.spare = r.spare[:last]
 	}
-	// Even an empty projection owns metadata. Count it toward the same
-	// limit so repeated exports cannot retain unlimited empty portals.
+	// Once this projection would exceed the shared memory threshold,
+	// migrate its prefix exactly once and write the remaining rows directly.
 	p.bytes = 128 + int64(len(columns))*16 + int64(len(schema))*128
 	for _, name := range columns {
 		p.bytes += int64(len(name))
 	}
-	if p.bytes+s.bytes > cursorBudget {
-		return &wasmFuncError{"54000", "procedure cursor storage exceeded"}
+	metadata := p.bytes
+	limit := int64(cursorMemory) - s.bytes
+	if s.Registry != nil {
+		limit -= s.Registry.bytes
 	}
 	p.columns = append(p.columns, columns...)
 	p.schema = append(p.schema, schema...)
@@ -109,21 +123,51 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		start := len(p.cells)
 		for i := range columns {
 			cell := rows.Cell(i)
-			payload := query.OwnedCellBytes(cell)
-			p.bytes += 64 + payload
-			if p.bytes+s.bytes > cursorBudget {
-				return &wasmFuncError{"54000", "procedure cursor storage exceeded"}
+			p.cells = append(p.cells, cell)
+			if p.spill == nil {
+				p.bytes += 64 + query.OwnedCellBytes(cell)
 			}
+		}
+		p.rowCount++
+		if p.spill != nil {
+			if err := p.spill.Append(p.cells); err != nil {
+				return err
+			}
+			p.cells = p.cells[:0]
+			continue
+		}
+		if p.bytes > limit {
+			p.spill, err = query.NewPortalSpool(len(columns))
+			if err != nil {
+				return err
+			}
+			for base := 0; base < len(p.cells); base += len(columns) {
+				if err := p.spill.Append(p.cells[base : base+len(columns)]); err != nil {
+					return err
+				}
+			}
+			p.bytes = metadata
+			p.cells = make([]query.Cell, 0, len(columns))
+			p.data = nil
+			continue
+		}
+		for i := start; i < len(p.cells); i++ {
+			cell := p.cells[i]
+			payload := query.OwnedCellBytes(cell)
 			// Cells point into their arena. Growing via append would copy
 			// earlier bytes while still pinning every previous backing array.
 			if int(payload) > cap(p.data)-len(p.data) {
 				p.data = make([]byte, 0, max(int(payload), min(64<<10, max(256, cap(p.data)*2))))
 			}
-			cell, p.data = query.OwnCellInto(p.data, cell)
-			p.cells = append(p.cells, cell)
+			p.cells[i], p.data = query.OwnCellInto(p.data, cell)
 		}
+	}
+	if p.spill != nil {
+		p.cells = nil
+		return p.spill.Seal()
 	}
 	return nil
 }
@@ -178,7 +222,7 @@ func (s *ProcedureCursors) ExecCursor(ctx context.Context, id int, t sqlfunc.Int
 			s.closePortal(p)
 			return false, nil
 		}
-		n := len(p.cells) / len(p.columns)
+		n := p.rowCount
 		old := p.position
 		switch t.Direction {
 		case sqlfunc.FetchNext:
@@ -204,6 +248,14 @@ func (s *ProcedureCursors) ExecCursor(ctx context.Context, id int, t sqlfunc.Int
 				found = n > 0 && (t.Offset > 0 && old < n || t.Offset < 0 && old > 1)
 			}
 			return found, nil
+		}
+		if found && p.spill != nil {
+			var err error
+			p.cells, err = p.spill.Row(p.position - 1)
+			if err != nil {
+				p.position = old
+				return false, err
+			}
 		}
 		return found, assignProcedureRow(t, locals, p.columns, p, found)
 	}

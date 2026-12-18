@@ -37,6 +37,13 @@ func AppendTextCell(dst []byte, text string) ([]byte, Cell, error) {
 // Escaped strings own their decoded spelling. The caller retains raw until
 // every result/cursor referencing the cell has been released.
 func ParseJSONCell(raw []byte) (Cell, error) {
+	var decoded []byte
+	return ParseJSONCellInto(raw, &decoded)
+}
+
+// ParseJSONCellInto appends decoded strings to scratch. Both raw and any
+// appended bytes must remain immutable until the cell is released.
+func ParseJSONCellInto(raw []byte, scratch *[]byte) (Cell, error) {
 	if n := len(raw); n != 0 {
 		switch b0 := raw[0]; {
 		case b0 == '"':
@@ -68,8 +75,7 @@ func ParseJSONCell(raw []byte) (Cell, error) {
 	if !vibejson.Valid(raw) {
 		return Cell{}, errors.New("query: invalid JSON cell")
 	}
-	var decoded []byte
-	return cellFromScalar(classifyRawInto(vibejson.RawValue{Src: raw}, &decoded)), nil
+	return cellFromScalar(classifyRawInto(vibejson.RawValue{Src: raw}, scratch)), nil
 }
 
 func parseSimpleCanonicalJSONInt64(src []byte) (int64, bool) {

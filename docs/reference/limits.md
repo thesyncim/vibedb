@@ -104,6 +104,8 @@ killer and `EMFILE` remain the hard ceilings.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
+| [Procedure cursor snapshots](sql.md#returning-multiple-result-sets) | 1 MiB shared logical storage before spilling a projection to temporary files | spill threshold |
+| [Distributed join replay](sql.md#distributed-result-streaming) | 32 KiB per replayed input before spilling, plus page scratch | spill threshold |
 | Materialized result | 100,000 rows / 64 MiB (`-1` disables) | default |
 | Intermediate / join-pair / heap / exact agg | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
 | Recursive CTE / set tree | 1,000 iters, 100k rows, 64 MiB / 1M rows, 64 MiB, depth 256 | default / hard |

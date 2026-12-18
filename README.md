@@ -149,7 +149,8 @@ Use [cursors and records](docs/reference/sql.md#cursors-records-and-output-param
 to process rows and return a summary through `OUT` or `INOUT` parameters.
 A procedure can also [return multiple result sets](docs/reference/sql.md#returning-multiple-result-sets)
 through transaction-scoped cursors. Native and Go SQL clients can advance
-with `NextResultSet`.
+with `NextResultSet`. Large cursor snapshots spill to temporary files.
+Use `FETCH FORWARD` to read a large result in batches.
 RF3 commits the statement and its trigger effects atomically across groups.
 
 ## Add and change graph edges
