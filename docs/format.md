@@ -2,16 +2,31 @@
 
 [Documentation](README.md) · [Compatibility](status.md) · [Recovery](durability.md)
 
-A transaction can survive a crash before its rows reach the table file.
-The root tells you which pages form a checkpoint. The journal tells you
-what changed next. A decision in a third file can make those changes
-atomic across tables.
+What do the bytes in a VibeDB directory mean? Three files answer for
+each table. The root tells you which pages form a checkpoint. The journal
+tells you what changed next. A decision in a third file can make those
+changes atomic across tables. That is why a transaction can survive a
+crash before its rows reach the table file.
 
-This guide describes the current development build. Incompatible changes
-can keep the version number **0**. Use the codecs from the writer's
-revision and compare against the [golden images](../internal/storeio/testdata/format0/README.md)
-before interpreting a file. The [corpus snapshot](../corpus/persist.go)
-has its own format.
+This is a byte-level reference for people writing tools, debugging a
+recovery or reviewing a codec change. To use the database you do not
+need it. Start with [what survives a crash](durability.md).
+
+| To find… | Read |
+| --- | --- |
+| Which files belong together | [Recovery unit](#recovery-unit) |
+| The newest checkpoint of a table | [Find the root](#find-the-root), then try the [Python reader](#inspect-the-tutorial-database) |
+| A page or a value | [Decode a referenced page](#decode-a-referenced-page) and [Follow a key](#follow-a-key) |
+| What happened after the checkpoint | [Recovery journal](#recovery-journal) |
+| Whether a cross-table transaction committed | [Resolve a cross-table decision](#resolve-a-cross-table-decision) |
+| What a replicated node stores | [Raft WAL and replicated hidden state](#raft-wal-and-replicated-hidden-state) |
+
+**The format is not stable.** This guide describes the current
+development build, and incompatible changes can keep the version number
+**0**. Use the codecs from the writer's revision and compare against the
+[golden images](../internal/storeio/testdata/format0/README.md) before
+interpreting a file. The [corpus snapshot](../corpus/persist.go) has its
+own format.
 
 ## Recovery unit
 
@@ -34,7 +49,8 @@ through replay and cleanup.
 | Matching `*.vjc.rjournal` | Redo since the checkpoint, including conditional writes. Keep every required journal paired with its primary. |
 | `txn.vtm` | Decisions for transactions spanning tables. Keep it with all participating files. |
 | `app.vdb.txstage` | Present only while a [large commit](transactions.md#large-transactions) is being copied into its tables. Open finishes the copy, then removes it. Once it exists, a copy of the database without it is torn: copy it with the tables. |
-| `.tin` | Optional full-text cache for a durable generation. CRC32C protects `vdbT` metadata and footer-indexed `tinF` streams. A mismatch triggers a rebuild. |
+| `.tin` | Optional full-text cache for a durable generation. CRC32C protects `vdbT` metadata and footer-indexed `tinF` streams. A missing or corrupt file falls back to a table scan. |
+| `extensions.json`, `hnsw_indexes.json`, `hnsw_*.vhnsw`, `hnsw_*.vhnsw.map` | Enabled SQL extensions and [HNSW vector indexes](api/vectors.md), stored in the table directory. Keep them with the tables. This page does not describe their layout. |
 | `.tin.compact-*` | Private scratch for compacted `tinF` streams. Exclude from backups. The engine unlinks these files after writing, or on last reader release if the platform requires it. Open and drop also clean up leftovers. |
 
 Replicated nodes also need their identity, keys, descriptor catalog,
@@ -434,8 +450,8 @@ The state document counts lapse rows. Route-gate rows (prefix `0x20`)
 and the split-capture activation row need a separate tally, even when
 they sort before ledger rows. The verifier checks the counted total after
 each chunk and the exact combined total at the system-table boundary
-and footer. Bytes 440–448 of the 448-byte resume cursor preserve the
-extra tally as a little-endian u64.
+and footer. Bytes 440–448 of the resume cursor's 448-byte fixed prefix
+preserve the extra tally as a little-endian u64.
 
 ### Request ledger
 

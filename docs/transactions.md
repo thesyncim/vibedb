@@ -3,16 +3,20 @@
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
 A transfer should either debit one account and credit the other, or leave
-both balances alone. Use `vibedb.WithTx` to give both statements one
-commit point. Run all work on the session passed to the callback. Close
-each cursor before starting another operation on that session.
+both balances alone. A transaction gives the two statements one commit
+point. This page shows the helper that manages it, what happens when two
+transactions collide and what to do when a reply goes missing.
+
+For a program you can run right now, try `go run ./examples/transaction`
+from the repository root. [It](../examples/transaction/main.go) rebooks a
+passenger across three rows, rolls back when the train is full and
+commits when a seat opens.
 
 ## Transfer a balance
 
 Assume a table `accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`
-and amounts in whole cents. The debit checks the balance in the same
-statement that changes it. Checking both row counts also protects against
-a missing destination.
+and amounts in whole cents. `vibedb.WithTx` begins the transaction and
+passes a session to your callback. Run every statement on that session.
 
 ```go
 func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
@@ -43,45 +47,105 @@ func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
 }
 ```
 
-Try moving 30 cents from an account with 100 cents to one with 20.
-After success the balances should be 70 and 50. Try again with a missing
-destination. The second update affects zero rows, the callback returns
-an error and the debit rolls back. The balances should still be 70 and 50.
+Start with 100 cents in account 1 and 20 in account 2.
+
+| Call | Returns | Balances afterwards |
+| --- | --- | --- |
+| `transfer(ctx, db, 1, 2, 30)` | `nil` | 70 and 50 |
+| `transfer(ctx, db, 1, 3, 30)` | `destination missing` | 70 and 50. The debit ran, then rolled back. |
+| `transfer(ctx, db, 1, 2, 500)` | `source missing or insufficient balance` | 70 and 50 |
+
+Two details carry the safety. The debit checks the balance in the same
+statement that changes it, so no other writer can slip in between. And
+the callback checks both row counts, so a missing account becomes an
+error instead of money that vanishes.
 
 [WithTx](../vibedb.go) calls `Begin`, invokes the callback once and calls
-`Commit` only if it returns nil. On exit it attempts rollback if the
-session is still in a transaction or failed transaction. A rollback error
-joins the returned error. Let the helper manage these boundaries.
+`Commit` only if it returns nil. On the way out it rolls back if the
+session is still in a transaction or a failed transaction, and joins any
+rollback error to the one it returns. Let the helper own these
+boundaries. Close each cursor before the next statement on the session.
 
-Choose an [isolation level](api/sql.md#transactions-and-savepoints) that
-your deployment supports. A transfer across shards requires the gateway's
-[distributed coordinator](design/distributed-transactions.md).
+## When two transactions collide
+
+The first transaction to commit wins. The other one fails at `COMMIT`
+with `driver.ErrTransactionConflict`, and none of its changes apply.
+With two `database/sql` transactions on one file updating the same
+account, the second commit returned this error.
+
+```text
+vibedb: transaction conflict: table "accounts" key "00\x81\x01\v\x00" changed after BEGIN
+```
+
+A conflict is safe to retry because nothing was written. Rerun the whole
+operation so it reads fresh values, and bound the number of attempts.
+
+```go
+for attempt := 0; attempt < 3; attempt++ {
+    err = transfer(ctx, db, from, to, amount)
+    if !errors.Is(err, driver.ErrTransactionConflict) {
+        break
+    }
+}
+return err
+```
+
+Import `github.com/thesyncim/vibedb/sql/driver` for the error value.
+PostgreSQL clients see the same condition as SQLSTATE `40001`.
+
+The isolation level decides what each statement reads and what commit
+checks. Read committed takes a fresh snapshot per statement. Repeatable
+read and serializable read the snapshot taken at `BEGIN`, and
+serializable also checks what the transaction read. See the
+[isolation table](api/sql.md#transactions-and-savepoints) and choose a
+level your deployment supports. A transfer across shards goes through the
+gateway's [distributed coordinator](design/distributed-transactions.md).
 
 ## Commit and retry
 
-Treat the return from `WithTx` as the result of the operation. Successful
-statements inside the callback can still be followed by a failed commit.
+Treat the return from `WithTx` as the result of the operation. Every
+statement in the callback can succeed and the commit can still fail.
 
 | Result | Next step |
 | --- | --- |
 | Success | Send confirmations. Keep irreversible external actions outside the callback. |
-| Definite serialization conflict | Rerun the whole operation with fresh reads and a bounded retry count. |
-| Business rule violation | Return the error to the caller. Repeating the same inputs cannot create the missing account. |
-| Connection lost during commit | Reconcile before retrying. A second debit could succeed too. |
+| `driver.ErrTransactionConflict` | Nothing applied. Rerun the whole operation with fresh reads and a bounded retry count. |
+| An error from your callback | Nothing applied. Return it. Repeating the same inputs cannot create the missing account. |
+| Connection lost or unknown outcome during commit | The commit may have applied. Reconcile before retrying, or a second debit could succeed too. |
 
-For a retriable transfer service, store a unique transfer ID and its
-details in the same transaction. On reconnect, look up that ID and
-compare the details. Preserve the ID on retry so the unique key guards
-against duplicate application. The short example above omits this step.
+The last row is the dangerous one. To make a transfer safe to retry,
+store a unique transfer ID and its details in the same transaction. After
+a lost reply, look up that ID. If it is there, the transfer committed. If
+you retry, reuse the ID so its unique key rejects a duplicate. The short
+example above omits this step.
 
-Use `Savepoint`, `RollbackTo` and `ReleaseSavepoint` to undo part of a
-transaction. The outer commit still determines durability.
+## Undo part of a transaction
+
+A savepoint marks a point you can return to without giving up the rest.
+
+```go
+if err := tx.Savepoint(ctx, "gift"); err != nil {
+    return err
+}
+if _, err := tx.Exec(ctx, "UPDATE accounts SET balance = balance + 999 WHERE id = 2"); err != nil {
+    return err
+}
+// Changed our mind about the gift. Earlier statements stay.
+if err := tx.RollbackTo(ctx, "gift"); err != nil {
+    return err
+}
+```
+
+`ReleaseSavepoint` drops the marker and keeps the work. The outer commit
+still decides whether anything becomes durable. A transaction can hold
+up to 64 savepoints.
 
 ## Which graph does a transaction see?
 
 A [session graph](api/sql-graph.md#query-a-graph-over-tables) over local tables
 sees changes made inside that transaction. Roll back an edge update and
-the old path returns. [Replicated graph reads](api/sql-graph.md#read-live-replicated-edges)
+the old path returns. `go run ./examples/tour` prints the route inside
+the transaction, after the rollback and after the commit. [Replicated graph reads](api/sql-graph.md#read-live-replicated-edges)
 run as strong autocommit statements against committed routes. Readers of
 an exported shard or sealed graph retain the published generation until
 the application switches them.

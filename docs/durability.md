@@ -2,55 +2,132 @@
 
 [Documentation](README.md) · [Transactions](transactions.md) · [On-disk format](format.md)
 
-With `vibedb.Open("app.vdb")`, a successful commit has crossed a
-synchronous durability boundary. A reader can see the new rows while
-the primary file still holds the previous checkpoint. Recovery finds
-the missing changes in the journal. Keep the catalog, table directory,
-[.jobs file](format.md#sql-catalog-and-job-journal) and redo journals together.
+A commit that returned success survives a crash, as long as the database
+lives in a file and the storage under it honors a sync. This page shows
+that happening, explains the mechanism and tells you what to do when you
+cannot tell whether a commit succeeded.
 
-With `vibedb.OpenMemory()`, closing the session or losing the process
-loses the database. [Save a snapshot](operations/embedded-backup.md)
-to keep a copy.
+| You opened | Where a successful commit lives | After the process dies |
+| --- | --- | --- |
+| `vibedb.OpenMemory()` | RAM | Gone. [Save a snapshot](operations/embedded-backup.md) to keep a copy. |
+| `vibedb.Open("app.vdb")` | Synced to a redo journal beside the table file | The next `Open` replays the journal. |
+| A cluster session | The Raft log of a majority of three replicas | Each node replays its log. See [node failure](operations/node-failure.md). |
 
-## Write lanes and recovery journals
+## Watch a commit survive
+
+This program commits one sale, then exits without calling `Close`. No
+checkpoint runs, so the new row exists only in the journal. Save it as
+`main.go` in a [module with VibeDB installed](getting-started.md).
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/thesyncim/vibedb"
+)
+
+func main() {
+	ctx := context.Background()
+	db, err := vibedb.Open("crash.vdb")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "CREATE TABLE IF NOT EXISTS sales (id INTEGER PRIMARY KEY)"); err != nil {
+		log.Fatal(err)
+	}
+	var rows vibedb.Cursor
+	if err := db.QueryInto(ctx, "SELECT COUNT(*) FROM sales", nil, &rows); err != nil {
+		log.Fatal(err)
+	}
+	rows.Next()
+	n, _ := rows.Cell(0).Int64()
+	if err := rows.Close(); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO sales (id) VALUES (?)", n+1); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("committed sale", n+1, "and crashing without Close")
+	os.Exit(1) // no Close, no checkpoint
+}
+```
+
+Run it three times. Each run counts the sales the previous runs left.
+
+```text
+committed sale 1 and crashing without Close
+committed sale 2 and crashing without Close
+committed sale 3 and crashing without Close
+```
+
+A killed process is the easy case. A power failure also needs the disk,
+controller and hypervisor to honor the sync that `Exec` waited for.
+
+## How a commit becomes durable
+
+Each table has a primary file of pages and a separate redo journal.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Journal as Redo journal
+    participant Pages as Table pages
+    App->>Journal: append the change, then sync
+    Journal-->>App: success
+    Note over App,Pages: readers already see the new row
+    Journal->>Pages: checkpoint folds changes in, publishes a new root
+    Pages-->>Journal: covered journal space is recycled
+```
+
+1. **Commit.** A synchronous journal write records the mutation and
+   syncs before reporting success. A write that needs a direct checkpoint
+   instead persists the new pages and publishes an alternate root.
+2. **Read.** Readers use the visible table pages. The journal is a
+   separate file, so syncing it does not flush unrelated checkpoint writes.
+3. **Checkpoint.** Later, a checkpoint folds pending changes into the
+   primary file, publishes its root and recycles the covered journal space.
+4. **Recover.** After a crash, `Open` checks that the journal belongs to
+   this table, replays the contiguous valid records beyond the selected
+   checkpoint, resolves conditional changes against the decision log,
+   checkpoints the result and recycles the journal.
+
+A torn final record is ignored, because replay stops at the first record
+that fails its checksum. Two alternating journal headers protect against
+a torn recycle. Adaptive journals start small and grow as records need
+more space.
+
+If a required journal is missing or belongs to another table, `Open`
+fails. **Never create an empty replacement.** Keep the catalog, the table
+directory, the [.jobs file](format.md#sql-catalog-and-job-journal) and
+every redo journal together.
+
+## A transaction across tables
 
 Consider a transfer between two tables. Each table first records its
-part of the transfer as a conditional prepare. Once both prepares are
-durable, the database records a decision in `txn.vtm`.
+part as a *conditional prepare* in its own journal. Once both prepares
+are durable, the database records one decision in `txn.vtm`. That
+decision is the commit point.
 
 | Crash point | Result on reopen |
 | --- | --- |
-| After the debit prepare, before the credit prepare | No commit decision. Neither change takes effect. |
-| After both prepares, before any decision | Both prepares are still conditional. Neither change takes effect. |
-| After the decision becomes durable, before the reply | Recovery commits both. The client may have seen an error. |
+| After the debit prepare, before the credit prepare | No decision exists. Neither change takes effect. |
+| After both prepares, before the decision | Both prepares are still conditional. Neither change takes effect. |
+| After the decision is durable, before the reply | Recovery commits both. The client may have seen an error. |
 
 A commit too large for one batch per table goes through
 `app.vdb.txstage` instead. Once that file's commit record is durable,
 reopen finishes copying it into the tables before serving anything. See
 [large transactions](transactions.md#large-transactions).
 
-Give each transfer a stable application ID. If the reply goes missing,
-look up that ID before retrying. Repeating the debit blindly risks
-applying it twice. See the [decision format](format.md#resolve-a-cross-table-decision).
-
-### How one table recovers
-
-1. A synchronous journal write records the mutation and syncs its redo
-   before reporting success. A write that needs a direct checkpoint
-   instead persists the new pages and publishes an alternate root.
-2. Readers use the visible table pages. The journal lives in a separate
-   file so its sync can avoid flushing unrelated checkpoint writes.
-3. A checkpoint folds pending changes into the primary, publishes its
-   root and recycles the covered journal space.
-4. After a crash, open checks the store and journal identities. It
-   replays the contiguous valid records beyond the selected checkpoint,
-   resolves conditional changes against the decision log, checkpoints
-   the result and recycles the journal.
-
-If a required journal is missing or belongs to another table, open
-fails. Never create an empty replacement. The alternating headers
-protect against a torn recycle. Adaptive journals start small and grow
-as records require more space.
+The last row is why a lost reply is not a failed write. Give each
+transfer a stable application ID and look it up before retrying.
+Repeating the debit blindly risks applying it twice. See the
+[decision format](format.md#resolve-a-cross-table-decision).
 
 RF3 configurations with fixed-capacity journals and decision logs use
 portable allocation on macOS and Linux. Reopen validates the reservation
