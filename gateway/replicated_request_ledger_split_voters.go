@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -79,7 +79,7 @@ func ledgerVoterMAC(raw []byte, key [32]byte) []byte {
 }
 
 func saveLedgerVoter(dir string, id ledgerVoterIdentity, key [32]byte) error {
-	raw, err := json.Marshal(id)
+	raw, err := vibejson.Marshal(&id)
 	if err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func readLedgerVoter(dir string, key [32]byte) (ledgerVoterIdentity, error) {
 	if n <= 0 || !hmac.Equal(raw[n:], ledgerVoterMAC(raw[:n], key)) {
 		return id, ErrReplicatedCatalog
 	}
-	err = json.Unmarshal(raw[:n], &id)
+	err = vibejson.Unmarshal(raw[:n], &id)
 	return id, err
 }
 

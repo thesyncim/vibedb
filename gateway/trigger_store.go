@@ -3,13 +3,13 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 // The function queue has its own namespace. The binary key prefix is not
@@ -93,7 +93,7 @@ func (b *PostgreSQLBackend) loadTriggerFunction(ctx context.Context, name string
 		return nil, "", err
 	}
 	var rec triggerFunctionRecord
-	if json.Unmarshal(raw, &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != name {
+	if vibejson.Unmarshal(raw, &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != name {
 		return nil, "", ErrReplicatedCatalog
 	}
 	return raw, rec.Body, nil
@@ -184,7 +184,7 @@ func (b *PostgreSQLBackend) changeTriggerFunction(ctx context.Context, tree *sql
 	if _, err = rand.Read(rec.Mutation[:]); err != nil {
 		return err
 	}
-	next, err := json.Marshal(rec)
+	next, err := vibejson.Marshal(&rec)
 	if err != nil {
 		return err
 	}

@@ -37,9 +37,8 @@ func (d splitDump) schemaFirst() string { return d.pre + d.post + d.data }
 // schemaFirstTestDump builds a dump with a primary key, a UNIQUE constraint, a
 // foreign key, an expression index, a trigger, a materialized view with its
 // REFRESH and a COMMENT ON INDEX. dupEmail and orphan plant a UNIQUE and a
-// FOREIGN KEY violation in the data. VibeDB rejects CREATE FUNCTION ...
-// RETURNS trigger outright, so the trigger names a function the dump does not
-// create; CREATE TRIGGER is skipped as unsupported either way.
+// FOREIGN KEY violation in the data. The trigger function belongs to pre-data
+// so it is available when either import order applies the trigger.
 func schemaFirstTestDump(rows int, dupEmail, orphan bool) splitDump {
 	var pre, data, post strings.Builder
 	pre.WriteString(dumpHeader)
@@ -57,6 +56,13 @@ CREATE TABLE public.events (
     amount numeric,
     note text
 );
+
+CREATE FUNCTION public.audit_event() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.id < 0 THEN RAISE EXCEPTION 'negative event id'; END IF;
+    RETURN NEW;
+END;
+$$;
 
 CREATE SEQUENCE public.events_id_seq
     START WITH 1
@@ -112,10 +118,10 @@ CREATE INDEX idx_events_account ON public.events USING btree (account_id);
 
 CREATE INDEX idx_events_lower_kind ON public.events USING btree (lower(kind));
 
-CREATE TRIGGER events_audit AFTER INSERT ON public.events FOR EACH ROW EXECUTE FUNCTION public.audit_event();
-
 ALTER TABLE ONLY public.events
     ADD CONSTRAINT events_account_fk FOREIGN KEY (account_id) REFERENCES public.accounts(id);
+
+CREATE TRIGGER events_audit BEFORE INSERT ON public.events FOR EACH ROW EXECUTE FUNCTION public.audit_event();
 
 COMMENT ON INDEX public.idx_events_account IS 'events by account';
 
@@ -273,6 +279,13 @@ func TestImportBulkSchemaFirstMatchesClassicOrder(t *testing.T) {
 		}
 	}
 
+	// The trigger must still fire after reopening each imported database.
+	for name, db := range dbs {
+		if _, err := db.Exec("INSERT INTO events (id, account_id, kind) VALUES (-1, 1, 'invalid')"); err == nil || !strings.Contains(err.Error(), "negative event id") {
+			t.Fatalf("%s: expected validation trigger, got %v", name, err)
+		}
+	}
+
 	// Constraints replayed after the data are enforced like ordinary ones.
 	for _, stmt := range []string{
 		`INSERT INTO events (id, account_id, kind) VALUES (1, 1, 'dup')`,
@@ -405,7 +418,7 @@ func TestImportBulkReplayProgress(t *testing.T) {
 	if res.err != nil {
 		t.Fatal(res.err)
 	}
-	want := []string{"1/7 ALTER", "2/7 CREATE", "3/7 CREATE", "4/7 CREATE", "5/7 ALTER", "6/7 COMMENT", "7/7 REFRESH"}
+	want := []string{"1/7 ALTER", "2/7 CREATE", "3/7 CREATE", "4/7 ALTER", "5/7 CREATE", "6/7 COMMENT", "7/7 REFRESH"}
 	if !reflect.DeepEqual(replays, want) {
 		t.Fatalf("replay progress = %q, want %q", replays, want)
 	}
@@ -462,5 +475,27 @@ func BenchmarkImportBulkStreamOrder(b *testing.B) {
 			}
 			b.ReportMetric(float64(imported)/b.Elapsed().Seconds(), "rows/s")
 		})
+	}
+}
+
+// A trigger followed by ALTER on the same table is a dependency error.
+// Replaying constraints before their original position would change which
+// objects survive a failed ordinary import and the first error reported.
+func TestImportTriggerBeforeForeignKeyFailsClosed(t *testing.T) {
+	const dump = `CREATE TABLE accounts (id INTEGER PRIMARY KEY);
+CREATE TABLE events (id INTEGER PRIMARY KEY, account_id INTEGER);
+CREATE FUNCTION audit_event() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.id < 0 THEN RAISE EXCEPTION 'negative event id'; END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER events_audit BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION audit_event();
+ALTER TABLE events ADD CONSTRAINT events_account_fk FOREIGN KEY (account_id) REFERENCES accounts(id);`
+	for _, bulk := range []bool{false, true} {
+		res := importStream(t, filepath.Join(t.TempDir(), "dependency.vdb"), dump, pgdump.WithBulk(bulk), pgdump.WithSkipUnsupported(true))
+		if res.err == nil || !strings.Contains(res.err.Error(), "events_account_fk") || !strings.Contains(res.err.Error(), "drop dependent triggers") {
+			t.Fatalf("bulk=%v: expected trigger dependency error, got %v", bulk, res.err)
+		}
 	}
 }

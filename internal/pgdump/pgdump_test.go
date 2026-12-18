@@ -254,8 +254,8 @@ func TestImportEmbeddedPGDumpAndSkipUnsupported(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Append an unsupported CREATE POLICY + CREATE TRIGGER to verify WithSkipUnsupported.
-	dumpWithExtras := samplePG16Dump + "\nCREATE POLICY p_items ON public.items FOR SELECT USING (true);\nCREATE TRIGGER trg_items BEFORE INSERT ON public.items FOR EACH ROW EXECUTE FUNCTION noop();\n"
+	// Exercise two unsupported statements outside a transaction.
+	dumpWithExtras := samplePG16Dump + "\nCREATE POLICY p_items ON public.items FOR SELECT USING (true);\nALTER TABLE ONLY public.items DISABLE TRIGGER ALL;\n"
 
 	var progressCalls int
 	stats, err := pgdump.Import(ctx, db, strings.NewReader(dumpWithExtras),
@@ -405,6 +405,22 @@ func TestImportTriggerDirectives(t *testing.T) {
 			if skip && (err != nil || n != 2 || stats.SkippedStatements != 2) || !skip && (err == nil || n != 0 || stats.SkippedStatements != 0) {
 				t.Fatalf("bulk=%v skip=%v stats=%+v err=%v", bulk, skip, stats, err)
 			}
+		}
+	}
+}
+
+func TestImportMissingTriggerFunctionIsNotSkipped(t *testing.T) {
+	const dump = `CREATE TABLE items (id INTEGER PRIMARY KEY);
+CREATE TRIGGER trg_items BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION missing_guard();`
+	for _, bulk := range []bool{false, true} {
+		db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "missing.vdb"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := pgdump.Import(t.Context(), db, strings.NewReader(dump), pgdump.WithBulk(bulk), pgdump.WithSkipUnsupported(true))
+		db.Close()
+		if err == nil || !strings.Contains(err.Error(), "trigger function does not exist: missing_guard") || stats.SkippedStatements != 0 {
+			t.Fatalf("bulk=%v: skipped=%d err=%v", bulk, stats.SkippedStatements, err)
 		}
 	}
 }

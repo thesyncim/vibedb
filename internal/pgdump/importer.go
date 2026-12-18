@@ -149,7 +149,7 @@ func WithInsertBatchRows(rows int) Option {
 	}
 }
 
-// WithSkipUnsupported skips unsupported DDL/DCL such as CREATE TRIGGER
+// WithSkipUnsupported skips unsupported DDL/DCL such as CREATE POLICY
 // outside explicit transactions. Inside a transaction the server may have
 // aborted the entire unit of work, so the importer returns the error.
 func WithSkipUnsupported(skip bool) Option {
@@ -179,7 +179,8 @@ func WithSkipUnsupported(skip bool) Option {
 // observe a queued one (anything but session settings, pg_dump's setval and
 // set_config calls, plain INSERT ... VALUES, COPY, and GRANT/REVOKE) replays
 // the queue first. Statements inside an explicit BEGIN ... COMMIT are never
-// deferred.
+// deferred. Place foreign keys before triggers on the same table. An ALTER
+// after trigger creation fails with a dependency error in either mode.
 func WithBulk(bulk bool) Option {
 	return func(o *Options) {
 		o.Bulk = bulk

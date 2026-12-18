@@ -34,7 +34,7 @@ modules, dependencies, Cgo, and the Git directory. It is an import inventory,
 not a proof that all transitive code is memory-safe.
 
 <!-- unsafe-file-list:start -->
-The root module contains 104 non-test Go files that import `unsafe`:
+The root module contains 105 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -70,6 +70,7 @@ internal/storeio/common_primary_unified_scalar_capacity.go
 internal/storeio/compact_primary_integer_groups.go
 internal/storeio/global_tablet_catalog.go
 internal/storeio/index_term_leaf.go
+internal/storeio/page_cache_directory.go
 internal/storeio/page_cache_inplace.go
 internal/storeio/page_checksum_simd_amd64.go
 internal/storeio/page_checksum_simd_arm64.go

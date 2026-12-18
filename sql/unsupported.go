@@ -60,8 +60,6 @@ var unsupportedStatements = map[string]string{
 	"UNLISTEN": "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
 
 	"LOCK": "there is no SQL lock manager: immutable readers never block writers",
-	"CALL": "there are no stored procedures",
-	"DO":   "there is no procedural language",
 }
 
 func unsupportedStatementReason(tok token) (string, bool) {

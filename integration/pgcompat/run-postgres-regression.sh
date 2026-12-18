@@ -149,6 +149,8 @@ port="${address##*:}"
 
 if [[ -n "${VIBEDB_PSQL_IMAGE:-}" ]]; then
   docker pull "${VIBEDB_PSQL_IMAGE}" >/dev/null
+  # Merge inside the container. Docker forwards separate stdout and stderr
+  # streams asynchronously, which can reorder diagnostics and echoed SQL.
   psql_command=(docker run --rm -i --pull=never --network host
     --volume "${corpus_dir}:/postgres-source:ro"
     -e LC_MESSAGES=C
@@ -161,7 +163,7 @@ if [[ -n "${VIBEDB_PSQL_IMAGE:-}" ]]; then
     -e PG_ABS_SRCDIR=/postgres-source/src/test/regress
     -e PG_LIBDIR=
     -e PG_DLSUFFIX=
-    "${VIBEDB_PSQL_IMAGE}" psql)
+    "${VIBEDB_PSQL_IMAGE}" sh -c 'exec psql "$@" 2>&1' psql)
   "${psql_command[@]}" --version > "$run_dir/psql-version.txt"
 else
   psql_bin="${PSQL:-psql}"
