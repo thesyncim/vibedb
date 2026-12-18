@@ -29,6 +29,9 @@ const liveDistance = "SELECT graph_distance('rail', ?, ?)"
 // through the authenticated transport. Split the edges by service ID so
 // neither the client nor the vertex owner can answer from a local graph.
 func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
+	return openGraphWithEdges(t, liveEdges)
+}
+func openGraphWithEdges(t testing.TB, edgeDDL string) (*SQLSession, *CatalogHolder) {
 	t.Helper()
 	tls := newGatewayTLSAuthority(t)
 	domain := rafttransport.TrustDomain{ClusterID: [16]byte{13, 2}, ClusterIncarnation: [16]byte{16, 3}}
@@ -37,8 +40,8 @@ func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
 	boundary := distribution.KeyspacePoint{0x80}
 	specs := []liveRF3BundleShardSpec{
 		{dist: "cities-data", shard: "all", allocGen: 1, keyRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, baseTable: "cities", baseCreateSQL: liveCities, nodeBase: 0x10, groupSalt: 0x41, endpointPref: "cities"},
-		{dist: "services-data", shard: "left", allocGen: 2, keyRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Point: boundary}}, baseTable: "services", baseCreateSQL: liveEdges, nodeBase: 0x20, groupSalt: 0x42, endpointPref: "sl"},
-		{dist: "services-data", shard: "right", allocGen: 3, keyRange: distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}, baseTable: "services", baseCreateSQL: liveEdges, nodeBase: 0x30, groupSalt: 0x43, endpointPref: "sr"},
+		{dist: "services-data", shard: "left", allocGen: 2, keyRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Point: boundary}}, baseTable: "services", baseCreateSQL: edgeDDL, nodeBase: 0x20, groupSalt: 0x42, endpointPref: "sl"},
+		{dist: "services-data", shard: "right", allocGen: 3, keyRange: distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}, baseTable: "services", baseCreateSQL: edgeDDL, nodeBase: 0x30, groupSalt: 0x43, endpointPref: "sr"},
 	}
 	var descriptors []ReplicatedShardDescriptor
 	var profiles []ReplicatedTableProfile
@@ -75,7 +78,7 @@ func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
 		cfg.Distributions = append(cfg.Distributions, distribution.DistributionSpec{Name: spec.dist, Arity: 1, MapperVersion: distribution.NativeMapperVersion})
 		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: spec.baseTable, Distribution: spec.dist, Columns: []string{"/id"}})
 	}
-	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}, nil, descriptors, profiles, []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: liveEdges}})
+	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}, nil, descriptors, profiles, []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: edgeDDL}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,6 +387,98 @@ func BenchmarkLiveRF3Graph(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		run()
+	}
+}
+
+func liveAirport(t testing.TB) *SQLSession {
+	db, _ := openGraphWithEdges(t, strings.TrimSuffix(liveEdges, ")")+", minutes INTEGER NOT NULL, mode TEXT NOT NULL)")
+	liveExec(t, db, liveRail)
+	liveExec(t, db, "INSERT INTO cities (id,label) VALUES (1,'Harbor'),(2,'Market'),(3,'Central'),(4,'Airport')")
+	a, b := splitServices(t, db)
+	liveExec(t, db, fmt.Sprintf("INSERT INTO services (id,origin,destination,minutes,mode) VALUES (%d,1,2,4,'metro'),(%d,2,3,4,'metro'),(300,3,4,4,'metro'),(301,1,4,25,'ferry')", a, b))
+	return db
+}
+
+const airportSQL = "SELECT graph_path('rail',1,4,'minutes','mode',?),graph_cost('rail',1,4,'minutes','mode',?)"
+
+func TestLiveRF3Route(t *testing.T) {
+	db := liveAirport(t)
+	ctx := t.Context()
+	p, err := db.Prepare(ctx, airportSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	check := func(mode, path string, cost int64) {
+		t.Helper()
+		var rows vibedb.Cursor
+		if err := p.QueryInto(ctx, []any{mode, mode}, &rows); err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() || string(rows.Cell(0).JSON()) != path {
+			t.Fatal(rows.Cell(0).String(), path)
+		}
+		if n, ok := rows.Cell(1).Int64(); cost < 0 && !rows.Cell(1).IsNull() || cost >= 0 && (!ok || n != cost) {
+			t.Fatal(n, cost)
+		}
+	}
+	check("metro", "[1,2,3,4]", 12)
+	check("ferry", "[1,4]", 25)
+	check("bus", "null", -1)
+	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	c := openSQLDiagnosticWireSession(t, server)
+	wireRequireOK(t, c.extendedQuery(t, liveRail), 'I')
+	msg := c.extendedQuery(t, "SELECT graph_path('rail',1,4,'minutes','mode','metro'),graph_cost('rail',1,4,'minutes')")
+	wireRequireOK(t, msg, 'I')
+	if got := wireRows(t, msg); len(got) != 1 || len(got[0]) != 2 || got[0][0] != "[1,2,3,4]" || got[0][1] != "12" {
+		t.Fatal(got)
+	}
+	a, _ := splitServices(t, db)
+	liveExec(t, db, fmt.Sprintf("UPDATE services SET destination=3,minutes=10,mode='bus' WHERE id=%d", a))
+	check("metro", "null", -1)
+	var rows vibedb.Cursor
+	if err := db.QueryInto(ctx, "SELECT graph_path('rail',1,4,'minutes'),graph_cost('rail',1,4,'minutes'),graph_path('rail',1,4)", nil, &rows); err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() || string(rows.Cell(0).JSON()) != "[1,3,4]" || string(rows.Cell(1).JSON()) != "14" || string(rows.Cell(2).JSON()) != "[1,4]" {
+		t.Fatal("wrong weekend route")
+	}
+}
+
+func BenchmarkLiveRF3Route(b *testing.B) {
+	db := liveAirport(b)
+	ctx := b.Context()
+	p, err := db.Prepare(ctx, airportSQL)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	var rows vibedb.Cursor
+	args := []any{"metro", "metro"}
+	run := func() {
+		if err := p.QueryInto(ctx, args, &rows); err != nil {
+			b.Fatal(err)
+		}
+		if !rows.Next() || string(rows.Cell(0).Payload()) != "[1,2,3,4]" {
+			b.Fatal("bad path")
+		}
+		if n, ok := rows.Cell(1).Int64(); !ok || n != 12 {
+			b.Fatal(n)
+		}
+		if err := rows.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	run()
+	b.ReportAllocs()
+	for b.Loop() {
 		run()
 	}
 }

@@ -15,7 +15,7 @@ decides where the data lives.
 | Inspect or cancel ongoing work | [Jobs](jobs.md) |
 | Find nearby vectors | [Cosine distance and HNSW](vectors.md) |
 | Rank text by relevance | [Build a text index and use SCORE()](search.md#search-from-sql) |
-| Find the fastest route and compare timetables | [Weighted paths in Go](sql-graph.md#query-a-sealed-graph) |
+| Find the fastest route and compare timetables | [SQL](sql-graph.md#find-the-fastest-route) · [Go](sql-graph.md#query-a-sealed-graph) |
 | Follow edges that change with SQL writes | [Graph over tables](sql-graph.md#query-a-graph-over-tables) |
 | Combine search results and graph traversal in one snapshot | [Corpus and graph](corpus.md) |
 | Run a read against my own segment or snapshot | [Go query builder and SQL SELECT](query.md) |

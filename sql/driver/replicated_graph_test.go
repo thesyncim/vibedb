@@ -158,6 +158,18 @@ func BenchmarkReplicatedGraphProbe(b *testing.B) {
 			}
 		})
 	}
+	b.Run("weighted", func(b *testing.B) {
+		g := probe
+		g.Weight = g.Target
+		g.IDs = binary.LittleEndian.AppendUint32(g.IDs[:0], 0)
+		b.ReportAllocs()
+		for b.Loop() {
+			page, err := a.ReadGraphPageInto(ctx, cut, g, &work, buf[:0], len(buf), 8<<20)
+			if err != nil || len(page.IDs) != 64*12 || len(page.Next) != 0 {
+				b.Fatal(len(page.IDs), err)
+			}
+		}
+	})
 	b.Run("paged", func(b *testing.B) {
 		probe.IDs = binary.LittleEndian.AppendUint32(probe.IDs[:0], 0)
 		var resume [replication.MaxMutationKeyBytes]byte
@@ -218,5 +230,41 @@ func BenchmarkDescribeSessionGraph(b *testing.B) {
 		if err != nil || d.Source != "/origin" || d.Target != "/destination" || d.VertexKey != "/id" {
 			b.Fatal(d, err)
 		}
+	}
+}
+
+func TestWeightedProbePages(t *testing.T) {
+	a, cut, g := graphProbeFixture(t, 32)
+	g.Weight = g.Target
+	var work ReplicatedGraphProbe
+	var key [replication.MaxMutationKeyBytes]byte
+	var buf [24]byte
+	run := func() {
+		g.Start = nil
+		var mask uint32
+		for i := 0; i < 4; i++ {
+			page, err := a.ReadGraphPageInto(t.Context(), cut, g, &work, buf[:0], len(buf), 8<<20)
+			if err != nil || len(page.IDs) != 24 || (len(page.Next) == 0) != (i == 3) {
+				t.Fatal(page, err)
+			}
+			for d := page.IDs; len(d) > 0; d = d[12:] {
+				id := binary.LittleEndian.Uint32(d)
+				if binary.LittleEndian.Uint64(d[4:]) != uint64(id) {
+					t.Fatal("misaligned weight")
+				}
+				mask |= 1 << (id - 1)
+			}
+			g.Start = append(key[:0], page.Next...)
+		}
+		if mask != 0x11111111 {
+			t.Fatal(mask)
+		}
+	}
+	if n := testing.AllocsPerRun(100, run); n != 0 {
+		t.Fatalf("allocated %v", n)
+	}
+	g.Weight = 65535
+	if _, err := a.ReadGraphPageInto(t.Context(), cut, g, &work, nil, 24, 8<<20); err == nil {
+		t.Fatal("bad column")
 	}
 }

@@ -43,9 +43,23 @@ Weekend, metro only: no route
 Weekday again: Harbor -> Market -> Central -> Airport (12 min)
 ```
 
-The [Go graph API](docs/api/sql-graph.md#query-a-sealed-graph) returns every
-stop on the path. The weekend edit leaves the weekday timetable available
-to other readers.
+Try the [same trip in SQL](examples/graph/airport.sql). Stop IDs 1 through 4
+stand for Harbor, Market, Central and Airport.
+
+```sql
+SELECT graph_path('airport', 1, 4, 'minutes') AS stops,
+       graph_cost('airport', 1, 4, 'minutes') AS minutes;
+-- [1,2,3,4]   12
+
+UPDATE legs SET destination = 3, mode = 'bus', minutes = 10 WHERE id = 10;
+SELECT graph_path('airport', 1, 4, 'minutes');                   -- [1,3,4]
+SELECT graph_path('airport', 1, 4, 'minutes', 'mode', 'metro');  -- NULL
+```
+
+[SQL routes](docs/api/sql-graph.md#find-the-fastest-route) follow table edits
+in memory, on disk and through a replicated gateway. The
+[Go example](docs/api/sql-graph.md#query-a-sealed-graph) keeps both timetables
+open so readers can compare them.
 
 ## Add and change graph edges with SQL
 

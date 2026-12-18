@@ -388,6 +388,42 @@ Use `MemoryForeignKey` to separate an insert that grows storage from
 moving a child between two parents. `MemoryUpdatePoint` alternates
 equal-width values on a plain table.
 
+### Compare the airport trip
+
+The [airport example](../../examples/graph/airport.sql) has a direct ferry
+and a three-leg metro route. These benchmarks prepare one query for the
+metro path and its cost, bind both filter values, then check the returned
+IDs and 12-minute total on every iteration.
+
+```sh
+GOEXPERIMENT=simd go test -p 1 . ./gateway -run '^$' -bench '^Benchmark(AirportRoute|LiveRF3Route)$' -benchmem -benchtime=1000x -count=3
+```
+
+`AirportRoute` covers memory, file and native TCP sessions. `LiveRF3Route`
+places metro legs on two different owners. All three replicated groups
+run on one host. Its allocation counts include quorum work, unlike the
+isolated shard benchmark. Both exclude database creation and preparation.
+
+One 1,000-iteration run on an Apple M4 Max with Go 1.27.0 and
+`GOEXPERIMENT=simd` measured the following warm queries. The RF3 number
+includes Raft traffic on the same host. It cannot predict cross-host latency.
+
+| Airport query | Time per query | Bytes per query | Allocations per query |
+| --- | ---: | ---: | ---: |
+| Memory | 2.48 µs | 0 | 0 |
+| File | 6.51 µs | 0 | 0 |
+| Native TCP to memory | 31.93 µs | 0 | 0 |
+| Native TCP to file | 30.14 µs | 0 | 0 |
+| Live RF3 | 855.05 µs | 25,443 | 320 |
+
+For a CPU comparison, run the next command with `simd` and `nosimd`.
+The target is the last of 1,024 neighbors. This measures a unit-cost
+route over one packed page, excluding transport and index reads.
+
+```sh
+GOEXPERIMENT=simd go test ./internal/graphwalk -bench '^BenchmarkRoutePage$' -benchmem -count=4
+```
+
 ### Separate consensus, encoding and traversal
 
 ```sh
@@ -401,7 +437,7 @@ go test ./graph/sqlgraph -run '^$' -bench '^BenchmarkExportRange$' -benchmem -be
 | --- | --- |
 | `LiveRF3Graph` | Two prepared hops through one vertex and two edge groups. All nine members, WALs, TLS, quorum reads and background Raft work share a process. Excludes setup and writes. |
 | `DescribeSessionGraph` | Copy names and paths from a parsed graph declaration. |
-| `ReplicatedGraphProbe` | Expand an indexed vertex at an established read cut. Compare 64 targets in one reply (`1`) with four replies (`paged`). |
+| `ReplicatedGraphProbe` | Expand an indexed vertex at an established read cut. Compare 64 targets in one reply (`1`) with four replies (`paged`) or 64 ID and weight pairs (`weighted`). |
 | `GraphProbeWire` | Encode and decode requests and frame packed responses. |
 | `GraphPacked` | Compare scalar and CPU-selected membership checks on the same unaligned buffers. |
 | `ExportRange` | Build and close a mapped chain of 4,096 vertices. Reports calculated file bytes per vertex separately from Go allocations. |

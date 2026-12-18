@@ -7,12 +7,26 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
+// Projection optionally filters by a text value and reads an integer cost.
+type Projection struct {
+	Weight, Filter uint16
+	Value          []byte
+}
+
+func (p Projection) Width() int {
+	if p.Weight != 0 {
+		return 12
+	}
+	return 4
+}
+
 // Probe reads one relation at a strong replicated read cut. Field ordinals
 // are one-based in the canonical schema order, fenced by SchemaHash. Zero
 // selects vertex membership or, without IDs, the vertex count. Nonzero
 // Source projects Target for every exact match. IDs and results are packed
-// little-endian uint32s.
+// little-endian uint32s. Weighted results interleave a uint64 after each ID.
 type Probe struct {
+	Projection
 	SchemaHash               uint64
 	Relation, Source, Target uint16
 	IDs                      []byte
@@ -21,11 +35,14 @@ type Probe struct {
 }
 
 func (p Probe) Present() bool {
-	return p.Relation != 0 || p.Source != 0 || p.Target != 0 || p.SchemaHash != 0 || len(p.Start) != 0 || len(p.IDs) != 0
+	return p.Weight != 0 || p.Filter != 0 || len(p.Value) != 0 || p.Relation != 0 || p.Source != 0 || p.Target != 0 || p.SchemaHash != 0 || len(p.Start) != 0 || len(p.IDs) != 0
 }
 
 func (p Probe) Valid() bool {
 	if p.Relation == 0 || p.SchemaHash == 0 || len(p.IDs)%4 != 0 {
+		return false
+	}
+	if p.Filter == 0 && len(p.Value) != 0 || p.Source == 0 && (p.Weight != 0 || p.Filter != 0) {
 		return false
 	}
 	if p.Source == 0 {

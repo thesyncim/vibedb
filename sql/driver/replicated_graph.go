@@ -19,6 +19,7 @@ import (
 // ReplicatedGraphProbe is single-owner workspace for one leased data cut.
 // Only bounded scratch survives a call, never a snapshot or schema.
 type ReplicatedGraphProbe struct {
+	projection    graphwalk.Projection
 	index         durable.IndexWorkspace
 	masks         []store.Mask
 	entry         [1]vibejson.IndexEntry
@@ -56,7 +57,11 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 		p.count++
 		return nil
 	}
-	if len(p.out)+4 > p.limit {
+	weight, match, err := projectEdge(p.schema, p.projection, doc)
+	if err != nil || !match {
+		return err
+	}
+	if len(p.out)+p.projection.Width() > p.limit {
 		// Resume at the first unread key, inclusive. The storage iterator
 		// lends the key only until the callback returns.
 		if len(key) == 0 || len(key) > len(p.key) {
@@ -77,6 +82,9 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 		return err
 	}
 	p.out = binary.LittleEndian.AppendUint32(p.out, id)
+	if p.projection.Weight != 0 {
+		p.out = binary.LittleEndian.AppendUint64(p.out, weight)
+	}
 	return nil
 }
 
@@ -84,7 +92,7 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 // primary-key lookup. Adjacency has no table-scan fallback. Range transitions
 // can leave physical rows behind, so ownership is tested against this cut.
 func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicatedstate.DataReadCut, g graphwalk.Probe, p *ReplicatedGraphProbe, dst []byte, limit int, work int64) (graphwalk.Page, error) {
-	if a == nil || a.database == nil || p == nil || ctx == nil || !g.Valid() || limit < 4 {
+	if a == nil || a.database == nil || p == nil || ctx == nil || !g.Valid() || limit < g.Width() {
 		return graphwalk.Page{}, ErrReplicatedApplyMismatch
 	}
 	if err := ctx.Err(); err != nil {
@@ -99,6 +107,10 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	if err != nil {
 		return graphwalk.Page{}, err
 	}
+	if !validProjection(schema, g.Projection) {
+		return graphwalk.Page{}, errGraphProjection
+	}
+	p.projection = g.Projection
 	p.schema, p.target = schema, int(g.Target)-1
 	p.ctx, p.cut, p.relation, p.limit = ctx, cut, id, limit
 	p.counting, p.count, p.probes, p.out = len(g.IDs) == 0, 0, 0, dst[:0]
@@ -106,6 +118,7 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 		p.visit = p.accept
 	}
 	defer func() {
+		p.projection = graphwalk.Projection{}
 		p.ctx, p.cut, p.out, p.schema = nil, nil, nil, nil
 		if cap(p.row) > 64<<10 {
 			p.row = nil

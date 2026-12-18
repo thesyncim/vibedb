@@ -17,6 +17,9 @@ import (
 var ErrGraphLimit = graphwalk.ErrLimit
 
 type graphWalk struct {
+	schema          *store.Schema
+	projection      graphwalk.Projection
+	routing         bool
 	graph           *propertyGraph
 	count           uint32
 	vertices, edges *tempTable
@@ -98,6 +101,17 @@ func (w *graphWalk) step() error {
 }
 
 func (w *graphWalk) accept(doc []byte) error {
+	if w.routing {
+		weight, ok, err := projectEdge(w.schema, w.projection, doc)
+		if err != nil || !ok {
+			return err
+		}
+		id, err := graphEndpoint(&w.graph.to, doc)
+		if err != nil {
+			return err
+		}
+		return w.Frontier.Relax(id, weight)
+	}
 	target := &w.graph.to
 	if w.incoming {
 		target = &w.graph.from

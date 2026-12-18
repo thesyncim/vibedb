@@ -7,7 +7,6 @@ import (
 	"math"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -270,12 +269,11 @@ func (g *sessionGraphs) finish() {
 	if cap(w.row) > maxRetainedFlatInsertBuf {
 		w.row = nil
 	}
+	w.schema = nil
+	w.Frontier.Finish()
 	w.graph = nil
 	if cap(w.masks) > 1024 {
 		w.masks = nil
-	}
-	if w.Bytes() > 1<<20 {
-		w.Frontier = graphwalk.Frontier{}
 	}
 	w.ctx = nil
 }
@@ -304,6 +302,7 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 			if uint64(v.rows.count) > math.MaxUint32 {
 				return ErrGraphLimit
 			}
+			w.schema = e.schema
 			w.vertices, w.edges, w.indexes = v, e, indexes
 			w.count = uint32(v.rows.count)
 			w.graph = p
@@ -345,6 +344,7 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 	if !read {
 		return nil
 	}
+	w.schema = e.schema
 	if tx := c.tx; tx != nil {
 		vt, et := tx.tables[p.Vertices], tx.tables[p.Edges]
 		if vt == nil || et == nil || vt.incarnation != v || et.incarnation != e || tx.ddl != nil || tx.layoutEpoch != c.db.layoutEpoch.Load() {

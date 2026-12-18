@@ -66,8 +66,9 @@ const (
 	// ReadFollower request, after any read cut.
 	readAppliedFloorMarker = 0xea
 	// readAsOfMarker marks an exact historical AS OF SYSTEM TIME snapshot cut.
-	readAsOfMarker  = 0xeb
-	graphReadMarker = 0xec
+	readAsOfMarker        = 0xeb
+	graphReadMarker       = 0xec
+	graphProjectionMarker = 0xed
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -869,7 +870,8 @@ var errBadGraphRead = errors.New("shardservice: invalid replicated graph read")
 
 func validGraphRead(req *ShardRequest) bool {
 	return req.GraphRead.Valid() && req.ExecutionMode == ExecutionReadOnly &&
-		req.ReadPolicy == ReadStrong && req.ReadCut.IsEmpty() && !req.ReadAsOf && req.ReadAppliedFloor == 0 &&
+		(req.ReadPolicy == ReadStrong && req.ReadAppliedFloor == 0 ||
+			req.ReadPolicy == ReadFollower && req.ReadAppliedFloor != 0) && req.ReadCut.IsEmpty() && !req.ReadAsOf &&
 		req.SQL == "" && len(req.Params)+len(req.ParamTypes) == 0 && !req.PartialAggregate &&
 		!req.RowBatch.present() && !req.HasMinPosition && req.BucketBits == 0 && len(req.AccessScopes) == 0 &&
 		req.ReadFenceID.IsZero() && !req.GlobalIndexLookup.present() && !req.PrimaryKeyRead.present() &&
@@ -1119,6 +1121,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 		return add(4 + len(s))
 	}
 	if g := req.GraphRead; g.Present() {
+		if g.Weight != 0 || g.Filter != 0 {
+			if err := add(1 + 4 + 4 + len(g.Value)); err != nil {
+				return 0, err
+			}
+		}
 		if err := add(1 + 4 + 4 + 8 + 4 + len(g.IDs) + 4 + len(g.Start)); err != nil {
 			return 0, err
 		}
@@ -1965,6 +1972,11 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u64(g.SchemaHash)
 		e.bytes(g.IDs)
 		e.bytes(g.Start)
+		if g.Weight != 0 || g.Filter != 0 {
+			e.u8(graphProjectionMarker)
+			e.u32(uint32(g.Weight)<<16 | uint32(g.Filter))
+			e.bytes(g.Value)
+		}
 	}
 	return e.err
 }
@@ -2318,6 +2330,15 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		g.SchemaHash = d.u64()
 		g.IDs = d.slice()
 		g.Start = d.slice()
+		if len(d.b) != 0 && d.b[0] == graphProjectionMarker {
+			d.u8()
+			cols := d.u32()
+			if cols == 0 {
+				return errBadGraphRead
+			}
+			g.Weight, g.Filter = uint16(cols>>16), uint16(cols)
+			g.Value = d.slice()
+		}
 		if d.bad() || uint32(g.Relation) != id || !validGraphRead(req) {
 			return errBadGraphRead
 		}

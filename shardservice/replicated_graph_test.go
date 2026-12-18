@@ -77,6 +77,7 @@ func TestGraphProbeWire(t *testing.T) {
 
 func BenchmarkGraphProbeWire(b *testing.B) {
 	r := packedGraphRequest()
+	r.GraphRead.Projection = graphwalk.Projection{Weight: 4, Filter: 5, Value: []byte("metro")}
 	r.GraphRead.IDs = make([]byte, 4*graphwalk.Batch)
 	buf := make([]byte, 0, 512)
 	out := make([]byte, 0, 2048)
@@ -92,5 +93,34 @@ func BenchmarkGraphProbeWire(b *testing.B) {
 			b.Fatal(err)
 		}
 		out = encodeGraphRow(out[:0], data)
+	}
+}
+
+func TestGraphProjectionWire(t *testing.T) {
+	r := packedGraphRequest()
+	r.GraphRead.Projection = graphwalk.Projection{Weight: 4, Filter: 5, Value: []byte("metro")}
+	r.ReadPolicy, r.ReadAppliedFloor = ReadFollower, 17
+	frame := encodeRequest(t, &r)
+	size, err := RequestFrameBytes(&r)
+	if err != nil || len(frame) != size {
+		t.Fatal(size, len(frame), err)
+	}
+	got, err := DecodeRequest(bytes.NewReader(frame))
+	if err != nil || !bytes.Equal(encodeRequest(t, got), frame) {
+		t.Fatal(err)
+	}
+	clone := cloneShardRequest(got)
+	got.GraphRead.Value[0]++
+	if string(clone.GraphRead.Value) != "metro" {
+		t.Fatal("borrowed filter")
+	}
+	r.GraphRead.Filter = 0
+	if ValidateRequest(&r) == nil {
+		t.Fatal("filter value without a field")
+	}
+	r.GraphRead.Value = nil
+	r.ReadAppliedFloor = 0
+	if ValidateRequest(&r) == nil {
+		t.Fatal("unfenced continuation")
 	}
 }

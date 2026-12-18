@@ -129,6 +129,20 @@ Static SQL can capture mutation candidates without applying changes.
 The optional `0xdc` marker carries keys and old documents, and `0xe4`
 carries before and after images.
 
+### Live graph probes
+
+Inside an RF3 SQL request, `0xec` introduces a relation ID (u32), source
+and target ordinals (two u16s), schema hash (u64), packed IDs and an
+inclusive resume key. The optional `0xed` extension adds weight and filter
+ordinals (two u16s) and a length-prefixed text value. Ordinals start at
+one. Zero omits that field. Upgrade shard readers before sending extensions.
+
+The response is one bytea cell. IDs are little-endian u32 values. For
+weighted reads each ID is followed by its little-endian u64 weight.
+A resume key and little-endian u32 trailer follow the records. The
+low 16 bits give the key length and the high 16 bits count completed
+sources. See the [page decoder](../../internal/graphwalk/probe.go).
+
 ## Placement tuple identity
 
 Route using the same codec and bucket width that built the catalog.

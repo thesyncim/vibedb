@@ -867,10 +867,25 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
 		switch expr.Value.Text {
-		case "graph_distance", "graph_reachable", "graph_node_count":
+		case "graph_path", "graph_cost", "graph_distance", "graph_reachable", "graph_node_count":
 			want := 2
 			if expr.Value.Text == "graph_node_count" {
 				want = 0
+			}
+			if expr.Value.Text == "graph_path" || expr.Value.Text == "graph_cost" {
+				if len(argNodes) < 3 || len(argNodes) > 6 {
+					return 0, fmt.Errorf("%w: %s expects a graph, two IDs, optional weight and optional filter pair", ErrScalarType, expr.Value.Text)
+				}
+				want = len(argNodes) - 1
+				for i := 3; i < len(argNodes); i++ {
+					if len(argNodes) >= 5 && i == len(argNodes)-1 {
+						break
+					}
+					col := &r.nodes[argNodes[i]]
+					if col.kind != statementScalarLiteral || col.operand.Kind != sqlast.OperandString || col.operand.Text == "" {
+						return 0, fmt.Errorf("%w: graph columns must be nonempty string literals", ErrScalarType)
+					}
+				}
 			}
 			if len(argNodes) == want+1 {
 				node := &r.nodes[argNodes[0]]

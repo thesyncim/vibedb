@@ -1,5 +1,5 @@
-// Package graphwalk shares the bounded sparse BFS queue between table graphs
-// in the local SQL driver and the replicated gateway.
+// Package graphwalk shares bounded sparse graph searches between the local
+// SQL driver and the replicated gateway.
 package graphwalk
 
 import "errors"
@@ -9,35 +9,53 @@ const Batch = 64
 var ErrLimit = errors.New("vibedb: graph workspace exceeds the statement memory budget")
 
 type Frontier struct {
-	Queue []uint32
-	seen  []uint32
+	routes routeState
+	Queue  []uint32
+	seen   []uint32
 	// Limit covers the queue and offset table including growth. A negative
 	// value opts out. Charge is optional admission by the owning session.
 	Limit  int64
 	Charge func(int64) error
 }
 
-func (w *Frontier) Bytes() int64 { return 4 * (int64(cap(w.Queue)) + int64(len(w.seen))) }
+func (w *Frontier) Bytes() int64    { return w.bfsBytes() + w.routes.bytes() }
+func (w *Frontier) bfsBytes() int64 { return 4 * (int64(cap(w.Queue)) + int64(len(w.seen))) }
 
-func (w *Frontier) Reset() {
-	if w.Limit >= 0 && w.Bytes() > w.Limit {
+// Trim releases an inactive search if the combined workspace no longer
+// fits. The two algorithms never expand vertices concurrently.
+func (w *Frontier) Trim() {
+	if w.Limit < 0 {
+		return
+	}
+	if w.Bytes() > w.Limit {
+		w.routes = routeState{}
+	}
+	if w.Bytes() > w.Limit {
 		w.Queue, w.seen = nil, nil
 	}
+}
+
+func (w *Frontier) Reset() {
+	w.Trim()
 	w.Queue = w.Queue[:0]
 	clear(w.seen)
 }
 
 // The open-addressed table holds one-based offsets into the queue. Space
 // depends on the number of reached vertices, even for sparse application IDs.
-func (w *Frontier) bucket(id uint32) uint32 {
-	mask := uint32(len(w.seen) - 1)
+func hashID(id uint32) uint32 {
 	h := id
 	h ^= h >> 16
 	h *= 0x7feb352d
 	h ^= h >> 15
 	h *= 0x846ca68b
 	h ^= h >> 16
-	for i := h & mask; ; i = (i + 1) & mask {
+	return h
+}
+
+func (w *Frontier) bucket(id uint32) uint32 {
+	mask := uint32(len(w.seen) - 1)
+	for i := hashID(id) & mask; ; i = (i + 1) & mask {
 		pos := w.seen[i]
 		if pos == 0 || w.Queue[pos-1] == id {
 			return i
@@ -54,10 +72,14 @@ func (w *Frontier) grow() error {
 		return ErrLimit
 	}
 	n := max(8, old*2)
-	peak := w.Bytes() + 12*int64(n)
+	peak := w.bfsBytes() + 12*int64(n)
 	if w.Limit >= 0 && peak > w.Limit {
 		return ErrLimit
 	}
+	if w.Limit >= 0 && peak+w.routes.bytes() > w.Limit {
+		w.routes = routeState{}
+	}
+	peak += w.routes.bytes()
 	if w.Charge != nil {
 		if err := w.Charge(peak); err != nil {
 			return err

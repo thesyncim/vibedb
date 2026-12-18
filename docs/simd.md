@@ -32,7 +32,7 @@ the representation and the bit width matter when choosing a kernel.
 | Blocked Bloom insert | Join Bloom filter signature insertion (`query/join_bloom.go`) | 8 signature words in registers (probes stay scalar) | Fused scalar insert |
 | Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 | NEON `Float64x2` / AVX2 `Float64x4` | Scalar fold & BM25 |
 | Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 | Scalar extraction |
-| Packed graph membership | At least 64 bytes of validated target IDs | 16 IDs per iteration, AVX2 or NEON | Scalar search |
+| Packed graph membership | Distance and unit-cost routes with at least 64 bytes of validated target IDs | 16 IDs per iteration, AVX2 or NEON | Scalar search |
 
 Exact decimal `SUM` and `AVG` are never vectorized. Every packed vector loop
 only loads complete in-bounds vectors and handles tails in scalar code so

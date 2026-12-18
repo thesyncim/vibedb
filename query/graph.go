@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/graphwalk"
 )
 
 // ReferencesGraph reports whether a scalar query names a graph matched by
@@ -20,6 +23,7 @@ func (s *Statement) ReferencesGraph(match func(string) bool) bool {
 			continue
 		}
 		switch n.funcName {
+		case "graph_cost", "graph_path":
 		case "graph_node_count":
 			if len(n.funcArgs) != 1 {
 				continue
@@ -72,8 +76,12 @@ type GraphBinding struct {
 	Context context.Context
 }
 
-func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (statementScalarValue, error) {
+func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, intermediate *intermediateBudget, charge *int64) (statementScalarValue, error) {
+	route := name == "graph_path" || name == "graph_cost"
 	want := 2
+	if route {
+		want = len(args) - 1
+	}
 	if name == "graph_node_count" {
 		want = 0
 	}
@@ -130,7 +138,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 		return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
 	}
 	var ids [2]uint32
-	for i, j := range args {
+	for i, j := range args[:2] {
 		v := r.values[j]
 		if v.isNull() {
 			return nullScalarValue(), nil
@@ -143,6 +151,56 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 			return statementScalarValue{}, fmt.Errorf("%w: graph node ID outside uint32", ErrScalarNumericRange)
 		}
 		ids[i] = uint32(n)
+	}
+	if route {
+		live, ok := reader.(interface {
+			Route(context.Context, graphwalk.Route) ([]uint32, int64, bool, error)
+		})
+		if !ok {
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires a live table graph", ErrScalarType, name)
+		}
+		q := graphwalk.Route{Src: ids[0], Dst: ids[1]}
+		opts := args[2:]
+		if len(opts)%2 != 0 {
+			q.Weight = r.nodes[opts[0]].operand.Text
+			opts = opts[1:]
+		}
+		if len(opts) == 2 {
+			q.Filter = r.nodes[opts[0]].operand.Text
+			v := r.values[opts[1]]
+			if v.isNull() {
+				return nullScalarValue(), nil
+			}
+			value, err := requireStringArg(name, v)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			q.Value = value
+		}
+		path, cost, found, err := live.Route(g.Context, q)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if !found {
+			return nullScalarValue(), nil
+		}
+		if name == "graph_cost" {
+			v := arenaIntScalar(arena, cost)
+			return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
+		}
+		if err := reserveScalarArena(intermediate, charge, arena, 11*int64(len(path))+1, "graph path"); err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		*arena = append(*arena, '[')
+		for i, id := range path {
+			if i > 0 {
+				*arena = append(*arena, ',')
+			}
+			*arena = strconv.AppendUint(*arena, uint64(id), 10)
+		}
+		*arena = append(*arena, ']')
+		return arenaJSONValue(arena, start), nil
 	}
 	d, ok, err := reader.Distance(g.Context, ids[0], ids[1])
 	if err != nil {

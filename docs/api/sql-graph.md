@@ -51,7 +51,8 @@ Declare and drop the graph outside a transaction on the same session.
 `DROP PROPERTY GRAPH` removes the name and leaves the rows and indexes
 intact. A file keeps the tables and indexes across restarts. Recreate
 the temporary binding on each new session. Persistent graph DDL, labels,
-filters, composite vertex keys and multiple element tables are unsupported.
+filters in the declaration, composite vertex keys and multiple element
+tables are unsupported.
 
 Use a literal graph name and a standalone scalar `SELECT` over one session
 graph. Bind both vertex IDs as usual. In memory or on disk a prepared query
@@ -72,6 +73,45 @@ can lower the traversal budget further. Exceeding the graph workspace
 returns `driver.ErrGraphLimit`. An interrupted search never reports a
 missing route. Use a context deadline to bound elapsed time.
 
+## Find the fastest route
+
+Run [airport.sql](../../examples/graph/airport.sql) one statement at a time
+on the same connection. It creates four stops and four directed services.
+The numbers in a path are the primary keys from `stops`, in travel order.
+
+| Question | SQL expression | Weekday result |
+| --- | --- | --- |
+| Fewest legs | `graph_path('airport', 1, 4)` | `[1,4]` |
+| Fastest route | `graph_path('airport', 1, 4, 'minutes')` | `[1,2,3,4]` |
+| Total travel time | `graph_cost('airport', 1, 4, 'minutes')` | `12` |
+| Fewest metro legs | `graph_cost('airport', 1, 4, 'mode', 'metro')` | `3` |
+| Fastest ferry trip | `graph_cost('airport', 1, 4, 'minutes', 'mode', 'ferry')` | `25` |
+
+Prepare both projections together to share the search. Bind the same
+mode in both positions. Graph and column names must be string literals.
+
+```sql
+SELECT graph_path('airport', 1, 4, 'minutes', 'mode', ?) AS stops,
+       graph_cost('airport', 1, 4, 'minutes', 'mode', ?) AS minutes;
+```
+
+Each leg costs one unless you specify a required integer column. Use
+nonnegative weights. The search rejects a negative weight when it reads
+that edge and reports an error if the best cost exceeds signed 64-bit
+range. The optional filter tests one required text column for exact
+equality before reading the cost. There are no transfer penalties or
+schedule calculations.
+
+`graph_path` returns a JSON array of vertex IDs. Ties favor fewer legs,
+then the smaller predecessor ID working back from the destination.
+Parallel edges can produce the same vertex list. The result omits edge IDs.
+An existing stop to itself returns a one-element path and zero cost.
+Missing endpoints, unreachable routes and NULL inputs return SQL NULL.
+
+These functions require a live table graph. Use `graph_distance` for
+a hop count alone. It uses a smaller workspace and can batch sources
+on replicated reads.
+
 ## Read live replicated edges
 
 Use the same declaration and prepared statement through a gateway with RF3
@@ -84,10 +124,11 @@ Sync points. Commit a write before querying the changed route. Explicit
 transactions, follower reads and historical reads cannot run a live walk.
 
 The gateway routes the endpoint checks by city ID. It sends up to 64 source
-IDs at a time to each edge shard because a service is placed by service ID.
-Each owner reads its source index at a quorum-confirmed version and sends
-back packed destination IDs. The gateway checks that the versions overlap
-before returning a row. A concurrent commit can cause a serialization
+IDs at a time for hop counts. Routes expand one stop at a time across
+all edge shards because a service is placed by service ID. Owners apply
+the filter and return packed destination IDs and any requested weights.
+Later probes must match the group's first quorum-confirmed index. The gateway
+checks that the versions overlap before returning a row. A concurrent commit can cause a serialization
 conflict, even if it touched an unrelated route in the same group. Retry the
 whole statement. A lost shard, a changed schema or a limit error cannot
 produce an unreachable result.

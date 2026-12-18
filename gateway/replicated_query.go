@@ -184,7 +184,10 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	if executor == nil || executor.client == nil || ctx == nil || req == nil || !validReplicatedRoute(route) {
 		return nil, nil, ErrReplicatedRoute
 	}
-	if req.ReadPolicy == shardservice.ReadFollower {
+	// A live graph continuation already has this group's quorum-confirmed
+	// index. Send it to the leader with that floor and check the returned
+	// index for exact equality in liveGraphCatalog.read.
+	if req.ReadPolicy == shardservice.ReadFollower && !(observed != nil && req.GraphRead.Present() && req.ReadAppliedFloor != 0) {
 		// One leader barrier per target group, then a follower leg; see
 		// queryFollowerSQLDirect. ReadStale takes the same path only when its
 		// cut is not closed on the last candidate (queryStaleThroughLeader);

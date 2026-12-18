@@ -132,5 +132,5 @@ from a copy to see how VibeDB records checkpoint generations.
 ## Next steps
 
 - [Prepare a statement once](../README.md#try-it-in-memory) for repeated bookings in one session.
-- [Find a route](../README.md#add-and-change-graph-edges) by connecting rows with foreign keys.
+- [Find a route](../README.md#add-and-change-graph-edges-with-sql) by connecting rows with foreign keys.
 - [Connect through PostgreSQL](operations/local-cluster.md) and verify a row after a cluster restart.

@@ -57,6 +57,7 @@ type liveGraphCatalog struct {
 	count          uint32
 	counted        bool
 	frontier       graphwalk.Frontier
+	projection     graphwalk.Projection
 	memoryMark     int64
 	cached         bool
 	src, dst, hops uint32
@@ -216,9 +217,7 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 		g.pageBytes = min(g.pageBytes, available/2)
 		g.frontier.Limit = available - g.pageBytes
 	}
-	if g.frontier.Limit >= 0 && g.frontier.Bytes() > g.frontier.Limit {
-		g.frontier.Reset()
-	}
+	g.frontier.Trim()
 	if g.frontier.Charge == nil {
 		g.frontier.Charge = g.charge
 	}
@@ -237,12 +236,10 @@ func (g *liveGraphCatalog) finish() {
 	g.lease = catalogLease{}
 	g.active = ""
 	g.result.Trim()
-	if g.frontier.Bytes() > 1<<20 {
-		g.frontier = graphwalk.Frontier{}
-	}
+	g.frontier.Finish()
 }
 
-// The final successful probe supplies the common linearization point. All
+// The last first-time quorum probe supplies the common linearization point. All
 // prior reads of its group returned that same applied index. Every other
 // observed group must still have that index at a subsequent quorum barrier.
 // A concurrent mutation (even an unrelated one) can force a retry. Never
@@ -282,6 +279,12 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 	req.RoutingVersion = distribution.RoutingVersion(route.Command.RoutingVersion)
 	req.OwnershipEpoch = distribution.OwnershipEpoch(route.Command.OwnershipEpoch)
 	req.ExecutionMode, req.ReadPolicy = shardservice.ExecutionReadOnly, shardservice.ReadStrong
+	// Reuse a quorum result only within this statement. The floor stops a
+	// lagging member, and the equality check below rejects newer cuts.
+	req.ReadAppliedFloor = g.applied[i]
+	if req.ReadAppliedFloor != 0 {
+		req.ReadPolicy = shardservice.ReadFollower
+	}
 	limit := g.pageBytes
 	if probe.Source == 0 {
 		limit = 128
@@ -299,7 +302,9 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 	if applied == 0 || g.applied[i] != 0 && g.applied[i] != applied {
 		return graphwalk.Page{}, driver.ErrTransactionConflict
 	}
-	g.applied[i], g.last = applied, i
+	if g.applied[i] == 0 {
+		g.applied[i], g.last = applied, i
+	}
 	page, err := resp.GraphPage()
 	if err != nil {
 		return graphwalk.Page{}, err
@@ -366,7 +371,7 @@ func (g *liveGraphCatalog) owner(n uint32) (int, error) {
 	return i, nil
 }
 
-func (g *liveGraphCatalog) endpoints(ctx context.Context, a, b uint32) (bool, error) {
+func (g *liveGraphCatalog) Endpoints(ctx context.Context, a, b uint32) (bool, error) {
 	first, err := g.owner(a)
 	if err != nil {
 		return false, err
@@ -420,7 +425,7 @@ func (g *liveGraphCatalog) Distance(ctx context.Context, src, dst uint32) (uint3
 }
 
 func (g *liveGraphCatalog) walk(ctx context.Context, src, dst uint32) (uint32, bool, error) {
-	ok, err := g.endpoints(ctx, src, dst)
+	ok, err := g.Endpoints(ctx, src, dst)
 	if err != nil || !ok || src == dst {
 		return 0, ok, err
 	}
@@ -477,4 +482,40 @@ func (g *liveGraphCatalog) expand(ctx context.Context, i int, probe graphwalk.Pr
 		probe.Start = append(g.resume[:0], page.Next...)
 		probe.IDs = probe.IDs[4*int(page.Skip):]
 	}
+}
+
+// Route uses the same ownership checks, quorum fences and page budget as
+// Distance. Each probe expands one settled vertex, across all edge owners.
+func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint32, int64, bool, error) {
+	schema := g.lease.snapshot.declaredTableSchema(g.plan.definition.Edges)
+	p, err := driver.GraphProjection(schema, q)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	g.projection = p
+	defer func() { g.projection = graphwalk.Projection{}; g.req.GraphRead = graphwalk.Probe{} }()
+	return g.frontier.Search(ctx, g, q)
+}
+
+func (g *liveGraphCatalog) ExpandRoute(ctx context.Context, id uint32) error {
+	for i := g.plan.edgeBase; i < len(g.plan.groups); i++ {
+		probe := g.plan.edges
+		probe.Projection = g.projection
+		probe.IDs = binary.LittleEndian.AppendUint32(g.ids[:0], id)
+		for {
+			page, err := g.read(ctx, i, probe)
+			if err != nil {
+				return err
+			}
+			done, err := g.frontier.RelaxPage(page.IDs, probe.Weight != 0)
+			if done || err != nil {
+				return err
+			}
+			if len(page.Next) == 0 {
+				break
+			}
+			probe.Start = append(g.resume[:0], page.Next...)
+		}
+	}
+	return nil
 }

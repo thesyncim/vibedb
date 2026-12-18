@@ -553,8 +553,9 @@ per tracked key slot.
 Use `CREATE TEMP PROPERTY GRAPH` to bind a graph to tables for one
 session. The [rail example](../../examples/rail/main.go) runs a prepared
 distance query as edges change. [Graph queries](../api/sql-graph.md)
-support directed distance, reachability and node counts over local or
-distributed bindings. Use `DROP PROPERTY GRAPH` to release a live binding.
+support directed distance, reachability and node counts. On live table
+graphs, [`graph_path` and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)
+also support integer weights and one text equality filter. Use `DROP PROPERTY GRAPH` to release a live binding.
 For traversal from Go, see the [graph API](../api/corpus.md).
 
 The parser recognizes additional SQL/PGQ syntax for persistent graph

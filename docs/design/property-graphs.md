@@ -64,6 +64,14 @@ holds both arrays. Budget 12 bytes per slot plus both arrays' old storage
 during growth. In memory, the search uses the outgoing foreign-key lookup.
 For a file, keep a single-column exact index on the source.
 
+[`graph_path` and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)
+use a [sparse Dijkstra search](../../internal/graphwalk/routes.go).
+Each reserved vertex slot costs 36 bytes including heap and hash offsets.
+Growth temporarily retains the previous arrays. Reconstruct the path by
+following predecessors, then reuse the heap buffer for the output IDs.
+A matching cost projection can reuse that result until the next different
+route query or the end of the statement.
+
 ### Read replicated indexes today
 
 The [replicated gateway](../../gateway/live_graph.go) needs strong
@@ -74,18 +82,21 @@ source index change in the same replicated apply step.
 1. Pin the catalog for this statement. Resolve endpoint checks by city ID.
    Shards check the schema hash and use the column ordinals to select
    compiled field accessors.
-2. Send up to 64 source IDs to each edge shard. Service ID determines
+2. Send up to 64 source IDs for distance or one settled vertex for
+   Dijkstra to each edge shard. Service ID determines
    ownership, so a busy origin can have departures on every shard.
 3. Read one page of packed destinations at a time, up to 64 KiB. If the
    reply is incomplete, its trailer identifies the completed sources and
    the first unread edge key. Copy that key before reusing the reply.
-4. Check for the destination before adding more cities to the queue.
-   Wide batches can use NEON or AVX2 when the build and CPU allow it.
-   A hit saves visited-set work for that batch.
+4. For unit costs, check for the destination before adding neighbors.
+   Wide batches can use NEON or AVX2. For weighted routes, relax each
+   matching edge. A direct connection can still cost more than a detour.
 5. Check the read point before returning. Every probe of a group,
    including continuations, must observe the same applied index.
-   After the last successful probe, every other participating group
-   must confirm its index with a quorum read barrier.
+   The first read of each group establishes its index by quorum. Later
+   probes reuse it as a floor and reject a newer index. Once all reads
+   finish, recheck every group except the last group first contacted.
+   Its initial quorum read supplies the shared point in time.
 
 That last check establishes a point in time shared by all observations.
 An unrelated commit in one group can invalidate the result. Retry the
@@ -142,10 +153,9 @@ height or reservation before publishing anything.
 
 Move the visited set to its owners. Batch each search level by shard and
 deduplicate arrivals there. Choose sparse IDs or bitmaps by encoded size.
-Distance needs no predecessor map. Path output would need predecessors,
-stable tie-breaking by application keys and ordered rows containing the
-step, vertex key and edge key. Multiple element tables would require
-qualified IDs. Weighted cost should be separate from hop count.
+The gateway currently holds the predecessor map. Returning a row per
+step with the edge key would also distinguish parallel services.
+Multiple element tables would require qualified IDs.
 
 A prepared plan would record directions and required indexes and
 revalidate them on schema changes. Pin one routing epoch and read cut.
