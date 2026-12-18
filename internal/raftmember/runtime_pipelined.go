@@ -932,20 +932,8 @@ driveDirect:
 			p.directQueue.pop()
 			return DriveResult{Kind: DriveMessage}, nil
 		}
-		if _, err := validateOrdinaryMessage(message); err != nil {
-			return DriveResult{}, runtime.fail(err)
-		}
-		if send == nil {
-			return DriveResult{}, errors.New("raftmember: nil outbound sink")
-		}
-		if err := send(OutboundMessage{Group: runtime.identity.Group,
-			From: message.GetFrom(), To: message.GetTo(), Message: message}); err != nil {
+		if err := runtime.sendDirect(message, send); err != nil {
 			return DriveResult{}, err
-		}
-		runtime.tracePeerStage("send", message)
-		p.directQueue.pop()
-		if message.GetType() == pb.MsgHeartbeat || message.GetType() == pb.MsgHeartbeatResp {
-			runtime.node.ReleaseHeartbeat(message)
 		}
 		return DriveResult{Kind: DriveMessage}, nil
 	}
@@ -1016,7 +1004,38 @@ driveDirect:
 	if len(ready.ReadOutcomes) != 0 {
 		result.Kind = DriveReadStatesFinished
 	}
+	// The caller can detach one immediate packet in this capture turn.
+	// Only an all-network Ready without proposals, outcomes or storage
+	// is eligible. Keep the queue head on backpressure, exactly as above.
+	if workspace != nil && workspace.SendReadHeartbeat && send != nil &&
+		proposalCount == 0 && len(ready.ReadOutcomes) == 0 && appendCount == 0 && applyCount == 0 && directCount > 0 {
+		if m, ok := p.directQueue.front(); ok && len(m.Context) == 8 && (m.GetType() == pb.MsgHeartbeat || m.GetType() == pb.MsgHeartbeatResp) {
+			if err := runtime.sendDirect(m, send); err != nil {
+				return DriveResult{}, err
+			}
+		}
+	}
 	return result, nil
+}
+
+func (runtime *Runtime) sendDirect(message *pb.Message, send func(OutboundMessage) error) error {
+	p := runtime.pipelined
+	if _, err := validateOrdinaryMessage(message); err != nil {
+		return runtime.fail(err)
+	}
+	if send == nil {
+		return errors.New("raftmember: nil outbound sink")
+	}
+	if err := send(OutboundMessage{Group: runtime.identity.Group,
+		From: message.GetFrom(), To: message.GetTo(), Message: message}); err != nil {
+		return err
+	}
+	runtime.tracePeerStage("send", message)
+	p.directQueue.pop()
+	if message.GetType() == pb.MsgHeartbeat || message.GetType() == pb.MsgHeartbeatResp {
+		runtime.node.ReleaseHeartbeat(message)
+	}
+	return nil
 }
 
 // beginApplyTask hands the Node applyCurrent's next run of at most

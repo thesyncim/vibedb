@@ -1191,3 +1191,56 @@ func TestRuntimeReadAuthorityEvidenceKeepsGroupAndBootIdentityDistinct(t *testin
 		t.Fatal("group and boot identity were not separated")
 	}
 }
+
+func TestHeartbeatMeasureMatchesProtobuf(t *testing.T) {
+	for _, kind := range []pb.MessageType{pb.MsgHeartbeat, pb.MsgHeartbeatResp} {
+		for _, n := range []uint64{1, 127, 128, 16384, 1 << 63} {
+			for _, ctx := range [][]byte{nil, {}, make([]byte, 8), make([]byte, 128)} {
+				for _, commit := range []*uint64{nil, new(uint64(0)), &n} {
+					m := &pb.Message{Type: kind.Enum(), From: &n, To: new(n + 1), Term: &n, Commit: commit, Context: ctx}
+					got, err := MeasureOrdinaryMessage(m)
+					if err != nil || got != proto.Size(m) {
+						t.Fatalf("size=%d err=%v want=%d for %v", got, err, proto.Size(m), m)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestReadIndexCaptureBackpressure(t *testing.T) {
+	id := testWALIdentity(242).MemberID
+	peer := id + 1
+	r := newRuntimeFixtureWithPipeline(t, 242, []uint64{id, peer}, testWALOptions(), true).runtime
+	var work ReadyWorkspace
+	work.SendReadHeartbeat = true
+	var sent int
+	blocked := errors.New("full outbox")
+	send := func(out OutboundMessage) error {
+		if out.Message.GetType() != pb.MsgHeartbeatResp || string(out.Message.Context) != "12345678" || out.To != peer {
+			t.Fatalf("bad heartbeat: %v", out.Message)
+		}
+		sent++
+		if sent == 1 {
+			return blocked
+		}
+		return nil
+	}
+	for round := range 2 {
+		if err := r.StepMessage(&pb.Message{Type: pb.MsgHeartbeat.Enum(), From: &peer, To: &id, Term: new(uint64(1)), Commit: new(uint64(1)), Context: []byte("12345678")}); err != nil {
+			t.Fatal(err)
+		}
+		result, err := r.DriveReady(&work, send, settleTestApplied)
+		if round == 0 {
+			if err != blocked || sent != 1 {
+				t.Fatalf("first capture: %+v %v, sent %d", result, err, sent)
+			}
+			result, err = r.DriveReady(&work, send, settleTestApplied)
+			if err != nil || result.Kind != DriveMessage || sent != 2 {
+				t.Fatalf("retry: %+v %v, sent %d", result, err, sent)
+			}
+		} else if err != nil || result.Kind != DriveCaptured || sent != 3 {
+			t.Fatalf("capture: %+v %v, sent %d", result, err, sent)
+		}
+	}
+}

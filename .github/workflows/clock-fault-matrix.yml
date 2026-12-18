@@ -80,6 +80,7 @@ jobs:
       fail-fast: false
       matrix:
         authority: ['0', '1']
+        workload: [Changing, Search]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -88,10 +89,10 @@ jobs:
       - name: Benchmark changing SQL routes across three Linux guests
         run: |
           CGO_ENABLED=0 go test -c ./gateway -o "$RUNNER_TEMP/gateway.test"
-          bash scripts/ci/graph-vm.sh "$RUNNER_TEMP/gateway.test" "$RUNNER_TEMP/graph-logs" "${{ matrix.authority }}"
+          bash scripts/ci/graph-vm.sh "$RUNNER_TEMP/gateway.test" "$RUNNER_TEMP/graph-logs" "${{ matrix.authority }}" "${{ matrix.workload }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guest-graph-${{ matrix.authority }}-${{ github.sha }}
+          name: guest-graph-${{ matrix.workload }}-${{ matrix.authority }}-${{ github.sha }}
           path: ${{ runner.temp }}/graph-logs/*.log
           retention-days: 7

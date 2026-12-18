@@ -323,7 +323,7 @@ func (policy ReadAuthorityPolicy) PolicyDigest() [32]byte {
 		_, _ = hash.Write(voter[:])
 	}
 	var digest [32]byte
-	copy(digest[:], hash.Sum(nil))
+	hash.Sum(digest[:0])
 	return digest
 }
 

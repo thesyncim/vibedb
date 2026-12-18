@@ -53,6 +53,23 @@ func TestAuthorityFrameRoundTripRequestAndGrant(t *testing.T) {
 			if inbound.Group != group || inbound.Message != nil || inbound.Authority == nil {
 				t.Fatalf("inbound = %+v, want detached authority payload", inbound)
 			}
+			pool := newHeartbeatPool()
+			identity := testPeerIdentity(receiver, sender.LocalNode())
+			first, err := receiver.decodeInbound(identity, frame, nil, pool)
+			if err != nil || first.ControlRelease() == nil {
+				t.Fatalf("borrow control: %v", err)
+			}
+			for range 40 {
+				next, err := receiver.decodeInbound(identity, frame, nil, pool)
+				if err != nil || next.Authority == first.Authority || *next.Authority != message {
+					t.Fatalf("borrow while outstanding: %v", err)
+				}
+				next.ControlRelease()()
+			}
+			if *first.Authority != message || inbound.ControlRelease() != nil {
+				t.Fatal("wrong control frame lifetime")
+			}
+			first.ControlRelease()()
 			if *inbound.Authority != message {
 				t.Fatalf("authority = %+v, want %+v", *inbound.Authority, message)
 			}

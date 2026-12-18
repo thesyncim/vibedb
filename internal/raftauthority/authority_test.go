@@ -465,3 +465,67 @@ func TestReadAuthorityFinalValidationAndInvalidation(t *testing.T) {
 		t.Fatalf("invalidated token validation = %v", err)
 	}
 }
+
+func renewalFixture(t testing.TB) func() AuthorityToken {
+	t.Helper()
+	p := authorityTestPolicy(true)
+	src := &manualClock{}
+	c := NewCheckedClock(src)
+	group, config := authorityTestGroup(), authorityTestConfig()
+	obs := authorityTestObservation(5, 1, config)
+	var books [2]*PromiseBook
+	for i := range books {
+		b, err := NewPromiseBook(c, group, uint64(i+1), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		books[i] = b
+	}
+	var round AuthorityRound
+	var nonce uint64
+	return func() AuthorityToken {
+		src.now++
+		nonce++
+		_, req, err := round.Start(c, group, 1, 22, 5, config, obs, p, nonce)
+		if err != nil || round.HasQuorum() {
+			t.Fatalf("new round inherited quorum or failed: %v", err)
+		}
+		for _, book := range books {
+			grant, err := book.Grant(req, obs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := TakeMessage(Message{Kind: MessageGrant, Request: req, Grant: grant})
+			err = round.AddGrant(slot.Message.Grant)
+			slot.Release()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		token, err := round.Token(obs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+}
+
+func TestAuthorityRenewalStorage(t *testing.T) {
+	renew := renewalFixture(t)
+	a, b := renew(), renew()
+	if b.Nonce != a.Nonce+1 || b.StartedAt <= a.StartedAt {
+		t.Fatal("renewal reused prior token")
+	}
+	if n := testing.AllocsPerRun(100, func() { renew() }); n != 0 {
+		t.Fatalf("renewal allocated %v", n)
+	}
+}
+
+func BenchmarkAuthorityRenewal(b *testing.B) {
+	renew := renewalFixture(b)
+	renew()
+	b.ReportAllocs()
+	for b.Loop() {
+		renew()
+	}
+}

@@ -759,6 +759,7 @@ func newHost(
 	if serving.Settle != nil {
 		host.settle = host.settleOwnedBatch
 	}
+	host.ready.SendReadHeartbeat = true
 	host.readySend = host.enqueueReadyOutbound
 	if host.incarnation == 0 {
 		host.incarnation = NewBootIncarnation()

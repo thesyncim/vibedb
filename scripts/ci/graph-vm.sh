@@ -5,6 +5,8 @@ umask 077
 binary=$(realpath "${1:?static gateway.test required}")
 logs=${2:?evidence directory required}
 mode=${3:?authority flag required}
+workload=${4:-Changing}
+[[ $workload == Changing || $workload == Search ]]
 [[ $mode == 0 || $mode == 1 ]]
 mkdir -p "$logs"
 work=$(mktemp -d)
@@ -42,7 +44,7 @@ mount -t ext4 /dev/vda /tmp
 echo "voter $id boot $(cat /proc/sys/kernel/random/boot_id)"
 export GOMAXPROCS=2 VIBEDB_GRAPH_GUEST="$id" VIBEDB_GRAPH_AUTHORITY="$mode" VIBEDB_RF3_QUORUM_QUALIFICATION=1
 if [ "$id" = 1 ]; then
-  bench=BenchmarkLiveRF3RouteChanging
+  bench=BenchmarkLiveRF3Route${workload}
   if [ "$mode" = 1 ]; then bench=${bench}Authority; fi
   /test -test.run '^$' -test.bench "^$bench$" -test.benchtime=1000x -test.benchmem -test.v -test.timeout=5m
 else
@@ -53,7 +55,7 @@ poweroff -f
 INIT
 chmod +x "$work/root/init"
 for id in 1 2 3; do
-  echo "id=$id mode=$mode" >"$work/root/node"
+  echo "id=$id mode=$mode workload=$workload" >"$work/root/node"
   (cd "$work/root" && find . -print0 | cpio --null -o -H newc --quiet) >"$work/rd$id"
   truncate -s 4G "$work/disk$id"
   mkfs.ext4 -q -F "$work/disk$id"
@@ -69,5 +71,5 @@ pids=()
 cat "$logs"/*.log
 for id in 1 2 3; do grep -q '^graph-complete' "$logs/guest-$id.log"; done
 test "$(grep -h '^voter .* boot ' "$logs"/*.log | awk '{print $4}' | sort -u | wc -l)" -eq 3
-grep -E 'BenchmarkLiveRF3RouteChanging.*ns/op.*B/op.*allocs/op' "$logs/guest-1.log"
+grep -E "BenchmarkLiveRF3Route${workload}.*ns/op.*B/op.*allocs/op" "$logs/guest-1.log"
 grep 'authority hits=' "$logs/guest-1.log"

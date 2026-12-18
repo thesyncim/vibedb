@@ -197,7 +197,10 @@ func CarriesQuiescence(message *pb.Message) bool {
 // ReadyWorkspace is zero-value scratch for one serialized DriveReady lane. A
 // scheduler should reuse one workspace across all of its Runtime groups.
 type ReadyWorkspace struct {
-	normal raftmodel.NormalApplyBatchWorkspace
+	// SendReadHeartbeat lets a pipelined capture transfer the first
+	// immediate ReadIndex heartbeat to a nonblocking, detaching sink.
+	SendReadHeartbeat bool
+	normal            raftmodel.NormalApplyBatchWorkspace
 }
 
 // AppliedBatch is the exact atomically published normal-entry range offered to
