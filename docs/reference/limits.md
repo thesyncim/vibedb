@@ -2,94 +2,113 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-A request must fit every limit it crosses. A SQL result that fits the
-query workspace can still exceed the client frame limit. Identify the
-component that refused the request before changing a setting.
+Start with the component that refused the request. A row can fit the
+query workspace and still exceed the client frame size. Sizes below
+use binary units (1 MiB = 1,048,576 bytes).
 
-Sizes use binary units. A workspace budget covers the named allocations.
-Measure process memory separately. Read the zero-value rule for each flag,
-especially `-max-memory-bytes`, where explicit zero disables admission checks
-based on that watermark.
+| Symptom | Check first |
+| --- | --- |
+| Startup reports an insufficient file limit | [Process limits](#process-memory-and-file-descriptors) |
+| The query worked until more clients connected | [Memory admission](#process-memory-and-file-descriptors) and [gateway profiles](#routing-and-gateway-profiles) |
+| A large cursor creates temporary files | [Spill thresholds](#query-sql-and-pgwire) |
+| A request exceeds a frame or statement limit | [SQL and PostgreSQL bounds](#query-sql-and-pgwire) or the [native wire format](native-wire.md) |
+| A replicated request cannot acquire a pin | [RF3 admission](#shard-services-and-rf3) |
+
+A **hard limit** rejects larger inputs. A **default** can depend on the
+chosen profile. A **spill threshold** moves work to temporary storage.
+A **retention limit** caps idle reuse. Exceeding it can allocate memory
+on the next call.
 
 ## Process memory and file descriptors
 
-Applied at startup by `vibedb-gateway serve`, `vibedb-shard serve-node`, and
-`vibedb-shard serve-rf3` (`internal/resourceguard`).
+These startup checks apply to `vibedb-gateway serve`,
+`vibedb-shard serve-node` and `vibedb-shard serve-rf3`. An embedded
+library session has no node memory plan.
 
-| Resource | Value | Kind |
-| --- | ---: | --- |
-| Memory admission watermark (`-max-memory-bytes`) | unset: 90% of a finite cgroup memory limit, else disabled; explicit `0` disables | default |
-| Memory sample | Linux: `RssAnon` (resident anonymous memory); elsewhere or on read failure: Go-runtime memory not released to the OS plus mapped off-heap arenas (an upper bound) | invariant |
-| Sample refresh | at most every 250 ms | invariant |
-| Node memory plan bound | the memory watermark, capped at 90% of a finite cgroup limit; none when the watermark is disabled | default |
-| Plan shares of the bound | page cache 30% and query 35% (reserved); Raft 15% and connections 10% (reported); headroom 10% (never charged) | invariant |
-| Statement reservation quantum | 32 KiB per per-statement budget; shed candidates from 1 MiB | invariant |
-| Shedding | starts when a sample exceeds the bound, stops when one falls below 15/16 of it; cancels the largest running statements holding at least 1 MiB until the live query charge is at most half its value at the trip (and at most half the share) | invariant |
-| Table resident minimum | the smallest budget with the same transaction geometry as the preferred one: about 17 MiB for RF3 replicated-apply system and capture tables (opaque values, no primary overlay); the full 64 MiB for tables with a primary overlay, whose dirty window is sized from the whole budget; always granted, even past the page-cache share | derived |
-| Go soft memory limit | with a plan: the bound minus the page-cache share; with the watermark disabled: 80% of the cgroup limit; only when `GOMEMLIMIT` is unset | default |
-| Free-disk watermark (`-min-free-disk-bytes`) | `0` (disabled) | default |
-| File-descriptor reserve beyond listener caps | 1,024 | invariant |
+### Before starting the process
 
-The cgroup limit is the minimum finite `memory.max` (v2) or
-`memory.limit_in_bytes` (v1) from the process's cgroup up to its mount root,
-read once. Startup fails with the required `ulimit -n` value when the sum of
-listener connection caps plus the reserve exceeds the soft `RLIMIT_NOFILE`;
-outbound connection pools are not budgeted beyond the reserve. Above a
-watermark, new gateway SQL requests and data reads and writes on the RF3
-native service, over a socket or dispatched in process by an embedded gateway,
-are refused before any work with a typed resource refusal: PostgreSQL clients
-get SQLSTATE `53200` (memory) or `53100` (free disk) and the native data API
-`out_of_memory` or `disk_full`, all retryable once the node recovers. A gateway
-reports the refusal as is: it neither treats it as a lost leader nor retries it
-on another replica. Raft replication, snapshots, control, topology, and
-transaction-recovery traffic are never gated.
+- Set `ulimit -n` to at least the sum of listener connection caps plus
+  1,024. Startup reports the required value. Allow extra descriptors
+  for outbound pools that exceed the reserve.
+- Omit `-max-memory-bytes` to use 90% of a finite cgroup memory limit.
+  Without one, admission by memory is off. Passing `0` directly to
+  the server disables the watermark and plan. The
+  [development launcher](cli.md#cluster-dev) handles zero differently.
+- The process reads the lowest finite `memory.max` (v2) or
+  `memory.limit_in_bytes` (v1) once, from its cgroup to the mount root.
+  The node plan caps its bound at 90% of that limit even with a larger
+  explicit watermark.
+- Set `-min-free-disk-bytes` to reserve disk headroom. Zero disables it.
 
-The node memory plan (`internal/nodemem`) applies to already admitted work.
-Every SQL read a gateway PostgreSQL session executes (including a `RETURNING`
-projection and the gateway's cross-shard coordinator sources) and every RF3
-shard SQL read reserves from the query share as its result, heap-work, aggregate, and
-join-pair budgets grow, before the storage grows (join pair addresses are
-charged when committed). A statement whose next quantum does not fit fails
-with SQLSTATE `53200` (out_of_memory); it is not retried on a larger tier.
-Each durable table's resident budget (64 MiB by default) is granted from
-the page-cache share when it opens: with less left it gets the largest budget
-down to its minimum, the smallest budget whose transaction geometry (page and
-byte bounds, overlay window, buffer count) equals the preferred budget's, so a
-smaller grant shrinks only the read cache and never changes which
-transactions the table accepts. The minimum is always granted, so
-opening a table never fails on the share; a minimum granted past the
-share is counted in `vibedb_memory_page_cache_grants_over_share_bytes` (granted
-arena capacity, not memory in use) and a log line naming the bound that would
-cover it. Grants are fixed while a table is open: a table opened
-after the share is full gets its minimum even while earlier tables keep
-their full budget. The arenas are anonymous mappings made resident only as
-pages are cached, so a grant is an upper bound on a table's resident
-cache, not its current use. Because a table with a primary overlay (every
-default SQL table) has a minimum equal to its full 64 MiB budget, the
-page-cache share today is a reporting upper bound for SQL tables, not a
-reservation: only RF3 system and capture tables shrink to fit it.
-Follow-up: charge resident frames at first use and rebalance grants. When a memory
-sample crosses the bound, shedding starts and stays on until a sample falls
-below 15/16 of the bound. While it is on, each sample cancels running
-statements holding at least 1 MiB, largest first, until the query share's
-charge is at most half the charge at the trip (and at most half the share);
-they fail with SQLSTATE `53200`. Smaller statements are never shed. A trip
-with no such statement running sets that target to zero, so a statement of
-1 MiB or more admitted before memory falls below 15/16 of the bound is shed. No
-single SQL read can exceed the query share on its own: per-statement budgets
-(shard tiers of 8 MiB working and 4 MiB result, the 16 MiB interactive
-coordinator, the session result bound) sit far below it at any bound a node
-runs in, so share refusals come from many concurrent statements. Not accounted: Go runtime overhead
-and goroutine stacks; Raft buffers (reported as 84 MiB per hosted group);
-PostgreSQL session buffers (reported as 80 MiB per session); durable executor
-batch frontiers and fixed worker storage; warm capacity retained by pooled
-executors; results a gateway has returned and is still sending; shard
-responses a gateway buffers before they become coordinator sources; SQL write execution inside the embedded SQL driver
-(DML apply and `INSERT ... SELECT` staging); full-text index builds; committer, retirement, and
-snapshot-transfer buffers. The embedded library has no plan. The kernel OOM
-killer and `EMFILE` remain the hard ceilings.
+### When the server refuses work
+
+| Condition | PostgreSQL SQLSTATE | Native data API |
+| --- | --- | --- |
+| Memory pressure | `53200` | `out_of_memory` |
+| Insufficient disk space | `53100` | `disk_full` |
+
+Retry once the node recovers. The gateway returns the refusal directly.
+It keeps the leader route and does not retry on a different replica.
+These checks run before new gateway SQL requests and RF3 native data
+reads and writes, including calls dispatched in process. Replication,
+snapshots, control, topology and transaction recovery can still proceed.
+
+The memory sample refreshes at most once per 250 ms. Linux uses
+`RssAnon`. If unavailable, the process estimates an upper bound from
+Go memory still held by the runtime plus mapped off-heap arenas.
+
+### Where memory goes
+
+| Share of the plan | Use | How to interpret it |
+| ---: | --- | --- |
+| 35% | SQL reads | Enforced as query budgets grow |
+| 30% | Page cache | Table grants can exceed this share |
+| 15% | Raft | Reported estimate of 84 MiB per hosted group |
+| 10% | Connections | Reported estimate of 80 MiB per PostgreSQL session |
+| 10% | Headroom | Never charged |
+
+Unless you set `GOMEMLIMIT`, the runtime soft limit is the plan bound
+minus the page cache share. With the watermark disabled and a finite
+cgroup limit, the runtime uses 80% of that limit.
+
+**SQL reads.** Gateway PostgreSQL queries, including `RETURNING` and
+cross-shard sources, and shard SQL reads reserve in 32 KiB increments
+for results, heap work, aggregates and join pairs. The reservation
+precedes allocation except for join-pair addresses charged on commit.
+A failed reservation returns `53200` without retrying on a larger tier.
+Check concurrency as well as individual statement budgets. The shard
+working and result tiers are 8 and 4 MiB, and the interactive coordinator
+allows 16 MiB.
+
+**Cancellation under pressure.** When a sample exceeds the bound, the
+node cancels statements charged at least 1 MiB, largest first, with
+`53200`. It aims for the smaller of half the initial query charge and
+half the query share. If no eligible statement was running at the
+start, the target is zero. Newly admitted large statements can also
+be cancelled until a sample falls below 15/16 of the bound.
+
+**Page cache.** A table keeps its opening grant until close. The node
+reduces the preferred grant (normally 64 MiB) only if it can preserve
+transaction page and byte bounds, overlay windows and buffer counts.
+RF3 system and capture tables can shrink to about 17 MiB. Default SQL
+tables with primary overlays need the full 64 MiB. The node always
+grants the minimum. Earlier grants stay in place.
+
+Check `vibedb_memory_page_cache_grants_over_share_bytes` and the log
+for the bound required to cover the grants. Mapped pages become
+resident on use. A grant measures capacity and can exceed actual RSS.
+
+**Outside these reservations.** Allow for runtime overhead, stacks,
+Raft and session buffers, executor batches, fixed workers, pooled
+scratch, results waiting to send, buffered shard replies, SQL writes
+(including INSERT SELECT staging), full-text builds, commit and
+retirement buffers and snapshot transfers. The OS can still kill the
+process or refuse a file open with `EMFILE`.
 
 ## Storage and full-text search
+
+Check both table count and catalog size when adding tables. A database
+can exhaust catalog space before reaching its descriptor allowance.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
@@ -102,27 +121,47 @@ killer and `EMFILE` remain the hard ceilings.
 
 ## Query, SQL, and `pgwire`
 
+### Work that can spill
+
+Allow temporary space for both sides of a merge. A small batch budget
+can produce many runs even if the final result contains few rows.
+
 | Resource | Value | Kind |
 | --- | ---: | --- |
-| [Procedure cursor snapshots](sql.md#returning-multiple-result-sets) | 1 MiB shared logical storage before spilling a projection to temporary files | spill threshold |
-| [Local cursor join replay](sql.md#cursors-records-and-output-parameters) | 256 KiB estimated per durable input, plus page scratch | spill threshold |
+| [Procedure cursor snapshots](procedures.md#returning-multiple-result-sets) | 1 MiB shared logical storage before spilling a projection to temporary files | spill threshold |
+| [Local cursor join replay](procedures.md#cursors-records-and-output-parameters) | 256 KiB estimated per durable input, plus page scratch | spill threshold |
+| [Distributed join replay](sql.md#distributed-result-streaming) | 32 KiB per replayed input before spilling, plus page scratch | spill threshold |
 | Local multiway right/full join matches | 32 KiB of masks per stage before spilling additional masks | spill threshold |
 | Paged local and distributed grouped aggregates | Smaller of 1 MiB, one quarter of query memory and any positive intermediate budget. Exact numeric pressure can trigger an earlier spill. | estimated batch threshold |
 | Paged group runs | 1 GiB default live spill quota including concurrent merge inputs and outputs. Up to 32 runs per file, one file per active merge level per sort order. | default / retention limit |
-| [Native TCP cursor previews](../api/sql.md#reading-multiple-result-sets) | 8 KiB per CALL reply, then ordinary FETCH | optimization threshold |
+
+### Cursor reuse and previews
+
+| Resource | Value | Kind |
+| --- | ---: | --- |
+| [Native TCP cursor previews](../api/result-sets.md) | 8 KiB per CALL reply, then ordinary FETCH | optimization threshold |
 | Shared grouped query scratch | 16 MiB estimated shared idle budget for group workspaces and merge readers per process. Up to 64 workspaces of at most 640 KiB each and 64 reader sets per merge phase. | retention limit |
 | Cursor spill files | Up to 16 empty handles cached per process for the default temporary directory. Linux and macOS can use up to 128 raw descriptors before falling back to ordinary file handles. | retention / optimization threshold |
 | Wide snapshot scratch | Up to 64 idle rows sharing 4 MiB for cells and encoded bytes per process. Procedure headers share a separate budget of 32,768 column and schema pairs across up to 64 idle sets. | retention limit |
 | Native and procedure cursor scratch | One inline buffer and up to 64 additional idle buffers per fixed layout. Extra sessions can allocate on demand. | retention limit |
 | Shared sort scratch | One idle buffer set of up to 512 KiB per process | retention limit |
-| [Distributed join replay](sql.md#distributed-result-streaming) | 32 KiB per replayed input before spilling, plus page scratch | spill threshold |
+
+### Execution and parsing
+
+| Resource | Value | Kind |
+| --- | ---: | --- |
 | Materialized result | 100,000 rows / 64 MiB (`-1` disables) | default |
-| Intermediate / join-pair / heap / exact agg | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
-| Recursive CTE / set tree | 1,000 iters, 100k rows, 64 MiB / 1M rows, 64 MiB, depth 256 | default / hard |
+| Intermediate results / join pairs / heap work / exact aggregates | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
+| Recursive CTE / set tree | 1,000 iterations, 100,000 rows, 64 MiB / 1,000,000 rows, 64 MiB, depth 256 | default / hard |
 | SQL text / placeholders / depth / clause list | 16 MiB / 65,536 / 64 (subquery 32) / 1,024 | hard |
 | `database/sql` single param / all params / savepoints | 4 MiB / 16 MiB / 64 | hard |
+
+### PostgreSQL connections and messages
+
+| Resource | Value | Kind |
+| --- | ---: | --- |
 | `pgwire` startup / body / DataRow / Bind params | 10,000 B / 16 MiB / 16 MiB / 32,767 | hard |
-| `pgwire` stmts / portals / simple batch | 1,024 each | hard |
+| `pgwire` statements / portals / simple batch | 1,024 each | hard |
 | `pgwire` retained prepared-input and portal bytes / idle read buffer | 16 MiB each / 64 KiB | hard |
 | `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (4 MiB result cap; no flag) | default |
 | `pgwire` startup / write / in-flight message timeouts; idle session | 10 s / 30 s / 5 min; none unless `idle_session_timeout` is set (TCP keepalive finds a dead peer within 150 s) | default |
@@ -137,6 +176,10 @@ killer and `EMFILE` remain the hard ceilings.
 | `ReadStale` staleness (`Profile.Staleness`, `vibedb.read_staleness`) | 3 s default; 700 ms minimum (200 ms closed-timestamp apply allowance + 500 ms maximum clock offset) | default / hard |
 | Native RF3 reads: concurrency / bytes / scatter | 256 (max 65,536) / 256 MiB (max 64 GiB) / 16 (max 1,024) | default / hard |
 | Native RF3 point and batch read charge | 64 B while the read is in flight (plus the batch's pressure points), then the response's actual length until it is released; a response that does not fit is refused as read admission (retryable) | invariant |
+
+A gateway enforces both per-shard and combined limits. For example,
+two interactive sources of 30,000 rows each fit separately but exceed
+the combined 50,000-row allowance if all rows are returned.
 
 | Operation class | Scatter | Concurrency | Aggregate rows / bytes | Per-shard rows / bytes | Whole / shard deadline |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -159,11 +202,14 @@ killer and `EMFILE` remain the hard ceilings.
 | RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
 | Replicated command / result / user relations / mutations / distinct mutations per table-group | 16 MiB / 16 MiB / 59 / 65,536 / 256 (`MaxDistinctMutations`) | hard |
 | Request-ledger admission per request | head + open-request row + plan + largest wave command + fixed future rows: 11,317 B for the two-target test write, so the development budget (64 MiB capacity, 8 MiB cleanup reserve) admits 5,188 concurrent requests | derived |
-| Exactly-once sessions per group (`max_sessions` in the RF3 apply profile) | 128 in the dev cluster (max 1,048,576); with that many sessions a group refuses a new session Open before Raft until a session is released or reclaimed, or until the leader's next-stamp estimate reaches the earliest execution-session lapse deadline (the Open is then proposed and reclaims that session at apply); a gateway opens its pin session again on its next renewal or recovery attempt | default |
-| Exactly-once client identities per group | no bound beyond live sessions: an identity's authority binding (the class it is bound to) is deleted with its session's release or reclaim, so released identities leave nothing; while its session lives, the identity cannot open a session of another class | invariant |
-| Execution pins held per ledger-home group | 1,048,576 (`MaxActiveExecutionPins`); a pin record exists from its request's acquisition to the terminal entry that releases it, so this bounds the requests holding a pin at once on one group. An Acquire over it is refused before Raft as an admission bound, never as a conflict. A call with a deadline retries it and the Acquire applies once a request finishes; if the deadline ends first, the call returns unresolved with the bound as its cause. A call without a deadline, and a recovery attempt, return the bound after the one refused proposal. Either way the request stays Sealed for a later attempt or recovery. Request-ledger capacity is a separate, configured limit: a Create the ledger cannot reserve is refused with its own ledger-capacity result | invariant |
-| Execution-pin session lifetime | until its pin is released or taken over when it holds the pin; otherwise 120 s after its Open on the ledger-home group's commit clock, after which the next accepted session Open reclaims it (a refused Open reclaims nothing) (up to 2 per Open, as many as the minimum hidden-table profile for the retry window holds after the Open's own rows, at least 1 full-ring session; never more on a replica with larger local limits) | invariant |
-| Execution pins per pin session | 1; a session that holds a pin is refused (index conflict) when it commands any pin that does not name it as holder | invariant |
+| Exactly-once sessions | 128 per development group, up to 1,048,576 (`max_sessions`) | default / hard |
+| Active execution pins | 1,048,576 per ledger-home group (`MaxActiveExecutionPins`), one per pin session | hard |
+| Unused pin session | 120 s after Open on the home group's commit clock | invariant |
+
+### Connections, movement and backups
+
+| Resource | Value | Kind |
+| --- | ---: | --- |
 | Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |
 | Migration rates: CPU & disk / net / active / workspace | 64 MiB/s (4 MiB) / 32 MiB/s (2 MiB) / 2 / 16 MiB | default |
@@ -171,13 +217,43 @@ killer and `EMFILE` remain the hard ceilings.
 | Schema rollout: manifest file / bundle / concurrent replica installs per gateway rollout / per-shard install storage | 4 MiB / 64 MiB / ≤64 / 1 GiB (256 records) | hard |
 | Exchange mailbox: batch / lifetime / static registry | 65,536 rows & 4 MiB / 16M rows & 1 GiB / 1,024 (512 MiB) | hard / default |
 
+### If a request cannot acquire a pin
+
+Separate ledger capacity, session capacity and execution pins. They
+fail at different stages of an [exactly-once write](../design/exactly-once-writes.md).
+
+1. **Create.** The ledger must reserve enough bytes for the request.
+   An insufficient reservation returns a ledger-capacity refusal.
+2. **Open.** At the session cap the group refuses new sessions before
+   Raft, unless the leader estimates the next stamp can reclaim an expired
+   session. Only an accepted Open reclaims sessions at apply. The gateway
+   reopens its pin session on renewal or recovery.
+3. **Acquire.** A full pin table causes an admission refusal before
+   Raft. With a deadline, the caller retries until space frees or the
+   deadline expires. Expiry returns an unresolved outcome with the
+   refusal as its cause. Recovery and calls without deadlines return
+   after one refusal. The request remains Sealed for a later attempt.
+
+A held pin protects its session until release or takeover. A session
+holding a pin receives an index conflict if it commands another pin
+without being its holder. An identity stays bound to its class until
+release or reclamation. Released identities consume no extra slots.
+
+One accepted Open reclaims up to two expired sessions. The minimum
+hidden-table profile determines how many fit after reserving the Open's
+own rows and retry window, including space for at least one full-ring
+session. A larger local limit never changes that calculation.
+
 ## Durable storage
+
+Use the [on-disk format](../format.md) to identify the relevant file.
+The decision log and per-group Raft WAL have different limits.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
 | Base page / default max extent / codec hard max | 4,096 B / 64 KiB / 64 MiB | invariant / default / hard |
 | Resident page cache / snapshot leases / retired extents | 64 MiB / 1,024 / 65,536 (max 16,777,216) | default / hard |
-| Exact index tuple / aliases / physical / page catalog | 4 components / 4,096 / 64 / 32 MiB | hard |
+| Exact index tuple / aliases / physical / page catalog | 8 components / 4,096 / 64 / 32 MiB | hard |
 | `txn.vtm` decision log | 1 MiB default (16 MiB hard; 64 participants/record) | default / hard |
 | Per-group Raft WAL (file / record / live) | 256 MiB / 80 MiB / 128 MiB (max 4 GiB / 96 MiB / 2 GiB) | default / hard |
 

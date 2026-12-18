@@ -2,24 +2,27 @@
 
 [Benchmark guide](../../docs/performance.md)
 
-This suite models a Portuguese legal research database with time ranges,
-text indexes and graph joins. The generator produces synthetic names,
-identifiers and legal text from deterministic inputs.
+Choose the synthetic suite for a repeatable local test. Use the
+[live comparison](#live-showdown-against-a-real-postgresql-database)
+when you have a PostgreSQL 16 database and a matching VibeDB import.
+Only the second path needs real data.
 
 ## What this suite tests
 
-| Question | Where to look |
+The generator creates deterministic names, identifiers and Portuguese
+legal text. The queries combine temporal ranges, text indexes and joins
+between related legal documents.
+
+| If you need to check | Start with |
 | --- | --- |
-| Will the schema work? | `TestLexSimplexFeatureParityMatrix` in [compat_test.go](compat_test.go) checks the embedded driver, schema validators and wire endpoint separately. |
-| Does the query use an index? | `TestLexSimplexJoinMaterializationAndPlans` records plans for lookups, prefixes, ranked search and joins. |
-| What does it cost? | [bench_test.go](bench_test.go) measures point reads, historical queries, joins and text search. |
+| Whether each endpoint accepts the schema | [TestLexSimplexFeatureParityMatrix](compat_test.go) checks the embedded driver, schema validators and wire endpoint separately |
+| Whether the intended indexes serve the query | [TestLexSimplexJoinMaterializationAndPlans](compat_test.go) inspects lookup, prefix, ranked search and join plans |
+| Whether a dump loads correctly | [Import tests](pgdump_import_test.go) |
+| How much space the data needs | [TestLexSimplexSpaceEfficiency](space_test.go) |
+| Latency, allocations and throughput | [Benchmarks](bench_test.go) for point reads, historical queries, joins and text search |
 
-Check the actual endpoint and plan before comparing timing results.
-An accepted startup schema alone cannot demonstrate online execution.
-
-The [space test](space_test.go) checks the storage footprint separately
-from execution time. The [import test](pgdump_import_test.go) exercises
-the dump loader.
+Check the plans before comparing times. A startup schema validator
+cannot tell you how an online query executes.
 
 ## Running
 
@@ -40,66 +43,44 @@ GOEXPERIMENT=simd go test -count=1 ./internal/unsafeaudit
 
 ## Live showdown against a real PostgreSQL database
 
-`integration/pgclient/cmd/lexsimplex-showdown` compares a live PostgreSQL 16
-LexSimplex database with the same data imported into VibeDB (for example with
-`vibedb import`). It lives in the `integration/pgclient` module because it uses
-pgx, which the root module does not depend on.
+The [comparison program](../../integration/pgclient/cmd/lexsimplex-showdown/)
+uses pgx in a separate Go module. It opens PostgreSQL with
+`default_transaction_read_only=on`. Load VibeDB from the same data
+using [vibedb import](../../docs/reference/cli.md).
 
-The suite ports the access patterns above to the real schema: primary-key,
-unique-key and expression-index lookups, composite and prefix index lookups,
-direct and two-step joins, `daterange @> date` lookups, citation fan-out
-joins, generated-`tsvector` full-text search with
-`websearch_to_tsquery('portuguese', ...)` and `ts_rank`/`ts_rank_cd`,
-`pg_trgm` `LIKE`/`ILIKE`/`%`/`similarity`, pgvector `<=>`/`<->`
-nearest-neighbour search, and analytics aggregates. Each query is written once
-in PostgreSQL SQL and runs unchanged on both engines. Parameters are sampled
-from the PostgreSQL data at startup with a fixed seed, so both engines get the
-same inputs.
+**Keep the output private.** Each run writes JSON at `--out` and
+Markdown with the same base name. Both can include sampled parameters,
+SQL arguments and mismatched row values. Choose a private output
+directory outside the repository. Supply `LEXSIMPLEX_PG_URL` through
+your environment.
 
-For every query the harness does the following:
-
-1. Checks result equivalence. It compares row count and a hash of the
-   canonicalised rows. For ranked full-text and HNSW top-K queries it reports
-   key overlap with PostgreSQL's result instead.
-2. Times both engines: warmup, then a serial phase and a concurrent phase.
-   It reports p50/p95/p99/mean, throughput and the VibeDB/PostgreSQL ratio.
-3. Reports a VibeDB error or mismatch with the failing statement and its
-   arguments, then moves on to the next query.
-
-The report also covers:
-
-- storage: `pg_database_size`, per-table sizes, and the VibeDB directory's
-  apparent and allocated bytes;
-- PostgreSQL settings and container memory;
-- the harness RSS;
-- `count(*)` per table on both engines (queries over tables whose counts
-  differ are reported as `data-differs`);
-- FROM-less feature probes that isolate which SQL feature fails;
-- whether each PostgreSQL plan (`EXPLAIN`) uses the intended indexes.
-
-PostgreSQL is only read: sessions run with
-`default_transaction_read_only=on`.
+1. Run PostgreSQL alone to check that the queries return rows and use
+   the intended indexes.
+2. Run both engines with `--verify-only`. Investigate `data-differs`
+   before comparing times. This label means table counts differ.
+3. Choose one connection mode below and repeat without `--verify-only`
+   for serial and concurrent timings.
 
 ```bash
 cd integration/pgclient
-export LEXSIMPLEX_PG_URL='postgres://USER:PASSWORD@127.0.0.1:5432/lexsimplex?sslmode=disable'
+out=$(mktemp -d)
 
 # PostgreSQL alone: sample parameters, check every query returns rows and
 # uses its intended indexes, and time it.
-GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --pg-only --out /tmp/showdown-pg.json
+GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --pg-only --out "$out/postgres.json"
 
 # Both engines, VibeDB embedded through the database/sql driver.
-GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb /path/to/lexsimplex.vdb --out /tmp/showdown.json
+GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb /path/to/lexsimplex.vdb --out "$out/embedded.json"
 
 # Both engines, VibeDB served by an in-process loopback pgwire server and
 # queried through pgx (the same client path as PostgreSQL).
-GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb /path/to/lexsimplex.vdb --vibedb-mode pgwire --out /tmp/showdown-pgwire.json
+GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb /path/to/lexsimplex.vdb --vibedb-mode pgwire --out "$out/loopback.json"
 
 # Both engines, VibeDB behind an external pgwire server.
-GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb-dsn 'postgres://...' --out /tmp/showdown-ext.json
+GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb-dsn 'postgres://...' --out "$out/external.json"
 ```
 
-Useful flags:
+### Choose the comparison
 
 | Flag | What it does |
 |---|---|
@@ -112,16 +93,27 @@ Useful flags:
 | `--sample-from vibedb` | pgwire modes only. Samples parameters from VibeDB instead of PostgreSQL, so keys exist on both engines when the VibeDB database holds only a subset of the PostgreSQL rows. |
 | `--embedded-rewrite-placeholders` | Embedded mode only. Rewrites `$n` to `?`, because the embedded driver accepts only `?` placeholders. The queries are then no longer verbatim, and the report says so. |
 
-The JSON report goes to `--out`, and a Markdown report with the same base name
-is written next to it. Both reports contain sampled parameter values and can
-contain row values in mismatch details. Keep them out of the repository.
+### Interpret the results
 
-Latency is not strictly comparable on macOS:
+The program samples parameter sets once with a fixed seed and normally
+sends the same SQL to both engines. It covers primary, unique, expression,
+composite and prefix lookups, direct and two-step joins, date containment
+(`daterange @> date`), citation fan-out and aggregates. Search cases use
+Portuguese `websearch_to_tsquery`, generated `tsvector`, `ts_rank` and
+`ts_rank_cd`, trigram matching and similarity, and vector distances
+`<=>` and `<->`.
 
-- PostgreSQL runs in Docker Desktop's Linux VM and is reached over TCP, while
-  embedded VibeDB runs natively in the harness process.
-- `--vibedb-mode pgwire` and `--vibedb-dsn` put a pgwire round trip on the
-  VibeDB side too.
-- The VM boundary and the shared client/server process remain different.
+For ordinary queries compare row counts and hashes of normalized rows.
+For ranked full-text and HNSW queries inspect overlap among top keys.
+The program records failures and continues, so check the entire report.
+Queries without FROM help isolate a failing SQL feature.
 
-Each report lists these caveats.
+After warmup, compare p50, p95, p99, mean, throughput and the
+VibeDB/PostgreSQL ratio. Check PostgreSQL settings, container memory,
+harness RSS and query plans. Keep `pg_database_size` and per-table sizes
+separate from apparent and allocated bytes in the VibeDB directory.
+
+On macOS, Docker Desktop puts PostgreSQL in a Linux VM. Embedded VibeDB
+runs in the client process. Loopback and external pgwire both include a
+network round trip, but only the external mode separates the VibeDB
+process from the client. Include these differences when sharing results.

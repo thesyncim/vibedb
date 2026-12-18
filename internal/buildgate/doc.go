@@ -1,17 +1,18 @@
-// Package buildgate provides the allocation-free compatibility boundary for
-// the one current VibeDB wire and disk grammar.
+// Package buildgate checks whether two peers can communicate and whether a
+// build may modify an existing database.
 //
-// Grammar identifiers are opaque fixed bytes. They are deliberately not
-// versions: a build either names the exact grammar it implements or it does
-// not. Capabilities permit independently deployable current-format features
-// without adding a decoder ladder. Peer admission requires exact grammar
-// equality and mutual satisfaction of required capabilities.
+// A grammar ID identifies an exact encoding. Its bytes have no version
+// ordering. At startup the package derives the current wire and disk IDs
+// from manifest/current.txt and the request ledger semantics digest.
+// Changing either input changes the IDs.
 //
-// The current grammar identifiers derive once, at package initialization,
-// from the embedded canonical manifest (manifest/current.txt) and the
-// request-ledger semantics digest, so changing either changes the identities.
+// [CheckCompatibility] requires matching IDs and checks that each peer
+// provides every capability the other requires. This path allocates no heap
+// memory. Use [DiagnoseCompatibility] for details about a mismatch.
+// [CheckCompatibilityWithBridge] also accepts explicitly trusted grammar
+// pairs when the caller enables that policy.
 //
-// Disk adoption is a separate fail-closed boundary. AdoptDisk inspects a
-// target without modifying it, obtains a permit tied to that exact identity,
-// and only then permits mutation or repair.
+// Disk adoption has a separate check. [AdoptDisk] inspects the target
+// without writing to it. Mutation or repair requires a permit bound to
+// that exact target identity.
 package buildgate

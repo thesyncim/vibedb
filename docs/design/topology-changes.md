@@ -2,10 +2,11 @@
 
 [Documentation](../README.md) / [Design](README.md) / Topology changes
 
-A controller can fail between copying data and changing the owner. Its
-successor reads the operation record in the replicated catalog, checks what
-the replicas applied and resumes from that point. A complete copy alone
-cannot authorize a new replica to serve traffic.
+During a move, two nodes can hold identical copies of the same rows.
+Which one may serve them? The catalog publishes the route and replicas
+enforce the ownership version on each request. The controller records
+its decisions in the catalog so a replacement can finish the move even
+if the last reply was lost.
 
 | Change | What must remain true | Procedure |
 | --- | --- | --- |
@@ -15,55 +16,56 @@ cannot authorize a new replica to serve traffic.
 
 ## Core mechanisms
 
-- **Catalog operation journals:** Deterministic IDs advanced by CAS; a standby
-  controller taking over after lease failover resumes from the exact row.
-- **Snapshot transfer (`internal/snapshottransfer`):** Streams authenticated,
-  resumable chunks of a certified artifact (never Raft `MsgSnap`) into a
-  non-serving target repository; abandonment requires a catalog cancellation
-  witness. Each chunk is one stream. The data service ends a stream only
-  after releasing that request's connection slots and inflight bytes, and the
-  target opens the next stream only after it has seen that end, so a
-  sequential transfer does not compete with its own finished requests for
-  those ceilings. The snapshot listener's own connection slot is still
-  released after the stream ends. A source that declines a request after
-  reading it answers with a refusal header instead of a bare close: busy at
-  an admission ceiling (retryable) or refused for a descriptor it does not
-  serve. The target reports any other stream failure with its phase and
-  artifact offset.
-- **Replica moves:** Admit move → grant membership → add learner + install
-  snapshot → promote to RF4 → transfer leader if source leads → publish catalog
-  + drain old route → remove and retire source. The ownership step (on the
-  leader) and source retirement (on the source) are journaled on the node
-  that runs them under their durable identity only: operation, step, group,
-  allocation, command fence, member, store, and for retirement the removal
-  term. That node binds its own runtime incarnation, and for the ownership
-  step its current term, when it runs the action, so a retry after a restart,
-  a term change, or a lost reply is the same action, and retirement takes one
-  round trip. A retry that changes any identity field is refused as a
-  conflict, and the refusal names the field. The controller therefore
-  retries a dispatched ownership or retirement step under the step it was
-  dispatched with until it settles: a passive wait it derives meanwhile (the
-  target briefly behind the leader's publication on a busy group) does not
-  replace that step. A replica serves the move's snapshot-base certificate
-  only while it is that replica's current WAL base, and a node checkpoint can
-  replace it while the move is still running. The controller therefore
-  acknowledges the snapshot step only together with its base: right after
-  the target bootstraps, it observes the target again, binds the certificate
-  the target now serves, and records the base digest and the learner state it
-  certifies in the move's catalog operation record in the same
-  compare-and-set that marks the step applied (write-once). Recovery binds
-  the move from that record from then on. If the target has already replaced
-  the installed base by then, the step stays executing and the pass fails
-  with `ErrReplicaMoveBaseUnavailable` and `ErrReplicaMoveBaseReplaced`,
-  naming the target's installed and served digests; a target that reports
-  no installed state yields `ErrReplicaMoveTargetUnobserved` instead. The
-  step is acknowledged on the first later pass whose observation binds the
-  target's installed base; until then nothing durable holds it. Once the base
-  is recorded, the record, not the target's current installed-base digest,
-  proves the install: a restart that replays the target's checkpoint through
-  `InstallSnapshot` re-certifies the same state under a new digest, so the
-  installed check then needs only the move's binding, an installed base, and
-  the target's applied index and term at or past the base.
+### Moving one replica
+
+1. Admit the move and grant the membership change. Add the target as a
+   learner. It cannot serve while it installs a snapshot.
+2. Promote the caught-up learner to a fourth voter. If the retiring
+   member leads, [transfer leadership](#leader-transfer).
+3. Change ownership on the leader, publish the route and drain the old route.
+4. Remove the retiring voter. Retire its local copy on the source.
+
+The catalog stores each operation under a deterministic ID. A controller
+advances a record only if the previous version still matches. A standby
+that takes the lease can resume from that version.
+
+### Copying the snapshot
+
+`internal/snapshottransfer` transfers a certified artifact in authenticated,
+resumable chunks. Each chunk gets one stream. The data service releases
+connection slots and in-flight bytes before ending it. The receiver waits
+for that end before opening another stream. The snapshot listener releases
+its own connection slot after the stream ends.
+
+A busy response means the sender reached a limit. Retry later. A refusal
+means the sender does not serve the requested descriptor. Other errors
+identify the phase and byte offset. Abandoning a staged copy requires
+proof of cancellation from the catalog.
+
+### Recovering a lost reply
+
+The node executing an ownership change or retirement records the operation,
+step, group, allocation, command fence, member and store. Retirement adds
+the removal term. The node supplies its current runtime incarnation and,
+for ownership, its current term. These values can change between retries.
+A change to the durable identity returns a conflict naming the field.
+
+Keep retrying the dispatched step until it settles. A later observation
+that the target is behind cannot replace that step with a wait. Retirement
+takes one round trip.
+
+### Proving the snapshot was installed
+
+A target serves a certificate only for its current WAL base. A checkpoint
+can replace that base immediately after bootstrap. The controller reads the
+target again and records the certified learner state, base digest and
+completed step in one write-once catalog update.
+
+| What the controller sees | Result |
+| --- | --- |
+| No installed state | `ErrReplicaMoveTargetUnobserved`. Leave the step executing. |
+| Installed and served digests differ before recording | `ErrReplicaMoveBaseUnavailable` and `ErrReplicaMoveBaseReplaced` name both digests. Retry until a matching observation is available. |
+| Installation recorded, then the target restarts | Recovery uses the catalog proof. Replaying a checkpoint can change its digest. Verify the move binding, presence of a base and applied index and term at or beyond the certified point. |
 
 ## Online scale-out, scale-in, and frontend drain
 
@@ -77,17 +79,18 @@ stateDiagram-v2
     Decommissioned --> [*]: safe_to_stop=true
 ```
 
-- **Scale-out / rebalance:** Enrolls an empty node and moves catalog, ledger,
-  and data groups uniformly (moving the catalog group rolls every frontend's
-  [route seed](routing.md#catalog-generations-and-route-seeds) live).
-- **Scale-in & frontend drain:** Closes new public native/pgwire admission
-  (`Prepared`), issues a continuation grant for existing sessions (`Enforcing`),
-  then retires (`Retired`). By default `safe_to_stop` waits until clients
-  disconnect; configuring `FrontendDrainGracePeriod` force-closes lingering
-  sessions after the grace window. Drain is one-way: it also retires the
-  frontend from the controller lease election, releasing a held lease so a
-  standby takes over at the next epoch, and the frontend never competes for
-  it again.
+An empty node can receive catalog, ledger and data replicas through the
+same move procedure. A catalog move also updates the [route seed](routing.md#catalog-generations-and-route-seeds)
+at every frontend.
+
+Draining a frontend is **one-way**. It leaves the controller election and
+releases any lease it holds. A standby can take over at the next epoch.
+
+1. `Prepared` closes admission for new native and PostgreSQL connections.
+2. `Enforcing` lets existing sessions continue under a grant.
+3. `Retired` ends service. By default `safe_to_stop` waits for clients to
+   disconnect. Set `FrontendDrainGracePeriod` to close lingering sessions
+   after a deadline.
 
 ## Hot-shard splits
 
@@ -98,72 +101,62 @@ flowchart LR
     HS -->|split or move| SC["Split controller<br/>derives next step from durable state"]
 ```
 
-`autosplit` (SABLE) records per-allocation pressure; the clockless `hotshard`
-controller admits splits (prioritized over moves); `splitcontroller` drives:
-`capture → build artifacts → stage child → catch up tail → seal source →
-certify cutover → activate child → adopt runtime → publish catalog → drain →
-prune retained → complete`.
+`autosplit` records pressure per allocation using the SABLE sketch.
+The `hotshard` controller uses logical windows and prefers a split to a
+move. To understand why a split stopped, read its operation row first.
 
 ### Split operation cursor
 
-A split's catalog-RF3 operation row is its only progress record. Cursor slots
-0-2 name the current action (kind, child, catalog generation); slot 3 is the
-phase high-water mark; slot 4 is the source evidence owner and, once nonzero,
-never changes; slot 5 is the barrier reason. Phases are 1
-capture, 2 artifacts, 3 stage (child staging, unsealed tail catch-up, and the
-seal proposal), 4 seal applied, 5 certify (sealed tail, cutover certificate),
-6 children, 7 publish, 8 drain, 9 prune (including capture retirement and
-session release), 10 unused, 11 complete. The catalog refuses a row whose
-phase decreases, whose owner changes, or that returns to preparation.
+The replicated catalog keeps one progress record per split. Slots 0–2
+identify the action, child and catalog generation. Slot 3 records the
+highest phase reached. Slot 4 identifies the member holding the evidence.
+Slot 5 explains a wait. Once set, the owner cannot change. The catalog
+refuses a lower phase or a return to preparation.
 
-Each pass decides before it writes. `Resume` derives the next action from the
-row and one source observation and returns either an action whose phase is not
-below the row's, or a barrier. A barrier writes no action and no wave; it
-records only its reason in slot 5, and only when the reason changes, and the
-controller loop does not count it as progress. Before an action is journaled,
-every destination's shard-control route is resolved; an action that cannot
-reach a destination is the `action_unroutable` barrier. A row that retains an
-outcome-unknown wave replays that wave before observing; a replay that does not
-settle is the `pending_wave` barrier. A destination settles the exact local
-witness before journaling acceptance or a terminal conflict. A source
-refuses a seal if it has advanced past the requested cut without sealing.
-It also refuses a request fenced by an earlier term on that source member.
-Once the conflict is durable, the controller can decide from a fresh
-observation. An uncertain outcome or a failed local settlement keeps later
-waves blocked. A row already Complete is deleted without admission or
-observation.
+| Phase | Work |
+| --- | --- |
+| 1–2 | Start capturing changes and build snapshot artifacts. |
+| 3 | Stage the child, replay changes and propose sealing the source. |
+| 4–5 | Apply the seal, replay the last changes and certify cutover. |
+| 6–8 | Activate and adopt children, publish routes and drain old traffic. |
+| 9 | Prune the retained range, retire capture and release sessions. |
+| 11 | Complete. A later pass deletes the row without further admission or observation. Phase 10 is unused. |
 
-Source progress (capture descriptor, artifacts, tail, certificate, prune
-cursor) is stored only on the members that executed the source actions. The
-member whose capture the first BuildArtifacts reads becomes the evidence owner
-(slot 4). From then on the source is observed only through the owner, and
-every source action is sent to the owner. Before an owner is pinned (and during
-source leadership handoff or failover), `selectSourceCut` calls
-`SelectSourceLeaderReplica` to pick the highest-term elected Raft leader so a
-stale deposed leader from an older term is never chosen. Each pass, before it
-replays or observes, the controller sends an unjournaled restore to every
-source member; the leader, if it is not the owner, hands leadership to the
-owner (`TransferSplitSourceLeadership`, which needs the leader's fence and a
-caught-up owner). A refused or lost restore is offered again on the next pass.
-A seal is not decided while the source holds an open distributed transaction,
-which the ownership transition refuses.
+**Find the evidence owner.** The member whose capture supplies the first
+`BuildArtifacts` owns the descriptor, artifacts, journal tail, certificate
+and prune cursor. Before pinning, `selectSourceCut` chooses the elected
+leader with the highest term. After pinning, all source observations and
+actions go to the owner.
 
-Admission of an ownership transition (a split seal or a replica-move step)
-or a schema transition reads only applied state, so an entry already in the
-log can move its preconditions before it applies: a transaction stage or
-coordinator begin, a configuration change, an earlier copy of the same
-transition, or a capture retire. Such a transition applies as a recorded
-refusal: every replica keeps its binding, advances its applied index, and
-stores the refused command's digest and reason in `State.TransitionRefusal`.
-The proposing owner sees the refusal on the next retry, releases its
-user-data latch, and re-proposes the exact bytes; the split decides again
-from a fresh observation, the replica move retries the same step, and a
-schema rollout's settlement probe reports the command as refused. A
-transition whose immutable identity (cluster, shard, allocation, group) or
-envelope does not match still stops the replica: admission on the same group
-already proved those, so a mismatch at apply is divergence. The owner also
-releases the latch when the transition is cancelled before admission or its
-term ends.
+Before each replay or observation the controller asks source members to
+restore leadership to this owner. The highest-term leader can transfer
+only with its own fence and a caught-up owner. These requests need no
+journal entry. Repeat them on the next pass if a reply is lost.
+
+**Resolve uncertain work first.** A wave is a set of dispatched commands
+whose results belong to the same decision. Replay an unresolved wave before
+taking another observation. Every destination checks its local evidence
+before recording acceptance or a definite conflict. An earlier term or a
+seal requested behind an unsealed source produces a conflict. An unknown
+outcome or failed settlement blocks later waves.
+
+**Choose the next action.** `Resume` reads the row and one source observation.
+Resolve all shard-control routes before journaling the action. If the next
+step is unsafe, write only the reason, and only if it changed. This wait
+does not count as progress.
+
+**Handle a race at apply time.** Admission reads applied state. An earlier
+log entry can still start a transaction, change membership, repeat a
+transition or retire a capture. If a move, seal or schema change then loses
+its preconditions, replicas keep their bindings and advance their applied
+indexes. `State.TransitionRefusal` records the command digest and reason.
+
+The owner releases the user-data latch when the retry sees the refusal,
+on cancellation before admission or at term end. An identical proposal
+can be retried. Splits take another observation, moves retry the same step
+and schema probes report refusal. An invalid envelope or conflicting
+cluster, shard, allocation or group identity indicates divergence and
+stops the replica.
 
 Barrier reasons:
 
@@ -186,84 +179,61 @@ cannot finish.
 
 ### Transaction barriers
 
-A split's seal and a replica move's ownership step are ownership
-transitions, which a group refuses while it holds an open distributed
-transaction. The move reaches its ownership step after the target is a
-fourth voter and leadership has left the retiring replica. Both controllers read the group's
-`ActiveTransactionCount` before proposing: the split from its source
-evidence, the move from the serving leader's applied state. While it is
-non-zero the operation records barrier `source_transactions_active` and
-neither proposes nor journals the step. The split's barrier is cursor slot 5
-of its row; the move's record is unchanged, so the move stays at four voters.
-Both are counted by reason (`vibedb_split_barriers_total`,
-`vibedb_move_barriers_total`) and logged with the operation id.
+Both controllers check `ActiveTransactionCount` before changing ownership.
+A split checks the owner's source evidence before sealing. A move checks
+the leader's applied state after promoting the fourth voter and moving
+leadership. While transactions remain, neither controller proposes the
+step. The split records `source_transactions_active` in slot 5. The move
+keeps its existing record and stays at four voters.
 
-A controller pass that records this barrier demands a durable request
-recovery pass over every ledger range from the gateway running the
-controller (`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`).
-The group does not record which ledger range homes the request that holds
-it. Recovery acts on a request only after two reads in which it held still,
-so a barrier held for two controller passes supplies both reads. The barrier
-clears when recovery commits or aborts the request, or its client retries it
-to a terminal; the next controller pass then proposes the step.
+Look up the operation ID in the logs and check `vibedb_split_barriers_total`
+or `vibedb_move_barriers_total`. Each blocked pass asks the controller's
+gateway to check every ledger range. The group cannot tell which range
+holds the request. Track these attempts with
+`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`.
 
-A demand does not clear the barrier when the transaction belongs to a
-request recovery classifies as stuck (`vibedb_txn_recovery_stuck`, for
-example a request whose sealed target a schema change made unresolvable), to a
-request whose execution pin is held under a live lease (recovery waits for
-the lease to expire on the group's commit clock), or to an interactive `BEGIN` transaction, which recovery does
-not drive. Until it settles, the split waits before its seal and the move
-stays at four voters, and every pass counts and logs the barrier.
+Recovery needs two observations of an unchanged request. Two blocked
+passes can supply them. A commit, abort or successful client retry lets
+the next pass proceed. Three cases can take longer.
 
-The check reads applied state, so a transaction that begins after it can
-still make the group refuse the step. A refused seal waits as `pending_wave` until the source applies past it,
-then settles as a definite conflict and the split decides again. A refused move step reaches the move
-controller as an unnamed execution failure, because the replica-action
-control stream returns no reason, and is retried; the next pass reads the
-open transaction and records the barrier.
+- Check `vibedb_txn_recovery_stuck` for an unreachable target after DDL.
+- A live execution pin must expire on the group's commit clock.
+- The client must settle an interactive `BEGIN` transaction.
+
+A transaction can still begin between observation and apply. A refused
+seal waits under `pending_wave` until the source applies past it. The
+controller can then resolve the conflict. A move sees a generic failure
+because the control stream omits the reason. Its next pass can observe
+the transaction.
 
 ### Leader transfer
 
-A move's leader transfer is decided by the leadership observed after it. The
-controller dispatches the transfer to the group's leader and then observes the
-group again. While the retiring member still leads, the step waits on barrier
-`leader_transfer_not_effective` (`vibedb_move_barriers_total`), the record
-stays at the transfer, and the next pass dispatches it again. That covers a
-transfer that was refused, one that was aborted, and one still waiting for
-admission when its request's deadline passed. Once another member leads, the
-step is applied, including when the transfer's reply was lost. A barrier is
-not a failure, so the retry takes no failure backoff.
+The controller asks the leader to transfer and observes the group again.
+If another member now leads, the step succeeded even if the reply was lost.
+Otherwise the controller records `leader_transfer_not_effective` in
+`vibedb_move_barriers_total`. It tries again on the next pass without
+failure backoff.
 
-On the leader, the transfer admits only a target that can take over at once.
-The target must be replicating, recently active, without a pending snapshot,
-and hold every committed entry. RawNode sends it the uncommitted tail with
-`MsgTimeoutNow`. The target and enough voters to elect it must also hold no
-read-authority promise
-([reads and time](reads-and-time.md#read-authority)). The node checks this
-proof again at admission, not only when it chooses the target. Until it
-holds, the transfer waits unadmitted and the group keeps proposing.
+**Before admission**, the group keeps accepting proposals. The chosen
+target must be active, replicating, current through the commit index
+and free of pending snapshots. The target and enough voters to elect it
+must have no outstanding [read-authority promises](reads-and-time.md#read-authority).
+The leader checks these conditions again at admission. RawNode sends
+the uncommitted tail and `MsgTimeoutNow`.
 
-RawNode drops every proposal while an admitted transfer is pending and
-abandons the transfer only after an election timeout. The node holds those
-proposals in its queue instead, and ends the transfer within
-`LeaderTransferAbortTicks`: five heartbeat ticks, half the election timeout,
-250 ms at the 50 ms tick. Each transfer has one of two outcomes, and the node
-answers the transfer request only with that outcome:
+**During transfer**, the node queues proposals because RawNode would
+drop them. `LeaderTransferAbortTicks` limits the attempt to five heartbeat
+ticks, half an election timeout or 250 ms with the default ticker.
 
-- **Completed:** the leader left its term. The held proposals stay queued
-  until this member learns the new leader, within the same tick bound. They
-  are then refused as not leader before entering Raft. The shard answers the
-  refusal as an unknown outcome with its state re-read after the refusal,
-  which names the new leader. The gateway sends the same command bytes to
-  that leader next, without the failover backoff it takes when no leader is
-  named. A proposal this member admitted before the transfer is in the log
-  the target received before `MsgTimeoutNow`, and the new leader commits it.
-  Its waiter is answered as an unknown outcome, and the gateway resends the
-  same bytes, with the same session sequence. Session deduplication on the
-  new leader then returns the stored result instead of applying it again.
-- **Not effective:** the bound aborted the transfer with this member still
-  leading the same term. The held proposals enter Raft in that term, and the
-  request is answered with `ErrLeaderTransferNotEffective`.
+| Outcome | What happens to queued writes |
+| --- | --- |
+| Leader leaves its term | Wait up to the same tick bound to learn the new leader. Refuse queued proposals before Raft admission. The shard rereads state and reports an unknown outcome. If it names the new leader, the gateway can retry there immediately. |
+| Leader retains its term | Abort the transfer and return `ErrLeaderTransferNotEffective`. Submit the queue in the original term. |
+
+A proposal admitted before transfer can already be in the new leader's
+log. Its caller may still receive an unknown outcome. Resend the exact
+bytes with the same session sequence so the new leader can return the
+stored result if the write committed.
 
 Every settled transfer writes one stderr line on the leader's node:
 `RF3 leader transfer group=… from=… to=… term=… result=completed|not_effective
@@ -274,41 +244,38 @@ the transfer held the group's proposals before it settled.
 
 ### Gateways behind an applied step
 
-A source applies a split's or move's ownership step before the catalog
-publication that names the new route reaches every gateway. In that window
-a replica refuses a statement routed with the previous command and returns
-its applied command. The move controller therefore never ends a move's turn
-between the two: after the ownership step it runs the steps Reconcile
-derives next (a passive wait for a leader or for the target to apply the
-step, then the publication) in the same turn, and re-derives a publication
-that lost its compare-and-set to another group's publication from the new
-head. A turn that starts inside the window (after a restart or a failed
-publication) continues the same way from whichever step comes first. The
-turn ends at the publication; the steps after it belong to later turns. A
-controller pass starts the next turn only after every move's turn returns,
-so ending the turn at the ownership step tied this window to the slowest
-step of any other group in the pass.
+For a short time a replica can enforce a new owner while the gateway
+still sees the old catalog. A refusal includes the replica's applied
+command. Compare generations before retrying.
 
-When the command a replica returned covers the catalog's (no generation
-lower, at least one higher), the gateway's catalog is behind: reads, direct
-write preparation and durable SQL planning wait for the publication whose
-route for that shard covers it, then resolve the route again. The wait
-consumes the catalog holder's publications and its own authority refreshes,
-repeated on a backoff from 25 ms to 250 ms (the coalesced refresh every
-caller shares), so it ends soon after the authority publishes even when no
-controller tick feeds the holder; a publication that leaves the shard's
-route unchanged wakes it without any data-group round trip. A replica whose command is behind the catalog's proves nothing
-about publication, and discovery moves on to a member that serves the
-published command.
+| Replica compared with catalog | Gateway response |
+| --- | --- |
+| No field lower, at least one higher | For reads, direct write preparation and durable SQL planning, wait for a route covering the returned command. Resolve it again. |
+| Replica behind | Continue discovery until a member serves the published command. |
+
+Waiting gateways watch publications and share authority refreshes with
+backoff from 25 to 250 ms. Even an unrelated publication wakes the waiter
+without another data-group request.
+
+The move controller continues from ownership through publication in one
+turn. It waits for leadership or target apply if necessary. After an
+unrelated catalog update wins the race, it derives publication again from
+the new head. Restart resumes the same sequence. Ending the turn earlier
+would make clients wait for the slowest unrelated move in that pass.
 
 ## Migration pacing
 
-One per-node `migrationbudget.Budget` paces all transfers (defaults: 2
-concurrent heavyweight phases, 16 MiB chunk workspace, 64 MiB/s CPU/disk,
-32 MiB/s network). On node-log nodes, a 250 ms pressure sampler applies AIMD
-rate scaling (halving down to 12.5% under backpressure or >75% queue; pausing
-new phases at >90% for 2 windows; additive +12.5% recovery after 3 quiet
-windows; p99 Go scheduler latency >5 ms/20 ms throttles without pausing).
+Each node shares a `migrationbudget.Budget` across transfers. Defaults
+allow two heavy phases, 16 MiB for chunks, 64 MiB/s for CPU and disk work
+and 32 MiB/s over the network. Per-group WAL processes keep static rates.
+Shared node logs sample pressure every 250 ms.
+
+| Signal | Response |
+| --- | --- |
+| Backpressure or queue above 75% | Halve rates down to 12.5% of the configured rate. |
+| Queue above 90% for two windows | Pause new phases. |
+| Three quiet windows | Recover 12.5 percentage points. |
+| Go scheduler p99 above the 5 ms or 20 ms thresholds | Throttle without pausing. |
 
 ## Split-child sources
 
@@ -334,101 +301,76 @@ bytes. Child roots follow the shard's rule,
 
 ## Limitations
 
-- Launcher-qualified (`dev-hot-split.yml`): one split of a PK-only base
-  relation; on the default table, a split, a split of the non-retained
-  child, a restart, a second split of the retained root, and a split two
-  levels below it; and a split, a split of the non-retained child, and a
-  restart of a table with a local index, a unique global index, and a
-  non-unique global index. A base relation with a local index and a remote unique global index
-  is process-qualified for one split (`ci.yml` `hot-shard-mutation`).
-- Global-index relations stored in the source shard are bound into the split
-  recipe and travel through capture, artifacts, tail, child activation, and
-  retained pruning; a plan, capture, or child stage whose recipe routes fewer
-  relations than the shard store owns is refused before any state moves. The
-  hidden split-capture table is created lazily and attached to the
-  `CheckpointGroup` only on first split-capture or schema-capture activation
-  (or non-empty capture snapshot install) with right-sized cache options
-  (`replicatedCaptureDurableOptions`) and no `.rjournal` on WAL-backed shards
-  (`DurabilityBufferedVisible`, `SealedRecoveryJournalBytes = 0`). Once
-  materialized, its record limits remain sized for the largest relation bundle
-  (59 relations) so later schema changes can add relations safely.
-- A plan intent is at most 40 KiB and repeats each child replica's relation
-  identities, so it grows with the source's relation count (24 KiB for three
-  relations). A source whose intent does not fit is refused before
-  admission. An operation row holds its intent and one execution wave (at
-  most 64 KiB) and is bounded by their sum.
-- A retained prune deletes at most one relation batch per command (64 keys
-  for a default table).
-- A finished split retires its capture with a replicated command
-  (`CommandSplitCaptureRetire`), proposed by the retained-prune step before
-  the operation completes: every replica deletes the activation row at the
-  same log index, finishes and detaches the capture, and reclaims the records
-  in batches of 64 after each applied entry (to completion before the next
-  split's activation or a schema capture). The same step retires and releases
-  the sessions the split opened on the source. A snapshot taken while an
-  activation exists carries the row and the installed replica attaches the
-  capture. A split whose source leadership moves off its evidence owner
-  hands leadership back to the owner on the next controller pass. While the
-  owner is down the split waits (`source_owner_unreachable`); if the owner is
-  lost for good the split cannot finish.
-- Split roots are an explicit inventory registered at gateway startup and
-  `CREATE TABLE`; no source is learned from a request. A retained child keeps
-  its group, allocation generation, and digest, so it stays splittable under
-  its root's entry. A non-retained child is derived on demand from the
-  catalog ([split-child sources](#split-child-sources)) when its root carries
-  `"descendant_roots": "nested"`. `vibedb cluster dev` sets it on node-log
-  clusters (including tables created via `CREATE TABLE` on `cluster dev`);
-  non-node-log clusters do not. `vibedb-shard` registers an adopted
-  child's schema generation and donor services at adoption, so the child is a
-  split source, a schema-install target, and a replica-move source without a
-  restart.
-- A split initially targets catalog generation `current + 1`, and
-  `Plan.RebaseUnrelatedCatalog` is wired across plan reopening, observation,
-  reconciliation, execution, and catalog drain/prune certificate validation:
-  when an unrelated catalog publication (such as `CREATE TABLE`, `DROP TABLE`,
-  or schema DDL on another distribution) advances the catalog before the split
-  publishes, the split rebases cleanly onto `observed.Generation() + 1` as long
-  as its own distribution manifest, table placement, and source shard route
-  remain unchanged, while preserving its immutable origin source/seal
-  `RouteGeneration`s. A catalog publication that mutates the split's own
-  distribution manifest, table placement, or source shard route still fails
-  closed with `ErrTopologyConflict`.
-- The split controller records a step failure on its operation (logged with
-  the operation id) and continues with the next row, so one failing row does
-  not stop the other splits from advancing.
-- A split the gateway cannot plan is refused before the next pressure cut is
-  published; in the runtime loop, while that shard stays the selected source
-  the controller re-selects it on every tick unless a caller uses
-  `splitcontroller.CandidatePlanner` to skip unplannable hot shards within the
-  same catalog generation.
-- A source is sealed only when its replicated state holds no exactly-once
-  session (the `sessions_held` barrier otherwise). A split settles the sessions it opened itself; nothing
-  transfers or retires any other session on its behalf, so a split waits at
-  the seal step for as long as one remains.
-- A derived child is refused, before admission, when its creating operation
-  is still journaled, its schema generation advanced, any replica moved off
-  its creation replicas, its lineage is deeper than 8, or its nested root
-  path exceeds 768 bytes. Each append-heavy split of the low child lengthens
-  the nested path.
-- The runtime operation sink admits one split or move per pressure cut (while
-  `hotshard.DefaultPolicy()` supports bounded parallel shard-disjoint cuts up
-  to 8 splits / 8 moves); a second hot source keeps its evidence and is picked
-  up by a later cut.
-- A split cannot relieve a single hot key. The planner isolates a dominant
-  bucket when that helps and otherwise reports it unsplittable and admits no
-  action. `vibedb_hot_shard_unsplittable_sources` and
-  `vibedb_hot_shard_unsplittable_windows_total` export it, and a move is
-  nominated only at power-of-two streak lengths. Reads of a hot key can be
-  moved off the leader with `SET vibedb.read_policy = 'follower'` or
-  `'stale'`; both rotate round-robin across equivalently healthy responsive
-  followers within `max(2 ms, 25% of minEWMA)`
-  ([replica selection](reads-and-time.md#replica-selection)) to spread steady-state
-  follower read load.
-- Dynamic pressure sampling applies only to the shared node-log lane, which
-  `vibedb cluster dev` always uses; per-group WAL processes use static rates.
-- The controller-driven replica-replacement process gate is Linux-only (skips
-  on Darwin); on macOS, `portable-rf3` runs learner-promotion and membership
-  unit tests but no replica replacement.
+### When a split can proceed
+
+| Condition | Effect |
+| --- | --- |
+| Exactly-once sessions remain | `sessions_held` blocks sealing. The split settles only its own sessions. Other sessions must finish independently. |
+| Evidence owner unavailable | Wait for that owner to return. Permanent loss prevents completion. |
+| Unrelated catalog update | `Plan.RebaseUnrelatedCatalog` targets the observed generation plus one while retaining the original source and seal route generations. |
+| Distribution manifest, placement or source route changed | `ErrTopologyConflict` blocks the split. |
+| Child's creating operation still in the journal, schema generation advanced or any replica moved | Reject derivation before admission. |
+| Lineage deeper than eight or nested root path longer than 768 bytes | Reject the child. Repeated low-child splits lengthen the path. |
+
+Register roots at startup or `CREATE TABLE`. A request cannot register
+a source. The retained child keeps its group, allocation generation and
+digest. Deriving other children requires `"descendant_roots": "nested"`.
+`vibedb cluster dev` enables this on shared node logs, including for new
+tables. At adoption, `vibedb-shard` registers schema generation and donor
+services. The child can then split, install a schema or supply a move
+without restart.
+
+### What gets copied and reclaimed
+
+Include every relation in the recipe, even global indexes stored on this
+shard. Planning, capture and child staging reject incomplete recipes.
+Indexes follow the same capture, replay, activation and pruning as rows.
+
+- A plan repeats relation identities for each child replica. Three
+  relations can use 24 KiB. Admission caps the intent at 40 KiB. A record
+  holds that intent plus one wave of up to 64 KiB.
+- First split or schema capture, or installation of a nonempty capture
+  snapshot, attaches a hidden table to `CheckpointGroup`. Its cache uses
+  `replicatedCaptureDurableOptions`. WAL-backed shards use
+  `DurabilityBufferedVisible` with `SealedRecoveryJournalBytes = 0` and no
+  `.rjournal`. Records accommodate a future bundle of 59 relations.
+- Each retained prune command deletes one relation batch at most, normally
+  64 keys. Before completion, `CommandSplitCaptureRetire` deletes the
+  activation row on every replica at the same log index. Replicas detach
+  capture, reclaim 64 records per applied entry and finish cleanup before
+  another capture starts. Pruning also releases the split's own sessions.
+  Snapshots taken earlier carry the activation row so installing replicas
+  can reattach capture.
+
+### Pressure that remains after a split
+
+A controller records each failure against its operation ID and continues
+to the next row. An unplannable source can still win each tick because
+planning fails before publication of a new pressure sample.
+`splitcontroller.CandidatePlanner` can skip such sources within a
+generation. The runtime admits one move or split per sample. Other hot
+sources keep their evidence. `hotshard.DefaultPolicy()` supports up to
+eight disjoint splits and eight moves.
+
+One hot key cannot be divided. The planner can isolate a dominant bucket
+or report an unsplittable source. Check
+`vibedb_hot_shard_unsplittable_sources` and
+`vibedb_hot_shard_unsplittable_windows_total`. A move is nominated only
+at power-of-two streak lengths. For read pressure consider
+`SET vibedb.read_policy = 'follower'` or `'stale'` after reviewing
+[replica selection](reads-and-time.md#replica-selection). Both rotate
+across healthy responsive followers within `max(2 ms, 25% of minEWMA)`.
+
+### What CI exercises
+
+- `dev-hot-split.yml` exercises a primary-key-only split, repeated splits
+  of the default table and descendants across restart, and a table with
+  local, unique global and nonunique global indexes split through a
+  non-retained child and restarted.
+- `ci.yml` runs `hot-shard-mutation` for one split with a local index
+  and a remote unique global index.
+- Controller-driven replica replacement runs on Linux. On macOS
+  `portable-rf3` tests learner promotion and membership in isolation.
 
 ## Source map
 

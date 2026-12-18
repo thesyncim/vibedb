@@ -2,16 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Troubleshooting
 
-Record the first error, affected node, build and operation ID. Preserve
-logs and data directories before a restart. Choose the next check by what
-the client observed.
+Before restarting, save the first error, node identity, build, operation ID
+and logs. Preserve the data directories. Start with the last thing the
+client could confirm.
 
-- **No connection.** Check [process health and readiness](observability.md)
-  and confirm the [listener protocol](../reference/protocols.md).
-- **Connected but unable to commit.** Count [reachable voters](node-failure.md)
-  and inspect admission errors.
-- **No reply after sending a write.** [Resolve the outcome](#resolve-an-uncertain-write)
-  before repeating the statement.
+| Observation | Next check |
+| --- | --- |
+| No connection | [Readiness](observability.md) and the [listener protocol](../reference/protocols.md) |
+| Connected, but commits fail | [Reachable voters](node-failure.md) and [resource limits](capacity-planning.md) |
+| Write sent, no reply | [Resolve the outcome](#resolve-an-uncertain-write) before issuing another write |
+| Topology command returned, process still draining | [Read the blockers](scaling.md#read-blockers) before stopping anything |
 
 ## Common failures
 
@@ -28,34 +28,54 @@ the client observed.
 | `join` completes with `advisory=unplaced_failure_domain` (target got few or no replicas) | The new node's `--failure-domain` label is shared with nodes that already serve those groups | Expected; give the node a distinct label if it should take those replicas ([failure domains](scaling.md#failure-domains)) |
 | Reads/writes stall after node loss | Group dropped below 2 reachable voters | Restore quorum ([node failure](node-failure.md)); never force membership |
 | Stale fence refusal | Catalog/route changed under request | Re-observe catalog and rebuild from original request |
-| `durable SQL request refused by request-ledger capacity` (SQLSTATE `53000`) | Request-ledger byte budget full; each non-terminal request holds its head, plan, and own largest wave command until Terminal | Retry later: the refusal demands a recovery pass on that ledger range (`vibedb_txn_recovery_attempts_total{trigger="capacity_demand"}`), which can free abandoned sealed requests and Planning requests whose lease already passed; if capacity stays full, check `vibedb_txn_recovery_stuck` and `vibedb_txn_recovery_open_requests`; size the budget for concurrent large writes ([request-ledger budget](capacity-planning.md#request-ledger-budget)) |
+| `durable SQL request refused by request-ledger capacity` (SQLSTATE `53000`) | Open requests occupy the ledger budget | [Check recovery and reservations](#ledger-pressure). |
 | `durable request wave payload exceeds its sealed reservation` | A wave command is larger than the bound sealed at Begin (a gateway sizing defect); nothing was staged | Report it; `vibedb_durable_request_stalls_total{reason="payload_over_reservation"}` counts it |
-| `durable SQL request expired before execution; nothing was applied, retry` (SQLSTATE `40001`) or `durable request expired before execution; nothing was applied` | The request's planning lease passed before its plan was sealed and recovery settled it as not executed | Definite: nothing was applied. Retry the statement; the PostgreSQL outbox already moved to the next issuer sequence. A native `exec_batch` request gets the same error, and retrying that identity returns it again: submit the work as a new request on the lane's next issuer sequence |
+| `durable SQL request expired before execution; nothing was applied, retry` (`40001`) | The planning lease expired before sealing. Recovery confirmed no execution. | Retry the SQL statement. For native `exec_batch`, use the next issuer sequence. Replaying the expired identity returns the same error. |
 | `vibedb_txn_recovery_stuck` non-zero | A request recovery cannot advance (often a sealed target a schema change or a dropped table made unresolvable); it holds its intents and reservation | Read the logged key digest, phase and wave; see [transaction recovery](observability.md#transaction-recovery) |
 | `durable request has no terminal proof` | A coordinated request stopped; the joined sentinel names why | Read the `reason` in `vibedb_durable_request_stalls_total` ([reasons](observability.md#durable-request-stall-reasons)); re-drive the same identity |
 | Admission / watermark errors | Frame, result, or `ResourceGuard` memory/disk cap hit | Check `/metrics`, [limits](../reference/limits.md), and release open handles |
-| Slow replica moves | Migration budget or foreground pressure throttle | Check `vibedb cluster status --json` (`budget` object) |
+| Slow replica moves | Migration budget or foreground pressure throttle | Check [the status command](migration.md#observability-and-timeouts) (`budget` object) |
 | `source is at its snapshot admission bound` | Concurrent transfers exhausted source capacity | Check other moves from this source. Retry bootstrap to resume at the durable offset. |
 | `source refused the snapshot descriptor` | Target identity, membership, schema, lineage or chunk size differs | Inspect the source’s `RF3 snapshot request failed` message before retrying. |
 | `source stream failed` | Connection ended without a refusal | Record the phase and offset. Check source health and connection limits, then resume bootstrap. |
 
+### Ledger pressure
+
+A capacity refusal requests recovery on that range. Check
+`vibedb_txn_recovery_attempts_total{trigger="capacity_demand"}` before
+retrying. Recovery can settle abandoned sealed requests and planning
+requests whose leases expired.
+
+If pressure persists, check `vibedb_txn_recovery_stuck` and
+`vibedb_txn_recovery_open_requests`. Each open request reserves its
+head, plan and largest wave command until it reaches a terminal state.
+Compare the [budget](capacity-planning.md#request-ledger-budget)
+with the largest writes running together.
+
 ## Resolve an uncertain write
 
-A disconnect or timeout may occur after durable commit:
+A timeout can arrive after commit. For example, retrying an increment
+can charge a customer twice. Preserve the original request and distinguish
+a definite refusal from a lost reply.
 
-- **Embedded:** Close, reopen, and inspect state ([durability](../durability.md)).
-- **Native `exec_batch`:** Replay the exact canonical bytes and request ID; ACK
-  once settled.
-- **SQL over `pgwire`:** Read back the row by application key before retrying
-  (SQL connections carry no client replay ID).
-- **Backup / schema rollout / scaling:** Resubmit with the exact same
-  `backup_id`, rollout plan, or `--request-id`.
+| Interface | Recovery |
+| --- | --- |
+| Embedded database | Close, reopen and inspect [durable state](../durability.md). |
+| Native gateway `exec_batch` | Replay the same canonical bytes and request ID. Acknowledge only after learning the final outcome. |
+| SQL over `pgwire` | Look up the application’s unique operation key. A reconnecting SQL client cannot supply the gateway’s internal replay ID. If the read is inconclusive, reconcile before retrying. |
+| Backup | Check status with the saved `backup_id`. |
+| Schema rollout | Resume using the byte-identical plan and catalog session. |
+| Scaling | Inspect status. Reuse the original `--request-id` on resubmission. |
+
+See the [gateway journal rules](../design/exactly-once-writes.md#postgresql-autocommit-writes)
+for the difference between a refusal before admission and an uncertain
+SQL result.
 
 ## Collect diagnostics
 
 ```sh
 git rev-parse HEAD && git status --short && go version && go env GOOS GOARCH GOEXPERIMENT
-kill -USR1 <serve-node-pid>   # writes <node-dir>/rf3-diagnostics.json
+kill -USR1 "${serve_node_pid:?}"   # writes <node-dir>/rf3-diagnostics.json
 ```
 
 Strip private keys, certificates, and credential manifests before sharing

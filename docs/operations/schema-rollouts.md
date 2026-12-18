@@ -2,25 +2,32 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Schema rollouts
 
-Use `vibedb-gateway schema-rollout` when you already have a sealed target
-catalog and one SQL catalog bundle per replica. The command installs the
-next schema generation. For application DDL or an online index build,
-use the [SQL endpoint](../api/pgwire.md#cluster-schema-changes).
+For application DDL or an online index build, use the
+[SQL endpoint](../api/pgwire.md#cluster-schema-changes). Use this runbook
+when installing an already sealed successor catalog with
+`vibedb-gateway schema-rollout`.
 
-Keep the plan and all bundles unchanged until every target has applied
-the new generation. Recovery uses the same operation ID and digests.
+**Decide whether to proceed before the operation reaches `Running`.**
+After that point the only recovery is to finish the rollout. Keep every
+bundle and the original plan until all replicas have drained.
 
 ## Prerequisites and plan
 
-Requires exact same build, authenticated RF3 catalog/shards (no plaintext),
-gateway `schema` capability, replica-control manifest, exact successor target
-catalog, and a canonical `vibejson` rollout plan (≤4 MiB; bundles ≤64 MiB each)
-binding a 64-hex operation ID, absolute target catalog path, and per-replica
-node/member IDs, bundle paths, and apply-contract digests.
+- Run one build across all participants. Authenticate the RF3 catalog
+  and shards over TLS. The gateway needs `schema` permission and a
+  replica-control manifest.
+- Verify that the target is the immediate successor of the current
+  catalog. Provide one SQL catalog bundle per replica, at most 64 MiB each.
+- Save a canonical `vibejson` plan of at most 4 MiB. Include the 64-hex
+  operation ID, absolute target catalog path and each replica's node ID,
+  member ID, bundle path and apply-contract digest.
 
-```sh
+In Bash, set `catalog_options` to an array of the replicated catalog
+session and TLS arguments from your gateway configuration.
+
+```bash
 vibedb-gateway schema-rollout \
-  <replicated-catalog-session-and-TLS-options> \
+  "${catalog_options[@]}" \
   -replica-control-manifest /etc/vibedb/replica-control.vibejson \
   -schema-rollout-plan /var/lib/vibedb/rollouts/catalog-next.vibejson
 ```
@@ -52,9 +59,13 @@ journal files manually.
 
 ## Limits
 
-Hard bounds: 64 concurrent gateway replica ops, 8 shard installer ops, 64 MiB
-per bundle, 256 retained artifacts / 1 GiB artifact storage, 256 shard rollout
-journal records.
+| Resource | Maximum |
+| --- | ---: |
+| Concurrent replica operations per gateway | 64 |
+| Concurrent installer operations per shard | 8 |
+| Bundle size | 64 MiB |
+| Retained artifacts | 256, up to 1 GiB total |
+| Shard rollout journal records | 256 |
 
 ## Source map
 

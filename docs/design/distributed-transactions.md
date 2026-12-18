@@ -2,56 +2,54 @@
 
 [Documentation](../README.md) / [Design](README.md) / Distributed transactions
 
-One SQL insert can touch two Raft groups when the table and a unique
-index live on different shards. The coordinator records one decision for
-both. Otherwise a crash could leave a row without an index entry.
-
-Use this guide to trace that decision. See the [request ledger](exactly-once-writes.md)
-for retries and [embedded transactions](../transactions.md) for local writes.
+An order row belongs to group A and its unique order number belongs
+to group B. If the gateway dies after A accepts the row, can B accept
+the same number for a different order? The answer depends on the
+record in each group and the decision that connects them.
 
 ## Scope and roles
 
-RF3 supports two distributed transaction surfaces:
+Three-replica (RF3) deployments use two protocols. Identify the one
+that owns your write before investigating a timeout.
 
-- **Fused write-program transactions (SQL wire / `exec_batch`):** A single
-  atomic write program (`exec_batch` or one PostgreSQL autocommit statement)
-  driven by the request ledger. Every participant applies or none does.
-- **Interactive multi-shard transactions (`internal/distributedtxn` +
-  `internal/hlc`):** A Go coordinator supporting multi-statement `Read`/`Write`,
-  savepoints (`Savepoint`/`RollbackTo`/`ReleaseSavepoint`), HLC global MVCC
-  `ReadCut` snapshots with uncertainty-window restarts, and 2PC commit/abort
-  recovery. Before validating reads, the coordinator combines the RF3
-  prepare votes into [one commit time](reads-and-time.md#transaction-commit-timestamp).
-  If an abort write fails, it checks the decision store. When the outcome
-  is still unknown, the intents stay in place for recovery.
+| Entry point | What commits together | Where recovery starts |
+| --- | --- | --- |
+| PostgreSQL autocommit write or `exec_batch` that needs coordination | One sealed set of mutations | [Request ledger](exactly-once-writes.md) |
+| Interactive `BEGIN` through `COMMIT` | Statements staged by the interactive coordinator | Transaction decision store |
+| Eligible direct write to one group | One replicated mutation | [Direct result or split receipt](exactly-once-writes.md#direct-write-retries-after-a-split) |
 
-In the fused write-program lane:
+In a coordinated write, each **participant** owns some of the rows or
+index entries. Raft receives mutations addressed by schema-checked
+relation IDs. One participant doubles as **coordinator**. It stores the
+manifest describing the work and records the decision. An authorized
+gateway drives the steps and saves progress in the ledger. Another
+gateway can continue from that record.
 
-- **Coordinator group:** One participant group that stores the transaction
-  control record and canonical manifest, fusing its own prepare into `Begin`.
-- **Target groups:** All participant groups owning mutations (identified by
-  dense schema-authenticated relation IDs; SQL text never enters Raft).
-- **Ledger runner:** Any authorized frontend can resume from the ledger's
-  sealed program and continuation cursor.
+An interactive transaction can read, write and use savepoints. The
+coordinator takes a global MVCC `ReadCut` using hybrid logical clocks
+(HLCs). Clock uncertainty can force a restart. It collects prepare votes
+and [chooses a commit time](reads-and-time.md#transaction-commit-timestamp)
+before validating serializable reads. If recording an abort fails, it
+checks the decision store and leaves unresolved intents for recovery.
+See [transaction handling](../transactions.md) for Go examples.
 
 ## Fused commit protocol
 
-For membership-stable SQL programs the ledger packs up to four participants
-into one wave. The gateway chooses the largest width that fits one 512 KiB
-payload page even if each target needs the largest command in the plan.
-If one target and its command exceed 256 KiB together, the plan uses
-single-step waves. Older plans keep their recorded width on replay.
+A **wave** is a batch of commands the gateway records before sending.
+With stable membership it can propose to four groups concurrently.
+The planner chooses the largest width whose worst-case target and
+command pairs fit a 512 KiB payload page. A pair over 256 KiB forces
+one target per wave. Recovery preserves the recorded width.
 
-The gateway seals all commands before submission. It can submit four Raft
-proposals concurrently using the same bounded helpers as interactive SQL.
-It waits for all replies and folds votes in plan order. If a call fails,
-recovery replays the pending wave. A short last wave submits only the
-remaining targets.
+The gateway waits for all replies and combines votes in plan order.
+An interrupted wave can run again. A short final wave contacts only
+the remaining groups.
 
-For example, with three small groups and one manifest command, commit
-takes five ledger waves. The coordinator prepares in the first wave,
-both other groups prepare in the second, and the decision occupies the
-third. One wave releases all three groups. The fifth retires the coordinator.
+Follow a three-group write with a single manifest command. The first
+wave stores the manifest and prepares the coordinator's own changes.
+The second collects the two other votes. Once the coordinator commits
+in wave three, waves four and five publish the rows and retire the
+coordinator.
 
 ```mermaid
 sequenceDiagram
@@ -79,113 +77,86 @@ sequenceDiagram
     R->>R: publish terminal result in ledger
 ```
 
-Each arrow is one replicated transaction command under membership-stable data
-authority; its client identity is the transaction ID and its sequence derives
-from the operation. A coordinated request runs the arrows as
-[ledger waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle).
-Single-group mutations skip coordination (`ApplySingleTarget` or the direct
-lane).
+Each proposal uses the transaction ID as its client identity and an
+operation-specific sequence. A single-group program can use
+`ApplySingleTarget` or the direct path.
 
 ## Invariants, intents, and recovery
 
-- **Decision before visibility:** Mutations become visible only at
-  `ApplyReleaseTarget` after durable coordinator commit; resident per-group
-  transaction state is capped at 128 MiB (paged manifests, no participant-count
-  cap).
-- **Intents:** Active intents bind `(relation, key)` from prepare until
-  release. A fused prepare (participant `StagePrepareTarget` or the
-  coordinator's begin) that meets another transaction's intent on any of its
-  keys votes no at apply: it keeps only the compact released control witness
-  (`PrepareResultCode` = `ResultIndexConflict`, revision 3), takes no intent,
-  and never waits. Its coordinator then aborts like any failed condition. Two
-  requests that collide on one key commit one and abort the other; requests
-  whose coordinators each meet the other's intent can both abort. The read-only `MutationCheckDigestEqual` (key present
-  with the expected length and SHA-256) and `MutationCheckAbsent` (key absent)
-  run the ownership fence, change no row, count no affected row, and hold an
-  intent until the decision; a failed check is the same rejected vote.
-  A prepare that fails on the target's data votes no the same way but keeps
-  the reason in its vote: `ResultKeyExists` (an insert-only put of a present
-  key), `ResultUniqueIndexViolation` (a unique global-index entry another row
-  owns), `ResultNotNullViolation`, or `ResultTypeViolation` (the relation's
-  declared column refuses the document). These data refusals are
-  deterministic, so neither the direct pool nor a client retries them; the
-  concurrency conflicts above stay `ResultIndexConflict`. Exact-key point reads return
-  `ErrTransactionIntentActive`; general SQL reads on a group with *any* active
-  intent fail closed (`ErrReplicatedReadIntentActive`) rather than blocking.
-- **Deterministic recovery:** Any authorized frontend holding
-  `transaction_recovery` resumes from the ledger continuation cursor,
-  re-proposing sealed bytes without re-evaluating SQL.
-- **Execution memory:** Before its ledger Create a durable request reserves
-  its own execution memory from the gateway's 256 MiB request budget and the
-  node memory plan's query share: one plan page, the continuation, framing
-  and three times its sealed contract's largest wave payload, about 1 MiB for
-  a write of small rows and at most the 74 MB worst case. A request that does
-  not fit waits in arrival order (at most 1024 waiters); one still waiting at
-  its deadline, or finding the queue full, is refused with `53200` and
-  nothing was written; a caller's cancellation stays a cancellation. A replay
-  reserves what its sealed head declares
-  ([`acquireDurableRequestStreamBytes`](../../gateway/replicated_request_stream_budget.go)).
-- **Transient gaps after admission:** Once a request is admitted, a wave that
-  finds no reachable leader, or a proposal whose outcome the gateway could
-  not learn, does not end the call: the drive resumes from a fresh read of
-  the request head once a leader answers, within the caller's deadline,
-  exactly as recovery would; only a deadline that ends first reports an
-  unknown outcome (`TestDurableRequestServiceWaitsOutALeaderlessGroup`). A
-  recovery attempt and a call without a deadline still report the gap at
-  once. A lost execution-pin Recover round is retried until the context ends,
-  not for a fixed round count
-  (`TestDurableRequestPinRecoverOutlastsLostRounds`).
-- **Abandoned requests:** A gateway background driver settles requests whose
-  client stopped retrying, so their prepared intents and ledger reservation
-  do not outlive the client. Each pass reads one bounded page of every
-  ledger range's open-request index and acts only on a request whose head
-  revision and next step, and the epoch and lease revision of any active
-  execution pin, did not change between two consecutive reads of that page,
-  and whose active pin's lease has expired (the predicate execution-pin
-  takeover uses: the ledger-home group's replicated commit clock, or on a
-  quiet group the gateway's clock hint, has reached the expiry; apply decides
-  on the replicated clock). A Sealed request
-  is replayed exactly as a client retry replays it, reaching the commit or
-  abort its sealed program dictates; a Planning request whose planning lease
-  expired by applied index (2^20 applies in production, not renewed by page
-  appends) is expired, its pages cleaned up, and settled as not executed
-  ([abandoned requests](exactly-once-writes.md#abandoned-requests)). A
-  request that cannot advance is classified once by its stall reason,
-  exported, and not retried until its head or the catalog generation
-  changes. No wall clock decides anything; the controller lease only avoids
-  duplicate passes. A recoverer never takes a live request's outcome from
-  its client: the driver skips requests its own gateway is driving, and a
-  client that loses a race to another controller follows the request to its
-  terminal within its own deadline and returns that terminal, not an
-  unknown outcome
-  ([live requests](exactly-once-writes.md#abandoned-requests)).
-- **Static lane:** Legacy `vibedb-shard serve` uses a journaled coordinator
-  with logical recovery pulses (note: static journal compaction omits pulse
-  records and is not qualified recovery authority for in-flight coordinators).
+### Why a duplicate order number fails
+
+A successful prepare reserves each `(relation, key)` with an **intent**.
+While A is waiting for B, another transaction trying to reserve the
+same key receives a negative vote. Each group checks its own keys.
+Two transactions that already hold different keys can both lose.
+
+| Apply result | Meaning |
+| --- | --- |
+| `ResultIndexConflict` | A conflicting intent or failed condition blocked the write. |
+| `ResultKeyExists` | An insert-only operation found an existing key. |
+| `ResultUniqueIndexViolation` | Another row owns the unique index entry. |
+| `ResultNotNullViolation` / `ResultTypeViolation` | A required value is missing or has the wrong type. |
+
+A refused prepare retains a small released control record with its
+`PrepareResultCode` and takes no intent. Correct invalid data before
+retrying. A new attempt may succeed after a transient conflict.
+
+The read-only guards `MutationCheckDigestEqual` (length and SHA-256)
+and `MutationCheckAbsent` check ownership and hold intents on success.
+They contribute zero affected rows. Exact-key reads encountering an
+intent return `ErrTransactionIntentActive`. Ordinary replicated SQL
+reads can return `ErrReplicatedReadIntentActive` anywhere in the group.
+
+### A crash after the decision
+
+Only `ApplyReleaseTarget` publishes rows after a durable commit. If A
+has published and B has yet to reply, recovery must finish B. It
+cannot revoke A's commit. A frontend with `transaction_recovery`
+replays the sealed commands from the saved step without evaluating
+SQL again. The [abandoned request driver](exactly-once-writes.md#abandoned-requests)
+handles clients that stop retrying.
+
+With a deadline, an admitted request can wait through leader loss or
+a lost proposal reply. It rereads the ledger head and resumes verified
+progress. A deadline reached before resolution leaves the outcome
+unknown. Recovery passes and calls without deadlines report a missing
+leader immediately. Lost execution-pin recovery rounds can retry until
+the context ends.
+
+### Memory and admission
+
+The gateway reserves execution memory **before** creating a request.
+It charges both the 256 MiB gateway budget and the node's query share.
+The estimate covers one plan page, the saved continuation, 256 KiB
+of framing and three copies of the largest active wave payload.
+Small writes typically reserve about 1 MiB. Replay uses the sealed
+contract's bound.
+
+Up to 1,024 requests can wait in arrival order. A full queue or a
+deadline while waiting returns `53200` before admission. Caller
+cancellation remains cancellation. See the [reservation code](../../gateway/replicated_request_stream_budget.go).
+Each group also limits resident transaction state to 128 MiB. The
+manifest can span pages.
+
+The older `vibedb-shard serve` path journals its coordinator and uses
+logical recovery pulses. [The journal test](../../internal/distributedtxn/journal_compact_test.go)
+checks that a staged coordinator retains its pulse count after compaction
+and reopen.
 
 ## Limitations
 
-- A standalone SQL/`pgwire` write on the RF3 path is one autocommit atomic
-  write program. `BEGIN`…`COMMIT` on the cluster's PostgreSQL endpoint runs
-  through the interactive coordinator (`internal/distributedtxn`) with HLC
-  global MVCC; a statement it cannot stage is refused inside the block, never
-  committed on its own ([PostgreSQL wire](../api/pgwire.md)). One block
-  commits at most 256 written rows per table per shard group
-  (`replicatedstate.MaxDistinctMutations`).
-- Fused prepare and commit waves cover at most four targets. Normal aborts
-  still fence and release each target in order.
-- Group-granular SQL read refusal while any intent is active on a group.
-- Abandoned-request recovery covers ledger-bound requests only. A wave a
-  split or replica move overtook is sent again under the group's new fences
-  and answered as the same wave; one whose keys the step moved away is a
-  wrong-shard vote and the request aborts
-  ([overtaken waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
-  Recovery can abort a staging coordinator after a manifest change.
-  After a confirmed abort it can skip a missing target only if the ledger
-  proves that no prepare reached it. Rebuilding an unsealed payload requires
-  the original digest to match. See the [remaining recovery limits](exactly-once-writes.md#limitations)
-  for each `vibedb_txn_recovery_stuck` reason. Interactive `BEGIN`
-  transactions are not ledger-bound and are not recovered by the driver.
+- Inside an explicit PostgreSQL transaction, an unsupported statement
+  fails inside the block. The gateway never commits it separately.
+  Each table in each shard group supports up to 256 distinct row
+  mutations per block (`replicatedstate.MaxDistinctMutations`).
+- Normal aborts fence and release targets in order. Recovery after a
+  confirmed abort can release up to four independent targets at once.
+- A split can invalidate a pending target. The runner refreshes the
+  serving fences for a group that still covers the work. If the keys
+  moved away, a wrong-shard vote can abort the request. A missing
+  target can be skipped only after a confirmed abort and proof that
+  no prepare reached it. See [recovery limits](exactly-once-writes.md#limitations).
+- The request-ledger recovery driver does not own interactive transactions.
 
 ## Source map
 

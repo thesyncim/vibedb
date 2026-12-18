@@ -1,22 +1,20 @@
-// Package wasmext implements VibeDB's pure-Go, zero-CGO, zero-unsafe,
-// crash-isolated, batched columnar WebAssembly 2.0 + 128-bit SIMD runtime
-// powered by wazero's native machine-code JIT compiler (arm64 NEON / amd64
-// SSE-AVX2, with automatic interpreter fallback on 386/unsupported targets).
+// Package wasmext runs scalar and columnar WebAssembly extensions in Go
+// using wazero. It requires neither cgo nor unsafe imports.
 //
-// Design overview:
-//   - Native JIT + WASM 128-bit SIMD (runtime.go):
-//     Compiles WebAssembly 2.0 + Fixed-Width 128-bit SIMD (v128) modules once
-//     into native machine code via wazero (api.CoreFeaturesV2) with hard
-//     linear-memory page caps (WithMemoryLimitPages) and deterministic context
-//     cancellation / infinite-loop termination (WithCloseOnContextDone).
-//   - Sandboxed WASI & Native archsimd Host Intrinsics (wasi.go, host_simd*.go):
-//     Provides a minimal zero-alloc, zero-filesystem-escape wasi_snapshot_preview1
-//     environment plus zero-copy hardware SIMD vector intrinsics on module
-//     "vibedb" (vibedb_simd_dot_f32, vibedb_simd_cosine_f32, vibedb_simd_l2_f32)
-//     backed by Go 1.27 simd/archsimd (arm64 NEON / amd64 AVX2) with zero unsafe.
-//   - Zero-Alloc Pooled Columnar Execution (pool.go, batch_abi.go):
-//     Pre-warmed InstancePool with automatic trap quarantine and instant unload,
-//     using fn.CallWithStack and zero-copy api.Memory.Read views so warm scalar
-//     and columnar batch evaluations (i64, f64, f32, i64_binary, bytes, f32_dot,
-//     f32_cosine) execute at 0 B/op, 0 allocs/op by default.
+// [Compile] validates a WebAssembly 2.0 module with 128-bit SIMD support.
+// Reuse the compiled [Module] across instances. Wazero uses native code
+// on supported amd64 and arm64 hosts and an interpreter on targets such
+// as 386. Set Config.ForceInterpreter to request the interpreter explicitly.
+//
+// Set Config.MaxMemoryPages to bound linear memory. Enable
+// Config.EnableCancellation when a cancelled context must stop a guest
+// loop. The restricted wasi_snapshot_preview1 environment gives guests no
+// general host filesystem access. The vibedb module provides f32 dot
+// product, cosine and L2 operations over guest memory, with NEON or AVX2
+// implementations on supported builds.
+//
+// An [InstancePool] reuses warmed instances and quarantines trapped ones.
+// Scalar and batch calls reuse the argument stack and borrow guest memory
+// through api.Memory.Read. These paths can run without heap allocation for
+// i64, f64, f32, i64_binary, bytes, f32_dot and f32_cosine evaluations.
 package wasmext

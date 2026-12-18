@@ -2,14 +2,15 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
-Check [go.mod](../go.mod) for linked dependencies and the algorithm table
-below for implementations derived from other projects. Nested modules have
-their own dependency lists.
+Use this page to trace a dependency or algorithm back to its source.
+For a release audit, check the module you intend to build and follow
+its dependency graph. A test harness may import packages the engine
+never links.
 
 ## License status
 
-No root `LICENSE` file is published for VibeDB as a whole. Third-party notices
-apply to their incorporated dependencies and derived algorithms:
+VibeDB has no published project-wide license. These files record the
+terms for specific dependencies or incorporated code.
 
 | Notice | Scope |
 | --- | --- |
@@ -21,20 +22,22 @@ apply to their incorporated dependencies and derived algorithms:
 
 ## Module dependencies
 
-Authoritative versions live in [`go.mod`](../go.mod). Direct root dependencies:
+The [root manifest](../go.mod) pins direct dependencies. Each serves a distinct part of the engine.
 
 - `github.com/cespare/xxhash/v2` — placement hashing and planner statistics.
-- `github.com/pierrec/lz4/v4` — exact primary pack compression (BSD; no root `LICENSE-LZ4` yet).
+- `github.com/pierrec/lz4/v4` — exact primary pack compression (BSD, no root `LICENSE-LZ4` yet).
 - `github.com/tetratelabs/wazero` — WebAssembly runtime for [guest functions](../sdk/wasmext/README.md).
 - `github.com/thesyncim/vibejson` — JSON parsing, canonical cells, `x/jsoncmp`, `x/keyhash` (ships its own `LICENSE-GO` / `LICENSE-SIMDJSON`).
 - `go.etcd.io/raft/v3` — Raft consensus core via `internal/raftmodel`.
 - `golang.org/x/sys` — OS syscalls.
 - `google.golang.org/protobuf` — deterministic Raft & bootstrap encoding.
 
-Nested modules isolate optional dependency graphs: `bench/competitive` (bbolt,
-Badger, Pebble, SQLite), `integration/pgclient` (`pgx/v5`, `lib/pq`),
-`integration/pgcompat` (fetches pinned PostgreSQL 18.6 corpus), and
-`x/vitessroute` (`vitess.io/vitess` v0.24.2 imported **only in tests** as a
+For optional tools, check the corresponding manifest.
+
+- `bench/competitive` (bbolt, Badger, Pebble, SQLite)
+- `integration/pgclient` (`pgx/v5`, `lib/pq`)
+- `integration/pgcompat` (fetches pinned PostgreSQL 18.6 corpus)
+- `x/vitessroute` (`vitess.io/vitess` v0.24.2 imported **only in tests** as a
 differential oracle).
 
 ## Derived algorithms
@@ -51,10 +54,12 @@ only the Go standard library.
 
 ## Maintenance rules
 
-When deriving code: record upstream revision/license, preserve required notices,
-isolate optional graphs in nested modules, add differential/golden tests, cite
-an `ALGO-*` ID in code, and update this page. Run `x/vitessroute` differential
-tests manually after editing it:
+1. Record the upstream revision and license. Preserve required notices.
+2. Keep dependencies used only by optional tools in a nested module.
+3. Give derived code an `ALGO-*` ID. Cite it beside the implementation and add a row above.
+4. Save known input and output pairs or compare against an independent implementation.
+
+For Vitess routing, run the comparison manually from the repository root.
 
 ```sh
 (cd x/vitessroute && GOEXPERIMENT=simd go test ./...)

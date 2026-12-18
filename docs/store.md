@@ -1,90 +1,139 @@
-# Low-level storage engines
+# Choose a storage engine
 
-[Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
+[Documentation](README.md) · [Transactions](transactions.md) · [File format](format.md)
 
-Choose the lowest layer that gives you the control you need. The
-[SQL session](api/sql.md) manages table files and writer locks.
-Use `store` for in-memory tables and `store/durable` when you need
-direct access to files, snapshots or opaque bytes.
-
-A snapshot can outlive a write. Release it promptly so the engine can
-reuse retired space. The [ownership table](../store/durable/OWNERSHIP.md)
-lists who releases each resource.
+Start with a [SQL session](api/sql.md) if you need tables, constraints
+and prepared queries. Use the lower-level Go packages when you need to
+work directly with ordered keys, raw values or snapshots. The most
+important difference is who keeps an old version alive.
 
 ## Ownership layers
 
-| Package | Residency | Lifecycle owner | Snapshot rule |
-| --- | --- | --- | --- |
-| `vibedb.DB` | Memory, disk or cluster | Caller closes the session | Close each cursor before reuse |
-| `store` | Heap / off-heap RAM | Go object owner | Immutable value; no `Close` |
-| `store/durable` table | Bounded cache + 1 file | Caller owns `*os.File`; engine owns I/O & lease | Explicit lease; must `Close` |
-| `store/durable` database | Directory of `.vjc` + `txn.vtm` | Database owns descriptors | Explicit multi-table lease; must `Close` |
+| I want to… | Use | Release |
+| --- | --- | --- |
+| Run SQL locally or remotely | `vibedb.DB` | Close cursors, prepared statements and session |
+| Keep immutable versions in RAM | `store.Table` | Drop references when finished |
+| Control an individual file and page cache | `durable.Table` | Close snapshots, table, then caller-owned file |
+| Publish changes across files | `durable.Database` | Close snapshots, then the database. It owns the files. |
 
 ## `store`: immutable heap engine
 
-- Zero-value `store.Table` is ready to use (do not copy after use). One
-  writer lock serializes writes; readers load immutable snapshots lock-free.
-- `Put` rebuilds one chunk (default `ChunkDocuments: 64`). Use `Builder` for
-  bulk loads. `Delete` removes rows without tombstones.
-- Options (`ChunkDocuments`, `IndexOptions`, `ShapeTapes`, `Postings`,
-  `ValueDict`, `Schema`) control representation and freeze at creation.
-- `store.Database.Snapshot()` captures a no-skew cut across all tables;
-  `store.UpdateTables(participants, fn)` publishes up to 16 tables
-  atomically (64 keys / 16,793,600 B per table default).
+A zero-value `store.Table` accepts its first write immediately. Never copy
+a table after first use. A writer takes the table lock and replaces the
+affected chunk. Readers load immutable snapshots without taking that lock.
+A snapshot can keep older chunks in memory until its last reference goes
+away.
+
+For a bulk load, use [Builder](../store/store_builder.go). Repeated
+`Put` calls can rebuild the same chunk many times. A default chunk holds
+64 rows. `Delete` removes the row without leaving a tombstone.
+
+Choose the layout before loading. `ChunkDocuments` controls chunk size,
+`Schema` and `IndexOptions` describe the data and its indexes, and
+`ShapeTapes`, `Postings` and `ValueDict` control representation.
+The table fixes those options at creation.
+
+For a read spanning several tables, take one `store.Database.Snapshot()`.
+Taking each snapshot separately can put a transfer's debit in one view
+and its credit in a later view. [UpdateTables](../store/store_database_txn.go)
+publishes the participating changes together. The defaults allow 16
+tables and up to 64 keys and 16,793,600 bytes per table.
 
 ## `store/durable`: file-backed engine
 
-- `durable.Create` (empty regular file) and `durable.Open` acquire an exclusive
-  writer lease. Keep the `*os.File` and path untouched until
-  `col.Close()` has run and `col.CloseCompleted()` returns true. The caller
-  can then close the descriptor.
-- `durable.OpenDatabase(dir, opts)` manages hex-encoded `.vjc` primaries,
-  `.rjournal` siblings, and `txn.vtm`.
-- **Defaults (`durable.Options{}`):** `PageSize: 4096` (fixed), `MaxPageSize:
-  64 KiB`, `MaxKeyBytes: 256`, `MaxDocumentBytes: 4 MiB`, `MaxBatchDocuments:
-  64`, `MaxBatchBytes: ~16 MiB`, `MaxRetiredExtents: 65,536`,
-  `DurabilitySync`, `CheckpointPowerSafe`.
-- `OpaqueValues: true` stores arbitrary nonempty bytes without JSON parsing,
-  schemas, or indexes.
-- **Batches:** `Table.Update` provides logical failure-atomic publication
-  (rows + exact indexes together). Topology preparation may publish a
-  content-equivalent topology generation so `Generation may advance` even if a
-  later step fails. A batch that splits a leaf of an exact-indexed table
-  first checkpoints the rows already acknowledged, so the split publishes
-  against a leaf image that holds every indexed row.
-- **Snapshots & open cost:** Close snapshots promptly (`SnapshotInto` reuses
-  storage) or retired extents will block writers. Opening an exact-indexed
-  table rebuilds its resident index epoch from persisted leaves.
-- **Inline space reclamation & tail truncation:** Commits and checkpoint
-  boundaries reclaim space inline: they reclaim empty primary leaves, relocate
-  bounded high-offset live leaves/overflow pages into low-offset holes, and
-  issue power-safe `ftruncate` tail truncation; no background compactor thread
-  runs (`store_file_tail_reclaim.go`).
-- **Multi-table commits:** `Database.Update` uses `K+1` syncs (`K`
-  conditional prepares + `txn.vtm` decision; defaults: 16 tables, 256
-  docs, 67,174,400 B). `ErrCommitOutcomeUnknown` poisons writes until full
-  reopen.
-- **Offline tools:** Run `Verify` and `Salvage` only on a quiescent file or
-  copy. `Verify` also checks that the root's document count equals the rows
-  the primary graph holds ([row count](operations/verification.md#row-count))
-  and that every exact index's postings match the primary rows; it does not
-  check tin or skip indexes
-  ([verification](operations/verification.md#exact-index-check)). `Salvage`
-  rebuilds from surviving primary leaves and skips overflow values (partial
-  recovery, not a backup).
+Use `durable.OpenDatabase(dir, opts)` for a directory of tables. It
+manages hex-encoded filenames, redo journals and the transaction
+decision log. Treat that directory as one [recovery unit](format.md#recovery-unit).
 
-See [store/durable/OWNERSHIP.md](../store/durable/OWNERSHIP.md) for full lease
-and lifetime rules.
+For a single file, pass an empty regular file to `durable.Create` or
+an existing primary to `durable.Open`. Both acquire an exclusive writer
+lease. Leave the descriptor and path untouched until
+`table.CloseCompleted()` returns true. See [file ownership](../store/durable/OWNERSHIP.md)
+for close errors and borrowed data.
+
+### Read a stable version
+
+This helper reads through a durable snapshot. It uses the caller's
+destination buffer so the bytes remain available after the reader closes.
+The caller can reuse the returned slice on the next call.
+
+```go
+func readAtSnapshot(t *durable.Table, key, dst []byte) ([]byte, bool, error) {
+    s, err := t.Snapshot()
+    if err != nil {
+        return dst, false, err
+    }
+    value, found, readErr := s.AppendRaw(dst[:0], key)
+    return value, found, errors.Join(readErr, s.Close())
+}
+```
+
+Import `errors` and `github.com/thesyncim/vibedb/store/durable`. For
+one lookup at the current version, call `t.AppendRaw` directly. For many
+lookups that must agree, keep one snapshot through the last lookup.
+`SnapshotInto` reuses a snapshot handle. It releases the previous
+version even if acquiring the new one fails.
+
+### Size a table
+
+| Option | Default | What to account for |
+| --- | ---: | --- |
+| `PageSize` | 4 KiB | Fixed allocation unit |
+| `MaxPageSize` | 64 KiB | Largest contiguous extent |
+| `MaxKeyBytes` | 256 | Encoded key |
+| `MaxDocumentBytes` | 4 MiB | One value |
+| `MaxBatchDocuments` | 64 | Distinct keys per update |
+| `MaxBatchBytes` | 16,793,600 | Keys and staged values |
+| `MaxRetiredExtents` | 65,536 | Old extents held for readers |
+
+Use `OpaqueValues: true` for arbitrary nonempty bytes. That mode skips
+JSON parsing and excludes schemas and indexes. The default commit policy
+is `DurabilitySync` with `CheckpointPowerSafe`. Read the
+[durability guide](durability.md) before changing either option.
+
+### Publish a batch
+
+`Table.Update` provides **logical failure-atomic publication**. Rows and
+their exact indexes become visible together. A split can first publish
+a **content-equivalent topology generation** that rearranges existing
+rows. **Generation may advance** even if the requested mutation then
+fails. Check the logical data to determine whether it changed.
+A split on an exact-indexed table checkpoints previously acknowledged
+rows before changing the layout.
+
+For K participating tables, `Database.Update` syncs K conditional
+prepares and one decision in `txn.vtm`. Default transaction limits are
+16 tables, 256 keys and 67,174,400 bytes in total. After
+`ErrCommitOutcomeUnknown`, stop writing and reopen the entire database
+before reconciling the request.
+
+### Reclaim space
+
+Deleting rows can free space inside a file long before the file shrinks.
+Readers may still hold old pages. Even after they close, a live page at
+the end can prevent truncation. Commits and checkpoints reclaim empty
+leaves and move a bounded number of high-offset leaves and overflow
+pages into earlier holes. The writer can then safely truncate the tail.
+No background compactor runs.
 
 ## Limitations
 
-- Misuse (copying handles, leaking snapshots) is not always detected at runtime.
-- Heap `tin` builds hold the table writer lock. Durable `tin` serves
-  read-only queries from the `.tin` sidecar; the first mutation loads the whole
-  index into the Go heap ([search](api/search.md#limitations)).
-- Exact-indexed open time and memory grow with the index set.
+- A leaked snapshot can exhaust the retirement budget and block writes.
+  The runtime cannot catch every copied handle or stale slice.
+- Opening a table with exact indexes rebuilds resident state from the
+  persisted leaves. Budget for that work as the set of indexes grows.
+- Building a heap full-text index holds the writer lock. Durable
+  full-text reads can use the `.tin` sidecar, but the first mutation loads
+  the index into the Go heap. See [search limits](api/search.md#limitations).
+
+Run [verification](operations/verification.md) on a quiescent file or
+consistent copy. `Verify` checks the primary row count and exact postings.
+It skips full-text and skip indexes. `Salvage` can recover surviving
+primary leaves but skips overflow values. Keep a separate backup.
 
 ## Source map
 
-- Heap: [store/engine.go](../store/engine.go), [store_builder.go](../store/store_builder.go), [store_database_txn.go](../store/store_database_txn.go)
-- Durable: [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_open.go](../store/durable/store_file_open.go), [store_file_batch.go](../store/durable/store_file_batch.go), [store_file_tail_reclaim.go](../store/durable/store_file_tail_reclaim.go), [store_database_txn.go](../store/durable/store_database_txn.go), [store_file_verify.go](../store/durable/store_file_verify.go)
+[Heap table](../store/engine.go) · [Durable options](../store/durable/store_file_options.go)
+· [Open](../store/durable/store_file_open.go) · [Snapshot reads](../store/durable/store_file_operations.go)
+· [Batch publication](../store/durable/store_file_batch.go) · [Tail reclamation](../store/durable/store_file_tail_reclaim.go)
+· [Transaction recovery](../store/durable/store_database_txn.go) · [Verification](../store/durable/store_file_verify.go)

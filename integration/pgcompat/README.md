@@ -1,22 +1,22 @@
-# Compare PostgreSQL regression output
+# Compare VibeDB with PostgreSQL
 
-[Client guide](../../docs/api/pgwire.md)
+[Client guide](../../docs/api/pgwire.md) · [Testing strategy](../../docs/development/testing-strategy.md)
 
-Run upstream PostgreSQL regression scripts against VibeDB and inspect
-the differences. The disposable VibeDB server enables native typed results
-so `psql` formats declared values using PostgreSQL types. The suite uses `REL_18_6` at commit
-`724edf9bde9d356724ad384a2e196edc3c9f80f7`.
+| Question | Check |
+| --- | --- |
+| Does `psql` produce the same output as an upstream regression script? | [Replay the script](#run) and read the diff. |
+| Did an update affect the right rows or a trigger roll back the right work? | [Run a live comparison](#compare-update-statements-and-routines-with-postgresql). |
+| Can a sequence of statements put the two engines in different states? | [Generate and replay a session](#seeded). |
 
-A successful exit can still include SQL mismatches. Only tests listed
-in [approved-tests.txt](approved-tests.txt) require exact output. The
-list currently includes `delete` which checks aliases, hidden target names,
-affected rows and large text values. Timeouts and client failures also fail
-the run.
+PostgreSQL 18.6 defines the expected behavior here. The separate
+[SQLite tests](../../docs/development/testing-strategy.md#check-select-results-against-sqlite)
+cover queries the engines share.
 
 ## Run
 
-Requires Bash, Git, Go 1.27+, `timeout`/`gtimeout`/Perl, and Docker (for the
-digest-pinned `psql` 18.6 image in `postgres.env`) or a local `psql`:
+Start at the repository root with Bash, Git, Go 1.27 or later and one of
+`timeout`, `gtimeout` or Perl. Use Docker for the pinned `psql` image
+below. With a local `psql`, omit the image assignment.
 
 ```sh
 source integration/pgcompat/postgres.env
@@ -25,87 +25,89 @@ VIBEDB_PSQL_IMAGE="$PSQL_IMAGE" \
   --suite smoke --per-test-timeout 30 --output "$(pwd)/pgcompat-evidence"
 ```
 
-Use `--suite full` for the complete `parallel_schedule`, `--corpus DIR` to
-reuse a verified clone, or `--tests a,b` for local debugging only (never cite
-custom `--tests` as smoke/full evidence).
+The [runner](run-postgres-regression.sh) starts a disposable VibeDB
+server with native typed results. That lets `psql` format declared
+values as it would on PostgreSQL. The scripts and expected output
+come from `REL_18_6` at commit `724edf9bde9d356724ad384a2e196edc3c9f80f7`.
+
+Use `--suite full` for the upstream `parallel_schedule`. Pass
+`--corpus DIR` to reuse a verified clone. A custom list such as
+`--tests delete,update` is useful for debugging. Report it as a custom
+run, since it covers only the named tests.
 
 ## Artifacts and approval ratchet
 
-Each run writes `report.md`, `results.tsv`, `results/*.out`, `diffs/*.diff`,
-`error-signatures.txt`, `summary.env`, `server.log`, and `psql-version.txt`
-(ignored by Git; uploaded for 30 days by nightly `postgresql-compatibility.yml`).
+**A passing run can contain SQL differences.** Only scripts in
+[approved-tests.txt](approved-tests.txt) must match byte for byte.
+Timeouts and client failures also fail the run.
 
-Add a script name to `approved-tests.txt` only after reviewing an exact match
-to lock it in as a non-regression contract.
+1. Open `pgcompat-evidence/report.md` and locate the script in `results.tsv`.
+2. Compare `results/*.out` with `diffs/*.diff`. Use `error-signatures.txt`
+   to find repeated failures and `server.log` to trace the first one.
+3. Save `summary.env` and `psql-version.txt` with the report. Git ignores
+   these artifacts. The nightly `postgresql-compatibility.yml` workflow
+   retains them for 30 days.
+4. Add a script to the approved list only after reviewing an exact match.
+   For example, `delete` protects aliases, hidden target names, affected
+   counts and large text values.
 
 ## Compare UPDATE statements and routines with PostgreSQL
 
-Use PostgreSQL as the reference for SQL behavior. The SQLite comparison
-covers the subset shared by both engines.
-
-From `integration/pgcompat`, point `VIBEDB_PGDIFF_PG_DSN` at a disposable
-PostgreSQL 18.6 database and run the live tests. The [routine test](pgdiff/routine_test.go) uses
-PostgreSQL's session-private `pg_temp` schema. It checks SQL and PL/pgSQL procedure rollback, loop writes,
-trigger rejection of multi-row inserts and updates, statement trigger metadata,
-zero-row events, loop rewrites, foreign-key cascade rollback, protected blocks,
-dynamic queries and writes with `INTO STRICT`, transition joins with duplicate and null keys,
-grouped outer joins with `HAVING`, static result assignment, exception rethrow,
-stacked diagnostics, cursor fetches into records, two exported cursors and their transaction lifetime, `OUT` and `INOUT` results, command tags, errors
-and result rows. A local server can use a Unix socket with a libpq connection
-string such as `host=/path/to/socket port=5432 dbname=postgres user=postgres`.
+Use a disposable PostgreSQL 18.6 database. Set `VIBEDB_PGDIFF_PG_DSN`
+in your environment. A local socket example is
+`host=/path/to/socket port=5432 dbname=postgres user=postgres`.
+From the repository root, enter this module for the remaining commands.
 
 ```sh
+cd integration/pgcompat
 GOEXPERIMENT=simd go test -count=1 -v -run '^TestLivePostgres(Updates|Routines)$' ./pgdiff
 ```
 
-The [update tests](pgdiff/update_test.go) use private temporary tables in
-PostgreSQL. They run the same statements against VibeDB temporary and durable
-tables over the wire. They compare command tags (including affected counts),
-SQLSTATEs, transaction status, column names and returned values. They read
-the stored rows after successful updates, rollback and commit. Joined writes
-also cover duplicate rows in tables without a primary key. Unordered
-`RETURNING` results are compared as multisets.
+Check that both tests ran. Each uses session-private PostgreSQL objects.
+
+| Test | What to compare |
+| --- | --- |
+| [Updates](pgdiff/update_test.go) | Temporary and durable VibeDB tables, affected counts, SQLSTATE, transaction status, column names and values. Check persisted rows after updates, rollback and commit. Joined writes include duplicates without a primary key. Unordered `RETURNING` results preserve multiplicity. |
+| [Procedures](pgdiff/routine_test.go) | SQL and PL/pgSQL rollback, loop writes, dynamic queries and writes with `INTO STRICT`, static assignment, protected blocks, rethrow and stacked diagnostics. Compare command tags, errors and rows. |
+| [Triggers](pgdiff/routine_test.go) | Multi-row rejection, statement metadata, zero-row events, loop rewrites, cascade rollback, transition joins with duplicates and nulls, grouped outer joins and `HAVING`. |
+| [Procedure results](pgdiff/routine_test.go) | Fetches into records, two exported cursors and their lifetime across transaction boundaries, `OUT` and `INOUT` values. |
+
+<a id="seeded"></a>
 
 ## Live PostgreSQL 18.6 Differential Oracle (`vibedb-pgdiff`)
 
-`cmd/vibedb-pgdiff` (backed by package `pgdiff`) executes grammar-guided,
-deterministic seeded SQL sessions (DDL constraints, `GENERATED ALWAYS AS ... STORED`,
-`SERIAL`/`IDENTITY`, `INSERT`/`UPDATE`/`DELETE`, `ON CONFLICT`, `MERGE INTO`,
-joins, aggregates, `GROUP BY`/`HAVING`, `DISTINCT`, `CASE`/`COALESCE`/`NULLIF`,
-scalar functions, set operations, and window functions) identically against
-both VibeDB and live PostgreSQL 18.6 over the PostgreSQL v3 wire protocol.
-
-The runner sets `search_path` to `pg_temp` on every PostgreSQL reference
-connection. Replaying a seed twice in parallel therefore creates independent
-tables. Use a disposable VibeDB database because the runner drops generated
-tables there. On success it checks command tags, including affected row
-counts. On errors it compares SQLSTATE. It also checks the transaction
-status after each statement.
+[The CLI](cmd/vibedb-pgdiff/main.go) runs the same generated statements over
+the PostgreSQL v3 protocol on each engine. PostgreSQL uses a separate
+`pg_temp` search path per connection so parallel runs can replay the
+same seed. **Use a disposable VibeDB database. The tool drops generated
+tables there.** Set `VIBEDB_PGDIFF_VIBEDB_DSN` to its PostgreSQL endpoint
+and keep the PostgreSQL reference DSN set.
 
 ```sh
-cd integration/pgcompat
 GOEXPERIMENT=simd go run ./cmd/vibedb-pgdiff \
-  --postgres-dsn "postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" \
-  --vibedb-dsn "postgres://regress@127.0.0.1:5433/regression?sslmode=disable" \
   --seeds 10 --queries 50 --json-report pgdiff-report.json
 ```
 
-On any mismatch, `vibedb-pgdiff` exits `1` and prints a copy-pasteable minimal
-reproducer with a 1-line replay command:
+Sessions mix constraints, generated stored columns, serial and identity
+columns, inserts, updates, deletes, conflict handling and `MERGE INTO`.
+Queries include joins, grouping with `HAVING`, `DISTINCT`, `CASE`,
+`COALESCE`, `NULLIF`, scalar functions, set operations and windows.
+
+The runner checks command tags and counts on success, SQLSTATE on error
+and transaction status after each statement. Read `mismatches` alongside
+`both_err`. Two engines can agree by rejecting a statement.
+
+A mismatch exits with status 1 and prints a reproducer. Replay the
+reported seed with the same query count. Replace the sample seed below.
 
 ```sh
-GOEXPERIMENT=simd go run ./cmd/vibedb-pgdiff \
-  --postgres-dsn "$PG_DSN" --vibedb-dsn "$VIBEDB_DSN" \
-  --seed 0x... --queries 50
+GOEXPERIMENT=simd go run ./cmd/vibedb-pgdiff --seed 0x1234 --queries 50
 ```
 
-Run the self-differential in-process test suite (no Docker required) or the
-live PostgreSQL test:
+To test the harness itself, run the in-process suite without the reference
+DSN. Run the live tests separately with the DSN restored.
 
 ```sh
-cd integration/pgcompat
-GOEXPERIMENT=simd go test -race -v -count=1 ./...
-# Use a dedicated test database. The generator creates and drops its tables.
-VIBEDB_PGDIFF_PG_DSN="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" \
-  GOEXPERIMENT=simd go test -race -v -count=1 ./pgdiff -run '^TestLivePostgres'
+env -u VIBEDB_PGDIFF_PG_DSN GOEXPERIMENT=simd go test -race -v -count=1 ./...
+GOEXPERIMENT=simd go test -race -v -count=1 ./pgdiff -run '^TestLivePostgres'
 ```

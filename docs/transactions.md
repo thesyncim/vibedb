@@ -2,9 +2,17 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-Use one session for the entire transaction. Close each cursor before
-starting another operation. Return an error from the callback to roll
-back all changes.
+A transfer should either debit one account and credit the other, or leave
+both balances alone. Use `vibedb.WithTx` to give both statements one
+commit point. Run all work on the session passed to the callback. Close
+each cursor before starting another operation on that session.
+
+## Transfer a balance
+
+Assume a table `accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`
+and amounts in whole cents. The debit checks the balance in the same
+statement that changes it. Checking both row counts also protects against
+a missing destination.
 
 ```go
 func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
@@ -35,24 +43,48 @@ func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
 }
 ```
 
-Choose an [isolation level](api/sql.md#transactions-and-savepoints) supported
-by the target deployment. A gateway needs a configured [distributed
-transaction coordinator](design/distributed-transactions.md) for multi-shard
-writes. In memory and on disk a [session graph](api/sql.md#query-a-graph-over-tables)
-reads the transaction's versions of the vertex and edge tables. Rolling
-back a route change restores the previous path. [Replicated graph reads](api/sql.md#read-live-replicated-edges)
-use strong autocommit statements and see committed routes. A sealed graph or exported shard keeps
-its published generation until the application switches readers.
+Try moving 30 cents from an account with 100 cents to one with 20.
+After success the balances should be 70 and 50. Try again with a missing
+destination. The second update affects zero rows, the callback returns
+an error and the debit rolls back. The balances should still be 70 and 50.
+
+[WithTx](../vibedb.go) calls `Begin`, invokes the callback once and calls
+`Commit` only if it returns nil. On exit it attempts rollback if the
+session is still in a transaction or failed transaction. A rollback error
+joins the returned error. Let the helper manage these boundaries.
+
+Choose an [isolation level](api/sql.md#transactions-and-savepoints) that
+your deployment supports. A transfer across shards requires the gateway's
+[distributed coordinator](design/distributed-transactions.md).
 
 ## Commit and retry
 
-- Wait for a successful commit before sending confirmations.
-- On a serialization conflict, retry the complete operation against fresh
-  state. Bound the number of retries.
-- If the commit outcome is unknown, reconcile it using an application
-  operation ID before submitting another write.
-- Use `Savepoint`, `RollbackTo` and `ReleaseSavepoint` for partial rollback.
-  A savepoint does not make earlier changes durable.
+Treat the return from `WithTx` as the result of the operation. Successful
+statements inside the callback can still be followed by a failed commit.
+
+| Result | Next step |
+| --- | --- |
+| Success | Send confirmations. Keep irreversible external actions outside the callback. |
+| Definite serialization conflict | Rerun the whole operation with fresh reads and a bounded retry count. |
+| Business rule violation | Return the error to the caller. Repeating the same inputs cannot create the missing account. |
+| Connection lost during commit | Reconcile before retrying. A second debit could succeed too. |
+
+For a retriable transfer service, store a unique transfer ID and its
+details in the same transaction. On reconnect, look up that ID and
+compare the details. Preserve the ID on retry so the unique key guards
+against duplicate application. The short example above omits this step.
+
+Use `Savepoint`, `RollbackTo` and `ReleaseSavepoint` to undo part of a
+transaction. The outer commit still determines durability.
+
+## Which graph does a transaction see?
+
+A [session graph](api/sql-graph.md#query-a-graph-over-tables) over local tables
+sees changes made inside that transaction. Roll back an edge update and
+the old path returns. [Replicated graph reads](api/sql-graph.md#read-live-replicated-edges)
+run as strong autocommit statements against committed routes. Readers of
+an exported shard or sealed graph retain the published generation until
+the application switches them.
 
 ## Storage guarantees
 

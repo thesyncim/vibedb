@@ -1,127 +1,165 @@
-# Durability and recovery
+# What survives a crash?
 
-[Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
+[Documentation](README.md) · [Transactions](transactions.md) · [On-disk format](format.md)
 
-`vibedb.Open(path)` uses synchronous file commits. A recovery journal
-protects committed changes until the primary file catches up.
-`vibedb.OpenMemory()` keeps all state in process and loses it on close
-or crash.
+With `vibedb.Open("app.vdb")`, a successful commit has crossed a
+synchronous durability boundary. A reader can see the new rows while
+the primary file still holds the previous checkpoint. Recovery finds
+the missing changes in the journal. Keep the catalog, table directory,
+[.jobs file](format.md#sql-catalog-and-job-journal) and redo journals together.
 
-Use [transactions](transactions.md) for related SQL writes. The lower-level
-storage engine also supports buffered publication. Check `Flush` before
-reporting durable success when using buffered storage.
+With `vibedb.OpenMemory()`, closing the session or losing the process
+loses the database. [Save a snapshot](operations/embedded-backup.md)
+to keep a copy.
 
 ## Write lanes and recovery journals
 
-- **Synchronous (`DurabilitySync`):** Append checksummed redo record to
-  `.rjournal` → power-safe sync → apply & publish → acknowledge. A later
-  checkpoint folds pages into the primary `.vjc` and recycles the journal.
-- **Buffered (`DurabilityBufferedVisible`):** Volatile until `Flush`/`Close`
-  (lazy file/journal setup may still do metadata I/O). Low-level
-  `Options.RecoveryJournal` upgrades acknowledgement to sync redo before
-  returning (durability-before-success).
-- **Async (`DurabilityAsyncVisible`):** Low-level bounded queue with background
-  committer; `Flush` waits for the sampled generation. A writer that outruns
-  the committer waits for it at two bounds: the commit queue, and the page
-  cache (below).
-- **Recovery journal (`.rjournal`) & LZ4 overflow compression:** `.rjournal` is
-  cross-bound by identity to its primary root with alternating headers,
-  checksummed records, and adaptive growable sizing (`internal/storeio`) to
-  avoid unnecessary preallocation on small tables while scaling for large
-  batches. Large document overflow pages use transparent LZ4 compression
-  (`internal/storeio/overflow_page.go`) when compression shrinks the extent.
-  Missing journal or identity mismatch fails closed. Recovery replays
-  contiguous valid records, checkpoints, then recycles. Always keep primary +
-  `.rjournal` + `txn.vtm` together.
-- **Fixed-capacity RF3 sidecars:** RF3 journals and `txn.vtm` use portable
-  fixed-capacity allocation on macOS and Linux (validated at reopen without
-  rewriting). Strict private physical allocation is opt-in on Linux
-  ([strict allocation](../internal/storeio/strict_allocation_linux.go)).
+Consider a transfer between two tables. Each table first records its
+part of the transfer as a conditional prepare. Once both prepares are
+durable, the database records a decision in `txn.vtm`.
+
+| Crash point | Result on reopen |
+| --- | --- |
+| After the debit prepare, before the credit prepare | No commit decision. Neither change takes effect. |
+| After both prepares, before any decision | Both prepares are still conditional. Neither change takes effect. |
+| After the decision becomes durable, before the reply | Recovery commits both. The client may have seen an error. |
+
+Give each transfer a stable application ID. If the reply goes missing,
+look up that ID before retrying. Repeating the debit blindly risks
+applying it twice. See the [decision format](format.md#resolve-a-cross-table-decision).
+
+### How one table recovers
+
+1. A synchronous journal write records the mutation and syncs its redo
+   before reporting success. A write that needs a direct checkpoint
+   instead persists the new pages and publishes an alternate root.
+2. Readers use the visible table pages. The journal lives in a separate
+   file so its sync can avoid flushing unrelated checkpoint writes.
+3. A checkpoint folds pending changes into the primary, publishes its
+   root and recycles the covered journal space.
+4. After a crash, open checks the store and journal identities. It
+   replays the contiguous valid records beyond the selected checkpoint,
+   resolves conditional changes against the decision log, checkpoints
+   the result and recycles the journal.
+
+If a required journal is missing or belongs to another table, open
+fails. Never create an empty replacement. The alternating headers
+protect against a torn recycle. Adaptive journals start small and grow
+as records require more space.
+
+RF3 configurations with fixed-capacity journals and decision logs use
+portable allocation on macOS and Linux. Reopen validates the reservation
+without rewriting it. Linux also offers [strict private allocation](../internal/storeio/strict_allocation_linux.go).
+A WAL-backed group can instead rely on the replicated log.
 
 ## Low-level `store/durable` modes
 
-| Setting | Default | Alternatives |
+The storage package lets you choose when a write becomes visible and
+when the application can safely report durable success.
+
+| `Durability` | When a write returns | When to report durable success |
 | --- | --- | --- |
-| `Backend` | `BackendAuto` | `BackendPortable`, Linux `BackendIOUring` |
-| `ReadMode` / `WriteMode` | `ReadBuffered` / `WriteBuffered` | `*DirectTry`, `*DirectRequire` |
-| `Durability` | `DurabilitySync` | `DurabilityAsyncVisible`, `DurabilityBufferedVisible` |
-| `CheckpointStrength` | `CheckpointPowerSafe` | `CheckpointFilesystem` (portable buffered-only) |
+| `DurabilitySync` (default) | After synchronous persistence and publication | On success |
+| `DurabilityBufferedVisible` | After publication in memory | After a successful `Flush` or completed successful `Close` |
+| `DurabilityBufferedVisible` with `RecoveryJournal` | After synchronous redo protects the write | On success |
+| `DurabilityAsyncVisible` | After bounded queue admission and publication | After a successful `Flush` covering the generation |
+
+Buffered writes can still perform I/O to initialize files or metadata.
+Asynchronous writes use a background committer. A full queue or a page
+cache waiting for persistence can slow the producer.
+
+The default backend is `BackendAuto`. Choose `BackendPortable` or, on
+Linux, `BackendIOUring` to request a specific implementation. Reads and
+writes default to `ReadBuffered` and `WriteBuffered`. Their `DirectTry`
+variants permit fallback and `DirectRequire` variants require direct I/O.
+
+`CheckpointPowerSafe` uses the strongest barrier the OS exposes,
+including full sync on Darwin. The device, controller and hypervisor
+must honor that barrier. The weaker `CheckpointFilesystem` setting is
+restricted to portable buffered operation and can lose data on power
+failure.
 
 ## Flush, close, and crash boundaries
 
-- `Table.Flush` persists the current visible generation. `Database.Flush`
-  walks tables sequentially (not a cross-table cut).
-- `Close` stops admission, persists as required, and releases locks.
-  `CloseCompleted()` stays false while teardown returned a retryable reader,
-  cache, or writer-unlock error; retry `Close` until it reports true. After
-  that, `Close` returns the same terminal error.
-- **Poison & unknown outcomes:** An append/sync error or
-  `ErrCommitOutcomeUnknown` poisons writers. Stop writing, close, reopen the
-  complete directory, and reconcile by application identity.
-- **Long-lived snapshots:** Holding durable snapshots pins retired extents
-  (up to `MaxRetiredExtents`, default 65,536) and causes bounded write
-  refusals until closed.
-- **Reads in a replicated checkpoint group:** Replicated apply publishes each
-  transaction in memory. The group certificate (`checkpoint.vgc`) or
-  exact-root vector (`checkpoint.roots`) records the cut that recovery
-  reopens, and the Raft log replays everything after it. A read never
-  advances that cut. Snapshot cuts and current scans fold a member's deferred
-  lanes in memory: the fold syncs nothing and publishes no root, so a read
-  after a write issues no sync. The fold may append pages to the member file;
-  no durable root references them, and recovery from the certified cut
-  returns them to the free set. Each fold occupies one entry of a fixed
-  committer. When uncertified folds fill it, or dirty pages or retired
-  extents run out, the fold surfaces `ErrCheckpointGroupPressure` and the
-  group-aware read checkpoints the whole group once before it retries. A
-  snapshot cut takes every member writer, so it waits for a member checkpoint
-  already holding that writer; point reads do not. Because no read certifies,
-  the callers that need the durable cut to equal the visible cut ask for it.
-  The replicated state machine certifies when it opens over a group and when
-  it publishes its first state; both do nothing when the certificate already
-  names the visible cut. Every consumer that exports member files under a
-  manifest (artifact cuts and the bundle snapshot base) checkpoints the group
-  first, which also folds the member files to that cut.
-- **Page-cache pressure:** A written page stays pinned in the table page
-  cache (`ResidentBytes`) until its generation is durable. A transaction that
-  finds no room for its next page first waits for every generation the
-  committer has already been handed, then retries once, so a slow device
-  delays the write instead of failing it. The buffered and journal-backed
-  lanes persist only at a checkpoint and never wait here; their pressure is
-  resolved by the table's checkpoint. Those lanes keep every buffered
-  leaf and out-of-line value page dirty until a checkpoint copies it, and the
-  originals stay dirty until that copy publishes, so admission is by
-  placement, not bytes: an extent occupies one run inside a `MaxPageSize`
-  zone, and free bytes scattered across zones do not add up to room for a
-  large extent. A single-quantum dirty page takes a slot in a zone that
-  already holds dirty frames before it takes a zone of its own. Before a
-  write adds to the buffered window, the table checks that the zones
-  holding no dirty frame cover the write and the fold after it: one zone per
-  extent, except value and free-log pages of one quantum, which share zones.
-  If they do not, it checkpoints the window first through the same path as
-  its other pressure checkpoints, so a checkpoint-group member whose group
-  has not certified its visible transactions returns
-  `ErrCheckpointGroupPressure` to the group instead. The row overlay grows on
-  top of a pending window under the same check, a fold that meets published
-  but unflushed cuts flushes them and retries once, and a columnar import
-  halves a chunk the cache cannot place. The refusal that remains, `no clean unpinned Store page-cache extent is
-  available`, means the transaction's own pages, open leases, and frames
-  awaiting a checkpoint leave no contiguous run; it reports how many zones are
-  free of dirty frames, each of those shares, and the free bytes.
-- **Platform barriers:** "Power-safe" uses the strongest barrier exposed by the
-  OS (including Darwin full-sync); it cannot certify disk firmware, volatile
-  controller caches, or hypervisors.
+- `Table.Flush` waits for the generation visible when it samples the table.
+  A concurrent writer may already have published a later one by the time
+  it returns.
+- `Database.Flush` visits tables in turn. Use a transaction or snapshot
+  when several tables must describe the same instant.
+- `Close` stops admission, persists outstanding work as required and
+  releases locks. A reader, cache or unlock error can interrupt cleanup.
+  Check `CloseCompleted()`. If false, release outstanding readers, resolve
+  the cause and retry. After completion, repeated calls return the same
+  terminal result. See [file ownership](../store/durable/OWNERSHIP.md).
+
+### Replicated reads
+
+Replicated apply publishes transactions in memory. A group certificate
+(`checkpoint.vgc`) or exact-root vector (`checkpoint.roots`) selects
+the durable starting point. Recovery replays later Raft entries.
+
+An ordinary read can see an applied change without forcing a sync.
+A scan or snapshot may combine deferred changes into pages in memory.
+Even if it appends pages to a file, no durable root points to those pages
+yet. Recovery from the certified checkpoint can reuse that space.
+
+Each such operation can occupy a slot in the bounded committer. If the
+slots, dirty pages or retired extents run out, the reader can encounter
+`ErrCheckpointGroupPressure`. A group-aware reader checkpoints the
+whole group once and retries. Taking a snapshot requires every member's
+writer lock and can wait for an ongoing checkpoint. A point read avoids
+that group-wide lock step.
+
+The replicated state machine certifies the visible state when it opens
+a group and when it first publishes state, skipping a redundant certificate
+when the versions already match. Artifact exports and bundle snapshot
+bases checkpoint the group before reading its files.
+
+### When the page cache fills
+
+A page stays pinned until its generation is durable. A writer that
+cannot place a page first waits for generations already handed to the
+committer and retries once. Buffered and journal-backed paths instead
+checkpoint the pending changes.
+
+Free bytes can be misleading. A 64 KiB extent needs one contiguous run
+inside a `MaxPageSize` zone. Two zones with 32 KiB free each cannot hold
+it. The engine packs single-unit dirty pages into already dirty zones
+first to keep more zones available for large extents.
+
+Before extending a buffered window, the engine reserves room for both
+the write and the later checkpoint copy. The originals stay dirty until
+publication. The estimate uses one clean zone per extent, except that
+single-unit value and free-log pages can share zones.
+
+- If clean zones run short, the engine checkpoints first. A group member
+  waiting for certification reports pressure to the group.
+- Pending row changes pass the same check. A fold can flush previously
+  published versions and retry once. Columnar import halves a chunk that
+  cannot fit.
+- If the error reports `no clean unpinned Store page-cache extent is available`,
+  compare clean zones against the transaction's pages, open leases and
+  pages awaiting checkpoint. Release old snapshots before increasing
+  `ResidentBytes`. A long-lived reader can also exhaust the separate
+  retirement limit, 65,536 extents by default.
 
 ## Operator rules
 
-- Close the database before copying a directory; never copy or modify live
-  files behind the writer lock.
-- Run offline `Verify`/`Salvage` only on a quiescent file or consistent copy.
-- Replicated RF3 nodes add a node descriptor catalog and segmented shared Raft
-  log; see [replication](design/replication.md) and [on-disk format](format.md#recovery-unit).
+1. On a journal append or sync error, or `ErrCommitOutcomeUnknown`,
+   stop writes. A failed operation may already be durable.
+2. Close readers and the database. Preserve the [complete recovery unit](format.md#recovery-unit).
+   Never edit or copy individual live files behind the writer lock.
+3. Reopen the complete database and reconcile by application ID. If
+   open fails, preserve the originals and run [offline verification](operations/verification.md)
+   on a quiescent copy before considering salvage.
+4. For a replicated node, follow [node recovery](operations/node-failure.md).
+   A local table file cannot replace the shared Raft log.
 
 ## Source map
 
-- Profiles & modes: [vibedb.go](../vibedb.go), [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_durability.go](../store/durable/store_file_durability.go)
-- Page-cache admission: [internal/storeio/write_transaction.go](../internal/storeio/write_transaction.go), [page_cache.go](../internal/storeio/page_cache.go), [write_transaction_dirty_fence_test.go](../internal/storeio/write_transaction_dirty_fence_test.go), [page_cache_dirty_zones.go](../internal/storeio/page_cache_dirty_zones.go), [page_cache_dirty_zones_test.go](../internal/storeio/page_cache_dirty_zones_test.go), [store/durable/store_file_fold_placement.go](../store/durable/store_file_fold_placement.go), [store_file_fold_placement_test.go](../store/durable/store_file_fold_placement_test.go)
-- Journal, lifecycle & crash tests: [store/durable/store_file_journal.go](../store/durable/store_file_journal.go), [store_file_lifecycle.go](../store/durable/store_file_lifecycle.go), [store_file_journal_crash_test.go](../store/durable/store_file_journal_crash_test.go)
-- Checkpoint-group reads: [store/durable/checkpoint_group.go](../store/durable/checkpoint_group.go) (`checkpointGroupPhysicalFence`), [store_file_scan.go](../store/durable/store_file_scan.go), [checkpoint_group_read_fence_test.go](../store/durable/checkpoint_group_read_fence_test.go), [checkpoint_group_read_fence_crash_test.go](../store/durable/checkpoint_group_read_fence_crash_test.go), [checkpoint_group_uncertified_read_test.go](../store/durable/checkpoint_group_uncertified_read_test.go)
+| Question | Implementation | Evidence |
+| --- | --- | --- |
+| Which barrier protects a write? | [Options](../store/durable/store_file_options.go) and [durability](../store/durable/store_file_durability.go) | [Journal crash tests](../store/durable/store_file_journal_crash_test.go) |
+| What if a transaction loses its reply? | [Decision log](../store/durable/store_database_txn.go) | [Cross-table crash tests](../store/durable/store_database_txn_crash_test.go) |
+| Can a page fit? | [Dirty zones](../internal/storeio/page_cache_dirty_zones.go) and [fold placement](../store/durable/store_file_fold_placement.go) | [Placement tests](../store/durable/store_file_fold_placement_test.go) |
+| What can a read publish? | [Checkpoint groups](../store/durable/checkpoint_group.go) | [Crash tests](../store/durable/checkpoint_group_read_fence_crash_test.go) and [uncertified reads](../store/durable/checkpoint_group_uncertified_read_test.go) |

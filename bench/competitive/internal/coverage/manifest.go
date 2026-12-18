@@ -467,17 +467,17 @@ func RenderBenchmarkCoverageMarkdown() []byte {
 	fmt.Fprintln(&out)
 	fmt.Fprintln(&out, "[Harness](README.md) · [Results registry](RESULTS.md)")
 	fmt.Fprintln(&out)
-	fmt.Fprintln(&out, "Choose the workload below and run its command from the repository root.")
+	fmt.Fprintln(&out, "Find a case in the table, follow its evidence link and run the command from the repository root. The status tells you what the harness can measure.")
 	fmt.Fprintln(&out)
-	fmt.Fprintln(&out, "- **implemented** means a harness checks correctness and records the case.")
-	fmt.Fprintln(&out, "- **diagnostic** means a probe covers only part of the comparison.")
-	fmt.Fprintln(&out, "- **gap** means there is no executable measurement for the case.")
+	fmt.Fprintln(&out, "- **implemented** — the harness checks correctness and records the measurement.")
+	fmt.Fprintln(&out, "- **diagnostic** — a probe answers part of the question.")
+	fmt.Fprintln(&out, "- **gap** — the case has no runnable measurement.")
 	fmt.Fprintln(&out)
-	fmt.Fprintln(&out, "A single-engine run measures that engine alone. For comparisons use repeated isolated `mixedsuite` runs. These cases exclude scaling across nodes or shards, rebalancing, hot partitions and multi-group queries.")
+	fmt.Fprintln(&out, "Use repeated, isolated `mixedsuite` runs to compare engines. This matrix excludes scaling across nodes or shards, rebalancing, hot partitions and multi-group queries.")
 	fmt.Fprintln(&out)
 	fmt.Fprintf(
 		&out,
-		"Current coverage: **%d implemented**, **%d diagnostic**, **%d gaps** across %d required cells. See the registry for reviewed results.\n",
+		"**%d implemented** · **%d diagnostic** · **%d gaps** · %d cases in total. See the registry for reviewed results.\n",
 		counts[CoverageImplemented], counts[CoverageDiagnostic], counts[CoverageGap], len(lanes),
 	)
 	fmt.Fprintln(&out)

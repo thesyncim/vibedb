@@ -1,13 +1,13 @@
-// Package corpus provides VibeDB's public, domain-agnostic embedded facade for
-// multi-signal retrieval (dense HNSW vectors, sparse Block-Max WAND vectors,
-// BM25 full-text TIN, ColBERT MaxSim late-interaction reranking, and discrete
-// date-range indexes) atomically paired with a graph.Analyzer inside an immutable,
-// lock-free reference-counted Snapshot.
+// Package corpus combines search indexes and a graph in one read snapshot.
 //
-// Callers build or open a corpus generation in-process with zero TCP and zero
-// SQL parsing on the hot path, publish generations atomically through Engine,
-// and pin one Snapshot per request via Engine.Acquire / Snapshot.Release with
-// zero heap allocations on the steady-state hot path.
+// Build or open a generation and publish it through [Engine]. For each
+// request, call [Engine.Acquire] once and defer [Snapshot.Release]. A reader
+// can rank documents and follow edges in that generation while another
+// goroutine publishes the next one.
+//
+// The indexes support full-text ranking with BM25, dense and sparse vector
+// search, ColBERT reranking and date filtering. See docs/api/corpus.md
+// for examples of building and querying a generation.
 package corpus
 
 import (

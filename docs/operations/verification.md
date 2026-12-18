@@ -2,14 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Verification
 
-Build `vibedb-verify` from the revision that wrote the files. Stop the
-writer and [copy the database](embedded-backup.md). Verify the copy before
-choosing a repair.
+**Preserve the original first.** Stop the writer, [copy the complete
+database](embedded-backup.md) and build `vibedb-verify` from the revision
+that wrote it. Verification does not take a writer lock. For a live RF3
+replica, follow [node recovery](node-failure.md) instead.
 
-Use salvage when the primary is damaged and repack when a healthy file
-needs less space. Both need a separate destination. For a running
-table see the online compaction API below. For an RF3 replica use
-[node recovery](node-failure.md).
+1. Run `verify` on the closed copy. Record the summary, findings and exit code.
+2. If the primary is damaged, use `salvage` for partial recovery. If a
+   healthy file occupies too much space, use `repack`.
+3. Verify the destination and compare it with application records before
+   replacing anything. A structurally valid file may still lack rows.
 
 ## Operations
 
@@ -60,18 +62,19 @@ path for such files; `verify` reports them.
 
 ## Space accounting
 
-File `verify` walks every page the selected root reaches, overflow chains
-included, and replays the durable free set (fenced extents included). It then
-checks that every byte below the root's file end has exactly one owner: the
-fixed layout prefix, a reachable page, the free set, a page of the free log,
-or an online compaction the root still names. The compaction owns its manifest
-slots and either all of its staging extents (target not installed) or its
-retirement list's extents and the entries not yet retired (target installed,
-or abandoned through a list). It reads the manifest the way open settles it: a
-staging growth whose reservation root published, and a retirement batch whose
-root the selected root has reached, count as open would count them. Every page
-reference and free extent records its whole allocation, so a byte with no
-owner is lost space and a byte with two is double ownership.
+Every byte below the selected root's file end must have one owner.
+The verifier walks reachable pages and overflow chains, then replays
+the free set, including fenced extents. It also accounts for the fixed
+prefix, free-log pages and any compaction still named by the root.
+
+| Compaction state | Space still owned besides manifest slots |
+| --- | --- |
+| Building the target | All reserved staging extents |
+| Target installed or abandoned through a list | Retirement list and all entries awaiting retirement |
+
+The verifier uses the same durable root boundaries as reopen when counting
+staging reservations and retirement batches. It checks the full allocation
+of every page and free extent.
 
 | Finding kind | Meaning |
 | --- | --- |
@@ -138,24 +141,24 @@ Limits:
   for complete inline recovery.
 - **Cutover:** Always verify `<dst>`, test-open with the exact build, and keep
   the original until application checks pass.
-- **`CompactOnline`:** Explicit, single-flight Go API; continuous writes can
-  cause retryable conflicts or starvation. After the install it retires the
-  old generation from a list written before the install, in batches the
-  pending retired-extent table (`MaxRetiredExtents`) can take. Every step
-  records in the manifest only against a durable root, on every durability
-  lane, and every outcome a failed step cannot know is sticky: the table
-  refuses writes until it is reopened, and open settles the manifest against
-  the root it selects before anything allocates. A crash or failure covered by
-  the crash matrices (each device commit, each manifest write lost, torn, or
-  landed despite its error) therefore leaves a store that opens; the next
-  `CompactOnline` finishes the retirement, and ordinary writes in between are
-  safe, because retirement never reads the space it has already freed. If
-  readers pin retired extents so long that the table cannot drain,
-  `CompactOnline` returns `ErrRetiredExtentCapacity` and a later call resumes.
-  Once the install root is durable it marks every later root, so the
-  migration can only finish; one whose install never became durable is
-  abandoned: in one root when its staging space fits the table, otherwise
-  through a list of that space freed in batches.
+### Resume an online compaction
+
+Call `CompactOnline` explicitly. Only one compaction runs at a time.
+Continuous writes can cause retryable conflicts or starve the operation.
+
+| Outcome | What to do |
+| --- | --- |
+| `ErrRetiredExtentCapacity` | Release long-lived readers that pin retired extents. Call again to resume. |
+| A failed step leaves durability uncertain | The table refuses writes. Reopen so recovery can reconcile the manifest with the selected root before allocating space. |
+| Installation committed before interruption | Call again to finish retiring the old generation. Ordinary writes between calls are safe because retirement never reads freed space. |
+| Installation never became durable | Recovery abandons staging in one root when it fits, otherwise in batches through a retirement list. |
+
+Compaction writes the retirement list before installing the target.
+Every later root records a durable installation. Retirement advances in
+batches that fit `MaxRetiredExtents`. Each manifest step refers to a
+durable root on every durability path. The crash tests cover interrupted
+device commits and manifest writes that were lost, torn or persisted
+despite an error.
 
 ## Source map
 

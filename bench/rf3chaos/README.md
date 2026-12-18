@@ -2,46 +2,53 @@
 
 [Performance guide](../../docs/performance.md) · [Evidence levels](../competitive/README.md#evidence-levels)
 
-Run this Linux harness to check recovery across process faults. Each
-repetition starts a fresh process with the same hashed binary and writes
-a TSV record. Keep the build identity and records together.
-
-The harness uses Linux `/proc` counters, process signals and WAL allocation
-support. A skipped run on another platform supplies no fault evidence.
+Choose the external harness to test what happens when a Linux process
+stops answering or dies. Choose the soak test below to exercise transfers,
+splits and backups during a sustained workload. Neither setup measures a
+partition between physical hosts.
 
 ## Run
 
+Use a Linux machine with `/proc`, process signals and support for WAL
+allocation. The output must be a new absolute path. Start with one
+repetition to check the environment.
+
 ```sh
-go run ./bench/rf3chaos -output "$(pwd)/rf3-chaos.tsv" -runs 9 -timeout 5m
+dir=$(mktemp -d)
+go run ./bench/rf3chaos -output "$dir/check.tsv" -runs 1 -timeout 5m
+go run ./bench/rf3chaos -output "$dir/evidence.tsv" -runs 9 -timeout 5m
 ```
 
-`-output` must be an absent absolute path; `-runs` is 1–1,024 (1 for local
-feedback; ≥9 for publication evidence). The test binary is built and hashed
-once, then run in a fresh process per repetition.
+The runner builds and hashes the test binary once, then starts a fresh
+process per repetition. Keep the TSV and build identity together.
+`-runs` accepts 1–1,024. Publication evidence needs at least nine.
+A platform skip supplies no fault evidence.
 
 ## Checks per repetition
 
-- Quorum election while leader is `SIGSTOP`ped; stale linearizable read fence
-  rejection on resume.
-- Leader `SIGKILL` before proposal and in lost-response/unread-response windows
-  with byte-identical recovery.
-- Two asymmetric leader↔follower partition/restart/heal loops via directional
-  proxies.
-- Four waves of 64 waiters with bounded child-RSS and WAL allocation growth,
-  plus durable ACK survival after full 3-replica restart.
+| Fault | What the test checks |
+| --- | --- |
+| Pause the leader with `SIGSTOP` | A quorum elects a successor. On resume the old leader rejects a stale linearizable read fence. |
+| Kill the leader before proposal or around a lost or unread reply | Recovery returns identical bytes. |
+| Interrupt traffic in one direction through proxies | Two partition, restart and heal cycles between leader and follower complete. |
+| Run four waves of 64 waiters and restart all three replicas | Child RSS and WAL allocation stay bounded. Durable acknowledgments survive the restart. |
 
-Elapsed time covers the whole harness (not isolated failover latency) and does
-not test gateway processes, horizontal scaling, or multi-host networks.
+Elapsed time includes the whole run. Report it separately from failover
+latency. This harness excludes gateways and horizontal scaling.
 
 ## Multi-Range Chaos & Endurance Soak (`soak` / `--mode=soak`)
 
-Runs a deterministic, PCG-seeded multi-range RF3 soak across `accounts`,
-`ledger_entries`, and `customers` (16–128+ ranges on 3 physical `NodeStore` +
-`ExecutionLanes` + mTLS `shardservice` nodes behind a live `gateway` 2PC stack)
-with continuous conservation-of-money verification, live range splits, leader
-transfers, ungraceful node crash/restarts, gateway failovers, live HLC-consistent
-backup + out-of-band restore verification, latency/cancel storms, and goroutine
-& heap leak watchdogs:
+The soak transfers money across `accounts`, `ledger_entries` and
+`customers`, checking that the total stays constant. A gateway coordinates
+two-phase commits across three nodes using mutual TLS. Choose 3–512
+initial ranges with `--ranges` (default 16). Set `--max-ranges` to cap
+growth from splits.
+
+Record the seed to repeat the generated workload. During the run the
+harness splits ranges, moves leadership, restarts crashed nodes, fails
+over gateways and injects latency, cancellations and disk pressure.
+It also takes live backups at a common hybrid timestamp and verifies
+a separate restore.
 
 ```sh
 GOEXPERIMENT=simd go run ./bench/rf3chaos soak \
@@ -56,3 +63,9 @@ GOEXPERIMENT=simd go run ./bench/rf3chaos soak \
   --report-json=soak-report.json \
   --report-md=soak-report.md
 ```
+
+
+Review the JSON and Markdown reports for invariant failures, recovery
+errors and growth in heap, goroutines and disk usage. By default the
+runner stops on the first failure. If you disable disk pressure with
+`--enable-enospc-fault=false`, record that exclusion with the results.

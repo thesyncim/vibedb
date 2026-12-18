@@ -2,142 +2,94 @@ package featurestate
 
 import (
 	"bytes"
+	_ "embed"
 	"fmt"
 	"strings"
 )
 
-const markdownWrapWidth = 96
+// Keep the short reader guidance separate from the full evidence contracts.
+var guidance = map[string]string{
+	"Static shard routing and scatter reads":          "The command lacks a process-kill or scaling benchmark.",
+	"Authenticated and authorized service transport":  "Rotation and unauthorized forwarding have separate fault tests.",
+	"Coherent multi-shard reads":                      "The fault tests cover selected queries. General SQL remains unverified.",
+	"Snapshot reads at one timestamp across groups":   "An ordinary read_batch can see different times across groups.",
+	"Bounded distributed metrics":                     "Group queries require GroupProvider. Commit counts omit quorum latency.",
+	"Distributed clock model and skew resilience":     "The tests cover selected clock jumps and restarts.",
+	"Byte-bounded distributed transactions":           "Static gateways cannot submit general multi-shard exec_batch requests.",
+	"Fused multi-shard RF3 transaction orchestration": "The workload omits computed updates and total network traffic.",
+	"RF3 transaction recovery reads":                  "Byte counts cover client requests, responses and snapshot payloads.",
+	"Durable RF3 request ledger":                      "Tests include lost recovery replies and concurrent retries.",
+	"Global exact index routing and maintenance":      "Computed updates still need external fault tests.",
+	"Atomic multi-relation replicated apply":          "The process test replaces entire documents.",
+	"RF3 proposal serving and exact retry":            "Live reload and 64-group scaling remain untested across processes.",
+	"Development cluster and Kubernetes test tooling": "The Kubernetes tests omit gateway failover and cloud volumes.",
+	"Automatic Raft WAL retention":                    "Crash testing covers one three-voter configuration.",
+	"Bounded online storage compaction":               "RF3 compaction under load lacks a required test.",
+	"Live RF3 backup export":                          "Backup during leader loss still needs a required process test.",
+	"Fresh-identity RF3 restore activation":           "Cross-build schema migration remains unsupported.",
+	"Raft linearizable and follower point reads":      "External tests do not measure follower staleness latency.",
+	"RF3 follower SQL reads and closed timestamps":    "The tests do not measure staleness or follower offload.",
+	"Learner promotion, removal, and leader transfer": "Failure recovery can keep the newly elected leader.",
+	"Online snapshot artifact transfer":               "CI requires three runs without skips.",
+	"Automatic split and replica-move execution":      "Range-scan routing still needs verification.",
+	"Replicated catalog and distributed DDL":          "Mixed-version upgrades and DDL rollback lack fault tests.",
+	"Hot-shard detection and rebalancing":             "Network counts omit traffic outside client and snapshot payloads.",
+	"Shared node log persistence":                     "Restart tests exclude torn WAL writes.",
+	"Seamless physical-node scale-out and scale-in":   "The benchmark covers one cluster layout.",
+	"Frontend drain on node retirement":               "A client that stays connected can hold up retirement.",
+	"Node migration budget and pressure feedback":     "The default rates need tuning for the target device.",
+}
+
+//go:embed manifest.go
+var manifestSource []byte
 
 func RenderMarkdown() []byte {
 	var out bytes.Buffer
-	evidenceIDs, evidence := collectEvidence()
-	out.WriteString("# Distributed feature ledger\n\n")
-	out.WriteString("> [!CAUTION]\n")
-	writeWrapped(&out, "> ", "> ", "Use this page with the [compatibility guide](status.md) for the same commit. Check the qualification row before relying on a feature.")
-	out.WriteByte('\n')
-	out.WriteString("> [!NOTE]\n")
-	writeWrapped(&out, "> ", "> ", "Generated from `internal/featurestate.Distributed`. Change the manifest, not this file.")
-	out.WriteByte('\n')
-	out.WriteString("## How to read this ledger\n\n")
-	writeWrapped(&out, "", "", "Read each stage independently. Follow the evidence links to the implementation and tests for that stage.")
-	out.WriteByte('\n')
-	writeWrapped(&out, "- **Yes** — ", "  ", "Evidence covers the stated scope.")
-	writeWrapped(&out, "- **Partial** — ", "  ", "Read the listed gaps before using the feature.")
-	writeWrapped(&out, "- **No** — ", "  ", "The project makes no claim at this stage.")
-	out.WriteByte('\n')
-	out.WriteString("| Stage | Question answered |\n")
-	out.WriteString("| --- | --- |\n")
-	out.WriteString("| Primitive | Does the underlying code, codec, or protocol exist? |\n")
-	out.WriteString("| Integrated | Does a repository path compose and use it? |\n")
-	out.WriteString("| Development command | Does a checked-in command or CLI construct the path? |\n")
-	out.WriteString("| Qualification | Has the stated contract passed the cited fault or performance gate? |\n\n")
-	writeWrapped(&out, "", "", "A qualification **Yes** requires the fault or benchmark gate named by its contract; ordinary correctness tests remain **Partial**. A development-command **Yes** means a checked-in command constructs the path, not that the feature is released.")
-	out.WriteByte('\n')
+	out.WriteString(`# Distributed feature ledger
 
-	out.WriteString("## Features\n\n")
-	for _, feature := range Distributed {
-		renderFeature(&out, feature, evidenceIDs)
+[Compatibility](status.md) · [Cluster operations](operations/distributed.md) · [Embedded writes](capabilities.md)
+
+## How to read this ledger
+
+**Command** tells you whether a checked-in command exposes the feature.
+**Qualification** describes fault or performance testing. A partial result
+covers only the conditions in the linked manifest. Check those conditions
+against your deployment before relying on the feature.
+
+## Features
+
+| Feature | Command | Qualification | What to check | Evidence |
+| --- | --- | --- | --- | --- |
+`)
+	for _, f := range Distributed {
+		line, _, found := bytes.Cut(manifestSource, []byte(fmt.Sprintf("Name: %q", f.Name)))
+		if !found || guidance[f.Name] == "" {
+			panic("missing feature summary or declaration for " + f.Name)
+		}
+		id := strings.NewReplacer(",", "", " ", "-").Replace(strings.ToLower(f.Name))
+		evidence := ""
+		for _, ref := range f.Qualification.Evidence {
+			if strings.HasSuffix(ref.Path, "_test.go") {
+				evidence = fmt.Sprintf("[Test](../%s)", ref.Path)
+				break
+			}
+		}
+		fmt.Fprintf(&out, "| <a id=%q></a>[%s](../internal/featurestate/manifest.go#L%d) | %s | %s | %s | %s |\n", id, f.Name, bytes.Count(line, []byte("\n"))+1, f.Shipped.Status.label(), f.Qualification.Status.label(), guidance[f.Name], evidence)
 	}
+	out.WriteString(`
+## Evidence index
 
-	out.WriteString("## Evidence index\n\n")
-	writeWrapped(&out, "", "", "Evidence is deduplicated across features. Links point to source or executable tests in this repository.")
-	out.WriteByte('\n')
-	fmt.Fprintf(&out, "<details>\n<summary>%d unique source and test references</summary>\n\n", len(evidence))
-	for index, reference := range evidence {
-		fmt.Fprintf(&out, "%d. <a id=\"evidence-%d\"></a>[%s](../%s) — `%s`\n",
-			index+1, index+1, escape(reference.Path), escape(reference.Path),
-			escape(reference.Symbol))
-	}
-	out.WriteString("\n</details>\n")
+Follow a feature name to its implementation, integration, command and
+qualification records. Each record lists files and symbols. The test
+column links to one example where available.
 
-	out.WriteString("\n## Regenerate\n\n")
-	writeWrapped(&out, "1. ", "   ", "Change `internal/featurestate/manifest.go` and cite production code or an executable test.")
-	writeWrapped(&out, "2. ", "   ", "Run `go generate ./internal/featurestate`.")
-	writeWrapped(&out, "3. ", "   ", "Run `go test ./internal/featurestate`. The test rejects stale output, invalid state transitions, duplicate rows, and missing evidence files.")
-	out.WriteByte('\n')
-	writeWrapped(&out, "", "", "See the [embedded capability matrix](capabilities.md) for local entry points and [distributed operations](operations/distributed.md) for runtime behavior.")
+## Regenerate
+
+Update the [manifest](../internal/featurestate/manifest.go) and
+[short descriptions](../internal/featurestate/render.go), then run
+
+    go generate ./internal/featurestate
+    go test ./internal/featurestate
+`)
 	return out.Bytes()
-}
-
-func renderFeature(out *bytes.Buffer, feature Feature, evidenceIDs map[Reference]int) {
-	fmt.Fprintf(out,
-		"<details>\n<summary><strong>%s</strong> — Primitive:%s · Integrated:%s · Command:%s · Qualification:%s</summary>\n\n",
-		escape(feature.Name), feature.Primitive.Status.label(),
-		feature.Integrated.Status.label(), feature.Shipped.Status.label(),
-		feature.Qualification.Status.label())
-	renderStage(out, "Primitive", feature.Primitive, evidenceIDs)
-	renderStage(out, "Integrated", feature.Integrated, evidenceIDs)
-	renderStage(out, "Development command", feature.Shipped, evidenceIDs)
-	renderStage(out, "Qualification", feature.Qualification, evidenceIDs)
-	out.WriteString("\n</details>\n\n")
-}
-
-func collectEvidence() (map[Reference]int, []Reference) {
-	ids := make(map[Reference]int)
-	var ordered []Reference
-	for _, feature := range Distributed {
-		stages := [...]Stage{
-			feature.Primitive,
-			feature.Integrated,
-			feature.Shipped,
-			feature.Qualification,
-		}
-		for _, stage := range stages {
-			for _, reference := range stage.Evidence {
-				if _, exists := ids[reference]; exists {
-					continue
-				}
-				ordered = append(ordered, reference)
-				ids[reference] = len(ordered)
-			}
-		}
-	}
-	return ids, ordered
-}
-
-func renderStage(out *bytes.Buffer, title string, stage Stage, evidenceIDs map[Reference]int) {
-	fmt.Fprintf(out, "**%s — %s**\n\n", title, stage.Status.label())
-	writeWrapped(out, "", "", escape(stage.Contract))
-	if len(stage.Evidence) != 0 {
-		out.WriteString("\n_Evidence:_ ")
-		for index, reference := range stage.Evidence {
-			if index != 0 {
-				out.WriteString(", ")
-			}
-			fmt.Fprintf(out, "[E%d](#evidence-%d)", evidenceIDs[reference], evidenceIDs[reference])
-		}
-		out.WriteByte('\n')
-	}
-	out.WriteByte('\n')
-}
-
-func writeWrapped(out *bytes.Buffer, prefix, continuation, value string) {
-	words := strings.Fields(value)
-	out.WriteString(prefix)
-	column := len(prefix)
-	for index, word := range words {
-		separator := 0
-		if index != 0 {
-			separator = 1
-		}
-		if index != 0 && column+separator+len(word) > markdownWrapWidth {
-			out.WriteByte('\n')
-			out.WriteString(continuation)
-			column = len(continuation)
-			separator = 0
-		}
-		if separator != 0 {
-			out.WriteByte(' ')
-			column++
-		}
-		out.WriteString(word)
-		column += len(word)
-	}
-	out.WriteByte('\n')
-}
-
-func escape(value string) string {
-	value = strings.ReplaceAll(value, "|", "&#124;")
-	value = strings.ReplaceAll(value, "\n", " ")
-	return value
 }

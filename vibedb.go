@@ -1,5 +1,15 @@
-// Package vibedb provides typed SQL for embedded and cluster sessions.
-// Use sql/driver.OpenPool for database/sql.
+// Package vibedb runs SQL in memory, in a local catalog or over a connection.
+//
+// Start with [OpenMemory] for an isolated database, [Open] for a durable
+// catalog or [OpenRemote] for a connection you have already authenticated.
+// A function that takes [DB] can use any of these sessions.
+//
+// Use each session from one goroutine at a time. For repeated reads, prepare
+// the statement once and pass a reusable [Cursor] to Prepared.QueryInto.
+// Read each cell before advancing and close the cursor before the next call.
+// [WithTx] commits when the callback succeeds and attempts rollback on error.
+//
+// For a database/sql pool, see [github.com/thesyncim/vibedb/sql/driver].
 package vibedb
 
 import (

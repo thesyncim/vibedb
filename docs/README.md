@@ -1,39 +1,29 @@
 # VibeDB documentation
 
-[Project home](../README.md) · [Compatibility](status.md)
+[First database](getting-started.md) · [Limitations](status.md) · [SQL reference](reference/sql.md) · [Troubleshooting](operations/troubleshooting.md)
 
-## Try VibeDB
+## Try it
 
-- [Query a table in memory](../README.md#try-it-in-memory) or [read a nested JSON field](../examples/embedded/main.go).
-- [Persist a SQL counter across restarts](getting-started.md) with Go.
-- [Create a table on a local cluster](operations/local-cluster.md) with `psql`.
-- [Choose an API](api/README.md) if you already have a workload in mind.
-
-## Build an application
-
-| Task | Guides |
+| Goal | Start here |
 | --- | --- |
-| Design a table | [Columns, indexes and JSON](data-model.md) · [Storage encoding](document-model.md) |
-| Find records | [Typed queries](api/query.md) · [Text search](api/search.md) · [Corpus and graph](api/corpus.md) |
-| Use SQL | [Go sessions](api/sql.md) · [PostgreSQL clients](api/pgwire.md) · [SQL reference](reference/sql.md) · [Porting checks](compatibility/sql-workload.md) |
-| Handle failures | [Transaction retries](transactions.md) · [Durability](durability.md) · [Distributed write retries](design/exactly-once-writes.md) |
+| Embed VibeDB in Go | [Sell the last seat](../README.md#try-it-in-memory), then [restart with a file](getting-started.md). |
+| Connect with PostgreSQL tools | [Start three nodes](operations/local-cluster.md) and verify a row after restart. |
+| Query a graph | [Reroute a train](api/sql-graph.md) with an ordinary SQL update. |
+| Try search | [Rank text](api/search.md) or [find similar vectors](api/vectors.md). |
 
-## Run a database
+## Build and operate
 
-The [operations guide](operations/README.md) covers deployment, monitoring,
-scaling and recovery. Start with [embedded backups](operations/embedded-backup.md)
-for local files or [deployment readiness](operations/production-readiness.md)
-for a cluster. Look up [commands](reference/cli.md), [limits](reference/limits.md)
-and [protocols](reference/protocols.md) in the [reference](reference/README.md).
+- **[Go API](api/README.md)** · [Prepared statements](api/sql.md#prepare-a-statement) · [TCP](api/native-tcp.md) · [database/sql and Bun](api/go-sql.md)
+- **[SQL](reference/sql.md)** · [Tables and JSON](data-model.md) · [Transactions](transactions.md) · [Procedures](reference/procedures.md) · [Triggers](reference/triggers.md)
+- **[Operations](operations/README.md)** · [Jobs](api/jobs.md) · [Backups and promotion](design/local-promotion.md) · [Node failure](operations/node-failure.md)
+- **[Reference](reference/README.md)** · [Commands](reference/cli.md) · [Limits](reference/limits.md) · [Protocols](reference/protocols.md) · [Disk format](format.md)
 
-## Understand or change the code
+## Go deeper
 
-Follow a request through the [architecture](architecture.md), then use the
-[design notes](design/README.md) to find the relevant protocol. The
-[developer guide](development/README.md) covers building, testing and debugging.
-Read [contributing](../CONTRIBUTING.md) before opening a change.
-
-For evidence about a specific build, check the [embedded tests](capabilities.md),
-[distributed feature tests](distributed-feature-state.md) and
-[CI workflows](qualification/README.md). For performance questions, start with
-[benchmark methods](benchmarks/README.md) and [interpreting results](performance.md).
+| Question | Read |
+| --- | --- |
+| Where does a write go? | [Follow a statement](architecture.md) · [Design notes](design/README.md) |
+| Did the write commit? | [Local recovery](durability.md) · [Distributed retries](design/exactly-once-writes.md) |
+| What do these bytes mean? | [Decode a TCP exchange](reference/native-wire.md) · [Inspect root headers](format.md#inspect-the-tutorial-database) |
+| What has been tested? | [Embedded writes](capabilities.md) · [Distributed features](distributed-feature-state.md) · [Benchmarks](benchmarks/README.md) |
+| Where can I change it? | [Repository map](development/repository-map.md) · [Build and test](development/build-and-test.md) · [Contributing](../CONTRIBUTING.md) |

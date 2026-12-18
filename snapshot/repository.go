@@ -1,4 +1,9 @@
-// Package snapshot captures, mirrors and restores VibeDB repositories.
+// Package snapshot saves, mirrors and restores VibeDB databases.
+//
+// Use [Source.Save] to capture a version and [Restore] to open a copy at
+// a fresh destination. To follow changes, call [Source.OpenCursor] and
+// keep the mirror directory across restarts. A local source needs an idle
+// session. See docs/design/local-promotion.md for handoff and promotion.
 package snapshot
 
 import (

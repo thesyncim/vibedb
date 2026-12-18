@@ -1,34 +1,50 @@
-# Allocation regression gate
+# Check allocation regressions
 
 [Performance guide](../../docs/performance.md)
 
-Run this check to catch increases in allocations or bytes per operation.
-It builds the base revision in a temporary detached worktree and measures
-both versions on the same host. Use the same `GOEXPERIMENT` setting for
-both builds.
-
-The gate takes the minimum of three measurements per metric to reduce
-the effect of background runtime allocations. A single extra allocation
-in a short run can move the reported result. Measure latency separately.
+The gate builds the base revision in a temporary detached worktree.
+It compares heap bytes and allocations against your checkout on the
+same host. Keep `GOEXPERIMENT` consistent across both builds.
 
 ## Run
 
+From the repository root, compare with the merge base of HEAD and local
+`main`, or supply a revision you have fetched.
+
 ```sh
-go run ./bench/gate                  # compares against merge-base with local main
-go run ./bench/gate -base <commit>   # compares against explicit local commit
-go run ./bench/gate -base <commit> -keep
+go run ./bench/gate
+go run ./bench/gate -base origin/main
 ```
 
-CI (`bench-gate.yml`) sets `GATE_BASE` to the PR base SHA.
+CI sets `GATE_BASE` to the PR base commit. An explicit `-base` takes
+precedence. For debugging, add `-keep` to retain the temporary worktree.
 
 ## Pass rules and exit codes
 
-Fails closed if any gated row or metric is missing, any `allocs/op` increases,
-or any `B/op` increases by >5% (`BenchmarkFileStoreCreateFromFloor` gates `B/op`
-only). Authoritative list lives in `bench/gate/main.go`:
+The gate takes the smallest value of each metric across three runs.
+This reduces noise from runtime allocations and can miss occasional
+allocations. Inspect raw batch totals separately for those. Measure
+latency in a separate run.
 
-- `store/durable`: `BenchmarkFileStoreCreateFromFloor` (5×), `BenchmarkUnifiedScanAllBytesLowCardinality` (5×), `BenchmarkUnifiedScanAllBytesHighCardinality` (5×)
-- `internal/storeio`: `BenchmarkCompactPrimaryStripePointRead` (20×)
-- `query`: `BenchmarkStoreQueryIndexedProjection` (20×), `BenchmarkStoreQueryIndexedCount` (20×), `BenchmarkApplyKernelLeftExactMemoizationWarm` (20×)
+| Program exit | Meaning |
+| ---: | --- |
+| 0 | All required measurements passed |
+| 1 | A gated allocation count increased or bytes per operation increased by more than 5% |
+| 2 | Setup, build or parsing failed, including a missing required measurement |
 
-Exit codes: `0` pass, `1` regression found, `2` setup/build/parse error.
+Use a compiled gate binary if a script needs to distinguish exit codes
+1 and 2. `go run` can return 1 for either failure.
+
+The [gate source](main.go) defines the benchmarks. All rows check
+`B/op` and `allocs/op` except the first, where the allocation count
+varies with the iteration count and only bytes are gated.
+
+| Package | Benchmark | Iterations per run |
+| --- | --- | ---: |
+| `store/durable` | `BenchmarkFileStoreCreateFromFloor` | 5 |
+| `store/durable` | `BenchmarkUnifiedScanAllBytesLowCardinality` | 5 |
+| `store/durable` | `BenchmarkUnifiedScanAllBytesHighCardinality` | 5 |
+| `internal/storeio` | `BenchmarkCompactPrimaryStripePointRead` | 20 |
+| `query` | `BenchmarkStoreQueryIndexedProjection` | 20 |
+| `query` | `BenchmarkStoreQueryIndexedCount` | 20 |
+| `query` | `BenchmarkApplyKernelLeftExactMemoizationWarm` | 20 |

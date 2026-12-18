@@ -1,65 +1,80 @@
-# Query execution and operators
+# How a query finds its rows
 
-[Documentation](../README.md) / [Design](README.md) / Query execution
+[Documentation](../README.md) / [Design](README.md)
 
-Consider a query that selects ten active users ordered by name. An index
-on `active` can narrow the candidates. The executor still checks the predicate
-and must establish the order before it can return the first ten rows.
-[Explain the query](../api/query.md) to see which work an index saves.
+After creating the [scores table](../data-model.md), ask for the ten
+highest scores of at least 40. Break ties by player ID so two pages of
+results agree about the order.
+
+```sql
+EXPLAIN SELECT id FROM scores
+WHERE score >= 40 ORDER BY score DESC, id LIMIT 10;
+```
+
+Look at the JSON plan. In the memory example, the logical scan lists
+`score` in `filter_columns` and `id` in `late_columns`. The engine needs
+the score to decide which rows qualify. It can defer reading the ID.
+The order still matters. Stopping at the first ten qualifying rows in
+storage order could miss the winner.
 
 ## Execution pipeline
 
-```mermaid
-flowchart LR
-    Input[Typed query / SQL] --> Plan[Compile & bind]
-    Plan --> Source[Pin source & select access path]
-    Source --> Cand[Point / range / exact / tin / packed / scan]
-    Cand --> Filter[Recheck predicates]
-    Filter --> Ops[Joins, groups, windows, sort, limit]
-    Ops --> Out[Owned columnar result]
-```
-
-Plans are immutable once compiled; execution workspaces (`Exec`) are
-single-consumer and own snapshot and result lifetimes.
+1. Compile the statement into an immutable plan. Bind values for this run.
+2. Pin the source view and choose an access path using the indexes
+   available on that generation.
+3. Check predicates against candidate rows. Read the remaining columns
+   needed for output and other operators.
+4. Apply the required joins, grouping, windows and ordering. Enforce
+   the final offset and limit.
+5. Consume the result and release it. With the [Go query API](../api/query.md),
+   give each concurrent caller its own `Exec`. The workspace owns the
+   lifetime of reusable result buffers and snapshot references.
 
 ## Access paths
 
-| Path | Work performed | Contract |
+| Path | Work saved | Work that remains |
 | --- | --- | --- |
-| Primary point / range | Direct key lookup or key-interval scan | Preserves predicate, ordering, offset, and limit |
-| Exact secondary index | Scalar or compound posting probe | Always rechecked against the document |
-| Full-text (`tin`) index | Generation-pinned incremental index (`.tin` sidecar on disk); restricts candidates or reads ranked top-K for lone `==> ... ORDER BY SCORE() LIMIT` | Rechecked; exact top-K prefix match |
-| Packed-column count / extrema | Evaluates compressed dict/FOR columns without JSON decode ([SIMD](../simd.md)) | Any declining leaf falls back to generic executor |
-| Full scan | Sequential source scan | Respects budgets and cooperative cancellation |
+| Primary key | A point lookup or key range avoids unrelated keys | Check remaining filters, ordering and row limits |
+| Exact secondary index | Probe postings for a scalar or compound key | Recheck candidates against the row |
+| Full-text index | Use the generation's `tin` postings, stored in a `.tin` sidecar on disk | Recheck matches. A single `==>` predicate ordered by `SCORE()` with a limit can use the ranked prefix directly. |
+| Packed columns | Count or find extrema directly on dictionary or frame-of-reference columns | Fall back to the general executor if a [packed kernel](../simd.md) cannot handle a leaf |
+| Full scan | Avoid index setup when scanning is appropriate | Visit the source under the same budgets and cancellation checks |
 
 ## Relational operators and `EXPLAIN`
 
-- **Joins:** Builder aliasless joins are semijoins; at most one fan-out join in
-  builder queries. SQL supports `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`USING`
-  with bounded `ON` predicates.
-- **Aggregates, `DISTINCT ON`, and windows:** Exact JSON-decimal arithmetic
-  with a dedicated exact aggregate state budget (16 MiB default). Extended
-  aggregates (`STRING_AGG`, `ARRAY_AGG`, `JSON_AGG`/`JSONB_AGG`, `BOOL_AND`/
-  `BOOL_OR`, `DISTINCT`/`FILTER`) and `DISTINCT ON` reuse execution arenas; warm
-  runs of the tested shapes allocate nothing (`query/sql_agg_ext_test.go`).
-- **CTEs & set ops:** Materialization, view expansion (depth 32, 1,024 refs),
-  and recursion (1,000 iterations / 100,000 rows / 64 MiB) are hard-bounded.
-- **Plan inspection:** `Query.Explain()` outputs logical plan JSON; SQL
-  `EXPLAIN` / `EXPLAIN ANALYZE` include source metadata and runtime counters.
+`Query.Explain()` shows the logical plan as JSON. SQL `EXPLAIN` can
+include source information. `EXPLAIN ANALYZE` executes the query and
+reports measured work. Compare the number of rows examined with the
+number returned before deciding whether an index helped.
+
+- A builder join without an alias tests for existence. A builder query
+  can have at most one join that produces multiple matches per input.
+  SQL supports inner, left, right, full and cross joins, `USING` and a
+  bounded set of `ON` expressions.
+- Decimal aggregates have a separate 16 MiB default budget for exact
+  state. `STRING_AGG`, `ARRAY_AGG`, JSON and boolean aggregates,
+  `DISTINCT`, `FILTER` and `DISTINCT ON` reuse execution storage.
+  [Allocation tests](../../query/sql_agg_ext_test.go) cover specific
+  warmed queries.
+- Materializing common table expressions consumes intermediate space.
+  View expansion allows 32 levels and 1,024 references. Recursion stops
+  at 1,000 iterations, 100,000 rows or 64 MiB.
 
 ## Distributed execution
 
-The gateway resolves shard routes from a pinned catalog generation, pushes
-locality-preserving `GROUP BY` and exact shard-key filters to shards, and
-merges non-local partial aggregates with a grouped merge and bounded top-K
-heaps ([distributed optimizer](../distributed-optimizer.md)).
+The gateway pins a catalog version to locate shards. An equality filter
+on a distribution key can eliminate entire shards. When every group
+belongs to one shard, that shard can finish its groups. Otherwise the
+gateway combines partial results. A bounded heap can retain the best
+candidates for an ordered page. See the [distributed optimizer](../distributed-optimizer.md)
+for how placement changes the cost of the same query.
 
 ## Limitations
 
-- Embedded execution is rule-based/adaptive (no cost-based optimizer); the
-  `planner` memo optimizer is used by the distributed gateway.
-- Budgets bound named resource families (see [limits](../reference/limits.md)),
-  not total process RSS.
+Local execution uses rules and adapts to the source. The distributed
+gateway also compares costs across equivalent plans. In either case,
+[resource limits](../reference/limits.md) apply to individual kinds of
+work. Monitor process memory separately.
 
 ## Source map
 

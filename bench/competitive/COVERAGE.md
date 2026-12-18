@@ -4,15 +4,15 @@
 
 [Harness](README.md) · [Results registry](RESULTS.md)
 
-Choose the workload below and run its command from the repository root.
+Find a case in the table, follow its evidence link and run the command from the repository root. The status tells you what the harness can measure.
 
-- **implemented** means a harness checks correctness and records the case.
-- **diagnostic** means a probe covers only part of the comparison.
-- **gap** means there is no executable measurement for the case.
+- **implemented** — the harness checks correctness and records the measurement.
+- **diagnostic** — a probe answers part of the question.
+- **gap** — the case has no runnable measurement.
 
-A single-engine run measures that engine alone. For comparisons use repeated isolated `mixedsuite` runs. These cases exclude scaling across nodes or shards, rebalancing, hot partitions and multi-group queries.
+Use repeated, isolated `mixedsuite` runs to compare engines. This matrix excludes scaling across nodes or shards, rebalancing, hot partitions and multi-group queries.
 
-Current coverage: **38 implemented**, **0 diagnostic**, **0 gaps** across 38 required cells. See the registry for reviewed results.
+**38 implemented** · **0 diagnostic** · **0 gaps** · 38 cases in total. See the registry for reviewed results.
 
 | Dimension | Case | Status | Executable evidence | Current boundary |
 | --- | --- | --- | --- | --- |

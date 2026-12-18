@@ -2,13 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Replica migration
 
-A [rebalance](scaling.md) or [split](hot-shard-splits.md) copies data while
-the source still serves requests. All groups on a node share one migration
-budget. Two simultaneous moves can therefore slow each other down.
+When a [rebalance](scaling.md) or [split](hot-shard-splits.md) slows
+down, compare progress at both ends of the transfer. Each node shares a
+single budget among its groups while it serves application requests.
+Starting another move can reduce the rate of the first.
 
-When progress slows, compare the transfer rate with the configured budget
-and check foreground pressure before increasing concurrency. Preserve the
-operation ID while investigating.
+1. Save the operation ID and record the source and destination.
+2. Sample the [budget counters](#observability-and-timeouts) twice.
+   Check for a restart before subtracting cumulative counts.
+3. If throttling increases, compare the [pressure signals](#foreground-pressure-feedback)
+   with their thresholds. Otherwise check the [operation blockers](scaling.md#read-blockers).
 
 ## Node budget defaults
 
@@ -44,11 +47,19 @@ rate and resume paused work.
 
 ## Observability and timeouts
 
-- Inspect `vibedb cluster status --json` (`budget.throttled_calls`,
-  `throttled_bytes`, `peak_active`, `max_active`) or `Budget.Metrics()`.
-- Size operation `--wait` deadlines to cover `shard_bytes / effective_rate`.
-  Resumable repository cursors mean reconnects resume from the last durable
-  offset—never mint a new operation ID.
+Use the profile and operation ID from the original move.
+
+```sh
+vibedb cluster status --profile "${profile:?}" --operation "${operation:?}" --json
+```
+
+Inspect `budget.throttled_calls`, `throttled_bytes`, `peak_active` and
+`max_active`. Embedded callers can use `Budget.Metrics()`.
+
+Allow at least `shard_bytes / effective_rate` for transfer alone. At
+16 MiB/s, 8 GiB takes about 512 seconds before coordination or retries.
+An expired `--wait` ends the client's wait. Reconnect under the same ID
+so the transfer can resume at the last durable offset.
 
 ## Limitations
 

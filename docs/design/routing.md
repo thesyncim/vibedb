@@ -2,23 +2,25 @@
 
 [Documentation](../README.md) / [Design](README.md) / Request routing
 
-A gateway plans against one catalog generation. A split can change the
-owner of a key before that plan reaches a replica. The command carries the
-versions the gateway relied on, so the replica can refuse stale work before
-Raft admission.
+Suppose a gateway looks up key 42 and sends an update to shard A. While the
+request is in flight, a split gives that key to B. How does A know to turn
+down the update? The gateway includes the versions it used to plan the
+request. The replica checks those versions before admitting work to Raft.
 
-Trace the catalog lookup first. If a route changed during a write, follow
-the [retry protocol](exactly-once-writes.md) before changing request IDs.
+A refusal **before admission** lets the gateway refresh its routes. If the
+write might already have run, follow the [retry protocol](exactly-once-writes.md).
+Keep the original request ID.
 
 ## Frontend topologies
 
-- **Physical-node cluster (`vibedb-shard serve-node`):** Every node embeds a
-  gateway backed by the replicated RF3 catalog group. Active-standby controller
-  ownership (topology, backup, schema, hot-shard, DDL) is coordinated via
-  CAS-fenced leases (`internal/controllerlease`); standby frontends serve
-  traffic and forward DDL to the active controller.
-- **Standalone gateway (`vibedb-gateway serve`):** Wraps `internal/gatewayruntime`
-  against a replicated catalog or a static development catalog file.
+| Process | Where routes come from | Who handles changes |
+| --- | --- | --- |
+| `vibedb-shard serve-node` | A gateway on each node reads the three-replica catalog. | A controller holds a fenced lease. Standbys serve clients and forward DDL to the holder. |
+| `vibedb-gateway serve` | The standalone gateway uses `internal/gatewayruntime` with a replicated catalog or a static development file. | Check the configured backend before relying on live catalog updates. |
+
+The lease protects topology changes, backups, schema operations and
+hot-shard decisions. Controllers compare and swap the lease record so a
+previous holder cannot overwrite a successor's decision.
 
 ## Request flow
 
@@ -44,49 +46,56 @@ sequenceDiagram
     end
 ```
 
-Local dispatch (`ReplicatedServer.DispatchReplicated`) bypasses sockets and
-wire encoding while enforcing the exact same mTLS identity, authorization,
-quotas, and serving fences. Hot-path control directory, physical plan cache,
-and issuer grant caches use lock-free copy-on-write snapshots.
+On the same node, `ReplicatedServer.DispatchReplicated` skips the socket and
+encoder. It still checks peer identity, permissions, quotas and serving
+conditions. The control directory, plan cache and issuer grant cache publish
+immutable snapshots so readers need no locks.
 
 ## Catalog generations and route seeds
 
-- **Pin once per request:** All commands for a request derive from one
-  immutable catalog snapshot. Missing-table errors trigger at most one
-  coalesced `ReadIndex` refresh; controllers publish forward-only via exact
-  predecessor CAS.
-- **Replicated catalog authority:** Stored in a dedicated RF3 group with
-  idempotent genesis and certified heads (bound to genesis + generation/length/
-  digest witness). Readers validate the current head without replaying history.
-- **Route seed:** Each frontend persists the last certified catalog group
-  location locally and updates it live when scaling relocates the catalog
-  group.
+1. **Find the catalog.** Every frontend saves the last certified location
+   of the catalog group on disk. Moving this group updates the seed while
+   the frontend runs.
+2. **Verify the head.** The catalog has its own three replicas. The initial
+   record can be installed repeatedly. A witness ties the current generation,
+   length and digest to that initial record. Readers can verify the head
+   without replaying every change.
+3. **Plan against one version.** Every command in an attempt uses the same
+   immutable snapshot. A missing table permits one `ReadIndex` refresh.
+   Concurrent callers share the refresh.
+4. **Publish in order.** A controller can replace only the exact predecessor
+   it read. A competing update forces it to reconsider the change.
 
 ## Command fences and route forwarding
 
-Each `ReplicatedRoute` binds:
-- **Group key:** cluster ID/incarnation, recovery epoch, shard incarnation, group ID.
-- **Command fence:** allocation generation, replica-set version, policy
-  generation, protection/ownership epochs, schema generation, relation-manifest
-  digest, routing/route versions.
-- **Replicas:** exactly 3 serving endpoints (plus at most 1 discovery endpoint
-  during moves).
+A `ReplicatedRoute` answers three questions.
 
-Each route also carries a `RangeIdentity`, `LineageDigest`, and
-`ForwardingRuleDigest`. A durable request's contract hashes them per target,
-and a request-ledger home route refresh is refused if any of them changes
-(`validDurableRequestHomeRouteRefresh`). The catalog stores no forwarding
-table.
+| Question | Fields |
+| --- | --- |
+| Which group owns the request? | Cluster ID and incarnation, recovery epoch, shard incarnation and group ID |
+| Is the plan still valid? | Allocation generation, replica-set version, policy and schema generations, protection and ownership epochs, relation manifest digest and routing versions |
+| Where can the gateway send it? | Three serving endpoints and, during a move, at most one discovery endpoint |
+
+A durable request also hashes `RangeIdentity`, `LineageDigest` and
+`ForwardingRuleDigest` for each target. The catalog has no forwarding table.
+
+For example, the ledger can refresh a home route to learn a newer replica
+set. It must keep the original distribution, shard, group, allocation,
+range, lineage, forwarding rule, schema and relation manifest. Policy,
+protection, ownership and routing versions may advance but cannot go
+backwards. See `validDurableRequestHomeRouteRefresh` in the
+[ledger implementation](../../gateway/replicated_request_ledger.go).
 
 ## Schema generations
 
-Schema rollouts advance N → N+1 in four fenced steps:
-1. Replicas prepare immutable relation bundles off the serving path and return
-   receipts (`internal/schemainstall`).
-2. Catalog authorizes a cut binding every group's receipt.
-3. Replicas activate only with the exact authorization certificate (mixed
-   old/new execution is refused).
-4. Prior generation drains through route gates before cleanup.
+A schema change can be ready on one replica before another has finished
+building it. Four steps prevent a query from mixing versions.
+
+1. Replicas prepare immutable relation bundles separately from serving
+   requests and return receipts.
+2. The catalog authorizes a switch that binds every group's receipt.
+3. Each replica requires that exact certificate to activate the new schema.
+4. Route gates let work on the old version finish before cleanup.
 
 ## Limitations
 

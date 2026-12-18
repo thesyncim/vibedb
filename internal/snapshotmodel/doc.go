@@ -1,78 +1,82 @@
-// Package snapshotmodel is an executable reference model of timestamped
-// snapshot reads across Raft groups. It is a specification, not an
-// implementation: a deterministic, seeded, single-threaded discrete-event
-// simulation that emits client histories in the histcheck format. It
-// imports no production package except the hlc value types and clock.
+// Package snapshotmodel simulates timestamped reads across Raft groups.
+// Use [Run] with the same seeded [Config] to replay a schedule. The model
+// runs on one thread and emits client histories for internal/histcheck.
+// [Result] also reports closure stalls, invariant failures, coverage,
+// write latency and StrictOrder confirmation times. A [Mutation] deliberately
+// breaks a rule to test whether a check detects it.
 //
-// The world: Groups Raft groups, each replicated on all Nodes nodes; one
-// log per group whose entries commit in proposal order after a replication
-// delay; followers apply with their own lag. Gateways coordinate
-// transactions and route reads; they never stamp. Every node and gateway
-// has a constant clock skew within [-MaxSkew, MaxSkew] of true time and its
-// own HLC. Messages are delayed, reordered by independent delays, and
-// dropped during the faulty phase. Faults: leader transfers, node restarts
-// (the node's HLC and in-memory windows are lost), follower partitions
-// healed by replay or snapshot install, ownership or schema transitions,
-// coordinator death, and in StrictOrder mode node-pair cuts, whole-node
-// isolations, a late joiner and a node that dies for good. A fault-free
-// drain follows, ending with one strong read of every group per session.
+// # Scheduling and faults
 //
-// Rules (each is what a mutation in Mutation breaks):
+// Every node hosts every group. Each group commits proposals in log order
+// after a delay. Followers apply entries at their own pace. Every node and
+// gateway has a hybrid logical clock (HLC) and a fixed physical clock offset
+// within MaxSkew. Independent message delays can reorder delivery.
 //
-//   - Stamp. A leader stamps an entry at proposal with its HLC after
-//     absorbing the group's applied CommitClock, so the stamp is
-//     max(leader HLC, CommitClock.Next()) and exceeds every stamp the
-//     leader assigned before. That absorption is the clock handoff a new
-//     leader needs. Log order is first-in-first-out per term.
-//   - CommitClock(g) is the stamp of the last applied entry.
-//   - Single-key write: one entry; its version timestamp is the stamp.
-//     A write to a key with an active intent fails.
-//   - 2PC. Prepare is an entry on each participant: it takes intents and
-//     records prepare ts p = its stamp, or votes no on an intent conflict
-//     or a tombstoned transaction. The coordinator (a gateway) commits at
-//     s = max(p) and records the decision as an entry in the first
-//     participant's group, where the first decision recorded wins. Commit
-//     is an entry on each participant; the leader first absorbs s into its
-//     HLC, so the entry's stamp exceeds s. A target refuses s < p. Writes
-//     are versioned at s and intents released. Abort releases intents and
-//     tombstones the transaction so a late prepare votes no.
-//   - Acknowledgement. There is no commit wait. A single-key write is
-//     acknowledged when its entry applied on the leader; a transaction
-//     when its decision is durable and every participant applied it.
-//   - Coordinator death between prepare and commit (or right after the
-//     decision): recovery asks every participant; if all are prepared or
-//     committed it decides commit at max(p), otherwise abort, through the
-//     same first-wins decision entry, then delivers the winner.
-//   - Causality. A gateway keeps the highest timestamp it observed (write
-//     acknowledgements, read timestamps) and a session its floor (its own
-//     commit timestamps and read timestamps); every request carries the
-//     maximum of both, and a leader absorbs it into its HLC before acting.
-//   - Closure. closed(r) = min(CommitClock(r), MinPreparedTS(r).Prev()).
-//   - Window. A replica keeps at most Window before-images (key, version
-//     ts, previous value). Pruning one raises the floor to its version ts.
-//     Snapshot install, an ownership or schema transition entry, and a
-//     replica reopen discard the window and set the floor to the
-//     replica's CommitClock (to the transition's stamp for a transition).
-//   - Read at T. A replica refuses with history-unavailable if T < floor,
-//     answers not-closed if T > closed, and otherwise undoes every
-//     before-image with version ts > T. On not-closed the gateway sends the
-//     leader a tick request carrying T; the leader absorbs T into its HLC
-//     and, unless it already closed T or has a tick for T in flight,
-//     proposes an empty tick entry, whose stamp exceeds T. The gateway
-//     retries on a random replica. A read that cannot close within
-//     StallBound is recorded as a closure stall.
-//   - Strong read. Step 1: the barrier each group's leader already answers
-//     returns its applied CommitClock, after absorbing the request's causal
-//     timestamp; T is the maximum of those and of the causal timestamp, never
-//     a gateway clock. Step 2 reads every group at T as above. T is at
-//     least the timestamp of every write acknowledged on these groups before
-//     the read began, whatever the clocks.
-//   - Stale read. T is the gateway's physical clock minus the bound, raised
-//     to the session floor.
-//   - Leader reads are served by the current leader, refusing on an intent.
-//   - StrictOrder mode adds clock rounds and stamping leases (strict.go).
+// During the faulty phase the model can drop messages, transfer leadership,
+// restart nodes, isolate followers, change ownership or schema, and kill a
+// coordinator. Followers recover by replay or snapshot installation.
+// Restarts lose volatile clocks and history windows. StrictOrder also
+// exercises pairwise cuts, whole-node isolation, late joins and permanent
+// node loss. After faults stop, each session finishes with a strong read
+// covering every group.
 //
-// Run is deterministic for a Config. Result carries the history, closure
-// stalls, internal invariant failures, coverage counters, write latencies
-// and StrictOrder confirmation times.
+// # Assigning commit times
+//
+// Gateways route requests and coordinate transactions. Leaders assign
+// timestamps. Each request carries the larger of the gateway's highest
+// observed timestamp and the session's floor from prior reads and commits.
+// The leader absorbs that time before acting.
+//
+// A group's CommitClock is the timestamp of its last applied entry.
+// Before stamping a proposal the leader absorbs CommitClock into its HLC.
+// This keeps timestamps increasing across leader changes. Entries retain
+// proposal order within a term.
+//
+// A single-key write fails on an active intent. Otherwise its entry stamp
+// becomes the version timestamp. In the default mode the leader acknowledges
+// after applying the entry, without waiting for physical time to advance.
+//
+// For a transaction each participant logs a prepare, takes intents and
+// records the entry stamp p. A conflicting intent or a previously aborted
+// transaction causes a no vote. The coordinator chooses s, the largest p,
+// and logs the decision in the first participant's group. The first
+// recorded decision wins.
+//
+// Each committing leader absorbs s before logging its commit, so the entry
+// stamp exceeds s. A participant rejects s below its own p. All participants
+// version the changes at s and release intents. An abort releases intents
+// and leaves a tombstone to reject late prepares. Acknowledgement requires
+// a durable decision and application by every participant.
+//
+// If the coordinator dies, recovery asks every participant. It proposes
+// commit at the largest p if all are prepared or committed, and abort
+// otherwise. It uses the same decision log and delivers whichever decision
+// won, even if the coordinator died just after recording it.
+//
+// # Answering a read at T
+//
+// Each replica keeps at most Window before-images. Discarding an image
+// raises the earliest readable time to its version timestamp. Reopening,
+// installing a snapshot or changing ownership or schema clears the window
+// and sets that floor to the current CommitClock.
+//
+// The latest closed time is the smaller of CommitClock and the instant
+// just before the earliest pending prepare. Below the floor, the replica
+// returns history-unavailable. Above the closed time, it returns not-closed.
+// Between those bounds it undoes changes newer than T.
+//
+// On not-closed, the gateway sends T to the leader. The leader absorbs T
+// and proposes an empty tick with a later stamp unless T is already closed
+// or a tick is in flight. The gateway retries on a random replica. Exceeding
+// StallBound records a closure stall.
+//
+// A strong read first obtains each leader's applied CommitClock through
+// a barrier. It takes the maximum of those times and the request's causal
+// timestamp, then reads every group at that same T. This includes writes
+// acknowledged on those groups before the read began. A stale read uses
+// the gateway's physical time minus the bound, raised to the session floor.
+// A leader read goes to the current leader and refuses on an intent.
+//
+// StrictOrder adds stamping leases and clock confirmation rounds. See
+// strict.go for the quorum, drift and restart rules.
 package snapshotmodel

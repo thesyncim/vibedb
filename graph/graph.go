@@ -1,11 +1,11 @@
-// Package graph defines the public, domain-agnostic read facade for VibeDB's
-// immutable, temporally annotated directed graph and contextual hypergraph
-// generations.
+// Package graph reads directed graphs and hypergraphs with time annotations.
 //
-// Concrete storage backends (including memory-mapped sealed graph snapshots
-// and copy-on-write delta overlays) implement Reader and attach directly to a
-// corpus.Snapshot so graph lookups and multi-signal retrieval share a single
-// generation boundary with zero cross-generation skew.
+// A [Reader] can read a sealed memory-mapped generation or a generation
+// with changes layered on top. Pair a reader with a corpus snapshot to
+// follow edges among the same records that produced a search result.
+// Node ordinals belong to one generation.
+//
+// For a graph that follows SQL table edits, see docs/design/property-graphs.md.
 package graph
 
 import (

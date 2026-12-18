@@ -2,10 +2,29 @@
 
 [Documentation](../README.md) / [Design](README.md) / Reads and time
 
-Choose the read guarantee before choosing a replica. A leader barrier
-establishes how far a follower must apply. A closed timestamp establishes
-which earlier writes it must already have. Reconstructing the exact value
-at a timestamp also requires [retained history](as-of-reads.md).
+A follower has applied entries through index 200. Can it answer your
+query? The index alone says little. A stock check might require every
+sale acknowledged before the query started. A dashboard might accept
+three seconds of lag. A historical report must exclude newer sales too.
+
+The following PostgreSQL settings affect read-only statements outside
+explicit transactions in the current RF3 session. Run your query after
+selecting the policy. Restore the default before returning the session
+to a pool.
+
+```sql
+SET vibedb.read_policy = 'follower';
+SELECT id, quantity FROM stock WHERE id = 7;
+
+SET vibedb.read_staleness = '3s';
+SET vibedb.read_policy = 'stale';
+SELECT id, quantity FROM stock WHERE id = 7;
+
+SET vibedb.read_policy = 'strong';
+```
+
+For a historical report, use [AS OF SYSTEM TIME](as-of-reads.md).
+For a transaction across groups, see [distributed transactions](distributed-transactions.md).
 
 ## Read modes
 
@@ -20,196 +39,145 @@ at a timestamp also requires [retained history](as-of-reads.md).
 | SQL `AS OF SYSTEM TIME` | Shared timestamp and sufficient history on each target | Reconstruct the requested version or refuse |
 | `read_batch` / ordinary SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
 
-Leadership or incarnation loss before apply fails the read closed. Active
-transaction intents fail reads closed rather than blocking.
+A lost serving fence or leadership change can invalidate a pending
+read. Ordinary SQL may also refuse a group with prepared intents.
+Historical reads have separate [admission rules](as-of-reads.md#the-window).
 
 ## Linearizable follower reads
 
-`gateway.Profile.ReadPolicy = shardservice.ReadFollower` moves the data read
-off the leader in two legs:
+Set `gateway.Profile.ReadPolicy` to `shardservice.ReadFollower` or
+use the PostgreSQL `follower` policy.
 
-1. **Barrier.** `ReplicatedReadBarrier` runs the leader's ordinary
-   linearizable path (shared `ReadIndex` round, or a validated read authority)
-   and returns only the applied floor `I` of that cut. No data moves and no
-   pin outlives the reply.
-2. **Read.** The request carries `I` (`ReadAppliedFloor`) to a follower, which
-   serves from its own state once it has applied `I`.
+1. The leader runs a shared `ReadIndex` round or uses valid read
+   authority. `ReplicatedReadBarrier` returns the applied index at
+   that point. The leader sends no rows and retains no pin.
+2. The gateway passes this index as `ReadAppliedFloor`. A follower
+   that has applied at least that much of the log can now answer.
 
-A committed index names exactly one log entry, so a replica with applied ≥ `I`
-holds every write acknowledged before the read began; neither a clock nor the
-leader's identity is consulted on the follower. `I` is valid only for the read
-that requested it.
+For example, a follower at 200 has to wait for a barrier of 203.
+It can answer at 205 because every committed entry through 203 is
+present. The barrier belongs to one read. A second query needs a new
+barrier even if it reads the same row.
 
-- **Lag.** A follower behind `I` parks the read instead of refusing it. Parked
-  reads hold no serving pin, share the `MaxPendingReadItems` bound with
-  `ReadIndex` reads, and are bounded in time by the request deadline.
-- **Failure.** A term change returns `NotLeader` and the gateway retries with
-  the same `I`; a serving-fence edge or owner stop fails the read closed. The
-  follower leg gets `min(attempt timeout, remaining/2)`; on lag, timeout, or an
-  unreachable follower the gateway serves the read from the leader, so
-  follower lag is never surfaced while a leader answers.
-- **Scope.** Read-only statements. Writes and their internal reads always use
-  the leader. Only the data source is consulted on the follower: request
-  ledger, execution pin, route gate, and transaction-recovery reads stay
-  leader-only. Multi-group reads take one barrier per group and remain
-  independent per-group cuts.
-- **Cost.** One barrier RPC, one or two follower probes, and the read, against
-  one RPC for a hinted leader read. The follower leg picks the healthiest
-  responsive follower ([replica selection](#replica-selection)) and does not
-  spread load across followers.
+Pending reads share `MaxPendingReadItems` with `ReadIndex` and hold
+no serving pin. A term change can return `NotLeader`. Within the same
+request the gateway retries with the same floor. It gives the follower
+at most half the remaining time or the attempt timeout, whichever is
+shorter. If the follower lags or cannot answer, the leader can serve
+the request. Owner shutdown or a changed serving fence stops the read.
 
-A PostgreSQL session selects it with `SET vibedb.read_policy = 'follower'`
-(default `strong`), applied only to the per-execute profile of that session's
-read-only statements outside explicit transaction blocks; the Go API sets it
-per profile. See [PostgreSQL wire adapter](../api/pgwire.md). Peers exchanging
-these frames must run the same wire grammar.
+A successful follower path adds a barrier and one or two discovery
+probes to the data RPC. It prefers a responsive follower. It offers no
+equal-load guarantee. Each group has its own barrier. Writes, their
+internal reads, ledger reads, execution pins, route gates and recovery
+stay on the leader.
 
 ## Bounded-staleness follower reads
 
-`gateway.Profile.ReadPolicy = shardservice.ReadStale` reads from any replica
-whose closed timestamp has reached the cut, with no leader round trip. A
-PostgreSQL session selects it with `SET vibedb.read_policy = 'stale'` and
-sets its bound with `SET vibedb.read_staleness` (default `3s`, minimum
-`700ms`), both applied only to the per-execute profile of that session's
-read-only statements outside explicit transaction blocks; the Go API sets
-them per profile. See [PostgreSQL wire adapter](../api/pgwire.md).
+Set `gateway.Profile.ReadPolicy` to `shardservice.ReadStale` and
+`Profile.Staleness` to the desired bound, or use the PostgreSQL
+`stale` policy. The gateway computes one cutoff for all targets.
+At noon with the default three-second bound, the cutoff is 11:59:57.
+A fresher caller cutoff takes precedence.
 
-- **Closure is replicated state.** Each applied index publishes the group's
-  closed timestamp with its commit clock:
-  `closed = min(CommitClock, MinPrepareTS.Prev())`, where `MinPrepareTS` is
-  the smallest prepare timestamp of a target in the prepared state after a
-  yes vote, and `closed = CommitClock` when there is none. Every later entry
-  publishes above the commit clock, and a prepared target's rows publish at a
-  commit timestamp at or above its prepare timestamp, so every write the group
-  will ever publish at or below `closed` is already applied. Every replica
-  computes the same value at the same index; it never regresses, because a
-  prepare timestamp is the commit clock after its own entry. The machine keeps
-  the prepare timestamps of prepared targets in an ascending in-memory list
-  that a reopen rebuilds from the replicated transaction controls; nothing new
-  is stored per row or written to the log.
-- **Admission.** The serving replica admits a cut at or below the closure it
-  published at its applied index `I` and serves its applied state at `I` or
-  later. No leader contact, no frame and no per-process watermark is
-  involved: there is no closed-timestamp clock, emission or tracker.
-- **Idle groups.** A group with no writes keeps its commit clock, so its
-  closure stops moving. A stale read whose cut is past it falls back to the
-  leader with a stale-read demand; the leader then appends one *clock tick*,
-  an entry carrying only its stamp, and each replica closes at that stamp once
-  it applies the tick. Demands coalesce: a leader keeps at most one tick of
-  its term in flight. A group nobody reads stale appends nothing.
-- **Cut.** The gateway mints one cut per execution, now − `Profile.Staleness`
-  (default 3 s; a session's `vibedb.read_staleness`), shared by every target
-  of the statement; a fresher caller cut is kept.
-  Staleness below 700 ms is rejected: an active group's closure runs about one
-  replication round and apply behind its leader's clock
-  (`raftservice.ClosedTimestampApplyAllowance`, 200 ms), and that clock may run
-  up to the 500 ms maximum offset ahead of the gateway's.
-- **Fallback.** A replica that has not closed the cut, or lags, makes the
-  gateway run that target as a linearizable follower read whose barrier also
-  carries the stale-read demand, so the next stale read of an idle group is
-  served locally. A not-closed error is never returned while a leader exists.
-- **Guarantee.** The replica serves its applied state once its closure has
-  reached the cut: no write at or below the cut is missing, and the result is
-  at least as fresh as the cut, within staleness plus the maximum clock offset.
-Newer writes can also appear. For an exact timestamp see
-  [as-of reads](as-of-reads.md). The [model](snapshot-history-checker.md)
-  shows how independently timed reads can split a transaction.
+A replica whose **closed timestamp** reaches 11:59:57 has every change
+through that time. It can also include changes from 11:59:58. A
+different group may have applied a different set of later updates.
+A [fractured read](snapshot-history-checker.md) is possible even with
+a common cutoff.
 
-- **Clock skew.** The closure needs no clock assumption to be safe, but it
-  rides the commit clock, which absorbs leader stamps without a maximum-offset
-  refusal. A leader whose clock runs ahead raises the closure ahead of real
-  time, and replicas then admit cuts up to it; writes stamped by that leader
-  can sit above a cut minted before they were acknowledged. The freshness
-  bound therefore still assumes every clock stays within the maximum offset;
-  no replica refuses a closure for being ahead of its own clock.
+### How a group closes time
 
-A prepared transaction holds its participants' closure below its prepare
-timestamp until it applies or aborts; stale reads whose cut is past that hold
-take the fallback meanwhile.
+At each applied index every replica computes the same value.
 
-`TestClosedTimestampIsHeldBelowEveryPreparedTarget` (`internal/replicatedstate`)
-holds the closure below two prepared targets across a tick, a decision and a
-reopen, and lifts it on apply-release and abort-release.
-`TestClosedTimestampReadsPassTheHistoryChecker` records reads of a
-participant's applied state at its closure, across a transaction committed at
-another participant's later prepare timestamp, and `internal/histcheck` finds
-them consistent; the same reads at the commit clock, which ignores the
-prepared hold, are reported `snapshot-inconsistent`. That schedule publishes
-nothing above a held closure; a replica that applied a later transaction while
-an earlier one stayed prepared serves rows above its closure, and those reads
-are not snapshots at it.
-`TestRF3ReplicatedClosedTimestampAcrossTickAndLeaderChange`
-(`internal/raftservice`) checks over real RF3 transport that replicas close
-identically at one index, an idle group closes a demanded cut after one tick,
-and a partitioned old leader closes nothing newer than its applied state.
+```text
+no prepared targets     closed = CommitClock
+otherwise               closed = min(CommitClock, MinPrepareTS.Prev())
+```
 
-Each frontend counts how its `stale` and `follower` reads were served
-([replica-read counters](../operations/observability.md#replica-read-serving)).
+A successful prepare records the commit clock after its entry. Its
+transaction could still publish at that timestamp. Keeping closure
+below the earliest pending prepare prevents a premature answer.
+A release or abort removes that hold. The group rebuilds its sorted
+list of prepared times from transaction controls on reopen. It needs
+no separate per-row metadata or clock messages for this calculation.
+
+### If the group is quiet or behind
+
+An idle group has no entries to advance its clock. A missed cutoff
+sends the query through the leader barrier path. The barrier carries a
+request for a clock tick. The leader can append one stamp without a
+command and keeps at most one such tick in flight per term. Each
+replica advances when it applies the tick, subject to prepared holds.
+An idle group without stale-read demand sends no periodic ticks.
+
+### How clock error affects freshness
+
+The minimum accepted bound is 700 ms. It allows 200 ms for replication
+and apply plus the 500 ms maximum clock offset. Freshness depends on
+clocks staying within that offset. A leader running far ahead can
+advance the commit clock beyond physical time. Replicas accept that
+clock and may already consider a requested cutoff closed. A write
+acknowledged earlier in real time can then carry a timestamp above
+the cutoff. Closure remains correct in timestamp order.
+
+See the [read counters](../operations/observability.md#replica-read-serving).
+`TestClosedTimestampIsHeldBelowEveryPreparedTarget` checks two
+overlapping prepares and a reopen. `TestClosedTimestampReadsPassTheHistoryChecker`
+shows why ignoring a prepare fails. `TestRF3ReplicatedClosedTimestampAcrossTickAndLeaderChange`
+compares replicas at one index across a partition.
 
 ## Replica selection
 
-A `stale` read and the follower leg of a `follower` read (or of a stale
-fallback) choose a replica by probing route members. The executor keeps, per
-(group, member), an EWMA of successful probe round trips and a count of
-consecutive probes that did not answer, in a fixed 4,096-slot lock-free table
-(a colliding member reads as cold).
+### Selecting a data replica
 
-- **Order.** Members with no outstanding miss first, by lowest EWMA (cold
-  counts as zero), then the hinted leader (a follower is preferred), then
-  members whose last probe did not answer.
-- **Hedge.** If a probe has not answered within 3 × its member's EWMA
-  (at least 5 ms), the next candidate is probed concurrently; the first answer
-  wins and the loser is cancelled. At most one extra probe is in flight per
-  step. Once the leader has answered, a remaining follower probed alone is
-  waited for at most one hedge delay of the slower of the two before the
-  leader's answer is used. The attempt timeout only bounds failure.
-- **Recovery.** A member that did not answer stays last until it answers a
-  probe, which clears its miss count; no timer restores it. It is still
-  probed when it is the last candidate left.
-- **Admission is unchanged.** The selected replica still admits the read only
-  at a closed timestamp at or past the cut, or at the barrier's applied floor;
-  a hedge never relaxes either.
+The gateway tracks recent round-trip times with an exponentially
+weighted moving average (EWMA) and counts consecutive missed probes.
+The lock-free table has 4,096 slots keyed by group and member.
+A collision looks like an unmeasured member.
 
-Leader requests go to the leader named by the cached hint and are watched in
-three classes: read barriers, leader reads (SQL, scans, ledger and
-transaction-record reads), and proposals.
+1. Probe healthy followers in increasing EWMA order. Unmeasured
+   followers start at zero. Try the hinted leader next, then members
+   with missed probes. A successful response clears the miss count.
+2. After `max(5 ms, 3 × EWMA)`, probe one more candidate concurrently.
+   Keep the first answer and cancel the other. If only a follower
+   remains after the leader answers, wait at most one delay calculated
+   for the slower member.
+3. Check closure or the applied floor on the selected replica. A fast
+   response cannot bypass admission.
 
-- **Hedge.** The executor keeps an EWMA of each member's round trips per
-  class, so a barrier's delay never comes from proposals (which include an
-  fsync) or from probes. A request that has not answered within 4 × its
-  class's EWMA for that member (at least 50 ms; 250 ms before the member has
-  answered any request of the class) probes the route's other members, and
-  probes again, backing off to 16 hedge delays, while it keeps waiting.
-- **New leader only.** A probe counts only when a member claims leadership
-  itself in a term above the hinted leader's. That member replaces the hint
-  (the hint never moves to a lower term) and the hinted member is not
-  started from again until it answers as leader, so the next request goes to
-  the new leader or to fresh discovery. A higher term without a leader, or a
-  member naming some other leader, changes nothing.
-- **Reads move; proposals finish.** A barrier or leader read whose hinted
-  leader was replaced is aborted and retried through its ordinary failure
-  path; it is idempotent. A proposal is never aborted by the watch: a planned
-  leadership transfer completes while the old leader's proposal may still
-  commit, and aborting it would turn the write into an unknown outcome. It
-  ends as it would without the watch: answered, refused as not leader by the
-  hinted member, a transport failure, or the attempt timeout.
-  `vibedb_gateway_leader_request_aborts_total{class="proposal"}` therefore
-  stays zero, and the hot-shard, scale and stale-read process gates assert it.
-- **Discovery.** A fresh discovery sweep does not wait out the attempt
-  timeout of a member that already missed only when every member was probed,
-  a majority answered that it follows no leader, and no answer named one; it
-  then reports the retryable no-leader result and sweeps again. A member
-  never seen to miss, or one a follower names as leader, is still waited for.
-- **Elections are unchanged.** While no leader exists a request waits for
-  the election or fails with `ErrReplicatedLeader` as before; once a leader
-  is elected, a request still waiting on the old hint moves to it within one
-  sweep interval instead of at the attempt timeout.
+### When the cached leader stalls
+
+Barriers, leader reads and proposals have separate latency histories.
+A slow proposal that includes a disk sync therefore has no effect on
+the barrier threshold. Discovery starts after 250 ms without history,
+otherwise after `max(50 ms, 4 × EWMA)`. Repeated sweeps back off to
+16 times that delay.
+
+Only a member claiming leadership itself in a higher term can replace
+the hint. A report about another leader or a higher term without a
+leader is insufficient. The old hint stays out of use until that member
+answers as leader again.
+
+The gateway retries an interrupted barrier or read. It lets an
+outstanding proposal finish because the old leader could still commit
+it. Watch `vibedb_gateway_leader_request_aborts_total{class="proposal"}`.
+It should remain zero.
+
+A discovery sweep can skip waiting for a previous nonresponder if it
+probed every member, a majority reported no leader and nobody named
+one. It still waits for a member with no known miss or one named as
+leader. During an election a request may wait or return
+`ErrReplicatedLeader`. After election a new leader can be found on
+the next sweep.
 
 ## Read authority
 
-Replaces per-read `ReadIndex` round trips with a quorum-granted lease bound to
-a monotonic elapsed clock (`CLOCK_BOOTTIME` on Linux, which counts suspend
-time):
+On Linux a quorum can give a leader a short interval for local reads.
+Voters promise to withhold election support for `D` on their own
+elapsed clocks. The leader computes a shorter interval that allows for
+clock-rate drift `ρ` and a safety margin. Linux `CLOCK_BOOTTIME`
+includes time spent suspended.
 
 ```mermaid
 sequenceDiagram
@@ -221,143 +189,90 @@ sequenceDiagram
     H->>H: serve locally until StartAt + D·(1-ρ)/(1+ρ) - margin
 ```
 
-- **Default policy (Linux fresh RF3 clusters):** `D = 5 s`, drift bound
-  `ρ = 10%`, margin `1 ms` → ~4.09 s usable window and ~6.11 s restart
-  quarantine (preventing pre-crash promises from overlapping a new leader).
-- **Fail-closed:** Clock rollback permanently disables authority for that owner;
-  macOS/non-Linux platforms stay on `ReadIndex`.
-- **Tradeoff:** Leader crash failover waits up to `D` for voter promises to
-  expire before electing a replacement.
-- **Planned leadership transfer:** preparing a transfer stops new rounds, and
-  the leader admits it only once its own promises have lapsed and it can
-  prove, on its own clock, that the target and enough voters to elect it hold
-  none either. A voter's promise to an earlier leader predates the first
-  message the leader heard from it in this term, pre-vote traffic aside,
-  since a pre-vote carries a term its sender has not entered; a promise to
-  this leader predates the grant's arrival, or, for a request whose grant
-  never arrived, one quarantine after the request left. Each bound is
-  extended by one quarantine. A voter that still held a promise would drop the target's
-  `MsgTimeoutNow` or its vote request, and the transfer would hold the
-  group's proposals without moving leadership. The bound for an unanswered
-  request assumes it was delivered within one quarantine; past that, the
-  transfer's tick bound ([topology changes](topology-changes.md#leader-transfer))
-  ends it. The proof also applies after a roster change has disabled the
-  authority: no new promise is granted, but those granted under the old
-  roster still refuse election traffic until they lapse.
-- **After a transfer that did not happen:** when a prepared transfer is
-  canceled before admission while a promise or the proof was holding it back,
-  typically because its caller's deadline passed first, the leader starts no
-  round until one quarantine after every voter is proven, and at most two
-  quarantines after the cancel. Otherwise fresh grants would restart the wait
-  for the caller's retry. After an admitted transfer was aborted, the
-  leader starts no round for one election timeout: a `MsgTimeoutNow` still
-  in flight would start an election that newly granted promises would
-  refuse. Reads use `ReadIndex` meanwhile.
-- **Idle quiescence:** a leader never extends its lease while
-  [quiesced](replication.md#idle-quiescence). Quiescing leaves the current
-  round alone, so lease reads are served from it with the group still asleep
-  and no message sent. Renewal is driven by reads, and its request wakes the
-  group. After the round expires, the next read takes `ReadIndex`, which also
-  wakes the group, and starts a fresh round at once; lease reads resume when
-  that round reaches quorum. Voter promises are unchanged.
+Fresh Linux RF3 clusters use a five-second promise, 10% drift bound
+and one-millisecond margin. That leaves about 4.09 seconds of usable
+authority and a restart quarantine of about 6.11 seconds. A crash can
+delay election by the remaining promise, up to five seconds. An
+elapsed-clock rollback disables authority for that owner. Other
+platforms use `ReadIndex`.
+
+### Leadership transfer
+
+Preparing a transfer stops new rounds. The leader waits for its own
+promises to expire and proves that the target and an election quorum
+are also clear. Otherwise a voter could discard `MsgTimeoutNow` or
+the resulting vote request while proposals wait.
+
+The leader bounds older promises by the first real term message it
+received from each voter. Pre-votes do not establish this bound. For
+its own requests it uses grant arrival or, for a missing reply, one
+quarantine after sending. It extends each bound by a quarantine.
+A delayed request outside that delivery assumption falls under the
+[transfer tick limit](topology-changes.md#leader-transfer). Promises
+under an old roster still apply until expiry.
+
+If preparation is cancelled while waiting, new rounds pause until one
+quarantine after every voter clears, capped at two quarantines after
+cancellation. An aborted transfer that already began delays renewal
+by one election timeout to accommodate a late `MsgTimeoutNow`.
+Reads use `ReadIndex` in the meantime.
+
+A [quiesced group](replication.md#idle-quiescence) can serve reads
+under the existing grant. Renewal wakes it. The first read after
+expiry wakes it with `ReadIndex` and starts another authority round.
 
 ## Entry timestamps and the commit clock
 
-Every Raft entry a leader appends with a command carries that leader's HLC
-stamp, every group keeps a replicated commit clock, and a multi-group
-transaction run by the request ledger commits at one timestamp on every
-participant. Execution-pin leases expire on it
-([execution pins](exactly-once-writes.md)): a pin read returns the commit
-clock at its cut, and pin apply admits a takeover only once the applying
-entry's clock reaches the expiry. Each group closes timestamps from its commit
-clock (see
-[bounded-staleness follower reads](#bounded-staleness-follower-reads)). The default multi-group read takes independent cuts. An explicit
-as-of query pins one timestamp across groups.
+**Proposal.** A dedicated entry HLC absorbs the group's replicated
+commit clock before stamping commands. This works even when a new
+leader's physical clock lags behind. The entry clock accepts arbitrarily
+large offsets. Keeping it separate prevents a fast leader from moving
+the process clock used to issue read cutoffs.
 
-- **Stamp:** before each append the leader's HLC absorbs the group's commit
-  clock without any maximum-offset refusal, so a stamp exceeds the commit clock
-  and every earlier stamp from that clock, even when the leader's wall clock is
-  behind. Entries are stamped from a dedicated entry clock, not the process
-  HLC that admits read cuts and mints `ReadStale` cuts: absorbing a commit
-  clock that a skewed leader pushed an hour ahead would otherwise mint cuts
-  an hour past physical time. The two time bases stay separate until a
-  clock-offset guard refuses such commit clocks.
-- **Carrier:** the stamp is a canonical varint prefix ahead of the sealed
-  command bytes; command digests and identities are computed on the command
-  alone. Raft's empty leader entries and configuration entries carry no stamp;
-  a clock tick is a stamp with no command.
-  The stamp is a delta against the commit clock the entry applies on top of
-  while the leader can prove that value (every entry of its term applied, every
-  later append its own); otherwise it is absolute. A delta is 1 byte for the
-  next logical tick and 2 to 5 bytes for wall gaps from 4 µs to 1 s; an
-  absolute stamp is 10 bytes, at most 16.
-- **Commit clock:** `State.CommitClock` is part of the sealed state envelope
-  and of every snapshot base. Each applied entry sets it to
-  `max(stamp, clock.Next())`; an unstamped entry takes `clock.Next()`. Apply
-  refuses a transition that would not advance it, so it strictly increases per
-  entry across leader changes, snapshot install, and reopen, and is identical
-  on every replica at an index. A restore seeds the restored group's clock
-  from the source artifact's state. A split child starts from the parent's
-  commit clock after the cut entry: the source capture record of each entry
-  carries the clock after it, the cutover certificate carries the one at the
-  cut, and child activation anchors the child's base there, so a key's
-  timestamps keep increasing across a split.
-  `RuntimeStatus.CommitClock` exposes it, and `RuntimeStatus.ClosedTimestamp`
-  the closure published with it.
+**Encoding.** A canonical varint prefix precedes the sealed command.
+Identity and digest cover the command alone. Empty leader entries and
+configuration entries have no stamp. A tick has only a stamp.
+
+| Encoding | When the leader uses it | Space |
+| --- | --- | --- |
+| Delta | The preceding commit clock is known from applied state and the leader's own subsequent appends. | One byte for a logical tick, two to five for gaps of 4 µs to 1 s. |
+| Absolute | The preceding clock cannot be proven. | Typically ten bytes, at most 16. |
+
+**Apply.** Each entry advances `State.CommitClock` to the greater of
+the stamp and `clock.Next()`. Unstamped entries simply take the next
+tick. Apply rejects any failure to advance. A transaction release adds
+a further lower bound described below. An execution pin can change
+hands only once the applying clock reaches expiry.
+
+**Continuity.** The state envelope and snapshot base persist this
+clock. Restore seeds it from the artifact. Split capture records carry
+the post-entry clock. The cutover certificate passes the cut's clock
+to the child base, preserving increasing timestamps for moved keys.
+Compare `RuntimeStatus.CommitClock` and `RuntimeStatus.ClosedTimestamp`
+at the same applied index when checking replicas.
 
 `TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart`
-(`internal/multiraft`) drives replicated old-term proposals that commit in a
-new leader's term, a truncated tail, replacement leaders an hour behind, a
-restarted replica, and a final clock tick; at every step each replica's
-closed timestamp never regresses and every replica publishes the same commit
-clock and closure at the same index. `TestLeaderStampsDecodeExactlyToAssignedStamps` and
-`TestEntryStampRoundTripAndSize` (`internal/raftmodel`) prove exact decoding
-and the sizes above; `TestMachineCommitClockRuleForEveryEntryKind` and
-`TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries`
-(`internal/replicatedstate`) cover each entry kind, reopen, and snapshot
-install; `TestStagedSnapshotStartsFreshDirectMutationHistory` covers a seeded
-anchor clock. `TestInitializeReplicatedChildBuildsNoCopyRaftBase`
-(`internal/rangesplit`) splits a parent whose leader stamped a key far ahead,
-checks the certificate, the child base, the installed child, and a reopened
-child all hold the parent's clock at the cut, then writes the key in the child
-under a stamp far behind and checks the write's clock exceeds the pre-split
-write's and survives another reopen. `TestControllerRepeatedDescendantSplitsEndToEnd`
-and `TestControllerGlobalIndexSplitEndToEnd` (`internal/splitcontroller`) check
-that every controller-driven split, including descendant splits and bundle
-children with a global index, activates the child at the certificate's clock
-and that the child's clock survives a crash and reopen.
+checks equality across leaders, truncation and restart. Split coverage
+includes `TestInitializeReplicatedChildBuildsNoCopyRaftBase` and
+`TestControllerRepeatedDescendantSplitsEndToEnd`.
 
 ### Transaction commit timestamp
 
-A multi-group transaction that the request-ledger runner drives commits at one
-timestamp `ts_c` on every participant. No extra message or log entry carries
-it.
+Suppose the coordinator prepares at 10 and the other groups at 14 and
+12. The ledger runner sends 14, the largest remote vote. The coordinator
+takes the maximum with its own 10 and persists **14**. If the coordinator
+had prepared at 17, the decision would instead say 17.
 
-- **Prepare:** a participant's yes vote records its prepare timestamp, the
-  group's commit clock after the prepare entry, in its transaction control.
-  The vote's completion reports it.
-- **Decision:** the commit decision carries the largest prepare timestamp of
-  the participants outside the coordinator group. The coordinator group raises
-  it to its own participant's prepare timestamp and records the result with
-  the decision, so `ts_c` is the maximum of every prepare timestamp. The
-  runner gathers its input only from replicated prepare timestamps, on the
-  first attempt and on recovery alike, so a rebuilt decision has the same
-  bytes as a staged one. No caller-side causal floor enters `ts_c`.
-- **Commit:** every apply-release carries the recorded `ts_c`, never a
-  recomputed one; after a crash the runner reads it back from the coordinator
-  record. A participant refuses a `ts_c` below its prepare timestamp
-  (admission rejects it, and a copy that reaches the log leaves the participant
-unchanged). On
-  apply it records `ts_c` in its control as the timestamp its rows became
-  visible at, and its commit clock becomes `max(stamp, clock.Next(), ts_c)`.
-  Before stamping the apply-release, the participant's leader absorbs `ts_c`
-  into its entry clock, so the stamp already exceeds `ts_c` and the delta
-  projection stays exact; the apply-side maximum is the deterministic guard.
-- **Acknowledgement:** the client is answered only after the decision and
-  every participant's apply-release have committed and the coordinator retired.
-  The terminal result reports `ts_c`, and
-  `ReplicatedTransactionResult.CommitTimestamp` exposes it; nothing consumes it
-  yet.
+The runner uses only replicated votes, so a replay reconstructs the
+same decision bytes. Every release carries the stored time `ts_c`.
+A participant refuses any time below its own prepare. Its leader
+absorbs `ts_c` before stamping the release. Apply records the version
+at `ts_c` and advances the clock to
+`max(stamp, clock.Next(), ts_c)`.
+
+The client receives the terminal result only after every release
+commits and the coordinator retires. The chosen timestamp is available
+as `ReplicatedTransactionResult.CommitTimestamp`.
 
 Interactive RF3 transactions also commit at one timestamp. The gateway
 collects the clocks returned by successful prepare votes. If the largest
@@ -377,31 +292,21 @@ decisions. Use an upgraded gateway when reopening the journal.
 `TestLiveRF3PGWireMultiShardAtomicCommitAndReopenDurability` checks the
 timestamps in both release commands and the rows after reopening the groups.
 
-Each transaction adds 12 bytes to every participant's control and to the
-coordinator's. They live as long as the control, and controls are not
-reclaimed today: a group retains at most `MaxRetainedTransactions` (2^20) of
-them before admission refuses new transactions. Commands do not grow
-(the timestamp rides header bytes the decision and apply-release leave zero),
-stored rows do not grow, a completion result grows from 24 to 36 bytes, a
-recovery summary from 122 to 146, and the terminal result from 160 to 172.
+The shared timestamp costs 12 bytes in each participant and coordinator
+control. Commands use existing header space and stored rows keep their
+size. Completion results occupy 36 bytes, recovery summaries 146 and
+terminal results 172.
 
-`TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` (`internal/raftservice`)
-commits SQL writes over two real RF3 groups, one stamping an hour behind:
-both participants and the decision hold one `ts_c` equal to the largest
-prepare timestamp, every replica's clock reaches it, the lagging group's
-included, and a new leader of the lagging group serves the same record. A
-gateway lost after its decision committed, and one lost with its decision
-staged but unsent, are both finished by another gateway at the decided
-timestamp; the history of the three writes passes `internal/histcheck`.
-`TestTransactionCommitsAtOneTimestampAboveEveryPrepare`
-(`internal/replicatedstate`) covers the prepare record, the decision's
-raise, a refused commit below the prepare, an apply-release stamped an hour
-behind, and reopen. `TestDurableRequestDistributedRunnerCommitsAtOneRecordedTimestamp`
-(`gateway`) holds one participant's apply-release back and checks the client
-is not answered until it applies, and that every apply-release carries the
-recorded, non-empty `ts_c`. `TestAbsorbedCommitFloorKeepsLaterStampsExact`
-(`internal/raftmodel`) checks a write appended behind an unapplied commit an
-hour ahead still decodes to its assigned stamp.
+The default group ceiling is 1,048,576 retained controls. The
+[reclaimer](../../internal/replicatedstate/transaction_reclaim.go)
+normally keeps retired controls for 65,536 applied entries. Under
+capacity pressure it can select older retired controls sooner. Each
+apply can remove at most eight, subject to transaction space. Active
+controls remain protected.
+
+`TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` exercises leader
+skew and lost gateways. `TestDurableRequestDistributedRunnerCommitsAtOneRecordedTimestamp`
+holds a release back to verify acknowledgment timing.
 
 ## Time domains
 

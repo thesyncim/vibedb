@@ -1,42 +1,56 @@
 # Security policy
 
-Keep evaluation deployments isolated and retain an independent copy of
-your data. VibeDB has no release support window. Fixes land on `main`.
-Check [compatibility](docs/status.md) before changing builds.
-
 ## Supported versions and reporting
 
-1. Request a private reporting channel in a public issue. Omit the
-   vulnerability details, credentials and reproducer.
-2. Wait for a private channel. Include the commit, Go version, operating
-   system, filesystem, impact and a minimal example there.
-3. Remove credentials, customer records and private keys from attachments.
-   A development cluster directory contains secrets.
+VibeDB is in development. Fixes land on `main` and there is no release
+support window. Isolate evaluation deployments, keep an independent copy
+of your data and check [compatibility](docs/status.md) before upgrading.
+
+**Keep vulnerability details private.** Open a public issue asking for
+a private reporting channel. A message such as “I’d like to report a
+security issue privately. How can I reach the maintainers?” is enough.
+
+After the maintainers provide a private channel, send the affected commit,
+Go version, operating system, filesystem, impact and smallest reproducer.
+Remove credentials, private keys and customer data from every attachment.
+Even a newly created development cluster directory contains secrets.
 
 ## Trust boundaries
 
-- **Embedded (`vibedb`, `query`, `sql/driver`):** Opens no sockets. The host
-  application owns network exposure, auth, permissions, and backups. Writer
-  locks coordinate cooperating VibeDB processes only—keep files, journals,
-  `txn.vtm`, and directories in one trusted boundary.
-- **Distributed services:** Require mTLS 1.3 with binary NodeIDs in a critical
-  X.509 extension (DNS/CN ignored), per-class ALPN separation, and explicit
-  capability policies ([security model](docs/design/security.md)).
-- **Development plaintext & `pgwire`:** `-dev-plaintext-loopback`,
-  `-pg-dev-listen`, and `pgwire.Trust()` are unauthenticated loopback
-  conveniences—never expose them via proxies or port forwards. The gateway
-  refuses a non-loopback PostgreSQL listener without `PGTLSConfig` + `PGUsers`
-  (SCRAM-SHA-256). An embedded `pgwire.Server` does not check its listen
-  address: pair `RequireTLS: true` with `pgwire.SCRAM(...)` on any
-  non-loopback listener.
-- **TLS rotation:** Rotating credentials revokes old-generation streams, which
-  can leave an in-flight write outcome unknown—always retry with the exact
-  retained request identity and bytes.
-- **Secrets to protect:** TLS private keys/roots, `authorization-policy.vibejson`,
-  `wal-key-source`, `durable-ack-key`, route seeds, session journals, backup
-  repositories, and temporary Kind bootstrap directories.
+### Local files and embedded sessions
+
+Opening an embedded database with `vibedb`, `query` or `sql/driver` starts
+no network listener. The host application controls access, authentication,
+file permissions and backups. Writer locks coordinate cooperating VibeDB
+processes. Protect the entire directory, including journals and `txn.vtm`,
+from untrusted writers.
+
+### Network listeners
+
+| Surface | What to configure |
+| --- | --- |
+| Service connections | Require mutual TLS 1.3, the binary NodeID in a critical X.509 extension, separate ALPN values by service class and explicit capability policies. DNS and common names do not identify a node. |
+| Gateway PostgreSQL listener | Outside loopback the gateway requires both `PGTLSConfig` and `PGUsers` with SCRAM-SHA-256. |
+| Embedded `pgwire.Server` | Check the bind address yourself. For any non-loopback listener, set `RequireTLS: true` and use `pgwire.SCRAM(...)`. |
+| Native Go sessions | Authenticate and protect the connection before handing it to the [native session API](docs/api/sql.md#native-remote-sessions). |
+
+Keep `-dev-plaintext-loopback`, `-pg-dev-listen` and `pgwire.Trust()` on
+isolated loopback interfaces. They allow unauthenticated access. A proxy
+or port forward can expose that access to other machines.
+
+### Credentials and rotation
+
+Restrict access to TLS private keys and roots, `authorization-policy.vibejson`,
+`wal-key-source`, `durable-ack-key`, route seeds, session journals, backup
+repositories and temporary Kind bootstrap directories.
+
+Rotation revokes streams from the previous credential generation. A write
+may have committed before the stream closed. For an
+[exactly-once retry](docs/design/exactly-once-writes.md#retry-contract),
+reuse the original request identity and bytes.
 
 ## Source map
 
-- [internal/servicetls/](internal/servicetls/) · [internal/serviceauthz/](internal/serviceauthz/) · [internal/rafttransport/identity.go](internal/rafttransport/identity.go)
-- [pgwire/server.go](pgwire/server.go) · [pgwire/scram.go](pgwire/scram.go)
+- [Service TLS](internal/servicetls/), [authorization](internal/serviceauthz/) and [Raft identity](internal/rafttransport/identity.go)
+- [PostgreSQL server](pgwire/server.go) and [SCRAM](pgwire/scram.go)
+- [Cluster security model](docs/design/security.md)

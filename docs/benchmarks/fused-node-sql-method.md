@@ -1,10 +1,10 @@
-# Fused-node SQL comparison method
+# Compare two builds on physical nodes
 
-[Benchmark methods](README.md)
+[Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-fused-node-comparison.py)
 
-Compare `--parent-ref` and `--candidate-ref` with the same workload.
-The script also runs a pinned CockroachDB image. Inspect `server_argv`
-in each report before attributing a difference to the code change.
+Use this test when a change affects how a node hosts several replica
+groups. Run the same workload with each revision first in turn. The
+runner also includes a pinned CockroachDB image by default.
 
 | Setting | Configuration |
 | --- | --- |
@@ -18,31 +18,56 @@ and sync settings at their defaults.
 
 ## Run
 
+Set `parent` and `candidate` to the two commits you want to compare.
+These examples use the previous commit and the current checkout's
+commit. Keep the two evidence directories separate.
+
 ```sh
-# Base 5-workload C1/C8 matrix (both orderings):
-python3 scripts/bench/run-fused-node-comparison.py /abs/new/evidence \
-  --candidate-ref <commit> --matrix base --vibedb-sql-ports 5432 --order both
+parent=$(git rev-parse HEAD^)
+candidate=$(git rev-parse HEAD)
+out=$(mktemp -d)
 
-# Full 3/6-node, 4-table, uniform/skewed, single/per-node endpoint matrix:
-python3 scripts/bench/run-fused-node-comparison.py /abs/new/evidence \
-  --candidate-ref <commit> --matrix all --physical-nodes 3,6 \
-  --groups 4 --distributions uniform,skewed --endpoint-modes single,per-node \
-  --multigroup-workloads mixed_read_update --multigroup-clients 8 \
-  --vibedb-sql-ports 5432,5433,5434,5435,5436,5437 --order both
+python3 scripts/bench/run-fused-node-comparison.py "$out/base" \
+  --parent-ref "$parent" --candidate-ref "$candidate" --matrix base \
+  --vibedb-sql-ports 5432 --order both
+```
 
-# Summarize a VibeDB report against a CockroachDB report:
-python3 scripts/bench/summarize-crdb-sql.py <vibedb.json> <cockroachdb.json>
+Expand to three and six physical nodes with four tables. Compare uniform
+and skewed traffic through a single endpoint and through one endpoint
+per node.
+
+```sh
+python3 scripts/bench/run-fused-node-comparison.py "$out/full" \
+  --parent-ref "$parent" --candidate-ref "$candidate" --matrix all \
+  --physical-nodes 3,6 --groups 4 --distributions uniform,skewed \
+  --endpoint-modes single,per-node --multigroup-workloads mixed_read_update \
+  --multigroup-clients 8 --vibedb-sql-ports 5432,5433,5434,5435,5436,5437 \
+  --order both
 ```
 
 ## Protocol and gate
 
-- **Workloads:** PK hit, PK miss, ordered 64-row range, 16-group aggregate,
-  existing-row update, and `mixed_read_update` (defaults: 8,192 rows, 20k
-  point/update ops, 2k range/group ops, 1k warmup, 3 reps, C1/C8).
-- **Verification:** Shared `rf3-sqlbench` binary (`integration/pgclient`)
-  checks every returned field and full table contents after each trial;
-  candidates capture `SIGUSR1` `rf3-diagnostics.json` deltas around each trial.
-- **Promotion gate:** `manifest.json` records the thresholds (≥1.25× parent
-  geomean throughput, ≤5% per-cell throughput regression, ≤10% per-cell p99
-  regression, both orderings required) with status `not_evaluated`; the runner
-  does not apply them. It exits non-zero when any run fails or is incomplete.
+The [base workloads](crdb-sql-method.md#workloads-and-verification)
+measure hits, misses, ordered ranges, aggregates and updates with one
+and eight clients. The expanded run adds `mixed_read_update`.
+The shared `rf3-sqlbench` client in `integration/pgclient` checks every
+returned field and verifies the table after each trial.
+
+Inspect `server_argv` in both reports and the candidate's `SIGUSR1`
+diagnostics in `rf3-diagnostics.json` before attributing changes to
+the new build. To compare a pair of reports, pass the VibeDB file first.
+
+```sh
+python3 scripts/bench/summarize-crdb-sql.py vibedb.json cockroachdb.json
+```
+
+**A successful exit means the matrix completed.** The runner exits
+nonzero on failure or incomplete runs. It records `not_evaluated` in
+`manifest.json` for the performance criteria. Evaluate them separately
+using both orders.
+
+| Criterion | Required result |
+| --- | --- |
+| Geometric mean throughput | At least 1.25 times the parent |
+| Throughput per case | No more than 5% lower |
+| p99 latency per case | No more than 10% higher |

@@ -1,40 +1,49 @@
-# Unsafe-code boundary
+# Reviewing unsafe Go code
 
 [Contributor guide](CONTRIBUTING.md) · [Storage ownership](store/durable/OWNERSHIP.md)
 
-Before adding a typed view over mapped bytes, identify the backing owner,
-which checks establish the valid byte range and what invalidates the view.
-A reference to a slice cannot keep a mapping open.
+Start with the lifetime of the bytes. A slice into a mapped file can
+still exist after the file is unmapped. Keeping that slice reachable
+will not keep the mapping open. If a caller needs the bytes after the
+owner releases them, copy them while the owner is still live.
 
 ## Review contract
 
-1. Keep Go pointers out of pointer-free external storage.
-2. Never retain a Go pointer as `uintptr` across a safe point.
-3. Validate length, offset, alignment, and capacity before a typed view/load.
-4. Keep the backing owner alive for the complete borrow.
-5. Invalidate borrowed views before releasing the backing storage.
-6. Provide a portable differential oracle for optimized code.
-7. Run the matching race, checkptr, corruption, and lifecycle tests.
+Trace a single value from acquisition to release. Check the error paths
+as well as the successful return.
 
-External or mapped memory can make RSS materially larger than Go `HeapAlloc`.
-Borrowed bytes expire at the callback, snapshot, session, table, mapping,
-or I/O lifetime documented by the owning API.
+| At this point | What to verify |
+| --- | --- |
+| Before a typed load | Validate offset, length, alignment and capacity. Check the entire range before constructing the view. |
+| While borrowing memory | Identify the owner that keeps the backing storage alive. Keep Go pointers out of pointer-free external storage. Never carry a Go pointer as a `uintptr` across a safe point. |
+| On return or cleanup | Invalidate every borrowed view before releasing its backing storage. The owning API sets the boundary, which may be a callback, snapshot, session, table, mapping or I/O operation. |
+| During testing | Compare optimized code with a portable implementation on the same inputs. Run the relevant race, checkptr, corruption and lifetime tests. |
 
-Regenerate the inventory after a production `unsafe` import changes:
-
-```sh
-go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update
-```
+When investigating memory growth, compare resident memory with Go's
+`HeapAlloc`. Mapped pages and external allocations can increase RSS even
+when the Go heap stays flat.
 
 ## Generated root-module inventory
 
-This inventory includes direct `unsafe` imports in non-test Go files in the
-root module across build tags. It excludes tests, `testdata`, vendor, nested Go
-modules, dependencies, Cgo, and the Git directory. It is an import inventory,
-not a proof that all transitive code is memory-safe.
+The [audit](internal/unsafeaudit/audit.go) parses imports across all build
+tags. It lists production Go files in the root module that import `unsafe`
+directly. It skips tests, `testdata`, vendor, nested modules and Git
+metadata. It does not evaluate dependencies, C code reached through cgo
+or the safety of any listed operation.
+
+After adding or removing a production `unsafe` import, regenerate the list.
+Review the diff, then run the audit again without the update flag.
+
+```sh
+go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update
+go test ./internal/unsafeaudit
+```
+
+<details>
+<summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 105 non-test Go files that import `unsafe`:
+The root module contains 109 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -93,6 +102,8 @@ planner/memo.go
 planner/optimizer.go
 planner/statistics.go
 planner/statistics_groups.go
+query/aggregate_pages.go
+query/aggregate_runs.go
 query/apply_cache.go
 query/apply_kernel.go
 query/compiler.go
@@ -103,10 +114,12 @@ query/exec_read_reuse.go
 query/file_candidates.go
 query/file_execute_groups.go
 query/file_projection.go
+query/group_scratch.go
 query/heap_work_budget.go
 query/join_file.go
 query/join_pair_budget.go
 query/lateral_statement.go
+query/portal_disk_unix.go
 query/recursive_fixpoint_storage.go
 query/relation_join.go
 query/relation_runtime.go
@@ -145,9 +158,11 @@ store/store_owned_documents.go
 ```
 <!-- unsafe-file-list:end -->
 
+</details>
+
 ## Source map
 
-- `internal/unsafeaudit`
-- `internal/storemem`
-- `internal/storeio`
-- `store/store_mapped_*` and `store/store_owned_documents.go`
+- [Inventory checks](internal/unsafeaudit/) compare the list with parsed imports.
+- [Storage memory](internal/storemem/) and [storage I/O](internal/storeio/) manage backing storage.
+- [Mapped keys](store/store_mapped_keys.go), [mapped documents](store/store_mapped_docs.go)
+  and [owned documents](store/store_owned_documents.go) show how the store handles different lifetimes.

@@ -1,17 +1,17 @@
-# RF3 SQL comparison method
+# Compare replicated SQL on one host
 
-[Benchmark methods](README.md)
+[Benchmark recipes](README.md) · [Runner](../../scripts/bench/run-crdb-sql-comparison.py)
 
-Run the same SQL workload against VibeDB RF3 and CockroachDB on a shared
-native volume. The script pins the CockroachDB image by digest. Both runs
-use loopback SQL and inter-node TLS inside a Linux container with 12 CPUs
-and 24 GiB of memory.
-
-Inspect the launch arguments and sync settings before reporting a durability
-comparison. The manifest records the intended settings without verifying
-the effective configuration.
+This comparison measures a SQL client talking to two three-replica
+clusters in turn. Both use a shared native volume, loopback SQL and
+inter-node TLS in a Linux container with 12 CPUs and 24 GiB of RAM.
+It cannot predict performance across hosts.
 
 ## Run
+
+Choose a fresh absolute output directory for each run. Start with the
+small workload. The indexed example loads ten million rows and allows
+four hours.
 
 ```sh
 python3 scripts/bench/run-crdb-sql-comparison.py /abs/new/evidence-dir
@@ -23,49 +23,53 @@ Use `--order crdb-first` to reverse engine order.
 
 ## Engine configuration
 
-Both engines share the container's 12 CPUs and 24 GiB `--memory` limit and
-run one after the other.
+Check the effective sync settings and launch arguments before reporting
+a durability comparison. The manifest records what the runner requested.
+It leaves storage synchronization at the default for both engines.
 
-- **CockroachDB:** three `cockroach start` processes, each with
-  `--cache=512MiB --max-sql-memory=512MiB`. The script changes one cluster
-  setting (host-based authentication) and no storage or sync setting.
-- **VibeDB:** `vibedb cluster dev --root /data/vibe --replicas 3
-  --pg-listen 127.0.0.1:5432 --diagnostics-on-exit`, plus `--node-log` when
-  the runner is given `--node-log`. The script passes no cache, memory, or
-  sync flag and sets no `GOMEMLIMIT`, so every process runs with its default
-  memory admission and Go soft limit, which derive from the container's
-  cgroup limit ([limits](../reference/limits.md#process-memory-and-file-descriptors)),
-  and every durable store with its default resident page cache.
-- The script sets no flag or cluster setting that disables or relaxes sync
-  on either engine.
+| Engine | What the runner starts |
+| --- | --- |
+| CockroachDB | A digest-pinned image with three `cockroach start` processes. Each gets `--cache=512MiB --max-sql-memory=512MiB`. Only host-based authentication changes. |
+| VibeDB | `vibedb cluster dev --root /data/vibe --replicas 3 --pg-listen 127.0.0.1:5432 --diagnostics-on-exit`. Pass `--node-log` to enable a shared node log. |
+
+VibeDB uses the default resident page cache. Each process derives
+[memory admission and its Go soft limit](../reference/limits.md#process-memory-and-file-descriptors)
+from the container cgroup. The runner sets no `GOMEMLIMIT`.
 
 ## Workloads and verification
 
-- **Schema:** PK-only (`id`, `bucket`, `score`, 256-byte `payload`; default
-  8,192 rows, up to 10M) or `--indexes pack-leading|pack-nonleading` adding
-  `shared`/`a`/`b` and two compound indexes. CockroachDB runs `ANALYZE` and
-  verifies RF3 ranges before timing.
-- **Closed-loop workloads (C1 & C8, 3 reps):** PK hit, PK miss, 64-row range,
-  16-group count/sum aggregate, and `update_existing` (20k point/update ops,
-  2k range/group ops, 1k warmup) via unnamed PostgreSQL extended
-  Parse/Bind/Execute.
-- **`update_existing`:** each client increments `score` on its own row
-  (`id = client`) for every operation, so the rows are disjoint across
-  clients but each client updates a single row. At one client the workload
-  is single-key serialization: 21,000 increments of one row, each waiting for
-  the previous one's commit. At eight clients it is eight such chains on
-  eight rows. It measures commit latency on a hot row, not throughput across
-  the key space (`update_uniform` spreads keys).
-- **Verification:** Checks every returned row and verifies full table contents
-  after each trial (`--no-verify-every-trial` verifies once after all trials);
-  never discards failed trials or retries unknown writes. Each verification
-  opens its own connection, so no connection waits idle across a trial and a
-  server's idle-session limit cannot fail one.
-- **Host contention:** each measured trial records the container's cgroup v2
-  `cpu.stat` throttling (`nr_throttled`, `throttled_usec`) and the
-  `cpu.pressure` and `io.pressure` stall totals as `host_contention`. A trial
-  is contended when the container was CPU-throttled during it; the summary
-  marks such a rate with `*` and lists the trials, and the runner prints the
-  count per engine. A host without cgroup v2 (such as a macOS host running
-  the client outside Docker) is reported as not measured, never as quiet.
-  Single-host diagnostic baseline only (not multi-host or scale-out proof).
+The default table has 8,192 rows with `id`, `bucket`, `score` and a
+256-byte `payload`. Set `--rows` up to 10 million. The `pack-leading`
+and `pack-nonleading` index options add `shared`, `a`, `b` and two
+compound indexes. CockroachDB runs `ANALYZE` and verifies three replicas
+per range before timing.
+
+Each client waits for a response before issuing its next request through
+PostgreSQL's unnamed Parse/Bind/Execute protocol. Run three repetitions
+at one and eight clients, with 1,000 warmups.
+
+| Query | Measured operations |
+| --- | ---: |
+| Primary-key hit or miss | 20,000 each |
+| Range returning 64 rows | 2,000 |
+| Count and sum over 16 groups | 2,000 |
+| Increment one existing score | 20,000 |
+
+**Interpret updates by key distribution.** In `update_existing`, client
+`i` increments row `i`. One client serializes 21,000 increments including
+warmup. Eight clients repeat that pattern on eight disjoint rows.
+Choose `update_uniform` to spread writes across the key space.
+
+The client checks every returned row. A new connection verifies the
+entire table after each trial, avoiding idle-session expiry. With
+`--no-verify-every-trial` the full check runs once at the end. Keep
+failed trials and never retry writes with unknown outcomes.
+
+## Read the contention report
+
+A star beside a rate means cgroup v2 reported CPU throttling during
+a trial. Find the affected trials in the summary, then inspect
+`host_contention` for `cpu.stat` deltas (`nr_throttled` and
+`throttled_usec`) and stall totals from `cpu.pressure` and `io.pressure`.
+When cgroup v2 is unavailable the report says so. Treat contention as
+unknown in that case.

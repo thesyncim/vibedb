@@ -1,16 +1,20 @@
-# Qualification workflows
+# Check what CI verified
 
-[Documentation](../README.md) / Qualification
+[Documentation](../README.md) · [Reproduce a job](../development/build-and-test.md) · [Inspect artifacts](../development/debugging.md)
 
-A green package run can include skipped tests. To check a qualification,
-open its workflow, find the named test and verify the repeat count, absence
-of skips and measured bounds. Record the runner and profile with the result.
-A shared CI runner and a dedicated machine can have different thresholds.
+A green package can contain skipped tests. Before using a run to justify
+a rollout, find the exact commit and answer three questions.
 
-Use [build and test](../development/build-and-test.md) to reproduce a job
-and [debugging](../development/debugging.md) to inspect its artifacts.
+1. Did the named test run the requested number of times without a skip?
+2. Which hardware, profile and overrides set the pass criteria?
+3. Did the test exercise the failure or load you care about? For example,
+   adding a node during writes and splitting a shard during writes are
+   [different tests](#client-load-during-topology-gates).
 
 ## Standalone workflows
+
+Use the trigger column to decide whether you need a manual run. PR
+means pull request. Some workflows limit runs to specific paths.
 
 | Workflow | Checks | Trigger | Gate / profile |
 | --- | --- | --- | --- |
@@ -28,60 +32,51 @@ and [debugging](../development/debugging.md) to inspect its artifacts.
 | [`bench-gate.yml`](../../.github/workflows/bench-gate.yml) | Allocation gate (`allocs/op`, `B/op` vs base; time not gated) | PR | `go run ./bench/gate` |
 | [`packed-simd.yml`](../../.github/workflows/packed-simd.yml) | SIMD parity, `checkptr` race, scalar fallback, AMD64 AVX2 extrema check | PR (packed), manual | `VIBEDB_TEST_REQUIRE_AVX2=1` |
 | [`packed-read-throughput.yml`](../../.github/workflows/packed-read-throughput.yml) | Observation-only ABBA packed scan/point benchmarks (no threshold) | PR (packed) | none |
-| [`postgresql-compatibility.yml`](../../.github/workflows/postgresql-compatibility.yml) | Pinned PostgreSQL 18.6 regression corpus via `pgwire`. It records mismatches but gates no SQL result: `approved-tests.txt` lists 0 tests, so only timeouts and client failures fail it | Nightly, manual | `integration/pgcompat/run-postgres-regression.sh` |
+| [`postgresql-compatibility.yml`](../../.github/workflows/postgresql-compatibility.yml) | Compare PostgreSQL 18.6 regression output over `pgwire`. [Approved tests](../../integration/pgcompat/approved-tests.txt) including `delete` must match exactly. Inspect the remaining differences and the live `pgdiff` oracle separately. | Nightly, manual | `integration/pgcompat/run-postgres-regression.sh` |
 | [`p01-apply-10m.yml`](../../.github/workflows/p01-apply-10m.yml) | Point update on 10M rows within page-read/split/alloc/growth bounds | Manual, label | `VIBEDB_APPLY_10M=1` |
+| [`snapshot-promotion.yml`](../../.github/workflows/snapshot-promotion.yml) | Partition a Linux guest running a mirror, restore its link and verify writes after the publisher exits. | PR (filtered), `main`, manual | `scripts/ci/snapshot-vm.sh` |
+| [`rf3-soak.yml`](../../.github/workflows/rf3-soak.yml) | Exercise multiple ranges with concurrent transactions, faults and backup checks. Record the seed and disk growth limit. | Weekly, manual | Workflow inputs |
+| [`nightly-fuzz.yml`](../../.github/workflows/nightly-fuzz.yml) | Discover and divide fuzz targets across six runners. Keep failing inputs for replay. | Nightly, manual | `fuzztime` |
 | [`docs.yml`](../../.github/workflows/docs.yml) | Markdown links, anchors, and structure | PR, `main` | `make docs-check` |
 
 ## Qualification jobs in `ci.yml`
 
-- **Recovery, replica replacement & PG clients:** Durable SQL RF3 recovery,
-  automatic replica replacement (17 bounded metrics: failover ≤30 s,
-  replacement ≤90 s, RSS ≤8 GiB), plus `pgx`, `lib/pq`, and `psql`.
-- **Hot-shard & transport:** Write-driven hot-shard moves across 10 shard
-  processes, `bench/rf3chaos`, mTLS cert rotation & confused-deputy faults, and
-  exhaustive RF3 quorum cuts.
-- **Repository contracts:** Six restore-activation publication cuts (`count=3`),
-  stale generated contract checks, and deterministic Kubernetes manifest render.
-- **Portable RF3 (`ubuntu-latest` + `macos-latest`):** Create a table, write,
-  restart, and read back (`TestPostgreSQLDevOnlineCreateTableAndRestart`);
-  portable/sealed store tests in `internal/storeio`, `store/durable`, and
-  `sql/driver`; `TestServeRF3ShippedCompositionThreeProcesses`
-  (`-count=3`): three `serve-rf3` processes elect a leader and answer
-  authenticated probes, then a fourth process is added as a learner,
-  restarted, promoted, and a voter is removed; five named ownership,
-  admission, and promotion tests in `internal/multiraft`,
-  `internal/raftservice`, and `internal/rafttransport`. This job is the only
-  CI job that runs on macOS.
-- **Kubernetes RF3 (Kind):** Three-worker Kind cluster render, bootstrap,
-  rolling restart, and readiness check.
+The [main workflow](../../.github/workflows/ci.yml) also runs these checks.
+
+| Job area | Evidence to find |
+| --- | --- |
+| Recovery and replica replacement | Durable RF3 recovery, 17 bounded metrics including failover within 30 s, replacement within 90 s and RSS up to 8 GiB. Check `pgx`, `lib/pq` and `psql` clients. |
+| Shards and transport | Moves across 10 shard processes, `bench/rf3chaos`, mTLS certificate rotation, confused-deputy faults and exhaustive RF3 quorum cuts. |
+| Repository contracts | Six restore publication interruptions repeated three times, generated contracts and deterministic Kubernetes rendering. |
+| Kubernetes | Bootstrap a three-worker Kind cluster, perform a rolling restart and check readiness. |
+
+For portability, check **both Ubuntu and macOS**. Look for
+`TestPostgreSQLDevOnlineCreateTableAndRestart` to confirm that a table
+can be created, written, restarted and read. Check the portable and
+sealed store tests in `internal/storeio`, `store/durable` and `sql/driver`.
+
+`TestServeRF3ShippedCompositionThreeProcesses` runs three times. Three
+`serve-rf3` processes elect a leader and answer authenticated probes.
+A fourth joins as a learner, restarts and becomes a voter before a voter
+leaves. Five additional tests cover ownership, admission and promotion
+in `internal/multiraft`, `internal/raftservice` and `internal/rafttransport`.
 
 ## Client load during topology gates
 
-What each topology gate runs while its split or move executes:
+| Test | Traffic during the change |
+| --- | --- |
+| `dev-hot-split.yml` | Serial point reads trigger admission. The client then polls the catalog and operation record. Seed writes and mutation checks occur outside the split. |
+| `ci.yml` hot-shard mutation | The replica move starts after writes finish. A separate split sees four serial updates to one key, two before and two after killing the source leader and pausing a follower. |
+| `seamless-scale-in-out.yml` | Join, rebalance and retirement move replicas. About 20% of offered operations are single-row autocommit inserts on a primary-key-only table. The remainder are point reads. |
 
-- **`dev-hot-split.yml`:** the pressure that admits each split is serial
-  point reads on one connection; once the split is seen the test only polls
-  the catalog and operation row, so the split runs without client traffic.
-  Writes (seed inserts, per-shard updates, the indexed table's
-  insert/update/delete checks) run only before admission or after the split
-  completes.
-- **`ci.yml` `hot-shard-mutation`:** the replica move runs after its writes
-  finish, with no traffic. The explicitly admitted split runs under four
-  serial single-row `UPDATE`s on one key, two before and two after a source
-  leader kill and follower pause.
-- **`seamless-scale-in-out.yml`:** node join, rebalance and decommission
-  (replica moves, no splits) under open-loop load: about one in five jobs is
-  an autocommit single-row `INSERT` on a PK-only table, the rest are point
-  reads; no statement or transaction spans groups.
-
-None of these gates runs multi-group transactions or concurrent writes
-against a group while it splits, and none publishes a second topology
-operation on a distribution while a split on it is open.
+These runs leave three scenarios open. They do not exercise a transaction
+across groups during a split, concurrent writers on the splitting group,
+or a second topology change on a distribution with a split in progress.
 
 ## Seamless-scale profiles
 
-`TestSeamlessScaleInOutProcessQualification` selects bounds via
-`VIBEDB_SEAMLESS_SCALE_PROFILE`:
+`TestSeamlessScaleInOutProcessQualification` uses
+`VIBEDB_SEAMLESS_SCALE_PROFILE` to select the bounds below.
 
 | Profile | Scaling latency (p50/p95/p99 vs base) | Post-scale | Throughput (during / after) | Max pause | Load |
 | --- | --- | --- | --- | --- | --- |

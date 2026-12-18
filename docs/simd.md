@@ -1,25 +1,38 @@
-# SIMD kernels
+# Verify SIMD acceleration
 
-[Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
+[Documentation](README.md) · [Design](design/README.md) · [Stability](status.md)
 
-Compare the same query with `GOEXPERIMENT=simd` and `GOEXPERIMENT=nosimd`.
-The Makefile enables the experiment by default. Eligible Go 1.27 builds
-use NEON on arm64 or AVX2 on supported amd64 CPUs. A query can still take
-a scalar path when the data layout does not match the kernel.
+The Makefile enables `GOEXPERIMENT=simd` by default. On Go 1.27 a
+supported CPU can use NEON on arm64 or AVX2 on amd64. The query plan
+and data layout determine which instructions actually run.
 
-Check result equality first, including short inputs and the final partial
-vector. Then measure the specific path on the target machine.
+Start with a graph expansion. Compare results for the same input,
+including the final partial vector, then compare timings on the target
+CPU. Run the following from the repository root.
+
+```sh
+for mode in nosimd simd; do
+  GOEXPERIMENT=$mode go test ./graph ./internal/graphwalk \
+    -run 'TestExpansionTails|TestPacked' -bench '^Benchmark(ShardExpand|GraphPacked)$' \
+    -benchmem -count=3
+done
+```
 
 ## Vectorized paths
 
+Packed integers store differences from a per-block base, called a
+frame of reference (FOR). Dictionary pages store codes instead. Both
+the representation and the bit width matter when choosing a kernel.
+
 | Path | Eligible queries / ops | Widths / lanes | Fallback |
 | --- | --- | --- | --- |
-| Packed equality count | Durable unindexed `COUNT(*) WHERE field = val` | 7/8-bit dict, 10/16-bit FOR | Scalar per-leaf or generic executor |
+| Packed equality count | Durable unindexed `COUNT(*) WHERE field = val` | 7/8-bit dictionary, 10/16-bit FOR | Scalar per-leaf or generic executor |
 | Packed ordered count | Durable unindexed `COUNT(*) WHERE field < / <= / > / >= int` | 10/16-bit FOR | Generic executor if any leaf declines |
 | Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | 10/16-bit FOR (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
 | Blocked Bloom insert | Join Bloom filter signature insertion (`query/join_bloom.go`) | 8 signature words in registers (probes stay scalar) | Fused scalar insert |
 | Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 | NEON `Float64x2` / AVX2 `Float64x4` | Scalar fold & BM25 |
-| Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 |
+| Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 | Scalar extraction |
+| Packed graph membership | At least 64 bytes of validated target IDs | 16 IDs per iteration, AVX2 or NEON | Scalar search |
 
 Exact decimal `SUM` and `AVG` are never vectorized. Every packed vector loop
 only loads complete in-bounds vectors and handles tails in scalar code so
@@ -27,15 +40,21 @@ padding bits never affect counts.
 
 ## Full-text fold and BM25 kernels
 
-ASCII folding is bit-exact across SIMD and scalar. BM25 is bit-exact too: every
-lane performs the scalar operation order with separate multiply and add (no
-FMA) and the scalar form forces the same roundings
-(`TestBM25WideMatchesScalar`, `TestBM25BatchingIndependent`).
-Single-document `ScoreSingle` (SQL `SCORE()`) uses the scalar form.
+Changing batch size must leave both the folded text and the BM25
+score bit-for-bit identical. Each lane multiplies and adds separately
+to match scalar rounding. `TestBM25WideMatchesScalar` and
+`TestBM25BatchingIndependent` check that contract. A single document
+uses scalar `ScoreSingle`, including SQL `SCORE()`.
 
 ## Graph adjacency
 
-A directed edge occupies four 32-bit words. The ARM64 kernel uses NEON
+Two kernels answer different questions. [Membership](../internal/graphwalk/packed.go)
+checks whether a packed batch already contains the goal before adding
+that layer to the traversal queue. [AVX2](../internal/graphwalk/packed_amd64.go)
+compares two vectors of eight IDs. [NEON](../internal/graphwalk/packed_arm64.go)
+compares four vectors of four IDs. Both finish short tails one ID at a time.
+
+Extraction reads directed edges of four 32-bit words each. The ARM64 kernel uses NEON
 `UZP1` to collect the target from each of four records while preserving
 order. It handles the last one to three edges individually. Short rows,
 filtered rows, weighted edges and other architectures use scalar code.
@@ -58,7 +77,9 @@ paired native AVX2 checks in [`.github/workflows/packed-simd.yml`](../.github/wo
 
 ## Source map
 
-- Packed codecs: [internal/storeio/compact_stream_codec.go](../internal/storeio/compact_stream_codec.go), `compact_stream_codec_simd_*.go`, [primary_graph_unified_filter.go](../internal/storeio/primary_graph_unified_filter.go)
-- Join Bloom: [query/join_bloom.go](../query/join_bloom.go)
-- Full-text kernels: [internal/tin/fold_wide.go](../internal/tin/fold_wide.go), [bm25_wide.go](../internal/tin/bm25_wide.go), [bm25.go](../internal/tin/bm25.go)
-- Benchmarks & scripts: [scripts/bench/run-packed-extrema-avx2.sh](../scripts/bench/run-packed-extrema-avx2.sh)
+| Area | Source |
+| --- | --- |
+| Packed pages | [Codecs](../internal/storeio/compact_stream_codec.go), `compact_stream_codec_simd_*.go` and [filter dispatch](../internal/storeio/primary_graph_unified_filter.go) |
+| Join filters | [Blocked Bloom insert](../query/join_bloom.go) |
+| Text retrieval | [ASCII folding](../internal/tin/fold_wide.go), [batch scores](../internal/tin/bm25_wide.go) and [scalar scores](../internal/tin/bm25.go) |
+| Native performance checks | [AVX2 extrema script](../scripts/bench/run-packed-extrema-avx2.sh) |

@@ -1,28 +1,38 @@
 # Choose an API
 
-[Documentation](../README.md) · [Stability](../status.md)
+[Documentation](../README.md) · [Compatibility](../status.md)
 
-Use [`vibedb.DB`](sql.md#one-api-for-three-deployments) for memory, file and native gateway sessions.
-A table can combine ordinary columns and JSON. Use `database/sql` when an
-existing library needs a pool. Use a corpus snapshot to publish a searchable
-dataset together with its graph.
+Start with [`vibedb.DB`](sql.md). Your code takes a session, prepares a
+statement and reads rows through a cursor. The code that opens the session
+decides where the data lives.
 
-| Interface | Choose it when | Primary boundary |
-| --- | --- | --- |
-| [`vibedb.DB`](sql.md) | Typed SQL in memory, on disk or at a cluster coordinator | One caller and one open cursor per session |
-| [Corpus and graph](corpus.md) | Search and traverse one generation | Release every acquired snapshot |
-| [Full-text search](search.md) | BM25-ranked TINQL search over one string path (`==>`, `SCORE()`) | One string path per index |
-| [`query`](query.md) | Reusable compiled plans, SQL `SELECT` over custom sources, explicit snapshot control | Caller manages snapshots, `Exec`, and result lifetimes |
-| [`database/sql`](sql.md) | Embedded SQL tables, DDL, savepoints, Go connection pooling | VibeDB SQL dialect; fixed synchronous durability profile |
-| [`pgwire`](pgwire.md) | Connecting `psql`, `pgx`, `lib/pq`, or JDBC | PostgreSQL v3 protocol adapter, not full PostgreSQL compatibility |
-| `store` / `store/durable` | Explicit page geometry, I/O modes, or recovery primitives | Expert API; read [storage engines](../store.md) first |
+| I want to… | Start here |
+| --- | --- |
+| Write rows and reuse queries in Go | [Native sessions](sql.md#one-api-for-three-deployments) |
+| Connect a Go service to another process | [Native TCP with TLS](native-tcp.md) · [Frame format](../reference/native-wire.md) |
+| Use an existing connection pool or ORM | [database/sql](go-sql.md) · [Bun](go-sql.md#bun-orm) |
+| Connect psql, pgx, lib/pq or JDBC | [PostgreSQL endpoint](pgwire.md) |
+| Inspect or cancel ongoing work | [Jobs](jobs.md) |
+| Find nearby vectors | [Cosine distance and HNSW](vectors.md) |
+| Rank text by relevance | [Build a text index and use SCORE()](search.md#search-from-sql) |
+| Follow edges that change with SQL writes | [Graph over tables](sql-graph.md#query-a-graph-over-tables) |
+| Combine search results and graph traversal in one snapshot | [Corpus and graph](corpus.md) |
+| Run a read against my own segment or snapshot | [Go query builder and SQL SELECT](query.md) |
+| Control storage layout, I/O or recovery | [Storage engines](../store.md) |
 
 ## Moving between interfaces
 
-A missing field and a field containing JSON `null` can both display as SQL
-NULL. Test existence with `query.Exists` or `IS MISSING` when the distinction
-matters. The [data model](../data-model.md) also explains numeric comparison.
+A native session serves one caller and one open result at a time. Close
+the result before the next request. A Go SQL pool manages connections for
+you. A low-level query leaves the lifetime of the input snapshot and
+working memory in your hands.
 
-Use the [capability matrix](../capabilities.md) to check a particular
-operation. For network clients, check the [protocol](../reference/protocols.md)
-and [retry rules](../design/exactly-once-writes.md) separately.
+Check three things when moving an application to a new interface.
+
+1. Does it run the [statements you use](../capabilities.md)? A PostgreSQL
+   client can connect successfully and still use unsupported SQL.
+2. Does it preserve the [values you need](../data-model.md)? SQL NULL can
+   represent an absent field or JSON null. Use `IS MISSING` for absence
+   or `query.Exists` for presence.
+3. How will you handle a lost reply? Read the [protocol guide](../reference/protocols.md)
+   and [write retry rules](../design/exactly-once-writes.md) before enabling retries.

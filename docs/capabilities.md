@@ -1,105 +1,114 @@
-# Executable embedded capability matrix
+# Which embedded writes commit together?
 
-[Documentation](README.md) / [Stability](status.md) / Embedded capabilities
+[Documentation](README.md) / [Compatibility](status.md) / Embedded writes
 
-Find the interface first, then match the index configuration and transaction
-scope. A row marked as a documented error passes only when the operation
-fails in the expected way. A successful single call says nothing about the
-atomicity of a sequence of calls.
+Suppose you debit one account and credit another. If the second write
+fails, should the debit stand? Two separate storage calls can leave the
+debit in place. To commit both changes together, choose the transaction
+boundary before you issue the first write.
 
-The native, Go SQL and embedded PostgreSQL tests share case IDs from
-[the manifest](../internal/conformance/capability_matrix.go). The table
-covers writes. For reads see [query execution](design/query-execution.md)
-and [search](api/search.md). For cluster behavior use the
-[distributed ledger](distributed-feature-state.md).
+| Interface | How to group changes | Test cases |
+| --- | --- | --- |
+| Go application | Run both writes in [`vibedb.WithTx`](api/sql.md#one-api-for-three-deployments). | [SQL transaction rules](transactions.md) |
+| Low-level storage | Use `Table.Update` for one table or `durable.Database.Update` for several. Check that the selected journal mode accepts the batch. | [Native storage](#native) |
+| Go `database/sql` | Begin a transaction and use the same `sql.Tx` for every statement. | [Go SQL adapter](#databasesql) |
+| Embedded PostgreSQL endpoint | Use `BEGIN` and `COMMIT` across messages. One simple-query message can also carry an implicit transaction. | [PostgreSQL wire protocol](#pgwire) |
+
+For a replicated deployment, check the [distributed feature ledger](distributed-feature-state.md).
+For read behavior, see [query execution](design/query-execution.md) and [search](api/search.md).
 
 ## Read the matrix
 
-| Term | Meaning |
-| --- | --- |
-| Atomic unit | One native call, statement, simple-query batch, or explicit transaction |
-| Native lane | A low-level `store/durable` publication configuration |
-| Fixed SQL default | Synchronous journal with a power-safe acknowledgement contract |
-| Documented error | The executable case requires the named refusal and unchanged logical state |
+Each case links to the full settings and expected result. **Atomic** means
+the changes commit together. Separate commits can succeed independently.
+An error name means the operation must fail without changing logical content.
 
-Separate storage calls are separate publications. Use `Table.Update` or
-`durable.Database.Update` to group storage mutations. In application code
-use [`vibedb.WithTx`](api/sql.md#one-api-for-three-deployments).
-
-<details>
-<summary><strong>Show all executable cases</strong></summary>
+Native point calls publish independently. For a batch, check the selected
+journal mode in its case. SQL uses a synchronous journal and power-safe
+acknowledgement. See [durability](durability.md) for what survives a crash.
 
 <!-- capability-matrix:start -->
-| Executable case | Entry point | Indexing | Tables | Transaction | Keys | Operations | Durability / publication | Result | Atomic unit |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `native-point-unindexed` | native | unindexed | one table | autocommit | one key | insert<br>update<br>delete | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | success; one Put/Delete call is one publication | yes; rejected sibling rolls back all participants |
-| `native-point-indexed` | native | indexed | one table | autocommit | one key | insert<br>update<br>delete | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | success; the primary row and exact postings publish together | yes; rejected sibling rolls back all participants |
-| `native-point-mixed-one-unindexed` | native | unindexed | one table | autocommit | one key | mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | success; separate publications; mixed point operations on one key are separate publications; use Table.Update for an atomic group | no |
-| `native-point-mixed-one-indexed` | native | indexed | one table | autocommit | one key | mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | success; separate publications; each point publication maintains exact postings; use Table.Update for an atomic group | no |
-| `native-point-multiple-unindexed` | native | unindexed | one table | autocommit | multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | success; separate publications; separate point calls are not a transaction | no |
-| `native-point-multiple-indexed` | native | indexed | one table | autocommit | multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | success; separate publications; separate point calls each maintain exact postings but are not atomic as a group | no |
-| `native-batch-unindexed` | native | unindexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; Table.Update publishes one logical failure-atomic cut; topology preparation may advance Generation without changing rows | yes; rejected sibling rolls back all participants |
-| `native-batch-fence-lane` | native | unindexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | async COW / power-safe<br>sync chain-fence / power-safe | documented error: `durable.ErrPrimaryBatchUnsupportedLane` | no |
-| `native-batch-indexed` | native | indexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; primary rows and exact postings publish in the same logical batch cut; topology preparation may advance Generation without changing either | yes; rejected sibling rolls back all participants |
-| `native-batch-indexed-fence-lane` | native | indexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | async COW / power-safe<br>sync chain-fence / power-safe | documented error: `durable.ErrPrimaryBatchUnsupportedLane` | no |
-| `native-database-txn-unindexed` | native | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; durable.Database.Update: sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync; buffered-journal acknowledgement follows its durability fence | yes; rejected sibling rolls back all participants |
-| `native-database-txn-indexed` | native | indexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | sync-journal / power-safe<br>buffered-journal / power-safe<br>buffered-journal / filesystem | success; primary rows and exact postings publish together across every participant; sync-journal and buffered-journal are crash-atomic after K prepare syncs + decision sync | yes; rejected sibling rolls back all participants |
-| `native-database-txn-unsupported-lane` | native | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | buffered-volatile / power-safe<br>buffered-volatile / filesystem<br>async COW / power-safe<br>sync chain-fence / power-safe | documented error: `durable.ErrDatabaseTransactionUnsupportedLane`; buffered-volatile, async-COW, and sync chain-fence refuse multi-table commits | no |
-| `database-sql-autocommit-unindexed-one` | database/sql | unindexed | one table | autocommit | one key | insert<br>update<br>delete | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `database-sql-autocommit-unindexed-multiple` | database/sql | unindexed | one table | autocommit | multiple keys | insert<br>delete | fixed SQL default: sync-journal / power-safe | success; one multi-row INSERT or matching DELETE | yes; rejected sibling rolls back all participants |
-| `database-sql-autocommit-unindexed-multiple-update-error` | database/sql | unindexed | one table | autocommit | multiple keys | update | fixed SQL default: sync-journal / power-safe | documented error: `driver.ErrUpdatePrimaryKey`; one constant whole-document replacement cannot preserve several distinct primary keys; use BEGIN with one replacement per key | no |
-| `database-sql-autocommit-unindexed-mixed-error` | database/sql | unindexed | one table | autocommit | one key<br>multiple keys | mixed | fixed SQL default: sync-journal / power-safe | documented error: `*sql.ParseError (only one statement may be parsed at a time)`; N/A as one database/sql Exec: it accepts one statement; use BEGIN for an atomic mixed group | no |
-| `database-sql-autocommit-indexed-one` | database/sql | indexed | one table | autocommit | one key | insert<br>update<br>delete | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `database-sql-autocommit-indexed-multiple` | database/sql | indexed | one table | autocommit | multiple keys | insert<br>delete | fixed SQL default: sync-journal / power-safe | success; one multi-row INSERT or matching DELETE | yes; rejected sibling rolls back all participants |
-| `database-sql-autocommit-indexed-multiple-update-error` | database/sql | indexed | one table | autocommit | multiple keys | update | fixed SQL default: sync-journal / power-safe | documented error: `driver.ErrUpdatePrimaryKey`; one constant whole-document replacement cannot preserve several distinct primary keys; use BEGIN with one replacement per key | no |
-| `database-sql-autocommit-indexed-mixed-error` | database/sql | indexed | one table | autocommit | one key<br>multiple keys | mixed | fixed SQL default: sync-journal / power-safe | documented error: `*sql.ParseError (only one statement may be parsed at a time)`; N/A as one database/sql Exec: it accepts one statement; use BEGIN for an atomic mixed group | no |
-| `database-sql-transaction-unindexed` | database/sql | unindexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `database-sql-transaction-indexed-one` | database/sql | indexed | one table | explicit transaction | one key | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `database-sql-transaction-indexed-multiple` | database/sql | indexed | one table | explicit transaction | multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `database-sql-transaction-multi-table-unindexed` | database/sql | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; fixed SQL default sync-journal: crash-atomic after K prepare syncs + decision sync | yes; rejected sibling rolls back all participants |
-| `database-sql-transaction-multi-table-indexed` | database/sql | indexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; fixed SQL default sync-journal: crash-atomic after K prepare syncs + decision sync | yes; rejected sibling rolls back all participants |
-| `database-sql-transaction-savepoint` | database/sql | unindexed | one table<br>multiple tables | explicit transaction with savepoints | one key | mixed | fixed SQL default: sync-journal / power-safe | success; SAVEPOINT / ROLLBACK TO / RELEASE restore staged overlays without publishing | yes |
-| `pgwire-autocommit-unindexed` | pgwire | unindexed | one table | autocommit | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; one simple-query message uses the shared SQL transaction overlay | yes; rejected sibling rolls back all participants |
-| `pgwire-autocommit-indexed-one` | pgwire | indexed | one table | autocommit | one key | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; one simple-query message uses the shared SQL transaction overlay | yes; rejected sibling rolls back all participants |
-| `pgwire-autocommit-indexed-multiple` | pgwire | indexed | one table | autocommit | multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; multi-key update and mixed use several statements in one implicit simple-query transaction | yes; rejected sibling rolls back all participants |
-| `pgwire-transaction-unindexed` | pgwire | unindexed | one table | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `pgwire-transaction-indexed-one` | pgwire | indexed | one table | explicit transaction | one key | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `pgwire-transaction-indexed-multiple` | pgwire | indexed | one table | explicit transaction | multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success | yes; rejected sibling rolls back all participants |
-| `pgwire-transaction-multi-table-unindexed` | pgwire | unindexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; fixed SQL default sync-journal: crash-atomic after K prepare syncs + decision sync | yes; rejected sibling rolls back all participants |
-| `pgwire-transaction-multi-table-indexed` | pgwire | indexed | multiple tables | explicit transaction | one key<br>multiple keys | insert<br>update<br>delete<br>mixed | fixed SQL default: sync-journal / power-safe | success; fixed SQL default sync-journal: crash-atomic after K prepare syncs + decision sync | yes; rejected sibling rolls back all participants |
-| `pgwire-transaction-savepoint` | pgwire | unindexed | one table<br>multiple tables | explicit transaction with savepoints | one key | mixed | fixed SQL default: sync-journal / power-safe | success; SAVEPOINT / ROLLBACK TO / RELEASE; ROLLBACK TO recovers a failed transaction to status T | yes |
-| `pgwire-transaction-serialization-failure` | pgwire | unindexed | multiple tables | explicit transaction | one key | update | fixed SQL default: sync-journal / power-safe | documented error: `SQLSTATE 40001`; first-committer-wins conflict on a multi-table write set surfaces as serialization_failure; no participant publishes | no |
-<!-- capability-matrix:end -->
+### native
 
-</details>
+| Case | Keys | Operations | Result |
+| --- | --- | --- | --- |
+| [Point calls, unindexed](../internal/conformance/capability_matrix.go#L160) | one key | insert, update, delete | Atomic |
+| [Point calls, indexed](../internal/conformance/capability_matrix.go#L167) | one key | insert, update, delete | Atomic |
+| [Point calls, unindexed](../internal/conformance/capability_matrix.go#L174) | one key | mixed | Separate commits |
+| [Point calls, indexed](../internal/conformance/capability_matrix.go#L181) | one key | mixed | Separate commits |
+| [Point calls, unindexed](../internal/conformance/capability_matrix.go#L188) | multiple keys | insert, update, delete, mixed | Separate commits |
+| [Point calls, indexed](../internal/conformance/capability_matrix.go#L195) | multiple keys | insert, update, delete, mixed | Separate commits |
+| [Table.Update, unindexed](../internal/conformance/capability_matrix.go#L202) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Table.Update, unindexed](../internal/conformance/capability_matrix.go#L209) | one key, multiple keys | insert, update, delete, mixed | `durable.ErrPrimaryBatchUnsupportedLane` |
+| [Table.Update, indexed](../internal/conformance/capability_matrix.go#L216) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Table.Update, indexed](../internal/conformance/capability_matrix.go#L223) | one key, multiple keys | insert, update, delete, mixed | `durable.ErrPrimaryBatchUnsupportedLane` |
+| [Database.Update, unindexed](../internal/conformance/capability_matrix.go#L230) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Database.Update, indexed](../internal/conformance/capability_matrix.go#L237) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Database.Update, unindexed](../internal/conformance/capability_matrix.go#L244) | one key, multiple keys | insert, update, delete, mixed | `durable.ErrDatabaseTransactionUnsupportedLane` |
+
+### database/sql
+
+| Case | Keys | Operations | Result |
+| --- | --- | --- | --- |
+| [Autocommit, unindexed](../internal/conformance/capability_matrix.go#L252) | one key | insert, update, delete | Atomic |
+| [Autocommit, unindexed](../internal/conformance/capability_matrix.go#L258) | multiple keys | insert, delete | Atomic |
+| [Autocommit, unindexed](../internal/conformance/capability_matrix.go#L265) | multiple keys | update | `driver.ErrUpdatePrimaryKey` |
+| [Autocommit, unindexed](../internal/conformance/capability_matrix.go#L273) | one key, multiple keys | mixed | `*sql.ParseError` |
+| [Autocommit, indexed](../internal/conformance/capability_matrix.go#L281) | one key | insert, update, delete | Atomic |
+| [Autocommit, indexed](../internal/conformance/capability_matrix.go#L287) | multiple keys | insert, delete | Atomic |
+| [Autocommit, indexed](../internal/conformance/capability_matrix.go#L294) | multiple keys | update | `driver.ErrUpdatePrimaryKey` |
+| [Autocommit, indexed](../internal/conformance/capability_matrix.go#L302) | one key, multiple keys | mixed | `*sql.ParseError` |
+| [Transaction across one table, unindexed](../internal/conformance/capability_matrix.go#L310) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across one table, indexed](../internal/conformance/capability_matrix.go#L316) | one key | insert, update, delete, mixed | Atomic |
+| [Transaction across one table, indexed](../internal/conformance/capability_matrix.go#L322) | multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across multiple tables, unindexed](../internal/conformance/capability_matrix.go#L328) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across multiple tables, indexed](../internal/conformance/capability_matrix.go#L335) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Savepoints, unindexed](../internal/conformance/capability_matrix.go#L342) | one key | mixed | Atomic |
+
+### pgwire
+
+| Case | Keys | Operations | Result |
+| --- | --- | --- | --- |
+| [Autocommit, unindexed](../internal/conformance/capability_matrix.go#L349) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Autocommit, indexed](../internal/conformance/capability_matrix.go#L356) | one key | insert, update, delete, mixed | Atomic |
+| [Autocommit, indexed](../internal/conformance/capability_matrix.go#L363) | multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across one table, unindexed](../internal/conformance/capability_matrix.go#L370) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across one table, indexed](../internal/conformance/capability_matrix.go#L376) | one key | insert, update, delete, mixed | Atomic |
+| [Transaction across one table, indexed](../internal/conformance/capability_matrix.go#L382) | multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across multiple tables, unindexed](../internal/conformance/capability_matrix.go#L388) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Transaction across multiple tables, indexed](../internal/conformance/capability_matrix.go#L395) | one key, multiple keys | insert, update, delete, mixed | Atomic |
+| [Savepoints, unindexed](../internal/conformance/capability_matrix.go#L402) | one key | mixed | Atomic |
+| [Conflicting transactions, unindexed](../internal/conformance/capability_matrix.go#L409) | one key | update | `SQLSTATE 40001` |
+<!-- capability-matrix:end -->
 
 ## What a passing case proves
 
-A successful atomic case also executes a rejected sibling and checks that
-rows, document counts, generations relevant to content, and exact-index answers
-remain coherent. SQL cases exercise cancellation, transaction state, and
-first-committer-wins behavior where applicable.
+An atomic case also exercises a rejection. The tests compare rows,
+document counts, content generations and exact index lookups. Preparing
+a different physical layout may advance `Generation` even if the operation
+later fails. The logical rows and index entries must still agree.
 
-Physical topology preparation can publish a content-equivalent generation
-before a later logical refusal. The matrix therefore tests logical content, not
-the false rule that every generation number must stay unchanged.
+SQL cases also check cancellation, transaction state and conflicts
+between writers where applicable. If two transactions write the same
+data, the first to commit wins.
 
-Crash evidence is separate: journal/root tests inject failures around append,
-sync, data write, barrier, root write, final sync, torn roots, and capacity
-boundaries. A capability row alone does not prove every hardware/filesystem
-failure model.
+Crash testing is separate. Journal and root tests inject failures at
+append, sync, data write, barrier, root write and final sync. They also
+exercise torn roots and storage capacity limits. Check those tests against
+the hardware and filesystem you plan to use.
 
 ## Regenerate
 
-```bash
+Edit the [case manifest](../internal/conformance/capability_matrix.go).
+The generator replaces everything between the matrix markers.
+
+```sh
 go generate ./internal/conformance
 go test ./internal/conformance
 ```
 
-Do not edit the marked block by hand.
-
 ## Source map
 
-- `internal/conformance/capability_matrix.go`
-- `internal/conformance/capability_matrix_test.go`
-- SQL and pgwire conformance tests in `sql/driver` and `pgwire`
+[Manifest checks](../internal/conformance/capability_matrix_test.go) keep
+the generated cases in sync with the [storage](../store/durable/),
+[SQL adapter](../sql/driver/) and [PostgreSQL](../pgwire/) test suites.

@@ -1,101 +1,65 @@
-# Stability and compatibility
+# Limitations and compatibility
 
-[Documentation](README.md) · [Deployment checklist](operations/production-readiness.md)
+[Documentation](README.md) · [Numeric limits](reference/limits.md) · [Deployment checklist](operations/production-readiness.md)
 
-VibeDB is under development. There is no release support window. Record the
-commit used to write data and keep the corresponding binaries with your
-backups. Test an upgrade on a copy before opening the original.
-
-## Interface maturity
-
-| If you depend on… | Check before adopting a build |
-| --- | --- |
-| [Go sessions](api/sql.md#one-api-for-three-deployments) | Run the same prepared workload against each intended deployment and verify transaction support. |
-| [Embedded SQL](api/sql.md) | Run migrations and queries through the driver. Parser acceptance alone tells you little about execution. |
-| [PostgreSQL clients](api/pgwire.md) | Exercise parameter binding, result types, catalog discovery and transaction handling with your driver version. |
-| [Corpus and graph](api/corpus.md) | Test publication while readers still hold the previous generation. |
-| [Replication](operations/README.md) | Rehearse node loss, backup and restore on the intended topology. Three local processes share a failure domain. |
-
-## PostgreSQL compatibility
-
-VibeDB accepts PostgreSQL v3 clients and implements part of the PostgreSQL
-SQL dialect. The server reports `16.0` on connection. We compare query
-behavior against PostgreSQL 18.6.
-
-Use the [live PostgreSQL tests](../integration/pgcompat/README.md) to check
-affected rows, returned values, errors and transaction state. For example,
-the [joined update](reference/sql.md#update-delete-and-merge) supports
-`RETURNING t.*` and explicit source columns in embedded SQL. Row assignments
-accept a scalar projection without a `FROM` clause. [Procedures and anonymous
-blocks](reference/sql.md#procedures-and-anonymous-blocks) cover SQL write
-batches and a subset of PL/pgSQL. Stored procedures can run static
-queries and mutations in branches and loops, bind dynamic commands with
-`EXECUTE ... USING`, read results with `INTO [STRICT]` and recover using
-`EXCEPTION` blocks. [Cursors and records](reference/sql.md#cursors-records-and-output-parameters)
-support row processing. Export `REFCURSOR` parameters to
-[return multiple results](reference/sql.md#returning-multiple-result-sets).
-[Distributed scans](reference/sql.md#distributed-result-streaming) page keys
-and rows for eligible projections, aggregates, sorts, outer and multiway joins and windows.
-RF3 shares procedure definitions across
-gateways. [Row triggers](reference/sql.md#row-validation-triggers)
-support `OLD` and `NEW`, delete guards, conditional rewrites and nested
-audit inserts in memory, on disk and in RF3. [Statement triggers and
-cascades](reference/sql.md#statement-triggers-and-cascades) support
-command audits and child row actions. [Transition tables](reference/sql.md#transition-tables)
-support projections, inner and outer joins with compound predicates,
-and grouped summaries with `HAVING`. Trigger
-functions support bounded integer loops, scalar locals and protected
-blocks that can recover from write errors. Test migrations that rely on
-PostgreSQL type coercion, length limits, triggers or partitioned tables
-before adopting a build.
-
-The upstream smoke suite compares complete `psql` transcripts. Its
-[required matches](../integration/pgcompat/approved-tests.txt) are a
-regression check. Other scripts can report differences even when CI passes.
-The [SQLite tests](development/testing-strategy.md#check-select-results-against-sqlite)
-cover shared SELECT behavior only.
-
-## Build and data compatibility
-
-The [version command](operations/upgrades.md) checks the versions you supply.
-It cannot discover your peers or verify a backup. Internal connections also
-check protocol and disk formats. A restore requires matching wire and disk
-grammar identities. Keep the original data until you have tested the replacement.
-
-## Platform support
-
-| What CI runs | Linux amd64 (`ubuntu-latest`) | Linux arm64 (`ubuntu-24.04-arm`) | macOS (`macos-latest`) |
-| --- | --- | --- | --- |
-| Unit, SQL, and SIMD suites (`scripts/ci/test-shard.sh`, `simd-tests`) | Yes | Yes | No |
-| Storage race suites (`storage-race`) | Yes | Yes | No |
-| Unit `process` shard (`cmd/vibedb-shard`, `cmd/vibedb-gateway`, `internal/gatewayruntime`; tests without an opt-in environment gate) | Yes | Yes | No |
-| Distributed and process (`cmd/vibedb-shard`) race suites, and env-gated process qualifications (fault, scaling, split, restore, replica replacement, stale read) | Yes | No | No |
-| `portable-rf3`: portable/sealed store tests in `internal/storeio`, `store/durable`, `sql/driver`; five named `multiraft`/`raftservice`/`rafttransport` tests; `TestPostgreSQLDevOnlineCreateTableAndRestart`; `TestServeRF3ShippedCompositionThreeProcesses` (learner add, restart, promotion, voter removal; `-count=3`) | Yes | No | Yes |
-
-No CI job builds or tests macOS amd64. `cross-compile` compiles packages and
-tests, without running them, for `linux/386`, `windows/386`,
-`windows/amd64`, and `windows/arm64`. The quorum read-authority fast path is
-default-on on Linux when the clock qualifies and unavailable on macOS (reads
-fall back to `ReadIndex`).
-
-See [durability](durability.md) for per-platform sync barriers.
+VibeDB is in development. Pin a revision, keep the matching binaries
+with your backups and test upgrades on a copy.
 
 ## Known limitations
 
-- The [SQL dialect](reference/sql.md) differs from PostgreSQL. The
-  [workload tests](compatibility/sql-workload.md) cover specific examples.
-- A [follower read](design/reads-and-time.md) may require a leader barrier.
-  A staleness bound alone does not give a single snapshot across groups.
-- A default [cluster backup](operations/backup-restore.md) takes independent
-  cuts. A transaction can appear in only some of them. Check the recorded
-  timestamp if you requested a coordinated backup.
-- An interrupted write can have committed. Follow the [embedded](transactions.md)
-  or [cluster](design/exactly-once-writes.md) recovery procedure before retrying.
+| If you need… | Plan for this |
+| --- | --- |
+| [In-memory SQL](api/sql.md#in-memory-limits) | Each database is private and volatile. Target the primary key for upserts. Declare foreign keys at table creation. Use a file for HNSW indexes. |
+| [Concurrent callers](api/go-sql.md) | A native session serves one caller and one open result at a time. One process owns the local catalog. Use a pool within that process or connect through a server. |
+| [Large transactions](reference/sql.md#limits-and-unsupported-families) | File defaults allow 64 distinct keys per table, 16 tables and 256 keys total. [Replicated transactions](design/distributed-transactions.md#limitations) allow 256 distinct row mutations per table per shard group. |
+| [Large reads](reference/limits.md#query-sql-and-pgwire) | The default materialized result caps are 100,000 rows and 64 MiB. Only some plans stream. [Native TCP](reference/native-wire.md#frame-layout) caps each frame body at 16 MiB. |
+| [Live SQL graphs](api/sql-graph.md) | One vertex table and one edge table per binding. Recreate it on each new session. Replicated queries require autocommit. Distance counts hops, regardless of edge weights. |
+| [Online promotion](design/local-promotion.md#check-before-you-move) | Check the schema first. Foreign keys, views and unique secondary indexes can block promotion. Cutover stops source writes permanently and clients reconnect. The three initial voters share one host. |
+| [High availability](operations/production-readiness.md) | Each three-voter group needs a majority. Separate hosts to tolerate host failure. Controller failover requires explicit configuration. |
+| [Cluster backups](operations/backup-restore.md) | Default backups capture groups independently. A transaction can appear in only some groups. For a common recovery point, request a coordinated backup and check its timestamp. |
+
+**Lost a write reply?** A timeout can follow a successful commit. Check the
+[local outcome](durability.md) or [cluster retry identity](design/exactly-once-writes.md)
+before sending the write again.
+
+## PostgreSQL compatibility
+
+Clients connect over PostgreSQL v3. The server [reports 16.0](../pgwire/server.go)
+for client compatibility. The [comparison tests](../integration/pgcompat/README.md)
+use PostgreSQL 18.6. None of these version numbers implies full SQL parity.
+
+- [Client support](api/pgwire.md#limitations) includes selected catalog views. Logical replication, large objects and holdable cursors are unsupported.
+- [Procedures](reference/procedures.md#check-the-limits-first) and [triggers](reference/triggers.md#check-the-limits-first) implement subsets of PL/pgSQL. Dynamic commands in procedures cannot run DDL. Trigger functions exclude dynamic SQL.
+- [Test your workload](compatibility/sql-workload.md) with your client. The [required scripts](../integration/pgcompat/approved-tests.txt) cover specific cases. SQLite comparisons cover shared SELECT behavior.
+
+## Build and data compatibility
+
+The [version command](operations/upgrades.md) checks supplied versions.
+Inventory peers separately. Keep matching [wire](reference/protocols.md)
+and [disk](format.md) formats for restores. A format number can stay the
+same across incompatible development builds.
+
+For a legacy keyed JSON directory, export rows with the original build.
+Load a fresh SQL catalog and compare keys, counts and values before
+retiring the old directory.
+
+## Platform support
+
+[CI](../.github/workflows/ci.yml) runs unit, SQL, SIMD and storage race
+tests on Linux amd64 and arm64. Linux amd64 also runs distributed fault
+tests. macOS arm64 shares the portable replication suite. CI skips macOS
+amd64 and only cross-compiles Linux 386 and Windows 386, amd64 and arm64.
+
+Check [sync barriers](durability.md) and [read authority](design/reads-and-time.md)
+on the target host. macOS uses ReadIndex.
+
+## Interface maturity
+
+Use the [embedded matrix](capabilities.md) to check which changes commit
+together. The [distributed ledger](distributed-feature-state.md) lists the
+commands and failure scenarios tested for each feature.
 
 ## Verification and compatibility
 
-Check the [embedded matrix](capabilities.md) for a specific operation and
-profile. The [distributed ledger](distributed-feature-state.md) distinguishes
-implementation from process tests. [Qualification workflows](qualification/README.md)
-list the machines, flags and workloads used in CI. A passing test applies to
-that configuration. Measure [performance](performance.md) on your own workload.
+Match your environment to the [qualification workflows](qualification/README.md).
+Measure [performance](performance.md) with your own data and concurrency.

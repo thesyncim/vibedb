@@ -2,7 +2,10 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Backup and restore
 
-Decide what you need to recover before taking a backup.
+For a database with transactions across groups, start with a
+**consistent backup**. For example, an order and its payment can live in
+different groups. Independent snapshots can contain the payment without
+the order, even when both snapshots pass their integrity checks.
 
 | Goal | Use | Check |
 | --- | --- | --- |
@@ -16,13 +19,16 @@ wire and disk grammar identities before reading artifacts. See the
 
 ## Configure live backup
 
-Requires a replicated-catalog mTLS gateway with `-replica-control-manifest` and
-a server-local absolute repository (configured automatically on node 1 by
-`vibedb cluster dev` at `<root>/backups`):
+Use a replicated-catalog gateway with mutual TLS and replica control.
+Choose an absolute repository path on the gateway host. The development
+launcher already creates `<root>/backups` on node 1.
+
+Append the following options to your existing `vibedb-gateway serve`
+configuration. This example allows 16 backups, 4,096 artifacts, 64 GiB per
+artifact and 256 GiB total.
 
 ```sh
-vibedb-gateway serve <replicated-catalog-and-TLS-options> \
-  -replica-control-manifest /etc/vibedb/replica-control.vibejson \
+-replica-control-manifest /etc/vibedb/replica-control.vibejson \
   -backup-repository /var/lib/vibedb/backups \
   -backup-max-backups 16 \
   -backup-max-artifacts 4096 \
@@ -32,9 +38,14 @@ vibedb-gateway serve <replicated-catalog-and-TLS-options> \
 
 ## Start and inspect a backup
 
-Use an operator profile with the `backup` capability. Set `profile` to the
-profile path and `id` to a fresh 64-digit hexadecimal operation ID. Save
-the ID before sending the request so you can reuse it after a timeout.
+Set `profile` to an operator profile with the `backup` capability.
+Generate a fresh 64-digit lowercase hexadecimal ID once and save it.
+If the connection drops, run `status` with that ID before retrying.
+
+```sh
+id=$(openssl rand -hex 32)
+printf '%s\n' "$id"
+```
 
 ```sh
 vibedb cluster backup create --profile "$profile" --backup-id "$id" --consistent --json
@@ -63,26 +74,40 @@ reuse the **same** ID on retry):
 {"op":"backup_status","backup_id":"0101010101010101010101010101010101010101010101010101010101010101"}
 ```
 
-Each group leader takes a `ReadIndex` cut and streams a two-pass artifact
-(`backup_scan_bytes = 2 × backup_logical_bytes`). Before certifying, the
-gateway requires every group's cut to carry exactly the ownership epoch, owned
-key range, and schema generation of the catalog route it certifies, and
-re-reads the catalog to confirm its generation and digest are unchanged. A
-split, merge, move, or schema change committed during collection discards that
-collection (nothing is published or recorded) and starts again from a fresh
-inventory; after 3 attempts the request fails with
-`gateway: catalog changed during backup collection`. Retry later with the
-same `backup_id`. A `backup_id` whose collection was already recorded against
-an inventory the catalog has since replaced fails with the same error; use a
-new ID. The repository publishes the
-**certificate last**; orphan drafts before certificate publication have no
-authority, and replay after certificate publication is idempotent. Never delete
-repository files by hand.
+Each leader uses a `ReadIndex` barrier and scans its data twice
+(`backup_scan_bytes = 2 × backup_logical_bytes`). The gateway compares
+the ownership epoch, key range and schema generation of each group with
+the catalog. It then reads the catalog again and checks its generation
+and digest.
+
+A split, merge, move or schema change can invalidate that inventory.
+The gateway discards the unpublished collection and starts again.
+After three attempts it reports `gateway: catalog changed during backup collection`.
+
+| What happened | Recovery |
+| --- | --- |
+| The collection was never recorded | Wait for topology changes to finish. Retry with the same ID. |
+| A recorded collection refers to a superseded inventory | Start a new backup with a fresh ID. |
+| The certificate was published but the reply was lost | Retry with the same ID to retrieve the published outcome. |
+
+Publication ends with the certificate. Drafts alone cannot authorize
+a restore. Never delete repository files by hand.
 
 ## List and release backups
 
-The repository is bounded (`-backup-max-*`); a full repository refuses new
-backups. Release one with the same `backup`-capable principal:
+When the repository reaches a `-backup-max-*` limit, new backups fail.
+List the published backups and match the proof to the copy you intend to
+retire. **Release deletes that recovery point.** Keep a verified alternative.
+Set `retired_id` explicitly before running the release command.
+
+```sh
+vibedb cluster backup list --profile "$profile" --json
+vibedb cluster backup release --profile "$profile" --backup-id "${retired_id:?}" --json
+vibedb cluster backup list --profile "$profile" --json
+```
+
+Confirm that the selected ID disappeared. The equivalent gateway requests
+use a principal with the same `backup` capability.
 
 ```json
 {"op":"backup_list"}
@@ -120,16 +145,19 @@ defaults.
 
 ## Restore into fresh identities
 
-Restore requires a target trust domain whose cluster id and cluster
-incarnation pair differs from the source's: artifact admission and staging
-refuse a target that matches both, so a target may keep the source cluster id
-with a new incarnation. Every target group must differ from its source group,
-and no target group may reuse any source shard incarnation or group id; target
-members, nodes, and stores are fresh and unique within the operation. Source
-serving authority is never reused. A restore does not fence the source cluster:
-it keeps running, and the restored cluster is an independent fork in a
-different trust domain. Build the sealed operation and schema
-set via `internal/clusterrestore`, then run:
+**Isolate the target.** Restore creates an independent cluster and leaves
+the source running. Plan how you will stop writes to the source before
+switching clients.
+
+Prepare the sealed operation and schema set with
+[`internal/clusterrestore`](../../internal/clusterrestore/). Before staging
+any data, check the identities.
+
+- Change the cluster ID or its incarnation. Admission rejects an exact
+  match of both fields.
+- Never reuse any source group ID or shard incarnation on the target.
+- Give target members, nodes and stores fresh, unique identities.
+  Restore cannot transfer serving authority from the source.
 
 1. **Materialize each group ordinal (0..N-1):**
 
@@ -155,19 +183,16 @@ set via `internal/clusterrestore`, then run:
    vibedb-gateway restore-activate -manifest /abs/private/restore-activation.vibejson
    ```
 
-Before it installs any group root itself, opens a target-catalog session,
-publishes the activation witness, or grants serving, `restore-activate` audits
-every global index
-the sealed target catalog declares against the certified artifacts: the stored
-index entries must equal exactly the entries the base rows imply, across all
-groups. A disagreement (a base row without its entry, an orphan entry, a stale
-locator, a foreign fence marker) or a global-index relation the catalog does
-not declare as a ready index refuses activation with
-`gateway: restored global index disagrees with its base relation`, naming the
-index, its relation, its base table, and up to 16 keys. The audit reads every
-artifact once more (twice when it must name keys). Roots already built by
-`vibedb-operator restore-group` stay closed when the audit refuses. Local exact
-indexes are not copied: restore rebuilds them from the restored rows.
+Activation first checks every global index in the sealed catalog against
+the base rows across all certified artifacts. Budget one extra read of
+every artifact and a second read if the audit needs to identify keys.
+Local exact indexes are rebuilt from restored rows.
+
+A missing entry, orphan, stale locator, foreign fence marker or undeclared
+global index can produce `gateway: restored global index disagrees with its base relation`.
+Save the index, relation, table and up to 16 reported keys. The gateway
+stops before installing roots itself, opening a catalog session, publishing
+a witness or granting service. Any roots built earlier stay closed.
 
 Activation writes one activation witness into the target catalog RF3 group,
 confirms it via a separate `ReadIndex` read, and installs process-local serving

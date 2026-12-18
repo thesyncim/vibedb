@@ -1,55 +1,59 @@
-# Design guide
+# Follow a read or write through VibeDB
 
 [Documentation](../README.md) / Design · [Stability](../status.md)
 
-Start with the [architecture](../architecture.md). For a local write,
-follow the table through validation, publication and recovery. For a
-cluster write, first identify the groups that own the row and its indexes.
+Start with [how a SQL statement reaches storage](../architecture.md).
+It follows a train service from a local edit to a replicated commit.
+Use the questions below to follow one part of that journey in detail.
 
 ## Embedded and storage layers
 
-| Layer | Covers | Guide |
-| --- | --- | --- |
-| System | Embedded layers and distributed physical nodes | [Architecture](../architecture.md) |
-| Data | Tables, keys, canonical JSON, schemas, indexes | [Data model](../data-model.md) |
-| Property graphs | Proposed table-backed graph writes and distributed traversal | [Graph design](property-graphs.md) |
-| Execution | Access paths, relational operators, plans, budgets | [Query execution](query-execution.md) |
-| Transactions | Serializable conflict detection and crash-atomic commit | [Transactions](../transactions.md) |
-| Persistence | Write profiles, recovery journals, crash boundaries | [Durability](../durability.md) |
-| Storage | `store` and `store/durable` handle ownership and leases | [Storage engines](../store.md) |
-| Encoding | Format 0 page layout, journals, Raft WAL, hidden state | [On-disk format](../format.md) |
-| Optimization | Locality, costed global indexes, stats, SIMD kernels | [Distributed optimizer](../distributed-optimizer.md), [SIMD](../simd.md) |
+| Question | Read |
+| --- | --- |
+| Which values belong in columns? | [Tables and keys](../data-model.md) and [JSON encoding](../document-model.md) |
+| How does an updated edge change the shortest route? | [A graph over tables](property-graphs.md) |
+| Why does a query read more rows than it returns? | [Query execution](query-execution.md), [distributed planning](../distributed-optimizer.md) and [SIMD](../simd.md) |
+| Can a concurrent transaction change my result? | [Isolation and conflicts](../transactions.md) |
+| Which changes survive a crash? | [Durability](../durability.md) and [disk format](../format.md) |
+| Why are old pages still in use? | [Snapshot and handle ownership](../store.md) |
 
 ## Distributed RF3 design
 
-See [live snapshots and promotion](local-promotion.md) for session backups, HTTPS mirroring, cloning and managed RF3 cutover.
+For a write whose connection drops before the reply, follow four steps.
 
-Read in order for the replicated runtime (or see
-[distributed internals](../operations/distributed.md) for the condensed
-operator view):
+1. Find the group that owned the key when the gateway [routed the request](routing.md).
+2. Check how replicas [agreed on the log entry](replication.md).
+3. Identify the retry using the [request ledger](exactly-once-writes.md).
+4. If the operation touched several groups, follow the [coordinator's
+   decision and recovery](distributed-transactions.md).
 
-| Guide | Covers |
-| --- | --- |
-| [Request routing](routing.md) | Frontends, COW catalog generations, route seeds, command fences, forwarding, schema generations |
-| [Replication](replication.md) | RF3 Multi-Raft groups, execution lanes, per-group WAL vs shared node log, snapshots, membership |
-| [Exactly-once writes](exactly-once-writes.md) | Request identity, direct vs coordinated lanes, request ledger, route gates, execution pins |
-| [Distributed transactions](distributed-transactions.md) | Fused prepare/decide/apply waves, intents, deterministic recovery, static lane |
-| [Reads, leases, and time](reads-and-time.md) | `ReadIndex`, quorum read authority, follower floors, time domains, clock faults |
-| [Snapshot-read model and history checker](snapshot-history-checker.md) | Executable model and independent checker for timestamped cross-group snapshot reads, default and StrictOrder modes |
-| [As-of reads](as-of-reads.md) | In-memory before-image window: SQL reads at `T`, history limits and backup checks |
-| [Topology changes](topology-changes.md) | Snapshot transfer, replica moves, 3↔4 scaling, frontend drain, hot-shard splits, migration pacing |
-| [Backup and restore](backup-restore.md) | Independent or coordinated cuts, certificates and restore activation |
-| [Security model](security.md) | mTLS 1.3 binary NodeIDs, ALPN separation, capabilities, delegation, WAL encryption |
+For a read, first ask which replica can answer and how fresh its result
+must be. [Read authority and clocks](reads-and-time.md) covers that
+choice. [As-of reads](as-of-reads.md) explains how far back a target can
+reconstruct a row. The [history checker](snapshot-history-checker.md)
+tests whether observations across groups fit one snapshot.
+
+For a change of ownership, distinguish three operations.
+
+- [Promotion](local-promotion.md) moves an embedded database to a new
+  host or cluster. The same guide covers live copies and HTTPS mirrors.
+- [Topology changes](topology-changes.md) move replicas and split
+  ranges within an existing cluster.
+- [Backup and restore](backup-restore.md) selects a recovery point and
+  controls when a restored cluster can serve requests.
+
+The [security model](security.md) describes how peers authenticate and
+which actions can be delegated. Use [operator runbooks](../operations/README.md)
+for commands and [qualification](../qualification/README.md) for what
+the tests establish.
 
 ## Core glossary
 
 | Term | Meaning |
 | --- | --- |
-| **Generation** | Immutable published view (logical, physical, catalog, or schema) |
-| **Shard / Raft group** | One routed key range backed by an independently ordered RF3 log and state machine |
-| **Physical node** | One process hosting replicas from many Raft groups plus an embedded frontend |
-| **Command fence** | Exact routing, ownership, schema, and policy coordinates verified before Raft admission |
-| **Request identity** | Authenticated idempotency key under which a write's first committed outcome is retained |
-
-See [qualification workflows](../qualification/README.md) for CI proof bounds
-and [operator guides](../operations/README.md) for runbooks.
+| Generation | A published version of a table, layout, catalog or schema. Compare versions only within their own scope. |
+| Shard | A range of keys routed to an owner. |
+| Raft group | Replicas that agree on one ordered log. A group can hold a data range or system state such as the catalog. |
+| Physical node | A process hosting a frontend and replicas of many groups. |
+| Command fence | Routing, ownership, schema and policy versions checked before a command enters Raft. |
+| Request identity | An authenticated key that lets a retry find the first committed outcome. |

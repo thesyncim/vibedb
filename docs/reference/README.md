@@ -1,16 +1,26 @@
 # Reference
 
-[Documentation](../README.md) · [Stability](../status.md)
+[Documentation](../README.md) · [Compatibility](../status.md)
 
-Use the reference for the revision you built. Start with the interface
-that received the request, then check downstream limits if it was refused.
+Use the reference that matches your build. Check the [compatibility limits](../status.md) before upgrading.
 
-| Question | Reference |
-| --- | --- |
-| Which statement or placeholder can I use? | [SQL dialect](sql.md) |
-| Which executable owns a flag? | [Commands](cli.md) |
-| Which listener accepts this client? | [Protocols](protocols.md) |
-| What controls memory, rows or request size? | [Defaults and limits](limits.md) |
-| Which files belong together? | [On-disk format](../format.md) |
-| Which writes have atomicity tests? | [Embedded capabilities](../capabilities.md) |
-| Which cluster behaviors have process tests? | [Distributed feature ledger](../distributed-feature-state.md) |
+## Applications
+
+- [SQL dialect](sql.md) covers statements, types and parameter binding.
+- [Procedures](procedures.md) and [triggers](triggers.md) list PL/pgSQL limits and working examples.
+- [Match clients to listeners](protocols.md). For a Go session
+  over a socket, see the [native wire format](native-wire.md).
+- [Defaults and limits](limits.md) distinguish spill thresholds from hard limits.
+
+## Operations
+
+- [Command line](cli.md) lists the tools for starting a cluster, importing
+  data, inspecting health and restoring a backup.
+- [On-disk format](../format.md) describes the files that make up a
+  database and how to interpret them.
+
+## What the tests cover
+
+Look up [embedded write guarantees](../capabilities.md) or inspect the
+[cluster tests by feature](../distributed-feature-state.md). Check the
+deployment mode before relying on a result.

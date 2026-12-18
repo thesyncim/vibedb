@@ -2,13 +2,25 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Observability
 
-Start with the individual node. Check liveness and readiness separately,
-then compare counters across the affected nodes. A restart resets process
-counters, so calculate rates per process before aggregating.
+For a local cluster started with
+[three metrics addresses](local-cluster.md#2-start-the-cluster), check
+all nodes together first.
 
-For a slow statement, check active sessions and the slow query log. For a
-write that stopped progressing, inspect [stall reasons](#durable-request-stall-reasons)
-and [recovery](#transaction-recovery) before retrying.
+```sh
+vibedb cluster doctor --endpoints http://127.0.0.1:9090,http://127.0.0.1:9091,http://127.0.0.1:9092 --json
+```
+
+Look at each `WARN` or `CRIT` finding and identify the affected process.
+Compare two samples from that process. Calculate rates before aggregating
+across nodes because counters reset at restart.
+
+| Symptom | Start here |
+| --- | --- |
+| A process is running but clients cannot connect | [Compare liveness and readiness](#prometheus-metrics-healthz-readyz). Check whether the frontend is draining. |
+| A statement is slow | [Inspect active SQL sessions](#live-sql-introspection-pgwire) and compare the slow-query log. |
+| A write stopped progressing | [Find its stall reason](#durable-request-stall-reasons) and [check recovery](#transaction-recovery) before retrying. |
+| A follower refuses reads | [Check replica progress and freshness](#replica-read-serving). |
+| A node refuses new queries | Compare memory usage with [admission thresholds](capacity-planning.md). |
 
 ## Observation surfaces
 
@@ -28,8 +40,8 @@ Start `vibedb-shard serve-node` or `vibedb-gateway serve` with
 metrics TLS; preserved across `SIGHUP` manifest reloads):
 
 ```sh
-curl -s http://127.0.0.1:9090/healthz
-curl -s http://127.0.0.1:9090/readyz   # returns non-200 once frontend drain begins
+curl -iS http://127.0.0.1:9090/healthz
+curl -iS http://127.0.0.1:9090/readyz   # returns non-200 once frontend drain begins
 curl -s http://127.0.0.1:9090/metrics
 ```
 

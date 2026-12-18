@@ -1,30 +1,34 @@
-# Query API
+# Query a segment or snapshot from Go
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Use a builder for a reusable Go query or prepare a SQL `SELECT` against
-a document source. For writes and DDL use the [SQL driver](sql.md).
+Use `query` when you already hold the data you want to read. A source
+can be as small as a single segment or include every table visible at
+one instant. For a database that opens tables, handles writes and
+manages transactions for you, use [a SQL session](sql.md).
 
-Keep the source alive until you finish reading. A one-off result belongs
-to the caller. A reused workspace can invalidate the previous result on
-the next call, even if that call fails.
+The builder returns columns. SQL gives you a cursor that applies
+the final projection and row limits. Both examples add up scores
+for active players.
 
 ## Entry points
 
-| Need | API | Reuse / ownership |
-| --- | --- | --- |
-| Go query builder | `query.Select(...)` | Immutable after first `Prepare`/`Run`/`Explain`; goroutine-safe |
-| SQL `SELECT` text | `query.PrepareStatement(sql)` | Single-consumer; call `Release()` |
-| One-off execution | `Query.Run` / `Statement.Run` | Allocates transient execution state; release `Result` |
-| Reused execution state | `Query.RunInto(&exec, src)` | One caller-owned `Exec` per goroutine; call `exec.Release()` |
+Share `query.Select` plans after compilation. A SQL statement prepared
+with `query.PrepareStatement` serves one caller at a time. Release it
+when done.
 
 ## Builder example
+
+Import `github.com/thesyncim/vibedb/query` and
+`github.com/thesyncim/vibedb/store`. Run this inside a function that
+returns an error. The third player is inactive, so the total is 11.
 
 ```go
 var docs store.Segment
 for _, row := range []string{
 	`{"team":"red","active":true,"score":4}`,
 	`{"team":"red","active":true,"score":7}`,
+	`{"team":"red","active":false,"score":30}`,
 } {
 	if _, err := docs.Append([]byte(row)); err != nil {
 		return err
@@ -42,24 +46,31 @@ if err != nil {
 	return err
 }
 defer res.Release()
-// Row 0: "red", 11
+for i := 0; i < res.RowCount; i++ {
+	team, _ := res.Columns[0].Cells[i].Text()
+	fmt.Println(team, string(res.Columns[1].Cells[i].JSON()))
+}
 ```
 
-Paths accept dotted syntax (`user.name`), RFC 6901 pointers (`/user/name`), or
-`""` for the whole document.
+The two columns appear in the order passed to `Select`. If two columns
+have the same name, use their positions. `res.Column(name)` returns
+only the first match.
 
-- **Aggregates:** `Count()` (rows), `Count("p")` (present non-null), `Sum`,
-  `Avg`, `Min`, `Max` (exact decimal arithmetic; skip null/non-numeric).
-- **Predicates:** `Cmp` (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`), `In`, `Like`, `ILike`,
-  `Contains` (`@>`), `Exists`, `IsNull`, `Match` (tin FTS), plus `And`/`Or`/`Not`.
-- **Clauses & inspection:** `Where`, `GroupBy`, `OrderBy`, `Limit`, `Join`,
-  `Prepare`, `Explain`, `AppendSchema`.
+| To do this | Use |
+| --- | --- |
+| Read a nested field or the whole document | `user.name`, `/user/name` (RFC 6901), or the empty path for the root |
+| Count rows or present non-null values | `Count()` or `Count("score")` |
+| Calculate exact decimal aggregates | `Sum`, `Avg`, `Min`, `Max` skip null and nonnumeric values |
+| Compare values | `Cmp` with `Eq`, `Ne`, `Lt`, `Le`, `Gt` or `Ge` |
+| Test membership, text or containment | `In`, `Like`, `ILike`, `Contains` (SQL `@>`) or [`Match`](search.md) |
+| Combine tests | `Exists`, `IsNull`, `And`, `Or`, `Not` |
+| Shape rows | `Where`, `Join`, `GroupBy`, `OrderBy`, `Limit` |
+| Compile and inspect a plan | `Prepare`, `Explain`, `AppendSchema` |
 
 ## SQL `SELECT` statements
 
-`query.PrepareStatement` supports the `SELECT` dialect in the
-[SQL reference](../reference/sql.md) (aliases, `?` params, `HAVING`, `OFFSET`,
-joins, subqueries, CTEs, set ops, windows, scalar expressions):
+Use the same segment as the builder example. Bind `true` at execution
+time and read the output in score order. This example has one team.
 
 ```go
 stmt, err := query.PrepareStatement(`
@@ -70,7 +81,7 @@ if err != nil {
 }
 defer stmt.Release()
 
-res, cur, err := stmt.Run(query.FromDatabase(catalog.Snapshot(), "events"), []any{true})
+res, cur, err := stmt.Run(query.FromSegment(&docs), []any{true})
 if err != nil {
 	return err
 }
@@ -81,9 +92,11 @@ for cur.Next() {
 }
 ```
 
-Always iterate the returned `Cursor` (not raw `Result`), because `Result` may
-include hidden `HAVING` columns or pre-`OFFSET` rows. For multi-table
-queries, pass a coherent catalog cut (`FromDatabase` or `FromFileDatabase`).
+Iterate `cur` even if you only need one row. The underlying result
+can include hidden columns for `HAVING` and rows skipped by `OFFSET`.
+For a join, supply one snapshot covering all tables with
+`FromDatabase` or `FromFileDatabase`. See the [SQL reference](../reference/sql.md)
+for expressions, joins, subqueries, CTEs, set operations and windows.
 
 ## Sources and ownership
 
@@ -94,25 +107,47 @@ queries, pass a coherent catalog cut (`FromDatabase` or `FromFileDatabase`).
 | Snapshot + staged writes | `FromSnapshotOverlay`, `FromFileOverlay` | Valid through execution & result lifetime |
 | Coherent catalog cut | `FromDatabase`, `FromFileDatabase` | Caller closes durable cut |
 
-- Reuse `var exec query.Exec` with `q.RunInto(&exec, src)` in hot loops (warm
-  runs of the shapes in the `query` allocation tests allocate nothing);
-  `RunInto` invalidates the previous result immediately (even on error).
-- `Cell` provides `Bool`, `Int64`, `Float64`, `Text`, `TextBytes`, `IsNull`,
-  `JSON`, and `AppendJSON`. Borrowed slices are read-only.
+Keep the source alive until you finish reading. A cell can expose a
+`Bool`, `Int64`, `Float64`, `Text` or `TextBytes` value. Check `IsNull`
+when absence affects the result. Treat borrowed bytes as read-only.
+Use `JSON` to encode one value or `AppendJSON` with your own buffer.
+
+For repeated reads keep one workspace per worker. Here `q` is the
+builder query above and `segments` is a slice of `*store.Segment`.
+Each segment produces its own totals.
+
+```go
+var exec query.Exec
+defer exec.Release()
+for _, segment := range segments {
+	if err := q.RunInto(&exec, query.FromSegment(segment)); err != nil {
+		return err
+	}
+	fmt.Println(exec.Result.RowCount)
+}
+```
+
+Consume or copy the output inside the loop. The next `RunInto` invalidates
+the previous result even if the new call fails. Warm reads over heap
+sources can reuse all buffers when the rows, groups, decoded text and
+index work fit the previous capacities. `exec.Stats` describes the last run.
 
 ## Value semantics
 
-- Builder predicates are **two-valued**; SQL statements use **three-valued**
-  logic (`IS NULL` matches null and missing; `IS MISSING` matches absence).
-- Comparisons operate within one JSON type; numbers compare by exact decimal
-  value (`1 == 1.0 == 1e0`).
-- `ORDER BY` / `GROUP BY` total type order: `null < bool < number < string < container`.
-- `Match(path, tinql)` requires a tin index. Bare segments and validated
-  raw sources have no index catalog.
+A builder condition is true or false. A SQL condition can also be
+unknown. SQL `IS NULL` matches null and missing fields. `IS MISSING`
+matches only missing fields.
+
+Comparisons stay within one JSON type. The numbers `1`, `1.0` and `1e0`
+compare equal. Sorting and grouping use the type order
+`null < bool < number < string < container`.
+
+`Match(path, tinql)` needs an indexed source. A bare segment or validated
+raw source has no index catalog.
 
 ## Resource controls
 
-Zero-valued `ExecOptions` apply finite defaults:
+Start with zero-valued `ExecOptions`. Each field has a finite default.
 
 | Resource | Default | Disable |
 | --- | ---: | ---: |
@@ -124,25 +159,21 @@ Zero-valued `ExecOptions` apply finite defaults:
 | Durable batch / workers | 4,096 rows / `GOMAXPROCS` | Set `BatchRows` / `Workers` |
 | Execution memory target | 64 MiB (heap min 64 KiB) | — |
 
-Exceeding a budget returns a typed error (e.g. `*ResultBudgetError`) instead of
-partial results; optional index use falls back to a scan if its workspace does
-not fit. Set `ExecOptions.Cancel` to a reusable `*CancelFlag` for cooperative
-cancellation (`ErrCanceled`).
+A required operation that exceeds its budget returns an error such as
+`*ResultBudgetError`. Discard the result. An optional index that cannot
+fit its workspace can fall back to a scan. For cooperative cancellation,
+assign a reusable `*CancelFlag` to `ExecOptions.Cancel` and handle `ErrCanceled`.
 
 ## Boundaries and limitations
 
-- Builder joins are equi-joins (unread alias = semijoin; at most one fan-out
-  join). SQL supports `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`USING` and bounded
-  `ON` predicates.
-- View expansion cap: depth 32, 1,024 refs, 16 MiB SQL. Recursive CTE cap:
-  1,000 iterations, 100,000 rows, 64 MiB state.
-- Embedded execution uses rule-based/adaptive path selection rather than a
-  cost-based optimizer.
-- Builder queries cannot express `HAVING`, `OFFSET`, windows, set ops, or
-  multiple fan-out joins (use `PrepareStatement`).
+Builder joins compare equal keys. An unread alias tests whether a match
+exists. Only one join can multiply the rows. Switch to SQL for multiple
+such joins, `HAVING`, `OFFSET`, windows or set operations.
+
+View expansion stops at depth 32, 1,024 references or 16 MiB of SQL.
+Recursive CTEs allow 1,000 iterations, 100,000 rows and 64 MiB of state.
 
 ## Source map
 
-- Builder & joins: [query/query.go](../../query/query.go), [query/plan.go](../../query/plan.go), [query/join.go](../../query/join.go)
-- Execution & statements: [query/exec.go](../../query/exec.go), [query/execute.go](../../query/execute.go), [query/sqlstmt.go](../../query/sqlstmt.go)
-- Budgets & limits: [query/result_budget.go](../../query/result_budget.go), [query/heap_work_budget.go](../../query/heap_work_budget.go), [query/recursive_fixpoint.go](../../query/recursive_fixpoint.go)
+[Builder](../../query/query.go) · [SQL](../../query/sqlstmt.go) ·
+[Execution](../../query/exec.go) · [Result budget](../../query/result_budget.go)

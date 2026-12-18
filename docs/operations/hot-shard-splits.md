@@ -2,13 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Hot-shard splits
 
-Use this guide when one range receives a disproportionate share of writes.
-Splits run automatically. There is no manual split or merge command.
+Start by checking the distribution of writes. A split can spread writes
+to many keys across new ranges. If a single key accounts for the load,
+every update still goes to one owner. Check
+`vibedb_hot_shard_unsplittable_sources` and
+`vibedb_hot_shard_unsplittable_windows_total` before adding nodes.
 
-Check whether the trigger fired, whether a child can receive its snapshot
-and whether an open transaction blocks cutover. A split can spread traffic
-across distinct keys. Repeated writes to one key still reach one owner.
-See [how ownership changes](../design/topology-changes.md#hot-shard-splits).
+For a range with many active keys, check the pressure history, available
+replica slots and [cutover barriers](#observe-splits) in that order.
+The controller schedules the work automatically.
+[Follow a change of ownership](../design/topology-changes.md#hot-shard-splits).
 
 ## Trigger policy
 
@@ -36,49 +39,45 @@ measure and supply real capacity numbers for realistic workloads.
 
 ## Observe splits
 
-- **Controller counters:** Native `{"op":"metrics"}` (or Prometheus `/metrics`)
-  exposes `split_passes`, `split_discovered`, `split_triggered`,
-  `split_completed`, and `split_faults`.
-- **Shard counters:** `split_control_requests`, `split_control_completions`,
-  `split_control_faults`.
-- **Waiting splits:** a pass that cannot act on a split records a barrier
-  instead of an action. `vibedb_split_barriers_total{reason=...}` (Native:
-  `split_barriers_<reason>`) counts them, and the gateway logs
-  `split controller: operation <id> waits at phase <n>: <reason>: <detail>`.
-  The reason is also slot 5 of the operation row's cursor. Reasons:
-  `source_leader_unknown` (no source member answered as leader),
-  `source_owner_not_leader` (the member holding the split's source progress is
-  a follower), `observation_behind_cursor` (no answering member holds the
-  progress the row records), `sessions_held` (the source still holds
-  exactly-once sessions), `pending_wave` (a retained request wave did not
-  settle on replay), `action_unroutable` (a destination of the next action
-  has no shard-control route), `source_owner_unreachable` (the source replica
-  that holds the split's progress did not answer), and
-  `source_transactions_active` (the seal is next and the source holds an open
-  distributed transaction). `source_owner_not_leader` clears by itself: every
-  pass asks the source leader to hand leadership back to that replica. A waiting split resumes from its row when the
-  barrier clears; it never re-runs an earlier phase. A barrier held on every
-  pass names what is missing, typically a down source replica or a
-  distributed transaction that no request is resolving
-  ([split operation cursor](../design/topology-changes.md#split-operation-cursor)).
-  A pass that records `source_transactions_active` demands a recovery pass
-  over every ledger range
-  (`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`), which
-  drives an abandoned request's transaction to its terminal and clears the
-  barrier. A request recovery classifies as stuck keeps its intents
-  (`vibedb_txn_recovery_stuck`), and the split waits before its seal until
-  it settles
-  ([transaction barriers](../design/topology-changes.md#transaction-barriers)).
-- **Success check:** `split_completed` advances while existing keys remain
-  readable.
+Read the controller's native `{"op":"metrics"}` response or scrape
+[Prometheus](observability.md). Compare two samples from the same process.
+
+| Question | Native counters |
+| --- | --- |
+| Is the controller finding candidates? | `split_passes`, `split_discovered` |
+| Did a split start or finish? | `split_triggered`, `split_completed`, `split_faults` |
+| Is the shard handling control messages? | `split_control_requests`, `split_control_completions`, `split_control_faults` |
+
+If a split waits, inspect `vibedb_split_barriers_total{reason=...}` or
+`split_barriers_<reason>`. Match the operation ID with the log entry
+`split controller: operation <id> waits at phase <n>: <reason>: <detail>`.
+Slot 5 in the [operation cursor](../design/topology-changes.md#split-operation-cursor)
+records the same reason. Work resumes at the saved phase.
+
+| Reason | What to check |
+| --- | --- |
+| `source_leader_unknown` | No source member reported leadership. Check quorum. |
+| `source_owner_not_leader` | The replica holding progress is a follower. Each pass requests a leadership transfer back to it. |
+| `source_owner_unreachable` | Restore contact with the replica holding progress. |
+| `observation_behind_cursor` | No responding member has reached the recorded position. |
+| `sessions_held` | The source still holds exactly-once sessions. |
+| `pending_wave` | Replay has yet to settle a retained request wave. |
+| `action_unroutable` | Check the shard-control route to the next destination. |
+| `source_transactions_active` | An open distributed transaction prevents sealing the source. |
+
+The last barrier triggers recovery across all ledger ranges. Watch
+`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`.
+If `vibedb_txn_recovery_stuck` stays positive, the request retains its
+intents. [Resolve the transaction](../design/topology-changes.md#transaction-barriers)
+before expecting cutover. After `split_completed` advances, read known
+keys on both sides of the boundary.
 
 ## Limitations
 
 - Automatic only (no manual split, pause, cancel, or cold-shard merge).
 - Each child consumes a group slot on 3 nodes. The manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven.
-- The request-ledger group is never split. A single hot key cannot be split:
-  it is counted by `vibedb_hot_shard_unsplittable_sources` and
-  `vibedb_hot_shard_unsplittable_windows_total` and no action is admitted.
+- This policy applies to data groups. [Ledger splits](../design/exactly-once-writes.md#moving-a-request-ledger-range)
+  use a separate scheduler with explicitly enrolled successors.
 - A base relation with a local index and a remote unique global index is
   process-qualified for one split (`ci.yml` `hot-shard-mutation`); the
   repeated and indexed-table splits above run in `dev-hot-split.yml`, which

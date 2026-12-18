@@ -1,101 +1,180 @@
-# Development protocol reference
+# Which protocol should I use?
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Select the listener before opening a connection. PostgreSQL clients,
-native clients and replica traffic each use a different handshake and
-message format. A healthy HTTP probe only checks the monitoring endpoint.
-
-For PostgreSQL authentication use the [client guide](../api/pgwire.md).
-For internal TLS identities and permissions see the [security model](../design/security.md).
+For a Go application that owns its connections, use the
+[native SQL protocol](native-wire.md). For an existing PostgreSQL tool or
+driver, use the [PostgreSQL listener](../api/pgwire.md). The gateway's
+JSON listener and the binary replica service serve different clients.
+Sending a native SQL Hello to either will fail.
 
 ## Protocol map
 
-| Boundary | Transport & framing |
-| --- | --- |
-| Embedded Go (`vibedb`, `sql/driver`) | Direct Go calls (no wire) |
-| Client ↔ gateway | mTLS 1.3 (`vibedb-gateway-client`) + newline-delimited canonical JSON (1 MiB line cap) |
-| PostgreSQL client ↔ adapter | PostgreSQL v3 wire ([pgwire guide](../api/pgwire.md)) |
-| Gateway ↔ RF3 replica | mTLS 1.3 (`vibedb-shard-native`) + version-1 binary frames (`P`/`M`/`T`/`L`/`E`/`G`/`S` → `A`) |
-| Gateway ↔ static shard | mTLS 1.3 (`vibedb-shard-sql`) + `Q`/`R` length-prefixed binary frames (`vibedb-shard serve`) |
-| Peers & control | mTLS 1.3 with per-class ALPN (`vibedb-raft-ordinary`, `vibedb-raft-snapshot`, `vibedb-shard-control`, `vibedb-gateway-control`) |
-| Observability | HTTP `/metrics` (Prometheus v0.0.4), `/healthz`, `/readyz` |
+| What you want to do | Endpoint | First exchange |
+| --- | --- | --- |
+| Query in process | `vibedb` or `sql/driver` | Direct Go calls |
+| Run a remote Go session | `ServeRemote` on an application-provided stream | Authenticate the stream, then send [Hello](native-wire.md#a-complete-exchange) |
+| Use psql, JDBC or Bun | Embedded or gateway pgwire | PostgreSQL v3 startup, optionally preceded by SSLRequest |
+| Send routed requests or administer a cluster | Gateway client | Mutual TLS, ALPN `vibedb-gateway-client`, then canonical JSON lines |
+| Contact a replicated shard | RF3 service | Mutual TLS, ALPN `vibedb-shard-native`, then binary requests |
+| Execute SQL on a static shard | `vibedb-shard serve` | Mutual TLS, ALPN `vibedb-shard-sql`, then binary SQL frames |
+| Replicate logs or transfer snapshots | Raft peer | Separate `vibedb-raft-ordinary` and `vibedb-raft-snapshot` streams |
+| Coordinate topology changes | Shard or gateway control | `vibedb-shard-control` or `vibedb-gateway-control` |
+| Check a process | HTTP monitoring listener | `GET /healthz`, `/readyz` or `/metrics` (Prometheus 0.0.4) |
 
-## Placement tuple identity
+A successful health probe does not exercise authentication, routing or
+SQL. To test the complete path, run a query through the intended listener
+with the application identity.
 
-Tuple codec v1 + native mapper v1 hash canonical scalar tuples (1–8 fields of
-raw-byte strings `0x01` or exact JSON numbers `0x02`, where `5 == 5.0 == 5e0`
-and `+0 == -0`; booleans, null, and containers are refused) via xxHash64 into
-an 8–24-bit virtual bucket (20 bits default). Changing tuple encoding or mapper
-parameters requires regenerating all placement artifacts.
+## PostgreSQL wire adapter
+
+An embedded server binds clients to a local catalog. Use explicit
+`Trust` only within a trusted loopback or Unix socket boundary. For
+network connections configure TLS and SCRAM-SHA-256. A remote RF3
+gateway requires `PGTLSConfig` and `PGUsers`.
+
+The RF3 gateway can run autocommit SQL writes and, with the replicated
+catalog, interactive transactions spanning shards. It checks the
+versions of rows targeted by updates and deletes before applying changes.
+Check [write forms and transaction limits](../api/pgwire.md#writes-on-the-cluster-endpoint)
+before selecting a batch size.
 
 ## Gateway newline-delimited JSON
 
-One canonical JSON object per line (≤1 MiB; responses ≤4 MiB for cluster
-control). Recognized `op` values:
+Send one canonical JSON object per line. Keep each request within 1 MiB,
+including the newline. Cluster control responses have a separate 4 MiB
+limit. Use the encoder for the operation. Some decoders check exact field
+order and spelling, so reformatting a request can invalidate it.
 
-- **Reads:** `query` (routed SQL), `read_batch` (RF3 exact-PK whole-doc
-  vector), `get` (RF3 native point read: `{"op":"get","table":"documents",
-  "key":"<raw-url-base64>","consistency":"linearizable"}` or `at_least_applied`
-  with exact `route_id` + `applied`).
-- **Writes:** `exec` (SQL routed to its single owning shard; scatter refused),
-  `issuer_open`, `exec_batch` (sequenced durable RF3 batch
-  requiring `request_id`, `installation_id`, `issuer_epoch`, `lane_ordinal`,
-  `grant_digest`, `issuer_sequence`), `ack_exec_batch`. `put`/`delete` decode
-  and are rejected before I/O. `committed` and `outcome_unknown` are mutually
-  exclusive—always replay the **exact same** identity and bytes on
-  `outcome_unknown`.
-- **Control & observability:** `metrics`, `backup`, `backup_status`,
-  `cluster_nodes`, `cluster_join`, `cluster_rebalance`, `cluster_decommission`,
-  `cluster_status`, and `ddl_forward` (gateway-to-gateway DDL forwarding).
+### Read a row
 
-For `read_batch`, select `"$doc"` and bind every primary-key column by
-equality. This reads one whole document per statement, even on a table
-with declared SQL columns. Use `query` for `SELECT *` or individual fields.
+Use `query` for routed SQL projections, including `SELECT *`. Use `get`
+for one RF3 storage key encoded in unpadded URL-safe base64. Replace
+`KEY` with that encoding.
+
+```json
+{"op":"get","table":"documents","key":"KEY","consistency":"linearizable"}
+```
+
+With `at_least_applied`, supply the exact `route_id` and `applied` floor.
+A replica meeting that floor can still be behind the latest commit.
+
+Use `read_batch` to fetch complete rows by primary key. Select `"$doc"`
+and bind every key column by equality, even for declared SQL tables.
+Set `max_result_bytes` for the whole reply.
 
 ```json
 {"op":"read_batch","class":"interactive","max_result_bytes":65536,"statements":[{"sql":"SELECT \"$doc\" FROM documents WHERE id = ?","params":[{"kind":"string","text":"doc-7"}]}]}
 ```
 
-The `found` and `documents` arrays follow statement order. Missing keys
-have `false` and `null` in the same position. Each entry in `observations`
-reports the read position for one replication group.
+Match `found[i]` and `documents[i]` to statement `i`. A missing key yields
+`false` and `null`. The `observations` array records a position for each
+replication group. The groups can observe different points in time.
+
+### Write and recover a result
+
+Use `exec` for a single-owner SQL write. The gateway rejects a scatter
+write on this path. It also rejects decoded `put` and `delete` requests
+before storage I/O.
+
+For a durable RF3 batch, preserve the identity across retries.
+
+1. Open a lane with `issuer_open`. Save the installation ID, issuer epoch,
+   lane ordinal and grant digest.
+2. Persist the encoded `exec_batch` before sending it. The identity fields
+   are `request_id`, `installation_id`, `issuer_epoch`, `lane_ordinal`,
+   `grant_digest` and `issuer_sequence`.
+3. If the result is `outcome_unknown`, replay the exact bytes with the
+   original identity. Issuing a fresh request can apply the change twice.
+   A reply cannot report both `committed` and `outcome_unknown`.
+4. After saving the terminal result, send `ack_exec_batch` with the
+   acknowledgement capability. Follow the [recovery contract](../design/exactly-once-writes.md)
+   when restarting an issuer.
+
+### Operate the cluster
+
+Use `metrics` for measurements and `backup`, `backup_status`, `backup_list`
+and `backup_release` for backup operations. The cluster control envelope
+uses `cluster_nodes`, `cluster_join`, `cluster_rebalance`,
+`cluster_decommission` and `cluster_status`. Gateways use `ddl_forward`
+to route schema changes to another gateway.
 
 ## RF3 native service and static shard
 
-- **RF3 native:** Binary v1 frames carrying exact capability and serving
-  fences for discovery, proposals, membership transitions, point/batch/fenced
-  SQL reads, and recovery reads. Linearizable reads use leader `ReadIndex` or
-  quorum read authority; `at_least_applied` follower reads guarantee only the
-  floor; multi-group `read_batch` returns independent per-group cuts.
-- **Static shard SQL (`Q`/`R`):** Single-owner leader-only SQL frames with
-  optional read-only mutation capture markers (`0xdc` keys + old documents,
-  `0xe4` before/after images).
+Shard frames begin with a one-byte tag followed by a **big-endian**
+32-bit length. The length includes its own four bytes and excludes the
+tag. A body of 20 bytes therefore starts after a length field of 24,
+and the complete frame occupies 25 bytes. The first body byte is the
+wire version, currently 1.
 
-## PostgreSQL wire adapter
+| Request | Reply | Purpose |
+| --- | --- | --- |
+| `Q` | `R` | Static single-owner SQL at the leader |
+| `P` | `A` | RF3 discovery, proposals and reads, including fenced SQL |
+| `M` | `A` | Membership changes |
+| `T`, `L` | `A` | Transaction and request-ledger recovery reads |
+| `E`, `G` | `A` | Execution pin and route gate reads |
+| `N`, `O` | `A` | Execution pin and open request scans |
+| `X`, `C` | `Y` or `Z` | Multiplexed full or compact requests with stream IDs |
 
-- **Embedded `pgwire`:** Full local SQL transaction surface; explicit `Trust`
-  (loopback) or `RequireTLS` + `SCRAM-SHA-256`.
-- **RF3 gateway `pgwire`:** Autocommit SQL writes (`INSERT VALUES`,
-  `INSERT ... SELECT`, branch-aware `ON CONFLICT`, exact-PK or non-PK
-  `UPDATE`/`DELETE` with CAS fencing); with the replicated catalog,
-  `BEGIN`…`COMMIT` runs as an interactive multi-shard transaction
-  ([pgwire guide](../api/pgwire.md)). Remote access requires `PGTLSConfig` +
-  `PGUsers` (SCRAM).
+A compact request refers to a route handle on that connection. If the
+server reports an unknown or evicted handle, retry with a full request.
+The [multiplexer](../../shardservice/replicated_mux_wire.go) defaults to
+256 in-flight operations and 256 route handles, each configurable up to
+4,096.
+
+RF3 checks authorization and the expected serving state before executing.
+Linearizable reads use a leader ReadIndex or quorum read authority.
+Static SQL can capture mutation candidates without applying changes.
+The optional `0xdc` marker carries keys and old documents, and `0xe4`
+carries before and after images.
+
+## Placement tuple identity
+
+Route using the same codec and bucket width that built the catalog.
+Tuple codec v1 accepts one to eight scalar fields. Tag `0x01` identifies
+raw string bytes and `0x02` an exact JSON number. The numbers `5`, `5.0`
+and `5e0` map identically, as do zero and negative zero. Booleans,
+nulls, arrays and objects cannot participate.
+
+Native mapper v1 hashes the canonical tuple with xxHash64. The high
+8–24 bits select a [virtual bucket](../../distribution/bucket.go).
+The default width of 20 gives 1,048,576 buckets. Rebuild placement
+artifacts when changing the tuple encoding or mapper parameters.
 
 ## TLS, build gate, and control protocols
 
-Internal mTLS 1.3 certificates bind binary 16-byte NodeID + cluster ID +
-incarnation in a critical X.509 extension (DNS/CN ignored) and isolate traffic
-classes by ALPN. After handshake, streams exchange a 104-byte build preface
-(`internal/buildgate`) checking wire/disk grammar digests and capabilities.
-Treat the exact Git commit as the compatibility boundary.
+Cluster services use mutual TLS 1.3. The negotiated ALPN selects a traffic
+class. The [peer certificate](../../internal/rafttransport/identity.go)
+has a critical 48-byte extension containing the cluster ID, cluster
+incarnation and node ID in that order, each 16 bytes. DNS names and
+common names do not establish peer identity.
 
-Shard split control (`shardcontrol`) uses one TLS stream per request with fixed
-fences and ≤1 MiB canonical JSON; `Accepted` proves the durable witness exists.
+After TLS, peers exchange a fixed 104-byte [build preface](../../internal/buildgate/preface.go).
+Use the same Git revision throughout the cluster. If negotiation fails,
+compare identities, ALPN and the following fields before debugging SQL.
+
+| Byte range, inclusive | Value |
+| --- | --- |
+| 0–7 | ASCII `VDBGATE` followed by a zero byte |
+| 8–23 | Wire grammar ID |
+| 24–39 | Disk grammar ID |
+| 40–71 | Provided capabilities, four big-endian u64 words |
+| 72–103 | Required capabilities in the same layout |
+
+Split control uses one stream per request. A request begins with
+`VBSPLIT` and a zero byte, a response with `VBSDONE` and a zero byte.
+Next comes a **little-endian** u32 body size. Fixed fields occupy
+168 request bytes or 104 response bytes, including the length of the
+canonical JSON payload. The payload can occupy up to 1 MiB. An
+`Accepted` response proves the durable record for that step exists.
+`Retry` leaves execution uncertain.
 
 ## Source map
 
-- Gateway NDJSON & control: [internal/gatewayruntime/serve.go](../../internal/gatewayruntime/serve.go), [data_wire.go](../../internal/gatewayruntime/data_wire.go), [durable_exec_batch_wire.go](../../internal/gatewayruntime/durable_exec_batch_wire.go), [internal/clustercontrol/control.go](../../internal/clustercontrol/control.go)
-- Shard & RF3 wire: [shardservice/codec.go](../../shardservice/codec.go), [replicated_wire.go](../../shardservice/replicated_wire.go), [shardcontrol/protocol.go](../../shardcontrol/protocol.go)
-- Placement, TLS & build gate: [distribution/](../../distribution/), [internal/servicetls/](../../internal/servicetls/), [internal/buildgate/preface.go](../../internal/buildgate/preface.go)
+| If you are checking | Read |
+| --- | --- |
+| JSON envelope and point reads | [Gateway dispatcher](../../internal/gatewayruntime/serve.go), [request decoder](../../internal/gatewayruntime/serve_request_wire.go), [key format](../../internal/gatewayruntime/data_wire.go) |
+| Durable writes | [Open](../../internal/gatewayruntime/issuer_open_wire.go), [execute](../../internal/gatewayruntime/durable_exec_batch_wire.go), [acknowledge](../../internal/gatewayruntime/exec_batch_ack_wire.go) |
+| Replica frames and placement | [SQL codec](../../shardservice/codec.go), [RF3 codec](../../shardservice/replicated_wire.go), [placement](../../distribution/) |
+| Operator requests | [Cluster control](../../internal/clustercontrol/control.go), [split control](../../shardcontrol/protocol.go), [TLS profiles](../../internal/servicetls/) |

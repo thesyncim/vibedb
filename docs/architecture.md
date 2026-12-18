@@ -1,116 +1,132 @@
-# Architecture
+# How a SQL statement reaches storage
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-A Go session executes SQL against a private in-memory database or a file
-catalog. A file commit uses recovery journals to survive a crash. A cluster
-also needs agreement among replicas and a way to recognize a retry.
+Suppose a train changes destination. One SQL statement changes a row in
+`services`. The cost of that change depends on where the session runs,
+which indexes include the destination and who else needs to agree on the
+commit. Follow the [rail example](../examples/rail/main.go) through the engine.
 
 ## Embedded layers
 
-```mermaid
-flowchart TB
-    App[Go application] --> Root[vibedb] --> Driver[SQL session]
-    App --> Pool[database/sql adapter] --> Driver
-    Client[PostgreSQL client] --> Frontend[pgwire frontend]
-    Driver --> Query[Query engine]
-    Root --> Coordinator
-    Frontend --> Coordinator[SQL coordinator]
-    Coordinator --> Query
-    Query --> Storage[File storage]
-    Query --> Heap[In-memory tables]
-    Storage --> Files[Pages & recovery journals]
-```
-
-- The root Go package exposes sessions, statements, transactions and typed
-  cursors. The SQL driver manages schemas, isolation levels and savepoints.
-- Native gateway sessions use the same prepared statements and cursors.
-  The gateway handles authorization, routing and distributed transactions.
-- **Query engine (`query`):** Compiles immutable plans, late-binds persistent
-  exact and `tin` indexes, enforces bounded workspaces, and rechecks every
-  index candidate against the document.
-- **Storage (`store`, `store/durable`):** Immutable published generations for
-  lock-free reads; heap `store` doubles as a reference model.
-
-## Distributed physical node
-
-In RF3 mode, each physical node embeds a frontend alongside replicas of many
-independent Raft groups sharing one segmented node log and execution lanes:
+`vibedb.OpenMemory()` creates a private database. `vibedb.Open(path)`
+opens a local catalog. Both run inside the application process without a
+server. A Go application can use the native session directly or let
+`database/sql` manage connections through the adapter.
 
 ```mermaid
 flowchart LR
-    Client[SQL / native client] --> Frontend
-    subgraph Node["One physical node"]
-        Frontend["Frontend<br/>COW catalog, plan cache, request ID"] --> Dispatch[Authenticated dispatch]
-        Dispatch --> Local[Local replica owners]
-        Local --> Lanes["Execution lanes (one owner/lane)"]
-        Lanes --> Groups["Independent RF3 Raft groups<br/>catalog, request ledger, data"]
-        Groups --> Log["Shared node log (one sync / wave)"]
-        Groups --> Apply[Replicated apply]
-        Apply --> Tables[Durable tables]
-    end
-    Dispatch --> Remote[Remote node over mTLS]
-    Groups <--> Peers[Raft peers on other nodes]
+    App[Go application] --> Native[Native session]
+    App --> Adapter[database/sql]
+    Native --> Local[Local SQL driver]
+    Adapter --> Local
+    Local --> Engine[Query engine]
+    Engine --> Memory[Memory tables]
+    Engine --> Durable[Durable tables]
+    Durable --> Files[Pages and journals]
 ```
 
-Local dispatch skips sockets and wire encoding while preserving mTLS identity,
-authorization, bounds, and serving checks. Physical-node count, Raft-group
-count, and replication factor are independent.
+The session owns prepared statements and transaction state. The query
+engine can reuse a compiled plan across executions. Each execution binds
+arguments, selects an access path and uses its own working memory.
+Closing a cursor lets the session release the view it was reading.
+See [query execution](design/query-execution.md) for what an index can skip.
+
+## Distributed physical node
+
+A cluster splits ownership across independent Raft groups. Some groups
+hold table ranges. Others hold the catalog or the ledger of write requests.
+RF3 means each group has three voting replicas. Adding a host changes
+where replicas can live. It does not automatically change the replication
+factor or the number of ranges.
+
+```mermaid
+flowchart TB
+    Client[PostgreSQL or native client] --> Gateway
+    subgraph Host[One physical node]
+        Gateway[SQL gateway] --> Dispatch[Check identity and route]
+        Dispatch --> Lanes[Local execution lanes]
+        Lanes --> Groups[Catalog, ledger and data replicas]
+        Groups --> Log[Shared node log]
+        Groups --> Apply[Apply committed changes]
+        Apply --> Tables[Durable tables]
+    end
+    Dispatch --> Remote[Owner on another host]
+    Groups <--> Peers[Peers in each Raft group]
+```
+
+Each execution lane serializes work for its assigned replicas. Groups
+share a segmented node log, so one sync can cover a wave of writes across
+groups. Each group still orders its own commands and tracks its own
+quorum. [Replication](design/replication.md) explains how the node
+recovers those independent logs.
+
+Local dispatch skips the socket and wire encoding. Both routes check
+identity, permission, request bounds and whether the replica can serve
+the request. Inter-node connections use mutual TLS 1.3 with binary node
+identities and policy-scoped capabilities. Plaintext requires an explicit
+loopback configuration. See the [security model](design/security.md).
 
 ## Core data flows
 
 ### An embedded update
 
-1. Bind SQL arguments, check row constraints and compute index changes.
-   The keyed document API also validates and canonicalizes JSON.
-2. For durable writes, sync the recovery record before readers see the
-   change. For multiple tables, [one transaction decision](transactions.md)
-   covers all journals.
-3. Publish the row and its index entries together. A later checkpoint
-   folds durable changes into the primary pages.
+```sql
+UPDATE services SET destination = 30 WHERE id = 1;
+```
 
-This gives `Update` logical failure-atomic publication. Preparing space
-can publish a content-equivalent topology generation first.
-`Generation may advance` even when the row update fails.
+1. The session finds service 1, checks the new destination against the
+   cities table and computes the affected index entries. An index on
+   origin alone keeps the same lookup key.
+2. On disk, the engine records recovery information before publishing a
+   durable change. If a transaction changes several tables, [one commit
+   decision](transactions.md) covers their journals.
+3. Readers see the updated row and its corresponding index entries
+   together. A [checkpoint](durability.md) later incorporates journaled
+   changes into the main pages.
+
+The durable store promises **logical failure-atomic publication**. If an
+update fails, its row changes are absent. Generation may advance because
+reserving space can publish a **content-equivalent topology generation**,
+a new page layout containing the same rows.
+Check the transaction outcome to learn whether the destination changed.
 
 ### A replicated update
 
-The gateway looks up the groups that own the row and indexes. An eligible
-single-group write can commit directly. If several groups participate, the
-[request ledger](design/exactly-once-writes.md) records work and the
-[coordinator](design/distributed-transactions.md) records the decision.
-[Topology changes](design/topology-changes.md) can delay or invalidate a route.
+The gateway resolves the row and its indexes against a catalog snapshot.
+If all the work belongs to one eligible group, that group can commit it
+directly. A global secondary index may bring a second group into the
+transaction. The [request ledger](design/exactly-once-writes.md) records
+the work so a retry can identify it. The [transaction coordinator](design/distributed-transactions.md)
+records the decision. A [range move or split](design/topology-changes.md)
+can invalidate the original route.
 
 ### A read
 
-An embedded reader pins a generation. An ordinary distributed query can
-observe a different point in each group. [Read policies](design/reads-and-time.md)
-determine which replicas may answer. An [as-of query](design/as-of-reads.md)
-asks each target to reconstruct the same time.
+A local reader can keep using the generation it pinned before the edit.
+A distributed query can read different groups at different points in time.
+Choose a [read policy](design/reads-and-time.md) to control which replicas
+may answer. Use an [as-of read](design/as-of-reads.md) when every target
+must reconstruct one timestamp and the history is available.
 
-[Corpus snapshots](api/corpus.md) have a separate publication boundary.
-An application can replace a search index and its graph together while
-readers finish using the previous version.
+A [live graph traversal](design/property-graphs.md#read-replicated-indexes-today)
+validates that the observed versions overlap. A [corpus snapshot](api/corpus.md)
+has its own publication boundary. Replacing a corpus can publish search
+and graph data together while existing readers finish on the old version.
 
 ## Key tradeoffs and boundaries
 
-| Choice | Benefit | Constraint |
+| What you observe | Why it happens | What to check |
 | --- | --- | --- |
-| Immutable generations | Readers keep a stable view | Long-held snapshots pin extents and must be closed |
-| Exact-index candidate rechecks | Exact JSON comparison semantics preserved | Recheck work scales with candidate count |
-| Bounded workspaces & admission | Predictable memory and fail-closed errors | Queries fall back to scan or return budget errors |
-| Shared node log | One sync per multi-group wave | Group ordering and fences remain strictly independent |
-| Lock-free COW snapshots (catalog, plan cache, authorizer) | Hot-path reads take no lock | Writers pay small copy-on-update cost |
-
-- Embedded packages open no sockets; distributed services require mTLS 1.3
-  bound to binary NodeIDs and policy-generation capabilities (plaintext is
-  opt-in loopback-only). See [security model](design/security.md).
-- `ResidentBytes` and `ResourceGuard` watermarks bound named caches and
-  admission, not hard OS RSS/FD limits.
+| Space stays in use after a delete | A pinned generation can still reference old pages | Long-running readers and open snapshots |
+| An indexed query still reads rows | Candidates must satisfy the exact predicate | Candidate count and rows returned |
+| A small result exceeds a budget | Joins, sorting and aggregation can need large intermediate results | [Execution limits](reference/limits.md) and spill counters |
+| Process memory exceeds a configured cache size | `ResidentBytes` and `ResourceGuard` account for specific resources | Operating system RSS and file descriptor usage |
+| A catalog update needs extra memory | The catalog, plan cache and authorizer publish copies to allow lock-free reads | Update rate and retained versions |
 
 ## Source map
 
-- Go sessions and transactions are implemented in [the driver](../sql/driver/runtime.go) and [the gateway](../gateway/sql_session.go).
-- Query & planner: [query/](../query/), [planner/](../planner/), [query execution](design/query-execution.md)
-- Physical node & gateway: [cmd/vibedb-shard/serve_node.go](../cmd/vibedb-shard/serve_node.go), [internal/gatewayruntime/](../internal/gatewayruntime/)
-- Consensus & storage: [internal/raftmember/](../internal/raftmember/), [internal/multiraft/](../internal/multiraft/), [internal/raftstore/](../internal/raftstore/), [store/durable/](../store/durable/)
+- Trace a session through the [local driver](../sql/driver/runtime.go) or [gateway](../gateway/sql_session.go).
+- Inspect [query operators](../query/) and [distributed plan selection](../planner/).
+- Follow [node startup](../cmd/vibedb-shard/serve_node.go) and [gateway wiring](../internal/gatewayruntime/).
+- Trace a write through [Raft membership](../internal/raftmember/), [execution lanes](../internal/multiraft/), [log storage](../internal/raftstore/) and [durable tables](../store/durable/). The [memory store](../store/) also serves as a reference model.

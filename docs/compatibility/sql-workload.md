@@ -1,54 +1,75 @@
-# SQL workload compatibility tracker
+# Test a PostgreSQL workload on VibeDB
 
 [Documentation](../README.md) / [SQL reference](../reference/sql.md)
 
-Run migrations and application queries against the endpoint you plan to use.
-A successful parse leaves several questions open. Can the engine bind the
-columns, maintain constraints and return the types your client expects?
+Start with one migration, one write and one read from your application.
+Use a disposable catalog and the same driver, role and deployment mode
+you plan to ship. Compare the returned rows, types and errors with what
+your application expects. Then repeat with a failed write and check
+which rows survived.
 
 ## Check conflict targets
 
-The embedded driver accepts a declared unique email as an upsert target.
-List the columns when supplying separate values. Without a column list,
-the driver expects a whole JSON document.
+Use a file-backed session for this example. In memory, target the
+primary key. Here, a second signup uses the same email with a different
+ID. The unique constraint lets VibeDB find the first contact by email
+and change only the name.
 
 ```sql
-CREATE TABLE contacts (id BIGINT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT);
-INSERT INTO contacts (id, email, name) VALUES (1, 'ada@example.org', 'Ada');
-INSERT INTO contacts (id, email, name) VALUES (2, 'ada@example.org', 'Ada Lovelace')
+CREATE TABLE contacts (
+    id BIGINT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT
+);
+
+INSERT INTO contacts (id, email, name)
+VALUES (1, 'ada@example.org', 'Ada');
+
+INSERT INTO contacts (id, email, name)
+VALUES (2, 'ada@example.org', 'Ada Lovelace')
 ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
 RETURNING id, name;
 ```
 
-The existing row keeps ID `1`. The [driver regression test](../../sql/driver/lexsimplex_sql_gaps_test.go)
-also covers compound unique keys. The older case named
-`non_primary_key_conflict_target` uses an ordinary integer column `n` with
-**no unique constraint**. That is why its rejection can coexist with the
-working example. See the [fixture](../../sql/driver/sql_workload_compatibility_test.go)
-and [statements](../../internal/conformance/sql_workload.go).
+Expect one row with ID `1` and name `Ada Lovelace`. Check the stored
+state with `SELECT id, name FROM contacts ORDER BY id`. It should return
+the same single row. Name the columns explicitly to keep the insert
+portable. A lone placeholder without a column list can mean a
+[whole document](../reference/sql.md#insert-and-upsert).
+
+For a negative test, try `ON CONFLICT (name)`. No key makes `name`
+unique. The [tracked case](../../internal/conformance/sql_workload.go)
+called `non_primary_key_conflict_target` checks this situation with an
+ordinary integer column. The [positive tests](../../sql/driver/lexsimplex_sql_gaps_test.go)
+cover unique keys on one or several columns.
 
 ## Check the connection
 
-| Workload | What to verify |
+| If your application uses… | Verify this on the intended connection |
 | --- | --- |
-| Bulk load | Use [wire COPY](../api/pgwire.md) for `FROM STDIN` or `TO STDOUT`. The Go driver has no COPY stream. |
-| PostgreSQL dumps | Test the [import command](../reference/cli.md) on a fresh catalog and compare counts and constraints. |
-| Cluster migrations | Run the DDL through the [local cluster](../operations/local-cluster.md). The startup schema loader has separate rules. |
-| ORM discovery | Check catalog queries, parameter types and returned metadata with your actual driver. |
-
-See the [SQL reference](../reference/sql.md) for supported statements and
-[PostgreSQL comparison tests](../../integration/pgcompat/README.md) for the
-upstream test selection.
+| Bulk loading | Run [COPY FROM STDIN or TO STDOUT](../api/pgwire.md) through PostgreSQL wire. The Go driver has no COPY stream. |
+| PostgreSQL dumps | Run the [import command](../reference/cli.md) on a fresh catalog. Compare row counts and test the constraints. |
+| Cluster migrations | Apply DDL on a [local cluster](../operations/local-cluster.md). The startup schema loader has separate rules. |
+| ORM discovery | Capture the catalog queries, parameter types and returned metadata with your driver. Check the first query the ORM generates from that metadata. |
 
 ## Validation
 
-```sh
-go test ./sql ./query ./sql/driver ./pgwire ./gateway ./shardservice ./cmd/vibedb-sql-audit
-go test ./sql/driver -run TestSQLWorkloadCompatibilityTrackedGapsRemainExplicit
-```
-
-To audit a Go/SQL codebase against VibeDB's dialect, run:
+From the VibeDB checkout, inventory SQL patterns in a local codebase.
 
 ```sh
 go run ./cmd/vibedb-sql-audit -repo /path/to/repo -roots .
 ```
+
+The [audit command](../../cmd/vibedb-sql-audit/main.go) reads source files
+and prints a JSON report. It never connects to a database. Use the
+reported locations to select queries for execution tests.
+
+```sh
+go test ./sql/driver -run TestSQLWorkloadCompatibilityTrackedGapsRemainExplicit
+go test ./sql ./query ./sql/driver ./pgwire ./gateway ./shardservice ./cmd/vibedb-sql-audit
+```
+
+The [first test](../../sql/driver/sql_workload_compatibility_test.go)
+expects known gaps to fail. If a case starts succeeding, add assertions
+for its results and rollback behavior before removing the gap. For the
+upstream SQL test selection, see [PostgreSQL comparison tests](../../integration/pgcompat/README.md).
