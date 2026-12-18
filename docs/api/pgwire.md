@@ -241,9 +241,10 @@ outside an explicit transaction enables chunked commits. Earlier chunks
 can remain committed if a later chunk fails. Check the imported keys
 before resuming.
 
-A transaction can write up to 256 rows per table per shard group.
-Exceeding that limit can cause `40001` at commit. Reduce the batch size
-before retrying. By default the coordinator allows five minutes idle
+A transaction can write up to 256 rows per table per shard group. The
+statement that would exceed it returns `54000` with `gateway:
+distributed transaction exceeds the mutation bound`. Reduce the batch
+size before retrying. By default the coordinator allows five minutes idle
 and thirty minutes total. Expiry returns `25P03`. Without the replicated
 catalog the gateway rejects multi-statement write transactions and
 `COPY FROM`.

@@ -192,7 +192,7 @@ UTF-8 strings and byte slices, `query.Number` and numeric
 | SQL text and placeholders | 16 MiB and 65,536 `?` placeholders, or numbered placeholders up to `$65535` |
 | Parameters | 4 MiB each, 16 MiB total |
 | Primary key and document | 256 bytes and 4 MiB respectively |
-| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table. Columnar tables keep their own bounds. |
+| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table. That page lists the commits that keep a smaller bound. |
 | Clause items | 1,024 |
 | Default result and intermediate storage | 100,000 rows, 64 MiB result, 64 MiB intermediates |
 

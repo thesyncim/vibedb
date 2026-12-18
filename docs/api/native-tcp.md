@@ -18,7 +18,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -60,7 +59,7 @@ func run() error {
 	}
 	db, err := vibedb.OpenRemote(ctx, conn)
 	if err != nil {
-		return errors.Join(err, conn.Close())
+		return err
 	}
 	if _, err := db.Exec(ctx, "CREATE TABLE trains (id INTEGER PRIMARY KEY, destination TEXT)"); err != nil {
 		return err
@@ -94,7 +93,7 @@ server: <nil>
 
 Closing the client ends `ServeRemote` with a nil error. The loopback
 socket here has no TLS, which is acceptable only when both ends are one
-process. Everything below is about real deployments.
+process.
 
 ## Secure both ends
 

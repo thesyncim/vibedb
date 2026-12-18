@@ -74,10 +74,12 @@ SELECT id, embedding <=> '[1,0.1,0]' FROM items
 ORDER BY embedding <=> '[1,0.1,0]' LIMIT 3;
 ```
 
+Through psql in unaligned mode the result is:
+
 ```text
-1 | 0.00496280993681486
-2 | 0.9004962795109606
-3 | 1
+1|0.00496280993681486
+2|0.9004962795109606
+3|1
 ```
 
 ## Choose a distance and index options

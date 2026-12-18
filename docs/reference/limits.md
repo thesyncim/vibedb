@@ -168,12 +168,12 @@ can produce many runs even if the final result contains few rows.
 
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
-| File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Columnar tables keep their own single-step bounds. | hard |
-| RF3 cluster | 256 distinct row mutations per table per shard group. A default `COPY FROM STDIN` past it returns `54000` and commits nothing. | hard |
+| File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
+| RF3 cluster | 256 distinct row mutations per table per shard group. The statement or default `COPY FROM STDIN` that would exceed it returns `54000`, and the `COPY` commits nothing. | hard |
 | Savepoints per transaction | 64 | hard |
 
-[Large transactions](../transactions.md#large-transactions) explains
-how a file-backed commit larger than one batch stays atomic.
+[Large transactions](../transactions.md#large-transactions) also
+explains how a file-backed commit larger than one batch stays atomic.
 
 ### PostgreSQL connections and messages
 

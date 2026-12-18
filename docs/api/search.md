@@ -46,9 +46,11 @@ ORDER BY SCORE() DESC
 LIMIT 10;
 ```
 
+Through psql in unaligned mode the result is:
+
 ```text
-d1 | 0.20309236706162034
-d2 | 0.16540512368936092
+"d1"|0.20309236706162034
+"d2"|0.16540512368936092
 ```
 
 Both rows contain “luxury”. The shorter description ranks first. Try

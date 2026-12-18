@@ -23,9 +23,9 @@ decides where the data lives.
 
 ## Start from a program that runs
 
-These guides open with one of the [examples](../../examples/README.md)
-and quote its output. Run any of them from the repository root, for
-example `go run ./examples/embedded`.
+Each row pairs runnable [examples](../../examples/README.md) with the
+guide that explains them. Run one from the repository root, for example
+`go run ./examples/embedded`.
 
 | Example | Guide |
 | --- | --- |
@@ -37,7 +37,7 @@ example `go run ./examples/embedded`.
 | [`rail`](../../examples/rail/main.go), [`graph`](../../examples/graph/main.go) | [Graph queries](sql-graph.md) |
 
 `go test ./examples/... -count=1` compares every program's output with
-the text the guides quote.
+its expected text.
 
 ## Moving between interfaces
 
