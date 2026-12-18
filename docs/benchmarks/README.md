@@ -438,36 +438,43 @@ and scheduler settings.
 GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^BenchmarkLiveRF3Route.*$' -benchmem -benchtime=10000x
 ```
 
-On the same M4 Max, two samples of `aa4db8d48` and one of `d665de5b3`
-gave the following times and bytes per query. All reported fewer than
-one allocation per query. Previously every switch required a search.
+These runs compare `4ba93ffe2` and `8c787e36c` on the same M4 Max.
+Both binaries checked 10,000 results per case. The new search combines
+the first page with each edge leader's strong read and queries owners
+in parallel for later stops. The direct ferry takes one round. The
+three-leg metro takes three. The old search needed three and seven rounds
+respectively because it waited for both owners in sequence after the
+initial barriers.
 
-| Local RF3 query | Previous time | Current time | Previous bytes | Current bytes |
+| Local RF3 query | Before | After | Before B/op | After B/op |
 | --- | ---: | ---: | ---: | ---: |
-| Repeated, ReadIndex | 168–169 µs | 197 µs | 7–18 | 14 |
-| Changing, ReadIndex | 410–411 µs | 163 µs | 20–22 | 4 |
-| Search, ReadIndex | — | 447 µs | — | 18 |
-| Repeated, authority | 57–61 µs | 58 µs | 4 | 3 |
-| Changing, authority | 306–455 µs | 58 µs | 24–45 | 6 |
-| Search, authority | — | 235 µs | — | 11 |
+| Repeated, ReadIndex | 177 µs | 234 µs | 14 | 14 |
+| Changing, ReadIndex | 203 µs | 205 µs | 8 | 8 |
+| Search, ReadIndex | 444 µs | 279 µs | 20 | 18 |
+| Repeated, authority | 55.6 µs | 54.4 µs | 3 | 3 |
+| Changing, authority | 56.2 µs | 56.1 µs | 4 | 7 |
+| Search, authority | 216 µs | 151 µs | 12 | 12 |
 
-Repeated ReadIndex was slower in the table above. In three additional
-runs per revision, alternating binaries, the median fell from 177 to
-160 µs (ranges 169–232 and 155–160 µs). This remains above a historical
-136 µs median. The forced ReadIndex search also took longer than the old
-alternating query. The largest gain comes from reusing a checked answer.
+Repeated ReadIndex was slower in this sample. Three further runs per
+revision, alternating binaries, gave medians of 186 µs before and 183 µs
+after. The ranges overlapped (174–194 and 169–226 µs). Neither reached
+the historical 136 µs median.
+
+All six cases rounded to 0 allocs/op. Warm allocation profiles still
+showed heap activity in Raft and RPC channel waits, TLS and timers.
+A one-off query can also allocate the per-owner page buffers.
 
 To isolate a renewal, run
 `go test ./internal/raftauthority -run '^$' -bench '^BenchmarkAuthorityRenewal$' -benchmem`.
-A warm holder and two voters using a manual clock took 1.82 µs with
+A warm holder and two voters using a manual clock took 1.17 µs with
 zero bytes and zero allocations. This excludes scheduling, TLS and
 network delivery. End-to-end counters include those costs.
 
 #### Across three Linux guests
 
 Run the [clock fault matrix](../../.github/workflows/clock-fault-matrix.yml)
-and open the four `guest-graph` logs. The jobs alternate ferry and metro
-1,000 times and check the route and cost on every query. Each guest
+and open the six `guest-graph` logs. Each job checks 1,000 routes and
+costs, either repeating metro or alternating ferry and metro. Each guest
 hosts a voter for each of three groups. The fixture checks that each
 guest leads one group before the benchmark starts. The guests have
 separate kernels and disks on one physical runner. Only the gateway
@@ -476,11 +483,14 @@ The other two heaps are excluded.
 
 | Workload | ReadIndex | Authority |
 | --- | ---: | ---: |
-| [Previous alternating routes](https://github.com/thesyncim/vibedb/actions/runs/50341674632) | 16.57 ms, 38 B | 13.99 ms, 277 B |
-| [Changing](https://github.com/thesyncim/vibedb/actions/runs/50344578730) | 8.08 ms, 45 B | 3.87 ms, 33 B |
-| [Search](https://github.com/thesyncim/vibedb/actions/runs/50344578730) | 15.31 ms, 39 B | 13.00 ms, 39 B |
+| [Previous changing](https://github.com/thesyncim/vibedb/actions/runs/50344578730) | 8.08 ms, 45 B | 3.87 ms, 33 B |
+| [Previous search](https://github.com/thesyncim/vibedb/actions/runs/50344578730) | 15.31 ms, 39 B | 13.00 ms, 39 B |
+| [Repeated](https://github.com/thesyncim/vibedb/actions/runs/50347439609) | 11.89 ms, 50 B | 2.97 ms, 42 B |
+| [Changing](https://github.com/thesyncim/vibedb/actions/runs/50347439609) | 6.18 ms, 47 B | 1.93 ms, 46 B |
+| [Search](https://github.com/thesyncim/vibedb/actions/runs/50347439609) | 14.24 ms, 56 B | 7.25 ms, 53 B |
 
-All six counters averaged less than one allocation per query.
+The new searches took less time but used more bytes per query.
+All six current counters averaged less than one allocation per query.
 The jobs use different runners. Compare the allocation counts separately
 from wall time. The authority job also checks for actual grant-backed
 reads. The [partition jobs](../operations/node-failure.md) test leader

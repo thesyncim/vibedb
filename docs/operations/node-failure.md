@@ -106,7 +106,7 @@ checks that the isolated former leader refuses the read. The shorter
 test grant affects election time. Do not extrapolate these timings to
 a cluster using five-second grants.
 
-Separate `guest-graph` jobs measure [changing routes](../benchmarks/README.md#compare-the-airport-trip)
+Six `guest-graph` jobs measure [repeated routes, filter changes and fresh searches](../benchmarks/README.md#compare-the-airport-trip)
 on healthy guests with the same two read policies. Use the partition
 jobs to check isolation and recovery. The graph jobs time steady reads
 with one group leader on each guest at the start.

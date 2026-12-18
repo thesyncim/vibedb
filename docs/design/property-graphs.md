@@ -81,18 +81,31 @@ applied indexes. They share space for 32 stops, their edge IDs and
 answer fits only by itself, it replaces the previous set. Larger routes
 and graphs with a declared predicate run a fresh search.
 
-Each statement checks the catalog and access rights, then asks every
-previously visited group for a fresh read barrier in parallel. Matching
-indexes prove the saved answers were valid when the statement began.
-The gateway can then return any matching path, cost or edge sequence.
-For example, after computing both metro and ferry routes, switching
-between them takes three group barriers and no edge reads.
+Each statement checks the catalog and access rights, then contacts every
+previously visited group in parallel. Each group must confirm the same
+applied index with a fresh strong read. This proves the saved answers
+were valid when the statement began. Once the gateway knows both metro
+and ferry routes, switching between them takes three group barriers and
+no edge reads.
 
-A new filter still walks the edges at those exact indexes. A previous
-successful path can prove its endpoints exist. Visiting a new group
-requires another overlap check at the end. An index change invalidates
-the entire set. A failed barrier stops the query. No read permit survives
-between statements.
+### Search with a different filter
+
+Suppose the previous route reached the airport by metro. A ferry search
+between the same stops still needs a new walk. The gateway asks each
+edge leader for its first page **during** the strong read. It checks the
+vertex group at the same time. A direct ferry can finish in that one
+round. For a longer trip, each settled stop needs another round of
+parallel edge reads at the confirmed indexes.
+
+The gateway waits for all replies and processes them in shard order.
+A changed index discards the pages and saved answers. A failed read
+stops the query. No read permit survives between statements.
+
+This shortcut requires a previous successful path, a weighted search
+and a confirmed index for every edge owner. Each owner gets a 2 KiB
+first page. These buffers and their request state must fit in half the
+page budget. The other half covers continuations. If the buffers would
+exceed that allowance, the gateway reads one owner at a time.
 
 ### Read replicated indexes today
 
@@ -107,7 +120,7 @@ source index change in the same replicated apply step.
 2. Send up to 64 source IDs for distance or one settled vertex for
    Dijkstra to each edge shard. Service ID determines
    ownership, so a busy origin can have departures on every shard.
-3. Read one page of packed destinations at a time, up to 64 KiB. If the
+3. Read packed destinations within a 64 KiB page budget. If the
    reply is incomplete, its trailer identifies the completed sources and
    the first unread edge key. Copy that key before reusing the reply.
 4. For unit costs, check for the destination before adding neighbors.

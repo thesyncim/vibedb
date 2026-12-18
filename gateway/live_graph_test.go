@@ -570,6 +570,29 @@ func TestLiveRF3Route(t *testing.T) {
 	if !rows.Next() || string(rows.Cell(0).JSON()) != "[1,3,4]" || string(rows.Cell(1).JSON()) != "14" || string(rows.Cell(2).JSON()) != "[1,4]" {
 		t.Fatal("wrong weekend route")
 	}
+	rows.Close()
+
+	// Put the only matching airport departure after more than one 2 KiB
+	// page of self loops. The continuation must keep the original floor.
+	var batch strings.Builder
+	batch.WriteString("INSERT INTO services (id,origin,destination,minutes,mode) VALUES ")
+	for id := 1000; id < 1400; id++ {
+		fmt.Fprintf(&batch, "(%d,1,1,1,'night'),", id)
+	}
+	batch.WriteString("(1400,1,4,10,'night')")
+	liveExec(t, db, batch.String())
+	check("ferry", "[1,4]", 25)
+	g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { g.data = original }()
+	prev := counted.continuations.Load()
+	strong = counted.strong.Load()
+	check("night", "[1,4]", 10)
+	if counted.continuations.Load() == prev || counted.strong.Load() != strong+2 {
+		t.Fatal("expected a strong first page per owner followed by a continuation")
+	}
 }
 
 func BenchmarkLiveRF3Route(b *testing.B) {
