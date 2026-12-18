@@ -21,6 +21,24 @@ decides where the data lives.
 | Run a read against my own segment or snapshot | [Go query builder and SQL SELECT](query.md) |
 | Control storage layout, I/O or recovery | [Storage engines](../store.md) |
 
+## Start from a program that runs
+
+Each guide opens with one of the [examples](../../examples/README.md)
+and quotes its output. Run any of them from the repository root, for
+example `go run ./examples/embedded`.
+
+| Example | Guide |
+| --- | --- |
+| [`embedded`](../../examples/embedded/main.go), [`booking`](../../examples/booking/main.go) | [Native sessions](sql.md) |
+| [`transaction`](../../examples/transaction/main.go) | [Transactions](../transactions.md) |
+| [`databasesql`](../../examples/databasesql/main.go) | [database/sql](go-sql.md) |
+| [`search`](../../examples/search/main.go) | [Full-text search](search.md) |
+| [`vectors`](../../examples/vectors/main.go) | [Vector search](vectors.md) |
+| [`rail`](../../examples/rail/main.go), [`graph`](../../examples/graph/main.go) | [Graph queries](sql-graph.md) |
+
+`go test ./examples/... -count=1` compares every program's output with
+the text the guides quote.
+
 ## Moving between interfaces
 
 A native session serves one caller and one open result at a time. Close
