@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"math"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -20,7 +21,8 @@ func windowNullPlacement(desc bool, n sqlast.WindowNullOrder) sqlast.WindowNullO
 	return sqlast.WindowNullsLast
 }
 
-// Keep at most one small block of future rows alongside each sorted page.
+// This threshold chooses between overlapping sort pages and independent
+// forward positions. It does not bound the SQL offset.
 const windowPageLookahead = 64
 
 func windowPageOffset(op sqlast.Operand) (int, bool) {
@@ -28,7 +30,7 @@ func windowPageOffset(op sqlast.Operand) (int, bool) {
 		return 0, false
 	}
 	n, err := strconv.Atoi(op.Text)
-	return n, err == nil && n >= 0 && n <= windowPageLookahead
+	return n, err == nil && n >= 0
 }
 
 // CanPageWindow admits one shared sort and functions whose answer needs
@@ -79,7 +81,10 @@ func (s *Statement) CanPageWindow() bool {
 			return false
 		}
 		f := x.Spec.Frame
-		if f.Explicit && (f.Unit != sqlast.WindowFrameRows || f.Start.Kind != sqlast.WindowUnboundedPreceding || f.End.Kind != sqlast.WindowCurrentRow && f.End.Kind != sqlast.WindowFollowing) {
+		if f.Explicit && (f.Unit != sqlast.WindowFrameRows || f.Start.Kind != sqlast.WindowUnboundedPreceding || f.End.Kind != sqlast.WindowCurrentRow && f.End.Kind != sqlast.WindowFollowing && f.End.Kind != sqlast.WindowUnboundedFollowing) {
+			return false
+		}
+		if f.Explicit && f.End.Kind == sqlast.WindowUnboundedFollowing && np+len(spec.OrderBy) == 0 {
 			return false
 		}
 		if f.Explicit && f.End.Kind == sqlast.WindowFollowing {
@@ -129,6 +134,7 @@ type WindowPages struct {
 	state            []pageWindowColumn
 	lookahead        int
 	ends             []int
+	future           []futureWindow
 }
 type pageWindowColumn struct {
 	input          int
@@ -183,10 +189,22 @@ func (a *WindowPages) bind(s *Statement, e *Exec, args []any) error {
 			if fn.hasDefault {
 				st.fallback = cellFromScalar(fn.defaultVal)
 			}
-		} else if x.Spec.Frame.End.Kind == sqlast.WindowFollowing {
-			st.ahead, _ = windowPageOffset(x.Spec.Frame.End.Offset)
+		} else if sqlWindowFunctionUsesFrame(x.Kind) && x.Kind != sqlast.WindowFirstValue {
+			switch x.Spec.Frame.End.Kind {
+			case sqlast.WindowFollowing:
+				st.ahead, _ = windowPageOffset(x.Spec.Frame.End.Offset)
+			case sqlast.WindowUnboundedFollowing:
+				st.ahead = math.MaxInt
+			}
 		}
-		a.lookahead = max(a.lookahead, st.ahead)
+		if st.ahead > windowPageLookahead {
+			a.sorted.seekable = true
+		} else {
+			a.lookahead = max(a.lookahead, st.ahead)
+		}
+	}
+	if a.sorted.seekable && len(a.future) == 0 {
+		a.prepareFuture()
 	}
 	lim, err := normalizeAggregateBytes(e.Options)
 	if err != nil {
@@ -343,6 +361,11 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 		a.rank = a.row
 	}
 	w := &e.Workspace
+	for i := range a.future {
+		if err := a.future[i].advance(a, e, partition, np); err != nil {
+			return err
+		}
+	}
 	for i, col := range a.owner.tree.Columns {
 		st := &a.state[i]
 		var v Cell
@@ -350,13 +373,8 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 			v = in.Columns[st.input].Cells[row]
 		}
 		if x := col.Window; x != nil {
-			if partition {
-				if st.acc.num != nil {
-					st.acc.num.reset()
-				}
-				st.acc = aggAcc{num: st.acc.num, lease: st.acc.lease}
-				st.held = nullCell()
-				st.through = 0
+			if partition && st.ahead <= windowPageLookahead {
+				st.resetPartition()
 			}
 			switch x.Kind {
 			case sqlast.WindowRowNumber:
@@ -367,11 +385,17 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 				v = w.countCell(a.dense)
 			case sqlast.WindowLead:
 				v = st.fallback
-				if st.ahead == 0 || row+st.ahead < a.ends[row] {
+				if st.ahead > windowPageLookahead {
+					if st.through-a.row == st.ahead {
+						v = e.Result.ownFileCell(st.held)
+					}
+				} else if st.ahead == 0 || row+st.ahead < a.ends[row] {
 					v = in.Columns[st.input].Cells[row+st.ahead]
 				}
 			case sqlast.WindowLastValue:
-				if st.ahead > 0 {
+				if st.ahead > windowPageLookahead {
+					v = e.Result.ownFileCell(st.held)
+				} else if st.ahead > 0 {
 					v = in.Columns[st.input].Cells[min(row+st.ahead, a.ends[row]-1)]
 				}
 			case sqlast.WindowLag:
@@ -391,7 +415,7 @@ func (a *WindowPages) write(e *Exec, in *Result, row int) error {
 				// Advance each accumulator once per input row, including when
 				// the following frame crosses a page or clips at a partition end.
 				end := a.row
-				if st.ahead > 0 {
+				if st.ahead > 0 && st.ahead <= windowPageLookahead {
 					end += min(st.ahead, a.ends[row]-row-1)
 				}
 				for st.through < end {
@@ -441,7 +465,15 @@ func (a *WindowPages) discard() {
 
 // Close invalidates the receiver and returns bounded private buffers to its plan.
 func (a *WindowPages) Close() error {
-	if err := a.sorted.ResetForReuse(128 << 10); err != nil {
+	var cleanup error
+	for i := range a.future {
+		f := &a.future[i]
+		if f.reader != nil {
+			cleanup = errors.Join(cleanup, f.reader.file.Close())
+		}
+		*f = futureWindow{cols: f.cols}
+	}
+	if err := errors.Join(cleanup, a.sorted.ResetForReuse(128<<10)); err != nil {
 		return err
 	}
 	w := a.owner.window()

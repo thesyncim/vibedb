@@ -5,13 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 // EncodePromotionRoutines freezes the exact RF3 payloads before fencing the
@@ -23,13 +23,13 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 	if len(jobID) != 64 {
 		return nil, ErrReplicatedCatalog
 	}
-	rows := make(map[string]json.RawMessage, len(definitions)+len(triggers))
+	rows := make(map[string][]byte, len(definitions)+len(triggers))
 	for name, spec := range definitions {
 		if name == "" || strings.ContainsRune(name, 0) || spec.Name != name || spec.Schema != "" || spec.ReturnType != "void" || strings.ToLower(name) != name {
 			return nil, ErrReplicatedCatalog
 		}
 		digest := sha256.Sum256([]byte(jobID + name))
-		raw, err := json.Marshal(procedureRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Spec: &spec})
+		raw, err := vibejson.Marshal(&procedureRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Spec: &spec})
 		if err != nil {
 			return nil, err
 		}
@@ -47,7 +47,7 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 		}
 		key := triggerStorePrefix + name
 		digest := sha256.Sum256([]byte(jobID + key))
-		raw, err := json.Marshal(triggerFunctionRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Body: body})
+		raw, err := vibejson.Marshal(&triggerFunctionRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Body: body})
 		if err != nil {
 			return nil, err
 		}
@@ -56,7 +56,21 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 		}
 		rows[key] = raw
 	}
-	return json.Marshal(rows)
+	// Promotion witnesses hash the exact object bytes, including key order.
+	out := []byte{'{'}
+	for i, name := range slices.Sorted(maps.Keys(rows)) {
+		if i != 0 {
+			out = append(out, ',')
+		}
+		key, err := vibejson.Marshal(&name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, key...)
+		out = append(out, ':')
+		out = append(out, rows[name]...)
+	}
+	return append(out, '}'), nil
 }
 
 // RegisterPromotionRoutines runs before admitting any SQL session. The
@@ -85,15 +99,21 @@ func (a *ReplicatedCatalogAuthority) RegisterPromotionRoutines(ctx context.Conte
 	if done, err := complete(); err != nil || done {
 		return err
 	}
-	var rows map[string]json.RawMessage
-	if json.Unmarshal(raw, &rows) != nil || len(rows) == 0 {
+	rows := make(map[string][]byte)
+	if err := vibejson.EachObject(raw, func(name string, value vibejson.RawValue) error {
+		if _, exists := rows[name]; exists {
+			return ErrReplicatedCatalog
+		}
+		rows[name] = value.Src
+		return nil
+	}); err != nil || len(rows) == 0 {
 		return ErrReplicatedCatalog
 	}
 	names := slices.Sorted(maps.Keys(rows))
 	for _, name := range names {
 		if fn, ok := strings.CutPrefix(name, triggerStorePrefix); ok {
 			var rec triggerFunctionRecord
-			if fn == "" || json.Unmarshal(rows[name], &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != fn {
+			if fn == "" || vibejson.Unmarshal(rows[name], &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != fn {
 				return ErrReplicatedCatalog
 			}
 			if _, err := sqlfunc.CompileTrigger(rec.Body); err != nil {

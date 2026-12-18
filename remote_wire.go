@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
@@ -79,7 +80,7 @@ func (p packet) send(c net.Conn) error {
 }
 func (p *packet) receive(c net.Conn) (byte, packet, error) {
 	if cap(*p) < remoteHeader {
-		*p = make(packet, remoteHeader)
+		*p = make(packet, remoteHeader, 128)
 	}
 	h := (*p)[:remoteHeader]
 	if _, err := io.ReadFull(c, h); err != nil {
@@ -297,9 +298,17 @@ func (p *packet) bind(s *bindSlot) (any, error) {
 // fetchRequest encodes the ordinary v1 direct query without constructing
 // an intermediate SQL string. Quote each embedded identifier delimiter.
 func (p packet) fetchRequest(name string) packet {
+	const prefix = `FETCH ALL FROM "`
+	// Direct request header, SQL length, quoted identifier and argument count.
+	// Keep room for generated names when the first portal has a short name.
+	if n := len(p) + 13 + len(prefix) + len(name) + strings.Count(name, `"`); cap(p) < n {
+		buf := make(packet, len(p), max(n, 64))
+		copy(buf, p)
+		p = buf
+	}
 	p = p.uint(0)
 	start := len(p)
-	p = append(p.uint(0), `FETCH ALL FROM "`...)
+	p = append(p.uint(0), prefix...)
 	for i := 0; i < len(name); i++ {
 		p = append(p, name[i])
 		if name[i] == '"' {

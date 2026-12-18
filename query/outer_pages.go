@@ -9,11 +9,12 @@ import (
 // OuterPage records which rows of one preserved input page matched an
 // ON condition across all opposite pages. It never retains document data.
 type OuterPage struct {
-	Right   bool // hold the right input fixed instead of the left
-	Anti    bool // second pass of a full join emits only unmatched rows
-	matched uint64
-	probed  uint64
-	final   bool
+	Right           bool // hold the right input fixed instead of the left
+	Anti            bool // second pass of a full join emits only unmatched rows
+	EmitProbeMisses bool // FULL join with the entire fixed input present
+	matched         uint64
+	probed          uint64
+	final           bool
 }
 
 // RunInto emits matches while probing. Set final on the last opposite
@@ -38,7 +39,7 @@ func (o *OuterPage) accept(l, r int) bool {
 		l, r = r, l
 	}
 	if l < 0 {
-		return false
+		return o.EmitProbeMisses
 	}
 	bit := uint64(1) << uint(l)
 	if r < 0 {

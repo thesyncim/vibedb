@@ -22,6 +22,7 @@ import (
 type statementRelationJoin struct {
 	outerPage  *OuterPage
 	multiPages []MultiOuterPage
+	pagePairs  int
 	owner      *Statement
 	operands   []relationJoinOperand
 	sources    []relationJoinSource
@@ -860,6 +861,9 @@ func (j *statementRelationJoin) runStage(
 ) (charge int64, pairs int, buildRows int, buildRight bool, hashed bool, err error) {
 	if left == nil || right == nil {
 		return 0, 0, 0, true, false, fmt.Errorf("query: generalized join has an unbound operand")
+	}
+	if j.pagePairs > 0 && max(1, left.rows) > j.pagePairs/max(1, right.rows) {
+		return 0, 0, 0, true, false, errSplitJoinPage
 	}
 	pairLimit, err := normalizeJoinPairBytes(options)
 	if err != nil {

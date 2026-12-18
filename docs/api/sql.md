@@ -164,7 +164,10 @@ func readReport(ctx context.Context, db vibedb.DB, visit func(int, *vibedb.Curso
 }
 ```
 
-The native TCP client requests each subsequent set separately. The Go
+A procedure finishes building its cursor snapshot at `OPEN`. Eligible
+[local cursor queries](../reference/sql.md#cursors-records-and-output-parameters)
+read their sources in pages. The native TCP client requests each subsequent
+set separately. The Go
 SQL adapter provides `sql.Rows.NextResultSet()` and reports errors through
 `rows.Err()`. Closing the result early leaves unfetched cursors available
 until the transaction ends. For incremental reads within a single large

@@ -29,7 +29,7 @@ func openSpilledPortal(t testing.TB, n int) *PortalRegistry {
 		t.Fatal(err)
 	}
 	p := &s.slots[0]
-	if !src.closed || p.spill == nil || p.rowCount != n || p.cells != nil || p.data != nil {
+	if !src.closed || p.spill == nil || !p.spill.Spilled() || p.rowCount != n || p.cells != nil || p.data != nil {
 		t.Fatal("expected detached disk projection")
 	}
 	var locals [1]sqlfunc.Value
@@ -122,5 +122,31 @@ func TestProcedurePortalSpillLateError(t *testing.T) {
 	}
 	if _, err := src.spool.Row(0); err == nil {
 		t.Fatal("spool was not closed")
+	}
+}
+
+// BenchmarkProcedurePortalOpen includes source consumption, any temporary
+// file creation and writes, and cleanup. Each iteration starts a fresh call.
+func BenchmarkProcedurePortalOpen(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{{"small", 2}, {"medium", 1000}, {"spill", 20000}} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := b.Context()
+			var src spillSource
+			b.ReportAllocs()
+			for b.Loop() {
+				var s ProcedureCursors
+				src = spillSource{limit: tc.n}
+				if err := s.OpenCursor(ctx, 1, []string{"id"}, &src); err != nil {
+					b.Fatal(err)
+				}
+				if s.slots[0].rowCount != tc.n || !src.closed || (s.slots[0].spill != nil && s.slots[0].spill.Spilled()) != (tc.name == "spill") {
+					b.Fatal("invalid snapshot")
+				}
+				s.ResetCursors()
+			}
+		})
 	}
 }

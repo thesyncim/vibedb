@@ -118,6 +118,10 @@ schema can be piped first instead:
   pg_dump --data-only ...; } | vibedb import --bulk --db new.vdb -
 ```
 
+Install foreign keys before creating triggers on the same table. Adding a
+foreign key after a trigger raises a dependency error (`2BP01`). Bulk
+replay preserves the original statement order.
+
 In `--bulk` mode the importer treats post-data statements by kind:
 
 - `ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY` runs when it arrives. On

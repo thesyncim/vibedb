@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -28,6 +29,21 @@ func TestProcedurePromotionCrashAndRetry(t *testing.T) {
 	var rows map[string]json.RawMessage
 	if err = json.Unmarshal(image, &rows); err != nil {
 		t.Fatal(err)
+	}
+	// The witness covers exact bytes. A retry across a codec upgrade
+	// must produce the same image, including escaped keys and SQL text.
+	legacy := make(map[string]any)
+	for name, spec := range defs {
+		digest := sha256.Sum256([]byte(strings.Repeat("a", 64) + name))
+		legacy[name] = procedureRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Spec: &spec}
+	}
+	for name, body := range triggers {
+		key := triggerStorePrefix + name
+		digest := sha256.Sum256([]byte(strings.Repeat("a", 64) + key))
+		legacy[key] = triggerFunctionRecord{Version: 1, Name: name, Mutation: [16]byte(digest[:16]), Body: body}
+	}
+	if want, err := json.Marshal(legacy); err != nil || !bytes.Equal(image, want) {
+		t.Fatalf("changed promotion bytes: %s vs %s (%v)", image, want, err)
 	}
 	// Simulate exit between the first successful proposal and the next.
 	if ok, err := auth.SwapProcedure(ctx, "a", nil, rows["a"]); !ok || err != nil {

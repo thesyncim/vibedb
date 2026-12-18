@@ -583,11 +583,11 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		highestLive = maxOverflowEnd
 		overflowDriven = true
 	}
-	// Ensure a low hole can actually hold the primary root (64 KiB for a catalog
+	// Ensure a low hole can actually hold the primary root (the actual catalog
 	// root, or the direct leaf itself) or target leaf.
 	needBytes := uint64(target.Ref.Length)
 	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryCatalog {
-		needBytes = max(needBytes, uint64(storeio.GlobalTabletCatalogRootBytes))
+		needBytes = max(needBytes, uint64(state.root.PrimaryRoot.Length))
 	}
 	if overflowDriven {
 		needBytes = uint64(c.options.PageSize)

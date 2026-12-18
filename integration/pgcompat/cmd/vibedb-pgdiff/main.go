@@ -23,6 +23,10 @@ func main() {
 }
 
 func run(args []string) int {
+	return runWith(args, pgdiff.Run)
+}
+
+func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdiff.Report, error)) int {
 	fs := flag.NewFlagSet("vibedb-pgdiff", flag.ContinueOnError)
 	vibedbDSN := fs.String("vibedb-dsn", os.Getenv("VIBEDB_PGDIFF_VIBEDB_DSN"), "VibeDB PostgreSQL-wire DSN (or VIBEDB_PGDIFF_VIBEDB_DSN)")
 	postgresDSN := fs.String("postgres-dsn", os.Getenv("VIBEDB_PGDIFF_PG_DSN"), "PostgreSQL 18.6 DSN (or VIBEDB_PGDIFF_PG_DSN)")
@@ -74,7 +78,7 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	report, err := pgdiff.Run(ctx, cfg)
+	report, err := compare(ctx, cfg)
 	if *jsonReportPath != "" && report != nil {
 		if writeErr := writeJSONReport(*jsonReportPath, report); writeErr != nil {
 			fmt.Fprintf(os.Stderr, "vibedb-pgdiff: write json report: %v\n", writeErr)

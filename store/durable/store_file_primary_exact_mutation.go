@@ -1511,6 +1511,15 @@ func (c *Table) prepareStructuralExactLocked(
 	)
 }
 
+// lowExactSink selects low-offset placement for rewritten exact pages.
+// Primary leaf relocation cannot move an index page pinning the file tail.
+// The embedded transaction still owns every allocation and retirement.
+type lowExactSink struct{ *storeio.WriteTransaction }
+
+func (s lowExactSink) Allocate(kind storeio.PageKind, length uint32, logicalID uint64) (storeio.TransactionPage, error) {
+	return s.AllocateLow(kind, length, logicalID)
+}
+
 // stagePrimaryExactPagesLocked persists the exact indexes inside tx and
 // returns the new PagePrimaryExactRoot ref: it writes packs for consecutive
 // dirty leaves (carried leaves keep the pack their ref names — the O(dirty
@@ -1582,6 +1591,13 @@ func (c *Table) stagePrimaryExactPagesLocked(
 		}
 	}
 
+	// Match the allocator's bounded best-fit search. Do not scan a large
+	// free list or change placement for capacity-sealed stores.
+	var sink exactTransactionSink = tx
+	if c.options.PhysicalCapacityBytes == 0 && state.fileEnd >= tailReclaimMinFileBytes && len(c.reusable) <= 64 &&
+		tailRelocateThresholdMet(c.totalReusableBytesLocked(), state.fileEnd) {
+		sink = lowExactSink{tx}
+	}
 	var localRoots [8]storeio.PrimaryExactRootEntry
 	rootEntries := localRoots[:0]
 	if len(exact) > cap(rootEntries) {
@@ -1596,7 +1612,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 			continue
 		}
 		staged, err := stagePackedExactLeaves(
-			tx, pageSize, maxPageSize, uint32(indexID),
+			sink, pageSize, maxPageSize, uint32(indexID),
 			resident.leaves, stagedScratch[:0], &c.exactPackEncoder,
 			&c.exactPackWire,
 		)
@@ -1605,7 +1621,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 		}
 		stagedScratch = staged[:0]
 		catalogRef, pages, err := stagePrimaryExactCatalog(
-			tx, pageSize, maxPageSize, staged, resident.catalog[:0],
+			sink, pageSize, maxPageSize, staged, resident.catalog[:0],
 		)
 		if err != nil {
 			return storeio.PageRef{}, err
@@ -1615,7 +1631,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 			Catalog: catalogRef, LeafCount: uint32(len(staged)),
 		}
 	}
-	rootPage, err := tx.Allocate(storeio.PagePrimaryExactRoot, pageSize, 0)
+	rootPage, err := sink.Allocate(storeio.PagePrimaryExactRoot, pageSize, 0)
 	if err != nil {
 		return storeio.PageRef{}, err
 	}

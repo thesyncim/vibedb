@@ -54,6 +54,8 @@ type OrderedPages struct {
 	levels        []uint8
 	merge         *rowHeap
 	started       bool
+	seekable      bool
+	sortedRun     spillRun
 	at, skip      int
 	budget        PageBudget
 }
@@ -236,6 +238,23 @@ func (o *OrderedPages) next(e *Exec, n, extra int) (Cursor, bool, error) {
 			runs, err := o.manager.reduceRowRuns(o.p, o.runs)
 			if err != nil {
 				return Cursor{}, false, err
+			}
+			// A distant window offset needs its own sequential position.
+			// Share a single sorted file instead of a heap per position.
+			if o.seekable {
+				if len(runs) > 1 {
+					run, err := o.manager.mergeRowRuns(o.p, runs)
+					if err != nil {
+						return Cursor{}, false, err
+					}
+					for _, old := range runs {
+						if err := o.manager.remove(old); err != nil {
+							return Cursor{}, false, err
+						}
+					}
+					runs = append(runs[:0], run)
+				}
+				o.sortedRun = runs[0]
 			}
 			o.merge, err = openRowHeap(o.p, runs)
 			if err != nil {

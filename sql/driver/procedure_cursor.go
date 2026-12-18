@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
@@ -18,8 +19,16 @@ type ProcedureCursors struct {
 	bytes    int64
 }
 
+type portalPrefix struct {
+	cells [256]query.Cell
+	data  [4096]byte
+}
+
+var portalPrefixes = sync.Pool{New: func() any { return new(portalPrefix) }}
+
 type procedurePortal struct {
-	spill               *query.PortalSpool
+	prefix              *portalPrefix
+	spill, spareSpool   *query.PortalSpool
 	rowCount            int
 	namebuf             []byte
 	schema              []query.OutputColumn
@@ -48,16 +57,28 @@ func (p *procedurePortal) Cell(i int) query.Cell {
 	return p.cells[(p.position-1)*len(p.columns)+i]
 }
 func (p *procedurePortal) Next() bool { p.position++; return p.position <= p.rowCount }
+func (p *procedurePortal) releasePrefix() {
+	if p.prefix != nil {
+		clear(p.prefix.cells[:])
+		portalPrefixes.Put(p.prefix)
+		p.prefix = nil
+		p.cells = nil
+		p.data = nil
+	}
+}
+
 func (p *procedurePortal) Close() error {
+	p.releasePrefix()
 	var err error
 	if p.spill != nil {
 		err = p.spill.Close()
+		p.spareSpool = p.spill
 		p.cells = nil
 	}
 	clear(p.columns)
 	clear(p.cells)
 	clear(p.schema)
-	*p = procedurePortal{namebuf: p.namebuf[:0], schema: p.schema[:0], columns: p.columns[:0], cells: p.cells[:0], data: p.data[:0]}
+	*p = procedurePortal{spareSpool: p.spareSpool, namebuf: p.namebuf[:0], schema: p.schema[:0], columns: p.columns[:0], cells: p.cells[:0], data: p.data[:0]}
 	if cap(p.namebuf) > 256 || cap(p.schema) > 64 || cap(p.cells)*64+cap(p.data)+cap(p.columns)*16 > 64<<10 {
 		*p = procedurePortal{}
 	}
@@ -119,56 +140,97 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 	}
 	p.columns = append(p.columns, columns...)
 	p.schema = append(p.schema, schema...)
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
+	if pages, ok := rows.(interface {
+		drain(*procedurePortal, int64, int64) error
+	}); ok {
+		if err := pages.drain(p, limit, metadata); err != nil {
 			return err
 		}
-		start := len(p.cells)
-		for i := range columns {
-			cell := rows.Cell(i)
-			p.cells = append(p.cells, cell)
-			if p.spill == nil {
-				p.bytes += 64 + query.OwnedCellBytes(cell)
-			}
-		}
-		p.rowCount++
-		if p.spill != nil {
-			if err := p.spill.Append(p.cells); err != nil {
+	} else {
+		for rows.Next() {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			p.cells = p.cells[:0]
-			continue
-		}
-		if p.bytes > limit {
-			p.spill, err = query.NewPortalSpool(len(columns))
-			if err != nil {
+			if err := p.appendRow(rows, limit, metadata); err != nil {
 				return err
 			}
-			for base := 0; base < len(p.cells); base += len(columns) {
-				if err := p.spill.Append(p.cells[base : base+len(columns)]); err != nil {
-					return err
-				}
-			}
-			p.bytes = metadata
-			p.cells = make([]query.Cell, 0, len(columns))
-			p.data = nil
-			continue
-		}
-		for i := start; i < len(p.cells); i++ {
-			cell := p.cells[i]
-			payload := query.OwnedCellBytes(cell)
-			// Cells point into their arena. Growing via append would copy
-			// earlier bytes while still pinning every previous backing array.
-			if int(payload) > cap(p.data)-len(p.data) {
-				p.data = make([]byte, 0, max(int(payload), min(64<<10, max(256, cap(p.data)*2))))
-			}
-			p.cells[i], p.data = query.OwnCellInto(p.data, cell)
 		}
 	}
 	if p.spill != nil {
+		p.releasePrefix()
 		p.cells = nil
 		return p.spill.Seal()
 	}
+	return nil
+}
+
+func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) error {
+	columns := p.columns
+	start := len(p.cells)
+	if p.spill == nil && start+len(columns) > cap(p.cells) {
+		if cap(p.cells) == 0 && len(columns) <= 2 && p.spareSpool == nil {
+			small := new(struct {
+				cells [4]query.Cell
+				data  [64]byte
+			})
+			p.cells = small.cells[:0]
+			p.data = small.data[:0]
+		} else if p.prefix == nil && start+len(columns) <= 256 {
+			p.prefix = portalPrefixes.Get().(*portalPrefix)
+			p.cells = append(p.prefix.cells[:0], p.cells...)
+			p.data = p.prefix.data[:0]
+		}
+	}
+	onDisk := p.spill != nil && p.spill.Spilled()
+	for i := range columns {
+		cell := rows.Cell(i)
+		p.cells = append(p.cells, cell)
+		if !onDisk {
+			p.bytes += 64 + query.OwnedCellBytes(cell)
+		}
+	}
+	p.rowCount++
+	// Keep tiny snapshots directly addressable. Longer ones are encoded
+	// once, in pointer-free blocks that become the file prefix on spill.
+	if p.spill == nil && (p.bytes > limit || len(p.cells)+len(columns) > 256 || p.bytes-metadata > 24<<10) {
+		// Reuse only the cleared header. Prefix blocks return to their
+		// pool on Close and large row buffers are never retained.
+		spool := p.spareSpool
+		if spool == nil {
+			spool = new(query.PortalSpool)
+		}
+		if err := spool.Init(len(columns)); err != nil {
+			return err
+		}
+		p.spill, p.spareSpool = spool, nil
+	}
+	if p.spill != nil {
+		if !onDisk && p.bytes > limit {
+			if err := p.spill.Spill(); err != nil {
+				return err
+			}
+			p.bytes = metadata
+		}
+		for base := 0; base < len(p.cells); base += len(columns) {
+			if err := p.spill.Append(p.cells[base : base+len(columns)]); err != nil {
+				return err
+			}
+		}
+		p.cells = p.cells[:0]
+		p.data = nil
+		return nil
+	}
+	for i := start; i < len(p.cells); i++ {
+		cell := p.cells[i]
+		payload := query.OwnedCellBytes(cell)
+		// Cells point into their arena. Growing via append would copy
+		// earlier bytes while still pinning every previous backing array.
+		if int(payload) > cap(p.data)-len(p.data) {
+			p.data = make([]byte, 0, max(int(payload), min(64<<10, max(256, cap(p.data)*2))))
+		}
+		p.cells[i], p.data = query.OwnCellInto(p.data, cell)
+	}
+
 	return nil
 }
 

@@ -1106,6 +1106,21 @@ func TestErrorClassification(t *testing.T) {
 	}
 }
 
+func TestMissingProcedureMatchesDatabaseSQL(t *testing.T) {
+	db, err := stdsql.Open("vibedb", filepath.Join(t.TempDir(), "missing.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const call = "CALL refresh_docs()"
+	_, err = db.Exec(call)
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) || state.SQLState() != "42883" {
+		t.Fatalf("missing procedure: %v", err)
+	}
+	expectError(t, connectSQLCatalog(t).query(call), state.SQLState())
+}
+
 func TestUnsupportedSQLTaxonomyMatchesDatabaseSQL(t *testing.T) {
 	db, err := stdsql.Open("vibedb", filepath.Join(t.TempDir(), "unsupported.vdb"))
 	if err != nil {

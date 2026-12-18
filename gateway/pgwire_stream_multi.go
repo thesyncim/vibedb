@@ -40,6 +40,7 @@ type streamMultiInput struct {
 	width  int
 	replay joinReplay
 	active bool
+	direct bool
 	kind   sqlast.JoinKind
 }
 
@@ -49,6 +50,7 @@ type streamMultiState struct {
 	names                []query.NamedSnapshot
 	plan                 *query.Statement
 	owns, done, reusable bool
+	prefetched           bool
 }
 
 var multiStatePool = sync.Pool{New: func() any { return new(streamMultiState) }}
@@ -170,6 +172,14 @@ func (s *distributedRowStream) nextMulti() (query.Cursor, bool, error) {
 		return query.Cursor{}, false, nil
 	}
 	j.reusable = false
+	// A repeated table that fits in one page needs only one source read.
+	// Let each alias borrow the same immutable snapshot and avoid replay
+	// and unmatched-row passes when the stage cardinalities permit it.
+	if !s.evaluated && len(j.pages) != 0 && j.owns {
+		if cur, complete, err := s.completeSelfJoin(); complete || err != nil {
+			return cur, complete, err
+		}
+	}
 	ok, err := s.advanceMulti(len(j.inputs) - 1)
 	if err != nil {
 		return query.Cursor{}, false, err
@@ -207,6 +217,36 @@ func (s *distributedRowStream) nextMulti() (query.Cursor, bool, error) {
 	return cur, true, nil
 }
 
+func (s *distributedRowStream) completeSelfJoin() (query.Cursor, bool, error) {
+	j := s.multi
+	from := s.stmt.tree.From
+	for i := 1; i < len(from); i++ {
+		if from[i].Name != from[0].Name {
+			return query.Cursor{}, false, nil
+		}
+	}
+	if _, err := s.advanceMulti(0); err != nil {
+		return query.Cursor{}, false, err
+	}
+	j.prefetched = true
+	if len(j.inputs[0].scan.shards) > 0 {
+		return query.Cursor{}, false, nil
+	}
+	for i := 1; i < len(j.names); i++ {
+		j.names[i].Snapshot = j.names[0].Snapshot
+	}
+	src := query.FromNamedSnapshots(j.names, j.plan.Table())
+	cur, ok, err := j.plan.TryCompleteJoinPage(&s.exec, src, s.args, readPageRows*readPageRows)
+	if err != nil || !ok {
+		return query.Cursor{}, false, err
+	}
+	if err = s.budget.Admit(&s.exec.Result); err != nil {
+		return query.Cursor{}, false, err
+	}
+	j.done, j.reusable, s.evaluated = true, true, true
+	return cur, true, nil
+}
+
 // advanceMulti keeps each prefix fixed until all its probes finish.
 // A missing input still produces an empty batch so later RIGHT/FULL stages
 // can preserve their rows. Replay ordinals stay stable across prefix changes.
@@ -216,13 +256,17 @@ func (s *distributedRowStream) advanceMulti(i int) (bool, error) {
 	var ok bool
 	var err error
 	if i == 0 {
+		if j.prefetched {
+			j.prefetched = false
+			return true, nil
+		}
 		ok, err = r.scan.readPageSize(r.width)
 		if !ok && s.evaluated {
 			return false, err
 		}
 	} else {
 		if !r.active {
-			if r.replay.anti {
+			if r.replay.anti || r.direct {
 				return false, nil
 			}
 			prefix, err := s.advanceMulti(i - 1)
@@ -242,28 +286,38 @@ func (s *distributedRowStream) advanceMulti(i int) (bool, error) {
 				}
 				r.replay.anti = true
 			}
+			// When every prefix relation fits its first page, no future
+			// prefix can match a right row. Emit unmatched rows directly
+			// and skip both the replay log and the final anti pass.
+			prev := &j.inputs[i-1]
+			r.direct = !s.evaluated && (i == 1 && len(prev.scan.shards) == 0 || prev.direct && !prev.active)
 			r.replay.rewind()
 			if len(j.pages) != 0 {
-				j.pages[i] = query.MultiOuterPage{Anti: r.replay.anti}
+				j.pages[i] = query.MultiOuterPage{Anti: r.replay.anti || r.direct}
 			}
 		}
-		for {
-			ok, err = r.replay.read(&r.scan, r.width)
-			if err != nil {
-				return false, err
+		if r.direct {
+			ok, err = r.scan.readPageSize(r.width)
+			r.active = ok && len(r.scan.shards) > 0
+		} else {
+			for {
+				ok, err = r.replay.read(&r.scan, r.width)
+				if err != nil {
+					return false, err
+				}
+				if !r.replay.anti || !ok || r.scan.batch.Snapshot().Len() != 0 {
+					break
+				}
+				// A fully matched anti page contributes no prefix rows.
+				// Skip downstream probes, even for later RIGHT/FULL stages:
+				// those stages preserve their right side on their own pass.
 			}
-			if !r.replay.anti || !ok || r.scan.batch.Snapshot().Len() != 0 {
-				break
+			if r.replay.anti && !ok {
+				r.active = false
+				return false, nil
 			}
-			// A fully matched anti page contributes no prefix rows.
-			// Skip downstream probes, even for later RIGHT/FULL stages:
-			// those stages preserve their right side on their own pass.
+			r.active = ok && !r.replay.done()
 		}
-		if r.replay.anti && !ok {
-			r.active = false
-			return false, nil
-		}
-		r.active = ok && !r.replay.done()
 		if len(j.pages) != 0 {
 			j.pages[i].Final = !r.active
 			j.pages[i].RightMatches = 0

@@ -14,7 +14,7 @@ import (
 )
 
 // The gateway round trips of one fault-free coordinated autocommit write of
-// one row into each of two groups, every one on the request's critical path,
+// one row into each of two groups, including concurrent participant proposals,
 // counting only round trips a member answered for itself (a NotLeader
 // redirect, an outcome-unknown reply or a transport failure is a retry of
 // the same step, not a step). A change that removes round trips lowers
@@ -42,12 +42,12 @@ const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
 	// lifecycle CASes (the execution-pin acquisition and release among
 	// them), payload staging and cleanup, and the six participant commands.
-	// A wave takes no route-gate pin.
-	durableSQLTwoGroupWriteProposals = 32
-	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
-	// except probes: the 32 proposals, 11 ledger reads and 10 execution-pin
-	// reads; a write reads no route gate.
-	durableSQLTwoGroupWriteRoundTrips = 53
+	// Both commit proposals share a pending wave. Compared with serial
+	// commits this saves four proposals, one ledger read and one pin read.
+	durableSQLTwoGroupWriteProposals  = 28
+	durableSQLTwoGroupLedgerReads     = 10
+	durableSQLTwoGroupPinReads        = 9
+	durableSQLTwoGroupWriteRoundTrips = durableSQLTwoGroupWriteProposals + durableSQLTwoGroupLedgerReads + durableSQLTwoGroupPinReads
 	// durableSQLSingleGroupWriteProposals and
 	// durableSQLSingleGroupWriteRoundTrips are the same counts for a write of
 	// one row into one group, a single-target direct apply.
@@ -172,7 +172,7 @@ func countDurableSQLWrites(
 		redrove := counted[shardservice.ReplicatedTransactionRead] != 0 || hedgeWins != 0 || hedgeAborts != 0
 		probed := counted[shardservice.ReplicatedProbe] != 0
 		// Under -race on shared CI runners, an individual Raft proposal or read
-		// in a 53-RPC write can exceed the 50ms leader-hedge floor without any
+		// in a multi-RPC write can exceed the 50ms leader-hedge floor without any
 		// leader change or re-drive (LeaderHedges > 0, LeaderHedgeWins == 0,
 		// LeaderAborts == 0). Those non-winning hedge probes do not alter the
 		// critical-path proposal or round-trip counts, so keep verifying the
@@ -198,6 +198,11 @@ func countDurableSQLWrites(
 		renewals := pins[executionpin.OperationRenew]
 		if pins[executionpin.OperationAcquire] != 0 || pins[executionpin.OperationRecover] != 0 {
 			t.Errorf("round %d: fault-free write proposed a pin-session acquisition or took its pin over: %v", round, pins)
+		}
+		if renewals == 0 && wantRoundTrips == durableSQLTwoGroupWriteRoundTrips {
+			if ledger, pin := counted[shardservice.ReplicatedRequestLedgerRead], counted[shardservice.ReplicatedExecutionPinRead]; ledger != durableSQLTwoGroupLedgerReads || pin != durableSQLTwoGroupPinReads {
+				t.Errorf("round %d: ledger reads=%d pin reads=%d, want %d and %d", round, ledger, pin, durableSQLTwoGroupLedgerReads, durableSQLTwoGroupPinReads)
+			}
 		}
 		session := 0
 		if renewals != 0 {

@@ -568,6 +568,8 @@ type joinBinding struct {
 	// this byte records only live domains observed on the build side.
 	mode          joinBindMode
 	sqlInnerKinds uint8
+	// Pack both scan flags into the remaining padding before lits.
+	filtering, overflowed bool
 
 	// lits is the collected inner join-key set, sorted by compareScalar and
 	// deduplicated exactly like a compile-time membership's. The deduplication
@@ -620,8 +622,6 @@ type joinBinding struct {
 	// exist as fields rather than locals because the table loop is split
 	// across collect and drain, which run once per batch.
 	candidates int
-	filtering  bool
-	overflowed bool
 	// scanned counts the inner candidate rows read so far and outerRows the
 	// driving table's length. Together with the filter's insert count they
 	// are what the mid-scan abandon check reads: the inner predicate's observed

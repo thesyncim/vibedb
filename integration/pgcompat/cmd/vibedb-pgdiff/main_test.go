@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibedb/integration/pgcompat/pgdiff"
 	"github.com/thesyncim/vibedb/pgwire"
 	vibedriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 func startTestServer(t *testing.T) (string, func()) {
@@ -68,12 +69,18 @@ func TestCLISeedReplayAndJSONReport(t *testing.T) {
 	defer stopB()
 
 	reportPath := filepath.Join(t.TempDir(), "pgdiff-report.json")
-	code := run([]string{
+	code := runWith([]string{
 		"--postgres-dsn", dsnA,
 		"--vibedb-dsn", dsnB,
 		"--seed", "0xdeadbeef01",
 		"--queries", "25",
 		"--json-report", reportPath,
+	}, func(ctx context.Context, cfg pgdiff.Config) (*pgdiff.Report, error) {
+		// Each endpoint already owns a private temporary catalog. Only a
+		// real PostgreSQL reference can select the pg_temp schema.
+		return pgdiff.RunWithDialers(ctx, cfg,
+			func(ctx context.Context) (*pgdiff.Client, error) { return pgdiff.Dial(ctx, cfg.PostgresDSN) },
+			func(ctx context.Context) (*pgdiff.Client, error) { return pgdiff.Dial(ctx, cfg.VibeDBDSN) })
 	})
 	if code != 0 {
 		t.Fatalf("expected exit code 0 for self-diff replay, got %d", code)
@@ -184,6 +191,9 @@ func handleDivergingConn(conn net.Conn) {
 				resp.WriteString(tag)
 			} else {
 				tag := "OK\x00"
+				if strings.HasPrefix(strings.ToUpper(sql), "CREATE TABLE ") {
+					tag = "CREATE TABLE\x00"
+				}
 				resp.WriteByte('C')
 				_ = binary.Write(&resp, binary.BigEndian, int32(4+len(tag)))
 				resp.WriteString(tag)

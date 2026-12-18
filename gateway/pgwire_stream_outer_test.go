@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"testing"
 
@@ -137,5 +138,38 @@ func TestDistributedStreamOuterOverflow(t *testing.T) {
 	}
 	if err := rows.Close(); err != nil || seen != 2 {
 		t.Fatal(seen, err)
+	}
+}
+
+func TestDistributedStreamOuterPageBoundary(t *testing.T) {
+	for _, n := range []int{0, 1, 13, readPageRows, readPageRows + 1} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			s, _ := prepareStreamSelect(t, n)
+			for _, kind := range []string{"INNER", "LEFT", "RIGHT", "FULL"} {
+				st, err := s.Prepare(t.Context(), "SELECT a.n,b.n FROM messages a "+kind+" JOIN messages b ON a.n=b.n AND a.n>=5")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				run := func(paged bool) map[[2]string]int {
+					var rows pgwire.BackendRows
+					rows.AllowStreaming(paged)
+					if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
+						t.Fatal(err)
+					}
+					got := map[[2]string]int{}
+					for rows.Next() {
+						got[[2]string{string(rows.Cell(0).JSON()), string(rows.Cell(1).JSON())}]++
+					}
+					if err := rows.Close(); err != nil {
+						t.Fatal(err)
+					}
+					return got
+				}
+				if want, got := run(false), run(true); !maps.Equal(got, want) {
+					t.Fatalf("%s got %v want %v", kind, got, want)
+				}
+			}
+		})
 	}
 }

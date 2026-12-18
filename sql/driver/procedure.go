@@ -269,6 +269,8 @@ func missingProcedure(name string) error {
 }
 
 type procedureCall struct {
+	pages    *localCursorPages
+	openID   int
 	literals []any
 	ProcedureCursors
 	inputs     [8]any
@@ -576,13 +578,12 @@ func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals [
 			return err
 		}
 		if d.Into() {
+			if id := call.def.CursorID(index); id != 0 {
+				return d.Finish(call.openLocal(ctx, id, d.Step, d.Args), true)
+			}
 			r, err := d.Step.queryRows(ctx, d.Args)
 			if err == nil {
-				if id := call.def.CursorID(index); id != 0 {
-					err = call.OpenCursorSchema(ctx, id, r.Columns(), (*procedureCursor)(r), r.columnSchema())
-				} else {
-					err = d.Fetch(locals, r.Columns(), (*procedureCursor)(r))
-				}
+				err = d.Fetch(locals, r.Columns(), (*procedureCursor)(r))
 			}
 			return d.Finish(err, true)
 		}
@@ -595,12 +596,12 @@ func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals [
 	}
 	if call.def.StepInto(index) {
 		defer clear(bound)
+		if id := call.def.CursorID(index); id != 0 {
+			return call.openLocal(ctx, id, call.steps[index], bound)
+		}
 		r, err := call.steps[index].queryRows(ctx, bound)
 		if err != nil {
 			return err
-		}
-		if id := call.def.CursorID(index); id != 0 {
-			return call.OpenCursorSchema(ctx, id, r.Columns(), (*procedureCursor)(r), r.columnSchema())
 		}
 		return call.def.FetchInto(index, locals, r.Columns(), (*procedureCursor)(r))
 	}

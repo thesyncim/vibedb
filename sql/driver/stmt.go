@@ -448,7 +448,7 @@ func (s *stmt) QueryContext(
 // idle session never pins caller values. Runtime callers copy interface headers
 // into conn.args before arriving here.
 func (s *stmt) queryRows(ctx context.Context, args []any) (*rows, error) {
-	return s.queryRowsCandidates(ctx, args, nil, nil)
+	return s.queryRowsCandidates(ctx, args, nil, nil, nil)
 }
 
 func (s *stmt) queryRowsCandidates(
@@ -456,6 +456,7 @@ func (s *stmt) queryRowsCandidates(
 	args []any,
 	primaryPaths [][]byte,
 	candidateKeys [][]byte,
+	open *procedureCall,
 ) (*rows, error) {
 	defer clear(args)
 	candidateRead := candidateKeys != nil
@@ -554,7 +555,7 @@ func (s *stmt) queryRowsCandidates(
 		if candidateRead {
 			return nil, errors.New("vibedb: candidate keys do not support temporary tables")
 		}
-		return s.queryTempRows(ctx, args)
+		return s.queryTempRows(ctx, args, open)
 	}
 	if s.explain {
 		if candidateRead {
@@ -769,6 +770,10 @@ func (s *stmt) queryRowsCandidates(
 		}
 		if candidateRead && !primaryPathsMatchTable(primaryPaths, state.primaryKey, state.primaryKeys) {
 			return nil, errors.New("vibedb: candidate primary path does not match the live table")
+		}
+		if open != nil && state.snapshot != nil && !state.incarnation.isColumnar() &&
+			(state.readCut == nil || state.readCut.FullOwnership()) && s.pageCursorEligible() {
+			return nil, open.openPaged(ctx, s, args, nil, state)
 		}
 		var source query.Source
 		var txNeedVectorExt bool

@@ -6,11 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 // DistributedProcedureStore reads a single canonical name at a linearizable
@@ -45,7 +45,7 @@ func (a *ReplicatedCatalogAuthority) SwapProcedure(ctx context.Context, name str
 		doc := appendControlPlaneDocumentPrefix(make([]byte, 0, len(raw)+len(id)+controlPlaneEnvelopeBaseBytes), id)
 		return append(append(doc, raw...), '}')
 	}
-	if len(next) == 0 || len(next) > maxReplicatedCatalogBytes-len(id)-controlPlaneEnvelopeBaseBytes || !json.Valid(next) {
+	if len(next) == 0 || len(next) > maxReplicatedCatalogBytes-len(id)-controlPlaneEnvelopeBaseBytes || !vibejson.Valid(next) {
 		return false, ErrReplicatedCatalog
 	}
 	return a.swapCatalogDocument(ctx, fixedControlPlaneKey(id), wrap(old), wrap(next))
@@ -65,7 +65,7 @@ func decodeProcedure(name string, raw []byte) (*sqlfunc.FuncSpec, error) {
 		return nil, nil
 	}
 	var rec procedureRecord
-	if json.Unmarshal(raw, &rec) != nil || rec.Version != 1 || rec.Name != name || rec.Mutation == [16]byte{} ||
+	if vibejson.Unmarshal(raw, &rec) != nil || rec.Version != 1 || rec.Name != name || rec.Mutation == [16]byte{} ||
 		rec.Spec != nil && (rec.Spec.Name != name || rec.Spec.ReturnType != "void" || rec.Spec.Schema != "") {
 		return nil, ErrReplicatedCatalog
 	}
@@ -117,7 +117,7 @@ func (b *PostgreSQLBackend) changeProcedure(ctx context.Context, name string, tr
 		if _, err = rand.Read(rec.Mutation[:]); err != nil {
 			return err
 		}
-		next, err := json.Marshal(rec)
+		next, err := vibejson.Marshal(&rec)
 		if err != nil {
 			return err
 		}

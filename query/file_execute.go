@@ -3109,8 +3109,12 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 }
 
 func decodeSpillRow(frame []byte, wantCols, wantOrder int) (fileRow, error) {
-	owned := append([]byte(nil), frame...)
-	d := spillDecoder{b: owned}
+	return decodeSpillRowInto(append([]byte(nil), frame...), make([]scalar, wantCols+wantOrder), wantCols, wantOrder)
+}
+
+// decodeSpillRowInto borrows the frame and caller-provided scalar storage.
+func decodeSpillRowInto(frame []byte, scalars []scalar, wantCols, wantOrder int) (fileRow, error) {
+	d := spillDecoder{b: frame}
 	ordinal, err := d.readUvarint()
 	if err != nil {
 		return fileRow{}, err
@@ -3125,7 +3129,6 @@ func decodeSpillRow(frame []byte, wantCols, wantOrder int) (fileRow, error) {
 			ErrSpillCorrupt, nVals, wantCols,
 		)
 	}
-	scalars := make([]scalar, wantCols+wantOrder)
 	values := scalars[:wantCols]
 	order := scalars[wantCols:]
 	for i := range values {
