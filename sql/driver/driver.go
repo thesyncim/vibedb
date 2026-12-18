@@ -1386,6 +1386,11 @@ func (c *conn) usable(ctx context.Context) error {
 	if c.closed {
 		return sqldriver.ErrBadConn
 	}
+	if c.db != nil {
+		if err := c.db.stagedFailureError(); err != nil {
+			return err
+		}
+	}
 	return ctx.Err()
 }
 

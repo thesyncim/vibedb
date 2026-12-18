@@ -353,6 +353,12 @@ type Table struct {
 	// c.writer. While it is set the journal-backed synchronous lane appends no
 	// recovery record and reserves no journal room; see journalBypassed.
 	journalBypass bool
+	// journalBarrierDeferred makes the sync lane append a batch record without
+	// its per-record barrier; journalBarrierOwed then records that a later
+	// SyncDeferredUpdates must issue it. Both are guarded by c.writer. See
+	// UpdateDeferredBarrier.
+	journalBarrierDeferred bool
+	journalBarrierOwed     bool
 	// primaryUniqueReplayValidated is a record-local Open-only certificate: the
 	// complete final image of one oversized atomic journal batch has already
 	// passed unique validation. Its sequential point applications still maintain

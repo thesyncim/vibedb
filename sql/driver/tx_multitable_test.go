@@ -239,7 +239,9 @@ func commitSQLTxnPair(
 	}
 }
 
-func TestMultiTableTransactionTooLarge(t *testing.T) {
+// A transaction beyond the multi-table publication bounds commits through a
+// staged write set instead of failing.
+func TestMultiTableTransactionBeyondLimitsCommitsStaged(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	database, err := openDatabase(path)
 	if err != nil {
@@ -280,9 +282,14 @@ func TestMultiTableTransactionTooLarge(t *testing.T) {
 	if _, err := tx.Exec(`INSERT INTO b VALUES (?)`, `{"id":"1"}`); err != nil {
 		t.Fatal(err)
 	}
-	err = tx.Commit()
-	if !errors.Is(err, ErrTransactionTooLarge) {
-		t.Fatalf("commit = %v, want ErrTransactionTooLarge", err)
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit beyond multi-table limits: %v", err)
+	}
+	for _, name := range []string{"a", "b"} {
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM " + name).Scan(&n); err != nil || n != 2 {
+			t.Fatalf("%s rows = %d, %v; want 2", name, n, err)
+		}
 	}
 }
 

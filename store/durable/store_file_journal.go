@@ -1656,10 +1656,19 @@ func (c *Table) journalBeforePublishLocked(
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
 	bytes := c.journal.Cursor() - before
+	if c.journalBarrierDeferred {
+		c.journalBarrierOwed = true
+		c.journalAcks.Add(1)
+		c.journalStrictRecords.Add(1)
+		c.journalStrictMutations.Add(1)
+		c.journalStrictBytes.Add(bytes)
+		return nil
+	}
 	started := time.Now()
 	if err := c.journal.Sync(c.journalPowerSafe); err != nil {
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
+	c.journalBarrierOwed = false
 	syncNS := uint64(time.Since(started))
 	if recoveryJournalPostSyncHook != nil {
 		recoveryJournalPostSyncHook()
@@ -1695,10 +1704,19 @@ func (c *Table) journalBatchBeforePublishLocked(
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
 	bytes := c.journal.Cursor() - before
+	if c.journalBarrierDeferred {
+		c.journalBarrierOwed = true
+		c.journalAcks.Add(1)
+		c.journalStrictRecords.Add(1)
+		c.journalStrictMutations.Add(uint64(len(entries)))
+		c.journalStrictBytes.Add(bytes)
+		return nil
+	}
 	started := time.Now()
 	if err := c.journal.Sync(c.journalPowerSafe); err != nil {
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
+	c.journalBarrierOwed = false
 	syncNS := uint64(time.Since(started))
 	if recoveryJournalPostSyncHook != nil {
 		recoveryJournalPostSyncHook()

@@ -1487,14 +1487,16 @@ func (t *tx) execMutationCore(
 			}
 			break
 		}
-		replaceable := 0
-		for _, key := range state.order {
-			if state.pending[key].remove {
-				replaceable++
+		// Counting replaceable tombstones walks the whole overlay, so do it
+		// only when the statement could exceed the bound without them.
+		remainingDocuments := limits.MaxBatchDocuments - len(state.order)
+		if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
+			for _, key := range state.order {
+				if state.pending[key].remove {
+					remainingDocuments++
+				}
 			}
 		}
-		remainingDocuments := limits.MaxBatchDocuments -
-			len(state.order) + replaceable
 		if !tree.HasConflictAction() && len(tree.Rows) > remainingDocuments {
 			return nil, fmt.Errorf(
 				"%w: INSERT has %d rows but table %q has room for at most %d transaction keys: %w",
@@ -3024,7 +3026,9 @@ func (t *tx) Commit() error {
 	}
 
 	var err error
-	if len(dirty) == 1 && t.distributedTarget == nil {
+	if !t.stagedFits(dirty) && t.stagedCommitAllowed(dirty) {
+		err = t.commitStaged(dirty)
+	} else if len(dirty) == 1 && t.distributedTarget == nil {
 		err = t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
 	} else {
 		err = t.commitManyTables(dirty)
