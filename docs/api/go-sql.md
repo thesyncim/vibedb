@@ -154,8 +154,7 @@ UTF-8 strings and byte slices, `query.Number` and numeric
 | SQL text and placeholders | 16 MiB and 65,536 placeholders |
 | Parameters | 4 MiB each, 16 MiB total |
 | Primary key and document | 256 bytes and 4 MiB respectively |
-| Default durable transaction per table | 64 keys, about 16 MiB |
-| Default durable transaction across tables | 16 tables, 256 keys, about 64 MiB |
+| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table |
 | Clause items | 1,024 |
 | Default result and intermediate storage | 100,000 rows, 64 MiB result, 64 MiB intermediates |
 

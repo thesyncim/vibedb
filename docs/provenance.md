@@ -2,10 +2,15 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
-Use this page to trace a dependency or algorithm back to its source.
-For a release audit, check the module you intend to build and follow
-its dependency graph. A test harness may import packages the engine
-never links.
+Where did this code come from, and under what terms? Use this page to
+trace a dependency or algorithm back to its source. For an audit, check
+the module you intend to build and follow its dependency graph. A test
+harness may import packages the engine never links.
+
+```sh
+go list -m all            # the root module's build list
+go mod why -m go.etcd.io/raft/v3
+```
 
 ## License status
 
@@ -51,7 +56,7 @@ The [root manifest](../go.mod) pins direct dependencies. Each serves a distinct 
 For optional tools, check the corresponding manifest.
 
 - `bench/competitive` (bbolt, Badger, Pebble, SQLite)
-- `integration/pgclient` (`pgx/v5`, `lib/pq`)
+- `integration/pgclient` (`pgx/v5`, `lib/pq`, `uptrace/bun`)
 - `integration/pgcompat` (fetches pinned PostgreSQL 18.6 corpus)
 - `x/vitessroute` (`vitess.io/vitess` v0.24.2 imported **only in tests** as a
 differential oracle).

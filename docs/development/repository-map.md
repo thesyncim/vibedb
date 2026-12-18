@@ -2,7 +2,8 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Start with the first place the result diverges.
+Which package owns the behavior you want to change? Start with the
+first place the result diverges.
 
 | Symptom | First files to inspect |
 | --- | --- |
@@ -35,13 +36,16 @@ flowchart TD
 
 ## Binaries (`cmd/` & `bench/`)
 
-- `cmd/vibedb` — Local launcher, dump import, diagnostics, backup, archive replay and cluster administration.
-- `cmd/vibedb-shard` — Physical-node (`serve-node`), RF3 member (`serve-rf3`), and static shard server.
-- `cmd/vibedb-gateway` — Standalone gateway, `schema-rollout`, and `restore-activate`.
-- `cmd/vibedb-verify` — Offline `verify`, `salvage`, and `repack`.
-- `cmd/vibedb-operator` / `cmd/vibedb-kube-qualify` — Kubernetes reconciliation, manifest rendering and Kind probes.
-- `cmd/vibedb-sql-audit` — Static SQL dialect audit tool.
-- `bench/gate` / `bench/rf3chaos` — Allocation regression gate and external RF3 fault harness.
+| Binary | Commands |
+| --- | --- |
+| `cmd/vibedb` | `snapshot`, `import` and `cluster` (`dev`, `promote`, `backup`, `pitr`, `doctor`, node and upgrade administration). See the [command reference](../reference/cli.md). |
+| `cmd/vibedb-shard` | Physical node (`serve-node`), RF3 member (`serve-rf3`), static shard server (`serve`), plus `init`, the `prepare-*` commands, `bootstrap-rf3` and `adopt-restored-rf3` |
+| `cmd/vibedb-gateway` | Standalone gateway, `schema-rollout` and `restore-activate` |
+| `cmd/vibedb-verify` | Offline `verify`, `salvage`, `repack`, `backup` and `pitr` |
+| `cmd/vibedb-operator`, `cmd/vibedb-kube-qualify` | Kubernetes reconciliation, manifest rendering and Kind probes |
+| `cmd/vibedb-sql-audit` | Inventory of SQL feature evidence in a source tree |
+| `cmd/vibedb-columnar-bench` | Columnar load and query benchmark against ClickHouse |
+| `bench/gate`, `bench/rf3chaos` | Allocation regression gate and external RF3 fault harness |
 
 ## Public library packages
 
@@ -66,7 +70,9 @@ Follow the imports to find the implementation behind each interface.
 | Encode keys, names or batches | `storekey`, `orderedkey`, `tablename`, `columnbatch`, `pginput` |
 | Manage storage and transaction time | `storemem`, `storeio`, `txnclock`, `hlc` |
 | Parse search expressions or load fixtures | `tin`, `benchcorpus` |
-| Reproduce consensus or log behavior | `raftcore`, `raftmodel`, `raftsim`, `raftstore`, `seglog` |
+| Index text, vectors or ranges | `tin`, `pgfts`, `trgm`, `hnsw`, `sparsevec`, `colbert`, `hybrid`, `rangeidx` |
+| Walk or seal a graph | `graphwalk`, `vgraph` |
+| Reproduce consensus or log behavior | `raftcore`, `raftmodel`, `raftsim`, `raftstore`, `raftstore/seglog` |
 | Host a voting member | `raftmember`, `multiraft`, `raftservice`, `raftserve`, `raftauthority`, `rafttransport` |
 | Apply a command or recover a result | `replication`, `replicatedstate`, `requestledger`, `resultformat`, `systemkey`, `snapshottransfer` |
 | Coordinate a query or transaction | `gatewayruntime`, `distributedtxn`, `distributedagg`, `exchange`, `executionpin` |
@@ -92,7 +98,8 @@ from the module directory.
 | Path | Contents |
 | --- | --- |
 | `bench/competitive` | Competitive harness (bbolt, Badger, Pebble, SQLite) with generated `COVERAGE.md` |
-| `integration/pgclient` | `pgx` v5, `lib/pq`, and `psql` 18.4 client tests |
+| `integration/pgclient` | `pgx` v5, `lib/pq`, Bun and `psql` 18.4 client tests |
 | `integration/pgcompat` | Live PostgreSQL 18.6 differential oracle (`vibedb-pgdiff`) and pinned regression corpus runner |
 | `x/vitessroute` | Optional Vitess `xxhash`/`multicol` differential oracle (run locally) |
 | `integration/jdbc`, `deploy/kubernetes`, `scripts/` | Manual JDBC probes, Kind qualification, CI/bench/docs scripts |
+| `examples/` | [Runnable programs](../../examples/README.md) whose output the documentation quotes |
