@@ -18,7 +18,7 @@ import (
 // tuple(source) || tuple(locator...), so every outgoing edge of a vertex lives
 // in one contiguous key range on one owner. The locator carries the edge key,
 // the destination and, optionally, a weight. A walk decodes them from the
-// entry key itself and never reads the edge row or the JSON locator payload.
+// entry key itself and never decodes the edge row or the stored locator value.
 //
 // An adjacency probe uses the ordinary graph probe fields with locator
 // ordinals instead of schema ordinals: Source is 1 (the single key column),
@@ -89,8 +89,8 @@ func (p *ReplicatedGraphProbe) readAdjacency(ctx context.Context, g graphwalk.Pr
 			lower = g.Start
 		}
 		p.span = len(prefix)
-		var err error
-		p.row, err = snap.RangeBoundsRawBuffer(lower, end, p.row, false, p.adjacent)
+		// Entries carry the locator in the key, so values are never decoded.
+		err := snap.RangeBoundsKeysBuffer(lower, end, p.adjacent)
 		if err == errPageFull {
 			p.flushRecords()
 			return graphwalk.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
