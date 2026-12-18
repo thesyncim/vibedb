@@ -294,6 +294,15 @@ func (s *remoteServer) encodeRows(out packet, describe bool) (packet, error) {
 		}
 	}
 	binary.LittleEndian.PutUint32(out[offset:], uint32(count))
+	// Ordinary query frames stay unchanged. Send only the portal names,
+	// never all their rows. Each subsequent FETCH has its own frame budget.
+	var buf [8]string
+	if names := s.rows.AppendResultSetNames(buf[:0]); len(names) > 0 {
+		out = out.uint(uint32(len(names)))
+		for _, name := range names {
+			out = out.text(name)
+		}
+	}
 	return out, nil
 }
 func boolByte(b bool) byte {

@@ -14,15 +14,17 @@ import (
 )
 
 type rows struct {
-	conn      *conn
-	stmt      *stmt
-	ownedStmt *stmt
-	cursor    query.Cursor
-	snapshot  *durable.Snapshot
-	scratch   []byte
-	schema    []query.OutputColumn
-	schemaOK  bool
-	closed    bool
+	pendingPortals []exportedPortal
+	resultColumns  []string
+	conn           *conn
+	stmt           *stmt
+	ownedStmt      *stmt
+	cursor         query.Cursor
+	snapshot       *durable.Snapshot
+	scratch        []byte
+	schema         []query.OutputColumn
+	schemaOK       bool
+	closed         bool
 }
 
 var (
@@ -33,11 +35,18 @@ var (
 )
 
 func (r *rows) Columns() []string {
+	if r.resultColumns != nil {
+		return r.resultColumns
+	}
 	if r.stmt != nil && r.stmt.explain {
 		return []string{"QUERY PLAN"}
 	}
 	if proc := r.stmt.outputProcedure(); proc != nil {
 		return proc.OutputColumns()
+	}
+	if r.stmt != nil && r.stmt.portal != nil {
+		cols, _ := r.stmt.portal.Columns(&r.conn.portals)
+		return cols
 	}
 	if r.stmt == nil || r.stmt.query == nil {
 		return nil
@@ -50,6 +59,7 @@ func (r *rows) Close() error {
 		return nil
 	}
 	r.closed = true
+	r.pendingPortals, r.resultColumns = nil, nil
 	var err error
 	if r.snapshot != nil {
 		err = r.snapshot.Close()
@@ -142,6 +152,9 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 }
 
 func (r *rows) columnSchema() []query.OutputColumn {
+	if r.resultColumns != nil {
+		return r.schema
+	}
 	if r.stmt != nil && r.stmt.explain {
 		if !r.schemaOK {
 			r.schema = append(r.schema[:0], query.OutputColumn{
@@ -157,6 +170,9 @@ func (r *rows) columnSchema() []query.OutputColumn {
 			r.schemaOK = true
 		}
 		return r.schema
+	}
+	if r.stmt != nil && r.stmt.portal != nil {
+		return r.stmt.portal.Schema(&r.conn.portals)
 	}
 	if r.stmt == nil || r.stmt.query == nil {
 		return nil

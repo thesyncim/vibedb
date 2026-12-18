@@ -2344,9 +2344,19 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 		scopes:      []map[string]localBinding{make(map[string]localBinding, len(norm.Params))},
 	}
 
+	p := newParser(norm.Body)
+	p.allowDML = addMutation != nil
 	for i, param := range norm.Params {
 		if param.Name != "" {
-			c.scopes[0][param.Name] = localBinding{slot: uint32(i)}
+			b := localBinding{slot: uint32(i)}
+			if p.allowDML && strings.EqualFold(param.Type, "refcursor") {
+				p.hasCursor = true
+				// OPEN and FETCH use slot+1 as the call-local cursor ID.
+				// The scalar value at the slot is the external portal name.
+				b.cursor = &declVar{name: param.Name, typeName: "refcursor"}
+				b.typed, b.target = true, castText
+			}
+			c.scopes[0][param.Name] = b
 		}
 	}
 
@@ -2372,8 +2382,6 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 		}
 	}
 
-	p := newParser(norm.Body)
-	p.allowDML = addMutation != nil
 	switch norm.Language {
 	case "sql":
 		exprs, err := p.parseSQLBody()

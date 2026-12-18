@@ -281,14 +281,38 @@ func (o *OrderedPages) Next(e *Exec, n int) (Cursor, bool, error) {
 }
 
 // Close releases every spill reader and removes its runs.
-func (o *OrderedPages) Close() error {
+func (o *OrderedPages) Close() error { return o.ResetForReuse(0) }
+
+// ResetForReuse closes the sort and keeps at most maxBytes of owned arrays
+// for the next execution. No references to the plan, source or spill files
+// survive a successful reset. On cleanup failure, retry Close.
+func (o *OrderedPages) ResetForReuse(maxBytes int64) error {
 	if o.merge != nil {
 		closeRowHeap(o.merge)
 		o.merge = nil
 	}
 	_, err := o.manager.cleanup()
-	if err == nil {
-		*o = OrderedPages{}
+	if err != nil {
+		return err
 	}
-	return err
+	var next OrderedPages
+	if maxBytes > 0 {
+		n := readReuseAdd(readReuseStatementSliceBytes(o.rows), readReuseStatementSliceBytes(o.buf))
+		for _, arena := range []*fileArena{&o.arena, &o.spare} {
+			n = readReuseAdd(n, int64(cap(arena.bytes)))
+			n = readReuseAdd(n, readReuseStatementSliceBytes(arena.heads))
+		}
+		if n >= 0 && n <= maxBytes {
+			next.rows = scrubReadReuseSlice(o.rows)
+			next.buf = scrubReadReuseSlice(o.buf)
+			// A rewind alone leaves scalar pointers into superseded byte
+			// buffers, which would escape the capacity bound.
+			next.arena.heads = scrubReadReuseSlice(o.arena.heads)
+			next.arena.bytes = o.arena.bytes[:0]
+			next.spare.heads = scrubReadReuseSlice(o.spare.heads)
+			next.spare.bytes = o.spare.bytes[:0]
+		}
+	}
+	*o = next
+	return nil
 }

@@ -39,6 +39,7 @@ func (f *savepointFrame) markTable(name string, orderLen, stagedBytes int) {
 }
 
 type savepointFrame struct {
+	portalMark uint64
 	scratch    *txMarkScratch
 	name       string
 	tables     map[string]*savepointTableMark
@@ -64,6 +65,9 @@ func (t *tx) savepoint(name string) error {
 	frame := savepointFrame{
 		name:       name,
 		rowLockLen: len(t.rowLocks),
+	}
+	if t.conn != nil {
+		frame.portalMark = t.conn.portals.Mark()
 	}
 	if depth := len(t.savepoints); depth < len(t.markSpare) && len(t.tables) <= 4 && t.ddl == nil {
 		if t.markSpare[depth] == nil {
@@ -135,6 +139,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
 	frame := t.savepoints[index]
+	if t.conn != nil {
+		t.conn.portals.RollbackTo(frame.portalMark)
+	}
 	if t.conn != nil && t.conn.db != nil && frame.rowLockLen < len(t.rowLocks) {
 		t.conn.db.rowLocks.releaseFrom(t, frame.rowLockLen)
 	}

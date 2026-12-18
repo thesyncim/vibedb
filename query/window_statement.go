@@ -49,6 +49,7 @@ func (e *WindowArgumentError) Unwrap() []error {
 // projects ordinary and analytic columns, applies DISTINCT/final ORDER BY, and
 // enforces OFFSET/LIMIT over the completed window result.
 type statementWindow struct {
+	idlePages    *WindowPages
 	inputTree    sqlast.SelectStmt
 	inputColumns []sqlast.ResultColumn
 	input        *Statement
@@ -1186,6 +1187,9 @@ func (w *statementWindow) discardExecution() {
 func (w *statementWindow) release() {
 	if w == nil {
 		return
+	}
+	if w.idlePages != nil {
+		w.idlePages.discard()
 	}
 	if w.input != nil {
 		w.input.Release()

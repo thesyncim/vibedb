@@ -196,3 +196,52 @@ func TestStreamPageCapability(t *testing.T) {
 		t.Fatal("memory pager not detected")
 	}
 }
+
+func TestDistributedStreamWorkspaceReuse(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("race runtime randomly evicts pooled scratch")
+	}
+	s, _ := prepareStreamSelect(t, 97)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		sql string
+		n   int
+	}{
+		{"SELECT n FROM messages WHERE n>=0", 97},
+		{"SELECT n FROM messages ORDER BY n DESC LIMIT 10", 10},
+		{"SELECT COUNT(*), SUM(n), MIN(n), MAX(n), AVG(n) FROM messages WHERE n>=2", 1},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			st, err := s.Prepare(ctx, tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows pgwire.BackendRows
+			rows.AllowStreaming(true)
+			run := func() {
+				if err := st.QueryInto(ctx, nil, &rows); err != nil {
+					t.Fatal(err)
+				}
+				n := 0
+				for rows.Next() {
+					n++
+				}
+				if err := rows.Close(); err != nil || n != tc.n {
+					t.Fatal(n, err)
+				}
+			}
+			for range 4 {
+				run()
+			}
+			if got := testing.AllocsPerRun(100, run); got != 0 {
+				t.Errorf("%v allocs per warmed scan", got)
+			}
+			if s.idleStream == nil || s.idleStream.dtx != nil || s.idleStream.ctx != nil || s.idleStream.snap != nil || s.idleStream.args != nil {
+				t.Fatal("idle stream retained execution inputs")
+			}
+			if err := st.Close(); err != nil || s.idleStream != nil {
+				t.Fatalf("workspace outlived plan: %v", err)
+			}
+		})
+	}
+}

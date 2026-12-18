@@ -1,0 +1,317 @@
+package driver
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// PortalRegistry owns detached cursor snapshots for one explicit transaction.
+// Marks record creation order only. A rollback does not rewind a prior FETCH.
+type PortalRegistry struct {
+	entries []exportedPortal
+	spare   []procedurePortal
+	serial  uint64
+	bytes   int64
+}
+type exportedPortal struct {
+	name   string
+	serial uint64
+	procedurePortal
+}
+
+func (r *PortalRegistry) Mark() uint64 { return r.serial }
+func (r *PortalRegistry) Reset() {
+	r.RollbackTo(0)
+	r.serial = 0
+	if cap(r.entries) > 8 {
+		r.entries = nil
+	}
+}
+func (r *PortalRegistry) RollbackTo(mark uint64) {
+	for len(r.entries) > 0 && r.entries[len(r.entries)-1].serial > mark {
+		r.remove(len(r.entries) - 1)
+	}
+}
+func (r *PortalRegistry) remove(i int) {
+	r.bytes -= r.entries[i].bytes
+	// Return up to four small cleared projection buffers to this
+	// connection. No active registry entry or result borrows them now.
+	if len(r.spare) < 4 {
+		p := &r.entries[i].procedurePortal
+		_ = p.Close()
+		if cap(p.columns) > 0 {
+			r.spare = append(r.spare, *p)
+		}
+	}
+	r.entries = append(r.entries[:i], r.entries[i+1:]...)
+	clear(r.entries[len(r.entries) : len(r.entries)+1])
+}
+
+// NamesSince returns caller-owned names in declaration order.
+func (r *PortalRegistry) NamesSince(mark uint64) []string {
+	var names []string
+	for _, p := range r.entries {
+		if p.serial > mark {
+			names = append(names, strings.Clone(p.name))
+		}
+	}
+	return names
+}
+func (r *PortalRegistry) find(name string) *exportedPortal {
+	for i := range r.entries {
+		if r.entries[i].name == name {
+			return &r.entries[i]
+		}
+	}
+	return nil
+}
+
+func (s *ProcedureCursors) portalOwner() *ProcedureCursors { return s }
+func (p *Procedure) exportPortals(executor sqlfunc.MutationExecutor, inputs []sqlfunc.Value) error {
+	owner, ok := executor.(interface{ portalOwner() *ProcedureCursors })
+	if !ok {
+		return nil
+	}
+	s := owner.portalOwner()
+	r := s.Registry
+	for i, param := range p.spec.Params {
+		if param.Type != "REFCURSOR" || param.Mode == "" {
+			continue
+		}
+		for j := range s.slots {
+			slot := &s.slots[j]
+			if slot.id != i+1 {
+				continue
+			}
+			serial := uint64(i + 1)
+			if r != nil {
+				r.serial++
+				serial = r.serial
+			}
+			if inputs[i].Kind == sqlfunc.KindNull {
+				for {
+					slot.namebuf = append(slot.namebuf[:0], "<unnamed portal "...)
+					slot.namebuf = strconv.AppendUint(slot.namebuf, serial, 10)
+					slot.namebuf = append(slot.namebuf, '>')
+					name := byteview.String(slot.namebuf)
+					if r == nil || r.find(name) == nil {
+						inputs[i] = sqlfunc.TextValue(slot.namebuf)
+						break
+					}
+					r.serial++
+					serial = r.serial
+				}
+			}
+			if r == nil {
+				break
+			}
+			// The registry exclusively owns the slot and its name until
+			// removal. Clone caller text before releasing the VM frame.
+			if len(slot.namebuf) == 0 {
+				slot.namebuf = append(slot.namebuf, inputs[i].Bytes...)
+			}
+			name := byteview.String(slot.namebuf)
+			if r.find(name) != nil {
+				return &wasmFuncError{"42P03", "cursor already exists"}
+			}
+			if r.bytes+slot.bytes+int64(len(name)) > cursorBudget {
+				return &wasmFuncError{"54000", "transaction cursor storage exceeded"}
+			}
+			s.bytes -= slot.bytes
+			slot.bytes += int64(len(name))
+			r.entries = append(r.entries, exportedPortal{name, serial, *slot})
+			r.bytes += slot.bytes
+			*slot = procedurePortal{}
+			break
+		}
+	}
+	return nil
+}
+
+// PortalCommand is a session-local SQL FETCH or CLOSE.
+type PortalCommand struct {
+	Name         string
+	IsClose, All bool
+	count        int
+	backwards    bool
+	direction    string
+}
+
+// ParsePortalCommand recognizes transaction cursor commands before the
+// ordinary SQL planner resolves table names.
+func ParsePortalCommand(text string) (PortalCommand, bool, error) {
+	var c PortalCommand
+	text = strings.TrimSpace(text)
+	if len(text) < 5 || !(strings.EqualFold(text[:5], "fetch") || strings.EqualFold(text[:5], "close")) || len(text) > 5 && !strings.ContainsRune(" \t\n\r;", rune(text[5])) {
+		return c, false, nil
+	}
+	c.IsClose = strings.EqualFold(text[:5], "close")
+	t := strings.TrimSpace(strings.TrimSuffix(text[5:], ";"))
+	bad := func() (PortalCommand, bool, error) { return c, true, &wasmFuncError{"42601", "invalid cursor command"} }
+	var prefix string
+	if i := strings.IndexByte(t, '"'); i >= 0 {
+		prefix = t[:i]
+		if len(t)-i < 3 || t[len(t)-1] != '"' {
+			return bad()
+		}
+		quoted := t[i+1 : len(t)-1]
+		if strings.Contains(strings.ReplaceAll(quoted, `""`, ""), `"`) {
+			return bad()
+		}
+		c.Name = strings.ReplaceAll(quoted, `""`, `"`)
+	} else {
+		i := strings.LastIndexAny(t, " \t\n\r") + 1
+		prefix = t[:i]
+		c.Name = strings.ToLower(t[i:])
+		if c.Name == "" {
+			return bad()
+		}
+		for j, ch := range c.Name {
+			if ch != '_' && !(ch >= 'a' && ch <= 'z') && !(j > 0 && (ch >= '0' && ch <= '9' || ch == '$')) && ch < 128 {
+				return bad()
+			}
+		}
+		if c.IsClose && c.Name == "all" {
+			c.All = true
+		}
+	}
+	parts := strings.Fields(strings.ToLower(prefix))
+	if c.IsClose {
+		if len(parts) != 0 {
+			return bad()
+		}
+		return c, true, nil
+	}
+	if n := len(parts); n > 0 && (parts[n-1] == "from" || parts[n-1] == "in") {
+		parts = parts[:n-1]
+	}
+	c.count = 1
+	if len(parts) > 0 {
+		switch parts[0] {
+		case "next", "prior", "first", "last", "relative", "absolute":
+			c.direction = parts[0]
+			parts = parts[1:]
+			if c.direction == "relative" || c.direction == "absolute" {
+				if len(parts) != 1 {
+					return bad()
+				}
+				var err error
+				c.count, err = strconv.Atoi(parts[0])
+				if err != nil {
+					return bad()
+				}
+				parts = nil
+			}
+			if len(parts) != 0 {
+				return bad()
+			}
+		case "forward", "backward":
+			c.backwards = parts[0] == "backward"
+			parts = parts[1:]
+		}
+	}
+	if len(parts) > 1 {
+		return bad()
+	}
+	if len(parts) == 1 {
+		if parts[0] == "all" {
+			c.All = true
+		} else {
+			n, err := strconv.Atoi(parts[0])
+			if err != nil || n < 0 {
+				return bad()
+			}
+			c.count = n
+		}
+	}
+	return c, true, nil
+}
+func missingPortal() error { return &wasmFuncError{"34000", "cursor is not open"} }
+func (c PortalCommand) Columns(r *PortalRegistry) ([]string, error) {
+	p := r.find(c.Name)
+	if p == nil {
+		return nil, missingPortal()
+	}
+	return p.columns, nil
+}
+func (c PortalCommand) Schema(r *PortalRegistry) []query.OutputColumn {
+	if p := r.find(c.Name); p != nil {
+		return p.schema
+	}
+	return nil
+}
+func (c PortalCommand) Close(r *PortalRegistry) error {
+	if c.All {
+		r.RollbackTo(0)
+		return nil
+	}
+	for i, p := range r.entries {
+		if p.name == c.Name {
+			r.remove(i)
+			return nil
+		}
+	}
+	return missingPortal()
+}
+func (c PortalCommand) Fetch(r *PortalRegistry, e *query.Exec) (query.Cursor, error) {
+	p := r.find(c.Name)
+	if p == nil {
+		return query.Cursor{}, missingPortal()
+	}
+	n := len(p.cells) / len(p.columns)
+	at, step, count := p.position, 1, c.count
+	if c.backwards {
+		step = -1
+	}
+	if c.All {
+		count = n + 1
+	}
+	switch c.direction {
+	case "first":
+		at = 1
+	case "last":
+		at = n
+	case "absolute":
+		at = count
+		if at < 0 {
+			at += n + 1
+		}
+	case "relative":
+		at += max(-n-1, min(count, n+1))
+	case "prior":
+		at--
+	case "next":
+		at++
+	default:
+		if count > 0 {
+			at += step
+		}
+	}
+	at = max(0, min(at, n+1))
+	if c.direction != "" || count == 0 {
+		count = 1
+	}
+	available := n - at + 1
+	if step < 0 {
+		available = at
+	}
+	if at == 0 || at > n {
+		available = 0
+	}
+	size := min(count, available)
+	cur, err := e.PortalRows(p.columns, p.cells, at-1, step, size)
+	if err == nil {
+		p.position = at
+		if size > 0 {
+			p.position += step * (size - 1)
+			if count > size {
+				p.position += step
+			}
+		}
+	}
+	return cur, err
+}

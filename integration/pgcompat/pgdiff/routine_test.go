@@ -328,4 +328,18 @@ END; $$`, false)
 	check("CALL public.pgdiff_fetch(10,NULL,NULL)", false)
 	check("CALL public.pgdiff_fetch(-1,NULL,NULL)", false)
 	check("DROP PROCEDURE public.pgdiff_fetch(integer)", false)
+	check(`CREATE PROCEDURE public.pgdiff_sets(INOUT ids REFCURSOR, INOUT amounts REFCURSOR)
+ LANGUAGE plpgsql AS $$
+ BEGIN
+   OPEN ids FOR SELECT id FROM pgdiff_rollup_src ORDER BY id;
+   OPEN amounts FOR SELECT qty FROM pgdiff_rollup_src ORDER BY id;
+ END; $$`, false)
+	check("BEGIN", false)
+	check("CALL public.pgdiff_sets('id_list','amount_list')", false)
+	check("FETCH NEXT FROM id_list", false)
+	check("FETCH ALL FROM amount_list", false)
+	check("FETCH ALL FROM id_list", false)
+	check("CLOSE id_list", false)
+	check("COMMIT", false)
+	check("FETCH ALL FROM amount_list", true)
 }

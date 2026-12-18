@@ -130,13 +130,15 @@ const (
 )
 
 type replicatedMVCCKeyState struct {
+	history         historyNode
 	chain           hlc.VersionChain[[]byte]
-	seeded          bool
 	latestCommitted hlc.Timestamp
 	lastReadTS      hlc.Timestamp
 	activeIntentTxn uint64
 	activeIntentTS  hlc.Timestamp
 	scalarKind      replicatedKeyKind
+	seeded          bool
+	historyHeight   uint8 // zero when absent (including negative point lookups)
 }
 
 type replicatedPreImage struct {
@@ -325,6 +327,8 @@ func (o observedKeySnapshot) canUseDigestCheck() bool {
 }
 
 type replicatedParticipantGroup struct {
+	historyRoot       uint32
+	historyScratch    []byte
 	pageOrder         []byte // bounded seek-key scratch, protected by mu
 	mu                sync.RWMutex
 	keyIdx            map[string]uint32
@@ -455,7 +459,9 @@ func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCK
 		idx = uint32(len(g.keyStates))
 		g.keyStates = append(g.keyStates, replicatedMVCCKeyState{})
 	}
-	g.keyIdx[string(key)] = idx
+	kstr := string(key)
+	g.keyStates[idx].history.key = kstr
+	g.keyIdx[kstr] = idx
 	if len(g.keyIdx) > g.keyIdxHighWater {
 		g.keyIdxHighWater = len(g.keyIdx)
 	}
@@ -463,6 +469,7 @@ func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCK
 }
 
 func (g *replicatedParticipantGroup) deleteKeyLocked(kstr string, idx uint32) {
+	g.indexHistory(&g.keyStates[idx], false)
 	delete(g.keyIdx, kstr)
 	g.keyStates[idx] = replicatedMVCCKeyState{}
 	g.freeKeySlots = append(g.freeKeySlots, idx)
@@ -495,6 +502,7 @@ func (g *replicatedParticipantGroup) maybeCompactKeyStatesLocked() bool {
 		newIdx[kstr] = uint32(len(newStates))
 		newStates = append(newStates, g.keyStates[oldIdx])
 	}
+	g.remapHistory(newStates, newIdx)
 	g.keyStates = newStates
 	g.freeKeySlots = nil
 	g.keyIdx = newIdx
@@ -1050,7 +1058,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	}()
 	ks := g.getOrCreateKey(key)
 	if discoveredKind != replicatedKeyKindUnknown {
-		ks.scalarKind = discoveredKind
+		g.setScalarKind(ks, discoveredKind)
 	}
 	if ks.lastReadTS.Less(cut.ReadTS) {
 		ks.lastReadTS = cut.ReadTS
@@ -1198,7 +1206,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 		key := keys[idx]
 		ks := g.getOrCreateKey(key)
 		if ans.discoveredKind != replicatedKeyKindUnknown {
-			ks.scalarKind = ans.discoveredKind
+			g.setScalarKind(ks, ans.discoveredKind)
 		}
 		if ks.lastReadTS.Less(cut.ReadTS) {
 			ks.lastReadTS = cut.ReadTS
@@ -1386,7 +1394,7 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 			}
 			ks := g.getOrCreateKey(encoded)
 			if kind != replicatedKeyKindUnknown {
-				ks.scalarKind = kind
+				g.setScalarKind(ks, kind)
 			}
 			continue
 		}
@@ -1439,16 +1447,16 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 	}
 	// Include any keys tracked in local MVCC history (e.g., recently deleted keys
 	// that remain visible to an older REPEATABLE READ snapshot).
-	prefixStr := string(prefix)
-	for kstr := range g.keyIdx {
-		if len(prefixStr) == 0 && strings.HasPrefix(kstr, distributedGlobalIndexKeyPrefix) {
-			continue
+	prefixStr := table + "\x00"
+	cur := g.seekHistory(prefixStr, nil)
+	for ks := cur.next(g, prefixStr); ks != nil; ks = cur.next(g, prefixStr) {
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return nil, err
 		}
-		if len(prefixStr) == 0 || strings.HasPrefix(kstr, prefixStr) {
-			if _, dup := seen[kstr]; !dup {
-				seen[kstr] = struct{}{}
-				keys = append(keys, []byte(kstr))
-			}
+		kstr := ks.history.key
+		if _, dup := seen[kstr]; !dup {
+			keys = append(keys, []byte(kstr))
 		}
 	}
 	g.mu.Unlock()
@@ -2317,7 +2325,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 			if discoveredKind != replicatedKeyKindUnknown {
 				g.mu.Lock()
 				if cur := g.lookupKey(q.key); cur != nil && cur.scalarKind == replicatedKeyKindUnknown {
-					cur.scalarKind = discoveredKind
+					g.setScalarKind(cur, discoveredKind)
 				}
 				g.mu.Unlock()
 			}
@@ -2340,7 +2348,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 		g.mu.Lock()
 		for _, i := range toUpdateKind {
 			if cur := g.lookupKey(queries[i].key); cur != nil && cur.scalarKind == replicatedKeyKindUnknown {
-				cur.scalarKind = answers[i].discoveredKind
+				g.setScalarKind(cur, answers[i].discoveredKind)
 			}
 		}
 		g.mu.Unlock()
@@ -2409,6 +2417,7 @@ func reserveLocalIntents(
 	}
 	for _, intent := range intents {
 		ks := g.getOrCreateKey(intent.Key)
+		g.indexHistory(ks, true)
 		ks.activeIntentTxn = txnID
 		ks.activeIntentTS = commitTS
 	}
@@ -2419,6 +2428,7 @@ func releaseLocalIntents(g *replicatedParticipantGroup, txnID uint64, intents []
 	g.mu.Lock()
 	for _, intent := range intents {
 		if ks := g.lookupKey(intent.Key); ks != nil && ks.activeIntentTxn == txnID {
+			g.indexHistory(ks, ks.chain.Len() > 0)
 			ks.activeIntentTxn = 0
 			ks.activeIntentTS = hlc.Timestamp{}
 		}
@@ -2598,10 +2608,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			clonedIntents := cloneWriteIntents(intents)
 			for _, intent := range clonedIntents {
 				ks := g.getOrCreateKey(intent.Key)
+				g.indexHistory(ks, true)
 				ks.activeIntentTxn = txnID
 				ks.activeIntentTS = commitTS
 				if k := scalarKinds[string(intent.Key)]; k != replicatedKeyKindUnknown {
-					ks.scalarKind = k
+					g.setScalarKind(ks, k)
 				}
 			}
 			g.stagedTxns[txnID] = &replicatedStagedTxn{
@@ -2935,11 +2946,13 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 					} else {
 						ks.chain.Delete(ts)
 					}
+					g.indexHistory(ks, true)
 					if ks.latestCommitted.Less(ts) {
 						ks.latestCommitted = ts
 					}
 				}
 				if ks.activeIntentTxn == txnID {
+					g.indexHistory(ks, ks.chain.Len() > 0)
 					ks.activeIntentTxn = 0
 					ks.activeIntentTS = hlc.Timestamp{}
 				}
@@ -3122,13 +3135,15 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 				} else {
 					ks.chain.Delete(commitTS)
 				}
+				g.indexHistory(ks, true)
 				if ks.latestCommitted.Less(commitTS) {
 					ks.latestCommitted = commitTS
 				}
 				if k := scalarKinds[string(intent.Key)]; k != replicatedKeyKindUnknown {
-					ks.scalarKind = k
+					g.setScalarKind(ks, k)
 				}
 				if ks.activeIntentTxn == txnID {
+					g.indexHistory(ks, ks.chain.Len() > 0)
 					ks.activeIntentTxn = 0
 					ks.activeIntentTS = hlc.Timestamp{}
 				}

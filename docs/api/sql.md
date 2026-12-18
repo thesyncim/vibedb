@@ -124,6 +124,52 @@ return vibedb.WithTx(ctx, s, vibedb.TxOptions{}, func(tx *vibedb.Session) error 
 })
 ```
 
+## Reading multiple result sets
+
+Run [the report procedure](../reference/sql.md#returning-multiple-result-sets)
+inside an explicit transaction. Read the initial output row, then call
+`NextResultSet` for each exported cursor. An empty set still returns
+`true`. Advancing invalidates the previous set's borrowed rows and schema.
+Read the column names again because each result can have a different shape.
+
+```go
+func readReport(ctx context.Context, db vibedb.DB, visit func(int, *vibedb.Cursor) error) error {
+    if err := db.Begin(ctx, vibedb.TxOptions{}); err != nil {
+        return err
+    }
+    defer db.Rollback(context.WithoutCancel(ctx))
+    rows, err := db.Query(ctx, "CALL invoice_report('invoice_ids','invoice_amounts')")
+    if err != nil {
+        return err
+    }
+    defer rows.Close()
+    for set := 0; ; set++ {
+        for rows.Next() {
+            if err := visit(set, rows); err != nil {
+                return err
+            }
+        }
+        more, err := rows.NextResultSet()
+        if err != nil {
+            return err
+        }
+        if !more {
+            break
+        }
+    }
+    if err := rows.Close(); err != nil {
+        return err
+    }
+    return db.Commit(ctx)
+}
+```
+
+The native TCP client requests each subsequent set separately. The Go
+SQL adapter provides `sql.Rows.NextResultSet()` and reports errors through
+`rows.Err()`. Closing the result early leaves unfetched cursors available
+until the transaction ends. For incremental reads within a single large
+set, close the initial result and use `FETCH FORWARD 100 FROM invoice_ids`.
+
 ## Graph queries
 
 ### Query a graph over tables

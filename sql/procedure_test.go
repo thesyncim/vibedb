@@ -43,3 +43,32 @@ func TestProcedureOutputGrammar(t *testing.T) {
 		t.Fatalf("DROP signature includes OUT-only parameters: %+v", drop.DropFunction)
 	}
 }
+
+func TestProcedureRefcursorGrammar(t *testing.T) {
+	st, err := ParseStatement("CREATE PROCEDURE p(INOUT a refcursor, OUT b pg_catalog.refcursor) LANGUAGE plpgsql AS $$ BEGIN OPEN a FOR SELECT 1; OPEN b FOR SELECT 2; END $$")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, mode := range []string{"INOUT", "OUT"} {
+		p := st.CreateFunction.Params[i]
+		if p.Mode != mode || p.Type != "REFCURSOR" {
+			t.Fatalf("bad param %+v", p)
+		}
+	}
+	drop, err := ParseStatement("DROP PROCEDURE p(INOUT a refcursor, OUT b refcursor)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig := drop.DropFunction.Types; len(sig) != 1 || sig[0] != "REFCURSOR" {
+		t.Fatalf("DROP signature %v", sig)
+	}
+	for _, src := range []string{
+		"CREATE PROCEDURE p(OUT a refcursor) LANGUAGE sql AS 'DELETE FROM x'",
+		"CREATE PROCEDURE p(OUT a refcursor[]) LANGUAGE plpgsql AS 'BEGIN NULL; END'",
+		"CREATE FUNCTION p() RETURNS refcursor LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+	} {
+		if _, err := ParseStatement(src); err == nil {
+			t.Errorf("accepted %q", src)
+		}
+	}
+}

@@ -168,6 +168,7 @@ func (s *SQLSession) QueryInto(ctx context.Context, text string, args []any, dst
 }
 
 type sqlPlan struct {
+	sets []string
 	pgwire.BackendStatement
 	owner  *SQLSession
 	handle *driver.Prepared
@@ -187,14 +188,36 @@ func (p *sqlPlan) QuerySnapshot(ctx context.Context, args []any) (query.Cursor, 
 	if err := p.owner.ready(ctx); err != nil {
 		return query.Cursor{}, err
 	}
+	mark := p.owner.session.portals.Mark()
 	if err := p.BackendStatement.QueryInto(ctx, args, &p.rows); err != nil {
 		return query.Cursor{}, err
+	}
+	if p.owner.session.portals.Mark() > mark {
+		p.sets = p.owner.session.portals.NamesSince(mark)
 	}
 	p.owner.current = p
 	return p.rows.Snapshot(), nil
 }
 
+func (p *sqlPlan) PendingResultSets() []string { return p.sets }
+
+func (p *sqlPlan) FetchResultSet(ctx context.Context, name string) (query.Cursor, []string, []query.OutputColumn, error) {
+	if err := p.rows.Close(); err != nil {
+		return query.Cursor{}, nil, nil, err
+	}
+	f, err := p.owner.session.preparePortal(driver.PortalCommand{Name: name, All: true})
+	if err != nil {
+		return query.Cursor{}, nil, nil, err
+	}
+	defer f.Close()
+	if err = f.QueryInto(ctx, nil, &p.rows); err != nil {
+		return query.Cursor{}, nil, nil, err
+	}
+	return p.rows.Snapshot(), f.Columns(), f.AppendSchema(nil), nil
+}
+
 func (p *sqlPlan) ReleaseRows() error {
+	p.sets = nil
 	p.owner.current = nil
 	err := p.rows.Close()
 	if p.once {

@@ -226,7 +226,7 @@ func (s *ReplicatedShardParticipantStore) encodeRowLockKeys(
 			if readErr == nil && discovered != replicatedKeyKindUnknown {
 				g.mu.Lock()
 				ks := g.getOrCreateKey(key)
-				ks.scalarKind = discovered
+				g.setScalarKind(ks, discovered)
 				g.mu.Unlock()
 				if discovered == replicatedKeyKindString {
 					scalar = *fallback

@@ -107,11 +107,19 @@ const (
 	KindDo
 	KindCreateTrigger
 	KindDropTrigger
+	// KindFetch reads a session-local exported cursor.
+	KindFetch
+	// KindCloseCursor releases an exported cursor.
+	KindCloseCursor
 )
 
 // String answers the statement's leading keyword.
 func (k Kind) String() string {
 	switch k {
+	case KindFetch:
+		return "FETCH"
+	case KindCloseCursor:
+		return "CLOSE CURSOR"
 	case KindInsert:
 		return "INSERT"
 	case KindUpdate:

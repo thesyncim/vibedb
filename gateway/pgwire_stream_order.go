@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"sync"
+
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -11,11 +13,19 @@ func streamOrderEligible(tree *sqlast.SelectStmt, compiled *query.Statement) boo
 
 type streamOrderState struct{ pages query.OrderedPages }
 
-func (o *streamOrderState) close() error { return o.pages.Close() }
+var orderPagePool = sync.Pool{New: func() any { return new(streamOrderState) }}
+
+func (o *streamOrderState) close() error {
+	if err := o.pages.ResetForReuse(64 << 10); err != nil {
+		return err
+	}
+	orderPagePool.Put(o)
+	return nil
+}
 
 func (s *distributedRowStream) nextOrder() (query.Cursor, bool, error) {
 	if s.order == nil {
-		s.order = new(streamOrderState)
+		s.order = orderPagePool.Get().(*streamOrderState)
 		for {
 			ok, err := s.readPage()
 			if err != nil {

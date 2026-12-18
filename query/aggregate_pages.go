@@ -33,15 +33,65 @@ func (s *Statement) CanPageAggregate() bool {
 	return hasAggregate
 }
 
-// AggregatePages is a single-use reduction. Keep the same statement, arguments
+// AggregatePages folds one result at a time. Keep the same statement, arguments
 // and dedicated Exec for all Add calls and Finish. The page can be overwritten
-// immediately after Add. Discard the reduction on error.
+// immediately after Add. Reset before reuse, including on error.
 type AggregatePages struct {
 	statement *Statement
 	exec      *Exec
 	accs      []aggAcc
+	spare     []aggAcc
 	grouped   *pageGroups
 	finish    bool
+}
+
+// Reset invalidates the cursor and detaches the statement, Exec and all
+// input views. Only small accumulator arrays and group arenas survive.
+func (a *AggregatePages) Reset() {
+	spare := a.spare
+	if len(a.accs) > 0 {
+		spare = a.accs[:0]
+		if cap(spare) > 32 {
+			spare = nil
+		} else {
+			resetPageAccs(a.accs)
+		}
+	}
+	g := a.grouped
+	if g != nil {
+		if cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128 {
+			g = nil
+		} else {
+			clear(g.groups)
+			g.groups = g.groups[:0]
+			clear(g.arena.heads)
+			resetPageAccs(g.arena.accs)
+			g.arena.rewind()
+			g.index.reset()
+			g.bytes = 0
+		}
+	}
+	*a = AggregatePages{spare: spare, grouped: g}
+}
+
+// A reducer can move to a new Exec whose budget epoch matches the old
+// one. Clear leases unconditionally before reusing compact decimal storage.
+func resetPageAccs(accs []aggAcc) {
+	resetAggs(accs)
+	for i := range accs {
+		accs[i].lease = aggregateLease{}
+		n := accs[i].num
+		if n != nil && (i >= 16 || cap(n.owned) > 128 || !smallPageSum(&n.sum) || !smallPageSum(&n.average)) {
+			accs[i].num = nil
+		}
+	}
+}
+
+func smallPageSum(s *decimalSum) bool {
+	words := cap(s.coeff.Bits()) + cap(s.scale.Bits()) + cap(s.termCoeff.Bits()) +
+		cap(s.termScale.Bits()) + cap(s.pow.Bits()) + cap(s.tmp.Bits()) +
+		cap(s.rem.Bits()) + cap(s.aux.Bits()) + cap(s.exp.Bits())
+	return words <= 64 && cap(s.parse) <= 128
 }
 
 // Add consumes one borrowed input segment, without formatting partial results.
@@ -144,7 +194,8 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 		return a.grouped.fold(p, w, selected)
 	}
 	if a.accs == nil {
-		a.accs = make([]aggAcc, len(p.columns))
+		a.accs = resize(a.spare, len(p.columns))
+		a.spare = nil
 	}
 	if err := p.accumulateColumnBatch(a.accs, ctx, selected, dense, &w.aggregateBudget, w); err != nil {
 		return err

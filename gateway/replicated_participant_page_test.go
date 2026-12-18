@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -65,6 +66,7 @@ func historyFixture(n int) *replicatedParticipantGroup {
 		ks := g.getOrCreateKey(EncodeDistributedKey("t", strconv.Itoa(i)))
 		ks.scalarKind = replicatedKeyKindNumber
 		ks.chain.Delete(hlc.Timestamp{WallTime: 1})
+		g.indexHistory(ks, true)
 	}
 	return g
 }
@@ -98,5 +100,88 @@ func BenchmarkParticipantPageHistory(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestParticipantPageHistoryLifecycle(t *testing.T) {
+	const n = 5000
+	g := historyFixture(n)
+	// Remove arbitrary nodes, including internal ones, then remap all slots.
+	for i := 1; i <= n; i++ {
+		k := string(EncodeDistributedKey("t", strconv.Itoa((i*97)%n+1)))
+		if i%7 != 0 {
+			g.deleteKeyLocked(k, g.keyIdx[k])
+		}
+	}
+	if !g.maybeCompactKeyStatesLocked() {
+		t.Fatal("expected slot compaction")
+	}
+	for _, table := range []string{"before", "z", "t"} {
+		for i := n + 1; i <= n+50; i++ {
+			key := EncodeDistributedKey(table, strconv.Itoa(i))
+			ks := g.getOrCreateKey(key)
+			ks.chain.Delete(hlc.Timestamp{WallTime: 1})
+			g.indexHistory(ks, true)
+		}
+	}
+	var after []byte
+	want := 1
+	for {
+		rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", after, 13, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			for want <= n+50 && g.lookupKey(EncodeDistributedKey("t", strconv.Itoa(want))) == nil {
+				want++
+			}
+			if want > n+50 || string(row.key) != "t\x00"+strconv.Itoa(want) {
+				t.Fatalf("expected %d, got %q", want, row.key)
+			}
+			want++
+		}
+		after = rows[len(rows)-1].order
+	}
+	if want != n+51 {
+		t.Fatalf("missing rows from %d", want)
+	}
+}
+
+func TestParticipantPageIntentAndKind(t *testing.T) {
+	g := historyFixture(0)
+	writes := []distributedtxn.WriteIntent{{Key: EncodeDistributedKey("t", "2")}, {Key: EncodeDistributedKey("t", "10")}}
+	if err := reserveLocalIntents(nil, g, 1, 1, hlc.Timestamp{}, hlc.Timestamp{WallTime: 1}, nil, writes); err != nil {
+		t.Fatal(err)
+	}
+	for i := range writes {
+		g.setScalarKind(g.lookupKey(writes[i].Key), replicatedKeyKindString)
+	}
+	rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", nil, 3, false)
+	if err != nil || len(rows) != 2 || string(rows[0].key) != "t\x0010" {
+		t.Fatalf("expected lexical order, got %v %v", rows, err)
+	}
+	releaseLocalIntents(g, 1, writes)
+	if g.historyRoot != 0 {
+		t.Fatal("aborted writes remained indexed")
+	}
+}
+
+func BenchmarkParticipantPageHistorySeek(b *testing.B) {
+	for _, size := range []int{1024, 65536} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			g := historyFixture(size)
+			page := make([]participantPageKey, 0, 32)
+			after := g.lookupKey(EncodeDistributedKey("t", strconv.Itoa(size-32))).historyOrder(nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := g.mergePageHistory(b.Context(), page, "t\x00", after, 32, false)
+				if err != nil || len(rows) != 32 {
+					b.Fatalf("got %d %v", len(rows), err)
+				}
+			}
+		})
 	}
 }

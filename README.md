@@ -147,6 +147,9 @@ can handle audit errors in a protected block. Procedures support
 and can capture results from queries and writes in local variables.
 Use [cursors and records](docs/reference/sql.md#cursors-records-and-output-parameters)
 to process rows and return a summary through `OUT` or `INOUT` parameters.
+A procedure can also [return multiple result sets](docs/reference/sql.md#returning-multiple-result-sets)
+through transaction-scoped cursors. Native and Go SQL clients can advance
+with `NextResultSet`.
 RF3 commits the statement and its trigger effects atomically across groups.
 
 ## Add and change graph edges

@@ -12,12 +12,15 @@ import (
 // detaches the projection before releasing its statement, so later DML and
 // other OPENs on the same connection cannot change its snapshot.
 type ProcedureCursors struct {
-	slots []procedurePortal
-	depth int
-	bytes int64
+	Registry *PortalRegistry
+	slots    []procedurePortal
+	depth    int
+	bytes    int64
 }
 
 type procedurePortal struct {
+	namebuf             []byte
+	schema              []query.OutputColumn
 	id, depth, position int
 	columns             []string
 	cells               []query.Cell
@@ -40,8 +43,9 @@ func (p *procedurePortal) Next() bool            { p.position++; return p.positi
 func (p *procedurePortal) Close() error {
 	clear(p.columns)
 	clear(p.cells)
-	*p = procedurePortal{columns: p.columns[:0], cells: p.cells[:0], data: p.data[:0]}
-	if cap(p.cells)*64+cap(p.data)+cap(p.columns)*16 > 64<<10 {
+	clear(p.schema)
+	*p = procedurePortal{namebuf: p.namebuf[:0], schema: p.schema[:0], columns: p.columns[:0], cells: p.cells[:0], data: p.data[:0]}
+	if cap(p.namebuf) > 256 || cap(p.schema) > 64 || cap(p.cells)*64+cap(p.data)+cap(p.columns)*16 > 64<<10 {
 		*p = procedurePortal{}
 	}
 	return nil
@@ -50,6 +54,10 @@ func (p *procedurePortal) Close() error {
 // OpenCursor consumes rows and closes the source on every path. The limit
 // covers logical cell storage and payloads across all open portals.
 func (s *ProcedureCursors) OpenCursor(ctx context.Context, id int, columns []string, rows procedureRows) (err error) {
+	return s.OpenCursorSchema(ctx, id, columns, rows, nil)
+}
+
+func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns []string, rows procedureRows, schema []query.OutputColumn) (err error) {
 	var p *procedurePortal
 	defer func() {
 		if e := rows.Close(); e != nil {
@@ -80,7 +88,23 @@ func (s *ProcedureCursors) OpenCursor(ctx context.Context, id int, columns []str
 		s.slots = append(s.slots, procedurePortal{})
 		p = &s.slots[len(s.slots)-1]
 	}
+	if r := s.Registry; r != nil && cap(p.columns) == 0 && len(r.spare) > 0 {
+		last := len(r.spare) - 1
+		*p = r.spare[last]
+		r.spare[last] = procedurePortal{}
+		r.spare = r.spare[:last]
+	}
+	// Even an empty projection owns metadata. Count it toward the same
+	// limit so repeated exports cannot retain unlimited empty portals.
+	p.bytes = 128 + int64(len(columns))*16 + int64(len(schema))*128
+	for _, name := range columns {
+		p.bytes += int64(len(name))
+	}
+	if p.bytes+s.bytes > cursorBudget {
+		return &wasmFuncError{"54000", "procedure cursor storage exceeded"}
+	}
 	p.columns = append(p.columns, columns...)
+	p.schema = append(p.schema, schema...)
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -118,6 +142,7 @@ func (s *ProcedureCursors) ResetCursors() {
 		s.slots = nil
 	}
 	s.depth = 0
+	s.Registry = nil
 }
 
 // BeginCursorScope tracks a subtransaction created for an EXCEPTION block.

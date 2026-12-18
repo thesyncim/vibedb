@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -15,8 +16,17 @@ import (
 // stay on the ordinary executor, including locking and volatile statements.
 func streamSelectEligible(tree *sqlast.SelectStmt, compiled *query.Statement) bool {
 	if tree == nil || compiled == nil || tree.With != nil || tree.Set != nil || tree.Extensions != nil || tree.Distinct || tree.LockMode != sqlast.RowLockNone ||
-		len(tree.From) == 0 || len(tree.Windows) != 0 || tree.Correlation != nil {
+		len(tree.From) == 0 || tree.Correlation != nil {
 		return false
+	}
+	if compiled.CanPageWindow() {
+		return streamWindowEligible(tree, compiled)
+	}
+	if len(tree.Windows) != 0 {
+		return false
+	}
+	if len(tree.From) > 2 {
+		return streamMultiEligible(tree, compiled)
 	}
 	if len(tree.From) > 1 {
 		return streamJoinEligible(tree, compiled)
@@ -62,6 +72,7 @@ const readPageRows = 32
 // ReadBatch enforces visibility, intent resolution and read tracking against
 // the original transaction. No worker runs while the consumer is blocked.
 type distributedRowStream struct {
+	matches   *outerMatches
 	scratch   *distributedtxn.ScanScratch
 	ctx       context.Context
 	dtx       *DistributedTxSession
@@ -69,14 +80,17 @@ type distributedRowStream struct {
 	stmt      *postgresStatement
 	args      []any
 	prefix    []byte
+	targets   []distributedShardTarget
 	shards    []distributedShardTarget
 	snap      *Snapshot
 	cursor    distributedtxn.ScanCursor
 	window    query.PageWindow
 	batch     *store.ScanBatch
 	aggregate *query.AggregatePages
+	multi     *streamMultiState
 	join      *streamJoinState
 	order     *streamOrderState
+	windows   *streamWindowState
 	*streamBuffers
 	oversize  bool
 	budget    query.PageBudget
@@ -86,8 +100,9 @@ type distributedRowStream struct {
 // Only recycle ordinary pages. Large documents can leave a large tape and
 // source arena attached to a Segment even after Reset.
 type streamBuffers struct {
-	segment store.Segment
-	exec    query.Exec
+	reduction query.AggregatePages
+	segment   store.Segment
+	exec      query.Exec
 }
 
 var streamBufferPool = sync.Pool{New: func() any { return new(streamBuffers) }}
@@ -98,33 +113,50 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	if snap == nil {
 		return nil, ErrNoCatalog
 	}
-	s := &distributedRowStream{ctx: ctx, dtx: dtx, ephemeral: ephemeral, stmt: p, args: args, snap: snap}
+	// One idle workspace per session, valid only for this compiled plan.
+	// Re-resolve the current placement on every execution.
+	s := p.session.idleStream
+	if s == nil || s.stmt != p {
+		if s != nil {
+			s.exec.Release()
+		}
+		s = &distributedRowStream{stmt: p}
+	}
+	p.session.idleStream = nil
+	s.ctx, s.dtx, s.ephemeral, s.args, s.snap = ctx, dtx, ephemeral, args, snap
 	if err := s.resetScan(p.tree.From[0].Name); err != nil {
+		if s.streamBuffers != nil {
+			s.exec.Release()
+		}
 		return nil, err
 	}
-	if len(p.tree.From) == 1 && len(p.tree.OrderBy) == 0 {
+	if s.streamBuffers == nil {
+		s.streamBuffers = streamBufferPool.Get().(*streamBuffers)
+	}
+	if len(p.tree.From) == 1 && len(p.tree.OrderBy) == 0 && !p.compiled.CanPageWindow() {
 		if p.compiled.CanPageAggregate() {
-			s.aggregate = new(query.AggregatePages)
+			s.aggregate = &s.reduction
 		} else if p.tree.Offset != nil || p.tree.Limit != nil {
 			window, err := p.compiled.BindPageWindow(args)
 			if err != nil {
+				s.exec.Release()
 				return nil, err
 			}
 			s.window = window
 		}
 	}
-	s.streamBuffers = streamBufferPool.Get().(*streamBuffers)
 	s.exec.Options = opts
 	s.scratch = scanScratchPool.Get().(*distributedtxn.ScanScratch)
 	return s, nil
 }
 
 func (s *distributedRowStream) resetScan(table string) error {
-	shards, err := s.dtx.tableShards(s.snap, table)
+	shards, err := tableShardsInto(s.snap, table, s.targets)
 	if err != nil {
 		return err
 	}
-	s.prefix = EncodeDistributedTablePrefix(table)
+	s.prefix = append(append(s.prefix[:0], table...), 0)
+	s.targets = shards
 	s.shards = shards
 	s.cursor.Reset()
 	return nil
@@ -132,10 +164,22 @@ func (s *distributedRowStream) resetScan(table string) error {
 
 func (s *distributedRowStream) NextBatch() (query.Cursor, bool, error) {
 	cur, ok, err := s.next()
+	if err != nil {
+		s.oversize = true
+	}
 	return cur, ok, s.stmt.session.statementError(err)
 }
 
 func (s *distributedRowStream) next() (query.Cursor, bool, error) {
+	if s.stmt.compiled == nil {
+		return query.Cursor{}, false, driver.ErrPreparedClosed
+	}
+	if s.stmt.compiled.CanPageWindow() {
+		return s.nextWindow()
+	}
+	if len(s.stmt.tree.From) > 2 {
+		return s.nextMulti()
+	}
 	if len(s.stmt.tree.From) > 1 {
 		return s.nextJoin()
 	}
@@ -170,7 +214,9 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 }
 
 func (s *distributedRowStream) readPage() (bool, error) {
-	size := s.window.PageSize(readPageRows)
+	return s.readPageSize(s.window.PageSize(readPageRows))
+}
+func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 	for len(s.shards) > 0 && size > 0 {
 		if err := s.ctx.Err(); err != nil {
 			return false, err
@@ -196,9 +242,15 @@ func (s *distributedRowStream) readPage() (bool, error) {
 		} else {
 			s.segment.Reset()
 		}
+		if s.matches != nil {
+			s.matches.begin(group)
+		}
 		pageBytes := 0
 		for i, doc := range vals {
 			if !found[i] || len(keys[i]) <= len(s.prefix) || !bytes.HasPrefix(keys[i], s.prefix) {
+				continue
+			}
+			if s.matches != nil && s.matches.skip(keys[i]) {
 				continue
 			}
 			pageBytes += len(doc)
@@ -234,22 +286,40 @@ func (s *distributedRowStream) project() (query.Cursor, bool, error) {
 
 func (s *distributedRowStream) Close() error {
 	var err error
+	if s.windows != nil {
+		err = s.windows.close()
+	}
 	if s.order != nil {
 		err = s.order.close()
+		s.order = nil
 	}
-	if s.oversize {
+	p := s.stmt
+	if s.aggregate != nil {
+		s.aggregate.Reset()
+	}
+	reuse := !s.oversize && err == nil && p.compiled != nil && p.session.idleStream == nil &&
+		len(p.tree.Columns) <= 16 && len(p.tree.From) <= 8 && cap(s.targets) <= 256 && cap(s.prefix) <= 1024 &&
+		s.exec.Result.ReuseCapacityBytes() <= 512<<10
+	if reuse {
+		s.exec.ClearBorrowedViews()
+		s.exec.Options = query.ExecOptions{}
+		s.segment.Reset()
+	} else if s.oversize {
 		s.exec.Release()
 	} else {
 		s.exec.ResetReadForReuse(64 << 10)
 		s.segment.Reset()
 		streamBufferPool.Put(s.streamBuffers)
 	}
+	if s.multi != nil {
+		s.multi.close(s)
+		s.multi = nil
+	}
 	if s.join != nil {
 		s.join.close(s)
 		s.join = nil
 		s.batch = nil
 	}
-	s.streamBuffers = nil
 	if s.scratch != nil {
 		s.scratch.Reset()
 		scanScratchPool.Put(s.scratch)
@@ -258,6 +328,14 @@ func (s *distributedRowStream) Close() error {
 	if s.ephemeral {
 		_ = s.dtx.Rollback(context.WithoutCancel(s.ctx))
 	}
-	s.stmt.session.endStatement()
+	p.session.endStatement()
+	if reuse {
+		s.cursor.Reset()
+		clear(s.targets)
+		*s = distributedRowStream{stmt: p, targets: s.targets, prefix: s.prefix, cursor: s.cursor, streamBuffers: s.streamBuffers}
+		p.session.idleStream = s
+	} else {
+		s.streamBuffers = nil
+	}
 	return err
 }

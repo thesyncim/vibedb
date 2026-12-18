@@ -32,9 +32,10 @@ batches and a subset of PL/pgSQL. Stored procedures can run static
 queries and mutations in branches and loops, bind dynamic commands with
 `EXECUTE ... USING`, read results with `INTO [STRICT]` and recover using
 `EXCEPTION` blocks. [Cursors and records](reference/sql.md#cursors-records-and-output-parameters)
-support row processing and output parameters return a row to the caller.
+support row processing. Export `REFCURSOR` parameters to
+[return multiple results](reference/sql.md#returning-multiple-result-sets).
 [Distributed scans](reference/sql.md#distributed-result-streaming) page keys
-and rows for eligible projections, aggregates, sorts and joins.
+and rows for eligible projections, aggregates, sorts, outer and multiway joins and windows.
 RF3 shares procedure definitions across
 gateways. [Row triggers](reference/sql.md#row-validation-triggers)
 support `OLD` and `NEW`, delete guards, conditional rewrites and nested

@@ -200,3 +200,33 @@ func TestCursorBoundArgsAndMove(t *testing.T) {
 		t.Fatalf("moves %d", p.moves)
 	}
 }
+
+func TestProcedureCursorParams(t *testing.T) {
+	spec := FuncSpec{Name: "open_rows", Language: "plpgsql", ReturnType: "void", Params: []ParamSpec{
+		{Name: "n", Type: "INTEGER"},
+		{Name: "a", Type: "REFCURSOR", Mode: "INOUT"},
+		{Name: "b", Type: "REFCURSOR", Mode: "OUT"},
+	}, Body: `DECLARE v integer; BEGIN
+		ASSERT NOT FOUND;
+		OPEN a FOR SELECT id FROM items;
+		FETCH RELATIVE -1 FROM a INTO v;
+		ASSERT FOUND AND v=73;
+		CLOSE a;
+		ASSERT b IS NULL;
+		b := 'second';
+		OPEN b FOR SELECT id FROM items;
+	END;`}
+	fn, err := CompileProcedure(spec, func(string, []int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &cursorProbe{code: fn}
+	sc := NewEvalScratch()
+	args := []Value{Int64Value(4), TextValue([]byte("first")), TextValue([]byte("ignored"))}
+	if err := fn.EvalProcedure(t.Context(), args, sc, p); err != nil {
+		t.Fatal(err)
+	}
+	if p.current != 3 || fn.IntoTargets(0).Cursor != 2 || string(args[1].Bytes) != "first" || string(args[2].Bytes) != "second" {
+		t.Fatalf("cursor slots %d args=%v", p.current, args)
+	}
+}
