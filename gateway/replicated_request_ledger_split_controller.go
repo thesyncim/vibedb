@@ -66,10 +66,15 @@ func (c *RequestLedgerSplitController) Run(ctx context.Context) error {
 	var w ledgerWorkspace
 	plan, err := w.open(ctx, c.Workspace, base, c.Plan)
 	if err == nil {
-		worker := *c
-		worker.Plan = plan
-		worker.Journal = &w.journal
-		worker.Stages = [2]*durable.Table{w.tables[1], w.tables[2]}
+		// Voter provisioning mutates the worker's successor bindings.
+		// Give each attempt its own scratch without copying snapshot locks.
+		worker := RequestLedgerSplitController{
+			Voters: c.Voters, Workspace: c.Workspace, Authority: c.Authority,
+			Plan: plan, Session: c.Session, Source: c.Source,
+			Journal: &w.journal, Stages: [2]*durable.Table{w.tables[1], w.tables[2]},
+			Successors: c.Successors, StartSuccessors: c.StartSuccessors,
+			guard: c.guard,
+		}
 		err = worker.run(ctx, base)
 	}
 	return errors.Join(err, w.close())

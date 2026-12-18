@@ -67,6 +67,19 @@ func (s *stmt) pageCursorEligible() bool {
 // One synchronous page producer per prepared procedure. All source and
 // parameter references expire before the next instruction runs.
 type localCursorPages struct {
+	cursorPageRun
+	segment   store.Segment
+	doc       []byte
+	schema    []query.OutputColumn
+	order     query.OrderedPages
+	join      *localCursorJoin
+	reduction query.AggregatePages
+	columnar  *durable.ColumnarKeys
+}
+
+// Clear borrowed state as a unit. The reusable segment owns a mutex and
+// must stay in place across executions.
+type cursorPageRun struct {
 	query.Cursor
 	ctx             context.Context
 	step            *stmt
@@ -75,20 +88,13 @@ type localCursorPages struct {
 	disk            *txTable
 	portal          *procedurePortal
 	limit, metadata int64
-	segment         store.Segment
 	pageBytes       int
 	oversized       bool
-	doc             []byte
-	schema          []query.OutputColumn
-	order           query.OrderedPages
 	sorted          bool
 	window          query.PageWindow
 	budget          query.PageBudget
-	join            *localCursorJoin
 	windows         *query.WindowPages
 	reduce          bool
-	reduction       query.AggregatePages
-	columnar        *durable.ColumnarKeys
 }
 
 func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m *memoryRows, d *txTable) error {
@@ -120,7 +126,8 @@ func (q *localCursorPages) Close() error {
 		q.doc = nil
 	}
 	clear(q.schema)
-	*q = localCursorPages{columnar: q.columnar, join: q.join, reduction: q.reduction, segment: q.segment, order: q.order, doc: q.doc, schema: q.schema[:0]}
+	q.schema = q.schema[:0]
+	q.cursorPageRun = cursorPageRun{}
 	return err
 }
 
