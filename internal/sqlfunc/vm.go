@@ -15,6 +15,8 @@ const (
 	opPushInt
 	opPushFloat
 	opPushText
+	opRecordApply
+	opRecordLoad
 	opLoadLocal
 	opStoreLocal
 	opPop
@@ -63,6 +65,7 @@ const (
 	opAssertFailed
 	opCaseNotFound
 	opMutation
+	opCursor
 	opEnterBlock
 	opLeaveBlock
 
@@ -156,6 +159,7 @@ func (s *EvalScratch) SetArena(arena []byte) {
 // CompiledFunc is an immutable, concurrency-safe compiled representation of a
 // PostgreSQL LANGUAGE sql or LANGUAGE plpgsql stored function.
 type CompiledFunc struct {
+	outputs         []procedureOutput
 	into            map[uint32]IntoTargets
 	regions         []exceptionRegion
 	spec            FuncSpec
@@ -268,6 +272,11 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 
 	locals := s.locals[localBase:needed]
 	copy(locals[:argc], args)
+	for _, out := range fn.outputs {
+		if out.pure {
+			locals[out.slot] = NullValue()
+		}
+	}
 	for i := argc; i < fn.numLocals; i++ {
 		locals[i] = Value{}
 	}
@@ -329,6 +338,23 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 		case opPushText:
 			s.stack = append(s.stack, TextValue(fn.constBytes[in.arg]))
 
+		case opRecordApply:
+			for _, f := range fn.into[in.arg].record.fields {
+				locals[f.slot] = locals[f.stage]
+				locals[f.stage] = Value{}
+			}
+			locals[in.aux] = BoolValue(true)
+		case opRecordLoad:
+			if locals[in.aux].Kind == KindNull || locals[in.arg].Kind == missingRecordField {
+				s.stack = s.stack[:stackBase]
+				s.locals = s.locals[:localBase]
+				s.depth--
+				if locals[in.aux].Kind == KindNull {
+					return NullValue(), &blockError{"55000", fmt.Errorf("%w: record is not assigned yet", ErrRuntime)}
+				}
+				return NullValue(), &blockError{"42703", fmt.Errorf("%w: record has no such field", ErrRuntime)}
+			}
+			s.stack = append(s.stack, locals[in.arg])
 		case opLoadLocal:
 			s.stack = append(s.stack, locals[in.arg])
 
@@ -708,6 +734,21 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			if in.op == opLeaveBlock {
 				pc = int(in.arg)
+			}
+		case opCursor:
+			var target IntoTargets
+			if in.aux != 0 {
+				target = fn.into[in.aux]
+			}
+			found, err := s.execCursor(int(in.arg), target, locals)
+			if err != nil {
+				s.stack = s.stack[:stackBase]
+				s.locals = s.locals[:localBase]
+				s.depth--
+				return NullValue(), err
+			}
+			if in.aux != 0 {
+				s.stack = append(s.stack, BoolValue(found))
 			}
 		case opMutation:
 			if err := s.execMutation(in.arg, locals); err != nil {

@@ -60,6 +60,10 @@ const (
 	OutputSQLVarchar
 	OutputSQLName
 	OutputSQLBPChar
+	// Preserve declared numeric domains on routine output rows. Unlike
+	// OutputSQLNumber, each has an unambiguous PostgreSQL wire type.
+	OutputSQLInt8
+	OutputSQLFloat8
 )
 
 // OutputColumn is cold result-schema metadata. Ordinal is the stable column ID

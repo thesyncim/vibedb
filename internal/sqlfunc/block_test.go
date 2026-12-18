@@ -89,7 +89,7 @@ func TestAnonymousBlockRejectsInvalidPrograms(t *testing.T) {
 	for _, body := range []string{
 		"BEGIN IF false THEN RETURN NULL; END IF; END",
 		"BEGIN RAISE 'extra', 1; END", "BEGIN NULL; END rogue", "BEGIN END; BEGIN END;",
-		"DECLARE n numeric( BEGIN NULL; END", "DECLARE s record; BEGIN NULL; END",
+		"DECLARE n numeric( BEGIN NULL; END", "DECLARE s record; BEGIN s := 1; END",
 		"'BEGIN NULL; END'", "BEGIN RAISE NOTICE 'not supported'; END",
 	} {
 		if _, err := CompileBlock(body, nil); !errors.Is(err, ErrCompile) {

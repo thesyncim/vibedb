@@ -89,13 +89,13 @@ func (d *DynamicProcedure[T]) Bind(ctx context.Context, p *Procedure, index int,
 		}
 		into := p.block.IntoTargets(index)
 		write := tree.Kind == ast.KindInsert || tree.Kind == ast.KindUpdate || tree.Kind == ast.KindDelete
-		if tree.Explain || !write && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0) || tree.Params() != len(order) {
+		if tree.Explain || write && into.Cursor != 0 || !write && tree.Kind != ast.KindSelect || tree.ReturnsRows() != (into.Count > 0 || into.Cursor != 0) || tree.Params() != len(order) {
 			return &wasmFuncError{"0A000", "EXECUTE requires a single mutation or a result-producing statement with INTO and numbered parameters"}
 		}
 		for i, n := range order {
 			order[i] = slots[n]
 		}
-		step, err := prepare(ctx, text, len(order), into.Count > 0)
+		step, err := prepare(ctx, text, len(order), into.Count > 0 || into.Cursor != 0)
 		if err != nil {
 			return err
 		}
@@ -126,7 +126,7 @@ func (c *conn) prepareDynamic(ctx context.Context, text string, n int, into bool
 }
 
 // Into reports whether this execution expects a row.
-func (d *DynamicProcedure[T]) Into() bool { return d.into.Count > 0 }
+func (d *DynamicProcedure[T]) Into() bool { return d.into.Count > 0 || d.into.Cursor != 0 }
 
 // Adapt the connection-owned row buffer without allocating a cursor handle.
 type procedureCursor rows
@@ -143,60 +143,77 @@ type procedureRows interface {
 
 // Fetch copies only the first row before releasing the borrowed result.
 // STRICT probes one more row without materializing a second set of values.
-func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns int, rows procedureRows) error {
+func (d *DynamicProcedure[T]) Fetch(locals []sqlfunc.Value, columns []string, rows procedureRows) error {
 	return fetchProcedureRow(d.into, locals, columns, rows)
 }
 
 // FetchInto consumes a prepared statement's result in the current VM frame.
-func (p *Procedure) FetchInto(index int, locals []sqlfunc.Value, columns int, rows procedureRows) error {
+func (p *Procedure) FetchInto(index int, locals []sqlfunc.Value, columns []string, rows procedureRows) error {
 	return fetchProcedureRow(p.block.IntoTargets(index), locals, columns, rows)
 }
 
-func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns int, rows procedureRows) (err error) {
+func fetchProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns []string, rows procedureRows) (err error) {
 	defer func() {
 		if e := rows.Close(); e != nil {
 			err = errors.Join(e, err)
 		}
 	}()
+	found := rows.Next()
+	if !found && target.Strict {
+		return &wasmFuncError{"P0002", "query returned no rows"}
+	}
+	if err = assignProcedureRow(target, locals, columns, rows, found); err != nil {
+		return err
+	}
+	if found && (target.Strict || target.Single) && rows.Next() {
+		return &wasmFuncError{"P0003", "query returned more than one row"}
+	}
+	return nil
+}
+
+func assignProcedureRow(target sqlfunc.IntoTargets, locals []sqlfunc.Value, columns []string, rows procedureRows, found bool) error {
+	if target.IsRecord() {
+		return target.StageRecord(locals, columns, found, func(i int) (sqlfunc.Value, error) { return procedureValue(rows.Cell(i)) })
+	}
 	values := locals[target.First : target.First+target.Count]
-	if !rows.Next() {
-		if target.Strict {
-			return &wasmFuncError{"P0002", "query returned no rows"}
-		}
+	if !found {
 		clear(values)
 		return nil
 	}
 	for i := range values {
-		if i >= columns {
+		if i >= len(columns) {
 			values[i] = sqlfunc.NullValue()
 			continue
 		}
-		cell := rows.Cell(i)
-		switch cell.Kind() {
-		case query.TypeNull:
-			values[i] = sqlfunc.NullValue()
-		case query.TypeBool:
-			v, _ := cell.Bool()
-			values[i] = sqlfunc.BoolValue(v)
-		case query.TypeString:
-			v, _ := cell.TextBytes()
-			values[i] = sqlfunc.TextValue(bytes.Clone(v))
-		case query.TypeNumber:
-			if v, ok := cell.Int64(); ok {
-				values[i] = sqlfunc.Int64Value(v)
-			} else if v, e := strconv.ParseInt(byteview.String(cell.Payload()), 10, 64); e == nil {
-				values[i] = sqlfunc.Int64Value(v)
-			} else if v, ok := cell.Float64(); ok {
-				values[i] = sqlfunc.Float64Value(v)
-			} else {
-				return &wasmFuncError{"22003", "EXECUTE INTO numeric value out of range"}
-			}
-		default:
-			return &wasmFuncError{"42804", "EXECUTE INTO requires scalar fields"}
+		v, err := procedureValue(rows.Cell(i))
+		if err != nil {
+			return err
 		}
-	}
-	if (target.Strict || target.Single) && rows.Next() {
-		return &wasmFuncError{"P0003", "query returned more than one row"}
+		values[i] = v
 	}
 	return nil
+}
+func procedureValue(cell query.Cell) (sqlfunc.Value, error) {
+	switch cell.Kind() {
+	case query.TypeNull:
+		return sqlfunc.NullValue(), nil
+	case query.TypeBool:
+		v, _ := cell.Bool()
+		return sqlfunc.BoolValue(v), nil
+	case query.TypeString:
+		v, _ := cell.TextBytes()
+		return sqlfunc.TextValue(bytes.Clone(v)), nil
+	case query.TypeNumber:
+		if v, ok := cell.Int64(); ok {
+			return sqlfunc.Int64Value(v), nil
+		} else if v, e := strconv.ParseInt(byteview.String(cell.Payload()), 10, 64); e == nil {
+			return sqlfunc.Int64Value(v), nil
+		} else if v, ok := cell.Float64(); ok {
+			return sqlfunc.Float64Value(v), nil
+		} else {
+			return sqlfunc.NullValue(), &wasmFuncError{"22003", "EXECUTE INTO numeric value out of range"}
+		}
+	default:
+		return sqlfunc.NullValue(), &wasmFuncError{"42804", "EXECUTE INTO requires scalar fields"}
+	}
 }

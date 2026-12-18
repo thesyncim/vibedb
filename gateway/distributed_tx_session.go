@@ -293,6 +293,17 @@ func (a *ShardParticipantAdapter) ScanKeys(ctx context.Context, groupID uint64, 
 	return nil, fmt.Errorf("gateway: participant store %T does not implement ParticipantKeyScanner", a.Store)
 }
 
+// SupportsKeyPages reports the capability of the wrapped participant.
+func (a *ShardParticipantAdapter) SupportsKeyPages() bool {
+	return distributedtxn.CanPageKeys(a.Store)
+}
+
+// ScanKeyPageInto keeps paging at the storage layer, including the memory
+// participant's scratch-backed fast path.
+func (a *ShardParticipantAdapter) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, scratch *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
+	return distributedtxn.ReadKeyPage(ctx, a.Store, groupID, prefix, after, limit, scratch)
+}
+
 // CleanupTxn forwards per-transaction cleanup when the wrapped store
 // implements distributedtxn.ParticipantTxnCleaner.
 func (a *ShardParticipantAdapter) CleanupTxn(txnID uint64) {

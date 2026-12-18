@@ -145,6 +145,8 @@ summaries with `HAVING`. Trigger functions
 can handle audit errors in a protected block. Procedures support
 [dynamic SQL](docs/reference/sql.md#dynamic-sql-in-procedures) with bound parameters
 and can capture results from queries and writes in local variables.
+Use [cursors and records](docs/reference/sql.md#cursors-records-and-output-parameters)
+to process rows and return a summary through `OUT` or `INOUT` parameters.
 RF3 commits the statement and its trigger effects atomically across groups.
 
 ## Add and change graph edges

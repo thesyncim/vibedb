@@ -132,3 +132,67 @@ func BenchmarkDistributedStreamSelect(b *testing.B) {
 		})
 	}
 }
+
+func TestDistributedStreamWindow(t *testing.T) {
+	s, _ := prepareStreamSelect(t, 103)
+	for _, tc := range []struct {
+		sql   string
+		args  []any
+		count int
+	}{
+		{"SELECT n FROM messages WHERE n>=40 LIMIT ? OFFSET ?", []any{int64(33), int64(24)}, 33},
+		{"SELECT n FROM messages WHERE n>=40 LIMIT 99 OFFSET 40", nil, 23},
+		{"SELECT n FROM messages WHERE n>=40 LIMIT 0", nil, 0},
+		{"SELECT n FROM messages WHERE n>=40 OFFSET 62", nil, 1},
+		{"SELECT n FROM messages WHERE n>=40 OFFSET 99", nil, 0},
+		{"SELECT n FROM messages WHERE n>=40 LIMIT 1 OFFSET 32", nil, 1},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			st, err := s.Prepare(t.Context(), tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			for range 2 {
+				var rows pgwire.BackendRows
+				rows.AllowStreaming(true)
+				if err := st.QueryInto(t.Context(), tc.args, &rows); err != nil {
+					t.Fatal(err)
+				}
+				if !s.stmtCtxActive {
+					t.Fatal("materialized")
+				}
+				var seen [103]bool
+				n := 0
+				for rows.Next() {
+					v, err := strconv.Atoi(string(rows.Cell(0).JSON()))
+					if err != nil || v < 40 || v >= len(seen) || seen[v] {
+						t.Fatalf("bad row %d (%v)", v, err)
+					}
+					seen[v] = true
+					n++
+				}
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if n != tc.count {
+					t.Fatalf("got %d rows, want %d", n, tc.count)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamPageCapability(t *testing.T) {
+	type legacy struct {
+		distributedtxn.ParticipantStore
+		distributedtxn.ParticipantKeyScanner
+	}
+	m := distributedtxn.NewMemoryParticipantStore()
+	if distributedtxn.CanPageKeys(NewShardParticipantAdapter(legacy{m, m})) {
+		t.Fatal("adapter advertised unavailable pager")
+	}
+	if !distributedtxn.CanPageKeys(NewShardParticipantAdapter(m)) {
+		t.Fatal("memory pager not detected")
+	}
+}

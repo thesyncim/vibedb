@@ -160,6 +160,7 @@ const (
 
 // ParamSpec describes a single formal parameter of a stored function.
 type ParamSpec struct {
+	Mode       string `json:"mode,omitempty"` // Empty for IN, otherwise OUT or INOUT.
 	Name       string `json:"name,omitempty"`
 	Type       string `json:"type"`
 	Default    string `json:"default,omitempty"`
@@ -268,10 +269,18 @@ func (s FuncSpec) Normalized() (FuncSpec, error) {
 		seenDefault := false
 		for i, p := range s.Params {
 			np := ParamSpec{
+				Mode:       strings.ToUpper(strings.TrimSpace(p.Mode)),
 				Name:       strings.ToLower(unquoteIdent(strings.TrimSpace(p.Name))),
 				Type:       strings.TrimSpace(p.Type),
 				Default:    strings.TrimSpace(p.Default),
 				HasDefault: p.HasDefault || strings.TrimSpace(p.Default) != "",
+			}
+			switch np.Mode {
+			case "IN":
+				np.Mode = ""
+			case "", "OUT", "INOUT":
+			default:
+				return FuncSpec{}, fmt.Errorf("%w: invalid parameter mode %q", ErrInvalidSpec, np.Mode)
 			}
 			if np.Type == "" {
 				np.Type = "text"

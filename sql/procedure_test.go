@@ -26,3 +26,20 @@ func TestProcedureGrammar(t *testing.T) {
 		}
 	}
 }
+
+func TestProcedureOutputGrammar(t *testing.T) {
+	st, err := ParseStatement("CREATE PROCEDURE p(IN v INTEGER, inout n BIGINT, OUT msg TEXT, OUT BOOLEAN) LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, mode := range []string{"", "INOUT", "OUT", "OUT"} {
+		if got := st.CreateFunction.Params[i].Mode; got != mode {
+			t.Fatalf("mode %d = %q", i, got)
+		}
+	}
+	if drop, err := ParseStatement("DROP PROCEDURE p(IN v INTEGER, INOUT n BIGINT, OUT msg TEXT, OUT BOOLEAN)"); err != nil {
+		t.Fatal(err)
+	} else if drop.DropFunction.Arity != 2 || len(drop.DropFunction.Types) != 2 {
+		t.Fatalf("DROP signature includes OUT-only parameters: %+v", drop.DropFunction)
+	}
+}

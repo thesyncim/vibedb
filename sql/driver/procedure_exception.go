@@ -16,10 +16,15 @@ func (p *procedureCall) exceptionTx() triggerSavepoint {
 }
 
 func (p *procedureCall) BeginException(context.Context) error {
-	return p.exceptionTx().savepoint(exceptionMark)
+	if err := p.exceptionTx().savepoint(exceptionMark); err != nil {
+		return err
+	}
+	p.BeginCursorScope()
+	return nil
 }
 
 func (p *procedureCall) EndException(_ context.Context, failed bool) error {
+	p.EndCursorScope(failed)
 	tx := p.exceptionTx()
 	if failed {
 		if err := tx.rollbackToSavepoint(exceptionMark); err != nil {

@@ -344,15 +344,24 @@ type BackendRows struct {
 	remote       bool
 }
 
-// SetMaterialized transfers a result's lifetime into this previously closed
-// destination. release is invoked at most once, including protocol-error and
-// disconnect cleanup. Snapshot borrows that same lifetime for row preflight.
-func (rows *BackendRows) SetMaterialized(cursor query.Cursor, release func() error) error {
+// CheckDestination lets a backend reject an invalid cursor before a statement
+// with side effects can commit.
+func (rows *BackendRows) CheckDestination() error {
 	if rows == nil {
 		return errors.New("pgwire: nil result destination")
 	}
 	if rows.open {
 		return sqldriver.ErrCursorOpen
+	}
+	return nil
+}
+
+// SetMaterialized transfers a result's lifetime into this previously closed
+// destination. release is invoked at most once, including protocol-error and
+// disconnect cleanup. Snapshot borrows that same lifetime for row preflight.
+func (rows *BackendRows) SetMaterialized(cursor query.Cursor, release func() error) error {
+	if err := rows.CheckDestination(); err != nil {
+		return err
 	}
 	rows.materialized, rows.release = cursor, release
 	rows.open, rows.remote = true, true

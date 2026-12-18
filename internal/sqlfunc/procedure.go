@@ -18,7 +18,34 @@ func CompileProcedure(spec FuncSpec, add func(string, []int) error) (*CompiledFu
 	if norm.ReturnType != "void" || norm.Language != "plpgsql" || add == nil {
 		return nil, fmt.Errorf("%w: expected a PL/pgSQL procedure", ErrCompile)
 	}
-	return compileProgram(norm, add)
+	fn, err := compileProgram(norm, add)
+	if err != nil {
+		return nil, err
+	}
+	for i, p := range norm.Params {
+		if p.Mode == "" {
+			continue
+		}
+		if norm.Strict || norm.MinArgs() != len(norm.Params) {
+			return nil, fmt.Errorf("%w: output procedures require explicit arguments and non-strict execution", ErrCompile)
+		}
+		typ := p.Type
+		if strings.EqualFold(typ, "DOUBLE") {
+			typ = "double precision"
+		}
+		target, err := parseCastTarget(typ)
+		if err != nil {
+			return nil, err
+		}
+		fn.outputs = append(fn.outputs, procedureOutput{slot: i, target: target, pure: p.Mode == "OUT"})
+	}
+	return fn, nil
+}
+
+type procedureOutput struct {
+	slot   int
+	target castTarget
+	pure   bool
 }
 
 // MutationExecutor runs one prepared statement in the caller's transaction.
@@ -28,13 +55,31 @@ type MutationExecutor interface {
 	ExecMutation(context.Context, int, []Value) error
 }
 
+// EvalProcedure replaces OUT and INOUT argument slots only on success.
+// Byte values borrow the inputs and scratch until the caller releases them.
 func (fn *CompiledFunc) EvalProcedure(ctx context.Context, args []Value, scratch *EvalScratch, exec MutationExecutor) error {
 	if scratch == nil {
 		scratch = NewEvalScratch()
 	}
 	scratch.mutation = exec
 	defer func() { scratch.mutation = nil }()
-	return fn.EvalBlockArgs(ctx, args, scratch)
+	if err := fn.EvalBlockArgs(ctx, args, scratch); err != nil || len(fn.outputs) == 0 {
+		return err
+	}
+	// Returning pops the frame but leaves its backing storage intact. Access
+	// the final slice here because nested calls can grow the locals buffer.
+	locals := scratch.locals[:len(args)]
+	for _, out := range fn.outputs {
+		v, err := evalCast(locals[out.slot], out.target, scratch)
+		if err != nil {
+			return err
+		}
+		locals[out.slot] = v
+	}
+	for _, out := range fn.outputs {
+		args[out.slot] = locals[out.slot]
+	}
+	return nil
 }
 
 func (s *EvalScratch) execMutation(index uint32, locals []Value) error {
@@ -48,6 +93,7 @@ func (s *EvalScratch) execMutation(index uint32, locals []Value) error {
 }
 
 type mutationStmt struct {
+	cursor  bool
 	src     string
 	tokens  []token
 	targets []string
@@ -57,7 +103,11 @@ type mutationStmt struct {
 func (*mutationStmt) stmtTag() {}
 
 func (p *parser) parseMutation() (stmtNode, error) {
-	stmt := &mutationStmt{}
+	return p.parseSQLCommand(false)
+}
+
+func (p *parser) parseSQLCommand(cursor bool) (stmtNode, error) {
+	stmt := &mutationStmt{cursor: cursor}
 	depth := 0
 	var intoAllowed bool
 	for {
@@ -70,7 +120,7 @@ func (p *parser) parseMutation() (stmtNode, error) {
 			return nil, fmt.Errorf("%w: expected ; after SQL mutation", ErrCompile)
 		case tokSemi:
 			stmt.src = p.l.src[stmt.tokens[0].start:t.start]
-			if intoAllowed && len(stmt.targets) == 0 {
+			if !cursor && intoAllowed && len(stmt.targets) == 0 {
 				return nil, fmt.Errorf("%w: query requires INTO", ErrCompile)
 			}
 			return stmt, nil
@@ -80,6 +130,9 @@ func (p *parser) parseMutation() (stmtNode, error) {
 					intoAllowed = true
 				}
 				if intoAllowed && t.isKeyword("INTO") {
+					if cursor {
+						return nil, fmt.Errorf("%w: cursor query cannot have INTO", ErrCompile)
+					}
 					if len(stmt.targets) > 0 {
 						return nil, fmt.Errorf("%w: duplicate INTO", ErrCompile)
 					}
@@ -136,7 +189,18 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 			values = false
 			continue
 		default:
-			if len(s.targets) > 0 && (rowExpr || values) && strings.EqualFold(t.lit, c.fn.spec.Name) && i+2 < len(tokens) && tokens[i+1].kind == tokDot && tokens[i+2].kind == tokIdent {
+			if (rowExpr || values) && i+2 < len(tokens) && tokens[i+1].kind == tokDot && tokens[i+2].kind == tokIdent {
+				if b, ok := c.lookupLocal(strings.ToLower(t.lit)); ok && b.record != nil {
+					c.loadRecordField(b, strings.ToLower(tokens[i+2].lit))
+					temp := c.allocLocal()
+					c.emit(opStoreLocal, temp, 0)
+					slot = int(temp) + 1
+					t.end = tokens[i+2].end
+					i += 2
+					break
+				}
+			}
+			if (s.cursor || len(s.targets) > 0) && (rowExpr || values) && strings.EqualFold(t.lit, c.fn.spec.Name) && i+2 < len(tokens) && tokens[i+1].kind == tokDot && tokens[i+2].kind == tokIdent {
 				if local, ok := c.lookupLocal(strings.ToLower(tokens[i+2].lit)); ok {
 					slot = int(local.slot) + 1
 					t.end = tokens[i+2].end
@@ -152,7 +216,10 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 			if !ok {
 				continue
 			}
-			if !values {
+			if local.record != nil {
+				return fmt.Errorf("%w: expected a record field", ErrCompile)
+			}
+			if !values && !(s.cursor && local.cursorArg) {
 				return &blockError{"42702", fmt.Errorf("%w: ambiguous reference %q in row expression, use positional parameters and qualify columns", ErrCompile, t.raw)}
 			}
 			slot = int(local.slot) + 1

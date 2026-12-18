@@ -19,6 +19,9 @@ type executeStmt struct {
 func (*executeStmt) stmtTag() {}
 
 func (p *parser) parseExecute() (stmtNode, error) {
+	return p.parseExecuteCommand(false)
+}
+func (p *parser) parseExecuteCommand(cursor bool) (stmtNode, error) {
 	_, _ = p.l.next()
 	expr, err := p.parseExpr()
 	if err != nil {
@@ -33,7 +36,7 @@ func (p *parser) parseExecute() (stmtNode, error) {
 			return nil, err
 		}
 		switch {
-		case t.isKeyword("INTO") && targets == nil:
+		case !cursor && t.isKeyword("INTO") && targets == nil:
 			_, _ = p.l.next()
 			for {
 				name, err := p.l.next()
@@ -81,7 +84,7 @@ func (p *parser) parseExecute() (stmtNode, error) {
 			if err := p.expectSemi("EXECUTE"); err != nil {
 				return nil, err
 			}
-			if len(targets) > 0 {
+			if cursor || len(targets) > 0 {
 				return &executeStmt{dynamic: expr, targets: targets, strict: strict, using: using}, nil
 			}
 			return executeCommand(expr, using)
@@ -196,11 +199,25 @@ func (c *compiler) emitInto(targets []string, strict, single bool) error {
 	index := c.mutations
 	c.emit(opMutation, index, 0)
 	c.mutations++
+	return c.emitAssignment(index, targets, strict, single)
+}
+
+func (c *compiler) emitAssignment(index uint32, targets []string, strict, single bool) error {
 	if len(targets) > 0 {
 		// Stage result fields separately, then assign through the ordinary
 		// PL/pgSQL casts and NOT NULL checks after cardinality validation.
 		if c.fn.into == nil {
 			c.fn.into = make(map[uint32]IntoTargets)
+		}
+		for _, name := range targets {
+			if b, ok := c.lookupLocal(name); ok && b.record != nil {
+				if len(targets) != 1 {
+					return fmt.Errorf("%w: record must be the only INTO target", ErrCompile)
+				}
+				c.fn.into[index] = IntoTargets{Count: 1, Strict: strict, Single: single, record: b.record}
+				c.emit(opRecordApply, index, b.slot)
+				return nil
+			}
 		}
 		first := c.fn.numLocals
 		for range targets {
@@ -222,6 +239,11 @@ func (c *compiler) emitInto(targets []string, strict, single bool) error {
 // IntoTargets identifies the temporary VM slots populated by an EXECUTE
 // callback. First is zero-based, unlike SQL positional parameters.
 type IntoTargets struct {
+	Move         bool
+	Direction    FetchDirection
+	Offset       int
+	Cursor       int
+	record       *recordLayout
 	First, Count int
 	Strict       bool
 	Single       bool // Static DML RETURNING rejects multiple rows even without STRICT.

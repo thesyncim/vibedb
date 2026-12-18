@@ -311,4 +311,21 @@ END; $$`, false)
 	check("CALL public.pgdiff_query_proc(99)", true)
 	check("SELECT id,state_text,detail_text FROM pgdiff_diagnostics ORDER BY id", false)
 	check("SELECT id,qty FROM pgdiff_rollup_src ORDER BY id", false)
+	check(`CREATE PROCEDURE public.pgdiff_fetch(INOUT total INTEGER, OUT first_id INTEGER, OUT last_id INTEGER)
+ LANGUAGE plpgsql AS $$
+ DECLARE c REFCURSOR; r RECORD;
+ BEGIN
+   OPEN c FOR SELECT id,qty FROM pgdiff_rollup_src ORDER BY id;
+   LOOP
+     FETCH NEXT FROM c INTO r;
+     EXIT WHEN NOT FOUND;
+     IF first_id IS NULL THEN first_id := r.id; END IF;
+     last_id := r.id;
+     total := total + r.qty;
+   END LOOP;
+   CLOSE c;
+ END; $$`, false)
+	check("CALL public.pgdiff_fetch(10,NULL,NULL)", false)
+	check("CALL public.pgdiff_fetch(-1,NULL,NULL)", false)
+	check("DROP PROCEDURE public.pgdiff_fetch(integer)", false)
 }

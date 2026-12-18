@@ -791,7 +791,7 @@ func (p *Prepared) ReturnsRows() bool {
 	if p != nil && p.backend != nil {
 		return p.backend.ReturnsRows()
 	}
-	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE)
+	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain || p.statement.mutationCTE || p.statement.outputProcedure() != nil)
 }
 
 // NumParams reports the statement's placeholder count.
@@ -919,6 +919,9 @@ func (p *Prepared) Columns() []string {
 	if p.statement.mutationCTE {
 		return p.statement.mutCTECols
 	}
+	if proc := p.statement.outputProcedure(); proc != nil {
+		return proc.OutputColumns()
+	}
 	if p.statement.query == nil {
 		return nil
 	}
@@ -940,6 +943,9 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	}
 	if p.statement.mutationCTE {
 		return append(dst, p.statement.mutCTESchema...)
+	}
+	if proc := p.statement.outputProcedure(); proc != nil {
+		return proc.AppendOutputSchema(dst)
 	}
 	if p.statement.query == nil {
 		return dst

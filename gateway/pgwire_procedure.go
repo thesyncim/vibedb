@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
@@ -22,6 +24,8 @@ type postgresDynamicCall struct {
 // A portal owns its statement programs and parameter scratch. The authoritative
 // definition is rechecked on every invocation, even after a prepared parse.
 type postgresCall struct {
+	literals []any
+	driver.ProcedureCursors
 	inputs     [8]any
 	dynamic    *postgresDynamicCall
 	session    *postgresSession
@@ -92,12 +96,17 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A prepared portal has already described its columns. Do not execute a
+	// replaced definition against that description, even after DROP/CREATE.
+	if p.def != nil && !slices.Equal(p.def.AppendOutputSchema(nil), def.AppendOutputSchema(nil)) {
+		return sqlStateError{"0A000", "cached plan must not change result type"}
+	}
 	if def.Steps() > 0 && s.backend.DistributedTxn == nil && s.backend.WriteBatch == nil {
 		return sqlast.NewFeatureNotSupportedError("CALL", 0, "distributed SQL procedures require an atomic transaction backend")
 	}
 	// Prepare each mutation as the invoker. This retains ordinary RBAC, routing
 	// and statement checks and never enters a separate auto-commit write path.
-	candidate := postgresCall{session: s, call: p.call, def: def, record: record, generation: generation, steps: make([]pgwire.BackendStatement, 0, def.Steps())}
+	candidate := postgresCall{session: s, call: p.call, def: def, literals: def.PrepareInputs(p.call), record: record, generation: generation, steps: make([]pgwire.BackendStatement, 0, def.Steps())}
 	maxArgs := 0
 	for i := 0; i < def.Steps(); i++ {
 		if def.StepSQL(i) == "" {
@@ -121,16 +130,62 @@ func (p *postgresCall) refresh(ctx context.Context) error {
 	return nil
 }
 
-func (*postgresCall) Kind() sqlast.Kind                                          { return sqlast.KindCall }
-func (*postgresCall) ReturnsRows() bool                                          { return false }
-func (p *postgresCall) NumParams() int                                           { return p.call.Params }
-func (*postgresCall) ParamKind(int) driver.ParamKind                             { return driver.ParamScalar }
-func (*postgresCall) ParamPosition(int) int                                      { return 0 }
-func (*postgresCall) Columns() []string                                          { return nil }
-func (*postgresCall) AppendSchema(dst []query.OutputColumn) []query.OutputColumn { return dst }
-func (*postgresCall) QueryInto(context.Context, []any, *pgwire.BackendRows) error {
-	return errors.New("gateway: CALL returns no rows")
+func (*postgresCall) Kind() sqlast.Kind              { return sqlast.KindCall }
+func (p *postgresCall) ReturnsRows() bool            { return len(p.Columns()) != 0 }
+func (p *postgresCall) NumParams() int               { return p.call.Params }
+func (*postgresCall) ParamKind(int) driver.ParamKind { return driver.ParamScalar }
+func (*postgresCall) ParamPosition(int) int          { return 0 }
+func (p *postgresCall) Columns() []string            { return p.def.OutputColumns() }
+func (p *postgresCall) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	return p.def.AppendOutputSchema(dst)
 }
+
+// Each output row owns its bytes across later CALLs and statement close.
+type callOutput struct {
+	exec      query.Exec
+	closeRows func() error
+}
+
+var callOutputs sync.Pool
+
+func (o *callOutput) release() error {
+	o.exec.Options = query.ExecOptions{}
+	o.exec.Result.ResetForReuse(64 << 10)
+	callOutputs.Put(o)
+	return nil
+}
+
+func (p *postgresCall) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
+	if err := rows.CheckDestination(); err != nil {
+		return err
+	}
+	if p.session == nil {
+		return driver.ErrSessionClosed
+	}
+	if !p.ReturnsRows() {
+		return errors.New("gateway: CALL returns no rows")
+	}
+	o, _ := callOutputs.Get().(*callOutput)
+	if o == nil {
+		o = new(callOutput)
+		o.closeRows = o.release
+	}
+	s := p.session
+	o.exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate}
+	if _, err := p.execute(ctx, args, &o.exec); err != nil {
+		_ = o.release()
+		return err
+	}
+	cur, err := query.NewResultCursor(&o.exec.Result)
+	if err == nil {
+		err = rows.SetMaterialized(cur, o.closeRows)
+	}
+	if err != nil {
+		_ = o.release()
+	}
+	return err
+}
+
 func (p *postgresCall) Close() error {
 	var result error
 	if p.dynamic != nil {
@@ -164,7 +219,11 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 				d.rows.AllowStreaming(true)
 			}
 			if err = d.Step.QueryInto(ctx, d.Args, d.rows); err == nil {
-				err = d.Fetch(locals, len(d.Step.Columns()), d.rows)
+				if id := p.def.CursorID(index); id != 0 {
+					err = p.OpenCursor(ctx, id, d.Step.Columns(), d.rows)
+				} else {
+					err = d.Fetch(locals, d.Step.Columns(), d.rows)
+				}
 			} else if cleanup := d.rows.Close(); cleanup != nil {
 				err = errors.Join(err, cleanup)
 			}
@@ -196,7 +255,10 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 			}
 			return err
 		}
-		return p.def.FetchInto(index, locals, len(p.steps[index].Columns()), rows)
+		if id := p.def.CursorID(index); id != 0 {
+			return p.OpenCursor(ctx, id, p.steps[index].Columns(), rows)
+		}
+		return p.def.FetchInto(index, locals, p.steps[index].Columns(), rows)
 	}
 	_, err = p.steps[index].Exec(ctx, bound)
 	clear(bound)
@@ -204,6 +266,10 @@ func (p *postgresCall) ExecMutation(ctx context.Context, index int, locals []sql
 }
 
 func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, error) {
+	return p.execute(ctx, args, nil)
+}
+
+func (p *postgresCall) execute(ctx context.Context, args []any, out *query.Exec) (driver.Result, error) {
 	if err := p.refresh(ctx); err != nil {
 		return driver.Result{}, err
 	}
@@ -217,9 +283,9 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 			return driver.Result{}, err
 		}
 		defer s.endStatement()
-		return driver.Result{}, s.statementError(p.def.BindCall(stmt, p.call, args, &p.inputs))
+		return driver.Result{}, s.statementError(p.def.BindPreparedCallInto(stmt, p.call, args, &p.inputs, out, p.literals))
 	}
-	if err := p.def.BindCall(ctx, p.call, args, &p.inputs); err != nil {
+	if err := p.def.BindPreparedCallInto(ctx, p.call, args, &p.inputs, nil, p.literals); err != nil {
 		return driver.Result{}, err
 	}
 	if s.txReadOnly {
@@ -238,7 +304,8 @@ func (p *postgresCall) Exec(ctx context.Context, args []any) (driver.Result, err
 	}
 	var err error
 	if p.def.IsBlock() {
-		err = p.def.RunBlock(ctx, &p.inputs, p)
+		defer p.ResetCursors()
+		err = p.def.RunBlockInto(ctx, &p.inputs, p, out)
 	} else {
 		for i, step := range p.steps {
 			bound := p.def.BindStep(i, &p.inputs, p.bound)
