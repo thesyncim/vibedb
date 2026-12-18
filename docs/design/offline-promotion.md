@@ -32,6 +32,12 @@ CREATE TABLE items (id TEXT PRIMARY KEY, kind TEXT NOT NULL);
 CREATE INDEX by_kind ON items (kind);
 ```
 
+Keep CHECK constraints, DEFAULT and generated columns and foreign keys in
+the declaration exactly as the source defines them. Promotion compares
+each rule with the locked source catalog and refuses a declaration that
+adds or omits one, before it prepares any member. Copied rows are not
+checked again; the source already enforced every rule.
+
 Choose a fresh root on a single host. Keep it at the same absolute path.
 Repeat `--table-schema` for additional tables.
 

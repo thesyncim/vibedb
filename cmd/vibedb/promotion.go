@@ -287,6 +287,9 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 					return err
 				}
 			}
+			if err := src.VerifyDeclaration(decl.CreateTable, tables); err != nil {
+				return fmt.Errorf("table %q: %w", decl.Table, err)
+			}
 			image := src.File
 			if j.Images != nil && j.Images[decl.Table] != image {
 				return errors.New("source changed after interruption, use a fresh root")

@@ -13,7 +13,7 @@ and check the schema before scheduling downtime.
 
 | Supported on this path | Unsupported on this path |
 | --- | --- |
-| Ordinary durable SQL tables with primary keys and local exact secondary indexes | Views, sequences, roles, foreign keys, checks, columnar tables and unique secondary indexes |
+| Durable SQL tables with primary keys, local exact secondary indexes, CHECK constraints and foreign keys | Views, sequences, roles, columnar tables and unique secondary indexes |
 
 Live local and offline snapshots preserve trigger functions and bindings.
 
