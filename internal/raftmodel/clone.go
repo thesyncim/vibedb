@@ -18,6 +18,7 @@ type clonedMessageSlab struct {
 	vote       uint64
 	reject     bool
 	rejectHint uint64
+	readIndex  [8]byte
 }
 
 type clonedEntrySlab struct {
@@ -76,7 +77,11 @@ func CloneMessage(src *pb.Message) *pb.Message {
 		slab.rejectHint = *src.RejectHint
 		dst.RejectHint = &slab.rejectHint
 	}
-	if src.Context != nil {
+	// etcd/raft v3.7 sends the ReadIndex position as a uint64.
+	if len(src.Context) == len(slab.readIndex) {
+		copy(slab.readIndex[:], src.Context)
+		dst.Context = slab.readIndex[:]
+	} else if src.Context != nil {
 		dst.Context = slices.Clone(src.Context)
 	}
 	if len(src.Entries) > 0 {

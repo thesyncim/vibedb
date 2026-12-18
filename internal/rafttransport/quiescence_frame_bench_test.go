@@ -67,3 +67,33 @@ func BenchmarkMarkedHeartbeatFrame(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkReadIndexResponse(b *testing.B) {
+	group := testGroup(136)
+	sender, receiver, from, to := frameTestRegistries(b, 3, group)
+	identity := testPeerIdentity(receiver, sender.LocalNode())
+	msg := quiescenceTestHeartbeat(pb.MsgHeartbeatResp, from, to)
+	msg.Context = []byte("12345678")
+	frame, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{Group: group, From: from, To: to, Message: msg})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"owned", "recycled"} {
+		b.Run(name, func(b *testing.B) {
+			var pool *heartbeatPool
+			if name == "recycled" {
+				pool = newHeartbeatPool()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				in, err := receiver.decodeInbound(identity, frame, nil, pool)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if release := in.HeartbeatRelease(); release != nil {
+					release()
+				}
+			}
+		})
+	}
+}

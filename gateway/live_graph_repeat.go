@@ -22,6 +22,7 @@ type graphAnswer struct {
 	applied              [8]uint64
 	authority            serviceauthz.Authority
 	ready, pending, used bool
+	confirmed            bool // all nonzero floors were revalidated together this statement
 	tasks                [8]graphBarrier
 	wg                   sync.WaitGroup
 }
@@ -84,14 +85,14 @@ func (g *liveGraphCatalog) remember(q graphwalk.Route, path []uint32, cost int64
 // statement start, even when the barriers complete in different orders.
 func (g *liveGraphCatalog) repeat(ctx context.Context, q graphwalk.Route) (bool, error) {
 	a := &g.answer
-	if !a.ready || a.query != q {
+	if !a.ready {
 		return false, nil
 	}
 	if g.s.flag.Canceled() {
 		return false, query.ErrCanceled
 	}
-	if a.used {
-		return true, ctx.Err()
+	if a.confirmed {
+		return a.used && a.query == q, ctx.Err()
 	}
 	if g.last >= 0 {
 		return false, nil
@@ -141,8 +142,12 @@ func (g *liveGraphCatalog) repeat(ctx context.Context, q graphwalk.Route) (bool,
 	}
 	copy(g.applied, a.applied[:])
 	g.req.Authority = auth
-	a.used = true
-	return true, ctx.Err()
+	// A different route can use the same validated cut, but must fetch its
+	// own pages. Each response must match the exact floor. A newly visited
+	// group sets g.last, restoring normal end-of-statement validation.
+	a.confirmed = true
+	a.used = a.query == q
+	return a.used, ctx.Err()
 }
 
 func (g *liveGraphCatalog) RouteEdge(i int) int64 {

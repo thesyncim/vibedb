@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,12 +107,17 @@ func liveExec(t testing.TB, db vibedb.DB, sql string) {
 type graphFault struct {
 	ReplicatedRoundTripper
 	failBarrier   bool
+	barriers      atomic.Int32
+	floored       atomic.Int32
 	beforeBarrier func()
 	missing       distribution.ShardID
 	continuations int
 }
 
 func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	if r.Operation == shardservice.ReplicatedReadBarrier {
+		f.barriers.Add(1)
+	}
 	if f.failBarrier && r.Operation == shardservice.ReplicatedReadBarrier {
 		return nil, ErrReplicatedDial
 	}
@@ -124,6 +130,9 @@ func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r 
 		inner, err := shardservice.DecodeRequest(bytes.NewReader(r.Query))
 		if err != nil {
 			return nil, err
+		}
+		if inner.GraphRead.Present() && inner.ReadAppliedFloor != 0 {
+			f.floored.Add(1)
 		}
 		if len(inner.GraphRead.Start) > 0 {
 			f.continuations++
@@ -445,7 +454,17 @@ func TestLiveRF3Route(t *testing.T) {
 	}
 	g.data = original
 	check("metro", "[1,2,3,4]", 12)
+	// A changed filter must issue new probes under the freshly checked cut.
+	counted := &graphFault{ReplicatedRoundTripper: original.client}
+	g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	check("ferry", "[1,4]", 25)
+	if counted.barriers.Load() != 3 || counted.floored.Load() == 0 {
+		t.Fatalf("changing route: barriers=%d floored probes=%d", counted.barriers.Load(), counted.floored.Load())
+	}
+	g.data = original
 	check("bus", "null", -1)
 	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
 	if err != nil {

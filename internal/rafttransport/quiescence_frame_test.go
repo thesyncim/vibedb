@@ -259,8 +259,15 @@ func TestHeartbeatReleaseAfterQueue(t *testing.T) {
 	if owned, err := receiver.DecodeInbound(identity, first); err != nil || owned.HeartbeatRelease() != nil {
 		t.Fatal("ordinary decoder must remain detached", err)
 	}
+	response.Context = []byte("12345678")
+	ack := frameTestEncode(t, sender, group, response)
+	received := decode(ack)
+	if received.HeartbeatRelease() == nil || string(received.Message.Context) != "12345678" {
+		t.Fatal("missing recyclable ReadIndex response")
+	}
+	received.HeartbeatRelease()()
 	if got := testing.AllocsPerRun(1000, func() {
-		for _, frame := range [][]byte{first, second} {
+		for _, frame := range [][]byte{first, second, ack} {
 			in := decode(frame)
 			in.HeartbeatRelease()()
 		}

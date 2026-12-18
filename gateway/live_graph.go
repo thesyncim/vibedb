@@ -239,7 +239,7 @@ func (g *liveGraphCatalog) charge(frontier int64) error {
 func (g *liveGraphCatalog) finish() {
 	g.lease.release()
 	g.lease = catalogLease{}
-	g.answer.pending, g.answer.used = false, false
+	g.answer.pending, g.answer.used, g.answer.confirmed = false, false, false
 	g.active = ""
 	g.result.Trim()
 	g.frontier.Finish()
@@ -252,7 +252,7 @@ func (g *liveGraphCatalog) finish() {
 // report a negative traversal or emit a partial scalar on a failed check.
 func (g *liveGraphCatalog) validate(ctx context.Context) error {
 	for i, old := range g.applied {
-		if old == 0 || i == g.last || g.answer.used && g.last < 0 {
+		if old == 0 || i == g.last || g.answer.confirmed && g.last < 0 {
 			continue
 		}
 		now, err := g.data.replicatedReadBarrier(ctx, g.plan.groups[i], g.req.Authority, false)

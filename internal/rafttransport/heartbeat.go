@@ -20,6 +20,7 @@ type heartbeatSlot struct {
 	pool    *heartbeatPool
 	release func()
 	sender  *uint64
+	ack     [8]byte
 }
 
 func (pool *heartbeatPool) take(from uint64) *heartbeatSlot {
@@ -52,7 +53,7 @@ func (slot *heartbeatSlot) put() {
 }
 
 // HeartbeatRelease is non-nil only on opted-in streams for context-free
-// heartbeats and replies. The final owner calls it once after stepping or
+// heartbeats and replies, including eight-byte ReadIndex acknowledgements. The final owner calls it once after stepping or
 // dropping the message. An owner that needs to retain it can omit the call.
 func (in Inbound) HeartbeatRelease() func() {
 	if in.heartbeat == nil {

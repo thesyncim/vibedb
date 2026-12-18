@@ -1053,9 +1053,10 @@ func (host *Host) AdoptMarkedMessage(
 }
 
 // AdoptRecyclableHeartbeat transfers release on successful admission. Only
-// context-free heartbeats can be recycled after the synchronous Step call.
+// empty heartbeats and eight-byte ReadIndex responses can be recycled
+// after Step. A heartbeat request can lend its context to a queued reply.
 func (host *Host) AdoptRecyclableHeartbeat(key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func()) error {
-	if release != nil && !raftmember.CarriesQuiescence(message) {
+	if release != nil && !raftmember.CarriesQuiescence(message) && !(message.GetType() == pb.MsgHeartbeatResp && len(message.GetContext()) == 8) {
 		return errors.New("multiraft: non-heartbeat release")
 	}
 	group, err := host.lookup(key)
