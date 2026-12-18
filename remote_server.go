@@ -65,9 +65,9 @@ func ServeRemote(ctx context.Context, conn net.Conn, db DB) (err error) {
 	s.expected = s.fetchBuf[:0]
 	s.schema = s.schemaBuf[:0]
 	defer s.rows.Close()
-	var req, out packet
+	var req, pending, out packet
 	for first := true; ; first = false {
-		op, in, e := req.receive(conn)
+		op, in, e := req.readFrame(conn, &pending)
 		if e != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

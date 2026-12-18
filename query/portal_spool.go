@@ -36,18 +36,29 @@ type PortalSpool struct {
 
 // A wide snapshot borrows a single working row for encoding, reads
 // crossing a block boundary and reconstruction of canonical integers.
-// No source references survive Close. Discard outlier backing arrays.
+// No source references survive Close.
 type portalRowScratch struct {
 	cells     []Cell
 	row, mask []byte
 }
 
-var idlePortalRows scratchlease.Pool[portalRowScratch]
+// Share a byte budget across idle cursors so one wide row can reuse the
+// space of many small ones without multiplying the peak by the slot count.
+const portalRowBudget = 4 << 20
+
+var idlePortalRows scratchlease.Elastic[portalRowScratch]
+var idlePortalBytes atomic.Int64
+
+func (b *portalRowScratch) size() int64 {
+	return int64(cap(b.cells))*resultCellBytes + int64(cap(b.row)) + int64(cap(b.mask))
+}
 
 func (s *PortalSpool) borrowScratch() {
 	b := idlePortalRows.Get()
 	if b == nil {
 		b = new(portalRowScratch)
+	} else {
+		idlePortalBytes.Add(-b.size())
 	}
 	s.scratch = b
 	if cap(b.row) > len(s.inlineRow) {
@@ -61,18 +72,25 @@ func (s *PortalSpool) releaseScratch() {
 		return
 	}
 	clear(b.cells)
-	if cap(b.cells) > 512 {
-		b.cells = nil
-	}
-	if cap(b.mask) > 64 {
-		b.mask = nil
-	}
+	b.cells = b.cells[:0]
 	b.row = nil
-	if cap(s.row) > len(s.inlineRow) && cap(s.row) <= 64<<10 {
-		clear(s.row[:cap(s.row)])
+	if cap(s.row) > len(s.inlineRow) {
 		b.row = s.row[:0]
 	}
-	idlePortalRows.Put(b)
+	n := b.size()
+	if idlePortalBytes.Add(n) > portalRowBudget {
+		idlePortalBytes.Add(-n)
+		*b = portalRowScratch{}
+		idlePortalRows.Put(b)
+		return
+	}
+	// A small cursor can borrow a much larger buffer. Only scrub bytes
+	// reachable by variable records, an offset entry, or decimal int64s.
+	used := max(s.maxRow, len(s.entry), len(s.cells)*20)
+	clear(b.row[:min(used, cap(b.row))])
+	if !idlePortalRows.Put(b) {
+		idlePortalBytes.Add(-n)
+	}
 }
 
 // Full prefix blocks contain no pointers into source rows. Each window is
@@ -83,7 +101,9 @@ type portalBlock [portalBlockSize]byte
 
 // Grow long prefixes four blocks at a time. The first block doubles as
 // the read window after migration. Keep only a bounded idle working set.
-type portalCluster [4]portalBlock
+const portalClusterBlocks = 4
+
+type portalCluster [portalClusterBlocks]portalBlock
 
 // A single narrow projection can reach the 1 MiB logical spill boundary
 // using 128 KiB of compact rows. Lease pointer-free, demand-paged storage
@@ -93,8 +113,14 @@ var firstPortalWindow portalBlock
 var firstPortalClusters [2]portalCluster
 var firstPortalWindowBusy atomic.Bool
 var firstPortalClusterBusy [2]atomic.Bool
-var portalBlocks scratchlease.Pool[portalBlock]
-var portalClusters scratchlease.Pool[portalCluster]
+var portalBlocks scratchlease.Elastic[portalBlock]
+var portalClusters scratchlease.Elastic[portalCluster]
+
+// A buffered caller may cross the usual spill threshold in a single row.
+// Cover all reusable clusters with one optional overflow directory.
+type portalDirectory [66]*portalCluster
+
+var portalDirectories scratchlease.Pool[portalDirectory]
 
 func putPortalBlock(b *portalBlock) {
 	clear(b[:])
@@ -127,18 +153,17 @@ func putPortalCluster(c *portalCluster) {
 }
 
 type portalFile struct {
-	blocks   []*portalBlock
+	// Only the first block lives outside the cluster directory. Sixteen
+	// pointers cover a 1 MiB prefix with no separate per-block index.
+	first    *portalBlock
 	clusters []*portalCluster
-	local    [5]*portalCluster
-	// 20 blocks hold the entire index for 16,384 one-column rows
-	// before the shared 1 MiB logical allowance triggers migration.
-	first  [20]*portalBlock
-	window *portalBlock
-	f      portalDisk
-	dir    string
-	linked bool
-	buf    []byte
-	offset int64
+	local    [16]*portalCluster
+	window   *portalBlock
+	f        portalDisk
+	dir      string
+	linked   bool
+	buf      []byte
+	offset   int64
 }
 
 // Files that cannot be unlinked while open always take the
@@ -196,14 +221,15 @@ func (f *portalFile) openIn(dir string) error {
 		f.f = file
 		f.linked = os.Remove(file.Name()) != nil
 	}
-	for _, b := range f.blocks {
+	for i := int64(0); i < f.offset/portalBlockSize; i++ {
+		b := f.block(i)
 		if _, err := f.f.Write(b[:]); err != nil {
 			return err
 		}
 	}
-	if len(f.blocks) > 0 {
+	if len(f.clusters) > 0 {
 		// Keep the first block, releasing all clusters once written.
-		f.window = f.blocks[0]
+		f.window = f.first
 		f.buf = append(f.window[:0], f.buf...)
 		f.releaseBlocks()
 	}
@@ -213,8 +239,16 @@ func (f *portalFile) openIn(dir string) error {
 	return nil
 }
 
+func (f *portalFile) block(i int64) *portalBlock {
+	if i == 0 {
+		return f.first
+	}
+	i--
+	return &f.clusters[i/portalClusterBlocks][i%portalClusterBlocks]
+}
+
 func (f *portalFile) startBlock() {
-	if len(f.blocks) == 0 {
+	if f.first == nil {
 		if firstPortalWindowBusy.CompareAndSwap(false, true) {
 			f.window = &firstPortalWindow
 		} else {
@@ -223,12 +257,19 @@ func (f *portalFile) startBlock() {
 				f.window = new(portalBlock)
 			}
 		}
+		f.first = f.window
 	} else {
-		i := (len(f.blocks) - 1) % len(portalCluster{})
+		i := (f.offset/portalBlockSize - 1) % portalClusterBlocks
 		if i == 0 {
 			cluster := getPortalCluster()
 			if f.clusters == nil {
 				f.clusters = f.local[:0]
+			} else if len(f.clusters) == len(f.local) {
+				dir := portalDirectories.Get()
+				if dir == nil {
+					dir = new(portalDirectory)
+				}
+				f.clusters = append(dir[:0], f.clusters...)
 			}
 			f.clusters = append(f.clusters, cluster)
 		}
@@ -242,19 +283,20 @@ func (f *portalFile) releaseBlocks() {
 		putPortalCluster(c)
 	}
 	clear(f.local[:])
+	if cap(f.clusters) == len(portalDirectory{}) {
+		dir := (*portalDirectory)(f.clusters[:cap(f.clusters)])
+		clear(dir[:])
+		portalDirectories.Put(dir)
+	}
 	f.clusters = nil
-	clear(f.first[:])
-	f.blocks = nil
 }
 
 func (f *portalFile) close() error {
-	if len(f.blocks) > 0 {
-		f.window = f.blocks[0]
-	}
 	f.releaseBlocks()
-	if f.window != nil {
-		putPortalBlock(f.window)
+	if f.first != nil {
+		putPortalBlock(f.first)
 		f.window = nil
+		f.first = nil
 	}
 	f.buf = nil
 	if f.f == nil {
@@ -305,10 +347,6 @@ func (f *portalFile) write(b []byte) error {
 				f.startBlock()
 			}
 			if len(f.buf) == portalBlockSize {
-				if f.blocks == nil {
-					f.blocks = f.first[:0]
-				}
-				f.blocks = append(f.blocks, f.window)
 				f.offset += portalBlockSize
 				f.startBlock()
 			}
@@ -341,7 +379,7 @@ func (f *portalFile) read(offset int64, n int, scratch *[]byte) ([]byte, error) 
 		for n > 0 {
 			block := f.window
 			if offset < f.offset {
-				block = f.blocks[offset/portalBlockSize]
+				block = f.block(offset / portalBlockSize)
 			}
 			src := block[offset%portalBlockSize:]
 			if dst == nil && n <= len(src) {
@@ -548,6 +586,11 @@ func (s *PortalSpool) fixedRow(i int) ([]Cell, error) {
 	s.row = dst[:0]
 	return s.cells, nil
 }
+
+// StagingRow borrows the decode buffer for building a row before Append.
+// The writer must clear borrowed references before Seal and must not use
+// this slice after Seal or Close.
+func (s *PortalSpool) StagingRow() []Cell { return s.cells[:len(s.cells):len(s.cells)] }
 
 // Append preserves the original numeric spelling, flags and decoded text.
 func (s *PortalSpool) Append(cells []Cell) error {

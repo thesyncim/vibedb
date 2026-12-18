@@ -67,11 +67,16 @@ func Concurrent(b *testing.B, n int, run func(int) error) {
 
 func measure(b *testing.B, batch func()) {
 	var before, after runtime.MemStats
+	threads, _ := runtime.ThreadCreateProfile(nil)
 	runtime.ReadMemStats(&before)
 	b.ResetTimer()
 	batch()
 	b.StopTimer()
 	runtime.ReadMemStats(&after)
+	// Report net runtime thread growth alongside the full process totals.
+	// Scheduler allocations remain included in both allocation counters.
+	current, _ := runtime.ThreadCreateProfile(nil)
+	b.ReportMetric(float64(current-threads), "net-threads/batch")
 	b.ReportMetric(float64(after.TotalAlloc-before.TotalAlloc), "bytes/batch")
 	b.ReportMetric(float64(after.Mallocs-before.Mallocs), "allocs/batch")
 }

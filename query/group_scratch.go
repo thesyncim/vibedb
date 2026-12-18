@@ -1,14 +1,43 @@
 package query
 
-import "github.com/thesyncim/vibedb/internal/scratchlease"
+import (
+	"sync/atomic"
+	"unsafe"
 
-// Separate the key pass, ordinal pass and additional merge levels.
-// Each reader can hold both passes at once. Allocate on demand, with
-// no waiting for other queries and no per-connection reservation.
-var groupBatches [3]scratchlease.Pool[groupBatch]
-var groupWorkspaces scratchlease.Pool[pageGroups]
+	"github.com/thesyncim/vibedb/internal/scratchlease"
+)
 
-func takeGroupBatch(phase int) *groupBatch   { return groupBatches[phase].Get() }
-func putGroupBatch(phase int, b *groupBatch) { groupBatches[phase].Put(b) }
-func takePageGroups() *pageGroups            { return groupWorkspaces.Get() }
-func putPageGroups(g *pageGroups)            { groupWorkspaces.Put(g) }
+// Each query can hold both passes at once. Keep their buffers separate,
+// but let small readers share the idle byte budget across all phases.
+var groupBatches [3]scratchlease.Elastic[groupBatch]
+var groupWorkspaces scratchlease.Elastic[pageGroups]
+var idleGroupBytes atomic.Int64
+
+const maxIdleGroupBytes = 16 << 20
+
+func retainGroup[T any](pool *scratchlease.Elastic[T], v *T, n int64) {
+	if idleGroupBytes.Add(n) > maxIdleGroupBytes || !pool.Put(v) {
+		idleGroupBytes.Add(-n)
+	}
+}
+
+func takeGroupBatch(phase int) *groupBatch {
+	b := groupBatches[phase].Get()
+	if b != nil {
+		idleGroupBytes.Add(-b.idleBytes)
+	}
+	return b
+}
+func putGroupBatch(phase int, b *groupBatch) { retainGroup(&groupBatches[phase], b, b.idleBytes) }
+func takePageGroups() *pageGroups {
+	g := groupWorkspaces.Get()
+	if g != nil {
+		idleGroupBytes.Add(-int64(g.retainedBytes()))
+	}
+	return g
+}
+func putPageGroups(g *pageGroups) { retainGroup(&groupWorkspaces, g, int64(g.retainedBytes())) }
+
+func decodedBytes(g fileGroup, buf []byte) int64 {
+	return int64(cap(buf)) + int64(cap(g.scalars))*int64(unsafe.Sizeof(scalar{})) + int64(cap(g.accs))*int64(unsafe.Sizeof(aggAcc{}))
+}

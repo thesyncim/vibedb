@@ -11,7 +11,7 @@ import (
 // Keep every reader live until all of them have started producing results.
 // This makes contention for scratch deterministic regardless of scheduling.
 func BenchmarkGroupOverlapWarm(b *testing.B) {
-	for _, owners := range []int{1, 4, 8} {
+	for _, owners := range []int{1, 4, 8, 16, 32, 64} {
 		for _, spill := range []bool{false, true} {
 			b.Run(fmt.Sprintf("owners=%d/spill=%t", owners, spill), func(b *testing.B) {
 				type reader struct {
@@ -87,4 +87,26 @@ func BenchmarkGroupOverlapWarm(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestGroupWindowOwnershipAcrossPasses(t *testing.T) {
+	var b groupBatch
+	if err := b.prepare(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer b.file.close()
+	b.stopWriting()
+	if b.file.first != nil || b.file.window != nil || b.file.buf != nil {
+		t.Fatal("released write window still reachable")
+	}
+	var other portalFile
+	other.startBlock()
+	defer other.close()
+	if err := b.prepare(""); err != nil {
+		t.Fatal(err)
+	}
+	if b.file.window == other.window || b.file.window != b.file.first {
+		t.Fatal("write window not exclusively owned")
+	}
+	b.stopWriting()
 }

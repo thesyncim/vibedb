@@ -34,12 +34,12 @@ func (p *Pool[T]) Put(t *T) bool {
 	return false
 }
 
-// WithFirst provides one zero-initialized buffer and bounded dynamic
-// overflow. Use it for small, fixed layouts that can be reset by zeroing.
+// WithFirst provides one inline buffer and retains up to 64 more on demand.
+// Use it for small, fixed layouts that can be reset by zeroing.
 type WithFirst[T any] struct {
 	first T
 	busy  atomic.Bool
-	spare Pool[T]
+	spare Elastic[T]
 }
 
 func (l *WithFirst[T]) Acquire() *T {
@@ -48,6 +48,10 @@ func (l *WithFirst[T]) Acquire() *T {
 	}
 	if b := l.spare.Get(); b != nil {
 		return b
+	}
+	// The inline lease may have returned while we checked the spare stack.
+	if !l.busy.Load() && l.busy.CompareAndSwap(false, true) {
+		return &l.first
 	}
 	return new(T)
 }

@@ -3,7 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
-	"slices"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
@@ -30,17 +30,51 @@ type portalPrefix struct {
 // Transaction-scoped exports always use independently owned slots.
 var localPortals scratchlease.WithFirst[localPortalScratch]
 
-// Keep only detached column headers. A wider outlier is owned by the
-// invocation so an idle slot cannot pin an arbitrarily large projection.
+// A wide lease follows its portal on export. While open it holds the
+// narrow inline slices to restore on CLOSE. Only cleared, detached slices
+// can enter the idle pool.
 type portalMetadata struct {
 	columns []string
 	schema  []query.OutputColumn
 }
 
-var wideHeaders scratchlease.Pool[portalMetadata]
+// One shared idle budget of 32K column/schema pairs accommodates a single
+// outlier or many smaller cursors. Live snapshots own their own storage.
+const idleColumnBudget = 32 << 10
+
+var wideHeaders scratchlease.Elastic[portalMetadata]
+var idleColumnPairs atomic.Int64
+
+func (p *procedurePortal) borrowHeaders(columns, schema int) {
+	h := wideHeaders.Get()
+	if h == nil {
+		h = new(portalMetadata)
+	} else {
+		idleColumnPairs.Add(-int64(max(cap(h.columns), cap(h.schema))))
+	}
+	if cap(h.columns) < columns {
+		h.columns = make([]string, 0, columns)
+	}
+	if cap(h.schema) < schema {
+		h.schema = make([]query.OutputColumn, 0, schema)
+	}
+	p.columns, h.columns = h.columns, p.columns
+	p.schema, h.schema = h.schema, p.schema
+	p.wide = h
+}
+
+func (p *procedurePortal) releaseHeaders() {
+	h := p.wide
+	p.wide = nil
+	p.columns, h.columns = h.columns, p.columns[:0]
+	p.schema, h.schema = h.schema, p.schema[:0]
+	n := int64(max(cap(h.columns), cap(h.schema)))
+	if idleColumnPairs.Add(n) > idleColumnBudget || !wideHeaders.Put(h) {
+		idleColumnPairs.Add(-n)
+	}
+}
 
 type localPortalScratch struct {
-	wide    *portalMetadata
 	slot    [1]procedurePortal
 	columns [2]string
 	schema  [2]query.OutputColumn
@@ -50,9 +84,10 @@ type localPortalScratch struct {
 }
 
 var portalPrefixes scratchlease.WithFirst[portalPrefix]
-var singlePortalSlots scratchlease.Pool[[1]procedurePortal]
+var singlePortalSlots scratchlease.Elastic[[1]procedurePortal]
 
 type procedurePortal struct {
+	wide                *portalMetadata
 	prefix              *portalPrefix
 	spill, spareSpool   *query.PortalSpool
 	rowCount            int
@@ -104,6 +139,9 @@ func (p *procedurePortal) Close() error {
 	clear(p.columns)
 	clear(p.cells)
 	clear(p.schema)
+	if p.wide != nil {
+		p.releaseHeaders()
+	}
 	*p = procedurePortal{spareSpool: p.spareSpool, namebuf: p.namebuf[:0], schema: p.schema[:0], columns: p.columns[:0], cells: p.cells[:0], data: p.data[:0]}
 	if cap(p.namebuf) > 256 || cap(p.schema) > 64 || cap(p.cells)*64+cap(p.data)+cap(p.columns)*16 > 64<<10 {
 		*p = procedurePortal{}
@@ -157,17 +195,6 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 			f := localPortals.Acquire()
 			s.local = f
 			f.slot[0] = procedurePortal{columns: f.columns[:0], schema: f.schema[:0], cells: f.cells[:0], data: f.data[:0], spareSpool: &f.spool}
-			if n := max(len(columns), len(schema)); n > 2 && n <= 256 {
-				h := wideHeaders.Get()
-				if h == nil {
-					h = new(portalMetadata)
-				}
-				h.columns = slices.Grow(h.columns[:0], len(columns))
-				h.schema = slices.Grow(h.schema[:0], len(schema))
-				f.wide = h
-				f.slot[0].columns = h.columns
-				f.slot[0].schema = h.schema
-			}
 			s.slots = f.slot[:]
 		} else if cap(s.slots) == 0 {
 			slots := singlePortalSlots.Get()
@@ -214,6 +241,9 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 	if s.Registry != nil {
 		limit -= s.Registry.bytes
 	}
+	if len(columns) > cap(p.columns) || len(schema) > cap(p.schema) {
+		p.borrowHeaders(len(columns), len(schema))
+	}
 	p.columns = append(p.columns, columns...)
 	p.schema = append(p.schema, schema...)
 	if pages, ok := rows.(*localCursorPages); ok {
@@ -239,8 +269,28 @@ func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns
 	return nil
 }
 
+func (p *procedurePortal) startSpool() error {
+	spool := p.spareSpool
+	if spool == nil {
+		spool = new(query.PortalSpool)
+	}
+	if err := spool.Init(len(p.columns)); err != nil {
+		return err
+	}
+	p.spill, p.spareSpool = spool, nil
+	return nil
+}
+
 func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) error {
 	columns := p.columns
+	// A single row wider than the prefix always goes to the spool. Stage
+	// directly in its decode buffer while OPEN still owns the writer.
+	if p.spill == nil && len(columns) > 256 {
+		if err := p.startSpool(); err != nil {
+			return err
+		}
+		p.cells = p.spill.StagingRow()[:0]
+	}
 	start := len(p.cells)
 	if p.spill == nil && start+len(columns) > cap(p.cells) && p.prefix == nil && start+len(columns) <= 256 {
 		p.prefix = portalPrefixes.Acquire()
@@ -262,16 +312,9 @@ func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) e
 	// Keep tiny snapshots directly addressable. Longer ones are encoded
 	// once, in pointer-free blocks that become the file prefix on spill.
 	if p.spill == nil && (p.bytes > limit || len(p.cells)+len(columns) > 256 || p.bytes-metadata > 24<<10) {
-		// Reuse only the cleared header. Prefix blocks return to their
-		// pool on Close and large row buffers are never retained.
-		spool := p.spareSpool
-		if spool == nil {
-			spool = new(query.PortalSpool)
-		}
-		if err := spool.Init(len(columns)); err != nil {
+		if err := p.startSpool(); err != nil {
 			return err
 		}
-		p.spill, p.spareSpool = spool, nil
 	}
 	if p.spill != nil {
 		if !onDisk && p.bytes > limit {
@@ -316,11 +359,6 @@ func (s *ProcedureCursors) ResetCursors() {
 	if s.local != nil {
 		// A generated name is separately allocated and can outlive CALL.
 		s.slots = nil
-		if h := s.local.wide; h != nil {
-			clear(h.columns[:cap(h.columns)])
-			clear(h.schema[:cap(h.schema)])
-			wideHeaders.Put(h)
-		}
 		localPortals.Release(s.local)
 		s.local = nil
 	} else if cap(s.slots) == 1 {
