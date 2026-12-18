@@ -13,12 +13,22 @@ fresh local file catalog with the native Go API.
 
 For a complete program, run `go run ./examples/vectors` from the
 repository root. [It](../../examples/vectors/main.go) builds an index in
-a temporary directory, filters, inserts and reopens the catalog.
+a temporary directory, filters, inserts and reopens the catalog. Each
+station has three coordinates for sea air, food and quiet, and the query
+`[1, 1, 0]` asks for food by the sea. The numbers are cosine distances.
+
+```text
+Food by the sea:  Harbor (0.07), Market (0.22)
+Not Harbor again: Market (0.22), Central (0.39)
+After Pier opens: Pier (0.00), Harbor (0.07)
+After a restart:  Pier (0.00), Harbor (0.07)
+```
 
 ## Store the vectors
 
-Run these statements in order. The extension adds the vector type.
-`VECTOR(3)` fixes the number of coordinates in each row.
+Run these statements in order on a file catalog. `VECTOR(3)` declares
+three coordinates. An in-memory session stores vectors and compares them
+exactly, but it cannot build the index.
 
 ```sql
 CREATE EXTENSION vector;
@@ -55,6 +65,60 @@ Expect `1 true`. Change the query to `[0,0,1]` and expect `3 true`.
 For repeated requests, prepare `nearest` once and use the same cursor
 after each successful close. The parameter is the bracketed vector
 encoded as text.
+
+Select the distance to see how close each row is. An ordinary `WHERE`
+clause narrows the candidates.
+
+```sql
+SELECT id, embedding <=> '[1,0.1,0]' FROM items
+ORDER BY embedding <=> '[1,0.1,0]' LIMIT 3;
+```
+
+```text
+1 | 0.00496280993681486
+2 | 0.9004962795109606
+3 | 1
+```
+
+## Choose a distance and index options
+
+| Operator | Distance | Example above, row 1 |
+| --- | --- | --- |
+| `<=>` | Cosine distance | `0.00496280993681486` |
+| `<->` | Euclidean (L2) distance | `0.10000000149011612` |
+| `<#>` | Negative inner product | `-1` |
+
+Smaller values rank first with every operator. A zero vector or a
+missing vector has no cosine distance. Its distance is null and it
+sorts before the other rows, so filter such rows out.
+
+| `WITH` option | Values | Default |
+| --- | --- | --- |
+| `metric` | `'cosine'`, `'l2'`, `'ip'` | `'cosine'` |
+| `quantization` | `'f32'`, `'sq8'`, `'sq4'` | `'sq8'` |
+| `m` | 2 to 256 graph links per node | 16 |
+| `ef_construction` | Candidates kept while building | 100 |
+| `ef_search` | Candidates kept while searching | 64 |
+
+Raise the search width for one session with `SET hnsw.ef_search = 200`.
+It accepts 1 to 65,536.
+
+## When a statement fails
+
+| Message | Cause |
+| --- | --- |
+| `vibedb: index method "hnsw" requires a file catalog` | The session is in memory. Open a file with `vibedb.Open`. |
+| `different vector dimensions 3 and 2` | The query vector, or a stored row, has a different length from the vector it is compared with. |
+| `vibedb: HNSW index "similar_items" dimension mismatch: expected 3, got 2` | `CREATE INDEX` found a stored row with a different length. |
+| `vibedb: unsupported HNSW metric "manhattan" (expected 'cosine', 'l2', or 'ip')` | The metric name is not one of the three. |
+| `vibedb: unsupported HNSW quantization "pq" (expected 'sq8', 'sq4', or 'f32')` | The quantization name is not one of the three. |
+| `vibedb: unsupported HNSW index option "nonsense"` | The `WITH` list names an unknown option. |
+
+**Check the length before you insert.** A write does not compare a
+vector's length with the declared dimension. `INSERT ... VALUES (4, '[1,0]')`
+into the `VECTOR(3)` column succeeds, and a later exact comparison
+against that row fails with the second message above. Delete the row to
+recover.
 
 ## Check the tradeoff on your data
 
