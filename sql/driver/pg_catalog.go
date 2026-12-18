@@ -579,7 +579,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				}
 				if state.snapshot != nil {
 					if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
-						if _, shadowed := state.pending[string(key)]; shadowed {
+						if shadowed := state.writes.has(string(key)); shadowed {
 							return nil
 						}
 						if !state.Keep(key) {
@@ -596,8 +596,8 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 						return nil, err
 					}
 				}
-				for _, key := range state.order {
-					m := state.pending[key]
+				for wi := range state.writes.count() {
+					key, m := state.writes.at(wi)
 					if m.remove {
 						continue
 					}

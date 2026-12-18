@@ -136,8 +136,8 @@ func (t *tx) stagedFits(dirty []commitDirtyTable) bool {
 		collection := dirty[i].table.collection
 		state := dirty[i].state
 		n, b := 0, 0
-		for _, key := range state.order {
-			entry := state.pending[key]
+		for wi := range state.writes.count() {
+			key, entry := state.writes.at(wi)
 			if !entry.existed && entry.remove {
 				continue
 			}
@@ -231,21 +231,21 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 		// Decide from the table as it is now: a unique index created after
 		// BEGIN constrains this apply too.
 		if metaHasUniqueIndex(meta) {
-			for _, key := range state.order {
-				if state.pending[key].existed {
+			for wi := range state.writes.count() {
+				if key, m := state.writes.at(wi); m.existed {
 					w.delete(index, byteview.Bytes(key))
 				}
 			}
 			w.barrier()
-			for _, key := range state.order {
-				if entry := state.pending[key]; !entry.remove {
+			for wi := range state.writes.count() {
+				if key, entry := state.writes.at(wi); !entry.remove {
 					w.put(index, byteview.Bytes(key), entry.document())
 				}
 			}
 			continue
 		}
-		for _, key := range state.order {
-			entry := state.pending[key]
+		for wi := range state.writes.count() {
+			key, entry := state.writes.at(wi)
 			switch {
 			case !entry.existed && entry.remove:
 			case entry.remove:

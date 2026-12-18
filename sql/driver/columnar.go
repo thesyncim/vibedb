@@ -920,11 +920,8 @@ func commitColumnarTxTable(table *table, state *txTable) error {
 	var putKeys [][]byte
 	var putDocs [][]byte
 	var delKeys [][]byte
-	for _, key := range state.order {
-		mutation, ok := state.pending[key]
-		if !ok {
-			continue
-		}
+	for wi := range state.writes.count() {
+		key, mutation := state.writes.at(wi)
 		if mutation.remove {
 			if !mutation.existed {
 				continue

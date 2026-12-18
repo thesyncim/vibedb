@@ -59,7 +59,7 @@ func TestTransactionInsertSelectCancelFlagIsAtomicAndRecovers(t *testing.T) {
 		t.Fatalf("transaction INSERT SELECT cancellation = %T %v, want ErrCanceled", err, err)
 	}
 	state := session.conn.tx.tables["cancel_target"]
-	if state != nil && (len(state.pending) != 0 || len(state.order) != 0 ||
+	if state != nil && (len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
 		state.stagedBytes != 0) {
 		t.Fatalf(
 			"canceled INSERT SELECT changed transaction overlay: state=%+v",
@@ -403,7 +403,7 @@ func discoverInsertSelectMemoryBoundary(
 			}
 			if transaction {
 				state := session.conn.tx.tables[target]
-				if state == nil || len(state.pending) != 3 || len(state.order) != 3 ||
+				if state == nil || len(state.writes.pending) != 3 || len(state.writes.order) != 3 ||
 					state.stagedBytes == 0 {
 					t.Fatalf("successful transaction staging = %+v", state)
 				}
@@ -429,7 +429,7 @@ func discoverInsertSelectMemoryBoundary(
 		}
 		if transaction {
 			state := session.conn.tx.tables[target]
-			if state == nil || len(state.pending) != 0 || len(state.order) != 0 ||
+			if state == nil || len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
 				state.stagedBytes != 0 {
 				t.Fatalf("rejected transaction changed overlay: %+v", state)
 			}
@@ -475,7 +475,7 @@ func assertInsertSelectExactMemoryBoundary(
 		}
 		if transaction {
 			state := session.conn.tx.tables[target]
-			if state == nil || len(state.pending) != 0 || len(state.order) != 0 ||
+			if state == nil || len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
 				state.stagedBytes != 0 {
 				t.Fatalf("below-bound transaction changed overlay: %+v", state)
 			}
@@ -491,7 +491,7 @@ func assertInsertSelectExactMemoryBoundary(
 	}
 	if transaction {
 		state := session.conn.tx.tables[target]
-		if state == nil || len(state.pending) != 3 || len(state.order) != 3 ||
+		if state == nil || len(state.writes.pending) != 3 || len(state.writes.order) != 3 ||
 			state.stagedBytes == 0 {
 			t.Fatalf("at-bound transaction staging = %+v", state)
 		}
@@ -794,7 +794,7 @@ func TestInsertSelectLargeConflictDoesNotCopyPayloadAndWarmPathsAllocateZero(t *
 			}
 			if transaction {
 				state := session.conn.tx.tables["memory_conflict_target"]
-				if state == nil || len(state.pending) != 0 || len(state.order) != 0 ||
+				if state == nil || len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
 					state.stagedBytes != 0 {
 					t.Fatalf("no-op changed transaction overlay: %+v", state)
 				}

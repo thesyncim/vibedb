@@ -62,9 +62,9 @@ func TestOverlayFootprint(t *testing.T) {
 	var docLen, docCap, keyLen, keyChunk, pendingLen, orderCap int
 	if err := c.Raw(func(dc any) error {
 		state := dc.(*conn).tx.tables["t"]
-		pendingLen, orderCap = len(state.pending), cap(state.order)
-		for _, key := range state.order {
-			entry := state.pending[key]
+		pendingLen, orderCap = len(state.writes.pending), cap(state.writes.order)
+		for _, key := range state.writes.order {
+			entry := state.writes.pending[key]
 			docLen += len(entry.document())
 			docCap += cap(entry.document())
 			keyLen += len(key)

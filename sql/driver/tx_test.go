@@ -250,10 +250,9 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 	conflictRevision := conflicts.begin()
 	database.mu.Unlock()
 	state := &txTable{
-		pending: map[string]*txMutation{
+		writes: txWriteSet{pending: map[string]*txMutation{
 			`"broken"`: {bytes: []byte(`{"id":"broken"`)},
-		},
-		order:            []string{`"broken"`},
+		}, order: []string{`"broken"`}},
 		conflicts:        conflicts,
 		conflictRevision: conflictRevision,
 	}
@@ -1039,7 +1038,7 @@ func TestTransactionDeleteRetainsOneBoundedExistenceScratch(t *testing.T) {
 		t.Fatalf("staged delete bytes = %d, want key-only %d", got, want)
 	}
 	retained := cap(state.existenceScratch)
-	for _, mutation := range state.pending {
+	for _, mutation := range state.writes.pending {
 		retained += cap(mutation.document())
 		if mutation.document() != nil {
 			t.Fatal("DELETE retained a staged or BEGIN document")
@@ -1070,10 +1069,9 @@ func TestFinishedTransactionReleasesRetainedState(t *testing.T) {
 		tables: map[string]*txTable{
 			"docs": {
 				name: "docs",
-				pending: map[string]*txMutation{
+				writes: txWriteSet{pending: map[string]*txMutation{
 					"key": {bytes: make([]byte, 1<<20)},
-				},
-				order:          []string{"key"},
+				}, order: []string{"key"}},
 				validationTape: make([]vibejson.IndexEntry, 1024),
 			},
 		},
@@ -1211,13 +1209,12 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 	original := []byte(`{"id":"existing","value":"original"}`)
 	state := &txTable{
 		snapshot: &durable.Snapshot{},
-		pending: map[string]*txMutation{
+		writes: txWriteSet{pending: map[string]*txMutation{
 			"existing": {
 				bytes:   append([]byte(nil), original...),
 				existed: true,
 			},
-		},
-		order:       []string{"existing"},
+		}, order: []string{"existing"}},
 		stagedBytes: len("existing") + len(original),
 	}
 	transaction := &tx{}
@@ -1235,19 +1232,19 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 	if !errors.Is(err, durable.ErrClosed) {
 		t.Fatalf("staging with closed BEGIN snapshot = %v, want ErrClosed", err)
 	}
-	if got := state.pending["existing"]; got == nil ||
+	if got := state.writes.pending["existing"]; got == nil ||
 		string(got.document()) != string(original) ||
 		got.remove || !got.existed {
 		t.Fatalf("failed statement changed existing pending entry: %#v", got)
 	}
-	if _, exists := state.pending["unreadable"]; exists {
+	if _, exists := state.writes.pending["unreadable"]; exists {
 		t.Fatal("failed statement installed its later pending entry")
 	}
-	if len(state.order) != 1 || state.order[0] != "existing" ||
+	if len(state.writes.order) != 1 || state.writes.order[0] != "existing" ||
 		state.stagedBytes != beforeBytes {
 		t.Fatalf(
 			"failed statement changed overlay accounting: order=%v bytes=%d want %d",
-			state.order, state.stagedBytes, beforeBytes,
+			state.writes.order, state.stagedBytes, beforeBytes,
 		)
 	}
 	raw, found, readErr := state.appendRaw(nil, "existing")
@@ -1330,11 +1327,11 @@ func TestTransactionInsertCanReplacePendingDeleteAtBatchLimit(t *testing.T) {
 	); err != nil {
 		t.Fatalf("replacement INSERT at batch limit: %v", err)
 	}
-	if len(state.order) != 1 || len(state.pending) != 1 ||
-		state.pending[keys[0]].remove {
+	if len(state.writes.order) != 1 || len(state.writes.pending) != 1 ||
+		state.writes.pending[keys[0]].remove {
 		t.Fatalf(
 			"replacement changed distinct pending keys: order %d entries %d remove %v",
-			len(state.order), len(state.pending), state.pending[keys[0]].remove,
+			len(state.writes.order), len(state.writes.pending), state.writes.pending[keys[0]].remove,
 		)
 	}
 }
@@ -1425,11 +1422,11 @@ func beginRawDocsTransaction(
 
 func assertEmptyTransactionPending(t *testing.T, state *txTable) {
 	t.Helper()
-	if len(state.pending) != 0 || len(state.order) != 0 ||
+	if len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
 		state.stagedBytes != 0 || cap(state.existenceScratch) != 0 {
 		t.Fatalf(
 			"failed oversized statement retained pending state: entries %d, order %d, bytes %d, scratch %d",
-			len(state.pending), len(state.order), state.stagedBytes,
+			len(state.writes.pending), len(state.writes.order), state.stagedBytes,
 			cap(state.existenceScratch),
 		)
 	}

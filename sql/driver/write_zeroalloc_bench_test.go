@@ -126,13 +126,12 @@ func BenchmarkDriverTxConflictRecord(b *testing.B) {
 		seeds[i] = seedDocument{key: fmt.Sprintf("k%04d", i)}
 	}
 	state := &txTable{
-		pending: make(map[string]*txMutation, 8),
-		order:   make([]string, 8),
+		writes: txWriteSet{pending: make(map[string]*txMutation, 8), order: make([]string, 8)},
 	}
 	for i := range 8 {
 		k := fmt.Sprintf("k%04d", i)
-		state.order[i] = k
-		state.pending[k] = &txMutation{existed: true}
+		state.writes.order[i] = k
+		state.writes.pending[k] = &txMutation{existed: true}
 	}
 
 	b.Run("recordSeeds_uncontended", func(b *testing.B) {

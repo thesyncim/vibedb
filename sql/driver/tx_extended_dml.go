@@ -641,9 +641,9 @@ func findUniqueConflictRowInTxLocked(
 ) (existingKey string, existingDoc []byte, found bool, err error) {
 	var rowTupleBuf [128]byte
 	// 1. Check uncommitted transaction overlay first (shadows snapshot).
-	for _, k := range state.order {
-		m := state.pending[k]
-		if m == nil || m.remove {
+	for wi := range state.writes.count() {
+		k, m := state.writes.at(wi)
+		if m.remove {
 			continue
 		}
 		rowTuple, present, tupleErr := appendUniqueTupleKey(rowTupleBuf[:0], m.document(), compiledIdx)
@@ -687,7 +687,7 @@ func findUniqueConflictRowInTxLocked(
 		}
 		scanErr := state.snapshot.RangeMasksRaw(*masks, func(key, raw []byte) error {
 			kStr := string(key)
-			if _, shadowed := state.pending[kStr]; shadowed {
+			if shadowed := state.writes.has(kStr); shadowed {
 				return nil
 			}
 			existingKey = kStr
@@ -707,7 +707,7 @@ func findUniqueConflictRowInTxLocked(
 			return err
 		}
 		kStr := string(key)
-		if _, shadowed := state.pending[kStr]; shadowed {
+		if shadowed := state.writes.has(kStr); shadowed {
 			return nil
 		}
 		rowTuple, present, tupleErr := appendUniqueTupleKey(rowTupleBuf[:0], raw, compiledIdx)
@@ -755,11 +755,11 @@ func (t *tx) commitTxExtendedStagedTail(
 	limits := state.limits
 	limit := limits.MaxBatchDocuments
 	distinct := state.highWaterKeys
-	if distinct < len(state.order) {
-		distinct = len(state.order)
+	if distinct < state.writes.count() {
+		distinct = state.writes.count()
 	}
 	for _, mutation := range staged {
-		if _, present := state.pending[mutation.key]; !present {
+		if _, present := state.writes.get(mutation.key); !present {
 			distinct++
 		}
 	}
@@ -775,7 +775,7 @@ func (t *tx) commitTxExtendedStagedTail(
 	}
 	probeBytes := state.stagedBytes
 	for _, mutation := range staged {
-		if previous := state.pending[mutation.key]; previous != nil {
+		if previous, ok := state.writes.get(mutation.key); ok {
 			probeBytes -= len(mutation.key) + len(previous.document())
 		}
 		probeBytes += len(mutation.key) + len(mutation.document)

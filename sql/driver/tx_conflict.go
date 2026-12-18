@@ -139,12 +139,12 @@ func (c *txConflictClock) recordSeeds(seeds []seedDocument) {
 }
 
 func (c *txConflictClock) recordTransaction(state *txTable) {
-	if len(state.order) == 0 {
+	if state.writes.count() == 0 {
 		return
 	}
 	if len(c.clock.Active) == 0 {
-		for _, key := range state.order {
-			mutation := state.pending[key]
+		for wi := range state.writes.count() {
+			_, mutation := state.writes.at(wi)
 			if mutation.existed || !mutation.remove {
 				c.recordWriteIfNoActive()
 				return
@@ -154,8 +154,8 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 	}
 	var stack [16]string
 	keys := stack[:0]
-	for _, key := range state.order {
-		mutation := state.pending[key]
+	for wi := range state.writes.count() {
+		key, mutation := state.writes.at(wi)
 		if mutation.existed || !mutation.remove {
 			keys = append(keys, key)
 		}

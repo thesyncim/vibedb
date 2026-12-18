@@ -505,12 +505,12 @@ func admitGlobalIndexStaged(
 	relation string,
 	staged []stagedTxMutation,
 ) error {
-	distinct := max(state.highWaterKeys, len(state.order))
+	distinct := max(state.highWaterKeys, state.writes.count())
 	stagedBytes := max(state.highWaterBytes, state.stagedBytes)
 	probeBytes := state.stagedBytes
 	for i := range staged {
 		mutation := &staged[i]
-		if previous, present := state.pending[mutation.key]; present {
+		if previous, present := state.writes.get(mutation.key); present {
 			probeBytes -= len(mutation.key) + len(previous.document())
 		} else {
 			distinct++

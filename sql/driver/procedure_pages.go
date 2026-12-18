@@ -238,7 +238,7 @@ func (q *localCursorPages) scan() error {
 			if partial && !d.Keep(k) {
 				return q.ctx.Err()
 			}
-			if change := d.pending[byteview.String(k)]; change != nil {
+			if change, ok := d.writes.get(byteview.String(k)); ok {
 				if change.remove {
 					return q.ctx.Err()
 				}
@@ -254,9 +254,9 @@ func (q *localCursorPages) scan() error {
 }
 
 func (q *localCursorPages) scanInserts(d *txTable, partial bool) error {
-	for _, key := range d.order {
-		change := d.pending[key]
-		if change != nil && !change.remove && (!change.existed || d.truncated) {
+	for wi := range d.writes.count() {
+		key, change := d.writes.at(wi)
+		if !change.remove && (!change.existed || d.truncated) {
 			if partial && !d.Keep(byteview.Bytes(key)) {
 				if err := q.ctx.Err(); err != nil {
 					return err

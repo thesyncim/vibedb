@@ -970,7 +970,7 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 	return s, nil
 }
 
-func (p *fkMutationPlan) txPending(tableName string) map[string]*txMutation {
+func (p *fkMutationPlan) txPending(tableName string) *txWriteSet {
 	if p.tx == nil {
 		return nil
 	}
@@ -978,7 +978,14 @@ func (p *fkMutationPlan) txPending(tableName string) map[string]*txMutation {
 	if st == nil {
 		return nil
 	}
-	return st.pending
+	return &st.writes
+}
+
+func (p *fkMutationPlan) txPendingCount(tableName string) int {
+	if pending := p.txPending(tableName); pending != nil {
+		return pending.count()
+	}
+	return 0
 }
 
 // effectiveDoc returns the current visible document for (tableName, key)
@@ -993,7 +1000,7 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 		}
 	}
 	if pending := p.txPending(tableName); pending != nil {
-		if m, ok := pending[key]; ok {
+		if m, ok := pending.get(key); ok {
 			if m.remove {
 				return nil, false, nil
 			}
@@ -1048,7 +1055,7 @@ func (p *fkMutationPlan) isKeyShadowed(tableName, key string) bool {
 		}
 	}
 	if pending := p.txPending(tableName); pending != nil {
-		if _, ok := pending[key]; ok {
+		if pending.has(key) {
 			return true
 		}
 	}
@@ -1084,7 +1091,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			}
 		}
 		if pending := p.txPending(parentName); pending != nil {
-			if m, found := pending[keyStr]; found {
+			if m, found := pending.get(keyStr); found {
 				return !m.remove, nil
 			}
 		}
@@ -1140,9 +1147,10 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		}
 	}
 	// 2. Check tx pending overlay (excluding keys overridden by plan edits).
-	if pending := p.txPending(parentName); len(pending) > 0 {
+	if pending := p.txPending(parentName); pending != nil && pending.count() > 0 {
 		tableEdits := p.edits[parentName]
-		for k, m := range pending {
+		for wi := range pending.count() {
+			k, m := pending.at(wi)
 			if m.remove {
 				continue
 			}
@@ -1192,7 +1200,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if len(masks) == 0 {
 		return false, nil
 	}
-	hasOverlay := len(p.edits[parentName]) > 0 || len(p.txPending(parentName)) > 0
+	hasOverlay := len(p.edits[parentName]) > 0 || p.txPendingCount(parentName) > 0
 	if !hasOverlay {
 		for _, m := range masks {
 			if m.Bits != 0 {
@@ -1345,9 +1353,10 @@ func (p *fkMutationPlan) findReferencingChildren(
 	}
 
 	// 2. Check tx pending overlay (skipping keys overridden by plan edits).
-	if pending := p.txPending(childName); len(pending) > 0 {
+	if pending := p.txPending(childName); pending != nil && pending.count() > 0 {
 		tableEdits := p.edits[childName]
-		for k, m := range pending {
+		for wi := range pending.count() {
+			k, m := pending.at(wi)
 			if m.remove {
 				continue
 			}
@@ -2066,9 +2075,6 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 			return err
 		}
 		st := p.tx.tables[name]
-		if st.pending == nil {
-			st.pending = make(map[string]*txMutation)
-		}
 		tableEdits := p.edits[name]
 		staged := make([]stagedTxMutation, 0, len(keys))
 		for _, k := range keys {
@@ -2335,11 +2341,8 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	for i := range dirty {
 		name := dirty[i].name
 		st := dirty[i].state
-		for _, key := range st.order {
-			m := st.pending[key]
-			if m == nil {
-				continue
-			}
+		for wi := range st.writes.count() {
+			key, m := st.writes.at(wi)
 			plan.recordEdit(name, key, nil, m.document(), m.remove, true)
 		}
 	}
@@ -2371,11 +2374,8 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 			continue
 		}
 		st := dirty[i].state
-		for _, key := range st.order {
-			m := st.pending[key]
-			if m == nil {
-				continue
-			}
+		for wi := range st.writes.count() {
+			key, m := st.writes.at(wi)
 			oldDoc, found, err := snapshotAppendRawForTable(dirty[i].table, snap, nil, []byte(key))
 			if err != nil {
 				return err

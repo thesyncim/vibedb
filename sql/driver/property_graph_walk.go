@@ -149,7 +149,7 @@ func (w *graphWalk) visitEdge(key, doc []byte) error {
 	if err := w.step(); err != nil {
 		return err
 	}
-	if w.etx != nil && w.etx.pending[string(key)] != nil {
+	if w.etx != nil && w.etx.writes.has(string(key)) {
 		return nil
 	}
 	return w.accept(doc)
@@ -194,11 +194,11 @@ func (w *graphWalk) expand(id uint32) error {
 		}
 	}
 	if w.etx != nil {
-		for _, k := range w.etx.order {
+		for wi := range w.etx.writes.count() {
 			if err := w.step(); err != nil {
 				return err
 			}
-			m := w.etx.pending[k]
+			_, m := w.etx.writes.at(wi)
 			if m.remove {
 				continue
 			}
