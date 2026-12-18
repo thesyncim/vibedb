@@ -75,21 +75,24 @@ route query or the end of the statement.
 
 ### Reuse a short route safely
 
-A gateway session can keep one validated answer with up to 32 stops,
-192 bytes of route arguments and eight groups. These bounds only limit
-reuse. A graph with a declared predicate always walks again.
+A gateway session can remember up to four route answers at the same
+applied indexes. They share space for 32 stops, their edge IDs and
+192 bytes of route arguments across at most eight groups. When a new
+answer fits only by itself, it replaces the previous set. Larger routes
+and graphs with a declared predicate run a fresh search.
 
-Under the same catalog and access rights, the gateway asks each previously
-visited group for a fresh read barrier in parallel. If every index still
-matches, the previous read was valid at the start of this statement.
-An identical request can reuse the answer. A different request walks
-the edges again at those exact indexes. If a previous path proved the
-same endpoints exist, the gateway can skip their membership lookup.
+Each statement checks the catalog and access rights, then asks every
+previously visited group for a fresh read barrier in parallel. Matching
+indexes prove the saved answers were valid when the statement began.
+The gateway can then return any matching path, cost or edge sequence.
+For example, after computing both metro and ferry routes, switching
+between them takes three group barriers and no edge reads.
 
-An index change forces a fresh walk. A failed barrier stops the query.
-Visiting a new group requires another overlap check at the end. On the
-airport graph, changing from metro to ferry typically needs three group
-barriers instead of five. No permit survives between statements.
+A new filter still walks the edges at those exact indexes. A previous
+successful path can prove its endpoints exist. Visiting a new group
+requires another overlap check at the end. An index change invalidates
+the entire set. A failed barrier stops the query. No read permit survives
+between statements.
 
 ### Read replicated indexes today
 

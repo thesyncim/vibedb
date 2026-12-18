@@ -404,8 +404,11 @@ places metro legs on two different owners. All three replicated groups
 run on one host. Its allocation counts include quorum work, unlike the
 isolated shard benchmark. Both exclude database creation and preparation.
 
-The changing case alternates ferry and metro to force a new search.
-Repeated queries validate one saved answer against fresh group barriers.
+The repeated case asks for the same route. `Changing` alternates ferry
+and metro. Once both paths are known it can reuse either answer after
+fresh group barriers. `Search` alternates the same arguments but discards
+older answers before each call. This forces an edge walk while retaining
+the previous endpoint proof and checking every group again.
 The authority variants enable quorum grants with a single-process test
 clock. The other variants force ReadIndex. Both include background
 Raft activity. A reported zero allocations with positive bytes means
@@ -427,28 +430,43 @@ with host load. These measurements cannot predict cross-host latency.
 | Rail predicate and edge IDs, memory | 13.12 µs | 0 | 0 |
 | Rail predicate and edge IDs, file | 68.19 µs | 0 | 0 |
 
-The following pair ran the previous and optimized binaries in sequence,
-5,000 queries per case. The optimized Raft core reuses storage for
-heartbeats and the common single outstanding ReadIndex. It still waits
-for quorum confirmation and local apply. Authority renewals, bursts
-and other background traffic can allocate.
+For RF3, run the following command separately from other tests.
+Each case checks 10,000 results. Compare the same Go version, machine
+and scheduler settings.
 
-| Local RF3 query | Time before → after | Bytes before → after | Allocations before → after |
-| --- | ---: | ---: | ---: |
-| Repeated, ReadIndex | 142.89 → 165.52 µs | 12,883 → 308 | 171 → <1 |
-| Changing, ReadIndex | 333.50 → 317.78 µs | 12,962 → 41 | 172 → <1 |
-| Repeated, authority | 56.81 → 50.01 µs | 44 → 9 | <1 → <1 |
-| Changing, authority | 217.43 → 207.00 µs | 93 → 28 | <1 → <1 |
+```sh
+GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^BenchmarkLiveRF3Route.*$' -benchmem -benchtime=10000x
+```
 
-Repeated ReadIndex was slower in this pair. Two additional 5,000-query
-runs per binary measured 136–143 µs before and 136–166 µs after
-across all three samples. Median latency rose from 136 to 160 µs.
-Median allocated bytes fell from 12,883 to 34 per query.
+On the same M4 Max, two samples of `aa4db8d48` and one of `d665de5b3`
+gave the following times and bytes per query. All reported fewer than
+one allocation per query. Previously every switch required a search.
+
+| Local RF3 query | Previous time | Current time | Previous bytes | Current bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Repeated, ReadIndex | 168–169 µs | 197 µs | 7–18 | 14 |
+| Changing, ReadIndex | 410–411 µs | 163 µs | 20–22 | 4 |
+| Search, ReadIndex | — | 447 µs | — | 18 |
+| Repeated, authority | 57–61 µs | 58 µs | 4 | 3 |
+| Changing, authority | 306–455 µs | 58 µs | 24–45 | 6 |
+| Search, authority | — | 235 µs | — | 11 |
+
+Repeated ReadIndex was slower in the table above. In three additional
+runs per revision, alternating binaries, the median fell from 177 to
+160 µs (ranges 169–232 and 155–160 µs). This remains above a historical
+136 µs median. The forced ReadIndex search also took longer than the old
+alternating query. The largest gain comes from reusing a checked answer.
+
+To isolate a renewal, run
+`go test ./internal/raftauthority -run '^$' -bench '^BenchmarkAuthorityRenewal$' -benchmem`.
+A warm holder and two voters using a manual clock took 1.82 µs with
+zero bytes and zero allocations. This excludes scheduling, TLS and
+network delivery. End-to-end counters include those costs.
 
 #### Across three Linux guests
 
 Run the [clock fault matrix](../../.github/workflows/clock-fault-matrix.yml)
-and open both `guest-graph` logs. The jobs alternate ferry and metro
+and open the four `guest-graph` logs. The jobs alternate ferry and metro
 1,000 times and check the route and cost on every query. Each guest
 hosts a voter for each of three groups. The fixture checks that each
 guest leads one group before the benchmark starts. The guests have
@@ -456,12 +474,13 @@ separate kernels and disks on one physical runner. Only the gateway
 process and its local voters contribute to the Go allocation counters.
 The other two heaps are excluded.
 
-| Run | ReadIndex | Authority |
+| Workload | ReadIndex | Authority |
 | --- | ---: | ---: |
-| [Baseline](https://github.com/thesyncim/vibedb/actions/runs/50339396856) | 16.14 ms, 5,449 B, 73 allocs | 14.88 ms, 1,263 B, 15 allocs |
-| [Optimized](https://github.com/thesyncim/vibedb/actions/runs/50341153849) | 21.64 ms, 49 B, <1 alloc | 22.13 ms, 405 B, 1 alloc |
-| [Same commit, second run](https://github.com/thesyncim/vibedb/actions/runs/50341674632) | 16.57 ms, 38 B, <1 alloc | 13.99 ms, 277 B, <1 alloc |
+| [Previous alternating routes](https://github.com/thesyncim/vibedb/actions/runs/50341674632) | 16.57 ms, 38 B | 13.99 ms, 277 B |
+| [Changing](https://github.com/thesyncim/vibedb/actions/runs/50344578730) | 8.08 ms, 45 B | 3.87 ms, 33 B |
+| [Search](https://github.com/thesyncim/vibedb/actions/runs/50344578730) | 15.31 ms, 39 B | 13.00 ms, 39 B |
 
+All six counters averaged less than one allocation per query.
 The jobs use different runners. Compare the allocation counts separately
 from wall time. The authority job also checks for actual grant-backed
 reads. The [partition jobs](../operations/node-failure.md) test leader

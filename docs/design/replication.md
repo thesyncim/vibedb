@@ -189,6 +189,11 @@ into its queued response. The leader consumes the response during
 `Step`. Both receivers can then recycle the inbound frame. Neither
 message carries a quiescence marker when it has a read context.
 
+When a pipelined Ready contains only network messages and no proposals
+or read outcomes, the host can take the first ReadIndex heartbeat in the
+capture turn. If the outbox is full, the packet stays at the head of the
+queue for retry. A Ready with storage work follows the normal sequence.
+
 Each pipelined group can reuse two outgoing heartbeats. The host
 detaches them before returning those slots to Raft. It keeps up to
 four detached slots until the transport copies or rejects the packet.
@@ -200,6 +205,13 @@ requires the matching context, the issuing leader term and incarnation,
 and publication through the confirmed index. Overlap or apply lag
 moves the request into ordinary pending-read tracking. These storage
 optimizations leave quorum and read-authority checks in place.
+
+Authority renewals alternate between two round buffers. The member
+never overwrites the active round while collecting its replacement.
+After checking a grant against the exact request, clock and policy,
+the round needs only the voter ID to count distinct votes. The process
+retains at most 32 idle authority message slots. Every in-flight frame
+still counts against its queue limits.
 
 ## Limitations
 

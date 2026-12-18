@@ -492,6 +492,13 @@ func TestLiveRF3Route(t *testing.T) {
 	}
 	g.data = original
 	check("bus", "null", -1)
+	// Ferry is no longer the most recent answer. Mutating a single
+	// owner must invalidate every route that depended on the old cut.
+	liveExec(t, db, "UPDATE services SET minutes=26 WHERE id=301")
+	check("ferry", "[1,4]", 26)
+	check("metro", "[1,2,3,4]", 12)
+	liveExec(t, db, "UPDATE services SET minutes=25 WHERE id=301")
+	check("ferry", "[1,4]", 25)
 	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
 	if err != nil {
 		t.Fatal(err)
