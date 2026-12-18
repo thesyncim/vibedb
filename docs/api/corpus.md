@@ -176,7 +176,8 @@ includes output storage in this table.
 Paths use the [local tie rules](../../graph/analyzer.go). The weighted path
 requests edge metadata from each shard. Use the same protocol version on
 both ends. Set a positive `PPRConfig.TopK` to limit the number of scores.
-Use `scratch.LastStats()` to inspect PageRank pushes and residual mass.
+After `PPRInto`, call `scratch.LastStats()` to inspect that run's pushes
+and residual mass. A whole-graph `PageRank` returns its own statistics.
 
 For a whole-graph ranking, call `scores, stats, err := d.PageRank(ctx, graph.PageRankConfig{}, scratch)`.
 The defaults are 0.85 damping, an L1 tolerance of 1e-10 and at most 100
