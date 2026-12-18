@@ -289,7 +289,7 @@ VibeDB is in development and nothing is released. Read the
 | Search and vectors | Shown here on embedded sessions. HNSW needs a file catalog. The local development cluster rejects `USING tin` indexes and `VECTOR` columns. |
 | Graphs | One vertex table and one edge table per graph. The name lasts for the session. Replicated graph reads use autocommit. |
 | Batch sizes | [Limits](docs/status.md#known-limitations) depend on the deployment. |
-| Promotion | Check the [requirements](docs/design/local-promotion.md#check-before-you-move) first. Foreign keys, as in the rail example, currently block direct promotion, so create that schema on the cluster instead. |
+| Promotion | Check the [requirements](docs/design/local-promotion.md#check-before-you-move) first. Views, sequences, roles, columnar tables and unique secondary indexes block it, and the three new replicas start on one host. |
 
 The [embedded write matrix](docs/capabilities.md) and the
 [distributed feature ledger](docs/distributed-feature-state.md) list what
