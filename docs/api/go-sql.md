@@ -9,6 +9,10 @@ Close rows promptly and use the supplied `*sql.Tx` inside `driver.WithTx`.
 With `sql.Open("vibedb", ":memory:")`, set `db.SetMaxOpenConns(1)` before
 concurrent use. The standard library allocates row and argument storage.
 
+For a complete program, run `go run ./examples/databasesql` from the
+repository root. [It](../../examples/databasesql/main.go) lists a
+departures board, then books seats inside `driver.WithTx`.
+
 ## `database/sql` quick start
 
 Run this program in a [Go module with VibeDB installed](../getting-started.md).
