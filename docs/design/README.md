@@ -26,6 +26,8 @@ For a write whose connection drops before the reply, follow four steps.
 3. Identify the retry using the [request ledger](exactly-once-writes.md).
 4. If the operation touched several groups, follow the [coordinator's
    decision and recovery](distributed-transactions.md).
+   A transaction above 256 rows per table per group needs [paged
+   targets](paged-transaction-targets.md), which are proposed but not built.
 
 For a read, first ask which replica can answer and how fresh its result
 must be. [Read authority and clocks](reads-and-time.md) covers that
