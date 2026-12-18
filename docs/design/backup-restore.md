@@ -120,8 +120,11 @@ again before taking requests.
 - Each export reads the logical data twice. No required CI test combines
   live export, foreground load and leader loss.
 - Changes above `T` must still be in the group's before-image window,
-  which keeps about six seconds and at most 64 MiB per process. A slow
-  export of a busy group can be refused and retried.
+  which keeps about six seconds and at most 64 MiB per process. Each group
+  pins that history only when its own export starts, and the gateway runs
+  at most eight exports at once. With more than eight groups, a busy group
+  that starts more than about six seconds after `T` is refused on every
+  attempt. Pinning every group before streaming any is not implemented.
 
 ## Source map
 

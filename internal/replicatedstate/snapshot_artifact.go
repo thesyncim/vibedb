@@ -497,8 +497,7 @@ func WriteSnapshotArtifact(
 		rows := user.RangeRaw
 		if options.AsOf != nil {
 			if undo := options.AsOf.artifactUndo(relation.id); len(undo) != 0 {
-				rewind := &asOfRelationRange{base: user.RangeRaw, undo: undo}
-				rows = rewind.rangeRows
+				rows = options.AsOf.relationRows(user.RangeRaw, undo)
 			}
 		}
 		if err := writer.writeTable(SnapshotArtifactUser, rows); err != nil {

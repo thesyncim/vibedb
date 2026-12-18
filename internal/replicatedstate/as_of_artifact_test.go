@@ -206,14 +206,14 @@ func TestAsOfArtifactRefusesACutThatDoesNotCoverTheSnapshot(t *testing.T) {
 	_ = snapshot.Close()
 }
 
-// BenchmarkWriteSnapshotArtifactAsOf measures the rewound export of a group
-// whose window holds changes above the cut. Rows stream without allocation;
-// what allocates is per artifact, not per row.
-func BenchmarkWriteSnapshotArtifactAsOf(b *testing.B) {
-	d := newAsOfDriver(b, 64)
+// asOfArtifactFixture is a group of keys rows with every other key, and its
+// index entry, changed above T, pinned as a snapshot and an as-of cut at T.
+func asOfArtifactFixture(tb testing.TB, keys int) (*ReadSnapshot, *AsOfReadCut) {
+	tb.Helper()
+	d := newAsOfDriver(tb, keys)
 	machine := d.fixture.machine
 	if _, err := machine.ArmAsOf(); err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
 	for _, key := range d.keys {
 		d.put(key)
@@ -226,28 +226,68 @@ func BenchmarkWriteSnapshotArtifactAsOf(b *testing.B) {
 	}
 	snapshot, err := machine.Snapshot()
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
-	defer snapshot.Close()
-	var cut AsOfReadCut
-	if err := machine.DataReadCutAsOfInto(nil, T, snapshot.Fence().Applied, &cut); err != nil {
-		b.Fatal(err)
+	tb.Cleanup(func() { _ = snapshot.Close() })
+	cut := new(AsOfReadCut)
+	if err := machine.DataReadCutAsOfInto(nil, T, snapshot.Fence().Applied, cut); err != nil {
+		tb.Fatal(err)
 	}
-	defer cut.Close()
-	options := SnapshotArtifactOptions{
-		PayloadBuffer: make([]byte, 0, DefaultSnapshotArtifactChunkBytes), AsOf: &cut,
-	}
-	artifactSink, err = WriteSnapshotArtifact(io.Discard, snapshot, options)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.SetBytes(int64(artifactSink.PayloadBytes))
-	b.ResetTimer()
-	for b.Loop() {
-		artifactSink, err = WriteSnapshotArtifact(io.Discard, snapshot, options)
-		if err != nil {
-			b.Fatal(err)
+	tb.Cleanup(func() { _ = cut.Close() })
+	return snapshot, cut
+}
+
+// TestAsOfArtifactAllocationsDoNotScaleWithRows checks the rewind adds a
+// fixed number of allocations per rewound relation over the plain export,
+// whatever the row and undo counts: the merge allocates nothing per row.
+func TestAsOfArtifactAllocationsDoNotScaleWithRows(t *testing.T) {
+	extra := func(keys int) float64 {
+		snapshot, cut := asOfArtifactFixture(t, keys)
+		payload := make([]byte, 0, DefaultSnapshotArtifactChunkBytes)
+		export := func(asOf *AsOfReadCut) func() {
+			return func() {
+				if _, err := WriteSnapshotArtifact(io.Discard, snapshot, SnapshotArtifactOptions{
+					PayloadBuffer: payload, AsOf: asOf,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 		}
+		export(cut)() // index the undo once
+		return testing.AllocsPerRun(20, export(cut)) - testing.AllocsPerRun(20, export(nil))
+	}
+	small, large := extra(8), extra(256)
+	if large != small || large > 4 {
+		t.Fatalf("rewind adds %.0f allocations at 8 keys and %.0f at 256, want the same fixed count <= 4", small, large)
+	}
+}
+
+// BenchmarkWriteSnapshotArtifactAsOf compares the plain and rewound export
+// of the same pinned group, half of whose rows changed above the cut.
+func BenchmarkWriteSnapshotArtifactAsOf(b *testing.B) {
+	snapshot, cut := asOfArtifactFixture(b, 256)
+	for _, mode := range []struct {
+		name string
+		asOf *AsOfReadCut
+	}{{"plain", nil}, {"rewound", cut}} {
+		b.Run(mode.name, func(b *testing.B) {
+			options := SnapshotArtifactOptions{
+				PayloadBuffer: make([]byte, 0, DefaultSnapshotArtifactChunkBytes), AsOf: mode.asOf,
+			}
+			var err error
+			artifactSink, err = WriteSnapshotArtifact(io.Discard, snapshot, options)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(artifactSink.PayloadBytes))
+			b.ResetTimer()
+			for b.Loop() {
+				artifactSink, err = WriteSnapshotArtifact(io.Discard, snapshot, options)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

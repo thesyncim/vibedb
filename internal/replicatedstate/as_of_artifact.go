@@ -132,6 +132,22 @@ type asOfRelationRange struct {
 	undo []asOfUndoEntry
 	next int
 	emit func(key, value []byte) error
+	// visitFn and rowsFn bind visit and rangeRows once per cut.
+	visitFn func(key, value []byte) error
+	rowsFn  func(func(key, value []byte) error) error
+}
+
+// relationRows returns base rewound with undo. It reuses the cut's merge
+// state, so the bound method values allocate once per cut, not per export.
+func (cut *AsOfReadCut) relationRows(
+	base func(func(key, value []byte) error) error, undo []asOfUndoEntry,
+) func(func(key, value []byte) error) error {
+	r := &cut.rewind
+	if r.rowsFn == nil {
+		r.visitFn, r.rowsFn = r.visit, r.rangeRows
+	}
+	r.base, r.undo = base, undo
+	return r.rowsFn
 }
 
 func (r *asOfRelationRange) visit(key, value []byte) error {
@@ -159,7 +175,8 @@ func (r *asOfRelationRange) visit(key, value []byte) error {
 
 func (r *asOfRelationRange) rangeRows(emit func(key, value []byte) error) error {
 	r.emit, r.next = emit, 0
-	if err := r.base(r.visit); err != nil {
+	defer func() { r.emit, r.base, r.undo = nil, nil, nil }()
+	if err := r.base(r.visitFn); err != nil {
 		return err
 	}
 	for ; r.next < len(r.undo); r.next++ {

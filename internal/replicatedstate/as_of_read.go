@@ -22,6 +22,7 @@ type AsOfReadCut struct {
 	// every key; undoIndexed reports whether it describes the pinned views.
 	undo        []asOfUndoEntry
 	undoIndexed bool
+	rewind      asOfRelationRange
 }
 
 // ArmAsOf arms the group's before-image window and returns its floor. A
