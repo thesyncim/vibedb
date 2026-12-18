@@ -66,7 +66,7 @@ Follow the imports to find the implementation behind each interface.
 | Encode keys, names or batches | `storekey`, `orderedkey`, `tablename`, `columnbatch`, `pginput` |
 | Manage storage and transaction time | `storemem`, `storeio`, `txnclock`, `hlc` |
 | Parse search expressions or load fixtures | `tin`, `benchcorpus` |
-| Reproduce consensus or log behavior | `raftmodel`, `raftsim`, `raftstore`, `seglog` |
+| Reproduce consensus or log behavior | `raftcore`, `raftmodel`, `raftsim`, `raftstore`, `seglog` |
 | Host a voting member | `raftmember`, `multiraft`, `raftservice`, `raftserve`, `raftauthority`, `rafttransport` |
 | Apply a command or recover a result | `replication`, `replicatedstate`, `requestledger`, `resultformat`, `systemkey`, `snapshottransfer` |
 | Coordinate a query or transaction | `gatewayruntime`, `distributedtxn`, `distributedagg`, `exchange`, `executionpin` |

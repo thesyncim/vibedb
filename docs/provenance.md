@@ -14,11 +14,27 @@ terms for specific dependencies or incorporated code.
 
 | Notice | Scope |
 | --- | --- |
-| `LICENSE-ETCD-RAFT` | `go.etcd.io/raft/v3` |
+| `LICENSE-ETCD-RAFT` | `go.etcd.io/raft/v3` and the derived core in `internal/raftcore` |
 | `LICENSE-PROTOBUF`, `PATENTS-PROTOBUF` | `google.golang.org/protobuf` |
 | `LICENSE-ROARING` | Roaring-derived bitmap containers (`ALGO-ROARING-001`) |
 | `LICENSE-XXHASH` | `github.com/cespare/xxhash/v2` |
 | `x/vitessroute/LICENSE-VITESS` | Vitess-derived routing (`ALGO-VITESS-XXHASH-001`, `ALGO-VITESS-MULTICOL-001`) |
+
+## Raft source and upgrades
+
+`internal/raftmodel` uses a private adaptation of the
+[etcd/raft v3.7.0](https://github.com/etcd-io/raft/tree/v3.7.0) state
+machine and RawNode. The derived files in `internal/raftcore` retain
+their Apache notices. `compat.go` connects the core to upstream types.
+`workspace.go` manages reusable read and heartbeat storage.
+`rawnode.go` compares hard-state fields before building a changed state.
+
+Updating the Go dependency alone leaves the private core unchanged.
+Review upstream fixes against the copied files, check the
+[message lifetimes](design/replication.md) and run
+`go test ./internal/raftcore`. Its differential test feeds the same
+events to both implementations and compares Ready output. Run the
+partition matrix before deploying a change.
 
 ## Module dependencies
 
@@ -28,7 +44,7 @@ The [root manifest](../go.mod) pins direct dependencies. Each serves a distinct 
 - `github.com/pierrec/lz4/v4` — exact primary pack compression (BSD, no root `LICENSE-LZ4` yet).
 - `github.com/tetratelabs/wazero` — WebAssembly runtime for [guest functions](../sdk/wasmext/README.md).
 - `github.com/thesyncim/vibejson` — JSON parsing, canonical cells, `x/jsoncmp`, `x/keyhash` (ships its own `LICENSE-GO` / `LICENSE-SIMDJSON`).
-- `go.etcd.io/raft/v3` — Raft consensus core via `internal/raftmodel`.
+- `go.etcd.io/raft/v3` — Raft types, storage interfaces, quorum, membership and progress tracking.
 - `golang.org/x/sys` — OS syscalls.
 - `google.golang.org/protobuf` — deterministic Raft & bootstrap encoding.
 

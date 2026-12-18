@@ -184,11 +184,22 @@ The first frame is always a ping (kind 3). The stream also carries ordinary
 Raft traffic, read-authority frames and a flagged heartbeat extension
 for quiescence markers.
 
-For ReadIndex, etcd/raft v3.7 reads the eight-byte heartbeat response
-position during `Step`. The receiver can then recycle the message slot.
-A heartbeat request can lend its bytes to a queued reply, so its context
-stays detached. Neither message carries a quiescence marker when it has
-a read context. Recheck those lifetimes before upgrading Raft.
+For ReadIndex, the follower copies the eight-byte heartbeat position
+into its queued response. The leader consumes the response during
+`Step`. Both receivers can then recycle the inbound frame. Neither
+message carries a quiescence marker when it has a read context.
+
+Each pipelined group can reuse two outgoing heartbeats. The host
+detaches them before returning those slots to Raft. It keeps up to
+four detached slots until the transport copies or rejects the packet.
+Bursts use independent copies. A caller holding a packet or read
+completion must finish using it before releasing its slot.
+
+The common single read reuses a 16-byte request buffer. Completion
+requires the matching context, the issuing leader term and incarnation,
+and publication through the confirmed index. Overlap or apply lag
+moves the request into ordinary pending-read tracking. These storage
+optimizations leave quorum and read-authority checks in place.
 
 ## Limitations
 

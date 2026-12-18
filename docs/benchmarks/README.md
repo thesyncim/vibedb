@@ -426,16 +426,56 @@ with host load. These measurements cannot predict cross-host latency.
 | Native TCP to file | 37.82 µs | 0 | 0 |
 | Rail predicate and edge IDs, memory | 13.12 µs | 0 | 0 |
 | Rail predicate and edge IDs, file | 68.19 µs | 0 | 0 |
-| RF3 repeated | 153.65 µs | 12,887 | 171 |
-| RF3 changing | 542.42 µs | 13,014 | 172 |
-| RF3 repeated with read authority | 66.13 µs | 51 | <1 |
-| RF3 changing with read authority | 236.83 µs | 99 | <1 |
+
+The following pair ran the previous and optimized binaries in sequence,
+5,000 queries per case. The optimized Raft core reuses storage for
+heartbeats and the common single outstanding ReadIndex. It still waits
+for quorum confirmation and local apply. Authority renewals, bursts
+and other background traffic can allocate.
+
+| Local RF3 query | Time before → after | Bytes before → after | Allocations before → after |
+| --- | ---: | ---: | ---: |
+| Repeated, ReadIndex | 142.89 → 165.52 µs | 12,883 → 308 | 171 → <1 |
+| Changing, ReadIndex | 333.50 → 317.78 µs | 12,962 → 41 | 172 → <1 |
+| Repeated, authority | 56.81 → 50.01 µs | 44 → 9 | <1 → <1 |
+| Changing, authority | 217.43 → 207.00 µs | 93 → 28 | <1 → <1 |
+
+Repeated ReadIndex was slower in this pair. Two additional 5,000-query
+runs per binary measured 136–143 µs before and 136–166 µs after
+across all three samples. Median latency rose from 136 to 160 µs.
+Median allocated bytes fell from 12,883 to 34 per query.
+
+#### Across three Linux guests
+
+Run the [clock fault matrix](../../.github/workflows/clock-fault-matrix.yml)
+and open both `guest-graph` logs. The jobs alternate ferry and metro
+1,000 times and check the route and cost on every query. Each guest
+hosts a voter for each of three groups. The fixture checks that each
+guest leads one group before the benchmark starts. The guests have
+separate kernels and disks on one physical runner. Only the gateway
+process and its local voters contribute to the Go allocation counters.
+The other two heaps are excluded.
+
+| Run | ReadIndex | Authority |
+| --- | ---: | ---: |
+| [Baseline](https://github.com/thesyncim/vibedb/actions/runs/50339396856) | 16.14 ms, 5,449 B, 73 allocs | 14.88 ms, 1,263 B, 15 allocs |
+| [Optimized](https://github.com/thesyncim/vibedb/actions/runs/50341153849) | 21.64 ms, 49 B, <1 alloc | 22.13 ms, 405 B, 1 alloc |
+| [Same commit, second run](https://github.com/thesyncim/vibedb/actions/runs/50341674632) | 16.57 ms, 38 B, <1 alloc | 13.99 ms, 277 B, <1 alloc |
+
+The jobs use different runners. Compare the allocation counts separately
+from wall time. The authority job also checks for actual grant-backed
+reads. The [partition jobs](../operations/node-failure.md) test leader
+isolation and failover separately.
+
+#### Decode a response
 
 To isolate ReadIndex acknowledgement decoding, run
 `go test ./internal/rafttransport -run '^$' -bench '^BenchmarkReadIndexResponse$' -benchmem`.
 On the same machine, decoding a detached reply used 352 bytes and one
 allocation. Recycling it after Raft consumed the response used zero bytes
 and zero allocations. This excludes the outbound message and Raft itself.
+
+#### Compare SIMD and scalar kernels
 
 For a CPU comparison, run the next command with `simd` and `nosimd`.
 The target is the last of 1,024 neighbors. This measures a unit-cost
