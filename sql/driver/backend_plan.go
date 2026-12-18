@@ -36,6 +36,7 @@ type resultBackend interface {
 }
 
 type backendPlan struct {
+	sets      resultBackend
 	resultCtx context.Context
 	pending   []string
 	handle    Prepared
@@ -48,6 +49,7 @@ type backendPlan struct {
 // underlying cursor is borrowed by value so Next and Cell keep their local path.
 func NewBackendPrepared(plan StatementBackend) *Prepared {
 	b := &backendPlan{StatementBackend: plan}
+	b.sets, _ = plan.(resultBackend)
 	b.handle.backend = b
 	return &b.handle
 }
@@ -67,7 +69,7 @@ func (p *Prepared) queryBackend(ctx context.Context, args []any, dst *Cursor) er
 	if err != nil {
 		return err
 	}
-	if sets, ok := b.StatementBackend.(resultBackend); ok {
+	if sets := b.sets; sets != nil {
 		b.pending = sets.PendingResultSets()
 		if len(b.pending) > 0 {
 			b.resultCtx = ctx
@@ -100,7 +102,7 @@ func (b *backendPlan) nextResultSet() (bool, error) {
 	}
 	b.result.cursor = query.Cursor{}
 	b.result.resultColumns, b.result.schema = nil, nil
-	cur, names, schema, err := b.StatementBackend.(resultBackend).FetchResultSet(b.resultCtx, b.pending[0])
+	cur, names, schema, err := b.sets.FetchResultSet(b.resultCtx, b.pending[0])
 	if err != nil {
 		b.pending = nil
 		return false, err

@@ -331,3 +331,54 @@ func TestProcedureMultipleResultsRegistryGrowth(t *testing.T) {
 		}
 	}
 }
+
+func TestProcedureMultipleResultsLateClose(t *testing.T) {
+	ctx := t.Context()
+	open := func() (*Session, *Prepared) {
+		s := resultsSession(t)
+		if err := s.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.Prepare(ctx, callTickets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c Cursor
+		if err = p.QueryInto(ctx, nil, &c); err != nil {
+			t.Fatal(err)
+		}
+		if err = c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return s, p
+	}
+	first, old := open()
+	other, _ := open()
+	if first.conn.portals.buffers == other.conn.portals.buffers {
+		t.Fatal("shared live storage")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := open()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Session{second, other} {
+		c, err := s.Query(ctx, "FETCH ALL FROM ids_cursor")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []int64{1, 2} {
+			if !c.Next() {
+				t.Fatal("missing row")
+			}
+			if got, ok := c.Cell(0).Int64(); !ok || got != want {
+				t.Fatal(got, want)
+			}
+		}
+		if err = c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

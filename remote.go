@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -17,8 +18,7 @@ import (
 // scoped to this connection. The client never reconnects or replays writes.
 type Remote struct {
 	conn             net.Conn
-	watch            chan (<-chan struct{})
-	finished         chan bool
+	watch            *remoteWatch
 	state            SessionState
 	send, recv, data packet
 	plans            map[*remotePlan]struct{}
@@ -65,23 +65,36 @@ func (r *Remote) State() SessionState {
 	return r.state
 }
 
-// watchRequests synchronizes both edges of each cancellable operation.
-// A cancellation from an earlier request can never close a later one.
-// The watcher is created once and exits when the transport closes.
-func watchRequests(c net.Conn, watch <-chan (<-chan struct{}), finished chan<- bool) {
-	for done := range watch {
+// A transaction often uses one context for every round trip. Subscribe
+// once per Done channel. The unbuffered switch fences cancellation from
+// the previous context, while the atomic flag protects idle connections.
+type remoteWatch struct {
+	change  chan (<-chan struct{})
+	current <-chan struct{} // accessed only by the caller
+	armed   atomic.Bool
+}
+
+func (w *remoteWatch) run(c net.Conn, done <-chan struct{}) {
+	for {
 		select {
+		case next, ok := <-w.change:
+			if !ok {
+				return
+			}
+			done = next
 		case <-done:
-			c.Close()
-			finished <- true
-		case finished <- false:
+			if w.armed.Swap(false) {
+				c.Close()
+				return
+			}
+			done = nil
 		}
 	}
 }
 
 func (r *Remote) stopWatcher() {
 	if r.watch != nil {
-		close(r.watch)
+		close(r.watch.change)
 		r.watch = nil
 	}
 }
@@ -120,11 +133,21 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 	done := ctx.Done()
 	if done != nil {
 		if r.watch == nil {
-			r.watch = make(chan (<-chan struct{}))
-			r.finished = make(chan bool)
-			go watchRequests(r.conn, r.watch, r.finished)
+			r.watch = &remoteWatch{change: make(chan (<-chan struct{})), current: done}
+			go r.watch.run(r.conn, done)
+		} else if done != r.watch.current {
+			r.watch.change <- done
+			r.watch.current = done
 		}
-		r.watch <- done
+		r.watch.armed.Store(true)
+		// Cancellation may have been observed while the connection was idle
+		// between the initial context check and arming this request.
+		if err := ctx.Err(); err != nil {
+			if !r.watch.armed.Swap(false) {
+				return nil, r.abort(err)
+			}
+			return nil, err
+		}
 	}
 	if r.preview && r.active == nil && (op == queryOp || r.consumed > 0 || op == releaseOp) {
 		p[3] |= (1 + r.consumed) << 4
@@ -140,7 +163,7 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 		}
 		status, body, err = dst.readFrame(r.conn, true)
 	}
-	if done != nil && <-r.finished {
+	if done != nil && !r.watch.armed.Swap(false) {
 		err = ctx.Err()
 	}
 	if err != nil || len(body) == 0 || body[0] > byte(driver.SessionClosed) {

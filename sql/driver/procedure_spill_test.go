@@ -24,6 +24,7 @@ func (s *spillSource) Close() error { s.closed = true; return nil }
 func openSpilledPortal(t testing.TB, n int) *PortalRegistry {
 	t.Helper()
 	var s ProcedureCursors
+	t.Cleanup(s.ResetCursors)
 	src := spillSource{limit: n}
 	if err := s.OpenCursor(context.Background(), 1, []string{"id"}, &src); err != nil {
 		t.Fatal(err)
@@ -38,6 +39,8 @@ func openSpilledPortal(t testing.TB, n int) *PortalRegistry {
 		t.Fatalf("absolute -1: got %v %v %v", ok, locals, err)
 	}
 	r := &PortalRegistry{entries: []exportedPortal{{"c", 1, *p}}, bytes: p.bytes}
+	*p = procedurePortal{}
+	s.bytes = 0
 	t.Cleanup(r.Reset)
 	return r
 }
@@ -113,6 +116,7 @@ func (s *failedSpillSource) Close() error {
 
 func TestProcedurePortalSpillLateError(t *testing.T) {
 	var cursors ProcedureCursors
+	defer cursors.ResetCursors()
 	src := failedSpillSource{spillSource: spillSource{limit: 20000}, owner: &cursors}
 	if err := cursors.OpenCursor(context.Background(), 1, []string{"id"}, &src); err == nil {
 		t.Fatal("expected source error")
@@ -149,5 +153,30 @@ func BenchmarkProcedurePortalOpen(b *testing.B) {
 				s.ResetCursors()
 			}
 		})
+	}
+}
+
+// A second call can outlive the first and a third can reuse the released
+// slot without overwriting the second call's scrollable snapshot.
+func TestProcedurePortalOverlappingSpills(t *testing.T) {
+	var calls [3]ProcedureCursors
+	for i := range calls {
+		c := &calls[i]
+		defer c.ResetCursors()
+		if i == 2 {
+			calls[0].ResetCursors()
+		}
+		src := spillSource{n: i * 100000, limit: i*100000 + 20000}
+		if err := c.OpenCursor(t.Context(), 1, []string{"id"}, &src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, i := range []int{2, 1} {
+		c := &calls[i]
+		var locals [1]sqlfunc.Value
+		ok, err := c.ExecCursor(t.Context(), 1, sqlfunc.IntoTargets{Count: 1, Direction: sqlfunc.FetchAbsolute, Offset: -1}, locals[:])
+		if !ok || err != nil || locals[0].Int64 != int64(i*100000+20000) {
+			t.Fatal(i, ok, err, locals)
+		}
 	}
 }

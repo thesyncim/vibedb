@@ -1142,6 +1142,7 @@ func (p *Prepared) Close() error {
 		p.backend = nil
 		closeErr := b.Close()
 		b.StatementBackend = nil
+		b.sets = nil
 		return errors.Join(err, closeErr)
 	}
 	var err error

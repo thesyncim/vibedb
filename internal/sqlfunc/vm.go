@@ -1200,3 +1200,9 @@ func evalOr3VL(lhs, rhs Value) (Value, error) {
 	}
 	return NullValue(), nil
 }
+
+// BindFrame installs caller-owned storage for a new VM execution. All
+// prior views expire and the supplied storage must outlive the frame.
+func (s *EvalScratch) BindFrame(stack, locals []Value, arena []byte) {
+	*s = EvalScratch{stack: stack[:0], locals: locals[:0], arena: arena[:0]}
+}

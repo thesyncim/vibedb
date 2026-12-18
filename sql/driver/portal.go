@@ -23,6 +23,7 @@ type PortalRegistry struct {
 // Grow only on the first OPEN inside a transaction. The common narrow
 // projections can recycle their detached storage across short connections.
 type portalBuffers struct {
+	frame      *sqlFuncScratch
 	slots      *[4]procedurePortal
 	reader     cursorColumns
 	schema     [4]query.OutputColumn
@@ -33,15 +34,55 @@ type portalBuffers struct {
 	count      int
 }
 
-// Retain at most one idle connection’s narrow buffers across GCs.
+// Keep one process-wide lease for a short report. It is zero-initialized
+// storage, with no startup constructors. Concurrent owners grow independently.
+type firstPortalBuffers struct {
+	b     portalBuffers
+	slots [4]procedurePortal
+	small [4]struct {
+		columns [2]string
+		schema  [2]query.OutputColumn
+		cells   [4]query.Cell
+		data    [64]byte
+		name    [40]byte
+	}
+	output     query.SingleRowBuffer
+	projection smallColumnProjection
+	frame      sqlFuncScratch
+	eval       sqlfunc.EvalScratch
+	values     [16]sqlfunc.Value
+	raw        [128]byte
+}
+
+var firstPortals firstPortalBuffers
+var firstPortalsBusy atomic.Bool
 var freePortalBuffers atomic.Pointer[portalBuffers]
+
+func (f *firstPortalBuffers) bind() *portalBuffers {
+	b := &f.b
+	b.slots = &f.slots
+	b.count = len(f.small)
+	for i := range f.small {
+		v := &f.small[i]
+		b.spare[i] = procedurePortal{columns: v.columns[:0], schema: v.schema[:0], cells: v.cells[:0], data: v.data[:0], namebuf: v.name[:0]}
+	}
+	b.result = f.output.Result()
+	b.projection = f.projection.bind()
+	f.eval.BindFrame(f.values[:8:8], f.values[8:], nil)
+	f.frame.eval = &f.eval
+	f.frame.extBuf = f.raw[:0]
+	b.frame = &f.frame
+	return b
+}
 
 func (r *PortalRegistry) acquireBuffers() {
 	if r.buffers != nil || r.entries != nil || r.spare != nil {
 		return
 	}
-	b := freePortalBuffers.Swap(nil)
-	if b == nil {
+	var b *portalBuffers
+	if firstPortalsBusy.CompareAndSwap(false, true) {
+		b = firstPortals.bind()
+	} else if b = freePortalBuffers.Swap(nil); b == nil {
 		b = new(portalBuffers)
 	}
 	r.buffers = b
@@ -73,7 +114,7 @@ func (c *conn) borrowPortalBuffers() {
 
 func (c *conn) returnPortalBuffers() {
 	b := c.portals.buffers
-	if b == nil {
+	if b == nil || b == &firstPortals.b {
 		return
 	}
 	clear(b.schema[:])
@@ -90,6 +131,12 @@ func (c *conn) returnPortalBuffers() {
 // release is called only after the connection has closed every row lease.
 func (r *PortalRegistry) release() {
 	r.Reset()
+	if r.buffers == &firstPortals.b {
+		*r = PortalRegistry{}
+		firstPortals = firstPortalBuffers{}
+		firstPortalsBusy.Store(false)
+		return
+	}
 	if b := r.buffers; b != nil {
 		clear(b.entries[:]) // entries may have moved to a larger slice
 		b.count = 0
@@ -179,11 +226,14 @@ func (r *PortalRegistry) find(name string) *exportedPortal {
 
 func (s *ProcedureCursors) portalOwner() *ProcedureCursors { return s }
 func (p *Procedure) exportPortals(executor sqlfunc.MutationExecutor, inputs []sqlfunc.Value) error {
-	owner, ok := executor.(interface{ portalOwner() *ProcedureCursors })
-	if !ok {
+	var s *ProcedureCursors
+	if call, ok := executor.(*procedureCall); ok {
+		s = &call.ProcedureCursors
+	} else if owner, ok := executor.(interface{ portalOwner() *ProcedureCursors }); ok {
+		s = owner.portalOwner()
+	} else {
 		return nil
 	}
-	s := owner.portalOwner()
 	r := s.Registry
 	for i, param := range p.spec.Params {
 		if param.Type != "REFCURSOR" || param.Mode == "" {

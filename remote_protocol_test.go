@@ -152,3 +152,36 @@ func TestRemoteFragmentedReply(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteIdleCancellation(t *testing.T) {
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- ServeRemote(t.Context(), a, OpenMemory()) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, err := OpenRemote(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i := range 64 {
+		call, stop := context.WithCancel(ctx)
+		if err := db.Begin(call, TxOptions{}); err != nil {
+			stop()
+			t.Fatal(i, err)
+		}
+		stop()
+		if err := db.Savepoint(call, "cancelled"); !errors.Is(err, context.Canceled) {
+			t.Fatal(i, err)
+		}
+		if err := db.Rollback(ctx); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+}

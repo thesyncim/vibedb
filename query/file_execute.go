@@ -30,7 +30,8 @@ import (
 // and the admission limit for heap/Segment row-proportional work, decoded text,
 // grouping, join memberships, and durable index planning. IntermediateBytes
 // is one statement-wide account for relation-valued child plans. BatchRows,
-// BatchBytes, SpillDirectory, and SpillBytes are durable-only.
+// BatchBytes apply only to durable scans. SpillDirectory and SpillBytes
+// also cover paged sorts and grouped aggregates.
 //
 // For durable sources MemoryBytes is deliberately a batch/merge target, not a
 // total resident-capacity ceiling: fixed worker/ring minima and one document
@@ -123,7 +124,7 @@ type ExecOptions struct {
 	// alignment or zero run can be allocated.
 	AggregateBytes int64
 	SpillDirectory string
-	// SpillBytes bounds live temporary run files for durable ORDER BY and GROUP
+	// SpillBytes bounds live temporary run files for durable and paged ORDER BY and GROUP
 	// BY execution. Zero selects 1 GiB; -1 explicitly disables the quota.
 	// Writers enforce it before a file grows past the remaining allowance,
 	// including the old and new runs that coexist during a merge.
@@ -2765,8 +2766,13 @@ func openSpillFrameReader(f *os.File, wantMagic [4]byte) (spillFrameReader, erro
 	if err != nil {
 		return spillFrameReader{}, err
 	}
+	// Group merges hold one reader per input run concurrently.
+	size := 64 << 10
+	if wantMagic == spillGroupsMagic {
+		size = 8 << 10
+	}
 	fr := spillFrameReader{
-		r:         bufio.NewReaderSize(f, 64<<10),
+		r:         bufio.NewReaderSize(f, size),
 		remaining: info.Size(),
 	}
 	if fr.remaining < 4 {
@@ -3165,8 +3171,12 @@ func decodeSpillGroup(
 	columns []planColumn,
 	wantScalars int,
 ) (fileGroup, error) {
-	owned := append([]byte(nil), frame...)
-	d := spillDecoder{b: owned}
+	return decodeSpillGroupInto(append([]byte(nil), frame...), budget, columns, wantScalars, fileGroup{})
+}
+
+// decodeSpillGroupInto borrows the frame and reuses the supplied headers.
+func decodeSpillGroupInto(frame []byte, budget *aggregateBudget, columns []planColumn, wantScalars int, dst fileGroup) (fileGroup, error) {
+	d := spillDecoder{b: frame}
 	key, err := d.readString()
 	if err != nil {
 		return fileGroup{}, err
@@ -3192,7 +3202,10 @@ func decodeSpillGroup(
 			ErrSpillCorrupt, nScalars, wantScalars,
 		)
 	}
-	scalars := make([]scalar, wantScalars)
+	scalars := dst.scalars
+	if len(scalars) != wantScalars {
+		scalars = make([]scalar, wantScalars)
+	}
 	for i := range scalars {
 		scalars[i], err = d.readScalar()
 		if err != nil {
@@ -3209,7 +3222,10 @@ func decodeSpillGroup(
 			ErrSpillCorrupt, nScalars, nAccs, wantScalars, len(columns),
 		)
 	}
-	accs := make([]aggAcc, len(columns))
+	accs := dst.accs
+	if len(accs) != len(columns) {
+		accs = make([]aggAcc, len(columns))
+	}
 	for i := range accs {
 		accs[i], err = d.readAgg(columns[i].agg, budget)
 		if err != nil {
@@ -3223,11 +3239,18 @@ func decodeSpillGroup(
 }
 
 type spillRun struct {
-	path string
-	size int64
+	section *groupSection
+	open    *os.File // anonymous, single-pass group input owned by the manager
+	path    string
+	size    int64
 }
 
 type spillManager struct {
+	batch        [2]*groupBatch
+	phase        int
+	anonymous    map[*os.File]struct{}
+	groupWriter  *bufio.Writer
+	streamGroups bool // release decoded numeric leases when a streaming merge advances
 	dir          string
 	files        map[string]struct{}
 	columns      []planColumn
@@ -3345,11 +3368,33 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 		_ = f.Close()
 		return spillRun{}, err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return spillRun{}, err
+	// Cursor group runs live only for this execution. Flush, stat and
+	// close still check errors. No recovery path can reopen these runs.
+	if !s.streamGroups {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return spillRun{}, err
+		}
 	}
 	info, err := f.Stat()
+	// A streaming run has exactly one reader. Keep its file private
+	// through that read, bounded by one merge frontier. Larger live sets
+	// and systems without open-file unlinking use the named path.
+	if err == nil && s.streamGroups && len(s.anonymous) < maxSpillFanIn &&
+		(s.limit < 0 || info.Size() <= s.limit-s.live) {
+		if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil && s.unlink(f.Name()) == nil {
+			delete(s.files, f.Name())
+			if s.anonymous == nil {
+				s.anonymous = make(map[*os.File]struct{})
+			}
+			s.anonymous[f] = struct{}{}
+			run := spillRun{open: f, size: info.Size()}
+			s.runs++
+			s.size = saturatedBytes(s.size, run.size)
+			s.live = saturatedBytes(s.live, run.size)
+			return run, cancellationError(s.cancel)
+		}
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
@@ -3383,6 +3428,20 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 }
 
 func (s *spillManager) remove(run spillRun) error {
+	if run.section != nil {
+		b := run.section.batch
+		b.live--
+		if b.live == 0 {
+			s.live = max(0, s.live-b.file.offset)
+			return b.file.close()
+		}
+		return nil
+	}
+	if run.open != nil {
+		delete(s.anonymous, run.open)
+		s.live = max(s.live-run.size, 0)
+		return run.open.Close()
+	}
 	if err := s.unlink(run.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -3395,6 +3454,20 @@ func (s *spillManager) remove(run spillRun) error {
 // set so the next execution can reuse its buckets.
 func (s *spillManager) cleanup() (map[string]struct{}, error) {
 	var cleanupErr error
+	for phase, b := range s.batch {
+		if b != nil {
+			if err := b.release(phase); err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+			s.batch[phase] = nil
+		}
+	}
+	for f := range s.anonymous {
+		if err := f.Close(); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+		delete(s.anonymous, f)
+	}
 	for path := range s.files {
 		if err := s.unlink(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			cleanupErr = errors.Join(cleanupErr, err)
@@ -3450,6 +3523,16 @@ func (s *spillManager) writeRows(p *plan, rows []fileRow) (spillRun, error) {
 // so every caller either clears that index immediately after a success or is
 // abandoning the execution on a failure. Sorting a copy instead would cost one
 // allocation per spill for a frontier the caller is about to drop anyway.
+// Only one run is written at a time by a manager.
+func (s *spillManager) newGroupWriter(f *os.File) *bufio.Writer {
+	if s.groupWriter == nil {
+		s.groupWriter = bufio.NewWriterSize(s.writer(f), 16<<10)
+	} else {
+		s.groupWriter.Reset(s.writer(f))
+	}
+	return s.groupWriter
+}
+
 func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if err := cancellationError(s.cancel); err != nil {
 		return spillRun{}, err
@@ -3458,11 +3541,14 @@ func (s *spillManager) writeGroups(groups []fileGroup) (spillRun, error) {
 	if err := cancellationError(s.cancel); err != nil {
 		return spillRun{}, err
 	}
+	if b := s.batch[s.phase]; b != nil && b.used < maxSpillFanIn {
+		return b.write(s, groups)
+	}
 	f, err := s.create("vibejson-query-groups-*")
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := bufio.NewWriterSize(s.writer(f), 64<<10)
+	w := s.newGroupWriter(f)
 	if _, err := w.Write(spillGroupsMagic[:]); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
@@ -3700,6 +3786,8 @@ func (s *spillManager) readMergedRows(
 }
 
 type groupCursor struct {
+	managed      bool
+	borrow       bool
 	file         *os.File
 	fr           spillFrameReader
 	group        fileGroup
@@ -3708,27 +3796,44 @@ type groupCursor struct {
 	groupScalars int
 }
 
+func (c *groupCursor) close() {
+	if !c.managed {
+		_ = c.file.Close()
+	}
+}
+
 func openGroupCursor(
 	run spillRun,
 	budget *aggregateBudget,
 	columns []planColumn,
 	groupScalars int,
 ) (*groupCursor, error) {
-	f, err := os.Open(run.path)
-	if err != nil {
-		return nil, err
+	if run.section != nil {
+		return run.section.open(budget, columns, groupScalars)
+	}
+	f := run.open
+	if f == nil {
+		var err error
+		f, err = os.Open(run.path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fr, err := openSpillFrameReader(f, spillGroupsMagic)
 	if err != nil {
-		_ = f.Close()
+		if run.open == nil {
+			_ = f.Close()
+		}
 		return nil, err
 	}
 	c := &groupCursor{
-		file: f, fr: fr,
+		file: f, fr: fr, managed: run.open != nil,
 		budget: budget, columns: columns, groupScalars: groupScalars,
 	}
 	if err := c.next(); err != nil {
-		_ = f.Close()
+		if run.open == nil {
+			_ = f.Close()
+		}
 		return nil, err
 	}
 	return c, nil
@@ -3739,7 +3844,11 @@ func (c *groupCursor) next() error {
 	if err != nil {
 		return spillDecodeError(err)
 	}
-	c.group, err = decodeSpillGroup(frame, c.budget, c.columns, c.groupScalars)
+	if c.borrow {
+		c.group, err = decodeSpillGroupInto(frame, c.budget, c.columns, c.groupScalars, c.group)
+	} else {
+		c.group, err = decodeSpillGroup(frame, c.budget, c.columns, c.groupScalars)
+	}
 	return err
 }
 
@@ -3762,7 +3871,14 @@ func openGroupHeap(
 	columns []planColumn,
 	groupScalars int,
 ) (*groupHeap, error) {
-	h := &groupHeap{}
+	var h *groupHeap
+	if len(runs) > 0 && runs[0].section != nil {
+		b := runs[0].section.batch
+		h = &b.heap
+		h.items = b.heads[:0]
+	} else {
+		h = &groupHeap{}
+	}
 	for _, run := range runs {
 		c, err := openGroupCursor(run, budget, columns, groupScalars)
 		if errors.Is(err, io.EOF) {
@@ -3779,7 +3895,7 @@ func openGroupHeap(
 
 func closeGroupHeap(h *groupHeap) {
 	for _, c := range h.items {
-		_ = c.file.Close()
+		c.close()
 	}
 }
 
@@ -3794,7 +3910,14 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 		return err
 	}
 	defer closeGroupHeap(h)
-	var current *fileGroup
+	var current fileGroup
+	var carry []byte
+	if len(runs) > 0 && runs[0].section != nil {
+		b := runs[0].section.batch
+		current, carry = b.spare, b.carry
+		defer func() { b.spare, b.carry = current, carry }()
+	}
+	have := false
 	at := 0
 	for h.Len() != 0 {
 		if err := cancellationCheckpoint(s.cancel, at); err != nil {
@@ -3803,35 +3926,45 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 		at++
 		c := heap.Pop(h).(*groupCursor)
 		g := c.group
-		if current == nil || current.key != g.key {
-			if current != nil {
-				if err := emit(*current); err != nil {
-					_ = c.file.Close()
+		if !have || current.key != g.key {
+			if have {
+				if err := emit(current); err != nil {
+					c.close()
 					return err
 				}
 			}
-			copy := g
-			current = &copy
+			if s.streamGroups {
+				// Keep the new key and its payload alive while advancing its reader.
+				// The previously emitted headers and frame can now be overwritten.
+				c.group = current
+				carry, c.fr.buf = c.fr.buf, carry
+			}
+			current = g
+			have = true
 		} else {
 			if err := mergeAggs(current.accs, g.accs, s.columns, s.budget); err != nil {
-				_ = c.file.Close()
+				c.close()
 				return err
+			}
+			if s.streamGroups {
+				releasePageGroup(s.budget, g)
 			}
 			if g.first < current.first {
 				current.first = g.first
 			}
 		}
+		c.borrow = s.streamGroups
 		if err := c.next(); err == nil {
 			heap.Push(h, c)
 		} else if errors.Is(err, io.EOF) {
-			_ = c.file.Close()
+			c.close()
 		} else {
-			_ = c.file.Close()
+			c.close()
 			return err
 		}
 	}
-	if current != nil {
-		return emit(*current)
+	if have {
+		return emit(current)
 	}
 	return nil
 }
@@ -3844,7 +3977,7 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 	if err != nil {
 		return spillRun{}, err
 	}
-	w := bufio.NewWriterSize(s.writer(f), 64<<10)
+	w := s.newGroupWriter(f)
 	if _, err := w.Write(spillGroupsMagic[:]); err != nil {
 		_ = f.Close()
 		return spillRun{}, err
@@ -3853,6 +3986,9 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 	var numScratch []byte
 	err = s.mergeGroups(runs, func(g fileGroup) error {
 		buf = appendSpillGroup(buf[:4], g, &numScratch)
+		if s.streamGroups {
+			releasePageGroup(s.budget, g)
+		}
 		return writeSpillFrame(w, buf)
 	})
 	if err == nil {

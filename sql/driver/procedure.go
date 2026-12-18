@@ -767,8 +767,19 @@ func (p *Procedure) RunBlock(ctx context.Context, values *[8]any, executor sqlfu
 
 // RunBlockInto also captures any output row before the VM frame is released.
 func (p *Procedure) RunBlockInto(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor, out *query.Exec) error {
-	sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
-	defer sqlFuncScratchPool.Put(sc)
+	// Detach the frame for the duration of this invocation. Nested calls
+	// must never reuse the outer frame while its locals are live.
+	var sc *sqlFuncScratch
+	if call, ok := executor.(*procedureCall); ok && call.Registry != nil {
+		if b := call.Registry.buffers; b != nil && b.frame != nil {
+			sc, b.frame = b.frame, nil
+			defer func() { b.frame = sc }()
+		}
+	}
+	if sc == nil {
+		sc = sqlFuncScratchPool.Get().(*sqlFuncScratch)
+		defer sqlFuncScratchPool.Put(sc)
+	}
 	defer sc.eval.ReleaseFrame()
 	buf := sc.extBuf[:0]
 	var inputs [8]sqlfunc.Value

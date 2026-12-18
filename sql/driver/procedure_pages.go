@@ -103,7 +103,7 @@ func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m
 func (q *localCursorPages) Close() error {
 	var err error
 	if q.reduce {
-		q.reduction.Reset()
+		err = q.reduction.Close()
 	}
 	if q.windows != nil {
 		err = q.windows.Close()
@@ -154,6 +154,7 @@ func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) erro
 		}
 	case q.step.query.CanPageAggregate():
 		q.reduce = true
+		q.reduction.EnableGroupSpill()
 	case len(t.OrderBy) > 0:
 		q.sorted = true
 	default:
@@ -174,14 +175,7 @@ func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) erro
 			return err
 		}
 	}
-	if q.reduce {
-		c, err := q.reduction.Finish(q.step.query, e, &q.segment, q.args)
-		if err != nil {
-			return err
-		}
-		return q.emit(c)
-	}
-	if q.sorted || q.windows != nil && q.windows.Ordered() {
+	if q.reduce || q.sorted || q.windows != nil && q.windows.Ordered() {
 		for {
 			if err := q.ctx.Err(); err != nil {
 				return err
@@ -189,7 +183,9 @@ func (q *localCursorPages) drain(p *procedurePortal, limit, metadata int64) erro
 			var c query.Cursor
 			var ok bool
 			var err error
-			if q.sorted {
+			if q.reduce {
+				c, ok, err = q.reduction.Next(q.step.query, e, &q.segment, q.args, cursorPageRows)
+			} else if q.sorted {
 				c, ok, err = q.order.Next(e, cursorPageRows)
 			} else {
 				c, ok, err = q.windows.Next(e, cursorPageRows)

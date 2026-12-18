@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/benchalloc"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -431,14 +432,17 @@ func runRemoteReport(b *testing.B, ctx context.Context, db *vibedb.Remote, p *vi
 	}
 }
 
-func BenchmarkRemoteProcedureResultSets(b *testing.B) {
+func BenchmarkRemoteProcedureResultSets(b *testing.B) { benchmarkRemoteProcedureResultSets(b, false) }
+func BenchmarkRemoteProcedureResultSetsWarm(b *testing.B) {
+	benchmarkRemoteProcedureResultSets(b, true)
+}
+func benchmarkRemoteProcedureResultSets(b *testing.B, warm bool) {
 	db, p, _ := remoteReport(b)
 	ctx := b.Context()
 	var c vibedb.Cursor
-	b.ReportAllocs()
-	for b.Loop() {
+	benchalloc.Run(b, warm, func() {
 		runRemoteReport(b, ctx, db, p, &c)
-	}
+	})
 }
 
 // Each iteration executes the first CALL on a new loopback connection.

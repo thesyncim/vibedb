@@ -80,9 +80,13 @@ detector to check the warm allocation guarantees independently of timing.
 ## Distributed scans and procedure results
 
 ```sh
-GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream.*|ParticipantPageHistory.*|DistributedProcedureExportedFetch|DistributedNativeProcedureResults|JoinReplay)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^Benchmark(DistributedStream(Select|Aggregate|Join|Outer|Multi|Mixed|Window.*|Order)|ParticipantPageHistory.*|DistributedProcedureExportedFetch|DistributedNativeProcedureResults|JoinReplay)$' -benchmem -benchtime=1000x -count=3
 GOEXPERIMENT=simd go test . ./sql/driver -run '^$' -bench '^Benchmark(RemoteProcedureResultSets|ProcedureMultipleResults|ProcedureSpillSeek|ProcedurePaged.*)$' -benchmem -benchtime=1000x -count=3
 GOEXPERIMENT=simd go test . ./sql/driver ./query -run '^$' -bench '^Benchmark(RemoteProcedureResultSetsCold|ProcedureMultipleResultsCold|ProcedurePortalOpen|PortalSpoolFreshFiles)$' -benchmem -benchtime=100x -count=3
+GOEXPERIMENT=simd go test ./query -run '^$' -bench '^BenchmarkAggregatePagesStream$' -benchmem -benchtime=100x -count=3
+GOEXPERIMENT=simd go test ./gateway -run '^$' -bench '^BenchmarkDistributedStreamGroup$' -benchmem -benchtime=100x -count=3
+GOEXPERIMENT=simd go test . -run '^$' -bench '^BenchmarkRemoteProcedureResultSetsCold$' -benchmem -benchtime=1x -count=1
+GOEXPERIMENT=simd go test ./sql/driver -run '^$' -bench '^BenchmarkProcedurePortalOpen$/spill$' -benchmem -benchtime=1x -count=1
 ```
 
 The scan fixtures use staged writes and in-process participants. Compare
@@ -128,83 +132,133 @@ These figures do not measure peak RSS or disk usage.
 
 | Workload | Materialized | Paged | Paged B/op | Paged allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| Two-way cross, 65 × 65 | 1,064 µs | 833 µs | 37 | 0 |
-| Full outer, 65 × 65 | 230 µs | 162 µs | 37 | 0 |
-| Three-way cross, 13³ | 705 µs | 616 µs | 27 | 0 |
-| Full then left self-join, 13 rows per input | 37.84 µs | 22.18 µs | 25 | 0 |
-| Short lookahead, 97 rows | 221 µs | 59.4 µs | 7 | 0 |
-| 80-row lookahead, 97 rows | 219 µs | 60.0 µs | 7 | 0 |
-| Aggregate | 146 µs | 13.4 µs | 7 | 0 |
-| Ordered scan | 569 µs | 127 µs | 65 | 0 |
+| Two-way cross, 65 × 65 | 1,170 µs | 878 µs | 37 | 0 |
+| Full outer, 65 × 65 | 226 µs | 179 µs | 37 | 0 |
+| Three-way cross, 13³ | 920 µs | 727 µs | 3 | 0 |
+| Full then left self-join, 13 rows per input | 48.0 µs | 27.4 µs | 25 | 0 |
+| Short lookahead, 97 rows | 245 µs | 63.1 µs | 7 | 0 |
+| 80-row lookahead, 97 rows | 248 µs | 66.4 µs | 7 | 0 |
+| Aggregate | 160 µs | 14.4 µs | 7 | 0 |
+| Ordered scan | 582 µs | 116 µs | 66 | 0 |
 
 The mixed join shares a single input page across aliases. Materializing it
-used 54,739 B and 264 allocations per query. The short lookahead combines
+used 54,757 B and 264 allocations per query. The short lookahead combines
 `LEAD(n,3,-1)` with a running sum ending two rows ahead. The distant case
 uses 80 for both.
 
 | Prepared operation | Time | B/op | allocs/op |
 | --- | ---: | ---: | ---: |
-| Three cursors in memory, including transaction | 1.50 µs | 3 | 0 |
-| Same transaction over loopback TCP | 66.8 µs | 28 | 0 |
-| Two distributed cursors in an open transaction | 3.39 µs | 141 | 0 |
-| Absolute fetch from a spilled cursor | 1.39 µs | 4 | 0 |
-| Open and close 1,024 rows in memory | 71.7 µs | 97 | 0 |
-| Open and close 1,024 durable rows | 272 µs | 359 | 0 |
-| Durable columnar, 1,024 rows | 234 µs | 182 | 0 |
-| Same scan with one pending update | 243 µs | 275 | 0 |
-| Partial ownership, 256 physical rows | 64.2 µs | 92 | 0 |
-| In-memory LEFT self-join, 128 rows | 142 µs | 247 | 0 |
-| Durable LEFT self-join, 128 rows | 164 µs | 466 | 0 |
-| In-memory LEAD by 80, 1,024 rows | 479 µs | 646 | 0 |
-| In-memory ROW_NUMBER, 69 rows after offset | 29.6 µs | 78 | 0 |
-| In-memory count and sum, 1,024 rows | 128 µs | 102 | 0 |
+| Three cursors in memory, including transaction | 1.73 µs | 0 | 0 |
+| Same transaction over loopback TCP | 64.5 µs | 0 | 0 |
+| Two distributed cursors in an open transaction | 3.70 µs | 141 | 0 |
+| Absolute fetch from a spilled cursor | 0.90 µs | 4 | 0 |
+| Open and close 1,024 rows in memory | 72.1 µs | 1 | 0 |
+| Open and close 1,024 durable rows | 298 µs | 267 | 0 |
+| Durable columnar, 1,024 rows | 295 µs | 89 | 0 |
+| Same scan with one pending update | 279 µs | 180 | 0 |
+| Partial ownership, 256 physical rows | 61.6 µs | 71 | 0 |
+| In-memory LEFT self-join, 128 rows | 143 µs | 189 | 0 |
+| Durable LEFT self-join, 128 rows | 164 µs | 407 | 0 |
+| In-memory LEAD by 80, 1,024 rows | 523 µs | 619 | 0 |
+| In-memory ROW_NUMBER, 69 rows after offset | 31.7 µs | 52 | 0 |
+| In-memory count and sum, 1,024 rows | 151 µs | 76 | 0 |
 
 The ownership benchmark pins a split read cut and opens the cursor
 directly on the prepared source. It excludes routing and replication.
 The other local OPEN benchmarks include the procedure call and CLOSE.
 Setup and transaction creation are outside those timers.
 
-Three alternating runs against `7cff70629` put the warm loopback median
-at 135.8 µs before and 66.8 µs after. The first transaction on each new
-connection includes both client and server work. Its median dropped from
-174.7 µs and 63,994 B/op to 82.2 µs and 363 B/op. All three new runs
-reported 0 allocations per operation. Startup, pool misses and concurrent
-users can still allocate.
+### Cold cursors and spill costs
 
-For ordinary point reads, seven paired runs of 5,000 iterations each
-gave the following loopback medians. All four cases reported 0 allocs/op.
+Seven paired runs against `3c9f0d77` used 1,000 warm TCP transactions,
+150 first transactions on new connections and 100 spills per run.
+Connection setup, DDL and preparation finish before timing starts.
 
-| RemoteTCP operation | Before | After |
-| --- | ---: | ---: |
-| In-memory QueryInto | 20.75 µs | 20.82 µs |
-| In-memory prepared | 21.14 µs | 20.62 µs |
-| Durable QueryInto | 23.67 µs | 23.17 µs |
-| Durable prepared | 23.20 µs | 22.75 µs |
-
-The following creation costs use three 100-iteration runs. Reusable
-buffers and empty file handles can survive between iterations. Allocation
-traffic understates memory occupied by a live snapshot.
-
-| Operation | Time | B/op | Previous allocs/op | Current allocs/op |
+| Operation | Main | Updated | Updated B/op | Updated allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| First TCP transaction | 82.2 µs | 363 | 116 | 0 |
-| First in-memory transaction | 4.63 µs | 227 | 92 | 0 |
-| Snapshot of 2 rows | 0.39 µs | 13 | 3 | 0 |
-| Snapshot of 1,000 rows | 44.4 µs | 714 | 4 | 0 |
-| Spill 20,000 rows and close | 1.03 ms | 5,829 | 18 | 0 |
+| Warm TCP transaction | 89.4 µs | 72.0 µs | 0 | 0 |
+| First transaction per connection | 92.7 µs | 80.7 µs | 0 | 0 |
+| Spill 20,000 integers and close | 5.08 ms | 1.71 ms | 0 | 0 |
 
-In paired runs, the 1,024-row in-memory scan fell from 223 to 71.7 µs.
-The durable scan went from 275 to 272 µs. The 20,000-row spill fell from
-1.48 to 1.03 ms. Creating and closing two fresh files without writing
-rows still took 186 µs and 14 allocations.
+For process startup effects, run each of the two single-iteration commands
+above nine times in separate processes. The medians below include the first
+use of the buffers. The first TCP transaction is sensitive to scheduling.
+One updated run allocated 16 bytes once, and eight allocated nothing.
 
-To measure first use without reuse across iterations, run each benchmark
-in its own process with `-benchtime=1x -count=1`. A single fresh-process
-TCP transaction took 21 allocations and 13,408 bytes, down from 123 and
-68,912. A first 20,000-row spill used 67 allocations and 614,504 bytes,
-up from 66 and 613,624. That includes the blocks used to stage rows before
-the spill threshold. These single observations illustrate startup costs
-and should not be used to estimate steady-state throughput.
+| First use | Main time | Updated time | Main bytes / allocations | Updated bytes / allocations |
+| --- | ---: | ---: | ---: | ---: |
+| Prepared TCP transaction | 231 µs | 227 µs | 13,408 / 21 | 0 / 0 |
+| Spill 20,000 integers | 13.5 ms | 2.73 ms | 614,488 / 66 | 0 / 0 |
+
+File creation times varied with disk load. An earlier five-process
+comparison measured 1.56 ms and 1.18 ms for the same spill. The
+first TCP transaction measured 246 µs and 270 µs in that comparison.
+The single-call samples do not establish a TCP latency improvement.
+
+The fixed-width example writes 160,000 bytes including row checksums.
+The process reserves 144 KiB of pointer-free block storage, a small
+cursor slot and a 256-cell prefix with 4 KiB of payload. The small TCP
+result path reserves about 10 KiB across the client and server. These
+buffers have one owner at a time. Overlapping snapshots, wider values
+and platforms without the Linux or macOS descriptor path can allocate.
+
+### Multiway joins and grouped results
+
+The local cursor joins the same input three times with a full join followed
+by a left join. The 35-row case fits in a single page per input. The
+67-row case enumerates combinations of smaller pages. All four cases
+reported zero allocations per operation over 1,000 iterations.
+
+| Rows per input | In memory | Durable |
+| --- | ---: | ---: |
+| 35 | 64.3 µs | 59.8 µs |
+| 67 | 1.63 ms | 1.51 ms |
+
+The reducer processes 1,024 rows in 16 pages. The gateway fixture uses
+257 distinct keys, a `HAVING` predicate and in-process participants.
+The spill case sets a 16 KiB intermediate budget. The table shows medians
+of three runs of 100 iterations. Bytes include arena
+growth and temporary file handling across the operation.
+
+| Workload | Time | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| Reducer, 8 groups | 124 µs | 528 | 0 |
+| Reducer, 1,024 groups | 4.24 ms | 812 | 0 |
+| Gateway, 257 groups in memory | 208 µs | 791 | 0 |
+| Gateway, 257 groups with forced spill | 1.23 ms | 981 | 0 |
+
+Before packing sorted runs into shared files, the forced gateway spill
+took 18.3 ms and 1,023 allocations per operation. The 1,024-group
+reducer took 1.80 ms and 168 allocations. The latter was slower in
+the repeat run. Disk load varied between these measurements. Use
+`TestDistributedStreamGroupReuse` to check warmed allocations on Linux
+and macOS. Initial growth, concurrent readers, a custom spill directory
+and extra merge levels can allocate.
+
+### Checking for occasional allocations
+
+```sh
+GOEXPERIMENT=simd GOMAXPROCS=5 go test ./query . ./gateway ./sql/driver -run '^$' -bench '^Benchmark(AggregatePagesStream|DistributedStreamGroup|ProcedurePagedMultiJoin|RemoteProcedureResultSets)Warm$' -benchmem -benchtime=500x -count=3
+```
+
+The warm benchmarks prime each fixture five times and measure the
+change in process-wide Go heap counters across the entire batch.
+`allocs/batch` and `bytes/batch` expose occasional allocations that
+round down to zero per operation. They include runtime and concurrent
+goroutine activity. They exclude the memory already held by the fixture.
+
+After reusing the write window across the two sort orders and binding
+participant and result capabilities during setup, all 27 batches of
+500 operations reported 0 bytes and 0 allocations per batch on the M4
+Max. The table shows median operation times for these warm batches.
+
+| Workload | Warm time per operation |
+| --- | ---: |
+| Prepared TCP transaction | 67.2 µs |
+| In-memory mixed join, 35 / 67 rows | 71.1 µs / 2.29 ms |
+| Durable mixed join, 35 / 67 rows | 55.2 µs / 1.41 ms |
+| Reducer, 8 / 1,024 groups | 76.3 µs / 2.06 ms |
+| Gateway, 257 groups in memory / forced spill | 94.1 µs / 829 µs |
 
 ## Native SQL storage and point operations
 

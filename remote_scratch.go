@@ -24,25 +24,45 @@ type remotePortalScratch struct {
 	next    remotePlan
 }
 
-// At most one idle lease of each kind survives connection close.
-var remoteReads atomic.Pointer[remoteReadScratch]
-var remotePortals atomic.Pointer[remotePortalScratch]
+// Keep one zero-initialized first lease and one idle dynamic fallback.
+// Acquisition never waits for another connection.
+type remoteLease[T any] struct {
+	first T
+	busy  atomic.Bool
+	spare atomic.Pointer[T]
+}
+
+func (l *remoteLease[T]) acquire() *T {
+	if l.busy.CompareAndSwap(false, true) {
+		return &l.first
+	}
+	if b := l.spare.Swap(nil); b != nil {
+		return b
+	}
+	return new(T)
+}
+func (l *remoteLease[T]) release(b *T) {
+	var zero T
+	*b = zero
+	if b == &l.first {
+		l.busy.Store(false)
+	} else {
+		l.spare.CompareAndSwap(nil, b)
+	}
+}
+
+var readLease remoteLease[remoteReadScratch]
+var portalLease remoteLease[remotePortalScratch]
 
 func (r *Remote) initReadScratch() {
-	b := remoteReads.Swap(nil)
-	if b == nil {
-		b = new(remoteReadScratch)
-	}
+	b := readLease.acquire()
 	r.readScratch = b
 	r.data, r.decoded = b.data[:0], b.decoded[:0]
 	r.cells, r.result.Columns = b.cells[:0], b.columns[:0]
 }
 
 func (r *Remote) initPortalScratch() {
-	b := remotePortals.Swap(nil)
-	if b == nil {
-		b = new(remotePortalScratch)
-	}
+	b := portalLease.acquire()
 	r.portalScratch = b
 	r.portals, r.portalData = b.portals[:0], b.data[:0]
 	b.next.owner = r
@@ -52,12 +72,10 @@ func (r *Remote) initPortalScratch() {
 func (r *Remote) releaseScratch() {
 	if b := r.portalScratch; b != nil {
 		r.portalScratch = nil
-		*b = remotePortalScratch{}
-		remotePortals.CompareAndSwap(nil, b)
+		portalLease.release(b)
 	}
 	if b := r.readScratch; b != nil {
 		r.readScratch = nil
-		*b = remoteReadScratch{}
-		remoteReads.CompareAndSwap(nil, b)
+		readLease.release(b)
 	}
 }

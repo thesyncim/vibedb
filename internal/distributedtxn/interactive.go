@@ -213,6 +213,10 @@ type commitWaiterShard struct {
 // InteractiveCoordinator coordinates multi-statement interactive distributed
 // transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
 type InteractiveCoordinator struct {
+	// Bind optional scan capabilities once for the life of the participant.
+	pager         scratchPager
+	pageSupport   interface{ SupportsKeyPages() bool }
+	batchReader   ParticipantBatchReader
 	cfg           InteractiveConfig
 	nextTxnID     atomic.Uint64
 	reapedCount   atomic.Uint64
@@ -270,6 +274,9 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	coord := &InteractiveCoordinator{
 		cfg: cfg,
 	}
+	coord.pager, _ = cfg.Participants.(scratchPager)
+	coord.pageSupport, _ = cfg.Participants.(interface{ SupportsKeyPages() bool })
+	coord.batchReader, _ = cfg.Participants.(ParticipantBatchReader)
 	coord.backoffJitter.Store(0x9e3779b97f4a7c15)
 	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
 		if maxID := maxProvider.MaxDecisionTxnID(); maxID > 0 {
@@ -1848,7 +1855,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		remoteIdx = append(remoteIdx, i)
 		remoteKeys = append(remoteKeys, key)
 	}
-	batchReader, hasBatch := t.coord.cfg.Participants.(ParticipantBatchReader)
+	batchReader := t.coord.batchReader
 	cut := t.readCut
 	txnID := t.id
 	t.mu.Unlock()
@@ -1856,7 +1863,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	if len(remoteKeys) == 0 {
 		return vals, founds, nil
 	}
-	if !hasBatch || len(remoteKeys) == 1 {
+	if batchReader == nil || len(remoteKeys) == 1 {
 		for j, idx := range remoteIdx {
 			val, found, err := t.Read(ctx, groupID, remoteKeys[j])
 			if err != nil {

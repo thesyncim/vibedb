@@ -117,3 +117,28 @@ func (e *Exec) portalRows(headers []string, cells []Cell, spill *PortalSpool, fi
 	r.RowCount = n
 	return NewResultCursor(r)
 }
+
+// SingleRowBuffer seeds a short-lived result with caller-owned storage.
+// The result can grow normally, but its storage must not outlive the buffer.
+type SingleRowBuffer struct {
+	columns [4]ResultColumn
+	// Local FETCH reuses these columns after CALL. Keep two rows per
+	// column so a short result can grow without reallocating each one.
+	cells [4][2]Cell
+	slabs [1][]byte
+	data  [256]byte
+}
+
+// Result returns an empty result borrowing b. A new call invalidates earlier views.
+func (b *SingleRowBuffer) Result() Result {
+	*b = SingleRowBuffer{}
+	for i := range b.columns {
+		b.columns[i].Cells = b.cells[i][:0]
+	}
+	b.slabs[0] = b.data[:0]
+	var r Result
+	r.Columns = b.columns[:0]
+	r.fileData.slabs = b.slabs[:]
+	r.fileData.dataCap = len(b.data)
+	return r
+}

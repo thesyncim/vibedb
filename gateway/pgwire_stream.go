@@ -156,6 +156,9 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 	if len(p.tree.From) == 1 && len(p.tree.OrderBy) == 0 && !p.compiled.CanPageWindow() {
 		if p.compiled.CanPageAggregate() {
 			s.aggregate = &s.reduction
+			if len(p.tree.GroupBy) != 0 {
+				s.aggregate.EnableGroupSpill()
+			}
 		} else if p.tree.Offset != nil || p.tree.Limit != nil {
 			window, err := p.compiled.BindPageWindow(args)
 			if err != nil {
@@ -206,6 +209,9 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 	if len(s.stmt.tree.OrderBy) > 0 {
 		return s.nextOrder()
 	}
+	if s.aggregate != nil && s.evaluated && len(s.stmt.tree.GroupBy) != 0 {
+		return s.nextGroups()
+	}
 	for {
 		ok, err := s.readPage()
 		if err != nil {
@@ -219,6 +225,9 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 			s.evaluated = true
 			s.segment.Reset()
 			if s.aggregate != nil {
+				if len(s.stmt.tree.GroupBy) != 0 {
+					return s.nextGroups()
+				}
 				cur, err := s.aggregate.Finish(s.stmt.compiled, &s.exec, &s.segment, s.args)
 				return cur, true, err
 			}
@@ -231,6 +240,15 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 			return query.Cursor{}, false, err
 		}
 	}
+}
+
+// Once the input is exhausted, only pull another group page on demand.
+// Closing early releases the remaining runs without scanning them.
+func (s *distributedRowStream) nextGroups() (query.Cursor, bool, error) {
+	if err := s.ctx.Err(); err != nil {
+		return query.Cursor{}, false, err
+	}
+	return s.aggregate.Next(s.stmt.compiled, &s.exec, &s.segment, s.args, readPageRows)
 }
 
 func (s *distributedRowStream) readPage() (bool, error) {
@@ -320,7 +338,7 @@ func (s *distributedRowStream) Close() error {
 	}
 	p := s.stmt
 	if s.aggregate != nil {
-		s.aggregate.Reset()
+		err = s.aggregate.Close()
 	}
 	reuse := !s.oversize && err == nil && p.compiled != nil && p.session.idleStream == nil &&
 		len(p.tree.Columns) <= 16 && len(p.tree.From) <= 8 && cap(s.targets) <= 256 && cap(s.prefix) <= 1024 &&

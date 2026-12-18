@@ -82,6 +82,23 @@ func (p *packet) receive(c net.Conn) (byte, packet, error) {
 	return p.readFrame(c, false)
 }
 
+// Keep net.Conn throughout the loop. Repeated conversions to io.Reader
+// can grow the runtime interface assertion cache on a hot connection.
+func readFrameBytes(c net.Conn, dst []byte, need int) (int, error) {
+	n := 0
+	for n < need {
+		got, err := c.Read(dst[n:])
+		n += got
+		if err != nil && n < need {
+			if n > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // The client has exactly one outstanding request. Read a short reply in
 // one syscall when possible. Servers must leave pipelined requests intact.
 func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
@@ -93,7 +110,7 @@ func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
 	if reply {
 		dst = (*p)[:cap(*p)]
 	}
-	read, err := io.ReadAtLeast(c, dst, remoteHeader)
+	read, err := readFrameBytes(c, dst, remoteHeader)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -116,7 +133,7 @@ func (p *packet) readFrame(c net.Conn, reply bool) (byte, packet, error) {
 		return h[3], (*p)[remoteHeader:end], nil
 	}
 	body := (*p)[remoteHeader : remoteHeader+int(n)]
-	_, err = io.ReadFull(c, body[read-remoteHeader:])
+	_, err = readFrameBytes(c, body[read-remoteHeader:], end-read)
 	if err == io.EOF {
 		err = io.ErrUnexpectedEOF
 	}
