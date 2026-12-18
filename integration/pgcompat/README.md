@@ -50,7 +50,7 @@ trigger rejection of multi-row inserts and updates, statement trigger metadata,
 zero-row events, loop rewrites, foreign-key cascade rollback, protected blocks,
 dynamic queries and writes with `INTO STRICT`, transition joins with duplicate and null keys,
 grouped outer joins with `HAVING`, static result assignment, exception rethrow,
-stacked diagnostics, command tags, errors
+stacked diagnostics, cursor fetches into records, `OUT` and `INOUT` results, command tags, errors
 and result rows. A local server can use a Unix socket with a libpq connection
 string such as `host=/path/to/socket port=5432 dbname=postgres user=postgres`.
 

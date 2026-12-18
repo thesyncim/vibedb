@@ -102,6 +102,9 @@ func BenchmarkDistributedProcedureIntoRollback(b *testing.B) {
 	}
 	defer s.Close()
 	for _, ddl := range []string{
+		`CREATE PROCEDURE fetch_item(k TEXT,v INTEGER) LANGUAGE plpgsql AS $$
+ DECLARE c REFCURSOR; got INTEGER;
+ BEGIN INSERT INTO messages(id,n) VALUES(k,v); OPEN c FOR SELECT n FROM messages WHERE id=$1; FETCH c INTO got; CLOSE c; ASSERT got=v; END; $$`,
 		`CREATE PROCEDURE post_item(k TEXT,v INTEGER) LANGUAGE plpgsql AS $$
  DECLARE got INTEGER;
  BEGIN EXECUTE 'INSERT INTO messages(id,n) VALUES($1,$2) RETURNING n' INTO STRICT got USING k,v; END; $$`,
@@ -120,7 +123,7 @@ func BenchmarkDistributedProcedureIntoRollback(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	for _, tc := range []struct{ name, sql string }{{"returning", "CALL post_item(?,?)"}, {"select", "CALL read_item(?,?)"}} {
+	for _, tc := range []struct{ name, sql string }{{"returning", "CALL post_item(?,?)"}, {"select", "CALL read_item(?,?)"}, {"cursor", "CALL fetch_item(?,?)"}} {
 		b.Run(tc.name, func(b *testing.B) {
 			st, err := s.Prepare(ctx, tc.sql)
 			if err != nil {

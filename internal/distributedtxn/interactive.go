@@ -1754,6 +1754,7 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 // next ReadBatchInto call. Key storage lasts until the next ScanPrefixKeysInto.
 // No pointers into the transaction or remote responses are retained.
 type ScanScratch struct {
+	token                [16]byte
 	keys, values         [][]byte
 	found                []bool
 	keyArena, valueArena []byte

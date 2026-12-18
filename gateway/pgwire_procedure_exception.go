@@ -9,10 +9,15 @@ import (
 const exceptionMark = "vibedb_exception"
 
 func (p *postgresCall) BeginException(ctx context.Context) error {
-	return p.session.Savepoint(ctx, exceptionMark)
+	if err := p.session.Savepoint(ctx, exceptionMark); err != nil {
+		return err
+	}
+	p.BeginCursorScope()
+	return nil
 }
 
 func (p *postgresCall) EndException(ctx context.Context, failed bool) error {
+	p.EndCursorScope(failed)
 	if failed {
 		if err := p.session.RollbackTo(ctx, exceptionMark); err != nil {
 			return err

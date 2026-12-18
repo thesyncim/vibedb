@@ -513,7 +513,7 @@ func (q *Query) Run(src Source) (Result, error) {
 // rejects the zero Source, which names no table at all: a query that
 // forgets its source must fail rather than report an empty result.
 func (q *Query) RunInto(e *Exec, src Source) (err error) {
-	return q.runInto(e, src, nil)
+	return q.runInto(e, src, nil, nil)
 }
 
 // runIntoCorrelations is the private APPLY execution boundary. values is one
@@ -524,10 +524,10 @@ func (q *Query) runIntoCorrelations(
 	src Source,
 	values []scalar,
 ) error {
-	return q.runInto(e, src, values)
+	return q.runInto(e, src, values, nil)
 }
 
-func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) {
+func (q *Query) runInto(e *Exec, src Source, correlations []scalar, pages *AggregatePages) (err error) {
 	if e == nil {
 		return fmt.Errorf("query: RunInto requires a non-nil Exec")
 	}
@@ -589,7 +589,9 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 		if limitErr != nil {
 			return limitErr
 		}
-		e.Workspace.aggregateBudget.begin(aggregateBytes)
+		if pages == nil || pages.accs == nil {
+			e.Workspace.aggregateBudget.begin(aggregateBytes)
+		}
 		e.Workspace.aggregateOut = e.Workspace.aggregateOut[:0]
 	}
 	e.Workspace.heapWorkParent = nil
@@ -618,6 +620,9 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 			return err
 		}
 		e.Stats = ExecStats{}
+		if pages != nil {
+			return pages.reduce(p, docs, e)
+		}
 		return p.runInto(&e.Result, docs, &e.Workspace, e.Options.Workers)
 	case sourceValidatedRaw:
 		raw := (*ValidatedRawSource)(src.payload)

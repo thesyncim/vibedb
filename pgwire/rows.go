@@ -153,6 +153,10 @@ func columnsFor(dst []column, names []string, schema []query.OutputColumn) []col
 			case schema[i].Reduction == query.ReductionCount ||
 				schema[i].Reduction == query.ReductionWindowInteger:
 				typ = typeInt8
+			case schema[i].Representation == query.OutputSQLInt8:
+				typ = typeInt8
+			case schema[i].Representation == query.OutputSQLFloat8:
+				typ = typeFloat8
 			case schema[i].Representation == query.OutputSQLText:
 				typ = typeText
 			case schema[i].Representation == query.OutputSQLBool:

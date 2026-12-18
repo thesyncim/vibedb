@@ -42,6 +42,8 @@ import (
 // therefore pins its working set for the Workspace's lifetime. Call [Workspace.Release]
 // to give that memory back, the same trade-off [Result.Release] offers.
 type Workspace struct {
+	orderedPages *OrderedPages // installed only during a streamed ordered projection
+
 	ctx execCtx
 
 	// cancel is the caller-owned signal for the execution currently borrowing
@@ -1910,6 +1912,9 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 		return err
 	}
 	if len(p.order) != 0 {
+		if w.orderedPages != nil {
+			return w.orderedPages.collect(p, ctx, selected)
+		}
 		if p.hasLimit && p.limit < len(selected) {
 			var err error
 			selected, err = topNFuncCancelable(selected, p.limit, w.cancel, func(a, b int) int {

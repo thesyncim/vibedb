@@ -31,7 +31,11 @@ blocks](reference/sql.md#procedures-and-anonymous-blocks) cover SQL write
 batches and a subset of PL/pgSQL. Stored procedures can run static
 queries and mutations in branches and loops, bind dynamic commands with
 `EXECUTE ... USING`, read results with `INTO [STRICT]` and recover using
-`EXCEPTION` blocks. RF3 shares procedure definitions across
+`EXCEPTION` blocks. [Cursors and records](reference/sql.md#cursors-records-and-output-parameters)
+support row processing and output parameters return a row to the caller.
+[Distributed scans](reference/sql.md#distributed-result-streaming) page keys
+and rows for eligible projections, aggregates, sorts and joins.
+RF3 shares procedure definitions across
 gateways. [Row triggers](reference/sql.md#row-validation-triggers)
 support `OLD` and `NEW`, delete guards, conditional rewrites and nested
 audit inserts in memory, on disk and in RF3. [Statement triggers and

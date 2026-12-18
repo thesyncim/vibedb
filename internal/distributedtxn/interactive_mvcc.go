@@ -790,6 +790,8 @@ type stagedIntentRef struct {
 type memoryGroupStore struct {
 	mu           sync.RWMutex
 	keys         map[string]*mvccKeyState
+	scanIndex    []scanEntry
+	scanID       uint64
 	txnIntents   map[uint64][]stagedIntentRef
 	absentReadTS hlc.Timestamp
 	locks        *memRowLockTable
@@ -845,7 +847,7 @@ func (s *MemoryParticipantStore) DirectPut(groupID uint64, key, value []byte, ts
 	ks := g.keys[string(key)]
 	if ks == nil {
 		ks = &mvccKeyState{}
-		g.keys[string(key)] = ks
+		g.indexKey(string(key), ks)
 	}
 	ks.chain.Put(ts, bytes.Clone(value))
 	if ks.latestCommitted.Less(ts) {
@@ -861,7 +863,7 @@ func (s *MemoryParticipantStore) DirectDelete(groupID uint64, key []byte, ts hlc
 	ks := g.keys[string(key)]
 	if ks == nil {
 		ks = &mvccKeyState{}
-		g.keys[string(key)] = ks
+		g.indexKey(string(key), ks)
 	}
 	ks.chain.Delete(ts)
 	if ks.latestCommitted.Less(ts) {
@@ -890,6 +892,19 @@ func (s *MemoryParticipantStore) GC(groupID uint64, safeTS hlc.Timestamp) int {
 			}
 			delete(g.keys, k)
 		}
+	}
+	if len(g.keys) != len(g.scanIndex) {
+		live := g.scanIndex[:0]
+		for _, e := range g.scanIndex {
+			if g.keys[e.key] != nil {
+				live = append(live, e)
+			}
+		}
+		clear(g.scanIndex[len(live):])
+		if len(live) < cap(live)/4 {
+			live = slices.Clone(live)
+		}
+		g.scanIndex = live
 	}
 	return pruned
 }
@@ -1099,7 +1114,7 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		ks := g.keys[kstr]
 		if ks == nil {
 			ks = &mvccKeyState{}
-			g.keys[kstr] = ks
+			g.indexKey(kstr, ks)
 		}
 		if ks.activeIntentTxn == txnID {
 			// Idempotent retry: replace existing intent if timestamp differs.
@@ -1322,7 +1337,7 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 		ks := g.keys[kstr]
 		if ks == nil {
 			ks = &mvccKeyState{}
-			g.keys[kstr] = ks
+			g.indexKey(kstr, ks)
 		}
 		switch intents[i].Op {
 		case WriteOpPut:

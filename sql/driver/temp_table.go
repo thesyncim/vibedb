@@ -333,11 +333,17 @@ func (tc *tempCatalog) commitTx() {
 	if tc == nil {
 		return
 	}
+	// A lazy procedure transaction without a rollback image performed
+	// no writes. Its bounded read cache remains valid unless an ON
+	// COMMIT action changes a table below.
+	if tc.txBase.tables != nil {
+		tc.readSnapshot = store.DatabaseSnapshot{}
+	}
 	tc.inTx = false
 	tc.txReadOnly = false
 	tc.txBase = tempCatalogSnapshot{}
 	tc.savepoints = nil
-	tc.applyOnCommit()
+	tc.applyOnCommitActions()
 }
 
 func (tc *tempCatalog) rollbackTx() {
@@ -358,12 +364,18 @@ func (tc *tempCatalog) applyOnCommit() {
 		return
 	}
 	tc.readSnapshot = store.DatabaseSnapshot{}
+	tc.applyOnCommitActions()
+}
+
+func (tc *tempCatalog) applyOnCommitActions() {
 	var toDrop []string
 	for name, tbl := range tc.tables {
 		switch tbl.onCommit {
 		case sqlast.OnCommitDrop:
+			tc.readSnapshot = store.DatabaseSnapshot{}
 			toDrop = append(toDrop, name)
 		case sqlast.OnCommitDeleteRows:
+			tc.readSnapshot = store.DatabaseSnapshot{}
 			tbl.truncateRows()
 		}
 	}

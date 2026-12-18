@@ -373,7 +373,7 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 		}
 		return s.queryMutationCTEArgs(backgroundContext, args)
 	}
-	if s.query == nil && !s.explain {
+	if s.query == nil && !s.explain && s.outputProcedure() == nil {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(values)); err != nil {
@@ -415,7 +415,7 @@ func (s *stmt) QueryContext(
 		}
 		return s.queryMutationCTEArgs(ctx, args)
 	}
-	if s.query == nil && !s.explain {
+	if s.query == nil && !s.explain && s.outputProcedure() == nil {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(values)); err != nil {
@@ -492,7 +492,7 @@ func (s *stmt) queryRowsCandidates(
 		}
 		return s.queryMutationCTEArgs(ctx, args)
 	}
-	if s.query == nil && !s.explain {
+	if s.query == nil && !s.explain && s.outputProcedure() == nil {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
@@ -510,6 +510,20 @@ func (s *stmt) queryRowsCandidates(
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
+	}
+	if s.outputProcedure() != nil {
+		if candidateRead || s.conn.pointRead != nil {
+			return nil, errors.New("CALL does not accept candidate reads")
+		}
+		if _, err := s.execCall(ctx, args, &s.conn.exec); err != nil {
+			return nil, err
+		}
+		cur, err := query.NewResultCursor(&s.conn.exec.Result)
+		if err != nil {
+			return nil, err
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, cur, nil), nil
 	}
 	if s.conn.pointRead != nil {
 		return s.queryPointExecution(ctx, args, primaryPaths, candidateKeys)
@@ -1829,7 +1843,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		case sqlast.KindCreateProcedure, sqlast.KindDropProcedure:
 			return s.conn.changeProcedure(ctx, s.tree)
 		case sqlast.KindCall:
-			return s.execCall(ctx, args)
+			return s.execCall(ctx, args, nil)
 		case sqlast.KindDo:
 			return s.funcDDL.doBlock.exec(ctx, s.conn)
 		}

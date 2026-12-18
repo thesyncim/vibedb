@@ -604,11 +604,14 @@ type stmtNode interface {
 }
 
 type declVar struct {
-	name     string // lowercase
-	typeName string
-	isConst  bool
-	notNull  bool
-	initExpr exprNode
+	cursorArgs  []cursorParam
+	noScroll    bool
+	cursorQuery stmtNode
+	name        string // lowercase
+	typeName    string
+	isConst     bool
+	notNull     bool
+	initExpr    exprNode
 }
 
 type blockStmt struct {
@@ -704,8 +707,9 @@ func (*exitContinueStmt) stmtTag() {}
 // ---------------------------------------------------------------------------
 
 type parser struct {
-	l        *lexer
-	allowDML bool
+	hasCursor bool
+	l         *lexer
+	allowDML  bool
 }
 
 func newParser(src string) *parser {
@@ -882,6 +886,9 @@ func (p *parser) parseDeclVar() (declVar, error) {
 	if err != nil {
 		return declVar{}, err
 	}
+	if p.allowDML && (pk.isKeyword("CURSOR") || pk.isKeyword("REFCURSOR") || pk.isKeyword("SCROLL") || pk.isKeyword("NO")) {
+		return p.parseCursorDecl(d)
+	}
 	if pk.isKeyword("CONSTANT") {
 		_, _ = p.l.next()
 		d.isConst = true
@@ -987,6 +994,8 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		return nil, err
 	}
 	switch {
+	case p.allowDML && (pk.isKeyword("OPEN") || pk.isKeyword("MOVE") || pk.isKeyword("FETCH") || pk.isKeyword("CLOSE")):
+		return p.parseCursorStmt()
 	case p.allowDML && pk.isKeyword("EXECUTE"):
 		return p.parseExecute()
 	case p.allowDML && (pk.isKeyword("INSERT") || pk.isKeyword("UPDATE") || pk.isKeyword("DELETE")):
@@ -1918,10 +1927,14 @@ func (p *parser) parsePrimary() (exprNode, error) {
 			if err != nil || fnTok.kind != tokIdent {
 				return nil, fmt.Errorf("%w: expected identifier after '.'", ErrCompile)
 			}
-			lp, err := p.l.next()
-			if err != nil || lp.kind != tokLParen {
-				return nil, fmt.Errorf("%w: expected '(' after %s.%s", ErrCompile, tok.lit, fnTok.lit)
+			lp, err := p.l.peek()
+			if err != nil {
+				return nil, err
 			}
+			if lp.kind != tokLParen {
+				return &identExpr{name: strings.ToLower(tok.lit + "." + fnTok.lit)}, nil
+			}
+			_, _ = p.l.next()
 			args, err := p.parseCallArgs()
 			if err != nil {
 				return nil, err
@@ -2265,11 +2278,14 @@ func (p *parser) parsePositionExpr() (exprNode, error) {
 // ---------------------------------------------------------------------------
 
 type localBinding struct {
-	slot    uint32
-	isConst bool
-	notNull bool
-	typed   bool
-	target  castTarget
+	cursorArg bool
+	cursor    *declVar
+	record    *recordLayout
+	slot      uint32
+	isConst   bool
+	notNull   bool
+	typed     bool
+	target    castTarget
 }
 
 type loopCtx struct {
@@ -2279,6 +2295,7 @@ type loopCtx struct {
 }
 
 type compiler struct {
+	foundSlot    uint32
 	handler      int
 	handlerDepth int
 	protected    int
@@ -2378,6 +2395,12 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 		if err != nil {
 			return nil, err
 		}
+		if p.hasCursor {
+			c.foundSlot = c.allocLocal()
+			c.scopes[0]["found"] = localBinding{slot: c.foundSlot}
+			c.emit(opPushBool, 0, 0)
+			c.emit(opStoreLocal, c.foundSlot, 0)
+		}
 		if err := c.emitBlock(blk); err != nil {
 			return nil, err
 		}
@@ -2468,12 +2491,29 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 	defer c.popScope()
 
 	curScope := c.scopes[len(c.scopes)-1]
-	for _, d := range blk.decls {
+	for i := range blk.decls {
+		d := &blk.decls[i]
 		if _, exists := curScope[d.name]; exists {
 			return fmt.Errorf("%w: duplicate variable %q in DECLARE block", ErrCompile, d.name)
 		}
 		b := localBinding{slot: c.allocLocal(), isConst: d.isConst, notNull: d.notNull}
+		if d.typeName == "refcursor" && c.addMutation != nil {
+			b.cursor = d
+			b.isConst = true
+			curScope[d.name] = b
+			continue
+		}
 		if strings.EqualFold(c.fn.spec.ReturnType, "void") {
+			if strings.EqualFold(d.typeName, "record") {
+				if d.notNull || d.initExpr != nil || d.isConst {
+					return fmt.Errorf("%w: record declaration modifiers", ErrUnsupportedBlock)
+				}
+				b.record = &recordLayout{}
+				c.emit(opPushNull, 0, 0)
+				c.storeBinding(b)
+				curScope[d.name] = b
+				continue
+			}
 			if d.notNull && d.initExpr == nil {
 				return &blockError{"22004", fmt.Errorf("%w: variable %q declared NOT NULL needs a default", ErrCompile, d.name)}
 			}
@@ -2518,6 +2558,8 @@ func (c *compiler) storeBinding(b localBinding) {
 
 func (c *compiler) emitStmt(st stmtNode) error {
 	switch s := st.(type) {
+	case *cursorStmt:
+		return c.emitCursor(s)
 	case *executeStmt:
 		return c.emitExecute(s)
 	case *mutationStmt:
@@ -2554,6 +2596,9 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		b, ok := c.lookupLocal(s.varName)
 		if !ok {
 			return fmt.Errorf("%w: assignment to undeclared variable %q", ErrCompile, s.varName)
+		}
+		if b.record != nil {
+			return fmt.Errorf("%w: record requires row assignment", ErrCompile)
 		}
 		if b.isConst {
 			return fmt.Errorf("%w: cannot assign to CONSTANT variable %q", ErrCompile, s.varName)
@@ -2844,7 +2889,13 @@ func (c *compiler) emitExpr(node exprNode) error {
 		return nil
 
 	case *identExpr:
+		if base, name, ok := strings.Cut(e.name, "."); ok {
+			return c.emitRecordExpr(base, name)
+		}
 		b, ok := c.lookupLocal(e.name)
+		if b.record != nil {
+			return fmt.Errorf("%w: expected a record field", ErrCompile)
+		}
 		if !ok {
 			return fmt.Errorf("%w: unknown identifier %q", ErrCompile, e.name)
 		}

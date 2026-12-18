@@ -325,6 +325,7 @@ func (o observedKeySnapshot) canUseDigestCheck() bool {
 }
 
 type replicatedParticipantGroup struct {
+	pageOrder         []byte // bounded seek-key scratch, protected by mu
 	mu                sync.RWMutex
 	keyIdx            map[string]uint32
 	keyStates         []replicatedMVCCKeyState
@@ -1266,28 +1267,27 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 	return results, nil
 }
 
-// ScanKeys implements distributedtxn.ParticipantKeyScanner by executing a
-// bounded SQL primary-key scan over shardservice RPC against the shard's RF3
-// leader.
-func (s *ReplicatedShardParticipantStore) ScanKeys(
-	ctx context.Context,
-	groupID uint64,
-	prefix []byte,
-) ([][]byte, error) {
+type participantScan struct {
+	table  string
+	pkCols []string
+	resp   *shardservice.ShardResponse
+}
+
+func (s *ReplicatedShardParticipantStore) scanParticipant(ctx context.Context, groupID uint64, prefix, after []byte, limit int) (participantScan, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return participantScan{}, err
 	}
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {
-		return nil, err
+		return participantScan{}, err
 	}
 	table := strings.TrimSuffix(string(prefix), "\x00")
 	if table == "" {
-		return nil, fmt.Errorf("gateway: invalid table scan prefix %q", prefix)
+		return participantScan{}, fmt.Errorf("gateway: invalid table scan prefix %q", prefix)
 	}
 	snap := s.catalog.Current()
 	if snap == nil {
-		return nil, ErrNoCatalog
+		return participantScan{}, ErrNoCatalog
 	}
 
 	var (
@@ -1297,11 +1297,11 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
-			return nil, routeErr
+			return participantScan{}, routeErr
 		}
 		profile, _, _, profErr := s.resolveTableProfile(snap, table)
 		if profErr != nil {
-			return nil, profErr
+			return participantScan{}, profErr
 		}
 		pkCols = tablePrimaryKeyColumns(profile.PrimaryKeys)
 		if len(pkCols) == 0 {
@@ -1319,6 +1319,11 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 			MaxRows:              uint64(s.maxScanRows),
 			MaxResultBytes:       uint64(s.maxScanBytes),
 		}
+		if limit > 0 {
+			if err := bindParticipantPage(req, table, pkCols, after, limit); err != nil {
+				return participantScan{}, err
+			}
+		}
 		var queryErr error
 		resp, queryErr = s.executor.QuerySQL(authCtx, route, req)
 		if queryErr != nil {
@@ -1327,22 +1332,38 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 				continue
 			}
 			if errors.Is(queryErr, ErrReplicatedReadIntentActive) {
-				return nil, &distributedtxn.WriteConflictError{
+				return participantScan{}, &distributedtxn.WriteConflictError{
 					GroupID: groupID,
 					Key:     bytes.Clone(prefix),
 				}
 			}
-			return nil, queryErr
+			return participantScan{}, queryErr
 		}
 		break
 	}
 	if resp == nil {
-		return nil, ErrStaleGeneration
+		return participantScan{}, ErrStaleGeneration
 	}
 	if resp.Kind == shardservice.ResponseError {
-		return nil, shardError(resp)
+		return participantScan{}, shardError(resp)
 	}
 
+	return participantScan{table, pkCols, resp}, nil
+}
+
+// ScanKeys implements distributedtxn.ParticipantKeyScanner by executing a
+// bounded SQL primary-key scan over shardservice RPC against the shard's RF3
+// leader.
+func (s *ReplicatedShardParticipantStore) ScanKeys(
+	ctx context.Context,
+	groupID uint64,
+	prefix []byte,
+) ([][]byte, error) {
+	page, err := s.scanParticipant(ctx, groupID, prefix, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	table, pkCols, resp := page.table, page.pkCols, page.resp
 	g := s.getOrCreateGroup(groupID)
 	seen := make(map[string]struct{}, len(resp.Rows))
 	keys := make([][]byte, 0, len(resp.Rows))
@@ -3303,6 +3324,7 @@ var (
 	_ distributedtxn.ParticipantStore       = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.SingleGroupCommitter   = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantKeyScanner  = (*ReplicatedShardParticipantStore)(nil)
+	_ distributedtxn.ParticipantKeyPager    = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantBatchReader = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantTxnCleaner  = (*ReplicatedShardParticipantStore)(nil)
 )

@@ -293,28 +293,87 @@ the write that produced the rows.
 Literal commands and `CASE` expressions with literal alternatives can
 be prepared ahead of time. A prepared call caches at most one runtime
 command. Gateways with role checks prepare runtime commands under the
-current caller on each execution. Multi-statement strings, DDL, returning
-result sets to the caller and record-valued targets remain unsupported.
+current caller on each execution. Dynamic commands cannot contain multiple
+statements or DDL.
 
-Use the public schema and at most eight input arguments. The procedure
-catalog supports one signature per name. Output parameters, transaction
-control inside a routine and table writes in anonymous blocks are
-unsupported. File-backed
-definitions live in `procedures.json` in the database data directory.
-Keep that file with the database when moving files.
+### Cursors, records and output parameters
+
+A PL/pgSQL procedure with `OUT` or `INOUT` parameters returns one row.
+Pass `NULL` for each output-only argument. The result columns follow
+declaration order and exclude input-only parameters. Read the row with
+`QueryInto` on a native statement or `QueryRowContext` with `database/sql`.
+
+```sql
+CREATE TABLE invoice (id INTEGER PRIMARY KEY, qty INTEGER);
+INSERT INTO invoice VALUES (1, 5), (2, 8);
+CREATE PROCEDURE summarize(INOUT total INTEGER, OUT first_id INTEGER,
+                           OUT last_id INTEGER)
+LANGUAGE plpgsql AS $$
+DECLARE c REFCURSOR; r RECORD;
+BEGIN
+  OPEN c FOR SELECT id, qty FROM invoice ORDER BY id;
+  LOOP
+    FETCH NEXT FROM c INTO r;
+    EXIT WHEN NOT FOUND;
+    IF first_id IS NULL THEN first_id := r.id; END IF;
+    last_id := r.id;
+    total := total + r.qty;
+  END LOOP;
+  CLOSE c;
+END;
+$$;
+CALL summarize(10, NULL, NULL);
+-- total = 23, first_id = 1, last_id = 2
+```
+
+A `RECORD` takes its field names from the latest query. Use aliases for
+computed columns. `SELECT INTO`, `RETURNING INTO`, `EXECUTE INTO` and
+`FETCH INTO` can assign a record. Read fields as `r.qty`. A missing field
+raises `42703` and an unassigned record raises `55000`. Assign the whole
+query result to the record. Individual field writes are unsupported.
+
+Declare a query with `c CURSOR FOR SELECT ...` and use `OPEN c`, or supply
+the query at `OPEN` as above. Dynamic queries use
+`OPEN c FOR EXECUTE command USING value`. A fetch sets `FOUND` and
+clears its targets on exhaustion. Fetch directions include `NEXT`,
+`PRIOR`, `FIRST`, `LAST`, `ABSOLUTE n` and `RELATIVE n`. Use
+`MOVE FORWARD 3 FROM c` to reposition a cursor without assigning a row.
+A bound cursor can declare typed arguments and accept positional values
+at `OPEN`.
+
+Opening a cursor copies its projected rows so subsequent writes cannot
+change them. Open cursors share a 64 MiB logical limit per call. Close
+each cursor when finished. Remaining cursors close when the call ends.
+A caller cannot fetch from a procedure-local cursor or receive multiple
+result sets.
+
+Use the public schema and at most eight parameters. The procedure
+catalog supports one signature per name. Transaction control inside
+a routine and table writes in anonymous blocks are unsupported.
+File-backed definitions live in `procedures.json` in the database
+data directory. Keep that file with the database when moving files.
 
 ### Distributed result streaming
 
-For eligible interactive transaction reads, the gateway pulls up to
-32 documents at a time. This covers simple unordered column projections
-with row filters, including procedure reads. Closing a result early stops
-the next page request. The transaction keeps its original read timestamp
-and tracks reads for conflict detection. The scan still holds candidate
-keys for one shard at a time.
+For eligible interactive reads the gateway requests up to 32 candidate
+keys at a time, then resolves the visible rows at the transaction's
+original read timestamp. Staged writes shadow the stored values.
+The gateway stops requesting pages when the consumer closes the result.
+Conflict tracking still grows with the transaction's read set.
 
-Ordered, grouped, locking and joined queries, explicit SQL limits and
-suspended PostgreSQL portals use the materialized path. A result budget
-applies across all pages.
+- Simple projections apply filters, `OFFSET` and `LIMIT` across pages.
+- Ungrouped `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` keep running totals.
+- Simple `GROUP BY` and `HAVING` statements retain one accumulator per
+  distinct group. They build the final group rows under the result budget.
+- Ordered column projections read all input before returning rows. Small
+  ordered windows keep the best candidates. Larger sorts can spill runs
+  to disk and merge them as the caller requests rows.
+- Two-table inner and cross joins with simple projections compare pairs
+  of pages. Each outer page scans the inner relation again.
+
+A result budget applies across pages. Ordered groups, outer joins,
+windows, locking reads and suspended PostgreSQL portals still use the
+materialized executor.
 
 ## Row validation triggers
 

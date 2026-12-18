@@ -1381,6 +1381,10 @@ func postgresSelectParameterTypes(statement *query.Statement) []driver.ParamType
 }
 
 type postgresStatement struct {
+	// Self-joins need distinct page bindings for the two aliases. This
+	// second plan lives only for the lifetime of a prepared self-join.
+	pageJoin *query.Statement
+
 	// Cache under the client's SQL even when a view or document read rewrites the dispatched text.
 	cacheText          string
 	session            *postgresSession
@@ -1471,6 +1475,10 @@ func (p *postgresStatement) AppendSchema(dst []query.OutputColumn) []query.Outpu
 	return out
 }
 func (p *postgresStatement) Close() error {
+	if p.pageJoin != nil {
+		p.pageJoin.Release()
+		p.pageJoin = nil
+	}
 	if p.compiled != nil && !p.session.retainRead(p) {
 		p.compiled.Release()
 		p.compiled = nil
@@ -1721,7 +1729,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			}
 			return err
 		}
-		if rows.StreamingAllowed() && streamSelectEligible(p.tree, p.compiled) {
+		if rows.StreamingAllowed() && dtx.txn.SupportsKeyPages() && streamSelectEligible(p.tree, p.compiled) {
 			stream, openErr := p.newRowStream(ctx, dtx, ephemeral, args, execOpts)
 			if openErr == nil {
 				openErr = rows.SetStream(stream)

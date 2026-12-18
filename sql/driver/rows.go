@@ -36,6 +36,9 @@ func (r *rows) Columns() []string {
 	if r.stmt != nil && r.stmt.explain {
 		return []string{"QUERY PLAN"}
 	}
+	if proc := r.stmt.outputProcedure(); proc != nil {
+		return proc.OutputColumns()
+	}
 	if r.stmt == nil || r.stmt.query == nil {
 		return nil
 	}
@@ -96,6 +99,12 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 				}
 			}
 		}
+		if cell.Kind() == query.TypeNumber && r.stmt.outputProcedure() != nil && r.columnSchema()[i].Representation == query.OutputSQLFloat8 {
+			if n, ok := cell.Float64(); ok {
+				dest[i] = n
+				continue
+			}
+		}
 		dest[i] = r.value(cell)
 	}
 	return nil
@@ -142,6 +151,13 @@ func (r *rows) columnSchema() []query.OutputColumn {
 		}
 		return r.schema
 	}
+	if proc := r.stmt.outputProcedure(); proc != nil {
+		if !r.schemaOK {
+			r.schema = proc.AppendOutputSchema(r.schema[:0])
+			r.schemaOK = true
+		}
+		return r.schema
+	}
 	if r.stmt == nil || r.stmt.query == nil {
 		return nil
 	}
@@ -180,7 +196,9 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 	schema := r.columnSchema()
 	if index >= 0 && index < len(schema) {
 		switch {
-		case schema[index].Reduction == query.ReductionCount ||
+		case schema[index].Representation == query.OutputSQLFloat8:
+			return reflect.TypeFor[float64]()
+		case schema[index].Representation == query.OutputSQLInt8 || schema[index].Reduction == query.ReductionCount ||
 			schema[index].Reduction == query.ReductionWindowInteger:
 			return reflect.TypeFor[int64]()
 		case schema[index].Representation == query.OutputSQLText ||
@@ -217,6 +235,10 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 		return "NUMERIC"
 	}
 	switch schema[index].Representation {
+	case query.OutputSQLInt8:
+		return "BIGINT"
+	case query.OutputSQLFloat8:
+		return "DOUBLE PRECISION"
 	case query.OutputSQLText:
 		return "TEXT"
 	case query.OutputSQLVarchar:

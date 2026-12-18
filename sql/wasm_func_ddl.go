@@ -8,6 +8,7 @@ import (
 
 // FunctionParam describes one formal argument of CREATE FUNCTION.
 type FunctionParam struct {
+	Mode string // Empty for IN, otherwise OUT or INOUT for procedures.
 	Name string
 	Type string
 }
@@ -385,13 +386,26 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 				return p.errHere("expected a parameter name or type")
 			}
-			if procedure && (tokenTextEqual(p.tok, "OUT") || tokenTextEqual(p.tok, "INOUT") || tokenTextEqual(p.tok, "VARIADIC")) {
-				return p.featureNotSupportedHere("procedures accept only IN arguments")
-			}
-			// Optional parameter mode (IN / VARIADIC) before name or type.
-			if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "VARIADIC")) {
+			var param FunctionParam
+			if procedure && p.tok.kind == tokIdent {
+				switch {
+				case tokenTextEqual(p.tok, "OUT"):
+					param.Mode = "OUT"
+					p.advance()
+				case tokenTextEqual(p.tok, "INOUT"):
+					param.Mode = "INOUT"
+					p.advance()
+				case tokenTextEqual(p.tok, "IN"):
+					p.advance()
+				case tokenTextEqual(p.tok, "VARIADIC"):
+					return p.featureNotSupportedHere("variadic procedure arguments")
+				}
+				if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
+					return p.errHere("expected procedure parameter after mode")
+				}
+			} else if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "VARIADIC")) {
 				peek := p.lx
-				if peek.next().kind == tokIdent || peek.next().kind == tokQuotedIdent {
+				if next := peek.next(); next.kind == tokIdent || next.kind == tokQuotedIdent {
 					p.advance()
 				}
 			}
@@ -399,7 +413,7 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			firstTok := p.tok
 			peek := p.lx
 			nextTok := peek.next()
-			var param FunctionParam
+
 			isNamed := nextTok.kind == tokIdent &&
 				!tokenTextEqual(nextTok, "PRECISION") &&
 				!tokenTextEqual(nextTok, "VARYING") &&
@@ -623,6 +637,13 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	if !hasLang {
 		return p.errHere("CREATE FUNCTION requires LANGUAGE wasm, sql, or plpgsql")
 	}
+	if procedure && p.createFunc.Language != "plpgsql" {
+		for _, param := range params {
+			if param.Mode != "" {
+				return p.featureNotSupportedHere("output parameters require LANGUAGE plpgsql")
+			}
+		}
+	}
 	if !explicitStrict && (p.createFunc.Language == "sql" || p.createFunc.Language == "plpgsql") {
 		// PostgreSQL defaults LANGUAGE sql/plpgsql functions to CALLED ON NULL INPUT.
 		p.createFunc.Strict = false
@@ -669,7 +690,11 @@ func (p *Parser) parseDropFunction() error {
 				if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 					return p.errHere("expected a parameter type in DROP FUNCTION signature")
 				}
-				// Optional IN/OUT/VARIADIC or parameter name before type.
+				// OUT-only arguments do not participate in procedure identity.
+				outputOnly := procedure && p.tok.kind == tokIdent && tokenTextEqual(p.tok, "OUT")
+				if procedure && p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "INOUT") || tokenTextEqual(p.tok, "OUT")) {
+					p.advance()
+				}
 				firstTok := p.tok
 				peek := p.lx
 				nextTok := peek.next()
@@ -684,10 +709,12 @@ func (p *Parser) parseDropFunction() error {
 				if err != nil {
 					return err
 				}
-				if procedure {
+				if procedure && !outputOnly {
 					p.dropFunc.Types = append(p.dropFunc.Types, typ)
 				}
-				arity++
+				if !outputOnly {
+					arity++
+				}
 				if p.tok.kind != tokComma {
 					break
 				}
