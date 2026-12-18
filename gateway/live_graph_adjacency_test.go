@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 var adjacencyLocator = []string{"/id", "/destination", "/minutes"}
@@ -148,6 +150,30 @@ func testAdjacencyMatchesFanOut(t *testing.T, onVertices bool) {
 	}
 	insert(10)
 	compare("update")
+	// Interactive transactions stage index entries with their rows. A
+	// rolled-back write must leave no entry and a committed one every entry.
+	ctx := t.Context()
+	if err := db.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	insert(5)
+	liveExec(t, db, fmt.Sprintf("UPDATE services SET destination=%d, minutes=1 WHERE id=%d", rng.IntN(cities), edge))
+	liveExec(t, db, fmt.Sprintf("UPDATE services SET origin=%d WHERE id=%d", rng.IntN(cities), edge-1))
+	liveExec(t, db, fmt.Sprintf("DELETE FROM services WHERE id=%d", edge-2))
+	if err := db.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	insert(5)
+	liveExec(t, db, "DELETE FROM services WHERE id=1")
+	if err := db.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// edge-7 was committed above, so this takes the conflict branch.
+	liveExec(t, db, fmt.Sprintf("INSERT INTO services (id,origin,destination,minutes,mode) VALUES (%d,%d,%d,1,'bus') ON CONFLICT (id) DO UPDATE SET destination=excluded.destination, minutes=excluded.minutes", edge-7, rng.IntN(cities), rng.IntN(cities)))
+	compare("transaction")
 }
 
 // A ring with chords, walked from one end. Each settled vertex costs one
@@ -219,5 +245,51 @@ func BenchmarkLiveRF3Adjacency(b *testing.B) {
 				b.ReportMetric(float64(reads), "reads/op")
 			})
 		}
+	}
+}
+
+// The owner of a source must match the placement the writer used for its
+// entries, and computing it must not allocate.
+func TestAdjacencyOwnerMatchesPlacement(t *testing.T) {
+	var shards []distribution.Shard
+	starts := []distribution.KeyspacePoint{{}, {0x40}, {0x80}, {0xc0}}
+	for i, start := range starts {
+		end := distribution.KeyspaceEnd{Max: true}
+		if i+1 < len(starts) {
+			end = distribution.KeyspaceEnd{Point: starts[i+1]}
+		}
+		shards = append(shards, distribution.Shard{
+			ID: distribution.ShardID(fmt.Sprint("s", i)), AllocationGeneration: distribution.ShardAllocationGeneration(i + 1),
+			Range: distribution.KeyRange{Start: start, End: end}, Epoch: 1, Leaders: []distribution.EndpointID{"x"},
+		})
+	}
+	manifest, err := distribution.NewManifest("adjacency", 1, shards)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := graphAdjacency{ready: true, manifest: manifest, bits: distribution.DefaultVirtualBucketBits, base: 3}
+	mapper := distribution.NewNativeMapperWithBucketBits(1, a.bits)
+	seen := make(map[int]bool)
+	for _, n := range []uint32{0, 1, 2, 9, 10, 99, 100, 12345, 1 << 31, 4294967295} {
+		v, err := distribution.NewNumber(fmt.Sprint(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		point, err := mapper.PointFor([]distribution.Scalar{v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, ok := manifest.ResolvePointTarget(point)
+		got, err := a.owner(n)
+		if !ok || err != nil || got != a.base+want.ManifestOrdinal {
+			t.Fatalf("owner(%d) = %d,%v want %d", n, got, err, a.base+want.ManifestOrdinal)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 2 {
+		t.Fatal("sources did not spread across owners")
+	}
+	if allocs := testing.AllocsPerRun(1000, func() { _, _ = a.owner(4294967295) }); allocs != 0 {
+		t.Fatalf("owner allocated %.1f times", allocs)
 	}
 }

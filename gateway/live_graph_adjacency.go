@@ -111,7 +111,8 @@ func (a *graphAdjacency) owner(n uint32) (int, error) {
 		return a.base, nil
 	}
 	var digits [10]byte
-	var tuple [16]byte
+	// The encoder reserves 12 bytes plus one per digit pair up front.
+	var tuple [24]byte
 	key, ok := orderedkey.AppendNumber(tuple[:0], strconv.AppendUint(digits[:0], uint64(n), 10), orderedkey.Ascending)
 	if !ok {
 		return 0, ErrReplicatedRoute
