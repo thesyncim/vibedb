@@ -18,6 +18,10 @@ type AsOfReadCut struct {
 	undoBytes uint64
 	// undoLimit overrides MaxAsOfUndoBytes when nonzero.
 	undoLimit uint64
+	// undo indexes, for an artifact export, the earliest change above at of
+	// every key; undoIndexed reports whether it describes the pinned views.
+	undo        []asOfUndoEntry
+	undoIndexed bool
 }
 
 // ArmAsOf arms the group's before-image window and returns its floor. A
@@ -103,6 +107,7 @@ func (cut *AsOfReadCut) admitLocked(m *Machine) error {
 func (cut *AsOfReadCut) pinLocked(window *beforeImageWindow) error {
 	cut.views = cut.views[:0]
 	cut.undoBytes = 0
+	cut.undoIndexed = false
 	held := window.segments
 	held.mu.Lock()
 	defer held.mu.Unlock()
@@ -264,6 +269,10 @@ func (cut *AsOfReadCut) Close() error {
 		cut.views[i] = beforeImageView{}
 	}
 	cut.views = cut.views[:0]
+	// The index aliases the unpinned segments: drop the references.
+	clear(cut.undo)
+	cut.undo = cut.undo[:0]
+	cut.undoIndexed = false
 	cut.at = hlc.Timestamp{}
 	return cut.data.Close()
 }

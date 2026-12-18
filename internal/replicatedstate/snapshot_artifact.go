@@ -115,6 +115,11 @@ type SnapshotArtifactOptions struct {
 	// block compression whenever it reduces wire size. Readers decompress
 	// flagged chunks transparently.
 	CompressLZ4 bool
+	// AsOf, when set, rewinds every user relation to the cut's timestamp
+	// with its pinned before-images. The cut must cover the snapshot: same
+	// binding and relation manifest, applied at or after it. System and
+	// capture rows and the state envelope still describe the snapshot.
+	AsOf *AsOfReadCut
 }
 
 // ValidateSnapshotArtifactOptions validates deterministic artifact framing
@@ -409,6 +414,11 @@ func WriteSnapshotArtifact(
 	if err != nil {
 		return SnapshotArtifactManifest{}, err
 	}
+	if options.AsOf != nil {
+		if err := options.AsOf.checkArtifactSnapshot(snapshot); err != nil {
+			return SnapshotArtifactManifest{}, err
+		}
+	}
 	payload := options.PayloadBuffer
 	if payload == nil {
 		payload = make([]byte, 0, target)
@@ -484,7 +494,14 @@ func WriteSnapshotArtifact(
 			return SnapshotArtifactManifest{}, err
 		}
 		before := writer.userRows
-		if err := writer.writeTable(SnapshotArtifactUser, user.RangeRaw); err != nil {
+		rows := user.RangeRaw
+		if options.AsOf != nil {
+			if undo := options.AsOf.artifactUndo(relation.id); len(undo) != 0 {
+				rewind := &asOfRelationRange{base: user.RangeRaw, undo: undo}
+				rows = rewind.rangeRows
+			}
+		}
+		if err := writer.writeTable(SnapshotArtifactUser, rows); err != nil {
 			return SnapshotArtifactManifest{}, err
 		}
 		relations[i].Rows = writer.userRows - before
