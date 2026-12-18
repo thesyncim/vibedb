@@ -41,6 +41,11 @@ type ReplicatedGraphProbe struct {
 	limit, probes int
 	count         uint32
 	counting      bool
+	// Adjacency lane scratch: the source key range and decoded layout.
+	prefix, end [24]byte
+	span        int
+	layout      adjacencyLayout
+	adjacent    func([]byte, []byte) error
 }
 
 var errPageFull = errors.New("vibedb: graph page full")
@@ -71,14 +76,8 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 	if err != nil || !match {
 		return err
 	}
-	if len(p.out)+p.pending+p.projection.Width() > p.limit {
-		// Resume at the first unread key, inclusive. The storage iterator
-		// lends the key only until the callback returns.
-		if len(key) == 0 || len(key) > len(p.key) {
-			return ErrReplicatedApplyMismatch
-		}
-		p.nextLen = copy(p.key[:], key)
-		return errPageFull
+	if err := p.reserve(key); err != nil {
+		return err
 	}
 	raw, ok, err := p.schema.RawField(p.target, doc)
 	if err != nil {
@@ -95,6 +94,26 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 	if err != nil {
 		return err
 	}
+	p.emit(id, weight, edge)
+	return nil
+}
+
+// reserve stops the page before an edge that does not fit. The resume key is
+// the first unread key, inclusive. The storage iterator lends the key only
+// until the callback returns.
+func (p *ReplicatedGraphProbe) reserve(key []byte) error {
+	if len(p.out)+p.pending+p.projection.Width() <= p.limit {
+		return nil
+	}
+	if len(key) == 0 || len(key) > len(p.key) {
+		return ErrReplicatedApplyMismatch
+	}
+	p.nextLen = copy(p.key[:], key)
+	return errPageFull
+}
+
+// emit appends one projected edge in the packed page layout.
+func (p *ReplicatedGraphProbe) emit(id uint32, weight uint64, edge int64) {
 	if p.projection.Blocks {
 		p.out = binary.LittleEndian.AppendUint64(p.out, weight)
 		binary.LittleEndian.PutUint32(p.records[p.pending:], id)
@@ -106,7 +125,7 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 		if p.pending == 8*(p.projection.Width()-8) {
 			p.flushRecords()
 		}
-		return nil
+		return
 	}
 	p.out = binary.LittleEndian.AppendUint32(p.out, id)
 	if p.projection.Weight != 0 {
@@ -115,7 +134,6 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 	if p.projection.Edge != 0 {
 		p.out = binary.LittleEndian.AppendUint64(p.out, uint64(edge))
 	}
-	return nil
 }
 
 // ReadGraphPageInto reads only the pinned publication. Vertex membership is a
@@ -132,6 +150,23 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	snap, ok := cut.Relation(id)
 	if !ok || snap == nil || !a.machine.OwnsDataReadCut(cut) {
 		return graphwalk.Page{}, ErrReplicatedApplyMismatch
+	}
+	layout, adjacent, err := a.graphAdjacency(cut, id, g)
+	if err != nil {
+		return graphwalk.Page{}, err
+	}
+	if adjacent {
+		p.pending, p.projection, p.layout = 0, g.Projection, layout
+		p.ctx, p.cut, p.relation, p.limit = ctx, cut, id, limit
+		p.counting, p.probes, p.out = false, 0, dst[:0]
+		defer func() {
+			p.projection = graphwalk.Projection{}
+			p.ctx, p.cut, p.out = nil, nil, nil
+			if cap(p.row) > 64<<10 {
+				p.row = nil
+			}
+		}()
+		return p.readAdjacency(ctx, g)
 	}
 	index, schema, err := a.graphIndex(cut, id, g)
 	if err != nil {

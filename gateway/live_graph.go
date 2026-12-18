@@ -39,6 +39,7 @@ type liveGraphPlan struct {
 	groups          []ReplicatedRoute
 	edgeBase        int
 	routeBytes      int64
+	adjacency       graphAdjacency
 }
 
 // One workspace per interested session, shared across statements and names.
@@ -60,6 +61,7 @@ type liveGraphCatalog struct {
 	counted        bool
 	frontier       graphwalk.Frontier
 	projection     graphwalk.Projection
+	adjacent       graphwalk.Probe // the route's adjacency probe, if covered
 	memoryMark     int64
 	cached         bool
 	src, dst, hops uint32
@@ -148,18 +150,34 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 	if p.edge.specName != p.vertex.specName {
 		n += p.edge.manifest.ShardCount()
 	}
+	adj, adjPrep := planAdjacency(snap, e, d)
+	if adj.ready && adjPrep.specName != p.vertex.specName && adjPrep.specName != p.edge.specName {
+		n += adjPrep.manifest.ShardCount()
+	}
 	const groupBytes = int64(unsafe.Sizeof(ReplicatedRoute{}) + ServingReplicaCount*unsafe.Sizeof(ReplicatedEndpoint{}) + 8)
 	p.routeBytes = int64(n) * groupBytes
 	if budget >= 0 && p.routeBytes >= budget {
 		return p, driver.ErrGraphLimit
 	}
 	p.groups = make([]ReplicatedRoute, 0, n)
-	for i, prep := range []*replicatedTableResolvePrep{&p.vertex, &p.edge} {
-		if i == 1 {
-			if prep.specName == p.vertex.specName {
-				break
-			}
+	preps := []*replicatedTableResolvePrep{&p.vertex, &p.edge, &adjPrep}
+	if !adj.ready {
+		preps = preps[:2]
+	}
+	for i, prep := range preps {
+		switch {
+		case i == 1 && prep.specName == p.vertex.specName:
+			continue
+		case i == 1:
 			p.edgeBase = len(p.groups)
+		case i == 2 && prep.specName == p.vertex.specName:
+			adj.base = 0
+			continue
+		case i == 2 && prep.specName == p.edge.specName:
+			adj.base = p.edgeBase
+			continue
+		case i == 2:
+			adj.base = len(p.groups)
 		}
 		if prep.manifest == nil || prep.manifest.ShardCount() == 0 {
 			return p, ErrReplicatedRoute
@@ -173,6 +191,7 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 			p.groups = append(p.groups, route)
 		}
 	}
+	p.adjacency = adj
 	return p, nil
 }
 
@@ -481,12 +500,23 @@ func (g *liveGraphCatalog) walk(ctx context.Context, src, dst uint32) (uint32, b
 		depth++
 		for end := len(w.Queue); head < end; {
 			stop := min(head+graphwalk.Batch, end)
+			if g.plan.adjacency.ready {
+				found, err := g.expandOwners(ctx, w.Queue[head:stop], dst)
+				if err != nil {
+					return 0, false, err
+				}
+				if found {
+					return depth, true, nil
+				}
+				head = stop
+				continue
+			}
 			probe.IDs = g.ids[:0]
 			for _, v := range w.Queue[head:stop] {
 				probe.IDs = binary.LittleEndian.AppendUint32(probe.IDs, v)
 			}
 			head = stop
-			for i := g.plan.edgeBase; i < len(g.plan.groups); i++ {
+			for i := g.plan.edgeBase; i < g.plan.edgeBase+g.plan.edge.manifest.ShardCount(); i++ {
 				found, err := g.expand(ctx, i, probe, dst)
 				if err != nil {
 					return 0, false, err
@@ -536,10 +566,12 @@ func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint
 	p.Blocks = p.Weight != 0
 	p.Predicate = g.plan.edges.Predicate
 	g.projection = p
+	g.adjacent = g.plan.adjacency.project(schema, p)
 	defer func() {
 		g.answer.parallel = false
 		g.answer.first = false
 		g.projection = graphwalk.Projection{}
+		g.adjacent = graphwalk.Probe{}
 		g.req.GraphRead = graphwalk.Probe{}
 	}()
 	if hit, err := g.repeat(ctx, q); err != nil {
@@ -556,6 +588,9 @@ func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint
 }
 
 func (g *liveGraphCatalog) ExpandRoute(ctx context.Context, id uint32) error {
+	if g.adjacent.Target != 0 {
+		return g.expandAdjacent(ctx, id)
+	}
 	a := &g.answer
 	if a.parallel {
 		if g.s.flag.Canceled() {
@@ -568,7 +603,7 @@ func (g *liveGraphCatalog) ExpandRoute(ctx context.Context, id uint32) error {
 		}
 		a.first = false
 	}
-	for i := g.plan.edgeBase; i < len(g.plan.groups); i++ {
+	for i := g.plan.edgeBase; i < g.plan.edgeBase+g.plan.edge.manifest.ShardCount(); i++ {
 		probe := g.plan.edges
 		probe.Projection = g.projection
 		probe.IDs = binary.LittleEndian.AppendUint32(g.ids[:0], id)

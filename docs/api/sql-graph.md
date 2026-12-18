@@ -167,6 +167,33 @@ The gateway keeps one page at a time. Each shard's index lookup must fit
 its own work budget. A full-range vertex count uses table metadata. A split
 range checks ownership as it scans the physical rows.
 
+### Read each stop's services from one owner
+
+Without further help, a stop's departures can sit on every edge shard. A
+non-unique global index on the source column places each service by its
+origin instead. Its locator must hold the service ID and the destination.
+Add the weight columns your routes use, such as `minutes`. The catalog
+descriptor looks like this:
+
+```go
+IndexDescriptor{Table: "services", Name: "adjacency", Relation: "services__adjacency",
+    Paths: []string{"/origin"}, LocatorPaths: []string{"/id", "/destination", "/minutes"},
+    PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady}
+```
+
+Place the relation in the vertex distribution to keep a stop and its
+departures in one group, or in the edge distribution. Each insert, update and
+delete changes the index entry in the same distributed transaction as the row.
+Hop counts group each batch of 64 stops by owner. Routes read one owner per
+settled stop. The owner decodes destinations, weights and service IDs from
+the entry key. Graphs with an edge predicate, and routes with a text filter or
+a weight outside the locator, keep the per-shard fan-out. Both lanes return
+the same rows.
+
+[`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go)
+compares both lanes on random graphs with parallel services and equal costs.
+With two edge shards, routes need half the edge reads and half the time.
+
 The [replicated test](../../gateway/live_graph_test.go) changes a route,
 drops an edge, follows a continuation across TLS and exercises a concurrent
 write and an unavailable owner.
