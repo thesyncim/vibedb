@@ -26,13 +26,35 @@ func (s *fencedSource) ApplyNormal(raftmodel.ApplyMeta, []byte) (raftmodel.Publi
 	return raftmodel.Publication{}, s.refusal
 }
 
+// fencedBatchSource is fencedSource on the production batch lane.
+type fencedBatchSource struct {
+	*fencedSource
+}
+
+func (s fencedBatchSource) ApplyNormalBatch(entries []raftmodel.NormalApply, witnesses [][32]byte) (int, raftmodel.Publication, error) {
+	clear(witnesses[:min(len(entries), len(witnesses))])
+	s.attempts++
+	return 0, raftmodel.Publication{}, s.refusal
+}
+
+func (s fencedBatchSource) ApplyNormalBatchWithCompletions(
+	entries []raftmodel.NormalApply, witnesses [][32]byte, completions *raftmodel.NormalApplyBatchCompletions,
+) (int, raftmodel.Publication, error) {
+	completions.Reset()
+	return s.ApplyNormalBatch(entries, witnesses)
+}
+
 var errFencedDeferred = errors.Join(replicatedstate.ErrSchemaTransitionPending, raftmodel.ErrApplyDeferred)
 
-func fenceMember(t *testing.T, c *liveCluster, m *liveMember, refusal error) *fencedSource {
+func fenceMember(t *testing.T, c *liveCluster, m *liveMember, refusal error, batch bool) *fencedSource {
 	t.Helper()
 	c.drain(m)
 	source := &fencedSource{StateMachine: m.runtime.apply, refusal: refusal}
-	if err := m.runtime.node.ReplaceStateMachine(source); err != nil {
+	var machine raftmodel.StateMachine = source
+	if batch {
+		machine = fencedBatchSource{source}
+	}
+	if err := m.runtime.node.ReplaceStateMachine(machine); err != nil {
 		t.Fatalf("member %d fence source: %v", m.id, err)
 	}
 	return source
@@ -90,8 +112,8 @@ func TestPipelinedSchemaHoldSurvivesElectionDuringRollingActivation(t *testing.T
 			t.Fatalf("member %d applied %d before fence, leader %d", m.id, got.Applied, cut.Applied)
 		}
 	}
-	sourceB := fenceMember(t, c, b, errFencedDeferred)
-	sourceC := fenceMember(t, c, cMember, errFencedDeferred)
+	sourceB := fenceMember(t, c, b, errFencedDeferred, true)
+	sourceC := fenceMember(t, c, cMember, errFencedDeferred, false)
 
 	// The activated leader is partitioned (as under host load), so a fenced
 	// member wins the election: its own empty entry is held locally while
@@ -188,7 +210,7 @@ func TestPipelinedSchemaFenceRefusalStaysTerminal(t *testing.T) {
 	c := newLiveCluster(t, 202)
 	c.elect()
 	follower := c.members[1]
-	fenceMember(t, c, follower, replicatedstate.ErrSchemaTransitionPending)
+	fenceMember(t, c, follower, replicatedstate.ErrSchemaTransitionPending, true)
 	if _, err := c.members[0].runtime.ProposeClockTick(); err != nil {
 		t.Fatal(err)
 	}

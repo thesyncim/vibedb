@@ -42,7 +42,8 @@ type dynamicSchemaOwner struct {
 	// fenced source's answer; neutralTarget is the target's publication.
 	neutral          bool
 	neutralIndex     uint64
-	neutralSourceErr error
+	neutralSourceErr error // nil while every source answer was a deferral
+	neutralQuiesced  bool
 	neutralTarget    raftmodel.Publication
 	neutralTargetErr error
 }
@@ -80,11 +81,30 @@ func (o *dynamicSchemaOwner) ProposeSchemaTransition(_ context.Context, _ raftse
 		return err
 	}
 	o.neutralIndex = noop
-	_, o.neutralSourceErr = o.apply.ApplyNormal(raftmodel.ApplyMeta{Index: noop, Term: noopTerm, Type: kind}, nil)
+	if _, err := o.apply.ApplyNormal(raftmodel.ApplyMeta{Index: noop, Term: noopTerm, Type: kind}, nil); !errors.Is(err, raftmodel.ErrApplyDeferred) {
+		o.neutralSourceErr = fmt.Errorf("source right after transition: %w", err)
+	}
 	return nil
 }
 
 func (o *dynamicSchemaOwner) QuiesceCommittedSchemaGeneration(context.Context, raftmember.GroupKey, []byte) error {
+	if o.neutralIndex != 0 && o.neutralSourceErr == nil {
+		// The entry can reach the source at any point up to quiescence,
+		// including after the target catalog was published.
+		meta := raftmodel.ApplyMeta{Index: o.neutralIndex, Term: 3, Type: pb.EntryNormal}
+		if _, err := o.apply.ApplyNormal(meta, nil); !errors.Is(err, raftmodel.ErrApplyDeferred) {
+			o.neutralSourceErr = fmt.Errorf("source after catalog publish: %w", err)
+		} else {
+			var completions raftmodel.NormalApplyBatchCompletions
+			_, _, err = o.apply.ApplyNormalBatchWithCompletions(
+				[]raftmodel.NormalApply{{Meta: meta}}, make([][32]byte, 1), &completions,
+			)
+			if !errors.Is(err, raftmodel.ErrApplyDeferred) {
+				o.neutralSourceErr = fmt.Errorf("source batch after catalog publish: %w", err)
+			}
+		}
+	}
+	o.neutralQuiesced = o.neutralIndex != 0
 	return errors.Join(o.apply.Close(), o.db.Close())
 }
 
@@ -340,8 +360,8 @@ func TestRF3SchemaActivationAppliesNeutralEntryDeferredBySource(t *testing.T) {
 	if err := activator.Activate(t.Context(), install, authorization, installation, ""); err != nil {
 		t.Fatalf("activation with a committed neutral suffix: %v", err)
 	}
-	if owner.neutralIndex == 0 || !errors.Is(owner.neutralSourceErr, raftmodel.ErrApplyDeferred) {
-		t.Fatalf("fenced source answered the neutral entry with %v, want deferral", owner.neutralSourceErr)
+	if owner.neutralIndex == 0 || !owner.neutralQuiesced || owner.neutralSourceErr != nil {
+		t.Fatalf("fenced source did not defer the neutral entry: %v", owner.neutralSourceErr)
 	}
 	if owner.neutralTargetErr != nil || owner.neutralTarget.Applied != owner.neutralIndex ||
 		owner.apply.Applied() != owner.neutralIndex {
