@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -20,8 +19,6 @@ const (
 	rf3BackupClosureWaitBudget   = 500 * time.Millisecond
 	rf3BackupClosurePollInterval = 10 * time.Millisecond
 )
-
-var errRF3BackupPostCutMutation = errors.New("vibedb-shard: rows mutated after requested backup snapshot timestamp")
 
 func (a *rf3SchemaActivator) currentBackupApply(group raftmember.GroupKey) *sqldriver.ReplicatedApply {
 	if a == nil {
@@ -61,10 +58,11 @@ func rf3BackupClockReader(
 }
 
 // rf3BackupAsOfSnapshotReader captures an exact HLC-consistent backup snapshot
-// cut at request.SnapshotTimestamp. It fails closed whenever the group's closed
-// timestamp has not reached SnapshotTimestamp, when the before-image window is
-// disarmed or pruned past SnapshotTimestamp, or when rows were mutated strictly
-// after SnapshotTimestamp; it never silently falls back to latest state.
+// cut at request.SnapshotTimestamp: the latest linearizable snapshot plus the
+// before-images that rewind it to SnapshotTimestamp. It fails closed whenever
+// the group's closed timestamp has not reached SnapshotTimestamp or the
+// before-image window is disarmed or pruned past it; it never silently falls
+// back to latest state.
 func rf3BackupAsOfSnapshotReader(
 	owners *raftservice.ExecutionOwners,
 	activator *rf3SchemaActivator,
@@ -116,60 +114,34 @@ func rf3BackupAsOfSnapshotReader(
 			}, nil
 		}
 
-		// CommitClock advanced past request.SnapshotTimestamp: prove via the
-		// before-image window that history covers SnapshotTimestamp and that no
-		// user rows were mutated strictly above SnapshotTimestamp.
+		// CommitClock advanced past request.SnapshotTimestamp. Pin the
+		// before-image window at or after the snapshot's applied index: the
+		// export rewinds every change above SnapshotTimestamp, so a
+		// transaction released here after the cut, or still prepared, is
+		// absent, exactly as on every group still holding it prepared.
 		floor, armed := apply.AsOfFloor()
-		if !armed {
+		if !armed || request.SnapshotTimestamp.Less(floor) {
 			_ = cut.Close()
-			return nil, &replicatedstate.AsOfHistoryUnavailableError{
-				Requested: request.SnapshotTimestamp,
-				Floor:     pub.CommitClock,
+			if !armed {
+				floor = pub.CommitClock
 			}
-		}
-		if request.SnapshotTimestamp.Less(floor) {
-			_ = cut.Close()
 			return nil, &replicatedstate.AsOfHistoryUnavailableError{
 				Requested: request.SnapshotTimestamp,
 				Floor:     floor,
 			}
 		}
-
-		var asOfCut replicatedstate.AsOfReadCut
-		if err := apply.DataReadCutAsOfInto(nil, request.SnapshotTimestamp, pub.Applied, &asOfCut); err != nil {
+		asOf := new(replicatedstate.AsOfReadCut)
+		if err := apply.DataReadCutAsOfInto(nil, request.SnapshotTimestamp, pub.Applied, asOf); err != nil {
 			_ = cut.Close()
 			return nil, err
 		}
-		mutated := false
-		for relID := replication.RelationID(1); int(relID) <= snapshot.RelationCount(); relID++ {
-			visitErr := asOfCut.ForEachUndoAbove(relID, func(_, _ []byte, _ bool) error {
-				mutated = true
-				return errRF3BackupPostCutMutation
-			})
-			if visitErr != nil {
-				_ = asOfCut.Close()
-				_ = cut.Close()
-				if errors.Is(visitErr, errRF3BackupPostCutMutation) {
-					return nil, &replicatedstate.AsOfHistoryUnavailableError{
-						Requested: request.SnapshotTimestamp,
-						Floor:     pub.CommitClock,
-					}
-				}
-				return nil, visitErr
-			}
-		}
-		_ = asOfCut.Close()
-		if mutated {
-			_ = cut.Close()
-			return nil, &replicatedstate.AsOfHistoryUnavailableError{
-				Requested: request.SnapshotTimestamp,
-				Floor:     pub.CommitClock,
-			}
-		}
 		return &clusterbackupservice.AsOfSnapshotCut{
 			Snapshot:     snapshot,
+			AsOf:         asOf,
 			CutTimestamp: pub.CommitClock,
-			CloseFunc:    cut.Close,
+			CloseFunc: func() error {
+				return errors.Join(asOf.Close(), cut.Close())
+			},
 		}, nil
 	}
 }

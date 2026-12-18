@@ -30,6 +30,17 @@ func (writer artifactHashWriter) Write(raw []byte) (int, error) {
 func ExportLinearizableGroupCut(destination io.Writer, snapshot *replicatedstate.ReadSnapshot,
 	group raftmember.GroupKey, sourceMember uint64, chunkBytes int, payloadBuffer []byte,
 ) (GroupCut, replicatedstate.SnapshotArtifactManifest, error) {
+	return ExportGroupCutAsOf(destination, snapshot, nil, group, sourceMember, chunkBytes, payloadBuffer)
+}
+
+// ExportGroupCutAsOf is ExportLinearizableGroupCut with every user relation
+// rewound to asOf's timestamp, so the artifact holds no change committed
+// after it. A nil asOf exports the snapshot as it is. Repeated exports over
+// the same pinned snapshot and cut are byte-identical.
+func ExportGroupCutAsOf(destination io.Writer, snapshot *replicatedstate.ReadSnapshot,
+	asOf *replicatedstate.AsOfReadCut,
+	group raftmember.GroupKey, sourceMember uint64, chunkBytes int, payloadBuffer []byte,
+) (GroupCut, replicatedstate.SnapshotArtifactManifest, error) {
 	if destination == nil || snapshot == nil || !validGroup(group) || sourceMember == 0 {
 		return GroupCut{}, replicatedstate.SnapshotArtifactManifest{}, ErrArtifactEvidence
 	}
@@ -47,6 +58,7 @@ func ExportLinearizableGroupCut(destination io.Writer, snapshot *replicatedstate
 		TargetChunkBytes: chunkBytes,
 		PayloadBuffer:    payloadBuffer[:0],
 		CompressLZ4:      true,
+		AsOf:             asOf,
 	}
 	if err := replicatedstate.ValidateSnapshotArtifactOptions(options); err != nil {
 		return GroupCut{}, replicatedstate.SnapshotArtifactManifest{}, err

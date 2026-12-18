@@ -133,10 +133,25 @@ durable backup for recovery beyond this window.
 ## Backup at a timestamp
 
 The [backup reader](../../cmd/vibedb-shard/rf3_backup_consistent.go)
-can export a group whose clock passed the cut only if history proves
-that no later user change needs undo. In the example above, a query at
-15 can return Ada while an export at 15 must fail because the row was
-renamed and deleted. Missing history also prevents the export.
+exports a group whose clock passed the cut by rewinding it. It pins the
+latest snapshot and an as-of cut at the same or a later applied index.
+The [artifact writer](../../internal/replicatedstate/as_of_artifact.go)
+then merges each relation's rows with the earliest before-image above
+the cut, in key order. In the example above, an export at 15 contains
+Ada even though the row was later renamed and deleted.
+
+The rewind indexes the pinned records once per cut, without copying
+keys or values. Both export passes reuse that index, so they produce
+identical bytes, and rows stream without allocation. The rewind refuses
+when the window floor is above the cut or the records exceed
+`MaxAsOfArtifactUndoBytes`, the window's 64 MiB budget. It never falls
+back to latest state.
+
+Only user relations, including global index relations, are rewound.
+System rows, capture rows and the state envelope still describe the
+pinned snapshot. Restore drops prepared state, so a transaction that
+committed after the cut, or is still prepared, is absent from every
+group.
 
 See [backup and restore](../operations/backup-restore.md) and the
 [gateway timestamp propagation test](../../gateway/as_of_test.go).
@@ -147,6 +162,7 @@ See [backup and restore](../operations/backup-restore.md) and the
 | --- | --- | --- |
 | Window, pool, floor, bounds, staging | [before_images.go](../../internal/replicatedstate/before_images.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
 | As-of cut and point lookup | [as_of_read.go](../../internal/replicatedstate/as_of_read.go), [data_read.go](../../internal/replicatedstate/data_read.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
+| Rewound backup artifact | [as_of_artifact.go](../../internal/replicatedstate/as_of_artifact.go) | [as_of_artifact_test.go](../../internal/replicatedstate/as_of_artifact_test.go) |
 | Apply hooks | [apply.go](../../internal/replicatedstate/apply.go), [apply_batch.go](../../internal/replicatedstate/apply_batch.go) | [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go) |
 
 The history tests release a later transaction first, then check reads

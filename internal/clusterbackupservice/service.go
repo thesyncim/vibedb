@@ -36,10 +36,15 @@ type AsOfSnapshotRequest struct {
 	SnapshotTimestamp hlc.Timestamp
 }
 
-// AsOfSnapshotCut owns a pinned ReadSnapshot captured at SnapshotTimestamp
-// together with its verified CutTimestamp (>= SnapshotTimestamp).
+// AsOfSnapshotCut owns a pinned ReadSnapshot captured at or after
+// SnapshotTimestamp together with its verified CutTimestamp (>=
+// SnapshotTimestamp). When the snapshot holds changes above
+// SnapshotTimestamp, AsOf pins the before-images that rewind every user
+// relation to it; the export then contains no change committed after
+// SnapshotTimestamp. CloseFunc releases both.
 type AsOfSnapshotCut struct {
 	Snapshot     *replicatedstate.ReadSnapshot
+	AsOf         *replicatedstate.AsOfReadCut
 	CutTimestamp hlc.Timestamp
 	CloseFunc    func() error
 }
@@ -310,6 +315,7 @@ func (service *Service) serveConsistentV2(
 	}
 
 	var snapshot *replicatedstate.ReadSnapshot
+	var asOf *replicatedstate.AsOfReadCut
 	var cutTimestamp hlc.Timestamp
 	var closeCut func() error
 
@@ -361,6 +367,7 @@ func (service *Service) serveConsistentV2(
 			return clusterbackup.ErrConsistentTimestamp
 		}
 		snapshot = asOfCut.Snapshot
+		asOf = asOfCut.AsOf
 		cutTimestamp = asOfCut.CutTimestamp
 		closeCut = asOfCut.Close
 	}
@@ -370,7 +377,7 @@ func (service *Service) serveConsistentV2(
 		}
 	}()
 
-	groupCut, _, err := clusterbackup.ExportLinearizableGroupCut(io.Discard, snapshot, request.Group,
+	groupCut, _, err := clusterbackup.ExportGroupCutAsOf(io.Discard, snapshot, asOf, request.Group,
 		request.SourceMember, service.options.ChunkBytes, workspace)
 	if err != nil {
 		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
@@ -390,7 +397,7 @@ func (service *Service) serveConsistentV2(
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
 	streamDst := clusterbackup.ThrottleWriter(ctx, &writer, service.limiter)
-	replayed, _, err := clusterbackup.ExportLinearizableGroupCut(streamDst, snapshot, request.Group,
+	replayed, _, err := clusterbackup.ExportGroupCutAsOf(streamDst, snapshot, asOf, request.Group,
 		request.SourceMember, service.options.ChunkBytes, workspace)
 	if err != nil || replayed != groupCut {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
