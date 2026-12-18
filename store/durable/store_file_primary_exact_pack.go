@@ -116,13 +116,18 @@ func drainExactPackStaged(
 	return nil
 }
 
-// stageExactPage keeps transaction pages as values. The general graph sink
-// returns an interface, which would allocate a page wrapper on every stage.
+// Keep transaction pages as values. The general graph sink returns an
+// interface, which would allocate a page wrapper on every stage.
+type exactTransactionSink interface {
+	storeio.PrimaryGraphBuildSink
+	Allocate(kind storeio.PageKind, length uint32, logicalID uint64) (storeio.TransactionPage, error)
+}
+
 func stageExactPage(
 	sink storeio.PrimaryGraphBuildSink, kind storeio.PageKind, extent uint32,
 	fill func([]byte, uint64) ([]byte, error),
 ) (storeio.PageRef, error) {
-	if tx, ok := sink.(*storeio.WriteTransaction); ok {
+	if tx, ok := sink.(exactTransactionSink); ok {
 		page, err := tx.Allocate(kind, extent, 0)
 		if err != nil {
 			return storeio.PageRef{}, err
