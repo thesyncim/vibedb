@@ -202,12 +202,12 @@ func (w *graphWalk) expand(id uint32) error {
 			if m.remove {
 				continue
 			}
-			from, err := graphEndpoint(source, m.document)
+			from, err := graphEndpoint(source, m.document())
 			if err != nil {
 				return err
 			}
 			if from == id {
-				if err := w.accept(m.document); err != nil {
+				if err := w.accept(m.document()); err != nil {
 					return err
 				}
 			}

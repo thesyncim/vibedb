@@ -424,7 +424,7 @@ func transactionUniqueImage(
 		affected[key] = struct{}{}
 		mutation := state.pending[key]
 		if mutation != nil && !mutation.remove {
-			final[key] = mutation.document
+			final[key] = mutation.document()
 		}
 	}
 	for i := range staged {

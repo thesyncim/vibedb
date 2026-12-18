@@ -231,7 +231,7 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) {
 		return
 	}
 	for i := mark.orderLen; i < len(state.order); i++ {
-		if m := state.pending[state.order[i]]; m != nil && cap(m.document) <= 2048 && len(state.reusable) < 32 {
+		if m := state.pending[state.order[i]]; m.reusableMutation() && len(state.reusable) < 32 {
 			state.reusable = append(state.reusable, m)
 		}
 		delete(state.pending, state.order[i])
@@ -249,13 +249,8 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) {
 			continue
 		}
 		entry.existed = previous.existed
-		entry.remove = previous.remove
 		entry.conflictRevision = previous.conflictRevision
-		if previous.remove {
-			entry.document = nil
-		} else {
-			entry.document = append(entry.document[:0], previous.document...)
-		}
+		state.setMutationDocument(entry, previous.document(), previous.remove)
 	}
 	state.stagedBytes = mark.stagedBytes
 	// High-water admission fields are intentionally left alone: ROLLBACK TO
@@ -270,8 +265,8 @@ func cloneTxMutation(src *txMutation) *txMutation {
 		remove: src.remove, existed: src.existed,
 		conflictRevision: src.conflictRevision,
 	}
-	if len(src.document) != 0 {
-		dst.document = append([]byte(nil), src.document...)
+	if len(src.document()) != 0 {
+		dst.bytes = append([]byte(nil), src.document()...)
 	}
 	return dst
 }

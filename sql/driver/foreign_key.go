@@ -997,7 +997,7 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 			if m.remove {
 				return nil, false, nil
 			}
-			return m.document, true, nil
+			return m.document(), true, nil
 		}
 	}
 	if p.memory != nil {
@@ -1151,7 +1151,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 					continue
 				}
 			}
-			matched, err := docMatches(m.document)
+			matched, err := docMatches(m.document())
 			if err != nil {
 				return false, err
 			}
@@ -1356,12 +1356,12 @@ func (p *fkMutationPlan) findReferencingChildren(
 					continue
 				}
 			}
-			ok, err := docMatches(m.document)
+			ok, err := docMatches(m.document())
 			if err != nil {
 				return nil, err
 			}
 			if ok {
-				matched = append(matched, fkMatchedRow{key: k, doc: bytes.Clone(m.document)})
+				matched = append(matched, fkMatchedRow{key: k, doc: bytes.Clone(m.document())})
 			}
 		}
 	}
@@ -2340,7 +2340,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 			if m == nil {
 				continue
 			}
-			plan.recordEdit(name, key, nil, m.document, m.remove, true)
+			plan.recordEdit(name, key, nil, m.document(), m.remove, true)
 		}
 	}
 
@@ -2396,7 +2396,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 					continue
 				}
 				if !m.remove {
-					newVals, newNull, err := extractFKRawValues(m.document, refPtrs, newBuf[:0])
+					newVals, newNull, err := extractFKRawValues(m.document(), refPtrs, newBuf[:0])
 					if err != nil {
 						return err
 					}

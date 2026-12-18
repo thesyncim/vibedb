@@ -401,9 +401,9 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 					entry.remove = prev.remove
 					entry.conflictRevision = prev.conflictRevision
 					if prev.remove {
-						entry.document = nil
+						entry.bytes = nil
 					} else {
-						entry.document = append([]byte(nil), prev.document...)
+						entry.bytes = append([]byte(nil), prev.document()...)
 					}
 				}
 			}
@@ -1268,7 +1268,7 @@ func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error
 				if m.remove {
 					return nil
 				}
-				return visit(ks, m.document)
+				return visit(ks, m.document())
 			}
 			return visit(ks, doc)
 		}); err != nil {
@@ -1280,7 +1280,7 @@ func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error
 		if m == nil || m.remove || (m.existed && !state.truncated) {
 			continue
 		}
-		if err := visit(key, m.document); err != nil {
+		if err := visit(key, m.document()); err != nil {
 			return err
 		}
 	}
@@ -3741,7 +3741,7 @@ func (d *database) buildTxDDLStorageLocked(
 						if m.remove {
 							return nil
 						}
-						return emitDoc(ks, m.document)
+						return emitDoc(ks, m.document())
 					}
 					docCopy := append([]byte(nil), document...)
 					if recomputeGenerated {
@@ -3768,7 +3768,7 @@ func (d *database) buildTxDDLStorageLocked(
 					// Already emitted above during snapshot range.
 					continue
 				}
-				if err = emitDoc(key, m.document); err != nil {
+				if err = emitDoc(key, m.document()); err != nil {
 					break
 				}
 			}

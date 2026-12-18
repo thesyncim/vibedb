@@ -608,10 +608,10 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 			if mut == nil || (!mut.existed && mut.remove) {
 				continue
 			}
-			if mut.remove || len(mut.document) == 0 {
+			if mut.remove || len(mut.document()) == 0 {
 				e.deleteKeyLocked(k)
 			} else {
-				e.upsertDocLocked(k, mut.document)
+				e.upsertDocLocked(k, mut.document())
 			}
 		}
 		d.maybeFlushPGFTSEntryLocked(e, t)

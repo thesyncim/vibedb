@@ -242,7 +242,7 @@ func (q *localCursorPages) scan() error {
 				if change.remove {
 					return q.ctx.Err()
 				}
-				v = change.document
+				v = change.document()
 			}
 			return q.add(v)
 		})
@@ -263,7 +263,7 @@ func (q *localCursorPages) scanInserts(d *txTable, partial bool) error {
 				}
 				continue
 			}
-			if err := q.add(change.document); err != nil {
+			if err := q.add(change.document()); err != nil {
 				return err
 			}
 		}

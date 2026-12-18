@@ -789,7 +789,7 @@ func (c *conn) materializeTransactionLockedJoinSource(
 				if mutation.remove {
 					continue
 				}
-				if err := visit(dependency.name, []byte(key), mutation.document); err != nil {
+				if err := visit(dependency.name, []byte(key), mutation.document()); err != nil {
 					return err
 				}
 			}

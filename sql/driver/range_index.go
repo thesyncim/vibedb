@@ -933,10 +933,10 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 				if _, overridden := stagedByKey[k]; overridden {
 					continue
 				}
-				if mut == nil || mut.remove || len(mut.document) == 0 {
+				if mut == nil || mut.remove || len(mut.document()) == 0 {
 					continue
 				}
-				pk, dr, inc, err := extractRangeTuple(e, mut.document)
+				pk, dr, inc, err := extractRangeTuple(e, mut.document())
 				if err != nil {
 					e.mu.Unlock()
 					return err
@@ -988,10 +988,10 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 			livePending = livePending[:0]
 			for _, k := range state.order {
 				mut := state.pending[k]
-				if mut == nil || mut.remove || len(mut.document) == 0 {
+				if mut == nil || mut.remove || len(mut.document()) == 0 {
 					continue
 				}
-				if err := checkDoc(mut.document); err != nil {
+				if err := checkDoc(mut.document()); err != nil {
 					e.mu.Unlock()
 					return err
 				}
@@ -1215,10 +1215,10 @@ func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state 
 			if mut == nil || (!mut.existed && mut.remove) {
 				continue
 			}
-			if mut.remove || len(mut.document) == 0 {
+			if mut.remove || len(mut.document()) == 0 {
 				e.deleteKeyLocked(k)
 			} else {
-				e.upsertDocLocked(k, mut.document)
+				e.upsertDocLocked(k, mut.document())
 			}
 		}
 		d.maybeFlushRangeEntryLocked(e, t)
