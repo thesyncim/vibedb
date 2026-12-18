@@ -35,6 +35,7 @@ import (
 
 type liveRF3BundleShardSpec struct {
 	readAuthority bool
+	guest         *graphGuest
 	dist          distribution.DistributionName
 	shard         distribution.ShardID
 	allocGen      uint64
@@ -73,6 +74,11 @@ func startLiveRF3BundleShardGroup(
 	}
 
 	var runtimes [3]*raftmember.Runtime
+	var ids [3]raftmember.RuntimeIdentity
+	local, count := 0, 3
+	if spec.guest != nil {
+		local, count = spec.guest.member, 1
+	}
 	var reads [3]*sqldriver.ReplicatedApply
 	for member := 0; member < 3; member++ {
 		memberID := uint64(member + 1)
@@ -86,6 +92,11 @@ func startLiveRF3BundleShardGroup(
 			identity.ShardIncarnation[i] = byte(i+41) ^ spec.groupSalt
 			identity.GroupID[i] = byte(i+61) ^ spec.groupSalt
 			identity.StoreID[i] = byte(i+81) ^ spec.groupSalt ^ byte(memberID)
+		}
+		ids[member].StoreID = identity.StoreID
+		ids[member].NodeIncarnation = 1
+		if !spec.local(member) {
+			continue
 		}
 		key := raftstore.Key{ID: "live-rf3-parity-key", Wrapped: []byte("opaque-wrapped-key")}
 		for i := range key.Material {
@@ -198,6 +209,10 @@ func startLiveRF3BundleShardGroup(
 			_ = database.Close()
 			_ = wal.Close()
 		})
+		ids[member] = rt.Identity()
+		if spec.guest != nil && ids[member].NodeIncarnation != 1 {
+			t.Fatal("expected fresh WAL")
+		}
 		runtimes[member] = rt
 		g.bases[member] = base
 		reads[member] = apply
@@ -205,7 +220,7 @@ func startLiveRF3BundleShardGroup(
 	if spec.readAuthority {
 		configureGraphAuthority(t, runtimes)
 	}
-	g.group = runtimes[0].Identity().Group
+	g.group = ids[local].Group
 
 	members := make([]rafttransport.Member, 0, 3)
 	var peerTLS [3]*rafttransport.PeerTLS
@@ -221,7 +236,11 @@ func startLiveRF3BundleShardGroup(
 		peerTLS[member] = tlsAuth.profile(t, rafttransport.PeerIdentity{
 			TrustDomain: domain, Node: g.nodes[member],
 		})
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		raftAddrs[member] = spec.addr(member, 30000)
+		if !spec.local(member) {
+			continue
+		}
+		ln, err := net.Listen("tcp", raftAddrs[member])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,6 +266,9 @@ func startLiveRF3BundleShardGroup(
 	var peerCancels [3]context.CancelFunc
 
 	for member := 0; member < 3; member++ {
+		if !spec.local(member) {
+			continue
+		}
 		registry, err := rafttransport.NewStaticRegistryWithDirectory(g.nodes[member], members, peersDir, 1, limits)
 		if err != nil {
 			t.Fatal(err)
@@ -287,6 +309,9 @@ func startLiveRF3BundleShardGroup(
 		}}
 		pulses[member] = make(chan struct{}, 1)
 		metrics := new(raftservice.ProgressMetrics)
+		if spec.guest != nil {
+			spec.guest.metrics = append(spec.guest.metrics, metrics)
+		}
 		if err := metrics.ConfigureGroups(identities); err != nil {
 			t.Fatal(err)
 		}
@@ -351,6 +376,9 @@ func startLiveRF3BundleShardGroup(
 	}
 
 	for member := 0; member < 3; member++ {
+		if !spec.local(member) {
+			continue
+		}
 		peerCtx, cancel := context.WithCancel(context.Background())
 		peerCancels[member] = cancel
 		go func(m int, c context.Context) {
@@ -358,6 +386,9 @@ func startLiveRF3BundleShardGroup(
 		}(member, peerCtx)
 	}
 	for member := 0; member < 3; member++ {
+		if !spec.local(member) {
+			continue
+		}
 		select {
 		case <-g.peers[member].Started():
 		case <-time.After(5 * time.Second):
@@ -398,6 +429,10 @@ func startLiveRF3BundleShardGroup(
 	var rpcListeners [3]net.Listener
 	var rpcCancels [3]context.CancelFunc
 	for member := 0; member < 3; member++ {
+		g.rpcAddrs[member] = spec.addr(member, 31000)
+		if !spec.local(member) {
+			continue
+		}
 		srvTLS, err := shardservice.NewReplicatedServerTLS(peerTLS[member], []rafttransport.NodeID{gatewayNode})
 		if err != nil {
 			t.Fatal(err)
@@ -409,7 +444,7 @@ func startLiveRF3BundleShardGroup(
 		if err := srv.BindAuthorization(gate, nil); err != nil {
 			t.Fatal(err)
 		}
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		ln, err := net.Listen("tcp", g.rpcAddrs[member])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -449,13 +484,20 @@ func startLiveRF3BundleShardGroup(
 		}
 	})
 
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	waitLimit := 10 * time.Second
+	if spec.guest != nil {
+		waitLimit = time.Minute
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), waitLimit)
 	defer waitCancel()
 	elected := false
 	for waitCtx.Err() == nil {
 		okCount := 0
 		var leaderID, term uint64
 		for member := 0; member < 3; member++ {
+			if !spec.local(member) {
+				continue
+			}
 			st, probeErr := g.owners[member].Probe(waitCtx, g.group)
 			if probeErr == nil && st.Status.LeaderID != 0 {
 				if leaderID == 0 {
@@ -467,7 +509,7 @@ func startLiveRF3BundleShardGroup(
 				}
 			}
 		}
-		if okCount == 3 && leaderID != 0 {
+		if okCount == count && leaderID != 0 {
 			elected = true
 			break
 		}
@@ -477,8 +519,8 @@ func startLiveRF3BundleShardGroup(
 		t.Fatalf("shard %s/%s did not elect RF3 leader within timeout", spec.dist, spec.shard)
 	}
 
-	rt0 := runtimes[0].Identity()
-	auth0 := g.bases[0].Binding.Authority
+	rt0 := ids[local]
+	auth0 := g.bases[local].Binding.Authority
 	g.descriptor = ReplicatedShardDescriptor{
 		Distribution:         spec.dist,
 		Shard:                spec.shard,
@@ -502,8 +544,8 @@ func startLiveRF3BundleShardGroup(
 			{
 				Member:          1,
 				Node:            g.nodes[0],
-				StoreID:         runtimes[0].Identity().StoreID,
-				NodeIncarnation: runtimes[0].Identity().NodeIncarnation,
+				StoreID:         ids[0].StoreID,
+				NodeIncarnation: ids[0].NodeIncarnation,
 				Endpoint:        distribution.EndpointID(fmt.Sprintf("%s-a", spec.endpointPref)),
 				NativeEndpoint:  distribution.EndpointID(fmt.Sprintf("%s-native-a", spec.endpointPref)),
 				ControlEndpoint: distribution.EndpointID(fmt.Sprintf("%s-control-a", spec.endpointPref)),
@@ -511,8 +553,8 @@ func startLiveRF3BundleShardGroup(
 			{
 				Member:          2,
 				Node:            g.nodes[1],
-				StoreID:         runtimes[1].Identity().StoreID,
-				NodeIncarnation: runtimes[1].Identity().NodeIncarnation,
+				StoreID:         ids[1].StoreID,
+				NodeIncarnation: ids[1].NodeIncarnation,
 				Endpoint:        distribution.EndpointID(fmt.Sprintf("%s-b", spec.endpointPref)),
 				NativeEndpoint:  distribution.EndpointID(fmt.Sprintf("%s-native-b", spec.endpointPref)),
 				ControlEndpoint: distribution.EndpointID(fmt.Sprintf("%s-control-b", spec.endpointPref)),
@@ -520,8 +562,8 @@ func startLiveRF3BundleShardGroup(
 			{
 				Member:          3,
 				Node:            g.nodes[2],
-				StoreID:         runtimes[2].Identity().StoreID,
-				NodeIncarnation: runtimes[2].Identity().NodeIncarnation,
+				StoreID:         ids[2].StoreID,
+				NodeIncarnation: ids[2].NodeIncarnation,
 				Endpoint:        distribution.EndpointID(fmt.Sprintf("%s-c", spec.endpointPref)),
 				NativeEndpoint:  distribution.EndpointID(fmt.Sprintf("%s-native-c", spec.endpointPref)),
 				ControlEndpoint: distribution.EndpointID(fmt.Sprintf("%s-control-c", spec.endpointPref)),
@@ -531,7 +573,7 @@ func startLiveRF3BundleShardGroup(
 	g.profile = ReplicatedTableProfile{
 		Table:               spec.baseTable,
 		Relation:            1,
-		PrimaryKeys:         g.bases[0].UserPrimaryKeys,
+		PrimaryKeys:         g.bases[local].UserPrimaryKeys,
 		SchemaGeneration:    auth0.SchemaGeneration,
 		LogicalSchemaDigest: replication.Digest{10},
 		MaxKeyBytes:         256,

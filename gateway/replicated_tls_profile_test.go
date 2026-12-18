@@ -23,6 +23,7 @@ type gatewayTLSAuthority struct {
 	key         *ecdsa.PrivateKey
 	roots       *x509.CertPool
 	serial      int64
+	guestDir    string
 }
 
 func newGatewayTLSAuthority(t testing.TB) *gatewayTLSAuthority {
@@ -61,6 +62,9 @@ func (authority *gatewayTLSAuthority) profile(t testing.TB, identity rafttranspo
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if authority.guestDir != "" {
+		key = guestKey(t, authority.guestDir, identity.Node[0])
 	}
 	extension, err := rafttransport.PeerIdentityExtension(gatewayTLSOID, identity)
 	if err != nil {

@@ -72,3 +72,26 @@ jobs:
             ${{ runner.temp }}/partition.log
             ${{ runner.temp }}/voter-*/guest.log
           retention-days: 7
+
+  guest-graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        authority: ['0', '1']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+      - name: Benchmark changing SQL routes across three Linux guests
+        run: |
+          CGO_ENABLED=0 go test -c ./gateway -o "$RUNNER_TEMP/gateway.test"
+          bash scripts/ci/graph-vm.sh "$RUNNER_TEMP/gateway.test" "$RUNNER_TEMP/graph-logs" "${{ matrix.authority }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guest-graph-${{ matrix.authority }}-${{ github.sha }}
+          path: ${{ runner.temp }}/graph-logs/*.log
+          retention-days: 7

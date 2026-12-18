@@ -37,6 +37,7 @@ func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
 func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSession, *CatalogHolder) {
 	t.Helper()
 	tls := newGatewayTLSAuthority(t)
+	guest := graphGuestConfig(t, tls)
 	domain := rafttransport.TrustDomain{ClusterID: [16]byte{13, 2}, ClusterIncarnation: [16]byte{16, 3}}
 	gatewayNode, user := rafttransport.NodeID{0x53}, rafttransport.NodeID{0x63}
 	auth := serviceauthz.Authority{Node: user, Generation: 1}
@@ -52,6 +53,7 @@ func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSessi
 	var shards []distribution.Shard
 	for i, spec := range specs {
 		spec.readAuthority = authority
+		spec.guest = guest
 		if i != 0 {
 			spec.localIndexSQL = "CREATE INDEX outgoing ON services(origin)"
 		}
@@ -70,6 +72,12 @@ func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSessi
 			endpoints[distribution.EndpointID(pref+"-control-"+letter)] = fmt.Sprintf("127.0.0.1:%d", 31101+i*200+j)
 		}
 		shards = append(shards, sh)
+	}
+	if guest != nil {
+		guest.rendezvous(t, authority)
+		if guest.member != 0 {
+			return nil, nil
+		}
 	}
 	var cfg distribution.ClusterConfig
 	for i, set := range [][]distribution.Shard{shards[:1], shards[1:]} {
@@ -412,13 +420,15 @@ func BenchmarkLiveRF3Graph(b *testing.B) {
 }
 
 func liveAirport(t testing.TB, authority bool) *SQLSession {
-	db, _ := openGraphWithEdges(t, strings.TrimSuffix(liveEdges, ")")+", minutes INTEGER NOT NULL, mode TEXT NOT NULL)", authority)
+	db, _ := openGraphWithEdges(t, airportEdges, authority)
 	liveExec(t, db, liveRail)
 	liveExec(t, db, "INSERT INTO cities (id,label) VALUES (1,'Harbor'),(2,'Market'),(3,'Central'),(4,'Airport')")
 	a, b := splitServices(t, db)
 	liveExec(t, db, fmt.Sprintf("INSERT INTO services (id,origin,destination,minutes,mode) VALUES (%d,1,2,4,'metro'),(%d,2,3,4,'metro'),(300,3,4,4,'metro'),(301,1,4,25,'ferry')", a, b))
 	return db
 }
+
+var airportEdges = strings.TrimSuffix(liveEdges, ")") + ", minutes INTEGER NOT NULL, mode TEXT NOT NULL)"
 
 const airportSQL = "SELECT graph_path('rail',1,4,'minutes','mode',?),graph_cost('rail',1,4,'minutes','mode',?)"
 
@@ -567,11 +577,21 @@ func configureGraphAuthority(t testing.TB, members [3]*raftmember.Runtime) {
 	policy := raftauthority.ReadAuthorityPolicy{Enabled: true, PolicyVersion: 1, MaxGrant: time.Second, ClockRatePPM: 100000, RoundingMargin: time.Millisecond, Voters: []uint64{1, 2, 3}}
 	var boots [3]uint64
 	for i, m := range members {
-		boots[i] = m.Identity().NodeIncarnation
+		boots[i] = 1
+		if m != nil {
+			boots[i] = m.Identity().NodeIncarnation
+		}
 		policy.Capabilities = append(policy.Capabilities, raftauthority.VoterCapability{MemberID: uint64(i + 1), PolicyVersion: 1, Enabled: true})
 	}
 	for _, m := range members {
-		if err := m.ConfigureReadAuthority(raftmember.ReadAuthorityOptions{Policy: policy, Clock: raftauthority.NewCheckedClock(graphBenchClock{time.Now()}), LeaderIncarnation: func(id uint64) (uint64, bool, error) {
+		if m == nil {
+			continue
+		}
+		clock, err := raftauthority.NewQualifiedElapsedClock()
+		if err != nil {
+			clock = graphBenchClock{time.Now()}
+		}
+		if err := m.ConfigureReadAuthority(raftmember.ReadAuthorityOptions{Policy: policy, Clock: raftauthority.NewCheckedClock(clock), LeaderIncarnation: func(id uint64) (uint64, bool, error) {
 			if id == 0 || id > 3 {
 				return 0, false, nil
 			}
