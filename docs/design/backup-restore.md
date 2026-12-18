@@ -2,15 +2,20 @@
 
 [Documentation](../README.md) / [Design](README.md) / Backup and restore
 
-A certificate ties every exported group to the catalog that owned it.
-Restore verifies that evidence before a fresh cluster can serve requests.
-A certificate alone says nothing about whether all groups used one time.
+A backup can be complete and still capture different points in time.
+Consider an order and its payment on separate shards. An export can see
+the order after commit and the payment while it is still prepared.
+Restore drops prepared state. A successful index audit cannot rule out
+this kind of partial transaction.
 
-The default protocol below collects independent cuts. With `--consistent`,
-the [coordinator](../../internal/gatewayruntime/backup_operator.go) requests
-one hybrid logical timestamp and the repository verifies a companion
-certificate. Each shard can [refuse the requested time](as-of-reads.md#backup-at-a-timestamp).
-See the [operator procedure](../operations/backup-restore.md).
+| Mode | What the repository verifies |
+| --- | --- |
+| Default | Each group exported a valid snapshot under the same catalog. Each group chooses its own position, called a cut. |
+| `--consistent` | The [coordinator](../../internal/gatewayruntime/backup_operator.go) requests one hybrid logical timestamp for every shard. A companion certificate binds the cuts to it. A shard can [refuse that time](as-of-reads.md#backup-at-a-timestamp). |
+
+Use the [backup runbook](../operations/backup-restore.md) for commands.
+The rest of this page explains how to distinguish a published backup from
+an interrupted export.
 
 ## Backup: certificate-last cut vector
 
@@ -22,74 +27,78 @@ flowchart LR
     Repo -->|all drafts fsynced| Cert[Publish certificate last]
 ```
 
-1. Read the immutable group inventory (catalog, request ledger, data shards).
-2. For each group, contact the leader over `vibedb-shard-control`, take a
-   `ReadIndex` cut, and stream a two-pass (size/hash + data) artifact straight
-   into a repository draft file.
-3. Before certifying, compare every group cut's ownership epoch, owned range,
-   and schema generation with its catalog route, and re-read the catalog: an
-   unchanged generation and digest prove no split, move, or schema change
-   committed during collection. A mismatch discards the drafts and retries
-   from a fresh inventory (at most 3 attempts, then
-   `gateway.ErrBackupCatalogDrift`). The catalog operation record is submitted
-   only after this check, because its intent binds the inventory and cannot
-   change.
-4. After every draft is verified and fsynced, publish the **certificate last**
-   and advance the catalog operation.
+1. Read the catalog's list of groups, including the catalog itself,
+   the request ledger and the data shards.
+2. Ask each leader over `vibedb-shard-control` for a snapshot at a
+   `ReadIndex` cut. One pass computes the size and hash. A second streams
+   the bytes into a draft file.
+3. Check each cut's ownership epoch, range and schema generation against
+   its route. Read the catalog again and compare both generation and digest.
+   A split, move or schema change can invalidate the inventory. Discard
+   those drafts and start again. Three failed attempts return
+   `gateway.ErrBackupCatalogDrift`.
+4. Submit the catalog operation only after this check. Its inventory
+   becomes immutable. Verify and sync all drafts, publish the certificate
+   and then advance the operation.
 
-The certificate also records the writing build's `buildgate` wire and disk
-grammar identities. Only the certificate grants publication authority (orphan drafts are cleaned on
-recovery; replay after certificate is idempotent). Export is target-free and
-requires only the `backup` capability. Release reverses publication in the same
-order: the certificate is renamed to a deletion marker and synced before any
-artifact is unlinked, and repository recovery completes a marked release.
-Restore never depends on the source repository after staging: the verified
-staging root is a separate repository.
+The certificate includes the writer's `buildgate` identities for the wire
+and disk formats. Export requires `backup` and needs no restore target.
+
+| Last durable change before a crash | What recovery can do |
+| --- | --- |
+| Drafts only | Remove orphaned files. The backup has no publication authority. |
+| Certificate published | Replay publication safely. |
+| Certificate renamed to a deletion marker and synced | Finish releasing the backup. Only this marker permits unlinking the artifacts. |
 
 ## Restore: fresh identities and gated activation
 
-1. A sealed restore operation binds the certificate, artifact vector, target
-   schemas, fresh generation-1 catalog, and policy. Artifact verification,
-   admission, staging, and operation sealing and opening each compare the
-   certificate's grammar identities with the running build first and refuse
-   any difference (`clusterbackup.ErrBuildIdentity`), so no artifact byte from
-   another build is read.
-2. Each target root builds non-serving under a target trust domain whose
-   cluster id and incarnation pair differs from the source's (a matching pair is
-   refused; a new incarnation of the source cluster id is admitted), with group,
-   shard-incarnation, member, node, and store IDs that no source group uses; catalog import installs only fresh genesis/head/
-   policy rows.
-3. Restore copies user relation rows verbatim, global-index relations
-   included, so before it installs any group, opens a target-catalog session,
-   or publishes the catalog witness, `restore-activate` audits derived state: for every ready global index of the sealed target catalog it streams
-   all artifacts, derives each base row's entry key and locator with the
-   gateway's own index program, and compares that multiset with the stored
-   entries through a fixed 1024-bucket additive SHA-256 digest per index.
-   Disagreeing buckets are rescanned, retaining at most 4096 rows per side, to
-   name up to 16 keys. Activation requires the resulting proof
-   (`gateway.RestoreIndexAudit`). An artifact carrying a global-index relation
-   no ready catalog index describes is refused. Local exact indexes are rebuilt
-   by the ordinary durable writes that materialize restored rows.
-4. Restored replicas start **closed**. `restore-activate` writes an activation
-   witness through the target catalog RF3 group, confirms it via a separate
-   `ReadIndex` read, and installs process-local serving grants (a restarted
-   replica re-observes before serving).
+**Restore creates a fork. The source remains writable.** Keep client traffic
+away from the target until you have decided which cluster should own it.
+
+### Validate the inputs
+
+Artifact verification, admission, staging, sealing and reopening all check
+the format identities before reading artifact data. A mismatch returns
+`clusterbackup.ErrBuildIdentity`. Once verified, the staging directory
+is an independent repository. Restore can continue without the original.
+
+The sealed operation fixes the certificate, artifacts, destination schemas,
+policy and generation-1 catalog. The destination needs a different pair of
+cluster ID and incarnation. Reusing the cluster ID with a new incarnation
+is valid. Choose fresh group, shard-incarnation, member, node and store IDs.
+The target starts closed with fresh catalog genesis, head and policy rows.
+
+### Check the indexes
+
+Local writes rebuild exact indexes. Global indexes travel as rows in their
+own relations. Before installing any group or opening a catalog session,
+`restore-activate` checks every ready global index.
+
+1. Stream all artifacts. Derive the expected entry key and locator from
+   each base row with the gateway's own index program.
+2. Compare expected and stored entries, including duplicates, using 1,024
+   buckets of additive SHA-256 digests per index.
+3. Rescan mismatched buckets, keeping at most 4,096 candidates per side.
+   Report up to 16 keys. Reject an index relation without a corresponding
+   ready index in the target catalog.
+
+Activation requires `gateway.RestoreIndexAudit`. A row and its index
+disagreeing blocks activation, even if both files passed their checksums.
+
+### Open the target
+
+`restore-activate` records an activation witness in the three-replica target
+catalog. A separate `ReadIndex` confirms the write. Each process then
+installs its serving grant. A restarted replica must observe the witness
+again before taking requests.
 
 ## Limitations
 
-- Default backups can capture a committed update on one group while another
-  group still holds its prepare. Restore discards staged state. A mismatch
-  between a row and its global index blocks activation. Other partial
-  transactions can pass that check.
-
-- Restore does not fence the source cluster; the restored cluster is a fork
-  in a separate trust domain.
-- Cross-build restore is refused; schema migration during restore is
-  unsupported.
-- A restore target catalog may declare only ready global indexes; a backup
-  taken while an index was building cannot be restored with that index.
-- Every export pays 2× logical scan reads; no mandatory CI gate yet combines
-  live backup with foreground load and leader loss.
+- The target accepts only ready global indexes. A backup taken during
+  an index build cannot restore that index.
+- Restore cannot migrate schemas or cross incompatible build identities.
+- Each export reads the logical data twice. No required CI test combines
+  live export, foreground load and leader loss.
 
 ## Source map
 

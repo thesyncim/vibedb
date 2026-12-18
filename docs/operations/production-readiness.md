@@ -2,10 +2,14 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Deployment readiness
 
-Before an evaluation, write down how much data you can lose, how long
-recovery can take and which failures the deployment must tolerate.
-VibeDB has no production support window. Use the checks below to design
-a rehearsal on your own machines.
+Write down the maximum data loss, longest acceptable outage and failures
+your service must survive. Then rehearse each failure while clients are
+writing. VibeDB has no production support window.
+
+For each rehearsal, record the build, topology, workload, last acknowledged
+write and time to the first successful read and write after recovery.
+Compare the recovered data with the client record. A green readiness
+probe alone cannot prove the application recovered.
 
 ## Workflow maturity
 
@@ -31,28 +35,35 @@ replicas and shared persistence. Each group needs two of its three voters.
 Distribute replicas across hosts so losing one host leaves a majority.
 Count groups and traffic per node when [sizing capacity](capacity-planning.md).
 
-- Separate Raft, native, snapshot, replica control, gateway control and
-  client endpoints. Check the [protocol map](../reference/protocols.md).
-- Keep trusted SQL listeners on loopback. For remote SQL configure TLS
-  and SCRAM and test the roles your clients will use.
-- **Controller HA (opt-in):** a CAS-fenced active-standby controller lease
-  (`internal/controllerlease`) runs only when `-controller-lease-dir` names a
-  directory shared by every frontend; the flag defaults to empty and
-  `vibedb cluster dev` never sets it. A standby takes over when its own wall
-  clock passes the holder's recorded wall-clock expiry.
-  Tests are in-process only (`internal/controllerlease`,
-  `internal/gatewayruntime`); no process test fails over a lease.
-- **PKI & policy tooling:** `vibedb cluster init-operator`, `init-node`,
-  `rotate-cert`, and `policy (show|grant|revoke)` manage credentials and
-  capabilities from an existing cluster CA; a `rotate-cert --reuse-key`
-  renewal is applied to a running process with `SIGHUP`
-  ([CLI](../reference/cli.md#pki-policy-and-version)).
-- **Observability:** Prometheus `/metrics`, `/healthz`, `/readyz`,
-  OpenTelemetry OTLP/HTTP distributed tracing (`--otel-endpoint`,
-  `--otel-service-name`, `--otel-sample-ratio`; zero-alloc noop tracer when
-  unset), `/debug/v1/stat_statements` and `/debug/v1/stat_activity` (with
-  `?cluster=true` peer fan-out), slow-query logging, `pg_stat_*`, and
-  `vibedb cluster doctor` ([observability](observability.md)).
+### Isolate traffic
+
+Separate Raft, native, snapshot, replica-control, gateway-control and
+client endpoints. Use the [protocol map](../reference/protocols.md) to
+choose listeners. Keep trusted SQL on loopback. Configure TLS and SCRAM
+for remote SQL and test the actual application roles.
+
+### Plan controller failover
+
+Controller failover is opt-in. Set `-controller-lease-dir` to a directory
+shared by every frontend to enable the active-standby lease. The default
+is empty. The development launcher leaves it unset.
+
+The standby compares its wall clock with the recorded expiry before
+taking over. Compare-and-swap protects ownership changes. Rehearse clock
+skew and loss of the shared directory. Tests in `internal/controllerlease`
+and `internal/gatewayruntime` exercise the lease in process. They do
+not demonstrate failover between independent processes.
+
+### Test credentials and monitoring
+
+Use [the CLI](../reference/cli.md#pki-policy-and-version) with an existing
+CA to provision operators and nodes, rotate certificates and inspect,
+grant or revoke policy. Apply a `rotate-cert --reuse-key` renewal to
+a running process with `SIGHUP`.
+
+Follow the [monitoring guide](observability.md) to test probes, Prometheus,
+SQL activity and statement statistics, slow-query logs, tracing and
+`vibedb cluster doctor` before the first incident.
 
 ## Operator responsibilities
 

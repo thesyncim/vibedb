@@ -1,132 +1,64 @@
-// Package query is a typed query engine over a
-// [store.Segment], heap [store.Snapshot], or a durable snapshot: the product
-// layer that turns indexing, projection, containment, and grouping primitives
-// into one compiled plan. The exported programmatic builder is the typed plan
-// API; SQL through [PrepareStatement] and [PrepareDML] is the sole textual
-// query language. Each document is one row and columns are JSON paths. It
-// answers SELECT projections, predicates, joins, grouping, ordering, windows,
-// set operations, derived relations, CTEs, and subqueries. The SQL lowering
-// path also prepares stored-row mutations; sql/driver adds catalog ownership,
-// transaction state, and publication.
+// Package query executes typed plans over segments and snapshots.
+// Use it when your application owns the input. For SQL against a catalog,
+// use a session from the root vibedb package.
 //
-// The builder and SQL parser are front ends for one immutable compiled plan,
-// cached inside the [Query] that produced it. Compiling resolves paths to
-// compiled pointers and numeric slots, predicates to typed operators, and
-// literals to typed constants. The SQL text and builder tree are then
-// discarded; neither is interpreted during execution:
+// # Build a plan
 //
-//	q := query.Select(query.Path("name"), query.Sum("score")).
+// The following query sums scores for each team with active players.
+//
+//	q := query.Select(query.Path("team"), query.Sum("score")).
 //		Where(query.Cmp("active", query.Eq, true)).
 //		GroupBy("team").
 //		OrderBy("team", query.Asc).
 //		Limit(10)
 //	result, err := q.Run(query.FromSegment(&docs))
 //
-// SQL is the textual and wire-facing query language. JSON remains the stored
-// row representation, not a second query grammar:
+// [Query.Prepare] checks the plan before its first execution. Use
+// [PrepareStatement] for a SQL SELECT with parameters or aliases and
+// [PrepareDML] to prepare mutations for the SQL runtime. A compiled plan
+// uses resolved column positions, typed predicates and constants.
 //
-//	stmt, err := query.PrepareStatement(`
-//		SELECT team, SUM(score) AS total
-//		FROM events
-//		WHERE active = TRUE AND tier IN ('pro', 'team')
-//		GROUP BY team
-//		ORDER BY total DESC
-//		LIMIT 10`)
+// # Reuse a plan
 //
-// A [Statement] owns an internal compiler whose arenas a warmed placeholder binding
-// refills rather than reallocates, making steady-state lowering allocation-free
-// in the same way a warmed [Query.RunInto] is.
-//
-// Programmatically built Query execution has two main forms. [Query.Run]
-// answers a one-off, and [Query.RunInto] runs into a caller-owned [Exec] that retains the destination
-// Result, the scratch Workspace, the durable backend's options, and its
-// reported stats. Both take a [Source], the discriminated handle naming the
-// table: [FromSegment], [FromSnapshot], [FromFile], [FromFileOverlay],
-// [FromDatabase], or [FromFileDatabase]. One backend is therefore never a
-// different call shape from another, and a hot loop is one Exec reused:
+// A compiled [Query] can serve several goroutines. Give each goroutine
+// its own [Exec] to hold results, temporary memory, options and statistics.
 //
 //	var e query.Exec
-//	err = q.RunInto(&e, query.FromSnapshot(snapshot))
+//	defer e.Release()
+//	err := q.RunInto(&e, query.FromSnapshot(snapshot))
 //
-// A query with a [Join] clause reads a second table and takes
-// [FromDatabase] or [FromFileDatabase], so both sides come from one coherent
-// database snapshot — the consistent cut that makes snapshot skew across a
-// join inexpressible rather than merely discouraged.
+// Choose [FromSegment], [FromSnapshot], [FromFile] or [FromFileOverlay]
+// for a single input. A builder [Join] needs [FromDatabase] or
+// [FromFileDatabase] so both tables share a snapshot.
 //
-// The clause is one of two operators, and which one is what it declares. Without
-// [Join.As] it is a semi-join: it filters the driving table by the
-// existence of a partner, returns no column of the joined side, and keeps a
-// driving row once however many documents match it. Which strategy answers that
-// — a membership pushed into the driving predicate, a per-row keyed lookup, or
-// that lookup behind a Bloom prefilter — is measured at execution rather than
-// estimated, and reported in [ExecStats].
+// Without [Join.As], a matching row appears once regardless of how many
+// partners it has. With an alias, each matching pair produces one row.
+// The alias makes the second table's columns available to the query.
+// [ExecStats] reports the strategy used.
 //
-// With [Join.As] it is SQL's inner join: the joined table is named, its
-// columns are projectable, orderable, groupable, and reducible through that
-// name, and the result carries one row per matching pair in driving-ordinal and
-// then joined-ordinal order. See [Join], join.go, join_bloom.go, and
-// join_build.go.
+// # Memory and output
 //
-// [Query.Prepare] forces a programmatically built plan to compile eagerly so a
-// malformed query fails where it was written. [PrepareStatement] is the SELECT
-// SQL entry point: it returns a [Statement], which adds the three things a plan
-// cannot carry — output names from AS aliases, '?' placeholders bound per
-// execution, and the HAVING and OFFSET clauses the executor has no node for.
-// [PrepareDML] lowers the same parser's non-SELECT statements for the typed SQL
-// runtime. A Statement owns its own compiler, so re-binding a placeholder
-// rebuilds the plan without allocating.
-// The [github.com/thesyncim/vibedb/sql/driver] package exposes the same parsed
-// and lowered statements through database/sql and documents in one place every
-// way the supported subset differs from general SQL. Output has stable ordinal
-// IDs through [Query.AppendSchema], and [Cell] exposes typed values plus
-// caller-buffered [Cell.AppendJSON]. A transport encoder can therefore consume
-// typed batches without header lookup or intermediate string formatting.
-// Field-name bytes remain only in immutable compiled-path metadata because
-// schemaless JSON has no external schema ID to replace them.
+// A scan extracts only the columns the plan uses. An index can narrow
+// the candidates, which the executor checks against the predicate.
+// If index scratch would exceed the memory target, a file query can
+// scan instead. Sorting and grouping can spill runs to temporary files.
+// [ExecOptions.ResultRows] and [ExecOptions.ResultBytes] bound the final
+// result separately. Use [Query.AppendSchema] for output positions and
+// [Cell.AppendJSON] to encode a value into a caller-owned buffer.
 //
-// The executor is column-oriented. Without an applicable posting bound it
-// extracts each needed path as a dense column and evaluates WHERE in one full
-// scan. With a selective bound it pushes the posting ordinals into extraction:
-// [store.ShapeCache.AppendFieldRows] and
-// [store.Segment.AppendPointerRows] gather only candidate cells, then the
-// same compiled predicate rechecks them exactly before reduction, grouping,
-// ordering, and limiting. A compiled query is immutable and safe to run
-// concurrently; Run owns its transient scan state, while concurrent RunInto
-// calls use one independent Exec per goroutine.
-// A [FromFile] execution first late-binds exact persistent indexes. Catalog,
-// mask-buffer, certificate, posting, and exact-recheck workspace is
-// conservatively admitted before it can grow and debited from the configured
-// memory target. A plan whose worst-case index workspace does not fit simply
-// declines the optimization and scans every row; it is not a query error. The
-// executor then indexes bounded raw batches in parallel, restores source order
-// before partial reductions, and externally merges ordered projections or
-// groups when their transient frontier reaches the remaining memory target.
-// The caller owns the final result; it is outside that
-// working-memory target but independently bounded by [ExecOptions.ResultRows]
-// and [ExecOptions.ResultBytes].
+// # Values in the typed builder
 //
-// # Value semantics
+// An absent JSON field and an explicit null both satisfy IsNull. Use
+// Exists to distinguish them. Duplicate keys resolve to the last value.
+// Null satisfies no ordinary comparison. Numbers compare by exact decimal
+// value, strings by decoded contents and booleans by value. For mixed
+// types the ascending order is null, boolean, number, string, container.
 //
-// The engine defines the following, so results are predictable across every
-// document shape:
-//
-//   - An absent path and an explicit JSON null are one value, "null". IsNull
-//     tests for it; Exists distinguishes a present null from an absent path.
-//   - Comparisons are within type. Numbers compare by exact decimal value —
-//     1, 1.0, and 1e2 versus 100 compare as equals, and integers past
-//     float64's mantissa stay distinct — strings by decoded content, bools by
-//     value. Across types there is a defined total order (null < bool <
-//     number < string < container) for ORDER BY and GROUP BY, and inequality
-//     for =/!=; a null or absent value never satisfies a comparison.
-//   - SUM, AVG, MIN, and MAX skip null and non-numeric values and are null
-//     over an empty input. SUM, MIN, and MAX preserve exact decimal values.
-//     AVG emits an exact finite quotient when it fits the 34-significant-digit
-//     policy and otherwise rounds once, ties to even. Exact-decimal workspace
-//     is bounded by [ExecOptions.AggregateBytes]; exhaustion returns
-//     [ErrAggregateBudget] rather than substituting float64. COUNT(path)
-//     counts present, non-null values; COUNT(*) counts rows.
-//   - Duplicate object keys resolve to the last occurrence, matching the
-//     core's Node.Get.
+// COUNT(*) counts rows. COUNT(path) skips nulls. Numeric aggregates skip
+// nulls and non-numeric inputs and return null on empty input. SUM, MIN
+// and MAX preserve exact decimal values. AVG rounds to 34 significant
+// digits when necessary, with ties to even. Exhausting the decimal
+// workspace returns [ErrAggregateBudget].
 package query
 
 import (

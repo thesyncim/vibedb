@@ -2,15 +2,14 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Kubernetes
 
-Use the Kind script below to test a disposable deployment. It creates a
-four-node Kubernetes cluster and exercises a fixed database topology.
-Keep the generated test credentials inside that environment.
+Choose the smallest test that answers your question.
 
-For a `VibeDBCluster` resource, `vibedb-operator reconcile` watches desired
-state and coordinates changes such as scaling and rolling upgrades.
-Raft and the replicated catalog determine membership. Inspect the
-[operator implementation](../../internal/kubeoperator/) before applying
-a change outside the Kind test.
+- To check YAML and bootstrap settings, [render manifests locally](#render-without-a-cluster).
+- To exercise DNS, persistence and restart behavior, run the disposable
+  [four-node Kind cluster](#run-locally). Keep its test credentials private.
+- For a `VibeDBCluster` resource, [inspect the operator](../../internal/kubeoperator/).
+  `vibedb-operator reconcile` coordinates changes to desired state, including
+  scaling and upgrades. Raft and the replicated catalog determine membership.
 
 ## Topology and checks
 
@@ -20,11 +19,15 @@ a change outside the Kind test.
 | `vibedb-gateway` | 1 | `1Gi` | Gateway + session journal |
 | Learner template | 0 | — | Static scaffold |
 
-The script verifies deterministic manifest render/validate, in-cluster DNS for
-all 10 Pods, an authenticated sequenced write + 128 reads (p99 ≤1 s, max ≤5 s),
-rolling restart of every StatefulSet, exact write replay, preserved PVC UIDs,
-and per-process RSS/storage/WAL bounds. Note: this per-replica `serve-rf3`
-layout differs from the multi-group `serve-node` physical-node layout.
+The script checks that repeated renders match and validates the manifests.
+It resolves all ten Pods through cluster DNS, issues an authenticated
+sequenced write and measures 128 reads. The read thresholds are one
+second at p99 and five seconds maximum.
+
+After rolling every StatefulSet, it replays the original write, verifies
+that PVC identities survived and checks process RSS, storage and WAL
+usage. Each replica here runs `serve-rf3`. Repeat your measurements
+separately for a multi-group `serve-node` deployment.
 
 ## Run locally
 
@@ -41,17 +44,26 @@ VIBEDB_KUBE_EVIDENCE_DIR="$evidence_dir" ./deploy/kubernetes/qualify-kind.sh
 Set `GOEXPERIMENT=nosimd` for portable builds. Delete the temporary work
 directory containing disposable 7-day test PKI after inspection.
 
-To render and validate manifests without Docker/Kind:
+### Render without a cluster
+
+Use a private working directory for the generated credentials and YAML.
+The following commands require neither Docker nor Kind.
 
 ```sh
 mkdir -p bin
 go build -o ./bin/vibedb-operator ./cmd/vibedb-operator
-state_dir="$(mktemp -d)" && chmod 0700 "$state_dir"
-./bin/vibedb-operator bootstrap -namespace vibedb-test -state-dir "$state_dir" > bootstrap.yaml
+work="$(mktemp -d)" || exit 1
+state_dir="$work/state"
+mkdir -m 0700 "$state_dir" || exit 1
+./bin/vibedb-operator bootstrap -namespace vibedb-test -state-dir "$state_dir" > "$work/bootstrap.yaml"
 ./bin/vibedb-operator render -namespace vibedb-test -image vibedb:kube-qualification \
-  -bootstrap-state-dir "$state_dir" > topology.yaml
-./bin/vibedb-operator validate -manifest topology.yaml
+  -bootstrap-state-dir "$state_dir" > "$work/topology.yaml"
+./bin/vibedb-operator validate -manifest "$work/topology.yaml"
 ```
+
+Check the exit status of each command. A successful validation checks
+the rendered manifest. Only the live test exercises DNS and storage.
+Delete the private work directory when finished.
 
 ## Security and limitations
 

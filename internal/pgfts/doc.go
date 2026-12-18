@@ -1,16 +1,19 @@
-// Package pgfts implements PostgreSQL-compatible full-text search (tsvector,
-// tsquery, to_tsvector, to_tsquery, plainto_tsquery, phraseto_tsquery,
-// websearch_to_tsquery, setweight, ||, @@, ts_rank, ts_rank_cd, ts_headline)
-// and a zero-allocation compiler bridge into VibeDB's SIMD Block-Max WAND
-// internal/tin full-text engine.
+// Package pgfts implements PostgreSQL-style text search and translates
+// queries for the internal/tin index.
 //
-// Design invariants:
-//   - Pure Go with zero "unsafe" imports (passes internal/unsafeaudit).
-//   - 32-bit clean (compiles cleanly for GOARCH=386).
-//   - Zero heap allocations (0 B/op, 0 allocs/op) on all warm hot paths via
-//     caller-owned scratch-backed TSVector and TSQuery pools and stack-local
-//     evaluation buffers (Match, Rank, RankCD are read-only and goroutine-safe).
-//   - Portuguese analysis delegates directly to internal/tin's zero-allocation
-//     Portuguese unaccent + RSLP/Snowball legal stemmer and stopword table,
-//     guaranteeing exact stem and position parity with tin.Index.
+// Build a [TSVector] from a document and a [TSQuery] from search terms.
+// The SQL surface includes to_tsvector, to_tsquery, plainto_tsquery,
+// phraseto_tsquery, websearch_to_tsquery, setweight, concatenation (||),
+// matching (@@), ts_rank, ts_rank_cd and ts_headline.
+//
+// [CompileToTINQLInto] writes a query for an index using the corresponding
+// TIN analyzer. Check its exact result. If false, the index can return
+// extra candidates. Recheck them with [Match], for example when the query
+// restricts weights. Portuguese analysis shares tin's accent folding,
+// stemmer and stopword table so stems and positions agree.
+//
+// [Match], [Rank] and [RankCD] read their inputs and can run concurrently
+// on immutable values. Reuse caller-owned scratch and reserve enough
+// output capacity to avoid heap allocations on warmed paths. The package
+// uses pure Go, supports 32-bit builds and imports no unsafe code.
 package pgfts

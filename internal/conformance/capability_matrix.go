@@ -9,6 +9,7 @@
 package conformance
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
 )
@@ -424,34 +425,50 @@ func CasesFor(entry EntryPoint) []Case {
 	return out
 }
 
-// RenderMarkdown is the canonical public capability table. It is intentionally
-// compact: each executable row expands its line-broken table, key, operation,
-// and lane cells into individual subtests.
+//go:embed capability_matrix.go
+var capabilitySource string
+
+// RenderMarkdown points readers to the exact settings behind each case.
 func RenderMarkdown() string {
 	var b strings.Builder
-	b.WriteString("| Executable case | Entry point | Indexing | Tables | Transaction | Keys | Operations | Durability / publication | Result | Atomic unit |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+	var entry EntryPoint
 	for _, c := range Cases {
-		result := string(c.Result)
+		if entry != c.Entry {
+			entry = c.Entry
+			fmt.Fprintf(&b, "### %s\n\n| Case | Keys | Operations | Result |\n| --- | --- | --- | --- |\n", entry)
+		}
+		before, _, found := strings.Cut(capabilitySource, fmt.Sprintf("ID: %q", c.ID))
+		if !found {
+			panic("missing declaration for " + c.ID)
+		}
+		label := string(c.Transaction)
+		switch {
+		case strings.HasPrefix(c.ID, "native-point-"):
+			label = "Point calls"
+		case strings.HasPrefix(c.ID, "native-batch-"):
+			label = "Table.Update"
+		case strings.HasPrefix(c.ID, "native-database-"):
+			label = "Database.Update"
+		case c.Error == "SQLSTATE 40001":
+			label = "Conflicting transactions"
+		case c.Transaction == Savepoints:
+			label = "Savepoints"
+		case c.Transaction == Explicit:
+			label = "Transaction across " + join(c.Tables)
+		case c.Transaction == Autocommit:
+			label = "Autocommit"
+		}
+		label += ", " + string(c.Indexing)
+		result := "Atomic"
+		if !c.Atomic {
+			result = "Separate commits"
+		}
 		if c.Error != "" {
-			result += ": `" + c.Error + "`"
+			result = "`" + strings.Split(c.Error, " (")[0] + "`"
 		}
-		if c.Note != "" {
-			result += "; " + c.Note
-		}
-		atomic := "no"
-		if c.Atomic {
-			atomic = "yes"
-			if c.Rollback {
-				atomic += "; rejected sibling rolls back all participants"
-			}
-		}
-		fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			c.ID, c.Entry, c.Indexing, join(c.Tables), c.Transaction, join(c.Keys),
-			join(c.Operations), join(c.Lanes), result, atomic,
-		)
+		fmt.Fprintf(&b, "| [%s](../internal/conformance/capability_matrix.go#L%d) | %s | %s | %s |\n", label, strings.Count(before, "\n")+1, join(c.Keys), join(c.Operations), result)
 	}
-	return b.String()
+	return strings.ReplaceAll(b.String(), "\n###", "\n\n###")
 }
 
 func join[T ~string](values []T) string {
@@ -459,5 +476,5 @@ func join[T ~string](values []T) string {
 	for i := range values {
 		parts[i] = string(values[i])
 	}
-	return strings.Join(parts, "<br>")
+	return strings.Join(parts, ", ")
 }

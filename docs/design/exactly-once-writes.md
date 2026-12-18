@@ -2,29 +2,32 @@
 
 [Documentation](../README.md) / [Design](README.md) / Exactly-once writes
 
-A client sends “increment the counter” and loses its connection. The
-leader might already have committed. Sending another increment with a new
-identity can count twice.
+Your counter shows 41. You send an increment and lose the connection
+before the reply. A read of 42 cannot tell you whether your increment
+succeeded if other clients can also increment the counter.
 
-- With native `exec_batch`, save the request ID and canonical bytes before
-  sending. Replay those bytes under the same identity until the outcome is known.
-- With [PostgreSQL](#postgresql-autocommit-writes), a new connection starts
-  a new attempt. Use an application key to check whether the first write took
-  effect before deciding to retry.
-- For an interactive transaction see [distributed transactions](distributed-transactions.md).
-  The request ledger handles individual write programs.
+**Identify the attempt before sending it.** A retry needs evidence
+about that specific write.
+
+| Interface | What to keep | How to resolve a lost reply |
+| --- | --- | --- |
+| Replicated `exec_batch` | Request identity and canonical bytes | Resend both unchanged. |
+| [PostgreSQL autocommit](#postgresql-autocommit-writes) | Application operation key stored atomically with the change | Reconcile by key before submitting another statement. A reconnect creates a new attempt. |
+| [Interactive transaction](distributed-transactions.md) | Application operation key and transaction result | Check the outcome of the whole transaction. The request ledger cannot replay a conversation. |
+
+The examples here concern replicated writes. The [Go session protocol](../reference/native-wire.md) has its own request framing.
 
 ## Retry contract
 
 | Outcome | Meaning | Required action |
 | --- | --- | --- |
-| Terminal committed / aborted | Final outcome retained under request ID | Use result; ACK (coordinated lane) to allow GC |
-| Pre-admission refusal (`ErrDurableSQLNotAdmitted`) | Never reached a Raft log | Safe to re-plan under a newer catalog / new ID |
-| Ledger capacity refusal (`ErrDurableSQLAdmissionBackpressure`, SQLSTATE `53000`) | Create was refused by the ledger byte budget; no request head exists | Retry later; nothing was admitted |
-| Outcome unknown (disconnect, timeout, leader change) | May have committed | Re-drive the **exact same** identity and bytes |
-| Deterministic abort (guard/intent conflict) | Durably rejected by state machine | Start a new attempt with a new identity if retrying |
-| Data refusal (`ResultKeyExists`, `ResultUniqueIndexViolation`, `ResultNotNullViolation`, `ResultTypeViolation`; SQLSTATE `23505`/`23502`/`23514`) | Durably rejected by state machine for the written data; the same write fails the same way on every retry | Do not retry; correct the data |
-| Expired before execution (`ErrDurableRequestExpired`; SQL lane `ErrDurableSQLExpired`, SQLSTATE `40001`) | The planning lease passed before the plan was sealed and recovery settled the identity as not executed; nothing was applied | Retry the statement under the next issuer sequence; the PostgreSQL outbox does this itself |
+| Final commit or abort | The result is retained. | Record it, then acknowledge coordinated work to allow collection. |
+| `ErrDurableSQLNotAdmitted` | This attempt never entered Raft. | Replan against the current catalog. |
+| `ErrDurableSQLAdmissionBackpressure` (`53000`) | The ledger refused creation for lack of space. | Retry later. |
+| Lost reply, timeout or leader change | The write might have committed. | Resolve the original attempt. Keep the same identity and bytes. |
+| Guard or intent conflict with confirmed abort | The state machine rejected the attempt. | Recheck the condition. Give any new attempt a new identity. |
+| Data refusal (`23505`, `23502`, `23514`) | Duplicate key, unique index conflict, missing value or type error. | Correct the input. |
+| `ErrDurableRequestExpired` (SQL `ErrDurableSQLExpired`, `40001`) | Recovery retired an unsealed plan without executing it. | Advance the issuer sequence. The PostgreSQL outbox handles this case automatically. |
 
 ## Direct vs coordinated lanes
 
@@ -35,17 +38,20 @@ flowchart LR
     Single -- no --> C["Coordinated lane<br/>request ledger + txn waves"]
 ```
 
-The lanes have independent issuer sequence counters and never silently fall
-through across each other:
+Each path owns its own sequence counter. A retry stays on the path
+that admitted the original write.
 
-- **Direct lane (`DirectMutate`):** Single consensus entry on the data group
-  (no ledger, route gate, or intents); target transaction control retains the
-  terminal result. Eligible exact-PK `UPDATE`s compute the canonical postimage
-  once from a leader read and guard apply with the old row's length + SHA-256
-  CAS. A [split receipt](#direct-write-retries-after-a-split) can settle a retry after parent retirement.
-- **Coordinated lane (`DurableRequestService`):** Used for multi-group writes,
-  global-index maintenance, and `exec_batch`. Stateless across frontends—any
-  authorized frontend can recover a request from the RF3 request ledger.
+**Direct.** `DirectMutate` needs one consensus entry. Transaction
+control on the data group stores the result. There is no request
+ledger, route gate or intent. For eligible primary-key updates, the
+leader read supplies the old row. The gateway computes the new row
+once and checks the old length and SHA-256 at apply. A
+[split receipt](#direct-write-retries-after-a-split) can establish
+the result even after the original group retires.
+
+**Coordinated.** Multi-group writes, global index updates and
+`exec_batch` use `DurableRequestService`. An authorized frontend can
+read the replicated plan and continue another frontend's work.
 
 ## Request identity and ledger lifecycle
 
@@ -122,143 +128,103 @@ the [ledger budget](../operations/capacity-planning.md#request-ledger-budget).
 
 ### Stalled requests
 
-A request whose drive cannot advance returns `ErrDurableRequestUnresolved` joined with
-the sentinel that names why. Only a retained identity, revision, or byte-CAS
-conflict (ledger result 13) is `ErrDurableRequestConflict`; ledger results 14,
-15, and 16 are `ErrDurableRequestCapacity`, `ErrDurableRequestLedgerNotFound`,
-and `ErrDurableRequestStaleHome`, and a mismatched manifest descriptor, staged
-payload, or target route, a participant refusal, an unavailable pin session, a
-pin held by another controller, or a wave payload above its sealed reservation
-each have their own sentinel. Every one of
-them makes the drive re-read the head and resume only proven progress; a loss
-to another controller is followed to the terminal
-([abandoned requests](#abandoned-requests)). The
-reasons are counted in `vibedb_durable_request_stalls_total`
-([observability](../operations/observability.md#durable-request-stall-reasons)).
+When the gateway cannot advance, it returns
+`ErrDurableRequestUnresolved` joined with a more specific cause.
+It rereads the head and continues only from verified progress.
+Use [stall metrics](../operations/observability.md#durable-request-stall-reasons)
+to distinguish these cases.
 
-A conflicting prepare is not a stall. When a participant's fused prepare, or
-the coordinator's begin, meets another transaction's intent, apply records a
-rejected vote (`ResultIndexConflict`) exactly as for a failed condition. The
-runner takes the abort branch in the same drive: the coordinator aborts,
-every participant is fenced and released, and the request reaches the aborted
-terminal, which the SQL lane reports as `ErrDurableSQLAborted`. The loser
-keeps no intent and leaves the open-request index, so the recovery driver has
-nothing to do for it; the intent holder is untouched. A prepare refused for
-its data (a data-refusal vote) takes the same branch to the same terminal;
-the runner keeps the first refusal in its progress cursor and the SQL lane
-reports it with its SQLSTATE instead of `40001`. The fixed terminal record
-does not carry the reason, so a replay of the settled request, or a drive
-resumed after the final wave, reports the bare abort (`40001`).
+| Ledger result | Error | Meaning |
+| --- | --- | --- |
+| 13 | `ErrDurableRequestConflict` | Identity, revision or expected bytes differ. |
+| 14 | `ErrDurableRequestCapacity` | The request cannot fit. |
+| 15 | `ErrDurableRequestLedgerNotFound` | The ledger could not be found. |
+| 16 | `ErrDurableRequestStaleHome` | The request's ledger location changed. |
+
+Other causes include a changed manifest, payload or route, participant
+refusal, unavailable pin session, competing controller and a payload
+that exceeds its reservation.
+
+A negative prepare vote takes the abort path immediately. The coordinator
+aborts, fences and releases participants. An intent conflict reports
+`ResultIndexConflict` and leaves the original owner untouched. A data
+refusal follows the same path. The continuation saves the first data
+error for SQL, but the terminal record retains only the abort. Replaying
+that terminal or resuming after the last wave can therefore return
+`40001` even when the first caller saw a constraint error.
 
 ### Abandoned requests
 
-A request whose client never retries would hold its ledger reservation, and
-a sealed request its prepared intents, forever. Each gateway runs a recovery
-driver that pages every ledger range's open-request index, one bounded page
-per range per pass, and acts on a request only when two consecutive reads of
-the same page show its head revision and next step unchanged and, if it holds
-an active execution pin, the pin's controller epoch and lease revision
-unchanged with the lease expired on the pin read's commit clock, or by the
-gateway's clock hint on a quiet group (`durableRequestPinRecoverable`, the
-takeover predicate; the Recover's apply decides on the replicated clock). The
-observation map is bounded by the page and is not authority; losing it
-delays one pass.
+Suppose a gateway dies halfway through uploading a plan. Can another
+gateway execute it? **Only a sealed plan can run.** Before sealing, the
+client can resume the upload while the planning lease holds. After
+expiry, recovery can retire the attempt as never executed.
 
-- **Sealed:** `DurableRequestService.Replay`, the recovery a
-  client retry runs. Every step is a revision CAS that resumes, so the driver
-  racing a live client or another driver converges on the one terminal the
-  sealed program dictates. The driver never acknowledges a request. The pin
-  identity comes from the pin digest the scan entry carries, so finding the
-  pin reads no head.
-- **Planning, lease expired by applied index:** `ExpirePlanning`, then
-  `CleanupPlanning` chunks (at most 16 plan pages each) until no appended
-  page remains, then `RetireExpiredPlanning`. A Planning head has dispatched
-  nothing: the execution pin and every participant command come only after
-  `Sealed`, and `Expired` has no edge to `Sealed`. The retire requires a
-  cleaned Expired head and, in one apply batch, deletes the head row and the
-  open-request row, releases every reserved byte, marks a sequenced
-  request's issuer sequence GC-complete, and installs the request's prepaid
-  ACK tombstone already collected, marked not executed (its result,
-  ACK-token and release digests are a domain-separated witness of the key
-  that no executed request can carry). Nothing is left to reclaim afterwards,
-  and until the retire the head stays Expired and indexed, so a driver that
-  fails at any step finds it again on a later pass. From the retire on,
-  every command for the identity meets the tombstone: `Create`,
-  `RestartPlanning`, `ExpirePlanning`, a client ACK and collection are
-  conflicts, and `Begin`, `Replay`, `Execute` and `Acknowledge` of the
-  identity, with the same or different bytes, return the definite
-  `ErrDurableRequestExpired` (nothing was applied). The tombstone's issuer
-  sequence lets the lane's high-water advance over it, and the next sequence
-  of the lane is admitted.
-- **Expired:** the cleanup chunks and the retire, as above.
+#### Find work
 
-A recoverer never turns a live request's definite outcome into an unknown
-one. Two rules hold this without a wall clock:
+A controller scans one bounded page of each range's open-request index.
+It compares two consecutive observations of that page. A changed head
+revision, next step, pin controller epoch or pin lease revision indicates
+progress. A live pin prevents takeover. A quiet group's clock hint can
+trigger an attempt, but replicated apply checks expiry against the
+commit clock. Losing the observations costs another scan.
 
-- **Local exclusion.** `DurableRequestService` records the request keys its
-  own `Begin`, `ExecuteBegun` and `Replay` calls are driving (an in-process
-  set, entered after validation and left on return; one entry per call in
-  flight). The driver in that gateway skips every candidate in the set and
-  counts it in `vibedb_txn_recovery_skipped_local_total`. The direct
-  single-shard SQL lane never builds a ledger request and does not touch the
-  set. The check and the call are not atomic, so a client that starts just
-  after the check races the driver; the next rule covers that race and every
-  race with another gateway.
-- **Follow, don't fail.** A lifecycle CAS lost to another controller already
-  continues from the newer head the re-read shows. When a client's drive
-  instead finds the execution pin held under another controller's live lease,
-  or the lease it held taken over, and a re-read of the head shows no
-  progress yet, the drive keeps re-driving from the replicated head
-  until it reaches the request's terminal or ACK, and returns that outcome:
-  the same terminal revision, result digest and ACK token the other
-  controller produced. Every re-drive starts from a head read and every step
-  is a revision CAS, so following neither skips nor repeats a step; the pause
-  between reads (5 ms doubling to 250 ms) is pacing only. Only the caller's
-  context ends it, with `ErrDurableRequestUnresolved`; a call whose context
-  can never end, and the driver's own attempts, report the loss at once
-  instead of following.
+Scheduled passes run under the controller lease. A capacity refusal
+also signals an immediate pass on the affected range. Passes for one
+range run serially and coalesce an extra signal. Each pass limits its
+attempts, defers previously waiting requests behind other candidates
+and keeps its cursor at the first unattempted request. Even consecutive
+demand passes need both observations.
 
-A Sealed request with no execution pin is attempted after two unchanged
-reads, which a client that was slow between its Create and its pin
-acquisition can also produce. Under the two rules that takeover costs
-duplicate work, not an outcome: the client either is excluded locally or
-follows the driver to the terminal. A longer quiet window would be a clock
-in disguise and is not used.
+#### Resume or retire
 
-Reopen and snapshot admission enforce the tombstone's invariant: a
-not-executed tombstone is collected at its terminal revision plus two, and
-its request has no other row and no open-request row.
+| Head state | Action |
+| --- | --- |
+| Sealed | Call `DurableRequestService.Replay` with the pin identity from the scan. Use revision checks on every step. Leave acknowledgment to the client. |
+| Planning, lease expired | Apply `ExpirePlanning`. No pin or participant command can precede sealing. |
+| Expired | Run `CleanupPlanning` in chunks of at most 16 pages. Then call `RetireExpiredPlanning`. |
 
-Each attempt is classified once as resolved (committed, aborted, expired),
-advanced, live (including a pin held by a live controller), waiting, or
-stuck. For deterministic pre-commit stalls, recovery first attempts an
-abort unless automatic abort is disabled. A temporary outage during
-cleanup schedules another attempt. A stuck request carries a stall reason, is logged once, and is not
-attempted again until its head revision or the catalog generation changes.
-A Create refused for capacity signals its ledger range without blocking, and
-the driver runs a pass on that range at once, on its own goroutine, under
-the same two-read rule; two demanded passes back to back can supply both
-reads, so for a sealed request only the pin fence protects a live client.
-Passes over one ledger range never overlap: a demand that finds its range
-held by another pass is remembered (one per range) and that pass runs it as
-soon as it releases the range. A pass spends at most a bounded attempt budget
-on one range; requests whose last attempt was left waiting are attempted
-after the others, and the cursor never passes a request the pass did not
-attempt, so every request of a page is attempted within a bounded number of
-passes. Background passes run on the controller interval while the
-gateway holds the controller lease; the lease only avoids duplicate work.
+The production planning span is 1,048,576 applied entries on the
+ledger group. A packed page append that leaves the head in planning
+[renews the lease](../../internal/requestledger/head_page.go) from
+the applying index. The ledger also supports an optional commit-clock
+duration. An index-only lease can remain open on a quiet group even
+after many recovery scans. See the [apply tests](../../internal/replicatedstate/request_ledger_planning_lease_test.go).
 
-The production planning lease is `requestledger.MaxPlanningLeaseSpan`
-(2^20 applied indexes on the ledger group), and appending plan pages does
-not renew it. So an abandoned Planning request on a quiet ledger group is not
-reclaimed, by a background or a capacity-demanded pass, until about a
-million other commands have applied there; and a live, slow upload of a large
-plan on a very busy ledger group can be expired before it seals (safe:
-nothing was executed, and its client gets `ErrDurableRequestExpired`).
-A capacity refusal therefore frees capacity only through abandoned Sealed
-requests and Planning requests whose lease has already passed.
-Metrics are listed under
-[observability](../operations/observability.md#transaction-recovery).
+An expired head stays indexed through cleanup. Retirement removes the
+head and open-request entry, releases the reservation and marks the
+sequence collected in one atomic step. A prepaid tombstone proves that
+this identity never executed. Its result, acknowledgment and release
+digests use a separate domain. Reopen and snapshot checks require a
+collected revision two past the terminal revision and no other request
+rows. The issuer can advance past this sequence.
+
+Further attempts to create, restart, expire, acknowledge or collect the
+retired identity conflict at the ledger. Service calls to `Begin`,
+`Execute`, `Replay` and `Acknowledge` return
+`ErrDurableRequestExpired`, even if the caller changed the bytes.
+
+#### A client returns during takeover
+
+A gateway skips requests its own `Begin`, `ExecuteBegun` or `Replay`
+is driving. It counts skips in `vibedb_txn_recovery_skipped_local_total`.
+Direct writes bypass this check. A new call can race the scan, and a
+different gateway cannot see this local set.
+
+If another controller advances the head, the caller follows the new
+revision. If it loses the pin before the head advances, it rereads the
+head with pauses from 5 to 250 ms until it sees the terminal result or
+acknowledgment. Both controllers converge on the same revision, result
+digest and acknowledgment token. A caller whose context ends first gets
+`ErrDurableRequestUnresolved`. Recovery passes and calls without a
+cancellable context report the lost pin immediately.
+
+The driver classifies each attempt as resolved, advanced, live, waiting
+or stuck. It tries to abort deterministic pre-commit stalls unless
+automatic abort is disabled. A temporary cleanup failure schedules
+another attempt. A stuck request is logged once and waits for a new
+head revision or catalog generation. Check [recovery metrics](../operations/observability.md#transaction-recovery)
+and the [reason table](#limitations).
 
 ## PostgreSQL autocommit writes
 
@@ -277,11 +243,18 @@ also retains recipes recovered from disk.
 
 ## Moving a request-ledger range
 
-Upgrade all voters before starting a split. Every voter must understand
-the permanent freeze, terminal ACK reservations and split receipts.
-Enroll two private RF3 groups in the catalog. Supply a durable topology
-session and the source machine. Keep the mapping from system files to
-voter slots stable across restarts.
+A ledger split moves the records that let clients resolve retries.
+The parent keeps serving during the initial copy. **After the permanent
+freeze, finish the transfer even if the original controller dies.**
+Releasing the old gate could let two owners decide one request.
+
+### Prepare the transfer
+
+1. Upgrade every voter to support permanent freeze, terminal
+   acknowledgment reservations and split receipts.
+2. Enroll two private RF3 groups. Keep the file-to-voter mapping stable.
+3. Supply the source machine and a durable topology session. Choose how
+   to provision all six successor voters before starting.
 
 On Unix, give [`RequestLedgerSplitController.Run`](../../gateway/replicated_request_ledger_split_controller.go)
 a [`Workspace`](../../gateway/replicated_request_ledger_split_workspace.go)
@@ -323,13 +296,16 @@ requires host recovery with a new certified incarnation.
 For externally managed storage, supply the six `Successors` and an
 idempotent `StartSuccessors` callback instead.
 
-To resume private staging, call `Run` with the same workspace and voter
-keys or reopened machines.
-Leave `Plan` empty to recover the saved plan. A verified permanent freeze
-allows a replacement controller to resume without the original topology
-session. If using the original session, the controller settles any matching
-pending freeze command. Without a workspace, retain the plan and supply
+### Restart after interruption
+
+Call `Run` with the same workspace and voter keys or reopened machines.
+Leave `Plan` empty to load the authenticated plan. A verified permanent
+freeze permits recovery without the original topology session. With
+that session, the controller settles any matching pending freeze command.
+If you manage storage without a workspace, retain the plan and pass
 `Stages` and `Journal` directly.
+
+### Check the handoff
 
 1. The controller checks identities and capacity before fencing the source.
    It copies both halves from a pinned cut while the parent serves traffic.
@@ -363,11 +339,13 @@ Cancellation after the permanent fence requires resuming the transfer.
 
 ## Direct write retries after a split
 
-If a direct write loses its reply, retry with the same request identity.
-An embedded RF3 gateway can return the committed result from a local voter
-or a matching archived receipt. It never submits the original write to a
-child. The gateway checks authorization, tenant, source identity, schema,
-issuer lane, sequence and command digest.
+Suppose a direct write on A succeeded, the reply was lost and the
+catalog now lists only A's children. Retry with the original identity.
+The gateway looks for a **receipt** proving success. It never submits
+another mutation to a child.
+
+A local voter or archived record must match the authorization, tenant,
+source, schema, issuer lane, sequence and command digest.
 
 Before adopting a child, each voter archives the latest successful direct
 result per lane from the sealed parent. Each record costs 56 bytes. A

@@ -2,25 +2,34 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Scaling
 
-Join an empty node, rebalance replicas, then retire a node only after
-confirming that its groups can move. Use a surviving frontend for every
-command so the control connection stays available while the old node drains.
+A node can join successfully without receiving a replica. Track membership,
+placement and retirement as three separate outcomes.
 
-Record each request ID before sending it. If the connection breaks,
-[check the operation](#retry-and-exit-rules) before starting another.
-The [Linux test](../benchmarks/seamless-scale-in-out-method.md) exercises
-a three-to-four-to-three node cycle under load.
+| Goal | Evidence before proceeding |
+| --- | --- |
+| Add capacity | `cluster nodes` lists the new ID as `active`. |
+| Spread traffic | Check moved-group counts and any [placement advisories](#failure-domains). |
+| Stop a process | Confirm `safe_to_stop=true`, zero retiring references and no blockers. |
+
+Use a surviving frontend for every command. There is no cancellation or
+rollback command. Save each request ID before submitting the change.
+[Reuse the ID](#retry-and-exit-rules) after a disconnect. The
+[Linux test](../benchmarks/seamless-scale-in-out-method.md) adds a fourth
+node and returns to three under load.
 
 ## Prerequisites: bootstrap operator and node credentials
 
-All nodes and CLI binaries must run the exact same build. Mint credentials from
-your cluster CA (point `--address` at a frontend you do **not** plan to retire):
+Use the same build for every node and CLI. Replace the sample paths and
+loopback addresses with your own. Set `gateway_id` to the 32-hex ID of
+the surviving frontend. The first two commands use the CA key and update
+authorization policy. Keep the resulting private material off public hosts.
+Run `serve-node` in its own terminal.
 
 ```sh
 # 1. Mint operator cert + operator-profile.vibejson and grant membership+topology
 vibedb cluster init-operator --ca-cert /abs/ca.pem --ca-key /abs/ca.key \
   --trust-domain-from /abs/node-1/node-cert.pem \
-  --address 127.0.0.1:17400 --server-node <32-hex-gateway-node-id> \
+  --address 127.0.0.1:17400 --server-node "${gateway_id:?}" \
   --out-dir /abs/operator --policy /abs/authorization-policy.vibejson --update-policy
 
 # 2. Mint empty node cert, prepare-node.vibejson & public node-descriptor.vibejson
@@ -46,17 +55,18 @@ Record each node's 32-hex ID and `incarnation` (required by `decommission`).
 
 ## Add a node (`join`)
 
-Always pass an explicit 64-hex `--request-id` so timeouts or disconnects can be
-retried idempotently:
+Generate a 64-hex ID once. Save the operation ID returned by `join`
+as `operation` for later status checks.
 
 ```sh
 req_id=$(openssl rand -hex 32)
+printf '%s\n' "$req_id"
 vibedb cluster join --profile /abs/operator/operator-profile.vibejson \
   --node-file /abs/node-4/init/node-descriptor.vibejson \
   --request-id "$req_id" --wait 10m --json
 
 vibedb cluster status --profile /abs/operator/operator-profile.vibejson \
-  --operation <operation-id> --wait 5m --json
+  --operation "${operation:?}" --wait 5m --json
 ```
 
 **Success:** `state=complete`, no blockers, node `active` in `cluster nodes`.
@@ -104,13 +114,15 @@ and byte budgets apply across the entire durable operation (including restarts).
 
 ## Decommission a node
 
-Generate the ID once and record it. For a retry, reuse the saved value.
+Set `retiring_id` and `incarnation` from the saved `cluster nodes` output.
+Confirm the node is not the sole designated controller. Generate and save
+the request ID once. Reuse it for retries.
 
 ```sh
 decommission_id=$(openssl rand -hex 32)
 printf '%s\n' "$decommission_id"
 vibedb cluster decommission --profile /abs/operator/operator-profile.vibejson \
-  --node <32-hex-id> --incarnation <n> \
+  --node "${retiring_id:?}" --incarnation "${incarnation:?}" \
   --request-id "$decommission_id" --wait 10m --json
 ```
 
@@ -159,7 +171,8 @@ response warns that the new node's label is already in use.
 ## Limitations
 
 - No cancel or rollback command for an in-flight scaling operation.
-- Request-ledger key ranges do not change online.
+- Scaling commands do not repartition the request ledger. That requires
+  [separate enrollment](../design/exactly-once-writes.md#moving-a-request-ledger-range).
 
 ## Source map
 

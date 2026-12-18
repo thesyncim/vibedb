@@ -1,16 +1,13 @@
-// Package planner provides the bounded, deterministic search core used to
-// turn relational expressions into physical query plans.
+// Package planner chooses a physical plan for a relational expression.
 //
-// The package deliberately knows nothing about SQL syntax, catalogs, storage,
-// or RPC. Callers supply rules and a Model. The core owns the parts that every
-// optimizer otherwise gets subtly wrong in its own way: equivalence groups,
-// duplicate suppression, rule scheduling, required and provided physical
-// properties, enforcers, multidimensional costs, cancellation, and hard search
-// budgets.
+// Callers supply transformation rules and a cost model. A [Memo] groups
+// expressions that produce the same logical result. Rules add alternatives
+// to each group and the planner suppresses duplicates.
 //
-// A Memo group represents one relational result. Logical transformation rules
-// and physical implementation rules add equivalent expressions to that group.
-// Optimize performs top-down dynamic programming over (group, required
-// properties), so one group may have different winners for singleton,
-// partitioned, or ordered consumers without copying the logical tree.
+// [Optimizer.Optimize] searches from the requested result down to its inputs. It
+// keeps a winner for each combination of group and required properties.
+// For example, an ordered consumer and a partitioned consumer can choose
+// different implementations of the same expression. The search accounts
+// for the cost of enforcing a missing property and respects cancellation
+// and search budgets.
 package planner

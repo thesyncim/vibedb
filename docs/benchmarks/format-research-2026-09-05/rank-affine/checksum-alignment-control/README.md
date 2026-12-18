@@ -1,28 +1,31 @@
-# Checksum and alignment diagnostics
+# Isolate checksum loop alignment
 
-[Benchmark methods](../../../README.md)
+[Benchmark recipes](../../../README.md)
 
-Use these fixtures to isolate the effect of loop alignment on a checksum
-measurement. The diagnostic workflow copies the frozen sources to a
-temporary directory. The regular comparison keeps its original source.
+A small change in an unrelated function can move a hot loop across a
+cache-line boundary. Use these frozen inputs to check whether a packed
+scan result is sensitive to code placement.
 
-The control assembly contains two noescape functions with the same 16-byte
-byte-XOR loop. `PCALIGN $64` followed by explicit padding puts one loop at
-offset 24 and the other at offset 56 from a 64-byte boundary. The test file
-checks both functions against an independent scalar oracle for lengths and
-slice offsets that cross alignment and tail boundaries. The workflow verifies
-the emitted bytes and addresses before it runs six alternating control pairs.
+## Read the controls
 
-The stabilized durable replacement keeps the same byte-XOR result while
-folding `uint64` chunks with `encoding/binary`. It is applied only in two
-temporary detached worktrees. The packed runner retains the original and
-stabilized logs in separate ABBA blocks, so a result cannot be mistaken for a
-production benchmark or pooled with the primary comparison.
+1. **Check the assembly.** Two `noescape` functions run the same 16-byte
+   XOR loop. `PCALIGN $64` and padding place the loops 24 and 56 bytes
+   from a 64-byte boundary. The verifier checks the emitted instructions
+   and addresses before six alternating pairs.
+2. **Check the checksum.** An independent scalar implementation tests
+   both functions across slice offsets, lengths and tail boundaries.
+   The stabilized helper folds `uint64` chunks via `encoding/binary` and
+   must produce the same byte XOR.
+3. **Keep the runs separate.** The workflow copies inputs to temporary
+   storage. Only two detached worktrees receive the stabilized helper.
+   Compare the original and modified logs in their own ABBA blocks.
+   Pooling these with the primary comparison would change the workload.
 
-Its seven packed cases are the high-cardinality point read plus workers 1 and
-4 for the 100,000-row low-cardinality, one-million-row low-cardinality, and
-100,000-row high-cardinality partitioned scans. Replacement and batch-write
-cases remain separate post-timing profiles.
+The seven timed cases include a high-cardinality point read and scans
+with one and four workers over three partitioned data sets. The
+low-cardinality sets hold 100,000 and one million rows. The
+high-cardinality set holds 100,000. Replacement and batch-write profiles
+run separately after timing.
 
 ## Inputs
 

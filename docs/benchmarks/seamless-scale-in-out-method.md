@@ -7,34 +7,48 @@ and native clients active while a cluster grows from three nodes to four
 and returns to three. It repeats that cycle three times, restarts the
 controller and target during migration and reuses operation IDs on retry.
 
-Use `VIBEDB_SEAMLESS_SCALE_E2E=1` to enable the test. Record the selected
-profile before interpreting latency or continuity results.
+## Run on Linux
+
+Run this on an isolated host for the default `dedicated` profile.
+The test records its measurements in the TSV file you select.
+
+```sh
+evidence=$(mktemp -d)
+VIBEDB_SEAMLESS_SCALE_E2E=1 \
+VIBEDB_SEAMLESS_SCALE_EVIDENCE="$evidence/qualification.tsv" \
+go test -v -count=1 -timeout=35m -run '^TestSeamlessScaleInOutProcessQualification$' ./internal/gatewayruntime
+```
 
 ## Workload and conservation
 
-- 16 open-loop workers (each holding SQL + mTLS native sessions); calibration
-  descends 1,200 / 1,000 / 800 / 600 / 400 req/s and keeps the first rate that
-  completes ≥97% of offered load with no missed arrivals and p99 queue lag
-  ≤500 ms (fixed 400 req/s under `shared-runner`).
-- Zero errors, timeouts, or missed arrivals permitted; exact
-  `(table, key, version, value, request)` acknowledgement digest must match
-  post-stop verification.
-- Retiring-frontend connections must hold `safe_to_stop=false` until
-  gracefully drained; both migration `throttled_calls` and `throttled_bytes`
-  must be positive.
+Each of 16 workers holds a SQL session and a native mTLS connection.
+They schedule requests independently of completion time. Calibration
+tries 1,200, 1,000, 800, 600 and 400 requests per second in order. The
+first usable rate completes at least 97% of offered work, misses no
+arrivals and keeps p99 queue lag within 500 ms. The shared runner uses
+a fixed 400 requests per second.
+
+Reject a run with any error, timeout or missed arrival. After shutdown,
+verify the digest of acknowledged `(table, key, version, value, request)`
+tuples. A connection on the retiring frontend must keep `safe_to_stop`
+false until drained. Check that `throttled_calls` and `throttled_bytes`
+both increased during migration.
 
 ## Evidence format (schema 2 TSV)
 
-Requires ≥5 baseline, ≥3 during, and ≥3 after 10-second windows (≥10,000
-samples/phase), plus markers `empty_target_at_enrollment`,
-`controller_restarted`, `target_restarted`, `duplicate_operation_stable`,
-`post_restart_operation_recovered`, `safe_to_stop`, `node_stopped`,
-`acknowledged_data_intact`, `no_skipped_success`, `survivor_session_stable`,
-`retiring_session_blocked`, and `retiring_session_released` all equal to `1`.
+Count 10-second windows. Require at least five before migration, three
+during it and three after it, with at least 10,000 samples in each phase.
+Assign migration windows overlapping the first 10 seconds after an
+injected restart to `during_recovery`. Both pause and p99 have a 10-second
+ceiling there. Other migration windows belong to `during_steady`.
 
-During-migration windows intersecting 10 s after an injected restart go to
-`during_recovery` (10 s pause/p99 ceiling); all other windows go to
-`during_steady`.
+Every marker below must equal `1`.
+
+| Evidence | Markers |
+| --- | --- |
+| Enrollment and recovery | `empty_target_at_enrollment`, `controller_restarted`, `target_restarted`, `duplicate_operation_stable`, `post_restart_operation_recovered` |
+| Connection continuity | `survivor_session_stable`, `retiring_session_blocked`, `retiring_session_released` |
+| Final state | `safe_to_stop`, `node_stopped`, `acknowledged_data_intact`, `no_skipped_success` |
 
 ## Bounds (`dedicated` defaults)
 

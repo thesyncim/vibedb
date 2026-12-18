@@ -2,44 +2,52 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Upgrades
 
-Keep the old binaries and a verified [backup](backup-restore.md). Test
-reopening a copy before upgrading the only working installation. Catalog
-migration can change files on open.
+Treat the writer commit as part of the backup. Keep its binaries and a
+[verified copy](backup-restore.md) until you have tested the replacement.
+Opening a catalog can migrate files. Always try the new binary on a copy
+before opening the original.
 
-For a rolling change, check the version window, wire compatibility and
-disk compatibility separately. If the builds cannot communicate, use
-[logical migration](#moving-data-to-a-new-build). A backup that works with
-the old binary can still fail the new binary’s grammar checks.
+For a rolling upgrade, check all three boundaries. If you cannot establish
+compatibility, use [logical migration](#moving-data-to-a-new-build).
+
+| Boundary | What to check |
+| --- | --- |
+| Version window | Every participant accepts the intended active version. |
+| Wire | The actual peer binaries accept each other's internal TLS build preface. |
+| Disk | The candidate build can reopen a copy and read known records and indexes. |
 
 ## Build checks and pre-flight verification
 
-- **Wire preface (`internal/buildgate`):** Internal TLS streams exchange a
-  104-byte build preface with wire/disk grammar digests and capability bits;
-  mismatches fail closed. Treat the exact Git commit (not just the preface) as
-  the compatibility unit.
-- **Version window (`internal/clusterversion`):** Print this binary's protocol
-  version window, and check it against version strings you supply.
-  `--check-peers` does not contact any node: you type the peer versions.
+Internal TLS streams exchange a 104-byte preface containing wire and disk
+grammar digests and capability bits. Incompatible peers refuse the stream.
+Even matching prefaces cannot prove that every application operation behaves
+the same.
 
-  ```sh
-  vibedb cluster version --json
-  vibedb cluster version --check-peers 1.0,1.1 --active 1.0 --json
-  ```
+Run these commands for each build. Replace the example versions with your
+own. `--check-peers` evaluates the values you supply locally.
 
-  Prometheus `/metrics` exports `vibedb_cluster_binary_version_info` (this
-  binary's window). No component negotiates a cluster-wide active version, so
-  none is exported.
+```sh
+vibedb cluster version --json
+vibedb cluster version --check-peers 1.0,1.1 --active 1.0 --json
+```
+
+Prometheus exports `vibedb_cluster_binary_version_info` for the
+individual process. No component negotiates a cluster-wide active version.
 
 ## Moving data to a new build
 
-1. Back up the existing state with the old build ([embedded](embedded-backup.md),
-   [RF3](backup-restore.md), or stopped full cluster copy). The backup is a
-   rollback point for the old build only.
-2. Export logical data via your application (e.g. SQL `SELECT`), stand up a
-   fresh cluster/root on the new build, and reload.
-3. Build all binaries (`vibedb`, `vibedb-shard`, `vibedb-gateway`,
-   `vibedb-verify`) into one directory so a stale `vibedb-shard` on `PATH` is
-   never mixed with a newer launcher.
+1. Build `vibedb`, `vibedb-shard`, `vibedb-gateway` and `vibedb-verify`
+   together. Use explicit paths to avoid starting a stale binary from `PATH`.
+2. Pause writes. Take an [embedded backup](embedded-backup.md), an
+   [RF3 backup](backup-restore.md) or a complete stopped cluster copy.
+   For a closed SQL catalog, include the job journal (for example
+   `app.vdb.jobs`) if present. Keep the entire backup for the old build.
+3. Export through the old application, for example with SQL `SELECT`.
+   Save schema definitions alongside rows. Create a fresh root with the
+   new build and load the export.
+4. Compare row counts, known keys, indexed reads and application invariants.
+   Route clients only after the checks pass. Once the new system takes
+   writes, returning to the old backup would lose those changes.
 
 ## Source map
 

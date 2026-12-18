@@ -1,45 +1,34 @@
-// Package driver exposes VibeDB's JSON/SQL runtime through database/sql and a
-// lower-level Session API.
+// Package driver runs SQL sessions and adapts them to database/sql.
+// Most Go applications can start with the root vibedb package, which
+// exposes the native [Session], [Prepared] and [Cursor] types directly.
 //
-// Importing the package registers driver name "vibedb". A database/sql DSN is
-// the durable catalog path. Open and Connector APIs are also available when a
-// caller needs explicit lifetime, options, or session control.
+// # Choose an owner
 //
-// SQL tables store canonical JSON documents in the same durable table
-// engine as the native facade. A schema constrains required paths and scalar
-// kinds; exact indexes map one or more JSON paths to exact terms. DDL publishes
-// one catalog statement atomically. DML publishes primary rows and exact-index
-// postings in one generation cut.
+// Use [NewMemorySession] for a private database. For multiple sessions
+// on one local catalog, call [Open] once and use [Database.NewSession].
+// Each session serves one caller at a time. Close active cursors before
+// reusing the session and close every session when finished.
 //
-// The driver executes the current sql package surface, including views,
-// INSERT from values or queries, RETURNING, generalized joins, derived tables,
-// predicate subqueries, set operations, ordinary and bounded recursive CTEs,
-// scalar/CASE/CAST expressions, aggregates, HAVING, output ordering, windows,
-// and EXPLAIN. Unsupported shapes return typed errors; see
-// docs/reference/sql.md for the exact boundary.
+// For database/sql, use [OpenPool] with a catalog path or [OpenMemory]
+// for an isolated pool with one connection. Importing this package also
+// registers the driver name "vibedb". The file DSN is a catalog path.
 //
-// Transactions may read and write multiple tables. Read Committed is the
-// database/sql default; Repeatable Read/Snapshot and Serializable are admitted
-// explicitly. Multi-table commits on the fixed synchronous SQL durability
-// profile use the catalog transaction decision log and are crash-atomic.
-// SAVEPOINT, ROLLBACK TO, and RELEASE operate on bounded staged overlays. DDL
-// inside a transaction is refused.
+// # Writes and recovery
 //
-// Sessions are single-consumer. A *sql.DB may be shared and database/sql owns
-// connection pooling. Prepared statements are reusable; each execution binds
-// its own parameters and bounded workspace. Cancellation is checked during
-// parsing, planning, scans, joins, sorting, grouping, windows, mutation
-// staging, and result publication.
+// A prepared statement binds values on each execution. The session owns
+// transaction state, including staged changes and savepoints. For durable
+// transactions spanning tables, the catalog records a decision that
+// recovery can apply to all participants.
 //
-// Catalogs use one current unreleased development grammar. Open accepts that
-// grammar exactly and has no migration reader for older development images.
-// Tables are stored in the catalog's owned table directory with identity-bound
-// primary and recovery-journal sidecars. A persistence error may have an
-// unknown commit outcome; callers must close, reopen, and reconcile rather
-// than blindly retrying the same handle.
+// Keep the catalog, lock, table directory and any job journal together.
+// If persistence fails during commit, close the session, reopen the catalog
+// and check whether the write took effect before trying again. Development
+// builds can change the file format. See docs/format.md and docs/durability.md.
 //
-// OpenCluster and OpenClusterConnector add one-shard placement/write preflight
-// to an embedded catalog. They do not start a network service or provide
-// replication. InitializeShardStore/OpenShardStore are the stricter identity
-// boundary used by the experimental shard runtimes.
+// # Shard integration
+//
+// [OpenCluster] and [OpenClusterConnector] check single-shard placement
+// for an embedded catalog. They start no network service and add no replicas.
+// The shard runtime uses [InitializeShardStore] and [OpenShardStore] to
+// bind storage to a shard identity.
 package driver

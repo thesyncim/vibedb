@@ -2,9 +2,14 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Local cluster
 
-Run three processes on one machine, insert a row through `psql` and read it
-after a restart. Keep the listener on loopback. It trusts local clients.
-If one child exits, the supervisor stops the others.
+This exercise answers one question. Does a row acknowledged by a three-voter
+cluster survive a complete process restart? You will need two terminals.
+The first runs the supervisor. The second runs a PostgreSQL client.
+
+**Use a trusted machine.** The development listener accepts local clients
+without authentication or TLS. Keep it on loopback. The supervisor stops
+every child if one exits. For a failover test, use the
+[separate process tests](node-failure.md#verify-restart-behavior-locally).
 
 ## Prerequisites
 
@@ -40,14 +45,21 @@ root=$(mktemp -d /tmp/vdb.XXXXXX)
   --pg-listen 127.0.0.1:7432
 ```
 
-Wait for `VibeDB development RF3 physical cluster ready: 127.0.0.1:<port> (3 nodes)`.
-This starts 3 `serve-node` processes hosting the catalog, request-ledger, and
-built-in data RF3 groups, with node 1 as controller and loopback SQL on
-`127.0.0.1:7432` (user `local`, DB `vibedb`, no TLS). Use `--pg-listens
-127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632` for SQL on all nodes,
-`--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092` for each
-node's [`/metrics`](observability.md#prometheus-metrics-healthz-readyz), or
-`--physical-nodes 6` for a 6-node cluster.
+Wait for this line before connecting.
+
+```text
+VibeDB development RF3 physical cluster ready: 127.0.0.1:7432 (3 nodes)
+```
+
+Each of the three `serve-node` processes hosts replicas of the catalog,
+request ledger and built-in data groups. Node 1 runs the controller.
+To change the exercise, make these choices before startup.
+
+| Goal | Option |
+| --- | --- |
+| Connect to every node | Replace `--pg-listen` with `--pg-listens 127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632`. |
+| [Scrape metrics](observability.md#prometheus-metrics-healthz-readyz) | Add `--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092` on each launch. |
+| Spread groups over six processes | Set `--physical-nodes 6`. Supply one endpoint per process if using either list option. |
 
 ### Read-authority policy
 
@@ -62,7 +74,7 @@ Override on first start with `--read-authority=false` or `--read-authority=true`
 In a second terminal, connect and run the SQL once.
 
 ```sh
-psql 'postgresql://local@127.0.0.1:7432/vibedb?sslmode=disable'
+psql -X -At -v ON_ERROR_STOP=1 'postgresql://local@127.0.0.1:7432/vibedb?sslmode=disable'
 ```
 
 ```sql
@@ -78,8 +90,7 @@ VALUES ('employee-0001', 'Ada', 'Platform', 1, true);
 SELECT id, name, team, score, active FROM employees WHERE id = 'employee-0001';
 ```
 
-The default wire format returns JSON values. With `psql -At` the row looks
-like this.
+With the default JSON wire encoding, the last line should be
 
 ```text
 "employee-0001"|"Ada"|"Platform"|1|true
@@ -104,13 +115,14 @@ Use the [wire endpoint](../api/pgwire.md) to test application migrations.
 
 ## Root layout and limitations
 
-`<root>` is `0700` and contains private keys (`cluster.vibejson`,
-`authorization-policy.vibejson`, `durable-ack-key`, `wal-key-source`,
-`node-<n>/`, `backups/`, `.supervisor.lock`)—never share it in bug reports.
+Keep the root private (mode `0700`). It contains keys as well as
+`cluster.vibejson`, `authorization-policy.vibejson`, `durable-ack-key`,
+`wal-key-source`, `node-<n>/`, `backups/` and `.supervisor.lock`.
+Never attach this directory to a bug report.
 
-- Single host only; if any node exits, the supervisor stops all nodes.
-- Generated client identity has `data_read`/`data_write` only (use
-  `vibedb cluster init-operator` for `topology`/`membership`/`backup`).
+The generated client identity grants only `data_read` and `data_write`.
+For `topology`, `membership` or `backup`, provision an operator with
+[`vibedb cluster init-operator`](scaling.md).
 
 ## Source map
 

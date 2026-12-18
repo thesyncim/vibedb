@@ -2,61 +2,57 @@
 
 [Documentation](../README.md) / [Design](README.md) / Snapshot-read checker
 
-To detect a fractured read, record what the client observed. If a transaction
-changes rows on two groups together, a snapshot must show both changes or
-neither. The checker tests that condition independently of the code that
-served the read.
+A transfer changes two balances from `100, 20` to `70, 50`. A reader
+reports `70, 20`. Both values existed, but they never belonged to
+the same committed snapshot. This is a **fractured read**.
 
-The two modes below belong to a simulator. For the running database see
-[as-of SQL](as-of-reads.md) and [ordinary read policies](reads-and-time.md).
+The history checker starts with client observations. It asks whether
+any allowed execution could have produced those values. A simulator
+generates repeatable histories and deliberately breaks protocol rules
+to check that failures remain detectable.
 
 ## Status
 
-- `internal/histcheck` checks a client-observed history. It imports only
-  the `hlc.Timestamp` value type from the implementation.
-- `internal/snapshotmodel` is a deterministic simulation of the intended
-  design:
-  - unmutated runs pass the checker in every profile
-    (`TestModelSweepPassesChecker`, `TestStrictOrderIsExactUnderChaos`);
-  - each of its 26 seeded mutations is caught by the check that exists for
-    it on fixed seeds (`TestMutationsAreCaught`);
-  - a run is deterministic for its seed and round-trips through the
-    JSON-lines encoding (`TestModelRunIsDeterministicAndEncodable`).
-- On today's code a cross-group `read_batch` can return a fractured read,
-  because each group answers from its own cut. The test injects a legal
-  delay on one read leg across a durable two-group write, and the checker
-  reports `fractured-read`
-  (`TestRF3CrossGroupReadBatchFracturesADurableWrite`). The test keeps that
-  as the documented current limitation.
+The checker and simulator serve different purposes.
 
-The model computes a closed timestamp from the commit clock and the
-earliest prepared transaction. Ordinary stale reads use that lower bound
-for freshness. Explicit [as-of reads](as-of-reads.md) also consult old row
-values to exclude later changes.
+| Component | Question it answers |
+| --- | --- |
+| [History checker](../../internal/histcheck/doc.go) | Does the recorded history violate a property? Its only shared implementation type is `hlc.Timestamp`. |
+| [Simulator](../../internal/snapshotmodel/doc.go) | Which rules prevent anomalies under a controlled failure schedule? |
+| [RF3 test](../../internal/raftservice/snapshot_history_rf3_test.go) | Can a real `read_batch` split a durable write across two groups? Yes. Delaying one leg can expose the two sides at different times. |
+
+From the repository root, reproduce the real example and run the
+simulator checks.
+
+```sh
+GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3CrossGroupReadBatchFracturesADurableWrite$' -count=1 -v
+GOEXPERIMENT=simd go test ./internal/snapshotmodel -run '^Test(ModelSweepPassesChecker|MutationsAreCaught|StrictOrderIsExactUnderChaos)$' -count=1 -v
+```
+
+A passing first test means the checker **detected** the documented
+fracture. The simulator tests expect valid histories to pass and each
+seeded defect to trigger the designated check. The model also tests
+deterministic replay and JSON Lines round trips.
 
 ## What the model guarantees
 
-In both modes:
+The two modes below are simulator settings. For deployed read guarantees
+see [ordinary reads](reads-and-time.md) and [historical SQL](as-of-reads.md).
 
-- **Strong reads and writes are linearizable regardless of clock skew.**
-  The huge-skew profile (two seconds of skew, five gateways) holds this.
-  A strong read that takes `T` from the gateway clock fails it.
-- **Every snapshot read is consistent at its `T` and never fractured.**
-- **Real-time timestamp order holds within a scope.** If write A
-  completes before write B is invoked and they share a key, a Raft group,
-  a session or a gateway, then `ts(A) < ts(B)`.
-- **Bounded staleness:** a stale read's `T` is the gateway's physical
-  clock minus the bound, raised to the session floor. The check
-  `T.WallTime ≥ invoke − bound − MaxSkew` is exact while every clock is
-  within `MaxSkew` of true time.
+Both modes require strong operations to be linearizable even under
+clock skew. Every snapshot must match one state at its timestamp `T`.
+When write A finishes before write B starts, A must have an earlier
+timestamp if they share a key, group, session or gateway.
 
-The modes differ for two writes on disjoint groups through different
-gateways and sessions:
+A simulated stale read takes the gateway clock minus the requested
+bound, raised to the session floor. With clocks inside `MaxSkew`,
+the necessary freshness test is
+`T.WallTime ≥ invoke − bound − MaxSkew`.
 
-- **Default mode:** timestamp order may disagree with real time by at most
-  the difference of two clocks, `2·MaxSkew`.
-- **StrictOrder mode:** timestamp order matches real time for every pair,
-  with no assumption on clock offset.
+The modes differ for writes that share none of the four scopes.
+Default mode allows their timestamps to reverse by up to
+`2 × MaxSkew`. StrictOrder requires real-time ordering for every pair
+regardless of clock offset.
 
 ### The causal-reverse anomaly (default mode)
 
@@ -69,21 +65,18 @@ Here is the smallest case (`TestCausalReverseIsExposedByAnAsOfRead`).
 3. A read at `T = 55` sees write 2 and not write 1, although write 1
    finished first.
 
-Every safety check passes: the read is a consistent snapshot at 55, and
-both writes and strong reads stay linearizable. The checker records it as
-a `causal-reverse` note naming the exposing read, never as a violation. A
-reversal larger than `2·MaxSkew` is a violation. The bound is
-`2·MaxSkew`, not `MaxSkew`, because `MaxSkew` bounds each clock against
-true time, so two clocks can differ by twice that.
+The snapshot at 55 is internally consistent. The checker records a
+`causal-reverse` note identifying the read that exposed it. Two clocks
+can err in opposite directions, so only a reversal larger than twice
+the skew limit violates the default cross-scope rule.
 
-The huge-skew profile produces causal reversals
-(`TestHugeSkewProducesCausalReversals`).
-`TestModelSweepPassesChecker` logs, per profile, the number of reversals,
-how many a read exposed, and the largest.
+See `TestHugeSkewProducesCausalReversals`. The profile sweep records
+the total reversals, the count exposed by reads and the largest gap.
 
 ## History format
 
-One JSON object per line, one line per operation:
+Record one operation per line. In this example write 7 sets `a` and
+deletes `b`. Read 8 reports the complete effect of that write.
 
 ```json
 {"id":7,"session":"c1","kind":"write","invoke_ns":10,"complete_ns":20,"outcome":"ok","ts":{"wall_ns":15,"logical":0},"writes":[{"key":"a","value":"v7"},{"key":"b","delete":true}],"gateway":"gw1","groups":["g1","g2"]}
@@ -114,175 +107,133 @@ Unknown fields are rejected (`TestJSONLinesRoundTripIsStableAndStrict`).
 | `session-timestamp-regression`, `read-your-writes` | A session's `T` never goes back, and is at least its own earlier commit ts | Exact | O(n log n) |
 | `staleness-bound` | `T.WallTime ≥ invoke − bound − MaxSkew` | Exact under the skew bound | O(n) |
 
-Version order is commit-timestamp order when both writes report a ts, and
-real-time order otherwise. A pair ordered by neither is never reported, so
-the fractured-read check works on today's reads, which report no `T`.
+### Interpreting a result
 
-Untimestamped writes are constrained only by reads. That keeps the check
-sound when a system exposes no commit ts, but every such write becomes a
-search variable:
+Start with the reduced witness. The checker removes operations until
+no single deletion preserves that violation. Failed, refused and
+unknown reads cannot establish a violation. If the search budget runs
+out, the result is **inconclusive**. Reduce the trace or supply more
+timestamps before drawing a conclusion.
 
-- Short model histories with every commit ts removed show no violation,
-  and at least 95% are decided within the default budget
-  (`TestModelSweepWithoutCommitTimestamps`).
-- Full-length runs exhaust the budget and are reported inconclusive. A
-  real history recorded today must therefore stay small; the real-history
-  test has four operations.
-- Histories with every commit ts and every `T` removed, the shape of
-  today's reads, pass the remaining checks
-  (`TestModelSweepWithoutAnyTimestamps`).
+For two timestamped writes, version order follows their commit times.
+Otherwise the checker uses real-time order where possible. If neither
+orders the pair it cannot infer a fracture from that pair alone.
+Absent commit timestamps also enlarge the snapshot search because
+each write becomes a variable constrained by observations.
 
-Refused, failed, and unknown reads are never violations. An inconclusive
-search is reported on its own and is neither a pass nor a violation.
-Witnesses are minimal by deletion. The hand-written cases are in
-[histcheck_test.go](../../internal/histcheck/histcheck_test.go).
+In `TestModelSweepWithoutCommitTimestamps` the default budget decides
+at least 95% of short traces. Full-length traces exhaust it. The RF3
+example needs only four operations. `TestModelSweepWithoutAnyTimestamps`
+shows which checks still run with both write and read timestamps
+removed. See the [handwritten cases](../../internal/histcheck/histcheck_test.go).
 
 ## Model rules (both modes)
 
-- **Stamp:** a leader stamps an entry at proposal with
-  `max(HLC, CommitClock.Next())`, by absorbing the applied `CommitClock` into
-  its HLC. This is the clock handoff a new leader needs. Log order is
-  first-in-first-out per term. Gateways never stamp.
-- **2PC:** participants prepare at their stamp `p`. The commit ts is
-  `s = max(p)`, and the first decision recorded in the first participant's
-  group wins. A participant leader absorbs `s` before stamping the commit
-  entry. A target refuses `s < p`. Abort tombstones the transaction.
-- **Recovery:** if a coordinator dies, recovery commits at `max(p)` when every
-  participant is prepared or committed, and aborts otherwise.
-- **Acknowledgement:** there is no commit wait.
-  - A single-key write is acknowledged once applied on its leader.
-  - A transaction is acknowledged once its decision is durable and every
-    participant has applied it. Acknowledging at the decision alone breaks
-    strong-read linearizability under skew (the
-    `acknowledge at decision` mutation).
-- **Causality:** a gateway keeps the highest timestamp it has observed. A
-  session keeps a floor: its own commit timestamps and read `T`s. Every
-  request carries the higher of the two, and the leader absorbs it into its
-  HLC.
-- **Closure and window:** `closed = min(CommitClock, MinPreparedTS.Prev())`. A
-  replica keeps a bounded before-image window. Its floor is the highest
-  pruned version ts, and is reset to `CommitClock` on snapshot install,
-  reopen, and ownership or schema transition.
-- **Read at `T`:**
-  - Below the floor: refuse with history-unavailable.
-  - Above closure: the gateway sends the leader a tick request carrying `T`,
-    and the tick entry's stamp exceeds `T`; then the gateway retries. A read
-    that cannot close is a named `closure-stall`.
-  - Otherwise: answer from current state with every before-image newer than
-    `T` undone.
-- **Strong read:**
-  1. The barrier each group's leader already answers returns its applied
-     `CommitClock`. `T` is the maximum of those and of the request's causal
-     timestamp.
-  2. Every group answers as of `T`, closing it with a tick if needed.
+### Ordering writes
+
+1. A session remembers its highest commit and read timestamps. The
+   gateway remembers the largest timestamp it has observed. The
+   request carries the greater value to the leader.
+2. The leader absorbs that value and its group's commit clock into its
+   HLC. It stamps proposals at or above `CommitClock.Next()` and keeps
+   their order within a term.
+3. In two-phase commit each participant prepares at its stamp `p`.
+   The decision uses `s = max(p)`. The first recorded decision at the
+   first participant wins. A leader absorbs `s` before stamping the
+   commit entry. A participant rejects `s < p`.
+4. If the coordinator dies before deciding, recovery commits only
+   when every participant prepared or committed. Otherwise it aborts
+   and records a tombstone.
+5. The leader acknowledges a single-key write after apply. For a
+   transaction it waits for the durable decision and every participant's
+   apply. A reply at decision time alone can violate linearizability.
+
+### Serving reads
+
+A strong read collects the applied commit clock from each leader
+barrier. It chooses the maximum of those clocks and the request's
+causal timestamp as `T`. It then asks each group for the state at `T`.
+
+A replica closes time at the earlier of its commit clock and the tick
+immediately before the oldest unresolved prepare. It retains old row
+values in a bounded window. The highest discarded version sets its
+floor. Installing a snapshot, reopening, or changing ownership or schema
+resets that floor to the commit clock.
+
+| Requested time | Model response |
+| --- | --- |
+| Below the floor | Refuse with history unavailable. |
+| Above closure | Request a leader tick beyond `T` and retry. A persistent failure is a `closure-stall`. |
+| Within both bounds | Undo all changes newer than `T` and return the resulting rows. |
 
 ## StrictOrder mode: clock rounds
 
-StrictOrder propagates timestamps instead of waiting out clock error. Its
-only clock assumption is a bound `ρ` on the rate drift of each node's
-elapsed clock. Rules ([strict.go](../../internal/snapshotmodel/strict.go)):
+How can two disconnected groups order writes if their clocks disagree?
+In [StrictOrder](../../internal/snapshotmodel/strict.go), a writer must
+propagate its timestamp before acknowledging success. Nodes can issue
+timestamps only while holding enough current grants. This requires
+a bound `ρ` on elapsed-clock rate drift.
 
-- **Stamping lease:** a node heartbeats every peer. The acknowledgement
-  carries the peer's HLC, which the node absorbs. The node holds a lease
-  from that peer until send time + `D` on its own elapsed clock. A node may
-  stamp only while it holds leases from a **majority** of nodes, itself
-  included. A leader without them holds its proposals.
-- **Must-ack set:** a peer counts the node in `M(peer)` from the moment it
-  acknowledges a heartbeat until `D·(1+ρ)/(1−ρ)` later on the peer's
-  elapsed clock, measured from when it received that heartbeat. By then the
-  lease has expired in real time.
-- **Forward:** to confirm a timestamp `c`, a node absorbs `c`, pushes it to
-  every member of its must-ack set, and confirms once every member still in
-  the set has absorbed it.
-- **Acknowledge:** a write is acknowledged once durable and once a majority
-  of nodes have confirmed its timestamp. The round starts at stamping and
-  overlaps replication.
-- **Persisted ceiling:** before confirming a timestamp `c`, a node durably
-  raises a stored HLC ceiling to at least `c`, in steps so the writes stay
-  rare. A restarted node's HLC starts at or above its ceiling.
-- **Restart quarantine:** a restarted node confirms nothing until the
-  observer wait has passed since it started. A lease it granted before the
-  restart may still be valid, and its must-ack set was lost with it.
-- **Restart and join:**
-  - A node coming up starts its HLC from its physical clock, raised to the
-    largest stamp in its own durable logs.
-  - It has no leases, so it stamps only after a majority has acknowledged
-    its heartbeats, each acknowledgement carrying that peer's clock.
-  - Peers reset what they knew that node had confirmed.
+### One round
 
-Why it holds. Write A is acknowledged with a confirming majority `C`. A
-later write B is stamped by node X, which holds leases from a majority `S`.
-Some node `q` is in both `C` and `S`:
+1. Each node sends heartbeats to its peers and absorbs their HLCs
+   from the replies. A grant lasts `D` from send time on the sender's
+   clock. Stamping requires a majority of grants, counting self.
+2. A peer granting a lease adds the holder to its **must-ack set**.
+   It keeps the holder for `D × (1+ρ)/(1−ρ)` after receipt on the
+   peer's clock. This covers the slowest permitted holder clock.
+3. To confirm timestamp `c`, a node absorbs it, raises its durable
+   clock ceiling if necessary and forwards `c` to every current
+   holder. Confirmation waits for every holder still in the set to
+   absorb `c`. The set is evaluated at acknowledgment.
+4. Replication and confirmation overlap. A write completes only when
+   durable and confirmed by a majority. An entry stamped during a
+   valid grant can safely commit after that grant expires.
 
-- If X's lease from `q` was granted before `q` confirmed `ts(A)`, then X was
-  still in `q`'s must-ack set at that confirmation, so `q` pushed `ts(A)` to
-  X and waited. The restart quarantine keeps this true across a restart
-  of `q`.
-- Otherwise the lease grant carried `q`'s HLC, which was already
-  `≥ ts(A)`.
+### Why the majorities matter
 
-Either way X's HLC is `≥ ts(A)` before it stamps B. An entry stamped under
-a valid lease and committed after the lease expired is safe, because only
-the stamp instant matters. Strict-chaos schedules acknowledge such writes,
-and order stays exact (`TestStrictOrderIsExactUnderChaos`).
+Suppose write A completed before node X stamps B. The majority that
+confirmed A must share at least one peer with the majority granting
+X permission to stamp.
 
-Rules this model needed beyond the brief, each with a switch that removes
-it:
+- If that peer granted X a lease first, X was in its must-ack set
+  when it confirmed A. X had to learn A's timestamp.
+- If the grant came later, the reply already carried a clock at
+  least as high as A's timestamp.
 
-- **Majority leases** (`stamp only with leases from every peer`). Requiring
-  leases from every peer stops all stamping once one node dies; the model
-  reports closure stalls.
-- **Majority confirmation with forwarding** (`acknowledge on the stamper's
-  must-ack set only`). Confirming only through the stamper's must-ack set
-  lets a node cut off from the stamper stamp below an acknowledged write,
-  while it holds a group quorum with the others.
-- **Persisted ceiling** (`restart without the persisted ceiling`).
-  Without it, a node that confirmed `ts(A)` and then restarted before
-  applying A grants a lease carrying a clock below `ts(A)`. The lease
-  holder then stamps a later write below A. A 2,000-seed sweep found this
-  schedule (rejoin-adversarial seed 1831); it is pinned in the mutation
-  table. The ceiling costs a durable write each time a confirmed timestamp
-  passes it.
-- **Restart quarantine** (`restarted peer confirms during its
-  quarantine`). Without it, a peer that restarts faster than a lease it
-  granted confirms while the lease holder can still stamp low.
-- **A must-ack set is evaluated at acknowledgement time, not stamp time,**
-  and a lease grant carries the granter's current HLC. These two rules have
-  no switch.
-- **A restarted node also absorbs the largest stamp its own replicas had
-  applied,** before catch-up. The persisted ceiling covers what it
-  confirmed.
+Either way X must stamp B later than A. Requiring every peer to
+grant would stop progress after a single death. Confirming only
+through the writer's own holders could miss an isolated leader.
 
-Results:
+### Restart safety
 
-- **Exactness:** under strict-chaos, `timestamp-realtime-order` is exact
-  for every pair, with zero `causal-reverse` notes, and every other check
-  passes (`TestStrictOrderIsExactUnderChaos`). The profile combines:
-  - 2 s of skew on nodes and gateways, and five gateways;
-  - pair cuts and whole-node isolations;
-  - restarts with clock reset and a late-starting member;
-  - leader transfers, drops and coordinator death.
-- **Without propagation:** with gateway and session propagation turned
-  off, timestamp order stays exact. That covers a pinned cut between two
-  nodes and a peer that restarts faster than a lease
-  (`TestStrictOrderHoldsWithoutPropagation`).
-- **The baseline fails strict order:** the default-mode model judged by the
-  strict rule fails under the same profile
-  (`TestNonStrictModelFailsStrictOrder`).
+A restart loses the must-ack set. The restarting peer waits out the
+observer interval before confirming any timestamp. It starts its HLC
+at the maximum of physical time, durable log stamps and its saved
+ceiling. It must reacquire grants from a majority before stamping.
+Peers forget prior confirmations by the restarted node.
 
-Cost (`TestStrictOrderCost`, which logs latency distributions and message
-counts in model time):
+The ceiling covers timestamps confirmed before the local replica
+applied them. The model advances it in durable steps. Rejoin seed
+1831 demonstrates the bug without it. A fast restart without quarantine
+can likewise let a peer confirm while a forgotten holder still stamps
+earlier values.
 
-- **Latency:** StrictOrder acknowledges writes later than the default mode
-  at the median.
-- **Node death:** when a node dies, the longest confirmation round stays
-  within four lease durations.
-- **Slow node:** every node that may stamp must learn each timestamp, so
-  one slow node slows every acknowledgement.
-- **Messages:** confirmation messages per write grow with the square of
-  the node count. Lease heartbeats cost `2·N·(N−1)` messages per heartbeat
-  interval. The model starts one confirmation round per write and does not
-  batch rounds across writes.
+### Results and cost
+
+`TestStrictOrderIsExactUnderChaos` combines two seconds of clock skew,
+five gateways, pair partitions, node isolation, restarts, a late
+member, transfer, message loss and coordinator death. It reports no
+reversals. The property also holds without gateway and session time
+propagation in `TestStrictOrderHoldsWithoutPropagation`. The default
+protocol fails this stronger rule in `TestNonStrictModelFailsStrictOrder`.
+
+`TestStrictOrderCost` measures simulated time and messages. Median
+acknowledgment latency rises. After a node dies the longest confirmation
+stays within four lease durations. A slow node still eligible to stamp
+can slow every acknowledgment. Heartbeats cost `2 × N × (N−1)`
+messages per interval. Confirmation traffic grows quadratically with
+node count because the model runs one round per write.
 
 ## Mutations
 

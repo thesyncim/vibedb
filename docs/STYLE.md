@@ -2,9 +2,10 @@
 
 [Documentation](README.md) / Contributing
 
-Write for someone trying to complete one task. Open with the result they
-can expect. Name the interface before describing its behavior. A statement
-can parse, run in the embedded driver and still fail on a cluster.
+Give the reader a question they can answer by the end of the page.
+“Can I reuse this cursor?” is easier to write for than “Cursor lifecycle.”
+Show the step that makes reuse safe and the failure to expect if someone
+skips it.
 
 ## Where a change belongs
 
@@ -16,20 +17,27 @@ can parse, run in the embedded driver and still fail on a cluster.
 | Which flag, syntax or limit applies? | [Reference](reference/README.md) |
 | What test supports the claim? | [Qualification](qualification/README.md) or [benchmarks](benchmarks/README.md) |
 
-Keep the detailed answer in one place. Link to it from the other guides.
-Put a safety warning immediately before the action that needs it.
+Choose one home for the full explanation. Elsewhere, give the reader
+enough context to choose the right link.
 
 ## Review a page
 
-- Give the page one title and a link back to its section. Keep existing
-  anchors when other pages refer to them.
-- Use language tags on code fences. Run examples with a fresh directory
-  and show the expected result. If a command changes data, explain how to
-  check the outcome before retrying.
-- Link to the implementation and a test using relative paths. Avoid line
-  numbers and counts that change whenever someone adds a test.
-- For a performance result, identify the build, machine and workload.
-  Keep raw evidence in the benchmark artifacts.
+1. **Name the environment.** Specify the client and storage mode. SQL
+   that parses locally may fail on a replicated session.
+2. **Make the first example runnable.** State prerequisites, working
+   directory and initial data. Use a language tag on every code block.
+   Mark partial snippets and define their variables.
+3. **Show success.** Include a result row, a file to inspect or a command
+   that checks the outcome. Run the example in a fresh directory.
+4. **Explain failure before risk.** Put warnings before destructive
+   commands. If a reply can be lost, explain how to check for a committed
+   write before retrying.
+5. **Support the claim.** Link to an implementation and test with relative
+   paths. For measurements, identify the build, machine, workload and
+   warmup. Keep raw samples with the benchmark artifacts.
+6. **Preserve navigation.** Use one title, a link to the parent section
+   and stable headings. Check incoming links before renaming a heading.
+   Prefer symbols over line numbers that drift.
 
 ## Generated documents
 
@@ -45,16 +53,19 @@ unsafe inventories have marker comments around the generated blocks.
 
 ## Verify changes
 
-Run the link and structure checker (also enforced by `.github/workflows/docs.yml`):
+Run the same checks as [docs CI](../.github/workflows/docs.yml) from the repository root.
 
 ```sh
-python3 -m venv /tmp/vibedb-docs-venv
-/tmp/vibedb-docs-venv/bin/python -m pip install -r scripts/docs/requirements.txt
-/tmp/vibedb-docs-venv/bin/python -m unittest discover -s scripts/docs -p 'test_*.py'
-make docs-check PYTHON=/tmp/vibedb-docs-venv/bin/python
+venv=$(mktemp -d)
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install -r scripts/docs/requirements.txt
+"$venv/bin/python" -m unittest discover -s scripts/docs -p 'test_*.py'
+make docs-check PYTHON="$venv/bin/python"
 git diff --check
 ```
 
-`scripts/docs/check.py` verifies all local paths, heading/HTML anchors, source
-line anchors, single-H1 titles, and closed code fences across every Markdown
-file in the repository.
+[The checker](../scripts/docs/check.py) reads every Markdown file. It
+checks local paths, headings, HTML and source line anchors, one H1 per
+page and closed fences. A clean run still leaves example execution and
+technical review to the author. Delete the temporary virtual environment
+when finished.

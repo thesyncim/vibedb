@@ -2,24 +2,31 @@
 
 [Documentation](../README.md) / Operations · [Stability](../status.md)
 
-For a local database, start with the [closed-copy procedure](embedded-backup.md).
-For a cluster, record the build, topology and operation IDs before making a
-change. Keep the same binaries across nodes except during a
-[compatible upgrade](upgrades.md).
+**During an incident**, first establish what can still commit. Count voters
+for each affected group, including the catalog and request ledger. Preserve
+the original data directories, logs, build IDs and request IDs.
 
-If an incident is in progress, check [quorum](node-failure.md) first.
-For a lost write response, [reconcile the outcome](troubleshooting.md#resolve-an-uncertain-write)
-before sending another request.
+| What happened? | First decision |
+| --- | --- |
+| A write timed out | [Determine whether it committed](troubleshooting.md#resolve-an-uncertain-write) before issuing another write. |
+| A machine stopped responding | [Check quorum and disk health](node-failure.md) before changing membership. |
+| A node refuses work | [Identify the admission limit](capacity-planning.md) before raising it. |
+| A move stopped progressing | [Read the blocker](scaling.md#read-blockers) before restarting a node. |
+| A file looks damaged | [Check a closed copy](verification.md) and preserve the original. |
+
+For a first deployment, [run three local processes](local-cluster.md).
+For a database embedded in an application, start with
+[backup and restore](embedded-backup.md).
 
 ## Plan and deploy
 
 | Task | Guide |
 | --- | --- |
-| Check workflow maturity & topology | [Deployment readiness](production-readiness.md) |
+| Plan failure drills and place replicas | [Deployment readiness](production-readiness.md) |
 | Size hosts, groups, disk, memory, and watermarks | [Capacity planning](capacity-planning.md) |
 | Start, query, and restart a local 3-node RF3 cluster | [Local cluster](local-cluster.md) |
 | Change builds safely | [Upgrades and compatibility](upgrades.md) |
-| Run the Kind Kubernetes qualification lane | [Kubernetes (Kind)](kubernetes.md) |
+| Test a disposable deployment on Kubernetes | [Kubernetes (Kind)](kubernetes.md) |
 
 ## Operate and observe
 
@@ -40,7 +47,7 @@ before sending another request.
 | --- | --- |
 | Back up and restore a closed embedded database | [Embedded backup](embedded-backup.md) |
 | Choose a backup mode, restore a cluster or replay a group | [RF3 backup and restore](backup-restore.md) |
-| Offline verify, salvage, repack, or online compact | [Verification and repair](verification.md) |
+| Check files, recover surviving rows or reclaim space | [Verification and repair](verification.md) |
 
 ## Preserve recovery options
 

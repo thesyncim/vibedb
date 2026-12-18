@@ -1,0 +1,148 @@
+# Move a running database to three replicas
+
+[Documentation](../README.md) / [Design](README.md) / [Backups and promotion](local-promotion.md)
+
+**Cutover permanently disables writes on the source.** Verify a backup
+first. Install both [cluster binaries](../operations/local-cluster.md).
+Use the [journal publisher](live-snapshots.md#publish-the-journal) and a
+[separate control ledger](writer-handoff.md).
+
+## Bootstrap RF3 from a live publisher
+
+Prepare a new three-process cluster while the standalone database accepts
+writes. The final switch still interrupts writes and requires clients to
+reconnect. For this path, RF3 means three voters on the candidate host.
+
+### Before you start
+
+- Check the [schema restrictions](mirror-snapshots.md#save-sync-and-restore-offline). Read [how routines move](offline-promotion.md#how-procedures-and-triggers-move).
+  Keep the catalog and journal history stable. A recycled journal or changed schema
+  can invalidate the seed. Before fencing, restart a broken transfer with
+  a fresh name, workspace and snapshot.
+- Use compatible builds on the publisher, candidates and control ledger.
+  Initialize an independent linearizable ledger with `snapshot.InitLedger`.
+- Give every candidate a private disk and the same fresh handoff name.
+  Never clone a prepared workspace or reuse its identity.
+
+### Start the publisher
+
+On the source, serve `pub.Handler(token)` over HTTPS as in the cursor
+example. Use a dedicated local session. Run this call instead of
+`pub.Follow` when you intend to transfer ownership.
+
+```go
+handoff := snapshot.Handoff{Name: "orders-move-1", Ledger: control}
+return handoff.Cutover(ctx, pub, 100*time.Millisecond)
+```
+
+Leave application sessions open. The publisher captures writes made during
+seeding, waits for a verified candidate, then takes the final journal cut
+under the source writer locks. It syncs the last changes before permanently
+fencing the source. Keep HTTPS available until the candidate confirms that
+exact position. Existing sessions can no longer write and must reconnect.
+
+### Start each candidate
+
+Use a short workspace path so the Unix socket fits. Set these environment
+variables before running the command.
+
+| Variable | Value |
+| --- | --- |
+| `VIBEDB_SNAPSHOT_TOKEN` | Bearer token accepted by the HTTPS publisher |
+| `VIBEDB_LEDGER_CERT` | Path to the worker's client certificate |
+| `VIBEDB_LEDGER_KEY` | Path to its private key |
+
+The ledger endpoint must serve native SQL over TLS 1.3, verify the client
+certificate and authorize the worker. The worker trusts system roots.
+Add `--serve` from the first invocation to prepare SQL before cutover.
+
+```sh
+vibedb cluster promote --root /data/move \
+  --from https://backup.example --handoff orders-move-1 \
+  --ledger control.example:8444 --pg-listen 127.0.0.1:7432 \
+  --table-schema orders.sql
+```
+
+Run the same command with `--standby` on the same host. It waits for the
+workspace lock. If the coordinator exits, it resumes from the saved cut
+and verifies the members before activation. A candidate on a different
+host must use its own empty workspace. Start it before release. After
+one candidate claims ownership, recovery requires that winner's disk.
+
+### What happens with `--serve`
+
+1. Three nodes start system and user groups while the original database
+   still serves writes. The gateway registers tables in a private catalog
+   and checks leadership.
+2. Each PostgreSQL endpoint recovers writers and transaction state. It tests
+   startup and `SELECT 1` over a private in-process connection. On Unix
+   preflight binds both native and PostgreSQL ports without listening.
+   Other platforms bind after activation.
+3. `Cursor.CatchUp(ctx)` consumes one fixed HTTPS response. The mirror
+   checks each frame and reuses its buffer, then syncs once before advancing
+   its position. If the stream breaks, retry from `Position()` to reuse
+   the verified prefix.
+4. The supervisor sends each cut through the private gateway and waits
+   for Raft. Two workers can apply independent groups from the final
+   multi-table window. Both must acknowledge before the supervisor moves
+   on. They share one 64 KiB window.
+
+### Verify the switch
+
+If a candidate already registered the final position, the ticket moves
+from `ready` to `released`. If the publisher has fenced the source while
+the last changes are still in flight, it records `fenced`. Only a candidate
+that verified the exact final cut can claim it. Keep the publisher online
+until a candidate acknowledges that position. Upgrade candidates before
+the publisher so they understand the `fenced` state.
+
+Once ownership is confirmed and the active job is durable, the nodes
+recheck the manifest and open their prepared listeners. Keep the supervisor
+running. The `active` message confirms ownership. Confirm SQL readiness
+separately before redirecting clients. Existing connections must reconnect.
+
+Without `--serve`, use the root printed with `active` to start
+`vibedb cluster dev --root <printed-root> --pg-listen 127.0.0.1:7432`.
+Wait for quorum before redirecting clients.
+
+See [cutover measurements](promotion-costs.md) for the time between the
+last source write and the first acknowledged cluster write.
+
+### Resume an interrupted online promotion
+
+Each candidate builds its private voters once. It replays committed puts
+and deletes from the journal, including multi-table decisions. A durable
+pending position lets a replacement worker repeat an interrupted cut.
+Replay groups writes by table and keeps the last change per key
+within a window of up to 512 rows and 64 KiB of key and value data.
+Larger journal batches bypass that window. The private gateway splits
+them into proposals of at most 256 mutations.
+
+With `--serve`, resume a stopped candidate with `--serve` again. Once the job
+records that Raft owns the tables, the supervisor refuses direct edits to
+the files. Before sending a cut, the supervisor saves its pending position
+and the previous committed position in one durable record. After the last
+cut, it records completion together with activation. If the supervisor dies
+after a Raft acknowledgment but before that next record, the replacement
+replays the pending cut on the private groups. Direct node startup also
+rejects a job with a pending cut.
+
+Without `--serve`, two workers and the supervisor checkpoint the three
+replicas concurrently. They advance the saved position after row counts
+and digests agree and the changed roots verify. Recovery checks the full
+inventory when replaying an interrupted cut. The supervisor holds one
+table's three SQL handles at a time. Opening a group audits its rows.
+Allow time for startup audits and quorum election when starting the
+cluster after fencing.
+
+### Recover the fenced publisher
+
+If the publisher exits after fencing, call
+`handoff.OpenFencedCursor(originalCatalogPath, repositoryRoot)` on its disk.
+Serve the returned cursor's handler at the original address. The cursor
+validates the journal end against the source fence and cannot accept writes.
+Call `handoff.Resume(ctx, originalCatalogPath, cursor.Position())` when a
+candidate is ready. Keep serving if it returns `snapshot.ErrNotReady` and
+retry after catch-up. Close the cursor after release.
+
+See [online promotion](../../cmd/vibedb/promotion_online.go) and [restart tests](../../cmd/vibedb/promotion_online_test.go).

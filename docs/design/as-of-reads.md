@@ -2,143 +2,144 @@
 
 [Documentation](../README.md) / [Design](README.md) / As-of reads
 
-Suppose a row changes from A to B after time `T`. A replica has applied
-both writes. Its closed timestamp proves that no update through `T` is
-missing, but a normal lookup now returns B. An as-of read needs the old
-value A.
+A current lookup returns an employee's new name. To find the name
+that was visible two seconds ago, query the replicated SQL gateway.
 
 ```sql
 SELECT id, name FROM employees AS OF SYSTEM TIME '-2s';
 ```
 
-The [gateway](../../gateway/as_of.go) resolves the relative time once and
-sends the same timestamp to each target. Each replica must still have
-enough history. The [shard SQL path](../../shardservice/replicated_query_as_of.go)
-accepts read-only execution and rejects incompatible operations such as
-repartitioning and global index lookup.
+The [gateway](../../gateway/as_of.go) resolves the interval once.
+Each shard must answer for that same timestamp or refuse the request.
+The first read can fail because history collection starts on demand.
+The [shard executor](../../shardservice/replicated_query_as_of.go)
+requires a read-only query and excludes plans such as repartitioning
+and global index lookups.
 
 ## What a read at T needs
 
-A *version* is one row change. Its *version timestamp* is the commit
-timestamp `s` of a transaction apply-release
-(`transactionCommandPlan.commitTimestamp`), and the entry's commit clock for
-every other change. The state at `T` is the set of versions at or below `T`.
+A shard must know two things. Have all writes through `T` arrived?
+Can it undo later writes? The **closed timestamp** answers the first
+question. The **before-image window** stores the old values needed
+for the second.
 
-- No applied index alone is that state. The last index whose clock is at or
-  below `T` can still miss a transaction prepared earlier and released later
-  with `s <= T`. An index whose closure is at or above `T` holds every version
-  at or below `T`, and possibly some above it.
-- So a read takes the applied state at an index `I` whose closure is at or
-  above `T`, and undoes every version above `T` applied up to `I`.
-- Undoing is per key and order-safe: a key's versions are applied in
-  increasing timestamp order, because an ordinary write cannot land on a key
-  that holds an intent, and a prepare after a write `w` gets a timestamp above
-  `w`'s. The value of a key at `T` is the before-image of its first version
-  (in apply order) above `T`, or the applied value when there is none.
+Consider one employee row at `T = 15`.
 
-This is the rule of the [snapshot-read model](snapshot-history-checker.md).
+| Version time | Change | Saved before-image |
+| --- | --- | --- |
+| 10 | Insert Ada | Absent |
+| 20 | Rename to Grace | Ada |
+| 25 | Delete | Grace |
+
+The row is now absent. The first change after 15 saved Ada, so the
+query returns Ada. At 20 it returns Grace. At 25 it returns no row.
+
+Changes to one key arrive in increasing version order. An intent
+prevents an intervening write and a later prepare receives a higher
+timestamp. Different keys can arrive out of timestamp order. In
+particular, a transaction released today can carry an earlier commit
+timestamp. Choosing the last log entry whose clock was at most `T`
+could miss that release.
+
+The reader therefore starts at a published index whose closure reaches
+`T`. It restores the first before-image after `T` for each changed
+key and leaves all others alone. Transaction releases use their decided
+timestamp. Other writes use the entry's commit clock. This is the
+[snapshot checker’s rule](snapshot-history-checker.md).
 
 ## The window
 
-Each group's window keeps, in apply order, one record per changed row of every
-published apply: version timestamp, applied index, relation, key, and the row
-before the change or its absence (31 bytes of header plus key and
-before-image). Index relations are recorded like base relations, so an as-of
-index lookup does not see current postings.
+A group's first request starts recording at the current commit clock.
+That clock becomes the **floor**, the oldest timestamp the reader
+can reconstruct. The reader accepts `floor ≤ T ≤ closed` subject to
+the undo budget.
 
-- **Recording.** The apply planner already reads every before-image. The
-  single-entry path records the published plan's changes after persist
-  succeeds. The batch path copies each before-image into a staging buffer while
-  planning, turns an entry's images into pending records once the entry is
-  accepted, and records them after the batch is durable. Refused, conflicting
-  or rolled-back plans, and the hypothetical plans of a prepare, record
-  nothing.
-- **Segments.** Records live in 256 KiB segments drawn from one process-wide
-  pool of 64 MiB shared by every group. A segment is sealed when full. The
-  first reader that needs a sealed segment builds its sorted
-  (relation, key, apply order) index, so the apply path only copies.
-- **Floor.** The floor is the largest version timestamp the window no longer
-  holds. Records leave the window only as whole oldest segments, and the floor
-  rises to the largest timestamp of the segment that left, not its last
-  record's: a release with a low `s` can follow writes with higher timestamps.
-  For `T` at or above the floor every version above `T` is still held.
-- **Bounds.** No group can hold the pool by going quiet. A group that finds the
-  pool empty reclaims the segment written least recently anywhere in the
-  process (each armed apply takes a process-wide stamp and marks the segments
-  it writes), whether that is its own oldest or another group's; the owner's
-  floor rises exactly as for its own eviction. A hot group therefore recycles
-  its own segments while another group's are younger, and takes an idle
-  group's once they are the oldest. The reclaim takes the victim's segment
-  lock with a try-lock, never its machine lock; a victim that is applying at
-  that moment is passed over for the caller's own oldest segment. A segment
-  whose newest version is older than the commit clock minus `MaxAsOfAge`
-  (6 s, twice the default read staleness) is also evicted after each of its
-  own group's applies. A row larger than a segment, or an apply that finds no
-  segment to reclaim anywhere (every one pinned by readers), resets the window
-  with the floor at that entry's commit clock.
-- **Readers.** `Machine.DataReadCutAsOfInto` admits `T` when
-  floor <= `T` <= closure, then pins the data cut and the segments under the
-  same read lock as the publication, checking the floor again under the
-  segment lock it pins with, because another group can raise it without this
-  group's machine lock. It does not refuse on prepared intents:
-  they publish above the closure. Below the floor it refuses with
-  `AsOfHistoryUnavailableError`, which carries the floor; above the closure
-  with `ErrAsOfNotClosed`. A cut applies at most `MaxAsOfUndoBytes` (4 MiB) of
-  undo records and otherwise refuses with `AsOfUndoBoundError`. Apply never
-  waits for a reader: an evicted pinned segment leaves the window at once and
-  returns to the pool when its last reader unpins it.
-- **Arming.** A group's first as-of read arms its window with the floor at the
-  commit clock, so that read is refused below it. A group with no as-of read
-  for `MaxAsOfAge` of commit-clock progress disarms and returns its segments.
-  Disarming runs on the group's own applies; a group that stops applying stays
-  armed, but its segments are the first any other group reclaims, so idle
-  disarm is not needed to keep the bound.
+| Refusal | Explanation | What to do |
+| --- | --- | --- |
+| `AsOfHistoryUnavailableError` | `T` precedes the reported floor. | Choose a newer time only if the caller permits it. Waiting cannot restore lost history. |
+| `ErrAsOfNotClosed` | More changes through `T` could still arrive. | Retry the same timestamp after the group advances. |
+| `AsOfUndoBoundError` | The cut would need more than 4 MiB of undo records. | Reduce the work or use a newer cut if acceptable. |
+
+Retrying a relative interval recomputes the target. Preserve the
+original timestamp when exact repeatability matters.
+
+### Recording and publishing
+
+For each changed base or index row, the window stores a 31-byte
+header, key and prior value or absence. The header identifies the
+version timestamp, applied index and relation and describes the
+variable fields. Recording index changes keeps old lookups consistent
+with the corresponding rows.
+
+A single-entry apply publishes the images after persistence. Batch
+planning copies them into staging, marks accepted changes pending and
+publishes only after the batch becomes durable. Failed plans and
+prepares alone contribute no records.
+
+The pool shares 64 MiB of 256 KiB segments across groups. Writers
+append in apply order. The first reader of a full segment builds an
+index ordered by relation, key and apply position.
+
+### Eviction and reader lifetime
+
+- Eviction removes whole oldest segments. The floor rises to the
+  highest discarded timestamp. The last record can have an earlier
+  timestamp than another key in that segment.
+- A full pool reclaims the least recently written segment across all
+  groups. Writers stamp touched segments once per apply. They try
+  another group's segment lock without taking its machine lock and
+  fall back to their own oldest segment on contention.
+- Each apply also evicts segments whose newest version is older than
+  `CommitClock − MaxAsOfAge` (six seconds). An oversized record or
+  exhaustion of reclaimable segments resets the floor to the current
+  commit clock. A group can stop recording after six seconds of
+  commit-clock progress without a historical read.
+- `Machine.DataReadCutAsOfInto` pins the data and segments under the
+  publication read lock. It rechecks the floor under the segment lock
+  because another group can reclaim space. Prepared intents cannot
+  publish below the closure. A reader keeps its pinned segments until
+  release, even if they leave the window in the meantime.
 
 ## What it costs
 
-- **Disarmed** (every group nobody reads as of): one predictable nil check of
-  a machine field per published data apply, and on the batch path one nil
-  check per described mutation and per accepted entry. No allocation, no byte
-  in the primary store, nothing in the WAL.
-- **Armed:** one copy of each changed row's before-image into the window, and
-  on the batch path one more into the staging buffer, one atomic stamp and one
-  uncontended segment-lock acquisition per apply, with no allocation once the
-  pool's segments exist. Measured on an M4 Max under load:
-  about 20 ns per 256-byte row and 85 ns per 4 KiB row appended, each as
-  its own apply with its stamp and lock (`BenchmarkBeforeImageWindowAppend`),
-  against 25-125 µs for a single-row
-  apply. An as-of point read over a window of 4,000 records costs about
-  0.3 µs with no allocation (`BenchmarkAsOfPointRead`).
-- **Space:** at most the pool, and per group about write rate x 6 s x
-  (31 bytes + key + before-image).
+Estimate the record space for six seconds by multiplying **changes per
+second × 6 × (31 + key bytes + old value bytes)**. Include index
+updates. At 10,000 changes per second with eight-byte keys and 100-byte
+values, the records alone occupy 8,340,000 bytes. Other groups compete
+for the same pool.
 
-Two designs were measured and rejected: a durable before-image table
-written in the same store transaction (about 10x the apply cost, a second
-durable row per entry) and retained store generations (about 31 KB retained
-per 7-byte update, past reads need Raft log replay and an "open past
-generation" store capability that does not exist).
+With recording off, apply checks for a missing window. Batch planning
+also checks each described mutation and accepted entry. No extra row
+or WAL record is needed. With recording on, apply copies the old value
+twice for batched writes and once otherwise. It also stamps and locks
+the window. Reusing an allocated segment avoids a fresh allocation.
+
+On an M4 Max under load, `BenchmarkBeforeImageWindowAppend` measured
+about 20 ns for a 256-byte row and 85 ns for 4 KiB, including the lock
+and stamp. Single-row apply took 25–125 µs. `BenchmarkAsOfPointRead`
+measured about 0.3 µs over 4,000 records without allocation. A trial
+durable history table added a second write and increased apply cost
+roughly tenfold. Retaining full generations cost about
+31 KB per seven-byte update and would also have required log replay.
 
 ## What it cannot do
 
-1. **Survive a restart, snapshot install, or transition.** A reopen, a staged
-   snapshot and a split child start a new machine, which starts disarmed; a
-   snapshot install and an ownership or schema transition reset the floor to
-   the commit clock. Reads below it are refused, never answered from the
-   wrong time.
-2. **Reach older than the window:** 6 s at most, less when write bursts fill
-   the pool.
-3. **Serve the first read of a cold group** below the commit clock at the time
-   it arms.
+Six seconds is a retention target. A burst, cold start or competing
+reader can shorten the available history. Reopened machines, staged
+snapshots and split children start with recording off. Installing a
+snapshot or changing ownership or schema resets the floor. Use a
+durable backup for recovery beyond this window.
+
 ## Backup at a timestamp
 
 The [backup reader](../../cmd/vibedb-shard/rf3_backup_consistent.go)
-makes a stricter check. If the commit clock has advanced past the requested
-time, it uses the window to prove that no user rows changed after the cut.
-Missing history or a later mutation causes a refusal. The reader does not
-rewrite a newer export to undo those changes.
+can export a group whose clock passed the cut only if history proves
+that no later user change needs undo. In the example above, a query at
+15 can return Ada while an export at 15 must fail because the row was
+renamed and deleted. Missing history also prevents the export.
 
-See [backup and restore](../operations/backup-restore.md) for the CLI and
-[the join test](../../gateway/as_of_test.go) for timestamp propagation.
+See [backup and restore](../operations/backup-restore.md) and the
+[gateway timestamp propagation test](../../gateway/as_of_test.go).
 
 ## Source map
 
@@ -148,13 +149,8 @@ See [backup and restore](../operations/backup-restore.md) for the CLI and
 | As-of cut and point lookup | [as_of_read.go](../../internal/replicatedstate/as_of_read.go), [data_read.go](../../internal/replicatedstate/data_read.go) | [before_images_test.go](../../internal/replicatedstate/before_images_test.go) |
 | Apply hooks | [apply.go](../../internal/replicatedstate/apply.go), [apply_batch.go](../../internal/replicatedstate/apply_batch.go) | [closed_timestamp_history_test.go](../../internal/replicatedstate/closed_timestamp_history_test.go) |
 
-`TestAsOfReadsPassTheHistoryChecker` drives a participant through the
-interleaving the closure alone cannot serve (X prepared, Y prepared later,
-committed and released, X committed below Y), reads at the closure and at
-random `T`, and `internal/histcheck` finds every read consistent while the
-same reads of the applied state are a named `snapshot-inconsistent`.
-`TestAsOfRandomSchedulesPassTheHistoryChecker` does the same over seeded
-random schedules with reopens and eviction. `TestAsOfMutationsAreCaught`
-injects a release versioned at its entry's commit clock, unrecorded index
-relations, an ignored floor, disabled undo, and staging committed before
-persist, and each is caught.
+The history tests release a later transaction first, then check reads
+at the closure and at random timestamps. They repeat this across
+reopens and eviction. Deliberately changing the release timestamp,
+dropping index history, ignoring the floor, disabling undo or publishing
+staged changes too early causes the checker to report a violation.

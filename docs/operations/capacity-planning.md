@@ -2,44 +2,44 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Capacity planning
 
-Size the busiest node first. Measure normal traffic, then repeat while
-a replica is moving or a backup is running. Record peak resident memory,
-free disk, open descriptors and rejected requests alongside latency.
+Plan for the node that serves the most traffic during a move or a backup.
+A cluster average can hide the machine that will refuse the next request.
 
-Use the [limits table](../reference/limits.md) to identify what rejected
-a request. Raising a query budget also increases the memory a concurrent
-workload can consume. Repeat the test at the intended concurrency.
+1. Record each node's hot tables, groups, concurrent queries and connections.
+2. Run the expected peak workload. Record latency, process RSS, free disk,
+   open descriptors and refusals per node.
+3. Repeat during a backup and during a replica transfer. Compare the worst
+   sample for each resource with the [limits](../reference/limits.md).
+4. Repeat at the intended concurrency after changing a budget. A larger
+   allowance per statement can leave fewer statements able to run together.
 
 ## Admission watermarks (`ResourceGuard`)
 
-`vibedb-gateway serve`, `vibedb-shard serve-node`, and `vibedb-shard serve-rf3`
-refuse new requests above a memory watermark (`-max-memory-bytes`, by default
-90% of a finite cgroup limit) or below a free-disk watermark
-(`-min-free-disk-bytes`, `-disk-watermark-path`), and fail startup when
-listener caps do not fit `RLIMIT_NOFILE`. The free-disk watermark is
-admission control only. With a finite memory bound the node also divides it
-into one memory plan (logged at startup): SQL reads reserve from the query
-share (35%) and fail with SQLSTATE `53200` when it is full, and running
-statements are cancelled, largest first, when sampled memory crosses the
-bound. Table page caches are measured against the page-cache share (30%)
-but not held to it for SQL tables: every table opens with its minimum,
-which is about 17 MiB for RF3 system and capture tables and the full
-64 MiB for tables with a primary overlay (every default SQL table), so
-only the system and capture caches shrink when the share is short. Capacity
-granted past the share shows as
-`vibedb_memory_page_cache_grants_over_share_bytes` and in one log line naming
-the bound that covers it; arenas are resident only as pages are cached, so
-this is granted capacity, not memory in use. Size the node for 64 MiB per SQL
-table that will be read hot. Tables opened first keep their
-full budget; later ones get what is left, so restart order decides which
-system caches are small. Raft
-(15%) and connection (10%) shares are reported, not enforced. Defaults, the
-memory sample, the Go soft memory limit, and what the plan does not account
-are in
-[defaults and limits](../reference/limits.md#process-memory-and-file-descriptors).
-The gateway and `serve-node` export the samples, refusal counts, plan shares,
-their charges, and shed counts on Prometheus `/metrics`
-([observability](observability.md)).
+The gateway, `serve-node` and `serve-rf3` check listener caps against
+`RLIMIT_NOFILE` at startup. They refuse new work above `-max-memory-bytes`
+(default 90% of a finite cgroup limit) or below `-min-free-disk-bytes` on
+`-disk-watermark-path`. The disk threshold only affects admission.
+
+A finite memory bound produces a plan in the startup log.
+
+| Share | What happens under pressure |
+| --- | --- |
+| SQL reads, 35% | A failed reservation returns SQLSTATE `53200`. If sampled memory crosses the process bound, the node cancels running statements, largest first. |
+| Page cache, 30% | Each table gets its minimum even when the share runs out. See the sizing example below. |
+| Raft, 15% and connections, 10% | The node reports charges without enforcing these shares. |
+
+Budget **64 MiB per hot SQL table** with the default primary overlay.
+For example, 20 hot tables can use 1,280 MiB of cache capacity alone.
+RF3 system and capture caches can shrink to about 17 MiB each. Tables
+opened earlier keep their grants, so restart order can affect which of
+those caches shrink.
+
+Compare `vibedb_memory_page_cache_grants_over_share_bytes` with RSS.
+The metric measures granted capacity above the share. Physical pages
+become resident as the cache fills. Inspect the startup log for the
+limiting bound and [metrics](observability.md) for refusals and cancelled
+queries. See [process memory](../reference/limits.md#process-memory-and-file-descriptors)
+for sampling and the Go soft limit.
 
 ## Key per-node bounds
 
@@ -58,20 +58,28 @@ their charges, and shed counts on Prometheus `/metrics`
 
 ## Request-ledger budget
 
-Each non-terminal coordinated request holds a reservation from Create until
-Terminal: its head, its plan (which carries every target's mutations), its
-own largest wave command (one target's mutations, intent scopes, and up to 15
-manifest pages, not the 16 MiB command ceiling), and fixed-size future rows.
-Per-request admission therefore grows with the bytes a request writes, and
-the number of concurrent requests a budget admits is the ordinary budget
-divided by that admission. For the two-target write in the gateway tests one
-request admits 11,317 bytes (1,670 plan, 880 live payload, 8,767 head,
-open-request and fixed rows), and the local dev budget admits 5,188 of them;
-`TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` (`gateway`) asserts
-both figures.
-Size the budget for the concurrency of your largest writes. Refusals surface as SQLSTATE `53000` and
-`vibedb_durable_request_stalls_total{reason="ledger_capacity"}`
-([exactly-once writes](../design/exactly-once-writes.md#ledger-byte-accounting)).
+Subtract the cleanup reserve from total ledger capacity. Divide the
+remainder by the reservation for one representative write and round down.
+This estimates how many writes of that size can remain open together.
+
+| Two-target gateway test | Bytes |
+| --- | ---: |
+| Plan with all target mutations | 1,670 |
+| Largest wave command for this request | 880 |
+| Head, open-request record and fixed rows | 8,767 |
+| Total held from Create to Terminal | 11,317 |
+
+The development budget leaves 56 MiB after the cleanup reserve. That fits
+5,188 such requests, as checked by
+`TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic`. Real waves
+include one target's mutations, intent scopes and up to 15 manifest pages.
+Use the request's largest command rather than charging the full 16 MiB ceiling.
+
+Repeat the calculation for your largest concurrent writes. A full ledger
+returns SQLSTATE `53000` and increments
+`vibedb_durable_request_stalls_total{reason="ledger_capacity"}`.
+Check [recovery](observability.md#transaction-recovery) for unfinished
+requests before raising [the budget](../design/exactly-once-writes.md#ledger-byte-accounting).
 
 ## Primary leaf fill
 

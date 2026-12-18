@@ -2,10 +2,11 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Start with the smallest test that reproduces the failure. Add a second
-check at the boundary where a caller observes it. For example, a journal
-codec test can catch a corrupt length, but only reopening the database
-shows which rows survived a crash.
+Test a change twice. First isolate the rule, then check what a caller
+can observe. For example, a decoder test can reject a truncated journal
+record. A recovery test must also reopen the database and verify the
+last committed rows. Both checks matter if the writer changes record
+boundaries.
 
 ## Test layers
 
@@ -23,16 +24,16 @@ shows which rows survived a crash.
 
 ### PostgreSQL behavior
 
-Use [PostgreSQL 18.6](../../integration/pgcompat/README.md) to settle dialect
-differences. The live `UPDATE` tests compare returned rows, stored data,
-command tags and SQLSTATEs for temporary and durable tables. The upstream
-regression scripts also check client formatting. Inspect their individual
-results because the runner only enforces exact matches for approved scripts.
+For SQL semantics, compare with [PostgreSQL 18.6](../../integration/pgcompat/README.md).
+A correct `UPDATE ... RETURNING` result is only part of the check. Compare
+the affected count, SQLSTATE and stored rows after commit or rollback on
+temporary and durable tables. For client formatting, inspect each upstream
+regression diff. Only approved scripts require byte-for-byte output.
 
 ### Check SELECT results against SQLite
 
 [Small regression cases](../../internal/sqllogictest/testdata/sqlite_conditions.test)
-run offline with `go test ./internal/sqllogictest`. For the larger suite, fetch
+run offline with `GOEXPERIMENT=simd go test ./internal/sqllogictest`. For the larger suite, fetch
 the five [SQLLogicTest SELECT files](https://github.com/gregrahn/sqllogictest/tree/c93ac416f05635ff5cc490009add936d9753d01d/test)
 into a temporary directory. The [comparison test](../../bench/competitive/sqlitecheck/sqlite_test.go)
 checks each file's SHA-256, verifies the expected answers with SQLite, then
@@ -47,14 +48,13 @@ export VIBEDB_SQLITE_SELECT_DIR="$(mktemp -d)"
 rev=c93ac416f05635ff5cc490009add936d9753d01d
 curl -fsSL "https://raw.githubusercontent.com/gregrahn/sqllogictest/$rev/test/select[1-5].test" \
   -o "$VIBEDB_SQLITE_SELECT_DIR/select#1.test"
-cd bench/competitive
-go test ./sqlitecheck -count=1 -v -timeout 12m
+(cd bench/competitive && GOEXPERIMENT=simd go test ./sqlitecheck -count=1 -v -timeout 12m)
 ```
 
-All three engines receive the same setup statements, queries and expected
-results. The runner reports skipped records and any mismatches as failures.
-Start with setup failures, since a missing table or index may affect later
-queries. To rerun a single file, add `-run '^TestSQLiteSelects$/^select4$'`.
+A skip or mismatch fails the run. Start with the first setup error,
+since one missing index or table can affect many queries. To isolate
+the fourth file, add `-run '^TestSQLiteSelects$/^select4$'` to the test
+command. Delete the temporary corpus when done.
 
 ### Reproduce a seeded failure
 
@@ -74,19 +74,35 @@ difference between checking a single key and detecting a fractured read.
 
 ## Core testing rules
 
-- **Crash points:** Any new disk write or barrier needs a `FaultDevice` /
-  `FaultJournal` crash point and a full reopen assertion.
-- **Ambiguous distributed outcomes:** Inject reply loss and leader partition,
-  then assert that retrying the exact identity returns the original outcome and
-  a fresh request is not treated as a retry.
-- **No `time.Sleep` stabilization:** Wait on observable conditions with a
-  deadline, or move timer logic into a `testing/synctest` bubble.
-- **Fuzzing locally:** Run `GOEXPERIMENT=simd go test -run '^$' -fuzz '^FuzzName$' -fuzztime 60s ./pkg`
-  for new decoders and commit any crash reproducer under `testdata/fuzz/`.
-- **Qualifications fail closed:** CI verifies the test exists (`go test -list`),
-  passes `count` times with zero skips, and meets all summary/TSV bounds.
-  Overrides (e.g. `VIBEDB_SCALE_*`) drop the `Strict` flag so relaxed runs
-  never pose as qualification passes ([qualification workflows](../qualification/README.md#standalone-workflows)).
+### Exercise each failure boundary
+
+For each new disk write or barrier, inject a failure using `FaultDevice`
+or `FaultJournal` and reopen the database. For replicated writes, lose
+a reply and partition a leader. Retry with the original identity and
+bytes. Verify the original outcome and check that a fresh ID starts a
+separate operation.
+
+### Make timing reproducible
+
+Use a deadline and wait for an observable condition. A fixed
+`time.Sleep` cannot establish that a commit reached disk. Use a
+`testing/synctest` bubble to control timers.
+
+### Fuzz decoders
+
+Replace the package and target below with the decoder under test.
+Keep every crash reproducer under `testdata/fuzz/` in its package.
+
+```sh
+GOEXPERIMENT=simd go test -run '^$' -fuzz '^FuzzName$' -fuzztime 60s ./pkg
+```
+
+### Read qualification evidence
+
+CI lists the named test, checks the required number of successful
+runs with zero skips, then verifies each summary or TSV limit.
+Overrides such as `VIBEDB_SCALE_*` can clear the `Strict` flag. Describe
+a relaxed run as an experiment. See [qualification workflows](../qualification/README.md#standalone-workflows).
 
 ## Source map
 

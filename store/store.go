@@ -1,33 +1,23 @@
-// Package store is VibeDB's in-memory table engine and the source model
-// shared by durable reads and query execution.
+// Package store manages in-memory tables and their read snapshots.
 //
-// [Builder] bulk-loads unique keyed JSON documents into an immutable graph and
-// publishes it as a mutable [Table]. It builds document, key, shape, and
-// zone metadata; exact indexes are created through the table index API,
-// not materialized by Builder. [Snapshot] is the lock-free read view used by
-// the query engine. [Database] adds a named catalog, coherent multi-table
-// snapshots, and failure-atomic [Database.Update] publication.
+// Use [Builder] to bulk-load rows with unique keys, then add exact indexes
+// through [Table]. A [Snapshot] holds a stable view while writers publish
+// changes. Use [Database] for named tables, a consistent view across tables
+// and atomic publication through [Database.Update].
 //
-// The raw store API is not identical to the root vibedb facade or to
-// store/durable. See docs/store.md for the ownership and semantic boundaries.
+// For SQL sessions use the root vibedb package. For file-backed tables
+// see store/durable. The ownership rules are documented in docs/store.md.
 //
-// # Measuring a table's footprint
+// # Measuring memory
 //
-// runtime.MemStats.HeapAlloc understates a loaded table by roughly an
-// order of magnitude, and this is by construction rather than by accident. A
-// published table keeps its documents — source bytes, structural tapes,
-// key directory, and index pages — in pointer-free blocks that
-// internal/storemem places outside the Go heap on common Unix platforms, so
-// they are process RSS that HeapAlloc cannot see. Read [Stats]'s External*Bytes
-// fields for what the table holds off-heap, and getrusage for the process
-// total. Measured examples live in docs/performance.md.
+// On supported Unix systems the engine can place source bytes, structural
+// tapes, key directories and index pages outside the Go heap. Check the
+// External byte counters in [Stats] alongside process RSS. HeapAlloc
+// alone misses those blocks.
 //
-// The gap runs the other way during a load. Both write paths stage a chunk's
-// source and structural tapes on the Go heap and only move them off it when the
-// chunk is compacted, so the Go heap high-water mark — MemStats.HeapSys, not
-// HeapAlloc — is what a bulk load actually costs, and it is several times the
-// table's steady state. A footprint measurement that reads HeapAlloc after
-// the load has finished will see neither number.
+// During a bulk load, a chunk can occupy Go memory before compaction moves
+// its contents to external storage. Sample memory during the load and again
+// after publication to distinguish peak demand from retained space.
 package store
 
 // New validates options and returns an initialized in-memory table. It

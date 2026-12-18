@@ -2,51 +2,57 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-For each exported operation, document what the caller owns, what can
-change on failure and which errors permit a retry. A useful review case
-is a write that succeeds just before the client loses its connection.
-Check whether the caller can identify that attempt after reconnecting.
+Document three things for each exported operation. Who owns the result?
+What can change if the call fails? Which failures allow a retry?
+For example, consider a write that commits just as the connection closes.
 
 ## Errors and identity
 
-- **Package sentinels:** Export `Err...` sentinels with `"pkg: message"` text,
-  wrap with `%w`, and branch with `errors.Is`/`errors.As` (never match error
-  strings). Typed errors carrying metadata must `Unwrap()` to their sentinel.
-- **Separate pre-admission refusal from unknown outcome:** Never collapse
-  `ErrDurableSQLNotAdmitted`/`ErrServingFence`/`ErrIngressFull` into
-  `ErrOutcomeUnknown`. Use `internal/serviceerrors` to preserve real shutdown
-  errors.
-- **Exact-once retries:** Mint request identity once before first send; after
-  possible admission, retry the **exact same identity and bytes**
-  ([exactly-once writes](../design/exactly-once-writes.md#retry-contract)).
-- **Fences:** Any new routing/visibility coordinate must be included in the
-  command fence with a stale-identity rejection test.
+Return an exported `Err...` value with a package prefix such as
+`"store: ..."`. Wrap it with `%w`. A typed error that adds metadata
+should implement `Unwrap()` so callers can use `errors.Is` and `errors.As`
+without parsing text.
+
+| What happened | What to preserve |
+| --- | --- |
+| Rejected before admission | Return the specific refusal, such as `ErrDurableSQLNotAdmitted`, `ErrServingFence` or `ErrIngressFull`. |
+| Possibly admitted, reply missing | Preserve `ErrOutcomeUnknown`. A new ID could apply the write twice. |
+| Service shutting down | Use `internal/serviceerrors` so cleanup preserves the underlying error. |
+
+Create the request ID before sending anything. Keep the ID and canonical
+bytes together for every [retry after possible admission](../design/exactly-once-writes.md#retry-contract).
+When adding a coordinate that affects routing or visibility, include it
+in the command fence. Test rejection of a command with the previous value.
 
 ## Resource bounds and concurrency
 
-- **Explicit admission bounds:** Every queue, cache, history, and wire decoder
-  enforces explicit `Max*Items` / `Max*Bytes` limits (checking lengths before
-  allocating). Constructors reject zero/negative/over-ceiling bounds with
-  `ErrInvalid*`. Keep client and Raft peer budgets independent.
-- **Do not size from boot state:** Groups, nodes, and sessions grow at runtime;
-  size from declared ceilings or grow under an explicit cap.
-- **Wait on conditions, not time:** Wait on durable/observable barriers with a
-  deadline; use `testing/synctest` for timer/retry logic
-  ([testing strategy](testing-strategy.md#core-testing-rules)).
+1. Limit both item count and bytes for queues, caches, histories and wire
+   decoders. Check lengths before allocation. Reject zero, negative and
+   over-limit bounds in constructors with an appropriate `ErrInvalid*` error.
+2. Allow groups, nodes and sessions to grow after startup. Size storage
+   from the declared maximum or grow it under a cap. Keep client traffic
+   and Raft peers on independent budgets.
+3. Wait for an observable condition with a deadline. Use
+   [virtual time](testing-strategy.md#core-testing-rules) for timers and retries.
 
 ## Allocations, platform code, and `unsafe`
 
-- **Hot-path allocations:** Prove zero/bounded allocations with
-  `testing.AllocsPerRun`; prefer `Append*(dst []byte, ...)` encoders;
-  `bench/gate` rejects any `allocs/op` increase or `>5%` `B/op` increase.
-- **Platform splits:** Use `_linux.go`, `_darwin.go`, `_windows.go`, and a
-  fail-closed `_other.go` fallback (CI cross-compiles `linux/386` and Windows).
-  SIMD kernels require a portable fallback and differential test ([SIMD](../simd.md)).
-- **`unsafe`:** Follow [UNSAFE.md](../../UNSAFE.md) and update the inventory
-  with `go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update`.
-- **Generated files:** Never hand-edit generated blocks; regenerate via
-  [Contributing](../../CONTRIBUTING.md#generated-contracts).
+Let the caller reuse memory with an encoder such as `AppendRecord(dst []byte, ...)`.
+Use `testing.AllocsPerRun` to check a tight allocation bound. The
+[benchmark gate](../../bench/gate/README.md) rejects increases in
+`allocs/op` and increases above 5% in `B/op`.
+
+Use platform suffixes such as `_linux.go`, `_darwin.go` and `_windows.go`.
+Provide a build-tagged `_other.go` implementation that refuses unsupported
+operations safely. CI includes 32-bit Linux and Windows builds.
+Compare every [SIMD kernel](../simd.md) against its portable fallback.
+
+Check [unsafe memory rules](../../UNSAFE.md) before using `unsafe`.
+[Regenerate the inventory](../STYLE.md#generated-documents) whenever the
+set of files changes.
 
 ## Source map
 
-- [internal/raftservice/owner.go](../../internal/raftservice/owner.go) · [gateway/durable_sql_request_executor.go](../../gateway/durable_sql_request_executor.go) · [internal/buildgate/buildgate_test.go](../../internal/buildgate/buildgate_test.go)
+- [Request ownership](../../internal/raftservice/owner.go)
+- [Gateway admission and execution](../../gateway/durable_sql_request_executor.go)
+- [Build compatibility tests](../../internal/buildgate/buildgate_test.go)

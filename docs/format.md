@@ -1,253 +1,501 @@
-# Development on-disk format
+# Format 0 on disk
 
-[Documentation](README.md) · [Stability](status.md)
+[Documentation](README.md) · [Compatibility](status.md) · [Recovery](durability.md)
 
-Start with the files needed to reopen a table. The primary stores
-pages, the journal stores recent changes and the decision log ties
-multi-table commits together. A copy of the primary alone can omit
-acknowledged writes.
+A transaction can survive a crash before its rows reach the table file.
+The root tells you which pages form a checkpoint. The journal tells you
+what changed next. A decision in a third file can make those changes
+atomic across tables.
 
-This page describes the development Format 0 layout. Use the
-[backup procedure](operations/embedded-backup.md) for a copy and the
-[golden images](../internal/storeio/testdata/format0/README.md) to check a
-codec change. See [corpus persistence](../corpus/persist.go) for the
-separate search snapshot format.
+This guide describes the current development build. Incompatible changes
+can keep the version number **0**. Use the codecs from the writer's
+revision and compare against the [golden images](../internal/storeio/testdata/format0/README.md)
+before interpreting a file. The [corpus snapshot](../corpus/persist.go)
+has its own format.
 
 ## Recovery unit
 
-| Component | Purpose | Backup rule |
-| --- | --- | --- |
-| Table primary (`.vjc`) | Immutable pages + alternating roots | Keep with `.rjournal` |
-| `.rjournal` | Redo/delta records & conditional prepares | Never separate from primary |
-| `.tin` sidecar | CRC32C-checksummed sealed full-text postings (`vdbT` metadata, footer-indexed `tinF` streams) | Optional cache; rebuilt on mismatch; written only for physically durable generations |
-| `.tin.compact-*` | Process-private compacted full-text base (`tinF` streams), unlinked once written (opened with delete sharing on Windows) | Never back up; never trusted; removed at open and at drop, and a scratch base the platform would not unlink while open also when its last reader releases it (including at `Close`) |
-| `txn.vtm` | Cross-table commit decision log | Keep with complete DB directory |
-| Shared node log | Descriptor catalog, segmented Raft log, checkpoints | Preserve whole node dir + keys |
-| Raft WAL family | AES-256-GCM authenticated consensus state | Preserve identity, keys, manifest |
+For `vibedb.Open("app.vdb")`, the [SQL catalog](../sql/driver/catalog.go)
+lives at `app.vdb`. It maps table names to storage identities under
+`app.vdb.tables/`. A table name alone cannot identify its current file
+after a schema replacement.
 
-Never copy live files; close writers or use a certified cut protocol. Physical
-nodes use [NodeStore](../internal/raftstore/node_store.go) and
-[seglog](../internal/raftstore/seglog/) (separate from the `.vjc` page layout).
+**To copy a live database, use the [backup guide](operations/embedded-backup.md).**
+For offline inspection, close the writer and copy the dedicated parent
+directory, including the lock file and any job journal. Opening the only copy can change it
+through replay and cleanup.
+
+| File | What recovery needs |
+| --- | --- |
+| `app.vdb` | SQL catalog and, when present, the job state committed alongside the schema |
+| `app.vdb.jobs` | Active jobs and recent history. It can contain a newer revision than the catalog. |
+| `app.vdb.lock` | Writer coordination. Leave the path intact while the database is open. |
+| `*.vjc` | Checkpoint pages and two generations of root slots |
+| Matching `*.vjc.rjournal` | Redo since the checkpoint, including conditional writes. Keep every required journal paired with its primary. |
+| `txn.vtm` | Decisions for transactions spanning tables. Keep it with all participating files. |
+| `.tin` | Optional full-text cache for a durable generation. CRC32C protects `vdbT` metadata and footer-indexed `tinF` streams. A mismatch triggers a rebuild. |
+| `.tin.compact-*` | Private scratch for compacted `tinF` streams. Exclude from backups. The engine unlinks these files after writing, or on last reader release if the platform requires it. Open and drop also clean up leftovers. |
+
+Replicated nodes also need their identity, keys, descriptor catalog,
+log segments, manifests and checkpoints. Preserve the whole node directory.
+A [WAL-backed checkpoint group](../store/durable/checkpoint_group.go)
+can omit member redo journals and use the Raft log for recovery.
+
+### SQL catalog and job journal
+
+The [catalog envelope](../sql/driver/catalog_envelope.go) starts with
+eight magic bytes and a 32-byte SHA-256 digest. Compute the digest over
+the domain, magic and body in that order. The catalog file limit is
+16 MiB. The following escape sequences each denote one byte.
+
+| Magic | Domain | Body |
+| --- | --- | --- |
+| `VDBCAT\x00\x01` | `vibedb/sql/catalog/1\x00` | Canonical JSON catalog |
+| `VDBCAT\x00\x02` | `vibedb/sql/catalog/2\x00` | Little-endian u64 revision, one redo put padded to 512-byte sectors, then the JSON catalog |
+
+The put uses key `sql/jobs`. Its sequence, generation and job directory
+revision must all match the leading revision. The schema and the job
+outcome share one checksum and one atomic rename.
+
+The separate [job journal](../internal/dbjob/file.go) alternates slots
+at byte offsets 0 and 266,240. Each starts with SHA-256 of the directory
+bytes, then a little-endian u32 length and up to 256 KiB of directory
+data. The [directory codec](../internal/dbjob/codec.go) writes version
+byte 3, a u64 revision, u16 active count and u16 history count. Active
+records precede history. Each starts with four u64s for ID, progress,
+pulse and attempt. Eight strings follow, each prefixed by a u32 byte
+length, in order of kind, table, operation, state, owner, coordinator,
+checkpoint and plan.
+
+On open, `readCatalogWithJobs` validates the envelope and passes its
+job frame to `RestoreCatalog`. The journal selects the highest valid
+slot revision. A newer catalog frame takes precedence in memory. For
+example, after a schema commit at revision 12, an older journal at 11
+cannot undo that success. A later journal at 13 retains its new progress.
+This is why a closed copy needs both files. See the
+[commit recovery tests](../sql/driver/job_commit_test.go).
 
 ## Page envelope and table graph
 
-Pages use a 64-byte header, body, and 8-byte CRC32C trailer (accidental
-corruption detection, not adversarial authentication). Base allocation quantum
-is 4 KiB; max extent defaults to 64 KiB (hard codec cap 64 MiB). Mutable
-prefix:
+All byte offsets below are decimal unless prefixed with `0x`. Ranges
+include the start and exclude the end. Store integers use little-endian
+encoding. A checksum pair consists of a 32-bit CRC32C followed by its
+bitwise complement. It detects accidental corruption. Anyone who can
+edit a page can recompute it.
 
-| Offset | Region |
-| ---: | --- |
-| `0` / `4096` | Alternating root slots A / B |
-| `8192` / `12288` | Undo capsules A / B |
-| `16384+` | Immutable data extents |
+### Find the root
 
-The durable table is copy-on-write (not LSM): alternating roots, state
-root, lexical key router, class-6 `VCS1` compact primary leaves (supporting
-arithmetic scalar sequences for ≥64 values), inline + raw linked overflow pages
-(uncompressed), exact-index catalogs/term leaves/postings, and free/retired
-extent metadata.
+The first 16 KiB are reserved. At the fixed 4 KiB base page size the
+[layout](../internal/storeio/mutable_file_layout.go) reserves four slots.
 
-A compact primary leaf holds at most 4,096 rows in one extent of at most
-64 KiB. A table with an exact or full-text index, and a non-opaque member
-of a checkpoint group with `OverlaySlotGeometry`, keeps 256-slot leaves of at
-most 256 rows. A single-row write into a full leaf splits it at the
-median row. A batch that overflows a leaf first publishes a
-content-equivalent split into K ranges (K from the canonical span planner),
-then the batch itself. The split follows a checkpoint of the rows already
-acknowledged; a table without an exact index skips that checkpoint when
-the only pending rows are the leaf's own row overlay and folds them into the
-split instead. If every new key sorts after the leaf's last row
-(time-ordered ingest), the cuts are the planner's maximal prefixes, so full
-leaves stay full. Otherwise the K−1 cuts sit at equal-weight quantiles of the
-leaf and batch keys, provided each range is still one canonical span for both
-the published and the post-batch rows, so both halves keep room to grow; the
-256-slot geometry keeps maximal-prefix cuts. The cut choice changes no
-on-disk grammar.
+| File offset | Length | Contents |
+| ---: | ---: | --- |
+| 0 | 4,096 | Root A |
+| 4,096 | 4,096 | Root B |
+| 8,192 | 4,096 | Materialization undo capsule A |
+| 12,288 | 4,096 | Materialization undo capsule B |
+| 16,384 | variable | Allocator-managed extents |
 
-Root commit order: `data writes → data barrier → alternate root write → final sync`.
-A root-write or final-sync failure is outcome-unknown; close and reopen.
+Each [root](../internal/storeio/inline_superblock.go) starts with
+`SJINL000`. Validate both before selecting the newest usable generation.
+The slot number alone tells you nothing about recency.
+
+| Slot bytes | Meaning |
+| --- | --- |
+| 0–16 | Magic, u32 format, u32 slot size |
+| 16–24 | Four reserved bytes, u32 base page size |
+| 24–40 | u64 generation and its u64 complement |
+| 40–48 | u64 logical file end |
+| 48–96 | Reserved space with the 16-byte store ID at 72–88 |
+| 96–608 | [State root](../internal/storeio/state_root.go), including row count, primary and exact-index references, journal identity and migration state |
+| 608–4088 | Inline free-space changes and zero fill |
+| 4088–4096 | Checksum pair over bytes 0–4088 |
+
+To publish a checkpoint, the writer writes changed pages, issues the
+data barrier, writes the alternate root and syncs again. If the root
+write or final sync fails, reopen before deciding whether to retry.
+The [undo capsules](../internal/storeio/materialization_journal.go)
+protect bounded in-place patches. They are separate from logical redo.
+
+### Inspect the tutorial database
+
+After completing the [reservation tutorial](getting-started.md), close
+the program and work on a copy of its directory. This read-only Python 3
+example prints both root headers for every primary file. It reads just
+48 bytes per slot.
+
+```python
+from pathlib import Path
+from struct import unpack
+
+for table in Path("rail.vdb.tables").glob("*.vjc"):
+    with table.open("rb") as f:
+        for slot in (0, 4096):
+            f.seek(slot)
+            header = f.read(48)
+            if len(header) != 48 or header[:8] != b"SJINL000":
+                print(table.name, slot, "no complete root header")
+                continue
+            generation, inverse, end = unpack("<QQQ", header[24:])
+            print(slot, generation, generation ^ inverse == (1 << 64) - 1, end)
+```
+
+One run of the tutorial produced the following output. Your generations
+and file size can differ.
+
+```text
+0 3 True 32768
+4096 4 True 32768
+```
+
+The root at offset 4,096 claims generation 4. Both generation fields
+agree with their complements, and both slots report the same logical
+end of file. **This is only a header check.** It skips the checksum,
+page references and journals. Use the [verification guide](operations/verification.md)
+to check a recovery copy. Never discard the older slot based on this output.
+
+### Decode a referenced page
+
+A 32-byte `PageRef` holds offset, logical ID and generation (three u64s),
+extent length (u32), kind (u8) and three zero bytes. Check the range
+against the root's file end before reading. An extent can span several
+4 KiB units. The default maximum is 64 KiB and the codec ceiling is 64 MiB.
+
+| Page bytes | Field |
+| --- | --- |
+| 0–8 | ASCII `SJPAGE00` |
+| 8–12 | u16 version 0, u16 header size 64 |
+| 12–16 | u8 kind, three zero bytes |
+| 16–24 | u32 physical size N, u32 payload size P |
+| 24–40 | u64 generation, u64 logical ID |
+| 40–56 | Store ID, 16 bytes |
+| 56–64 | Reserved zeros |
+| 64 through byte 64 + P − 1 | Payload selected by kind |
+| 64 + P to N − 8, end excluded | Zero padding |
+| Last eight bytes | Checksum pair over the entire preceding page, including padding |
+
+For example, [posting_page.hex](../internal/storeio/testdata/format0/posting_page.hex)
+starts with kind 2, N = 4,096, P = 99, generation 7 and logical ID 4.
+Decode bytes 64–163 as postings. The checksum starts at 4088. A decoder
+that hashes only the first 163 bytes will reject this valid page.
+
+Check identity, generation, length and kind against the incoming
+reference and store. Dispatch by [page kind](../internal/storeio/page.go)
+even if the payload looks like another type.
+
+| Kind | Purpose |
+| --- | --- |
+| 1–2 | Overflow value and index postings |
+| 3–5 | Free-space image, changes and segment index |
+| 6 | Store catalog segment |
+| 7–11 | Primary catalog, locator, route, anchor and leaf |
+| 12–16 | Exact-index root, leaf, catalog, pack and inventory |
+| 17–20 | Migration sort run, staging chain, padding and retirement list |
+
+### Follow a key
+
+The primary catalog routes a key in lexical order. The tablet's routing
+and locator pages locate the leaf. An inline value ends the lookup.
+For a larger value, follow [overflow pages](../internal/storeio/overflow_page.go).
+Each piece starts with a 60-byte payload header.
+
+| Payload bytes | Meaning |
+| --- | --- |
+| 0–8 | u32 version, u32 flags |
+| 8–40 | Next page reference |
+| 40–56 | u64 total value length, u64 piece offset |
+| 56–60 | u32 uncompressed piece length |
+| 60 onward | Raw bytes or an LZ4 block when flag bit 0 is set |
+
+Check the uncompressed length against the codec bound before allocating.
+Offsets refer to decoded bytes. Compression is optional per piece.
+
+A compact class-6 `VCS1` leaf fits up to 4,096 rows within 64 KiB.
+Arithmetic scalar sequences can encode runs of at least 64 values.
+Exact or full-text indexes require 256-slot leaves. That geometry also
+applies to non-opaque checkpoint group members with `OverlaySlotGeometry`.
+
+### Read a compact leaf
+
+A [compact stripe](../internal/storeio/compact_primary_stripe.go) stores
+the repeated parts of a row once as a template. A shape identifies the
+template, and each variable position has its own stream of values. For
+example, rows that share a shape with two variable fields need two
+streams, regardless of how many rows use that shape.
+
+| Payload bytes | Field |
+| --- | --- |
+| 0–8 | `VCS1`, u32 row count |
+| 8–12 | u16 shape count, u8 shape code width in bits, u8 flags |
+| 12–32 | Five u32 byte lengths for keys, shape codes, rank data, shape data and slot map, in that order |
+| 32–40 | u16 summary count, two reserved bytes, u32 summary length |
+
+The lengths in the header appear in a different order from the data.
+To walk the payload, start at byte 40.
+
+1. Read one u32 end offset per shape, relative to the shape data.
+2. Read the key stream and optional slot map.
+3. If flag bit 0 is set, read one bitmap bit per row, low bit first,
+   rounded up to whole bytes. Each set bit contributes a 32-byte
+   overflow reference in row order.
+4. Read the packed shape codes, then the rank data. A rank entry gives
+   the number of earlier rows of one shape at a restart boundary. This
+   lets a reader find a row's position within its shape.
+5. Read the shape data, then the summaries. Each shape starts with a
+   16-byte header containing u32 row count, u16 variable position count,
+   two reserved bytes, u32 template length and u32 combined stream
+   length. The template precedes its streams.
+
+### Split a leaf
+
+A single insert splits a full leaf at its median. For a batch, the writer
+first publishes the existing rows in enough ranges to admit the batch.
+This can advance the generation even if the batch fails. Existing rows
+are checkpointed first, except when a table without an exact index can
+fold just that leaf's pending rows into the split.
+
+Append-only batches fill each range before starting the next. Mixed keys
+favor equal-weight cuts across old and new keys when each range fits one
+span both before and after the batch. The 256-slot layout keeps the
+maximal prefixes. All these cases use the same leaf decoder.
 
 ## Online compaction manifest
 
-`CompactOnline` writes its new generation into staging extents at the file
-end. The state root's `MigrationManifestOffset` names two 4 KiB manifest
-slots (`SGMIGR00`, 608-byte header, CRC32C trailer); the slot with the higher
-sequence wins, so a torn slot falls back to the other. Each staging extent
-starts with a `PageMigrationStagingChain` page (kind 18) that links back to
-the previous one; unused tails are `PageMigrationPadding` pages (kind 19).
-Every migration step makes the current root durable before it records
-anything in the manifest, on every durability lane, and a manifest write is
-synced before the root that depends on it; `Create` writes the manifest before
-the root that publishes its locator. A growth records its reservation in the
-manifest before the allocator root that publishes it; `Open` then finds the
-selected root either at the reservation's base, and marks the migration
-Abandoned (phase 5), or at its end, and writes the chain link, before anything
-can allocate.
+An explicit `CompactOnline` builds a replacement at the end of the
+file. The critical question on restart is whether a root published the
+replacement. The manifest alone cannot answer it.
 
-The install root sets the state root's `MigrationInstalledGeneration` to its
-own generation; every later root carries it and the root that clears
-`MigrationManifestOffset` clears it. `Open` turns a Ready manifest into
-Published when the root carries the marker and into Abandoned when it does
-not, so a migration whose target was installed can never be abandoned.
+[Online compaction](../store/durable/store_file_online_compact.go) uses
+two 4 KiB slots starting at `MigrationManifestOffset`. Each has magic
+`SGMIGR00`, a 608-byte header and a CRC32C trailer. The highest valid
+sequence wins. Each step makes the current root durable before updating
+the manifest, then syncs the manifest before publishing a dependent root.
 
-A migration whose target was never installed is abandoned: its staging
-extents and manifest are freed by one root when they fit the pending
-retired-extent table, and otherwise the manifest moves to Abandoned, the
-extents are written as a retirement list of their own, and the batches below
-free them.
+| Interruption | What open does |
+| --- | --- |
+| Reservation recorded, allocator root still at the original end | Mark the build abandoned (phase 5). |
+| Allocator root reached the reserved end | Complete the backward chain link (kind 18) before allocating again. Kind 19 identifies unused tails. |
+| Manifest says Ready | Check `MigrationInstalledGeneration`. The installation root sets it to its own generation. A surviving marker means Published, an absent marker means Abandoned. |
+| Retirement intent survived | Check the selected root's generation and free set before advancing the cursor. |
 
-Before the install, the build writes a retirement list into staging extents
-of its own: `PageMigrationRetirementList` pages (kind 20), each holding up to
-`(PageSize - 152) / 16` sorted, merged `(offset, length)` entries and a link
-to the previous list page. The list names everything the install makes free:
-the source primary graph with its overflow chains, the source exact index,
-the source catalog when the target replaces it, the build's sort runs and
-padding, and the chain pages of the target's staging extents. The manifest
-records the list tail, page and entry counts, where the list's own extents
-start, and a cursor `(list page, entry, ordinal)`. Each list page also
-carries its sequence and the cumulative entry and byte counts through it; a
-backward walk checks every link against them.
+Later roots carry the installation marker until they clear the manifest
+locator. This prevents a crash between installation and the manifest
+update from discarding live pages.
 
-Retirement frees list entries only, in batches, newest page first. Before
-each batch's root the manifest records an intent (root generation, cursor,
-ordinal); after the root is durable the same writer hold moves the cursor
-and clears the intent. `Open` resolves a leftover intent before journal
-replay: a selected root at or past the intent's generation whose free set
-holds every extent of the batch adopts it, an older root that holds none of
-them discards it, and anything else fails the open. The root that frees the
-list's own extents and the manifest also clears `MigrationManifestOffset`.
+Before installation, the writer collects obsolete primary and overflow
+pages, exact indexes, replaced catalog pages, sort runs, padding and
+staging links. Kind 20 pages hold this retirement list, with up to
+`floor((PageSize - 152) / 16)` sorted, merged offset/length pairs per
+page. Each backward link carries a sequence and cumulative entry and
+byte counts. The manifest tracks the tail, counts, start of the list's
+own extents and a cursor (page, entry, ordinal).
+
+Retirement starts at the newest list page. Before freeing each batch,
+the writer records the target generation and cursor. After the root is
+durable it advances the cursor and clears the intent under the same
+writer lock. Recovery resolves an outstanding intent before journal replay.
+
+- A root at or beyond the intended generation with every batch extent
+  free means the batch finished.
+- An older root with none of those extents free means discard the intent.
+- Any other combination stops recovery.
+
+A small abandoned build can free staging and manifest together in one
+root. A larger one uses its own retirement list. The last root frees the
+list and manifest and clears both migration fields.
 
 ## Recovery journal
 
-Journals bind store identity and durability lane with framed, checksummed
-records (torn tails are logically ignored on scan). Header flags (offset 88 in
-`.rjournal`, offset 64 in `txn.vtm`) encode allocation mode:
+The [redo journal](../internal/storeio/recovery_journal.go) has two
+512-byte header sectors at offsets 0 and 512. Records start at 1024.
+Recycling writes the other header and syncs it. A torn header leaves
+the previous copy available. A checksum-valid but invalid format must
+stop recovery.
 
-| Flags | Capacity contract |
+| Header bytes | Meaning |
+| --- | --- |
+| 0–16 | `VJOURNAL`, u32 format 0, u32 size 512 |
+| 16–48 | Store ID and journal ID, 16 bytes each |
+| 48–56 | u32 page size and u32 sector size |
+| 56–88 | Four u64s for base generation, base sequence, capacity and recycle count |
+| 88–92 | u32 capacity flags |
+| 92–108 | Adaptive maximum and initial capacities, u64 each |
+| 108–504 | Reserved zeros |
+| 504–512 | Checksum pair over bytes 0–504 |
+
+Capacity flags also appear at offset 64 of `txn.vtm`. They participate
+in format compatibility checks.
+
+| Value | Allocation |
 | ---: | --- |
-| `0` | Ordinary unsealed journal |
-| `1` | Sealed capacity with strict private physical reservation |
-| `3` | Sealed capacity with portable allocation (RF3 default) |
+| 0 | Ordinary unsealed capacity |
+| 1 | Sealed, strict private physical reservation |
+| 3 | Sealed, portable allocation. Portable requires the seal bit. |
+| 4 | Adaptive redo journal only. Cannot combine with sealed capacity. |
 
-Bit 1 requires bit 0; build grammar digests include these flags, so mismatched
-builds fail closed.
+### Replay a record
+
+Each sector-aligned record begins with `VRED`, a u16 kind, two zero
+bytes, u64 sequence and u64 generation. The last eight bytes of the
+32-byte prefix are two u32s whose meaning depends on kind.
+
+| Kind | Two lengths or counts | Body |
+| --- | --- | --- |
+| 1 put, 2 delete | Key length and value length | Key then value. Delete has no value. |
+| 3 atomic batch | Entry count and body length | Ordered entries for one generation |
+| 4 conditional batch | Entry count and body length | 32-byte prepare binding followed by entries |
+| 5 delta batch | Entry count and body length | Entries for consecutive generations |
+
+Each entry has u16 kind, two reserved bytes, u32 key length, u32 value
+length and the key and value. A single checksum pair follows the body.
+It covers prefix and body. Alignment padding follows the checksum.
+For example, a three-byte key and five-byte value in a standalone put
+occupy 48 bytes including framing, or 512 bytes after sector alignment
+on a 512-byte journal.
+
+Replay only the contiguous valid prefix. A torn final append contributes
+no partial batch. Do not skip ahead to a later magic string. A valid
+checksum on an unknown record kind is a format error.
+
+### Resolve a cross-table decision
+
+The [prepare binding](../internal/storeio/recovery_journal_conditional.go)
+contains a 16-byte marker ID, u64 epoch and u64 transaction ID.
+The [decision log](../internal/storeio/txn_marker.go) has two alternating
+512-byte headers. Each begins with `VTXNMRK\x00`, u32 format and u32
+size, then a 16-byte marker ID and u64 epoch, base sequence, capacity
+and recycle count. Flags start at 64 and the checksum pair at 504.
+
+A `VTMR` decision (kind 1) records its sequence, transaction ID and
+target count in a 32-byte prefix. Each 40-byte target identifies a
+store ID, journal ID and prepared generation. Kind 2 records retirement.
+
+Suppose two table journals both contain a prepare for transaction 42.
+The matching decision commits both. Without that decision, two valid
+prepare checksums alone cannot authorize either write. An incomplete
+copy of the directory cannot establish the outcome.
 
 ## Raft WAL and replicated hidden state
 
-- **Raft WAL:** Preallocated 4 KiB-aligned AES-256-GCM records with digest
-  chaining and alternating current slots; Ready batches are idempotent by
-  `(node incarnation, Ready ID)`. Snapshots move as certified artifacts
-  activated as a new WAL base, never Raft `MsgSnap`.
-- **Hidden state:** Reserved key ranges store transaction control, route gates,
-  request ledgers, backup, and execution pins; unknown hidden rows fail reopen.
-  An execution-pin binding is 281 bytes: the 89-byte canonical request key
-  (scope, principal, request ID, tenant digest, big-endian issuer epoch and
-  sequence, issuer lane) followed by the request digest, catalog generation,
-  manifest and authority digests, target count, contract digest, and
-  ledger-home group. The pin command is 493 bytes and the pin record 681;
-  an active record names its lease's holder session, the 32-byte session
-  digest and little-endian epoch of the execution session whose command
-  installed the lease (both zero for a ledger-borne Acquire). A pin record
-  exists only while its pin is held: the ledger's ReleaseSchemaPin step
-  (alone or inside PrepareReleaseComplete) deletes the record and its
-  active-index row in the entry that releases the pin, so every stored
-  record is active, and reopen and snapshot install refuse any other. An
-  execution session that holds no pin has a lapse row:
-  key `0x00 0x02`, big-endian lapse deadline (commit-clock nanoseconds),
-  32-byte session digest; value its little-endian epoch. The state document
-  counts lapse rows in its execution-session extension (header 672, the
-  little-endian count at bytes 664-672, present only when the count is
-  nonzero), and that count is part of the system-row total a snapshot is
-  checked against; reopen and snapshot install also match each lapse row to
-  its session header, and check that every held execution session (one with
-  no lapse row) is named, digest and epoch, by exactly one pin record and
-  that a pin record whose holder session exists at the epoch it names names
-  a held one. Route-gate rows (prefix `0x20`) and the split-capture
-  activation row are the system rows the state document does not count. A
-  snapshot artifact's verifier tallies them wherever they sort (route-gate
-  rows sort before the counted ledger and pin rows), checks after every
-  chunk that the counted rows seen do not exceed the state's total, and
-  requires the exact total (counted plus tallied) once the system table
-  ends and at the footer. A persisted resume cursor (448 fixed bytes) keeps
-  the tally as a little-endian u64 at bytes 440-448. An authority binding (key
-  `0x03`, identity digest) names the class an identity's session was opened
-  under; it exists exactly while that session does, so the state document's
-  binding and session counts are equal and reopen refuses a binding without
-  its session. A session's route-gate results, kept beside its retry ring for
-  the topology class that orders route gates, are deleted with it.
-  Execution-pin commands and their sessions use only the execution-session
-  class. Class values 3, 4 and 7 are retired codes: a command naming one is
-  refused at decode, and the values are never assigned to another class, so
-  no later meaning can alias an old command.
-  A route gate is one exclusive drain per group, driven by BeginExclusive
-  (route-gate operation 1), ReleaseExclusive (2) and CompactReleased (3)
-  under topology authority. Its status, every transition outcome and its
-  head row are 132 bytes each. The status and outcomes carry the group's
-  count of active transaction controls (`HeldTransactions`, at byte 120:
-  prepared participants and unretired coordinators, the state document's
-  `ActiveTransactionCount`); the head row stores that field as zero and
-  stores a drain held only by transactions as active, because the count is
-  rebuilt from the transaction controls on every open. A drain is active once that count
-  and the pin counters are zero; no command creates a pin. A route-gate
-  result row is 232 bytes. Request-ledger rows use storage
-  kinds head (1), plan page (2), pending wave (3), terminal (4), ACK (5),
-  continuation (6), payload chunk (7), payload build (8), prepared terminal
-  (9) and schema-pin release (10). A pending-wave record has a 224-byte
-  header, a continuation record a 312-byte header and a head record an
-  856-byte header; a wave carries no route-gate pin.
-  The request ledger's open-request index (prefix `0x46`) holds one row per
-  head that is not yet Terminal (Planning, Expired or Sealed; a head passes
-  through Prepared only inside the one PrepareReleaseComplete entry): a
-  122-byte key (prefix, 32-byte
-  ledger home, 89-byte canonical request key) and a 1-byte constant value. It
-  is written in the Create batch and deleted in the Complete or
-  RetireExpiredPlanning batch, and counts
-  123 bytes against the ledger's resident budget. A scan entry is 178
-  bytes: request key, request digest, phase, then big-endian revision, next
-  step ordinal, and planning-lease expiry index, then the 32-byte
-  execution-pin binding digest. RetireExpiredPlanning (ledger operation 26,
-  no payload, revision CAS from the head revision to revision plus two)
-  requires a cleaned Expired head; it deletes the head and open-request rows
-  and writes the request's ordinary 640-byte ACK record as a collected
-  not-executed tombstone: GC phase complete, the head row's bytes reclaimed,
-  terminal-result length zero, and result, ACK-token and release certificate
-  digests all equal to SHA-256 over the domain
-  `vibedb/request-ledger/not-executed\x00` and the SHA-256 of the key digest.
-  StageSinglePayload (ledger operation 27, payload-build revision CAS from
-  absent to 3) carries the 392-byte Staging build record at revision 1
-  followed by its only chunk record. It applies as the commands it replaces
-  (BeginPayloadBuild, StagePayloadChunk and SealPayload), in order and in one
-  entry, and leaves the same records. CreateAcquireExecutionPin (ledger operation 29, head revision
-  from absent to 1, as Create) carries a Sealed Create head followed by the
-  493-byte execution-pin Acquire command; its subject is SHA-256 over the
-  domain `vibedb/request-ledger/create-acquire-execution-pin\x00`, the
-  terminal contract digest and the SHA-256 of the pin command. It applies
-  Create and then the Acquire, which must name the proposing gateway as
-  authority and controller and the ledger-home group; the pin record's
-  authority digest is SHA-256 over `vibedb/execution-pin/ledger-acquire\x00`
-  and the pin command, and its last command digest is the SHA-256 of the pin
-  command. That pin record therefore differs from the one Create followed by
-  a pin-session Acquire would leave in exactly eight fields, by design: its
-  acquire, lease and last applied indexes are the one entry's index (the
-  sequence has two entries), its acquire authority, current authority and
-  last command digests are taken over the pin command (there is no session
-  envelope to take them over), and it names no holder session. Its ledger records equal the sequence's. An
-  Acquire it refuses writes nothing; over a head that already matches the
-  Create, it answers as Create's exact duplicate and writes nothing. PrepareReleaseComplete
-  (ledger operation 30, head revision CAS to revision plus three) carries a
-  little-endian 4-byte length, the prepared terminal record and the
-  schema-pin release proposal; its subject is SHA-256 over the domain
-  `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest
-  and the release record digest. It applies PrepareTerminal,
-  ReleaseSchemaPin and Complete in order, Complete with the terminal record
-  derived from the release proof the same entry installs; the release proof
-  is kept in the schema-pin release row, and the pin record is deleted.
-- **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
-  current-grammar fixtures (test oracles only, not backward-compatibility
-  guarantees).
+The [node store](../internal/raftstore/node_store.go) keeps a descriptor
+catalog and a [segmented log](../internal/raftstore/seglog/). The separate
+Raft WAL format uses preallocated, 4 KiB-aligned AES-256-GCM records,
+digest chaining and alternating current slots. Replaying a Ready batch
+with the same node incarnation and Ready ID is idempotent. VibeDB moves
+snapshots as certified artifacts and activates a new WAL base instead
+of sending `MsgSnap`.
+
+The replicated state machine also stores private rows alongside user
+data. Reopen rejects unknown rows. Decode the [state document](../internal/replicatedstate/state_codec.go)
+before checking the counts in a snapshot.
+
+### Sessions and pins
+
+A pin keeps the schema available while a request executes.
+The [binding](../internal/executionpin/types.go) occupies 281 bytes.
+
+- The first 89 bytes identify the request by scope, principal, request
+  ID, tenant digest, big-endian issuer epoch and sequence, and issuer lane.
+- The remaining 192 bytes bind its digest, catalog generation, manifest
+  and authority digests, target count, contract digest and ledger home.
+
+An [execution command](../internal/executionpin/command.go) occupies 493
+bytes and the [stored record](../internal/executionpin/record.go) 681.
+A session-held lease records the holder's 32-byte digest and little-endian
+epoch. Ledger acquisition leaves both fields zero. Schema-pin release
+deletes the record and active index entry together. Reopen and snapshot
+install accept only active records.
+
+| Row | Check on reopen |
+| --- | --- |
+| Authority binding, key `03` followed by identity digest | Exactly one per session. Its class remains fixed. Session deletion removes the binding and associated route-gate results. |
+| Lapse, key `00 02` followed by big-endian deadline in commit-clock nanoseconds and session digest | The little-endian epoch must match an execution session with no pin. |
+| Execution session without a lapse row | Exactly one pin names its digest and epoch. A pin naming an existing session at that epoch must name a held session. |
+
+A nonzero lapse count extends the state header to 672 bytes and occupies
+bytes 664–672 as a little-endian u64. Execution-pin commands require the
+execution-session class. Class codes 3, 4 and 7 are permanently retired.
+
+### Route gates and snapshot totals
+
+A [route gate](../internal/routegate/) lets topology changes drain one
+group exclusively. Operations 1, 2 and 3 begin, release and compact the
+drain. A drain becomes active when transaction and pin counts reach zero.
+Gate commands cannot create pins.
+
+Status, outcome and persisted head are each 132 bytes. Status and outcome
+include `HeldTransactions` at offset 120, counting prepared participants
+and unretired coordinators. The head stores zero there. When transactions
+alone block the drain, the head encodes active and open reconstructs the
+count from transaction controls. A result row occupies 232 bytes.
+
+The state document counts lapse rows. Route-gate rows (prefix `0x20`)
+and the split-capture activation row need a separate tally, even when
+they sort before ledger rows. The verifier checks the counted total after
+each chunk and the exact combined total at the system-table boundary
+and footer. Bytes 440–448 of the 448-byte resume cursor preserve the
+extra tally as a little-endian u64.
+
+### Request ledger
+
+The [storage key](../internal/requestledger/storage_key.go) selects the
+record decoder. Sizes below distinguish fixed records from headers
+followed by variable data.
+
+| Kind | Record | Size in bytes |
+| ---: | --- | --- |
+| 1 | [Head](../internal/requestledger/head_page.go) | 872 header |
+| 2 | Plan page | 208 header |
+| 3 | Pending wave, without route-gate pin | 224 header |
+| 4 | Terminal | 560 header |
+| 5 | Acknowledgement (ACK) | 640 fixed |
+| 6 | Continuation | 312 header |
+| 7 | Payload chunk | 240 header |
+| 8 | Payload build | 392 fixed |
+| 9 | Prepared terminal | 528 header |
+| 10 | Schema-pin release | 448 header |
+
+The [open-request index](../internal/requestledger/open_request_index.go)
+has a 122-byte key (prefix `0x46`, 32-byte ledger home, canonical request
+key) and a one-byte constant value. Creation adds 123 resident bytes.
+Completion or retirement removes them. A scan emits 178 bytes per request
+in this order, with the three integers in big-endian order.
+
+```text
+key[89] digest[32] phase[1] revision[8] next_step[8] lease_expiry[8] pin_digest[32]
+```
+
+The [ledger commands](../internal/requestledger/command.go) below each
+apply in one log entry. Revision changes are conditional on the expected
+prior state.
+
+| Op | Input | Result |
+| ---: | --- | --- |
+| 26 RetireExpiredPlanning | Cleaned Expired head, no payload | Advance revision by two. Delete head and open-request row. Keep a collected ACK with no terminal result and completed garbage collection. |
+| 27 StageSinglePayload | Revision-1 Staging build followed by its only chunk | Begin, stage and seal the previously absent build at revision 3. |
+| 29 CreateAcquireExecutionPin | Sealed Create head followed by an Acquire command | Create at revision 1 and acquire for the proposing gateway as authority and controller in the ledger-home group. Refusal and exact duplicate create write nothing. |
+| 30 PrepareReleaseComplete | Little-endian u32 length, prepared terminal and schema-pin release proposal | Advance by three. Prepare, install release proof, remove pin and complete with the terminal derived from that proof. Prepared is transient. |
+
+For a byte-level comparison, let H mean SHA-256. Concatenate a domain
+string, one zero byte, then the inputs in order.
+
+| Domain | Inputs to hash after the zero byte |
+| --- | --- |
+| `vibedb/request-ledger/not-executed` | H(key digest). The result, ACK-token and release certificate digests all use this value. |
+| `vibedb/request-ledger/create-acquire-execution-pin` | Terminal contract digest, H(pin command) |
+| `vibedb/execution-pin/ledger-acquire` | Pin command |
+| `vibedb/request-ledger/prepare-release-complete` | Prepared digest, release record digest |
+
+For operation 29 the ledger records match separate create and acquire
+operations. The pin's acquire, lease and last-applied indexes share one
+entry. Its acquire and current authority digests use the ledger-acquire
+domain, its last command digest is H(pin command), and it has no holder
+session. These fields explain why a byte comparison with session-based
+acquisition can differ.
 
 ## Source map
 
-- Page & journal codecs: [internal/storeio/page.go](../internal/storeio/page.go), [recovery_journal.go](../internal/storeio/recovery_journal.go), [testdata/format0](../internal/storeio/testdata/format0)
-- Durable & Raft storage: [store/durable/](../store/durable/), [internal/raftstore/](../internal/raftstore/), [internal/replicatedstate/](../internal/replicatedstate/)
+- [Store codecs and format fixtures](../internal/storeio/) define the byte layouts.
+- [Durable tables](../store/durable/) decide when to publish and recover them.
+- [Raft storage](../internal/raftstore/) preserves consensus state.
+- [Replicated state](../internal/replicatedstate/) validates private rows during recovery.

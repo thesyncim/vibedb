@@ -1,0 +1,206 @@
+# Query a graph from SQL
+
+[API guides](README.md) / [Go sessions](sql.md)
+
+Choose a [live graph](#query-a-graph-over-tables) to follow edits
+to rows. Choose [exported shards](#export-a-graph-to-shards) for
+repeated analysis of a fixed generation or [bind a sealed image](#query-a-sealed-graph)
+you already own.
+
+## Query a graph over tables
+
+Run `go run ./examples/rail`. The [Go program](../../examples/rail/main.go)
+prepares one distance query and executes it after each change. Here
+is the same exercise in SQL. Use a fresh session and run each statement
+separately.
+
+```sql
+CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL);
+CREATE TABLE services (
+    id INTEGER PRIMARY KEY,
+    origin INTEGER NOT NULL REFERENCES cities(id),
+    destination INTEGER NOT NULL REFERENCES cities(id)
+);
+CREATE INDEX outgoing ON services(origin);
+CREATE TEMP PROPERTY GRAPH rail
+    VERTEX TABLES (cities)
+    EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities
+                          DESTINATION KEY (destination) REFERENCES cities);
+
+INSERT INTO cities (id, name) VALUES (10, 'Porto'), (20, 'Coimbra'), (30, 'Lisbon');
+INSERT INTO services (id, origin, destination) VALUES (1, 10, 20), (2, 20, 30);
+SELECT graph_distance('rail', 10, 30);  -- 2
+UPDATE services SET destination = 30 WHERE id = 1;
+SELECT graph_distance('rail', 10, 30);  -- 1
+DELETE FROM services WHERE id = 1;
+SELECT graph_distance('rail', 10, 30);  -- NULL
+DROP PROPERTY GRAPH rail;
+```
+
+The route starts with a change in Coimbra. Updating service 1 makes
+the trip direct. Deleting that service leaves Porto with no outbound
+route. The graph uses directed edges, so a return trip requires its
+own services.
+
+Both tables need a scalar primary key. Vertex IDs and endpoints must
+be non-null integers from 0 to 4,294,967,295. Local IDs may have gaps.
+Both endpoints need foreign keys to the vertex key. Distinct service
+IDs allow multiple edges between the same cities.
+
+Declare and drop the graph outside a transaction on the same session.
+`DROP PROPERTY GRAPH` removes the name and leaves the rows and indexes
+intact. A file keeps the tables and indexes across restarts. Recreate
+the temporary binding on each new session. Persistent graph DDL, labels,
+filters, composite vertex keys and multiple element tables are unsupported.
+
+Use a literal graph name and a standalone scalar `SELECT` over one session
+graph. Bind both vertex IDs as usual. In memory or on disk a prepared query
+sees the statement snapshot, including the transaction's pending edits. A savepoint
+rollback restores the old routes. Memory uses the outgoing foreign-key
+lookup. File sessions require a single-column exact index on the source
+and return an error if it disappears. No lookup builds an index.
+
+Breadth-first search stores the IDs it has reached. The queue and lookup
+table use 12 bytes per slot, with extra space during growth. File reads
+also budget for the exact-index lookup and its output masks. A transaction
+checks pending edges on each expansion.
+
+Use `SetIntermediateLimit(bytes)` on a `vibedb.Session` or
+`gateway.SQLSession` before a walk. Zero restores the 64 MiB default and
+`-1` disables this limit. A positive `SetMemoryLimit` on an embedded session
+can lower the traversal budget further. Exceeding the graph workspace
+returns `driver.ErrGraphLimit`. An interrupted search never reports a
+missing route. Use a context deadline to bound elapsed time.
+
+## Read live replicated edges
+
+Use the same declaration and prepared statement through a gateway with RF3
+replicated SQL transport. The catalog must declare both tables, their keys
+and foreign keys, and a ready local exact index on the edge source. The
+session needs read access to both tables. Use strong autocommit reads.
+With PostgreSQL's extended protocol, give each graph declaration, read
+or drop its own Sync. You can reuse the named prepared statement across
+Sync points. Commit a write before querying the changed route. Explicit
+transactions, follower reads and historical reads cannot run a live walk.
+
+The gateway routes the endpoint checks by city ID. It sends up to 64 source
+IDs at a time to each edge shard because a service is placed by service ID.
+Each owner reads its source index at a quorum-confirmed version and sends
+back packed destination IDs. The gateway checks that the versions overlap
+before returning a row. A concurrent commit can cause a serialization
+conflict, even if it touched an unrelated route in the same group. Retry the
+whole statement. A lost shard, a changed schema or a limit error cannot
+produce an unreachable result.
+
+The gateway budgets for shard routes, a reusable reply of up to 64 KiB
+and the visited IDs. A busy origin can span many replies. Each continuation
+starts at the first unread edge key and must see the same applied index.
+The gateway keeps one page at a time. Each shard's index lookup must fit
+its own work budget. A full-range vertex count uses table metadata. A split
+range checks ownership as it scans the physical rows.
+
+The [replicated test](../../gateway/live_graph_test.go) changes a route,
+drops an edge, follows a continuation across TLS and exercises a concurrent
+write and an unavailable owner.
+
+## Export a graph to shards
+
+For the distributed traversal format, number cities densely from zero and
+also index the destination with `CREATE INDEX incoming ON services(destination)`.
+Memory already indexes both foreign keys. Export each half-open ID range
+in the same read-only repeatable-read transaction. Give all ranges a common
+generation. This example exports the first 1,000 vertices of a larger graph.
+
+```go
+owned := graph.TraversalRange{Generation: 7, Start: 0, End: 1000}
+shard, err := sqlgraph.NewFileShard(ctx, dir, db, "rail", owned)
+if err != nil {
+    return err
+}
+defer shard.Close()
+return shard.ServeTraversal(stream)
+```
+
+Import `github.com/thesyncim/vibedb/graph/sqlgraph`. Choose a disk-backed
+directory and an authenticated stream. The export writes a temporary mapping
+with both directions, one adjacency row at a time. It preserves parallel
+edges and supplies unweighted topology. The files live until the shard closes.
+A range with a missing vertex fails. Each row uses the local traversal
+workspace budget. Publish a complete set of routes for the new generation
+only after every range succeeds. Later edits need another explicit export.
+
+At the gateway, return `query.NamedGraph{Name: "rail", GraphReader: reader}`
+from `GraphForSession` for authorized identities. Here `reader` comes from
+`traversal.DistanceReader()`. Clients use the same named SQL functions.
+The [gateway test](../../gateway/sql_session_test.go) runs a prepared native
+query through three streams. Exported graphs keep their published generation
+when the underlying SQL rows change.
+
+## Query a sealed graph
+
+The [builder example](../../examples/graph/main.go) adds cities, replaces
+a route and reads both generations. Run it with `go run ./examples/graph`.
+
+| Task | Current Go operation |
+| --- | --- |
+| Add a node | `id, err := builder.AddNode(graph.NodeMeta{})` |
+| Connect two nodes | `builder.AddEdge(src, graph.Edge{Target: dst, Span: graph.InvalidSpanID})` |
+| Start an edit on a sealed image | `edit, err := graph.NewDeltaBuilder(base, nextGeneration)` |
+| Change node metadata | Read `base.NodeMeta(id)`, change the fields, then call `edit.AmendNode(id, meta)` |
+| Replace a base edge | Check the result of `edit.TombstoneBaseEdgeMatching(src, old)`, then call `edit.AddEdge(src, replacement)` |
+| Remove an added edge | `edit.RemoveAddedEdgeMatching(src, edge)` |
+| Finish or abandon the edit | `edit.Build()` or `edit.Discard()` |
+| Continue from an edited snapshot | `graph.DeriveDeltaBuilder(previous, nextGeneration)` |
+
+Keep the IDs returned by `AddNode`. An edge points from `src` to `dst`.
+`InvalidSpanID` means the edge has no provenance. Zero refers to the first
+span. Matching compares all edge fields and removes one matching edge.
+An overlay keeps the old snapshot readable. Building an overlay does not
+rewrite the base file or replicate changes to other machines.
+
+Use `reader := graph.NewDistanceReader(view)` for a local graph. For remote
+shards, use `reader := traversal.DistanceReader()` on a
+`*graph.DistributedTraversal`. Both read one immutable generation. The
+session borrows the reader. Detach it with `db.BindGraph(nil)` or close
+the session before closing the reader and its underlying view or streams.
+
+```go
+if err := db.BindGraph(reader); err != nil {
+    return err
+}
+var rows vibedb.Cursor
+if err := db.QueryInto(ctx, "SELECT graph_distance(?, ?)", []any{0, 7}, &rows); err != nil {
+    return err
+}
+if rows.Next() && !rows.Cell(0).IsNull() {
+    hops, _ := rows.Cell(0).Int64()
+    fmt.Println(hops)
+}
+return rows.Close()
+```
+
+| Expression | Result |
+| --- | --- |
+| `graph_node_count()` | Number of nodes in the generation |
+| `graph_distance(src, dst)` | Minimum outgoing hops, zero for an existing node to itself, NULL if absent or unreachable |
+| `graph_reachable(src, dst)` | True when a directed path exists, false for absent nodes |
+
+IDs are zero-based unsigned 32-bit ordinals. NULL inputs produce NULL.
+Each call searches independently. Embedded queries can use columns as
+arguments, for example `SELECT graph_distance(src, dst) FROM routes`.
+
+The local reader walks adjacency directly. The distributed reader fetches
+pages from the owning shards. To put the queue and visited bitmap on disk,
+call `reader.UseFile(dir)` before the first traversal. Choose a disk-backed
+directory with four bytes per node plus one bit per node rounded to 64 bits.
+Leave additional RAM for page buffers and the OS page cache. A reader
+serializes searches sharing its workspace. Use separate readers for parallelism.
+
+For a checked-out Go SQL connection use `driver.BindGraph(conn, reader)`.
+For PostgreSQL clients, configure `pgwire.Options.GraphForSession` on an
+embedded server or `gateway.PostgreSQLBackend.GraphForSession` on the
+cluster gateway. Return nil for identities without graph access. The gateway
+supports standalone graph SELECTs. It does not distribute graph expressions
+inside scans of replicated SQL tables. A reader installed through
+`GraphForSession` keeps its own generation outside SQL transactions.
+Use a [live session graph](#read-live-replicated-edges) to follow commits.

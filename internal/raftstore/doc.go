@@ -1,21 +1,25 @@
-// Package raftstore provides the bounded, disk-backed Raft StableStore used by
-// the current non-serving Raft kernel.
+// Package raftstore persists Raft state in bounded write-ahead logs.
+// [Store] manages an individual log. [NodeStore] manages a shared node log.
 //
-// Every WAL is created with one mandatory authenticated family manifest. A
-// healthy source can capture an exact current-slot cut and build a fully
-// synced, strictly reopened compacted sibling around a newer certified base.
-// Selection fences both the WAL and its bound SQL apply cut. Activation first
-// settles that exact SQL snapshot, atomically replaces the logical WAL leaf,
-// syncs the parent, and only then publishes the family generation active.
-// Repeated generations form one authenticated parent-binding chain.
-// Offline generation replay authenticates every captured source record but
-// writes only the changing suffix above the future checkpoint into one
-// deterministic preallocated stage. Heap use is bounded by one fixed scan
-// buffer, one source-record ciphertext/plaintext pair, one retained chunk and
-// its bounded encoding, plus fixed-count entry descriptors. Disk admission
-// requires source and target to coexist only until authenticated activation;
-// deterministic stages and transient source descriptors prevent abandoned
-// work from pinning unbounded full-size generations.
-// Runtime durability is qualified only on Linux and macOS. Other targets may
-// compile, but Create and Open fail before touching the WAL namespace.
+// Each individual WAL has an authenticated family manifest. To compact it,
+// capture the active slot and build a sibling generation from a newer
+// certified base. Sync and reopen the new generation before selecting it.
+// Selection protects both the WAL and its matching SQL apply position.
+//
+// Activation first settles that SQL snapshot. It then atomically replaces
+// the logical WAL file, syncs its parent directory and publishes the new
+// active generation. Each generation authenticates its link to its parent.
+//
+// Offline replay verifies every captured source record but writes only the
+// suffix after the new checkpoint. It reuses one preallocated staging area.
+// Allow room for the source and replacement to coexist until activation.
+// A deterministic stage and temporary source descriptors keep interrupted
+// attempts from retaining a full generation each.
+//
+// Replay needs a fixed scan buffer, one source record in encrypted and
+// decrypted form, one chunk and its bounded encoding, and a fixed number
+// of entry descriptors.
+//
+// Durability is qualified on Linux and macOS. On other targets [Create]
+// and [Open] fail before touching WAL files.
 package raftstore

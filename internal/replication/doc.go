@@ -1,20 +1,17 @@
-// Package replication defines the strict, deterministic state-machine command
-// and completion envelopes used at the replication boundary.
+// Package replication encodes commands and their completion records for
+// replicated state machines.
 //
-// The package deliberately contains no consensus, transport, persistence, or
-// apply implementation. A command is opaque data to the consensus core;
-// its term and log index belong to that core's entry envelope. A completion is
-// likewise only a bounded value format, not a completion table or blob store.
+// The consensus layer supplies the term and log index and treats the
+// command as opaque bytes. This package defines the bounded formats.
+// Other packages transport, persist and apply commands and store results.
 //
-// Decoders return borrowed views into their input. Callers must keep the input
-// immutable and live while using a view or iterator. A copied view or iterator
-// retains the complete bounded envelope backing, so callers must not cache,
-// queue, or otherwise retain one beyond its immediate apply/read boundary.
-// Copy the bytes of only those individual fields that require independent
-// ownership into fresh storage. Borrowed slices are capacity-clamped to prevent
-// append from overwriting adjacent validated fields, but their existing
-// elements remain read-only by contract.
+// Mutation order matters. Two writes to the same key retain their original
+// positions. Encoders preserve every ordinal, including repeated keys.
 //
-// Mutation order is semantic. Encoders preserve every caller-provided ordinal,
-// including repeated keys, without sorting, collapsing, or deduplicating it.
+// Decoders borrow their input. Keep it alive and unchanged through the last
+// use of a view or iterator. Copying a view keeps the entire envelope alive.
+// Before queuing or caching a result, copy only the fields you need into
+// independent storage and discard the view. Borrowed slices have limited
+// capacity so appending cannot overwrite a neighboring field. Treat the
+// existing elements as read-only.
 package replication

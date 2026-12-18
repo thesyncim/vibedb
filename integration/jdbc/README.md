@@ -1,32 +1,39 @@
-# JDBC and GoLand development probes
+# Test PostgreSQL JDBC and GoLand discovery
 
-[Client guide](../../docs/api/pgwire.md)
+[Client guide](../../docs/api/pgwire.md) · [Local cluster](../../docs/operations/local-cluster.md)
 
-Start a [disposable cluster](../../docs/operations/local-cluster.md) on
-port 7432. Set `PGJDBC_JAR` to the PostgreSQL JDBC 42.7.3 jar and run
-the commands from the repository root with Java 17 or later.
+Use these manual probes when a JDBC client connects but GoLand cannot see
+a schema, a prepared write fails, or a filter returns the wrong columns.
+They run outside Go tests and CI.
 
-Run discovery first to check what a JDBC client sees. Use the write
-cycle only on a test database. These are manual probes outside Go tests
-and CI.
+Start a disposable local cluster on port 7432. Use Java 17 or later and
+set `PGJDBC_JAR` to the path of the PostgreSQL JDBC 42.7.3 jar. Run the
+commands from the repository root. The URLs disable TLS for loopback only.
 
 ## Discovery and write-cycle probe
 
 ```sh
-java --class-path "$PGJDBC_JAR" integration/jdbc/Discovery.java \
-  'jdbc:postgresql://127.0.0.1:7432/vibedb?sslmode=disable&user=local&prepareThreshold=1&connectTimeout=5&socketTimeout=10'
+url='jdbc:postgresql://127.0.0.1:7432/vibedb?sslmode=disable&user=local&prepareThreshold=1&connectTimeout=5&socketTimeout=10'
+java --class-path "$PGJDBC_JAR" integration/jdbc/Discovery.java "$url"
+```
 
-# Optional disposable write cycle (1..128):
-java --class-path "$PGJDBC_JAR" integration/jdbc/Discovery.java \
-  'jdbc:postgresql://127.0.0.1:7432/vibedb?sslmode=disable&user=local&prepareThreshold=1&connectTimeout=5&socketTimeout=10' \
+Look for `failed=0` on the final `SUMMARY` line. The [probe](Discovery.java)
+checks connection metadata, the `public` schema, GoLand queries, `"$doc"`,
+missing fields that yield SQL NULL and text extraction with `->>`.
+
+On a disposable database, add prepared inserts, updates and deletes.
+Choose between 1 and 128 cycles.
+
+```sh
+java --class-path "$PGJDBC_JAR" integration/jdbc/Discovery.java "$url" \
   --writes --write-cycles=48
 ```
 
-Verifies connection metadata, `public` schema discovery, GoLand queries,
-`"$doc"`, missing-field NULL, `->>`, and (with `--writes`) prepared
-INSERT/UPDATE/DELETE cycles.
-
 ## Employees 1,000-row fixture probe
+
+[Employees.java](Employees.java) creates `public.employees` if needed.
+Start with an empty table. The probe loads the [employee fixture](../../docs/examples/employees-1000.sql)
+in sixteen batches of up to 64 rows. It skips loading if it counts 1,000 rows.
 
 ```sh
 java --class-path "$PGJDBC_JAR" integration/jdbc/Employees.java \
@@ -34,14 +41,18 @@ java --class-path "$PGJDBC_JAR" integration/jdbc/Employees.java \
   docs/examples/employees-1000.sql
 ```
 
-Seeds the fixture into `public.employees` as sixteen `INSERT` batches of at
-most 64 rows (skipped if 1,000 rows already exist) and verifies a prepared
-6-column city filter. Pass `--resume-confirmed-prefix=<current row count>` (a
-multiple of 64) only after independently confirming a partial prefix.
+Expect `PASS employees rows=1000`. The prepared Lisbon filter should
+return five matches with six populated columns each.
+
+If loading stops, wait for the durable outbox to settle. Verify that
+the committed rows match the beginning of the fixture. Only then append
+`--resume-confirmed-prefix=128` to the command, replacing `128` with the
+verified count. It must be a multiple of 64. The probe checks the sequence
+of employee IDs before continuing. A count alone cannot verify row values.
 
 ## Related Go tests
 
 ```sh
-go test ./pgwire -run 'GoLand|Discovery|PublicNamespace|CatalogShim' -count=1
-go test -race ./pgwire -count=1
+GOEXPERIMENT=simd go test ./pgwire -run 'GoLand|Discovery|PublicNamespace|CatalogShim' -count=1
+GOEXPERIMENT=simd go test -race ./pgwire -count=1
 ```

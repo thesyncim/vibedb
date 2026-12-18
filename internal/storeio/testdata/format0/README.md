@@ -1,43 +1,61 @@
-# Development format 0 golden images
+# Read a Format 0 golden image
 
-[Format guide](../../../../docs/format.md)
+[On-disk format](../../../../docs/format.md)
 
-These sparse hex files pin the bytes of Format 0 records, including
-reserved space, checksums and complements. Use them to detect a codec
-change that an encode/decode round trip could miss.
-
-Review changed offsets against the [format](../../../../docs/format.md)
-before regenerating the fixtures. They are test inputs, unsuitable as
-migration images.
+These files preserve the exact bytes that the development codecs must
+produce. A matching encoder and decoder can both drift in the same way.
+The golden tests catch that drift, including changes to reserved space
+and checksum coverage. These are isolated test records. Never use them
+as database backups or migration inputs.
 
 ## Sparse `.hex` grammar
 
-First non-comment line is `size <decimal-bytes>`, followed by non-overlapping
-`<hex-offset> <hex-bytes>` records; unspecified bytes are zero.
+Start with the first line after the comments. Allocate `size` bytes using
+the decimal count on that line and initialize every byte to zero.
+Each remaining line gives a hexadecimal byte offset and a hexadecimal
+byte string. Place the decoded bytes at that offset. Runs may not overlap.
+
+For example, this image expands to `00 00 ab cd 00 00 00 ff`.
+
+```text
+size 8
+00000002 abcd
+00000007 ff
+```
 
 ## Inventory
 
-| Fixture | Size | Exercises |
+| Fixture | Bytes | Boundary to inspect |
 | --- | ---: | --- |
-| `empty_inline_superblock.hex` | 4,096 B | Gen 7 root, empty state, unsealed capacity |
-| `sealed_inline_superblock.hex` | 4,096 B | Same root with 1 GiB physical-capacity seal |
-| `mutable_prefix_4k.hex` | 16,384 B | Roots at gen 7 & 8 + empty journal slots |
-| `posting_page.hex` | 4,096 B | Common page envelope + exact-index posting segment |
-| `materialization_max_patches.hex` | 4,096 B | 8 KiB target + 7-patch ceiling |
-| `materialization_max_targets.hex` | 4,096 B | 6 targets, 6 patches, 512 B patch sectors |
+| [empty_inline_superblock.hex](empty_inline_superblock.hex) | 4,096 | Generation 7 with an empty store and no capacity seal |
+| [sealed_inline_superblock.hex](sealed_inline_superblock.hex) | 4,096 | Same state with physical capacity sealed at 1 GiB |
+| [mutable_prefix_4k.hex](mutable_prefix_4k.hex) | 16,384 | Roots at generations 7 and 8 followed by two empty undo slots |
+| [posting_page.hex](posting_page.hex) | 4,096 | Common page header and posting segment |
+| [materialization_max_patches.hex](materialization_max_patches.hex) | 4,096 | Seven patches for an 8 KiB target |
+| [materialization_max_targets.hex](materialization_max_targets.hex) | 4,096 | Six targets with one 512-byte patch each |
 
 ## Regenerate and validate
 
-Regenerate only the changed fixture (selectors: `mutable_prefix_4k`,
-`empty_inline_superblock`, `sealed_inline_superblock`, `posting_page`,
-`materialization_max_patches`, `materialization_max_targets`):
+First identify which field changed and why. From the repository root,
+set the selector to the fixture's filename without `.hex`. The test
+prints a candidate. It leaves the tracked file untouched.
 
 ```sh
-STOREIO_FORMAT0_GOLDEN=posting_page go test ./internal/storeio -run TestFormat0PrintGolden -v
+STOREIO_FORMAT0_GOLDEN=posting_page go test ./internal/storeio -run '^TestFormat0PrintGolden$' -count=1 -v
+```
+
+Compare the changed offsets with the codec and the format guide. For an
+intentional layout change, update the guide and copy only the sparse
+image from the output. Check both the fixed records and their consumers.
+
+```sh
 go test ./internal/storeio -run '^TestFormat0' -count=1
 go test ./internal/storeio -count=1
 ```
 
 ## Source map
 
-- [format0_golden_test.go](../../format0_golden_test.go) · [page.go](../../page.go) · [state_root.go](../../state_root.go) · [inline_superblock.go](../../inline_superblock.go) · [mutable_file_layout.go](../../mutable_file_layout.go) · [materialization_journal.go](../../materialization_journal.go) · [posting_page.go](../../posting_page.go)
+[Fixture builders and assertions](../../format0_golden_test.go) ·
+[Page envelope](../../page.go) · [State root](../../state_root.go) ·
+[Root slot](../../inline_superblock.go) · [File prefix](../../mutable_file_layout.go)
+· [Undo records](../../materialization_journal.go) · [Posting page](../../posting_page.go)

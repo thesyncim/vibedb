@@ -1,15 +1,11 @@
-// Package shardservice defines the bounded gateway-to-shard protocols and
-// their server implementations.
+// Package shardservice handles requests from a VibeDB gateway.
 //
-// [Server] is the static, single-owner SQL endpoint. [ReplicatedServer] serves
-// the shard-native grammar over replicated state. Authenticated
-// serving wrappers add TLS identity and capability checks for remote command
-// paths; raw loopback and test entry points also exist, so neither server type
-// is inherently an authentication boundary. Their request grammars, admission
-// rules, read semantics, and failure outcomes are intentionally separate;
-// callers must not infer RF3 guarantees from the static server or vice versa.
+// Use [Server] for a static shard with one owner. Use [ReplicatedServer]
+// for reads and proposals against replicated state. Each endpoint has its
+// own message format, admission checks and retry rules. Match the gateway
+// to the endpoint before sending requests.
 //
-// The package is under active development. See
-// docs/operations/distributed.md and docs/reference/protocols.md for the
-// currently qualified topology and protocol boundaries.
+// The serving layer supplies TLS identity and capability checks. Raw
+// handlers also exist for local tests. See docs/reference/protocols.md
+// before exposing a listener.
 package shardservice

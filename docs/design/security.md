@@ -2,68 +2,97 @@
 
 [Documentation](../README.md) / [Design](README.md) / Security model
 
-Start with the listener. Internal services identify peers by certificate
-and check their allowed operations. PostgreSQL clients authenticate at a
-separate endpoint. An embedded application controls access to the files
-it opens.
+A request passes two checks. The listener establishes an identity. The
+service decides whether that identity can perform this operation. For
+example, a gateway that can read user data still needs a separate grant
+to export a backup.
+
+| Entry point | Who controls access? |
+| --- | --- |
+| Embedded database | The application and the operating system protect the files. |
+| PostgreSQL endpoint | The listener authenticates clients. Check its TLS and login settings. |
+| Internal cluster service | Mutual TLS identifies the peer. The receiving service enforces its capabilities. |
 
 For deployment precautions and private reporting see [Security](../../SECURITY.md).
 
 ## Trust model and transport (`servicetls`)
 
-- **Crash-fault authenticated members:** Consensus is not Byzantine; a
-  compromised member with replication authority can inject leader-origin Raft
-  messages.
-- **Binary identity:** Principals are exact 16-byte NodeIDs + cluster ID +
-  incarnation carried in a critical X.509 extension (DNS/CN fields grant
-  nothing). `NodeAuthorizer` uses a lock-free atomic snapshot for hot-path
-  allowlist checks; removing an identity blocks new handshakes (existing
-  streams finish their current handler).
-- **ALPN traffic separation:** Every traffic class uses a distinct ALPN so a
-  certificate/stream cannot be replayed across classes: `vibedb-raft-ordinary`,
-  `vibedb-raft-snapshot`, `vibedb-shard-native`, `vibedb-shard-sql`,
-  `vibedb-shard-control`, `vibedb-gateway-client`, `vibedb-gateway-control`.
+**Trust every member with replication authority.** Raft handles crashes and
+partitions. A compromised member can send messages that appear to come
+from a leader.
+
+Peers prove a 16-byte NodeID, cluster ID and incarnation in a critical X.509
+extension. DNS names and certificate common names grant no privileges.
+`NodeAuthorizer` publishes the allowlist atomically. Removing a peer blocks
+new handshakes. Existing streams can finish their current handler.
+
+A peer also negotiates an application protocol (ALPN) during the handshake.
+Each listener accepts its own protocol so a stream for one service cannot
+be reused for another.
+
+| Service | Protocols |
+| --- | --- |
+| Raft | `vibedb-raft-ordinary`, `vibedb-raft-snapshot` |
+| Shard | `vibedb-shard-native`, `vibedb-shard-sql`, `vibedb-shard-control` |
+| Gateway | `vibedb-gateway-client`, `vibedb-gateway-control` |
 
 ## Capabilities and delegation (`serviceauthz`)
 
+For a forwarded statement the replica checks the gateway's `delegate`
+grant, then checks the user's NodeID and required capability against
+the exact policy generation. An invalid statement cannot authorize an
+action. For its own recovery and ledger work, the gateway presents its
+service identity.
+
 | Capability | Grants |
 | --- | --- |
-| `data_read`, `data_write`, `schema` | SQL and native data/DDL access (derived from parsed statement kind; malformed fails closed) |
-| `delegate` | Allows a frontend to forward an end-user's `(NodeID, policy generation)` authority |
-| `membership`, `topology` | Sealed membership transitions; catalog publication, splits, and moves |
-| `transaction_recovery`, `request_ledger`, `execution_pin` | Hidden txn recovery reads, the active execution-pin scan and the open-request scan, ledger grammar, catalog execution pins |
-| `backup`, `restore_activate` | Export / non-serving staging; one-time cluster activation |
+| `data_read`, `data_write`, `schema` | Read rows, modify rows or change a schema according to the parsed operation |
+| `delegate` | Forward a user's NodeID and policy generation |
+| `membership` | Change replica membership or transfer leadership under an approved plan |
+| `topology` | Publish catalog changes and coordinate splits and moves |
+| `transaction_recovery` | Inspect transaction decisions for recovery |
+| `request_ledger` | Access durable request records |
+| `execution_pin` | Manage catalog records that protect work in progress |
+| `backup` | Export or stage a restore while the target remains closed |
+| `restore_activate` | Activate a prepared cluster once |
 
-Replicas verify **both** the frontend's `delegate` capability and the forwarded
-principal's capability at the exact policy generation, blocking confused-deputy
-attacks. Frontend internal work (ledger, recovery) runs under the frontend's
-own service identity.
+### Example permissions
+
+A backup worker with `backup` can stage a restore while the target is
+closed. Opening that target requires a separate `restore_activate` grant.
+Likewise, `data_write` alone cannot publish topology changes even though
+the catalog itself lives in a replicated table.
 
 ## At-rest and client authentication
 
-- **WAL encryption:** Per-group WALs and shared node logs use AES-256-GCM with
-  digest chaining bound to group/node identity.
-- **PostgreSQL wire:** Supports TLS (`SSLRequest`) + `SCRAM-SHA-256` for remote
-  clients (`pgwire.RequireTLS` + `pgwire.SCRAM`); loopback-only `Trust` mode
-  runs sessions under the frontend's configured principal.
-- **Operator CLI:** `vibedb cluster init-operator`, `init-node`, `rotate-cert`,
-  and `policy (show|grant|revoke)` manage credentials and policies from an
-  existing CA (`vibedb cluster dev` generates disposable local credentials).
-- **Renewal:** A profile's identity and leaf key digest are fixed for the
-  process lifetime; its certificate chain and roots are one atomically
-  published credential. `rotate-cert --reuse-key` plus `SIGHUP` renews it in
-  place without closing streams ([CLI](../reference/cli.md)). Peers pin the
-  key digest per incarnation, so a new key needs a new physical peer record.
+**Storage.** Per-group write-ahead logs and shared node logs use
+AES-256-GCM. A digest chain binds each log to its group or node. Protect
+other files, backup repositories and private keys separately.
+
+**PostgreSQL.** For remote clients use `pgwire.RequireTLS` and
+`pgwire.SCRAM`. The client negotiates TLS with `SSLRequest` and proves
+its password with `SCRAM-SHA-256`. Reserve `Trust` for loopback. It runs
+each connection under the configured frontend principal.
+
+**Credential rotation.** Use the [cluster CLI](../reference/cli.md) with
+your CA. `init-operator` and `init-node` issue credentials. Inspect and
+change grants with `policy show`, `policy grant` and `policy revoke`.
+`cluster dev` generates disposable credentials.
+
+During renewal keep the identity and leaf key fixed. Run `rotate-cert
+--reuse-key` and send `SIGHUP` to publish the chain and roots together
+without closing streams. Peers pin the key digest for each incarnation.
+Replacing the key requires a new physical peer record.
 
 ## Limitations
 
-- External CA lifecycle, HSM/KMS integration, and multi-host secret
-  distribution are operator-provided.
-- Cluster mTLS capabilities (`serviceauthz`) are cluster-wide per principal
-  (embedded SQL separately provides durable roles and lock-free COW table-level
-  RBAC via `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, and `SET ROLE`;
-  row-level ACLs are not supported).
-- Directory revocation does not sever already-open streams.
+- Operators manage the CA, distribute secrets across hosts and supply any
+  external key management or hardware security module.
+- Cluster capabilities apply across the cluster for each principal. Embedded
+  SQL has separate durable roles and table permissions through `CREATE ROLE`,
+  `ALTER ROLE`, `DROP ROLE`, `GRANT`, `REVOKE` and `SET ROLE`. Readers use
+  immutable permission snapshots. Row-level access rules are unavailable.
+- Revocation alone leaves open streams connected.
 
 ## Source map
 

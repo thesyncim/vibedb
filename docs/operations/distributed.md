@@ -2,12 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) · [Design](../design/README.md)
 
-Trace a failed write from the frontend to the group that owns the key.
-A healthy SQL connection only establishes that the frontend answered.
-Check the catalog route, group leader and quorum before attempting recovery.
+A client can reach SQL even when a write cannot commit. Follow one key
+through the system and identify the first step that failed.
 
-For a timeout, use the [uncertain write procedure](troubleshooting.md#resolve-an-uncertain-write).
-For a stopped replica, use [node recovery](node-failure.md).
+1. Can the frontend read a current route from the catalog?
+2. Does the destination own that range at the requested epoch?
+3. Can the leader reach a majority and apply the write?
+4. For a coordinated request, can the ledger prove its final outcome?
+
+If the client lost the reply, [resolve the outcome](troubleshooting.md#resolve-an-uncertain-write)
+before changing the request. If a node stopped, [count voters](node-failure.md).
 
 ## Ownership chain
 
@@ -28,15 +32,21 @@ require a grant committed through the catalog.
 
 ## RF3 quorum and replica replacement
 
-- **3 or 2 voters reachable:** Elects and commits (2 voters = zero remaining
-  fault tolerance).
-- **1 or 0 voters reachable:** Fails closed; restore quorum or restore from
-  backup—never manufacture membership.
-- **Replacement sequence:** Catalog grant → add learner → install certified
-  snapshot → promote to RF4 → transfer leader if needed → remove source →
-  observe final RF3 roster (no joint consensus; retired source is fenced).
-  With read authority enabled, leader crash election waits up to 5 s for voter
-  promises to expire.
+Two reachable voters out of three can elect a leader and commit. At
+two, the group cannot tolerate another failure. Below two, restore
+quorum or restore a backup. Never manufacture membership. With read
+authority enabled, a leader crash can delay election by up to five seconds
+while promises expire.
+
+Follow a replacement through these stages.
+
+1. The catalog grants membership and the group adds a learner.
+2. The learner installs a certified snapshot. Promotion briefly gives
+   the group four voters.
+3. Leadership moves if necessary. The group removes the old replica and
+   fences it. Verify that the final roster contains three voters.
+
+This sequence changes membership one step at a time without joint consensus.
 
 ## Retries and outcome-unknown
 
@@ -47,14 +57,14 @@ require a grant committed through the catalog.
 | Terminal committed / aborted | Retained final outcome | Use result; ACK coordinated requests |
 | Deterministic abort (guard/intent conflict) | Durably rejected | Mint new identity for a new attempt |
 
-Leader reads are linearizable per group (`ReadIndex` or quorum read authority);
-native `at_least_applied` follower reads guarantee only the requested applied
-floor, while the SQL `follower` and `stale` read policies serve linearizable or
-bounded-staleness follower reads ([reads and time](../design/reads-and-time.md)); default
-non-transactional multi-group reads combine independent cuts (interactive
-multi-shard transactions in `internal/distributedtxn` coordinate an HLC global
-MVCC `ReadCut` via `internal/hlc`). Active transaction intents fail reads
-closed.
+A leader uses `ReadIndex` or quorum read authority for linearizable
+reads within its group. Native `at_least_applied` requires only a minimum
+applied index. SQL `follower` requests linearizable follower reads and
+`stale` allows bounded staleness. See [read policies](../design/reads-and-time.md).
+
+A default multi-group query can combine different points in time.
+Interactive multi-shard transactions coordinate a global MVCC `ReadCut`
+using a hybrid logical clock. Active intents can prevent a read.
 
 ## Failure quick-reference
 
@@ -68,8 +78,9 @@ closed.
 
 ## Before a change
 
-- Request-ledger ranges do not split online. Watch [ledger capacity](capacity-planning.md#request-ledger-budget)
-  when increasing write concurrency.
+- Check [ledger capacity](capacity-planning.md#request-ledger-budget)
+  before increasing concurrency. Online transfers require
+  [explicit controller enrollment](../design/exactly-once-writes.md#moving-a-request-ledger-range).
 - Check [split coverage](hot-shard-splits.md) for the indexes on your table.
 - Review the [version window](upgrades.md) and certificate rotation procedure
   before replacing a process. The operator owns the external CA lifecycle.
