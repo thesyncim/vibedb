@@ -751,3 +751,69 @@ func TestStagedAutocommitStatementForms(t *testing.T) {
 		t.Fatalf("t has %d rows summing to %d, want 200 and %d", count, sum, want)
 	}
 }
+
+// TestStagedCommitIneligibleTargetsFailCleanly pins the targets that keep
+// their single-step bounds: an oversized transaction against them fails at
+// COMMIT and publishes nothing anywhere, even rows bound for eligible tables.
+func TestStagedCommitIneligibleTargetsFailCleanly(t *testing.T) {
+	for _, tc := range []struct{ name, ddl string }{
+		{"columnar", "CREATE TABLE c (id INTEGER PRIMARY KEY, v INTEGER) USING columnar"},
+		{"pending ddl", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openStagedTestDB(t, filepath.Join(t.TempDir(), "catalog.vdb"))
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			if _, err := db.Exec("CREATE TABLE r (id INTEGER PRIMARY KEY, v INTEGER)"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.ddl != "" {
+				if _, err := db.Exec(tc.ddl); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.ddl == "" {
+				if _, err := tx.Exec("CREATE TABLE c (id INTEGER PRIMARY KEY, v INTEGER)"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const n = 2000
+			var failed error
+			for i := 0; i < n && failed == nil; i++ {
+				if _, err := tx.Exec("INSERT INTO r VALUES (?, ?)", int64(i), int64(i)); err != nil {
+					failed = err
+					break
+				}
+				if _, err := tx.Exec("INSERT INTO c VALUES (?, ?)", int64(i), int64(i)); err != nil {
+					failed = err
+				}
+			}
+			if failed == nil {
+				failed = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+			if failed == nil {
+				t.Fatal("oversized transaction against an ineligible target committed")
+			}
+			if !errors.Is(failed, durable.ErrBatchTooLarge) && !errors.Is(failed, ErrTransactionTooLarge) {
+				t.Fatalf("error = %v, want a batch or transaction size error", failed)
+			}
+			if n := stagedCount(t, db, "SELECT count(*) FROM r"); n != 0 {
+				t.Fatalf("failed transaction published %d rows into r", n)
+			}
+			var exists int
+			err = db.QueryRow("SELECT count(*) FROM c").Scan(&exists)
+			if tc.ddl == "" && err == nil {
+				t.Fatal("failed transaction published its CREATE TABLE")
+			}
+			if tc.ddl != "" && (err != nil || exists != 0) {
+				t.Fatalf("columnar table: count=%d err=%v, want 0 rows", exists, err)
+			}
+		})
+	}
+}
