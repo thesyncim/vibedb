@@ -115,11 +115,12 @@ coordinator stores the same split in its decision record.
 
 Current-time scans of the group refuse with
 `ErrReplicatedReadIntentActive` while any intent row exists. A
-100,000-row target is about 400 pages. At the 2 to 5 ms per committed
-Raft entry measured on the local cluster, staging plus release holds
-intents for roughly 2 to 4 seconds, against well under 10 ms for a
-256-row target. Point reads of other keys and `AS OF` reads before the
-prepare timestamp keep working.
+100,000-row target in one relation is 391 stage pages and 391 release
+pages, so scans of that group stay refused for about 782 committed Raft
+entries instead of 2. The per-entry latency on a loaded host is not yet
+measured. The first implementation step benchmarks it and states the
+number here. Point reads of other keys, and `AS OF` reads before the
+prepare timestamp, keep working.
 
 ## Compatibility
 
