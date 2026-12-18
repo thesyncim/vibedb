@@ -199,6 +199,9 @@ func newOwnerReplySlot() *ownerReplySlot {
 
 func (owner *Owner) acquireReplySlot() *ownerReplySlot {
 	if owner != nil {
+		if slot := owner.spareReply.Swap(nil); slot != nil {
+			return slot
+		}
 		if pooled := owner.replySlotPool.Get(); pooled != nil {
 			return pooled.(*ownerReplySlot)
 		}
@@ -215,7 +218,9 @@ func (owner *Owner) releaseReplySlot(slot *ownerReplySlot) {
 	case <-slot.done:
 	default:
 	}
-	owner.replySlotPool.Put(slot)
+	if !owner.spareReply.CompareAndSwap(nil, slot) {
+		owner.replySlotPool.Put(slot)
+	}
 }
 
 func (slot *ownerReplySlot) send(reply ownerReply) {
@@ -233,6 +238,10 @@ func (slot *ownerReplySlot) recv() ownerReply {
 
 func (owner *Owner) acquireReadDelivery() *readDelivery {
 	if owner != nil {
+		if d := owner.spareRead.Swap(nil); d != nil {
+			d.state.Store(readDeliveryPending)
+			return d
+		}
 		if pooled := owner.readDeliveryPool.Get(); pooled != nil {
 			delivery := pooled.(*readDelivery)
 			delivery.state.Store(readDeliveryPending)
@@ -255,7 +264,9 @@ func (owner *Owner) releaseReadDelivery(delivery *readDelivery) {
 		}
 	}
 	*delivery = readDelivery{reply: reply}
-	owner.readDeliveryPool.Put(delivery)
+	if !owner.spareRead.CompareAndSwap(nil, delivery) {
+		owner.readDeliveryPool.Put(delivery)
+	}
 }
 
 type ownerRequest struct {
@@ -1033,8 +1044,12 @@ type Owner struct {
 	pendingTransferSweep int
 	state                ownerLifecycleState
 	failure              error
-	replySlotPool        sync.Pool
-	readDeliveryPool     sync.Pool
+	// Keep one cleared slot per path across scheduler migrations and GC.
+	// Bursts still use the reclaimable pools.
+	spareReply       atomic.Pointer[ownerReplySlot]
+	spareRead        atomic.Pointer[readDelivery]
+	replySlotPool    sync.Pool
+	readDeliveryPool sync.Pool
 	// closedTimestampWork counts members with a clock tick in flight. It is
 	// owned by the serialized lane and lets a completed Host turn skip all
 	// closed-timestamp bookkeeping when it is zero.
