@@ -9,7 +9,23 @@ or PostgreSQL text operators, [choose a different index](#vector-hybrid-postgres
 
 For a complete program, run `go run ./examples/search` from the
 repository root. [It](../../examples/search/main.go) ranks four station
-guides, then shows a new match right after an `UPDATE`.
+guides, then shows a new match right after an `UPDATE`. Each line is a
+search expression, then the matching stations with their scores.
+
+```text
+lounge               -> Airport (0.71), Central (0.68)
+cafes                -> Market (1.23)
+market AND NOT ferry -> Market (0.71)
+"luggage lockers"    -> Central (1.18)
+ferr*                -> Harbor (1.18)
+escalator            -> no match
+Market opens a lounge with one UPDATE.
+lounge               -> Airport (0.37), Market (0.35), Central (0.35)
+```
+
+The last line shows two things. The index followed the `UPDATE` with
+nothing to refresh. And the scores for Airport and Central dropped,
+because a word that more documents contain counts for less.
 
 ## Search from SQL
 
@@ -30,8 +46,16 @@ ORDER BY SCORE() DESC
 LIMIT 10;
 ```
 
-Both rows contain “luxury”. Try these replacements for the search
-expression to see what the index considers a match.
+Through psql in unaligned mode the result is:
+
+```text
+"d1"|0.20309236706162034
+"d2"|0.16540512368936092
+```
+
+Both rows contain “luxury”. The shorter description ranks first. Try
+these replacements for the search expression to see what the index
+considers a match.
 
 | Expression | Matching IDs | Why |
 | --- | --- | --- |
@@ -39,6 +63,11 @@ expression to see what the index considers a match.
 | `'cafe'` | d2 | The analyzer folds the accent in café |
 | `'luxury AND NOT goods'` | d1 | The second description contains goods |
 | `'"luxury goods"'` | d2 | The words occur together, in this order |
+| `'lux*'` | d1, d2 | A prefix |
+| `'luxory~1'` | none | Fuzzy matching starts from a word the index contains, and `luxory` is not one |
+
+Combine the search with ordinary filters.
+`WHERE body ==> 'luxury' AND id > 'd1'` returns d2.
 
 Missing paths, nulls and non-strings stay outside the match set even
 under `NOT`. A ranked table needs exactly one top-level `==>` predicate.
@@ -46,9 +75,23 @@ Use `SCORE()` in the projection, filter or sort. It returns zero for a
 non-match. Ranking works with eligible joins. Avoid grouping, aggregates,
 subqueries and set operations in the ranked query.
 
-A durable catalog allows 64 text index declarations. Reopening the
+A durable table allows 64 text index declarations. Reopening the
 database or running `TRUNCATE` preserves them. Run `DROP INDEX docs_body_tin`
 to remove this index after the examples.
+
+### When a search fails
+
+| Message | Cause |
+| --- | --- |
+| `query: ==> over /body requires a tin index over that path (CREATE INDEX ... USING tin)` | The column has no `tin` index, or it was dropped. |
+| `query: ==> over /body: invalid TINQL query: tinql at byte 10: expected a query term` | The expression is incomplete, here `'luxury AND'`. The byte offset points into the expression. |
+| `query: ==> over /body: invalid TINQL query: tinql at byte 9: unclosed phrase` | A phrase is missing its closing quote. |
+| `sql: ... SCORE() requires a ==> full-text predicate in the statement` | `SCORE()` appears without a search. |
+| `sql: ... SCORE() needs exactly one ==> predicate in the statement` | A ranked query has two searches. Put both conditions in one expression. |
+| `sql: ... USING tin indexes one text path; compound full-text indexes are not supported` | The index names two columns. |
+| `query: ==> full-text match is not supported over a validated raw source; query an in-memory table snapshot` | On a file catalog, the search is combined with `id = ...` or `id IN (...)` on the primary key. A range such as `id > 'd1'` and filters on other columns work. |
+
+An empty expression matches nothing and returns no error.
 
 ## Search from Go
 
@@ -84,18 +127,20 @@ word `and` is a search term. Use `luxury AND goods` to require both words.
 | --- | --- |
 | Terms & boolean | `luxury goods`, `a AND b`, `a OR b`, `a AND NOT b`, `(a OR b) c` |
 | Phrases & slop | `"fuji apple"`, `"fuji apple"~1`, `"xy [a b] z"` |
-| Wildcards, fuzzy, regex, ranges | `brew*`, `apple~1`, `apple~0:1`, `(MATCHES hop.*s)`, `aardvark TO cat` |
+| Wildcards, fuzzy, regex, ranges | `brew*`, `l?xury`, `apple~1`, `apple~0:1`, `(MATCHES hop.*s)`, `aardvark TO cat` |
 | Counting | `AT LEAST 2 OF [a b c]`, `AT LEAST 50% OF [a b c d]`, `ALL OF [a b]` |
-| Proximity & order | `a NEAR/3 b`, `a THEN/0 b`, `(a OR b) WITHIN 4`, `a BEFORE b` |
-| Spans | `(security NEAR/10 threat) ENCLOSES critical`, `apple ENCLOSED BY (apple NEAR/1 fuji)` |
-| Positions | `apple IN WORDS 1 TO 3`, `apple IN FIRST 5 WORDS`, `a IN LAST 25 %` |
+| Proximity & order | `a NEAR/3 b`, `a THEN/0 b`, `(a OR b) WITHIN 4`, `a BEFORE b`, `b AFTER a` |
+| Spans | `(security NEAR/10 threat) ENCLOSES critical`, `apple ENCLOSED BY (apple NEAR/1 fuji)`, `(a NEAR/1 b) OVERLAPPING (b NEAR/1 c)` |
+| Positions | `apple IN WORDS 1 TO 3`, `apple IN FIRST 5 WORDS`, `a IN LAST 25%`, `a IN MIDDLE 50%` |
 | Boosts & spelling | `CONTAINS beer~1`, `"alpha beta"^1.5` (boosts in `[0, 10000]`) |
 
 Patterns expand against the vocabulary visible to the query. For
 `word~N`, the vocabulary must contain `word` itself. Distance uses
 byte-wise Levenshtein edits. Write `word~P:N` to change the required
-shared prefix from one byte to `P`. Wildcards and `MATCHES` use Go’s
-RE2 syntax and allow at most 4,096 expanded terms.
+shared prefix from one byte to `P`. Wildcards are globs: `*` matches any
+run of characters and `?` matches one. `MATCHES` takes Go’s RE2 syntax.
+Either can expand to at most 4,096 terms. Write a percentage with no
+space before the sign. `a IN LAST 25 %` is a syntax error.
 
 For a Go query builder use `query.Match(path, tinql)` on a source with
 a text index. Internal helpers include `Highlight` and `ExtractSnippets`,

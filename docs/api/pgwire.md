@@ -67,6 +67,40 @@ Reserve it for isolated loopback or Unix sockets. For a custom backend,
 `NewServerWithBackend` passes the authenticated `SessionIdentity` to the
 backend that authorizes execution.
 
+### Try it with psql
+
+Against a server on loopback that serves a fresh `app.vdb`, this session
+creates a table and reads it twice.
+
+```sql
+CREATE TABLE trains (id INTEGER PRIMARY KEY, destination TEXT NOT NULL, seats INTEGER NOT NULL);
+INSERT INTO trains VALUES (7, 'Lisbon', 2), (12, 'Braga', 40);
+SELECT id, destination, seats FROM trains ORDER BY id;
+SET vibedb.typed_results = on;
+SELECT id, destination, seats FROM trains ORDER BY id;
+```
+
+```text
+CREATE TABLE
+INSERT 0 2
+ id | destination | seats
+----+-------------+-------
+ 7  | "Lisbon"    | 2
+ 12 | "Braga"     | 40
+(2 rows)
+
+SET
+ id | destination | seats
+----+-------------+-------
+  7 | Lisbon      |     2
+ 12 | Braga       |    40
+(2 rows)
+```
+
+By default each column arrives as JSON, so text keeps its quotes. With
+[typed results](#parameters-results-and-default-bounds) on, columns
+arrive as PostgreSQL integers and text.
+
 ## Bun connections
 
 Configure each physical connection to return typed columns before Bun
@@ -153,6 +187,10 @@ PID. `SELECT pg_cancel_backend(12345)` targets the running statement.
 observed PID. Use `pg_stat_statements_reset()` only when you intend to
 clear collected statistics.
 
+The adapter answers these two views itself and recognizes column
+projections like the ones above. Other shapes are not served:
+`SELECT COUNT(*) FROM pg_stat_activity` returns `42P01`.
+
 The activity view also exposes `datname`, `client_addr`, `application_name`
 and `backend_start`. Statement statistics include `datname`, `usename`,
 `total_exec_time`, `min_exec_time` and `max_exec_time`. The default limit
@@ -179,8 +217,10 @@ Inspect session options with `SHOW`, change them with `SET`, and use
 | `synchronous_commit`, `work_mem` | Reporting these values does not change durable commit or query memory limits. |
 
 Some dump preamble settings are accepted for compatibility. See the
-[parameter table](../../pgwire/command.go) for validation rules. An
-unrecognized setting returns `0A000`.
+[parameter table](../../pgwire/command.go) for validation rules. `SET`
+or `RESET` of an unrecognized setting returns `0A000`, because the
+server refuses a parameter it would only ignore. `SHOW` of one returns
+`42704`.
 
 ### Writes on the cluster endpoint
 
@@ -201,9 +241,10 @@ outside an explicit transaction enables chunked commits. Earlier chunks
 can remain committed if a later chunk fails. Check the imported keys
 before resuming.
 
-A transaction can write up to 256 rows per table per shard group.
-Exceeding that limit can cause `40001` at commit. Reduce the batch size
-before retrying. By default the coordinator allows five minutes idle
+A transaction can write up to 256 rows per table per shard group. The
+statement that would exceed it returns `54000` with `gateway:
+distributed transaction exceeds the mutation bound`. Reduce the batch
+size before retrying. By default the coordinator allows five minutes idle
 and thirty minutes total. Expiry returns `25P03`. Without the replicated
 catalog the gateway rejects multi-statement write transactions and
 `COPY FROM`.
@@ -225,10 +266,19 @@ backup privileges.
 SELECT id, kind, operation, table_name, state, progress FROM vibedb_jobs;
 ```
 
+On an embedded server, right after a table and an index were created,
+the query returns one row per statement.
+
+```text
+5047721879087722565|schema|CREATE TABLE|trains|succeeded|0
+7303934073711716337|schema|CREATE INDEX|trains|succeeded|0
+```
+
 To stop a job, replace `12345` in `SELECT vibedb_cancel_job(12345)` with
 its ID. A true result accepts the request. Wait for `cancelled` before
 retrying. A false result can mean the job is unknown, invisible to your
-login, finished or already `committing`.
+login, finished or already `committing`. Pass the ID as a plain decimal
+literal below 2^63.
 
 | Job | Last opportunity to cancel |
 | --- | --- |
@@ -352,11 +402,11 @@ without NUL. Both text and binary `numeric` preserve exact decimal values.
 
 | Resource | Default or fixed limit |
 | --- | --- |
-| Ordinary connections | 128, configurable with `MaxConnections`. Use `-1` to remove this limit. |
+| Ordinary connections | 128 for a server you create with `pgwire.NewServer`, configurable with `MaxConnections`. Use `-1` to remove this limit. The cluster gateway's PostgreSQL endpoint defaults to 16. |
 | Startup read, TLS handshake or authentication reply | 10 seconds per stage |
 | Socket write | 30 seconds |
 | Message transfer after the first byte | 5 minutes, set by `MessageReadTimeout`. This also bounds each wait for `CopyData`. Expiry closes the session with `08P01`. |
-| Materialized result | 100,000 rows and 64 MiB |
+| Materialized result | 100,000 rows and 64 MiB. The cluster gateway's endpoint allows 100,000 rows and 4 MiB. |
 | Intermediate storage | 64 MiB |
 | Startup packet | 10,000 bytes |
 | Message body, `DataRow` or `RowDescription` | 16 MiB each |

@@ -13,6 +13,20 @@ For a complete program, run `go run ./examples/databasesql` from the
 repository root. [It](../../examples/databasesql/main.go) lists a
 departures board, then books seats inside `driver.WithTx`.
 
+```text
+Departures with free seats
+  09:00  Lisbon  train 7   2 seats
+  09:30  Braga   train 12  40 seats
+Ana books 2 seats to Lisbon.
+Sam asks for 1 seat to Lisbon: sold out.
+Recorded: 1 booking, 2 seats
+Departures with free seats
+  09:30  Braga   train 12  40 seats
+```
+
+Sam's transaction inserts a booking, finds no seat and returns an
+error. `driver.WithTx` rolls it back, so one booking is recorded.
+
 ## `database/sql` quick start
 
 Run this program in a [Go module with VibeDB installed](../getting-started.md).
@@ -60,12 +74,36 @@ func run() (err error) {
 }
 ```
 
-- Send one statement per call. Bind values with `?`. The [wire adapter](pgwire.md)
-  translates PostgreSQL placeholders such as `$1`.
+- Send one statement per call. Bind values with `?` or with numbered
+  placeholders such as `$1`, which can repeat. Do not mix the two
+  styles in one statement.
 - Use `Query` or `QueryRow` for `RETURNING`. The driver rejects `LastInsertId`.
+- Start transactions with `db.BeginTx` or `driver.WithTx`. `BEGIN` and
+  `COMMIT` are not accepted as statement text.
 - For a [cold backup](../operations/embedded-backup.md), close the catalog
   and copy `counters.vdb`, `counters.vdb.lock`, `counters.vdb.tables/` and
   `counters.vdb.jobs` when present.
+
+### When a call fails
+
+Match constraint failures with `errors.Is`. The messages below are what
+the driver returned for each case.
+
+| Cause | `errors.Is` target | Message |
+| --- | --- | --- |
+| Duplicate primary key | `driver.ErrDuplicatePrimaryKey` | `vibedb: INSERT primary key already exists` |
+| Duplicate value in a unique column | `driver.ErrUniqueConstraint` | `vibedb: unique index constraint violation: index "p_uq_1" on table "p"` |
+| Failed `CHECK` | `driver.ErrCheckViolation` | `vibedb: CHECK constraint violated: (n >= 0)` |
+| Missing parent row | `driver.ErrForeignKeyViolation` | `vibedb: foreign key constraint violation: insert or update on table "c" violates foreign key constraint "c_p_fkey" referencing "p"` |
+| Commit lost a write conflict | `driver.ErrTransactionConflict` | Rerun the whole transaction. See [commit and retry](../transactions.md#commit-and-retry). |
+| No matching row in `QueryRow` | `sql.ErrNoRows` | `sql: no rows in result set` |
+| `?` and `$1` in one statement | | `vibedb: a statement may use '?' placeholders or $n numbered parameters, not both` |
+| Two statements in one call | | `sql: 1:33 (offset 32): only one statement may be parsed at a time` |
+| Too few arguments | | `vibedb: statement expects 1 arguments, got 0` |
+| `LastInsertId` | | `vibedb: LastInsertId is unavailable; primary keys come from JSON documents` |
+
+A parse error starts with `sql:` and the line, column and byte offset of
+the token that stopped the parser.
 
 ## Bun ORM
 
@@ -151,10 +189,10 @@ UTF-8 strings and byte slices, `query.Number` and numeric
 
 | Embedded constraint | Limit |
 | --- | --- |
-| SQL text and placeholders | 16 MiB and 65,536 placeholders |
+| SQL text and placeholders | 16 MiB and 65,536 `?` placeholders, or numbered placeholders up to `$65535` |
 | Parameters | 4 MiB each, 16 MiB total |
 | Primary key and document | 256 bytes and 4 MiB respectively |
-| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table |
+| File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions), up to 1 GiB of pending rows per table. That page lists the commits that keep a smaller bound. |
 | Clause items | 1,024 |
 | Default result and intermediate storage | 100,000 rows, 64 MiB result, 64 MiB intermediates |
 

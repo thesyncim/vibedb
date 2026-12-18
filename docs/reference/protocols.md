@@ -115,7 +115,8 @@ wire version, currently 1.
 | `T`, `L` | `A` | Transaction and request-ledger recovery reads |
 | `E`, `G` | `A` | Execution pin and route gate reads |
 | `N`, `O` | `A` | Execution pin and open request scans |
-| `X`, `C` | `Y` or `Z` | Multiplexed full or compact requests with stream IDs |
+| `X` | `Y` | Multiplexed full request with a stream ID |
+| `C` | `Z` | Multiplexed compact request with a stream ID |
 
 A compact request refers to a route handle on that connection. If the
 server reports an unknown or evicted handle, retry with a full request.
@@ -154,8 +155,17 @@ sources. See the [page decoder](../../internal/graphwalk/probe.go).
 ## Placement tuple identity
 
 Route using the same codec and bucket width that built the catalog.
-Tuple codec v1 accepts one to eight scalar fields. Tag `0x01` identifies
-raw string bytes and `0x02` an exact JSON number. The numbers `5`, `5.0`
+Tuple codec v1 accepts one to eight scalar fields. Each field starts
+with a tag byte.
+
+| Tag | Field | Encoding |
+| --- | --- | --- |
+| `0x30` | Exact JSON number | Order-preserving base-100 decimal |
+| `0x40` | String | Raw bytes with each `00` written as `00 ff`, ended by `00 00` |
+
+Tag `0x00` is never written, so a zeroed buffer cannot pass for a field.
+Encoded tuples compare bytewise in tuple order: numbers sort before
+strings, numbers by value and strings by byte. The numbers `5`, `5.0`
 and `5e0` map identically, as do zero and negative zero. Booleans,
 nulls, arrays and objects cannot participate.
 

@@ -6,6 +6,97 @@ The [native wire protocol](../reference/native-wire.md) needs a
 dedicated connection. Both peers must support the same protocol version.
 Use the [PostgreSQL endpoint](pgwire.md) for clients that speak PostgreSQL.
 
+## Try it on loopback
+
+This program is both ends in one process. The server gives each accepted
+connection its own session. The client gets a `vibedb.DB`, the same
+interface an embedded session has. It prints the destination it stored
+and then the server's exit status.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+
+	"github.com/thesyncim/vibedb"
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	// Server: one dedicated session per accepted connection.
+	served := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			served <- err
+			return
+		}
+		served <- vibedb.ServeRemote(ctx, conn, vibedb.OpenMemory())
+	}()
+
+	// Client: the same vibedb.DB interface as an embedded session.
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		return err
+	}
+	db, err := vibedb.OpenRemote(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if _, err := db.Exec(ctx, "CREATE TABLE trains (id INTEGER PRIMARY KEY, destination TEXT)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(ctx, "INSERT INTO trains VALUES (?, ?)", 7, "Lisbon"); err != nil {
+		return err
+	}
+	var rows vibedb.Cursor
+	if err := db.QueryInto(ctx, "SELECT destination FROM trains WHERE id = ?", []any{7}, &rows); err != nil {
+		return err
+	}
+	for rows.Next() {
+		destination, _ := rows.Cell(0).Text()
+		fmt.Println(destination)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	fmt.Println("server:", <-served)
+	return nil
+}
+```
+
+```text
+Lisbon
+server: <nil>
+```
+
+Closing the client ends `ServeRemote` with a nil error. The loopback
+socket here has no TLS, which is acceptable only when both ends are one
+process.
+
+## Secure both ends
+
 **Authenticate before calling `ServeRemote`.** The protocol supplies
 neither encryption nor identity checks. Across hosts, require verified
 client certificates and verify the server name on the client. Derive
@@ -38,9 +129,18 @@ func connect(ctx context.Context, address string, config *tls.Config) (vibedb.DB
     if err != nil {
         return nil, err
     }
-    return vibedb.OpenRemote(ctx, conn)
+    db, err := vibedb.OpenRemote(ctx, conn)
+    if err != nil {
+        return nil, err
+    }
+    return db, nil
 }
 ```
+
+`OpenRemote` owns the connection and closes it when the handshake fails.
+Return a plain `nil` on error as shown. Returning the `*vibedb.Remote`
+result directly would hand the caller a non-nil `vibedb.DB` that holds
+a nil pointer.
 
 `Prepare` and `PrepareInsert` keep plans on the server until statement
 or session close. Each execution takes one round trip. A direct `Exec`
@@ -74,9 +174,16 @@ creating its `pgwire.SessionIdentity`. The backend authorizes each session.
 Configure the executor for replicated reads, a write path for mutations
 and the distributed transaction coordinator for explicit multi-shard writes.
 
-When embedding the [gateway](../../gateway/distributed_tx_session.go),
-use `BeginDistributedTx` for managed storage or `BeginDistributedTxInto`
-with a separate `gateway.DistributedTxWorkspace` per active transaction.
-Copies share one transaction. Close cursors, commit or roll back and
-release all references before reusing the workspace. Calling `Txn()`
-exposes the raw transaction and disables pooling for that handle.
+When embedding the gateway, call
+[`BeginDistributedTx`](../../gateway/distributed_tx_handle.go) on the
+`*gateway.Executor` for managed storage. It returns a
+`gateway.DistributedTx` handle. Copies of the handle refer to one
+transaction, and a commit or rollback invalidates every copy. Calling
+`Txn()` on the handle exposes the raw transaction and stops its storage
+from being recycled.
+
+To control storage yourself, call
+[`BeginDistributedTxInto`](../../gateway/distributed_tx_session.go) with
+a separate `gateway.DistributedTxWorkspace` per active transaction.
+Never copy a workspace after its first use. Close cursors, commit or
+roll back and release all references before reusing it.

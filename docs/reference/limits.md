@@ -13,6 +13,7 @@ use binary units (1 MiB = 1,048,576 bytes).
 | A large cursor creates temporary files | [Spill thresholds](#query-sql-and-pgwire) |
 | A request exceeds a frame or statement limit | [SQL and PostgreSQL bounds](#query-sql-and-pgwire) or the [native wire format](native-wire.md) |
 | A replicated request cannot acquire a pin | [RF3 admission](#shard-services-and-rf3) |
+| A transaction is refused as too large | [Transaction size](#transaction-size) |
 
 A **hard limit** rejects larger inputs. A **default** can depend on the
 chosen profile. A **spill threshold** moves work to temporary storage.
@@ -38,7 +39,13 @@ library session has no node memory plan.
   `memory.limit_in_bytes` (v1) once, from its cgroup to the mount root.
   The node plan caps its bound at 90% of that limit even with a larger
   explicit watermark.
-- Set `-min-free-disk-bytes` to reserve disk headroom. Zero disables it.
+- On the gateway, set `-min-free-disk-bytes` to reserve disk headroom.
+  It defaults to zero, which disables the check.
+- On `serve-node` and `serve-rf3`, the disk guard is on by default.
+  From 85% used (`-disk-soft-pressure-pct`) it refuses bulk and backup
+  writes. Below 256 MiB free (`-disk-min-free-bytes`) or from 92% used
+  (`-disk-hard-reserve-pct`) it also refuses user writes and DDL.
+  `-min-free-disk-bytes` is a legacy alias for the byte floor.
 
 ### When the server refuses work
 
@@ -63,8 +70,8 @@ Go memory still held by the runtime plus mapped off-heap arenas.
 | ---: | --- | --- |
 | 35% | SQL reads | Enforced as query budgets grow |
 | 30% | Page cache | Table grants can exceed this share |
-| 15% | Raft | Reported estimate of 84 MiB per hosted group |
-| 10% | Connections | Reported estimate of 80 MiB per PostgreSQL session |
+| 15% | Raft | Each hosted group reserves 512 KiB when it opens. That reservation always succeeds, so a restart can reopen every group. Proposals then reserve while Raft buffers them, and a full share refuses the proposal. |
+| 10% | Connections | Enforced. Each PostgreSQL session reserves 256 KiB at startup, then its retained statement and portal bytes. A full share refuses the session with `53200`. |
 | 10% | Headroom | Never charged |
 
 Unless you set `GOMEMLIMIT`, the runtime soft limit is the plan bound
@@ -152,9 +159,21 @@ can produce many runs even if the final result contains few rows.
 | --- | ---: | --- |
 | Materialized result | 100,000 rows / 64 MiB (`-1` disables) | default |
 | Intermediate results / join pairs / heap work / exact aggregates | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
-| Recursive CTE / set tree | 1,000 iterations, 100,000 rows, 64 MiB / 1,000,000 rows, 64 MiB, depth 256 | default / hard |
-| SQL text / placeholders / depth / clause list | 16 MiB / 65,536 / 64 (subquery 32) / 1,024 | hard |
+| Recursive CTE | 1,000 iterations, 100,000 rows, 64 MiB | default |
+| Set-operation tree (`UNION`, `INTERSECT`, `EXCEPT`) | 1,000,000 rows, 64 MiB, depth 256, 4,096 nodes | default |
+| SQL text / placeholders / depth / clause list | 16 MiB / 65,536 `?`, or `$n` up to `$65535` through `database/sql` / 64 (subquery 32) / 1,024 | hard |
 | `database/sql` single param / all params / savepoints | 4 MiB / 16 MiB / 64 | hard |
+
+### Transaction size
+
+| Where the transaction runs | Bound | Kind |
+| --- | ---: | --- |
+| File catalog or in-memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
+| RF3 cluster | 256 distinct row mutations per table per shard group. The statement or default `COPY FROM STDIN` that would exceed it returns `54000`, and the `COPY` commits nothing. | hard |
+| Savepoints per transaction | 64 | hard |
+
+[Large transactions](../transactions.md#large-transactions) also
+explains how a file-backed commit larger than one batch stays atomic.
 
 ### PostgreSQL connections and messages
 
@@ -192,7 +211,7 @@ the combined 50,000-row allowance if all rows are returned.
 | Resource | Value | Kind |
 | --- | ---: | --- |
 | Serving replicas / manifest groups / execution lanes | 3 / 4,096 / 8 (power of two, 1–64) | invariant / hard / default |
-| Node-log segment / max wave | 24 MiB / 16 MiB | default |
+| Node-log segment / max wave | 24 MiB / 17 MiB + 16 B (the largest proposal plus 1 MiB) | default |
 | RF3 native conns / handshakes / frame pool / timeout | 512 / 64 / 112 MiB (max 1 GiB) / 15 s (max 5 min) | default / hard |
 | RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB / 8 MiB / 100,000 / 40 MiB | hard |
 | RF3 pending reads per lane: items / bytes | 64 / 64 MiB | hard |
@@ -260,4 +279,5 @@ The decision log and per-group Raft WAL have different limits.
 ## Source map
 
 - [vibedb.go](../../vibedb.go) · [query/](../../query/) · [sql/parser.go](../../sql/parser.go) · [pgwire/proto.go](../../pgwire/proto.go)
+- [sql/driver/staged_commit.go](../../sql/driver/staged_commit.go) · [internal/nodemem/plan.go](../../internal/nodemem/plan.go) · [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go) · [cmd/vibedb-shard/rf3_resource_guard.go](../../cmd/vibedb-shard/rf3_resource_guard.go)
 - [gateway/profile.go](../../gateway/profile.go) · [shardservice/replicated_server.go](../../shardservice/replicated_server.go) · [store/durable/store_file_options.go](../../store/durable/store_file_options.go) · [internal/raftstore/types.go](../../internal/raftstore/types.go)

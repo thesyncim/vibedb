@@ -2,9 +2,29 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Use tools built from the same revision. Most commands return `2` for bad
-arguments and `1` for a runtime failure. The Kubernetes operator returns
-`2` on any error. The verifier treats `-h` as a filename.
+Build the tools from one revision, then ask any command for its flags.
+
+```sh
+mkdir -p bin
+GOEXPERIMENT=simd go build -o bin/ ./cmd/vibedb ./cmd/vibedb-shard ./cmd/vibedb-gateway ./cmd/vibedb-verify
+./bin/vibedb cluster backup create -h
+```
+
+```text
+Usage of cluster backup create:
+  -allow-partial-transactions
+        export each group's latest state independently instead of one consistent cut; a transaction across groups can be captured in only some of them
+  -backup-id string
+        64 lowercase hex digit backup operation ID
+  ...
+```
+
+Running `vibedb`, `vibedb-shard` or `vibedb-gateway` with no arguments
+lists the subcommands. Flags accept one or two leading dashes. Most
+commands return `2` for bad arguments, including `-h`, and `1` for a
+runtime failure. The Kubernetes operator returns `2` on any error.
+`vibedb-verify verify`, `salvage` and `repack` take no flags and treat
+`-h` as a filename.
 
 | Task | Binary |
 | --- | --- |
@@ -82,10 +102,16 @@ local catalog accepts `--bulk` and `--continue-on-error`.
 
 | Option | Default | Effect |
 | --- | --- | --- |
+| `--db` | none | Path of an embedded catalog. Give this or `--dsn`. |
+| `--dsn` | none | PostgreSQL connection URI of a running endpoint |
 | `--file` or positional filename | stdin | Use a file or `-` for stdin |
 | `--batch-size` | 2,000 | Maximum rows per COPY transaction |
 | `--batch-bytes` | 4,194,304 | Maximum COPY payload bytes per transaction |
 | `--insert-batch` | 64 | Rows per INSERT generated from COPY |
+| `--bulk` | off | Embedded only. [Defer syncs](#choose-a-durability-boundary) until the end of the load. |
+| `--skip-unsupported` | off | Skip unsupported statements instead of failing |
+| `--continue-on-error` | off | Embedded only. Pass over a failing statement or COPY block and [report it](#read-the-report-before-switching-over). |
+| `--progress` | off | Log progress to stderr |
 | `--progress-interval` | 5s | Frequency of stderr updates with `--progress` |
 | `--json` | off | Write final statistics as JSON |
 
@@ -183,8 +209,25 @@ page-cache pressure, and lag in the WAL, archive or backups.
 ```text
 vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] \
   [--endpoints <url,...>] [--cluster-root <dir>] \
-  [--ca-cert <pem>] [--cert <pem> --key <pem>] [--timeout 5s] [--json]
+  [--ca-cert <pem>] [--cert <pem> --key <pem>] [--server-name <name>] \
+  [--insecure-skip-verify] [--timeout 5s] [--json]
 ```
+
+`--cluster-root` loads endpoints and TLS defaults from `cluster.vibejson`
+when present. `--roots` is an alias for `--ca-cert`.
+`--insecure-skip-verify` skips chain verification and still reports
+certificate expiry. Each finding is a warning or critical according to
+these thresholds.
+
+| Check | Warning | Critical |
+| --- | --- | --- |
+| Certificate expiry | `--tls-warn-days 30` | `--tls-crit-days 7` |
+| Statement error ratio | `--error-rate-warn 0.05` | `--error-rate-crit 0.2` |
+| Memory or page-cache use, percent | `--mem-warn-pct 80` | `--mem-crit-pct 92` |
+| Transaction or query age | `--slow-tx-warn 5s` | `--slow-tx-crit 30s` |
+| WAL or archive lag | `--wal-lag-warn 1m` | `--wal-lag-crit 5m` |
+| Leader count over the cluster average | `--leader-skew-warn 1.5` | none |
+| Age of the last successful backup | `--backup-max-age 24h` | none |
 
 ### PKI, policy, and version
 
@@ -192,14 +235,19 @@ vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] \
 # Mint operator cert & operator-profile.vibejson from cluster CA
 vibedb cluster init-operator --ca-cert ca.pem --ca-key ca.key \
   --trust-domain-from existing-leaf.pem --address 127.0.0.1:17400 \
-  --server-node <32-hex> --out-dir /abs/op [--policy policy.vibejson --update-policy] [--valid-days 30]
+  --server-node <32-hex> --out-dir /abs/op [--policy policy.vibejson --update-policy] \
+  [--node-id <32-hex>] [--roots roots.pem] [--valid-days 30]
 
 # Mint empty storage node credentials, prepare-node.vibejson & node-descriptor.vibejson
 vibedb cluster init-node --ca-cert ca.pem --ca-key ca.key \
   --trust-domain-from existing-leaf.pem --root /abs/node-data --out-dir /abs/node-out \
   --policy /abs/authorization-policy.vibejson [--update-policy] --failure-domain rack-4 \
   --peer host:p1 --native host:p2 --snapshot host:p3 --control host:p4 \
-  --grant-node <32-hex>[,<32-hex>...] [--gateway host:p5]
+  --grant-node <32-hex>[,<32-hex>...] [--gateway host:p5] \
+  [--node-id <32-hex>] [--incarnation 1] [--max-groups 64] [--max-receives 4] \
+  [--migration-capacity 67108864] [--roots roots.pem] [--valid-days 30] \
+  [--gateway-seed <node-id>@<host:port>@<spki-sha256-hex>]... \
+  [--canonical-source-seed <node-id>@<host:port>@<spki-sha256-hex>]...
 
 # Renew a leaf certificate for its existing key (same service-key digest), then
 # apply it to the running process with SIGHUP
@@ -218,9 +266,18 @@ vibedb cluster policy grant  --policy /abs/authorization-policy.vibejson --node-
 vibedb cluster policy revoke --policy /abs/authorization-policy.vibejson --node-id <hex> (--all | --capabilities <cap>[,<cap>...])
 
 # Print this binary's version window; --check-peers validates version
-# strings you supply against it and does not query running nodes
-vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json]
+# strings you supply against it and does not query running nodes.
+# --endpoints probes live admin endpoints instead.
+vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json] \
+  [--endpoints <url,...> [--ca-cert <pem>] [--client-cert <pem> --client-key <pem>] [--timeout 10s]]
 ```
+
+`init-operator` and `init-node` accept `--cluster-id <32-hex>` with
+`--cluster-incarnation <32-hex>` in place of `--trust-domain-from`.
+`--update-policy` adds the new principal to `--policy`: `membership` and
+`topology` for an operator, `data_read` and `data_write` for a storage
+node. All three certificate commands accept `--identity-oid`, which
+defaults to `1.3.6.1.4.1.32473.1.1`.
 
 ### Rolling upgrades
 
@@ -257,6 +314,9 @@ vibedb cluster promote --root <dir> --from <https-url> --handoff <name> --ledger
 vibedb cluster promote --root <dir> [--status | --cancel | --standby]
 ```
 
+`cluster promote` also takes `--shard-binary <path>` to choose the
+`vibedb-shard` executable it supervises.
+
 Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
 [live snapshots and promotion](../design/local-promotion.md) to capture
 an open session, provision standbys or plan a permanent ownership transfer.
@@ -272,15 +332,20 @@ exports each group independently instead, and a transaction across groups
 can then be restored in only some of them. Keep the backup ID.
 
 ```text
-vibedb cluster backup create --profile <file> [--backup-id <hex>] [--snapshot-timestamp <ns> [--snapshot-logical <n>] | --allow-partial-transactions] [--json]
-vibedb cluster backup status --profile <file> --backup-id <hex> [--json]
-vibedb cluster backup list --profile <file> [--json]
+vibedb cluster backup create --profile <file> [--backup-id <hex>] [--snapshot-timestamp <ns> [--snapshot-logical <n>] | --allow-partial-transactions] [--json] [--timeout 1m]
+vibedb cluster backup status --profile <file> --backup-id <hex> [--json] [--timeout 1m]
+vibedb cluster backup list --profile <file> [--json] [--timeout 1m]
 ```
 
+`vibedb cluster backup --profile <file>` with no action runs `create`.
+A backup ID is 64 lowercase hex digits.
+
 Check the archive chain, per-group index ranges and gaps with `status`.
-Use `export` to copy entries, or `restore` to replay a group. For S3
-storage, configure `--s3-endpoint`, `--s3-region` and `--s3-path-style`
-as needed.
+Use `export` to copy entries, or `restore` to replay a group. `restore`
+needs `--group-id` when the archive holds more than one group. Every
+`pitr` action accepts `--json` and, for S3 storage, `--s3-endpoint`,
+`--s3-region` and `--s3-path-style`. In `restore`, `--archive` and
+`--target-dir` are aliases for `--archive-dir` and `--output-dir`.
 
 ```text
 vibedb cluster pitr status --archive <path|s3://...> [--json]
@@ -302,7 +367,8 @@ vibedb cluster pitr prune --archive <path|s3://...> --before <RFC3339|LSN>
 The operator profile needs `topology` to read state. A change also needs
 `membership`. Save the 64-hex-digit request ID and reuse it for retries
 of that change. Pass `--wait` for up to 24 hours or poll `status` with
-the operation ID. Use `--json` for the full response.
+the operation ID. Use `--json` for the full response. When you omit
+`--request-id`, the command generates one.
 
 ```text
 vibedb cluster nodes        --profile <f> [--json] [--wait d]
@@ -316,10 +382,18 @@ vibedb cluster status       --profile <f> --operation <64-hex> [--json] [--wait 
 
 | Subcommand | Purpose |
 | --- | --- |
-| `prepare-node-rf3` / `prepare-node-group-rf3` | Prepare a physical node (shared node log + 0..4,096 groups) or add one group |
+| `prepare-node-rf3` / `prepare-node-group-rf3` | Prepare a physical node (shared node log + 0..4,096 groups) or add one group. The group form accepts `-image` for a verified offline promotion image. |
 | `serve-node` | Serve a prepared physical node with embedded frontend |
 | `prepare-rf3` / `serve-rf3` / `bootstrap-rf3` / `adopt-restored-rf3` | Prepare, serve, cold-bootstrap, or adopt standalone RF3 member(s) |
 | `init` / `serve` | Static development shard (non-RF3) |
+
+Every subcommand except `init` and `serve` takes `-manifest <path>`.
+`init` takes `-store`, `-distribution`, `-shard` and
+`-allocation-generation`. `serve` adds `-listen`, `-epoch`,
+`-routing-version`, the TLS flags (`-tls-certificate`, `-tls-key`,
+`-tls-roots`, `-tls-identity-oid`, `-tls-handshake-timeout`),
+`-authorization-policy`, `-max-connections`, `-max-handshakes`, the
+`-pitr-*` flags below and `-dev-plaintext-loopback`.
 
 ### `serve-node` flags
 
@@ -333,7 +407,13 @@ Runtime options stay in effect when `SIGHUP` reloads the manifest.
 | `-metrics-http-listen` | `""` | Loopback HTTP observability listener (`/healthz`, `/readyz`, `/metrics`) |
 | `-frontend-drain-grace-period` | `0` | Force-close lingering sessions after grace window (`0` waits indefinitely) |
 | `-max-memory-bytes` | unset | Defaults to 90% of a finite cgroup limit. Zero disables the watermark and [node memory plan](limits.md#process-memory-and-file-descriptors). |
-| `-min-free-disk-bytes` / `-disk-watermark-path` | `0` / manifest dir | Refuse new work below this many free bytes on the selected filesystem |
+| `-disk-min-free-bytes` / `-disk-watermark-path` | `268435456` / manifest data and WAL roots | Refuse new work below this many free bytes on the sampled filesystem. Soft pressure starts at twice the floor. Zero disables the byte floor. `-min-free-disk-bytes` is a legacy alias. |
+| `-disk-soft-pressure-pct` / `-disk-hard-reserve-pct` | `85` / `92` | Filesystem use, in percent, that starts soft pressure and the hard reserve. Zero disables that check. |
+| `-distributed-txn-idle-timeout` / `-distributed-txn-max-lifetime` | `5m` / `30m` | Abort an interactive distributed transaction that stays idle or lives this long. Zero disables. |
+| `-pg-statement-timeout` / `-pg-idle-in-transaction-timeout` | `0` / `0` | Defaults for new PostgreSQL sessions. Zero disables. |
+| `-stat-statements-max` | `5000` | Distinct SQL fingerprints kept in `/debug/v1/stat_statements` |
+| `-peer-observability-endpoint` | none | Peer base URL for `?cluster=true` fan-out. Repeat or separate with commas. |
+| `-await-promotion` | `false` | Preflight the manifest, then wait for supervisor activation on standard input |
 | `-slow-query-threshold` | `0` | Log slow reads/writes exceeding duration (`0` disables) |
 | `-controller-lease-dir` | `""` | Shared directory for the durable controller lease used during failover |
 | `-controller-lease-key` / `-controller-lease-ttl` | `vibedb/controller/primary` / `10s` | Lease key and TTL when `-controller-lease-dir` is set |
@@ -342,6 +422,11 @@ Runtime options stay in effect when `SIGHUP` reloads the manifest.
 | `-pitr-interval` / `-pitr-max-segment-records` | `5s` / `4096` | Archive flush interval and records per `VPIT` segment |
 | `-pitr-retention-ceiling-bytes` | `1073741824` | Above this many retained node-log bytes, checkpoints proceed despite archive failure and record a gap. |
 | `-otel-endpoint` / `-otel-service-name` / `-otel-sample-ratio` | `""` / service default / `1.0` | Configure OTLP/HTTP tracing via flags or `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME`. With no endpoint the tracer allocates nothing. |
+
+`serve-rf3` accepts the manifest, lane, memory, disk, metrics, archive
+and tracing flags from this table. The controller lease, transaction
+timeout, PostgreSQL, drain, slow-query, statement-statistics and
+promotion flags belong to `serve-node` only.
 
 #### Signals and credential rotation
 
@@ -376,11 +461,21 @@ and supply the deployment’s TLS and policy settings. See the [distributed setu
 | `restore-activate` | Activate restored RF3 groups (`-manifest`) |
 | `backup-repository list\|release` | List or release published backups in a stopped gateway's repository (`-repository`, `-backup-id`, `-max-*` limits); see [backup and restore](../operations/backup-restore.md#list-and-release-backups) |
 
-For `serve`, use `-metrics-http-listen`, `-slow-query-threshold`,
-`-stat-statements-max` and `-peer-observability-endpoint` to observe
-the gateway. The resource flags are `-max-memory-bytes`,
-`-min-free-disk-bytes` and `-disk-watermark-path`. The development
-PostgreSQL listener uses `-pg-dev-listen`.
+`schema-rollout` accepts every `serve` flag. `serve` flags fall into
+these groups. Run `vibedb-gateway serve -h` for each description.
+
+| Group | Flags and defaults |
+| --- | --- |
+| Listener and TLS | `-listen` (`127.0.0.1:0`), `-tls-certificate`, `-tls-key`, `-tls-roots`, `-tls-identity-oid`, `-tls-handshake-timeout` (`5s`), `-authorization-policy`, `-durable-ack-key` |
+| Catalog authority | `-catalog`, `-catalog-route-seed`, `-catalog-relation`, `-catalog-client-id`, `-catalog-retry-home`, `-catalog-session-journal`, `-catalog-session-lease` (`24h`), `-catalog-attempts` (`8`), `-catalog-attempt-timeout` (`5s`), `-catalog-bootstrap-if-missing`, `-initial-node-directory`, `-register-table-catalog` (repeatable) |
+| Shards and control | `-shard-peer` (repeatable), `-replica-control-manifest`, `-controller-interval` (`1s`), `-controller-lease-dir`, `-controller-lease-key` (`vibedb/controller/primary`), `-controller-lease-ttl` (`10s`), `-hot-shard-capacity`, `-hot-shard-interval` (`1s`) |
+| Connection and read bounds | `-max-client-connections` (`1024`), `-max-client-handshakes` (`64`), `-max-shard-connections-per-pool` (`4096`), `-max-shard-handshakes-per-pool` (`64`), `-max-native-read-concurrency` (`256`), `-max-native-read-bytes` (`268435456`), `-max-native-scatter-concurrency` (`16`) |
+| Transactions and sessions | `-distributed-txn-idle-timeout` (`5m`), `-distributed-txn-max-lifetime` (`30m`), `-pg-statement-timeout` (`0`), `-pg-idle-in-transaction-timeout` (`0`), `-frontend-drain-grace-period` (`0`) |
+| Resources | `-max-memory-bytes`, `-min-free-disk-bytes` (`0`, disabled), `-disk-watermark-path` (catalog directory) |
+| Backups | `-backup-repository`, `-backup-max-backups` (`16`), `-backup-max-artifacts` (`4096`), `-backup-max-artifact-bytes` (`68719476736`), `-backup-max-disk-bytes` (`274877906944`) |
+| Schema rollout | `-schema-rollout-plan`, `-schema-rollout-once` |
+| Observability | `-metrics-http-listen`, `-slow-query-threshold` (`0`), `-stat-statements-max` (`5000`), `-peer-observability-endpoint`, `-otel-endpoint`, `-otel-service-name`, `-otel-sample-ratio` (`1`) |
+| Development only | `-dev-plaintext-loopback`, `-dev-static-catalog`, `-pg-dev-listen`, `-pg-dev-ddl-socket` |
 
 ## `vibedb-verify` and Kubernetes helpers
 
@@ -393,12 +488,17 @@ for how to interpret the result.
 vibedb-verify verify  <store-file|database-dir>   # read-only structural, row-count and exact-index check; for a dir, per member plus txn pairing
 vibedb-verify salvage <store-file> <output-file>  # read-only partial inline salvage
 vibedb-verify repack  <store-file> <output-file>  # opens source read/write; use a copy!
+vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build] [--fail-on-orphans] [--rate-limit-bytes <n>] <backup-repository-dir>
+vibedb-verify pitr    [--json] [--max-hlc-gap <duration>] [--monotonic-timestamps] [--fail-on-orphans] [--rate-limit-bytes <n>] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style] <pitr-archive-dir|uri>
 ```
+
+`backup` and `pitr` scrub a backup repository or a log archive offline.
+See [backup and restore](../operations/backup-restore.md).
 
 - `vibedb-operator`: `reconcile`, `bootstrap`, `render`, `validate`, `prepare`,
   `prepare-gateway`, `restore-group`, `adopt-restore` ([Kubernetes](../operations/kubernetes.md),
   [backup/restore](../operations/backup-restore.md)).
-- `vibedb-kube-qualify`: `write`, `verify`, `measure`, `dns` (Kind lane probes).
+- `vibedb-kube-qualify`: `write`, `verify`, `measure`, `dns`, `reconcile-qualify` (Kind lane probes).
 
 ## Source map
 

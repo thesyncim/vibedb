@@ -10,9 +10,17 @@ you already own.
 ## Query a graph over tables
 
 Run `go run ./examples/rail`. The [Go program](../../examples/rail/main.go)
-prepares one distance query and executes it after each change. Here
-is the same exercise in SQL. Use a fresh session and run each statement
-separately.
+prepares one distance query and executes it after each change.
+
+```text
+Porto to Lisbon via Coimbra: 2 hops
+Service 1 now runs direct: 1 hop
+Service 1 is withdrawn: no route
+```
+
+Here is the same exercise in SQL. Use a fresh session and run each
+statement separately. A memory session and a file session return the
+same three answers.
 
 ```sql
 CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL);
@@ -41,6 +49,16 @@ The route starts with a change in Coimbra. Updating service 1 makes
 the trip direct. Deleting that service leaves Porto with no outbound
 route. The graph uses directed edges, so a return trip requires its
 own services.
+
+The distance from a city to itself is 0, and a city that is not in the
+table gives NULL.
+
+| Message | Cause |
+| --- | --- |
+| `query: scalar numeric range exceeded: graph node ID outside uint32` | An ID argument is negative or above 4,294,967,295. |
+| `query: scalar expression type mismatch: unknown graph "nograph"` | No graph of that name exists in a session that has one. |
+| `query: scalar expression type mismatch: graph_distance requires a bound graph` | The session has no graph, for example after `DROP PROPERTY GRAPH`. |
+| `vibedb: create an exact index on services/origin for outgoing edges` | On a file session, `CREATE TEMP PROPERTY GRAPH` ran before the edge table had an index on its source column. A memory session does not need the index. |
 
 Both tables need a scalar primary key. Vertex IDs and endpoints must
 be non-null integers from 0 to 4,294,967,295. Local IDs may have gaps.
@@ -327,6 +345,7 @@ return rows.Close()
 | `graph_reachable(src, dst)` | True when a directed path exists, false for absent nodes |
 
 IDs are zero-based unsigned 32-bit ordinals. NULL inputs produce NULL.
+An ID outside that range is an error, not NULL.
 Each call searches independently. Embedded queries can use columns as
 arguments, for example `SELECT graph_distance(src, dst) FROM routes`.
 

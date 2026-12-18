@@ -40,6 +40,31 @@ func readReport(ctx context.Context, db vibedb.DB, visit func(int, *vibedb.Curso
 }
 ```
 
+Call it with a `visit` that prints the set number and every cell as
+JSON, against the two invoices from the procedure page.
+
+```go
+err := readReport(ctx, db, func(set int, rows *vibedb.Cursor) error {
+    fmt.Printf("set %d:", set)
+    for i := range rows.Columns() {
+        fmt.Printf(" %s", rows.Cell(i).JSON())
+    }
+    fmt.Println()
+    return nil
+})
+```
+
+```text
+set 0: "invoice_ids" "invoice_amounts"
+set 1: 1
+set 1: 2
+set 2: 5
+set 2: 8
+```
+
+Set 0 is the procedure's output row with the two cursor names. Sets 1
+and 2 are the exported cursors in declaration order.
+
 A procedure finishes building its cursor snapshot at `OPEN`. Eligible
 [local cursor queries](../reference/procedures.md#cursors-records-and-output-parameters)
 read their sources in pages. When both peers support it, the native TCP

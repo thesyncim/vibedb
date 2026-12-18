@@ -52,6 +52,10 @@ for i := 0; i < res.RowCount; i++ {
 }
 ```
 
+```text
+red 11
+```
+
 The two columns appear in the order passed to `Select`. If two columns
 have the same name, use their positions. `res.Column(name)` returns
 only the first match.
@@ -60,10 +64,11 @@ only the first match.
 | --- | --- |
 | Read a nested field or the whole document | `user.name`, `/user/name` (RFC 6901), or the empty path for the root |
 | Count rows or present non-null values | `Count()` or `Count("score")` |
-| Calculate exact decimal aggregates | `Sum`, `Avg`, `Min`, `Max` skip null and nonnumeric values |
+| Calculate decimal aggregates | `Sum`, `Min` and `Max` are exact. `Avg` rounds to 34 significant digits when it must, so the average of 4, 7 and 30 is `13.66666666666666666666666666666667`. All four skip null and nonnumeric values. |
 | Compare values | `Cmp` with `Eq`, `Ne`, `Lt`, `Le`, `Gt` or `Ge` |
 | Test membership, text or containment | `In`, `Like`, `ILike`, `Contains` (SQL `@>`) or [`Match`](search.md) |
-| Combine tests | `Exists`, `IsNull`, `And`, `Or`, `Not` |
+| Test presence | `Exists` is true for any stored value, including null. `IsNull` is true for null and for a missing path. |
+| Combine tests | `And`, `Or`, `Not` |
 | Shape rows | `Where`, `Join`, `GroupBy`, `OrderBy`, `Limit` |
 | Compile and inspect a plan | `Prepare`, `Explain`, `AppendSchema` |
 
@@ -91,6 +96,9 @@ for cur.Next() {
 	fmt.Println(team, string(cur.Cell(1).JSON()))
 }
 ```
+
+This prints `red 11` as well. A segment has no table name, so the name
+after `FROM` only has to parse.
 
 Iterate `cur` even if you only need one row. The underlying result
 can include hidden columns for `HAVING` and rows skipped by `OFFSET`.
@@ -143,7 +151,11 @@ compare equal. Sorting and grouping use the type order
 `null < bool < number < string < container`.
 
 `Match(path, tinql)` needs an indexed source. A bare segment or validated
-raw source has no index catalog.
+raw source has no index catalog and returns `query: ==> full-text match
+is not supported over a bare segment; query an in-memory table snapshot`.
+
+A statement run with the wrong number of arguments returns `query:
+statement has 1 placeholder(s) and 0 argument(s) were bound`.
 
 ## Resource controls
 
@@ -160,7 +172,9 @@ Start with zero-valued `ExecOptions`. Each field has a finite default.
 | Execution memory target | 64 MiB (heap min 64 KiB) | — |
 
 A required operation that exceeds its budget returns an error such as
-`*ResultBudgetError`. Discard the result. An optional index that cannot
+`*ResultBudgetError`. Discard the result. With `ResultRows = 2` the
+three-row segment above returns `query: result has 3 rows, exceeding
+the execution limit of 2: query: result exceeds execution budget`. An optional index that cannot
 fit its workspace can fall back to a scan. For cooperative cancellation,
 assign a reusable `*CancelFlag` to `ExecOptions.Cancel` and handle `ErrCanceled`.
 

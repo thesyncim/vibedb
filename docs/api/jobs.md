@@ -30,8 +30,18 @@ func showJobs(ctx context.Context, db vibedb.DB) error {
 }
 ```
 
-To try it, add the function to the [reservation example](../getting-started.md)
-and call it after the table is created. Expect a completed schema change.
+Call it after creating a table and an index. Each line is the job ID,
+the operation, the table, the state and the progress. The IDs differ
+on every run.
+
+```text
+1407909606091049389 CREATE TABLE trains succeeded 0
+3665599524270145583 CREATE INDEX trains succeeded 0
+```
+
+A memory session and a file session print the same two records. The
+file session prints them again after the catalog is closed and reopened.
+
 Progress counts work completed. For example, an import counts rows and a
 backup counts groups. A zero value alone cannot tell you whether work
 has stalled.
@@ -65,6 +75,8 @@ func requestStop(ctx context.Context, db vibedb.DB, id uint64) error {
 }
 ```
 
+A finished job and an unknown ID both return `false` with no error, so
+the function above reports `job 424242 did not accept cancellation`.
 Read the job again before deciding what to do next.
 
 | State | What to do |
@@ -74,6 +86,7 @@ Read the job again before deciding what to do next.
 | `committing` | Wait for the result. The change has crossed its cancellation boundary. |
 | `resume_pending`, `recovering`, `cleaning` | Check [coordinator recovery](pgwire.md#coordinator-failure) before submitting more work. |
 | `cancelled`, `failed` | Check the original error and any work already committed before retrying. |
+| `interrupted` | Recovery found the job abandoned before its commit step and closed it. Check the target, then submit the work again. |
 | `succeeded` | Verify the result. If the operation belongs to an explicit transaction, that transaction still needs to commit. |
 | `unknown` or no visible record | Inspect the target catalog, imported keys or backup status. Losing the response does not prove that the operation failed. |
 
