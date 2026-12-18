@@ -1413,10 +1413,10 @@ func (c *conn) buildMixedStoreDB(
 				if mut == nil || mut.remove {
 					continue
 				}
-				if err := checkRow(len(key), len(mut.document)); err != nil {
+				if err := checkRow(len(key), len(mut.document())); err != nil {
 					return nil, err
 				}
-				if _, err := col.Put(key, mut.document); err != nil {
+				if _, err := col.Put(key, mut.document()); err != nil {
 					return nil, err
 				}
 			}

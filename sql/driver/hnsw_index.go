@@ -1231,7 +1231,7 @@ func (d *database) hnswOnTxTableCommitLocked(tableName string, t *table, state *
 			if m.remove {
 				e.deleteKeyLocked(k)
 			} else {
-				e.upsertKeyDocLocked(k, m.document)
+				e.upsertKeyDocLocked(k, m.document())
 			}
 		}
 		e.mu.Unlock()

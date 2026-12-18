@@ -108,9 +108,9 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 			} else {
 				// Updated or deleted after cut.Timestamp(): restore pre-change image.
 				mutation = &txMutation{
-					document: bytes.Clone(before),
-					remove:   false,
-					existed:  currentlyExists,
+					bytes:   bytes.Clone(before),
+					remove:  false,
+					existed: currentlyExists,
 				}
 			}
 			state.pending[keyStr] = mutation

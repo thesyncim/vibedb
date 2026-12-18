@@ -646,12 +646,12 @@ func findUniqueConflictRowInTxLocked(
 		if m == nil || m.remove {
 			continue
 		}
-		rowTuple, present, tupleErr := appendUniqueTupleKey(rowTupleBuf[:0], m.document, compiledIdx)
+		rowTuple, present, tupleErr := appendUniqueTupleKey(rowTupleBuf[:0], m.document(), compiledIdx)
 		if tupleErr != nil {
 			return "", dstDoc[:0], false, tupleErr
 		}
 		if present && bytes.Equal(rowTuple, targetTuple) {
-			return k, append(dstDoc[:0], m.document...), true, nil
+			return k, append(dstDoc[:0], m.document()...), true, nil
 		}
 	}
 	if state.snapshot == nil || state.truncated {
@@ -776,7 +776,7 @@ func (t *tx) commitTxExtendedStagedTail(
 	probeBytes := state.stagedBytes
 	for _, mutation := range staged {
 		if previous := state.pending[mutation.key]; previous != nil {
-			probeBytes -= len(mutation.key) + len(previous.document)
+			probeBytes -= len(mutation.key) + len(previous.document())
 		}
 		probeBytes += len(mutation.key) + len(mutation.document)
 		if probeBytes > stagedBytes {

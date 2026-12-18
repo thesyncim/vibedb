@@ -932,7 +932,7 @@ func commitColumnarTxTable(table *table, state *txTable) error {
 			delKeys = append(delKeys, byteview.Bytes(key))
 		} else {
 			putKeys = append(putKeys, byteview.Bytes(key))
-			putDocs = append(putDocs, mutation.document)
+			putDocs = append(putDocs, mutation.document())
 		}
 	}
 	if len(delKeys) > 0 {

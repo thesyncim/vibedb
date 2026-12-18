@@ -21,11 +21,22 @@ import (
 )
 
 type txMutation struct {
-	document         []byte
+	// bytes is the staged row image. It is reached only through document
+	// and the txTable setters so its backing storage can change without
+	// touching readers.
+	bytes            []byte
 	remove           bool
 	existed          bool
 	conflictRevision uint64
 }
+
+// document returns the staged row image. The slice is valid until the next
+// write to this entry or the end of the transaction, whichever comes first.
+func (m *txMutation) document() []byte { return m.bytes }
+
+// reusableMutation reports whether a finished entry's buffer is small enough
+// to recycle into a later transaction.
+func (m *txMutation) reusableMutation() bool { return m != nil && cap(m.bytes) <= 2048 }
 
 // stagedTxMutation is one statement-local mutation. existed is resolved for
 // every new pending key before any entry is applied, so a failed snapshot read
@@ -369,7 +380,7 @@ func resetTableState(
 	reusable := state.reusable
 	if len(pending) <= 32 {
 		for _, m := range pending {
-			if m != nil && cap(m.document) <= 2048 && len(reusable) < 32 {
+			if m.reusableMutation() && len(reusable) < 32 {
 				reusable = append(reusable, m)
 			}
 		}
@@ -1170,7 +1181,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 		if mutation.remove {
 			continue
 		}
-		if _, err := state.emptyDocs.Append(mutation.document); err != nil {
+		if _, err := state.emptyDocs.Append(mutation.document()); err != nil {
 			return query.Source{}, err
 		}
 	}
@@ -1189,7 +1200,7 @@ func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
 	if mutation.remove {
 		return nil, false, true
 	}
-	return mutation.document, true, true
+	return mutation.document(), true, true
 }
 
 func (s *txTable) RangeInserts(visit func(value []byte) error) error {
@@ -1198,7 +1209,7 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 		if mutation.existed || mutation.remove {
 			continue
 		}
-		if err := visit(mutation.document); err != nil {
+		if err := visit(mutation.document()); err != nil {
 			return err
 		}
 	}
@@ -1211,7 +1222,7 @@ func (s *txTable) RangePresent(visit func(value []byte) error) error {
 		if mutation.remove {
 			continue
 		}
-		if err := visit(mutation.document); err != nil {
+		if err := visit(mutation.document()); err != nil {
 			return err
 		}
 	}
@@ -1247,7 +1258,7 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		if mutation.remove {
 			return dst, false, nil
 		}
-		return append(dst, mutation.document...), true, nil
+		return append(dst, mutation.document()...), true, nil
 	}
 	if s.snapshot == nil || s.truncated {
 		return dst, false, nil
@@ -1635,7 +1646,7 @@ func (t *tx) execMutationCore(
 			}
 			previous := state.pending[key]
 			if previous != nil {
-				prospectiveBytes -= len(key) + len(previous.document)
+				prospectiveBytes -= len(key) + len(previous.document())
 			}
 			if len(key) > limits.MaxBatchBytes-prospectiveBytes ||
 				len(finalDocument) > limits.MaxBatchBytes-prospectiveBytes-len(key) {
@@ -1791,7 +1802,7 @@ func (t *tx) execMutationCore(
 					}
 				}
 				if previous := state.pending[key]; previous != nil {
-					prospectiveBytes -= len(key) + len(previous.document)
+					prospectiveBytes -= len(key) + len(previous.document())
 				}
 				if len(key) > limits.MaxBatchBytes-prospectiveBytes ||
 					len(document) > limits.MaxBatchBytes-prospectiveBytes-len(key) {
@@ -1974,7 +1985,7 @@ func (t *tx) execMutationCore(
 	probeBytes := state.stagedBytes
 	for _, mutation := range staged {
 		if previous := state.pending[mutation.key]; previous != nil {
-			probeBytes -= len(mutation.key) + len(previous.document)
+			probeBytes -= len(mutation.key) + len(previous.document())
 		}
 		probeBytes += len(mutation.key) + len(mutation.document)
 		if probeBytes > stagedBytes {
@@ -2301,7 +2312,7 @@ func (t *tx) stageInsertSelect(
 		nextDistinct := prospectiveDistinct
 		nextBytes := prospectiveBytes
 		if previous, present := state.pending[key]; present {
-			nextBytes -= len(key) + len(previous.document)
+			nextBytes -= len(key) + len(previous.document())
 		} else {
 			nextDistinct++
 		}
@@ -2384,7 +2395,7 @@ func (t *tx) stageInsertSelect(
 			nextDistinct := prospectiveDistinct
 			nextBytes := prospectiveBytes
 			if previous, present := state.pending[cand.key]; present {
-				nextBytes -= len(cand.key) + len(previous.document)
+				nextBytes -= len(cand.key) + len(previous.document())
 			} else {
 				nextDistinct++
 			}
@@ -2599,7 +2610,7 @@ func (c *conn) matchingKeysTransaction(
 				if mutation.remove {
 					return nil
 				}
-				return filter.Add(key, mutation.document)
+				return filter.Add(key, mutation.document())
 			}
 			return filter.Add(key, document)
 		}); err != nil {
@@ -2611,7 +2622,7 @@ func (c *conn) matchingKeysTransaction(
 		if (mutation.existed && !state.truncated) || mutation.remove {
 			continue
 		}
-		if err := filter.Add(byteview.Bytes(key), mutation.document); err != nil {
+		if err := filter.Add(byteview.Bytes(key), mutation.document()); err != nil {
 			return nil, err
 		}
 	}
@@ -2659,7 +2670,7 @@ func (b *transactionMatchBudget) admit(key string) error {
 	nextDistinct := b.distinct
 	nextBytes := b.bytes
 	if previous, present := b.state.pending[key]; present {
-		nextBytes -= len(key) + len(previous.document)
+		nextBytes -= len(key) + len(previous.document())
 	} else {
 		nextDistinct++
 	}
@@ -2808,21 +2819,28 @@ func (t *tx) stageKnown(
 		state.order = append(state.order, key)
 	} else {
 		t.recordSavepointOverwrite(state, key, entry)
-		state.stagedBytes -= len(key) + len(entry.document)
+		state.stagedBytes -= len(key) + len(entry.document())
 	}
-	entry.remove = remove
-	if remove {
-		entry.document = nil
-	} else {
-		entry.document = append(entry.document[:0], document...)
-	}
-	state.stagedBytes += len(key) + len(entry.document)
+	state.setMutationDocument(entry, document, remove)
+	state.stagedBytes += len(key) + len(entry.document())
 	if len(state.order) > state.highWaterKeys {
 		state.highWaterKeys = len(state.order)
 	}
 	if state.stagedBytes > state.highWaterBytes {
 		state.highWaterBytes = state.stagedBytes
 	}
+}
+
+// setMutationDocument replaces entry's row image with a copy of document, or
+// clears it for a delete. A replacement that fits the existing buffer reuses
+// it in place.
+func (s *txTable) setMutationDocument(entry *txMutation, document []byte, remove bool) {
+	entry.remove = remove
+	if remove {
+		entry.bytes = nil
+		return
+	}
+	entry.bytes = append(entry.bytes[:0], document...)
 }
 
 // ownMutationKey moves an ephemeral statement key into append-only
@@ -3219,7 +3237,7 @@ func fillWriteBatchFromTxTable(batch *durable.WriteBatch, state *txTable) error 
 			if err := batch.Delete(byteview.Bytes(key)); err != nil {
 				return transactionBatchError(err)
 			}
-		} else if err := batch.Put(byteview.Bytes(key), entry.document); err != nil {
+		} else if err := batch.Put(byteview.Bytes(key), entry.document()); err != nil {
 			return transactionBatchError(err)
 		}
 	}

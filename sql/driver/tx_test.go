@@ -251,7 +251,7 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 	database.mu.Unlock()
 	state := &txTable{
 		pending: map[string]*txMutation{
-			`"broken"`: {document: []byte(`{"id":"broken"`)},
+			`"broken"`: {bytes: []byte(`{"id":"broken"`)},
 		},
 		order:            []string{`"broken"`},
 		conflicts:        conflicts,
@@ -1040,8 +1040,8 @@ func TestTransactionDeleteRetainsOneBoundedExistenceScratch(t *testing.T) {
 	}
 	retained := cap(state.existenceScratch)
 	for _, mutation := range state.pending {
-		retained += cap(mutation.document)
-		if mutation.document != nil {
+		retained += cap(mutation.document())
+		if mutation.document() != nil {
 			t.Fatal("DELETE retained a staged or BEGIN document")
 		}
 	}
@@ -1071,7 +1071,7 @@ func TestFinishedTransactionReleasesRetainedState(t *testing.T) {
 			"docs": {
 				name: "docs",
 				pending: map[string]*txMutation{
-					"key": {document: make([]byte, 1<<20)},
+					"key": {bytes: make([]byte, 1<<20)},
 				},
 				order:          []string{"key"},
 				validationTape: make([]vibejson.IndexEntry, 1024),
@@ -1213,8 +1213,8 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 		snapshot: &durable.Snapshot{},
 		pending: map[string]*txMutation{
 			"existing": {
-				document: append([]byte(nil), original...),
-				existed:  true,
+				bytes:   append([]byte(nil), original...),
+				existed: true,
 			},
 		},
 		order:       []string{"existing"},
@@ -1236,7 +1236,7 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 		t.Fatalf("staging with closed BEGIN snapshot = %v, want ErrClosed", err)
 	}
 	if got := state.pending["existing"]; got == nil ||
-		string(got.document) != string(original) ||
+		string(got.document()) != string(original) ||
 		got.remove || !got.existed {
 		t.Fatalf("failed statement changed existing pending entry: %#v", got)
 	}

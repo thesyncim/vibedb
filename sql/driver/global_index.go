@@ -511,7 +511,7 @@ func admitGlobalIndexStaged(
 	for i := range staged {
 		mutation := &staged[i]
 		if previous, present := state.pending[mutation.key]; present {
-			probeBytes -= len(mutation.key) + len(previous.document)
+			probeBytes -= len(mutation.key) + len(previous.document())
 		} else {
 			distinct++
 		}

@@ -379,7 +379,7 @@ func (c *conn) materializeTransactionJoinSource(
 				if mutation.remove {
 					continue
 				}
-				if err := visit(dependency.name, []byte(key), mutation.document); err != nil {
+				if err := visit(dependency.name, []byte(key), mutation.document()); err != nil {
 					return err
 				}
 			}
@@ -1214,7 +1214,7 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 			if mut.remove {
 				return false, nil
 			}
-			dst.AppendDocument(mut.document)
+			dst.AppendDocument(mut.document())
 			return true, nil
 		}
 		if p.txState.truncated || p.txState.snapshot == nil {
@@ -1308,7 +1308,7 @@ func (p *driverDurableJoinProber) ProbeIndexInto(
 			if mut.remove {
 				continue
 			}
-			dst.AppendDocument(mut.document)
+			dst.AppendDocument(mut.document())
 		}
 		return nil
 	}

@@ -144,7 +144,7 @@ func (t *tx) stagedFits(dirty []commitDirtyTable) bool {
 			n++
 			b += len(key)
 			if !entry.remove {
-				b += len(entry.document)
+				b += len(entry.document())
 			}
 		}
 		if n > collection.MaxBatchDocuments() || b > collection.MaxBatchBytes() {
@@ -239,7 +239,7 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 			w.barrier()
 			for _, key := range state.order {
 				if entry := state.pending[key]; !entry.remove {
-					w.put(index, byteview.Bytes(key), entry.document)
+					w.put(index, byteview.Bytes(key), entry.document())
 				}
 			}
 			continue
@@ -251,7 +251,7 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 			case entry.remove:
 				w.delete(index, byteview.Bytes(key))
 			default:
-				w.put(index, byteview.Bytes(key), entry.document)
+				w.put(index, byteview.Bytes(key), entry.document())
 			}
 		}
 	}

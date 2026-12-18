@@ -601,10 +601,10 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					if m.remove {
 						continue
 					}
-					if err := checkRow(len(key), len(m.document)); err != nil {
+					if err := checkRow(len(key), len(m.document())); err != nil {
 						return nil, err
 					}
-					if _, err := col.Put(key, m.document); err != nil {
+					if _, err := col.Put(key, m.document()); err != nil {
 						return nil, err
 					}
 				}
