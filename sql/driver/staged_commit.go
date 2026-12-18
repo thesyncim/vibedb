@@ -2,6 +2,8 @@ package driver
 
 import (
 	"bufio"
+	"context"
+	sqldriver "database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -702,4 +705,83 @@ func (d *database) recoverStagedCommitLocked() error {
 		return fmt.Errorf("vibedb: %w", err)
 	}
 	return nil
+}
+
+// stagedAutocommitRetries bounds how often an oversized autocommit statement
+// reruns after an optimistic conflict with a concurrent commit. Nothing is
+// published before the conflict is detected, so a rerun is safe.
+const stagedAutocommitRetries = 8
+
+// stagedAutocommitTarget reports whether an autocommit DML statement on a
+// file-backed table may fall back to a staged implicit transaction when it
+// exceeds one durable batch, and the target's generation before it runs.
+func (s *stmt) stagedAutocommitTarget(catalogJobID uint64) (uint64, bool) {
+	if s.mutation == nil || s.conn.db == nil || s.conn.memory != nil || catalogJobID != 0 {
+		return 0, false
+	}
+	switch s.mutation.Kind() {
+	case query.DMLInsert, query.DMLUpdate, query.DMLDelete:
+	default:
+		return 0, false
+	}
+	d := s.conn.db
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	t := d.tables[s.mutation.Table()]
+	if !stagedCommitEligible(t) {
+		return 0, false
+	}
+	if t.collection == nil {
+		return 0, true
+	}
+	return t.collection.Generation(), true
+}
+
+// stagedAutocommitUnpublished reports whether the refused statement left its
+// target exactly as it found it.
+func (s *stmt) stagedAutocommitUnpublished(before uint64) bool {
+	d := s.conn.db
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	t := d.tables[s.mutation.Table()]
+	if t == nil || t.collection == nil {
+		return before == 0
+	}
+	return t.collection.Generation() == before && t.collection.PersistenceError() == nil
+}
+
+// execStagedAutocommit reruns one autocommit statement that exceeds a durable
+// batch as an implicit transaction, which commits through staging when it
+// must. It is atomic exactly as the single-batch statement is.
+func (s *stmt) execStagedAutocommit(ctx context.Context, args []any) (sqldriver.Result, error) {
+	for attempt := 0; ; attempt++ {
+		res, err := s.execImplicitTransaction(ctx, args)
+		if errors.Is(err, ErrTransactionConflict) && attempt < stagedAutocommitRetries {
+			continue
+		}
+		return res, err
+	}
+}
+
+func (s *stmt) execImplicitTransaction(ctx context.Context, args []any) (sqldriver.Result, error) {
+	transaction, err := s.conn.beginTx(ctx, sqldriver.TxOptions{}, nil)
+	if err != nil {
+		return nil, err
+	}
+	s.conn.tx = transaction
+	res, err := s.execInTransaction(ctx, transaction, args)
+	if err != nil {
+		return nil, errors.Join(err, transaction.Rollback())
+	}
+	if err := transaction.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (s *stmt) execInTransaction(ctx context.Context, transaction *tx, args []any) (sqldriver.Result, error) {
+	if handled, res, err := transaction.tryExecExtendedMutationNoReturningContext(ctx, s, args); handled {
+		return res, err
+	}
+	return transaction.execPreparedMutationContext(ctx, s, args)
 }

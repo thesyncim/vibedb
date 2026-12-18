@@ -88,8 +88,10 @@ the application switches them.
 
 ## Large transactions
 
-A file-backed transaction can change any number of rows in any number of
-tables. Its pending rows stay in memory until `COMMIT`, up to 1 GiB per
+A file-backed transaction, or a single autocommit statement, can change
+any number of rows in any number of tables. An autocommit statement that
+outgrows one batch reruns as an implicit transaction before anything is
+published, so it stays atomic. Its pending rows stay in memory until `COMMIT`, up to 1 GiB per
 table. Most commits publish in one atomic step per table. A larger
 commit writes its final rows to a staging file beside the catalog. A
 commit record ends the file and becomes durable in the same sync. The

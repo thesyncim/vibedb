@@ -375,3 +375,67 @@ func BenchmarkStagedCommit(b *testing.B) {
 	}
 	b.ReportMetric(float64(rows*b.N)/b.Elapsed().Seconds(), "rows/s")
 }
+
+// TestStagedAutocommitStatements runs autocommit statements that each change
+// more rows than one durable batch holds.
+func TestStagedAutocommitStatements(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.vdb")
+	db := openStagedTestDB(t, path)
+	defer db.Close()
+	for _, ddl := range []string{
+		"CREATE TABLE src (id INTEGER PRIMARY KEY, v TEXT)",
+		"CREATE TABLE dst (id INTEGER PRIMARY KEY, v TEXT)",
+		"CREATE TABLE u (id INTEGER PRIMARY KEY, code INTEGER NOT NULL)",
+		"CREATE UNIQUE INDEX u_code ON u (code)",
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	values := make([]byte, 0, 64<<10)
+	values = append(values, "INSERT INTO src VALUES "...)
+	for i := 0; i < 1000; i++ {
+		if i > 0 {
+			values = append(values, ',')
+		}
+		values = fmt.Appendf(values, "(%d,'v%d')", i, i)
+	}
+	if res, err := db.Exec(string(values)); err != nil {
+		t.Fatalf("multi-row INSERT: %v", err)
+	} else if n, _ := res.RowsAffected(); n != 1000 {
+		t.Fatalf("INSERT affected %d rows, want 1000", n)
+	}
+	if _, err := db.Exec("INSERT INTO dst SELECT id, v FROM src"); err != nil {
+		t.Fatalf("INSERT SELECT: %v", err)
+	}
+	if res, err := db.Exec("UPDATE src SET v = 'changed'"); err != nil {
+		t.Fatalf("UPDATE: %v", err)
+	} else if n, _ := res.RowsAffected(); n != 1000 {
+		t.Fatalf("UPDATE affected %d rows, want 1000", n)
+	}
+	if _, err := db.Exec("DELETE FROM dst WHERE id >= 100"); err != nil {
+		t.Fatalf("DELETE: %v", err)
+	}
+	if _, err := db.Exec("INSERT INTO u SELECT id, id FROM src"); err != nil {
+		t.Fatalf("seed unique table: %v", err)
+	}
+	if _, err := db.Exec("UPDATE u SET code = 999 - code"); err != nil {
+		t.Fatalf("unique permutation: %v", err)
+	}
+	for query, want := range map[string]int{
+		"SELECT count(*) FROM src WHERE v = 'changed'": 1000,
+		"SELECT count(*) FROM dst":                     100,
+		"SELECT count(*) FROM u WHERE id + code = 999": 1000,
+	} {
+		if got := stagedCount(t, db, query); got != want {
+			t.Fatalf("%s = %d, want %d", query, got, want)
+		}
+	}
+	// A failing oversized statement still changes nothing.
+	if _, err := db.Exec("UPDATE u SET code = 5"); err == nil {
+		t.Fatal("unique violation across the whole table accepted")
+	}
+	if got := stagedCount(t, db, "SELECT count(*) FROM u WHERE id + code = 999"); got != 1000 {
+		t.Fatalf("failed statement changed %d rows", 1000-got)
+	}
+}

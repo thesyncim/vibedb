@@ -4,6 +4,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -387,7 +388,9 @@ func TestSQLDriverEnforcesDurableKeyAndDocumentBoundsBeforeCommit(t *testing.T) 
 	assertSurfaceCount(t, db, `SELECT COUNT(*) FROM docs`, 0)
 }
 
-func TestSQLDriverRejectsOversizeInsertBatchBeforeResolvingRows(t *testing.T) {
+// A multi-row INSERT beyond one durable batch is one atomic statement: an
+// invalid row anywhere refuses all of it.
+func TestSQLDriverOversizeInsertBatchIsAtomic(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(`CREATE TABLE docs (id STRING PRIMARY KEY)`); err != nil {
 		t.Fatal(err)
@@ -396,14 +399,18 @@ func TestSQLDriverRejectsOversizeInsertBatchBeforeResolvingRows(t *testing.T) {
 		strings.Repeat(`(?),`, 64) + `(?)`
 	args := make([]any, 65)
 	for i := range args {
-		// The first row is deliberately invalid. Batch cardinality must be
-		// rejected before any row is decoded or allocated.
-		args[i] = `not-json`
+		args[i] = `{"id":"` + strconv.Itoa(100+i) + `"}`
 	}
-	if _, err := db.Exec(statement, args...); !errors.Is(err, durable.ErrBatchTooLarge) {
-		t.Fatalf("65-row INSERT = %v, want early ErrBatchTooLarge", err)
+	args[64] = `not-json`
+	if _, err := db.Exec(statement, args...); err == nil {
+		t.Fatal("65-row INSERT with an invalid row succeeded")
 	}
 	assertSurfaceCount(t, db, `SELECT COUNT(*) FROM docs`, 0)
+	args[64] = `{"id":"64"}`
+	if _, err := db.Exec(statement, args...); err != nil {
+		t.Fatalf("65-row INSERT = %v", err)
+	}
+	assertSurfaceCount(t, db, `SELECT COUNT(*) FROM docs`, 65)
 }
 
 func TestSQLDriverMultiRowDeleteIsAtomicWithinBatch(t *testing.T) {

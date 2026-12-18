@@ -13,7 +13,8 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func TestAutocommitFilteredDeleteStopsAtBatchBound(t *testing.T) {
+// An autocommit DELETE beyond one durable batch commits whole through staging.
+func TestAutocommitFilteredDeleteBeyondBatchBound(t *testing.T) {
 	connection := directTestConn(t).(*conn)
 	directExec(t, connection,
 		`CREATE TABLE docs (id STRING PRIMARY KEY, selected BOOL NOT NULL)`, nil)
@@ -41,9 +42,12 @@ func TestAutocommitFilteredDeleteStopsAtBatchBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer remove.Close()
-	if _, err := remove.Exec(nil); !errors.Is(err, durable.ErrBatchTooLarge) {
-		t.Fatalf("oversized filtered DELETE = %v, want ErrBatchTooLarge", err)
+	if res, err := remove.Exec(nil); err != nil {
+		t.Fatalf("oversized filtered DELETE = %v", err)
+	} else if n, _ := res.RowsAffected(); n != int64(count) {
+		t.Fatalf("oversized filtered DELETE affected %d rows, want %d", n, count)
 	}
+	table = connection.db.tables["docs"]
 
 	snapshot, err := table.collection.Snapshot()
 	if err != nil {
@@ -57,8 +61,8 @@ func TestAutocommitFilteredDeleteStopsAtBatchBound(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if remaining != count {
-		t.Fatalf("failed DELETE left %d documents, want %d", remaining, count)
+	if remaining != 0 {
+		t.Fatalf("DELETE left %d documents, want 0", remaining)
 	}
 }
 
