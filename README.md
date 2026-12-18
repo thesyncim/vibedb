@@ -42,9 +42,9 @@ on commit. [The program](examples/tour/main.go) reads top to bottom.
 
 ## Take the tour
 
-Stops 1 to 7 are complete programs. Each runs in about a second and
-prints exactly what is shown here, and a test pins its output. Stop 8
-starts a cluster.
+Stops 1 to 7 are complete programs. Once compiled, each runs in a second
+or two and prints exactly what is shown here, and a test pins its
+output. Stop 8 starts a cluster.
 
 ### 1. Sell the last seat
 
@@ -286,7 +286,7 @@ VibeDB is in development and nothing is released. Read the
 | Stability | Disk and wire formats can change between builds. Pin a revision and keep matching binaries with your backups. |
 | PostgreSQL | Clients connect over protocol v3, but [SQL support is partial](docs/status.md#postgresql-compatibility). Test your own workload. |
 | Sessions | One caller and one open result per native session. One process owns a local catalog. |
-| Search and vectors | Shown here on embedded sessions. HNSW needs a file catalog. The local development cluster rejects `USING tin` indexes and `VECTOR` columns. |
+| Search and vectors | Shown here on embedded sessions. HNSW needs a file catalog. On the local development cluster, creating a `USING tin` index or a table with a `VECTOR` column currently fails. |
 | Graphs | One vertex table and one edge table per graph. The name lasts for the session. Replicated graph reads use autocommit. |
 | Batch sizes | [Limits](docs/status.md#known-limitations) depend on the deployment. |
 | Promotion | Check the [requirements](docs/design/local-promotion.md#check-before-you-move) first. Views, sequences, roles, columnar tables and unique secondary indexes block it, and the three new replicas start on one host. |

@@ -3,8 +3,8 @@
 [Project overview](../README.md) · [Documentation](../docs/README.md)
 
 Every example is one `main.go` you can read top to bottom. Run them from
-the repository root with Go 1.27. They need no setup, finish in about a
-second and remove any files they create.
+the repository root with Go 1.27. They need no setup, finish in a second or
+two once compiled and remove any files they create.
 
 ```sh
 go run ./examples/tour
