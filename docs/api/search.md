@@ -64,8 +64,8 @@ considers a match.
 | `'lux*'` | d1, d2 | A prefix |
 | `'luxory~1'` | none | Fuzzy matching starts from a word the index contains, and `luxory` is not one |
 
-Combine the search with ordinary filters, as in
-`WHERE body ==> 'luxury' AND lang = 'fr'`.
+Combine the search with ordinary filters.
+`WHERE body ==> 'luxury' AND id > 'd1'` returns d2.
 
 Missing paths, nulls and non-strings stay outside the match set even
 under `NOT`. A ranked table needs exactly one top-level `==>` predicate.
