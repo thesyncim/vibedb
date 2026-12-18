@@ -918,12 +918,23 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 		if definition.Table != name {
 			return transform, false, ErrTableNotFound
 		}
-		if definition.Unique {
+		if definition.Unique || len(definition.Include) != 0 {
 			if len(definition.Definition.Paths) < 1 || len(definition.Definition.Paths) > 4 {
 				return transform, false, sqlast.NewFeatureNotSupportedError(
 					statement.SQL(), 0,
-					"CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns",
+					"a global index on the cluster endpoint supports between 1 and 4 columns",
 				)
+			}
+			// A unique entry locates its row by the placement key. A covering
+			// entry carries the primary key and the INCLUDE columns.
+			locators := 1
+			if !definition.Unique {
+				locator, ok := CoveringIndexLocator(target.ReplicatedShardStore.UserPrimaryKeys, definition.Include)
+				if !ok {
+					return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), 0,
+						"CREATE INDEX ... INCLUDE on the cluster endpoint stores at most 8 columns with the primary key")
+				}
+				locators = len(locator)
 			}
 			if _, err := store.CompileExactIndex(definition.Definition); err != nil {
 				return transform, false, err
@@ -992,8 +1003,8 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 				Limits:        limits,
 				IndexID:       indexID,
 				Incarnation:   1,
-				LocatorCount:  1,
-				Unique:        true,
+				LocatorCount:  uint8(locators),
+				Unique:        definition.Unique,
 				KeyEncoding:   ReplicatedRelationKeyCanonicalTuple,
 				KeyArity:      uint8(len(definition.Definition.Paths)),
 				TupleVersion:  distribution.CurrentTupleVersion,

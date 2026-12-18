@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -43,6 +44,44 @@ func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSessi
 // the vertex group when onVertices is set.
 func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string, onVertices bool) (*SQLSession, *CatalogHolder) {
 	t.Helper()
+	db, holder, _ := openGraphCatalog(t, edgeDDL, authority, adjacency, onVertices, true)
+	return db, holder
+}
+
+// graphCatalog keeps the parts of an opened graph cluster's catalog so a test
+// can publish a later generation with different index metadata.
+type graphCatalog struct {
+	cfg          distribution.ClusterConfig
+	endpoints    map[distribution.EndpointID]string
+	descriptors  []ReplicatedShardDescriptor
+	profiles     []ReplicatedTableProfile
+	declarations []ReplicatedTableDeclaration
+	indexes      []IndexDescriptor
+	// The bundled relation's placement and profile, published with the
+	// first extra descriptor as online DDL does.
+	placement distribution.TablePlacement
+	profile   ReplicatedTableProfile
+}
+
+func (c graphCatalog) snapshot(t testing.TB, generation uint64, extra ...IndexDescriptor) *Snapshot {
+	t.Helper()
+	cfg, profiles := c.cfg, c.profiles
+	if len(extra) != 0 && c.placement.Table != "" {
+		cfg.Placements = append(slices.Clone(cfg.Placements), c.placement)
+		profiles = append(slices.Clone(profiles), c.profile)
+	}
+	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, c.endpoints, generation, append(slices.Clone(c.indexes), extra...), nil, c.descriptors, profiles, c.declarations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+// openGraphCatalog bundles an empty adjacency relation when adjacency is set.
+// Its descriptor is published as ready only when describe is set. Otherwise
+// the catalog names no adjacency until the test publishes one.
+func openGraphCatalog(t testing.TB, edgeDDL string, authority bool, adjacency []string, onVertices, describe bool) (*SQLSession, *CatalogHolder, graphCatalog) {
+	t.Helper()
 	tls := newGatewayTLSAuthority(t)
 	guest := graphGuestConfig(t, tls)
 	domain := rafttransport.TrustDomain{ClusterID: [16]byte{13, 2}, ClusterIncarnation: [16]byte{16, 3}}
@@ -56,6 +95,7 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string,
 	}
 	var descriptors []ReplicatedShardDescriptor
 	var profiles []ReplicatedTableProfile
+	var pendingProfile ReplicatedTableProfile
 	endpoints := make(map[distribution.EndpointID]string)
 	var shards []distribution.Shard
 	for i, spec := range specs {
@@ -82,7 +122,11 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string,
 		if bundled && i < 2 {
 			index := group.profile
 			index.Table, index.Relation, index.PrimaryKeys = "services__adjacency", 2, []string{"/origin"}
-			profiles = append(profiles, index)
+			if describe {
+				profiles = append(profiles, index)
+			} else {
+				pendingProfile = index
+			}
 		}
 		sh := distribution.Shard{ID: spec.shard, AllocationGeneration: distribution.ShardAllocationGeneration(spec.allocGen), Range: spec.keyRange, Epoch: 11}
 		for j, letter := range []string{"a", "b", "c"} {
@@ -98,7 +142,7 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string,
 	if guest != nil {
 		guest.rendezvous(t, authority)
 		if guest.member != 0 {
-			return nil, nil
+			return nil, nil, graphCatalog{}
 		}
 	}
 	var cfg distribution.ClusterConfig
@@ -112,6 +156,7 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string,
 		cfg.Distributions = append(cfg.Distributions, distribution.DistributionSpec{Name: spec.dist, Arity: 1, MapperVersion: distribution.NativeMapperVersion})
 		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: spec.baseTable, Distribution: spec.dist, Columns: []string{"/id"}})
 	}
+	var pendingPlacement distribution.TablePlacement
 	indexes := []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}
 	declarations := []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: edgeDDL}}
 	if adjacency != nil {
@@ -119,15 +164,21 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string,
 		if onVertices {
 			adjacencyDist = specs[0].dist
 		}
-		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: "services__adjacency", Distribution: adjacencyDist, Columns: []string{"/origin"}})
-		indexes = append(indexes, IndexDescriptor{IndexID: 302, Incarnation: 1, Table: "services", Name: "adjacency", Relation: "services__adjacency",
-			Paths: []string{"/origin"}, LocatorPaths: adjacency, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady})
-		declarations = append(declarations, ReplicatedTableDeclaration{Table: "services__adjacency", CreateTable: "CREATE TABLE services__adjacency (origin INTEGER PRIMARY KEY)"})
+		placement := distribution.TablePlacement{Table: "services__adjacency", Distribution: adjacencyDist, Columns: []string{"/origin"}}
+		if describe {
+			cfg.Placements = append(cfg.Placements, placement)
+			indexes = append(indexes, IndexDescriptor{IndexID: 302, Incarnation: 1, Table: "services", Name: "adjacency", Relation: "services__adjacency",
+				Paths: []string{"/origin"}, LocatorPaths: adjacency, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady})
+			declarations = append(declarations, ReplicatedTableDeclaration{Table: "services__adjacency", CreateTable: "CREATE TABLE services__adjacency (origin INTEGER PRIMARY KEY)"})
+		} else {
+			// Online DDL places the relation with the edge table.
+			placement.Colocated = true
+			pendingPlacement = placement
+		}
 	}
-	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, indexes, nil, descriptors, profiles, declarations)
-	if err != nil {
-		t.Fatal(err)
-	}
+	parts := graphCatalog{cfg: cfg, endpoints: endpoints, descriptors: descriptors, profiles: profiles, declarations: declarations, indexes: indexes,
+		placement: pendingPlacement, profile: pendingProfile}
+	snap := parts.snapshot(t, 5)
 	holder, _, exec, coord, _ := openLiveRF3BundleGateway(t, tls, domain, gatewayNode, auth, snap)
 	backend := &PostgreSQLBackend{Executor: exec, Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return auth, nil }, DistributedTxn: coord}
 	db, err := backend.OpenSession(t.Context(), pgwire.SessionIdentity{})
@@ -135,7 +186,7 @@ func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return db, holder
+	return db, holder, parts
 }
 
 func liveExec(t testing.TB, db vibedb.DB, sql string) {

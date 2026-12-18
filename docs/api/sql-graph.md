@@ -170,19 +170,28 @@ range checks ownership as it scans the physical rows.
 ### Read each stop's services from one owner
 
 Without further help, a stop's departures can sit on every edge shard. A
-non-unique global index on the source column places each service by its
-origin instead. Its locator must hold the service ID and the destination.
-Add the weight columns your routes use, such as `minutes`. The catalog
-descriptor looks like this:
+covering index on the source column places each service by its origin
+instead. Create it on the cluster endpoint and include the destination and
+the weight columns your routes use:
 
-```go
-IndexDescriptor{Table: "services", Name: "adjacency", Relation: "services__adjacency",
-    Paths: []string{"/origin"}, LocatorPaths: []string{"/id", "/destination", "/minutes"},
-    PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady}
+```sql
+CREATE INDEX adjacency ON services (origin) INCLUDE (destination, minutes);
 ```
 
-Place the relation in the vertex distribution to keep a stop and its
-departures in one group, or in the edge distribution. Each insert, update and
+On a cluster table, a non-unique `CREATE INDEX` with `INCLUDE` builds a
+global index. Its entries carry the primary key (`id`) and then the
+`INCLUDE` columns, at most 8 columns in all. The key takes 1 to 4 columns.
+`WHERE`, `USING` and repeated columns return SQLSTATE 0A000. Unknown columns
+return 42703. The index starts in a building state, and writes maintain it
+from then on. An online backfill then fills in the existing rows in pages
+while writes continue, and the index becomes ready once every shard is done.
+Walks keep the fan-out until then. A failed backfill drops the index. Use
+`DROP INDEX adjacency` to remove it, and walks return to the fan-out. A
+recreated index gets a new identity.
+
+Online DDL places the index with the edge groups. A catalog built by hand
+can also place it with the vertex groups, which keeps a stop and its
+departures in one group. Each insert, update and
 delete changes the index entry in the same distributed transaction as the row.
 Hop counts group each batch of 64 stops by owner. Routes read one owner per
 settled stop. The owner decodes destinations, weights and service IDs from
@@ -193,8 +202,12 @@ the same rows.
 [`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go)
 compares both lanes on random graphs with parallel services and equal costs,
 with the index on the edge groups and on the vertex group. Its writes include
-autocommit statements, an explicit transaction, a rollback and an upsert. With
-two edge shards, [`BenchmarkLiveRF3Adjacency`](../../gateway/live_graph_adjacency_test.go)
+autocommit statements, an explicit transaction, a rollback and an upsert.
+[`TestLiveRF3AdjacencyBackfillMatchesFanOut`](../../gateway/live_graph_adjacency_ddl_test.go)
+plans the index from the DDL above over existing edges. It backfills them
+while another session inserts, moves and deletes services, then compares
+both lanes and drops the index. With two edge shards,
+[`BenchmarkLiveRF3Adjacency`](../../gateway/live_graph_adjacency_test.go)
 routes make 31 edge reads instead of 62. Over five runs on a busy host the
 median time was 3.3 ms instead of 7.3 ms. Owner selection and the owner's page
 read allocate nothing once warm.

@@ -121,7 +121,9 @@ source index change in the same replicated apply step.
    Dijkstra to each edge shard. Service ID determines
    ownership, so a busy origin can have departures on every shard.
    A [source-partitioned adjacency](../api/sql-graph.md#read-each-stops-services-from-one-owner)
-   replaces this fan-out with one read of the origin's owner.
+   replaces this fan-out with one read of the origin's owner. It is a
+   global covering index, `CREATE INDEX ... (origin) INCLUDE (destination,
+   ...)`, built online and backfilled before walks use it.
 3. Read packed destinations within a 64 KiB page budget. If the
    reply is incomplete, its trailer identifies the completed sources and
    the first unread edge key. Copy that key before reusing the reply.
