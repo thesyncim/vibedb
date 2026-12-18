@@ -1,0 +1,207 @@
+package gateway
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb"
+)
+
+var adjacencyLocator = []string{"/id", "/destination", "/minutes"}
+
+// liveQueryRow renders every cell of the single result row.
+func liveQueryRow(t testing.TB, db *SQLSession, sql string) string {
+	t.Helper()
+	var rows vibedb.Cursor
+	if err := db.QueryInto(t.Context(), sql, nil, &rows); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatalf("%s: no row", sql)
+	}
+	var b strings.Builder
+	for i := range len(rows.Columns()) {
+		if rows.Cell(i).IsNull() {
+			b.WriteString("null|")
+			continue
+		}
+		b.WriteString(rows.Cell(i).String())
+		b.WriteByte('|')
+	}
+	return b.String()
+}
+
+// Every query must return identical rows through the source-partitioned
+// adjacency and through the per-edge-shard fan-out, while the adjacency reads
+// only one owner per expanded vertex.
+func TestLiveRF3AdjacencyMatchesFanOut(t *testing.T) {
+	db, _ := openGraph(t, airportEdges, false, adjacencyLocator)
+	liveExec(t, db, liveRail)
+	const cities = 24
+	var b strings.Builder
+	b.WriteString("INSERT INTO cities (id,label) VALUES ")
+	for i := range cities {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "(%d,'c%d')", i, i)
+	}
+	liveExec(t, db, b.String())
+	rng := rand.New(rand.NewPCG(7, 11))
+	edge := 0
+	insert := func(n int) {
+		b.Reset()
+		b.WriteString("INSERT INTO services (id,origin,destination,minutes,mode) VALUES ")
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			edge++
+			// Few distinct weights and repeated pairs create equal-cost
+			// paths and parallel edges, which stress tie-breaking.
+			fmt.Fprintf(&b, "(%d,%d,%d,%d,'%s')", edge, rng.IntN(cities), rng.IntN(cities), 1+rng.IntN(3), []string{"metro", "bus"}[rng.IntN(2)])
+		}
+		liveExec(t, db, b.String())
+	}
+	for range 4 {
+		insert(15)
+	}
+	g := db.session.liveGraphs
+	queries := func() []string {
+		var out []string
+		for i := 0; i < 40; i++ {
+			s, d := rng.IntN(cities+1), rng.IntN(cities+1)
+			out = append(out,
+				fmt.Sprintf("SELECT graph_distance('rail',%d,%d),graph_reachable('rail',%d,%d)", s, d, s, d),
+				fmt.Sprintf("SELECT graph_path('rail',%d,%d),graph_edges('rail',%d,%d)", s, d, s, d),
+				fmt.Sprintf("SELECT graph_path('rail',%d,%d,'minutes'),graph_edges('rail',%d,%d,'minutes'),graph_cost('rail',%d,%d,'minutes')", s, d, s, d, s, d),
+			)
+		}
+		// A filter is not covered by the locator and keeps the fan-out.
+		return append(out, "SELECT graph_path('rail',0,5,'minutes','mode','metro'),graph_cost('rail',0,5,'minutes','mode','metro')")
+	}
+	compare := func(stage string) {
+		t.Helper()
+		original := g.data
+		counted := &graphFault{ReplicatedRoundTripper: original.client}
+		var err error
+		if g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { g.data = original }()
+		var adjacent, fanned int32
+		reachable := 0
+		for _, q := range queries() {
+			g.answer = graphAnswer{}
+			before := counted.strong.Load() + counted.floored.Load()
+			got := liveQueryRow(t, db, q)
+			adjacent += counted.strong.Load() + counted.floored.Load() - before
+			if !g.plan.adjacency.ready {
+				t.Fatal("adjacency was not planned")
+			}
+			saved := g.plan.adjacency
+			g.plan.adjacency.ready = false
+			g.answer = graphAnswer{}
+			before = counted.strong.Load() + counted.floored.Load()
+			want := liveQueryRow(t, db, q)
+			fanned += counted.strong.Load() + counted.floored.Load() - before
+			g.plan.adjacency = saved
+			if got != want {
+				t.Fatalf("%s: %s\nadjacency %s\nfan-out   %s", stage, q, got, want)
+			}
+			if !strings.HasPrefix(got, "null") {
+				reachable++
+			}
+		}
+		if reachable < 20 || adjacent >= fanned {
+			t.Fatalf("%s: reachable=%d edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
+		}
+		t.Logf("%s: %d reachable answers, edge reads adjacency=%d fan-out=%d", stage, reachable, adjacent, fanned)
+	}
+	compare("insert")
+	// Moving a destination or weight rewrites the entry in the same
+	// transaction. Deleting an edge removes it.
+	for i := 1; i <= edge; i += 7 {
+		liveExec(t, db, fmt.Sprintf("UPDATE services SET destination=%d WHERE id=%d", rng.IntN(cities), i))
+	}
+	for i := 4; i <= edge; i += 11 {
+		liveExec(t, db, fmt.Sprintf("UPDATE services SET origin=%d WHERE id=%d", rng.IntN(cities), i))
+	}
+	for i := 3; i <= edge; i += 5 {
+		liveExec(t, db, fmt.Sprintf("UPDATE services SET minutes=%d WHERE id=%d", 1+rng.IntN(3), i))
+	}
+	for i := 2; i <= edge; i += 9 {
+		liveExec(t, db, fmt.Sprintf("DELETE FROM services WHERE id=%d", i))
+	}
+	insert(10)
+	compare("update")
+}
+
+// A ring with chords, walked from one end. Each settled vertex costs one
+// owner read with the adjacency and one read per edge shard without it.
+func BenchmarkLiveRF3Adjacency(b *testing.B) {
+	db, _ := openGraph(b, airportEdges, false, adjacencyLocator)
+	liveExec(b, db, liveRail)
+	const n = 32
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO cities (id,label) VALUES ")
+	for i := range n {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "(%d,'c%d')", i, i)
+	}
+	liveExec(b, db, sb.String())
+	for i := range n {
+		liveExec(b, db, fmt.Sprintf("INSERT INTO services (id,origin,destination,minutes,mode) VALUES (%d,%d,%d,2,'metro'),(%d,%d,%d,5,'bus')",
+			2*i+1, i, (i+1)%n, 2*i+2, i, (i+3)%n))
+	}
+	g := db.session.liveGraphs
+	for _, q := range []struct{ name, sql, want string }{
+		{"distance", fmt.Sprintf("SELECT graph_distance('rail',0,%d)", n-1), "11|"},
+		{"route", fmt.Sprintf("SELECT graph_cost('rail',0,%d,'minutes')", n-1), "52|"},
+	} {
+		for _, mode := range []string{"adjacency", "fanout"} {
+			b.Run(q.name+"/"+mode, func(b *testing.B) {
+				if got := liveQueryRow(b, db, q.sql); got != q.want {
+					b.Fatalf("%s = %s, want %s", q.sql, got, q.want)
+				}
+				saved := g.plan.adjacency
+				if mode == "fanout" {
+					g.plan.adjacency.ready = false
+				}
+				defer func() { g.plan.adjacency = saved }()
+				original := g.data
+				counted := &graphFault{ReplicatedRoundTripper: original.client}
+				var err error
+				if g.data, err = NewReplicatedExecutor(counted, 1, 5*time.Second); err != nil {
+					b.Fatal(err)
+				}
+				defer func() { g.data = original }()
+				var rows vibedb.Cursor
+				run := func() {
+					g.answer = graphAnswer{}
+					if err := db.QueryInto(b.Context(), q.sql, nil, &rows); err != nil {
+						b.Fatal(err)
+					}
+					if !rows.Next() || rows.Cell(0).IsNull() {
+						b.Fatal("no route")
+					}
+					rows.Close()
+				}
+				run()
+				reads := counted.strong.Load() + counted.floored.Load()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					run()
+				}
+				b.ReportMetric(float64(reads), "reads/op")
+			})
+		}
+	}
+}

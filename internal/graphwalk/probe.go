@@ -88,3 +88,15 @@ func DecodePage(data []byte) (Page, error) {
 	}
 	return Page{IDs: data[: end-n : end-n], Next: data[end-n : end : end], Skip: skip}, nil
 }
+
+// AdjacencyFence identifies one incarnation of a source-partitioned
+// adjacency index. A probe against an index relation carries it in place of
+// a row schema hash, so a replaced or retired index can never serve a walk
+// planned against an older one. The result is never zero.
+func AdjacencyFence(indexID, incarnation uint64) uint64 {
+	h := indexID*0x9e3779b97f4a7c15 ^ incarnation*0xc2b2ae3d27d4eb4f
+	h ^= h >> 29
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 32
+	return h | 1
+}

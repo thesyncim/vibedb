@@ -120,6 +120,8 @@ source index change in the same replicated apply step.
 2. Send up to 64 source IDs for distance or one settled vertex for
    Dijkstra to each edge shard. Service ID determines
    ownership, so a busy origin can have departures on every shard.
+   A [source-partitioned adjacency](../api/sql-graph.md#read-each-stops-services-from-one-owner)
+   replaces this fan-out with one read of the origin's owner.
 3. Read packed destinations within a 64 KiB page budget. If the
    reply is incomplete, its trailer identifies the completed sources and
    the first unread edge key. Copy that key before reusing the reply.

@@ -35,6 +35,12 @@ func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
 	return openGraphWithEdges(t, liveEdges, false)
 }
 func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSession, *CatalogHolder) {
+	return openGraph(t, edgeDDL, authority, nil)
+}
+
+// adjacency names the locator of a non-unique global index on the edge
+// source, bundled with the edge groups and placed by origin alone.
+func openGraph(t testing.TB, edgeDDL string, authority bool, adjacency []string) (*SQLSession, *CatalogHolder) {
 	t.Helper()
 	tls := newGatewayTLSAuthority(t)
 	guest := graphGuestConfig(t, tls)
@@ -56,11 +62,24 @@ func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSessi
 		spec.guest = guest
 		if i != 0 {
 			spec.localIndexSQL = "CREATE INDEX outgoing ON services(origin)"
+			if adjacency != nil {
+				spec.globalIndexes = []driver.ReplicatedGlobalIndexRelation{{
+					Relation: 2, Table: "services__adjacency", IndexID: 302, Incarnation: 1,
+					LocatorCount: uint8(len(adjacency)), KeyEncoding: driver.ReplicatedRelationKeyCanonicalTuple,
+					KeyArity: 1, TupleVersion: distribution.CurrentTupleVersion,
+					MapperVersion: distribution.NativeMapperVersion, BucketBits: distribution.DefaultVirtualBucketBits,
+				}}
+			}
 		}
 		group := startLiveRF3BundleShardGroup(t, tls, domain, gatewayNode, user, spec)
 		descriptors = append(descriptors, group.descriptor)
 		if i < 2 {
 			profiles = append(profiles, group.profile)
+		}
+		if i == 1 && adjacency != nil {
+			index := group.profile
+			index.Table, index.Relation, index.PrimaryKeys = "services__adjacency", 2, []string{"/origin"}
+			profiles = append(profiles, index)
 		}
 		sh := distribution.Shard{ID: spec.shard, AllocationGeneration: distribution.ShardAllocationGeneration(spec.allocGen), Range: spec.keyRange, Epoch: 11}
 		for j, letter := range []string{"a", "b", "c"} {
@@ -90,7 +109,15 @@ func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSessi
 		cfg.Distributions = append(cfg.Distributions, distribution.DistributionSpec{Name: spec.dist, Arity: 1, MapperVersion: distribution.NativeMapperVersion})
 		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: spec.baseTable, Distribution: spec.dist, Columns: []string{"/id"}})
 	}
-	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}, nil, descriptors, profiles, []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: edgeDDL}})
+	indexes := []IndexDescriptor{{IndexID: 301, Incarnation: 1, Table: "services", Name: "outgoing", Paths: []string{"/origin"}, Flags: IndexLocal, Lifecycle: IndexReady}}
+	declarations := []ReplicatedTableDeclaration{{Table: "cities", CreateTable: liveCities}, {Table: "services", CreateTable: edgeDDL}}
+	if adjacency != nil {
+		cfg.Placements = append(cfg.Placements, distribution.TablePlacement{Table: "services__adjacency", Distribution: specs[1].dist, Columns: []string{"/origin"}})
+		indexes = append(indexes, IndexDescriptor{IndexID: 302, Incarnation: 1, Table: "services", Name: "adjacency", Relation: "services__adjacency",
+			Paths: []string{"/origin"}, LocatorPaths: adjacency, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexOrdered, Lifecycle: IndexReady})
+		declarations = append(declarations, ReplicatedTableDeclaration{Table: "services__adjacency", CreateTable: "CREATE TABLE services__adjacency (origin INTEGER PRIMARY KEY)"})
+	}
+	snap, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, indexes, nil, descriptors, profiles, declarations)
 	if err != nil {
 		t.Fatal(err)
 	}

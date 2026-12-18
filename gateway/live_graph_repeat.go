@@ -155,7 +155,7 @@ func (g *liveGraphCatalog) repeat(ctx context.Context, q graphwalk.Route) (bool,
 			continue
 		}
 		a.tasks[n] = graphBarrier{owner: g, ctx: ctx, group: i, worker: a.tasks[n].worker}
-		if parallel && i >= g.plan.edgeBase {
+		if parallel && i >= g.plan.edgeBase && i < g.plan.edgeBase+g.plan.edge.manifest.ShardCount() {
 			g.setLane(n, i, q.Src, 0)
 		}
 		n++

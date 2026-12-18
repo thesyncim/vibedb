@@ -24,16 +24,17 @@ type graphReadLane struct {
 }
 
 func (g *liveGraphCatalog) lanesFit() bool {
-	count := len(g.applied) - g.plan.edgeBase
+	count := g.plan.edge.manifest.ShardCount()
 	const perOwner = int64(unsafe.Sizeof(graphReadLane{})) + laneBytes
 	return count > 0 && len(g.applied) <= len(g.answer.lanes) && int64(count)*perOwner <= g.pageBytes/2
 }
 
 func (g *liveGraphCatalog) canFetchEdges() bool {
-	if g.projection.Weight == 0 || !g.lanesFit() {
+	// A covered adjacency reads only the source's owner.
+	if g.projection.Weight == 0 || g.adjacent.Target != 0 || !g.lanesFit() {
 		return false
 	}
-	for _, idx := range g.answer.applied[g.plan.edgeBase:len(g.applied)] {
+	for _, idx := range g.answer.applied[g.plan.edgeBase : g.plan.edgeBase+g.plan.edge.manifest.ShardCount()] {
 		if idx == 0 {
 			return false
 		}
@@ -85,7 +86,7 @@ func (a *graphAnswer) dispatch(n int) {
 func (g *liveGraphCatalog) fetchEdges(ctx context.Context, id uint32) error {
 	a := &g.answer
 	n := 0
-	for i := g.plan.edgeBase; i < len(g.applied); i++ {
+	for i := g.plan.edgeBase; i < g.plan.edgeBase+g.plan.edge.manifest.ShardCount(); i++ {
 		a.tasks[n] = graphBarrier{owner: g, ctx: ctx, group: i, worker: a.tasks[n].worker}
 		g.setLane(n, i, id, g.applied[i])
 		n++
