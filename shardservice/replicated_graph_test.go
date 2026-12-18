@@ -77,7 +77,7 @@ func TestGraphProbeWire(t *testing.T) {
 
 func BenchmarkGraphProbeWire(b *testing.B) {
 	r := packedGraphRequest()
-	r.GraphRead.Projection = graphwalk.Projection{Weight: 4, Filter: 5, Value: []byte("metro")}
+	r.GraphRead.Projection = graphwalk.Projection{Weight: 4, Filter: 5, Value: []byte("metro"), Blocks: true, Edge: 1, Predicate: []byte("legs\x00minutes>0")}
 	r.GraphRead.IDs = make([]byte, 4*graphwalk.Batch)
 	buf := make([]byte, 0, 512)
 	out := make([]byte, 0, 2048)
@@ -98,7 +98,7 @@ func BenchmarkGraphProbeWire(b *testing.B) {
 
 func TestGraphProjectionWire(t *testing.T) {
 	r := packedGraphRequest()
-	r.GraphRead.Projection = graphwalk.Projection{Weight: 4, Filter: 5, Value: []byte("metro")}
+	r.GraphRead.Projection = graphwalk.Projection{Weight: 4, Filter: 5, Value: []byte("metro"), Blocks: true, Edge: 1, Predicate: []byte("legs\x00minutes>0")}
 	r.ReadPolicy, r.ReadAppliedFloor = ReadFollower, 17
 	frame := encodeRequest(t, &r)
 	size, err := RequestFrameBytes(&r)
@@ -110,6 +110,10 @@ func TestGraphProjectionWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	clone := cloneShardRequest(got)
+	got.GraphRead.Predicate[0]++
+	if !bytes.Equal(clone.GraphRead.Predicate, r.GraphRead.Predicate) {
+		t.Fatal("borrowed predicate")
+	}
 	got.GraphRead.Value[0]++
 	if string(clone.GraphRead.Value) != "metro" {
 		t.Fatal("borrowed filter")

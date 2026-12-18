@@ -41,3 +41,13 @@ SELECT graph_path('airport', 1, 4, 'minutes', 'mode', 'metro') AS stops;
 UPDATE legs SET destination = 2, mode = 'metro', minutes = 4 WHERE id = 10;
 SELECT graph_path('airport', 1, 4, 'minutes') AS stops,
        graph_cost('airport', 1, 4, 'minutes') AS minutes;
+
+-- Only short bus or metro legs qualify. Show which service to board at each stop.
+CREATE TEMP PROPERTY GRAPH short_legs
+    VERTEX TABLES (stops)
+    EDGE TABLES (legs WHERE mode IN ('bus', 'metro') AND minutes <= 10
+                      SOURCE KEY (origin) REFERENCES stops
+                      DESTINATION KEY (destination) REFERENCES stops);
+SELECT graph_path('short_legs', 1, 4, 'minutes') AS stops,
+       graph_edges('short_legs', 1, 4, 'minutes') AS services,
+       graph_cost('short_legs', 1, 4, 'minutes') AS minutes;

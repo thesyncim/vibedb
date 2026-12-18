@@ -54,7 +54,14 @@ that layer to the traversal queue. [AVX2](../internal/graphwalk/packed_amd64.go)
 compares two vectors of eight IDs. [NEON](../internal/graphwalk/packed_arm64.go)
 compares four vectors of four IDs. Both finish short tails one ID at a time.
 
-Extraction reads directed edges of four 32-bit words each. The ARM64 kernel uses NEON
+For live weighted SQL routes, replicated owners group eight weights
+together. Once the gateway has a route to the destination, NEON or AVX2
+can reject a whole group whose cheapest leg exceeds the remaining budget.
+Equal costs still need tie breaking. Invalid signed weights, partial groups
+and candidate edges go through scalar checks. Compare
+`BenchmarkWeightPruning` against its scalar baseline in `./internal/graphwalk`.
+
+Sealed graph extraction reads directed edges of four 32-bit words each. The ARM64 kernel uses NEON
 `UZP1` to collect the target from each of four records while preserving
 order. It handles the last one to three edges individually. Short rows,
 filtered rows, weighted edges and other architectures use scalar code.

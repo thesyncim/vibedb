@@ -856,6 +856,7 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 func (s *postgresSession) Close() error {
 	s.portals.Reset()
 	s.Cancel()
+	s.liveGraphs.close()
 	s.liveGraphs = nil
 	s.txDDL = nil
 	s.ddlSavepoints = nil

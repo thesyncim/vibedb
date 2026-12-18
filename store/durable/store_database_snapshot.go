@@ -298,6 +298,9 @@ type DatabaseSnapshot struct {
 // A databaseSnapshotEntry binds one table name to its captured view.
 type databaseSnapshotEntry struct {
 	name string
+	// A pooled snapshot can alternate between two relations. Keep one
+	// previous short, owned name without retaining caller-backed strings.
+	previous string
 	// snapshot is non-nil only while this entry is published. storage remains
 	// owned by the destination across Close and is rebound to the next captured
 	// generation without allocating.
@@ -528,7 +531,16 @@ func snapshotTablesInto(
 		input := &dst.ordered[i]
 		entry := &staged[i]
 		if entry.name != input.Name {
-			entry.name = strings.Clone(input.Name)
+			prior := entry.name
+			if entry.previous == input.Name {
+				entry.name = entry.previous
+			} else {
+				entry.name = strings.Clone(input.Name)
+			}
+			entry.previous = ""
+			if len(prior) <= 128 {
+				entry.previous = prior
+			}
 		}
 		entry.snapshot = nil
 		if input.Table != nil && entry.storage == nil {

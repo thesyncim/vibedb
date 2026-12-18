@@ -19,8 +19,18 @@ var errGraphWeight = errors.New("vibedb: graph weights must be nonnegative int64
 
 // GraphProjection resolves SQL column names against the pinned edge schema.
 // Shards independently validate the resulting ordinals before reading rows.
-func GraphProjection(schema *store.Schema, q graphwalk.Route) (graphwalk.Projection, error) {
+func GraphProjection(schema *store.Schema, q graphwalk.Route, edgeKey string) (graphwalk.Projection, error) {
 	var p graphwalk.Projection
+	if q.Edges {
+		i, ok := schema.FieldOrdinal(edgeKey)
+		if !ok || i >= math.MaxUint16 {
+			return p, errGraphEdgeID
+		}
+		p.Edge = uint16(i + 1)
+		if !validProjection(schema, p) {
+			return p, errGraphEdgeID
+		}
+	}
 	if q.Weight == "" && q.Filter == "" {
 		return p, nil
 	}
@@ -47,6 +57,12 @@ func GraphProjection(schema *store.Schema, q graphwalk.Route) (graphwalk.Project
 }
 
 func validProjection(s *store.Schema, p graphwalk.Projection) bool {
+	if p.Edge != 0 {
+		f, ok := s.FieldAt(int(p.Edge) - 1)
+		if !ok || f.Types != store.SchemaInteger {
+			return false
+		}
+	}
 	if p.Weight != 0 {
 		f, ok := s.FieldAt(int(p.Weight) - 1)
 		if !ok || !f.Required || f.Types != store.SchemaInteger {
@@ -108,7 +124,7 @@ func (w *graphWalk) Endpoints(_ context.Context, a, b uint32) (bool, error) {
 func (w *graphWalk) ExpandRoute(_ context.Context, id uint32) error { return w.expand(id) }
 
 func (w *graphWalk) Route(ctx context.Context, q graphwalk.Route) ([]uint32, int64, bool, error) {
-	p, err := GraphProjection(w.schema, q)
+	p, err := GraphProjection(w.schema, q, w.edgeKey)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -118,4 +134,21 @@ func (w *graphWalk) Route(ctx context.Context, q graphwalk.Route) ([]uint32, int
 	w.ctx, w.probes, w.projection, w.routing = ctx, 0, p, true
 	defer func() { w.routing = false; w.projection = graphwalk.Projection{} }()
 	return w.Frontier.Search(ctx, w, q)
+}
+
+var errGraphEdgeID = errors.New("vibedb: graph_edges requires a signed integer edge primary key")
+
+func graphEdgeID(schema *store.Schema, col uint16, doc []byte) (int64, error) {
+	if col == 0 {
+		return 0, nil
+	}
+	raw, ok, err := schema.RawField(int(col)-1, doc)
+	if err != nil {
+		return 0, err
+	}
+	id, err := strconv.ParseInt(byteview.String(raw), 10, 64)
+	if err != nil || !ok {
+		return 0, errGraphEdgeID
+	}
+	return id, nil
 }

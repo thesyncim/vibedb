@@ -13,6 +13,8 @@ import (
 
 	"github.com/thesyncim/vibedb"
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/raftauthority"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -29,9 +31,9 @@ const liveDistance = "SELECT graph_distance('rail', ?, ?)"
 // through the authenticated transport. Split the edges by service ID so
 // neither the client nor the vertex owner can answer from a local graph.
 func openLiveGraph(t testing.TB) (*SQLSession, *CatalogHolder) {
-	return openGraphWithEdges(t, liveEdges)
+	return openGraphWithEdges(t, liveEdges, false)
 }
-func openGraphWithEdges(t testing.TB, edgeDDL string) (*SQLSession, *CatalogHolder) {
+func openGraphWithEdges(t testing.TB, edgeDDL string, authority bool) (*SQLSession, *CatalogHolder) {
 	t.Helper()
 	tls := newGatewayTLSAuthority(t)
 	domain := rafttransport.TrustDomain{ClusterID: [16]byte{13, 2}, ClusterIncarnation: [16]byte{16, 3}}
@@ -48,6 +50,7 @@ func openGraphWithEdges(t testing.TB, edgeDDL string) (*SQLSession, *CatalogHold
 	endpoints := make(map[distribution.EndpointID]string)
 	var shards []distribution.Shard
 	for i, spec := range specs {
+		spec.readAuthority = authority
 		if i != 0 {
 			spec.localIndexSQL = "CREATE INDEX outgoing ON services(origin)"
 		}
@@ -102,12 +105,16 @@ func liveExec(t testing.TB, db vibedb.DB, sql string) {
 // Interrupt a real read at its validation barrier or remove a required group.
 type graphFault struct {
 	ReplicatedRoundTripper
+	failBarrier   bool
 	beforeBarrier func()
 	missing       distribution.ShardID
 	continuations int
 }
 
 func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	if f.failBarrier && r.Operation == shardservice.ReplicatedReadBarrier {
+		return nil, ErrReplicatedDial
+	}
 	if r.Operation == shardservice.ReplicatedReadBarrier && f.beforeBarrier != nil {
 		run := f.beforeBarrier
 		f.beforeBarrier = nil
@@ -391,8 +398,8 @@ func BenchmarkLiveRF3Graph(b *testing.B) {
 	}
 }
 
-func liveAirport(t testing.TB) *SQLSession {
-	db, _ := openGraphWithEdges(t, strings.TrimSuffix(liveEdges, ")")+", minutes INTEGER NOT NULL, mode TEXT NOT NULL)")
+func liveAirport(t testing.TB, authority bool) *SQLSession {
+	db, _ := openGraphWithEdges(t, strings.TrimSuffix(liveEdges, ")")+", minutes INTEGER NOT NULL, mode TEXT NOT NULL)", authority)
 	liveExec(t, db, liveRail)
 	liveExec(t, db, "INSERT INTO cities (id,label) VALUES (1,'Harbor'),(2,'Market'),(3,'Central'),(4,'Airport')")
 	a, b := splitServices(t, db)
@@ -403,7 +410,7 @@ func liveAirport(t testing.TB) *SQLSession {
 const airportSQL = "SELECT graph_path('rail',1,4,'minutes','mode',?),graph_cost('rail',1,4,'minutes','mode',?)"
 
 func TestLiveRF3Route(t *testing.T) {
-	db := liveAirport(t)
+	db := liveAirport(t, false)
 	ctx := t.Context()
 	p, err := db.Prepare(ctx, airportSQL)
 	if err != nil {
@@ -425,6 +432,19 @@ func TestLiveRF3Route(t *testing.T) {
 		}
 	}
 	check("metro", "[1,2,3,4]", 12)
+	g := db.session.liveGraphs
+	original := g.data
+	g.data, err = NewReplicatedExecutor(&graphFault{ReplicatedRoundTripper: original.client, failBarrier: true}, 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var denied vibedb.Cursor
+	if err = p.QueryInto(ctx, []any{"metro", "metro"}, &denied); err == nil {
+		denied.Close()
+		t.Fatal("served a remembered route without a fresh barrier")
+	}
+	g.data = original
+	check("metro", "[1,2,3,4]", 12)
 	check("ferry", "[1,4]", 25)
 	check("bus", "null", -1)
 	server, err := pgwire.NewServerWithBackend(db.session.backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
@@ -439,8 +459,25 @@ func TestLiveRF3Route(t *testing.T) {
 	if got := wireRows(t, msg); len(got) != 1 || len(got[0]) != 2 || got[0][0] != "[1,2,3,4]" || got[0][1] != "12" {
 		t.Fatal(got)
 	}
-	a, _ := splitServices(t, db)
+	a, b := splitServices(t, db)
+	liveExec(t, db, "CREATE TEMP PROPERTY GRAPH short_legs VERTEX TABLES (cities) EDGE TABLES (services WHERE mode IN ('metro','bus') AND minutes <= 10 SOURCE KEY (origin) REFERENCES cities DESTINATION KEY (destination) REFERENCES cities)")
+	edges := func(name, want string) {
+		t.Helper()
+		var rows vibedb.Cursor
+		if err := db.QueryInto(ctx, "SELECT graph_path('"+name+"',1,4,'minutes'),graph_edges('"+name+"',1,4,'minutes')", nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() || string(rows.Cell(1).JSON()) != want {
+			t.Fatal(rows.Cell(1).String(), want)
+		}
+	}
+	edges("short_legs", fmt.Sprintf("[%d,%d,300]", a, b))
+	edges("rail", fmt.Sprintf("[%d,%d,300]", a, b))
+	edges("rail", fmt.Sprintf("[%d,%d,300]", a, b))
 	liveExec(t, db, fmt.Sprintf("UPDATE services SET destination=3,minutes=10,mode='bus' WHERE id=%d", a))
+	edges("rail", fmt.Sprintf("[%d,300]", a))
+	edges("short_legs", fmt.Sprintf("[%d,300]", a))
 	check("metro", "null", -1)
 	var rows vibedb.Cursor
 	if err := db.QueryInto(ctx, "SELECT graph_path('rail',1,4,'minutes'),graph_cost('rail',1,4,'minutes'),graph_path('rail',1,4)", nil, &rows); err != nil {
@@ -453,7 +490,13 @@ func TestLiveRF3Route(t *testing.T) {
 }
 
 func BenchmarkLiveRF3Route(b *testing.B) {
-	db := liveAirport(b)
+	benchmarkRF3Route(b, false, false)
+}
+func BenchmarkLiveRF3RouteAuthority(b *testing.B)         { benchmarkRF3Route(b, true, false) }
+func BenchmarkLiveRF3RouteChanging(b *testing.B)          { benchmarkRF3Route(b, false, true) }
+func BenchmarkLiveRF3RouteChangingAuthority(b *testing.B) { benchmarkRF3Route(b, true, true) }
+func benchmarkRF3Route(b *testing.B, authority, changing bool) {
+	db := liveAirport(b, authority)
 	ctx := b.Context()
 	p, err := db.Prepare(ctx, airportSQL)
 	if err != nil {
@@ -463,13 +506,22 @@ func BenchmarkLiveRF3Route(b *testing.B) {
 	var rows vibedb.Cursor
 	args := []any{"metro", "metro"}
 	run := func() {
+		want, minutes := "[1,2,3,4]", int64(12)
+		if changing {
+			if args[0] == "metro" {
+				args[0], args[1] = "ferry", "ferry"
+				want, minutes = "[1,4]", 25
+			} else {
+				args[0], args[1] = "metro", "metro"
+			}
+		}
 		if err := p.QueryInto(ctx, args, &rows); err != nil {
 			b.Fatal(err)
 		}
-		if !rows.Next() || string(rows.Cell(0).Payload()) != "[1,2,3,4]" {
+		if !rows.Next() || string(rows.Cell(0).Payload()) != want {
 			b.Fatal("bad path")
 		}
-		if n, ok := rows.Cell(1).Int64(); !ok || n != 12 {
+		if n, ok := rows.Cell(1).Int64(); !ok || n != minutes {
 			b.Fatal(n)
 		}
 		if err := rows.Close(); err != nil {
@@ -480,5 +532,29 @@ func BenchmarkLiveRF3Route(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		run()
+	}
+}
+
+// The fixture never restarts or suspends. This clock is for comparing
+// real quorum exchanges in a single process, not deployment qualification.
+type graphBenchClock struct{ start time.Time }
+
+func (c graphBenchClock) Now() (time.Duration, error) { return time.Since(c.start), nil }
+func configureGraphAuthority(t testing.TB, members [3]*raftmember.Runtime) {
+	policy := raftauthority.ReadAuthorityPolicy{Enabled: true, PolicyVersion: 1, MaxGrant: time.Second, ClockRatePPM: 100000, RoundingMargin: time.Millisecond, Voters: []uint64{1, 2, 3}}
+	var boots [3]uint64
+	for i, m := range members {
+		boots[i] = m.Identity().NodeIncarnation
+		policy.Capabilities = append(policy.Capabilities, raftauthority.VoterCapability{MemberID: uint64(i + 1), PolicyVersion: 1, Enabled: true})
+	}
+	for _, m := range members {
+		if err := m.ConfigureReadAuthority(raftmember.ReadAuthorityOptions{Policy: policy, Clock: raftauthority.NewCheckedClock(graphBenchClock{time.Now()}), LeaderIncarnation: func(id uint64) (uint64, bool, error) {
+			if id == 0 || id > 3 {
+				return 0, false, nil
+			}
+			return boots[id-1], true, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

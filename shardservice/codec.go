@@ -69,6 +69,7 @@ const (
 	readAsOfMarker        = 0xeb
 	graphReadMarker       = 0xec
 	graphProjectionMarker = 0xed
+	graphEdgeMarker       = 0xee
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -1126,6 +1127,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 				return 0, err
 			}
 		}
+		if g.Blocks || g.Edge != 0 || len(g.Predicate) > 0 {
+			if err := add(1 + 4 + 4 + len(g.Predicate)); err != nil {
+				return 0, err
+			}
+		}
 		if err := add(1 + 4 + 4 + 8 + 4 + len(g.IDs) + 4 + len(g.Start)); err != nil {
 			return 0, err
 		}
@@ -1977,6 +1983,15 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 			e.u32(uint32(g.Weight)<<16 | uint32(g.Filter))
 			e.bytes(g.Value)
 		}
+		if g.Blocks || g.Edge != 0 || len(g.Predicate) > 0 {
+			e.u8(graphEdgeMarker)
+			field := uint32(g.Edge)
+			if g.Blocks {
+				field |= 1 << 16
+			}
+			e.u32(field)
+			e.bytes(g.Predicate)
+		}
 	}
 	return e.err
 }
@@ -2338,6 +2353,16 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			}
 			g.Weight, g.Filter = uint16(cols>>16), uint16(cols)
 			g.Value = d.slice()
+		}
+		if len(d.b) != 0 && d.b[0] == graphEdgeMarker {
+			d.u8()
+			edge := d.u32()
+			g.Blocks = edge&(1<<16) != 0
+			g.Edge = uint16(edge)
+			g.Predicate = d.slice()
+			if edge>>17 != 0 || edge == 0 && len(g.Predicate) == 0 {
+				return errBadGraphRead
+			}
 		}
 		if d.bad() || uint32(g.Relation) != id || !validGraphRead(req) {
 			return errBadGraphRead

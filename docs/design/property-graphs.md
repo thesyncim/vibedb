@@ -64,13 +64,25 @@ holds both arrays. Budget 12 bytes per slot plus both arrays' old storage
 during growth. In memory, the search uses the outgoing foreign-key lookup.
 For a file, keep a single-column exact index on the source.
 
-[`graph_path` and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)
+[`graph_path`, `graph_edges` and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)
 use a [sparse Dijkstra search](../../internal/graphwalk/routes.go).
 Each reserved vertex slot costs 36 bytes including heap and hash offsets.
+Requesting edge IDs adds eight bytes per slot for the incoming service key.
 Growth temporarily retains the previous arrays. Reconstruct the path by
 following predecessors, then reuse the heap buffer for the output IDs.
 A matching cost projection can reuse that result until the next different
 route query or the end of the statement.
+
+### Reuse a short route safely
+
+A gateway session can keep one validated answer with up to 32 stops,
+192 bytes of route arguments and eight groups. These bounds only limit
+reuse. A graph with a declared predicate always walks again.
+
+For the same route, catalog and authority, the gateway obtains fresh
+read barriers in parallel for the groups it visited. If all their indexes
+are unchanged, the old answer was valid when this statement began.
+A change forces a new walk. A failed barrier fails the query.
 
 ### Read replicated indexes today
 
@@ -89,8 +101,8 @@ source index change in the same replicated apply step.
    reply is incomplete, its trailer identifies the completed sources and
    the first unread edge key. Copy that key before reusing the reply.
 4. For unit costs, check for the destination before adding neighbors.
-   Wide batches can use NEON or AVX2. For weighted routes, relax each
-   matching edge. A direct connection can still cost more than a detour.
+   Wide batches can use NEON or AVX2. For weighted routes, skip blocks of eight
+   weights only if every edge exceeds the remaining cost bound. A direct connection can still cost more than a detour.
 5. Check the read point before returning. Every probe of a group,
    including continuations, must observe the same applied index.
    The first read of each group establishes its index by quorum. Later
@@ -153,8 +165,8 @@ height or reservation before publishing anything.
 
 Move the visited set to its owners. Batch each search level by shard and
 deduplicate arrivals there. Choose sparse IDs or bitmaps by encoded size.
-The gateway currently holds the predecessor map. Returning a row per
-step with the edge key would also distinguish parallel services.
+The gateway currently holds the predecessor map. Use `graph_edges` to
+distinguish parallel services.
 Multiple element tables would require qualified IDs.
 
 A prepared plan would record directions and required indexes and

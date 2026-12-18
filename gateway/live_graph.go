@@ -31,6 +31,7 @@ func (s *postgresSession) graphBudget() int64 {
 }
 
 type liveGraphPlan struct {
+	edgeKey         string
 	definition      driver.SessionGraphDefinition
 	vertices, edges graphwalk.Probe
 	generation      uint64
@@ -44,6 +45,7 @@ type liveGraphPlan struct {
 // The cached plan contains routes and column paths only. No data snapshot or
 // adjacency survives the statement.
 type liveGraphCatalog struct {
+	answer         graphAnswer
 	s              *postgresSession
 	data           *ReplicatedExecutor
 	names          map[string]driver.SessionGraphDefinition
@@ -136,6 +138,8 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 	}
 	p.vertices = graphwalk.Probe{Relation: uint16(p.vertex.profile.Relation), SchemaHash: vSchema.Hash}
 	p.edges = graphwalk.Probe{Relation: uint16(p.edge.profile.Relation), SchemaHash: eSchema.Hash, Source: uint16(source + 1), Target: uint16(target + 1)}
+	p.edgeKey = e.PrimaryKey
+	p.edges.Predicate = byteview.Bytes(d.Predicate)
 	p.definition, p.generation = d, snap.Generation()
 	if p.vertex.manifest == nil || p.edge.manifest == nil {
 		return p, ErrReplicatedRoute
@@ -199,6 +203,7 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 		if err != nil {
 			return nil, err
 		}
+		g.answer.ready = false
 		g.plan = p
 	}
 	if cap(g.applied) < len(g.plan.groups) {
@@ -234,6 +239,7 @@ func (g *liveGraphCatalog) charge(frontier int64) error {
 func (g *liveGraphCatalog) finish() {
 	g.lease.release()
 	g.lease = catalogLease{}
+	g.answer.pending, g.answer.used = false, false
 	g.active = ""
 	g.result.Trim()
 	g.frontier.Finish()
@@ -246,7 +252,7 @@ func (g *liveGraphCatalog) finish() {
 // report a negative traversal or emit a partial scalar on a failed check.
 func (g *liveGraphCatalog) validate(ctx context.Context) error {
 	for i, old := range g.applied {
-		if old == 0 || i == g.last {
+		if old == 0 || i == g.last || g.answer.used && g.last < 0 {
 			continue
 		}
 		now, err := g.data.replicatedReadBarrier(ctx, g.plan.groups[i], g.req.Authority, false)
@@ -260,10 +266,20 @@ func (g *liveGraphCatalog) validate(ctx context.Context) error {
 	if g.s.backend.Executor.catalog.Current() != g.lease.snapshot {
 		return ErrStaleGeneration
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if g.answer.pending {
+		g.answer.ready = true
+	}
+	return nil
 }
 
 func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Probe) (graphwalk.Page, error) {
+	if g.answer.used {
+		g.answer.used = false
+		g.answer.ready = false
+	}
 	if g.s.flag.Canceled() {
 		return graphwalk.Page{}, query.ErrCanceled
 	}
@@ -488,13 +504,25 @@ func (g *liveGraphCatalog) expand(ctx context.Context, i int, probe graphwalk.Pr
 // Distance. Each probe expands one settled vertex, across all edge owners.
 func (g *liveGraphCatalog) Route(ctx context.Context, q graphwalk.Route) ([]uint32, int64, bool, error) {
 	schema := g.lease.snapshot.declaredTableSchema(g.plan.definition.Edges)
-	p, err := driver.GraphProjection(schema, q)
+	p, err := driver.GraphProjection(schema, q, g.plan.edgeKey)
 	if err != nil {
 		return nil, 0, false, err
 	}
+	if hit, err := g.repeat(ctx, q); err != nil {
+		return nil, 0, false, err
+	} else if hit {
+		a := &g.answer
+		return a.path[:a.n], a.cost, a.n != 0, nil
+	}
+	p.Blocks = p.Weight != 0
+	p.Predicate = g.plan.edges.Predicate
 	g.projection = p
 	defer func() { g.projection = graphwalk.Projection{}; g.req.GraphRead = graphwalk.Probe{} }()
-	return g.frontier.Search(ctx, g, q)
+	path, cost, found, err := g.frontier.Search(ctx, g, q)
+	if err == nil {
+		g.remember(q, path, cost)
+	}
+	return path, cost, found, err
 }
 
 func (g *liveGraphCatalog) ExpandRoute(ctx context.Context, id uint32) error {

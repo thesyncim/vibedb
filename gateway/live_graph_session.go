@@ -92,8 +92,10 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 		if g != nil {
 			if _, ok := g.names[drop.Name]; ok {
 				delete(g.names, drop.Name)
+				g.answer.ready = false
 				g.plan = liveGraphPlan{}
 				if len(g.names) == 0 {
+					s.liveGraphs.close()
 					s.liveGraphs = nil
 				}
 				return r, nil
@@ -129,6 +131,7 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 	if err != nil {
 		return r, err
 	}
+	g.answer.ready = false
 	g.plan = plan
 	g.names[d.Name] = d
 	s.liveGraphs = g

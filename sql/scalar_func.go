@@ -110,6 +110,9 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "format_type", true
 		}
 	case 'g':
+		if equalFoldASCII(s, "graph_edges") {
+			return "graph_edges", true
+		}
 		if equalFoldASCII(s, "graph_path") {
 			return "graph_path", true
 		}

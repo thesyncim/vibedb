@@ -17,6 +17,7 @@ import (
 var ErrGraphLimit = graphwalk.ErrLimit
 
 type graphWalk struct {
+	edgeKey         string
 	schema          *store.Schema
 	projection      graphwalk.Projection
 	routing         bool
@@ -101,6 +102,11 @@ func (w *graphWalk) step() error {
 }
 
 func (w *graphWalk) accept(doc []byte) error {
+	if w.graph.Predicate != "" {
+		if ok, err := w.graph.filter.match(doc, w.budget); err != nil || !ok {
+			return err
+		}
+	}
 	if w.routing {
 		weight, ok, err := projectEdge(w.schema, w.projection, doc)
 		if err != nil || !ok {
@@ -110,7 +116,11 @@ func (w *graphWalk) accept(doc []byte) error {
 		if err != nil {
 			return err
 		}
-		return w.Frontier.Relax(id, weight)
+		edge, err := graphEdgeID(w.schema, w.projection.Edge, doc)
+		if err != nil {
+			return err
+		}
+		return w.Frontier.RelaxEdge(id, weight, edge)
 	}
 	target := &w.graph.to
 	if w.incoming {

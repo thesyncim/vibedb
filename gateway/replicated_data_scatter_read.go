@@ -241,15 +241,17 @@ func (t *scatterBatchTask) run() {
 	}
 }
 
+type scatterWork interface{ run() }
+
 type scatterWorkerPool struct {
-	tasks chan *scatterBatchTask
+	tasks chan scatterWork
 }
 
 var globalScatterWorkerPool = scatterWorkerPool{
-	tasks: make(chan *scatterBatchTask),
+	tasks: make(chan scatterWork),
 }
 
-func (p *scatterWorkerPool) workerLoop(initial *scatterBatchTask) {
+func (p *scatterWorkerPool) workerLoop(initial scatterWork) {
 	initial.run()
 	timer := time.NewTimer(250 * time.Millisecond)
 	defer timer.Stop()
@@ -270,7 +272,7 @@ func (p *scatterWorkerPool) workerLoop(initial *scatterBatchTask) {
 	}
 }
 
-func (p *scatterWorkerPool) submit(task *scatterBatchTask) {
+func (p *scatterWorkerPool) submit(task scatterWork) {
 	select {
 	case p.tasks <- task:
 	default:

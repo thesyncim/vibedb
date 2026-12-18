@@ -461,6 +461,7 @@ func cloneShardRequest(request *ShardRequest) *ShardRequest {
 	clone := *request
 	clone.SQL = strings.Clone(request.SQL)
 	clone.GraphRead.IDs = slices.Clone(request.GraphRead.IDs)
+	clone.GraphRead.Predicate = slices.Clone(request.GraphRead.Predicate)
 	clone.GraphRead.Value = slices.Clone(request.GraphRead.Value)
 	clone.GraphRead.Start = slices.Clone(request.GraphRead.Start)
 	clone.Distribution = distribution.DistributionName(strings.Clone(string(request.Distribution)))

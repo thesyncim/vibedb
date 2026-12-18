@@ -396,7 +396,7 @@ metro path and its cost, bind both filter values, then check the returned
 IDs and 12-minute total on every iteration.
 
 ```sh
-GOEXPERIMENT=simd go test -p 1 . ./gateway -run '^$' -bench '^Benchmark(AirportRoute|LiveRF3Route)$' -benchmem -benchtime=1000x -count=3
+GOEXPERIMENT=simd go test -p 1 . ./gateway -run '^$' -bench '^Benchmark(AirportRoute|GraphEdgePredicates|LiveRF3Route.*)$' -benchmem -benchtime=5000x
 ```
 
 `AirportRoute` covers memory, file and native TCP sessions. `LiveRF3Route`
@@ -404,24 +404,38 @@ places metro legs on two different owners. All three replicated groups
 run on one host. Its allocation counts include quorum work, unlike the
 isolated shard benchmark. Both exclude database creation and preparation.
 
-One 1,000-iteration run on an Apple M4 Max with Go 1.27.0 and
-`GOEXPERIMENT=simd` measured the following warm queries. The RF3 number
-includes Raft traffic on the same host. It cannot predict cross-host latency.
+The changing case alternates ferry and metro to force a new search.
+Repeated queries validate one saved answer against fresh group barriers.
+The authority variants enable quorum grants with a single-process test
+clock. The default uses ReadIndex. Both include Raft activity.
+`GraphEdgePredicates` uses a separate rail fixture with a range predicate
+and returns service IDs and cost.
 
-| Airport query | Time per query | Bytes per query | Allocations per query |
+One 5,000-iteration run on an Apple M4 Max with Go 1.27.0 and
+`GOEXPERIMENT=simd` measured these warm queries. RF3 timing varies widely
+with host load. These measurements cannot predict cross-host latency.
+
+| Query | Time per query | Bytes per query | Allocations per query |
 | --- | ---: | ---: | ---: |
-| Memory | 2.48 µs | 0 | 0 |
-| File | 6.51 µs | 0 | 0 |
-| Native TCP to memory | 31.93 µs | 0 | 0 |
-| Native TCP to file | 30.14 µs | 0 | 0 |
-| Live RF3 | 855.05 µs | 25,443 | 320 |
+| Memory | 3.80 µs | 0 | 0 |
+| File | 7.90 µs | 0 | 0 |
+| Native TCP to memory | 27.86 µs | 0 | 0 |
+| Native TCP to file | 37.82 µs | 0 | 0 |
+| Rail predicate and edge IDs, memory | 13.12 µs | 0 | 0 |
+| Rail predicate and edge IDs, file | 68.19 µs | 0 | 0 |
+| RF3 repeated | 619.82 µs | 15,218 | 191 |
+| RF3 changing | 1,364.57 µs | 25,382 | 319 |
+| RF3 repeated with read authority | 284.02 µs | 136 | 1 |
+| RF3 changing with read authority | 1,024.63 µs | 370 | 3 |
 
 For a CPU comparison, run the next command with `simd` and `nosimd`.
 The target is the last of 1,024 neighbors. This measures a unit-cost
 route over one packed page, excluding transport and index reads.
+The weighted benchmark measures the best case for pruning, with all
+1,024 weights above an established bound.
 
 ```sh
-GOEXPERIMENT=simd go test ./internal/graphwalk -bench '^BenchmarkRoutePage$' -benchmem -count=4
+GOEXPERIMENT=simd go test ./internal/graphwalk -bench '^Benchmark(RoutePage|WeightPruning)$' -benchmem -count=4
 ```
 
 ### Separate consensus, encoding and traversal

@@ -137,8 +137,16 @@ inclusive resume key. The optional `0xed` extension adds weight and filter
 ordinals (two u16s) and a length-prefixed text value. Ordinals start at
 one. Zero omits that field. Upgrade shard readers before sending extensions.
 
-The response is one bytea cell. IDs are little-endian u32 values. For
-weighted reads each ID is followed by its little-endian u64 weight.
+Optional marker `0xee` follows the projection if present. Its u32 holds
+the edge key ordinal in bits 0–15 and the grouped weight flag in bit 16.
+Higher bits are reserved. A length-prefixed predicate follows, either empty
+or the table alias, one NUL byte and the SQL expression.
+
+The response is one bytea cell. Each record starts with a little-endian
+u32 destination. An ungrouped weight adds a little-endian u64, followed
+by the optional signed little-endian i64 edge key. In grouped mode each
+block of up to eight records starts with all its weights, then the
+destinations with their optional keys. Only the last block can be short.
 A resume key and little-endian u32 trailer follow the records. The
 low 16 bits give the key length and the high 16 bits count completed
 sources. See the [page decoder](../../internal/graphwalk/probe.go).

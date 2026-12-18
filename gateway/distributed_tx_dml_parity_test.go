@@ -34,6 +34,7 @@ import (
 )
 
 type liveRF3BundleShardSpec struct {
+	readAuthority bool
 	dist          distribution.DistributionName
 	shard         distribution.ShardID
 	allocGen      uint64
@@ -200,6 +201,9 @@ func startLiveRF3BundleShardGroup(
 		runtimes[member] = rt
 		g.bases[member] = base
 		reads[member] = apply
+	}
+	if spec.readAuthority {
+		configureGraphAuthority(t, runtimes)
 	}
 	g.group = runtimes[0].Identity().Group
 

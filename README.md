@@ -48,8 +48,9 @@ stand for Harbor, Market, Central and Airport.
 
 ```sql
 SELECT graph_path('airport', 1, 4, 'minutes') AS stops,
+       graph_edges('airport', 1, 4, 'minutes') AS services,
        graph_cost('airport', 1, 4, 'minutes') AS minutes;
--- [1,2,3,4]   12
+-- [1,2,3,4]   [10,20,30]   12
 
 UPDATE legs SET destination = 3, mode = 'bus', minutes = 10 WHERE id = 10;
 SELECT graph_path('airport', 1, 4, 'minutes');                   -- [1,3,4]

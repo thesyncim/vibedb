@@ -156,6 +156,7 @@ func (s *postgresSession) closeTempSession() {
 
 // DiscardTemp implements pgwire.BackendSessionTempDiscarder for DISCARD ALL.
 func (s *postgresSession) DiscardTemp() {
+	s.liveGraphs.close()
 	s.liveGraphs = nil
 	if s.tempSession != nil {
 		s.tempSession.DiscardTemp()

@@ -867,12 +867,12 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
 		switch expr.Value.Text {
-		case "graph_path", "graph_cost", "graph_distance", "graph_reachable", "graph_node_count":
+		case "graph_edges", "graph_path", "graph_cost", "graph_distance", "graph_reachable", "graph_node_count":
 			want := 2
 			if expr.Value.Text == "graph_node_count" {
 				want = 0
 			}
-			if expr.Value.Text == "graph_path" || expr.Value.Text == "graph_cost" {
+			if expr.Value.Text == "graph_edges" || expr.Value.Text == "graph_path" || expr.Value.Text == "graph_cost" {
 				if len(argNodes) < 3 || len(argNodes) > 6 {
 					return 0, fmt.Errorf("%w: %s expects a graph, two IDs, optional weight and optional filter pair", ErrScalarType, expr.Value.Text)
 				}
@@ -897,6 +897,9 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			// 32- and 64-bit targets. Only the binding changes at execution.
 			if r.extState == nil {
 				r.extState = new(extEvalState)
+			}
+			if expr.Value.Text == "graph_edges" {
+				r.extState.graphEdges = true
 			}
 		default:
 			if maybeExtOrCustomFuncName(expr.Value.Text) {

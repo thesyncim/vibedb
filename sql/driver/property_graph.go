@@ -19,6 +19,7 @@ import (
 type propertyGraph struct {
 	SessionGraphDefinition
 	from, to vibejson.CompiledPointer
+	filter   graphPredicate
 }
 
 type sessionGraphs struct {
@@ -110,7 +111,7 @@ func (c *conn) execSessionGraph(ctx context.Context, tree *sqlast.Statement) (re
 // SessionGraphDefinition owns the graph name, table names and canonical
 // field paths. It does not retain the parser or its SQL buffer.
 type SessionGraphDefinition struct {
-	Name, Vertices, Edges, VertexKey, EdgeKey, Source, Target string
+	Name, Vertices, Edges, VertexKey, EdgeKey, Source, Target, Predicate string
 }
 
 // DescribeSessionGraph validates the shared table graph grammar. A gateway
@@ -121,9 +122,9 @@ func DescribeSessionGraph(d *sqlast.CreatePropertyGraphStmt) (SessionGraphDefini
 		return def, errors.New("vibedb: a session graph requires one vertex table and one edge table without options")
 	}
 	v, e := &d.VertexTables[0], &d.EdgeTables[0]
-	if v.Where != nil || e.Where != nil || len(v.Labels)+len(e.Labels) != 0 || e.ValidFrom != "" ||
+	if v.Where != nil || len(v.Labels)+len(e.Labels) != 0 || e.ValidFrom != "" ||
 		len(v.Key) > 1 || len(e.Key) > 1 || len(e.Source.Key) != 1 || len(e.Destination.Key) != 1 {
-		return def, errors.New("vibedb: a session graph requires unfiltered tables with scalar keys and default labels")
+		return def, errors.New("vibedb: a session graph requires unfiltered vertices with scalar keys and default labels")
 	}
 	vertexKey := v.Key
 	for _, ep := range []*sqlast.PropertyGraphEndpoint{&e.Source, &e.Destination} {
@@ -159,7 +160,11 @@ func DescribeSessionGraph(d *sqlast.CreatePropertyGraphStmt) (SessionGraphDefini
 	vStart := len(d.Name)
 	eStart := vStart + len(v.Table)
 	pathStart := eStart + len(e.Table)
-	return SessionGraphDefinition{
+	var predicate string
+	if e.Where != nil {
+		predicate = e.Alias + "\x00" + e.WhereSQL
+	}
+	return SessionGraphDefinition{Predicate: predicate,
 		Name: owned[:vStart], Vertices: owned[vStart:eStart], Edges: owned[eStart:pathStart],
 		VertexKey: owned[pathStart:ends[0]], EdgeKey: owned[ends[0]:ends[1]],
 		Source: owned[ends[1]:ends[2]], Target: owned[ends[2]:ends[3]],
@@ -172,6 +177,9 @@ func newPropertyGraph(d *sqlast.CreatePropertyGraphStmt) (*propertyGraph, error)
 		return nil, err
 	}
 	p := &propertyGraph{SessionGraphDefinition: def}
+	if err = p.filter.prepare(def.Predicate); err != nil {
+		return nil, err
+	}
 	if p.from, err = vibejson.CompilePointer(p.Source); err != nil {
 		return nil, err
 	}
@@ -270,6 +278,7 @@ func (g *sessionGraphs) finish() {
 		w.row = nil
 	}
 	w.schema = nil
+	w.edgeKey = ""
 	w.Frontier.Finish()
 	w.graph = nil
 	if cap(w.masks) > 1024 {
@@ -302,6 +311,7 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 			if uint64(v.rows.count) > math.MaxUint32 {
 				return ErrGraphLimit
 			}
+			w.edgeKey = e.meta.PrimaryKey
 			w.schema = e.schema
 			w.vertices, w.edges, w.indexes = v, e, indexes
 			w.count = uint32(v.rows.count)
@@ -344,6 +354,7 @@ func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) er
 	if !read {
 		return nil
 	}
+	w.edgeKey = e.meta.PrimaryKey
 	w.schema = e.schema
 	if tx := c.tx; tx != nil {
 		vt, et := tx.tables[p.Vertices], tx.tables[p.Edges]

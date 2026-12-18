@@ -12,6 +12,7 @@ import (
 // statement storage and must be released when the read cut ends.
 type Route struct {
 	Src, Dst              uint32
+	Edges                 bool
 	Weight, Filter, Value string
 }
 
@@ -24,6 +25,7 @@ type label struct {
 // with parallel services. After the search the heap doubles as path storage.
 type routeState struct {
 	labels        []label
+	edges         []int64
 	slots, heap   []uint32
 	current       uint32
 	target        uint32 // one-based offset of best destination label
@@ -32,7 +34,7 @@ type routeState struct {
 	cached, found bool
 }
 
-func (r *routeState) bytes() int64 { return 36 * int64(cap(r.labels)) }
+func (r *routeState) bytes() int64 { return 36*int64(cap(r.labels)) + 8*int64(cap(r.edges)) }
 
 // Finish releases borrowed inputs and oversized buffers at statement end.
 func (w *Frontier) Finish() {
@@ -60,6 +62,9 @@ func (w *Frontier) growRoutes() error {
 		return ErrLimit
 	}
 	peak := r.bytes() + 36*int64(n)
+	if r.last.Edges {
+		peak += 8 * int64(n)
+	}
 
 	if w.Limit >= 0 && peak > w.Limit {
 		return ErrLimit
@@ -75,6 +80,13 @@ func (w *Frontier) growRoutes() error {
 	labels := make([]label, len(r.labels), n)
 	copy(labels, r.labels)
 	r.labels = labels
+	if r.last.Edges {
+		edges := make([]int64, n)
+		copy(edges, r.edges)
+		r.edges = edges
+	} else {
+		r.edges = nil
+	}
 	block := make([]uint32, 3*n)
 	copy(block, r.heap)
 	r.heap = block[:len(r.heap):n]
@@ -123,7 +135,15 @@ func (r *routeState) pop() uint32 {
 
 // Relax is called only while expanding a settled vertex. Nonnegative
 // weights and hop ordering ensure its parent can never change again.
-func (w *Frontier) Relax(id uint32, weight uint64) error {
+func (w *Frontier) Relax(id uint32, weight uint64) error { return w.RelaxEdge(id, weight, 0) }
+
+// RouteEdge returns the incoming edge of a vertex in the last path.
+func (w *Frontier) RouteEdge(i int) int64 {
+	r := &w.routes
+	return r.edges[r.slots[r.bucket(r.heap[i])]-1]
+}
+
+func (w *Frontier) RelaxEdge(id uint32, weight uint64, edge int64) error {
 	r := &w.routes
 	var hops uint32
 	cost := weight
@@ -160,7 +180,10 @@ func (w *Frontier) Relax(id uint32, weight uint64) error {
 			return nil
 		}
 		if cost == l.cost && hops == l.hops {
-			if r.labels[r.current].id < r.labels[l.parent].id {
+			if r.labels[r.current].id < r.labels[l.parent].id || r.last.Edges && r.current == l.parent && edge < r.edges[slot-1] {
+				if r.last.Edges {
+					r.edges[slot-1] = edge
+				}
 				r.labels[slot-1].parent = r.current
 			}
 			return nil
@@ -168,6 +191,9 @@ func (w *Frontier) Relax(id uint32, weight uint64) error {
 	}
 	if id == r.last.Dst {
 		r.target = slot
+	}
+	if r.last.Edges {
+		r.edges[slot-1] = edge
 	}
 	l := &r.labels[slot-1]
 	l.cost, l.parent, l.hops = cost, r.current, hops
@@ -185,19 +211,45 @@ func (w *Frontier) RelaxPage(data []byte, weighted bool) (bool, error) {
 	if weighted {
 		width = 12
 	}
+	if r.last.Edges {
+		width += 8
+	}
 	if len(data)%width != 0 {
 		return false, ErrPage
 	}
-	if !weighted && Contains(data, r.last.Dst) {
+	if !weighted && !r.last.Edges && Contains(data, r.last.Dst) {
 		return true, w.Relax(r.last.Dst, 1)
 	}
-	for ; len(data) > 0; data = data[width:] {
-		weight := uint64(1)
-		if weighted {
-			weight = binary.LittleEndian.Uint64(data[4:])
+	for len(data) > 0 {
+		if weighted && r.target != 0 && len(data) >= 8*width {
+			bound := r.labels[r.target-1].cost - r.labels[r.current].cost
+			if bound < math.MaxInt64 {
+				data = data[skipWeights(data, int64(bound), 8*width):]
+				if len(data) == 0 {
+					break
+				}
+			}
 		}
-		if err := w.Relax(binary.LittleEndian.Uint32(data), weight); err != nil {
-			return false, err
+		n := min(8, len(data)/width)
+		var costs []byte
+		if weighted {
+			costs, data = data[:8*n], data[8*n:]
+		}
+		for i := 0; i < n; i++ {
+			weight := uint64(1)
+			if weighted {
+				weight = binary.LittleEndian.Uint64(costs[i*8:])
+			}
+			id := binary.LittleEndian.Uint32(data)
+			data = data[4:]
+			var edge int64
+			if r.last.Edges {
+				edge = int64(binary.LittleEndian.Uint64(data))
+				data = data[8:]
+			}
+			if err := w.RelaxEdge(id, weight, edge); err != nil {
+				return false, err
+			}
 		}
 	}
 	return false, nil
@@ -219,6 +271,10 @@ func (w *Frontier) Search(ctx context.Context, s Source, q Route) ([]uint32, int
 		return r.heap, r.cost, r.found, nil
 	}
 
+	if q.Edges && len(r.edges) < cap(r.labels) {
+		// Rebuild lazily to honor even a reduced workspace limit.
+		*r = routeState{}
+	}
 	r.cached = false
 	r.last = q
 	r.target = 0

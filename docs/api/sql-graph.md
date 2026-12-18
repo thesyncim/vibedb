@@ -51,7 +51,7 @@ Declare and drop the graph outside a transaction on the same session.
 `DROP PROPERTY GRAPH` removes the name and leaves the rows and indexes
 intact. A file keeps the tables and indexes across restarts. Recreate
 the temporary binding on each new session. Persistent graph DDL, labels,
-filters in the declaration, composite vertex keys and multiple element
+vertex filters, composite vertex keys and multiple element
 tables are unsupported.
 
 Use a literal graph name and a standalone scalar `SELECT` over one session
@@ -83,6 +83,7 @@ The numbers in a path are the primary keys from `stops`, in travel order.
 | --- | --- | --- |
 | Fewest legs | `graph_path('airport', 1, 4)` | `[1,4]` |
 | Fastest route | `graph_path('airport', 1, 4, 'minutes')` | `[1,2,3,4]` |
+| Services to board | `graph_edges('airport', 1, 4, 'minutes')` | `[10,20,30]` |
 | Total travel time | `graph_cost('airport', 1, 4, 'minutes')` | `12` |
 | Fewest metro legs | `graph_cost('airport', 1, 4, 'mode', 'metro')` | `3` |
 | Fastest ferry trip | `graph_cost('airport', 1, 4, 'minutes', 'mode', 'ferry')` | `25` |
@@ -104,13 +105,37 @@ schedule calculations.
 
 `graph_path` returns a JSON array of vertex IDs. Ties favor fewer legs,
 then the smaller predecessor ID working back from the destination.
-Parallel edges can produce the same vertex list. The result omits edge IDs.
+Use `graph_edges` with the same arguments to get the corresponding JSON
+array of service IDs. This requires an integer primary key on the edge
+table. Each entry connects two consecutive stops. Among equally good
+parallel services the smaller signed edge ID wins. A trip from an existing
+stop to itself has no legs, so `graph_edges` returns `[]`.
 An existing stop to itself returns a one-element path and zero cost.
 Missing endpoints, unreachable routes and NULL inputs return SQL NULL.
 
 These functions require a live table graph. Use `graph_distance` for
 a hop count alone. It uses a smaller workspace and can batch sources
 on replicated reads.
+
+### Filter services by more than one condition
+
+To exclude ferries and long legs from every walk, put a row predicate
+before `SOURCE KEY`. Run this after restoring weekday service.
+
+```sql
+CREATE TEMP PROPERTY GRAPH short_legs
+    VERTEX TABLES (stops)
+    EDGE TABLES (legs WHERE mode IN ('bus', 'metro') AND minutes <= 10
+                      SOURCE KEY (origin) REFERENCES stops
+                      DESTINATION KEY (destination) REFERENCES stops);
+SELECT graph_edges('short_legs', 1, 4, 'minutes');  -- [10,20,30]
+```
+
+Only rows where the expression evaluates to true participate. Use scalar
+SQL expressions over the edge row. The declaration cannot take parameters
+or subqueries. You can still bind the additional exact text filter in a
+prepared route query. In a cluster each owner evaluates the predicate
+before sending neighbors to the gateway.
 
 ## Read live replicated edges
 
@@ -126,7 +151,7 @@ transactions, follower reads and historical reads cannot run a live walk.
 The gateway routes the endpoint checks by city ID. It sends up to 64 source
 IDs at a time for hop counts. Routes expand one stop at a time across
 all edge shards because a service is placed by service ID. Owners apply
-the filter and return packed destination IDs and any requested weights.
+the filter and return packed destination IDs and any requested weights or edge IDs.
 Later probes must match the group's first quorum-confirmed index. The gateway
 checks that the versions overlap before returning a row. A concurrent commit can cause a serialization
 conflict, even if it touched an unrelated route in the same group. Retry the

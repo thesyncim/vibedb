@@ -7,24 +7,30 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
-// Projection optionally filters by a text value and reads an integer cost.
+// Projection selects edge rows and the fields to return to the gateway.
 type Projection struct {
-	Weight, Filter uint16
-	Value          []byte
+	Blocks               bool // groups of up to eight weights followed by IDs
+	Weight, Filter, Edge uint16
+	Predicate            []byte
+	Value                []byte
 }
 
 func (p Projection) Width() int {
+	n := 4
 	if p.Weight != 0 {
-		return 12
+		n += 8
 	}
-	return 4
+	if p.Edge != 0 {
+		n += 8
+	}
+	return n
 }
 
 // Probe reads one relation at a strong replicated read cut. Field ordinals
 // are one-based in the canonical schema order, fenced by SchemaHash. Zero
 // selects vertex membership or, without IDs, the vertex count. Nonzero
 // Source projects Target for every exact match. IDs and results are packed
-// little-endian uint32s. Weighted results interleave a uint64 after each ID.
+// little-endian uint32s. Blocks packs up to eight weights before their ID records.
 type Probe struct {
 	Projection
 	SchemaHash               uint64
@@ -35,14 +41,17 @@ type Probe struct {
 }
 
 func (p Probe) Present() bool {
-	return p.Weight != 0 || p.Filter != 0 || len(p.Value) != 0 || p.Relation != 0 || p.Source != 0 || p.Target != 0 || p.SchemaHash != 0 || len(p.Start) != 0 || len(p.IDs) != 0
+	return p.Blocks || p.Edge != 0 || len(p.Predicate) > 0 || p.Weight != 0 || p.Filter != 0 || len(p.Value) != 0 || p.Relation != 0 || p.Source != 0 || p.Target != 0 || p.SchemaHash != 0 || len(p.Start) != 0 || len(p.IDs) != 0
 }
 
 func (p Probe) Valid() bool {
+	if p.Blocks && p.Weight == 0 {
+		return false
+	}
 	if p.Relation == 0 || p.SchemaHash == 0 || len(p.IDs)%4 != 0 {
 		return false
 	}
-	if p.Filter == 0 && len(p.Value) != 0 || p.Source == 0 && (p.Weight != 0 || p.Filter != 0) {
+	if p.Filter == 0 && len(p.Value) != 0 || p.Source == 0 && (p.Edge != 0 || len(p.Predicate) > 0 || p.Weight != 0 || p.Filter != 0) {
 		return false
 	}
 	if p.Source == 0 {

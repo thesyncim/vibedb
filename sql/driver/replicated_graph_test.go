@@ -161,6 +161,7 @@ func BenchmarkReplicatedGraphProbe(b *testing.B) {
 	b.Run("weighted", func(b *testing.B) {
 		g := probe
 		g.Weight = g.Target
+		g.Blocks = true
 		g.IDs = binary.LittleEndian.AppendUint32(g.IDs[:0], 0)
 		b.ReportAllocs()
 		for b.Loop() {
@@ -266,5 +267,35 @@ func TestWeightedProbePages(t *testing.T) {
 	g.Weight = 65535
 	if _, err := a.ReadGraphPageInto(t.Context(), cut, g, &work, nil, 24, 8<<20); err == nil {
 		t.Fatal("bad column")
+	}
+}
+
+func TestWeightedBlockContinuation(t *testing.T) {
+	a, cut, g := graphProbeFixture(t, 44)
+	g.Weight, g.Blocks = g.Target, true
+	var work ReplicatedGraphProbe
+	var key [replication.MaxMutationKeyBytes]byte
+	var buf [9 * 12]byte
+	var mask uint64
+	for _, count := range []int{9, 2} {
+		page, err := a.ReadGraphPageInto(t.Context(), cut, g, &work, buf[:0], len(buf), 8<<20)
+		if err != nil || len(page.IDs) != 12*count || (len(page.Next) == 0) != (count == 2) {
+			t.Fatal(page, err)
+		}
+		for d := page.IDs; len(d) > 0; {
+			n := min(8, len(d)/12)
+			for i := range n {
+				id := binary.LittleEndian.Uint32(d[n*8+4*i:])
+				if binary.LittleEndian.Uint64(d[8*i:]) != uint64(id) {
+					t.Fatal("weight mismatch", id)
+				}
+				mask |= 1 << (id - 1)
+			}
+			d = d[12*n:]
+		}
+		g.Start = append(key[:0], page.Next...)
+	}
+	if mask != 0x11111111111 {
+		t.Fatalf("targets %x", mask)
 	}
 }

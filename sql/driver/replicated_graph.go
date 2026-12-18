@@ -14,11 +14,16 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // ReplicatedGraphProbe is single-owner workspace for one leased data cut.
 // Only bounded scratch survives a call, never a snapshot or schema.
 type ReplicatedGraphProbe struct {
+	records       [8 * 12]byte
+	pending       int
+	filter        graphPredicate
+	work          int64
 	projection    graphwalk.Projection
 	index         durable.IndexWorkspace
 	masks         []store.Mask
@@ -57,11 +62,16 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 		p.count++
 		return nil
 	}
+	if len(p.projection.Predicate) > 0 {
+		if ok, err := p.filter.match(doc, p.work); err != nil || !ok {
+			return err
+		}
+	}
 	weight, match, err := projectEdge(p.schema, p.projection, doc)
 	if err != nil || !match {
 		return err
 	}
-	if len(p.out)+p.projection.Width() > p.limit {
+	if len(p.out)+p.pending+p.projection.Width() > p.limit {
 		// Resume at the first unread key, inclusive. The storage iterator
 		// lends the key only until the callback returns.
 		if len(key) == 0 || len(key) > len(p.key) {
@@ -81,9 +91,29 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 	if err != nil {
 		return err
 	}
+	edge, err := graphEdgeID(p.schema, p.projection.Edge, doc)
+	if err != nil {
+		return err
+	}
+	if p.projection.Blocks {
+		p.out = binary.LittleEndian.AppendUint64(p.out, weight)
+		binary.LittleEndian.PutUint32(p.records[p.pending:], id)
+		p.pending += 4
+		if p.projection.Edge != 0 {
+			binary.LittleEndian.PutUint64(p.records[p.pending:], uint64(edge))
+			p.pending += 8
+		}
+		if p.pending == 8*(p.projection.Width()-8) {
+			p.flushRecords()
+		}
+		return nil
+	}
 	p.out = binary.LittleEndian.AppendUint32(p.out, id)
 	if p.projection.Weight != 0 {
 		p.out = binary.LittleEndian.AppendUint64(p.out, weight)
+	}
+	if p.projection.Edge != 0 {
+		p.out = binary.LittleEndian.AppendUint64(p.out, uint64(edge))
 	}
 	return nil
 }
@@ -110,6 +140,13 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	if !validProjection(schema, g.Projection) {
 		return graphwalk.Page{}, errGraphProjection
 	}
+	if len(g.Predicate) > 0 {
+		if err := p.filter.prepare(byteview.String(g.Predicate)); err != nil {
+			return graphwalk.Page{}, err
+		}
+	}
+	p.pending = 0
+	p.work = work
 	p.projection = g.Projection
 	p.schema, p.target = schema, int(g.Target)-1
 	p.ctx, p.cut, p.relation, p.limit = ctx, cut, id, limit
@@ -190,6 +227,7 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 		if len(p.masks) > 0 {
 			p.row, err = snap.RangeMasksBoundsRawBuffer(p.masks, g.Start, nil, p.row, false, p.visit)
 			if err == errPageFull {
+				p.flushRecords()
 				return graphwalk.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
 			}
 			if err != nil {
@@ -198,6 +236,7 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 		}
 		g.Start = nil
 	}
+	p.flushRecords()
 	return graphwalk.Page{IDs: p.out}, nil
 }
 
@@ -227,6 +266,12 @@ func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replic
 		}
 		return "", t.schema, nil
 	}
+	if g.Edge != 0 {
+		f, ok := t.schema.FieldAt(int(g.Edge) - 1)
+		if !ok || f.Path != t.meta.PrimaryKey {
+			return "", nil, ErrReplicatedApplyMismatch
+		}
+	}
 	from, ok := t.schema.FieldAt(int(g.Source) - 1)
 	to, found := t.schema.FieldAt(int(g.Target) - 1)
 	if ok && found && from.Required && to.Required && from.Types == store.SchemaInteger && to.Types == store.SchemaInteger {
@@ -237,4 +282,11 @@ func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replic
 		}
 	}
 	return "", nil, ErrReplicatedApplyMismatch
+}
+
+func (p *ReplicatedGraphProbe) flushRecords() {
+	if p.pending != 0 {
+		p.out = append(p.out, p.records[:p.pending]...)
+		p.pending = 0
+	}
 }

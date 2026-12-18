@@ -32,7 +32,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 		return TypeNumber
 	case "graph_reachable", "starts_with", "regexp_like", "pg_table_is_visible", "pg_input_is_valid":
 		return TypeBool
-	case "graph_path", "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
+	case "graph_edges", "graph_path", "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
 		"to_json", "to_jsonb", "json_extract_path", "jsonb_extract_path",
 		"json_strip_nulls", "jsonb_strip_nulls", "jsonb_set", "json_set", "string_to_array",
 		"current_schemas":
@@ -169,7 +169,7 @@ func (r *statementScalar) evalFunc(
 		return arenaStringValue(arena, start), nil
 	case "pi":
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Pi)}, nil
-	case "graph_cost", "graph_path", "graph_distance", "graph_node_count", "graph_reachable":
+	case "graph_cost", "graph_edges", "graph_path", "graph_distance", "graph_node_count", "graph_reachable":
 		return r.graphValue(name, argIdx, arena, intermediate, intermediateCharge)
 	case "nextval":
 		if argc != 1 {
