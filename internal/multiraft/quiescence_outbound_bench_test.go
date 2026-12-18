@@ -37,6 +37,9 @@ func BenchmarkHostOutboundMarkedHeartbeat(b *testing.B) {
 		if !ok || popped.Message == nil || popped.Quiescence != group.agreement.offer {
 			b.Fatal("the offer was not stamped beside the heartbeat")
 		}
+		if popped.HeartbeatSlot != nil {
+			popped.HeartbeatSlot.Release()
+		}
 	}
 }
 
@@ -64,12 +67,15 @@ func TestHostStampingMarkerAllocatesNothing(t *testing.T) {
 			if err := host.enqueueOutbound(group, outbound); err != nil {
 				panic(err)
 			}
-			host.PopOutbound()
+			popped, _ := host.PopOutbound()
+			if popped.HeartbeatSlot != nil {
+				popped.HeartbeatSlot.Release()
+			}
 		})
 	}
 	plain := allocs()
 	group.agreement.offer = raftmember.QuiescenceMarker{Term: 2, Commit: 7, Leader: 1, Incarnation: 9, Epoch: 1}
-	if marked := allocs(); marked != plain {
+	if marked := allocs(); marked != plain || marked != 0 {
 		t.Fatalf("marked heartbeat allocations = %v, plain = %v; the stamp must add 0", marked, plain)
 	}
 }

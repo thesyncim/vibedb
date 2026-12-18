@@ -944,6 +944,9 @@ driveDirect:
 		}
 		runtime.tracePeerStage("send", message)
 		p.directQueue.pop()
+		if message.GetType() == pb.MsgHeartbeat || message.GetType() == pb.MsgHeartbeatResp {
+			runtime.node.ReleaseHeartbeat(message)
+		}
 		return DriveResult{Kind: DriveMessage}, nil
 	}
 
@@ -1007,6 +1010,7 @@ driveDirect:
 	runtime.proposalBatchEntries = 0
 	runtime.proposalBatchBytes = 0
 	runtime.releaseProposalMemory()
+	runtime.node.ReleasePipelinedMessages(ready.Messages)
 	result := DriveResult{Kind: DriveCaptured, ReadOutcomes: ready.ReadOutcomes,
 		ProposalCount: proposalCount, ProposalBytes: proposalBytes}
 	if len(ready.ReadOutcomes) != 0 {

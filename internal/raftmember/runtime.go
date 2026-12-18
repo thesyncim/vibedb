@@ -142,6 +142,8 @@ type OutboundMessage struct {
 	// Quiescence is the zero marker unless one rides beside the heartbeat.
 	// It is a value so stamping it during an agreement allocates nothing.
 	Quiescence QuiescenceMarker
+	// HeartbeatSlot is set only by the host after it detaches the message.
+	HeartbeatSlot *raftmodel.HeartbeatSlot
 }
 
 // QuiescenceMarker is the exact tuple an idle group agrees to quiesce under.

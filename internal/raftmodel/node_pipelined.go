@@ -66,6 +66,7 @@ func (n *Node) CapturePipelinedReady() (PipelinedReady, bool, error) {
 	if err != nil {
 		return PipelinedReady{}, false, err
 	}
+	n.raw.ReleaseSlices(nil, ready.ReadStates)
 	return PipelinedReady{Messages: ready.Messages, ReadOutcomes: outcomes}, true, nil
 }
 
@@ -112,6 +113,9 @@ func (n *Node) validatePipelinedMessage(message *pb.Message) error {
 }
 
 func (n *Node) acceptPipelinedReadStates(states []raft.ReadState) ([]ReadOutcome, error) {
+	if out, ok := n.finishSingle(states); ok {
+		return out, nil
+	}
 	for _, state := range states {
 		if state.Index == 0 {
 			return nil, n.fail(PhaseFailed, 0, errors.New("core returned zero ReadIndex barrier"))
@@ -142,6 +146,9 @@ func (n *Node) acceptPipelinedReadStates(states []raft.ReadState) ([]ReadOutcome
 		})
 	}
 	outcomes := n.cancelStaleIssuedReads()
+	if len(outcomes) == 0 {
+		return n.releaseReads(), nil
+	}
 	outcomes = append(outcomes, n.releaseReads()...)
 	return outcomes, nil
 }
@@ -271,3 +278,12 @@ func (n *Node) SendPipelinedSnapshotBaseProbe(message *pb.Message, send func(*pb
 	}
 	return nil
 }
+
+// ReleasePipelinedMessages returns the container after all individual
+// messages have been transferred into their own scheduler queues.
+func (n *Node) ReleasePipelinedMessages(messages []*pb.Message) {
+	n.raw.ReleaseSlices(messages, nil)
+}
+
+// ReleaseHeartbeat is called after the synchronous host outbox copy.
+func (n *Node) ReleaseHeartbeat(msg *pb.Message) { n.raw.ReleaseHeartbeat(msg) }

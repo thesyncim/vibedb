@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	core "github.com/thesyncim/vibedb/internal/raftcore"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/confchange"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -20,7 +21,7 @@ type Node struct {
 	id          uint64
 	incarnation uint64
 	async       bool
-	raw         *raft.RawNode
+	raw         *core.RawNode
 	stable      StableStore
 	machine     StateMachine
 	// frozen is shared with the RawNode's recoveryStorage. While it holds a
@@ -41,6 +42,7 @@ type Node struct {
 
 	membershipTransitionContext bool
 
+	single                *readSlot
 	issuedReads           map[readContextKey]readIssue
 	pendingReads          []ReadBarrier
 	readBytes             int
@@ -365,14 +367,14 @@ func newNode(
 	return n, nil
 }
 
-func newRawNodeChecked(config *raft.Config) (raw *raft.RawNode, err error) {
+func newRawNodeChecked(config *raft.Config) (raw *core.RawNode, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			raw = nil
 			err = fmt.Errorf("raftmodel: construct RawNode panic: %v", recovered)
 		}
 	}()
-	return raft.NewRawNode(config)
+	return core.NewRawNode((*core.Config)(config))
 }
 
 // Phase returns the current synchronous Ready lifecycle phase.
@@ -386,7 +388,7 @@ func (n *Node) Phase() Phase { return n.phase }
 func (n *Node) ReplaceStateMachine(machine StateMachine) error {
 	if n == nil || machine == nil || n.failure != nil || n.phase != PhaseIdle ||
 		n.pendingInputCalls != 0 || n.settlementCount != 0 ||
-		len(n.issuedReads) != 0 || len(n.pendingReads) != 0 || n.raw == nil ||
+		n.PendingReads() != 0 || n.raw == nil ||
 		n.raw.HasReady() {
 		return ErrReadyPending
 	}
@@ -1914,7 +1916,7 @@ func (n *Node) preflightConfChange(change pb.ConfChangeI, lastIndex uint64) (*pb
 	return predicted, nil
 }
 
-func applyConfChangeChecked(raw *raft.RawNode, change pb.ConfChangeI) (state *pb.ConfState, err error) {
+func applyConfChangeChecked(raw *core.RawNode, change pb.ConfChangeI) (state *pb.ConfState, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			state = nil

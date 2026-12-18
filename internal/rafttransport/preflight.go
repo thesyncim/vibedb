@@ -553,9 +553,9 @@ func decodeCanonicalOrdinaryMessage(
 		slab.Reset()
 		box = &slab.box.decodedMessageSlab
 		inlineBuf = slab.box.contextBuf[:]
-	} else if pool != nil && msgType == pb.MsgHeartbeatResp && len(rawContext) == 8 {
-		// etcd/raft v3.7 recvAck reads the uint64 synchronously. A request
-		// instead lends its context to a queued response and must stay detached.
+	} else if pool != nil && (msgType == pb.MsgHeartbeatResp || msgType == pb.MsgHeartbeat) && len(rawContext) == 8 {
+		// recvAck reads the position synchronously. emitHeartbeat copies
+		// all eight bytes into the detached response before Step returns.
 		*slot = pool.take(fromVal)
 		box = &(*slot).box
 		inlineBuf = (*slot).ack[:]

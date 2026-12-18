@@ -2083,6 +2083,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				return owner.stop(errors.New("raftservice: outbound message has no transport"))
 			}
 			err := owner.outbound.Send(pending)
+			if slot := pending.HeartbeatSlot; slot != nil && (err == nil || err == rafttransport.ErrBackpressure) {
+				slot.Release()
+			}
 			switch err {
 			case nil:
 				pending = raftmember.OutboundMessage{}
@@ -2134,6 +2137,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					return owner.stop(err)
 				}
 				owner.finishReadOutcomes(progress.ReadOutcomes)
+				raftmodel.ReleaseReadOutcomes(progress.ReadOutcomes)
 				if len(pendingReadWave) > 0 && len(owner.pendingReads) == 0 {
 					if err := flushReadWave(); err != nil {
 						return owner.stop(err)

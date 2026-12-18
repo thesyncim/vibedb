@@ -117,6 +117,7 @@ type ReadBarrier struct {
 // local reader publication reached Barrier.Index while the issuing leadership
 // was still current. ErrReadLeadershipLost requires the caller to retry.
 type ReadOutcome struct {
+	slot    *readSlot
 	Barrier ReadBarrier
 	Err     error
 }
@@ -144,6 +145,12 @@ func (n *Node) ReadIndex(context []byte) error {
 	if status.RaftState != raft.StateLeader || status.Lead != n.id {
 		return ErrNotLeader
 	}
+	if n.issueSingle(context, status.GetTerm()) {
+		n.observeCommitAdvancement()
+		n.recordProtocolInput(1, 0)
+		return nil
+	}
+	n.expandSingle()
 	key, _ := makeReadContextKey(context)
 	if _, exists := n.issuedReads[key]; exists {
 		return ErrDuplicateReadContext
@@ -171,7 +178,12 @@ func (n *Node) ReadIndex(context []byte) error {
 
 // PendingReads is the number of issued or quorum-confirmed barriers awaiting
 // a terminal outcome.
-func (n *Node) PendingReads() int { return len(n.issuedReads) + len(n.pendingReads) }
+func (n *Node) PendingReads() int {
+	if n.single != nil && n.single.issue.context != nil {
+		return 1
+	}
+	return len(n.issuedReads) + len(n.pendingReads)
+}
 
 // PendingReadBytes is the aggregate number of opaque context bytes retained.
 func (n *Node) PendingReadBytes() int { return n.readBytes }

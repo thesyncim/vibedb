@@ -259,6 +259,8 @@ func TestHeartbeatReleaseAfterQueue(t *testing.T) {
 	if owned, err := receiver.DecodeInbound(identity, first); err != nil || owned.HeartbeatRelease() != nil {
 		t.Fatal("ordinary decoder must remain detached", err)
 	}
+	request.Context = []byte("87654321")
+	question := frameTestEncode(t, sender, group, request)
 	response.Context = []byte("12345678")
 	ack := frameTestEncode(t, sender, group, response)
 	received := decode(ack)
@@ -267,7 +269,7 @@ func TestHeartbeatReleaseAfterQueue(t *testing.T) {
 	}
 	received.HeartbeatRelease()()
 	if got := testing.AllocsPerRun(1000, func() {
-		for _, frame := range [][]byte{first, second, ack} {
+		for _, frame := range [][]byte{first, second, question, ack} {
 			in := decode(frame)
 			in.HeartbeatRelease()()
 		}

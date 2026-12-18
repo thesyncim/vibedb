@@ -52,9 +52,9 @@ func (slot *heartbeatSlot) put() {
 	}
 }
 
-// HeartbeatRelease is non-nil only on opted-in streams for context-free
-// heartbeats and replies, including eight-byte ReadIndex acknowledgements. The final owner calls it once after stepping or
-// dropping the message. An owner that needs to retain it can omit the call.
+// HeartbeatRelease applies to opted-in streams with empty or eight-byte
+// heartbeat contexts. The final owner calls it once after Step or discard.
+// A caller retaining the message may omit the release.
 func (in Inbound) HeartbeatRelease() func() {
 	if in.heartbeat == nil {
 		return nil

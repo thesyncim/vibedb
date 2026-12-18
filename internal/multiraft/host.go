@@ -654,6 +654,7 @@ type Host struct {
 	queueItems  int
 	queueBytes  int64
 	outbox      outboundQueue
+	beats       [4]*raftmodel.HeartbeatSlot
 	outboxBytes int64
 	ready       raftmember.ReadyWorkspace
 	readyGroup  *groupState
@@ -1053,10 +1054,10 @@ func (host *Host) AdoptMarkedMessage(
 }
 
 // AdoptRecyclableHeartbeat transfers release on successful admission. Only
-// empty heartbeats and eight-byte ReadIndex responses can be recycled
-// after Step. A heartbeat request can lend its context to a queued reply.
+// empty heartbeats and eight-byte ReadIndex exchanges can be recycled
+// after Step. Longer contexts may still be borrowed by queued replies.
 func (host *Host) AdoptRecyclableHeartbeat(key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker, release func()) error {
-	if release != nil && !raftmember.CarriesQuiescence(message) && !(message.GetType() == pb.MsgHeartbeatResp && len(message.GetContext()) == 8) {
+	if release != nil && !raftmember.CarriesQuiescence(message) && !((message.GetType() == pb.MsgHeartbeat || message.GetType() == pb.MsgHeartbeatResp) && len(message.GetContext()) == 8) {
 		return errors.New("multiraft: non-heartbeat release")
 	}
 	group, err := host.lookup(key)
@@ -2880,13 +2881,28 @@ func (host *Host) enqueueOutbound(group *groupState, outbound raftmember.Outboun
 			Authority: &copyOfAuthority,
 		}
 	} else {
-		cloned, _, err := raftmember.CloneOrdinaryMessage(outbound.Message)
-		if err != nil {
-			return err
+		// MeasureOrdinaryMessage validated the graph above. Limit recycling
+		// to the common heartbeat shapes. Bursts use detached clones.
+		m := outbound.Message
+		var slot *raftmodel.HeartbeatSlot
+		var cloned *pb.Message
+		if (m.GetType() == pb.MsgHeartbeat || m.GetType() == pb.MsgHeartbeatResp) && (len(m.Context) == 0 || len(m.Context) == 8) {
+			for i := range host.beats {
+				if host.beats[i] == nil {
+					host.beats[i] = new(raftmodel.HeartbeatSlot)
+				}
+				if cloned = host.beats[i].TryClone(m); cloned != nil {
+					slot = host.beats[i]
+					break
+				}
+			}
+		}
+		if cloned == nil {
+			cloned = raftmodel.CloneMessage(m)
 		}
 		owned = raftmember.OutboundMessage{
 			Group: group.key, From: outbound.From, To: outbound.To, Message: cloned,
-			Quiescence: host.outboundQuiescence(group, cloned),
+			Quiescence: host.outboundQuiescence(group, cloned), HeartbeatSlot: slot,
 		}
 	}
 	host.outbox.push(outboundItem{
@@ -2898,7 +2914,7 @@ func (host *Host) enqueueOutbound(group *groupState, outbound raftmember.Outboun
 }
 
 // PopOutbound transfers ownership of the next detached ordinary message to the
-// caller. The Host retains no protobuf alias after the pop.
+// caller. A caller may release a heartbeat slot after its final use.
 func (host *Host) PopOutbound() (raftmember.OutboundMessage, bool) {
 	if host == nil || host.closed {
 		return raftmember.OutboundMessage{}, false

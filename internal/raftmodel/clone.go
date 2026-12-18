@@ -2,6 +2,7 @@ package raftmodel
 
 import (
 	"slices"
+	"sync/atomic"
 
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -35,7 +36,28 @@ func CloneMessage(src *pb.Message) *pb.Message {
 	if src == nil {
 		return nil
 	}
-	slab := new(clonedMessageSlab)
+	return cloneInto(new(clonedMessageSlab), src)
+}
+
+// HeartbeatSlot holds one detached message between the host and the
+// transport. Only the sender may release it, once Send has copied the data.
+type HeartbeatSlot struct {
+	busy atomic.Bool
+	slab clonedMessageSlab
+}
+
+func (s *HeartbeatSlot) TryClone(src *pb.Message) *pb.Message {
+	if !s.busy.CompareAndSwap(false, true) {
+		return nil
+	}
+	return cloneInto(&s.slab, src)
+}
+func (s *HeartbeatSlot) Release() {
+	s.slab.msg = pb.Message{}
+	s.busy.Store(false)
+}
+
+func cloneInto(slab *clonedMessageSlab, src *pb.Message) *pb.Message {
 	dst := &slab.msg
 	if src.Type != nil {
 		slab.msgType = *src.Type
