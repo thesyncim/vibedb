@@ -16,7 +16,7 @@ func TestScalarCaseRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 	}
 	rows := rowsOf(t, messages)
 	if len(rows) != 2 || string(rows[0][0]) != "unknown" || string(rows[0][1]) != "t" ||
-		string(rows[0][2]) != "3.1e1" || string(rows[1][0]) != "unknown" ||
+		string(rows[0][2]) != "31" || string(rows[1][0]) != "unknown" ||
 		string(rows[1][1]) != "f" || string(rows[1][2]) != "0" {
 		t.Fatalf("CASE rows = %q", rows)
 	}

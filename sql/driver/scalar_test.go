@@ -37,7 +37,7 @@ func TestDatabaseSQLScalarDirectPreparedMetadataTransactionAndRecovery(t *testin
 	if err := rows.Scan(&exact, &label); err != nil {
 		t.Fatal(err)
 	}
-	if exact != "9.007199254740994e15" || label != "x!" {
+	if exact != "9007199254740994" || label != "x!" {
 		t.Fatalf("direct scalar row = %q/%q", exact, label)
 	}
 	if err := rows.Close(); err != nil {
@@ -55,7 +55,7 @@ func TestDatabaseSQLScalarDirectPreparedMetadataTransactionAndRecovery(t *testin
 	if err := prepared.QueryRow(int64(1), "a").Scan(&exact); err != nil {
 		t.Fatalf("prepared recovery: %v", err)
 	}
-	if exact != "9.007199254740993e15" {
+	if exact != "9007199254740993" {
 		t.Fatalf("prepared exact quotient = %q", exact)
 	}
 

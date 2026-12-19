@@ -3,7 +3,6 @@ package query
 import (
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"testing"
 
@@ -63,7 +62,7 @@ func TestSQLScalarStatementExactArithmeticNullAndPredicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := [][4]string{
-		{`"a"`, `9.007199254740994e15`, `-2`, `"x!"`},
+		{`"a"`, `9007199254740994`, `-2`, `"x!"`},
 		{`"b"`, `null`, `-4`, `"y!"`},
 	}
 	for row := range want {
@@ -370,7 +369,7 @@ func TestSQLScalarInt64FastPathAndOverflowFallback(t *testing.T) {
 		{"int_then_div", `SELECT (f + 1) / 2 FROM docs`, `2`, `2.5`},
 		{"int_then_mod", `SELECT (f * 3) % 4 FROM docs`, `1`, `0`},
 		{"null_propagation", `SELECT e + f FROM docs`, `1e1`, `null`},
-		{"cast_text_from_int_expr", `SELECT CAST(f * 10 + 2 AS TEXT) FROM docs`, `"3.2e1"`, `"4.2e1"`},
+		{"cast_text_from_int_expr", `SELECT CAST(f * 10 + 2 AS TEXT) FROM docs`, `"32"`, `"42"`},
 		{"cast_numeric_from_int_expr", `SELECT CAST(f + 5 AS NUMERIC) FROM docs`, `8`, `9`},
 		{"func_abs_from_int_expr", `SELECT ABS(f - 10) FROM docs`, `7`, `6`},
 		{"coalesce_from_int_expr", `SELECT COALESCE(e + 1, f * 2) FROM docs`, `8`, `8`},
@@ -422,11 +421,8 @@ func TestSQLScalarInt64FastPathAndOverflowFallback(t *testing.T) {
 	if !cur.Next() {
 		t.Fatal("missing row")
 	}
-	if got := string(cur.Cell(0).JSON()); got != "4.2e1" {
-		t.Fatalf("JSON() = %q, want %q", got, "4.2e1")
-	}
-	if got := string(appendInt64ScalarDecimal(nil, math.MinInt64)); got != "-9.223372036854775808e18" {
-		t.Fatalf("appendInt64ScalarDecimal(MinInt64) = %s", got)
+	if got := string(cur.Cell(0).JSON()); got != "42" {
+		t.Fatalf("JSON() = %q, want %q", got, "42")
 	}
 }
 

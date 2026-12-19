@@ -45,7 +45,7 @@ func TestDMLConflictTargetAliasKeepsVirtualNamespacesAndPhysicalTable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cursor.Next() || cursor.Cell(0).String() != "1.2e1" || cursor.Next() {
+	if !cursor.Next() || cursor.Cell(0).String() != "12" || cursor.Next() {
 		t.Fatalf("aliased conflict projection result = %+v", exec.Result)
 	}
 
@@ -132,7 +132,7 @@ func TestDMLConflictExpressionsPrepareFromSQLNamespaces(t *testing.T) {
 	if !cursor.Next() {
 		t.Fatal("SQL conflict projection returned no row")
 	}
-	for column, want := range []string{"1.2e1", "false"} {
+	for column, want := range []string{"12", "false"} {
 		if got := cursor.Cell(column).String(); got != want {
 			t.Fatalf("SQL conflict column %d = %s, want %s", column, got, want)
 		}
@@ -241,7 +241,7 @@ func TestDMLConflictExpressionsEvaluateCurrentAndExcludedSimultaneously(t *testi
 	if !cursor.Next() {
 		t.Fatal("conflict expression projection returned no row")
 	}
-	for column, want := range []string{"2.1e1", "2"} {
+	for column, want := range []string{"21", "2"} {
 		if got := cursor.Cell(column).String(); got != want {
 			t.Fatalf("computed conflict column %d = %s, want %s", column, got, want)
 		}

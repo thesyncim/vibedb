@@ -42,7 +42,7 @@ func TestDatabaseSQLScalarCastMetadataValuesPreparedErrorsAndRecovery(t *testing
 	if err := rows.Scan(&number, &boolean, &json, &text); err != nil {
 		t.Fatal(err)
 	}
-	if number != "1.25e2" || !boolean || string(json) != `{"x":1}` || string(text) != "a" {
+	if number != "125" || !boolean || string(json) != `{"x":1}` || string(text) != "a" {
 		t.Fatalf("row = %q/%v/%s/%s", number, boolean, json, text)
 	}
 	if err := rows.Close(); err != nil {

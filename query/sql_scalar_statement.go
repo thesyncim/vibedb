@@ -1979,40 +1979,10 @@ func evalInt64Binary(op sqlast.ScalarOp, a, b int64) (int64, bool) {
 	}
 }
 
-func appendInt64ScalarDecimal(dst []byte, v int64) []byte {
-	if v == 0 {
-		return append(dst, '0')
-	}
-	if v > -10 && v < 10 {
-		return strconv.AppendInt(dst, v, 10)
-	}
-	var buf [24]byte
-	raw := strconv.AppendInt(buf[:0], v, 10)
-	if raw[0] == '-' {
-		dst = append(dst, '-')
-		raw = raw[1:]
-	}
-	exponent := len(raw) - 1
-	for len(raw) > 1 && raw[len(raw)-1] == '0' {
-		raw = raw[:len(raw)-1]
-	}
-	dst = append(dst, raw[0])
-	if len(raw) > 1 {
-		dst = append(dst, '.')
-		dst = append(dst, raw[1:]...)
-	}
-	dst = append(dst, 'e')
-	return strconv.AppendInt(dst, int64(exponent), 10)
-}
-
 func materializeIntScalar(v *statementScalarValue, arena *[]byte) {
 	if v.value.kind == kindNumber && v.value.isInt && len(v.value.num) == 0 {
 		start := len(*arena)
-		if v.direct {
-			*arena = strconv.AppendInt(*arena, v.value.ival, 10)
-		} else {
-			*arena = appendInt64ScalarDecimal(*arena, v.value.ival)
-		}
+		*arena = strconv.AppendInt(*arena, v.value.ival, 10)
 		raw := (*arena)[start:len(*arena):len(*arena)]
 		v.value.num = raw
 		v.value.raw = raw
@@ -2290,13 +2260,20 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *byteSlab
 		return Cell{kind: TypeBool, raw: falseBytes}
 	case kindNumber:
 		var raw []byte
-		if len(value.value.num) != 0 {
+		if value.value.isInt {
+			var buf [24]byte
+			raw = arena.appendBytes(strconv.AppendInt(buf[:0], value.value.ival, 10))
+		} else if len(value.value.num) != 0 {
 			raw = arena.appendBytes(value.value.num)
-		} else if value.value.isInt {
-			var buf [32]byte
-			raw = arena.appendBytes(appendInt64ScalarDecimal(buf[:0], value.value.ival))
 		}
-		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
+		cell := Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
+		if value.value.isInt {
+			// An exact int64 result is an integer cell, like an aggregate
+			// SUM: clients receive 12 and can scan it as int64.
+			cell.flag |= cellInteger
+			cell.word = uint64(value.value.ival)
+		}
+		return cell
 	case kindString:
 		text := arena.appendString(value.value.sval)
 		raw := arena.appendJSONString(value.value.sval)

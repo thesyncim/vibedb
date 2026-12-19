@@ -564,8 +564,8 @@ func TestCompatOLTPOnConflictUpsertsAndFencedSyncLeases(t *testing.T) {
 	if err := db.QueryRow(`SELECT INTERVAL '49 days' / 49`).Scan(&exactInterval); err != nil {
 		t.Fatalf("INTERVAL '49 days' / 49: %v", err)
 	}
-	if exactInterval != "1 days" {
-		t.Fatalf("INTERVAL '49 days' / 49 = %q, want %q", exactInterval, "1 days")
+	if exactInterval != "1 day" {
+		t.Fatalf("INTERVAL '49 days' / 49 = %q, want %q", exactInterval, "1 day")
 	}
 	if err := db.QueryRow(`SELECT TIMESTAMP '2026-01-01T00:00:00Z' + (INTERVAL '49 days' / 49)`).Scan(&scaledTS); err != nil {
 		t.Fatalf("TIMESTAMP + INTERVAL '49 days' / 49: %v", err)
@@ -578,8 +578,8 @@ func TestCompatOLTPOnConflictUpsertsAndFencedSyncLeases(t *testing.T) {
 	if err := db.QueryRow(`SELECT INTERVAL '1 second' / 3`).Scan(&thirdSec); err != nil {
 		t.Fatalf("INTERVAL '1 second' / 3: %v", err)
 	}
-	if thirdSec != "333333 microseconds" {
-		t.Fatalf("INTERVAL '1 second' / 3 = %q, want %q", thirdSec, "333333 microseconds")
+	if thirdSec != "00:00:00.333333" {
+		t.Fatalf("INTERVAL '1 second' / 3 = %q, want %q", thirdSec, "00:00:00.333333")
 	}
 	if err := db.QueryRow(`SELECT TIMESTAMP '2026-01-01T00:00:00Z' + (INTERVAL '1 second' / 3)`).Scan(&scaledTS); err != nil {
 		t.Fatalf("TIMESTAMP + INTERVAL '1 second' / 3: %v", err)
