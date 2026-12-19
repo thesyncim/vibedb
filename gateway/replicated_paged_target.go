@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -251,6 +252,28 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 		if err != nil {
 			return false, err
 		}
+		for fences := 0; !found && !commit; fences++ {
+			// Nothing reached this shard yet, but a stage page of the
+			// crashed attempt may still be in flight. Fence the ID so a late
+			// page meets a released target and stages nothing.
+			fenced, fenceErr := s.fenceTarget(ctx, snap, groupID, base)
+			if fenceErr != nil {
+				return false, fenceErr
+			}
+			if fenced {
+				remember(replicatedstate.TransactionRecoveryRecord{
+					Revision: 1, State: uint8(distributedtxn.TargetReleased),
+				})
+				return true, nil
+			}
+			if fences >= defaultMaxRetries {
+				return false, fmt.Errorf("%w: target abort fence kept conflicting", ErrReplicatedTransaction)
+			}
+			// A page applied first: settle it from its counters.
+			if read, found, err = s.readTargetRecovery(ctx, snap, groupID, base.ID); err != nil {
+				return false, err
+			}
+		}
 		if !found || !read.Paged {
 			return false, nil
 		}
@@ -312,6 +335,80 @@ func (s *ReplicatedShardParticipantStore) resolvePagedTarget(
 		}
 		record = read
 	}
+}
+
+// fenceTarget proposes the abort fence for a target ID this shard has never
+// seen: a released witness that refuses any later stage of the same ID. It
+// reports false when a control already exists.
+func (s *ReplicatedShardParticipantStore) fenceTarget(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	base distributedtxn.ReplicatedCommand,
+) (bool, error) {
+	var last error
+	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		route, err := s.resolveRoute(snap, groupID)
+		if err != nil {
+			return false, err
+		}
+		control := base
+		control.Operation = distributedtxn.ReplicatedAbortReleaseTarget
+		control.ExpectedRevision = 0
+		control.PayloadKind = distributedtxn.ReplicatedPayloadTargetStage
+		control.CommitTimestamp = hlc.Timestamp{}
+		control.Page = distributedtxn.TargetPage{}
+		control.Target = distributedtxn.TransactionTargetStage{
+			CoordinatorGroup:            distributedtxn.ID(route.Group.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(route.Group.ShardIncarnation),
+			CoordinatorAllocation:       route.AllocationGeneration,
+			MutationDigest:              targetFenceDigest(base.ID),
+		}
+		cmd, err := s.encodeTargetCommand(route, control, nil)
+		if err != nil {
+			return false, err
+		}
+		s.invokeBeforePropose(control.Operation, groupID, cmd)
+		proposal, err := s.executor.Propose(ctx, route, cmd)
+		if err != nil {
+			if next, ok := s.maybeRefresh(ctx, snap, err); ok {
+				snap = next
+				continue
+			}
+			if isReplicatedWriteConflictRefusal(err) {
+				return false, nil
+			}
+			last = err
+			continue
+		}
+		code, _, err := durableDistributedCompletion(cmd, control, proposal.Completion)
+		if err != nil {
+			return false, err
+		}
+		switch code {
+		case replicatedstate.ResultApplied:
+			return true, nil
+		case replicatedstate.ResultTransactionConflict:
+			return false, nil
+		default:
+			return false, fmt.Errorf("%w: target abort fence result code %d", ErrReplicatedTransaction, code)
+		}
+	}
+	return false, errors.Join(last, ErrStaleGeneration)
+}
+
+// targetFenceDigest names an abort fence's empty mutation; it only has to be
+// nonzero and stable across fence retries.
+func targetFenceDigest(id distributedtxn.ID) distributedtxn.Digest {
+	h := sha256.New()
+	h.Write([]byte("vibedb target abort fence\x00"))
+	h.Write(id[:])
+	var digest distributedtxn.Digest
+	h.Sum(digest[:0])
+	return digest
 }
 
 func (s *ReplicatedShardParticipantStore) readTargetRecovery(
