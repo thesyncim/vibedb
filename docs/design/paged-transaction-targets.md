@@ -2,14 +2,20 @@
 
 [Documentation](../README.md) / [Design](README.md) / Paged transaction targets
 
-Status: proposed, not implemented. Implementation is blocked on the
-activation gate described under [Compatibility](#compatibility).
+Status: the replicated state machine implements paged targets (the
+commands, states, page rows, chain, release, abort, recovery read and
+reopen checks below). The gateway splitter and emitters, which lift the
+256-row builder cap, are the next step; until they land a gateway still
+refuses the 257th mutation of one relation in one group.
 
 Today one RF3 transaction can change at most 256 rows per table per
 shard group (`replicatedstate.MaxDistinctMutations`). A `COPY` of 257
 rows into one group fails with `54000`. This design removes that limit
 without raising the per-command bound. That bound feeds the apply batch,
-the command digest and the frozen capacity profile.
+the command digest and the frozen capacity profile. After it there is
+no row, mutation, page or byte ceiling on one transaction: every count
+on the path is a `uint64`, and the only bounds are per page (the frozen
+apply profile) and the store's free space.
 
 ## Where the limit bites
 
@@ -50,28 +56,40 @@ to cross the log as several commands.
 A target whose mutations fit one page sends exactly today's commands,
 bytes and digests. Nothing below runs for it, and it pays no extra cost.
 
-A target with n > 1 pages runs these commands, all under the
-transaction's client identity with consecutive sequences:
+A target with n ≥ 2 pages runs these commands, all under the
+transaction's client identity. A paged target command's client sequence
+is its expected revision plus one, so sequences rise with the control.
 
-1. `StagePrepareTargetPage` for pages 0 to n−2. Each page carries at
-   most `MaxDistinctMutations` mutations per relation, within
-   `MaxBatchBytes`. Its payload rows are keyed `(txn, page, relation)`
-   and its intents are written as they are today. The control is in
-   `TargetStaged` and records `PagesStaged` and the running page chain.
-2. `StagePrepareTarget` for page n−1, carrying the page index and count.
-   It checks `PagesStaged == n−1` and that the finished chain equals
-   `MutationDigest`. It then takes the prepare timestamp and the closure
-   hold, and votes as today.
-3. After a commit decision: `ApplyReleaseTargetPage` for pages 0 to n−2,
-   then `ApplyReleaseTarget`. Each command publishes one page at the
-   decision's commit timestamp and deletes that page's payload and
-   intent rows. The first release moves the control to
-   `TargetReleasing`. Every release advances `PagesReleased`. The final
-   one releases the closure hold, decrements the active count and moves
-   to `TargetReleased`.
-4. Abort uses `AbortReleaseTargetPage` the same way, with deletes only.
-   It is valid from `TargetStaged` with a recorded refusal, from
-   `TargetPrepared`, and from an abort fence over staged pages.
+1. `StagePrepareTargetPage` (operation 20) for pages 0 to n−2. Page 0
+   creates the control in `TargetStaged` at revision 1; page i expects
+   revision i and leaves revision i+1. Each page carries at most
+   `MaxDistinctMutations` mutations per relation and fits the group's
+   frozen apply profile. Its payload rows are keyed
+   `(txn, page, relation)` and its intents are written as they are
+   today. The control records `PagesStaged` and the running page chain.
+2. `StagePrepareTarget` for page n−1. It requires the page index to
+   equal `PagesStaged`, extends the chain, and compares the root with
+   `MutationDigest`. On a match it takes the prepare timestamp and the
+   closure hold and moves to `TargetPrepared` at revision n+1. The page
+   count is never carried: the final page's index fixes it and the root
+   binds it.
+3. After a commit decision: `ApplyReleaseTargetPage` (operation 21) for
+   pages 0 to n−2, then `ApplyReleaseTarget` for page n−1. Each command
+   loads only its own page's rows, publishes them at the decision's
+   commit timestamp, and deletes that page's payload and intent rows.
+   The first release moves the control to `TargetReleasing`. Every
+   release advances `PagesReleased` and the revision by one; the final
+   one advances it by two, releases the closure hold, decrements the
+   active count and moves to `TargetReleased`.
+4. Abort uses `AbortReleaseTargetPage` (operation 22) and a paged
+   `AbortReleaseTarget` the same way, with deletes only. It is valid
+   from `TargetStaged` (voted no, or never voted because the statement
+   died mid-stream), from `TargetPrepared`, and continues a releasing
+   abort. An abort can never follow an apply release, nor the reverse:
+   the direction is fixed by the first release page.
+
+A paged control only moves by paged commands, and an unpaged one only
+by unpaged commands.
 
 ## Page boundaries
 
@@ -125,24 +143,24 @@ Each replica must verify the whole write set, not only each page.
 `MutationDigest` in every command of a paged target is the chain root:
 
 ```
-c_0 = SHA-256("vibedb/txn/page-chain\x00" || txn ID || n as u32)
-c_{i+1} = SHA-256(c_i || i as u32 || D_i)
-MutationDigest = SHA-256("vibedb/txn/page-root\x00" || c_n)
+c_0 = SHA-256("vibedb/txn/page-chain\x00" || txn ID)
+c_{i+1} = SHA-256(c_i || i as u64 || D_i)
+MutationDigest = SHA-256("vibedb/txn/page-root\x00" || c_n || n as u64)
 ```
 
 `D_i` is the canonical mutation digest of page i, the value the outer
-decoder recomputes today for one command (`replication/command.go`). A
-page command carries its index, n and `D_i`. The decoder recomputes
-`D_i` from the page's relation bytes and refuses a mismatch, exactly as
-it does now.
+decoder computes for one command (`replication/command.go`). The
+machine recomputes it from the page's relation bytes
+(`CommandView.RelationMutationDigest`); no command carries it, so a
+caller cannot lie about it. The outer decoder skips its single-command
+digest compare for a paged command, because the header holds the root.
 
 The control stores `c_i` after each stage page. The final
-`StagePrepareTarget` checks `PagesStaged == n−1`, extends the chain with
-its own page and compares the root with `MutationDigest`. A gap, a
-reordering, a missing page or a substituted page fails that check and
-the target votes no. The coordinator manifest and
-`ReplicatedCoordinatorBindsTarget` bind the root, so the coordinator and
-every target agree on the full set without either seeing all of it.
+`StagePrepareTarget` extends the chain with its own page and compares
+the root with `MutationDigest`. A gap, a reordering, a missing page or a
+substituted page fails that check and the target votes no. The
+coordinator record binds the root, so the coordinator and every target
+agree on the full set without either seeing all of it.
 
 The n = 1 case never uses the chain: its `MutationDigest` stays the
 single-page digest. A paged root cannot collide with a single-page digest
@@ -170,10 +188,18 @@ guarantee every release page applies. Three facts carry it.
    active control holds the route-gate drain (`syncRouteGateHolds`), so
    no split capture starts and adds capture rows to a release.
 
-The implementation must prove fact 2 for every write lane, not only the
-two named here. That includes plain session commands, request ledger
-singleton writes and split capture. Each must refuse a key with a live
-intent. This is a precondition of the first machine change.
+Fact 2 holds for every write lane: user rows change only through
+`planMutations`, whose two callers (the mutation batch lane and stored
+transaction planning) both refuse a key under any live intent, and the
+single-target lane checks `transactionBatchBlocked` first.
+`TestPagedIntentBlocksEveryWriteLane` pins the mutation, single-target
+and two-phase lanes against a paged intent.
+
+Constraints are key-local, so no page needs another page's state:
+replicated local unique indexes are refused at registration, and a
+unique global index entry is its own key. Two rows of one transaction
+that claim one unique entry from different pages meet as a cross-page
+duplicate key and vote `ResultUniqueIndexViolation`.
 
 ## Readers see all or nothing
 
@@ -241,42 +267,99 @@ retry witness (`LastOperation`, `LastExpectedRevision`,
 `LastCommandDigest`). The control revision advances by one per page, so
 a replayed or reordered command can never apply twice.
 
-`transaction_recovery_read.go` must return `PagesStaged`,
-`PagesReleased` and the page count. With those, a gateway or the
-recovery service resumes a release or abort at the next page. A crash
+The recovery read returns `Paged`, `PagesStaged` and `PagesReleased`.
+With those, a gateway or the recovery service resumes a stage, release
+or abort at the next page. A crash
 between release pages therefore never loses the decision: the decision
 is durable at the coordinator, and the released prefix is durable at the
 target.
 
-`BuildDurableRequestLogicalProgram` seals each target's ordered
-mutation list. The program records the page count per target, and the
-apply contract digest of the program binds the two splitter bounds.
-Replay rebuilds identical pages without evaluating SQL again, because
-the split is a function of the sealed list and those bounds. The
-interactive coordinator stores the same count in its decision record.
+A release needs no gateway state: every staged page is already on its
+target, and a release page names only its index. So after the decision
+a recovering gateway resumes each target's release from `PagesReleased`.
+Before the decision, a gateway that loses a streamed statement aborts
+the staged pages and the client retries; the gateway never has to hold
+or seal the statement's whole write set to recover it.
 
 ## Bounds
 
-- Resident transaction state per group stays capped at
-  `MaxTransactionResidentBytes` (128 MiB). That cap, not a row count,
-  becomes the limit on one target. A page that would cross it is refused
-  as a no vote, never as an error.
-- Before the per-relation cap can be lifted, the implementation must
-  check every other per-command or per-target cap:
-  - `distributedtxn.MaxIntentScopes`
-  - `replication.MaxMutations`
-  - the sealed program's `MaxActivePayloadBytes`
-  - the request ledger plan-page and wave records
-  - the session retry ring
-  - `loadTransactionRelationPayloads`, which today scans the whole
-    transaction prefix and must become a scan of one page's
-    `(txn, page)` prefix
-- The gateway's wave planner treats each page as one command. Pages of
-  different targets can share a wave. Pages of one target are ordered.
-- The gateway holds the sealed program's mutations already. Splitting
-  them borrows slices and allocates no per-page copy. Machine page
-  planning reuses the existing per-command scratch, so memory per page
-  is the same as one command today.
+There is no ceiling on one transaction. Every field on the path that
+grows with it is a `uint64` and is checked for overflow, never wrapped:
+
+| Field | Where | Width |
+| --- | --- | --- |
+| Page index | command payload | u64 (`^0` reserved) |
+| `PagesStaged`, `PagesReleased` | control extension | u64 |
+| `PayloadCount` (mutations), `PayloadBytes` | control extension, header | u64 |
+| Resident mutation and intent bytes | control | u64 |
+| Revision, expected revision | control, command | u64 |
+| Affected rows | control | i64, overflow refused |
+| Group resident bytes, payload and intent rows | state | u64 |
+| Recovery summary page counters | recovery read wire | u64 |
+| Page row key | `0x13 · txn · page u64 BE · relation u16 BE` | fixed 27 bytes |
+
+The unpaged controls keep their 372-byte header and their bytes; a paged
+control adds a 24-byte extension (`PagesStaged`, `PagesReleased`, full
+`PayloadCount`). `MaxTransactionResidentBytes` (128 MiB) still bounds an
+unpaged target, which is one command anyway; it does not apply to a
+paged target. The group state's resident counter has no upper bound.
+
+The bounds that remain are per page and per process:
+
+- **Per page.** One page is one apply batch, so it must fit the group's
+  frozen apply profile, exactly as one command does today. The system
+  table limits derive from the paged framing (the larger row key and
+  control), so a page at the per-relation bound always fits. A page that
+  would not fit its release batch is refused at admission while nothing
+  of it is durable.
+- **Memory.** The machine plans, releases and reopens one page at a
+  time. `loadTransactionPagePayloads` scans one `(txn, page)` prefix.
+  The reopen scan authenticates paged targets with one page's hash state
+  and an order-independent multiset digest of `(relation, key hash)`
+  for rows and intents, so it keeps no per-key map for paged targets.
+- **Disk.** Staged rows and intents are resident until their page
+  releases.
+
+## Terabyte transactions
+
+The target is one RF3 `INSERT`, `UPDATE`, `COPY` or transaction of
+several terabytes. The machine encodings above are ready for it: nothing
+on the replicated path caps the page count or the totals. The work that
+is still proportional to transaction size, and how the systems that do
+this best handle it:
+
+- **Data is written three times** (log entry, staged page row, publish).
+  CockroachDB sideloads `AddSSTable` payloads out of the Raft log and
+  ingests the file; TiKV ingests SSTs through its import service. The
+  page command can carry an SST reference with the same chain digest,
+  so a page is written once and ingested on release. Follow-up.
+- **The Raft log.** Pages are ordinary entries and the log truncates as
+  they apply, like any entry. A follower that falls behind receives a
+  snapshot that includes the staged pages; snapshots must stream in
+  chunks, as CockroachDB's and TiKV's do, so a lagging follower catches
+  up mid-transaction. Follow-up.
+- **Intents keep a copy of each key.** CockroachDB writes the intent as
+  the provisional value itself (one copy) and resolves it
+  asynchronously after commit; Spanner holds locks at the leader and
+  buffers writes until commit. Here the intent row holds the key and
+  the page row holds the value, and release publishes the page.
+  Asynchronous resolution (commit visible at the decision, pages
+  published in the background) removes the release from the commit
+  path. Follow-up.
+- **Reopen** reads and hashes every resident staged row once.
+- **Visibility.** Current-time scans of the group refuse while any
+  intent is resident, and the closure hold pins `AS OF` reads at the
+  prepare timestamp until the final release. An active paged control
+  also holds the group's route drain for the same span. CockroachDB
+  bounds the equivalent effect with intent resolution batches and
+  separated lock tables.
+- **Backpressure.** Each page is one proposal through the ordinary
+  admission path, so one transaction cannot take more than its share of
+  the proposal pipeline; the gateway paces pages per target. Fairness
+  across transactions on a hot group is a gateway scheduling question
+  and is tracked with the emitter.
+- **Resume.** A crash or leader change resumes a prepare or release from
+  `PagesStaged` and `PagesReleased`, which the recovery read returns.
 
 ## Cost while pages are in flight
 
@@ -291,85 +374,35 @@ prepare timestamp, keep working.
 
 ## Compatibility
 
-### Codes and states only grow
+vibedb is unreleased, so the new operations ship ungated, as
+`ReplicatedPulseCoordinator` did (e5beeb42a): a cluster restarts onto one
+binary. There are no old replicas to protect.
 
-- The new operations take the next free `ReplicatedOperation` codes after
-  `ReplicatedPulseCoordinator`. Retired codes are never reused.
+- The new operations take the next free codes after
+  `ReplicatedPulseCoordinator` (20, 21, 22). The paged flag is byte 10
+  of the VTRC header; an unpaged command keeps it zero, so its bytes,
+  digest and client sequence are unchanged.
 - `TargetReleasing` is appended after `TargetReleased` (value 6).
-  `TargetState.valid` widens its range, and no persisted value changes.
-- `PagesStaged`, `PagesReleased`, the page count and the chain are new
-  control fields. A control with a page count of zero or one must encode
-  byte-identically to today.
-- `deterministicBundleApplySemantics` is not edited. Changing it changes
-  every group's apply contract digest, and the open in `machine.go`
-  then refuses every existing group (`apply_contract_match=false`). The
-  paged semantics get their own golden vectors instead.
-
-### Old replicas must never see a paged command
-
-An old binary has no defence against a paged command or row:
-
-- `planTransactionCommand` returns `ErrTransactionStateCorrupt` for an
-  unknown operation, which fails the replica.
-- `transactionStateOperationCompatible` rejects a persisted target
-  control in `TargetStaged`. A snapshot carrying a staging or releasing
-  control would make an old learner refuse to open.
-
-So the gate must hold at the proposer, and it must cover every host of
-every Raft replica, including learners. The apply path never consults
-it, because a process-local value would let replicas diverge.
-
-The commit that added `ReplicatedPulseCoordinator` (e5beeb42a) added an
-operation code with no gate at all, so it is no precedent for a safe
-rollout. The only cluster-wide gate today is
-`clusterversion.FeatureGate`. It is advanced only after every live node
-advertises the target version and `Finalize` commits it. The proposed
-gate is a new cluster version with a `paged_transaction_targets`
-feature. The gateway would build a paged target only when that feature
-is enabled, and would otherwise refuse it with `54000` as today.
-
-### Blocker
-
-The gate is not yet usable for this purpose:
-
-- `FeatureGate` lives in `gatewayruntime` (`UpgradeCoordinator`). The
-  `gateway` package and the participant builders do not see it, and no
-  feature is consulted on a write path yet.
-- Version reports come from `gatewayruntime` nodes. It is not verified
-  that every process hosting a Raft replica, including a standalone
-  `vibedb-shard` and a learner receiving a snapshot, takes part in the
-  version window. A replica host outside the window could receive a
-  paged command.
-
-Until both are settled, the paged commands must not be added to the
-machine, even unused. Op codes and control fields would then be fixed
-before the rollout rule that protects them.
+- A paged control is recognised by its 396-byte header; an unpaged
+  control encodes byte-identically to before.
+- The recovery summary grows from 146 to 162 bytes with the two page
+  counters and a paged flag bit.
+- `deterministicBundleApplySemantics` is not edited. The paged grammar
+  and records have their own golden digests
+  (`TestReplicatedPagedGolden`, `TestPagedRecordGolden`).
 
 ## Implementation order
 
-Each step is one pull request. Each keeps small transactions on exactly
-today's bytes.
-
-1. **Activation.** Wire the cluster version gate to every replica host
-   and expose it to the gateway write path. Prove that a host outside
-   the version window cannot join a group or receive its snapshot.
-2. **Machine commands, no emitter.** This step adds:
-   - the codec and control fields
-   - page-keyed payload rows and the one-page payload scan
-   - stage, release and abort pages
-   - the duplicate-key NO vote
-   - the closure hold in `TargetReleasing`
-   - recovery read fields
-   - golden vectors
-
-   Tests cover machine-level paged prepare, release and abort, a
-   duplicate key across pages, crash and reopen mid-release, the model
-   differential test with the new operations, and zero-allocation and
-   two-phase benchmarks unchanged for one-page targets.
-3. **Gateway.** This step adds the splitter, the sealed page count, the
-   wave and recovery resumption, the interactive path and the
-   single-group lane switch. It lifts the builder cap only behind the
-   gate. Tests commit 10,000 rows in one RF3 transaction and in one
-   `COPY`, and kill the gateway between release pages.
-4. **Docs.** Update the limits in [transactions](../transactions.md),
+1. **Machine.** Done: codec and control fields, page-keyed rows and the
+   one-page scan, stage, release and abort pages, the duplicate-key NO
+   vote, the closure hold in `TargetReleasing`, recovery read fields,
+   bounded reopen verification and golden vectors.
+2. **Gateway.** The key-group splitter, paged emitters for the request
+   ledger, the interactive coordinator and recovery, the single-group
+   lane switch, and removal of the builder, `COPY` and materialized-view
+   caps. Process tests commit, `COPY` and roll back 1,000,000 rows on
+   `cluster dev` with bounded RSS.
+3. **Docs.** Update [transactions](../transactions.md),
    [pgwire](../api/pgwire.md) and [limits](../reference/limits.md).
+4. **Terabyte follow-ups.** Sideloaded page payloads, chunked snapshot
+   streaming, and asynchronous release, as listed above.

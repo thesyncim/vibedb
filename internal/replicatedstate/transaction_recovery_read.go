@@ -25,8 +25,9 @@ const (
 const (
 	MaxTransactionRecoveryScanRows = 256
 	// TransactionRecoverySummaryBytes is the exact encoded fixed-record charge:
-	// 16+1+1+8+1+8+16+16+8+32+8+1+1+4+1+12+12.
-	TransactionRecoverySummaryBytes = 146
+	// 16+1+1+8+1+8+16+16+8+32+8+1+1+4+1+12+12, then a paged target's
+	// uint64 PagesStaged and PagesReleased (zero for every other control).
+	TransactionRecoverySummaryBytes = 162
 	MaxTransactionRecoveryScanBytes = MaxTransactionRecoveryScanRows * TransactionRecoverySummaryBytes
 	// MaxTransactionRecoveryReadBytes is the exact largest legal material
 	// response: one fixed record followed by one maximum VTM1 page.
@@ -90,7 +91,13 @@ type TransactionRecoveryRecord struct {
 	// timestamp, or the one a target's rows were published at.
 	PrepareTimestamp hlc.Timestamp
 	CommitTimestamp  hlc.Timestamp
-	Payload          []byte
+	// Paged marks a target staged over several commands; PagesStaged and
+	// PagesReleased are its uint64 progress counters, from which recovery
+	// resumes a release at the first unreleased page.
+	Paged         bool
+	PagesStaged   uint64
+	PagesReleased uint64
+	Payload       []byte
 }
 
 // TransactionRecoveryReadResult aliases only the caller-owned record and
@@ -567,5 +574,8 @@ func transactionRecoveryRecord(control TransactionControl) TransactionRecoveryRe
 		RecoveryPulse:       control.RecoveryPulse,
 		PrepareTimestamp:    control.PrepareTimestamp,
 		CommitTimestamp:     control.CommitTimestamp,
+		Paged:               control.Paged,
+		PagesStaged:         control.PagesStaged,
+		PagesReleased:       control.PagesReleased,
 	}
 }

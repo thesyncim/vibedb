@@ -17,19 +17,35 @@ import (
 const (
 	transactionCodecSentinel = uint16(0)
 
-	transactionControlHeaderBytes     = 372
-	transactionPayloadHeaderBytes     = 96
-	transactionManifestHeaderBytes    = 112
-	transactionMutationHeaderBytes    = 160
-	transactionIntentHeaderBytes      = 80
-	transactionControlStorageKeyBytes = 18
-	transactionPayloadStorageKeyBytes = 17
-	transactionManifestKeyBytes       = 21
-	transactionMutationKeyBytes       = 23
-	transactionIntentKeyBytes         = 35
+	transactionControlHeaderBytes = 372
+	// A paged target control extends the fixed header with three uint64
+	// counters: pages staged, pages released and mutations staged. An
+	// unpaged control keeps the 372-byte header byte for byte.
+	transactionPagedControlHeaderBytes = transactionControlHeaderBytes + 24
+	transactionPayloadHeaderBytes      = 96
+	transactionManifestHeaderBytes     = 112
+	transactionMutationHeaderBytes     = 160
+	transactionIntentHeaderBytes       = 80
+	transactionControlStorageKeyBytes  = 18
+	transactionPayloadStorageKeyBytes  = 17
+	transactionManifestKeyBytes        = 21
+	transactionMutationKeyBytes        = 23
+	transactionIntentKeyBytes          = 35
 
-	MaxTransactionControlRecordBytes = transactionControlHeaderBytes +
+	MaxTransactionControlRecordBytes = transactionPagedControlHeaderBytes +
 		distributedtxn.MaxIntentScopes*8 + recordChecksumLen
+	// maxUnpagedTransactionControlRecordBytes is the largest unpaged
+	// control. The frozen system-table limits derive from it.
+	maxUnpagedTransactionControlRecordBytes = transactionControlHeaderBytes +
+		distributedtxn.MaxIntentScopes*8 + recordChecksumLen
+	// PagedTargetPageFramingBytes is the most a paged page stores beyond
+	// the same mutations staged unpaged: the control extension and the
+	// page index in each relation row's key and header. A paged begin
+	// carries its page 0 with the coordinator, so the gateway budgets page
+	// 0 of a begin this much below the frozen batch bytes.
+	PagedTargetPageFramingBytes = (transactionPagedControlHeaderBytes - transactionControlHeaderBytes) +
+		replication.MaxRelationsPerBundle*((transactionPagedRelationPayloadKeyBytes-transactionRelationPayloadKeyBytes)+
+			(transactionPagedRelationPayloadHeaderBytes-transactionRelationPayloadHeaderBytes))
 	MaxTransactionCoordinatorPayloadRecordBytes = transactionPayloadHeaderBytes +
 		distributedtxn.MaxCoordinatorRecordBytes + recordChecksumLen
 	MaxTransactionManifestPageRecordBytes = transactionManifestHeaderBytes +
@@ -39,9 +55,10 @@ const (
 	MaxTransactionIntentRecordBytes = transactionIntentHeaderBytes +
 		replication.MaxMutationKeyBytes + recordChecksumLen
 
-	// MaxTransactionResidentBytes is a per-transaction byte admission ceiling,
-	// not a target or mutation-count contract. It includes exact encoded
-	// system keys and values retained by the shard state machine.
+	// MaxTransactionResidentBytes is the byte admission ceiling of one
+	// unpaged target, whose single command is already bounded far below it.
+	// A paged target has no ceiling: its resident bytes are uint64 counters
+	// bounded only by the disk.
 	MaxTransactionResidentBytes = 128 << 20
 )
 
@@ -171,6 +188,16 @@ type TransactionControl struct {
 	// prepared it; empty unless the prepare voted yes. It role-overlays
 	// ManifestNextPage and ManifestNextTarget, which targets never own.
 	PrepareTimestamp hlc.Timestamp
+	// Paged marks a target staged as two or more pages. Its control uses the
+	// extended header. PagesStaged and PagesReleased are the resumable
+	// progress counters, and PayloadCount is the full uint64 mutation count.
+	// PageChain is the running chain c_PagesStaged while the target stages
+	// without a vote; it role-overlays PrepareCommandDigest, which a vote
+	// replaces it with.
+	Paged         bool
+	PagesStaged   uint64
+	PagesReleased uint64
+	PageChain     distributedtxn.Digest
 	// CommitTimestamp is the transaction's single commit timestamp. A
 	// coordinator records it with a commit decision; a target records the one
 	// its commit apply-release carried, which is the timestamp its rows became
@@ -268,6 +295,24 @@ func TransactionIntentStorageKey(
 	return key, nil
 }
 
+// transactionControlHoldsPageChain reports a paged target that stages
+// without a vote, whose digest slot holds the running page chain.
+func transactionControlHoldsPageChain(control TransactionControl) bool {
+	return control.Paged && control.Role == distributedtxn.ReplicatedRoleTarget &&
+		distributedtxn.TargetState(control.State) == distributedtxn.TargetStaged &&
+		control.PrepareResultCode == 0
+}
+
+// transactionControlRecordResidentBytes is the exact key and value charge of
+// control, paged or not.
+func transactionControlRecordResidentBytes(control TransactionControl) (uint64, error) {
+	bytes, err := TransactionControlResidentBytes(len(control.IntentScopes))
+	if control.Paged {
+		bytes += transactionPagedControlHeaderBytes - transactionControlHeaderBytes
+	}
+	return bytes, err
+}
+
 func TransactionControlResidentBytes(scopeCount int) (uint64, error) {
 	if scopeCount < 0 || scopeCount > distributedtxn.MaxIntentScopes {
 		return 0, ErrTransactionStateCorrupt
@@ -312,7 +357,11 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	if !transactionControlValid(control) {
 		return dst, ErrTransactionStateCorrupt
 	}
-	total := transactionControlHeaderBytes + len(control.IntentScopes)*8 + recordChecksumLen
+	header := transactionControlHeaderBytes
+	if control.Paged {
+		header = transactionPagedControlHeaderBytes
+	}
+	total := header + len(control.IntentScopes)*8 + recordChecksumLen
 	start := len(dst)
 	dst = append(dst, make([]byte, total)...)
 	frame := dst[start:]
@@ -356,7 +405,7 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	default:
 		return dst[:start], ErrTransactionStateCorrupt
 	}
-	binary.LittleEndian.PutUint16(frame[16:18], transactionControlHeaderBytes)
+	binary.LittleEndian.PutUint16(frame[16:18], uint16(header))
 	binary.LittleEndian.PutUint16(frame[18:20], uint16(len(control.IntentScopes)))
 	binary.LittleEndian.PutUint32(frame[20:24], uint32(total))
 	copy(frame[24:40], control.ID[:])
@@ -365,9 +414,11 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	binary.LittleEndian.PutUint64(frame[80:88], control.PayloadBytes)
 	// PayloadCount is admission-bounded below 2^48; pack the relation-row count
 	// into the otherwise unreachable high 16 bits without growing every control.
-	binary.LittleEndian.PutUint64(
-		frame[88:96], control.PayloadCount|uint64(control.PayloadRelationCount)<<48,
-	)
+	if !control.Paged {
+		binary.LittleEndian.PutUint64(
+			frame[88:96], control.PayloadCount|uint64(control.PayloadRelationCount)<<48,
+		)
+	}
 	copy(frame[96:112], control.CoordinatorGroup[:])
 	copy(frame[112:128], control.CoordinatorShardIncarnation[:])
 	binary.LittleEndian.PutUint64(frame[128:136], control.CoordinatorAllocation)
@@ -398,13 +449,20 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	binary.LittleEndian.PutUint64(frame[280:288], control.ManifestEncodedBytes)
 	if control.Role == distributedtxn.ReplicatedRoleCoordinator {
 		copy(frame[288:320], control.ManifestChainDigest[:])
+	} else if transactionControlHoldsPageChain(control) {
+		copy(frame[288:320], control.PageChain[:])
 	} else {
 		copy(frame[288:320], control.PrepareCommandDigest[:])
 	}
 	binary.LittleEndian.PutUint64(frame[320:328], control.ControllerEpoch)
 	copy(frame[328:360], control.ExecutionPinDigest[:])
 	putTransactionTimestamp(frame[360:372], control.CommitTimestamp)
-	cursor := transactionControlHeaderBytes
+	if control.Paged {
+		binary.LittleEndian.PutUint64(frame[372:380], control.PagesStaged)
+		binary.LittleEndian.PutUint64(frame[380:388], control.PagesReleased)
+		binary.LittleEndian.PutUint64(frame[388:396], control.PayloadCount)
+	}
+	cursor := header
 	for _, scope := range control.IntentScopes {
 		binary.LittleEndian.PutUint32(frame[cursor:cursor+4], scope.Start)
 		binary.LittleEndian.PutUint32(frame[cursor+4:cursor+8], scope.End)
@@ -435,17 +493,20 @@ func OpenTransactionControlInto(
 		src[8] != byte(transactionCodecSentinel) ||
 		src[9] > byte(ResultTypeViolation-ResultKeyExists)+1 ||
 		src[9] != 0 && (src[15]>>4)&3 != 2 || src[15]&(1<<6) != 0 ||
-		binary.LittleEndian.Uint16(src[16:18]) != transactionControlHeaderBytes ||
 		binary.LittleEndian.Uint32(src[20:24]) != uint32(len(src)) ||
 		!verifyRecord(src, transactionControlChecksumDomain) {
 		return TransactionControlView{}, ErrTransactionStateCorrupt
 	}
+	header := int(binary.LittleEndian.Uint16(src[16:18]))
+	paged := header == transactionPagedControlHeaderBytes
 	count := int(binary.LittleEndian.Uint16(src[18:20]))
-	if count > distributedtxn.MaxIntentScopes || cap(scopeScratch) < count ||
-		transactionControlHeaderBytes+count*8+recordChecksumLen != len(src) {
+	if header != transactionControlHeaderBytes && !paged ||
+		count > distributedtxn.MaxIntentScopes || cap(scopeScratch) < count ||
+		header+count*8+recordChecksumLen != len(src) {
 		return TransactionControlView{}, ErrTransactionStateCorrupt
 	}
 	view := TransactionControlView{raw: src[:len(src):len(src)]}
+	view.Paged = paged
 	view.Role = distributedtxn.ReplicatedRole(src[10])
 	view.State = src[11]
 	view.PayloadKind = distributedtxn.ReplicatedPayloadKind(src[12])
@@ -460,7 +521,10 @@ func OpenTransactionControlInto(
 	view.CoordinatorDecision = distributedtxn.CoordinatorState((src[15] >> 1) & 7)
 	switch (src[15] >> 4) & 3 {
 	case 0:
-		if !view.CancellationWitness {
+		// A paged target never records IntentBusy (only a direct apply
+		// does), so its zero vote means it has not voted. Every other zero
+		// vote is a direct IntentBusy witness.
+		if !view.CancellationWitness && !paged {
 			view.PrepareResultCode = ResultIntentBusy
 		}
 	case 1:
@@ -480,6 +544,14 @@ func OpenTransactionControlInto(
 	packedPayloadCount := binary.LittleEndian.Uint64(src[88:96])
 	view.PayloadCount = packedPayloadCount & (uint64(1)<<48 - 1)
 	view.PayloadRelationCount = uint16(packedPayloadCount >> 48)
+	if paged {
+		if packedPayloadCount != 0 {
+			return TransactionControlView{}, ErrTransactionStateCorrupt
+		}
+		view.PagesStaged = binary.LittleEndian.Uint64(src[372:380])
+		view.PagesReleased = binary.LittleEndian.Uint64(src[380:388])
+		view.PayloadCount = binary.LittleEndian.Uint64(src[388:396])
+	}
 	copy(view.CoordinatorGroup[:], src[96:112])
 	copy(view.CoordinatorShardIncarnation[:], src[112:128])
 	view.CoordinatorAllocation = binary.LittleEndian.Uint64(src[128:136])
@@ -517,12 +589,14 @@ func OpenTransactionControlInto(
 	copy(view.ExecutionPinDigest[:], src[328:360])
 	if view.Role == distributedtxn.ReplicatedRoleCoordinator {
 		copy(view.ManifestChainDigest[:], src[288:320])
+	} else if transactionControlHoldsPageChain(view.TransactionControl) {
+		copy(view.PageChain[:], src[288:320])
 	} else {
 		copy(view.PrepareCommandDigest[:], src[288:320])
 	}
 	if count != 0 {
 		view.IntentScopes = scopeScratch[:count:count]
-		cursor := transactionControlHeaderBytes
+		cursor := header
 		for index := range view.IntentScopes {
 			view.IntentScopes[index] = distributedtxn.IntentScope{
 				Start: binary.LittleEndian.Uint32(src[cursor : cursor+4]),
@@ -970,8 +1044,10 @@ func transactionControlTimestampsValid(control TransactionControl) bool {
 	return control.CommitTimestamp.IsEmpty() ||
 		!control.PrepareTimestamp.IsEmpty() &&
 			!control.CommitTimestamp.Less(control.PrepareTimestamp) &&
-			distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
-			control.AffectedRowsValid
+			(distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
+				control.AffectedRowsValid ||
+				control.Paged && distributedtxn.TargetState(control.State) == distributedtxn.TargetReleasing &&
+					control.LastOperation == distributedtxn.ReplicatedApplyReleaseTargetPage)
 }
 
 func transactionControlValid(control TransactionControl) bool {
@@ -993,17 +1069,29 @@ func transactionControlValid(control TransactionControl) bool {
 			!transactionFailedFusedPrepareWitness(control)) {
 		return false
 	}
-	creation := control.LastOperation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
-		control.LastOperation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator ||
-		control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget ||
-		control.CancellationWitness
-	if creation != (control.LastExpectedRevision == 0) {
-		return false
+	if control.Paged {
+		// A paged control's creation is its page-0 stage. Its later stage
+		// pages and its vote reuse stage operations at a nonzero revision.
+		if control.LastExpectedRevision == 0 &&
+			control.LastOperation != distributedtxn.ReplicatedStagePrepareTargetPage {
+			return false
+		}
+	} else {
+		creation := control.LastOperation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
+			control.LastOperation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator ||
+			control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget ||
+			control.CancellationWitness
+		if creation != (control.LastExpectedRevision == 0) {
+			return false
+		}
 	}
-	wantControl, err := TransactionControlResidentBytes(len(control.IntentScopes))
+	wantControl, err := transactionControlRecordResidentBytes(control)
 	if err != nil || control.ResidentControlBytes != wantControl ||
 		!transactionResidentCountersValid(control) {
 		return false
+	}
+	if control.Paged {
+		return transactionPagedTargetValid(control)
 	}
 	if control.Role == distributedtxn.ReplicatedRoleCoordinator {
 		if control.CancellationWitness {
@@ -1095,6 +1183,85 @@ func transactionControlValid(control TransactionControl) bool {
 	return !control.AffectedRowsValid && control.AffectedRows == 0
 }
 
+// transactionPagedTargetValid checks a paged target control. Its progress is
+// PagesStaged and PagesReleased; the rows of pages [PagesReleased,
+// PagesStaged) remain. A refused page leaves the control staged with the
+// vote recorded until abort pages remove the earlier pages.
+func transactionPagedTargetValid(control TransactionControl) bool {
+	if control.Role != distributedtxn.ReplicatedRoleTarget || control.CancellationWitness ||
+		control.TargetOrdinal != 0 ||
+		control.PayloadKind != distributedtxn.ReplicatedPayloadTargetStage ||
+		control.PayloadRelationCount != 0 ||
+		!distributedtxn.ValidateIntentScopes(control.IntentScopes, control.BucketBits) ||
+		control.ResidentPayloadBytes != 0 || control.ResidentManifestBytes != 0 ||
+		control.ManifestEncodedBytes != 0 ||
+		control.CoordinatorDecision != distributedtxn.CoordinatorInvalid ||
+		control.CoordinatorTargetOrdinal != 0 || control.AffectedRows < 0 ||
+		control.PagesReleased > control.PagesStaged ||
+		control.PrepareResultCode != 0 && control.PrepareResultCode != ResultApplied &&
+			!transactionRejectedVote(control.PrepareResultCode) &&
+			control.PrepareResultCode != ResultWrongShard {
+		return false
+	}
+	state := distributedtxn.TargetState(control.State)
+	active := state != distributedtxn.TargetReleased
+	if active != (control.ResidentMutationBytes != 0) || active != (control.ResidentIntentBytes != 0) ||
+		active != (control.PagesStaged > control.PagesReleased) ||
+		active && (control.PayloadCount == 0 || control.PayloadBytes == 0) {
+		return false
+	}
+	noRows := !control.AffectedRowsValid && control.AffectedRows == 0
+	voted := control.PrepareResultCode != 0
+	if voted != (control.PrepareCommandDigest != (replication.Digest{})) {
+		return false
+	}
+	switch state {
+	case distributedtxn.TargetStaged:
+		if control.PagesReleased != 0 || !noRows || !control.PrepareTimestamp.IsEmpty() ||
+			control.PrepareResultCode == ResultApplied {
+			return false
+		}
+		if !voted {
+			return control.PageChain != (distributedtxn.Digest{}) &&
+				control.LastOperation == distributedtxn.ReplicatedStagePrepareTargetPage
+		}
+		return control.LastOperation == distributedtxn.ReplicatedStagePrepareTargetPage ||
+			control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget
+	case distributedtxn.TargetPrepared:
+		return control.PrepareResultCode == ResultApplied && control.PagesStaged >= 2 &&
+			control.PagesReleased == 0 && !control.PrepareTimestamp.IsEmpty() &&
+			control.CommitTimestamp.IsEmpty() && noRows &&
+			control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget
+	case distributedtxn.TargetReleasing:
+		if control.PagesReleased == 0 || control.AffectedRowsValid {
+			return false
+		}
+		if control.LastOperation == distributedtxn.ReplicatedApplyReleaseTargetPage {
+			return control.PrepareResultCode == ResultApplied && control.PagesStaged >= 2
+		}
+		return control.LastOperation == distributedtxn.ReplicatedAbortReleaseTargetPage &&
+			control.CommitTimestamp.IsEmpty() && control.AffectedRows == 0
+	case distributedtxn.TargetReleased:
+		switch control.LastOperation {
+		case distributedtxn.ReplicatedApplyReleaseTarget:
+			return control.PrepareResultCode == ResultApplied &&
+				control.PagesStaged >= 2 && control.PagesReleased == control.PagesStaged &&
+				control.AffectedRowsValid
+		case distributedtxn.ReplicatedAbortReleaseTarget:
+			return control.PagesReleased == control.PagesStaged && noRows &&
+				control.CommitTimestamp.IsEmpty()
+		case distributedtxn.ReplicatedStagePrepareTargetPage:
+			// Page 0 refused: nothing became durable but the vote witness.
+			return control.PagesStaged == 0 && control.LastExpectedRevision == 0 &&
+				voted && control.PrepareResultCode != ResultApplied && noRows &&
+				control.PrepareTimestamp.IsEmpty() && control.CommitTimestamp.IsEmpty()
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func transactionDirectIntentBusyResult(control TransactionControl) bool {
 	return control.PrepareResultCode == ResultIntentBusy &&
 		control.Role == distributedtxn.ReplicatedRoleTarget &&
@@ -1139,7 +1306,8 @@ func transactionCancellationWitnessValid(control TransactionControl) bool {
 func transactionFailedFusedPrepareWitness(control TransactionControl) bool {
 	return control.Role == distributedtxn.ReplicatedRoleTarget &&
 		distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
-		control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget &&
+		(control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget ||
+			control.Paged && control.LastOperation == distributedtxn.ReplicatedStagePrepareTargetPage) &&
 		control.LastExpectedRevision == 0 &&
 		(transactionRejectedVote(control.LastResultCode) ||
 			control.LastResultCode == ResultWrongShard) &&
@@ -1215,21 +1383,21 @@ func finishTransactionManifestRoot(
 }
 
 func transactionResidentCountersValid(control TransactionControl) bool {
-	total := control.ResidentControlBytes
-	if total > MaxTransactionResidentBytes {
-		return false
+	ceiling := uint64(MaxTransactionResidentBytes)
+	if control.Paged {
+		// A paged target has no byte ceiling; its counters must only not
+		// overflow their uint64 sum.
+		ceiling = math.MaxUint64
 	}
+	total := control.ResidentControlBytes
 	for _, value := range [...]uint64{
 		control.ResidentPayloadBytes, control.ResidentManifestBytes,
 		control.ResidentMutationBytes, control.ResidentIntentBytes,
 	} {
-		if value > MaxTransactionResidentBytes-total {
+		if total > ceiling || value > ceiling-total {
 			return false
 		}
 		total += value
-	}
-	if total > MaxTransactionResidentBytes {
-		return false
 	}
 	terminal := control.Role == distributedtxn.ReplicatedRoleCoordinator &&
 		distributedtxn.CoordinatorState(control.State) == distributedtxn.CoordinatorRetired ||
@@ -1311,7 +1479,10 @@ func transactionOperationRole(
 	case distributedtxn.ReplicatedStagePrepareTarget,
 		distributedtxn.ReplicatedApplySingleTarget,
 		distributedtxn.ReplicatedApplyReleaseTarget,
-		distributedtxn.ReplicatedAbortReleaseTarget:
+		distributedtxn.ReplicatedAbortReleaseTarget,
+		distributedtxn.ReplicatedStagePrepareTargetPage,
+		distributedtxn.ReplicatedApplyReleaseTargetPage,
+		distributedtxn.ReplicatedAbortReleaseTargetPage:
 		return role == distributedtxn.ReplicatedRoleTarget
 	default:
 		return false
@@ -1340,8 +1511,14 @@ func transactionStateOperationCompatible(
 		return false
 	}
 	switch distributedtxn.TargetState(state) {
+	case distributedtxn.TargetStaged:
+		return operation == distributedtxn.ReplicatedStagePrepareTargetPage ||
+			operation == distributedtxn.ReplicatedStagePrepareTarget
 	case distributedtxn.TargetPrepared:
 		return operation == distributedtxn.ReplicatedStagePrepareTarget
+	case distributedtxn.TargetReleasing:
+		return operation == distributedtxn.ReplicatedApplyReleaseTargetPage ||
+			operation == distributedtxn.ReplicatedAbortReleaseTargetPage
 	case distributedtxn.TargetReleased:
 		return operation == distributedtxn.ReplicatedApplyReleaseTarget ||
 			operation == distributedtxn.ReplicatedApplySingleTarget ||

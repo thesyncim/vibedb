@@ -40,8 +40,9 @@ func ClosedTimestampAt(commitClock, minPrepared hlc.Timestamp) hlc.Timestamp {
 // state after a yes vote: its writes are durable intents that will publish at
 // or above its prepare timestamp.
 func targetHoldsClosure(control TransactionControl) bool {
+	state := distributedtxn.TargetState(control.State)
 	return control.Role != distributedtxn.ReplicatedRoleCoordinator &&
-		distributedtxn.TargetState(control.State) == distributedtxn.TargetPrepared &&
+		(state == distributedtxn.TargetPrepared || state == distributedtxn.TargetReleasing) &&
 		!control.PrepareTimestamp.IsEmpty()
 }
 

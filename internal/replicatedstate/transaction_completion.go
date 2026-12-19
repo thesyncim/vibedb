@@ -161,6 +161,7 @@ func transactionOperationCanRejectPrepare(
 ) bool {
 	if role == distributedtxn.ReplicatedRoleTarget {
 		return operation == distributedtxn.ReplicatedStagePrepareTarget ||
+			operation == distributedtxn.ReplicatedStagePrepareTargetPage ||
 			operation == distributedtxn.ReplicatedApplySingleTarget
 	}
 	return role == distributedtxn.ReplicatedRoleCoordinator &&
@@ -287,7 +288,10 @@ func transactionCompletionDisposition(
 		command.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator ||
 		command.Operation == distributedtxn.ReplicatedApplySingleTarget ||
 		command.Operation == distributedtxn.ReplicatedApplyReleaseTarget ||
-		command.Operation == distributedtxn.ReplicatedAbortReleaseTarget) {
+		command.Operation == distributedtxn.ReplicatedAbortReleaseTarget ||
+		command.Operation == distributedtxn.ReplicatedStagePrepareTargetPage ||
+		command.Operation == distributedtxn.ReplicatedApplyReleaseTargetPage ||
+		command.Operation == distributedtxn.ReplicatedAbortReleaseTargetPage) {
 		return transactionRetryConflict, ResultTransactionConflict, nil
 	}
 	exact, historicalResult, err := transactionHistoricalRetryExact(
@@ -318,6 +322,9 @@ func transactionHistoricalRetryExact(
 	control TransactionControl,
 	snapshot pointSnapshot,
 ) (bool, uint32, error) {
+	if command.Role == distributedtxn.ReplicatedRoleTarget && command.Page.Paged {
+		return transactionPagedRetryExact(command, commandDigest, control)
+	}
 	switch command.Operation {
 	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator:
@@ -377,6 +384,58 @@ func transactionHistoricalRetryExact(
 	default:
 		return false, 0, ErrTransactionStateCorrupt
 	}
+}
+
+// transactionPagedRetryExact settles an earlier page command of a paged
+// target from its progress counters. Pages apply strictly in index order, so
+// a page below the counter applied, and a refused page is the one the
+// counter stopped at.
+func transactionPagedRetryExact(
+	command distributedtxn.ReplicatedCommandView,
+	commandDigest replication.Digest,
+	control TransactionControl,
+) (bool, uint32, error) {
+	if !control.Paged {
+		return false, 0, nil
+	}
+	stage := command.Operation == distributedtxn.ReplicatedStagePrepareTargetPage ||
+		command.Operation == distributedtxn.ReplicatedStagePrepareTarget
+	// Release and abort commands carry no stage; the control's identity and
+	// counters settle them.
+	if stage && !transactionTargetStageRetryExact(command, control) {
+		return false, 0, nil
+	}
+	index := command.Page.Index
+	state := distributedtxn.TargetState(control.State)
+	refused := control.PrepareResultCode != 0 && control.PrepareResultCode != ResultApplied
+	switch command.Operation {
+	case distributedtxn.ReplicatedStagePrepareTargetPage:
+		if index < control.PagesStaged {
+			return true, ResultApplied, nil
+		}
+		return refused && index == control.PagesStaged &&
+			control.PrepareCommandDigest == commandDigest, control.PrepareResultCode, nil
+	case distributedtxn.ReplicatedStagePrepareTarget:
+		return control.PrepareCommandDigest == commandDigest &&
+			(control.PrepareResultCode == ResultApplied || refused), control.PrepareResultCode, nil
+	case distributedtxn.ReplicatedApplyReleaseTargetPage, distributedtxn.ReplicatedApplyReleaseTarget:
+		decided := state == distributedtxn.TargetReleasing &&
+			control.LastOperation == distributedtxn.ReplicatedApplyReleaseTargetPage ||
+			state == distributedtxn.TargetReleased &&
+				control.LastOperation == distributedtxn.ReplicatedApplyReleaseTarget
+		final := command.Operation == distributedtxn.ReplicatedApplyReleaseTarget
+		return decided && index < control.PagesReleased &&
+			final == (index+1 == control.PagesStaged), ResultApplied, nil
+	case distributedtxn.ReplicatedAbortReleaseTargetPage, distributedtxn.ReplicatedAbortReleaseTarget:
+		decided := state == distributedtxn.TargetReleasing &&
+			control.LastOperation == distributedtxn.ReplicatedAbortReleaseTargetPage ||
+			state == distributedtxn.TargetReleased &&
+				control.LastOperation == distributedtxn.ReplicatedAbortReleaseTarget
+		final := command.Operation == distributedtxn.ReplicatedAbortReleaseTarget
+		return decided && index < control.PagesReleased &&
+			final == (index+1 == control.PagesStaged), ResultApplied, nil
+	}
+	return false, 0, ErrTransactionStateCorrupt
 }
 
 func transactionTargetAbortFenceRetryExact(
@@ -484,7 +543,19 @@ func transactionCoordinatorBeginRetryExact(
 		return false, 0, errors.Join(err, ErrTransactionStateCorrupt)
 	}
 	if !transactionTargetStageRetryExact(command, target.TransactionControl) ||
-		target.PrepareResultCode != control.PrepareResultCode ||
+		target.Paged != command.Page.Paged {
+		return false, 0, nil
+	}
+	if target.Paged {
+		// The begin staged page 0. It was accepted if the target's counter
+		// passed it, and refused if the target's vote is this command's.
+		if target.PagesStaged != 0 {
+			return control.PrepareResultCode == ResultApplied, ResultApplied, nil
+		}
+		return target.PrepareCommandDigest == commandDigest &&
+			target.PrepareResultCode == control.PrepareResultCode, control.PrepareResultCode, nil
+	}
+	if target.PrepareResultCode != control.PrepareResultCode ||
 		target.PrepareCommandDigest != commandDigest {
 		return false, 0, nil
 	}

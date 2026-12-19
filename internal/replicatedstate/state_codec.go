@@ -772,8 +772,10 @@ func validStateTransactionCounters(state State) bool {
 		state.TransactionResidentBytes < state.TransactionControlCount*minimumControlBytes {
 		return false
 	}
-	return state.TransactionControlCount <= math.MaxUint64/MaxTransactionResidentBytes &&
-		state.TransactionResidentBytes <= state.TransactionControlCount*MaxTransactionResidentBytes
+	// No upper bound: a paged target's resident bytes grow with its staged
+	// pages and are bounded only by the store. The reopen scan proves the
+	// counter equals the bytes it finds.
+	return true
 }
 
 func stateHasExecutionPins(state State) bool {

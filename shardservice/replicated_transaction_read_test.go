@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -107,10 +108,10 @@ func TestReplicatedTransactionRecoveryRequestGolden(t *testing.T) {
 	got := sha256.Sum256(encoded.Bytes())
 	want := [sha256.Size]byte{
 		// This literal freezes the sole fixed-body request grammar.
-		0xd1, 0x06, 0xb2, 0xa5, 0xd3, 0xa6, 0x11, 0x8b,
-		0x50, 0xa5, 0xd1, 0x51, 0xfd, 0x7b, 0x2f, 0x70,
-		0x19, 0x20, 0xa3, 0x3b, 0xa6, 0xf7, 0xcf, 0x74,
-		0x02, 0xc8, 0x16, 0xc5, 0xde, 0xc5, 0x21, 0xd0,
+		0x5f, 0x13, 0xad, 0x11, 0xeb, 0x90, 0x16, 0x7b,
+		0xf8, 0xc6, 0x95, 0x83, 0xfa, 0xb7, 0xc4, 0x29,
+		0x0f, 0x84, 0xec, 0xfb, 0x9c, 0xf6, 0x84, 0x0e,
+		0x0d, 0xcd, 0x7d, 0xa1, 0x2b, 0x67, 0x69, 0x6b,
 	}
 	if got != want {
 		t.Fatalf("recovery request golden digest=%x; update only for an intentional grammar change", got)
@@ -225,7 +226,8 @@ func TestReplicatedTransactionRecoveryCancellationWitnessRoundTripAndMalformed(t
 	}
 	base := replicatedTransactionReadValueHeaderBytes
 	for name, mutate := range map[string]func([]byte){
-		"unknown-flag":          func(raw []byte) { raw[base+115] |= 1 << 2 },
+		"unknown-flag":          func(raw []byte) { raw[base+115] |= 1 << 3 },
+		"paged-cancellation":    func(raw []byte) { raw[base+115] |= 1 << 2 },
 		"affected-cancellation": func(raw []byte) { raw[base+115] |= 1 },
 		"wide-ordinal": func(raw []byte) {
 			binary.BigEndian.PutUint64(raw[base+107:base+115], uint64(1)<<32)
@@ -242,6 +244,58 @@ func TestReplicatedTransactionRecoveryCancellationWitnessRoundTripAndMalformed(t
 				t.Fatalf("malformed cancellation error=%v", err)
 			}
 		})
+	}
+}
+
+// A paged target's progress counters are full uint64 fields: the wire never
+// bounds how many pages a target stages.
+func TestReplicatedTransactionRecoveryPagedProgressRoundTripAndMalformed(t *testing.T) {
+	id := testTransactionID(215)
+	record := replicatedRecoveryTestRecord(id, distributedtxn.ReplicatedRoleTarget,
+		uint8(distributedtxn.TargetReleasing), distributedtxn.ReplicatedPayloadTargetStage)
+	record.Paged = true
+	record.PayloadCount = math.MaxUint64
+	record.PagesStaged = math.MaxUint64
+	record.PagesReleased = math.MaxUint64 - 1
+	encoded, err := AppendReplicatedTransactionReadValue(nil, ReplicatedTransactionReadValue{
+		Kind: ReplicatedTransactionLookupTarget, Complete: true,
+		Records: []replicatedstate.TransactionRecoveryRecord{record},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var arena [1]replicatedstate.TransactionRecoveryRecord
+	opened, err := OpenReplicatedTransactionReadValueInto(encoded, arena[:0])
+	if err != nil || len(opened.Records) != 1 || !opened.Records[0].Paged ||
+		opened.Records[0].PagesStaged != math.MaxUint64 ||
+		opened.Records[0].PagesReleased != math.MaxUint64-1 ||
+		opened.Records[0].State != uint8(distributedtxn.TargetReleasing) {
+		t.Fatalf("opened paged=%+v err=%v", opened, err)
+	}
+	base := replicatedTransactionReadValueHeaderBytes
+	for name, mutate := range map[string]func([]byte){
+		"released-past-staged": func(raw []byte) {
+			binary.BigEndian.PutUint64(raw[base+146:base+154], 1)
+		},
+		"unpaged-counters": func(raw []byte) { raw[base+115] &^= 1 << 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			malformed := bytes.Clone(encoded)
+			mutate(malformed)
+			if _, err := OpenReplicatedTransactionReadValueInto(
+				malformed, arena[:0],
+			); !errors.Is(err, ErrReplicatedWire) {
+				t.Fatalf("malformed paged error=%v", err)
+			}
+		})
+	}
+	unpaged := record
+	unpaged.Paged = false
+	if _, err := AppendReplicatedTransactionReadValue(nil, ReplicatedTransactionReadValue{
+		Kind: ReplicatedTransactionLookupTarget, Complete: true,
+		Records: []replicatedstate.TransactionRecoveryRecord{unpaged},
+	}); !errors.Is(err, ErrReplicatedWire) {
+		t.Fatalf("unpaged releasing record error=%v", err)
 	}
 }
 

@@ -94,7 +94,77 @@ const (
 	// authorized only after the durable pulse reaches the coordinator record's
 	// recovery limit.
 	ReplicatedPulseCoordinator
+	// ReplicatedStagePrepareTargetPage stages one page of a paged target
+	// without voting. Page zero creates the target control unless it rides in
+	// the coordinator begin. The last page is a ReplicatedStagePrepareTarget
+	// carrying its page index, and that command votes.
+	ReplicatedStagePrepareTargetPage
+	// ReplicatedApplyReleaseTargetPage publishes one page of a prepared paged
+	// target at the decision's commit timestamp. The last page is a
+	// ReplicatedApplyReleaseTarget carrying its page index.
+	ReplicatedApplyReleaseTargetPage
+	// ReplicatedAbortReleaseTargetPage deletes one staged page of a paged
+	// target. The last staged page is a ReplicatedAbortReleaseTarget carrying
+	// its page index.
+	ReplicatedAbortReleaseTargetPage
 )
+
+// TargetPageIndexBytes is the fixed little-endian uint64 page index a paged
+// target command carries as its whole payload. A coordinator begin carries
+// page 0 implicitly, since its payload is the coordinator record.
+const TargetPageIndexBytes = 8
+
+// TargetPage places one command of a paged target. An ordinary one-command
+// target has the zero value, and its bytes stay exactly as before: header
+// byte 10 is the paged flag and the index rides as an 8-byte payload. The
+// page count is never carried. The voting command's index fixes it, and the
+// chain root binds it, so no field bounds the number of pages.
+type TargetPage struct {
+	Index uint64
+	Paged bool
+}
+
+var (
+	targetPageChainDomain = []byte("vibedb/txn/page-chain\x00")
+	targetPageRootDomain  = []byte("vibedb/txn/page-root\x00")
+)
+
+// TargetPageChainSeed is c_0 of a paged target's chained mutation digest.
+func TargetPageChainSeed(id ID) Digest {
+	var material [32 + 16]byte
+	n := copy(material[:], targetPageChainDomain)
+	n += copy(material[n:], id[:])
+	return sha256.Sum256(material[:n])
+}
+
+// AdvanceTargetPageChain is c_{i+1} = SHA-256(c_i || i || D_i), where i is a
+// little-endian uint64 and D_i is the canonical mutation digest of page i.
+func AdvanceTargetPageChain(chain Digest, index uint64, page Digest) Digest {
+	var material [32 + 8 + 32]byte
+	copy(material[0:32], chain[:])
+	binary.LittleEndian.PutUint64(material[32:40], index)
+	copy(material[40:72], page[:])
+	return sha256.Sum256(material[:])
+}
+
+// FinishTargetPageChain is the MutationDigest every command of an n-page
+// target carries: SHA-256(domain || c_n || n), n a little-endian uint64. Its
+// domain differs from the single-command mutation digest, so a paged root
+// never equals one.
+func FinishTargetPageChain(chain Digest, pages uint64) Digest {
+	var material [32 + 32 + 8]byte
+	n := copy(material[:], targetPageRootDomain)
+	n += copy(material[n:], chain[:])
+	binary.LittleEndian.PutUint64(material[n:n+8], pages)
+	return sha256.Sum256(material[:n+8])
+}
+
+// replicatedPageIndexPayload reports whether a paged command carries its
+// page index as its payload.
+func replicatedPageIndexPayload(operation ReplicatedOperation, page TargetPage) bool {
+	return page.Paged && operation != ReplicatedBeginPrepareCoordinator &&
+		operation != ReplicatedBeginPrepareManifestCoordinator
+}
 
 // ReplicatedPayloadKind binds the control body to one existing canonical
 // durable record grammar. TransactionTargetStage is the compact exception: native
@@ -162,6 +232,10 @@ type ReplicatedCommand struct {
 	// maximum prepare timestamp of the participants outside the coordinator
 	// group; an apply-release from the ledger runner carries the decision's.
 	CommitTimestamp hlc.Timestamp
+	// Page places a paged target's command. Payload stays empty for a target
+	// page command: the encoder writes the index as the wire payload and the
+	// decoder moves it back here.
+	Page TargetPage
 }
 
 // ReplicatedCommandView is checksum- and semantics-validated. Payload aliases
@@ -468,7 +542,15 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 	out[7] = byte(command.PayloadKind)
 	binary.LittleEndian.PutUint16(out[8:10], replicatedCommandHeaderBytes)
 	binary.LittleEndian.PutUint32(out[12:16], uint32(total))
-	binary.LittleEndian.PutUint32(out[16:20], uint32(len(command.Payload)))
+	payloadBytes := len(command.Payload)
+	indexPayload := replicatedPageIndexPayload(command.Operation, command.Page)
+	if indexPayload {
+		payloadBytes = TargetPageIndexBytes
+	}
+	if command.Page.Paged {
+		out[10] = 1
+	}
+	binary.LittleEndian.PutUint32(out[16:20], uint32(payloadBytes))
 	binary.LittleEndian.PutUint64(out[24:32], command.ExpectedRevision)
 	copy(out[32:48], command.ID[:])
 	copy(out[48:64], command.Target.CoordinatorGroup[:])
@@ -491,7 +573,11 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 		binary.LittleEndian.PutUint32(out[cursor+4:cursor+8], command.Target.IntentScopes[i].End)
 		cursor += 8
 	}
-	copy(out[cursor:], command.Payload)
+	if indexPayload {
+		binary.LittleEndian.PutUint64(out[cursor:cursor+TargetPageIndexBytes], command.Page.Index)
+	} else {
+		copy(out[cursor:], command.Payload)
+	}
 	binary.LittleEndian.PutUint32(out[total-4:], crc32.Checksum(out[:total-4], castagnoli))
 	return dst, nil
 }
@@ -508,6 +594,9 @@ func ReplicatedCommandSize(command ReplicatedCommand) (int, error) {
 }
 
 func replicatedCommandEncodedSize(command ReplicatedCommand) int {
+	if replicatedPageIndexPayload(command.Operation, command.Page) {
+		return ReplicatedCommandBytes(len(command.Target.IntentScopes), TargetPageIndexBytes)
+	}
 	return ReplicatedCommandBytes(len(command.Target.IntentScopes), len(command.Payload))
 }
 
@@ -559,7 +648,7 @@ func ValidateReplicatedCommand(src []byte) error {
 		return ErrUnsupported
 	}
 	if binary.LittleEndian.Uint16(src[8:10]) != replicatedCommandHeaderBytes ||
-		src[10] != 0 || src[11] != 0 || binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
+		src[10] > 1 || src[11] != 0 || binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
 		binary.LittleEndian.Uint32(src[20:24]) != 0 {
 		return ErrCorrupt
 	}
@@ -584,6 +673,18 @@ func ValidateReplicatedCommand(src []byte) error {
 	if abortFence {
 		wantPayload, creation = ReplicatedPayloadTargetStage, true
 	}
+	page := TargetPage{Paged: src[10] == 1}
+	scopeEnd := replicatedCommandHeaderBytes + int(scopeCount)*8
+	payloadEnd := scopeEnd + int(payloadLength)
+	payload := src[scopeEnd:payloadEnd:payloadEnd]
+	if replicatedPageIndexPayload(operation, page) {
+		if len(payload) != TargetPageIndexBytes {
+			return ErrCorrupt
+		}
+		page.Index = binary.LittleEndian.Uint64(payload)
+		payload = payload[:0:0]
+	}
+	creation, ok = replicatedPagedShape(operation, page, creation, ok, abortFence)
 	if id.IsZero() || controllerEpoch == 0 || executionPinDigest == (Digest{}) ||
 		!ok || role != wantRole || payloadKind != wantPayload ||
 		(creation && expectedRevision != 0) || (!creation && expectedRevision == 0) {
@@ -593,9 +694,6 @@ func ValidateReplicatedCommand(src []byte) error {
 		recoveryPulse > MaxRecoveryPulses {
 		return ErrCorrupt
 	}
-	scopeEnd := replicatedCommandHeaderBytes + int(scopeCount)*8
-	payloadEnd := scopeEnd + int(payloadLength)
-	payload := src[scopeEnd:payloadEnd:payloadEnd]
 	if replicatedCommandCarriesTarget(operation, expectedRevision) {
 		var coordinatorGroup, coordinatorShardIncarnation ID
 		var mutationDigest Digest
@@ -646,7 +744,7 @@ func OpenReplicatedCommandInto(src []byte, scopes []IntentScope) (ReplicatedComm
 		return ReplicatedCommandView{}, ErrUnsupported
 	}
 	if binary.LittleEndian.Uint16(src[8:10]) != replicatedCommandHeaderBytes ||
-		src[10] != 0 || src[11] != 0 || binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
+		src[10] > 1 || src[11] != 0 || binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
 		binary.LittleEndian.Uint32(src[20:24]) != 0 {
 		return ReplicatedCommandView{}, ErrCorrupt
 	}
@@ -694,6 +792,14 @@ func OpenReplicatedCommandInto(src []byte, scopes []IntentScope) (ReplicatedComm
 	}
 	payloadEnd := cursor + int(payloadLength)
 	view.Payload = src[cursor:payloadEnd:payloadEnd]
+	view.Page.Paged = src[10] == 1
+	if replicatedPageIndexPayload(view.Operation, view.Page) {
+		if len(view.Payload) != TargetPageIndexBytes {
+			return ReplicatedCommandView{}, ErrCorrupt
+		}
+		view.Page.Index = binary.LittleEndian.Uint64(view.Payload)
+		view.Payload = view.Payload[:0:0]
+	}
 	if err := validateReplicatedCommand(view.ReplicatedCommand); err != nil {
 		if err == ErrTooLarge {
 			return ReplicatedCommandView{}, err
@@ -713,6 +819,10 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 		command.ExpectedRevision == 0
 	if abortFence {
 		wantPayload, creation = ReplicatedPayloadTargetStage, true
+	}
+	creation, ok = replicatedPagedShape(command.Operation, command.Page, creation, ok, abortFence)
+	if replicatedPageIndexPayload(command.Operation, command.Page) && len(command.Payload) != 0 {
+		return ErrCorrupt
 	}
 	if !ok || command.Role != wantRole || command.PayloadKind != wantPayload ||
 		(creation && command.ExpectedRevision != 0) || (!creation && command.ExpectedRevision == 0) {
@@ -882,7 +992,7 @@ func replicatedCommandShapeWithinBound(command ReplicatedCommand) bool {
 	case ReplicatedAppendManifestSegments:
 		return scopeBytes == 0 && len(command.Payload) <= MaxManifestSegmentSequenceBytes
 	case ReplicatedBeginPrepareCoordinator, ReplicatedStagePrepareTarget,
-		ReplicatedApplySingleTarget:
+		ReplicatedStagePrepareTargetPage, ReplicatedApplySingleTarget:
 		return scopeBytes <= MaxIntentScopes*8
 	default:
 		return scopeBytes == 0
@@ -945,8 +1055,53 @@ func replicatedOperationShape(operation ReplicatedOperation) (
 		return ReplicatedRoleTarget, ReplicatedPayloadTargetStage, false, true
 	case ReplicatedApplyReleaseTarget, ReplicatedAbortReleaseTarget:
 		return ReplicatedRoleTarget, ReplicatedPayloadNone, false, true
+	case ReplicatedStagePrepareTargetPage:
+		// Page zero creates the control; replicatedPagedShape refines this.
+		return ReplicatedRoleTarget, ReplicatedPayloadTargetStage, true, true
+	case ReplicatedApplyReleaseTargetPage, ReplicatedAbortReleaseTargetPage:
+		return ReplicatedRoleTarget, ReplicatedPayloadNone, false, true
 	default:
 		return ReplicatedRoleInvalid, ReplicatedPayloadNone, false, false
+	}
+}
+
+// replicatedPagedShape validates a command's page placement and returns
+// whether it creates its control. An unpaged command keeps a zero page and a
+// page operation is always paged. A paged target stages pages 0..n-2 with
+// ReplicatedStagePrepareTargetPage (page 0 creates the control, or rides in
+// the coordinator begin) and votes with ReplicatedStagePrepareTarget at page
+// n-1 >= 1. Release pages use the page operations and the last page the
+// ordinary release. An abort's last page is the last staged page, which may
+// be page 0.
+func replicatedPagedShape(
+	operation ReplicatedOperation,
+	page TargetPage,
+	creation, ok, abortFence bool,
+) (bool, bool) {
+	if !ok {
+		return creation, false
+	}
+	pageOperation := operation == ReplicatedStagePrepareTargetPage ||
+		operation == ReplicatedApplyReleaseTargetPage ||
+		operation == ReplicatedAbortReleaseTargetPage
+	if !page.Paged {
+		return creation, page.Index == 0 && !pageOperation
+	}
+	if abortFence || page.Index == ^uint64(0) {
+		return creation, false
+	}
+	switch operation {
+	case ReplicatedBeginPrepareCoordinator, ReplicatedBeginPrepareManifestCoordinator:
+		return true, page.Index == 0
+	case ReplicatedStagePrepareTargetPage:
+		return page.Index == 0, true
+	case ReplicatedStagePrepareTarget, ReplicatedApplyReleaseTarget:
+		return false, page.Index != 0
+	case ReplicatedApplyReleaseTargetPage, ReplicatedAbortReleaseTargetPage,
+		ReplicatedAbortReleaseTarget:
+		return false, true
+	default:
+		return creation, false
 	}
 }
 
@@ -957,7 +1112,7 @@ func replicatedCommandCarriesTarget(
 	switch operation {
 	case ReplicatedBeginPrepareCoordinator,
 		ReplicatedBeginPrepareManifestCoordinator, ReplicatedStagePrepareTarget,
-		ReplicatedApplySingleTarget:
+		ReplicatedStagePrepareTargetPage, ReplicatedApplySingleTarget:
 		return true
 	case ReplicatedAbortReleaseTarget:
 		return expectedRevision == 0
@@ -984,7 +1139,8 @@ func ReplicatedCommitTimestampFloor(control []byte) hlc.Timestamp {
 // replicatedCommandCarriesCommitTimestamp reports the operations whose header
 // carries the transaction commit timestamp.
 func replicatedCommandCarriesCommitTimestamp(operation ReplicatedOperation) bool {
-	return operation == ReplicatedCommitCoordinator || operation == ReplicatedApplyReleaseTarget
+	return operation == ReplicatedCommitCoordinator || operation == ReplicatedApplyReleaseTarget ||
+		operation == ReplicatedApplyReleaseTargetPage
 }
 
 // validCommitTimestamp bounds a carried commit timestamp. A decision may
