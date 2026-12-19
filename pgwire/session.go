@@ -65,7 +65,7 @@ type session struct {
 	// not the built-in one: from the startup packet or a catalog default.
 	// paramSources records each such value's source. Both stay nil for a
 	// session with neither.
-	resetValues  map[string]string
+	resetValues map[string]string
 	// roleAdmitted marks a session counted against its role's CONNECTION
 	// LIMIT. It is written and read under the server's registry lock.
 	roleAdmitted bool
@@ -108,10 +108,16 @@ type session struct {
 	// handed to the backend.
 	txWriteKeys  int64
 	txWriteBytes int64
-	txDeadline         time.Time
-	timerIsTx          bool
-	txTimedOut         bool
-	txTimeoutReported  bool
+	// rate is the role's shared bucket pair while either rate limit is set,
+	// and nil otherwise; see rate_limit.go.
+	rate              *roleRate
+	stmtRate          int64
+	byteRate          int64
+	rateMark          int64
+	txDeadline        time.Time
+	timerIsTx         bool
+	txTimedOut        bool
+	txTimeoutReported bool
 	// Activity telemetry read concurrently by pg_stat_activity under cancelMu.
 	startedAt       time.Time
 	clientAddr      string
@@ -1158,6 +1164,7 @@ func (s *session) serve() error {
 
 // release drops everything the session owns. It runs once, on every exit path.
 func (s *session) release() {
+	s.unbindRate()
 	if s.server != nil && s.server.notifyHub != nil {
 		s.server.notifyHub.unsubscribeAll(s)
 	}
@@ -1942,6 +1949,14 @@ func (s *session) die(e *pgError) error {
 func (s *session) simpleQuery(sql string) error {
 	s.beginCancelable()
 	defer s.endCancelable()
+	if s.rate != nil {
+		if e := s.admitStatement(); e != nil {
+			s.markTransactionFailed()
+			s.w.errorResponse(e)
+			s.writeReadyForQuery()
+			return s.flush()
+		}
+	}
 
 	// PostgreSQL defines a simple Query as destroying both unnamed extended-
 	// protocol objects. Closing the unnamed statement also closes every portal

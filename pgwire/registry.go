@@ -213,13 +213,24 @@ type BackendSessionWriteLimits interface {
 // never per statement.
 func (s *session) applyLimitParam(name, value string) bool {
 	switch name {
-	case settings.MaxTransactionWriteKeys, settings.MaxTransactionWriteBytes:
+	case settings.MaxTransactionWriteKeys, settings.MaxTransactionWriteBytes,
+		settings.MaxStatementsPerSecond, settings.MaxBytesPerSecond:
 	default:
 		return false
 	}
 	def, _ := settings.Lookup(name)
 	v, err := def.Parse(value)
 	if err != nil {
+		return true
+	}
+	switch name {
+	case settings.MaxStatementsPerSecond:
+		s.stmtRate = v.Int
+		s.bindRate()
+		return true
+	case settings.MaxBytesPerSecond:
+		s.byteRate = def.Bytes(v.Int)
+		s.bindRate()
 		return true
 	}
 	if name == settings.MaxTransactionWriteKeys {

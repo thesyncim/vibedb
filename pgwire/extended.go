@@ -849,6 +849,11 @@ func (s *session) describeRows(stmt *prepared, formats []int16) error {
 func (s *session) handleExecute() error {
 	s.beginCancelable()
 	defer s.endCancelable()
+	if s.rate != nil {
+		if e := s.admitStatement(); e != nil {
+			return e
+		}
+	}
 
 	m := &s.msg
 	p, ok := s.portals[m.portal]

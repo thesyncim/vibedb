@@ -99,6 +99,9 @@ type reader struct {
 	buf []byte
 	// hdr holds the five header bytes of a tagged message.
 	hdr [5]byte
+	// received counts the bytes of every tagged message read, for the
+	// vibedb.max_bytes_per_second rate.
+	received int64
 }
 
 func newReader(r io.Reader, bufSize int) *reader {
@@ -148,6 +151,7 @@ func (r *reader) next(max int) (byte, []byte, error) {
 	if int64(length)-4 > int64(max) {
 		return 0, nil, errMessageTooLarge
 	}
+	r.received += int64(length) + 1
 	size := int(length) - 4
 	if size == 0 {
 		return r.hdr[0], nil, nil
