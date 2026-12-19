@@ -50,6 +50,12 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	if job != "" && len(job) != 64 || stage == nil {
 		return errors.New("invalid promotion job")
 	}
+	// Refusals name the operation the caller runs: a job is a promotion, an
+	// empty job a snapshot capture.
+	op := "promotion"
+	if job == "" {
+		op = "snapshot"
+	}
 	path, err := canonicalCatalogPath(path)
 	if err != nil {
 		return err
@@ -57,7 +63,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	prefix := "VIBEDB-PROMOTED-1 " + job + "\n"
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCatalogBytes+int64(len(prefix)) {
-		return errors.Join(errors.New("promotion requires an existing regular catalog"), err)
+		return errors.Join(fmt.Errorf("%s requires an existing regular catalog", op), err)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -75,7 +81,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	lock := d.lockFile
 	d.lockFile = nil
 	defer func() { _ = storeio.UnlockWriter(lock); _ = lock.Close() }()
-	tables, err := d.promotionTables()
+	tables, err := d.imageTables(op)
 	var triggers map[string]string
 	if err == nil {
 		var functions *map[string]string
@@ -138,10 +144,12 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	return atomicWriteFile(path, append([]byte(prefix), raw...), syncDirectory)
 }
 
-func (d *database) promotionTables() (map[string]ImageTable, error) {
+// imageTables checks that the catalog fits a local image; op names the
+// operation (promotion or snapshot) in refusals.
+func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 	c := &d.catalog
 	if len(c.Tables) == 0 || len(c.Views)+len(c.Sequences)+len(c.Roles)+len(c.Grants) != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
-		return nil, errors.New("promotion requires a standalone tables-only catalog")
+		return nil, fmt.Errorf("%s requires a standalone tables-only catalog", op)
 	}
 	jobs, err := d.jobs.Inspect(context.Background(), "")
 	if err != nil {
@@ -158,11 +166,11 @@ func (d *database) promotionTables() (map[string]ImageTable, error) {
 		// CHECK and FOREIGN KEY rules travel in the declaration and are
 		// compared with VerifyDeclaration before any member is prepared.
 		if m.MaterializedView != nil || m.Columnar {
-			return nil, fmt.Errorf("unsupported promotion layout for %q", name)
+			return nil, fmt.Errorf("unsupported %s layout for %q", op, name)
 		}
 		for _, idx := range m.Indexes {
 			if idx.Unique || idx.Method != "" {
-				return nil, fmt.Errorf("unsupported promotion index %q", idx.Name)
+				return nil, fmt.Errorf("unsupported %s index %q", op, idx.Name)
 			}
 		}
 		entry := ImageTable{meta: m}
