@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -385,7 +386,7 @@ func isClusterRBACStatementKind(kind sqlast.Kind) bool {
 	switch kind {
 	case sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
 		sqlast.KindGrant, sqlast.KindRevoke,
-		sqlast.KindSetRole, sqlast.KindResetRole:
+		sqlast.KindSetRole, sqlast.KindResetRole, sqlast.KindAlterSetting:
 		return true
 	default:
 		return false
@@ -539,6 +540,8 @@ func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (re
 				return cur, false, err
 			}
 			return driver.ApplyAlterRole(cur, tree.AlterRole)
+		case sqlast.KindAlterSetting:
+			return driver.ApplyAlterSetting(cur, tree.AlterSetting, s.activeRole, validator.DatabaseExists)
 		case sqlast.KindDropRole:
 			touchesSuper := false
 			if tree.DropRole != nil {
@@ -778,4 +781,15 @@ func cloneRBACRequirements(src []driver.RBACRequirement) []driver.RBACRequiremen
 		return nil
 	}
 	return slices.Clone(src)
+}
+
+// SessionDefaults implements pgwire.BackendSessionDefaults: the ALTER SYSTEM,
+// ALTER DATABASE and ALTER ROLE ... SET defaults for this session's database
+// and login user. NewSession has just synced the catalog, so this reads the
+// compiled snapshot without another round trip.
+func (s *postgresSession) SessionDefaults(context.Context) ([]settings.Applied, error) {
+	if s == nil || s.backend == nil || !s.backend.rbacEnabled() {
+		return nil, nil
+	}
+	return s.backend.rbacManager().compiled.Load().SettingDefaults(s.database, s.sessionUser), nil
 }

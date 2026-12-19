@@ -272,6 +272,7 @@ type commandParserState struct {
 	createTrigger     CreateTriggerStmt
 	dropTrigger       DropTriggerStmt
 	setConfig         SetConfigStmt
+	alterSetting      AlterSettingStmt
 	comment           CommentStmt
 	alterOwner        AlterOwnerStmt
 	createGraph       CreatePropertyGraphStmt

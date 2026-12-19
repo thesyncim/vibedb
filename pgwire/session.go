@@ -18,6 +18,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -60,6 +61,12 @@ type session struct {
 	// params are the run-time settings in effect. It is keyed by the canonical
 	// parameter spelling, never by whatever case the client used.
 	params map[string]string
+	// resetValues holds, per parameter, the value RESET restores when it is
+	// not the built-in one: from the startup packet or a catalog default.
+	// paramSources records each such value's source. Both stay nil for a
+	// session with neither.
+	resetValues  map[string]string
+	paramSources map[string]settings.Source
 
 	// sql is the shared typed SQL runtime used by both database/sql and this
 	// protocol adapter.
@@ -1001,6 +1008,9 @@ func formatDurationGUCParam(d time.Duration) string {
 // initialParam is the value a fresh session has and RESET restores. Every
 // setting starts at its fixed initial value unless the server overrides it.
 func (s *session) initialParam(name string, p *parameter) string {
+	if v, ok := s.resetValues[name]; ok {
+		return v
+	}
 	switch name {
 	case typedResultsParameter:
 		if s.server.opts.DefaultTypedResults {
@@ -1451,6 +1461,10 @@ func (s *session) negotiate(body []byte) error {
 	if provider, ok := runtime.(BackendActiveRoleProvider); ok {
 		s.activeRoleSet = provider.ActiveRole() != ""
 	}
+	if err := s.applyCatalogDefaults(s.operationContext()); err != nil {
+		e := asPGError(err)
+		return fatal(e.code, e.message).withHint(e.hint)
+	}
 	// The bound first, so a stale policy is never live with a bound the
 	// backend has not accepted.
 	if err := s.applyReadStaleness(s.readStaleness); err != nil {
@@ -1590,6 +1604,7 @@ func (s *session) startupParameter(name, value string) error {
 	}
 	s.params[canonical] = value
 	s.updateCachedParam(canonical, value)
+	s.setResetValue(canonical, value, settings.SourceClient)
 	return nil
 }
 
@@ -3851,6 +3866,8 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "CREATE ROLE"...)
 	case sqlast.KindAlterRole:
 		return append(dst, "ALTER ROLE"...)
+	case sqlast.KindAlterSetting:
+		return append(dst, alterSettingTag(src)...)
 	case sqlast.KindDropRole:
 		return append(dst, "DROP ROLE"...)
 	case sqlast.KindGrant:

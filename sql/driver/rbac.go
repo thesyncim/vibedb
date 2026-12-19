@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 )
@@ -57,6 +58,8 @@ type rbacRoleEntry struct {
 type rbacSnapshot struct {
 	roles       map[string]rbacRoleEntry
 	publicPrivs map[string]uint8
+	// settingDefaults are the catalog defaults a new connection applies.
+	settingDefaults []settings.Applied
 }
 
 // rbacRequirement is one coalesced (relation, privilege bitmask) check
@@ -524,7 +527,11 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 }
 
 func (d *database) publishRBACSnapshotLocked() {
-	d.rbac.Store(buildRBACSnapshot(d.catalog.Roles, d.catalog.Grants))
+	snap := buildRBACSnapshot(d.catalog.Roles, d.catalog.Grants)
+	// An embedded connection runs as the built-in administrator, so only
+	// ALTER SYSTEM and ALTER ROLE ALL defaults apply to it.
+	snap.settingDefaults = d.catalog.Settings.Resolve("", "", nil)
+	d.rbac.Store(snap)
 }
 
 // --- Lock-free hot-path enforcement ------------------------------------------
@@ -649,7 +656,7 @@ func isRBACStatementKind(kind sqlast.Kind) bool {
 	switch kind {
 	case sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
 		sqlast.KindGrant, sqlast.KindRevoke,
-		sqlast.KindSetRole, sqlast.KindResetRole:
+		sqlast.KindSetRole, sqlast.KindResetRole, sqlast.KindAlterSetting:
 		return true
 	default:
 		return false
@@ -942,6 +949,8 @@ func (c *conn) execRBACStatement(ctx context.Context, tree *sqlast.Statement) (s
 		return result{}, c.execGrant(ctx, tree.Grant)
 	case sqlast.KindRevoke:
 		return result{}, c.execRevoke(ctx, tree.Revoke)
+	case sqlast.KindAlterSetting:
+		return result{}, c.execAlterSetting(ctx, tree.AlterSetting)
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported RBAC statement %s", tree.Kind)
 	}
@@ -1220,10 +1229,13 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 	}
 	delete(c.db.catalog.Roles, s.Name)
 	delete(c.db.catalog.Grants, s.Name)
+	oldSettings := c.db.catalog.Settings.Clone()
+	c.db.catalog.Settings.DropRole(s.Name)
 
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {
 		if !published {
+			c.db.catalog.Settings = oldSettings
 			c.db.catalog.Roles[s.Name] = oldMeta
 			for _, m := range modified {
 				c.db.catalog.Roles[m.role].InRoles = m.inRoles

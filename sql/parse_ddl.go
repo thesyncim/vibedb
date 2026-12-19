@@ -189,8 +189,13 @@ func asciiUpper(s string) string {
 // the ordinary replicated shadow-copy pipeline: existing documents are checked
 // against the target schema before its catalog generation is activated.
 func (p *Parser) parseAlter(dst *Statement) error {
+	pos := p.tok.pos
 	p.advance() // ALTER
 	switch {
+	case tokenTextEqual(p.tok, "SYSTEM"):
+		return p.parseAlterSystem(dst, pos)
+	case tokenTextEqual(p.tok, "DATABASE"):
+		return p.parseAlterDatabase(dst, pos)
 	case p.acceptKeyword(kwTable):
 		dst.Kind, dst.AlterTable = KindAlterTable, &p.alter
 		return p.parseAlterTableBody()
@@ -198,6 +203,20 @@ func (p *Parser) parseAlter(dst *Statement) error {
 		dst.Kind, dst.AlterSequence = KindAlterSequence, &p.alterSeq
 		return p.parseAlterSequence()
 	case tokenTextEqual(p.tok, "ROLE"), tokenTextEqual(p.tok, "USER"):
+		peek := p.lx
+		if name := peek.next(); name.kind == tokIdent && name.kw == kwAll {
+			p.advance() // ROLE
+			p.advance() // ALL
+			return p.parseAlterRoleSetting(dst, "", pos)
+		} else if after := peek.next(); after.kind == tokIdent &&
+			(strings.EqualFold(after.text, "IN") || strings.EqualFold(after.text, "SET") || strings.EqualFold(after.text, "RESET")) {
+			p.advance() // ROLE
+			role, _, err := p.parseRoleName("a role name", false)
+			if err != nil {
+				return err
+			}
+			return p.parseAlterRoleSetting(dst, role, pos)
+		}
 		dst.Kind, dst.AlterRole = KindAlterRole, &p.alterRole
 		return p.parseAlterRole()
 	case tokenTextEqual(p.tok, "FUNCTION"):
