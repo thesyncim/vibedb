@@ -918,7 +918,9 @@ func (c *Cluster) BackupAndVerifyRestore(
 			Group:        r.groupKey,
 			SourceMember: pinned[i].member,
 			Exporter:     pinned[i],
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return ts, nil },
+			ProbeClock: func(context.Context) (clusterbackup.ClockProbeResult, error) {
+				return clusterbackup.ClockProbeResult{CommitClock: ts, AsOfFloor: ts, AsOfArmed: true}, nil
+			},
 		}
 	}
 

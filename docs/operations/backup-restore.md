@@ -100,12 +100,14 @@ the logical data.
 
 `--snapshot-timestamp <unix nanoseconds>`, with an optional
 `--snapshot-logical <tick>`, names the time yourself. Prefer the default.
-A group can rewind only as far as its before-image history reaches, and the
-gateway starts that history when it chooses the time. For a time you name,
-a group whose commit clock has already passed it refuses with `consistent
-snapshot history unavailable` unless something else, such as a recent
-[`AS OF` read](../design/as-of-reads.md), had already started the history.
-The gateway does not move a time you named, so a retry is refused again.
+A group can rewind only as far as its before-image history reaches. The
+gateway probes every group first, which starts that history where it was
+not running, and checks the time you named against each group's history
+floor before exporting anything. A time below a floor is refused with
+`consistent snapshot history unavailable: snapshot timestamp T is below
+group N's retained history floor F; the earliest timestamp every group
+retains is E`. The gateway does not move a time you named: pick one at or
+above `E`, or the current time.
 
 ### If the backup is refused
 
@@ -117,7 +119,7 @@ them: the line that names the cause often follows
 | Reason contains | Cause | Recovery |
 | --- | --- | --- |
 | `consistent snapshot timestamp not closed` | A prepared transaction holds a group's closed timestamp below the backup time. The gateway already tried four times, 20, 40 and 80 ms apart. | Resolve the transaction, then retry with the same ID. |
-| `consistent snapshot history unavailable` | The time is older than a group's before-image history. | For a default backup, retry with the same ID. If it keeps failing, see the [history limit](../design/backup-restore.md#limitations). For `--snapshot-timestamp`, omit the flag. |
+| `consistent snapshot history unavailable` | The time is older than a group's before-image history. | For a default backup, retry with the same ID. If it keeps failing, see the [history limit](../design/backup-restore.md#limitations). For `--snapshot-timestamp`, choose a time at or above the earliest timestamp the message names, or omit the flag. |
 | `inconsistent HLC snapshot timestamp` with nothing after it, or followed by `has no consistent sidecar` or `published snapshot timestamp ... differs from requested` | The ID already published a backup with `--allow-partial-transactions` or at another `--snapshot-timestamp`. | Use a new ID. |
 | `gateway: catalog changed during backup collection: 3 attempts exhausted` | A split, merge, move or schema change kept invalidating the list of groups. Nothing was recorded. | Wait for the topology change to finish. Retry with the same ID. |
 | `was submitted at catalog generation N, now M; use a new backup_id` | The ID is recorded against an older catalog. | Start a new backup with a new ID. |

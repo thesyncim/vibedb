@@ -42,7 +42,7 @@ type BackupLeaderResolver interface {
 // HLC-consistent backup exporter and HLC clock probe function.
 type ConsistentBackupLeaderResolver interface {
 	ResolveConsistentBackupLeader(context.Context, raftmember.GroupKey) (
-		uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error,
+		uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (clusterbackup.ClockProbeResult, error), error,
 	)
 }
 
@@ -234,15 +234,15 @@ func (coordinator *BackupRepositoryCoordinator) CollectConsistentFromLeaders(ctx
 		if cause := context.Cause(ctx); cause != nil {
 			return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, cause
 		}
-		member, exporter, currentHLC, err := resolver.ResolveConsistentBackupLeader(ctx, group)
-		if err != nil || member == 0 || exporter == nil || (snapshotTimestamp.IsEmpty() && currentHLC == nil) {
+		member, exporter, probeClock, err := resolver.ResolveConsistentBackupLeader(ctx, group)
+		if err != nil || member == 0 || exporter == nil || probeClock == nil {
 			return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, errors.Join(ErrBackupOperation, err)
 		}
 		sources[index] = clusterbackup.ConsistentArtifactSource{
 			Group:        group,
 			SourceMember: member,
 			Exporter:     exporter,
-			CurrentHLC:   currentHLC,
+			ProbeClock:   probeClock,
 		}
 	}
 	return coordinator.CollectConsistentLive(ctx, record, cut, snapshotTimestamp, sources, certify)

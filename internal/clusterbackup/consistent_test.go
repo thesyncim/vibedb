@@ -55,13 +55,13 @@ func TestCollectConsistentLiveCoordinatesSharedHLCSnapshot(t *testing.T) {
 			Group:        groups[0],
 			SourceMember: 1,
 			Exporter:     consistentTestExporter{payload: payloads[0], cut: backupCut(1)},
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return t1, nil },
+			ProbeClock:   func(context.Context) (ClockProbeResult, error) { return ClockProbeResult{CommitClock: t1}, nil },
 		},
 		{
 			Group:        groups[1],
 			SourceMember: 2,
 			Exporter:     consistentTestExporter{payload: payloads[1], cut: backupCut(2)},
-			CurrentHLC:   func(context.Context) (hlc.Timestamp, error) { return t2, nil },
+			ProbeClock:   func(context.Context) (ClockProbeResult, error) { return ClockProbeResult{CommitClock: t2}, nil },
 		},
 	}
 
@@ -103,11 +103,13 @@ func TestCollectConsistentLiveCoordinatesSharedHLCSnapshot(t *testing.T) {
 			Group:        groups[0],
 			SourceMember: 1,
 			Exporter:     consistentTestExporter{payload: payloads[0], cut: backupCut(1), cutTS: t1},
+			ProbeClock:   probeArmedAt(t2),
 		},
 		{
 			Group:        groups[1],
 			SourceMember: 2,
 			Exporter:     consistentTestExporter{payload: payloads[1], cut: backupCut(2), cutTS: t2},
+			ProbeClock:   probeArmedAt(t2),
 		},
 	}
 	if _, err := repo.CollectConsistentLive(t.Context(), filled32(43), authority, t2, laggingSources, acceptCuts); !errors.Is(err, ErrConsistentTimestamp) {
@@ -127,11 +129,13 @@ func TestCollectConsistentLiveReopenReleaseAndOrphanCleanup(t *testing.T) {
 			Group:        groups[0],
 			SourceMember: 1,
 			Exporter:     consistentTestExporter{payload: payloads[0], cut: backupCut(1)},
+			ProbeClock:   probeArmedAt(snapTS),
 		},
 		{
 			Group:        groups[1],
 			SourceMember: 2,
 			Exporter:     consistentTestExporter{payload: payloads[1], cut: backupCut(2)},
+			ProbeClock:   probeArmedAt(snapTS),
 		},
 	}
 
@@ -223,11 +227,13 @@ func TestCollectConsistentLiveQuotaTightAroundSidecarNeverWedgesRetry(t *testing
 			Group:        groups[0],
 			SourceMember: 1,
 			Exporter:     consistentTestExporter{payload: payloads[0], cut: backupCut(1)},
+			ProbeClock:   probeArmedAt(snapTS),
 		},
 		{
 			Group:        groups[1],
 			SourceMember: 2,
 			Exporter:     consistentTestExporter{payload: payloads[1], cut: backupCut(2)},
+			ProbeClock:   probeArmedAt(snapTS),
 		},
 	}
 
@@ -349,8 +355,8 @@ func TestCollectConsistentLiveCrashPointsNeverWedgeAndRecoverCleanly(t *testing.
 		authority := CatalogCut{Generation: 15, Digest: filled32(16), PolicyGeneration: 17, Groups: groups}
 		snapTS := hlc.Timestamp{WallTime: 1_700_000_300_000_000_000, Logical: 2}
 		sources := []ConsistentArtifactSource{
-			{Group: groups[0], SourceMember: 1, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x11}, 4096), cut: backupCut(1)}},
-			{Group: groups[1], SourceMember: 2, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x22}, 4096), cut: backupCut(2)}},
+			{Group: groups[0], SourceMember: 1, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x11}, 4096), cut: backupCut(1)}, ProbeClock: probeArmedAt(snapTS)},
+			{Group: groups[1], SourceMember: 2, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x22}, 4096), cut: backupCut(2)}, ProbeClock: probeArmedAt(snapTS)},
 		}
 		_, _ = repo.CollectConsistentLive(context.Background(), filled32(0x95), authority, snapTS, sources, acceptCuts)
 		os.Exit(93)
@@ -361,8 +367,8 @@ func TestCollectConsistentLiveCrashPointsNeverWedgeAndRecoverCleanly(t *testing.
 	snapTS := hlc.Timestamp{WallTime: 1_700_000_300_000_000_000, Logical: 2}
 	op := filled32(0x95)
 	sources := []ConsistentArtifactSource{
-		{Group: groups[0], SourceMember: 1, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x11}, 4096), cut: backupCut(1)}},
-		{Group: groups[1], SourceMember: 2, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x22}, 4096), cut: backupCut(2)}},
+		{Group: groups[0], SourceMember: 1, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x11}, 4096), cut: backupCut(1)}, ProbeClock: probeArmedAt(snapTS)},
+		{Group: groups[1], SourceMember: 2, Exporter: consistentTestExporter{payload: bytes.Repeat([]byte{0x22}, 4096), cut: backupCut(2)}, ProbeClock: probeArmedAt(snapTS)},
 	}
 
 	// 1. In-process fault injection before sidecar write and after sidecar write
@@ -488,4 +494,12 @@ func TestCollectConsistentLiveCrashPointsNeverWedgeAndRecoverCleanly(t *testing.
 			t.Fatalf("retry after ReleaseOperation: cc=%+v err=%v", retried, err)
 		}
 	})
+}
+
+// probeArmedAt is a clock probe for a group whose AS OF window retains
+// history from ts.
+func probeArmedAt(ts hlc.Timestamp) func(context.Context) (ClockProbeResult, error) {
+	return func(context.Context) (ClockProbeResult, error) {
+		return ClockProbeResult{CommitClock: ts, AsOfFloor: ts, AsOfArmed: true}, nil
+	}
 }

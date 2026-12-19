@@ -57,13 +57,16 @@ type ConsistentArtifactExporter interface {
 }
 
 // ConsistentArtifactSource binds one catalog group to its consistent exporter
-// and optional HLC clock reader (used to select a cluster-wide max HLC when
-// the caller passes a zero SnapshotTimestamp).
+// and its clock probe. Every consistent collection probes every group first:
+// the probe arms the group's AS OF before-image window and reports its floor,
+// so a coordinator-chosen timestamp is the cluster-wide max HLC and an
+// explicit timestamp is checked against every group's retained history before
+// any export starts.
 type ConsistentArtifactSource struct {
 	Group        raftmember.GroupKey
 	SourceMember uint64
 	Exporter     ConsistentArtifactExporter
-	CurrentHLC   func(context.Context) (hlc.Timestamp, error)
+	ProbeClock   func(context.Context) (ClockProbeResult, error)
 }
 
 // ConsistentCertificate cryptographically binds an ordinary certified backup
@@ -79,26 +82,56 @@ type ConsistentCertificate struct {
 // ChooseConsistentTimestamp queries every source's HLC clock and returns a
 // timestamp strictly at or above every shard group's current HLC.
 func ChooseConsistentTimestamp(ctx context.Context, sources []ConsistentArtifactSource) (hlc.Timestamp, error) {
+	return resolveConsistentTimestamp(ctx, sources, hlc.Timestamp{})
+}
+
+// resolveConsistentTimestamp probes every source, arming each group's AS OF
+// window. A zero snapshotTimestamp resolves to the maximum commit clock. An
+// explicit one is returned unchanged once every group retains history at it:
+// a group whose window floor is above it (or that holds no window and has
+// committed past it) refuses with ErrConsistentHistoryUnavailable naming the
+// lowest timestamp every group can still serve. The timestamp never moves.
+func resolveConsistentTimestamp(ctx context.Context, sources []ConsistentArtifactSource, snapshotTimestamp hlc.Timestamp) (hlc.Timestamp, error) {
 	if ctx == nil || len(sources) == 0 {
 		return hlc.Timestamp{}, ErrConsistentTimestamp
 	}
-	var maxTS hlc.Timestamp
-	for _, src := range sources {
-		if src.CurrentHLC == nil {
-			return hlc.Timestamp{}, fmt.Errorf("%w: group missing clock reader", ErrConsistentTimestamp)
+	var maxClock, maxFloor hlc.Timestamp
+	below := -1
+	var belowFloor hlc.Timestamp
+	for i, src := range sources {
+		if src.ProbeClock == nil {
+			return hlc.Timestamp{}, fmt.Errorf("%w: group %d has no clock probe", ErrConsistentTimestamp, i)
 		}
-		ts, err := src.CurrentHLC(ctx)
+		probe, err := src.ProbeClock(ctx)
 		if err != nil {
 			return hlc.Timestamp{}, err
 		}
-		if ts == (hlc.Timestamp{}) {
-			return hlc.Timestamp{}, fmt.Errorf("%w: zero HLC from shard group", ErrConsistentTimestamp)
+		if probe.CommitClock.IsEmpty() {
+			return hlc.Timestamp{}, fmt.Errorf("%w: zero HLC from shard group %d", ErrConsistentTimestamp, i)
 		}
-		if maxTS == (hlc.Timestamp{}) || maxTS.Less(ts) {
-			maxTS = ts
+		if maxClock.Less(probe.CommitClock) {
+			maxClock = probe.CommitClock
+		}
+		floor := probe.AsOfFloor
+		if !probe.AsOfArmed {
+			// No retained history: only the current state is servable.
+			floor = probe.CommitClock
+		}
+		if maxFloor.Less(floor) {
+			maxFloor = floor
+		}
+		if below < 0 && !snapshotTimestamp.IsEmpty() && snapshotTimestamp.Less(floor) {
+			below, belowFloor = i, floor
 		}
 	}
-	return maxTS, nil
+	if snapshotTimestamp.IsEmpty() {
+		return maxClock, nil
+	}
+	if below >= 0 {
+		return hlc.Timestamp{}, fmt.Errorf("%w: snapshot timestamp %s is below group %d's retained history floor %s; the earliest timestamp every group retains is %s",
+			ErrConsistentHistoryUnavailable, snapshotTimestamp, below, belowFloor, maxFloor)
+	}
+	return snapshotTimestamp, nil
 }
 
 func computeConsistentCertificateDigest(certDigest [sha256.Size]byte, snapTS hlc.Timestamp, groupTS []hlc.Timestamp) [sha256.Size]byte {
@@ -242,12 +275,9 @@ func (r *BackupRepository) CollectConsistentLive(
 			return ConsistentCertificate{}, ErrCatalogCut
 		}
 	}
-	if !explicitTimestamp {
-		var err error
-		snapshotTimestamp, err = ChooseConsistentTimestamp(ctx, sources)
-		if err != nil {
-			return ConsistentCertificate{}, err
-		}
+	snapshotTimestamp, err := resolveConsistentTimestamp(ctx, sources, snapshotTimestamp)
+	if err != nil {
+		return ConsistentCertificate{}, err
 	}
 	groupTimestamps := make([]hlc.Timestamp, len(sources))
 	liveSources := make([]LiveArtifactSource, len(sources))
@@ -494,12 +524,9 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 			return ConsistentCertificate{}, ErrCatalogCut
 		}
 	}
-	if !explicitTimestamp {
-		var err error
-		snapshotTimestamp, err = ChooseConsistentTimestamp(ctx, sources)
-		if err != nil {
-			return ConsistentCertificate{}, err
-		}
+	snapshotTimestamp, err := resolveConsistentTimestamp(ctx, sources, snapshotTimestamp)
+	if err != nil {
+		return ConsistentCertificate{}, err
 	}
 	groupTimestamps := make([]hlc.Timestamp, len(sources))
 	liveSources := make([]LiveArtifactSource, len(sources))
