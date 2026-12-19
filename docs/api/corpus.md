@@ -23,8 +23,8 @@ instead.
 
 This program indexes three rulings, searches them, and follows their
 citations while a writer publishes a new generation. Save it as
-`main.go` in a module that requires `github.com/thesyncim/vibedb` and
-run it with `GOEXPERIMENT=simd go run .`.
+`main.go` in an empty directory and run it from the root of a VibeDB
+checkout with `GOEXPERIMENT=simd go run /path/to/main.go`.
 
 ```go
 // Search three rulings, follow their citations, then publish a new
