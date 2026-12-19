@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -53,13 +54,17 @@ const (
 // ParticipantStore + SingleGroupCommitter + ParticipantKeyScanner backed by
 // gateway.ReplicatedExecutor.
 type ReplicatedShardParticipantStoreOptions struct {
-	Catalog      *CatalogHolder
-	Executor     *ReplicatedExecutor
-	Refresh      RefreshFunc
-	Authority    serviceauthz.Authority
-	Tenant       []byte
-	MaxScanRows  int
-	MaxScanBytes int64
+	Catalog   *CatalogHolder
+	Executor  *ReplicatedExecutor
+	Refresh   RefreshFunc
+	Authority serviceauthz.Authority
+	// RecoveryAuthority reads transaction recovery records, which a resolve
+	// of a paged target it did not stage needs. It must carry
+	// CapabilityTransactionRecovery; when zero, Authority is used.
+	RecoveryAuthority serviceauthz.Authority
+	Tenant            []byte
+	MaxScanRows       int
+	MaxScanBytes      int64
 	// InstanceSalt deterministically binds coordinator TxnIDs to RF3 shard
 	// transaction IDs across process restarts so crash recovery resolves the
 	// exact staged intents left by a previous gateway incarnation. When zero,
@@ -107,6 +112,7 @@ type ReplicatedShardParticipantStore struct {
 	executor      *ReplicatedExecutor
 	refresh       RefreshFunc
 	authority     serviceauthz.Authority
+	recovery      serviceauthz.Authority
 	tenant        []byte
 	maxScanRows   int
 	maxScanBytes  int64
@@ -147,10 +153,14 @@ type replicatedPreImage struct {
 }
 
 type replicatedStagedTxn struct {
-	prepareTS  hlc.Timestamp
-	txnID      uint64
-	commitTS   hlc.Timestamp
-	stagedRPC  bool
+	prepareTS hlc.Timestamp
+	txnID     uint64
+	commitTS  hlc.Timestamp
+	stagedRPC bool
+	// paged marks a target staged over several commands; its release and
+	// abort run page by page from the durable counters.
+	paged      bool
+	progress   pagedTargetProgress
 	intents    []distributedtxn.WriteIntent
 	preImages  map[string]replicatedPreImage
 	scalarKind map[string]replicatedKeyKind
@@ -398,6 +408,20 @@ func (g *replicatedParticipantGroup) cloneTxnReadsLocked(txnID uint64) *txnReadL
 	return g.txnReads[txnID].clonePooled()
 }
 
+// restoreTxnReadsLocked puts back a read log taken by takeTxnReadsLocked.
+func (g *replicatedParticipantGroup) restoreTxnReadsLocked(txnID uint64, reads *txnReadLog) {
+	if txnID == 0 || reads == nil {
+		return
+	}
+	if g.txnReads == nil {
+		g.txnReads = make(map[uint64]*txnReadLog)
+	}
+	if prior, ok := g.txnReads[txnID]; ok && prior != reads {
+		releaseTxnReadLog(prior)
+	}
+	g.txnReads[txnID] = reads
+}
+
 func (g *replicatedParticipantGroup) clearTxnReadsLocked(txnID uint64) {
 	if txnID == 0 || g.txnReads == nil {
 		return
@@ -539,6 +563,7 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 		executor:     opts.Executor,
 		refresh:      opts.Refresh,
 		authority:    opts.Authority,
+		recovery:     cmp.Or(opts.RecoveryAuthority, opts.Authority),
 		tenant:       tenant,
 		maxScanRows:  maxScanRows,
 		maxScanBytes: maxScanBytes,
@@ -1815,11 +1840,10 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					continue
 				}
 				candBytes := estimatedMutationWireBytes(mut)
-				relMuts, relExists := byRelation[rel]
+				// No count or byte bound: a target larger than one command is
+				// staged as pages, so every check stays atomic.
+				_, relExists := byRelation[rel]
 				if (!relExists && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-					len(relMuts)+1 > replicatedstate.MaxDistinctMutations ||
-					totalMutations+1 > replication.MaxMutations ||
-					estimatedBytes+candBytes > maxTargetBatchEstimatedBytes ||
 					!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
 					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 					continue
@@ -1966,11 +1990,8 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			if len(candMuts) == 0 {
 				continue
 			}
-			relMuts, relExists := byRelation[profile.Relation]
+			_, relExists := byRelation[profile.Relation]
 			if (!relExists && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-				len(relMuts)+len(candMuts) > replicatedstate.MaxDistinctMutations ||
-				totalMutations+len(candMuts) > replication.MaxMutations ||
-				estimatedBytes+candBytes > maxTargetBatchEstimatedBytes ||
 				!canAddIntentBuckets(scopes, seenBuckets, candBuckets) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
@@ -2548,58 +2569,124 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				MutationDigest:              mutationDigest,
 			},
 		}
-		cmd, encErr := s.encodeTargetCommand(route, control, batches)
-		if encErr != nil {
+		pages, splitErr := splitTargetPages(batches)
+		if splitErr != nil {
 			abortLocalStage()
-			return encErr
+			return splitErr
 		}
-		s.invokeBeforePropose(control.Operation, groupID, cmd)
-		proposal, propErr := s.executor.Propose(authCtx, route, cmd)
-		if propErr != nil {
-			if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
-				snap = next
-				continue
+		var (
+			code     uint32
+			vote     replicatedstate.TransactionCompletionResult
+			stageErr error
+		)
+		var progress pagedTargetProgress
+		retainStaged := func() {
+			g.mu.Lock()
+			g.stagedTxns[txnID] = &replicatedStagedTxn{
+				txnID:      txnID,
+				commitTS:   commitTS,
+				stagedRPC:  true,
+				paged:      len(pages) > 1,
+				progress:   progress,
+				intents:    cloneWriteIntents(intents),
+				preImages:  preImages,
+				scalarKind: scalarKinds,
 			}
-			if isReplicatedRowLockRefusal(propErr) {
+			g.mu.Unlock()
+		}
+		if len(pages) > 1 {
+			// The write set exceeds one command: stage it page by page. Every
+			// command binds the page chain's root, not one page's digest.
+			root, rootErr := targetPageRoot(id, pages)
+			if rootErr != nil {
 				abortLocalStage()
-				return mapReplicatedRowLockError(propErr)
+				return rootErr
 			}
-			if isReplicatedWriteConflictRefusal(propErr) {
-				abortLocalStage()
-				return &distributedtxn.WriteConflictError{
-					GroupID:    groupID,
-					Key:        bytes.Clone(intents[0].Key),
-					ConflictTS: commitTS,
+			control.Target.MutationDigest = root
+			code, vote, progress, stageErr = s.stagePagedTarget(authCtx, snap, groupID, control, pages)
+			if stageErr != nil {
+				if isReplicatedRowLockRefusal(stageErr) || isReplicatedWriteConflictRefusal(stageErr) {
+					// Earlier pages may be durable: remove them before the
+					// local stage is dropped.
+					if _, abortErr := s.resolvePagedTarget(authCtx, snap, groupID, pagedResolveBase(control), false, &progress); abortErr != nil {
+						retainStaged()
+						return errors.Join(stageErr, abortErr)
+					}
+					abortLocalStage()
+					if isReplicatedRowLockRefusal(stageErr) {
+						return mapReplicatedRowLockError(stageErr)
+					}
+					return &distributedtxn.WriteConflictError{
+						GroupID: groupID, Key: bytes.Clone(intents[0].Key), ConflictTS: commitTS,
+					}
+				}
+				// Ambiguous: pages may be durable, so ResolveIntent(abort)
+				// must run the paged abort.
+				retainStaged()
+				return stageErr
+			}
+			if code != replicatedstate.ResultApplied {
+				// A no vote after page 0 leaves the earlier pages staged.
+				if _, abortErr := s.resolvePagedTarget(authCtx, snap, groupID, pagedResolveBase(control), false, &progress); abortErr != nil {
+					retainStaged()
+					return abortErr
 				}
 			}
-			// Ambiguous RPC failure (e.g., timeout or transport reset): the RF3
-			// shard may have durably staged the intent, so retain stagedRPC=true
-			// so ResolveIntent(abort) sends ReplicatedAbortReleaseTarget.
-			g.mu.Lock()
-			g.stagedTxns[txnID] = &replicatedStagedTxn{
-				txnID:      txnID,
-				commitTS:   commitTS,
-				stagedRPC:  true,
-				intents:    cloneWriteIntents(intents),
-				preImages:  preImages,
-				scalarKind: scalarKinds,
+		} else {
+			cmd, encErr := s.encodeTargetCommand(route, control, batches)
+			if encErr != nil {
+				abortLocalStage()
+				return encErr
 			}
-			g.mu.Unlock()
-			return propErr
-		}
-		code, vote, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
-		if compErr != nil {
-			g.mu.Lock()
-			g.stagedTxns[txnID] = &replicatedStagedTxn{
-				txnID:      txnID,
-				commitTS:   commitTS,
-				stagedRPC:  true,
-				intents:    cloneWriteIntents(intents),
-				preImages:  preImages,
-				scalarKind: scalarKinds,
+			s.invokeBeforePropose(control.Operation, groupID, cmd)
+			proposal, propErr := s.executor.Propose(authCtx, route, cmd)
+			if propErr != nil {
+				if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
+					snap = next
+					continue
+				}
+				if isReplicatedRowLockRefusal(propErr) {
+					abortLocalStage()
+					return mapReplicatedRowLockError(propErr)
+				}
+				if isReplicatedWriteConflictRefusal(propErr) {
+					abortLocalStage()
+					return &distributedtxn.WriteConflictError{
+						GroupID:    groupID,
+						Key:        bytes.Clone(intents[0].Key),
+						ConflictTS: commitTS,
+					}
+				}
+				// Ambiguous RPC failure (e.g., timeout or transport reset): the RF3
+				// shard may have durably staged the intent, so retain stagedRPC=true
+				// so ResolveIntent(abort) sends ReplicatedAbortReleaseTarget.
+				g.mu.Lock()
+				g.stagedTxns[txnID] = &replicatedStagedTxn{
+					txnID:      txnID,
+					commitTS:   commitTS,
+					stagedRPC:  true,
+					intents:    cloneWriteIntents(intents),
+					preImages:  preImages,
+					scalarKind: scalarKinds,
+				}
+				g.mu.Unlock()
+				return propErr
 			}
-			g.mu.Unlock()
-			return compErr
+			var compErr error
+			code, vote, compErr = durableDistributedCompletion(cmd, control, proposal.Completion)
+			if compErr != nil {
+				g.mu.Lock()
+				g.stagedTxns[txnID] = &replicatedStagedTxn{
+					txnID:      txnID,
+					commitTS:   commitTS,
+					stagedRPC:  true,
+					intents:    cloneWriteIntents(intents),
+					preImages:  preImages,
+					scalarKind: scalarKinds,
+				}
+				g.mu.Unlock()
+				return compErr
+			}
 		}
 		switch code {
 		case replicatedstate.ResultApplied:
@@ -2619,6 +2706,8 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				txnID:      txnID,
 				commitTS:   commitTS,
 				stagedRPC:  true,
+				paged:      len(pages) > 1,
+				progress:   progress,
 				prepareTS:  vote.Timestamp,
 				intents:    clonedIntents,
 				preImages:  preImages,
@@ -2732,8 +2821,12 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 	if snap == nil {
 		return ErrNoCatalog
 	}
-	id := s.deriveReadValidateTxnID(txnID)
-	pinDigest := s.deriveExecutionPinDigest(id)
+	baseID := s.deriveReadValidateTxnID(txnID)
+	// Check-only validation has no writes to keep atomic with, so a read set
+	// larger than one command validates as a sequence of check-only
+	// commands, each under its own derived identity. validated counts the
+	// commands already applied, so a refresh retry resumes after them.
+	validated := 0
 
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
@@ -2752,9 +2845,64 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		if len(batches) == 0 {
 			return nil
 		}
+		pages, splitErr := splitTargetPages(batches)
+		if splitErr != nil {
+			return splitErr
+		}
+		refreshed := false
+		for ; validated < len(pages); validated++ {
+			id := readValidatePageID(baseID, validated)
+			retry, pageErr := s.validateReadPage(authCtx, &snap, groupID, route, id, scopes, bucketBits, pages[validated])
+			if pageErr != nil {
+				return pageErr
+			}
+			if retry {
+				refreshed = true
+				break
+			}
+		}
+		if !refreshed {
+			return nil
+		}
+	}
+	return ErrStaleGeneration
+}
+
+// readValidatePageID is the identity of check-only validation command
+// index; command 0 keeps the transaction's read-validation identity.
+func readValidatePageID(base distributedtxn.ID, index int) distributedtxn.ID {
+	if index == 0 {
+		return base
+	}
+	var buf [len(base) + 8]byte
+	copy(buf[:], base[:])
+	binary.BigEndian.PutUint64(buf[len(base):], uint64(index))
+	sum := sha256.Sum256(buf[:])
+	var id distributedtxn.ID
+	copy(id[:], sum[:])
+	if id.IsZero() {
+		id[0] = 1
+	}
+	return id
+}
+
+// validateReadPage applies one check-only command. It reports retry when
+// the catalog refreshed and the caller must rebuild against the new route.
+func (s *ReplicatedShardParticipantStore) validateReadPage(
+	authCtx context.Context,
+	snapRef **Snapshot,
+	groupID uint64,
+	route ReplicatedRoute,
+	id distributedtxn.ID,
+	scopes []distributedtxn.IntentScope,
+	bucketBits uint8,
+	batches []replication.RelationMutationBatch,
+) (bool, error) {
+	pinDigest := s.deriveExecutionPinDigest(id)
+	{
 		mutationDigest, digErr := replication.TransactionMutationDigest(batches)
 		if digErr != nil {
-			return digErr
+			return false, digErr
 		}
 		control := distributedtxn.ReplicatedCommand{
 			Role:               distributedtxn.ReplicatedRoleTarget,
@@ -2775,37 +2923,36 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		}
 		cmd, encErr := s.encodeTargetCommand(route, control, batches)
 		if encErr != nil {
-			return encErr
+			return false, encErr
 		}
 		s.invokeBeforePropose(control.Operation, groupID, cmd)
 		proposal, propErr := s.executor.Propose(authCtx, route, cmd)
 		if propErr != nil {
-			if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
-				snap = next
-				continue
+			if next, ok := s.maybeRefresh(authCtx, *snapRef, propErr); ok {
+				*snapRef = next
+				return true, nil
 			}
 			if isReplicatedWriteConflictRefusal(propErr) {
-				return distributedtxn.ErrSerializationFailure
+				return false, distributedtxn.ErrSerializationFailure
 			}
-			return propErr
+			return false, propErr
 		}
 		code, _, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
 		if compErr != nil {
-			return compErr
+			return false, compErr
 		}
 		switch code {
 		case replicatedstate.ResultApplied:
-			return nil
+			return false, nil
 		case replicatedstate.ResultIntentBusy,
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict,
 			replicatedstate.ResultWrongShard:
-			return distributedtxn.ErrSerializationFailure
+			return false, distributedtxn.ErrSerializationFailure
 		default:
-			return fmt.Errorf("%w: unexpected read-validation result code %d", ErrReplicatedTransaction, code)
+			return false, fmt.Errorf("%w: unexpected read-validation result code %d", ErrReplicatedTransaction, code)
 		}
 	}
-	return ErrStaleGeneration
 }
 
 // PreparedTimestamp returns the validated Raft prepare vote without another RPC.
@@ -2871,6 +3018,34 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 	if snap == nil {
 		return ErrNoCatalog
 	}
+	if staged == nil || staged.paged {
+		// A paged target, or one this gateway did not stage (a cold
+		// resolver), is resolved from its durable counters.
+		base := distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleTarget, ID: id,
+			ControllerEpoch: 1, ExecutionPinDigest: pinDigest,
+		}
+		if commit {
+			base.CommitTimestamp = commitTS
+		}
+		var progress pagedTargetProgress
+		if staged != nil {
+			progress = staged.progress
+		}
+		paged, pagedErr := s.resolvePagedTarget(authCtx, snap, groupID, base, commit, &progress)
+		if staged != nil {
+			g.mu.Lock()
+			staged.progress = progress
+			g.mu.Unlock()
+		}
+		if pagedErr != nil {
+			return pagedErr
+		}
+		if paged {
+			s.finishResolvedLocal(g, txnID, commitTS, commit)
+			return nil
+		}
+	}
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
@@ -2922,49 +3097,60 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 			return fmt.Errorf("%w: unexpected resolve result code %d", ErrReplicatedTransaction, code)
 		}
 
-		g.mu.Lock()
-		if staged := g.stagedTxns[txnID]; staged != nil {
-			ts := commitTS
-			if ts.IsEmpty() {
-				ts = staged.commitTS
-			}
-			for _, intent := range staged.intents {
-				ks := g.getOrCreateKey(intent.Key)
-				if commit {
-					if !ks.seeded {
-						if pre, hasPre := staged.preImages[string(intent.Key)]; hasPre {
-							if pre.found {
-								ks.chain.Put(hlc.Timestamp{WallTime: 1}, bytes.Clone(pre.value))
-							} else {
-								ks.chain.Delete(hlc.Timestamp{WallTime: 1})
-							}
-							ks.seeded = true
-						}
-					}
-					if intent.Op == distributedtxn.WriteOpPut {
-						ks.chain.Put(ts, bytes.Clone(intent.Value))
-					} else {
-						ks.chain.Delete(ts)
-					}
-					g.indexHistory(ks, true)
-					if ks.latestCommitted.Less(ts) {
-						ks.latestCommitted = ts
-					}
-				}
-				if ks.activeIntentTxn == txnID {
-					g.indexHistory(ks, ks.chain.Len() > 0)
-					ks.activeIntentTxn = 0
-					ks.activeIntentTS = hlc.Timestamp{}
-				}
-			}
-			delete(g.stagedTxns, txnID)
-		}
-		s.recordResolvedLocked(g, txnID, commit)
-		g.clearTxnReadsLocked(txnID)
-		g.mu.Unlock()
+		s.finishResolvedLocal(g, txnID, commitTS, commit)
 		return nil
 	}
 	return ErrStaleGeneration
+}
+
+// finishResolvedLocal publishes a resolved target into the local MVCC
+// tracker and clears the transaction's local state.
+func (s *ReplicatedShardParticipantStore) finishResolvedLocal(
+	g *replicatedParticipantGroup,
+	txnID uint64,
+	commitTS hlc.Timestamp,
+	commit bool,
+) {
+	g.mu.Lock()
+	if staged := g.stagedTxns[txnID]; staged != nil {
+		ts := commitTS
+		if ts.IsEmpty() {
+			ts = staged.commitTS
+		}
+		for _, intent := range staged.intents {
+			ks := g.getOrCreateKey(intent.Key)
+			if commit {
+				if !ks.seeded {
+					if pre, hasPre := staged.preImages[string(intent.Key)]; hasPre {
+						if pre.found {
+							ks.chain.Put(hlc.Timestamp{WallTime: 1}, bytes.Clone(pre.value))
+						} else {
+							ks.chain.Delete(hlc.Timestamp{WallTime: 1})
+						}
+						ks.seeded = true
+					}
+				}
+				if intent.Op == distributedtxn.WriteOpPut {
+					ks.chain.Put(ts, bytes.Clone(intent.Value))
+				} else {
+					ks.chain.Delete(ts)
+				}
+				g.indexHistory(ks, true)
+				if ks.latestCommitted.Less(ts) {
+					ks.latestCommitted = ts
+				}
+			}
+			if ks.activeIntentTxn == txnID {
+				g.indexHistory(ks, ks.chain.Len() > 0)
+				ks.activeIntentTxn = 0
+				ks.activeIntentTS = hlc.Timestamp{}
+			}
+		}
+		delete(g.stagedTxns, txnID)
+	}
+	s.recordResolvedLocked(g, txnID, commit)
+	g.clearTxnReadsLocked(txnID)
+	g.mu.Unlock()
 }
 
 // CommitSingleGroup implements distributedtxn.SingleGroupCommitter by
@@ -2985,6 +3171,12 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 	if len(intents) == 0 {
 		return nil
 	}
+	if len(intents)+len(readKeys) > replicatedstate.MaxDistinctMutations {
+		// More rows than one command page holds: the paged two-phase path
+		// commits it. Deciding before any reservation or pre-image read keeps
+		// a large write set from paying for both paths.
+		return distributedtxn.ErrSingleGroupNeedsTwoPhase
+	}
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {
 		return err
@@ -2998,11 +3190,19 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		return err
 	}
 	committed := false
+	handOff := false
 	var txnReads *txnReadLog
 	readsTaken := false
 	defer func() {
 		if !committed {
 			releaseLocalIntents(g, txnID, intents)
+		}
+		if handOff {
+			// The two-phase path validates the same reads.
+			g.mu.Lock()
+			g.restoreTxnReadsLocked(txnID, txnReads)
+			g.mu.Unlock()
+			return
 		}
 		if readsTaken {
 			releaseTxnReadLog(txnReads)
@@ -3058,6 +3258,14 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			}
 		}
 		scalarKinds = kinds
+		if pages, splitErr := splitTargetPages(batches); splitErr != nil {
+			return splitErr
+		} else if len(pages) > 1 {
+			// A one-round apply is one command; a larger write set goes
+			// through the paged two-phase path.
+			handOff = true
+			return distributedtxn.ErrSingleGroupNeedsTwoPhase
+		}
 		mutationDigest, digErr := replication.TransactionMutationDigest(batches)
 		if digErr != nil {
 			return digErr

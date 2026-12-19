@@ -133,9 +133,8 @@ func copyIn(t *testing.T, client sqlDiagnosticWireSession, sql string, data stri
 	return sqlDiagnosticProtocolMessages(t, client.conn, client.reader)
 }
 
-// COPY FROM on the cluster is one atomic statement: a failing row or a load
-// past the transaction's row bound commits nothing, and a load within it
-// commits every row together.
+// COPY FROM on the cluster is one atomic statement of any size: a failing
+// row commits nothing, and a load commits every row together.
 func TestPGWireClusterCopyFromIsAtomic(t *testing.T) {
 	h, server, writes := newTxBoundaryServer(t)
 	client := openSQLDiagnosticWireSession(t, server)
@@ -165,17 +164,34 @@ func TestPGWireClusterCopyFromIsAtomic(t *testing.T) {
 		t.Fatalf("failed COPY left %d rows committed", n)
 	}
 
-	limit := replicatedstate.MaxDistinctMutations
+	// A COPY larger than one replicated command commits atomically through
+	// paged targets; there is no row ceiling.
+	const large = 4*replicatedstate.MaxDistinctMutations + 3
 	var data strings.Builder
-	for i := 0; i <= limit; i++ {
+	for i := 0; i < large; i++ {
 		fmt.Fprintf(&data, "copy-%04d\t%d\n", i, i)
 	}
-	tooLarge := copyIn(t, client, `COPY messages (id, n) FROM STDIN`, data.String())
-	if got := wireErrorSQLState(t, tooLarge); got != "54000" {
-		t.Fatalf("COPY of %d rows: SQLSTATE %s, want 54000", limit+1, got)
+	wireRequireOK(t, copyIn(t, client, `COPY messages (id, n) FROM STDIN`, data.String()), 'I')
+	if n := count(); n != large {
+		t.Fatalf("COPY of %d rows committed %d", large, n)
 	}
+	// A failing last row aborts every staged page.
+	data.Reset()
+	for i := 0; i < large; i++ {
+		fmt.Fprintf(&data, "copy-more-%04d\t%d\n", i, i)
+	}
+	fmt.Fprintf(&data, "copy-0000\t0\n")
+	if got := wireErrorSQLState(t, copyIn(t, client, `COPY messages (id, n) FROM STDIN`, data.String())); got != "23505" {
+		t.Fatalf("large COPY with a duplicate: SQLSTATE %s, want 23505", got)
+	}
+	if n := count(); n != large {
+		t.Fatalf("failed large COPY changed the row count to %d", n)
+	}
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	wireRequireOK(t, client.query(t, `DELETE FROM messages`), 'T')
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
 	if n := count(); n != 0 {
-		t.Fatalf("refused COPY left %d rows committed", n)
+		t.Fatalf("DELETE left %d rows", n)
 	}
 
 	ok := copyIn(t, client, `COPY messages (id, n) FROM STDIN`,
@@ -533,5 +549,50 @@ func TestPGWireTransactionExplainAnalyzeExecutesOnActiveTxSnapshot(t *testing.T)
 				t.Fatal("EXPLAIN ANALYZE in tx left pending intents behind")
 			}
 		})
+	}
+}
+
+// An autocommit statement the one-request durable path refuses for its size
+// alone reruns in its own interactive transaction and commits there.
+func TestPGWireAutocommitEscalatesOversizedWrite(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	var refused atomic.Int64
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	server, err := pgwire.NewServerWithBackend(&PostgreSQLBackend{
+		Executor: h.executor,
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+			return authority, nil
+		},
+		Write: func(context.Context, serviceauthz.Authority, Query) (*Result, error) {
+			refused.Add(1)
+			return nil, ErrTransactionMutationLimit
+		},
+		DistributedTxn: h.coord,
+	}, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	client := openSQLDiagnosticWireSession(t, server)
+
+	const rows = 2*replicatedstate.MaxDistinctMutations + 5
+	var insert strings.Builder
+	insert.WriteString(`INSERT INTO messages (id, n) VALUES `)
+	for i := 0; i < rows; i++ {
+		if i > 0 {
+			insert.WriteString(", ")
+		}
+		fmt.Fprintf(&insert, "('esc-%05d', %d)", i, i)
+	}
+	wireRequireOK(t, client.query(t, insert.String()), 'I')
+	if refused.Load() == 0 {
+		t.Fatal("the statement never tried the one-request path")
+	}
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	got := len(wireRows(t, client.query(t, `SELECT id FROM messages`)))
+	wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+	if got != rows {
+		t.Fatalf("escalated INSERT committed %d rows, want %d", got, rows)
 	}
 }

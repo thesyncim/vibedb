@@ -855,7 +855,28 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
-	return writeCompletion(p.execAutoCommitWrite(ctx, args))
+	result, err := p.execAutoCommitWrite(ctx, args)
+	if s.backend != nil && s.backend.DistributedTxn != nil && autocommitNeedsPagedTransaction(err) {
+		// The one-request path holds one command per target. A larger
+		// statement runs in its own interactive transaction, whose paged
+		// two-phase commit has no size ceiling.
+		return p.execDistributedWrite(ctx, args, image)
+	}
+	return writeCompletion(result, err)
+}
+
+// errAutocommitPartlyCommitted marks an autocommit failure that may follow
+// committed requests of the same statement.
+var errAutocommitPartlyCommitted = errors.New("gateway: autocommit statement may be partly committed")
+
+// autocommitNeedsPagedTransaction reports a durable autocommit refusal that
+// proves nothing was staged and that only the write's size stood in the way.
+func autocommitNeedsPagedTransaction(err error) bool {
+	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, errAutocommitPartlyCommitted) {
+		return false
+	}
+	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct
@@ -995,6 +1016,11 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			result, err = p.execInsertSelect(ctx, params)
 		} else if p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate {
 			result, err = p.execGeneralDeleteOrUpdate(ctx, params)
+			if err != nil && p.kind == sqlast.KindUpdate {
+				// The general UPDATE commits one request per row, so a
+				// failure can follow committed rows: never rerun it.
+				err = errors.Join(err, errAutocommitPartlyCommitted)
+			}
 		}
 	}
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {

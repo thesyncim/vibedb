@@ -4,35 +4,39 @@
 
 Status: the replicated state machine implements paged targets (the
 commands, states, page rows, chain, release, abort, recovery read and
-reopen checks below). The gateway splitter and emitters, which lift the
-256-row builder cap, are the next step; until they land a gateway still
-refuses the 257th mutation of one relation in one group.
+reopen checks below), and the gateway's interactive participant stages,
+releases and aborts them (see [Gateway](#gateway)). The 256-row cap is
+gone from RF3 transactions, autocommit statements and `COPY`. What
+remains proportional to transaction size is the gateway's in-memory
+write set, bounded by the interactive coordinator's key and byte limits
+(65,536 read and written keys and 64 MiB of written data by default);
+spilling it is the next step.
 
-Today one RF3 transaction can change at most 256 rows per table per
-shard group (`replicatedstate.MaxDistinctMutations`). A `COPY` of 257
-rows into one group fails with `54000`. This design removes that limit
+One RF3 transaction used to change at most 256 rows per table per shard
+group (`replicatedstate.MaxDistinctMutations`), and a `COPY` of 257
+rows into one group failed with `54000`. This design removes that limit
 without raising the per-command bound. That bound feeds the apply batch,
 the command digest and the frozen capacity profile. After it there is
 no row, mutation, page or byte ceiling on one transaction: every count
 on the path is a `uint64`, and the only bounds are per page (the frozen
 apply profile) and the store's free space.
 
-## Where the limit bites
+## Where the limit bit
 
 The gateway profiles already allow 50,000 to 10 million mutations per
-transaction (`gateway/profile.go`). The binding cap is per command:
+transaction (`gateway/profile.go`). The binding cap was per command:
 
 - `appendReplicatedSQLMutation` (`gateway/replicated_sql_transaction.go`)
-  refuses a 257th mutation for one relation in one group.
-- The participant store (`gateway/replicated_participant_store.go`) drops
-  read checks to fallback at the same bound.
-- `postgresSession.CopyRowLimit` (`gateway/pgwire.go`) refuses a `COPY`
-  above 256 rows up front, and `pgwire_matviews.go` batches by the same
-  constant.
+  refuses a 257th mutation for one relation in one group. It still does,
+  for the one-request lane only; the statement then escalates.
+- The participant store (`gateway/replicated_participant_store.go`)
+  dropped read checks to a point-read fallback at the same bound.
+- `postgresSession.CopyRowLimit` (`gateway/pgwire.go`) refused a `COPY`
+  above 256 rows up front. `pgwire_matviews.go` still populates a view
+  in separately committed batches of that size, as before.
 
-The request ledger path (autocommit, `COPY`) and the interactive
-coordinator both build targets through these builders, and both send the
-same participant commands:
+The request ledger path (autocommit) and the interactive coordinator
+both build targets, and both send the same participant commands:
 
 - `BeginPrepareCoordinator`
 - `StagePrepareTarget`
@@ -100,16 +104,23 @@ folds the repeats into one final mutation, in order, and a check that
 shares a key is invalid caller data. A split must not separate those
 mutations, or two pages would plan the same key independently.
 
-The gateway splitter therefore cuts on key groups, not on mutation
-count:
+The participant store emits each key once per relation: the interactive
+workspace folds a key's writes into one intent, and the read checks skip
+written keys. The splitter (`splitTargetPages` in
+`gateway/replicated_paged_target.go`) therefore cuts the canonical,
+key-sorted relation batches on mutation count and estimated bytes:
 
-1. Within each relation batch, group mutations by key, keeping the first
-   occurrence order of keys and the original order inside a key.
-2. Fill a page with whole key groups until the next group would exceed
-   `MaxDistinctMutations` mutations, or `MaxBatchBytes`, for that relation.
-3. A single key group larger than one page is refused with `54000`
-   before anything is proposed. No SQL statement produces one: the
-   builders fold a row's writes to one mutation per key.
+1. Fill a page with the next mutations of the current relation until it
+   holds `MaxDistinctMutations` for that relation, or its estimated
+   bytes would pass the single-command budget less
+   `PagedTargetPageFramingBytes`.
+2. A relation that does not fill a page shares it with the next one.
+3. A single mutation larger than one page is refused with `54000`
+   before anything is proposed.
+
+A key that did repeat across pages would meet its own intent, which the
+machine refuses as a no vote (below), so a faulty split aborts and never
+corrupts.
 
 Relation batches keep ascending relation order across and within pages.
 A page holds at most one batch per relation. Page boundaries are a pure
@@ -136,6 +147,52 @@ pages' rows.
 
 A foreign intent, a failed condition and a route drain under way are
 refused the same way, with today's codes.
+
+## Gateway
+
+The interactive coordinator (`BEGIN`/`COMMIT`, `COPY`, and autocommit
+statements that leave the one-request path) drives every participant
+through `ReplicatedShardParticipantStore`:
+
+- **Stage.** `StageIntents` builds the canonical batches, splits them,
+  and sends one `StagePrepareTargetPage` per page and a final
+  `StagePrepareTarget`, all bound to the chain root. A refusal before
+  apply, or a no vote on a later page, aborts the staged pages at once;
+  an ambiguous failure keeps the stage so the coordinator's abort
+  removes them.
+- **Resolve.** `ResolveIntent` releases or aborts page by page. The
+  stager knows the target's revision and counters, so it needs no
+  recovery read. A conflicting answer, or a resolver that did not stage
+  (a restarted gateway), reads `PagesStaged`, `PagesReleased` and the
+  revision under the gateway's internal authority and resumes there.
+- **One group.** The one-round `ApplySingleTarget` is one command, so a
+  group whose write set and read checks pass one page leaves the 1PC
+  lane before reserving anything (`ErrSingleGroupNeedsTwoPhase`) and
+  commits through the paged two-phase path. CockroachDB makes the same
+  choice: its 1PC fast path applies only when the whole batch is one
+  Raft command.
+- **Read checks.** Every serializable read check is replicated; none
+  falls back to a point read at a count or byte bound. A read set
+  larger than one command validates as a sequence of check-only
+  commands with derived identities. Each runs after the write intents
+  are staged, so splitting it changes nothing a single command would
+  prove.
+- **Autocommit.** The durable request ledger stays the one-round lane
+  for statements whose targets fit one command each. A statement it
+  refuses with the mutation or byte bound, which it does before staging
+  anything, reruns in its own interactive transaction, so the fast path
+  is an optimisation, never a limit. The general UPDATE fallback, which
+  commits one request per row, never reruns.
+
+Compared with the systems that commit large transactions well:
+
+| System | Large-transaction shape | Ceiling |
+| --- | --- | --- |
+| CockroachDB | Intents written in pipelined batches; 1PC only when one batch | `kv.transaction.max_intents_bytes` condenses spans; no row cap |
+| Spanner | Buffered mutations sent at commit | 80,000 mutations per commit |
+| FoundationDB | Whole write set in one commit batch | 10 MB per transaction |
+| TiKV | Pipelined prewrite in batches, primary lock decides | none for large transactions |
+| vibedb | Pages of one command each; chain-rooted vote; paged release | none on the replicated path; gateway write set in memory until spilled |
 
 ## Chained digest
 
@@ -397,12 +454,16 @@ binary. There are no old replicas to protect.
    one-page scan, stage, release and abort pages, the duplicate-key NO
    vote, the closure hold in `TargetReleasing`, recovery read fields,
    bounded reopen verification and golden vectors.
-2. **Gateway.** The key-group splitter, paged emitters for the request
-   ledger, the interactive coordinator and recovery, the single-group
-   lane switch, and removal of the builder, `COPY` and materialized-view
-   caps. Process tests commit, `COPY` and roll back 1,000,000 rows on
-   `cluster dev` with bounded RSS.
-3. **Docs.** Update [transactions](../transactions.md),
-   [pgwire](../api/pgwire.md) and [limits](../reference/limits.md).
+2. **Gateway.** Done: the splitter, paged stage, release and abort in
+   the interactive participant, the single-group lane switch, replicated
+   read checks at any count, autocommit escalation, and removal of the
+   `COPY` and read-check caps. [Transactions](../transactions.md),
+   [pgwire](../api/pgwire.md) and [limits](../reference/limits.md)
+   describe the result.
+3. **Write-set spill.** A disk-backed interactive workspace and staging
+   that streams pages from it, so the gateway's memory stays bounded and
+   the coordinator's key and byte limits go away. Process tests commit,
+   `COPY` and roll back 1,000,000 rows on `cluster dev` with bounded
+   RSS.
 4. **Terabyte follow-ups.** Sideloaded page payloads, chunked snapshot
    streaming, and asynchronous release, as listed above.
