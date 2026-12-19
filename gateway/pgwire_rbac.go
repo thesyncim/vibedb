@@ -793,3 +793,17 @@ func (s *postgresSession) SessionDefaults(context.Context) ([]settings.Applied, 
 	}
 	return s.backend.rbacManager().compiled.Load().SettingDefaults(s.database, s.sessionUser), nil
 }
+
+// ConnectionLimit implements pgwire.BackendSessionConnectionLimit from the
+// login role's CONNECTION LIMIT. A superuser, or a session with no catalog
+// role, has none.
+func (s *postgresSession) ConnectionLimit() int {
+	if s == nil || s.backend == nil || !s.backend.rbacEnabled() || s.sessionUser == "" {
+		return -1
+	}
+	role, ok := s.backend.rbacManager().compiled.Load().Role(s.sessionUser)
+	if !ok || role.Superuser {
+		return -1
+	}
+	return int(role.ConnLimit)
+}
