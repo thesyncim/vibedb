@@ -10,6 +10,10 @@ all nodes together first.
 vibedb cluster doctor --endpoints http://127.0.0.1:9090,http://127.0.0.1:9091,http://127.0.0.1:9092 --json
 ```
 
+The command exits with status 0 when every check is `OK`, 1 when the
+worst is `WARN` and 2 when any is `CRIT`. [Troubleshooting](troubleshooting.md)
+shows the text form from a real run.
+
 Look at each `WARN` or `CRIT` finding and identify the affected process.
 Compare two samples from that process. Calculate rates before aggregating
 across nodes because counters reset at restart.
@@ -26,11 +30,11 @@ across nodes because counters reset at restart.
 
 | Surface | Endpoint / trigger | What it exposes |
 | --- | --- | --- |
-| **Prometheus & probes** | `-metrics-http-listen` (`/metrics`, `/healthz`, `/readyz`, `/debug/v1/stat_statements`, `/debug/v1/stat_activity`) on `vibedb-gateway serve` and `vibedb-shard serve-node` | Prometheus v0.0.4 metrics, cumulative read/write histograms, drain-aware readiness, and optional `?cluster=true` peer fan-out |
+| **Prometheus & probes** | `-metrics-http-listen` (`/metrics`, `/healthz`, `/readyz`, `/debug/v1/stat_statements`, `/debug/v1/stat_activity`) on `vibedb-gateway serve`, `vibedb-shard serve-node` and `vibedb-shard serve-rf3` | Prometheus v0.0.4 metrics, cumulative read/write histograms, drain-aware readiness, and optional `?cluster=true` peer fan-out |
 | **OpenTelemetry tracing** | `--otel-endpoint` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), `--otel-service-name`, `--otel-sample-ratio` | OTLP/HTTP distributed trace spans across gateway and shard runtime (falls back to a zero-allocation `NoopTracer` when unset) |
 | **Cluster diagnostics CLI** | `vibedb cluster doctor` (`--gateways`, `--shards`, `--endpoints`, or `--cluster-root`) | Live health, Raft quorum, leader balance, version skew, memory/page-cache, DiskSpaceGuard, WAL/backup lag, TLS cert expiry, and query health checks (`--json` supported) |
 | **SQL live introspection** | `pg_stat_activity`, `pg_stat_statements`, `pg_stat_statements_reset()` over `pgwire` | Active sessions, backend PIDs, and lock-free normalized SQL latency/call/row stats |
-| **Slow-query observer** | `-slow-query-threshold <duration>` | Structured stderr log entries for reads/writes exceeding the latency threshold |
+| **Slow-query observer** | `-slow-query-threshold <duration>` on `vibedb-gateway serve` and `vibedb-shard serve-node` | One stderr line per read or write over the threshold: `gateway slow_query op=<op> dur=<duration> route=<kind> shards=<n> rows=<n> sql="<text>"`, with `err=<error>` before `sql=` when it failed |
 | **Native `metrics` RPC & `SIGUSR1`** | `{"op":"metrics"}` (mTLS, `topology` capability) / `kill -USR1 <serve-node-pid>` | JSON gateway/RF3/controller snapshot; detached `<node-dir>/rf3-diagnostics.json` |
 
 ## Prometheus `/metrics`, `/healthz`, `/readyz`
@@ -45,11 +49,20 @@ curl -iS http://127.0.0.1:9090/readyz   # returns non-200 once frontend drain be
 curl -s http://127.0.0.1:9090/metrics
 ```
 
+| Probe | Healthy | Unhealthy |
+| --- | --- | --- |
+| `/healthz` | `200` and `{"status":"ok"}` | `503` and `{"status":"closing"}` |
+| `/readyz` | `200` and `{"status":"ready"}` | `503` and `{"status":"not_ready","reason":"<reason>"}` |
+
+A gateway or `serve-node` gives the reason `closing`, `draining` once
+frontend drain begins, or `no_catalog`. `serve-rf3` gives `closing` or
+`starting`, and does not report drain.
+
 ### Exported Prometheus metrics
 
 | Family | Metric | Type | Description |
 | --- | --- | --- | --- |
-| Gateway routing | `vibedb_gateway_route_total`, `vibedb_gateway_scatter_reason_total` | counter | Routed operations by class; scatters by reason |
+| Gateway routing | `vibedb_gateway_route_total`, `vibedb_gateway_scatter_reason_total` | counter | Routed operations by `kind` (`single`, `targeted`, `scatter`, `empty`); scatters by reason |
 | Gateway volume | `vibedb_gateway_shards_fanned_total`, `vibedb_gateway_rows_returned_total`, `vibedb_gateway_bytes_returned_total`, `vibedb_gateway_retries_total` | counter | Shards fanned, rows/bytes returned, stale-generation retries |
 | Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}`, `vibedb_gateway_replica_probe_hedges_total{policy}`, `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | counter | Successful [replica reads](#replica-read-serving), one per target group, and replica-selection and leader-request hedges |
 | Gateway latency | `vibedb_gateway_read_duration_seconds`, `vibedb_gateway_write_duration_seconds` | histogram | Lock-free per-P read/write latency distributions |
@@ -62,9 +75,10 @@ curl -s http://127.0.0.1:9090/metrics
 | Cluster version | `vibedb_cluster_binary_version_info` | gauge | Running binary version window (`current`, `min_supported`, `max_supported` labels) |
 | TLS expiry | `vibedb_tls_cert_not_after_seconds{profile="gateway"\|"node",certificate="leaf"\|"chain"}` | gauge | Unix time the loaded leaf (`leaf`) or the earliest certificate in the presented chain (`chain`) expires; current after every `SIGHUP` reload |
 | `ResourceGuard` | `vibedb_resource_memory_bytes`, `vibedb_resource_memory_limit_bytes`, `vibedb_resource_disk_free_bytes`, `vibedb_resource_disk_min_free_bytes`, `vibedb_resource_watermark_tripped`, `vibedb_resource_admission_rejections_total` | gauge / counter | Hard process memory & free-disk admission watermarks and rejections |
-| Node memory plan | `vibedb_memory_plan_bound_bytes`, `vibedb_memory_share_bytes{share,mode}`, `vibedb_memory_share_charged_bytes{share}`, `vibedb_memory_share_refusals_total{share}`, `vibedb_memory_page_cache_grants_over_share_bytes`, `vibedb_memory_shedding`, `vibedb_memory_shed_trips_total`, `vibedb_memory_shed_statements_total`, `vibedb_memory_shed_bytes_total` | gauge / counter | The bound the plan divides (`0`: no plan); each share (`page_cache`, `query` enforced; `raft`, `connections` reported; `headroom`) and its charge (reported shares count 84 MiB per hosted Raft group and 80 MiB per PostgreSQL session and may exceed the share); refused query reservations and page-cache minimums granted past the share, with the granted capacity past it (arena capacity, not resident memory); whether statements are being shed and how many were |
+| Node memory plan | `vibedb_memory_plan_bound_bytes`, `vibedb_memory_share_bytes{share,mode}`, `vibedb_memory_share_charged_bytes{share}`, `vibedb_memory_share_refusals_total{share}`, `vibedb_memory_page_cache_grants_over_share_bytes`, `vibedb_memory_shedding`, `vibedb_memory_shed_trips_total`, `vibedb_memory_shed_statements_total`, `vibedb_memory_shed_bytes_total` | gauge / counter | The bound the plan divides (`0`: no plan); each share (`page_cache`, `query`, `raft` and `connections`, all enforced, and the uncharged `headroom`) and its charge (`raft` is charged 512 KiB per open group plus proposals in flight, `connections` 256 KiB per PostgreSQL session plus retained statements); reservations refused by any share, and page-cache minimums granted past the share, with the granted capacity past it (arena capacity, not resident memory); whether statements are being shed and how many were |
 | Host limits | `vibedb_resource_memory_sample_source{source="rss_anon"\|"runtime_mapped"}`, `vibedb_resource_offheap_mapped_bytes`, `vibedb_resource_cgroup_memory_limit_bytes`, `vibedb_process_fd_limit`, `vibedb_process_open_fds` | gauge | What `vibedb_resource_memory_bytes` measures, mapped off-heap arena bytes, the cgroup limit read at startup (if finite), and soft `RLIMIT_NOFILE` against open descriptors |
-| Raft log archive (`serve-node` with `-pitr-*`) | `vibedb_pitr_archive_lag_entries`, `vibedb_pitr_archive_lag_seconds`, `vibedb_pitr_archived_records_total`, `vibedb_pitr_flush_failures_total`, `vibedb_pitr_gaps_total`, `vibedb_pitr_gap_entries_total`, `vibedb_pitr_retained_log_bytes`, `vibedb_pitr_retention_ceiling_bytes`, `vibedb_pitr_retention_ceiling_exceeded`, `vibedb_pitr_retention_ceiling_releases_total`, `vibedb_pitr_held_checkpoint_attempts_total` | gauge / counter | Committed entries not yet archived (behind each group's commit index, measured at each flush) and seconds since the archiver was last caught up; failed flush rounds; gap records and the entries they cover; retained node-log bytes (measured after a failed flush) against `-pitr-retention-ceiling-bytes` and whether checkpoints currently bypass the [hold](backup-restore.md#raft-log-archiving-and-wal-export) |
+| Disk headroom guard | `vibedb_disk_guard_tier`, `vibedb_disk_guard_free_bytes`, `vibedb_disk_guard_used_ratio`, `vibedb_disk_guard_rejections_total{class="user"\|"bulk"}`, `vibedb_disk_guard_reclaim_triggers_total`, `vibedb_disk_guard_probe_errors_total` | gauge / counter | Tier `0` normal, `1` soft pressure, `2` hard reserve; free bytes and used ratio of the data volume; writes refused by class; reclamation runs; failed probes. `cluster doctor` reports a tier above 0 under `memory_pagecache` |
+| Raft log archive (`serve-node` or `serve-rf3` with `-pitr-*`) | `vibedb_pitr_archive_lag_entries`, `vibedb_pitr_archive_lag_seconds`, `vibedb_pitr_archived_records_total`, `vibedb_pitr_flush_failures_total`, `vibedb_pitr_gaps_total`, `vibedb_pitr_gap_entries_total`, `vibedb_pitr_retained_log_bytes`, `vibedb_pitr_retention_ceiling_bytes`, `vibedb_pitr_retention_ceiling_exceeded`, `vibedb_pitr_retention_ceiling_releases_total`, `vibedb_pitr_held_checkpoint_attempts_total` | gauge / counter | Committed entries not yet archived (behind each group's commit index, measured at each flush) and seconds since the archiver was last caught up; failed flush rounds; gap records and the entries they cover; retained node-log bytes (measured after a failed flush) against `-pitr-retention-ceiling-bytes` and whether checkpoints currently bypass the [hold](backup-restore.md#raft-log-archiving-and-wal-export) |
 | `pgwire` & SQL | `vibedb_pgwire_sessions`, `vibedb_pgwire_statements_tracked`, `vibedb_pgwire_statement_calls_total`, `vibedb_pgwire_statement_rows_total`, `vibedb_pgwire_statement_exec_seconds_total` | gauge / counter | Active sessions by state and cumulative `pg_stat_statements` totals |
 
 ### Durable request stall reasons
@@ -99,19 +113,26 @@ classifies each attempt exactly once. Label sets are fixed.
 | `vibedb_txn_recovery_attempts_total` | `trigger`: `background`, `capacity_demand`, `topology_barrier` | Attempts on requests that held still for two reads; `capacity_demand` passes follow a Create refused for ledger capacity; `topology_barrier` passes cover every ledger range and follow a split or move pass that waited on `source_transactions_active` |
 | `vibedb_txn_recovery_resolved_total` | `outcome`: `committed`, `aborted`, `expired` | Attempts that reached a terminal; `expired` is a Planning request settled as not executed |
 | `vibedb_txn_recovery_advanced_total` | none | Attempts that moved a request without reaching its terminal; the next pass continues |
-| `vibedb_txn_recovery_live_total` | none | Requests left alone because another party moved them between reads, acknowledged them, or holds their execution pin under a live lease |
+| `vibedb_txn_recovery_live_total` | none | Requests left alone because another party moved them between reads or acknowledged them, or because a replay found their execution pin held. A sealed request whose pin the scan already sees as live is skipped without a count |
 | `vibedb_txn_recovery_waiting_total` | `reason`: `pin_session_unavailable`, `ledger_capacity`, `deadline`, `unavailable`, `unresolved` | Attempts that stopped for a reason expected to clear |
 | `vibedb_txn_recovery_stuck` | `reason`: the [stall reasons](#durable-request-stall-reasons) | Requests the driver cannot advance and no longer attempts until their head or the catalog generation changes; each is logged once with its key digest, phase and wave |
 | `vibedb_txn_recovery_skipped_local_total` | none | Candidates not attempted because a call in the same gateway was driving them; such a request is live, not abandoned |
 | `vibedb_txn_recovery_open_requests` | none | Open requests counted by the last completed sweep of every ledger range |
 
-A non-zero `vibedb_txn_recovery_stuck` means a request nothing aborts:
-`route_mismatch` when its sealed target no longer resolves (a schema change
-before its first wave, a dropped table), `descriptor_mismatch` when a
-participant stepped between the commands of a coordinator manifest larger
-than 15 segments, and `payload_mismatch` when an unsealed multi-chunk staging
-was rebuilt differently
-([limitations](../design/exactly-once-writes.md#limitations)). A wave a split
+The driver aborts a request stalled for a reason that can never clear
+before commit: `route_mismatch` when its sealed target no longer resolves (a
+schema change before its first wave, a dropped table), `descriptor_mismatch`
+when a participant stepped between the commands of a coordinator manifest
+larger than 15 segments, `payload_mismatch` when an unsealed multi-chunk
+staging was rebuilt differently, and `participant_refused`. A request it
+settles that way counts under `vibedb_txn_recovery_resolved_total`. A non-zero
+`vibedb_txn_recovery_stuck` therefore means one of two things: the reason
+is one the driver does not abort (`identity_conflict`, `ledger_not_found`,
+`ledger_wrong_range`, `payload_over_reservation`), or the abort itself
+failed
+([limitations](../design/exactly-once-writes.md#limitations)). The gateway
+logs each stuck request once as `gateway: durable request recovery: request
+<digest> stuck (phase=<n> wave=<n> revision=<n> reason=<reason>)`. A wave a split
 or replica move overtook is not stuck: the next attempt sends it under the
 group's new fences, and one whose keys the step moved away aborts
 ([overtaken waves](../design/exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
@@ -185,7 +206,7 @@ with a `topology`-capable principal to fetch `metrics`, `distributed_metrics`
 `controller_metrics`. Send `kill -USR1 <serve-node-pid>` to dump Ready waves,
 node-log syncs, checkpoints, local/remote dispatch, read authority, and storage
 folds into `<node-dir>/rf3-diagnostics.json`. For migration pacing counters,
-run `vibedb cluster status --json`.
+run [`vibedb cluster status --profile <profile> --operation <id> --json`](migration.md#observability-and-timeouts).
 
 ## Interpretation rules
 
@@ -195,7 +216,7 @@ run `vibedb cluster status --json`.
   (two-pass hash + stream). `wal_syncs` counts durability phases (2 per Ready),
   not raw device flushes.
 - Pair VibeDB metrics with host CPU, disk, and network telemetry; memory,
-  `DiskSpaceGuard` free-disk headroom, and descriptor limits are exported above.
+  disk headroom (`vibedb_disk_guard_*`), and descriptor limits are exported above.
   OpenTelemetry tracing (`internal/telemetry`) stays zero-allocation (`NoopTracer`)
   until `--otel-endpoint` or `OTEL_EXPORTER_OTLP_*` is configured.
 
