@@ -111,6 +111,7 @@ type compiledTableConstraints struct {
 	fkErr    error
 	defaults []compiledDefaultField
 	checks   []compiledCheckConstraint
+	typed    []typedColumn
 	genCache atomic.Pointer[compiledGenEvalCache]
 }
 
@@ -129,7 +130,7 @@ func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
 }
 
 func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
-	cc := &compiledTableConstraints{}
+	cc := &compiledTableConstraints{typed: compileTypedColumns(meta)}
 	if len(meta.ForeignKeys) != 0 {
 		cc.fkPaths = make([][]vibejson.CompiledPointer, len(meta.ForeignKeys))
 		for i := range meta.ForeignKeys {

@@ -147,3 +147,27 @@ func TestPGBinaryInputValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPGInputIsValidDateTimeTypes(t *testing.T) {
+	cases := []struct {
+		text, typ string
+		want      bool
+	}{
+		{"January 5, 2024", "date", true},
+		{"2024-02-30", "date", false},
+		{"garbage", "date", false},
+		{"1:02 pm", "time", true},
+		{"25:00", "time", false},
+		{"10:11+02", "timetz", true},
+		{"10:11:12+16", "time with time zone", false},
+		{"1 day 2 hours", "interval", true},
+		{"1 fortnight", "interval", false},
+		{"P1Y2M", "pg_catalog.interval", true},
+	}
+	for _, tc := range cases {
+		got, err := pgInputIsValid(tc.text, tc.typ, nil)
+		if err != nil || got != tc.want {
+			t.Errorf("pg_input_is_valid(%q, %q) = %v, %v; want %v", tc.text, tc.typ, got, err, tc.want)
+		}
+	}
+}

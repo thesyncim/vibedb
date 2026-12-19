@@ -152,8 +152,8 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 	if err != nil {
 		t.Fatalf("CompileClusterTableConstraints: %v", err)
 	}
-	if !c.HasDefaults() || !c.HasGenerated() || !c.HasTimestampColumns() {
-		t.Fatalf("flags = (def=%v gen=%v ts=%v), want all true", c.HasDefaults(), c.HasGenerated(), c.HasTimestampColumns())
+	if !c.HasDefaults() || !c.HasGenerated() || !c.HasTypedColumns() {
+		t.Fatalf("flags = (def=%v gen=%v ts=%v), want all true", c.HasDefaults(), c.HasGenerated(), c.HasTypedColumns())
 	}
 
 	// 1. ApplyDefaultsWithIdentity injects NOW(), coerces precision TIMESTAMP(3)
@@ -213,8 +213,8 @@ func TestClusterTableConstraintsTimestampDefaultsGeneratedAndValidation(t *testi
 	if err != nil {
 		t.Fatalf("CompileClusterTableConstraints(ts_only): %v", err)
 	}
-	if !tsOnly.HasDefaults() || !tsOnly.HasTimestampColumns() {
-		t.Fatalf("ts_only flags = (HasDefaults=%v, HasTimestampColumns=%v), want both true", tsOnly.HasDefaults(), tsOnly.HasTimestampColumns())
+	if !tsOnly.HasDefaults() || !tsOnly.HasTypedColumns() {
+		t.Fatalf("ts_only flags = (HasDefaults=%v, HasTypedColumns=%v), want both true", tsOnly.HasDefaults(), tsOnly.HasTypedColumns())
 	}
 	coercedOnly, err := tsOnly.ApplyDefaultsWithIdentity([]byte(`{"id":"o1","occurred_at":"2024-06-01 12:00:00+02:00"}`), 64<<10, 0, nil)
 	if err != nil {

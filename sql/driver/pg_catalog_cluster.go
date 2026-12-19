@@ -377,6 +377,10 @@ func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 		return pgBuiltinTypes[13] // date (1082)
 	case "TIME":
 		return pgBuiltinTypes[19] // time (1083)
+	case "TIMETZ":
+		return pgBuiltinTypes[21] // timetz (1266)
+	case "INTERVAL":
+		return pgBuiltinTypes[20] // interval (1186)
 	case "TIMESTAMP":
 		return pgBuiltinTypes[14] // timestamp (1114)
 	case "TIMESTAMPTZ":

@@ -33,3 +33,15 @@ var hexValue = [256]byte{
 	'a': 11, 'b': 12, 'c': 13, 'd': 14, 'e': 15, 'f': 16,
 	'A': 11, 'B': 12, 'C': 13, 'D': 14, 'E': 15, 'F': 16,
 }
+
+// AppendUUID appends u in PostgreSQL's output form: lowercase, hyphenated
+// 8-4-4-4-12.
+func AppendUUID(dst []byte, u *[16]byte) []byte {
+	for i, b := range u {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			dst = append(dst, '-')
+		}
+		dst = append(dst, lowerHex[b>>4], lowerHex[b&0x0f])
+	}
+	return dst
+}

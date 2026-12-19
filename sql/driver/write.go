@@ -888,7 +888,6 @@ func (d *database) createTableLockedContextJob(
 					addCheck(chkName, col.CheckSQL)
 				}
 			}
-			vectorWidened := false
 			for i := range schemaMetaVal.Fields {
 				p := schemaMetaVal.Fields[i].Path
 				if defSQL, ok := defaultByPath[p]; ok {
@@ -908,15 +907,6 @@ func (d *database) createTableLockedContextJob(
 				}
 				if st, ok := sqlTypeByPath[p]; ok {
 					schemaMetaVal.Fields[i].SQLType = st
-					if st == "VECTOR" {
-						schemaMetaVal.Fields[i].Types |= uint16(store.SchemaString)
-						vectorWidened = true
-					}
-				}
-			}
-			if vectorWidened {
-				if recompiled, recErr := compileSchemaMeta(schemaMetaVal); recErr == nil {
-					definition.Schema = recompiled
 				}
 			}
 		} else {

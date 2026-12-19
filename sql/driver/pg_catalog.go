@@ -105,6 +105,8 @@ var pgBuiltinTypes = []pgTypeRow{
 	{2950, "uuid", 16, false, "b", "U", 2951},
 	{3802, "jsonb", -1, false, "b", "U", 3807},
 	{1083, "time", 8, true, "b", "D", 1183},
+	{1186, "interval", 16, false, "b", "T", 1187},
+	{1266, "timetz", 12, false, "b", "D", 1270},
 }
 
 func pgTypeForSchemaMask(mask uint16) pgTypeRow {

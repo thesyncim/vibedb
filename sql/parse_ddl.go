@@ -1,6 +1,9 @@
 package sql
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Parsing CREATE TABLE, CREATE INDEX, and bounded ALTER TABLE.
 //
@@ -1424,6 +1427,10 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		sqlType = "DATE"
 	case "TIME":
 		sqlType = "TIME"
+	case "TIMETZ":
+		sqlType = "TIMETZ"
+	case "INTERVAL":
+		sqlType = "INTERVAL"
 	case "TIMESTAMP", "DATETIME":
 		sqlType = "TIMESTAMP"
 	case "TIMESTAMPTZ":
@@ -1518,8 +1525,12 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 				return 0, SerialNone, false, "", 0, p.errHere("expected ZONE after TIME")
 			}
 			p.advance()
-			if isTimestamp && withTZ {
-				sqlType = "TIMESTAMPTZ"
+			if withTZ {
+				if isTimestamp {
+					sqlType = "TIMESTAMPTZ"
+				} else {
+					sqlType = "TIMETZ"
+				}
 			}
 		}
 	}
@@ -1534,6 +1545,11 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		exactNumeric = false
 		sqlType = ""
 		vectorDim = 0
+	}
+	if isVector && vectorDim > 0 {
+		// Keep the dimension with the type, as format_type spells it, so
+		// every catalog copy of the column carries it.
+		sqlType = "VECTOR(" + strconv.Itoa(vectorDim) + ")"
 	}
 	return kind, serial, exactNumeric, sqlType, vectorDim, nil
 }
@@ -1580,7 +1596,7 @@ func jsonTypeOf(name []byte) (JSONType, bool) {
 		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "OID":
 		return TypeInteger, true
 	case "STRING", "TEXT", "VARCHAR", "CLOB", "CHAR", "CHARACTER", "NCHAR", "BPCHAR", "NAME",
-		"DATE", "TIME", "DATETIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
+		"DATE", "TIME", "TIMETZ", "DATETIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
 		"DATERANGE", "TSVECTOR", "TSQUERY", "SPARSEVEC",
 		"UUID", "BYTEA", "INET", "CIDR", "MACADDR", "XML":
 		return TypeString, true
