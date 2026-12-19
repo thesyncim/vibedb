@@ -43,7 +43,7 @@ func TestLiveRF3CrashRestart2PCRecovery(t *testing.T) {
 	storeA, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
 		Catalog:      h.holder,
 		Executor:     h.replicated,
-		Authority:    h.userAuth,
+		Authority:    h.internalAuth,
 		InstanceSalt: salt,
 	})
 	if err != nil {
@@ -140,7 +140,7 @@ func TestLiveRF3CrashRestart2PCRecovery(t *testing.T) {
 	storeB, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
 		Catalog:      h.holder,
 		Executor:     h.replicated,
-		Authority:    h.userAuth,
+		Authority:    h.internalAuth,
 		InstanceSalt: salt,
 	})
 	if err != nil {
@@ -325,7 +325,7 @@ func TestLiveRF3CatalogGenerationBumpDuring2PC(t *testing.T) {
 		Catalog:   staleHolder,
 		Executor:  h.replicated,
 		Refresh:   refreshFn,
-		Authority: h.userAuth,
+		Authority: h.internalAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore: %v", err)
@@ -399,7 +399,7 @@ func TestLiveRF3MVCCGCWithActiveSnapshotReaders(t *testing.T) {
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
 		Catalog:   h.holder,
 		Executor:  h.replicated,
-		Authority: h.userAuth,
+		Authority: h.internalAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore: %v", err)

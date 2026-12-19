@@ -239,7 +239,7 @@ func TestLiveRF3PagedTargetColdResolveAndNoVote(t *testing.T) {
 		t.Fatal(err)
 	}
 	salt := [16]byte{0xc0, 0x1d}
-	internal := serviceauthz.Authority{Node: liveRF3InternalNode, Generation: 1}
+	internal := h.internalAuth
 	newStore := func() *ReplicatedShardParticipantStore {
 		t.Helper()
 		store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{

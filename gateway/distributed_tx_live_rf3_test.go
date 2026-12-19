@@ -547,6 +547,7 @@ type liveRF3MultiShardHarness struct {
 	coord        *distributedtxn.InteractiveCoordinator
 	server       *pgwire.Server
 	userAuth     serviceauthz.Authority
+	internalAuth serviceauthz.Authority
 
 	leftKey    string
 	leftKey2   string
@@ -657,12 +658,13 @@ func newLiveRF3MultiShardHarness(t *testing.T) *liveRF3MultiShardHarness {
 	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicatedExec}, holder, Options{})
 
 	h := &liveRF3MultiShardHarness{
-		left:       left,
-		right:      right,
-		holder:     holder,
-		replicated: replicatedExec,
-		executor:   exec,
-		userAuth:   userAuth,
+		left:         left,
+		right:        right,
+		holder:       holder,
+		replicated:   replicatedExec,
+		executor:     exec,
+		userAuth:     userAuth,
+		internalAuth: serviceauthz.Authority{Node: liveRF3InternalNode, Generation: 1},
 	}
 	h.participants, h.coord, h.server = h.openGatewayStack(t)
 
@@ -700,7 +702,7 @@ func (h *liveRF3MultiShardHarness) openGatewayStack(t *testing.T) (*ReplicatedSh
 	store, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
 		Catalog:   h.holder,
 		Executor:  h.replicated,
-		Authority: h.userAuth,
+		Authority: h.internalAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewReplicatedShardParticipantStore: %v", err)
