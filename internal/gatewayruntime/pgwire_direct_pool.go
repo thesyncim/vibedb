@@ -65,6 +65,10 @@ type postgresDirectSlot struct {
 // abandons the old blocks, including identities whose outcomes were unknown.
 // Such PG clients must verify their outcome; reconnect is not an idempotency key.
 // A live slot retains the exact command until its terminal result is known.
+// A slot whose outcome is unknown leaves the pool: only the statement that
+// issued it reports 40003, and the pool settles the exact command in the
+// background before the lane serves another statement, so an unresolved
+// write never fails or delays an unrelated session's statement.
 // No acknowledged data depends on this file: the data quorum commits durably.
 type postgresDirectPool struct {
 	mu       sync.Mutex
@@ -79,7 +83,18 @@ type postgresDirectPool struct {
 	// admissionWindow bounds waiting for catalog convergence after
 	// pre-admission refusals; zero uses preAdmissionWriteRecoveryWindow.
 	admissionWindow time.Duration
+	// settleCtx bounds background settlement of parked unknown slots; Close
+	// cancels it and waits for every settler.
+	settleCtx    context.Context
+	settleCancel context.CancelFunc
+	settling     sync.WaitGroup
 }
+
+// postgresDirectSettleHorizon bounds how long a parked slot re-drives one
+// unknown command. Past it the lane abandons that identity exactly as a
+// restart does (the next sequence is already reserved and never reuses it);
+// the issuing client was told the outcome is unknown and must verify it.
+const postgresDirectSettleHorizon = 5 * time.Minute
 
 func openPostgresDirectPool(path string, authority serviceauthz.Authority, service postgresDurableService) (_ *postgresDirectPool, err error) {
 	prepared, ok := service.(postgresPreparedDirectService)
@@ -104,6 +119,7 @@ func openPostgresDirectPool(path string, authority serviceauthz.Authority, servi
 		return nil, err
 	}
 	p := &postgresDirectPool{path: path, lock: lock, service: service, prepared: prepared, slots: make(chan *postgresDirectSlot, postgresDirectLanes)}
+	p.settleCtx, p.settleCancel = context.WithCancel(context.Background())
 	defer func() {
 		if err != nil {
 			_ = p.Close()
@@ -221,6 +237,10 @@ func (p *postgresDirectPool) save() (err error) {
 
 // Close is called only after the owner has drained active requests.
 func (p *postgresDirectPool) Close() error {
+	if p.settleCancel != nil {
+		p.settleCancel()
+		p.settling.Wait()
+	}
 	if p.lock == nil {
 		return nil
 	}
@@ -397,6 +417,52 @@ func (p *postgresDirectPool) resolve(ctx context.Context, slot *postgresDirectSl
 	return result.Result, nil
 }
 
+// park takes a slot whose command outcome is unknown out of service and
+// settles that exact command in the background. The slot rejoins the pool
+// only once the command is terminal (or abandoned past the horizon), so no
+// other statement ever waits on, or reports, this command's outcome.
+func (p *postgresDirectPool) park(slot *postgresDirectSlot) {
+	p.settling.Add(1)
+	go func() {
+		defer p.settling.Done()
+		p.settle(slot)
+		slot.queries[0] = gateway.Query{}
+		p.slots <- slot
+	}()
+}
+
+func (p *postgresDirectPool) settle(slot *postgresDirectSlot) {
+	ctx := p.settleCtx
+	deadline := time.Now().Add(postgresDirectSettleHorizon)
+	for attempt := 0; slot.pending != nil; attempt++ {
+		if ctx.Err() != nil {
+			// Close abandons the identity, exactly as a restart does.
+			slot.clearPending()
+			return
+		}
+		if !time.Now().Before(deadline) {
+			fmt.Fprintf(os.Stderr,
+				"vibedb-gateway: abandoning unsettled PostgreSQL write request_id=%x pool_lane=%d after %s; its client was told the outcome is unknown\n",
+				slot.pending.identity.RequestID, slot.index, postgresDirectSettleHorizon)
+			slot.clearPending()
+			return
+		}
+		slot.pending.unknown = true
+		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
+		_, _ = p.resolve(attemptCtx, slot)
+		cancel()
+		if slot.pending == nil {
+			return // Terminal: applied, aborted or definitely not admitted.
+		}
+		timer := time.NewTimer(preAdmissionWriteRetryDelay(attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
 func (s *postgresDirectSlot) clearPending() {
 	s.pending = nil
 	s.pendingBuf = postgresDirectPending{}
@@ -490,16 +556,13 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 	case slot = <-p.slots:
 	}
 	defer func() {
-		if slot.pending == nil {
-			slot.queries[0] = gateway.Query{}
+		if slot.pending != nil {
+			p.park(slot)
+			return
 		}
+		slot.queries[0] = gateway.Query{}
 		p.slots <- slot
 	}()
-	if slot.pending != nil {
-		if _, err := p.resolve(ctx, slot); err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) {
-			return nil, true, fmt.Errorf("previous PostgreSQL write is unresolved; this statement was not executed: %w", err)
-		}
-	}
 	owned, err := ownPostgresWriteQuery(q)
 	if err != nil {
 		return nil, true, err

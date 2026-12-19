@@ -387,15 +387,14 @@ func TestPostgreSQLDirectPreAdmissionRefusalDoesNotPoisonLane(t *testing.T) {
 			if errors.Is(err, durable.ErrCommitOutcomeUnknown) != priorUnknown {
 				t.Fatalf("first err=%v", err)
 			}
+			// The parked lane settles the earlier unknown with its exact recipe
+			// in the background; the next statement never reports it.
 			_, _, err = p.Write(t.Context(), gateway.Query{SQL: "UPDATE docs SET n=n+1 WHERE id='b'"})
-			if priorUnknown {
-				if !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-					t.Fatalf("earlier unknown was discarded: %v", err)
-				}
-				_, _, err = p.Write(t.Context(), gateway.Query{SQL: "UPDATE docs SET n=n+1 WHERE id='b'"})
-			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if want := map[bool]int{false: 2, true: 4}[priorUnknown]; calls != want {
+				t.Fatalf("calls=%d want %d", calls, want)
 			}
 		})
 	}
@@ -595,10 +594,12 @@ func TestPostgreSQLDirectStalePlanRetriesAfterDefiniteRefusal(t *testing.T) {
 }
 func TestPostgreSQLDirectSameTableOverlapsAndCloseCancels(t *testing.T) {
 	entered := make(chan struct{})
+	var enteredOnce sync.Once
 	s := &directPoolService{}
 	s.execute = func(ctx context.Context, _ durableExecBatchIdentity, q []gateway.Query, _ *gateway.DurableSQLDirectPlan) (durableExecBatchExecuteResult, error) {
 		if q[0].SQL == "UPDATE documents SET n=n+1 WHERE id='a'" {
-			close(entered)
+			// The parked lane re-drives the unknown command until Close.
+			enteredOnce.Do(func() { close(entered) })
 			<-ctx.Done()
 			return durableExecBatchExecuteResult{}, ctx.Err()
 		}
@@ -1057,5 +1058,79 @@ func TestPostgreSQLDirectAdmissionRetryKeepsIdentityOnSameRoute(t *testing.T) {
 				t.Fatalf("retry identity same=%t priorUnknown=%t, want %t", same, calls[1].priorUnknown, test.sameIdentity)
 			}
 		})
+	}
+}
+
+// TestPostgreSQLDirectUnknownStaysWithItsStatement pins that a write whose
+// outcome is unknown fails only the statement that issued it. While its lane
+// settles the exact command in the background, statements on other lanes
+// run immediately and never report the earlier outcome.
+func TestPostgreSQLDirectUnknownStaysWithItsStatement(t *testing.T) {
+	s := &directPoolService{}
+	p := testDirectPool(t, s)
+	for i := 2; i < postgresDirectLanes; i++ {
+		<-p.slots
+	}
+	release := make(chan struct{})
+	settled := make(chan durableExecBatchIdentity, 1)
+	var stuck durableExecBatchIdentity
+	var mu sync.Mutex
+	s.executeUnknown = func(ctx context.Context, id durableExecBatchIdentity, queries []gateway.Query, _ *gateway.DurableSQLDirectPlan, priorUnknown bool) (durableExecBatchExecuteResult, error) {
+		mu.Lock()
+		first := stuck == (durableExecBatchIdentity{}) && queries[0].SQL == "UPDATE docs SET n=n+1 WHERE id='a'"
+		if first {
+			stuck = id
+		}
+		isStuck := id == stuck
+		mu.Unlock()
+		switch {
+		case first:
+			return durableExecBatchExecuteResult{}, raftservice.ErrOutcomeUnknown
+		case isStuck:
+			if !priorUnknown || queries[0].SQL != "UPDATE docs SET n=n+1 WHERE id='a'" {
+				t.Error("settlement changed the unknown recipe")
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return durableExecBatchExecuteResult{}, ctx.Err()
+			}
+			settled <- id
+		}
+		return durableExecBatchExecuteResult{Direct: true, Result: &gateway.Result{RowsAffected: 1}}, nil
+	}
+	if _, _, err := p.Write(t.Context(), gateway.Query{SQL: "UPDATE docs SET n=n+1 WHERE id='a'"}); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("first write error=%v", err)
+	}
+	for i := range 3 {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		_, _, err := p.Write(ctx, gateway.Query{SQL: fmt.Sprintf("UPDATE docs SET n=n+1 WHERE id='b%d'", i)})
+		cancel()
+		if err != nil {
+			t.Fatalf("unrelated write %d while the earlier one settles: %v", i, err)
+		}
+	}
+	close(release)
+	select {
+	case id := <-settled:
+		if id != stuck {
+			t.Fatalf("settled %x, want %x", id.RequestID, stuck.RequestID)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("parked lane never settled its unknown command")
+	}
+	// The settled lane rejoins the pool.
+	got := 0
+	for range 2 {
+		select {
+		case slot := <-p.slots:
+			if slot.pending != nil {
+				t.Fatal("a lane rejoined the pool with a pending command")
+			}
+			got++
+			defer func() { p.slots <- slot }()
+		case <-time.After(10 * time.Second):
+			t.Fatalf("lanes back in the pool = %d, want 2", got)
+		}
 	}
 }
