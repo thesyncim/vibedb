@@ -68,6 +68,16 @@ func streamPredicate(e *sqlast.Expr) bool {
 
 const readPageRows = 32
 
+// scanPageKeys is the read page of a single-table stream. Each page costs
+// a key round trip and a value round trip to every shard it touches, so a
+// scan that feeds one operator reads large pages; join inputs keep
+// readPageRows because a join stage's work is the product of its pages.
+const scanPageKeys = 1024
+
+// streamRetainPageBytes is the largest page whose buffers a pooled stream
+// keeps for its next execution.
+const streamRetainPageBytes = 256 << 10
+
 // The consumer owns a single page of keys and documents.
 // ReadBatch enforces visibility, intent resolution and read tracking against
 // the original transaction. No worker runs while the consumer is blocked.
@@ -95,6 +105,7 @@ type distributedRowStream struct {
 	windows *streamWindowState
 	*streamBuffers
 	oversize  bool
+	pageKeys  int // keys per read page; zero means readPageRows
 	evaluated bool
 }
 
@@ -171,6 +182,10 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 		}
 	}
 	s.exec.Options = opts
+	s.pageKeys = 0
+	if len(p.tree.From) == 1 {
+		s.pageKeys = scanPageKeys
+	}
 	// The session's result quota bounds a materialized result. A stream
 	// retains only its current page, whose size the read page bounds, so
 	// delivered pages are never charged against it. Intermediate, memory
@@ -259,7 +274,11 @@ func (s *distributedRowStream) nextGroups() (query.Cursor, bool, error) {
 }
 
 func (s *distributedRowStream) readPage() (bool, error) {
-	return s.readPageSize(s.window.PageSize(readPageRows))
+	keys := s.pageKeys
+	if keys == 0 {
+		keys = readPageRows
+	}
+	return s.readPageSize(s.window.PageSize(keys))
 }
 func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 	// A short final page on one shard would multiply the number of page
@@ -303,7 +322,7 @@ func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 				continue
 			}
 			pageBytes += len(doc)
-			if pageBytes > 8<<10 {
+			if pageBytes > streamRetainPageBytes {
 				s.oversize = true
 			}
 			if s.docSink != nil {

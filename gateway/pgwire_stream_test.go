@@ -90,7 +90,7 @@ func TestDistributedStreamSelect(t *testing.T) {
 	for rows.Next() {
 		count++
 	}
-	if err := rows.Close(); !errors.Is(err, context.Canceled) || count > readPageRows {
+	if err := rows.Close(); !errors.Is(err, context.Canceled) || count > scanPageKeys {
 		t.Fatalf("canceled scan rows=%d err=%v", count, err)
 	}
 	s.rows = readPageRows + 1

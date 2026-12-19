@@ -627,8 +627,8 @@ no row or byte cap: the gateway retains only the current page. A
 read-only transaction does not record the keys it reads, so its scans
 are not limited by the transaction key bound.
 
-For eligible reads the gateway requests up to 32 candidate
-keys at a time, then resolves the visible rows at the transaction's
+For eligible reads the gateway requests up to 1,024 candidate keys at
+a time for a single-table stream, or 32 for each join input, then resolves the visible rows at the transaction's
 original read timestamp. Staged writes shadow the stored values.
 The gateway stops requesting pages when the consumer closes the result.
 Conflict tracking still grows with the transaction's read set.
