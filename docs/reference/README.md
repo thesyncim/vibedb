@@ -16,6 +16,9 @@ Use the reference that matches your build. Check the [compatibility limits](../s
 
 - [Command line](cli.md) lists the tools for starting a cluster, importing
   data, inspecting health and restoring a backup.
+- [Import measurements](import-measurements.md) record when `import --bulk`
+  saved work on three dumps and when it cost more, with the commands to
+  time your own.
 - [On-disk format](../format.md) describes the files that make up a
   database and how to interpret them.
 
