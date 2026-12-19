@@ -2,10 +2,25 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Node failure
 
+Use this page when a node of a replicated cluster stops, loses its disk
+or loses its network. Find the row of the [quorum table](#quorum-impact)
+that matches what is still reachable, then follow the matching procedure.
+
 **Leave the failed disk intact.** A disconnected replica may still be
 running. Establish which members can reach each other before changing
 membership. Count voting replicas separately for the catalog, request
 ledger and each affected data group. Exclude learners.
+
+To see what the cluster itself believes, ask a reachable gateway:
+
+```sh
+vibedb cluster nodes --profile "${operator_profile:?}"
+```
+
+It prints one line per node with `lifecycle=joining`, `active`, `draining`
+or `decommissioned`. The line reports the directory, not liveness: a node
+that just died is still `active`. Check each node's own
+[`/healthz` and `/readyz`](observability.md#prometheus-metrics-healthz-readyz) for liveness.
 
 If the incident interrupted a write, [reconcile its outcome](troubleshooting.md#resolve-an-uncertain-write)
 under the original identity. A timeout does not establish that it failed.
@@ -26,15 +41,20 @@ node halts writes and linearizable reads.
 
 ### The development supervisor exited
 
-A single child failure stops all processes. Check disk, port and signal
-errors, then rerun the [original command](local-cluster.md) with the same
-root. Add `--diagnostics-on-exit` to see the last part of each child's log.
+A single child failure stops all processes, and the supervisor reports
+`<child> exited`. Check disk, port and signal errors, then rerun the
+[original command](local-cluster.md) with the same root. Add
+`--diagnostics-on-exit` to print the last 64 KiB of each child's log
+under `last child output`.
 
 ### The original storage is intact
 
-Restart `serve-node` with its existing manifest and binary. Wait for
-`vibedb-shard RF3 ready`, then confirm a linearizable read. Never edit
-the manifest or substitute another node's directory.
+Restart `serve-node` with its existing manifest and binary. The node
+writes one line per group to standard error, each starting
+`vibedb-shard RF3 ready distribution=`. Wait for them, then confirm a
+linearizable read. A start that fails prints `error RF3 node manifest:`
+or `error serve RF3 node:` and the cause. Never edit the manifest or
+substitute another node's directory.
 
 ### The disk is lost or untrusted
 
@@ -44,6 +64,8 @@ the manifest or substitute another node's directory.
    and [join it](scaling.md#add-a-node-join).
 3. [Decommission](scaling.md#decommission-a-node) the failed ID and
    incarnation. Wait for `safe_to_stop=true` before treating it as retired.
+   No test yet drives this step against a node that cannot be reached
+   (see [Limitations](#limitations)), so rehearse it before you rely on it.
 
 ### A majority is permanently lost
 
@@ -61,7 +83,9 @@ from the old cluster before switching clients to the recovered one.
 ## Verify restart behavior locally
 
 On macOS or Linux, run the [three-process test](../../internal/raftservice/process_rf3_test.go)
-on a filesystem that supports strict allocation.
+on a filesystem that supports strict allocation. On any other filesystem
+the test skips, and so does the partition test below. Read the output for
+`--- SKIP` before you count a run as a pass.
 
 ```sh
 GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3NaturalFailoverAndQuorumRecovery$' -count=1 -v
@@ -87,11 +111,13 @@ GOEXPERIMENT=simd go test ./internal/raftstore -run '^TestWALProcessCrash$' -cou
 The partition test cuts incoming and outgoing Raft connections on the
 leader while clients can still reach it. The majority must elect a leader
 and apply a conditional write. The isolated voter must refuse a read
-barrier and catch up after the connections reopen. All three voters run
-on one host over loopback in the local test.
+barrier and catch up after the connections reopen. The test then isolates
+the replacement leader in the same way, so each run covers two failovers.
+All three voters run on one host over loopback in the local test.
 
 The [CI guest partition job](../../.github/workflows/clock-fault-matrix.yml)
-also runs this benchmark across three Linux VMs. Each has its own kernel,
+runs the same scenario as `BenchmarkRF3PeerPartition` across three Linux VMs,
+on pull requests and on manual dispatch. Each has its own kernel,
 ext4 disk and network interface. Bridge rules drop traffic between the
 leader and both peers while the coordinator can still reach every guest.
 The job checks both packet counters and records the three boot IDs.
