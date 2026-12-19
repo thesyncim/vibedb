@@ -3,7 +3,10 @@ package dbjob
 import "context"
 
 // TrackBuild binds a validated physical schema plan to its source identity.
-// Retries must use exactly the same bytes and operation digest.
+// Retries must use exactly the same bytes and operation digest. A sealed job
+// records its token too: every build that can leave private state behind is
+// named in the job directory, so its job keeps the table's queue position
+// until that state is consumed or settled.
 func TrackBuild(ctx context.Context, token, plan string) error {
 	j, _ := ctx.Value(key{}).(*Job)
 	if j == nil || j.registry.Store == nil {
@@ -18,7 +21,7 @@ func TrackBuild(ctx context.Context, token, plan string) error {
 		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator {
 			return false, ErrJobLost
 		}
-		if a.State != "running" {
+		if a.State != "running" && a.State != "committing" {
 			return false, context.Canceled
 		}
 		if a.Checkpoint != "" {
@@ -28,6 +31,31 @@ func TrackBuild(ctx context.Context, token, plan string) error {
 			return false, nil
 		}
 		a.Checkpoint, a.Plan = token, plan
+		return true, nil
+	})
+}
+
+// Consumed releases the job's token once the change it names took effect:
+// activation consumed the private state, so nothing is left to settle and a
+// later build of the same job may record its own token.
+func Consumed(ctx context.Context, token string) error {
+	j, _ := ctx.Value(key{}).(*Job)
+	if j == nil || j.registry.Store == nil {
+		return nil
+	}
+	return update(ctx, j.registry.Store, func(d *directory) (bool, error) {
+		i := d.index(j.ID)
+		if i < 0 {
+			return false, ErrJobLost
+		}
+		a := &d.Active[i]
+		if a.Attempt != j.attempt || a.Coordinator != j.registry.Coordinator || reclaiming(a.State) || cleaning(a.State) {
+			return false, ErrJobLost
+		}
+		if a.Checkpoint != token {
+			return false, nil
+		}
+		a.Checkpoint, a.Plan = "", ""
 		return true, nil
 	})
 }

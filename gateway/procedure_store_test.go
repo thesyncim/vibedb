@@ -13,8 +13,8 @@ func TestReplicatedProcedureCatalog(t *testing.T) {
 	authority, client, snap := newCatalogAuthorityFixture(t)
 	peer := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(snap), 0x72)
 	var a, b PostgreSQLBackend
-	a.UseSchemaJobs(authority)
-	b.UseSchemaJobs(peer)
+	a.UseSchemaJobs(authority, nil)
+	b.UseSchemaJobs(peer, nil)
 	ctx := t.Context()
 	change := func(backend *PostgreSQLBackend, text string) {
 		t.Helper()

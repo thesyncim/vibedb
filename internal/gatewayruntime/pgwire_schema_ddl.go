@@ -515,8 +515,15 @@ func gatewaySchemaDDLGateIdentity(operation [32]byte, group raftmember.GroupKey)
 	return schemainstall.SchemaDDLRouteGateIdentity(operation, group)
 }
 
+// openGateSession opens the one topology session an operation uses on a
+// group's route gate. Every gate step of the operation (acquire, release,
+// abandoned and recovered releases) shares its client identity, so they
+// share one journal too: a step that finds the session another step left
+// active or outcome-unknown resumes it instead of opening a second session
+// under the same identity, which the replica group would refuse until the
+// first one's lease lapsed.
 func (r *gatewaySchemaDDLRuntime) openGateSession(ctx context.Context,
-	operation [32]byte, route gateway.ReplicatedRoute, suffix string,
+	operation [32]byte, route gateway.ReplicatedRoute,
 ) (*gateway.NativeSession, error) {
 	identity, binding := gatewaySchemaDDLGateIdentity(operation, route.Group)
 	var clientID replication.ID128
@@ -527,7 +534,7 @@ func (r *gatewaySchemaDDLRuntime) openGateSession(ctx context.Context,
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(directory, hex.EncodeToString(route.Group.GroupID[:])+"-"+suffix)
+	path := filepath.Join(directory, hex.EncodeToString(route.Group.GroupID[:])+"-gate")
 	tenant := []byte("schema-ddl")
 	journalBinding, err := gateway.NativeSessionJournalBinding(route,
 		string(route.Distribution), string(route.Shard), tenant, 1,
@@ -599,10 +606,19 @@ func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 			return gatewaySchemaDDLGate{}, err
 		}
 	}
-	session, err := r.openGateSession(ctx, operation, route, "acquire")
+	session, err := r.openGateSession(ctx, operation, route)
 	if err != nil {
 		return gatewaySchemaDDLGate{}, err
 	}
+	// The session is retired before the deferred release opens it again: a
+	// cancelled wait for the drain would otherwise leave it active.
+	defer func() {
+		if resultErr != nil && session != nil {
+			retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			resultErr = errors.Join(resultErr, session.RetireReleaseAndDestroy(retireCtx))
+			cancel()
+		}
+	}()
 	command := routegate.Command{Operation: routegate.OperationBeginExclusive,
 		Epoch: observed.Status.Epoch, Identity: identity, Binding: binding}
 	if err = r.retryDirectoryAuthorization(ctx, func() error {
@@ -626,8 +642,10 @@ func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 			// Retiring the topology session is itself a replicated publication.
 			// Settle it before selecting the immutable source cut, then observe
 			// the exact applied index under the still-active route gate.
-			if err := session.RetireReleaseAndDestroy(ctx); err != nil {
-				return gatewaySchemaDDLGate{}, err
+			retireErr := session.RetireReleaseAndDestroy(ctx)
+			session = nil
+			if retireErr != nil {
+				return gatewaySchemaDDLGate{}, retireErr
 			}
 			observed, err = r.readRouteGate(ctx, route, observed.Applied)
 			if err != nil {
@@ -693,7 +711,7 @@ func (r *gatewaySchemaDDLRuntime) releaseAbandonedDrain(ctx context.Context,
 			drain.State != routegate.DrainPending && drain.State != routegate.DrainActive {
 			return nil
 		}
-		session, err := r.openGateSession(ctx, operation, route, "release-abandoned")
+		session, err := r.openGateSession(ctx, operation, route)
 		if err != nil {
 			return err
 		}
@@ -810,7 +828,7 @@ func (r *gatewaySchemaDDLRuntime) releaseCompletedSchemaGate(ctx context.Context
 		if drain.Identity != identity || drain.Binding != binding {
 			continue
 		}
-		session, openErr := r.openGateSession(ctx, operation, route, "release-recovered")
+		session, openErr := r.openGateSession(ctx, operation, route)
 		if openErr != nil {
 			return false, openErr
 		}
@@ -844,7 +862,7 @@ func (r *gatewaySchemaDDLRuntime) releaseGate(ctx context.Context,
 		drain.Binding != gate.binding {
 		return nil
 	}
-	session, err := r.openGateSession(ctx, operation, route, "release")
+	session, err := r.openGateSession(ctx, operation, route)
 	if err != nil {
 		return err
 	}
@@ -1268,6 +1286,8 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			lane.leave()
 		}
 	}()
+	// token names this rollout's shadows in its job; empty when it builds none.
+	var token string
 	var gates []gatewaySchemaDDLGate
 	defer func() {
 		record, operationErr := r.authority.ReadOperation(context.WithoutCancel(ctx), operation)
@@ -1505,11 +1525,21 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		// While the catalog is unchanged any shadow can be discarded. A racing
 		// cancellation and the transition to commit compete on the same CAS.
 		tracked := !exclusive && dbjob.Tracking(ctx)
-		token := hex.EncodeToString(operation[:]) + table
-		if tracked {
-			if err := dbjob.TrackBuild(ctx, token, sql); err != nil {
+		token = hex.EncodeToString(operation[:]) + table
+		if !tracked && !exclusive {
+			if err := gateway.SealSchemaJob(ctx); err != nil {
 				return false, err
 			}
+		}
+		// Every build that can retain a shadow records its token, sealed or
+		// not, before the first replica is contacted. The job then holds its
+		// table's queue position until the shadow is activated (Consumed) or
+		// settled by a monitor (dbjob.RecoverOne), so a later DDL on the table
+		// never meets this one's retained shadow.
+		if err := dbjob.TrackBuild(ctx, token, sql); err != nil {
+			return false, err
+		}
+		if tracked {
 			defer func() {
 				if !dbjob.Tracking(ctx) {
 					return
@@ -1526,10 +1556,6 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 				}
 				resultErr = errors.Join(resultErr, dbjob.Cleared(cleanup))
 			}()
-		} else if !exclusive {
-			if err := gateway.SealSchemaJob(ctx); err != nil {
-				return false, err
-			}
 		}
 		shadowCount, noOpCount := 0, 0
 		for _, descriptor := range descriptors {
@@ -1562,6 +1588,10 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 				noOpCount, shadowCount, gateway.ErrSchemaRolloutConflict)
 		}
 		if noOpCount == shadowCount {
+			// A no-op shadow retains nothing on any replica.
+			if err := dbjob.Consumed(ctx, token); err != nil {
+				return false, err
+			}
 			if err := r.refresh(ctx); err != nil {
 				return false, fmt.Errorf("refresh live control directory after schema no-op: %w", err)
 			}
@@ -1727,6 +1757,12 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 	}
 	if err = r.drainPredecessors(ctx, controller, plans, result.Authorization, proof); err != nil {
 		return false, fmt.Errorf("drain distributed schema predecessors: %w", err)
+	}
+	// Activation consumed the shadow: nothing is left for the token to settle.
+	if token != "" {
+		if err = dbjob.Consumed(ctx, token); err != nil {
+			return false, err
+		}
 	}
 	if err = r.refresh(ctx); err != nil {
 		return false, fmt.Errorf("refresh live control directory after schema publication: %w", err)
@@ -1910,6 +1946,85 @@ func (r *gatewaySchemaDDLRuntime) discardShadows(ctx context.Context, token stri
 		return gateway.ErrSchemaRollout
 	}
 	return result
+}
+
+// settleSealedShadow settles the shadow of a job that sealed and then ended
+// before its change took effect. The durable schema operation record decides:
+//
+//   - Complete: activation consumed the shadow; the change took effect.
+//   - Planned or Running: the rollout passed its point of no return; it is
+//     resumed to completion from its plan.
+//   - Cancelled, or no record: nothing was activated. If no replica has
+//     built its target at the drained cut, the shadow is discarded. A built
+//     target cannot be discarded (the replica refuses), so the rollout is
+//     resumed exactly as the next DDL of the same plan would resume it.
+//
+// committed reports whether the change took effect.
+func (r *gatewaySchemaDDLRuntime) settleSealedShadow(ctx context.Context, token, plan string) (committed bool, err error) {
+	if len(token) <= 64 {
+		return false, gateway.ErrSchemaRollout
+	}
+	var operation [32]byte
+	if _, err := hex.Decode(operation[:], []byte(token[:64])); err != nil {
+		return false, err
+	}
+	ctx, err = serviceauthz.WithAuthority(ctx, r.principal)
+	if err != nil {
+		return false, err
+	}
+	resume := func() (bool, error) {
+		if plan == "" {
+			return false, fmt.Errorf("resume sealed schema operation %x without its plan: %w", operation, gateway.ErrSchemaRolloutConflict)
+		}
+		return true, r.Execute(ctx, plan)
+	}
+	record, readErr := r.authority.ReadOperation(ctx, operation)
+	switch {
+	case readErr != nil && !errors.Is(readErr, gateway.ErrReplicatedOperationMissing):
+		return false, fmt.Errorf("read sealed schema operation %x: %w", operation, readErr)
+	case readErr == nil && record.Kind == gateway.ReplicatedOperationSchema &&
+		record.State == gateway.ReplicatedOperationComplete:
+		return true, nil
+	case readErr == nil && record.Kind == gateway.ReplicatedOperationSchema &&
+		(record.State == gateway.ReplicatedOperationPlanned || record.State == gateway.ReplicatedOperationRunning):
+		return resume()
+	}
+	head, err := r.authority.Read(ctx)
+	if err != nil {
+		return false, err
+	}
+	placement, ok := head.Placement(token[64:])
+	if !ok {
+		return false, gateway.ErrSchemaRolloutConflict
+	}
+	for _, descriptor := range head.ReplicatedShardDescriptors() {
+		if descriptor.Distribution != placement.Distribution {
+			continue
+		}
+		for _, replica := range descriptor.Replicas {
+			_, _, _, _, buildErr := r.resumeBuild(ctx, replica.Node, operation, descriptor.Group)
+			if buildErr == nil {
+				return resume()
+			}
+			if !errors.Is(buildErr, schemainstall.ErrMissing) {
+				return false, fmt.Errorf("observe sealed schema build member %d: %w", replica.Member, buildErr)
+			}
+		}
+	}
+	// The rollout is rolled back: no drain it began may outlive it. A drain
+	// still pending behind a held transaction when its statement ended
+	// becomes active once that transaction settles, and would refuse every
+	// later DDL of the table.
+	var releaseErr error
+	for _, descriptor := range head.ReplicatedShardDescriptors() {
+		if descriptor.Distribution == placement.Distribution {
+			releaseErr = errors.Join(releaseErr, r.releaseAbandonedDrain(ctx, operation, descriptor.Group))
+		}
+	}
+	if releaseErr != nil {
+		return false, fmt.Errorf("release sealed schema drains: %w", releaseErr)
+	}
+	return false, r.discardShadows(ctx, token)
 }
 
 // resumeSchemaJob checks the exact source generation and canonical plan before

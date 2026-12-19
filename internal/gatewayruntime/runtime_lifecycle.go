@@ -577,6 +577,7 @@ func (runtime *Runtime) preparePostgreSQL() error {
 	notifyBus := runtime.openClusterNotificationBus(runtime.config.Logf)
 	runtime.pgOptions = &PGEndpointOptions{
 		JobAuthority:                    runtime.authority,
+		JobSettle:                       runtime.discardJob,
 		Address:                         runtime.config.PGListenAddress,
 		TLSConfig:                       runtime.config.PGTLSConfig,
 		Users:                           runtime.config.PGUsers,

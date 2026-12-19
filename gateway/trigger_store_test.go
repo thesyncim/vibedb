@@ -34,8 +34,8 @@ func TestReplicatedTriggerFunctionCatalog(t *testing.T) {
 	authority, _, snap := newCatalogAuthorityFixture(t)
 	peer := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(snap), 0x72)
 	var a, b PostgreSQLBackend
-	a.UseSchemaJobs(authority)
-	b.UseSchemaJobs(peer)
+	a.UseSchemaJobs(authority, nil)
+	b.UseSchemaJobs(peer, nil)
 	ctx := t.Context()
 	const key = triggerStorePrefix + "guard_n"
 	if err := changeGuard(ctx, &a, distributedGuard); err != nil {
@@ -140,8 +140,8 @@ func TestReplicatedTriggerFunctionQueue(t *testing.T) {
 	authority, _, snap := newCatalogAuthorityFixture(t)
 	peer := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(snap), 0x72)
 	var a, b PostgreSQLBackend
-	a.UseSchemaJobs(authority)
-	b.UseSchemaJobs(peer)
+	a.UseSchemaJobs(authority, nil)
+	b.UseSchemaJobs(peer, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := changeGuard(ctx, &a, distributedGuard); err != nil {

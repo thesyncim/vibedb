@@ -21,10 +21,15 @@ type Info struct {
 type Registry struct {
 	Store       Store
 	Coordinator string
-	mu          sync.Mutex
-	active      []*Job
-	history     []entry
-	next        int
+	// Settle, when set, lets a job queued behind a failed predecessor that
+	// this coordinator left in a cleaning state settle it inline instead of
+	// waiting for a monitor tick: the next DDL on a table resumes the
+	// previous one's cleanup itself.
+	Settle  Settle
+	mu      sync.Mutex
+	active  []*Job
+	history []entry
+	next    int
 }
 type entry struct {
 	Info

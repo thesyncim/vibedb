@@ -101,7 +101,7 @@ func TestTakeoverLeaseAndFence(t *testing.T) {
 		}
 	}
 	var calls atomic.Int32
-	discard := func(_ context.Context, rec Record) error {
+	discard := func(_ context.Context, rec Record) (bool, error) {
 		calls.Add(1)
 		if rec.Checkpoint != "private" || !errors.Is(Seal(job), ErrJobLost) {
 			t.Error("old coordinator could publish")
@@ -109,7 +109,7 @@ func TestTakeoverLeaseAndFence(t *testing.T) {
 		if !errors.Is(j.Complete(job, nil), ErrJobLost) {
 			t.Error("old job finished during recovery")
 		}
-		return nil
+		return false, nil
 	}
 	var wg sync.WaitGroup
 	for _, r := range []*Registry{&b, &c} {
@@ -184,7 +184,7 @@ func TestTakeoverCleanupRetry(t *testing.T) {
 		return d.Active[0]
 	}
 	failure := errors.New("replica offline")
-	discard := func(context.Context, Record) error { return failure }
+	discard := func(context.Context, Record) (bool, error) { return false, failure }
 	if err = b.RecoverOne(ctx, read(), discard); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
@@ -192,9 +192,9 @@ func TestTakeoverCleanupRetry(t *testing.T) {
 	if err = b.RecoverOne(ctx, stalled, discard); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if err = c.RecoverOne(ctx, stalled, func(ctx context.Context, a Record) error {
+	if err = c.RecoverOne(ctx, stalled, func(ctx context.Context, a Record) (bool, error) {
 		m := Monitor{Registry: &c, Recovering: a.ID}
-		return m.Tick(ctx, time.Now(), func(Record) bool { return false })
+		return false, m.Tick(ctx, time.Now(), func(Record) bool { return false })
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -328,4 +328,143 @@ func TestCatalogJobJournalOrder(t *testing.T) {
 	}
 	reopen(last, 3)
 	defer f.Close()
+}
+
+// A job that sealed and then failed before its change took effect still owns
+// the private state its token names. It keeps its table's queue position
+// until a monitor settles it, and the settlement decides whether the change
+// was completed or discarded.
+func TestSealedJobFailureKeepsTokenUntilSettled(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		ctx := t.Context()
+		f := &FileStore{Path: t.TempDir() + "/jobs"}
+		r := Registry{Store: f, Coordinator: "a"}
+		jc, job, err := r.Begin(ctx, "alice", "accounts", "ALTER TABLE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = Seal(jc); err != nil {
+			t.Fatal(err)
+		}
+		if err = TrackBuild(jc, "token", "ALTER TABLE accounts ADD COLUMN n TEXT"); err != nil {
+			t.Fatalf("sealed job could not record its token: %v", err)
+		}
+		failure := errors.New("drain timed out")
+		if err = job.Complete(jc, failure); !errors.Is(err, failure) {
+			t.Fatal(err)
+		}
+		d, _, err := load(ctx, f)
+		if err != nil || len(d.Active) != 1 || d.Active[0].State != "cleaning_commit" ||
+			d.Active[0].Checkpoint != "token" || d.Active[0].Plan == "" {
+			t.Fatalf("failed sealed job: %+v err=%v", d, err)
+		}
+		// The next job on the table queues behind the settlement.
+		probe, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		next, err := r.BeginDurable(probe, "bob", Spec{Schema, "accounts", "ALTER TABLE"}, false)
+		cancel()
+		if err == nil {
+			_ = next.Complete(ctx, nil)
+			t.Fatal("a job on the same table ran ahead of an unsettled shadow")
+		}
+		f.Close()
+		f = &FileStore{Path: f.Path}
+		r.Store = f
+		var settled Record
+		err = r.RecoverOne(ctx, d.Active[0], func(_ context.Context, rec Record) (bool, error) {
+			settled = rec
+			return committed, nil
+		})
+		if err != nil || settled.State != "recovering_commit" || settled.Plan == "" {
+			t.Fatalf("settle claim %+v err=%v", settled, err)
+		}
+		jobs, err := r.Inspect(ctx, "alice")
+		want := "interrupted"
+		if committed {
+			want = "succeeded"
+		}
+		if err != nil || len(jobs) != 1 || jobs[0].State != want {
+			t.Fatalf("settled job %+v err=%v, want %s", jobs, err, want)
+		}
+		f.Close()
+	}
+}
+
+// A sealed build whose change took effect releases its token, so the job
+// completes as succeeded and a later build of the same job records its own.
+func TestSealedJobConsumedTokenCompletes(t *testing.T) {
+	ctx := t.Context()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f, Coordinator: "a"}
+	jc, job, err := r.Begin(ctx, "alice", "accounts", "CREATE INDEX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Seal(jc); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"first", "second"} {
+		if err = TrackBuild(jc, token, "plan "+token); err != nil {
+			t.Fatalf("record %s: %v", token, err)
+		}
+		if err = Consumed(jc, token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = job.Complete(jc, nil); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := r.Inspect(ctx, "alice")
+	if err != nil || len(jobs) != 1 || jobs[0].State != "succeeded" {
+		t.Fatal(jobs, err)
+	}
+}
+
+// The next job on a table settles a predecessor its own coordinator left
+// cleaning, inline, instead of waiting for a monitor tick; a failed
+// settlement is reported to that next job.
+func TestQueuedJobSettlesCleaningPredecessorInline(t *testing.T) {
+	ctx := t.Context()
+	f := &FileStore{Path: t.TempDir() + "/jobs"}
+	defer f.Close()
+	r := Registry{Store: f, Coordinator: "a"}
+	jc, job, err := r.Begin(ctx, "alice", "accounts", "ALTER TABLE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Seal(jc); err != nil {
+		t.Fatal(err)
+	}
+	if err = TrackBuild(jc, "token", "ALTER TABLE accounts ADD COLUMN n TEXT"); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("drain timed out")
+	if err = job.Complete(jc, failure); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	settleErr := errors.New("replica unreachable")
+	r.Settle = func(context.Context, Record) (bool, error) { return false, settleErr }
+	if _, err = r.BeginDurable(ctx, "bob", Spec{Schema, "accounts", "ALTER TABLE"}, false); !errors.Is(err, settleErr) {
+		t.Fatalf("failed inline settlement: %v", err)
+	}
+	if d, _, err := load(ctx, f); err != nil || len(d.Active) != 1 || d.Active[0].State != "cleaning_commit" {
+		t.Fatalf("after the failed settlement: %+v err=%v", d.Active, err)
+	}
+	var settled []Record
+	r.Settle = func(_ context.Context, rec Record) (bool, error) {
+		settled = append(settled, rec)
+		return false, nil
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	next, err := r.BeginDurable(probe, "bob", Spec{Schema, "accounts", "ALTER TABLE"}, false)
+	if err != nil {
+		t.Fatalf("next job after inline settlement: %v", err)
+	}
+	if len(settled) != 1 || settled[0].Checkpoint != "token" {
+		t.Fatalf("settled %+v", settled)
+	}
+	if err = next.Complete(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 }

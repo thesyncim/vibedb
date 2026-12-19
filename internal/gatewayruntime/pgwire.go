@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/dbjob"
 	"net"
 	"time"
 
@@ -50,7 +51,10 @@ type PGUserCredential struct {
 //     RequireTLS unconditionally enforced) AND len(Users) > 0; plaintext or
 //     Trust auth on a non-loopback address fails closed.
 type PGEndpointOptions struct {
-	JobAuthority                    *gateway.ReplicatedCatalogAuthority
+	JobAuthority *gateway.ReplicatedCatalogAuthority
+	// JobSettle lets a DDL queued behind a failed predecessor on its table
+	// settle that predecessor inline (see dbjob.Registry.Settle).
+	JobSettle                       dbjob.Settle
 	Address                         string
 	TLSConfig                       *tls.Config
 	Users                           []PGUserCredential
@@ -154,7 +158,7 @@ func preparePGServer(
 		NotificationBus: opts.NotificationBus,
 		RBACStore:       opts.RBACStore,
 	}
-	backend.UseSchemaJobs(opts.JobAuthority)
+	backend.UseSchemaJobs(opts.JobAuthority, opts.JobSettle)
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]
 	}

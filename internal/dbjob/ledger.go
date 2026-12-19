@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -201,8 +202,11 @@ func (r *Registry) beginDurable(ctx context.Context, user string, spec Spec, sea
 	id := binary.BigEndian.Uint64(b[:])>>1 | 1
 	a := Record{Info: Info{ID: id, Kind: spec.Kind, Table: table, Operation: op}, Owner: user, Coordinator: r.Coordinator}
 	first := true
+	var settled Record
 	for {
+		var predecessor Record
 		err := apply(ctx, r.Store, stage, func(d *directory) (bool, error) {
+			predecessor = Record{}
 			i := d.index(id)
 			if first {
 				if i >= 0 {
@@ -219,6 +223,10 @@ func (r *Registry) beginDurable(ctx context.Context, user string, spec Spec, sea
 			for _, prev := range d.Active[:i] {
 				if prev.Table == table {
 					a.State = "queued"
+					if cleaning(prev.State) && prev.Coordinator == r.Coordinator {
+						// The decoded record aliases the directory buffer.
+						predecessor = prev.clone()
+					}
 					break
 				}
 			}
@@ -247,6 +255,18 @@ func (r *Registry) beginDurable(ctx context.Context, user string, spec Spec, sea
 			return Job{entry: entry{Info: a.Info, owner: user}, registry: r}, nil
 		}
 		first = false
+		// A cleaning predecessor is settled here, once per observed record:
+		// the claim is a compare-and-swap, so a concurrent monitor or peer
+		// settles it at most once, and a failed settlement is reported to
+		// this statement rather than retried in a loop behind it.
+		if predecessor.ID != 0 && r.Settle != nil && predecessor != settled {
+			settled = predecessor
+			if err := r.RecoverOne(ctx, predecessor, r.Settle); err != nil {
+				err = fmt.Errorf("settle failed predecessor job %d on %s: %w", predecessor.ID, table, err)
+				return Job{}, errors.Join(err, (&Job{entry: entry{Info: a.Info}, registry: r}).Complete(ctx, err))
+			}
+			continue
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(25 * time.Millisecond):
@@ -275,10 +295,17 @@ func (j *Job) Complete(ctx context.Context, result error) error {
 		}
 		d.Active[i].Progress = max(j.Progress, d.Active[i].Progress)
 		rec := d.Active[i]
-		if rec.Checkpoint != "" && rec.State != "committing" {
-			if rec.State == "cancelling" {
+		// A failed job whose checkpoint still names private state stays
+		// active, holding its table's place in the queue, until a monitor
+		// settles it. That includes a sealed job that failed before its
+		// change took effect: sealing closes cancellation, not cleanup.
+		if rec.Checkpoint != "" && (rec.State != "committing" || result != nil) {
+			switch rec.State {
+			case "cancelling":
 				d.Active[i].State = "recovering_cancel"
-			} else {
+			case "committing":
+				d.Active[i].State = "cleaning_commit"
+			default:
 				d.Active[i].State = "cleaning"
 			}
 			return true, nil
@@ -391,7 +418,7 @@ func Cleared(ctx context.Context) error {
 
 // Recover settles abandoned statements without replaying SQL. The engine
 // resolves uncertain commits through its own catalog recovery protocol.
-func (r *Registry) Recover(ctx context.Context, discard func(context.Context, Record) error) error {
+func (r *Registry) Recover(ctx context.Context, discard Settle) error {
 	if r.Store == nil {
 		return nil
 	}
@@ -488,4 +515,12 @@ func (j *Job) Publish(ctx context.Context, n uint64) error {
 		return err
 	}
 	return j.Seal(ctx)
+}
+
+// clone detaches a decoded record from the directory buffer it aliases.
+func (a Record) clone() Record {
+	a.Kind, a.Table, a.Operation, a.State = strings.Clone(a.Kind), strings.Clone(a.Table), strings.Clone(a.Operation), strings.Clone(a.State)
+	a.Owner, a.Coordinator = strings.Clone(a.Owner), strings.Clone(a.Coordinator)
+	a.Checkpoint, a.Plan = strings.Clone(a.Checkpoint), strings.Clone(a.Plan)
+	return a
 }
