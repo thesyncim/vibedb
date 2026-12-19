@@ -324,3 +324,92 @@ func (p *fkMutationPlan) stageMemoryRows(ctx context.Context, t *tempTable, upda
 	}
 	return p.commitMemory(ctx)
 }
+
+// addForeignKey installs def on next, a private clone of table bare, after
+// checking every existing row against the parent. The parent's reverse
+// count changes only once the constraint is valid. next replaces the live
+// table when the ALTER publishes, and a transaction snapshot holds its own
+// clones, so ROLLBACK removes the constraint.
+func (c *conn) addMemoryForeignKey(ctx context.Context, next *tempTable, bare string, def sqlast.ForeignKeyDef) error {
+	tc := c.temps
+	fk, err := tc.fkSchema().buildForeignKeyMetaLocked(bare, next.meta, def, next.meta.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	parent := next
+	if fk.RefTable != bare {
+		parent = tc.tables[fk.RefTable]
+		if parent.materialization != nil || parent.onCommit == sqlast.OnCommitDrop || parent.onCommit == sqlast.OnCommitDeleteRows {
+			return fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
+		}
+	}
+	var f memoryFK
+	f.primary = slices.Equal(fk.RefColumns, tablePrimaryKeyPointers(parent.meta))
+	if f.paths, err = compileFKPointers(fk.Columns); err != nil {
+		return err
+	}
+	f.reset()
+	// Parent lookups read the live tables. A self reference sees the same
+	// rows: an added column cannot be the referenced unique key.
+	plan := c.memoryFKPlan()
+	defer plan.close()
+	var raw [store.MaxIndexColumns][]byte
+	rows := 0
+	for key, doc := range next.rows.all {
+		if rows&1023 == 0 {
+			if err = contextCheckpoint(ctx); err != nil {
+				break
+			}
+		}
+		rows++
+		values, null, valueErr := extractFKRawValues(doc, f.paths, raw[:0])
+		if valueErr != nil {
+			err = valueErr
+			break
+		}
+		if null {
+			continue
+		}
+		exists, existsErr := plan.parentTupleExists(fk.RefTable, fk.RefColumns, values)
+		if existsErr != nil {
+			err = existsErr
+			break
+		}
+		if !exists {
+			err = fkViolationError(bare, fk.Name, fk.RefTable)
+			break
+		}
+		if err = f.encode(doc); err != nil {
+			break
+		}
+		f.link(key, f.scratch)
+	}
+	if err != nil {
+		return err
+	}
+	f.scratch = nil
+	next.meta.ForeignKeys = append(next.meta.ForeignKeys, fk)
+	next.fks = append(next.fks, f)
+	parent.incoming++
+	return nil
+}
+
+// dropMemoryForeignKey removes the named foreign key from next and reports
+// whether it existed.
+func (tc *tempCatalog) dropMemoryForeignKey(next *tempTable, name string) bool {
+	i := slices.IndexFunc(next.meta.ForeignKeys, func(fk foreignKeyMeta) bool { return fk.Name == name })
+	if i < 0 {
+		return false
+	}
+	ref := next.meta.ForeignKeys[i].RefTable
+	next.meta.ForeignKeys = slices.Delete(next.meta.ForeignKeys, i, i+1)
+	if len(next.fks) > i {
+		next.fks = slices.Delete(next.fks, i, i+1)
+	}
+	if ref == next.name {
+		next.incoming--
+	} else if parent := tc.tables[ref]; parent != nil {
+		parent.incoming--
+	}
+	return true
+}

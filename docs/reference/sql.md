@@ -16,7 +16,7 @@ as in `"a1"`.
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
-| Memory sessions | `MERGE`, role DDL, `CREATE FUNCTION` other than a trigger function, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. |
+| Memory sessions | `MERGE`, role DDL, `CREATE FUNCTION` other than a trigger function, and `USING gin` and `USING gist` indexes need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
 Check the [limits](#limits-and-unsupported-families) before migrating.
@@ -182,6 +182,8 @@ never hand out the same value. See the [sequence store](../../gateway/sequence_s
 Use `CREATE TABLE ... AS SELECT` to populate a new table from a query.
 A `CREATE TEMP TABLE` belongs to the session. Choose `ON COMMIT PRESERVE ROWS`,
 `ON COMMIT DELETE ROWS` or `ON COMMIT DROP` to control its lifetime.
+In a file session a temporary table cannot declare a foreign key; in a
+memory session every table, temporary or not, can.
 
 With `ALTER TABLE` you can add, drop or rename a column, change its type,
 set or drop a default or `NOT NULL` constraint, add a named `CHECK` and

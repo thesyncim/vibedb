@@ -1262,6 +1262,41 @@ func (t *tx) stageDropTable(
 }
 
 // visitVisibleTxRows streams every currently visible (key, doc) pair of state.
+// validateVisibleRowsForForeignKeyLocked checks every row the transaction
+// sees in childName against fk's parent, as ALTER TABLE ... ADD FOREIGN KEY
+// does outside a transaction. Parent lookups include the transaction's own
+// writes. The caller holds db.mu.
+func (t *tx) validateVisibleRowsForForeignKeyLocked(ctx context.Context, childName string, state *txTable, fk foreignKeyMeta) error {
+	paths, err := compileFKPointers(fk.Columns)
+	if err != nil {
+		return err
+	}
+	plan := newFKMutationPlan(t.conn.db, t, &t.conn.seqSession)
+	defer plan.close()
+	var raw [store.MaxIndexColumns][]byte
+	rows := 0
+	return visitVisibleTxRows(state, func(_ string, doc []byte) error {
+		if rows&1023 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		rows++
+		values, null, err := extractFKRawValues(doc, paths, raw[:0])
+		if err != nil || null {
+			return err
+		}
+		exists, err := plan.parentTupleExists(fk.RefTable, fk.RefColumns, values)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fkViolationError(childName, fk.Name, fk.RefTable)
+		}
+		return nil
+	})
+}
+
 func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error) error {
 	if state == nil {
 		return nil
@@ -1422,6 +1457,9 @@ func (t *tx) stageAlterTable(
 				fk, fkErr := buildShadowForeignKeyMeta(definition.Table, nextMeta, *col.ForeignKey, nextMeta.ForeignKeys, effTables)
 				if fkErr != nil {
 					return nil, fkErr
+				}
+				if err := t.validateVisibleRowsForForeignKeyLocked(ctx, definition.Table, state, fk); err != nil {
+					return nil, err
 				}
 				nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
 			}
@@ -1671,6 +1709,9 @@ func (t *tx) stageAlterTable(
 				fk, fkErr := buildShadowForeignKeyMeta(definition.Table, nextMeta, *alt.ForeignKey, nextMeta.ForeignKeys, effTables)
 				if fkErr != nil {
 					return nil, fkErr
+				}
+				if err := t.validateVisibleRowsForForeignKeyLocked(ctx, definition.Table, state, fk); err != nil {
+					return nil, err
 				}
 				nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
 			} else if alt.Column.CheckSQL != "" {
