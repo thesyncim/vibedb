@@ -105,8 +105,8 @@ func (c *conn) ensureSidecars() *connSidecarState {
 }
 
 func (c *conn) effectiveTrgmSimilarityThreshold() (float32, bool) {
-	if c.tx != nil && c.tx.hasTrgmSimThreshold {
-		return c.tx.trgmSimThreshold, true
+	if local := c.txLocalSettings(); local != nil && local.hasTrgmSimThreshold {
+		return local.trgmSimThreshold, true
 	}
 	if c.sidecars != nil && c.sidecars.hasTrgmSimThreshold {
 		return c.sidecars.trgmSimThreshold, true
@@ -668,4 +668,25 @@ func populatePGSidecarIndexes(col *store.Table, snap *pgCatalogSnapshot, seq int
 		}
 	}
 	return seq, buf, nil
+}
+
+// localSettings holds SET LOCAL values. They last until the transaction
+// that set them ends.
+type localSettings struct {
+	hnswEfSearch        int
+	hasHNSWEfSearch     bool
+	trgmSimThreshold    float32
+	hasTrgmSimThreshold bool
+}
+
+// txLocalSettings returns the open transaction's SET LOCAL values, or nil
+// outside a transaction, where SET LOCAL has no effect.
+func (c *conn) txLocalSettings() *localSettings {
+	if c.tx != nil {
+		return &c.tx.local
+	}
+	if c.memory != nil && c.temps != nil && c.temps.inTx {
+		return &c.temps.local
+	}
+	return nil
 }

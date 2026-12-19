@@ -87,7 +87,8 @@ func prepareMemoryStatement(tree *sqlast.Statement) error {
 	case sqlast.KindSelect, sqlast.KindDropTable, sqlast.KindAlterTable, sqlast.KindTruncate, sqlast.KindDropIndex,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
 		sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete, sqlast.KindMerge,
-		sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint:
+		sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint,
+		sqlast.KindSetConfig, sqlast.KindComment, sqlast.KindAnalyze:
 	default:
 		return fmt.Errorf("vibedb: %s requires a file catalog", tree.Kind)
 	}

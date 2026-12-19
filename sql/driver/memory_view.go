@@ -76,6 +76,9 @@ func (tc *tempCatalog) checkViewDependents(name string, view bool) error {
 
 func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver.Result, error) {
 	tc := c.temps
+	if ddl.analyze != nil {
+		return nil, c.analyzeMemoryTarget(ddl.analyze)
+	}
 	if refresh := ddl.refresh; refresh != nil {
 		tbl := tc.tables[refresh.Name]
 		if tc.views[refresh.Name] != nil {
@@ -318,4 +321,38 @@ func (w *memoryRefresh) fill(ctx context.Context, c *conn, rs *rows, t *tempTabl
 			t.rows.replace(i, doc, true)
 		}
 	}
+}
+
+// Memory tables keep exact row counts, which the planner reads directly,
+// so ANALYZE has no statistics to collect. It still checks its target and
+// refuses what the file catalog refuses.
+func (c *conn) analyzeMemoryTarget(analyze *sqlast.AnalyzeStmt) error {
+	tc := c.temps
+	if tc.inTx {
+		return ErrDDLInTransaction
+	}
+	if analyze.Table == "" {
+		return nil
+	}
+	if tc.views[analyze.Table] != nil {
+		return &wrongObjectTypeError{
+			operation: "ANALYZE",
+			name:      analyze.Table,
+			actual:    "view",
+			expected:  "table",
+			hint:      "ordinary views have no physical storage to analyze",
+			pos:       analyze.Pos,
+		}
+	}
+	tbl := tc.tables[analyze.Table]
+	if tbl == nil {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, analyze.Table)
+	}
+	if tbl.meta.isUnpopulatedMatView() {
+		return fmt.Errorf(
+			"%w: %q; run REFRESH MATERIALIZED VIEW before ANALYZE",
+			ErrMaterializedViewNotPopulated, analyze.Table,
+		)
+	}
+	return validateAnalyzeColumns(analyze.Table, tbl.meta, analyze.Columns)
 }

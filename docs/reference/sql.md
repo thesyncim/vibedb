@@ -16,7 +16,7 @@ as in `"a1"`.
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
 | Dates and UUIDs | [`DATE`, `TIME`, `INTERVAL`, `UUID` and `BYTEA` columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
-| Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. |
+| Memory sessions | `MERGE`, role DDL, `CREATE FUNCTION` other than a trigger function, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
 Check the [limits](#limits-and-unsupported-families) before migrating.
@@ -221,6 +221,8 @@ and [SIMD](../simd.md) for execution details. Remove an index with
 - A materialized view stores results. Use `CREATE MATERIALIZED VIEW`,
   `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` to manage it.
 - `ANALYZE` uses fixed-memory HyperLogLog estimates for tables and columns.
+  A memory session keeps exact row counts, so there `ANALYZE` only checks its
+  target.
 - Use `CREATE EXTENSION` with a name in the [registry](../../ext/registry.go).
   See [extending SQL](../api/sql.md#extending-sql) for SQL, PL/pgSQL and
   Wasm functions, replacement and removal.
