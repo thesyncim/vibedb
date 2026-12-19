@@ -32,6 +32,7 @@ func (b *PostgreSQLBackend) UseSchemaJobs(a *ReplicatedCatalogAuthority) {
 	if a != nil {
 		b.jobs.Store = a
 		b.ProcedureStore = a
+		b.extensionCatalog = a
 		if b.SequenceStore == nil {
 			// Sequences share the catalog group so every gateway hands out
 			// disjoint values and a lost node cannot rewind one.

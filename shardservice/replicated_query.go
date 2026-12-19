@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -1294,11 +1295,16 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 	flag.Reset()
 	flag.BindDone(ctx.Done())
 	defer flag.BindDone(nil)
+	extensions, extErr := ext.ManagerForImage(req.Extensions)
+	if extErr != nil {
+		return fencedSQLResult{}, extErr
+	}
 	options := query.ExecOptions{
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
 		AggregateBytes:               budget.workingBytes,
+		Extensions:                   extensions,
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
@@ -1434,11 +1440,16 @@ func executeFencedSQLPointBudget(
 	flag.Reset()
 	flag.BindDone(ctx.Done())
 	defer flag.BindDone(nil)
+	extensions, extErr := ext.ManagerForImage(req.Extensions)
+	if extErr != nil {
+		return fencedSQLResult{}, extErr
+	}
 	options := query.ExecOptions{
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
 		AggregateBytes:               budget.workingBytes,
+		Extensions:                   extensions,
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()

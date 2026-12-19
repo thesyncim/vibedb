@@ -84,8 +84,11 @@ func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, 
 	// The shard admits the statement against its own fence. The shell is used
 	// synchronously, so the fence's version is stamped for this dispatch only.
 	req.RoutingVersion = distribution.RoutingVersion(route.Command.RoutingVersion)
+	// The shard evaluates with the extensions of the generation this
+	// statement routed against, never with state of its own.
+	req.Extensions = attempt.snapshot.extensionImage()
 	response, cells, err := transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
-	req.RoutingVersion = planned
+	req.RoutingVersion, req.Extensions = planned, ""
 	return response, cells, err
 }
 

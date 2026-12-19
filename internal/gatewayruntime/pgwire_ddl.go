@@ -112,6 +112,20 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		if err != nil {
 			return err
 		}
+		if tree.CreateExtension != nil || tree.DropExtension != nil {
+			// Enabled extensions are catalog state: one conditional catalog
+			// publication, then the same directory fence CREATE TABLE uses
+			// so the generation reaches every node before success.
+			mu.Lock()
+			defer mu.Unlock()
+			if err = gateway.ApplyExtensionDDL(ctx, authority, tree); err != nil {
+				return err
+			}
+			if refreshDirectory == nil {
+				return errGatewayControlDirectory
+			}
+			return refreshDirectory(ctx)
+		}
 		if tree.DropTable != nil {
 			if schema == nil {
 				return sqlast.NewFeatureNotSupportedError(text, 0, "distributed table retirement is unavailable")

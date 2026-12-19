@@ -108,6 +108,13 @@ func TestRequestRoundTrip(t *testing.T) {
 			},
 		},
 		{
+			name: "extensions",
+			req: &ShardRequest{
+				SQL:        `SELECT id, vibe <-> '[1,0,0]' FROM v2`,
+				Extensions: `{"extensions":[{"name":"vector","schema":"public","version":"0.8.0"}],"version":1}`,
+			},
+		},
+		{
 			name: "partial_aggregate",
 			req: &ShardRequest{
 				SQL:    `SELECT n, COUNT(*) FROM messages GROUP BY n ORDER BY n LIMIT ?`,

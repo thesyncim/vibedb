@@ -650,6 +650,7 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		ResultRows:        s.rows,
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
+		Extensions:        s.queryExtensions(),
 	}}
 	retArgs := sliceMergeArgs(args, p.plan.merge.ReturningParamBase, p.plan.merge.ReturningParamCount)
 	cursor, err := p.plan.returningStmt.RunInto(exec, query.FromDatabase(db.Snapshot(), table), retArgs)
@@ -777,6 +778,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 		ResultRows:        s.rows,
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
+		Extensions:        s.queryExtensions(),
 	}
 
 	// 1. Inside an active interactive distributed transaction: stage directly into s.distTx.

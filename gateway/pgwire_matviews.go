@@ -448,6 +448,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
+			Extensions:        s.queryExtensions(),
 		})
 		_ = dtx.Rollback(ctx)
 		if queryErr != nil {

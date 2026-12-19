@@ -48,8 +48,8 @@ func TestExtensionDDLEmbeddedAndPersistence(t *testing.T) {
 		return err
 	}
 
-	// Unknown extension -> 58P01.
-	requireExtSQLState(t, execSQL(sess, `CREATE EXTENSION does_not_exist`), ext.SQLStateUndefinedFile)
+	// Unknown extension -> 0A000, as in PostgreSQL 15 and later.
+	requireExtSQLState(t, execSQL(sess, `CREATE EXTENSION does_not_exist`), ext.SQLStateFeatureNotSupported)
 
 	// Install built-ins via SQL DDL (including quoted "uuid-ossp", SCHEMA, VERSION).
 	for _, ddl := range []string{

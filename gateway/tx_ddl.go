@@ -2195,7 +2195,7 @@ func (s *postgresSession) fetchTableDocsForShadowQuery(ctx context.Context, tabl
 		}
 		defer compiled.Release()
 		cursor, release, err := s.distTx.QueryPrepared(ctx, compiled, parsed.Select, nil, query.ExecOptions{
-			Cancel: s.flag, ResultRows: s.rows, ResultBytes: s.bytes,
+			Cancel: s.flag, ResultRows: s.rows, ResultBytes: s.bytes, Extensions: s.queryExtensions(),
 		})
 		if err != nil {
 			return nil, err

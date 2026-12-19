@@ -775,6 +775,21 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHead(ctx context.Cont
 			return genesisErr
 		}
 	}
+	if next.extensions == nil && currentResult.Found {
+		// A snapshot assembled from parts (a table, index, or topology
+		// step) keeps the extension set of the head it replaces.
+		payload, openErr := openTypedControlPlaneDocument(
+			currentResult.Value, replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes,
+		)
+		if openErr != nil {
+			return openErr
+		}
+		head, openErr := OpenSnapshotDocument(payload)
+		if openErr != nil {
+			return openErr
+		}
+		next = inheritCatalogExtensions(head, next)
+	}
 	authority.scratch = authority.scratch[:0]
 	authority.scratch, err = appendReplicatedCatalogDocument(
 		authority.scratch, next, maxReplicatedCatalogBytes,

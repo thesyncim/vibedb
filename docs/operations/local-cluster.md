@@ -141,11 +141,17 @@ being provisioned, leaves nothing behind. Its name stays free, later
 `CREATE EXTENSION vector` first, as on an embedded session. Before that
 they fail with SQLSTATE `42883`.
 
-**Known defect:** over a table, a distance works only inside `BEGIN`
-and `COMMIT`. In autocommit, `SELECT id, vibe <-> '[1,0,0]' FROM v2`
-still fails with `42883` (`function l2_distance does not exist; enable
-extension "vector" with CREATE EXTENSION`). A distance between two
-literals works in autocommit.
+`CREATE EXTENSION` and `DROP EXTENSION` change the cluster catalog, not
+one endpoint. Run `CREATE EXTENSION vector` on any `--pg-listens`
+address and a distance such as `SELECT id, vibe <-> '[1,0,0]' FROM v2`
+works on every address, in autocommit and inside `BEGIN`, and still
+works after the cluster restarts. A second `CREATE EXTENSION vector`
+fails with `42710` on every address. `DROP EXTENSION` of an extension
+that is not enabled fails with `42704`, and an unknown name fails with
+`0A000`. `IF NOT EXISTS` and `IF EXISTS` turn the first two into no-ops.
+After `DROP EXTENSION` returns, the address that ran it refuses the
+operators at once. The other addresses refuse them as soon as they read
+the new catalog generation, within about a second.
 
 ## 4. Stop everything and restart
 

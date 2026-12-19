@@ -304,16 +304,8 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 		if err := parser.ParseStatement(&parsed, p.text); err != nil {
 			return driver.Result{}, err
 		}
-		mgr := s.backend.extensionManager()
-		switch p.kind {
-		case sqlast.KindCreateExtension:
-			if err := mgr.createExtension(ctx, parsed.CreateExtension); err != nil {
-				return driver.Result{}, err
-			}
-		case sqlast.KindDropExtension:
-			if err := mgr.dropExtension(ctx, parsed.DropExtension); err != nil {
-				return driver.Result{}, err
-			}
+		if err := s.executeExtensionDDL(ctx, p.text, &parsed); err != nil {
+			return driver.Result{}, err
 		}
 		return driver.Result{}, nil
 	}

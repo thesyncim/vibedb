@@ -37,6 +37,9 @@ func appendWirePersistedCatalog(w *manifestwire.Writer, x *persistedCatalog) {
 		w.Key("\"lineage\":")
 		appendWirePersistedCatalogLineage(w, x.Lineage)
 	}
+	if len(x.Extensions) != 0 {
+		manifestwire.List(w, "\"extensions\":", x.Extensions[:], appendWirePersistedCatalogExtension)
+	}
 	w.Raw("}")
 }
 func appendWirePersistedDistribution(w *manifestwire.Writer, x *persistedDistribution) {
@@ -168,6 +171,12 @@ func appendWirePersistedCatalogLineage(w *manifestwire.Writer, x *persistedCatal
 	w.Raw("{")
 	w.Number("\"index_id_high_water\":", uint64(x.IndexIDHighWater))
 	manifestwire.List(w, "\"shard_generation_high_waters\":", x.ShardGenerationHighWaters[:], manifestwire.Uint64)
+	w.Raw("}")
+}
+func appendWirePersistedCatalogExtension(w *manifestwire.Writer, x *persistedCatalogExtension) {
+	w.Raw("{")
+	w.Str("\"name\":", x.Name)
+	w.Str("\"schema\":", x.Schema)
 	w.Raw("}")
 }
 func appendWirePersistedShard(w *manifestwire.Writer, x *persistedShard) {

@@ -68,8 +68,8 @@ func TestManagerLifecycleDependenciesAndCascade(t *testing.T) {
 
 	m := NewManagerFromRegistry(reg)
 
-	// Unknown extension -> 58P01.
-	requireSQLState(t, m.CreateExtension("no_such_ext", CreateOptions{}), SQLStateUndefinedFile, ErrExtensionNotAvailable)
+	// Unknown extension -> 0A000, as in PostgreSQL 15 and later.
+	requireSQLState(t, m.CreateExtension("no_such_ext", CreateOptions{}), SQLStateFeatureNotSupported, ErrExtensionNotAvailable)
 
 	// Wrong version -> 22023.
 	requireSQLState(t, m.CreateExtension("base_ext", CreateOptions{Version: "9.9"}), SQLStateInvalidParamValue, ErrInvalidExtensionVersion)
