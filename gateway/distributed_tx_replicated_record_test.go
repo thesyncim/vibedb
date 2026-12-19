@@ -574,3 +574,50 @@ func TestLiveRF3StageConflictSettlesOwnerDirectly(t *testing.T) {
 		t.Fatal("a stage conflict ran the coordinator-scan pass")
 	}
 }
+
+// A gateway is lost with its record pending and nothing ever conflicts
+// with its intents. Another gateway's ordinary transaction on the same
+// anchor group settles the record once its lease expired: the record is
+// pushed, both targets released, and the record retired, with no read of
+// the lost keys and no gateway start.
+func TestLiveRF3AnchorTouchSettlesLostRecord(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	const lease = time.Second
+	a := newLiveRF3RecordGateway(t, h, lease)
+	b := newLiveRF3RecordGateway(t, h, lease)
+	ctx, err := serviceauthzContext(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 51), liveRF3Row(h.rightKey, 52))
+	// Gateway A is lost here.
+	time.Sleep(lease + lease/2)
+
+	tx, err := b.coord.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []struct {
+		group uint64
+		key   string
+	}{{h.leftGroup, h.leftKey2}, {h.rightGroup, h.rightKey2}} {
+		if err := tx.Put(ctx, write.group, EncodeDistributedKey("messages", write.key), liveRF3Row(write.key, 53)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatalf("touching commit: %v", err)
+	}
+	b.requireNoRecords(t, h)
+	for _, check := range []struct {
+		group uint64
+		key   string
+	}{{h.leftGroup, h.leftKey}, {h.rightGroup, h.rightKey}} {
+		if _, found := b.read(t, check.group, check.key); found {
+			t.Fatalf("pushed write to %s is visible", check.key)
+		}
+	}
+	if last := b.store.recoveryGate.last.Load(); last != 0 {
+		t.Fatal("the touch ran the all-group scan pass")
+	}
+}

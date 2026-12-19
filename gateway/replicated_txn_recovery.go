@@ -253,7 +253,7 @@ func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context,
 		return
 	}
 	now := s.nowNano()
-	if !s.ownerBackoff.due(owner, now) {
+	if !s.ownerBackoff.claim(owner, now, int64(s.recoveryInterval)) {
 		return
 	}
 	snap := s.catalog.Current()
@@ -263,7 +263,10 @@ func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context,
 	target, found, err := s.readTargetRecovery(ctx, snap, group, owner)
 	if err != nil || !found {
 		// Released between the refusal and this read: the retry finds the
-		// key free.
+		// key free. A failed read holds the claim for the interval.
+		if err == nil {
+			s.ownerBackoff.release(owner)
+		}
 		return
 	}
 	anchor, ok := s.catalogIndexFor(snap).groups[target.CoordinatorGroup]
@@ -286,8 +289,10 @@ func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context,
 		report InteractiveRecoveryReport
 	)
 	if err := s.settleRecord(ctx, &state, anchor, owner, len(record.Participants), record, &report); err != nil || report.Live != 0 {
-		s.ownerBackoff.wait(owner, now, now+int64(s.recoveryInterval))
+		// The claim's hold stands: retry after the interval.
+		return
 	}
+	s.ownerBackoff.release(owner)
 }
 
 // settleIntentConflict settles the owner a read refusal err names, or runs
@@ -310,25 +315,35 @@ type intentOwnerBackoff struct {
 	pruneAt int
 }
 
-// due reports whether owner's record may be read at now.
-func (b *intentOwnerBackoff) due(owner distributedtxn.ID, now int64) bool {
+// claim reports whether this request may read owner's record at now. A
+// claim holds the owner for one recovery interval, so of many requests
+// blocked by one owner only one settles it at a time; wait replaces the
+// hold with the owner's next useful time.
+func (b *intentOwnerBackoff) claim(owner distributedtxn.ID, now, hold int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	until, ok := b.until[owner]
-	if !ok {
-		return true
-	}
-	if now < until {
+	if until, ok := b.until[owner]; ok && now < until {
 		return false
 	}
-	delete(b.until, owner)
+	b.storeLocked(owner, now, now+hold)
 	return true
+}
+
+// release ends a claim early: owner may be read again at once.
+func (b *intentOwnerBackoff) release(owner distributedtxn.ID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.until, owner)
 }
 
 // wait defers owner's next record read from now until until.
 func (b *intentOwnerBackoff) wait(owner distributedtxn.ID, now, until int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.storeLocked(owner, now, until)
+}
+
+func (b *intentOwnerBackoff) storeLocked(owner distributedtxn.ID, now, until int64) {
 	if b.until == nil {
 		b.until = make(map[distributedtxn.ID]int64)
 	}
@@ -341,4 +356,91 @@ func (b *intentOwnerBackoff) wait(owner distributedtxn.ID, now, until int64) {
 		b.pruneAt = max(2*len(b.until), 64)
 	}
 	b.until[owner] = until
+}
+
+// anchorTouch is one anchor group's share of the settling that rides on
+// this gateway's own record traffic: at most one page of the group's
+// coordinator records per recovery interval, from a cursor that walks the
+// whole group across touches.
+type anchorTouch struct {
+	mu     sync.Mutex
+	last   atomic.Int64
+	cursor distributedtxn.ID
+	ids    []distributedtxn.ID
+	counts []int
+	state  interactiveRecovery
+}
+
+// anchorTouches holds the touch state of every anchor group this gateway
+// has retired a record on.
+type anchorTouches struct {
+	mu     sync.Mutex
+	groups map[uint64]*anchorTouch
+}
+
+func (t *anchorTouches) group(anchor uint64) *anchorTouch {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	touch := t.groups[anchor]
+	if touch == nil {
+		if t.groups == nil {
+			t.groups = make(map[uint64]*anchorTouch)
+		}
+		touch = &anchorTouch{}
+		t.groups[anchor] = touch
+	}
+	return touch
+}
+
+// settleOnAnchorTouch settles records a lost gateway left on anchor, riding
+// on a record command this gateway just ran there. Without it such a
+// record waits for a conflicting reader or a gateway start. Once per
+// recovery interval per group, the request that wins the touch reads one
+// page of the group's coordinator records and settles each record whose
+// lease expired, or that is decided, exactly as a recovery pass would
+// (settleRecord). Records still live, or owned live by this gateway, are
+// left. Errors are dropped; the next touch resumes from the cursor.
+func (s *ReplicatedShardParticipantStore) settleOnAnchorTouch(ctx context.Context, anchor uint64) {
+	records := s.txnRecords.Load()
+	if records == nil {
+		return
+	}
+	touch := s.anchorTouches.group(anchor)
+	now := s.nowNano()
+	last := touch.last.Load()
+	if last != 0 && now-last < int64(s.recoveryInterval) {
+		return
+	}
+	if !touch.mu.TryLock() {
+		return
+	}
+	defer touch.mu.Unlock()
+	if !touch.last.CompareAndSwap(last, now) {
+		return
+	}
+	touch.ids, touch.counts = touch.ids[:0], touch.counts[:0]
+	next, done, err := s.scanTxnRecords(ctx, anchor, touch.cursor, func(record replicatedstate.TransactionRecoveryRecord) error {
+		if distributedtxn.CoordinatorState(record.State) == distributedtxn.CoordinatorRetired ||
+			records.ownsLive(record.ID) {
+			return nil
+		}
+		if state, err := decodeTxnRecord(record, touch.state.participants[:0]); err == nil &&
+			state.Status == txnRecordPending && now < state.ExpiryWall {
+			return nil
+		}
+		touch.ids = append(touch.ids, record.ID)
+		touch.counts = append(touch.counts, int(record.PayloadCount))
+		return nil
+	})
+	if err != nil {
+		return
+	}
+	if done {
+		next = distributedtxn.ID{}
+	}
+	touch.cursor = next
+	var report InteractiveRecoveryReport
+	for i, id := range touch.ids {
+		_ = s.recoverRecord(ctx, &touch.state, anchor, id, touch.counts[i], &report)
+	}
 }

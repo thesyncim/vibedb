@@ -264,11 +264,14 @@ func (s *ReplicatedDecisionStore) MarkDecisionResolved(ctx context.Context, txnI
 		return err
 	}
 	s.forget(id)
+	// The anchor was just touched: settle what lost gateways left there.
+	s.participants.settleOnAnchorTouch(ctx, entry.anchor)
 	return nil
 }
 
-// ListUnresolvedDecisions is empty: the replicated records are recovered by
-// the background scan, never by a startup pass.
+// ListUnresolvedDecisions is empty: the replicated records are recovered
+// inline, by conflicts (settleIntentConflict), by touches of their anchor
+// group (settleOnAnchorTouch), and by the gateway's startup pass.
 func (s *ReplicatedDecisionStore) ListUnresolvedDecisions(context.Context) ([]distributedtxn.DecisionRecord, error) {
 	return nil, nil
 }

@@ -142,6 +142,9 @@ type ReplicatedShardParticipantStore struct {
 	// ownerBackoff spaces the targeted recoveries that intent conflicts
 	// run for one owner while its record is live.
 	ownerBackoff intentOwnerBackoff
+	// anchorTouches paces the settling that rides on this gateway's own
+	// record commands (settleOnAnchorTouch).
+	anchorTouches anchorTouches
 
 	mu           sync.RWMutex
 	groups       map[uint64]*replicatedParticipantGroup
