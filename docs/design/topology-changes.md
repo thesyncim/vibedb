@@ -8,10 +8,10 @@ enforce the ownership version on each request. The controller records
 its decisions in the catalog so a replacement can finish the move even
 if the last reply was lost.
 
-**Invariant.** At every log index, each key range has exactly one group
-allowed to serve it, and each group keeps a majority of voters that can
-commit. A copy that exists on disk but is not named by the catalog's
-current ownership version serves nothing.
+**Invariant.** In any one catalog generation, each key range has exactly
+one group allowed to serve it. Replicas check the ownership version on
+every request, so a copy that exists on disk but is not named by the
+current version serves nothing.
 
 | Change | What must remain true | Procedure |
 | --- | --- | --- |
