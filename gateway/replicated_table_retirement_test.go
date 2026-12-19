@@ -162,3 +162,22 @@ func TestReplicatedTableRetirementTreatsStaleProvisionRegistrationAsRetired(t *t
 		t.Fatalf("stale provision registration got=%p want=%p err=%v", got, retired, err)
 	}
 }
+
+// A dropped index (or a truncated shard) leaves the catalog's high water above
+// every live descriptor. The retirement image carries that lineage, so the
+// proposer's target and the certifier's agree byte for byte.
+func TestReplicatedTableRetirementCarriesLineageAboveLiveDescriptors(t *testing.T) {
+	current, retirement := tableRetirementFixture(t)
+	current = snapshotWithCatalogLineage(current, current.indexIDHighWater+7, current.shardGenerationHighWaters)
+	target, err := certifiedTableRetirementTarget(current, retirement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certified, err := advanceCatalogState(current, target)
+	if err != nil {
+		t.Fatalf("certify retirement after a dropped index: %v", err)
+	}
+	if certified.indexIDHighWater != current.indexIDHighWater {
+		t.Fatalf("index high water %d, want %d", certified.indexIDHighWater, current.indexIDHighWater)
+	}
+}

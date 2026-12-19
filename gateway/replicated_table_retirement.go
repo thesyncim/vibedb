@@ -186,15 +186,18 @@ func buildReplicatedTableRetirementTarget(current *Snapshot, retirement replicat
 	return target, nil
 }
 
-func advanceCatalogStateTableRetirement(current, next *Snapshot) (*Snapshot, error) {
-	if current == nil || next == nil || next.tableRetirement == nil {
-		return nil, ErrInvalidCatalog
-	}
+// certifiedTableRetirementTarget is the exact image a table retirement
+// publishes, catalog lineage included: the index-ID and shard-generation high
+// waters carry over from current even when the removed table held the
+// highest ones (a dropped index or a truncated shard leaves its high water
+// above every live descriptor). The proposer and the certifier both build it
+// here, so the two byte images cannot diverge.
+func certifiedTableRetirementTarget(current *Snapshot, retirement replicatedTableRetirement) (*Snapshot, error) {
 	state, err := initialCatalogState(current)
 	if err != nil {
 		return nil, err
 	}
-	expected, err := buildReplicatedTableRetirementTarget(state, *next.tableRetirement)
+	expected, err := buildReplicatedTableRetirementTarget(state, retirement)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +209,17 @@ func advanceCatalogStateTableRetirement(current, next *Snapshot) (*Snapshot, err
 	if err != nil {
 		return nil, err
 	}
-	expected = snapshotWithCatalogLineage(expected, indexHighWater, shardHighWaters)
+	return snapshotWithCatalogLineage(expected, indexHighWater, shardHighWaters), nil
+}
+
+func advanceCatalogStateTableRetirement(current, next *Snapshot) (*Snapshot, error) {
+	if current == nil || next == nil || next.tableRetirement == nil {
+		return nil, ErrInvalidCatalog
+	}
+	expected, err := certifiedTableRetirementTarget(current, *next.tableRetirement)
+	if err != nil {
+		return nil, err
+	}
 	expectedRaw, err := AppendSnapshotDocument(nil, expected)
 	if err != nil {
 		return nil, err
@@ -326,7 +339,7 @@ func (authority *ReplicatedCatalogAuthority) RetireProvisionedTable(
 	retirement := replicatedTableRetirement{Operation: operation, SourceGeneration: current.Generation(),
 		Table: table, Distribution: placement.Distribution}
 	h.Sum(retirement.Proof[:0])
-	next, err := buildReplicatedTableRetirementTarget(current, retirement)
+	next, err := certifiedTableRetirementTarget(current, retirement)
 	if err != nil {
 		return err
 	}
