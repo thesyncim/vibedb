@@ -76,8 +76,8 @@ return vibedb.WithTx(ctx, db, vibedb.TxOptions{}, func(tx vibedb.DB) error {
 
 Run the same call again with three scores and the first insert meets
 an existing key. `WithTx` returns
-`vibedb: INSERT primary key already exists` and the table still holds
-two rows. The callback takes the type of the session you pass, so keep
+`vibedb: INSERT primary key already exists: ...`, followed by the encoded
+key, and the table still holds two rows. The callback takes the type of the session you pass, so keep
 `db` in a variable of type `vibedb.DB` to write `func(tx vibedb.DB)`.
 
 ### Read a score
@@ -122,7 +122,7 @@ These are the messages a memory session and a file session returned.
 | `vibedb: SQL session is closed` | The session was used after `Close`. |
 | `sql: 1:1 (offset 0): expected SELECT` | `BEGIN` or `COMMIT` was sent as SQL text. Use `WithTx` or `Begin`. |
 | `vibedb: statement expects 2 arguments, got 1` | The argument count does not match the placeholders. |
-| `vibedb: INSERT primary key already exists` | The key is taken. Match it with `errors.Is(err, driver.ErrDuplicatePrimaryKey)` from `sql/driver`. |
+| `vibedb: INSERT primary key already exists: ...` | The key is taken. Match it with `errors.Is(err, driver.ErrDuplicatePrimaryKey)` from `sql/driver`. |
 | `vibedb: table schema violation: required path "/score" is absent` | A `NOT NULL` column has no value. |
 | `vibedb: lock SQL catalog ...: Store page file already has a writer` | Another session or process holds the file. One writer opens a catalog at a time. |
 
