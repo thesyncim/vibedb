@@ -2,6 +2,9 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Capacity planning
 
+Use this page before you size nodes or raise a budget, and again when a
+node starts refusing work.
+
 Plan for the node that serves the most traffic during a move or a backup.
 A cluster average can hide the machine that will refuse the next request.
 
@@ -26,7 +29,12 @@ A finite memory bound produces a plan in the startup log.
 | --- | --- |
 | SQL reads, 35% | A failed reservation returns SQLSTATE `53200`. If sampled memory crosses the process bound, the node cancels running statements, largest first. |
 | Page cache, 30% | Each table gets its minimum even when the share runs out. See the sizing example below. |
-| Raft, 15% and connections, 10% | The node reports charges without enforcing these shares. |
+| Raft, 15% | Each open group holds 512 KiB, which always succeeds so that a restart can reopen every group. Proposals reserve while Raft buffers them, and a full share refuses the proposal. |
+| Connections, 10% | Each PostgreSQL session holds 256 KiB plus its retained statements and portals. A full share refuses a new session with SQLSTATE `53200`. |
+
+The remaining 10% is headroom and is never charged.
+[Where memory goes](../reference/limits.md#where-memory-goes) has the
+full table.
 
 Budget **64 MiB per hot SQL table** with the default primary overlay.
 For example, 20 hot tables can use 1,280 MiB of cache capacity alone.
@@ -72,7 +80,7 @@ This estimates how many writes of that size can remain open together.
 The development budget leaves 56 MiB after the cleanup reserve. That fits
 5,188 such requests, as checked by
 `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic`. Real waves
-include one target's mutations, intent scopes and up to 15 manifest pages.
+include one target's mutations, intent scopes and up to 15 manifest segments.
 Use the request's largest command rather than charging the full 16 MiB ceiling.
 
 Repeat the calculation for your largest concurrent writes. A full ledger
