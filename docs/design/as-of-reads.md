@@ -60,11 +60,15 @@ the undo budget.
 | `ErrAsOfNotClosed` | More changes through `T` could still arrive. | Retry the same timestamp after the group advances. |
 | `AsOfUndoBoundError` | The cut would need more than 4 MiB of undo records. | Reduce the work or use a newer cut if acceptable. |
 
-A client does not see these Go names. The shard answers the first two
-with the same error class, `ErrorReadCutNotClosed`. For lost history the
-message reads `replicatedstate: as-of history unavailable: <T> is below
-the window floor <floor>`. Decide whether to retry from the message, not
-from the class: the first case never succeeds at the same timestamp. The
+A client does not see these Go names. The shard answers a timestamp that
+is not closed yet with `ErrorReadCutNotClosed`, which is retryable at the
+same timestamp. Lost history has its own class, `ErrorReadHistoryUnavailable`,
+with the message `replicatedstate: as-of history unavailable: <T> is below
+the window floor <floor>`. Each replica keeps its own window, so the
+gateway tries the leader once after a follower refuses; if that also
+refuses, PostgreSQL clients get SQLSTATE `72000` (`snapshot_too_old`) and
+native clients `gateway.ErrReadHistoryUnavailable`. It never succeeds
+at the same timestamp. The
 undo bound arrives as the ordinary read-buffer-bound refusal.
 
 Retrying a relative interval recomputes the target. Preserve the

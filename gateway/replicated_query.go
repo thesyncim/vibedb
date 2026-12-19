@@ -317,6 +317,20 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 				return nil, nil, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {
+				if req.ReadPolicy == shardservice.ReadStale && result.ErrorKind == shardservice.ErrorReadHistoryUnavailable {
+					// Each replica keeps its own before-image window, so the
+					// leader's may still reach the timestamp; try it once. A
+					// refusal is never retried at the same replica: waiting
+					// cannot restore history.
+					if response.State.LeaderID != response.State.Fence.MemberID && !fallbackToLeader &&
+						attempt+1 < executor.maxAttempts {
+						fallbackToLeader = true
+						preferred = response.State.LeaderID
+						joined = errors.Join(joined, shardError(result))
+						continue
+					}
+					return nil, nil, shardError(result)
+				}
 				if req.ReadPolicy == shardservice.ReadStale && result.ErrorKind == shardservice.ErrorReadCutNotClosed {
 					if targetedFollower && attempt+1 < executor.maxAttempts && skippedCount+1 < len(route.Replicas)-1 {
 						if skippedCount < len(skippedFollowers) {

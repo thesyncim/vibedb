@@ -1075,6 +1075,10 @@ func TestReplicatedServerFollowerReadIntoErrorMappings(t *testing.T) {
 		wantSQLErr  ErrorKind
 	}{
 		{"ErrReadCutNotClosed", raftservice.ErrReadCutNotClosed, ReplicatedQueryResult, ReplicatedRefusalNone, ErrorReadCutNotClosed},
+		{"ErrAsOfNotClosed", replicatedstate.ErrAsOfNotClosed, ReplicatedQueryResult, ReplicatedRefusalNone, ErrorReadCutNotClosed},
+		// Lost history must not share the retryable not-closed class.
+		{"AsOfHistoryUnavailable", &replicatedstate.AsOfHistoryUnavailableError{Requested: t1, Floor: hlc.Timestamp{WallTime: 6_000}},
+			ReplicatedQueryResult, ReplicatedRefusalNone, ErrorReadHistoryUnavailable},
 		{"ErrReadBehind", replicatedstate.ErrReadBehind, ReplicatedRefusal, ReplicatedRefusalReadBehind, 0},
 		{"ErrServingFence", raftservice.ErrServingFence, ReplicatedRefusal, ReplicatedRefusalStaleFence, 0},
 		{"ErrNotLeader", raftmodel.ErrNotLeader, ReplicatedNotLeader, ReplicatedRefusalNone, 0},
