@@ -2089,7 +2089,9 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 		batches = append(batches, resolvedTableBatch{state: st, staged: staged})
 	}
 	for i := range batches {
-		p.tx.applyResolvedMutations(batches[i].state, batches[i].staged)
+		if err := p.tx.applyResolvedMutations(batches[i].state, batches[i].staged); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -157,8 +157,31 @@ of tables. So can an autocommit `INSERT`, `UPDATE` or `DELETE`, with or
 without `RETURNING`: when it outgrows one batch it reruns as an implicit
 transaction before anything is published, so it stays atomic. `UPDATE
 ... FROM` and `DELETE ... USING` still hold their join in the 64 MiB
-query workspace. Pending rows stay in memory until `COMMIT`, up to 1 GiB
-per table.
+query workspace.
+
+Pending rows start in memory. Once a table's pending rows pass about
+64 MiB, they move to `app.vdb.txspill-<pid>-<n>` beside the catalog and
+stay there until the transaction ends. The file holds the rows, one
+fixed-width entry per key in first-write order, and an open-addressing
+hash index. Rows are written with `pwrite` and read through a read-only
+mapping whose resident pages are released as reads accumulate, so a
+transaction of any size runs in about the same memory as a small one:
+
+| Transaction (one table, 200-byte rows) | Spill file | Heap | RSS while writing |
+| --- | --- | --- | --- |
+| 1M rows, heap write set (before) | none | 162 MiB | 274 MiB |
+| 1M rows, spilled | 373 MiB | 0.8 MiB | 36-41 MiB, flat |
+
+A rewrite of a row that fits its previous slot is written in place. A
+`ROLLBACK TO SAVEPOINT` drops the keys first written after the savepoint
+and restores the rows it overwrote. If writing the spill file fails, for
+example because the disk is full, the failing statement and every later
+one return the error, `COMMIT` rolls the transaction back, and the file
+is removed. The file is also removed by `COMMIT` and `ROLLBACK`, and any
+left by a crash are removed the next time the database is opened.
+Platforms without `mmap` keep pending rows in memory, up to 1 GiB per
+table. DDL inside a savepoint after a table's pending rows have spilled
+fails with `ErrTransactionTooLarge`.
 
 Most commits publish in one atomic step per table. A larger commit
 writes its final rows to `app.vdb.txstage` beside the catalog. A commit
