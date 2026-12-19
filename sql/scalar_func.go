@@ -288,6 +288,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		}
 	case 's':
 		switch {
+		case equalFoldASCII(s, "similar_to_escape"):
+			return "similar_to_escape", true
 		case equalFoldASCII(s, "session_user"):
 			return "session_user", true
 		case equalFoldASCII(s, "set_config"):

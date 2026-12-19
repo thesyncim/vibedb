@@ -145,11 +145,12 @@ func (p *Parser) atBooleanTruthTerminator() bool {
 
 func (p *Parser) booleanContinues() bool {
 	switch p.tok.kind {
-	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokOverlaps, tokTSMatch, tokParam, tokJSONAnyKey, tokJSONAllKeys:
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokOverlaps, tokTSMatch, tokParam, tokJSONAnyKey, tokJSONAllKeys,
+		tokRegexMatch, tokRegexIMatch, tokRegexNotMatch, tokRegexNotIMatch:
 		return true
 	case tokIdent:
 		switch p.tok.kw {
-		case kwAnd, kwOr, kwIs, kwIn, kwBetween, kwNot, kwLike, kwIlike:
+		case kwAnd, kwOr, kwIs, kwIn, kwBetween, kwNot, kwLike, kwIlike, kwSimilar:
 			// PostgreSQL allows these keywords as BareColLabel when they end a
 			// SELECT item (e.g. `SELECT 1 and`). They continue a boolean
 			// expression only when followed by another expression token rather

@@ -495,10 +495,12 @@ in the same way. In an aggregate query include it in `GROUP BY`.
   `IS MISSING` checks absence only. Other tests include `IS DISTINCT FROM`,
   `IS TRUE`, `IS FALSE` and their `IS NOT` forms.
 - Match text with `LIKE`, `ILIKE`, `SIMILAR TO` or regular expressions
-  (`~`, `~*`, `!~`, `!~*`). `SIMILAR TO` and the regular-expression
-  operators work in `WHERE`. As select-list expressions they return an
-  error, while `LIKE`, `IN`, `BETWEEN`, comparisons and `IS` tests work
-  in both places. A searched `CASE` accepts comparisons,
+  (`~`, `~*`, `!~`, `!~*`), in `WHERE` and as select-list values.
+  `SIMILAR TO` takes any text expression as its pattern and follows
+  PostgreSQL's `similar_to_escape`: without `ESCAPE` the escape
+  character is a backslash, and `ESCAPE ''` turns escaping off. The
+  regular expressions run on Go's RE2 engine, so backreferences and
+  lookaround are not available. A searched `CASE` accepts comparisons,
   `IN`, `LIKE`, `ILIKE`, regex and boolean combinations with `AND`, `OR`
   and `NOT`. A statement may contain up to 1,024 arms. Other choices
   include `COALESCE`, `GREATEST`, `LEAST` and `NULLIF`.

@@ -1766,6 +1766,34 @@ func (r *statementScalar) evalFunc(
 			}
 			return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String(m)}}, nil
 		}
+	case "similar_to_escape":
+		// PostgreSQL's similar_to_escape(pattern [, escape]): strict, so a
+		// NULL pattern or escape yields NULL (handled by the caller's strict
+		// NULL short-circuit); one argument selects the default backslash.
+		if argc < 1 || argc > 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: similar_to_escape takes 1 or 2 arguments", ErrScalarType)
+		}
+		pat, err := requireStringArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		esc := ""
+		if argc == 2 {
+			if esc, err = requireStringArg(name, r.values[argIdx[1]]); err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		need := int64(len(pat))*4 + 16
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar similar_to_escape workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		out, err := sqlast.AppendSimilarToRegex(*arena, pat, esc, argc == 2)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		*arena = out
+		return arenaStringValue(arena, start), nil
 	case "regexp_replace":
 		if argc < 3 || argc > 4 {
 			return statementScalarValue{}, fmt.Errorf("%w: regexp_replace takes 3 or 4 arguments", ErrScalarType)
