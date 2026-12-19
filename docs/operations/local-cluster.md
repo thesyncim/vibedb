@@ -136,6 +136,13 @@ A `CREATE TABLE` that fails, for example while its replication group is
 being provisioned, leaves nothing behind. Its name stays free, later
 `CREATE TABLE` statements work, and the cluster restarts normally.
 
+**Known defect:** on the development cluster a `VECTOR` column stores and
+returns its values, but `<->`, `<=>` and the distance functions fail with
+SQLSTATE `42883` (`function l2_distance does not exist; enable extension
+"vector" with CREATE EXTENSION`), also after `CREATE EXTENSION vector`
+succeeds. Try [vector search](../api/vectors.md) on an embedded file
+catalog instead.
+
 **Known defect:** `CREATE INDEX ... USING tin` fails on the development
 cluster with SQLSTATE `40001`. The table stays usable. Try
 [text search](../api/search.md) on an embedded session instead.
