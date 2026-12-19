@@ -13,10 +13,158 @@ instead.
 
 | Task | Where to start |
 | --- | --- |
+| See search, traversal and a publish in one program | [A complete example](#a-complete-example) |
 | Publish new data while readers use the old version | [Build and publish](#build-and-publish) |
 | Route graph requests to several owners | [Distributed traversal](#traverse-a-graph-split-across-machines) |
 | Estimate the working memory for a path or ranking | [Algorithm costs](#choose-an-algorithm) |
 | Store edges and work arrays on disk | [Graphs larger than RAM](#work-with-graphs-larger-than-ram) |
+
+## A complete example
+
+This program indexes three rulings, searches them, and follows their
+citations while a writer publishes a new generation. Save it as
+`main.go` in a module that requires `github.com/thesyncim/vibedb` and
+run it with `GOEXPERIMENT=simd go run .`.
+
+```go
+// Search three rulings, follow their citations, then publish a new
+// generation while a reader still holds the old one.
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/thesyncim/vibedb/corpus"
+	"github.com/thesyncim/vibedb/graph"
+)
+
+type ruling struct {
+	id    uint64
+	text  string
+	cites []uint64
+}
+
+// build makes one generation: a text index over the rulings and a graph
+// with one node per ruling and one edge per citation. It returns the
+// snapshot and that generation's document-to-node mapping.
+func build(generation uint64, rulings []ruling) (*corpus.Snapshot, map[uint64]graph.NodeID, error) {
+	gb := graph.NewMemoryBuilder(generation)
+	node := make(map[uint64]graph.NodeID, len(rulings))
+	for _, r := range rulings {
+		n, err := gb.AddNode(graph.NodeMeta{KeyHash: r.id, Kind: 1, ToDay: graph.UnknownDay})
+		if err != nil {
+			return nil, nil, err
+		}
+		node[r.id] = n
+	}
+	for _, r := range rulings {
+		for _, cited := range r.cites {
+			edge := graph.Edge{Target: node[cited], Span: graph.InvalidSpanID, Type: 1, Confidence: 255}
+			if err := gb.AddEdge(node[r.id], edge); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	reader, err := gb.Build()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	b, err := corpus.NewBuilder(corpus.BuildOptions{Generation: generation, Text: &corpus.TextOptions{}})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range rulings {
+		if err := b.Add(corpus.Document{ID: r.id, Text: r.text}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := b.SetGraph(reader); err != nil {
+		return nil, nil, err
+	}
+	snapshot, err := b.Build()
+	return snapshot, node, err
+}
+
+func main() {
+	rulings := []ruling{
+		{id: 9001, text: "tenant eviction notice period", cites: []uint64{9002, 9003}},
+		{id: 9002, text: "notice period for commercial leases"},
+		{id: 9003, text: "eviction during winter months", cites: []uint64{9002}},
+	}
+	first, nodes5, err := build(5, rulings)
+	if err != nil {
+		log.Fatal(err)
+	}
+	engine, err := corpus.NewEngine(first, corpus.EngineOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer engine.Close()
+
+	// A reader pins generation 5 for its search and its traversal.
+	s, err := engine.Acquire()
+	if err != nil {
+		log.Fatal(err)
+	}
+	hits, err := s.Search(&corpus.Query{Text: "eviction", TopK: 10})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Meanwhile a writer publishes generation 6 with one more ruling.
+	// Its node numbers are a separate mapping.
+	next, _, err := build(6, append([]ruling{{id: 9000, text: "eviction appeal"}}, rulings...))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := engine.Publish(next); err != nil {
+		log.Fatal(err)
+	}
+	live, _ := engine.Generation()
+	fmt.Printf("engine serves generation %d, reader still holds generation %d\n", live, s.Generation())
+
+	// The held snapshot still answers with generation 5's graph.
+	docFor := make(map[graph.NodeID]uint64, len(nodes5))
+	for doc, n := range nodes5 {
+		docFor[n] = doc
+	}
+	view := s.Graph()
+	var edges []graph.Edge
+	for _, hit := range hits {
+		edges = view.OutEdgesInto(nodes5[hit.DocID], graph.EdgeFilter{}, edges[:0])
+		fmt.Printf("ruling %d cites", hit.DocID)
+		for _, e := range edges {
+			fmt.Printf(" %d", docFor[e.Target])
+		}
+		fmt.Println()
+	}
+	s.Release()
+
+	// A stale generation is refused and stays owned by the caller.
+	stale, _, err := build(6, rulings)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("publish generation 6 again:", engine.Publish(stale))
+	if err := stale.Close(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+```text
+engine serves generation 6, reader still holds generation 5
+ruling 9001 cites 9002 9003
+ruling 9003 cites 9002
+publish generation 6 again: corpus: generation must strictly advance: next generation 6 <= current 6
+```
+
+The reader took its snapshot before the publish, so its hits and its
+node numbers both belong to generation 5. The last line is
+`ErrStaleGeneration`: the engine did not take the candidate, so the
+program closes it itself.
 
 ## Build and publish
 
