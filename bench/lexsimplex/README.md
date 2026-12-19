@@ -1,6 +1,6 @@
 # LexSimplex workload
 
-[Benchmark guide](../../docs/performance.md)
+[Documentation](../../docs/README.md) · [Benchmark recipes](../../docs/benchmarks/README.md) · [How to compare builds](../../docs/performance.md)
 
 Choose the synthetic suite for a repeatable local test. Use the
 [live comparison](#live-showdown-against-a-real-postgresql-database)
@@ -26,7 +26,10 @@ cannot tell you how an online query executes.
 
 ## Running
 
-```bash
+Run from the repository root. The first command needs no database or
+network and took about two minutes on an Apple M4 Max.
+
+```sh
 # Feature parity matrix, EXPLAIN plan audit, and space efficiency audit
 GOEXPERIMENT=simd go test -v -count=1 ./bench/lexsimplex
 
@@ -61,7 +64,7 @@ your environment.
 3. Choose one connection mode below and repeat without `--verify-only`
    for serial and concurrent timings.
 
-```bash
+```sh
 cd integration/pgclient
 out=$(mktemp -d)
 
@@ -82,16 +85,25 @@ GOEXPERIMENT=simd go run ./cmd/lexsimplex-showdown --vibedb-dsn 'postgres://...'
 
 ### Choose the comparison
 
-| Flag | What it does |
-|---|---|
-| `--verify-only` | Skip the latency phases. |
-| `--only` / `--skip` | Select queries by regular expression. |
-| `--iterations`, `--heavy-iterations`, `--warmup`, `--concurrency`, `--phase-budget` | Size the timed phases. |
-| `--param-sets`, `--seed` | Control parameter sampling. |
-| `--explain=false`, `--probes=false`, `--count-tables=false` | Skip the plan check, the feature probes, or the table counts. |
-| `--pg-container` | Container name for `docker stats`. |
-| `--sample-from vibedb` | pgwire modes only. Samples parameters from VibeDB instead of PostgreSQL, so keys exist on both engines when the VibeDB database holds only a subset of the PostgreSQL rows. |
-| `--embedded-rewrite-placeholders` | Embedded mode only. Rewrites `$n` to `?`, because the embedded driver accepts only `?` placeholders. The queries are then no longer verbatim, and the report says so. |
+Defaults are from the program's `-h` output.
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--pg-url` | `$LEXSIMPLEX_PG_URL` | PostgreSQL URL. |
+| `--out` | `lexsimplex-showdown.json` in the system temporary directory | JSON report path. The Markdown report gets the same name with `.md`. |
+| `--verify-only` | off | Skip the latency phases. |
+| `--only` / `--skip` | none | Select queries by regular expression on the query name. |
+| `--iterations` | 200 | Timed executions per phase, per client in the concurrent phase. |
+| `--heavy-iterations` | 5 | Timed executions per phase for full-scan analytics. |
+| `--warmup` | 20 | Untimed executions before each engine's serial phase. |
+| `--concurrency` | 8 | Clients in the concurrent phase. 1 disables it. |
+| `--phase-budget` | 20s | Wall-clock cap per measured phase. |
+| `--timeout` | 2m | Limit for one execution. |
+| `--param-sets`, `--seed` | 16, 20261213 | Distinct parameter tuples sampled per query, and the sampling seed. |
+| `--explain=false`, `--probes=false`, `--count-tables=false` | all on | Skip the plan check, the feature probes, or the table counts. |
+| `--pg-container` | `lexsimplex-postgres` | Container name for `docker stats`. An empty value disables it. |
+| `--sample-from vibedb` | `pg` | pgwire modes only. Samples parameters from VibeDB instead of PostgreSQL, so keys exist on both engines when the VibeDB database holds only a subset of the PostgreSQL rows. |
+| `--embedded-rewrite-placeholders` | off | Embedded mode only. Rewrites `$n` to `?`, because the embedded driver accepts only `?` placeholders. The queries are then no longer verbatim, and the report says so. |
 
 ### Interpret the results
 
