@@ -18,7 +18,11 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestPromotionOnline(t *testing.T) {
+func TestPromotionOnline(t *testing.T) { testPromotionOnline(t, "") }
+
+func TestPromotionOnlineColumnar(t *testing.T) { testPromotionOnline(t, " USING columnar") }
+
+func testPromotionOnline(t *testing.T, layout string) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		t.Skip("requires vibedb-shard")
@@ -29,7 +33,7 @@ func TestPromotionOnline(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path, schema := promotionFixture(t, dir)
-	const ddl = "CREATE TABLE dev_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"
+	ddl := "CREATE TABLE dev_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL)" + layout
 	extra := filepath.Join(dir, "items.sql")
 	localExec(t, path, ddl, "INSERT INTO dev_items (id,kind) VALUES ('old','obsolete')")
 	if err := os.WriteFile(extra, []byte(ddl), 0600); err != nil {
@@ -296,7 +300,21 @@ func TestPromotionOnlineExit(t *testing.T) {
 	}
 }
 
-func BenchmarkPromotionOnline(b *testing.B) {
+func BenchmarkPromotionOnline(b *testing.B) { benchmarkPromotionOnline(b, benchmarkSource) }
+
+func BenchmarkPromotionOnlineColumnar(b *testing.B) {
+	benchmarkPromotionOnline(b, func(b *testing.B, dir string) (string, string) {
+		src, schema := filepath.Join(dir, "local"), filepath.Join(dir, "schema")
+		const ddl = "CREATE TABLE dev_local (id TEXT PRIMARY KEY, kind TEXT NOT NULL) USING columnar"
+		localExec(b, src, ddl, "INSERT INTO dev_local (id,kind) VALUES ('a','b')")
+		if err := os.WriteFile(schema, []byte(ddl), 0600); err != nil {
+			b.Fatal(err)
+		}
+		return fillBenchmarkSource(b, src, schema)
+	})
+}
+
+func benchmarkPromotionOnline(b *testing.B, source func(*testing.B, string) (string, string)) {
 	shard := os.Getenv("VIBEDB_PHYSICAL_TEST_SHARD_BINARY")
 	if shard == "" {
 		b.Skip("requires vibedb-shard")
@@ -311,7 +329,7 @@ func BenchmarkPromotionOnline(b *testing.B) {
 			b.Fatal(e)
 		}
 		b.Cleanup(func() { os.RemoveAll(dir) })
-		path, schema := benchmarkSource(b, dir)
+		path, schema := source(b, dir)
 		db, e := vibedb.Open(path)
 		if e != nil {
 			b.Fatal(e)

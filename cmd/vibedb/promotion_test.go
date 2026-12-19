@@ -229,6 +229,11 @@ func BenchmarkPromotion(b *testing.B) {
 func benchmarkSource(b *testing.B, dir string) (string, string) {
 	b.Helper()
 	src, schema := promotionFixture(b, dir)
+	return fillBenchmarkSource(b, src, schema)
+}
+
+func fillBenchmarkSource(b *testing.B, src, schema string) (string, string) {
+	b.Helper()
 	var inserts []string
 	for i := 0; i < 10000; i += 50 {
 		var values []string

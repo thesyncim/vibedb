@@ -165,7 +165,7 @@ func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 		m := t.meta
 		// CHECK and FOREIGN KEY rules travel in the declaration and are
 		// compared with VerifyDeclaration before any member is prepared.
-		if m.MaterializedView != nil || m.Columnar {
+		if m.MaterializedView != nil {
 			return nil, fmt.Errorf("unsupported %s layout for %q", op, name)
 		}
 		for _, idx := range m.Indexes {
