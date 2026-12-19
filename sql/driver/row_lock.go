@@ -471,6 +471,9 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 						ctx, state, lockedPKs, s.views == nil && !s.query.RequiresCatalog(),
 					)
 					usedPointBound = srcErr == nil
+					if srcErr == nil && s.query.UsesFullText() {
+						finalSource = finalSource.WithFullTextSnapshot(state.snapshot)
+					}
 				}
 				if srcErr != nil {
 					s.conn.db.rowLocks.releaseFrom(owner, lockMark)
@@ -487,7 +490,9 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 							return nil, srcErr
 						}
 					}
+					s.bindTransactionFullTextOverlay(state)
 					survivingPKs, evalErr := s.collectCandidateRowLockPKs(sel, pkPaths, state.limits.MaxKeyBytes, evalSource, args)
+					s.conn.exec.BindPointFullTextOverlay(nil)
 					if evalErr != nil {
 						if usedPointBound {
 							s.conn.pointSource.Bind(nil)
@@ -506,7 +511,9 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 						continue
 					}
 				}
+				s.bindTransactionFullTextOverlay(state)
 				cursor, runErr := s.query.RunInto(&s.conn.exec, finalSource, args)
+				s.conn.exec.BindPointFullTextOverlay(nil)
 				if usedPointBound {
 					s.conn.pointSource.Bind(nil)
 				}
@@ -689,6 +696,11 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				if err != nil {
 					_ = snap.Close()
 					return nil, err
+				}
+				if s.query.UsesFullText() {
+					// The locked rows carry no tin index; the search
+					// parses against the snapshot they were read from.
+					finalSource = finalSource.WithFullTextSnapshot(snap)
 				}
 			}
 			cursor, runErr := s.query.RunInto(&s.conn.exec, finalSource, args)
@@ -899,6 +911,19 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 		return nil
 	}
 	return c.materializeJoinRows(dependencies, driving, rows)
+}
+
+// bindTransactionFullTextOverlay lets the next execution's search over rows
+// re-read by primary key see the transaction's staged text. A transaction
+// with nothing staged parses against its snapshot alone.
+func (s *stmt) bindTransactionFullTextOverlay(state *txTable) {
+	if state.snapshot == nil || !s.query.UsesFullText() {
+		return
+	}
+	if state.truncated || state.writes.count() != 0 ||
+		(state.readCut != nil && !state.readCut.FullOwnership()) {
+		s.conn.exec.BindPointFullTextOverlay(state)
+	}
 }
 
 func (c *conn) pointSnapshotSource(
