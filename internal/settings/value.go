@@ -287,3 +287,38 @@ func (s *Setting) BaseText(v Value) string {
 	}
 	return v.Text
 }
+
+// SQLHint returns the PostgreSQL hint, if any.
+func (e *Error) SQLHint() string { return e.Hint }
+
+// SQLStateConfigurationLimitExceeded is PostgreSQL's configuration_limit_exceeded,
+// the code of temp_file_limit and of every operator limit that has no more
+// specific PostgreSQL code.
+const SQLStateConfigurationLimitExceeded = "53400"
+
+// LimitError reports work refused because it would exceed an operator limit.
+// What names the quantity, as in PostgreSQL's "temporary file size exceeds
+// temp_file_limit (1024kB)".
+type LimitError struct {
+	What    string
+	Setting string
+	Limit   string
+	Code    string
+}
+
+func (e *LimitError) Error() string {
+	return e.What + " exceeds " + e.Setting + " (" + e.Limit + ")"
+}
+
+// SQLState returns the error's code, 53400 unless set.
+func (e *LimitError) SQLState() string {
+	if e.Code == "" {
+		return SQLStateConfigurationLimitExceeded
+	}
+	return e.Code
+}
+
+// Exceeded builds the LimitError for setting s at limit n (in s's unit).
+func (s *Setting) Exceeded(what string, n int64) *LimitError {
+	return &LimitError{What: what, Setting: s.Name, Limit: s.FormatInt(n)}
+}

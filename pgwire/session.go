@@ -1494,6 +1494,9 @@ func (s *session) negotiate(body []byte) error {
 	if err := s.admitRoleConnection(); err != nil {
 		return err
 	}
+	if err := s.checkStartupPrivileges(); err != nil {
+		return err
+	}
 	// The bound first, so a stale policy is never live with a bound the
 	// backend has not accepted.
 	if err := s.applyReadStaleness(s.readStaleness); err != nil {
@@ -2811,9 +2814,16 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 			tag: "SHOW",
 		}
 		for canonical, p := range parameters {
+			if p.setting != nil && p.setting.Flags&settings.FlagNoShowAll != 0 {
+				continue
+			}
 			value := s.params[canonical]
+			desc := p.why
+			if p.setting != nil {
+				desc = p.setting.Short
+			}
 			result.rows = append(result.rows, []*string{
-				strPtr(canonical), strPtr(value), strPtr(p.why),
+				strPtr(canonical), strPtr(value), strPtr(desc),
 			})
 		}
 		sortRowsByFirstColumn(result.rows)
@@ -4420,6 +4430,9 @@ func (s *session) applySet(cmd setCommand) error {
 	}
 	setting, err := resolveSettable(cmd.name)
 	if err != nil {
+		return err
+	}
+	if err := s.settingPrivilege(setting.p); err != nil {
 		return err
 	}
 	canonical, p := setting.name, setting.p

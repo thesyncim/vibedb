@@ -807,3 +807,25 @@ func (s *postgresSession) ConnectionLimit() int {
 	}
 	return int(role.ConnLimit)
 }
+
+// IsSuperuser implements pgwire.BackendSessionSuperuser for the session's
+// current role. Without roles, the single user is the administrator.
+func (s *postgresSession) IsSuperuser() bool {
+	if s == nil || s.backend == nil || !s.backend.rbacEnabled() {
+		return true
+	}
+	return s.backend.rbacManager().compiled.Load().IsSuperuser(s.activeRole)
+}
+
+// SettingCatalog implements pgwire.BackendSettingCatalog for
+// pg_db_role_setting.
+func (s *postgresSession) SettingCatalog(ctx context.Context) (settings.Catalog, error) {
+	if s == nil || s.backend == nil || !s.backend.rbacEnabled() {
+		return settings.Catalog{}, nil
+	}
+	compiled, err := s.backend.rbacManager().sync(ctx)
+	if err != nil {
+		return settings.Catalog{}, err
+	}
+	return compiled.Snapshot().Settings, nil
+}

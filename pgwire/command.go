@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/settings"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -1107,6 +1108,10 @@ type parameter struct {
 	// fixed marks a parameter PostgreSQL defines as internal: SHOW reports
 	// it and SET and RESET are refused with 55P02.
 	fixed bool
+	// setting is the registry definition of this parameter: its type,
+	// context, category and description for pg_settings, and the privilege
+	// SET needs. See registry.go.
+	setting *settings.Setting
 	// why records the argument that makes ignoring this parameter safe. It is a
 	// field rather than a comment because the table is the place someone will
 	// look when adding an entry, and "why is it safe to ignore this one" is the

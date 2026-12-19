@@ -86,6 +86,10 @@ var definitions = []Setting{
 		Category: catPreset, Short: "Shows whether datetimes are integer based."},
 	{Name: "server_encoding", Kind: KindString, Context: ContextInternal, Default: "UTF8",
 		Category: catPreset, Short: "Shows the server (database) character set encoding."},
+	{Name: "server_version", Kind: KindString, Context: ContextInternal, Flags: FlagReport, Default: "16.0",
+		Category: catPreset, Short: "Shows the server version."},
+	{Name: "server_version_num", Kind: KindInt, Context: ContextInternal, Default: "160000", Min: 0, Max: maxIntSetting,
+		Category: catPreset, Short: "Shows the server version as an integer."},
 
 	// VibeDB.
 	{Name: "vibedb.copy_chunk_rows", Kind: KindInt, Context: ContextUser, Default: "0", Min: 0, Max: 100000,

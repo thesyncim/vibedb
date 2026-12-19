@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -110,6 +111,21 @@ func TestPGWireSettingDefaultsAcrossGateways(t *testing.T) {
 		if got := show(bob, name); got != want {
 			t.Errorf("bob SHOW %s = %q, want %q", name, got, want)
 		}
+	}
+	// pg_settings reports the base-unit value, its unit and where it came from.
+	for _, tc := range []struct{ name, want string }{
+		{"statement_timeout", "[statement_timeout 9000 ms database user user]"},
+		{"idle_session_timeout", "[idle_session_timeout 7200000 ms database user]"},
+		{"work_mem", "[work_mem 65536 kB default user]"},
+	} {
+		rows := wireRows(t, bob.query(t, `SELECT name, setting, unit, source, context FROM pg_settings WHERE name = '`+tc.name+`'`))
+		if len(rows) != 1 || fmt.Sprint(rows[0]) != tc.want {
+			t.Errorf("pg_settings %s = %v, want %s", tc.name, rows, tc.want)
+		}
+	}
+	drs := wireRows(t, bob.query(t, `SELECT setdatabase, setrole, setconfig FROM pg_db_role_setting`))
+	if fmt.Sprint(drs) != "[[ bob {lock_timeout=3s,myapp.tenant=acme}] [app  {idle_session_timeout=2h}] [app bob {statement_timeout=9s}]]" {
+		t.Errorf("pg_db_role_setting = %v", drs)
 	}
 	// SET overrides for the session; RESET returns to the catalog default.
 	wireRequireOK(t, bob.query(t, `SET statement_timeout = '1min'`), 'I')
