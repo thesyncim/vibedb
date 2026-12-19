@@ -167,10 +167,11 @@ hash index. Rows are written with `pwrite` and read through a read-only
 mapping whose resident pages are released as reads accumulate, so a
 transaction of any size runs in about the same memory as a small one:
 
-| 1M rows, one table, 200-byte rows | Spill file | Heap | Peak RSS before / after commit |
+| One table, 200-byte rows (1M unless noted) | Spill file | Heap | Peak RSS before / after commit |
 | --- | --- | --- | --- |
 | heap write set | none | 354 MiB | 481 / 554 MiB |
-| spilled | 373 MiB | 0.8 MiB | 64 / 102 MiB |
+| spilled, 1M rows | 381 MiB | 0.8 MiB | 66 / 105 MiB |
+| spilled, 4M rows | 1533 MiB | 0.8 MiB | 78 / 109 MiB |
 
 Sampled while rows are written, resident memory stays between 35 and
 40 MiB from 50k rows up to 4M rows. These measurements cover inserts into
