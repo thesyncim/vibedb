@@ -1,5 +1,7 @@
 # Contributing to VibeDB
 
+[Overview](README.md) · [Documentation](docs/README.md) · [Development guides](docs/development/README.md)
+
 Show what changes for the caller. Include the smallest failing example,
 the expected result and the result after your change. For a bug fix, turn
 that example into a regression test. Update the guide where a reader
