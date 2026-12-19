@@ -1074,8 +1074,14 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		// The pin's state refuses the transition. It is never proposed, and
 		// it is named apart from a bound so the proposer re-reads the pin.
 		return ErrExecutionPinRefused
-	case plan.resultCode == ResultIndexConflict:
-		// A conditional mutation (compare-and-swap, put-if-absent, a unique
+	case plan.resultCode == ResultIndexConflict || ResultDataRefusal(plan.resultCode):
+		// A data refusal (an insert-only put of a present key, a unique,
+		// NOT NULL or type violation) is the same deterministic outcome
+		// against applied state as against an in-flight write, and every
+		// retry meets it again. Admit it so apply commits the refusal and the
+		// writer sees its SQLSTATE instead of a capacity bound.
+		//
+		// A conditional mutation (compare-and-swap, put-absent-or-equal, a unique
 		// global-index locator) that loses against applied state is a
 		// definite data outcome, not a capacity refusal. Admit it so apply
 		// commits the same IndexConflict completion it commits when the

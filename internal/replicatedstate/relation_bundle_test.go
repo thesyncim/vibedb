@@ -1894,3 +1894,41 @@ func TestLostCompareAndSwapAdmitsAsIndexConflict(t *testing.T) {
 		t.Fatalf("exact retry apply = %v", err)
 	}
 }
+
+// TestLostPutAbsentAdmitsAsKeyExists pins that an insert-only put of a key
+// already present in applied state is admitted and commits ResultKeyExists,
+// the same answer it gets when the competing insert is still in flight,
+// rather than being refused at admission as a capacity bound.
+func TestLostPutAbsentAdmitsAsKeyExists(t *testing.T) {
+	fixture := newRelationBundleFixture(t, false)
+	key := []byte("users/1")
+	first := []byte(`{"id":1,"v":1}`)
+	seed := fixture.command(t, 1, replication.RelationMutationBatch{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutAbsent, Key: key, Value: first,
+		}},
+	})
+	if err := fixture.machine.AdmitCommand(seed); err != nil {
+		t.Fatalf("admit seed: %v", err)
+	}
+	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seed); err != nil ||
+		bundleCompletionResult(t, fixture.machine, seed) != ResultApplied {
+		t.Fatalf("seed = %v", err)
+	}
+	lost := fixture.command(t, 2, replication.RelationMutationBatch{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPutAbsent, Key: key, Value: []byte(`{"id":1,"v":2}`),
+		}},
+	})
+	if err := fixture.machine.AdmitCommand(lost); err != nil {
+		t.Fatalf("admit lost put-absent = %v, want admitted", err)
+	}
+	if _, err := fixture.machine.ApplyNormal(normalMeta(4), lost); err != nil ||
+		bundleCompletionResult(t, fixture.machine, lost) != ResultKeyExists {
+		t.Fatalf("lost put-absent apply = %v", err)
+	}
+	if value, found, err := fixture.base.Table.AppendRaw(nil, key); err != nil || !found ||
+		!bytes.Equal(value, first) {
+		t.Fatalf("value after lost put-absent = %q found=%v err=%v", value, found, err)
+	}
+}
