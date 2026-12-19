@@ -33,7 +33,8 @@ source is remote. Keep another copy of the repository on a separate host.
 Give `Run` a dedicated session. For a live file database open one handle
 with `driver.Open` from `github.com/thesyncim/vibedb/sql/driver`. Create
 each worker's session with `NewSession(ctx)` on that handle. A second
-file open would compete for the writer lease.
+file open fails, because the first handle holds an exclusive lock on
+`<catalog>.lock`.
 
 ```go
 source := snapshot.Source{
@@ -53,17 +54,31 @@ writes instead. One session cannot run application queries during `Run`.
 
 | Source | How it captures data | What to check first |
 | --- | --- | --- |
-| Local file | Copies catalog, jobs, table files, recovery journals and transaction decisions under catalog and table locks. It hashes, replays and verifies the private copy after releasing locks. | Resolve unfinished jobs. Roles, grants and sequences prevent capture. On filesystems without cloning, writers can pause for a full copy. |
-| Memory | Writes primary-key tables into private durable files in bounded batches. | Synthetic keys, views, sequences and columnar tables are unsupported. |
-| Native remote or distributed | Reads declared tables in ordered pages inside one repeatable-read transaction. | Use a transactional gateway with one declared primary key per table, simple scalar columns, exact indexes and foreign keys. Generated columns, defaults and checks prevent export. |
+| Local file | Copies catalog, jobs, table files, recovery journals, transaction decisions, trigger functions and procedures under catalog and table locks. It hashes, replays and verifies the private copy after releasing locks. | Resolve unfinished jobs. Roles, grants, sequences, an open bulk load and a failed large-transaction commit prevent capture. On filesystems without cloning, writers can pause for a full copy. |
+| Memory | Writes primary-key tables into private durable files in bounded batches. | Needs at least one table. Synthetic keys, views, materialized views, sequences and columnar tables are unsupported. |
+| Native remote or distributed | Reads declared tables in ordered pages inside one repeatable-read transaction. | Use a transactional gateway with one declared single-column primary key per table, columns of type `TEXT`, `BIGINT`, `BOOLEAN` or `DOUBLE PRECISION`, exact indexes and foreign keys. Generated, identity and serial columns, defaults, checks, triggers, materialized views and columnar tables prevent export. |
+
+A refused capture names the reason and leaves `CURRENT` unchanged:
+
+| Error text | Source refused |
+| --- | --- |
+| `snapshot requires a standalone catalog without sequences or roles` | A local file with sequences, roles, grants or an open bulk load, or a database attached to a cluster. |
+| `expected in-memory tables without sequences or views` | A memory session with no tables, or with a sequence or view. |
+| `unsupported in-memory snapshot layout for "<table>"` | A memory table with a synthetic key, a materialized view or columnar storage. |
+| `unsupported portable schema` | A remote table with no primary key, a composite key, a check, a trigger, a materialized view or columnar storage. |
+| `unsupported portable column "<path>"` | A remote column that is generated, identity, serial, has a default, or has a specialised type such as `DATE`, `TIMESTAMP`, `UUID`, `BYTEA`, `NUMERIC` or `VECTOR`. |
+| `no visible tables to export` | A remote source with no tables. |
 
 A portable table export omits users, grants, job history, views, sequences
 and cluster placement. For a complete cluster recovery, use the
 [cluster backup procedure](../operations/backup-restore.md).
 
 Live captures publish a version 2 manifest. A local manifest includes
-the recovery journals for that version. Repeated local saves skip unchanged
-generations. Memory and portable exports rebuild files and may transfer
+the recovery journals for that version. `Run` with a non-zero interval
+checks a local session for changes first and returns the previous version
+when nothing changed. A second `Save` copies and verifies the whole
+database again, then lands on the same version when the content is
+identical. Memory and portable exports rebuild files and may transfer
 entire tables again.
 
 A version mirror sees only completed saves. Multiple updates can arrive
@@ -137,8 +152,10 @@ returns false for manual progress. `Follow` drains available records before
 waiting. Its interval controls idle polling on the publisher and retry
 delay on the mirror.
 
-The mirror streams one HTTPS response. Set a finite client timeout to
-detect silent partitions and handle transient failures in `Source.OnError`.
+The mirror streams one HTTPS response. Without a `Source.Client` the
+request times out after one hour. Supply a client with a shorter timeout
+to detect silent partitions sooner, and handle transient failures in
+`Source.OnError`.
 Keep callbacks short. When `Follow` returns, its work has stopped.
 
 A synchronous single-table journal append normally produces one hash-linked
@@ -151,5 +168,19 @@ schema or job changes and groups above the recovery journal size bound
 can force a new base snapshot. Reopening the publisher also takes a new
 snapshot. Use cursors at both ends. The snapshot CLI and `Source.Run`
 mirror base versions only.
+
+## Tests that pin this behaviour
+
+| Claim | Test |
+| --- | --- |
+| A save from a file, memory or remote source restores with the same rows, and a save inside an open transaction fails and leaves `CURRENT` unchanged. | `TestSnapshotLive` in [live_test.go](../../snapshot/live_test.go) |
+| A save taken while another session holds an uncommitted two-table transaction contains none of it. | `TestSnapshotLiveTransaction` |
+| An idle poll returns the same version, and each write or schema change produces a new one. | `TestSnapshotLivePoll` |
+| A restored clone still enforces its foreign keys. | `TestSnapshotForeignKeys` |
+| Memory and file clones keep triggers, and a remote export refuses them. | `TestTriggerSnapshot` in [trigger_test.go](../../snapshot/trigger_test.go) |
+| A corrupt journal frame is neither accepted nor restored. | `TestJournalCorruption` in [cursor_test.go](../../snapshot/cursor_test.go) |
+| Writes to two tables between observations arrive as one delta on the same base. | `TestJournalMultipleTables` |
+| Each two-table transaction restores with both tables' rows, without a new base. | `TestJournalTransaction` |
+| A torn catch-up response is not applied. | `TestJournalCatchUpTornResponse` in [catch_up_test.go](../../snapshot/catch_up_test.go) |
 
 See [snapshot](../../snapshot/) for the Go implementation.
