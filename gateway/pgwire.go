@@ -258,16 +258,20 @@ type postgresSession struct {
 	explicitTx, autocommitTx *DistributedTxWorkspace
 	// Native clients enforce one open cursor, so a scalar execution can
 	// borrow this session's buffers. Wire portals retain separate lifetimes.
-	exclusive           bool
-	scalarExec          *query.Exec
-	scalarGraph         query.GraphBinding
-	liveGraphs          *liveGraphCatalog
-	graph               query.GraphReader
-	backend             *PostgreSQLBackend
-	authority           serviceauthz.Authority
-	capabilities        serviceauthz.Capability
-	database            string
-	sessionUser         string
+	exclusive    bool
+	scalarExec   *query.Exec
+	scalarGraph  query.GraphBinding
+	liveGraphs   *liveGraphCatalog
+	graph        query.GraphReader
+	backend      *PostgreSQLBackend
+	authority    serviceauthz.Authority
+	capabilities serviceauthz.Capability
+	database     string
+	sessionUser  string
+	// txWriteKeys and txWriteBytes are the session's per-transaction write
+	// limits; zero is unlimited.
+	txWriteKeys         int64
+	txWriteBytes        int64
 	loginRole           string
 	activeRole          string
 	state               driver.SessionState
@@ -528,6 +532,7 @@ func (s *postgresSession) beginStandaloneTx(ctx context.Context, opts driver.TxO
 	if s.autocommitTx == nil {
 		s.autocommitTx = new(DistributedTxWorkspace)
 	}
+	s.applyWriteLimits(&opts)
 	return s.backend.Executor.BeginDistributedTxInto(ctx, s.backend.DistributedTxn, opts, s.autocommitTx)
 }
 
@@ -539,6 +544,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 		if s.explicitTx == nil {
 			s.explicitTx = new(DistributedTxWorkspace)
 		}
+		s.applyWriteLimits(&options)
 		dtx, err := s.backend.Executor.BeginDistributedTxInto(ctx, s.backend.DistributedTxn, options, s.explicitTx)
 		if err != nil {
 			return err
