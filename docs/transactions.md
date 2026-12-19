@@ -266,9 +266,11 @@ streamed commit restarts instead of reading history the gateway did
 not keep. Each page is one consensus round, so a large commit takes
 time in proportion to its size. Expiry follows progress, not age: the
 coordinator aborts a transaction only after it makes no progress for
-the idle timeout (five minutes by default), every operation restarts
-that window, and a running statement or commit is never cut off. There
-is no total-lifetime limit.
+the idle timeout (five minutes by default). Only time with nothing in
+flight counts: a statement (DML, `MERGE`, or a query until its cursor
+is released), a read, scan or lock call, and a commit all hold the
+window open however long they run, even between transaction calls, and
+each restarts it when it ends. There is no total-lifetime limit.
 
 See the staging formats ([records](../sql/driver/staged_commit.go),
 [spill stage](../sql/driver/tx_stage.go)) and their crash tests

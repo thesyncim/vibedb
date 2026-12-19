@@ -197,6 +197,7 @@ func (t *InteractiveTxn) AcquireRowLocks(
 	waitMode RowLockWaitMode,
 	waitTimeout time.Duration,
 ) (RowLockResult, error) {
+	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return RowLockResult{}, err
 	}
@@ -308,6 +309,7 @@ func (t *InteractiveTxn) AcquireRowLocks(
 // acquired after sinceLockLogLen (preserving any lock already held by an earlier
 // statement in this transaction).
 func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogLen int, groupID uint64, keys [][]byte) error {
+	defer t.exitOp(t.enterOp())
 	if len(keys) == 0 {
 		return nil
 	}
@@ -370,6 +372,7 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 // RenewRowLocks refreshes row-lock leases across all shard groups currently locked
 // by this transaction. Returns false if any locked shard reports the lease was lost.
 func (t *InteractiveTxn) RenewRowLocks(ctx context.Context, leaseTTL time.Duration) (bool, error) {
+	defer t.exitOp(t.enterOp())
 	if t == nil {
 		return true, nil
 	}
@@ -405,6 +408,7 @@ func (t *InteractiveTxn) RenewRowLocks(ctx context.Context, leaseTTL time.Durati
 // VerifyRowLocks verifies that all currently locked keys across every locked shard
 // group remain actively held by this transaction on each shard leader.
 func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
+	defer t.exitOp(t.enterOp())
 	if t == nil {
 		return true, nil
 	}
@@ -1128,6 +1132,7 @@ func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint6
 // pessimistic row locks to implement READ COMMITTED re-evaluation and
 // REPEATABLE READ/SERIALIZABLE concurrent-update detection.
 func (t *InteractiveTxn) ReadLatest(ctx context.Context, groupID uint64, key []byte) (value []byte, found bool, versionTS hlc.Timestamp, err error) {
+	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, false, hlc.Timestamp{}, err
 	}

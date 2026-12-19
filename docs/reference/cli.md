@@ -428,7 +428,7 @@ Runtime options stay in effect when `SIGHUP` reloads the manifest.
 | `-max-memory-bytes` | unset | Defaults to 90% of a finite cgroup limit. Zero disables the watermark and [node memory plan](limits.md#process-memory-and-file-descriptors). |
 | `-disk-min-free-bytes` / `-disk-watermark-path` | `268435456` / manifest data and WAL roots | Refuse new work below this many free bytes on the sampled filesystem. Soft pressure starts at twice the floor. Zero disables the byte floor. `-min-free-disk-bytes` is a legacy alias. |
 | `-disk-soft-pressure-pct` / `-disk-hard-reserve-pct` | `85` / `92` | Filesystem use, in percent, that starts soft pressure and the hard reserve. Zero disables that check. |
-| `-distributed-txn-idle-timeout` | `5m` | Abort an interactive distributed transaction that makes no progress for this long. Every operation restarts the window and a running statement or commit is never cut off, so there is no total-lifetime limit. Zero disables. |
+| `-distributed-txn-idle-timeout` | `5m` | Abort an interactive distributed transaction that has no statement, call or commit in flight for this long. Each one restarts the window when it ends; there is no total-lifetime limit. Zero disables. |
 | `-pg-statement-timeout` / `-pg-idle-in-transaction-timeout` | `0` / `0` | Defaults for new PostgreSQL sessions. Zero disables. |
 | `-stat-statements-max` | `5000` | Distinct SQL fingerprints kept in `/debug/v1/stat_statements` |
 | `-peer-observability-endpoint` | none | Peer base URL for `?cluster=true` fan-out. Repeat or separate with commas. |
