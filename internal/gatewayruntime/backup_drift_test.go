@@ -205,8 +205,9 @@ func TestBackupCatalogDriftExhaustsBudgetWithNamedError(t *testing.T) {
 	cluster := &driftTestCluster{t: t, catalog: driftTestCatalog(t, 9, 13), ownershipEpoch: 13, moveOnExport: 1 << 10}
 	_, err = runDriftBackup(t, cluster, repository)
 	if !errors.Is(err, gateway.ErrBackupCatalogDrift) || cluster.exports != gatewayBackupCatalogAttempts ||
-		!strings.Contains(err.Error(), "cut ownership epoch 14 schema generation 1") ||
-		!strings.Contains(err.Error(), "catalog route ownership epoch 13") {
+		!strings.Contains(err.Error(), "cut ownership epoch 16 schema generation 1") ||
+		!strings.Contains(err.Error(), "catalog route ownership epoch 15") ||
+		!strings.HasSuffix(err.Error(), "(3 attempts exhausted)") || strings.Contains(err.Error(), "\n") {
 		t.Fatalf("exports=%d err=%v", cluster.exports, err)
 	}
 	if cluster.record != nil || repository.Stats().Backups != 0 {

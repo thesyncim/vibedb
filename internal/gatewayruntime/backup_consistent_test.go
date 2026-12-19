@@ -696,6 +696,7 @@ func TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp(t *tes
 	})
 	t.Run("bounded", func(t *testing.T) {
 		resolver, catalog, err := run(t, "refusal-bounded", gatewayConsistentRefusalAttempts, hlc.Timestamp{})
+		requireSingleLineReasonFirst(t, err, clusterbackup.ErrConsistentTimestampNotClosed)
 		if !errors.Is(err, clusterbackup.ErrConsistentTimestampNotClosed) ||
 			resolver.exports != gatewayConsistentRefusalAttempts || catalog.record != nil {
 			t.Fatalf("err=%v exports=%d submitted=%v", err, resolver.exports, catalog.record != nil)
@@ -703,8 +704,18 @@ func TestGatewayConsistentBackupRetriesTransientRefusalsAtAFreshTimestamp(t *tes
 	})
 	t.Run("explicit timestamp is not moved", func(t *testing.T) {
 		resolver, catalog, err := run(t, "refusal-explicit", 1, t2)
+		requireSingleLineReasonFirst(t, err, clusterbackup.ErrConsistentTimestampNotClosed)
 		if !errors.Is(err, clusterbackup.ErrConsistentTimestampNotClosed) || resolver.exports != 1 || catalog.record != nil {
 			t.Fatalf("err=%v exports=%d submitted=%v", err, resolver.exports, catalog.record != nil)
 		}
 	})
+}
+
+// requireSingleLineReasonFirst pins that a backup refusal reads as one line
+// that starts with its cause, the way the CLI prints it.
+func requireSingleLineReasonFirst(t *testing.T, err, reason error) {
+	t.Helper()
+	if err == nil || strings.Contains(err.Error(), "\n") || !strings.HasPrefix(err.Error(), reason.Error()) {
+		t.Fatalf("refusal %q, want one line starting with %q", err, reason)
+	}
 }
