@@ -205,7 +205,7 @@ func (v *spillVec[T]) reset(keep int) {
 
 // Key bytes already live in the workspace arena. Keep only the nonzero
 // hash and ordinal in the heap prefix, comparing the original bytes on
-// every hash match. A spill transfers the same pairs without reading keys.
+// every hash match. Only the overflow goes to disk, avoiding a rewrite of the heap prefix.
 type keySlot struct {
 	hash uint64
 	ord  int
@@ -221,23 +221,22 @@ func (x *keyIndex) active() bool { return x.used != 0 || x.idx != nil }
 
 func (x *keyIndex) find(key []byte, keyOf func(int) []byte) (int, bool) {
 	h := wsKeyHash(key)
-	if x.idx != nil {
-		ord, ok := x.idx.Find(h, func(ord uint64) bool {
-			return bytes.Equal(keyOf(int(ord)), key)
-		})
-		return int(ord), ok
-	}
-	if x.used == 0 {
-		return 0, false
-	}
-	mask := len(x.slots) - 1
-	for i := int(h) & mask; x.slots[i].hash != 0; i = (i + 1) & mask {
-		slot := x.slots[i]
-		if slot.hash == h && bytes.Equal(keyOf(slot.ord), key) {
-			return slot.ord, true
+	if x.used != 0 {
+		mask := len(x.slots) - 1
+		for i := int(h) & mask; x.slots[i].hash != 0; i = (i + 1) & mask {
+			slot := x.slots[i]
+			if slot.hash == h && bytes.Equal(keyOf(slot.ord), key) {
+				return slot.ord, true
+			}
 		}
 	}
-	return 0, false
+	if x.idx == nil {
+		return 0, false
+	}
+	ord, ok := x.idx.Find(h, func(ord uint64) bool {
+		return bytes.Equal(keyOf(int(ord)), key)
+	})
+	return int(ord), ok
 }
 
 func (x *keyIndex) place(slot keySlot) {
@@ -272,31 +271,27 @@ func (x *keyIndex) insert(ws *txnWorkspace, key []byte, ord int) error {
 	if err != nil {
 		return err
 	}
-	idx := spill.NewIndex(sp.file)
-	for _, slot := range x.slots {
-		if slot.hash != 0 {
-			if err := idx.Insert(slot.hash, uint64(slot.ord)); err != nil {
-				return err
-			}
-		}
-	}
-	x.slots, x.used, x.idx = nil, 0, idx
+	x.idx = spill.NewIndex(sp.file)
 	return x.idx.Insert(h, uint64(ord))
 }
 
 func (x *keyIndex) remove(key []byte, ord int) error {
 	h := wsKeyHash(key)
-	if x.idx != nil {
+	if !x.removeHeap(h, ord) && x.idx != nil {
 		return x.idx.Delete(h, uint64(ord))
 	}
+	return nil
+}
+
+func (x *keyIndex) removeHeap(h uint64, ord int) bool {
 	if x.used == 0 {
-		return nil
+		return false
 	}
 	mask := len(x.slots) - 1
 	hole := int(h) & mask
 	for x.slots[hole] != (keySlot{h, ord}) {
 		if x.slots[hole].hash == 0 {
-			return nil
+			return false
 		}
 		hole = (hole + 1) & mask
 	}
@@ -311,7 +306,7 @@ func (x *keyIndex) remove(key []byte, ord int) error {
 	}
 	x.slots[hole] = keySlot{}
 	x.used--
-	return nil
+	return true
 }
 
 func (x *keyIndex) reset() {

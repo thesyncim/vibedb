@@ -170,3 +170,39 @@ func TestKeyIndexCollisionRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyIndexRollbackAcrossSpill(t *testing.T) {
+	if !spill.Supported {
+		t.Skip("requires spill support")
+	}
+	ws := txnWorkspace{scratchDir: t.TempDir()}
+	defer ws.reset()
+	var idx keyIndex
+	key := func(n int) []byte { return binary.LittleEndian.AppendUint64(nil, uint64(n)) }
+	for i := range wsSpillEntries + 2 {
+		if err := idx.insert(&ws, key(i), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if idx.used != wsSpillEntries || idx.idx.Len() != 2 {
+		t.Fatal("spill rewrote the heap prefix")
+	}
+	for i := wsSpillEntries + 1; i >= wsSpillEntries-2; i-- {
+		if err := idx.remove(key(i), i); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := idx.find(key(i), key); ok {
+			t.Fatalf("removed key %d is visible", i)
+		}
+	}
+	for i := wsSpillEntries - 2; i < wsSpillEntries+2; i++ {
+		if err := idx.insert(&ws, key(i), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := wsSpillEntries - 3; i < wsSpillEntries+2; i++ {
+		if got, ok := idx.find(key(i), key); !ok || got != i {
+			t.Fatalf("key %d resolved to %d (%v)", i, got, ok)
+		}
+	}
+}
