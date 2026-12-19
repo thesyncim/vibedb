@@ -616,6 +616,8 @@ type prepared struct {
 	notify *notifyCommand
 	// pgNotify is the decoded SELECT pg_notify(...) command.
 	pgNotify *pgNotifyCommand
+	// settingCalls is the decoded set_config / current_setting list.
+	settingCalls []settingCall
 	// cols is the RowDescription, empty for a statement that returns no rows.
 	cols []column
 	// tag is the CommandComplete tag for a statement with no row count.
@@ -1612,11 +1614,11 @@ func (s *session) startupParameter(name, value string) error {
 		"bytea_output", "search_path":
 		// Fall through to the shared policy below.
 	}
-	canonical, p, ok := lookupParameter(name)
-	if !ok {
-		e := unsupportedParameter(name)
-		return fatal(e.code, e.message).withHint(e.hint)
+	setting, refusal := resolveSettable(name)
+	if refusal != nil {
+		return fatal(refusal.code, refusal.message).withHint(refusal.hint).withDetail(refusal.detail)
 	}
+	canonical, p := setting.name, setting.p
 	if p.check != nil {
 		if err := p.check(value); err != nil {
 			return fatal(sqlstateInvalidParameterValue, err.Error())
@@ -2222,7 +2224,7 @@ func (s *session) runSimple(text string) error {
 	p.session, p.stmt = s, stmt
 	defer func() { p.release(); *p = portal{} }()
 	if (stmt.runtime != nil && stmt.runtime.NumParams() != 0) ||
-		(stmt.kind == kindPGNotify && stmt.wireParams != 0) {
+		((stmt.kind == kindPGNotify || stmt.kind == kindSettingSelect) && stmt.wireParams != 0) {
 		return newError(sqlstateSyntaxError,
 			"a statement with placeholders cannot be run through the simple query "+
 				"protocol; use Parse and Bind, which every client library exposes")
@@ -2429,6 +2431,25 @@ func (s *session) prepare(
 				}
 			}
 			p.cols = []column{{name: pgCmd.alias, typ: typeVoid}}
+			p.tag = "SELECT 1"
+			return p, nil
+		}
+		if calls, wireParams, ok, err := parseSettingSelectCancelable(text, s.cancelCheck); err != nil {
+			return nil, s.backendError(err, text)
+		} else if ok {
+			p.kind = kindSettingSelect
+			p.settingCalls = calls
+			p.wireParams = wireParams
+			if wireParams > 0 {
+				p.paramTypes = make([]sqldriver.ParamType, wireParams)
+				for i := range p.paramTypes {
+					p.paramTypes[i] = sqldriver.ParamTypeText
+				}
+			}
+			p.cols = make([]column, len(calls))
+			for i, call := range calls {
+				p.cols[i] = column{name: call.alias, typ: typeText}
+			}
 			p.tag = "SELECT 1"
 			return p, nil
 		}
@@ -2874,6 +2895,12 @@ func (s *session) execute(p *portal, limit int32) error {
 		if err := s.resetReadSettings(); err != nil {
 			return err
 		}
+		// DISCARD ALL includes RESET ALL, which also empties custom
+		// placeholders, so a pooled connection carries no setting from its
+		// previous borrower.
+		if err := s.applySet(setCommand{all: true, reset: true}); err != nil {
+			return err
+		}
 		s.discardAll()
 		_ = s.takeCancel()
 		s.w.commandComplete(stmt.tag)
@@ -2915,6 +2942,9 @@ func (s *session) execute(p *portal, limit int32) error {
 
 	case stmt.kind == kindPGNotify:
 		return s.executePGNotify(p, limit)
+
+	case stmt.kind == kindSettingSelect:
+		return s.executeSettingSelect(p)
 
 	case stmt.fixed != nil:
 		return s.executeFixed(p, limit)
@@ -4600,13 +4630,9 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 	}
 	if fixed.eval != nil {
 		if p.discoveryRows == nil {
-			rows, err := fixed.eval()
-			if err != nil {
-				return err
-			}
 			p.discoveryRows = &fixedResult{
 				cols: fixed.cols,
-				rows: rows,
+				rows: fixed.eval(),
 				tag:  fixed.tag,
 			}
 		}

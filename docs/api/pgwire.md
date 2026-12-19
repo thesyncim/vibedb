@@ -220,8 +220,9 @@ Inspect session options with `SHOW`, change them with `SET`, and use
 
 | Settings | Effect |
 | --- | --- |
-| `search_path`, `client_encoding`, `server_encoding` | Require the public namespace and UTF8 |
-| `standard_conforming_strings`, `integer_datetimes` | Must stay on |
+| `search_path`, `client_encoding` | Require the public namespace and UTF8 |
+| `standard_conforming_strings` | Must stay on |
+| `server_version`, `server_version_num`, `server_encoding`, `integer_datetimes` | Read-only. `SET` returns `55P02`. |
 | `hnsw.ef_search`, `ivfflat.probes` | Search width and probe count for approximate vector searches |
 | `pg_trgm.similarity_threshold`, `pg_trgm.word_similarity_threshold` | Trigram match thresholds |
 | `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `client_min_messages` | Compatibility values and labels. Do not rely on these to change query results. |
@@ -246,10 +247,11 @@ Custom dotted parameters work as in PostgreSQL, for example
 `current_setting` of an unset name returns `42704`, or `NULL` when its
 second argument is true. A malformed name, or one under a prefix the
 server reserves (`vibedb`, `hnsw`, `pg_trgm`, `ivfflat`, `sparsevec`),
-returns `42602`. The wire server evaluates `current_setting` and
-`set_config` when they make up a `SELECT` list with literal arguments.
-In other expressions, or with bound parameters, they do not read
-session parameters.
+returns `42602`. The wire server evaluates `current_setting` and `set_config` when they
+make up the whole `SELECT` list, with literal or bound arguments. Other
+argument expressions return `0A000`. Inside other queries,
+`current_setting` does not read session parameters. `DISCARD ALL`
+empties custom parameters along with `RESET ALL`.
 
 ### Writes on the cluster endpoint
 

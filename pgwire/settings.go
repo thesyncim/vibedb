@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -230,4 +231,210 @@ func (s *session) setConfig(name string, value *string, isLocal bool) (*string, 
 		return nil, err
 	}
 	return s.currentSetting(name, false)
+}
+
+// settingCall is one set_config(name, value, is_local) or
+// current_setting(name [, missing_ok]) item of a SELECT list. Arguments are
+// literals, NULL, TRUE/FALSE or bound parameters, resolved at Execute.
+type settingCall struct {
+	setConfig bool
+	args      []pgNotifyArg
+	alias     string
+}
+
+// parseSettingSelectCancelable recognizes SELECT followed by one or more
+// [pg_catalog.]set_config / current_setting calls, each optionally aliased.
+// It is how clients carry session state (PostgREST sends one SELECT of
+// several set_config calls with bound values), so every call runs at Execute
+// against the session's parameter registry. A list naming these functions
+// with an argument this server cannot evaluate is refused rather than left
+// to the SQL engine, whose set_config only echoes its value.
+func parseSettingSelectCancelable(
+	src string,
+	check func() error,
+) (calls []settingCall, wireParams int, recognized bool, err error) {
+	s := newScanner(src, check)
+	defer func() {
+		if s.cancelErr != nil {
+			calls, wireParams, recognized, err = nil, 0, false, s.cancelErr
+		}
+	}()
+	if !strings.EqualFold(s.word(), "SELECT") {
+		return nil, 0, false, nil
+	}
+	nextPositional := 0
+	sawDollar, sawQ := false, false
+	for {
+		word := s.word()
+		if strings.EqualFold(word, "pg_catalog") && s.symbol('.') {
+			word = s.word()
+		}
+		var call settingCall
+		switch {
+		case strings.EqualFold(word, "set_config"):
+			call.setConfig, call.alias = true, "set_config"
+		case strings.EqualFold(word, "current_setting"):
+			call.alias = "current_setting"
+		default:
+			return nil, 0, false, nil
+		}
+		if !s.symbol('(') {
+			return nil, 0, false, nil
+		}
+		for {
+			arg, dollar, q, ok := parseSettingArg(&s, &nextPositional)
+			if !ok {
+				return nil, 0, true, newError(sqlstateFeatureNotSupported,
+					call.alias+" arguments must be literals, NULL, TRUE, FALSE or bound parameters")
+			}
+			sawDollar, sawQ = sawDollar || dollar, sawQ || q
+			if arg.isParam && arg.param > wireParams {
+				wireParams = arg.param
+			}
+			call.args = append(call.args, arg)
+			if !s.symbol(',') {
+				break
+			}
+		}
+		if !s.symbol(')') {
+			return nil, 0, false, nil
+		}
+		if call.setConfig && len(call.args) != 3 ||
+			!call.setConfig && len(call.args) != 1 && len(call.args) != 2 {
+			return nil, 0, true, newError(sqlstateUndefinedFunction,
+				fmt.Sprintf("function %s with %d arguments does not exist", call.alias, len(call.args)))
+		}
+		if alias, ok := parseAlias(&s); ok {
+			call.alias = alias
+		}
+		calls = append(calls, call)
+		if len(calls) > maxResultColumns {
+			return nil, 0, true, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+				"a SELECT list may hold at most %d columns", maxResultColumns))
+		}
+		if !s.symbol(',') {
+			break
+		}
+	}
+	if !s.atEnd() {
+		return nil, 0, false, nil
+	}
+	if sawDollar && sawQ {
+		return nil, 0, true, errMixedPlaceholders
+	}
+	return calls, wireParams, true, nil
+}
+
+// parseSettingArg reads one argument: a string literal, NULL, TRUE, FALSE,
+// $n or ?, with an optional string cast.
+func parseSettingArg(s *scanner, nextPositional *int) (arg pgNotifyArg, dollar, q, ok bool) {
+	s.skip()
+	if s.cancelErr != nil || s.pos >= len(s.src) {
+		return pgNotifyArg{}, false, false, false
+	}
+	switch c := s.src[s.pos]; {
+	case c == '\'':
+		lit, ok := s.quoted()
+		if !ok {
+			return pgNotifyArg{}, false, false, false
+		}
+		arg = pgNotifyArg{literal: lit}
+	case c == '$':
+		s.pos++
+		num, ok := s.number()
+		idx, err := strconv.Atoi(num)
+		if !ok || err != nil || idx <= 0 || idx > maxParameters {
+			return pgNotifyArg{}, false, false, false
+		}
+		arg, dollar = pgNotifyArg{isParam: true, param: idx}, true
+	case c == '?':
+		s.pos++
+		*nextPositional++
+		arg, q = pgNotifyArg{isParam: true, param: *nextPositional}, true
+	default:
+		switch w := s.word(); {
+		case strings.EqualFold(w, "NULL"):
+			arg = pgNotifyArg{isNull: true}
+		case strings.EqualFold(w, "TRUE"), strings.EqualFold(w, "FALSE"):
+			arg = pgNotifyArg{literal: strings.ToLower(w)}
+		default:
+			return pgNotifyArg{}, false, false, false
+		}
+	}
+	if err := skipOptionalPGNotifyCast(s); err != nil {
+		return pgNotifyArg{}, false, false, false
+	}
+	return arg, dollar, q, true
+}
+
+// executeSettingSelect evaluates a set_config / current_setting list left to
+// right, as PostgreSQL evaluates a target list, and returns its one row.
+func (s *session) executeSettingSelect(p *portal) error {
+	if s.takeCancel() {
+		return s.queryCanceledError()
+	}
+	stmt := p.stmt
+	if p.row == 0 {
+		values := make([]*string, len(stmt.settingCalls))
+		for i, call := range stmt.settingCalls {
+			args := make([]*string, len(call.args))
+			for j, arg := range call.args {
+				v, null, err := resolvePGNotifyArg(arg, p.wireArgs)
+				if err != nil {
+					return err
+				}
+				if !null {
+					args[j] = &v
+				}
+			}
+			value, err := s.evalSettingCall(call.setConfig, args)
+			if err != nil {
+				return err
+			}
+			values[i] = value
+		}
+		if err := s.w.fixedRow(stmt.cols, values, p.formats); err != nil {
+			return err
+		}
+		p.row = 1
+	}
+	_ = s.takeCancel()
+	s.w.commandComplete(stmt.tag)
+	return nil
+}
+
+func (s *session) evalSettingCall(setConfig bool, args []*string) (*string, error) {
+	boolArg := func(v *string) (bool, error) {
+		if v == nil {
+			return false, nil
+		}
+		on, ok := parseBoolSetting(strings.TrimSpace(*v))
+		if !ok {
+			return false, newError(sqlstateInvalidTextRepresentation,
+				fmt.Sprintf("invalid input syntax for type boolean: %q", *v))
+		}
+		return on, nil
+	}
+	if setConfig {
+		if args[0] == nil {
+			return nil, newError(sqlstateNullValueNotAllowed, "SET requires parameter name")
+		}
+		isLocal, err := boolArg(args[2])
+		if err != nil {
+			return nil, err
+		}
+		return s.setConfig(*args[0], args[1], isLocal)
+	}
+	// current_setting is strict: a NULL argument yields NULL.
+	if args[0] == nil || len(args) == 2 && args[1] == nil {
+		return nil, nil
+	}
+	missingOK := false
+	if len(args) == 2 {
+		var err error
+		if missingOK, err = boolArg(args[1]); err != nil {
+			return nil, err
+		}
+	}
+	return s.currentSetting(*args[0], missingOK)
 }

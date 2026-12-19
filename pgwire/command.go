@@ -76,6 +76,9 @@ const (
 	kindUnlisten
 	kindNotify
 	kindPGNotify
+	// kindSettingSelect is a SELECT whose list is set_config and
+	// current_setting calls (settings.go).
+	kindSettingSelect
 	// kindUnknown is a leading token that is not a statement keyword at all,
 	// which is a syntax error rather than a missing feature.
 	kindUnknown
@@ -1608,13 +1611,13 @@ func parseBoolSetting(value string) (on, ok bool) {
 	return false, false
 }
 
-// parseSet decodes "SET [SESSION|LOCAL] name [=|TO] value" and its two special
-// forms, SET TIME ZONE and SET NAMES.
+// parseSet decodes "SET [SESSION|LOCAL] name [=|TO] value" and PostgreSQL's
+// special forms: SET TIME ZONE, SET NAMES, SET SCHEMA, SET XML OPTION, SET
+// [LOCAL] TRANSACTION and SET SESSION CHARACTERISTICS. SET SESSION
+// AUTHORIZATION and SET CONSTRAINTS are refused as unsupported features.
 //
-// SESSION and LOCAL are both recognized syntactically. Outside a transaction
-// either spelling changes the session setting. SET and RESET are refused while
-// a transaction is active, so this adapter does not claim transaction-local
-// setting semantics.
+// SET LOCAL lasts until the end of the transaction block; outside one it
+// warns and changes nothing (see applySet).
 
 func parseSetCancelable(
 	src string,
@@ -1640,16 +1643,46 @@ func parseSetCancelable(
 			}
 			return parseSetTransactionModes(&s, true)
 		}
+		if strings.EqualFold(s.peekWord(), "AUTHORIZATION") {
+			return setCommand{}, newError(sqlstateFeatureNotSupported,
+				"SET SESSION AUTHORIZATION is not supported").
+				withHint("use SET ROLE to change the active role")
+		}
 	case strings.EqualFold(next, "LOCAL"):
 		local = true
 		s.word()
+	case strings.EqualFold(next, "CONSTRAINTS"):
+		return setCommand{}, newError(sqlstateFeatureNotSupported,
+			"SET CONSTRAINTS is not supported: constraints are not deferrable")
 	}
 	name := s.parameterName()
 	if name == "" {
 		return setCommand{}, newError(sqlstateSyntaxError, "SET requires a parameter name")
 	}
-	if strings.EqualFold(name, "TRANSACTION") && !local {
+	if strings.EqualFold(name, "TRANSACTION") {
+		// SET LOCAL TRANSACTION is SET TRANSACTION: its modes are
+		// transaction-scoped either way.
 		return parseSetTransactionModes(&s, false)
+	}
+	// SET SCHEMA 'name' is search_path, and SET XML OPTION is xmloption.
+	if strings.EqualFold(name, "SCHEMA") {
+		value, ok := s.rest()
+		if !ok || value == "" {
+			return setCommand{}, newError(sqlstateSyntaxError, "SET SCHEMA requires a schema name")
+		}
+		value, err = unquoteCancelable(value, check)
+		if err != nil {
+			return setCommand{}, err
+		}
+		return setCommand{name: "search_path", value: value, local: local}, nil
+	}
+	if strings.EqualFold(name, "XML") && strings.EqualFold(s.peekWord(), "OPTION") {
+		s.word()
+		value := s.word()
+		if !s.atEnd() || !strings.EqualFold(value, "DOCUMENT") && !strings.EqualFold(value, "CONTENT") {
+			return setCommand{}, newError(sqlstateSyntaxError, "SET XML OPTION requires DOCUMENT or CONTENT")
+		}
+		return setCommand{name: "xmloption", value: strings.ToLower(value), local: local}, nil
 	}
 	// SET TIME ZONE and SET NAMES are PostgreSQL's two spellings that do not
 	// name their parameter directly. Clients do send them.
@@ -1903,7 +1936,7 @@ type fixedResult struct {
 	// pg_cancel_backend, pg_terminate_backend) MUST use eval so Parse/Describe
 	// and malformed queries never trigger side effects and repeated Executions
 	// of a prepared statement re-run the function.
-	eval func() ([][]*string, error)
+	eval func() [][]*string
 	cols []column
 	rows [][]*string
 	// tag is the CommandComplete tag, which for a fixed result is always one of
@@ -1933,10 +1966,7 @@ type shimColumn struct {
 	name  string
 	value *string
 	eval  func() *string
-	// evalErr is eval for a function that can fail at Execute time, such as
-	// current_setting of an undefined parameter.
-	evalErr func() (*string, error)
-	typ     columnType
+	typ   columnType
 }
 
 // parseFixedSelect recognizes a SELECT with no FROM whose every item is a
@@ -1966,7 +1996,7 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 	}
 	var cols []column
 	var row []*string
-	var evals []shimColumn
+	var evals []func() *string
 	hasEval := false
 	for {
 		col, ok := fn.parseShimItem(&s)
@@ -1989,8 +2019,8 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		}
 		cols = append(cols, column{name: col.name, typ: col.typ})
 		row = append(row, col.value)
-		evals = append(evals, col)
-		if col.eval != nil || col.evalErr != nil {
+		evals = append(evals, col.eval)
+		if col.eval != nil {
 			hasEval = true
 		}
 		if !s.symbol(',') {
@@ -2005,22 +2035,15 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		colEvals := evals
 		return fixedResult{
 			cols: cols,
-			eval: func() ([][]*string, error) {
+			eval: func() [][]*string {
 				out := make([]*string, len(baseRow))
 				copy(out, baseRow)
-				for i, col := range colEvals {
-					switch {
-					case col.evalErr != nil:
-						v, err := col.evalErr()
-						if err != nil {
-							return nil, err
-						}
-						out[i] = v
-					case col.eval != nil:
-						out[i] = col.eval()
+				for i, ev := range colEvals {
+					if ev != nil {
+						out[i] = ev()
 					}
 				}
-				return [][]*string{out}, nil
+				return [][]*string{out}
 			},
 			tag: "SELECT 1",
 		}, true, nil
@@ -2030,88 +2053,6 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 		rows: [][]*string{row},
 		tag:  "SELECT 1",
 	}, true, nil
-}
-
-// parseSettingFunction recognizes current_setting(name [, missing_ok]) and
-// set_config(name, value, is_local) with literal arguments. Both read and
-// write the session's run-time parameter registry when the statement
-// executes, never at Parse, so a prepared set_config takes effect on each
-// Execute. Any other argument shape falls through to the SQL front end.
-func (fn shimFunctions) parseSettingFunction(s *scanner, name string) (shimColumn, bool) {
-	if !s.symbol('(') {
-		return shimColumn{}, false
-	}
-	var args []*string
-	for {
-		arg, ok := parseShimLiteralArg(s)
-		if !ok {
-			return shimColumn{}, false
-		}
-		args = append(args, arg)
-		if !s.symbol(',') {
-			break
-		}
-	}
-	if !s.symbol(')') {
-		return shimColumn{}, false
-	}
-	session := fn.session
-	boolArg := func(v *string) (bool, error) {
-		if v == nil {
-			return false, nil
-		}
-		on, ok := parseBoolSetting(strings.TrimSpace(*v))
-		if !ok {
-			return false, newError(sqlstateInvalidTextRepresentation,
-				fmt.Sprintf("invalid input syntax for type boolean: %q", *v))
-		}
-		return on, nil
-	}
-	switch {
-	case name == "current_setting" && (len(args) == 1 || len(args) == 2):
-		return shimColumn{name: name, typ: typeText, evalErr: func() (*string, error) {
-			if args[0] == nil || len(args) == 2 && args[1] == nil {
-				return nil, nil
-			}
-			missingOK := false
-			if len(args) == 2 {
-				var err error
-				if missingOK, err = boolArg(args[1]); err != nil {
-					return nil, err
-				}
-			}
-			return session.currentSetting(*args[0], missingOK)
-		}}, true
-	case name == "set_config" && len(args) == 3:
-		return shimColumn{name: name, typ: typeText, evalErr: func() (*string, error) {
-			if args[0] == nil {
-				return nil, newError(sqlstateNullValueNotAllowed, "SET requires parameter name")
-			}
-			isLocal, err := boolArg(args[2])
-			if err != nil {
-				return nil, err
-			}
-			return session.setConfig(*args[0], args[1], isLocal)
-		}}, true
-	}
-	return shimColumn{}, false
-}
-
-// parseShimLiteralArg reads one literal function argument: a quoted string,
-// NULL, TRUE or FALSE. A nil result is SQL NULL.
-func parseShimLiteralArg(s *scanner) (*string, bool) {
-	if str, ok := s.quoted(); ok {
-		v := str
-		return &v, true
-	}
-	switch word := s.word(); {
-	case strings.EqualFold(word, "null"):
-		return nil, true
-	case strings.EqualFold(word, "true"), strings.EqualFold(word, "false"):
-		v := strings.ToLower(word)
-		return &v, true
-	}
-	return nil, false
 }
 
 // parseShimItem recognizes one select-list item.
@@ -2178,9 +2119,6 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	case strings.EqualFold(word, "current_catalog"):
 		v := fn.database
 		return shimColumn{name: "current_catalog", value: &v, typ: typeText}, true
-	}
-	if fn.session != nil && (strings.EqualFold(word, "current_setting") || strings.EqualFold(word, "set_config")) {
-		return fn.parseSettingFunction(s, strings.ToLower(word))
 	}
 	if strings.EqualFold(word, "vibedb_cancel_job") && fn.session != nil && s.symbol('(') {
 		lit, ok := s.number()

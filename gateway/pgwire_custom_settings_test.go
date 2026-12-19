@@ -16,6 +16,9 @@ type settingStep struct {
 	code    string
 	message string
 	value   string
+	// params, when non-nil, runs the statement through Parse/Bind/Execute
+	// with these text parameters.
+	params []string
 }
 
 const settingNull = "<null>"
@@ -92,6 +95,29 @@ func TestPostgreSQLCustomSettingsMatchPostgres(t *testing.T) {
 			val(`SELECT pg_catalog.set_config('search_path', '', false)`, ""),
 			fail(`SELECT set_config('nosuch', 'x', false)`, "42704", `unrecognized configuration parameter "nosuch"`),
 		}},
+		{"bound_parameters_and_lists", []settingStep{
+			{sql: `SELECT set_config('foo.p', $1, false)`, params: []string{"bound"}, value: "bound"},
+			val(`SHOW foo.p`, "bound"),
+			{sql: `SELECT set_config($1, $2, false)`, params: []string{"foo.q", "q"}, value: "q"},
+			{sql: `SELECT current_setting($1)`, params: []string{"foo.q"}, value: "q"},
+			ok(`BEGIN`),
+			{sql: `SELECT set_config('foo.a', $1, true) AS a, pg_catalog.set_config('foo.b', $2, true) AS b`, params: []string{"1", "2"}},
+			val(`SELECT current_setting('foo.b')`, "2"),
+			ok(`COMMIT`),
+			val(`SHOW foo.b`, ""),
+			fail(`SELECT set_config('foo.c', upper('x'), false)`, "0A000", "set_config arguments must be literals, NULL, TRUE, FALSE or bound parameters"),
+		}},
+		{"discard_all_resets_placeholders", []settingStep{
+			ok(`SET app.tenant = 'acme'`), ok(`DISCARD ALL`), val(`SHOW app.tenant`, ""),
+		}},
+		{"special_set_forms", []settingStep{
+			ok(`SET SCHEMA 'public'`), val(`SHOW search_path`, "public"),
+			ok(`SET XML OPTION DOCUMENT`), val(`SHOW xmloption`, "document"),
+			ok(`BEGIN`), ok(`SET LOCAL TRANSACTION ISOLATION LEVEL SERIALIZABLE`),
+			val(`SHOW transaction_isolation`, "serializable"), ok(`ROLLBACK`),
+			fail(`SET SESSION AUTHORIZATION someone`, "0A000", "SET SESSION AUTHORIZATION is not supported"),
+			fail(`SET CONSTRAINTS ALL DEFERRED`, "0A000", "SET CONSTRAINTS is not supported: constraints are not deferrable"),
+		}},
 		{"server_version", []settingStep{
 			val(`SHOW server_version`, "16.0"), val(`SHOW server_version_num`, "160000"),
 			val(`SELECT current_setting('server_version')`, "16.0"),
@@ -125,7 +151,12 @@ func TestPostgreSQLCustomSettingsMatchPostgres(t *testing.T) {
 				t.Run(c.name, func(t *testing.T) {
 					session := openSQLDiagnosticWireSession(t, route.server)
 					for _, step := range c.steps {
-						messages := session.query(t, step.sql)
+						var messages map[byte][][]byte
+						if step.params != nil {
+							messages = session.extendedQuery(t, step.sql, step.params...)
+						} else {
+							messages = session.query(t, step.sql)
+						}
 						errs := messages['E']
 						if step.code != "" {
 							if len(errs) != 1 {
@@ -141,7 +172,8 @@ func TestPostgreSQLCustomSettingsMatchPostgres(t *testing.T) {
 							fields := setTransactionFields(errs[0])
 							t.Fatalf("%s: unexpected error %s %q", step.sql, fields['C'], fields['M'])
 						}
-						if step.value != "" || len(messages['D']) != 0 {
+						if step.value != "" || len(messages['D']) != 0 && len(messages['D'][0]) >= 2 &&
+							binary.BigEndian.Uint16(messages['D'][0][:2]) == 1 {
 							if got := settingSingleValue(t, step.sql, messages); got != step.value {
 								t.Fatalf("%s = %q, want %q", step.sql, got, step.value)
 							}

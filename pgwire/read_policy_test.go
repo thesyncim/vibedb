@@ -500,8 +500,9 @@ func TestReadPolicyStartupParameter(t *testing.T) {
 		code    string
 	}{
 		{backend, "eventual", "vibedb.read_policy", sqlstateInvalidParameterValue},
-		{backend, "strong", "vibedb.other", sqlstateFeatureNotSupported},
-		{backend, "strong", "foo.bar", sqlstateFeatureNotSupported},
+		// vibedb is a reserved prefix; a custom foo.bar is a placeholder,
+		// accepted at startup as in PostgreSQL.
+		{backend, "strong", "vibedb.other", sqlstateInvalidName},
 		{backend, "100ms", "vibedb.read_staleness", sqlstateInvalidParameterValue},
 		{backend, "0", "vibedb.read_staleness", sqlstateInvalidParameterValue},
 		{backend, "-1s", "vibedb.read_staleness", sqlstateInvalidParameterValue},
