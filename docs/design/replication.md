@@ -30,7 +30,10 @@ so the simulator can reproduce an election without waiting for wall time.
 
 Those limits bound what one group's Raft buffers can hold as leader: the
 64 MiB uncommitted tail, one 4 MiB committed batch and a full 8 MiB window
-to each of two followers, 84 MiB in all (`GroupWorstCaseBytes`).
+to each of two followers, 84 MiB in all (`GroupWorstCaseBytes`). The node
+memory plan does not reserve that figure. It charges 512 KiB when a group
+opens (`GroupBaseBytes`) and then the proposal batches a group actually
+holds, against the [Raft share](../reference/limits.md#where-memory-goes).
 
 ## Execution lanes and runtime
 
