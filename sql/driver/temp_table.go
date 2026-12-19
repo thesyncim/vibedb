@@ -1615,6 +1615,9 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 			addUnique([]string{string(col.Path.AppendPointer(nil))})
 		}
 	}
+	if len(ct.Excludes) != 0 {
+		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "EXCLUDE constraints on temporary or memory tables are not supported")
+	}
 	for _, uq := range ct.UniqueConstraints {
 		paths := make([]string, 0, len(uq))
 		for _, p := range uq {
@@ -2428,6 +2431,17 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		return result{}, nil
 
 	case sqlast.AlterAddConstraint:
+		if alt != nil && len(alt.PrimaryKey) > 0 {
+			return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "adding a primary key to a temporary or memory table is not supported")
+		}
+		if alt != nil && alt.Exclude != nil {
+			return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "EXCLUDE constraints on temporary or memory tables are not supported")
+		}
+		if alt != nil && len(alt.UniqueColumns) > 0 {
+			if err := addTempUniqueConstraint(next, bare, alt.NewName, alt.UniqueColumns); err != nil {
+				return nil, err
+			}
+		}
 		if alt != nil && alt.ForeignKey != nil {
 			if err := c.addMemoryForeignKey(ctx, next, bare, *alt.ForeignKey); err != nil {
 				return nil, err
@@ -2557,6 +2571,20 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 }
 
 // --- Temp DML ----------------------------------------------------------------
+
+// addTempUniqueConstraint adds a unique index to next, a private table clone,
+// after checking that its rows hold no duplicate.
+func addTempUniqueConstraint(next *tempTable, bare, name string, cols []*sqlast.PathExpr) error {
+	idx, err := uniqueConstraintIndex(bare, name, cols, next.meta)
+	if err != nil {
+		return err
+	}
+	if err := validateTempUniqueIndexOverDocs(next, []indexMeta{idx}, &next.rows); err != nil {
+		return err
+	}
+	next.meta.Indexes = append(next.meta.Indexes, idx)
+	return nil
+}
 
 func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *memoryRows) error {
 	compiled, err := compileUniqueIndexes(indexes)

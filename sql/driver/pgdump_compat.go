@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -615,6 +616,42 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 }
 
 // addUniqueConstraintLockedContext handles ALTER TABLE ... ADD [CONSTRAINT name] UNIQUE (cols...).
+// uniqueConstraintIndex returns the unique index that ALTER TABLE ... ADD
+// [CONSTRAINT name] UNIQUE (cols) adds to a table with meta. An unnamed
+// constraint is named <table>_<columns>_key, with a numeric suffix if an
+// index already has that name, as in PostgreSQL.
+func uniqueConstraintIndex(tableName, constraintName string, cols []*sqlast.PathExpr, meta *tableMeta) (indexMeta, error) {
+	if len(cols) == 0 {
+		return indexMeta{}, fmt.Errorf("%w: UNIQUE constraint requires at least one column", ErrInvalidTableDefinition)
+	}
+	paths := make([]string, len(cols))
+	colNames := make([]string, len(cols))
+	for i, p := range cols {
+		if p == nil {
+			return indexMeta{}, fmt.Errorf("%w: invalid UNIQUE column", ErrInvalidTableDefinition)
+		}
+		paths[i] = string(p.AppendPointer(nil))
+		if !columnExistsInTableMeta(meta, paths[i]) {
+			return indexMeta{}, fmt.Errorf("%w: column %q named in key does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(paths[i], "/"))
+		}
+		colNames[i] = columnNameFromPointer(paths[i])
+	}
+	taken := func(name string) bool {
+		return slices.ContainsFunc(meta.Indexes, func(idx indexMeta) bool { return idx.Name == name })
+	}
+	name := constraintName
+	if name == "" {
+		base := fmt.Sprintf("%s_%s_key", tableName, strings.Join(colNames, "_"))
+		name = base
+		for suffix := 1; taken(name); suffix++ {
+			name = fmt.Sprintf("%s%d", base, suffix)
+		}
+	} else if taken(name) {
+		return indexMeta{}, fmt.Errorf("%w: %q", ErrIndexExists, name)
+	}
+	return indexMeta{Name: name, Paths: paths, Unique: true}, nil
+}
+
 func (d *database) addUniqueConstraintLockedContext(
 	ctx context.Context,
 	tableName string,
@@ -625,44 +662,13 @@ func (d *database) addUniqueConstraintLockedContext(
 	if !exists {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
-	if len(cols) == 0 {
-		return fmt.Errorf("%w: UNIQUE constraint requires at least one column", ErrInvalidTableDefinition)
-	}
-	paths := make([]string, len(cols))
-	colNames := make([]string, len(cols))
-	for i, p := range cols {
-		if p == nil {
-			return fmt.Errorf("%w: invalid UNIQUE column", ErrInvalidTableDefinition)
-		}
-		ptr := string(p.AppendPointer(nil))
-		paths[i] = ptr
-		colNames[i] = columnNameFromPointer(ptr)
-	}
-	idxName := constraintName
-	if idxName == "" {
-		base := fmt.Sprintf("%s_%s_key", tableName, strings.Join(colNames, "_"))
-		idxName = base
-		for suffix := 1; ; suffix++ {
-			dup := false
-			for _, existing := range t.meta.Indexes {
-				if existing.Name == idxName {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				break
-			}
-			idxName = fmt.Sprintf("%s%d", base, suffix)
-		}
-	}
-	if err := d.cluster.validateUniqueIndexLocality(tableName, idxName, paths); err != nil {
+	idx, err := uniqueConstraintIndex(tableName, constraintName, cols, t.meta)
+	if err != nil {
 		return err
 	}
-	for _, existing := range t.meta.Indexes {
-		if existing.Name == idxName {
-			return fmt.Errorf("%w: %q", ErrIndexExists, idxName)
-		}
+	idxName, paths := idx.Name, idx.Paths
+	if err := d.cluster.validateUniqueIndexLocality(tableName, idxName, paths); err != nil {
+		return err
 	}
 	def := query.IndexDefinition{
 		Table:  tableName,
