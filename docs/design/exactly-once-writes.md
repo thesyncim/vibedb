@@ -9,10 +9,13 @@ succeeded if other clients can also increment the counter.
 **Identify the attempt before sending it.** A retry needs evidence
 about that specific write.
 
-**Invariant.** One request identity has at most one outcome. Sending the
-same identity and bytes again returns that outcome and applies nothing a
-second time, whichever gateway receives it and however many leaders
-changed in between. The same identity with different bytes is refused.
+**Invariant.** One request identity has at most one outcome, and sending
+the same identity and bytes again never applies the write a second time,
+whichever gateway receives it and however many leaders changed in
+between. While the record is retained the retry resolves to the recorded
+commit or abort. After it is acknowledged and collected, the issuer's
+high-water mark rejects the retired sequence. The same identity with
+different bytes is refused.
 
 | Interface | What to keep | How to resolve a lost reply |
 | --- | --- | --- |
