@@ -2,8 +2,10 @@
 
 [Documentation](../README.md) / [Operations](README.md) · [Design](../design/README.md)
 
-A client can reach SQL even when a write cannot commit. Follow one key
-through the system and identify the first step that failed.
+Use this page when clients connect but a statement fails or hangs, and
+you need to find which layer refused it. A client can reach SQL even when
+a write cannot commit. Follow one key through the system and identify the
+first step that failed.
 
 1. Can the frontend read a current route from the catalog?
 2. Does the destination own that range at the requested epoch?
@@ -34,9 +36,17 @@ require a grant committed through the catalog.
 
 Two reachable voters out of three can elect a leader and commit. At
 two, the group cannot tolerate another failure. Below two, restore
-quorum or restore a backup. Never manufacture membership. With read
-authority enabled, a leader crash can delay election by up to five seconds
-while promises expire.
+quorum or restore a backup. Never manufacture membership. The
+[quorum table](node-failure.md#quorum-impact) gives the action for each
+count. With read authority enabled, a leader crash can delay election by
+up to five seconds, the longest grant a leader can hold, while promises
+expire.
+
+Every group runs with pre-vote and quorum checks on, so a partitioned
+voter cannot force an election and a leader that loses its majority steps
+down. Proposals are not forwarded: a follower refuses a write as not
+leader instead of passing it on. The tick, election and
+buffer settings are in [consensus configuration](../design/replication.md#consensus-configuration).
 
 Follow a replacement through these stages.
 
@@ -47,6 +57,13 @@ Follow a replacement through these stages.
    fences it. Verify that the final roster contains three voters.
 
 This sequence changes membership one step at a time without joint consensus.
+
+The gateway log names the step a move is waiting at. The steps are
+`await-leader`, `add-learner`, `create-snapshot-base`, `await-snapshot-install`,
+`await-catch-up`, `promote-voter`, `transfer-leader`, `advance-ownership`,
+`publish-catalog`, `await-catalog-drain`, `remove-source`,
+`refresh-catalog-fence` and `retire-source`. See
+[scaling](scaling.md) for the log line and what each wait means.
 
 ## Retries and outcome-unknown
 
