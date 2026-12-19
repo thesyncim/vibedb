@@ -27,7 +27,7 @@ func TestSQLScalarCastExactValuesRepresentationsAndLazyOwnership(t *testing.T) {
 	}
 	schema := statement.AppendSchema(nil)
 	wantTypes := []ValueType{TypeNumber, TypeBool, TypeBool, TypeString, TypeString, TypeString, TypeAny}
-	wantReps := []OutputRepresentation{OutputSQLNumber, OutputSQLBool, OutputSQLBool, OutputSQLText, OutputSQLText, OutputSQLText, OutputJSON}
+	wantReps := []OutputRepresentation{OutputSQLNumeric, OutputSQLBool, OutputSQLBool, OutputSQLText, OutputSQLText, OutputSQLText, OutputJSON}
 	if len(schema) != len(wantTypes) {
 		t.Fatalf("schema = %+v", schema)
 	}

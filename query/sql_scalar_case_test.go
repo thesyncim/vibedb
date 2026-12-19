@@ -25,7 +25,7 @@ func TestSQLScalarCaseSearchedSimpleNestedExactValuesAndSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	schema := statement.AppendSchema(nil)
-	if len(schema) != 4 || schema[0].Type != TypeNumber || schema[0].Representation != OutputSQLNumber ||
+	if len(schema) != 4 || schema[0].Type != TypeNumber || schema[0].Representation != OutputSQLNumeric ||
 		schema[1].Type != TypeString || schema[1].Representation != OutputSQLText ||
 		schema[2].Type != TypeNumber || schema[3].Type != TypeNumber {
 		t.Fatalf("CASE schema = %+v", schema)

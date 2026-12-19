@@ -172,7 +172,7 @@ func (p *Parser) resolvePaths() error {
 		}
 		if source, merged, ok := p.usingColumnSource(path); ok {
 			path.Source = source
-			path.MergedUsing = merged
+			path.MergedUsing = int32(merged)
 			continue
 		}
 		if !p.hasTableFunction() {

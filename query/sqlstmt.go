@@ -202,6 +202,19 @@ const (
 	ParameterTypeInvalid
 )
 
+// sqlType is the static SQL type a declared placeholder contributes to
+// operator resolution.
+func (t ParameterType) sqlType() sqlast.SQLType {
+	switch t {
+	case ParameterTypeBool:
+		return sqlast.SQLTypeBool
+	case ParameterTypeText, ParameterTypeVarchar, ParameterTypeName, ParameterTypeBPChar:
+		return sqlast.SQLTypeText
+	default:
+		return sqlast.SQLTypeUnknown
+	}
+}
+
 func (t ParameterType) String() string {
 	switch t {
 	case ParameterTypeUnspecified:

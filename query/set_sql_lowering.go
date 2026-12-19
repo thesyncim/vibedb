@@ -1066,7 +1066,7 @@ func setSQLKindForRepresentation(
 		return setSQLBoolType, true
 	case OutputSQLText, OutputSQLVarchar, OutputSQLName, OutputSQLBPChar:
 		return setSQLTextType, true
-	case OutputSQLNumber:
+	case OutputSQLNumber, OutputSQLInt2, OutputSQLInt4, OutputSQLInt8, OutputSQLNumeric, OutputSQLFloat8:
 		return setSQLNumberType, true
 	default:
 		return setSQLDynamicType, false
@@ -1078,7 +1078,10 @@ func setSQLRepresentationForColumn(
 ) (OutputRepresentation, bool) {
 	if column.representation != OutputJSON {
 		kind, ok := setSQLKindForRepresentation(column.representation)
-		if ok && kind == column.kind {
+		// A set column's exact numeric type is the common type of every
+		// branch; this resolver tracks only the category, so a number
+		// publishes the numeric category rather than one branch's width.
+		if ok && kind == column.kind && kind != setSQLNumberType {
 			return column.representation, true
 		}
 	}

@@ -64,7 +64,40 @@ const (
 	// OutputSQLNumber, each has an unambiguous PostgreSQL wire type.
 	OutputSQLInt8
 	OutputSQLFloat8
+	// OutputSQLInt2, OutputSQLInt4, and OutputSQLNumeric are the exact
+	// statically resolved types of computed numeric expressions: integer
+	// arithmetic keeps its operand width and numeric arithmetic is numeric.
+	// OutputSQLNumber remains the numeric category whose exact type is not
+	// statically known (a schemaless operand).
+	OutputSQLInt2
+	OutputSQLInt4
+	OutputSQLNumeric
 )
+
+// IsSQLNumber reports every representation whose cells are SQL numbers.
+func (o OutputRepresentation) IsSQLNumber() bool {
+	switch o {
+	case OutputSQLNumber, OutputSQLInt2, OutputSQLInt4, OutputSQLInt8, OutputSQLNumeric, OutputSQLFloat8:
+		return true
+	}
+	return false
+}
+
+// numericRepresentation publishes a statically typed numeric expression.
+func numericRepresentation(t sqlast.SQLType) OutputRepresentation {
+	switch t {
+	case sqlast.SQLTypeInt2:
+		return OutputSQLInt2
+	case sqlast.SQLTypeInt4:
+		return OutputSQLInt4
+	case sqlast.SQLTypeInt8, sqlast.SQLTypeInteger:
+		return OutputSQLInt8
+	case sqlast.SQLTypeNumeric:
+		return OutputSQLNumeric
+	default:
+		return OutputSQLNumber
+	}
+}
 
 // OutputColumn is cold result-schema metadata. Ordinal is the stable column ID
 // used by the typed result batch; Header is its display spelling.

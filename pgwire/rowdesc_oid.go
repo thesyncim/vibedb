@@ -1181,14 +1181,14 @@ func sourceForPath(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqlast.P
 		return nil
 	}
 	srcIdx := p.Source
-	if p.MergedUsing > 0 && p.MergedUsing < len(sel.From) {
-		joinKind := sel.From[p.MergedUsing].Join
+	if merged := int(p.MergedUsing); merged > 0 && merged < len(sel.From) {
+		joinKind := sel.From[merged].Join
 		if joinKind == sqlast.JoinFull {
 			// FULL JOIN ... USING (col) produces COALESCE(left.col, right.col).
 			return nil
 		}
 		if joinKind == sqlast.JoinRight {
-			srcIdx = p.MergedUsing
+			srcIdx = merged
 		}
 	}
 	if srcIdx < 0 || srcIdx >= len(sources) {

@@ -560,7 +560,7 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 		if len(segments) == 0 {
 			return prepared, fmt.Errorf("query: merged USING path has no name")
 		}
-		prepared.column = j.findMerged(path.MergedUsing, segments[0].Key)
+		prepared.column = j.findMerged(int(path.MergedUsing), segments[0].Key)
 		if prepared.column < 0 {
 			return prepared, fmt.Errorf(
 				"query: merged USING column %q is not prepared", segments[0].Key,

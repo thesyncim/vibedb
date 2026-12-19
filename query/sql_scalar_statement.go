@@ -106,6 +106,12 @@ type statementScalarNode struct {
 	isTimestamp       bool
 	timestampKind     sqlast.TimestampTypeKind
 	subqueryIndex     int32
+	// sqlType is the node's static SQL type, resolved at compile time from
+	// literal spellings, cast targets, catalog-bound path types, and
+	// PostgreSQL's operator result rules. Arithmetic semantics follow it,
+	// never the runtime value: an integer-typed / truncates and an
+	// integer-typed result is range checked against its width.
+	sqlType sqlast.SQLType
 }
 
 type statementScalarDependencySpec struct {
@@ -606,7 +612,7 @@ func outputRepresentationValueType(
 		return TypeBool, true
 	case OutputSQLText, OutputSQLVarchar, OutputSQLName, OutputSQLBPChar:
 		return TypeString, true
-	case OutputSQLNumber:
+	case OutputSQLNumber, OutputSQLInt2, OutputSQLInt4, OutputSQLInt8, OutputSQLNumeric, OutputSQLFloat8:
 		return TypeNumber, true
 	default:
 		return TypeAny, false
@@ -751,6 +757,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarLiteral, operand: expr.Value, pos: expr.Pos,
 			representation: representation,
+			sqlType:        r.literalType(s, expr.Value),
 		})
 	case sqlast.ScalarNull:
 		r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarNull, pos: expr.Pos})
@@ -764,10 +771,15 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarUnary, op: expr.Op, left: left, right: -1, pos: expr.Pos,
+			sqlType: sqlast.NegateType(r.nodes[left].sqlType),
 		})
 	case sqlast.ScalarBinary:
 		if expr.Op.Conditional() {
-			return r.compileConditional(s, expr)
+			root, err := r.compileConditional(s, expr)
+			if err == nil {
+				r.nodes[root].sqlType = sqlast.ScalarType(expr)
+			}
+			return root, err
 		}
 		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() &&
 			expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
@@ -821,9 +833,14 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		case sqlast.ScalarDivide:
 			isInterval = r.nodes[left].isInterval
 		}
+		var sqlType sqlast.SQLType
+		if _, arithmetic := decimalOperation(expr.Op); arithmetic && !isInterval && tsKind == sqlast.TimestampTypeNone {
+			sqlType = sqlast.ArithmeticType(r.nodes[left].sqlType, r.nodes[right].sqlType)
+		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarBinary, op: expr.Op, left: left, right: right, pos: expr.Pos,
 			isJSON: isJSON, isInterval: isInterval, isTimestamp: tsKind != sqlast.TimestampTypeNone, timestampKind: tsKind,
+			sqlType: sqlType,
 		})
 	case sqlast.ScalarCast:
 		if expr.Cast > sqlast.ScalarCastVector {
@@ -831,7 +848,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		if expr.TypedConstant && expr.Cast == sqlast.ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandNumber {
 			// The parser already validated width and normalized the integer.
-			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarLiteral, cast: expr.Cast, operand: expr.Left.Value, pos: expr.Pos, representation: OutputSQLNumber})
+			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarLiteral, cast: expr.Cast, operand: expr.Left.Value, pos: expr.Pos, representation: OutputSQLNumber, sqlType: sqlast.CastType(expr.Cast, expr.CastHint)})
 			break
 		}
 		castTSKind := expr.CastHint.TimestampTypeKind()
@@ -845,6 +862,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			r.nodes = append(r.nodes, statementScalarNode{
 				kind: statementScalarLiteral, cast: expr.Cast,
 				operand: operand, pos: expr.Pos, representation: representation,
+				sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
 				isJSON:        expr.Cast == sqlast.ScalarCastJSON,
 				isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 				isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
@@ -858,13 +876,18 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarCast, cast: expr.Cast, left: left, right: -1, pos: expr.Pos,
+			sqlType:       sqlast.CastType(expr.Cast, expr.CastHint),
 			isJSON:        expr.Cast == sqlast.ScalarCastJSON,
 			isInterval:    expr.CastHint == sqlast.ScalarCastHintInterval,
 			isTimestamp:   castTSKind != sqlast.TimestampTypeNone,
 			timestampKind: castTSKind,
 		})
 	case sqlast.ScalarCase:
-		return r.compileCase(s, expr)
+		root, err := r.compileCase(s, expr)
+		if err == nil {
+			r.nodes[root].sqlType = sqlast.ScalarType(expr)
+		}
+		return root, err
 	case sqlast.ScalarScore:
 		// The ==> slot and the hidden text column resolve after ==> slots
 		// are numbered; until the score pass runs, dependency stays -1 so
@@ -1096,11 +1119,20 @@ func (r *statementScalar) compileDependency(
 }
 
 func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlast.AggKind, spec string, pos int) int32 {
+	var pathType sqlast.SQLType
+	if path != nil {
+		pathType = path.Type
+	}
+	sqlType := pathType
+	if agg != sqlast.AggNone {
+		sqlType = sqlast.AggregateType(agg, pathType)
+	}
 	for i := range r.deps {
 		dep := &r.deps[i]
 		if dep.agg == agg && dep.spec == spec {
 			r.nodes = append(r.nodes, statementScalarNode{
 				kind: statementScalarDependency, dependency: int32(i), right: -1, pos: pos,
+				sqlType: sqlType,
 			})
 			return int32(len(r.nodes) - 1)
 		}
@@ -1111,6 +1143,7 @@ func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlas
 	}
 	r.nodes = append(r.nodes, statementScalarNode{
 		kind: statementScalarDependency, dependency: int32(len(r.deps) - 1), right: -1, pos: pos,
+		sqlType: sqlType,
 	})
 	return int32(len(r.nodes) - 1)
 }
@@ -1519,9 +1552,13 @@ func (r *statementScalar) appendSchema(dst []OutputColumn, names []string) []Out
 				tsKind = sqlast.TimestampTypeWithTZ
 			}
 		}
+		representation := r.nodeRepresentation(root)
+		if representation == OutputSQLNumber && root >= 0 && int(root) < len(r.nodes) {
+			representation = numericRepresentation(r.nodes[root].sqlType)
+		}
 		dst = append(dst, OutputColumn{
 			Header: names[i], Ordinal: uint32(i), Type: r.types[i],
-			Representation: r.nodeRepresentation(root),
+			Representation: representation,
 			IsTimestamp:    tsKind != sqlast.TimestampTypeNone,
 			TimestampKind:  tsKind,
 		})
@@ -1673,6 +1710,14 @@ func (r *statementScalar) evalNodes(
 			if left.value.kind != kindNumber {
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
 			}
+			if node.sqlType.IsBoundedInteger() {
+				v, err := evalIntegerNegate(node, left.value)
+				if err != nil {
+					return err
+				}
+				value.value = scalar{kind: kindNumber, isInt: true, ival: v}
+				break
+			}
 			if node.op == sqlast.ScalarPositive {
 				value = left
 				break
@@ -1821,6 +1866,16 @@ func (r *statementScalar) evalNodes(
 			if left.value.kind != kindNumber || right.value.kind != kindNumber {
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 			}
+			if node.sqlType.IsInteger() {
+				v, ok, err := evalIntegerBinary(node, left.value, right.value)
+				if err != nil {
+					return err
+				}
+				if ok {
+					value.value = scalar{kind: kindNumber, isInt: true, ival: v}
+					break
+				}
+			}
 			if left.value.isInt && right.value.isInt {
 				if fast, ok := evalInt64Binary(node.op, left.value.ival, right.value.ival); ok {
 					value.value = scalar{kind: kindNumber, isInt: true, ival: fast}
@@ -1830,6 +1885,9 @@ func (r *statementScalar) evalNodes(
 			op, ok := decimalOperation(node.op)
 			if !ok {
 				return fmt.Errorf("query: invalid scalar operation %d", node.op)
+			}
+			if op == sqlScalarDivide && node.sqlType.IsInteger() {
+				op = sqlScalarIntegerDivide
 			}
 			leftNum, rightNum := left.value.num, right.value.num
 			leftStart, leftEnd := -1, -1

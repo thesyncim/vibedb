@@ -137,6 +137,11 @@ func (d *sqlScalarDecimal) binary(
 			return dst, 0, &ScalarDivisionByZeroError{Pos: pos}
 		}
 		scale, err = d.modulo(pos, budget)
+	case sqlScalarIntegerDivide:
+		if d.b.Sign() == 0 {
+			return dst, 0, &ScalarDivisionByZeroError{Pos: pos}
+		}
+		scale, err = d.integerDivide(pos, budget)
 	default:
 		err = fmt.Errorf("query: invalid scalar arithmetic operation %d", op)
 	}
@@ -291,6 +296,31 @@ func (d *sqlScalarDecimal) modulo(pos int, budget *aggregateBudget) (int64, erro
 	}
 	d.result.Rem(&d.left, &d.right)
 	return scale, nil
+}
+
+// integerDivide is / over two arbitrary-width integers: the exact quotient
+// truncated toward zero, as every PostgreSQL integer division operator does.
+// Both operands are aligned to a common exponent, which cancels.
+func (d *sqlScalarDecimal) integerDivide(pos int, budget *aggregateBudget) (int64, error) {
+	scale := min(d.leftScale, d.rightScale)
+	leftShift, rightShift := d.leftScale-scale, d.rightScale-scale
+	need, ok := scalarAlignedNeed(&d.a, &d.b, leftShift, rightShift)
+	if !ok {
+		return 0, d.rangeError(pos, "division", math.MaxInt64, budget)
+	}
+	if err := d.reserve(need, pos, "division", budget); err != nil {
+		return 0, err
+	}
+	d.left.Set(&d.a)
+	d.right.Set(&d.b)
+	if err := d.mulPow10(&d.left, leftShift); err != nil {
+		return 0, d.rangeError(pos, "division", need, budget)
+	}
+	if err := d.mulPow10(&d.right, rightShift); err != nil {
+		return 0, d.rangeError(pos, "division", need, budget)
+	}
+	d.result.QuoRem(&d.left, &d.right, &d.rem)
+	return 0, nil
 }
 
 func (d *sqlScalarDecimal) divide(pos int, budget *aggregateBudget) (int64, error) {
@@ -571,6 +601,7 @@ const (
 	sqlScalarMultiply
 	sqlScalarDivide
 	sqlScalarModulo
+	sqlScalarIntegerDivide
 )
 
 func (o sqlScalarArithmeticOp) String() string {
@@ -581,7 +612,7 @@ func (o sqlScalarArithmeticOp) String() string {
 		return "subtraction"
 	case sqlScalarMultiply:
 		return "multiplication"
-	case sqlScalarDivide:
+	case sqlScalarDivide, sqlScalarIntegerDivide:
 		return "division"
 	default:
 		return "modulo"

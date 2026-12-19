@@ -280,6 +280,83 @@ func ValidateSQLPathComparisonDomains(source string, statement *sqlast.SelectStm
 }
 
 func (c *conn) declaredTimestampColumnKind(collection, pointer string) sqlast.TimestampTypeKind {
+	field := c.declaredSchemaField(collection, pointer)
+	if field == nil {
+		return sqlast.TimestampTypeNone
+	}
+	return sqlast.ClassifyTimestampSQLType(field.SQLType)
+}
+
+// declaredColumnSQLType is the static SQL type of a declared column, for
+// catalog-aware type binding. The engine stores every integer family
+// (SMALLINT, INTEGER, BIGINT, SERIAL) as one exact integer domain of
+// unbounded width (sqlast.SQLTypeInteger).
+// FLOAT, REAL, DOUBLE PRECISION, and NUMBER columns are float8; NUMERIC and
+// DECIMAL are numeric.
+func (c *conn) declaredColumnSQLType(collection, pointer string) sqlast.SQLType {
+	field := c.declaredSchemaField(collection, pointer)
+	if field == nil {
+		return sqlast.SQLTypeUnknown
+	}
+	if field.ExactNumeric || field.SQLType == "NUMERIC" {
+		return sqlast.SQLTypeNumeric
+	}
+	if field.SQLType != "" {
+		return sqlast.SQLTypeUnknown
+	}
+	switch store.SchemaType(field.Types) &^ store.SchemaNull {
+	case store.SchemaInteger:
+		return sqlast.SQLTypeInteger
+	case store.SchemaNumber:
+		return sqlast.SQLTypeFloat8
+	case store.SchemaBool:
+		return sqlast.SQLTypeBool
+	case store.SchemaString:
+		return sqlast.SQLTypeText
+	default:
+		return sqlast.SQLTypeUnknown
+	}
+}
+
+// bindStatementColumnTypes annotates the statement's paths with declared
+// column types so the query compiler resolves operators statically.
+func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statement) error {
+	if c == nil || (c.db == nil && c.temps == nil) || tree == nil {
+		return nil
+	}
+	if c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return err
+		}
+		defer c.db.mu.RUnlock()
+	}
+	column := c.declaredColumnSQLType
+	switch tree.Kind {
+	case sqlast.KindSelect:
+		sqlast.BindColumnTypes(tree.Select, column)
+	case sqlast.KindInsert:
+		if tree.Insert != nil {
+			sqlast.BindColumnTypes(tree.Insert.Source, column)
+			sqlast.BindColumnTypes(tree.Insert.Returning, column)
+		}
+	case sqlast.KindUpdate:
+		if tree.Update != nil {
+			sqlast.BindAssignmentTypes(tree.Update.Table, tree.Update.Assignments, column)
+			sqlast.BindColumnTypes(tree.Update.Filter, column)
+			sqlast.BindColumnTypes(tree.Update.Returning, column)
+		}
+	case sqlast.KindDelete:
+		if tree.Delete != nil {
+			sqlast.BindColumnTypes(tree.Delete.Filter, column)
+			sqlast.BindColumnTypes(tree.Delete.Returning, column)
+		}
+	}
+	return nil
+}
+
+// declaredSchemaField is the catalog field declaring pointer in collection,
+// or nil. The caller holds c.db.mu for reading.
+func (c *conn) declaredSchemaField(collection, pointer string) *schemaFieldMeta {
 	var meta *tableMeta
 	if tbl := c.lookupTempTable(collection); tbl != nil {
 		meta = tbl.meta
@@ -305,16 +382,14 @@ func (c *conn) declaredTimestampColumnKind(collection, pointer string) sqlast.Ti
 		}
 	}
 	if meta == nil || meta.Schema == nil {
-		return sqlast.TimestampTypeNone
+		return nil
 	}
 	for i := range meta.Schema.Fields {
-		field := &meta.Schema.Fields[i]
-		if field.Path != pointer {
-			continue
+		if meta.Schema.Fields[i].Path == pointer {
+			return &meta.Schema.Fields[i]
 		}
-		return sqlast.ClassifyTimestampSQLType(field.SQLType)
 	}
-	return sqlast.TimestampTypeNone
+	return nil
 }
 
 var errTimestampResolveTooComplex = errors.New("vibedb: timestamp predicate analysis exceeded complexity limit")

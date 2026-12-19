@@ -540,7 +540,7 @@ func TestSQLSetTypedSchemaPropagatesThroughDerivedAndCTE(t *testing.T) {
 	schema := mixed.AppendSchema(nil)
 	if len(schema) != 2 || schema[0].Type != TypeBool ||
 		schema[0].Representation != OutputSQLBool ||
-		schema[1].Representation != OutputSQLNumber {
+		schema[1].Representation != OutputSQLInt4 {
 		t.Fatalf("mixed propagated schema = %+v", schema)
 	}
 }

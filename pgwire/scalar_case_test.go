@@ -11,7 +11,7 @@ func TestScalarCaseRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 		FROM users WHERE id <= 2 ORDER BY id`)
 	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 3 || description[0].oid != oidText ||
-		description[1].oid != oidBool || description[2].oid != oidJSON {
+		description[1].oid != oidBool || description[2].oid != oidNumeric {
 		t.Fatalf("CASE RowDescription = %+v", description)
 	}
 	rows := rowsOf(t, messages)
