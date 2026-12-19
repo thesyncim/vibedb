@@ -13,6 +13,11 @@ to export a backup.
 | PostgreSQL endpoint | The listener authenticates clients. Check its TLS and login settings. |
 | Internal cluster service | Mutual TLS identifies the peer. The receiving service enforces its capabilities. |
 
+**Invariant.** A cluster service runs an operation only for a peer whose
+certificate proves a listed node identity and whose policy entry holds
+the capability that operation requires. Neither a network position nor a
+valid certificate without a grant is enough.
+
 For deployment precautions and private reporting see [Security](../../SECURITY.md).
 
 ## Trust model and transport (`servicetls`)
@@ -55,6 +60,50 @@ service identity.
 | `execution_pin` | Manage catalog records that protect work in progress |
 | `backup` | Export or stage a restore while the target remains closed |
 | `restore_activate` | Activate a prepared cluster once |
+
+### Read a policy
+
+`vibedb cluster policy show` prints the generation and one line per
+principal. This is the policy `vibedb cluster dev` wrote for a three-node
+cluster, with the node IDs shortened:
+
+```console
+$ vibedb cluster policy show --policy <root>/authorization-policy.vibejson
+generation=1 principals=7
+03c0… data_read,data_write,delegate,execution_pin,request_ledger,schema,topology,transaction_recovery
+1775… data_read,data_write
+52b5… data_read,data_write
+6278… data_read,data_write
+72ca… backup,data_read,data_write,delegate,execution_pin,membership,request_ledger,schema,topology,transaction_recovery
+9e1f… data_read,data_write
+bc83… data_read,data_write,delegate,execution_pin,request_ledger,schema,topology,transaction_recovery
+```
+
+The three storage identities and the client hold only data access. Two
+gateways can delegate and recover requests. One gateway, the controller,
+also holds `membership` and `backup`. No principal holds
+`restore_activate`.
+
+The file is a strict format. Keys, their order and the order of the
+capability names are fixed, and a file that departs from them is refused
+whole with `serviceauthz: invalid policy`. Capabilities must appear in
+this order: `data_read`, `data_write`, `schema`, `delegate`, `membership`,
+`topology`, `transaction_recovery`, `request_ledger`, `execution_pin`,
+`backup`, `restore_activate`.
+
+**Known defect:** `policy grant` and `policy revoke --capabilities` write
+the names in alphabetical order, so they fail whenever that differs from
+the order above:
+
+```console
+$ vibedb cluster policy grant --policy <path> --node-id <gateway id> --capabilities backup
+cluster policy grant: updated policy rejected by serviceauthz: serviceauthz: invalid policy
+```
+
+The command exits with status 1 and leaves the file unchanged. Adding
+`schema` to a principal that holds `data_read,data_write` succeeds
+(`generation=2 node_id=<id>`), because those three names sort the same
+way in both orders. `revoke --all` also succeeds.
 
 ### Example permissions
 
