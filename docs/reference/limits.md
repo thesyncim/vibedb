@@ -66,8 +66,11 @@ snapshots, control, topology and transaction recovery can still proceed.
 
 On a development cluster at the disk hard reserve, an autocommit `INSERT`
 over the PostgreSQL endpoint returns `53100` with `gateway: SQL request
-was not admitted by this invocation`, followed by `vibedb: resource
-watermark exceeded: disk free-space floor breached`.
+was not admitted by this invocation`, followed by `gateway: replicated
+shard refused the request: vibedb: resource watermark exceeded: disk
+free-space floor breached`. Later refusals in the same run can carry
+`vibedb: disk hard reserve headroom reached; rejecting user write to
+preserve emergency space for WAL, compaction, and deletes` instead.
 
 Inside `BEGIN`, the same `INSERT` reports `INSERT 0 1`, and `COMMIT`
 returns `53100` with the same disk message. Nothing was written.
@@ -180,7 +183,7 @@ can produce many runs even if the final result contains few rows.
 
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
-| File catalog or memory session | No row or table count limit per statement or transaction. On a file catalog, pending rows stay in memory until commit, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
+| File catalog or memory session | No row or table count limit per statement or transaction. On a file catalog, a table's pending rows move to a spill file beside the catalog past about 64 MiB. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
 | RF3 cluster | No per-table or per-shard row limit: a Raft group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). The gateway holds an interactive transaction's write set in memory, up to 65,536 read and written keys and 64 MiB of written data; the statement or default `COPY FROM STDIN` that would exceed it returns `54000` and commits nothing. On a development cluster, into a table with only a primary key, a `COPY` of 32,768 new rows committed and a longer one was refused at row 32,769 with `vibedb: transaction exceeds the table write-batch bound`. The bound counts each distinct key read and each key written (`recordReadLocked` in `internal/distributedtxn/interactive.go`), which here came to two per new row. | default |
 | Savepoints per transaction | 64 | hard |
 

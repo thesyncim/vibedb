@@ -14,7 +14,7 @@ as in `"a1"`.
 | Difference | What happens |
 | --- | --- |
 | Upsert target in memory | `ON CONFLICT` must name the primary key. On disk, a unique column also works. |
-| Dates and UUIDs | `DATE`, `TIME`, `UUID` and `INTERVAL` columns store text and accept any string. `TIMESTAMP` and `TIMESTAMPTZ` columns reject text that is not a timestamp. |
+| Dates and UUIDs | [Typed columns](#column-types) check input as PostgreSQL does but store the output text: `'January 5, 2024'` in a `DATE` column reads back as `2024-01-05`. Comparisons and ordering use text rules. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
 | Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |

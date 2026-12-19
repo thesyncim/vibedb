@@ -89,6 +89,7 @@ to remove this index after the examples.
 | `sql: ... SCORE() requires a ==> full-text predicate in the statement` | `SCORE()` appears without a search. |
 | `sql: ... SCORE() needs exactly one ==> predicate in the statement` | A ranked query has two searches. Put both conditions in one expression. |
 | `sql: ... USING tin indexes one text path; compound full-text indexes are not supported` | The index names two columns. |
+| `query: ==> full-text match is not supported over a bare segment; query an in-memory table snapshot` (`XX000`) | **Known defect:** on the [development cluster](../operations/local-cluster.md), the search is combined with `id = ...` on the primary key. `id IN (...)` and a key range such as `id >= 2 AND id <= 2` work. |
 
 An empty expression matches nothing and returns no error.
 
