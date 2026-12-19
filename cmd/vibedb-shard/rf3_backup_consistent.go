@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -19,6 +20,53 @@ const (
 	rf3BackupClosureWaitBudget   = 500 * time.Millisecond
 	rf3BackupClosurePollInterval = 10 * time.Millisecond
 )
+
+// rf3BackupHistory is a hosted group's AS OF before-image window as the
+// backup readers use it. *sqldriver.ReplicatedApply implements it.
+type rf3BackupHistory interface {
+	ArmAsOf() (hlc.Timestamp, error)
+	AsOfFloor() (hlc.Timestamp, bool)
+	DataReadCutAsOfInto([]replication.RelationID, hlc.Timestamp, uint64, *replicatedstate.AsOfReadCut) error
+}
+
+// rf3BackupOwners is the serving-owner surface the AS OF backup reader needs.
+// *raftservice.ExecutionOwners implements it through rf3BackupExecutionOwners.
+type rf3BackupOwners interface {
+	Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error)
+	// NudgeClosedTimestamp asks the group's leader for one stale-read clock
+	// tick so an idle group's closed timestamp catches up.
+	NudgeClosedTimestamp(context.Context, raftservice.ServingState)
+	// ReadSnapshot returns the group's latest linearizable snapshot and the
+	// function that releases it.
+	ReadSnapshot(context.Context, raftservice.ServingState) (*replicatedstate.ReadSnapshot, func() error, error)
+}
+
+type rf3BackupExecutionOwners struct{ owners *raftservice.ExecutionOwners }
+
+func (o rf3BackupExecutionOwners) Probe(ctx context.Context, group raftmember.GroupKey) (raftservice.ServingState, error) {
+	return o.owners.Probe(ctx, group)
+}
+
+func (o rf3BackupExecutionOwners) NudgeClosedTimestamp(ctx context.Context, state raftservice.ServingState) {
+	_, _ = o.owners.ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
+		Fence:           state.Fence(),
+		Capability:      serviceauthz.CapabilityDataRead,
+		StaleReadDemand: true,
+	})
+}
+
+func (o rf3BackupExecutionOwners) ReadSnapshot(
+	ctx context.Context, state raftservice.ServingState,
+) (*replicatedstate.ReadSnapshot, func() error, error) {
+	cut, err := o.owners.ReadLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
+		Fence:      state.Fence(),
+		Capability: serviceauthz.CapabilityBackup,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return cut.Snapshot(), cut.Close, nil
+}
 
 func (a *rf3SchemaActivator) currentBackupApply(group raftmember.GroupKey) *sqldriver.ReplicatedApply {
 	if a == nil {
@@ -33,22 +81,37 @@ func (a *rf3SchemaActivator) currentBackupApply(group raftmember.GroupKey) *sqld
 	return state.apply
 }
 
+// backupHistory returns the group's before-image window, or nil (never a
+// typed nil) when the group hosts no apply.
+func (a *rf3SchemaActivator) backupHistory(group raftmember.GroupKey) rf3BackupHistory {
+	if apply := a.currentBackupApply(group); apply != nil {
+		return apply
+	}
+	return nil
+}
+
 // rf3BackupClockReader reports a hosted group's replicated HLC commit clock
 // and closed timestamp and arms its AS OF before-image window so subsequent
 // coordinated consistent exports at >= CommitClock have history coverage.
 func rf3BackupClockReader(
 	activator *rf3SchemaActivator,
 ) func(context.Context, raftmember.GroupKey, raftservice.ServingState) (clusterbackup.ClockProbeResult, error) {
+	return readRF3BackupClock(activator.backupHistory)
+}
+
+func readRF3BackupClock(
+	history func(raftmember.GroupKey) rf3BackupHistory,
+) func(context.Context, raftmember.GroupKey, raftservice.ServingState) (clusterbackup.ClockProbeResult, error) {
 	return func(_ context.Context, group raftmember.GroupKey, state raftservice.ServingState) (clusterbackup.ClockProbeResult, error) {
 		result := clusterbackup.ClockProbeResult{
 			CommitClock:     state.Status.CommitClock,
 			ClosedTimestamp: state.Status.ClosedTimestamp,
 		}
-		if apply := activator.currentBackupApply(group); apply != nil {
-			if floor, err := apply.ArmAsOf(); err == nil {
+		if window := history(group); window != nil {
+			if floor, err := window.ArmAsOf(); err == nil {
 				result.AsOfFloor = floor
 				result.AsOfArmed = true
-			} else if floor, armed := apply.AsOfFloor(); armed {
+			} else if floor, armed := window.AsOfFloor(); armed {
 				result.AsOfFloor = floor
 				result.AsOfArmed = true
 			}
@@ -67,13 +130,24 @@ func rf3BackupAsOfSnapshotReader(
 	owners *raftservice.ExecutionOwners,
 	activator *rf3SchemaActivator,
 ) func(context.Context, clusterbackupservice.AsOfSnapshotRequest) (*clusterbackupservice.AsOfSnapshotCut, error) {
-	return func(ctx context.Context, request clusterbackupservice.AsOfSnapshotRequest) (*clusterbackupservice.AsOfSnapshotCut, error) {
-		if owners == nil || activator == nil || request.Capability != serviceauthz.CapabilityBackup ||
-			request.SnapshotTimestamp.IsEmpty() {
+	if owners == nil || activator == nil {
+		return func(context.Context, clusterbackupservice.AsOfSnapshotRequest) (*clusterbackupservice.AsOfSnapshotCut, error) {
 			return nil, clusterbackup.ErrConsistentHistoryUnavailable
 		}
-		apply := activator.currentBackupApply(request.Fence.Group)
-		if apply == nil {
+	}
+	return readRF3BackupAsOfSnapshot(rf3BackupExecutionOwners{owners: owners}, activator.backupHistory)
+}
+
+func readRF3BackupAsOfSnapshot(
+	owners rf3BackupOwners,
+	history func(raftmember.GroupKey) rf3BackupHistory,
+) func(context.Context, clusterbackupservice.AsOfSnapshotRequest) (*clusterbackupservice.AsOfSnapshotCut, error) {
+	return func(ctx context.Context, request clusterbackupservice.AsOfSnapshotRequest) (*clusterbackupservice.AsOfSnapshotCut, error) {
+		if request.Capability != serviceauthz.CapabilityBackup || request.SnapshotTimestamp.IsEmpty() {
+			return nil, clusterbackup.ErrConsistentHistoryUnavailable
+		}
+		window := history(request.Fence.Group)
+		if window == nil {
 			return nil, clusterbackup.ErrConsistentHistoryUnavailable
 		}
 
@@ -93,24 +167,20 @@ func rf3BackupAsOfSnapshotReader(
 			return nil, replicatedstate.ErrAsOfNotClosed
 		}
 
-		cut, err := owners.ReadLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
-			Fence:      state.Fence(),
-			Capability: serviceauthz.CapabilityBackup,
-		})
+		snapshot, closeSnapshot, err := owners.ReadSnapshot(ctx, state)
 		if err != nil {
 			return nil, err
 		}
-		snapshot := cut.Snapshot()
 		pub := snapshot.Publication()
 		if pub.ClosedTimestamp.Less(request.SnapshotTimestamp) || pub.CommitClock.Less(request.SnapshotTimestamp) {
-			_ = cut.Close()
+			_ = closeSnapshot()
 			return nil, replicatedstate.ErrAsOfNotClosed
 		}
 		if pub.CommitClock == request.SnapshotTimestamp {
 			return &clusterbackupservice.AsOfSnapshotCut{
 				Snapshot:     snapshot,
 				CutTimestamp: pub.CommitClock,
-				CloseFunc:    cut.Close,
+				CloseFunc:    closeSnapshot,
 			}, nil
 		}
 
@@ -119,9 +189,9 @@ func rf3BackupAsOfSnapshotReader(
 		// export rewinds every change above SnapshotTimestamp, so a
 		// transaction released here after the cut, or still prepared, is
 		// absent, exactly as on every group still holding it prepared.
-		floor, armed := apply.AsOfFloor()
+		floor, armed := window.AsOfFloor()
 		if !armed || request.SnapshotTimestamp.Less(floor) {
-			_ = cut.Close()
+			_ = closeSnapshot()
 			if !armed {
 				floor = pub.CommitClock
 			}
@@ -131,8 +201,8 @@ func rf3BackupAsOfSnapshotReader(
 			}
 		}
 		asOf := new(replicatedstate.AsOfReadCut)
-		if err := apply.DataReadCutAsOfInto(nil, request.SnapshotTimestamp, pub.Applied, asOf); err != nil {
-			_ = cut.Close()
+		if err := window.DataReadCutAsOfInto(nil, request.SnapshotTimestamp, pub.Applied, asOf); err != nil {
+			_ = closeSnapshot()
 			return nil, err
 		}
 		return &clusterbackupservice.AsOfSnapshotCut{
@@ -140,7 +210,7 @@ func rf3BackupAsOfSnapshotReader(
 			AsOf:         asOf,
 			CutTimestamp: pub.CommitClock,
 			CloseFunc: func() error {
-				return errors.Join(asOf.Close(), cut.Close())
+				return errors.Join(asOf.Close(), closeSnapshot())
 			},
 		}, nil
 	}
@@ -148,7 +218,7 @@ func rf3BackupAsOfSnapshotReader(
 
 func waitRF3BackupClosedTimestamp(
 	ctx context.Context,
-	owners *raftservice.ExecutionOwners,
+	owners rf3BackupOwners,
 	group raftmember.GroupKey,
 	target hlc.Timestamp,
 ) (raftservice.ServingState, error) {
@@ -166,11 +236,7 @@ func waitRF3BackupClosedTimestamp(
 		if !state.Status.ClosedTimestamp.Less(target) {
 			return state, nil
 		}
-		_, _ = owners.ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
-			Fence:           state.Fence(),
-			Capability:      serviceauthz.CapabilityDataRead,
-			StaleReadDemand: true,
-		})
+		owners.NudgeClosedTimestamp(ctx, state)
 		if time.Now().After(deadline) {
 			return last, nil
 		}
