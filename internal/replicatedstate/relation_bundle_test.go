@@ -357,6 +357,35 @@ func TestReplicatedLocalUniqueIndexesFailClosed(t *testing.T) {
 	}
 }
 
+// TestReplicatedLocalTinIndexCatalogMatchesDeclaredKind pins that a stored
+// full-text index validates against its USING tin declaration, and that an
+// exact declaration over the same name and paths does not accept it.
+func TestReplicatedLocalTinIndexCatalogMatchesDeclaredKind(t *testing.T) {
+	tin := store.IndexDefinition{Name: "by_guide", Paths: []string{"/guide"}, Kind: store.IndexTin}
+	declared, err := canonicalLocalIndexes([]store.IndexDefinition{tin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := createTargetAt(t, t.TempDir(), "tin-user", durable.Options{
+		Indexes: []store.IndexDefinition{tin},
+	})
+	snapshot, err := target.Table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	if err := validateRelationIndexCatalog(snapshot, declared); err != nil {
+		t.Fatalf("tin durable catalog as tin = %v", err)
+	}
+	exact := declared[0]
+	exact.Kind = store.IndexExact
+	if err := validateRelationIndexCatalog(
+		snapshot, []store.IndexDefinition{exact},
+	); !errors.Is(err, ErrSchemaProfile) {
+		t.Fatalf("tin durable catalog as exact = %v, want %v", err, ErrSchemaProfile)
+	}
+}
+
 func TestCheckpointBundleRejectsUnreservedTransitionCapture(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	file, err := os.OpenFile(

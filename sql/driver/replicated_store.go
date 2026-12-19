@@ -1224,7 +1224,7 @@ func replicatedIdentityForTable(
 ) (ReplicatedShardStoreIdentity, error) {
 	if t == nil || t.meta == nil || t.collection == nil ||
 		!replicatedTableSchemaMatches(t) || t.collection.HasSchema() != (t.schema != nil) ||
-		t.collection.HasIndexes() != (len(t.meta.Indexes) != 0) ||
+		!replicatedCollectionIndexFamiliesMatch(t) ||
 		!t.collection.HasSynchronousDurability() || !t.collection.SupportsUpdate() ||
 		t.collection.SealedRecoveryJournalBytes() != sidecars.UserRecoveryJournalBytes ||
 		!t.meta.Materialized || t.meta.Storage == "" {
@@ -1452,10 +1452,10 @@ func openedReplicatedRelationMatches(
 	}
 	switch relation.Kind {
 	case ReplicatedShardRelationJSON:
-		return t.collection.HasIndexes() == (len(t.meta.Indexes) != 0) &&
+		return replicatedCollectionIndexFamiliesMatch(t) &&
 			replicatedLocalIndexDigest(t.meta.Indexes) == relation.LocalIndexDigest
 	case ReplicatedShardRelationGlobalIndex:
-		return !t.collection.HasIndexes() && len(t.meta.Indexes) == 0
+		return !t.collection.HasIndexes() && !t.collection.HasTinIndexes() && len(t.meta.Indexes) == 0
 	default:
 		return false
 	}
@@ -1716,6 +1716,23 @@ func relationDescriptorDigest(domain []byte, identity ReplicatedShardStoreIdenti
 }
 
 // Cold identity validation only: never called from a query or mutation loop.
+// replicatedCollectionIndexFamiliesMatch reports whether the durable table
+// declares an exact index exactly when the SQL catalog declares one, and a
+// full-text (tin) index exactly when the SQL catalog declares one. The two
+// families live in separate durable catalogs; comparing only the exact
+// family made a tin-only table look like an index-less one.
+func replicatedCollectionIndexFamiliesMatch(t *table) bool {
+	exact, tin := false, false
+	for i := range t.meta.Indexes {
+		if t.meta.Indexes[i].Method == indexMethodTin {
+			tin = true
+		} else {
+			exact = true
+		}
+	}
+	return t.collection.HasIndexes() == exact && t.collection.HasTinIndexes() == tin
+}
+
 func replicatedTableSchemaMatches(t *table) bool {
 	return (t.schema == nil) == (t.meta.Schema == nil) &&
 		replicatedSchemaDigest(schemaMetaFrom(t.schema)) == replicatedSchemaDigest(t.meta.Schema)

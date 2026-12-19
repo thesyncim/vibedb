@@ -253,7 +253,7 @@ func validateRelationTarget(spec RelationTable) error {
 	l := t.Limits
 	if l.MaxKeyBytes != t.Table.MaxKeyBytes() || l.MaxDocumentBytes != t.Table.MaxDocumentBytes() ||
 		l.MaxDistinctMutations != t.Table.MaxBatchDocuments() || l.MaxBatchBytes != t.Table.MaxBatchBytes() ||
-		spec.Kind == RelationGlobalIndex && (t.Table.HasIndexes() || t.Table.HasSchema()) {
+		spec.Kind == RelationGlobalIndex && (t.Table.HasIndexes() || t.Table.HasTinIndexes() || t.Table.HasSchema()) {
 		return ErrInvalidTable
 	}
 	return nil
@@ -353,7 +353,10 @@ func validateRelationIndexCatalog(
 		return ErrSchemaProfile
 	}
 	for i := range got {
-		if got[i].Name != want[i].Name || got[i].Kind != store.IndexExact ||
+		// The stored index must be the declared access method: canonical
+		// declarations carry IndexTin for USING tin, and an exact index
+		// under the same name and paths answers a different question.
+		if got[i].Name != want[i].Name || got[i].Kind != want[i].Kind ||
 			got[i].State != store.IndexReady || got[i].Unique != want[i].Unique ||
 			int(got[i].ColumnCount) != len(want[i].Paths) {
 			return ErrSchemaProfile

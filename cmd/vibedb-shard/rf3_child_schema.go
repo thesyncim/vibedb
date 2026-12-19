@@ -453,8 +453,18 @@ func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
 			}
 			paths[i] = path
 		}
-		statements = append(statements, fmt.Sprintf("CREATE INDEX %s ON %s (%s)",
-			rf3QuoteIdentifier(index.Name), rf3QuoteIdentifier(registry.Table), strings.Join(paths, ", ")))
+		statement := fmt.Sprintf("CREATE INDEX %s ON %s (%s)",
+			rf3QuoteIdentifier(index.Name), rf3QuoteIdentifier(registry.Table), strings.Join(paths, ", "))
+		switch index.Method {
+		case "":
+		case "tin":
+			// A full-text index must stay full-text in the split child:
+			// the child's local index digest binds the method.
+			statement += " USING tin"
+		default:
+			return registry, errRF3Serving
+		}
+		statements = append(statements, statement)
 	}
 	registry.SchemaStatements = statements
 	if !rf3SplitChildSchemaMatchesRetained(registry, description.Store) {

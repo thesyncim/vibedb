@@ -76,7 +76,7 @@ var (
 	sequenceMetaFields         = vibejson.MakeFieldSet("increment", "min_value", "max_value", "start", "cache", "cycle", "is_called", "persisted_value", "generation", "owner_table", "owner_column", "data_type")
 	schemaMetaFields           = vibejson.MakeFieldSet("root", "fields")
 	schemaFieldFields          = vibejson.MakeFieldSet("path", "types", "required", "default_sql", "identity", "identity_sequence", "generated_expr", "exact_numeric", "sql_type")
-	indexMetaFields            = vibejson.MakeFieldSet("name", "paths", "unique")
+	indexMetaFields            = vibejson.MakeFieldSet("name", "paths", "unique", "method")
 	shardStoreIdentityFields   = vibejson.MakeFieldSet("distribution", "shard", "allocation_generation", "log_id")
 	shardStoreFenceFields      = vibejson.MakeFieldSet("ownership_epoch", "routing_version")
 )
@@ -635,6 +635,9 @@ func appendIndexMeta(w vibejson.TrustedAppender, m indexMeta) vibejson.TrustedAp
 	w = appendStringArray(w, m.Paths)
 	if m.Unique {
 		w = w.RawUnchecked(`,"unique":true`)
+	}
+	if m.Method != "" {
+		w = w.RawUnchecked(`,"method":`).String(m.Method)
 	}
 	return w.RawByteUnchecked('}')
 }
@@ -1451,6 +1454,11 @@ func decodeIndexMetaVibe(c *vibejson.DecodeCursor, dst *indexMeta) error {
 			err = decodeStringListVibe(c, &decoded.Paths, storeio.PageCatalogMaxIndexColumns, "index paths")
 		case 2:
 			err = c.Bool(&decoded.Unique)
+		case 3:
+			err = decodeBoundedCatalogString(c, &decoded.Method, maxCatalogBytes, "index method")
+			if err == nil && decoded.Method != indexMethodTin {
+				err = fmt.Errorf("vibedb: SQL catalog index method %q is not supported", decoded.Method)
+			}
 		}
 		if err != nil {
 			return err

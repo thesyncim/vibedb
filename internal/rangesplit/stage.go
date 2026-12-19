@@ -139,7 +139,7 @@ func NewChildStageBundleWithOptions(
 		relProfile, ok := partitioner.Relation(replication.RelationID(i + 1))
 		if !ok || col == nil || !col.SupportsUpdate() || !col.HasSynchronousDurability() ||
 			col.HasOpaqueValues() ||
-			(relProfile.Kind == replicatedstate.RelationGlobalIndex && (col.HasIndexes() || col.HasSchema())) {
+			(relProfile.Kind == replicatedstate.RelationGlobalIndex && (col.HasIndexes() || col.HasTinIndexes() || col.HasSchema())) {
 			return nil, ErrChildStage
 		}
 		for prior := 0; prior < i; prior++ {
