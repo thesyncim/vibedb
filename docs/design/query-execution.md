@@ -34,9 +34,17 @@ qualifying rows in storage order could miss the winner.
 ### Did the index help?
 
 `EXPLAIN ANALYZE` runs the query and adds an `analyze` object to the same
-plan. These are its fields for `SELECT id FROM scores WHERE score = 55`
-on a two-row file database, before and after
-`CREATE INDEX by_score ON scores(score)`, and for a lookup by primary key:
+plan. Add a second row to the scores table in a file database:
+
+```sql
+INSERT INTO scores (id, score) VALUES (2, 55);
+EXPLAIN ANALYZE SELECT id FROM scores WHERE score = 55;
+CREATE INDEX by_score ON scores(score);
+EXPLAIN ANALYZE SELECT id FROM scores WHERE score = 55;
+EXPLAIN ANALYZE SELECT id FROM scores WHERE id = 2;
+```
+
+These fields of the three `analyze` objects answer the question:
 
 | Field | No index | With `by_score` | `WHERE id = 2` |
 | --- | --- | --- | --- |
@@ -66,7 +74,7 @@ Route: Scatter, Shards: 1, Scatter: UnknownRoute
 Fingerprint: 00000000000000000000000000000000
 ```
 
-`EXPLAIN ANALYZE` there appends a line such as
+`EXPLAIN ANALYZE` there appends one line. On an empty table it was
 `Actual Rows: 0, Shards Fanned: 1, Execution Time: 0.300 ms`.
 
 ## Execution pipeline
