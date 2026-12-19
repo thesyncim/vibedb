@@ -43,7 +43,7 @@ session refuses `ALTER ... SET` with `0A000`. An embedded catalog has
 no database name, so `ALTER DATABASE ... SET` returns `42704` there.
 
 The timeouts and `work_mem` are user settings, as in PostgreSQL. The
-`vibedb.max_transaction_write_*` limits are superuser settings: a
+`vibedb.max_transaction_write_*` and rate limits are superuser settings: a
 non-superuser cannot raise or clear its own limit with `SET` or
 `ALTER ROLE`; both return `42501`.
 `SHOW name`, `current_setting('name')`, `pg_settings` (with `source`
@@ -62,6 +62,8 @@ OIDs.
 | `transaction_timeout` | Total time of one transaction, idle and running; ends the session | `0` (off) | `25P04` | `pgwire` |
 | `vibedb.max_transaction_write_keys` | Distinct keys one transaction writes | `0` (unlimited) | `53400` | cluster `pgwire` |
 | `vibedb.max_transaction_write_bytes` | Staged key and value bytes of one transaction | `0` (unlimited) | `53400` | cluster `pgwire` |
+| `vibedb.max_statements_per_second` | Statements all sessions of the role start on one gateway | `0` (unlimited) | `53400` | `pgwire` |
+| `vibedb.max_bytes_per_second` | Protocol bytes, sent and received, of all sessions of the role on one gateway | `0` (unlimited) | `53400` | `pgwire` |
 | `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
 | `work_mem` | Logical storage for intermediate results of one statement | `64MB`, capped by the server's intermediate bound | `54000` | `pgwire` |
 
@@ -73,16 +75,32 @@ transactions. `SET LOCAL` inside an open transaction applies to its
 later writes. The error names the setting and the limit, for example
 `transaction write key count exceeds vibedb.max_transaction_write_keys (1000)`.
 
+A rate is a token bucket that holds one second's worth: a role set
+to 100 statements per second can start 100 at once, then one every
+10 ms. Every session of the role on a gateway draws on the same bucket.
+A statement over the rate is refused before it runs; nothing waits, so
+the client chooses how to back off, and the refusal holds until the
+bucket refills. Bytes are counted when they cross the connection and
+charged at the session's next statement, so one large result can put the
+role over its byte rate for the statements that follow. The rates are
+superuser settings, normally set with `ALTER ROLE ... SET`. A session
+that sets one is throttled like any other: wait for the bucket to
+refill before you `RESET` it.
+
 An unset limit costs nothing at run time. Catalog values are resolved
 once per session, never per statement. Each write limit is one
-comparison against zero on the write path, with no allocation and no
-shared counter.
+comparison against zero on the write path, and an unset rate is one
+nil check per statement, with no allocation and no shared counter. A
+set rate costs one clock read and one atomic compare-and-swap per
+statement; there is no background refill.
 
 ```sql
 -- Every session of role reporting stops a statement after 30 s.
 ALTER ROLE reporting SET statement_timeout = '30s';
 -- No transaction in database app may stage more than 64 MiB.
 ALTER DATABASE app SET vibedb.max_transaction_write_bytes = '64MB';
+-- Role api may start 500 statements a second on each gateway.
+ALTER ROLE api SET vibedb.max_statements_per_second = 500;
 -- At most 20 concurrent sessions for role batch on each gateway.
 ALTER ROLE batch CONNECTION LIMIT 20;
 -- A superuser lifts the limit for one bulk-load transaction.
