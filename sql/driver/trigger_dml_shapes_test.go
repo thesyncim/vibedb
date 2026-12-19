@@ -317,6 +317,10 @@ func TestTriggerShapesReadingTemporaryTables(t *testing.T) {
 			for _, step := range []struct{ sql, state string }{
 				{"UPDATE t SET v = 0 WHERE id IN (SELECT id FROM x WHERE w < 0)",
 					"1:1001:1 2:1002:2 3:1003:3 | ins  | upd  | del  | stmt 2,5"},
+				{"INSERT INTO t SELECT id + 30, w, id + 30 FROM x WHERE w < 0",
+					"1:1001:1 2:1002:2 3:1003:3 | ins  | upd  | del  | stmt 1,4"},
+				{"DELETE FROM t WHERE id IN (SELECT id FROM x WHERE w < 0)",
+					"1:1001:1 2:1002:2 3:1003:3 | ins  | upd  | del  | stmt 3,6"},
 				{"UPDATE t SET v = 5 WHERE id IN (SELECT id FROM x)",
 					"1:1005:1 2:1005:2 3:1003:3 | ins  | upd 1:1001:1005 2:1002:1005 | del  | stmt 2,5"},
 				{"UPDATE t SET v = x.w FROM x WHERE x.id = t.id",
@@ -332,6 +336,152 @@ func TestTriggerShapesReadingTemporaryTables(t *testing.T) {
 				if got := triggerShapeState(t, exec); got != step.state {
 					t.Errorf("%s:\n got %s\nwant %s", step.sql, got, step.state)
 				}
+			}
+		})
+	}
+}
+
+// A prepared upsert keeps each event's transition rows apart on every
+// execution, including one after a failed execution.
+func TestTriggerShapesPreparedReexecution(t *testing.T) {
+	schema := []string{
+		"CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+		"CREATE TABLE ins_batch(id INTEGER PRIMARY KEY, v INTEGER)",
+		"CREATE TABLE upd_batch(id INTEGER PRIMARY KEY, v INTEGER)",
+		"CREATE FUNCTION save_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ins_batch(id, v) SELECT id, v FROM fresh; RETURN NULL; END; $$",
+		"CREATE FUNCTION save_upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO upd_batch(id, v) SELECT id, v FROM added; RETURN NULL; END; $$",
+		"CREATE TRIGGER save_ins AFTER INSERT ON t REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION save_ins()",
+		"CREATE TRIGGER save_upd AFTER UPDATE ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION save_upd()",
+		"CREATE TABLE ins_count(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE upd_count(id INTEGER PRIMARY KEY)",
+		"CREATE FUNCTION count_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ins_count(id) SELECT COUNT(*) FROM fresh; RETURN NULL; END; $$",
+		"CREATE FUNCTION count_upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO upd_count(id) SELECT COUNT(*) FROM added; RETURN NULL; END; $$",
+		"CREATE TRIGGER count_ins AFTER INSERT ON t REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION count_ins()",
+		"CREATE TRIGGER count_upd AFTER UPDATE ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION count_upd()",
+		"INSERT INTO t VALUES (1, 1), (2, 2)",
+		"DELETE FROM ins_batch", "DELETE FROM ins_count",
+	}
+	type preparer interface {
+		Prepare(string) (*sql.Stmt, error)
+	}
+	for _, mode := range triggerShapeModes {
+		t.Run(mode, func(t *testing.T) {
+			_, exec := openTriggerShapeDB(t, mode, schema)
+			upsert, err := exec.(preparer).Prepare("INSERT INTO t VALUES ($1, $2), ($3, $4) ON CONFLICT (id) DO UPDATE SET v = excluded.v")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upsert.Close()
+			state := func() string {
+				got := "ins " + triggerShapeRows(t, exec, "SELECT id, v FROM ins_batch ORDER BY id") +
+					" | upd " + triggerShapeRows(t, exec, "SELECT id, v FROM upd_batch ORDER BY id") +
+					" | counts " + triggerShapeRows(t, exec, "SELECT id FROM ins_count") +
+					"/" + triggerShapeRows(t, exec, "SELECT id FROM upd_count")
+				for _, q := range []string{"DELETE FROM ins_batch", "DELETE FROM upd_batch", "DELETE FROM ins_count", "DELETE FROM upd_count"} {
+					if _, err := exec.Exec(q); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return got
+			}
+			if _, err := upsert.Exec(1, 10, 5, 50); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := state(), "ins 5:50 | upd 1:10 | counts 1/1"; got != want {
+				t.Fatalf("first: got %s want %s", got, want)
+			}
+			if _, err := exec.Exec("INSERT INTO upd_batch VALUES (2, 0)"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := upsert.Exec(6, 60, 2, 20); err == nil {
+				t.Fatal("upsert over a conflicting transition row succeeded")
+			}
+			if got, want := state(), "ins  | upd 2:0 | counts /"; got != want {
+				t.Fatalf("failed: got %s want %s", got, want)
+			}
+			if _, err := upsert.Exec(7, 70, 2, 30); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := state(), "ins 7:70 | upd 2:30 | counts 1/1"; got != want {
+				t.Fatalf("after failure: got %s want %s", got, want)
+			}
+		})
+	}
+}
+
+// Join-selected RETURNING reports the written rows after AFTER triggers ran.
+func TestTriggerShapesJoinedReturning(t *testing.T) {
+	for _, mode := range triggerShapeModes {
+		t.Run(mode, func(t *testing.T) {
+			_, exec := openTriggerShapeDB(t, mode, triggerShapeSchema(false))
+			for _, step := range []struct{ sql, returning, state string }{
+				{"UPDATE t SET v = s.w FROM s WHERE s.id = t.id RETURNING t.id, t.v, s.w", "2:1020:20 3:1030:30",
+					"1:1001:1 2:1020:2 3:1030:3 | ins  | upd 2:1002:1020 3:1003:1030 | del  | stmt 2,5"},
+				{"DELETE FROM t USING s WHERE s.id = t.id AND s.w > 25 RETURNING t.id, t.v", "3:1030",
+					"1:1001:1 2:1020:2 | ins  | upd  | del 3:1030 | stmt 3,6"},
+				{"DELETE FROM t WHERE id % 2 = 0 RETURNING id, v", "2:1020",
+					"1:1001:1 | ins  | upd  | del 2:1020 | stmt 3,6"},
+			} {
+				if got := triggerShapeRows(t, exec, step.sql); got != step.returning {
+					t.Errorf("%s RETURNING = %q, want %q", step.sql, got, step.returning)
+				}
+				if got := triggerShapeState(t, exec); got != step.state {
+					t.Errorf("%s:\n got %s\nwant %s", step.sql, got, step.state)
+				}
+			}
+		})
+	}
+}
+
+// A BEFORE DELETE guard refuses join-selected deletes, and a cascade from a
+// join-selected parent delete fires the child's triggers.
+func TestTriggerShapesDeleteGuardAndCascade(t *testing.T) {
+	schema := []string{
+		"CREATE TABLE s(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE guarded(id INTEGER PRIMARY KEY, amount INTEGER)",
+		"CREATE FUNCTION guard_del() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.amount < 0 THEN RAISE EXCEPTION 'locked'; END IF; RETURN OLD; END; $$",
+		"CREATE TRIGGER protect BEFORE DELETE ON guarded FOR EACH ROW EXECUTE FUNCTION guard_del()",
+		"CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
+		"CREATE TABLE removed(id INTEGER PRIMARY KEY)",
+		"CREATE FUNCTION log_child() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO removed(id) VALUES(OLD.id); RETURN NULL; END; $$",
+		"CREATE TRIGGER log_child AFTER DELETE ON child FOR EACH ROW EXECUTE FUNCTION log_child()",
+		"INSERT INTO s VALUES (1), (2)",
+		"INSERT INTO guarded VALUES (1, 5), (2, -5), (3, 7)",
+		"INSERT INTO parent VALUES (1), (2), (3)",
+		"INSERT INTO child VALUES (10, 1), (20, 2), (30, 3)",
+	}
+	for _, mode := range triggerShapeModes {
+		t.Run(mode, func(t *testing.T) {
+			_, exec := openTriggerShapeDB(t, mode, schema)
+			for _, q := range []string{
+				"DELETE FROM guarded USING s WHERE s.id = guarded.id",
+				"DELETE FROM guarded WHERE id IN (SELECT id FROM s)",
+				"DELETE FROM guarded WHERE id % 2 = 0",
+			} {
+				if _, err := exec.Exec(q); err == nil || !strings.Contains(err.Error(), "locked") {
+					t.Fatalf("%s: err = %v, want the guard's exception", q, err)
+				}
+			}
+			if _, err := exec.Exec("DELETE FROM guarded WHERE id % 2 = 1"); err != nil {
+				t.Fatal(err)
+			}
+			if got := triggerShapeRows(t, exec, "SELECT id FROM guarded ORDER BY id"); got != "2" {
+				t.Fatalf("guarded rows = %s, want 2", got)
+			}
+			for _, q := range []string{
+				"DELETE FROM parent USING s WHERE s.id = parent.id AND s.id = 1",
+				"DELETE FROM parent WHERE id % 2 = 0",
+			} {
+				if _, err := exec.Exec(q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			if got := triggerShapeRows(t, exec, "SELECT id FROM removed ORDER BY id"); got != "10 20" {
+				t.Fatalf("child trigger logged %q, want 10 20", got)
+			}
+			if got := triggerShapeRows(t, exec, "SELECT id FROM child ORDER BY id"); got != "30" {
+				t.Fatalf("children = %q, want 30", got)
 			}
 		})
 	}

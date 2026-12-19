@@ -155,7 +155,10 @@ raw source has no index catalog and returns `query: ==> full-text match
 is not supported over a bare segment; query an in-memory table snapshot`.
 To search rows fetched by primary key, pass the table's durable snapshot
 with `source.WithFullTextSnapshot(snapshot)`: the search parses against
-that snapshot's `tin` index and rechecks each fetched row.
+that snapshot's `tin` index and rechecks each fetched row. When those rows
+include writes a transaction has not committed, also call
+`exec.BindPointFullTextOverlay(overlay)` before the next run so the search
+parses against the staged text too. The binding lasts one run.
 
 A statement run with the wrong number of arguments returns `query:
 statement has 1 placeholder(s) and 0 argument(s) were bound`.

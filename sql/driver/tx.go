@@ -1395,6 +1395,10 @@ func (t *tx) execMutationCore(
 	}
 	var triggers dmlTriggers
 	if state.incarnation != nil && hasTriggerActions(state.incarnation.meta) && (event != sqlast.TriggerDelete || hasDeleteTriggers(state.incarnation.meta)) {
+		if prepared == nil {
+			// Trigger actions run as statements prepared on the owner.
+			return nil, errTriggerShape
+		}
 		actionMeta = state.incarnation.meta
 		upsert := event == sqlast.TriggerInsert && statement.Tree().Insert.OnConflictUpdate != nil
 		triggers = newDMLTriggers(prepared, actionMeta, event, upsert)

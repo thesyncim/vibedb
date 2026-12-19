@@ -3610,6 +3610,9 @@ func (c *conn) execInsertPermFromTemp(
 		rowIdx++
 	}
 	if len(docs) == 0 {
+		if err := c.fireStatementTriggersAlone(ctx, s, tree.Table, sqlast.TriggerInsert); err != nil {
+			return nil, err
+		}
 		if returning != nil && returned != nil {
 			c.pointDocs.Reset()
 			cur, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)

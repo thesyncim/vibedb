@@ -70,11 +70,10 @@ func (p *txTriggerImages) event(i int, statement ast.TriggerEvent) ast.TriggerEv
 // statement triggers in the reverse order. Each event keeps its own
 // transition rows.
 type dmlTriggers struct {
-	owner      *stmt
-	meta       *tableMeta
-	events     [2]ast.TriggerEvent
-	n          int
-	aggregates [2]*TransitionAggregates
+	owner  *stmt
+	meta   *tableMeta
+	events [2]ast.TriggerEvent
+	n      int
 
 	beforeStatement, afterStatement, afterRows bool
 }
@@ -115,6 +114,21 @@ func newDMLTriggers(owner *stmt, meta *tableMeta, event ast.TriggerEvent, upsert
 	return d
 }
 
+// frame selects the transition frame of event i. A single-event statement
+// keeps using the plan's own frame; an upsert gives each event a fixed slot,
+// so a failed execution can never leave the two events sharing one.
+func (d *dmlTriggers) frame(p *localTriggerPlan, i int) {
+	if d.n > 1 {
+		p.aggregates = p.upsertFrames[i]
+	}
+}
+
+func (d *dmlTriggers) keep(p *localTriggerPlan, i int) {
+	if d.n > 1 {
+		p.upsertFrames[i] = p.aggregates
+	}
+}
+
 // fireBefore runs the BEFORE statement triggers and opens each event's
 // transition rows.
 func (d *dmlTriggers) fireBefore(ctx context.Context) error {
@@ -123,14 +137,11 @@ func (d *dmlTriggers) fireBefore(ctx context.Context) error {
 	}
 	p := d.owner.localTriggers()
 	for i := range d.n {
-		if i == 1 {
-			d.aggregates[0], p.aggregates = p.aggregates, p.spareAggregates
-		}
-		if err := d.owner.fireLocalStatementTrigger(ctx, d.meta, d.events[i], false); err != nil {
+		d.frame(p, i)
+		err := d.owner.fireLocalStatementTrigger(ctx, d.meta, d.events[i], false)
+		d.keep(p, i)
+		if err != nil {
 			return err
-		}
-		if i == 1 {
-			d.aggregates[1], p.spareAggregates = p.aggregates, p.aggregates
 		}
 	}
 	return nil
@@ -138,12 +149,12 @@ func (d *dmlTriggers) fireBefore(ctx context.Context) error {
 
 // fireRow runs the AFTER row triggers of the event that wrote one row.
 func (d *dmlTriggers) fireRow(ctx context.Context, doc, old []byte, event ast.TriggerEvent) error {
-	if d.n > 1 && d.beforeStatement {
-		p := d.owner.localTriggers()
-		p.aggregates = d.aggregates[0]
+	if d.beforeStatement {
+		i := 0
 		if event == d.events[1] {
-			p.aggregates = d.aggregates[1]
+			i = 1
 		}
+		d.frame(d.owner.localTriggers(), i)
 	}
 	return d.owner.fireLocalTrigger(ctx, d.meta, doc, old, event)
 }
@@ -155,8 +166,8 @@ func (d *dmlTriggers) fireAfter(ctx context.Context) error {
 	}
 	p := d.owner.localTriggers()
 	for i := d.n - 1; i >= 0; i-- {
-		if d.n > 1 && d.beforeStatement {
-			p.aggregates = d.aggregates[i]
+		if d.beforeStatement {
+			d.frame(p, i)
 		}
 		if err := d.owner.fireLocalStatementTrigger(ctx, d.meta, d.events[i], true); err != nil {
 			return err
@@ -246,4 +257,42 @@ func (c *conn) durableDependencies(deps []physicalDependency) []physicalDependen
 		}
 	}
 	return durable
+}
+
+// fireStatementTriggersAlone fires the statement triggers of a write that
+// selected no rows on a durable table: PostgreSQL fires them for every
+// statement. It runs in the open transaction or in its own.
+func (c *conn) fireStatementTriggersAlone(ctx context.Context, s *stmt, table string, event ast.TriggerEvent) (err error) {
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return err
+	}
+	var meta *tableMeta
+	if t := c.db.tables[table]; t != nil {
+		meta = t.meta
+	}
+	c.db.mu.RUnlock()
+	if !hasStatementTriggers(meta, event) {
+		return nil
+	}
+	if c.tx == nil {
+		tx, err := c.BeginTx(ctx, sqldriver.TxOptions{})
+		if err != nil {
+			return err
+		}
+		if err := c.fireStatementTriggersAlone(ctx, s, table, event); err != nil {
+			return errors.Join(err, tx.Rollback())
+		}
+		return tx.Commit()
+	}
+	triggers := newDMLTriggers(s, meta, event, false)
+	if c.triggerDepth == 0 {
+		if err := c.tx.savepoint(triggerMark); err != nil {
+			return err
+		}
+		defer func() { err = finishTriggerMark(c.tx, err) }()
+	}
+	if err := triggers.fireBefore(ctx); err != nil {
+		return err
+	}
+	return triggers.fireAfter(ctx)
 }
