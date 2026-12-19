@@ -17,7 +17,7 @@ as in `"a1"`.
 | Dates and UUIDs | `DATE`, `TIME`, `UUID` and `INTERVAL` columns store text and accept any string. `TIMESTAMP` and `TIMESTAMPTZ` columns reject text that is not a timestamp. |
 | Division | `7 / 2` returns `3.5`. Arithmetic is exact decimal. |
 | Aggregate arguments | `SUM(balance * 2)` returns `0A000`. Aggregate a column, or compute the expression in a subquery first. |
-| Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. `DROP TABLE ... CASCADE` does not drop a referencing foreign key in memory. Drop the child table first. |
+| Memory sessions | `MERGE`, role DDL, `ANALYZE`, `SET`, `USING gin` and `USING gist` indexes, and `ALTER TABLE ... ADD` of a foreign key need a file catalog. **Known defect:** in memory, `DROP TABLE ... CASCADE` fails when another table has a foreign key to the dropped table. Drop the referencing table first. |
 | RF3 cluster | Accepts fewer schema changes than embedded sessions. |
 
 Check the [limits](#limits-and-unsupported-families) before migrating.
@@ -134,7 +134,8 @@ evaluation time. The last takes seconds since midnight UTC on January 1,
 The SQL-standard value functions are keywords, as in PostgreSQL:
 `current_date`, `current_time`, `current_timestamp`, `localtime`,
 `localtimestamp`, `current_user`, `current_role`, `session_user`,
-`current_catalog` and `current_schema`. Write them without parentheses.
+`current_catalog` and `current_schema`. Write them without parentheses:
+`current_date()` is a syntax error (`42601`).
 `current_time`, `current_timestamp`, `localtime` and `localtimestamp`
 take an optional precision, as in `current_timestamp(0)`. To read a column
 with one of these names, double-quote it: `"current_date"`.
@@ -349,6 +350,11 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [LIMIT {n | ALL}] [OFFSET n [ROW | ROWS]]
 [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
+
+**Known defect:** on a file catalog, `SKIP LOCKED` returns no rows from a
+table whose primary key includes a `TEXT`, `VARCHAR` or `UUID` column, even
+when no row is locked. Use an integer primary key for a queue table, or
+`NOWAIT` and retry.
 
 ### Choose the result columns
 
