@@ -43,7 +43,7 @@ so read the first line before you script on the status.
 | --- | --- | --- |
 | A message starting `cluster dev:`, such as `invalid local development cluster` or `development cluster readiness timeout` | The development supervisor refused its root or options, or a child did not start | See [if the start fails](local-cluster.md#if-the-start-fails), which lists each message and its fix |
 | `psql` cannot connect | Node not ready, wrong port/user, or TLS mismatch | Check readiness line; loopback dev uses `user=local db=vibedb sslmode=disable` |
-| `cluster control authorization denied` | Principal lacks `topology` (or `membership` for mutations) | Update `authorization-policy.vibejson` via `vibedb cluster policy grant` |
+| `cluster control authorization denied` | Principal lacks `topology` (or `membership` for mutations) | Update `authorization-policy.vibejson` via `vibedb cluster policy grant`. If the grant is refused with `invalid policy`, see the [known defect](../design/security.md#read-a-policy) |
 | `cluster control is unavailable` | Frontend has no scaling backend or lost catalog quorum | Target active controller frontend; check catalog quorum |
 | Scaling response has blockers | In-flight moves, sessions, or readiness pending | Check [blocker table](scaling.md#read-blockers) |
 | `join` completes with `advisory=unplaced_failure_domain` (target got few or no replicas) | The new node's `--failure-domain` label is shared with nodes that already serve those groups | Expected; give the node a distinct label if it should take those replicas ([failure domains](scaling.md#failure-domains)) |
