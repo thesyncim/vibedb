@@ -18,6 +18,12 @@ and sync settings at their defaults.
 
 ## Run
 
+You need Docker, Python 3 and Go 1.27. The runner creates a detached
+worktree for each revision, builds every server and client binary before
+the first timed run, and gives each engine, order and case a fresh Docker
+volume. All processes share one host: six nodes here are six processes,
+not six machines.
+
 Set `parent` and `candidate` to the two commits you want to compare.
 These examples use the previous commit and the current checkout's
 commit. Keep the two evidence directories separate.
