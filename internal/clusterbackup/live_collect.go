@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"math"
@@ -237,10 +238,19 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 		closeErr := file.Close()
 		var digest [sha256.Size]byte
 		copy(digest[:], writer.digest.Sum(nil))
-		if exportErr != nil || writer.boundErr != nil || syncErr != nil || closeErr != nil ||
-			cut.Group != source.Group || cut.SourceMember != source.SourceMember ||
+		// Report the cause alone, on one line: a repository bound first, then
+		// the source's own refusal, then local draft I/O. Evidence mismatch
+		// is the reason only when the export itself reported success.
+		for _, cause := range [...]error{writer.boundErr, exportErr, syncErr, closeErr} {
+			if cause != nil {
+				recordErr(fmt.Errorf("%w (group %d of %d)", cause, index+1, len(sources)))
+				return
+			}
+		}
+		if cut.Group != source.Group || cut.SourceMember != source.SourceMember ||
 			cut.ArtifactBytes != writer.written || cut.ArtifactHash != digest || !cut.Valid() {
-			recordErr(errors.Join(ErrArtifactEvidence, writer.boundErr, exportErr, syncErr, closeErr))
+			recordErr(fmt.Errorf("%w: group %d of %d returned a cut for %d bytes that does not match the %d bytes streamed",
+				ErrArtifactEvidence, index+1, len(sources), cut.ArtifactBytes, writer.written))
 			return
 		}
 		cuts[index] = cut

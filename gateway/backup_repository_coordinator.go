@@ -211,7 +211,7 @@ func (coordinator *BackupRepositoryCoordinator) CollectFromLeaders(ctx context.C
 		}
 		member, exporter, err := resolver.ResolveBackupLeader(ctx, group)
 		if err != nil || member == 0 || exporter == nil {
-			return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, errors.Join(ErrBackupOperation, err)
+			return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, backupLeaderCause(err)
 		}
 		sources[index] = clusterbackup.LiveArtifactSource{Group: group, SourceMember: member, Exporter: exporter}
 	}
@@ -236,7 +236,7 @@ func (coordinator *BackupRepositoryCoordinator) CollectConsistentFromLeaders(ctx
 		}
 		member, exporter, probeClock, err := resolver.ResolveConsistentBackupLeader(ctx, group)
 		if err != nil || member == 0 || exporter == nil || probeClock == nil {
-			return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, errors.Join(ErrBackupOperation, err)
+			return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, backupLeaderCause(err)
 		}
 		sources[index] = clusterbackup.ConsistentArtifactSource{
 			Group:        group,
@@ -378,4 +378,13 @@ func backupExportDigest(certificate clusterbackup.Certificate) [sha256.Size]byte
 	var result [sha256.Size]byte
 	copy(result[:], hash.Sum(nil))
 	return result
+}
+
+// backupLeaderCause reports a failed leader resolution cause first, on one
+// line, still matching ErrBackupOperation.
+func backupLeaderCause(err error) error {
+	if err == nil {
+		return ErrBackupOperation
+	}
+	return fmt.Errorf("%w (%w)", err, ErrBackupOperation)
 }

@@ -78,8 +78,9 @@ func TestCollectLiveFailureAndCrashDraftRecoveryRemainUnpublished(t *testing.T) 
 	source := LiveArtifactSource{Group: group, SourceMember: 1,
 		Exporter: liveCollectExporter{payload: bytes.Repeat([]byte{1}, 8192), cut: backupCut(1), err: io.ErrUnexpectedEOF}}
 	if _, err = repository.CollectLive(t.Context(), filled32(10), authority,
-		[]LiveArtifactSource{source}, acceptCuts); !errors.Is(err, ErrArtifactEvidence) {
-		t.Fatalf("partial export err=%v", err)
+		[]LiveArtifactSource{source}, acceptCuts); !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrArtifactEvidence) ||
+		strings.Contains(err.Error(), "\n") {
+		t.Fatalf("partial export err=%q, want the source's own error alone", err)
 	}
 	if repository.Stats().Backups != 0 || repository.Stats().DiskBytes != 0 {
 		t.Fatalf("partial stats=%+v", repository.Stats())

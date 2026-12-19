@@ -112,9 +112,9 @@ above `E`, or the current time.
 ### If the backup is refused
 
 A failed command prints `cluster backup create: <reason>` on standard error
-and exits with status 1. The reason can span several lines. Read all of
-them: the line that names the cause often follows
-`clusterbackup: artifact evidence mismatch`.
+and exits with status 1. The reason is one line and starts with the
+cause; context such as the group or the number of attempts follows in
+parentheses.
 
 | Reason contains | Cause | Recovery |
 | --- | --- | --- |
@@ -127,9 +127,8 @@ them: the line that names the cause often follows
 | `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. The shard backup service returns the same error when all of its stream slots are busy; that case was not reproduced. | [Release](#list-and-release-backups) a backup you no longer need. If the repository is under its limits, retry when no other backup is running. |
 | `vibedb-gateway: backup operator unavailable` | The gateway has no backup repository, or it rejected the request. | Check the `-backup-repository` options and the profile's capability. |
 
-When the gateway chose the time, the first two reasons follow
-`clusterbackup: inconsistent HLC snapshot timestamp: 4 timestamps refused`.
-That prefix also starts the third row, so read past it.
+When the gateway chose the time, the first two reasons end with
+`(4 timestamps refused)`.
 
 Do not switch to `--allow-partial-transactions` to get past a refusal. The
 gateway never falls back to independent cuts on its own.

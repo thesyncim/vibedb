@@ -153,9 +153,11 @@ func (resolver *gatewayBackupLeaderResolver) ResolveConsistentBackupLeader(
 			}
 			return member, client, probeClock, nil
 		}
-		observed = errors.Join(observed, err)
+		if err != nil {
+			observed = err
+		}
 	}
-	return 0, nil, nil, errors.Join(errGatewayBackupRemote, observed)
+	return 0, nil, nil, backupLeaderUnavailable(group, observed)
 }
 
 var _ gateway.ConsistentBackupLeaderResolver = (*gatewayBackupLeaderResolver)(nil)
@@ -259,10 +261,10 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || submitted {
 			return result, certificate, err
 		}
-		drift = errors.Join(drift, err)
+		drift = err
 	}
 	return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{},
-		fmt.Errorf("%w: %d attempts exhausted: %w", gateway.ErrBackupCatalogDrift, gatewayBackupCatalogAttempts, drift)
+		fmt.Errorf("%w (%d attempts exhausted)", drift, gatewayBackupCatalogAttempts)
 }
 
 // gatewayConsistentRefusalAttempts bounds how many coordinator-chosen
@@ -295,7 +297,7 @@ func runGatewayConsistentBackupAttempts(
 	coordinator *gateway.BackupRepositoryCoordinator,
 	resolve func([]gateway.ReplicatedRoute) (gateway.ConsistentBackupLeaderResolver, error),
 ) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
-	var drift, refused error
+	var drift error
 	explicitTimestamp := !snapshotTimestamp.IsEmpty()
 	refusals := 0
 	for attempt := 0; attempt < gatewayBackupCatalogAttempts; attempt++ {
@@ -373,10 +375,9 @@ func runGatewayConsistentBackupAttempts(
 		result, cc, err := coordinator.CollectConsistentFromLeaders(ctx, record, cut, snapshotTimestamp, resolver, certify)
 		if err != nil && !submitted && !explicitTimestamp && gatewayConsistentRefusalRetryable(err) {
 			refusals++
-			refused = errors.Join(refused, err)
 			if refusals >= gatewayConsistentRefusalAttempts {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
-					fmt.Errorf("%w: %d timestamps refused: %w", clusterbackup.ErrConsistentTimestamp, refusals, refused)
+					fmt.Errorf("%w (%d timestamps refused)", err, refusals)
 			}
 			if err := waitGatewayConsistentRetry(ctx, gatewayConsistentRefusalBackoff<<(refusals-1)); err != nil {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
@@ -387,10 +388,10 @@ func runGatewayConsistentBackupAttempts(
 		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || submitted {
 			return result, cc, err
 		}
-		drift = errors.Join(drift, err)
+		drift = err
 	}
 	return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
-		fmt.Errorf("%w: %d attempts exhausted: %w", gateway.ErrBackupCatalogDrift, gatewayBackupCatalogAttempts, drift)
+		fmt.Errorf("%w (%d attempts exhausted)", drift, gatewayBackupCatalogAttempts)
 }
 
 func waitGatewayConsistentRetry(ctx context.Context, delay time.Duration) error {

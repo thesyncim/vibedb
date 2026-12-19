@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
@@ -84,9 +85,21 @@ func (resolver *gatewayBackupLeaderResolver) ResolveBackupLeader(ctx context.Con
 			}, ReadDeadline: resolver.read, WriteDeadline: resolver.write}
 			return endpoint.Member, client, nil
 		}
-		observed = errors.Join(observed, err)
+		if err != nil {
+			observed = err
+		}
 	}
-	return 0, nil, errors.Join(errGatewayBackupRemote, observed)
+	return 0, nil, backupLeaderUnavailable(group, observed)
+}
+
+// backupLeaderUnavailable reports, on one line and cause first, that no
+// replica of group answered as its serving leader; observed is the last
+// replica's observation error, if any.
+func backupLeaderUnavailable(group raftmember.GroupKey, observed error) error {
+	if observed == nil {
+		return fmt.Errorf("%w: no replica of group %x reports itself leader", errGatewayBackupRemote, group.GroupID[:])
+	}
+	return fmt.Errorf("%w (group %x: %w)", observed, group.GroupID[:], errGatewayBackupRemote)
 }
 
 func gatewayBackupObservationStep(operation [sha256.Size]byte, group raftmember.GroupKey) [sha256.Size]byte {
