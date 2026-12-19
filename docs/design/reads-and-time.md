@@ -23,6 +23,29 @@ SELECT id, quantity FROM stock WHERE id = 7;
 SET vibedb.read_policy = 'strong';
 ```
 
+On a development cluster, with one row inserted just before, all three
+policies returned it. The stale read is allowed to: its cutoff is a
+lower bound on what the replica must hold, not a snapshot.
+
+```text
+ id | quantity
+----+----------
+ 7  | 12
+(1 row)
+```
+
+| Statement | Result |
+| --- | --- |
+| `SET vibedb.read_staleness = '500ms'` | `22023`: `gateway: ReadStale staleness is below the servable minimum: 500ms; the bound must be at least 700ms` |
+| `SET vibedb.read_policy = 'nearest'` | `22023`: `invalid value for parameter "vibedb.read_policy": "nearest" (accepted values: strong, follower, stale)` |
+| `SET vibedb.read_policy = ...` after `BEGIN` | `25001`: `vibedb.read_policy cannot be changed inside a transaction block`. Every statement in a block reads `strong`. |
+
+**Invariants.** A `strong` or `follower` read returns every write
+acknowledged before the read began, for each group it touches. A `stale`
+read returns every write at or below its cutoff. No policy lets a replica
+answer without passing its serving fence, and none gives one snapshot
+across groups.
+
 For a historical report, use [AS OF SYSTEM TIME](as-of-reads.md).
 For a transaction across groups, see [distributed transactions](distributed-transactions.md).
 
