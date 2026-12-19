@@ -208,7 +208,7 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 			if !stored.Equal(record) && (stored.CatalogGeneration != record.CatalogGeneration ||
 				stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)) {
 				if stored.Cursor[0] != record.Cursor[0] {
-					return coordinator.ResumeExport(ctx, stored)
+					return coordinator.ResumePartialExport(ctx, stored)
 				}
 				// A crashed run submitted this collection against an inventory
 				// the catalog has since replaced.
@@ -217,7 +217,7 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 						gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, record.CatalogGeneration)
 			}
 			if !stored.Equal(record) {
-				return coordinator.ResumeExport(ctx, stored)
+				return coordinator.ResumePartialExport(ctx, stored)
 			}
 			record, submitted = stored, true
 		case errors.Is(readErr, gateway.ErrReplicatedOperationMissing):
@@ -423,8 +423,13 @@ func resumeConsistentGatewayExport(
 	if err != nil {
 		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 	}
-	if !ok || (explicitTimestamp && cc.SnapshotTimestamp != snapshotTimestamp) {
-		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, clusterbackup.ErrConsistentTimestamp
+	if !ok {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, clusterbackup.PartialBackupModeError(stored.ID)
+	}
+	if explicitTimestamp && cc.SnapshotTimestamp != snapshotTimestamp {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
+			fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
+				clusterbackup.ErrConsistentTimestamp, cc.SnapshotTimestamp, snapshotTimestamp)
 	}
 	return resumed, cc, nil
 }

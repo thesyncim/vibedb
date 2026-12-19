@@ -276,6 +276,24 @@ func (coordinator *BackupRepositoryCoordinator) ResumeExport(ctx context.Context
 	return record, certificate, nil
 }
 
+// ResumePartialExport settles a publication like ResumeExport for a backup
+// requested with partial transactions allowed, and refuses one that was
+// published as a consistent backup.
+func (coordinator *BackupRepositoryCoordinator) ResumePartialExport(ctx context.Context,
+	record ReplicatedOperationRecord,
+) (ReplicatedOperationRecord, clusterbackup.Certificate, error) {
+	resumed, certificate, err := coordinator.ResumeExport(ctx, record)
+	if err != nil {
+		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
+	}
+	if _, consistent, err := coordinator.repository.VerifyConsistentSidecarIfPresent(certificate); err != nil {
+		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
+	} else if consistent {
+		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, clusterbackup.ConsistentBackupModeError(record.ID)
+	}
+	return resumed, certificate, nil
+}
+
 // StageRestore verifies every artifact from the coordinator-owned immutable
 // export, builds a non-serving root, and only then advances the replicated
 // lifecycle. It never creates databases, members, stores, routes, or grants.

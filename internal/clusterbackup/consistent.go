@@ -30,6 +30,11 @@ var (
 	// coordination fails.
 	ErrConsistentTimestamp = errors.New("clusterbackup: inconsistent HLC snapshot timestamp")
 
+	// ErrBackupMode is returned when a backup ID already published in one
+	// mode (consistent, or with partial transactions allowed) is retried in
+	// the other. Neither publication is ever returned for the other mode.
+	ErrBackupMode = errors.New("clusterbackup: backup ID was published in the other mode")
+
 	consistentCertMagic = [8]byte{'V', 'B', 'C', 'O', 'N', 'S', 'B', 'K'}
 )
 
@@ -316,7 +321,7 @@ func (r *BackupRepository) CollectConsistentLive(
 				return err
 			}
 			if !ok {
-				return fmt.Errorf("%w: backup for operation %x has no consistent sidecar", ErrConsistentTimestamp, operation[:8])
+				return PartialBackupModeError(operation)
 			}
 			if explicitTimestamp && existing.SnapshotTimestamp != snapshotTimestamp {
 				return fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
@@ -394,7 +399,7 @@ func (r *BackupRepository) findPublishedConsistent(
 		return ConsistentCertificate{}, false, err
 	}
 	if !ok {
-		return ConsistentCertificate{}, false, fmt.Errorf("%w: backup for operation %x has no consistent sidecar", ErrConsistentTimestamp, operation[:8])
+		return ConsistentCertificate{}, false, PartialBackupModeError(operation)
 	}
 	if explicitTimestamp && cc.SnapshotTimestamp != snapshotTimestamp {
 		return ConsistentCertificate{}, false, fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
@@ -675,4 +680,18 @@ type liveConsistentAdapter struct {
 
 func (a liveConsistentAdapter) Export(ctx context.Context, req LiveRequest, dst io.Writer) (GroupCut, error) {
 	return a.fn(ctx, req, dst)
+}
+
+// PartialBackupModeError refuses a consistent retry of a backup ID that was
+// published with partial transactions allowed.
+func PartialBackupModeError(operation [sha256.Size]byte) error {
+	return fmt.Errorf("%w: backup %x was published with partial transactions allowed; retry it with --allow-partial-transactions or use a new backup_id",
+		ErrBackupMode, operation[:])
+}
+
+// ConsistentBackupModeError refuses a partial-transaction retry of a backup
+// ID that was published as a consistent backup.
+func ConsistentBackupModeError(operation [sha256.Size]byte) error {
+	return fmt.Errorf("%w: backup %x was published as a consistent backup; retry it without --allow-partial-transactions or use a new backup_id",
+		ErrBackupMode, operation[:])
 }

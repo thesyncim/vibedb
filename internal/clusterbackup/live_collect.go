@@ -95,7 +95,18 @@ type liveCollectCommitOptions struct {
 func (r *BackupRepository) CollectLive(ctx context.Context, operation [sha256.Size]byte,
 	authority CatalogCut, sources []LiveArtifactSource, certify CertifyCuts,
 ) (Certificate, error) {
-	return r.collectLiveInternal(ctx, operation, authority, sources, certify, liveCollectCommitOptions{})
+	return r.collectLiveInternal(ctx, operation, authority, sources, certify, liveCollectCommitOptions{
+		checkExisting: func(record backupRecord) error {
+			_, consistent, err := r.verifyConsistentSidecarLocked(record)
+			if err != nil {
+				return err
+			}
+			if consistent {
+				return ConsistentBackupModeError(operation)
+			}
+			return nil
+		},
+	})
 }
 
 func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [sha256.Size]byte,

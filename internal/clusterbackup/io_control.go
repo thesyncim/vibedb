@@ -294,6 +294,7 @@ func IsTransientError(err error) bool {
 		errors.Is(err, ErrBound) ||
 		errors.Is(err, ErrNotFound) ||
 		errors.Is(err, ErrConsistentTimestamp) ||
+		errors.Is(err, ErrBackupMode) ||
 		errors.Is(err, ErrInvalidChain) ||
 		errors.Is(err, ErrBackupHasDependents) ||
 		errors.Is(err, ErrRestoreVerify) ||
