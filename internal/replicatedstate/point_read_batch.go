@@ -288,14 +288,14 @@ func (m *Machine) PointReadBatchAdmittedInto(
 	// tracks zero active intent rows, no intent key can exist in system.Table.
 	if m.checkpointGroup == nil || m.state.TransactionIntentRows != 0 {
 		err = request.each(func(_ uint32, relation replication.RelationID, key []byte) error {
-			_, blocked, lookupErr := lookupTransactionIntentOwner(
+			owner, blocked, lookupErr := lookupTransactionIntentOwner(
 				pointSnapshot{live: m.system.Table}, relation, key,
 			)
 			if lookupErr != nil {
 				return lookupErr
 			}
 			if blocked {
-				return ErrTransactionIntentActive
+				return &TransactionIntentActiveError{Owner: owner}
 			}
 			return nil
 		})

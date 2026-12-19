@@ -1225,8 +1225,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			return &ReplicatedResponse{Kind: ReplicatedRefusal,
 				Refusal: ReplicatedRefusalReadBufferBound, HasState: true, State: wireState}
 		case errors.Is(readErr, replicatedstate.ErrTransactionIntentActive):
-			return &ReplicatedResponse{Kind: ReplicatedRefusal,
-				Refusal: ReplicatedRefusalReadIntentActive, HasState: true, State: wireState}
+			return replicatedIntentRefusal(readErr, wireState)
 		case errors.Is(readErr, raftservice.ErrIngressFull),
 			errors.Is(readErr, raftservice.ErrPendingReadsFull):
 			return &ReplicatedResponse{Kind: ReplicatedRefusal,
@@ -1291,8 +1290,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalReadBufferBound,
 				HasState: true, State: wireState}
 		case errors.Is(readErr, replicatedstate.ErrTransactionIntentActive):
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalReadIntentActive,
-				HasState: true, State: wireState}
+			return replicatedIntentRefusal(readErr, wireState)
 		case errors.Is(readErr, raftservice.ErrIngressFull),
 			errors.Is(readErr, raftservice.ErrPendingReadsFull):
 			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalAdmissionBound,
@@ -2120,4 +2118,15 @@ func roundTripReplicated(
 		return nil, errors.Join(raftservice.ErrOutcomeUnknown, err)
 	}
 	return response, err
+}
+
+// replicatedIntentRefusal refuses a read that met an active intent, naming
+// the intent's owner when the read knows it.
+func replicatedIntentRefusal(err error, state ReplicatedMemberState) *ReplicatedResponse {
+	response := &ReplicatedResponse{Kind: ReplicatedRefusal,
+		Refusal: ReplicatedRefusalReadIntentActive, HasState: true, State: state}
+	if owner, ok := replicatedstate.TransactionIntentOwner(err); ok {
+		response.IntentOwner = owner
+	}
+	return response
 }

@@ -481,3 +481,96 @@ func TestLiveRF3ReplicatedRecordRecoveryIdleProposesNothing(t *testing.T) {
 		t.Fatalf("idle pass report=%+v proposals=%d err=%v", report, proposals, err)
 	}
 }
+
+// A gateway is lost with both targets staged and its record pending. A
+// read on another gateway meets the left intent: the refusal names the
+// owner, and the reader goes straight to that record. It leaves the record
+// while the lease lives and pushes it after, releasing both targets, with
+// no coordinator scan of any group.
+func TestLiveRF3IntentConflictSettlesOwnerDirectly(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	const lease = time.Second
+	a := newLiveRF3RecordGateway(t, h, lease)
+	b := newLiveRF3RecordGateway(t, h, lease)
+	ctx, err := serviceauthzContext(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 31), liveRF3Row(h.rightKey, 32))
+	// Gateway A is lost here.
+
+	key := EncodeDistributedKey("messages", h.leftKey)
+	clock := hlc.NewClock(nil, 50*time.Millisecond)
+	first, err := b.store.ReadMVCC(ctx, h.leftGroup, key, hlc.NewClosedReadCut(clock.Now()), 0)
+	if err != nil || !first.IntentConflict {
+		t.Fatalf("first read=%+v err=%v, want an intent conflict", first, err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatal("conflicting reads never settled the lost record")
+		}
+		time.Sleep(lease / 4)
+		result, err := b.store.ReadMVCC(ctx, h.leftGroup, key, hlc.NewClosedReadCut(clock.Now()), 0)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if !result.IntentConflict {
+			break
+		}
+	}
+	for _, check := range []struct {
+		group uint64
+		key   string
+	}{{h.leftGroup, h.leftKey}, {h.rightGroup, h.rightKey}} {
+		if _, found := b.read(t, check.group, check.key); found {
+			t.Fatalf("pushed write to %s is visible", check.key)
+		}
+	}
+	b.requireNoRecords(t, h)
+	if last := b.store.recoveryGate.last.Load(); last != 0 {
+		t.Fatal("an owner-naming conflict ran the coordinator-scan pass")
+	}
+}
+
+// A stage that meets a lost gateway's intent probes its own keys for the
+// owner and settles that owner's record once its lease expired, so the
+// retried stage succeeds without any coordinator scan.
+func TestLiveRF3StageConflictSettlesOwnerDirectly(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	const lease = time.Second
+	a := newLiveRF3RecordGateway(t, h, lease)
+	b := newLiveRF3RecordGateway(t, h, lease)
+	ctx, err := serviceauthzContext(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 41), liveRF3Row(h.rightKey, 42))
+	// Gateway A is lost here.
+	time.Sleep(lease + lease/2)
+
+	clock := hlc.NewClock(nil, 50*time.Millisecond)
+	stage := func(txnID uint64) error {
+		readTS := clock.Now()
+		return b.store.StageIntents(ctx, h.leftGroup, txnID, readTS, readTS.Next(), []distributedtxn.WriteIntent{{
+			Op: distributedtxn.WriteOpPut, Key: EncodeDistributedKey("messages", h.leftKey), Value: liveRF3Row(h.leftKey, 43),
+		}})
+	}
+	var conflict *distributedtxn.WriteConflictError
+	if err := stage(7); !errors.As(err, &conflict) {
+		t.Fatalf("first stage err=%v, want a write conflict", err)
+	}
+	if err := stage(8); err != nil {
+		t.Fatalf("retried stage after the owner settled: %v", err)
+	}
+	if err := b.store.ResolveIntent(ctx, h.leftGroup, 8, hlc.Timestamp{}, false); err != nil {
+		t.Fatalf("abort retried stage: %v", err)
+	}
+	if _, found := b.read(t, h.rightGroup, h.rightKey); found {
+		t.Fatal("pushed write to the right key is visible")
+	}
+	b.requireNoRecords(t, h)
+	if last := b.store.recoveryGate.last.Load(); last != 0 {
+		t.Fatal("a stage conflict ran the coordinator-scan pass")
+	}
+}

@@ -798,7 +798,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		case errors.Is(err, replicatedstate.ErrReadBufferBound):
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), false
+			return withReplicatedIntentOwner(server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), err), false
 		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
 		case replicatedReadSourceGone(ctx, err):
@@ -965,7 +965,7 @@ func (server *ReplicatedServer) pointQueryRefusalResponseInto(
 	case errors.Is(err, replicatedstate.ErrReadBufferBound):
 		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 	case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
-		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), false
+		return withReplicatedIntentOwner(server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), err), false
 	case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull),
 		errors.Is(err, replicatedstate.ErrPointReadNotAdmitted):
 		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
@@ -1188,6 +1188,17 @@ func (server *ReplicatedServer) fusedPointRefusalResponseInto(
 		code = ReplicatedRefusalStaleFence
 	}
 	*response = ReplicatedResponse{Kind: kind, Refusal: code, HasState: true, State: *wireState}
+	return response
+}
+
+// withReplicatedIntentOwner names err's intent owner on an intent-active
+// refusal. A refusal the fence check turned stale carries no owner.
+func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *ReplicatedResponse {
+	if response.Kind == ReplicatedRefusal && response.Refusal == ReplicatedRefusalReadIntentActive {
+		if owner, ok := replicatedstate.TransactionIntentOwner(err); ok {
+			response.IntentOwner = owner
+		}
+	}
 	return response
 }
 

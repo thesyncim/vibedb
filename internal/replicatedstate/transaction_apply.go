@@ -14,6 +14,32 @@ import (
 
 var ErrTransactionIntentActive = errors.New("replicatedstate: transaction intent is active")
 
+// TransactionIntentActiveError is a read refused by one transaction's
+// intent. Owner is the intent's transaction ID, so the reader can go
+// straight to that transaction's record instead of searching for it. It
+// matches ErrTransactionIntentActive.
+type TransactionIntentActiveError struct {
+	Owner distributedtxn.ID
+}
+
+func (e *TransactionIntentActiveError) Error() string {
+	return fmt.Sprintf("%s (owner %x)", ErrTransactionIntentActive.Error(), e.Owner[:])
+}
+
+func (e *TransactionIntentActiveError) Is(target error) bool {
+	return target == ErrTransactionIntentActive
+}
+
+// TransactionIntentOwner returns the owner err names when err is a read
+// refused by one known transaction's intent.
+func TransactionIntentOwner(err error) (distributedtxn.ID, bool) {
+	var active *TransactionIntentActiveError
+	if err == nil || !errors.As(err, &active) || active.Owner == (distributedtxn.ID{}) {
+		return distributedtxn.ID{}, false
+	}
+	return active.Owner, true
+}
+
 // ErrCommitBelowPrepare refuses an apply-release whose commit timestamp is
 // below the participant's prepare timestamp.
 var ErrCommitBelowPrepare = errors.New("replicatedstate: commit timestamp below prepare timestamp")

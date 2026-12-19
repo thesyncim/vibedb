@@ -136,6 +136,21 @@ func (s *ReplicatedShardParticipantStore) recoverRecord(
 	if err != nil || !record.Found {
 		return err
 	}
+	return s.settleRecord(ctx, state, anchor, id, participants, record, report)
+}
+
+// settleRecord settles one interactive record of anchor group anchor from
+// its read state record (recoverRecord).
+func (s *ReplicatedShardParticipantStore) settleRecord(
+	ctx context.Context,
+	state *interactiveRecovery,
+	anchor uint64,
+	id distributedtxn.ID,
+	participants int,
+	record txnRecordState,
+	report *InteractiveRecoveryReport,
+) error {
+	records := s.txnRecords.Load()
 	state.participants = record.Participants[:0]
 	if record.Status == txnRecordPending {
 		aborted, live, err := s.pushAbortTxnRecord(ctx, anchor, id, record.Revision, participants)
@@ -219,4 +234,111 @@ func (s *ReplicatedShardParticipantStore) noteIntentConflict(ctx context.Context
 		return
 	}
 	_, _ = s.recoverInteractiveRecords(ctx, &gate.state)
+}
+
+// settleIntentOwner settles the one transaction whose intent refused a read
+// or write on group, going straight to its record:
+//   - The intent's target on group names the coordinator (anchor) group.
+//   - The anchor's interactive record is settled as a recovery pass would
+//     (settleRecord): pushed once its lease expired, its targets released
+//     at the decision, then retired.
+//
+// A live record is not looked at again before its lease expiry, and a
+// non-interactive owner (its request runner recovers it) not before the
+// recovery interval passes. Errors are dropped: the caller reports the
+// conflict either way, and its retry reaches this again.
+func (s *ReplicatedShardParticipantStore) settleIntentOwner(ctx context.Context, group uint64, owner distributedtxn.ID) {
+	records := s.txnRecords.Load()
+	if records == nil || owner == (distributedtxn.ID{}) || records.ownsLive(owner) {
+		return
+	}
+	now := s.nowNano()
+	if !s.ownerBackoff.due(owner, now) {
+		return
+	}
+	snap := s.catalog.Current()
+	if snap == nil {
+		return
+	}
+	target, found, err := s.readTargetRecovery(ctx, snap, group, owner)
+	if err != nil || !found {
+		// Released between the refusal and this read: the retry finds the
+		// key free.
+		return
+	}
+	anchor, ok := s.catalogIndexFor(snap).groups[target.CoordinatorGroup]
+	if !ok {
+		s.ownerBackoff.wait(owner, now, now+int64(s.recoveryInterval))
+		return
+	}
+	record, err := s.lookupTxnRecord(ctx, anchor, owner, 0, nil)
+	if err != nil || !record.Found {
+		s.ownerBackoff.wait(owner, now, now+int64(s.recoveryInterval))
+		return
+	}
+	if record.Status == txnRecordPending && now < record.ExpiryWall {
+		// The push would only meet the live lease.
+		s.ownerBackoff.wait(owner, now, record.ExpiryWall)
+		return
+	}
+	var (
+		state  interactiveRecovery
+		report InteractiveRecoveryReport
+	)
+	if err := s.settleRecord(ctx, &state, anchor, owner, len(record.Participants), record, &report); err != nil || report.Live != 0 {
+		s.ownerBackoff.wait(owner, now, now+int64(s.recoveryInterval))
+	}
+}
+
+// settleIntentConflict settles the owner a read refusal err names, or runs
+// the rate-limited recovery pass when the refusal names none.
+func (s *ReplicatedShardParticipantStore) settleIntentConflict(ctx context.Context, group uint64, err error) {
+	if owner, ok := replicatedIntentOwner(err); ok {
+		s.settleIntentOwner(ctx, group, owner)
+		return
+	}
+	s.noteIntentConflict(ctx)
+}
+
+// intentOwnerBackoff holds, per intent owner, the earliest time a conflict
+// should read that owner's record again. Entries past their time are
+// pruned inline whenever the map doubles since the last prune, so the map
+// holds at most about twice the owners still being waited on.
+type intentOwnerBackoff struct {
+	mu      sync.Mutex
+	until   map[distributedtxn.ID]int64
+	pruneAt int
+}
+
+// due reports whether owner's record may be read at now.
+func (b *intentOwnerBackoff) due(owner distributedtxn.ID, now int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	until, ok := b.until[owner]
+	if !ok {
+		return true
+	}
+	if now < until {
+		return false
+	}
+	delete(b.until, owner)
+	return true
+}
+
+// wait defers owner's next record read from now until until.
+func (b *intentOwnerBackoff) wait(owner distributedtxn.ID, now, until int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.until == nil {
+		b.until = make(map[distributedtxn.ID]int64)
+	}
+	if len(b.until) >= b.pruneAt {
+		for id, at := range b.until {
+			if at <= now {
+				delete(b.until, id)
+			}
+		}
+		b.pruneAt = max(2*len(b.until), 64)
+	}
+	b.until[owner] = until
 }
