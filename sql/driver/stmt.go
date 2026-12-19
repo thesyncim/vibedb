@@ -794,6 +794,14 @@ func (s *stmt) queryRowsCandidates(
 				_, pointRead = s.conn.tx.serializablePointQuery(s)
 			}
 		}
+		// A search over a point read parses against the base snapshot's tin
+		// index, which is the read state only when nothing is staged. Staged
+		// rows' terms live in the overlay, whose source indexes them.
+		fullTextBase := state.snapshot != nil && !state.truncated && state.writes.count() == 0 &&
+			(state.readCut == nil || state.readCut.FullOwnership())
+		if pointRead && s.query.UsesFullText() && !fullTextBase {
+			pointRead = false
+		}
 		if pointRead {
 			var keys []string
 			var keyErr error
@@ -814,6 +822,8 @@ func (s *stmt) queryRowsCandidates(
 			)
 			if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
 				source, err = s.conn.tx.querySource(s.query.Table())
+			} else if err == nil && s.query.UsesFullText() {
+				source = source.WithFullTextSnapshot(state.snapshot)
 			}
 		} else if !state.incarnation.isColumnar() && s.transactionPrimaryRangeEligible(state) {
 			bounds, eligible, empty, bindErr := s.conn.bindPrimaryRangeProgram(s.primaryRange, args, state.limits.MaxKeyBytes)
@@ -1061,6 +1071,14 @@ func (s *stmt) queryRowsCandidates(
 				source, err = s.conn.pointTableSource(
 					ctx, t, keys, s.views == nil && !s.query.RequiresCatalog(),
 				)
+				if err == nil && s.query.UsesFullText() {
+					// The fetched rows carry no tin index; the search
+					// parses against the table's own snapshot.
+					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+					if err == nil {
+						source = source.WithFullTextSnapshot(snapshot)
+					}
+				}
 				if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
 					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
 					if err == nil {

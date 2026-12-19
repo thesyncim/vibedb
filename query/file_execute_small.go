@@ -142,8 +142,10 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 // durable ranges keeps the complete predicate authoritative; its Segment
 // fallback covers complex paths and uncommon JSON roots.
 func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
-	if err := rejectTinMatch(p, "a validated raw source"); err != nil {
-		return err
+	if !e.pointMatchesBound {
+		if err := rejectTinMatch(p, "a validated raw source"); err != nil {
+			return err
+		}
 	}
 	if e.file.small == nil {
 		e.file.small = &fileSmallScan{}
@@ -156,7 +158,7 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 			return err
 		}
 		e.Stats = ExecStats{}
-		return p.runInto(&e.Result, docs, &e.Workspace, e.Options.Workers)
+		return p.runSegmentInto(&e.Result, docs, &e.Workspace, e.Options.Workers, e.pointMatchesBound)
 	}
 	s := e.file.small
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, ExecStats{}, normalizedFileOptions{}, false, false, 0
