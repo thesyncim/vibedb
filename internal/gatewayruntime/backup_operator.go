@@ -207,6 +207,11 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 			if stored.ID != record.ID || stored.Kind != record.Kind {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, gateway.ErrBackupOperation
 			}
+			if stored.Cursor[0] == record.Cursor[0] {
+				if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, true, hlc.Timestamp{}); err != nil || found {
+					return next, published.Certificate, err
+				}
+			}
 			if !stored.Equal(record) && (stored.CatalogGeneration != record.CatalogGeneration ||
 				stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)) {
 				if stored.Cursor[0] != record.Cursor[0] {
@@ -323,6 +328,11 @@ func runGatewayConsistentBackupAttempts(
 			}
 			if stored.ID != record.ID || stored.Kind != record.Kind {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, gateway.ErrBackupOperation
+			}
+			if stored.Cursor[0] == record.Cursor[0] {
+				if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, false, snapshotTimestamp); err != nil || found {
+					return next, published, err
+				}
 			}
 			if !stored.Equal(record) && (stored.CatalogGeneration != record.CatalogGeneration ||
 				stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)) {

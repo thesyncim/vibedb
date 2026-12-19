@@ -70,8 +70,19 @@ func (coordinator *BackupRepositoryCoordinator) Publish(ctx context.Context,
 		if err := coordinator.repository.Publish(certificate, artifacts...); err != nil {
 			return ReplicatedOperationRecord{}, err
 		}
-		published, err := coordinator.repository.Certificate(certificate.Digest)
-		if err != nil || published.Digest != certificate.Digest ||
+	}
+	return coordinator.advancePublished(ctx, record, certificate.Digest)
+}
+
+// advancePublished advances only a certificate already committed to the
+// repository. Never re-encode its vector or allocate placeholder artifacts.
+func (coordinator *BackupRepositoryCoordinator) advancePublished(ctx context.Context, record ReplicatedOperationRecord, digest [sha256.Size]byte) (ReplicatedOperationRecord, error) {
+	if !coordinator.lifecycle.authorized() {
+		return ReplicatedOperationRecord{}, ErrBackupOperation
+	}
+	if validBackupRecord(record, backupStageCollecting) {
+		published, err := coordinator.repository.Certificate(digest)
+		if err != nil || published.Digest != digest ||
 			!backupCertificateMatchesIntent(record, published) {
 			return ReplicatedOperationRecord{}, errors.Join(ErrBackupOperation, err)
 		}
@@ -122,10 +133,7 @@ func (coordinator *BackupRepositoryCoordinator) CollectLive(ctx context.Context,
 	if err != nil {
 		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 	}
-	// Existing publication is selected before readers are consumed; the exact
-	// arity retains the repository's complete-vector grammar.
-	artifacts := make([]clusterbackup.ArtifactInput, len(certificate.Groups))
-	exported, err := coordinator.Publish(ctx, record, certificate, artifacts...)
+	exported, err := coordinator.advancePublished(ctx, record, certificate.Digest)
 	if err != nil {
 		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 	}
@@ -151,8 +159,7 @@ func (coordinator *BackupRepositoryCoordinator) CollectConsistentLive(ctx contex
 	if err != nil {
 		return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 	}
-	artifacts := make([]clusterbackup.ArtifactInput, len(consistentCert.Certificate.Groups))
-	exported, err := coordinator.Publish(ctx, record, consistentCert.Certificate, artifacts...)
+	exported, err := coordinator.advancePublished(ctx, record, consistentCert.Certificate.Digest)
 	if err != nil {
 		return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 	}
@@ -246,6 +253,41 @@ func (coordinator *BackupRepositoryCoordinator) CollectConsistentFromLeaders(ctx
 		}
 	}
 	return coordinator.CollectConsistentLive(ctx, record, cut, snapshotTimestamp, sources, certify)
+}
+
+// ResumePublishedCollection closes the crash window between durable
+// publication and the first catalog advance. The original intent binds the
+// inventory even after a split. A missing publication permits recollection
+// only after the caller has checked that the inventory still matches.
+func (coordinator *BackupRepositoryCoordinator) ResumePublishedCollection(ctx context.Context, record ReplicatedOperationRecord, partial bool, requested hlc.Timestamp) (ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, bool, error) {
+	var empty clusterbackup.ConsistentCertificate
+	if coordinator == nil || ctx == nil || !coordinator.lifecycle.authorized() || !validBackupRecord(record, backupStageCollecting) {
+		return record, empty, false, ErrBackupOperation
+	}
+	digest, found, err := coordinator.repository.PublishedDigest(record.ID)
+	if err != nil || !found {
+		return record, empty, false, err
+	}
+	cert, err := coordinator.repository.Certificate(digest)
+	if err != nil {
+		return record, empty, false, err
+	}
+	cc, consistent, err := coordinator.repository.VerifyConsistentSidecarIfPresent(cert)
+	if err != nil {
+		return record, empty, false, err
+	}
+	if consistent && partial {
+		return record, empty, false, clusterbackup.ConsistentBackupModeError(record.ID)
+	}
+	if !consistent && !partial {
+		return record, empty, false, clusterbackup.PartialBackupModeError(record.ID)
+	}
+	if !requested.IsEmpty() && requested != cc.SnapshotTimestamp {
+		return record, empty, false, clusterbackup.ErrConsistentTimestamp
+	}
+	cc.Certificate = cert
+	next, err := coordinator.advancePublished(ctx, record, digest)
+	return next, cc, err == nil, err
 }
 
 // ResumeExport settles a certificate-last repository publication after a

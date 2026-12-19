@@ -82,7 +82,8 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 			&stdout, &stderr,
 			func(_ context.Context, _ string, req []byte) ([]byte, error) {
 				sentLine = string(req)
-				return []byte(`{"backup_id":"` + opID + `","backup_stage":3,"backup_proof":"` + proof + `","consistent":true,"snapshot_timestamp":1700000000000000001}` + "\n"), nil
+				generated := strings.TrimSuffix(strings.TrimPrefix(sentLine, `{"op":"backup","backup_id":"`), `"}`+"\n")
+				return []byte(`{"backup_id":"` + generated + `","backup_stage":3,"backup_proof":"` + proof + `","consistent":true,"snapshot_timestamp":1700000000000000001}` + "\n"), nil
 			},
 		)
 		if code != 0 {
@@ -112,6 +113,18 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 		}
 		if !strings.Contains(stdout.String(), "consistent=false") {
 			t.Fatalf("stdout=%q does not report the inconsistent cut", stdout.String())
+		}
+	})
+
+	t.Run("reject downgraded or mismatched publication", func(t *testing.T) {
+		base := `{"backup_id":"` + opID + `","backup_stage":3,"backup_proof":"` + proof + `"`
+		cut := `,"consistent":true,"snapshot_timestamp":100,"snapshot_logical":2}`
+		for _, reply := range []string{base + "}", base + `,"consistent":true}`, strings.Replace(base, opID, proof, 1) + cut, strings.Replace(base, proof, "", 1) + cut, strings.Replace(base, ":3", ":2", 1) + cut, base + strings.Replace(cut, ":2", ":1", 1), base + strings.Replace(cut, ":100", ":101", 1)} {
+			var out, diagnostic bytes.Buffer
+			code := runClusterBackupWithWriters([]string{"create", "--profile", "/tmp/operator.vibejson", "--backup-id", opID, "--snapshot-timestamp", "100", "--snapshot-logical", "2", "--json"}, &out, &diagnostic, func(context.Context, string, []byte) ([]byte, error) { return []byte(reply), nil })
+			if code != 1 || out.Len() != 0 || !strings.Contains(diagnostic.String(), opID) {
+				t.Fatalf("reply=%s code=%d stdout=%s stderr=%s", reply, code, &out, &diagnostic)
+			}
 		}
 	})
 
@@ -157,4 +170,16 @@ func TestClusterBackupCLIConsistentFlagsAndCanonicalWire(t *testing.T) {
 			}
 		}
 	})
+}
+
+func BenchmarkBackupCreateReply(b *testing.B) {
+	id := strings.Repeat("a", 64)
+	opts := clusterBackupOptions{backupID: id}
+	r := clusterBackupWireResponse{BackupID: id, BackupStage: 3, BackupProof: strings.Repeat("b", 64), Consistent: true, SnapshotTimestamp: 100}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := validateCreateReply(opts, &r); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
