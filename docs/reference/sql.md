@@ -640,6 +640,22 @@ Conflict tracking still grows with the transaction's read set.
   ordered windows keep the best candidates. Larger sorts can spill runs
   to disk and merge them as the caller requests rows.
 
+#### Hash two-table equi-joins
+
+A two-table inner, left or right join whose `ON` clause contains an
+equality between the two tables streams as a Grace hash join. The side
+whose rows are not preserved is the build side. While it fits the join
+memory (32 MiB), the gateway holds it as one batch and streams the
+other side past it in large pages. A larger build side spills: both
+sides are routed by the hash of their join key into 32 partitions of
+one scratch file. Each partition pair is then joined separately, and a
+pair whose build side still does not fit is split again with a new
+seed, up to four levels. Below that depth, rows that share one key
+value are loaded together. The work grows with the inputs rather than
+their product. The scratch file is unlinked when it is created and
+closed with the result. `FULL` joins and joins without an equality key
+use the page replay below.
+
 #### Replay join inputs
 
 Joins with simple column projections can mix inner, cross, left,

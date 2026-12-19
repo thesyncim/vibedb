@@ -161,7 +161,16 @@ func (j *streamJoinState) probePage(probe *distributedRowStream) (bool, error) {
 }
 
 func (s *distributedRowStream) nextJoin() (query.Cursor, bool, error) {
+	if s.hashJoin != nil {
+		return s.nextHashJoin()
+	}
 	if s.join == nil {
+		if left, right, ok := streamHashJoinKeys(s.stmt.tree); ok {
+			if err := s.openHashJoin(left, right); err != nil {
+				return query.Cursor{}, false, err
+			}
+			return s.nextHashJoin()
+		}
 		if err := s.openJoin(); err != nil {
 			return query.Cursor{}, false, err
 		}
