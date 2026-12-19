@@ -229,3 +229,26 @@ func TestPGWireRoleConnectionLimit(t *testing.T) {
 		requireSCRAMSession(t, srv, "carol", "carol-pw", "app")
 	}
 }
+
+// A role's statement rate set with ALTER ROLE ... SET throttles its sessions
+// on the gateway with 53400; the role cannot lift it.
+func TestPGWireRoleStatementRate(t *testing.T) {
+	store, err := driver.NewFileRBACStore(filepath.Join(t.TempDir(), "cluster.rbac"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newSettingsTestGateway(t, store)
+	admin := requireSCRAMSession(t, srv, "admin", "admin-pw", "app")
+	wireRequireOK(t, admin.query(t, `CREATE ROLE dave WITH LOGIN PASSWORD 'dave-pw'`), 'I')
+	wireRequireOK(t, admin.query(t, `ALTER ROLE dave SET vibedb.max_statements_per_second = 1`), 'I')
+	dave := requireSCRAMSession(t, srv, "dave", "dave-pw", "app")
+	wireRequireOK(t, dave.query(t, `SELECT 1`), 'I')
+	msgs := dave.query(t, `SELECT 1`)
+	assertWireSQLState(t, "dave over rate", msgs, "53400")
+	time.Sleep(1100 * time.Millisecond)
+	assertWireSQLState(t, "dave lifts own rate", dave.query(t, `SET vibedb.max_statements_per_second = 0`), "42501")
+	// The admin role has no rate.
+	for i := 0; i < 5; i++ {
+		wireRequireOK(t, admin.query(t, `SELECT 1`), 'I')
+	}
+}

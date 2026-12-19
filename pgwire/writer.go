@@ -34,6 +34,9 @@ type writer struct {
 	buf         []byte
 	err         error
 	beforeWrite func()
+	// sent counts every byte written, for the vibedb.max_bytes_per_second
+	// rate. Counting unconditionally is cheaper than a branch.
+	sent int64
 }
 
 func newWriter(w io.Writer, bufSize int) *writer {
@@ -66,6 +69,7 @@ func (w *writer) write(b []byte) {
 	if w.beforeWrite != nil && len(b) > w.bw.Available() {
 		w.beforeWrite()
 	}
+	w.sent += int64(len(b))
 	_, w.err = w.bw.Write(b)
 }
 

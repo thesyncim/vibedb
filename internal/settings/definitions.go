@@ -8,6 +8,7 @@ const (
 	catCompat          = "Version and Platform Compatibility / Previous PostgreSQL Versions"
 	catResourceMem     = "Resource Usage / Memory"
 	catResourceTxn     = "Resource Usage / Transactions"
+	catResourceRate    = "Resource Usage / Rates"
 	catWAL             = "Write-Ahead Log / Settings"
 	catPreset          = "Preset Options"
 	catLock            = "Lock Management"
@@ -85,6 +86,15 @@ var definitions = []Setting{
 		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
 		Category: catResourceTxn, Short: "Sets the maximum distinct keys one cluster transaction may write (0 is unlimited)."},
 
+	// Rates, per role on each gateway: every session of the role draws on one
+	// bucket. Superuser context for the same reason as the size limits.
+	{Name: MaxStatementsPerSecond, Kind: KindInt, Context: ContextSuperuser,
+		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
+		Category: catResourceRate, Short: "Sets the maximum statements per second all sessions of the role may start on this gateway (0 is unlimited)."},
+	{Name: MaxBytesPerSecond, Kind: KindInt, Unit: UnitByte, Context: ContextSuperuser,
+		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
+		Category: catResourceRate, Short: "Sets the maximum protocol bytes per second, sent and received, all sessions of the role may use on this gateway (0 is unlimited)."},
+
 	// Memory.
 	{Name: "work_mem", Kind: KindInt, Unit: UnitKilobyte, Context: ContextUser, Default: "64MB",
 		Min: 64, Max: maxInt64 / 1024,
@@ -144,4 +154,6 @@ func requireOn(v Value) error {
 const (
 	MaxTransactionWriteBytes = "vibedb.max_transaction_write_bytes"
 	MaxTransactionWriteKeys  = "vibedb.max_transaction_write_keys"
+	MaxStatementsPerSecond   = "vibedb.max_statements_per_second"
+	MaxBytesPerSecond        = "vibedb.max_bytes_per_second"
 )

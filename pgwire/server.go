@@ -213,6 +213,9 @@ const (
 
 // A Server is an experimental PostgreSQL wire-protocol endpoint supporting a documented SQL subset over one database.
 type Server struct {
+	// roleRates holds the shared rate buckets of roles with a rate limit set
+	// (rate_limit.go); guarded by mu.
+	roleRates map[string]*roleRate
 	// Cold-path metadata identities are shared by IDE discovery connections.
 	catalogMu         sync.Mutex
 	catalogIDs        map[string]uint32
