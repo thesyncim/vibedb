@@ -207,9 +207,6 @@ func (s *distributedRowStream) nextMulti() (query.Cursor, bool, error) {
 			}
 		}
 	}
-	if err == nil {
-		err = s.budget.Admit(&s.exec.Result)
-	}
 	if err != nil {
 		return query.Cursor{}, false, err
 	}
@@ -238,9 +235,6 @@ func (s *distributedRowStream) completeSelfJoin() (query.Cursor, bool, error) {
 	src := query.FromNamedSnapshots(j.names, j.plan.Table())
 	cur, ok, err := j.plan.TryCompleteJoinPage(&s.exec, src, s.args, readPageRows*readPageRows)
 	if err != nil || !ok {
-		return query.Cursor{}, false, err
-	}
-	if err = s.budget.Admit(&s.exec.Result); err != nil {
 		return query.Cursor{}, false, err
 	}
 	j.done, j.reusable, s.evaluated = true, true, true

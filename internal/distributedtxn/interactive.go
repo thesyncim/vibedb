@@ -178,7 +178,16 @@ type ReapReport struct {
 type BeginOptions struct {
 	Isolation *IsolationLevel
 	ReadCut   *hlc.ReadCut
+	// ReadOnly starts a transaction that can never write; row locks are
+	// tracked as usual (READ ONLY admits FOR SHARE). A
+	// write-free commit validates no reads, so its reads are counted but
+	// their keys are not retained: a read-only scan is bounded by neither
+	// MaxKeys nor the read arena.
+	ReadOnly bool
 }
+
+// ErrTxnReadOnly refuses a write in a read-only transaction.
+var ErrTxnReadOnly = errors.New("distributed transaction is read-only")
 
 type activeTxnEntry struct {
 	txn    *InteractiveTxn
@@ -721,6 +730,7 @@ func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOption
 	dst.coord = c
 	dst.id = c.nextTxnID.Add(1)
 	dst.isolation = iso
+	dst.readOnly = opts.ReadOnly
 	dst.readCut = cut
 	dst.maxConflictTS = hlc.Timestamp{}
 	dst.lastActivityOffsetNS.Store(0)
@@ -1295,6 +1305,7 @@ type InteractiveTxn struct {
 	coord                *InteractiveCoordinator
 	id                   uint64
 	isolation            IsolationLevel
+	readOnly             bool
 	readCut              hlc.ReadCut
 	state                atomic.Uint32 // stores txnLifecycleState; mutations occur under mu
 	maxConflictTS        hlc.Timestamp
@@ -1451,6 +1462,13 @@ func (t *InteractiveTxn) groupCountLocked() int {
 }
 
 func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
+	if t.readOnly {
+		// Nothing validates the reads of a transaction that cannot
+		// write. The count still blocks a later uncertainty restart from
+		// moving the read timestamp under rows already returned.
+		t.readKeys++
+		return nil
+	}
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			if t.ws.findRead(&t.ws.groups[gidx], key) >= 0 {
@@ -2036,6 +2054,9 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 
 	if err := t.checkActiveLocked(); err != nil {
 		return err
+	}
+	if t.readOnly {
+		return ErrTxnReadOnly
 	}
 	t.touchActivityLocked()
 

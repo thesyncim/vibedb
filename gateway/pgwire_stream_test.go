@@ -10,7 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/pgwire"
-	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -98,10 +97,14 @@ func TestDistributedStreamSelect(t *testing.T) {
 	if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
 		t.Fatal(err)
 	}
+	// A stream retains one page, so the session quota (which bounds a
+	// materialized result) never cuts it short.
+	streamed := 0
 	for rows.Next() {
+		streamed++
 	}
-	if err := rows.Close(); !errors.Is(err, query.ErrResultBudget) {
-		t.Fatalf("budget reset across batches: %v", err)
+	if err := rows.Close(); err != nil || streamed != n {
+		t.Fatalf("quota-free stream: rows=%d err=%v want %d", streamed, err, n)
 	}
 }
 

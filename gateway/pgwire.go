@@ -1853,6 +1853,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if s.directTarget.Populated {
 			_ = s.releaseMaterialized()
 		}
+		if materializedReadBound(err) {
+			if handled, streamErr := s.streamAfterBound(ctx, p, args, rows); handled {
+				streaming = streamErr == nil
+				return streamErr
+			}
+		}
 		return postgresReadFailure(ctx, err)
 	}
 	materialized := &s.materialized
@@ -1863,11 +1869,15 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 	}()
 	if s.directTarget.Populated {
-		if s.rows > 0 && s.directTarget.RowCount > s.rows {
-			return ErrResultLimit
-		}
-		if s.bytes > 0 && retainedResultBytes(s.directTarget.RowCount, len(materialized.Columns),
-			s.directTarget.PayloadBytes) > s.bytes {
+		if s.rows > 0 && s.directTarget.RowCount > s.rows ||
+			s.bytes > 0 && retainedResultBytes(s.directTarget.RowCount, len(materialized.Columns),
+				s.directTarget.PayloadBytes) > s.bytes {
+			_ = s.releaseMaterialized()
+			installed = true
+			if handled, streamErr := s.streamAfterBound(ctx, p, args, rows); handled {
+				streaming = streamErr == nil
+				return streamErr
+			}
 			return ErrResultLimit
 		}
 		cursor, err := query.NewResultCursor(materialized)
@@ -1881,10 +1891,68 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return nil
 	}
 	if err := s.materializeGatewayResult(result, rows); err != nil {
+		if materializedReadBound(err) {
+			_ = s.releaseMaterialized()
+			installed = true
+			if handled, streamErr := s.streamAfterBound(ctx, p, args, rows); handled {
+				streaming = streamErr == nil
+				return streamErr
+			}
+		}
 		return err
 	}
 	installed = true
 	return nil
+}
+
+// materializedReadBound reports that the pushed-down plan refused to
+// materialize its result or intermediate state within a fixed reply or
+// session bound (54000). No row has reached the client at that point.
+func materializedReadBound(err error) bool {
+	if errors.Is(err, ErrResultLimit) || errors.Is(err, query.ErrResultBudget) ||
+		errors.Is(err, query.ErrIntermediateBudget) {
+		return true
+	}
+	var coded interface{ SQLState() string }
+	return errors.As(err, &coded) && coded.SQLState() == "54000"
+}
+
+// streamAfterBound continues an autocommit SELECT whose pushed-down plan
+// could not materialize its result on the snapshot stream: a read-only
+// transaction at one cluster-wide read cut that pages rows from every shard,
+// spills sorts, groups and join replays, and retains only the current page.
+// handled is false when the statement has no streaming form; the caller
+// then reports the original bound.
+func (s *postgresSession) streamAfterBound(ctx context.Context, p *postgresStatement, args []any, rows *pgwire.BackendRows) (bool, error) {
+	if s.backend == nil || s.backend.DistributedTxn == nil || s.distTx != nil || p.explain ||
+		!rows.StreamingAllowed() || !streamSelectEligible(p.tree, p.compiled) {
+		return false, nil
+	}
+	dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
+	if err != nil {
+		return true, err
+	}
+	if !dtx.txn.SupportsKeyPages() {
+		_ = dtx.Rollback(context.WithoutCancel(ctx))
+		return false, nil
+	}
+	dtx.SetLockTimeout(s.lockTimeout)
+	stream, err := p.newRowStream(ctx, dtx, true, args, query.ExecOptions{
+		Cancel:            s.flag,
+		Memory:            s.statementMemory(),
+		IntermediateBytes: s.intermediate,
+		Graph:             s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions(),
+	})
+	if err == nil {
+		err = rows.SetStream(stream)
+		if err != nil {
+			_ = stream.Close()
+			return true, err
+		}
+		return true, nil
+	}
+	_ = dtx.Rollback(context.WithoutCancel(ctx))
+	return true, err
 }
 
 func (s *postgresSession) encodeQueryParams(args []any) ([]shardservice.Param, error) {

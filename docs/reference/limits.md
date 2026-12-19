@@ -181,7 +181,7 @@ can produce many runs even if the final result contains few rows.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
-| Materialized result | 100,000 rows / 64 MiB (`-1` disables) | default |
+| Materialized result | 100,000 rows / 64 MiB (`-1` disables). A [streamed cluster result](sql.md#distributed-result-streaming) has no row or byte cap, and an autocommit cluster `SELECT` that exceeds it continues as a stream when its shape can stream | default |
 | Intermediate results / join pairs / heap work / exact aggregates | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
 | Recursive CTE | 1,000 iterations, 100,000 rows, 64 MiB | default |
 | Set-operation tree (`UNION`, `INTERSECT`, `EXCEPT`) | 1,000,000 rows, 64 MiB, depth 256, 4,096 nodes | default |
