@@ -11,7 +11,7 @@
 //
 // Usage:
 //
-//	vibedb-verify verify  <store-file|database-dir>
+//	vibedb-verify verify  <store-file|database-dir|sql-catalog>
 //	vibedb-verify salvage <store-file> <output-file>
 //	vibedb-verify repack  <store-file> <output-file>
 //	vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build] [--fail-on-orphans] <backup-repository-dir>
@@ -32,9 +32,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -83,7 +85,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  vibedb-verify verify  <store-file|database-dir>")
+	fmt.Fprintln(os.Stderr, "  vibedb-verify verify  <store-file|database-dir|sql-catalog>")
 	fmt.Fprintln(os.Stderr, "  vibedb-verify salvage <store-file> <output-file>")
 	fmt.Fprintln(os.Stderr, "  vibedb-verify repack  <store-file> <output-file>")
 	fmt.Fprintln(os.Stderr, "  vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build] [--fail-on-orphans] [--rate-limit-bytes <n>] <backup-repository-dir>")
@@ -96,10 +98,37 @@ func runVerify(path string) int {
 		fmt.Fprintf(os.Stderr, "error open=%q: %v\n", path, err)
 		return 1
 	}
+	// A SQL catalog is the catalog file plus its <catalog>.tables directory;
+	// either path verifies every table the catalog names.
+	if catalog, ok := sqlCatalogPath(path, info.IsDir()); ok {
+		return runVerifySQLCatalog(catalog)
+	}
 	if info.IsDir() {
 		return runVerifyDatabase(path)
 	}
 	return runVerifyStore(path)
+}
+
+// sqlCatalogPath reports the SQL catalog file that path names: the catalog
+// itself when <path>.tables is a directory, or the catalog beside a
+// <catalog>.tables directory.
+func sqlCatalogPath(path string, isDir bool) (string, bool) {
+	catalog := path
+	if isDir {
+		trimmed, ok := strings.CutSuffix(filepath.Clean(path), sqlTablesSuffix)
+		if !ok {
+			return "", false
+		}
+		catalog = trimmed
+		if info, err := os.Stat(catalog); err != nil || !info.Mode().IsRegular() {
+			return "", false
+		}
+		return catalog, true
+	}
+	if info, err := os.Stat(catalog + sqlTablesSuffix); err != nil || !info.IsDir() {
+		return "", false
+	}
+	return catalog, true
 }
 
 // verifyFile runs the full offline store verifier over one store file.
@@ -118,6 +147,7 @@ func runVerifyStore(path string) int {
 		fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", path, err)
 		return 1
 	}
+	report.Findings = append(report.Findings, journalPairingFindings(path)...)
 	for _, finding := range report.Findings {
 		fmt.Printf(
 			"finding kind=%s offset=%d logical=%d detail=%q\n",
@@ -176,6 +206,56 @@ type unknownEntry struct {
 	Type string
 }
 
+// journalPairingFindings applies the recovery gate open applies to the store
+// file at path and its sibling recovery journal: a root that names a journal
+// needs that journal, with the same identity and geometry, and a base
+// generation no newer than the root. A torn newest superblock legitimately
+// falls back to the older root, so only a journal that has moved past the
+// selected root proves the file lost acknowledged state (open fails with
+// "recovery journal is ahead of the store root").
+func journalPairingFindings(path string) []durable.VerifyFinding {
+	finding := func(kind, detail string) []durable.VerifyFinding {
+		return []durable.VerifyFinding{{Kind: kind, Detail: fmt.Sprintf("%s: %s", filepath.Base(path), detail)}}
+	}
+	id, err := readPrimaryIdentity(path)
+	if err != nil {
+		return finding("primary_unreadable", err.Error())
+	}
+	if id.JournalID == ([16]byte{}) {
+		return nil
+	}
+	journalPath := durable.RecoveryJournalPath(path)
+	file, err := os.Open(journalPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return finding("journal_missing", fmt.Sprintf("root generation %d names journal %x but %s is absent",
+			id.Generation, id.JournalID, filepath.Base(journalPath)))
+	}
+	if err != nil {
+		return finding("journal_unreadable", err.Error())
+	}
+	defer file.Close()
+	journal, err := storeio.InspectRecoveryJournal(file)
+	if err != nil {
+		return finding("journal_unreadable", fmt.Sprintf("%s: %v", filepath.Base(journalPath), err))
+	}
+	defer journal.Close()
+	err = journal.Pair(storeio.RecoveryJournalPairing{
+		StoreID: id.StoreID, JournalID: id.JournalID, PageSize: id.PageSize, RootGeneration: id.Generation,
+	})
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, storeio.ErrRecoveryJournalEpoch):
+		return finding("journal_ahead", fmt.Sprintf(
+			"recovery journal base generation %d is ahead of the store root (slot %d, generation %d): the file lost state the journal acknowledged",
+			journal.BaseGeneration(), id.RootSlot, id.Generation))
+	case errors.Is(err, storeio.ErrRecoveryJournalIdentity):
+		return finding("journal_identity", fmt.Sprintf("%s does not pair with the store root", filepath.Base(journalPath)))
+	default:
+		return finding("journal_geometry", err.Error())
+	}
+}
+
 type txnVerifyReport struct {
 	TxnLog    string
 	Decisions int
@@ -193,6 +273,16 @@ func runVerifyDatabase(dir string) int {
 		fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", dir, err)
 		return 1
 	}
+	if len(report.Members) == 0 && report.Journals == 0 && report.TxnLog == "absent" {
+		// Nothing here is a table store: a "result ok" would claim a check
+		// that never ran.
+		fmt.Fprintf(os.Stderr, "error verify=%q: no table stores found; pass a store file, a database directory or a SQL catalog (the catalog file or its %s directory)\n", dir, sqlTablesSuffix)
+		return 1
+	}
+	return printDatabaseReport(report)
+}
+
+func printDatabaseReport(report txnVerifyReport) int {
 	for _, member := range report.Members {
 		result := "ok"
 		if !member.Report.OK() {
@@ -234,6 +324,74 @@ func runVerifyDatabase(dir string) int {
 	return 1
 }
 
+// sqlTablesSuffix names the directory that holds a SQL catalog's table
+// stores beside the catalog file.
+const sqlTablesSuffix = ".tables"
+
+// runVerifySQLCatalog verifies every table store a SQL catalog names, each
+// with its recovery journal, reports a cataloged table whose store is
+// absent, and lists the other entries of the tables directory.
+func runVerifySQLCatalog(catalog string) int {
+	files, _, err := sqldriver.CatalogTableFiles(catalog)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", catalog, err)
+		return 1
+	}
+	report := txnVerifyReport{TxnLog: "absent"}
+	known := make(map[string]bool, 2*len(files))
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path := files[name]
+		base := filepath.Base(path)
+		known[base], known[filepath.Base(durable.RecoveryJournalPath(path))] = true, true
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			report.Findings = append(report.Findings, txnVerifyFinding{
+				Kind:   "missing_table",
+				Detail: fmt.Sprintf("catalog names table %q but its store %s is absent", name, base),
+			})
+			continue
+		}
+		member, err := verifyFile(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", path, err)
+			return 1
+		}
+		member.Findings = append(member.Findings, journalPairingFindings(path)...)
+		report.Members = append(report.Members, memberVerifyReport{Table: name, File: base, Report: member})
+		for _, finding := range member.Findings {
+			report.Findings = append(report.Findings, txnVerifyFinding{
+				Member: name, Kind: finding.Kind, Offset: int64(finding.Offset),
+				Logical: finding.LogicalID, Detail: finding.Detail,
+			})
+		}
+	}
+	entries, err := os.ReadDir(catalog + sqlTablesSuffix)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", catalog, err)
+		return 1
+	}
+	for _, entry := range entries {
+		if known[entry.Name()] {
+			if _, ok := strings.CutSuffix(entry.Name(), tablename.JournalSuffix); ok {
+				report.Journals++
+			}
+			continue
+		}
+		kind := "file"
+		if entry.IsDir() {
+			kind = "directory"
+		} else if !entry.Type().IsRegular() {
+			kind = "other"
+		}
+		report.Unknown = append(report.Unknown, unknownEntry{Name: entry.Name(), Type: kind})
+	}
+	return printDatabaseReport(report)
+}
+
 func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 	report := txnVerifyReport{TxnLog: "absent"}
 	entries, err := os.ReadDir(dir)
@@ -257,6 +415,7 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			if err != nil {
 				return report, err
 			}
+			member.Findings = append(member.Findings, journalPairingFindings(path)...)
 			report.Members = append(report.Members, memberVerifyReport{Table: name, File: base, Report: member})
 			for _, finding := range member.Findings {
 				report.Findings = append(report.Findings, txnVerifyFinding{
@@ -481,9 +640,12 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 }
 
 type primaryIdentity struct {
-	StoreID   [16]byte
-	JournalID [16]byte
-	Path      string
+	StoreID    [16]byte
+	JournalID  [16]byte
+	PageSize   uint32
+	Generation uint64 // of the root recovery selects
+	RootSlot   int
+	Path       string
 }
 
 type journalIdentity struct {
@@ -512,14 +674,15 @@ func readPrimaryIdentity(path string) (primaryIdentity, error) {
 		return primaryIdentity{}, err
 	}
 	scratch := make([]byte, bootstrap.MaxPageSize)
-	_, root, _, _, err := storeio.RecoverInlineStateRootWithFallback(
+	_, root, slot, _, err := storeio.RecoverInlineStateRootWithFallback(
 		file, bootstrap.PageSize, scratch,
 	)
 	if err != nil {
 		return primaryIdentity{}, err
 	}
 	return primaryIdentity{
-		StoreID: root.StoreID, JournalID: root.JournalID, Path: path,
+		StoreID: root.StoreID, JournalID: root.JournalID, PageSize: root.PageSize,
+		Generation: root.Generation, RootSlot: slot, Path: path,
 	}, nil
 }
 

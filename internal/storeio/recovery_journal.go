@@ -1520,6 +1520,13 @@ type RecoveryJournalInspection struct {
 	journal *RecoveryJournal
 }
 
+// Pair applies the recovery gate mutable open applies: it fails unless the
+// inspected header pairs with the store root described by pairing. Offline
+// verification uses it to report a bundle that open would refuse.
+func (i *RecoveryJournalInspection) Pair(pairing RecoveryJournalPairing) error {
+	return pairRecoveryJournalHeader(i.Header(), pairing)
+}
+
 func (i *RecoveryJournalInspection) Header() RecoveryJournalHeader {
 	if i == nil || i.journal == nil {
 		return RecoveryJournalHeader{}

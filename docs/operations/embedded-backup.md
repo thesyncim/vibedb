@@ -67,31 +67,28 @@ not a backup:
 
 ## 3. Verify the copy
 
-**SQL database.** Verify every table file. Each `.vjc` file under
-`app.vdb.tables/` is one table.
+**SQL database.** Verify the copied catalog. The verifier reads the
+catalog's table list and checks the store and recovery journal of every
+table it names:
 
 ```sh
-for f in "$backup_dir"/app.vdb.tables/*.vjc; do
-  ./bin/vibedb-verify verify "$f" || echo "FAILED: $f"
-done
+./bin/vibedb-verify verify "$backup_dir"/app.vdb
 ```
 
-Each file ends with a summary and a result:
+Passing the `app.vdb.tables/` directory checks the same tables. Expect one
+`member` line per table, then a summary and a result:
 
 ```text
-summary root_slot=1 generation=2 file_end=28672 documents=2 free_extents=1 findings=0 unlisted=0
+member table="notes" file=9e19dea10b5f2eb099490a910c4c6839d22c4e971fc6f8971aacadcfca4b1024.vjc documents=2 index_check="" row_terms=0 postings=0 findings=0 unlisted=0 result=ok
+summary txn_log=absent decisions=0 journals=1 members=1 unknown=0 findings=0
 result ok
 ```
 
-Require `result ok` and exit status 0 for every file, and compare each
-`documents=` count with the row count you expect. A file that lost its
-newest root can still verify, with an older generation and fewer documents.
-
-Do not pass the `.tables` directory or the catalog file to the verifier.
-The directory form checks a low-level database only. On a SQL database it
-lists every file as `unknown entry`, reads none of them and still prints
-`result ok`. The catalog file is not a table and fails with `no valid Store
-superblock`.
+Require `result ok` and exit status 0, a `member` line for every table you
+expect, and the `documents=` count you expect for each. A table the
+catalog names whose store is absent fails as `missing_table`. A store that
+lost its newest root, while its recovery journal had already moved past
+that root, fails as `journal_ahead`: open would refuse that table.
 
 **Low-level directory.** Verify the directory itself:
 

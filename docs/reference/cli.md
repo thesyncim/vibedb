@@ -496,7 +496,7 @@ only on a copy.** See the [verification guide](../operations/verification.md)
 for how to interpret the result.
 
 ```text
-vibedb-verify verify  <store-file|database-dir>   # read-only structural, row-count and exact-index check; for a dir, per member plus txn pairing
+vibedb-verify verify  <store-file|database-dir|sql-catalog>   # read-only structural, row-count, exact-index and journal-pairing check; for a dir or SQL catalog (or its .tables dir), per table
 vibedb-verify salvage <store-file> <output-file>  # read-only partial inline salvage
 vibedb-verify repack  <store-file> <output-file>  # opens source read/write; use a copy!
 vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build] [--fail-on-orphans] [--rate-limit-bytes <n>] <backup-repository-dir>
