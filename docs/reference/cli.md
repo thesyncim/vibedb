@@ -214,8 +214,10 @@ vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] \
   [--insecure-skip-verify] [--timeout 5s] [--json]
 ```
 
-`--cluster-root` loads endpoints and TLS defaults from `cluster.vibejson`
-when present. `--roots` is an alias for `--ca-cert`.
+`--cluster-root` loads TLS defaults from `cluster.vibejson` and endpoints
+from `doctor-endpoints.json` in that directory. `vibedb cluster dev`
+writes that file while it serves `--metrics-http-listens`, so
+`vibedb cluster doctor --cluster-root <root>` alone checks a local cluster. `--roots` is an alias for `--ca-cert`.
 `--insecure-skip-verify` skips chain verification and still reports
 certificate expiry. Each finding is a warning or critical according to
 these thresholds.
@@ -229,6 +231,10 @@ these thresholds.
 | WAL or archive lag | `--wal-lag-warn 1m` | `--wal-lag-crit 5m` |
 | Leader count over the cluster average | `--leader-skew-warn 1.5` | none |
 | Age of the last successful backup | `--backup-max-age 24h` | none |
+
+When the certificate's start is known, the expiry thresholds shrink to
+the last third (warning) and the last tenth (critical) of its lifetime,
+so a newly issued 30-day certificate is healthy.
 
 ### PKI, policy, and version
 

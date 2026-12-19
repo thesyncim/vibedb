@@ -201,6 +201,33 @@ type doctorClusterRootEndpoints struct {
 	Metrics   []string `json:"metrics_http_listens,omitempty"`
 }
 
+// doctorEndpointsName is the file in a cluster root that lists the
+// observability endpoints cluster doctor --cluster-root probes.
+const doctorEndpointsName = "doctor-endpoints.json"
+
+// publishDevDoctorEndpoints records the metrics endpoints a development
+// cluster serves this run in its root, so cluster doctor --cluster-root
+// finds them. Without metrics endpoints it removes a record left by an
+// earlier run, which named endpoints that are no longer served.
+func publishDevDoctorEndpoints(root string, metrics []string) error {
+	path := filepath.Join(root, doctorEndpointsName)
+	if len(metrics) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	var record doctorClusterRootEndpoints
+	for _, address := range metrics {
+		record.Metrics = append(record.Metrics, "http://"+address)
+	}
+	raw, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	return replaceDevFile(path, append(raw, '\n'))
+}
+
 func resolveDoctorTargets(opts *doctorOptions) ([]doctorTarget, error) {
 	hasTLS := opts.caCert != "" || opts.clientCert != "" || opts.clientKey != ""
 	defaultScheme := "http"
@@ -239,9 +266,18 @@ func resolveDoctorTargets(opts *doctorOptions) ([]doctorTarget, error) {
 				}
 			}
 		}
-		// Load optional doctor-endpoints.json if present in cluster root.
-		epPath := filepath.Join(root, "doctor-endpoints.json")
-		if raw, err := os.ReadFile(epPath); err == nil {
+		// Load doctor-endpoints.json, which cluster dev writes when it serves
+		// metrics endpoints.
+		epPath := filepath.Join(root, doctorEndpointsName)
+		raw, err := os.ReadFile(epPath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if _, statErr := os.Stat(manifestPath); statErr == nil && opts.gateways == "" && opts.shards == "" && opts.endpoints == "" {
+				return nil, fmt.Errorf("%s has no %s: start vibedb cluster dev with --metrics-http-listens, or pass --endpoints", root, doctorEndpointsName)
+			}
+		case err != nil:
+			return nil, err
+		default:
 			var discovered doctorClusterRootEndpoints
 			if err := json.Unmarshal(raw, &discovered); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", epPath, err)
@@ -1247,8 +1283,8 @@ func checkWALAndBackup(p targetProbe, opts doctorOptions, now time.Time) DoctorF
 
 func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) DoctorFinding {
 	type certExpiry struct {
-		source   string
-		notAfter time.Time
+		source              string
+		notBefore, notAfter time.Time // notBefore is zero when unknown
 	}
 	var expiries []certExpiry
 
@@ -1263,8 +1299,9 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 			cn = role
 		}
 		expiries = append(expiries, certExpiry{
-			source:   fmt.Sprintf("tls:%s(%s)", role, cn),
-			notAfter: cert.NotAfter,
+			source:    fmt.Sprintf("tls:%s(%s)", role, cn),
+			notBefore: cert.NotBefore,
+			notAfter:  cert.NotAfter,
 		})
 	}
 
@@ -1274,10 +1311,15 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 			continue
 		}
 		src := fmt.Sprintf("metric:%s/%s", s.labels["profile"], s.labels["certificate"])
-		expiries = append(expiries, certExpiry{
-			source:   src,
-			notAfter: time.Unix(int64(s.value), 0).UTC(),
-		})
+		e := certExpiry{source: src, notAfter: time.Unix(int64(s.value), 0).UTC()}
+		// A node older than vibedb_tls_cert_not_before_seconds leaves the
+		// lifetime unknown; the absolute thresholds then apply.
+		for _, b := range findMetrics(p.metrics, "vibedb_tls_cert_not_before_seconds") {
+			if b.value > 0 && b.labels["profile"] == s.labels["profile"] && b.labels["certificate"] == s.labels["certificate"] {
+				e.notBefore = time.Unix(int64(b.value), 0).UTC()
+			}
+		}
+		expiries = append(expiries, e)
 	}
 
 	if len(expiries) == 0 {
@@ -1320,8 +1362,7 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 	}
 
 	remaining := earliest.notAfter.Sub(now)
-	critWindow := time.Duration(opts.tlsCritDays) * 24 * time.Hour
-	warnWindow := time.Duration(opts.tlsWarnDays) * 24 * time.Hour
+	critWindow, warnWindow := tlsExpiryWindows(earliest.notBefore, earliest.notAfter, opts)
 
 	if remaining <= 0 {
 		return DoctorFinding{
@@ -1338,7 +1379,7 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 			Status:      DoctorCRIT,
 			Check:       "tls_cert_expiry",
 			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("TLS certificate expires in %.1f days (< %dd)", remaining.Hours()/24, opts.tlsCritDays),
+			Summary:     fmt.Sprintf("TLS certificate expires in %.1f days (< %s)", remaining.Hours()/24, formatDoctorDays(critWindow)),
 			Detail:      fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
 			Remediation: "rotate certificate urgently with 'vibedb cluster rotate-cert --reuse-key' and reload via SIGHUP",
 		}
@@ -1348,7 +1389,7 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 			Status:      DoctorWARN,
 			Check:       "tls_cert_expiry",
 			Target:      p.target.URL,
-			Summary:     fmt.Sprintf("TLS certificate expires in %.1f days (< %dd)", remaining.Hours()/24, opts.tlsWarnDays),
+			Summary:     fmt.Sprintf("TLS certificate expires in %.1f days (< %s)", remaining.Hours()/24, formatDoctorDays(warnWindow)),
 			Detail:      fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
 			Remediation: "schedule certificate rotation with 'vibedb cluster rotate-cert --reuse-key' and SIGHUP reload",
 		}
@@ -1360,6 +1401,32 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 		Summary: fmt.Sprintf("TLS certificate valid for %.1f days", remaining.Hours()/24),
 		Detail:  fmt.Sprintf("%s not_after=%s", earliest.source, earliest.notAfter.Format(time.RFC3339)),
 	}
+}
+
+// tlsExpiryWindows returns the CRIT and WARN windows before notAfter. The
+// --tls-crit-days and --tls-warn-days thresholds suit long-lived
+// certificates; a short-lived one would sit inside them from the moment it
+// was issued (the local development cluster and init-node issue 30-day
+// certificates, the default WARN threshold). When the lifetime is known the
+// windows are capped at the final third (WARN) and final tenth (CRIT) of it,
+// the renewal point ACME clients and cert-manager use, so a certificate is
+// healthy for the first two thirds of its life.
+func tlsExpiryWindows(notBefore, notAfter time.Time, opts doctorOptions) (crit, warn time.Duration) {
+	crit = time.Duration(opts.tlsCritDays) * 24 * time.Hour
+	warn = time.Duration(opts.tlsWarnDays) * 24 * time.Hour
+	if notBefore.IsZero() || !notAfter.After(notBefore) {
+		return crit, warn
+	}
+	lifetime := notAfter.Sub(notBefore)
+	return min(crit, lifetime/10), min(warn, lifetime/3)
+}
+
+func formatDoctorDays(d time.Duration) string {
+	days := d.Hours() / 24
+	if days == float64(int64(days)) {
+		return fmt.Sprintf("%dd", int64(days))
+	}
+	return fmt.Sprintf("%.1fd", days)
 }
 
 // --- Check 8: Slow / Long-Running Queries & Error Rate ---
