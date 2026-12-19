@@ -415,6 +415,7 @@ func (s *postgresSession) evaluateMatViewQuery(
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
 			Sequences:         s.sequenceSession(),
+			Extensions:        s.queryExtensions(),
 		}}
 		defer exec.Release()
 		cursor, err := compiled.RunInto(exec, query.Source{}, nil)

@@ -728,6 +728,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
 		Sequences:         s.sequenceSession(),
+		Extensions:        s.queryExtensions(),
 	}}
 	cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(hybridDB.Snapshot(), driving), args)
 	if runErr != nil {
@@ -813,6 +814,7 @@ func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
 			Sequences:         s.sequenceSession(),
+			Extensions:        s.queryExtensions(),
 		}
 		cur, release, qErr := dtx.QueryPrepared(ctx, compiled, parsed.Select, nil, execOpts)
 		if ephemeral {

@@ -288,6 +288,15 @@ func (m *clusterExtensionManager) dropExtension(ctx context.Context, stmt *sqlas
 	return nil
 }
 
+// queryExtensions is the extension Manager a session statement evaluates
+// against: the backend's, which CREATE EXTENSION and DROP EXTENSION change.
+func (s *postgresSession) queryExtensions() *ext.Manager {
+	if s == nil || s.backend == nil {
+		return nil
+	}
+	return s.backend.ExtensionManager()
+}
+
 // ExtensionManager returns this gateway backend's extension Manager.
 func (b *PostgreSQLBackend) ExtensionManager() *ext.Manager {
 	return b.extensionManager().mgr

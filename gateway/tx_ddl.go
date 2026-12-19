@@ -2164,6 +2164,7 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		ResultBytes:       s.bytes,
 		IntermediateBytes: s.intermediate,
 		Sequences:         s.sequenceSession(),
+		Extensions:        s.queryExtensions(),
 	}}
 	cursor, err := p.compiled.RunInto(exec, query.FromDatabase(db.Snapshot(), driving), args)
 	if err != nil {

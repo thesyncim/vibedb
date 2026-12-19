@@ -695,7 +695,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 	}
 	s := p.session
 	w.exec.Options = query.ExecOptions{
-		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(),
+		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(), Extensions: s.queryExtensions(),
 	}
 	cursor, err := p.returning.RunInto(&w.exec, src, nil)
 	if err != nil {
