@@ -2,6 +2,95 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
+Operator limits are off by default. A statement, transaction, role or
+tenant is bounded by disk until you set a limit. Each limit is a
+PostgreSQL-style setting that you can set for the whole cluster, a
+database, a role, a session or one transaction.
+[Setting your own limits](#setting-your-own-limits) lists them. The
+rest of this page covers the bounds the engine applies to protect its
+own memory, file descriptors and wire formats.
+
+## Setting your own limits
+
+### Where to set a limit
+
+The narrowest scope that has a value wins, as in PostgreSQL:
+
+| Scope | Statement | Who can run it | Persisted |
+| --- | --- | --- | --- |
+| Cluster | `ALTER SYSTEM SET name = value` | superuser | catalog |
+| Every role | `ALTER ROLE ALL SET name = value` | superuser | catalog |
+| Database | `ALTER DATABASE db SET name = value` | superuser | catalog |
+| Role | `ALTER ROLE r SET name = value` | superuser, or the role itself for user settings | catalog |
+| Role in a database | `ALTER ROLE r IN DATABASE db SET name = value` | as for a role | catalog |
+| Startup packet | a `name=value` startup parameter | the connecting role | session |
+| Session | `SET name = value` | the session's role | session |
+| Transaction | `SET LOCAL name = value` | the session's role | until `COMMIT` or `ROLLBACK` |
+
+Order from lowest to highest: cluster, every role, database, role,
+role in a database, startup packet, session. A server flag such as
+`vibedb-shard serve-node -pg-statement-timeout` overrides `ALTER SYSTEM`. `RESET name` returns
+to the catalog value for the session's database and role, not to the
+built-in default. `ALTER ... RESET name` and `ALTER ... RESET ALL`
+remove catalog values, and `DROP ROLE` removes that role's values.
+
+Catalog values are read once, when a session starts. A change applies
+to sessions that start afterwards. On a cluster the values sit in the
+gateway's role catalog, next to its session journal, so gateways that
+share that catalog and restarted gateways use the same values. On an
+embedded file catalog they are stored in the catalog file. A memory
+session refuses `ALTER ... SET` with `0A000`. An embedded catalog has
+no database name, so `ALTER DATABASE ... SET` returns `42704` there.
+
+The timeouts and `work_mem` are user settings, as in PostgreSQL. The
+`vibedb.max_transaction_write_*` limits are superuser settings: a
+non-superuser cannot raise or clear its own limit with `SET` or
+`ALTER ROLE`; both return `42501`.
+`SHOW name`, `current_setting('name')`, `pg_settings` (with `source`
+and `context`) and `pg_db_role_setting` show the effective and stored
+values. `pg_db_role_setting` reports database and role names, not
+OIDs.
+
+### Limits you can set
+
+| Setting | Bounds | Default | Error | Applies to |
+| --- | --- | --- | --- | --- |
+| `statement_timeout` | One statement's run time | `0` (off) | `57014` | `pgwire` |
+| `lock_timeout` | One row-lock wait (`SELECT ... FOR UPDATE` / `SHARE`) | `0` (off) | `55P03` | cluster `pgwire` |
+| `idle_in_transaction_session_timeout` | Idle time inside an open transaction; ends the session | `0` (off) | `25P03` | `pgwire` |
+| `idle_session_timeout` | Idle time outside a transaction; ends the session | `0` (off) | `57P05` | `pgwire` |
+| `transaction_timeout` | Total time of one transaction, idle and running; ends the session | `0` (off) | `25P04` | `pgwire` |
+| `vibedb.max_transaction_write_keys` | Distinct keys one transaction writes | `0` (unlimited) | `53400` | cluster `pgwire` |
+| `vibedb.max_transaction_write_bytes` | Staged key and value bytes of one transaction | `0` (unlimited) | `53400` | cluster `pgwire` |
+| `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
+| `work_mem` | Logical storage for intermediate results of one statement | `64MB`, capped by the server's intermediate bound | `54000` | `pgwire` |
+
+Timeout units follow PostgreSQL: a bare number is milliseconds, and
+`'5s'`, `'2min'` or `'1h'` work too. Byte settings accept `kB`, `MB`,
+`GB` and `TB`. A write limit counts a key once, however often the
+transaction rewrites it, and applies to explicit and autocommit
+transactions. `SET LOCAL` inside an open transaction applies to its
+later writes. The error names the setting and the limit, for example
+`transaction write key count exceeds vibedb.max_transaction_write_keys (1000)`.
+
+An unset limit costs nothing at run time. Catalog values are resolved
+once per session, never per statement. Each write limit is one
+comparison against zero on the write path, with no allocation and no
+shared counter.
+
+```sql
+-- Every session of role reporting stops a statement after 30 s.
+ALTER ROLE reporting SET statement_timeout = '30s';
+-- No transaction in database app may stage more than 64 MiB.
+ALTER DATABASE app SET vibedb.max_transaction_write_bytes = '64MB';
+-- At most 20 concurrent sessions for role batch on each gateway.
+ALTER ROLE batch CONNECTION LIMIT 20;
+-- A superuser lifts the limit for one bulk-load transaction.
+SET LOCAL vibedb.max_transaction_write_bytes = 0;
+```
+
+## Engine bounds
+
 Start with the component that refused the request. A row can fit the
 query workspace and still exceed the client frame size. Sizes below
 use binary units (1 MiB = 1,048,576 bytes).
@@ -194,7 +283,7 @@ can produce many runs even if the final result contains few rows.
 | Where the transaction runs | Bound | Kind |
 | --- | ---: | --- |
 | File catalog or memory session | No row or table count limit per statement or transaction. On a file catalog on Unix, a table's pending rows move to a spill file beside the catalog past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
-| RF3 cluster | No per-table or per-shard row limit: a Raft group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). An interactive transaction has no key or byte limit: the gateway keeps 32,768 entries per workspace structure, and 16 MiB of keys and values on the heap and spills the rest to unlinked scratch files; a participant caches 65,536 key states per group and evicts older ones. One key or value is at most 4 GiB. Scratch files sit beside the gateway's session journal (the temporary directory without one) and grow with every byte written, overwrites included; a full disk fails the statement with `53100`. Each 256-mutation page is one consensus round, so commit time grows with size. Only inactivity expires a transaction (the coordinator's idle timeout, five minutes by default, counting only time with no statement, call or commit in flight); there is no total-lifetime limit. | hard |
+| RF3 cluster | No per-table or per-shard row limit: a Raft group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). An interactive transaction has no key or byte limit unless you [set one](#limits-you-can-set): the gateway keeps 32,768 entries per workspace structure, and 16 MiB of keys and values on the heap and spills the rest to unlinked scratch files; a participant caches 65,536 key states per group and evicts older ones. One key or value is at most 4 GiB. Scratch files sit beside the gateway's session journal (the temporary directory without one) and grow with every byte written, overwrites included; a full disk fails the statement with `53100`. Each 256-mutation page is one consensus round, so commit time grows with size. Only inactivity expires a transaction (the coordinator's idle timeout, five minutes by default, counting only time with no statement, call or commit in flight); there is no total-lifetime limit. | hard |
 | Savepoints per transaction | 64 | hard |
 
 [Large transactions](../transactions.md#large-transactions) also
