@@ -45,6 +45,7 @@ type liveRF3ShardGroup struct {
 	nodes      [3]rafttransport.NodeID
 	rpcAddrs   [3]string
 	stopMember [3]func()
+	applies    [3]*sqldriver.ReplicatedApply
 	descriptor ReplicatedShardDescriptor
 	profile    ReplicatedTableProfile
 }
@@ -152,7 +153,7 @@ func startLiveRF3ShardGroup(
 		}
 		apply, _, err := raftmember.OpenPreparedApply(
 			wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
-				MaxSessions: 32, RetryWindow: 8,
+				MaxSessions: 32, RetryWindow: 8, WALBacked: true,
 				TxnLimits: durable.TxnLimits{MaxTables: 8, MaxDocuments: 1024, MaxBytes: 64 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					Format:        sqldriver.ReplicatedPlacementProfileFormat,
@@ -184,6 +185,7 @@ func startLiveRF3ShardGroup(
 		runtimes[member] = rt
 		g.bases[member] = base
 		reads[member] = apply
+		g.applies[member] = apply
 	}
 	g.group = runtimes[0].Identity().Group
 

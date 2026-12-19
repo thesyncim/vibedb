@@ -418,15 +418,46 @@ this best handle it:
 - **Resume.** A crash or leader change resumes a prepare or release from
   `PagesStaged` and `PagesReleased`, which the recovery read returns.
 
+### Measured throughput
+
+`TestRF3CommitScale` (`gateway/rf3_commit_scale_test.go`, gated by
+`VIBEDB_RF3_SCALE_ROWS` and `VIBEDB_RF3_SCALE_PAD`) commits one
+interactive `INSERT` on the in-process harness: two groups of three
+replicas, WAL-backed apply as in production. It reports rows/s, MB/s
+per group, days per TB, per-operation latency percentiles, a
+per-second timeline, command bytes, allocated disk growth and the
+store's checkpoint counters.
+
+Six thousand rows, macOS (`F_FULLFSYNC`), six replicas on one SSD:
+
+| Pad | Commit | Rows/s | MB/s per group | Days per TB per group | Disk growth | Stage gap p50 / p99 | Release gap p50 / p99 |
+|---|---|---|---|---|---|---|---|
+| 100 B | 9.5 s | 633 | 0.04 | 295 | 2.8x logical | 58 / 348 ms | 463 ms / 4.2 s |
+| 2,000 B | 7.2 s | 837 | 0.85 | 13.7 | 5.8x logical | 57 / 436 ms | 526 / 667 ms |
+
+The cost is per 256-document store transaction, not per byte, and not
+Raft: Raft log sync is about 3% of the syscall wait. Of 144 store
+updates during the commit, 96 forced a checkpoint-group fold. Sixty
+came from a tail split that could not be reserved, and 36 from a
+structural split that requires a certified cut. Each fold syncs the
+device, reclaims the free tail, merges underfilled leaves and punches
+holes. Larger pages and pipelining cannot lift this: the store's batch
+reservation is per document (1,024 documents already reserves 104 MB
+resident per table), and apply is serial per group. The store fix is a
+leaf split that does not fold the group, checkpoints by byte budget,
+and sorted-run ingest into WAL-backed group members. It is tracked
+separately, and the RF3 changes above (byte-sized pages, pipelined
+pages, coalesced apply, sideloaded runs) build on it.
+
 ## Cost while pages are in flight
 
 Current-time scans of the group refuse with
 `ErrReplicatedReadIntentActive` while any intent row exists. A
 100,000-row target in one relation is 391 stage pages and 391 release
 pages, so scans of that group stay refused for about 782 committed Raft
-entries instead of 2. The per-entry latency on a loaded host is not yet
-measured. The first implementation step benchmarks it and states the
-number here. Point reads of other keys, and `AS OF` reads before the
+entries instead of 2. At the measured per-page cost above (a median
+of about 60 ms per stage page and 500 ms per release page per group),
+that is roughly three and a half minutes. Point reads of other keys, and `AS OF` reads before the
 prepare timestamp, keep working.
 
 ## Compatibility
