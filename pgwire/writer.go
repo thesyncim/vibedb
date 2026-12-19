@@ -188,6 +188,22 @@ func (w *writer) commandCompleteRuntime(kind sqlast.Kind, rows int64, src string
 	w.end()
 }
 
+// noticeResponse writes a NoticeResponse carrying severity, SQLSTATE and
+// message, as PostgreSQL sends for a WARNING that does not fail the statement.
+func (w *writer) noticeResponse(severity, code, message string) {
+	w.begin(msgNoticeResponse)
+	w.byte('S')
+	w.str(severity)
+	w.byte('V')
+	w.str(severity)
+	w.byte('C')
+	w.str(code)
+	w.byte('M')
+	w.str(message)
+	w.byte(0)
+	w.end()
+}
+
 func (w *writer) notificationResponse(pid int32, channel, payload string) {
 	w.begin(msgNotificationResponse)
 	w.int32(pid)

@@ -144,14 +144,25 @@ COMMIT;
 
 Choose Read Committed, Repeatable Read or Serializable and either
 `READ ONLY` or `READ WRITE`. The backend can reject a level it cannot
-provide. Set the mode on `BEGIN` or with `SET TRANSACTION` before the
-first statement in the block. A late change returns `25001` and a change
-outside a block returns `25P01`. Use `SET SESSION CHARACTERISTICS AS
-TRANSACTION` to change `default_transaction_isolation` and
-`default_transaction_read_only` for future transactions.
+provide. Set the mode on `BEGIN`, or with `SET TRANSACTION` or `SET
+transaction_isolation` before the block's first query. The rules match
+PostgreSQL:
+
+- A different isolation level after the first query returns `25001`. So
+  does one set inside a savepoint. Naming the current level is allowed.
+- `READ WRITE` after a query in a read-only block returns `25001`.
+- `READ ONLY` is allowed at any point and keeps the block's work.
+  Inside a savepoint it lasts until `RELEASE` or `ROLLBACK TO`.
+- `SET TRANSACTION` outside a block warns with `25P01` and changes
+  nothing.
+
+`SET`, `SHOW`, `SAVEPOINT`, `LISTEN` and `NOTIFY` do not count as
+queries. Use `SET SESSION CHARACTERISTICS AS TRANSACTION` to change
+`default_transaction_isolation` and `default_transaction_read_only`
+for future transactions.
 
 `READ UNCOMMITTED`, `DEFERRABLE` and `SET TRANSACTION SNAPSHOT` return
-`0A000`. Use `ROLLBACK` to abandon the transaction. For partial recovery,
+`0A000` once the checks above pass. Use `ROLLBACK` to abandon the transaction. For partial recovery,
 create a `SAVEPOINT` before risky work, then use `ROLLBACK TO` and `RELEASE`.
 
 ### Set timeouts deliberately

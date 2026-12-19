@@ -212,6 +212,28 @@ func classifyCancelable(
 type transactionMode struct {
 	readOnly  bool
 	isolation sqldriver.IsolationLevel
+	// uncommitted records ISOLATION LEVEL READ UNCOMMITTED and deferrable a
+	// [NOT] DEFERRABLE mode. Neither is provided, but SET TRANSACTION must
+	// report PostgreSQL's transaction-state errors before refusing them, so
+	// the parser records them and each statement refuses them itself.
+	uncommitted bool
+	deferrable  bool
+}
+
+// refuseUnprovidedModes is the 0A000 for a mode list naming READ UNCOMMITTED
+// or [NOT] DEFERRABLE.
+func refuseUnprovidedModes(mode transactionMode) error {
+	if mode.uncommitted {
+		return newError(sqlstateFeatureNotSupported,
+			"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+	}
+	if mode.deferrable {
+		return newError(sqlstateFeatureNotSupported,
+			"unsupported transaction mode").
+			withHint("supported access modes are READ ONLY and READ WRITE; " +
+				"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+	}
+	return nil
 }
 
 // parseTransactionCommand admits the transaction grammar implemented by the
@@ -245,6 +267,9 @@ func parseTransactionCommandCancelable(
 			s.word()
 		}
 		if _, _, err := parseTransactionModes(&s, &mode, "BEGIN"); err != nil {
+			return transactionMode{}, err
+		}
+		if err := refuseUnprovidedModes(mode); err != nil {
 			return transactionMode{}, err
 		}
 		return mode, nil
@@ -306,11 +331,15 @@ func parseTransactionModes(s *scanner, mode *transactionMode, statement string) 
 			}
 			switch level := s.word(); {
 			case strings.EqualFold(level, "READ"):
-				if !strings.EqualFold(s.word(), "COMMITTED") {
-					return false, false, newError(sqlstateFeatureNotSupported,
-						"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+				switch next := s.word(); {
+				case strings.EqualFold(next, "COMMITTED"):
+					mode.isolation = sqldriver.IsolationReadCommitted
+				case strings.EqualFold(next, "UNCOMMITTED"):
+					mode.uncommitted = true
+				default:
+					return false, false, newError(sqlstateSyntaxError,
+						"READ must be followed by COMMITTED or UNCOMMITTED")
 				}
-				mode.isolation = sqldriver.IsolationReadCommitted
 			case strings.EqualFold(level, "REPEATABLE"):
 				if !strings.EqualFold(s.word(), "READ") {
 					return false, false, newError(sqlstateSyntaxError,
@@ -324,6 +353,18 @@ func parseTransactionModes(s *scanner, mode *transactionMode, statement string) 
 					"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
 			}
 			seenIsolation = true
+			afterComma = s.symbol(',')
+		case strings.EqualFold(next, "DEFERRABLE"), strings.EqualFold(next, "NOT"):
+			s.word()
+			if strings.EqualFold(next, "NOT") && !strings.EqualFold(s.word(), "DEFERRABLE") {
+				return false, false, newError(sqlstateSyntaxError,
+					"NOT must be followed by DEFERRABLE")
+			}
+			if mode.deferrable {
+				return false, false, newError(sqlstateSyntaxError,
+					"conflicting or redundant DEFERRABLE options")
+			}
+			mode.deferrable = true
 			afterComma = s.symbol(',')
 		default:
 			return false, false, newError(sqlstateFeatureNotSupported,
@@ -406,6 +447,25 @@ func isSavepointCommandKind(kind statementKind) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// takesSnapshot reports whether a statement of this kind takes the open
+// transaction's first snapshot, after which SET TRANSACTION may no longer
+// change its isolation level, make it read-write, or set DEFERRABLE. It
+// follows PostgreSQL's PlannedStmtRequiresSnapshot: transaction control,
+// SET, RESET, SHOW, LISTEN, UNLISTEN and NOTIFY take none; every query,
+// including one this server answers itself, does, and so does DEALLOCATE.
+// DISCARD cannot run inside a block at all.
+func (kind statementKind) takesSnapshot() bool {
+	switch kind {
+	case kindEmpty, kindBegin, kindCommit, kindRollback,
+		kindSavepoint, kindReleaseSavepoint, kindRollbackToSavepoint,
+		kindSet, kindReset, kindShow, kindDiscard,
+		kindListen, kindUnlisten, kindNotify:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -1260,7 +1320,6 @@ func requireReadStaleness(v string) error {
 // refusalHints gives a longer answer for the parameters clients most often try
 // to set and this server refuses.
 var refusalHints = map[string]string{
-	"transaction_isolation": "use BEGIN ISOLATION LEVEL ..., SET TRANSACTION ISOLATION LEVEL ... before the block's first statement, or SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...",
 	"role":                  "there is no role system",
 	"session_authorization": "there is no role system",
 }
@@ -1386,6 +1445,11 @@ type setTransaction struct {
 	isolation bool
 	access    bool
 	session   bool
+	// parameter marks SET [LOCAL] transaction_isolation, transaction_read_only
+	// or transaction_deferrable: outside a transaction block PostgreSQL
+	// accepts it silently, where SET TRANSACTION warns. local marks SET LOCAL.
+	parameter bool
+	local     bool
 }
 
 // parseSetTransactionModes reads the mode list after SET TRANSACTION or SET
@@ -1406,11 +1470,98 @@ func parseSetTransactionModes(s *scanner, session bool) (setCommand, error) {
 	if err != nil {
 		return setCommand{}, err
 	}
-	if !isolation && !access {
+	if !isolation && !access && !cmd.mode.deferrable {
 		return setCommand{}, newError(sqlstateSyntaxError, statement+" requires a transaction mode")
+	}
+	if session {
+		// The session form changes defaults with no transaction state to
+		// check, so an unprovided mode is refused at once. SET TRANSACTION
+		// refuses it only after the open block's state checks, as
+		// PostgreSQL reports those first.
+		if err := refuseUnprovidedModes(cmd.mode); err != nil {
+			return setCommand{}, err
+		}
 	}
 	cmd.isolation, cmd.access = isolation, access
 	return setCommand{transaction: cmd}, nil
+}
+
+// transactionParameterSet turns SET [LOCAL] transaction_isolation,
+// transaction_read_only and transaction_deferrable into the SET TRANSACTION
+// they are in PostgreSQL, so both spellings pass the same transaction-state
+// checks. ok is false for any other parameter. PostgreSQL refuses RESET (and
+// SET ... DEFAULT) of these three outright.
+func transactionParameterSet(cmd setCommand) (result setCommand, ok bool, err error) {
+	if cmd.all || cmd.transaction != nil {
+		return cmd, false, nil
+	}
+	name := strings.ToLower(cmd.name)
+	switch name {
+	case "transaction_isolation", "transaction_read_only", "transaction_deferrable":
+	default:
+		return cmd, false, nil
+	}
+	if cmd.reset {
+		return setCommand{}, true, newError(sqlstateFeatureNotSupported,
+			fmt.Sprintf("parameter %q cannot be reset", name))
+	}
+	value := strings.TrimSpace(cmd.value)
+	tx := &setTransaction{parameter: true, local: cmd.local}
+	switch name {
+	case "transaction_isolation":
+		tx.isolation = true
+		switch strings.ToLower(value) {
+		case "read committed":
+			tx.mode.isolation = sqldriver.IsolationReadCommitted
+		case "repeatable read":
+			tx.mode.isolation = sqldriver.IsolationRepeatableRead
+		case "serializable":
+			tx.mode.isolation = sqldriver.IsolationSerializable
+		case "read uncommitted":
+			tx.mode.uncommitted = true
+		default:
+			return setCommand{}, true, newError(sqlstateInvalidParameterValue,
+				fmt.Sprintf("invalid value for parameter %q: %q", name, value)).
+				withHint("Available values: serializable, repeatable read, read committed, read uncommitted.")
+		}
+	case "transaction_read_only", "transaction_deferrable":
+		on, valid := parseBoolSetting(value)
+		if !valid {
+			return setCommand{}, true, newError(sqlstateInvalidParameterValue,
+				fmt.Sprintf("parameter %q requires a Boolean value", name))
+		}
+		if name == "transaction_read_only" {
+			tx.access, tx.mode.readOnly = true, on
+		} else {
+			tx.mode.deferrable = true
+		}
+	}
+	return setCommand{transaction: tx}, true, nil
+}
+
+// parseBoolSetting reads a Boolean run-time parameter value the way
+// PostgreSQL's parse_bool does: any unique prefix of true, false, yes, no,
+// on (at least "on"), off (at least "of"), and 1 or 0.
+func parseBoolSetting(value string) (on, ok bool) {
+	v := strings.ToLower(value)
+	if v == "" {
+		return false, false
+	}
+	switch {
+	case v == "1":
+		return true, true
+	case v == "0":
+		return false, true
+	case strings.HasPrefix("true", v), strings.HasPrefix("yes", v):
+		return true, true
+	case strings.HasPrefix("false", v), strings.HasPrefix("no", v):
+		return false, true
+	case len(v) >= 2 && strings.HasPrefix("on", v):
+		return true, true
+	case len(v) >= 2 && strings.HasPrefix("off", v):
+		return false, true
+	}
+	return false, false
 }
 
 // parseSet decodes "SET [SESSION|LOCAL] name [=|TO] value" and its two special

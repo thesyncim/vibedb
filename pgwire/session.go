@@ -538,9 +538,11 @@ type directPipelineSpec struct {
 // SQL statement, a fixed protocol result, a session parameter command, or
 // transaction control. All variants have explicit ownership in release.
 type prepared struct {
-	showIsolation bool
-	name          string
-	sql           string
+	// showTransaction names a SHOW of transaction_isolation,
+	// transaction_read_only or transaction_deferrable, answered at execution.
+	showTransaction string
+	name            string
+	sql             string
 	// lowered is sql after numbered-parameter and schema-qualification
 	// rewriting — the exact text this statement's runtime was compiled
 	// against. Empty unless kind reached that rewrite (see prepare).
@@ -2260,6 +2262,11 @@ func (s *session) prepare(
 		if err != nil {
 			return nil, s.backendError(err, text)
 		}
+		if converted, ok, err := transactionParameterSet(cmd); err != nil {
+			return nil, s.backendError(err, text)
+		} else if ok {
+			cmd = converted
+		}
 		if !cmd.all && cmd.transaction == nil {
 			if _, _, ok := lookupParameter(cmd.name); !ok {
 				return nil, unsupportedParameter(cmd.name)
@@ -2278,7 +2285,9 @@ func (s *session) prepare(
 			return nil, err
 		}
 		p.fixed, p.cols, p.tag = fixed, fixed.cols, fixed.tag
-		p.showIsolation = strings.EqualFold(name, "transaction_isolation")
+		if isTransactionShowParameter(name) {
+			p.showTransaction = strings.ToLower(name)
+		}
 		return p, nil
 
 	case kindDiscard:
@@ -2664,8 +2673,28 @@ func declaredParamType(oid int32) sqldriver.ParamType {
 	}
 }
 
+// isTransactionShowParameter reports the SHOW parameters that describe the
+// open transaction, which are read when the statement executes rather than
+// when it is prepared.
+func isTransactionShowParameter(name string) bool {
+	return strings.EqualFold(name, "transaction_isolation") ||
+		strings.EqualFold(name, "transaction_read_only") ||
+		strings.EqualFold(name, "transaction_deferrable")
+}
+
 // showResult builds the one-row, one-column result SHOW returns.
 func (s *session) showResult(name string) (*fixedResult, error) {
+	inBlock := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
+	if strings.EqualFold(name, "transaction_read_only") {
+		value := "off"
+		if inBlock && s.transactionReadOnly {
+			value = "on"
+		}
+		return &fixedResult{cols: textCols("transaction_read_only"), rows: [][]*string{{strPtr(value)}}, tag: "SHOW"}, nil
+	}
+	if strings.EqualFold(name, "transaction_deferrable") {
+		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr("off")}}, tag: "SHOW"}, nil
+	}
 	if strings.EqualFold(name, "transaction_isolation") {
 		value := "read committed"
 		if s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
@@ -2743,6 +2772,9 @@ func (s *session) execute(p *portal, limit int32) error {
 	if s.takeCancel() {
 		return s.queryCanceledError()
 	}
+	if stmt.kind.takesSnapshot() && s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction {
+		s.transactionUsed = true
+	}
 	switch {
 	case stmt.kind == kindSet || stmt.kind == kindReset:
 		if err := s.applySet(stmt.set); err != nil {
@@ -2795,7 +2827,6 @@ func (s *session) execute(p *portal, limit int32) error {
 		return nil
 
 	case stmt.kind == kindCopy:
-		s.transactionUsed = true
 		return s.executeCopy(stmt.copy)
 
 	case stmt.kind == kindListen:
@@ -2817,15 +2848,12 @@ func (s *session) execute(p *portal, limit int32) error {
 		return s.executeTransaction(stmt)
 
 	case isSavepointCommandKind(stmt.kind):
-		s.transactionUsed = true
 		return s.executeSavepoint(stmt)
 
 	case stmt.runtime != nil && stmt.runtime.ReturnsRows():
-		s.transactionUsed = true
 		return s.executeRuntimeQuery(p, limit)
 
 	case stmt.runtime != nil:
-		s.transactionUsed = true
 		return s.executeRuntimeExec(p)
 	}
 
@@ -2931,14 +2959,18 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 	case kindReleaseSavepoint:
 		err = s.sql.ReleaseSavepoint(s.operationContext(), name)
 		if err == nil {
-			s.releaseNotifySavepoint(name)
+			if readOnly, ok := s.releaseNotifySavepoint(name); ok {
+				err = s.restoreTransactionReadOnly(readOnly)
+			}
 		}
 	case kindRollbackToSavepoint:
 		// ROLLBACK TO recovers SessionFailedTransaction to SessionInTransaction
 		// at the runtime; ReadyForQuery then reports T rather than E.
 		err = s.sql.RollbackTo(s.operationContext(), name)
 		if err == nil {
-			s.rollbackNotifySavepoint(name)
+			if readOnly, ok := s.rollbackNotifySavepoint(name); ok {
+				err = s.restoreTransactionReadOnly(readOnly)
+			}
 		}
 	default:
 		return newError(sqlstateInternalError, "invalid savepoint command kind")
@@ -4468,8 +4500,8 @@ func (s *session) setParameter(name string, p *parameter, value string) {
 // executeFixed serves rows from a result this package produced itself.
 func (s *session) executeFixed(p *portal, limit int32) error {
 	fixed := p.stmt.fixed
-	if p.stmt.showIsolation {
-		fixed, _ = s.showResult("transaction_isolation")
+	if p.stmt.showTransaction != "" {
+		fixed, _ = s.showResult(p.stmt.showTransaction)
 	}
 	if fixed.eval != nil {
 		if p.discoveryRows == nil {
@@ -4556,12 +4588,19 @@ func cancelPortal(p *portal) {
 	p.state = portalExhausted
 }
 
-// applySetTransaction applies SET TRANSACTION and SET SESSION CHARACTERISTICS
-// AS TRANSACTION with the modes BEGIN accepts. The session form sets the
-// default_transaction_* parameters later BEGINs read. SET TRANSACTION changes
-// the open block's modes, which is possible only before the block has run a
-// statement: the block is begun again with the merged modes, exactly as if
-// BEGIN had named them, and the backend refuses what BEGIN would refuse.
+// applySetTransaction applies SET TRANSACTION, SET [LOCAL]
+// transaction_isolation / transaction_read_only / transaction_deferrable, and
+// SET SESSION CHARACTERISTICS AS TRANSACTION. The session form sets the
+// default_transaction_* parameters later BEGINs read.
+//
+// The transaction forms pass PostgreSQL's checks (variable.c
+// check_transaction_isolation, check_transaction_read_only and
+// check_transaction_deferrable) against two facts of the open block:
+// transactionUsed, set when a statement that takes a snapshot has run, and
+// the savepoint stack, non-empty inside a subtransaction. A change the block
+// has not yet observed begins it again with the merged modes, exactly as if
+// BEGIN had named them. READ ONLY after a query or inside a savepoint is
+// applied to the live transaction in place, so its work is kept.
 func (s *session) applySetTransaction(cmd *setTransaction) error {
 	if cmd.session {
 		if cmd.isolation {
@@ -4588,12 +4627,53 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 		return nil
 	}
 	if s.sql == nil || s.sql.State() != sqldriver.SessionInTransaction || s.implicitExtended {
-		return newError(sqlstateNoActiveTransaction,
-			"SET TRANSACTION can only be used in transaction blocks")
+		// PostgreSQL warns and changes nothing: the modes would apply to a
+		// transaction that ends with this statement. The parameter spelling
+		// is silent, except that SET LOCAL warns as it does for any
+		// parameter.
+		switch {
+		case !cmd.parameter:
+			s.w.noticeResponse("WARNING", sqlstateNoActiveTransaction,
+				"SET TRANSACTION can only be used in transaction blocks")
+		case cmd.local:
+			s.w.noticeResponse("WARNING", sqlstateNoActiveTransaction,
+				"SET LOCAL can only be used in transaction blocks")
+		}
+		return nil
 	}
-	if s.transactionUsed {
-		return newError(sqlstateActiveSQLTransaction,
-			"SET TRANSACTION must be called before any query or savepoint in the transaction block")
+	subtransaction := len(s.txNotifySavepoints) > 0
+	if cmd.isolation && (cmd.mode.uncommitted || cmd.mode.isolation != s.transactionIsolation) {
+		if s.transactionUsed {
+			return newError(sqlstateActiveSQLTransaction,
+				"SET TRANSACTION ISOLATION LEVEL must be called before any query")
+		}
+		if subtransaction {
+			return newError(sqlstateActiveSQLTransaction,
+				"SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")
+		}
+	}
+	if cmd.access && !cmd.mode.readOnly && s.transactionReadOnly {
+		if subtransaction {
+			return newError(sqlstateActiveSQLTransaction,
+				"cannot set transaction read-write mode inside a read-only transaction")
+		}
+		if s.transactionUsed {
+			return newError(sqlstateActiveSQLTransaction,
+				"transaction read-write mode must be set before any query")
+		}
+	}
+	if cmd.mode.deferrable {
+		if subtransaction {
+			return newError(sqlstateActiveSQLTransaction,
+				"SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction")
+		}
+		if s.transactionUsed {
+			return newError(sqlstateActiveSQLTransaction,
+				"SET TRANSACTION [NOT] DEFERRABLE must be called before any query")
+		}
+	}
+	if err := refuseUnprovidedModes(cmd.mode); err != nil {
+		return err
 	}
 	previous := sqldriver.TxOptions{Isolation: s.transactionIsolation, ReadOnly: s.transactionReadOnly}
 	next := previous
@@ -4602,6 +4682,14 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 	}
 	if cmd.access {
 		next.ReadOnly = cmd.mode.readOnly
+	}
+	if next == previous {
+		return nil
+	}
+	if s.transactionUsed || subtransaction {
+		// The checks above leave only READ ONLY here: the block has run a
+		// statement or holds a savepoint, so it must keep its work.
+		return s.setTransactionReadOnly(true)
 	}
 	ctx := s.operationContext()
 	if err := s.sql.Rollback(ctx); err != nil {
@@ -4615,4 +4703,27 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 	}
 	s.transactionIsolation, s.transactionReadOnly = next.Isolation, next.ReadOnly
 	return nil
+}
+
+// setTransactionReadOnly changes the live transaction's access mode in place.
+func (s *session) setTransactionReadOnly(readOnly bool) error {
+	setter, ok := s.sql.(BackendSessionTransactionAccessSetter)
+	if !ok {
+		return newError(sqlstateFeatureNotSupported,
+			"this backend cannot change a transaction's access mode after its first query")
+	}
+	if err := setter.SetTransactionReadOnly(readOnly); err != nil {
+		return asPGError(err)
+	}
+	s.transactionReadOnly = readOnly
+	return nil
+}
+
+// restoreTransactionReadOnly returns the access mode to the one in force when
+// a released or rolled-back-to savepoint was created.
+func (s *session) restoreTransactionReadOnly(readOnly bool) error {
+	if readOnly == s.transactionReadOnly {
+		return nil
+	}
+	return s.setTransactionReadOnly(readOnly)
 }

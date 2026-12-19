@@ -122,7 +122,7 @@ func (t *tx) prepareTxExtendedMutation(
 	if err := t.conn.requireDirectWriteAllowed(); err != nil {
 		return "", nil, err
 	}
-	if t.readOnly {
+	if t.refusesWrites() {
 		return "", nil, ErrReadOnlyTransaction
 	}
 	if err := prepared.validateTransactionViewDependencies(); err != nil {

@@ -201,6 +201,17 @@ type BackendSessionTransactionChecker interface {
 	CheckTransaction() error
 }
 
+// BackendSessionTransactionAccessSetter is optionally implemented by a
+// BackendSession that can change the open transaction's access mode in place,
+// keeping its work: SET TRANSACTION READ ONLY after the block's first query or
+// inside a savepoint, and the return to the prior mode when RELEASE or
+// ROLLBACK TO ends that savepoint. pgwire asks for read-write only to restore
+// a transaction that began read-write. Writes after SetTransactionReadOnly(true)
+// must fail with sqldriver.ErrReadOnlyTransaction.
+type BackendSessionTransactionAccessSetter interface {
+	SetTransactionReadOnly(readOnly bool) error
+}
+
 // BackendCatalogEpoch is an optional BackendSession interface reporting a
 // non-zero epoch that changes whenever catalog metadata affecting
 // RowDescription OIDs, attribute numbers, or column types (tables, columns,

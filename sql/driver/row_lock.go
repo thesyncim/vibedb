@@ -259,7 +259,7 @@ var rowLockBeforeAcquireHook func(table string, attempt int, candidatePKs []stri
 func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 	sel := s.tree.Select
 	mode := rowLockModeOf(sel.LockMode)
-	if s.conn.tx != nil && s.conn.tx.readOnly && mode >= rowLockNoKeyUpdate {
+	if s.conn.tx != nil && s.conn.tx.refusesWrites() && mode >= rowLockNoKeyUpdate {
 		return nil, ErrReadOnlyTransaction
 	}
 

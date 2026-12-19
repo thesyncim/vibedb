@@ -290,6 +290,7 @@ type postgresSession struct {
 	stmtCtxActive       bool
 	txWrites            []Query
 	txReadOnly          bool
+	txBeganReadOnly     bool
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
 	txDDL               *sessionDDLState
@@ -541,7 +542,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 		}
 		dtx.SetLockTimeout(s.lockTimeout)
 		s.distTx = dtx
-		s.txReadOnly = options.ReadOnly
+		s.txReadOnly, s.txBeganReadOnly = options.ReadOnly, options.ReadOnly
 		s.txWrites = s.txWrites[:0]
 		s.savepoints = s.savepoints[:0]
 		s.txDDL = nil
@@ -557,7 +558,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	if options.Isolation != driver.IsolationDefault && options.Isolation != driver.IsolationReadCommitted {
 		return fmt.Errorf("%w: gateway RF3 PostgreSQL supports per-statement quorum reads, not repeatable-read or serializable snapshots", driver.ErrUnsupportedIsolation)
 	}
-	s.txReadOnly = options.ReadOnly
+	s.txReadOnly, s.txBeganReadOnly = options.ReadOnly, options.ReadOnly
 	s.txWrites = s.txWrites[:0]
 	s.savepoints = s.savepoints[:0]
 	s.txDDL = nil
@@ -715,6 +716,32 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 	s.rollbackTempTx(ctx)
 	return nil
 }
+
+// SetTransactionReadOnly changes the open transaction's access mode in place
+// for SET TRANSACTION READ ONLY after a query or inside a savepoint, and for
+// the return to read-write when that savepoint ends. Every layer that refuses
+// writes moves together: the session, the distributed transaction, and the
+// temporary-table session when one is open.
+func (s *postgresSession) SetTransactionReadOnly(readOnly bool) error {
+	if s.state != driver.SessionInTransaction {
+		return driver.ErrNoTransaction
+	}
+	if !readOnly && s.txBeganReadOnly {
+		return fmt.Errorf("%w: a transaction that began read-only cannot become read-write",
+			driver.ErrReadOnlyTransaction)
+	}
+	if s.tempSession != nil && s.tempSession.State() == driver.SessionInTransaction {
+		if err := s.tempSession.SetTransactionReadOnly(readOnly); err != nil {
+			return err
+		}
+	}
+	if s.distTx != nil {
+		s.distTx.readOnly = readOnly
+	}
+	s.txReadOnly = readOnly
+	return nil
+}
+
 func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed

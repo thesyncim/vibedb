@@ -817,7 +817,7 @@ func (s *Session) validatePrimaryDocumentDigests(
 		return s.fail(ErrNoTransaction)
 	}
 	tx := s.conn.tx
-	if tx.readOnly {
+	if tx.refusesWrites() {
 		return s.fail(ErrReadOnlyTransaction)
 	}
 	state := tx.tables[relation]

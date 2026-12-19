@@ -793,7 +793,7 @@ func (c *conn) isReadOnlyTx() bool {
 		return false
 	}
 	if c.tx != nil {
-		return c.tx.readOnly
+		return c.tx.refusesWrites()
 	}
 	return c.temps != nil && c.temps.inTx && c.temps.txReadOnly
 }
