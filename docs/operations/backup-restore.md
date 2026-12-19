@@ -121,7 +121,7 @@ them: the line that names the cause often follows
 | `inconsistent HLC snapshot timestamp` with nothing after it, or followed by `has no consistent sidecar` or `published snapshot timestamp ... differs from requested` | The ID already published a backup with `--allow-partial-transactions` or at another `--snapshot-timestamp`. | Use a new ID. |
 | `gateway: catalog changed during backup collection: 3 attempts exhausted` | A split, merge, move or schema change kept invalidating the list of groups. Nothing was recorded. | Wait for the topology change to finish. Retry with the same ID. |
 | `was submitted at catalog generation N, now M; use a new backup_id` | The ID is recorded against an older catalog. | Start a new backup with a new ID. |
-| `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. | [Release](#list-and-release-backups) a backup you no longer need. |
+| `clusterbackup: repository bound` | The repository reached a `-backup-max-*` limit. The shard backup service returns the same error when all of its stream slots are busy; that case was not reproduced. | [Release](#list-and-release-backups) a backup you no longer need. If the repository is under its limits, retry when no other backup is running. |
 | `vibedb-gateway: backup operator unavailable` | The gateway has no backup repository, or it rejected the request. | Check the `-backup-repository` options and the profile's capability. |
 
 When the gateway chose the time, the first two reasons follow
@@ -360,6 +360,49 @@ cluster, and it cannot supply data from before the archive started.
 | `cluster pitr restore: --archive and --archive-dir disagree` | Both spellings of the archive location were given with different values. |
 
 Add `--json` to either command for one JSON document.
+
+### Export or prune the archive
+
+`export` copies a verified slice of the archive to a directory: the base
+artifacts under `base/`, the records as `wal_export.vpit` and an
+`export_manifest.vibejson`. Name exactly one target.
+
+```sh
+vibedb cluster pitr export --archive "$archive" --latest --out "$out"
+vibedb cluster pitr export --archive "$archive" --to-lsn "$lsn" --out "$out"
+vibedb cluster pitr export --archive "$archive" \
+  --to-timestamp 2026-12-19T08:00:00Z --out "$out"
+```
+
+```text
+exported_through_lsn=<n> exported_through_time=<RFC 3339> records=<n> base_id=<id> base_lsn=<n> manifest=<path>
+note: this is an export of archived Raft log entries; it is not a database and cannot be restored into one
+```
+
+`prune` deletes what is not needed to recover to the cutoff or later:
+older base backups, artifacts no retained backup references, and segments
+at or before the oldest retained base. **It cannot be undone.** Run
+`status` first and keep its output.
+
+```sh
+vibedb cluster pitr prune --archive "$archive" --before "$lsn"
+vibedb cluster pitr prune --archive "$archive" --before 2026-12-01T00:00:00Z
+```
+
+```text
+cutoff_lsn=<n> deleted_backups=<n> deleted_blobs=<n> deleted_segments=<n> retained_backups=<n>
+```
+
+| Message | Cause |
+| --- | --- |
+| `cluster pitr export: specify exactly one of --to-timestamp, --to-lsn, or --latest`, then the usage text, status 2 | No target, or more than one. |
+| `cluster pitr export: pitr: recovery target out of range: no base backups in archive` | The archive holds no base backup to export from. An empty directory answers this way. |
+| `cluster pitr prune: invalid --before "yesterday" (expected RFC3339 timestamp or uint64 LSN)` | The cutoff is neither a timestamp nor a number. |
+
+The messages and the `prune` line are from runs against an empty archive
+directory, where `prune --before 1` printed `cutoff_lsn=1` and four
+zeros. The `export` success lines are the command's format strings; no
+export of a populated archive was run for this page.
 
 ### How the archive behaves
 
