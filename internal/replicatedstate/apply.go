@@ -1074,6 +1074,16 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		// The pin's state refuses the transition. It is never proposed, and
 		// it is named apart from a bound so the proposer re-reads the pin.
 		return ErrExecutionPinRefused
+	case plan.resultCode == ResultIndexConflict:
+		// A conditional mutation (compare-and-swap, put-if-absent, a unique
+		// global-index locator) that loses against applied state is a
+		// definite data outcome, not a capacity refusal. Admit it so apply
+		// commits the same IndexConflict completion it commits when the
+		// competing write is still in flight at admission: the proposer then
+		// sees one answer for one condition, reloads and retries its swap,
+		// and an exact retry of this request settles from the retained
+		// completion.
+		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 	case plan.resultCode != ResultApplied:
 		return ErrAdmissionBound
 	default:
