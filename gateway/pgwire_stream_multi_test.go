@@ -1,13 +1,11 @@
 package gateway
 
 import (
-	"errors"
 	"maps"
 	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb/pgwire"
-	"github.com/thesyncim/vibedb/query"
 )
 
 func TestDistributedStreamMulti(t *testing.T) {
@@ -66,10 +64,13 @@ func TestDistributedStreamMulti(t *testing.T) {
 			if err := st.QueryInto(t.Context(), nil, &rows); err != nil {
 				t.Fatal(err)
 			}
+			// Delivered pages are not charged against the session quota.
+			streamed := 0
 			for rows.Next() {
+				streamed++
 			}
-			if err := rows.Close(); !errors.Is(err, query.ErrResultBudget) {
-				t.Fatalf("budget: %v", err)
+			if err := rows.Close(); err != nil || streamed != tc.want {
+				t.Fatalf("quota-free stream: rows=%d err=%v want %d", streamed, err, tc.want)
 			}
 		})
 	}

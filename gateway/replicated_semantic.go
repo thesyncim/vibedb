@@ -455,8 +455,18 @@ func (executor *ReplicatedExecutor) doReplicatedCall(
 		call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader
 	attemptCtx := ctx
 	if !isLocalSyncSQLRead || executor.attemptTimeout <= 0 {
+		// The attempt timeout bounds transport and admission. A SQL read
+		// that carries its own execution deadline is bounded by the shard
+		// against that deadline; cutting it at the transport timeout would
+		// cancel a statement that is still making progress and retry it
+		// from the start on another attempt.
+		timeout := executor.attemptTimeout
+		if call.SQL != nil && call.Request.Operation == shardservice.ReplicatedQueryLeader &&
+			call.SQL.Deadline > 0 && timeout > 0 {
+			timeout += call.SQL.Deadline
+		}
 		var cancel context.CancelFunc
-		attemptCtx, cancel = tightenTimeout(ctx, executor.attemptTimeout)
+		attemptCtx, cancel = tightenTimeout(ctx, timeout)
 		defer cancel()
 	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc

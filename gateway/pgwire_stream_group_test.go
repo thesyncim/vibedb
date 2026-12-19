@@ -9,7 +9,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/benchalloc"
 	"github.com/thesyncim/vibedb/pgwire"
-	"github.com/thesyncim/vibedb/query"
 )
 
 const streamedGroupsSQL = "SELECT n,COUNT(*),SUM(n) FROM messages GROUP BY n HAVING COUNT(*)=1"
@@ -78,7 +77,8 @@ func TestDistributedStreamGroupSpill(t *testing.T) {
 				t.Fatal(mode, count, err)
 			}
 		case "budget":
-			if count > readPageRows+1 || !errors.Is(err, query.ErrResultBudget) {
+			// The session quota bounds materialized results only.
+			if err != nil || count != n {
 				t.Fatal(mode, count, err)
 			}
 		case "drain":

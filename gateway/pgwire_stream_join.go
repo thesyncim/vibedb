@@ -213,9 +213,6 @@ func (s *distributedRowStream) nextJoin() (query.Cursor, bool, error) {
 		if err != nil {
 			return query.Cursor{}, false, err
 		}
-		if err = s.budget.Admit(&s.exec.Result); err != nil {
-			return query.Cursor{}, false, err
-		}
 		j.reusable = true
 		return cur, true, nil
 	}
@@ -305,9 +302,6 @@ func (s *distributedRowStream) nextOuterJoin(kind sqlast.JoinKind) (query.Cursor
 			}
 		}
 		s.evaluated = true
-		if err := s.budget.Admit(&s.exec.Result); err != nil {
-			return query.Cursor{}, false, err
-		}
 		j.reusable = true
 		return cur, true, nil
 	}

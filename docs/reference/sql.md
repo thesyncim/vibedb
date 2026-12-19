@@ -611,7 +611,16 @@ first examine every input row.
 
 #### Read a consistent page
 
-For eligible interactive reads the gateway requests up to 32 candidate
+Inside a transaction, eligible reads stream. An autocommit `SELECT`
+first runs as a plan pushed down to the shards. If that plan's reply or
+result would exceed its fixed bound (`54000`), the statement continues
+as a stream before any row reaches the client. The stream is a read-only
+transaction at one read cut across every shard. A streamed result has
+no row or byte cap: the gateway retains only the current page. A
+read-only transaction does not record the keys it reads, so its scans
+are not limited by the transaction key bound.
+
+For eligible reads the gateway requests up to 32 candidate
 keys at a time, then resolves the visible rows at the transaction's
 original read timestamp. Staged writes shadow the stored values.
 The gateway stops requesting pages when the consumer closes the result.
@@ -621,9 +630,7 @@ Conflict tracking still grows with the transaction's read set.
 - Ungrouped `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` keep running totals.
 - Simple `GROUP BY` and `HAVING` queries read all input before returning
   pages. When a batch fills, the gateway spills partial groups and merges
-  them by key. A second merge restores first-seen order. The result
-  budget covers all pages, including when a caller reads only a few
-  groups at a time.
+  them by key. A second merge restores first-seen order.
 - Ordered column projections read all input before returning rows. Small
   ordered windows keep the best candidates. Larger sorts can spill runs
   to disk and merge them as the caller requests rows.
@@ -658,7 +665,8 @@ emitting rows.
 
 #### Plans that materialize the result
 
-A result budget applies across pages. Ordered groups, multiway joins
+The session result budget applies only to a materialized result.
+Ordered groups, multiway joins
 with a final sort, incompatible window orders,
 locking reads and suspended PostgreSQL portals still use the materialized
 executor.

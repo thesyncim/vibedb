@@ -427,7 +427,7 @@ func (e *Executor) BeginDistributedTxInto(ctx context.Context, coord *distribute
 	if coord == nil || dst == nil {
 		return nil, distributedtxn.ErrInvalidConfig
 	}
-	var beginOpts distributedtxn.BeginOptions
+	beginOpts := distributedtxn.BeginOptions{ReadOnly: opts.ReadOnly}
 	switch opts.Isolation {
 	case driver.IsolationDefault, driver.IsolationReadCommitted:
 		// Use coordinator default isolation.
@@ -582,6 +582,9 @@ func wrapDistributedTxError(err error) error {
 	if errors.Is(err, distributedtxn.ErrSavepointNotFound) ||
 		errors.Is(err, distributedtxn.ErrInvalidSavepoint) {
 		return errors.Join(driver.ErrSavepointNotFound, err)
+	}
+	if errors.Is(err, distributedtxn.ErrTxnReadOnly) {
+		return errors.Join(driver.ErrReadOnlyTransaction, err)
 	}
 	if errors.Is(err, distributedtxn.ErrTxnClosed) {
 		return errors.Join(driver.ErrNoTransaction, err)

@@ -92,7 +92,6 @@ type distributedRowStream struct {
 	windows   *streamWindowState
 	*streamBuffers
 	oversize  bool
-	budget    query.PageBudget
 	evaluated bool
 }
 
@@ -169,6 +168,11 @@ func (p *postgresStatement) newRowStream(ctx context.Context, dtx *DistributedTx
 		}
 	}
 	s.exec.Options = opts
+	// The session's result quota bounds a materialized result. A stream
+	// retains only its current page, whose size the read page bounds, so
+	// delivered pages are never charged against it. Intermediate, memory
+	// and spill budgets still apply to the stream's own state.
+	s.exec.Options.ResultRows, s.exec.Options.ResultBytes = -1, -1
 	s.scratch = scanScratchPool.Get().(*distributedtxn.ScanScratch)
 	return s, nil
 }
@@ -318,9 +322,6 @@ func (s *distributedRowStream) project() (query.Cursor, bool, error) {
 	s.evaluated = true
 	cur, err := s.stmt.compiled.RunInto(&s.exec, query.FromSegment(&s.segment), s.args)
 	if err != nil {
-		return query.Cursor{}, false, err
-	}
-	if err = s.budget.Admit(&s.exec.Result); err != nil {
 		return query.Cursor{}, false, err
 	}
 	s.window.Apply(&cur)
