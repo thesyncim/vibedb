@@ -791,7 +791,7 @@ func (w *txSpillSet) stageEntry(i uint64) (key, doc []byte, remove, existed bool
 	}
 	key, doc = mem[e.off:keyEnd:keyEnd], mem[keyEnd:docEnd:docEnd]
 	w.sp.touch(uint64(e.keyLen) + e.docLen)
-	if spillImageSum(byteview.String(key), doc, e.flags) != e.sum {
+	if w.spillImageSum(byteview.String(key), doc, e.flags) != e.sum {
 		return nil, nil, false, false, fmt.Errorf("%w: entry %d checksum", errStagedCommitCorrupt, i)
 	}
 	return key, doc, e.flags&txSpillFlagRemove != 0, e.flags&txSpillFlagExisted != 0, nil
