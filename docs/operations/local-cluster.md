@@ -132,10 +132,9 @@ write in its log on disk.
 | `Connection refused` | The supervisor has not printed its ready line, or you connected to another port. |
 | `server closed the connection unexpectedly` | You connected to the address on the ready line. That is the native endpoint. Use the `--pg-listen` address. |
 
-**Known defect:** `CREATE TABLE` with a `VECTOR` column fails on the
-development cluster, and afterwards the root accepts no further
-`CREATE TABLE` and does not start again. Create a fresh root, and try
-[vectors](../api/vectors.md) on an embedded file catalog instead.
+A `CREATE TABLE` that fails, for example while its replication group is
+being provisioned, leaves nothing behind. Its name stays free, later
+`CREATE TABLE` statements work, and the cluster restarts normally.
 
 **Known defect:** `CREATE INDEX ... USING tin` fails on the development
 cluster with SQLSTATE `40001`. The table stays usable. Try
