@@ -24,6 +24,10 @@ func TestAlterTableAddUniqueMatchesFileCatalog(t *testing.T) {
 		{q: "ALTER TABLE u ADD UNIQUE (w)"},
 		{q: "INSERT INTO u VALUES (6, 5, 1)", want: ErrUniqueConstraint},
 		{q: "ALTER TABLE u ADD UNIQUE (nosuch)", want: query.ErrUndefinedColumn},
+		{q: "CREATE TABLE j(id INTEGER PRIMARY KEY, profile JSONB)"},
+		{q: "ALTER TABLE j ADD UNIQUE (profile.email)"},
+		{q: `INSERT INTO j VALUES (1, '{"email":"a"}'), (2, '{"email":"a"}')`, want: ErrUniqueConstraint},
+		{q: "ALTER TABLE j ADD UNIQUE (nosuch.email)", want: query.ErrUndefinedColumn},
 	}
 	for _, mode := range []string{"memory", "file"} {
 		t.Run(mode, func(t *testing.T) {

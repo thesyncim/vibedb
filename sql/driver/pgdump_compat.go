@@ -631,8 +631,14 @@ func uniqueConstraintIndex(tableName, constraintName string, cols []*sqlast.Path
 			return indexMeta{}, fmt.Errorf("%w: invalid UNIQUE column", ErrInvalidTableDefinition)
 		}
 		paths[i] = string(p.AppendPointer(nil))
-		if !columnExistsInTableMeta(meta, paths[i]) {
-			return indexMeta{}, fmt.Errorf("%w: column %q named in key does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(paths[i], "/"))
+		// A nested key such as profile.email needs only its top-level
+		// column; the schema does not describe what is inside it.
+		column := paths[i]
+		if j := strings.IndexByte(column[1:], '/'); j >= 0 {
+			column = column[:j+1]
+		}
+		if !columnExistsInTableMeta(meta, column) {
+			return indexMeta{}, fmt.Errorf("%w: column %q named in key does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(column, "/"))
 		}
 		colNames[i] = columnNameFromPointer(paths[i])
 	}
