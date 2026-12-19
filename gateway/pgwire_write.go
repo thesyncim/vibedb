@@ -855,8 +855,8 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
-	result, err := p.execAutoCommitWrite(ctx, args)
-	if s.backend != nil && s.backend.DistributedTxn != nil && autocommitNeedsPagedTransaction(err) {
+	result, partly, err := p.execAutoCommitWrite(ctx, args)
+	if !partly && s.backend != nil && s.backend.DistributedTxn != nil && autocommitNeedsPagedTransaction(err) {
 		// The one-request path holds one command per target. A larger
 		// statement runs in its own interactive transaction, whose paged
 		// two-phase commit has no size ceiling.
@@ -865,15 +865,10 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	return writeCompletion(result, err)
 }
 
-// errAutocommitPartlyCommitted marks an autocommit failure that may follow
-// committed requests of the same statement.
-var errAutocommitPartlyCommitted = errors.New("gateway: autocommit statement may be partly committed")
-
 // autocommitNeedsPagedTransaction reports a durable autocommit refusal that
 // proves nothing was staged and that only the write's size stood in the way.
 func autocommitNeedsPagedTransaction(err error) bool {
-	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
-		errors.Is(err, errAutocommitPartlyCommitted) {
+	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
 	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
@@ -949,13 +944,16 @@ const (
 	maxRetainedPostgresWriteParamPayload   = 4 << 10
 )
 
-func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (out *Result, err error) {
+// execAutoCommitWrite runs one autocommit statement on the durable path.
+// partly reports a failure that may follow committed requests of the same
+// statement, which must never be rerun.
+func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (out *Result, partly bool, err error) {
 	s := p.session
 	if len(args) != p.params {
-		return nil, ErrPlanParameters
+		return nil, partly, ErrPlanParameters
 	}
 	if s.flag.Canceled() {
-		return nil, query.ErrCanceled
+		return nil, partly, query.ErrCanceled
 	}
 	s.paramTextBuf = s.paramTextBuf[:0]
 	var params []shardservice.Param
@@ -978,7 +976,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			if perr != nil {
 				clear(params[:i])
 				s.params = s.params[:0]
-				return nil, perr
+				return nil, partly, perr
 			}
 			if len(params[i].Bytes) > maxRetainedPostgresWriteParamPayload {
 				detachScratch = true
@@ -996,7 +994,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	}
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
-		return nil, err
+		return nil, partly, err
 	}
 	defer func() {
 		err = s.statementError(err)
@@ -1016,15 +1014,13 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			result, err = p.execInsertSelect(ctx, params)
 		} else if p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate {
 			result, err = p.execGeneralDeleteOrUpdate(ctx, params)
-			if err != nil && p.kind == sqlast.KindUpdate {
-				// The general UPDATE commits one request per row, so a
-				// failure can follow committed rows: never rerun it.
-				err = errors.Join(err, errAutocommitPartlyCommitted)
-			}
+			// The general UPDATE commits one request per row, so a
+			// failure can follow committed rows.
+			partly = err != nil && p.kind == sqlast.KindUpdate
 		}
 	}
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-		return nil, err
+		return nil, partly, err
 	}
 	if errors.Is(err, ErrDurableSQLAborted) {
 		var snapshot *Snapshot
@@ -1033,22 +1029,22 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		}
 		if p.insertOnConflictReturning {
 			if code, ok := DurableSQLAbortResultCode(err); ok && code == replicatedstate.ResultKeyExists {
-				return nil, errors.Join(driver.ErrTransactionConflict, err)
+				return nil, partly, errors.Join(driver.ErrTransactionConflict, err)
 			}
 		}
 		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
-			return nil, refusal
+			return nil, partly, refusal
 		}
-		return nil, errors.Join(driver.ErrTransactionConflict, err)
+		return nil, partly, errors.Join(driver.ErrTransactionConflict, err)
 	}
 	if errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
-		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
+		return nil, partly, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
 	}
 	if err != nil {
-		return nil, postgresWriteFailure(ctx, err, singleRequest)
+		return nil, partly, postgresWriteFailure(ctx, err, singleRequest)
 	}
 	if result == nil || result.Kind != shardservice.ResponseCompletion {
-		return nil, ErrDurableSQLRequest
+		return nil, partly, ErrDurableSQLRequest
 	}
 	if s.backend != nil && s.backend.DistributedTxn != nil && p.table != "" {
 		if s.backend.DistributedTxn.ActiveTxnCount() == 0 {
@@ -1057,7 +1053,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			}
 		}
 	}
-	return result, nil
+	return result, partly, nil
 }
 
 func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any, image *returningImage) (out driver.Result, docs [][]byte, err error) {

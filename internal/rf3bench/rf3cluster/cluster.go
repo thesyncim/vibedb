@@ -537,7 +537,8 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 	userAuth := serviceauthz.Authority{Node: userNode, Generation: 1}
 	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{
 		{Node: gatewayNode, Capabilities: serviceauthz.CapabilityDelegate},
-		{Node: userNode, Capabilities: serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite | serviceauthz.CapabilityBackup},
+		{Node: userNode, Capabilities: serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite | serviceauthz.CapabilityBackup |
+			serviceauthz.CapabilityTransactionRecovery},
 	})
 	if err != nil {
 		return nil, err
