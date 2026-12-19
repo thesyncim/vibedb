@@ -1575,7 +1575,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), CatalogFuncs: catalogFuncs}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions(), CatalogFuncs: catalogFuncs}}
 		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
 		if runErr != nil {
 			exec.Release()
@@ -1618,7 +1618,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 				s.scalarExec = new(query.Exec)
 			}
 			exec := s.scalarExec
-			exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}
+			exec.Options = query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(), Extensions: s.queryExtensions()}
 			if s.graph != nil || s.liveGraphs != nil {
 				s.scalarGraph = query.GraphBinding{Reader: s.graph, Context: ctx}
 				if s.liveGraphs != nil {
@@ -1634,7 +1634,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(cursor, nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession()}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Graph: s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions()}}
 		if s.liveGraphs != nil {
 			exec.Options.Graph = &query.GraphBinding{Reader: s.graph, Catalog: s.liveGraphs, Context: ctx}
 		}
@@ -1686,7 +1686,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
-			Graph:             s.graphBinding(ctx), Sequences: s.sequenceSession(),
+			Graph:             s.graphBinding(ctx), Sequences: s.sequenceSession(), Extensions: s.queryExtensions(),
 		}
 		if p.explain && p.analyze {
 			analyzed, execStats, pointLookup, queryErr := dtx.ExplainAnalyzePrepared(ctx, p.compiled, p.tree, args, execOpts)
