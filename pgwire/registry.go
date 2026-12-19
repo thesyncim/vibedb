@@ -1,0 +1,203 @@
+package pgwire
+
+import (
+	"context"
+	"strconv"
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/settings"
+)
+
+// The settings registry (internal/settings) is the single list of run-time
+// settings: name, type, unit, bounds, context, category and description. The
+// parameters table in command.go keeps what only this protocol layer knows
+// (custom checks with protocol-specific messages, the safety argument for a
+// parameter whose feature does not exist here). init links every table entry
+// to its definition and adds a table entry for every registry setting the
+// table does not list, so a setting defined once in the registry is settable,
+// shown and validated here without a second declaration.
+func init() {
+	for _, def := range settings.All() {
+		if _, p, ok := lookupParameter(def.Name); ok {
+			p.setting = def
+			continue
+		}
+		parameters[def.Name] = &parameter{
+			report:  def.Report(),
+			initial: def.Default,
+			check:   registryCheck(def),
+			fixed:   def.Context == settings.ContextInternal,
+			setting: def,
+			why:     def.Short,
+		}
+	}
+}
+
+// registryCheck validates a value with the registry's parser, which reports
+// PostgreSQL's messages and ranges.
+func registryCheck(def *settings.Setting) func(string) error {
+	return func(v string) error {
+		_, err := def.Parse(v)
+		return err
+	}
+}
+
+// BackendSessionSuperuser is implemented by a BackendSession with roles.
+// IsSuperuser reports whether the current role is a superuser. A backend
+// without it has no roles, and its single user may set every parameter.
+type BackendSessionSuperuser interface {
+	IsSuperuser() bool
+}
+
+func (s *session) isSuperuser() bool {
+	if provider, ok := s.sql.(BackendSessionSuperuser); ok {
+		return provider.IsSuperuser()
+	}
+	return true
+}
+
+// settingPrivilege is PostgreSQL's refusal of SET or RESET by a session that
+// may not change p: a superuser-context limit needs a superuser (42501), and
+// a backend-context one is fixed at connection start (55P02). Settings that
+// govern a role must not be liftable by the role itself.
+func (s *session) settingPrivilege(p *parameter) error {
+	if p == nil || p.setting == nil || p.setting.Context == settings.ContextUser {
+		return nil
+	}
+	if err := settings.CheckSet(p.setting, s.isSuperuser()); err != nil {
+		return asPGError(err)
+	}
+	return nil
+}
+
+// checkStartupPrivileges refuses a startup-packet value the login role may not
+// set, once the backend can say who that role is. PostgreSQL applies the same
+// privilege to a startup option as to SET, except that backend-context
+// settings may be given there.
+func (s *session) checkStartupPrivileges() error {
+	if len(s.paramSources) == 0 {
+		return nil
+	}
+	superuser := -1
+	for name, src := range s.paramSources {
+		if src != settings.SourceClient {
+			continue
+		}
+		p, ok := parameters[name]
+		if !ok || p.setting == nil {
+			continue
+		}
+		switch p.setting.Context {
+		case settings.ContextSuperuser, settings.ContextSuperuserBackend:
+		default:
+			continue
+		}
+		if superuser < 0 {
+			superuser = 0
+			if s.isSuperuser() {
+				superuser = 1
+			}
+		}
+		if superuser == 0 {
+			return fatal(sqlstateInsufficientPrivilege,
+				"permission denied to set parameter \""+strings.Clone(name)+"\"")
+		}
+	}
+	return nil
+}
+
+// BackendSettingCatalog is implemented by a BackendSession whose catalog
+// stores setting defaults; it serves pg_db_role_setting.
+type BackendSettingCatalog interface {
+	SettingCatalog(context.Context) (settings.Catalog, error)
+}
+
+// buildSettingsRows serves pg_settings: one row per parameter with the
+// session's value in the setting's base unit and the source it came from.
+func (s *session) buildSettingsRows() ([]column, [][]*string) {
+	cols := textCols("name", "setting", "unit", "category", "short_desc", "extra_desc",
+		"context", "vartype", "source", "min_val", "max_val", "enumvals",
+		"boot_val", "reset_val", "sourcefile", "sourceline", "pending_restart")
+	rows := make([][]*string, 0, len(parameters))
+	for name, p := range parameters {
+		def := p.setting
+		if def == nil || def.Flags&settings.FlagNoShowAll != 0 {
+			continue
+		}
+		base := func(text string) *string {
+			if v, err := def.Parse(text); err == nil {
+				return strPtr(def.BaseText(v))
+			}
+			return strPtr(text)
+		}
+		var unit, minVal, maxVal, enumVals *string
+		if u := def.Unit.String(); u != "" {
+			unit = strPtr(u)
+		}
+		switch def.Kind {
+		case settings.KindInt:
+			minVal = strPtr(strconv.FormatFloat(def.Min, 'f', -1, 64))
+			maxVal = strPtr(strconv.FormatFloat(def.Max, 'f', -1, 64))
+		case settings.KindReal:
+			minVal = strPtr(strconv.FormatFloat(def.Min, 'g', -1, 64))
+			maxVal = strPtr(strconv.FormatFloat(def.Max, 'g', -1, 64))
+		case settings.KindEnum:
+			enumVals = strPtr("{" + strings.Join(def.Enum, ",") + "}")
+		}
+		rows = append(rows, []*string{
+			strPtr(name), base(s.params[name]), unit, strPtr(def.Category), strPtr(def.Short), nil,
+			strPtr(def.Context.String()), strPtr(def.Kind.String()), strPtr(s.paramSource(name, p).String()),
+			minVal, maxVal, enumVals,
+			base(def.Default), base(s.initialParam(name, p)), nil, nil, strPtr("f"),
+		})
+	}
+	sortRowsByFirstColumn(rows)
+	return cols, rows
+}
+
+// paramSource reports where the session's value of name came from.
+func (s *session) paramSource(name string, p *parameter) settings.Source {
+	if s.params[name] != s.initialParam(name, p) {
+		return settings.SourceSession
+	}
+	if src, ok := s.paramSources[name]; ok {
+		return src
+	}
+	if s.serverOverrides(name) {
+		return settings.SourceServer
+	}
+	return settings.SourceDefault
+}
+
+// buildDBRoleSettingRows serves pg_db_role_setting from the catalog: one row
+// per (database, role) scope with its name=value list. vibedb's catalog has no
+// object identifiers, so setdatabase and setrole carry names; an empty name
+// means every database or every role, where PostgreSQL stores OID 0.
+func (s *session) buildDBRoleSettingRows() ([]column, [][]*string, error) {
+	cols := textCols("setdatabase", "setrole", "setconfig")
+	provider, ok := s.sql.(BackendSettingCatalog)
+	if !ok {
+		return cols, nil, nil
+	}
+	catalog, err := provider.SettingCatalog(s.operationContext())
+	if err != nil {
+		return nil, nil, err
+	}
+	rows := make([][]*string, 0, len(catalog.DBRole))
+	for _, row := range catalog.DBRole {
+		items := make([]string, len(row.Config))
+		for i, e := range row.Config {
+			items[i] = quoteArrayElement(e.Name + "=" + e.Value)
+		}
+		rows = append(rows, []*string{strPtr(row.Database), strPtr(row.Role), strPtr("{" + strings.Join(items, ",") + "}")})
+	}
+	return cols, rows, nil
+}
+
+// quoteArrayElement renders one text[] element in PostgreSQL's array output.
+func quoteArrayElement(v string) string {
+	if v != "" && !strings.ContainsAny(v, "{},\"\\ \t\n") && !strings.EqualFold(v, "NULL") {
+		return v
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(v) + `"`
+}

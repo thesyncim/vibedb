@@ -69,6 +69,14 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		allCols, allRows = buildStatActivityRows(s.server)
 	case "pg_catalog.pg_stat_statements", "pg_stat_statements":
 		allCols, allRows = buildStatStatementsRows(s.server)
+	case "pg_catalog.pg_settings", "pg_settings":
+		allCols, allRows = s.buildSettingsRows()
+	case "pg_catalog.pg_db_role_setting", "pg_db_role_setting":
+		var err error
+		allCols, allRows, err = s.buildDBRoleSettingRows()
+		if err != nil {
+			return nil, true, err
+		}
 	case "pg_catalog.pg_sequences", "pg_sequences", "information_schema.sequences":
 		meta := s.server.catalogMetaSnapshot()
 		seqs := s.probeSequenceLastValues(meta)
@@ -322,7 +330,9 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 		"pg_catalog.pg_indexes", "pg_indexes",
 		"pg_catalog.pg_sequences", "pg_sequences",
 		"vibedb_jobs", "pg_catalog.pg_stat_activity", "pg_stat_activity",
-		"pg_catalog.pg_stat_statements", "pg_stat_statements":
+		"pg_catalog.pg_stat_statements", "pg_stat_statements",
+		"pg_catalog.pg_settings", "pg_settings",
+		"pg_catalog.pg_db_role_setting", "pg_db_role_setting":
 	default:
 		return virtualCatalogQuery{}, false
 	}

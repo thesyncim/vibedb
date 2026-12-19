@@ -288,7 +288,7 @@ func IsCustomName(name string) bool {
 
 // reservedPrefixes are custom prefixes owned by the registry: a name under one
 // of them must be registered.
-var reservedPrefixes = []string{"vibedb", "pg_catalog"}
+var reservedPrefixes = []string{"vibedb", "hnsw", "pg_trgm", "ivfflat", "sparsevec"}
 
 // reservedPrefix reports whether a dotted name falls under a prefix the
 // registry owns.
