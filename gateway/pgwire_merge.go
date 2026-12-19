@@ -858,6 +858,7 @@ func (s *DistributedTxSession) execPreparedMerge(
 	if s == nil || s.txn == nil {
 		return mergeExecStats{}, driver.ErrNoTransaction
 	}
+	defer s.txn.ExitStatement(s.txn.EnterStatement())
 	if s.readOnly {
 		return mergeExecStats{}, driver.ErrReadOnlyTransaction
 	}

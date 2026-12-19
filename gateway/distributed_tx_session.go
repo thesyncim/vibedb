@@ -643,6 +643,9 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	if s == nil || s.txn == nil {
 		return driver.Result{}, nil, driver.ErrNoTransaction
 	}
+	// The statement is progress for the coordinator's idle timeout for as
+	// long as it runs, even between transaction calls.
+	defer s.txn.ExitStatement(s.txn.EnterStatement())
 	if s.readOnly {
 		return driver.Result{}, nil, driver.ErrReadOnlyTransaction
 	}
@@ -1899,13 +1902,27 @@ func (s *DistributedTxSession) QueryPrepared(
 	args []any,
 	execOpts query.ExecOptions,
 ) (query.Cursor, func() error, error) {
+	// The query is in progress until its cursor is released, so a long
+	// first fetch (a sort over the whole input, say) is not idle time.
+	var txn *distributedtxn.InteractiveTxn
+	if s != nil {
+		txn = s.txn
+	}
+	token := txn.EnterStatement()
 	cursor, exec, stats, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
 	if err != nil {
+		txn.ExitStatement(token)
 		return query.Cursor{}, nil, err
+	}
+	var released atomic.Bool
+	exit := func() {
+		if released.CompareAndSwap(false, true) {
+			txn.ExitStatement(token)
+		}
 	}
 	// An old release callback must never recycle a later borrow.
 	if !stats.pointLookup {
-		return cursor, func() error { exec.Release(); return nil }, nil
+		return cursor, func() error { exec.Release(); exit(); return nil }, nil
 	}
 	var held atomic.Pointer[query.Exec]
 	held.Store(exec)
@@ -1913,6 +1930,7 @@ func (s *DistributedTxSession) QueryPrepared(
 		if e := held.Swap(nil); e != nil {
 			releaseDistributedRead(e, true)
 		}
+		exit()
 		return nil
 	}, nil
 }

@@ -815,3 +815,56 @@ func TestInteractiveReaperAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
 		t.Fatalf("ReapExpired CleanupTxn count = %d, want 1", parts.cleanedCount(txIdle.ID()))
 	}
 }
+
+func TestInteractiveReaperNeverExpiresRunningStatement(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	wall := newFakeWallClock(t0)
+	coord, err := NewInteractiveCoordinator(InteractiveConfig{
+		Clock:        hlc.NewClock(nil, 10*time.Millisecond),
+		Decisions:    NewMemoryDecisionStore(),
+		Participants: NewMemoryParticipantStore(),
+		IdleTimeout:  5 * time.Second,
+		Now:          wall.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveCoordinator: %v", err)
+	}
+	defer func() { _ = coord.Close() }()
+	tx, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := tx.Put(ctx, 1, []byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// A statement that runs for hours without calling the transaction (an
+	// external sort, say) is progress, not idleness.
+	outer := tx.EnterStatement()
+	inner := tx.EnterStatement() // statements nest
+	for i := 0; i < 3; i++ {
+		now := wall.Advance(time.Hour)
+		if n := coord.ReapExpired(now); n != 0 {
+			t.Fatalf("ReapExpired during running statement = %d, want 0", n)
+		}
+	}
+	tx.ExitStatement(inner)
+	if n := coord.ReapExpired(wall.Advance(time.Hour)); n != 0 {
+		t.Fatalf("ReapExpired with a nested statement still running = %d, want 0", n)
+	}
+	tx.ExitStatement(outer)
+	tx.ExitStatement(outer) // an unmatched exit changes nothing
+
+	// Exiting restarts the idle window rather than counting the statement's
+	// duration as idle time.
+	if n := coord.ReapExpired(wall.Advance(4 * time.Second)); n != 0 {
+		t.Fatalf("ReapExpired 4s after the statement = %d, want 0", n)
+	}
+	if n := coord.ReapExpired(wall.Advance(time.Second)); n != 1 {
+		t.Fatalf("ReapExpired after the idle timeout = %d, want 1", n)
+	}
+	if _, err := tx.Commit(ctx); !errors.Is(err, ErrTransactionExpired) {
+		t.Fatalf("Commit after idle reap err = %v, want ErrTransactionExpired", err)
+	}
+}

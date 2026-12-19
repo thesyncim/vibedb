@@ -84,6 +84,7 @@ func (c *ScanCursor) Reset() {
 // must be serialized with changes to the transaction's own write set.
 // A page can be empty before EOF. Keys expire on the next scan with scratch.
 func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, prefix []byte, c *ScanCursor, limit int, s *ScanScratch) ([][]byte, bool, error) {
+	defer t.exitOp(t.enterOp())
 	if c == nil || s == nil || limit <= 0 {
 		return nil, false, errInvalidPage
 	}

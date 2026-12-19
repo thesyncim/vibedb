@@ -313,6 +313,11 @@ func (c *InteractiveCoordinator) effectiveReapInterval() time.Duration {
 }
 
 func (c *InteractiveCoordinator) isExpiredAt(tx *InteractiveTxn, now time.Time) bool {
+	if uint32(tx.inFlight.Load()) > 0 {
+		// A running operation or statement is progress, however long it
+		// runs without calling the transaction.
+		return false
+	}
 	lifetime := now.Sub(tx.startedAt)
 	if c.cfg.IdleTimeout > 0 {
 		idle := lifetime - time.Duration(tx.lastActivityOffsetNS.Load())
@@ -734,6 +739,7 @@ func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOption
 	dst.readCut = cut
 	dst.maxConflictTS = hlc.Timestamp{}
 	dst.lastActivityOffsetNS.Store(0)
+	dst.inFlight.Store(dst.id << 32)
 	dst.state.Store(uint32(txnActive))
 	c.registerActive(dst.id, dst, cut.ReadTS)
 	return nil
@@ -1311,6 +1317,11 @@ type InteractiveTxn struct {
 	maxConflictTS        hlc.Timestamp
 	startedAt            time.Time
 	lastActivityOffsetNS atomic.Int64
+	// inFlight packs the transaction generation (high 32 bits, from the
+	// ID) with the number of operations and statements in progress (low 32
+	// bits). The idle timeout measures only time with none in flight, and a
+	// stale exit from an earlier use of this recycled object is ignored.
+	inFlight atomic.Uint64
 
 	ws *txnWorkspace
 
@@ -1373,6 +1384,52 @@ func (t *InteractiveTxn) touchActivityLocked() {
 			return
 		}
 		if t.lastActivityOffsetNS.CompareAndSwap(cur, off) {
+			return
+		}
+	}
+}
+
+// EnterStatement marks a statement in progress on the transaction and
+// returns the token for the matching ExitStatement. Until then the idle
+// timeout cannot expire the transaction, so a statement that spends hours
+// between transaction calls (an external sort, a long computation) is never
+// cut off. Calls nest.
+func (t *InteractiveTxn) EnterStatement() uint32 {
+	if t == nil {
+		return 0
+	}
+	return uint32(t.inFlight.Add(1) >> 32)
+}
+
+// ExitStatement ends a statement begun with EnterStatement and restarts
+// the idle window. A token from an earlier transaction on this object is
+// ignored.
+func (t *InteractiveTxn) ExitStatement(token uint32) {
+	if t != nil {
+		t.exitInFlight(token)
+	}
+}
+
+// enterOp marks an operation that may block outside t.mu (a remote read,
+// scan or lock) as in flight; exitOp ends it and restarts the idle window.
+func (t *InteractiveTxn) enterOp() uint32 { return uint32(t.inFlight.Add(1) >> 32) }
+
+func (t *InteractiveTxn) exitOp(token uint32) { t.exitInFlight(token) }
+
+func (t *InteractiveTxn) exitInFlight(token uint32) {
+	for {
+		cur := t.inFlight.Load()
+		if uint32(cur>>32) != token || uint32(cur) == 0 {
+			return
+		}
+		off := int64(t.coord.now().Sub(t.startedAt))
+		for {
+			last := t.lastActivityOffsetNS.Load()
+			if off <= last || t.lastActivityOffsetNS.CompareAndSwap(last, off) {
+				break
+			}
+		}
+		if t.inFlight.CompareAndSwap(cur, cur-1) {
 			return
 		}
 	}
@@ -1553,6 +1610,7 @@ func detachReadImage(dst, value []byte) []byte {
 // ReadInto returns the same detached image as Read, reusing dst for the
 // returned bytes. The buffer must not overlap key or other active reads.
 func (t *InteractiveTxn) ReadInto(ctx context.Context, groupID uint64, key, dst []byte) ([]byte, bool, error) {
+	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -1765,6 +1823,7 @@ func (s *ScanScratch) copyValue(value []byte) []byte {
 // ReadBatchInto shares the snapshot, conflict and intent checks of ReadBatch.
 // A nil scratch returns independent, caller-owned results.
 func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys [][]byte, scratch *ScanScratch) ([][]byte, []bool, error) {
+	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -1961,6 +2020,7 @@ func (t *InteractiveTxn) ScanPrefixKeys(ctx context.Context, groupID uint64, pre
 
 // ScanPrefixKeysInto reuses storage for one shard's sorted candidate keys.
 func (t *InteractiveTxn) ScanPrefixKeysInto(ctx context.Context, groupID uint64, prefix []byte, scratch *ScanScratch) ([][]byte, error) {
+	defer t.exitOp(t.enterOp())
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
