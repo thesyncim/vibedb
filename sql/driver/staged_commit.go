@@ -185,6 +185,10 @@ func (t *tx) stagedCommitAllowed(dirty []commitDirtyTable) bool {
 // commitStaged writes, decides, and applies dirty through the staging file.
 // The caller holds db.mu and has validated the write set.
 func (t *tx) commitStaged(dirty []commitDirtyTable) error {
+	if t.spill != nil {
+		// The rows are already on disk: the spill file becomes the stage.
+		return t.commitSpillStage(dirty)
+	}
 	d := t.conn.db
 	path := d.stagedCommitPath()
 	if err := writeStagedCommit(d, path, dirty); err != nil {
@@ -334,6 +338,12 @@ func (w *stagedWriter) record(kind byte, prefix, a, b []byte) {
 }
 
 func (w *stagedWriter) table(name, storage string) {
+	if len(name) > math.MaxUint16 || len(storage) > math.MaxUint16 {
+		if w.err == nil {
+			w.err = fmt.Errorf("staged table name of %d bytes or storage of %d bytes", len(name), len(storage))
+		}
+		return
+	}
 	prefix := w.scratch[:4]
 	binary.LittleEndian.PutUint16(prefix[:2], uint16(len(name)))
 	binary.LittleEndian.PutUint16(prefix[2:], uint16(len(storage)))
@@ -341,6 +351,12 @@ func (w *stagedWriter) table(name, storage string) {
 }
 
 func (w *stagedWriter) put(table uint32, key, document []byte) {
+	if uint64(len(key)) > math.MaxUint32 {
+		if w.err == nil {
+			w.err = fmt.Errorf("%w: key of %d bytes", ErrTransactionTooLarge, len(key))
+		}
+		return
+	}
 	prefix := w.scratch[:8]
 	binary.LittleEndian.PutUint32(prefix[:4], table)
 	binary.LittleEndian.PutUint32(prefix[4:], uint32(len(key)))
@@ -360,6 +376,15 @@ func (w *stagedWriter) commit() {
 	binary.LittleEndian.PutUint64(body[:8], w.records)
 	binary.LittleEndian.PutUint32(body[8:], w.crc)
 	w.record(stagedKindCommit, body, nil, nil)
+}
+
+// stagedFileFormat returns the format named by a staging file's header.
+func stagedFileFormat(file *os.File) (uint32, bool) {
+	var header [stagedCommitHeader]byte
+	if _, err := file.ReadAt(header[:], 0); err != nil || string(header[:8]) != stagedCommitMagic {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(header[8:]), true
 }
 
 // stagedReader iterates the records of one staging file.
@@ -688,6 +713,12 @@ func (d *database) recoverStagedCommitLocked() error {
 	}
 	if err != nil {
 		return fmt.Errorf("vibedb: open staged transaction: %w", err)
+	}
+	if format, ok := stagedFileFormat(reader.file); ok && format == stagedCommitFormatSpill {
+		if err := reader.close(); err != nil {
+			return fmt.Errorf("vibedb: read staged transaction: %w", err)
+		}
+		return d.recoverTxStageLocked(path)
 	}
 	committed, err := reader.committed()
 	closeErr := reader.close()

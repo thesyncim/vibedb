@@ -1,3 +1,5 @@
+//go:build unix
+
 package driver
 
 import (
@@ -429,6 +431,11 @@ func TestTxSpillBoundedMemory(t *testing.T) {
 	var peakHeap uint64
 	var ms runtime.MemStats
 	var baseRSS, maxRSS int64
+	// The heap the database holds before the transaction (page caches sized
+	// by the platform) is not the write set's; only growth past it counts.
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	baseHeap := ms.HeapAlloc
 	for i := 0; i < rows; i++ {
 		if _, err := stmt.Exec(i, pad); err != nil {
 			t.Fatal(err)
@@ -469,8 +476,9 @@ func TestTxSpillBoundedMemory(t *testing.T) {
 		rows, spillBytes>>20, spillDisk>>20, peakHeap>>10, rssBeforeCommit>>20)
 	// The heap set alone would need ~350 B/row here; the bound is the
 	// spill threshold plus the database's own fixed working set.
-	if limit := uint64(96 << 20); peakHeap > limit {
-		t.Fatalf("peak heap %d MiB exceeds %d MiB", peakHeap>>20, limit>>20)
+	if limit := uint64(96 << 20); peakHeap > baseHeap+limit {
+		t.Fatalf("peak heap %d MiB exceeds the %d MiB before the transaction by more than %d MiB",
+			peakHeap>>20, baseHeap>>20, limit>>20)
 	}
 	// Flat: from a fifth of the way in to the end, resident memory may not
 	// grow by more than one trim window plus slack, however many rows follow.

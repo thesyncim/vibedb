@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"hash/maphash"
 	"math"
 	"math/bits"
@@ -48,8 +49,12 @@ const (
 
 	// txSpillEntryBytes is one entry:
 	//	hash u64 | data region u64 | data offset u64 | doc len u64 |
-	//	doc capacity u64 | conflict revision u64 | key len u32 | flags u32
-	txSpillEntryBytes = 56
+	//	doc capacity u64 | conflict revision u64 | key len u32 | flags u32 |
+	//	image crc32c u32 | reserved u32
+	// The image checksum covers the key, the document and the entry's
+	// lengths and flags, so a committed stage detects a damaged record or a
+	// damaged entry without a pass over the file.
+	txSpillEntryBytes = 64
 	// txSpillEntryBase is the entry count of entry region 0; region k holds
 	// txSpillEntryBase<<k entries.
 	txSpillEntryBase = 16384
@@ -99,6 +104,9 @@ type txSpill struct {
 	regions [][]byte
 	touched uint64
 	err     error
+	// keep is set once the file is a committed stage: closing it then
+	// leaves the file for apply or recovery to remove.
+	keep bool
 }
 
 func txSpillPath(catalog string) string {
@@ -111,7 +119,8 @@ func openTxSpill(catalog string) (*txSpill, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: create transaction spill file: %w", err)
 	}
-	return &txSpill{path: path, file: file}, nil
+	// The first txSpillAlign bytes are the stage header page (tx_stage.go).
+	return &txSpill{path: path, file: file, end: txSpillAlign}, nil
 }
 
 // removeStaleTxSpills deletes spill files a crashed process left beside
@@ -152,8 +161,10 @@ func (s *txSpill) close() error {
 	}
 	s.regions = nil
 	err := s.file.Close()
-	if removeErr := os.Remove(s.path); removeErr != nil && !os.IsNotExist(removeErr) {
-		err = errors.Join(err, removeErr)
+	if !s.keep {
+		if removeErr := os.Remove(s.path); removeErr != nil && !os.IsNotExist(removeErr) {
+			err = errors.Join(err, removeErr)
+		}
 	}
 	s.file = nil
 	return err
@@ -219,6 +230,16 @@ func (s *txSpill) region(size uint64) (uint64, []byte, error) {
 	return off, mem, nil
 }
 
+// mapExisting maps an existing range of a stage file read back for recovery.
+func (s *txSpill) mapExisting(off, size uint64) ([]byte, error) {
+	mem, err := mapSpillRegion(s.file, off, int(size))
+	if err != nil {
+		return nil, s.fail(err)
+	}
+	s.regions = append(s.regions, mem)
+	return mem, nil
+}
+
 // unmap retires one region's mapping and returns its file range for reuse.
 // Only regions the write set never exposes to callers (hash tables) are
 // released before the transaction ends.
@@ -275,6 +296,10 @@ type txSpillSet struct {
 
 	data     []txSpillRegion
 	dataTail uint64
+	// dataLast[r] is one past the highest entry ordinal whose image was ever
+	// written into data region r. A committed stage releases region r once
+	// apply passes it.
+	dataLast []uint64
 
 	entries []txSpillRegion
 	count   uint64
@@ -288,7 +313,7 @@ type txSpillSet struct {
 
 type txSpillEntry struct {
 	hash, region, off, docLen, docCap, rev uint64
-	keyLen, flags                          uint32
+	keyLen, flags, sum                     uint32
 }
 
 func newTxSpillSet(sp *txSpill) (*txSpillSet, error) {
@@ -349,6 +374,7 @@ func (w *txSpillSet) entry(i uint64) txSpillEntry {
 		rev:    binary.LittleEndian.Uint64(b[40:]),
 		keyLen: binary.LittleEndian.Uint32(b[48:]),
 		flags:  binary.LittleEndian.Uint32(b[52:]),
+		sum:    binary.LittleEndian.Uint32(b[56:]),
 	}
 }
 
@@ -371,6 +397,7 @@ func (w *txSpillSet) writeEntry(i uint64, e txSpillEntry) error {
 	binary.LittleEndian.PutUint64(b[40:], e.rev)
 	binary.LittleEndian.PutUint32(b[48:], e.keyLen)
 	binary.LittleEndian.PutUint32(b[52:], e.flags)
+	binary.LittleEndian.PutUint32(b[56:], e.sum)
 	return w.sp.writeAt(b, w.entries[region].off+offset)
 }
 
@@ -430,7 +457,7 @@ func (w *txSpillSet) at(i int) (string, txMutation) {
 
 // appendData writes key and doc as one record with capacity docCap and
 // returns its location.
-func (w *txSpillSet) appendData(key string, doc []byte, docCap uint64) (uint64, uint64, error) {
+func (w *txSpillSet) appendData(ordinal uint64, key string, doc []byte, docCap uint64) (uint64, uint64, error) {
 	need := uint64(len(key)) + docCap
 	if len(w.data) == 0 || uint64(len(w.data[len(w.data)-1].mem))-w.dataTail < need {
 		size := uint64(txSpillDataMin) << min(len(w.data), 10)
@@ -445,6 +472,7 @@ func (w *txSpillSet) appendData(key string, doc []byte, docCap uint64) (uint64, 
 			return 0, 0, err
 		}
 		w.data = append(w.data, txSpillRegion{off: off, mem: mem})
+		w.dataLast = append(w.dataLast, 0)
 		w.dataTail = 0
 	}
 	region := uint64(len(w.data) - 1)
@@ -457,6 +485,7 @@ func (w *txSpillSet) appendData(key string, doc []byte, docCap uint64) (uint64, 
 		return 0, 0, err
 	}
 	w.dataTail += need
+	w.dataLast[region] = max(w.dataLast[region], ordinal+1)
 	return region, at, nil
 }
 
@@ -486,7 +515,7 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 		e := w.entry(i)
 		previous := w.mutationOf(e)
 		e.flags = spillFlags(remove, e.flags&txSpillFlagExisted != 0)
-		if err := w.storeImage(&e, key, doc, remove); err != nil {
+		if err := w.storeImage(i, &e, key, doc, remove); err != nil {
 			return previous, true, err
 		}
 		return previous, true, w.writeEntry(i, e)
@@ -498,7 +527,7 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 		_, pos, _ = w.find(key, h)
 	}
 	e := txSpillEntry{hash: h, rev: rev, keyLen: uint32(len(key)), flags: spillFlags(remove, existed)}
-	region, off, err := w.appendData(key, doc, uint64(len(doc)))
+	region, off, err := w.appendData(w.count, key, doc, uint64(len(doc)))
 	if err != nil {
 		return txMutation{}, false, err
 	}
@@ -506,6 +535,7 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 	if remove {
 		e.docLen = 0
 	}
+	e.sum = spillImageSum(key, doc[:e.docLen], e.flags)
 	if err := w.writeEntry(w.count, e); err != nil {
 		return txMutation{}, false, err
 	}
@@ -516,27 +546,41 @@ func (w *txSpillSet) put(key string, doc []byte, remove, existed bool, rev uint6
 	return txMutation{}, false, nil
 }
 
-// storeImage writes doc for an existing entry, in place when it fits the
-// entry's slot and appended otherwise.
-func (w *txSpillSet) storeImage(e *txSpillEntry, key string, doc []byte, remove bool) error {
-	if remove {
+// storeImage writes doc for existing entry i, in place when it fits the
+// entry's slot and appended otherwise, and reseals the entry's checksum over
+// its flags, which the caller has already set.
+func (w *txSpillSet) storeImage(i uint64, e *txSpillEntry, key string, doc []byte, remove bool) error {
+	switch {
+	case remove:
 		e.docLen = 0
-		return nil
-	}
-	if uint64(len(doc)) <= e.docCap {
+		doc = nil
+	case uint64(len(doc)) <= e.docCap:
 		start := w.data[e.region].off + e.off + uint64(e.keyLen)
 		if err := w.sp.writeAt(doc, start); err != nil {
 			return err
 		}
 		e.docLen = uint64(len(doc))
-		return nil
+	default:
+		region, off, err := w.appendData(i, key, doc, uint64(len(doc)))
+		if err != nil {
+			return err
+		}
+		e.region, e.off, e.docLen, e.docCap = region, off, uint64(len(doc)), uint64(len(doc))
 	}
-	region, off, err := w.appendData(key, doc, uint64(len(doc)))
-	if err != nil {
-		return err
-	}
-	e.region, e.off, e.docLen, e.docCap = region, off, uint64(len(doc)), uint64(len(doc))
+	e.sum = spillImageSum(key, doc, e.flags)
 	return nil
+}
+
+// spillImageSum is the CRC-32C of one entry's key, document, lengths and
+// flags.
+func spillImageSum(key string, doc []byte, flags uint32) uint32 {
+	var tail [16]byte
+	binary.LittleEndian.PutUint32(tail[0:], uint32(len(key)))
+	binary.LittleEndian.PutUint64(tail[4:], uint64(len(doc)))
+	binary.LittleEndian.PutUint32(tail[12:], flags)
+	sum := crc32.Update(0, stagedCRCTable, byteview.Bytes(key))
+	sum = crc32.Update(sum, stagedCRCTable, doc)
+	return crc32.Update(sum, stagedCRCTable, tail[:])
 }
 
 // restore replaces key's entry with m wholesale (savepoint rollback).
@@ -547,7 +591,7 @@ func (w *txSpillSet) restore(key string, m txMutation) error {
 	}
 	e := w.entry(i)
 	e.flags, e.rev = spillFlags(m.remove, m.existed), m.conflictRevision
-	if err := w.storeImage(&e, key, m.bytes, m.remove); err != nil {
+	if err := w.storeImage(i, &e, key, m.bytes, m.remove); err != nil {
 		return err
 	}
 	return w.writeEntry(i, e)
