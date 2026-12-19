@@ -351,11 +351,6 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
-**Known defect:** on a file catalog, `SKIP LOCKED` returns no rows from a
-table whose primary key includes a `TEXT`, `VARCHAR` or `UUID` column, even
-when no row is locked. Use an integer primary key for a queue table, or
-`NOWAIT` and retry.
-
 ### Choose the result columns
 
 On a flat table with a declared schema, `SELECT * FROM scores` and
