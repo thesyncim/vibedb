@@ -783,7 +783,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 				NewErrorResponse(ErrorReadCutNotClosed, ErrReadCutNotClosed.Error()), dst)
 		case errors.As(err, &asOfUnavail):
 			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-				NewErrorResponse(ErrorReadCutNotClosed, err.Error()), dst)
+				NewErrorResponse(ErrorReadHistoryUnavailable, err.Error()), dst)
 		case errors.As(err, &asOfBound):
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):

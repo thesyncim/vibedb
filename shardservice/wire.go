@@ -1080,6 +1080,11 @@ const (
 	// requested HLC ReadCut exceeds the replica's closed timestamp (or no closed
 	// timestamp has been established).
 	ErrorReadCutNotClosed
+	// ErrorReadHistoryUnavailable reports an AS OF read below the replica's
+	// retained before-image floor. Unlike ErrorReadCutNotClosed it never
+	// succeeds by waiting: the history at that timestamp is gone on this
+	// replica.
+	ErrorReadHistoryUnavailable
 )
 
 // String renders the kind name for diagnostics.
@@ -1129,13 +1134,15 @@ func (k ErrorKind) String() string {
 		return "Unauthorized"
 	case ErrorReadCutNotClosed:
 		return "ReadCutNotClosed"
+	case ErrorReadHistoryUnavailable:
+		return "ReadHistoryUnavailable"
 	default:
 		return "Invalid"
 	}
 }
 
 // valid reports whether k names a real error member.
-func (k ErrorKind) valid() bool { return k >= ErrorNotOwner && k <= ErrorReadCutNotClosed }
+func (k ErrorKind) valid() bool { return k >= ErrorNotOwner && k <= ErrorReadHistoryUnavailable }
 
 // Column is one result column's metadata: its name and a PostgreSQL-style type
 // OID the codec treats as opaque.

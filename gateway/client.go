@@ -71,6 +71,10 @@ var (
 	ErrExchangeSequence = exchange.ErrSequence
 	ErrExchangeClosed   = exchange.ErrClosed
 	ErrUnauthorized     = sqlStateError{code: "42501", msg: "gateway: shard authorization denied"}
+	// ErrReadHistoryUnavailable reports an AS OF read below every tried
+	// replica's retained history. Retrying the same timestamp cannot
+	// succeed; it is PostgreSQL's snapshot_too_old.
+	ErrReadHistoryUnavailable = sqlStateError{code: "72000", msg: "gateway: AS OF history is no longer retained"}
 )
 
 // ShardError is a typed failure a shard reported in an error frame. Kind is the
@@ -115,6 +119,8 @@ func (e *ShardError) SQLState() string {
 			return resultLimitError{}.SQLState()
 		case shardservice.ErrorDeadlineExceeded:
 			return shardDeadlineSQLState
+		case shardservice.ErrorReadHistoryUnavailable:
+			return ErrReadHistoryUnavailable.SQLState()
 		}
 	}
 	return e.sqlState
@@ -189,6 +195,8 @@ func sentinelFor(kind shardservice.ErrorKind) error {
 		return ErrUnauthorized
 	case shardservice.ErrorReadCutNotClosed:
 		return ErrReadCutNotClosed
+	case shardservice.ErrorReadHistoryUnavailable:
+		return ErrReadHistoryUnavailable
 	default:
 		return ErrUnexpectedError
 	}
