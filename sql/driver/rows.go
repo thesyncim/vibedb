@@ -223,7 +223,10 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 		switch {
 		case schema[index].Representation == query.OutputSQLFloat8:
 			return reflect.TypeFor[float64]()
-		case schema[index].Representation == query.OutputSQLInt8 || schema[index].Reduction == query.ReductionCount ||
+		case schema[index].Representation == query.OutputSQLInt8 ||
+			schema[index].Representation == query.OutputSQLInt4 ||
+			schema[index].Representation == query.OutputSQLInt2 ||
+			schema[index].Reduction == query.ReductionCount ||
 			schema[index].Reduction == query.ReductionWindowInteger:
 			return reflect.TypeFor[int64]()
 		case schema[index].Representation == query.OutputSQLText ||
@@ -262,6 +265,12 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 	switch schema[index].Representation {
 	case query.OutputSQLInt8:
 		return "BIGINT"
+	case query.OutputSQLInt4:
+		return "INTEGER"
+	case query.OutputSQLInt2:
+		return "SMALLINT"
+	case query.OutputSQLNumeric:
+		return "NUMERIC"
 	case query.OutputSQLFloat8:
 		return "DOUBLE PRECISION"
 	case query.OutputSQLText:

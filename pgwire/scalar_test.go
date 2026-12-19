@@ -61,7 +61,7 @@ func TestScalarSimpleExtendedRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 	messages := c.query(`SELECT id + 1 AS next, name || '!' AS label FROM users WHERE age * 2 >= 60 ORDER BY id`)
 	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 2 || description[0].name != "next" ||
-		description[1].name != "label" || description[0].oid != oidJSON ||
+		description[1].name != "label" || description[0].oid != oidNumeric ||
 		description[1].oid != oidText {
 		t.Fatalf("scalar RowDescription = %+v", description)
 	}
@@ -75,7 +75,7 @@ func TestScalarSimpleExtendedRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 	messages = extendedSQL(c, `SELECT id * $1 + $2 AS value FROM users WHERE id = 1`,
 		[][]byte{[]byte("3"), []byte("2")})
 	description = decodeRowDescription(t, find(t, messages, msgRowDescription).body)
-	if len(description) != 1 || description[0].name != "value" || description[0].oid != oidJSON {
+	if len(description) != 1 || description[0].name != "value" || description[0].oid != oidNumeric {
 		t.Fatalf("extended scalar RowDescription = %+v", description)
 	}
 	rows = rowsOf(t, messages)

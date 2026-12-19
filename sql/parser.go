@@ -1648,6 +1648,10 @@ func typedConstantOutputName(expr *ScalarExpr) string {
 			return "int4"
 		case ScalarCastHintInt8:
 			return "int8"
+		case ScalarCastHintFloat4:
+			return "float4"
+		case ScalarCastHintFloat8:
+			return "float8"
 		}
 		return "numeric"
 	case ScalarCastJSON:
@@ -3077,7 +3081,7 @@ func (p *Parser) parseUsingCond(joinSource int) (*JoinCond, error) {
 		}
 		left := p.boundPath(path, joinSource-1)
 		if merged := p.priorUsingMerge(name, joinSource); merged != 0 {
-			left.MergedUsing = merged
+			left.MergedUsing = int32(merged)
 		} else if joinSource > 1 {
 			return nil, p.errfAt(path.Pos,
 				"USING column %q is ambiguous on the accumulated left relation; qualify an ON condition, or merge that name in an earlier USING clause",

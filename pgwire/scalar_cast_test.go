@@ -14,7 +14,7 @@ func TestScalarCastSQLStatesMetadataFormatsAndRecovery(t *testing.T) {
 	messages := c.query(`SELECT CAST('1.25' AS NUMERIC) AS n, 'yes'::BOOLEAN AS b,
 		CAST('{"x":1}' AS JSON) AS j, 12::TEXT AS t FROM users WHERE id = 1`)
 	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
-	if len(description) != 4 || description[0].oid != oidJSON || description[1].oid != oidBool ||
+	if len(description) != 4 || description[0].oid != oidNumeric || description[1].oid != oidBool ||
 		description[2].oid != oidJSON || description[3].oid != oidText {
 		t.Fatalf("CAST RowDescription = %+v", description)
 	}
@@ -352,5 +352,23 @@ func TestPGNetworkInputWire(t *testing.T) {
 		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
 			t.Fatalf("%+v rows %q", tc, rows)
 		}
+	}
+}
+
+// TestIntegerArithmeticPublishesPostgreSQLTypes pins PostgreSQL's
+// RowDescription types for integer arithmetic: int4 / int4 is int4 and
+// truncates, int2 / int2 is int2, and numeric / int is numeric.
+func TestIntegerArithmeticPublishesPostgreSQLTypes(t *testing.T) {
+	c := connect(t)
+	messages := c.query(`SELECT 10/4 AS q, 7::int2 / 2::int2 AS s, 10::numeric / 4 AS n FROM users WHERE id = 1`)
+	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
+	if len(description) != 3 || description[0].oid != oidInt4 || description[1].oid != oidInt2 ||
+		description[2].oid != oidNumeric {
+		t.Fatalf("RowDescription = %+v", description)
+	}
+	rows := rowsOf(t, messages)
+	if len(rows) != 1 || string(rows[0][0]) != "2" || string(rows[0][1]) != "3" ||
+		!strings.HasPrefix(string(rows[0][2]), "2.5") {
+		t.Fatalf("rows = %q", rows)
 	}
 }

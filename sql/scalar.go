@@ -113,6 +113,11 @@ const (
 	ScalarCastHintInt2
 	ScalarCastHintInt4
 	ScalarCastHintInt8
+	// ScalarCastHintFloat4 and ScalarCastHintFloat8 name a floating-point
+	// numeric cast target (REAL, DOUBLE PRECISION, FLOAT). A numeric cast with
+	// no hint targets NUMERIC.
+	ScalarCastHintFloat4
+	ScalarCastHintFloat8
 )
 
 // IsTimestamp reports whether h tags a TIMESTAMP or TIMESTAMPTZ cast.

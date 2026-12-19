@@ -790,7 +790,12 @@ type PathExpr struct {
 	// output this unqualified path names. Zero means an ordinary source path.
 	// FULL JOIN needs this identity because COALESCE(left,right) cannot be
 	// represented by either qualified input path alone.
-	MergedUsing int
+	MergedUsing int32
+	// Type is the path's static SQL type, written by catalog-aware binding
+	// ([BindColumnTypes]). The parser leaves it SQLTypeUnknown, which keeps
+	// the engine's exact-decimal semantics for schemaless documents. It sits
+	// beside the 32-bit MergedUsing so PathExpr keeps its 48-byte footprint.
+	Type SQLType
 	// Segments walks into the document from its root.
 	Segments []Segment
 	// Pos is the byte offset of the path's first token.

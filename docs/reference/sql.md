@@ -438,8 +438,10 @@ itself keeps the input decimal. Width checks apply when parsing constants.
 | `INTEGER`, `INT`, `INT4` | 32 bits |
 | `BIGINT`, `INT8` | 64 bits |
 
-Invalid syntax reports `22P02` and overflow reports `22003`. Arithmetic
-and result metadata use the engine's exact numeric type.
+Invalid syntax reports `22P02` and overflow reports `22003`. A cast to
+an integer type rounds as PostgreSQL does: `2.7::int` is 3 and
+`(-2.5)::int` is −3. Text must be an integer spelling, so `'2.7'::int`
+reports `22P02`.
 
 ### Validate text before conversion
 
@@ -497,8 +499,17 @@ in the same way. In an aggregate query include it in `GROUP BY`.
 
 ### Expressions and filters
 
-- Use exact decimal arithmetic with `+`, `-`, `*`, `/` and `%`. Division
-  is decimal too: `7 / 2` returns `3.5`, where PostgreSQL returns `3`.
+- Arithmetic with `+`, `-`, `*`, `/` and `%` follows the operands' SQL
+  types, as in PostgreSQL. Two integer operands use integer arithmetic:
+  `7 / 2` returns `3` and `-7 / 2` returns `-3`, truncating toward zero,
+  and `%` takes the sign of the dividend. A `NUMERIC` operand makes the
+  operation numeric, so `7 / 2.0` and `7::numeric / 2` divide exactly.
+  An integer constant is `integer` when it fits 32 bits and `bigint`
+  otherwise, and constant arithmetic that overflows its type reports
+  `22003`, as `2147483647 + 1` does. A declared integer column holds
+  whole numbers of any width: its arithmetic is integer arithmetic that
+  never overflows. Integer results are published as `integer`, `bigint`
+  or `smallint`. Division by zero reports `22012`.
   Concatenate with `||`. Convert with `CAST` or `::` to `TEXT`, `BOOL`,
   `NUMERIC` or `JSON`. Cast a JSON literal before storing it in an
   `OBJECT` column, as in `'{"a":1}'::JSON`.

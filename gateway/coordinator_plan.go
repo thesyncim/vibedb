@@ -1281,7 +1281,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			}
 			if p.MergedUsing != 0 {
 				if len(p.Segments) == 0 {
-					limit := min(p.MergedUsing, len(s.From))
+					limit := min(int(p.MergedUsing), len(s.From))
 					for prev := 0; prev < limit; prev++ {
 						markSourceTargetWildcard(s, prev)
 					}

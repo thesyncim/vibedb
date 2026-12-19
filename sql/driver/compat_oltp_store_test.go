@@ -1469,7 +1469,7 @@ func TestCompatOLTPJSONBRingBufferTextExtractAndNestedDocuments(t *testing.T) {
 		t.Fatalf("UPDATE lowercase jsonb column failed: %v", err)
 	}
 
-	// Static typing parity: dynamic path || path stays TEXT and dynamic path - 1 stays NUMERIC.
+	// Static typing parity: text || text is TEXT and bigint - 1 is BIGINT, as in PostgreSQL.
 	if _, err := db.Exec(`CREATE TABLE sample_accounts (id TEXT PRIMARY KEY, first_name TEXT, last_name TEXT, balance BIGINT)`); err != nil {
 		t.Fatalf("create sample_accounts: %v", err)
 	}
@@ -1485,9 +1485,9 @@ func TestCompatOLTPJSONBRingBufferTextExtractAndNestedDocuments(t *testing.T) {
 		typeRows.Close()
 		t.Fatalf("ColumnTypes: %v", err)
 	}
-	if len(colTypes) != 2 || colTypes[0].DatabaseTypeName() != "TEXT" || colTypes[1].DatabaseTypeName() != "NUMERIC" {
+	if len(colTypes) != 2 || colTypes[0].DatabaseTypeName() != "TEXT" || colTypes[1].DatabaseTypeName() != "BIGINT" {
 		typeRows.Close()
-		t.Fatalf("static column types = (%q, %q), want (TEXT, NUMERIC)", colTypes[0].DatabaseTypeName(), colTypes[1].DatabaseTypeName())
+		t.Fatalf("static column types = (%q, %q), want (TEXT, BIGINT)", colTypes[0].DatabaseTypeName(), colTypes[1].DatabaseTypeName())
 	}
 	if colTypes[0].ScanType() != reflect.TypeFor[[]byte]() {
 		typeRows.Close()

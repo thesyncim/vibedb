@@ -61,6 +61,13 @@ func (r *statementScalar) evalCast(
 	case sqlast.ScalarCastBoolean:
 		return castScalarBoolean(node.pos, left)
 	case sqlast.ScalarCastNumeric:
+		if node.sqlType.IsInteger() {
+			var source sqlast.SQLType
+			if node.left >= 0 && int(node.left) < len(r.nodes) {
+				source = r.nodes[node.left].sqlType
+			}
+			return r.castScalarInteger(node, left, source)
+		}
 		return r.castScalarNumeric(node.pos, left, arena, budget)
 	case sqlast.ScalarCastJSON:
 		return castScalarJSON(node.pos, left, arena, intermediate, intermediateCharge)

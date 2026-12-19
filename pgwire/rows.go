@@ -118,6 +118,7 @@ type columnType struct {
 var (
 	typeJSON        = columnType{oid: oidJSON, size: -1}
 	typeJSONB       = columnType{oid: oidJSONB, size: -1}
+	typeInt2        = columnType{oid: oidInt2, size: 2}
 	typeInt4        = columnType{oid: oidInt4, size: 4}
 	typeInt8        = columnType{oid: oidInt8, size: 8}
 	typeFloat8      = columnType{oid: oidFloat8, size: 8}
@@ -156,6 +157,16 @@ func columnsFor(dst []column, names []string, schema []query.OutputColumn) []col
 				typ = typeInt8
 			case schema[i].Representation == query.OutputSQLInt8:
 				typ = typeInt8
+			case schema[i].Representation == query.OutputSQLInt4:
+				typ = typeInt4
+			case schema[i].Representation == query.OutputSQLInt2:
+				typ = typeInt2
+			case schema[i].Representation == query.OutputSQLNumeric,
+				schema[i].Representation == query.OutputSQLNumber:
+				// A computed number whose operands are schemaless is still a
+				// SQL numeric value: PostgreSQL resolves such arithmetic to
+				// numeric, never json.
+				typ = typeNumeric
 			case schema[i].Representation == query.OutputSQLFloat8:
 				typ = typeFloat8
 			case schema[i].Representation == query.OutputSQLText:
@@ -297,11 +308,27 @@ func int4Cell(cell query.Cell) (int32, bool) {
 	return int32(v), ok && v >= math.MinInt32 && v <= math.MaxInt32
 }
 
+// int2Cell is int4Cell for a smallint result.
+func int2Cell(cell query.Cell) (int16, bool) {
+	v, ok := int4Cell(cell)
+	return int16(v), ok && v >= math.MinInt16 && v <= math.MaxInt16
+}
+
 // cellWireSize is the allocation-free size twin of appendDataRow. Keep the two
 // switches exhaustive together: preflight must reject every value appendDataRow
 // would reject, and must return exactly the number of bytes appendDataRow writes.
 func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 	switch typ.oid {
+	case oidInt2:
+		v, ok := int2Cell(cell)
+		if !ok {
+			return 0, newError(sqlstateInternalError, "invalid int2 result")
+		}
+		if format == formatBinary {
+			return 2, nil
+		}
+		var scratch [8]byte
+		return len(strconv.AppendInt(scratch[:0], int64(v), 10)), nil
 	case oidInt4:
 		v, ok := int4Cell(cell)
 		if !ok {
@@ -534,9 +561,24 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 			rem -= valLen
 			binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
 
-		case oidInt4, oidInt8:
+		case oidInt2, oidInt4, oidInt8:
 			var v int64
-			if cols[i].typ.oid == oidInt4 {
+			if cols[i].typ.oid == oidInt2 {
+				n, ok := int2Cell(cell)
+				if !ok {
+					return dst[:msgStart], newError(sqlstateInternalError, "invalid int2 result")
+				}
+				if format == formatBinary {
+					if rem < 2 {
+						return dst[:msgStart], newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
+					}
+					rem -= 2
+					dst = append(dst, 0, 0, 0, 2)
+					dst = binary.BigEndian.AppendUint16(dst, uint16(n))
+					continue
+				}
+				v = int64(n)
+			} else if cols[i].typ.oid == oidInt4 {
 				n, ok := int4Cell(cell)
 				if !ok {
 					return dst[:msgStart], newError(sqlstateInternalError, "invalid int4 result")

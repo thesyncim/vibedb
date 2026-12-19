@@ -867,6 +867,8 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 		node.Cast, node.Left, node.TargetPos = target, left, targetPos
 		if target == ScalarCastText {
 			node.CastHint = castHint
+		} else if target == ScalarCastNumeric {
+			node.CastHint = numericCastHintOf(castTypeText)
 		}
 		left = node
 	}
@@ -1316,6 +1318,8 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 	node.Cast, node.Left, node.TargetPos = target, child, targetPos
 	if target == ScalarCastText {
 		node.CastHint = castHint
+	} else if target == ScalarCastNumeric {
+		node.CastHint = numericCastHintOf(castTypeText)
 	}
 	return node, nil
 }
@@ -1416,12 +1420,33 @@ func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value O
 	node.Cast, node.Left, node.TargetPos = target, literal, head.pos
 	node.TypedConstant = true
 	if target == ScalarCastNumeric {
-		_, _, node.CastHint = integerType(head.text)
+		node.CastHint = numericCastHintOf(head.text)
 	}
 	if target == ScalarCastText {
 		node.CastHint = scalarCastHintOf(head.text)
 	}
 	return node
+}
+
+// numericCastHintOf names the exact numeric target of a cast spelled text:
+// an integer width, a float width, or none for NUMERIC/DECIMAL. OID is an
+// unsigned 32-bit type in PostgreSQL; it has no arithmetic of its own here and
+// is left as NUMERIC.
+func numericCastHintOf(text string) ScalarCastHint {
+	switch {
+	case equalFoldASCII(text, "int2"), equalFoldASCII(text, "smallint"):
+		return ScalarCastHintInt2
+	case equalFoldASCII(text, "int"), equalFoldASCII(text, "int4"), equalFoldASCII(text, "integer"):
+		return ScalarCastHintInt4
+	case equalFoldASCII(text, "int8"), equalFoldASCII(text, "bigint"):
+		return ScalarCastHintInt8
+	case equalFoldASCII(text, "float4"), equalFoldASCII(text, "real"):
+		return ScalarCastHintFloat4
+	case equalFoldASCII(text, "float"), equalFoldASCII(text, "float8"), equalFoldASCII(text, "double"):
+		return ScalarCastHintFloat8
+	default:
+		return ScalarCastHintNone
+	}
 }
 
 func scalarCastHintOf(text string) ScalarCastHint {
