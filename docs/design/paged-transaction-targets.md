@@ -9,7 +9,8 @@ releases and aborts them (see [Gateway](#gateway)). The 256-row cap is
 gone from RF3 transactions, autocommit statements and `COPY`. What
 remains proportional to transaction size is the gateway's in-memory
 write set, bounded by the interactive coordinator's key and byte limits
-(65,536 read and written keys and 64 MiB of written data by default); spilling it is the next step.
+(65,536 read and written keys and 64 MiB of written data by default);
+spilling it is the next step.
 
 One RF3 transaction used to change at most 256 rows per table per shard
 group (`replicatedstate.MaxDistinctMutations`), and a `COPY` of 257

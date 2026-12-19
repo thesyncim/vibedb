@@ -243,9 +243,9 @@ keys before resuming.
 
 A transaction has no per-table or per-shard row limit: a shard group's
 writes that do not fit one replicated command commit as paged targets.
-The gateway holds the write set in memory, up to 65,536 read and written keys and 64 MiB of written data
-per transaction by default; the statement that would exceed it returns
-`54000`. By default the coordinator allows five minutes idle
+The gateway holds the write set in memory, up to 65,536 read and
+written keys and 64 MiB of written data per transaction by default; the
+statement that would exceed it returns `54000`. By default the coordinator allows five minutes idle
 and thirty minutes total. Expiry returns `25P03`. Without the replicated
 catalog the gateway rejects multi-statement write transactions and
 `COPY FROM`.
