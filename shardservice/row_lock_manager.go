@@ -54,6 +54,21 @@ func (s RowLockStrength) isExclusive() bool {
 	return s == RowLockStrengthUpdate || s == RowLockStrengthNoKeyUpdate
 }
 
+// conflictsWith reports whether a lock of strength s held by one owner
+// blocks another owner from taking requested, per PostgreSQL's
+// "Conflicting Row-Level Locks" table.
+func (s RowLockStrength) conflictsWith(requested RowLockStrength) bool {
+	return rowLockConflictTable[s&7]&(1<<(requested&7)) != 0
+}
+
+// rowLockConflictTable[held] has bit m set when held conflicts with strength m.
+var rowLockConflictTable = [8]uint8{
+	RowLockStrengthKeyShare:    1 << RowLockStrengthUpdate,
+	RowLockStrengthShare:       1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
+	RowLockStrengthNoKeyUpdate: 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
+	RowLockStrengthUpdate:      1<<RowLockStrengthKeyShare | 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
+}
+
 // RowLockWaitMode controls conflict behavior during RowLockActionAcquire.
 type RowLockWaitMode uint8
 
@@ -428,21 +443,26 @@ func (s *rowLockSlot) heldBy(owner RowLockOwnerID) bool {
 	return s.exclusive == owner || s.sharedIndex(owner) >= 0
 }
 
+// canAcquire reports whether owner may hold strength on the slot: no other
+// owner holds a conflicting strength. The slot keeps at most one owner in
+// the exclusive class (FOR NO KEY UPDATE and FOR UPDATE conflict with each
+// other) beside FOR KEY SHARE / FOR SHARE holders that are compatible with it.
 func (s *rowLockSlot) canAcquire(owner RowLockOwnerID, strength RowLockStrength) bool {
-	if strength.isExclusive() {
-		if s.exclusive == owner {
-			return true
-		}
-		if s.exclusive != (RowLockOwnerID{}) {
+	if s.exclusive != (RowLockOwnerID{}) && s.exclusive != owner && s.exclusiveStr.conflictsWith(strength) {
+		return false
+	}
+	for i := range s.shared {
+		if s.shared[i].owner != owner && s.shared[i].strength.conflictsWith(strength) {
 			return false
 		}
-		if len(s.shared) == 0 {
-			return true
-		}
-		return len(s.shared) == 1 && s.shared[0].owner == owner
 	}
-	// Shared acquisition: compatible with no exclusive holder, or same-owner exclusive.
-	return s.exclusive == (RowLockOwnerID{}) || s.exclusive == owner
+	return true
+}
+
+// blocks reports whether holder h, holding held, blocks waiter's request
+// for strength.
+func blocks(h, waiter RowLockOwnerID, held, strength RowLockStrength) bool {
+	return h != (RowLockOwnerID{}) && h != waiter && held.conflictsWith(strength)
 }
 
 func (s *rowLockSlot) conflictsWithWrite(proposer RowLockOwnerID) bool {
@@ -811,11 +831,15 @@ func (m *RowLockManager) grantKeyLocked(
 			}
 			return
 		}
-		// Upgrade sole shared lock or take unlocked slot.
+		// Move owner's own shared lock, if any, to the exclusive class;
+		// other owners' compatible FOR KEY SHARE locks stay.
 		hadShared := false
 		if idx := slot.sharedIndex(owner.id); idx >= 0 {
 			hadShared = true
-			slot.shared = slot.shared[:0]
+			last := len(slot.shared) - 1
+			slot.shared[idx] = slot.shared[last]
+			slot.shared[last] = rowLockHolder{}
+			slot.shared = slot.shared[:last]
 		}
 		slot.exclusive = owner.id
 		slot.exclusiveStr = strength
@@ -847,18 +871,17 @@ func (gt *groupLockTable) ownerHasLocksLocked(owner RowLockOwnerID) bool {
 	return st != nil && len(st.locks) > 0
 }
 
-func (gt *groupLockTable) setWaitingOnLocked(waiter RowLockOwnerID, slot *rowLockSlot) {
+func (gt *groupLockTable) setWaitingOnLocked(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength) {
 	if waiter == (RowLockOwnerID{}) || slot == nil {
 		return
 	}
 	edges := gt.waitingOn[waiter][:0]
-	if slot.exclusive != (RowLockOwnerID{}) && slot.exclusive != waiter {
+	if blocks(slot.exclusive, waiter, slot.exclusiveStr, strength) {
 		edges = append(edges, slot.exclusive)
 	}
 	for i := range slot.shared {
-		h := slot.shared[i].owner
-		if h != waiter {
-			edges = append(edges, h)
+		if h := slot.shared[i]; blocks(h.owner, waiter, h.strength, strength) {
+			edges = append(edges, h.owner)
 		}
 	}
 	if len(edges) == 0 {
@@ -878,7 +901,7 @@ func (gt *groupLockTable) clearWaitingOnLocked(waiter RowLockOwnerID) {
 // wouldCycleLocked returns true if any conflicting holder on slot transitively
 // waits on waiter in gt.waitingOn. Uses stack buffers to stay zero-alloc for
 // graphs up to 32 nodes.
-func (gt *groupLockTable) wouldCycleLocked(waiter RowLockOwnerID, slot *rowLockSlot) bool {
+func (gt *groupLockTable) wouldCycleLocked(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength) bool {
 	if waiter == (RowLockOwnerID{}) || slot == nil || len(gt.waitingOn) == 0 {
 		return false
 	}
@@ -916,12 +939,12 @@ func (gt *groupLockTable) wouldCycleLocked(waiter RowLockOwnerID, slot *rowLockS
 		stack = append(stack, id)
 	}
 
-	if slot.exclusive != (RowLockOwnerID{}) && slot.exclusive != waiter {
+	if blocks(slot.exclusive, waiter, slot.exclusiveStr, strength) {
 		push(slot.exclusive)
 	}
 	for i := range slot.shared {
-		if slot.shared[i].owner != waiter {
-			push(slot.shared[i].owner)
+		if h := slot.shared[i]; blocks(h.owner, waiter, h.strength, strength) {
+			push(h.owner)
 		}
 	}
 
@@ -1276,7 +1299,7 @@ func (m *RowLockManager) Acquire(
 			gt.mu.Unlock()
 			return ReplicatedRowLockResultValue{}, ErrRowLocked
 		}
-		if gt.wouldCycleLocked(req.OwnerID, conflictSlot) {
+		if gt.wouldCycleLocked(req.OwnerID, conflictSlot, req.Strength) {
 			gt.mu.Unlock()
 			return ReplicatedRowLockResultValue{}, ErrRowLockDeadlock
 		}
@@ -1291,7 +1314,7 @@ func (m *RowLockManager) Acquire(
 			return ReplicatedRowLockResultValue{}, ErrRowLocked
 		}
 
-		gt.setWaitingOnLocked(req.OwnerID, conflictSlot)
+		gt.setWaitingOnLocked(req.OwnerID, conflictSlot, req.Strength)
 		ch := conflictSlot.ensureWaitCh()
 		earliestExpiry := gt.earliestConflictExpiryLocked(req.OwnerID, conflictSlot)
 		gt.mu.Unlock()
@@ -1557,7 +1580,7 @@ func (m *RowLockManager) GateWrite(
 
 		// Conflict with another active lock holder!
 		if proposerOwnerID != (RowLockOwnerID{}) {
-			if gt.wouldCycleLocked(proposerOwnerID, conflictSlot) {
+			if gt.wouldCycleLocked(proposerOwnerID, conflictSlot, RowLockStrengthUpdate) {
 				gt.mu.Unlock()
 				return ErrRowLockDeadlock
 			}
@@ -1582,7 +1605,7 @@ func (m *RowLockManager) GateWrite(
 		}
 
 		if proposerOwnerID != (RowLockOwnerID{}) {
-			gt.setWaitingOnLocked(proposerOwnerID, conflictSlot)
+			gt.setWaitingOnLocked(proposerOwnerID, conflictSlot, RowLockStrengthUpdate)
 		}
 		ch := conflictSlot.ensureWaitCh()
 		earliestExpiry := gt.earliestConflictExpiryLocked(proposerOwnerID, conflictSlot)

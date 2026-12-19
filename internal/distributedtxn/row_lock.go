@@ -37,6 +37,21 @@ func (s RowLockStrength) IsExclusive() bool {
 	return s == RowLockStrengthNoKeyUpdate || s == RowLockStrengthUpdate
 }
 
+// ConflictsWith reports whether a lock of strength s held by one transaction
+// blocks another from taking requested, per PostgreSQL's "Conflicting
+// Row-Level Locks" table.
+func (s RowLockStrength) ConflictsWith(requested RowLockStrength) bool {
+	return rowLockConflictTable[s&7]&(1<<(requested&7)) != 0
+}
+
+// rowLockConflictTable[held] has bit m set when held conflicts with strength m.
+var rowLockConflictTable = [8]uint8{
+	RowLockStrengthKeyShare:    1 << RowLockStrengthUpdate,
+	RowLockStrengthShare:       1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
+	RowLockStrengthNoKeyUpdate: 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
+	RowLockStrengthUpdate:      1<<RowLockStrengthKeyShare | 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
+}
+
 // RowLockWaitMode controls contention behavior during lock acquisition.
 type RowLockWaitMode uint8
 
@@ -637,12 +652,8 @@ func (t *memRowLockTable) slotConflictLocked(slot *memRowLockSlot, txnID uint64,
 	if slot == nil || len(slot.holders) == 0 {
 		return false, memRowLockHolder{}
 	}
-	wantExcl := strength.IsExclusive()
 	for _, h := range slot.holders {
-		if h.txnID == txnID {
-			continue
-		}
-		if wantExcl || h.strength.IsExclusive() {
+		if h.txnID != txnID && h.strength.ConflictsWith(strength) {
 			return true, h
 		}
 	}
@@ -837,7 +848,7 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 				if h.txnID == txnID {
 					continue
 				}
-				if req.Strength.IsExclusive() || h.strength.IsExclusive() {
+				if h.strength.ConflictsWith(req.Strength) {
 					conflictHolders = append(conflictHolders, h)
 					if !h.expires.IsZero() && (earliestExpiry.IsZero() || h.expires.Before(earliestExpiry)) {
 						earliestExpiry = h.expires

@@ -19,27 +19,96 @@ type rowLockKey struct {
 	pk    string
 }
 
-type rowLockEntry struct {
-	exclusive *tx
-	shared    []*tx
-	waitCh    chan struct{}
+// rowLockMode is a PostgreSQL row-level lock strength, ordered so that a
+// stronger mode conflicts with a superset of what a weaker one conflicts
+// with. A transaction that locks the same row twice holds the stronger mode.
+type rowLockMode uint8
+
+const (
+	rowLockKeyShare rowLockMode = iota + 1
+	rowLockShare
+	rowLockNoKeyUpdate
+	rowLockUpdate
+)
+
+func rowLockModeOf(mode sqlast.RowLockMode) rowLockMode {
+	switch mode {
+	case sqlast.RowLockKeyShare:
+		return rowLockKeyShare
+	case sqlast.RowLockShare:
+		return rowLockShare
+	case sqlast.RowLockNoKeyUpdate:
+		return rowLockNoKeyUpdate
+	default:
+		return rowLockUpdate
+	}
 }
 
-// rowLockTable coordinates PostgreSQL SELECT ... FOR UPDATE / FOR SHARE row
-// locks across concurrent transactions. Its mutex is never held while waiting
-// on a conflicting lock, and every transaction releases its held locks in
-// tx.finish() (both COMMIT and ROLLBACK).
+// rowLockConflicts is PostgreSQL's "Conflicting Row-Level Locks" table:
+// FOR KEY SHARE conflicts only with FOR UPDATE, FOR SHARE also with FOR NO
+// KEY UPDATE, FOR NO KEY UPDATE also with FOR SHARE and itself, and FOR
+// UPDATE with every mode.
+func rowLockConflicts(held, requested rowLockMode) bool {
+	return rowLockConflictTable[held]&(1<<requested) != 0
+}
+
+// rowLockConflictTable[held] has bit m set when held conflicts with mode m.
+var rowLockConflictTable = [...]uint8{
+	rowLockKeyShare:    1 << rowLockUpdate,
+	rowLockShare:       1<<rowLockNoKeyUpdate | 1<<rowLockUpdate,
+	rowLockNoKeyUpdate: 1<<rowLockShare | 1<<rowLockNoKeyUpdate | 1<<rowLockUpdate,
+	rowLockUpdate:      1<<rowLockKeyShare | 1<<rowLockShare | 1<<rowLockNoKeyUpdate | 1<<rowLockUpdate,
+}
+
+type rowLockHolder struct {
+	owner *tx
+	mode  rowLockMode
+}
+
+type rowLockEntry struct {
+	holders []rowLockHolder
+	waitCh  chan struct{}
+}
+
+func (e *rowLockEntry) holderIndex(owner *tx) int {
+	for i := range e.holders {
+		if e.holders[i].owner == owner {
+			return i
+		}
+	}
+	return -1
+}
+
+// removeHolder drops owner's lock and reports whether it held one.
+func (e *rowLockEntry) removeHolder(owner *tx) bool {
+	idx := e.holderIndex(owner)
+	if idx < 0 {
+		return false
+	}
+	last := len(e.holders) - 1
+	e.holders[idx] = e.holders[last]
+	e.holders[last] = rowLockHolder{}
+	e.holders = e.holders[:last]
+	return true
+}
+
+// rowLockTable coordinates PostgreSQL SELECT ... FOR UPDATE / NO KEY UPDATE /
+// SHARE / KEY SHARE row locks across concurrent transactions. Its mutex is
+// never held while waiting on a conflicting lock, and every transaction
+// releases its held locks in tx.finish() (both COMMIT and ROLLBACK).
 type rowLockTable struct {
 	mu      sync.Mutex
 	entries map[rowLockKey]*rowLockEntry
 }
 
+// acquire takes mode on (table, pk) for owner. transitioned reports that the
+// call newly granted or strengthened owner's lock.
 func (rl *rowLockTable) acquire(
 	ctx context.Context,
 	owner *tx,
 	table string,
 	pk string,
-	exclusive bool,
+	mode rowLockMode,
 	noWait bool,
 	skipLocked bool,
 ) (acquired bool, waited bool, transitioned bool, err error) {
@@ -57,34 +126,30 @@ func (rl *rowLockTable) acquire(
 			entry = &rowLockEntry{}
 			rl.entries[key] = entry
 		}
-		if exclusive {
-			if entry.exclusive == owner {
-				rl.mu.Unlock()
-				return true, waited, false, nil
+		own := entry.holderIndex(owner)
+		if own >= 0 && entry.holders[own].mode >= mode {
+			rl.mu.Unlock()
+			return true, waited, false, nil
+		}
+		conflict := false
+		for i := range entry.holders {
+			if i != own && rowLockConflicts(entry.holders[i].mode, mode) {
+				conflict = true
+				break
 			}
-			canAcquire := entry.exclusive == nil &&
-				(len(entry.shared) == 0 || (len(entry.shared) == 1 && entry.shared[0] == owner))
-			if canAcquire {
-				hadShared := len(entry.shared) == 1 && entry.shared[0] == owner
-				entry.shared = nil
-				entry.exclusive = owner
-				if !hadShared {
-					owner.rowLocks = append(owner.rowLocks, key)
-				}
-				rl.mu.Unlock()
-				return true, waited, true, nil
-			}
-		} else {
-			if entry.exclusive == owner || containsTx(entry.shared, owner) {
-				rl.mu.Unlock()
-				return true, waited, false, nil
-			}
-			if entry.exclusive == nil {
-				entry.shared = append(entry.shared, owner)
+		}
+		if !conflict {
+			if own >= 0 {
+				entry.holders[own].mode = mode
+			} else {
+				entry.holders = append(entry.holders, rowLockHolder{owner: owner, mode: mode})
 				owner.rowLocks = append(owner.rowLocks, key)
-				rl.mu.Unlock()
-				return true, waited, true, nil
 			}
+			rl.mu.Unlock()
+			return true, waited, true, nil
+		}
+		if own < 0 && len(entry.holders) == 0 {
+			delete(rl.entries, key)
 		}
 
 		// Lock conflict with another active transaction.
@@ -129,24 +194,12 @@ func (rl *rowLockTable) releaseFrom(owner *tx, startIdx int) {
 		if entry == nil {
 			continue
 		}
-		changed := false
-		if entry.exclusive == owner {
-			entry.exclusive = nil
-			changed = true
-		}
-		if idx := indexOfTx(entry.shared, owner); idx >= 0 {
-			last := len(entry.shared) - 1
-			entry.shared[idx] = entry.shared[last]
-			entry.shared[last] = nil
-			entry.shared = entry.shared[:last]
-			changed = true
-		}
-		if changed {
+		if entry.removeHolder(owner) {
 			if entry.waitCh != nil {
 				close(entry.waitCh)
 				entry.waitCh = nil
 			}
-			if entry.exclusive == nil && len(entry.shared) == 0 {
+			if len(entry.holders) == 0 {
 				delete(rl.entries, key)
 			}
 		}
@@ -180,24 +233,12 @@ func (rl *rowLockTable) releaseExcept(
 		}
 		entry := rl.entries[key]
 		if entry != nil {
-			changed := false
-			if entry.exclusive == owner {
-				entry.exclusive = nil
-				changed = true
-			}
-			if idx := indexOfTx(entry.shared, owner); idx >= 0 {
-				last := len(entry.shared) - 1
-				entry.shared[idx] = entry.shared[last]
-				entry.shared[last] = nil
-				entry.shared = entry.shared[:last]
-				changed = true
-			}
-			if changed {
+			if entry.removeHolder(owner) {
 				if entry.waitCh != nil {
 					close(entry.waitCh)
 					entry.waitCh = nil
 				}
-				if entry.exclusive == nil && len(entry.shared) == 0 {
+				if len(entry.holders) == 0 {
 					delete(rl.entries, key)
 				}
 			}
@@ -206,19 +247,6 @@ func (rl *rowLockTable) releaseExcept(
 	clear(owner.rowLocks[writeIdx:])
 	owner.rowLocks = owner.rowLocks[:writeIdx]
 	rl.mu.Unlock()
-}
-
-func containsTx(list []*tx, target *tx) bool {
-	return indexOfTx(list, target) >= 0
-}
-
-func indexOfTx(list []*tx, target *tx) int {
-	for i, item := range list {
-		if item == target {
-			return i
-		}
-	}
-	return -1
 }
 
 const maxRowLockReadCommittedRetries = 64
@@ -230,8 +258,8 @@ var rowLockBeforeAcquireHook func(table string, attempt int, candidatePKs []stri
 
 func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 	sel := s.tree.Select
-	exclusive := sel.LockMode == sqlast.RowLockUpdate || sel.LockMode == sqlast.RowLockNoKeyUpdate
-	if s.conn.tx != nil && s.conn.tx.readOnly && exclusive {
+	mode := rowLockModeOf(sel.LockMode)
+	if s.conn.tx != nil && s.conn.tx.readOnly && mode >= rowLockNoKeyUpdate {
 		return nil, ErrReadOnlyTransaction
 	}
 
@@ -368,7 +396,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				lockedPKs := make([]string, 0, len(candidatePKs))
 				for _, pk := range candidatePKs {
 					acquired, _, _, acqErr := s.conn.db.rowLocks.acquire(
-						ctx, owner, tableName, pk, exclusive, false, true,
+						ctx, owner, tableName, pk, mode, false, true,
 					)
 					if acqErr != nil {
 						s.conn.db.rowLocks.releaseFrom(owner, lockMark)
@@ -509,7 +537,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			anyTransitioned := false
 			for _, pk := range candidatePKs {
 				_, waited, transitioned, acqErr := s.conn.db.rowLocks.acquire(
-					ctx, owner, tableName, pk, exclusive, sel.NoWait, false,
+					ctx, owner, tableName, pk, mode, sel.NoWait, false,
 				)
 				if acqErr != nil {
 					s.conn.db.rowLocks.releaseFrom(owner, lockMark)
@@ -629,7 +657,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			lockedPKs := make([]string, 0, len(candidatePKs))
 			for _, pk := range candidatePKs {
 				acquired, _, _, acqErr := s.conn.db.rowLocks.acquire(
-					ctx, owner, tableName, pk, exclusive, false, true,
+					ctx, owner, tableName, pk, mode, false, true,
 				)
 				if acqErr != nil {
 					_ = snap.Close()
@@ -678,7 +706,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 		anyWaited := false
 		for _, pk := range candidatePKs {
 			_, waited, _, acqErr := s.conn.db.rowLocks.acquire(
-				ctx, owner, tableName, pk, exclusive, sel.NoWait, false,
+				ctx, owner, tableName, pk, mode, sel.NoWait, false,
 			)
 			if acqErr != nil {
 				_ = snap.Close()
