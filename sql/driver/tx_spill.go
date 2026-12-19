@@ -287,7 +287,7 @@ type txSpillSet struct {
 
 type txSpillEntry struct {
 	hash, region, off, docLen, docCap, rev uint64
-	keyLen, flags                           uint32
+	keyLen, flags                          uint32
 }
 
 func newTxSpillSet(sp *txSpill) (*txSpillSet, error) {
