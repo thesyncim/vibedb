@@ -201,3 +201,34 @@ func quoteArrayElement(v string) string {
 	}
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(v) + `"`
 }
+
+// BackendSessionWriteLimits is implemented by a BackendSession that enforces
+// per-transaction write limits.
+type BackendSessionWriteLimits interface {
+	SetTransactionWriteLimits(keys, bytes int64) error
+}
+
+// applyLimitParam forwards a limit setting's new value to the backend and
+// reports whether name was one. It runs on SET, RESET and session start,
+// never per statement.
+func (s *session) applyLimitParam(name, value string) bool {
+	switch name {
+	case settings.MaxTransactionWriteKeys, settings.MaxTransactionWriteBytes:
+	default:
+		return false
+	}
+	def, _ := settings.Lookup(name)
+	v, err := def.Parse(value)
+	if err != nil {
+		return true
+	}
+	if name == settings.MaxTransactionWriteKeys {
+		s.txWriteKeys = v.Int
+	} else {
+		s.txWriteBytes = def.Bytes(v.Int)
+	}
+	if setter, ok := s.sql.(BackendSessionWriteLimits); ok {
+		_ = setter.SetTransactionWriteLimits(s.txWriteKeys, s.txWriteBytes)
+	}
+	return true
+}

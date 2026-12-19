@@ -104,6 +104,10 @@ type session struct {
 	// txTimedOut is guarded by cancelMu and survives endCancelable: the
 	// message loop turns it into the FATAL.
 	transactionTimeout time.Duration
+	// txWriteKeys and txWriteBytes cache the per-transaction write limits
+	// handed to the backend.
+	txWriteKeys  int64
+	txWriteBytes int64
 	txDeadline         time.Time
 	timerIsTx          bool
 	txTimedOut         bool
@@ -921,6 +925,9 @@ func (s *session) wasStatementTimeout() bool {
 }
 
 func (s *session) updateCachedParam(name, value string) {
+	if s.applyLimitParam(name, value) {
+		return
+	}
 	if name == "work_mem" {
 		s.applyWorkMem(value)
 		return

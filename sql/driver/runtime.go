@@ -127,6 +127,11 @@ const (
 type TxOptions struct {
 	ReadOnly  bool
 	Isolation IsolationLevel
+	// MaxWriteKeys and MaxWriteBytes are the transaction's operator write
+	// limits (vibedb.max_transaction_write_keys and _bytes); zero is
+	// unlimited. Backends that stage writes enforce them with 53400.
+	MaxWriteKeys  int64
+	MaxWriteBytes int64
 }
 
 // Session is one typed SQL execution session.

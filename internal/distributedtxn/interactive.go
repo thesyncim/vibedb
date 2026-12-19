@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/settings"
 )
 
 const (
@@ -179,6 +180,12 @@ type BeginOptions struct {
 	// their keys are not retained: a read-only scan is bounded by neither
 	// MaxKeys nor the read arena.
 	ReadOnly bool
+	// MaxWriteKeys and MaxWriteBytes are this transaction's operator limits
+	// on distinct written keys and staged key+value bytes (the
+	// vibedb.max_transaction_write_keys and _bytes settings); zero means
+	// unlimited. A write past either fails with SQLSTATE 53400.
+	MaxWriteKeys  int64
+	MaxWriteBytes int64
 }
 
 // ErrTxnReadOnly refuses a write in a read-only transaction.
@@ -728,6 +735,7 @@ func (c *InteractiveCoordinator) BeginInto(ctx context.Context, opts BeginOption
 	dst.id = c.nextTxnID.Add(1)
 	dst.isolation = iso
 	dst.readOnly = opts.ReadOnly
+	dst.maxWriteKeys, dst.maxWriteBytes = opts.MaxWriteKeys, opts.MaxWriteBytes
 	dst.readCut = cut
 	dst.maxConflictTS = hlc.Timestamp{}
 	dst.lastActivityOffsetNS.Store(0)
@@ -1331,6 +1339,8 @@ type InteractiveTxn struct {
 	id                   uint64
 	isolation            IsolationLevel
 	readOnly             bool
+	maxWriteKeys         int64
+	maxWriteBytes        int64
 	readCut              hlc.ReadCut
 	state                atomic.Uint32 // stores txnLifecycleState; mutations occur under mu
 	maxConflictTS        hlc.Timestamp
@@ -2171,11 +2181,17 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		if t.overKeyLimitLocked() {
 			return ErrTxnLimitExceeded
 		}
+		if t.maxWriteKeys > 0 && int64(t.writeKeys) >= t.maxWriteKeys {
+			return writeLimitError(settings.MaxTransactionWriteKeys, "transaction write key count", t.maxWriteKeys)
+		}
 	}
 
 	newBytes := t.writeBytes - oldBytes + nextSize
 	if limit := t.coord.cfg.MaxBytes; limit > 0 && newBytes > limit {
 		return ErrTxnLimitExceeded
+	}
+	if t.maxWriteBytes > 0 && newBytes > t.maxWriteBytes {
+		return writeLimitError(settings.MaxTransactionWriteBytes, "transaction write size", t.maxWriteBytes)
 	}
 	ws := t.ensureWorkspaceLocked()
 	if gidx < 0 {
@@ -3000,4 +3016,11 @@ func (t *InteractiveTxn) observeConflictError(err error) {
 	if errors.As(err, &sfe) && !sfe.ConflictTS.IsEmpty() {
 		_, _ = t.coord.cfg.Clock.Update(sfe.ConflictTS)
 	}
+}
+
+// writeLimitError is the 53400 refusal of a write past a per-transaction
+// operator limit.
+func writeLimitError(name, what string, limit int64) error {
+	def, _ := settings.Lookup(name)
+	return def.Exceeded(what, limit)
 }

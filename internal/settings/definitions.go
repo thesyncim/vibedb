@@ -7,6 +7,7 @@ const (
 	catClientOther     = "Client Connection Defaults / Other Defaults"
 	catCompat          = "Version and Platform Compatibility / Previous PostgreSQL Versions"
 	catResourceMem     = "Resource Usage / Memory"
+	catResourceTxn     = "Resource Usage / Transactions"
 	catWAL             = "Write-Ahead Log / Settings"
 	catPreset          = "Preset Options"
 	catLock            = "Lock Management"
@@ -76,6 +77,14 @@ var definitions = []Setting{
 		Flags: FlagLimit, Default: "0", Min: 0, Max: maxIntSetting,
 		Category: catClientStatement, Short: "Sets the maximum allowed duration of any transaction within a session (not a prepared transaction)."},
 
+	// Transaction size. Superuser context: a governed role cannot lift them.
+	{Name: MaxTransactionWriteBytes, Kind: KindInt, Unit: UnitByte, Context: ContextSuperuser,
+		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
+		Category: catResourceTxn, Short: "Sets the maximum staged key and value bytes one cluster transaction may write (0 is unlimited)."},
+	{Name: MaxTransactionWriteKeys, Kind: KindInt, Context: ContextSuperuser,
+		Flags: FlagLimit, Default: "0", Min: 0, Max: maxInt64,
+		Category: catResourceTxn, Short: "Sets the maximum distinct keys one cluster transaction may write (0 is unlimited)."},
+
 	// Memory.
 	{Name: "work_mem", Kind: KindInt, Unit: UnitKilobyte, Context: ContextUser, Default: "64MB",
 		Min: 64, Max: maxInt64 / 1024,
@@ -130,3 +139,9 @@ func requireOn(v Value) error {
 	return &Error{Code: SQLStateInvalidParameterValue,
 		Message: "this server's lexer conforms to the standard; standard_conforming_strings cannot be turned off"}
 }
+
+// Names of the settings enforcement sites refer to by constant.
+const (
+	MaxTransactionWriteBytes = "vibedb.max_transaction_write_bytes"
+	MaxTransactionWriteKeys  = "vibedb.max_transaction_write_keys"
+)

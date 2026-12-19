@@ -829,3 +829,20 @@ func (s *postgresSession) SettingCatalog(ctx context.Context) (settings.Catalog,
 	}
 	return compiled.Snapshot().Settings, nil
 }
+
+// SetTransactionWriteLimits implements pgwire.BackendSessionWriteLimits: the
+// vibedb.max_transaction_write_keys and _bytes limits applied to every
+// transaction this session begins, explicit or autocommit.
+func (s *postgresSession) SetTransactionWriteLimits(keys, bytes int64) error {
+	s.txWriteKeys, s.txWriteBytes = keys, bytes
+	return nil
+}
+
+func (s *postgresSession) applyWriteLimits(opts *driver.TxOptions) {
+	if opts.MaxWriteKeys == 0 {
+		opts.MaxWriteKeys = s.txWriteKeys
+	}
+	if opts.MaxWriteBytes == 0 {
+		opts.MaxWriteBytes = s.txWriteBytes
+	}
+}

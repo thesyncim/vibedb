@@ -427,7 +427,11 @@ func (e *Executor) BeginDistributedTxInto(ctx context.Context, coord *distribute
 	if coord == nil || dst == nil {
 		return nil, distributedtxn.ErrInvalidConfig
 	}
-	beginOpts := distributedtxn.BeginOptions{ReadOnly: opts.ReadOnly}
+	beginOpts := distributedtxn.BeginOptions{
+		ReadOnly:      opts.ReadOnly,
+		MaxWriteKeys:  opts.MaxWriteKeys,
+		MaxWriteBytes: opts.MaxWriteBytes,
+	}
 	switch opts.Isolation {
 	case driver.IsolationDefault, driver.IsolationReadCommitted:
 		// Use coordinator default isolation.
