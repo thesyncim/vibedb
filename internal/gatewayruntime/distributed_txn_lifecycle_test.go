@@ -194,7 +194,7 @@ func TestGatewayRuntimeDistributedTxnOpenClosesJournalOnRecoverError(t *testing.
 }
 
 func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testing.T) {
-	// 1. Zero config selects safe production defaults (5m idle / 30m max lifetime).
+	// 1. Zero config selects safe production defaults (5m idle, no lifetime bound).
 	rtDefault := newTestLifecycleRuntime(t, "", replication.ID128{})
 	coordDefault, err := rtDefault.openDistributedTxnCoordinator()
 	if err != nil {
@@ -202,9 +202,6 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 	}
 	if coordDefault.IdleTimeout() != DefaultDistributedTxnIdleTimeout {
 		t.Fatalf("default IdleTimeout = %v, want %v", coordDefault.IdleTimeout(), DefaultDistributedTxnIdleTimeout)
-	}
-	if coordDefault.MaxLifetime() != DefaultDistributedTxnMaxLifetime {
-		t.Fatalf("default MaxLifetime = %v, want %v", coordDefault.MaxLifetime(), DefaultDistributedTxnMaxLifetime)
 	}
 	rtDefault.cancel()
 	rtDefault.waitOptionalServices()
@@ -215,13 +212,12 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 	// 2. DisableDistributedTxnTimeout disables coordinator-level expiration.
 	rtDisabled := newTestLifecycleRuntime(t, "", replication.ID128{})
 	rtDisabled.config.DistributedTxnIdleTimeout = DisableDistributedTxnTimeout
-	rtDisabled.config.DistributedTxnMaxLifetime = DisableDistributedTxnTimeout
 	coordDisabled, err := rtDisabled.openDistributedTxnCoordinator()
 	if err != nil {
 		t.Fatalf("openDistributedTxnCoordinator disabled: %v", err)
 	}
-	if coordDisabled.IdleTimeout() != 0 || coordDisabled.MaxLifetime() != 0 {
-		t.Fatalf("disabled timeouts = (%v, %v), want (0, 0)", coordDisabled.IdleTimeout(), coordDisabled.MaxLifetime())
+	if coordDisabled.IdleTimeout() != 0 {
+		t.Fatalf("disabled IdleTimeout = %v, want 0", coordDisabled.IdleTimeout())
 	}
 	rtDisabled.cancel()
 	rtDisabled.waitOptionalServices()
@@ -236,7 +232,6 @@ func TestGatewayRuntimeDistributedTxnReaperDefaultsLifecycleAndZeroLeak(t *testi
 
 	rt := newTestLifecycleRuntime(t, "", replication.ID128{})
 	rt.config.DistributedTxnIdleTimeout = 40 * time.Millisecond
-	rt.config.DistributedTxnMaxLifetime = 5 * time.Second
 	rt.config.DistributedTxnReapInterval = 10 * time.Millisecond
 
 	coord, err := rt.openDistributedTxnCoordinator()

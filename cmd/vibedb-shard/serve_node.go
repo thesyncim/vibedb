@@ -296,14 +296,13 @@ func runServeNode(args []string) int {
 	controllerLeaseKey := fs.String("controller-lease-key", "vibedb/controller/primary", "lease key name inside -controller-lease-dir")
 	controllerLeaseTTL := fs.Duration("controller-lease-ttl", 10*time.Second, "controller lease TTL when -controller-lease-dir is set")
 	distTxnIdleTimeout := fs.Duration("distributed-txn-idle-timeout", gatewayruntime.DefaultDistributedTxnIdleTimeout, "interactive distributed transaction inactivity timeout before the coordinator reaper aborts it (0 disables)")
-	distTxnMaxLifetime := fs.Duration("distributed-txn-max-lifetime", gatewayruntime.DefaultDistributedTxnMaxLifetime, "interactive distributed transaction maximum total lifetime before the coordinator reaper aborts it (0 disables)")
 	pgIdleInTxTimeout := fs.Duration("pg-idle-in-transaction-timeout", 0, "default PostgreSQL idle_in_transaction_session_timeout for new sessions (0 disables)")
 	pgStatementTimeout := fs.Duration("pg-statement-timeout", 0, "default PostgreSQL statement_timeout for new sessions (0 disables)")
 	obsFlags := gatewayruntime.RegisterObservabilityFlags(fs, "vibedb-node")
 	pitrFlags := registerPITRFlags(fs)
 	if err := fs.Parse(args); err != nil || *manifestPath == "" || fs.NArg() != 0 ||
 		!validRF3ExecutionLanes(*executionLanes) || *frontendDrainGrace < 0 || *slowQueryThreshold < 0 || *controllerLeaseTTL < 0 ||
-		*distTxnIdleTimeout < 0 || *distTxnMaxLifetime < 0 || *pgIdleInTxTimeout < 0 || *pgStatementTimeout < 0 {
+		*distTxnIdleTimeout < 0 || *pgIdleInTxTimeout < 0 || *pgStatementTimeout < 0 {
 		usage()
 		return 2
 	}
@@ -370,10 +369,6 @@ func runServeNode(args []string) int {
 		if distIdle == 0 {
 			distIdle = gatewayruntime.DisableDistributedTxnTimeout
 		}
-		distMaxLife := *distTxnMaxLifetime
-		if distMaxLife == 0 {
-			distMaxLife = gatewayruntime.DisableDistributedTxnTimeout
-		}
 		ops := rf3ServeNodeRuntimeOps{
 			MetricsHTTPListenAddress:          *metricsHTTPListen,
 			FrontendDrainGracePeriod:          *frontendDrainGrace,
@@ -386,7 +381,6 @@ func runServeNode(args []string) int {
 			SlowQueryThreshold:                *slowQueryThreshold,
 			Observability:                     obsCfg,
 			DistributedTxnIdleTimeout:         distIdle,
-			DistributedTxnMaxLifetime:         distMaxLife,
 			PGIdleInTransactionSessionTimeout: *pgIdleInTxTimeout,
 			PGStatementTimeout:                *pgStatementTimeout,
 		}
@@ -630,7 +624,6 @@ func prepareRF3EmbeddedGateway(
 		NodeMetrics:                       manifest.PITR.prometheusWriter(),
 		SlowQueryThreshold:                encoded.RuntimeOps.SlowQueryThreshold,
 		DistributedTxnIdleTimeout:         encoded.RuntimeOps.DistributedTxnIdleTimeout,
-		DistributedTxnMaxLifetime:         encoded.RuntimeOps.DistributedTxnMaxLifetime,
 		PGIdleInTransactionSessionTimeout: encoded.RuntimeOps.PGIdleInTransactionSessionTimeout,
 		PGStatementTimeout:                encoded.RuntimeOps.PGStatementTimeout,
 		Clock:                             server.HLCClock(),

@@ -15,9 +15,6 @@ func TestServeNodeRejectsNegativeOpsDurations(t *testing.T) {
 	if code := runServeNode([]string{"-manifest", "/nonexistent", "-distributed-txn-idle-timeout", "-1s"}); code != 2 {
 		t.Fatalf("negative distributed-txn-idle-timeout = %d, want 2", code)
 	}
-	if code := runServeNode([]string{"-manifest", "/nonexistent", "-distributed-txn-max-lifetime", "-1s"}); code != 2 {
-		t.Fatalf("negative distributed-txn-max-lifetime = %d, want 2", code)
-	}
 	if code := runServeNode([]string{"-manifest", "/nonexistent", "-pg-idle-in-transaction-timeout", "-1s"}); code != 2 {
 		t.Fatalf("negative pg-idle-in-transaction-timeout = %d, want 2", code)
 	}

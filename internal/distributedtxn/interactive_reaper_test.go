@@ -98,11 +98,6 @@ func TestInteractiveReaperConfigValidationAndDisabledDefault(t *testing.T) {
 		t.Fatalf("negative IdleTimeout err = %v, want ErrInvalidConfig", err)
 	}
 	if _, err := NewInteractiveCoordinator(InteractiveConfig{
-		Clock: clock, Decisions: dec, Participants: part, MaxLifetime: -time.Second,
-	}); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("negative MaxLifetime err = %v, want ErrInvalidConfig", err)
-	}
-	if _, err := NewInteractiveCoordinator(InteractiveConfig{
 		Clock: clock, Decisions: dec, Participants: part, ReapInterval: -time.Second,
 	}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("negative ReapInterval err = %v, want ErrInvalidConfig", err)
@@ -213,7 +208,7 @@ func TestInteractiveReaperIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 	}
 }
 
-func TestInteractiveReaperActiveTxnStaysAliveUntilMaxLifetime(t *testing.T) {
+func TestInteractiveReaperExpiryFollowsProgressNotAge(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	wall := newFakeWallClock(t0)
@@ -224,7 +219,6 @@ func TestInteractiveReaperActiveTxnStaysAliveUntilMaxLifetime(t *testing.T) {
 		Decisions:    NewMemoryDecisionStore(),
 		Participants: parts,
 		IdleTimeout:  5 * time.Second,
-		MaxLifetime:  12 * time.Second,
 		Now:          wall.Now,
 	})
 	if err != nil {
@@ -252,7 +246,7 @@ func TestInteractiveReaperActiveTxnStaysAliveUntilMaxLifetime(t *testing.T) {
 		t.Fatalf("ReapExpired at T+4s = %d, want 0", n)
 	}
 
-	// T+8s: Read keeps tx alive (total lifetime 8s < 12s, idle 4s < 5s).
+	// T+8s: Read keeps tx alive (idle 4s < 5s).
 	now = wall.Advance(4 * time.Second)
 	if n := coord.ReapExpired(now); n != 0 {
 		t.Fatalf("ReapExpired at T+8s before Read = %d, want 0", n)
@@ -302,16 +296,28 @@ func TestInteractiveReaperActiveTxnStaysAliveUntilMaxLifetime(t *testing.T) {
 		t.Fatalf("nil coordinator Close = %v", err)
 	}
 
-	// T+12s: Idle is only 1s (< 5s IdleTimeout), but MaxLifetime (12s) is reached -> MUST reap!
-	now = wall.Advance(1 * time.Second)
+	// Keep making progress for an hour, one operation every 4s: the age of
+	// the transaction never expires it, only inactivity does.
+	for i := 0; i < 900; i++ {
+		now = wall.Advance(4 * time.Second)
+		if n := coord.ReapExpired(now); n != 0 {
+			t.Fatalf("ReapExpired at progress step %d = %d, want 0", i, n)
+		}
+		if _, _, err := tx.Read(ctx, 1, []byte("k1")); err != nil {
+			t.Fatalf("Read at progress step %d: %v", i, err)
+		}
+	}
+
+	// Idle for the full timeout: now it is reaped.
+	now = wall.Advance(5 * time.Second)
 	if n := coord.ReapExpired(now); n != 1 {
-		t.Fatalf("ReapExpired at T+12s = %d, want 1", n)
+		t.Fatalf("ReapExpired after idle timeout = %d, want 1", n)
 	}
 	if coord.ActiveTxnCount() != 0 || coord.ReapedCount() != 1 {
 		t.Fatalf("active=%d reaped=%d, want 0/1", coord.ActiveTxnCount(), coord.ReapedCount())
 	}
 	if _, err := tx.Commit(ctx); !errors.Is(err, ErrTransactionExpired) {
-		t.Fatalf("Commit after MaxLifetime reap err = %v, want ErrTransactionExpired", err)
+		t.Fatalf("Commit after idle reap err = %v, want ErrTransactionExpired", err)
 	}
 }
 
@@ -418,7 +424,6 @@ func TestInteractiveReaperSkipsMidCommitTransaction(t *testing.T) {
 		Decisions:    NewMemoryDecisionStore(),
 		Participants: parts,
 		IdleTimeout:  1 * time.Second,
-		MaxLifetime:  2 * time.Second,
 		Now:          wall.Now,
 	})
 	if err != nil {
@@ -451,7 +456,7 @@ func TestInteractiveReaperSkipsMidCommitTransaction(t *testing.T) {
 		t.Fatal("timed out waiting for Commit to enter StageIntents")
 	}
 
-	// Advance time far past both IdleTimeout and MaxLifetime while Commit is in-flight.
+	// Advance time far past IdleTimeout while Commit is in-flight.
 	future := wall.Advance(10 * time.Minute)
 	if n := coord.ReapExpired(future); n != 0 {
 		t.Fatalf("ReapExpired while mid-Commit = %d, want 0", n)
@@ -549,7 +554,6 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 		Decisions:    NewMemoryDecisionStore(),
 		Participants: parts,
 		IdleTimeout:  10 * time.Millisecond,
-		MaxLifetime:  50 * time.Millisecond,
 		Now:          wall.Now,
 	})
 	if err != nil {
@@ -596,7 +600,7 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 		}
 	}
 
-	// Advance past MaxLifetime so every active txn is eligible to be reaped.
+	// Advance past IdleTimeout so every active txn is eligible to be reaped.
 	reapTime := wall.Advance(time.Second)
 
 	start := make(chan struct{})
@@ -748,14 +752,13 @@ func TestInteractiveReaperAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
 		Decisions:    dec,
 		Participants: parts,
 		IdleTimeout:  5 * time.Second,
-		MaxLifetime:  30 * time.Second,
 		Now:          clockFn,
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
-	if coord.IdleTimeout() != 5*time.Second || coord.MaxLifetime() != 30*time.Second {
-		t.Fatalf("timeouts = (%v, %v), want (5s, 30s)", coord.IdleTimeout(), coord.MaxLifetime())
+	if coord.IdleTimeout() != 5*time.Second {
+		t.Fatalf("IdleTimeout = %v, want 5s", coord.IdleTimeout())
 	}
 
 	ctx := context.Background()

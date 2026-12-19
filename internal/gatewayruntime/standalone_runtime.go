@@ -29,7 +29,6 @@ type standaloneOpsFlags struct {
 	controllerLeaseKey string
 	controllerLeaseTTL time.Duration
 	distTxnIdleTimeout time.Duration
-	distTxnMaxLifetime time.Duration
 	pgIdleInTxTimeout  time.Duration
 	pgStatementTimeout time.Duration
 	observability      ObservabilityConfig
@@ -126,10 +125,9 @@ func runServeThroughRuntime(
 		SlowQueryThreshold:                ops.slowQueryThreshold,
 		ControllerLease:                   leaseElector,
 		DistributedTxnIdleTimeout:         ops.distTxnIdleTimeout,
-		DistributedTxnMaxLifetime:         ops.distTxnMaxLifetime,
 		PGIdleInTransactionSessionTimeout: ops.pgIdleInTxTimeout,
 		PGStatementTimeout:                ops.pgStatementTimeout,
-		CatalogPath:          catalog, CatalogRouteSeedPath: routeSeed,
+		CatalogPath:                       catalog, CatalogRouteSeedPath: routeSeed,
 		DevStaticCatalog: static, DevPlaintext: plaintext,
 		CatalogBootstrapIfMissing: bootstrap,
 		CatalogRelation:           replication.RelationID(relation), CatalogAttempts: attempts,

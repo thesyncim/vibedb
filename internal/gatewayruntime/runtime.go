@@ -252,7 +252,6 @@ type Config struct {
 	DistributedTxnGCInterval   time.Duration
 	DistributedTxnGCRetention  time.Duration
 	DistributedTxnIdleTimeout  time.Duration
-	DistributedTxnMaxLifetime  time.Duration
 	DistributedTxnReapInterval time.Duration
 	SchemaRolloutPlan          string
 	SchemaRolloutOnce          bool

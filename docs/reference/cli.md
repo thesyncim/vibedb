@@ -420,7 +420,7 @@ Runtime options stay in effect when `SIGHUP` reloads the manifest.
 | `-max-memory-bytes` | unset | Defaults to 90% of a finite cgroup limit. Zero disables the watermark and [node memory plan](limits.md#process-memory-and-file-descriptors). |
 | `-disk-min-free-bytes` / `-disk-watermark-path` | `268435456` / manifest data and WAL roots | Refuse new work below this many free bytes on the sampled filesystem. Soft pressure starts at twice the floor. Zero disables the byte floor. `-min-free-disk-bytes` is a legacy alias. |
 | `-disk-soft-pressure-pct` / `-disk-hard-reserve-pct` | `85` / `92` | Filesystem use, in percent, that starts soft pressure and the hard reserve. Zero disables that check. |
-| `-distributed-txn-idle-timeout` / `-distributed-txn-max-lifetime` | `5m` / `30m` | Abort an interactive distributed transaction that stays idle or lives this long. Zero disables. |
+| `-distributed-txn-idle-timeout` | `5m` | Abort an interactive distributed transaction that makes no progress for this long. Every operation restarts the window and a running statement or commit is never cut off, so there is no total-lifetime limit. Zero disables. |
 | `-pg-statement-timeout` / `-pg-idle-in-transaction-timeout` | `0` / `0` | Defaults for new PostgreSQL sessions. Zero disables. |
 | `-stat-statements-max` | `5000` | Distinct SQL fingerprints kept in `/debug/v1/stat_statements` |
 | `-peer-observability-endpoint` | none | Peer base URL for `?cluster=true` fan-out. Repeat or separate with commas. |
@@ -481,7 +481,7 @@ these groups. Run `vibedb-gateway serve -h` for each description.
 | Catalog authority | `-catalog`, `-catalog-route-seed`, `-catalog-relation`, `-catalog-client-id`, `-catalog-retry-home`, `-catalog-session-journal`, `-catalog-session-lease` (`24h`), `-catalog-attempts` (`8`), `-catalog-attempt-timeout` (`5s`), `-catalog-bootstrap-if-missing`, `-initial-node-directory`, `-register-table-catalog` (repeatable) |
 | Shards and control | `-shard-peer` (repeatable), `-replica-control-manifest`, `-controller-interval` (`1s`), `-controller-lease-dir`, `-controller-lease-key` (`vibedb/controller/primary`), `-controller-lease-ttl` (`10s`), `-hot-shard-capacity`, `-hot-shard-interval` (`1s`) |
 | Connection and read bounds | `-max-client-connections` (`1024`), `-max-client-handshakes` (`64`), `-max-shard-connections-per-pool` (`4096`), `-max-shard-handshakes-per-pool` (`64`), `-max-native-read-concurrency` (`256`), `-max-native-read-bytes` (`268435456`), `-max-native-scatter-concurrency` (`16`) |
-| Transactions and sessions | `-distributed-txn-idle-timeout` (`5m`), `-distributed-txn-max-lifetime` (`30m`), `-pg-statement-timeout` (`0`), `-pg-idle-in-transaction-timeout` (`0`), `-frontend-drain-grace-period` (`0`) |
+| Transactions and sessions | `-distributed-txn-idle-timeout` (`5m`), `-pg-statement-timeout` (`0`), `-pg-idle-in-transaction-timeout` (`0`), `-frontend-drain-grace-period` (`0`) |
 | Resources | `-max-memory-bytes`, `-min-free-disk-bytes` (`0`, disabled), `-disk-watermark-path` (catalog directory) |
 | Backups | `-backup-repository`, `-backup-max-backups` (`16`), `-backup-max-artifacts` (`4096`), `-backup-max-artifact-bytes` (`68719476736`), `-backup-max-disk-bytes` (`274877906944`) |
 | Schema rollout | `-schema-rollout-plan`, `-schema-rollout-once` |
