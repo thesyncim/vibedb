@@ -386,6 +386,12 @@ formats. In typed mode `length`, `char_length`, `character_length` and
 | `COUNT` or integer window result | `int8` |
 | `CAST(x AS TEXT)` or a comparison | `text` or `bool` |
 
+**Known defect:** a computed number that is not an integer arrives in
+the engine's exponent form. `SELECT 25 / 2` returns `1.25e1`, where
+PostgreSQL returns `12.5`. This happens on an embedded server with or
+without typed results and on the cluster endpoint. Integer results such
+as `10 * 100` print as `1000`, and `database/sql` returns `12.5`.
+
 For resolved table and view columns, `RowDescription` includes the
 deterministic `pg_class.oid` and one-based `pg_attribute.attnum`.
 Computed expressions use zero for those identifiers. Materialized
