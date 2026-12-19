@@ -26,9 +26,8 @@ For a write whose connection drops before the reply, follow four steps.
 3. Identify the retry using the [request ledger](exactly-once-writes.md).
 4. If the operation touched several groups, follow the [coordinator's
    decision and recovery](distributed-transactions.md).
-   A transaction above 256 rows per table per group is refused with
-   `54000`. [Paged targets](paged-transaction-targets.md) is the design
-   that lifts the limit.
+   A group's share of a transaction that does not fit one replicated
+   command is staged as [paged targets](paged-transaction-targets.md).
 
 For a read, first ask which replica can answer and how fresh its result
 must be. [Read authority and clocks](reads-and-time.md) covers that
@@ -80,7 +79,7 @@ observation is a bug, and the tests to see the claim exercised.
 | [Mirror snapshots](mirror-snapshots.md) | How saved versions are pulled over HTTPS and restored as an independent copy. |
 | [Offline promotion](offline-promotion.md) | How a closed database becomes three replicas. |
 | [Online promotion](online-promotion.md) | How a running database moves to three replicas with one writer at any moment. |
-| [Paged transaction targets](paged-transaction-targets.md) | The design that removes the 256-row limit per table per group. |
+| [Paged transaction targets](paged-transaction-targets.md) | How a group commits a write set larger than one replicated command, page by page. |
 | [Promotion costs](promotion-costs.md) | How to measure the interval a client sees during an online promotion. |
 | [Property graphs](property-graphs.md) | How a table edit changes the next graph query. |
 | [Query execution](query-execution.md) | How a query finds its rows and why it can read more than it returns. |
