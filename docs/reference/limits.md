@@ -46,10 +46,18 @@ library session has no node memory plan.
   writes. Below 256 MiB free (`-disk-min-free-bytes`) or from 92% used
   (`-disk-hard-reserve-pct`) it also refuses user writes.
   `-min-free-disk-bytes` is a legacy alias for the byte floor.
-  **Known defect:** DDL is not refused. The check runs only on
-  data-write proposals, so `CREATE TABLE` and `CREATE INDEX` still
-  succeed at the hard reserve, although the guard's own description
-  covers DDL.
+  At the hard reserve, DDL that adds or rewrites data is refused with
+  `53100` before any work starts: `CREATE TABLE`, `CREATE INDEX` and
+  `ALTER TABLE` (`ADD COLUMN`, `ALTER COLUMN ... TYPE`,
+  `ADD CONSTRAINT`). Metadata-only `ALTER TABLE`, such as `RENAME`, is
+  refused too: it frees nothing, and each schema change still writes a
+  new copy of the table on every replica. DDL that frees space is always
+  admitted, so you can recover: `DROP TABLE`, `DROP INDEX`, `TRUNCATE`,
+  and `ALTER TABLE` that only drops columns or constraints. Cancelling or
+  finishing a schema job that started before the disk filled is also
+  admitted. `cluster dev` passes `--node-disk-soft-pressure-pct`,
+  `--node-disk-hard-reserve-pct` and `--node-disk-min-free-bytes` to
+  every node.
 
 ### When the server refuses work
 

@@ -3,7 +3,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,10 +15,10 @@ const (
 	// Safe production defaults for tiered ENOSPC headroom survivability on shard nodes:
 	//   - Soft pressure: 85% disk used (15% free reserve) or < 512 MiB free
 	//   - Hard reserve:  92% disk used ( 8% free reserve) or < 256 MiB free
-	defaultDiskSoftPressurePct   = 85
-	defaultDiskHardReservePct    = 92
-	defaultDiskMinFreeBytes      = uint64(256 << 20) // 256 MiB hard reserve
-	defaultDiskSoftMinFreeBytes  = uint64(512 << 20) // 512 MiB soft pressure
+	defaultDiskSoftPressurePct   = resourceguard.DefaultNodeDiskSoftPressurePct
+	defaultDiskHardReservePct    = resourceguard.DefaultNodeDiskHardReservePct
+	defaultDiskMinFreeBytes      = resourceguard.DefaultNodeDiskMinFreeBytes // 256 MiB hard reserve
+	defaultDiskSoftMinFreeBytes  = uint64(512 << 20)                         // 512 MiB soft pressure
 	defaultDiskGuardPollInterval = time.Second
 )
 
@@ -57,26 +56,9 @@ func newRF3DiskSpaceGuard(cfg rf3DiskGuardConfig) (*resourceguard.DiskSpaceGuard
 	if err := validateRF3DiskGuardPercentages(cfg.SoftPressurePct, cfg.HardReservePct); err != nil {
 		return nil, err
 	}
-	if len(cfg.Paths) == 0 {
-		return nil, nil
-	}
-	var softReservePct, hardReservePct uint8
-	if cfg.SoftPressurePct > 0 {
-		softReservePct = uint8(100 - cfg.SoftPressurePct)
-	}
-	if cfg.HardReservePct > 0 {
-		hardReservePct = uint8(100 - cfg.HardReservePct)
-	}
-	hardBytes := cfg.MinFreeBytes
-	softBytes := cfg.SoftMinFreeBytes
-	if softBytes == 0 && hardBytes > 0 {
-		if hardBytes > math.MaxUint64/2 {
-			softBytes = math.MaxUint64
-		} else {
-			softBytes = hardBytes * 2
-		}
-	}
-	if hardBytes == 0 && softBytes == 0 && hardReservePct == 0 && softReservePct == 0 {
+	opts, enabled := resourceguard.NodeDiskSpaceOptions(cfg.Paths, cfg.SoftPressurePct, cfg.HardReservePct,
+		cfg.MinFreeBytes, cfg.SoftMinFreeBytes)
+	if !enabled {
 		return nil, nil
 	}
 
@@ -99,17 +81,11 @@ func newRF3DiskSpaceGuard(cfg rf3DiskGuardConfig) (*resourceguard.DiskSpaceGuard
 		}
 	}
 
-	return resourceguard.NewDiskSpaceGuard(resourceguard.DiskSpaceOptions{
-		Paths:              cfg.Paths,
-		HardReserveBytes:   hardBytes,
-		SoftReserveBytes:   softBytes,
-		HardReservePercent: hardReservePct,
-		SoftReservePercent: softReservePct,
-		SampleInterval:     cfg.SampleInterval,
-		OnPressure:         onPressure,
-		OnReclaim:          onReclaim,
-		Probe:              cfg.Probe,
-	}), nil
+	opts.SampleInterval = cfg.SampleInterval
+	opts.OnPressure = onPressure
+	opts.OnReclaim = onReclaim
+	opts.Probe = cfg.Probe
+	return resourceguard.NewDiskSpaceGuard(opts), nil
 }
 
 // rf3DiskGuardPaths collects the deduplicated data and WAL root directories

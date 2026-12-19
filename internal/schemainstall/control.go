@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 )
 
 var (
@@ -43,6 +44,9 @@ const (
 	ResponseBound
 	ResponseOutcomeUnknown
 	ResponseInternal
+	// ResponseDiskFull is a definite pre-admission refusal: the node is at its
+	// disk hard reserve and the request would consume space. Nothing ran.
+	ResponseDiskFull
 )
 
 func RequestDiscriminator() [8]byte { return requestMagic }
@@ -238,6 +242,8 @@ func responseCode(err error) ResponseCode {
 		return ResponseOutcomeUnknown
 	case errors.Is(err, ErrInvalid):
 		return ResponseInvalid
+	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded):
+		return ResponseDiskFull
 	default:
 		return ResponseInternal
 	}
@@ -259,6 +265,8 @@ func responseError(code ResponseCode) error {
 		return ErrOutcomeUnknown
 	case ResponseInternal:
 		return errors.New("schemainstall: remote internal failure")
+	case ResponseDiskFull:
+		return resourceguard.ErrDiskHardReserve
 	default:
 		return ErrInvalid
 	}

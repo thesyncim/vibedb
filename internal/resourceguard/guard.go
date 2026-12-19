@@ -265,21 +265,27 @@ func (g *Guard) AdmitWriteClass(class WriteClass) error {
 		}
 		return nil
 	}
-	if g.minFreeDiskBytes > 0 {
-		packed := g.packedState.Load()
-		if g.useCoarseClock {
-			if coarseNowMicros()-int64(packed>>packedTimeShift) >= g.sampleIntervalUS {
-				g.maybeRefreshCoarse()
-				packed = g.packedState.Load()
-			}
-		} else {
-			g.maybeRefreshExact()
+	return g.admitDiskFloor()
+}
+
+// admitDiskFloor applies the legacy free-byte floor (no DiskSpaceGuard).
+func (g *Guard) admitDiskFloor() error {
+	if g.minFreeDiskBytes == 0 {
+		return nil
+	}
+	packed := g.packedState.Load()
+	if g.useCoarseClock {
+		if coarseNowMicros()-int64(packed>>packedTimeShift) >= g.sampleIntervalUS {
+			g.maybeRefreshCoarse()
 			packed = g.packedState.Load()
 		}
-		if packed&flagDiskTripped != 0 {
-			g.diskRejects.Add(1)
-			return ErrDiskWatermarkExceeded
-		}
+	} else {
+		g.maybeRefreshExact()
+		packed = g.packedState.Load()
+	}
+	if packed&flagDiskTripped != 0 {
+		g.diskRejects.Add(1)
+		return ErrDiskWatermarkExceeded
 	}
 	return nil
 }

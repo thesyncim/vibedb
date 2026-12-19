@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
@@ -80,6 +81,11 @@ func newRF3SchemaControlServices(
 			return err == nil && policy.Check(identity.Node, serviceauthz.CapabilitySchema) == serviceauthz.DecisionAllow
 		},
 		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 2, BuildTimeout: 2 * time.Minute,
+		// The node's process guard is the one that refuses data writes, so a
+		// consuming DDL meets the same hard reserve as INSERT.
+		AdmitSpace: func(intent resourceguard.SpaceIntent) error {
+			return resourceguard.InstalledGuard().AdmitSchemaChange(intent)
+		},
 	})
 	if err != nil {
 		return nil, err
