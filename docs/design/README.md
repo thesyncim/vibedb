@@ -78,6 +78,7 @@ observation is a bug, and the tests to see the claim exercised.
 | [Backups, mirrors and promotion](local-promotion.md) | Which of backup, mirror, handoff and promotion fits, and what to check before a move. |
 | [Mirror snapshots](mirror-snapshots.md) | How saved versions are pulled over HTTPS and restored as an independent copy. |
 | [Offline promotion](offline-promotion.md) | How a closed database becomes three replicas. |
+| [Online index builds](online-index-builds.md) | How an index is added in F1-style schema steps without draining writes (proposed). |
 | [Online promotion](online-promotion.md) | How a running database moves to three replicas with one writer at any moment. |
 | [Paged transaction targets](paged-transaction-targets.md) | How a group commits a write set larger than one replicated command, page by page. |
 | [Promotion costs](promotion-costs.md) | How to measure the interval a client sees during an online promotion. |
