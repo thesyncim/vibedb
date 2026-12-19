@@ -199,7 +199,7 @@ Compared with the systems that commit large transactions well:
 Each replica must verify the whole write set, not only each page.
 `MutationDigest` in every command of a paged target is the chain root:
 
-```
+```text
 c_0 = SHA-256("vibedb/txn/page-chain\x00" || txn ID)
 c_{i+1} = SHA-256(c_i || i as u64 || D_i)
 MutationDigest = SHA-256("vibedb/txn/page-root\x00" || c_n || n as u64)
