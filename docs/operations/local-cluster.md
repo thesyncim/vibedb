@@ -131,6 +131,7 @@ write in its log on disk.
 | --- | --- |
 | `Connection refused` | The supervisor has not printed its ready line, or you connected to another port. |
 | `server closed the connection unexpectedly` | You connected to the address on the ready line. That is the native endpoint. Use the `--pg-listen` address. |
+| `INSERT` fails with `53100` and `disk free-space floor breached`, while `CREATE TABLE` succeeds | The volume holding the root is at least 92% used or has under 256 MiB free, the nodes' [disk hard reserve](../reference/limits.md#before-starting-the-process). `cluster dev` has no option to change it. Free space, or put `--root` on another volume. |
 
 A `CREATE TABLE` that fails, for example while its Raft group is
 being provisioned, leaves nothing behind. Its name stays free, later
