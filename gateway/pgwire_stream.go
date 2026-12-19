@@ -88,8 +88,11 @@ type distributedRowStream struct {
 	aggregate *query.AggregatePages
 	multi     *streamMultiState
 	join      *streamJoinState
-	order     *streamOrderState
-	windows   *streamWindowState
+	hashJoin  *streamHashJoin
+	// docSink, when set, receives each document read instead of a batch.
+	docSink func([]byte) error
+	order   *streamOrderState
+	windows *streamWindowState
 	*streamBuffers
 	oversize  bool
 	evaluated bool
@@ -286,7 +289,9 @@ func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 			return false, wrapDistributedTxError(err)
 		}
 		if !started {
-			if s.batch != nil {
+			if s.docSink != nil {
+				// The sink owns its documents.
+			} else if s.batch != nil {
 				s.batch.Reset()
 			} else {
 				s.segment.Reset()
@@ -301,7 +306,9 @@ func (s *distributedRowStream) readPageSize(size int) (bool, error) {
 			if pageBytes > 8<<10 {
 				s.oversize = true
 			}
-			if s.batch != nil {
+			if s.docSink != nil {
+				err = s.docSink(doc)
+			} else if s.batch != nil {
 				_, err = s.batch.Append(doc)
 			} else {
 				_, err = s.segment.Append(doc)
@@ -330,6 +337,12 @@ func (s *distributedRowStream) project() (query.Cursor, bool, error) {
 
 func (s *distributedRowStream) Close() error {
 	var err error
+	if s.hashJoin != nil {
+		if closeErr := s.hashJoin.close(); err == nil {
+			err = closeErr
+		}
+		s.hashJoin = nil
+	}
 	if s.windows != nil {
 		err = s.windows.close()
 	}
