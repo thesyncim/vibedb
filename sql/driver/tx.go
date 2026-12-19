@@ -969,6 +969,24 @@ func (t *tx) beginMutationStatement(
 	statement *query.DMLStatement,
 	prepared *stmt,
 ) error {
+	var dependencies []physicalDependency
+	if prepared != nil {
+		dependencies = prepared.dependencies
+	} else if statement != nil {
+		dependencies = dmlExecutablePhysicalDependencies(statement.Tree())
+	}
+	return t.beginMutationStatementOver(ctx, statement, prepared, dependencies)
+}
+
+// beginMutationStatementOver begins a mutation that reads dependencies from
+// the transaction view. A statement that also reads temporary tables names
+// only its durable dependencies.
+func (t *tx) beginMutationStatementOver(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	prepared *stmt,
+	durable []physicalDependency,
+) error {
 	var (
 		root         string
 		dependencies []physicalDependency
@@ -980,11 +998,7 @@ func (t *tx) beginMutationStatement(
 			query.DDLTruncate, query.DDLDropIndex:
 		default:
 			root = statement.Table()
-			if prepared != nil {
-				dependencies = prepared.dependencies
-			} else {
-				dependencies = dmlExecutablePhysicalDependencies(statement.Tree())
-			}
+			dependencies = durable
 		}
 	}
 	if prepared != nil && prepared.views != nil {
@@ -1003,13 +1017,14 @@ func (t *tx) beginMutationStatement(
 	if !exactTarget {
 		t.markSerializableRead(target)
 	}
-	if prepared != nil {
-		for i := range prepared.dependencies {
-			if exactTarget && prepared.dependencies[i].name == target {
-				continue
-			}
-			t.markSerializableRead(prepared.dependencies[i].name)
+	for i := range dependencies {
+		if prepared == nil {
+			break
 		}
+		if exactTarget && dependencies[i].name == target {
+			continue
+		}
+		t.markSerializableRead(dependencies[i].name)
 	}
 	if prepared != nil && prepared.insertSource != nil {
 		for i := range prepared.insertSource.dependencies {
@@ -1373,39 +1388,22 @@ func (t *tx) execMutationCore(
 	case query.DMLDelete:
 		event = sqlast.TriggerDelete
 	}
+	// Join-selected rows come from the full SELECT engine; this path selects
+	// rows by key and would otherwise apply the mutation to the wrong rows.
+	if statement.JoinFilter() != nil && statement.Kind() != query.DMLInsert {
+		return nil, errors.New("vibedb: internal join-selected mutation reached the key-selected transaction path")
+	}
+	var triggers dmlTriggers
 	if state.incarnation != nil && hasTriggerActions(state.incarnation.meta) && (event != sqlast.TriggerDelete || hasDeleteTriggers(state.incarnation.meta)) {
-		if err := checkTriggerShape(prepared); err != nil {
-			return nil, err
-		}
 		actionMeta = state.incarnation.meta
+		upsert := event == sqlast.TriggerInsert && statement.Tree().Insert.OnConflictUpdate != nil
+		triggers = newDMLTriggers(prepared, actionMeta, event, upsert)
 	}
 
 	// A BEFORE statement program may have already written to other tables
 	// when row selection, constraint checking or a later action fails. The
 	// outermost statement owns the undo boundary for its whole trigger tree.
-	var beforeStatement, afterStatement, after bool
-	if actionMeta != nil {
-		for i := range actionMeta.Triggers {
-			tr := &actionMeta.Triggers[i]
-			if !tr.matchesEvent(event) {
-				continue
-			}
-			switch {
-			case tr.Transition:
-				afterStatement = prepared.transitionChild == nil
-				after = true
-				beforeStatement = prepared.transitionChild == nil
-			case tr.Statement && prepared.transitionChild != nil:
-				continue
-			case tr.Statement && tr.After:
-				afterStatement = true
-			case tr.Statement:
-				beforeStatement = true
-			case tr.After:
-				after = true
-			}
-		}
-	}
+	beforeStatement, afterStatement, after := triggers.beforeStatement, triggers.afterStatement, triggers.afterRows
 	if beforeStatement {
 		if t.conn.triggerDepth == 0 {
 			if err := t.savepoint(triggerMark); err != nil {
@@ -1413,7 +1411,7 @@ func (t *tx) execMutationCore(
 			}
 			defer func() { resultErr = finishTriggerMark(t, resultErr) }()
 		}
-		if err := prepared.fireLocalStatementTrigger(ctx, actionMeta, event, false); err != nil {
+		if err := triggers.fireBefore(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -1464,12 +1462,21 @@ func (t *tx) execMutationCore(
 		}
 		if prepared != nil && prepared.insertSource != nil {
 			var err error
+			var images *txTriggerImages
+			if after && conflictUpdate != nil {
+				images = &prior
+			}
 			staged, err = t.stageInsertSelect(
 				ctx, statement, args, state, prepared.insertSource, staged,
-				&insertSourceAccount,
+				&insertSourceAccount, actionMeta, images,
 			)
 			if err != nil {
 				return nil, err
+			}
+			if after || afterStatement {
+				// Nested trigger statements reuse the connection's point
+				// documents, which hold the staged rows.
+				detachStagedDocuments(staged)
 			}
 			break
 		}
@@ -1607,6 +1614,7 @@ func (t *tx) execMutationCore(
 				finalDocument, matched, err = t.conn.resolveConflictUpdateDocument(
 					statement, tableName, key, scratch, document, args,
 					state.schema, txTableMeta, limits, &state.validationTape, extractKey,
+					actionMeta != nil,
 				)
 				if err != nil {
 					t.conn.pointRaw = scratch
@@ -1648,6 +1656,16 @@ func (t *tx) execMutationCore(
 					ErrTransactionTooLarge, peakBytes, tableName,
 					limits.MaxBatchBytes, durable.ErrBatchTooLarge,
 				)
+			}
+			if after && conflictUpdate != nil {
+				old, rowEvent := []byte(nil), sqlast.TriggerInsert
+				if found {
+					old, rowEvent = scratch, sqlast.TriggerUpdate
+				}
+				if err := prior.addEvent(old, rowEvent, limits.MaxBatchBytes); err != nil {
+					t.conn.pointRaw = scratch
+					return nil, err
+				}
 			}
 			staged = append(staged, stagedTxMutation{key: key, document: finalDocument})
 		}
@@ -2001,17 +2019,15 @@ func (t *tx) execMutationCore(
 
 		if after {
 			for i, row := range staged {
-				if err := prepared.fireLocalTrigger(ctx, actionMeta, row.document, prior.get(i), event); err != nil {
+				if err := triggers.fireRow(ctx, row.document, prior.get(i), prior.event(i, event)); err != nil {
 					return nil, err
 				}
 			}
 		}
 		// AFTER STATEMENT follows all AFTER ROW actions and runs once even
 		// when the predicate selected no rows.
-		if afterStatement {
-			if err := prepared.fireLocalStatementTrigger(ctx, actionMeta, event, true); err != nil {
-				return nil, err
-			}
+		if err := triggers.fireAfter(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if returning != nil {
@@ -2022,11 +2038,14 @@ func (t *tx) execMutationCore(
 		}
 		insertSource := statement.Kind() == query.DMLInsert &&
 			prepared != nil && prepared.insertSource != nil
-		if !insertSource {
+		// Trigger statements have reused the point documents that held
+		// the INSERT ... SELECT rows; rebuild them from the detached rows.
+		rebuild := !insertSource || applyBeforeReturning
+		if rebuild {
 			t.conn.pointDocs.Reset()
 		}
 		for i := range staged {
-			if insertSource {
+			if !rebuild {
 				break
 			}
 			var document []byte
@@ -2119,6 +2138,8 @@ func (t *tx) stageInsertSelect(
 	plan *insertSelectPlan,
 	dst []stagedTxMutation,
 	account *insertSelectStageAccount,
+	actionMeta *tableMeta,
+	images *txTriggerImages,
 ) ([]stagedTxMutation, error) {
 	if account == nil {
 		return dst, errors.New(
@@ -2207,8 +2228,15 @@ func (t *tx) stageInsertSelect(
 			c.pointRaw = scratch
 			return dst, err
 		}
+		if actionMeta != nil {
+			document, err = rewriteTriggerRow(actionMeta, document, false, state.limits.MaxDocumentBytes)
+			if err != nil {
+				c.pointRaw = scratch
+				return dst, err
+			}
+		}
 		if txTableMeta != nil {
-			if err := validateCheckConstraints(txTableMeta, document); err != nil {
+			if err := validateAfterBeforeRow(txTableMeta, document); err != nil {
 				c.pointRaw = scratch
 				return dst, err
 			}
@@ -2361,6 +2389,7 @@ func (t *tx) stageInsertSelect(
 				finalDocument, matched, err = c.resolveConflictUpdateDocument(
 					statement, insert.Table, cand.key, scratch, cand.document, args,
 					state.schema, txTableMeta, state.limits, &state.validationTape, extractKey,
+					actionMeta != nil,
 				)
 				if err != nil {
 					c.pointRaw = scratch
@@ -2393,6 +2422,16 @@ func (t *tx) stageInsertSelect(
 					ErrTransactionTooLarge, state.limits.MaxBatchBytes,
 					insert.Table, durable.ErrBatchTooLarge,
 				)
+			}
+			if images != nil {
+				old, rowEvent := []byte(nil), sqlast.TriggerInsert
+				if found {
+					old, rowEvent = scratch, sqlast.TriggerUpdate
+				}
+				if err := images.addEvent(old, rowEvent, state.limits.MaxBatchBytes); err != nil {
+					c.pointRaw = scratch
+					return dst, err
+				}
 			}
 			ordinal, appendErr := c.pointDocs.Append(finalDocument)
 			if appendErr != nil {
@@ -3583,28 +3622,3 @@ func (c *conn) triggerOld(state *txTable, key string) ([]byte, error) {
 	return raw, nil
 }
 
-// AFTER fires after publication to the transaction overlay. A single
-// statement-local arena retains OLD and DELETE RETURNING across that change.
-type txTriggerImages struct {
-	data []byte
-	ends []int
-}
-
-func (p *txTriggerImages) add(row []byte, limit int) error {
-	if len(row) > limit-len(p.data) {
-		return fmt.Errorf("%w: trigger OLD rows exceed %d bytes: %w", ErrTransactionTooLarge, limit, durable.ErrBatchTooLarge)
-	}
-	p.data = append(p.data, row...)
-	p.ends = append(p.ends, len(p.data))
-	return nil
-}
-func (p *txTriggerImages) get(i int) []byte {
-	if len(p.ends) == 0 {
-		return nil
-	}
-	start := 0
-	if i > 0 {
-		start = p.ends[i-1]
-	}
-	return p.data[start:p.ends[i]:p.ends[i]]
-}

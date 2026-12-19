@@ -2,7 +2,6 @@ package driver
 
 import (
 	stdsql "database/sql"
-	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -211,18 +210,14 @@ func TestDMLPredicateSubqueryBeyondOneBatch(t *testing.T) {
 		t.Run(target+"/exec", func(t *testing.T) {
 			db := setup(t, target)
 			res, err := db.Exec(update)
-			if target == "trigger" {
-				// Trigger tables refuse join-selected mutations outright.
-				if !errors.Is(err, errTriggerShape) {
-					t.Fatalf("trigger target: %v, want errTriggerShape", err)
-				}
-				if n := count(t, db, "SELECT count(*) FROM t WHERE v <> 0"); n != 0 {
-					t.Fatalf("refused statement changed %d rows", n)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if target == "trigger" {
+				// The AFTER UPDATE trigger fires once for each selected row.
+				if n := count(t, db, "SELECT count(*) FROM audit"); n != hit {
+					t.Fatalf("trigger logged %d rows, want %d", n, hit)
+				}
 			}
 			if n, _ := res.RowsAffected(); n != hit {
 				t.Fatalf("RowsAffected = %d, want %d", n, hit)

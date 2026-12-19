@@ -2590,12 +2590,17 @@ func (c *conn) execInsertTemp(
 	}
 	c.temps.beforeWrite()
 	actions := hasTriggerActions(tbl.meta)
-	after := actions && hasAfterTriggers(tbl.meta)
-	statement := actions && s.transitionChild == nil && hasStatementTriggers(tbl.meta, sqlast.TriggerInsert)
+	var triggers dmlTriggers
 	if actions {
-		if err := checkTriggerShape(s); err != nil {
-			return nil, err
+		meta := tbl.meta
+		if s.transitionChild != nil {
+			meta = s.transitionChild
 		}
+		triggers = newDMLTriggers(s, meta, sqlast.TriggerInsert, tree.OnConflictUpdate != nil)
+	}
+	after := triggers.afterRows
+	statement := triggers.beforeStatement || triggers.afterStatement
+	if actions {
 		if (after || statement) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
@@ -2603,10 +2608,8 @@ func (c *conn) execInsertTemp(
 			}
 			defer func() { resultErr = c.finishMemoryTrigger(tx, resultErr) }()
 		}
-		if statement {
-			if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerInsert, false); err != nil {
-				return nil, err
-			}
+		if err := triggers.fireBefore(ctx); err != nil {
+			return nil, err
 		}
 	}
 	limits := tempMutationLimits()
@@ -2787,6 +2790,8 @@ func (c *conn) execInsertTemp(
 	}
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
+	var firstRow [1]memoryTriggerRow
+	afterRows := firstRow[:0]
 	var batchSeen map[string]struct{}
 	if batch && conflictUpdate != nil {
 		batchSeen = make(map[string]struct{}, len(candidateDocs))
@@ -2853,6 +2858,13 @@ func (c *conn) execInsertTemp(
 				if err != nil {
 					return nil, err
 				}
+				if actions {
+					// BEFORE UPDATE sees the existing row as OLD.
+					updatedDoc, err = c.rewriteMemoryRow(staged.meta, updatedDoc, existing, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
+					if err != nil {
+						return nil, err
+					}
+				}
 				updatedDoc, err = applyGeneratedColumns(updatedDoc, staged.meta, limits.MaxDocumentBytes, false)
 				if err != nil {
 					return nil, err
@@ -2860,8 +2872,12 @@ func (c *conn) execInsertTemp(
 				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 					return nil, err
 				}
-				if err := validateCheckConstraints(staged.meta, updatedDoc); err != nil {
+				if err := validateAfterBeforeRow(staged.meta, updatedDoc); err != nil {
 					return nil, err
+				}
+				var old []byte
+				if after {
+					old = bytes.Clone(existing)
 				}
 				newKey, err := staged.documentKey(updatedDoc, limits.MaxKeyBytes)
 				if err != nil {
@@ -2885,6 +2901,9 @@ func (c *conn) execInsertTemp(
 				affected++
 				if returning != nil {
 					returningDocs = append(returningDocs, doc)
+				}
+				if after {
+					afterRows = append(afterRows, memoryTriggerRow{doc: doc, old: old, event: sqlast.TriggerUpdate})
 				}
 				continue
 			}
@@ -2916,8 +2935,11 @@ func (c *conn) execInsertTemp(
 			batchSeen[key] = struct{}{}
 		}
 		affected++
-		if returning != nil || after {
+		if returning != nil {
 			returningDocs = append(returningDocs, docCopy)
+		}
+		if after {
+			afterRows = append(afterRows, memoryTriggerRow{doc: docCopy, event: sqlast.TriggerInsert})
 		}
 	}
 
@@ -2959,19 +2981,13 @@ func (c *conn) execInsertTemp(
 		c.temps.tables[tbl.name] = staged
 	}
 	published = true
-	if after {
-		meta := tbl.meta
-		if s.transitionChild != nil {
-			meta = s.transitionChild
-		}
-		for _, doc := range returningDocs {
-			if err := s.fireLocalTrigger(ctx, meta, doc, nil, sqlast.TriggerInsert); err != nil {
-				return nil, err
-			}
+	for _, row := range afterRows {
+		if err := triggers.fireRow(ctx, row.doc, row.old, row.event); err != nil {
+			return nil, err
 		}
 	}
-	if statement {
-		if err := s.fireLocalStatementTrigger(ctx, tbl.meta, sqlast.TriggerInsert, true); err != nil {
+	if actions {
+		if err := triggers.fireAfter(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -2979,6 +2995,13 @@ func (c *conn) execInsertTemp(
 		c.temps.applyOnCommit()
 	}
 	return result{affected: affected}, nil
+}
+
+// memoryTriggerRow is one row an INSERT wrote, with the event that wrote it.
+// An upsert's updated row carries its OLD image.
+type memoryTriggerRow struct {
+	doc, old []byte
+	event    sqlast.TriggerEvent
 }
 
 func (c *conn) execUpdateTemp(
@@ -3001,9 +3024,6 @@ func (c *conn) execUpdateTemp(
 	after := actions && hasAfterTriggers(tbl.meta)
 	statement := actions && hasStatementTriggers(tbl.meta, sqlast.TriggerUpdate)
 	if actions {
-		if err := checkTriggerShape(s); err != nil {
-			return nil, err
-		}
 		if (after || statement) && c.triggerDepth == 0 {
 			tx, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
@@ -3313,9 +3333,6 @@ func (c *conn) execDeleteTemp(
 	if actions {
 		// Statement effects can write even when the filter matches no rows.
 		c.temps.beforeWrite()
-		if err := checkTriggerShape(s); err != nil {
-			return nil, err
-		}
 		if (after || statement) && c.triggerDepth == 0 {
 			mark, err := s.beginMemoryTrigger(tbl)
 			if err != nil {
@@ -3674,12 +3691,17 @@ func (c *conn) execPermUpdateWithTempDep(
 	}
 	permTbl, ok := c.db.tables[tree.Table]
 	var pkPath string
+	triggered := false
 	if ok && permTbl != nil && permTbl.meta != nil {
 		pkPath = permTbl.meta.PrimaryKey
+		triggered = hasTriggerActions(permTbl.meta)
 	}
 	c.db.mu.RUnlock()
 	if !ok || pkPath == "" {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	if triggered {
+		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
 	}
 	deps := selectExecutablePhysicalDependencies(tree.Filter)
 	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
@@ -3813,12 +3835,17 @@ func (c *conn) execPermDeleteWithTempDep(
 	}
 	permTbl, ok := c.db.tables[tree.Table]
 	var pkPath string
+	triggered := false
 	if ok && permTbl != nil && permTbl.meta != nil {
 		pkPath = permTbl.meta.PrimaryKey
+		triggered = hasDeleteTriggers(permTbl.meta)
 	}
 	c.db.mu.RUnlock()
 	if !ok || pkPath == "" {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	if triggered {
+		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
 	}
 	deps := selectExecutablePhysicalDependencies(tree.Filter)
 	memDB, err := c.buildMixedStoreDB(ctx, deps, "")

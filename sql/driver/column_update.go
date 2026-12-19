@@ -201,7 +201,9 @@ func materializeConflictUpdateWithMeta(
 // assignments and generated columns (with the active extension/WASM runtime),
 // validates schema, CHECK constraints, shard-key immutability, and primary-key
 // immutability, and always returns an independently owned document copy so
-// callers cannot alias connection or executor scratch across rows.
+// callers cannot alias connection or executor scratch across rows. A caller
+// that runs the table's row actions sets rowActions: BEFORE UPDATE then
+// rewrites the result, and the statement fires the AFTER actions.
 func (c *conn) resolveConflictUpdateDocument(
 	statement *query.DMLStatement,
 	tableName string,
@@ -214,6 +216,7 @@ func (c *conn) resolveConflictUpdateDocument(
 	limits durable.Options,
 	tape *[]vibejson.IndexEntry,
 	extractKey func(doc []byte) (string, error),
+	rowActions bool,
 ) ([]byte, bool, error) {
 	finalDoc, matched, err := materializeConflictUpdateWithMeta(
 		statement, &c.exec, existingDoc, candidateDoc, args,
@@ -224,6 +227,14 @@ func (c *conn) resolveConflictUpdateDocument(
 	}
 	if !matched {
 		return nil, false, nil
+	}
+	if rowActions {
+		// BEFORE UPDATE sees the existing row as OLD and the conflict
+		// action's result as NEW; generated columns follow its rewrite.
+		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if meta != nil {
 		var extensions *ext.Manager
@@ -243,7 +254,13 @@ func (c *conn) resolveConflictUpdateDocument(
 	if err := validateDocument(schema, finalDoc, limits.MaxDocumentBytes, tape); err != nil {
 		return nil, false, err
 	}
-	if meta != nil {
+	if rowActions {
+		if err := validateAfterBeforeRow(meta, finalDoc); err != nil {
+			return nil, false, err
+		}
+	} else if meta != nil {
+		// A table with row actions reaches here only from a statement that
+		// runs them; any other caller is refused rather than skip them.
 		if err := validateCheckConstraints(meta, finalDoc); err != nil {
 			return nil, false, err
 		}
