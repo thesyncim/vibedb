@@ -196,3 +196,50 @@ func TestClusterUpgradeCLIEndToEnd(t *testing.T) {
 		t.Fatalf("finalize JSON = %+v err=%v", finalState, err)
 	}
 }
+
+// TestClusterVersionCLILiveEndpointsWithCheckPeers composes --check-peers with
+// --endpoints: the listed peer windows (and this binary) must fit the live
+// cluster's active version alongside its reachable nodes.
+func TestClusterVersionCLILiveEndpointsWithCheckPeers(t *testing.T) {
+	ctx := t.Context()
+	store := gatewayruntime.NewMemoryUpgradeStateStore()
+	v10 := clusterversion.NodeVersion{MinSupported: clusterversion.V1_0, MaxSupported: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0}
+	c, err := gatewayruntime.NewUpgradeCoordinator(ctx, gatewayruntime.UpgradeCoordinatorConfig{
+		NodeID:        "n1",
+		LocalVersion:  v10,
+		InitialActive: clusterversion.V1_0,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(gatewayruntime.NewObservabilityHandler(gatewayruntime.ObservabilitySource{UpgradeCoordinator: c}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runClusterVersionTo([]string{"--endpoints", srv.URL, "--check-peers", "2.0"}, &out, &errBuf); code != 1 {
+		t.Fatalf("--check-peers 2.0 against an active 1.0 cluster = %d, want 1 (stdout=%q stderr=%q)", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "compatible:    false") || !strings.Contains(errBuf.String(), "2.0") {
+		t.Fatalf("expected the 2.0 peer named in the failure, got %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runClusterVersionTo([]string{"--json", "--endpoints", srv.URL, "--check-peers", "1.0..1.1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("--check-peers 1.0..1.1 = %d, stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	var report clusterVersionReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Compatible == nil || !*report.Compatible || len(report.Peers) != 1 || report.NegotiatedMax != "1.0" {
+		t.Fatalf("unexpected composed report: %+v", report)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runClusterVersionTo([]string{"--endpoints", srv.URL, "--check-peers", "x.y"}, &out, &errBuf); code != 1 {
+		t.Fatalf("malformed --check-peers = %d, want 1", code)
+	}
+}
