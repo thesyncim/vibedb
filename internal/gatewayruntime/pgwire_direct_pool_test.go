@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -1003,8 +1004,9 @@ func TestPostgreSQLDirectPreparationCancellationAndRetryBound(t *testing.T) {
 
 // A write refused before admission may still have been admitted by a racing
 // path. While the logical route is unchanged the pool must re-drive the same
-// request identity through recovery, never mint a new one: a new identity
-// would turn an admitted attempt into a duplicate insert.
+// request identity and recipe on the current route, never mint a new one: a
+// new identity would turn an admitted attempt into a duplicate insert. Every
+// invocation so far was a validated refusal, so the re-drive is fresh.
 func TestPostgreSQLDirectAdmissionRetryKeepsIdentityOnSameRoute(t *testing.T) {
 	route := catalogRouteSeedRoute(t, catalogRouteSeedSnapshot(t, 1, "127.0.0.1:7101"))
 	advanced := route
@@ -1037,10 +1039,11 @@ func TestPostgreSQLDirectAdmissionRetryKeepsIdentityOnSameRoute(t *testing.T) {
 			type call struct {
 				id           durableExecBatchIdentity
 				priorUnknown bool
+				route        gateway.ReplicatedRoute
 			}
 			var calls []call
-			s.executeUnknown = func(_ context.Context, id durableExecBatchIdentity, _ []gateway.Query, _ *gateway.DurableSQLDirectPlan, priorUnknown bool) (durableExecBatchExecuteResult, error) {
-				calls = append(calls, call{id: id, priorUnknown: priorUnknown})
+			s.executeUnknown = func(_ context.Context, id durableExecBatchIdentity, _ []gateway.Query, plan *gateway.DurableSQLDirectPlan, priorUnknown bool) (durableExecBatchExecuteResult, error) {
+				calls = append(calls, call{id: id, priorUnknown: priorUnknown, route: plan.Target.Route})
 				if len(calls) == 1 {
 					return durableExecBatchExecuteResult{}, errors.Join(gateway.ErrDurableSQLNotAdmitted, raftservice.ErrServingFence)
 				}
@@ -1054,10 +1057,113 @@ func TestPostgreSQLDirectAdmissionRetryKeepsIdentityOnSameRoute(t *testing.T) {
 			}
 			same := calls[1].id.RequestID == calls[0].id.RequestID &&
 				calls[1].id.IssuerSequence == calls[0].id.IssuerSequence
-			if same != test.sameIdentity || calls[1].priorUnknown != test.sameIdentity {
-				t.Fatalf("retry identity same=%t priorUnknown=%t, want %t", same, calls[1].priorUnknown, test.sameIdentity)
+			if same != test.sameIdentity || calls[1].priorUnknown || calls[1].route.Command != test.next.Command || calls[1].route.Group != test.next.Group {
+				t.Fatalf("retry identity same=%t priorUnknown=%t route=%+v, want same=%t on %+v",
+					same, calls[1].priorUnknown, calls[1].route, test.sameIdentity, test.next)
 			}
 		})
+	}
+}
+
+// A write refused for a whole route-gate drain admitted nothing: every
+// invocation of its identity returned a validated pre-admission refusal. The
+// pool reports it as not executed, which the session maps to 40001, and the
+// lane rejoins the pool at once instead of settling a command that cannot
+// exist.
+func TestPostgreSQLDirectDrainRefusalForTheWholeWindowIsNotAdmitted(t *testing.T) {
+	route := catalogRouteSeedRoute(t, catalogRouteSeedSnapshot(t, 1, "127.0.0.1:7101"))
+	s := &directPoolService{}
+	s.prepare = func(_ context.Context, id durableExecBatchIdentity, _ []gateway.Query) (*gateway.DurableSQLDirectPlan, error) {
+		plan := &gateway.DurableSQLDirectPlan{Key: requestledger.RequestKey{
+			Request: requestledger.RequestID(id.RequestID), IssuerSequence: id.IssuerSequence}}
+		plan.Target.Route = route
+		return plan, nil
+	}
+	var mu sync.Mutex
+	var first durableExecBatchIdentity
+	calls, unknownCalls, otherIdentity := 0, 0, 0
+	s.executeUnknown = func(_ context.Context, id durableExecBatchIdentity, q []gateway.Query, _ *gateway.DurableSQLDirectPlan, priorUnknown bool) (durableExecBatchExecuteResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if q[0].SQL != "INSERT INTO docs VALUES ('a')" {
+			return durableExecBatchExecuteResult{Direct: true, Result: &gateway.Result{RowsAffected: 1}}, nil
+		}
+		calls++
+		if calls == 1 {
+			first = id
+		} else if id != first {
+			otherIdentity++
+		}
+		if priorUnknown {
+			unknownCalls++
+		}
+		return durableExecBatchExecuteResult{}, errors.Join(gateway.ErrDurableSQLNotAdmitted,
+			raftserve.ErrProposalRefused, gateway.ErrReplicatedRouteGateDraining)
+	}
+	p := testDirectPool(t, s)
+	p.admissionWindow = 200 * time.Millisecond
+	_, _, err := p.Write(t.Context(), gateway.Query{SQL: "INSERT INTO docs VALUES ('a')"})
+	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
+		!errors.Is(err, gateway.ErrDurableSQLNotAdmitted) || !errors.Is(err, gateway.ErrReplicatedRouteGateDraining) {
+		t.Fatalf("drain-refused write: %v", err)
+	}
+	mu.Lock()
+	if calls < 2 || unknownCalls != 0 || otherIdentity != 0 {
+		t.Fatalf("calls=%d prior-unknown=%d other-identity=%d", calls, unknownCalls, otherIdentity)
+	}
+	settled := calls
+	mu.Unlock()
+	// Every lane serves the next statements at once: none is parked.
+	for range len(p.record.Lanes) {
+		if _, _, err := p.Write(t.Context(), gateway.Query{SQL: "INSERT INTO docs VALUES ('b')"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != settled {
+		t.Fatalf("a lane re-drove the refused write in the background: %d calls after %d", calls, settled)
+	}
+}
+
+// Once one invocation of an identity ends uncertain, later refusals cannot
+// prove the identity admitted nothing: the pool re-drives it as recovery and
+// the statement reports an unknown outcome.
+func TestPostgreSQLDirectRefusalAfterUncertainInvocationStaysUnknown(t *testing.T) {
+	route := catalogRouteSeedRoute(t, catalogRouteSeedSnapshot(t, 1, "127.0.0.1:7101"))
+	s := &directPoolService{}
+	s.prepare = func(_ context.Context, id durableExecBatchIdentity, _ []gateway.Query) (*gateway.DurableSQLDirectPlan, error) {
+		plan := &gateway.DurableSQLDirectPlan{Key: requestledger.RequestKey{
+			Request: requestledger.RequestID(id.RequestID), IssuerSequence: id.IssuerSequence}}
+		plan.Target.Route = route
+		return plan, nil
+	}
+	var mu sync.Mutex
+	var modes []bool
+	s.executeUnknown = func(_ context.Context, _ durableExecBatchIdentity, _ []gateway.Query, _ *gateway.DurableSQLDirectPlan, priorUnknown bool) (durableExecBatchExecuteResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		modes = append(modes, priorUnknown)
+		switch len(modes) {
+		case 1:
+			return durableExecBatchExecuteResult{}, errors.Join(gateway.ErrDurableSQLNotAdmitted, raftserve.ErrProposalRefused)
+		case 2:
+			// Uncertain, though this invocation's own last attempt was refused.
+			return durableExecBatchExecuteResult{}, errors.Join(raftservice.ErrOutcomeUnknown, raftservice.ErrServingFence)
+		default:
+			return durableExecBatchExecuteResult{}, errors.Join(gateway.ErrDurableSQLNotAdmitted, raftserve.ErrProposalRefused)
+		}
+	}
+	p := testDirectPool(t, s)
+	p.admissionWindow = 200 * time.Millisecond
+	_, _, err := p.Write(t.Context(), gateway.Query{SQL: "INSERT INTO docs VALUES ('a')"})
+	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("write after an uncertain invocation: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(modes) < 3 || modes[0] || modes[1] || !modes[2] {
+		t.Fatalf("invocation modes (prior unknown): %v", modes)
 	}
 }
 

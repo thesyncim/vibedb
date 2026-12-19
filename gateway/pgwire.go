@@ -81,10 +81,12 @@ func replicatedTopologyRace(err error) bool {
 }
 
 // replicatedUnavailable reports a failure caused by a replica group that had
-// no reachable leader or refused the request's serving fence.
+// no reachable leader, refused the request's serving fence, or was draining
+// writes for a schema or topology step.
 func replicatedUnavailable(err error) bool {
 	return errors.Is(err, ErrReplicatedLeader) || errors.Is(err, errReplicatedLeaderUnobserved) ||
-		errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, ErrReplicatedReadBehind)
+		errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, ErrReplicatedReadBehind) ||
+		errors.Is(err, ErrReplicatedRouteGateDraining)
 }
 
 // PostgreSQLBackend exposes distributed reads and optional durable autocommit

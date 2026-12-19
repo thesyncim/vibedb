@@ -1701,6 +1701,16 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		return &ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalMemoryPressure,
 		}
+	case result.Outcome.Code == raftserve.OutcomeRouteGateDraining ||
+		errors.Is(err, replicatedstate.ErrRouteGateDraining):
+		// The leader refused the direct apply at admission because its route
+		// gate is draining: nothing entered Raft. Naming it apart from a
+		// generic proposal refusal keeps the proposer's leader hint and tells
+		// it to wait for the drain rather than for a catalog publication.
+		return &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalRouteGateDraining,
+			HasState: true, State: wireState,
+		}
 	case result.Outcome.Code == raftserve.OutcomeProposalRefused ||
 		errors.Is(err, raftserve.ErrProposalRefused):
 		return &ReplicatedResponse{

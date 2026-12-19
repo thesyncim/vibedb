@@ -284,10 +284,11 @@ func (f *preparedWriteDDLFixture) ddl(t *testing.T, statement string) <-chan pre
 // two-group durable write is prepared on ddl_left and ddl_right, and two-table
 // transaction blocks on ddl_left and ddl_other commit throughout. The write is
 // then abandoned before its decision (VIBEDB_QUALIFICATION_ABANDON_DECISION).
-// The ALTER does not complete while the write is prepared: its online shadow
-// copy, which runs before the schema route gate is taken, is refused while
-// the group holds a transaction intent, so the gate stays undrained. It
-// completes once the recovery driver has settled the abandoned write, and
+// The ALTER does not complete while the write is prepared. Its online shadow
+// copy reads committed rows only, so it is built past the intent; the ALTER
+// then takes the schema route gate, whose drain stays pending behind the held
+// transaction. It completes once the recovery driver has settled the
+// abandoned write, whose release the shadow's change capture carries, and
 // every row reads consistently with the schema it was written under.
 //
 // The blocks do not write ddl_right: a write that reaches the altered group
@@ -365,6 +366,8 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	f.waitFor(t, "a committed two-table block", func() bool { return committedBlocks() != 0 })
 
 	abandonedDone := f.park(t)
+	// An autocommit write to the altered table lands under the old schema.
+	f.expect(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", "INSERT 0 1")
 	ddlDone := f.ddl(t, "ALTER TABLE ddl_right ADD COLUMN note TEXT")
 	stillPrepared := func() {
 		t.Helper()
@@ -377,18 +380,19 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		}
 	}
 
-	// An autocommit write to the altered table lands under the old schema.
-	f.expect(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", "INSERT 0 1")
-	// The parked write is the only transaction on ddl_right. Hold it while
-	// 200 blocks commit on the other two groups, and see the ALTER still
-	// waiting with the gate undrained. Nothing outside the shard records the
-	// refused shadow copies, so the hold is counted in committed blocks.
+	// The parked write is the only transaction on ddl_right. The ALTER's
+	// drain waits behind it; hold it while 200 blocks commit on the other two
+	// groups and see the ALTER still waiting.
+	f.waitFor(t, "the ALTER's drain pending behind the prepared write", func() bool {
+		stillPrepared()
+		return f.gate(t, f.right).Drain.State == routegate.DrainPending
+	})
 	alterBlocks := committedBlocks()
 	f.waitFor(t, "two-table blocks committing alongside the waiting ALTER", func() bool {
 		stillPrepared()
 		return committedBlocks() >= alterBlocks+200
 	})
-	if status := f.gate(t, f.right); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainNone {
+	if status := f.gate(t, f.right); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainPending {
 		t.Fatalf("ddl_right gate while the write is prepared: %+v", status)
 	}
 	if status := f.gate(t, f.left); status.HeldTransactions == 0 {
@@ -471,9 +475,11 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 // ddl_right and then abandoned before its decision. DROP TABLE takes the
 // schema route gate with no shadow copy before it, so the prepared write
 // holds the drain itself: the gate reads Pending with a held transaction,
-// writes to ddl_right are refused with 40001 while ddl_left still admits
-// them, and the DROP returns only once the recovery driver has settled the
-// write and released the hold.
+// and the DROP returns only once the recovery driver has settled the write
+// and released the hold. Meanwhile ddl_left still admits writes, and each
+// write to ddl_right is refused before proposal: it waits out its
+// pre-admission window and then fails with 40001, never 40003, because every
+// invocation of its identity was refused and nothing was admitted.
 func TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite(t *testing.T) {
 	f := newPreparedWriteDDLFixture(t)
 	abandonedDone := f.park(t)

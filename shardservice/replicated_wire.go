@@ -350,6 +350,11 @@ const (
 	// acquisition or proposal write gate aborted by local cycle detection or
 	// cross-shard Wait-Die deadlock prevention (PostgreSQL SQLSTATE 40P01).
 	ReplicatedRefusalDeadlock
+	// ReplicatedRefusalRouteGateDraining is the pre-admission refusal of a
+	// direct apply while the group's route gate is draining for a schema or
+	// topology step. Nothing entered Raft and the answering leader still
+	// leads: the proposer keeps its leader hint and waits for the drain.
+	ReplicatedRefusalRouteGateDraining
 )
 
 // ResourcePressure reports whether code is a state-free resource refusal:
@@ -2106,7 +2111,8 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 		}
 		if response.Refusal == ReplicatedRefusalExecutionPinRefused ||
 			response.Refusal == ReplicatedRefusalRowLocked ||
-			response.Refusal == ReplicatedRefusalDeadlock {
+			response.Refusal == ReplicatedRefusalDeadlock ||
+			response.Refusal == ReplicatedRefusalRouteGateDraining {
 			return response.HasState && response.RequestDigest == ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{})
 		}

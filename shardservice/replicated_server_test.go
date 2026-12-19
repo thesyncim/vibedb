@@ -858,6 +858,34 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 		}
 	})
 
+	t.Run("pre-admission drain refusal is named apart from a proposal refusal", func(t *testing.T) {
+		outcome := raftserve.Outcome{Code: raftserve.OutcomeRouteGateDraining}
+		if !errors.Is(outcome.Err(), replicatedstate.ErrRouteGateDraining) {
+			t.Fatalf("outcome error %v", outcome.Err())
+		}
+		server := testReplicatedServer(&fakeReplicatedOwner{
+			state: state, result: raftservice.Result{Outcome: outcome}, err: outcome.Err(),
+		})
+		response := server.executeReplicated(context.Background(), request)
+		stats := server.Stats()
+		if response.Kind != ReplicatedRefusal ||
+			response.Refusal != ReplicatedRefusalRouteGateDraining ||
+			response.Outcome != (raftserve.Outcome{}) || !response.HasState ||
+			stats.ProposalInvalidDeterministic != 0 || stats.ProposalUnknownSubmit != 0 ||
+			!validReplicatedResponse(response) {
+			t.Fatalf("response=%+v stats=%+v", response, stats)
+		}
+		var encoded bytes.Buffer
+		if err := EncodeReplicatedResponse(&encoded, response); err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := DecodeReplicatedResponse(&encoded)
+		if err != nil || decoded.Kind != response.Kind || decoded.Refusal != response.Refusal ||
+			decoded.State != response.State {
+			t.Fatalf("decoded=%+v err=%v", decoded, err)
+		}
+	})
+
 	t.Run("invalid deterministic refusal remains distinct", func(t *testing.T) {
 		outcome := raftserve.Outcome{
 			Code: raftserve.OutcomeRequestConflict, AppliedIndex: 9, CompletionBytes: 1,

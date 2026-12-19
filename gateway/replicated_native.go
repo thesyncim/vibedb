@@ -43,6 +43,10 @@ var (
 	ErrReplicatedReadBehind       = errors.New("gateway: replica is below the requested applied index")
 	ErrReplicatedReadBufferBound  = errors.New("gateway: point-read response bound is below the relation limit")
 	ErrReplicatedReadIntentActive = errors.New("gateway: replicated read intersects an active transaction intent")
+	// ErrReplicatedRouteGateDraining reports a direct write the group's leader
+	// refused before proposal because its route gate is draining for a schema
+	// or topology step. Nothing was admitted; the drain ends on its own.
+	ErrReplicatedRouteGateDraining = errors.New("gateway: replica group is draining writes for a schema or topology step")
 	ErrReplicatedUnauthorized     = sqlStateError{code: "42501", msg: "gateway: replicated authorization denied"}
 	errReplicatedLeaderUnobserved = errors.New("gateway: no authenticated replica reported itself as leader")
 	errReplicatedNotAdmitted      = errors.New("gateway: replicated command was not admitted by this invocation")
@@ -1314,6 +1318,12 @@ func replicatedRetryRetired(err error) bool {
 		refusal.Code == shardservice.ReplicatedRefusalRetryRetired
 }
 
+// replicatedRouteGateDrainingRefusal is a proposal refusal (every
+// pre-admission retry boundary already waits on one) that also names the
+// drain, so callers neither rediscover the leader nor wait for a catalog
+// publication the drain never makes.
+var replicatedRouteGateDrainingRefusal = errors.Join(raftserve.ErrProposalRefused, ErrReplicatedRouteGateDraining)
+
 func (e *ReplicatedRefusalError) Unwrap() error {
 	if e.Code == shardservice.ReplicatedRefusalDeterministic ||
 		e.Code == shardservice.ReplicatedRefusalRetryRetired {
@@ -1336,6 +1346,9 @@ func (e *ReplicatedRefusalError) Unwrap() error {
 	}
 	if e.Code == shardservice.ReplicatedRefusalProposalRefused {
 		return raftserve.ErrProposalRefused
+	}
+	if e.Code == shardservice.ReplicatedRefusalRouteGateDraining {
+		return replicatedRouteGateDrainingRefusal
 	}
 	if e.Code == shardservice.ReplicatedRefusalMembershipUnauthorized {
 		return raftservice.ErrMembershipUnauthorized
@@ -2099,7 +2112,8 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 			// answer from live state, not a sign the leader moved: its hint stays.
 			if response.Refusal != shardservice.ReplicatedRefusalExecutionPinRefused &&
 				response.Refusal != shardservice.ReplicatedRefusalRowLocked &&
-				response.Refusal != shardservice.ReplicatedRefusalDeadlock {
+				response.Refusal != shardservice.ReplicatedRefusalDeadlock &&
+				response.Refusal != shardservice.ReplicatedRefusalRouteGateDraining {
 				executor.leaderHints.invalidate(route, endpoint, state)
 			}
 			if lastUnknown != nil {
@@ -2595,7 +2609,8 @@ func validReplicatedWritePreAdmissionRefusal(
 		shardservice.ReplicatedRefusalUnauthorized,
 		shardservice.ReplicatedRefusalExecutionPinRefused,
 		shardservice.ReplicatedRefusalRowLocked,
-		shardservice.ReplicatedRefusalDeadlock:
+		shardservice.ReplicatedRefusalDeadlock,
+		shardservice.ReplicatedRefusalRouteGateDraining:
 		return true
 	default:
 		return false
