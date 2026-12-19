@@ -141,6 +141,12 @@ being provisioned, leaves nothing behind. Its name stays free, later
 `CREATE EXTENSION vector` first, as on an embedded session. Before that
 they fail with SQLSTATE `42883`.
 
+**Known defect:** over a table, a distance works only inside `BEGIN`
+and `COMMIT`. In autocommit, `SELECT id, vibe <-> '[1,0,0]' FROM v2`
+still fails with `42883` (`function l2_distance does not exist; enable
+extension "vector" with CREATE EXTENSION`). A distance between two
+literals works in autocommit.
+
 ## 4. Stop everything and restart
 
 1. Leave `psql` with `\q`.
