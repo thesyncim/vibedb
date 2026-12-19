@@ -1769,6 +1769,8 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		if err != nil {
 			return nil, err
 		}
+	} else if len(collectCreateTableForeignKeys(ct)) != 0 {
+		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "temporary tables cannot have foreign keys")
 	}
 	for seqName, seqState := range createdSeqs {
 		tc.sequences[seqName] = seqState
@@ -2158,8 +2160,8 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		return nil, errTriggerDependency
 	}
 	alt := s.tree.AlterTable
-	if c.memory != nil && alt != nil && (alt.ForeignKey != nil || alt.Column.ForeignKey != nil || alt.Column.References != "") {
-		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "adding a foreign key with ALTER TABLE requires a file catalog")
+	if c.memory == nil && alt != nil && (alt.ForeignKey != nil || alt.Column.ForeignKey != nil) {
+		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "temporary tables cannot have foreign keys")
 	}
 	switch def.Action {
 	case sqlast.AlterRenameTable, sqlast.AlterRenameColumn, sqlast.AlterDropColumn, sqlast.AlterSetType:
@@ -2229,6 +2231,11 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		// Backfill DEFAULT/generated values on existing rows and validate.
 		if err := c.revalidateTempTableRows(next, limits); err != nil {
 			return nil, err
+		}
+		if alt != nil && alt.Column.ForeignKey != nil {
+			if err := c.addMemoryForeignKey(ctx, next, bare, *alt.Column.ForeignKey); err != nil {
+				return nil, err
+			}
 		}
 
 	case sqlast.AlterDropColumn:
@@ -2421,6 +2428,11 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		return result{}, nil
 
 	case sqlast.AlterAddConstraint:
+		if alt != nil && alt.ForeignKey != nil {
+			if err := c.addMemoryForeignKey(ctx, next, bare, *alt.ForeignKey); err != nil {
+				return nil, err
+			}
+		}
 		if alt != nil && alt.Column.CheckSQL != "" {
 			next.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
 			next.meta.invalidateCompiledConstraints()
@@ -2431,7 +2443,7 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 
 	case sqlast.AlterDropConstraint:
 		if alt != nil {
-			if !next.meta.dropCheckConstraint(alt.NewName) {
+			if !c.temps.dropMemoryForeignKey(next, alt.NewName) && !next.meta.dropCheckConstraint(alt.NewName) {
 				if !def.IfExists && !alt.IfExists {
 					return nil, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, alt.NewName, bare)
 				}
