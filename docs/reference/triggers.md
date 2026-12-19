@@ -23,7 +23,7 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
   joins and grouped summaries each have a 64 MiB intermediate limit.
 - On a local table with triggers, `INSERT ... SELECT`, `ON CONFLICT`,
   `UPDATE ... FROM`, `DELETE ... USING` and a `WHERE` with a subquery
-  fail with `0A000`. Resolve the rows first and write them by key.
+  or a computed expression (such as `id % 7 = 1`) fail with `0A000`. Resolve the rows first and write them by key.
 
 ## Choose when to fire
 
