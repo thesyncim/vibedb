@@ -8,6 +8,11 @@ enforce the ownership version on each request. The controller records
 its decisions in the catalog so a replacement can finish the move even
 if the last reply was lost.
 
+**Invariant.** At every log index, each key range has exactly one group
+allowed to serve it, and each group keeps a majority of voters that can
+commit. A copy that exists on disk but is not named by the catalog's
+current ownership version serves nothing.
+
 | Change | What must remain true | Procedure |
 | --- | --- | --- |
 | Replace a replica | A majority can still commit. | [Node failure](../operations/node-failure.md) |
@@ -28,6 +33,10 @@ if the last reply was lost.
 The catalog stores each operation under a deterministic ID. A controller
 advances a record only if the previous version still matches. A standby
 that takes the lease can resume from that version.
+
+The gateway log names the step a move is waiting at, from `add-learner`
+to `retire-source`. The operator page lists
+[every step name](../operations/distributed.md#rf3-quorum-and-replica-replacement).
 
 ### Copying the snapshot
 
@@ -270,12 +279,10 @@ allow two heavy phases, 16 MiB for chunks, 64 MiB/s for CPU and disk work
 and 32 MiB/s over the network. Per-group WAL processes keep static rates.
 Shared node logs sample pressure every 250 ms.
 
-| Signal | Response |
-| --- | --- |
-| Backpressure or queue above 75% | Halve rates down to 12.5% of the configured rate. |
-| Queue above 90% for two windows | Pause new phases. |
-| Three quiet windows | Recover 12.5 percentage points. |
-| Go scheduler p99 above the 5 ms or 20 ms thresholds | Throttle without pausing. |
+High pressure halves the rates, down to 12.5% of the configured rate. Two
+severe windows in a row pause new phases. Three quiet windows restore
+12.5 percentage points. The [migration runbook](../operations/migration.md#foreground-pressure-feedback)
+has the thresholds for each signal and how to read them from two samples.
 
 ## Split-child sources
 
@@ -371,6 +378,16 @@ across healthy responsive followers within `max(2 ms, 25% of minEWMA)`.
   and a remote unique global index.
 - Controller-driven replica replacement runs on Linux. On macOS
   `portable-rf3` tests learner promotion and membership in isolation.
+
+## Tests that pin this design
+
+| Claim | Test |
+| --- | --- |
+| A replica move settles correctly when the controller stops at every step boundary. | `TestReplicatedMoveControllerSettlesEveryCrashBoundary` in [replicated_controller_test.go](../../internal/rebalance/replicated_controller_test.go) |
+| A retried snapshot step keeps its exact execution record. | `TestReplicatedMoveSnapshotRetryRetainsExactExecution` |
+| A transfer to an unresponsive target is aborted and proposals resume. | `TestLeaderTransferToUnresponsiveTargetResumesProposals` in [leader_transfer_repro_test.go](../../internal/raftmember/leader_transfer_repro_test.go) |
+| A transfer waits for the target's read-authority promise to lapse. | `TestLeaderTransferWaitsForTargetPromiseToLapse` |
+| A draining frontend keeps a native connection it already accepted. | `TestFrontendDrainKeepsAcceptedNativeConnection` in [frontend_drain_test.go](../../internal/gatewayruntime/frontend_drain_test.go) |
 
 ## Source map
 
