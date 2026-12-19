@@ -1163,7 +1163,7 @@ var parameters = map[string]*parameter{
 	},
 	"transaction_timeout": {
 		initial: "0", check: requireDurationGUC,
-		why: "accepted for PostgreSQL 17+ pg_dump preamble compatibility",
+		why: "enforced on every transaction, explicit or implicit, with FATAL 25P04 termination when > 0",
 	},
 	"synchronous_commit": {
 		initial: "on",
