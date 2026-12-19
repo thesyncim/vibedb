@@ -331,7 +331,7 @@ If a later row needs a wider integer or a different representation, that
 row and its successors use an offset index for scrolling. The threshold
 counts logical bytes across the call and earlier exports in the transaction.
 It does not cap total RAM. Allow space for metadata, file buffers, the
-widest row and the source query. Even in-memory sessions need a writable
+widest row and the source query. Even memory sessions need a writable
 temporary directory for large cursors. Procedure-local cursors close when
 the call ends. On systems that support unlinking open files, the process
 can reuse up to 16 truncated, unlinked handles in the default temporary

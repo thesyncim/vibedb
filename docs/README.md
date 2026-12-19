@@ -39,6 +39,27 @@ the guide that explains it.
 | How fast is it, and how do I measure? | [Measure performance](performance.md) · [Benchmarks](benchmarks/README.md) · [SIMD](simd.md) |
 | What has been tested? | [Embedded writes](capabilities.md) · [Distributed features](distributed-feature-state.md) · [Qualification](qualification/README.md) |
 
+## Every page at this level
+
+| Page | What it answers |
+| --- | --- |
+| [Getting started](getting-started.md) | How do I keep data in a file across restarts from a Go program? |
+| [Limitations and compatibility](status.md) | What will surprise me before I build on it? |
+| [Architecture](architecture.md) | Where does one SQL statement go in each deployment? |
+| [Data model](data-model.md) | Which values get a typed column, a key or an index, and which stay in JSON? |
+| [Document model](document-model.md) | What bytes are stored for a key and a row? |
+| [Transactions](transactions.md) | What commits together, which isolation applies and how large can it get? |
+| [Durability](durability.md) | Which acknowledged commits survive a crash? |
+| [Storage engines](store.md) | When do I need the lower-level storage packages, and who owns their handles? |
+| [Disk format](format.md) | What do the files in a database directory mean? |
+| [Embedded write matrix](capabilities.md) | Which embedded writes commit together, case by case with their tests? |
+| [Distributed feature ledger](distributed-feature-state.md) | Which cluster features have a command and which have fault or performance tests? |
+| [Distributed queries](distributed-optimizer.md) | Why does a query move data between shards? |
+| [Measure performance](performance.md) | How do I compare two builds and trust the number? |
+| [SIMD](simd.md) | Is the vector code running, and does it match the scalar code? |
+| [Provenance](provenance.md) | Where did a dependency or algorithm come from, and under what terms? |
+| [Documentation style](STYLE.md) | How is a page here written and checked? |
+
 ## Work on VibeDB
 
 [Contributing](../CONTRIBUTING.md) · [Developer guide](development/README.md) · [Repository map](development/repository-map.md) · [Build and test](development/build-and-test.md) · [Documentation style](STYLE.md) · [Provenance](provenance.md) · [Security](../SECURITY.md)

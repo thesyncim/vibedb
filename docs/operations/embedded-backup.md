@@ -8,7 +8,7 @@ data.
 
 | Source | What to save |
 | --- | --- |
-| A SQL session that must stay open, or an in-memory database | Call [`Save`](../design/live-snapshots.md#capture-a-live-session) on an idle session. |
+| A SQL session that must stay open, or a memory session | Call [`Save`](../design/live-snapshots.md#capture-a-live-session) on an idle session. |
 | A SQL database opened with `vibedb.Open("app.vdb")` that you can stop | Copy its whole directory after a clean close, as below. |
 | A low-level `durable.Database` directory | Copy the closed directory and run the directory verifier on the copy. |
 | A replicated cluster | Follow the [RF3 procedure](backup-restore.md). |

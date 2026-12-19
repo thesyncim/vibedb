@@ -216,8 +216,10 @@ Inspect session options with `SHOW`, change them with `SET`, and use
 | `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `client_min_messages` | Compatibility values and labels. Do not rely on these to change query results. |
 | `synchronous_commit`, `work_mem` | Reporting these values does not change durable commit or query memory limits. |
 
-Some dump preamble settings are accepted for compatibility. See the
-[parameter table](../../pgwire/command.go) for validation rules. `SET`
+The `pg_dump` preamble settings `check_function_bodies`, `xmloption`,
+`row_security`, `default_tablespace`, `default_table_access_method` and
+`transaction_timeout` are accepted and change nothing. The
+[parameter table](../../pgwire/command.go) holds each setting's validation rule. `SET`
 or `RESET` of an unrecognized setting returns `0A000`, because the
 server refuses a parameter it would only ignore. `SHOW` of one returns
 `42704`.
@@ -241,7 +243,7 @@ transaction commits a large import in separate chunks instead. Earlier
 chunks can remain committed if a later chunk fails. Check the imported
 keys before resuming.
 
-A transaction has no per-table or per-shard row limit: a shard group's
+A transaction has no per-table or per-shard row limit: a Raft group's
 writes that do not fit one replicated command commit as paged targets.
 The gateway holds the write set in memory, up to 65,536 read and
 written keys and 64 MiB of written data per transaction by default; the

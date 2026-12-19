@@ -69,7 +69,7 @@ Set `max_result_bytes` for the whole reply.
 
 Match `found[i]` and `documents[i]` to statement `i`. A missing key yields
 `false` and `null`. The `observations` array records a position for each
-replication group. The groups can observe different points in time.
+Raft group. The groups can observe different points in time.
 
 ### Write and recover a result
 

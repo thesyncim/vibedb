@@ -30,7 +30,7 @@ source is remote. Keep another copy of the repository on a separate host.
 
 ### Schedule repeated saves
 
-Give `Run` a dedicated session. For a live file database open one handle
+Give `Run` a dedicated session. For a live file catalog open one handle
 with `driver.Open` from `github.com/thesyncim/vibedb/sql/driver`. Create
 each worker's session with `NewSession(ctx)` on that handle. A second
 file open fails, because the first handle holds an exclusive lock on
@@ -47,7 +47,7 @@ return source.Run(ctx, "/backups/orders", 5*time.Second, func(id string) {
 ```
 
 `Run` executes attempts and callbacks on the calling goroutine. Cancel
-its context to stop. For a private in-memory database, call `Save` between
+its context to stop. For a memory session, call `Save` between
 writes instead. One session cannot run application queries during `Run`.
 
 ### What the copy contains
@@ -62,7 +62,7 @@ A refused capture names the reason and leaves `CURRENT` unchanged:
 
 | Error text | Source refused |
 | --- | --- |
-| `snapshot requires a standalone catalog without sequences or roles` | A local file with sequences, roles, grants or an open bulk load, or a database attached to a cluster. |
+| `snapshot requires a standalone catalog without sequences or roles` | A file catalog with sequences, roles, grants or an open bulk load, or a database attached to a cluster. |
 | `expected in-memory tables without sequences or views` | A memory session with no tables, or with a sequence or view. |
 | `unsupported in-memory snapshot layout for "<table>"` | A memory table with a synthetic key, a materialized view or columnar storage. |
 | `unsupported portable schema` | A remote table with no primary key, a composite key, a check, a trigger, a materialized view or columnar storage. |
@@ -70,7 +70,7 @@ A refused capture names the reason and leaves `CURRENT` unchanged:
 | `no visible tables to export` | A remote source with no tables. |
 | `unsupported portable type for "<column>"` | A remote column whose values are not text, integers, booleans or numbers. |
 | `schema changed during snapshot` | A table declaration on the remote source changed while its rows were being read. Capture again. |
-| `unfinished local jobs` | A local file with a job that has not succeeded, failed or been cancelled. |
+| `unfinished local jobs` | A file catalog with a job that has not succeeded, failed or been cancelled. |
 | `vibedb: SQL session already has an active transaction` | The remote session handed to the capture is inside a transaction. The capture opens its own read-only repeatable-read transaction. |
 
 A portable table export omits users, grants, job history, views, sequences

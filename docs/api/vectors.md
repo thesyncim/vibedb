@@ -2,14 +2,13 @@
 
 [API guides](README.md) · [Choosing an index](../reference/sql.md#choose-an-index) · [Full-text search](search.md)
 
-A vector search asks which stored points are closest to a query point.
-For example, an application can turn product descriptions into embeddings
-and use the nearest products as suggestions. The application supplies the
-vectors. Use the same model and dimension for every stored vector and
-each query.
+A vector search ranks rows by the distance between a stored `VECTOR`
+column and a query vector. VibeDB stores and compares the vectors; your
+application produces them, with one model and one dimension for every
+stored vector and each query.
 
 This example uses three coordinates you can check by hand. It runs in a
-fresh local file catalog with the native Go API.
+fresh file catalog with the native Go API.
 
 For a complete program, run `go run ./examples/vectors` from the
 repository root. [It](../../examples/vectors/main.go) builds an index in
@@ -27,7 +26,7 @@ After a restart:  Pier (0.00), Harbor (0.07)
 ## Store the vectors
 
 Run these statements in order on a file catalog. `VECTOR(3)` declares
-three coordinates. An in-memory session stores vectors and compares them
+three coordinates. A memory session stores vectors and compares them
 exactly, but it cannot build the index.
 
 ```sql

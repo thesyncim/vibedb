@@ -28,6 +28,10 @@ rest of your code a `vibedb.DB`. Close it when the application finishes.
 | Local file | `db, err := vibedb.Open("scores.vdb")` | Reopen the catalog after closing the writer |
 | Another process | `db, err := vibedb.OpenRemote(ctx, conn)` | One session per authenticated connection |
 
+The documentation calls these a **memory session**, a **file session**
+and a **remote session**. The data a file session opens is a **file
+catalog**.
+
 Each session serves one caller and one open result at a time.
 Close the cursor before issuing another command.
 
@@ -147,7 +151,7 @@ before retrying.
 
 ## Embedded sessions
 
-A local file session holds the writer lease. For several callers in the
+A file session holds the writer lease. For several callers in the
 same process, use a [Go SQL pool](go-sql.md).
 
 Outside a transaction, a session can reuse its last direct `SELECT`.
@@ -159,7 +163,7 @@ between queries. See [reuse thresholds](go-sql.md#values-and-limits).
 Memory sessions support joins, views, sequences, transactions and
 savepoints. Declare foreign keys in `CREATE TABLE`. Use a file catalog
 to add them later with `ALTER TABLE` or to build an HNSW index.
-An in-memory database has no recovery log, replication or role DDL.
+A memory session has no recovery log, replication or role DDL.
 
 ## Native remote sessions
 

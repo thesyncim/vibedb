@@ -354,6 +354,7 @@ run `go test ./store/durable -run '^$' -bench '^BenchmarkFileCloseReservation$' 
 | [RF3 SQL comparison](crdb-sql-method.md) | Compare three-replica SQL and verify durability settings |
 | [Physical-node SQL comparison](fused-node-sql-method.md) | Multi-group physical-node SQL comparison protocol |
 | [Online scale-in/out qualification](seamless-scale-in-out-method.md) | 3 → 4 → 3 scaling under open-loop traffic (`seamless-scale-in-out.yml`) |
+| [Recorded cursor results](cursor-results.md) | The measured tables for the scan, cursor and spill recipes above, with how to read their columns |
 
 ## Harnesses
 

@@ -237,7 +237,7 @@ existing row the transaction rewrites is removed, then the final rows
 are written. This way a transaction that swaps unique values never
 collides partway through. Commits with pending DDL, distributed targets,
 columnar tables or replicated tables keep their single-step bounds.
-An RF3 transaction has no per-shard row limit. A shard group whose share
+An RF3 transaction has no per-shard row limit. A Raft group whose share
 of the write set does not fit one replicated command stages it as
 [paged transaction targets](design/paged-transaction-targets.md): each
 page is one bounded command, the last page votes, and commit or abort
