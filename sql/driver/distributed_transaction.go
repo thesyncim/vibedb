@@ -83,7 +83,7 @@ func distributedTransactionStateOptions() durable.Options {
 
 func validateDistributedTransactionStateTable(collection *durable.Table) error {
 	if collection == nil || !collection.HasOpaqueValues() ||
-		collection.HasSchema() || collection.HasIndexes() ||
+		collection.HasSchema() || collection.HasIndexes() || collection.HasTinIndexes() ||
 		!collection.HasSynchronousDurability() || !collection.SupportsUpdate() ||
 		collection.MaxKeyBytes() != distributedTransactionStateKeyBytes ||
 		collection.MaxDocumentBytes() != distributedTargetStateMaxBytes ||

@@ -95,6 +95,9 @@ type IndexInfo struct {
 	Unique bool
 	// Paths are the indexed RFC 6901 pointers, in declaration order.
 	Paths []string
+	// Method is the index access method: "" for the exact scalar index,
+	// "tin" for a full-text index (CREATE INDEX ... USING tin).
+	Method string
 }
 
 // Tables returns a copy of the catalog: every table, sorted by name.
@@ -271,6 +274,7 @@ func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 	for _, index := range meta.Indexes {
 		info.Indexes = append(info.Indexes, IndexInfo{
 			Name: index.Name, Paths: slices.Clone(index.Paths), Unique: index.Unique,
+			Method: index.Method,
 		})
 	}
 	for _, fk := range meta.ForeignKeys {

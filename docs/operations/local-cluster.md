@@ -143,10 +143,6 @@ SQLSTATE `42883` (`function l2_distance does not exist; enable extension
 succeeds. Try [vector search](../api/vectors.md) on an embedded file
 catalog instead.
 
-**Known defect:** `CREATE INDEX ... USING tin` fails on the development
-cluster with SQLSTATE `40001`. The table stays usable. Try
-[text search](../api/search.md) on an embedded session instead.
-
 ## 4. Stop everything and restart
 
 1. Leave `psql` with `\q`.

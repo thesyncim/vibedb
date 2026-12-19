@@ -104,6 +104,20 @@ func (c *Table) HasIndexes() bool {
 	return len(c.options.Indexes) != 0
 }
 
+// HasTinIndexes reports whether the table's current durable logical catalog
+// declares any full-text (tin) index. Exact and tin definitions are kept in
+// separate catalog families, so HasIndexes alone does not see a tin-only
+// table. The result is captured under the same publication gate as
+// snapshots and online index changes.
+func (c *Table) HasTinIndexes() bool {
+	if c == nil {
+		return false
+	}
+	c.snapshotGate.RLock()
+	defer c.snapshotGate.RUnlock()
+	return len(c.options.tinIndexes) != 0
+}
+
 // HasSynchronousDurability reports whether every acknowledged mutation is
 // fenced before it becomes visible. Replicated state-machine construction uses
 // this to refuse volatile or deferred-acknowledgement handles before a

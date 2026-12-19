@@ -210,3 +210,37 @@ func BenchmarkCatalogVibeJSON(b *testing.B) {
 		}
 	}
 }
+
+// TestCatalogVibeJSONKeepsIndexMethod pins that a USING tin declaration
+// survives the catalog codec. Dropping it re-materialized a full-text index
+// as an exact one and changed the replicated base relation's index digest,
+// so an online tin index build failed its own catalog image validation.
+func TestCatalogVibeJSONKeepsIndexMethod(t *testing.T) {
+	catalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{
+		"stations": {PrimaryKey: "/id", Indexes: []indexMeta{
+			{Name: "by_code", Paths: []string{"/code"}, Unique: true},
+			{Name: "by_guide", Paths: []string{"/guide"}, Method: indexMethodTin},
+		}},
+	}}
+	encoded := catalogFileVibe(catalog)
+	raw, err := vibejson.Marshal(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded catalogFileVibe
+	if err := decodeCatalogJSON(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	indexes := catalogFile(decoded).Tables["stations"].Indexes
+	if len(indexes) != 2 || indexes[0].Method != "" || indexes[1].Method != indexMethodTin {
+		t.Fatalf("decoded indexes = %+v", indexes)
+	}
+	reencoded, err := vibejson.Marshal(&decoded)
+	if err != nil || !bytes.Equal(reencoded, raw) {
+		t.Fatalf("re-encode changed: %v\n got %s\nwant %s", err, reencoded, raw)
+	}
+	bad := bytes.Replace(raw, []byte(`"method":"tin"`), []byte(`"method":"hash"`), 1)
+	if err := decodeCatalogJSON(bad, &decoded); err == nil {
+		t.Fatal("accepted an unsupported index method")
+	}
+}

@@ -297,7 +297,7 @@ func validReservedTransitionCaptureTarget(
 		!utf8.ValidString(target.Name) || strings.IndexByte(target.Name, 0) >= 0 ||
 		target.Table == nil || target.Name == systemTableName ||
 		target.Table == system.Table || target.Table.HasSchema() ||
-		target.Table.HasIndexes() || !target.Table.HasOpaqueValues() ||
+		target.Table.HasIndexes() || target.Table.HasTinIndexes() || !target.Table.HasOpaqueValues() ||
 		(!target.Table.HasSynchronousDurability() && !target.Table.HasWALBackedCheckpointGroup()) ||
 		!target.Table.SupportsUpdate() ||
 		target.Table.MaxKeyBytes() < 8 || target.Table.MaxBatchDocuments() < 1 {
@@ -402,7 +402,7 @@ func (m *Machine) validateTransitionCaptureTarget(
 		len(target.Name) > replication.MaxTableBytes ||
 		!utf8.ValidString(target.Name) || strings.IndexByte(target.Name, 0) >= 0 ||
 		target.Table == m.system.Table || target.Table == m.user.Table ||
-		target.Table.HasSchema() || target.Table.HasIndexes() ||
+		target.Table.HasSchema() || target.Table.HasIndexes() || target.Table.HasTinIndexes() ||
 		(!target.Table.HasSynchronousDurability() && !target.Table.HasWALBackedCheckpointGroup()) ||
 		!target.Table.SupportsUpdate() || target.Table.MaxKeyBytes() < 8 ||
 		target.Table.MaxBatchDocuments() < 1 {
